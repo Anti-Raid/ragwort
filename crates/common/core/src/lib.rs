@@ -12,7 +12,6 @@ pub mod fault;
 pub mod fuel;
 pub mod host;
 pub mod image;
-pub mod keyword;
 pub mod kind;
 pub mod machine_op;
 pub mod operands;

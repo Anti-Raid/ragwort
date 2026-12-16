@@ -23,11 +23,6 @@
 (define unbox (lambda (b) (rg/intr unbox b)))
 (define set-box! (lambda (b x) (rg/intr set-box! b x)))
 (define apply (lambda (f . args) (rg/req/apply apply f args)))
-(define keyword-apply (lambda (f kws vals . args) (rg/req/apply keyword-apply f kws vals args)))
-(define procedure-keywords
-  (lambda (f)
-    (let ((both (rg/intr procedure-keywords f)))
-      (rg/intr values (rg/intr car both) (rg/intr cdr both)))))
 (define values (lambda xs (rg/intr/apply values xs)))
 (define call-with-values
   (lambda (producer consumer)
@@ -59,8 +54,7 @@
       ((x) (rg/intr not (f x)))
       (args (let ((result (rg/req apply f args))) (rg/intr not result))))))
 (define keyword? (lambda (x) (rg/intr keyword? x)))
-; `(keyword<? a b ...)` is true if each keyword comes before the next. That is the order that `keyword-apply` wants its keywords in:
-; by name, character by character.
+; `(keyword<? a b ...)` is true if each keyword comes before the next: by name, character by character.
 (define keyword<?
   (letrec ((ordered (lambda (first others)
                       (if (rg/intr null? others)

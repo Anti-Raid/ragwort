@@ -42,7 +42,7 @@ use ragwort_common_types::symbol::Symbol;
 use crate::report::GAP;
 use crate::frame::{Caller, Link, Linkage, Shape};
 use crate::outer::Then;
-use crate::objects::{BytecodeFields, Closure, ClosureFields, FramesFields, KeywordProcedure, KeywordProcedureFields, PromptFields, Task, TaskFields};
+use crate::objects::{BytecodeFields, Closure, ClosureFields, FramesFields, PromptFields, Task, TaskFields};
 use crate::passed::Passed;
 use crate::report::{self, Entry, Reports, VmCode, VmReports};
 use crate::segments::Chains;
@@ -330,8 +330,7 @@ impl<'gc> Inspect<'_, 'gc> {
             return Err(Fault::WrongType);
         }
         let strings = Strings::new(mc);
-        let plain = procedure.downcast::<KeywordProcedure>(mc).map_or(procedure, |keyword| keyword.plain(mc));
-        let code = plain.downcast::<Closure>(mc).and_then(|closure| closure.code(mc));
+        let code = procedure.downcast::<Closure>(mc).and_then(|closure| closure.code(mc));
         for &option in options {
             match (code, option) {
                 (Some(code), b's') => values.push(self.file(Reports(mc, VmCode).place(code.source(mc), code.start(mc)).0)?),

@@ -46,7 +46,6 @@ fn the_runtime_objects_have_their_kinds() {
     assert!(has_kind::<crate::WasmWinder>(Kind::Object));
     // The common objects have the kinds that they have in the bytecode back end.
     assert!(has_kind::<objects::Box>(Kind::Box));
-    assert!(has_kind::<objects::KeywordProcedure>(Kind::Procedure));
     // The bytecode back end's own objects mean nothing here.
     assert!(has_kind::<ragwort_bytecode_core::objects::Closure>(Kind::Object));
 }

@@ -129,7 +129,7 @@ handles! {
     /// A handle of an instance of a struct type.
     Struct: Gc<'gc, objects::Struct>, "struct", (mc, value) { value.downcast::<objects::Struct>(mc) }
 
-    /// A handle of a procedure: a closure, a continuation or a keyword procedure.
+    /// A handle of a procedure: a closure or a continuation.
     Procedure: gc::Value<'gc>, "procedure", (mc, value) { if ragwort_bytecode_vm::Procedures(mc).is_procedure(value) {
         Some(value)
     } else {

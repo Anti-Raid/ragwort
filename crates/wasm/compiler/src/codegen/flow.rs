@@ -64,7 +64,6 @@ pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
                 prim: Prim::Host { .. }
                     | Prim::Request(
                         Request::Apply
-                            | Request::KeywordApply
                             | Request::WithMark
                             | Request::CallCc
                             | Request::CallEc

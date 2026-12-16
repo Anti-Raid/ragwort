@@ -64,8 +64,6 @@ pub enum Control {
     CallTarget,
     ApplyTarget,
     Apply,
-    KeywordApply,
-    KeywordApplySpread,
     Cons,
     CoroutineResume,
     CoroutineResumeError,
@@ -79,7 +77,7 @@ pub enum Control {
 }
 
 impl Control {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 24;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -96,8 +94,6 @@ impl Control {
         Control::CallTarget,
         Control::ApplyTarget,
         Control::Apply,
-        Control::KeywordApply,
-        Control::KeywordApplySpread,
         Control::Cons,
         Control::CoroutineResume,
         Control::CoroutineResumeError,
@@ -127,8 +123,6 @@ impl Control {
             Control::CallTarget => "gc_call_target",
             Control::ApplyTarget => "gc_apply_target",
             Control::Apply => "gc_apply",
-            Control::KeywordApply => "gc_keyword_apply",
-            Control::KeywordApplySpread => "gc_keyword_apply_spread",
             Control::Cons => "gc_cons",
             Control::CoroutineResume => "gc_coroutine_resume",
             Control::CoroutineResumeError => "gc_coroutine_resume_error",
@@ -146,7 +140,6 @@ impl Control {
         match self {
             Control::SetSupport | Control::Capture | Control::RaiseFault => &[ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
-            Control::KeywordApply => &[ValType::I64, ValType::I64, ValType::I64, ValType::I64],
             Control::Throw
             | Control::SetMark
             | Control::MarkValue
@@ -161,7 +154,6 @@ impl Control {
             Control::Raise
             | Control::Jump
             | Control::ValuesList
-            | Control::KeywordApplySpread
             | Control::CoroutineHostYield
             | Control::CoroutineSuspend
             | Control::CoroutineFinish => &[ValType::I64],

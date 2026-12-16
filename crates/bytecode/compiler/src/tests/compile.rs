@@ -10,13 +10,13 @@ use ragwort_bytecode_intrinsics::BytecodeOps;
 use ragwort_bytecode_vm::{Fault, Intrinsic, MIN_SEGMENT, Machine, MachineOp, Op, Outcome, Request};
 
 use ragwort_common_types::string::Strings;
-use ragwort_common_types::symbol::{Keyword, Symbols};
+use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSpan;
 
 use super::*;
 use ragwort_common_compiler::Var;
 use ragwort_bytecode_vm::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
-use ragwort_common_front::{Arg, CaseLambda, Core, Formal, GlobalError, Lambda, OptionalLambda, Place, structs};
+use ragwort_common_front::{CaseLambda, Core, Formal, GlobalError, Lambda, OptionalLambda, Place, structs};
 use crate::module::{BuildError, Description, Filter, Form, Import, Imports, Item, Locals, ModuleBuilder, ModuleError, NoModules, Provide, Require, RequireSpec, Unusable};
 use ragwort_common_core::structs::{FieldFlags, Structs};
 use ragwort_common_core::module::Modules;
@@ -456,36 +456,13 @@ fn optional_parameters_are_unsupplied_when_left_out() {
     assert_eq!(error(|_| optional_lambda(&params, 1, None, q(0))), CompileError::TooManyRegisters);
 }
 
-/// Interns the keyword `#:name`.
-fn keyword<'gc>(mc: &Mutation<'gc>, name: &str) -> Keyword<'gc> {
-    let symbols = Symbols::of_arena(mc).unwrap();
-    symbols.keyword(mc, symbols.intern_str(&Strings::new(mc), name).unwrap()).unwrap()
-}
-
-/// Builds `(lambda (v0 [v1 (+ v0 10)] #:b v2 #:a [v3 (+ v1 100)]) (cons v0 (cons v1 (cons v2 (cons v3 '())))))`.
-fn keyword_lambda<'gc>(mc: &Mutation<'gc>) -> Core<'gc> {
-    static NEXT: AtomicU32 = AtomicU32::new(1 << 20);
-    fn formal<'gc>(mc: &Mutation<'gc>, var: u32, keyword: Option<&str>, default: Option<Core<'gc>>) -> Formal<'gc> {
-        Formal { var: Var(var), keyword: keyword.map(|name| self::keyword(mc, name)), default }
-    }
-    let params = vec![formal(mc, 0, None, None), formal(mc, 1, None, Some(add(var(0), q(10)))), formal(mc, 2, Some("b"), None), formal(mc, 3, Some("a"), Some(add(var(1), q(100))))];
-    let body = [3, 2, 1, 0].into_iter().fold(Core::Quote(Value::NULL), |rest, v| prim(Cons, vec![var(v), rest]));
-    Core::OptionalLambda(OptionalLambda { id: NEXT.fetch_add(1, Ordering::Relaxed), params, rest: None, body: Box::new(body), name: None, at: None })
-}
-
-/// Builds a call of `f` whose arguments are fixnums, each passed by the keyword it is paired with, if any.
-fn keyword_app<'gc>(mc: &Mutation<'gc>, f: Core<'gc>, args: &[(Option<&str>, i64)]) -> Core<'gc> {
-    let args = args.iter().map(|&(name, n)| Arg { keyword: name.map(|name| keyword(mc, name)), value: q(n) }).collect();
-    Core::KeywordApp(Box::new(f), args, None)
-}
-
 #[test]
 fn optional_lambdas_evaluate_defaults_in_order() {
     // (lambda (a [b (+ a 1)] [c (+ a b)]) (cons a (cons b (cons c '())))): a default sees the parameters before it.
     fn f<'gc>() -> Core<'gc> {
         static NEXT: AtomicU32 = AtomicU32::new(1 << 21);
         fn formal<'gc>(var: u32, default: Option<Core<'gc>>) -> Formal<'gc> {
-            Formal { var: Var(var), keyword: None, default }
+            Formal { var: Var(var), default }
         }
         let params = vec![formal(0, None), formal(1, Some(add(var(0), q(1)))), formal(2, Some(add(var(0), var(1))))];
         let body = [2, 1, 0].into_iter().fold(Core::Quote(Value::NULL), |rest, v| prim(Cons, vec![var(v), rest]));
@@ -497,76 +474,21 @@ fn optional_lambdas_evaluate_defaults_in_order() {
 }
 
 #[test]
-fn keyword_calls_reach_the_core_or_match_at_run_time() {
-    type Args = Vec<(Option<&'static str>, i64)>;
-    let cases: Vec<(Args, Result<Vec<i64>, Fault>)> = vec![
-        (vec![(None, 1), (Some("b"), 2)], Ok(vec![1, 11, 2, 111])),
-        (vec![(Some("a"), 7), (None, 1), (Some("b"), 2), (None, 5)], Ok(vec![1, 5, 2, 7])),
-        (vec![(None, 1)], Err(Fault::Keyword)),
-        (vec![(None, 1), (Some("b"), 2), (Some("c"), 3)], Err(Fault::Keyword)),
-        (vec![(Some("b"), 2)], Err(Fault::Arity)),
-    ];
-    for (args, expect) in cases {
-        // Each case is called in three ways. First, the callee is the lambda expression itself. Second, a `letrec` binds the lambda, and the call goes directly to its core. Third, the call goes through a variable that is assigned, so the keywords are matched when the call runs.
-        eval(|mc| keyword_app(mc, keyword_lambda(mc), &args), |mc, result| assert_eq!(result.map(|v| items(mc, v)), expect, "written {args:?}"));
-        eval(|mc| letrec(vec![(10, keyword_lambda(mc))], keyword_app(mc, var(10), &args)), |mc, result| assert_eq!(result.map(|v| items(mc, v)), expect, "bound {args:?}"));
-        eval(
-            |mc| letrec(vec![(10, keyword_lambda(mc))], seq(11, set(10, var(10)), keyword_app(mc, var(10), &args))),
-            |mc, result| assert_eq!(result.map(|v| items(mc, v)), expect, "assigned {args:?}"),
-        );
-    }
-    // If every keyword of a procedure has a default, a plain call can omit the keywords.
-    fn defaulted<'gc>(mc: &Mutation<'gc>) -> Core<'gc> {
-        static NEXT: AtomicU32 = AtomicU32::new(1 << 22);
-        let params = vec![Formal { var: Var(0), keyword: None, default: None }, Formal { var: Var(1), keyword: Some(keyword(mc, "k")), default: Some(q(40)) }];
-        Core::OptionalLambda(OptionalLambda { id: NEXT.fetch_add(1, Ordering::Relaxed), params, rest: None, body: Box::new(add(var(0), var(1))), name: None, at: None })
-    }
-    assert_eq!(number(|mc| letrec(vec![(10, defaulted(mc))], app(var(10), vec![q(2)]))), Ok(42));
-    assert_eq!(number(|mc| let_(vec![(10, defaulted(mc))], app(var(10), vec![q(2)]))), Ok(42));
-    assert_eq!(number(|mc| letrec(vec![(10, defaulted(mc))], keyword_app(mc, var(10), &[(Some("k"), 1), (None, 2)]))), Ok(3));
-    assert_eq!(number(|mc| letrec(vec![(10, defaulted(mc))], app(var(10), vec![]))), Err(Fault::Arity));
-}
-
-#[test]
-fn malformed_optional_lambdas_and_keyword_calls_dont_compile() {
+fn malformed_optional_lambdas_dont_compile() {
     fn f<'gc>(id: u32, params: Vec<Formal<'gc>>, body: Core<'gc>) -> Core<'gc> {
         Core::OptionalLambda(OptionalLambda { id, params, rest: Some(Var(9)), body: Box::new(body), name: None, at: None })
     }
-    fn formal<'gc>(var: u32, keyword: Option<Keyword<'gc>>, default: Option<Core<'gc>>) -> Formal<'gc> {
-        Formal { var: Var(var), keyword, default }
+    fn formal<'gc>(var: u32, default: Option<Core<'gc>>) -> Formal<'gc> {
+        Formal { var: Var(var), default }
     }
     // A default refers only to the parameters before it, not to its own parameter, a later one or the rest parameter.
     for seen in [0, 1, 2, 9] {
-        let got = error(|_| f(0, vec![formal(0, None, Some(var(seen))), formal(1, None, Some(q(1))), formal(2, None, Some(q(2)))], q(0)));
+        let got = error(|_| f(0, vec![formal(0, Some(var(seen))), formal(1, Some(q(1))), formal(2, Some(q(2)))], q(0)));
         assert_eq!(got, CompileError::Unbound(Var(seen)));
     }
-    assert_eq!(number(|_| app(f(0, vec![formal(0, None, None), formal(1, None, Some(var(0)))], add(var(0), var(1))), vec![q(4)])), Ok(8));
-    assert_eq!(error(|_| f(7, vec![formal(0, None, Some(q(1))), formal(1, None, None)], q(0))), CompileError::Formals(7));
-    assert_eq!(error(|mc| f(8, vec![formal(0, Some(keyword(mc, "k")), None), formal(1, Some(keyword(mc, "k")), None)], q(0))), CompileError::Formals(8));
-    assert_eq!(error(|_| f(0, vec![formal(0, None, None), formal(0, None, Some(q(1)))], q(0))), CompileError::Rebound(Var(0)));
-    assert_eq!(error(|mc| keyword_app(mc, q(0), &[(Some("k"), 1), (None, 2), (Some("k"), 3)])), CompileError::SameKeyword);
-}
-
-#[test]
-fn keyword_call_arguments_are_evaluated_as_written() {
-    // (letrec ([f (lambda (#:a a #:b b c) 0)]) (let ([log (box '())]) (f #:b (note 1) (note 2) #:a (note 3)) (unbox log))), where `note` conses onto the log.
-    fn noted<'gc>(n: i64) -> Core<'gc> {
-        prim(SetBox, vec![var(20), prim(Cons, vec![q(n), prim(Unbox, vec![var(20)])])])
-    }
-    eval(
-        |mc| {
-            fn formal<'gc>(mc: &Mutation<'gc>, var: u32, name: Option<&str>) -> Formal<'gc> {
-                Formal { var: Var(var), keyword: name.map(|name| keyword(mc, name)), default: None }
-            }
-            let f = OptionalLambda { id: 1 << 23, params: vec![formal(mc, 0, Some("a")), formal(mc, 1, Some("b")), formal(mc, 2, None)], rest: None, body: Box::new(q(0)), name: None, at: None };
-            fn arg<'gc>(mc: &Mutation<'gc>, name: Option<&str>, number: i64) -> Arg<'gc> {
-                Arg { keyword: name.map(|name| keyword(mc, name)), value: noted(number) }
-            }
-            let call = Core::KeywordApp(Box::new(var(10)), vec![arg(mc, Some("b"), 1), arg(mc, None, 2), arg(mc, Some("a"), 3)], None);
-            letrec(vec![(10, Core::OptionalLambda(f))], let_(vec![(20, prim(MakeBox, vec![Core::Quote(Value::NULL)]))], seq(21, call, prim(Unbox, vec![var(20)]))))
-        },
-        |mc, result| assert_eq!(result.map(|v| items(mc, v)), Ok(vec![3, 2, 1])),
-    );
+    assert_eq!(number(|_| app(f(0, vec![formal(0, None), formal(1, Some(var(0)))], add(var(0), var(1))), vec![q(4)])), Ok(8));
+    assert_eq!(error(|_| f(7, vec![formal(0, Some(q(1))), formal(1, None)], q(0))), CompileError::Formals(7));
+    assert_eq!(error(|_| f(0, vec![formal(0, None), formal(0, Some(q(1)))], q(0))), CompileError::Rebound(Var(0)));
 }
 
 #[test]
@@ -1465,13 +1387,13 @@ fn items_refer_to_the_module_by_name() {
             Core::Global(name, SyntaxSpan::default())
         }
         let lib = exporting_with(mc, &[], vec![("plus", lambda(&[0, 1], None, add(var(0), var(1))), false)]);
-        // (define g (lambda () (f 1 #:k 2))), which calls the core of `f` although `f` is defined later.
-        // (define f (lambda (a #:k [k 10]) (plus a k)))
+        // (define g (lambda () (f 1 2))), which calls `f` although `f` is defined later.
+        // (define f (lambda (a [k 10]) (plus a k)))
         // (define x (g))
         // (set! x (plus x (f 5)))
         // x
-        let call = Core::KeywordApp(Box::new(global(f)), vec![Arg { keyword: None, value: q(1) }, Arg { keyword: Some(keyword(mc, "k")), value: q(2) }], None);
-        let params = vec![Formal { var: Var(0), keyword: None, default: None }, Formal { var: Var(1), keyword: Some(keyword(mc, "k")), default: Some(q(10)) }];
+        let call = app(global(f), vec![q(1), q(2)]);
+        let params = vec![Formal { var: Var(0), default: None }, Formal { var: Var(1), default: Some(q(10)) }];
         let body = app(global(plus), vec![var(0), var(1)]);
         let made = Core::OptionalLambda(OptionalLambda { id: 0, params, rest: None, body: Box::new(body), name: None, at: None });
         let assign = Core::SetGlobal(x, Box::new(app(global(plus), vec![global(x), app(global(f), vec![q(5)])])), SyntaxSpan::default());
@@ -1494,7 +1416,7 @@ fn items_refer_to_the_module_by_name() {
         }
         assert_eq!(last, fix(3 + 15));
 
-        // An unbound name is an error located at the name. So is an assignment to an import or to a keyword procedure.
+        // An unbound name is an error located at the name. So is an assignment to an import.
         let span = SyntaxSpan::default();
         fn misuse(span: SyntaxSpan<'_>, kind: GlobalError) -> CompileError {
             CompileError::Global { kind, start: span.start(), end: span.end() }
@@ -1502,7 +1424,6 @@ fn items_refer_to_the_module_by_name() {
         assert_eq!(builder.compile_item(mc, 5, Item::Expr(global(name(mc, symbols, "nothing")))).unwrap_err(), misuse(span, GlobalError::Unbound));
         assert_eq!(builder.compile_item(mc, 5, Item::Expr(app(global(name(mc, symbols, "nothing")), vec![]))).unwrap_err(), misuse(span, GlobalError::Unbound));
         assert_eq!(builder.compile_item(mc, 5, Item::Expr(Core::SetGlobal(plus, Box::new(q(1)), span))).unwrap_err(), misuse(span, GlobalError::Immutable));
-        assert_eq!(builder.compile_item(mc, 5, Item::Expr(Core::SetGlobal(f, Box::new(q(1)), span))).unwrap_err(), misuse(span, GlobalError::Immutable));
         assert_eq!(Compiler::DEFAULT.compile_core(mc, None, &global(x)).unwrap_err(), misuse(span, GlobalError::Unbound));
     });
 }

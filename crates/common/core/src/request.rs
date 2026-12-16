@@ -82,10 +82,6 @@ named! {
         /// procedure `thunk` as its body. Returns `co`. If an `after` thunk raises with no handler, the
         /// value is raised at the call site, and `co` is still made pending with the new body.
         Reset = "co/reset",
-        /// `(keyword-apply f kws vals arg ... list)`: calls `f` with keyword arguments defined by sorted symbol
-        /// list `kws` and matching value list `vals`, followed by positional arguments `arg ...` and the
-        /// unpacked elements of `list`. See `ragwort_bytecode_vm::keyword`.
-        KeywordApply = "keyword-apply",
         /// `(debug-info [co] level options)` or `(debug-info procedure options)`: returns what a level of a task's stack runs, or
         /// what a procedure is, one value for each letter of `options`, as Luau's `debug.info` does. The module `debug` describes the levels.
         DebugInfo = "debug-info",
@@ -106,7 +102,6 @@ impl Request {
             Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
             Request::Resume | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
-            Request::KeywordApply => AtLeast(4),
             Request::DebugInfo => Range { min: 2, max: 3 },
             Request::DebugTraceback => Range { min: 0, max: 3 },
         }
@@ -129,7 +124,7 @@ impl Request {
     /// The others are spread with `apply` of their procedure, so backends need no spread path for them.
     #[inline]
     pub fn spreads(self) -> bool {
-        matches!(self, Request::Apply | Request::KeywordApply | Request::Resume | Request::Yield | Request::DebugInfo | Request::DebugTraceback)
+        matches!(self, Request::Apply | Request::Resume | Request::Yield | Request::DebugInfo | Request::DebugTraceback)
     }
 
     /// Returns the number of leading operands the request reads itself. The operands after them are passed on to a procedure or returned.
@@ -146,7 +141,7 @@ impl Request {
             | Request::Resume
             | Request::Close => 1,
             Request::Receive | Request::Take | Request::ResumeError | Request::Reset => 2,
-            Request::WithMark | Request::KeywordApply => 3,
+            Request::WithMark => 3,
         }
     }
 }

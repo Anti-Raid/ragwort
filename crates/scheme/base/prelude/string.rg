@@ -118,14 +118,28 @@
 (define string-suffix? (lambda (s suffix) (rg/intr string-suffix? s suffix)))
 (define string-contains? (lambda (s part) (rg/intr string-contains? s part)))
 
-; `string-split` and `string-trim` work as in Racket. `sep` is a string, or #f to mean whitespace.
+; `string-split` and `string-trim` work as in Racket, with Racket's keyword options as positional arguments after `sep`, in the order
+; below. `sep` is a string, or #f to mean whitespace.
+; `(string-split s [sep #f] [trim? #t] [repeat? #f])`
 (define string-split
-  (lambda (s [sep #f] #:trim? [trim? #t] #:repeat? [repeat? #f])
-    (rg/intr string-split s sep trim? repeat?)))
+  (case-lambda
+    ((s) (rg/intr string-split s #f #t #f))
+    ((s sep) (rg/intr string-split s sep #t #f))
+    ((s sep trim?) (rg/intr string-split s sep trim? #f))
+    ((s sep trim? repeat?) (rg/intr string-split s sep trim? repeat?))))
+; `(string-trim s [sep #f] [left? #t] [right? #t] [repeat? #f])`
 (define string-trim
-  (lambda (s [sep #f] #:left? [left? #t] #:right? [right? #t] #:repeat? [repeat? #f])
-    (rg/intr string-trim s sep left? right? repeat?)))
-(define string-replace (lambda (s from to #:all? [all? #t]) (rg/intr string-replace s from to all?)))
+  (case-lambda
+    ((s) (rg/intr string-trim s #f #t #t #f))
+    ((s sep) (rg/intr string-trim s sep #t #t #f))
+    ((s sep left?) (rg/intr string-trim s sep left? #t #f))
+    ((s sep left? right?) (rg/intr string-trim s sep left? right? #f))
+    ((s sep left? right? repeat?) (rg/intr string-trim s sep left? right? repeat?))))
+; `(string-replace s from to [all? #t])`
+(define string-replace
+  (case-lambda
+    ((s from to) (rg/intr string-replace s from to #t))
+    ((s from to all?) (rg/intr string-replace s from to all?))))
 (define string-find (lambda (s part . start) (rg/intr/apply string-find s part start)))
 (define string-find-last (lambda (s part . end) (rg/intr/apply string-find-last s part end)))
 

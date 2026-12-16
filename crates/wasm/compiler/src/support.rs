@@ -288,20 +288,6 @@ impl SupportModule {
         code.local_get(own.first).local_get(own.second);
         convention.call_runtime(code, Control::ApplyTarget);
         code.local_tee(own.packed).i64_const(0).i64_lt_s().if_(BlockType::Empty);
-        // -4: `KeywordProcedure` unwrapped `(plain, arguments)` into `Window.value` and `Window.values`.
-        code.local_get(own.packed).i64_const(-4).i64_eq().if_(BlockType::Empty);
-        self.window(code);
-        code.i64_load(self.memarg(WINDOW_VALUE)).local_set(own.first);
-        self.window(code);
-        code.i64_load(self.memarg(WINDOW_VALUES)).local_set(own.second);
-        code.br(2);
-        code.end();
-        // -3: custom `Condition` placed in `Window.value`.
-        code.local_get(own.packed).i64_const(-3).i64_eq().if_(BlockType::Empty);
-        self.window(code);
-        code.i64_load(self.memarg(WINDOW_VALUE));
-        convention.control_call(code, Control::Raise);
-        code.end();
         code.local_get(own.packed).i64_const(-1).i64_eq().if_(BlockType::Empty);
         // A continuation receives one argument as its value, and any other count as that many values.
         code.local_get(own.first);

@@ -30,7 +30,7 @@ pub struct Snapshot<'gc> {
 
 impl<'id> L2<'id, '_> {
     /// Returns the lambda that the code at `root` stores in module variable `slot`, if it stores one. The store is `root` or in the
-    /// `let`s and sequences that `root` starts with, as a keyword procedure stores its core lambda and a struct form its procedures.
+    /// `let`s and sequences that `root` starts with, as a struct form stores its procedures.
     pub(crate) fn stored(&self, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {
         let mut todo = vec![root];
         let mut fixed = HashMap::default();

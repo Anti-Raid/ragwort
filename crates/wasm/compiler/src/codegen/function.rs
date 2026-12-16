@@ -742,7 +742,6 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn request_call(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], spread: bool, tail: bool) -> Result<(), CompileError> {
         match request {
             Request::Apply => self.apply_call(code, args, spread),
-            Request::KeywordApply => self.keyword_apply_call(code, args, spread),
             Request::Raise => {
                 let [value] = args else {
                     self.raise_fault(code, Fault::Arity);
@@ -866,43 +865,6 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         } else {
             self.convention.control_call(code, Control::Apply);
         }
-    }
-
-    /// Emits `(keyword-apply f kws vals arg ... rest)` (or spread `(rg/req/apply keyword-apply ...)`) as a tail call.
-    fn keyword_apply_call(&self, code: &mut InstructionSink<'_>, args: &[Val], spread: bool) {
-        if spread {
-            let Some((&tail_list, leading)) = args.split_last() else {
-                self.raise_fault(code, Fault::Arity);
-                return;
-            };
-            code.local_get(self.local(tail_list)).local_set(self.wide);
-            for &arg in leading.iter().rev() {
-                code.local_get(self.local(arg)).local_get(self.wide);
-                self.convention.call_runtime(code, Control::Cons);
-                code.local_set(self.wide);
-                self.raise_on_error(code, self.wide);
-            }
-            code.local_get(self.wide);
-            self.convention.control_call(code, Control::KeywordApplySpread);
-            return;
-        }
-        if args.len() < 4 {
-            self.raise_fault(code, Fault::Arity);
-            return;
-        }
-        let (&tail_list, leading) = args[3..].split_last().expect("args.len() >= 4");
-        code.local_get(self.local(tail_list)).local_set(self.wide);
-        for &arg in leading.iter().rev() {
-            code.local_get(self.local(arg)).local_get(self.wide);
-            self.convention.call_runtime(code, Control::Cons);
-            code.local_set(self.wide);
-            self.raise_on_error(code, self.wide);
-        }
-        code.local_get(self.local(args[0]))
-            .local_get(self.local(args[1]))
-            .local_get(self.local(args[2]))
-            .local_get(self.wide);
-        self.convention.control_call(code, Control::KeywordApply);
     }
 
     /// Packs `vals` (or `leading...` + spread `tail_list`) into `self.wide` (single value or `Value::VALUES` with the

@@ -26,7 +26,7 @@ use crate::step::Step;
 use crate::step::Helpers;
 use crate::host::{Args, HostLib, Hosting, VmCx};
 use crate::module::{HostArgs, Reply};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, Hints, HINT_WAYS, KeywordProcedure, KeywordProcedureFields, ModuleFields, Struct, StructFields, Task, TaskFields};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Continuation, ContinuationFields, Frames, HINT_KEY, Hints, HINT_WAYS, ModuleFields, Struct, StructFields, Task, TaskFields};
 use crate::prompts::{self, Delimited};
 use crate::segments::{self, Chains};
 use crate::{Clauses, Context, Control, Fault, Loaded, Op, Procedure, Request, coroutine};
@@ -79,8 +79,6 @@ impl<'gc> Regs<'gc> {
 /// The maximum number of leading arguments for which the inner loop lays out a first-class `apply` as a call.
 const LEADING: usize = 4;
 
-/// The maximum number of keywords a procedure can accept for the inner loop to lay out a `keyword-apply` to it as a call.
-const KEYWORDS: usize = 8;
 
 /// The reason the inner execution loop suspended or exited.
 pub(crate) enum Exit<'gc> {
@@ -376,22 +374,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
         Ok(())
     }
 
-    /// Returns whether `closure` takes `argc` arguments followed by the elements of `rest`. Returns `false` if `rest` is not a list.
-    ///
-    /// Most calls pass exactly the parameters of the closure in registers, which one comparison finds out.
-    #[inline(always)]
-    fn takes(&self, closure: Gc<'gc, Closure>, argc: u8, rest: Value<'gc>) -> bool {
-        let mc = self.cx.mc;
-        let exact = rest == Value::NULL && closure.code(mc).is_some_and(|code| code.arity(mc) == i64::from(argc));
-        exact || Self::takes_slow(mc, closure, argc, rest)
-    }
-
-    #[inline(never)]
-    fn takes_slow(mc: &Mutation<'gc>, closure: Gc<'gc, Closure>, argc: u8, rest: Value<'gc>) -> bool {
-        let given = Pairs::new(mc).list_len(rest).map(|listed| listed + u64::from(argc));
-        closure.code(mc).zip(given).is_some_and(|(code, given)| matches!(Linkage(mc).clause_for(code, given), Ok(Some(_))))
-    }
-
     /// Puts values that the last call left in registers into a list, for the code outside the loop.
     fn listed(&mut self) -> Result<(), Fault> {
         if self.cx.acc != Value::VALUES {
@@ -500,13 +482,12 @@ impl<'s, 'gc> Run<'s, 'gc> {
         self.enter(frame, self.fp, closure, call, link)
     }
 
-    /// Resolves the target closure of `call`. A keyword procedure called without keywords resolves
-    /// to its plain closure. Any other non-closure target exits to the outer loop for invocation.
+    /// Resolves the target closure of `call`. Any other target exits to the outer loop for invocation.
     #[inline(always)]
     fn closure(&self, call: Call<'gc>, tail: bool) -> Result<Gc<'gc, Closure>, Exit<'gc>> {
         match self.cx.frame.get(call.base).downcast::<Closure>(self.cx.mc) {
             Some(closure) => Ok(closure),
-            None => self.plain(call, tail),
+            None => Err(Exit::Call { base: call.base, argc: call.argc, rest: call.rest, tail }),
         }
     }
 
@@ -528,25 +509,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
         // The continuation replaces the frames of the loop. The value returns to it, as from the bottom frame.
         self.cx.acc = frame.get(base + 1);
         self.underflow()
-    }
-
-    /// Resolves a positional call to a keyword procedure into its plain closure (overwriting
-    /// register `base` so the frame holds the running closure). Exits to the outer loop if the
-    /// procedure has required keywords or the arity does not match so error reporting names the
-    /// keyword procedure.
-    #[inline(never)]
-    fn plain(&self, call: Call<'gc>, tail: bool) -> Result<Gc<'gc, Closure>, Exit<'gc>> {
-        let (mc, frame) = (self.cx.mc, self.cx.frame);
-        let (base, argc, rest) = (call.base, call.argc, call.rest);
-        let exit = Exit::Call { base, argc, rest, tail };
-        let Some(keyed) = frame.get(base).downcast::<KeywordProcedure>(mc) else { return Err(exit) };
-        let plain = keyed.plain(mc);
-        let Some(closure) = plain.downcast::<Closure>(mc) else { return Err(exit) };
-        if !self.takes(closure, argc, rest) {
-            return Err(exit);
-        }
-        frame.set(base, plain);
-        Ok(closure)
     }
 
     /// Binds arguments for `closure` in `frame` at `fp`, records its return `link`, and begins executing

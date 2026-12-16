@@ -36,28 +36,12 @@ fn a_procedure_that_another_procedure_calls_reports_its_arguments() {
 }
 
 #[test]
-fn a_keyword_procedure_reports_its_positional_arguments() {
-    let k = "(define (k a #:size [size 1]) a)";
-    assert_eq!(raised(&format!("{k} (k 1 2)")), "k: wrong number of arguments (expected 1, got 2)");
-    assert_eq!(raised(&format!("{k} (k)")), "k: wrong number of arguments (expected 1, got 0)");
-    assert_eq!(raised(&format!("{k} (k 1 2 #:size 3)")), "k: wrong number of arguments (expected 1, got 2)");
-    assert_eq!(raised(&format!("{k} (k #:size 3)")), "k: wrong number of arguments (expected 1, got 0)");
-    assert_eq!(raised(&format!("{k} (+ 1 (k 1 2 #:size 3))")), "k: wrong number of arguments (expected 1, got 2)");
-    assert_eq!(raised(&format!("{k} (apply k '(1 2 3))")), "k: wrong number of arguments (expected 1, got 3)");
-    assert_eq!(raised(&format!("{k} (define (h f) (f 1 2)) (h k)")), "k: wrong number of arguments (expected 1, got 2)");
-    assert_eq!(raised(&format!("{k} (keyword-apply k '(#:size) '(3) 1 '(2 3))")), "k: wrong number of arguments (expected 1, got 3)");
-    // A procedure with a required keyword has no closure for a call without keywords.
-    let q = "(define (q a #:size size #:tone [tone 0] #:zest [zest 0]) a)";
-    assert_eq!(raised(&format!("{q} (q 1 2 #:size 3)")), "q: wrong number of arguments (expected 1, got 2)");
-    assert_eq!(raised(&format!("{q} (q #:size 3 #:zest 4)")), "q: wrong number of arguments (expected 1, got 0)");
-    assert_eq!(raised(&format!("{q} (keyword-apply q '(#:size) '(3) '(1 2 3))")), "q: wrong number of arguments (expected 1, got 3)");
-    // A missing keyword is reported before the number of arguments.
-    assert_eq!(raised(&format!("{q} (q 1 2)")), "missing required keyword: #:size");
-    // Optional and rest parameters beside keywords.
-    assert_eq!(raised("(define (o a [b 2] #:size [size 1]) a) (o 1 2 3)"), "o: wrong number of arguments (expected 1 to 2, got 3)");
-    assert_eq!(raised("(define (o a [b 2] #:size [size 1]) a) (o #:size 5)"), "o: wrong number of arguments (expected 1 to 2, got 0)");
-    assert_eq!(raised("(define (r a #:size [size 1] . more) a) (r #:size 5)"), "r: wrong number of arguments (expected at least 1, got 0)");
-    assert_eq!(eval("(define (r a #:size [size 1] . more) (list a size more)) (list (r 1) (r 1 2 3 #:size 9) (apply r 1 '(2)))"), "((1 1 ()) (1 9 (2 3)) (1 1 (2)))");
+fn a_procedure_with_optional_parameters_reports_its_range() {
+    assert_eq!(raised("(define (o a [b 2]) a) (o 1 2 3)"), "o: wrong number of arguments (expected 1 to 2, got 3)");
+    assert_eq!(raised("(define (o a [b 2]) a) (o)"), "o: wrong number of arguments (expected 1 to 2, got 0)");
+    assert_eq!(raised("(define (o a [b 2]) a) (apply o '(1 2 3))"), "o: wrong number of arguments (expected 1 to 2, got 3)");
+    assert_eq!(raised("(define (r a [b 1] . more) a) (r)"), "r: wrong number of arguments (expected at least 1, got 0)");
+    assert_eq!(eval("(define (r a [b 1] . more) (list a b more)) (list (r 1) (r 1 9 2 3) (apply r 1 '(2)))"), "((1 1 ()) (1 9 (2 3)) (1 2 ()))");
 }
 
 #[test]

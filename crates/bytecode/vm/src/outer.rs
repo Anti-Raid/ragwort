@@ -8,7 +8,7 @@ use ragwort_common_types::pair::{Pair, Pairs};
 use crate::requests::Execute;
 use crate::passed::{Passed, Taken};
 use crate::frame::{ARGS, CLOSURE, Link, Linkage, MAX_ARGS};
-use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, Continuation, KeywordProcedure, Native, NativeFields, Task, TaskFields};
+use crate::objects::{Bytecode, BytecodeFields, Closure, ClosureFields, Condition, ConditionFields, Continuation, Native, NativeFields, Task, TaskFields};
 use crate::run::{Bind, Exit, HostThen, Refused, Regs};
 use crate::segments::{Chains, Resume, Segments};
 use ragwort_common_core::runner::Outcome;
@@ -18,7 +18,6 @@ use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_core::failure::Operation;
 use crate::{Fault, Fuel, GuardRange, Request, coroutine};
-use crate::keyword::KeywordCalls;
 use crate::coroutine::Coroutine;
 use crate::prompts::Delimited;
 use crate::machine::Entry;
@@ -544,9 +543,6 @@ impl<'a, 'gc> Outer<'a, 'gc> {
     fn apply(&mut self, procedure: Value<'gc>, args: Passed<'gc>) -> Result<Next<'gc>, Fault> {
         if let Some(continuation) = procedure.downcast::<Continuation>(self.mc()) {
             return self.go_to(continuation, args).map(Next::Then);
-        }
-        if let Some(callee) = procedure.downcast::<KeywordProcedure>(self.mc()) {
-            return KeywordCalls(self.mc()).positional(callee, args).map(Next::Then);
         }
         self.start(procedure, args)?;
         Ok(Next::Step(None))

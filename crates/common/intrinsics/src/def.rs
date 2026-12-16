@@ -11,8 +11,7 @@ use crate::Intrinsic;
 use crate::simplify::Rule;
 
 /// Backend-specific object classification needed by intrinsics that inspect procedure, coroutine, or continuation values
-/// (`type-of`, `kind-index`, `kind-in?`, `procedure?`, `coroutine?`, `continuation?`, `keyword-procedure`,
-/// `procedure-keywords`).
+/// (`type-of`, `kind-index`, `kind-in?`, `procedure?`, `coroutine?`, `continuation?`).
 pub trait IntrinsicBackend {
     /// Returns the object kind table starting at [`ragwort_common_core::objects::Common::BASE`], passed to [`Kind::of_in`].
     fn kinds() -> &'static [Kind];
@@ -360,8 +359,6 @@ impl Intrinsic {
                 | Intrinsic::IsProcedure
                 | Intrinsic::IsCoroutine
                 | Intrinsic::IsContinuation
-                | Intrinsic::MakeKeywordProcedure
-                | Intrinsic::ProcedureKeywords
         )
     }
 

@@ -719,7 +719,7 @@ fn keywords_are_interned_values() {
                       (keyword->string '#:when) (equal? '(#:x 1) '(#:x 1)) (string->keyword \"two words\"))";
     assert_eq!(eval(text), "(#:when #t #f #t #t \"when\" #t #:|two words|)");
     // As in Racket, a keyword isn't an expression by itself.
-    assert_eq!(eval_in(&mut arena(), "(list #:when 1)"), Ok(Err(Fault::Keyword)));
+    assert_eq!(error("(list #:when 1)"), (ExpandErrorKind::BadSyntax, "#:when"));
 }
 
 #[test]
@@ -1078,11 +1078,9 @@ fn core_has_small_helpers() {
                   (define (g x) (if (eq? x (void)) 'void 'other))
                   (list (f (void)) (f 1) (g (void)) (g '()) (void? (if #f #f)))";
     assert_eq!(eval(tested), "((#<void> #f #t) (no #f) void other #t)");
-    // The order of keywords is the order that `keyword-apply` wants.
-    let ordered = "(define (f #:a a #:b b) (list a b))
-                   (list (keyword<? '#:a '#:b) (keyword<? '#:b '#:a) (keyword<? '#:a '#:a) (keyword<? '#:a '#:ab '#:b) (keyword<? '#:a '#:c '#:b)
-                         (keyword-apply f '(#:a #:b) '(1 2) '()))";
-    assert_eq!(eval(ordered), "(#t #f #f #t #f (1 2))");
+    // Keywords are ordered by name.
+    let ordered = "(list (keyword<? '#:a '#:b) (keyword<? '#:b '#:a) (keyword<? '#:a '#:a) (keyword<? '#:a '#:ab '#:b) (keyword<? '#:a '#:c '#:b))";
+    assert_eq!(eval(ordered), "(#t #f #f #t #f)");
     assert_eq!(eval("(guard (e (#t (error-object-kind e))) (keyword<? '#:a 'b))"), "wrong-type");
     // A composition of thunks is called with no arguments.
     assert_eq!(eval("(list ((compose (lambda (x) (+ x 1)) (lambda () 41))) ((compose car list) 1 2) ((compose (lambda (a b) (+ a b)) (lambda () (values 1 2)))))"), "(42 1 3)");
@@ -1366,18 +1364,18 @@ fn strings_past_the_basics() {
     assert_eq!(eval(places), "(2 3 #f 0 3 2 #f 2)");
     assert_eq!(eval_in(&mut arena(), "(string-find \"abc\" \"a\" 9)"), Ok(Err(Fault::Str(ragwort_common_types::string::StrError::OutOfRange))));
     let split = "(list (string-split \"  a b  c \") (string-split \"\") (string-split \"a,b,,c\" \",\") (string-split \",a,\" \",\")
-                       (string-split \"a,,b\" \",\" #:repeat? #t) (string-split \" a b \" #:trim? #f) (string-split \",a,\" \",\" #:trim? #f) (string-split \"a\" \",\"))";
+                       (string-split \"a,,b\" \",\" #t #t) (string-split \" a b \" #f #f) (string-split \",a,\" \",\" #f) (string-split \"a\" \",\"))";
     assert_eq!(eval(split), r#"(("a" "b" "c") () ("a" "b" "" "c") ("a") ("a" "b") ("" "a" "b" "") ("" "a" "") ("a"))"#);
-    let trimmed = "(list (string-trim \"  hi  \") (string-trim \"  hi  \" #:left? #f) (string-trim \"  hi  \" #:right? #f) (string-trim \"--hi--\" \"-\")
-                         (string-trim \"--hi--\" \"-\" #:repeat? #t) (string-trim \"aaa\" \"a\" #:repeat? #t))";
+    let trimmed = "(list (string-trim \"  hi  \") (string-trim \"  hi  \" #f #f) (string-trim \"  hi  \" #f #t #f) (string-trim \"--hi--\" \"-\")
+                         (string-trim \"--hi--\" \"-\" #t #t #t) (string-trim \"aaa\" \"a\" #t #t #t))";
     assert_eq!(eval(trimmed), r#"("hi" "  hi" "hi  " "-hi-" "hi" "")"#);
-    let replaced = "(list (string-replace \"a-b-c\" \"-\" \"+\") (string-replace \"a-b-c\" \"-\" \"+\" #:all? #f) (string-replace \"abc\" \"\" \"-\")
+    let replaced = "(list (string-replace \"a-b-c\" \"-\" \"+\") (string-replace \"a-b-c\" \"-\" \"+\" #f) (string-replace \"abc\" \"\" \"-\")
                           (string-replace \"abc\" \"x\" \"y\") (string-replace \"aaa\" \"aa\" \"b\"))";
     assert_eq!(eval(replaced), r#"("a+b+c" "a+b-c" "-a-b-c-" "abc" "ba")"#);
     assert_eq!(eval_in(&mut arena(), "(string->vector \"abc\" 2 1)"), Ok(Err(Fault::OutOfRange)));
     assert_eq!(eval_in(&mut arena(), "(make-string -1)"), Ok(Err(Fault::OutOfRange)));
     assert_eq!(eval_in(&mut arena(), "(utf8->string #u8(104 255))"), Ok(Err(Fault::Str(ragwort_common_types::string::StrError::NotUtf8))));
-    assert_eq!(eval_in(&mut arena(), "(string-trim \"a\" #:bogus 1)"), Ok(Err(Fault::Keyword)));
+    assert_eq!(eval_in(&mut arena(), "(string-trim \"a\" #f #t #t #f 1)"), Ok(Err(Fault::Arity)));
     for wrong in ["(list->string '(1))", "(string-split \"a\" 'x)", "(string-upcase 1)", "(vector->string #(1))", "(string-prefix? \"a\" 1)"] {
         assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
     }
@@ -2040,45 +2038,15 @@ fn optional_parameters_take_defaults() {
 }
 
 #[test]
-fn keyword_arguments_go_by_name() {
-    let text = "(define (g #:x x #:y [y 10] . r) (list x y r)) (list (g #:x 1) (g 5 #:y 2 #:x 1) (g 7 8 #:x 0))";
-    assert_eq!(eval(text), "((1 10 ()) (1 2 (5)) (0 10 (7 8)))");
-    assert_eq!(eval("(define (h a #:k [k (+ a 1)]) (list a k)) (list (h 1) (h 1 #:k 9) (h 2))"), "((1 2) (1 9) (2 3))");
-    assert_eq!(eval("(let () (define (z #:a a #:b b) (- a b)) (list (z #:b 1 #:a 10) (z #:a 1 #:b 10)))"), "(9 -9)");
-    // Arguments run in the order they're written, whatever order the keywords sort in.
-    assert_eq!(eval("(define (k #:b b #:a a) (list a b)) (define out '()) (define (note x) (set! out (cons x out)) x) (k #:b (note 1) #:a (note 2)) out"), "(2 1)");
-    // A keyword procedure that isn't called by its definition's name is matched when it runs.
-    let text = "(define h (lambda (a #:k [k 0] . r) (list a k r))) (let ([p h]) (list (p 1 #:k 2) (p 3 4 5) (apply p '(4)) (map p '(1 2))))";
-    assert_eq!(eval(text), "((1 2 ()) (3 0 (4 5)) (4 0 ()) ((1 0 ()) (2 0 ())))");
-    assert_eq!(eval("(define (r #:n n) (if (eqv? n 0) 'done (r #:n (- n 1)))) (r #:n 100000)"), "done");
-    assert_eq!(eval("(list (lambda (#:a a) a) (procedure? (lambda (#:a a) a)))"), "(#<procedure> #t)");
-    let mut arena = arena();
-    assert_eq!(eval_in(&mut arena, "(define (kf a #:k [k 1] #:m m) (list a k m))"), Ok(Ok("#<void>".into())));
-    assert_eq!(eval_in(&mut arena, "(list (kf 1 #:m 2) (kf 1 #:k 3 #:m 4))"), Ok(Ok("((1 1 2) (1 3 4))".into())));
-    assert_eq!(eval_in(&mut arena, "(kf 1)"), Ok(Err(Fault::Keyword)));
-    // A later load requires this one, so it calls the core itself: inlined, here.
-    assert_eq!(eval_in(&mut arena, "(define (small a #:k [k 1]) (+ a k)) (define (none) (small 1))"), Ok(Ok("#<void>".into())));
-    assert_eq!(eval_in(&mut arena, "(list (small 1) (small 1 #:k 5) (none) (map small '(1 2)) (kf 1 #:m 2 #:k 3))"), Ok(Ok("(2 6 2 (2 3) (1 3 2))".into())));
-    assert_eq!(eval_in(&mut arena, "(small 1 #:j 2)"), Ok(Err(Fault::Keyword)));
-    assert_eq!(eval_in(&mut arena, "(small)"), Ok(Err(Fault::Arity)));
-}
-
-#[test]
-fn keyword_mistakes_name_the_keyword() {
-    fn caught(text: &str) -> String {
-        eval(&format!("(guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) {text})"))
-    }
-    assert_eq!(caught("((lambda (#:a a) a) #:b 1)"), "(keyword (#:b))");
-    assert_eq!(caught("(let ([f (lambda (#:a a) a)]) (f))"), "(keyword (#:a))");
-    assert_eq!(caught("(define (f #:a a) a) (f #:a 1 2)"), "(arity (#<procedure f> 1))");
-    assert_eq!(caught("(car #:a 1)"), "(keyword (#:a))");
-    assert_eq!(caught("(keyword-apply list '(#:b #:a) '(1 2) '())"), "(keyword (#:a))");
-    assert_eq!(error("(define (f #:k k) k) (set! f 1)"), (Immutable, "f"));
-    assert_eq!(eval("(let () (define (f #:k k) k) (define g f) (set! f (lambda (#:k k) (+ k 1))) (list (f #:k 1) (g #:k 1)))"), "(2 1)");
-    assert_eq!(error("(define (f #:k k) k) (f #:k 1 #:k 2)"), (Duplicate, "#:k"));
-    assert_eq!(error("(lambda (#:k a #:k b) 1)"), (Duplicate, "#:k"));
-    assert_eq!(error("(lambda (#:k) 1)"), (BadSyntax, "#:k"));
-    assert_eq!(error("(car #:k)"), (BadSyntax, "#:k"));
+fn keywords_are_not_arguments() {
+    // As in Racket, a keyword isn't an expression, and a call or a lambda has no keyword arguments.
+    assert_eq!(error("(car #:k)"), (ExpandErrorKind::BadSyntax, "#:k"));
+    assert_eq!(error("(define (f a) a) (f #:k 1)"), (ExpandErrorKind::BadSyntax, "#:k"));
+    assert_eq!(error("((lambda (a) a) #:k 1)"), (ExpandErrorKind::BadSyntax, "#:k"));
+    assert_eq!(error("(lambda (#:k a) 1)"), (ExpandErrorKind::BadSyntax, "#:k"));
+    assert_eq!(error("(lambda (#:k) 1)"), (ExpandErrorKind::BadSyntax, "#:k"));
+    // A quoted keyword is a value like any other.
+    assert_eq!(eval("(define (f a) a) (f '#:k)"), "#:k");
 }
 
 #[test]
@@ -2095,7 +2063,6 @@ fn apply_spreads_only_a_proper_list() {
         "(apply list 1 2 '(3 . 4))",
         "(apply (lambda (a . r) r) 1 2)",
         "(apply apply list 1 '(2 3))",
-        "(keyword-apply list '() '() 1 2)",
         "(apply + 1 '(2 . 3))",
         "(apply (lambda (x) x) 'x)",
         "(apply (lambda (x y) x) 1 '(2 . 3))",
@@ -2104,36 +2071,33 @@ fn apply_spreads_only_a_proper_list() {
         assert_eq!(caught(improper), "improper-list", "{improper}");
     }
     // Several values are not a list of arguments, however `apply` is reached. The call that would take them as one argument fails, and the error can be caught.
-    for values in ["(apply list (two))", "(a list (two))", "(a apply list (two))", "(a keyword-apply list '() '() (two))", "(a (lambda (x . r) r) 0 (two))"] {
+    for values in ["(apply list (two))", "(a list (two))", "(a apply list (two))", "(a (lambda (x . r) r) 0 (two))"] {
         assert_eq!(caught(values), "value-count", "{values}");
     }
     assert_eq!(caught("(call-with-values (lambda () (values 1 2 3)) (lambda (a . r) (list a r)))"), "(1 (2 3))");
 }
 
 #[test]
-fn calls_through_a_value_reach_keyword_procedures_and_apply() {
+fn calls_through_a_value_reach_optional_parameters_and_apply() {
     // `pick` hides each procedure from the compiler, so every call below is resolved while it runs.
-    let defs = "(define (greet name [mark 1] #:loud [loud #f]) (list name mark loud))
-                (define (needs #:key key) key)
-                (define (down n #:step [step 1]) (if (eqv? n 0) 0 (+ 1 ((pick 3) (- n step)))))
-                (define procs (vector greet needs apply down list))
+    let defs = "(define (greet name [mark 1] [loud #f]) (list name mark loud))
+                (define (down n [step 1]) (if (eqv? n 0) 0 (+ 1 ((pick 3) (- n step)))))
+                (define procs (vector greet greet apply down list))
                 (define (pick i) (vector-ref procs i))";
     fn caught(defs: &str, text: &str) -> String {
         eval(&format!("{defs} (guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) {text})"))
     }
-    // A keyword procedure called without keywords, in tail and non-tail position.
+    // A procedure with optional parameters, in tail and non-tail position.
     assert_eq!(caught(defs, "((pick 0) 7)"), "(7 1 #f)");
     assert_eq!(caught(defs, "(car ((pick 0) 7 8))"), "7");
-    assert_eq!(caught(defs, "((pick 0) 7 #:loud #t)"), "(7 1 #t)");
+    assert_eq!(caught(defs, "((pick 0) 7 1 #t)"), "(7 1 #t)");
     assert_eq!(caught(defs, "(apply (pick 0) 7 '(8))"), "(7 8 #f)");
     // Deep enough to continue on further stack segments.
     assert_eq!(caught(defs, "((pick 3) 100000)"), "100000");
-    // A call the procedure cannot take names the keyword procedure and the number of arguments.
-    for (wrong, given) in [("((pick 0))", 0), ("(car ((pick 0) 1 2 3))", 3), ("(apply (pick 0) '())", 0), ("((pick 2) (pick 0) '(1 2 3))", 3)] {
+    // A call the procedure cannot take names the procedure and the number of arguments.
+    for (wrong, given) in [("((pick 0))", 0), ("(car ((pick 0) 1 2 3 4))", 4), ("(apply (pick 0) '())", 0), ("((pick 2) (pick 0) '(1 2 3 4))", 4)] {
         assert_eq!(caught(defs, wrong), format!("(arity (#<procedure greet> {given}))"), "{wrong}");
     }
-    assert_eq!(caught(defs, "((pick 1))"), "(keyword (#:key))");
-    assert_eq!(caught(defs, "((pick 2) (pick 1) '())"), "(keyword (#:key))");
     // The first-class `apply`, in tail and non-tail position.
     assert_eq!(caught(defs, "((pick 2) (pick 4) '(1 2))"), "(1 2)");
     assert_eq!(caught(defs, "(car ((pick 2) (pick 0) '(7)))"), "7");
@@ -2264,38 +2228,6 @@ fn receiving_from_a_known_producer_keeps_its_order_and_checks() {
     for wrong in ["(call-with-values (lambda () (values 1 2 3)) (lambda (a b) a))", "(call-with-values (lambda () 5) (lambda (a b) a))", "(call-with-values (lambda () (two 1)) (lambda (a) a))", "(call-with-values (lambda () (values)) (lambda (a) a))"] {
         assert_eq!(caught(defs, wrong), "arity", "{wrong}");
     }
-}
-
-#[test]
-fn keyword_calls_through_a_value_match_while_they_run() {
-    // `pick` hides each procedure from the compiler, so the keywords of every call below are matched when the call runs.
-    let defs = "(define (none a) (list a))
-                (define (one a #:x [x 'dx]) (list a x))
-                (define (two a b #:x [x 'dx] #:y y) (list a b x y))
-                (define (four a #:p [p 1] #:q [q 2] #:r [r 3] #:s [s 4] . more) (list a p q r s more))
-                (define (nine #:a [a 1] #:b [b 2] #:c [c 3] #:d [d 4] #:e [e 5] #:f [f 6] #:g [g 7] #:h [h 8] #:i [i 9] z) (list a b c d e f g h i z))
-                (define procs (vector none one two four nine))
-                (define (pick i) (vector-ref procs i))";
-    fn caught(defs: &str, text: &str) -> String {
-        eval(&format!("{defs} (guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) {text})"))
-    }
-    // One, two and more accepted keywords, given in any order, in tail and non-tail position.
-    assert_eq!(caught(defs, "((pick 1) 1 #:x 2)"), "(1 2)");
-    assert_eq!(caught(defs, "(car ((pick 1) 1 #:x 2))"), "1");
-    assert_eq!(caught(defs, "((pick 2) 1 2 #:y 3)"), "(1 2 dx 3)");
-    assert_eq!(caught(defs, "((pick 2) #:y 3 1 #:x 4 2)"), "(1 2 4 3)");
-    assert_eq!(caught(defs, "((pick 3) 0 #:s 's #:q 'q)"), "(0 1 q 3 s ())");
-    assert_eq!(caught(defs, "(cdr ((pick 3) 0 5 6 7 #:r 'r #:p 'p))"), "(p 2 r 4 (5 6 7))");
-    assert_eq!(caught(defs, "((pick 4) #:i 'i 0 #:a 'a)"), "(a 2 3 4 5 6 7 8 i 0)");
-    // The arguments are evaluated in the order they are written.
-    assert_eq!(caught(defs, "(let* ((log '()) (note (lambda (x) (set! log (cons x log)) x))) (list ((pick 2) (note 1) #:y (note 2) (note 3) #:x (note 4)) (reverse log)))"), "((1 3 4 2) (1 2 3 4))");
-    // The errors are the ones the general path reports.
-    assert_eq!(caught(defs, "((pick 2) 1 2)"), "(keyword (#:y))");
-    assert_eq!(caught(defs, "((pick 2) 1 2 #:y 3 #:z 4)"), "(keyword (#:z))");
-    assert_eq!(caught(defs, "((pick 0) 1 #:x 2)"), "(keyword (#:x))");
-    assert_eq!(caught(defs, "((pick 1) #:x 2)"), "(arity (#<procedure one> 0))");
-    assert_eq!(caught(defs, "((pick 1) 1 2 #:x 2)"), "(arity (#<procedure one> 2))");
-    assert_eq!(caught(defs, "(5 1 #:x 2)"), "(keyword (#:x))");
 }
 
 #[test]
@@ -3387,7 +3319,7 @@ fn three_values_are_false() {
     assert_eq!(eval("(list (and 1 #none 2) (and #nil 1) (and 1 2 #f) (and 1 2) (and) (or #nil 5) (or #none #nil) (or #f #none) (or))"), "(#none #nil #f 2 #t 5 #nil #none #f)");
     assert_eq!(eval("(define (first-or x y) (or x y)) (define (both x y) (and x y)) (list (first-or #nil #none) (first-or #none 1) (both #none 1) (both 1 #nil) (both 1 2))"), "(#none 1 #none #nil 2)");
     // Procedures that take a flag or an optional value take any false value for "no".
-    assert_eq!(eval("(list (string-split \"a b  c\" #nil) (string-split \" a,b \" \",\" #:trim? #none) (string-replace \"aaa\" \"a\" \"b\" #:all? #nil))"), "((\"a\" \"b\" \"c\") (\" a\" \"b \") \"baa\")");
+    assert_eq!(eval("(list (string-split \"a b  c\" #nil) (string-split \" a,b \" \",\" #none) (string-replace \"aaa\" \"a\" \"b\" #nil))"), "((\"a\" \"b\" \"c\") (\" a\" \"b \") \"baa\")");
 }
 
 /// The compiler folds and reorders conditionals. With three false values it must not treat a false value as `#f`, and must still know what a test tells it.
@@ -3497,14 +3429,6 @@ fn large_groups_of_mutually_recursive_closures_compile() {
         let text = format!("(define (make n) {defines} (list {all})) ((car (make 100)) {})", size + 1);
         assert_eq!(eval(&text), "101", "{size}");
     }
-}
-
-#[test]
-fn keyword_apply_and_procedure_keywords() {
-    assert_eq!(eval("(keyword-apply (lambda (x #:b b #:a a) (list x a b)) '(#:a #:b) '(1 2) 0 '())"), "(0 1 2)");
-    assert_eq!(eval("(keyword-apply list '() '() 1 '(2 3))"), "(1 2 3)");
-    assert_eq!(eval("(call-with-values (lambda () (procedure-keywords (lambda (#:z z #:a [a 1]) z))) list)"), "((#:z) (#:a #:z))");
-    assert_eq!(eval("(call-with-values (lambda () (procedure-keywords car)) list)"), "(() ())");
 }
 
 #[test]
@@ -4011,10 +3935,10 @@ fn procedures_are_named_for_what_they_are_bound_to() {
     assert_eq!(eval("(let ([f (lambda (x) x)]) f)"), "#<procedure f>");
     assert_eq!(eval("(letrec ([even? (lambda (n) (if (= n 0) #t (odd? (- n 1))))] [odd? (lambda (n) (if (= n 0) #f (even? (- n 1))))]) even?)"), "#<procedure even?>");
     assert_eq!(eval("(let loop ([i 0]) (if (< i 1) loop 0))"), "#<procedure loop>");
-    assert_eq!(eval("(let () (define (opt a #:key [k 1]) a) opt)"), "#<procedure opt>");
+    assert_eq!(eval("(let () (define (opt a [k 1]) a) opt)"), "#<procedure opt>");
     assert_eq!(eval("(lambda (x) x)"), "#<procedure>");
     assert_eq!(eval("(list car string-length)"), "(#<procedure car> #<procedure string-length>)");
-    let top = "(define (greet a) a) (define (opt a #:key [k 1]) a) (struct point (x y)) (list greet opt point-x point (greet 1))";
+    let top = "(define (greet a) a) (define (opt a [k 1]) a) (struct point (x y)) (list greet opt point-x point (greet 1))";
     assert_eq!(eval_in(&mut arena(), top), Ok(Ok("(#<procedure greet> #<procedure opt> #<procedure point-x> #<procedure point> 1)".into())));
     // An arity error names the procedure that was called.
     assert_eq!(uncaught("(let () (define (greet a) a) (greet 1 2))"), "#<error wrong number of arguments #<procedure greet> 2>");

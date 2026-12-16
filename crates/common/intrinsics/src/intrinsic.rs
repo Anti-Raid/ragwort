@@ -727,10 +727,6 @@ pub enum Intrinsic {
     /// `(dot-set! v name owner value)`: sets `v.name` to `value` using the same lookup rules as `dot-ref`, inserting missing keys into tables and requiring mutable fields on structs. Flagged as [compiler-only](Intrinsic::is_compiler_only).
     #[op("dot-set!", 4, TRUTHY | COMPILER_ONLY)] DotSet,
     #[area(ControlArea::dispatch, backend)]
-    /// `(procedure-keywords f)`: returns a pair of two sorted lists. Its head lists the keywords
-    /// procedure `f` requires and its tail the keywords `f` accepts. Both are empty if `f` accepts
-    /// no keywords.
-    #[op("procedure-keywords", 1)] ProcedureKeywords,
     /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
     /// containing `message` and optional `irritants`, raised by standard `error`.
     #[op("make-error", ragwort_common_core::arity::Shape::at_least(1), TRUTHY)] MakeError,
@@ -740,19 +736,14 @@ pub enum Intrinsic {
     /// `(error-object-kind c)`: returns the fault kind symbol corresponding to condition `c` from
     /// [`Fault::KINDS`](crate::Fault::KINDS).
     #[op("error-object-kind", 1, TRUTHY)] ErrorObjectKind,
-    /// `(keyword-procedure plain core keywords required)`: constructs a keyword-accepting procedure
-    /// wrapper from a plain procedure, core implementation, list of accepted keywords, and list of
-    /// required keywords; see `ragwort_bytecode_vm::keyword`. Flagged as [compiler-only](Intrinsic::is_compiler_only):
-    /// the core takes the internal "unsupplied" value for an omitted keyword, which code must not see.
-    #[op("keyword-procedure", 4, COMPILER_ONLY)] MakeKeywordProcedure,
     /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to a multi-value return instead.
     #[op("values", -1, DISCARD)] Values,
     /// `(taken take index)`: the value at `index` of the values that the request `take` took. See `Request::Take`. It is
     /// [compiler-only](Intrinsic::is_compiler_only), and it never runs: the compiler reads the value from where the
     /// call left it.
     #[op("taken", 2, DISCARD | COMPILER_ONLY)] Taken,
-    /// `(procedure? x)`: returns `#t` if `x` is callable (a closure, continuation, or keyword
-    /// procedure), and `#f` otherwise.
+    /// `(procedure? x)`: returns `#t` if `x` is callable (a closure or a continuation), and `#f`
+    /// otherwise.
     #[op("procedure?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Procedure))] IsProcedure,
     /// `(continuation? x)`: returns `#t` if `x` is a continuation object,
     /// and `#f` otherwise.

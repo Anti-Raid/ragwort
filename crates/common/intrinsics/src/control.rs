@@ -10,33 +10,25 @@ use ragwort_common_core::HostContext;
 use crate::Fuel;
 use ragwort_common_core::failure::Failure;
 use crate::Fault;
-use crate::objects::{self, Condition, ConditionFields, KeywordProcedureFields};
+use crate::objects::{Condition, ConditionFields};
 
 use super::Operands;
 use crate::{Intrinsic, IntrinsicBackend};
 
 impl ControlArea {
-    /// Evaluates a multiple-value, keyword procedure, continuation or coroutine intrinsic on
+    /// Evaluates a multiple-value, continuation or coroutine intrinsic on
     /// `operands`.
     #[inline(never)]
     pub(super) fn control<'gc, B: IntrinsicBackend>(
         op: Intrinsic,
         mc: &Mutation<'gc>,
         operands: impl Operands<'gc>,
-        fuel: &mut Fuel,
     ) -> Result<Value<'gc>, Fault> {
         Ok(match op {
             Intrinsic::Values if operands.count() == 1 => operands.get(0),
             Intrinsic::Values => return Err(Fault::ValueCount),
             // The compiler never emits a call of it.
             Intrinsic::Taken => return Err(Fault::Malformed),
-            Intrinsic::MakeKeywordProcedure => {
-                let (plain, core) = (operands.get(0), operands.get(1));
-                if plain != Value::FALSE && !B::is_procedure(plain) || !B::is_procedure(core) {
-                    return Err(Fault::WrongType);
-                }
-                fuel.made(mc, Value::object(mc, objects::KeywordProcedure::new(mc, plain, core, operands.get(2), operands.get(3))?))
-            }
             Intrinsic::IsContinuation => Value::boolean(B::is_continuation(operands.get(0))),
             Intrinsic::IsCoroutine => Value::boolean(B::is_coroutine(operands.get(0))),
             Intrinsic::IsProcedure => Value::boolean(B::is_procedure(operands.get(0))),
@@ -58,36 +50,10 @@ impl ControlArea {
         operands: impl Operands<'gc>,
     ) -> Result<Value<'gc>, Fault> {
         match op {
-            Intrinsic::ProcedureKeywords => Self::run_control::<B>(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::ErrorObjectKind | Intrinsic::ErrorObjectMessage | Intrinsic::MakeError => Self::run_condition(op, cx.mc, operands, &mut *cx.fuel),
-            Intrinsic::Values | Intrinsic::Taken | Intrinsic::MakeKeywordProcedure | Intrinsic::IsContinuation | Intrinsic::IsCoroutine | Intrinsic::IsProcedure | Intrinsic::IsErrorObject => Self::control::<B>(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::Values | Intrinsic::Taken | Intrinsic::IsContinuation | Intrinsic::IsCoroutine | Intrinsic::IsProcedure | Intrinsic::IsErrorObject => Self::control::<B>(op, cx.mc, operands),
             _ => Err(Fault::Malformed),
         }
-    }
-
-    /// Evaluates a multiple-value, keyword procedure, continuation or coroutine intrinsic on
-    /// `operands`.
-    #[inline(always)]
-    fn run_control<'gc, B: IntrinsicBackend>(
-        op: Intrinsic,
-        mc: &Mutation<'gc>,
-        operands: impl Operands<'gc>,
-        fuel: &mut Fuel,
-    ) -> Result<Value<'gc>, Fault> {
-        Ok(match op {
-            Intrinsic::ProcedureKeywords => {
-                let procedure = operands.get(0);
-                if !B::is_procedure(procedure) {
-                    return Err(Fault::WrongType);
-                }
-                let (required, keywords) = match procedure.downcast::<objects::KeywordProcedure>(mc) {
-                    Some(keyed) => (keyed.required(mc), keyed.keywords(mc)),
-                    None => (Value::NULL, Value::NULL),
-                };
-                fuel.made(mc, Pairs::new(mc).cons(required, keywords)?.value(mc))
-            }
-            _ => return Err(Fault::Malformed),
-        })
     }
 
     /// Evaluates an error-object intrinsic on `operands`.

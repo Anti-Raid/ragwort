@@ -1,46 +1,25 @@
-//! Formals with optional and keyword parameters, as in Racket's `lambda`, and calls with
-//! keyword arguments. [`ragwort_common_front::keyword`] describes how both are compiled.
-//!
-//! A positional parameter `[x default]`, or a keyword one `#:k [x default]`, is optional; `x` or
-//! `#:k x` is required. Optional lambdas and keyword calls expand to [`Core::OptionalLambda`] and
-//! [`Core::KeywordApp`], which the compiler lowers to keyword procedures and direct core calls.
+//! Formals with optional parameters, as in Racket's `lambda`. A parameter `[x default]` is optional, and `x` is required. A lambda
+//! with optional parameters expands to [`Core::OptionalLambda`], which the compiler lowers to a plain lambda.
 
-use ragwort_common_front::keyword::{self, CallShape};
 use ragwort_common_expander::Expand;
 use ragwort_common_front::steps::Step;
-use ragwort_common_front::{Arg, Core, Formal, OptionalLambda, Position};
-use ragwort_common_types::symbol::Keyword;
+use ragwort_common_front::{Core, Formal, OptionalLambda, Position};
 
-use crate::expand::{Binding, Ex, Expander};
+use crate::expand::{Ex, Expander};
 use crate::scope::Scope;
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
 /// A parameter of formals. The parameters are kept in the order they are written.
-struct Param<'gc> {
-    keyword: Option<Keyword<'gc>>,
+struct Param {
     id: Stx,
     default: Option<Stx>,
 }
 
-/// Parsed formals that have optional or keyword parameters.
-pub(crate) struct Formals<'gc> {
-    params: Vec<Param<'gc>>,
+/// Parsed formals that have optional parameters.
+pub(crate) struct Formals {
+    params: Vec<Param>,
     rest: Option<Stx>,
-}
-
-impl<'gc> Formals<'gc> {
-    pub(crate) fn has_keywords(&self) -> bool {
-        self.params.iter().any(|param| param.keyword.is_some())
-    }
-
-    fn params(&self) -> Vec<keyword::Param<'gc>> {
-        self.params.iter().map(|param| keyword::Param { keyword: param.keyword, optional: param.default.is_some() }).collect()
-    }
-
-    fn shape(&self, ex: &Expander<'_, 'gc>) -> CallShape<'gc> {
-        CallShape::of(ex.engine.mc, &self.params(), self.rest.is_some())
-    }
 }
 
 impl<'a, 'gc> Expander<'a, 'gc> {
@@ -53,32 +32,21 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         })
     }
 
-    /// Parses `formals` that have optional or keyword parameters.
-    pub(crate) fn formals(&mut self, formals: Stx) -> Result<Formals<'gc>, ExpandError> {
+    /// Parses `formals` that have optional parameters.
+    pub(crate) fn formals(&mut self, formals: Stx) -> Result<Formals, ExpandError> {
         let View::List(items, rest) = self.engine.tree.view(formals)? else { return Err(self.error(ExpandErrorKind::BadSyntax, formals)) };
-        let mut params: Vec<Param<'gc>> = Vec::new();
-        let mut items = items.into_iter();
-        while let Some(item) = items.next() {
-            let keyword = self.engine.tree.keyword(item);
-            let at = match keyword {
-                Some(_) => items.next().ok_or_else(|| self.error(ExpandErrorKind::BadSyntax, item))?,
-                None => item,
-            };
+        let mut params: Vec<Param> = Vec::new();
+        for at in items {
             let (id, default) = match self.engine.tree.view(at)? {
                 View::Id => (at, None),
                 View::List(parts, None) if matches!(*parts, [id, _] if self.is_id(id)) => (parts[0], Some(parts[1])),
                 _ => return Err(self.error(ExpandErrorKind::BadSyntax, at)),
             };
-            if let Some(name) = keyword
-                && params.iter().any(|param| param.keyword == Some(name))
-            {
-                return Err(self.error(ExpandErrorKind::Duplicate, item));
-            }
-            // As in Racket, a required positional parameter can't follow an optional one.
-            if keyword.is_none() && default.is_none() && params.iter().any(|param| param.keyword.is_none() && param.default.is_some()) {
+            // As in Racket, a required parameter can't follow an optional one.
+            if default.is_none() && params.iter().any(|param| param.default.is_some()) {
                 return Err(self.error(ExpandErrorKind::BadSyntax, at));
             }
-            params.push(Param { keyword, id, default });
+            params.push(Param { id, default });
         }
         if let Some(rest) = rest
             && !self.is_id(rest)
@@ -88,32 +56,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(Formals { params, rest })
     }
 
-    /// Returns the call shape of the keyword procedure if `value` is a `lambda` form with keyword parameters.
-    pub(crate) fn keyword_lambda(&mut self, value: Stx) -> Result<Option<CallShape<'gc>>, ExpandError> {
-        let View::List(items, None) = self.engine.tree.view(value)? else { return Ok(None) };
-        let [head, formals, _, ..] = items[..] else { return Ok(None) };
-        if !self.is_id(head) || !matches!(self.resolve(head)?, Binding::Keyword(crate::expand::Keyword::Form(crate::expand::Form::Lambda))) {
-            return Ok(None);
-        }
-        if self.plain_formals(formals)? {
-            return Ok(None);
-        }
-        let formals = self.formals(formals)?;
-        let shape = if formals.has_keywords() {
-            Some(formals.shape(self))
-        } else {
-            None
-        };
-        Ok(shape)
-    }
-
-    /// Expands a lambda with optional or keyword parameters and passes the result to `then`. `formals` already has `scope` added, and `scope` is added to `body` too.
+    /// Expands a lambda with optional parameters and passes the result to `then`. `formals` already has `scope` added, and `scope` is added to `body` too.
     ///
     /// Defaults are expanded in written order. Each default can refer only to earlier parameters.
     pub(crate) fn optional_lambda(
         &mut self,
         stx: Stx,
-        formals: Formals<'gc>,
+        formals: Formals,
         body: Vec<Stx>,
         scope: Scope,
         then: impl FnOnce(&mut Self, OptionalLambda<'gc>) -> Result<Ex<'a, 'gc>, ExpandError> + 'a,
@@ -130,12 +79,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         while let Some(param) = lambda.left.next() {
             let Some(default) = param.default else {
                 let var = self.local(param.id)?;
-                lambda.params.push(Formal { var, keyword: param.keyword, default: None });
+                lambda.params.push(Formal { var, default: None });
                 continue;
             };
             return Self::expr(default, move |this, default| {
                 let var = this.local(param.id)?;
-                lambda.params.push(Formal { var, keyword: param.keyword, default: Some(default) });
+                lambda.params.push(Formal { var, default: Some(default) });
                 this.defaults(lambda, then)
             });
         }
@@ -153,42 +102,12 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let formals = self.formals(formals)?;
         self.optional_lambda(stx, formals, body, scope, |_, lambda| Ok(Step::Done(Core::OptionalLambda(lambda))))
     }
-
-    /// Returns whether any of the call arguments `args` is a keyword.
-    pub(crate) fn has_keyword_args(&self, args: &[Stx]) -> bool {
-        args.iter().any(|&arg| self.engine.tree.keyword(arg).is_some())
-    }
-
-    /// Expands the call `stx` of `head` with arguments `args`, some of which have keywords, into a [`Core::KeywordApp`].
-    pub(crate) fn keyword_call(&mut self, stx: Stx, head: Stx, args: Vec<Stx>) -> Result<Ex<'a, 'gc>, ExpandError> {
-        let (mut keywords, mut values) = (Vec::with_capacity(args.len()), Vec::with_capacity(args.len()));
-        let mut items = args.iter().copied();
-        while let Some(arg) = items.next() {
-            let Some(keyword) = self.engine.tree.keyword(arg) else {
-                keywords.push(None);
-                values.push(arg);
-                continue;
-            };
-            let value = items.next().ok_or_else(|| self.error(ExpandErrorKind::BadSyntax, arg))?;
-            if keywords.contains(&Some(keyword)) {
-                return Err(self.error(ExpandErrorKind::Duplicate, arg));
-            }
-            keywords.push(Some(keyword));
-            values.push(value);
-        }
-        Self::expr(head, move |_, callee| {
-            Self::exprs(values, move |this, values| {
-                let args = keywords.into_iter().zip(values).map(|(keyword, value)| Arg { keyword, value }).collect();
-                Ok(Step::Done(Core::KeywordApp(Box::new(callee), args, this.position(stx))))
-            })
-        })
-    }
 }
 
-/// The state of expanding a lambda with optional or keyword parameters: the parameters still to bind, and the parameters bound so far.
+/// The state of expanding a lambda with optional parameters: the parameters still to bind, and the parameters bound so far.
 struct Optional<'gc> {
     stx: Stx,
-    left: std::vec::IntoIter<Param<'gc>>,
+    left: std::vec::IntoIter<Param>,
     rest: Option<Stx>,
     body: Vec<Stx>,
     scope: Scope,

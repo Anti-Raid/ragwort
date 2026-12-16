@@ -133,7 +133,7 @@ impl<'id, 'gc> L1<'id, 'gc> {
             l0::Node::Lambda(fun) => Node::Lambda(Fun(fun.index(), std::marker::PhantomData)),
             l0::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, Self::copied_span(args)),
             l0::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, Self::copied_span(args)),
-            l0::Node::OptionalLambda(..) | l0::Node::KeywordApp(..) => return Err(CompileError::Unexpanded),
+            l0::Node::OptionalLambda(..) => return Err(CompileError::Unexpanded),
         })
     }
 }

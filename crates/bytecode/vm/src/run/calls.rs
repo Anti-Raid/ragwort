@@ -1,4 +1,4 @@
-//! Calls that the inner loop lays out itself: `call-with-values`, `with-mark`, `keyword-apply` and `apply`.
+//! Calls that the inner loop lays out itself: `call-with-values`, `with-mark` and `apply`.
 
 use super::*;
 
@@ -93,63 +93,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
             self.cx.fuel.pause();
         }
         Ok(Some(call))
-    }
-
-    /// Fast-path `keyword-apply` lowering to a direct call to the keyword procedure's core closure
-    /// (keyword values in canonical order with [`Value::UNSUPPLIED`] for omitted optionals, followed
-    /// by positional arguments). Returns `None` without modifying registers if validation fails,
-    /// keywords exceed [`KEYWORDS`], or the laid-out call exceeds `WINDOW`.
-    #[inline(never)]
-    pub(super) fn keyword_call(&mut self, base: u8, args: u8) -> Option<Call<'gc>> {
-        let (mc, frame) = (self.cx.mc, self.cx.frame);
-        let callee = frame.get(base).downcast::<KeywordProcedure>(mc)?;
-        let core = callee.core(mc);
-        let closure = core.downcast::<Closure>(mc)?;
-        let pairs = Pairs::new(mc);
-        let (mut given, mut values) = (frame.get(base + 1), frame.get(base + 2));
-        let mut passed = [Value::UNSUPPLIED; KEYWORDS];
-        let mut count = 0;
-        for accepted in pairs.elements(callee.keywords(mc)) {
-            if count == KEYWORDS {
-                return None;
-            }
-            match (Pair::of(given), Pair::of(values)) {
-                (Some(keyword), Some(value)) if keyword.head(mc) == accepted => {
-                    passed[count] = value.head(mc);
-                    (given, values) = (keyword.tail(mc), value.tail(mc));
-                }
-                _ if pairs.elements(callee.required(mc)).any(|required| required == accepted) => return None,
-                _ => {}
-            }
-            count += 1;
-        }
-        // Keywords that are left over are unknown to the procedure or out of order.
-        if given != Value::NULL || values != Value::NULL {
-            return None;
-        }
-        // The positional arguments are in the registers after the three operands, and the last register holds the list of the rest.
-        let positional = usize::from(args) - 4;
-        let rest = frame.get(base + args - 1);
-        if !self.takes(closure, (count + positional) as u8, rest) {
-            return None;
-        }
-        // The core is placed in the register just below its first argument. Up to two keyword values fit in the registers of the `keyword-apply` operands. Each further keyword value shifts the positional arguments up by one register.
-        let shift = count.saturating_sub(2);
-        let core_at = usize::from(base) + 2 + shift - count;
-        if core_at + 1 + count + positional > WINDOW {
-            return None;
-        }
-        let first = usize::from(base) + 3;
-        if shift > 0 {
-            for i in (0..positional).rev() {
-                frame.set((first + shift + i) as u8, frame.get((first + i) as u8));
-            }
-        }
-        frame.set(core_at as u8, core);
-        for (i, &value) in passed[..count].iter().enumerate() {
-            frame.set((core_at + 1 + i) as u8, value);
-        }
-        Some(Call { base: core_at as u8, argc: (count + positional) as u8, rest })
     }
 
     /// Returns the arguments that the first-class `apply` passes on, as one list. `operands` is the list of its arguments after the procedure: some leading arguments, then a proper list. The result is the leading arguments followed by the elements of that list.

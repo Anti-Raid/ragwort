@@ -260,15 +260,11 @@ fn main() {
     let by_hand = r#"(cond [(and (pair? cmd) (equal? (car cmd) "!ping") (null? (cdr cmd))) 1] [(and (pair? cmd) (equal? (car cmd) "!echo")) (length (cdr cmd))] [else 0])"#;
     println!("command by match:              {:.1} ns per iteration", per(time(&command(matched), true)));
     println!("command by cond:               {:.1} ns per iteration", per(time(&command(by_hand), true)));
-    let defs = "(define (pf a b) (+ a b)) (define (of a [b 1]) (+ a b)) (define (kf a #:b [b 1]) (+ a b))
-                (define kv (let ([f (lambda (a #:b [b 1]) (+ a b))]) f)) (define ap (car (list apply)))
+    let defs = "(define (pf a b) (+ a b)) (define (of a [b 1]) (+ a b)) (define ap (car (list apply)))
                 (define two (car (list (lambda (a) (values a 1)))))";
     for (name, call) in [
         ("positional call", "(pf n 1)"),
         ("optional left out", "(of n)"),
-        ("keyword, direct to the core", "(kf n #:b 1)"),
-        ("keyword, matched at run time", "(kv n #:b 1)"),
-        ("keyword procedure, no keywords", "(kv n)"),
         ("apply through a variable", "(ap pf (list n 1))"),
         ("apply through a variable, one leading", "(ap pf n '(1))"),
         ("call-with-values of 2", "(call-with-values (lambda () (values n 1)) pf)"),

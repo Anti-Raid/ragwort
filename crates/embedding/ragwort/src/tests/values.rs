@@ -134,10 +134,10 @@ fn tables_structs_procedures_and_coroutines_have_handle_types() {
     let table = kept(&mut arena, "(let ([t (make-table)]) (table-set! t 'answer 42) t)");
     let instance = kept(&mut arena, "(struct point (x y)) (point 3 4)");
     let procedure = kept(&mut arena, "(lambda (x) (+ x 1))");
-    let keyword_procedure = kept(&mut arena, "(lambda (x #:by [by 1]) (+ x by))");
+    let optional = kept(&mut arena, "(lambda (x [by 1]) (+ x by))");
     let coroutine = kept(&mut arena, "(make-coroutine (lambda () 1))");
     let condition = kept(&mut arena, "(guard (e [#t e]) (car 5))");
-    let names = [&table, &instance, &procedure, &keyword_procedure, &coroutine, &condition].map(Value::type_name);
+    let names = [&table, &instance, &procedure, &optional, &coroutine, &condition].map(Value::type_name);
     assert_eq!(names, ["table", "struct", "procedure", "procedure", "coroutine", "error object"]);
     arena.set_evacuate_all(true);
     arena.collect();

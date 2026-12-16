@@ -41,7 +41,7 @@ use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{EveryVector, ExternVector, Vector};
 use ragwort_bytecode_vm::{Fault, Fuel, PrinterDef};
 use ragwort_bytecode_vm::report::{Failure, Name, Raised, Report, Reports, VmCode};
-use ragwort_bytecode_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, KeywordProcedure, StringBuffer, StringBuilder, Task, WeakRef};
+use ragwort_bytecode_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, StringBuffer, StringBuilder, Task, WeakRef};
 use ragwort_bytecode_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_bytecode_vm::structs::{Structs, TypeFlags};
 
@@ -566,7 +566,7 @@ impl<'gc> Printer<'_, 'gc> {
                 Value::UNDEFINED => "#<undefined>",
                 Value::UNSUPPLIED => "#<unsupplied>",
                 Value::VALUES => "#<values>",
-                _ if value.downcast::<Closure>(mc).is_some() || value.downcast::<KeywordProcedure>(mc).is_some() => "#<procedure>",
+                _ if value.downcast::<Closure>(mc).is_some() => "#<procedure>",
                 _ if value.downcast::<Continuation>(mc).is_some() => "#<continuation>",
                 _ if value.downcast::<Task>(mc).is_some() => "#<coroutine>",
                 _ if value.downcast::<WeakRef>(mc).is_some() => "#<weak>",

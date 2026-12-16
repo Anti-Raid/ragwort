@@ -1,13 +1,12 @@
 //! `L0`: lexical core forms after module variables have been lowered to slot operations. It is what
 //! the `lower` pass makes of a top-level form, and what every back end reads. It still contains `letrec` forms.
 //!
-//! A call is kept as written. If its callee is a module variable or an import, the call is also listed as a [`Call`]. The
-//! `params` pass reads the list.
+//! A call is kept as written. If its callee is a module variable or an import, the call is also listed as a [`Call`].
 //!
-//! `lower` keeps two forms as they are written: [`Node::OptionalLambda`] and [`Node::KeywordApp`]. A checker reads them so. The `params` pass then expands them into plain nodes, before any other pass runs. A back end never sees them.
+//! `lower` keeps [`Node::OptionalLambda`] as it is written. A checker reads it so. The `params` pass then expands it into plain
+//! nodes, before any other pass runs. A back end never sees it.
 
 use ragwort_common_types::gc::Value;
-use ragwort_common_types::symbol::Keyword;
 
 use crate::module::Import;
 use crate::{Prim, Var};
@@ -30,16 +29,14 @@ language! {
         Set(var: Var, value: Id<'id>),
         App(callee: Id<'id>, args: Span<'id, Id<'id>>),
         Lambda(fun: Fun<'id>),
-        /// A lambda with optional or keyword parameters. See [`Core::OptionalLambda`](crate::Core::OptionalLambda). The function's
-        /// parameters are those of the formals, in the order written. It has no optional parameters of its own.
-        OptionalLambda(fun: Fun<'id>, formals: Span<'id, Formal<'id, 'gc>>),
-        /// A call with keyword arguments, in the order written. See [`Core::KeywordApp`](crate::Core::KeywordApp).
-        KeywordApp(callee: Id<'id>, args: Span<'id, Labeled<'id, 'gc>>),
+        /// A lambda with optional parameters. See [`Core::OptionalLambda`](crate::Core::OptionalLambda). The function's parameters
+        /// are those of the formals, in the order written. It has no optional parameters of its own.
+        OptionalLambda(fun: Fun<'id>, formals: Span<'id, Formal<'id>>),
         Intrinsic(prim: Prim, args: Span<'id, Id<'id>>),
         ApplyIntrinsic(prim: Prim, args: Span<'id, Id<'id>>),
     }
     functions functions: Function<'id>, Fun, function, clauses clauses: Clause<'id>;
-    lists { ids: Id<'id>, binds: (Var, Id<'id>), vars: Var, formals: Formal<'id, 'gc>, labeled: Labeled<'id, 'gc> }
+    lists { ids: Id<'id>, binds: (Var, Id<'id>), vars: Var, formals: Formal<'id> }
     leaves { Value<'gc>, Var, Prim, bool, u32 }
 }
 
@@ -53,19 +50,18 @@ impl<'id, 'gc> Bodies<'id, 'gc> for (Var, Id<'id>) {
     fn bodies(self, _: &L0<'id, 'gc>, _: &mut impl FnMut(Id<'id>)) {}
 }
 
-/// The keyword and the default of one parameter of a [`Node::OptionalLambda`]. The default is code of the lambda: it runs when a call
-/// omits the argument, after the defaults of the parameters before it.
+/// The default of one parameter of a [`Node::OptionalLambda`]. The default is code of the lambda: it runs when a call omits the
+/// argument, after the defaults of the parameters before it.
 #[derive(Clone, Copy, Debug)]
-pub struct Formal<'id, 'gc> {
-    pub keyword: Option<Keyword<'gc>>,
+pub struct Formal<'id> {
     pub default: Option<Id<'id>>,
 }
 
-impl<'id, 'gc> Children<'id, 'gc> for Formal<'id, 'gc> {
+impl<'id, 'gc> Children<'id, 'gc> for Formal<'id> {
     fn each(self, _: &L0<'id, 'gc>, _: &mut impl FnMut(Id<'id>)) {}
 }
 
-impl<'id, 'gc> Bodies<'id, 'gc> for Formal<'id, 'gc> {
+impl<'id, 'gc> Bodies<'id, 'gc> for Formal<'id> {
     fn bodies(self, _: &L0<'id, 'gc>, visit: &mut impl FnMut(Id<'id>)) {
         if let Some(default) = self.default {
             visit(default);
@@ -73,27 +69,10 @@ impl<'id, 'gc> Bodies<'id, 'gc> for Formal<'id, 'gc> {
     }
 }
 
-/// One argument of a [`Node::KeywordApp`]: its keyword, or `None` for a positional argument, and its value.
-#[derive(Clone, Copy, Debug)]
-pub struct Labeled<'id, 'gc> {
-    pub keyword: Option<Keyword<'gc>>,
-    pub value: Id<'id>,
-}
-
-impl<'id, 'gc> Children<'id, 'gc> for Labeled<'id, 'gc> {
-    fn each(self, _: &L0<'id, 'gc>, visit: &mut impl FnMut(Id<'id>)) {
-        visit(self.value);
-    }
-}
-
-impl<'id, 'gc> Bodies<'id, 'gc> for Labeled<'id, 'gc> {
-    fn bodies(self, _: &L0<'id, 'gc>, _: &mut impl FnMut(Id<'id>)) {}
-}
-
 /// A call whose callee names a module variable or an import. See the [module docs](self).
 #[derive(Clone, Copy)]
 pub struct Call<'id, 'gc> {
-    /// The [`Node::App`] of the call. Before the `params` pass, it can also be a [`Node::KeywordApp`].
+    /// The [`Node::App`] of the call.
     pub at: Id<'id>,
     pub callee: Callee<'gc>,
 }

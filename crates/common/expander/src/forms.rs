@@ -7,10 +7,9 @@
 //! that the expander makes with [`crate::engine::Engine::core_form_id`] refers to it.
 
 use ragwort_common_front::steps::Step;
-use ragwort_common_front::{Arg, CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var, keyword};
+use ragwort_common_front::{CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var};
 use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
-use ragwort_common_types::symbol::Keyword;
 
 use crate::engine::Binding;
 use crate::expand::{Call, Ex, Expand, Host};
@@ -110,7 +109,10 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
             (CoreForm::Dot, &[object, ref names @ ..]) => dot(self, stx, object, names.to_vec()),
             (CoreForm::Define | CoreForm::DefineSyntax | CoreForm::Struct | CoreForm::Enum | CoreForm::Require | CoreForm::Provide, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (CoreForm::Lambda, &[formals, ref body @ ..]) => lambda(self, stx, formals, body.to_vec()),
-            (CoreForm::App, &[callee, ref args @ ..]) if args.iter().any(|&arg| self.tree.keyword(arg).is_some()) => keyword_call(self, stx, callee, args.to_vec()),
+            // As in Racket, a keyword such as `#:k` is not an expression, and there are no keyword arguments.
+            (CoreForm::App, &[_, ref args @ ..]) if let Some(&keyword) = args.iter().find(|&&arg| self.tree.keyword(arg).is_some()) => {
+                Err(self.error(ExpandErrorKind::BadSyntax, keyword))
+            }
             (CoreForm::App, &[callee, ref args @ ..]) => {
                 let args = args.to_vec();
                 Self::expr(callee, move |_, callee| Self::exprs(args, move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
@@ -228,7 +230,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
     /// Returns the first step of expanding the `case-lambda` form `stx`, whose clauses are `clauses`. A clause is `(formals body ...)`. It is expanded
     /// as the language's lambda with those formals and that body: `lambda` is the identifier of the language's lambda form.
     ///
-    /// The result is a [`Core::CaseLambda`]. A clause whose formals have a default or a keyword is an error. A `case-lambda` without clauses
+    /// The result is a [`Core::CaseLambda`]. A clause whose formals have a default is an error. A `case-lambda` without clauses
     /// is a procedure that refuses every call.
     fn case_lambda(&mut self, stx: Stx, clauses: Vec<Stx>, lambda: Stx) -> Result<Ex<'a, 'gc, Self>, ExpandError> {
         let mut lambdas = Vec::with_capacity(clauses.len());
@@ -463,19 +465,18 @@ fn sequential_from<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, mut sequential: 
     })
 }
 
-/// The parsed formals of a `lambda`. `params`, `names` and `defaults` are parallel: entry `i`
-/// describes parameter `i`, its name, and its default if it has one. `rest` is the rest parameter.
-struct Formals<'gc> {
-    params: Vec<keyword::Param<'gc>>,
+/// The parsed formals of a `lambda`. `names` and `defaults` are parallel: entry `i` is the name of parameter `i` and its default,
+/// if it has one. `rest` is the rest parameter.
+struct Formals {
     names: Vec<Stx>,
     defaults: Vec<Option<Stx>>,
     rest: Option<Stx>,
 }
 
 /// Parses `formals`, the parameter list of a `lambda`, which has the syntax of Racket's `lambda`. A parameter is a name or
-/// `[name default]`, and a keyword may precede either. A rest parameter may follow a dot. If `formals` is a single name, that name is the rest parameter.
-fn formals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx) -> Result<Formals<'gc>, ExpandError> {
-    let mut parsed = Formals { params: Vec::new(), names: Vec::new(), defaults: Vec::new(), rest: None };
+/// `[name default]`. A rest parameter may follow a dot. If `formals` is a single name, that name is the rest parameter.
+fn formals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx) -> Result<Formals, ExpandError> {
+    let mut parsed = Formals { names: Vec::new(), defaults: Vec::new(), rest: None };
     let items = match this.tree.view(formals)? {
         View::Id => {
             parsed.rest = Some(formals);
@@ -492,14 +493,7 @@ fn formals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx) -> Result<
         }
         _ => return Err(this.error(ExpandErrorKind::BadSyntax, formals)),
     };
-    let mut items = items.into_iter();
-    while let Some(item) = items.next() {
-        let keyword = this.tree.keyword(item);
-        let at = if keyword.is_some() {
-            items.next().ok_or_else(|| this.error(ExpandErrorKind::BadSyntax, item))?
-        } else {
-            item
-        };
+    for at in items {
         let (name, default) = match this.tree.view(at)? {
             View::Id => (at, None),
             View::List(parts, None) => match *parts.as_slice() {
@@ -511,14 +505,10 @@ fn formals<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, formals: Stx) -> Result<
             },
             _ => return Err(this.error(ExpandErrorKind::BadSyntax, at)),
         };
-        if keyword.is_some() && parsed.params.iter().any(|param| param.keyword == keyword) {
-            return Err(this.error(ExpandErrorKind::Duplicate, item));
-        }
-        // As in Racket, a required positional parameter can't follow an optional one.
-        if keyword.is_none() && default.is_none() && parsed.params.iter().any(|param| param.keyword.is_none() && param.optional) {
+        // As in Racket, a required parameter can't follow an optional one.
+        if default.is_none() && parsed.defaults.iter().any(Option::is_some) {
             return Err(this.error(ExpandErrorKind::BadSyntax, at));
         }
-        parsed.params.push(keyword::Param { keyword, optional: default.is_some() });
         parsed.names.push(name);
         parsed.defaults.push(default);
     }
@@ -537,7 +527,7 @@ fn lambda<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, written: Stx, b
     ids.extend(parsed.rest);
     this.distinct(&ids)?;
     let body = this.scoped(&body, scope)?;
-    if parsed.params.iter().any(|param| param.keyword.is_some() || param.optional) {
+    if parsed.defaults.iter().any(Option::is_some) {
         let params = Vec::with_capacity(parsed.names.len());
         return defaults(this, Optional { stx, formals: parsed, body, params, next: 0 });
     }
@@ -546,10 +536,10 @@ fn lambda<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, written: Stx, b
     sequence(this, body, Wrap::Lambda { stx, vars, params })
 }
 
-/// The state of expanding a `lambda` that has optional or keyword parameters. `params` holds the parameters bound so far, and `next` is the index of the next parameter to bind.
+/// The state of expanding a `lambda` that has optional parameters. `params` holds the parameters bound so far, and `next` is the index of the next parameter to bind.
 struct Optional<'gc> {
     stx: Stx,
-    formals: Formals<'gc>,
+    formals: Formals,
     body: Vec<Stx>,
     params: Vec<Formal<'gc>>,
     next: usize,
@@ -558,16 +548,16 @@ struct Optional<'gc> {
 /// Binds the remaining parameters of an optional lambda, then expands the body. A default is expanded before its parameter is bound, so it can refer only to earlier parameters.
 fn defaults<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, mut optional: Optional<'gc>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     while let Some(&name) = optional.formals.names.get(optional.next) {
-        let (keyword, default) = (optional.formals.params[optional.next].keyword, optional.formals.defaults[optional.next]);
+        let default = optional.formals.defaults[optional.next];
         optional.next += 1;
         let Some(default) = default else {
             let var = this.local(name)?;
-            optional.params.push(Formal { var, keyword, default: None });
+            optional.params.push(Formal { var, default: None });
             continue;
         };
         return H::expr(default, move |this, default| {
             let var = this.local(name)?;
-            optional.params.push(Formal { var, keyword, default: Some(default) });
+            optional.params.push(Formal { var, default: Some(default) });
             defaults(this, optional)
         });
     }
@@ -576,31 +566,6 @@ fn defaults<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, mut optional: Optional<
         None => None,
     };
     sequence(this, optional.body, Wrap::OptionalLambda { stx: optional.stx, params: optional.params, rest })
-}
-
-/// Expands an `app` of `callee` that has keyword arguments in `args` into a [`Core::KeywordApp`].
-fn keyword_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, callee: Stx, args: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
-    let (mut kinds, mut values): (Vec<Option<Keyword<'gc>>>, Vec<Stx>) = (Vec::new(), Vec::new());
-    let mut items = args.into_iter();
-    while let Some(arg) = items.next() {
-        let Some(keyword) = this.tree.keyword(arg) else {
-            kinds.push(None);
-            values.push(arg);
-            continue;
-        };
-        let value = items.next().ok_or_else(|| this.error(ExpandErrorKind::BadSyntax, arg))?;
-        if kinds.contains(&Some(keyword)) {
-            return Err(this.error(ExpandErrorKind::Duplicate, arg));
-        }
-        kinds.push(Some(keyword));
-        values.push(value);
-    }
-    H::expr(callee, move |_, callee| {
-        H::exprs(values, move |this, values| {
-            let args = kinds.into_iter().zip(values).map(|(keyword, value)| Arg { keyword, value }).collect();
-            Ok(Step::Done(Core::KeywordApp(Box::new(callee), args, this.position(stx))))
-        })
-    })
 }
 
 /// Expands an `intrinsic`, or an `apply-intrinsic` if `spread` is true. The argument count of

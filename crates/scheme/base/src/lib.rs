@@ -8,7 +8,7 @@
 //! in the same way as the macros that a program defines.
 //!
 //! `case-lambda` makes a procedure with several clauses, as in R7RS: `(case-lambda [(a) ...] [(a b . more) ...])`. A call runs the first
-//! clause that takes its number of arguments. A clause takes plain parameters and a rest parameter, and no default or keyword. A call
+//! clause that takes its number of arguments. A clause takes plain parameters and a rest parameter, and no default. A call
 //! that no clause takes is an arity error that lists the numbers the procedure takes.
 //!
 //! `struct` defines a struct type, as Racket's `struct` does: `(struct point (x y))` defines the

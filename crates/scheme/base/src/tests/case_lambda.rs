@@ -92,9 +92,9 @@ fn a_case_lambda_without_clauses_refuses_every_call() {
 fn a_case_lambda_that_is_not_one_is_reported() {
     assert_eq!(error("(case-lambda [(a)])"), (ExpandErrorKind::BadSyntax, "[(a)]"));
     assert_eq!(error("(case-lambda [(a) a] 5)"), (ExpandErrorKind::BadSyntax, "5"));
-    // A clause takes plain parameters and a rest parameter, and no default or keyword.
+    // A clause takes plain parameters and a rest parameter, and no default. A keyword is no parameter at all.
     assert_eq!(error("(case-lambda [(a [b 1]) a])"), (ExpandErrorKind::BadSyntax, "[(a [b 1]) a]"));
-    assert_eq!(error("(case-lambda [(a #:k k) a])"), (ExpandErrorKind::BadSyntax, "[(a #:k k) a]"));
+    assert_eq!(error("(case-lambda [(a #:k k) a])"), (ExpandErrorKind::BadSyntax, "#:k"));
     assert_eq!(error("(case-lambda [(a a) a])"), (ExpandErrorKind::Duplicate, "a"));
 }
 

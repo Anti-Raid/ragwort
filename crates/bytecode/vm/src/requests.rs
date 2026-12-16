@@ -69,7 +69,6 @@ impl Execute for Request {
                 }
                 Then::Close(args.get(mc, 0)?, thunk)
             }
-            Request::KeywordApply => crate::keyword::KeywordCalls(mc).apply(args.get(mc, 0)?, args.get(mc, 1)?, args.get(mc, 2)?, args.skip(mc, 3)?.spread_last(mc)?)?,
         })
     }
 }

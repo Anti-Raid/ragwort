@@ -260,8 +260,6 @@ pub struct Top(TopForm);
 enum TopForm {
     /// A definition: the slot of the module variable, and the expression for its value.
     Define(u32, Stx),
-    /// A definition of a keyword procedure: the slot of its variable, and its `lambda` expression.
-    DefineKeyword { procedure: u32, lambda: Stx },
     /// A `struct` or `enum` form, its field predicates, and its `#:meta` expression. See [`Expander::lower_struct`].
     Struct(Declared, crate::structs::Predicates, Option<Stx>),
     Expr(Stx),
@@ -397,15 +395,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     let (id, value) = self.definition(form)?;
                     let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
                     let slot = self.define_top(id, index)?;
-                    match self.keyword_lambda(value)? {
-                        Some(shape) => {
-                            let name = self.engine.tree.symbol(id).expect("definitions bind identifiers").value(self.engine.mc);
-                            let core = self.engine.module.define_private(name, index).map_err(|error| self.module_error(error, id))?;
-                            self.engine.module.keyword_core(slot, core, shape);
-                            out.push(Top(TopForm::DefineKeyword { procedure: slot, lambda: value }));
-                        }
-                        None => out.push(Top(TopForm::Define(slot, value))),
-                    }
+                    out.push(Top(TopForm::Define(slot, value)));
                 }
                 Head::DefineSyntax(form) => {
                     let (id, macro_index) = self.define_syntax_now(form)?;
@@ -718,12 +708,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 self.defining = None;
                 Ok(module::Form::Define(slot, value?))
             }
-            TopForm::DefineKeyword { procedure, lambda } => {
-                self.defining = Some(procedure);
-                let value = self.expand_now(lambda);
-                self.defining = None;
-                Ok(module::Form::Define(procedure, value?))
-            }
             TopForm::Struct(declared, predicates, meta) => Ok(module::Form::Expr(self.lower_struct(declared, predicates, meta)?)),
             TopForm::Expr(expr) => self.expand_now(expr).map(module::Form::Expr),
         }
@@ -857,7 +841,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Keyword(Keyword::Aux(_)) => return Err(self.error(ExpandErrorKind::BadSyntax, head)),
                 Binding::Core(form) => return self.core_form(form, stx, items, tail),
                 Binding::Macro(macro_index) => return Ok(Step::Tail(Call::Expr(self.expand_macro(macro_index, stx)?))),
-                Binding::Import(import) if tail.is_none() && !self.has_keyword_args(&items[1..]) => {
+                Binding::Import(import) if tail.is_none() => {
                     if let &[_, first, second] = items.as_slice() {
                         self.check_kind_names(head, import, first, second)?;
                     }
@@ -871,9 +855,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
         if tail.is_some() {
             return Err(self.error(ExpandErrorKind::BadSyntax, stx));
-        }
-        if self.has_keyword_args(&items[1..]) {
-            return self.keyword_call(stx, head, after_head(items));
         }
         Self::expr(head, move |_, callee| Self::exprs(after_head(items), move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
     }

@@ -7,7 +7,6 @@
 
 mod cancel;
 mod debug;
-pub mod keyword;
 mod machine;
 mod outer;
 mod passed;

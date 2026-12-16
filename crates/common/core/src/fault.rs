@@ -37,8 +37,6 @@ pub enum Fault {
     NotPending,
     /// Syntax error (as created by `make-syntax-error`), indicating malformed syntax such as a macro use unmatched by any `syntax-case` pattern.
     Syntax,
-    /// Keyword argument error: an unsupported keyword was supplied or a required keyword parameter was omitted.
-    Keyword,
     /// Single-value context received zero or multiple values (e.g. `(+ 1 (values 2 3))`).
     ValueCount,
     /// Invoked an expired continuation (`call/1cc` already resumed or returned; `call/ec` already exited).
@@ -221,7 +219,7 @@ impl fmt::Display for Described {
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 27] = [
+    pub const KINDS: [&str; 26] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -239,7 +237,6 @@ impl Fault {
         "not-integer",
         "too-long",
         "syntax",
-        "keyword",
         "not-utf8",
         "value-count",
         "continuation-used",
@@ -252,7 +249,7 @@ impl Fault {
     ];
 
     /// Short human-readable descriptions indexed by [`Fault::kind`], shown after the operation name (e.g. `car: wrong type of argument: 5`).
-    pub const MESSAGES: [&str; 27] = [
+    pub const MESSAGES: [&str; 26] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -270,7 +267,6 @@ impl Fault {
         "not an integer",
         "string too long",
         "bad syntax",
-        "bad keyword argument",
         "invalid UTF-8",
         "wrong number of values",
         "continuation already used",
@@ -313,16 +309,15 @@ impl Fault {
             Fault::Num(NumError::NotInteger) => 14,
             Fault::Str(StrError::TooLong) => 15,
             Fault::Syntax => 16,
-            Fault::Keyword => 17,
-            Fault::Str(StrError::NotUtf8) => 18,
-            Fault::ValueCount => 19,
-            Fault::ContinuationUsed => 20,
-            Fault::NoField => 21,
-            Fault::NoCoroutine => 22,
-            Fault::Cancelled => 23,
-            Fault::CheckedField => 24,
-            Fault::NotBuilt => 25,
-            Fault::ImproperList => 26,
+            Fault::Str(StrError::NotUtf8) => 17,
+            Fault::ValueCount => 18,
+            Fault::ContinuationUsed => 19,
+            Fault::NoField => 20,
+            Fault::NoCoroutine => 21,
+            Fault::Cancelled => 22,
+            Fault::CheckedField => 23,
+            Fault::NotBuilt => 24,
+            Fault::ImproperList => 25,
         }
     }
 

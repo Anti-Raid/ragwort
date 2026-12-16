@@ -3,9 +3,9 @@
 //!
 //! - [`Core`]: Surface AST produced by language front ends, prior to name resolution.
 //! - [`module`]: Incremental module construction via [`ModuleBuilder`](module::ModuleBuilder).
-//! - `lower`: Lowers [`Core`] to `L0`, resolving names, imports, and loops while leaving optional/keyword
-//!   parameters, keyword calls, and `case-lambda` intact.
-//! - `params`: Desugars optional/keyword parameters, keyword calls, and `case-lambda` into plain `L0`.
+//! - `lower`: Lowers [`Core`] to `L0`, resolving names, imports, and loops while leaving optional
+//!   parameters intact.
+//! - `params`: Desugars optional parameters into plain `L0`.
 //! - [`template`]: Inline templates that the compiler makes and integrates, and that interfaces store.
 //! - [`ir`]: The `L0` IR table, origin names, and source site metadata.
 //! - [`image`]: Serialization and loading of initialized modules across arenas.
@@ -15,7 +15,6 @@ pub mod backend;
 pub mod hash;
 pub mod image;
 pub mod ir;
-pub mod keyword;
 pub mod bundle;
 mod lower;
 pub mod module;
@@ -29,7 +28,6 @@ use std::fmt;
 
 use ragwort_common_types::Wire;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, OutOfWork, Value};
-use ragwort_common_types::symbol::Keyword;
 use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_types::vector::AnyVector;
 use ragwort_common_core::objects::{Module, ModuleFields};
@@ -311,18 +309,14 @@ impl SlotOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formal<'gc> {
     pub var: Var,
-    /// The keyword of a keyword parameter, or `None` for a positional parameter.
-    pub keyword: Option<Keyword<'gc>>,
     /// The default value expression, or `None` if the parameter is required. The default is evaluated inside the procedure when a call omits the argument. It may refer to the parameters written before this one.
     pub default: Option<Core<'gc>>,
 }
 
-/// A lambda with optional or keyword parameters (e.g. Racket's `lambda`).
+/// A lambda with optional parameters (e.g. Racket's `lambda`).
 ///
-/// For `(lambda (a [b 2] #:k [k 3] . rest) body)`, `params` holds `a`, `b`, and `k` in source order:
-/// - `a` has no default (required positional).
-/// - `b` has a default (optional positional; required positional parameters may not follow optional ones).
-/// - `k` is a keyword parameter, passed as `#:k value`.
+/// For `(lambda (a [b 2] . rest) body)`, `params` holds `a` and `b` in source order: `a` has no default, so it is required, and
+/// `b` has one, so it is optional. A required parameter may not follow an optional one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptionalLambda<'gc> {
     /// Unique identifier (same convention as [`Lambda::id`]), reused by the lowered plain lambda.
@@ -335,13 +329,6 @@ pub struct OptionalLambda<'gc> {
     pub name: Option<Value<'gc>>,
     /// Definition source position (see [`Lambda::at`]).
     pub at: Option<Position<'gc>>,
-}
-
-/// One argument of a [`Core::KeywordApp`]; `keyword` is `None` for positional arguments.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Arg<'gc> {
-    pub keyword: Option<Keyword<'gc>>,
-    pub value: Core<'gc>,
 }
 
 /// A source position: a [`SyntaxSource`](ragwort_common_types::syntax::SyntaxSource) value and a byte offset into it.
@@ -362,7 +349,7 @@ impl<'gc> Core<'gc> {
     /// Returns the source position of this call or intrinsic expression, if present.
     pub fn position(&self) -> Option<Position<'gc>> {
         match self {
-            Core::App(_, _, at) | Core::Intrinsic(_, _, at) | Core::ApplyIntrinsic(_, _, at) | Core::KeywordApp(_, _, at) => *at,
+            Core::App(_, _, at) | Core::Intrinsic(_, _, at) | Core::ApplyIntrinsic(_, _, at) => *at,
             _ => None,
         }
     }
@@ -437,11 +424,8 @@ pub enum Core<'gc> {
     Intrinsic(Prim, Vec<Core<'gc>>, Option<Position<'gc>>),
     /// Spreads the final list argument into the intrinsic, analogous to `apply`, with optional source position.
     ApplyIntrinsic(Prim, Vec<Core<'gc>>, Option<Position<'gc>>),
-    /// Lambda with optional or keyword parameters, lowered to a plain lambda (and keyword wrapper if needed).
+    /// Lambda with optional parameters, lowered to a plain lambda.
     OptionalLambda(OptionalLambda<'gc>),
-    /// Call with keyword arguments in source (and evaluation) order, with optional source position.
-    /// Dispatches directly to the core procedure when statically matched, or matches keywords at runtime.
-    KeywordApp(Box<Core<'gc>>, Vec<Arg<'gc>>, Option<Position<'gc>>),
     /// Reference to a module-level variable or import by symbol, with source span for unbound errors.
     /// Resolved during lowering so front ends only distinguish locals from globals.
     Global(Value<'gc>, SyntaxSpan<'gc>),
@@ -545,10 +529,6 @@ impl Core<'_> {
                 lambda.params.iter_mut().filter_map(|formal| formal.default.as_mut()).for_each(|default| take(default, out));
                 take(&mut lambda.body, out);
             }
-            Core::KeywordApp(function, args, _) => {
-                take(function, out);
-                args.iter_mut().for_each(|arg| take(&mut arg.value, out));
-            }
             Core::Intrinsic(_, args, _) | Core::ApplyIntrinsic(_, args, _) => args.iter_mut().for_each(|arg| take(arg, out)),
         }
     }
@@ -588,10 +568,6 @@ impl<'gc> Core<'gc> {
                 out.extend(lambda.params.iter().filter_map(|formal| formal.default.as_ref()));
                 out.push(&lambda.body);
             }
-            Core::KeywordApp(function, args, _) => {
-                out.push(function);
-                out.extend(args.iter().map(|arg| &arg.value));
-            }
             Core::Intrinsic(_, args, _) | Core::ApplyIntrinsic(_, args, _) => out.extend(args.iter()),
         }
     }
@@ -630,10 +606,8 @@ pub enum CompileError {
     SameLambda(u32),
     /// A [`Lambda`] specifies an optional parameter count exceeding its total parameter count.
     TooManyOptional(u32),
-    /// An [`OptionalLambda`] has two parameters with the same keyword, or a required positional parameter after an optional one.
+    /// An [`OptionalLambda`] has a required parameter after an optional one.
     Formals(u32),
-    /// A [`Core::KeywordApp`] passes two arguments by the same keyword.
-    SameKeyword,
     /// An intrinsic was invoked with an unsupported number of arguments.
     Arity { prim: Prim, expected: ragwort_common_core::ExpectedArity, got: usize },
     /// The number of constants in the compilation unit exceeded the 2^32 indexable limit.
@@ -659,7 +633,7 @@ pub enum CompileError {
     Jump { label: Var, start: u32, end: u32 },
     /// A [`Core::Continue`] at bytes `start..end` gives `got` values to a loop of `expected` variables.
     ContinueCount { expected: usize, got: usize, start: u32, end: u32 },
-    /// Internal error: backend received unexpanded optional lambdas, keyword calls, or `case-lambda` after `params`.
+    /// Internal error: backend received unexpanded optional lambdas after `params`.
     Unexpanded,
     /// Internal error: a back end received IR that violates a compiler invariant. The text names the violation.
     InvalidIrFound(&'static str),
@@ -679,7 +653,7 @@ pub enum CompileError {
 pub enum GlobalError {
     /// Name is neither defined nor imported by the module.
     Unbound,
-    /// Attempted assignment to an immutable binding (import, struct binding, or keyword procedure).
+    /// Attempted assignment to an immutable binding (an import or a struct binding).
     Immutable,
     /// Import cannot be used as a runtime value.
     Import(module::Unusable),
@@ -731,8 +705,7 @@ impl fmt::Display for CompileError {
             Self::Rebound(var) => write!(formatter, "variable {} bound more than once", var.0),
             Self::SameLambda(id) => write!(formatter, "lambda {id} appears more than once"),
             Self::TooManyOptional(id) => write!(formatter, "lambda {id} has more optional parameters than parameters"),
-            Self::Formals(id) => write!(formatter, "lambda {id} repeats a keyword, or has a required parameter after an optional one"),
-            Self::SameKeyword => write!(formatter, "duplicate keyword argument in call"),
+            Self::Formals(id) => write!(formatter, "lambda {id} has a required parameter after an optional one"),
             Self::Jump { .. } => write!(formatter, "break or continue where a value is needed, or continue of a block"),
             Self::ContinueCount { expected, got, .. } => write!(formatter, "wrong number of values to continue (expected {expected} or none, got {got})"),
             Self::Arity { prim: Prim::Intrinsic(intrinsic), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", intrinsic.name()),
@@ -744,7 +717,7 @@ impl fmt::Display for CompileError {
             Self::UnknownSlot(slot) => write!(formatter, "module variable {slot} does not exist"),
             Self::TooManyRegisters => write!(formatter, "too many parameters or mutually recursive procedures: they do not fit in the frame's registers"),
             Self::TooManyArguments => write!(formatter, "too many arguments for host call frame"),
-            Self::Unexpanded => write!(formatter, "internal error: a back end got optional parameters, a keyword call or a case-lambda that were not expanded"),
+            Self::Unexpanded => write!(formatter, "internal error: a back end got optional parameters that were not expanded"),
             Self::InvalidIrFound(problem) => write!(formatter, "internal error: invalid IR ({problem})"),
             Self::Unverified { pc, problem, operand: Some(operand) } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem} ({operand})"),
             Self::Unverified { pc, problem, operand: None } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem}"),
@@ -796,8 +769,8 @@ pub fn lower_form<'id, 'gc>(
     slots: Option<AnyVector<'gc>>,
     unit: Option<&module::Unit<'_, 'gc>>,
 ) -> Result<(ir::l0::Id<'id>, ir::Supply, hash::HashMap<u64, module::Import<'gc>>), CompileError> {
-    let (root, mut supply, mut calls, imported) = lower::lower(mc, tree, core, names, slots, unit)?;
-    params::run(mc, tree, root, &mut calls, &mut supply, unit)?;
+    let (root, mut supply, imported) = lower::lower(mc, tree, core, names, slots, unit)?;
+    params::run(tree, root, &mut supply)?;
     let mut imports = hash::HashMap::default();
     for read in &imported {
         if let ir::l0::Callee::Import(import) = read.callee
@@ -816,7 +789,7 @@ pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &
 
 /// Lowers and compiles `core` with `backend` and optional module context `unit`.
 ///
-/// With `unit`, resolves module bindings, struct calls, and keyword calls, and returns any inline
+/// With `unit`, resolves module bindings and struct calls, and returns any inline
 /// template and pre-built closure for a defined procedure.
 pub(crate) fn compile_in<'gc>(
     mc: &Mutation<'gc>,

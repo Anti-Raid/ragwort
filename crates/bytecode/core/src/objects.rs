@@ -2,7 +2,7 @@
 //! [`Common`].
 
 use ragwort_common_types::gc::{Mutation, Segment, Value, objects};
-use ragwort_common_core::objects::{Common, KeywordProcedure, Module};
+use ragwort_common_core::objects::{Common, Module};
 
 use crate::{Capture, Op};
 
@@ -143,14 +143,12 @@ impl Hints {
 pub struct Procedures<'m, 'gc>(pub &'m Mutation<'gc>);
 
 impl<'gc> Procedures<'_, 'gc> {
-    /// Returns whether value `value` is callable as a procedure (a closure, a continuation, or a
-    /// keyword procedure).
+    /// Returns whether value `value` is callable as a procedure: a closure or a continuation.
     #[inline]
     pub fn is_procedure(self, value: Value<'gc>) -> bool {
         let mc = self.0;
         value.downcast::<Closure>(mc).is_some()
             || value.downcast::<Continuation>(mc).is_some()
-            || value.downcast::<KeywordProcedure>(mc).is_some()
     }
 }
 

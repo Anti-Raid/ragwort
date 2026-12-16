@@ -17,7 +17,6 @@ pub use ragwort_common_core::report::{CodeInfo, Context, Entry, GAP, Name, Origi
 use crate::objects::{Bytecode, BytecodeFields, HINT_KEY, HINT_SLOTS, HintsFields, Sites, SitesFields, Closure, ClosureFields, FramesFields, Prompt, PromptFields, Task, TaskFields};
 use ragwort_common_core::objects::ModuleFields;
 use ragwort_bytecode_core::Procedures;
-use ragwort_bytecode_core::keyword::Signatures;
 use crate::segments::Chains;
 use ragwort_common_core::equal::STEP_WORK;
 use crate::{Fault, Op};
@@ -37,10 +36,6 @@ impl<'gc> CodeInfo<'gc> for VmCode {
     fn procedure_arity(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity> {
         let code = procedure.downcast::<Closure>(mc)?.code(mc)?;
         Linkage(mc).expected_of_code(code).ok()
-    }
-
-    fn keyword_arity(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity> {
-        Signatures(mc).signature(procedure).map(|(_, shape)| ExpectedArity::from(shape))
     }
 
     fn is_procedure(self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {

@@ -724,31 +724,6 @@ fn syntax_at_run_time_agrees_with_the_vm() {
 }
 
 #[test]
-fn keyword_procedures_and_keyword_apply_agree_with_the_vm() {
-    // Optional keywords, positional-only `plain` fast path, required keywords, `keyword-apply` (direct & spread), and faults.
-    let (seen, _) = agree(
-        "(define f (lambda (x #:a (a 10) #:b (b 20)) (rg/intr + x (rg/intr + a b))))
-         (define req (lambda (x #:k k) (rg/intr + x k)))
-         (define kw-apply (lambda (p kws vals . rest) (rg/req/apply keyword-apply p kws vals rest)))
-         (define r1 (f 1))
-         (define r2 (f 1 #:b 200 #:a 100))
-         (define r3 (req 5 #:k 7))
-         (define r4 (rg/req keyword-apply f '(#:a) '(50) 2 '()))
-         (define r5 (kw-apply f '(#:b) '(60) 3 '()))
-         (define r6 (rg/req keyword-apply (lambda (a b) (rg/intr + a b)) '() '() 4 '(5)))
-         (define e_missing (rg/guard e (req 5) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
-         (define e_unknown (rg/guard e (f 1 #:z 9) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
-         (define e_arity (rg/guard e (f 1 2) (if (rg/intr eq? (rg/intr error-object-kind e) 'arity) 1 0)))
-         (define e_nonkw (rg/guard e (rg/req keyword-apply (lambda (a) a) '(#:a) '(1) '(2)) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
-         (define e_unsorted (rg/guard e (rg/req keyword-apply f '(#:b #:a) '(1 2) '(3)) (if (rg/intr eq? (rg/intr error-object-kind e) 'keyword) 1 0)))
-         (rg/intr + r1 (rg/intr + r2 (rg/intr + r3 (rg/intr + r4 (rg/intr + r5 (rg/intr + r6
-           (rg/intr + e_missing (rg/intr + e_unknown (rg/intr + e_arity (rg/intr + e_nonkw e_unsorted))))))))))",
-    );
-    // r1=31, r2=301, r3=12, r4=72, r5=73, r6=9, errors=5 => 503
-    assert_eq!(seen, Seen::Fixnum(503));
-}
-
-#[test]
 fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
     // `co/resume-error`: caught inside coroutine, uncaught failing coroutine + running winders, and unstarted coroutine.
     let (seen, _) = agree(
@@ -1357,9 +1332,9 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         (define o (Opt:Some (+ (point-x p) (point-y p))))
         (define matched (match o [(Opt:None) 0] [(Opt:Some n) n]))
 
-        ;; Keyword procedures & case-lambda
-        (define (kw-fn a #:scale [s 2] #:offset [off 0]) (+ (* a s) off))
-        (define kv (+ (kw-fn 5) (kw-fn 5 #:scale 3 #:offset 1)))
+        ;; Optional parameters & case-lambda
+        (define (opt-fn a [s 2] [off 0]) (+ (* a s) off))
+        (define kv (+ (opt-fn 5) (opt-fn 5 3 1)))
         (define cl (case-lambda [(x) x] [(x y) (+ x y)]))
         (define clv (+ (cl 3) (cl 4 5)))
 

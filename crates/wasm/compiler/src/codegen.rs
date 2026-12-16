@@ -517,7 +517,7 @@ impl<'gc> Constants<'gc> {
             | Object::Unsupported => return Err(CompileError::NotYet("a constant of this kind")),
             // 3D syntax is not allowed by the expander, so VM control/host objects (procedures, continuations,
             // coroutines, externals, etc.) should never appear in L5 constants.
-            Object::Common(Common::Printer(_) | Common::KeywordProcedure(_)) | Object::Other => {
+            Object::Common(Common::Printer(_)) | Object::Other => {
                 return Err(CompileError::InvalidIrFound("VM control or host object in L5 constant"));
             }
         })
@@ -1055,7 +1055,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
                 Ok(())
             }
         }
-        Prim::Request(Request::Apply | Request::KeywordApply | Request::Resume | Request::Yield) => Ok(()),
+        Prim::Request(Request::Apply | Request::Resume | Request::Yield) => Ok(()),
         Prim::Request(
             Request::Raise
             | Request::WithMark

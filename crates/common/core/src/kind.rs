@@ -243,7 +243,6 @@ impl Kind {
     /// has kind [`Kind::Object`].
     pub const fn object_table<const N: usize>() -> [Kind; N] {
         let mut table = [Kind::Object; N];
-        table = Self::set_object::<objects::KeywordProcedure, N>(table, Kind::Procedure);
         table = Self::set_object::<objects::Struct, N>(table, Kind::Struct);
         table = Self::set_object::<objects::StructType, N>(table, Kind::StructType);
         table = Self::set_object::<objects::Box, N>(table, Kind::Box);

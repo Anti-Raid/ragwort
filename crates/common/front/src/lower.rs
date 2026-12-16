@@ -1,6 +1,6 @@
 //! Pass 1 (`Core -> L0`): Validates the input AST, resolves top-level bindings and imports,
 //! and lowers module variable references (`Place::Slot`) into explicit slot-access primitives.
-//! Optional/keyword lambdas, keyword calls, and `case-lambda` are preserved for the `params` pass.
+//! Lambdas with optional parameters are preserved for the `params` pass.
 //!
 //! # Loops
 //!
@@ -58,7 +58,6 @@
 
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_common_types::symbol::Keyword;
 use ragwort_common_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_common_types::vector::AnyVector;
 
@@ -71,8 +70,8 @@ use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda,
 /// Lowers the input `core` AST into the IR `tree`, returning the lowered root node ID and a
 /// fresh `Supply` configured for subsequent variable and lambda identifier allocations.
 ///
-/// Also returns the calls of module variables and imports, and the reads of imports that are constants. A read is listed as a
-/// [`Call`] whose node is the [`Node::Quote`] of the import's value.
+/// Also returns the reads of imports that are constants. A read is listed as a [`Call`] whose node is the [`Node::Quote`] of the
+/// import's value.
 ///
 /// Implemented iteratively using explicit work and value stacks, preventing machine stack
 /// overflow regardless of expression nesting depth.
@@ -83,7 +82,7 @@ pub(crate) fn lower<'id, 'gc>(
     names: &mut Origins<'gc>,
     slot_names: Option<AnyVector<'gc>>,
     unit: Option<&Unit<'_, 'gc>>,
-) -> Result<(Id<'id>, Supply, Vec<Call<'id, 'gc>>, Vec<Call<'id, 'gc>>), CompileError> {
+) -> Result<(Id<'id>, Supply, Vec<Call<'id, 'gc>>), CompileError> {
     let mut pass = Lower {
         mc,
         root: core,
@@ -99,7 +98,6 @@ pub(crate) fn lower<'id, 'gc>(
         max_lambda: 0,
         loops: HashMap::default(),
         hidden: Vec::new(),
-        calls: Vec::new(),
         imported: Vec::new(),
         blocks: HashSet::default(),
         guards: 0,
@@ -133,10 +131,6 @@ pub(crate) fn lower<'id, 'gc>(
             Task::Bind(var) => {
                 pass.scope.insert(var);
             }
-            Task::Called(callee) => {
-                let at = *vals.last().expect("the call is lowered");
-                pass.calls.push(Call { at, callee });
-            }
             Task::Optional(lambda) => {
                 let id = pass.optional(lambda, &mut vals);
                 vals.push(id);
@@ -144,10 +138,6 @@ pub(crate) fn lower<'id, 'gc>(
             Task::Clause(clause) => pass.clause(clause),
             Task::Case(case) => {
                 let id = pass.case(case, &mut vals);
-                vals.push(id);
-            }
-            Task::Keyword(labels) => {
-                let id = pass.keyword_call(labels, &mut vals);
                 vals.push(id);
             }
             Task::Make(core) => {
@@ -222,15 +212,13 @@ pub(crate) fn lower<'id, 'gc>(
         }
     }
     let supply = Supply { next_var: pass.max_var, next_lambda: pass.max_lambda };
-    Ok((vals.pop().expect("the root's lowered"), supply, pass.calls, pass.imported))
+    Ok((vals.pop().expect("the root's lowered"), supply, pass.imported))
 }
 
 /// A deferred lowering task: an unlowered AST expression, a lexical scope boundary, or an
 /// instruction to assemble a node from lowered subexpressions.
 enum Task<'c, 'gc> {
     Expr(&'c Core<'gc>),
-    /// Records the most recently lowered call as targeting a module variable or import (see [`Call`]).
-    Called(l0::Callee<'gc>),
     /// Introduces the bindings of a `let` expression into the active lexical scope for its body.
     Scope(&'c [(Var, Core<'gc>)]),
     /// Brings one optional-lambda parameter into scope.
@@ -241,8 +229,6 @@ enum Task<'c, 'gc> {
     Clause(&'c Lambda<'gc>),
     /// Assembles a multi-clause [`Node::Lambda`] after all `case-lambda` clause bodies are lowered.
     Case(&'c CaseLambda<'gc>),
-    /// Assembles a [`Node::KeywordApp`] from the lowered callee and arguments; entries give each argument's keyword or `None` for positional.
-    Keyword(Vec<Option<Keyword<'gc>>>),
     Make(&'c Core<'gc>),
     /// Lowers a statement-position expression where `Break`/`Continue` are valid, routing normal completion via [`Exit`].
     Tail(&'c Core<'gc>, Exit),
@@ -307,8 +293,6 @@ struct Lower<'t, 'id, 'gc> {
     loops: HashMap<Var, Exit>,
     /// Saved `loops` maps across enclosing lambda boundaries (see [`Task::Frame`]).
     hidden: Vec<HashMap<Var, Exit>>,
-    /// Calls targeting a module variable or import, in lowering order.
-    calls: Vec<Call<'id, 'gc>>,
     /// The reads of imports that are constants. See [`lower`].
     imported: Vec<Call<'id, 'gc>>,
     /// Labels in `loops` that are blocks (rejecting `Continue`).
@@ -392,13 +376,8 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 then.push(Task::Expr(value));
             }
             Core::App(function, args, _) => {
-                let named = self.named(function)?;
                 then.push(Task::Expr(function));
                 all(args, then);
-                if let Some(named) = named {
-                    then.extend([Task::Make(core), Task::Called(named)]);
-                    return Ok(None);
-                }
             }
             Core::Import(import) => return self.import_node(*import).map(Some),
             Core::Global(name, span) => {
@@ -437,13 +416,11 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                     then.push(Task::Frame(true));
                 }
                 let mut optional = false;
-                for (index, formal) in lambda.params.iter().enumerate() {
-                    let repeated = formal.keyword.is_some() && lambda.params[..index].iter().any(|other| other.keyword == formal.keyword);
-                    let misplaced = formal.keyword.is_none() && formal.default.is_none() && optional;
-                    if repeated || misplaced {
+                for formal in &lambda.params {
+                    if formal.default.is_none() && optional {
                         return Err(CompileError::Formals(lambda.id));
                     }
-                    optional |= formal.keyword.is_none() && formal.default.is_some();
+                    optional |= formal.default.is_some();
                     self.reserve_var(formal.var)?;
                     // A parameter enters scope after its default is lowered. A default can therefore refer only to earlier parameters.
                     then.extend(formal.default.as_ref().map(Task::Expr));
@@ -458,18 +435,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                     then.push(Task::Frame(false));
                 }
                 then.push(Task::Optional(lambda));
-                return Ok(None);
-            }
-            Core::KeywordApp(function, args, _) => {
-                let labels: Vec<Option<Keyword<'gc>>> = args.iter().map(|arg| arg.keyword).collect();
-                if labels.iter().enumerate().any(|(index, label)| label.is_some() && labels[..index].contains(label)) {
-                    return Err(CompileError::SameKeyword);
-                }
-                let named = self.named(function)?;
-                then.push(Task::Expr(function));
-                then.extend(args.iter().map(|arg| Task::Expr(&arg.value)));
-                then.push(Task::Keyword(labels));
-                then.extend(named.map(Task::Called));
                 return Ok(None);
             }
             Core::CaseLambda(case) => {
@@ -589,23 +554,15 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             }
             Core::Set(Place::Local(var), _) => Node::Set(*var, last(vals, 1)[0]),
             Core::Set(Place::Slot { slot, checked }, value) => {
-                // An unnamed lambda takes the name of the module variable that it defines. The lambda of a keyword procedure becomes its
-                // core, so it takes the name of the core's variable.
+                // An unnamed lambda takes the name of the module variable that it defines.
                 let unnamed = match &**value {
                     Core::Lambda(lambda) if lambda.name.is_none() => Some(lambda.id),
                     Core::OptionalLambda(lambda) if lambda.name.is_none() => Some(lambda.id),
                     Core::CaseLambda(case) if case.name.is_none() => Some(case.id),
                     _ => None,
                 };
-                let mut named = *slot;
-                if let Core::OptionalLambda(lambda) = &**value
-                    && lambda.params.iter().any(|formal| formal.keyword.is_some())
-                    && let Some((core, _, _)) = self.unit.and_then(|unit| unit.keyword_definition(*slot))
-                {
-                    named = core;
-                }
                 if let Some(id) = unnamed
-                    && let Some(name) = self.slot_name(named)
+                    && let Some(name) = self.slot_name(*slot)
                 {
                     self.names.name(id, name);
                 }
@@ -645,7 +602,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 Node::Intrinsic(Prim::Slot(op, slot), self.tree.list(value))
             }
             Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => unreachable!("leaves are lowered as they're reached"),
-            Core::OptionalLambda(_) | Core::KeywordApp(..) | Core::CaseLambda(_) => unreachable!("optional lambdas, case lambdas and keyword calls have tasks of their own"),
+            Core::OptionalLambda(_) | Core::CaseLambda(_) => unreachable!("optional lambdas and case lambdas have tasks of their own"),
             Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Receive(..) => unreachable!("loops, blocks, jumps and receives have tasks of their own"),
         })
     }
@@ -905,19 +862,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         }
     }
 
-    /// Identifies the module variable or import targeted by call callee `function`, if statically known.
-    fn named(&self, function: &Core<'gc>) -> Result<Option<l0::Callee<'gc>>, CompileError> {
-        Ok(match function {
-            Core::Ref(Place::Slot { slot, .. }) => Some(l0::Callee::Variable(*slot)),
-            Core::Import(import) => Some(l0::Callee::Import(*import)),
-            Core::Global(name, span) => match self.global(*name, *span)? {
-                Binding::Slot(slot) => Some(l0::Callee::Variable(slot)),
-                Binding::Import(import) => Some(l0::Callee::Import(import)),
-            },
-            _ => None,
-        })
-    }
-
     /// Builds the [`Node::OptionalLambda`] of `lambda` from its lowered defaults and body.
     fn optional(&mut self, lambda: &OptionalLambda<'gc>, vals: &mut Vec<Id<'id>>) -> Id<'id> {
         let defaults = lambda.params.iter().filter(|formal| formal.default.is_some()).count();
@@ -933,7 +877,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             } else {
                 None
             };
-            formals.push(l0::Formal { keyword: formal.keyword, default });
+            formals.push(l0::Formal { default });
         }
         let (params, formals) = (self.tree.list(lambda.params.iter().map(|formal| formal.var)), self.tree.list(formals));
         self.names.describe(lambda.id, lambda.name, lambda.at);
@@ -960,19 +904,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         let clauses = self.tree.list(clauses);
         let fun = self.tree.function(l0::Function { id: case.id, clauses });
         self.tree.add(Node::Lambda(fun))
-    }
-
-    /// Builds the [`Node::KeywordApp`] of a call from its lowered callee and arguments. `labels` holds the keyword of each argument,
-    /// or `None` for a positional one.
-    fn keyword_call(&mut self, labels: Vec<Option<Keyword<'gc>>>, vals: &mut Vec<Id<'id>>) -> Id<'id> {
-        let mut ids = vals.split_off(vals.len() - labels.len() - 1).into_iter();
-        let callee = ids.next().expect("the callee of a keyword call");
-        let mut args = Vec::with_capacity(labels.len());
-        for (keyword, value) in labels.into_iter().zip(ids) {
-            args.push(l0::Labeled { keyword, value });
-        }
-        let args = self.tree.list(args);
-        self.tree.add(Node::KeywordApp(callee, args))
     }
 
     fn read_node(&mut self, place: Place) -> Node<'id, 'gc> {
@@ -1072,10 +1003,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                     todo.push(&lambda.body);
                 }
                 Core::Intrinsic(_, args, _) | Core::ApplyIntrinsic(_, args, _) => todo.extend(args),
-                Core::KeywordApp(function, args, _) => {
-                    todo.push(function);
-                    todo.extend(args.iter().map(|arg| &arg.value));
-                }
             }
         }
         self.max_var = self.max_var.max(vars);

@@ -11,7 +11,7 @@ use ragwort_common_types::vector::AnyVector;
 
 use crate::failure::{Failure, Operation};
 use crate::arity::ExpectedArity;
-use crate::objects::{Condition, ConditionFields, KeywordProcedure, KeywordProcedureFields, Struct, StructFields, StructType, StructTypeFields};
+use crate::objects::{Condition, ConditionFields, Struct, StructFields, StructType, StructTypeFields};
 use crate::{Argument, Fault};
 
 /// What only a runtime knows about its procedures and code. A condition's trace holds pairs of a code value and a position
@@ -21,10 +21,7 @@ pub trait CodeInfo<'gc>: Copy {
     fn procedure_name(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Symbol<'gc>>;
     /// Returns the positional arity of `procedure`, or `None` if it is not one of the runtime's procedures.
     fn procedure_arity(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity>;
-    /// Returns the positional arity of keyword procedure `procedure`, read from the parameters of its core procedure, or `None`
-    /// if the runtime does not know them.
-    fn keyword_arity(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity>;
-    /// Returns whether `value` is a procedure of the runtime. A keyword procedure is one.
+    /// Returns whether `value` is a procedure of the runtime.
     fn is_procedure(self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool;
     /// Appends the entries of a call that a trace recorded as `code` and `at`: the procedures inlined there, innermost
     /// first, then the procedure of `code`.
@@ -59,16 +56,9 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         }
     }
 
-        /// Returns the expected positional arity of `procedure`, when it is a closure, keyword procedure, or struct type constructor.
+    /// Returns the expected arity of `procedure`, when it is a closure or a struct type constructor.
     pub fn procedure_expected_arity(self, procedure: Value<'gc>) -> Option<ExpectedArity> {
         let mc = self.0;
-        if let Some(keyword) = procedure.downcast::<KeywordProcedure>(mc) {
-            if let Some(expected) = self.1.procedure_arity(mc, keyword.plain(mc)) {
-                return Some(expected);
-            }
-            // The core closure also takes one argument for each keyword, so the positional parameters are read from the signature.
-            return self.1.keyword_arity(mc, procedure);
-        }
         if let Some(kind) = procedure.downcast::<StructType>(mc) {
             return Some(ExpectedArity::Exactly(StructTypeFields::fields(kind, mc)));
         }
@@ -77,12 +67,7 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
 
     /// Returns the name bound to `procedure`, or `None` for anonymous procedures and non-procedures.
     pub fn procedure_name(self, procedure: Value<'gc>) -> Option<Symbol<'gc>> {
-        let mc = self.0;
-        let procedure = match procedure.downcast::<KeywordProcedure>(mc) {
-            Some(keyword) => keyword.core(mc),
-            None => procedure,
-        };
-        self.1.procedure_name(mc, procedure)
+        self.1.procedure_name(self.0, procedure)
     }
 
     /// Returns whether `value` is a valid target for [`Traits::FOR_FIRST`](ragwort_common_core::Traits::FOR_FIRST):
@@ -267,7 +252,6 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
             Fault::ValueCount => Raised::ValueCount { received: first.and_then(Value::as_fixnum).and_then(|received| usize::try_from(received).ok()) },
             Fault::NotProcedure => Raised::NotProcedure { value: first },
             Fault::Unbound => Raised::Unbound { name: first.and_then(Symbol::of) },
-            Fault::Keyword => Raised::Keyword { message, irritants: operands },
             Fault::Syntax => Raised::Syntax { message, irritants: operands },
             Fault::Error => Raised::Error { message, irritants: operands },
             fault => Raised::Other { fault, operation, operands },
@@ -405,8 +389,6 @@ pub enum Raised<'gc> {
     NotProcedure { value: Option<Value<'gc>> },
     /// A variable was read or assigned before its definition ran.
     Unbound { name: Option<Symbol<'gc>> },
-    /// A call passed a keyword argument the procedure does not accept, or omitted one it requires.
-    Keyword { message: Value<'gc>, irritants: Value<'gc> },
     /// A macro reported a syntax error.
     Syntax { message: Value<'gc>, irritants: Value<'gc> },
     /// The program called `(error message irritant ...)`.

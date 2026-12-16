@@ -6,7 +6,7 @@ impl<'s, 'gc> Run<'s, 'gc> {
     /// Handles the requests that the inner loop can complete by itself. Every other request exits to
     /// the outer loop.
     ///
-    /// - `apply` and `keyword-apply` are laid out as a direct call.
+    /// - `apply` is laid out as a direct call.
     /// - A non-tail `with-mark` sets its continuation mark and calls its procedure in a
     ///   frame above the saved marks. The return restores the saved marks.
     /// - A `with-mark` in tail position sets its mark on the current frame, if that frame can hold
@@ -28,10 +28,6 @@ impl<'s, 'gc> Run<'s, 'gc> {
             // front of it. A last argument that is not a proper list exits to the outer loop.
             Request::Apply if spread && args == 2 => match self.applied(frame.get(base + 1))? {
                 Some(rest) => Call { base, argc: 0, rest },
-                None => return Err(Exit::Request { base, args, request, spread, tail }),
-            },
-            Request::KeywordApply if !spread => match self.keyword_call(base, args) {
-                Some(call) => call,
                 None => return Err(Exit::Request { base, args, request, spread, tail }),
             },
             Request::WithMark if !spread && !tail && args >= 3 => return self.marked_call(base, args, request),

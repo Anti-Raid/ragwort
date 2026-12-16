@@ -23,8 +23,6 @@ objects! {
         names: Value,
         interface: Frozen<std::boxed::Box<dyn std::any::Any>>,
     } items Value
-    /// A procedure accepting keyword arguments (see `ragwort_bytecode_vm::keyword`): wraps a `core` procedure and an optional `plain` procedure, accompanied by sorted lists of accepted `keywords` and `required` keywords.
-    pub struct KeywordProcedure { plain: Value, core: Value, keywords: Value, required: Value }
     /// Descriptor for a record structure type (see [`crate::structs`]):
     ///
     /// - `name`: The structure type name (symbol).

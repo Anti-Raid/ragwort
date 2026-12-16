@@ -29,7 +29,6 @@ use ragwort_common_core::structs::Structs;
 use ragwort_common_core::PrinterDef;
 use ragwort_common_intrinsics::Intrinsic;
 
-use crate::keyword::{self, CallShape};
 use crate::structs::{self, Call, Declared, Member};
 use crate::template::{self, Inline};
 use crate::{BackendCompile, Callable, CompileError, Core, GlobalError, Place, Prim, Var, compile_in};
@@ -234,8 +233,6 @@ pub struct Export {
     pub mutable: bool,
     /// Optional inlining template used when calls to this export can be inlined directly at call sites.
     pub inline: Option<Inline>,
-    /// For keyword procedures, points to the underlying core procedure that statically matched keyword calls can invoke directly.
-    pub core: Option<Box<Export>>,
     /// Type definition metadata associated with this export when it represents a struct constructor or type name.
     pub structure: Option<Box<StructDef>>,
     /// Language tag if this export is a macro; `slot` then holds its transformer closure (not a runtime value).
@@ -406,11 +403,6 @@ impl<'gc> Import<'gc> {
             return Ok(Core::Intrinsic(Prim::Intrinsic(Intrinsic::ModuleRef), read, None));
         }
         self.variable(mc, slot).map(Core::Quote).ok_or(Unusable::Uninitialized)
-    }
-
-    /// Returns an [`Import`] pointing to the underlying core procedure if this import represents a keyword procedure.
-    pub fn keyword_core(self) -> Option<Self> {
-        Some(Self { module: self.module, export: self.export.core.as_deref()?, name: self.name })
     }
 
     /// Verifies that this import can be evaluated as a runtime value (called by front ends before emitting [`Core::Import`]).
@@ -644,7 +636,7 @@ pub enum ModuleError {
     Conflict,
     /// Attempted to export an identifier that is not defined in the module.
     NotDefined,
-    /// Attempted to mutate an immutable definition, such as a keyword procedure or a struct type descriptor.
+    /// Attempted to mutate an immutable definition, such as a struct type descriptor.
     Immutable,
     /// A required module could not be found.
     Resolve,
@@ -852,7 +844,7 @@ impl<'gc> Description<'gc> {
     }
 }
 
-/// Per-form compilation context used during lowering to resolve module bindings, struct procedures, and keyword procedures.
+/// Per-form compilation context used during lowering to resolve module bindings and struct procedures.
 pub struct Unit<'b, 'gc> {
     builder: &'b ModuleBuilder<'b, 'gc>,
     form: u32,
@@ -869,18 +861,6 @@ impl<'b, 'gc> Unit<'b, 'gc> {
     /// Returns the declarations of the host libraries that the module's code calls, in order. See [`Callable`].
     pub fn hosts(&self) -> &'static [&'static [ragwort_common_core::host::HostDef]] {
         self.builder.callable.hosts
-    }
-
-    /// Returns `(core_place, call_shape)` if `slot` is a keyword procedure of this module.
-    pub(crate) fn keyword_core(&self, slot: u32) -> Option<(Place, &CallShape<'gc>)> {
-        let (core, shape) = self.builder.keyword_def(slot)?;
-        Some((self.builder.place(core, self.form, self.defining), shape))
-    }
-
-    /// Returns `(core_slot, core_place, call_shape)` for keyword procedure `slot`, or `None` if not declared as one.
-    pub(crate) fn keyword_definition(&self, slot: u32) -> Option<(u32, Place, &CallShape<'gc>)> {
-        let (core, shape) = self.builder.keyword_def(slot)?;
-        Some((core, self.builder.place(core, self.form, self.defining), shape))
     }
 
     /// Returns the name of module variable `slot`, if the module records one.
@@ -1028,8 +1008,6 @@ pub struct ModuleBuilder<'b, 'gc> {
     assigned: HashSet<u32>,
     /// Boxed, since a module may hold thousands and an `Inline` is large.
     inlines: HashMap<u32, Box<Inline>>,
-    /// Maps keyword procedure slots to their underlying core implementation slot and keyword call shape.
-    cores: HashMap<u32, (u32, CallShape<'gc>)>,
     /// Maps struct type descriptor slots to their type object and member slots, and maps constructor slots to their struct definitions.
     kinds: HashMap<u32, (Value<'gc>, Vec<(u32, Member)>)>,
     structs: HashMap<u32, StructDef>,
@@ -1142,7 +1120,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             exports: Vec::new(),
             assigned: HashSet::default(),
             inlines: HashMap::default(),
-            cores: HashMap::default(),
             kinds: HashMap::default(),
             structs: HashMap::default(),
             struct_slots: HashSet::default(),
@@ -1616,16 +1593,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Place::Slot { slot, checked: !defined }
     }
 
-    /// Registers `procedure` as a keyword procedure with shape `shape` implemented by underlying core procedure `core`, allowing language front ends to bypass wrapper dispatch when keywords match.
-    pub fn keyword_core(&mut self, procedure: u32, core: u32, shape: CallShape<'gc>) {
-        self.cores.insert(procedure, (core, shape));
-    }
-
-    /// Retrieves the core procedure slot and call shape for keyword procedure `slot`, if registered.
-    pub fn keyword_def(&self, slot: u32) -> Option<(u32, &CallShape<'gc>)> {
-        self.cores.get(&slot).map(|(core, shape)| (*core, shape))
-    }
-
     /// Registers struct type metadata: associates type descriptor slot `def.kind` with runtime object `kind` and member slots `members`, and associates constructor slot `constructor` with `def`.
     pub fn define_struct(&mut self, constructor: u32, def: StructDef, kind: Value<'gc>, members: Vec<(u32, Member)>) {
         self.struct_slots.extend(members.iter().map(|&(slot, _)| slot));
@@ -1739,7 +1706,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         }
     }
 
-    /// Marks variable `slot` as mutated. Returns an error if the variable is immutable: a keyword procedure, or a binding of a struct declaration.
+    /// Marks variable `slot` as mutated. Returns an error if the variable is immutable: a binding of a struct declaration.
     pub fn assign(&mut self, slot: u32) -> Result<(), ModuleError> {
         if !self.assignable(slot) {
             return Err(ModuleError::Immutable);
@@ -1748,13 +1715,12 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Ok(())
     }
 
-    /// Returns `true` if `slot` is mutable (not a keyword procedure or struct binding).
+    /// Returns `true` if `slot` is mutable (not a struct binding).
     fn assignable(&self, slot: u32) -> bool {
-        !(self.cores.contains_key(&slot) || self.procedures.contains_key(&slot) || self.kinds.contains_key(&slot) || self.units.contains_key(&slot) || self.struct_slots.contains(&slot))
+        !(self.procedures.contains_key(&slot) || self.kinds.contains_key(&slot) || self.units.contains_key(&slot) || self.struct_slots.contains(&slot))
     }
 
     /// Declares bindings, requires, structs, enums, and pending provides for top-level form `form` (must run before [`ModuleBuilder::start`]).
-    /// Keyword-parameter lambda definitions also register their core slot for direct dispatch.
     pub fn declare(&mut self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, form: u32, item: &Item<'gc>) -> Result<(), (ModuleError, SyntaxSpan<'gc>)> {
         match item {
             Item::Expr(_) => {}
@@ -1780,15 +1746,8 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
                 let declared = Declared::of_enum(mc, self, form, declaration)?;
                 self.declared.insert(form, declared);
             }
-            Item::Define(name, span, value) => {
-                let slot = self.define(*name, form).map_err(|error| (error, *span))?;
-                if let Core::OptionalLambda(lambda) = value
-                    && lambda.params.iter().any(|formal| formal.keyword.is_some())
-                {
-                    let params: Vec<keyword::Param<'gc>> = lambda.params.iter().map(|formal| keyword::Param { keyword: formal.keyword, optional: formal.default.is_some() }).collect();
-                    let core = self.define_private(*name, form).map_err(|error| (error, *span))?;
-                    self.keyword_core(slot, core, CallShape::of(mc, &params, lambda.rest.is_some()));
-                }
+            Item::Define(name, span, _) => {
+                self.define(*name, form).map_err(|error| (error, *span))?;
             }
         }
         Ok(())
@@ -1836,7 +1795,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     }
 
     /// Compiles top-level form `top` at index `form`, returning its initialization thunk and recording inline templates for lambda definitions.
-    /// Keyword procedures declared via [`ModuleBuilder::keyword_core`] also initialize their core slot.
     pub fn compile(&mut self, mc: &Mutation<'gc>, form: u32, top: Form<'gc>) -> Result<Value<'gc>, CompileError> {
         // The procedures that the form stores, such as a struct's constructors, get templates.
         let mut templates = std::mem::take(&mut self.pending_templates);
@@ -1847,15 +1805,13 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         let (core, defining) = match top {
             Form::Expr(core) => (core, None),
             Form::Define(slot, value) => {
-                // For a keyword procedure, the lambda is lowered to the core procedure, and the core has its own slot.
                 let procedure = matches!(value, Core::Lambda(_) | Core::OptionalLambda(_) | Core::CaseLambda(_));
-                let defined = self.cores.get(&slot).map_or(slot, |&(core, _)| core);
                 // A value that is a lambda only once calls in it are inlined, such as `(or/c string? number?)`, gets a template too.
                 if !self.unnamed.contains(&slot) {
-                    templates.push(defined);
+                    templates.push(slot);
                 }
                 let defining = if procedure {
-                    Some(defined)
+                    Some(slot)
                 } else {
                     None
                 };
@@ -1990,7 +1946,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             if hidden.contains_key(&slot) {
                 continue;
             }
-            let export = self.variable(slot);
+            let export = self.export(slot);
             let Some(inline) = &export.inline else { continue };
             todo.extend(inline.slots());
             hidden.insert(slot, (self.text(mc, slot).into(), export));
@@ -2007,26 +1963,17 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         } else {
             self.procedures.get(&slot).map(|(inline, _)| inline).or(self.inlines.get(&slot).map(|inline| &**inline)).filter(|inline| inline.slots().all(|read| !self.assigned.contains(&read))).cloned()
         };
-        Export { slot, mutable, inline, core: None, structure: self.structs.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false }
-    }
-
-    /// Builds an [`Export`] for `slot`, attaching its `core` export if it is an immutable keyword procedure.
-    fn variable(&self, slot: u32) -> Export {
-        let mut out = self.export(slot);
-        if !out.mutable {
-            out.core = self.cores.get(&slot).map(|&(core, _)| Box::new(self.export(core)));
-        }
-        out
+        Export { slot, mutable, inline, structure: self.structs.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false }
     }
 
     /// Builds a macro [`Export`] for transformer `slot` and `language` tag.
     fn transformer(slot: u32, language: u8) -> Export {
-        Export { slot, mutable: false, inline: None, core: None, structure: None, transformer: Some(language), for_syntax: false }
+        Export { slot, mutable: false, inline: None, structure: None, transformer: Some(language), for_syntax: false }
     }
 
     /// Builds the [`Export`] of the compile-time variable whose box is in `slot`.
     fn compile_time(slot: u32) -> Export {
-        Export { slot, mutable: false, inline: None, core: None, structure: None, transformer: None, for_syntax: true }
+        Export { slot, mutable: false, inline: None, structure: None, transformer: None, for_syntax: true }
     }
 
     /// Returns the name of variable `slot` as text.
@@ -2062,7 +2009,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         let mut forwards = HashMap::default();
         for &(ref name, provided) in &self.exports {
             let out = match provided {
-                Provided::Variable(slot) => self.variable(slot),
+                Provided::Variable(slot) => self.export(slot),
                 Provided::Macro(slot, language) => Self::transformer(slot, language),
                 Provided::CompileTime(slot) => Self::compile_time(slot),
                 Provided::Forward(import, holder) => {
@@ -2093,7 +2040,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         for &name in &reached.names {
             let (slot, local) = match (self.macros.get(&name.to_bits()), self.bindings.get(&name.to_bits())) {
                 (Some(&(slot, language)), _) => (slot, Self::transformer(slot, language)),
-                (None, Some(&Binding::Slot(slot))) => (slot, self.variable(slot)),
+                (None, Some(&Binding::Slot(slot))) => (slot, self.export(slot)),
                 _ => continue,
             };
             let internal = self.text(mc, slot);
@@ -2105,7 +2052,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         for &slot in &reached.slots {
             let export = match self.private_macros.get(&slot) {
                 Some(&language) => Self::transformer(slot, language),
-                None => self.variable(slot),
+                None => self.export(slot),
             };
             hidden.insert(slot, (self.text(mc, slot).into(), export));
         }

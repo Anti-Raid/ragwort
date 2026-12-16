@@ -192,15 +192,15 @@ fn a_modules_files_are_one_body() {
 }
 
 #[test]
-fn keyword_procedures_are_called_across_modules_and_files() {
+fn procedures_with_optional_parameters_are_called_across_modules_and_files() {
     let mut arena = arena();
-    let lib = "(provide greet) (define (greet name #:greeting [greeting \"hi\"]) (string-append greeting \" \" name))";
+    let lib = "(provide greet) (define (greet name [greeting \"hi\"]) (string-append greeting \" \" name))";
     module_in(&mut arena, "lib", &[lib]).unwrap().unwrap();
-    let user = module_in(&mut arena, "user", &["(require lib) (list (greet \"al\") (greet \"al\" #:greeting \"yo\"))"]);
+    let user = module_in(&mut arena, "user", &["(require lib) (list (greet \"al\") (greet \"al\" \"yo\"))"]);
     assert_eq!(user, Ok(Ok("(\"hi al\" \"yo al\")".into())));
-    // Within one module, code in each file calls the core of a keyword procedure that the other file defines.
-    let first = "(define (f #:k [k 1]) k) (define (use) (g #:j 3))";
-    let second = "(define (g #:j j) (f #:k j)) (use)";
+    // Within one module, code in each file calls a procedure that the other file defines.
+    let first = "(define (f [k 1]) k) (define (use) (g 3))";
+    let second = "(define (g j) (f j)) (use)";
     assert_eq!(module_in(&mut arena, "main", &[first, second]), Ok(Ok("3".into())));
     let ops = arena.mutate(|mc| {
         let (symbols, prelude) = (Symbols::of(mc.root(0)).unwrap(), mc.root(1).downcast::<Module>(mc).unwrap());
@@ -215,8 +215,8 @@ fn keyword_procedures_are_called_across_modules_and_files() {
         let code = closures.map(|f| ragwort_bytecode_vm::objects::ClosureFields::code(f, mc).unwrap());
         code.map(|code| listing(ragwort_bytecode_vm::objects::BytecodeFields::ops(code, mc).unwrap())).collect::<Vec<_>>().join("\n")
     });
-    assert!(ops.contains("Call") && !ops.contains("KeywordApply"), "{ops}");
-    // Only the compiler makes a keyword procedure. A core made by hand could see the value that stands for an omitted keyword.
+    assert!(ops.contains("Call"), "{ops}");
+    // There are no keyword procedures, so the intrinsic that made them is gone.
     let made = module_in(&mut arena, "made", &["(rg/intr keyword-procedure #f (lambda (k) k) '(#:k) '())"]);
     assert!(matches!(&made, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownIntrinsic), "{made:?}");
 }
@@ -588,7 +588,7 @@ fn an_image_holds_modules_for_another_arena() {
                    (struct point (x [y #:mutable]))
                    (struct user (name age))
                    (define (make-user name age) (user name age))
-                   (define (greet name #:greeting [greeting \"hello\"]) (string-append greeting \", \" name))
+                   (define (greet name [greeting \"hello\"]) (string-append greeting \", \" name))
                    (define next! (let ((n 0)) (lambda () (set! n (+ n 1)) n)))
                    (next!)
                    (define table (list 'apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 (point 1 2)))
@@ -600,7 +600,7 @@ fn an_image_holds_modules_for_another_arena() {
     let user = "(require library)
                 (define p (point 3 4))
                 (set-point-y! p 5)
-                (list (area p) (match (make-user \"ann\" 3) [(user name _ ...) name]) (greet \"bo\") (greet \"cy\" #:greeting \"hi\") (next!) (next!)
+                (list (area p) (match (make-user \"ann\" 3) [(user name _ ...) name]) (greet \"bo\") (greet \"cy\" \"hi\") (next!) (next!)
                       (eq? (car table) 'apple) table (+ big 1) (total 20 22) (struct-copy point p [x 9]) (equal? (point 1 2) (list-ref table 5))
                       (string->symbol \"apple\") (eq? (string->symbol \"apple\") (car table)))";
     let expected = "(15 \"ann\" \"hello, bo\" \"hi, cy\" 2 3 #t (apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 #(struct:point 1 2)) 1267650600228229401496703205377 42 #(struct:point 9 5) #t apple #t)";
@@ -1515,13 +1515,8 @@ fn enums_are_used_across_modules() {
 }
 
 #[test]
-fn no_file_assigns_a_keyword_procedure() {
-    // Scheme calls of a keyword procedure go directly to its core. Assigning the procedure would leave those calls with the old core.
+fn a_file_assigns_a_procedure_that_another_file_defines() {
     let mut arena = arena();
-    let other = module_in(&mut arena, "main", &["(define (f #:k k) k)", "(set! f 1)"]);
-    assert!(matches!(&other, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Immutable), "{other:?}");
-    let scheme = module_in(&mut arena, "main", &["(define (f #:k k) k) (set! f 1)"]);
-    assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Immutable), "{scheme:?}");
     assert_eq!(module_in(&mut arena, "main", &["(define (f k) k)", "(set! f 1) f"]), Ok(Ok("1".into())));
 }
 
