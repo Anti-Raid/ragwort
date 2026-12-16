@@ -5,8 +5,8 @@
 //! the function's index from the module's table base, so a closure of the function names it. The resume functions follow
 //! the entries in the table.
 //!
-//! This round compiles data operations and control flow inside a function. Calls, guards, requests, machine operations and
-//! host calls fail with [`CompileError::NotYet`].
+//! A function that makes no continuation call also gets a native variant, which a known caller runs with a plain Wasm
+//! `call` (see `known`). What this round cannot compile fails with [`CompileError::NotYet`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +36,7 @@ use crate::{Convention, RUNTIME_MODULE, Scratch};
 mod builder;
 mod flow;
 mod function;
+mod known;
 
 use flow::{Flow, Resume};
 pub use builder::{Builder, Linked, LinkedForm};
@@ -665,6 +666,10 @@ struct Plan {
     cells: u32,
     /// The table slots that the forms before this one took, from the table base.
     table: u32,
+    /// The callees that call sites know.
+    known: known::Known,
+    /// For each L5 function that is native, the Wasm function index of its native variant.
+    natives: Vec<Option<u32>>,
 }
 
 /// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.

@@ -18,6 +18,7 @@ use wasm_encoder::{
 };
 
 use super::flow::{Flow, Resume, UNREACHED};
+use super::known::Known;
 use super::{
     Constant, Constants, FIRST_OWN, INIT_TYPE, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, TYPED_HOST_MODULE,
     catch_function, check, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
@@ -135,10 +136,27 @@ impl Builder {
         hosts: &'static [&'static [HostDef]],
         only_used: bool,
     ) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
-        let mut flows = Vec::with_capacity(program.functions.len());
         for function in program.functions.iter() {
             check(function)?;
-            flows.push(Flow::of(mc, function)?);
+        }
+        // A native function makes no call, so its flow is the same whatever its calls are. It is native only if that flow is
+        // one region with no loop, which the flows of its callers depend on.
+        let mut known = Known::of(mc, program)?;
+        let mut found: Vec<Option<Flow>> = (0..program.functions.len()).map(|_| None).collect();
+        for (index, function) in program.functions.iter().enumerate() {
+            if known.may_be_native(index) {
+                let flow = Flow::of(mc, function, |_| false)?;
+                known.confirm(index, &flow);
+                found[index] = Some(flow);
+            }
+        }
+        let mut flows = Vec::with_capacity(program.functions.len());
+        for (index, (function, flow)) in program.functions.iter().zip(found).enumerate() {
+            let flow = match flow {
+                Some(flow) => flow,
+                None => Flow::of(mc, function, |inst| known.native_call(index, inst).is_some())?,
+            };
+            flows.push(flow);
         }
 
         // Before the first own function is emitted, declare typed `ragwort.host/<name>` imports for fixed-arity host calls.
@@ -189,6 +207,8 @@ impl Builder {
             program: roots + 1,
             cells: roots + 2,
             table: taken.table,
+            known,
+            natives: Vec::new(),
         };
         // The parameter count of each region type that this form declares, in order.
         let mut region_params = Vec::new();
@@ -237,6 +257,23 @@ impl Builder {
                 arity |= ARITY_REST;
             }
             plan.arities.push(arity);
+        }
+        // The native variants follow the regions, one for each function that a call runs natively. No table slot holds them:
+        // only a plain Wasm `call` runs one.
+        let mut called = vec![false; program.functions.len()];
+        for (index, function) in program.functions.iter().enumerate() {
+            for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
+                if let Some((callee, _)) = plan.known.native_call(index, inst) {
+                    called[callee as usize] = true;
+                }
+            }
+        }
+        for &called in &called {
+            let native = called.then(|| {
+                next_function += 1;
+                next_function - 1
+            });
+            plan.natives.push(native);
         }
         let mut next_slot = taken.table + count;
         for flow in &flows {
@@ -347,7 +384,7 @@ impl Builder {
                     plan.region_types[&params]
                 };
                 declared.push(ty);
-                let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, function, flow, index, block, cells)?;
+                let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, function, flow, index, block, cells, false)?;
                 let region = emitter.region()?;
                 // The emitter's work is about one unit for each byte that it wrote, and the module holds every byte so far.
                 written += region.byte_len();
@@ -356,6 +393,19 @@ impl Builder {
                 cells += emitter.cells();
                 regions.push(region);
             }
+        }
+        for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
+            if plan.natives[index].is_none() {
+                continue;
+            }
+            declared.push(convention.types.calls[entry_params(function) - 1]);
+            let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, function, flow, index, 0, cells, true)?;
+            let native = emitter.region()?;
+            written += native.byte_len();
+            Pipeline::admit_bytes(mc, written, native.byte_len())?;
+            slots = slots.max(emitter.slots());
+            cells += emitter.cells();
+            regions.push(native);
         }
         let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + call_shims.len() + 3);
         bodies.push(init_function(convention, &plan, cells, &guard_regs));

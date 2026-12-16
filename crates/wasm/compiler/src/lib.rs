@@ -13,8 +13,8 @@ use ragwort_common_types::gc::Value;
 use ragwort_wasm_inline::{FastPaths, Import};
 use ragwort_wasm_layout::{
     ERROR_SENTINEL, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
-    RECORD_RESUME_SHIFT, RECORD_SIZE, RecordKind, STATUS_PAUSED, WINDOW_BASE, WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT,
-    WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES,
+    RECORD_RESUME_SHIFT, RECORD_SIZE, RecordKind, STATUS_PAUSED, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WINDOW_BASE,
+    WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES,
 };
 use wasm_encoder::{
     BlockType, ConstExpr, EntityType, GlobalSection, GlobalType, ImportSection, InstructionSink, MemArg, MemArgTarget, MemoryType,
@@ -36,6 +36,10 @@ const SLOT: u32 = 8;
 
 /// The number of call types: one for each count of arguments from `0` to `PARAMS_MAX`.
 pub const CALLS: usize = PARAMS_MAX as usize + 1;
+
+/// The last-error word of a native function that returns `ERROR_SENTINEL` to raise the value at the window's `value`. Any
+/// other word is a status that its caller passes to `gc_raise_fault`. No runtime status is `i32::MAX`.
+pub const NATIVE_RAISE: i32 = i32::MAX;
 
 /// The module that compiled code imports the runtime's exports and memory from.
 pub const RUNTIME_MODULE: &str = "gc";
@@ -269,6 +273,10 @@ pub struct Convention {
     /// Global that holds `gc_work_addr()`, the address of the work left.
     pub work: u32,
     pub scratch: Scratch,
+    /// True while emitting a native function, which a plain Wasm `call` runs: it returns its value, never pauses, and
+    /// leaves a raise to its caller with `ERROR_SENTINEL` (see [`NATIVE_RAISE`]). Only code that makes no continuation
+    /// call is native.
+    pub native: bool,
 }
 
 /// The globals of a module after [`Convention::declare`]: the imported table base, then the addresses that
@@ -313,7 +321,7 @@ impl Convention {
             scratch: scratch.paths,
             imports: functions,
         };
-        Convention { paths, control, types: convention_types, table: 0, table_base: 0, work: 8, scratch }
+        Convention { paths, control, types: convention_types, table: 0, table_base: 0, work: 8, scratch, native: false }
     }
 
     /// Returns the convention for a function whose scratch locals start at local `first`.
@@ -390,6 +398,10 @@ impl Convention {
     /// Returns `value` into the top record: makes its parent the top record, restores the marks it saved, and calls its
     /// resume function with the record's offset and `value` as a tail call. The resume function lowers `sp` to the record.
     pub fn return_value(&self, code: &mut InstructionSink<'_>, value: u32) {
+        if self.native {
+            code.local_get(value).return_();
+            return;
+        }
         let Scratch { record, link, .. } = self.scratch;
         self.window_u32(code, WINDOW_FRAME);
         code.local_set(record);
@@ -424,8 +436,34 @@ impl Convention {
     /// Calls control export `control` with the operands on the stack, then finishes it with
     /// [`Convention::control_result`].
     pub fn control_call(&self, code: &mut InstructionSink<'_>, control: Control) {
+        if self.native {
+            self.native_raise(code, control);
+            return;
+        }
         code.call(self.function(control));
         self.control_result(code);
+    }
+
+    /// Leaves a raise of a native function to its caller: `Raise` stores its value at the window's `value` and sets the
+    /// last-error word to [`NATIVE_RAISE`], and `RaiseFault` sets it to its status. Then the function returns
+    /// `ERROR_SENTINEL`. A native function makes no other control call.
+    fn native_raise(&self, code: &mut InstructionSink<'_>, control: Control) {
+        match control {
+            Control::Raise => {
+                let value = self.scratch.value;
+                code.local_set(value).global_get(self.paths.window).local_get(value).i64_store(self.memarg(WINDOW_VALUE, 3));
+                code.global_get(self.paths.last_error).i32_const(NATIVE_RAISE).i32_store(self.memarg(0, 2));
+            }
+            Control::RaiseFault => {
+                let status = self.scratch.address;
+                code.local_set(status).global_get(self.paths.last_error).local_get(status).i32_store(self.memarg(0, 2));
+            }
+            _ => {
+                code.unreachable();
+                return;
+            }
+        }
+        code.i64_const(SENTINEL).return_();
     }
 
     /// Calls control export `control` with the operands on the stack, for its result.
@@ -454,6 +492,21 @@ impl Convention {
         let target = self.scratch.record;
         let count = arguments.len();
         if count <= PARAMS_MAX as usize {
+            // A closure whose arity word is `count` takes exactly `count` arguments as parameters, so it is called with no
+            // call into the runtime. Any other procedure asks `gc_call_target`.
+            self.paths.is_object(code, procedure, WASM_CLOSURE);
+            code.if_(BlockType::Empty);
+            self.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_ARITY);
+            code.i64_const(count as i64).i64_eq().if_(BlockType::Empty);
+            self.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_FUNC);
+            code.i32_wrap_i64().local_set(target);
+            code.local_get(procedure);
+            for argument in arguments {
+                code.local_get(*argument);
+            }
+            code.local_get(target).return_call_indirect(self.table, self.types.calls[count]);
+            code.end();
+            code.end();
             code.local_get(procedure).i32_const(count as i32).call(self.function(Control::CallTarget)).local_tee(target);
             code.i32_const(0).i32_ge_s().if_(BlockType::Empty);
             code.local_get(procedure);
@@ -522,8 +575,19 @@ impl Convention {
     /// returns into function `resume` with `live`, and pauses: returns `ERROR_SENTINEL` with `STATUS_PAUSED` in the
     /// last-error word. The host reaches a step boundary, lowers `pause_at`, and calls the support module's
     /// `continue_run`, which returns `#<void>` into the record.
+    ///
+    /// A native function cannot pause: it takes what is left, down to `0`, so its caller's next charge pauses. Its work
+    /// is bounded, as it has no loop and makes no call.
     pub fn charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32]) {
         let link = self.scratch.link;
+        if self.native {
+            code.global_get(self.work);
+            code.global_get(self.work).i64_load(self.memarg(0, 3)).local_tee(link);
+            code.i64_const(amount as i64).i64_sub().i64_const(0);
+            code.local_get(link).i64_const(amount as i64).i64_ge_u().select();
+            code.i64_store(self.memarg(0, 3));
+            return;
+        }
         code.global_get(self.work).i64_load(self.memarg(0, 3)).local_tee(link);
         code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_PAUSE_AT, 3)).i64_const(amount as i64).i64_add();
         code.i64_lt_u();

@@ -2,7 +2,7 @@
 //! and the values live into each region's head.
 //!
 //! Each L5 block is split at every non-tail call (`Inst::Call`, `Inst::Take`, or non-tail `Request::Apply`) into a chain
-//! of [`Node`]s. Every continuation node after a call is a region head so its live-in values become the record slots saved
+//! of [`Node`]s, except at a native call, which returns in place (see `super::known`). Every continuation node after a call is a region head so its live-in values become the record slots saved
 //! across the call. Other region heads are entry node 0, retreating-edge targets (loop heads), and nodes reached from two
 //! regions. Every region is therefore a loop around an acyclic graph, expressed with structured Wasm control flow.
 
@@ -112,7 +112,9 @@ pub(super) struct Flow {
 impl Flow {
     /// Returns the flow of `function`. Each pass charges compile work for the nodes and edges it visits, once per sweep,
     /// so a function that is too large for the compile's allowance fails with [`CompileError::OutOfFuel`].
-    pub(super) fn of(mc: &Mutation<'_>, function: &Function<'_, '_>) -> Result<Flow, CompileError> {
+    ///
+    /// A call for which `inline` holds does not split its block: it is a native call, which returns in place.
+    pub(super) fn of(mc: &Mutation<'_>, function: &Function<'_, '_>, inline: impl Fn(&Inst<'_, '_>) -> bool) -> Result<Flow, CompileError> {
         let mut used = vec![false; function.values as usize];
         let mut seen = Vec::new();
         for block in function.blocks.iter() {
@@ -141,7 +143,7 @@ impl Flow {
                 (0, Resume::Pause)
             };
             for (index, inst) in block.insts.iter().enumerate().skip(start) {
-                if !is_call_inst(inst) {
+                if !is_call_inst(inst) || inline(inst) {
                     continue;
                 }
                 let next = nodes.len() as u32 + 1;
@@ -191,6 +193,11 @@ impl Flow {
             }
         }
         Ok(flow)
+    }
+
+    /// Returns whether every reached node is in the entry's region, and that region has no loop.
+    pub(super) fn is_single(&self) -> bool {
+        !self.loops[0] && self.order.iter().all(|&node| self.region[node as usize] == 0)
     }
 
     /// Returns the SSA values defined on entry to `node` (block parameters for block starts, caught value for guard

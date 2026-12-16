@@ -200,6 +200,8 @@ struct Loaded {
 thread_local! {
     /// The calls of `gc_table_get_hinted` from compiled code on this thread: the misses of its inline table reads.
     static HINTED_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The calls of `gc_call_target` from compiled code on this thread: the calls that took no inline or direct path.
+    static CALL_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The engine, the runtime and the support module, compiled once for all the tests.
@@ -264,6 +266,13 @@ impl Loaded {
             .func_wrap(RUNTIME_MODULE, "gc_table_get_hinted", move |mut caller: wasmtime::Caller<'_, ()>, table: i64, key: i64, cell: i32| {
                 HINTED_MISSES.with(|misses| misses.set(misses.get() + 1));
                 hinted.call(&mut caller, (table, key, cell))
+            })
+            .expect("the counted import");
+        let target = runtime.get_typed_func::<(i64, i32), i32>(&mut store, "gc_call_target").expect("the export");
+        linker
+            .func_wrap(RUNTIME_MODULE, "gc_call_target", move |mut caller: wasmtime::Caller<'_, ()>, procedure: i64, count: i32| {
+                CALL_TARGETS.with(|calls| calls.set(calls.get() + 1));
+                target.call(&mut caller, (procedure, count))
             })
             .expect("the counted import");
         let compiled_instance = linker.instantiate(&mut store, &compiled_module).expect("the compiled module links");
@@ -569,9 +578,14 @@ fn bits(value: Value<'_>) -> i64 {
 
 /// Compiles the program from `build` for both back ends.
 fn both<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>) -> (Value<'gc>, Result<Compiled, CompileError>) {
+    both_with(mc, build, CompilerOptions::DEFAULT)
+}
+
+/// Compiles as [`both`] does, with `options` for the wasm back end's shared passes.
+fn both_with<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, options: CompilerOptions) -> (Value<'gc>, Result<Compiled, CompileError>) {
     let thunk = Compiler::DEFAULT.compile_core(mc, Some(module(mc)), build).expect("the VM compiles it");
     let trees = ragwort_common_alloc::Arena::new();
-    let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+    let pipeline = Pipeline { backend: &Compiler::DEFAULT, options };
     let compiled = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).and_then(|mut program| {
         pipeline.optimize_l5(mc, &mut program);
         compile(mc, &program)
@@ -587,6 +601,8 @@ struct Agreed {
     pauses: u32,
     /// The region heads of the compiled module: each has a resume function in the table, past one entry per function.
     heads: u32,
+    /// The calls of `gc_call_target` in the wasm run.
+    call_targets: u32,
 }
 
 fn agree(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Agreed {
@@ -595,17 +611,24 @@ fn agree(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Agreed {
 
 /// Runs as [`agree`] does, with `slice` units of work between pauses.
 fn agree_in_slices(slice: u64, build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Agreed {
+    agree_with(CompilerOptions::DEFAULT, slice, build)
+}
+
+/// Runs as [`agree_in_slices`] does, with `options` for the wasm back end's shared passes.
+fn agree_with(options: CompilerOptions, slice: u64, build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Agreed {
     let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let core = build(mc);
-        let (thunk, compiled) = both(mc, &core);
+        let (thunk, compiled) = both_with(mc, &core, options);
         let compiled = compiled.expect("the wasm back end compiles it");
         let expected = run_vm(mc, thunk, &[]);
         let mut loaded = Loaded::new(&compiled, slice);
+        CALL_TARGETS.with(|calls| calls.set(0));
         let (result, pauses) = loaded.run_root();
+        let call_targets = CALL_TARGETS.with(std::cell::Cell::get);
         let seen = loaded.seen(result);
         assert_eq!(seen, expected);
-        Agreed { seen, pauses, heads: compiled.table_size - (compiled.root + 1) }
+        Agreed { seen, pauses, heads: compiled.table_size - (compiled.root + 1), call_targets }
     })
 }
 
@@ -1295,6 +1318,217 @@ fn apply_agrees_with_the_vm() {
             Core::ApplyIntrinsic(Prim::Request(Request::Apply), vec![slot(0, false), args_list], None),
         )
     });
+}
+
+/// Options of the shared passes that keep calls of known procedures as calls: no inlining and no contification.
+fn calls_kept() -> CompilerOptions {
+    use ragwort_common_compiler::{Cp0Passes, Passes};
+    CompilerOptions { passes: Passes::all() - Passes::CONTIFY, cp0: Cp0Passes::all() - Cp0Passes::INLINE - Cp0Passes::WRAPPERS, abort_trials: false }
+}
+
+/// `(guard (v (#t handler)) body)`.
+fn guarded<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
+    Core::Guard(Box::new(ragwort_common_front::Guard { var: Var(v), body, handler, traced: false }))
+}
+
+/// `(raise value)`.
+fn raise<'gc>(value: Core<'gc>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Request(ragwort_common_core::Request::Raise), vec![value], None)
+}
+
+/// `(define (leaf x y) (if (< x y) (* x y) (- x y)))`, then the sum of `(leaf i 50)` and `(leaf 50 i)` for `i` below
+/// 200, with `leaf` called as `callee`.
+fn leaf_sum<'gc>(callee: impl Fn() -> Core<'gc>) -> Core<'gc> {
+    let span = SyntaxSpan::default();
+    Core::Loop(
+        Var(90),
+        vec![(Var(91), q(0)), (Var(92), q(0))],
+        Box::new(when(
+            prim(Intrinsic::NumEq, vec![var(91), q(200)]),
+            Core::Break(Var(90), Box::new(var(92)), span),
+            Core::Continue(
+                Var(90),
+                vec![
+                    prim(Intrinsic::Add, vec![var(91), q(1)]),
+                    prim(
+                        Intrinsic::Add,
+                        vec![var(92), prim(Intrinsic::Add, vec![app(callee(), vec![var(91), q(50)]), app(callee(), vec![q(50), var(91)])])],
+                    ),
+                ],
+                span,
+            ),
+        )),
+    )
+}
+
+fn leaf<'gc>() -> Core<'gc> {
+    lambda(&[21, 22], when(prim(Intrinsic::Lt, vec![var(21), var(22)]), prim(Intrinsic::Mul, vec![var(21), var(22)]), prim(Intrinsic::Sub, vec![var(21), var(22)])))
+}
+
+#[test]
+fn calls_of_closures_of_exact_arity_skip_the_runtime() {
+    // A closure through a module variable is unknown, but its arity word matches, so no call asks `gc_call_target`.
+    let exact = agree(|_| let_(vec![(1, set_slot(0, lambda(&[2], prim(Intrinsic::Add, vec![var(2), q(1)]))))], app(slot(0, false), vec![q(41)])));
+    assert_eq!(exact.call_targets, 0);
+    // A closure with a rest list, or called with the wrong count, still asks.
+    let listed = agree(|_| {
+        let rest = Core::Lambda(Lambda { id: lambda_id(), params: vec![Var(2)], optional: 0, rest: Some(Var(3)), body: Box::new(var(3)), name: None, at: None });
+        let_(vec![(1, set_slot(0, rest))], app(slot(0, false), vec![q(1), q(2)]))
+    });
+    assert!(listed.call_targets > 0);
+    let wrong = agree(|_| let_(vec![(1, set_slot(0, lambda(&[2], var(2))))], app(slot(0, false), vec![q(1), q(2)])));
+    assert!(wrong.call_targets > 0);
+    // A continuation is no closure.
+    agree(|_| {
+        let escape = lambda(&[1], prim(Intrinsic::Add, vec![app(var(1), vec![q(5)]), q(100)]));
+        Core::Intrinsic(Prim::Request(ragwort_common_core::Request::CallEc), vec![escape], None)
+    });
+}
+
+#[test]
+fn known_callees_are_called_directly() {
+    // Non-tail self-recursion: `fib` calls itself through `this`, and the body calls the closure it made.
+    let fib = agree_with(calls_kept(), SLICE, |_| {
+        let n = || var(11);
+        let body = when(
+            prim(Intrinsic::Lt, vec![n(), q(2)]),
+            n(),
+            prim(
+                Intrinsic::Add,
+                vec![app(var(10), vec![prim(Intrinsic::Sub, vec![n(), q(1)])]), app(var(10), vec![prim(Intrinsic::Sub, vec![n(), q(2)])])],
+            ),
+        );
+        letrec(vec![(10, lambda(&[11], body))], app(var(10), vec![q(15)]))
+    });
+    assert_eq!(fib.seen, Seen::Fixnum(610));
+    assert_eq!(fib.call_targets, 0);
+    // A known callee reached through an upvalue: `twice` captures `step` from the closures that the body made.
+    let captured = agree_with(calls_kept(), SLICE, |_| {
+        let step = lambda(&[31], when(prim(Intrinsic::Lt, vec![var(31), q(0)]), q(0), prim(Intrinsic::Add, vec![app(var(30), vec![prim(Intrinsic::Sub, vec![var(31), q(1)])]), q(2)])));
+        let twice = lambda(&[33], prim(Intrinsic::Add, vec![app(var(30), vec![var(33)]), app(var(30), vec![q(3)])]));
+        letrec(vec![(30, step), (32, twice)], prim(Intrinsic::Add, vec![app(var(32), vec![q(4)]), app(var(32), vec![q(5)])]))
+    });
+    assert_eq!(captured.call_targets, 0);
+    // Omitted optional parameters are padded, in a direct tail call and a native call.
+    agree_with(calls_kept(), SLICE, |_| {
+        let optional = Core::Lambda(Lambda {
+            id: lambda_id(),
+            params: vec![Var(41), Var(42)],
+            optional: 1,
+            rest: None,
+            body: Box::new(var(41)),
+            name: None,
+            at: None,
+        });
+        letrec(vec![(40, optional)], let_(vec![(43, prim(Intrinsic::Add, vec![app(var(40), vec![q(1)]), app(var(40), vec![q(2), q(3)])]))], app(var(40), vec![var(43)])))
+    });
+}
+
+#[test]
+fn leaves_run_as_native_calls() {
+    // The same loop, with `leaf` known and through a module variable: the native calls need no continuation heads.
+    let native = agree_with(calls_kept(), SLICE, |_| letrec(vec![(20, leaf())], leaf_sum(|| var(20))));
+    let unknown = agree_with(calls_kept(), SLICE, |_| let_(vec![(20, set_slot(0, leaf()))], leaf_sum(|| slot(0, false))));
+    assert_eq!(native.seen, unknown.seen);
+    assert!(native.heads < unknown.heads, "{} heads native, {} unknown", native.heads, unknown.heads);
+    assert_eq!(native.call_targets, 0);
+    // A native callee charges its work without pausing; the caller's loop still pauses.
+    assert!(native.pauses > 0);
+    // With a slice of one unit of fuel, the native calls take what is left and the loop pauses at every round.
+    let tiny = agree_with(calls_kept(), ragwort_common_core::equal::PER_FUEL, |_| letrec(vec![(20, leaf())], leaf_sum(|| var(20))));
+    assert!(tiny.pauses >= 200);
+}
+
+#[test]
+fn native_raises_land_in_the_callers_guard() {
+    // `(define (check x) (if (< x 0) (raise x) (car x)))`: a raise and a fault, each caught, and a fault that escapes.
+    fn check<'gc>() -> Core<'gc> {
+        lambda(&[51], when(prim(Intrinsic::Lt, vec![var(51), q(0)]), raise(var(51)), prim(Intrinsic::Car, vec![var(51)])))
+    }
+    agree_with(calls_kept(), SLICE, |_| {
+        let raised = guarded(52, prim(Intrinsic::Add, vec![app(var(50), vec![q(-5)]), q(1)]), prim(Intrinsic::Add, vec![var(52), q(100)]));
+        let faulted = guarded(53, app(var(50), vec![q(5)]), prim(Intrinsic::ErrorObjectKind, vec![var(53)]));
+        letrec(vec![(50, check())], prim(Intrinsic::Cons, vec![raised, faulted]))
+    });
+    let escaped = agree_with(calls_kept(), SLICE, |_| letrec(vec![(50, check())], prim(Intrinsic::Add, vec![app(var(50), vec![q(7)]), app(var(50), vec![q(8)])])));
+    assert_eq!(escaped.seen, Seen::Raised("wrong-type"));
+}
+
+#[test]
+fn native_values_are_checked_as_a_resume_would() {
+    use ragwort_common_core::Request;
+    // `(define (pair x) (values x (+ x 1)))`.
+    fn pair<'gc>() -> Core<'gc> {
+        lambda(&[61], prim(Intrinsic::Values, vec![var(61), prim(Intrinsic::Add, vec![var(61), q(1)])]))
+    }
+    /// `(call-with-values (lambda () (pair arg)) consumer)`.
+    fn receive<'gc>(consumer: Core<'gc>, arg: i64) -> Core<'gc> {
+        Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, lambda(&[], app(var(60), vec![q(arg)]))], None)
+    }
+    // Taken by a consumer of two, and of three, which raises `arity`.
+    agree_with(calls_kept(), SLICE, |_| {
+        let two = receive(lambda(&[62, 63], prim(Intrinsic::Mul, vec![var(62), var(63)])), 6);
+        let three = guarded(64, receive(lambda(&[65, 66, 67], var(65)), 2), prim(Intrinsic::ErrorObjectKind, vec![var(64)]));
+        letrec(vec![(60, pair())], prim(Intrinsic::Cons, vec![two, three]))
+    });
+    // Two values where one is read raise `value-count`, in a guard and out of one.
+    agree_with(calls_kept(), SLICE, |_| {
+        let caught = guarded(68, prim(Intrinsic::Add, vec![app(var(60), vec![q(1)]), q(1)]), prim(Intrinsic::ErrorObjectKind, vec![var(68)]));
+        letrec(vec![(60, pair())], prim(Intrinsic::Cons, vec![caught, prim(Intrinsic::Add, vec![app(var(60), vec![q(2)]), q(1)])]))
+    });
+    // All the values pass through a call whose values the caller returns.
+    agree_with(calls_kept(), SLICE, |_| {
+        let both = lambda(&[69], app(var(60), vec![var(69)]));
+        letrec(vec![(60, pair()), (70, both)], receive(lambda(&[71, 72], prim(Intrinsic::Sub, vec![var(72), var(71)])), 9))
+    });
+}
+
+/// A clause of a `case-lambda`.
+fn clause<'gc>(params: &[u32], rest: Option<u32>, body: Core<'gc>) -> Lambda<'gc> {
+    Lambda { id: lambda_id(), params: params.iter().map(|&v| Var(v)).collect(), optional: 0, rest: rest.map(Var), body: Box::new(body), name: None, at: None }
+}
+
+fn case_lambda<'gc>(clauses: Vec<Lambda<'gc>>) -> Core<'gc> {
+    Core::CaseLambda(ragwort_common_front::CaseLambda { id: lambda_id(), clauses, name: None, at: None })
+}
+
+/// [`calls_kept`] without the `split` pass, which would make each clause of a local `case-lambda` a procedure of its own.
+fn clauses_kept() -> CompilerOptions {
+    CompilerOptions { passes: calls_kept().passes - ragwort_common_compiler::Passes::SPLIT, ..calls_kept() }
+}
+
+#[test]
+fn calls_of_known_case_lambdas_pick_their_clause_at_compile_time() {
+    // `(define add (case-lambda [(x) (add x 10)] [(x y) (+ x y)]))`: the first clause calls the second through `this`.
+    fn add<'gc>() -> Core<'gc> {
+        case_lambda(vec![clause(&[81], None, app(var(80), vec![var(81), q(10)])), clause(&[82, 83], None, prim(Intrinsic::Add, vec![var(82), var(83)]))])
+    }
+    let picked = agree_with(clauses_kept(), SLICE, |_| {
+        letrec(vec![(80, add())], prim(Intrinsic::Add, vec![app(var(80), vec![q(5)]), app(var(80), vec![q(2), q(3)])]))
+    });
+    assert_eq!(picked.seen, Seen::Fixnum(20));
+    assert_eq!(picked.call_targets, 0);
+    // A clause reached through an upvalue, as a native call in a loop.
+    let captured = agree_with(clauses_kept(), SLICE, |_| {
+        let user = lambda(&[84], prim(Intrinsic::Add, vec![app(var(80), vec![var(84), q(1)]), app(var(80), vec![q(3), var(84)])]));
+        letrec(vec![(80, add()), (85, user)], prim(Intrinsic::Add, vec![app(var(85), vec![q(4)]), app(var(85), vec![q(6)])]))
+    });
+    assert_eq!(captured.call_targets, 0);
+    // A later clause of a `case-lambda` calls `add` through an upvalue of the closure that all its clauses share.
+    let shared = agree_with(clauses_kept(), SLICE, |_| {
+        let user = case_lambda(vec![clause(&[91], None, var(91)), clause(&[92, 93], None, app(var(80), vec![var(92), var(93)]))]);
+        letrec(vec![(80, add()), (90, user)], prim(Intrinsic::Add, vec![app(var(90), vec![q(4), q(5)]), app(var(90), vec![q(6), q(7)])]))
+    });
+    assert_eq!(shared.seen, Seen::Fixnum(22));
+    assert_eq!(shared.call_targets, 0);
+    // A count that picks a clause with a rest list goes through the runtime, and so does one that no clause takes.
+    agree_with(clauses_kept(), SLICE, |_| {
+        let rest = case_lambda(vec![clause(&[86], None, var(86)), clause(&[87], Some(88), var(88))]);
+        let none = guarded(89, app(var(80), vec![]), prim(Intrinsic::ErrorObjectKind, vec![var(89)]));
+        letrec(vec![(80, rest)], prim(Intrinsic::Cons, vec![app(var(80), vec![q(1)]), prim(Intrinsic::Cons, vec![app(var(80), vec![q(1), q(2), q(3)]), none])]))
+    });
+    // `(case-lambda)` takes no call.
+    agree_with(clauses_kept(), SLICE, |_| letrec(vec![(80, case_lambda(Vec::new()))], guarded(89, app(var(80), vec![q(1)]), prim(Intrinsic::ErrorObjectKind, vec![var(89)]))));
 }
 
 #[test]

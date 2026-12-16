@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use ragwort_common_compiler::l5::{Block, Captured, End, Function, Inst, Keys, Val};
+use ragwort_common_compiler::l5::{Block, BlockData, Captured, End, Function, Inst, Keys, Val};
 use ragwort_common_compiler::{CompileError, Prim, SlotOp};
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_common_core::{Fault, MachineOp, Request};
@@ -16,14 +16,14 @@ use ragwort_wasm_inline::Import;
 use ragwort_wasm_layout::{
     ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
     ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, RecordKind, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
-    WINDOW_BASE, WINDOW_END, WINDOW_SP, WINDOW_VALUES, WINDOW_WINDERS,
+    WINDOW_BASE, WINDOW_END, WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES, WINDOW_WINDERS,
     objects::{WasmContinuation, WasmWinder},
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
 use super::flow::{Flow, Stop, end_uses, inst_uses};
 use super::{Constants, Extra, HOST_CALL_IMPORT, Plan, check_locals, entry_params, is_listed, is_object};
-use crate::{Control, Convention, Record, Scratch};
+use crate::{Control, Convention, NATIVE_RAISE, Record, Scratch};
 
 /// A label that a branch can name, innermost last.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,6 +102,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         index: usize,
         head: u32,
         first_cell: u32,
+        native: bool,
     ) -> Result<Emitter<'e, 'a, 'gc>, CompileError> {
         let mut local_of = vec![u32::MAX; function.values as usize];
         let mut next = 0;
@@ -199,7 +200,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let locals = vec![(values + 3, ValType::I64), (2, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
         Ok(Emitter {
             mc,
-            convention: convention.with_scratch(scratch_first),
+            convention: Convention { native, ..convention.with_scratch(scratch_first) },
             plan,
             constants,
             function,
@@ -429,8 +430,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let info = self.flow.nodes[node as usize];
         let data = &function.blocks[info.block as usize];
         self.current_guard = data.guard;
-        for inst in &data.insts[info.start..info.end] {
-            self.inst(code, inst)?;
+        for at in info.start..info.end {
+            match &data.insts[at] {
+                Inst::Call { .. } | Inst::Take { .. } => self.native_call(code, data, at)?,
+                inst => self.inst(code, inst)?,
+            }
         }
         match info.stop {
             Stop::Call { inst, next } => self.call_stop(code, &data.insts[inst], next)?,
@@ -492,13 +496,103 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         result
     }
 
-    /// Emits a tail call to procedure `f` with `args`.
+    /// Emits a tail call to procedure `f` with `args`: straight to the entry of a known callee, else through
+    /// [`Convention::call_procedure`].
     fn tail_call(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) {
+        if let Some((callee, positional)) = self.plan.known.direct(self.index, f, args.len()) {
+            self.push_arguments(code, f, args, positional);
+            code.return_call(self.plan.regions[callee as usize][&0]);
+            return;
+        }
         let mut locals = Vec::with_capacity(args.len());
         for arg in args {
             locals.push(self.local(*arg));
         }
         self.convention.call_procedure(code, self.local(f), &locals);
+    }
+
+    /// Pushes the parameters of a direct call: the closure `f`, `args`, and `Value::UNSUPPLIED` for each omitted optional
+    /// parameter up to `positional`.
+    fn push_arguments(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val], positional: usize) {
+        code.local_get(self.local(f));
+        for arg in args {
+            code.local_get(self.local(*arg));
+        }
+        for _ in args.len()..positional {
+            code.i64_const(Value::UNSUPPLIED.to_bits() as i64);
+        }
+    }
+
+    /// Emits `inst`, a call of a native function, in place: a plain Wasm `call` of its native variant. A raise that the
+    /// callee left (`ERROR_SENTINEL`) is raised here, in the caller's guard. Then the values that it returned are checked
+    /// and bound as a resume function of the call's continuation would.
+    fn native_call(&self, code: &mut InstructionSink<'_>, block: &BlockData<'a, 'gc>, index: usize) -> Result<(), CompileError> {
+        let inst = &block.insts[index];
+        let Some((callee, positional)) = self.plan.known.native_call(self.index, inst) else {
+            return Err(CompileError::InvalidIrFound("a call that splits no block"));
+        };
+        let Some(native) = self.plan.natives[callee as usize] else { return Err(CompileError::InvalidIrFound("a native call of a function with no native variant")) };
+        let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return Err(CompileError::InvalidIrFound("a native call that is no call")) };
+        let result = self.wide;
+        self.push_arguments(code, *f, args, positional);
+        code.call(native).local_set(result);
+        code.local_get(result).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        // Both are read before a guard's record is written, which may grow the segment and clear the last-error word.
+        self.convention.paths.last_error(code);
+        code.local_set(self.status);
+        code.global_get(self.convention.paths.window).i64_load(self.memarg64(u64::from(WINDOW_VALUE))).local_set(result);
+        self.push_guard_records(code);
+        code.local_get(self.status).i32_const(NATIVE_RAISE).i32_eq().if_(BlockType::Empty);
+        code.local_get(result);
+        self.convention.control_call(code, Control::Raise);
+        code.end();
+        code.local_get(self.status);
+        self.convention.control_call(code, Control::RaiseFault);
+        code.end();
+        match inst {
+            Inst::Call { dst, .. } => {
+                let returned_all = index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst);
+                if self.used[dst.0 as usize] && !returned_all {
+                    code.local_get(result).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                    self.raise_fault(code, Fault::ValueCount);
+                    code.end();
+                }
+                code.local_get(result).local_set(self.local(*dst));
+            }
+            Inst::Take { dsts, .. } => self.take(code, result, dsts),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Binds `dsts` to the values in `result`, which must be exactly as many, as the resume of an `Inst::Take` does.
+    fn take(&self, code: &mut InstructionSink<'_>, result: u32, dsts: &[Val]) {
+        let values = Value::VALUES.to_bits() as i64;
+        let null = Value::NULL.to_bits() as i64;
+        if let [only] = dsts {
+            code.local_get(result).i64_const(values).i64_eq().if_(BlockType::Empty);
+            self.raise_fault(code, Fault::Arity);
+            code.end();
+            code.local_get(result).local_set(self.local(*only));
+            return;
+        }
+        code.local_get(result).i64_const(values).i64_ne().if_(BlockType::Empty);
+        self.raise_fault(code, Fault::Arity);
+        code.end();
+        code.global_get(self.convention.paths.window).i64_load(self.memarg64(u64::from(WINDOW_VALUES))).local_set(result);
+        for dst in dsts {
+            self.convention.paths.is_pair(code, result);
+            code.i32_eqz().if_(BlockType::Empty);
+            self.raise_fault(code, Fault::Arity);
+            code.end();
+            self.convention.paths.car(code, result);
+            code.local_set(self.local(*dst));
+            self.convention.paths.cdr(code, result);
+            code.local_set(result);
+        }
+        code.local_get(result).i64_const(null).i64_ne().if_(BlockType::Empty);
+        self.raise_fault(code, Fault::Arity);
+        code.end();
     }
 
     /// Emits a host call (`Prim::Host`): uses the typed `ragwort.host/<name>` import when declared for exact arity
