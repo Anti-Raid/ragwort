@@ -14,8 +14,6 @@ use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispa
 
 use super::*;
 
-/// The runtime asset, which `scripts/build-wasm-gc.sh` builds.
-const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
 
 #[host_call(crate = ragwort_common_core::host, name = "shout", flags = DISCARD | REORDER)]
 fn shout(text: String) -> String {
@@ -113,9 +111,8 @@ struct Hosted {
 
 impl Hosted {
     fn new() -> Self {
-        let engine = Wasmtime::new().expect("the engine starts");
-        let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
-        let mut runtime = WasmRuntime::new(&engine, &bytes, 16 << 20, HOSTS).expect("the runtime starts");
+        let engine = &test_engine().0;
+        let mut runtime = test_runtime(16 << 20, HOSTS);
         let caller = engine.load(CALLER).expect("the caller module is valid");
         let instance = runtime.instance();
         let linked = instance.linker.borrow().instantiate(&mut instance.store, &caller).expect("the caller links");

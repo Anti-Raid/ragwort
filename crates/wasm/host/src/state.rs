@@ -46,6 +46,9 @@ pub struct HostState {
     /// True while compiled code runs. Compiled code that a run calls from inside an export of the runtime cannot be nested in
     /// another run, so the import `ragwort.host_code` refuses then. See [`crate::host_code`].
     pub(crate) running: bool,
+    /// The handles of the program vectors of loaded forms. They live as long as the runtime, so the root slot that a form's
+    /// closures read their program by is never reused.
+    pub(crate) programs: Vec<WasmHandle>,
 }
 
 impl HostState {
@@ -67,6 +70,7 @@ impl HostState {
             fault: None,
             objects: SharedObjects::default(),
             running: false,
+            programs: Vec::new(),
         }
     }
 

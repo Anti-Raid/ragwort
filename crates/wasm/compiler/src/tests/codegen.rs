@@ -302,15 +302,16 @@ impl Loaded {
         loaded
     }
 
-    /// Loads `compiled`: makes the module vector and the program vector with its constants, roots the program vector in
+    /// Loads `compiled`: makes the module and the program vector with its constants, roots the program vector in
     /// slot 0, and runs the module's `init`.
     fn load(&mut self, compiled: &Compiled) {
         let slots = compiled.slots.max(initial().len() as u32);
         let undefined = bits(Value::UNDEFINED);
-        let module = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(slots as i32), Val::I64(undefined)]);
+        let variables = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(slots as i32), Val::I64(undefined)]);
         for (index, value) in (0..).zip(initial()) {
-            self.vector_set(module, index, bits(value));
+            self.vector_set(variables, index, bits(value));
         }
+        let module = self.call(Which::Runtime, "gc_make_module", &[Val::I64(bits(Value::FALSE)), Val::I64(variables)]);
         let count = ragwort_wasm_layout::PROGRAM_CONSTANTS + compiled.constants.len() as u32;
         let program = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(count as i32), Val::I64(bits(Value::VOID))]);
         assert_eq!(self.call(Which::Runtime, "gc_set_root", &[Val::I32(0), Val::I64(program)]), 0);
@@ -435,6 +436,7 @@ impl Loaded {
                 self.call(Which::Runtime, "gc_vector_freeze", &[Val::I64(vector)])
             }
             Constant::Module(name) => panic!("no library {name} in these tests"),
+            Constant::Live => panic!("no live constant in these tests"),
         }
     }
 
@@ -1823,7 +1825,7 @@ fn a_program_value_keeps_the_compiled_module() {
         let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
         let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut program);
-        let (compiled, values) = compile_with_values(mc, &program, &[]).expect("it compiles");
+        let (compiled, values) = compile_with_values(mc, &program, &[], false).expect("it compiles");
         let value = compiled.to_value(mc, &values).expect("a program value");
         assert_eq!(Compiled::from_value(mc, value), Ok(Some(compiled)));
         assert_eq!(Compiled::from_value(mc, vector), Ok(None), "another vector is no program value");

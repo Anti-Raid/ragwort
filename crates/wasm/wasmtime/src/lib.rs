@@ -12,8 +12,9 @@
 //! The runtime also imports `ragwort.host_code`, through which an export of the runtime runs compiled code. The linker and the
 //! table are in the store's data, so compiled code links and runs from inside an import as from the host.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use ragwort_wasm_host::{Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Links, Trap, Ty};
 use ragwort_wasm_compiler::TABLE_MODULE;
@@ -42,11 +43,28 @@ mod direct;
 #[path = "tests/programs.rs"]
 mod programs;
 
+#[cfg(test)]
+fn test_engine() -> &'static (Wasmtime, Module) {
+    static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
+    SHARED.get_or_init(|| {
+        let engine = Wasmtime::new().expect("the engine starts");
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm")).expect("the runtime asset");
+        let module = engine.load(&bytes).expect("the runtime compiles");
+        (engine, module)
+    })
+}
+
+#[cfg(test)]
+fn test_runtime(heap: u32, hosts: HostDispatch) -> ragwort_wasm_host::WasmRuntime<Wasmtime> {
+    let (engine, module) = test_engine();
+    ragwort_wasm_host::WasmRuntime::with_module(engine, module, heap, hosts).expect("the runtime starts")
+}
+
 /// The wasmtime engine, configured for the runtime.
 pub struct Wasmtime {
     engine: wasmtime::Engine,
     /// The support module, compiled once for every instance.
-    support: OnceCell<Module>,
+    support: OnceLock<Module>,
 }
 
 impl Wasmtime {
@@ -62,7 +80,7 @@ impl Wasmtime {
         // Compiled code needs tail calls (`ABI.md`, section 1).
         config.wasm_tail_call(true);
         let engine = wasmtime::Engine::new(&config).map_err(|error| EngineError::Module(error.to_string()))?;
-        Ok(Self { engine, support: OnceCell::new() })
+        Ok(Self { engine, support: OnceLock::new() })
     }
 }
 
@@ -220,6 +238,10 @@ impl Engine for Wasmtime {
 
     fn load(&self, bytes: &[u8]) -> Result<Module, EngineError> {
         Module::new(&self.engine, bytes).map_err(|error| EngineError::Module(error.to_string()))
+    }
+
+    fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Module, EngineError> {
+        Module::new(runtime.0.engine(), bytes).map_err(|error| EngineError::Module(error.to_string()))
     }
 
     fn support(&self) -> Result<Module, EngineError> {
@@ -412,7 +434,7 @@ impl<C: AsContextMut<Data = Data>> Access for Context<C> {
 }
 
 impl WasmtimeInstance {
-    /// Instantiates `module`, compiled code, with the runtime as `gc` and the host's imports, as [`link`] does.
+    /// Instantiates `module`, compiled code, with the runtime as `gc` and the host's imports.
     pub fn link(&mut self, module: &Module) -> Result<wasmtime::Instance, EngineError> {
         link(&mut self.store, &self.linker.borrow(), module)
     }

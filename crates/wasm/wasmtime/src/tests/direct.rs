@@ -9,7 +9,6 @@ use ragwort_wasm_host::{HostDispatch, WasmCx, WasmRuntime, WasmSession};
 
 use super::*;
 
-const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
 
 /// The status of an index past the end.
 const ERR_OUT_OF_BOUNDS: i64 = 4;
@@ -17,9 +16,7 @@ const ERR_OUT_OF_BOUNDS: i64 = 4;
 const ERR_NOT_FOUND: i64 = 7;
 
 fn runtime() -> WasmRuntime<Wasmtime> {
-    let engine = Wasmtime::new().expect("the engine starts");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
-    WasmRuntime::new(&engine, &bytes, 16 << 20, HostDispatch::NONE).expect("the runtime starts")
+    test_runtime(16 << 20, HostDispatch::NONE)
 }
 
 /// A host table of two fixed values, which the runtime caches as it reads them.

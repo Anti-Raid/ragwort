@@ -25,6 +25,9 @@ pub trait Engine: Sized + 'static {
     /// Compiles a module.
     fn load(&self, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
+    /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
+    fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
+
     /// Returns the support module (`ABI.md`, section 4.15), compiled. An engine may compile it once and share it.
     fn support(&self) -> Result<Self::Module, EngineError> {
         self.load(&ragwort_wasm_compiler::support::SupportModule::bytes())
@@ -172,6 +175,7 @@ exports! {
     Car = "gc_car" (I64) -> I64;
     Cdr = "gc_cdr" (I64) -> I64;
     MakeVector = "gc_make_vector" (I32, I64) -> I64;
+    MakeModule = "gc_make_module" (I64, I64) -> I64;
     VectorLen = "gc_vector_len" (I64) -> I32;
     VectorRef = "gc_vector_ref" (I64, I32) -> I64;
     VectorSet = "gc_vector_set" (I64, I32, I64) -> I32;
@@ -235,6 +239,9 @@ exports! {
     UnwindRun = "gc_unwind_run" () -> I32;
     ErrorKind = "gc_error_kind" (I64) -> I32;
     Call = "gc_call" (I64, I64) -> I64;
+    LoadModule = "gc_load_module" (I64, I64, I64) -> I64;
+    Program = "gc_program" (I64, I64) -> I64;
+    ProgramCode = "gc_program_code" (I64) -> I32;
 }
 
 /// An engine could not load or instantiate a module.

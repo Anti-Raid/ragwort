@@ -25,6 +25,10 @@ impl Engine for FakeEngine {
         Ok(())
     }
 
+    fn load_code(_runtime: &mut &mut FakeInstance, _bytes: &[u8]) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     fn instantiate(&self, _runtime: &(), _hosts: HostDispatch, _state: Rc<RefCell<HostState>>, _links: Links<Self>) -> Result<FakeInstance, EngineError> {
         Ok(FakeInstance { stamp: self.stamp })
     }

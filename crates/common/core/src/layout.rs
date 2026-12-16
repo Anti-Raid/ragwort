@@ -19,6 +19,8 @@ pub const STRUCT: ObjectLayout = ObjectLayout::of::<objects::Struct>();
 /// The field of a struct instance that holds the word index of its type.
 pub const STRUCT_KIND: usize = objects::Struct::KIND.index();
 pub const STRUCT_TYPE: ObjectLayout = ObjectLayout::of::<objects::StructType>();
+/// A module: its variables are its items.
+pub const MODULE: ObjectLayout = ObjectLayout::of::<objects::Module>();
 
 /// Every constant id from this one up, below the character bit, has this one's kind.
 pub const KIND_CONSTANTS: u32 = 32;

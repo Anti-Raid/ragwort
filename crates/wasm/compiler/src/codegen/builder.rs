@@ -81,6 +81,8 @@ pub struct Builder {
     typed_imports: u32,
     /// Number of typed host function types declared after `INIT_TYPE`.
     typed_types: u32,
+    /// Whether the constants are taken as they are, for code that runs in the arena that compiled it. See [`Builder::live`].
+    live: bool,
 }
 
 impl Default for Builder {
@@ -107,7 +109,15 @@ impl Builder {
             typed_hosts: HashMap::new(),
             typed_imports: 0,
             typed_types: 0,
+            live: false,
         }
+    }
+
+    /// Returns a builder whose forms run in the arena that compiles them, such as code that a compile inside the runtime makes.
+    /// Their constants are the values that the code quotes, as they are: [`Constant::Live`](crate::codegen::Constant::Live) in the
+    /// list, so any value can be one, and the loader puts the values themselves into the program vector.
+    pub fn live() -> Builder {
+        Builder { live: true, ..Builder::new() }
     }
 
     /// Returns the number of forms added so far.
@@ -351,7 +361,7 @@ impl Builder {
 
         // The form's functions are written aside and added to the module only once all of them compiled.
         let mut declared = vec![INIT_TYPE];
-        let mut constants = Constants::new();
+        let mut constants = Constants::new(self.live);
         for (index, function) in program.functions.iter().enumerate() {
             if !function.takes_none && function.more.is_empty() {
                 plan.clauses.push(None);

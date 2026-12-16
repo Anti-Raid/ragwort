@@ -12,16 +12,12 @@ use ragwort_wasm_host::{HostDispatch, WasmCx, WasmHandle, WasmRuntime};
 
 use super::*;
 
-/// The runtime asset, which `scripts/build-wasm-gc.sh` builds.
-const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
 
 /// The status of a table read that found no entry.
 const ERR_NOT_FOUND: u64 = 7;
 
 fn runtime() -> WasmRuntime<Wasmtime> {
-    let engine = Wasmtime::new().expect("the engine starts");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
-    WasmRuntime::new(&engine, &bytes, 16 << 20, HostDispatch::NONE).expect("the runtime starts")
+    test_runtime(16 << 20, HostDispatch::NONE)
 }
 
 /// Calls `export` of the runtime, outside any step, and returns its result.
@@ -517,9 +513,7 @@ fn a_host_object_with_a_limit_of_zero_is_asked_every_time() {
 /// every 10,000. The cache holds at most the default limit, so the arena never runs out; without a limit the cache would not fit.
 #[test]
 fn the_cache_of_a_host_object_fits_a_small_arena() {
-    let engine = Wasmtime::new().expect("the engine starts");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 8 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let mut runtime = test_runtime(8 << 20, HostDispatch::NONE);
     let counts = Rc::new(Counts::default());
     let limit = Some(ragwort_common_types::cache::CACHE_LIMIT);
     let (table, vector): (Kept<WasmHandle, AsTable>, Kept<WasmHandle, AsVector>) = in_step(&mut runtime, |cx| {
@@ -637,9 +631,7 @@ fn a_collected_host_string_gives_its_handle_back() {
 /// The arena counts a host string's bytes when it is made, and reading the text costs work by its length.
 #[test]
 fn a_host_string_counts_its_bytes_and_its_read_costs_work() {
-    let engine = Wasmtime::new().expect("the engine starts");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
-    let mut small = WasmRuntime::new(&engine, &bytes, 1 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let mut small = test_runtime(1 << 20, HostDispatch::NONE);
     let refused = in_step(&mut small, |cx| Ok(cx.external_string("w".repeat(2 << 20)).err()));
     assert_eq!(refused, Some(Fault::OutOfMemory));
     small.collect().expect("a collection");

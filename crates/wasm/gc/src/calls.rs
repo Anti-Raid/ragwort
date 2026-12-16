@@ -18,6 +18,8 @@ use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, RUNTIME, code, report_u64, set
 
 /// The operation of `ragwort.host_code` that calls a procedure.
 const CALL: u32 = 0;
+/// The operation of `ragwort.host_code` that links a live program value with its module and runs its body.
+const LOAD: u32 = 1;
 
 /// What [`call`] answers when the procedure returned.
 const RETURNED: i32 = 0;
@@ -48,8 +50,19 @@ pub fn released<R>(body: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<R, i32>)
 /// otherwise the procedure's calls of the runtime fail. Fails with the status of a fault of the run, such as running out of
 /// work.
 pub fn call<'gc>(_mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -> Result<Called<'gc>, i32> {
+    host_code(CALL, procedure.to_bits(), args.to_bits())
+}
+
+/// Links `program`, a program value made by a live compile in this runtime, with `module` and runs its body to completion.
+/// Only code inside [`released`] may call it.
+pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -> Result<Called<'gc>, i32> {
+    host_code(LOAD, program.to_bits(), module.to_bits())
+}
+
+/// Runs operation `op` of `ragwort.host_code` with `(a, b)` and reads the returned or raised value from `EXCHANGE`.
+fn host_code<'gc>(op: u32, a: u64, b: u64) -> Result<Called<'gc>, i32> {
     let exchange = EXCHANGE.with(|cell| cell.as_ptr() as usize as u32);
-    let status = crate::abi::host_code(CALL, procedure.to_bits(), args.to_bits(), exchange);
+    let status = crate::abi::host_code(op, a, b, exchange);
     // The exports that ran in the call left their own errors and questions to the host.
     crate::hosted::begin();
     let value = Value::from_bits(EXCHANGE.get());

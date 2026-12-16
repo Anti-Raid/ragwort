@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "stamp": "0xe055b7ae07e661b2",
+  "stamp": "0x70d6b69d60175e2c",
   "tag_mask": 15,
   "object_tag": 1,
   "type_shift": 16,
@@ -36,6 +36,9 @@
   "immutable_vector.number": 17,
   "immutable_vector.fields": 0,
   "immutable_vector.items": 1,
+  "module.number": 44,
+  "module.fields": 3,
+  "module.items": 1,
   "box.number": 41,
   "box.fields": 1,
   "box.items": 0,

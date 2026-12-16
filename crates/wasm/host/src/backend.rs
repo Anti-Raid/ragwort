@@ -69,9 +69,6 @@ pub struct WasmRuntime<E: Engine> {
     links: Links<E>,
     /// The vectors of the libraries that loaded programs may import, by name.
     libraries: HashMap<String, WasmHandle>,
-    /// Program-vector root handles of loaded forms, kept alive as long as the runtime's instances live so closures'
-    /// `plan.program` root-slot globals never alias a reused root slot.
-    programs: Vec<WasmHandle>,
 }
 
 impl<E: Engine> WasmRuntime<E> {
@@ -81,16 +78,22 @@ impl<E: Engine> WasmRuntime<E> {
     /// Fails with [`EngineError::Stamp`] if the runtime's layout stamp differs from this build's.
     pub fn new(engine: &E, runtime: &[u8], heap: u32, hosts: HostDispatch) -> Result<Self, EngineError> {
         let module = engine.load(runtime)?;
+        Self::with_module(engine, &module, heap, hosts)
+    }
+
+    /// Instantiates a previously compiled runtime `module` (`ragwort_wasm_gc.wasm`) and starts an arena of `heap` bytes in it.
+    /// Reusing one compiled module across instances avoids recompiling the runtime.
+    pub fn with_module(engine: &E, module: &E::Module, heap: u32, hosts: HostDispatch) -> Result<Self, EngineError> {
         let state = Rc::new(RefCell::new(HostState::new()));
         let links = Links::new();
-        let mut instance = engine.instantiate(&module, hosts, Rc::clone(&state), links.clone())?;
+        let mut instance = engine.instantiate(module, hosts, Rc::clone(&state), links.clone())?;
         check_stamp(&mut instance)?;
         let mut results = [0];
         instance.call(Export::Init, &[u64::from(heap), u64::from(INITIAL_ROOTS)], &mut results)?;
         if results[0] as i64 != 0 {
             return Err(EngineError::Start(results[0] as i64 as i32));
         }
-        let mut runtime = Self { instance, state, links, libraries: HashMap::new(), programs: Vec::new() };
+        let mut runtime = Self { instance, state, links, libraries: HashMap::new() };
         {
             let mut state = runtime.state.borrow_mut();
             let mut calls = Calls { access: &mut runtime.instance, error_word: 0 };
@@ -162,10 +165,6 @@ impl<E: Engine> WasmRuntime<E> {
 
     pub(crate) fn libraries(&mut self) -> &mut HashMap<String, WasmHandle> {
         &mut self.libraries
-    }
-
-    pub(crate) fn keep_program(&mut self, handle: WasmHandle) {
-        self.programs.push(handle);
     }
 
     /// Runs a full collection, between steps, and drops the data of the external references that it freed. The root slots of
@@ -266,9 +265,9 @@ impl<E: Engine> BackendCompile for Wasm<E> {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
         if let Some(builder) = &self.builder {
-            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, Some(&mut builder.borrow_mut()))
+            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, Some(&mut builder.borrow_mut()), false)
         } else {
-            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, None)
+            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, None, false)
         }
     }
 

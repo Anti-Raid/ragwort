@@ -17,7 +17,7 @@ use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG,
     CURSOR_TAG, Class, ERR_NOT_FOUND, EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FALSE, FALSE_IDS, FIXNUM_MASK,
-    FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT,
+    FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, MODULE,
     INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET, OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD,
     PAIR_LENGTH, PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
     TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CLOSURE, WASM_CLOSURE_ARITY,
@@ -899,6 +899,32 @@ impl FastPaths {
         self.header(code, value);
         code.local_get(index).i32_const(3).i32_shl().i32_add().local_get(new).i64_store(self.memarg(VECTOR.items_offset()));
         self.write_barrier(code, value, Slot::Item(VECTOR, index), new);
+    }
+
+    /// Pushes 1 if `value` refers to a module, else 0.
+    pub fn is_module(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.is_object(code, value, MODULE);
+    }
+
+    /// Pushes the number of variables of the module `value`, for a `value` that [`FastPaths::is_module`] accepted.
+    pub fn module_count(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.header(code, value);
+        Self::item_count(code, self.memarg(0));
+    }
+
+    /// Pushes variable `index`, an `i32` local, of the module `value`, for a `value` that is a module with more variables than
+    /// `index`.
+    pub fn module_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
+        self.header(code, value);
+        code.local_get(index).i32_const(3).i32_shl().i32_add().i64_load(self.memarg(MODULE.items_offset()));
+    }
+
+    /// Stores `new` as variable `index` of the module `value`, as [`FastPaths::module_item`] reads it, and applies the write
+    /// barrier. Overwrites the scratch local.
+    pub fn store_module_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32) {
+        self.header(code, value);
+        code.local_get(index).i32_const(3).i32_shl().i32_add().local_get(new).i64_store(self.memarg(MODULE.items_offset()));
+        self.write_barrier(code, value, Slot::Item(MODULE, index), new);
     }
 
     /// `gc_struct_ref`: pushes field `index` of the struct instance `value`.

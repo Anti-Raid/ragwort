@@ -13,8 +13,6 @@ use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmRuntime, WasmSession};
 
 use super::*;
 
-const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
-
 /// The fuel of each run, as hosts give it.
 const FUEL: u64 = 10_000_000;
 
@@ -115,13 +113,12 @@ fn ended(session: &mut WasmSession<'_, '_, Wasmtime>, ran: Ran<'_, Wasm<Wasmtime
 /// Runs every form of `source` on wasmtime and returns the last form's result and the count of pauses.
 fn on_wasm(source: &str) -> (Seen, u32) {
     let (programs, slots) = compile_wasm(source).expect("the wasm back end compiles it");
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
     let module = runtime.make_module(slots).expect("a module");
     let mut loaded = Vec::new();
     for compiled in &programs {
-        loaded.push(runtime.load(&engine, compiled, &module).expect("the program loads"));
+        loaded.push(runtime.load(engine, compiled, &module).expect("the program loads"));
     }
     let mut last = Seen::Other;
     let mut pauses = 0;
@@ -163,11 +160,10 @@ fn on_wasm_linked(source: &str) -> Seen {
     let backend = Wasm::<Wasmtime>::linking();
     let (programs, slots) = compile_with(&backend, source).expect("the wasm back end compiles it");
     let linked = backend.finish_module().expect("a linking back end");
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
     let module = runtime.make_module(slots).expect("a module");
-    let loaded = runtime.load_linked(&engine, &linked, &module).expect("the module loads");
+    let loaded = runtime.load_linked(engine, &linked, &module).expect("the module loads");
     assert_eq!(loaded.len(), programs.len());
     let mut last = Seen::Other;
     for program in &loaded {
@@ -221,12 +217,11 @@ fn what_the_code_generator_cannot_compile_yet_is_refused_by_name() {
 #[test]
 fn a_run_out_of_fuel_fails_and_the_runtime_runs_the_next_program() {
     let (programs, slots) = compile_wasm("(rg/loop forever () 0) (rg/intr + 40 2)").expect("it compiles");
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
     let module = runtime.make_module(slots).expect("a module");
-    let forever = runtime.load(&engine, &programs[0], &module).expect("the loop loads");
-    let answer = runtime.load(&engine, &programs[1], &module).expect("the sum loads");
+    let forever = runtime.load(engine, &programs[0], &module).expect("the loop loads");
+    let answer = runtime.load(engine, &programs[1], &module).expect("the sum loads");
     let mut outcome = runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, 1000);
@@ -281,13 +276,12 @@ fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
                   (define (count n) (rg/loop loop ((i n) (acc 0)) (if (rg/intr = i 0) (rg/break loop acc) (rg/continue loop (rg/intr - i 1) (rg/intr + acc i)))))
                   (rg/intr vector sum-and-pair next bad count)";
     let (programs, slots) = compile_wasm(source).expect("it compiles");
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
     let module = runtime.make_module(slots).expect("a module");
     let mut loaded = Vec::new();
     for compiled in &programs {
-        loaded.push(runtime.load(&engine, compiled, &module).expect("the program loads"));
+        loaded.push(runtime.load(engine, compiled, &module).expect("the program loads"));
     }
     runtime
         .step(|session| {
@@ -420,9 +414,8 @@ fn a_program_reads_the_variables_of_a_library_that_ran_on_the_vm() {
             run_vm(mc, thunk);
         }
 
-        let engine = Wasmtime::new().expect("an engine");
-        let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-        let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+        let engine = &test_engine().0;
+        let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
         let image = ragwort_wasm_compiler::codegen::library_image(mc, lib.module).expect("an image");
         runtime.add_library(&image).expect("the library's vector");
 
@@ -441,7 +434,7 @@ fn a_program_reads_the_variables_of_a_library_that_ran_on_the_vm() {
             let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
             let mut seen = Seen::Other;
             for program in programs_of(mc, &compiled.thunks) {
-                let loaded = runtime.load(&engine, &program, &module).expect("the program loads");
+                let loaded = runtime.load(engine, &program, &module).expect("the program loads");
                 seen = run_wasm(&mut runtime, &loaded);
             }
             if wanted != Seen::Raised("unbound") {
@@ -470,21 +463,20 @@ fn a_mutable_import_sees_the_library_s_later_stores() {
         let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("the program compiles");
 
         // Both run on wasmtime: the library's forms store into its vector, and the program reads it.
-        let engine = Wasmtime::new().expect("an engine");
-        let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-        let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+        let engine = &test_engine().0;
+        let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
         let library_module = runtime.make_module(lib.module.items(mc).len() as u32).expect("a module");
         runtime.register_library("lib", &library_module);
         let mut library_programs = Vec::new();
         for program in programs_of(mc, &lib.thunks) {
-            let loaded = runtime.load(&engine, &program, &library_module).expect("the library loads");
+            let loaded = runtime.load(engine, &program, &library_module).expect("the library loads");
             run_wasm(&mut runtime, &loaded);
             library_programs.push(loaded);
         }
         let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
         let mut reads = Vec::new();
         for program in programs_of(mc, &compiled.thunks) {
-            reads.push(runtime.load(&engine, &program, &module).expect("the program loads"));
+            reads.push(runtime.load(engine, &program, &module).expect("the program loads"));
         }
         let read = reads.last().expect("a read");
         assert_eq!(run_wasm(&mut runtime, read), Seen::Fixnum(2));
@@ -493,10 +485,10 @@ fn a_mutable_import_sees_the_library_s_later_stores() {
         assert_eq!(run_wasm(&mut runtime, read), Seen::Fixnum(3));
 
         // A program that imports a library the runtime does not know is refused.
-        let mut fresh = WasmRuntime::new(&engine, &bytes, 32 << 20, HostDispatch::NONE).expect("the runtime starts");
+        let mut fresh = test_runtime(32 << 20, HostDispatch::NONE);
         let module = fresh.make_module(compiled.module.items(mc).len() as u32).expect("a module");
         let program = programs_of(mc, &compiled.thunks).pop().expect("a program");
-        assert_eq!(fresh.load(&engine, &program, &module).err(), Some(ragwort_wasm_host::LoadError::UnknownLibrary("lib".to_string())));
+        assert_eq!(fresh.load(engine, &program, &module).err(), Some(ragwort_wasm_host::LoadError::UnknownLibrary("lib".to_string())));
     });
 }
 
@@ -971,13 +963,12 @@ fn agree_hosted(source: &str) -> Seen {
         let programs = programs_of(mc, &loaded.thunks);
         (programs, loaded.module.items(mc).len() as u32)
     });
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, WASM_HOSTS).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(32 << 20, WASM_HOSTS);
     let module = runtime.make_module(slots).expect("a module");
     let mut wasm_seen = Seen::Other;
     for compiled in &programs {
-        let loaded = runtime.load(&engine, compiled, &module).expect("the program loads");
+        let loaded = runtime.load(engine, compiled, &module).expect("the program loads");
         wasm_seen = run_wasm(&mut runtime, &loaded);
     }
     assert_eq!(wasm_seen, vm_seen, "single: {source}");
@@ -992,9 +983,9 @@ fn agree_hosted(source: &str) -> Seen {
         let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm links it");
         (backend.finish_module().expect("linked module"), loaded.module.items(mc).len() as u32)
     });
-    let mut linked_rt = WasmRuntime::new(&engine, &bytes, 32 << 20, WASM_HOSTS).expect("the runtime starts");
+    let mut linked_rt = test_runtime(32 << 20, WASM_HOSTS);
     let linked_mod = linked_rt.make_module(linked_slots).expect("a module");
-    let loaded = linked_rt.load_linked(&engine, &linked, &linked_mod).expect("the linked module loads");
+    let loaded = linked_rt.load_linked(engine, &linked, &linked_mod).expect("the linked module loads");
     let mut linked_seen = Seen::Other;
     for program in &loaded {
         linked_seen = run_wasm(&mut linked_rt, program);
@@ -1147,13 +1138,12 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
         (programs_of(mc, &loaded.thunks), loaded.module.items(mc).len() as u32)
     });
 
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 32 << 20, WASM_HOSTS).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(32 << 20, WASM_HOSTS);
     let module = runtime.make_module(slots).expect("a module");
     let mut loaded = Vec::new();
     for compiled in &programs {
-        loaded.push(runtime.load(&engine, compiled, &module).expect("loads"));
+        loaded.push(runtime.load(engine, compiled, &module).expect("loads"));
     }
     let mut vec_handle = None;
     for (idx, program) in loaded.iter().enumerate() {
@@ -1349,14 +1339,10 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         (+ sum-sq dw-log caught st0 y1 st1 y2 st2 matched kv clv num-ok bv-sum tv sv)
     "#;
 
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 64 << 20, HostDispatch::NONE).expect("the runtime starts");
-
+    let mut vm_result = Seen::Other;
     Arena::new(1 << 27, 0).mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let mut vm_mods = MapResolver(HashMap::new());
-        let mut wasm_mods = MapResolver(HashMap::new());
 
         for &name in PRELUDE {
             let text = ragwort_scheme::MODULES
@@ -1365,7 +1351,6 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
                 .map(|&(_, s)| s)
                 .unwrap_or_else(|| panic!("missing prelude library {name}"));
 
-            // Compile & run on VM
             let session = SyntaxSession::new(mc, text).expect("syntax");
             let files = [&session];
             let src = Source { name, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
@@ -1374,58 +1359,54 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
                 run_vm(mc, thunk);
             }
             vm_mods.0.insert(name, vm_loaded.module);
-
-            // Compile & run on Wasm (one linked module per prelude library!)
-            let session = SyntaxSession::new(mc, text).expect("syntax");
-            let files = [&session];
-            let src = Source { name, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-            let backend = Wasm::<Wasmtime>::linking();
-            let wasm_loaded = load_with(mc, symbols, &src, &mut wasm_mods, &backend)
-                .unwrap_or_else(|e| panic!("Wasm compile failed on {name}: {e:?}"));
-            let linked = backend.finish_module().expect("linked prelude module");
-            let slots = wasm_loaded.module.items(mc).len() as u32;
-            let wasm_mod = runtime.make_module(slots).expect("wasm module");
-            runtime.register_library(name, &wasm_mod);
-            let loaded = runtime
-                .load_linked(&engine, &linked, &wasm_mod)
-                .unwrap_or_else(|e| panic!("Wasm load failed on {name}: {e:?}"));
-            for (i, prog) in loaded.iter().enumerate() {
-                let res = run_wasm(&mut runtime, prog);
-                assert!(!matches!(res, Seen::Raised(_)), "prelude {name} form {i} raised: {res:?}");
-            }
-            wasm_mods.0.insert(name, wasm_loaded.module);
         }
 
-        // Now compile & run the test program against the prelude on BOTH VM and Wasm!
         let session = SyntaxSession::new(mc, program_src).expect("syntax");
         let files = [&session];
         let src = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
         let vm_main = load(mc, symbols, &src, &mut vm_mods).expect("VM compiles main");
-        let mut vm_result = Seen::Other;
         for thunk in vm_main.thunks {
             vm_result = run_vm(mc, thunk);
         }
-
-        let session = SyntaxSession::new(mc, program_src).expect("syntax");
-        let files = [&session];
-        let src = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let backend = Wasm::<Wasmtime>::linking();
-        let wasm_main = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles main");
-        let linked = backend.finish_module().expect("linked main");
-        let wasm_mod = runtime.make_module(wasm_main.module.items(mc).len() as u32).expect("main module");
-        let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("main loads");
-        let mut wasm_result = Seen::Other;
-        for (i, prog) in loaded.iter().enumerate() {
-            wasm_result = run_wasm(&mut runtime, prog);
-            assert!(!matches!(wasm_result, Seen::Raised(_)), "main form {i}/{} raised: {wasm_result:?} (constants: {:?})", loaded.len(), linked.forms[i].constants);
-        }
-
-        // sum-sq=55, dw-log=11, caught=100, st0=1, y1=11, st1=1, y2=12, st2=1,
-        // matched=42, kv=10+16=26, clv=3+9=12, num-ok=1, bv-sum=11, tv=8, sv=7
-        let expected = Seen::Fixnum(55 + 11 + 100 + 1 + 11 + 1 + 12 + 1 + 42 + 26 + 12 + 1 + 11 + 8 + 7);
-        assert_eq!(vm_result, expected);
-        assert_eq!(wasm_result, vm_result);
     });
+
+    // Compile & run the full 13-library prelude (including procedural `let/tbl` in `scheme/table`) and `main`
+    // directly inside `ragwort_wasm_gc.wasm` via `gc_load_module` (zero VM involvement).
+    let mut runtime = test_runtime(64 << 20, HostDispatch::NONE);
+    let wasm_result = runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, 200_000_000);
+            let mut result = [0];
+            session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            let libraries = result[0];
+
+            for &name in PRELUDE {
+                let text = ragwort_scheme::MODULES
+                    .iter()
+                    .find(|&&(n, _)| n == name)
+                    .map(|&(_, s)| s)
+                    .unwrap_or_else(|| panic!("missing prelude library {name}"));
+                let (ok, pair) = load_module_in(session, name, text, libraries)
+                    .unwrap_or_else(|status| panic!("Wasm gc_load_module failed on {name} with status {status}"));
+                assert!(ok, "Wasm prelude {name} raised during init");
+                session.instance().call(Export::Car, &[pair], &mut result).expect("gc_car");
+                let module = result[0];
+                let key = make_string_in(session.instance(), name);
+                session.instance().call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
+            }
+
+            let (ok, pair) = load_module_in(session, "main", program_src, libraries).expect("Wasm compiles main");
+            assert!(ok, "Wasm main raised");
+            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            seen_bits(result[0])
+        })
+        .expect("a step");
+
+    // sum-sq=55, dw-log=11, caught=100, st0=1, y1=11, st1=1, y2=12, st2=1,
+    // matched=42, kv=10+16=26, clv=3+9=12, num-ok=1, bv-sum=11, tv=8, sv=7
+    let expected = Seen::Fixnum(55 + 11 + 100 + 1 + 11 + 1 + 12 + 1 + 42 + 26 + 12 + 1 + 11 + 8 + 7);
+    assert_eq!(vm_result, expected);
+    assert_eq!(wasm_result, vm_result);
 }
 
 /// Proves that `Interface::by_slot` keeps `Export::inline` intact so `cp0` inlines cross-module calls to
@@ -1477,9 +1458,8 @@ fn wasm_inlines_cross_module_prelude_calls() {
         (apply-op + (list 1 2 3 4 5 6 7 8 9 10))
     "#;
 
-    let engine = Wasmtime::new().expect("an engine");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 64 << 20, HostDispatch::NONE).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(64 << 20, HostDispatch::NONE);
 
     Arena::new(1 << 26, 0).mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
@@ -1495,7 +1475,7 @@ fn wasm_inlines_cross_module_prelude_calls() {
             let linked = backend.finish_module().expect("linked library");
             let wasm_mod = runtime.make_module(wasm_loaded.module.items(mc).len() as u32).expect("wasm module");
             runtime.register_library(name, &wasm_mod);
-            let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("library loads");
+            let loaded = runtime.load_linked(engine, &linked, &wasm_mod).expect("library loads");
             for prog in &loaded {
                 let res = run_wasm(&mut runtime, prog);
                 assert!(!matches!(res, Seen::Raised(_)), "library {name} raised: {res:?}");
@@ -1522,7 +1502,7 @@ fn wasm_inlines_cross_module_prelude_calls() {
             }
         }
         let wasm_mod = runtime.make_module(loaded_mod.module.items(mc).len() as u32).expect("direct module");
-        let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("direct loads");
+        let loaded = runtime.load_linked(engine, &linked, &wasm_mod).expect("direct loads");
         let mut out = Seen::Other;
         for prog in &loaded {
             out = run_wasm(&mut runtime, prog);
@@ -1537,11 +1517,119 @@ fn wasm_inlines_cross_module_prelude_calls() {
         let loaded_mod = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles first-class");
         let linked = backend.finish_module().expect("linked first-class");
         let wasm_mod = runtime.make_module(loaded_mod.module.items(mc).len() as u32).expect("first-class module");
-        let loaded = runtime.load_linked(&engine, &linked, &wasm_mod).expect("first-class loads");
+        let loaded = runtime.load_linked(engine, &linked, &wasm_mod).expect("first-class loads");
         let mut out = Seen::Other;
         for prog in &loaded {
             out = run_wasm(&mut runtime, prog);
         }
         assert_eq!(out, Seen::Fixnum(55));
     });
+}
+
+fn make_string_in(instance: &mut <Wasmtime as Engine>::Instance, text: &str) -> u64 {
+    let mut result = [0];
+    let len = text.len() as u64;
+    instance.call(Export::ScratchReserve, &[len], &mut result).expect("gc_scratch_reserve");
+    let addr = result[0] as u32;
+    instance.write(addr, text.as_bytes()).expect("write string");
+    instance.call(Export::StringFromScratch, &[len], &mut result).expect("gc_string_from_scratch");
+    assert_ne!(result[0], ragwort_wasm_layout::ERROR_SENTINEL);
+    result[0]
+}
+
+fn load_module_in(
+    session: &mut WasmSession<'_, '_, Wasmtime>,
+    name: &str,
+    source: &str,
+    libraries: u64,
+) -> Result<(bool, u64), i32> {
+    let instance = session.instance();
+    let mut result = [0];
+    instance.call(Export::CollectInsideSteps, &[0], &mut result).expect("gc_collect_inside_steps");
+    let name_val = make_string_in(instance, name);
+    let src_val = make_string_in(instance, source);
+    instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
+    let error_word = result[0] as u32;
+    instance.call(Export::LoadModule, &[name_val, src_val, libraries], &mut result).expect("gc_load_module");
+    if result[0] == ragwort_wasm_layout::ERROR_SENTINEL {
+        let mut status = [0; 4];
+        instance.read(error_word, &mut status).expect("last_error");
+        return Err(i32::from_le_bytes(status));
+    }
+    let pair = result[0];
+    instance.call(Export::Car, &[pair], &mut result).expect("gc_car");
+    let ok = result[0] == Value::TRUE.to_bits();
+    instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+    Ok((ok, result[0]))
+}
+
+#[test]
+fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
+    let mut runtime = test_runtime(64 << 20, HostDispatch::NONE);
+
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, 50_000_000);
+            let mut result = [0];
+            session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            let libraries = result[0];
+
+            // Load prelude libraries (including `scheme/table` which defines procedural `let/tbl` with `define-for-syntax`!)
+            for &name in &["scheme/core", "scheme/number", "scheme/list", "scheme/table"] {
+                let source = ragwort_scheme::MODULES
+                    .iter()
+                    .find(|&&(n, _)| n == name)
+                    .map(|&(_, s)| s)
+                    .expect("prelude library");
+                let (ok, pair) = load_module_in(session, name, source, libraries)
+                    .unwrap_or_else(|status| panic!("gc_load_module failed on {name} with status {status}"));
+                assert!(ok, "prelude {name} raised during init");
+                session.instance().call(Export::Car, &[pair], &mut result).expect("gc_car");
+                let module = result[0];
+                let key = make_string_in(session.instance(), name);
+                session.instance().call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
+            }
+
+            // Now compile & run a user module that uses BOTH:
+            // 1. Cross-module procedural macro `let/tbl` from `scheme/table`
+            // 2. Its own `define-for-syntax` helper + `define-syntax` (`syntax-case` + `quasisyntax` + `datum->syntax`)
+            let user_src = r#"
+                (require "scheme/core")
+                (require "scheme/number")
+                (require "scheme/list")
+                (require "scheme/table")
+
+                (define-for-syntax (double-datum stx)
+                  (let ((n (rg/intr syntax->datum stx)))
+                    (rg/intr datum->syntax stx (* n 2))))
+
+                (define-syntax add-doubled
+                  (lambda (stx)
+                    (syntax-case stx ()
+                      ((_ a b)
+                       #`(+ #,(double-datum #'a) #,(double-datum #'b))))))
+
+                (define opts {'width 6 'height 7})
+                (let/tbl [(w 'width 1) (h 'height 1) (extra 'missing 10)] opts
+                  (+ (* w h) extra (add-doubled 4 5)))
+            "#;
+
+            let (ok, pair) = load_module_in(session, "user", user_src, libraries).expect("user module compiles and runs");
+            assert!(ok, "user module raised");
+            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            // 6*7 + 10 + (4*2 + 5*2) = 42 + 10 + 18 = 70
+            assert_eq!(seen_bits(result[0]), Seen::Fixnum(70));
+
+            // Macro infinite loop cleanly stops with `ERR_OUT_OF_WORK`.
+            Wasm::<Wasmtime>::set_fuel(session, 50_000);
+            let spin_src = r#"
+                (define-syntax spin
+                  (lambda (stx)
+                    (let loop () (loop))))
+                (spin)
+            "#;
+            let failed = load_module_in(session, "spin", spin_src, libraries);
+            assert_eq!(failed, Err(ragwort_wasm_layout::ERR_OUT_OF_WORK));
+        })
+        .expect("a step");
 }

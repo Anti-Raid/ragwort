@@ -3,7 +3,7 @@
 //!
 //! A compile of [`Wasm`](crate::Wasm) returns a program value ([`Compiled::to_value`]) in the compiler's arena. The host
 //! reads it back with [`Compiled::from_value`] and loads it into a runtime with [`WasmRuntime::load`]. Programs of one module
-//! share a [`WasmModule`], whose vector holds the module's variables.
+//! share a [`WasmModule`], the runtime's module object, whose items are the module's variables.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,9 +28,9 @@ use crate::state::{HostState, WasmHandle};
 /// collector can move objects between its slices.
 pub const SLICE: u64 = 1 << 26;
 
-/// The vector of a module's variables in a runtime, which the programs of the module share.
+/// A module of a runtime: its module object, whose items are its variables, which the programs of the module share.
 pub struct WasmModule {
-    vector: WasmHandle,
+    module: WasmHandle,
     slots: u32,
     /// Shared identity constants (`StructType`, `EnumBase`, `UninternedSymbol`) keyed by compiler-side id, so every
     /// form of the module gets the exact same runtime descriptor / symbol object.
@@ -80,6 +80,34 @@ impl<E: Engine> Links<E> {
     pub(crate) fn support(&self) -> Option<Rc<E::Code>> {
         self.0.borrow().as_ref().map(|linked| Rc::clone(&linked.support))
     }
+
+    /// Links the support module that `support` gives, unless a load has.
+    pub(crate) fn ensure_support(&self, cx: &mut E::Cx<'_>, support: impl FnOnce() -> Result<E::Module, EngineError>) -> Result<(), LoadError> {
+        if self.support().is_some() {
+            return Ok(());
+        }
+        let code = E::link_code(cx, &support()?, 0, SUPPORT_FUNCTIONS)?;
+        let ready = E::call_code(cx, &code, "init", &[]).map_err(EngineError::Trap)?;
+        if ready as i64 != 1 {
+            return Err(LoadError::Engine(EngineError::CodeStamp));
+        }
+        *self.0.borrow_mut() = Some(Linked { support: Rc::new(code), next_base: SUPPORT_FUNCTIONS });
+        Ok(())
+    }
+
+    /// Links `loaded` at the next free range of `table_size` slots of the shared table. Returns the code and its table base.
+    /// Fails with [`Fault::NotPending`] before the support module is linked.
+    pub(crate) fn link(&self, cx: &mut E::Cx<'_>, loaded: &E::Module, table_size: u32) -> Result<(E::Code, u32), LoadError> {
+        let Some(table_base) = self.0.borrow().as_ref().map(|linked| linked.next_base) else {
+            return Err(LoadError::Fault(Fault::NotPending));
+        };
+        let code = E::link_code(cx, loaded, table_base, table_size)?;
+        let next_base = table_base.checked_add(table_size).ok_or(LoadError::Fault(Fault::OutOfMemory))?;
+        if let Some(linked) = self.0.borrow_mut().as_mut() {
+            linked.next_base = next_base;
+        }
+        Ok((code, table_base))
+    }
 }
 
 impl<E: Engine> Clone for Links<E> {
@@ -113,7 +141,7 @@ impl From<Fault> for LoadError {
 }
 
 impl<E: Engine> WasmRuntime<E> {
-    /// Makes the vector of a module with `slots` variables, each `UNDEFINED` until a program defines it.
+    /// Makes a module with `slots` variables, each `UNDEFINED` until a program defines it.
     pub fn make_module(&mut self, slots: u32) -> Result<WasmModule, Fault> {
         let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
@@ -122,10 +150,10 @@ impl<E: Engine> WasmRuntime<E> {
         state.scope.clear();
         let made = module_vector(&mut calls, &mut state, slots);
         calls.status(Export::EndStep, &[])?;
-        Ok(WasmModule { vector: made?, slots, shared: RefCell::new(HashMap::new()) })
+        Ok(WasmModule { module: made?, slots, shared: RefCell::new(HashMap::new()) })
     }
 
-    /// Makes the vector of the library in `image`, a library that ran on the VM, and registers it under the image's name, so
+    /// Makes the module of the library in `image`, a library that ran on the VM, and registers it under the image's name, so
     /// that programs loaded later can import it. See `ABI.md`, section 4.18.
     pub fn add_library(&mut self, image: &LibraryImage) -> Result<WasmModule, Fault> {
         let slots = u32::try_from(image.items.len()).map_err(|_| Fault::OutOfMemory)?;
@@ -140,15 +168,15 @@ impl<E: Engine> WasmRuntime<E> {
         calls.status(Export::CollectInsideSteps, &[1])?;
         calls.status(Export::EndStep, &[])?;
         drop(state);
-        let module = WasmModule { vector: made?, slots, shared: RefCell::new(HashMap::new()) };
+        let module = WasmModule { module: made?, slots, shared: RefCell::new(HashMap::new()) };
         self.register_library(&image.name, &module);
         Ok(module)
     }
 
-    /// Registers `module`, the vector of a library that runs in this runtime, under `name`, so that programs loaded later
+    /// Registers `module`, a library that runs in this runtime, under `name`, so that programs loaded later
     /// can import it. A later registration under the same name replaces it for later loads.
     pub fn register_library(&mut self, name: &str, module: &WasmModule) {
-        self.libraries().insert(name.to_string(), module.vector.clone());
+        self.libraries().insert(name.to_string(), module.module.clone());
     }
 
     /// Loads `compiled` into the runtime, for the module `module`: links its module at a free range of the shared table,
@@ -186,30 +214,10 @@ impl<E: Engine> WasmRuntime<E> {
     /// Links `loaded` at a free range of `table_size` slots of the shared table, linking the support module first if no
     /// load has. Returns the code and its table base.
     fn link_module(&mut self, engine: &E, loaded: &E::Module, table_size: u32) -> Result<(E::Code, u32), LoadError> {
-        let support = if self.parts_linked().2.support().is_none() {
-            Some(engine.support()?)
-        } else {
-            None
-        };
         let (instance, _state, links) = self.parts_linked();
         let mut cx = E::cx(instance);
-        if let Some(support) = support {
-            let code = E::link_code(&mut cx, &support, 0, SUPPORT_FUNCTIONS)?;
-            let ready = E::call_code(&mut cx, &code, "init", &[]).map_err(EngineError::Trap)?;
-            if ready as i64 != 1 {
-                return Err(LoadError::Engine(EngineError::CodeStamp));
-            }
-            *links.0.borrow_mut() = Some(Linked { support: Rc::new(code), next_base: SUPPORT_FUNCTIONS });
-        }
-        let Some(table_base) = links.0.borrow().as_ref().map(|linked| linked.next_base) else {
-            return Err(LoadError::Fault(Fault::Malformed));
-        };
-        let code = E::link_code(&mut cx, loaded, table_base, table_size)?;
-        let next_base = table_base.checked_add(table_size).ok_or(LoadError::Fault(Fault::OutOfMemory))?;
-        if let Some(linked) = links.0.borrow_mut().as_mut() {
-            linked.next_base = next_base;
-        }
-        Ok((code, table_base))
+        links.ensure_support(&mut cx, || engine.support())?;
+        links.link(&mut cx, loaded, table_size)
     }
 
     /// Makes the program vector of one form of `code`, with `constants`, and calls the form's `init` export `init`.
@@ -241,24 +249,61 @@ impl<E: Engine> WasmRuntime<E> {
         calls.status(Export::EndStep, &[])?;
         let program = made?;
         let slot = state.roots.slot(&program)?;
+        state.programs.push(program.clone());
         drop(state);
-        let ready = E::call_code(&mut E::cx(instance), code, init, &[u64::from(slot)]).map_err(EngineError::Trap)?;
-        // `init` returns 2 when the runtime refused the module's inline table-read cells.
-        if ready as i64 == 2 {
-            return Err(LoadError::Fault(Fault::OutOfMemory));
-        }
-        if ready as i64 != 1 {
-            return Err(LoadError::Engine(EngineError::CodeStamp));
-        }
-        self.keep_program(program.clone());
+        call_init::<E>(&mut E::cx(instance), code, init, slot)?;
         Ok(WasmProgram { code: Rc::clone(code), table_base, root, program })
     }
 }
 
-/// Makes a module vector of `slots` variables, each `UNDEFINED`, in a root slot.
+/// Calls `init`, the init export of a form of `code`, with the root slot of its program vector.
+fn call_init<E: Engine>(cx: &mut E::Cx<'_>, code: &E::Code, init: &str, slot: u32) -> Result<(), LoadError> {
+    let ready = E::call_code(cx, code, init, &[u64::from(slot)]).map_err(EngineError::Trap)?;
+    // `init` returns 2 when the runtime refused the module's inline table-read cells.
+    if ready as i64 == 2 {
+        return Err(LoadError::Fault(Fault::OutOfMemory));
+    }
+    if ready as i64 != 1 {
+        return Err(LoadError::Engine(EngineError::CodeStamp));
+    }
+    Ok(())
+}
+
+/// Links `program`, a program value that a compile in this runtime made, with the module `module`: makes its program vector
+/// in a root slot from the values of its constants as they are (`gc_program`), compiles and links its code (`gc_program_code`),
+/// and calls its `init`. The support module must be linked. See `ABI.md`, section 4.19.
+pub(crate) fn link_live<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, program: u64, module: u64) -> Result<WasmProgram<E>, LoadError> {
+    let (handle, code, table_size, root) = {
+        let mut held = state.borrow_mut();
+        let mut calls = Calls { access: &mut *cx, error_word: held.last_error_word };
+        // Read the code bytes before `Export::Program` allocates (a collection there could move `program`).
+        let total = calls.status(Export::ProgramCode, &[program])? as usize;
+        let address = calls.raw(Export::ScratchReserve, &[0])? as u32 as usize;
+        let copied = calls.memory()?.get(address..address + total).ok_or(Fault::Malformed)?;
+        let header = copied.get(..PROGRAM_CODE_HEADER).ok_or(Fault::Malformed)?;
+        let table_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let root = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let bytes = copied[PROGRAM_CODE_HEADER..].to_vec();
+        let vector = calls.value(Export::Program, &[program, module])?;
+        let handle = calls.root(&mut held, WasmValue::new(vector))?;
+        (handle, bytes, table_size, root)
+    };
+    let loaded = E::load_code(cx, &code)?;
+    let (code, table_base) = links.link(cx, &loaded, table_size)?;
+    let slot = state.borrow().roots.slot(&handle)?;
+    state.borrow_mut().programs.push(handle.clone());
+    call_init::<E>(cx, &code, "init", slot)?;
+    Ok(WasmProgram { code: Rc::new(code), table_base, root, program: handle })
+}
+
+/// The bytes before the code that `gc_program_code` writes: the table size and the root, each a little-endian `u32`.
+const PROGRAM_CODE_HEADER: usize = 8;
+
+/// Makes a module of `slots` variables, each `UNDEFINED`, in a root slot.
 fn module_vector(calls: &mut Calls<'_>, state: &mut HostState, slots: u32) -> Result<WasmHandle, Fault> {
     let vector = calls.value(Export::MakeVector, &[u64::from(slots), Value::UNDEFINED.to_bits()])?;
-    calls.root(state, WasmValue::new(vector))
+    let module = calls.value(Export::MakeModule, &[Value::FALSE.to_bits(), vector])?;
+    calls.root(state, WasmValue::new(module))
 }
 
 /// Makes the program vector of a form for `module` in a root slot, with its `constants`. Each part of a constant is read
@@ -274,7 +319,7 @@ fn make_program(
     let count = u64::from(PROGRAM_CONSTANTS) + constants.len() as u64;
     let vector = calls.value(Export::MakeVector, &[count, Value::VOID.to_bits()])?;
     let handle = calls.root(state, WasmValue::new(vector))?;
-    let modules = calls.root_value(state, &module.vector)?.bits();
+    let modules = calls.root_value(state, &module.module)?.bits();
     calls.status(Export::VectorSet, &[vector, u64::from(PROGRAM_MODULE), modules])?;
     let mut imports = imports.iter();
     for (position, constant) in (0..).zip(constants) {
@@ -289,7 +334,7 @@ fn make_program(
     Ok(handle)
 }
 
-/// Makes the vector of the library in `image`, with `slots` items, in a root slot. Its constants go first into a scratch
+/// Makes the module of the library in `image`, with `slots` variables, in a root slot. Its constants go first into a scratch
 /// vector laid out as a program vector, so [`make_constant`] reads their parts from it.
 fn library_vector(calls: &mut Calls<'_>, state: &mut HostState, image: &LibraryImage, slots: u32) -> Result<WasmHandle, Fault> {
     let count = u64::from(PROGRAM_CONSTANTS) + image.constants.len() as u64;
@@ -304,7 +349,8 @@ fn library_vector(calls: &mut Calls<'_>, state: &mut HostState, image: &LibraryI
         let value = part(calls, constants, *item)?;
         calls.status(Export::VectorSet, &[vector, index, value])?;
     }
-    calls.root(state, WasmValue::new(vector))
+    let module = calls.value(Export::MakeModule, &[Value::FALSE.to_bits(), vector])?;
+    calls.root(state, WasmValue::new(module))
 }
 
 /// Makes `constant` in the runtime, reading its parts from the program vector `program`.
@@ -419,8 +465,10 @@ fn make_constant(
             let vector = parts_vector(calls, program, items)?;
             calls.value(Export::VectorFreeze, &[vector])
         }
-        // `make_program` puts a library's own vector in place of this constant.
+        // `make_program` puts a library's own module in place of this constant.
         Constant::Module(_) => Err(Fault::Malformed),
+        // A live constant is a value of the runtime that compiled the code; such code is loaded there, by `gc_program`.
+        Constant::Live => Err(Fault::Malformed),
         Constant::SyntaxScope { id } => shared_made(calls, state, shared, *id, |calls| calls.value(Export::MakeSyntaxScope, &[])),
         Constant::SyntaxSource { id, name, size, lines } => shared_made(calls, state, shared, *id, |calls| {
             let mut bytes = Vec::with_capacity(lines.len() * 4 + name.as_ref().map_or(0, Vec::len));
@@ -559,18 +607,23 @@ impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     /// pause for a step boundary, after which [`Backend::run`](ragwort_common_front::Backend::run) goes on with it. Compiled
     /// code keeps values in Wasm locals, so collections inside the step are off while it runs. See `ABI.md`, section 4.18.
     pub fn start(&mut self, program: &WasmProgram<E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
-        let index = program.table_base + program.root;
         let support = self.support();
         let (instance, state) = self.parts();
         let Some(support) = support else { return Err(Fault::NotPending) };
-        let held = state.borrow();
-        let mut calls = Calls { access: &mut *instance, error_word: held.last_error_word };
-        // A program of another runtime fails here, so its table range is never read in this one.
-        held.roots.slot(&program.program)?;
-        let closure = calls.value(Export::MakeClosure, &[u64::from(index), 0, 0])?;
-        drop(held);
-        enter_run::<E>(&mut E::cx(instance), state, &support, &enter_name(0), &[u64::from(index), closure])
+        run_program::<E>(&mut E::cx(instance), state, &support, program)
     }
+}
+
+/// Starts a run of the body of `program`, as [`WasmSession::start`] does.
+pub(crate) fn run_program<'gc, E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, program: &WasmProgram<E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+    let index = program.table_base + program.root;
+    let held = state.borrow();
+    let mut calls = Calls { access: &mut *cx, error_word: held.last_error_word };
+    // A program of another runtime fails here, so its table range is never read in this one.
+    held.roots.slot(&program.program)?;
+    let closure = calls.value(Export::MakeClosure, &[u64::from(index), 0, 0])?;
+    drop(held);
+    enter_run::<E>(cx, state, support, &enter_name(0), &[u64::from(index), closure])
 }
 
 /// Goes on with a run that paused, as [`Backend::run`](ragwort_common_front::Backend::run) does.

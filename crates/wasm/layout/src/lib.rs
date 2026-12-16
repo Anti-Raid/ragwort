@@ -657,6 +657,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("pair.length", PAIR_LENGTH as u64);
     facts.object("vector", VECTOR);
     facts.object("immutable_vector", IMMUTABLE_VECTOR);
+    facts.object("module", MODULE);
     facts.object("box", BOX);
     facts.add("box.value", BOX_VALUE as u64);
     facts.object("struct", STRUCT);

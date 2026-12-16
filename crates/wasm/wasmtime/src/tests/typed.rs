@@ -10,7 +10,6 @@ use wasmtime::Val;
 
 use super::*;
 
-const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
 
 #[host_call(crate = ragwort_common_core::host, name = "take0")]
 fn take0() -> i64 {
@@ -259,9 +258,8 @@ struct Linked {
 
 impl Linked {
     fn new() -> Self {
-        let engine = Wasmtime::new().expect("the engine starts");
-        let bytes = std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh");
-        let mut runtime = WasmRuntime::new(&engine, &bytes, 16 << 20, HOSTS).expect("the runtime starts");
+        let engine = &test_engine().0;
+        let mut runtime = test_runtime(16 << 20, HOSTS);
         let module = engine.load(&caller(&IMPORTS)).expect("the caller module is valid");
         let caller = runtime.instance().link(&module).expect("the caller links");
         Self { runtime, caller }
@@ -398,9 +396,8 @@ fn a_variadic_or_long_call_goes_through_host_call() {
 
 #[test]
 fn an_import_that_the_host_lacks_is_refused_when_linking() {
-    let engine = Wasmtime::new().expect("the engine starts");
-    let bytes = std::fs::read(RUNTIME).expect("the runtime asset");
-    let mut runtime = WasmRuntime::new(&engine, &bytes, 16 << 20, HOSTS).expect("the runtime starts");
+    let engine = &test_engine().0;
+    let mut runtime = test_runtime(16 << 20, HOSTS);
     let refused: [(&[(&str, u32)], &str); 3] = [(&[("nope", 1)], "nope"), (&[("take2", 3)], "take2"), (&[("sum-all", 2)], "sum-all")];
     for (imports, name) in refused {
         let module = engine.load(&caller(imports)).expect("the caller module is valid");

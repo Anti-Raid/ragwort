@@ -875,8 +875,12 @@ dependencies = [
  "ragwort-bytecode-core",
  "ragwort-bytecode-intrinsics",
  "ragwort-common-core",
+ "ragwort-common-front",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
+ "ragwort-modules-core",
+ "ragwort-scheme",
+ "ragwort-wasm-compiler",
  "ragwort-wasm-layout",
 ]
 

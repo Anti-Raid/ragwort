@@ -288,7 +288,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         Ok(wasm)
     }
 
-    /// Loads the program vector from its root slot, and the module vector from it.
+    /// Loads the program vector from its root slot, and the module from it.
     fn load_program(&mut self, code: &mut InstructionSink<'_>) {
         code.global_get(self.plan.roots).i32_load(self.memarg32(0));
         code.global_get(self.plan.program).i32_add().i64_load(self.memarg64(0)).local_set(self.program);
@@ -1264,45 +1264,44 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.slots = self.slots.max(slot + 1);
         code.i32_const(slot as i32).local_set(self.index_local);
         let checked = matches!(op, SlotOp::LoadChecked | SlotOp::StoreChecked);
+        // The loader checks that the module has a variable for each slot that the code uses, so no access is checked here.
         if checked {
-            self.convention.paths.vector_ref(code, self.module, self.index_local);
+            self.convention.paths.module_item(code, self.module, self.index_local);
             code.i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
             self.raise_fault(code, Fault::Unbound);
             code.end();
         }
         match op {
             SlotOp::Load | SlotOp::LoadChecked => {
-                self.convention.paths.vector_ref(code, self.module, self.index_local);
+                self.convention.paths.module_item(code, self.module, self.index_local);
                 code.local_set(into);
             }
             SlotOp::Store | SlotOp::StoreChecked => {
-                self.convention.paths.vector_set(code, self.module, self.index_local, self.local(args[0]));
-                code.drop();
+                self.convention.paths.store_module_item(code, self.module, self.index_local, self.local(args[0]));
                 code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
             }
         }
     }
 
     /// Reads a variable of an imported library, as `(module-ref module slot)` does. The module must be a constant: the
-    /// loader puts the library's own vector in its place, so the read sees later stores. The runtime's `gc_intrinsic` has
-    /// no module objects, so any other module is refused.
+    /// loader puts the library's module in its place, so the read sees later stores.
     fn module_ref(&mut self, code: &mut InstructionSink<'_>, into: u32, args: &[Val]) -> Result<(), CompileError> {
         let [module, slot] = args else { return Err(CompileError::InvalidIrFound("a module-ref of a module that is no constant")) };
         let constant = self.constant_of.get(&module.0).copied();
         if constant.and_then(|value| value.downcast::<ragwort_common_core::objects::Module>(self.mc)).is_none() {
             return Err(CompileError::InvalidIrFound("a module-ref of a module that is no constant"));
         }
-        let vector = self.local(*module);
+        let module = self.local(*module);
         let slot = self.local(*slot);
         code.block(BlockType::Empty).block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(slot).i64_const(1).i64_and().i32_wrap_i64().br_if(1);
         code.local_get(slot).i64_const(1).i64_shr_s().local_tee(self.wide).i64_const(i64::from(i32::MAX)).i64_gt_u().br_if(0);
         code.local_get(self.wide).i32_wrap_i64().local_set(self.index_local);
-        self.convention.paths.is_vector_object(code, vector);
+        self.convention.paths.is_module(code, module);
         code.i32_eqz().br_if(1);
-        self.convention.paths.vector_count(code, vector);
+        self.convention.paths.module_count(code, module);
         code.local_get(self.index_local).i32_le_u().br_if(0);
-        self.convention.paths.vector_item(code, vector, self.index_local);
+        self.convention.paths.module_item(code, module, self.index_local);
         code.local_tee(into).i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
         self.raise_fault(code, Fault::Unbound);
         code.end().br(2).end();

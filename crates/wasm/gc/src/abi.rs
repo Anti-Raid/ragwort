@@ -196,6 +196,9 @@ exports! {
     fn gc_car(pair: value) -> value = crate::collections::car;
     fn gc_cdr(pair: value) -> value = crate::collections::cdr;
     fn gc_make_vector(len: u32, fill: value) -> value = crate::collections::make_vector;
+    fn gc_make_module(name: value, items: value) -> value = crate::modules::make_module;
+    fn gc_program(program: value, module: value) -> value = crate::modules::program;
+    fn gc_program_code(program: value) -> i32 = crate::modules::program_code;
     fn gc_vector_len(vec: value) -> i32 = crate::collections::vector_len;
     fn gc_vector_ref(vec: value, index: u32) -> value = crate::collections::vector_ref;
     fn gc_vector_set(vec: value, index: u32, val: value) -> i32 = crate::collections::vector_set;
@@ -382,4 +385,5 @@ exports! {
     fn gc_string_buffer_len(buffer: value) -> i32 = crate::builders::string_buffer_len;
     fn gc_string_buffer_to_string(buffer: value) -> value = crate::builders::string_buffer_to_string;
     fn gc_call(procedure: value, args: value) -> value = crate::calls::call_procedure;
+    fn gc_load_module(name: value, source: value, libraries: value) -> value = crate::compile::load_module;
 }

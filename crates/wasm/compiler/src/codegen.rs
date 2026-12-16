@@ -232,6 +232,8 @@ pub enum Constant {
     /// The binding value of an identifier bound to variable `key` of a module: `#(name key)` with the module's name, as the
     /// runtime has no module objects. `free-identifier=?` compares such bindings by their keys.
     ModuleBinding { module: String, key: Part },
+    /// A value of the arena that compiled the code, which runs there: the loader takes it as it is. See [`Builder::live`].
+    Live,
     /// A pattern of `syntax-case`: its shape as `Wire` writes it, and its items.
     SyntaxPattern { shape: Vec<u8>, items: Vec<Part> },
     /// A template of `syntax`, as a pattern is.
@@ -255,7 +257,7 @@ pub struct LibraryImage {
 pub fn library_image<'gc>(mc: &Mutation<'gc>, library: ragwort_common_types::gc::Gc<'gc, objects::Module>) -> Result<LibraryImage, CompileError> {
     let name = module_name(mc, library)?;
     let items = library.items(mc);
-    let mut constants = Constants::new();
+    let mut constants = Constants::new(false);
     let mut parts = Vec::with_capacity(items.len());
     for index in 0..items.len() {
         mc.spend_work(ITEM_WORK)?;
@@ -307,6 +309,8 @@ pub(crate) fn is_object(bits: u64) -> bool {
 /// The constants of a compile, each made once. Each one costs compile work for itself, its items and its text, so a large
 /// constant counts against the compile's allowance.
 struct Constants<'gc> {
+    /// Whether values are taken as they are, as [`Constant::Live`]. See [`Builder::live`].
+    live: bool,
     list: Vec<Constant>,
     /// The value of each constant, in the order of `list`.
     values: Vec<Value<'gc>>,
@@ -314,14 +318,22 @@ struct Constants<'gc> {
 }
 
 impl<'gc> Constants<'gc> {
-    fn new() -> Constants<'gc> {
-        Constants { list: Vec::new(), values: Vec::new(), index_of: HashMap::new() }
+    fn new(live: bool) -> Constants<'gc> {
+        Constants { live, list: Vec::new(), values: Vec::new(), index_of: HashMap::new() }
     }
 
     /// Returns the position of the object `root` in the list, adding it and its parts first.
     fn index(&mut self, mc: &Mutation<'gc>, root: Value<'gc>) -> Result<u32, CompileError> {
         if let Some(found) = self.index_of.get(&root.to_bits()) {
             return Ok(*found);
+        }
+        if self.live {
+            mc.spend_work(CONSTANT_WORK)?;
+            let position = u32::try_from(self.list.len()).map_err(|_| CompileError::TooManyConstants)?;
+            self.list.push(Constant::Live);
+            self.values.push(root);
+            self.index_of.insert(root.to_bits(), position);
+            return Ok(position);
         }
         // Parts go first, with an explicit stack. An entry is opened when its parts are pushed, and added once they are
         // all in the list. A part that is open is its own ancestor: a cycle.
@@ -803,7 +815,7 @@ struct Plan {
 
 /// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.
 pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Compiled, CompileError> {
-    compile_with_values(mc, program, &[]).map(|(compiled, _values)| compiled)
+    compile_with_values(mc, program, &[], false).map(|(compiled, _values)| compiled)
 }
 
 /// Compiles `program` as [`compile`] does, and also returns the value of each constant, in the order of
@@ -812,8 +824,13 @@ fn compile_with_values<'gc>(
     mc: &Mutation<'gc>,
     program: &l5::Program<'_, 'gc>,
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
+    live: bool,
 ) -> Result<(Compiled, Vec<Value<'gc>>), CompileError> {
-    let mut builder = Builder::new();
+    let mut builder = if live {
+        Builder::live()
+    } else {
+        Builder::new()
+    };
     let (form, values) = builder.add_with_hosts(mc, program, "init", hosts, true)?;
     let linked = builder.finish();
     let compiled = Compiled {
@@ -890,7 +907,8 @@ impl Prefix {
 /// what this round cannot compile.
 ///
 /// With `into`, the form goes into that builder's module as its next form, and the program value holds no bytes: the
-/// module comes from [`Builder::finish`], and the value's `root` counts from that module's table base.
+/// module comes from [`Builder::finish`], and the value's `root` counts from that module's table base. The builder says then
+/// whether constants are live. Otherwise `live` says it: see [`Builder::live`].
 pub fn compile_form<'id, 'gc>(
     mc: &Mutation<'gc>,
     backend: &dyn BackendCompile,
@@ -898,6 +916,7 @@ pub fn compile_form<'id, 'gc>(
     names: &mut ir::Origins<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
     into: Option<&mut Builder>,
+    live: bool,
 ) -> Result<ragwort_common_front::Compiled<'gc>, CompileError> {
     let trees = ragwort_common_alloc::Arena::new();
     let pipeline = Pipeline { backend, options: CompilerOptions::DEFAULT };
@@ -918,7 +937,7 @@ pub fn compile_form<'id, 'gc>(
         };
         (compiled, values)
     } else {
-        compile_with_values(mc, &program, hosts)?
+        compile_with_values(mc, &program, hosts, live)?
     };
     let thunk = compiled.to_value(mc, &values)?;
     let mut templates = Vec::with_capacity(snapshots.len());
@@ -950,18 +969,9 @@ impl Compiled {
     /// Reads back a program value that [`Compiled::to_value`] made. Returns `None` if `value` is no program value. Each
     /// constant costs compile work again, as when it was compiled.
     pub fn from_value<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Option<Compiled>, CompileError> {
-        let Some(vector) = AnyVector::of(value) else { return Ok(None) };
-        if vector.len(mc) != PROGRAM_ITEMS || vector.get(mc, 0).and_then(Value::as_fixnum) != Some(PROGRAM_MARK) {
-            return Ok(None);
-        }
-        let Some(bytes) = AnyBytevector::of(program_item(mc, vector, 1)) else { return Ok(None) };
-        let Some(values) = AnyVector::of(program_item(mc, vector, 2)) else { return Ok(None) };
-        let mut numbers = [0u32; 4];
-        for (number, index) in numbers.iter_mut().zip(3..) {
-            let Some(found) = program_item(mc, vector, index).as_fixnum().and_then(|found| u32::try_from(found).ok()) else { return Ok(None) };
-            *number = found;
-        }
-        let mut constants = Constants::new();
+        let Some(ProgramValue { bytes, values, table_size, root, slots, cells }) = ProgramValue::of(mc, value) else { return Ok(None) };
+        let numbers = [table_size, root, slots, cells];
+        let mut constants = Constants::new(false);
         for index in 0..values.len(mc) {
             let constant = values.get(mc, index).unwrap_or(Value::FALSE);
             constants.index(mc, constant)?;
@@ -971,6 +981,37 @@ impl Compiled {
         }
         let [table_size, root, slots, cells] = numbers;
         Ok(Some(Compiled { bytes: bytes.to_vec(mc), constants: constants.list, table_size, root, slots, cells }))
+    }
+}
+
+/// The parts of a program value that [`Compiled::to_value`] made, as they are in the arena: the module's bytes and the
+/// constants' values. A loader of code that runs in the arena that compiled it puts the values into the program vector as they
+/// are. See [`Builder::live`].
+#[derive(Clone, Copy)]
+pub struct ProgramValue<'gc> {
+    pub bytes: AnyBytevector<'gc>,
+    pub values: AnyVector<'gc>,
+    pub table_size: u32,
+    pub root: u32,
+    pub slots: u32,
+    pub cells: u32,
+}
+
+impl<'gc> ProgramValue<'gc> {
+    /// Returns the parts of `value`, or `None` if it is no program value.
+    pub fn of(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Self> {
+        let vector = AnyVector::of(value)?;
+        if vector.len(mc) != PROGRAM_ITEMS || vector.get(mc, 0).and_then(Value::as_fixnum) != Some(PROGRAM_MARK) {
+            return None;
+        }
+        let bytes = AnyBytevector::of(program_item(mc, vector, 1))?;
+        let values = AnyVector::of(program_item(mc, vector, 2))?;
+        let mut numbers = [0u32; 4];
+        for (number, index) in numbers.iter_mut().zip(3..) {
+            *number = program_item(mc, vector, index).as_fixnum().and_then(|found| u32::try_from(found).ok())?;
+        }
+        let [table_size, root, slots, cells] = numbers;
+        Some(ProgramValue { bytes, values, table_size, root, slots, cells })
     }
 }
 
