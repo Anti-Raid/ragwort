@@ -5,10 +5,14 @@
 //! - Macros are visible across the module once declared.
 //! - Exports may come from any file in the module.
 
+#[cfg(feature = "bytecode")]
 pub mod image;
+#[cfg(feature = "bytecode")]
 pub mod bundle;
 
+// The tests compile with the bytecode compiler and run on the VM.
 #[cfg(test)]
+#[cfg(feature = "bytecode")]
 #[path = "tests/modules.rs"]
 mod tests;
 
@@ -21,8 +25,8 @@ use ragwort_scheme::{ExpandError, Expander, Top};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_bytecode_vm::PrinterDef;
-use ragwort_bytecode_vm::objects::Module;
+use ragwort_common_core::PrinterDef;
+use ragwort_common_core::objects::Module;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -100,19 +104,25 @@ impl<'gc> Resolver<'gc> for Built<'_, 'gc> {
     }
 }
 
-/// Builds all standard Scheme library modules and the umbrella `scheme` module.
-/// Use this when not loading via a [`bundle`].
+/// Builds all standard Scheme library modules and the umbrella `scheme` module with the bytecode compiler, as [`scheme_with`]
+/// does. Use this when not loading via a [`bundle`].
+#[cfg(feature = "bytecode")]
 pub fn scheme<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>) -> Result<Scheme<'gc>, Error> {
+    scheme_with(mc, symbols, &ragwort_bytecode_compiler::Compiler::DEFAULT)
+}
+
+/// Builds all standard Scheme library modules and the umbrella `scheme` module, compiling them with `backend`.
+pub fn scheme_with<'gc>(mc: &Mutation<'gc>, symbols: Symbols<'gc>, backend: &dyn BackendCompile) -> Result<Scheme<'gc>, Error> {
     let mut built = Scheme { modules: Vec::with_capacity(ragwort_scheme::MODULES.len() + 1), thunks: Vec::new() };
     for (name, source) in ragwort_scheme::MODULES {
         let session = SyntaxSession::named(mc, name, source)?;
-        let loaded = ragwort_scheme::load(mc, symbols, name, None, &[&session], &[], &mut NoModules)?;
+        let loaded = ragwort_scheme::load_with(mc, symbols, name, None, &[&session], &[], &mut NoModules, backend)?;
         built.modules.push((name, loaded.module));
         built.thunks.extend(loaded.thunks);
     }
     let (name, source) = ragwort_scheme::SCHEME;
     let session = SyntaxSession::named(mc, name, source)?;
-    let loaded = ragwort_scheme::load(mc, symbols, name, None, &[&session], &[], &mut Built(&built.modules))?;
+    let loaded = ragwort_scheme::load_with(mc, symbols, name, None, &[&session], &[], &mut Built(&built.modules), backend)?;
     built.modules.push((name, loaded.module));
     built.thunks.extend(loaded.thunks);
     Ok(built)
@@ -140,7 +150,9 @@ pub struct Located {
     pub file: Option<usize>,
 }
 
-/// Builds and compiles the module described by `source`, interning names in `symbols` and resolving explicit requires via `resolver`.
+/// Builds and compiles the module described by `source` with the bytecode compiler, interning names in `symbols` and resolving
+/// explicit requires via `resolver`.
+#[cfg(feature = "bytecode")]
 pub fn load<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
@@ -151,6 +163,7 @@ pub fn load<'gc>(
 }
 
 /// Like [`load`], but includes the file index where the error occurred.
+#[cfg(feature = "bytecode")]
 pub fn load_located<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
@@ -161,7 +174,8 @@ pub fn load_located<'gc>(
     load_from(mc, symbols, source, resolver, &ragwort_bytecode_compiler::Compiler::DEFAULT, &mut file).map_err(|error| Located { error, file })
 }
 
-/// Like [`load_located`], using `backend` instead of the default compiler.
+/// Builds and compiles the module described by `source` with `backend`, which also runs the module's code that runs during
+/// expansion. A failure includes the index of the file where it occurred.
 pub fn load_with<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,

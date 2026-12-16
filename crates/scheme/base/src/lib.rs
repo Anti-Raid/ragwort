@@ -97,18 +97,20 @@ mod matching;
 mod structs;
 mod transformer;
 
+// The tests compile with the bytecode compiler and run on the VM.
 #[cfg(test)]
+#[cfg(feature = "bytecode")]
 #[path = "tests/base.rs"]
 mod tests;
 
-use ragwort_common_front::CompileError;
+use ragwort_common_front::{BackendCompile, CompileError};
 use ragwort_common_front::module::{Loaded, Resolver};
 use ragwort_reader_scheme::{ReadError, Reading};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_bytecode_vm::PrinterDef;
-use ragwort_bytecode_vm::objects::Module;
+use ragwort_common_core::PrinterDef;
+use ragwort_common_core::objects::Module;
 
 pub use ragwort_common_expander::{ExpandError, ExpandErrorKind};
 pub(crate) use ragwort_common_expander::{scope, tree};
@@ -156,10 +158,8 @@ impl From<CompileError> for Error {
 }
 
 /// Builds the module named `name` from the Scheme source in `files`, and expands and compiles each
-/// of its forms. The files form one body. Names are interned in `symbols`. The module implicitly
-/// requires each module of `implicit` in order, which must have run. An export of a later
-/// module shadows the same name from an earlier one. `resolver` finds the modules that `require` forms name. `printer` writes the values in the
-/// module's interpolated strings.
+/// of its forms with the bytecode compiler, as [`load_with`] does.
+#[cfg(feature = "bytecode")]
 pub fn load<'gc>(
     mc: &Mutation<'gc>,
     symbols: Symbols<'gc>,
@@ -169,7 +169,26 @@ pub fn load<'gc>(
     implicit: &[Gc<'gc, Module>],
     resolver: &mut dyn Resolver<'gc>,
 ) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, name, printer, implicit, &ragwort_bytecode_compiler::Compiler::DEFAULT)?;
+    load_with(mc, symbols, name, printer, files, implicit, resolver, &ragwort_bytecode_compiler::Compiler::DEFAULT)
+}
+
+/// Builds the module named `name` from the Scheme source in `files`, and expands and compiles each
+/// of its forms with `backend`, which also runs the code of the module that runs during expansion. The files form one body.
+/// Names are interned in `symbols`. The module implicitly requires each module of `implicit` in order, which must have run. An
+/// export of a later module shadows the same name from an earlier one. `resolver` finds the modules that `require` forms name.
+/// `printer` writes the values in the module's interpolated strings.
+#[allow(clippy::too_many_arguments)]
+pub fn load_with<'gc>(
+    mc: &Mutation<'gc>,
+    symbols: Symbols<'gc>,
+    name: &str,
+    printer: Option<&'static PrinterDef>,
+    files: &[&SyntaxSession],
+    implicit: &[Gc<'gc, Module>],
+    resolver: &mut dyn Resolver<'gc>,
+    backend: &dyn BackendCompile,
+) -> Result<Loaded<'gc>, Error> {
+    let mut expander = Expander::new(mc, symbols, name, printer, implicit, backend)?;
     let mut tops = Vec::new();
     let mut declared = Vec::new();
     for session in files {

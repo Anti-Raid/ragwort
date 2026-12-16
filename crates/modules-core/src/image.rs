@@ -12,7 +12,7 @@
 use ragwort_common_types::gc::image::SaveError;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_bytecode_compiler::Compiler;
-use ragwort_bytecode_vm::PrinterDef;
+use ragwort_common_core::PrinterDef;
 
 pub use ragwort_common_front::Callable;
 pub use ragwort_common_front::image::{ImageError, Template};

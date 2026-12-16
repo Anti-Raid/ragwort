@@ -24,7 +24,7 @@ use ragwort_common_front::module::{Loaded, Resolver};
 use ragwort_common_types::gc::{Gc, Mutation};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_bytecode_vm::objects::Module;
+use ragwort_common_core::objects::Module;
 
 use crate::{Located, Source, load_located};
 

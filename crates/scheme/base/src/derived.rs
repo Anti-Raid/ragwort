@@ -239,7 +239,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Builds a `(request name arg ...)` or `(intrinsic name arg ...)` core form with the span of `at`.
     fn intrinsic(&mut self, at: Stx, name: &str, args: &[Stx]) -> Result<Stx, ExpandError> {
-        let is_request = ragwort_bytecode_vm::Request::ALL.iter().any(|request| request.name() == name);
+        let is_request = ragwort_common_core::Request::ALL.iter().any(|request| request.name() == name);
         let form = if is_request {
             CoreForm::Request
         } else {

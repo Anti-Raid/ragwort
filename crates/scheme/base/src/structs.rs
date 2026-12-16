@@ -230,7 +230,7 @@
 //!
 //! # Builtin structs
 //!
-//! A group of intrinsics can declare struct types in Rust. See [`ragwort_bytecode_vm::structs`]. `(rg/builtin-struct name)` is a
+//! A group of intrinsics can declare struct types in Rust. See [`ragwort_common_core::structs`]. `(rg/builtin-struct name)` is a
 //! top-level form that defines the bindings of such a struct, for a module that names the group:
 //!
 //! ```scheme
@@ -248,19 +248,19 @@
 //!
 //! # How it is built
 //!
-//! The struct types are in [`ragwort_bytecode_vm::structs`]. The code a form defines is built by
+//! The struct types are in [`ragwort_common_core::structs`]. The code a form defines is built by
 //! [`ragwort_common_front::structs`]. The form's type is
 //! created once, when its module is expanded.
 
 use ragwort_common_front::module::{Field, ModuleError, StructDef};
 use ragwort_common_front::structs::{self, Declaration, Declared, Named, Supertype};
-use ragwort_bytecode_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
+use ragwort_common_core::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_common_expander::Expand;
 use ragwort_common_front::Core;
 use ragwort_common_types::gc::{OutOfMemory, Value};
 use ragwort_common_types::string::chars;
 use ragwort_common_types::syntax::SyntaxSpan;
-use ragwort_bytecode_vm::structs::{Structs, TypeFlags};
+use ragwort_common_core::structs::{Structs, TypeFlags};
 
 use crate::expand::{Binding, Expander};
 use crate::tree::{Stx, View};
@@ -296,7 +296,7 @@ pub(crate) struct Form {
 pub(crate) struct Info<'gc> {
     pub(crate) kind: Value<'gc>,
     /// The module that declares the type, if it is another module.
-    module: Option<ragwort_common_types::gc::Gc<'gc, ragwort_bytecode_vm::objects::Module>>,
+    module: Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>>,
     pub(crate) fields: Vec<Field>,
     sealed: bool,
     /// Whether the struct's module provides it without its constructor. The name is then valid only in a `match` pattern.
@@ -401,7 +401,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         if !self.is_id(id) {
             return Ok(None);
         }
-        fn info<'gc>(def: &StructDef, kind: Value<'gc>, module: Option<ragwort_common_types::gc::Gc<'gc, ragwort_bytecode_vm::objects::Module>>) -> Info<'gc> {
+        fn info<'gc>(def: &StructDef, kind: Value<'gc>, module: Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>>) -> Info<'gc> {
             Info { kind, module, fields: def.fields.to_vec(), sealed: def.sealed, match_only: def.match_only }
         }
         Ok(match self.resolve(id)? {
@@ -658,7 +658,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Some(meta) => {
                 let expanded = self.expand_now(meta)?;
                 let (_, kind) = self.engine.module.struct_def(declared.constructor()).expect("a declared type has its definition");
-                let set = Core::Intrinsic(ragwort_common_front::Prim::Intrinsic(ragwort_bytecode_vm::Intrinsic::SetStructMeta), vec![Core::Quote(kind), expanded], None);
+                let set = Core::Intrinsic(ragwort_common_front::Prim::Intrinsic(ragwort_common_intrinsics::Intrinsic::SetStructMeta), vec![Core::Quote(kind), expanded], None);
                 Some((self.engine.module.locals().fresh(), set))
             }
             None => None,
@@ -677,7 +677,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Returns the indices of the fields of `info` that the module's code sees: all but the private fields of types that other modules
-    /// declare. See [`ragwort_bytecode_vm::structs::Structs::is_visible`].
+    /// declare. See [`ragwort_common_core::structs::Structs::is_visible`].
     pub(crate) fn visible_fields(&mut self, info: &Info<'gc>) -> Result<Vec<usize>, ExpandError> {
         let mc = self.engine.mc;
         let all = (0..info.fields.len()).collect();

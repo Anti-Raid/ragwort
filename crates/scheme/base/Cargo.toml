@@ -6,21 +6,31 @@ edition = "2024"
 [dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-reader-scheme = { path = "../reader", default-features = false }
-ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
-ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false }
+ragwort-common-core = { path = "../../common/core" }
+ragwort-common-intrinsics = { path = "../../common/intrinsics" }
+# The default back end of `load`, with the feature `bytecode`.
+ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false, optional = true }
 ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-common-expander = { path = "../../common/expander", default-features = false }
 
 [dev-dependencies]
-# The tests check the bytecode of every compile.
+# The tests check the bytecode of every compile, and run it.
 ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false, features = ["verify"] }
+ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
 ragwort-printer-scheme = { path = "../printer", default-features = false }
 
 [features]
-default = ["mmap", "arena"]
-mmap = ["ragwort-common-types/mmap", "ragwort-reader-scheme/mmap", "ragwort-bytecode-vm/mmap", "ragwort-bytecode-compiler/mmap", "ragwort-common-front/mmap", "ragwort-common-expander/mmap"]
+default = ["mmap", "arena", "bytecode"]
+mmap = ["ragwort-common-types/mmap", "ragwort-reader-scheme/mmap", "ragwort-bytecode-compiler?/mmap", "ragwort-common-front/mmap", "ragwort-common-expander/mmap"]
 # Keeps each compile's trees in an arena; see ragwort-bytecode-compiler.
-arena = ["ragwort-bytecode-compiler/arena", "ragwort-common-front/arena", "ragwort-common-expander/arena"]
+arena = ["ragwort-bytecode-compiler?/arena", "ragwort-common-front/arena", "ragwort-common-expander/arena"]
+# `load`, which compiles with the bytecode compiler. Without it, `load_with` takes any back end.
+bytecode = ["dep:ragwort-bytecode-compiler"]
+
+[[example]]
+name = "base_bench"
+# Runs on the VM.
+required-features = ["bytecode"]
 
 [lints]
 workspace = true

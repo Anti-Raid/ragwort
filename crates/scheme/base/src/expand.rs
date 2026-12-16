@@ -15,8 +15,9 @@ use ragwort_common_expander::{CoreForm, Engine, Expand, Forms, Host};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::{Symbol, Symbols};
-use ragwort_bytecode_vm::objects::{Module, ModuleFields};
-use ragwort_bytecode_vm::{Intrinsic, PrinterDef};
+use ragwort_common_core::PrinterDef;
+use ragwort_common_core::objects::{Module, ModuleFields};
+use ragwort_common_intrinsics::Intrinsic;
 
 use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
@@ -987,7 +988,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     /// Warns if `datum` is not a symbol that names a kind.
     pub(crate) fn check_kind_name(&mut self, datum: Stx) {
         let known = match self.engine.text(datum) {
-            Some(name) => self.is_id(datum) && ragwort_bytecode_vm::kind::Kind::named(&name).is_some(),
+            Some(name) => self.is_id(datum) && ragwort_common_core::kind::Kind::named(&name).is_some(),
             None => false,
         };
         if !known {

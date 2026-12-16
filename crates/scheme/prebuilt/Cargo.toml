@@ -6,13 +6,13 @@ edition = "2024"
 [dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
-ragwort-modules-core = { path = "../../modules-core", default-features = false }
+ragwort-modules-core = { path = "../../modules-core", default-features = false, features = ["bytecode"] }
 
 # The build script builds the libraries of Scheme into an image. See `build.rs`.
 [build-dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
-ragwort-modules-core = { path = "../../modules-core", default-features = false }
+ragwort-modules-core = { path = "../../modules-core", default-features = false, features = ["bytecode"] }
 
 [dev-dependencies]
 # The tests check the bytecode of every compile.

@@ -791,6 +791,7 @@ version = "0.1.0"
 dependencies = [
  "ragwort-bytecode-compiler",
  "ragwort-bytecode-vm",
+ "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-types",
  "ragwort-printer-scheme",
@@ -838,8 +839,10 @@ version = "0.1.0"
 dependencies = [
  "ragwort-bytecode-compiler",
  "ragwort-bytecode-vm",
+ "ragwort-common-core",
  "ragwort-common-expander",
  "ragwort-common-front",
+ "ragwort-common-intrinsics",
  "ragwort-common-types",
  "ragwort-printer-scheme",
  "ragwort-reader-scheme",
