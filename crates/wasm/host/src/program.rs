@@ -21,7 +21,7 @@ use ragwort_wasm_layout::{
 
 use crate::backend::{Wasm, WasmRuntime, WasmSession};
 use crate::cx::{Calls, ERROR_SENTINEL, WasmValue, fault_of};
-use crate::engine::{Engine, EngineError, Export};
+use crate::engine::{Engine, EngineError, Export, TrapKind};
 use crate::state::{HostState, WasmHandle};
 
 /// The units of work that a run may do between two pauses. A run reaches a step boundary at least this often, so the
@@ -709,11 +709,20 @@ pub(crate) fn enter_run<'gc, E: Engine>(
     let mut calls = Calls { access: &mut *instance, error_word: held.last_error_word };
     // The status is read before the next export call, which clears the last-error word.
     let status = calls.last_error()?;
-    calls.status(Export::CollectInsideSteps, &[1])?;
-    let Ok(result) = ran else {
-        // A trap left the run's records on the segment.
-        calls.status(Export::UnwindRun, &[])?;
-        return Err(Fault::Malformed);
+    let result = match ran {
+        Ok(result) => {
+            calls.status(Export::CollectInsideSteps, &[1])?;
+            result
+        }
+        Err(trap) => {
+            // Best-effort cleanup: if an engine fuel or epoch limit fired, export calls trap too.
+            let _ = calls.status(Export::CollectInsideSteps, &[1]);
+            let _ = calls.status(Export::UnwindRun, &[]);
+            return Err(match trap.kind {
+                TrapKind::OutOfFuel | TrapKind::Interrupted => Fault::OutOfFuel,
+                TrapKind::Other => Fault::Malformed,
+            });
+        }
     };
     if result != ERROR_SENTINEL {
         let returned = if result == Value::VALUES.to_bits() {

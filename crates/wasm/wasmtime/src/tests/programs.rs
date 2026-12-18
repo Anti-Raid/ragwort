@@ -1633,3 +1633,62 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
         })
         .expect("a step");
 }
+
+#[test]
+fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
+    let engine = Wasmtime::with_limits(true, true).expect("engine with limits");
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm")).expect("runtime asset");
+    let module = engine.load(&bytes).expect("runtime compiles");
+
+    // 1. Compilation succeeds with fuel and measurably consumes wasmtime fuel, then traps with `OutOfFuel` on a tight budget.
+    let mut runtime = WasmRuntime::with_module(&engine, &module, 1 << 24, HostDispatch::NONE).expect("runtime starts");
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, 50_000_000);
+            let mut result = [0];
+            session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            let libraries = result[0];
+
+            let before = session.instance().fuel().expect("fuel before");
+            let (ok, pair) = load_module_in(session, "ok", "(rg/intr + 10 32)", libraries).expect("compiles with fuel");
+            assert!(ok);
+            assert!(session.instance().fuel().expect("fuel after") < before, "compilation consumed wasmtime fuel");
+            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            assert_eq!(seen_bits(result[0]), Seen::Fixnum(42));
+
+            let name = make_string_in(session.instance(), "limited");
+            let source = make_string_in(session.instance(), "(+ 1 2)");
+            session.instance().set_fuel(1_000).expect("set fuel");
+            let err = session.instance().call(Export::LoadModule, &[name, source, libraries], &mut result).unwrap_err();
+            assert_eq!(err.kind, ragwort_wasm_host::TrapKind::OutOfFuel, "unexpected trap: {err}");
+            assert_eq!(session.instance().fuel().expect("read fuel"), 0);
+        })
+        .expect("a step");
+
+    // 2. A fresh instance from the same compiled module runs after `clear_epoch_deadline`, and traps with `Interrupted`
+    //    once its epoch deadline is reached.
+    let mut runtime = WasmRuntime::with_module(&engine, &module, 1 << 24, HostDispatch::NONE).expect("fresh runtime");
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, 50_000_000);
+            let mut result = [0];
+            session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            let libraries = result[0];
+
+            session.instance().set_epoch_deadline(1);
+            session.instance().clear_epoch_deadline();
+            engine.increment_epoch();
+            let (ok, pair) = load_module_in(session, "ok2", "(rg/intr * 6 7)", libraries).expect("compiles with cleared epoch");
+            assert!(ok);
+            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            assert_eq!(seen_bits(result[0]), Seen::Fixnum(42));
+
+            let name = make_string_in(session.instance(), "interrupted");
+            let source = make_string_in(session.instance(), "(+ 3 4)");
+            session.instance().set_epoch_deadline(1);
+            engine.increment_epoch();
+            let err = session.instance().call(Export::LoadModule, &[name, source, libraries], &mut result).unwrap_err();
+            assert_eq!(err.kind, ragwort_wasm_host::TrapKind::Interrupted, "unexpected trap: {err}");
+        })
+        .expect("a step");
+}

@@ -60,6 +60,10 @@ fn test_runtime(heap: u32, hosts: HostDispatch) -> ragwort_wasm_host::WasmRuntim
     ragwort_wasm_host::WasmRuntime::with_module(engine, module, heap, hosts).expect("the runtime starts")
 }
 
+/// An epoch deadline far enough ahead not to fire until a caller sets one, while staying well below `u64::MAX` so adding
+/// to the engine's current epoch cannot wrap.
+const UNLIMITED_EPOCH: u64 = u64::MAX / 2;
+
 /// The wasmtime engine, configured for the runtime.
 pub struct Wasmtime {
     engine: wasmtime::Engine,
@@ -69,8 +73,19 @@ pub struct Wasmtime {
 
 impl Wasmtime {
     pub fn new() -> Result<Self, EngineError> {
+        Self::with_limits(false, false)
+    }
+
+    /// Makes the engine with optional wasmtime fuel metering and epoch-based interruption. Both bound every call into Wasm,
+    /// including in-runtime compilation (`gc_load_module`).
+    ///
+    /// A wasmtime fuel or epoch trap aborts the active Wasm frame without unwinding runtime state, so an instance that traps
+    /// inside an export should be discarded and replaced via `WasmRuntime::with_module`.
+    pub fn with_limits(fuel: bool, epoch: bool) -> Result<Self, EngineError> {
         let mut config = Config::new();
         config.compiler_inlining(Inlining::Yes);
+        config.consume_fuel(fuel);
+        config.epoch_interruption(epoch);
         Self::with_config(config)
     }
 
@@ -81,6 +96,17 @@ impl Wasmtime {
         config.wasm_tail_call(true);
         let engine = wasmtime::Engine::new(&config).map_err(|error| EngineError::Module(error.to_string()))?;
         Ok(Self { engine, support: OnceLock::new() })
+    }
+
+    /// Returns the underlying wasmtime engine, e.g. to clone into a watchdog thread that calls `increment_epoch`.
+    pub fn engine(&self) -> &wasmtime::Engine {
+        &self.engine
+    }
+
+    /// Advances the engine's epoch counter by one tick. Instances whose epoch deadline has been reached trap on their next
+    /// epoch check.
+    pub fn increment_epoch(&self) {
+        self.engine.increment_epoch();
     }
 }
 
@@ -269,7 +295,7 @@ impl Engine for Wasmtime {
 
     fn call_code(runtime: &mut Self::Cx<'_>, code: &Instance, name: &str, args: &[u64]) -> Result<u64, Trap> {
         let store = &mut runtime.0;
-        let func = code.get_func(&mut *store, name).ok_or_else(|| Trap(format!("compiled code does not export {name}")))?;
+        let func = code.get_func(&mut *store, name).ok_or_else(|| Trap::other(format!("compiled code does not export {name}")))?;
         let ty = func.ty(&*store);
         let mut params = Vec::with_capacity(args.len());
         for (index, param) in ty.params().enumerate() {
@@ -278,13 +304,13 @@ impl Engine for Wasmtime {
                 ValType::I32 => Val::I32(bits as u32 as i32),
                 ValType::I64 => Val::I64(bits as i64),
                 ValType::F64 => Val::F64(bits),
-                _ => return Err(Trap(format!("{name} takes a parameter that the host cannot pass"))),
+                _ => return Err(Trap::other(format!("{name} takes a parameter that the host cannot pass"))),
             };
             params.push(value);
         }
         let mut results = [Val::I32(0)];
         let count = ty.results().len().min(1);
-        func.call(&mut *store, &params, &mut results[..count]).map_err(|error| Trap(error.to_string()))?;
+        func.call(&mut *store, &params, &mut results[..count]).map_err(trap_from_error)?;
         if count == 0 {
             return Ok(0);
         }
@@ -292,7 +318,7 @@ impl Engine for Wasmtime {
             Val::I32(value) => Ok(i64::from(value) as u64),
             Val::I64(value) => Ok(value as u64),
             Val::F64(bits) => Ok(bits),
-            _ => Err(Trap(format!("{name} returned a value that the host cannot read"))),
+            _ => Err(Trap::other(format!("{name} returned a value that the host cannot read"))),
         }
     }
 
@@ -302,6 +328,10 @@ impl Engine for Wasmtime {
         let shared = Rc::new(RefCell::new(Linker::new(&self.engine)));
         let data = Data { state, objects, hosts, runtime: None, links, linker: Rc::clone(&shared), table: None };
         let mut store = Store::new(&self.engine, data);
+        // Start with unlimited fuel and epoch deadline so instantiation and `gc_init` succeed;
+        // callers set tighter budgets per compile or run via `WasmtimeInstance`.
+        let _ = store.set_fuel(u64::MAX);
+        store.set_epoch_deadline(UNLIMITED_EPOCH);
         let mut linker = shared.borrow_mut();
         linker.func_wrap("ragwort", "host_call", host_call).map_err(refused)?;
         linker.func_wrap("ragwort", "host_object", host_object).map_err(refused)?;
@@ -405,7 +435,16 @@ pub struct Context<C>(C);
 
 /// The trap of a use of the runtime before it is instantiated.
 fn not_instantiated() -> Trap {
-    Trap("the runtime is not instantiated".to_string())
+    Trap::other("the runtime is not instantiated")
+}
+
+/// Classifies a wasmtime call error into a host [`Trap`], distinguishing fuel exhaustion and epoch interruption.
+fn trap_from_error(error: wasmtime::Error) -> Trap {
+    match error.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::OutOfFuel) => Trap::out_of_fuel(error.to_string()),
+        Some(wasmtime::Trap::Interrupt) => Trap::interrupted(error.to_string()),
+        _ => Trap::other(error.to_string()),
+    }
 }
 
 /// Returns the runtime's memory in `store`.
@@ -425,7 +464,7 @@ impl<C: AsContextMut<Data = Data>> Access for Context<C> {
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
         let runtime = Rc::clone(self.0.as_context().data().runtime.as_ref().ok_or_else(not_instantiated)?);
         let func = runtime.funcs.get(export as usize).ok_or_else(not_instantiated)?;
-        let result = func.call(&mut self.0, export, args).map_err(|error| Trap(error.to_string()))?;
+        let result = func.call(&mut self.0, export, args).map_err(trap_from_error)?;
         if let Some(first) = results.first_mut() {
             *first = result;
         }
@@ -437,6 +476,28 @@ impl WasmtimeInstance {
     /// Instantiates `module`, compiled code, with the runtime as `gc` and the host's imports.
     pub fn link(&mut self, module: &Module) -> Result<wasmtime::Instance, EngineError> {
         link(&mut self.store, &self.linker.borrow(), module)
+    }
+
+    /// Sets the remaining wasmtime fuel for this instance. Fails unless the engine was created with fuel metering enabled
+    /// ([`Wasmtime::with_limits`]).
+    pub fn set_fuel(&mut self, fuel: u64) -> Result<(), EngineError> {
+        self.store.set_fuel(fuel).map_err(|error| EngineError::Module(error.to_string()))
+    }
+
+    /// Returns the remaining wasmtime fuel for this instance. Fails unless fuel metering is enabled.
+    pub fn fuel(&self) -> Result<u64, EngineError> {
+        self.store.get_fuel().map_err(|error| EngineError::Module(error.to_string()))
+    }
+
+    /// Sets this instance to trap after `ticks_beyond_current` calls to [`Wasmtime::increment_epoch`]. Takes effect when
+    /// the engine was created with epoch interruption enabled ([`Wasmtime::with_limits`]).
+    pub fn set_epoch_deadline(&mut self, ticks_beyond_current: u64) {
+        self.store.set_epoch_deadline(ticks_beyond_current);
+    }
+
+    /// Clears any tight epoch deadline on this instance so calls run until a new deadline is set.
+    pub fn clear_epoch_deadline(&mut self) {
+        self.store.set_epoch_deadline(UNLIMITED_EPOCH);
     }
 }
 

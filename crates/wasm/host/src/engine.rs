@@ -99,7 +99,7 @@ impl<A: Access + ?Sized> Access for &mut A {
 
 /// The trap of an access past the end of the runtime's memory.
 fn out_of_bounds() -> Trap {
-    Trap("an access past the end of the runtime's memory".to_string())
+    Trap::other("an access past the end of the runtime's memory")
 }
 
 /// A value type of the runtime's exports.
@@ -286,12 +286,40 @@ impl From<Trap> for EngineError {
     }
 }
 
+/// Why a call into the engine trapped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrapKind {
+    /// The engine's fuel allowance ran out.
+    OutOfFuel,
+    /// The engine's epoch deadline expired.
+    Interrupted,
+    /// Any other trap or failed call.
+    Other,
+}
+
 /// A trap or failed call in the engine. The text is the engine's.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Trap(pub String);
+pub struct Trap {
+    pub kind: TrapKind,
+    pub message: String,
+}
+
+impl Trap {
+    pub fn other(message: impl Into<String>) -> Self {
+        Self { kind: TrapKind::Other, message: message.into() }
+    }
+
+    pub fn out_of_fuel(message: impl Into<String>) -> Self {
+        Self { kind: TrapKind::OutOfFuel, message: message.into() }
+    }
+
+    pub fn interrupted(message: impl Into<String>) -> Self {
+        Self { kind: TrapKind::Interrupted, message: message.into() }
+    }
+}
 
 impl fmt::Display for Trap {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "trap: {}", self.0)
+        write!(formatter, "trap: {}", self.message)
     }
 }

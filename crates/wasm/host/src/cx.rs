@@ -16,7 +16,7 @@ use ragwort_common_core::Fault;
 use ragwort_common_core::equal::PER_FUEL;
 
 use crate::direct::{self, Hinted, RootTable, Stack, TextPlace};
-use crate::engine::{Access, Export, Trap};
+use crate::engine::{Access, Export, Trap, TrapKind};
 use crate::state::{HOST_EXTERNAL_KIND, HostState, WasmHandle};
 use ragwort_wasm_layout::{HINT_CELL_BYTES, HOST_TEXT_BYTES, HOST_TEXT_LEN, HOST_TEXT_START};
 
@@ -409,9 +409,12 @@ impl Calls<'_> {
     }
 }
 
-/// The runtime's memory is out of reach: it broke its contract.
-fn broken(_trap: Trap) -> Fault {
-    Fault::Malformed
+/// The runtime's memory is out of reach, or an engine limit stopped the call.
+fn broken(trap: Trap) -> Fault {
+    match trap.kind {
+        TrapKind::OutOfFuel | TrapKind::Interrupted => Fault::OutOfFuel,
+        TrapKind::Other => Fault::Malformed,
+    }
 }
 
 /// Where the arguments of a host call are.
