@@ -48,7 +48,7 @@ What a host must do, and what it may do for speed. Every fact comes from `assets
   - `ERROR_SENTINEL` with `STATUS_PAUSED`: compiled code paused at a charge. The host reaches a step boundary (`gc_end_step`, any collection, `gc_begin_step`), sets the next slice with `gc_set_pause`, and calls `continue_run`. A host that wants the run to end instead calls `gc_unwind_run`;
   - `ERROR_SENTINEL` with `STATUS_RAISED`: a raise found no guard. The run's records are gone, and the raised value is at `Window.value` until the next control call;
   - `ERROR_SENTINEL` with any other status: a fatal fault. The host calls `gc_unwind_run` before it enters again.
-- loading a compiled program (4.18): instantiating its module at its own `table_base`, building its program vector and constants in a root slot, and calling its `init` with that slot.
+- loading a compiled program (4.18): instantiating its module at its own `table_base`, building its program vector and constants in a root slot, and calling its `init` with that slot. A host with no compiler of its own loads source through `gc_load_module` instead (4.20), which needs `ragwort.host_code`.
 
 **Optional speedups**, each with the exports that give the same answer:
 
@@ -568,6 +568,30 @@ The host runs the call as it runs a coroutine: it makes one with `gc_make_corout
 
 `gc_call` (5.14) is such an export. It is for hosts and tests: an expander inside the runtime runs its transformers the same way.
 
+### 4.20 Loading source inside the runtime (`gc_load_module`)
+
+The runtime holds the reader, the expander, the front end and the code generator, so a host can load a module from source with
+no compiler of its own. `gc_load_module(name, source, libraries)` takes:
+
+- `name`: a string, the module's name. It also names the source in syntax spans and errors.
+- `source`: a string, the whole text of the module.
+- `libraries`: a table from library name strings to `Module` objects, which the module's `require`s resolve against, or `#f` for
+  none. A `require` of a name that is not in the table fails the load.
+
+It reads, expands and compiles the module into the runtime's own arena, then runs its top-level forms in order. The expander runs
+macro transformers and `for-syntax` code as compiled code, through `ragwort.host_code` (4.19). So the host must define that import,
+and the rules of 4.19 hold for the whole call: the runtime is busy, and a nested mutation never collects.
+
+It returns:
+
+- `(#t . (module . last))` when every form ran: `module` is the new `Module` object, which can go into the `libraries` table of later
+  loads, and `last` is the value of the last form, or `#<void>`;
+- `(#f . raised)` when a form raised `raised` and nothing caught it. The forms before it have run.
+
+It fails with `ERR_TYPE` if `name` or `source` is not a string or `libraries` is not a table or `#f`, with `ERR_OUT_OF_WORK` when
+the allowance runs out while expanding, compiling or running, with `ERR_OUT_OF_MEMORY` when the arena does, and with
+`ERR_INVALID_ARG` for any read, expand or compile error. Those errors carry no message or source position yet.
+
 ---
 
 ## 5. Exported Function Reference
@@ -789,6 +813,7 @@ See [Section 4.15](#415-continuation-records-and-the-calling-convention). The ca
 | `gc_throw` | `(k: u64, val: u64) -> i32` | Throws `val` to `k`, running winders. Returns the record to return into. |
 | `gc_raise` | `(val: u64) -> i32` | Raises `val` to the nearest guard, running winders. |
 | `gc_call` | `(procedure: u64, args: u64) -> u64` | Calls `procedure` with the items of the list `args` from inside the runtime, through `ragwort.host_code` (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
+| `gc_load_module` | `(name: u64, source: u64, libraries: u64) -> u64` | Reads, expands, compiles and runs the module `name` from the string `source`, resolving its `require`s in the table `libraries` (or `#f`). Returns `(#t . (module . last))` or `(#f . raised)`; fails with `ERR_TYPE`, `ERR_INVALID_ARG`, `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY` (4.20). |
 | `gc_raise_fault` | `(code: i32) -> i32` | Raises the error object of a status (`code >= 0`), of the last refused call target (`-1`), or of fault kind `-(code + 2)`. |
 | `gc_jump` | `(jump: u64) -> i32` | Goes on with a jump after a winder's thunk returned (the `Wind` support function). |
 | `gc_escape_done` | `(k: u64, record: u32) -> i32` | Marks `k` used and drops it from the one-shot chain when `record` is its escape record (the `EscapeExit` support function). `1` when a throw used the one-shot `k` already: `EscapeExit` raises `continuation-used`. |
