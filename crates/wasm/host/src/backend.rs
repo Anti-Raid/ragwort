@@ -151,6 +151,7 @@ impl<E: Engine> WasmRuntime<E> {
 
     /// Starts a step. Only [`WasmRuntime::step`] calls it, so each step's `'gc` is a fresh one.
     fn begin_step(&mut self) -> Result<WasmSession<'_, '_, E>, Fault> {
+        self.state.borrow().usable()?;
         let error_word = self.state.borrow().last_error_word;
         Calls { access: &mut self.instance, error_word }.status(Export::BeginStep, &[])?;
         // The runtime empties the scope when a step begins.
@@ -171,6 +172,7 @@ impl<E: Engine> WasmRuntime<E> {
     /// dropped handles are cleared first, so their values can go.
     pub fn collect(&mut self) -> Result<(), Fault> {
         let mut state = self.state.borrow_mut();
+        state.usable()?;
         let mut calls = Calls { access: &mut self.instance, error_word: state.last_error_word };
         calls.clear_freed_roots(&mut state)?;
         calls.status(Export::Collect, &[])?;
@@ -249,6 +251,10 @@ impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
 
 impl<E: Engine> Drop for WasmSession<'_, '_, E> {
     fn drop(&mut self) {
+        // A runtime that a trap broke gets no more calls.
+        if self.state.borrow().usable().is_err() {
+            return;
+        }
         let _ended = self.calls().status(Export::EndStep, &[]);
     }
 }

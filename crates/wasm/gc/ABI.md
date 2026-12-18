@@ -42,12 +42,13 @@ What a host must do, and what it may do for speed. Every fact comes from `assets
 - the exports for every operation (section 5), the statuses and the last-error word (section 2);
 - the stack window: arguments at `Window.sp`, and segments that move when they grow (4.4, 4.8, 4.9);
 - the root window, for values kept across steps (4.11);
-- the scope window with collections inside steps on, `gc_collect_inside_steps(1)`, and its rules (4.2, 4.13): every object that the host holds inside a step is in a slot below `top` at each export call. A host that leaves collections inside steps off, the default after `gc_init`, needs no scope, but a long step then never frees its garbage. A host that runs compiled programs leaves them off (4.18).
+- the scope window with collections inside steps on, `gc_collect_inside_steps(1)`, and its rules (4.2, 4.13): every object that the host holds inside a step is in a slot below `top` at each export call. A host that leaves collections inside steps off, the default after `gc_init`, needs no scope, but a long step then never frees its garbage. A host that runs compiled programs may leave them on, as compiled code keeps its live values below `sp` at each call that may collect (4.18).
 - entering and driving compiled code (4.15): one shared `funcref` table, imported by every module as `env.table` with its own `env.table_base`; the support module instantiated first and its `init` called; runs entered through its `enter_n` exports; and the loop over a run's result:
   - a value: the run returned it;
   - `ERROR_SENTINEL` with `STATUS_PAUSED`: compiled code paused at a charge. The host reaches a step boundary (`gc_end_step`, any collection, `gc_begin_step`), sets the next slice with `gc_set_pause`, and calls `continue_run`. A host that wants the run to end instead calls `gc_unwind_run`;
   - `ERROR_SENTINEL` with `STATUS_RAISED`: a raise found no guard. The run's records are gone, and the raised value is at `Window.value` until the next control call;
   - `ERROR_SENTINEL` with any other status: a fatal fault. The host calls `gc_unwind_run` before it enters again.
+  - an engine trap, such as a fuel or epoch limit of the engine: the trap may have stopped compiled code or the runtime part way, with its state half changed, and the host cannot tell. The host makes no more calls of that instance, not even `gc_unwind_run` or `gc_end_step`, and starts a new one. `WasmRuntime` marks itself broken and refuses every later call with `Fault::Finished`.
 - loading a compiled program (4.18): instantiating its module at its own `table_base`, building its program vector and constants in a root slot, and calling its `init` with that slot. A host with no compiler of its own loads source through `gc_load_module` instead (4.20), which needs `ragwort.host_code`.
 
 **Optional speedups**, each with the exports that give the same answer:
@@ -138,7 +139,7 @@ When on, an allocating call checks whether the arena has allocated at least `1/8
 
 The host's calls collect the same way: it keeps the values that it holds inside a step in the scope (4.13), so an allocation inside a host call may collect.
 
-The caller promises that, at every allocating call, each value it still needs is in a root slot, in the active segment below `Window.sp`, in the scope's slots below `top` (4.13), or in an object that one of those reaches. A value held only in a Wasm local or global is freed, and its memory is reused. Compiled code keeps values in Wasm locals, so it runs with collections inside steps off (4.18). Raw bits stay valid after the call, because nothing moved.
+The caller promises that, at every allocating call, each value it still needs is in a root slot, in the active segment below `Window.sp`, in the scope's slots below `top` (4.13), or in an object that one of those reaches. A value held only in a Wasm local or global is freed, and its memory is reused. Compiled code keeps values in Wasm locals, so before each call that may collect it stores the live ones below `sp` (4.18). Raw bits stay valid after the call, because nothing moved.
 
 ### 4.3 Work / fuel metering (`ERR_OUT_OF_WORK`)
 
@@ -542,7 +543,21 @@ Each region function reads the program vector from its root slot when it starts,
 
 **Fuel.** Each charge is one unit of fuel, `PER_FUEL` (1024) units of work, as the VM charges one for a call or a jump. A charge never fails on its own: it pauses. So a host that set `pause_at` to `0` for the allowance's last slice treats a pause there as the allowance's end, unless `Window.pause_at` is `pause_now`. It calls `gc_unwind_run` and fails the run with `OutOfFuel`.
 
-**Collections inside steps stay off.** Compiled code keeps values in Wasm locals between its runtime calls, and a collection inside a step (4.2) does not see them. A host that runs compiled code leaves `gc_collect_inside_steps` off, the default after `gc_init`. In its place, an allocating export that finds the step's allocation allowance used (`step_due`) sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host collects at the boundary. `gc_begin_step` sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
+**Collections inside steps stay on.** A collection inside a step (4.2) does not see Wasm locals. So before a call that may collect, compiled code stores the values that are live after the call at `sp` and raises `Window.sp` past them. After the call it lowers `Window.sp` by as many slots, reading it again, as the call may have moved the segment. Nothing moves inside a step, so the locals stay valid and are not read back. If the segment has no room, the code calls `gc_stack_grow` first; if that fails, it raises as a failed call would. Values that come from constants need no slot: they are immediates, or items of the program vector, which a root holds.
+
+The code stores values only where a call may collect, and only on that call's path:
+
+- `gc_intrinsic` and `gc_intrinsic_apply`: the values go just below the arguments, with one check for room.
+- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`) and of inline table reads (`gc_table_get_hinted`). The fast paths store nothing.
+- `gc_make_case_closure`, `gc_running`, `gc_make_coroutine` and `gc_error_irritants`.
+- Each call of a native function, whose own calls may collect.
+- The conses that build a list of arguments or values: the procedure and the values not yet in the list are kept around all of them.
+
+A call stop stores nothing more: its record already holds the values live after it, and the host keeps the arguments of a host call (4.17). Exports that never collect, such as `gc_stack_grow`, `gc_capture`, `gc_set_mark`, `gc_values_list`, `gc_call_target` and the reads, need nothing.
+
+Inline allocations bump the allocation window without asking the collector, so they can use up the step's allocation allowance before any call collects. An allocating export that finds the allowance used (`step_due`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host collects at the boundary, where objects may also move. `gc_begin_step` sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
+
+The loader holds values in host locals between its export calls, so `WasmRuntime::load` and `WasmRuntime::add_library` turn collections inside steps off for their own step and on again after it.
 
 **Loading** (`Loaded` in `ragwort-wasm-compiler`'s tests does each step with wasmtime, and so does `WasmRuntime::load` in `ragwort-wasm-host` on any engine):
 

@@ -483,23 +483,72 @@ impl FastPaths {
     /// The arguments go at `sp` of the running segment, which keeps them through a collection in the call, and `sp` rises
     /// past them, with no call. The call lowers `sp` again. If the segment has no room, `gc_stack_grow` moves it first; if
     /// that fails, the result is the sentinel, with its error.
-    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32]) {
-        let bytes = (args.len() * 8) as i32;
+    ///
+    /// The values in locals `kept` go below the arguments, so the collection keeps them too, and `sp` is lowered past them
+    /// after the call. See [`FastPaths::keep`].
+    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32]) {
+        let slots = kept.len() + args.len();
+        let bytes = (slots * 8) as i32;
         code.block(BlockType::Result(ValType::I64));
         // `scratch` holds `sp`, read again after a growth moved the segment.
         code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
         code.local_get(self.scratch).i32_const(bytes).i32_add().global_get(self.window).i32_load(self.window_field(WINDOW_END)).i32_gt_u();
         code.if_(BlockType::Empty);
-        code.i32_const(args.len() as i32).call(self.function(Import::StackGrow)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.i32_const(slots as i32).call(self.function(Import::StackGrow)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
         code.i64_const(ERROR_SENTINEL).br(2).end();
         code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
         code.end();
-        for (position, arg) in (0..).zip(args) {
-            code.local_get(self.scratch).local_get(*arg).i64_store(self.memarg(position * 8));
+        for (position, local) in (0..).zip(kept.iter().chain(args)) {
+            code.local_get(self.scratch).local_get(*local).i64_store(self.memarg(position * 8));
         }
         code.global_get(self.window).local_get(self.scratch).i32_const(bytes).i32_add().i32_store(self.window_field(WINDOW_SP));
         let count = args.len() as i32;
-        code.i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic)).end();
+        code.i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic));
+        self.lower_past(code, kept);
+        code.end();
+    }
+
+    /// Opens a block that leaves an `i64`: stores the values in locals `kept` at `sp` and raises `sp` past them, so a
+    /// collection in the call that follows keeps them. Compiled code holds values in Wasm locals, which no collection sees.
+    /// Nothing moves inside a step, so the locals stay valid and are not read back. The call must leave its `i64` result,
+    /// and [`FastPaths::release`] closes the block. If the segment has no room and `gc_stack_grow` fails, the block leaves
+    /// the sentinel, with its error, and the call is skipped. With no values it emits nothing.
+    pub fn keep(&self, code: &mut InstructionSink<'_>, kept: &[u32]) {
+        if kept.is_empty() {
+            return;
+        }
+        let bytes = (kept.len() * 8) as i32;
+        code.block(BlockType::Result(ValType::I64));
+        code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
+        code.local_get(self.scratch).i32_const(bytes).i32_add().global_get(self.window).i32_load(self.window_field(WINDOW_END)).i32_gt_u();
+        code.if_(BlockType::Empty);
+        code.i32_const(kept.len() as i32).call(self.function(Import::StackGrow)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.i64_const(ERROR_SENTINEL).br(2).end();
+        code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
+        code.end();
+        for (position, local) in (0..).zip(kept) {
+            code.local_get(self.scratch).local_get(*local).i64_store(self.memarg(position * 8));
+        }
+        code.global_get(self.window).local_get(self.scratch).i32_const(bytes).i32_add().i32_store(self.window_field(WINDOW_SP));
+    }
+
+    /// Lowers `sp` past the values that [`FastPaths::keep`] stored and closes its block.
+    pub fn release(&self, code: &mut InstructionSink<'_>, kept: &[u32]) {
+        if kept.is_empty() {
+            return;
+        }
+        self.lower_past(code, kept);
+        code.end();
+    }
+
+    /// Lowers `sp` by a slot for each of `kept`. The call may have moved the segment, so it starts from `sp` as it is now.
+    fn lower_past(&self, code: &mut InstructionSink<'_>, kept: &[u32]) {
+        if kept.is_empty() {
+            return;
+        }
+        let bytes = (kept.len() * 8) as i32;
+        code.global_get(self.window).global_get(self.window).i32_load(self.window_field(WINDOW_SP));
+        code.i32_const(bytes).i32_sub().i32_store(self.window_field(WINDOW_SP));
     }
 
     /// `gc_table_get_hinted`: pushes the value of the key in local `key` in the table `table`, or the error sentinel. The
@@ -516,7 +565,10 @@ impl FastPaths {
     /// A cell whose position is `HINT_ABSENT` remembers that the shape lacks `key`. The read then answers as `gc_table_get`
     /// does for an absent key, the error sentinel with `ERR_NOT_FOUND` in the last-error word, unless `table` is a host table,
     /// whose host may answer for the key.
-    pub fn table_ref_hinted(&self, code: &mut InstructionSink<'_>, table: u32, key: u32, cells: u32, cell: u32, wide: u32) {
+    ///
+    /// The slow path keeps the values in locals `kept` through a collection in the call. See [`FastPaths::keep`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn table_ref_hinted(&self, code: &mut InstructionSink<'_>, table: u32, key: u32, cells: u32, cell: u32, wide: u32, kept: &[u32]) {
         let holder = self.scratch;
         code.block(BlockType::Result(ValType::I64));
         code.block(BlockType::Empty);
@@ -599,8 +651,11 @@ impl FastPaths {
         code.end();
         code.end();
 
+        self.keep(code, kept);
         code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add();
-        code.call(self.function(Import::TableGetHinted)).end();
+        code.call(self.function(Import::TableGetHinted));
+        self.release(code, kept);
+        code.end();
     }
 
     /// Answers an absent key for [`FastPaths::table_ref_hinted`] if the cell remembers its key as absent and `table` is no host
@@ -644,8 +699,9 @@ impl FastPaths {
     }
 
     /// `gc_cons`: allocates a pair `(head . tail)` inline via bump allocation, or calls `gc_cons` when the collector is
-    /// marking or the active hole is full. Overwrites `self.scratch`.
-    pub fn cons(&self, code: &mut InstructionSink<'_>, head: u32, tail: u32) {
+    /// marking or the active hole is full. Overwrites `self.scratch`. The call keeps the values in locals `kept`; see
+    /// [`FastPaths::keep`].
+    pub fn cons(&self, code: &mut InstructionSink<'_>, head: u32, tail: u32, kept: &[u32]) {
         self.alloc_object(
             code,
             PAIR,
@@ -676,14 +732,16 @@ impl FastPaths {
                 code.i64_store(self.memarg(PAIR.field_offset(PAIR_LENGTH)));
             },
             |code| {
+                self.keep(code, kept);
                 code.local_get(head).local_get(tail).call(self.function(Import::Cons));
+                self.release(code, kept);
             },
         );
     }
 
-    /// `gc_make_box`: allocates a mutable box holding `value` inline via bump allocation, or calls `gc_make_box`.
-    /// Overwrites `self.scratch`.
-    pub fn make_box(&self, code: &mut InstructionSink<'_>, value: u32) {
+    /// `gc_make_box`: allocates a mutable box holding `value` inline via bump allocation, or calls `gc_make_box`, which
+    /// keeps the values in locals `kept`. Overwrites `self.scratch`.
+    pub fn make_box(&self, code: &mut InstructionSink<'_>, value: u32, kept: &[u32]) {
         self.alloc_object(
             code,
             BOX,
@@ -692,14 +750,17 @@ impl FastPaths {
                 code.local_get(self.scratch).local_get(value).i64_store(self.memarg(BOX.field_offset(BOX_VALUE)));
             },
             |code| {
+                self.keep(code, kept);
                 code.local_get(value).call(self.function(Import::MakeBox));
+                self.release(code, kept);
             },
         );
     }
 
     /// `gc_make_winder`: allocates a `WasmWinder` inline via bump allocation, or calls `gc_make_winder`.
-    /// When `parent` is `None`, stores `()` (`Value::NULL`) as the parent. Overwrites `self.scratch`.
-    pub fn make_winder(&self, code: &mut InstructionSink<'_>, before: u32, after: u32, parent: Option<u32>) {
+    /// When `parent` is `None`, stores `()` (`Value::NULL`) as the parent. Overwrites `self.scratch`. The call keeps the
+    /// values in locals `kept`.
+    pub fn make_winder(&self, code: &mut InstructionSink<'_>, before: u32, after: u32, parent: Option<u32>, kept: &[u32]) {
         self.alloc_object(
             code,
             WASM_WINDER,
@@ -719,6 +780,7 @@ impl FastPaths {
                 code.i64_store(self.memarg(WASM_WINDER.field_offset(WASM_WINDER_PARENT)));
             },
             |code| {
+                self.keep(code, kept);
                 code.local_get(before).local_get(after);
                 match parent {
                     Some(local) => {
@@ -729,23 +791,27 @@ impl FastPaths {
                     }
                 }
                 code.call(self.function(Import::MakeWinder));
+                self.release(code, kept);
             },
         );
     }
 
     /// `gc_make_closure`: allocates a `WasmClosure` with `upvalues` slots initialized to `()` inline when
     /// `upvalues <= MAX_INLINE_UPVALUES`, or calls `gc_make_closure`. `emit_func_idx` must push the `i32` funcref
-    /// table index without modifying `self.scratch`. Overwrites `self.scratch`.
+    /// table index without modifying `self.scratch`. Overwrites `self.scratch`. The call keeps the values in locals `kept`.
     pub fn make_closure(
         &self,
         code: &mut InstructionSink<'_>,
         emit_func_idx: impl Fn(&mut InstructionSink<'_>),
         arity: u32,
         upvalues: u32,
+        kept: &[u32],
     ) {
         if upvalues > MAX_INLINE_UPVALUES {
+            self.keep(code, kept);
             emit_func_idx(code);
             code.i32_const(arity as i32).i32_const(upvalues as i32).call(self.function(Import::MakeClosure));
+            self.release(code, kept);
             return;
         }
         self.alloc_object(
@@ -766,8 +832,10 @@ impl FastPaths {
                 }
             },
             |code| {
+                self.keep(code, kept);
                 emit_func_idx(code);
                 code.i32_const(arity as i32).i32_const(upvalues as i32).call(self.function(Import::MakeClosure));
+                self.release(code, kept);
             },
         );
     }

@@ -143,6 +143,7 @@ impl From<Fault> for LoadError {
 impl<E: Engine> WasmRuntime<E> {
     /// Makes a module with `slots` variables, each `UNDEFINED` until a program defines it.
     pub fn make_module(&mut self, slots: u32) -> Result<WasmModule, Fault> {
+        self.state().borrow().usable()?;
         let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
         let mut calls = Calls { access: instance, error_word: state.last_error_word };
@@ -156,6 +157,7 @@ impl<E: Engine> WasmRuntime<E> {
     /// Makes the module of the library in `image`, a library that ran on the VM, and registers it under the image's name, so
     /// that programs loaded later can import it. See `ABI.md`, section 4.18.
     pub fn add_library(&mut self, image: &LibraryImage) -> Result<WasmModule, Fault> {
+        self.state().borrow().usable()?;
         let slots = u32::try_from(image.items.len()).map_err(|_| Fault::OutOfMemory)?;
         let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
@@ -185,6 +187,7 @@ impl<E: Engine> WasmRuntime<E> {
     ///
     /// A module with fewer variables than the program uses fails with [`Fault::OutOfRange`].
     pub fn load(&mut self, engine: &E, compiled: &Compiled, module: &WasmModule) -> Result<WasmProgram<E>, LoadError> {
+        self.state().borrow().usable()?;
         if compiled.slots > module.slots {
             return Err(LoadError::Fault(Fault::OutOfRange));
         }
@@ -196,6 +199,7 @@ impl<E: Engine> WasmRuntime<E> {
     /// Loads the forms of `linked`, one module for a whole file, as [`WasmRuntime::load`] loads each: the engine compiles
     /// the module once, and each form gets its program vector and its `init` call. Returns the forms' programs in order.
     pub fn load_linked(&mut self, engine: &E, linked: &LinkedModule, module: &WasmModule) -> Result<Vec<WasmProgram<E>>, LoadError> {
+        self.state().borrow().usable()?;
         for form in &linked.forms {
             if form.slots > module.slots {
                 return Err(LoadError::Fault(Fault::OutOfRange));
@@ -237,8 +241,8 @@ impl<E: Engine> WasmRuntime<E> {
                 imports.push(library);
             }
         }
-        let (instance, state, _links) = self.parts_linked();
-        let mut state = state.borrow_mut();
+        let (instance, shared, _links) = self.parts_linked();
+        let mut state = shared.borrow_mut();
         let mut calls = Calls { access: &mut *instance, error_word: state.last_error_word };
         calls.status(Export::BeginStep, &[])?;
         state.scope.clear();
@@ -251,14 +255,20 @@ impl<E: Engine> WasmRuntime<E> {
         let slot = state.roots.slot(&program)?;
         state.programs.push(program.clone());
         drop(state);
-        call_init::<E>(&mut E::cx(instance), code, init, slot)?;
+        call_init::<E>(&mut E::cx(instance), shared, code, init, slot)?;
         Ok(WasmProgram { code: Rc::clone(code), table_base, root, program })
     }
 }
 
-/// Calls `init`, the init export of a form of `code`, with the root slot of its program vector.
-fn call_init<E: Engine>(cx: &mut E::Cx<'_>, code: &E::Code, init: &str, slot: u32) -> Result<(), LoadError> {
-    let ready = E::call_code(cx, code, init, &[u64::from(slot)]).map_err(EngineError::Trap)?;
+/// Calls `init`, the init export of a form of `code`, with the root slot of its program vector. A trap breaks the runtime.
+fn call_init<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, code: &E::Code, init: &str, slot: u32) -> Result<(), LoadError> {
+    let ready = match E::call_code(cx, code, init, &[u64::from(slot)]) {
+        Ok(ready) => ready,
+        Err(trap) => {
+            state.borrow_mut().broken = Some(trap.message.clone());
+            return Err(LoadError::Engine(EngineError::Trap(trap)));
+        }
+    };
     // `init` returns 2 when the runtime refused the module's inline table-read cells.
     if ready as i64 == 2 {
         return Err(LoadError::Fault(Fault::OutOfMemory));
@@ -292,7 +302,7 @@ pub(crate) fn link_live<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostSt
     let (code, table_base) = links.link(cx, &loaded, table_size)?;
     let slot = state.borrow().roots.slot(&handle)?;
     state.borrow_mut().programs.push(handle.clone());
-    call_init::<E>(cx, &code, "init", slot)?;
+    call_init::<E>(cx, state, &code, "init", slot)?;
     Ok(WasmProgram { code: Rc::new(code), table_base, root, program: handle })
 }
 
@@ -604,8 +614,9 @@ fn part(calls: &mut Calls<'_>, program: u64, part: Part) -> Result<u64, Fault> {
 
 impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     /// Starts a run of the body of `program`, a procedure of no arguments, and returns how it ended: a value, a raise, or a
-    /// pause for a step boundary, after which [`Backend::run`](ragwort_common_front::Backend::run) goes on with it. Compiled
-    /// code keeps values in Wasm locals, so collections inside the step are off while it runs. See `ABI.md`, section 4.18.
+    /// pause for a step boundary, after which [`Backend::run`](ragwort_common_front::Backend::run) goes on with it. Collections
+    /// inside the step stay on: compiled code keeps its live values below `sp` at each call that may collect. See `ABI.md`,
+    /// section 4.18.
     pub fn start(&mut self, program: &WasmProgram<E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
         let support = self.support();
         let (instance, state) = self.parts();
@@ -683,9 +694,10 @@ pub(crate) fn close_coroutine<'gc, E: Engine>(
     enter_run::<E>(&mut E::cx(instance), state, &support, "enter_close", &[coroutine.bits()])
 }
 
-/// Calls support export `name` with `args`, with the next slice set and collections inside the step off, and returns how
-/// the run ended. Compiled code pauses instead of running out of work, so a pause in the allowance's last slice is
-/// [`Fault::OutOfFuel`], and the host unwinds the run.
+/// Calls support export `name` with `args`, with the next slice set, and returns how the run ended. Collections inside the
+/// step stay on: compiled code keeps its values below `sp` around each call that may collect (`ABI.md`, section 4.18).
+/// Compiled code pauses instead of running out of work, so a pause in the allowance's last slice is [`Fault::OutOfFuel`],
+/// and the host unwinds the run.
 pub(crate) fn enter_run<'gc, E: Engine>(
     instance: &mut E::Cx<'_>,
     state: &Rc<RefCell<HostState>>,
@@ -699,7 +711,6 @@ pub(crate) fn enter_run<'gc, E: Engine>(
         let left = calls.work_left(&mut held)?;
         let pause_at = left.saturating_sub(SLICE);
         calls.status(Export::SetPause, &[pause_at])?;
-        calls.status(Export::CollectInsideSteps, &[0])?;
         pause_at
     };
     state.borrow_mut().running = true;
@@ -710,14 +721,10 @@ pub(crate) fn enter_run<'gc, E: Engine>(
     // The status is read before the next export call, which clears the last-error word.
     let status = calls.last_error()?;
     let result = match ran {
-        Ok(result) => {
-            calls.status(Export::CollectInsideSteps, &[1])?;
-            result
-        }
+        Ok(result) => result,
         Err(trap) => {
-            // Best-effort cleanup: if an engine fuel or epoch limit fired, export calls trap too.
-            let _ = calls.status(Export::CollectInsideSteps, &[1]);
-            let _ = calls.status(Export::UnwindRun, &[]);
+            // The trap may have stopped compiled code or the runtime part way, so the runtime gets no more calls.
+            held.broken = Some(trap.message.clone());
             return Err(match trap.kind {
                 TrapKind::OutOfFuel | TrapKind::Interrupted => Fault::OutOfFuel,
                 TrapKind::Other => Fault::Malformed,

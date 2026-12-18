@@ -49,6 +49,9 @@ pub struct HostState {
     /// The handles of the program vectors of loaded forms. They live as long as the runtime, so the root slot that a form's
     /// closures read their program by is never reused.
     pub(crate) programs: Vec<WasmHandle>,
+    /// The message of an engine trap that stopped compiled code or the runtime part way, such as a fuel or epoch limit. The
+    /// runtime's state may be half changed, so every later call is refused. See [`HostState::usable`].
+    pub(crate) broken: Option<String>,
 }
 
 impl HostState {
@@ -71,12 +74,27 @@ impl HostState {
             objects: SharedObjects::default(),
             running: false,
             programs: Vec::new(),
+            broken: None,
         }
     }
 
     /// Takes the fault of the last host call that failed, if it was not taken yet.
     pub fn take_fault(&mut self) -> Option<Fault> {
         self.fault.take()
+    }
+
+    /// Returns the message of the engine trap that broke the runtime, if one did. Every later call of the runtime then fails
+    /// with [`Fault::Finished`], and the host makes a new runtime.
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    /// Fails with [`Fault::Finished`] once an engine trap broke the runtime.
+    pub(crate) fn usable(&self) -> Result<(), Fault> {
+        if self.broken.is_some() {
+            return Err(Fault::Finished);
+        }
+        Ok(())
     }
 
     /// Returns the number of external references whose data the host still keeps, tables and vectors included.

@@ -239,6 +239,11 @@ fn validate_baseline(bytes: &[u8]) {
 
 impl Loaded {
     fn new(compiled: &Compiled, slice: u64) -> Loaded {
+        Loaded::with_heap(compiled, slice, 256 << 20)
+    }
+
+    /// Loads as [`Loaded::new`] does, in an arena of `heap` bytes.
+    fn with_heap(compiled: &Compiled, slice: u64, heap: i32) -> Loaded {
         validate_baseline(&compiled.bytes);
         let shared = shared();
         let engine = &shared.engine;
@@ -291,7 +296,7 @@ impl Loaded {
             root: compiled.root,
             slice,
         };
-        assert_eq!(loaded.call(Which::Runtime, "gc_init", &[Val::I32(256 << 20), Val::I32(8)]), 0);
+        assert_eq!(loaded.call(Which::Runtime, "gc_init", &[Val::I32(heap), Val::I32(8)]), 0);
         loaded.error_word = loaded.call(Which::Runtime, "gc_last_error_addr", &[]) as usize;
         assert_eq!(loaded.call(Which::Support, "init", &[]), 1);
         loaded.window = loaded.call(Which::Runtime, "gc_stack_window", &[]) as usize;
@@ -1450,6 +1455,47 @@ fn leaves_run_as_native_calls() {
     // With a slice of one unit of fuel, the native calls take what is left and the loop pauses at every round.
     let tiny = agree_with(calls_kept(), ragwort_common_core::equal::PER_FUEL, |_| letrec(vec![(20, leaf())], leaf_sum(|| var(20))));
     assert!(tiny.pauses >= 200);
+}
+
+/// A call of the leaf in variable 20 that makes a string of 2 MB and returns its length.
+fn big_string<'gc>() -> Core<'gc> {
+    app(var(20), vec![q(2_000_000)])
+}
+
+/// `(cons (make-string 1 #\a) tail)`: a pair that no pass folds into a constant, which no collection would free.
+fn fresh_pair<'gc>(tail: i64) -> Core<'gc> {
+    prim(Intrinsic::Cons, vec![prim(Intrinsic::MakeString, vec![q(1), Core::Quote(Value::char('a'))]), q(tail)])
+}
+
+#[test]
+fn native_callees_keep_the_caller_s_values_through_collections_inside_the_step() {
+    // Eight native calls make 16 MB of strings in an arena of 8 MB, with collections inside steps on, as hosts run
+    // compiled code: the callee collects while `keep` is only in the caller's locals. The result is 1 if `keep` lived and
+    // the pair that only `g` named was freed, 2 if `keep` was freed, and 3 if nothing collected.
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let leaf = lambda(&[21], prim(Intrinsic::StringLength, vec![prim(Intrinsic::MakeString, vec![var(21), Core::Quote(Value::char('a'))])]));
+        let verdict = when(
+            prim(Intrinsic::Eq, vec![prim(Intrinsic::WeakUpgrade, vec![var(32)]), var(31)]),
+            when(prim(Intrinsic::Eq, vec![prim(Intrinsic::WeakUpgrade, vec![var(30)]), Core::Quote(Value::NIL)]), q(1), q(3)),
+            q(2),
+        );
+        let mut body = when(prim(Intrinsic::NumEq, vec![prim(Intrinsic::Add, vec![var(40), var(47)]), q(4_000_000)]), verdict, q(4));
+        for index in (40..48).rev() {
+            body = let_(vec![(index, big_string())], body);
+        }
+        let body = let_(
+            vec![(30, prim(Intrinsic::MakeWeak, vec![fresh_pair(4)]))],
+            let_(vec![(31, fresh_pair(2))], let_(vec![(32, prim(Intrinsic::MakeWeak, vec![var(31)]))], body)),
+        );
+        let core = letrec(vec![(20, leaf)], body);
+        let (_, compiled) = both_with(mc, &core, calls_kept());
+        let compiled = compiled.expect("the wasm back end compiles it");
+        let mut loaded = Loaded::with_heap(&compiled, SLICE, 8 << 20);
+        assert_eq!(loaded.call(Which::Runtime, "gc_collect_inside_steps", &[Val::I32(1)]), 0);
+        let (result, _) = loaded.run_root();
+        assert_eq!(loaded.seen(result), Seen::Fixnum(1));
+    });
 }
 
 #[test]

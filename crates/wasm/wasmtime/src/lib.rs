@@ -44,6 +44,14 @@ mod direct;
 mod programs;
 
 #[cfg(test)]
+#[path = "tests/spills.rs"]
+mod spills;
+
+#[cfg(test)]
+#[path = "tests/traps.rs"]
+mod traps;
+
+#[cfg(test)]
 fn test_engine() -> &'static (Wasmtime, Module) {
     static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
     SHARED.get_or_init(|| {
@@ -81,6 +89,9 @@ impl Wasmtime {
     ///
     /// A wasmtime fuel or epoch trap aborts the active Wasm frame without unwinding runtime state, so an instance that traps
     /// inside an export should be discarded and replaced via `WasmRuntime::with_module`.
+    ///
+    /// A trap while compiled code runs or a form's `init` runs marks the `WasmRuntime` broken: it makes no more export calls,
+    /// every later call fails with `Fault::Finished`, and `HostState::broken` gives the trap's message.
     pub fn with_limits(fuel: bool, epoch: bool) -> Result<Self, EngineError> {
         let mut config = Config::new();
         config.compiler_inlining(Inlining::Yes);

@@ -525,11 +525,20 @@ impl Convention {
     /// Calls procedure `procedure` with `arguments` through the support module's `Apply`, which takes them as a list.
     pub fn apply(&self, code: &mut InstructionSink<'_>, procedure: u32, arguments: &[u32]) {
         let list = self.scratch.value;
+        // A cons may collect, and the procedure and the arguments not yet in the list are only in locals.
+        let mut kept = Vec::with_capacity(arguments.len() + 1);
+        kept.push(procedure);
+        kept.extend_from_slice(arguments);
+        self.paths.keep(code, &kept);
         code.i64_const(Value::NULL.to_bits() as i64).local_set(list);
         for argument in arguments.iter().rev() {
             code.local_get(*argument).local_get(list).call(self.function(Control::Cons)).local_set(list);
             self.raise_on_error(code, list);
         }
+        code.local_get(list);
+        self.paths.release(code, &kept);
+        code.local_set(list);
+        self.raise_on_error(code, list);
         code.local_get(procedure).local_get(list);
         self.control_call(code, Control::Apply);
     }

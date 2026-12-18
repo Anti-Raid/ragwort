@@ -158,7 +158,7 @@ impl Probe {
         if let Some(name) = self.intrinsic() {
             let op = index.find(name).expect("the runtime has the intrinsic");
             let args: Vec<u32> = (0..self.params().len() as u32).collect();
-            paths.intrinsic_call(code, u32::from(op), &args);
+            paths.intrinsic_call(code, u32::from(op), &args, &[]);
             return;
         }
         match self {
@@ -174,13 +174,13 @@ impl Probe {
             Probe::StructIs => paths.struct_is(code, 0, 1),
             Probe::BoxSet => paths.box_set(code, 0, 1),
             Probe::VectorSet => paths.vector_set(code, 0, 1, 2),
-            Probe::Cons => paths.cons(code, 0, 1),
-            Probe::MakeBox => paths.make_box(code, 0),
-            Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2)),
-            Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3),
-            Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2),
-            Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3),
-            Probe::TableRefOther => paths.table_ref_hinted(code, 0, 1, CELLS, HINT_CELL_BYTES, 3),
+            Probe::Cons => paths.cons(code, 0, 1, &[]),
+            Probe::MakeBox => paths.make_box(code, 0, &[]),
+            Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2), &[]),
+            Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3, &[]),
+            Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2, &[]),
+            Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[]),
+            Probe::TableRefOther => paths.table_ref_hinted(code, 0, 1, CELLS, HINT_CELL_BYTES, 3, &[]),
             _ => {}
         }
     }

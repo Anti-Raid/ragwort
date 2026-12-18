@@ -106,6 +106,10 @@ pub(super) struct Flow {
     pub live_in: Vec<Vec<Val>>,
     /// The work that each region's head charges when the region starts and at each iteration of its loop.
     pub work: Vec<u64>,
+    /// The values live into each node, as bit sets of `words` words each.
+    live: Vec<u64>,
+    /// The words of one set in `live`.
+    words: usize,
 }
 
 impl Flow {
@@ -179,6 +183,8 @@ impl Flow {
             is_merge: vec![false; count],
             live_in: vec![Vec::new(); count],
             work: vec![0; count],
+            live: Vec::new(),
+            words: 0,
         };
         mc.spend_work(sweep)?;
         flow.number(function);
@@ -459,21 +465,7 @@ impl Flow {
             changed = false;
             mc.spend_work(word_sweep)?;
             for &node in self.order.iter().rev() {
-                out.fill(0);
-                self.each_successor(function, node, |target| {
-                    let target_base = target as usize * words;
-                    for word in 0..words {
-                        out[word] |= live[target_base + word];
-                    }
-                });
-                // Any raise inside a guarded block transfers control to its handler, keeping handler live-ins alive across the body.
-                if let Some(guard) = function.blocks[self.nodes[node as usize].block as usize].guard {
-                    let handler = self.entry_node[function.guards[guard as usize].handler.0 as usize] as usize;
-                    let handler_base = handler * words;
-                    for word in 0..words {
-                        out[word] |= live[handler_base + word];
-                    }
-                }
+                self.live_out_of(function, node, &live, words, &mut out);
                 let base = node as usize * words;
                 for word in 0..words {
                     let next = uses[base + word] | (out[word] & !defs[base + word]);
@@ -500,8 +492,89 @@ impl Flow {
             }
             self.live_in[node as usize] = values;
         }
+        self.live = live;
+        self.words = words;
         Ok(())
     }
+
+    /// Writes the values live out of `node` to `out`, given the sets `live` of `words` words that hold the values live into
+    /// each node: those live into its successors and into the handler of its block's guard.
+    fn live_out_of(&self, function: &Function<'_, '_>, node: u32, live: &[u64], words: usize, out: &mut [u64]) {
+        out.fill(0);
+        self.each_successor(function, node, |target| {
+            let target_base = target as usize * words;
+            for word in 0..words {
+                out[word] |= live[target_base + word];
+            }
+        });
+        // Any raise inside a guarded block transfers control to its handler, keeping handler live-ins alive across the body.
+        if let Some(guard) = function.blocks[self.nodes[node as usize].block as usize].guard {
+            let handler = self.entry_node[function.guards[guard as usize].handler.0 as usize] as usize;
+            let handler_base = handler * words;
+            for word in 0..words {
+                out[word] |= live[handler_base + word];
+            }
+        }
+    }
+
+    /// Returns the values live after each instruction of `node` up to its stop, and the values live out of the node. A
+    /// collection inside an instruction's runtime call must keep the first; see [`super::function`]. Charges compile work
+    /// for each word of a set at each instruction.
+    pub(super) fn live_after(&self, mc: &Mutation<'_>, function: &Function<'_, '_>, node: u32) -> Result<(Vec<Vec<Val>>, Vec<Val>), CompileError> {
+        let info = self.nodes[node as usize];
+        let block = &function.blocks[info.block as usize];
+        let words = self.words;
+        let mut live = vec![0u64; words];
+        self.live_out_of(function, node, &self.live, words, &mut live);
+        let out = values_of(&live);
+        let mut seen = Vec::new();
+        match info.stop {
+            Stop::Call { inst, .. } => {
+                for value in block.insts[inst].defs() {
+                    clear(&mut live, *value);
+                }
+                inst_uses(&block.insts[inst], function.this, &mut seen);
+            }
+            Stop::End => end_uses(&block.end, &mut seen),
+        }
+        for value in &seen {
+            set(&mut live, *value);
+        }
+        let count = info.end - info.start;
+        mc.spend_work((count as u64).saturating_mul(words as u64).saturating_mul(VISIT_WORK))?;
+        let mut after = vec![Vec::new(); count];
+        for at in (info.start..info.end).rev() {
+            let inst = &block.insts[at];
+            after[at - info.start] = values_of(&live);
+            for value in inst.defs() {
+                clear(&mut live, *value);
+            }
+            seen.clear();
+            inst_uses(inst, function.this, &mut seen);
+            for value in &seen {
+                set(&mut live, *value);
+            }
+        }
+        Ok((after, out))
+    }
+}
+
+/// Returns the values in the bit set `words`, in order.
+fn values_of(words: &[u64]) -> Vec<Val> {
+    let mut values = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let mut bits = *word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            values.push(Val(index as u32 * 64 + bit));
+            bits &= bits - 1;
+        }
+    }
+    values
+}
+
+fn clear(words: &mut [u64], value: Val) {
+    words[value.0 as usize / 64] &= !(1 << (value.0 % 64));
 }
 
 fn set(words: &mut [u64], value: Val) {

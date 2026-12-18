@@ -88,6 +88,10 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     cells: u32,
     /// Enclosing guard of the node currently being emitted, or `None` outside guards (and after pushing a guarded call record).
     current_guard: Option<u32>,
+    /// The locals that a runtime call of the instruction being emitted keeps below `sp`, as a collection inside the call
+    /// would not see them in Wasm locals: the values live after it, or for a stop the values that it reads as well. See
+    /// [`ragwort_wasm_inline::FastPaths::keep`].
+    keep: Vec<u32>,
 }
 
 impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
@@ -224,6 +228,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             first_cell,
             cells: 0,
             current_guard: None,
+            keep: Vec::new(),
         })
     }
 
@@ -238,6 +243,25 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     fn local(&self, value: Val) -> u32 {
         self.local_of[value.0 as usize]
+    }
+
+    /// Returns the locals of `values`, once each, but those of `defined` and of constants. A constant needs no keeping:
+    /// it is no object, or the program vector holds it.
+    fn kept(&self, values: &[Val], defined: &[Val]) -> Result<Vec<u32>, CompileError> {
+        let mut kept = Vec::with_capacity(values.len());
+        for value in values {
+            if defined.contains(value) || self.constant_of.contains_key(&value.0) {
+                continue;
+            }
+            let local = self.local(*value);
+            if local == u32::MAX {
+                return Err(CompileError::InvalidIrFound("a live value that the region does not hold"));
+            }
+            kept.push(local);
+        }
+        kept.sort_unstable();
+        kept.dedup();
+        Ok(kept)
     }
 
     /// Emits the region's function.
@@ -430,12 +454,25 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let info = self.flow.nodes[node as usize];
         let data = &function.blocks[info.block as usize];
         self.current_guard = data.guard;
+        let (after, out) = self.flow.live_after(self.mc, function, node)?;
         for at in info.start..info.end {
-            match &data.insts[at] {
+            let inst = &data.insts[at];
+            self.keep = self.kept(&after[at - info.start], inst.defs())?;
+            match inst {
                 Inst::Call { .. } | Inst::Take { .. } => self.native_call(code, data, at)?,
                 inst => self.inst(code, inst)?,
             }
         }
+        // A call stop's record holds the values live after it, so its own code keeps only what it reads.
+        let mut stop_values = Vec::new();
+        match info.stop {
+            Stop::Call { inst, .. } => inst_uses(&data.insts[inst], function.this, &mut stop_values),
+            Stop::End => {
+                stop_values = out;
+                end_uses(&data.end, &mut stop_values);
+            }
+        }
+        self.keep = self.kept(&stop_values, &[])?;
         match info.stop {
             Stop::Call { inst, next } => self.call_stop(code, &data.insts[inst], next)?,
             Stop::End => match &data.end {
@@ -534,8 +571,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let Some(native) = self.plan.natives[callee as usize] else { return Err(CompileError::InvalidIrFound("a native call of a function with no native variant")) };
         let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return Err(CompileError::InvalidIrFound("a native call that is no call")) };
         let result = self.wide;
+        // The callee may collect, and the values that this function still needs are only in its locals.
+        self.convention.paths.keep(code, &self.keep);
         self.push_arguments(code, *f, args, positional);
-        code.call(native).local_set(result);
+        code.call(native);
+        self.convention.paths.release(code, &self.keep);
+        code.local_set(result);
         code.local_get(result).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         // Both are read before a guard's record is written, which may grow the segment and clear the last-error word.
         self.convention.paths.last_error(code);
@@ -899,19 +940,31 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
     }
 
-    /// Conses the values of `leading` onto the list in `self.wide`, the last first. A cons that fails raises.
+    /// Conses the values of `leading` onto the list in `self.wide`, the last first. A cons that fails raises. The conses
+    /// keep [`Emitter::keep`], which holds the values not yet in the list.
     fn cons_leading(&self, code: &mut InstructionSink<'_>, leading: &[Val]) {
+        if leading.is_empty() {
+            return;
+        }
+        self.convention.paths.keep(code, &self.keep);
         for &arg in leading.iter().rev() {
             code.local_get(self.local(arg)).local_get(self.wide);
             self.convention.call_runtime(code, Control::Cons);
             code.local_set(self.wide);
             self.raise_on_error(code, self.wide);
         }
+        if self.keep.is_empty() {
+            return;
+        }
+        code.local_get(self.wide);
+        self.convention.paths.release(code, &self.keep);
+        code.local_set(self.wide);
+        self.raise_on_error(code, self.wide);
     }
 
     /// Raises `improper-list` unless the local `list` holds a proper list. The check pays for the list's length. Uses `self.wide`.
     fn check_proper_list(&self, code: &mut InstructionSink<'_>, list: u32) {
-        self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[list]);
+        self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[list], &self.keep);
         code.local_set(self.wide);
         self.raise_on_error(code, self.wide);
         code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
@@ -972,7 +1025,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     } else {
                         Intrinsic::Eqv
                     };
-                    self.convention.paths.intrinsic_call(code, u32::from(op as u16), &[value, self.wide]);
+                    self.convention.paths.intrinsic_call(code, u32::from(op as u16), &[value, self.wide], &self.keep);
                     code.local_set(self.wide);
                     self.raise_on_error(code, self.wide);
                     code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_ne().br_if(depth);
@@ -1077,17 +1130,35 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.request_call(code, Request::Raise, args, false, false)?;
             }
             Inst::Closures { dsts, codes } => {
+                // Each closure is made before any is filled, so while one is made the ones before it and every captured
+                // value are only in locals.
+                let mut kept = self.keep.clone();
+                for made in codes.iter() {
+                    for captured in made.captures.iter() {
+                        let value = match captured {
+                            Captured::Val(value) => *value,
+                            Captured::Upvalue(_) => self.function.this,
+                        };
+                        if !self.constant_of.contains_key(&value.0) {
+                            kept.push(self.local(value));
+                        }
+                    }
+                }
+                kept.sort_unstable();
+                kept.dedup();
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     let into = self.local(*dst);
                     if let Some(clauses_const) = self.plan.clauses[made.function as usize] {
                         code.i32_const((PROGRAM_CONSTANTS + clauses_const) as i32).local_set(self.index_local);
                         self.convention.paths.vector_ref(code, self.program, self.index_local);
                         code.local_set(self.wide);
+                        self.convention.paths.keep(code, &kept);
                         code.global_get(self.convention.table_base)
                             .local_get(self.wide)
                             .i32_const(made.captures.len() as i32)
-                            .call(Extra::MakeCaseClosure.index())
-                            .local_set(into);
+                            .call(Extra::MakeCaseClosure.index());
+                        self.convention.paths.release(code, &kept);
+                        code.local_set(into);
                         self.raise_on_error(code, into);
                     } else {
                         self.convention.paths.make_closure(
@@ -1095,10 +1166,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                             |code| self.convention.table_index(code, self.plan.table + made.function),
                             self.plan.arities[made.function as usize],
                             made.captures.len() as u32,
+                            &kept,
                         );
                         code.local_set(into);
                         self.raise_on_error(code, into);
                     }
+                    kept.push(into);
                 }
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     for (position, captured) in (0..).zip(made.captures.iter()) {
@@ -1127,6 +1200,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let bytes = (args.len() * 8) as i32;
         let scratch = self.convention.paths.scratch;
         let window = self.convention.paths.window;
+        self.convention.paths.keep(code, &self.keep);
         code.block(BlockType::Result(ValType::I64));
         code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
         code.local_get(scratch).i32_const(bytes).i32_add().global_get(window).i32_load(self.memarg32(u64::from(WINDOW_END))).i32_gt_u();
@@ -1140,6 +1214,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         code.global_get(window).local_get(scratch).i32_const(bytes).i32_add().i32_store(self.memarg32(u64::from(WINDOW_SP)));
         code.i32_const(op as i32).i32_const(args.len() as i32).call(Extra::IntrinsicApply.index()).end();
+        self.convention.paths.release(code, &self.keep);
         code.local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1154,7 +1229,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.raise_on_error(code, into);
             }
             MachineOp::Running => {
-                code.call(Extra::Running.index()).local_set(into);
+                self.convention.paths.keep(code, &self.keep);
+                code.call(Extra::Running.index());
+                self.convention.paths.release(code, &self.keep);
+                code.local_set(into);
                 self.raise_on_error(code, into);
             }
             MachineOp::Winders => {
@@ -1162,7 +1240,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             }
             MachineOp::SetWinders => self.set_winders(code, self.local(args[0]), into),
             MachineOp::MakeWinder => {
-                self.convention.paths.make_winder(code, self.local(args[0]), self.local(args[1]), None);
+                self.convention.paths.make_winder(code, self.local(args[0]), self.local(args[1]), None, &self.keep);
                 code.local_set(into);
                 self.raise_on_error(code, into);
             }
@@ -1172,7 +1250,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.i32_eqz().if_(BlockType::Empty);
                 self.raise_fault(code, Fault::WrongType);
                 code.end();
-                code.local_get(body).i32_const(0).call(Extra::MakeCoroutine.index()).local_set(into);
+                self.convention.paths.keep(code, &self.keep);
+                code.local_get(body).i32_const(0).call(Extra::MakeCoroutine.index());
+                self.convention.paths.release(code, &self.keep);
+                code.local_set(into);
                 self.raise_on_error(code, into);
             }
             MachineOp::CoroutineState => {
@@ -1194,7 +1275,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.i64_const(5 << 1).local_get(into).local_get(self.status).i32_const(6).i32_eq().select().local_set(into);
             }
             MachineOp::ErrorObjectIrritants => {
-                code.local_get(self.local(args[0])).call(Extra::ErrorIrritants.index()).local_set(into);
+                self.convention.paths.keep(code, &self.keep);
+                code.local_get(self.local(args[0])).call(Extra::ErrorIrritants.index());
+                self.convention.paths.release(code, &self.keep);
+                code.local_set(into);
                 self.raise_on_error(code, into);
             }
             MachineOp::ErrorObjectWho => {
@@ -1340,7 +1424,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::Mul | Intrinsic::FxMul => return self.multiply(code, op, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
                 Intrinsic::Cons => {
-                    self.convention.paths.cons(code, first, second);
+                    self.convention.paths.cons(code, first, second, &self.keep);
                     code.local_set(into);
                     self.raise_on_error(code, into);
                     return;
@@ -1382,7 +1466,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     return;
                 }
                 Intrinsic::MakeBox => {
-                    self.convention.paths.make_box(code, only);
+                    self.convention.paths.make_box(code, only, &self.keep);
                     code.local_set(into);
                     self.raise_on_error(code, into);
                     return;
@@ -1429,7 +1513,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 return;
             }
         }
-        self.convention.paths.intrinsic_call(code, op, &locals);
+        self.convention.paths.intrinsic_call(code, op, &locals, &self.keep);
         code.local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1460,7 +1544,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         code.i64_const(0).i64_lt_s().br_if(0);
         code.local_get(result).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[first, second]);
+        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
         code.end().local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1481,7 +1565,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // The product is a fixnum if shifting it into place and back keeps it.
         code.i64_const(1).i64_shl().i64_const(1).i64_shr_s().local_get(product).i64_ne().br_if(0);
         code.local_get(product).i64_const(1).i64_shl().br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[first, second]);
+        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
         code.end().local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1504,7 +1588,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(self.index_local).i32_le_u().br_if(0);
         self.convention.paths.vector_item(code, vector, self.index_local);
         code.br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[vector, index]);
+        self.convention.paths.intrinsic_call(code, op, &[vector, index], &self.keep);
         code.end().local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1519,7 +1603,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(self.index_local).i32_le_u().br_if(0);
         self.convention.paths.store_vector_item(code, vector, self.index_local, new);
         code.i64_const(Value::VOID.to_bits() as i64).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[vector, index, new]);
+        self.convention.paths.intrinsic_call(code, op, &[vector, index, new], &self.keep);
         code.end().local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1531,7 +1615,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i32_eqz().br_if(0);
         self.convention.paths.vector_count(code, vector);
         code.i64_extend_i32_u().i64_const(1).i64_shl().br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[vector]);
+        self.convention.paths.intrinsic_call(code, op, &[vector], &self.keep);
         code.end().local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1541,7 +1625,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: u32, into: u32) {
         let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
         self.cells += 1;
-        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide);
+        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide, &self.keep);
         code.local_set(into);
         code.local_get(into).i64_const(ragwort_wasm_layout::ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         self.convention.paths.last_error(code);
@@ -1565,7 +1649,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Compare::Ge => code.i64_ge_s(),
         };
         code.select().br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[first, second]);
+        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
         code.end().local_set(into);
         self.raise_on_error(code, into);
     }
