@@ -114,3 +114,32 @@ fn an_epoch_interrupt_mid_run_breaks_the_runtime_and_a_new_one_runs() {
     assert_eq!(result, Value::fixnum(42).expect("a fixnum").to_bits());
     TICKED.with(|ticked| ticked.borrow_mut().take());
 }
+
+#[test]
+fn a_trap_in_an_export_that_the_host_calls_breaks_the_runtime() {
+    let engine = Wasmtime::with_limits(true, false).expect("an engine with fuel");
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm")).expect("the runtime asset");
+    let module = engine.load(&bytes).expect("the runtime compiles");
+    let mut runtime = WasmRuntime::with_module(&engine, &module, 1 << 24, HostDispatch::NONE).expect("the runtime starts");
+    let made = runtime
+        .step(|session| {
+            // The engine's fuel runs out inside the export that makes the string.
+            session.instance().set_fuel(10).expect("fuel is on");
+            session.with_cx(|cx| ragwort_common_core::host::HostCx::string(cx, "made outside a run").map(|_| ()))
+        })
+        .expect("the step starts");
+    assert!(made.is_err());
+    assert!(runtime.state().borrow().broken().is_some(), "the trap broke the runtime");
+    assert!(matches!(runtime.step(|_| ()), Err(Fault::Finished)));
+    // A new runtime works.
+    let mut fresh = WasmRuntime::with_module(&engine, &module, 1 << 24, HostDispatch::NONE).expect("a new runtime starts");
+    let length = fresh
+        .step(|session| {
+            session.with_cx(|cx| {
+                let text = ragwort_common_core::host::HostCx::string(cx, "abc")?;
+                ragwort_common_core::host::HostCx::str_len(cx, text)
+            })
+        })
+        .expect("a step");
+    assert_eq!(length, Ok(3));
+}

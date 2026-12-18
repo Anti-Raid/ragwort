@@ -108,13 +108,27 @@ fn ensure_support<E: Engine>(runtime: &mut E::Cx<'_>, links: &Links<E>) -> Resul
 fn finish<'gc, E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, mut ran: Result<Ran<'gc, Wasm<E>>, Fault>) -> Result<(i32, u64), i32> {
     loop {
         match ran {
-            Ok(Ran::<Wasm<E>>::Paused) => ran = enter_run::<E>(runtime, state, support, "continue_run", &[]),
+            Ok(Ran::<Wasm<E>>::Paused) => {
+                // The step cannot end inside the export, so the collection that a pause is for runs inside it.
+                collect_in_step::<E>(runtime, state)?;
+                ran = enter_run::<E>(runtime, state, support, "continue_run", &[]);
+            }
             Ok(Ran::Done(value)) => return Ok((RETURNED, value.bits())),
             Ok(Ran::Raised(raised)) => return Ok((RAISED, raised.bits())),
             Ok(Ran::Yielded { .. }) => return Err(ERR_INVALID_ARG),
             Err(fault) => return Err(status(fault)),
         }
     }
+}
+
+/// Collects inside the step at a pause of a run, keeping what the host's scope holds. See [`finish`].
+fn collect_in_step<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>) -> Result<(), i32> {
+    let Ok(mut held) = state.try_borrow_mut() else { return Err(ERR_BUSY) };
+    let mut calls = Calls { access: &mut *runtime, error_word: held.last_error_word };
+    // The values that the host holds go to the scope's slots first, so the collection keeps them.
+    calls.flush(&mut held).map_err(status)?;
+    calls.status(Export::CollectInStep, &[]).map_err(status)?;
+    Ok(())
 }
 
 /// Returns the runtime's status for `fault`.

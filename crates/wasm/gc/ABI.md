@@ -48,7 +48,7 @@ What a host must do, and what it may do for speed. Every fact comes from `assets
   - `ERROR_SENTINEL` with `STATUS_PAUSED`: compiled code paused at a charge. The host reaches a step boundary (`gc_end_step`, any collection, `gc_begin_step`), sets the next slice with `gc_set_pause`, and calls `continue_run`. A host that wants the run to end instead calls `gc_unwind_run`;
   - `ERROR_SENTINEL` with `STATUS_RAISED`: a raise found no guard. The run's records are gone, and the raised value is at `Window.value` until the next control call;
   - `ERROR_SENTINEL` with any other status: a fatal fault. The host calls `gc_unwind_run` before it enters again.
-  - an engine trap, such as a fuel or epoch limit of the engine: the trap may have stopped compiled code or the runtime part way, with its state half changed, and the host cannot tell. The host makes no more calls of that instance, not even `gc_unwind_run` or `gc_end_step`, and starts a new one. `WasmRuntime` marks itself broken and refuses every later call with `Fault::Finished`.
+  - an engine trap, such as a fuel or epoch limit of the engine: the trap may have stopped compiled code or the runtime part way, with its state half changed, and the host cannot tell. The host makes no more calls of that instance, not even `gc_unwind_run` or `gc_end_step`, and starts a new one. `WasmRuntime` marks itself broken and refuses every later call with `Fault::Finished`. The same holds for a trap of any export call, inside a run or not: the wasmtime engine records the first trap and refuses every call after it, and the host checks it before each step.
 - loading a compiled program (4.18): instantiating its module at its own `table_base`, building its program vector and constants in a root slot, and calling its `init` with that slot. A host with no compiler of its own loads source through `gc_load_module` instead (4.20), which needs `ragwort.host_code`.
 
 **Optional speedups**, each with the exports that give the same answer:
@@ -579,7 +579,7 @@ An export of the runtime holds the runtime while it runs, so compiled code that 
 | --- | --- | --- |
 | `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Runs operation `op` of compiled code. Operation `0` calls the procedure `a` with the items of the list `b` and runs it to completion. It writes the value that the procedure returned or raised to the little-endian `u64` at address `exchange`, and returns `0` if it returned or `1` if it raised. A failure returns a status negated: `ERR_BUSY` while a run of compiled code is under way (an export called from compiled code cannot nest another run), `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if the procedure yielded or `op` is unknown. |
 
-The host runs the call as it runs a coroutine: it makes one with `gc_make_coroutine(a, 0)`, enters it with `enter_resume`, passing one argument as itself and several as a list, and goes on with `continue_run` after each pause (4.15). The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, whatever `gc_collect_inside_steps` says, so the values that the export holds stay where they are. What needs the arena alone (`gc_begin_step`, `gc_end_step`, the collections, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
+The host runs the call as it runs a coroutine: it makes one with `gc_make_coroutine(a, 0)`, enters it with `enter_resume`, passing one argument as itself and several as a list, and goes on with `continue_run` after each pause (4.15). It cannot end the step at a pause, so it calls `gc_collect_in_step` there first: a collection that moves nothing, which keeps the scope and the stacks and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as `gc_load_module` runs a module's forms (4.20); in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, whatever `gc_collect_inside_steps` says, so the values that the export holds stay where they are. What needs the arena alone (`gc_begin_step`, `gc_end_step`, the collections, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
 
 `gc_call` (5.14) is such an export. It is for hosts and tests: an expander inside the runtime runs its transformers the same way.
 
@@ -593,9 +593,21 @@ no compiler of its own. `gc_load_module(name, source, libraries)` takes:
 - `libraries`: a table from library name strings to `Module` objects, which the module's `require`s resolve against, or `#f` for
   none. A `require` of a name that is not in the table fails the load.
 
-It reads, expands and compiles the module into the runtime's own arena, then runs its top-level forms in order. The expander runs
-macro transformers and `for-syntax` code as compiled code, through `ragwort.host_code` (4.19). So the host must define that import,
-and the rules of 4.19 hold for the whole call: the runtime is busy, and a nested mutation never collects.
+It reads, expands and compiles the module into the runtime's own arena, then runs its top-level forms in order, each through
+`ragwort.host_code` (4.19). So the host must define that import. The two parts follow different rules:
+
+- **Reading, expanding and compiling** run with the runtime released, as 4.19 says: the runtime is busy, and nothing collects. The
+  expander runs macro transformers and `for-syntax` code as compiled code in that state.
+- **Running the forms** happens from outside that mutation. The exports that the host and the forms call run as at the top level,
+  so with collections inside steps on (4.2) they collect when the step's room runs short, and at each pause the host's
+  `gc_collect_in_step` collects (4.19). The module, the forms and the last value stay in a frame that a root of the runtime holds
+  until the load returns. The host keeps what it holds itself, such as the `libraries` table, in its scope or a root slot as at
+  any export call.
+
+Memory that the load keeps outside the arena's pages, such as the text of the source, the syntax tree and the compiler's tables, is
+charged to the arena's budget. A runtime built for wasm also limits those charges to a fifth of the Rust heap that its memory has
+room for (`RAGWORT_WASM_HEAP_MB`, 64 MiB unless the build sets it), since a compile uses a few times the charged bytes besides. So a
+source too large to read or compile fails with `ERR_OUT_OF_MEMORY` before the heap runs out, and never traps.
 
 It returns:
 
@@ -604,8 +616,12 @@ It returns:
 - `(#f . raised)` when a form raised `raised` and nothing caught it. The forms before it have run.
 
 It fails with `ERR_TYPE` if `name` or `source` is not a string or `libraries` is not a table or `#f`, with `ERR_OUT_OF_WORK` when
-the allowance runs out while expanding, compiling or running, with `ERR_OUT_OF_MEMORY` when the arena does, and with
-`ERR_INVALID_ARG` for any read, expand or compile error. Those errors carry no message or source position yet.
+the allowance runs out while reading, expanding, compiling or running, with `ERR_OUT_OF_MEMORY` when the arena does or a form is too
+large to compile, and with `ERR_INVALID_ARG` for any other read, expand or compile error. Those errors carry no message or source
+position yet.
+
+Running out of memory fails the step (4.1), so after `ERR_OUT_OF_MEMORY` the host ends the step and goes on in a new one. The
+collection at the step's end frees what the failed load made, and the runtime loads again as before.
 
 ---
 
@@ -640,8 +656,9 @@ the allowance runs out while expanding, compiling or running, with `ERR_OUT_OF_M
 | `gc_collect_evacuating` | `() -> i32` | Runs a full major collection that moves every object it can. Hosts and tests use it to find raw addresses kept across a step boundary. |
 | `gc_collect_minor` | `() -> i32` | Runs a minor (nursery) collection. Fails with `-ERR_INVALID_ARG` if a step is active. |
 | `gc_collect_slice` | `(work: u32) -> i32` | Advances incremental marking by `work` units. Returns `1` if collection finished, `0` if more slices are needed, or negative error. Fails with `-ERR_INVALID_ARG` if a step is active. |
-| `gc_trim` | `() -> i32` | Releases unused pages after collection. Fails with `-ERR_INVALID_ARG` if a step is active. |
+| `gc_trim` | `() -> i32` | Releases unused pages after collection. Fails with `-ERR_INVALID_ARG` if a step is active. On wasm, where memory never shrinks, the pages stay in memory, but their bytes go back to the arena's budget, as after every collection that frees whole pages. |
 | `gc_collect_inside_steps` | `(on: u32) -> i32` | Turns collections inside a step on (`on != 0`) or off (`on == 0`). See 4.2. |
+| `gc_collect_in_step` | `() -> i32` | Collects inside the held step without moving anything, keeping the scope and the stacks, and clears a pause that an allocation asked for. For a host that runs compiled code from inside an export and so cannot end the step at a pause (4.19). Does nothing in a nested mutation or outside a held step. |
 | `gc_set_work` | `(limit: u64) -> i32` | Sets the shared work/fuel allowance to `limit`. |
 | `gc_work_addr` | `() -> u32` | Fixed byte address of the `u64` work-left counter in linear memory. |
 | `gc_work_left` | `() -> u64` | Reads remaining work units (`0` if uninitialized). |

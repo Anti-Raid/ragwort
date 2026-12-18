@@ -146,7 +146,7 @@ impl Runtime {
         }
         let Runtime { arena, stacks, .. } = self;
         let (result, allocated) = arena.mutate(|mc| {
-            let before = mc.used();
+            let before = mc.made();
             let mut result = match stacks.arguments(mc, count) {
                 Ok((segment, first)) => Runtime::call_value(mc, fns, segment, first, count),
                 Err(_) => Err(Fault::Malformed),
@@ -155,7 +155,7 @@ impl Runtime {
             if crate::hosted::settle_work(mc).is_err() {
                 result = Err(Fault::OutOfFuel);
             }
-            (result, mc.used().saturating_sub(before))
+            (result, mc.made().saturating_sub(before))
         });
         // The operation did not ask before it allocated, so the next call asks for what it took.
         note_allocated(allocated);
@@ -172,7 +172,7 @@ impl Runtime {
         }
         let Runtime { arena, stacks, .. } = self;
         let (result, allocated) = arena.mutate(|mc| {
-            let before = mc.used();
+            let before = mc.made();
             let mut result = match stacks.arguments(mc, count) {
                 Ok((segment, first)) => Runtime::call_value_apply(mc, intrinsic, segment, first, count),
                 Err(_) => Err(Fault::Malformed),
@@ -180,7 +180,7 @@ impl Runtime {
             if crate::hosted::settle_work(mc).is_err() {
                 result = Err(Fault::OutOfFuel);
             }
-            (result, mc.used().saturating_sub(before))
+            (result, mc.made().saturating_sub(before))
         });
         note_allocated(allocated);
         result.map_err(Failed::Fault)

@@ -52,6 +52,10 @@ mod spills;
 mod traps;
 
 #[cfg(test)]
+#[path = "tests/loading.rs"]
+mod loading;
+
+#[cfg(test)]
 fn test_engine() -> &'static (Wasmtime, Module) {
     static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
     SHARED.get_or_init(|| {
@@ -136,6 +140,8 @@ pub struct Data {
     linker: Rc<RefCell<Linker<Data>>>,
     /// The funcref table that compiled code shares. Set once the runtime is instantiated.
     table: Option<Table>,
+    /// The message of the first trap of a call into the runtime or its compiled code. Every later call is refused.
+    trapped: Option<String>,
 }
 
 struct Runtime {
@@ -305,6 +311,7 @@ impl Engine for Wasmtime {
     }
 
     fn call_code(runtime: &mut Self::Cx<'_>, code: &Instance, name: &str, args: &[u64]) -> Result<u64, Trap> {
+        refuse_after_trap(&runtime.0)?;
         let store = &mut runtime.0;
         let func = code.get_func(&mut *store, name).ok_or_else(|| Trap::other(format!("compiled code does not export {name}")))?;
         let ty = func.ty(&*store);
@@ -321,7 +328,9 @@ impl Engine for Wasmtime {
         }
         let mut results = [Val::I32(0)];
         let count = ty.results().len().min(1);
-        func.call(&mut *store, &params, &mut results[..count]).map_err(trap_from_error)?;
+        if let Err(error) = func.call(&mut *store, &params, &mut results[..count]) {
+            return Err(record_trap(store, trap_from_error(error)));
+        }
         if count == 0 {
             return Ok(0);
         }
@@ -337,7 +346,7 @@ impl Engine for Wasmtime {
         let refused = |error: wasmtime::Error| EngineError::Module(error.to_string());
         let objects = state.borrow().objects();
         let shared = Rc::new(RefCell::new(Linker::new(&self.engine)));
-        let data = Data { state, objects, hosts, runtime: None, links, linker: Rc::clone(&shared), table: None };
+        let data = Data { state, objects, hosts, runtime: None, links, linker: Rc::clone(&shared), table: None, trapped: None };
         let mut store = Store::new(&self.engine, data);
         // Start with unlimited fuel and epoch deadline so instantiation and `gc_init` succeed;
         // callers set tighter budgets per compile or run via `WasmtimeInstance`.
@@ -473,14 +482,40 @@ impl<C: AsContextMut<Data = Data>> Access for Context<C> {
     }
 
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
+        refuse_after_trap(&self.0)?;
         let runtime = Rc::clone(self.0.as_context().data().runtime.as_ref().ok_or_else(not_instantiated)?);
         let func = runtime.funcs.get(export as usize).ok_or_else(not_instantiated)?;
-        let result = func.call(&mut self.0, export, args).map_err(trap_from_error)?;
+        let result = match func.call(&mut self.0, export, args) {
+            Ok(result) => result,
+            Err(error) => return Err(record_trap(&mut self.0, trap_from_error(error))),
+        };
         if let Some(first) = results.first_mut() {
             *first = result;
         }
         Ok(())
     }
+
+    fn trapped(&self) -> Option<&str> {
+        self.0.as_context().data().trapped.as_deref()
+    }
+}
+
+/// Fails if a call into the runtime of `store` trapped before: the runtime may have stopped inside an export.
+fn refuse_after_trap(store: &impl AsContext<Data = Data>) -> Result<(), Trap> {
+    match &store.as_context().data().trapped {
+        Some(message) => Err(Trap::other(format!("the runtime trapped before: {message}"))),
+        None => Ok(()),
+    }
+}
+
+/// Records `trap`, the first of the runtime of `store`, and returns it.
+fn record_trap(mut store: impl AsContextMut<Data = Data>, trap: Trap) -> Trap {
+    let mut context = store.as_context_mut();
+    let data = context.data_mut();
+    if data.trapped.is_none() {
+        data.trapped = Some(trap.message.clone());
+    }
+    trap
 }
 
 impl WasmtimeInstance {
@@ -549,5 +584,9 @@ impl Access for WasmtimeInstance {
 
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
         Context(&mut self.store).call(export, args, results)
+    }
+
+    fn trapped(&self) -> Option<&str> {
+        self.store.data().trapped.as_deref()
     }
 }

@@ -67,6 +67,9 @@ use crate::ir::{Origins, Supply};
 use crate::module::{Binding, Import, Unit};
 use crate::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Var};
 
+/// The tasks that [`lower`] runs between two checks of the room for its table.
+const TASKS_PER_CHECK: usize = 1024;
+
 /// Lowers the input `core` AST into the IR `tree`, returning the lowered root node ID and a
 /// fresh `Supply` configured for subsequent variable and lambda identifier allocations.
 ///
@@ -108,7 +111,14 @@ pub(crate) fn lower<'id, 'gc>(
     // Each task carries the source site of the expression it belongs to. The nodes that the task adds are recorded with that site.
     let mut todo = vec![(Task::Expr(core), 0)];
     let mut then = Vec::new();
+    let mut tasks = 0;
     while let Some((task, mut site)) = todo.pop() {
+        tasks += 1;
+        // The table lives outside the arena and the form's tree is beside it. A vector that grows holds its old buffer too, so
+        // three times the table's bytes must fit, or the form is too large.
+        if tasks % TASKS_PER_CHECK == 0 && !mc.fits(pass.tree.bytes().saturating_mul(3)) {
+            return Err(CompileError::TooLarge);
+        }
         pass.tree.at(site);
         match task {
             Task::Expr(core) => {

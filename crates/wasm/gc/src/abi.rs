@@ -152,6 +152,7 @@ exports! {
     fn gc_collect_evacuating() -> i32 = crate::collect_evacuating;
     fn gc_collect_minor() -> i32 = crate::collect_minor;
     fn gc_collect_slice(work: u32) -> i32 = crate::collect_slice;
+    fn gc_collect_in_step() -> i32 = crate::collect_in_step;
     fn gc_set_work(limit: u64) -> i32 = crate::set_work;
     fn gc_work_left() -> u64 = crate::work_left;
     fn gc_collect_inside_steps(on: u32) -> i32 = crate::collect_inside_steps;

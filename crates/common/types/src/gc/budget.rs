@@ -19,6 +19,11 @@ pub(crate) struct Budget {
     failed: Cell<bool>,
     /// For testing: the number of allocations to let succeed before one is failed. `u64::MAX` means that no failure is injected.
     fail_in: Cell<u64>,
+    /// The bytes charged for memory outside the arena's pages, such as a [`Charge`]'s. They count in `used` as well.
+    outside: Cell<usize>,
+    /// The most bytes that may be charged outside the pages. A host whose heap is smaller than the budget sets it, so a charge
+    /// fails before the heap runs out. See [`Budget::set_outside_limit`].
+    outside_limit: Cell<usize>,
 }
 
 impl Budget {
@@ -32,6 +37,8 @@ impl Budget {
             in_optional: Cell::new(false),
             failed: Cell::new(false),
             fail_in: Cell::new(u64::MAX),
+            outside: Cell::new(0),
+            outside_limit: Cell::new(usize::MAX),
         }
     }
 
@@ -123,10 +130,31 @@ impl Budget {
         Ok(())
     }
 
-    /// Returns whether `bytes` more bytes fit under the limit. Unlike [`Budget::ensure`], it changes nothing: no collection
-    /// becomes due, and the step does not fail.
+    /// Returns whether `bytes` more bytes fit under the limit, and under the outside limit. Unlike [`Budget::ensure`], it
+    /// changes nothing: no collection becomes due, and the step does not fail.
     pub(crate) fn fits(&self, bytes: usize) -> bool {
-        bytes <= self.limit.saturating_sub(self.used.get())
+        bytes <= self.limit.saturating_sub(self.used.get()) && bytes <= self.outside_limit.get().saturating_sub(self.outside.get())
+    }
+
+    /// Sets the most bytes that may be charged for memory outside the pages. Charges made before stay.
+    pub(crate) fn set_outside_limit(&self, bytes: usize) {
+        self.outside_limit.set(bytes);
+    }
+
+    /// Charges `bytes` of memory outside the pages, as [`Budget::charge`] does, and fails if they pass the outside limit.
+    pub(crate) fn charge_outside(&self, bytes: usize) -> Result<(), OutOfMemory> {
+        if bytes > self.outside_limit.get().saturating_sub(self.outside.get()) {
+            return Err(self.fail());
+        }
+        self.charge(bytes)?;
+        self.outside.set(self.outside.get() + bytes);
+        Ok(())
+    }
+
+    /// Refunds `bytes` of memory outside the pages that [`Budget::charge_outside`] charged.
+    pub(crate) fn refund_outside(&self, bytes: usize) {
+        self.refund(bytes);
+        self.outside.set(self.outside.get().saturating_sub(bytes));
     }
 
     pub(crate) fn charge(&self, bytes: usize) -> Result<(), OutOfMemory> {
@@ -170,7 +198,7 @@ impl<'gc> Charge<'gc> {
 
     /// Charges `more` bytes. Fails as an allocation does if the budget cannot cover them.
     pub fn grow(&mut self, more: usize) -> Result<(), OutOfMemory> {
-        self.budget.charge(more)?;
+        self.budget.charge_outside(more)?;
         self.bytes += more;
         Ok(())
     }
@@ -178,14 +206,14 @@ impl<'gc> Charge<'gc> {
     /// Refunds `less` bytes, or the whole charge if the charge is smaller.
     pub fn shrink(&mut self, less: usize) {
         let less = less.min(self.bytes);
-        self.budget.refund(less);
+        self.budget.refund_outside(less);
         self.bytes -= less;
     }
 }
 
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
-        self.budget.refund(self.bytes);
+        self.budget.refund_outside(self.bytes);
     }
 }
 

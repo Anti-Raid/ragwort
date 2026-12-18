@@ -58,6 +58,10 @@ impl Access for FakeInstance {
         results[0] = self.stamp;
         Ok(())
     }
+
+    fn trapped(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[test]

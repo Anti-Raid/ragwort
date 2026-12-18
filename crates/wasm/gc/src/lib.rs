@@ -51,6 +51,21 @@ const HELD_MAX: usize = 8;
 /// Bytes assumed for an allocation of a small object.
 pub(crate) const SMALL: usize = 64;
 
+/// The arena's root slot that holds the frames of the loads that are running their forms, newest first. See
+/// [`compile::load_module`].
+pub(crate) const LOADS: usize = coroutines::STACK_ROOTS;
+
+/// Returns the most bytes that an arena may charge for memory outside its pages: a fifth of the Rust heap that the module's
+/// memory has room for past the arena (`RAGWORT_WASM_HEAP_MB`), or no limit off wasm. The rest of the heap covers what
+/// nothing charges: a compile of deeply nested code peaks at about four times the bytes of its charged syntax tree.
+fn outside_limit() -> usize {
+    let heap = option_env!("RAGWORT_WASM_HEAP_BYTES").and_then(|bytes| bytes.parse::<usize>().ok());
+    match heap {
+        Some(bytes) => bytes / 5,
+        None => usize::MAX,
+    }
+}
+
 /// Coroutine states for `WasmCoroutine`.
 pub const CORO_NEW: u32 = 0;
 pub const CORO_RUNNING: u32 = 1;
@@ -436,7 +451,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
     RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
     // The arena's own roots hold the main program's segment, the running coroutine, and the values of the stack window.
-    match Arena::try_new(limit_bytes as usize, coroutines::STACK_ROOTS) {
+    match Arena::try_new(limit_bytes as usize, LOADS + 1) {
         Ok(mut arena) => {
             // Pre-register every type that compiled Wasm may allocate inline, so the collector knows its descriptor
             // even before Rust ever allocates one.
@@ -450,12 +465,14 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             }
             let made = arena.mutate(|mc| {
                 mc.grow_host_roots(roots as usize)?;
+                mc.set_root(LOADS, Value::NULL);
                 coroutines::Stacks::new(mc)
             });
             let Ok(stacks) = made else {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;
             };
+            arena.set_outside_limit(outside_limit());
             // The cells of compiled code stay through `gc_init`, so each arena counts them.
             if arena.charge_kept(hints::cell_bytes()).is_err() {
                 set_error(ERR_OUT_OF_MEMORY);
@@ -691,6 +708,17 @@ pub fn collect_minor() -> i32 {
         rt.reopen_step();
         set_last_error(OK);
         rt.collected(synced, OK)
+    })
+}
+
+/// Collects inside the held step without moving anything, keeping the host's scope and the stacks, and clears a pause that
+/// an allocation asked for. A host that runs compiled code from inside an export, through `ragwort.host_code`, cannot end the
+/// step at a pause, so it collects with this. Nothing collects in a nested mutation, or outside a held step.
+pub fn collect_in_step() -> i32 {
+    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let collected = rt.collect_for_call();
+        rt.stacks.forget_pause_now();
+        report_i32(collected.map(|()| OK))
     })
 }
 

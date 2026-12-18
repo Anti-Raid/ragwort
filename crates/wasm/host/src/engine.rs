@@ -80,7 +80,13 @@ pub trait Access {
 
     /// Calls `export` with `args`, one per parameter as [`Export::params`] gives them. Writes its result to `results[0]`, if it
     /// has one. An `i32` is passed in the low 32 bits and returned sign-extended, and an `f64` as its bits.
+    ///
+    /// A trap may stop the runtime inside the export, so after one the engine refuses every later call with a trap.
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap>;
+
+    /// Returns the message of the first trap of a call into the runtime or its compiled code, if one trapped. The engine
+    /// records it however deep the call was, such as an export that a host call called.
+    fn trapped(&self) -> Option<&str>;
 }
 
 impl<A: Access + ?Sized> Access for &mut A {
@@ -94,6 +100,10 @@ impl<A: Access + ?Sized> Access for &mut A {
 
     fn call(&mut self, export: Export, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
         (**self).call(export, args, results)
+    }
+
+    fn trapped(&self) -> Option<&str> {
+        (**self).trapped()
     }
 }
 
@@ -165,6 +175,7 @@ exports! {
     ScopeWindow = "gc_scope_window" () -> I32;
     GrowScope = "gc_grow_scope" (I32) -> I32;
     CollectInsideSteps = "gc_collect_inside_steps" (I32) -> I32;
+    CollectInStep = "gc_collect_in_step" () -> I32;
     StackWindow = "gc_stack_window" () -> I32;
     StackGrow = "gc_stack_grow" (I32) -> I32;
     HeapBase = "gc_heap_base" () -> I32;

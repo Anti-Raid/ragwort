@@ -25,6 +25,8 @@ fn main() {
     let most = (arena + heap).min(WASM32_MB);
     // Whole mebibytes are whole wasm pages, as the linker requires.
     println!("cargo:rustc-link-arg-cdylib=--max-memory={}", most << 20);
+    // The runtime limits what an arena charges for memory outside its pages by the heap that holds that memory.
+    println!("cargo:rustc-env=RAGWORT_WASM_HEAP_BYTES={}", heap << 20);
 }
 
 /// Reads a size in mebibytes from `variable`, or `default` if it is unset or not a number.

@@ -44,6 +44,17 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Returns the error of the arena that stopped the read, if one did: it ran out of memory or of work.
+    pub fn read_arena(&self) -> Option<ragwort_common_types::Error> {
+        match self {
+            Error::Read(error) => match error.kind {
+                ragwort_reader_scheme::ErrorKind::Arena(arena) => Some(arena),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 impl From<ReadError> for Error {

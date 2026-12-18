@@ -130,8 +130,7 @@ const VERDICT: &str = "(if (rg/intr eq? (rg/intr weak/upgrade w) keep)
 #[test]
 fn a_host_call_that_allocates_past_the_arena_collects_inside_the_step() {
     // About 64 MiB of pairs in an arena of 8 MiB: the call collects many times, and the value live across it stays.
-    // `g` comes first: the call stop's record does not write the marks slot of its header, so a pair left there by the
-    // last runtime call before it would stay.
+    // `g` comes first; `a_call_record_keeps_no_stale_value_in_its_marks_slot` makes it last.
     let source = format!(
         "(define seed 0)
          (set! seed 1)
@@ -139,6 +138,24 @@ fn a_host_call_that_allocates_past_the_arena_collects_inside_the_step() {
            (let* ((g (rg/intr make-weak (rg/intr cons seed 4)))
                   (keep (rg/intr cons seed 2))
                   (w (rg/intr make-weak keep)))
+             (rg/intr p41/churn 1000)
+             {VERDICT}))
+         (probe)"
+    );
+    assert_eq!(run(&source), 1);
+}
+
+#[test]
+fn a_call_record_keeps_no_stale_value_in_its_marks_slot() {
+    // `g` is made last, by the runtime call just before the host call, so its pair may be left at `sp` where the call stop's
+    // record writes its header. The record writes its marks slot, so no stale pair stays there.
+    let source = format!(
+        "(define seed 0)
+         (set! seed 1)
+         (define (probe)
+           (let* ((keep (rg/intr cons seed 2))
+                  (w (rg/intr make-weak keep))
+                  (g (rg/intr make-weak (rg/intr cons seed 4))))
              (rg/intr p41/churn 1000)
              {VERDICT}))
          (probe)"
@@ -163,6 +180,28 @@ fn values_live_across_allocating_intrinsics_survive_collections_inside_the_step(
                   (g (rg/intr make-weak (rg/intr cons seed 4)))
                   {lets})
              (if (rg/intr = (rg/intr + s0 s7) 4000000) {VERDICT} 4)))
+         (probe)"
+    );
+    assert_eq!(run(&source), 1);
+}
+
+#[test]
+fn large_vectors_made_in_one_region_are_freed_inside_the_step() {
+    // A hundred vectors of 160 KB, about 16 MB, in one region of an arena of 8 MiB: the vectors that nothing holds are
+    // freed by collections inside the step, and `keep` stays.
+    let mut lets = String::new();
+    for index in 0..100 {
+        lets.push_str(&format!("(v{index} (rg/intr vector-length (rg/intr make-vector 20000 0)))\n"));
+    }
+    let source = format!(
+        "(define seed 0)
+         (set! seed 1)
+         (define (probe)
+           (let* ((keep (rg/intr cons seed 2))
+                  (w (rg/intr make-weak keep))
+                  (g (rg/intr make-weak (rg/intr cons seed 4)))
+                  {lets})
+             (if (rg/intr = (rg/intr + v0 v99) 40000) {VERDICT} 4)))
          (probe)"
     );
     assert_eq!(run(&source), 1);

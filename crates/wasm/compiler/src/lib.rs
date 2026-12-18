@@ -376,6 +376,9 @@ impl Convention {
         if record.marked {
             code.local_get(address).global_get(self.paths.window).i64_load(self.memarg(WINDOW_MARKS, 3));
             code.i64_store(self.memarg(RECORD_MARKS, 3));
+        } else {
+            // Collections read the slot, so it gets the fixnum 0 in place of a stale value that would keep an object.
+            code.local_get(address).i64_const(0).i64_store(self.memarg(RECORD_MARKS, 3));
         }
         for (position, value) in (RECORD_HEADER_SLOTS..).zip(values) {
             code.local_get(address).local_get(*value).i64_store(self.memarg(position * SLOT, 3));

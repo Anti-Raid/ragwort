@@ -260,8 +260,8 @@ pub struct RecordHeader {
     /// `slots << RECORD_SLOTS_SHIFT | kind << RECORD_KIND_SHIFT`: the record's length in slots, header included, and its
     /// [`RecordKind`].
     pub size: u64,
-    /// The marks that a return into the record restores, when the link word has [`RECORD_MARKED`]. Otherwise a stale
-    /// value that nothing reads: a call does not write it.
+    /// The marks that a return into the record restores, when the link word has [`RECORD_MARKED`]. Otherwise the fixnum 0,
+    /// which nothing reads but collections, so it keeps no object.
     pub marks: u64,
 }
 

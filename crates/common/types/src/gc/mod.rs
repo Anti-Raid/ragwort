@@ -1625,8 +1625,13 @@ impl Flag<'_> {
 }
 
 /// Releases contiguous runs of free pages in ascending `pages` to the OS, keeping `warm` free pages committed.
-/// Only pages fully released by the OS are refunded.
+/// Only pages fully released by the OS are refunded, or every free page of a run when the backing cannot release memory.
+///
+/// A backing that cannot release (wasm, where memory never shrinks) reserves the whole region up front, so a free page costs
+/// nothing more than its reservation. Refunding it lets charges outside the pages, such as a compile's tables, use the room
+/// that a collection freed; otherwise the budget stays at its peak for good.
 fn give_back(memory: &mut Region, records: &Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
+    let releases = Region::releases();
     let mut run: Option<Range<usize>> = None;
     for index in pages.map(Some).chain([None]) {
         let handed = index.filter(|&index| index < meta.used.get() && !meta.released.contains(index));
@@ -1646,7 +1651,11 @@ fn give_back(memory: &mut Region, records: &Region, meta: &Meta, pages: impl Ite
         }
         if let Some(range) = run.take() {
             let words = memory.release(range.start * PAGE..range.end * PAGE);
-            let gone = words.start.div_ceil(PAGE).max(range.start)..(words.end / PAGE).min(range.end);
+            let gone = if releases {
+                words.start.div_ceil(PAGE).max(range.start)..(words.end / PAGE).min(range.end)
+            } else {
+                range
+            };
             for page in gone {
                 meta.released.insert(page);
                 meta.budget.refund(PAGE_COST);
@@ -2508,7 +2517,14 @@ impl Arena {
     /// Charges `bytes` kept outside the arena for as long as the arena lives, such as the cells of compiled code. Fails as an
     /// allocation does if the budget cannot cover them.
     pub fn charge_kept(&self, bytes: usize) -> Result<(), OutOfMemory> {
-        self.meta.budget.charge(bytes)
+        self.meta.budget.charge_outside(bytes)
+    }
+
+    /// Sets the most bytes that may be charged for memory outside the pages: [`Charge`]s, [`Arena::charge_kept`], and what
+    /// [`Mutation::fits`] admits. A host whose heap for that memory is smaller than the budget sets it, so a large compile or
+    /// buffer fails with [`OutOfMemory`] before the heap runs out. There is no limit until it is set.
+    pub fn set_outside_limit(&self, bytes: usize) {
+        self.meta.budget.set_outside_limit(bytes);
     }
 
     /// Bytes covered by handed-out pages (`0..used`), dropping when trailing pages are released.
@@ -2858,6 +2874,12 @@ impl<'gc> Mutation<'gc> {
         Kept::new(self, value)
     }
 
+    /// Returns the bytes of the objects made since the last collection, including those made in pages that a collection
+    /// freed, which [`Mutation::used`] does not count again. A host that paces its own collections inside a step counts by it.
+    pub fn made(&self) -> usize {
+        self.heap.m.made()
+    }
+
     /// Returns the number of collections that ran inside a step. A cache of objects that a step keeps outside the roots is
     /// stale once it changes.
     pub fn step_collections(&self) -> u64 {
@@ -3097,7 +3119,8 @@ impl<'gc> Mutation<'gc> {
     }
 
     /// Returns whether `bytes` more bytes fit in the budget. Unlike [`Mutation::ensure`], a `false` does not fail the step. It
-    /// is for memory outside the arena that is freed again within the step, such as a compiler's tables.
+    /// is for memory outside the arena that is freed again within the step, such as a compiler's tables. It also checks the
+    /// limit of [`Arena::set_outside_limit`].
     pub fn fits(&self, bytes: usize) -> bool {
         self.heap.m.budget.fits(bytes)
     }

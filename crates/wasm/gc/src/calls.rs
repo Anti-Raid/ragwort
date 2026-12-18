@@ -59,6 +59,16 @@ pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -
     host_code(LOAD, program.to_bits(), module.to_bits())
 }
 
+/// Links `program` with `module` and runs its body to completion, as [`load`] does, but from outside [`released`]. The exports
+/// that the host and the body call meanwhile run as at the top level, so they may collect inside the step: the caller keeps
+/// what it needs in a root. Returns whether the body returned, and the value that it returned or raised.
+pub(crate) fn run_load(program: u64, module: u64) -> Result<(bool, u64), i32> {
+    match host_code(LOAD, program, module)? {
+        Called::Returned(value) => Ok((true, value.to_bits())),
+        Called::Raised(raised) => Ok((false, raised.to_bits())),
+    }
+}
+
 /// Runs operation `op` of `ragwort.host_code` with `(a, b)` and reads the returned or raised value from `EXCHANGE`.
 fn host_code<'gc>(op: u32, a: u64, b: u64) -> Result<Called<'gc>, i32> {
     let exchange = EXCHANGE.with(|cell| cell.as_ptr() as usize as u32);

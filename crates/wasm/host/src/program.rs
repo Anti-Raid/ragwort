@@ -21,7 +21,7 @@ use ragwort_wasm_layout::{
 
 use crate::backend::{Wasm, WasmRuntime, WasmSession};
 use crate::cx::{Calls, ERROR_SENTINEL, WasmValue, fault_of};
-use crate::engine::{Engine, EngineError, Export, TrapKind};
+use crate::engine::{Access, Engine, EngineError, Export, TrapKind};
 use crate::state::{HostState, WasmHandle};
 
 /// The units of work that a run may do between two pauses. A run reaches a step boundary at least this often, so the
@@ -143,7 +143,7 @@ impl From<Fault> for LoadError {
 impl<E: Engine> WasmRuntime<E> {
     /// Makes a module with `slots` variables, each `UNDEFINED` until a program defines it.
     pub fn make_module(&mut self, slots: u32) -> Result<WasmModule, Fault> {
-        self.state().borrow().usable()?;
+        self.usable()?;
         let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
         let mut calls = Calls { access: instance, error_word: state.last_error_word };
@@ -157,7 +157,7 @@ impl<E: Engine> WasmRuntime<E> {
     /// Makes the module of the library in `image`, a library that ran on the VM, and registers it under the image's name, so
     /// that programs loaded later can import it. See `ABI.md`, section 4.18.
     pub fn add_library(&mut self, image: &LibraryImage) -> Result<WasmModule, Fault> {
-        self.state().borrow().usable()?;
+        self.usable()?;
         let slots = u32::try_from(image.items.len()).map_err(|_| Fault::OutOfMemory)?;
         let (instance, state, _links) = self.parts_linked();
         let mut state = state.borrow_mut();
@@ -187,7 +187,7 @@ impl<E: Engine> WasmRuntime<E> {
     ///
     /// A module with fewer variables than the program uses fails with [`Fault::OutOfRange`].
     pub fn load(&mut self, engine: &E, compiled: &Compiled, module: &WasmModule) -> Result<WasmProgram<E>, LoadError> {
-        self.state().borrow().usable()?;
+        self.usable()?;
         if compiled.slots > module.slots {
             return Err(LoadError::Fault(Fault::OutOfRange));
         }
@@ -199,7 +199,7 @@ impl<E: Engine> WasmRuntime<E> {
     /// Loads the forms of `linked`, one module for a whole file, as [`WasmRuntime::load`] loads each: the engine compiles
     /// the module once, and each form gets its program vector and its `init` call. Returns the forms' programs in order.
     pub fn load_linked(&mut self, engine: &E, linked: &LinkedModule, module: &WasmModule) -> Result<Vec<WasmProgram<E>>, LoadError> {
-        self.state().borrow().usable()?;
+        self.usable()?;
         for form in &linked.forms {
             if form.slots > module.slots {
                 return Err(LoadError::Fault(Fault::OutOfRange));
@@ -717,6 +717,13 @@ pub(crate) fn enter_run<'gc, E: Engine>(
     let ran = E::call_code(instance, support, name, args);
     state.borrow_mut().running = false;
     let mut held = state.borrow_mut();
+    // An export that the run reached through a host call may have trapped while the run went on.
+    if ran.is_ok()
+        && let Some(message) = instance.trapped()
+    {
+        held.broken = Some(message.to_string());
+        return Err(Fault::Malformed);
+    }
     let mut calls = Calls { access: &mut *instance, error_word: held.last_error_word };
     // The status is read before the next export call, which clears the last-error word.
     let status = calls.last_error()?;
