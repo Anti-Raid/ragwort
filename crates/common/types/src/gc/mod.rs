@@ -4109,7 +4109,7 @@ impl<'a> Heap<'a> {
             start.set(start.get() & mark.get());
         }
         let lines = page.lines().get();
-        page.used().set(lines);
+        self.settle_lines(index, page, lines);
         if page.counted().replace(lines != 0) != (lines != 0) {
             let occupied = self.m.occupied.get();
             let count = if lines != 0 {
@@ -4693,3 +4693,6 @@ impl<'a> Heap<'a> {
 fn shade(words: &RegionWords, records: &RecordWords, meta: &Meta, slot: usize, owner: u32, target: u32) {
     Heap { words, records, m: meta }.shade_marked(slot, owner, target);
 }
+
+// What a sweep does with the lines it frees. Declared last, so the lines above keep their numbers in panic locations.
+mod freed;

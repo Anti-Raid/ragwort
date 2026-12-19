@@ -116,6 +116,33 @@ mod hosts {
         Ok(text.len() as i64)
     }
 
+    /// Calls `procedure` twice as a callback, each call returning a new string, makes `count` more strings, and returns the
+    /// lengths of both results read after them. The second run replaces what the first left in the runtime, so only the
+    /// context holds the first result.
+    #[host_call(crate = ragwort_common_core::host, name = "p43c/strings-back")]
+    fn strings_back<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, count: i64) -> Result<i64, Fault> {
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            match cx.call(procedure, &[])? {
+                Called::Done(value) => results.push(value),
+                Called::Raised(_) => return Err(Fault::WrongType),
+            }
+        }
+        for index in 0..count {
+            cx.string(&format!("garbage number {index} made after the callbacks, long enough to live in the arena"))?;
+        }
+        let mut total = 0;
+        for result in results {
+            let result = cx.as_str(result).ok_or(Fault::WrongType)?;
+            let text = cx.str_text(result)?;
+            if !text.starts_with("made by the callback") {
+                return Err(Fault::Malformed);
+            }
+            total += text.len() as i64;
+        }
+        Ok(total)
+    }
+
     #[derive(HostLibrary)]
     #[host_library(crate = ragwort_common_core::host)]
     pub enum Lib {
@@ -131,6 +158,8 @@ mod hosts {
         HoldAcrossCall,
         #[host(StringBack)]
         StringBack,
+        #[host(StringsBack)]
+        StringsBack,
     }
 }
 
@@ -494,6 +523,13 @@ fn the_host_s_values_survive_a_callback_that_allocates() {
 fn a_callback_s_result_survives_the_host_s_later_allocations() {
     let source = r#"(rg/intr p43b/string-back (lambda () (rg/intr string-append "made by the callback, " "long enough to live in the arena")) 4000)"#;
     agrees(source, "made by the callback, long enough to live in the arena".len() as i64);
+}
+
+#[test]
+fn the_results_of_two_callbacks_survive_the_host_s_later_allocations() {
+    // The second callback's run replaces the first one's result in the runtime, so only the host's hold keeps it.
+    let source = r#"(rg/intr p43c/strings-back (lambda () (rg/intr string-append "made by the callback, " "long enough to live in the arena")) 4000)"#;
+    agrees(source, 2 * "made by the callback, long enough to live in the arena".len() as i64);
 }
 
 #[test]

@@ -16,6 +16,9 @@ mmap = ["ragwort-common-gc-region/mmap"]
 # Makes the collector's pages 16 KB instead of 4 KB. 4 KB pages keep less memory for an arena that holds little, on Linux and on macOS.
 # Larger pages suit a program with a few large arenas.
 pages-16k = []
+# For tests only: overwrites every line that a sweep frees with `POISON`, so a value read after its object died fails at once
+# instead of reading intact stale data. The stress build of ragwort-wasm-gc turns it on.
+poison = []
 
 [lints]
 workspace = true

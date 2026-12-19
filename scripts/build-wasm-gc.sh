@@ -10,7 +10,8 @@ BUILT="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.wasm"
 # `--stress` builds the test-only stress runtime (the `stress` feature of ragwort-wasm-gc) in a target directory of its own and
 # writes it to `target/wasm-stress/ragwort_wasm_gc.stress.wasm`. It never touches `assets/`. Tests run against it with
 # `RAGWORT_TEST_RUNTIME=target/wasm-stress/ragwort_wasm_gc.stress.wasm`; `RAGWORT_STRESS_EVERY=n` makes it collect at every
-# nth call that asks for room instead of every one. The usual run, about three minutes:
+# nth call that asks for room instead of every one. It also overwrites every line a sweep frees (the `poison` feature of
+# ragwort-common-types), so a value read after its object died fails at once. The usual run, about three minutes:
 #
 #     RAGWORT_STRESS_EVERY=2 scripts/build-wasm-gc.sh --stress
 #     export RAGWORT_TEST_RUNTIME=$PWD/target/wasm-stress/ragwort_wasm_gc.stress.wasm
