@@ -3,10 +3,11 @@
 //! edges into it leave, and the rest of the code nests in its dominator. An explicit stack of actions does the walk, so
 //! deep code needs no deep native stack.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use ragwort_common_compiler::l5::{Block, BlockData, Captured, End, Function, Inst, Keys, Val};
-use ragwort_common_compiler::{CompileError, Prim, SlotOp};
+use ragwort_common_compiler::{CompileError, Prim, SlotOp, ir};
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_common_core::{Fault, MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
@@ -56,7 +57,8 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     mc: &'e Mutation<'gc>,
     convention: Convention,
     plan: &'e Plan,
-    constants: &'e mut Constants<'gc>,
+    /// In a cell, as a raise makes the site entry it gives only when the emitter writes the raise.
+    constants: RefCell<&'e mut Constants<'gc>>,
     function: &'e Function<'a, 'gc>,
     flow: &'e Flow,
     /// The L5 function's index in the program.
@@ -92,6 +94,12 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     /// would not see them in Wasm locals: the values live after it, or for a stop the values that it reads as well. See
     /// [`ragwort_wasm_inline::FastPaths::keep`].
     keep: Vec<u32>,
+    /// Where the compile recorded the source positions of the program.
+    origins: &'e ir::Origins<'gc>,
+    /// The site number of the instruction being emitted. A raise that the emitter writes for it makes its site entry.
+    site: Option<u32>,
+    /// The first error of making a site entry where no `Result` can carry it out. [`Emitter::region`] returns it.
+    failed: Cell<Option<CompileError>>,
 }
 
 impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
@@ -101,6 +109,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         convention: Convention,
         plan: &'e Plan,
         constants: &'e mut Constants<'gc>,
+        origins: &'e ir::Origins<'gc>,
         function: &'e Function<'a, 'gc>,
         flow: &'e Flow,
         index: usize,
@@ -206,7 +215,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             mc,
             convention: Convention { native, ..convention.with_scratch(scratch_first) },
             plan,
-            constants,
+            constants: RefCell::new(constants),
             function,
             flow,
             index,
@@ -229,6 +238,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             cells: 0,
             current_guard: None,
             keep: Vec::new(),
+            origins,
+            site: None,
+            failed: Cell::new(None),
         })
     }
 
@@ -309,6 +321,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             self.labels.pop();
         }
         code.unreachable().end();
+        if let Some(error) = self.failed.get() {
+            return Err(error);
+        }
         Ok(wasm)
     }
 
@@ -417,20 +432,48 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Raises `fault`, pushing self-catch records first if inside a guard body.
     fn raise_fault(&self, code: &mut InstructionSink<'_>, fault: Fault) {
+        self.note_site(code);
         self.push_guard_records(code);
         self.convention.raise_fault(code, fault);
+    }
+
+    /// Makes `site`, a site number of the compile, the place that the raises of the instructions after it give the runtime.
+    fn set_site(&mut self, site: u32) {
+        self.site = Some(site);
+    }
+
+    /// Returns the position in the constants of the site entry of the instruction being emitted, making the entry the first
+    /// time a raise asks for it. An error is kept for [`Emitter::region`] to return.
+    fn site_position(&self) -> Option<u32> {
+        let site = self.site?;
+        let mut constants = self.constants.borrow_mut();
+        let made = constants.site_entry(self.mc, self.origins, self.index, self.function, site);
+        match made.and_then(|entry| constants.index(self.mc, entry)) {
+            Ok(position) => Some(position),
+            Err(error) => {
+                if self.failed.get().is_none() {
+                    self.failed.set(Some(error));
+                }
+                None
+            }
+        }
+    }
+
+    /// Gives the runtime the site entry of the instruction being emitted, for the trace of the raise that follows. The runtime
+    /// reads it from the program vector. It reads no last-error word and writes none.
+    fn note_site(&self, code: &mut InstructionSink<'_>) {
+        let Some(position) = self.site_position() else { return };
+        code.local_get(self.program).i32_const((PROGRAM_CONSTANTS + position) as i32).call(Extra::RaiseSite.index()).drop();
     }
 
     /// Raises if `local` holds `ERROR_SENTINEL`, saving `last_error` before pushing any guard records (since
     /// `gc_stack_grow` clears `last_error`).
     fn raise_on_error(&self, code: &mut InstructionSink<'_>, local: u32) {
-        if self.current_guard.is_none() {
-            self.convention.raise_on_error(code, local);
-            return;
-        }
         code.local_get(local).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        // The status is read first: every export call, `gc_raise_site` too, clears the last-error word.
         self.convention.paths.last_error(code);
         code.local_set(self.status);
+        self.note_site(code);
         self.push_guard_records(code);
         code.local_get(self.status);
         self.convention.control_call(code, Control::RaiseFault);
@@ -442,6 +485,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(status).i32_const(0).i32_lt_s().if_(BlockType::Empty);
         self.convention.paths.last_error(code);
         code.local_set(self.status);
+        self.note_site(code);
         self.push_guard_records(code);
         code.local_get(self.status);
         self.convention.control_call(code, Control::RaiseFault);
@@ -458,6 +502,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         for at in info.start..info.end {
             let inst = &data.insts[at];
             self.keep = self.kept(&after[at - info.start], inst.defs())?;
+            if !matches!(inst, Inst::Const(..) | Inst::Upvalue(..)) {
+                self.set_site(data.sites.get(at).copied().unwrap_or(0));
+            }
             match inst {
                 Inst::Call { .. } | Inst::Take { .. } => self.native_call(code, data, at)?,
                 inst => self.inst(code, inst)?,
@@ -473,6 +520,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             }
         }
         self.keep = self.kept(&stop_values, &[])?;
+        let stop_site = match info.stop {
+            Stop::Call { inst, .. } => data.sites.get(inst).copied().unwrap_or(0),
+            Stop::End => data.end_site,
+        };
+        if !matches!(data.end, End::Jump(..) | End::Branch { .. }) || matches!(info.stop, Stop::Call { .. }) {
+            self.set_site(stop_site);
+        }
         match info.stop {
             Stop::Call { inst, next } => self.call_stop(code, &data.insts[inst], next)?,
             Stop::End => match &data.end {
@@ -495,10 +549,21 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 }
                 End::Switch { index, keys, targets, default } => self.switch(code, node, *index, keys, targets, *default)?,
                 End::Return(value) | End::ReturnAll(value) => self.convention.return_value(code, self.local(*value)),
-                End::TailCall { f, args } => self.tail_call(code, *f, args),
+                End::TailCall { f, args } => {
+                    self.convention.mark_tail(code);
+                    self.tail_call(code, *f, args);
+                }
                 End::TailPrim { prim: Prim::Intrinsic(Intrinsic::Values), args, spread } => self.tail_values(code, args, *spread),
-                End::TailPrim { prim: Prim::Request(request), args, spread } => self.request_call(code, *request, args, *spread, true)?,
-                End::TailPrim { prim: Prim::Host { index, .. }, args, spread } => self.host_call(code, *index, args, *spread, true),
+                End::TailPrim { prim: Prim::Request(request), args, spread } => {
+                    if matches!(request, Request::Apply | Request::WithMark | Request::CallCc | Request::CallEc | Request::CallOneShot) {
+                        self.convention.mark_tail(code);
+                    }
+                    self.request_call(code, *request, args, *spread, true)?;
+                }
+                End::TailPrim { prim: Prim::Host { index, .. }, args, spread } => {
+                    self.convention.mark_tail(code);
+                    self.host_call(code, *index, args, *spread, true);
+                }
                 _ => return Err(CompileError::InvalidIrFound("unexpected block terminator")),
             },
         }
@@ -582,6 +647,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.paths.last_error(code);
         code.local_set(self.status);
         code.global_get(self.convention.paths.window).i64_load(self.memarg64(u64::from(WINDOW_VALUE))).local_set(result);
+        // The callee gave the place of its raise. This frame, which has no record, gives the place of the call after it.
+        self.note_site(code);
         self.push_guard_records(code);
         code.local_get(self.status).i32_const(NATIVE_RAISE).i32_eq().if_(BlockType::Empty);
         code.local_get(result);
@@ -788,6 +855,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());
                 };
+                if !tail {
+                    self.note_site(code);
+                }
                 self.push_guard_records(code);
                 code.local_get(self.local(*value));
                 self.convention.control_call(code, Control::Raise);
@@ -877,9 +947,67 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_get(self.local(*co)).local_get(self.local(*thunk));
                 self.convention.control_call(code, Control::CoroutineClose);
             }
-            _ => return Err(CompileError::NotYet("a request")),
+            Request::DebugInfo | Request::DebugTraceback => {
+                self.debug_request(code, request, args, spread, tail, self.wide);
+                if tail {
+                    self.convention.return_value(code, self.wide);
+                }
+            }
+            _ => return Err(CompileError::InvalidIrFound("a request that is not a call stop or a tail request")),
         }
         Ok(())
+    }
+
+    /// Emits `debug-info` or `debug-traceback` through `gc_debug`, with its arguments below `sp` as `gc_intrinsic` takes
+    /// them, into local `into`. A request in tail position that does not spread replaced the frame that made it, so it gives
+    /// the runtime no site.
+    fn debug_request(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], spread: bool, tail: bool, into: u32) {
+        let mut kind = 0;
+        if request == Request::DebugTraceback {
+            kind |= 1;
+        }
+        if tail {
+            kind |= 2;
+        }
+        if spread {
+            kind |= 4;
+        }
+        let bytes = (args.len() * 8) as i32;
+        let scratch = self.convention.paths.scratch;
+        let window = self.convention.paths.window;
+        self.convention.paths.keep(code, &self.keep);
+        code.block(BlockType::Result(ValType::I64));
+        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
+        code.local_get(scratch).i32_const(bytes).i32_add().global_get(window).i32_load(self.memarg32(u64::from(WINDOW_END))).i32_gt_u();
+        code.if_(BlockType::Empty);
+        code.i32_const(args.len() as i32).call(self.convention.paths.imports[Import::StackGrow as usize]).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.i64_const(ERROR_SENTINEL as i64).br(2).end();
+        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
+        code.end();
+        for (position, arg) in (0..).zip(args) {
+            code.local_get(scratch).local_get(self.local(*arg)).i64_store(self.memarg64(position * 8));
+        }
+        code.global_get(window).local_get(scratch).i32_const(bytes).i32_add().i32_store(self.memarg32(u64::from(WINDOW_SP)));
+        code.i32_const(kind).i32_const(args.len() as i32);
+        // A spread request in tail position keeps the frame that made it, as the bytecode back end does; another replaces it.
+        let position = if !tail || spread {
+            self.site_position()
+        } else {
+            None
+        };
+        match position {
+            Some(position) => {
+                code.i32_const((PROGRAM_CONSTANTS + position) as i32).local_set(self.index_local);
+                self.convention.paths.vector_ref(code, self.program, self.index_local);
+            }
+            None => {
+                code.i64_const(Value::FALSE.to_bits() as i64);
+            }
+        }
+        code.call(Extra::Debug.index()).end();
+        self.convention.paths.release(code, &self.keep);
+        code.local_set(into);
+        self.raise_on_error(code, into);
     }
 
     /// Emits `(apply f a0 .. ak rest)` (or spread `(rg/req/apply apply f a0 .. args_list)`) as a tail call.
@@ -1047,7 +1175,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             code.i64_const(bits as i64).local_set(into);
             return Ok(());
         }
-        let position = self.constants.index(self.mc, value)?;
+        let position = self.constants.borrow_mut().index(self.mc, value)?;
         code.i32_const((PROGRAM_CONSTANTS + position) as i32).local_set(self.index_local);
         self.convention.paths.vector_ref(code, self.program, self.index_local);
         code.local_set(into);
@@ -1128,6 +1256,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Prim { dst, prim: Prim::Machine(op), args, .. } => self.machine_op(code, *op, self.local(*dst), args),
             Inst::Prim { prim: Prim::Request(Request::Raise), args, spread: false, .. } => {
                 self.request_call(code, Request::Raise, args, false, false)?;
+            }
+            Inst::Prim { dst, prim: Prim::Request(request @ (Request::DebugInfo | Request::DebugTraceback)), args, spread } => {
+                let into = self.local(*dst);
+                self.debug_request(code, *request, args, *spread, false, into);
+                if self.used[dst.0 as usize] {
+                    code.local_get(into).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                    self.raise_fault(code, Fault::ValueCount);
+                    code.end();
+                }
             }
             Inst::Closures { dsts, codes } => {
                 // Each closure is made before any is filled, so while one is made the ones before it and every captured
@@ -1281,19 +1418,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_set(into);
                 self.raise_on_error(code, into);
             }
-            MachineOp::ErrorObjectWho => {
-                self.convention.paths.is_kind(code, self.local(args[0]), Kinds::of(Kind::Error));
-                code.i32_eqz().if_(BlockType::Empty);
-                self.raise_fault(code, Fault::WrongType);
-                code.end();
-                code.i64_const(Value::FALSE.to_bits() as i64).local_set(into);
-            }
-            MachineOp::ErrorObjectTraceback => {
-                self.convention.paths.is_kind(code, self.local(args[0]), Kinds::of(Kind::Error));
-                code.i32_eqz().if_(BlockType::Empty);
-                self.raise_fault(code, Fault::WrongType);
-                code.end();
-                code.i64_const(Value::NULL.to_bits() as i64).local_set(into);
+            MachineOp::ErrorObjectWho | MachineOp::ErrorObjectTraceback => {
+                let extra = if op == MachineOp::ErrorObjectWho {
+                    Extra::ErrorWho
+                } else {
+                    Extra::ErrorTraceback
+                };
+                self.convention.paths.keep(code, &self.keep);
+                code.local_get(self.local(args[0])).call(extra.index());
+                self.convention.paths.release(code, &self.keep);
+                code.local_set(into);
+                self.raise_on_error(code, into);
             }
         }
     }
@@ -1621,7 +1756,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Reads the value of the constant key in `key` from `table` through an inline cache cell of this site, or `default` if
-    /// the table has no such key. See `ABI.md`, section 4.12.
+    /// the table has no such key. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: u32, into: u32) {
         let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
         self.cells += 1;

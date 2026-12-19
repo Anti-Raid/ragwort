@@ -17,6 +17,8 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use ragwort_wasm_host::{Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Links, Trap, Ty};
+use ragwort_common_core::Fault;
+use ragwort_common_core::host::Called;
 use ragwort_wasm_compiler::TABLE_MODULE;
 use wasmtime::{
     AsContext, AsContextMut, Caller, Config, ExternType, Func, Global, GlobalType, Inlining, Instance, Linker, Memory, Module, Mutability, Ref,
@@ -56,11 +58,27 @@ mod traps;
 mod loading;
 
 #[cfg(test)]
+#[path = "tests/held.rs"]
+mod held;
+
+/// Reads the runtime that the tests run: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names, such as the stress
+/// build that `scripts/build-wasm-gc.sh --stress` writes.
+#[cfg(test)]
+pub(crate) fn runtime_asset() -> Vec<u8> {
+    let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
+    let path = match std::env::var_os("RAGWORT_TEST_RUNTIME") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => std::path::PathBuf::from(shipped),
+    };
+    std::fs::read(&path).unwrap_or_else(|error| panic!("the runtime asset {}: {error}", path.display()))
+}
+
+#[cfg(test)]
 fn test_engine() -> &'static (Wasmtime, Module) {
     static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
     SHARED.get_or_init(|| {
         let engine = Wasmtime::new().expect("the engine starts");
-        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm")).expect("the runtime asset");
+        let bytes = runtime_asset();
         let module = engine.load(&bytes).expect("the runtime compiles");
         (engine, module)
     })
@@ -107,7 +125,7 @@ impl Wasmtime {
     /// Makes the engine from `config`, such as one with another compiler strategy for a measurement. [`Wasmtime::new`]
     /// gives the default.
     pub fn with_config(mut config: Config) -> Result<Self, EngineError> {
-        // Compiled code needs tail calls (`ABI.md`, section 1).
+        // Compiled code needs tail calls (`docs/wasm-abi/module-and-memory.md`, section 1).
         config.wasm_tail_call(true);
         let engine = wasmtime::Engine::new(&config).map_err(|error| EngineError::Module(error.to_string()))?;
         Ok(Self { engine, support: OnceLock::new() })
@@ -386,7 +404,7 @@ fn module_refused(error: wasmtime::Error) -> EngineError {
     EngineError::Module(error.to_string())
 }
 
-/// The import `ragwort.host_call(index, base, count) -> status`. See `ABI.md`, section 4.9.
+/// The import `ragwort.host_call(index, base, count) -> status`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) -> i32 {
     let state = Rc::clone(&caller.data().state);
     let hosts = caller.data().hosts;
@@ -396,7 +414,7 @@ fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) ->
 }
 
 /// Defines `ragwort.host` / `name`, the typed import of entry `entry` of library `library`, which takes `arity` `i64`s. See
-/// `ABI.md`, section 4.9.
+/// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 ///
 /// Each import is a closure that holds where its host call is, since wasmtime's [`Linker::func_wrap`] takes the import as
 /// a closure, one per number of parameters.
@@ -423,7 +441,7 @@ fn define_typed(linker: &mut Linker<Data>, name: &str, arity: u32, library: usiz
     Ok(())
 }
 
-/// Runs a typed host-call import: entry `entry` of library `library` on `args`. See `ABI.md`, section 4.9.
+/// Runs a typed host-call import: entry `entry` of library `library` on `args`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 fn typed_call(caller: &mut Caller<'_, Data>, library: usize, entry: u16, args: &[u64]) -> (i32, i64, i64) {
     let state = Rc::clone(&caller.data().state);
     let hosts = caller.data().hosts;
@@ -432,7 +450,7 @@ fn typed_call(caller: &mut Caller<'_, Data>, library: usize, entry: u16, args: &
     hosts.run_typed(&mut Context(caller), &mut held, library, entry, args)
 }
 
-/// The import `ragwort.host_object(op, handle, exchange) -> answer`. See `ABI.md`, section 4.10.
+/// The import `ragwort.host_object(op, handle, exchange) -> answer`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 fn host_object(mut caller: Caller<'_, Data>, op: i32, handle: i64, exchange: i32) -> i64 {
     let Some(memory) = caller.data().runtime.as_ref().map(|runtime| runtime.memory) else { return -3 };
     let (memory, data) = memory.data_and_store_mut(&mut caller);
@@ -442,7 +460,7 @@ fn host_object(mut caller: Caller<'_, Data>, op: i32, handle: i64, exchange: i32
     ragwort_wasm_host::host_object(memory, &mut objects, op, handle, exchange)
 }
 
-/// The import `ragwort.host_code(op, a, b, exchange) -> status`. See `ABI.md`, section 4.19.
+/// The import `ragwort.host_code(op, a, b, exchange) -> status`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
 fn host_code(mut caller: Caller<'_, Data>, op: i32, a: i64, b: i64, exchange: i32) -> i32 {
     let state = Rc::clone(&caller.data().state);
     let links = caller.data().links.clone();
@@ -497,6 +515,22 @@ impl<C: AsContextMut<Data = Data>> Access for Context<C> {
 
     fn trapped(&self) -> Option<&str> {
         self.0.as_context().data().trapped.as_deref()
+    }
+
+    /// Runs the callback on a state of its own. The host call that asks holds the store's state, so the callback's host calls
+    /// could not borrow it: the state moves into a new cell that the store names until the callback ends, and back.
+    fn call_procedure(&mut self, state: &mut HostState, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
+        let (lent, running) = state.lend()?;
+        let lent = Rc::new(RefCell::new(lent));
+        let links = self.0.as_context().data().links.clone();
+        let outer = std::mem::replace(&mut self.0.as_context_mut().data_mut().state, Rc::clone(&lent));
+        let called = ragwort_wasm_host::call_procedure::<Wasmtime>(&mut Context(self.0.as_context_mut()), &lent, &links, procedure, args);
+        self.0.as_context_mut().data_mut().state = outer;
+        // Nothing holds the cell once the callback has ended; a cell still held leaves the stand-in, which refuses every use.
+        let Ok(mut back) = lent.try_borrow_mut() else { return Err(Fault::Malformed) };
+        let back = std::mem::replace(&mut *back, HostState::new());
+        state.take_back(back, running);
+        called
     }
 }
 

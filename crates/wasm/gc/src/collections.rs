@@ -1,15 +1,11 @@
 //! Pairs, vectors, bytevectors, tables, strings, symbols, and equality (`eqv?` / `equal?`).
 
-use std::cmp::Ordering;
-
-use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_common_types::Error;
 use ragwort_common_types::equal::Equality;
 use ragwort_common_types::gc::Value;
 use ragwort_common_core::equal::VmContent;
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
-use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::table::{Shape, ShapeError, Table, Tables};
 use ragwort_common_types::vector::{AnyVector, EveryVector, VectorError, Vectors};
 
@@ -81,6 +77,35 @@ pub fn vector_ref(vec: u64, index: u32) -> u64 {
     })
 }
 
+/// Writes item `item` of `object`, a vector (immutable too), a box or a struct (field `item`, immutable too), while the loader
+/// builds a cyclic constant: one whose parts refer back to it. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
+pub fn fill_constant(object: u64, item: u32, val: u64) -> i32 {
+    with_mutation_i32(|mc| {
+        let object = Value::from_bits(object);
+        let val = Value::from_bits(val);
+        if let Some(vector) = ragwort_common_types::vector::AnyVector::of(object) {
+            if vector.fill(mc, item as usize, val) {
+                return Ok(OK);
+            }
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        if let Some(inst) = object.downcast::<ragwort_common_core::objects::Struct>(mc) {
+            let fields = ragwort_common_core::objects::StructFields::items(inst, mc);
+            if item as usize >= fields.len() {
+                return Err(ERR_OUT_OF_BOUNDS);
+            }
+            fields.set(mc, item as usize, val);
+            return Ok(OK);
+        }
+        let made = object.downcast::<ragwort_common_core::objects::Box>(mc).ok_or(ERR_TYPE)?;
+        if item != 0 {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        ragwort_common_core::objects::BoxFields::set_value(made, mc, val);
+        Ok(OK)
+    })
+}
+
 pub fn vector_set(vec: u64, index: u32, val: u64) -> i32 {
     with_mutation_i32(|mc| {
         let vec = EveryVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
@@ -112,44 +137,6 @@ pub fn vector_freeze(vec: u64) -> u64 {
 // ---------------------------------------------------------------------------
 // Bytevectors
 // ---------------------------------------------------------------------------
-
-pub fn make_bytevector(len: u32, fill: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        let byte = u8::try_from(fill).map_err(|_| ERR_INVALID_ARG)?;
-        room(mc, len as usize + SMALL)?;
-        mc.spend_work(u64::from(len.div_ceil(8))).map_err(code)?;
-        let bv = Bytevectors::new(mc).make(len as usize, byte).map_err(code)?;
-        Ok(bv.value(mc))
-    })
-}
-
-pub fn bytevector_len(bv: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let bv = AnyBytevector::of(Value::from_bits(bv)).ok_or(ERR_TYPE)?;
-        i32::try_from(bv.len(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
-    })
-}
-
-pub fn bytevector_ref(bv: u64, index: u32) -> i32 {
-    with_mutation_i32(|mc| {
-        let bv = AnyBytevector::of(Value::from_bits(bv)).ok_or(ERR_TYPE)?;
-        let byte = bv.get(mc, index as usize).ok_or(ERR_OUT_OF_BOUNDS)?;
-        Ok(i32::from(byte))
-    })
-}
-
-pub fn bytevector_set(bv: u64, index: u32, byte: u32) -> i32 {
-    with_mutation_i32(|mc| {
-        let byte = u8::try_from(byte).map_err(|_| ERR_INVALID_ARG)?;
-        let val = Value::from_bits(bv);
-        let _any = AnyBytevector::of(val).ok_or(ERR_TYPE)?;
-        let mutable = Bytevectors::new(mc).mutable(val).ok_or(ERR_IMMUTABLE)?;
-        if !mutable.set(mc, index as usize, byte) {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        Ok(OK)
-    })
-}
 
 // ---------------------------------------------------------------------------
 // Tables
@@ -294,21 +281,6 @@ pub fn make_shaped_table(shape: u64, values: u64) -> u64 {
 // Strings & Symbols
 // ---------------------------------------------------------------------------
 
-pub fn string_from_bv(bv: u64, start: u32, end: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        let bv = AnyBytevector::of(Value::from_bits(bv)).ok_or(ERR_TYPE)?;
-        let (start, end) = (start as usize, end as usize);
-        if start > end || end > bv.len(mc) {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        room(mc, end - start + SMALL)?;
-        let s = Strings::new(mc)
-            .from_utf8_of(bv, start, end)
-            .map_err(code)?;
-        Ok(s.value())
-    })
-}
-
 pub fn string_len(s: u64) -> i32 {
     with_mutation_i32(|mc| {
         let strings = Strings::new(mc);
@@ -322,81 +294,6 @@ pub fn string_byte_len(s: u64) -> i32 {
         let strings = Strings::new(mc);
         let s = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
         i32::try_from(string::byte_len(&strings, s)).map_err(|_| ERR_OUT_OF_BOUNDS)
-    })
-}
-
-pub fn string_equal(a: u64, b: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let strings = Strings::new(mc);
-        let a = strings.string(Value::from_bits(a)).ok_or(ERR_TYPE)?;
-        let b = strings.string(Value::from_bits(b)).ok_or(ERR_TYPE)?;
-        let eq = string::equal(&strings, a, b).map_err(code)?;
-        Ok(i32::from(eq))
-    })
-}
-
-/// Compares two strings lexicographically: `0` = less, `1` = equal, `2` = greater, or negative error.
-pub fn string_compare(a: u64, b: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let strings = Strings::new(mc);
-        let a = strings.string(Value::from_bits(a)).ok_or(ERR_TYPE)?;
-        let b = strings.string(Value::from_bits(b)).ok_or(ERR_TYPE)?;
-        match string::compare(&strings, a, b).map_err(code)? {
-            Ordering::Less => Ok(0),
-            Ordering::Equal => Ok(1),
-            Ordering::Greater => Ok(2),
-        }
-    })
-}
-
-pub fn string_concat(a: u64, b: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        let strings = Strings::new(mc);
-        let a = strings.string(Value::from_bits(a)).ok_or(ERR_TYPE)?;
-        let b = strings.string(Value::from_bits(b)).ok_or(ERR_TYPE)?;
-        room(mc, string::byte_len(&strings, a) + string::byte_len(&strings, b) + SMALL)?;
-        let out = string::concat(&strings, a, b).map_err(code)?;
-        Ok(out.value())
-    })
-}
-
-/// Returns the Unicode scalar value (`u32` as `i32`) at character index `index`, or negative error.
-pub fn string_char_at(s: u64, index: u32) -> i32 {
-    with_mutation_i32(|mc| {
-        let strings = Strings::new(mc);
-        let s = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
-        let idx = index as usize;
-        if idx >= string::len(&strings, s) {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        let ch = string::char_at(&strings, s, idx).map_err(code)?;
-        Ok(ch as i32)
-    })
-}
-
-/// Returns the substring `[start..end)` by character index.
-pub fn string_slice(s: u64, start: u32, end: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        let strings = Strings::new(mc);
-        let s = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
-        let (start, end) = (start as usize, end as usize);
-        if start > end || end > string::len(&strings, s) {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        room(mc, string::byte_len(&strings, s) + SMALL)?;
-        let out = string::substring(&strings, s, start, end).map_err(code)?;
-        Ok(out.value())
-    })
-}
-
-pub fn intern_symbol(s: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        let strings = Strings::new(mc);
-        let s = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
-        room(mc, string::byte_len(&strings, s) + SMALL)?;
-        let symbols = Symbols::of_arena(mc).map_err(code)?;
-        let sym = symbols.intern(&strings, s).map_err(code)?;
-        Ok(sym.value(mc))
     })
 }
 

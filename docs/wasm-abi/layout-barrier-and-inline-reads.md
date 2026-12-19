@@ -1,0 +1,61 @@
+# Layout facts, the write barrier and inline reads
+
+Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those of the index.
+
+### 4.6 Layout constants and stamp
+
+Compiled code and the host read objects without calling the runtime by constants that all three share: the module `ragwort_wasm_layout`, which the runtime, `ragwort-wasm-inline` and `ragwort-wasm-host` are built with. The constants come from the declarations they describe (`objects!` layouts, the value encoding, the page records, the windows), and the runtime asserts the window offsets against its own structs when it is built for wasm32. Nothing reads a layout fact at run time and no fact is optional, so a fast path always reads memory.
+
+**Stamp.** `ragwort_wasm_layout::stamp()` is the FNV-1a hash of every fact in `ragwort_wasm_layout::facts()`: each fact's name, a zero byte, and its value as a little-endian `i128`. The facts are the value encoding and the constant values, the kind numbers and the kind of every immediate class, type number and constant id, the header layout, the object layouts and the field numbers that code reads, the flat string counts, the page-record facts of the barrier (4.7), the window offsets (4.4, 4.11), the objects that a host reads in place (4.14), the statuses and the last-error word (section 2), the host-call statuses (4.9), the cells of the inline table reads (4.12), and the hash of the index of intrinsics (4.8). `gc_layout_stamp()` returns the runtime's. There is one stamp and no versioning: any changed fact changes it, and the ABI is not stable across builds.
+
+- The host compares `gc_layout_stamp()` with its own when it loads the runtime and refuses another with `EngineError::Stamp`.
+- A compiled module embeds the stamp it was built with and compares it with `gc_layout_stamp()` before its first direct read (`FastPaths::stamp_matches`). On a mismatch the module must be rebuilt.
+
+**JSON.** `scripts/build-wasm-gc.sh` also writes every fact to `assets/ragwort_wasm_gc.layout.json`, for a host or compiler that cannot use the Rust crates, such as one in JavaScript. It is one flat object: `format` (`1`, the shape of the file), `stamp`, and one key per fact, named as in `facts()` (such as `tag_mask`, `pair.head`, `status.type`, `kind_of_type.17`), in that order. A value that JavaScript's numbers hold exactly is a number; a larger one, and the stamp, are strings of their 64 bits in hex (`"0x8000000000000000"`), for `BigInt`. `scripts/build-wasm-gc.sh --check` checks that it is up to date, and the tests of `ragwort-wasm-inline` that its values are the constants and its stamp the asset's.
+
+### 4.7 Inline write barrier
+
+After compiled code writes a value into a slot of an object, it either calls `gc_write_barrier(owner, slot_offset, value)` or skips the call by the rules below. Skipping gives the same result as the call. The names are constants of `ragwort_wasm_layout` (4.6): `PAGE`, `RECORD_WORDS`, `MARKS_OFFSET`, `CARDS_OFFSET`, `CARD` and `INDEX_MASK`. All words are little-endian `u64`, and `CARD_SHIFT = log2(CARD)`.
+
+- `index = (owner >> 32) & INDEX_MASK` is the owner's header word. The slot is word `index + slot_offset`: a field `f` is at `1 + f`, and item `i` of an object with `n` fields is at `1 + n + i`.
+- Each page of `PAGE` words has a record of `RECORD_WORDS` words at `gc_records_base()`. The record of page `p` starts at byte `records_base + p * RECORD_WORDS * 8`.
+- **Mark bit** of the owner: bit `index % 64` of record word `MARKS_OFFSET + (index % PAGE) / 64`, on page `index / PAGE`.
+- **Card bit** of the slot: bit `(slot % PAGE) >> CARD_SHIFT` of record word `CARDS_OFFSET`, on page `slot / PAGE`.
+- **Marking flag:** the `u64` at `gc_marking_addr()` is 1 while a major collection marks and 0 otherwise.
+
+The call may be skipped when:
+
+1. the value is not an object (`value & TAG_MASK != OBJECT_TAG`);
+2. the owner's mark bit is 0, because an unmarked owner is young and a collection traces it anyway; or
+3. the marking flag is 0 and the slot's card bit is already 1.
+
+Otherwise the call is needed: it sets the card bit and, while a major collection marks, marks the value. Their addresses stay the same until `gc_init` or `gc_reset`, so code loads them once after either. `ragwort-wasm-inline` emits this sequence (`FastPaths::write_barrier`).
+
+**Inline bump-pointer allocation.** Compiled code may allocate fixed-size pre-registered objects (`Pair`, `Box`, `WasmWinder`, and `WasmClosure` with up to `MAX_INLINE_UPVALUES` slots) without calling the runtime when:
+
+1. the marking flag at `gc_marking_addr()` is 0 (during `Phase::Marking`, new objects must be colored marked by the runtime); and
+2. `cursor + size <= end` in the 12-byte bump window at `gc_alloc_window()` (`ALLOC_CURSOR`, `ALLOC_END`, `ALLOC_YOUNG`, all little-endian `u32`s), where `size = 1 + fields + items` words.
+
+The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`). `gc_init` pre-registers those four descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`).
+
+### 4.12 Inline table reads
+
+Compiled code reads a table's value with no call when a cell of its read site remembers where the value was last time (`FastPaths::table_ref_hinted`), or that the key was absent. The cells live outside the arena, so the collector does not see them; instead, an epoch makes every cell stale when a collection could have freed or moved what a cell names.
+
+- `gc_hint_cells(count) -> u32` returns the address of `count` zeroed cells of `HINT_CELL_BYTES` (24) bytes each, or `0` with `ERR_INVALID_ARG` for `0` or more than `HINT_CELLS_MAX` (`1 << 20`) cells, or `ERR_OUT_OF_MEMORY`. They stay for the life of the module, through `gc_init` and `gc_reset`, so a module asks once. The arena's budget counts them: a call whose cells do not fit fails with `ERR_OUT_OF_MEMORY`, and `gc_init` counts the cells already given against the new arena's budget and fails with `ERR_OUT_OF_MEMORY` if they do not fit. A call before `gc_init` has no budget to count against. All calls together give at most `HINT_CELLS_MAX` cells, and a call past that fails with `ERR_OUT_OF_MEMORY`.
+- A cell holds the key's bits at `HINT_CELL_KEY` (`+0`), the shape word at `HINT_CELL_SHAPE` (`+8`) and the position, a `u32`, at `HINT_CELL_POSITION` (`+16`). The shape word is `epoch << HINT_EPOCH_SHIFT | shape`: `shape` is the word index of the shape of the object that holds the values, or `0` if that object has none. A position of `HINT_ABSENT` (`u32::MAX`) means the shape lacks the key.
+- `gc_hint_epoch_addr() -> u32` is the fixed address of a `u64` that holds `epoch << HINT_EPOCH_SHIFT`. The epoch starts at `1`, so a zeroed cell matches nothing. It changes after a collection, minor or major, that moves objects or frees a table shape or a symbol, including one inside a step (4.2) and the one of `gc_trim`, and at `gc_init` and `gc_reset`. A collection that frees only other objects keeps it. The runtime fills a cell only with a shape that the shape tree holds weakly, with its keys or an absent key that is not an object or is an interned symbol, so a cell filled in the current epoch names a live shape and a live key. When the epoch would pass `u32::MAX`, every cell is zeroed and it starts again at `1`.
+- `gc_table_get_hinted(table, key, cell) -> u64` answers as `gc_table_get`, and fills the cell at address `cell` when the read below would find the value, or with `HINT_ABSENT` when the key is absent from a table or record that is no host table and has a shape. A `cell` that is not the start of a cell from `gc_hint_cells` fails with `ERR_INVALID_ARG`.
+
+The read, with names from `ragwort_wasm_layout` (4.6):
+
+1. The cell's key must be `key`.
+2. The object that holds the values is the table itself for a `TABLE` or a `TABLE_RECORD`. For an `EXTERN_TABLE`, it is the record in field `EXTERN_TABLE_FIELDS` if that is not `0`, else the table in field `EXTERN_TABLE_MEMO`. The field holds the object's word index.
+3. That object's shape field (`TABLE_RECORD_SHAPE` or `TABLE_SHAPE`), joined with the epoch word, must be the cell's shape word. A record whose shape field is `0` grew past its shape, and its values are elsewhere.
+4. A record holds the value at item `position`. A table with a shape holds it at item `position` of its entries array, a `TABLE_ENTRIES` in field `TABLE_PAIRS`. A table without a shape holds `(key, value)` pairs there: item `2 * position` must be `key`, and item `2 * position + 1` is the value. The position must be below the item count.
+5. A value of `BROKEN` is absent.
+6. With a shape, a position of `HINT_ABSENT`, which is past every item count, means the key is absent if `table` is no `EXTERN_TABLE`. The read then stores `ERR_NOT_FOUND` in the last-error word and answers `ERROR_SENTINEL`, as `gc_table_get` does. A host table never takes this answer, though its cache can share a shape with a record, because its host may answer for any key.
+
+Any other failed check calls `gc_table_get_hinted`. Table reads have no meta-table fallback, so a shape that lacks a key answers absent.
+
+A host may read tables the same way, with cells of its own (4.14).

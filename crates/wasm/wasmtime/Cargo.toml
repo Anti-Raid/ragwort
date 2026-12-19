@@ -9,10 +9,11 @@ ragwort-wasm-host = { path = "../host" }
 # The support module, and the name of the module that compiled code imports the shared table from.
 ragwort-wasm-compiler = { path = "../compiler" }
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
+# The fault and the outcome of a callback of a host call (`Access::call_back`).
+ragwort-common-core = { path = "../../common/core" }
 
 [dev-dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
-ragwort-common-core = { path = "../../common/core" }
 ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-modules-core = { path = "../../modules-core", default-features = false, features = ["bytecode"] }
 # The program tests run each source on the VM too, and compare.

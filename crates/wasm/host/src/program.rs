@@ -1,4 +1,4 @@
-//! Compiled programs in a [`WasmRuntime`]: loading one, and starting and going on with its runs. See `ABI.md`, section
+//! Compiled programs in a [`WasmRuntime`]: loading one, and starting and going on with its runs. See `docs/wasm-abi/compiled-programs-and-loading.md`, section
 //! 4.18.
 //!
 //! A compile of [`Wasm`](crate::Wasm) returns a program value ([`Compiled::to_value`]) in the compiler's arena. The host
@@ -15,8 +15,9 @@ use ragwort_common_types::gc::Value;
 use ragwort_wasm_compiler::codegen::{Compiled, Constant, LibraryImage, Linked as LinkedModule, Part};
 use ragwort_wasm_compiler::support::{SUPPORT_FUNCTIONS, enter_name};
 use ragwort_wasm_layout::{
-    PAUSE_NOW, PROGRAM_CONSTANTS, PROGRAM_MODULE, STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, WINDOW_PAUSE_AT,
-    WINDOW_VALUE, WINDOW_VALUES,
+    PAUSE_NOW, PROGRAM_CODE_HEADER, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE,
+    PROGRAM_CONSTANTS, PROGRAM_MODULE, STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, WINDOW_PAUSE_AT, WINDOW_VALUE,
+    WINDOW_VALUES,
 };
 
 use crate::backend::{Wasm, WasmRuntime, WasmSession};
@@ -61,10 +62,12 @@ impl<E: Engine> WasmProgram<E> {
     }
 }
 
-/// What the runtime keeps of the compiled code that it runs: the support module, and the next free slot of the shared table.
+/// What the runtime keeps of the compiled code that it runs: the support module, the next free slot of the shared table, and
+/// the modules that compiles inside the runtime made, each with its table base, by the link number that its code cell holds.
 struct Linked<E: Engine> {
     support: Rc<E::Code>,
     next_base: u32,
+    live: Vec<(Rc<E::Code>, u32)>,
 }
 
 /// What a [`WasmRuntime`] has linked of compiled code, shared with its engine's import `ragwort.host_code`, which runs
@@ -91,7 +94,7 @@ impl<E: Engine> Links<E> {
         if ready as i64 != 1 {
             return Err(LoadError::Engine(EngineError::CodeStamp));
         }
-        *self.0.borrow_mut() = Some(Linked { support: Rc::new(code), next_base: SUPPORT_FUNCTIONS });
+        *self.0.borrow_mut() = Some(Linked { support: Rc::new(code), next_base: SUPPORT_FUNCTIONS, live: Vec::new() });
         Ok(())
     }
 
@@ -107,6 +110,29 @@ impl<E: Engine> Links<E> {
             linked.next_base = next_base;
         }
         Ok((code, table_base))
+    }
+}
+
+impl<E: Engine> Links<E> {
+    /// Returns the code and table base of the module that [`Links::add_live`] numbered `link`.
+    fn live(&self, link: u32) -> Option<(Rc<E::Code>, u32)> {
+        let linked = self.0.borrow();
+        let (code, table_base) = linked.as_ref()?.live.get(link as usize)?;
+        Some((Rc::clone(code), *table_base))
+    }
+
+    /// Returns how many modules that compiles inside the runtime made are linked.
+    pub(crate) fn live_count(&self) -> usize {
+        self.0.borrow().as_ref().map_or(0, |linked| linked.live.len())
+    }
+
+    /// Keeps `code`, linked at `table_base`, for the other forms of its module, and returns its link number.
+    fn add_live(&self, code: Rc<E::Code>, table_base: u32) -> Result<u32, LoadError> {
+        let mut linked = self.0.borrow_mut();
+        let Some(linked) = linked.as_mut() else { return Err(LoadError::Fault(Fault::NotPending)) };
+        let link = u32::try_from(linked.live.len()).ok().filter(|link| *link != PROGRAM_CODE_NONE).ok_or(LoadError::Fault(Fault::OutOfMemory))?;
+        linked.live.push((code, table_base));
+        Ok(link)
     }
 }
 
@@ -148,14 +174,16 @@ impl<E: Engine> WasmRuntime<E> {
         let mut state = state.borrow_mut();
         let mut calls = Calls { access: instance, error_word: state.last_error_word };
         calls.status(Export::BeginStep, &[])?;
-        state.scope.clear();
+        calls.clear_held(&mut state)?;
         let made = module_vector(&mut calls, &mut state, slots);
+        let cleared = calls.clear_held(&mut state);
         calls.status(Export::EndStep, &[])?;
+        cleared?;
         Ok(WasmModule { module: made?, slots, shared: RefCell::new(HashMap::new()) })
     }
 
     /// Makes the module of the library in `image`, a library that ran on the VM, and registers it under the image's name, so
-    /// that programs loaded later can import it. See `ABI.md`, section 4.18.
+    /// that programs loaded later can import it. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     pub fn add_library(&mut self, image: &LibraryImage) -> Result<WasmModule, Fault> {
         self.usable()?;
         let slots = u32::try_from(image.items.len()).map_err(|_| Fault::OutOfMemory)?;
@@ -163,12 +191,11 @@ impl<E: Engine> WasmRuntime<E> {
         let mut state = state.borrow_mut();
         let mut calls = Calls { access: instance, error_word: state.last_error_word };
         calls.status(Export::BeginStep, &[])?;
-        state.scope.clear();
-        // The image's values are held in Rust locals between export calls, so no collection may run inside this step.
-        calls.status(Export::CollectInsideSteps, &[0])?;
+        calls.clear_held(&mut state)?;
         let made = library_vector(&mut calls, &mut state, image, slots);
-        calls.status(Export::CollectInsideSteps, &[1])?;
+        let cleared = calls.clear_held(&mut state);
         calls.status(Export::EndStep, &[])?;
+        cleared?;
         drop(state);
         let module = WasmModule { module: made?, slots, shared: RefCell::new(HashMap::new()) };
         self.register_library(&image.name, &module);
@@ -183,7 +210,7 @@ impl<E: Engine> WasmRuntime<E> {
 
     /// Loads `compiled` into the runtime, for the module `module`: links its module at a free range of the shared table,
     /// makes its program vector and constants, and calls its `init`. The first load also links the support module. See
-    /// `ABI.md`, section 4.18.
+    /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     ///
     /// A module with fewer variables than the program uses fails with [`Fault::OutOfRange`].
     pub fn load(&mut self, engine: &E, compiled: &Compiled, module: &WasmModule) -> Result<WasmProgram<E>, LoadError> {
@@ -245,12 +272,11 @@ impl<E: Engine> WasmRuntime<E> {
         let mut state = shared.borrow_mut();
         let mut calls = Calls { access: &mut *instance, error_word: state.last_error_word };
         calls.status(Export::BeginStep, &[])?;
-        state.scope.clear();
-        // The loader holds values in Rust locals between export calls, so no collection may run inside this step.
-        calls.status(Export::CollectInsideSteps, &[0])?;
+        calls.clear_held(&mut state)?;
         let made = make_program(&mut calls, &mut state, constants, module, &imports);
-        calls.status(Export::CollectInsideSteps, &[1])?;
+        let cleared = calls.clear_held(&mut state);
         calls.status(Export::EndStep, &[])?;
+        cleared?;
         let program = made?;
         let slot = state.roots.slot(&program)?;
         state.programs.push(program.clone());
@@ -281,33 +307,78 @@ fn call_init<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, code
 
 /// Links `program`, a program value that a compile in this runtime made, with the module `module`: makes its program vector
 /// in a root slot from the values of its constants as they are (`gc_program`), compiles and links its code (`gc_program_code`),
-/// and calls its `init`. The support module must be linked. See `ABI.md`, section 4.19.
+/// and calls its `init`. A module that several forms share is compiled and linked by its first form only: the host records
+/// its link number in the module's code cell (`gc_program_linked`), and the later forms reuse it. The support module must be
+/// linked. See `docs/wasm-abi/compiled-programs-and-loading.md`, sections 4.19 and 4.20.
 pub(crate) fn link_live<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, program: u64, module: u64) -> Result<WasmProgram<E>, LoadError> {
-    let (handle, code, table_size, root) = {
+    let (handle, header, bytes) = {
         let mut held = state.borrow_mut();
         let mut calls = Calls { access: &mut *cx, error_word: held.last_error_word };
         // Read the code bytes before `Export::Program` allocates (a collection there could move `program`).
         let total = calls.status(Export::ProgramCode, &[program])? as usize;
         let address = calls.raw(Export::ScratchReserve, &[0])? as u32 as usize;
         let copied = calls.memory()?.get(address..address + total).ok_or(Fault::Malformed)?;
-        let header = copied.get(..PROGRAM_CODE_HEADER).ok_or(Fault::Malformed)?;
-        let table_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-        let root = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        let bytes = copied[PROGRAM_CODE_HEADER..].to_vec();
+        let header = CodeHeader::read(copied).ok_or(Fault::Malformed)?;
+        let bytes = copied.get(PROGRAM_CODE_HEADER as usize..).ok_or(Fault::Malformed)?.to_vec();
         let vector = calls.value(Export::Program, &[program, module])?;
         let handle = calls.root(&mut held, WasmValue::new(vector))?;
-        (handle, bytes, table_size, root)
+        (handle, header, bytes)
     };
-    let loaded = E::load_code(cx, &code)?;
-    let (code, table_base) = links.link(cx, &loaded, table_size)?;
+    let (code, table_base) = if header.link == PROGRAM_CODE_NONE {
+        let loaded = E::load_code(cx, &bytes)?;
+        let (code, table_base) = links.link(cx, &loaded, header.table_size)?;
+        let code = Rc::new(code);
+        if header.init != PROGRAM_CODE_NONE {
+            let link = links.add_live(Rc::clone(&code), table_base)?;
+            let held = state.borrow();
+            let mut calls = Calls { access: &mut *cx, error_word: held.last_error_word };
+            calls.status(Export::ProgramLinked, &[program, u64::from(link)])?;
+        }
+        (code, table_base)
+    } else {
+        links.live(header.link).ok_or(LoadError::Fault(Fault::Malformed))?
+    };
     let slot = state.borrow().roots.slot(&handle)?;
     state.borrow_mut().programs.push(handle.clone());
-    call_init::<E>(cx, state, &code, "init", slot)?;
-    Ok(WasmProgram { code: Rc::new(code), table_base, root, program: handle })
+    call_init::<E>(cx, state, &code, &header.init_name(), slot)?;
+    Ok(WasmProgram { code, table_base, root: header.root, program: handle })
 }
 
-/// The bytes before the code that `gc_program_code` writes: the table size and the root, each a little-endian `u32`.
-const PROGRAM_CODE_HEADER: usize = 8;
+/// Returns the little-endian `u32` at `offset` of `copied`, or `None` past its end.
+fn header_word(copied: &[u8], offset: u32) -> Option<u32> {
+    let start = offset as usize;
+    let bytes = copied.get(start..start + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// The header that `gc_program_code` writes before a program's code.
+struct CodeHeader {
+    table_size: u32,
+    root: u32,
+    init: u32,
+    link: u32,
+}
+
+impl CodeHeader {
+    /// Reads the header at the start of `copied`, or `None` if it is too short.
+    fn read(copied: &[u8]) -> Option<CodeHeader> {
+        Some(CodeHeader {
+            table_size: header_word(copied, PROGRAM_CODE_TABLE_SIZE)?,
+            root: header_word(copied, PROGRAM_CODE_ROOT)?,
+            init: header_word(copied, PROGRAM_CODE_INIT)?,
+            link: header_word(copied, PROGRAM_CODE_LINK)?,
+        })
+    }
+
+    /// Returns the name of the program's `init` export.
+    fn init_name(&self) -> String {
+        if self.init == PROGRAM_CODE_NONE {
+            "init".to_string()
+        } else {
+            format!("init{}", self.init)
+        }
+    }
+}
 
 /// Makes a module of `slots` variables, each `UNDEFINED`, in a root slot.
 fn module_vector(calls: &mut Calls<'_>, state: &mut HostState, slots: u32) -> Result<WasmHandle, Fault> {
@@ -318,7 +389,7 @@ fn module_vector(calls: &mut Calls<'_>, state: &mut HostState, slots: u32) -> Re
 
 /// Makes the program vector of a form for `module` in a root slot, with its `constants`. Each part of a constant is read
 /// back from the program vector, so no value that a constant needs is held only by the host. `imports` are the vectors of
-/// the program's [`Constant::Module`] constants, in order; each goes in as itself, not a copy. See `ABI.md`, section 4.18.
+/// the program's [`Constant::Module`] constants, in order; each goes in as itself, not a copy. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 fn make_program(
     calls: &mut Calls<'_>,
     state: &mut HostState,
@@ -336,12 +407,119 @@ fn make_program(
         let made = if let Constant::Module(_) = constant {
             let library = imports.next().ok_or(Fault::Malformed)?;
             calls.root_value(state, library)?.bits()
+        } else if defers_entries(constant, position) {
+            empty_table(calls, constant)?
         } else {
             make_constant(calls, state, vector, Some(&mut module.shared.borrow_mut()), constant)?
         };
         calls.status(Export::VectorSet, &[vector, u64::from(PROGRAM_CONSTANTS + position), made])?;
     }
+    fill_cycles(calls, vector, constants)?;
     Ok(handle)
+}
+
+/// Writes the parts of cyclic constants that refer to a constant later in the list, which was not made yet when their owner
+/// was: a vector's items, a box's value, a struct's fields, a struct type's metadata, and every entry of a table or ephemeron
+/// table that has such a part, in order. A frozen table is frozen after its entries. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
+fn fill_cycles(calls: &mut Calls<'_>, program: u64, constants: &[Constant]) -> Result<(), Fault> {
+    for (position, constant) in (0u32..).zip(constants) {
+        let later: Vec<(u32, Part)> = match constant {
+            Constant::Vector(items) | Constant::Struct { fields: items, .. } => {
+                let mut later = Vec::new();
+                for (item, part) in (0u32..).zip(items) {
+                    if is_later(*part, position) {
+                        later.push((item, *part));
+                    }
+                }
+                later
+            }
+            Constant::Box(part) if is_later(*part, position) => vec![(0, *part)],
+            Constant::StructType { meta, .. } if is_later(*meta, position) => {
+                let ty = part(calls, program, Part::Constant(position))?;
+                // A struct type that an earlier form made has its metadata already.
+                let current = calls.value(Export::StructTypeMeta, &[ty])?;
+                if current == Value::FALSE.to_bits() {
+                    let meta = part(calls, program, *meta)?;
+                    calls.status(Export::StructSetMeta, &[ty, meta])?;
+                }
+                continue;
+            }
+            Constant::Table { .. } | Constant::EphemeronTable(_) if defers_entries(constant, position) => {
+                let table = part(calls, program, Part::Constant(position))?;
+                set_entries(calls, program, table, constant)?;
+                continue;
+            }
+            _ => continue,
+        };
+        if later.is_empty() {
+            continue;
+        }
+        let owner = part(calls, program, Part::Constant(position))?;
+        for (item, later_part) in later {
+            let value = part(calls, program, later_part)?;
+            calls.status(Export::FillConstant, &[owner, u64::from(item), value])?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether `part` refers to a constant at `position` in the list or after it, which is not made yet when the
+/// constant at `position` is.
+fn is_later(part: Part, position: u32) -> bool {
+    if let Part::Constant(index) = part {
+        index >= position
+    } else {
+        false
+    }
+}
+
+/// Returns whether `constant`, at `position` in the list, is a table or ephemeron table with a part later in the list. The
+/// loader makes such a table empty and not frozen, and sets its entries once every constant is made.
+fn defers_entries(constant: &Constant, position: u32) -> bool {
+    let entries = match constant {
+        Constant::Table { entries, .. } | Constant::EphemeronTable(entries) => entries,
+        _ => return false,
+    };
+    for (key, value) in entries {
+        if is_later(*key, position) || is_later(*value, position) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Makes the empty table or ephemeron table of `constant`, whose entries [`fill_cycles`] sets.
+fn empty_table(calls: &mut Calls<'_>, constant: &Constant) -> Result<u64, Fault> {
+    if let Constant::EphemeronTable(_) = constant {
+        calls.value(Export::MakeEphemeronTable, &[])
+    } else {
+        calls.value(Export::MakeTable, &[])
+    }
+}
+
+/// Sets the entries of the table or ephemeron table `constant` in `table`, in order, and freezes a frozen table after them.
+fn set_entries(calls: &mut Calls<'_>, program: u64, table: u64, constant: &Constant) -> Result<(), Fault> {
+    match constant {
+        Constant::Table { entries, frozen } => {
+            for (key, val) in entries {
+                let key = part(calls, program, *key)?;
+                let val = part(calls, program, *val)?;
+                calls.status(Export::TableSet, &[table, key, val])?;
+            }
+            if *frozen {
+                calls.status(Export::TableFreeze, &[table])?;
+            }
+        }
+        Constant::EphemeronTable(entries) => {
+            for (key, value) in entries {
+                let key = part(calls, program, *key)?;
+                let value = part(calls, program, *value)?;
+                calls.status(Export::EphemeronSet, &[table, key, value])?;
+            }
+        }
+        _ => return Err(Fault::Malformed),
+    }
+    Ok(())
 }
 
 /// Makes the module of the library in `image`, with `slots` variables, in a root slot. Its constants go first into a scratch
@@ -349,12 +527,19 @@ fn make_program(
 fn library_vector(calls: &mut Calls<'_>, state: &mut HostState, image: &LibraryImage, slots: u32) -> Result<WasmHandle, Fault> {
     let count = u64::from(PROGRAM_CONSTANTS) + image.constants.len() as u64;
     let constants = calls.value(Export::MakeVector, &[count, Value::VOID.to_bits()])?;
+    calls.keep(state, constants)?;
     let mut shared = HashMap::new();
     for (position, constant) in (0..).zip(&image.constants) {
-        let made = make_constant(calls, state, constants, Some(&mut shared), constant)?;
+        let made = if defers_entries(constant, position) {
+            empty_table(calls, constant)?
+        } else {
+            make_constant(calls, state, constants, Some(&mut shared), constant)?
+        };
         calls.status(Export::VectorSet, &[constants, u64::from(PROGRAM_CONSTANTS + position), made])?;
     }
+    fill_cycles(calls, constants, &image.constants)?;
     let vector = calls.value(Export::MakeVector, &[u64::from(slots), Value::UNDEFINED.to_bits()])?;
+    calls.keep(state, vector)?;
     for (index, item) in (0u64..).zip(&image.items) {
         let value = part(calls, constants, *item)?;
         calls.status(Export::VectorSet, &[vector, index, value])?;
@@ -381,7 +566,7 @@ fn make_constant(
             };
             calls.value(export, &[len])
         }
-        Constant::UninternedSymbol { id, name } => shared_made(calls, state, shared, *id, |calls| {
+        Constant::UninternedSymbol { id, name } => shared_made(calls, state, shared, *id, |calls, _state| {
             let len = write_scratch(calls, name.as_bytes())?;
             calls.value(Export::UninternedFromScratch, &[len])
         }),
@@ -408,38 +593,40 @@ fn make_constant(
             let vector = parts_vector(calls, program, keys)?;
             calls.value(Export::MakeShape, &[vector])
         }
-        Constant::Table { entries, frozen } => {
+        Constant::Table { .. } => {
             let table = calls.value(Export::MakeTable, &[])?;
-            for (key, val) in entries {
-                let key = part(calls, program, *key)?;
-                let val = part(calls, program, *val)?;
-                calls.status(Export::TableSet, &[table, key, val])?;
-            }
-            if *frozen {
-                calls.status(Export::TableFreeze, &[table])?;
-            }
+            calls.keep(state, table)?;
+            set_entries(calls, program, table, constant)?;
             Ok(table)
         }
-        Constant::StructType { id, name, parent, fields, field_flags, flags, owner, meta } => shared_made(calls, state, shared, *id, |calls| {
+        Constant::StructType { id, name, parent, fields, field_flags, flags, owner, meta } => shared_made(calls, state, shared, *id, |calls, state| {
             let name = part(calls, program, *name)?;
             let parent = part(calls, program, *parent)?;
             let owner = part(calls, program, *owner)?;
             let meta = part(calls, program, *meta)?;
             let fields = parts_list(calls, program, fields)?;
+            calls.keep(state, fields)?;
             let field_flags = flags_list(calls, field_flags)?;
             let flags = fixnum(i64::from(*flags))?;
             let ty = calls.value(Export::MakeStructType, &[name, parent, fields, field_flags, flags, owner])?;
-            if meta != Value::FALSE.to_bits() {
+            // A metadata later in the list reads as `#<void>` here; `fill_cycles` sets it.
+            if meta != Value::FALSE.to_bits() && meta != Value::VOID.to_bits() {
                 calls.status(Export::StructSetMeta, &[ty, meta])?;
             }
             Ok(ty)
         }),
-        Constant::EnumBase { id, name, variants, fold } => shared_made(calls, state, shared, *id, |calls| {
+        Constant::EnumBase { id, name, variants, fold } => shared_made(calls, state, shared, *id, |calls, state| {
             let name = part(calls, program, *name)?;
             let mut specs = Vec::with_capacity(variants.len());
             for (variant, fields, field_flags) in variants {
-                let spec = [part(calls, program, *variant)?, parts_list(calls, program, fields)?, flags_list(calls, field_flags)?];
-                specs.push(list_of(calls, &spec)?);
+                let fields = parts_list(calls, program, fields)?;
+                calls.keep(state, fields)?;
+                let field_flags = flags_list(calls, field_flags)?;
+                calls.keep(state, field_flags)?;
+                let variant = part(calls, program, *variant)?;
+                let spec = list_of(calls, &[variant, fields, field_flags])?;
+                calls.keep(state, spec)?;
+                specs.push(spec);
             }
             let specs = list_of(calls, &specs)?;
             calls.value(Export::MakeEnum, &[name, specs, u64::from(*fold)])
@@ -475,12 +662,51 @@ fn make_constant(
             let vector = parts_vector(calls, program, items)?;
             calls.value(Export::VectorFreeze, &[vector])
         }
+        Constant::Box(value) => {
+            let value = part(calls, program, *value)?;
+            calls.value(Export::MakeBox, &[value])
+        }
+        Constant::WeakRef(target) => {
+            // A weak reference whose object died gives `#nil`, as one to `#nil` does.
+            let target = match target {
+                Some(target) => part(calls, program, *target)?,
+                None => Value::NIL.to_bits(),
+            };
+            calls.value(Export::MakeWeak, &[target])
+        }
+        Constant::EphemeronTable(_) => {
+            let table = calls.value(Export::MakeEphemeronTable, &[])?;
+            calls.keep(state, table)?;
+            set_entries(calls, program, table, constant)?;
+            Ok(table)
+        }
+        Constant::StringBuilder(text) | Constant::StringBuffer(text) => {
+            let len = write_scratch(calls, text.as_bytes())?;
+            let added = calls.value(Export::StringFromScratch, &[len])?;
+            calls.keep(state, added)?;
+            let bytes = u64::try_from(text.len()).map_err(|_| Fault::OutOfMemory)?;
+            if let Constant::StringBuilder(_) = constant {
+                let builder = calls.value(Export::MakeStringBuilder, &[bytes])?;
+                calls.value(Export::StringBuilderAdd, &[builder, 0, added])
+            } else {
+                let buffer = calls.value(Export::MakeStringBuffer, &[bytes])?;
+                calls.status(Export::StringBufferAdd, &[buffer, added])?;
+                Ok(buffer)
+            }
+        }
+        Constant::Condition { failure, message, irritants, trace } => {
+            let message = part(calls, program, *message)?;
+            let irritants = part(calls, program, *irritants)?;
+            let trace = part(calls, program, *trace)?;
+            let len = write_scratch(calls, failure)?;
+            calls.value(Export::ConditionFromScratch, &[len, message, irritants, trace])
+        }
         // `make_program` puts a library's own module in place of this constant.
         Constant::Module(_) => Err(Fault::Malformed),
         // A live constant is a value of the runtime that compiled the code; such code is loaded there, by `gc_program`.
         Constant::Live => Err(Fault::Malformed),
-        Constant::SyntaxScope { id } => shared_made(calls, state, shared, *id, |calls| calls.value(Export::MakeSyntaxScope, &[])),
-        Constant::SyntaxSource { id, name, size, lines } => shared_made(calls, state, shared, *id, |calls| {
+        Constant::SyntaxScope { id } => shared_made(calls, state, shared, *id, |calls, _state| calls.value(Export::MakeSyntaxScope, &[])),
+        Constant::SyntaxSource { id, name, size, lines } => shared_made(calls, state, shared, *id, |calls, _state| {
             let mut bytes = Vec::with_capacity(lines.len() * 4 + name.as_ref().map_or(0, Vec::len));
             for line in lines {
                 bytes.extend_from_slice(&line.to_le_bytes());
@@ -512,6 +738,7 @@ fn make_constant(
         Constant::ModuleBinding { module, key } => {
             let len = write_scratch(calls, module.as_bytes())?;
             let name = calls.value(Export::StringFromScratch, &[len])?;
+            calls.keep(state, name)?;
             let key = part(calls, program, *key)?;
             let vector = vector_of(calls, &[name, key])?;
             calls.value(Export::VectorFreeze, &[vector])
@@ -536,12 +763,12 @@ fn shared_made(
     state: &mut HostState,
     shared: Option<&mut HashMap<u64, WasmHandle>>,
     id: u64,
-    make: impl FnOnce(&mut Calls<'_>) -> Result<u64, Fault>,
+    make: impl FnOnce(&mut Calls<'_>, &mut HostState) -> Result<u64, Fault>,
 ) -> Result<u64, Fault> {
     if let Some(existing) = shared.as_deref().and_then(|map| map.get(&id)) {
         return Ok(calls.root_value(state, existing)?.bits());
     }
-    let made = make(calls)?;
+    let made = make(calls, state)?;
     if let Some(map) = shared {
         let handle = calls.root(state, WasmValue::new(made))?;
         map.insert(id, handle);
@@ -615,7 +842,7 @@ fn part(calls: &mut Calls<'_>, program: u64, part: Part) -> Result<u64, Fault> {
 impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     /// Starts a run of the body of `program`, a procedure of no arguments, and returns how it ended: a value, a raise, or a
     /// pause for a step boundary, after which [`Backend::run`](ragwort_common_front::Backend::run) goes on with it. Collections
-    /// inside the step stay on: compiled code keeps its live values below `sp` at each call that may collect. See `ABI.md`,
+    /// inside the step stay on: compiled code keeps its live values below `sp` at each call that may collect. See `docs/wasm-abi/compiled-programs-and-loading.md`,
     /// section 4.18.
     pub fn start(&mut self, program: &WasmProgram<E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
         let support = self.support();
@@ -695,7 +922,7 @@ pub(crate) fn close_coroutine<'gc, E: Engine>(
 }
 
 /// Calls support export `name` with `args`, with the next slice set, and returns how the run ended. Collections inside the
-/// step stay on: compiled code keeps its values below `sp` around each call that may collect (`ABI.md`, section 4.18).
+/// step stay on: compiled code keeps its values below `sp` around each call that may collect (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18).
 /// Compiled code pauses instead of running out of work, so a pause in the allowance's last slice is [`Fault::OutOfFuel`],
 /// and the host unwinds the run.
 pub(crate) fn enter_run<'gc, E: Engine>(
@@ -705,18 +932,39 @@ pub(crate) fn enter_run<'gc, E: Engine>(
     name: &str,
     args: &[u64],
 ) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+    // `continue_run` goes on with the frames of a paused run, which are already above the values held below it.
+    let fresh = name != "continue_run";
     let pause_at = {
         let mut held = state.borrow_mut();
         let mut calls = Calls { access: &mut *instance, error_word: held.last_error_word };
+        if !fresh && (held.held.pushed > 0 || !held.held.pending.is_empty()) {
+            // The paused run's frames would return below the values held since it paused, and write over them.
+            return Err(Fault::NotPending);
+        }
+        calls.flush(&mut held)?;
+        // The run's frames start at `sp`, so the slots that the host released go first.
+        calls.settle(&mut held)?;
         let left = calls.work_left(&mut held)?;
         let pause_at = left.saturating_sub(SLICE);
         calls.status(Export::SetPause, &[pause_at])?;
         pause_at
     };
+    if fresh {
+        state.borrow_mut().held.run_starts();
+    }
     state.borrow_mut().running = true;
     let ran = E::call_code(instance, support, name, args);
     state.borrow_mut().running = false;
     let mut held = state.borrow_mut();
+    // Only a run that returned the sentinel paused: a value may leave an earlier pause's status in the last-error word.
+    let paused = matches!(ran, Ok(result) if result == ERROR_SENTINEL) && {
+        let mut word = [0; 4];
+        instance.read(held.last_error_word, &mut word).is_ok() && i32::from_le_bytes(word) == STATUS_PAUSED
+    };
+    if !paused {
+        // The run's frames are gone, so the values held below it are on top again.
+        held.held.run_ends();
+    }
     // An export that the run reached through a host call may have trapped while the run went on.
     if ran.is_ok()
         && let Some(message) = instance.trapped()
@@ -764,6 +1012,7 @@ pub(crate) fn enter_run<'gc, E: Engine>(
             return Ok(Ran::Paused);
         }
         calls.status(Export::UnwindRun, &[])?;
+        held.held.run_ends();
         return Err(Fault::OutOfFuel);
     }
     if status == i64::from(STATUS_RAISED) {

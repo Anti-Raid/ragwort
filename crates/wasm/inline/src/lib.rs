@@ -26,7 +26,7 @@ use ragwort_wasm_layout::{
 };
 use wasm_encoder::{BlockType, EntityType, ImportSection, InstructionSink, MemArg, MemArgTarget, TypeSection, ValType};
 
-/// The result of a runtime call that failed: an impossible value, since object index 0 is never used. See ABI.md §2.
+/// The result of a runtime call that failed: an impossible value, since object index 0 is never used. See `docs/wasm-abi/values-and-errors.md` §2.
 const ERROR_SENTINEL: i64 = ragwort_wasm_layout::ERROR_SENTINEL as i64;
 /// The empty list `()`.
 const NULL: i64 = Value::NULL.to_bits() as i64;
@@ -331,7 +331,7 @@ impl FastPaths {
     }
 
     /// Pushes the last-error word: the status of the last runtime call, `0` after a success. Code reads it after a
-    /// result that says the call failed (the error sentinel, or NaN for a real), with no call. See `ABI.md`, section 2.
+    /// result that says the call failed (the error sentinel, or NaN for a real), with no call. See `docs/wasm-abi/values-and-errors.md`, section 2.
     pub fn last_error(&self, code: &mut InstructionSink<'_>) {
         code.global_get(self.last_error).i32_load(MemArg {
             offset: 0,
@@ -560,7 +560,7 @@ impl FastPaths {
     /// that object's shape word, or 0 without a shape, joined with the epoch, with the cell's shape word. On a match it
     /// reads the value at the cell's position; without a shape it also compares the entry's key word with `key`. Anything else, an absent value included, calls
     /// `gc_table_get_hinted`, which reads the value as `gc_table_get` does and fills the cell. A collection that moves objects
-    /// or frees a shape or a symbol changes the epoch, so no cell outlives the shape it names. See `ABI.md`, section 4.12.
+    /// or frees a shape or a symbol changes the epoch, so no cell outlives the shape it names. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     ///
     /// A cell whose position is `HINT_ABSENT` remembers that the shape lacks `key`. The read then answers as `gc_table_get`
     /// does for an absent key, the error sentinel with `ERR_NOT_FOUND` in the last-error word, unless `table` is a host table,

@@ -2,6 +2,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{HINT_CELL_BYTES, HINT_CELLS_MAX, HINT_EPOCH_SHIFT};
 
 use super::{cell_words, set_epoch};
+use crate::test_ops::*;
 use crate::abi::*;
 use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERROR_SENTINEL, OK, last_error, with_arena_mut};
 
@@ -129,11 +130,11 @@ fn the_epoch_wraps_to_one_and_zeroes_every_cell() {
 
 /// Interns `name` as a symbol, through a bytevector and a string.
 fn sym(name: &str) -> u64 {
-    let bytes = gc_make_bytevector(name.len() as u32, 0);
+    let bytes = make_bytevector(name.len() as u32, 0);
     for (index, byte) in name.bytes().enumerate() {
-        assert_eq!(gc_bytevector_set(bytes, index as u32, u32::from(byte)), OK);
+        assert_eq!(bytevector_set(bytes, index as u32, u32::from(byte)), OK);
     }
-    gc_intern_symbol(gc_string_from_bv(bytes, 0, name.len() as u32))
+    intern_symbol(string_from_bv(bytes, 0, name.len() as u32))
 }
 
 /// Makes a vector of `items`.

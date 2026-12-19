@@ -7,6 +7,43 @@ OUT_FILE="$OUT_DIR/ragwort_wasm_gc.wasm"
 OUT_JSON="$OUT_DIR/ragwort_wasm_gc.layout.json"
 BUILT="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.wasm"
 
+# `--stress` builds the test-only stress runtime (the `stress` feature of ragwort-wasm-gc) in a target directory of its own and
+# writes it to `target/wasm-stress/ragwort_wasm_gc.stress.wasm`. It never touches `assets/`. Tests run against it with
+# `RAGWORT_TEST_RUNTIME=target/wasm-stress/ragwort_wasm_gc.stress.wasm`; `RAGWORT_STRESS_EVERY=n` makes it collect at every
+# nth call that asks for room instead of every one. The usual run, about three minutes:
+#
+#     RAGWORT_STRESS_EVERY=2 scripts/build-wasm-gc.sh --stress
+#     export RAGWORT_TEST_RUNTIME=$PWD/target/wasm-stress/ragwort_wasm_gc.stress.wasm
+#     cargo test -p ragwort-wasm-wasmtime --lib
+#     cargo test -p ragwort-wasm-compiler --lib codegen:: -- --skip allocations_make_compiled_code_pause_for_a_due_collection
+#
+# The compiler crate runs only its code generator tests: the hand-assembled convention tests hold values in Rust locals. The
+# skipped test checks that a step's allocations come due, which collections at every call never let happen.
+if [[ "${1:-}" == "--stress" ]]; then
+    STRESS_DIR="$ROOT/target/wasm-stress"
+    CARGO_TARGET_DIR="$STRESS_DIR" cargo build \
+        --manifest-path "$ROOT/Cargo.toml" \
+        --target wasm32-unknown-unknown \
+        --profile wasm-release \
+        -p ragwort-wasm-gc \
+        --features stress
+    STRESS_BUILT="$STRESS_DIR/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.wasm"
+    STRESS_TMP="$STRESS_BUILT"
+    if command -v wasm-opt >/dev/null 2>&1; then
+        STRESS_TMP="$STRESS_DIR/ragwort_wasm_gc.stress.opt.wasm"
+        wasm-opt -O3 --strip-debug --strip-producers \
+            --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            "$STRESS_BUILT" -o "$STRESS_TMP"
+    fi
+    cargo run -q \
+        --manifest-path "$ROOT/Cargo.toml" \
+        -p ragwort-wasm-layout \
+        --bin ragwort-intrinsics-section \
+        -- "$STRESS_TMP" "$STRESS_DIR/ragwort_wasm_gc.stress.wasm"
+    ls -lh "$STRESS_DIR/ragwort_wasm_gc.stress.wasm"
+    exit 0
+fi
+
 cargo build \
     --manifest-path "$ROOT/Cargo.toml" \
     --target wasm32-unknown-unknown \

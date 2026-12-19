@@ -1,0 +1,218 @@
+# Compiled programs and loading
+
+Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those of the index.
+
+### 4.18 Compiled programs
+
+`ragwort_wasm_compiler::codegen::compile` turns a program of the shared compiler into one Wasm module and a description of its constants (`Compiled`). It compiles arithmetic, comparisons, intrinsics (including spread intrinsics), branches, loops, switches, module variables, constants, closures, optional parameters, `case-lambda`, upvalues, calls, tail calls, rest arguments, `> PARAMS_MAX` parameters, `apply` (including spread `apply`), multi-value returns (`values` including spread `values`, `Take`, `ReturnAll`, `receive`, `collect`), guards and `raise`, `with-mark`, `call/cc` / `call/ec` / `call/1cc`, `dynamic-wind`, coroutines (`make-coroutine`, `co/resume`, `co/resume-error`, `co/yield`, `co/close`, `co/reset`, `co/running`, `coroutine-state`), host calls (typed `ragwort.host/<name>` for fixed arity `<= 8`, and `ragwort.host_call` + `gc_stack_spread` for variadic, `> 8`, and spread host calls), and all machine operations. It also compiles `debug-info` and `debug-traceback` (4.21). No construct fails with `CompileError::NotYet`. A constant that compiled code cannot hold at all, such as a procedure of the VM, fails with `CompileError::InvalidIrFound`. Nothing is miscompiled in its place.
+
+**Known callees and native calls.** A value is known to be a closure of one function of the program when the code made it with `Inst::Closures`, when it is a function's own closure, or when it is an upvalue that every closure of the function captures from such a value. A call of a known value picks the clause that `gc_call_target` would: the first of the function and its `case-lambda` clauses that takes the count of arguments. If that clause takes them as parameters, with no rest list and no more than `params_max` of them, the call is a `return_call` of the clause's entry with the closure as `this`, and `Value::UNSUPPLIED` for omitted optional parameters. Otherwise, as when no clause takes the count, the call goes through the paths of 4.16. A function or clause is **native** when its code is one region with no loop that makes no continuation call: no call, guard, or request but `raise`. When some call runs it natively, its module also holds a native variant of it, of the same type, in no table slot. A non-tail call that picks a native clause is a plain `call` of that variant, and the caller goes on in place:
+
+- the variant charges its work at its start without pausing, down to `0`, so the caller's next charge pauses. It has no loop or call, so its work is bounded;
+- it returns its value, or `VALUES` with the list at `Window.values`, which the caller checks as a resume function would;
+- to raise, it returns `ERROR_SENTINEL`: the last-error word `i32::MAX` (`NATIVE_RAISE`) raises the value at `Window.value`, and any other word is a status that the caller passes to `gc_raise_fault`. The caller raises in its own guard.
+
+**Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler does (`load_with` in `ragwort-modules-core`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells, init]`, which `Compiled::from_value` reads back. `init` is `-1` for a module of one form, whose export is `init`, and `k` for form `k` of a module of several, whose export is `init<k>`. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Backend::run`, which do the steps below. Because Wasm-compiled libraries live in Wasm linear memory rather than the compiling arena, `BackendCompile::imports_by_slot` returns `true` for `Wasm`, setting `Interface::by_slot`: imported variables read dynamically via `module-ref`, while `Export::mutable` stays accurate so immutable library exports keep their `Export::inline` templates and `cp0` still inlines cross-module calls (e.g. prelude `+`, `car`, `map`).
+
+**Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
+
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_intrinsic_apply`, `gc_apply_spread`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `ragwort.host_call`, and typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+
+**Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps for the lifetime of the runtime (so closures created by a form never alias a reused root slot):
+
+| Item | Contents |
+| --- | --- |
+| `program.module` (0) | The **module vector**: the value of module variable `k` at item `k`. A variable not yet defined holds `UNDEFINED`. Programs of one module share it. |
+| `program.constants` (1) onwards | Constant `i` of `Compiled.constants` at item `program.constants + i`. |
+
+Each region function reads the program vector from its root slot when it starts, so it sees the vector wherever the last collection moved it. A constant that fits in a value word is an immediate in the code and needs no item.
+
+**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: strings, interned symbols, uninterned symbols, interned keywords, boxed flonums, exact bignums, exact rationals, complex numbers, mutable and immutable bytevectors, pairs, immutable vectors, table shapes, mutable and frozen tables, plain `StructType` descriptors, enum bases and variants, `Struct` instances, `case-lambda` clause tables (`WasmClauses`), library modules (by name), and syntax: scopes, sources (without their text), contexts, origins, metadata, syntax nodes, and the patterns and templates of `syntax-case` (their shapes as `Wire` bytes, which the runtime checks before it builds them; see 5.21). The binding value `#(module key)` of an identifier bound to a module's variable comes in as `#(name key)`, as the runtime has no module objects, so `free-identifier=?` compares such bindings by their keys. Identity-bearing constants (`StructType`, `EnumBase`, `UninternedSymbol`, syntax scopes and sources) carry a compiler-side id cached on `WasmModule` so all forms of a module share the exact same runtime object.
+
+The list also holds boxes, weak references (one whose object died gives `#nil`), ephemeron tables, string builders and string
+buffers (by their text), and error objects (their failure as `Wire` bytes, made with `gc_condition_from_scratch`). A mutable one is
+made once per load, and every run of the code shares it, as on the VM.
+
+A constant may hold itself: a **cyclic** constant. Only vectors, boxes, tables, ephemeron tables, struct fields and struct types'
+metadata change after they are made, so every cycle passes through one of them, and the compiler cuts each cycle at such an edge.
+That part then refers to a **later** constant, one at or after its owner's position in the list, which is not made yet when its owner
+is. The loader reads `#<void>` for it from the program vector, makes every constant, and then fills each later part:
+
+- an item of a vector (immutable ones too), the value of a box, or field `i` of a struct (immutable ones too) with
+  `gc_fill_constant(owner, item, value)`;
+- the metadata of a struct type with `gc_struct_set_meta`, unless the type already has some (`gc_struct_type_meta` is not `#f`),
+  as one that an earlier form made does;
+- a table or ephemeron table that has a later key or value is made empty and not frozen; the loader then sets all its entries in
+  order with `gc_table_set` or `gc_ephemeron_set`, and freezes a frozen table after them with `gc_table_freeze`.
+
+**Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_intrinsic` otherwise:
+
+- `*` and `fx*` on two fixnums that each fit in 32 bits, whose product is a fixnum. Any other operands, and a product past the fixnums, take the call, which makes a bignum or faults.
+- `vector-ref`, `vector-set!` and `vector-length` on a vector and a fixnum index inside it. `vector-set!` takes only a mutable vector and applies the write barrier (4.5).
+- Type predicates that test only the kind (`pair?`, `vector?`, `string?`, `symbol?`, `procedure?`, `table?` and the like), and `fixnum?`. They read no memory.
+
+**Inline table reads.** A `table-ref` whose key is a constant reads through a hint cell of its own (4.12). A module asks for all of its cells in `init` with `gc_hint_cells(cells)`, where `cells` is the last item of the program value. An absent key gives the read's default; any fault raises as from `gc_intrinsic`.
+
+**Library imports.** A program reads an assigned variable of a library it requires with `module-ref` on the library's module, a constant. The loader puts the library's own module vector in that constant's place, so the read sees every later store to it. The host registers each library's vector by name first: `WasmRuntime::register_library` for a library that runs in the runtime, or `WasmRuntime::add_library` with a `LibraryImage` for a library that ran on the VM. An image copies the library's variables as constants once; a variable that no constant can hold, such as a procedure, is `UNDEFINED`, so reading it raises `unbound`. A variable that the library never assigns comes in as a constant at compile time and needs no registration. A load whose library is not registered fails with `LoadError::UnknownLibrary`.
+
+**Functions and the table.** The shared compiler gives each procedure a control-flow graph. The code generator splits each graph into **regions**: the entry block's, and one for each block that a back edge reaches or whose predecessors lie in different regions. Within a region the graph is a loop around acyclic code, so it compiles to structured Wasm (`block`, `loop`, `if`, `br_table`), with no dispatch loop. An edge to another region is a `return_call` of that region's function, with the target's parameters and the values live into it. The module fills `table_size` table slots from its `table_base`:
+
+| Slots | Contents |
+| --- | --- |
+| `0 ..< functions` | Each procedure's entry, type `calls[params]` (4.15, 4.16). A closure of procedure `f` names slot `f`. The program's body is slot `root`, a procedure of no arguments. |
+| `functions ..< table_size` | A resume function for each region, type `resume`. Its record holds the region function's parameters from slot `record.header_slots`. |
+
+**Pause points.** Each region charges its work when it starts, and a region with a loop charges at every iteration, at the loop's head. A charge that would leave less than `Window.pause_at` pauses as in 4.15: it writes a record of the region's parameters, whose resume function reloads them and goes on in the region. So a loop never runs a slice past its allowance, and its values move with the segment at a collection between steps. Running out of the whole allowance or of memory stays fatal.
+
+**Fuel.** Each charge is one unit of fuel, `PER_FUEL` (1024) units of work, as the VM charges one for a call or a jump. A charge never fails on its own: it pauses. So a host that set `pause_at` to `0` for the allowance's last slice treats a pause there as the allowance's end, unless `Window.pause_at` is `pause_now`. It calls `gc_unwind_run` and fails the run with `OutOfFuel`.
+
+**Collections inside steps.** A collection inside a step (4.2) does not see Wasm locals. So before a call that may collect, compiled code stores the values that are live after the call at `sp` and raises `Window.sp` past them. After the call it lowers `Window.sp` by as many slots, reading it again, as the call may have moved the segment. Nothing moves inside a step, so the locals stay valid and are not read back. If the segment has no room, the code calls `gc_stack_grow` first; if that fails, it raises as a failed call would. Values that come from constants need no slot: they are immediates, or items of the program vector, which a root holds.
+
+The code stores values only where a call may collect, and only on that call's path:
+
+- `gc_intrinsic` and `gc_intrinsic_apply`: the values go just below the arguments, with one check for room.
+- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`) and of inline table reads (`gc_table_get_hinted`). The fast paths store nothing.
+- `gc_make_case_closure`, `gc_running`, `gc_make_coroutine` and `gc_error_irritants`.
+- Each call of a native function, whose own calls may collect.
+- The conses that build a list of arguments or values: the procedure and the values not yet in the list are kept around all of them.
+
+A call stop stores nothing more: its record already holds the values live after it, and the host keeps the arguments of a host call (4.17). Exports that never collect, such as `gc_stack_grow`, `gc_capture`, `gc_set_mark`, `gc_values_list`, `gc_call_target` and the reads, need nothing.
+
+Inline allocations bump the allocation window without asking the collector, so they can use up the step's allocation allowance before any call collects. An allocating export that finds the allowance used (`step_due`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host collects at the boundary, where objects may also move. `gc_begin_step` sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
+
+The loader keeps what it holds between its export calls as any host does: the program vector in a root slot, and each value that it makes and still needs after a later allocating call, such as a list of struct fields or a library's constants, on the current stack (4.4).
+
+**Loading** (`Loaded` in `ragwort-wasm-compiler`'s tests does each step with wasmtime, and so does `WasmRuntime::load` in `ragwort-wasm-host` on any engine):
+
+1. Instantiate the module against the runtime's `gc` exports, the shared table and its own `env.table_base`, with `table_size` free slots from there. Keep the support module's instance (4.15).
+2. Make the module vector, `gc_make_vector(slots, UNDEFINED)` or a shared one, and store the values of variables that are already defined. `Compiled.slots` is one more than the highest variable that the code uses.
+3. Make the program vector, `gc_make_vector(program.constants + constants, #<void>)`, put it in a root slot `r` with `gc_set_root`, and store the module vector at `program.module`.
+4. Make each constant in order and store it at `program.constants + i`: `gc_string_from_scratch` and `gc_intern_from_scratch` for text, `gc_flonum`, `gc_cons`, and `gc_make_vector`, `gc_vector_set` and `gc_vector_freeze` for a vector. An item that is an earlier constant is read back from the program vector, so a collection between the steps of a load moves nothing that the loader holds.
+   A library constant is the library's registered module vector itself, not a copy.
+   A table or ephemeron table with a later part (above) is made empty instead. Then fill the later parts of cyclic constants as the paragraph on cyclic constants says.
+5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when `gc_hint_cells` refused the module's cells, and `1` after it has read the runtime's addresses and registered its guards and its sites (4.21).
+6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with `gc_closure_func` and `enter_n`.
+
+**One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its constants, `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. `Wasm::linking()` is a back end whose compiles add each form to its builder; `Wasm::finish_module()` returns the module, and each compile's program value then holds no bytes. `WasmRuntime::load_linked` instantiates the module once with `Linked.table_size` slots, then does steps 2 to 5 for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
+
+### 4.19 Compiled code inside an export
+
+An export of the runtime holds the runtime while it runs, so compiled code that it ran could not call the runtime's exports. An export that runs compiled procedures, such as an expander that runs macro transformers, releases the runtime first: it keeps only the arena, in a mutation that it holds open, and asks the host to run each procedure through an import:
+
+| Import | Signature | Description |
+| --- | --- | --- |
+| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Runs operation `op` of compiled code. Operation `0` calls the procedure `a` with the items of the list `b` and runs it to completion. It writes the value that the procedure returned or raised to the little-endian `u64` at address `exchange`, and returns `0` if it returned or `1` if it raised. A failure returns a status negated: `ERR_BUSY` while a run of compiled code is under way (an export called from compiled code cannot nest another run), `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if the procedure yielded or `op` is unknown. |
+
+The host runs the call as it runs a coroutine: it makes one with `gc_make_coroutine(a, 0)`, enters it with `enter_resume`, passing one argument as itself and several as a list, and goes on with `continue_run` after each pause (4.15). It cannot end the step at a pause, so it calls `gc_collect_in_step` there first: a collection that moves nothing, which keeps the stacks and the roots and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as `gc_load_module` runs a module's forms (4.20); in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, so the values that the export holds stay where they are. What needs the arena alone (`gc_begin_step`, `gc_end_step`, the collections, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
+
+`gc_call` (5.14) is such an export. It is for hosts and tests: an expander inside the runtime runs its transformers the same way.
+
+### 4.20 Loading source inside the runtime (`gc_load_module`)
+
+The runtime holds the reader, the expander, the front end and the code generator, so a host can load a module from source with
+no compiler of its own. `gc_load_module(name, source, libraries)` takes:
+
+- `name`: a string, the module's name. It also names the source in syntax spans and errors.
+- `source`: a string, the whole text of the module.
+- `libraries`: a table from library name strings to `Module` objects, which the module's `require`s resolve against, or `#f` for
+  none. A `require` of a name that is not in the table fails the load.
+
+It reads, expands and compiles the module into the runtime's own arena, then runs its top-level forms in order, each through
+`ragwort.host_code` (4.19). So the host must define that import. The two parts follow different rules:
+
+- **Reading, expanding and compiling** run with the runtime released, as 4.19 says: the runtime is busy, and nothing collects. The
+  expander runs macro transformers and `for-syntax` code as compiled code in that state.
+- **Running the forms** happens from outside that mutation. The exports that the host and the forms call run as at the top level,
+  so they collect when the step's room runs short (4.2), and at each pause the host's
+  `gc_collect_in_step` collects (4.19). The module, the forms and the last value stay in a frame that a root of the runtime holds
+  until the load returns. The host keeps what it holds itself, such as the `libraries` table, on the current stack or in a root slot as at
+  any export call.
+
+Memory that the load keeps outside the arena's pages, such as the text of the source, the syntax tree and the compiler's tables, is
+charged to the arena's budget. So is the open module's code (below), until it is written into the arena. A runtime built for wasm also limits those charges to a fifth of the Rust heap that its memory has
+room for (`RAGWORT_WASM_HEAP_MB`, 64 MiB unless the build sets it), since a compile uses a few times the charged bytes besides. So a
+source too large to read or compile fails with `ERR_OUT_OF_MEMORY` before the heap runs out, and never traps.
+
+It returns:
+
+- `(#t . (module . last))` when every form ran: `module` is the new `Module` object, which can go into the `libraries` table of later
+  loads, and `last` is the value of the last form, or `#<void>`;
+- `(#f . raised)` when a form raised `raised` and nothing caught it. The forms before it have run;
+- `(#nil . error)` when the source did not read, expand or compile, and no form ran. `error` is an error object of kind `syntax`.
+  Its message says what is wrong, such as `undefined identifier`, and its irritants are the module's name, then the line and the
+  column, both from 1, where the wrong part starts. An error that has no place, such as one of the compiler, has the name alone.
+
+It fails with `ERR_TYPE` if `name` or `source` is not a string or `libraries` is not a table or `#f`, with `ERR_OUT_OF_WORK` when
+the allowance runs out while reading, expanding, compiling or running, and with `ERR_OUT_OF_MEMORY` when the arena does or a form is
+too large to compile.
+
+Running out of memory fails the step (4.1), so after `ERR_OUT_OF_MEMORY` the host ends the step and goes on in a new one. The
+collection at the step's end frees what the failed load made, and the runtime loads again as before.
+
+**Modules of a load.** The forms that a load compiles share one module, the **open module**, written as one module per file is
+(4.18), so the engine compiles a load in a few modules, not one per form. The open module is finished, and the next form starts a
+new one, at three points:
+
+- when code in it must run before the load ends: compile-time code, such as a transformer or a `define-for-syntax` value, runs as
+  soon as it is compiled, so it finishes the module that it is in;
+- when its code grows past 256 KiB, so the code that a load holds outside the arena stays small; finished code is a
+  bytevector in the arena;
+- when the forms are compiled, before the first of them runs.
+
+So a load whose forms run no code while they compile, however many there are, makes one module per 256 KiB of code. Each form keeps its
+own program vector, its own `init<k>` and its own place in the order of the forms: only the module is shared.
+
+A form of an open module holds its module's **code cell** where a program value of a module of its own holds the bytes: a mutable
+vector `[bytes, table_size, link]`, the same for every form of the module. `bytes` is `#f` until the module is finished and
+`table_size` is the funcref-table slots of the whole module. `link` is `#f` until the host links the module, then the number that
+the host gave it. The runtime and the host keep these values as they are; nothing else reads them.
+
+The host runs a form of a load through `ragwort.host_code` operation `1` (4.19) in these steps:
+
+1. `gc_program_code(program)` copies the form's code to the scratch buffer after a header of `program_code.header` bytes: four
+   little-endian `u32` words, at the offsets `program_code.table_size` (the slots of the whole module), `program_code.root` (the
+   form's body, from the module's table base), `program_code.init` (the form's `k`, or `program_code.none` for `init`) and
+   `program_code.link` (the module's link number, or `program_code.none` before it is linked). A linked module's code is not copied.
+2. `gc_program(program, module)` makes the form's program vector, which the host keeps in a root slot.
+3. If the module is not linked, the host compiles the code, instantiates it at a free range of the table, gives the module a link
+   number of its own (from 0, never `program_code.none`) and records it with `gc_program_linked(program, link)`. Otherwise it takes
+   the instance that it keeps for that number.
+4. It calls the form's `init<k>` export, or `init`, with the program vector's root slot, and runs the form's body.
+
+### 4.21 Source places: tracebacks, blame and `debug-info`
+
+Compiled code says where it is in its source with **site entries**: immutable vectors in its program vector, four items per level
+of one place, innermost first. Each level is the procedure's name (a symbol, `#f` if anonymous, `#<void>` for a top-level form), its
+source (a syntax source, or a file name string), the byte offset in that source (a line for a file name string), and its arity:
+`-1` for a procedure that the compiler inlined there, else `count << 1 | rest`. The last level is the function that holds the place.
+The places follow the bytecode back end's position tables, so both give the same lines.
+
+**Sites vector.** Each form has a sites vector, a constant with one item per funcref-table slot that the form fills: the entry of a
+function's definition at its entry slot, the entry of a call at the resume slot of the call's continuation, and `#f` at the other
+slots. The form's `init` registers it with `gc_add_sites(table_base + first_slot, slots, r, item)`, so the runtime finds the entry of
+any record from its resume index.
+
+**Raise sites.** A frame that raises has no record of its own, so before a raise compiled code gives its place with
+`gc_raise_site(program, item)`, after reading the last-error word, as every export call clears it: the site entry is item `item` of
+its program vector `program`. The compiler makes a site entry only for a place where code raises or makes a debug request, a function's
+definition and a call's continuation, and places with the same levels share one entry. A native callee (4.15) gives its place,
+then its caller gives the place of the call; the runtime keeps them in that order for the next raise.
+
+**Call traces.** When an error object is raised for the first time, the runtime records its trace unless the guard that catches it
+opts out (bit 31 of `gc_add_guard`'s `winders_slot`). The trace is the raise sites, then the entry of each call record from
+`Window.frame` down, with a gap where a record has `record.tail`, then those of the programs that resumed the running coroutine, at
+most 64 calls. `gc_error_traceback` gives it as `error-object-traceback` does: a list of `(name file line)`, with
+`(#f "(...tail calls...)" #f)` for a gap. A frame that a native call ran has no record, so it shows only through the raise sites of a
+raise that left it.
+
+**Blame.** An intrinsic that fails keeps its number and arguments, and a refused call its procedure and count, until the raise that
+compiled code makes next; the error object then names them, as the bytecode back end's does. `gc_error_who` and
+`gc_error_irritants` read them as `error-object-who` and `error-object-irritants` do.
+
+**`debug-info` and `debug-traceback`.** Compiled code calls `gc_debug(kind, count, site)` with the request's arguments below `sp`,
+as for `gc_intrinsic`. `kind` has bit 0 for `debug-traceback`, bit 1 for a request in tail position, and bit 2 for a spread request,
+whose last argument is a list of more. `site` is the request's entry, or `#f` for a tail request that does not spread. It returns
+the value, or `VALUES` with the list at `Window.values`. Level 0 of the running program is the request itself (`"[native]"`, line
+`-1`); level 1 is the frame that made it at `site`, or a gap when a tail request that does not spread replaced that frame. The
+levels go on through the call records as a trace does, and stay in the program that the request names: the running one, or a
+suspended coroutine, whose level 0 is its top record. The `f` option is refused (`out-of-range`).

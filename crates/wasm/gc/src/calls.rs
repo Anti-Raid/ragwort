@@ -1,4 +1,4 @@
-//! Calls of compiled procedures from inside an export, such as an expander's calls of macro transformers. See `ABI.md`,
+//! Calls of compiled procedures from inside an export, such as an expander's calls of macro transformers. See `docs/wasm-abi/compiled-programs-and-loading.md`,
 //! section 4.19.
 //!
 //! An export holds the runtime while it runs, so compiled code that it ran could not call the runtime's exports. An export

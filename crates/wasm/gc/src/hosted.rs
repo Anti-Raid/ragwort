@@ -2,7 +2,7 @@
 //! [`Remote`] that asks the real host through the import `ragwort.host_object`. The arena caches what it reads, as for the VM's
 //! external tables, so the host sees a key once until a program writes it or the cache limit pushes it out. Nothing of the
 //! host's data is copied up front.
-//! See `ABI.md`, section 4.10.
+//! See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 //!
 //! The import runs inside the mutation of the export that reads the table. Each such export asks [`room`](crate::room)
 //! before the access and nothing after it, so a collection never repeats a question to the host.
@@ -282,7 +282,7 @@ pub(crate) fn settle_work(mc: &Mutation<'_>) -> Result<(), i32> {
 }
 
 /// Text that the host keeps, read into the runtime the first time an operation needs its characters. Until then its length
-/// and character count, which the host gave, answer for it. See `ABI.md`, section 4.10.
+/// and character count, which the host gave, answer for it. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 struct RemoteText {
     handle: Handle,
     bytes: usize,
@@ -437,7 +437,7 @@ pub fn string_host_text(value: u64) -> u64 {
 }
 
 /// Returns the handle of the host's text that the string `value` is a part of, with the start and length of the part. It
-/// reads the fields that a host may read in place instead. See `ABI.md`, section 4.10.
+/// reads the fields that a host may read in place instead. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 fn remote_part(mc: &Mutation<'_>, value: u64) -> Option<(u64, usize, usize)> {
     let strings = Strings::new(mc);
     let string = strings.string(Value::from_bits(value))?;

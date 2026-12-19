@@ -72,7 +72,7 @@ fn compile(source: &str) -> (Compiled, u32) {
 #[test]
 fn an_epoch_interrupt_mid_run_breaks_the_runtime_and_a_new_one_runs() {
     let engine = Wasmtime::with_limits(false, true).expect("an engine with epochs");
-    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm")).expect("the runtime asset");
+    let bytes = crate::runtime_asset();
     let runtime_module = engine.load(&bytes).expect("the runtime compiles");
     TICKED.with(|ticked| *ticked.borrow_mut() = Some(engine.engine().clone()));
 
@@ -118,7 +118,7 @@ fn an_epoch_interrupt_mid_run_breaks_the_runtime_and_a_new_one_runs() {
 #[test]
 fn a_trap_in_an_export_that_the_host_calls_breaks_the_runtime() {
     let engine = Wasmtime::with_limits(true, false).expect("an engine with fuel");
-    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm")).expect("the runtime asset");
+    let bytes = crate::runtime_asset();
     let module = engine.load(&bytes).expect("the runtime compiles");
     let mut runtime = WasmRuntime::with_module(&engine, &module, 1 << 24, HostDispatch::NONE).expect("the runtime starts");
     let made = runtime

@@ -1,6 +1,6 @@
 //! Tables and vectors that the host keeps, on the wasm runtime. The runtime makes each one an external table or vector of its
 //! arena, caches what it reads as the VM does, and asks the host on a miss through the import `ragwort.host_object`, which
-//! [`host_object`] runs. See `ABI.md`, section 4.10.
+//! [`host_object`] runs. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 //!
 //! The objects live in [`HostObjects`], apart from [`HostState`](crate::HostState), so the runtime can ask about them while a
 //! host call holds the state.
@@ -13,7 +13,7 @@ use ragwort_common_core::host::{HostOut, HostTable, HostText, HostVector, Key};
 
 use ragwort_wasm_layout::host_object::*;
 
-// The runtime's status codes that an access fails with. See `ABI.md`, section 2.
+// The runtime's status codes that an access fails with. See `docs/wasm-abi/values-and-errors.md`, section 2.
 use ragwort_wasm_layout::{ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE};
 
 /// The bit that marks a handle of [`HostObjects`], so a dead handle finds its owner. Handles of plain external references

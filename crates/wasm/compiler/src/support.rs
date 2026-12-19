@@ -1,6 +1,6 @@
 //! The support module: the resume functions that the runtime writes into records, the entry exports that a host calls to
 //! run compiled code, and `continue_run`. A host instantiates it once for each runtime, before any compiled module, and
-//! calls its `init`. See `ABI.md`, section 4.15.
+//! calls its `init`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 //!
 //! Its functions sit in the shared funcref table from its table base, in [`Support`] order. `init` tells the runtime that
 //! base with `gc_set_support`.

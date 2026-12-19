@@ -1,5 +1,5 @@
 //! Continuation records on a segment, and the control calls that read and write them: captures, throws, raises, the
-//! winders that a jump runs, continuation marks and multiple values. See `ABI.md`, section 4.15.
+//! winders that a jump runs, continuation marks and multiple values. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 //!
 //! Every control call that moves control returns the byte offset of a record, with the value to return into it in the
 //! window's `value`. Compiled code then returns that value into the record, as for an ordinary return. A Scheme error in
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use ragwort_common_core::Fault;
 use ragwort_common_core::equal::STEP_WORK;
-use ragwort_common_core::failure::Failure;
+use ragwort_common_core::failure::{Failure, Operation};
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::objects::Condition;
 use ragwort_common_types::gc::raw::Raw;
@@ -20,7 +20,7 @@ use ragwort_wasm_layout::{
     APPLY_RECORD_SLOTS, ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, ContinuationKind,
     ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, JumpKind, KINDS, PARAMS_MAX, RECORD_HEADER_SLOTS,
     RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
-    RECORD_SLOTS_SHIFT, RecordKind, START_RECORD_SLOTS, Support,
+    RECORD_SLOTS_SHIFT, RECORD_TAIL, RecordKind, START_RECORD_SLOTS, Support,
 };
 
 use super::{LOW_HALF, SLOT, Stacks, report};
@@ -35,6 +35,9 @@ use crate::{
 #[cfg(test)]
 #[path = "tests/records.rs"]
 mod tests;
+
+#[path = "debug.rs"]
+pub mod debug;
 
 /// Bytes assumed for each object that a control call makes.
 const MADE: usize = 64;
@@ -55,7 +58,13 @@ thread_local! {
     static GUARDS: RefCell<HashMap<u32, Guard>> = RefCell::new(HashMap::new());
     /// The fault of the last [`call_target`] or [`apply_target`] that refused its procedure.
     static REFUSED: Cell<Option<Fault>> = const { Cell::new(None) };
+    /// The procedure and the count of arguments of the last refused call, for the irritants of its error object. Compiled
+    /// code raises right after the refusal, with no collection between, so the bits stay valid.
+    static REFUSED_CALL: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
 }
+
+/// The bit of [`add_guard`]'s `winders` argument that says the guard opts out of tracebacks (`#:no-traceback`).
+const QUIET_GUARD: u32 = 1 << 31;
 
 /// The handler of the records that a guard covers.
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +73,8 @@ struct Guard {
     handler: u32,
     /// The slot of the record that holds the winders at the guard's start, if the guard saved them.
     winders: Option<usize>,
+    /// Whether a value that the guard catches gets a call trace when it is raised.
+    traced: bool,
 }
 
 /// Records `base` as the funcref-table index of the support module's first function. The runtime writes records that
@@ -88,14 +99,17 @@ fn support(which: Support) -> Result<u32, i32> {
 
 /// Records that a raise reaching a record whose resume function is `resume` calls `handler` in its place, with the record
 /// and the raised value. `winders` is the slot of the record that holds the winders at the guard's start, or `0` if the
-/// guard did not save them. Stays through `gc_init`.
+/// guard did not save them. With bit 31 of `winders` set, the guard opts out of tracebacks: a value that it catches is
+/// raised with no call trace. Stays through `gc_init`.
 pub fn add_guard(resume: u32, handler: u32, winders: u32) -> i32 {
+    let traced = winders & QUIET_GUARD == 0;
+    let winders = winders & !QUIET_GUARD;
     let winders = if winders == 0 {
         None
     } else {
         Some(winders as usize)
     };
-    GUARDS.with(|guards| guards.borrow_mut().insert(resume, Guard { handler, winders }));
+    GUARDS.with(|guards| guards.borrow_mut().insert(resume, Guard { handler, winders, traced }));
     clear_error();
     OK
 }
@@ -122,6 +136,8 @@ struct Header {
     kind: RecordKind,
     /// The marks that a return into the record restores, if the record has them.
     marks: Option<u64>,
+    /// Whether tail calls replaced frames above the record ([`RECORD_TAIL`]).
+    tail: bool,
 }
 
 impl Header {
@@ -149,7 +165,7 @@ impl Header {
         } else {
             None
         };
-        Ok(Header { parent, resume: (link >> RECORD_RESUME_SHIFT) as u32, slots, kind, marks })
+        Ok(Header { parent, resume: (link >> RECORD_RESUME_SHIFT) as u32, slots, kind, marks, tail: link & RECORD_TAIL != 0 })
     }
 }
 
@@ -188,7 +204,7 @@ impl Delimiter {
 enum Landing<'gc> {
     /// The record at `at`, which a guard covers. A raise returns into it through `handler`, after the window shows
     /// `marks`, the marks of the frame that the record returns to, when they differ from the window's.
-    Guard { at: usize, handler: u32, winders: Value<'gc>, marks: Option<u64> },
+    Guard { at: usize, handler: u32, winders: Value<'gc>, marks: Option<u64>, traced: bool },
     /// The entry record at `at`, which a raise with no guard reaches.
     Uncaught { at: usize },
     /// The start record of the running coroutine, which a raise with no guard reaches.
@@ -252,10 +268,46 @@ struct Step<'gc> {
 
 /// Makes an error object for `fault`, as the VM raises it.
 fn fault_condition<'gc>(mc: &Mutation<'gc>, fault: Fault) -> Result<Value<'gc>, i32> {
+    blamed_condition(mc, fault, None, Value::NULL)
+}
+
+/// Makes an error object for `fault` that blames `operation`, given `irritants`.
+fn blamed_condition<'gc>(mc: &Mutation<'gc>, fault: Fault, operation: Option<Operation>, irritants: Value<'gc>) -> Result<Value<'gc>, i32> {
     note_allocated(MADE);
-    let failure = mc.frozen(Failure { fault, operation: None }).map_err(code)?;
-    let made = Condition::new(mc, failure, Value::VOID, Value::NULL, Value::FALSE).map_err(code)?;
+    let failure = mc.frozen(Failure { fault, operation }).map_err(code)?;
+    let made = Condition::new(mc, failure, Value::VOID, irritants, Value::FALSE).map_err(code)?;
     Ok(Value::object(mc, made))
+}
+
+/// Makes the error object that [`raise_fault`] raises for `code`, with the operation and the values that the fault came
+/// from when the runtime knows them: an intrinsic's own arguments, or the procedure and the count of a refused call.
+fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value<'gc>, i32> {
+    let fault = fault_of(code)?;
+    if code == REFUSED_FAULT {
+        if let Some((procedure, count)) = REFUSED_CALL.take() {
+            let procedure = Value::from_bits(procedure);
+            let pairs = Pairs::new(mc);
+            let irritants = if fault == Fault::Arity {
+                let count = Value::fixnum(i64::try_from(count).unwrap_or(i64::MAX)).unwrap_or(Value::FALSE);
+                pairs.list(&[procedure, count]).map_err(crate::code)?
+            } else {
+                pairs.list(&[procedure]).map_err(crate::code)?
+            };
+            return blamed_condition(mc, fault, None, irritants);
+        }
+        return fault_condition(mc, fault);
+    }
+    if code >= 0
+        && let Some((operation, arguments)) = crate::intrinsics::take_origin(fault)
+    {
+        let mut items = ScratchVec::new(mc);
+        for bits in arguments {
+            items.push(Value::from_bits(bits)).map_err(crate::code)?;
+        }
+        let irritants = Pairs::new(mc).list(&items).map_err(crate::code)?;
+        return blamed_condition(mc, fault, Some(Operation::Intrinsic(operation)), irritants);
+    }
+    fault_condition(mc, fault)
 }
 
 /// Makes a jump of `kind` to `target` that delivers `value`, with `list` when `value` is `VALUES`.
@@ -586,7 +638,9 @@ impl Stacks {
             } else if jump.kind(mc) == JumpKind::Close as u32 {
                 Landing::Closed { renew: jump.delivered(mc) }
             } else {
-                self.raise_landing(mc)?
+                let landing = self.raise_landing(mc)?;
+                self.trace_raise(mc, jump.target(mc), &landing)?;
+                landing
             };
             if let Landing::Refused(fault) = landing {
                 jump = make_raise(mc, fault_condition(mc, fault)?)?;
@@ -663,7 +717,7 @@ impl Stacks {
                 };
                 // A guard inside a winder that the raise leaves is passed over, as in the VM.
                 if Self::is_tail(mc, saved, winders)? {
-                    return Ok(Landing::Guard { at, handler: guard.handler, winders: saved, marks });
+                    return Ok(Landing::Guard { at, handler: guard.handler, winders: saved, marks, traced: guard.traced });
                 }
             }
             if header.marks.is_some() {
@@ -1004,7 +1058,7 @@ impl Begin {
                 make_jump(mc, JumpKind::Throw, Value::from_bits(k), value, list)
             }
             Begin::Raise(value) => make_raise(mc, Value::from_bits(value)),
-            Begin::Fault(code) => make_raise(mc, fault_condition(mc, fault_of(code)?)?),
+            Begin::Fault(code) => make_raise(mc, code_condition(mc, code)?),
             Begin::Resume(jump) => Value::from_bits(jump).downcast::<WasmJump>(mc).ok_or(ERR_TYPE),
         }
     }
@@ -1174,7 +1228,7 @@ pub fn set_winders(winders: u64) -> i32 {
     })
 }
 
-/// Sets continuation mark `key` to `value` for the running frame. See `ABI.md`, section 4.15.
+/// Sets continuation mark `key` to `value` for the running frame. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub fn set_mark(key: u64, value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
@@ -1234,7 +1288,7 @@ pub fn call_target(procedure: u64, count: u32) -> i32 {
                 Target::Function(func_idx, _) => i32::try_from(func_idx).unwrap_or(-2),
                 Target::Continuation if count == 1 => -1,
                 Target::Continuation => THROUGH_APPLY,
-                Target::Refused(fault) => refuse(fault),
+                Target::Refused(fault) => refuse_call(fault, procedure, count as usize),
             }
         })
     })
@@ -1264,7 +1318,7 @@ pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
             Ok(match resolve_target(mc, Value::from_bits(procedure), count) {
                 Target::Function(func_idx, takes) => pack_apply_target(func_idx, takes),
                 Target::Continuation => -1,
-                Target::Refused(fault) => i64::from(refuse(fault)),
+                Target::Refused(fault) => i64::from(refuse_call(fault, procedure, count)),
             })
         });
         match result {
@@ -1545,6 +1599,14 @@ const APPLY_LISTED: i64 = 1 << 40;
 /// Notes `fault` as the reason a call cannot happen, and returns `-2`.
 fn refuse(fault: Fault) -> i32 {
     REFUSED.set(Some(fault));
+    REFUSED_CALL.set(None);
+    -2
+}
+
+/// Notes `fault` as the reason a call of `procedure` with `count` arguments cannot happen, and returns `-2`.
+fn refuse_call(fault: Fault, procedure: u64, count: usize) -> i32 {
+    REFUSED.set(Some(fault));
+    REFUSED_CALL.set(Some((procedure, count)));
     -2
 }
 

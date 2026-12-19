@@ -1,0 +1,175 @@
+# Coroutines, records and calls
+
+Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those of the index.
+
+### 4.4 Coroutine segmented stacks
+
+Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through a single 56-byte `#[repr(C)]` `Window` at `gc_stack_window()`:
+
+| Byte offset | Field | Wasm type | Meaning |
+| --- | --- | --- | --- |
+| `+0` | `base` | `u32` | Linear-memory byte address of slot `0` of the active segment. |
+| `+4` | `end` | `u32` | Byte address one past the last slot (`base + capacity * 8`). |
+| `+8` | `sp` | `u32` | Current stack-top byte address (`base <= sp <= end`, 8-byte aligned). |
+| `+12` | `frame` | `u32` | Byte offset from `base` of the top continuation record (4.15). |
+| `+16` | `marks` | `u64` value | The running program's continuation marks: a list of `(key . value)` pairs, innermost first. |
+| `+24` | `winders` | `u64` value | The running program's winders: a chain of `WasmWinder`s, innermost first, or `()`. |
+| `+32` | `values` | `u64` value | The list of values that goes with a returned `VALUES`. |
+| `+40` | `value` | `u64` value | The value that a control call leaves for compiled code to return into the record whose offset it returns. |
+| `+48` | `pause_at` | `u64` | Compiled code pauses at a charge that would leave less work than this (4.15). |
+
+Compiled code writes the four values with no barrier: the runtime keeps them in root slots from one step boundary to the next. A switch saves and restores `frame`, `marks` and `winders` for each coroutine.
+
+**Coroutine states:**
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `CORO_NEW` | `0` | Created, never resumed yet. |
+| `CORO_RUNNING` | `1` | Currently running (or on the active resume chain). |
+| `CORO_SUSPENDED` | `2` | Yielded via `gc_coroutine_suspend`. |
+| `CORO_DEAD` | `3` | Its body returned normally (or was unwound by `gc_unwind_run`). |
+| `CORO_FAILED` | `4` | An uncaught raise left it. |
+
+**Compiled-code contract:**
+- Each slot is 8 bytes (`u64` `Value`). Check `sp + needed > end` before writing and call `gc_stack_grow(slots)` if needed. `gc_stack_grow` never collects, so values held in Wasm locals survive it.
+- Every word in `[base, sp)` **must** be either a valid Ragwort `Value` or an even `u64` (fixnum / non-pointer) so the GC can trace it safely. A record's header words are even (4.15).
+- Store record links as **byte offsets from `base`**, never raw linear-memory addresses: both `gc_stack_grow` and moving GC relocate the segment.
+- Before `gc_end_step`, every Wasm function has returned to the host (a pause, 4.15), and `Window.sp` is current.
+- Before any call that may allocate, store the live values below `sp` and write `Window.sp`: collections inside a step are always on (see 4.2).
+- Re-read `base` and `end` after `gc_begin_step`, `gc_stack_grow`, every control call (4.15), `gc_intrinsic` and `ragwort.host_call`: the segment may have moved or switched. Offsets from `base` stay valid.
+- `gc_intrinsic` (4.8) and `ragwort.host_call` (4.9) take their arguments from the top of the segment and leave their results there.
+- Main program starts with a 2048-slot segment. New coroutines default to 128 slots (`slots == 0`, minimum 8 slots).
+
+**Host values.** There is always a current stack: the running coroutine's segment, or the main stack when no coroutine runs. The window shows it. The host keeps the values that it holds inside a step on it, as Lua and Luau keep a C function's values on the current thread's stack:
+
+- To keep a value, the host writes it at `sp` and raises `sp` past it, calling `gc_stack_grow(slots)` first if it would pass `end`. A value that is not an object (its tag is not `OBJECT_TAG`) needs no slot. A collection inside the step keeps every slot below `sp` (4.2).
+- To drop values, it lowers `sp` by as many slots, last kept first. Values are dropped in the order opposite to the one they were kept in.
+- A host call (4.9) keeps its values above the `sp` that compiled code left, and lowers `sp` back to it before it returns, so compiled code finds `sp` where it left it. A host call that yields to the host (4.17) drops its values first, as it returns.
+- A run that the host starts goes on above the values that the host held before it: its entry record and frames are above them, and a capture stops at the innermost entry or start record (4.15), so no continuation holds a host value. When the run ends, its frames are gone and the host's values are on top again.
+- A run that pauses keeps its frames on the stack. The host drops what it kept since the pause before it calls `continue_run`, since the run's frames would return below those values and write over them; `ragwort-wasm-host` refuses to go on with `Fault::NotPending` otherwise. The values that the host held before the run stay below its frames until it ends.
+- A step's values are of no use after it, so the host drops them before `gc_end_step` (those above a paused run's frames).
+
+**Lazy writes (optional).** Only an export call collects, so a value needs its slot only from the host's next export call on. `ragwort-wasm-host` keeps the values of a host call in a list of its own and writes them, and `sp`, right before each export call; a call that makes no export call writes nothing. Outside a host call it writes each value at once, since compiled code may run next. A host may also write each value when it gets it.
+
+**Lazy drops (optional).** Dropping values may wait too: slots above the values still held but below `sp` only keep their values a little longer. `ragwort-wasm-host` drops by counting, and writes nothing until the next write of values, which reuses the slots, or until code that reads `sp` comes next: the compiled code that a host call returns to, a run that the host starts, and the export that a `ragwort.host_code` call returns to (4.19). Then it lowers `sp` past them.
+
+### 4.8 Intrinsics
+
+The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code. The VM runs the same intrinsics. Each has a number: its position in the `Intrinsic` enum.
+
+**Call.** Compiled code stores the arguments in order at `Window.sp` (4.4), raises `sp` past them, and calls `gc_intrinsic(op, count)`, with no call for the stores. If `sp + count * 8 > end`, it calls `gc_stack_grow(count)` first and reads `Window` again. `op` is the intrinsic's number, from the index below. The call lowers `sp` by `count` whether it succeeds or fails, and the segment keeps the arguments through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
+
+**Refusals.** Nothing runs when:
+
+- fewer than `count` slots are in use below `sp`: `ERR_OUT_OF_BOUNDS`, and `sp` stays;
+- the intrinsic does not exist: fault `malformed`;
+- the arity refuses `count`: fault `arity`.
+
+**Faults.** A failed operation returns `ERROR_SENTINEL` with its status in the last-error word. If `gc_stack_grow` fails, `FastPaths::intrinsic_call` returns `ERROR_SENTINEL`, and the word holds the status of the growth. `gc_last_fault()` returns its fault as an index into `ragwort_common_core::Fault::KINDS`, or `-1` when the call did not fail with a fault.
+
+**Work.** The operation pays from the shared allowance (4.3): whole units of `PER_FUEL` as fuel, and the rest as work, as in a run of the VM. If the operation spends more than is left, its result stands and the allowance becomes `0`. An operation that runs out fails with `ERR_OUT_OF_WORK`.
+
+**Collections.** The call asks for room for a small allocation before it runs, and collects first when the arena needs it. The operation itself never asks, so one call that allocates a lot can draw on the reserve; the next call asks for what it took.
+
+**Index.** A compiler finds numbers in the index of intrinsics: the `ragwort.intrinsics` custom section of the runtime module, or the same bytes at `gc_intrinsic_index()`. `ragwort_common_intrinsics::IntrinsicIndex` reads and writes the format (format 3). It lists the intrinsics in the order of their numbers, with each one's name, encoded arity, traits, and the kind facts a compiler may use (`returns`, `makes`, `needs`, `test`). An arity of `Shape::EVEN` means an even count. The layout stamp (4.6) covers the index's hash.
+
+### 4.15 Continuation records and the calling convention
+
+Compiled code keeps its continuation in **records** on the running segment, not on the Wasm stack. A call that may switch, capture, raise, pause or set a mark is a **continuation call**: the caller writes a record of its live values at `sp` and makes a tail call. A return is a tail call into the function that the top record names. So the Wasm stack never grows with the depth of the program, and a switch or a capture costs the same at any depth. `ragwort-wasm-compiler` emits every sequence below (`Convention`) and the support module. Every name in this section is a fact of the layout JSON (4.6).
+
+**Record layout.** A record starts at an 8-byte-aligned offset `R` from `base` and holds `record.header_slots` (3) header words, then its values from slot `record.header_slots`:
+
+| Word | Contents |
+| --- | --- |
+| `record.link` (`+0`) | `parent \| marked \| resume << record.resume_shift`. `parent` (masked by `record.parent_mask`) is the offset of the record below; `marked` is `record.marked` (2); `resume` is the funcref-table index of the record's resume function. |
+| `record.size` (`+8`) | `slots << record.slots_shift \| kind << record.kind_shift`: the record's slots, header included, and its kind (`record_kind.call` 0, `record_kind.entry` 1, `record_kind.start` 2, `record_kind.host_entry` 3). |
+| `record.marks` (`+16`) | The marks that a return into the record restores. Read only when `marked` is set. |
+
+**Tail calls.** Bit `record.tail` (4) of a link word says that calls in tail position replaced frames above the record. Compiled
+code sets it on the top record (`Window.frame`) before each tail call of a procedure, a host call, `apply`, `with-mark` or a
+continuation request; a record that a call writes starts without it. Tracebacks and `debug-info` show a gap there (4.21). The bit
+lies below the parent offset and above the fixnum bit, so a collection still reads the word as a fixnum.
+
+Both header words are even, so a collection reads them as fixnums. The window's `frame` is the offset of the top record. Every record below `frame` is reachable by following `parent`. The first record below the top that is not a call is the **delimiter**: the run's entry record or the running coroutine's start record.
+
+**Function types.** A procedure of `n` arguments has type `(this: i64, args: i64 × n) -> i64`, for `n` up to `params_max` (6); a call of more arguments goes through `Apply` (4.16). A resume function has type `(record: i32, value: i64) -> i64`. Every function that a record or a closure names is in the shared table.
+
+**Shared table.** Every module imports one `funcref` table as `env.table`, and the `i32` global `env.table_base`, the index of its first function. An active element segment at `table_base` places its functions. The host instantiates the support module first and calls its `init`, which loads the runtime's addresses and calls `gc_set_support(table_base)`; the runtime then writes records that return into the support functions at `table_base + support.<name>`. Each compiled module's own `init` loads its addresses and registers its guards.
+
+**Continuation call.** If `sp + slots * 8 > end`, call `gc_stack_grow(slots)` (a failure returns `ERROR_SENTINEL`). Write the record at `sp` with `parent = frame`, set `frame = sp - base` and `sp += slots * 8`, then `return_call` the callee. A **native call**, a plain Wasm `call`, writes nothing; it is only for callees that never switch, capture, pause or set a mark. A native callee that raises returns `ERROR_SENTINEL` instead, and its caller raises in its own place (4.18).
+
+**Return.** To return `v`: read the record `R = frame`, set `frame = parent`, and when `marked` is set copy `record.marks` to `Window.marks`; then `return_call_indirect` the record's resume function with `(R, v)`. The **resume function** reads its values from the record, then lowers `sp` to `base + R`. It must lower `sp` before it writes a record or makes a control call; until then the record stays below `sp`, so a collection inside the step keeps its values.
+
+**Control calls.** `gc_coroutine_resume`, `gc_coroutine_suspend`, `gc_coroutine_finish`, `gc_throw`, `gc_raise`, `gc_raise_fault` and `gc_jump` return the offset of a record that they made the top record, with the value to deliver at `Window.value`. Compiled code returns that value into the record, as for an ordinary return. A Scheme error inside the call, such as resuming a dead coroutine, becomes a raise, so the record is then a guard's. A negative result is a fatal status: compiled code returns `ERROR_SENTINEL`, and the host calls `gc_unwind_run`.
+
+**Entry.** The support module exports `enter_n(function: i32, this: i64, args: i64 × n) -> i64` for `n` up to `params_max`. It writes an entry record of kind `entry` (`record.entry_slots`; slot `record.entry_winders` holds `Window.winders`), marked with the current marks, whose resume is `ReturnToHost`; sets `marks` and `winders` to `()`; and tail-calls the function. `ReturnToHost` restores the winders, lowers `sp` and returns the value to the host. A run that the host enters inside a host call nests: its entry record sits above the outer run's records.
+
+**Coroutines.** `gc_make_coroutine(body, slots)` writes a start record (`record.start_slots`, the body at slot `record.start_body`) at offset `0` of the new segment, whose resume is `Start`. The first resume returns its value into it: `Start` rewrites the record's resume to `Finish`, keeps the record, and calls the body with the value. When the body returns, `Finish` calls `gc_coroutine_finish` with the value. `gc_coroutine_resume(co, v)`, `gc_coroutine_suspend(v)` and `gc_coroutine_finish(v)` save the leaving program's `sp`, `frame`, marks and winders, show the other's, and return its `frame` with `v` at `Window.value`. A resume of a coroutine that is running or dead raises `not-pending`; a suspend in the main program raises `no-coroutine`.
+
+**Captures.** `gc_capture(kind)` makes a continuation of the code that returns into the top record, which the caller wrote first; the caller then calls the procedure with it as a tail call.
+
+| `continuation_kind` | Scheme | What `gc_capture` does |
+| --- | --- | --- |
+| `full` (0) | `call/cc` | Copies the records above the delimiter, with the marks and winders. |
+| `one_shot` (1) | `call/1cc` | Copies nothing: the records stay where they are and the continuation owns them. Writes an escape record above the caller's, so the return of `call/1cc` uses the continuation. |
+| `escape` (2) | `call/ec` | Copies nothing, and writes an escape record (`record.escape_slots`, the continuation at `record.escape_continuation`) whose resume, `EscapeExit`, marks the continuation used when `call/ec` returns. |
+
+`gc_throw(k, v)` runs the winders between here and `k`, then:
+
+- for `full`, replaces the records above the **running** program's delimiter with a copy of `k`'s, fixes their parents, shows `k`'s marks, and returns `v` into `k`'s top record. A continuation captured in coroutine A and thrown while coroutine B (or the main program) runs replaces B's records up to B's base: it does not switch to A, and A stays as it was. When the copied records have all returned, the last one returns into B's start record, which finishes B with the value, or into the run's entry record, which returns it to the host. The bytecode VM does the same (its `go_to` clears the current task's chain to its base and installs the continuation there);
+- for `escape`, checks in O(1) that the escape record is still at its offset in the coroutine that made it, cuts the stack to it, and returns `v` into it;
+- for `one_shot`, does what `escape` does when the escape record is still there, so its return uses the continuation. Otherwise a jump cut the records, and the runtime copied them first (below), so the throw installs that copy as for `full` and the continuation is used. Thrown from another coroutine, it installs a copy of the owner's records and is used, so the owner's own records raise `continuation-used` when the owner resumes into them.
+
+**One-shot records.** The runtime keeps the one-shot continuations of each program whose escape records may still be on its stack, in a chain from the newest (`WasmContinuation.below`, the head saved per coroutine in `WasmCoroutine.one_shot`). A throw, raise or `gc_unwind_run` that cuts the stack below an escape record in the chain first copies that continuation's records into `WasmContinuation.copy`, charging work for each slot, so a capture costs O(1) and only a cut pays for the copy. `EscapeExit` calls `gc_escape_done(k, record)`, which drops `k` from the chain; when a throw already used `k`, the return is refused and `EscapeExit` raises `continuation-used`.
+
+A used one-shot continuation, an escape continuation whose `call/ec` returned, and a throw to something that is no procedure raise (`continuation-used`, `not-procedure`). With `v` `VALUES`, `Window.values` goes along. A continuation called with one argument throws it; called with none or several, it throws them as `VALUES` through `Apply`, so `(k 1 2)` delivers two values, as in the VM. There are no prompts: a continuation is delimited only by its run or its coroutine.
+
+**Winders.** `Window.winders` is the running program's chain: either linked `WasmWinder` nodes or a Scheme list of `(WasmWinder . parent)` pairs (as `prelude/dynamic-wind.rg` builds with `make-winder` and `cons`). `gc_set_winders(winders)` validates the chain and installs it in `Window.winders`. A jump (a throw or a raise) runs the thunks between the current chain and the target's: the `after`s of the winders that the target lacks, innermost first, then the `before`s of the winders that the current chain lacks, outermost first. Each thunk runs on top of the stack, with the winders outside its winder: the runtime writes a wind record (`record.wind_slots`: the jump at `record.wind_jump`, the winders after the thunk at `record.wind_winders`), and above it an apply record (`record.apply_slots`: the thunk at `record.apply_procedure`, the arguments at `record.apply_arguments`), and returns the apply record's offset. `Apply` calls the thunk; when it returns into the wind record, `Wind` sets the winders and calls `gc_jump`, which takes the next step. The jump finds its target again at each step, so a thunk that escapes or raises abandons it.
+
+**Raises and guards.** Compiled code registers each guard once with `gc_add_guard(resume, handler, winders_slot)`: a raise that reaches a record whose resume is `resume` calls `handler` in its place. `winders_slot`, when not `0`, is the record slot that holds the winders at the guard's start. `gc_raise(v)` walks the records from the top and takes the first guard whose winders are the current chain or a tail of it; a guard inside a winder that the raise is leaving is passed over, as in the VM. It runs the winders down to the guard's, rewrites the guard record's resume to `handler`, cuts the stack to it, and returns `v` into it. With no guard before the delimiter:
+
+- an entry record: its resume becomes `RaiseToHost`, which restores the winders and returns `ERROR_SENTINEL` with `STATUS_RAISED`, the value at `Window.value`;
+- a start record: the coroutine dies, and the raise goes on in its resumer.
+
+**Faults.** A runtime call that fails returns `ERROR_SENTINEL` and a status. Compiled code raises it with `gc_raise_fault(status)`, which makes the error object that the VM raises for the same fault: the intrinsic's own fault after `gc_intrinsic`, or `wrong-type`, `out-of-range`, `immutable`... for a status. `gc_raise_fault(-(kind + 2))` raises the fault of index `kind` in `Fault::KINDS` (for `value-count`, `arity`...), and `gc_raise_fault(-1)` the fault of the last refused `gc_call_target`. A fault that no guard may catch (`out-of-memory`, `out-of-fuel`) is fatal instead.
+
+**Marks.** `Window.marks` holds the running program's marks. A frame's own marks lie above the marks saved in its top record, or above `()` when the top record is an entry or start record. `gc_set_mark(key, value)` replaces the frame's own mark for `key` (by identity) or adds one, so a loop that sets a mark in tail position runs in constant space; the first mark that a frame sets saves the old marks in its top call record and sets `marked`. A return restores them, so a callee's marks end with it. `gc_mark_value(key, default)` returns the nearest mark. A capture keeps the marks and a throw restores them; each coroutine has its own, and a run starts with none.
+
+**Values.** A function returns several values as `VALUES` (`value.values`) with their list at `Window.values`. A place that reads one value checks for `VALUES` and raises `value-count`. `receive` and `collect` take `gc_values_list(v)`: the list for `VALUES`, else `(v)`.
+
+**Step boundaries.** Objects move only between steps, and only after every Wasm function has returned to the host. Compiled code charges its work at `gc_work_addr`. A charge that would leave less than `Window.pause_at` writes a record of the live values, sets the last-error word to `STATUS_PAUSED` and returns `ERROR_SENTINEL` to the host. The host reaches a boundary, sets the next slice with `gc_set_pause(gc_work_left() - slice)`, and calls the support module's `continue_run`, which returns `#<void>` into the record. The resume functions read their values from records, so a collection between them moves every value with its segment. `gc_unwind_run()` ends a run instead: it kills the coroutines the run entered and did not leave, and lowers `sp` and `frame` below its entry record, restoring the marks and winders of the code that entered.
+
+**Support functions**, at `table_base + support.<name>`:
+
+| Name | Index | Resume of |
+| --- | --- | --- |
+| `ReturnToHost` | 0 | An entry record. |
+| `RaiseToHost` | 1 | An entry record that a raise reached. |
+| `Start` | 2 | A new coroutine's start record. |
+| `Finish` | 3 | A start record whose body is running. |
+| `EscapeExit` | 4 | An escape record. |
+| `Wind` | 5 | A wind record. |
+| `Apply` | 6 | An apply record: calls its procedure with its list of arguments (4.16). |
+| `YieldToHost` | 7 | A `HostEntry` record that `co/yield` reached: returns `ERROR_SENTINEL` with `STATUS_YIELDED` (`12`) and the yielded values list at `Window.value`. |
+| `HostYieldToHost` | 8 | A `HostEntry` record that `Reply::HostYield` reached: returns `ERROR_SENTINEL` with `STATUS_HOST_YIELDED` (`13`) and the yielded values list at `Window.value`. |
+
+`gc_call_target(procedure, count)` gives the table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one argument (the call is a throw), `-3` for a call that goes through `Apply` (4.16), or `-2` when the call cannot happen (`gc_raise_fault(-1)` raises why).
+
+### 4.16 Arguments: optional parameters, rest lists, `case-lambda` and `apply`
+
+A closure's `arity` holds `required | (optional << arity.optional_shift) | (rest ? arity.rest : 0)`. Its function has `params = min(required + optional + rest, params_max)` parameters after `this`, of type `calls[params]`. A closure is **listed** when it has a rest list or more than `params_max` positional (`required + optional`) parameters: its last parameter takes the arguments after the first `params - 1` as a list. Omitted trailing optional parameters receive `Value::UNSUPPLIED`.
+
+- A call site that knows its callee calls it directly (4.18). One that does not first reads the procedure in place: a `WasmClosure` whose `wasm_closure.arity` word equals `count` takes exactly `count` parameters, so the call is a `return_call_indirect` of its `wasm_closure.func`. Any other procedure goes through `gc_call_target(procedure, count)`. A fixed-arity non-listed closure (or matching clause of a `WasmCaseClosure`) gives its table index. A listed closure, an optional-parameter closure, or a continuation called with a count other than one gives `-3`. The caller then calls `gc_apply(procedure, list)` with the list of its arguments (`gc_cons`, from the last), which writes an apply record and returns it with `#<void>` at `Window.value`, and returns into it.
+- A call of more than `params_max` arguments does the same without `gc_call_target`.
+- `Apply` calls `gc_apply_target(procedure, list)` in a loop:
+  - `>= 0`: `index | positional << 32 | listed << 40` for a closure or matching `WasmCaseClosure` clause (`Apply` pads omitted optional parameters with `Value::UNSUPPLIED`, and passes the remaining list when `listed` is set).
+  - `-1`: continuation throw (`Apply` throws the single item, or `VALUES` with the list at `Window.values`).
+  - `-2`: refused fault (`gc_raise_fault(-1)`).
+- `WasmCaseClosure` stores `(table_base, clauses: Member<WasmClauses>)` plus captured upvalues (`items Value`). `WasmClauses` is a position-independent constant holding packed `(rel_func_idx, arity)` entries in declaration order; `gc_call_target` and `gc_apply_target` pick the first clause that fits `count` and add `table_base`.
+
+### 4.17 Closing, resetting, `co/resume-error` and host yields
+
+- `co/close`: `gc_coroutine_close(co, #f)` closes a coroutine. If it is `CORO_NEW` or `CORO_SUSPENDED` with active winders, it enters `co` in state `CORO_CLOSING` (`5`), cuts its suspended body frames down to its `Start` record, and runs a `JumpKind::Close` jump to unwind all `after` winders innermost-first, then marks `co` `CORO_DEAD` and returns `#<void>` to the closer. `co/yield` raises `not-pending` while `CORO_CLOSING`.
+- `co/reset`: `gc_coroutine_close(co, thunk)` validates `thunk` is a procedure first, closes `co` as above, then re-initializes `co` as `CORO_NEW` with `thunk` on its segment and returns `co` (even if an `after` thunk raises an uncaught error, which still propagates to the caller).
+- `co/resume-error`: `gc_coroutine_resume_error(co, err)` switches onto pending `co` and raises `err` there, so `co`'s guards see it (an unstarted coroutine fails immediately without running its body).
+- Host yields and `Backend` coroutine control: the support module exports `enter_resume(co, val, values_list)`, `enter_raise_in(co, err)` (pushing a `RecordKind::HostEntry` record), and `enter_close(co)` (pushing `RecordKind::Entry`). When a host call inside a host-resumed coroutine returns `Reply::HostYield(values)` (`HOST_YIELD`), compiled code calls `gc_coroutine_host_yield(values)`, which saves the coroutine chain in state `CORO_WAITING` (`6`, linked via `WasmCoroutine.waiting`), rewrites the `HostEntry` record to `HostYieldToHost`, and returns `Ran::Yielded { values, host: true }`. A `co/yield` reaching `HostEntry` rewrites it to `YieldToHost` (`Ran::Yielded { values, host: false }`). `gc_coroutine_host_resume` and `gc_coroutine_host_resume_error` accept `CORO_WAITING` (rejoining down to the innermost waiting coroutine), while Scheme `co/resume` refuses `CORO_WAITING` with `not-pending` and `coroutine-state` reports `5` (`waiting`).

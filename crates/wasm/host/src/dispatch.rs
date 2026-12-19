@@ -1,4 +1,4 @@
-//! The imports that compiled code calls for a host call. See `ABI.md`, section 4.9.
+//! The imports that compiled code calls for a host call. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 //!
 //! - `ragwort.host` / `<name>` takes the arguments as `i64` parameters and returns `(status, first, second)`. Each host call
 //!   that takes exactly [`MAX_FLAT_HOST`] arguments or fewer has one ([`HostDispatch::run_typed`]).
@@ -103,7 +103,7 @@ impl HostDispatch {
     /// procedure and the list of its arguments. Words that a status does not use are 0. A fault returns [`HOST_FAULT`] and
     /// keeps the fault in `state`.
     ///
-    /// The arguments are kept in the scope for the call, so a collection during it keeps them.
+    /// The arguments are kept on the current stack for the call, so a collection during it keeps them.
     pub fn run_typed(&self, access: &mut dyn Access, state: &mut HostState, library: usize, entry: u16, args: &[u64]) -> (i32, i64, i64) {
         match self.reply_typed(access, state, library, entry, args) {
             Ok((status, first, second)) => (status, first as i64, second as i64),
@@ -122,12 +122,15 @@ impl HostDispatch {
         if !def.arity.takes(args.len()) {
             return Err(Fault::Arity);
         }
-        // The arguments wait with the values that the call holds, and are written to slots only before an export call.
-        let mark = state.scope.mark();
-        state.scope.hold_all(args);
+        // The arguments wait with the values that the call holds, and are written to the stack only before an export call.
+        let mark = state.held.mark();
+        state.held.hold_all(args);
         let reply = (lib.run)(entry, &mut WasmCx::new(access, state, Arguments::Given(args)));
-        // The reply goes back to compiled code with no export call in between, so it needs no slot.
-        state.scope.release(mark);
+        // The reply goes back to compiled code with no export call in between, so it needs no slot. Compiled code finds
+        // `sp` where it left it.
+        let mut calls = Calls { access: &mut *access, error_word: state.last_error_word };
+        calls.release(state, mark)?;
+        calls.settle(state)?;
         Ok(match reply? {
             Reply::Value(value) => (HOST_VALUE, value.bits(), 0),
             Reply::Raise(raised) => (HOST_RAISE, raised.bits(), 0),
@@ -185,10 +188,10 @@ impl HostDispatch {
             calls.status(Export::StackGrow, &[u64::from(reply_end - stack.used())])?;
         }
         // The arguments stay below `sp`, where collections find them.
-        let mark = state.scope.mark();
+        let mark = state.held.mark();
         let reply = (library.run)(entry, &mut WasmCx::new(calls.access, state, Arguments::Slots { first: base, count }));
-        state.scope.release(mark);
         let mut calls = Calls { access, error_word: state.last_error_word };
+        calls.release(state, mark)?;
         let (status, first, second) = match reply? {
             Reply::Value(value) => (HOST_VALUE, value, None),
             Reply::Raise(raised) => (HOST_RAISE, raised, None),
@@ -213,6 +216,8 @@ impl HostDispatch {
             top += 1;
         }
         stack.set_top(memory, window, top)?;
+        // Setting `sp` past the reply dropped the slots that the call released too.
+        state.held.take_owed();
         Ok(status)
     }
 

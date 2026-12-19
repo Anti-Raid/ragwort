@@ -9,7 +9,6 @@ use ragwort_wasm_layout::{
 use wasm_encoder::{CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module};
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
 
-const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
 
 /// The table base of the test module. The support module's functions sit below it.
 const TESTS_BASE: u32 = 16;
@@ -1093,7 +1092,7 @@ impl Linked {
         config.wasm_tail_call(true);
         config.consume_fuel(fuel.is_some());
         let engine = Engine::new(&config).expect("an engine");
-        let runtime_module = wasmtime::Module::new(&engine, std::fs::read(RUNTIME).expect("the runtime asset")).expect("the runtime compiles");
+        let runtime_module = wasmtime::Module::new(&engine, crate::runtime_asset()).expect("the runtime compiles");
         let support_module = wasmtime::Module::new(&engine, SupportModule::bytes()).expect("the support module is valid");
         let test_module = wasmtime::Module::new(&engine, test_module()).expect("the test module is valid");
         let mut store = Store::new(&engine, ());

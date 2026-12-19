@@ -1,4 +1,4 @@
-//! The code generator: L5 to a module of compiled code. See `ABI.md`, section 4.18.
+//! The code generator: L5 to a module of compiled code. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 //!
 //! Each L5 function becomes one Wasm function for each of its regions (`flow`), and one resume function for each
 //! region head, which a pause record names. The first region of a function is its entry: the funcref table holds it at
@@ -26,9 +26,12 @@ use ragwort_common_types::syntax::{Syntax, SyntaxPart, SyntaxSpan};
 use ragwort_common_types::Wire;
 use ragwort_common_types::wire::Writer;
 use ragwort_common_types::table::{Shape, Table};
-use ragwort_common_types::vector::{AnyVector, Vectors};
+use ragwort_common_types::vector::{AnyVector, Vector, Vectors};
 use ragwort_common_core::{Fault, Request};
-use ragwort_common_core::objects::{self, Common, ModuleFields, StructFields, StructTypeFields, SyntaxPatternFields, SyntaxTemplateFields};
+use ragwort_common_core::objects::{
+    self, BoxFields, Common, ConditionFields, EphemeronTableFields, ModuleFields, StringBuilderFields, StructFields, StructTypeFields,
+    SyntaxPatternFields, SyntaxTemplateFields, WeakRefFields,
+};
 use ragwort_common_core::structs::{Structs, TypeFlags};
 use ragwort_wasm_layout::objects::{WasmClauses, WasmClausesFields};
 use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_FRAME, WINDOW_VALUES};
@@ -65,7 +68,17 @@ const ITEM_WORK: u64 = 16;
 const PROGRAM_MARK: i64 = 0x7761_736d;
 
 /// The items of a program value. See [`Compiled::to_value`].
-const PROGRAM_ITEMS: usize = 7;
+const PROGRAM_ITEMS: usize = 8;
+
+/// The items of a code cell, the shared code of the forms of one module that a compile inside the runtime made. See
+/// [`code_cell`].
+const CODE_CELL_ITEMS: usize = 3;
+/// The item of a code cell that holds the module's bytes, or `#f` until the module is finished.
+const CODE_BYTES: usize = 0;
+/// The item of a code cell that holds the funcref-table slots of the whole module.
+const CODE_TABLE_SIZE: usize = 1;
+/// The item of a code cell that holds the link number that the host gave the module, or `#f` until it is linked.
+const CODE_LINK: usize = 2;
 
 /// A runtime export that compiled code calls, besides the fast paths' and the convention's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,10 +94,15 @@ enum Extra {
     MakeCoroutine,
     ErrorIrritants,
     StackSpread,
+    RaiseSite,
+    AddSites,
+    Debug,
+    ErrorWho,
+    ErrorTraceback,
 }
 
 impl Extra {
-    const ALL: [Extra; 11] = [
+    const ALL: [Extra; 16] = [
         Extra::MakeCaseClosure,
         Extra::ClosureSet,
         Extra::ClosureGet,
@@ -96,6 +114,11 @@ impl Extra {
         Extra::MakeCoroutine,
         Extra::ErrorIrritants,
         Extra::StackSpread,
+        Extra::RaiseSite,
+        Extra::AddSites,
+        Extra::Debug,
+        Extra::ErrorWho,
+        Extra::ErrorTraceback,
     ];
 
     fn name(self) -> &'static str {
@@ -111,6 +134,11 @@ impl Extra {
             Extra::MakeCoroutine => "gc_make_coroutine",
             Extra::ErrorIrritants => "gc_error_irritants",
             Extra::StackSpread => "gc_stack_spread",
+            Extra::RaiseSite => "gc_raise_site",
+            Extra::AddSites => "gc_add_sites",
+            Extra::Debug => "gc_debug",
+            Extra::ErrorWho => "gc_error_who",
+            Extra::ErrorTraceback => "gc_error_traceback",
         }
     }
 
@@ -122,8 +150,11 @@ impl Extra {
             Extra::RootWindow | Extra::Running => &[],
             Extra::IntrinsicApply => &[ValType::I32, ValType::I32],
             Extra::ApplySpread => &[ValType::I64, ValType::I64],
-            Extra::SetWinders | Extra::ErrorIrritants => &[ValType::I64],
+            Extra::SetWinders | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
+            Extra::RaiseSite => &[ValType::I64, ValType::I32],
             Extra::StackSpread => &[ValType::I32],
+            Extra::AddSites => &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+            Extra::Debug => &[ValType::I32, ValType::I32, ValType::I64],
         }
     }
 
@@ -134,8 +165,13 @@ impl Extra {
             | Extra::IntrinsicApply
             | Extra::Running
             | Extra::MakeCoroutine
-            | Extra::ErrorIrritants => &[ValType::I64],
-            Extra::ClosureSet | Extra::RootWindow | Extra::ApplySpread | Extra::SetWinders | Extra::StackSpread => &[ValType::I32],
+            | Extra::ErrorIrritants
+            | Extra::Debug
+            | Extra::ErrorWho
+            | Extra::ErrorTraceback => &[ValType::I64],
+            Extra::ClosureSet | Extra::RootWindow | Extra::ApplySpread | Extra::SetWinders | Extra::StackSpread | Extra::RaiseSite | Extra::AddSites => {
+                &[ValType::I32]
+            }
         }
     }
 
@@ -145,7 +181,7 @@ impl Extra {
     }
 }
 
-/// A module of compiled code and what a host needs to load it. See `ABI.md`, section 4.18.
+/// A module of compiled code and what a host needs to load it. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compiled {
     /// The module's bytes.
@@ -158,8 +194,11 @@ pub struct Compiled {
     pub root: u32,
     /// The count of module variables that the code reads or writes: one more than the highest slot number.
     pub slots: u32,
-    /// The inline table-read cells that the module's `init` asks the runtime for. See `ABI.md`, section 4.12.
+    /// The inline table-read cells that the module's `init` asks the runtime for. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     pub cells: u32,
+    /// The form's number `k` in a module of several forms, whose `init` export is `init<k>`, or `None` for a module of one
+    /// form, whose export is `init`.
+    pub init: Option<u32>,
 }
 
 /// A constant that the loader makes in the runtime. Parts that are other constants come earlier in the list.
@@ -214,7 +253,7 @@ pub enum Constant {
     /// A `case-lambda` clause table: `(rel_func_offset, encoded_arity)` entries in declaration order.
     Clauses(Vec<(u32, u32)>),
     /// The variables of the library of this name, which the host registered with the runtime. Code reads them through the
-    /// library's own vector, so it sees later stores. See `ABI.md`, section 4.18.
+    /// library's own vector, so it sees later stores. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     Module(String),
     /// A scope of syntax objects. Syntax compares scopes by identity, so all forms of a module share the one of compiler-side `id`.
     SyntaxScope { id: u64 },
@@ -238,6 +277,19 @@ pub enum Constant {
     SyntaxPattern { shape: Vec<u8>, items: Vec<Part> },
     /// A template of `syntax`, as a pattern is.
     SyntaxTemplate { shape: Vec<u8>, items: Vec<Part> },
+    /// A box that holds the constant `value`. Every run of the code shares it, as on the VM.
+    Box(Part),
+    /// A weak reference to the constant `target`, or `None` for one whose object died: it gives `#nil`.
+    WeakRef(Option<Part>),
+    /// An ephemeron table with these keys and values.
+    EphemeronTable(Vec<(Part, Part)>),
+    /// A string builder that holds this text.
+    StringBuilder(String),
+    /// A string buffer that holds this text.
+    StringBuffer(String),
+    /// An error object: its failure as `Wire` writes it, its message, its irritants and its call trace.
+    Condition { failure: Vec<u8>, message: Part, irritants: Part, trace: Part },
+
 }
 
 /// The data of a library module that ran on the VM, for a runtime that runs code importing it. See
@@ -315,11 +367,36 @@ struct Constants<'gc> {
     /// The value of each constant, in the order of `list`.
     values: Vec<Value<'gc>>,
     index_of: HashMap<u64, u32>,
+    /// The site entry of each place that the form describes, by function index and site number. See
+    /// [`Constants::site_entry`].
+    sites: HashMap<(usize, u32), Value<'gc>>,
+    /// The site entries made so far, by the bits of their items, so places that describe the same levels share one entry.
+    entries: HashMap<Vec<u64>, Value<'gc>>,
 }
 
 impl<'gc> Constants<'gc> {
     fn new(live: bool) -> Constants<'gc> {
-        Constants { live, list: Vec::new(), values: Vec::new(), index_of: HashMap::new() }
+        Constants { live, list: Vec::new(), values: Vec::new(), index_of: HashMap::new(), sites: HashMap::new(), entries: HashMap::new() }
+    }
+
+    /// Returns the site entry of site `site` in function number `index` of the program, `function`, making it once.
+    /// Site 0 gives the entry of the function's definition.
+    fn site_entry(&mut self, mc: &Mutation<'gc>, origins: &ir::Origins<'gc>, index: usize, function: &l5::Function<'_, 'gc>, site: u32) -> Result<Value<'gc>, CompileError> {
+        if let Some(&entry) = self.sites.get(&(index, site)) {
+            return Ok(entry);
+        }
+        let items = site_levels(mc, origins, function, site)?;
+        let bits: Vec<u64> = items.iter().map(|item| item.to_bits()).collect();
+        let entry = match self.entries.get(&bits) {
+            Some(&shared) => shared,
+            None => {
+                let made = Vectors::new(mc).immutable_from_slice(&items).map_err(|_| CompileError::OutOfMemory)?.value(mc);
+                self.entries.insert(bits, made);
+                made
+            }
+        };
+        self.sites.insert((index, site), entry);
+        Ok(entry)
     }
 
     /// Returns the position of the object `root` in the list, adding it and its parts first.
@@ -336,40 +413,101 @@ impl<'gc> Constants<'gc> {
             return Ok(position);
         }
         // Parts go first, with an explicit stack. An entry is opened when its parts are pushed, and added once they are
-        // all in the list. A part that is open is its own ancestor: a cycle.
+        // all in the list. A part that is open is its own ancestor: a cycle. Each cycle is cut at one edge from an object
+        // that the loader can write after making it: that part then refers to a constant later in the list, which the loader
+        // writes once it has made every constant (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18). An object whose constant is made before such a
+        // part exists is made again at the end, so its constant names the part's position.
         let mut stack = vec![(root, false)];
         let mut open: HashSet<u64> = HashSet::new();
-        while let Some(&(value, opened)) = stack.last() {
-            let bits = value.to_bits();
-            if self.index_of.contains_key(&bits) {
-                stack.pop();
-                continue;
-            }
-            if opened {
-                let constant = self.constant(mc, value)?;
-                let position = u32::try_from(self.list.len()).map_err(|_| CompileError::TooManyConstants)?;
-                self.list.push(constant);
-                self.values.push(value);
-                self.index_of.insert(bits, position);
-                open.remove(&bits);
-                stack.pop();
-                continue;
-            }
-            open.insert(bits);
-            if let Some(top) = stack.last_mut() {
-                top.1 = true;
-            }
-            mc.spend_work(CONSTANT_WORK)?;
-            for part in parts_of(mc, value)? {
-                let part_bits = part.to_bits();
-                if !is_object(part_bits) || self.index_of.contains_key(&part_bits) {
+        let mut cuts: HashSet<(u64, u64)> = HashSet::new();
+        let mut owners: Vec<u64> = Vec::new();
+        let mut later: Vec<Value<'gc>> = Vec::new();
+        loop {
+            while let Some(&(value, opened)) = stack.last() {
+                let bits = value.to_bits();
+                if self.index_of.contains_key(&bits) {
+                    stack.pop();
                     continue;
                 }
-                if open.contains(&part_bits) {
-                    return Err(CompileError::NotYet("a cyclic constant"));
+                if opened {
+                    let constant = self.constant(mc, value)?;
+                    let position = u32::try_from(self.list.len()).map_err(|_| CompileError::TooManyConstants)?;
+                    self.list.push(constant);
+                    self.values.push(value);
+                    self.index_of.insert(bits, position);
+                    open.remove(&bits);
+                    stack.pop();
+                    continue;
                 }
-                stack.push((part, false));
+                open.insert(bits);
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
+                mc.spend_work(CONSTANT_WORK)?;
+                let mut unwound = false;
+                for part in parts_of(mc, value)? {
+                    let part_bits = part.to_bits();
+                    if !is_object(part_bits) || self.index_of.contains_key(&part_bits) || cuts.contains(&(bits, part_bits)) {
+                        continue;
+                    }
+                    if !open.contains(&part_bits) {
+                        stack.push((part, false));
+                        continue;
+                    }
+                    if fillable(mc, value, part) {
+                        cuts.insert((bits, part_bits));
+                        owners.push(bits);
+                        continue;
+                    }
+                    // The edge from `value` cannot be written later, so the cycle is cut at the nearest edge of the open path
+                    // from `part` that can. Everything opened after that edge's owner is closed again and comes back later.
+                    let path: Vec<usize> = (0..stack.len()).filter(|&at| stack[at].1).collect();
+                    let from = path.iter().position(|&at| stack[at].0.to_bits() == part_bits).ok_or(CompileError::InvalidIrFound("a cycle's start is not open"))?;
+                    let mut cut = None;
+                    for step in (from..path.len()).rev() {
+                        let owner = stack[path[step]].0;
+                        let child = match path.get(step + 1) {
+                            Some(&next) => stack[next].0,
+                            None => part,
+                        };
+                        if fillable(mc, owner, child) {
+                            cut = Some((path[step], owner, child));
+                            break;
+                        }
+                    }
+                    let Some((at, owner, child)) = cut else {
+                        return Err(CompileError::InvalidIrFound("a cycle through no object that the loader can write"));
+                    };
+                    cuts.insert((owner.to_bits(), child.to_bits()));
+                    owners.push(owner.to_bits());
+                    later.push(child);
+                    for (entry, entry_opened) in stack.drain(at..) {
+                        if entry_opened {
+                            open.remove(&entry.to_bits());
+                        }
+                    }
+                    stack.push((owner, false));
+                    unwound = true;
+                    break;
+                }
+                if unwound {
+                    continue;
+                }
             }
+            match later.pop() {
+                Some(next) => stack.push((next, false)),
+                None => break,
+            }
+        }
+        // The owners of cut edges are made again: every part has a position now.
+        let mut remade: HashSet<u64> = HashSet::new();
+        for owner in owners {
+            if !remade.insert(owner) {
+                continue;
+            }
+            let position = self.index_of.get(&owner).copied().ok_or(CompileError::InvalidIrFound("a filled constant missing"))?;
+            let value = self.values[position as usize];
+            self.list[position as usize] = self.constant(mc, value)?;
         }
         self.index_of.get(&root.to_bits()).copied().ok_or(CompileError::InvalidIrFound("constant root missing after indexing"))
     }
@@ -393,7 +531,11 @@ impl<'gc> Constants<'gc> {
     fn part(&self, value: Value<'_>) -> Part {
         let bits = value.to_bits();
         if is_object(bits) {
-            Part::Constant(self.index_of.get(&bits).copied().unwrap_or(0))
+            // A part not made yet is a cycle's, which the list's end fills: see `Constants::index`.
+            match self.index_of.get(&bits) {
+                Some(&position) => Part::Constant(position),
+                None => Part::Bits(Value::VOID.to_bits()),
+            }
         } else {
             Part::Bits(bits)
         }
@@ -525,8 +667,42 @@ impl<'gc> Constants<'gc> {
                 mc.spend_work(name.len() as u64)?;
                 Constant::Module(name)
             }
-            Object::Common(Common::Box(_) | Common::Condition(_) | Common::WeakRef(_) | Common::EphemeronTable(_) | Common::StringBuilder(_) | Common::StringBuffer(_))
-            | Object::Unsupported => return Err(CompileError::NotYet("a constant of this kind")),
+            Object::Common(Common::Box(made)) => Constant::Box(self.part(made.value(mc))),
+            Object::Common(Common::WeakRef(weak)) => match weak.target(mc) {
+                (Some(target), _) => Constant::WeakRef(Some(self.part(target))),
+                (None, objects::HELD) => Constant::WeakRef(None),
+                (None, _) => Constant::WeakRef(Some(self.part(weak.value(mc)))),
+            },
+            Object::Common(Common::EphemeronTable(table)) => {
+                let mut entries = Vec::new();
+                if let Some(head) = table.table(mc) {
+                    for (key, entry) in ragwort_common_types::gc::table::Table::<ragwort_common_types::gc::table::Ephemerons>::of(head).entries(mc) {
+                        mc.spend_work(ITEM_WORK)?;
+                        entries.push((self.part(key), self.part(entry)));
+                    }
+                }
+                Constant::EphemeronTable(entries)
+            }
+            Object::Common(Common::StringBuilder(builder)) => {
+                let builders = ragwort_common_core::builder::Builders(mc);
+                let length = builder.written(mc) as usize;
+                let text = builders.builder_to_string(builder, length, &mut CompileWork).map_err(fault_error)?;
+                Constant::StringBuilder(self.text_of(mc, text)?)
+            }
+            Object::Common(Common::StringBuffer(buffer)) => {
+                let text = ragwort_common_core::builder::Builders(mc).buffer_to_string(buffer, &mut CompileWork).map_err(fault_error)?;
+                Constant::StringBuffer(self.text_of(mc, text)?)
+            }
+            Object::Common(Common::Condition(condition)) => {
+                let failure = condition.failure(mc).ok_or(CompileError::InvalidIrFound("an error object without a failure"))?;
+                Constant::Condition {
+                    failure: self.wire(mc, failure)?,
+                    message: self.part(condition.message(mc)),
+                    irritants: self.part(condition.irritants(mc)),
+                    trace: self.part(condition.trace(mc)),
+                }
+            }
+            Object::Unsupported => return Err(CompileError::InvalidIrFound("a string cursor in L5 constant")),
             // 3D syntax is not allowed by the expander, so VM control/host objects (procedures, continuations,
             // coroutines, externals, etc.) should never appear in L5 constants.
             Object::Common(Common::Printer(_)) | Object::Other => {
@@ -593,6 +769,15 @@ impl<'gc> Constants<'gc> {
     }
 
     /// Returns the bytes that `Wire` writes for `shape`, charging compile work for each.
+    /// Returns the text of the string `value`, charging compile work for it.
+    fn text_of(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<String, CompileError> {
+        let strings = Strings::new(mc);
+        let string = strings.string(value).ok_or(CompileError::InvalidIrFound("the text of a builder is no string"))?;
+        let text = string::to_string(&strings, string);
+        mc.spend_work(text.len() as u64)?;
+        Ok(text)
+    }
+
     fn wire(&self, mc: &Mutation<'gc>, shape: &impl Wire) -> Result<Vec<u8>, CompileError> {
         let mut writer = Writer::new();
         shape.write(&mut writer);
@@ -739,9 +924,56 @@ fn parts_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Vec<Value<'gc>
             mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
             parts.extend((0..items.len()).map(|index| items.get(index)));
         }
+        Object::Common(Common::Box(made)) => parts.push(made.value(mc)),
+        Object::Common(Common::WeakRef(weak)) => match weak.target(mc) {
+            (Some(target), _) => parts.push(target),
+            (None, _) => parts.push(weak.value(mc)),
+        },
+        Object::Common(Common::EphemeronTable(table)) => {
+            if let Some(head) = table.table(mc) {
+                for (key, entry) in ragwort_common_types::gc::table::Table::<ragwort_common_types::gc::table::Ephemerons>::of(head).entries(mc) {
+                    mc.spend_work(ITEM_WORK)?;
+                    parts.extend([key, entry]);
+                }
+            }
+        }
+        Object::Common(Common::Condition(condition)) => parts.extend([condition.message(mc), condition.irritants(mc), condition.trace(mc)]),
         _ => {}
     }
     Ok(parts)
+}
+
+/// Returns whether the loader can write the part `part` of constant `value` after making it: an item of a vector, the value
+/// of a box, a key or value of a table or ephemeron table, a field of a struct, or the metadata of a struct type. Every cycle
+/// passes through one, as only those objects change after they are made.
+fn fillable<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, part: Value<'gc>) -> bool {
+    match Object::of(mc, value) {
+        Object::Vector(_) | Object::Table(_) | Object::Common(Common::Box(_) | Common::EphemeronTable(_)) => true,
+        Object::Common(Common::Struct(inst)) => {
+            let items = inst.items(mc);
+            (0..items.len()).any(|index| items.get(index).to_bits() == part.to_bits())
+        }
+        Object::Common(Common::StructType(st)) => Structs(mc).variant_of(st).is_none() && st.meta(mc).to_bits() == part.to_bits(),
+        _ => false,
+    }
+}
+
+/// Charges the work of reading a string builder or buffer at compile time to the compile's allowance.
+struct CompileWork;
+
+impl ragwort_common_core::builder::Meter for CompileWork {
+    fn spend_work(&mut self, mc: &Mutation<'_>, work: u64) -> Result<(), Fault> {
+        Ok(mc.spend_work(work)?)
+    }
+}
+
+/// Returns the compile error for a fault of compile-time work.
+fn fault_error(fault: Fault) -> CompileError {
+    if fault == Fault::OutOfFuel {
+        CompileError::OutOfFuel
+    } else {
+        CompileError::OutOfMemory
+    }
 }
 
 /// Adds the parts of the struct type `st` to `parts`: an enum variant's enum, an enum's names, or a plain type's name, parent,
@@ -775,6 +1007,52 @@ fn struct_type_parts<'gc>(mc: &Mutation<'gc>, st: Gc<'gc, objects::StructType>, 
         }
     }
     Ok(())
+}
+
+/// The units of compile work that each level of a site entry costs.
+const LEVEL_WORK: u64 = 16;
+
+/// Returns the items of the site entry of site `site` in `function`: the procedures inlined there, innermost first, then
+/// `function` itself, each as its name, source, offset and arity. See `ragwort_wasm_gc::coroutines::records::debug` and `docs/wasm-abi/compiled-programs-and-loading.md`,
+/// section 4.21. The positions follow the bytecode back end's tables, so tracebacks match.
+fn site_levels<'gc>(mc: &Mutation<'gc>, origins: &ir::Origins<'gc>, function: &l5::Function<'_, 'gc>, site: u32) -> Result<Vec<Value<'gc>>, CompileError> {
+    let described = function.id.map(|id| origins.get(id)).unwrap_or_default();
+    // The code of a top-level form has no lambda ID. Its name is void, so that a traceback can tell it apart from a procedure.
+    let name = match function.id {
+        Some(_) => described.name.unwrap_or(Value::FALSE),
+        None => Value::VOID,
+    };
+    let (own_source, own_offset) = described.at.map_or((Value::FALSE, 0), |at| (at.source, at.offset));
+    let mut items = Vec::new();
+    let (mut source, mut offset) = (own_source, own_offset);
+    if let Some(found) = origins.sites.get(site) {
+        (source, offset) = (found.at.source, found.at.offset);
+        let mut inlined = found.inlined;
+        // An inlined call has a higher number than the call that encloses it. A scope that breaks this rule ends the walk.
+        while let Some(scope) = (inlined as usize).checked_sub(1).and_then(|at| origins.sites.inlined.get(at)).copied() {
+            mc.spend_work(LEVEL_WORK)?;
+            items.extend([scope.name, source, fixnum(i64::from(offset))?, fixnum(-1)?]);
+            match origins.sites.get(scope.call) {
+                Some(call) if call.inlined < inlined => {
+                    (source, offset, inlined) = (call.at.source, call.at.offset, call.inlined);
+                }
+                _ => {
+                    (source, offset) = (own_source, own_offset);
+                    break;
+                }
+            }
+        }
+    }
+    let count = i64::try_from(function.params.len()).map_err(|_| CompileError::TooLarge)?;
+    let rest = i64::from(function.rest.is_some());
+    items.extend([name, source, fixnum(i64::from(offset))?, fixnum(count << 1 | rest)?]);
+    mc.spend_work(LEVEL_WORK)?;
+    Ok(items)
+}
+
+/// Returns the fixnum `number`.
+fn fixnum<'gc>(number: i64) -> Result<Value<'gc>, CompileError> {
+    Value::fixnum(number).ok_or(CompileError::TooLarge)
 }
 
 /// Where each function of the module goes.
@@ -815,7 +1093,7 @@ struct Plan {
 
 /// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.
 pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Compiled, CompileError> {
-    compile_with_values(mc, program, &[], false).map(|(compiled, _values)| compiled)
+    compile_with_values(mc, program, &ir::Origins::default(), &[], false).map(|(compiled, _values)| compiled)
 }
 
 /// Compiles `program` as [`compile`] does, and also returns the value of each constant, in the order of
@@ -823,6 +1101,7 @@ pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Resul
 fn compile_with_values<'gc>(
     mc: &Mutation<'gc>,
     program: &l5::Program<'_, 'gc>,
+    origins: &ir::Origins<'gc>,
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
     live: bool,
 ) -> Result<(Compiled, Vec<Value<'gc>>), CompileError> {
@@ -831,7 +1110,7 @@ fn compile_with_values<'gc>(
     } else {
         Builder::new()
     };
-    let (form, values) = builder.add_with_hosts(mc, program, "init", hosts, true)?;
+    let (form, values) = builder.add_with_hosts(mc, program, origins, "init", hosts, true)?;
     let linked = builder.finish();
     let compiled = Compiled {
         bytes: linked.bytes,
@@ -840,6 +1119,7 @@ fn compile_with_values<'gc>(
         root: form.root,
         slots: form.slots,
         cells: form.cells,
+        init: None,
     };
     Ok((compiled, values))
 }
@@ -908,14 +1188,15 @@ impl Prefix {
 ///
 /// With `into`, the form goes into that builder's module as its next form, and the program value holds no bytes: the
 /// module comes from [`Builder::finish`], and the value's `root` counts from that module's table base. The builder says then
-/// whether constants are live. Otherwise `live` says it: see [`Builder::live`].
+/// whether constants are live. Otherwise `live` says it: see [`Builder::live`]. With a [`Joining::cell`], the program value
+/// holds that code cell, which gets the module's bytes when the builder finishes.
 pub fn compile_form<'id, 'gc>(
     mc: &Mutation<'gc>,
     backend: &dyn BackendCompile,
     form: Lowered<'id, 'gc>,
     names: &mut ir::Origins<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
-    into: Option<&mut Builder>,
+    into: Option<Joining<'_, 'gc>>,
     live: bool,
 ) -> Result<ragwort_common_front::Compiled<'gc>, CompileError> {
     let trees = ragwort_common_alloc::Arena::new();
@@ -924,9 +1205,11 @@ pub fn compile_form<'id, 'gc>(
     Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
     pipeline.optimize_l5(mc, &mut program);
     let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
-    let (compiled, values) = if let Some(builder) = into {
-        let init = format!("init{}", builder.len());
-        let (form, values) = builder.add_with_hosts(mc, &program, &init, hosts, false)?;
+    let mut cell = None;
+    let (compiled, values) = if let Some(Joining { builder, cell: joined }) = into {
+        let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
+        let init = format!("init{number}");
+        let (form, values) = builder.add_with_hosts(mc, &program, names, &init, hosts, false)?;
         let compiled = Compiled {
             bytes: Vec::new(),
             constants: form.constants,
@@ -934,12 +1217,17 @@ pub fn compile_form<'id, 'gc>(
             root: form.root,
             slots: form.slots,
             cells: form.cells,
+            init: Some(number),
         };
+        cell = joined;
         (compiled, values)
     } else {
-        compile_with_values(mc, &program, hosts, live)?
+        compile_with_values(mc, &program, names, hosts, live)?
     };
-    let thunk = compiled.to_value(mc, &values)?;
+    let thunk = match cell {
+        Some(cell) => compiled.to_shared_value(mc, &values, cell)?,
+        None => compiled.to_value(mc, &values)?,
+    };
     let mut templates = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
         templates.push(Made { slot: snapshot.slot, inline: snapshot.inline, whole: snapshot.whole });
@@ -950,37 +1238,61 @@ pub fn compile_form<'id, 'gc>(
 impl Compiled {
     /// Returns the **program value** of the module, which holds it in the arena that compiled it: an immutable vector of a
     /// mark, the module's bytes as a bytevector, an immutable vector of the constants' values in order, `table_size`,
-    /// `root`, `slots` and `cells`. `values` are the constants' values, as the compile made them. The arena charges the
-    /// value's memory, and an image keeps it like any other value.
+    /// `root`, `slots`, `cells` and `init` (`-1` for `None`). `values` are the constants' values, as the compile made them.
+    /// The arena charges the value's memory, and an image keeps it like any other value.
     pub fn to_value<'gc>(&self, mc: &Mutation<'gc>, values: &[Value<'gc>]) -> Result<Value<'gc>, CompileError> {
         let bytes = Bytevectors::new(mc).from_slice(&self.bytes).map_err(|_| CompileError::OutOfMemory)?;
+        self.program_value(mc, values, bytes.value(mc))
+    }
+
+    /// Returns the program value of a form of a module that several forms share, as [`Compiled::to_value`] does, but with the
+    /// code cell `cell` ([`code_cell`]) where the bytes go. Every form of the module holds the same cell.
+    pub fn to_shared_value<'gc>(&self, mc: &Mutation<'gc>, values: &[Value<'gc>], cell: Value<'gc>) -> Result<Value<'gc>, CompileError> {
+        self.program_value(mc, values, cell)
+    }
+
+    /// Makes the program value whose item for the code is `code`.
+    fn program_value<'gc>(&self, mc: &Mutation<'gc>, values: &[Value<'gc>], code: Value<'gc>) -> Result<Value<'gc>, CompileError> {
         let vectors = Vectors::new(mc);
         let constants = vectors.immutable_from_slice(values).map_err(|_| CompileError::OutOfMemory)?;
         let mut items = Vec::with_capacity(PROGRAM_ITEMS);
         items.push(Value::fixnum(PROGRAM_MARK).ok_or(CompileError::OutOfMemory)?);
-        items.push(bytes.value(mc));
+        items.push(code);
         items.push(constants.value(mc));
         for number in [self.table_size, self.root, self.slots, self.cells] {
             items.push(Value::fixnum(i64::from(number)).ok_or(CompileError::OutOfMemory)?);
         }
+        let init = match self.init {
+            Some(number) => i64::from(number),
+            None => -1,
+        };
+        items.push(Value::fixnum(init).ok_or(CompileError::OutOfMemory)?);
         Ok(vectors.immutable_from_slice(&items).map_err(|_| CompileError::OutOfMemory)?.value(mc))
     }
 
     /// Reads back a program value that [`Compiled::to_value`] made. Returns `None` if `value` is no program value. Each
     /// constant costs compile work again, as when it was compiled.
     pub fn from_value<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Option<Compiled>, CompileError> {
-        let Some(ProgramValue { bytes, values, table_size, root, slots, cells }) = ProgramValue::of(mc, value) else { return Ok(None) };
+        let Some(ProgramValue { code, values, table_size, root, slots, cells, init }) = ProgramValue::of(mc, value) else { return Ok(None) };
+        // A form of a shared module is no program of its own to load.
+        let ProgramCode::Own(bytes) = code else { return Ok(None) };
         let numbers = [table_size, root, slots, cells];
+        // Every value has its position before any constant is made, so a cycle's part refers to a later one, as it did.
         let mut constants = Constants::new(false);
         for index in 0..values.len(mc) {
             let constant = values.get(mc, index).unwrap_or(Value::FALSE);
-            constants.index(mc, constant)?;
+            if !is_object(constant.to_bits()) {
+                return Ok(None);
+            }
+            constants.index_of.insert(constant.to_bits(), index as u32);
         }
-        if constants.list.len() != values.len(mc) {
-            return Ok(None);
+        for index in 0..values.len(mc) {
+            let constant = values.get(mc, index).unwrap_or(Value::FALSE);
+            mc.spend_work(CONSTANT_WORK)?;
+            constants.list.push(constants.constant(mc, constant)?);
         }
         let [table_size, root, slots, cells] = numbers;
-        Ok(Some(Compiled { bytes: bytes.to_vec(mc), constants: constants.list, table_size, root, slots, cells }))
+        Ok(Some(Compiled { bytes: bytes.to_vec(mc), constants: constants.list, table_size, root, slots, cells, init }))
     }
 }
 
@@ -989,12 +1301,23 @@ impl Compiled {
 /// are. See [`Builder::live`].
 #[derive(Clone, Copy)]
 pub struct ProgramValue<'gc> {
-    pub bytes: AnyBytevector<'gc>,
+    pub code: ProgramCode<'gc>,
     pub values: AnyVector<'gc>,
     pub table_size: u32,
     pub root: u32,
     pub slots: u32,
     pub cells: u32,
+    /// As [`Compiled::init`].
+    pub init: Option<u32>,
+}
+
+/// Where the code of a program value is.
+#[derive(Clone, Copy)]
+pub enum ProgramCode<'gc> {
+    /// The bytes of a module of its own.
+    Own(AnyBytevector<'gc>),
+    /// The code cell of a module that several forms share ([`code_cell`]).
+    Shared(Vector<'gc>),
 }
 
 impl<'gc> ProgramValue<'gc> {
@@ -1004,20 +1327,93 @@ impl<'gc> ProgramValue<'gc> {
         if vector.len(mc) != PROGRAM_ITEMS || vector.get(mc, 0).and_then(Value::as_fixnum) != Some(PROGRAM_MARK) {
             return None;
         }
-        let bytes = AnyBytevector::of(program_item(mc, vector, 1))?;
+        let code_item = program_item(mc, vector, 1);
+        let code = if let Some(bytes) = AnyBytevector::of(code_item) {
+            ProgramCode::Own(bytes)
+        } else {
+            let cell = Vector::of(code_item).filter(|cell| cell.items(mc).len() == CODE_CELL_ITEMS)?;
+            ProgramCode::Shared(cell)
+        };
         let values = AnyVector::of(program_item(mc, vector, 2))?;
         let mut numbers = [0u32; 4];
         for (number, index) in numbers.iter_mut().zip(3..) {
             *number = program_item(mc, vector, index).as_fixnum().and_then(|found| u32::try_from(found).ok())?;
         }
         let [table_size, root, slots, cells] = numbers;
-        Some(ProgramValue { bytes, values, table_size, root, slots, cells })
+        let init_number = program_item(mc, vector, 7).as_fixnum()?;
+        let init = if init_number < 0 {
+            None
+        } else {
+            Some(u32::try_from(init_number).ok()?)
+        };
+        Some(ProgramValue { code, values, table_size, root, slots, cells, init })
     }
+
+    /// Returns the bytes of the program's module, or `None` while the module of a shared cell is not finished.
+    pub fn bytes(&self, mc: &Mutation<'gc>) -> Option<AnyBytevector<'gc>> {
+        match self.code {
+            ProgramCode::Own(bytes) => Some(bytes),
+            ProgramCode::Shared(cell) => AnyBytevector::of(cell.items(mc).get(CODE_BYTES)),
+        }
+    }
+
+    /// Returns the funcref-table slots of the program's whole module.
+    pub fn module_table_size(&self, mc: &Mutation<'gc>) -> Option<u32> {
+        match self.code {
+            ProgramCode::Own(_) => Some(self.table_size),
+            ProgramCode::Shared(cell) => cell.items(mc).get(CODE_TABLE_SIZE).as_fixnum().and_then(|found| u32::try_from(found).ok()),
+        }
+    }
+
+    /// Returns the link number that the host recorded for the program's shared module, if it linked it.
+    pub fn link(&self, mc: &Mutation<'gc>) -> Option<u32> {
+        match self.code {
+            ProgramCode::Own(_) => None,
+            ProgramCode::Shared(cell) => cell.items(mc).get(CODE_LINK).as_fixnum().and_then(|found| u32::try_from(found).ok()),
+        }
+    }
+
+    /// Records `link` as the link number of the program's shared module. Returns `false` for a module of its own, which has
+    /// no link number.
+    pub fn set_link(&self, mc: &Mutation<'gc>, link: u32) -> bool {
+        let ProgramCode::Shared(cell) = self.code else { return false };
+        match Value::fixnum(i64::from(link)) {
+            Some(number) => {
+                cell.items(mc).set(mc, CODE_LINK, number);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Returns a new **code cell**: a mutable vector of `#f` for the bytes, `0` for the table size and `#f` for the link number.
+/// The forms that a [`Builder`] takes share it, and [`fill_code_cell`] puts their module into it when the builder finishes.
+pub fn code_cell<'gc>(mc: &Mutation<'gc>) -> Result<Value<'gc>, CompileError> {
+    let items = [Value::FALSE, Value::fixnum(0).ok_or(CompileError::OutOfMemory)?, Value::FALSE];
+    Ok(Vectors::new(mc).from_slice(&items).map_err(|_| CompileError::OutOfMemory)?.value(mc))
+}
+
+/// Puts the module that a builder finished into `cell`: its `bytes` and its `table_size`. Fails with
+/// [`CompileError::OutOfMemory`] if `cell` is no code cell or the bytes do not fit.
+pub fn fill_code_cell<'gc>(mc: &Mutation<'gc>, cell: Value<'gc>, bytes: &[u8], table_size: u32) -> Result<(), CompileError> {
+    let cell = Vector::of(cell).filter(|cell| cell.items(mc).len() == CODE_CELL_ITEMS).ok_or(CompileError::OutOfMemory)?;
+    let made = Bytevectors::new(mc).from_slice(bytes).map_err(|_| CompileError::OutOfMemory)?;
+    let items = cell.items(mc);
+    items.set(mc, CODE_BYTES, made.value(mc));
+    items.set(mc, CODE_TABLE_SIZE, Value::fixnum(i64::from(table_size)).ok_or(CompileError::OutOfMemory)?);
+    Ok(())
+}
+
+/// A builder that [`compile_form`] adds a form to, and the code cell that the form's program value holds, if any.
+pub struct Joining<'b, 'gc> {
+    pub builder: &'b mut Builder,
+    pub cell: Option<Value<'gc>>,
 }
 
 /// Returns the Wasm parameters of a function's entry: `this`, then up to `PARAMS_MAX` argument parameters.
 /// Functions with a rest list or more than `PARAMS_MAX` parameters receive the trailing arguments as a list in the last
-/// parameter (`ABI.md`, section 4.16).
+/// parameter (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.16).
 pub(super) fn entry_params(function: &l5::Function<'_, '_>) -> usize {
     let wanted = function.params.len() + usize::from(function.rest.is_some());
     1 + wanted.min(PARAMS_MAX as usize)
@@ -1118,15 +1514,16 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
         }
         // L5 lowers `take-values` to `Inst::Take`, so it never reaches here as a primitive.
         Prim::Request(Request::Take) => Err(CompileError::InvalidIrFound("a take-values request primitive")),
-        Prim::Request(Request::DebugInfo | Request::DebugTraceback) => Err(CompileError::NotYet("a request")),
+        Prim::Request(Request::DebugInfo | Request::DebugTraceback) => Ok(()),
         Prim::Host { .. } => Ok(()),
     }
 }
 
 /// The module's `init(root)`: returns 0 if the runtime's layout stamp differs from the module's, else stores the
 /// runtime's addresses and the byte offset of root slot `root`, which holds the program vector, asks for the module's
-/// `cells` inline table-read cells, registers the form's guards, and returns 1. Returns 2 if the runtime refused the cells.
-fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32, u32, u32)]) -> Function {
+/// `cells` inline table-read cells, registers the form's guards and its sites vector, and returns 1. Returns 2 if the runtime
+/// refused the cells.
+fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32, u32, u32)], sites: (u32, u32)) -> Function {
     let convention = convention.with_scratch(1);
     let mut function = Function::new(Scratch::LOCALS);
     let mut code = function.instructions();
@@ -1146,6 +1543,9 @@ fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32
         convention.call_runtime(&mut code, crate::Control::AddGuard);
         code.drop();
     }
+    let (len, item) = sites;
+    convention.table_index(&mut code, plan.table);
+    code.i32_const(len as i32).local_get(0).i32_const(item as i32).call(Extra::AddSites.index()).drop();
     code.i32_const(1).end();
     function
 }

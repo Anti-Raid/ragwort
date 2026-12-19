@@ -1,0 +1,131 @@
+# Host calls, host objects, the scope and direct reads
+
+Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those of the index.
+
+### 4.5 Host external handles
+
+`gc_make_external(kind_id, handle)` wraps a `(kind_id: u32, handle: u64)` pair in an `ExternalRef` with by-value equality (two externals with the same `kind_id` and `handle` are `equal?` and hash identically as table keys).
+
+- **Do not use `0` as a handle**: `gc_dead_handle()` returns `0` to mean "queue empty".
+- When the GC collects an unreachable external, its `handle` is pushed onto an internal FIFO queue. The host drains it after collections by calling `gc_dead_handle()` until it returns `0`. The handles of host tables and vectors (4.10) go on the same queue, so the host numbers them apart from these.
+- `gc_reset()` clears the dead-handle queue.
+
+### 4.9 Host calls
+
+Compiled code calls a host call through imports that the host defines (`ragwort-wasm-host`'s `HostDispatch`):
+
+| Import | Signature | Description |
+| --- | --- | --- |
+| `ragwort.host` / `<name>` | `(a1: i64, .., an: i64) -> (i32, i64, i64)` | Runs the host call `<name>` on its `n` arguments, given as parameters. Only for a host call of fixed arity `n`, at most `MAX_FLAT_HOST = 8`. Returns a status and the two slots of the reply below. |
+| `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Runs host call `index` on the `count` arguments in slots `base..base + count` of the running segment, where slot `n` is at `Window.base + n * 8`. They must be the top slots: `base + count` slots are in use below `Window.sp`. Returns a status. For any host call; compiled code uses it for an optional or rest arity, for more than 8 arguments, and for a spread call. |
+
+A typed import takes no stores and no `Window` reads: the reply comes back as results, and its unused words are `0`. The host refuses to link a module that imports a `ragwort.host` name it has no host call of that fixed arity for (`EngineError::UnknownHost`).
+
+For `ragwort.host_call`, compiled code
+
+stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host reads them in memory and writes the reply there, with no export call: on success it writes its reply from slot `base` up and sets `Window.sp` past it. A reply takes up to two slots. If `base + 2` slots do not fit the segment, the host calls `gc_stack_grow` before the call runs, while the arguments are below `sp`, since growing may collect. So compiled code reads `Window` again after the call. Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_common_front::Callable`):
+
+| Status | Name | Slots from `base` |
+| --- | --- | --- |
+| `0` | `HOST_VALUE` | The value of the call. |
+| `1` | `HOST_RAISE` | A value to raise at the call. |
+| `2` | `HOST_CALL` | A procedure, then the list of its arguments: a tail call that replaces the host call. |
+| `3` | `HOST_YIELD` | A list of yielded values (`Reply::HostYield`), parking the coroutine chain in `CORO_WAITING` (4.17). |
+| `-1` | `HOST_FAULT` | Unchanged, and `sp` too. The host keeps the fault and writes `-(fault.kind() + 2)` to the last-error word for `gc_raise_fault`. |
+
+A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves inside a step, and the host keeps the arguments of a typed import and every value that it makes or reads on the current stack (4.4), so they stay valid until it returns. A host yield outside a host-resumed coroutine raises `no-coroutine`; inside one, compiled code calls `gc_coroutine_host_yield`, parking the coroutine chain in `CORO_WAITING` and returning `Ran::Yielded { values, host: true }` to the host (4.17).
+
+**Calling back into ragwort.** A host call may call a procedure and use what it returns (`HostCx::call`, as on the VM). The host runs it as `ragwort.host_code` runs a call (4.19), from inside the host call:
+
+1. It writes the values that it holds, the procedure and the list of the arguments among them, to the current stack (4.4), and makes a coroutine of the procedure with `gc_make_coroutine(procedure, 0)`.
+2. It enters the coroutine with `enter_resume`. The run's entry record and frames go above the host's values, and a capture stops at the coroutine's start record (4.15), so no continuation holds the host call or its values.
+3. A pause cannot end the step, since the host call is inside it, so the host collects inside the step with `gc_collect_in_step` and goes on with `continue_run`. The callback shares the run's allowance (4.3).
+4. When the coroutine returns or raises, the host drops it and lowers `sp` to where it was, and the host call gets the value or the raised value. It keeps the value on the current stack before its next export call.
+
+Host calls of the callback may call back in turn. Each level holds a native frame of the host and of the engine, so `ragwort-wasm-host` refuses a callback more than `MAX_NESTED = 8` levels deep with `out-of-range`, as the VM does. A callback that yields, to its resumer or to the host, fails with `no-coroutine`, as the VM's does. A host holds the state of a call while it runs, so `ragwort-wasm-host` lends it to the callback for the callback's own host calls and takes it back after (`Access::call_procedure`, `HostState::lend`).
+
+### 4.10 Host objects
+
+A table or vector that the host keeps is an external table or vector of the arena, made by `gc_make_host_table(handle, shape, writable, bytes, limit)` or `gc_make_host_vector(handle, len, writable, bytes, limit)`. `handle` is the host's number for the object, `shape` a shape for position reads or `#f`, `writable` whether programs may change it, `len` the vector's length, which is read once, `bytes` what the arena counts for it, and `limit` its cache limit, `u32::MAX` for none. The runtime takes the handle: it reports it through `gc_dead_handle` when the table or vector is collected, or at once if making it fails, so the host never frees it itself.
+
+The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `gc_table_set`, `gc_table_delete`, `gc_table_keys`, `gc_vector_len`, `gc_vector_ref`, `gc_vector_set`) and the intrinsics work on them as on the VM's external tables. Nothing is copied when the object is made. The runtime caches each value it reads: the host sees a key, position or index once, until a program writes it or the cache limit pushes it out. Past `limit` plain values, each new one pushes out the oldest; `0` caches none. A miss is not cached. `has` and `len` ask the host each time. The key listing is cached until the next write. A set stores the written value in the cache, a delete drops it, and a clear drops everything. A nested table or vector is always cached and does not count against the limit, so later reads give the same object. A miss asks the host through one import:
+
+| Import | Signature | Description |
+| --- | --- | --- |
+| `ragwort.host_object` | `(op: i32, handle: i64, exchange: i32) -> i64` | Runs operation `op` of the host object `handle`, with the exchange record at address `exchange`. Returns the answer, or a status code negated. |
+
+The operations, the item tags and the word offsets below are `ragwort_wasm_layout::host_object`, and the layout facts give them as `host_object.*` (4.6). The exchange record is 14 little-endian `u64` words. Words `0..4` are the key item, `4..8` the value item and `8..12` the result item. A key or value item is `[tag, bits, text address, text length]`; its text stays where the runtime keeps it, and the host reads it there. Words `12` and `13` are the address and capacity of the buffer that the host writes the result's text to. A result item is `[tag, bits, extra, text length]`.
+
+| Tag | Kind | Bits |
+| --- | --- | --- |
+| `0` | void | — |
+| `1` | none | — |
+| `2` | boolean | `0` or `1` |
+| `3` | char | Unicode scalar value |
+| `4` | integer | `i64` |
+| `5` | real | `f64` bits |
+| `6` | string | — (text) |
+| `7` | symbol | — (name in text) |
+| `8` | host table | the host's handle of a new table. `extra` is `bytes << 1 \| writable`, and word 3 is `limit << 32`. Result only. |
+| `9` | host vector | as for a table, with the length in the low half of word 3. Result only. |
+
+| `op` | Name | Items read | Answer |
+| --- | --- | --- | --- |
+| `0` | `TABLE_LEN` | — | Number of entries. |
+| `1` | `TABLE_HAS` | key | `1` or `0`. |
+| `2` | `TABLE_GET` | key | `1` with the result item, or `0` if absent. |
+| `3` | `TABLE_SET` | key, value | `0`, or `1` if the host refuses the value. `-ERR_IMMUTABLE` for a read-only table. |
+| `4` | `TABLE_DELETE` | key | `1` if removed, `0` if absent. `-ERR_IMMUTABLE` for a read-only table. |
+| `5` | `TABLE_KEYS` | — | The number of keys. The result's text lists them, each as `tag`, `bits` and text length as words, then its text padded to a word. |
+| `6` | `TABLE_GET_AT` | key (bits: position) | As `TABLE_GET` for position `position` of the table's shape, or `2` if the host reads by key only. |
+| `7` | `TABLE_CLEAR` | — | `0`. `-ERR_IMMUTABLE` for a read-only table. |
+| `8` | `VECTOR_GET` | key (bits: index) | `1` with the result item. `-ERR_OUT_OF_BOUNDS` past the end. |
+| `9` | `VECTOR_SET` | key (bits: index), value | `0`, or `1` if the host refuses the value. `-ERR_IMMUTABLE` for a read-only vector. |
+| `10` | `TAKE_TEXT` | — | Writes the text of the last result to the buffer, which the runtime grew to its length. |
+| `11` | `STRING_TEXT` | — | Writes the text of the host string `handle` to the buffer, which the runtime made as long as the string. Answers the bytes written. `-ERR_INVALID_ARG` if the text does not fit. |
+
+The result buffer holds 256 bytes. When the result's text is longer, the host keeps it, and the runtime grows the buffer and asks again with `TAKE_TEXT`. An unknown handle answers `-ERR_TYPE`. A key or value that is not void, none, a boolean, a char, an integer, a real, a string or a symbol never reaches the host: a read answers absent and a write fails with `ERR_TYPE`, as does a value the host refuses.
+
+The import runs inside the export's mutation. The export asks for room (4.2) before the access and never after it, so a collection never repeats a question to the host. Making a result spends the length of its text in work, and the arena counts the cache. A failed question fails the export with its status. The host must answer without calling back into the runtime.
+
+**Host strings.** `gc_make_host_string(handle, bytes, chars)` makes a string of the host's text `handle`, which has `bytes` UTF-8 bytes and `chars` characters, without reading it. The arena counts `bytes` for it, and the runtime takes the handle as for a table. The length, the byte length, `eq?`, storing it and passing it on read no text, and neither does a substring of an ASCII text that is long enough to share it. The first operation that needs the characters, such as `equal?`, a search, hashing it as a table key, interning it or printing it, reads the whole text once with `STRING_TEXT` and keeps it. The read checks that the host wrote exactly `bytes` bytes of UTF-8 with `chars` characters. Otherwise it fails with `ERR_INVALID_ARG`, as does every later operation that reads the text. The string keeps its lengths, and what an operation keeps of it, such as its hash, is that of text of the same lengths. The export that read the text pays its length in work when it ends. `gc_string_host_text(s)` gives the handle of the host's text that `s` is a part of and leaves the part's byte range in the area at `gc_host_text_addr()`: the start, a `u32`, at `HOST_TEXT_START` (`+0`) and the length, a `u32`, at `HOST_TEXT_LEN` (`+4`). So the host reads its own text with one export call and no read into the runtime. The string also holds the handle in a field, so a host may find it with no export call (4.14).
+
+### 4.11 Host root slots
+
+The host keeps values across steps in root slots: a table of `u64` values outside the arena that the host reads and writes in memory, with no export call. `gc_root_window()` gives the address of a `RootWindow`:
+
+| Byte offset | Field | Wasm type | Meaning |
+| --- | --- | --- | --- |
+| `+0` | `base` | `u32` | Byte address of slot `0`. Slot `n` is the little-endian `u64` at `base + n * 8`. |
+| `+4` | `len` | `u32` | Number of slots. |
+
+`gc_init(limit, roots)` starts with `roots` slots. `gc_grow_roots(len)` grows them to at least `len`, and at least twice as many as before; the new slots hold `()`. It moves the slots, so read `base` and `len` again after it. The window's own address stays until `gc_init` or `gc_reset`. The slots cost 8 bytes each of the arena's budget, so growing fails cleanly with `-ERR_OUT_OF_MEMORY`. It spends one unit of work per old slot.
+
+A store into a slot needs no write barrier: every collection scans every slot, minor collections and the atomic phase of a major one alike, and an evacuation fixes them to where their values moved. So a value stored in a slot, at any time between export calls, lives until it is overwritten, and a slot read after a collection holds the value's new bits. `gc_get_root` and `gc_set_root` do the same reads and writes as exports.
+
+### 4.13 Host scope
+
+The host scope, a table of slots of its own, is gone. The host keeps the values that it holds inside a step on the current stack (4.4).
+
+### 4.14 Host direct reads (optional)
+
+A host may read some objects in memory instead of calling an export. Each read gives the answer of the export named, and a host that uses only exports is correct (see Host conformance). Inside a step nothing moves (4.1), so an address read in a step stays valid until the step ends; a value from another step may be stale, and the host must not read it. A value that a host reads this way is a value it holds, and it keeps it on the current stack as one an export returned (4.4).
+
+Names are facts of the layout JSON (4.6). An object reference `bits` is of layout `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and the item count in `header >> length_shift`. Field `f` is the word at `header + 8 * (1 + f)`, and item `i` at `header + 8 * (1 + L.fields + i)`.
+
+Every read checks that the header's type number is `L.number` and that each word it reads is in memory. Memory that fails a check is broken: `ragwort-wasm-host` fails with the fault `malformed`, and never reads past the end.
+
+| Read | How | Export |
+| --- | --- | --- |
+| Kind of a value | From its bits, as `gc_kind_of` | `gc_kind_of` |
+| Shape test | Of layout `shape` | `gc_is_shape` |
+| Boxed flonum | Field 0 of a `boxed_flonum` is the `f64`'s bits | `gc_as_flonum` |
+| Pair | Fields `pair.head` and `pair.tail` | `gc_car`, `gc_cdr` |
+| Vector | `vector` or `immutable_vector`: the item count is the length; item `i` below it | `gc_vector_len`, `gc_vector_ref` |
+| Inline string | Tag `inline_string_tag`; the byte count in the 4 bits at `inline_string.len_shift`; the bytes from `inline_string.bytes_shift`, little-endian | `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch` |
+| Flat string | Field `flat_string.chars`: the character count in its low `flat_string.chars_bits` bits, and the unused bytes of the last item in the 3 bits at `flat_string.unused_shift`. The bytes are the items, `8 * count - unused` of them | The same |
+| Counted view | An `extern_string` whose field `extern_string.hash` has its low `extern_string.counted_bits` bits not `0`: they are the character count plus one. Field `extern_string.range` is `start << 32 \| len`, `len` in bytes | `gc_string_len`, `gc_string_byte_len` |
+| Host's text | An `extern_string` whose field `extern_string.host` is not `0`: it is the handle of `gc_make_host_string`, and the part is `start..start + len` of field `extern_string.range`. Anything else has no host text | `gc_string_host_text` |
+| Table value | The read of 4.12, through cells of the host's own from `gc_hint_cells`. A miss calls `gc_table_get_hinted`, which fills the cell | `gc_table_get` |
+
+The text of a view without a host handle is outside the arena, out of the host's reach: `gc_string_to_scratch` copies it. Writes, allocations, hash-table lookups and the host references of `gc_make_external` stay exports.

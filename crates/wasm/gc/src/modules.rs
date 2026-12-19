@@ -1,13 +1,13 @@
 //! Modules: the variables of compiled code. A program's item `PROGRAM_MODULE` is a [`Module`] object, whose items are the
-//! module's variables, as on the VM. See `ABI.md`, section 4.18.
+//! module's variables, as on the VM. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 
 use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_wasm_compiler::codegen::ProgramValue;
-use ragwort_wasm_layout::PROGRAM_CONSTANTS;
+use ragwort_wasm_layout::{PROGRAM_CODE_HEADER, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE, PROGRAM_CONSTANTS};
 
-use crate::{ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_TYPE, Runtime, SMALL, code, report_i32, room, with_arena_mut, with_mutation_u64};
+use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL, code, report_i32, room, with_arena_mut, with_mutation_i32, with_mutation_u64};
 
 /// Makes a module named `name` (a symbol, or anything for none) whose variables are the items of the vector `items`.
 /// Spends a unit of work per variable.
@@ -27,10 +27,6 @@ pub fn make_module(name: u64, items: u64) -> u64 {
         Ok(Value::object(mc, module))
     })
 }
-
-/// The bytes before the code in the scratch buffer after [`program_code`]: the table size and the root, each a little-endian
-/// `u32`.
-pub const PROGRAM_CODE_HEADER: usize = 8;
 
 /// Makes the program vector of the program value `program`, code that a compile in this runtime made, for the module `module`:
 /// the module, then the values of the constants as they are. Fails with `ERR_TYPE` if `program` is no program value or `module`
@@ -54,24 +50,60 @@ pub fn program(program: u64, module: u64) -> u64 {
     })
 }
 
-/// Copies the code of the program value `program` to the scratch buffer, after a header of [`PROGRAM_CODE_HEADER`] bytes: its
-/// table size and its root. Returns the count of bytes written. Spends a unit of work per byte.
+/// Copies the code of the program value `program` to the scratch buffer, after a header of `PROGRAM_CODE_HEADER` bytes: the
+/// table size of its module, its root, its `init` export and the link number of its module (`PROGRAM_CODE_NONE` for `init`
+/// and for a module that is not linked yet). A linked module's code is not copied. Returns the count of bytes written. Fails
+/// with `ERR_INVALID_ARG` if the module of a shared code cell is not finished. Spends a unit of work per byte. See
+/// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
 pub fn program_code(program: u64) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, scratch, .. } = rt;
         let copied = arena.mutate(|mc| {
             let program = ProgramValue::of(mc, Value::from_bits(program)).ok_or(ERR_TYPE)?;
-            let len = program.bytes.len(mc);
+            let table_size = program.module_table_size(mc).ok_or(ERR_INVALID_ARG)?;
+            let link = program.link(mc);
+            let bytes = if link.is_some() {
+                None
+            } else {
+                Some(program.bytes(mc).ok_or(ERR_INVALID_ARG)?)
+            };
+            let len = bytes.map_or(0, |bytes| bytes.len(mc));
             mc.spend_work(len as u64).map_err(code)?;
-            let total = PROGRAM_CODE_HEADER + len;
+            let header = PROGRAM_CODE_HEADER as usize;
+            let total = header + len;
             if scratch.len() < total {
                 scratch.resize(total, 0);
             }
-            scratch[..4].copy_from_slice(&program.table_size.to_le_bytes());
-            scratch[4..8].copy_from_slice(&program.root.to_le_bytes());
-            scratch[PROGRAM_CODE_HEADER..total].copy_from_slice(&program.bytes.bytes(mc, 0, len));
+            let words = [
+                (PROGRAM_CODE_TABLE_SIZE, table_size),
+                (PROGRAM_CODE_ROOT, program.root),
+                (PROGRAM_CODE_INIT, program.init.unwrap_or(PROGRAM_CODE_NONE)),
+                (PROGRAM_CODE_LINK, link.unwrap_or(PROGRAM_CODE_NONE)),
+            ];
+            for (offset, word) in words {
+                let offset = offset as usize;
+                scratch[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            if let Some(bytes) = bytes {
+                scratch[header..total].copy_from_slice(&bytes.bytes(mc, 0, len));
+            }
             i32::try_from(total).map_err(|_| ERR_OUT_OF_BOUNDS)
         });
         report_i32(copied)
+    })
+}
+
+/// Records `link`, the number that the host gave the module of the program value `program` when it linked it, in the
+/// program's code cell, so the host links the module once for all of its forms. A program with a module of its own records
+/// nothing. Fails with `ERR_TYPE` if `program` is no program value, and with `ERR_OUT_OF_BOUNDS` if `link` is
+/// `PROGRAM_CODE_NONE`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
+pub fn program_linked(program: u64, link: u32) -> i32 {
+    with_mutation_i32(|mc| {
+        let program = ProgramValue::of(mc, Value::from_bits(program)).ok_or(ERR_TYPE)?;
+        if link == PROGRAM_CODE_NONE {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        program.set_link(mc, link);
+        Ok(OK)
     })
 }

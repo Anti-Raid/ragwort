@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ragwort_common_core::Fault;
-use crate::direct::{Layouts, Scope};
+use crate::direct::{Held, Layouts};
 use crate::engine::Access;
 use crate::hosted::{HostObjects, OBJECT_BIT, SharedObjects};
 
@@ -31,7 +31,7 @@ pub struct HostState {
     /// The object layouts that the host reads in place. Without them every read is an export call.
     pub(crate) layouts: Layouts,
     /// The values that the host holds inside the step, which a collection inside it keeps.
-    pub(crate) scope: Scope,
+    pub(crate) held: Held,
     /// The address of the last-error word, read once at load. It is a static of the runtime, so it never moves.
     pub(crate) last_error_word: u32,
     /// The address of the area where `gc_string_host_text` leaves a byte range, read once at load. It is a static too.
@@ -53,7 +53,13 @@ pub struct HostState {
     /// The message of an engine trap that stopped compiled code or the runtime part way, such as a fuel or epoch limit. The
     /// runtime's state may be half changed, so every later call is refused. See [`HostState::usable`].
     pub(crate) broken: Option<String>,
+    /// How many callbacks of host calls the state is nested in. See [`MAX_NESTED`].
+    pub(crate) nested: u8,
 }
+
+/// How deep host calls may call back into the runtime, as on the VM (`ragwort_bytecode_vm::host::MAX_NESTED`). Each level
+/// holds a native frame of the host and of the engine, so the limit keeps untrusted scripts from exhausting the native stack.
+pub const MAX_NESTED: u8 = 8;
 
 impl HostState {
     /// A state for a new instance of the runtime.
@@ -66,7 +72,7 @@ impl HostState {
             stack_window: None,
             root_window: None,
             layouts: Layouts::default(),
-            scope: Scope::default(),
+            held: Held::default(),
             last_error_word: 0,
             host_text_area: 0,
             hint_epoch: 0,
@@ -76,7 +82,30 @@ impl HostState {
             running: false,
             programs: Vec::new(),
             broken: None,
+            nested: 0,
         }
+    }
+
+    /// Moves the state out for a callback of a host call, and leaves a stand-in that refuses every use. The state that it
+    /// returns is one level deeper and not running, so the callback can start a run. Fails with [`Fault::OutOfRange`] past
+    /// [`MAX_NESTED`], as on the VM. [`HostState::take_back`] undoes it with the `bool` that it returns.
+    pub fn lend(&mut self) -> Result<(HostState, bool), Fault> {
+        if self.nested >= MAX_NESTED {
+            return Err(Fault::OutOfRange);
+        }
+        let mut stand_in = HostState::new();
+        stand_in.broken = Some("the state is lent to a callback of a host call".to_string());
+        let mut lent = std::mem::replace(self, stand_in);
+        lent.nested += 1;
+        let running = std::mem::replace(&mut lent.running, false);
+        Ok((lent, running))
+    }
+
+    /// Puts back the state that [`HostState::lend`] moved out, with `running` as `lend` returned it.
+    pub fn take_back(&mut self, mut lent: HostState, running: bool) {
+        lent.nested -= 1;
+        lent.running = running;
+        *self = lent;
     }
 
     /// Takes the fault of the last host call that failed, if it was not taken yet.

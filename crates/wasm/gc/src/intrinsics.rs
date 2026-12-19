@@ -1,6 +1,6 @@
-//! Runs the intrinsics of `ragwort-common-intrinsics` for compiled code. See ABI.md §4.8.
+//! Runs the intrinsics of `ragwort-common-intrinsics` for compiled code. See `docs/wasm-abi/coroutines-records-and-calls.md` §4.8.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
@@ -27,6 +27,27 @@ use crate::{ERR_NEEDS_COLLECTION, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, ErrorCode, 
 thread_local! {
     /// The fault of the last [`intrinsic`] call, if it failed with one.
     static LAST_FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    /// The intrinsic and the argument bits of the last call that failed with a fault, for the error object that compiled
+    /// code raises next. Nothing collects between the failure and that raise, so the bits stay valid.
+    static LAST_ORIGIN: RefCell<Option<(u16, Vec<u64>)>> = const { RefCell::new(None) };
+}
+
+/// Notes that intrinsic `op` failed on the argument bits `arguments`. See [`take_origin`].
+fn note_origin(op: u32, arguments: &[Cell<u64>]) {
+    let mut bits = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        bits.push(argument.get());
+    }
+    let origin = u16::try_from(op).ok().map(|op| (op, bits));
+    LAST_ORIGIN.with(|last| *last.borrow_mut() = origin);
+}
+
+/// Returns the intrinsic and the argument bits of the last failed call, if it failed with `fault`, and forgets them.
+pub(crate) fn take_origin(fault: Fault) -> Option<(u16, Vec<u64>)> {
+    if LAST_FAULT.get() != Some(fault) {
+        return None;
+    }
+    LAST_ORIGIN.with(|last| last.borrow_mut().take())
 }
 
 /// The most arguments that a call copies onto the Rust stack. More go into a charged scratch vector.
@@ -121,6 +142,12 @@ pub fn intrinsic_apply(op: u32, count: u32) -> u64 {
     })
 }
 
+/// Reports `fault` as the failure of a runtime call, for the last-error word and [`take_origin`], as a failed intrinsic does.
+pub(crate) fn report_fault(fault: Fault) {
+    LAST_ORIGIN.with(|last| *last.borrow_mut() = None);
+    Failed::Fault(fault).report();
+}
+
 /// Returns the fault of the last [`intrinsic`] call as an index into [`Fault::KINDS`], or `-1` if it did not fail with one.
 pub fn last_fault() -> i32 {
     match LAST_FAULT.get() {
@@ -148,7 +175,15 @@ impl Runtime {
         let (result, allocated) = arena.mutate(|mc| {
             let before = mc.made();
             let mut result = match stacks.arguments(mc, count) {
-                Ok((segment, first)) => Runtime::call_value(mc, fns, segment, first, count),
+                Ok((segment, first)) => {
+                    let result = Runtime::call_value(mc, fns, segment, first, count);
+                    if result.is_err()
+                        && let Some(arguments) = segment.item_slots::<slot::u64>(mc).words().get(first..first + count)
+                    {
+                        note_origin(op, arguments);
+                    }
+                    result
+                }
                 Err(_) => Err(Fault::Malformed),
             };
             // The host texts that the operation read are paid for as its work.
@@ -174,7 +209,15 @@ impl Runtime {
         let (result, allocated) = arena.mutate(|mc| {
             let before = mc.made();
             let mut result = match stacks.arguments(mc, count) {
-                Ok((segment, first)) => Runtime::call_value_apply(mc, intrinsic, segment, first, count),
+                Ok((segment, first)) => {
+                    let result = Runtime::call_value_apply(mc, intrinsic, segment, first, count);
+                    if result.is_err()
+                        && let Some(arguments) = segment.item_slots::<slot::u64>(mc).words().get(first..first + count)
+                    {
+                        note_origin(op, arguments);
+                    }
+                    result
+                }
                 Err(_) => Err(Fault::Malformed),
             };
             if crate::hosted::settle_work(mc).is_err() {

@@ -1,4 +1,4 @@
-//! The cells of the inline table read of compiled code, and the epoch that makes them stale. See `ABI.md`, section 4.12.
+//! The cells of the inline table read of compiled code, and the epoch that makes them stale. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
 //!
 //! A cell remembers a key, the shape of the object that held its value and the key's position there. Compiled code
 //! compares the cell with the key and the shape word it reads, and on a match reads the value at the position, with no

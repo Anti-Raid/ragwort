@@ -3,6 +3,7 @@ use ragwort_common_core::kind::Kind;
 use ragwort_common_core::layout::{INDEX_SHIFT, OBJECT_TAG, TYPE_SHIFT};
 use ragwort_common_core::objects::{self, HELD, WeakRef, WeakRefFields};
 
+use crate::test_ops::*;
 use crate::abi::*;
 use crate::{
     CORO_NEW, ERR_BUSY, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS,
@@ -15,11 +16,11 @@ fn fix(n: i64) -> u64 {
 
 /// Interns `name` as a symbol, through a bytevector and a string.
 fn sym(name: &str) -> u64 {
-    let bytes = gc_make_bytevector(name.len() as u32, 0);
+    let bytes = make_bytevector(name.len() as u32, 0);
     for (index, byte) in name.bytes().enumerate() {
-        assert_eq!(gc_bytevector_set(bytes, index as u32, u32::from(byte)), OK);
+        assert_eq!(bytevector_set(bytes, index as u32, u32::from(byte)), OK);
     }
-    gc_intern_symbol(gc_string_from_bv(bytes, 0, name.len() as u32))
+    intern_symbol(string_from_bv(bytes, 0, name.len() as u32))
 }
 
 /// Makes a list of `items`.
@@ -114,13 +115,13 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
     assert_eq!(gc_set_root(1, v), OK);
 
     // Bytevectors
-    let bv = gc_make_bytevector(4, 0xaa);
+    let bv = make_bytevector(4, 0xaa);
     assert_ne!(bv, ERROR_SENTINEL);
-    assert_eq!(gc_bytevector_len(bv), 4);
-    assert_eq!(gc_bytevector_ref(bv, 2), 0xaa);
-    assert_eq!(gc_bytevector_set(bv, 2, 0x42), OK);
-    assert_eq!(gc_bytevector_ref(bv, 2), 0x42);
-    assert_eq!(gc_bytevector_set(bv, 0, 256), -ERR_INVALID_ARG);
+    assert_eq!(bytevector_len(bv), 4);
+    assert_eq!(bytevector_ref(bv, 2), 0xaa);
+    assert_eq!(bytevector_set(bv, 2, 0x42), OK);
+    assert_eq!(bytevector_ref(bv, 2), 0x42);
+    assert_eq!(bytevector_set(bv, 0, 256), -ERR_OUT_OF_BOUNDS);
     assert_eq!(gc_set_root(2, bv), OK);
 
     // Flonums (inline + boxed special 0.0)
@@ -156,7 +157,7 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
     assert_eq!(gc_vector_ref(v2, 1), fix(99));
 
     let bv2 = gc_get_root(2);
-    assert_eq!(gc_bytevector_ref(bv2, 2), 0x42);
+    assert_eq!(bytevector_ref(bv2, 2), 0x42);
 
     let f0_after = gc_get_root(3);
     assert_eq!(gc_as_flonum(f0_after), 0.0);
@@ -188,21 +189,21 @@ fn heap_base_stack_tables_strings_and_nums() {
     assert_eq!(crate::coroutines::depth(), 0);
 
     // Strings & symbols
-    let bv = gc_make_bytevector(5, 0);
+    let bv = make_bytevector(5, 0);
     for (i, b) in b"hello".iter().enumerate() {
-        assert_eq!(gc_bytevector_set(bv, i as u32, u32::from(*b)), OK);
+        assert_eq!(bytevector_set(bv, i as u32, u32::from(*b)), OK);
     }
-    let s1 = gc_string_from_bv(bv, 0, 5);
+    let s1 = string_from_bv(bv, 0, 5);
     assert_ne!(s1, ERROR_SENTINEL);
     assert_eq!(gc_string_len(s1), 5);
     assert_eq!(gc_string_byte_len(s1), 5);
-    let s2 = gc_string_concat(s1, s1);
+    let s2 = string_concat(s1, s1);
     assert_eq!(gc_string_len(s2), 10);
-    assert_eq!(gc_string_equal(s1, s1), 1);
-    assert_eq!(gc_string_equal(s1, s2), 0);
+    assert_eq!(string_equal(s1, s1), 1);
+    assert_eq!(string_equal(s1, s2), 0);
 
-    let sym1 = gc_intern_symbol(s1);
-    let sym2 = gc_intern_symbol(s1);
+    let sym1 = intern_symbol(s1);
+    let sym2 = intern_symbol(s1);
     assert_ne!(sym1, ERROR_SENTINEL);
     assert_eq!(sym1, sym2);
 
@@ -220,15 +221,15 @@ fn heap_base_stack_tables_strings_and_nums() {
 
     // Numbers (bignum promotion + rational division + div-by-zero)
     let big = gc_num_from_i64(i64::MAX);
-    let doubled = gc_num_add(big, big);
+    let doubled = num_add(big, big);
     assert_ne!(doubled, ERROR_SENTINEL);
-    assert_eq!(gc_num_compare(big, doubled), 0); // Less
-    let back = gc_num_sub(doubled, big);
-    assert_eq!(gc_num_equal(back, big), 1);
-    let half = gc_num_div(fix(1), fix(2));
-    let one = gc_num_mul(half, fix(2));
-    assert_eq!(gc_num_equal(one, fix(1)), 1);
-    assert_eq!(gc_num_div(fix(1), fix(0)), ERROR_SENTINEL);
+    assert_eq!(num_compare(big, doubled), 0); // Less
+    let back = num_sub(doubled, big);
+    assert_eq!(num_equal(back, big), 1);
+    let half = num_div(fix(1), fix(2));
+    let one = num_mul(half, fix(2));
+    assert_eq!(num_equal(one, fix(1)), 1);
+    assert_eq!(num_div(fix(1), fix(0)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
 
     assert_eq!(gc_end_step(), OK);
@@ -275,18 +276,18 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
     // eqv? & equal?
     let f0_a = gc_flonum(0.0);
     let f0_b = gc_flonum(0.0);
-    assert_eq!(gc_eqv(f0_a, f0_b), 1);
-    assert_eq!(gc_eqv(fix(1), gc_flonum(1.0)), 0);
+    assert_eq!(eqv(f0_a, f0_b), 1);
+    assert_eq!(eqv(fix(1), gc_flonum(1.0)), 0);
     let p1 = gc_cons(fix(1), gc_cons(fix(2), Value::NULL.to_bits()));
     let p2 = gc_cons(fix(1), gc_cons(fix(2), Value::NULL.to_bits()));
     let p3 = gc_cons(fix(1), gc_cons(fix(3), Value::NULL.to_bits()));
-    assert_eq!(gc_eqv(p1, p2), 0);
-    assert_eq!(gc_equal(p1, p2), 1);
-    assert_eq!(gc_equal(p1, p3), 0);
+    assert_eq!(eqv(p1, p2), 0);
+    assert_eq!(equal(p1, p2), 1);
+    assert_eq!(equal(p1, p3), 0);
 
     let v1 = gc_make_vector(2, p1);
     let v2 = gc_make_vector(2, p2);
-    assert_eq!(gc_equal(v1, v2), 1);
+    assert_eq!(equal(v1, v2), 1);
 
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
@@ -325,7 +326,7 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_ne!(inst, ERROR_SENTINEL);
     assert_eq!(gc_struct_is(inst, child_ty), 1);
     assert_eq!(gc_struct_is(inst, parent_ty), 1);
-    assert_eq!(gc_struct_type(inst), child_ty);
+    assert_eq!(struct_type(inst), child_ty);
     assert_eq!(gc_struct_init_field(inst, 0, fix(10)), OK);
     assert_eq!(gc_struct_init_field(inst, 1, fix(20)), OK);
     assert_eq!(gc_struct_init_field(inst, 2, fix(30)), OK);
@@ -356,10 +357,11 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gc_set_root(1, holder), OK);
 
     let irritants = list(&[fix(8)]);
-    let err = gc_make_error(fix(7), irritants);
+    let err = make_error(fix(7), irritants);
     assert_eq!(gc_error_kind(err), 10);
     assert_eq!(gc_error_message(err), fix(7));
-    assert_eq!(gc_error_irritants(err), irritants);
+    // `make-error` takes the irritants as arguments and makes a list of its own.
+    assert_eq!(equal(gc_error_irritants(err), irritants), 1);
     assert_eq!(gc_error_trace(err), f_val);
     assert_eq!(gc_error_set_trace(err, null_val), OK);
     assert_eq!(gc_error_trace(err), null_val);
@@ -384,28 +386,28 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gc_table_freeze(tbl), OK);
     assert_eq!(gc_table_set(tbl, fix(3), fix(30)), -ERR_IMMUTABLE);
 
-    let bv = gc_make_bytevector(6, 0);
+    let bv = make_bytevector(6, 0);
     for (i, b) in b"abcdef".iter().enumerate() {
-        assert_eq!(gc_bytevector_set(bv, i as u32, u32::from(*b)), OK);
+        assert_eq!(bytevector_set(bv, i as u32, u32::from(*b)), OK);
     }
-    let s = gc_string_from_bv(bv, 0, 6);
-    assert_eq!(gc_string_char_at(s, 2), 'c' as i32);
-    let sub = gc_string_slice(s, 1, 4);
+    let s = string_from_bv(bv, 0, 6);
+    assert_eq!(string_char_at(s, 2), 'c' as i32);
+    let sub = string_slice(s, 1, 4);
     assert_eq!(gc_string_len(sub), 3);
-    assert_eq!(gc_string_compare(s, sub), 0); // "abcdef" < "bcd"
+    assert_eq!(string_compare(s, sub), 0); // "abcdef" < "bcd"
 
-    assert_eq!(gc_num_quotient(fix(17), fix(5)), fix(3));
-    assert_eq!(gc_num_remainder(fix(17), fix(5)), fix(2));
-    assert_eq!(gc_num_modulo(fix(-1), fix(5)), fix(4));
-    assert_eq!(gc_num_expt(fix(2), fix(10)), fix(1024));
-    assert_eq!(gc_num_sqrt(fix(9)), fix(3));
-    assert_eq!(gc_num_floor(gc_num_div(fix(7), fix(2))), fix(3));
-    assert_eq!(gc_num_ceiling(gc_num_div(fix(7), fix(2))), fix(4));
-    assert_eq!(gc_num_truncate(gc_num_div(fix(-7), fix(2))), fix(-3));
-    assert_eq!(gc_num_round(gc_num_div(fix(5), fix(2))), fix(2)); // ties to even
-    let inexact = gc_num_inexact(fix(5));
+    assert_eq!(num_quotient(fix(17), fix(5)), fix(3));
+    assert_eq!(num_remainder(fix(17), fix(5)), fix(2));
+    assert_eq!(num_modulo(fix(-1), fix(5)), fix(4));
+    assert_eq!(num_expt(fix(2), fix(10)), fix(1024));
+    assert_eq!(num_sqrt(fix(9)), fix(3));
+    assert_eq!(num_floor(num_div(fix(7), fix(2))), fix(3));
+    assert_eq!(num_ceiling(num_div(fix(7), fix(2))), fix(4));
+    assert_eq!(num_truncate(num_div(fix(-7), fix(2))), fix(-3));
+    assert_eq!(num_round(num_div(fix(5), fix(2))), fix(2)); // ties to even
+    let inexact = num_inexact(fix(5));
     assert_eq!(gc_as_flonum(inexact), 5.0);
-    assert_eq!(gc_num_exact(inexact), fix(5));
+    assert_eq!(num_exact(inexact), fix(5));
 
     // Collect and verify rooted struct, winder->struct, and external survive
     assert_eq!(gc_end_step(), OK);
@@ -429,7 +431,7 @@ fn equal_finds_cycles_and_spends_work() {
     assert_eq!(gc_vector_set(first, 0, first), OK);
     assert_eq!(gc_vector_set(second, 0, second), OK);
     assert_eq!(gc_set_work(10_000), OK);
-    assert_eq!(gc_equal(first, second), 1);
+    assert_eq!(equal(first, second), 1);
     assert!(gc_work_left() < 10_000);
 
     let mut long = Value::NULL.to_bits();
@@ -439,7 +441,7 @@ fn equal_finds_cycles_and_spends_work() {
         other = gc_cons(fix(number), other);
     }
     assert_eq!(gc_set_work(50), OK);
-    assert_eq!(gc_equal(long, other), -ERR_OUT_OF_WORK);
+    assert_eq!(equal(long, other), -ERR_OUT_OF_WORK);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_work_left(), 0);
     assert_eq!(gc_end_step(), OK);
@@ -494,7 +496,7 @@ fn structs_compare_by_fields_unless_their_type_is_an_identity_type() {
         let second = gc_make_struct(ty);
         assert_eq!(gc_struct_init_field(first, 0, fix(7)), OK);
         assert_eq!(gc_struct_init_field(second, 0, fix(7)), OK);
-        assert_eq!(gc_equal(first, second), expected);
+        assert_eq!(equal(first, second), expected);
     }
     assert_eq!(gc_end_step(), OK);
     gc_reset();
@@ -515,23 +517,10 @@ fn a_collected_external_gives_its_handle_back() {
     assert_eq!(gc_external_handle(gc_get_root(0)), 11);
     gc_reset();
 }
-#[test]
-fn garbage_made_in_one_long_step_runs_out_of_memory_without_collections_inside_it() {
-    assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
-    let mut made = 0;
-    while gc_cons(fix(1), fix(2)) != ERROR_SENTINEL {
-        made += 1;
-        assert!(made < 1 << 20, "a step that never collects ran out of memory");
-    }
-    assert_eq!(crate::last_error(), ERR_OUT_OF_MEMORY as u32);
-    gc_reset();
-}
 
 #[test]
 fn collections_inside_a_long_step_free_its_garbage_and_keep_the_arguments() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_collect_inside_steps(1), OK);
     assert_eq!(gc_begin_step(), OK);
     // Nothing else reaches the pair: only each call's own arguments keep it.
     let head = gc_cons(fix(7), fix(8));
@@ -551,7 +540,6 @@ fn collections_inside_a_long_step_free_its_garbage_and_keep_the_arguments() {
 #[test]
 fn live_data_that_fills_the_arena_runs_out_of_memory_inside_a_step() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_collect_inside_steps(1), OK);
     assert_eq!(gc_begin_step(), OK);
     // Live pairs fill memory, so the collections free nothing.
     let mut list = Value::NULL.to_bits();
@@ -601,6 +589,11 @@ fn watch(arguments: &[u64]) {
     }
 }
 
+/// A number operation of two numbers, as the tests of [`crate::test_ops`] run it.
+type Binary = fn(u64, u64) -> u64;
+/// A number operation of one number.
+type Unary = fn(u64) -> u64;
+
 /// Asserts that every object that [`watch`] watched is still alive, then stops watching them.
 fn survived(name: &str) {
     for index in 9..16 {
@@ -641,7 +634,7 @@ fn is_numbered(bits: u64, n: i64) -> bool {
 
 /// Makes a string of `len` copies of `byte`.
 fn repeated(byte: u32, len: u32) -> u64 {
-    gc_string_from_bv(gc_make_bytevector(len, byte), 0, len)
+    string_from_bv(make_bytevector(len, byte), 0, len)
 }
 
 /// Every allocating call collects first, and its arguments are held by nothing else. A call that does not keep one of
@@ -649,7 +642,6 @@ fn repeated(byte: u32, len: u32) -> u64 {
 #[test]
 fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     assert_eq!(gc_init(1 << 20, 16), OK);
-    assert_eq!(gc_collect_inside_steps(1), OK);
     assert_eq!(gc_begin_step(), OK);
     crate::stress_collections(true);
     let majors = gc_majors();
@@ -696,37 +688,37 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     churn(made);
     assert!(is_numbered(gc_vector_ref(made, 0), 70), "table_keys");
 
-    let bytes = hold(1, gc_make_bytevector(3, 65));
+    let bytes = hold(1, make_bytevector(3, 65));
     let_go();
     watch(&[bytes]);
-    let made = gc_string_from_bv(bytes, 0, 3);
+    let made = string_from_bv(bytes, 0, 3);
     survived("string_from_bv");
     churn(made);
-    assert!(gc_string_len(made) == 3 && gc_string_char_at(made, 2) == 65, "string_from_bv");
+    assert!(gc_string_len(made) == 3 && string_char_at(made, 2) == 65, "string_from_bv");
 
     let (left, right) = (hold(1, repeated(65, 300)), hold(2, repeated(66, 200)));
     let_go();
     watch(&[left, right]);
-    let made = gc_string_concat(left, right);
+    let made = string_concat(left, right);
     survived("string_concat");
     churn(made);
-    assert!(gc_string_len(made) == 500 && gc_string_char_at(made, 0) == 65 && gc_string_char_at(made, 499) == 66, "string_concat");
+    assert!(gc_string_len(made) == 500 && string_char_at(made, 0) == 65 && string_char_at(made, 499) == 66, "string_concat");
 
-    let text = hold(1, gc_string_concat(hold(2, repeated(65, 100)), hold(3, repeated(66, 100))));
+    let text = hold(1, string_concat(hold(2, repeated(65, 100)), hold(3, repeated(66, 100))));
     let_go();
     watch(&[text]);
-    let made = gc_string_slice(text, 90, 110);
+    let made = string_slice(text, 90, 110);
     survived("string_slice");
     churn(made);
-    assert!(gc_string_len(made) == 20 && gc_string_char_at(made, 0) == 65 && gc_string_char_at(made, 19) == 66, "string_slice");
+    assert!(gc_string_len(made) == 20 && string_char_at(made, 0) == 65 && string_char_at(made, 19) == 66, "string_slice");
 
     let text = hold(1, repeated(67, 50));
     let_go();
     watch(&[text]);
-    let made = gc_intern_symbol(text);
+    let made = intern_symbol(text);
     survived("intern_symbol");
     churn(made);
-    assert_eq!(gc_eqv(made, gc_intern_symbol(repeated(67, 50))), 1, "intern_symbol");
+    assert_eq!(eqv(made, intern_symbol(repeated(67, 50))), 1, "intern_symbol");
 
     let held = hold(1, numbered(80));
     let_go();
@@ -768,11 +760,12 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
 
     let (message, irritants) = (hold(1, repeated(68, 40)), hold(2, list(&[hold(3, numbered(120))])));
     let_go();
-    watch(&[message, irritants]);
-    let made = gc_make_error(message, irritants);
+    // `make-error` copies the irritants into a list of its own, so only the message must stay alive.
+    watch(&[message]);
+    let made = make_error(message, irritants);
     survived("make_error");
     churn(made);
-    assert_eq!(gc_string_char_at(gc_error_message(made), 39), 68, "make_error");
+    assert_eq!(string_char_at(gc_error_message(made), 39), 68, "make_error");
     assert!(is_numbered(gc_car(gc_error_irritants(made)), 120), "make_error");
 
     let target = hold(1, numbered(130));
@@ -792,12 +785,12 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     survived("ephemeron_set");
     hold(1, key);
     churn(table);
-    assert!(is_numbered(gc_ephemeron_get(table, key), 150), "ephemeron_set");
+    assert!(is_numbered(ephemeron_get(table, key), 150), "ephemeron_set");
     let_go();
     // The entry lives only while its key does.
     hold(2, key);
     watch(&[table]);
-    let made = gc_ephemeron_entries(table);
+    let made = ephemeron_entries(table);
     survived("ephemeron_entries");
     churn(made);
     assert!(is_numbered(gc_vector_ref(made, 0), 140) && is_numbered(gc_vector_ref(made, 1), 150), "ephemeron_entries");
@@ -808,15 +801,15 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     let made = gc_string_builder_add(builder, 0, added);
     survived("string_builder_add");
     churn(made);
-    assert_eq!(gc_string_char_at(gc_string_builder_to_string(made, 30), 29), 69, "string_builder_add");
+    assert_eq!(string_char_at(string_builder_to_string(made, 30), 29), 69, "string_builder_add");
 
     let builder = hold(1, gc_string_builder_add(hold(1, gc_make_string_builder(8)), 0, hold(2, repeated(70, 8))));
     let_go();
     watch(&[builder]);
-    let made = gc_string_builder_to_string(builder, 8);
+    let made = string_builder_to_string(builder, 8);
     survived("string_builder_to_string");
     churn(made);
-    assert_eq!(gc_string_char_at(made, 7), 70, "string_builder_to_string");
+    assert_eq!(string_char_at(made, 7), 70, "string_builder_to_string");
 
     let (buffer, added) = (hold(1, gc_make_string_buffer(2)), hold(2, repeated(71, 20)));
     let_go();
@@ -824,13 +817,13 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     assert_eq!(gc_string_buffer_add(buffer, added), OK, "string_buffer_add");
     survived("string_buffer_add");
     churn(buffer);
-    assert_eq!(gc_string_buffer_len(buffer), 20, "string_buffer_add");
+    assert_eq!(string_buffer_len(buffer), 20, "string_buffer_add");
     let_go();
     watch(&[buffer]);
-    let made = gc_string_buffer_to_string(buffer);
+    let made = string_buffer_to_string(buffer);
     survived("string_buffer_to_string");
     churn(made);
-    assert_eq!(gc_string_char_at(made, 19), 71, "string_buffer_to_string");
+    assert_eq!(string_char_at(made, 19), 71, "string_buffer_to_string");
 
     assert_eq!(gc_set_support(0), OK);
     let entry = hold(1, gc_make_closure(9, 0, 0));
@@ -843,11 +836,11 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
 
     // Large flonums and bignums are objects, so the number operations keep theirs too.
     let scale = 2f64.powi(900);
-    let cases: [(extern "C" fn(u64, u64) -> u64, f64, f64, f64, &str); 4] = [
-        (gc_num_add, 1.5 * scale, 2.25 * scale, 3.75 * scale, "num_add"),
-        (gc_num_sub, 1.5 * scale, 2.25 * scale, -0.75 * scale, "num_sub"),
-        (gc_num_mul, 1.5 * scale, 2.0 * scale, 3.0 * scale * scale, "num_mul"),
-        (gc_num_div, 3.0 * scale, 2.0 * scale, 1.5, "num_div"),
+    let cases: [(Binary, f64, f64, f64, &str); 4] = [
+        (num_add, 1.5 * scale, 2.25 * scale, 3.75 * scale, "num_add"),
+        (num_sub, 1.5 * scale, 2.25 * scale, -0.75 * scale, "num_sub"),
+        (num_mul, 1.5 * scale, 2.0 * scale, 3.0 * scale * scale, "num_mul"),
+        (num_div, 3.0 * scale, 2.0 * scale, 1.5, "num_div"),
     ];
     for (operation, left, right, expected, name) in cases {
         let (left, right) = (hold(1, gc_flonum(left)), hold(2, gc_flonum(right)));
@@ -857,13 +850,13 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
         let made = operation(left, right);
         survived(name);
         churn(made);
-        assert_eq!(gc_num_equal(made, gc_flonum(expected)), 1, "{name}");
+        assert_eq!(num_equal(made, gc_flonum(expected)), 1, "{name}");
     }
-    let cases: [(extern "C" fn(u64, u64) -> u64, i64, &str); 4] = [
-        (gc_num_quotient, 7, "num_quotient"),
-        (gc_num_remainder, 7, "num_remainder"),
-        (gc_num_modulo, 7, "num_modulo"),
-        (gc_num_expt, 2, "num_expt"),
+    let cases: [(Binary, i64, &str); 4] = [
+        (num_quotient, 7, "num_quotient"),
+        (num_remainder, 7, "num_remainder"),
+        (num_modulo, 7, "num_modulo"),
+        (num_expt, 2, "num_expt"),
     ];
     for (operation, right, name) in cases {
         let left = hold(1, gc_num_from_i64(i64::MAX));
@@ -871,7 +864,7 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
         // Made last, so no collection runs before root 0 holds it.
         let expected = match name {
             "num_quotient" => gc_num_from_i64(i64::MAX / 7),
-            "num_expt" => gc_num_mul(left, left),
+            "num_expt" => num_mul(left, left),
             _ => fix(i64::MAX % 7),
         };
         let_go();
@@ -880,16 +873,16 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
         watch(&[left]);
         let made = operation(left, fix(right));
         survived(name);
-        assert_eq!(gc_num_equal(made, expected), 1, "{name}");
+        assert_eq!(num_equal(made, expected), 1, "{name}");
         churn(made);
     }
-    let cases: [(extern "C" fn(u64) -> u64, f64, f64, &str); 6] = [
-        (gc_num_sqrt, 16.0 * scale, 4.0 * 2f64.powi(450), "num_sqrt"),
-        (gc_num_floor, scale, scale, "num_floor"),
-        (gc_num_ceiling, scale, scale, "num_ceiling"),
-        (gc_num_truncate, -scale, -scale, "num_truncate"),
-        (gc_num_round, scale, scale, "num_round"),
-        (gc_num_exact, scale, scale, "num_exact"),
+    let cases: [(Unary, f64, f64, &str); 6] = [
+        (num_sqrt, 16.0 * scale, 4.0 * 2f64.powi(450), "num_sqrt"),
+        (num_floor, scale, scale, "num_floor"),
+        (num_ceiling, scale, scale, "num_ceiling"),
+        (num_truncate, -scale, -scale, "num_truncate"),
+        (num_round, scale, scale, "num_round"),
+        (num_exact, scale, scale, "num_exact"),
     ];
     for (operation, value, expected, name) in cases {
         let value = hold(1, gc_flonum(value));
@@ -899,12 +892,12 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
         let made = operation(value);
         survived(name);
         churn(made);
-        assert_eq!(gc_num_equal(made, gc_flonum(expected)), 1, "{name}");
+        assert_eq!(num_equal(made, gc_flonum(expected)), 1, "{name}");
     }
     let value = hold(1, gc_num_from_i64(i64::MAX));
     let_go();
     watch(&[value]);
-    let made = gc_num_inexact(value);
+    let made = num_inexact(value);
     survived("num_inexact");
     churn(made);
     assert_eq!(gc_as_flonum(made), i64::MAX as f64, "num_inexact");
@@ -967,23 +960,23 @@ fn an_ephemeron_entry_lives_only_while_its_key_does() {
     // Each value refers to its own key, which must not keep the key alive.
     assert_eq!(gc_ephemeron_set(table, kept, gc_cons(kept, fix(10))), OK);
     assert_eq!(gc_ephemeron_set(table, dropped, gc_cons(dropped, fix(20))), OK);
-    assert_eq!(gc_ephemeron_len(table), 2);
-    assert_eq!(gc_ephemeron_has(table, dropped), 1);
-    assert_eq!(gc_ephemeron_get(table, fix(9)), ERROR_SENTINEL);
+    assert_eq!(ephemeron_len(table), 2);
+    assert_eq!(ephemeron_has(table, dropped), 1);
+    assert_eq!(ephemeron_get(table, fix(9)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_NOT_FOUND as u32);
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_begin_step(), OK);
     let (table, kept) = (gc_get_root(0), gc_get_root(1));
-    assert_eq!(gc_ephemeron_len(table), 1);
-    assert_eq!(gc_cdr(gc_ephemeron_get(table, kept)), fix(10));
-    let entries = gc_ephemeron_entries(table);
+    assert_eq!(ephemeron_len(table), 1);
+    assert_eq!(gc_cdr(ephemeron_get(table, kept)), fix(10));
+    let entries = ephemeron_entries(table);
     assert_eq!(gc_vector_len(entries), 2);
     assert_eq!(gc_vector_ref(entries, 0), kept);
-    assert_eq!(gc_ephemeron_delete(table, kept), 1);
-    assert_eq!(gc_ephemeron_delete(table, kept), 0);
-    assert_eq!(gc_ephemeron_has(table, kept), 0);
-    assert_eq!(gc_ephemeron_len(gc_make_table()), -ERR_TYPE);
+    assert_eq!(ephemeron_delete(table, kept), 1);
+    assert_eq!(ephemeron_delete(table, kept), 0);
+    assert_eq!(ephemeron_has(table, kept), 0);
+    assert_eq!(ephemeron_len(gc_make_table()), -ERR_TYPE);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
@@ -996,31 +989,31 @@ fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
     let text = repeated(65, 3);
     let builder = gc_make_string_builder(8);
     assert_eq!(gc_object_tag(builder), gc_tag_string_builder());
-    assert_eq!(gc_string_builder_length_after(0, text), 3);
-    assert_eq!(gc_string_builder_length_after(3, accent), 5);
+    assert_eq!(string_builder_length_after(0, text), 3);
+    assert_eq!(string_builder_length_after(3, accent), 5);
     assert_eq!(gc_string_builder_add(builder, 0, text), builder);
     // Appending at the end writes in place.
     assert_eq!(gc_string_builder_add(builder, 3, accent), builder);
     // Appending at an earlier length copies, so the first builder keeps its bytes.
     let other = gc_string_builder_add(builder, 3, ex);
     assert_ne!(other, builder);
-    let (first, second) = (gc_string_builder_to_string(builder, 5), gc_string_builder_to_string(other, 4));
-    assert_eq!((gc_string_len(first), gc_string_char_at(first, 3)), (4, 0xe9));
-    assert_eq!((gc_string_len(second), gc_string_char_at(second, 3)), (4, i32::from(b'x')));
+    let (first, second) = (string_builder_to_string(builder, 5), string_builder_to_string(other, 4));
+    assert_eq!((gc_string_len(first), string_char_at(first, 3)), (4, 0xe9));
+    assert_eq!((gc_string_len(second), string_char_at(second, 3)), (4, i32::from(b'x')));
     // A length inside a character would cut it in two.
-    assert_eq!(gc_string_builder_to_string(builder, 4), ERROR_SENTINEL);
+    assert_eq!(string_builder_to_string(builder, 4), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
 
     let buffer = gc_make_string_buffer(0);
     assert_eq!(gc_object_tag(buffer), gc_tag_string_buffer());
     assert_eq!(gc_string_buffer_add(buffer, text), OK);
     assert_eq!(gc_string_buffer_add(buffer, accent), OK);
-    assert_eq!(gc_string_buffer_len(buffer), 4);
-    let made = gc_string_buffer_to_string(buffer);
+    assert_eq!(string_buffer_len(buffer), 4);
+    let made = string_buffer_to_string(buffer);
     assert_eq!(gc_string_buffer_add(buffer, ex), OK);
     // Adding to the buffer did not change the string made before.
-    assert_eq!((gc_string_len(made), gc_string_buffer_len(buffer)), (4, 5));
-    assert_eq!(gc_string_buffer_len(builder), -ERR_TYPE);
+    assert_eq!((gc_string_len(made), string_buffer_len(buffer)), (4, 5));
+    assert_eq!(string_buffer_len(builder), -ERR_TYPE);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }

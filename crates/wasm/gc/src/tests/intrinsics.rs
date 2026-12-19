@@ -7,6 +7,7 @@ use ragwort_common_core::kind::Kind;
 use ragwort_common_core::{ExpectedArity, Fault, Fuel};
 use ragwort_common_intrinsics::Intrinsic;
 
+use crate::test_ops::*;
 use crate::abi::*;
 use crate::{ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};
 
@@ -16,11 +17,11 @@ fn fix(n: i64) -> u64 {
 
 /// Makes a string of `text` through a bytevector.
 fn string(text: &str) -> u64 {
-    let bytes = gc_make_bytevector(text.len() as u32, 0);
+    let bytes = make_bytevector(text.len() as u32, 0);
     for (index, byte) in text.bytes().enumerate() {
-        assert_eq!(gc_bytevector_set(bytes, index as u32, u32::from(byte)), OK);
+        assert_eq!(bytevector_set(bytes, index as u32, u32::from(byte)), OK);
     }
-    gc_string_from_bv(bytes, 0, text.len() as u32)
+    string_from_bv(bytes, 0, text.len() as u32)
 }
 
 /// Returns the number of the intrinsic `name`.
@@ -61,7 +62,7 @@ fn samples() -> Vec<u64> {
         fix(1),
         fix(-3),
         gc_flonum(2.5),
-        gc_num_mul(fix(1 << 40), fix(1 << 40)),
+        num_mul(fix(1 << 40), fix(1 << 40)),
         string("abc"),
         Value::char('x').to_bits(),
         list,
@@ -123,7 +124,6 @@ fn same_value(left: u64, right: u64) -> bool {
 fn foldable_operations_give_what_the_vm_gives() {
     assert_eq!(gc_init(64 << 20, 1), OK);
     // The results are garbage. Collections inside the step free them, and move nothing.
-    assert_eq!(gc_collect_inside_steps(1), OK);
     assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_set_work(u64::MAX / 4), OK);
     let values = samples();
@@ -238,7 +238,6 @@ fn operations_spend_the_shared_allowance() {
 #[test]
 fn collections_between_calls_keep_the_stack() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_collect_inside_steps(1), OK);
     assert_eq!(gc_begin_step(), OK);
     crate::stress_collections(true);
     let majors = gc_majors();

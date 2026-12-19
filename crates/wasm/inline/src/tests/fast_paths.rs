@@ -266,7 +266,7 @@ fn probe_module() -> Vec<u8> {
 /// and the symbols `a` to `e`, mapped to 100 to 500.
 const HOST_TABLE: i64 = 77;
 
-/// Answers the runtime's questions about host objects (`ABI.md`, section 4.10) for [`HOST_TABLE`].
+/// Answers the runtime's questions about host objects (`docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10) for [`HOST_TABLE`].
 fn host_object(mut caller: Caller<'_, ()>, op: i32, handle: i64, exchange: i32) -> i64 {
     use ragwort_wasm_layout::host_object::{KEY, NO_POSITIONS, RESULT, TABLE_GET, TABLE_GET_AT, TAG_INTEGER, TAG_SYMBOL};
     const WRONG_TYPE: i64 = -(ragwort_wasm_layout::ERR_TYPE as i64);
@@ -598,7 +598,8 @@ impl Linked {
         let instance = self.instance();
         let symbol = self.symbol("pair?");
         // Bytevectors have the type number after immutable vectors.
-        let bytes = self.runtime_value::<(i32, i32)>("gc_make_bytevector", (3, 7)) as u64;
+        self.runtime_call::<i32, i32>("gc_scratch_reserve", 3);
+        let bytes = self.runtime_value::<(i32, i32)>("gc_bytevector_from_scratch", (3, 0)) as u64;
         let mut samples = vec![pair, vector as u64, frozen as u64, empty as u64, cell as u64, instance, symbol, bytes];
         samples.extend([fixnum(42), fixnum(-1), Value::FALSE.to_bits(), Value::NULL.to_bits(), Value::char('a').to_bits()]);
         samples.push(ERROR_SENTINEL);
@@ -1130,6 +1131,15 @@ impl Linked {
         self.memory.write(&mut self.store, address as usize, text.as_bytes()).expect("scratch");
         self.runtime_value::<i32>("gc_string_from_scratch", text.len() as i32) as u64
     }
+
+    /// Returns the text of the string `string`, read through the scratch buffer.
+    fn text(&mut self, string: u64) -> String {
+        let length = self.runtime_call::<i64, i32>("gc_string_to_scratch", string as i64);
+        let address = self.runtime_call::<i32, i32>("gc_scratch_reserve", 0);
+        let mut bytes = vec![0; length as usize];
+        self.memory.read(&self.store, address as usize, &mut bytes).expect("scratch");
+        String::from_utf8(bytes).expect("UTF-8")
+    }
 }
 
 #[test]
@@ -1163,10 +1173,7 @@ fn intrinsic_calls_return_what_the_intrinsics_return() {
     let left = linked.string("ab");
     let right = linked.string("cd");
     let joined = linked.probe_value::<(i64, i64)>("call_string_append", (left as i64, right as i64)) as u64;
-    let expected = linked.string("abcd");
-    assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_equal", (joined as i64, expected as i64)), 1);
-    let reversed = linked.string("cdab");
-    assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_equal", (joined as i64, reversed as i64)), 0);
+    assert_eq!(linked.text(joined), "abcd");
     assert_eq!(linked.stack_depth(), 0);
 }
 
@@ -1459,9 +1466,7 @@ fn a_failed_export_of_each_group_leaves_its_status_in_the_word() {
     let table = linked.runtime_value::<()>("gc_make_table", ());
     assert_eq!(linked.runtime_call::<(i64, i64), i64>("gc_table_get", (table, fixnum(5) as i64)) as u64, ERROR_SENTINEL);
     assert_eq!(linked.last_error(), ERR_NOT_FOUND);
-    // Numbers: a sum with a pair, and a real of a pair. A NaN that is the answer leaves 0.
-    assert_eq!(linked.runtime_call::<(i64, i64), i64>("gc_num_add", (pair as i64, fixnum(1) as i64)) as u64, ERROR_SENTINEL);
-    assert_eq!(linked.last_error(), ERR_TYPE);
+    // Numbers: a real of a pair. A NaN that is the answer leaves 0.
     assert!(linked.runtime_call::<i64, f64>("gc_as_flonum", pair as i64).is_nan());
     assert_eq!(linked.last_error(), ERR_TYPE);
     let nan = linked.runtime_value::<f64>("gc_flonum", f64::NAN);

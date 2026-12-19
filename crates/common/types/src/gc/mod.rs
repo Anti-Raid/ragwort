@@ -2858,15 +2858,21 @@ impl<'gc> Mutation<'gc> {
     /// [`Mutation::keep`]. It runs only in a mutation directly inside the held step, outside any instruction loop or
     /// [`Collecting`] scope.
     pub fn collect_in_held_step(&self) -> bool {
-        let meta = self.heap.m;
-        if !meta.held.get() || meta.depth.get() != 2 || meta.loops.get() != 0 || meta.collecting.get() != 0 {
-            return false;
-        }
-        if meta.budget.injecting() || !meta.tables_free() {
+        if !self.may_collect_in_held_step() {
             return false;
         }
         self.heap.collect_in_step();
         true
+    }
+
+    /// Returns whether [`Mutation::collect_in_held_step`] would run a collection now. A test mode that collects as often
+    /// as it can asks first, so it never stops an operation that has no way to collect.
+    pub fn may_collect_in_held_step(&self) -> bool {
+        let meta = self.heap.m;
+        if !meta.held.get() || meta.depth.get() != 2 || meta.loops.get() != 0 || meta.collecting.get() != 0 {
+            return false;
+        }
+        !meta.budget.injecting() && meta.tables_free()
     }
 
     /// Keeps `value` alive through the collections inside this step. See [`Mutation::collecting`].
@@ -3116,6 +3122,18 @@ impl<'gc> Mutation<'gc> {
     /// Returns an empty [`Charge`] against the budget, for memory kept outside the arena.
     pub fn charge(&self) -> Charge<'gc> {
         Charge::new(self)
+    }
+
+    /// Charges `bytes` of memory outside the arena that outlives one call, such as code that a compile holds until it writes it
+    /// into the arena. Fails as an allocation does if the budget or the outside limit cannot cover them. The caller refunds the
+    /// same bytes with [`Mutation::refund_outside`].
+    pub fn charge_outside(&self, bytes: usize) -> Result<(), OutOfMemory> {
+        self.heap.m.budget.charge_outside(bytes)
+    }
+
+    /// Refunds `bytes` that [`Mutation::charge_outside`] charged.
+    pub fn refund_outside(&self, bytes: usize) {
+        self.heap.m.budget.refund_outside(bytes);
     }
 
     /// Returns whether `bytes` more bytes fit in the budget. Unlike [`Mutation::ensure`], a `false` does not fail the step. It

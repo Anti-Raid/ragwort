@@ -158,6 +158,17 @@ impl<'gc> AnyVector<'gc> {
         self.len(mc) == 0
     }
 
+    /// Writes item `index`, of an immutable vector too, while a loader builds a constant whose items refer back to it. Returns
+    /// `false` if `index` is out of range.
+    pub fn fill(self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> bool {
+        let items = self.items(mc);
+        if index >= items.len() {
+            return false;
+        }
+        items.set(mc, index, value);
+        true
+    }
+
     #[inline]
     pub fn get(self, mc: &Mutation<'gc>, index: usize) -> Option<Value<'gc>> {
         let items = self.items(mc);

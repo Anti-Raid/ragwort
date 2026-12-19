@@ -1,5 +1,5 @@
 //! Collections inside a step while compiled code runs. Compiled code holds values in Wasm locals, which no collection sees,
-//! so it keeps the live ones below `sp` around each call that may collect (`ABI.md`, section 4.18). Each program holds a
+//! so it keeps the live ones below `sp` around each call that may collect (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18). Each program holds a
 //! value across such calls, with a weak reference to it, and checks that the value was not freed.
 
 use ragwort_common_core::host::HostLibrary;

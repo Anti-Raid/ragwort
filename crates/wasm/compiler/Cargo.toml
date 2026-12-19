@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# The calling convention of compiled code (`ABI.md`, section 4.15): emitters for records, returns and control calls, and
+# The calling convention of compiled code (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15): emitters for records, returns and control calls, and
 # the support module that every runtime instantiates once.
 [dependencies]
 ragwort-common-core = { path = "../../common/core" }
@@ -27,7 +27,7 @@ ragwort-wasm-gc = { path = "../gc" }
 ragwort-bytecode-compiler = { path = "../../bytecode/compiler" }
 ragwort-bytecode-vm = { path = "../../bytecode/vm" }
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
-# Checks that each compiled module validates with exactly the baseline features (`ABI.md`, section 1).
+# Checks that each compiled module validates with exactly the baseline features (`docs/wasm-abi/module-and-memory.md`, section 1).
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd"] }
 
 [lints]

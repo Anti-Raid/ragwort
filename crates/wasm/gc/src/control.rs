@@ -283,15 +283,6 @@ pub fn make_struct(ty: u64) -> u64 {
     })
 }
 
-/// Returns the struct type of a struct instance.
-pub fn struct_type(inst: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        let made = Value::from_bits(inst).downcast::<objects::Struct>(mc).ok_or(ERR_TYPE)?;
-        let kind = made.kind(mc).ok_or(ERR_TYPE)?;
-        Ok(Value::object(mc, kind))
-    })
-}
-
 /// Returns the meta table of a struct type, inherited from its parent if it has none, or `#f`.
 pub fn struct_type_meta(ty: u64) -> u64 {
     with_mutation_u64(|mc| {
@@ -428,12 +419,19 @@ pub fn coroutine_set_winders(co: u64, winders: u64) -> i32 {
 // Errors
 // ---------------------------------------------------------------------------
 
-/// Makes an error object as `make-error` does: kind `error`, with `message` and the list `irritants`.
-pub fn make_error(message: u64, irritants: u64) -> u64 {
-    with_mutation_u64(|mc| {
+/// Makes an error object of a constant: its failure, as `Wire` writes it, is the first `len` bytes of the scratch buffer.
+/// Fails with `ERR_INVALID_ARG` if they do not read as one.
+pub fn condition_from_scratch(len: u32, message: u64, irritants: u64, trace: u64) -> u64 {
+    crate::with_scratch_u64(len, move |mc, bytes| {
         room(mc, SMALL)?;
-        let failure = mc.frozen(Failure { fault: Fault::Error, operation: None }).map_err(code)?;
-        let made = Condition::new(mc, failure, Value::from_bits(message), Value::from_bits(irritants), Value::FALSE).map_err(code)?;
+        mc.spend_work(bytes.len() as u64).map_err(code)?;
+        let mut reader = ragwort_common_types::wire::Reader::new(bytes, &());
+        let failure = <Failure as ragwort_common_types::Wire>::read(&mut reader).map_err(|_| crate::ERR_INVALID_ARG)?;
+        if !reader.is_empty() {
+            return Err(crate::ERR_INVALID_ARG);
+        }
+        let failure = mc.frozen(failure).map_err(code)?;
+        let made = Condition::new(mc, failure, Value::from_bits(message), Value::from_bits(irritants), Value::from_bits(trace)).map_err(code)?;
         Ok(Value::object(mc, made))
     })
 }

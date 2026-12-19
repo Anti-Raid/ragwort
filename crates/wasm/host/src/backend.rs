@@ -105,14 +105,11 @@ impl<E: Engine> WasmRuntime<E> {
             calls.stack_window(&mut state).map_err(|_| EngineError::Start(-1))?;
             let heap_base = calls.raw(Export::HeapBase, &[]).map_err(|_| EngineError::Start(-1))? as u32;
             state.layouts = Layouts::new(heap_base);
-            // The host keeps the values that it holds in the scope, so an allocation inside a step may collect when the arena
-            // needs room, as one by compiled code does.
-            calls.status(Export::CollectInsideSteps, &[1]).map_err(|_| EngineError::Start(-1))?;
         }
         Ok(runtime)
     }
 
-    /// Runs `body` in a step, in which values do not move, and ends the step after it. See `ABI.md`, section 4.1.
+    /// Runs `body` in a step, in which values do not move, and ends the step after it. See `docs/wasm-abi/steps-collection-and-fuel.md`, section 4.1.
     ///
     /// Each step has its own `'gc`, so its values cannot leave `body` or reach another runtime's step. A handle keeps a value
     /// across steps.
@@ -158,15 +155,22 @@ impl<E: Engine> WasmRuntime<E> {
     fn begin_step(&mut self) -> Result<WasmSession<'_, '_, E>, Fault> {
         self.usable()?;
         let error_word = self.state.borrow().last_error_word;
-        Calls { access: &mut self.instance, error_word }.status(Export::BeginStep, &[])?;
-        // The runtime empties the scope when a step begins.
-        self.state.borrow_mut().scope.clear();
+        let mut calls = Calls { access: &mut self.instance, error_word };
+        calls.status(Export::BeginStep, &[])?;
+        // A step's values are of no use after it, so it starts holding none.
+        calls.clear_held(&mut self.state.borrow_mut())?;
         Ok(WasmSession { instance: &mut self.instance, state: &self.state, links: &self.links, step: PhantomData })
     }
 
     /// Returns the runtime's instance, its host state and what it has linked, apart.
     pub(crate) fn parts_linked(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>, &Links<E>) {
         (&mut self.instance, &self.state, &self.links)
+    }
+
+    /// Returns how many modules that compiles inside the runtime made (`gc_load_module`) the host has linked. See
+    /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
+    pub fn live_modules(&self) -> usize {
+        self.links.live_count()
     }
 
     pub(crate) fn libraries(&mut self) -> &mut HashMap<String, WasmHandle> {
@@ -242,7 +246,7 @@ impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
 
     /// Returns a context for host-call-style work outside a call, such as making the values that a host passes in.
     ///
-    /// The values that it makes or reads stay in the scope until the step ends, since they may be used anywhere in it.
+    /// The values that it makes or reads stay on the current stack until the step ends, since they may be used anywhere in it.
     pub fn with_cx<R>(&mut self, body: impl FnOnce(&mut WasmCx<'_, 'gc>) -> R) -> R {
         let mut state = self.state.borrow_mut();
         body(&mut WasmCx::outside(&mut *self.instance, &mut state))
@@ -260,7 +264,11 @@ impl<E: Engine> Drop for WasmSession<'_, '_, E> {
         if self.state.borrow_mut().usable(&*self.instance).is_err() {
             return;
         }
-        let _ended = self.calls().status(Export::EndStep, &[]);
+        // The values that the step held leave the current stack with it.
+        let mut state = self.state.borrow_mut();
+        let mut calls = Calls { access: &mut *self.instance, error_word: state.last_error_word };
+        let _cleared = calls.clear_held(&mut state);
+        let _ended = calls.status(Export::EndStep, &[]);
     }
 }
 
@@ -276,7 +284,9 @@ impl<E: Engine> BackendCompile for Wasm<E> {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
         if let Some(builder) = &self.builder {
-            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, Some(&mut builder.borrow_mut()), false)
+            let mut builder = builder.borrow_mut();
+            let joining = ragwort_wasm_compiler::codegen::Joining { builder: &mut builder, cell: None };
+            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, Some(joining), false)
         } else {
             ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, None, false)
         }

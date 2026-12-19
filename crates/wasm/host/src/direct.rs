@@ -11,7 +11,7 @@ use ragwort_wasm_layout::{
     EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FLAT_CHARS_BITS, FLAT_STRING, FLAT_STRING_CHARS,
     FLAT_UNUSED_SHIFT, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK,
     INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT, INLINE_STRING_TAG, LENGTH_SHIFT, OBJECT_TAG, ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, ROOTS_BASE, ROOTS_LEN,
-    SCOPE_BASE, SCOPE_LEN, SCOPE_TOP, SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD,
+    SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
 };
 
@@ -27,7 +27,7 @@ pub(crate) struct Flat<'m> {
     pub(crate) bytes: &'m [u8],
 }
 
-/// What a read of a table through a cell of the inline table read found. See `ABI.md`, section 4.12.
+/// What a read of a table through a cell of the inline table read found. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Hinted {
     /// The value of the key.
@@ -392,94 +392,100 @@ pub(crate) fn is_object(bits: u64) -> bool {
     bits & TAG_MASK == OBJECT_TAG
 }
 
-/// The host's side of the scope at `gc_scope_window()`, where it keeps the values that it holds inside a step. See `ABI.md`,
-/// section 4.13. The host writes the slots and `top` in place, and grows the slots with `gc_grow_scope`.
+/// The values that the host holds inside a step, so that a collection inside it keeps them. See
+/// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.4.
 ///
-/// Values wait in [`Scope::pending`] until the host calls an export, the only thing that can collect while the host runs.
-/// So a host call that makes no export call writes no slot.
+/// There is always a current stack: the running coroutine's segment, or the main stack when no coroutine runs. The host
+/// keeps its values on it, above `sp`, as Luau keeps the values of a C function on the current thread's stack. They wait in
+/// [`Held::pending`] until the host calls an export, the only thing that can collect while the host runs, so a host call
+/// that makes no export call writes nothing.
+///
+/// A run that the host starts goes on above the values held before it. If it pauses, its frames stay on the stack, and the
+/// values held before it stay below them until it ends.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Scope {
-    /// The address of the scope window, or 0 until the first growth reads it. It never moves.
-    pub(crate) window: u32,
-    /// The address of slot 0, as the window showed it after the last growth.
-    pub(crate) base: u32,
-    /// The number of slots, as the window showed it after the last growth.
-    pub(crate) len: u32,
-    /// The slots in use. The `top` in memory may be higher: [`Scope::release`] leaves it to the next push, so the values
-    /// above this `top` stay kept until then.
-    pub(crate) top: u32,
-    /// The objects that the host holds above `top` and has not written yet. The vector is reused, so holding values allocates
-    /// only when it outgrows every earlier step.
+pub(crate) struct Held {
+    /// The objects that the host holds and has not written yet.
     pub(crate) pending: Vec<u64>,
+    /// The slots that the host wrote and still holds above the frames of every run: the top ones below `sp`.
+    pub(crate) pushed: u32,
+    /// For each run that the host started and that has not ended, the slots that the host held below it.
+    pub(crate) under_runs: Vec<u32>,
+    /// The slots that the host released but that are still below `sp`, because releasing writes nothing. The next write of
+    /// held values or [`Held::take_owed`] lowers `sp` past them.
+    pub(crate) owed: u32,
 }
 
-impl Scope {
-    /// Reads where the slots are and how many there are, after they grew.
-    pub(crate) fn read_slots(&mut self, memory: &[u8]) -> Result<(), Fault> {
-        self.base = half(memory, self.window.wrapping_add(SCOPE_BASE))?;
-        self.len = half(memory, self.window.wrapping_add(SCOPE_LEN))?;
-        Ok(())
-    }
-
-    /// Returns whether `count` more values fit in the slots.
-    pub(crate) fn fits(&self, count: usize) -> bool {
-        count <= self.len.saturating_sub(self.top) as usize
-    }
-
-    /// Returns the place that [`Scope::release`] goes back to: the slots in use and the values pending.
+impl Held {
+    /// Returns the place that [`Held::release`] goes back to: the values held, written or pending.
     pub(crate) fn mark(&self) -> usize {
-        self.top as usize + self.pending.len()
+        self.pushed as usize + self.pending.len()
     }
 
-    /// Holds `bits` until the scope is released below it. A value that is not an object needs no slot.
+    /// Holds `bits` until the values are released below it. A value that is not an object needs no slot.
     pub(crate) fn hold(&mut self, bits: u64) {
         if is_object(bits) {
             self.pending.push(bits);
         }
     }
 
-    /// Holds the objects of `values`, as [`Scope::hold`] does.
+    /// Holds the objects of `values`, as [`Held::hold`] does.
     pub(crate) fn hold_all(&mut self, values: &[u64]) {
         for bits in values {
             self.hold(*bits);
         }
     }
 
-    /// Writes the pending values to the slots from `top`, which must have room for all of them, and writes the new `top`.
-    pub(crate) fn write_pending(&mut self, memory: &mut [u8]) -> Result<(), Fault> {
-        let mut top = self.top;
+    /// Writes the pending values at `sp` of `stack`, which must have room for all of them, and raises `sp` in the window at
+    /// `window` past them.
+    pub(crate) fn write_pending(&mut self, memory: &mut [u8], window: u32, stack: Stack) -> Result<(), Fault> {
+        // The slots released since the last write are reused, which lowers `sp` past them at no extra cost.
+        let mut slot = stack.used().checked_sub(self.owed).ok_or(Fault::Malformed)?;
         for bits in &self.pending {
-            set_word(memory, self.base.wrapping_add(top.wrapping_mul(8)), *bits)?;
-            top += 1;
+            set_word(memory, stack.slot(slot), *bits)?;
+            slot += 1;
         }
-        self.set_top(memory, top)?;
+        stack.set_top(memory, window, slot)?;
+        let written = u32::try_from(self.pending.len()).map_err(|_| Fault::Malformed)?;
+        self.pushed = self.pushed.checked_add(written).ok_or(Fault::Malformed)?;
         self.pending.clear();
+        self.owed = 0;
         Ok(())
     }
 
-    /// Writes `top`, which drops the values of the slots from it up.
-    fn set_top(&mut self, memory: &mut [u8], top: u32) -> Result<(), Fault> {
-        set_half(memory, self.window.wrapping_add(SCOPE_TOP), top)?;
-        self.top = top;
-        Ok(())
-    }
-
-    /// Drops the values that the scope gained since [`Scope::mark`] gave `mark`. It writes nothing: the next push writes the lower
-    /// `top`, and until then a collection keeps the values, which costs memory but no correctness. So a host call that
-    /// keeps values pays for one memory access, not two.
+    /// Drops the values held since [`Held::mark`] gave `mark`. It writes nothing: the slots it frees stay below `sp` as
+    /// [`Held::owed`] until the next write of held values reuses them or [`Held::take_owed`] lowers `sp`. Until then a
+    /// collection keeps their values, which costs memory but no correctness.
     pub(crate) fn release(&mut self, mark: usize) {
-        let top = self.top as usize;
-        if mark >= top {
-            self.pending.truncate(mark - top);
-        } else {
-            self.pending.clear();
-            self.top = mark as u32;
+        let pushed = self.pushed as usize;
+        if mark >= pushed {
+            self.pending.truncate(mark - pushed);
+            return;
         }
+        self.pending.clear();
+        self.owed += self.pushed - mark as u32;
+        self.pushed = mark as u32;
     }
 
-    /// Empties the scope, as the runtime does when a step begins.
-    pub(crate) fn clear(&mut self) {
-        self.top = 0;
+    /// Returns the slots that [`Held::release`] freed below `sp`, which the caller pops now, and forgets them.
+    pub(crate) fn take_owed(&mut self) -> u32 {
+        std::mem::take(&mut self.owed)
+    }
+
+    /// Notes that a run starts above the values held now, which are written.
+    pub(crate) fn run_starts(&mut self) {
+        self.under_runs.push(self.pushed);
+        self.pushed = 0;
+    }
+
+    /// Notes that the last run started has ended: its frames are gone, so the values held below it are on top again.
+    pub(crate) fn run_ends(&mut self) {
+        let below = self.under_runs.pop().unwrap_or(0);
+        self.pushed = self.pushed.saturating_add(below);
+    }
+
+    /// Drops the values that are not below a paused run, and returns how many slots below `sp` the caller pops.
+    pub(crate) fn drop_all(&mut self) -> u32 {
         self.pending.clear();
+        std::mem::take(&mut self.pushed) + std::mem::take(&mut self.owed)
     }
 }

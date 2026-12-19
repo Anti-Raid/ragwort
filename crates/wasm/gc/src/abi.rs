@@ -65,7 +65,7 @@ macro_rules! returns {
 
 /// How an export returns a failure. Every export sets the last-error word, the `i32` at `gc_last_error_addr()`, to `0`
 /// when it starts, and a failure leaves its status there. A caller reads the word only after a result that says the call
-/// failed. See `ABI.md`, section 2.
+/// failed. See `docs/wasm-abi/values-and-errors.md`, section 2.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Returns {
     /// Nothing, a status, an address, or a number that cannot fail.
@@ -103,11 +103,11 @@ macro_rules! hold {
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "ragwort")]
 unsafe extern "C" {
-    /// Runs operation `op` of the host's table or vector `handle`, with the exchange record at `exchange`. See `ABI.md`,
+    /// Runs operation `op` of the host's table or vector `handle`, with the exchange record at `exchange`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`,
     /// section 4.10, and [`crate::hosted`].
     pub(crate) safe fn host_object(op: u32, handle: u64, exchange: u32) -> i64;
 
-    /// Runs operation `op` of compiled code with `a` and `b`, writing its value to the `u64` at `exchange`. See `ABI.md`,
+    /// Runs operation `op` of compiled code with `a` and `b`, writing its value to the `u64` at `exchange`. See `docs/wasm-abi/compiled-programs-and-loading.md`,
     /// section 4.19, and [`crate::calls`].
     pub(crate) safe fn host_code(op: u32, a: u64, b: u64, exchange: u32) -> i32;
 }
@@ -155,15 +155,12 @@ exports! {
     fn gc_collect_in_step() -> i32 = crate::collect_in_step;
     fn gc_set_work(limit: u64) -> i32 = crate::set_work;
     fn gc_work_left() -> u64 = crate::work_left;
-    fn gc_collect_inside_steps(on: u32) -> i32 = crate::collect_inside_steps;
     fn gc_work_addr() -> u32 = crate::work_addr;
     fn gc_trim() -> i32 = crate::trim;
     fn gc_get_root(index: u32) -> value = crate::get_root;
     fn gc_set_root(index: u32, bits: value) -> i32 = crate::set_root;
     fn gc_root_window() -> u32 = crate::root_window;
     fn gc_grow_roots(len: u32) -> i32 = crate::grow_roots;
-    fn gc_scope_window() -> u32 = crate::scope::scope_window;
-    fn gc_grow_scope(len: u32) -> i32 = crate::scope::grow_scope;
     fn gc_scratch_reserve(len: u32) -> u32 = crate::scratch_reserve;
     fn gc_string_from_scratch(len: u32) -> value = crate::string_from_scratch;
     fn gc_string_to_scratch(s: value) -> i32 = crate::string_to_scratch;
@@ -200,14 +197,12 @@ exports! {
     fn gc_make_module(name: value, items: value) -> value = crate::modules::make_module;
     fn gc_program(program: value, module: value) -> value = crate::modules::program;
     fn gc_program_code(program: value) -> i32 = crate::modules::program_code;
+    fn gc_program_linked(program: value, link: u32) -> i32 = crate::modules::program_linked;
     fn gc_vector_len(vec: value) -> i32 = crate::collections::vector_len;
     fn gc_vector_ref(vec: value, index: u32) -> value = crate::collections::vector_ref;
     fn gc_vector_set(vec: value, index: u32, val: value) -> i32 = crate::collections::vector_set;
+    fn gc_fill_constant(object: value, item: u32, val: value) -> i32 = crate::collections::fill_constant;
     fn gc_vector_freeze(vec: value) -> value = crate::collections::vector_freeze;
-    fn gc_make_bytevector(len: u32, fill: u32) -> value = crate::collections::make_bytevector;
-    fn gc_bytevector_len(bv: value) -> i32 = crate::collections::bytevector_len;
-    fn gc_bytevector_ref(bv: value, index: u32) -> i32 = crate::collections::bytevector_ref;
-    fn gc_bytevector_set(bv: value, index: u32, byte: u32) -> i32 = crate::collections::bytevector_set;
     fn gc_make_table() -> value = crate::collections::make_table;
     fn gc_table_len(table: value) -> i32 = crate::collections::table_len;
     fn gc_table_get(table: value, key: value) -> value = crate::collections::table_get;
@@ -220,17 +215,8 @@ exports! {
     fn gc_make_shape(keys: value) -> value = crate::collections::make_shape;
     fn gc_is_shape(value: value) -> i32 = crate::collections::is_shape;
     fn gc_make_shaped_table(shape: value, values: value) -> value = crate::collections::make_shaped_table;
-    fn gc_string_from_bv(bv: value, start: u32, end: u32) -> value = crate::collections::string_from_bv;
     fn gc_string_len(s: value) -> i32 = crate::collections::string_len;
     fn gc_string_byte_len(s: value) -> i32 = crate::collections::string_byte_len;
-    fn gc_string_equal(a: value, b: value) -> i32 = crate::collections::string_equal;
-    fn gc_string_compare(a: value, b: value) -> i32 = crate::collections::string_compare;
-    fn gc_string_concat(a: value, b: value) -> value = crate::collections::string_concat;
-    fn gc_string_char_at(s: value, index: u32) -> i32 = crate::collections::string_char_at;
-    fn gc_string_slice(s: value, start: u32, end: u32) -> value = crate::collections::string_slice;
-    fn gc_intern_symbol(s: value) -> value = crate::collections::intern_symbol;
-    fn gc_eqv(a: value, b: value) -> i32 = crate::collections::eqv;
-    fn gc_equal(a: value, b: value) -> i32 = crate::collections::equal;
 }
 
 // ---------------------------------------------------------------------------
@@ -260,23 +246,6 @@ exports! {
     fn gc_num_from_i64(n: i64) -> value = crate::nums::num_from_i64;
     fn gc_make_ratio(num: value, den: value) -> value = crate::nums::make_ratio;
     fn gc_make_complex(re: value, im: value) -> value = crate::nums::make_complex;
-    fn gc_num_add(a: value, b: value) -> value = crate::nums::num_add;
-    fn gc_num_sub(a: value, b: value) -> value = crate::nums::num_sub;
-    fn gc_num_mul(a: value, b: value) -> value = crate::nums::num_mul;
-    fn gc_num_div(a: value, b: value) -> value = crate::nums::num_div;
-    fn gc_num_equal(a: value, b: value) -> i32 = crate::nums::num_equal;
-    fn gc_num_compare(a: value, b: value) -> i32 = crate::nums::num_compare;
-    fn gc_num_quotient(a: value, b: value) -> value = crate::nums::num_quotient;
-    fn gc_num_remainder(a: value, b: value) -> value = crate::nums::num_remainder;
-    fn gc_num_modulo(a: value, b: value) -> value = crate::nums::num_modulo;
-    fn gc_num_expt(a: value, b: value) -> value = crate::nums::num_expt;
-    fn gc_num_sqrt(a: value) -> value = crate::nums::num_sqrt;
-    fn gc_num_floor(a: value) -> value = crate::nums::num_floor;
-    fn gc_num_ceiling(a: value) -> value = crate::nums::num_ceiling;
-    fn gc_num_truncate(a: value) -> value = crate::nums::num_truncate;
-    fn gc_num_round(a: value) -> value = crate::nums::num_round;
-    fn gc_num_inexact(a: value) -> value = crate::nums::num_inexact;
-    fn gc_num_exact(a: value) -> value = crate::nums::num_exact;
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +271,6 @@ exports! {
     fn gc_enum_variant(base: value, index: u32) -> value = crate::control::enum_variant;
     fn gc_struct_set_meta(ty: value, meta: value) -> i32 = crate::control::struct_set_meta;
     fn gc_make_struct(ty: value) -> value = crate::control::make_struct;
-    fn gc_struct_type(inst: value) -> value = crate::control::struct_type;
     fn gc_struct_type_meta(ty: value) -> value = crate::control::struct_type_meta;
     fn gc_struct_is(inst: value, ty: value) -> i32 = crate::control::struct_is;
     fn gc_struct_ref(inst: value, index: u32) -> value = crate::control::struct_ref;
@@ -318,6 +286,9 @@ exports! {
     fn gc_throw(k: value, val: value) -> i32 = crate::coroutines::records::throw;
     fn gc_raise(val: value) -> i32 = crate::coroutines::records::raise;
     fn gc_raise_fault(code: i32) -> i32 = crate::coroutines::records::raise_fault;
+    fn gc_raise_site(program: value, item: u32) -> i32 = crate::coroutines::records::debug::raise_site;
+    fn gc_add_sites(start: u32, len: u32, root: u32, item: u32) -> i32 = crate::coroutines::records::debug::add_sites;
+    fn gc_debug(kind: u32, count: u32, site: value) -> value = crate::coroutines::records::debug::debug;
     fn gc_jump(jump: value) -> i32 = crate::coroutines::records::jump;
     fn gc_escape_done(k: value, record: u32) -> i32 = crate::coroutines::records::escape_done;
     fn gc_unwind_run() -> i32 = crate::coroutines::records::unwind_run;
@@ -349,10 +320,12 @@ exports! {
     fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
     fn gc_coroutine_winders(co: value) -> value = crate::control::coroutine_winders;
     fn gc_coroutine_set_winders(co: value, winders: value) -> i32 = crate::control::coroutine_set_winders;
-    fn gc_make_error(message: value, irritants: value) -> value = crate::control::make_error;
+    fn gc_condition_from_scratch(len: u32, message: value, irritants: value, trace: value) -> value = crate::control::condition_from_scratch;
     fn gc_error_kind(err: value) -> i32 = crate::control::error_kind;
     fn gc_error_message(err: value) -> value = crate::control::error_message;
-    fn gc_error_irritants(err: value) -> value = crate::control::error_irritants;
+    fn gc_error_irritants(err: value) -> value = crate::coroutines::records::debug::error_irritants;
+    fn gc_error_who(err: value) -> value = crate::coroutines::records::debug::error_who;
+    fn gc_error_traceback(err: value) -> value = crate::coroutines::records::debug::error_traceback;
     fn gc_error_trace(err: value) -> value = crate::control::error_trace;
     fn gc_error_set_trace(err: value, trace: value) -> i32 = crate::control::error_set_trace;
     fn gc_make_external(kind_id: u32, handle: u64) -> value = crate::control::make_external;
@@ -369,22 +342,13 @@ exports! {
     fn gc_make_weak(target: value) -> value = crate::weak::make_weak;
     fn gc_weak_get(weak: value) -> value = crate::weak::weak_get;
     fn gc_make_ephemeron_table() -> value = crate::weak::make_ephemeron_table;
-    fn gc_ephemeron_get(table: value, key: value) -> value = crate::weak::ephemeron_get;
-    fn gc_ephemeron_has(table: value, key: value) -> i32 = crate::weak::ephemeron_has;
     fn gc_ephemeron_set(table: value, key: value, val: value) -> i32 = crate::weak::ephemeron_set;
-    fn gc_ephemeron_delete(table: value, key: value) -> i32 = crate::weak::ephemeron_delete;
-    fn gc_ephemeron_len(table: value) -> i32 = crate::weak::ephemeron_len;
-    fn gc_ephemeron_entries(table: value) -> value = crate::weak::ephemeron_entries;
     fn gc_tag_string_builder() -> i32 = crate::builders::tag_string_builder;
     fn gc_tag_string_buffer() -> i32 = crate::builders::tag_string_buffer;
     fn gc_make_string_builder(bytes: u32) -> value = crate::builders::make_string_builder;
     fn gc_string_builder_add(builder: value, length: u32, added: value) -> value = crate::builders::string_builder_add;
-    fn gc_string_builder_length_after(length: u32, added: value) -> i32 = crate::builders::string_builder_length_after;
-    fn gc_string_builder_to_string(builder: value, length: u32) -> value = crate::builders::string_builder_to_string;
     fn gc_make_string_buffer(bytes: u32) -> value = crate::builders::make_string_buffer;
     fn gc_string_buffer_add(buffer: value, added: value) -> i32 = crate::builders::string_buffer_add;
-    fn gc_string_buffer_len(buffer: value) -> i32 = crate::builders::string_buffer_len;
-    fn gc_string_buffer_to_string(buffer: value) -> value = crate::builders::string_buffer_to_string;
     fn gc_call(procedure: value, args: value) -> value = crate::calls::call_procedure;
     fn gc_load_module(name: value, source: value, libraries: value) -> value = crate::compile::load_module;
 }

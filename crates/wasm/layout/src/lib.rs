@@ -31,7 +31,7 @@ pub mod objects {
     /// carries encoded parameter arity, and `items` holds captured upvalues.
     ///
     /// `arity` encodes `required | (optional << ARITY_OPTIONAL_SHIFT) | (rest ? ARITY_REST : 0)`.
-    /// See `ABI.md`, section 4.16.
+    /// See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.16.
     pub struct WasmClosure {
         func_idx: u32,
         arity: u32,
@@ -56,7 +56,7 @@ pub mod objects {
     }
 
     /// Captured continuation (`call/cc`, `call/1cc`, `call/ec`). A copy of the segment slots above its delimiter record,
-    /// or for an escape or one-shot continuation none. See `ABI.md`, section 4.15.
+    /// or for an escape or one-shot continuation none. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
     pub struct WasmContinuation {
         winders: Value,
         /// The continuation marks current when it was captured.
@@ -82,7 +82,7 @@ pub mod objects {
         below: u32,
     } items Value
 
-    /// A jump in progress: what a jump does once the winders it crosses have run. See `ABI.md`, section 4.15.
+    /// A jump in progress: what a jump does once the winders it crosses have run. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
     pub struct WasmJump {
         /// A [`crate::JumpKind`].
         kind: u32,
@@ -198,6 +198,7 @@ const _: () = {
     assert!(RECORD_RESUME_SHIFT >= 32 && RECORD_KIND_SHIFT >= 32 && RECORD_SLOTS_SHIFT >= 1);
     // The marked bit lies below a slot's offset and above the fixnum bit.
     assert!(RECORD_MARKED & RECORD_PARENT_MASK == 0 && RECORD_MARKED & 1 == 0 && RECORD_MARKED < 8);
+    assert!(RECORD_TAIL & RECORD_PARENT_MASK == 0 && RECORD_TAIL & (RECORD_MARKED | 1) == 0 && RECORD_TAIL < 8);
 };
 
 // The header and barrier facts fit the emitted arithmetic.
@@ -216,7 +217,7 @@ const _: () = {
     assert!(((INDEX_MASK >> page_shift) + 1) * RECORD_WORDS * 8 <= i32::MAX as u64);
 };
 
-/// Byte offsets in the stack window, the four `u32`s and four `u64`s at `gc_stack_window()`. See `ABI.md`, section 4.4.
+/// Byte offsets in the stack window, the four `u32`s and four `u64`s at `gc_stack_window()`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.4.
 /// The runtime asserts them against its `Window` when it is built for wasm32.
 pub const WINDOW_BASE: u32 = 0;
 /// Address past the running segment's last slot.
@@ -251,7 +252,7 @@ pub const ALLOC_YOUNG: u32 = 8;
 pub const ALLOC_BYTES: u32 = 12;
 
 /// The header of a continuation record: the first slots of every record on a segment. `link` and `size` are even, so
-/// the collector reads them as fixnums. See `ABI.md`, section 4.15.
+/// the collector reads them as fixnums. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 #[repr(C)]
 pub struct RecordHeader {
     /// `parent | marked | resume << RECORD_RESUME_SHIFT`: the byte offset from `base` of the record below, the
@@ -274,6 +275,9 @@ pub const RECORD_MARKS: u32 = std::mem::offset_of!(RecordHeader, marks) as u32;
 /// The bit of a link word that says the record's marks word holds the marks that were current at the call. The first mark
 /// set while the record is on top sets it, so records under code that sets no marks cost no write.
 pub const RECORD_MARKED: u64 = 2;
+/// The bit of a link word that says tail calls replaced frames above the record: a call in tail position sets it on the
+/// top record. Tracebacks and `debug-info` show a gap there. A record that a call writes starts without it.
+pub const RECORD_TAIL: u64 = 4;
 /// The parent offset in a link word: its low half without the bits below a slot, which hold [`RECORD_MARKED`].
 pub const RECORD_PARENT_MASK: u64 = (!7u32) as u64;
 /// Slots of a record's header. The caller's live values follow it.
@@ -345,7 +349,7 @@ pub const APPLY_ARGUMENTS: u32 = APPLY_PROCEDURE + 1;
 /// Slots of an apply record.
 pub const APPLY_RECORD_SLOTS: u32 = APPLY_ARGUMENTS + 1;
 /// The most arguments that a procedure takes as Wasm parameters. A procedure of more, or one with a rest list, takes the
-/// first arguments as parameters and the others as a list in its last parameter. See `ABI.md`, section 4.16.
+/// first arguments as parameters and the others as a list in its last parameter. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.16.
 pub const PARAMS_MAX: u32 = 6;
 /// Bit mask of the required parameter count in a closure's encoded `arity` word.
 pub const ARITY_REQUIRED_MASK: u32 = 0xffff;
@@ -355,18 +359,32 @@ pub const ARITY_OPTIONAL_SHIFT: u32 = 16;
 pub const ARITY_OPTIONAL_MASK: u32 = 0x7fff;
 /// The bit of a closure's `arity` that says it takes the rest of its arguments as a list.
 pub const ARITY_REST: u32 = 1 << 31;
-/// Item of a program vector that holds the module vector: the values of the module's variables, by slot. See `ABI.md`,
+/// Item of a program vector that holds the module vector: the values of the module's variables, by slot. See `docs/wasm-abi/compiled-programs-and-loading.md`,
 /// section 4.18.
 pub const PROGRAM_MODULE: u32 = 0;
 /// First item of a program vector that holds a constant of the compiled code.
 pub const PROGRAM_CONSTANTS: u32 = 1;
 /// The `pause_at` that the runtime writes into the window when a collection is due, so the next charge of compiled code
-/// pauses. See `ABI.md`, section 4.18.
+/// pauses. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 pub const PAUSE_NOW: u64 = u64::MAX >> 1;
+/// The bytes before the module's code in the scratch buffer after `gc_program_code`: four little-endian `u32` words, at the
+/// offsets below. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
+pub const PROGRAM_CODE_HEADER: u32 = 16;
+/// Offset in the header of the funcref-table slots that the program's module fills from its table base.
+pub const PROGRAM_CODE_TABLE_SIZE: u32 = 0;
+/// Offset in the header of the table slot, from the module's table base, of the program's body.
+pub const PROGRAM_CODE_ROOT: u32 = 4;
+/// Offset in the header of the program's `init` export: `k` names `init<k>`, and [`PROGRAM_CODE_NONE`] names `init`.
+pub const PROGRAM_CODE_INIT: u32 = 8;
+/// Offset in the header of the link number that `gc_program_linked` recorded for the program's module, or
+/// [`PROGRAM_CODE_NONE`] if the module is not linked yet. A linked module's code is not copied.
+pub const PROGRAM_CODE_LINK: u32 = 12;
+/// A header word that says "none": the `init` export of a module of one form, or a module that is not linked yet.
+pub const PROGRAM_CODE_NONE: u32 = u32::MAX;
 
 /// The functions of the support module, which `ragwort-wasm-compiler` emits once for a runtime, in the order they sit in
 /// the funcref table from the base that `gc_set_support` records. Each is a resume function: `(record: i32, value: i64)
-/// -> i64`. See `ABI.md`, section 4.15.
+/// -> i64`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Support {
     /// Resume of an entry record: pops it and returns the value to the host.
@@ -429,7 +447,7 @@ pub enum JumpKind {
 }
 
 /// The status that a run returns with `ERROR_SENTINEL` when compiled code ran out of work and paused: its records stay,
-/// and the host continues it with the support module's `continue_run`. See `ABI.md`, section 4.15.
+/// and the host continues it with the support module's `continue_run`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub const STATUS_PAUSED: i32 = 10;
 /// The status that a run returns with `ERROR_SENTINEL` when a raise found no guard: the run's records are gone, and the
 /// raised value is at [`WINDOW_VALUE`].
@@ -441,20 +459,13 @@ pub const STATUS_YIELDED: i32 = 12;
 /// the entry record is gone, the coroutine is in `CORO_WAITING`, and the list of yielded values is at [`WINDOW_VALUE`].
 pub const STATUS_HOST_YIELDED: i32 = 13;
 
-/// Byte offsets in the root window, the two `u32`s at `gc_root_window()`. See `ABI.md`, section 4.11. The runtime asserts
+/// Byte offsets in the root window, the two `u32`s at `gc_root_window()`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.11. The runtime asserts
 /// them against its `RootWindow` when it is built for wasm32.
 pub const ROOTS_BASE: u32 = 0;
 pub const ROOTS_LEN: u32 = 4;
 
-/// Byte offsets in the scope window, the three `u32`s at `gc_scope_window()`: the slots' address, their number, and `top`,
-/// the number in use. See `ABI.md`, section 4.13. The runtime asserts them against its `ScopeWindow` when it is built for
-/// wasm32.
-pub const SCOPE_BASE: u32 = 0;
-pub const SCOPE_LEN: u32 = 4;
-pub const SCOPE_TOP: u32 = 8;
-
 /// Bytes of one cell of the inline table read: the key at [`HINT_CELL_KEY`], the shape word at [`HINT_CELL_SHAPE`] and
-/// the position, a `u32`, at [`HINT_CELL_POSITION`]. `gc_hint_cells` gives them, zeroed. See `ABI.md`, section 4.12.
+/// the position, a `u32`, at [`HINT_CELL_POSITION`]. `gc_hint_cells` gives them, zeroed. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
 pub const HINT_CELL_BYTES: u32 = 24;
 /// Byte offset of a cell's key: the value bits of the key that the cell was filled for.
 pub const HINT_CELL_KEY: u32 = 0;
@@ -474,7 +485,7 @@ pub const HINT_ABSENT: u32 = u32::MAX;
 pub const HINT_CELLS_MAX: u32 = 1 << 20;
 
 /// The protocol of the import `ragwort.host_object`, through which the runtime asks the host about the tables and vectors that
-/// the host keeps: the operations, the tags of the items of the exchange record, and where the items are in it. See `ABI.md`,
+/// the host keeps: the operations, the tags of the items of the exchange record, and where the items are in it. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`,
 /// section 4.10.
 pub mod host_object {
     pub const TABLE_LEN: u32 = 0;
@@ -525,7 +536,7 @@ pub mod host_object {
 }
 
 /// Bytes of the area at `gc_host_text_addr()`, where `gc_string_host_text` leaves the byte range of a part of a host's text:
-/// the start at [`HOST_TEXT_START`] and the length at [`HOST_TEXT_LEN`], both `u32`. See `ABI.md`, section 4.10.
+/// the start at [`HOST_TEXT_START`] and the length at [`HOST_TEXT_LEN`], both `u32`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 pub const HOST_TEXT_BYTES: u32 = 8;
 pub const HOST_TEXT_START: u32 = 0;
 pub const HOST_TEXT_LEN: u32 = 4;
@@ -559,7 +570,7 @@ pub const ERROR_SENTINEL: u64 = 1;
 /// Bytes of the last-error word at `gc_last_error_addr()`: a little-endian `i32`, since statuses can be negative.
 pub const LAST_ERROR_BYTES: u32 = 4;
 
-/// The status of a host call that returned a value. The value is in slot `base`. See `ABI.md`, section 4.9.
+/// The status of a host call that returned a value. The value is in slot `base`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 pub const HOST_VALUE: i32 = 0;
 /// The status of a host call that raises. The raised value is in slot `base`.
 pub const HOST_RAISE: i32 = 1;
@@ -724,6 +735,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("record.size", RECORD_SIZE);
     facts.add("record.marks", RECORD_MARKS);
     facts.add("record.marked", RECORD_MARKED);
+    facts.add("record.tail", RECORD_TAIL);
     facts.add("record.parent_mask", RECORD_PARENT_MASK);
     facts.add("record.header_slots", RECORD_HEADER_SLOTS);
     facts.add("record.resume_shift", RECORD_RESUME_SHIFT);
@@ -752,6 +764,12 @@ pub fn facts() -> Vec<Fact> {
     facts.add("program.module", PROGRAM_MODULE);
     facts.add("program.constants", PROGRAM_CONSTANTS);
     facts.add("pause_now", PAUSE_NOW);
+    facts.add("program_code.header", PROGRAM_CODE_HEADER);
+    facts.add("program_code.table_size", PROGRAM_CODE_TABLE_SIZE);
+    facts.add("program_code.root", PROGRAM_CODE_ROOT);
+    facts.add("program_code.init", PROGRAM_CODE_INIT);
+    facts.add("program_code.link", PROGRAM_CODE_LINK);
+    facts.add("program_code.none", PROGRAM_CODE_NONE);
     for support in Support::ALL {
         facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
     }
@@ -761,9 +779,6 @@ pub fn facts() -> Vec<Fact> {
     facts.add("value.values", Value::VALUES.to_bits());
     facts.add("roots.base", ROOTS_BASE);
     facts.add("roots.len", ROOTS_LEN);
-    facts.add("scope.base", SCOPE_BASE);
-    facts.add("scope.len", SCOPE_LEN);
-    facts.add("scope.top", SCOPE_TOP);
     // The cells of the inline table read.
     facts.add("hint_cell.bytes", HINT_CELL_BYTES);
     facts.add("hint_cell.key", HINT_CELL_KEY);
@@ -886,7 +901,7 @@ const JSON_SAFE: i128 = (1 << 53) - 1;
 
 /// Returns the layout as JSON, for a host or compiler that cannot use this crate: a flat object with `format`
 /// ([`JSON_FORMAT`]), `stamp`, and one key per fact in [`facts`] order. A value that JavaScript's numbers hold exactly is a
-/// number; a larger one, and the stamp, are strings of their 64 bits in hex, for `BigInt`. See `ABI.md`, section 4.6.
+/// number; a larger one, and the stamp, are strings of their 64 bits in hex, for `BigInt`. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.6.
 pub fn layout_json() -> String {
     let mut json = format!("{{\n  \"format\": {JSON_FORMAT},\n  \"stamp\": \"{:#018x}\"", stamp());
     for fact in facts() {

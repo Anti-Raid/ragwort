@@ -171,7 +171,7 @@ fn u32_at(bytes: &[u8], offset: u32) -> u32 {
     u32::from_le_bytes(word)
 }
 
-/// Returns the fault for status code `status` of the runtime. See `ABI.md`, section 2.
+/// Returns the fault for status code `status` of the runtime. See `docs/wasm-abi/values-and-errors.md`, section 2.
 pub(crate) fn fault_of(status: i64) -> Fault {
     match status {
         2 => Fault::OutOfMemory,
@@ -358,44 +358,70 @@ impl Calls<'_> {
         direct::set_word(self.memory_mut()?, address, value)
     }
 
-    /// Keeps the value `bits` in the scope until the scope is released below it, so a collection inside the step keeps it.
-    /// A value that is not an object needs no slot. It writes the slot at once, for work outside a host call, after which
-    /// compiled code may run.
+    /// Keeps the value `bits` on the current stack until the held values are released below it or the step ends, so a
+    /// collection inside the step keeps it. A value that is not an object needs no slot. It writes the slot at once, for work
+    /// outside a host call, after which compiled code may run.
     pub(crate) fn keep(&mut self, state: &mut HostState, bits: u64) -> Result<(), Fault> {
-        state.scope.hold(bits);
+        state.held.hold(bits);
         self.flush(state)
     }
 
-    /// Writes the values that the scope holds and has not written yet to its slots, so a collection keeps them. Every export
-    /// call while the host holds values comes after one.
+    /// Writes the values that the host holds and has not written yet above `sp` of the current stack, and raises `sp` past
+    /// them, so a collection keeps them. Every export call while the host holds values comes after one.
     pub(crate) fn flush(&mut self, state: &mut HostState) -> Result<(), Fault> {
-        let count = state.scope.pending.len();
+        let count = state.held.pending.len();
         if count == 0 {
             return Ok(());
         }
-        if !state.scope.fits(count) {
-            self.grow_scope(state, count)?;
-        }
-        let memory = self.access.memory_mut().map_err(broken)?;
-        state.scope.write_pending(memory)
-    }
-
-    /// Grows the scope's slots so that `count` more fit. Growing never collects.
-    fn grow_scope(&mut self, state: &mut HostState, count: usize) -> Result<(), Fault> {
-        if state.scope.window == 0 {
-            state.scope.window = self.raw(Export::ScopeWindow, &[])? as u32;
-            if state.scope.window == 0 {
-                return Err(Fault::Malformed);
-            }
-        }
         let count = u32::try_from(count).map_err(|_| Fault::OutOfMemory)?;
-        let wanted = state.scope.top.checked_add(count).ok_or(Fault::OutOfMemory)?;
-        self.status(Export::GrowScope, &[u64::from(wanted)])?;
-        state.scope.read_slots(self.memory()?)?;
-        if !state.scope.fits(count as usize) {
+        let window = self.stack_window(state)?;
+        // One look at the memory reads the window and writes the values: the common case asks the engine for it once.
+        let memory = self.access.memory_mut().map_err(broken)?;
+        let stack = Stack::read(memory, window)?;
+        if count <= stack.capacity() - stack.used() + state.held.owed {
+            return state.held.write_pending(memory, window, stack);
+        }
+        // Growing never collects, so the pending values stay. It may move the segment, so the window is read again.
+        self.status(Export::StackGrow, &[u64::from(count)])?;
+        let memory = self.access.memory_mut().map_err(broken)?;
+        let stack = Stack::read(memory, window)?;
+        if count > stack.capacity() - stack.used() + state.held.owed {
             return Err(Fault::Malformed);
         }
+        state.held.write_pending(memory, window, stack)
+    }
+
+    /// Drops the values held since [`Held::mark`] gave `mark`. It writes nothing: [`Calls::settle`] or the next write of held
+    /// values lowers `sp` below the slots that the host wrote since.
+    pub(crate) fn release(&mut self, state: &mut HostState, mark: usize) -> Result<(), Fault> {
+        state.held.release(mark);
         Ok(())
+    }
+
+    /// Lowers `sp` past the slots that [`Calls::release`] freed. Code that reads `sp` after the host, such as compiled code
+    /// that a host call returns to, needs it first.
+    pub(crate) fn settle(&mut self, state: &mut HostState) -> Result<(), Fault> {
+        let popped = state.held.take_owed();
+        self.pop_held(state, popped)
+    }
+
+    /// Drops every value that the host holds above the frames of a paused run, as the runtime drops its own when a step
+    /// begins or ends.
+    pub(crate) fn clear_held(&mut self, state: &mut HostState) -> Result<(), Fault> {
+        let popped = state.held.drop_all();
+        self.pop_held(state, popped)
+    }
+
+    /// Lowers `sp` of the current stack by `popped` slots that the host wrote.
+    fn pop_held(&mut self, state: &mut HostState, popped: u32) -> Result<(), Fault> {
+        if popped == 0 {
+            return Ok(());
+        }
+        let window = self.stack_window(state)?;
+        let memory = self.access.memory_mut().map_err(broken)?;
+        let stack = Stack::read(memory, window)?;
+        let top = stack.used().checked_sub(popped).ok_or(Fault::Malformed)?;
+        stack.set_top(memory, window, top)
     }
 
     /// Clears the root slots that no handle holds, so their values can go.
@@ -441,8 +467,8 @@ impl Arguments<'_> {
 
 /// The context of a host call on the wasm runtime: its arguments, and the runtime that it reads and makes values in.
 ///
-/// The values that a call holds wait in a list of the host's, and every export call writes them to the scope's slots first.
-/// Only an export call can collect while the host runs, so a call that makes none writes no slot. See `ABI.md`, section 4.13.
+/// The values that a call holds wait in a list of the host's, and every export call writes them to the current stack first.
+/// Only an export call can collect while the host runs, so a call that makes none writes no slot. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.4.
 pub struct WasmCx<'a, 'gc> {
     calls: Calls<'a>,
     state: &'a mut HostState,
@@ -467,16 +493,16 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
         Self { calls: Calls { access, error_word: state.last_error_word }, state, arguments: Arguments::NONE, eager: true, step: PhantomData }
     }
 
-    /// Writes the held values to the scope's slots and returns the calls of the runtime's exports. Every export call of the
+    /// Writes the held values to the current stack and returns the calls of the runtime's exports. Every export call of the
     /// context goes through here, since any of them may collect.
     fn export(&mut self) -> Result<&mut Calls<'a>, Fault> {
         self.flush()?;
         Ok(&mut self.calls)
     }
 
-    /// Writes the held values to the scope's slots. See [`Calls::flush`].
+    /// Writes the held values to the current stack. See [`Calls::flush`].
     fn flush(&mut self) -> Result<(), Fault> {
-        if self.state.scope.pending.is_empty() {
+        if self.state.held.pending.is_empty() {
             return Ok(());
         }
         self.calls.flush(self.state)
@@ -523,13 +549,13 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
         Ok(WasmValue::new(direct::word(memory, stack.slot(first.wrapping_add(position)))?))
     }
 
-    /// Holds `bits`, a value that the call made or read, in the scope and returns them. It is written to a slot before the
+    /// Holds `bits`, a value that the call made or read, and returns them. It is written to the current stack before the
     /// next export call, or at once outside a host call.
     fn kept(&mut self, bits: u64) -> Result<u64, Fault> {
         if self.eager {
             self.calls.keep(self.state, bits)?;
         } else {
-            self.state.scope.hold(bits);
+            self.state.held.hold(bits);
         }
         Ok(bits)
     }
@@ -1036,22 +1062,35 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         Ok(WasmValue::new(self.kept(value.bits)?))
     }
 
-    /// The scope is a part of the runtime's scope, from the `top` that it starts at.
+    /// The scope is the part of the current stack above the values held when it starts.
     fn scope<D: 'static>(
         &mut self,
         data: &mut D,
         carried: &[WasmValue<'gc>],
         body: ScopeBody<Self, D, WasmValue<'gc>>,
     ) -> Result<WasmValue<'gc>, Fault> {
-        let mark = self.state.scope.mark();
+        let mark = self.state.held.mark();
         let result = body(self, data, carried);
-        self.state.scope.release(mark);
+        let released = self.calls.release(self.state, mark);
         let bits = result?.bits;
+        released?;
         Ok(WasmValue::new(self.kept(bits)?))
     }
 
-    /// Fails with [`Fault::NotPending`]: compiled code runs procedures on wasm, and there is no wasm compiler yet.
-    fn call(&mut self, _procedure: WasmValue<'gc>, _args: &[WasmValue<'gc>]) -> Result<Called<WasmValue<'gc>>, Fault> {
-        Err(Fault::NotPending)
+    /// Calls `procedure` as a callback, through the engine ([`Access::call_procedure`]): a run of its own above the values that the
+    /// host holds, on the same step and allowance. A deeper call than [`crate::MAX_NESTED`] fails with
+    /// [`Fault::OutOfRange`], and a procedure that yields with [`Fault::NoCoroutine`], as on the VM. See
+    /// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
+    fn call(&mut self, procedure: WasmValue<'gc>, args: &[WasmValue<'gc>]) -> Result<Called<WasmValue<'gc>>, Fault> {
+        let list = self.list(args)?;
+        // The run may collect, so the procedure and its arguments are held below it.
+        self.state.held.hold(procedure.bits);
+        self.state.held.hold(list.bits);
+        let called = self.calls.access.call_procedure(self.state, procedure.bits, list.bits)?;
+        // The result is held before the host uses it: the host's next export call may collect.
+        Ok(match called {
+            Called::Done(bits) => Called::Done(WasmValue::new(self.kept(bits)?)),
+            Called::Raised(bits) => Called::Raised(WasmValue::new(self.kept(bits)?)),
+        })
     }
 }

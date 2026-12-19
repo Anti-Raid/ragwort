@@ -1,5 +1,5 @@
 //! The import `ragwort.host_code`, which runs compiled code for an export of the runtime: an export that calls procedures,
-//! such as an expander's calls of macro transformers, runs each one through it. See `ABI.md`, section 4.19.
+//! such as an expander's calls of macro transformers, runs each one through it. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
 //!
 //! The export released the runtime first, so the exports that the host calls here, and those that the procedure calls, run
 //! nested in it. None of them collects.
@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ragwort_common_core::Fault;
+use ragwort_common_core::host::Called;
 use ragwort_common_front::Ran;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{ERR_BUSY, ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK};
@@ -52,28 +53,62 @@ pub fn host_code<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostStat
 /// Calls `procedure` with the items of the list `args` in a coroutine of its own, and returns what [`host_code`] answers with
 /// the value, or the status of its failure.
 fn call<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<(i32, u64), i32> {
-    let support = ensure_support::<E>(runtime, links)?;
+    if state.try_borrow().map_or(true, |held| held.running) {
+        return Err(ERR_BUSY);
+    }
+    answer(run_call::<E>(runtime, state, links, procedure, args))
+}
+
+/// Calls `procedure` with the items of the list `args` as a callback of a host call, on the state `state` that the host call
+/// lent it (see [`HostState::lend`]), and returns how it ended. It runs in a coroutine of its own above the values that the
+/// host holds, and the step's pauses collect inside the step, as [`host_code`]'s calls do. A procedure that yields fails with
+/// [`Fault::NoCoroutine`], as on the VM. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
+pub fn call_procedure<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
+    run_call::<E>(runtime, state, links, procedure, args)
+}
+
+/// Runs `procedure` with the items of the list `args` in a coroutine of its own, to its end.
+fn run_call<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
+    let support = ensure_support::<E>(runtime, links).map_err(fault)?;
+    let mark;
     let (coroutine, val, list) = {
-        let Ok(mut held) = state.try_borrow_mut() else { return Err(ERR_BUSY) };
-        if held.running {
-            return Err(ERR_BUSY);
-        }
+        let Ok(mut held) = state.try_borrow_mut() else { return Err(Fault::NotPending) };
         let mut calls = Calls { access: &mut *runtime, error_word: held.last_error_word };
+        // The values that the host holds, such as a callback's procedure and arguments, go to the stack before anything
+        // allocates.
+        calls.flush(&mut held)?;
         // A segment of 0 slots is the runtime's default.
-        let coroutine = calls.value(Export::MakeCoroutine, &[procedure, 0]).map_err(status)?;
-        calls.keep(&mut held, coroutine).map_err(status)?;
+        let coroutine = calls.value(Export::MakeCoroutine, &[procedure, 0])?;
+        mark = held.held.mark();
+        calls.keep(&mut held, coroutine)?;
         // The first resume passes one value as itself and others as a list, as `Backend::resume` does.
         let (val, list) = if args == Value::NULL.to_bits() {
             (Value::VALUES.to_bits(), Value::NULL.to_bits())
-        } else if calls.value(Export::Cdr, &[args]).map_err(status)? == Value::NULL.to_bits() {
-            (calls.value(Export::Car, &[args]).map_err(status)?, Value::NULL.to_bits())
+        } else if calls.value(Export::Cdr, &[args])? == Value::NULL.to_bits() {
+            (calls.value(Export::Car, &[args])?, Value::NULL.to_bits())
         } else {
             (Value::VALUES.to_bits(), args)
         };
         (coroutine, val, list)
     };
     let ran = enter_run::<E>(runtime, state, &support, "enter_resume", &[coroutine, val, list]);
-    finish::<E>(runtime, state, &support, ran)
+    let finished = finish::<E>(runtime, state, &support, ran);
+    // The coroutine is of no use once the call has ended, so it leaves the current stack.
+    let Ok(mut held) = state.try_borrow_mut() else { return Err(Fault::NotPending) };
+    let mut calls = Calls { access: &mut *runtime, error_word: held.last_error_word };
+    calls.release(&mut held, mark)?;
+    // The code that asked for the call goes on from `sp`, so it finds it where it was.
+    calls.settle(&mut held)?;
+    finished
+}
+
+/// Returns what [`host_code`] answers for a call or load that ended as `ended`.
+fn answer(ended: Result<Called<u64>, Fault>) -> Result<(i32, u64), i32> {
+    match ended {
+        Ok(Called::Done(value)) => Ok((RETURNED, value)),
+        Ok(Called::Raised(value)) => Ok((RAISED, value)),
+        Err(failed) => Err(status(failed)),
+    }
 }
 
 /// Links the program value `program` with `module` and runs its body, and returns what [`host_code`] answers with the value, or
@@ -88,7 +123,7 @@ fn load<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, link
         _ => ERR_INVALID_ARG,
     })?;
     let ran = run_program::<E>(runtime, state, &support, &program);
-    finish::<E>(runtime, state, &support, ran)
+    answer(finish::<E>(runtime, state, &support, ran))
 }
 
 /// Ensures the support module is linked in `links`, compiling it through `E::load_code` if no program has linked yet.
@@ -104,38 +139,50 @@ fn ensure_support<E: Engine>(runtime: &mut E::Cx<'_>, links: &Links<E>) -> Resul
     links.support().ok_or(ERR_NOT_INITIALIZED)
 }
 
-/// Goes on with the run that `ran` began until it ends, and returns what [`host_code`] answers.
-fn finish<'gc, E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, mut ran: Result<Ran<'gc, Wasm<E>>, Fault>) -> Result<(i32, u64), i32> {
+/// Goes on with the run that `ran` began until it ends, and returns how it ended. A run that yields fails with
+/// [`Fault::NoCoroutine`].
+fn finish<'gc, E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, mut ran: Result<Ran<'gc, Wasm<E>>, Fault>) -> Result<Called<u64>, Fault> {
     loop {
         match ran {
             Ok(Ran::<Wasm<E>>::Paused) => {
-                // The step cannot end inside the export, so the collection that a pause is for runs inside it.
+                // The step cannot end inside the export or host call, so the collection that a pause is for runs inside it.
                 collect_in_step::<E>(runtime, state)?;
                 ran = enter_run::<E>(runtime, state, support, "continue_run", &[]);
             }
-            Ok(Ran::Done(value)) => return Ok((RETURNED, value.bits())),
-            Ok(Ran::Raised(raised)) => return Ok((RAISED, raised.bits())),
-            Ok(Ran::Yielded { .. }) => return Err(ERR_INVALID_ARG),
-            Err(fault) => return Err(status(fault)),
+            Ok(Ran::Done(value)) => return Ok(Called::Done(value.bits())),
+            Ok(Ran::Raised(raised)) => return Ok(Called::Raised(raised.bits())),
+            Ok(Ran::Yielded { .. }) => return Err(Fault::NoCoroutine),
+            Err(fault) => return Err(fault),
         }
     }
 }
 
-/// Collects inside the step at a pause of a run, keeping what the host's scope holds. See [`finish`].
-fn collect_in_step<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>) -> Result<(), i32> {
-    let Ok(mut held) = state.try_borrow_mut() else { return Err(ERR_BUSY) };
+/// Collects inside the step at a pause of a run, keeping what the host holds. See [`finish`].
+fn collect_in_step<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>) -> Result<(), Fault> {
+    let Ok(mut held) = state.try_borrow_mut() else { return Err(Fault::NotPending) };
     let mut calls = Calls { access: &mut *runtime, error_word: held.last_error_word };
-    // The values that the host holds go to the scope's slots first, so the collection keeps them.
-    calls.flush(&mut held).map_err(status)?;
-    calls.status(Export::CollectInStep, &[]).map_err(status)?;
+    // The values that the host holds go to the current stack first, so the collection keeps them.
+    calls.flush(&mut held)?;
+    calls.status(Export::CollectInStep, &[])?;
     Ok(())
 }
 
-/// Returns the runtime's status for `fault`.
+/// Returns the runtime's status for `fault`. A state that something else holds is busy.
 fn status(fault: Fault) -> i32 {
     match fault {
         Fault::OutOfFuel => ERR_OUT_OF_WORK,
         Fault::OutOfMemory => ERR_OUT_OF_MEMORY,
+        Fault::NotPending => ERR_BUSY,
         _ => ERR_INVALID_ARG,
+    }
+}
+
+/// Returns the fault for the status `status` of [`ensure_support`].
+fn fault(status: i32) -> Fault {
+    match status {
+        ERR_OUT_OF_WORK => Fault::OutOfFuel,
+        ERR_OUT_OF_MEMORY => Fault::OutOfMemory,
+        ERR_BUSY => Fault::NotPending,
+        _ => Fault::Malformed,
     }
 }

@@ -8,6 +8,8 @@ use std::rc::Rc;
 use crate::dispatch::HostDispatch;
 use crate::program::Links;
 use crate::state::HostState;
+use ragwort_common_core::Fault;
+use ragwort_common_core::host::Called;
 
 /// A wasm engine that runs the runtime module (`ragwort_wasm_gc.wasm`).
 pub trait Engine: Sized + 'static {
@@ -28,14 +30,14 @@ pub trait Engine: Sized + 'static {
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
-    /// Returns the support module (`ABI.md`, section 4.15), compiled. An engine may compile it once and share it.
+    /// Returns the support module (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15), compiled. An engine may compile it once and share it.
     fn support(&self) -> Result<Self::Module, EngineError> {
         self.load(&ragwort_wasm_compiler::support::SupportModule::bytes())
     }
 
     /// Instantiates `module`, compiled code or the support module, against `runtime`: its exports as `gc`, the runtime's
     /// shared funcref table as `env.table`, and `base` as `env.table_base`. The table grows to hold `slots` slots from
-    /// `base`. See `ABI.md`, sections 4.15 and 4.18.
+    /// `base`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15, and `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     fn link_code(runtime: &mut Self::Cx<'_>, module: &Self::Module, base: u32, slots: u32) -> Result<Self::Code, EngineError>;
 
     /// Calls export `name` of `code` with `args`, one per parameter, as [`Access::call`] passes them, and returns its result
@@ -44,11 +46,12 @@ pub trait Engine: Sized + 'static {
 
     /// Instantiates the runtime module. Modules linked to it later import `ragwort.host_call`, which runs [`HostDispatch::run`]
     /// with `hosts` and `state`, and `ragwort.host` / `<name>` for each host call that has a typed import
-    /// ([`HostDispatch::entries`]), which runs [`HostDispatch::run_typed`]. See `ABI.md`, section 4.9.
+    /// ([`HostDispatch::entries`]), which runs [`HostDispatch::run_typed`]. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
     ///
     /// The runtime imports `ragwort.host_object`, which runs [`host_object`](crate::host_object) with the objects of `state`
     /// ([`HostState::objects`]), and `ragwort.host_code`, which runs [`host_code`](crate::host_code) with `state` and `links`. See
-    /// sections 4.10 and 4.19.
+    /// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10, and
+    /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
     fn instantiate(&self, runtime: &Self::Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>, links: Links<Self>) -> Result<Self::Instance, EngineError>;
 }
 
@@ -87,6 +90,13 @@ pub trait Access {
     /// Returns the message of the first trap of a call into the runtime or its compiled code, if one trapped. The engine
     /// records it however deep the call was, such as an export that a host call called.
     fn trapped(&self) -> Option<&str>;
+
+    /// Calls `procedure` with the items of the list `args` from inside a host call that holds `state`, and returns how it
+    /// ended. The values that the host holds stay below the run. An engine that cannot run compiled code from inside a host
+    /// call fails with [`Fault::NotPending`]. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
+    fn call_procedure(&mut self, _state: &mut HostState, _procedure: u64, _args: u64) -> Result<Called<u64>, Fault> {
+        Err(Fault::NotPending)
+    }
 }
 
 impl<A: Access + ?Sized> Access for &mut A {
@@ -104,6 +114,10 @@ impl<A: Access + ?Sized> Access for &mut A {
 
     fn trapped(&self) -> Option<&str> {
         (**self).trapped()
+    }
+
+    fn call_procedure(&mut self, state: &mut HostState, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
+        (**self).call_procedure(state, procedure, args)
     }
 }
 
@@ -123,7 +137,7 @@ pub enum Ty {
 /// Declares the exports that the host calls, one per line: `Variant = "name" (params) -> result;`.
 macro_rules! exports {
     ($($variant:ident = $name:literal ($($param:ident),*) $(-> $result:ident)?;)*) => {
-        /// An export of the runtime that the host calls. `ABI.md` documents each one.
+        /// An export of the runtime that the host calls. `docs/wasm-abi/exports.md` documents each one.
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Export {
             $($variant),*
@@ -172,9 +186,6 @@ exports! {
     SetRoot = "gc_set_root" (I32, I64) -> I32;
     RootWindow = "gc_root_window" () -> I32;
     GrowRoots = "gc_grow_roots" (I32) -> I32;
-    ScopeWindow = "gc_scope_window" () -> I32;
-    GrowScope = "gc_grow_scope" (I32) -> I32;
-    CollectInsideSteps = "gc_collect_inside_steps" (I32) -> I32;
     CollectInStep = "gc_collect_in_step" () -> I32;
     StackWindow = "gc_stack_window" () -> I32;
     StackGrow = "gc_stack_grow" (I32) -> I32;
@@ -244,15 +255,31 @@ exports! {
     MakeEnum = "gc_make_enum" (I64, I64, I32) -> I64;
     EnumVariant = "gc_enum_variant" (I64, I32) -> I64;
     StructSetMeta = "gc_struct_set_meta" (I64, I64) -> I32;
+    StructTypeMeta = "gc_struct_type_meta" (I64) -> I64;
     MakeStruct = "gc_make_struct" (I64) -> I64;
     StructInitField = "gc_struct_init_field" (I64, I32, I64) -> I32;
     SetPause = "gc_set_pause" (I64) -> I32;
     UnwindRun = "gc_unwind_run" () -> I32;
     ErrorKind = "gc_error_kind" (I64) -> I32;
+    MakeBox = "gc_make_box" (I64) -> I64;
+    MakeWeak = "gc_make_weak" (I64) -> I64;
+    MakeEphemeronTable = "gc_make_ephemeron_table" () -> I64;
+    EphemeronSet = "gc_ephemeron_set" (I64, I64, I64) -> I32;
+    MakeStringBuilder = "gc_make_string_builder" (I32) -> I64;
+    StringBuilderAdd = "gc_string_builder_add" (I64, I32, I64) -> I64;
+    MakeStringBuffer = "gc_make_string_buffer" (I32) -> I64;
+    StringBufferAdd = "gc_string_buffer_add" (I64, I64) -> I32;
+    FillConstant = "gc_fill_constant" (I64, I32, I64) -> I32;
+    ConditionFromScratch = "gc_condition_from_scratch" (I32, I64, I64, I64) -> I64;
+    ErrorMessage = "gc_error_message" (I64) -> I64;
+    ErrorIrritants = "gc_error_irritants" (I64) -> I64;
+    ErrorWho = "gc_error_who" (I64) -> I64;
+    ErrorTraceback = "gc_error_traceback" (I64) -> I64;
     Call = "gc_call" (I64, I64) -> I64;
     LoadModule = "gc_load_module" (I64, I64, I64) -> I64;
     Program = "gc_program" (I64, I64) -> I64;
     ProgramCode = "gc_program_code" (I64) -> I32;
+    ProgramLinked = "gc_program_linked" (I64, I32) -> I32;
 }
 
 /// An engine could not load or instantiate a module.
@@ -262,12 +289,12 @@ pub enum EngineError {
     Module(String),
     /// The runtime module lacks this export.
     Missing(&'static str),
-    /// The runtime's layout stamp differs from this build's: the asset was built from other sources. See `ABI.md`, section
+    /// The runtime's layout stamp differs from this build's: the asset was built from other sources. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section
     /// 4.6.
     Stamp { runtime: u64, host: u64 },
     /// Compiled code imports a host call that the host does not have, or has with another arity. The text is its name.
     UnknownHost(String),
-    /// Compiled code was built against another layout: its `init` refused the runtime's stamp. See `ABI.md`, section 4.18.
+    /// Compiled code was built against another layout: its `init` refused the runtime's stamp. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     CodeStamp,
     /// The runtime failed to start, with this status code.
     Start(i32),

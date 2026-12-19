@@ -294,7 +294,6 @@ fn growing_moves_the_frames_to_a_larger_segment() {
 #[test]
 fn growing_never_collects_inside_a_step() {
     start(1 << 20, 1);
-    assert_eq!(gc_collect_inside_steps(1), OK);
     stress_collections(true);
     // Compiled code holds this pair only in a Wasm local while the segment grows.
     let held = gc_cons(fix(7), fix(8));
@@ -467,7 +466,6 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
 #[test]
 fn a_collection_inside_a_step_keeps_the_values_below_sp() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_collect_inside_steps(1), OK);
     assert_eq!(gc_begin_step(), OK);
     // Compiled code stored a young pair in its frame before it called the allocator.
     let kept = gc_cons(fix(7), fix(8));

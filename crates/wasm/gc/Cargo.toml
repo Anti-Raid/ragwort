@@ -20,6 +20,12 @@ ragwort-common-front = { path = "../../common/front", default-features = false, 
 ragwort-modules-core = { path = "../../modules-core", default-features = false, features = ["arena"] }
 ragwort-scheme = { path = "../../scheme/base", default-features = false, features = ["arena"] }
 
+[features]
+# For tests only: collects inside the step at every Nth call that asks for room (`RAGWORT_STRESS_EVERY` when the runtime is built,
+# 1 without it), so a test finds a value that its caller does not keep. `scripts/build-wasm-gc.sh --stress` builds it into
+# `target/`, never into `assets/`, and the shipped asset has no trace of it.
+stress = []
+
 [dev-dependencies]
 ragwort-bytecode-intrinsics = { path = "../../bytecode/intrinsics" }
 # The tests check the kinds of bytecode objects that the shared intrinsics make.

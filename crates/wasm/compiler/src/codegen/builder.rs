@@ -1,4 +1,4 @@
-//! One module of compiled code for one or more forms. See `ABI.md`, section 4.18.
+//! One module of compiled code for one or more forms. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 //!
 //! The code generator writes each form with its final indices: a [`Builder`] knows how many functions, types, globals and
 //! table slots the forms before it took, so the module needs no linking step and no Wasm is ever read back. Each form keeps
@@ -7,23 +7,27 @@
 use std::collections::{HashMap, HashSet};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
-use ragwort_common_compiler::{CompileError, Pipeline, Prim};
+use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir};
 use ragwort_common_core::host::HostDef;
 use ragwort_common_core::{ExpectedArity, Request};
 use ragwort_common_types::gc::{Mutation, Value};
+use ragwort_common_types::vector::Vectors;
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RECORD_HEADER_SLOTS};
 use wasm_encoder::{
     CodeSection, ConstExpr, ElementSection, Elements, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
     ImportSection, Module, TypeSection, ValType,
 };
 
-use super::flow::{Flow, Resume, UNREACHED};
+use super::flow::{Flow, Resume, Stop, UNREACHED};
 use super::known::Known;
 use super::{
     Constant, Constants, FIRST_OWN, INIT_TYPE, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, TYPED_HOST_MODULE,
     catch_function, check, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::Convention;
+
+/// The bit of a guard's `winders` word for `gc_add_guard` that opts out of tracebacks. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+const QUIET_GUARD: u32 = 1 << 31;
 
 /// The forms of a module, written into one module by [`Builder::finish`].
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +56,10 @@ pub struct LinkedForm {
     /// The export that runs the form's `init`, which takes the same argument and returns the same results.
     pub init: String,
 }
+
+/// The bytes that [`Builder::held_bytes`] counts for an item of a section other than code: more than any item the code generator
+/// writes takes, such as a function type of eight parameters or an `init<k>` export.
+const HELD_PER_ITEM: usize = 32;
 
 /// How many of each kind of item the forms before a form took. A form's own items come after them.
 #[derive(Clone, Copy, Default)]
@@ -130,10 +138,23 @@ impl Builder {
         self.forms.is_empty()
     }
 
+    /// Returns the bytes of the code of the forms added so far, which the builder holds outside the arena until it finishes.
+    pub fn code_bytes(&self) -> usize {
+        self.code.byte_len()
+    }
+
+    /// Returns an upper estimate of the bytes that the builder holds outside the arena: its code, its table of functions, and
+    /// `HELD_PER_ITEM` bytes for each type, global, function and export, whose sections give only a count.
+    pub fn held_bytes(&self) -> usize {
+        let items = self.types.len() as usize + self.globals.len() as usize + self.declared.len() as usize + self.exports.len() as usize;
+        let table = self.table.len().saturating_mul(size_of::<u32>());
+        self.code.byte_len().saturating_add(table).saturating_add(items.saturating_mul(HELD_PER_ITEM))
+    }
+
     /// Adds `program` as the next form, whose `init` is exported as `init`. Returns the form and the value of each of its
     /// constants, in the order of [`LinkedForm::constants`]. A compile that fails leaves the builder as it was.
     pub fn add<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, init: &str) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
-        self.add_with_hosts(mc, program, init, &[], false)
+        self.add_with_hosts(mc, program, &ir::Origins::default(), init, &[], false)
     }
 
     /// Like [`Builder::add`], also declaring typed `ragwort.host/<name>` imports from `hosts` before the first form.
@@ -142,6 +163,7 @@ impl Builder {
         &mut self,
         mc: &Mutation<'gc>,
         program: &l5::Program<'_, 'gc>,
+        origins: &ir::Origins<'gc>,
         init: &str,
         hosts: &'static [&'static [HostDef]],
         only_used: bool,
@@ -315,7 +337,7 @@ impl Builder {
                 next_slot += 1;
                 next_function += 1;
                 slots[guard_idx] = Some(slot);
-                let winders = winders_slot(&flow.live_in[handler_node as usize], guard_winders(function, guard_idx as u32));
+                let winders = winders_slot(&flow.live_in[handler_node as usize], guard_winders(function, guard_idx as u32)) | quiet(guard.traced);
                 guard_regs.push((slot, slot, winders));
                 self_shims.push((index, handler_node, func));
             }
@@ -337,7 +359,7 @@ impl Builder {
                 next_slot += 1;
                 next_function += 1;
                 let resume_slot = plan.resumes[index][&node];
-                let winders = winders_slot(&flow.live_in[node as usize], guard_winders(function, guard_idx));
+                let winders = winders_slot(&flow.live_in[node as usize], guard_winders(function, guard_idx)) | quiet(function.guards[guard_idx as usize].traced);
                 guard_regs.push((resume_slot, catch_slot, winders));
                 call_shims.push((index, node, handler_node, func));
             }
@@ -394,7 +416,7 @@ impl Builder {
                     plan.region_types[&params]
                 };
                 declared.push(ty);
-                let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, function, flow, index, block, cells, false)?;
+                let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, flow, index, block, cells, false)?;
                 let region = emitter.region()?;
                 // The emitter's work is about one unit for each byte that it wrote, and the module holds every byte so far.
                 written += region.byte_len();
@@ -409,7 +431,7 @@ impl Builder {
                 continue;
             }
             declared.push(convention.types.calls[entry_params(function) - 1]);
-            let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, function, flow, index, 0, cells, true)?;
+            let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, flow, index, 0, cells, true)?;
             let native = emitter.region()?;
             written += native.byte_len();
             Pipeline::admit_bytes(mc, written, native.byte_len())?;
@@ -417,8 +439,26 @@ impl Builder {
             cells += emitter.cells();
             regions.push(native);
         }
+        // The sites vector: the definition of each function at its entry slot, and the call of each call's continuation at
+        // its resume slot.
+        let table_len = next_slot - plan.table;
+        let mut slot_entries = vec![Value::FALSE; table_len as usize];
+        for (index, function) in program.functions.iter().enumerate() {
+            slot_entries[index] = constants.site_entry(mc, origins, index, function, 0)?;
+        }
+        for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
+            for node in &flow.nodes {
+                let Stop::Call { inst, next } = node.stop else { continue };
+                let Some(&slot) = plan.resumes[index].get(&next) else { continue };
+                let site = function.blocks[node.block as usize].sites.get(inst).copied().unwrap_or(0);
+                slot_entries[(slot - plan.table) as usize] = constants.site_entry(mc, origins, index, function, site)?;
+            }
+        }
+        mc.spend_work(u64::from(table_len))?;
+        let sites = Vectors::new(mc).immutable_from_slice(&slot_entries).map_err(|_| CompileError::OutOfMemory)?.value(mc);
+        let sites_item = ragwort_wasm_layout::PROGRAM_CONSTANTS + constants.index(mc, sites)?;
         let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + call_shims.len() + 3);
-        bodies.push(init_function(convention, &plan, cells, &guard_regs));
+        bodies.push(init_function(convention, &plan, cells, &guard_regs, (table_len, sites_item)));
         bodies.extend(regions);
         let mut table = Vec::new();
         for regions in &plan.regions {
@@ -517,6 +557,16 @@ fn guard_winders(function: &l5::Function<'_, '_>, guard: u32) -> Option<l5::Val>
     match function.blocks[handler_block].insts.first() {
         Some(Inst::Caught { winders, .. }) => *winders,
         _ => None,
+    }
+}
+
+/// Returns the bit of a guard's `winders` word for `gc_add_guard` that says the guard opts out of tracebacks, when it is
+/// not `traced`.
+fn quiet(traced: bool) -> u32 {
+    if traced {
+        0
+    } else {
+        QUIET_GUARD
     }
 }
 

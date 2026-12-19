@@ -19,7 +19,6 @@ mod hosted;
 pub mod intrinsics;
 pub mod modules;
 pub mod nums;
-pub mod scope;
 pub mod syntax;
 pub mod weak;
 
@@ -84,8 +83,6 @@ pub(crate) struct Runtime {
     pub(crate) arena: Rc<Arena>,
     /// Where the host finds the root slots. Boxed so that its address stays the same while the runtime moves.
     pub(crate) root_window: Box<RootWindow>,
-    /// The values that the host holds inside the step.
-    pub(crate) scope: scope::Scope,
     pub(crate) stacks: coroutines::Stacks,
     /// True between `gc_begin_step` and `gc_end_step`, while the arena holds the step open. Every call in it then skips
     /// the setup of a step.
@@ -153,7 +150,7 @@ impl Runtime {
 
     /// Asks compiled code to pause at its next charge when the step is due to end. Its inline allocations are not counted
     /// by [`room`], so a collection inside the step may not come in time for them; the pause brings them to a step
-    /// boundary instead. See `ABI.md`, section 4.18.
+    /// boundary instead. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     pub(crate) fn pause_if_due(&mut self) {
         if self.arena.mutate(|mc| mc.step_due()) {
             self.stacks.pause_now();
@@ -162,7 +159,8 @@ impl Runtime {
 
     /// Collects inside the held step for an operation that [`room`] stopped, keeping the value arguments that the export
     /// recorded. The export then runs the operation again. Outside a held step nothing collects, and the operation goes
-    /// ahead. It also keeps the values in the host's scope ([`scope`]).
+    /// ahead. The values that the host holds inside the step are below `sp` of the running segment or in root slots, so the
+    /// collection keeps them with the stacks and the roots.
     pub(crate) fn collect_for_call(&mut self) -> Result<(), i32> {
         let settled = self.settle_stacks();
         let count = HELD_COUNT.get();
@@ -172,7 +170,6 @@ impl Runtime {
                 let bits = HELD.with(|held| held[index].get());
                 kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
             }
-            self.scope.keep(mc, &mut kept).map_err(code)?;
             mc.collect_in_held_step();
             Ok(())
         });
@@ -189,9 +186,9 @@ impl Runtime {
 }
 
 thread_local! {
-    /// `None` until [`collect_inside_steps`] turns collections on. Then the bytes allocated since the last collection,
-    /// by the estimates passed to [`room`].
-    static ASK: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The bytes allocated since the last collection, by the estimates passed to [`room`]. `usize::MAX` after `gc_init`,
+    /// when nothing is known of what a collection would free, so the first allocation into the reserve asks.
+    static ASK: Cell<usize> = const { Cell::new(usize::MAX) };
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
     /// The last-error word, which the host and compiled code read at [`last_error_addr`].
     static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
@@ -202,6 +199,57 @@ thread_local! {
     /// Makes every call that reaches [`room`] collect first, so a test finds arguments that a call does not keep.
     #[cfg(test)]
     static STRESS: Cell<bool> = const { Cell::new(false) };
+    /// The calls to [`room`] since the last one that a stress build stopped for a collection. See [`stress_due`].
+    #[cfg(feature = "stress")]
+    static STRESS_CALLS: Cell<u32> = const { Cell::new(0) };
+    /// Whether a stress build already collected in the running export call. See [`stress_due`].
+    #[cfg(feature = "stress")]
+    static STRESS_FIRED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How often a stress build collects: at every `STRESS_EVERY`th call to [`room`] that comes after some allocation.
+#[cfg(feature = "stress")]
+const STRESS_EVERY: u32 = stress_every(option_env!("RAGWORT_STRESS_EVERY"));
+
+/// Reads `RAGWORT_STRESS_EVERY` as a positive decimal number. Without it, or with anything else, it is 1: every call.
+#[cfg(feature = "stress")]
+const fn stress_every(text: Option<&str>) -> u32 {
+    let Some(text) = text else { return 1 };
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut every: u32 = 0;
+    while index < bytes.len() {
+        let digit = bytes[index];
+        if digit < b'0' || digit > b'9' {
+            return 1;
+        }
+        every = every.saturating_mul(10).saturating_add((digit - b'0') as u32);
+        index += 1;
+    }
+    if every == 0 {
+        1
+    } else {
+        every
+    }
+}
+
+/// Counts a call to [`room`] in a stress build, and returns whether it is the one that collects. An export call collects at
+/// most once: an operation that asks [`room`] again after the collection would otherwise be stopped again, and fail, where
+/// a real run goes ahead.
+#[cfg(feature = "stress")]
+fn stress_due() -> bool {
+    if STRESS_FIRED.get() {
+        return false;
+    }
+    let calls = STRESS_CALLS.get() + 1;
+    if calls >= STRESS_EVERY {
+        STRESS_CALLS.set(0);
+        STRESS_FIRED.set(true);
+        true
+    } else {
+        STRESS_CALLS.set(calls);
+        false
+    }
 }
 
 /// Starts an export call: it has recorded no value arguments yet. Every export shim calls it first. It clears the
@@ -211,6 +259,8 @@ pub(crate) fn start_call() {
     clear_error();
     HELD_COUNT.set(0);
     hosted::begin();
+    #[cfg(feature = "stress")]
+    STRESS_FIRED.set(false);
 }
 
 /// Records `bits`, a value argument of the running export, so that a collection inside the call keeps it. The shims
@@ -289,15 +339,17 @@ impl ErrorCode for TableError {
 /// Right after a collection the count is zero, so the operation runs again without asking. It goes ahead into the
 /// reserve, or fails with [`ERR_OUT_OF_MEMORY`].
 pub(crate) fn room(mc: &Mutation<'_>, bytes: usize) -> Result<(), i32> {
-    let Some(since) = ASK.get() else {
-        return Ok(());
-    };
+    let since = ASK.get();
     #[cfg(test)]
     if STRESS.get() && since > 0 {
         return Err(ERR_NEEDS_COLLECTION);
     }
+    #[cfg(feature = "stress")]
+    if since > 0 && mc.may_collect_in_held_step() && stress_due() {
+        return Err(ERR_NEEDS_COLLECTION);
+    }
     if mc.fits_before_reserve(bytes) || since < mc.limit() / 8 {
-        ASK.set(Some(since.saturating_add(bytes)));
+        ASK.set(since.saturating_add(bytes));
         return Ok(());
     }
     Err(ERR_NEEDS_COLLECTION)
@@ -306,32 +358,12 @@ pub(crate) fn room(mc: &Mutation<'_>, bytes: usize) -> Result<(), i32> {
 /// Records `bytes` that an operation allocated without asking [`room`], so that a later call asks for a collection in
 /// time.
 pub(crate) fn note_allocated(bytes: usize) {
-    if let Some(since) = ASK.get() {
-        ASK.set(Some(since.saturating_add(bytes)));
-    }
+    ASK.set(ASK.get().saturating_add(bytes));
 }
 
 /// Records that a collection may have run, for [`room`].
 pub(crate) fn note_collection() {
-    if ASK.get().is_some() {
-        ASK.set(Some(0));
-    }
-}
-
-/// Turns collections inside a step on (`on != 0`) or off. With them on, a call that would allocate into the reserve
-/// first runs a collection that moves nothing, keeping its own arguments. The caller promises that between calls every
-/// value it still needs is in a root, in an object, in a segment slot below `sp`, or in the host's scope ([`scope`]). Calls that only read never
-/// collect. `gc_init` and `gc_reset` turn them off.
-pub fn collect_inside_steps(on: u32) -> i32 {
-    // Nothing is known of what the last collection freed, so the first allocation into the reserve asks.
-    let ask = if on != 0 {
-        Some(usize::MAX)
-    } else {
-        None
-    };
-    ASK.set(ask);
-    clear_error();
-    OK
+    ASK.set(0);
 }
 
 /// Returns the status code of `error`.
@@ -447,7 +479,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
     if let Err(status) = with_arena_mut(Ok(()), |rt| rt.not_busy()) {
         return status;
     }
-    ASK.set(None);
+    ASK.set(usize::MAX);
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
     RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
     // The arena's own roots hold the main program's segment, the running coroutine, and the values of the stack window.
@@ -480,7 +512,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             }
             let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
             hints::new_arena();
-            let runtime = Runtime { arena: Rc::new(arena), root_window, scope: scope::Scope::new(), stacks, in_step: false, scratch: Vec::new() };
+            let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, in_step: false, scratch: Vec::new() };
             runtime.show_roots();
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(runtime);
@@ -566,7 +598,7 @@ pub fn reset() {
     if with_arena_mut(Ok(()), |rt| rt.not_busy()).is_err() {
         return;
     }
-    ASK.set(None);
+    ASK.set(usize::MAX);
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -618,8 +650,8 @@ pub fn begin_step() -> i32 {
             Ok(()) => {
                 rt.arena.open_step();
                 rt.in_step = true;
-                rt.scope.clear();
                 rt.stacks.forget_pause_now();
+                coroutines::records::debug::forget_raise_site();
                 set_last_error(OK);
                 OK
             }
@@ -641,7 +673,6 @@ pub fn end_step() -> i32 {
         let synced = rt.settle_stacks();
         rt.arena.close_step();
         rt.in_step = false;
-        rt.scope.clear();
         let ended = rt.alone().map_or(Ok(()), Arena::end_step);
         let status = match ended {
             Ok(()) => {
@@ -711,7 +742,7 @@ pub fn collect_minor() -> i32 {
     })
 }
 
-/// Collects inside the held step without moving anything, keeping the host's scope and the stacks, and clears a pause that
+/// Collects inside the held step without moving anything, keeping the stacks and the roots, and clears a pause that
 /// an allocation asked for. A host that runs compiled code from inside an export, through `ragwort.host_code`, cannot end the
 /// step at a pause, so it collects with this. Nothing collects in a nested mutation, or outside a held step.
 pub fn collect_in_step() -> i32 {
@@ -1160,3 +1191,7 @@ pub fn object_tag(bits: u64) -> i32 {
 #[cfg(test)]
 #[path = "tests/gc.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/ops.rs"]
+pub(crate) mod test_ops;

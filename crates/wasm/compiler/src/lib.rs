@@ -1,4 +1,4 @@
-//! The calling convention of compiled code. See `ABI.md`, section 4.15.
+//! The calling convention of compiled code. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 //!
 //! Compiled code keeps the continuation in records on the running segment, not on the Wasm stack. Every call that may
 //! switch, capture or pause is a continuation call: the caller writes a record of its live values at `sp` and makes a tail
@@ -13,7 +13,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_wasm_inline::{FastPaths, Import};
 use ragwort_wasm_layout::{
     ERROR_SENTINEL, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
-    RECORD_RESUME_SHIFT, RECORD_SIZE, RecordKind, STATUS_PAUSED, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WINDOW_BASE,
+    RECORD_RESUME_SHIFT, RECORD_SIZE, RECORD_TAIL, RecordKind, STATUS_PAUSED, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WINDOW_BASE,
     WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES,
 };
 use wasm_encoder::{
@@ -24,11 +24,23 @@ use wasm_encoder::{
 pub mod codegen;
 pub mod support;
 
+/// Reads the runtime that the tests run: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names, such as the stress
+/// build that `scripts/build-wasm-gc.sh --stress` writes.
+#[cfg(test)]
+pub(crate) fn runtime_asset() -> Vec<u8> {
+    let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
+    let path = match std::env::var_os("RAGWORT_TEST_RUNTIME") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => std::path::PathBuf::from(shipped),
+    };
+    std::fs::read(&path).unwrap_or_else(|error| panic!("the runtime asset {}: {error}", path.display()))
+}
+
 #[cfg(test)]
 #[path = "tests/convention.rs"]
 mod tests;
 
-/// The result of a call that failed. See `ABI.md`, section 2.
+/// The result of a call that failed. See `docs/wasm-abi/values-and-errors.md`, section 2.
 const SENTINEL: i64 = ERROR_SENTINEL as i64;
 
 /// Bytes of one slot.
@@ -340,6 +352,19 @@ impl Convention {
     /// Pushes the `u32` field of the window at `offset`.
     fn window_u32(&self, code: &mut InstructionSink<'_>, offset: u32) {
         code.global_get(self.paths.window).i32_load(self.memarg(offset, 2));
+    }
+
+    /// Sets [`RECORD_TAIL`] on the top record: a call in tail position is about to replace the running frame, so a traceback
+    /// shows a gap above that record. A native function makes no call, so it never does this.
+    pub fn mark_tail(&self, code: &mut InstructionSink<'_>) {
+        if self.native {
+            return;
+        }
+        let record = self.scratch.record;
+        self.window_u32(code, WINDOW_BASE);
+        self.window_u32(code, WINDOW_FRAME);
+        code.i32_add().local_tee(record).local_get(record).i64_load(self.memarg(RECORD_LINK, 3));
+        code.i64_const(RECORD_TAIL as i64).i64_or().i64_store(self.memarg(RECORD_LINK, 3));
     }
 
     /// Pushes the funcref-table index of the module's function `offset`.

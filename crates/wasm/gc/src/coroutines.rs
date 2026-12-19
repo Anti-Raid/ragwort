@@ -6,8 +6,8 @@
 //!
 //! # What compiled code promises
 //!
-//! - A continuation call writes a record of the caller's live values at `sp` and raises `sp` past it (see `ABI.md`, section
-//!   4.15). A native call writes no memory. With collections inside steps on (see [`crate::collect_inside_steps`]), a frame also stores the
+//! - A continuation call writes a record of the caller's live values at `sp` and raises `sp` past it (see `docs/wasm-abi/coroutines-records-and-calls.md`, section
+//!   4.15). A native call writes no memory. Since collections inside steps are always on (see `docs/wasm-abi/steps-collection-and-fuel.md`, section 4.2), a frame also stores the
 //!   values it still needs below `sp` before each call that may allocate.
 //! - The collector reads every slot below `sp` as a value. A word written to a segment is a value, or is even so that it
 //!   reads as a fixnum. A stale word below `sp` is safe: it was traced at the last collection or written since.
@@ -554,7 +554,7 @@ pub fn stack_window() -> u32 {
 ///
 /// The segment starts with a start record that returns into the support module's start function: the first return into
 /// the coroutine calls it with the resume value, and it calls the body. Fails with `ERR_INVALID_ARG` before
-/// `gc_set_support`. See `ABI.md`, section 4.15.
+/// `gc_set_support`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
     with_mutation_u64(|mc| {
         let slots = if slots == 0 {
@@ -667,7 +667,7 @@ pub fn stack_spread(count: u32) -> i32 {
 
 /// Moves to coroutine `co`, which is new or suspended, and returns the byte offset of its top record, which compiled code
 /// returns `value` into. The value is also at the window's `value`. A coroutine that is running or dead raises
-/// `not-pending`, and a value that is not one raises `wrong-type`: then the record is a guard's. See `ABI.md`, section
+/// `not-pending`, and a value that is not one raises `wrong-type`: then the record is a guard's. See `docs/wasm-abi/coroutines-records-and-calls.md`, section
 /// 4.15.
 pub fn resume(co: u64, value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.switch(Switch::Resume(co), value))

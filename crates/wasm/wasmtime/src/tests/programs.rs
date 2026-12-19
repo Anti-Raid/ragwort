@@ -3,7 +3,7 @@
 
 use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
 use ragwort_common_core::objects::{Condition, ConditionFields, ModuleFields};
-use ragwort_common_front::{Backend, Callable, CompileError, Ran};
+use ragwort_common_front::{Backend, Callable, Ran};
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
@@ -205,13 +205,14 @@ fn a_long_loop_pauses_and_goes_on() {
 }
 
 #[test]
-fn what_the_code_generator_cannot_compile_yet_is_refused_by_name() {
+fn calls_guards_and_debug_requests_compile() {
     let (seen, _) = agree("(define (f x) (rg/intr + x 1)) (f 2)");
     assert_eq!(seen, Seen::Fixnum(3));
     let (seen, _) = agree("(rg/guard e (rg/req raise 42) e)");
     assert_eq!(seen, Seen::Fixnum(42));
-    let refused = compile_wasm("(rg/req debug-info 1 2)").map(drop);
-    assert_eq!(refused, Err(Error::Compile(CompileError::NotYet("a request"))));
+    // Every request compiles now: a debug request at level 0 is the request itself, line -1.
+    let (seen, _) = agree("(rg/req debug-info 0 \"l\")");
+    assert_eq!(seen, Seen::Fixnum(-1));
 }
 
 #[test]
@@ -242,12 +243,11 @@ fn a_run_out_of_fuel_fails_and_the_runtime_runs_the_next_program() {
 }
 
 /// Calls `procedure` with `args` through `gc_call`, an export that runs it from inside the runtime, and returns whether it
-/// returned and what it returned or raised, or the export's status if it failed. The values are in no slot, so collections
-/// inside the step are off.
+/// returned and what it returned or raised, or the export's status if it failed. The arguments are fixnums, and each call
+/// holds the list it is given, so a collection inside the step frees nothing that this needs.
 fn call_inside(session: &mut WasmSession<'_, '_, Wasmtime>, procedure: u64, args: &[u64]) -> Result<(bool, u64), i32> {
     let instance = session.instance();
     let mut result = [0];
-    instance.call(Export::CollectInsideSteps, &[0], &mut result).expect("gc_collect_inside_steps");
     let mut list = Value::NULL.to_bits();
     for arg in args.iter().rev() {
         instance.call(Export::Cons, &[*arg, list], &mut result).expect("gc_cons");
@@ -442,6 +442,107 @@ fn a_program_reads_the_variables_of_a_library_that_ran_on_the_vm() {
             }
             assert_eq!(seen, wanted, "{text}");
         }
+    });
+}
+
+/// An arena that the library's 20,000 strings nearly fill.
+const HEAP: u32 = 4 << 20;
+
+#[test]
+fn a_library_loaded_under_memory_pressure_keeps_what_it_makes() {
+    // A table of 20,000 different strings, whose constants nearly fill the arena: whatever collects inside the loader's step
+    // must leave the values that the loader holds between its export calls.
+    let library = "(provide (all-defined-out))
+        (define (fill table count)
+          (if (rg/intr = count 0)
+              table
+              (begin (rg/intr table-set! table count (rg/intr string-append (rg/intr number->string count) \"-a-string-of-forty-characters-or-so\")) (fill table (rg/intr - count 1)))))
+        (define big (fill (rg/intr make-table) 20000))";
+    Arena::new(1 << 26, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let session = SyntaxSession::new(mc, library).expect("room for the source");
+        let files = [&session];
+        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let lib = load(mc, symbols, &source, &mut NoModules).expect("the library compiles");
+        for thunk in lib.thunks {
+            run_vm(mc, thunk);
+        }
+        let engine = &test_engine().0;
+        let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
+        let image = ragwort_wasm_compiler::codegen::library_image(mc, lib.module).expect("an image");
+        runtime.add_library(&image).expect("the library's vector");
+
+        let text = "(require \"lib\") (rg/intr + (rg/intr table-length big) (rg/intr string-length (rg/intr table-ref big 777 #f)))";
+        let session = SyntaxSession::new(mc, text).expect("room for the source");
+        let files = [&session];
+        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let backend = Wasm::<Wasmtime>::new();
+        let resolver = &mut OneLibrary { name: "lib", module: lib.module };
+        let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("it compiles");
+        let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
+        let mut seen = Seen::Other;
+        for program in programs_of(mc, &compiled.thunks) {
+            let loaded = runtime.load(engine, &program, &module).expect("the program loads");
+            seen = run_wasm(&mut runtime, &loaded);
+        }
+        // 20,000 entries, and "777-a-string-of-forty-characters-or-so" has 38 characters.
+    assert_eq!(seen, Seen::Fixnum(20_038));
+    });
+}
+
+#[test]
+fn cyclic_constants_of_a_library_that_ran_on_the_vm_keep_their_identity() {
+    // Each value holds itself, or holds something that holds it: tables (one frozen), a table and a vector, an ephemeron
+    // table, and a struct whose mutable field holds it. A struct type's metadata is a frozen copy taken when the type is
+    // defined, so source cannot make it hold an instance.
+    let library = "(provide (all-defined-out))
+        (define t (rg/intr make-table)) (rg/intr table-set! t 'self t)
+        (define ft (rg/intr make-table)) (rg/intr table-set! ft 'me ft) (rg/intr table-freeze! ft)
+        (define m (rg/intr make-table)) (define v (rg/intr make-vector 1 #f)) (rg/intr table-set! m 'v v) (rg/intr vector-set! v 0 m)
+        (define e (rg/intr make-ephemeron-table)) (rg/intr ephemeron-table-set! e 'self e)
+        (struct node ([next #:mutable]))
+        (define n (node #f)) (set-node-next! n n)";
+    let main = "(require \"lib\")
+        (define (one x) (if x 1 0))
+        (rg/intr + (one (rg/intr eq? (rg/intr table-ref t 'self #f) t))
+          (rg/intr + (one (rg/intr eq? (rg/intr table-ref ft 'me #f) ft))
+            (rg/intr + (one (rg/intr eq? (rg/intr vector-ref (rg/intr table-ref m 'v #f) 0) m))
+              (rg/intr + (one (rg/intr eq? (rg/intr ephemeron-table-ref e 'self #f) e))
+                (rg/intr + (one (rg/intr eq? (rg/dot n next) n))
+                  (one (rg/guard x (begin (rg/intr table-set! ft 'x 1) #f) (rg/intr eq? (rg/intr error-object-kind x) 'immutable))))))))";
+    Arena::new(1 << 26, 0).mutate(|mc| {
+        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
+        let session = SyntaxSession::new(mc, library).expect("room for the source");
+        let files = [&session];
+        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let lib = load(mc, symbols, &source, &mut NoModules).expect("the library compiles");
+        for thunk in lib.thunks {
+            run_vm(mc, thunk);
+        }
+        let engine = &test_engine().0;
+        let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
+        let image = ragwort_wasm_compiler::codegen::library_image(mc, lib.module).expect("an image");
+        runtime.add_library(&image).expect("the library's vector");
+
+        let session = SyntaxSession::new(mc, main).expect("room for the source");
+        let files = [&session];
+        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let on_vm = load(mc, symbols, &source, &mut OneLibrary { name: "lib", module: lib.module }).expect("the VM compiles it");
+        let mut expected = Seen::Other;
+        for thunk in on_vm.thunks {
+            expected = run_vm(mc, thunk);
+        }
+        let backend = Wasm::<Wasmtime>::new();
+        let resolver = &mut OneLibrary { name: "lib", module: lib.module };
+        let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("it compiles");
+        let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
+        let mut seen = Seen::Other;
+        for program in programs_of(mc, &compiled.thunks) {
+            let loaded = runtime.load(engine, &program, &module).expect("the program loads");
+            seen = run_wasm(&mut runtime, &loaded);
+        }
+        assert_eq!(expected, Seen::Fixnum(6));
+        assert_eq!(seen, expected);
     });
 }
 
@@ -1378,7 +1479,10 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
             Wasm::<Wasmtime>::set_fuel(session, 200_000_000);
             let mut result = [0];
             session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            // Every call below may collect, so the table goes to a root slot at once. Nothing moves inside the step, so its
+            // bits stay right while the handle holds it.
             let libraries = result[0];
+            let _held = rooted(session, libraries);
 
             for &name in PRELUDE {
                 let text = ragwort_scheme::MODULES
@@ -1386,12 +1490,13 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
                     .find(|&&(n, _)| n == name)
                     .map(|&(_, s)| s)
                     .unwrap_or_else(|| panic!("missing prelude library {name}"));
+                // The key is made before the load: from the load's result to the table write nothing else allocates.
+                let key = kept_string(session, name);
                 let (ok, pair) = load_module_in(session, name, text, libraries)
                     .unwrap_or_else(|status| panic!("Wasm gc_load_module failed on {name} with status {status}"));
                 assert!(ok, "Wasm prelude {name} raised during init");
                 session.instance().call(Export::Car, &[pair], &mut result).expect("gc_car");
                 let module = result[0];
-                let key = make_string_in(session.instance(), name);
                 session.instance().call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
             }
 
@@ -1526,15 +1631,19 @@ fn wasm_inlines_cross_module_prelude_calls() {
     });
 }
 
-fn make_string_in(instance: &mut <Wasmtime as Engine>::Instance, text: &str) -> u64 {
-    let mut result = [0];
-    let len = text.len() as u64;
-    instance.call(Export::ScratchReserve, &[len], &mut result).expect("gc_scratch_reserve");
-    let addr = result[0] as u32;
-    instance.write(addr, text.as_bytes()).expect("write string");
-    instance.call(Export::StringFromScratch, &[len], &mut result).expect("gc_string_from_scratch");
-    assert_ne!(result[0], ragwort_wasm_layout::ERROR_SENTINEL);
-    result[0]
+/// Holds `bits` in a root slot until the handle drops.
+fn rooted(session: &mut WasmSession<'_, '_, Wasmtime>, bits: u64) -> ragwort_wasm_host::WasmHandle {
+    session.with_cx(|cx| ragwort_common_core::host::HostCx::root(cx, cx.value_from_bits(bits))).expect("a root slot")
+}
+
+/// Makes a string of `text` that the scope keeps until the step ends.
+fn kept_string(session: &mut WasmSession<'_, '_, Wasmtime>, text: &str) -> u64 {
+    session
+        .with_cx(|cx| {
+            let string = ragwort_common_core::host::HostCx::string(cx, text)?;
+            Ok::<u64, ragwort_common_core::Fault>(ragwort_common_core::host::HostCx::str_value(cx, string).bits())
+        })
+        .expect("the string is made")
 }
 
 fn load_module_in(
@@ -1543,11 +1652,11 @@ fn load_module_in(
     source: &str,
     libraries: u64,
 ) -> Result<(bool, u64), i32> {
+    // The scope keeps the strings until the step ends, so a collection inside it keeps them.
+    let name_val = kept_string(session, name);
+    let src_val = kept_string(session, source);
     let instance = session.instance();
     let mut result = [0];
-    instance.call(Export::CollectInsideSteps, &[0], &mut result).expect("gc_collect_inside_steps");
-    let name_val = make_string_in(instance, name);
-    let src_val = make_string_in(instance, source);
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
     instance.call(Export::LoadModule, &[name_val, src_val, libraries], &mut result).expect("gc_load_module");
@@ -1572,7 +1681,9 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
             Wasm::<Wasmtime>::set_fuel(session, 50_000_000);
             let mut result = [0];
             session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            // Every call below may collect, so the table goes to a root slot at once.
             let libraries = result[0];
+            let _held = rooted(session, libraries);
 
             // Load prelude libraries (including `scheme/table` which defines procedural `let/tbl` with `define-for-syntax`!)
             for &name in &["scheme/core", "scheme/number", "scheme/list", "scheme/table"] {
@@ -1581,12 +1692,13 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
                     .find(|&&(n, _)| n == name)
                     .map(|&(_, s)| s)
                     .expect("prelude library");
+                // The key is made before the load: from the load's result to the table write nothing else allocates.
+                let key = kept_string(session, name);
                 let (ok, pair) = load_module_in(session, name, source, libraries)
                     .unwrap_or_else(|status| panic!("gc_load_module failed on {name} with status {status}"));
                 assert!(ok, "prelude {name} raised during init");
                 session.instance().call(Export::Car, &[pair], &mut result).expect("gc_car");
                 let module = result[0];
-                let key = make_string_in(session.instance(), name);
                 session.instance().call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
             }
 
@@ -1637,7 +1749,7 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
 #[test]
 fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
     let engine = Wasmtime::with_limits(true, true).expect("engine with limits");
-    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm")).expect("runtime asset");
+    let bytes = crate::runtime_asset();
     let module = engine.load(&bytes).expect("runtime compiles");
 
     // 1. Compilation succeeds with fuel and measurably consumes wasmtime fuel, then traps with `OutOfFuel` on a tight budget.
@@ -1647,7 +1759,9 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             Wasm::<Wasmtime>::set_fuel(session, 50_000_000);
             let mut result = [0];
             session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            // Every call below may collect, so the table goes to a root slot at once.
             let libraries = result[0];
+            let _held = rooted(session, libraries);
 
             let before = session.instance().fuel().expect("fuel before");
             let (ok, pair) = load_module_in(session, "ok", "(rg/intr + 10 32)", libraries).expect("compiles with fuel");
@@ -1656,8 +1770,8 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
             assert_eq!(seen_bits(result[0]), Seen::Fixnum(42));
 
-            let name = make_string_in(session.instance(), "limited");
-            let source = make_string_in(session.instance(), "(+ 1 2)");
+            let name = kept_string(session, "limited");
+            let source = kept_string(session, "(+ 1 2)");
             session.instance().set_fuel(1_000).expect("set fuel");
             let err = session.instance().call(Export::LoadModule, &[name, source, libraries], &mut result).unwrap_err();
             assert_eq!(err.kind, ragwort_wasm_host::TrapKind::OutOfFuel, "unexpected trap: {err}");
@@ -1673,7 +1787,9 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             Wasm::<Wasmtime>::set_fuel(session, 50_000_000);
             let mut result = [0];
             session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            // Every call below may collect, so the table goes to a root slot at once.
             let libraries = result[0];
+            let _held = rooted(session, libraries);
 
             session.instance().set_epoch_deadline(1);
             session.instance().clear_epoch_deadline();
@@ -1683,8 +1799,8 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
             assert_eq!(seen_bits(result[0]), Seen::Fixnum(42));
 
-            let name = make_string_in(session.instance(), "interrupted");
-            let source = make_string_in(session.instance(), "(+ 3 4)");
+            let name = kept_string(session, "interrupted");
+            let source = kept_string(session, "(+ 3 4)");
             session.instance().set_epoch_deadline(1);
             engine.increment_epoch();
             let err = session.instance().call(Export::LoadModule, &[name, source, libraries], &mut result).unwrap_err();
@@ -1692,3 +1808,4 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
         })
         .expect("a step");
 }
+

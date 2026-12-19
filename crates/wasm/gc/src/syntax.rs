@@ -1,5 +1,5 @@
 //! Syntax objects as constants of compiled code: scopes, sources, contexts, origins, metadata, syntax nodes, and the patterns
-//! and templates of `syntax-case`. The loader makes each from its parts, which it made before. See `ABI.md`, section 4.18.
+//! and templates of `syntax-case`. The loader makes each from its parts, which it made before. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 
 use ragwort_common_core::syntax_case::{PatternShape, SyntaxCase, TemplateShape};
 use ragwort_common_types::Wire;

@@ -1,5 +1,5 @@
 //! Typed host-call imports (`ragwort.host` / `<name>`) under wasmtime: arguments as parameters and the reply as results. See
-//! `ABI.md`, section 4.9. A module built here stands in for compiled code.
+//! `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9. A module built here stands in for compiled code.
 
 use ragwort_common_core::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
 use ragwort_common_core::{ExpectedArity, Fault};
