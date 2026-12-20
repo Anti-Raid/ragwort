@@ -23,7 +23,7 @@ use ragwort_wasm_layout::{
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
 use super::flow::{Flow, Stop, end_uses, inst_uses};
-use super::{Constants, Extra, HOST_CALL_IMPORT, Plan, check_locals, entry_params, is_listed, is_object};
+use super::{Constants, Extra, HOST_CALL_IMPORT, Plan, READ_LAST_ERROR, check_locals, entry_params, is_listed, is_object};
 use crate::{Control, Convention, NATIVE_RAISE, Record, Scratch};
 
 /// A label that a branch can name, innermost last.
@@ -73,6 +73,8 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     module: u32,
     wide: u32,
     index_local: u32,
+    /// The address of the program vector's header, which the region reads once it has the vector.
+    program_at: u32,
     status: u32,
     labels: Vec<Label>,
     actions: Vec<Action>,
@@ -208,9 +210,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         let values = next - params;
         let program = next;
-        let scratch_first = program + 5;
+        let scratch_first = program + 6;
         check_locals(scratch_first as usize + 5)?;
-        let locals = vec![(values + 3, ValType::I64), (2, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
+        let locals = vec![(values + 3, ValType::I64), (3, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
         Ok(Emitter {
             mc,
             convention: Convention { native, ..convention.with_scratch(scratch_first) },
@@ -227,6 +229,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             wide: program + 2,
             index_local: program + 3,
             status: program + 4,
+            program_at: program + 5,
             labels: Vec::new(),
             actions: Vec::new(),
             slots: 0,
@@ -327,13 +330,22 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         Ok(wasm)
     }
 
-    /// Loads the program vector from its root slot, and the module from it.
+    /// Loads the program vector from its root slot, the address of its header, and the module from it.
     fn load_program(&mut self, code: &mut InstructionSink<'_>) {
         code.global_get(self.plan.roots).i32_load(self.memarg32(0));
         code.global_get(self.plan.program).i32_add().i64_load(self.memarg64(0)).local_set(self.program);
-        code.i32_const(PROGRAM_MODULE as i32).local_set(self.index_local);
-        self.convention.paths.vector_ref(code, self.program, self.index_local);
+        self.convention.paths.object_address(code, self.program);
+        code.local_set(self.program_at);
+        self.program_item(code, PROGRAM_MODULE);
         code.local_set(self.module);
+    }
+
+    /// Pushes item `item` of the program vector. The loader makes the vector with every item that the code reads, and the
+    /// form's `init` checks its type and length once, so the read is a plain load
+    /// (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18).
+    fn program_item(&self, code: &mut InstructionSink<'_>, item: u32) {
+        let offset = u64::from(VECTOR.items_offset()) + 8 * u64::from(item);
+        code.local_get(self.program_at).i64_load(self.memarg64(offset));
     }
 
     fn memarg32(&self, offset: u64) -> MemArg {
@@ -432,9 +444,26 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Raises `fault`, pushing self-catch records first if inside a guard body.
     fn raise_fault(&self, code: &mut InstructionSink<'_>, fault: Fault) {
+        if self.raise_by_helper(code, i64::from(-(fault.kind() as i32 + 2))) {
+            return;
+        }
         self.note_site(code);
         self.push_guard_records(code);
         self.convention.raise_fault(code, fault);
+    }
+
+    /// Tail-calls the module's raise helper with this site and `status`, when the raise needs nothing of the region: it is
+    /// outside a guard, so it pushes no records, and the function is not native. Returns whether it did.
+    fn raise_by_helper(&self, code: &mut InstructionSink<'_>, status: i64) -> bool {
+        if self.current_guard.is_some() || self.convention.native {
+            return false;
+        }
+        let item = match self.site_position() {
+            Some(position) => i64::from(PROGRAM_CONSTANTS + position),
+            None => -1,
+        };
+        code.local_get(self.program).i64_const(item).i64_const(status).return_call(self.plan.raise);
+        true
     }
 
     /// Makes `site`, a site number of the compile, the place that the raises of the instructions after it give the runtime.
@@ -470,6 +499,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// `gc_stack_grow` clears `last_error`).
     fn raise_on_error(&self, code: &mut InstructionSink<'_>, local: u32) {
         code.local_get(local).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        if self.raise_by_helper(code, READ_LAST_ERROR) {
+            code.end();
+            return;
+        }
         // The status is read first: every export call, `gc_raise_site` too, clears the last-error word.
         self.convention.paths.last_error(code);
         code.local_set(self.status);
@@ -483,6 +516,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// Raises if `i32` status local `status` is negative, preserving `last_error` across guard-record pushes.
     fn raise_on_negative(&self, code: &mut InstructionSink<'_>, status: u32) {
         code.local_get(status).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        if self.raise_by_helper(code, READ_LAST_ERROR) {
+            code.end();
+            return;
+        }
         self.convention.paths.last_error(code);
         code.local_set(self.status);
         self.note_site(code);
@@ -997,8 +1034,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         };
         match position {
             Some(position) => {
-                code.i32_const((PROGRAM_CONSTANTS + position) as i32).local_set(self.index_local);
-                self.convention.paths.vector_ref(code, self.program, self.index_local);
+                self.program_item(code, PROGRAM_CONSTANTS + position);
             }
             None => {
                 code.i64_const(Value::FALSE.to_bits() as i64);
@@ -1176,8 +1212,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             return Ok(());
         }
         let position = self.constants.borrow_mut().index(self.mc, value)?;
-        code.i32_const((PROGRAM_CONSTANTS + position) as i32).local_set(self.index_local);
-        self.convention.paths.vector_ref(code, self.program, self.index_local);
+        self.program_item(code, PROGRAM_CONSTANTS + position);
         code.local_set(into);
         Ok(())
     }
@@ -1286,8 +1321,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 for (dst, made) in dsts.iter().zip(codes.iter()) {
                     let into = self.local(*dst);
                     if let Some(clauses_const) = self.plan.clauses[made.function as usize] {
-                        code.i32_const((PROGRAM_CONSTANTS + clauses_const) as i32).local_set(self.index_local);
-                        self.convention.paths.vector_ref(code, self.program, self.index_local);
+                        self.program_item(code, PROGRAM_CONSTANTS + clauses_const);
                         code.local_set(self.wide);
                         self.convention.paths.keep(code, &kept);
                         code.global_get(self.convention.table_base)

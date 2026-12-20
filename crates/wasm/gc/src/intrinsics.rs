@@ -42,6 +42,14 @@ fn note_origin(op: u32, arguments: &[Cell<u64>]) {
     LAST_ORIGIN.with(|last| *last.borrow_mut() = origin);
 }
 
+/// Notes that `intrinsic`, which compiled code runs inline with a runtime call as its slow path, failed with `fault` on the
+/// argument bits `arguments`, as a failed call of [`intrinsic`] notes it. The error object that compiled code raises next then
+/// blames it, as the VM's does.
+pub(crate) fn note_inline_failure(intrinsic: Intrinsic, fault: Fault, arguments: &[u64]) {
+    LAST_ORIGIN.with(|last| *last.borrow_mut() = Some((intrinsic.to_u16(), arguments.to_vec())));
+    LAST_FAULT.set(Some(fault));
+}
+
 /// Returns the intrinsic and the argument bits of the last failed call, if it failed with `fault`, and forgets them.
 pub(crate) fn take_origin(fault: Fault) -> Option<(u16, Vec<u64>)> {
     if LAST_FAULT.get() != Some(fault) {

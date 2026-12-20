@@ -1495,14 +1495,14 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
                 let (ok, pair) = load_module_in(session, name, text, libraries)
                     .unwrap_or_else(|status| panic!("Wasm gc_load_module failed on {name} with status {status}"));
                 assert!(ok, "Wasm prelude {name} raised during init");
-                session.instance().call(Export::Car, &[pair], &mut result).expect("gc_car");
+                session.instance().call(Export::VectorRef, &[pair, 0], &mut result).expect("gc_vector_ref");
                 let module = result[0];
                 session.instance().call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
             }
 
             let (ok, pair) = load_module_in(session, "main", program_src, libraries).expect("Wasm compiles main");
             assert!(ok, "Wasm main raised");
-            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[pair, 1], &mut result).expect("gc_vector_ref");
             seen_bits(result[0])
         })
         .expect("a step");
@@ -1659,7 +1659,7 @@ fn load_module_in(
     let mut result = [0];
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
-    instance.call(Export::LoadModule, &[name_val, src_val, libraries], &mut result).expect("gc_load_module");
+    instance.call(Export::LoadModule, &[name_val, src_val, libraries, Value::FALSE.to_bits()], &mut result).expect("gc_load_module");
     if result[0] == ragwort_wasm_layout::ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("last_error");
@@ -1697,7 +1697,7 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
                 let (ok, pair) = load_module_in(session, name, source, libraries)
                     .unwrap_or_else(|status| panic!("gc_load_module failed on {name} with status {status}"));
                 assert!(ok, "prelude {name} raised during init");
-                session.instance().call(Export::Car, &[pair], &mut result).expect("gc_car");
+                session.instance().call(Export::VectorRef, &[pair, 0], &mut result).expect("gc_vector_ref");
                 let module = result[0];
                 session.instance().call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
             }
@@ -1728,7 +1728,7 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
 
             let (ok, pair) = load_module_in(session, "user", user_src, libraries).expect("user module compiles and runs");
             assert!(ok, "user module raised");
-            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[pair, 1], &mut result).expect("gc_vector_ref");
             // 6*7 + 10 + (4*2 + 5*2) = 42 + 10 + 18 = 70
             assert_eq!(seen_bits(result[0]), Seen::Fixnum(70));
 
@@ -1767,13 +1767,13 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             let (ok, pair) = load_module_in(session, "ok", "(rg/intr + 10 32)", libraries).expect("compiles with fuel");
             assert!(ok);
             assert!(session.instance().fuel().expect("fuel after") < before, "compilation consumed wasmtime fuel");
-            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[pair, 1], &mut result).expect("gc_vector_ref");
             assert_eq!(seen_bits(result[0]), Seen::Fixnum(42));
 
             let name = kept_string(session, "limited");
             let source = kept_string(session, "(+ 1 2)");
             session.instance().set_fuel(1_000).expect("set fuel");
-            let err = session.instance().call(Export::LoadModule, &[name, source, libraries], &mut result).unwrap_err();
+            let err = session.instance().call(Export::LoadModule, &[name, source, libraries, Value::FALSE.to_bits()], &mut result).unwrap_err();
             assert_eq!(err.kind, ragwort_wasm_host::TrapKind::OutOfFuel, "unexpected trap: {err}");
             assert_eq!(session.instance().fuel().expect("read fuel"), 0);
         })
@@ -1796,14 +1796,14 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             engine.increment_epoch();
             let (ok, pair) = load_module_in(session, "ok2", "(rg/intr * 6 7)", libraries).expect("compiles with cleared epoch");
             assert!(ok);
-            session.instance().call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[pair, 1], &mut result).expect("gc_vector_ref");
             assert_eq!(seen_bits(result[0]), Seen::Fixnum(42));
 
             let name = kept_string(session, "interrupted");
             let source = kept_string(session, "(+ 3 4)");
             session.instance().set_epoch_deadline(1);
             engine.increment_epoch();
-            let err = session.instance().call(Export::LoadModule, &[name, source, libraries], &mut result).unwrap_err();
+            let err = session.instance().call(Export::LoadModule, &[name, source, libraries, Value::FALSE.to_bits()], &mut result).unwrap_err();
             assert_eq!(err.kind, ragwort_wasm_host::TrapKind::Interrupted, "unexpected trap: {err}");
         })
         .expect("a step");

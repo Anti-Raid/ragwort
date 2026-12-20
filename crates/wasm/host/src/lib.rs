@@ -19,11 +19,13 @@ mod dispatch;
 mod engine;
 mod hosted;
 mod program;
+mod source;
 mod state;
 
 pub use backend::{Wasm, WasmRuntime, WasmSession};
 pub use calls::{call_procedure, host_code};
 pub use program::{Links, LoadError, SLICE, WasmModule, WasmProgram};
+pub use source::{Loaded, PRINT_LIMIT};
 pub use cx::{WasmCx, WasmShape, WasmStr, WasmSymbol, WasmTable, WasmValue, WasmVector};
 pub use dispatch::{HOST_CALL, HOST_FAULT, HOST_MODULE, HOST_RAISE, HOST_VALUE, HOST_YIELD, HostDispatch, HostEntry, MAX_FLAT_HOST, WasmHostLib};
 pub use hosted::{HostObjects, host_object};

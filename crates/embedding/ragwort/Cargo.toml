@@ -6,9 +6,15 @@ edition = "2024"
 [dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
+# The types that every back end shares: faults, the printer definition, the cancel token.
+ragwort-common-core = { path = "../../common/core" }
+# The wasm tables of host libraries, which `hosts!` fills next to the VM's.
+ragwort-wasm-host = { path = "../../wasm/host" }
+# The wasm back end's engine, which `wasm` runs the runtime on.
+ragwort-wasm-wasmtime = { path = "../../wasm/wasmtime" }
 ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-modules-core = { path = "../../modules-core", default-features = false, features = ["bytecode"] }
-ragwort-printer-scheme = { path = "../../scheme/printer", default-features = false }
+ragwort-printer-scheme = { path = "../../scheme/printer", default-features = false, features = ["vm"] }
 # The bytecode back end that compiles the runtime's modules.
 ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false }
 

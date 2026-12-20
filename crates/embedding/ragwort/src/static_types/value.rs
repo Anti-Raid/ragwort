@@ -5,7 +5,8 @@ use std::fmt;
 use ragwort_common_types::gc::{self, ForeignRoot, Mutation, OutOfMemory};
 use ragwort_common_types::num::{Ints, Nums};
 use ragwort_bytecode_vm::kind::{Kind, kind_of};
-use ragwort_bytecode_vm::{Equality, Fault};
+use ragwort_bytecode_vm::Equality;
+use ragwort_common_core::Fault;
 
 use super::handle::{
     BoxRef, Bytevector, Coroutine, EphemeronTable, ErrorObject, External, Keyword, Number, Other, Pair, Procedure, RagwortString, StringBuffer, StringBuilder, StringCursor,

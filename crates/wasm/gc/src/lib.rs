@@ -19,6 +19,7 @@ mod hosted;
 pub mod intrinsics;
 pub mod modules;
 pub mod nums;
+pub mod print;
 pub mod syntax;
 pub mod weak;
 
@@ -162,6 +163,17 @@ impl Runtime {
     /// ahead. The values that the host holds inside the step are below `sp` of the running segment or in root slots, so the
     /// collection keeps them with the stacks and the roots.
     pub(crate) fn collect_for_call(&mut self) -> Result<(), i32> {
+        self.collect_held(InStep::Full)
+    }
+
+    /// Does inside the held step the collector's work that the end of a step would do, moving nothing, for a pause of
+    /// compiled code that runs from inside an export. Keeps what [`Runtime::collect_for_call`] keeps.
+    pub(crate) fn pace_for_pause(&mut self) -> Result<(), i32> {
+        self.collect_held(InStep::Paced)
+    }
+
+    /// Collects inside the held step as `how` says, keeping the value arguments that the export recorded.
+    fn collect_held(&mut self, how: InStep) -> Result<(), i32> {
         let settled = self.settle_stacks();
         let count = HELD_COUNT.get();
         let collected: Result<(), i32> = self.arena.mutate(|mc| {
@@ -170,7 +182,10 @@ impl Runtime {
                 let bits = HELD.with(|held| held[index].get());
                 kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
             }
-            mc.collect_in_held_step();
+            match how {
+                InStep::Full => mc.collect_in_held_step(),
+                InStep::Paced => mc.pace_in_held_step(),
+            };
             Ok(())
         });
         if let Some(arena) = self.alone() {
@@ -183,6 +198,15 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+/// How [`Runtime`] collects inside a held step.
+#[derive(Clone, Copy)]
+enum InStep {
+    /// A full collection, for an operation that the reserve stopped.
+    Full,
+    /// The work that the end of a step would do, for a pause.
+    Paced,
 }
 
 thread_local! {
@@ -498,6 +522,8 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             let made = arena.mutate(|mc| {
                 mc.grow_host_roots(roots as usize)?;
                 mc.set_root(LOADS, Value::NULL);
+                // `to-string` and interpolated strings write values with the arena's printer.
+                ragwort_common_core::printer::Printers(mc).set_arena(&print::PRINTER)?;
                 coroutines::Stacks::new(mc)
             });
             let Ok(stacks) = made else {
@@ -742,12 +768,13 @@ pub fn collect_minor() -> i32 {
     })
 }
 
-/// Collects inside the held step without moving anything, keeping the stacks and the roots, and clears a pause that
-/// an allocation asked for. A host that runs compiled code from inside an export, through `ragwort.host_code`, cannot end the
+/// Does inside the held step the collector's work that the end of a step would do (a minor collection, a slice of a major
+/// cycle, or a full collection once the budget is due), without moving anything, keeping the stacks and the roots, and clears
+/// a pause that an allocation asked for. A host that runs compiled code from inside an export, through `ragwort.host_code`, cannot end the
 /// step at a pause, so it collects with this. Nothing collects in a nested mutation, or outside a held step.
 pub fn collect_in_step() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let collected = rt.collect_for_call();
+        let collected = rt.pace_for_pause();
         rt.stacks.forget_pause_now();
         report_i32(collected.map(|()| OK))
     })

@@ -21,7 +21,7 @@ fn load_in(session: &mut WasmSession<'_, '_, Wasmtime>, name: &str, source: &str
     let mut result = [0];
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
-    instance.call(Export::LoadModule, &[name_value, source_value, libraries], &mut result).expect("gc_load_module does not trap");
+    instance.call(Export::LoadModule, &[name_value, source_value, libraries, Value::FALSE.to_bits()], &mut result).expect("gc_load_module does not trap");
     if result[0] == ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("the last-error word");
@@ -50,13 +50,13 @@ fn register(session: &mut WasmSession<'_, '_, Wasmtime>, libraries: u64, key: u6
     // before the load, and the table write keeps its own arguments.
     let instance = session.instance();
     let mut result = [0];
-    instance.call(Export::Car, &[loaded], &mut result).expect("gc_car");
+    instance.call(Export::VectorRef, &[loaded, 0], &mut result).expect("gc_vector_ref");
     let module = result[0];
     instance.call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
 }
 
 /// Loads every library of Scheme and the `scheme` umbrella into a new table, and returns the table in a root slot.
-fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host::WasmHandle {
+pub(crate) fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host::WasmHandle {
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, 1 << 32);
@@ -91,7 +91,7 @@ fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host::WasmHandle
 }
 
 /// Returns the value in the root slot of `handle`, inside a step.
-fn libraries_of(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host::WasmHandle) -> u64 {
+pub(crate) fn libraries_of(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host::WasmHandle) -> u64 {
     session.with_cx(|cx| ragwort_common_core::host::HostCx::root_value(cx, handle).map(|value| value.bits())).expect("the table")
 }
 
@@ -129,7 +129,7 @@ fn a_failed_load_leaves_later_loads_working() {
             let (ran, user) = load_in(session, "user", USER, table).expect("a module that requires it loads");
             assert!(ran);
             let mut result = [0];
-            session.instance().call(Export::Cdr, &[user], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[user, 1], &mut result).expect("gc_vector_ref");
             assert_eq!(result[0], Value::fixnum(1).expect("a fixnum").to_bits());
         })
         .expect("a step");
@@ -248,14 +248,14 @@ fn a_load_collects_while_its_forms_run() {
             let (ran, loaded) = load_in(session, "churn", CHURN, table).expect("the load collects instead of running out");
             assert!(ran);
             let mut result = [0];
-            session.instance().call(Export::Cdr, &[loaded], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[loaded, 1], &mut result).expect("gc_vector_ref");
             assert_eq!(result[0], Value::fixnum(2002).expect("a fixnum").to_bits());
         })
         .expect("a step");
 }
 
 
-/// Loads `source` as the module `main` in a runtime with the prelude, and returns what it returned: `(#t . (module . value))`
+/// Loads `source` as the module `main` in a runtime with the prelude, and returns what it returned: `(#t . #(module value warnings))`
 /// with the value's bits, `(#f . raised)`, or `(#nil . error)`.
 fn load_main(source: &str) -> (u64, u64) {
     let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
@@ -268,7 +268,7 @@ fn load_main(source: &str) -> (u64, u64) {
             let text = kept_string(session, source);
             let instance = session.instance();
             let mut result = [0];
-            instance.call(Export::LoadModule, &[name, text, table], &mut result).expect("gc_load_module does not trap");
+            instance.call(Export::LoadModule, &[name, text, table, Value::FALSE.to_bits()], &mut result).expect("gc_load_module does not trap");
             assert_ne!(result[0], ERROR_SENTINEL, "the load fails with a status");
             let pair = result[0];
             instance.call(Export::Car, &[pair], &mut result).expect("gc_car");
@@ -276,7 +276,7 @@ fn load_main(source: &str) -> (u64, u64) {
             instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
             let tail = result[0];
             if head == Value::TRUE.to_bits() {
-                instance.call(Export::Cdr, &[tail], &mut result).expect("gc_cdr");
+                instance.call(Export::VectorRef, &[tail, 1], &mut result).expect("gc_vector_ref");
                 return (head, result[0]);
             }
             (head, tail)
@@ -393,13 +393,13 @@ fn the_forms_of_a_load_share_a_few_modules() {
             let (ran, loaded) = load_in(session, "many", &many_forms(200), table).expect("the load runs");
             assert!(ran);
             let mut result = [0];
-            session.instance().call(Export::Cdr, &[loaded], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[loaded, 1], &mut result).expect("gc_vector_ref");
             assert_eq!(result[0], fixnum(6));
         })
         .expect("a step");
-    // The 201 forms run no code while they compile, so they share modules, which the host links once each. Their code passes
-    // the open module's cap of 256 KiB once, so it fills two modules, not 201.
-    assert_eq!(runtime.live_modules() - before, 2);
+    // The 201 forms run no code while they compile, so they share modules, which the host links once each. Their code fits
+    // the open module's cap of 256 KiB, so it fills one module, not 201.
+    assert_eq!(runtime.live_modules() - before, 1);
 }
 
 /// A library with a counter that later loads can see.
@@ -428,7 +428,7 @@ fn a_raise_part_way_keeps_what_the_forms_before_it_did() {
             let mut result = [0];
             let (ran, loaded) = load_in(session, "after", "(require scheme counter) (seen)", table).expect("the load runs");
             assert!(ran);
-            session.instance().call(Export::Cdr, &[loaded], &mut result).expect("gc_cdr");
+            session.instance().call(Export::VectorRef, &[loaded, 1], &mut result).expect("gc_vector_ref");
             assert_eq!(result[0], fixnum(1));
         })
         .expect("a step");
@@ -445,4 +445,19 @@ fn a_macro_runs_in_the_load_that_defines_it() {
 (define-syntax twice (syntax-rules () ((_ e) (+ e e))))
 (+ a (twice 5))";
     assert_eq!(load_main(source), (Value::TRUE.to_bits(), fixnum(22)));
+}
+
+/// A second runtime of an engine that loads the same source as the first gets the modules that the first compiled: the
+/// engine's memo grows only once.
+#[test]
+fn a_second_runtime_reuses_the_modules_that_the_first_compiled() {
+    let engine = Wasmtime::new().expect("an engine");
+    let module = engine.load(&super::runtime_asset()).expect("the runtime compiles");
+    let mut first = ragwort_wasm_host::WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).expect("a runtime");
+    prelude(&mut first);
+    let compiled = engine.compiled_modules();
+    assert!(compiled > 0, "the prelude's modules are kept");
+    let mut second = ragwort_wasm_host::WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).expect("a runtime");
+    prelude(&mut second);
+    assert_eq!(engine.compiled_modules(), compiled, "the second runtime compiled nothing new");
 }

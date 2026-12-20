@@ -381,6 +381,23 @@ pub const PROGRAM_CODE_INIT: u32 = 8;
 pub const PROGRAM_CODE_LINK: u32 = 12;
 /// A header word that says "none": the `init` export of a module of one form, or a module that is not linked yet.
 pub const PROGRAM_CODE_NONE: u32 = u32::MAX;
+/// The mode of `gc_print` that writes a value as `write` does. See `docs/wasm-abi/values-and-errors.md`, section 2.
+pub const PRINT_WRITE: u32 = 0;
+/// The mode of `gc_print` that writes a value as `display` does.
+pub const PRINT_DISPLAY: u32 = 1;
+/// The items of one host call's entry in the declarations that `gc_set_hosts` takes: its name, how its arity is given, the two
+/// numbers of that arity, and its flags. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
+pub const HOST_DECL_ITEMS: u32 = 5;
+/// The arity kind of a host call that takes exactly `a` arguments.
+pub const HOST_ARITY_EXACTLY: u32 = 0;
+/// The arity kind of a host call that takes `a` to `b` arguments.
+pub const HOST_ARITY_RANGE: u32 = 1;
+/// The arity kind of a host call that takes `a` arguments or more.
+pub const HOST_ARITY_AT_LEAST: u32 = 2;
+/// The arity kind of a host call that takes an even number of arguments.
+pub const HOST_ARITY_EVEN: u32 = 3;
+/// The arity kind of a host call that takes the counts in the bit set `a`, and also `b` or more arguments when `b` is not `-1`.
+pub const HOST_ARITY_ONE_OF: u32 = 4;
 
 /// The functions of the support module, which `ragwort-wasm-compiler` emits once for a runtime, in the order they sit in
 /// the funcref table from the base that `gc_set_support` records. Each is a resume function: `(record: i32, value: i64)
@@ -770,6 +787,14 @@ pub fn facts() -> Vec<Fact> {
     facts.add("program_code.init", PROGRAM_CODE_INIT);
     facts.add("program_code.link", PROGRAM_CODE_LINK);
     facts.add("program_code.none", PROGRAM_CODE_NONE);
+    facts.add("print_mode.write", PRINT_WRITE);
+    facts.add("print_mode.display", PRINT_DISPLAY);
+    facts.add("host_decl.items", HOST_DECL_ITEMS);
+    facts.add("host_arity.exactly", HOST_ARITY_EXACTLY);
+    facts.add("host_arity.range", HOST_ARITY_RANGE);
+    facts.add("host_arity.at_least", HOST_ARITY_AT_LEAST);
+    facts.add("host_arity.even", HOST_ARITY_EVEN);
+    facts.add("host_arity.one_of", HOST_ARITY_ONE_OF);
     for support in Support::ALL {
         facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
     }

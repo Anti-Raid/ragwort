@@ -10,7 +10,7 @@ use crate::static_types::Value;
 use ragwort_common_types::gc::{self, Gc, Handle, Mutation};
 use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_bytecode_vm::objects::Module as ModuleObject;
-use ragwort_bytecode_vm::{Fault, PrinterDef};
+use ragwort_common_core::{Fault, PrinterDef};
 
 use crate::ragwort::{Hosts, RawRagwort, SHELF};
 use crate::{ConversionContext, Error, FromValue, Ragwort};

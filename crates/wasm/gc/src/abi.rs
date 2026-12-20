@@ -350,5 +350,9 @@ exports! {
     fn gc_make_string_buffer(bytes: u32) -> value = crate::builders::make_string_buffer;
     fn gc_string_buffer_add(buffer: value, added: value) -> i32 = crate::builders::string_buffer_add;
     fn gc_call(procedure: value, args: value) -> value = crate::calls::call_procedure;
-    fn gc_load_module(name: value, source: value, libraries: value) -> value = crate::compile::load_module;
+    fn gc_load_module(name: value, sources: value, libraries: value, implicit: value) -> value = crate::compile::load_module;
+    fn gc_set_hosts(decls: value) -> i32 = crate::compile::set_hosts;
+    fn gc_module_get(module: value, name: value) -> value = crate::compile::module_get;
+    fn gc_print(value: value, mode: u32, limit: u32) -> value = crate::print::print_value;
+    fn gc_render_error(raised: value, limit: u32) -> value = crate::print::render_error;
 }

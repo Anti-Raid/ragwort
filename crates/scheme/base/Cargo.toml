@@ -17,7 +17,7 @@ ragwort-common-expander = { path = "../../common/expander", default-features = f
 # The tests check the bytecode of every compile, and run it.
 ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false, features = ["verify"] }
 ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
-ragwort-printer-scheme = { path = "../printer", default-features = false }
+ragwort-printer-scheme = { path = "../printer", default-features = false, features = ["vm"] }
 
 [features]
 default = ["mmap", "arena", "bytecode"]

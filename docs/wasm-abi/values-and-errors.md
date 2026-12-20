@@ -45,6 +45,25 @@ In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `l
 | `STATUS_RAISED` | `11` | A raise in a run found no guard (4.15). Only in the last-error word, with `ERROR_SENTINEL` from `enter_n` or `continue_run`. |
 | `ERR_BUSY` | `14` | An export that runs compiled code shares the arena (4.19), so a step, a collection, `gc_init` or `gc_reset` waits for it to return. |
 
+### Printing
+
+The runtime prints values with the Scheme printer, written for compiled code, which is also the arena's printer: `to-string` and
+interpolated strings (`#~"..."`) write their values with it, as `display` does.
+
+- `gc_print(value, mode, limit)` returns `value` written as text in a new string: as `write` writes it for `mode`
+  `print_mode.write` (`0`), and as `display` does for `print_mode.display` (`1`). The text reads back as the value, except for
+  values with no read syntax: tables (`#table((key . value) ...)`), structs, and the runtime's own objects, written as
+  `#<procedure name>`, `#<procedure>`, `#<continuation>` or `#<coroutine>`. A cycle is labelled `#n=` and `#n#`. Text longer than
+  `limit` bytes fails with `ERR_INVALID_ARG`.
+- `gc_render_error(raised, limit)` returns the text that a host shows for a value that a program raised and nothing caught, as
+  the VM renders it: `error:` and the error object displayed, or `uncaught:` and any other value written, in at most `limit`
+  bytes, then one line for each call of its traceback (4.21), innermost first: `  in name (file:line)`, `[inlined]` after a
+  procedure the compiler inlined, `  at file:line` for top-level code, and `  (...tail calls...)` where tail calls replaced
+  frames. The frames are the ones the runtime recorded, so a call that the VM's compiler inlines and the runtime's does not shows
+  as a frame of its own, and a native call shows no frame.
+
+Both charge a unit of work for each byte of their text.
+
 ## 3. Object Identity & VM Compatibility
 
 Boxes (`gc_make_box`), structs (`gc_make_struct_type`, `gc_make_struct`), and error conditions (the `make-error` intrinsic) are the same `ragwort-common-core` object types used by the bytecode VM (`objects::Box`, `objects::Struct`, `objects::StructType`, `objects::Condition`). `equal?` uses `VmContent`, so structural equality matches the bytecode VM.

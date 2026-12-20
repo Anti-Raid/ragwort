@@ -13,7 +13,7 @@ use crate::objects::{Task, TaskFields};
 use crate::run::{self, Regs};
 use crate::outer::{Blame, Calls, Outer, Setup};
 use ragwort_common_core::runner::{MIN_SEGMENT, Outcome, Runner};
-use crate::cancel::CancelToken;
+use ragwort_common_core::CancelToken;
 use crate::host::{HostLib, Hosting};
 use crate::{Fault, Fuel, coroutine};
 use crate::coroutine::{Coroutine, Idle};

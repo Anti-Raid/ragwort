@@ -276,7 +276,11 @@ exports! {
     ErrorWho = "gc_error_who" (I64) -> I64;
     ErrorTraceback = "gc_error_traceback" (I64) -> I64;
     Call = "gc_call" (I64, I64) -> I64;
-    LoadModule = "gc_load_module" (I64, I64, I64) -> I64;
+    LoadModule = "gc_load_module" (I64, I64, I64, I64) -> I64;
+    SetHosts = "gc_set_hosts" (I64) -> I32;
+    ModuleGet = "gc_module_get" (I64, I64) -> I64;
+    Print = "gc_print" (I64, I32, I32) -> I64;
+    RenderError = "gc_render_error" (I64, I32) -> I64;
     Program = "gc_program" (I64, I64) -> I64;
     ProgramCode = "gc_program_code" (I64) -> I32;
     ProgramLinked = "gc_program_linked" (I64, I32) -> I32;

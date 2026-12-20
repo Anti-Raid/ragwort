@@ -7,7 +7,7 @@
 use ragwort_common_front::module::{Import, Interface, Unit, interface};
 use ragwort_common_front::template::{Constant, Inline, Line, MAX_STORED, NO_BODY, Placer, Range, Recorder, Stored, StoredBind, StoredClause, StoredFunction, origin_of};
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_common_types::vector::ImmutableVector;
+use ragwort_common_types::vector::AnyVector;
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::hash::{HashMap, HashSet};
@@ -406,7 +406,7 @@ impl<'s, 'gc> Copy<'_, 's, 'gc> {
         let Some(&clause) = inline.clause(count) else { return Ok(None) };
         let mut constants = Vec::with_capacity(inline.pool.len());
         if !inline.pool.is_empty() {
-            let pool = procedure.and_then(|procedure| self.backend.template_pool(mc, procedure)).and_then(ImmutableVector::of);
+            let pool = procedure.and_then(|procedure| self.backend.template_pool(mc, procedure)).and_then(AnyVector::of);
             let Some(pool) = pool else { return Ok(None) };
             for &index in &inline.pool {
                 let Some(value) = pool.get(mc, index as usize) else { return Ok(None) };

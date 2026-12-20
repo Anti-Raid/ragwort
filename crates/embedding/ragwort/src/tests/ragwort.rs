@@ -250,6 +250,20 @@ fn a_bundle_calls_the_host_calls_it_was_built_with() {
     assert!(Ragwort::build_bundle(&[&SCHEME, &TRIPLED], 64 << 20).is_err());
 }
 
+/// `hosts!` fills the tables of both back ends from the same library types, in the same order, and a runtime refuses hosts
+/// whose wasm tables are not those of its declarations.
+#[test]
+fn hosts_hold_the_tables_of_both_back_ends() {
+    let hosts = crate::hosts!(Tripling, Reenter);
+    assert_eq!(hosts.wasm.len(), hosts.libs.len());
+    for ((vm, wasm), defs) in hosts.libs.iter().zip(hosts.wasm).zip(hosts.defs) {
+        assert_eq!(vm.defs, *defs);
+        assert_eq!(wasm.defs, *defs);
+    }
+    let missing = crate::Hosts { wasm: &[], ..hosts };
+    assert!(matches!(Ragwort::with_hosts(BUNDLE.with(Rc::clone), missing, LIMITS), Err(Error::Hosts(_))));
+}
+
 /// A host library whose one operation reaches the runtime in [`RUNTIME`] from inside a run. See [`reenter`].
 #[derive(crate::host::HostLibrary)]
 #[host_library(crate = crate::host)]

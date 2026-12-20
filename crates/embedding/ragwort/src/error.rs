@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::static_types::Value;
-use ragwort_bytecode_vm::Fault;
+use ragwort_common_core::Fault;
 
 use crate::ConversionError;
 

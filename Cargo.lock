@@ -608,11 +608,14 @@ version = "0.1.0"
 dependencies = [
  "ragwort-bytecode-compiler",
  "ragwort-bytecode-vm",
+ "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-types",
  "ragwort-modules-core",
  "ragwort-printer-scheme",
  "ragwort-scheme",
+ "ragwort-wasm-host",
+ "ragwort-wasm-wasmtime",
 ]
 
 [[package]]
@@ -820,6 +823,7 @@ name = "ragwort-printer-scheme"
 version = "0.1.0"
 dependencies = [
  "ragwort-bytecode-vm",
+ "ragwort-common-core",
  "ragwort-common-types",
  "ragwort-parser-scheme",
 ]
@@ -879,6 +883,7 @@ dependencies = [
  "ragwort-common-intrinsics",
  "ragwort-common-types",
  "ragwort-modules-core",
+ "ragwort-printer-scheme",
  "ragwort-scheme",
  "ragwort-wasm-compiler",
  "ragwort-wasm-layout",
@@ -928,6 +933,7 @@ dependencies = [
  "ragwort-common-front",
  "ragwort-common-types",
  "ragwort-modules-core",
+ "ragwort-printer-scheme",
  "ragwort-scheme",
  "ragwort-wasm-compiler",
  "ragwort-wasm-host",

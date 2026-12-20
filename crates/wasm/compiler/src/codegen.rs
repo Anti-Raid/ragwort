@@ -1089,6 +1089,9 @@ struct Plan {
     known: known::Known,
     /// For each L5 function that is native, the Wasm function index of its native variant.
     natives: Vec<Option<u32>>,
+    /// The Wasm function index of the module's raise helper ([`raise_function`]), which raise sites outside a guard
+    /// tail-call.
+    raise: u32,
 }
 
 /// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.
@@ -1206,7 +1209,7 @@ pub fn compile_form<'id, 'gc>(
     pipeline.optimize_l5(mc, &mut program);
     let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
     let mut cell = None;
-    let (compiled, values) = if let Some(Joining { builder, cell: joined }) = into {
+    let (compiled, mut values) = if let Some(Joining { builder, cell: joined }) = into {
         let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
         let init = format!("init{number}");
         let (form, values) = builder.add_with_hosts(mc, &program, names, &init, hosts, false)?;
@@ -1224,14 +1227,28 @@ pub fn compile_form<'id, 'gc>(
     } else {
         compile_with_values(mc, &program, names, hosts, live)?
     };
+    // In the runtime's own arena, a template's constants go after the form's, so the template finds them in its procedure's
+    // program vector (`BackendCompile::template_pool`). A host-side compile reads imports by slot and keeps only templates
+    // without constants.
+    let mut templates = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let mut inline = snapshot.inline;
+        if live && !snapshot.constants.is_empty() {
+            let mut pool = Vec::with_capacity(snapshot.constants.len());
+            for constant in snapshot.constants {
+                // Constant `i` of the form is item `PROGRAM_CONSTANTS + i` of its program vector.
+                let item = values.len().checked_add(ragwort_wasm_layout::PROGRAM_CONSTANTS as usize).ok_or(CompileError::TooLarge)?;
+                pool.push(u32::try_from(item).map_err(|_| CompileError::TooLarge)?);
+                values.push(constant);
+            }
+            inline.pool = pool.into();
+        }
+        templates.push(Made { slot: snapshot.slot, inline, whole: snapshot.whole });
+    }
     let thunk = match cell {
         Some(cell) => compiled.to_shared_value(mc, &values, cell)?,
         None => compiled.to_value(mc, &values)?,
     };
-    let mut templates = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
-        templates.push(Made { slot: snapshot.slot, inline: snapshot.inline, whole: snapshot.whole });
-    }
     Ok(ragwort_common_front::Compiled { thunk, stored: Vec::new(), templates })
 }
 
@@ -1523,15 +1540,24 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
 /// runtime's addresses and the byte offset of root slot `root`, which holds the program vector, asks for the module's
 /// `cells` inline table-read cells, registers the form's guards and its sites vector, and returns 1. Returns 2 if the runtime
 /// refused the cells.
-fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32, u32, u32)], sites: (u32, u32)) -> Function {
+fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32, u32, u32)], sites: (u32, u32), setup: u32) -> Function {
     let convention = convention.with_scratch(1);
-    let mut function = Function::new(Scratch::LOCALS);
+    // After the scratch locals, one `i64` for the program vector.
+    let program = 1 + Scratch::LOCALS[0].0 + Scratch::LOCALS[1].0;
+    let mut function = Function::new([Scratch::LOCALS[0], Scratch::LOCALS[1], (1, ValType::I64)]);
     let mut code = function.instructions();
-    convention.paths.stamp_matches(&mut code);
-    code.i32_eqz().if_(wasm_encoder::BlockType::Empty).i32_const(0).return_().end();
-    convention.load(&mut code);
+    code.local_get(0).call(setup).i32_eqz().if_(wasm_encoder::BlockType::Empty).i32_const(0).return_().end();
     code.call(Extra::RootWindow.index()).global_set(plan.roots);
     code.local_get(0).i32_const(8).i32_mul().global_set(plan.program);
+    // The regions read the program vector's items with plain loads, so its type and length are checked once, here: it must
+    // be a vector with the sites vector, the last item that the code reads.
+    let roots = MemArg { offset: 0, align: 2, target: MemArgTarget::Memory(convention.paths.memory), ordering: None };
+    let value = MemArg { offset: 0, align: 3, target: MemArgTarget::Memory(convention.paths.memory), ordering: None };
+    code.global_get(plan.roots).i32_load(roots).global_get(plan.program).i32_add().i64_load(value).local_set(program);
+    convention.paths.is_vector_object(&mut code, program);
+    code.i32_eqz().if_(wasm_encoder::BlockType::Empty).i32_const(3).return_().end();
+    convention.paths.vector_count(&mut code, program);
+    code.i32_const(sites.1 as i32).i32_le_u().if_(wasm_encoder::BlockType::Empty).i32_const(3).return_().end();
     if cells > 0 {
         convention.paths.hint_cells(&mut code, cells, plan.cells);
         code.global_get(plan.cells).i32_eqz().if_(wasm_encoder::BlockType::Empty).i32_const(2).return_().end();
@@ -1547,6 +1573,46 @@ fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32
     convention.table_index(&mut code, plan.table);
     code.i32_const(len as i32).local_get(0).i32_const(item as i32).call(Extra::AddSites.index()).drop();
     code.i32_const(1).end();
+    function
+}
+
+/// The setup that every form of a module shares, which each form's `init` calls first: it checks the layout stamp, returning
+/// `0` if it differs, and reads the runtime's addresses into the module's globals, returning `1`. It takes `init`'s argument,
+/// unused, so it has `init`'s type.
+pub(super) fn setup_function(convention: Convention) -> Function {
+    let mut function = Function::new([]);
+    let mut code = function.instructions();
+    convention.paths.stamp_matches(&mut code);
+    code.i32_eqz().if_(wasm_encoder::BlockType::Empty).i32_const(0).return_().end();
+    convention.load(&mut code);
+    code.i32_const(1).end();
+    function
+}
+
+/// The status argument of the raise helper that says to raise the status in the last-error word. A status that a site
+/// raises itself is a fault's (`-(kind + 2)`) or a runtime status, so it is never this.
+pub(super) const READ_LAST_ERROR: i64 = i64::MIN;
+
+/// The raise helper that every form of a module shares: raise sites outside a guard tail-call it with the program vector,
+/// the item of their site entry (`-1` for none) and the status to raise ([`READ_LAST_ERROR`] to read the last-error word). It gives the
+/// runtime the site, raises the status and returns into the record that the raise lands in, as the code at each site did.
+/// Its parameters are three `i64`s and its result an `i64`, the type of a region function of three parameters.
+pub(super) fn raise_function(convention: Convention) -> Function {
+    // The parameters, then an `i32` for the status, then the scratch locals.
+    let status = 3;
+    let convention = convention.with_scratch(4);
+    let mut function = Function::new([(1, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]]);
+    let mut code = function.instructions();
+    // The status is read first: every export call, `gc_raise_site` too, clears the last-error word.
+    code.local_get(2).i64_const(READ_LAST_ERROR).i64_eq().if_(BlockType::Result(ValType::I32));
+    convention.paths.last_error(&mut code);
+    code.else_().local_get(2).i32_wrap_i64().end().local_set(status);
+    code.local_get(1).i64_const(0).i64_ge_s().if_(BlockType::Empty);
+    code.local_get(0).local_get(1).i32_wrap_i64().call(Extra::RaiseSite.index()).drop();
+    code.end();
+    code.local_get(status);
+    convention.control_call(&mut code, crate::Control::RaiseFault);
+    code.unreachable().end();
     function
 }
 

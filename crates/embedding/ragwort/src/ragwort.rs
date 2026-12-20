@@ -11,7 +11,9 @@ use ragwort_common_types::gc::{Arena, Handle, Mutation};
 use ragwort_bytecode_vm::report::{Report, VmCode};
 use ragwort_common_front::Callable;
 use ragwort_bytecode_vm::host::{HostDef, HostLib};
-use ragwort_bytecode_vm::{CancelToken, Fault, MIN_SEGMENT, Machine, Outcome, PER_FUEL, SLICE};
+use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome, PER_FUEL, SLICE};
+use ragwort_common_core::{CancelToken, Fault};
+use ragwort_wasm_host::WasmHostLib;
 
 use crate::Error;
 use crate::conversion::{ChargedComparison, Compared};
@@ -57,15 +59,19 @@ impl Limits {
 
 /// The host libraries of a runtime: what its machines run host calls from, and the declarations that its modules compile
 /// against, in the same order. [`hosts!`](crate::hosts) makes one from the library types.
+///
+/// It holds the tables of both back ends: `libs` for the bytecode VM and `wasm` for the wasm runtime, made from the same library
+/// types in the same order.
 #[derive(Clone, Copy, Debug)]
 pub struct Hosts {
     pub libs: &'static [HostLib],
+    pub wasm: &'static [WasmHostLib],
     pub defs: &'static [&'static [HostDef]],
 }
 
 impl Hosts {
     /// No host calls.
-    pub const NONE: Hosts = Hosts { libs: &[], defs: &[] };
+    pub const NONE: Hosts = Hosts { libs: &[], wasm: &[], defs: &[] };
 
     /// Returns what the compiler resolves host call names with.
     pub(crate) fn callable(self) -> Callable {
@@ -73,9 +79,14 @@ impl Hosts {
     }
 
     /// Checks that the declarations are those of the libraries, and that no host call hides a standard primitive or another call.
-    fn check(self) -> Result<(), Error> {
-        let mut same = self.libs.len() == self.defs.len();
+    pub(crate) fn check(self) -> Result<(), Error> {
+        let mut same = self.libs.len() == self.defs.len() && self.wasm.len() == self.defs.len();
         for (library, defs) in self.libs.iter().zip(self.defs) {
+            if library.defs != *defs {
+                same = false;
+            }
+        }
+        for (library, defs) in self.wasm.iter().zip(self.defs) {
             if library.defs != *defs {
                 same = false;
             }

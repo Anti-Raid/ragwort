@@ -8,7 +8,7 @@ ragwort-parser-scheme = { path = "../parser" }
 ragwort-common-types = { path = "../../common/types", default-features = false }
 
 [dev-dependencies]
-ragwort-printer-scheme = { path = "../printer", default-features = false }
+ragwort-printer-scheme = { path = "../printer", default-features = false, features = ["vm"] }
 
 [features]
 default = ["mmap"]

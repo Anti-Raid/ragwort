@@ -5,6 +5,7 @@
 
 pub mod arity;
 pub mod builder;
+pub mod cancel;
 pub mod intrinsics;
 pub mod equal;
 pub mod failure;
@@ -36,6 +37,7 @@ pub use ragwort_common_types::gc;
 pub use ragwort_common_derive::BuiltinStruct;
 pub use intrinsics::{Operands, Traits};
 pub use arity::ExpectedArity;
+pub use cancel::CancelToken;
 pub use fault::{Argument, Described, Expected, Fault};
 pub use fuel::Fuel;
 pub use machine_op::MachineOp;

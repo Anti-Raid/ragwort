@@ -11,6 +11,8 @@
 //!   available prebuilt modules.
 //! - [`Module`]: A compiled, evaluated module produced by [`ModuleBuilder::run`]. A `Module` only
 //!   exists after its top-level code has finished running.
+//! - [`wasm`]: the wasm back end, as a preview: a [`wasm::WasmBundle`] shares the engine and the compiled runtime within a
+//!   process, and a [`wasm::WasmRagwort`] runs modules on it. The bytecode VM stays the back end of [`Ragwort`] for now.
 //!
 //! # Example
 //!
@@ -61,10 +63,15 @@ mod error;
 mod module;
 mod ragwort;
 pub mod static_types;
+pub mod wasm;
 
 #[cfg(test)]
 #[path = "tests/ragwort.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/wasm.rs"]
+mod wasm_tests;
 
 pub use conversion::{Chargeable, Charged, Compared, ConversionContext, ConversionError, FromValue, IntoValue};
 pub use error::Error;
@@ -73,7 +80,7 @@ pub use ragwort::{Hosts, Limits, Ragwort};
 pub use ragwort_common_front::bundle::Bundle;
 pub use ragwort_modules_core::bundle::{BundleError, ModuleFile, PrebuiltModule, SCHEME};
 pub use ragwort_modules_core::image::ImageError;
-pub use ragwort_bytecode_vm::{CancelToken, Expected, Fault, PrinterDef};
+pub use ragwort_common_core::{CancelToken, Expected, Fault, PrinterDef};
 /// The values and handles of [`static_types`]. Its `Error` is [`HandleError`] here.
 pub use static_types::*;
 /// The error of a handle: no room in the arena, or an object of another arena.
@@ -117,6 +124,7 @@ pub mod vm {
 /// ```
 pub mod host {
     pub use ragwort_bytecode_vm::host::*;
+    pub use ragwort_wasm_host::WasmHostLib;
 }
 
 /// Makes the [`Hosts`] of the host library types given, in order.
@@ -127,6 +135,7 @@ macro_rules! hosts {
         const {
             $crate::Hosts {
                 libs: &[$($crate::host::HostLib::of::<$library>()),*],
+                wasm: &[$($crate::host::WasmHostLib::of::<$library>()),*],
                 defs: &[$(<$library as $crate::host::HostLibrary>::DEFS),*],
             }
         }

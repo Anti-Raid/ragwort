@@ -42,6 +42,18 @@ impl<'gc> CodeInfo<'gc> for VmCode {
         Procedures(mc).is_procedure(value)
     }
 
+    fn object_name(self, mc: &Mutation<'gc>, value: Value<'gc>) -> Option<&'static str> {
+        if value.downcast::<Closure>(mc).is_some() {
+            Some("procedure")
+        } else if value.downcast::<crate::objects::Continuation>(mc).is_some() {
+            Some("continuation")
+        } else if value.downcast::<Task>(mc).is_some() {
+            Some("coroutine")
+        } else {
+            None
+        }
+    }
+
     fn locate(self, mc: &Mutation<'gc>, code: Value<'gc>, at: usize, entries: &mut Vec<Entry<'gc>>) {
         if let Some(code) = code.downcast::<Bytecode>(mc) {
             VmReports(mc).located(code, at, entries);

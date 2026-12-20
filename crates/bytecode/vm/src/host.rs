@@ -18,7 +18,7 @@ use ragwort_common_types::vector::{EveryVector, ExternalVector, Vectors};
 pub use ragwort_common_core::host::*;
 use ragwort_common_core::runner::Outcome;
 
-use crate::cancel::CancelToken;
+use ragwort_common_core::CancelToken;
 use crate::machine::Machine;
 use crate::{Fuel, HostArgs};
 

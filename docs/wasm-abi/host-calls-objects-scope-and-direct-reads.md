@@ -35,6 +35,17 @@ stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host 
 
 A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves inside a step, and the host keeps the arguments of a typed import and every value that it makes or reads on the current stack (4.4), so they stay valid until it returns. A host yield outside a host-resumed coroutine raises `no-coroutine`; inside one, compiled code calls `gc_coroutine_host_yield`, parking the coroutine chain in `CORO_WAITING` and returning `Ran::Yielded { values, host: true }` to the host (4.17).
 
+**Host calls in source the runtime loads.** Source that the runtime compiles itself (`gc_load_module`, 4.20) names host calls like any other code, so the runtime must know them. The host gives their declarations once, with `gc_set_hosts(decls)`, after `gc_init` and before the first load: `decls` is a vector with one vector per library, in the order the host numbers them, and each library holds one vector of `host_decl.items` (5) items per host call:
+
+| Item | Holds |
+| --- | --- |
+| 0 | the name, a string |
+| 1 | how the arity is given: `host_arity.exactly`, `range`, `at_least`, `even` or `one_of` |
+| 2, 3 | the two numbers of that arity: the count; the least and the most; the least; nothing; or the bit set of counts and the least of the open end, `-1` for none |
+| 4 | the flags (`HostFlags`: `DISCARD`, `REORDER`, `FOR_FIRST`) |
+
+The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. `ragwort-wasm-host` gives the declarations of its `HostDispatch` when a runtime starts.
+
 **Calling back into ragwort.** A host call may call a procedure and use what it returns (`HostCx::call`, as on the VM). The host runs it as `ragwort.host_code` runs a call (4.19), from inside the host call:
 
 1. It writes the values that it holds, the procedure and the list of the arguments among them, to the current stack (4.4), and makes a coroutine of the procedure with `gc_make_coroutine(procedure, 0)`.

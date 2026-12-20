@@ -2865,6 +2865,20 @@ impl<'gc> Mutation<'gc> {
         true
     }
 
+    /// Does inside a step that [`Arena::open_step`] holds the collector's work that the end of a step would do, moving nothing:
+    /// a minor collection once the nursery is full, the start and slices of a major cycle as the pacing asks, and a full
+    /// collection only once the budget is due. Returns whether it ran. The same promise as [`Mutation::collect_in_held_step`].
+    ///
+    /// A host that cannot end the step at a pause of compiled code calls this there. A full collection at every pause would
+    /// trace the whole heap each time.
+    pub fn pace_in_held_step(&self) -> bool {
+        if !self.may_collect_in_held_step() {
+            return false;
+        }
+        self.heap.pace_in_step();
+        true
+    }
+
     /// Returns whether [`Mutation::collect_in_held_step`] would run a collection now. A test mode that collects as often
     /// as it can asks first, so it never stops an operation that has no way to collect.
     pub fn may_collect_in_held_step(&self) -> bool {
@@ -3591,6 +3605,52 @@ impl<'a> Heap<'a> {
     fn may_collect(self) -> bool {
         let meta = self.m;
         meta.depth.get() == 1 && !meta.budget.injecting() && meta.tables_free()
+    }
+
+    /// Paces the collector inside the step by what was made since the step began or was last paced, as `Arena::after_step`
+    /// does at the end of a step, and moves nothing. A due budget gets a full collection ([`Heap::collect_in_step`]).
+    fn pace_in_step(self) {
+        let meta = self.m;
+        if meta.budget.due() {
+            self.collect_in_step();
+            return;
+        }
+        let allocated = meta.made().saturating_sub(meta.step_start.get());
+        meta.in_step.set(true);
+        // A cycle that started outside the step with candidates finishes without evacuating them.
+        meta.evacuating.set(false);
+        let mut ran = false;
+        if meta.phase.get() == Phase::Idle && meta.young_bytes() >= meta.nursery.get() {
+            self.minor();
+            ran = true;
+        }
+        if meta.phase.get() == Phase::Idle && (meta.paced_bytes() >= meta.threshold.get() || meta.short_of_room()) {
+            if meta.young_bytes() > 0 {
+                self.minor();
+            }
+            // `in_step` is set, so the cycle takes no candidates.
+            self.start();
+            meta.pace.set(meta.cycle_work().div_ceil(meta.room().max(1)).max(STEP_MUL));
+            meta.debt.set(0);
+            ran = true;
+        }
+        if meta.phase.get() != Phase::Idle {
+            let debt = meta.debt.get().saturating_add(allocated.saturating_mul(meta.pace.get()));
+            meta.debt.set(debt);
+            if debt >= MIN_SLICE {
+                meta.debt.set(0);
+                self.work(debt);
+                ran = true;
+            }
+        }
+        meta.in_step.set(false);
+        // A minor collection lowers `made`, so the next count starts after the work.
+        meta.step_start.set(meta.made());
+        if ran {
+            meta.step_collected.set(meta.budget.used().max(1));
+            meta.step_collections.set(meta.step_collections.get() + 1);
+            meta.refunded_dead.set(true);
+        }
     }
 
     /// Runs a full collection that moves nothing: a cycle in progress finishes without evacuating, and the new cycle takes no

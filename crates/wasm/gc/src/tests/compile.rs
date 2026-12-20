@@ -36,7 +36,7 @@ fn start(outside: usize) {
 fn load(source: &str) -> u32 {
     let name = string_value("main");
     let text = string_value(source);
-    let result = load_module(name, text, Value::FALSE.to_bits());
+    let result = load_module(name, text, Value::FALSE.to_bits(), Value::FALSE.to_bits());
     if result != ERROR_SENTINEL {
         return u32::MAX;
     }

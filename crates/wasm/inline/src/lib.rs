@@ -948,6 +948,12 @@ impl FastPaths {
         self.is_owner(code, value, Self::vectors());
     }
 
+    /// Pushes the address of the header of the object `value`, as an `i32`. The caller has checked that `value` is an object,
+    /// or knows it, as compiled code knows its program vector. Item `i` of a vector is at `items_offset() + 8 * i` from it.
+    pub fn object_address(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.header(code, value);
+    }
+
     /// Pushes the length of the vector `value` as an `i32`, for a `value` that [`FastPaths::is_vector_object`] accepted.
     pub fn vector_count(&self, code: &mut InstructionSink<'_>, value: u32) {
         self.header(code, value);

@@ -5,7 +5,6 @@
 #![cfg_attr(feature = "become", feature(explicit_tail_calls))]
 #![cfg_attr(feature = "become", allow(incomplete_features))]
 
-mod cancel;
 mod debug;
 mod machine;
 mod outer;
@@ -60,7 +59,7 @@ use ragwort_bytecode_state::{coroutine, prompts, segments};
 pub use segments::CHUNK;
 pub use ragwort_bytecode_intrinsics::Run;
 pub use ragwort_bytecode_core::Procedures;
-pub use cancel::CancelToken;
+pub use ragwort_common_core::CancelToken;
 pub use machine::{Machine, MachineRunner, SLICE, Session};
 pub use host::{HostLib, VmCx};
 pub use ragwort_common_core::{MIN_SEGMENT, Outcome, Runner, SEGMENT};

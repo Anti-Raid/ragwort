@@ -21,7 +21,7 @@ use ragwort_common_types::gc::Handle;
 use ragwort_common_types::num::bigint::{DIGIT_BITS, Digit, Digits};
 use ragwort_common_types::num::{Host, IntView, Ints, Nums, Reals};
 use ragwort_common_types::string::{self as text, Strings};
-use ragwort_bytecode_vm::{Expected, Fault};
+use ragwort_common_core::{Expected, Fault};
 
 use crate::gc::{self, Mutation};
 use crate::{Chargeable, ConversionContext, ConversionError, Error, FromValue, IntoValue, Ragwort};

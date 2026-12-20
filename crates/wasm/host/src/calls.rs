@@ -170,7 +170,8 @@ fn collect_in_step<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostSt
 /// Returns the runtime's status for `fault`. A state that something else holds is busy.
 fn status(fault: Fault) -> i32 {
     match fault {
-        Fault::OutOfFuel => ERR_OUT_OF_WORK,
+        // A cancelled run stops the export as the end of the allowance does; the host tells the two apart by its token.
+        Fault::OutOfFuel | Fault::Cancelled => ERR_OUT_OF_WORK,
         Fault::OutOfMemory => ERR_OUT_OF_MEMORY,
         Fault::NotPending => ERR_BUSY,
         _ => ERR_INVALID_ARG,

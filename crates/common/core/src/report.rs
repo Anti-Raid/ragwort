@@ -23,6 +23,9 @@ pub trait CodeInfo<'gc>: Copy {
     fn procedure_arity(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity>;
     /// Returns whether `value` is a procedure of the runtime.
     fn is_procedure(self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool;
+    /// Returns the name that `write` gives `value` between `#<` and `>` if it is one of the runtime's own objects, which have no
+    /// written form: `"procedure"`, `"continuation"` or `"coroutine"`. Returns `None` for any other value.
+    fn object_name(self, mc: &Mutation<'gc>, value: Value<'gc>) -> Option<&'static str>;
     /// Appends the entries of a call that a trace recorded as `code` and `at`: the procedures inlined there, innermost
     /// first, then the procedure of `code`.
     fn locate(self, mc: &Mutation<'gc>, code: Value<'gc>, at: usize, entries: &mut Vec<Entry<'gc>>);

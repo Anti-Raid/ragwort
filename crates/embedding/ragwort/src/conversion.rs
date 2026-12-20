@@ -4,7 +4,8 @@ use std::borrow::Borrow;
 use std::fmt;
 
 use crate::static_types::Value;
-use ragwort_bytecode_vm::{Equality, Expected, Fault, PER_FUEL};
+use ragwort_bytecode_vm::{Equality, PER_FUEL};
+use ragwort_common_core::{Expected, Fault};
 
 use crate::gc::{self, Mutation};
 use crate::{Error, HandleError, Ragwort};

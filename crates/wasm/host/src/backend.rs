@@ -106,7 +106,21 @@ impl<E: Engine> WasmRuntime<E> {
             let heap_base = calls.raw(Export::HeapBase, &[]).map_err(|_| EngineError::Start(-1))? as u32;
             state.layouts = Layouts::new(heap_base);
         }
+        // Source that the runtime loads itself calls host functions by the names declared here.
+        if !hosts.libs.is_empty() {
+            let declared = runtime.step(|session| session.with_cx(|cx| cx.declare_hosts(hosts)));
+            if !matches!(declared, Ok(Ok(()))) {
+                return Err(EngineError::Start(-1));
+            }
+        }
         Ok(runtime)
+    }
+
+    /// Sets the token that cancels this runtime's runs: a run that pauses after the token is cancelled ends with
+    /// [`Fault::Cancelled`], its records dropped, as a VM run does at its next slice. Compiled code pauses at least every
+    /// [`crate::SLICE`] units of work. `None` takes the token away.
+    pub fn set_cancel_token(&mut self, token: Option<ragwort_common_core::CancelToken>) {
+        self.state.borrow_mut().cancel = token;
     }
 
     /// Runs `body` in a step, in which values do not move, and ends the step after it. See `docs/wasm-abi/steps-collection-and-fuel.md`, section 4.1.

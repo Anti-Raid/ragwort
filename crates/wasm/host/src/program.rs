@@ -299,6 +299,10 @@ fn call_init<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, code
     if ready as i64 == 2 {
         return Err(LoadError::Fault(Fault::OutOfMemory));
     }
+    // It returns 3 when the program vector is not a vector that holds every item the code reads.
+    if ready as i64 == 3 {
+        return Err(LoadError::Fault(Fault::Malformed));
+    }
     if ready as i64 != 1 {
         return Err(LoadError::Engine(EngineError::CodeStamp));
     }
@@ -1009,6 +1013,12 @@ pub(crate) fn enter_run<'gc, E: Engine>(
         calls.access.read(window + WINDOW_PAUSE_AT, &mut word).map_err(|_| Fault::Malformed)?;
         // With no pause point left, only the allowance's end or an allocation's request makes a charge pause.
         if pause_at > 0 || u64::from_le_bytes(word) == PAUSE_NOW {
+            // A cancelled run ends at its next pause, as the VM's ends at its next slice.
+            if held.cancel.as_ref().is_some_and(ragwort_common_core::CancelToken::is_cancelled) {
+                calls.status(Export::UnwindRun, &[])?;
+                held.held.run_ends();
+                return Err(Fault::Cancelled);
+            }
             return Ok(Ran::Paused);
         }
         calls.status(Export::UnwindRun, &[])?;

@@ -21,7 +21,7 @@ use wasm_encoder::{
 use super::flow::{Flow, Resume, Stop, UNREACHED};
 use super::known::Known;
 use super::{
-    Constant, Constants, FIRST_OWN, INIT_TYPE, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, TYPED_HOST_MODULE,
+    Constant, Constants, FIRST_OWN, INIT_TYPE, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, TYPED_HOST_MODULE,
     catch_function, check, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::Convention;
@@ -91,6 +91,11 @@ pub struct Builder {
     typed_types: u32,
     /// Whether the constants are taken as they are, for code that runs in the arena that compiled it. See [`Builder::live`].
     live: bool,
+    /// The module's setup function, which every form's `init` calls, counted from the first own function. The first form
+    /// writes it.
+    setup: Option<u32>,
+    /// The module's raise helper, counted from the first own function. The first form writes it, right after its `init`.
+    raise: Option<u32>,
 }
 
 impl Default for Builder {
@@ -118,6 +123,8 @@ impl Builder {
             typed_imports: 0,
             typed_types: 0,
             live: false,
+            setup: None,
+            raise: None,
         }
     }
 
@@ -241,11 +248,29 @@ impl Builder {
             table: taken.table,
             known,
             natives: Vec::new(),
+            raise: 0,
         };
         // The parameter count of each region type that this form declares, in order.
         let mut region_params = Vec::new();
         // The init function first, then every region function, then resumes, guard catch shims, and shared shims.
         let mut next_function = first_own + 1;
+        // The first form declares the typed host imports, before every own function.
+        let own_base = FIRST_OWN + extra_imports;
+        // The first form writes the raise helper right after its `init`, with a type of its own.
+        let raise_type = match self.raise {
+            Some(offset) => {
+                plan.raise = own_base + offset;
+                None
+            }
+            None => {
+                plan.raise = next_function;
+                self.raise = Some(next_function - own_base);
+                next_function += 1;
+                let ty = first_type + region_params.len() as u32;
+                region_params.push(3);
+                Some(ty)
+            }
+        };
         let mut uses_receive = false;
         let mut uses_tail_collect = false;
         for (function, flow) in program.functions.iter().zip(&flows) {
@@ -383,6 +408,9 @@ impl Builder {
 
         // The form's functions are written aside and added to the module only once all of them compiled.
         let mut declared = vec![INIT_TYPE];
+        if let Some(ty) = raise_type {
+            declared.push(ty);
+        }
         let mut constants = Constants::new(self.live);
         for (index, function) in program.functions.iter().enumerate() {
             if !function.takes_none && function.more.is_empty() {
@@ -458,7 +486,15 @@ impl Builder {
         let sites = Vectors::new(mc).immutable_from_slice(&slot_entries).map_err(|_| CompileError::OutOfMemory)?.value(mc);
         let sites_item = ragwort_wasm_layout::PROGRAM_CONSTANTS + constants.index(mc, sites)?;
         let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + call_shims.len() + 3);
-        bodies.push(init_function(convention, &plan, cells, &guard_regs, (table_len, sites_item)));
+        // The setup that every form's `init` shares is written by the first form, after its other functions.
+        let (setup, new_setup) = match self.setup {
+            Some(offset) => (own_base + offset, false),
+            None => (next_function, true),
+        };
+        bodies.push(init_function(convention, &plan, cells, &guard_regs, (table_len, sites_item), setup));
+        if raise_type.is_some() {
+            bodies.push(raise_function(convention));
+        }
         bodies.extend(regions);
         let mut table = Vec::new();
         for regions in &plan.regions {
@@ -496,6 +532,13 @@ impl Builder {
             declared.push(convention.types.resume);
             bodies.push(collect_tail_resume_function(convention));
             table.push(func);
+        }
+
+        if new_setup {
+            declared.push(INIT_TYPE);
+            bodies.push(setup_function(convention));
+            self.setup = Some(next_function - own_base);
+            next_function += 1;
         }
 
         if !new_typed_hosts.is_empty() {

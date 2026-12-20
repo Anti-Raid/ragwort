@@ -479,6 +479,29 @@ pub struct WasmCx<'a, 'gc> {
     step: Step<'gc>,
 }
 
+/// Returns the arity kind and the two numbers of `arity` in an entry of `gc_set_hosts`.
+fn arity_items(arity: ragwort_common_core::ExpectedArity) -> (u32, i64, i64) {
+    use ragwort_common_core::ExpectedArity;
+    match arity {
+        ExpectedArity::Exactly(count) => (ragwort_wasm_layout::HOST_ARITY_EXACTLY, i64::from(count), 0),
+        ExpectedArity::Range { min, max } => (ragwort_wasm_layout::HOST_ARITY_RANGE, i64::from(min), i64::from(max)),
+        ExpectedArity::AtLeast(min) => (ragwort_wasm_layout::HOST_ARITY_AT_LEAST, i64::from(min), 0),
+        ExpectedArity::Even => (ragwort_wasm_layout::HOST_ARITY_EVEN, 0, 0),
+        ExpectedArity::OneOf { counts, at_least } => {
+            let at_least = match at_least {
+                Some(min) => i64::from(min),
+                None => -1,
+            };
+            (ragwort_wasm_layout::HOST_ARITY_ONE_OF, i64::from(counts), at_least)
+        }
+    }
+}
+
+/// Returns the fixnum `number` as a value.
+fn small<'gc>(number: i64) -> Result<WasmValue<'gc>, Fault> {
+    Ok(WasmValue::new(Value::fixnum(number).ok_or(Fault::OutOfRange)?.to_bits()))
+}
+
 /// The cells of the inline table read that a host's table reads use. A key's bits pick its cell.
 const TABLE_CELLS: u32 = 64;
 
@@ -491,6 +514,27 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
     /// A context for work outside a host call, which writes each value that it holds at once.
     pub(crate) fn outside(access: &'a mut dyn Access, state: &'a mut HostState) -> Self {
         Self { calls: Calls { access, error_word: state.last_error_word }, state, arguments: Arguments::NONE, eager: true, step: PhantomData }
+    }
+
+    /// Gives the runtime the declarations of the host calls of `hosts` with `gc_set_hosts`, so that source it loads with
+    /// `gc_load_module` can call them by name. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
+    pub(crate) fn declare_hosts(&mut self, hosts: crate::HostDispatch) -> Result<(), Fault> {
+        let mut libraries = Vec::with_capacity(hosts.libs.len());
+        for library in hosts.libs {
+            let mut entries = Vec::with_capacity(library.defs.len());
+            for def in library.defs {
+                let name = self.string(def.name)?;
+                let (kind, first, second) = arity_items(def.arity);
+                let items = [self.str_value(name), small(i64::from(kind))?, small(first)?, small(second)?, small(i64::from(def.flags.bits()))?];
+                let entry = self.vector(&items)?;
+                entries.push(self.vector_value(entry));
+            }
+            let library = self.vector(&entries)?;
+            libraries.push(self.vector_value(library));
+        }
+        let decls = self.vector(&libraries)?;
+        self.export()?.status(Export::SetHosts, &[decls.bits])?;
+        Ok(())
     }
 
     /// Writes the held values to the current stack and returns the calls of the runtime's exports. Every export call of the
@@ -506,6 +550,12 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
             return Ok(());
         }
         self.calls.flush(self.state)
+    }
+
+    /// Holds the value `bits` until the step ends, such as the result of an export that the host called itself, so a
+    /// collection keeps it.
+    pub(crate) fn keep_bits(&mut self, bits: u64) -> Result<u64, Fault> {
+        self.kept(bits)
     }
 
     /// Returns the value with the bits `bits`, such as a result that compiled code left in memory. The bits must be of a

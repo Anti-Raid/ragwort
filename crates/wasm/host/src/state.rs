@@ -55,6 +55,9 @@ pub struct HostState {
     pub(crate) broken: Option<String>,
     /// How many callbacks of host calls the state is nested in. See [`MAX_NESTED`].
     pub(crate) nested: u8,
+    /// The token that the host cancels runs with. A run checks it at each pause and ends with [`Fault::Cancelled`] once it
+    /// is cancelled. See [`crate::WasmRuntime::set_cancel_token`].
+    pub(crate) cancel: Option<ragwort_common_core::CancelToken>,
 }
 
 /// How deep host calls may call back into the runtime, as on the VM (`ragwort_bytecode_vm::host::MAX_NESTED`). Each level
@@ -83,6 +86,7 @@ impl HostState {
             programs: Vec::new(),
             broken: None,
             nested: 0,
+            cancel: None,
         }
     }
 

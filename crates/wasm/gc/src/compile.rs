@@ -2,7 +2,7 @@
 //! phase-1 compile-time code and macro transformers through [`crate::calls`] (`ragwort.host_code`) with live
 //! in-arena constants (`Constant::Live`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ragwort_common_core::equal::PER_FUEL;
@@ -10,12 +10,13 @@ use ragwort_common_core::kind::Kind;
 use ragwort_common_core::module::Modules;
 use ragwort_common_core::failure::Failure;
 use ragwort_common_core::objects::{Condition, Module};
-use ragwort_common_core::{Fault, Outcome, Runner};
-use ragwort_common_front::module::Resolver;
+use ragwort_common_core::host::{HostDef, HostFlags};
+use ragwort_common_core::{ExpectedArity, Fault, Outcome, Runner};
+use ragwort_common_front::module::{Import, Resolver};
 use ragwort_common_front::{BackendCompile, Callable, CompileError, Compiled, Lowered, ir, module};
 use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
-use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::string::{self, Str, Strings};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_common_types::table::Table;
@@ -28,6 +29,133 @@ use crate::{
     ERR_INVALID_ARG, ERR_NEEDS_COLLECTION, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, LOADS, SMALL, WasmCaseClosure,
     WasmClosure, WasmContinuation, code, report_u64, room, set_last_error, with_arena_mut,
 };
+
+thread_local! {
+    /// The host call declarations that [`set_hosts`] gave, by which loads compile calls of host functions. Set once for the
+    /// life of the instance.
+    static HOSTS: Cell<Option<&'static [&'static [HostDef]]>> = const { Cell::new(None) };
+}
+
+/// Returns the host call declarations of the instance: none until [`set_hosts`] gave them.
+fn hosts() -> Callable {
+    Callable::new(HOSTS.with(Cell::get).unwrap_or(&[]))
+}
+
+/// Takes the declarations of the host's host calls, so that source loaded with [`load_module`] can call them by name. `decls`
+/// is a vector of libraries in the order that the host numbers them; each library is a vector of entries, and each entry a
+/// vector of `host_decl.items` items: the name (a string), the arity kind (`host_arity.*`), its two numbers, and the flags.
+/// Fails with `ERR_INVALID_ARG` if the instance has declarations already, if a name is that of a standard primitive or
+/// repeats an earlier one, or if there are more than 65,536 entries; with `ERR_TYPE` for a malformed entry. See
+/// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
+///
+/// The declarations live for the life of the instance, outside the arena, so the instance takes them only once.
+pub fn set_hosts(decls: u64) -> i32 {
+    if HOSTS.with(Cell::get).is_some() {
+        set_last_error(ERR_INVALID_ARG);
+        return -ERR_INVALID_ARG;
+    }
+    let read = released(|mc| read_hosts(mc, Value::from_bits(decls)));
+    let made = match read {
+        Ok(libraries) => leak_hosts(libraries),
+        Err(status) => Err(status),
+    };
+    match made {
+        Ok(hosts) => {
+            HOSTS.with(|cell| cell.set(Some(hosts)));
+            set_last_error(crate::OK);
+            crate::OK
+        }
+        Err(status) => {
+            set_last_error(status);
+            -status
+        }
+    }
+}
+
+/// A host call declaration as [`set_hosts`] reads it, before it is made to live for the instance.
+struct ReadDecl {
+    name: String,
+    arity: ExpectedArity,
+    flags: HostFlags,
+}
+
+/// Reads the declarations of [`set_hosts`] out of the arena.
+fn read_hosts<'gc>(mc: &Mutation<'gc>, decls: Value<'gc>) -> Result<Vec<Vec<ReadDecl>>, i32> {
+    let libraries = Vector::of(decls).ok_or(ERR_TYPE)?.items(mc);
+    let mut read = Vec::with_capacity(libraries.len());
+    let mut entries = 0usize;
+    for library in 0..libraries.len() {
+        let entries_of = Vector::of(libraries.get(library)).ok_or(ERR_TYPE)?.items(mc);
+        let mut decls = Vec::with_capacity(entries_of.len());
+        for entry in 0..entries_of.len() {
+            entries += 1;
+            if entries > usize::from(u16::MAX) + 1 {
+                return Err(ERR_INVALID_ARG);
+            }
+            decls.push(read_decl(mc, entries_of.get(entry))?);
+        }
+        read.push(decls);
+    }
+    Ok(read)
+}
+
+/// Reads one entry of [`set_hosts`].
+fn read_decl<'gc>(mc: &Mutation<'gc>, entry: Value<'gc>) -> Result<ReadDecl, i32> {
+    let items = Vector::of(entry).ok_or(ERR_TYPE)?.items(mc);
+    if items.len() != ragwort_wasm_layout::HOST_DECL_ITEMS as usize {
+        return Err(ERR_TYPE);
+    }
+    let strings = Strings::new(mc);
+    let name = strings.string(items.get(0)).ok_or(ERR_TYPE)?;
+    // A name is no longer than the longest string the arena holds, and the arena charged it when the host made it.
+    let name = string::to_string(&strings, name);
+    let first = items.get(2).as_fixnum().ok_or(ERR_TYPE)?;
+    let second = items.get(3).as_fixnum().ok_or(ERR_TYPE)?;
+    let kind = u32::try_from(items.get(1).as_fixnum().ok_or(ERR_TYPE)?).map_err(|_| ERR_TYPE)?;
+    let arity = if kind == ragwort_wasm_layout::HOST_ARITY_EXACTLY {
+        ExpectedArity::Exactly(count(first)?)
+    } else if kind == ragwort_wasm_layout::HOST_ARITY_RANGE {
+        ExpectedArity::Range { min: count(first)?, max: count(second)? }
+    } else if kind == ragwort_wasm_layout::HOST_ARITY_AT_LEAST {
+        ExpectedArity::AtLeast(count(first)?)
+    } else if kind == ragwort_wasm_layout::HOST_ARITY_EVEN {
+        ExpectedArity::Even
+    } else if kind == ragwort_wasm_layout::HOST_ARITY_ONE_OF {
+        let at_least = if second == -1 {
+            None
+        } else {
+            Some(count(second)?)
+        };
+        ExpectedArity::OneOf { counts: count(first)?, at_least }
+    } else {
+        return Err(ERR_TYPE);
+    };
+    let flags = u8::try_from(items.get(4).as_fixnum().ok_or(ERR_TYPE)?).ok().and_then(HostFlags::from_bits).ok_or(ERR_TYPE)?;
+    Ok(ReadDecl { name, arity, flags })
+}
+
+/// Returns `value` as a count of arguments.
+fn count(value: i64) -> Result<u32, i32> {
+    u32::try_from(value).map_err(|_| ERR_TYPE)
+}
+
+/// Makes the declarations live for the life of the instance, and refuses names that a program could not call.
+fn leak_hosts(libraries: Vec<Vec<ReadDecl>>) -> Result<&'static [&'static [HostDef]], i32> {
+    let mut leaked: Vec<&'static [HostDef]> = Vec::with_capacity(libraries.len());
+    for library in libraries {
+        let mut defs = Vec::with_capacity(library.len());
+        for decl in library {
+            let name: &'static str = Box::leak(decl.name.into_boxed_str());
+            defs.push(HostDef { name, arity: decl.arity, flags: decl.flags });
+        }
+        leaked.push(Box::leak(defs.into_boxed_slice()));
+    }
+    let hosts: &'static [&'static [HostDef]] = Box::leak(leaked.into_boxed_slice());
+    if Callable::new(hosts).clash().is_some() {
+        return Err(ERR_INVALID_ARG);
+    }
+    Ok(hosts)
+}
 
 /// The most bytes of code that the open module of a load holds outside the arena. Past them, the module is finished and the
 /// next form starts a new one, so a large load keeps a bounded part of its code outside the arena and the rest in the arena.
@@ -161,8 +289,10 @@ impl BackendCompile for LiveBackend {
             || value.downcast::<WasmContinuation>(mc).is_some()
     }
 
-    fn template_pool<'gc>(&self, _mc: &Mutation<'gc>, _procedure: Value<'gc>) -> Option<Value<'gc>> {
-        None
+    /// The constants of a template are items of the program vector of the form that made the procedure, where
+    /// [`compile_form`] put them after the form's own constants.
+    fn template_pool<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
+        crate::coroutines::records::debug::program_of(mc, procedure)
     }
 
     fn image_types(&self) -> ragwort_common_front::image::Types {
@@ -300,26 +430,39 @@ fn load_error_status(error: &Error) -> i32 {
     }
 }
 
-/// Expands, compiles, links, and runs a Scheme module named `name` (a string) from `source` (a string), resolving
-/// `require`s from `libraries` (a table mapping library name strings to `Module` objects, or `#f` for none).
+/// Expands, compiles, links, and runs the Scheme module named `name` (a string) from `sources`: a string, the one file of the
+/// module, which takes the module's name, or a list of `(file-name . text)` pairs of strings, the files of the module in order.
+/// `require`s resolve in `libraries`, a table from library name strings to `Module`s, or `#f` for none. `implicit` is a list of
+/// `Module`s that the module sees without requiring them, as a language's prelude, or `()` or `#f` for none.
 ///
-/// Returns `(#t . (module . last_value))` if all top-level forms succeed, `(#f . raised)` if a top-level form
-/// raises an uncaught exception, or `(#nil . error)` for a read, expand or compile error (see `load_error`). Fails with a
-/// runtime status (`ERR_TYPE`, `ERR_OUT_OF_MEMORY`, `ERR_OUT_OF_WORK`) on invalid arguments or when a limit stops the load.
+/// Returns `(#t . #(module last warnings))` if all top-level forms succeed, where `warnings` is the list of the compile's
+/// warnings as strings (`file:line:column: warning: message`); `(#f . raised)` if a top-level form raises an uncaught
+/// exception; or `(#nil . error)` for a read, expand or compile error (see `load_error`). Fails with a runtime status
+/// (`ERR_TYPE`, `ERR_OUT_OF_MEMORY`, `ERR_OUT_OF_WORK`) on invalid arguments or when a limit stops the load.
 ///
 /// Reading, expanding and compiling run with the runtime released ([`released`]), where nothing collects. The forms then run
-/// from outside it, so a collection inside the step can run while they do; the module, the forms and the last value stay in a
-/// frame that the root `LOADS` holds until the load ends.
-pub fn load_module(name: u64, source: u64, libraries: u64) -> u64 {
+/// from outside it, so a collection inside the step can run while they do; the module, the forms, the warnings and the last
+/// value stay in a frame that the root `LOADS` holds until the load ends.
+pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64 {
     let compiled = released(|mc| {
         let strings = Strings::new(mc);
         let name_str = strings.string(Value::from_bits(name)).ok_or(ERR_TYPE)?;
-        let source_str = strings.string(Value::from_bits(source)).ok_or(ERR_TYPE)?;
+        let files = source_files(mc, name_str, Value::from_bits(sources))?;
         // The texts are copied out of the arena while the load reads them.
         let mut texts = mc.charge();
-        texts.grow(string::byte_len(&strings, name_str).saturating_add(string::byte_len(&strings, source_str))).map_err(code)?;
+        let mut bytes = string::byte_len(&strings, name_str);
+        for (file, text) in &files {
+            bytes = bytes.saturating_add(string::byte_len(&strings, *file)).saturating_add(string::byte_len(&strings, *text));
+        }
+        texts.grow(bytes).map_err(code)?;
         let name_text = string::to_string(&strings, name_str);
-        let source_text = string::to_string(&strings, source_str);
+        let mut sessions = Vec::with_capacity(files.len());
+        for (file, text) in &files {
+            let file_name = string::to_string(&strings, *file);
+            let text = string::to_string(&strings, *text);
+            sessions.push((SyntaxSession::named(mc, &file_name, &text).map_err(code)?, file_name));
+        }
+        let implicit = implicit_modules(mc, Value::from_bits(implicit))?;
         let libraries_val = Value::from_bits(libraries);
         let libraries = if libraries_val == Value::FALSE {
             None
@@ -327,9 +470,11 @@ pub fn load_module(name: u64, source: u64, libraries: u64) -> u64 {
             Some(Table::of(libraries_val).ok_or(ERR_TYPE)?)
         };
         let symbols = Symbols::of_arena(mc).map_err(code)?;
-        let session = SyntaxSession::named(mc, &name_text, &source_text).map_err(code)?;
-        let files = [&session];
-        let src = Source { name: &name_text, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let mut session_refs = Vec::with_capacity(sessions.len());
+        for (session, _) in &sessions {
+            session_refs.push(session);
+        }
+        let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit };
         let mut resolver = TableResolver(libraries);
         let backend = LiveBackend::new();
         let _release = ReleaseOpen { backend: &backend, mc };
@@ -340,16 +485,26 @@ pub fn load_module(name: u64, source: u64, libraries: u64) -> u64 {
                 if status != ERR_INVALID_ARG {
                     return Err(status);
                 }
-                return load_error(mc, &failed.error, &name_text, &session).map(Some);
+                // A module-wide error, with no file of its own, is placed in the first file.
+                let (session, file_name) = &sessions[failed.file.unwrap_or(0).min(sessions.len() - 1)];
+                return load_error(mc, &failed.error, file_name, session).map(Some);
             }
         };
         // The last runtime forms are still in the open module, which must be finished before they can run.
         if let Err(error) = backend.finish(mc) {
             return Err(load_error_status(&Error::Compile(error)));
         }
+        let mut warnings = Vec::with_capacity(loaded.warnings.len());
+        for warning in &loaded.warnings {
+            let text = warning.describe(mc);
+            mc.spend_work(text.len() as u64).map_err(|_| ERR_OUT_OF_WORK)?;
+            warnings.push(string::from_str(&strings, &text).map_err(code)?.value());
+        }
+        let warnings = Pairs::new(mc).list(&warnings).map_err(code)?;
         let mut items = Vec::with_capacity(FRAME_FORMS + loaded.thunks.len());
         items.push(Value::object(mc, loaded.module));
         items.push(Value::VOID);
+        items.push(warnings);
         items.extend(loaded.thunks);
         let frame = Vectors::new(mc).from_slice(&items).map_err(code)?;
         let frames = Pairs::new(mc).cons(frame.value(mc), mc.root(LOADS)).map_err(code)?;
@@ -371,12 +526,73 @@ pub fn load_module(name: u64, source: u64, libraries: u64) -> u64 {
     report_u64(made)
 }
 
+/// Returns the files of a load's `sources`, each as its name and its text: one file named `name` for a string, or the
+/// `(file-name . text)` pairs of a list. A load needs at least one file.
+fn source_files<'gc>(mc: &Mutation<'gc>, name: Str<'gc>, sources: Value<'gc>) -> Result<Vec<(Str<'gc>, Str<'gc>)>, i32> {
+    let strings = Strings::new(mc);
+    if let Some(text) = strings.string(sources) {
+        return Ok(vec![(name, text)]);
+    }
+    let mut files = Vec::new();
+    let mut rest = sources;
+    while let Some(pair) = Pair::of(rest) {
+        mc.spend_work(1).map_err(|_| ERR_OUT_OF_WORK)?;
+        let file = Pair::of(pair.head(mc)).ok_or(ERR_TYPE)?;
+        let file_name = strings.string(file.head(mc)).ok_or(ERR_TYPE)?;
+        let text = strings.string(file.tail(mc)).ok_or(ERR_TYPE)?;
+        files.push((file_name, text));
+        rest = pair.tail(mc);
+    }
+    if rest != Value::NULL || files.is_empty() {
+        return Err(ERR_TYPE);
+    }
+    Ok(files)
+}
+
+/// Returns the modules of a load's `implicit` list, which may also be `#f` for none.
+fn implicit_modules<'gc>(mc: &Mutation<'gc>, implicit: Value<'gc>) -> Result<Vec<Gc<'gc, Module>>, i32> {
+    let mut modules = Vec::new();
+    if implicit == Value::FALSE {
+        return Ok(modules);
+    }
+    let mut rest = implicit;
+    while let Some(pair) = Pair::of(rest) {
+        mc.spend_work(1).map_err(|_| ERR_OUT_OF_WORK)?;
+        modules.push(pair.head(mc).downcast::<Module>(mc).ok_or(ERR_TYPE)?);
+        rest = pair.tail(mc);
+    }
+    if rest != Value::NULL {
+        return Err(ERR_TYPE);
+    }
+    Ok(modules)
+}
+
+/// Reads the variable that `module`, a `Module`, provides as `name`, a string, as it is now. Returns `(#t . value)`, or `#f` if
+/// the module provides no value of that name: no export, a macro, a compile-time variable, a struct name for `match` only, or
+/// a variable not defined yet. An export the module passes on reads the variable of the module that defines it. Fails with
+/// `ERR_TYPE` if `module` is not a `Module` or `name` not a string. See `docs/wasm-abi/compiled-programs-and-loading.md`,
+/// section 4.20.
+pub fn module_get(module: u64, name: u64) -> u64 {
+    crate::with_mutation_u64(|mc| {
+        room(mc, SMALL)?;
+        let module = Value::from_bits(module).downcast::<Module>(mc).ok_or(ERR_TYPE)?;
+        let strings = Strings::new(mc);
+        let name = strings.string(Value::from_bits(name)).ok_or(ERR_TYPE)?;
+        mc.spend_work(string::byte_len(&strings, name) as u64).map_err(|_| ERR_OUT_OF_WORK)?;
+        let name = string::to_string(&strings, name);
+        let Some(value) = Import::named(mc, module, &name).and_then(|import| import.value(mc)) else { return Ok(Value::FALSE) };
+        Ok(Pairs::new(mc).cons(Value::TRUE, value).map_err(code)?.value(mc))
+    })
+}
+
 /// The item of a load's frame that holds its module.
 const FRAME_MODULE: usize = 0;
 /// The item of a load's frame that holds the value of the last form that ran, or the value that a form raised.
 const FRAME_LAST: usize = 1;
+/// The item of a load's frame that holds the list of the compile's warnings, as strings.
+const FRAME_WARNINGS: usize = 2;
 /// The first item of a load's frame that holds a form, as a program value. The forms follow in order.
-const FRAME_FORMS: usize = 2;
+const FRAME_FORMS: usize = 3;
 
 /// Runs the forms of the newest load's frame in order, and returns `(#t . (module . last))`, or `(#f . raised)` once a form
 /// raised.
@@ -421,8 +637,8 @@ fn pop_frame() {
     });
 }
 
-/// Makes what [`load_module`] returns from the newest load's frame: `(#t . (module . last))` if every form `ran`, else
-/// `(#f . raised)`. It collects first if the step is due, keeping the frame, which a root holds.
+/// Makes what [`load_module`] returns from the newest load's frame: `(#t . #(module last warnings))` if every form `ran`,
+/// else `(#f . raised)`. It collects first if the step is due, keeping the frame, which a root holds.
 fn load_result(ran: bool) -> Result<u64, i32> {
     // The exports of the run recorded their own arguments, which a collection here must not keep.
     crate::start_call();
@@ -437,12 +653,12 @@ fn load_result(ran: bool) -> Result<u64, i32> {
 
 /// Makes the pair of [`load_result`] in one mutation.
 fn result_pair(mc: &Mutation<'_>, ran: bool) -> Result<u64, i32> {
-    room(mc, 2 * SMALL)?;
+    room(mc, 3 * SMALL)?;
     let items = frame(mc)?.items(mc);
     let last = items.get(FRAME_LAST);
     let pairs = Pairs::new(mc);
     if ran {
-        let result = pairs.cons(items.get(FRAME_MODULE), last).map_err(code)?;
+        let result = Vectors::new(mc).from_slice(&[items.get(FRAME_MODULE), last, items.get(FRAME_WARNINGS)]).map_err(code)?;
         let pair = pairs.cons(Value::TRUE, result.value(mc)).map_err(code)?;
         Ok(pair.value(mc).to_bits())
     } else {

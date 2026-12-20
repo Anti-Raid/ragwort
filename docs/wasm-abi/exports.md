@@ -39,7 +39,7 @@ needs faster or without a program.
 | `gc_collect_minor` | `() -> i32` | Runs a minor (nursery) collection. Fails with `-ERR_INVALID_ARG` if a step is active. |
 | `gc_collect_slice` | `(work: u32) -> i32` | Advances incremental marking by `work` units. Returns `1` if collection finished, `0` if more slices are needed, or negative error. Fails with `-ERR_INVALID_ARG` if a step is active. |
 | `gc_trim` | `() -> i32` | Releases unused pages after collection. Fails with `-ERR_INVALID_ARG` if a step is active. On wasm, where memory never shrinks, the pages stay in memory, but their bytes go back to the arena's budget, as after every collection that frees whole pages. |
-| `gc_collect_in_step` | `() -> i32` | Collects inside the held step without moving anything, keeping the stacks and the roots, and clears a pause that an allocation asked for. For a host that runs compiled code from inside an export and so cannot end the step at a pause (4.19). Does nothing in a nested mutation or outside a held step. |
+| `gc_collect_in_step` | `() -> i32` | Does inside the held step the collector's work that the end of a step would do, without moving anything: a minor collection once the nursery is full, a slice of a major cycle as the pacing asks, and a full collection only once the budget is due. It keeps the stacks and the roots, and clears a pause that an allocation asked for. For a host that runs compiled code from inside an export and so cannot end the step at a pause (4.19). Does nothing in a nested mutation or outside a held step. |
 | `gc_set_work` | `(limit: u64) -> i32` | Sets the shared work/fuel allowance to `limit`. |
 | `gc_work_addr` | `() -> u32` | Fixed byte address of the `u64` work-left counter in linear memory. |
 | `gc_work_left` | `() -> u64` | Reads remaining work units (`0` if uninitialized). |
@@ -93,8 +93,8 @@ See Section 4.11. The vector shadow stack is gone: values live in root slots or 
 | Function | Signature | Description |
 | --- | --- | --- |
 | `gc_cons` | `(head: u64, tail: u64) -> u64` | Allocates an immutable pair `(head . tail)`. |
-| `gc_car` | `(pair: u64) -> u64` | Returns `head` of `pair` (`ERR_TYPE` if not a pair). |
-| `gc_cdr` | `(pair: u64) -> u64` | Returns `tail` of `pair` (`ERR_TYPE` if not a pair). |
+| `gc_car` | `(pair: u64) -> u64` | Returns `head` of `pair` (`ERR_TYPE` if not a pair, which blames `car`: 4.21). |
+| `gc_cdr` | `(pair: u64) -> u64` | Returns `tail` of `pair` (`ERR_TYPE` if not a pair, which blames `cdr`: 4.21). |
 
 ### 5.7 Vectors
 
@@ -195,7 +195,11 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_throw` | `(k: u64, val: u64) -> i32` | Throws `val` to `k`, running winders. Returns the record to return into. |
 | `gc_raise` | `(val: u64) -> i32` | Raises `val` to the nearest guard, running winders. |
 | `gc_call` | `(procedure: u64, args: u64) -> u64` | Calls `procedure` with the items of the list `args` from inside the runtime, through `ragwort.host_code` (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
-| `gc_load_module` | `(name: u64, source: u64, libraries: u64) -> u64` | Reads, expands, compiles and runs the module `name` from the string `source`, resolving its `require`s in the table `libraries` (or `#f`). Returns `(#t . (module . last))`, `(#f . raised)`, or `(#nil . error)` for a source that does not load; fails with `ERR_TYPE`, `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY` (4.20). |
+| `gc_load_module` | `(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64` | Reads, expands, compiles and runs the module `name` from `sources` (a string, or a list of `(file-name . text)` pairs), resolving its `require`s in the table `libraries` (or `#f`) and seeing the modules of the list `implicit` (or `#f`). Returns `(#t . #(module last warnings))`, `(#f . raised)`, or `(#nil . error)` for a source that does not load; fails with `ERR_TYPE`, `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY` (4.20). |
+| `gc_set_hosts` | `(decls: u64) -> i32` | Takes the declarations of the host's host calls, once, so that source the runtime loads calls them by name (4.9). Fails with `ERR_INVALID_ARG` or `ERR_TYPE`. |
+| `gc_module_get` | `(module: u64, name: u64) -> u64` | Reads the variable that `module` provides as the string `name`: `(#t . value)`, or `#f` if it provides no value of that name (4.20). |
+| `gc_print` | `(value: u64, mode: u32, limit: u32) -> u64` | Returns `value` written as text in a new string, as `write` (`print_mode.write`) or `display` (`print_mode.display`) writes it, in at most `limit` bytes (section 2). |
+| `gc_render_error` | `(raised: u64, limit: u32) -> u64` | Returns the text that a host shows for an uncaught raised value, with its traceback, as the VM renders it (section 2). |
 | `gc_program` | `(program: u64, module: u64) -> u64` | Makes the program vector of the program value `program`, which a load in this runtime compiled, for the module object `module`: the module, then the values of the constants as they are. Fails with `ERR_TYPE` if either is of the wrong kind, and with `ERR_OUT_OF_BOUNDS` if the code uses more variables than the module has (4.20). |
 | `gc_program_code` | `(program: u64) -> i32` | Copies the code of the program value `program` to the scratch buffer after a header of `program_code.header` bytes (table size of the module, root, `init<k>` number, link number), and returns the count of bytes written. A linked module's code is not copied. Fails with `ERR_INVALID_ARG` if the module is not finished (4.20). |
 | `gc_program_linked` | `(program: u64, link: u32) -> i32` | Records `link`, the number that the host gave the module of `program` when it linked it, in the module's code cell, so the other forms of the module reuse the instance. Records nothing for a module of one form. Fails with `ERR_TYPE` for no program value and `ERR_OUT_OF_BOUNDS` for `program_code.none` (4.20). |

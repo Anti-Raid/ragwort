@@ -117,6 +117,27 @@ fn entry_of<'gc>(mc: &Mutation<'gc>, index: u32) -> Option<Value<'gc>> {
     AnyVector::of(entry).map(|_| entry)
 }
 
+/// Returns the program vector of the form whose code `procedure` runs, if it is a closure of compiled code that a form
+/// registered (`gc_add_sites`). The in-runtime compile finds the constants of an imported procedure's inline template there.
+pub(crate) fn program_of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
+    let index = if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
+        closure.func_idx(mc)
+    } else {
+        let closure = procedure.downcast::<WasmCaseClosure>(mc)?;
+        let items = closure.clauses(mc)?.items(mc);
+        if items.is_empty() {
+            return None;
+        }
+        closure.table_base(mc).checked_add(items.get(0) as u32)?
+    };
+    let range = SITES.with(|sites| {
+        let sites = sites.borrow();
+        let at = sites.partition_point(|known| known.start <= index).checked_sub(1)?;
+        sites.get(at).copied().filter(|range| index - range.start < range.len)
+    })?;
+    mc.host_root(range.root as usize)
+}
+
 /// Returns the site entry of the function that `procedure` runs, if it is a closure of compiled code.
 fn function_entry<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
     if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
@@ -171,6 +192,18 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
 
     fn is_procedure(self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
         value.downcast::<WasmClosure>(mc).is_some() || value.downcast::<WasmCaseClosure>(mc).is_some() || value.downcast::<WasmContinuation>(mc).is_some()
+    }
+
+    fn object_name(self, mc: &Mutation<'gc>, value: Value<'gc>) -> Option<&'static str> {
+        if value.downcast::<WasmClosure>(mc).is_some() || value.downcast::<WasmCaseClosure>(mc).is_some() {
+            Some("procedure")
+        } else if value.downcast::<WasmContinuation>(mc).is_some() {
+            Some("continuation")
+        } else if value.downcast::<WasmCoroutine>(mc).is_some() {
+            Some("coroutine")
+        } else {
+            None
+        }
     }
 
     fn locate(self, mc: &Mutation<'gc>, code: Value<'gc>, _at: usize, entries: &mut Vec<Entry<'gc>>) {

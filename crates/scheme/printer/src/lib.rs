@@ -39,11 +39,12 @@ use ragwort_common_types::symbol::{Keyword, Symbol};
 use ragwort_common_types::syntax::{Abbreviation, Syntax, SyntaxKind};
 use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{EveryVector, ExternVector, Vector};
-use ragwort_bytecode_vm::{Fault, Fuel, PrinterDef};
-use ragwort_bytecode_vm::report::{Failure, Name, Raised, Report, Reports, VmCode};
-use ragwort_bytecode_vm::objects::{Closure, Condition, ConditionFields, Continuation, EphemeronTable, StringBuffer, StringBuilder, Task, WeakRef};
-use ragwort_bytecode_vm::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_bytecode_vm::structs::{Structs, TypeFlags};
+use ragwort_common_core::{Fault, Fuel, PrinterDef};
+use ragwort_common_core::failure::Failure;
+use ragwort_common_core::report::{CodeInfo, Name, Raised, Report, Reports};
+use ragwort_common_core::objects::{Condition, ConditionFields, EphemeronTable, StringBuffer, StringBuilder, WeakRef};
+use ragwort_common_core::objects::{Struct, StructFields, StructType, StructTypeFields};
+use ragwort_common_core::structs::{Structs, TypeFlags};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -95,13 +96,19 @@ impl std::error::Error for PrintError {}
 ///   in main (bot.rg:9)
 ///   at bot.rg:12
 /// ```
+#[cfg(feature = "vm")]
 pub fn render<'gc>(mc: &Mutation<'gc>, report: &Report<'gc>, limit: usize) -> String {
+    render_with(mc, ragwort_bytecode_vm::report::VmCode, report, limit)
+}
+
+/// Formats `report` as [`render`] does, for the runtime whose code `code` describes.
+pub fn render_with<'gc, C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, report: &Report<'gc>, limit: usize) -> String {
     let (label, mode) = if matches!(report.error, Raised::Value(_)) {
         ("uncaught", Mode::Write)
     } else {
         ("error", Mode::Display)
     };
-    let mut text = format!("{label}: {}", to_string(mc, report.value, mode, limit).unwrap_or_else(|_| "...".to_string()));
+    let mut text = format!("{label}: {}", to_string_with(mc, code, report.value, mode, limit).unwrap_or_else(|_| "...".to_string()));
     for context in &report.trace.contexts {
         if context.tail_calls {
             text.push_str("\n  (...tail calls...)");
@@ -130,34 +137,90 @@ pub fn render<'gc>(mc: &Mutation<'gc>, report: &Report<'gc>, limit: usize) -> St
     text
 }
 
-/// The printer of Scheme, for interpolated strings. It writes a value as `display` does. See [`ragwort_bytecode_vm::printer`].
-pub static PRINTER: PrinterDef = PrinterDef { name: "scheme", display: display_part };
+/// The printer of Scheme on the VM, for interpolated strings. It writes a value as `display` does. See
+/// `ragwort_bytecode_vm::printer`.
+#[cfg(feature = "vm")]
+pub static PRINTER: PrinterDef = printer::<ragwort_bytecode_vm::report::VmCode>();
 
-fn display_part<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, limit: usize, _: &mut Fuel, out: &mut String) -> Result<(), Fault> {
-    print(mc, value, Mode::Display, limit, out).map_err(|error| match error {
+/// Returns the printer of Scheme for the runtime whose code `C` describes, for interpolated strings. It writes a value as
+/// `display` does.
+pub const fn printer<C: for<'gc> CodeInfo<'gc> + Default>() -> PrinterDef {
+    PrinterDef { name: "scheme", display: display_part::<C> }
+}
+
+fn display_part<'gc, C: for<'c> CodeInfo<'c> + Default>(mc: &Mutation<'gc>, value: Value<'gc>, limit: usize, _: &mut Fuel, out: &mut String) -> Result<(), Fault> {
+    print_with(mc, C::default(), value, Mode::Display, limit, out).map_err(|error| match error {
         PrintError::TooLong => Fault::Str(StrError::TooLong),
         PrintError::Arena(error) => Fault::from(error),
     })
 }
 
-/// Returns `value` written as text in `mode`. Fails with [`PrintError::TooLong`] if the text is longer than `limit` bytes.
+/// Returns `value` written as text in `mode`, for the VM. Fails with [`PrintError::TooLong`] if the text is longer than
+/// `limit` bytes.
+#[cfg(feature = "vm")]
 pub fn to_string<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, mode: Mode, limit: usize) -> Result<String, PrintError> {
+    to_string_with(mc, ragwort_bytecode_vm::report::VmCode, value, mode, limit)
+}
+
+/// Appends `value` to `out` as text in `mode`, for the VM. Fails with [`PrintError::TooLong`] once it has appended more than
+/// `limit` bytes. The text appended up to then stays in `out`.
+#[cfg(feature = "vm")]
+pub fn print<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, mode: Mode, limit: usize, out: &mut String) -> Result<(), PrintError> {
+    print_with(mc, ragwort_bytecode_vm::report::VmCode, value, mode, limit, out)
+}
+
+/// Returns `value` written as text in `mode`, for the runtime whose code `code` describes. Fails with
+/// [`PrintError::TooLong`] if the text is longer than `limit` bytes.
+pub fn to_string_with<'gc, C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, value: Value<'gc>, mode: Mode, limit: usize) -> Result<String, PrintError> {
     let mut out = String::new();
-    print(mc, value, mode, limit, &mut out)?;
+    print_with(mc, code, value, mode, limit, &mut out)?;
     Ok(out)
 }
 
-/// Appends `value` to `out` as text in `mode`. Fails with [`PrintError::TooLong`] once it has
-/// appended more than `limit` bytes. The text appended up to then stays in `out`.
-pub fn print<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, mode: Mode, limit: usize, out: &mut String) -> Result<(), PrintError> {
+/// Appends `value` to `out` as text in `mode`, for the runtime whose code `code` describes. Fails with
+/// [`PrintError::TooLong`] once it has appended more than `limit` bytes. The text appended up to then stays in `out`.
+pub fn print_with<'gc, C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, value: Value<'gc>, mode: Mode, limit: usize, out: &mut String) -> Result<(), PrintError> {
     let labels = if is_container(mc, value) {
         cycles(mc, value, limit)?
     } else {
         Map::default()
     };
     let start = out.len();
-    let mut printer = Printer { mc, mode, out, limit: start.saturating_add(limit), strings: Strings::new(mc), nums: Nums::new(mc), labels, next: 0, in_syntax: 0 };
+    let mut printer = Printer { mc, code, mode, out, limit: start.saturating_add(limit), strings: Strings::new(mc), nums: Nums::new(mc), labels, next: 0, in_syntax: 0 };
     printer.run(value)
+}
+
+/// What a printer knows of a runtime that it is not told about: no procedures, and no objects of its own. Data prints as
+/// with any runtime; a procedure prints as `#<object>`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoCode;
+
+impl<'gc> CodeInfo<'gc> for NoCode {
+    fn procedure_name(self, _: &Mutation<'gc>, _: Value<'gc>) -> Option<Symbol<'gc>> {
+        None
+    }
+
+    fn procedure_arity(self, _: &Mutation<'gc>, _: Value<'gc>) -> Option<ragwort_common_core::ExpectedArity> {
+        None
+    }
+
+    fn is_procedure(self, _: &Mutation<'gc>, _: Value<'gc>) -> bool {
+        false
+    }
+
+    fn object_name(self, _: &Mutation<'gc>, _: Value<'gc>) -> Option<&'static str> {
+        None
+    }
+
+    fn locate(self, _: &Mutation<'gc>, _: Value<'gc>, _: usize, _: &mut Vec<ragwort_common_core::report::Entry<'gc>>) {}
+
+    fn intrinsic_name(self, _: u16) -> Option<&'static str> {
+        None
+    }
+
+    fn intrinsic_arity(self, _: u16) -> Option<ragwort_common_core::ExpectedArity> {
+        None
+    }
 }
 
 /// A hasher for the bits of a value. The keys are object indexes, and one multiplication mixes them well enough.
@@ -295,8 +358,10 @@ enum Work<'gc> {
     Mode(Mode),
 }
 
-struct Printer<'a, 'gc> {
+struct Printer<'a, 'gc, C> {
     mc: &'a Mutation<'gc>,
+    /// What the printer knows of the runtime's procedures and objects.
+    code: C,
     mode: Mode,
     out: &'a mut String,
     /// The maximum length, in bytes, that `out` can grow to.
@@ -310,7 +375,7 @@ struct Printer<'a, 'gc> {
     in_syntax: usize,
 }
 
-impl<'gc> Printer<'_, 'gc> {
+impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
     fn run(&mut self, value: Value<'gc>) -> Result<(), PrintError> {
         let mut work = vec![Work::Value(value)];
         while let Some(next) = work.pop() {
@@ -446,17 +511,17 @@ impl<'gc> Printer<'_, 'gc> {
             return Ok(());
         };
         // An operation that ran for its first value is called by that value's name, and the value is not listed.
-        let (name, irritants) = Reports(mc, VmCode).subject(operation, condition.irritants(mc));
+        let (name, irritants) = Reports(mc, self.code).subject(operation, condition.irritants(mc));
         let message = condition.message(mc);
         if self.mode == Mode::Display
             && fault == Fault::Arity
             && message == Value::VOID
-            && let Raised::Arity { operation, procedure, expected, given } = Reports(mc, VmCode).decode(Value::object(mc, condition))
+            && let Raised::Arity { operation, procedure, expected, given } = Reports(mc, self.code).decode(Value::object(mc, condition))
         {
-            if let Some(name) = operation.and_then(|operation| Reports(mc, VmCode).operation_name(operation)) {
+            if let Some(name) = operation.and_then(|operation| Reports(mc, self.code).operation_name(operation)) {
                 self.out.push_str(name);
                 self.out.push_str(": ");
-            } else if let Some(name) = procedure.and_then(|proc| Reports(mc, VmCode).named(proc)) {
+            } else if let Some(name) = procedure.and_then(|proc| Reports(mc, self.code).named(proc)) {
                 self.symbol(name, false)?;
                 self.out.push_str(": ");
             }
@@ -551,9 +616,13 @@ impl<'gc> Printer<'_, 'gc> {
         } else if let Some(external) = ExternalRef::of(value) {
             // An external reference is written as the name of its kind, which the host chose.
             write!(self.out, "#<{}>", external.name(mc))?;
-        } else if let Some(name) = Reports(mc, VmCode).procedure_name(value) {
+        } else if let Some(name) = Reports(mc, self.code).procedure_name(value) {
             self.out.push_str("#<procedure ");
             self.symbol(name, false)?;
+            self.out.push('>');
+        } else if let Some(name) = self.code.object_name(mc, value) {
+            self.out.push_str("#<");
+            self.out.push_str(name);
             self.out.push('>');
         } else {
             self.out.push_str(match value {
@@ -566,9 +635,6 @@ impl<'gc> Printer<'_, 'gc> {
                 Value::UNDEFINED => "#<undefined>",
                 Value::UNSUPPLIED => "#<unsupplied>",
                 Value::VALUES => "#<values>",
-                _ if value.downcast::<Closure>(mc).is_some() => "#<procedure>",
-                _ if value.downcast::<Continuation>(mc).is_some() => "#<continuation>",
-                _ if value.downcast::<Task>(mc).is_some() => "#<coroutine>",
                 _ if value.downcast::<WeakRef>(mc).is_some() => "#<weak>",
                 _ if value.downcast::<EphemeronTable>(mc).is_some() => "#<ephemeron-table>",
                 _ if value.downcast::<StringBuilder>(mc).is_some() => "#<string-builder>",

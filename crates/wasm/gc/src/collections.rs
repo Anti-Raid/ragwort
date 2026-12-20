@@ -1,5 +1,7 @@
 //! Pairs, vectors, bytevectors, tables, strings, symbols, and equality (`eqv?` / `equal?`).
 
+use ragwort_common_core::Fault;
+use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::Error;
 use ragwort_common_types::equal::Equality;
 use ragwort_common_types::gc::Value;
@@ -28,17 +30,26 @@ pub fn cons(head: u64, tail: u64) -> u64 {
     })
 }
 
+/// Returns the head of `pair`. A value that is no pair fails with `ERR_TYPE`, and blames `car` as the VM does, since compiled
+/// code calls this as the slow path of its inline `car`.
 pub fn car(pair: u64) -> u64 {
     with_mutation_u64(|mc| {
-        let pair = Pair::of(Value::from_bits(pair)).ok_or(ERR_TYPE)?;
-        Ok(pair.head(mc))
+        let Some(found) = Pair::of(Value::from_bits(pair)) else {
+            crate::intrinsics::note_inline_failure(Intrinsic::Car, Fault::WrongType, &[pair]);
+            return Err(ERR_TYPE);
+        };
+        Ok(found.head(mc))
     })
 }
 
+/// Returns the tail of `pair`. A value that is no pair fails with `ERR_TYPE`, and blames `cdr`. See [`car`].
 pub fn cdr(pair: u64) -> u64 {
     with_mutation_u64(|mc| {
-        let pair = Pair::of(Value::from_bits(pair)).ok_or(ERR_TYPE)?;
-        Ok(pair.tail(mc))
+        let Some(found) = Pair::of(Value::from_bits(pair)) else {
+            crate::intrinsics::note_inline_failure(Intrinsic::Cdr, Fault::WrongType, &[pair]);
+            return Err(ERR_TYPE);
+        };
+        Ok(found.tail(mc))
     })
 }
 

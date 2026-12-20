@@ -1,14 +1,14 @@
-//! Cooperative cancellation for a running [`Machine`](crate::Machine).
+//! Cooperative cancellation for a running `ragwort_bytecode_vm::Machine`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Thread-safe cancellation flag for a [`Machine`](crate::Machine).
+/// Thread-safe cancellation flag for a `ragwort_bytecode_vm::Machine`.
 ///
-/// Checked at the start of each [`Machine::run`](crate::Machine::run) slice, never inside the inner
+/// Checked at the start of each `Machine::run` slice, never inside the inner
 /// dispatch loop, so cancellation takes effect within one fuel slice with zero hot-loop overhead.
-/// See [`Machine::set_slice`](crate::Machine::set_slice) and
-/// [`Machine::set_cancel_token`](crate::Machine::set_cancel_token).
+/// See `Machine::set_slice` and
+/// `Machine::set_cancel_token`.
 ///
 /// Clones share the same underlying flag.
 #[derive(Clone, Debug, Default)]

@@ -13,8 +13,9 @@
 //! table are in the store's data, so compiled code links and runs from inside an import as from the host.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ragwort_wasm_host::{Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Links, Trap, Ty};
 use ragwort_common_core::Fault;
@@ -61,6 +62,10 @@ mod loading;
 #[path = "tests/held.rs"]
 mod held;
 
+#[cfg(test)]
+#[path = "tests/embedder.rs"]
+mod embedder;
+
 /// Reads the runtime that the tests run: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names, such as the stress
 /// build that `scripts/build-wasm-gc.sh --stress` writes.
 #[cfg(test)]
@@ -94,11 +99,73 @@ fn test_runtime(heap: u32, hosts: HostDispatch) -> ragwort_wasm_host::WasmRuntim
 /// to the engine's current epoch cannot wrap.
 const UNLIMITED_EPOCH: u64 = u64::MAX / 2;
 
+/// How an embedder configures the engine. [`EngineOptions::DEFAULT`] is what [`Wasmtime::new`] uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineOptions {
+    /// Whether Cranelift inlines across functions. Compiled code runs 5–20% faster with it, and the runtime compiles in about
+    /// twice the time.
+    pub inlining: bool,
+    /// Whether wasmtime's own fuel bounds every call into wasm. It is a hard stop: see [`Wasmtime::with_limits`].
+    pub hard_fuel: bool,
+    /// Whether an epoch deadline can interrupt every call into wasm. It is a hard stop: see [`Wasmtime::with_limits`].
+    pub hard_epoch: bool,
+}
+
+impl EngineOptions {
+    /// Inlining on, and no hard stops: the runtime's own fuel and the cancel token are the normal limits.
+    pub const DEFAULT: EngineOptions = EngineOptions { inlining: true, hard_fuel: false, hard_epoch: false };
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The most bytes of module code that a [`Memo`] keeps. Past them it starts again empty, so loads of untrusted source cannot
+/// grow it without bound.
+const MEMO_BYTES: usize = 32 << 20;
+
+/// The modules that compiled code of an engine's runtimes loaded, by their bytes. A runtime that loads the same source as
+/// another, such as the prebuilt modules that every new runtime loads, gets the module that is already compiled. It lasts
+/// as long as the process holds the engine; nothing is written to disk.
+#[derive(Default)]
+struct Memo {
+    modules: HashMap<Box<[u8]>, Module>,
+    /// The bytes of the keys, which [`MEMO_BYTES`] bounds.
+    bytes: usize,
+}
+
+impl Memo {
+    /// Returns the module of `bytes`, compiling it with `engine` the first time.
+    fn module(memo: &Mutex<Memo>, engine: &wasmtime::Engine, bytes: &[u8]) -> Result<Module, EngineError> {
+        if let Ok(kept) = memo.lock()
+            && let Some(module) = kept.modules.get(bytes)
+        {
+            return Ok(module.clone());
+        }
+        let module = Module::new(engine, bytes).map_err(|error| EngineError::Module(error.to_string()))?;
+        if bytes.len() <= MEMO_BYTES
+            && let Ok(mut kept) = memo.lock()
+        {
+            if kept.bytes + bytes.len() > MEMO_BYTES {
+                kept.modules.clear();
+                kept.bytes = 0;
+            }
+            kept.bytes += bytes.len();
+            kept.modules.insert(bytes.into(), module.clone());
+        }
+        Ok(module)
+    }
+}
+
 /// The wasmtime engine, configured for the runtime.
 pub struct Wasmtime {
     engine: wasmtime::Engine,
     /// The support module, compiled once for every instance.
     support: OnceLock<Module>,
+    /// The compiled modules of this engine's runtimes, shared by them.
+    memo: Arc<Mutex<Memo>>,
 }
 
 impl Wasmtime {
@@ -122,13 +189,34 @@ impl Wasmtime {
         Self::with_config(config)
     }
 
+    /// Makes the engine with `options`.
+    pub fn with_options(options: EngineOptions) -> Result<Self, EngineError> {
+        let mut config = Config::new();
+        if options.inlining {
+            config.compiler_inlining(Inlining::Yes);
+        } else {
+            config.compiler_inlining(Inlining::No);
+        }
+        config.consume_fuel(options.hard_fuel);
+        config.epoch_interruption(options.hard_epoch);
+        Self::with_config(config)
+    }
+
     /// Makes the engine from `config`, such as one with another compiler strategy for a measurement. [`Wasmtime::new`]
     /// gives the default.
     pub fn with_config(mut config: Config) -> Result<Self, EngineError> {
         // Compiled code needs tail calls (`docs/wasm-abi/module-and-memory.md`, section 1).
         config.wasm_tail_call(true);
         let engine = wasmtime::Engine::new(&config).map_err(|error| EngineError::Module(error.to_string()))?;
-        Ok(Self { engine, support: OnceLock::new() })
+        Ok(Self { engine, support: OnceLock::new(), memo: Arc::new(Mutex::new(Memo::default())) })
+    }
+
+    /// Returns how many compiled modules of loaded code this engine keeps for its runtimes to share.
+    pub fn compiled_modules(&self) -> usize {
+        match self.memo.lock() {
+            Ok(memo) => memo.modules.len(),
+            Err(_) => 0,
+        }
     }
 
     /// Returns the underlying wasmtime engine, e.g. to clone into a watchdog thread that calls `increment_epoch`.
@@ -160,6 +248,8 @@ pub struct Data {
     table: Option<Table>,
     /// The message of the first trap of a call into the runtime or its compiled code. Every later call is refused.
     trapped: Option<String>,
+    /// The engine's compiled modules, which loads of compiled code reuse.
+    memo: Arc<Mutex<Memo>>,
 }
 
 struct Runtime {
@@ -302,7 +392,8 @@ impl Engine for Wasmtime {
     }
 
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Module, EngineError> {
-        Module::new(runtime.0.engine(), bytes).map_err(|error| EngineError::Module(error.to_string()))
+        let memo = Arc::clone(&runtime.0.data().memo);
+        Memo::module(&memo, runtime.0.engine(), bytes)
     }
 
     fn support(&self) -> Result<Module, EngineError> {
@@ -364,7 +455,7 @@ impl Engine for Wasmtime {
         let refused = |error: wasmtime::Error| EngineError::Module(error.to_string());
         let objects = state.borrow().objects();
         let shared = Rc::new(RefCell::new(Linker::new(&self.engine)));
-        let data = Data { state, objects, hosts, runtime: None, links, linker: Rc::clone(&shared), table: None, trapped: None };
+        let data = Data { state, objects, hosts, runtime: None, links, linker: Rc::clone(&shared), table: None, trapped: None, memo: Arc::clone(&self.memo) };
         let mut store = Store::new(&self.engine, data);
         // Start with unlimited fuel and epoch deadline so instantiation and `gc_init` succeed;
         // callers set tighter budgets per compile or run via `WasmtimeInstance`.
