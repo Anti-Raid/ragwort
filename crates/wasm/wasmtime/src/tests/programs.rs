@@ -186,10 +186,10 @@ fn a_long_loop_pauses_and_goes_on() {
 fn calls_guards_and_debug_requests_compile() {
     let (seen, _) = agree("(define (f x) (rg/intr + x 1)) (f 2)");
     assert_eq!(seen, Seen::Fixnum(3));
-    let (seen, _) = agree("(rg/guard e (rg/req raise 42) e)");
+    let (seen, _) = agree("(rg/guard e (rg/intr raise 42) e)");
     assert_eq!(seen, Seen::Fixnum(42));
     // Every request compiles now: a debug request at level 0 is the request itself, line -1.
-    let (seen, _) = agree("(rg/req debug-info 0 \"l\")");
+    let (seen, _) = agree("(rg/intr debug-info 0 \"l\")");
     assert_eq!(seen, Seen::Fixnum(-1));
 }
 
@@ -410,7 +410,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
           (let* ((_ (before))
                  (outside (rg/intr winders))
                  (_ (rg/intr set-winders! (rg/intr cons (rg/intr make-winder before after) outside)))
-                 (results (rg/req collect thunk))
+                 (results (rg/intr collect thunk))
                  (_ (rg/intr set-winders! outside)))
             (after)
             (rg/intr/apply values results)))
@@ -425,7 +425,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
                  (rg/guard e
                    (dynamic-wind
                      (lambda () (note 1))
-                     (lambda () (note 2) (rg/req raise 9))
+                     (lambda () (note 2) (rg/intr raise 9))
                      (lambda () (note 3)))
                    (begin (note 4) e))))
            (rg/intr + (rg/intr * log 10) caught))"
@@ -442,7 +442,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
            (dynamic-wind
              (lambda () (note 1))
              (lambda ()
-               (let ((v (rg/req call/cc (lambda (k) (set! saved k) 2))))
+               (let ((v (rg/intr call/cc (lambda (k) (set! saved k) 2))))
                  (note v)))
              (lambda () (note 3))))
          ((lambda ()
@@ -455,7 +455,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     // Escape continuation `call/ec` used after return raises `continuation-used`, caught by guard.
     let (seen, _) = agree(
         "(define saved #f)
-         (rg/req call/ec (lambda (k) (set! saved k) 1))
+         (rg/intr call/ec (lambda (k) (set! saved k) 1))
          (rg/guard e (saved 2) (rg/intr eq? (rg/intr error-object-kind e) 'continuation-used))",
     );
     assert_eq!(seen, Seen::Boolean(true));
@@ -465,10 +465,10 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
         "(define co
            (rg/intr make-coroutine
              (lambda (x)
-               (let ((y (rg/req co/yield (rg/intr + x 1))))
-                 (rg/req raise (rg/intr + x y))))))
-         (define a (rg/req co/resume co 10))
-         (define b (rg/guard e (rg/req co/resume co 20) e))
+               (let ((y (rg/intr co/yield (rg/intr + x 1))))
+                 (rg/intr raise (rg/intr + x y))))))
+         (define a (rg/intr co/resume co 10))
+         (define b (rg/guard e (rg/intr co/resume co 20) e))
          (define st (rg/intr coroutine-state co))
          (rg/intr + (rg/intr * st 1000) (rg/intr + a b))",
     );
@@ -481,7 +481,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
            (if (rg/intr coroutine? top)
              (if (rg/intr eq? top (rg/intr co/running))
                (if (rg/intr = (rg/intr coroutine-state top) 1)
-                 (rg/req co/resume inner)
+                 (rg/intr co/resume inner)
                  #f)
                #f)
              #f))",
@@ -500,7 +500,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
                    (rg/intr set-winders! 99))
                  (begin
                    (set! x (rg/intr + x 10))
-                   (rg/req raise (rg/intr error-object-kind inner)))))
+                   (rg/intr raise (rg/intr error-object-kind inner)))))
              (if (rg/intr eq? outer 'wrong-type) x 0)))",
     );
     assert_eq!(seen, Seen::Fixnum(13));
@@ -541,7 +541,7 @@ fn optional_parameters_and_case_lambda_agree_with_the_vm() {
          (rg/intr +
            (rg/intr + (f 1) (f 1 2))
            (rg/intr + (f 1 2 3)
-             (rg/intr + (rg/req apply f '(1 2))
+             (rg/intr + (rg/intr apply f '(1 2))
                (rg/intr + (g 10) (rg/intr + (g 10 20 1 2 3) (rg/intr + err0 err4))))))",
     );
     // f(1)=1+11+111=123, f(1,2)=1+2+102=105, f(1,2,3)=6, apply f '(1 2)=105, g(10)=15, g(10,20,1,2,3)=33, err0=1, err4=1
@@ -574,7 +574,7 @@ fn optional_parameters_and_case_lambda_agree_with_the_vm() {
            (rg/intr + (add10) (add10 5))
            (rg/intr + (add10 5 6)
              (rg/intr + (add10 5 6 1 2 3)
-               (rg/intr + (rg/req apply add10 '(5 6))
+               (rg/intr + (rg/intr apply add10 '(5 6))
                  (rg/intr + e1 e2)))))",
     );
     // 10 + 15 + 21 + 24 + 21 + 1 + 1 = 93
@@ -640,23 +640,23 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
                res)))
          (define co1 (rg/intr make-coroutine
                        (lambda ()
-                         (rg/guard e (rg/req co/yield 10) (rg/intr + e 100)))))
-         (define a (rg/req co/resume co1))
-         (define b (rg/req co/resume-error co1 7))
+                         (rg/guard e (rg/intr co/yield 10) (rg/intr + e 100)))))
+         (define a (rg/intr co/resume co1))
+         (define b (rg/intr co/resume-error co1 7))
          (define st1 (rg/intr coroutine-state co1))
 
          (define log 0)
          (define co2 (rg/intr make-coroutine
                        (lambda ()
                          (dw (lambda () (set! log (rg/intr + log 1)))
-                             (lambda () (rg/req co/yield 20))
+                             (lambda () (rg/intr co/yield 20))
                              (lambda () (set! log (rg/intr + log 10)))))))
-         (define c (rg/req co/resume co2))
-         (define d (rg/guard e (rg/req co/resume-error co2 9) e))
+         (define c (rg/intr co/resume co2))
+         (define d (rg/guard e (rg/intr co/resume-error co2 9) e))
          (define st2 (rg/intr coroutine-state co2))
 
          (define co3 (rg/intr make-coroutine (lambda () (set! log (rg/intr + log 1000)))))
-         (define e3 (rg/guard e (rg/req co/resume-error co3 5) e))
+         (define e3 (rg/guard e (rg/intr co/resume-error co3 5) e))
          (define st3 (rg/intr coroutine-state co3))
 
          (rg/intr + a (rg/intr + b (rg/intr + (rg/intr * st1 1000)
@@ -686,31 +686,31 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
                (dw (lambda () (push-digit 1))
                    (lambda ()
                      (dw (lambda () (push-digit 2))
-                         (lambda () (rg/req co/yield 99))
+                         (lambda () (rg/intr co/yield 99))
                          (lambda ()
                            (if (rg/intr = (rg/intr coroutine-state co) 4) (push-digit 3) 0)
-                           (rg/guard e (rg/req co/yield 0)
+                           (rg/guard e (rg/intr co/yield 0)
                              (if (rg/intr eq? (rg/intr error-object-kind e) 'not-pending) (push-digit 4) 0)))))
                    (lambda () (push-digit 5))))))
-         (define y (rg/req co/resume co))
-         (define closed (rg/req co/close co))
+         (define y (rg/intr co/resume co))
+         (define closed (rg/intr co/close co))
          (define st_dead (rg/intr coroutine-state co))
-         (define e_resume (rg/guard e (rg/req co/resume co) (if (rg/intr eq? (rg/intr error-object-kind e) 'not-pending) 1 0)))
+         (define e_resume (rg/guard e (rg/intr co/resume co) (if (rg/intr eq? (rg/intr error-object-kind e) 'not-pending) 1 0)))
 
          ;; Reset a dead coroutine and run it, then test failing `after` during `co/reset`.
-         (define same (if (rg/intr eq? (rg/req co/reset co (lambda (x) (rg/intr + x 1))) co) 1 0))
-         (define r_val (rg/req co/resume co 41))
-         (define bad_reset (rg/guard e (rg/req co/reset co 5) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
+         (define same (if (rg/intr eq? (rg/intr co/reset co (lambda (x) (rg/intr + x 1))) co) 1 0))
+         (define r_val (rg/intr co/resume co 41))
+         (define bad_reset (rg/guard e (rg/intr co/reset co 5) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
 
          (define co_fail
            (rg/intr make-coroutine
              (lambda ()
                (dw (lambda () 0)
-                   (lambda () (rg/req co/yield 1))
-                   (lambda () (rg/req raise 77))))))
-         (rg/req co/resume co_fail)
-         (define caught_reset (rg/guard e (rg/req co/reset co_fail (lambda () 88)) e))
-         (define after_reset (rg/req co/resume co_fail))
+                   (lambda () (rg/intr co/yield 1))
+                   (lambda () (rg/intr raise 77))))))
+         (rg/intr co/resume co_fail)
+         (define caught_reset (rg/guard e (rg/intr co/reset co_fail (lambda () 88)) e))
+         (define after_reset (rg/intr co/resume co_fail))
 
          ;; Loop 100 resets to exercise segment reuse without leaks.
          (define loop_sum
@@ -719,8 +719,8 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
                (if (rg/intr = i 100)
                  (rg/break go acc)
                  (begin
-                   (rg/req co/reset c (lambda () i))
-                   (rg/continue go (rg/intr + i 1) (rg/intr + acc (rg/req co/resume c))))))))
+                   (rg/intr co/reset c (lambda () i))
+                   (rg/continue go (rg/intr + i 1) (rg/intr + acc (rg/intr co/resume c))))))))
 
          (rg/intr + trace
            (rg/intr + (rg/intr * y 1000000)
@@ -980,7 +980,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
         (define c0
           (rg/intr make-coroutine
             (lambda ()
-              (let ((got (rg/req collect (lambda () (rg/req co/yield 11 22)))))
+              (let ((got (rg/intr collect (lambda () (rg/intr co/yield 11 22)))))
                 (rg/intr + (rg/intr car got) (rg/intr car (rg/intr cdr got)))))))
         (define c1
           (rg/intr make-coroutine
@@ -995,7 +995,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
         (define c2
           (rg/intr make-coroutine
             (lambda ()
-              (rg/intr + 100 (rg/req co/resume inner)))))
+              (rg/intr + 100 (rg/intr co/resume inner)))))
         (define c3
           (rg/intr make-coroutine
             (lambda ()

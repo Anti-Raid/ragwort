@@ -6,11 +6,11 @@
 ; first, as the request describes.
 (define debug/info
   (case-lambda
-    ((target options) (rg/req debug-info target options))
-    ((co level options) (rg/req debug-info co level options))))
+    ((target options) (rg/intr debug-info target options))
+    ((co level options) (rg/intr debug-info co level options))))
 (define debug/traceback
   (case-lambda
-    (() (rg/req debug-traceback))
-    ((first) (rg/req debug-traceback first))
-    ((first second) (rg/req debug-traceback first second))
-    ((co message level) (rg/req debug-traceback co message level))))
+    (() (rg/intr debug-traceback))
+    ((first) (rg/intr debug-traceback first))
+    ((first second) (rg/intr debug-traceback first second))
+    ((co message level) (rg/intr debug-traceback co message level))))

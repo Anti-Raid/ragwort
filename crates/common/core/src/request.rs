@@ -115,7 +115,7 @@ impl Request {
         self.expected_arity().takes(args)
     }
 
-    /// Returns whether `rg/req/apply` can name the request. Only requests whose procedures take a rest list need a spread form.
+    /// Returns whether `rg/intr/apply` can name the request. Only requests whose procedures take a rest list need a spread form.
     /// The others are spread with `apply` of their procedure, so backends need no spread path for them.
     #[inline]
     pub fn spreads(self) -> bool {

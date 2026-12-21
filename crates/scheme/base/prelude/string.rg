@@ -100,7 +100,7 @@
                                             (rg/intr string-builder-add! out length mapped)
                                             (rg/intr string-builder-length-after length mapped))))))))
              (each (rg/intr string-cursor-start s) (rg/intr make-string-builder (rg/intr string-byte-length s)) 0)))
-         (rg/req apply %string-map/many f s more))))
+         (rg/intr apply %string-map/many f s more))))
 ; Maps `f` over the characters of several strings, until the shortest ends.
 ; The helpers below walk lists of characters as `map` and `for-each` do for lists. They are here so that this library needs no other.
 (define %string-map/many
@@ -113,7 +113,7 @@
             (cars (lambda (ls) (map1 (lambda (l) (rg/intr car l)) ls)))
             (cdrs (lambda (ls) (map1 (lambda (l) (rg/intr cdr l)) ls)))
             (mapn (lambda (f ls)
-                    (if (any-null? ls) '() (rg/intr cons (rg/req apply f (cars ls)) (mapn f (cdrs ls)))))))
+                    (if (any-null? ls) '() (rg/intr cons (rg/intr apply f (cars ls)) (mapn f (cdrs ls)))))))
     (lambda (f s . more)
       (rg/intr list->string (mapn f (rg/intr cons (rg/intr string->list s) (map1 (lambda (text) (rg/intr string->list text)) more)))))))
 ; The loop of `string-for-each` is inside the lambda, as in `for-each`, so a call with one string is unfolded into the caller. It
@@ -128,7 +128,7 @@
                                   (let ((c (rg/intr string-ref s at)))
                                     (let ((_ (f c))) (each (rg/intr string-cursor-after at c))))))))
              (each (rg/intr string-cursor-start s))))
-         (rg/req apply %string-for-each/many f s more))))
+         (rg/intr apply %string-for-each/many f s more))))
 ; Calls `f` on the characters at each position of the strings, until the shortest string ends.
 (define %string-for-each/many
   (letrec ((map1 (lambda (f xs)
@@ -142,7 +142,7 @@
             (eachn (lambda (f ls)
                      (if (any-null? ls)
                           (rg/intr void)
-                          (let ((_ (rg/req apply f (cars ls)))) (eachn f (cdrs ls)))))))
+                          (let ((_ (rg/intr apply f (cars ls)))) (eachn f (cdrs ls)))))))
     (lambda (f s . more)
       (eachn f (rg/intr cons (rg/intr string->list s) (map1 (lambda (text) (rg/intr string->list text)) more))))))
 (define string-prefix? (lambda (s prefix) (rg/intr string-prefix? s prefix)))

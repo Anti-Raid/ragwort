@@ -178,7 +178,7 @@ impl From<Intrinsic> for Prim {
     }
 }
 
-/// What a module's code can call besides the standard primitives, which every module can name with `rg/intr` and `rg/req`:
+/// What a module's code can call besides the standard primitives, which every module can name with `rg/intr`:
 /// the host calls of the runtime's host libraries, in the order that the runtime installs them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Callable {

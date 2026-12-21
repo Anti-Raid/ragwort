@@ -90,7 +90,7 @@
                                 (reverse acc)
                                 (each (rg/intr cdr ys) (rg/intr cons (f (rg/intr car ys)) acc))))))
            (each xs '()))
-         (rg/req apply %map/many f xs more))))
+         (rg/intr apply %map/many f xs more))))
 ; Returns the elements of `xs` for which `keep?` returns a true value, in order. Like `map`, it collects them in reverse and
 ; copies them back, and a call is unfolded into the caller.
 (define filter
@@ -149,7 +149,7 @@
             (cars (lambda (ls) (map1 (lambda (l) (rg/intr car l)) ls)))
             (cdrs (lambda (ls) (map1 (lambda (l) (rg/intr cdr l)) ls)))
             (mapn (lambda (f ls)
-                    (if (any-null? ls) '() (rg/intr cons (rg/req apply f (cars ls)) (mapn f (cdrs ls)))))))
+                    (if (any-null? ls) '() (rg/intr cons (rg/intr apply f (cars ls)) (mapn f (cdrs ls)))))))
     (lambda (f xs . more) (mapn f (rg/intr cons xs more)))))
 ; The loop is inside the lambda, so a call of `for-each` with one list is unfolded into the caller: the loop and a lambda passed
 ; as `f` become part of the caller's code.
@@ -161,4 +161,4 @@
                                 (rg/intr void)
                                 (let ((_ (f (rg/intr car ys)))) (each (rg/intr cdr ys)))))))
            (each xs))
-         (let ((_ (rg/req apply %map/many f xs more))) (rg/intr void)))))
+         (let ((_ (rg/intr apply %map/many f xs more))) (rg/intr void)))))

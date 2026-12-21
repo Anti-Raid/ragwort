@@ -192,12 +192,12 @@ fn raised_fault(arena: &mut Runtime, raised: &WasmHandle) -> Fault {
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
-const EXPAND_KINDS: [ExpandErrorKind; 25] = {
+const EXPAND_KINDS: [ExpandErrorKind; 24] = {
     use ExpandErrorKind::*;
     [
         BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined, NoConstructor,
         Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, NotAForm, UnknownIntrinsic,
-        UnknownRequest, NoSpread, Label, LabelInLambda, Language,
+        NoSpread, Label, LabelInLambda, Language,
     ]
 };
 

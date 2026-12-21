@@ -211,12 +211,12 @@ fn the_runtime_prints_data_as_the_vm_does() {
 fn the_runtime_names_its_own_objects_as_the_vm_does() {
     prints_alike("(define (named x) x) named");
     prints_alike("(rg/intr make-coroutine (lambda () 1))");
-    prints_alike("(rg/req call/cc (lambda (k) k))");
+    prints_alike("(rg/intr call/cc (lambda (k) k))");
 }
 
 #[test]
 fn the_runtime_renders_raised_errors_as_the_vm_does() {
-    for source in ["(rg/req raise 'plain)", "(rg/req raise (rg/intr make-error \"boom\" 1 \"two\"))", "(rg/intr string-ref \"abc\" 10)"] {
+    for source in ["(rg/intr raise 'plain)", "(rg/intr raise (rg/intr make-error \"boom\" 1 \"two\"))", "(rg/intr string-ref \"abc\" 10)"] {
         assert_eq!(printed_on_wasm(source, PRINT_WRITE), printed_on_vm(source, ragwort_printer_scheme::Mode::Write), "{source}");
     }
     // The VM inlines `inner` and `outer` into the top-level form, and so does the runtime's own compile.

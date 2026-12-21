@@ -27,7 +27,7 @@
                                   (rg/intr void)
                                   (let ((_ (f (rg/intr vector-ref v at)))) (each (rg/intr + at 1)))))))
              (each 0)))
-         (let ((_ (rg/req apply %vector-map/many f v more))) (rg/intr void)))))
+         (let ((_ (rg/intr apply %vector-map/many f v more))) (rg/intr void)))))
 ; The loop of `vector-map` is inside the lambda too, so a call with one vector is unfolded into the caller. It fills the new vector
 ; in place, as Racket's does. So if a continuation captured in `f` returns from `vector-map` again, the vector it returned before
 ; changes too. With several vectors it calls `%vector-map/many`.
@@ -42,7 +42,7 @@
                                     (let ((_ (rg/intr vector-set! out at (f (rg/intr vector-ref v at)))))
                                       (each (rg/intr + at 1)))))))
                (each 0))))
-         (rg/req apply %vector-map/many f v more))))
+         (rg/intr apply %vector-map/many f v more))))
 ; Maps `f` over several vectors, up to the length of the shortest.
 (define %vector-map/many
   (letrec ((shortest (lambda (vs len)
@@ -56,7 +56,7 @@
             (mapn (lambda (f vs out at end)
                     (if (rg/intr = at end)
                          out
-                         (let ((_ (rg/intr vector-set! out at (rg/req apply f (refs vs at)))))
+                         (let ((_ (rg/intr vector-set! out at (rg/intr apply f (refs vs at)))))
                            (mapn f vs out (rg/intr + at 1) end))))))
     (lambda (f v . more)
       (let ((end (shortest more (rg/intr vector-length v))))

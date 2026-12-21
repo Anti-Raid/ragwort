@@ -251,7 +251,7 @@ fn on_vm(source: &str) -> i64 {
 const MULTI_SHOT: &str = "(define saved #f)
     (define n 0)
     (define (go)
-      (let ((v (rg/req call/cc (lambda (k) (set! saved k) 0))))
+      (let ((v (rg/intr call/cc (lambda (k) (set! saved k) 0))))
         (set! n (rg/intr + n 1))
         (rg/intr p43/hold 40)
         (if (rg/intr < n 3) (saved (rg/intr + v 10)) (rg/intr + v n))))
@@ -279,10 +279,10 @@ fn a_multi_shot_continuation_re_enters_twice_above_the_host_s_values() {
 }
 
 /// One-shot and multi-shot continuations thrown after a host call that held values returned.
-const THROWN_AFTER_A_HOST_CALL: &str = "(define (once) (rg/intr + 1 (rg/req call/1cc (lambda (k) (rg/intr p43/hold 40) (k 41)))))
-    (define (full) (rg/intr + 2 (rg/req call/cc (lambda (k) (rg/intr p43/hold 40) (k 40)))))
+const THROWN_AFTER_A_HOST_CALL: &str = "(define (once) (rg/intr + 1 (rg/intr call/1cc (lambda (k) (rg/intr p43/hold 40) (k 41)))))
+    (define (full) (rg/intr + 2 (rg/intr call/cc (lambda (k) (rg/intr p43/hold 40) (k 40)))))
     (define (deep k i) (if (rg/intr = i 0) (begin (rg/intr p43/hold 20) (k 100)) (rg/intr + 1 (deep k (rg/intr - i 1)))))
-    (define (cut) (rg/intr + 3 (rg/req call/1cc (lambda (k) (deep k 50)))))
+    (define (cut) (rg/intr + 3 (rg/intr call/1cc (lambda (k) (deep k 50)))))
     (rg/intr + (once) (rg/intr + (full) (cut)))";
 
 #[test]
@@ -308,7 +308,7 @@ fn continuations_thrown_after_a_host_call_land_where_they_were_captured() {
 /// A continuation captured in a procedure that a host call calls back, and invoked after the host call returned.
 const CALLED_BACK: &str = "(define saved #f)
     (define count 0)
-    (define (cb x) (rg/intr + x (rg/req call/cc (lambda (k) (set! saved k) 0))))
+    (define (cb x) (rg/intr + x (rg/intr call/cc (lambda (k) (set! saved k) 0))))
     (define (main)
       (let ((r (rg/intr p43/call-with cb 10)))
         (rg/intr p43/hold 20)
@@ -341,7 +341,7 @@ const WAITS: &str = "(define saved #f)
     (rg/intr make-coroutine
       (lambda ()
         (let ((got (rg/intr p43/hold-wait 5)))
-          (let ((v (rg/req call/cc (lambda (k) (set! saved k) 0))))
+          (let ((v (rg/intr call/cc (lambda (k) (set! saved k) 0))))
             (set! n (rg/intr + n 1))
             (rg/intr p43/hold 20)
             (if (rg/intr < n 3) (saved (rg/intr + v got)) (rg/intr + v n))))))";
@@ -447,7 +447,7 @@ impl Ended for Ran<'_> {
 
 /// A host call that holds more values than a new coroutine's segment has room for.
 const GROWS: &str = "(define co (rg/intr make-coroutine (lambda () (rg/intr p43/hold 400))))
-    (rg/req co/resume co)";
+    (rg/intr co/resume co)";
 
 #[test]
 fn a_host_call_grows_a_small_coroutine_segment_for_its_values() {
@@ -486,7 +486,7 @@ fn a_host_call_calls_back_and_gets_the_result() {
 
 #[test]
 fn a_callback_s_raise_comes_back_to_the_host() {
-    agrees("(rg/guard e (rg/intr p43b/call-procedure (lambda (x) (rg/req raise x)) 7) (rg/intr + e 100))", 107);
+    agrees("(rg/guard e (rg/intr p43b/call-procedure (lambda (x) (rg/intr raise x)) 7) (rg/intr + e 100))", 107);
 }
 
 #[test]
@@ -522,7 +522,7 @@ fn callbacks_nested_too_deep_fail_cleanly() {
 
 #[test]
 fn a_callback_that_yields_fails_cleanly() {
-    agrees("(rg/guard e (rg/intr p43b/call-procedure (lambda (x) (rg/req co/yield x)) 1) -2)", -2);
+    agrees("(rg/guard e (rg/intr p43b/call-procedure (lambda (x) (rg/intr co/yield x)) 1) -2)", -2);
 }
 
 #[test]

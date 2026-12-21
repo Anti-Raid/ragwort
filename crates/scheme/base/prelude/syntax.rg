@@ -19,4 +19,4 @@
 (define generate-temporaries (lambda (xs) (rg/intr generate-temporaries xs (quote t))))
 (define syntax-violation
   (lambda (who message form . subform)
-    (rg/req raise (rg/intr/apply make-syntax-error message form subform))))
+    (rg/intr raise (rg/intr/apply make-syntax-error message form subform))))

@@ -3,8 +3,8 @@
 
 (provide (all-var-defined-out))
 
-(define raise (lambda (obj) (rg/req raise obj)))
-(define error (lambda (message . irritants) (rg/req raise (rg/intr/apply make-error message irritants))))
+(define raise (lambda (obj) (rg/intr raise obj)))
+(define error (lambda (message . irritants) (rg/intr raise (rg/intr/apply make-error message irritants))))
 (define error-object? (lambda (x) (rg/intr error-object? x)))
 (define error-object-message (lambda (c) (rg/intr error-object-message c)))
 (define error-object-irritants (lambda (c) (rg/intr error-object-irritants c)))
@@ -16,4 +16,4 @@
 ; the value again, with its original traceback. So a handler that only logs does not hide the error. Unlike Racket, the
 ; stack has already unwound when `handler` runs. Use `guard` to catch an error.
 (define call-with-exception-handler
-  (lambda (handler thunk) (rg/guard e (thunk) (begin (handler e) (rg/req raise e)))))
+  (lambda (handler thunk) (rg/guard e (thunk) (begin (handler e) (rg/intr raise e)))))

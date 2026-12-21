@@ -113,10 +113,10 @@ fn raised_fault(repl: &mut Repl, raised: &WasmHandle) -> Fault {
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
-const EXPAND_KINDS: [ExpandErrorKind; 25] = [
+const EXPAND_KINDS: [ExpandErrorKind; 24] = [
     BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined, NoConstructor,
     Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, NotAForm, UnknownIntrinsic,
-    UnknownRequest, NoSpread, Label, LabelInLambda, Language,
+    NoSpread, Label, LabelInLambda, Language,
 ];
 
 /// Returns the error of a source that did not load, from the `file:line:column: problem` message and the span of a load.

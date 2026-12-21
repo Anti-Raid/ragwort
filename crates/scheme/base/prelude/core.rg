@@ -28,10 +28,10 @@
 ; nothing and cp0 can inline it.
 (define apply
   (case-lambda
-    ((f xs) (rg/req apply f xs))
-    ((f a xs) (rg/req apply f a xs))
-    ((f a b xs) (rg/req apply f a b xs))
-    ((f a b c xs) (rg/req apply f a b c xs))
+    ((f xs) (rg/intr apply f xs))
+    ((f a xs) (rg/intr apply f a xs))
+    ((f a b xs) (rg/intr apply f a b xs))
+    ((f a b c xs) (rg/intr apply f a b c xs))
     ((f a b c d . more)
      (letrec ((onto (lambda (backwards acc)
                       (if (rg/intr null? backwards)
@@ -41,19 +41,19 @@
                       (if (rg/intr null? (rg/intr cdr ys))
                           (onto backwards (rg/intr car ys))
                           (each (rg/intr cdr ys) (rg/intr cons (rg/intr car ys) backwards))))))
-       (rg/req apply f a b c d (each more '()))))))
+       (rg/intr apply f a b c d (each more '()))))))
 (define values (lambda xs (rg/intr/apply values xs)))
 (define call-with-values
   (lambda (producer consumer)
-    (rg/req receive consumer producer)))
+    (rg/intr receive consumer producer)))
 ; `(compose f g h)` returns a procedure that calls `h` with its arguments, then `g` with the values of `h`, then `f` with the values
 ; of `g`, as in Racket. With no procedures it returns `values`, and with one it returns that procedure.
 (define compose
   (letrec ((two (lambda (f g)
                   (case-lambda
-                    (() (rg/req receive f g))
-                    ((x) (rg/req receive f (lambda () (g x))))
-                    (args (rg/req receive f (lambda () (rg/req apply g args)))))))
+                    (() (rg/intr receive f g))
+                    ((x) (rg/intr receive f (lambda () (g x))))
+                    (args (rg/intr receive f (lambda () (rg/intr apply g args)))))))
            (all (lambda (procedures)
                   (if (rg/intr null? (rg/intr cdr procedures))
                       (rg/intr car procedures)
@@ -71,7 +71,7 @@
   (lambda (f)
     (case-lambda
       ((x) (rg/intr not (f x)))
-      (args (let ((result (rg/req apply f args))) (rg/intr not result))))))
+      (args (let ((result (rg/intr apply f args))) (rg/intr not result))))))
 (define keyword? (lambda (x) (rg/intr keyword? x)))
 ; `(keyword<? a b ...)` is true if each keyword comes before the next: by name, character by character.
 (define keyword<?
@@ -116,11 +116,11 @@
                      ((q v) #t)
                      ((r v) #t)
                      (else #f))))
-    ((p . more) (let ((rest (rg/req apply or/c more))) (lambda (v) (if (p v) #t (rest v)))))))
+    ((p . more) (let ((rest (rg/intr apply or/c more))) (lambda (v) (if (p v) #t (rest v)))))))
 (define and/c
   (case-lambda
     ((p) p)
     ((p q) (lambda (v) (if (and (p v) (q v)) #t #f)))
     ((p q r) (lambda (v) (if (and (p v) (q v) (r v)) #t #f)))
-    ((p . more) (let ((rest (rg/req apply and/c more))) (lambda (v) (if (p v) (rest v) #f))))))
+    ((p . more) (let ((rest (rg/intr apply and/c more))) (lambda (v) (if (p v) (rest v) #f))))))
 (define not/c (lambda (p) (lambda (v) (if (p v) #f #t))))

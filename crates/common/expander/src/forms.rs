@@ -29,15 +29,11 @@ ragwort_common_types::named! {
         Set = "set!",
         Lambda = "lambda",
         App = "app",
-        /// `(rg/intr name arg ...)`: calls the intrinsic `name`, such as `car`. A request or a
+        /// `(rg/intr name arg ...)`: calls the intrinsic `name`, such as `car`, or makes the request `name`, such as `apply` or `call/cc`. A
         /// [compiler-only](ragwort_common_intrinsics::Intrinsic::is_compiler_only) intrinsic is unknown to it.
         Intrinsic = "intrinsic",
         /// `(rg/intr/apply name arg ... list)`: as `rg/intr`, with the elements of `list` as the last arguments.
         ApplyIntrinsic = "apply-intrinsic",
-        /// `(rg/req name arg ...)`: makes the request `name`, such as `apply` or `call/cc`. An intrinsic is unknown to it.
-        Request = "request",
-        /// `(rg/req/apply name arg ... list)`: as `rg/req`, with the elements of `list` as the last arguments.
-        ApplyRequest = "apply-request",
         /// A table of keys and values, which the reader writes for `{key value ...}`.
         Table = "table",
         /// A string joined from parts, which the reader writes for `#~"text {part}"`.
@@ -117,8 +113,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 let args = args.to_vec();
                 Self::expr(callee, move |_, callee| Self::exprs(args, move |this, args| Ok(Step::Done(Core::App(Box::new(callee), args, this.position(stx))))))
             }
-            (CoreForm::Intrinsic, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false, Primitives::Intrinsics),
-            (CoreForm::Request, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false, Primitives::Requests),
+            (CoreForm::Intrinsic, &[name, ref args @ ..]) => intrinsic(self, stx, name, args.to_vec(), false),
             // `(table (key value ...))` makes a table of the keys and values, each of which is an expression. The reader writes `rg/table` for `{key value ...}`.
             (CoreForm::Table, &[entries]) => {
                 let entries = self.proper(entries)?;
@@ -138,8 +133,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StringInterpolate), operands, this.position(stx))))
                 })
             }
-            (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Intrinsics),
-            (CoreForm::ApplyRequest, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true, Primitives::Requests),
+            (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true),
             // `(loop name ((var init) ...) body ...)` runs its body again and again. Each `var` starts bound to its `init`. `(break name)` leaves
             // the loop of that name. `(continue name value ...)` starts its next round with one value for each variable, and `(continue name)`
             // or the end of the body starts it with their current values.
@@ -637,37 +631,12 @@ pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: St
     })
 }
 
-/// The primitives that a form can name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Primitives {
-    /// Intrinsics, machine operations and host calls, for `rg/intr`.
-    Intrinsics,
-    /// Requests, for `rg/req`.
-    Requests,
-}
-
-impl Primitives {
-    /// Returns whether a form can name `prim`.
-    fn names(self, prim: Prim) -> bool {
-        matches!((self, prim), (Primitives::Intrinsics, Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Host { .. }) | (Primitives::Requests, Prim::Request(_)))
-    }
-
-    /// Returns the error for a name that a form cannot name.
-    fn unknown(self) -> ExpandErrorKind {
-        match self {
-            Primitives::Requests => ExpandErrorKind::UnknownRequest,
-            Primitives::Intrinsics => ExpandErrorKind::UnknownIntrinsic,
-        }
-    }
-}
-
-/// Expands a call of the primitive `name`, for `rg/intr` and `rg/req` and the forms that apply them. `kinds` says what the form can name.
-fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>, spread: bool, kinds: Primitives) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+/// Expands a call of the primitive `name`, for `rg/intr` and the form that applies it.
+fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>, spread: bool) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if !this.is_id(name) {
         return Err(this.error(ExpandErrorKind::BadSyntax, name));
     }
-    let found = this.primitive(name)?;
-    let Some(prim) = found.filter(|&prim| kinds.names(prim)) else { return Err(this.error(kinds.unknown(), name)) };
+    let Some(prim) = this.primitive(name)? else { return Err(this.error(ExpandErrorKind::UnknownIntrinsic, name)) };
     // A compiler-only intrinsic is unknown to every source. A form that needs one builds its call itself.
     let hidden = match prim {
         Prim::Intrinsic(found) => found.is_compiler_only(),
@@ -676,7 +645,7 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
         _ => false,
     };
     if hidden {
-        return Err(this.error(kinds.unknown(), name));
+        return Err(this.error(ExpandErrorKind::UnknownIntrinsic, name));
     }
     if spread && let Prim::Request(found) = prim
         && !found.spreads()

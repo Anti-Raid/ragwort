@@ -12,7 +12,7 @@
     (let* ((_ (before))
             (outside (rg/intr winders))
             (_ (rg/intr set-winders! (rg/intr cons (rg/intr make-winder before after) outside)))
-            (results (rg/req collect thunk))
+            (results (rg/intr collect thunk))
             (_ (rg/intr set-winders! outside)))
       (after)
       (rg/intr/apply values results))))

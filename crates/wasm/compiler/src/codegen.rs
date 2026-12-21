@@ -1475,7 +1475,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             | Request::DebugTraceback,
         ) => {
             if spread {
-                // The expander rejects these in `rg/req/apply`, and no pass makes a spread call of one.
+                // The expander rejects these in `rg/intr/apply`, and no pass makes a spread call of one.
                 Err(CompileError::InvalidIrFound("a spread request that cannot be spread"))
             } else {
                 Ok(())
