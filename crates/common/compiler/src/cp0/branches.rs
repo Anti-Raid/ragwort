@@ -276,7 +276,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let id = self.supply.fresh_lambda();
                 let params = self.src.list(Vec::<Var>::new());
                 let clauses = self.src.list([Clause { optional: 0, params, rest: None, body: expr }]);
-                let fun = self.src.function(Function { id, clauses });
+                let fun = self.src.function(Function { id, clauses, join: true });
                 let join = self.supply.fresh_var();
                 then.extend(self.body_tasks(fun));
                 then.push(Task::Function(fun));

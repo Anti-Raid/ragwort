@@ -87,7 +87,6 @@ enum Extra {
     ClosureSet,
     ClosureGet,
     RootWindow,
-    IntrinsicApply,
     ApplySpread,
     SetWinders,
     Running,
@@ -102,12 +101,11 @@ enum Extra {
 }
 
 impl Extra {
-    const ALL: [Extra; 16] = [
+    const ALL: [Extra; 15] = [
         Extra::MakeCaseClosure,
         Extra::ClosureSet,
         Extra::ClosureGet,
         Extra::RootWindow,
-        Extra::IntrinsicApply,
         Extra::ApplySpread,
         Extra::SetWinders,
         Extra::Running,
@@ -127,7 +125,6 @@ impl Extra {
             Extra::ClosureSet => "gc_closure_set",
             Extra::ClosureGet => "gc_closure_get",
             Extra::RootWindow => "gc_root_window",
-            Extra::IntrinsicApply => "gc_intrinsic_apply",
             Extra::ApplySpread => "gc_apply_spread",
             Extra::SetWinders => "gc_set_winders",
             Extra::Running => "gc_running",
@@ -148,7 +145,6 @@ impl Extra {
             Extra::ClosureSet => &[ValType::I64, ValType::I32, ValType::I64],
             Extra::ClosureGet | Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
             Extra::RootWindow | Extra::Running => &[],
-            Extra::IntrinsicApply => &[ValType::I32, ValType::I32],
             Extra::ApplySpread => &[ValType::I64, ValType::I64],
             Extra::SetWinders | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
             Extra::RaiseSite => &[ValType::I64, ValType::I32],
@@ -162,7 +158,6 @@ impl Extra {
         match self {
             Extra::MakeCaseClosure
             | Extra::ClosureGet
-            | Extra::IntrinsicApply
             | Extra::Running
             | Extra::MakeCoroutine
             | Extra::ErrorIrritants

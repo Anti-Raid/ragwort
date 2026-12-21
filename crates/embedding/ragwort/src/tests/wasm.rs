@@ -180,6 +180,48 @@ fn an_inline_car_failure_names_car_and_its_argument() {
     assert!(wasm_message.contains("car") && wasm_message.contains('5'), "{wasm_message}");
 }
 
+/// A prelude procedure whose `else` cp0 moved into a join keeps its inlined frame and the caller's line when that `else` raises, on
+/// both back ends: the join runs in the frame of the code around it.
+#[test]
+fn a_raise_in_an_inlined_branch_join_keeps_its_frames() {
+    let source = "(require scheme)\n(max 1 'a)";
+    let wasm = wasm();
+    let Err(Error::Raised { message: wasm_message, .. }) = wasm.run("main", &[("main.rg", source)], &[]) else { panic!("a raise on wasm") };
+    let vm = Ragwort::new(VM_BUNDLE.with(Rc::clone), LIMITS).expect("a VM runtime starts");
+    let Err(Error::Raised { message: vm_message, .. }) = ModuleBuilder::new("main").file("main.rg", source).run(&vm) else { panic!("a raise on the VM") };
+    for message in [&wasm_message, &vm_message] {
+        assert!(message.contains("\n  in max [inlined] (scheme/number:") && message.ends_with("\n  at main.rg:2"), "{message}");
+    }
+}
+
+#[test]
+fn spread_intrinsic_calls_agree_with_the_vm() {
+    let vm = Ragwort::new(VM_BUNDLE.with(Rc::clone), LIMITS).expect("a VM runtime starts");
+    let values = [
+        ("(apply + '(1 2 3 4))", 10),
+        ("(apply + 1 2 '(3 4))", 10),
+        ("(rg/intr/apply + 1 '(2 3))", 6),
+        ("(string-length (apply string-append (list \"ab\" \"c\" \"def\")))", 6),
+        ("(apply max 3 '(9 2))", 9),
+        ("(apply + '())", 0),
+    ];
+    for (expression, expected) in values {
+        let source = format!("(require scheme) {expression}");
+        let (_, wasm_value) = wasm().run("main", &[("main.rg", &source)], &[]).unwrap();
+        let (_, vm_value) = ModuleBuilder::new("main").file("main.rg", source.clone()).run(&vm).unwrap();
+        assert_eq!(wasm_value, Shown::Value(Value::Integer(expected)), "{expression}");
+        assert_eq!(vm_value, Value::Integer(expected), "{expression}");
+    }
+    // An improper list, a last argument that is no list, and a wrong argument among the list's elements raise the same error on
+    // both back ends.
+    for expression in ["(apply + 1 '(2 . 3))", "(apply + 1 'x)", "(apply + 1 '(2 a))", "(rg/intr/apply string-append \"a\" '(1))"] {
+        let source = format!("(require scheme) {expression}");
+        let Err(Error::Raised { message: wasm_message, .. }) = wasm().run("main", &[("main.rg", &source)], &[]) else { panic!("a raise on wasm: {expression}") };
+        let Err(Error::Raised { message: vm_message, .. }) = ModuleBuilder::new("main").file("main.rg", source.clone()).run(&vm) else { panic!("a raise on the VM: {expression}") };
+        assert_eq!(first_line(&wasm_message), first_line(&vm_message), "{expression}");
+    }
+}
+
 #[test]
 fn procedural_macros_and_datatypes_run_on_both_back_ends() {
     // A module-local `syntax-case` macro, one that calls `define-for-syntax` code, and `define-datatype` with `cases`, whose

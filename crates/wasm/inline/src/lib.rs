@@ -487,21 +487,11 @@ impl FastPaths {
     /// The values in locals `kept` go below the arguments, so the collection keeps them too, and `sp` is lowered past them
     /// after the call. See [`FastPaths::keep`].
     pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32]) {
-        let slots = kept.len() + args.len();
-        let bytes = (slots * 8) as i32;
         code.block(BlockType::Result(ValType::I64));
-        // `scratch` holds `sp`, read again after a growth moved the segment.
-        code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
-        code.local_get(self.scratch).i32_const(bytes).i32_add().global_get(self.window).i32_load(self.window_field(WINDOW_END)).i32_gt_u();
-        code.if_(BlockType::Empty);
-        code.i32_const(slots as i32).call(self.function(Import::StackGrow)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
-        code.i64_const(ERROR_SENTINEL).br(2).end();
-        code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
-        code.end();
-        for (position, local) in (0..).zip(kept.iter().chain(args)) {
-            code.local_get(self.scratch).local_get(*local).i64_store(self.memarg(position * 8));
-        }
-        code.global_get(self.window).local_get(self.scratch).i32_const(bytes).i32_add().i32_store(self.window_field(WINDOW_SP));
+        let mut values = Vec::with_capacity(kept.len() + args.len());
+        values.extend_from_slice(kept);
+        values.extend_from_slice(args);
+        self.push(code, &values);
         let count = args.len() as i32;
         code.i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic));
         self.lower_past(code, kept);
@@ -517,16 +507,27 @@ impl FastPaths {
         if kept.is_empty() {
             return;
         }
-        let bytes = (kept.len() * 8) as i32;
         code.block(BlockType::Result(ValType::I64));
+        self.push(code, kept);
+    }
+
+    /// Stores the values in locals `values` at `sp` and raises `sp` past them, growing the segment first when it has no room.
+    /// It is emitted directly inside a block that leaves an `i64`: if `gc_stack_grow` fails, that block leaves the sentinel,
+    /// with its error. Afterwards `scratch` holds the address of the first value, read again after a growth moved the segment.
+    /// With no values it only reads `sp` into `scratch`. Every call that passes values on the stack pushes them this way.
+    pub fn push(&self, code: &mut InstructionSink<'_>, values: &[u32]) {
         code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
+        if values.is_empty() {
+            return;
+        }
+        let bytes = (values.len() * 8) as i32;
         code.local_get(self.scratch).i32_const(bytes).i32_add().global_get(self.window).i32_load(self.window_field(WINDOW_END)).i32_gt_u();
         code.if_(BlockType::Empty);
-        code.i32_const(kept.len() as i32).call(self.function(Import::StackGrow)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.i32_const(values.len() as i32).call(self.function(Import::StackGrow)).i32_const(0).i32_lt_s().if_(BlockType::Empty);
         code.i64_const(ERROR_SENTINEL).br(2).end();
         code.global_get(self.window).i32_load(self.window_field(WINDOW_SP)).local_set(self.scratch);
         code.end();
-        for (position, local) in (0..).zip(kept) {
+        for (position, local) in (0..).zip(values) {
             code.local_get(self.scratch).local_get(*local).i64_store(self.memarg(position * 8));
         }
         code.global_get(self.window).local_get(self.scratch).i32_const(bytes).i32_add().i32_store(self.window_field(WINDOW_SP));

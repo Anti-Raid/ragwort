@@ -611,8 +611,9 @@ impl Runtime {
 }
 
 /// Unpacks the last of `count` slots below `Window.sp` as a proper Scheme list onto the running segment, growing the
-/// segment if needed, and returns the new total slot count. Returns `i32::MIN` (with `REFUSED = Fault::ImproperList`) if
-/// the last slot is not a proper list, or a negative status code on a fatal error.
+/// segment if needed, and returns the new total slot count. On a failure it pops the `count` slots, so `sp` is where it was
+/// before they were pushed, and returns a negative value with the failure in the last-error word: `-1`, the refused fault, with
+/// `REFUSED = Fault::ImproperList`, if the last slot is not a proper list, or the status of a fatal error.
 pub fn stack_spread(count: u32) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
@@ -639,8 +640,7 @@ pub fn stack_spread(count: u32) -> i32 {
             }
             if at != Value::NULL {
                 records::set_refused(Fault::ImproperList);
-                set_last_error(OK);
-                return Ok(i32::MIN);
+                return Err(REFUSED_SPREAD);
             }
             let leading = count - 1;
             let total = leading.checked_add(items.len()).ok_or(ERR_OUT_OF_BOUNDS)?;
@@ -658,12 +658,27 @@ pub fn stack_spread(count: u32) -> i32 {
             stacks.window.sp.set(stacks.window.base.get() + needed_end * SLOT);
             i32::try_from(total).map_err(|_| ERR_OUT_OF_BOUNDS)
         });
+        // A failure leaves `sp` past the pushed slots, in the segment that the window shows even when it grew, so popping them
+        // puts `sp` back where the caller found it.
+        if result.is_err()
+            && let Ok(used) = stacks.used()
+            && used >= count as usize
+        {
+            stacks.pop(count as usize);
+        }
         match result {
-            Ok(i32::MIN) => i32::MIN,
+            Err(REFUSED_SPREAD) => {
+                set_last_error(REFUSED_SPREAD);
+                REFUSED_SPREAD
+            }
             other => report(other),
         }
     })
 }
+
+/// The status that [`stack_spread`] gives for an improper list: the refused fault's code for `gc_raise_fault`, which raises
+/// the fault in `REFUSED`.
+const REFUSED_SPREAD: i32 = -1;
 
 /// Moves to coroutine `co`, which is new or suspended, and returns the byte offset of its top record, which compiled code
 /// returns `value` into. The value is also at the window's `value`. A coroutine that is running or dead raises

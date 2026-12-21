@@ -93,6 +93,8 @@ pub enum StoredBind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub struct StoredFunction {
     pub clauses: Range,
+    /// Whether the function is a branch join that cp0 made: the calls of a join stay calls when the template is integrated.
+    pub join: bool,
 }
 
 /// A clause of a [`StoredFunction`]. Its parameters are locals in [`Inline::vars`].
@@ -187,7 +189,7 @@ impl Inline {
             ids: (1..=count).collect(),
             nodes: nodes.into(),
             vars: (0..params).collect(),
-            functions: Box::new([StoredFunction { clauses: Range { start: 0, len: 1 } }]),
+            functions: Box::new([StoredFunction { clauses: Range { start: 0, len: 1 }, join: false }]),
             clauses: Box::new([StoredClause { optional: 0, params: Range { start: 0, len: params }, rest: None, body: 0 }]),
             locals: params,
             slots: slots.into(),
@@ -274,6 +276,23 @@ impl Inline {
         if !self.frames.is_empty() || self.clauses.len() != 1 {
             return false;
         }
+        self.is_thin(body)
+    }
+
+    /// Returns whether the clause that a call with `count` arguments runs is a thin wrapper, as [`Inline::wraps`] says of a
+    /// template's one clause. A clause of a `case-lambda` can be one, such as the clause of `+` for two arguments.
+    pub fn wraps_call(&self, count: usize) -> bool {
+        if !self.frames.is_empty() {
+            return false;
+        }
+        match self.clause(count) {
+            Some(clause) => self.is_thin(clause.body),
+            None => false,
+        }
+    }
+
+    /// Returns whether `body` is one operation of parameters, constants and module variables, or a `raise`.
+    fn is_thin(&self, body: u32) -> bool {
         match self.nodes[body as usize] {
             Stored::Intrinsic(Prim::Request(Request::Raise), _) => true,
             Stored::Intrinsic(_, args) | Stored::ApplyIntrinsic(_, args) => {

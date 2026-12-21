@@ -123,7 +123,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let id = self.supply.fresh_lambda();
         self.names.copy(self.out[fun].id, id);
         let clauses = self.src.list(clauses);
-        self.src.function(Function { id, clauses })
+        self.src.function(Function { id, clauses, join: self.out[fun].join })
     }
 
     /// Returns the fresh variable of `var`, or `var` if the copied code does not bind it.

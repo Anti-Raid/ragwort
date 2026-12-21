@@ -25,47 +25,32 @@
 (define char=?
   (case-lambda
     ((a b)
-     (if (rg/intr char? a)
-         (if (rg/intr char? b)
-             (rg/intr eq? a b)
-             (rg/intr char=? a b))
-         (rg/intr char=? a b)))
+     (cond ((and (rg/intr char? a) (rg/intr char? b)) (rg/intr eq? a b))
+           (else (rg/intr char=? a b))))
     ((a . cs) (rg/intr/apply char=? a cs))))
 (define char<?
   (case-lambda
     ((a b)
-     (if (rg/intr char? a)
-         (if (rg/intr char? b)
-             (rg/intr < (rg/intr char->integer a) (rg/intr char->integer b))
-             (rg/intr char<? a b))
-         (rg/intr char<? a b)))
+     (cond ((and (rg/intr char? a) (rg/intr char? b)) (rg/intr < (rg/intr char->integer a) (rg/intr char->integer b)))
+           (else (rg/intr char<? a b))))
     ((a . cs) (rg/intr/apply char<? a cs))))
 (define char>?
   (case-lambda
     ((a b)
-     (if (rg/intr char? a)
-         (if (rg/intr char? b)
-             (rg/intr > (rg/intr char->integer a) (rg/intr char->integer b))
-             (rg/intr char>? a b))
-         (rg/intr char>? a b)))
+     (cond ((and (rg/intr char? a) (rg/intr char? b)) (rg/intr > (rg/intr char->integer a) (rg/intr char->integer b)))
+           (else (rg/intr char>? a b))))
     ((a . cs) (rg/intr/apply char>? a cs))))
 (define char<=?
   (case-lambda
     ((a b)
-     (if (rg/intr char? a)
-         (if (rg/intr char? b)
-             (rg/intr <= (rg/intr char->integer a) (rg/intr char->integer b))
-             (rg/intr char<=? a b))
-         (rg/intr char<=? a b)))
+     (cond ((and (rg/intr char? a) (rg/intr char? b)) (rg/intr <= (rg/intr char->integer a) (rg/intr char->integer b)))
+           (else (rg/intr char<=? a b))))
     ((a . cs) (rg/intr/apply char<=? a cs))))
 (define char>=?
   (case-lambda
     ((a b)
-     (if (rg/intr char? a)
-         (if (rg/intr char? b)
-             (rg/intr >= (rg/intr char->integer a) (rg/intr char->integer b))
-             (rg/intr char>=? a b))
-         (rg/intr char>=? a b)))
+     (cond ((and (rg/intr char? a) (rg/intr char? b)) (rg/intr >= (rg/intr char->integer a) (rg/intr char->integer b)))
+           (else (rg/intr char>=? a b))))
     ((a . cs) (rg/intr/apply char>=? a cs))))
 
 ; More procedures on characters and strings, beyond the basic ones above.

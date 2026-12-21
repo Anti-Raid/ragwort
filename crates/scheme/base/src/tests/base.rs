@@ -4063,7 +4063,9 @@ fn a_host_matches_on_what_was_raised() {
         assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: wrong number of arguments (expected 2, got 1)");
     });
     reported("(-)", |mc, report| {
-        assert_eq!(ragwort_printer_scheme::render(mc, &report, usize::MAX), "error: -: wrong number of arguments (expected at least 1, got 0)");
+        // `-` is a `case-lambda` of the prelude, and a call with no arguments is integrated by a trial, so the trace has its frame.
+        let rendered = ragwort_printer_scheme::render(mc, &report, usize::MAX);
+        assert!(rendered.starts_with("error: -: wrong number of arguments (expected at least 1, got 0)\n  in - [inlined] (scheme/number:"), "{rendered}");
     });
     // A receiving call reports how many values it passed to its consumer.
     reported("(define three (car (list (lambda () (values 1 2 3))))) (define (f a b) a) (+ 1 (call-with-values three f))", |mc, report| {

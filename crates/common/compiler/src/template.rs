@@ -186,7 +186,7 @@ impl<'id, 'gc> Made<'_, 'id, 'gc> {
     /// Numbers function `fun` and schedules its clauses.
     fn function(&mut self, fun: Fun<'id>) -> Option<u32> {
         let number = self.lists.functions.len() as u32;
-        self.lists.functions.push(StoredFunction { clauses: Range::default() });
+        self.lists.functions.push(StoredFunction { clauses: Range::default(), join: self.tree[fun].join });
         self.functions.push((number, fun));
         Some(number)
     }
@@ -606,7 +606,8 @@ impl<'i> Walk<'i> {
                 todo.push((callee, in_lambda));
                 todo.extend(self.inline.ids[args.indices()].iter().map(|&arg| (arg, in_lambda)));
             }
-            Stored::Lambda(member) => self.bodies(member, true, todo),
+            // A branch join runs in its caller's frame, so its code keeps the place of the code around it.
+            Stored::Lambda(member) => self.bodies(member, in_lambda || !self.inline.functions[member as usize].join, todo),
             Stored::Intrinsic(_, args) | Stored::ApplyIntrinsic(_, args) => todo.extend(self.inline.ids[args.indices()].iter().map(|&arg| (arg, in_lambda))),
         }
     }
@@ -626,7 +627,7 @@ impl<'s, 'gc> Copy<'_, 's, 'gc> {
         let id = self.supply.fresh_lambda();
         made.push(id);
         let clauses = self.src.list(clauses);
-        self.src.function(Function { id, clauses })
+        self.src.function(Function { id, clauses, join: inline.functions[function as usize].join })
     }
 
     /// Returns the node that reads module variable `slot` of the template's module.

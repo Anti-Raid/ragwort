@@ -3,9 +3,27 @@
 
 (provide (all-var-defined-out))
 
-(define + (lambda xs (rg/intr/apply + xs)))
-(define - (lambda xs (rg/intr/apply - xs)))
-(define * (lambda xs (rg/intr/apply * xs)))
+; A call of `+`, `-`, `*` or `bitwise-and` with three fixnums adds (or subtracts, multiplies, masks) two at a time, which compiled
+; code does inline and which gives the same answer; with other numbers, three arguments go to the intrinsic directly. Any other
+; count takes the `xs` clause, which cp0 integrates as before, so the results and errors of the intrinsic stay.
+(define +
+  (case-lambda
+    ((x y z)
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr + (rg/intr + x y) z))
+           (else (rg/intr + x y z))))
+    (xs (rg/intr/apply + xs))))
+(define -
+  (case-lambda
+    ((x y z)
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr - (rg/intr - x y) z))
+           (else (rg/intr - x y z))))
+    (xs (rg/intr/apply - xs))))
+(define *
+  (case-lambda
+    ((x y z)
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr * (rg/intr * x y) z))
+           (else (rg/intr * x y z))))
+    (xs (rg/intr/apply * xs))))
 (define / (lambda xs (rg/intr/apply / xs)))
 (define = (lambda (x . xs) (rg/intr/apply = x xs)))
 (define < (lambda (x . xs) (rg/intr/apply < x xs)))
@@ -16,7 +34,12 @@
 (define quotient (lambda (n m) (rg/intr quotient n m)))
 (define remainder (lambda (n m) (rg/intr remainder n m)))
 (define modulo (lambda (n m) (rg/intr modulo n m)))
-(define bitwise-and (lambda ns (rg/intr/apply bitwise-and ns)))
+(define bitwise-and
+  (case-lambda
+    ((x y z)
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z)) (rg/intr bitwise-and (rg/intr bitwise-and x y) z))
+           (else (rg/intr bitwise-and x y z))))
+    (xs (rg/intr/apply bitwise-and xs))))
 (define bitwise-ior (lambda ns (rg/intr/apply bitwise-ior ns)))
 (define bitwise-xor (lambda ns (rg/intr/apply bitwise-xor ns)))
 (define bitwise-not (lambda (n) (rg/intr bitwise-not n)))
@@ -87,26 +110,20 @@
          x
          (rg/intr max x)))
     ((x y)
-     (if (rg/intr fixnum? x)
-         (if (rg/intr fixnum? y)
-             (if (rg/intr < x y)
-                 y
-                 x)
-             (rg/intr max x y))
-         (rg/intr max x y)))
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y))
+            (if (rg/intr < x y)
+                y
+                x))
+           (else (rg/intr max x y))))
     ((x y z)
-     (if (rg/intr fixnum? x)
-         (if (rg/intr fixnum? y)
-             (if (rg/intr fixnum? z)
-                 (let ((xy (if (rg/intr < x y)
-                               y
-                               x)))
-                   (if (rg/intr < xy z)
-                       z
-                       xy))
-                 (rg/intr max x y z))
-             (rg/intr max x y z))
-         (rg/intr max x y z)))
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z))
+            (let ((xy (if (rg/intr < x y)
+                          y
+                          x)))
+              (if (rg/intr < xy z)
+                  z
+                  xy)))
+           (else (rg/intr max x y z))))
     ((x . xs) (rg/intr/apply max x xs))))
 (define min
   (case-lambda
@@ -115,26 +132,20 @@
          x
          (rg/intr min x)))
     ((x y)
-     (if (rg/intr fixnum? x)
-         (if (rg/intr fixnum? y)
-             (if (rg/intr < y x)
-                 y
-                 x)
-             (rg/intr min x y))
-         (rg/intr min x y)))
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y))
+            (if (rg/intr < y x)
+                y
+                x))
+           (else (rg/intr min x y))))
     ((x y z)
-     (if (rg/intr fixnum? x)
-         (if (rg/intr fixnum? y)
-             (if (rg/intr fixnum? z)
-                 (let ((xy (if (rg/intr < y x)
-                               y
-                               x)))
-                   (if (rg/intr < z xy)
-                       z
-                       xy))
-                 (rg/intr min x y z))
-             (rg/intr min x y z))
-         (rg/intr min x y z)))
+     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z))
+            (let ((xy (if (rg/intr < y x)
+                          y
+                          x)))
+              (if (rg/intr < z xy)
+                  z
+                  xy)))
+           (else (rg/intr min x y z))))
     ((x . xs) (rg/intr/apply min x xs))))
 (define abs
   (lambda (x)

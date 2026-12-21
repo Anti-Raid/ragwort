@@ -1584,7 +1584,12 @@ fn imported<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, ragwort_bytecode_vm::object
 }
 
 fn run_to_end<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Result<Value<'gc>, Fault> {
-    let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).unwrap();
+    run_with(mc, thunk, &[])
+}
+
+/// Runs `procedure` with `args` to its end, as [`run_to_end`] runs a thunk.
+fn run_with<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
+    let mut machine = Machine::start(mc, MIN_SEGMENT, procedure, args).unwrap();
     loop {
         match machine.run(mc).unwrap() {
             Outcome::Paused => {}
@@ -1747,6 +1752,73 @@ fn nested_imports_are_integrated() {
         let ops = all_ops(mc, thunk);
         assert!(!ops.iter().any(|op| matches!(op, Op::Call { .. } | Op::TailCall { .. })), "{ops:?}");
         assert_eq!(made_pair(mc, run_to_end(mc, thunk)), Some((fix(5), fix(10))));
+    });
+}
+
+/// A template whose `else` became a branch join keeps the join when a call in another module integrates it: the `else` is written
+/// once, and the join makes no closure.
+#[test]
+fn an_integrated_template_keeps_its_branch_join() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        // (lambda (x) (if (and (pair? x) (pair? (cdr x))) (car (cdr x)) (cons x 1))), as `and` expands.
+        let second_is_pair = prim(Intrinsic::IsPair, vec![prim(Intrinsic::Cdr, vec![var(0)])]);
+        let test = let_(vec![(1, prim(Intrinsic::IsPair, vec![var(0)]))], when(var(1), second_is_pair, var(1)));
+        let second = prim(Car, vec![prim(Intrinsic::Cdr, vec![var(0)])]);
+        let pick = lambda(&[0], None, when(test, second, prim(Cons, vec![var(0), q(1)])));
+        let lib = exporting(mc, vec![("pick", pick, false)]);
+        assert!(ragwort_compiler_interface(mc, lib).get("pick").unwrap().inline.is_some());
+        // (lambda (y) (pick y)): the argument is unknown, so the integrated `if` stays.
+        let user = lambda(&[2], None, call(imported(mc, lib, "pick"), vec![var(2)]));
+        let thunk = Compiler::DEFAULT.compile_core(mc, None, &user).unwrap();
+        let ops = all_ops(mc, thunk);
+        let mut conses = 0;
+        let mut calls = 0;
+        for op in &ops {
+            if called(op) == Some(Cons) {
+                conses += 1;
+            }
+            if matches!(op, Op::Call { .. } | Op::TailCall { .. }) {
+                calls += 1;
+            }
+        }
+        assert_eq!((conses, calls), (1, 0), "{ops:?}");
+        let made = run_to_end(mc, thunk).unwrap();
+        let list = Pairs::new(mc).list(&[fix(1), fix(2)]).unwrap();
+        let picked = run_with(mc, made, &[list]);
+        assert_eq!(picked, Ok(fix(2)));
+        let joined = run_with(mc, made, &[fix(5)]);
+        assert_eq!(made_pair(mc, joined), Some((fix(5), fix(1))));
+    });
+}
+
+/// A branch join keeps a template inside the trial limit: its `else` counts once. Copied into both branches, an `else` of twelve
+/// additions would make the integration score over [`ragwort_common_compiler`]'s limit, and the call would stay a call.
+#[test]
+fn a_template_with_a_branch_join_stays_inside_the_trial_limit() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let mut other = var(0);
+        for _ in 0..12 {
+            other = add(var(0), other);
+        }
+        let second_is_pair = prim(Intrinsic::IsPair, vec![prim(Intrinsic::Cdr, vec![var(0)])]);
+        let test = let_(vec![(1, prim(Intrinsic::IsPair, vec![var(0)]))], when(var(1), second_is_pair, var(1)));
+        let second = prim(Car, vec![prim(Intrinsic::Cdr, vec![var(0)])]);
+        let pick = lambda(&[0], None, when(test, second, other));
+        let lib = exporting(mc, vec![("pick", pick, false)]);
+        let user = lambda(&[2], None, call(imported(mc, lib, "pick"), vec![var(2)]));
+        let thunk = Compiler::DEFAULT.compile_core(mc, None, &user).unwrap();
+        let ops = all_ops(mc, thunk);
+        let mut calls = 0;
+        for op in &ops {
+            if matches!(op, Op::Call { .. } | Op::TailCall { .. }) {
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 0, "{ops:?}");
+        let made = run_to_end(mc, thunk).unwrap();
+        assert_eq!(run_with(mc, made, &[fix(2)]), Ok(fix(26)));
     });
 }
 

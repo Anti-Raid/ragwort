@@ -16,7 +16,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_intrinsic_apply`, `gc_apply_spread`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `ragwort.host_call`, and typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_closure_get`, `gc_root_window`, `gc_apply_spread`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `ragwort.host_call`, and typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
 **Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps for the lifetime of the runtime (so closures created by a form never alias a reused root slot):
 
@@ -70,7 +70,7 @@ is. The loader reads `#<void>` for it from the program vector, makes every const
 
 The code stores values only where a call may collect, and only on that call's path:
 
-- `gc_intrinsic` and `gc_intrinsic_apply`: the values go just below the arguments, with one check for room.
+- `gc_intrinsic`, including a spread intrinsic call (`gc_stack_spread`, then `gc_intrinsic`): the values go just below the arguments, with one check for room.
 - The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`) and of inline table reads (`gc_table_get_hinted`). The fast paths store nothing.
 - `gc_make_case_closure`, `gc_running`, `gc_make_coroutine` and `gc_error_irritants`.
 - Each call of a native function, whose own calls may collect.
@@ -226,7 +226,7 @@ raise that left it.
 compiled code makes next; the error object then names them, as the bytecode back end's does. `gc_error_who` and
 `gc_error_irritants` read them as `error-object-who` and `error-object-irritants` do. `gc_car` and `gc_cdr`, the slow paths of compiled code's
 inline `car` and `cdr`, keep their blame the same way: a `car` of a value that is no pair raises an error that names `car` and
-the value. A spread intrinsic call (`gc_intrinsic_apply`) keeps the elements of its last argument as irritants, not the list. An
+the value. A spread intrinsic call keeps the elements of its last argument as irritants, not the list: `gc_stack_spread` puts them on the stack in its place, and `gc_intrinsic` blames the arguments it got. An
 intrinsic that runs for its first argument, such as `wrong-type`, is blamed on that argument when it is a symbol, or a pair
 whose head is one: `(wrong-type 'cadr x)` raises an error that names `cadr` with `x` as its irritant. Library procedures
 written in Scheme raise their argument faults this way.

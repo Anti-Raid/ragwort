@@ -4,7 +4,6 @@ use std::cell::{Cell, RefCell};
 
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
-use ragwort_common_types::pair::Pair;
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::{Fault, Fuel};
 use ragwort_common_intrinsics::{Intrinsic, IntrinsicBackend, ValueFns};
@@ -40,26 +39,6 @@ fn note_origin(op: u32, arguments: &[Cell<u64>]) {
     }
     let origin = u16::try_from(op).ok().map(|op| (op, bits));
     LAST_ORIGIN.with(|last| *last.borrow_mut() = origin);
-}
-
-/// Notes that spread intrinsic `op` failed on the argument bits `arguments`, whose last is a list: its elements are noted in its
-/// place, so the irritants are the arguments that the intrinsic got, as on the VM. A list that ends improperly stops there.
-fn note_spread_origin<'gc>(mc: &Mutation<'gc>, op: u32, arguments: &[Cell<u64>]) {
-    let Some((last, leading)) = arguments.split_last() else {
-        note_origin(op, arguments);
-        return;
-    };
-    let mut bits = Vec::with_capacity(arguments.len());
-    for argument in leading {
-        bits.push(argument.get());
-    }
-    let mut tail = Value::from_bits(last.get());
-    while let Some(pair) = Pair::of(tail) {
-        bits.push(pair.head(mc).to_bits());
-        tail = pair.tail(mc);
-    }
-    let origin = u16::try_from(op).ok().map(|op| (op, bits));
-    LAST_ORIGIN.with(|origin_cell| *origin_cell.borrow_mut() = origin);
 }
 
 /// Notes that `intrinsic`, which compiled code runs inline with a runtime call as its slow path, failed with `fault` on the
@@ -140,36 +119,6 @@ pub fn intrinsic(op: u32, count: u32) -> u64 {
     })
 }
 
-/// Runs intrinsic number `op` with `count - 1` leading arguments and a final proper list argument unpacked from the
-/// top `count` slots below `sp` of the running segment, popping all `count` slots.
-pub fn intrinsic_apply(op: u32, count: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let count = count as usize;
-        let in_use = rt.stacks.used().unwrap_or(0);
-        if count == 0 || count > in_use {
-            Failed::Status(ERR_OUT_OF_BOUNDS).report();
-            return ERROR_SENTINEL;
-        }
-        let mut result = rt.run_intrinsic_apply(op, count);
-        if let Some(status) = crate::hosted::failure() {
-            result = Err(Failed::Status(status));
-        }
-        rt.stacks.pop(count);
-        rt.pause_if_due();
-        match result {
-            Ok(bits) => {
-                LAST_FAULT.set(None);
-                set_last_error(OK);
-                bits
-            }
-            Err(failed) => {
-                failed.report();
-                ERROR_SENTINEL
-            }
-        }
-    })
-}
-
 /// Reports `fault` as the failure of a runtime call, for the last-error word and [`take_origin`], as a failed intrinsic does.
 pub(crate) fn report_fault(fault: Fault) {
     LAST_ORIGIN.with(|last| *last.borrow_mut() = None);
@@ -223,69 +172,6 @@ impl Runtime {
         // The operation did not ask before it allocated, so the next call asks for what it took.
         note_allocated(allocated);
         result.map_err(Failed::Fault)
-    }
-
-    /// Runs one spread intrinsic on the top `count` slots below `sp`, where the last slot is a list.
-    fn run_intrinsic_apply(&mut self, op: u32, count: usize) -> Result<u64, Failed> {
-        let number = u16::try_from(op).map_err(|_| Failed::Fault(Fault::Malformed))?;
-        let intrinsic = Intrinsic::from_u16(number).ok_or(Failed::Fault(Fault::Malformed))?;
-        let asked = self.arena.mutate(|mc| room(mc, SMALL));
-        if asked == Err(ERR_NEEDS_COLLECTION) {
-            self.collect_for_call().map_err(Failed::Status)?;
-        }
-        let Runtime { arena, stacks, .. } = self;
-        let (result, allocated) = arena.mutate(|mc| {
-            let before = mc.made();
-            let mut result = match stacks.arguments(mc, count) {
-                Ok((segment, first)) => {
-                    let result = Runtime::call_value_apply(mc, intrinsic, segment, first, count);
-                    if result.is_err()
-                        && let Some(arguments) = segment.item_slots::<slot::u64>(mc).words().get(first..first + count)
-                    {
-                        note_spread_origin(mc, op, arguments);
-                    }
-                    result
-                }
-                Err(_) => Err(Fault::Malformed),
-            };
-            if crate::hosted::settle_work(mc).is_err() {
-                result = Err(Fault::OutOfFuel);
-            }
-            (result, mc.made().saturating_sub(before))
-        });
-        note_allocated(allocated);
-        result.map_err(Failed::Fault)
-    }
-
-    /// Calls `intrinsic` on the `count - 1` leading slots of `segment` followed by the elements of the list in the last slot.
-    fn call_value_apply<'gc>(
-        mc: &Mutation<'gc>,
-        intrinsic: Intrinsic,
-        segment: Gc<'gc, Segment>,
-        first: usize,
-        count: usize,
-    ) -> Result<u64, Fault> {
-        let words = segment.item_slots::<slot::u64>(mc).words();
-        let slots = words.get(first..first + count).ok_or(Fault::Malformed)?;
-        let leading = count - 1;
-        let mut args = ScratchVec::new(mc);
-        args.reserve(leading).map_err(|_| Fault::OutOfMemory)?;
-        for word in &slots[..leading] {
-            args.push(Value::from_bits(word.get())).map_err(|_| Fault::OutOfMemory)?;
-        }
-        let mut tail = Value::from_bits(slots[leading].get());
-        while let Some(pair) = Pair::of(tail) {
-            mc.spend_work(1).map_err(|_| Fault::OutOfFuel)?;
-            args.push(pair.head(mc)).map_err(|_| Fault::OutOfMemory)?;
-            tail = pair.tail(mc);
-        }
-        if tail != Value::NULL {
-            return Err(Fault::ImproperList);
-        }
-        if !intrinsic.def().takes(args.len()) {
-            return Err(Fault::Arity);
-        }
-        Runtime::metered(mc, intrinsic.fns::<WasmBackend>(), &args)
     }
 
     /// Returns the entry points of intrinsic number `op`, which takes `count` arguments.

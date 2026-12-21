@@ -131,7 +131,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 let id = supply.fresh_lambda();
                 names.copy(lambda, id);
                 let clauses = self.list([clause]);
-                let fun = self.function(Function { id, clauses });
+                let fun = self.function(Function { id, clauses, join: false });
                 candidate.parts.push((supply.fresh_var(), fun));
             }
         }

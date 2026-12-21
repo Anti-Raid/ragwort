@@ -210,7 +210,7 @@ impl<'s> Counts<'s> {
                     if let Node::Ref(var) = src[function] {
                         let entry = uses.entry(var).or_default();
                         entry.valid_calls += 1;
-                        entry.call_arity = src[args].len();
+                        entry.agree(Some(src[args].len()), 1);
                     }
                 }
                 Node::Let(binds, _) => {
@@ -957,7 +957,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             clauses.push(Clause { optional: clause.optional, params, rest: clause.rest, body });
         }
         let clauses = self.out.list(clauses);
-        self.out.function(Function { id: self.src[fun].id, clauses })
+        self.out.function(Function { id: self.src[fun].id, clauses, join: self.src[fun].join })
     }
 
     fn restore(&mut self, var: Var, prev: Option<Subst<'d, 'gc>>) {
@@ -1029,9 +1029,21 @@ impl<'x> L2<'x, '_> {
 struct UseStats {
     total: usize,
     valid_calls: usize,
-    call_arity: usize,
+    /// The number of arguments that every call passes, or `None` if the calls differ or there are none.
+    call_arity: Option<usize>,
     /// Whether the variable is a dispatcher or a dispatcher's target (see [`L2::mark_targets`]).
     kept: bool,
+}
+
+impl UseStats {
+    /// Records that `calls` more calls, all passing `arity` arguments, were counted; `valid_calls` already includes them.
+    fn agree(&mut self, arity: Option<usize>, calls: usize) {
+        if self.valid_calls == calls {
+            self.call_arity = arity;
+        } else if self.call_arity != arity {
+            self.call_arity = None;
+        }
+    }
 }
 
 impl<'gc> Cp0<'_, '_, '_, '_, 'gc> {

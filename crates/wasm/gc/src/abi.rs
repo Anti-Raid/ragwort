@@ -174,7 +174,6 @@ exports! {
     fn gc_object_tag(bits: value) -> i32 = crate::object_tag;
     fn gc_kind_of(bits: u64) -> i32 = crate::kind_of;
     fn gc_intrinsic(op: u32, count: u32) -> value = crate::intrinsics::intrinsic;
-    fn gc_intrinsic_apply(op: u32, count: u32) -> value = crate::intrinsics::intrinsic_apply;
     fn gc_last_fault() -> i32 = crate::intrinsics::last_fault;
     fn gc_tag_box() -> i32 = crate::control::tag_box;
     fn gc_tag_closure() -> i32 = crate::control::tag_closure;

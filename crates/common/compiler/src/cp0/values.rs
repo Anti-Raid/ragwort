@@ -135,7 +135,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             let params = self.src.list(params);
             let clauses = self.src.list([Clause { optional: 0, params, rest: None, body: rest }]);
-            let fun = self.src.function(Function { id, clauses });
+            let fun = self.src.function(Function { id, clauses, join: false });
             let join = self.supply.fresh_var();
             then.extend(self.body_tasks(fun));
             then.extend([Task::Function(fun), Task::Joined { join, count, end }]);

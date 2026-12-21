@@ -43,7 +43,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 && stats.valid_calls == 1
                 && !stats.kept
                 && self.passes.contains(Cp0Passes::BETA)
-                && self.src.chosen(fun, stats.call_arity).is_some()
+                && let Some(arity) = stats.call_arity
+                && self.src.chosen(fun, arity).is_some()
             {
                 self.single_use.insert(var, (fun, operand));
                 return;
@@ -64,14 +65,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
-    /// Returns whether a variable bound to `fun` with use counts `stats` is a join: `fun` takes no parameters, and every use of the
-    /// variable is a call with no arguments, at least two of them.
+    /// Returns whether a variable bound to `fun` with use counts `stats` is a join: `fun` is marked as a branch join (see
+    /// [`Function::join`]), and every use of the variable is a call, at least two of them. A join left with one call is integrated as
+    /// any procedure called once.
     fn is_join(&self, fun: Fun<'s>, stats: UseStats) -> bool {
-        let clauses = &self.src[self.src[fun].clauses];
-        if clauses.len() != 1 || !self.src[clauses[0].params].is_empty() || clauses[0].rest.is_some() {
-            return false;
-        }
-        stats.total >= 2 && stats.valid_calls == stats.total && stats.call_arity == 0
+        self.src[fun].join && stats.total >= 2 && stats.valid_calls == stats.total
     }
 
     /// Records the optimized binding `var = init` in the innermost `let` frame and registers any newly learned value facts.

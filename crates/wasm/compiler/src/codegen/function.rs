@@ -17,7 +17,7 @@ use ragwort_wasm_inline::Import;
 use ragwort_wasm_layout::{
     ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
     ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, RecordKind, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
-    WINDOW_BASE, WINDOW_END, WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES, WINDOW_WINDERS,
+    WINDOW_BASE, WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES, WINDOW_WINDERS,
     objects::{WasmContinuation, WasmWinder},
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
@@ -761,25 +761,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
 
         // Untyped segment path (`ragwort.host_call(index, base_slot, count) -> status`).
-        let bytes = (args.len() * 8) as i32;
         let scratch = self.convention.paths.scratch;
         let window = self.convention.paths.window;
-        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
-        if !args.is_empty() {
-            code.local_get(scratch)
-                .i32_const(bytes)
-                .i32_add()
-                .global_get(window)
-                .i32_load(self.memarg32(u64::from(WINDOW_END)))
-                .i32_gt_u();
-            code.if_(BlockType::Empty);
-            code.i32_const(args.len() as i32)
-                .call(self.convention.paths.imports[Import::StackGrow as usize])
-                .local_set(self.status);
-            self.raise_on_negative(code, self.status);
-            code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
-            code.end();
-        }
+        // The block leaves the sentinel if the segment had no room and could not grow; the error is in the last-error word.
+        code.block(BlockType::Result(ValType::I64));
+        self.convention.paths.push(code, &self.locals_of(args));
+        code.i64_const(0).end();
+        code.i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        self.raise_status(code, READ_LAST_ERROR);
+        code.end();
         // Record `base_slot = (sp - base) >> 3` in `index_local` (survives segment growth).
         code.local_get(scratch)
             .global_get(window)
@@ -788,39 +778,16 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             .i32_const(3)
             .i32_shr_u()
             .local_set(self.index_local);
-        for (position, arg) in (0..).zip(args) {
-            code.local_get(scratch).local_get(self.local(*arg)).i64_store(self.memarg64(position * 8));
-        }
-        code.global_get(window)
-            .local_get(scratch)
-            .i32_const(bytes)
-            .i32_add()
-            .i32_store(self.memarg32(u64::from(WINDOW_SP)));
         if spread {
-            code.i32_const(args.len() as i32).call(Extra::StackSpread.index()).local_set(self.status);
-            code.local_get(self.status).i32_const(0).i32_lt_s().if_(BlockType::Empty);
-            // Restore `sp` to `base_slot` before raising `ImproperList` (`i32::MIN`) or a fatal error.
-            code.global_get(window)
-                .global_get(window)
-                .i32_load(self.memarg32(u64::from(WINDOW_BASE)))
-                .local_get(self.index_local)
-                .i32_const(3)
-                .i32_shl()
-                .i32_add()
-                .i32_store(self.memarg32(u64::from(WINDOW_SP)));
-            code.local_get(self.status).i32_const(i32::MIN).i32_eq().if_(BlockType::Empty);
+            // A failure pops the pushed slots and leaves its error in the last-error word: the refused fault for an improper
+            // list, or the status of a fatal error.
+            code.i32_const(args.len() as i32).call(Extra::StackSpread.index()).local_tee(self.status);
+            code.i32_const(0).i32_lt_s().if_(BlockType::Empty);
             if tail {
                 self.push_guard_records(code);
             }
-            code.i32_const(-1);
+            self.convention.paths.last_error(code);
             self.convention.control_call(code, Control::RaiseFault);
-            code.else_();
-            if tail {
-                self.push_guard_records(code);
-            }
-            code.i32_const(0).local_get(self.status).i32_sub();
-            self.convention.control_call(code, Control::RaiseFault);
-            code.end();
             code.end();
         } else {
             code.i32_const(args.len() as i32).local_set(self.status);
@@ -1009,22 +976,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if spread {
             kind |= 4;
         }
-        let bytes = (args.len() * 8) as i32;
-        let scratch = self.convention.paths.scratch;
-        let window = self.convention.paths.window;
         self.convention.paths.keep(code, &self.keep);
         code.block(BlockType::Result(ValType::I64));
-        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
-        code.local_get(scratch).i32_const(bytes).i32_add().global_get(window).i32_load(self.memarg32(u64::from(WINDOW_END))).i32_gt_u();
-        code.if_(BlockType::Empty);
-        code.i32_const(args.len() as i32).call(self.convention.paths.imports[Import::StackGrow as usize]).i32_const(0).i32_lt_s().if_(BlockType::Empty);
-        code.i64_const(ERROR_SENTINEL as i64).br(2).end();
-        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
-        code.end();
-        for (position, arg) in (0..).zip(args) {
-            code.local_get(scratch).local_get(self.local(*arg)).i64_store(self.memarg64(position * 8));
-        }
-        code.global_get(window).local_get(scratch).i32_const(bytes).i32_add().i32_store(self.memarg32(u64::from(WINDOW_SP)));
+        self.convention.paths.push(code, &self.locals_of(args));
         code.i32_const(kind).i32_const(args.len() as i32);
         // A spread request in tail position keeps the frame that made it, as the bytecode back end does; another replaces it.
         let position = if !tail || spread {
@@ -1365,29 +1319,49 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         Ok(())
     }
 
-    /// Emits a spread intrinsic call `(rg/intr/apply op args...)` through `gc_intrinsic_apply`.
+    /// Emits a spread intrinsic call `(rg/intr/apply op args...)`: pushes the arguments, spreads the list in the last of them
+    /// onto the stack with `gc_stack_spread`, then calls `gc_intrinsic` on all of them, as for any intrinsic call.
     fn intrinsic_apply(&self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, into: u32, args: &[Val]) {
         let op = u32::from(intrinsic as u16);
-        let bytes = (args.len() * 8) as i32;
-        let scratch = self.convention.paths.scratch;
-        let window = self.convention.paths.window;
         self.convention.paths.keep(code, &self.keep);
         code.block(BlockType::Result(ValType::I64));
-        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
-        code.local_get(scratch).i32_const(bytes).i32_add().global_get(window).i32_load(self.memarg32(u64::from(WINDOW_END))).i32_gt_u();
-        code.if_(BlockType::Empty);
-        code.i32_const(args.len() as i32).call(self.convention.paths.imports[Import::StackGrow as usize]).i32_const(0).i32_lt_s().if_(BlockType::Empty);
-        code.i64_const(ERROR_SENTINEL as i64).br(2).end();
-        code.global_get(window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(scratch);
+        self.convention.paths.push(code, &self.locals_of(args));
+        // The list's items replace it on the stack. A failure pops the pushed slots and leaves its error in the last-error word,
+        // so the block leaves the sentinel and the error raises after the kept values are released, as for any failed call.
+        code.i32_const(args.len() as i32).call(Extra::StackSpread.index()).local_tee(self.status);
+        code.i32_const(0).i32_lt_s().if_(BlockType::Empty);
+        code.i64_const(ERROR_SENTINEL as i64).br(1).end();
+        code.i32_const(op as i32).local_get(self.status).call(self.convention.paths.imports[Import::Intrinsic as usize]);
         code.end();
-        for (position, arg) in (0..).zip(args) {
-            code.local_get(scratch).local_get(self.local(*arg)).i64_store(self.memarg64(position * 8));
-        }
-        code.global_get(window).local_get(scratch).i32_const(bytes).i32_add().i32_store(self.memarg32(u64::from(WINDOW_SP)));
-        code.i32_const(op as i32).i32_const(args.len() as i32).call(Extra::IntrinsicApply.index()).end();
         self.convention.paths.release(code, &self.keep);
         code.local_set(into);
         self.raise_on_error(code, into);
+    }
+
+    /// Returns the locals that hold `args`, in order.
+    fn locals_of(&self, args: &[Val]) -> Vec<u32> {
+        let mut locals = Vec::with_capacity(args.len());
+        for arg in args {
+            locals.push(self.local(*arg));
+        }
+        locals
+    }
+
+    /// Raises with `status`: [`READ_LAST_ERROR`] for the last-error word. The raise does not return.
+    fn raise_status(&self, code: &mut InstructionSink<'_>, status: i64) {
+        if self.raise_by_helper(code, status) {
+            return;
+        }
+        if status == READ_LAST_ERROR {
+            self.convention.paths.last_error(code);
+            code.local_set(self.status);
+        } else {
+            code.i32_const(status as i32).local_set(self.status);
+        }
+        self.note_site(code);
+        self.push_guard_records(code);
+        code.local_get(self.status);
+        self.convention.control_call(code, Control::RaiseFault);
     }
 
     /// Emits one [`MachineOp`] into local `into`.

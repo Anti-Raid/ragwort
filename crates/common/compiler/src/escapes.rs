@@ -581,7 +581,7 @@ impl<'id, 'gc> Rewrite<'_, 'id, 'gc> {
         let params = self.tree.list([param]);
         let clauses = self.tree.list([Clause { optional: 0, params, rest: None, body: rest }]);
         let id = self.supply.fresh_lambda();
-        let fun = self.tree.function(Function { id, clauses });
+        let fun = self.tree.function(Function { id, clauses, join: false });
         let code = self.tree.add(Node::Lambda(fun));
         let binds = self.tree.list([Bind::Val(join, code)]);
         (join, Node::Let(binds, init))

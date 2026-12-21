@@ -235,6 +235,64 @@ fn operations_spend_the_shared_allowance() {
     gc_reset();
 }
 
+/// Makes a list of the fixnums `numbers`.
+fn list_of(numbers: &[i64]) -> u64 {
+    let mut list = Value::NULL.to_bits();
+    for number in numbers.iter().rev() {
+        list = gc_cons(fix(*number), list);
+    }
+    list
+}
+
+#[test]
+fn a_spread_call_spreads_its_list_onto_the_stack_then_calls_the_intrinsic() {
+    assert_eq!(gc_init(16 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert_eq!(gc_set_work(u64::MAX / 4), OK);
+    // `(rg/intr/apply + 1 '(2 3 4))`: the list's items take its slot, then `gc_intrinsic` runs on all of them.
+    assert!(crate::coroutines::push(fix(1)) >= 0);
+    assert!(crate::coroutines::push(list_of(&[2, 3, 4])) >= 0);
+    assert_eq!(gc_stack_spread(2), 4);
+    assert_eq!(crate::coroutines::depth(), 4);
+    assert_eq!(gc_intrinsic(find("+"), 4), fix(10));
+    assert_eq!(crate::coroutines::depth(), 0);
+    // The irritants of a failing operation are the arguments it got: the list's elements in its place.
+    assert!(crate::coroutines::push(fix(1)) >= 0);
+    let mixed = gc_cons(fix(2), gc_cons(Value::TRUE.to_bits(), Value::NULL.to_bits()));
+    assert!(crate::coroutines::push(mixed) >= 0);
+    assert_eq!(gc_stack_spread(2), 3);
+    assert_eq!(gc_intrinsic(find("+"), 3), ERROR_SENTINEL);
+    assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
+    let origin = crate::intrinsics::take_origin(Fault::WrongType).expect("the failure's origin");
+    assert_eq!(origin.1, vec![fix(1), fix(2), Value::TRUE.to_bits()]);
+    assert_eq!(crate::coroutines::depth(), 0);
+    // An improper list, or a last argument that is no list, is refused without spreading. The spread pops the slots that the
+    // caller pushed, and its error is the refused fault (`-1`) in the last-error word.
+    for last in [gc_cons(fix(2), fix(3)), fix(9)] {
+        assert!(crate::coroutines::push(fix(1)) >= 0);
+        assert!(crate::coroutines::push(last) >= 0);
+        assert_eq!(gc_stack_spread(2), -1);
+        assert_eq!(crate::coroutines::depth(), 0);
+        assert_eq!(crate::last_error() as i32, -1);
+    }
+    // Spreading charges one unit of work for each item.
+    let long: Vec<i64> = (0..200_000).collect();
+    let list = list_of(&long);
+    assert!(crate::coroutines::push(list) >= 0);
+    let before = gc_work_left();
+    assert_eq!(gc_stack_spread(1), 200_000);
+    assert!(before - gc_work_left() >= 200_000, "spent only {}", before - gc_work_left());
+    crate::coroutines::pop(200_000);
+    // An allowance too small for the walk runs out before anything is spread.
+    assert_eq!(gc_set_work(PER_FUEL * 10 + 7), OK);
+    assert!(crate::coroutines::push(list) >= 0);
+    assert!(gc_stack_spread(1) < 0);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
+    assert_eq!(crate::coroutines::depth(), 0);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
 #[test]
 fn collections_between_calls_keep_the_stack() {
     assert_eq!(gc_init(1 << 20, 1), OK);

@@ -113,7 +113,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
                                 made.push(l2::Clause { optional: clause.optional, params, rest: clause.rest, body });
                             }
                             let clauses = cx.tree.list(made);
-                            Node::Lambda(cx.tree.function(l2::Function { id: from[fun].id, clauses }))
+                            Node::Lambda(cx.tree.function(l2::Function { id: from[fun].id, clauses, join: false }))
                         }
                         l1::Node::Let(binds, _) | l1::Node::Letrec(binds, _) => {
                             let body = vals.split_off(vals.len() - 1)[0];

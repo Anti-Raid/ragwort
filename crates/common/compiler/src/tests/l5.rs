@@ -542,3 +542,22 @@ fn a_fixnum_fast_path_joins_its_slow_call() {
     let merges = lowered.lines().filter(|line| line.starts_with('b') && line.contains('(')).count();
     assert_eq!(merges, 0, "{lowered}");
 }
+
+/// `(let ((x s0)) (let ((f (lambda () (+ x 1)))) (s1 (f) (f))))`: a thunk that a user wrote, called twice for two arguments. It is
+/// no branch join, so cp0 integrates it at each call.
+fn user_thunk<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    let calls = app(slot(1), vec![app(var(1), vec![]), app(var(1), vec![])]);
+    let_(vec![(0, slot(0))], let_(vec![(1, lambda(1, &[], add(var(0), q(1))))], calls))
+}
+
+#[test]
+fn a_thunk_that_a_user_wrote_is_integrated_at_each_call() {
+    let lowered = l5_of(user_thunk);
+    // One function: the thunk made no closure.
+    assert_eq!(lowered.matches("function ").count(), 1, "{lowered}");
+    // Its body is copied into both calls, and the only call left is the tail call of `s1`.
+    assert_eq!(lowered.matches(" + ").count(), 2, "{lowered}");
+    assert_eq!(lowered.matches("call ").count(), 1, "{lowered}");
+    assert!(lowered.contains("tail-call"), "{lowered}");
+}
+

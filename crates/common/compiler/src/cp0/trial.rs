@@ -429,7 +429,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         };
         // With every trial aborted, a wrapper is not integrated either, so the code is the same as with no trials and no wrappers.
-        let wrapper = !guarded && self.passes.contains(Cp0Passes::WRAPPERS) && !self.always_abort && inline.is_wrapper();
+        let wrapper = !guarded && self.passes.contains(Cp0Passes::WRAPPERS) && !self.always_abort && inline.wraps_call(count);
         // Without trials, only a wrapper's shortcut applies, and it takes no budget.
         if !self.passes.contains(Cp0Passes::INLINE) {
             if wrapper && let Some(made) = self.inline_wrapper(inline, &operands) {
@@ -822,7 +822,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             entry.valid_calls += stats.valid_calls;
             entry.kept |= stats.kept;
             if stats.valid_calls > 0 {
-                entry.call_arity = stats.call_arity;
+                entry.agree(stats.call_arity, stats.valid_calls);
             }
         }
         for var in counts.used.drain() {

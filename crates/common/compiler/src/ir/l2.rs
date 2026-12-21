@@ -82,6 +82,10 @@ pub(crate) struct Function<'id> {
     /// The clauses of the function. A call runs the first one that takes its number of arguments. A lambda has one clause, and a
     /// `case-lambda` has one for each of its clauses.
     pub(crate) clauses: Span<'id, Clause<'id>>,
+    /// Whether cp0 made the function as a branch join (see `Cp0::split_other`): a function of no parameters that the branches of an
+    /// `if` call in place of their shared `else`. Copies and templates keep the mark, so cp0 keeps the calls of a join as calls,
+    /// which contification makes jumps.
+    pub(crate) join: bool,
 }
 
 /// A clause of a [`Function`]: its parameters and its body.

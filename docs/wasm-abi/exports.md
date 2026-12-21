@@ -247,7 +247,7 @@ See [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)
 | `gc_coroutine_suspend` | `(val: u64) -> i32` | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val` (rewriting a `HostEntry` record to `YieldToHost`). Raises `no-coroutine` in the main program. |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | Marks the running coroutine dead and returns the resumer's top record with `val`. |
 | `gc_stack_grow` | `(slots: u32) -> i32` | Moves the running segment's records to one with at least `slots` more free words (at least doubling capacity), and updates `Window`. Never collects. |
-| `gc_stack_spread` | `(count: u32) -> i32` | Unpacks the final list argument among the top `count` slots on the running segment, growing the segment if needed; returns the new total slot count, or `i32::MIN` (setting `REFUSED = ImproperList`) on an improper list. |
+| `gc_stack_spread` | `(count: u32) -> i32` | Unpacks the final list argument among the top `count` slots on the running segment, growing the segment if needed; returns the new total slot count. On a failure it pops the `count` slots, so `sp` is back where the caller found it, and returns a negative value with the failure in the last-error word: `-1` for an improper list (the refused fault, `improper-list`, which `gc_raise_fault` raises from that word as from any other), or a fatal status. It charges one unit of work per item. Spread host calls and spread intrinsic calls (`(rg/intr/apply op args...)`) both use it: the caller pushes its arguments, spreads, then calls `ragwort.host_call` or `gc_intrinsic` with the new count. |
 
 ### 5.16 Error Objects
 
@@ -309,7 +309,6 @@ See Section 4.8.
 | Function | Signature | Description |
 | --- | --- | --- |
 | `gc_intrinsic` | `(op: u32, count: u32) -> u64` | Runs intrinsic number `op` on the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them. |
-| `gc_intrinsic_apply` | `(op: u32, count: u32) -> u64` | Runs intrinsic number `op` with `count - 1` leading arguments and a final proper list argument unpacked from the top `count` slots below `Window.sp`, lowering `sp` past them. |
 | `gc_last_fault` | `() -> i32` | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. |
 | `gc_intrinsic_index` | `() -> u32` | Returns the byte address of the index of intrinsics. Works even if uninitialized. |
 | `gc_intrinsic_index_len` | `() -> u32` | Returns the length in bytes of the index of intrinsics. |
