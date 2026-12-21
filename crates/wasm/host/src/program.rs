@@ -25,19 +25,13 @@ pub const SLICE: u64 = 1 << 26;
 
 /// A compiled program linked into a runtime: its instance, where its functions are in the shared table, and its program
 /// vector, which a root slot keeps.
-pub struct WasmProgram<E: Engine> {
-    /// Shared by the forms of one linked module.
+pub(crate) struct WasmProgram<E: Engine> {
+    /// Shared by the forms of one linked module. Never read: it keeps the engine's instance of the code as long as the program.
+    #[allow(dead_code)]
     code: Rc<E::Code>,
     table_base: u32,
     root: u32,
     program: WasmHandle,
-}
-
-impl<E: Engine> WasmProgram<E> {
-    /// Returns the engine's instance of the program's module.
-    pub fn code(&self) -> &E::Code {
-        &self.code
-    }
 }
 
 /// What the runtime keeps of the compiled code that it runs: the support module, the next free slot of the shared table, and

@@ -27,7 +27,7 @@ mod state;
 
 pub use backend::{Ran, Wasm, WasmRuntime, WasmSession};
 pub use calls::{call_procedure, host_code};
-pub use program::{Links, LoadError, SLICE, WasmProgram};
+pub use program::{Links, LoadError, SLICE};
 pub use source::{Loaded, PRINT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
 pub use cx::{WasmCx, WasmShape, WasmStr, WasmSymbol, WasmTable, WasmValue, WasmVector};

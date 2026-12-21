@@ -2,11 +2,13 @@
 members = [
     "crates/common/*",
     "crates/wasm/*",
-    "crates/scheme/*",
     "crates/embedding/ragwort",
     "crates/embedding/host",
     "crates/embedding/modules",
     "crates/fuzz",
+    "runtime/common/*",
+    "runtime/wasm/*",
+    "runtime/scheme/*",
 ]
 resolver = "3"
 

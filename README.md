@@ -18,11 +18,11 @@ A Scheme file starts with the forms of the language (``define``, ``lambda``, ``i
 
 ## Memory Safety
 
-ragwort's heap is a 64MB region of 64-bit words (or another power of two if built with ``RAGWORT_REGION_MB`` set, such as ``RAGWORT_REGION_MB=128``), and every reference into it is an index, so the GC and everything built on it are safe Rust. The only unsafe code is in ``crates/common/gc-region``, which maps the region and gives free pages back to the system, and in the export and import declarations of the wasm runtime (``crates/wasm/gc/src/abi.rs``), which the wasm engine sandboxes. A bug in the GC or a corrupted object gives wrong results or a panic, never memory corruption in the host.
+ragwort's heap is a 64MB region of 64-bit words (or another power of two if built with ``RAGWORT_REGION_MB`` set, such as ``RAGWORT_REGION_MB=128``), and every reference into it is an index, so the GC and everything built on it are safe Rust. The only unsafe code is in ``runtime/common/gc-region``, which maps the region and gives free pages back to the system, and in the export and import declarations of the wasm runtime (``runtime/wasm/gc/src/abi.rs``), which the wasm engine sandboxes. A bug in the GC or a corrupted object gives wrong results or a panic, never memory corruption in the host.
 
 ## GC
 
-See ``crates/common/types/src/gc`` for ragwort's GC. Internally uses a incremental tristate mark-sweep gc with generations (because scheme code tends to be full of short-lived allocations so most objects will likely fall into young generation), and evacuates fragmented pages.
+See ``runtime/common/types/src/gc`` for ragwort's GC. Internally uses a incremental tristate mark-sweep gc with generations (because scheme code tends to be full of short-lived allocations so most objects will likely fall into young generation), and evacuates fragmented pages.
 
 ## Stack
 

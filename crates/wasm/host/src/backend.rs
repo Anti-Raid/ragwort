@@ -74,10 +74,29 @@ impl<E: Engine> WasmRuntime<E> {
         if !hosts.libs.is_empty() {
             let declared = runtime.step(|session| session.with_cx(|cx| cx.declare_hosts(hosts)));
             if !matches!(declared, Ok(Ok(()))) {
+                if let Some(name) = runtime.host_clash(hosts) {
+                    return Err(EngineError::HostName(name));
+                }
                 return Err(EngineError::Start(-1));
             }
         }
         Ok(runtime)
+    }
+
+    /// Returns the name of the host call of `hosts` that `gc_set_hosts` refused, or `None` if it refused no name.
+    fn host_clash(&mut self, hosts: HostDispatch) -> Option<&'static str> {
+        let error_word = self.state.borrow().last_error_word;
+        let mut calls = Calls { access: &mut self.instance, error_word };
+        let mut position = calls.status(Export::HostClash, &[]).ok()?;
+        for library in hosts.libs {
+            for def in library.defs {
+                if position == 0 {
+                    return Some(def.name);
+                }
+                position -= 1;
+            }
+        }
+        None
     }
 
     /// Sets the token that cancels this runtime's runs: a run that pauses after the token is cancelled ends with

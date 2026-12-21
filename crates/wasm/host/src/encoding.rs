@@ -1,12 +1,17 @@
 //! The value encoding, read from the bits of a value by the layout facts (`docs/wasm-abi/values-and-errors.md`, section 2).
-//! Immediates need no export call; flonums go through `gc_flonum` and `gc_as_flonum`.
+//! Immediates need no export call; boxed flonums go through `gc_flonum` and `gc_as_flonum`.
 
 use crate::layout::{
-    BOXED_FLONUM_NUMBER, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG, CURSOR_TAG, FALSE_IDS, FIXNUM_MASK, FLONUM_MASK, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT,
+    BOXED_FLONUM_NUMBER, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG, CURSOR_TAG, FALSE_IDS, FIXNUM_MASK, FLONUM_MASK, FLONUM_ROTATE,
+    FLONUM_SPECIAL, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT,
     INLINE_STRING_TAG, KIND_CONSTANTS, KIND_OF_CLASS_CHAR, KIND_OF_CLASS_CURSOR, KIND_OF_CLASS_FIXNUM, KIND_OF_CLASS_FLONUM,
     KIND_OF_CLASS_INLINE_STRING, KIND_OF_CONSTANT, KIND_OF_TYPE, KIND_TYPES, OBJECT_TAG, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VALUE_FALSE,
     VALUE_TRUE,
 };
+
+#[cfg(test)]
+#[path = "tests/encoding.rs"]
+mod tests;
 
 /// Bits of the fixnum's integer below its tag bit.
 const FIXNUM_SHIFT: u32 = FIXNUM_MASK.trailing_ones();
@@ -67,6 +72,44 @@ pub(crate) fn is_flonum(bits: u64) -> bool {
         return true;
     }
     bits & TAG_MASK == OBJECT_TAG && bits >> TYPE_SHIFT & TYPE_MASK == u64::from(BOXED_FLONUM_NUMBER)
+}
+
+/// Offset from `FLONUM_SPECIAL_BASE` of the last special double's word.
+const FLONUM_LAST_SPECIAL: u64 = FLONUM_SPECIAL_STEP * (FLONUM_SPECIAL.len() as u64 - 1);
+
+/// Returns `real` as an inline flonum, or `None` if the runtime boxes it (section 4.14).
+pub(crate) fn inline_flonum(real: f64) -> Option<u64> {
+    let bits = real.to_bits();
+    // The rotation drops the exponent's top two bits, so they must follow from the bit below them: `10` above a 0, `01` above a 1.
+    let below = bits >> (63 - FLONUM_ROTATE) & 1;
+    let elided = bits >> (64 - FLONUM_ROTATE) & 0b11;
+    if elided == 2 - below {
+        let word = bits.rotate_left(FLONUM_ROTATE) | FLONUM_MASK;
+        // The words of the special doubles are taken, so the doubles that would rotate to them are boxed.
+        if word.wrapping_sub(FLONUM_SPECIAL_BASE) > FLONUM_LAST_SPECIAL {
+            return Some(word);
+        }
+        return None;
+    }
+    for (position, special) in FLONUM_SPECIAL.into_iter().enumerate() {
+        if special == bits {
+            return Some(FLONUM_SPECIAL_BASE + FLONUM_SPECIAL_STEP * position as u64);
+        }
+    }
+    None
+}
+
+/// Returns the `f64` of the inline flonum `bits`, or `None` if they are none.
+pub(crate) fn as_inline_flonum(bits: u64) -> Option<f64> {
+    if bits & FLONUM_MASK != FLONUM_MASK {
+        return None;
+    }
+    let offset = bits.wrapping_sub(FLONUM_SPECIAL_BASE);
+    if offset <= FLONUM_LAST_SPECIAL {
+        return Some(f64::from_bits(FLONUM_SPECIAL[(offset / FLONUM_SPECIAL_STEP) as usize]));
+    }
+    let below = bits >> 63;
+    Some(f64::from_bits((bits & !FLONUM_MASK | (2 - below)).rotate_right(FLONUM_ROTATE)))
 }
 
 /// Returns the number of the kind of `bits`, as `gc_kind_of` does, from the bits alone.

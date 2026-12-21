@@ -84,7 +84,7 @@ impl Hosts {
         // Only the runtime knows the names of the standard primitives. An instance refuses declarations that take one.
         match WasmRuntime::with_module(engine, runtime, PROBE_HEAP, HostDispatch { libs: self.wasm }) {
             Ok(_) => Ok(()),
-            Err(EngineError::Start(-1)) => Err(Error::Hosts("a host call has the name of a standard primitive".to_string())),
+            Err(EngineError::HostName(name)) => Err(Error::Hosts(format!("host call `{name}` has the name of a standard primitive"))),
             Err(error) => Err(Error::of_engine(error)),
         }
     }

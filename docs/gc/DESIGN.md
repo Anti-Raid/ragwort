@@ -12,7 +12,9 @@ A *page* is 4 KiB and is split into 32 lines (128 bytes per line) which yields a
 
 one page, 32 lines:   ■ ■ . . . ■ . . . . ■ ■ ■ . . ■ …
                           └hole┘  └─hole─┘       └hole┘
-■ = line touched by a live object     . = free line
+                          
+■ = line touched by a live object     
+. = free line
 
 This design means that allocating an object requires the allocator to merely find the next hole (consecutive free lines) from the free lines within a page. Once found, the allocator can just do a quick bump allocation (as a reminder, a bump allocator works by moving a pointer fowards to hand out the next free stretch of memory). As the allocator already keeps track of `cursor` (first free word of current hole) and `end` (last free word of said hole + 1), the bump allocator can merely do (as a fast path):
 

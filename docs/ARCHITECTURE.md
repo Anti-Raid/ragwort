@@ -17,15 +17,15 @@ flowchart LR
 
 ## 1. Front Ends & Hygienic Macros
 
-- **Lexing & reading** (`crates/scheme/parser`, `crates/scheme/reader`): Reads S-expressions into syntax objects with byte spans (`SyntaxSession`), supporting `#!fold-case` and shared syntax spans. Datum labels (`#0=`) are refused, so a small text can't read as a huge value.
-- **Macro expansion** (`crates/common/expander`, `crates/scheme/base`):
+- **Lexing & reading** (`runtime/scheme/parser`, `runtime/scheme/reader`): Reads S-expressions into syntax objects with byte spans (`SyntaxSession`), supporting `#!fold-case` and shared syntax spans. Datum labels (`#0=`) are refused, so a small text can't read as a huge value.
+- **Macro expansion** (`runtime/common/expander`, `runtime/scheme/base`):
   - Uses Racket-style **sets of scopes** for hygiene (`syntax-rules`, `syntax-case`, and cross-module macro hygiene).
   - Macro transformers are compiled and executed in the runtime *during* expansion under a fuel budget (`MACRO_FUEL`).
-  - Scheme files (with `match`, structs, optional params) expand to the `Core` AST. A module can have several files, which make up one body (`crates/scheme/base/src/load.rs`). Scheme's own libraries (`crates/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr`, and a host's library calls its host functions with `rg/intr` too.
+  - Scheme files (with `match`, structs, optional params) expand to the `Core` AST. A module can have several files, which make up one body (`runtime/scheme/base/src/load.rs`). Scheme's own libraries (`runtime/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr`, and a host's library calls its host functions with `rg/intr` too.
 
-## 2. The Micropass Compiler (`crates/common/compiler`, `crates/wasm/compiler`)
+## 2. The Micropass Compiler (`runtime/common/compiler`, `runtime/wasm/compiler`)
 
-A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifetime-branded IRs (`L1`–`L6`). Every pass after `lower` is **iterative** (explicit worklists instead of recursion) so deeply nested or inlined code cannot overflow the host stack. Passes 1–8 are shared (`crates/common/compiler`); the wasm code generator (`crates/wasm/compiler`) makes Wasm from `L5`. Passes 9–10 below made bytecode and were deleted with the VM.
+A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifetime-branded IRs (`L1`–`L6`). Every pass after `lower` is **iterative** (explicit worklists instead of recursion) so deeply nested or inlined code cannot overflow the host stack. Passes 1–8 are shared (`runtime/common/compiler`); the wasm code generator (`runtime/wasm/compiler`) makes Wasm from `L5`. Passes 9–10 below made bytecode and were deleted with the VM.
 
 1. **`lower` (`Core -> L1`)**: Validates core forms and lowers module variable references into slot primitives.
 2. **`letrec` (`L1 -> L2`)**: Waddell–Sarkar–Dybvig `letrec`/`letrec*` fixing into flat `Let` bindings and `Fix` SCCs.
@@ -38,11 +38,11 @@ A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifet
 9. **`select` (`L5 -> L6`)**: Chooses VM instructions, folds immediates (`AddImm`), numbers table and dot inline-cache hints (`TableRefHinted`, `DotRefHinted`; a dot hint place holds a table shape or a struct type and field index), and fuses test+branch (`BranchIntrinsic2`) and intrinsic+return (`TailCallIntrinsic`).
 10. **`allocate` & `emit` (`L6 -> Bytecode`)**: Assigns frame registers or spill slots, resolves parallel moves, and emits 8-byte `Op` instructions, constant pools, and line/inline-scope debug tables.
 
-Cross-module compilation (`crates/common/front/src/module.rs`) records immutable exports and small inline templates in each module's `Interface`, allowing importing modules to inline across module boundaries.
+Cross-module compilation (`runtime/common/front/src/module.rs`) records immutable exports and small inline templates in each module's `Interface`, allowing importing modules to inline across module boundaries.
 
 ## 3. The Virtual Machine (deleted 2026-12-21)
 
-This section describes the bytecode VM, which is gone. The wasm runtime (`crates/wasm/gc`) keeps segmented stacks, coroutines and fuel; see `docs/wasm-abi/`.
+This section describes the bytecode VM, which is gone. The wasm runtime (`runtime/wasm/gc`) keeps segmented stacks, coroutines and fuel; see `docs/wasm-abi/`.
 
 - **Instructions**: Fixed 8-byte `Op` enum (`crates/bytecode/core/src/op.rs`) with `u8` register operands inside a frame window, plus 280 fast-path `Intrinsic` operations and control-flow `Request`s (`apply`, `call/cc`, prompts, coroutines).
 - **Execution loops**: A tight inner loop (`vm/src/run.rs`) executes within the active stack segment and exits to the outer loop (`vm/src/machine.rs`) only on segment overflow/underflow, fuel pause, non-closure calls, control requests, or host deferrals.
@@ -50,9 +50,9 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`crates
 - **Coroutines & host deferral**: Each coroutine is a heap `Task` that can park its segment on `co/yield` or `Reply::HostYield` (allowing async Rust hosts to suspend and resume scripts).
 - **Fuel metering**: Calls and backward jumps decrement `Fuel { run, rest }`, pausing cleanly at safepoints so GC slices and host time-slicing stay deterministic.
 
-## 4. Memory Safety, GC & Runtime Types (`crates/common/types`, `crates/common/gc-region`, `crates/common/derive`)
+## 4. Memory Safety, GC & Runtime Types (`runtime/common/types`, `runtime/common/gc-region`, `crates/common/derive`)
 
-- **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `crates/common/gc-region/src/mmap.rs` (121 LOC), `crates/common/gc-region/src/wasm.rs`, one cast in `crates/common/gc-region/src/boxed.rs`, and the export shims and host imports of `crates/wasm/gc/src/abi.rs`.
+- **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `runtime/common/gc-region/src/mmap.rs` (121 LOC), `runtime/common/gc-region/src/wasm.rs`, one cast in `runtime/common/gc-region/src/boxed.rs`, and the export shims and host imports of `runtime/wasm/gc/src/abi.rs`.
 - **Word-addressed heap**: The heap is a contiguous region of `Cell<u64>` words (default 64 MiB, configurable via `RAGWORT_REGION_MB`), where every GC reference is a word index rather than a raw pointer. On Unix (`mmap` feature), unused pages are returned to the OS via `madvise(MADV_DONTNEED)` (Linux) or `MAP_FIXED` (macOS/BSD); without `mmap`, it falls back to a safe `Box<[u64]>`.
 - **Collector (`types/src/gc`)**: 4 KiB pages (16 KiB with the `pages-16k` feature of `ragwort-common-types`), 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
 - **Typed descriptors (`crates/common/derive`)**: The `objects!` macro generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.
@@ -61,10 +61,10 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`crates
 ## 5. Core Data Structures
 
 - **Tables (`types/src/table.rs`)**: Insertion-ordered hash maps with **hidden-class `Shape` trees**, 4-way inline-cached reads/writes (`TableRefHinted`), and zero-copy host-backed `ExternalTable`s.
-- **Numeric tower (`crates/common/num`)**: Heap-agnostic fixnums, arbitrary-precision bigints, exact rationals, flonums, and exact/inexact complex numbers.
-- **Strings (`crates/common/string`)**: Immutable UTF-8 strings with O(1) ASCII fast paths, Unicode case folding, interning, and external host-owned text.
+- **Numeric tower (`runtime/common/num`)**: Heap-agnostic fixnums, arbitrary-precision bigints, exact rationals, flonums, and exact/inexact complex numbers.
+- **Strings (`runtime/common/string`)**: Immutable UTF-8 strings with O(1) ASCII fast paths, Unicode case folding, interning, and external host-owned text.
 
-## 6. Back Ends & Host Calls (`crates/common/front`, `crates/embedding/host`, `crates/wasm/host`)
+## 6. Back Ends & Host Calls (`runtime/common/front`, `crates/embedding/host`, `crates/wasm/host`)
 
 - **Back end**: `BackendCompile` is what shared code calls while it compiles. The runtime compiles source itself (`gc_load_module`) with `ragwort-wasm-compiler`; the host generates no wasm. `Wasm<E>` runs the compiled code on the wasm runtime in an engine. Its coroutine control (`make_coroutine`, `resume`, `raise_in`, `close`, `kill`) is its own associated functions.
 - **Host calls**: An embedder adds Rust functions with `#[host_call]` and groups them with `#[derive(HostLibrary)]`. Arity and conversions come from the Rust signature, and the only trusted flags are `DISCARD`, `REORDER` and `FOR_FIRST`. A host call is generic over its context (`C: HostCx<'gc>`). The API is in `ragwort-embedding-host`, which links nothing of the runtime; the plain data that both sides read (faults, arities, host declarations) is in `ragwort-common-shared`.
@@ -74,11 +74,11 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`crates
 
 ## 7. Workspace Crate Map
 
-A common crate depends only on other common crates.
+Crates compiled into the runtime asset are in `runtime/`; crates that the embedder links are in `crates/`. Crates that both sides use (`shared`, `derive`) stay in `crates/`, so no embedder crate depends on `runtime/`. A common crate depends only on other common crates.
 
 | Section | Crates |
 |---|---|
-| **Common** (`crates/common/*`, `ragwort-common-*`) | `gc-region`, `alloc`, `shared`, `types`, `num`, `string`, `derive`, `core`, `intrinsics`, `front`, `expander`, `compiler` |
-| **Wasm** (`crates/wasm/*`, `ragwort-wasm-*`) | `compiler`, `layout`, `gc` (the runtime module), `inline` (fast paths), `host`, `wasmtime` |
-| **Scheme** (`crates/scheme/*`) | `parser`, `reader`, `base`, `printer` |
+| **Common** (`runtime/common/*`, `ragwort-common-*`) | `gc-region`, `alloc`, `types`, `num`, `string`, `core`, `intrinsics`, `front`, `expander`, `compiler`; in `crates/common/*`: `shared`, `derive` |
+| **Wasm** (`runtime/wasm/*`, `ragwort-wasm-*`) | `compiler`, `layout`, `gc` (the runtime module), `inline` (fast paths); in `crates/wasm/*`: `host`, `wasmtime` |
+| **Scheme** (`runtime/scheme/*`) | `parser`, `reader`, `base`, `printer` |
 | **Embedding** (`crates/embedding/*`) | `ragwort` (package `ragwort`), `host` (the host-call API), `modules` (prebuilt modules and the libraries' sources); also `crates/fuzz` |

@@ -1,0 +1,10 @@
+[package]
+name = "ragwort-common-num"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ragwort-common-shared = { path = "../../../crates/common/shared" }
+
+[lints]
+workspace = true

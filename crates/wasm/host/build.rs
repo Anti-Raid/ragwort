@@ -13,7 +13,7 @@
 //! - an `ObjectLayout` (declared in `src/layout.rs`) for each object type that has `<name>.number`, `<name>.fields` and
 //!   `<name>.items`: `PAIR` for `pair`;
 //! - the tables `KIND_OF_TYPE` and `KIND_OF_CONSTANT`, indexed by type number and constant id, from the keys
-//!   `kind_of_type.<n>` and `kind_of_constant.<n>`.
+//!   `kind_of_type.<n>` and `kind_of_constant.<n>`, and `FLONUM_SPECIAL` from `flonum.special.<n>`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -42,6 +42,8 @@ const TYPES: &[(&str, &str)] = &[
     ("index_mask", "u64"),
     ("fixnum_mask", "u64"),
     ("flonum_mask", "u64"),
+    ("flonum.special_base", "u64"),
+    ("flonum.special_step", "u64"),
     ("record.marked", "u64"),
     ("record.tail", "u64"),
     ("record.parent_mask", "u64"),
@@ -65,7 +67,7 @@ fn main() {
     let mut names = BTreeMap::new();
     for (key, value) in &facts {
         // These go to the tables below.
-        if key.starts_with("kind_of_type.") || key.starts_with("kind_of_constant.") {
+        if key.starts_with("kind_of_type.") || key.starts_with("kind_of_constant.") || key.starts_with("flonum.special.") {
             continue;
         }
         let name = constant_name(key);
@@ -77,8 +79,9 @@ fn main() {
         writeln!(generated, "pub const {name}: {ty} = {};", literal(key, *value, ty)).expect("a line");
     }
     write_layouts(&mut generated, &facts);
-    write_table(&mut generated, &facts, "kind_of_type", "KIND_OF_TYPE");
-    write_table(&mut generated, &facts, "kind_of_constant", "KIND_OF_CONSTANT");
+    write_table(&mut generated, &facts, "kind_of_type", "KIND_OF_TYPE", "u8");
+    write_table(&mut generated, &facts, "kind_of_constant", "KIND_OF_CONSTANT", "u8");
+    write_table(&mut generated, &facts, "flonum.special", "FLONUM_SPECIAL", "u64");
     let output = PathBuf::from(std::env::var("OUT_DIR").expect("cargo gives an output folder")).join("layout.rs");
     std::fs::write(&output, generated).unwrap_or_else(|error| panic!("{}: {error}", output.display()));
 }
@@ -195,8 +198,8 @@ fn write_layouts(generated: &mut String, facts: &[(String, i128)]) {
     }
 }
 
-/// Writes the table `constant` of the keys `<prefix>.<n>`, which must run from 0 without a gap.
-fn write_table(generated: &mut String, facts: &[(String, i128)], prefix: &str, constant: &str) {
+/// Writes the table `constant` of the keys `<prefix>.<n>`, which must run from 0 without a gap, with entries of type `ty`.
+fn write_table(generated: &mut String, facts: &[(String, i128)], prefix: &str, constant: &str, ty: &str) {
     let mut entries = Vec::new();
     for (key, value) in facts {
         let Some(index) = key.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('.')) else { continue };
@@ -204,8 +207,8 @@ fn write_table(generated: &mut String, facts: &[(String, i128)], prefix: &str, c
         if index != entries.len() {
             panic!("`{key}` is not the next entry of `{prefix}`");
         }
-        entries.push(literal(key, *value, "u8"));
+        entries.push(literal(key, *value, ty));
     }
     writeln!(generated, "/// `{prefix}.<n>` of the layout JSON, by `n`.").expect("a line");
-    writeln!(generated, "pub const {constant}: [u8; {}] = [{}];", entries.len(), entries.join(", ")).expect("a line");
+    writeln!(generated, "pub const {constant}: [{ty}; {}] = [{}];", entries.len(), entries.join(", ")).expect("a line");
 }

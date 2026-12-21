@@ -485,6 +485,26 @@ fn hosts_must_match_their_declarations() {
     assert!(matches!(Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, missing), Err(Error::Hosts(_))));
 }
 
+/// A host library whose call has the name of the standard primitive `car`.
+#[derive(crate::host::HostLibrary)]
+#[host_library(crate = crate::host)]
+enum Shadowing {
+    ShadowCar,
+}
+
+#[crate::host::host_call(crate = crate::host, name = "car")]
+fn shadow_car(number: i64) -> i64 {
+    number
+}
+
+/// A bundle refuses a host call named like a standard primitive, and names it.
+#[test]
+fn a_host_call_named_like_a_primitive_is_refused_by_name() {
+    let refused = Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, crate::hosts!(Tripling, Shadowing));
+    let Err(Error::Hosts(message)) = refused else { panic!("the bundle refuses the hosts") };
+    assert_eq!(message, "host call `car` has the name of a standard primitive");
+}
+
 /// A host call that calls the API of its own runtime while it runs gets [`Error::Busy`]. A panic poisons the runtime.
 #[test]
 fn a_host_call_cannot_run_a_module_of_its_runtime() {

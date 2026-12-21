@@ -19,7 +19,9 @@ pub struct CompilerOptions {
     /// `WRAPPERS`; a difference means that an abort left a change behind.
     pub abort_trials: bool,
     /// The most template nodes that cp0 may expand in one module for calls of the module's own procedures. Every try counts,
-    /// also one that aborts. `None` sets no limit, and `Some(0)` turns such inlining off, as clearing [`Cp0Passes::OWN`] does.
+    /// also one that aborts, since those cost compile time too. A call whose template no longer fits compiles as a plain call.
+    /// The calls are counted in compile order, which is the same for the same source. `None` sets no limit, and `Some(0)` turns
+    /// such inlining off, as clearing [`Cp0Passes::OWN`] does.
     pub own_inline_limit: Option<u32>,
 }
 
@@ -66,48 +68,55 @@ bitflags::bitflags! {
     pub struct Passes: u16 {
         /// `cp0`, the optimizer that runs first. Without it, [`Cp0Passes`] does nothing.
         const CP0 = PASSES_CP0;
-        /// Turns escape-only continuations into local jumps.
+        /// `escapes`: turns escape-only continuations into local jumps.
         const ESCAPES = PASSES_ESCAPES;
-        /// Replaces local structs, boxes and table literals with their fields.
+        /// `locals`: replaces local structs, boxes and table literals with their fields.
         const LOCALS = PASSES_LOCALS;
-        /// Removes bindings that nothing uses.
+        /// `prune`: removes bindings that nothing uses.
         const PRUNE = PASSES_PRUNE;
-        /// Recovers the kinds of values and removes the tests they decide.
+        /// `types`: recovers the kinds of values and removes the tests they decide.
         const TYPES = PASSES_TYPES;
-        /// Turns local procedures whose calls all return to one place into jumps.
+        /// `contify`: turns local procedures whose calls all return to one place into jumps.
         const CONTIFY = PASSES_CONTIFY;
-        /// Turns a chain of tests of one variable into one jump.
+        /// `cases`: turns a chain of tests of one variable into one jump.
         const CASES = PASSES_CASES;
-        /// Reuses earlier reads and calls.
+        /// `merge`: reuses earlier reads and calls.
         const MERGE = PASSES_MERGE;
-        /// Moves code that gives the same value in every round of a loop to before the loop.
+        /// `licm`: moves code that gives the same value in every round of a loop to before the loop.
         const LICM = PASSES_LICM;
-        /// Splits a local `case-lambda` procedure into one procedure per clause when every call picks a clause.
+        /// `split`: splits a local `case-lambda` procedure into one procedure per clause when every call picks a clause. It runs
+        /// before cp0.
         const SPLIT = PASSES_SPLIT;
     }
 }
 
 bitflags::bitflags! {
-    /// A set of the optional parts of cp0 (`cp0.*` of the layout JSON).
+    /// A set of the parts of cp0, the optimizer that runs first (`cp0.*` of the layout JSON). Every set gives code that runs the
+    /// same.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Cp0Passes: u16 {
         /// Inlines calls of known procedures, imported, own or local, by trials.
         const INLINE = CP0_INLINE;
         /// Turns a call of a procedure that only wraps one operation, such as `car`, into that operation, without a trial.
         const WRAPPERS = CP0_WRAPPERS;
-        /// Runs an intrinsic call whose arguments are all constants at compile time.
+        /// Runs an intrinsic call whose arguments are all constants at compile time, and joins the constant parts of an
+        /// interpolated string.
         const FOLD = CP0_FOLD;
         /// Picks the branch of an `if` or a `switch` whose test is known, and learns facts from tests.
         const BRANCHES = CP0_BRANCHES;
         /// Replaces a variable bound to a constant or to another variable with that value.
         const PROPAGATE = CP0_PROPAGATE;
-        /// Inlines a `lambda` in call position, and a procedure that is called once and used nowhere else.
+        /// Inlines a `lambda` in call position, and a procedure that is called once and used nowhere else. Neither needs a trial.
+        /// It costs no compile time: without it, the later passes compile more closures.
         const BETA = CP0_BETA;
-        /// Rewrites an intrinsic call by the shapes of its arguments, such as `(car (cons a b))` to `a`.
+        /// Rewrites an intrinsic call by the shapes of its arguments, such as `(car (cons a b))` to `a` and `(pair? (cons a b))`
+        /// to `#t`, by the rules of the intrinsics.
         const REWRITE = CP0_REWRITE;
-        /// Learns what variables hold and uses it in intrinsic calls, such as a field read of a known struct.
+        /// Learns what variables hold, such as the parts of a pair or struct built in place, and uses it and the facts of tests
+        /// in intrinsic calls, such as a field read of a known struct.
         const FACTS = CP0_FACTS;
-        /// Lets [`Cp0Passes::INLINE`] inline calls of the module's own procedures.
+        /// Lets [`Cp0Passes::INLINE`] inline calls of the module's own procedures. Without it, a loader need not wait for a
+        /// form's callees before compiling it, which saves compile time on large modules.
         const OWN = CP0_OWN;
     }
 }

@@ -757,6 +757,9 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn real(&mut self, real: f64) -> Result<WasmValue<'gc>, Fault> {
+        if let Some(inline) = encoding::inline_flonum(real) {
+            return Ok(WasmValue::new(inline));
+        }
         let bits = self.export()?.value(Export::Flonum, &[real.to_bits()])?;
         Ok(WasmValue::new(self.kept(bits)?))
     }
@@ -764,6 +767,9 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     fn as_real(&mut self, value: WasmValue<'gc>) -> Option<f64> {
         if let Some(fixnum) = encoding::as_fixnum(value.bits) {
             return Some(fixnum as f64);
+        }
+        if let Some(inline) = encoding::as_inline_flonum(value.bits) {
+            return Some(inline);
         }
         if value.kind() != KIND_NUMBER {
             return None;

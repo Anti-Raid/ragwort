@@ -44,7 +44,7 @@ A host call reads immediates from their bits, and flat strings, pairs, vectors a
 | 2, 3 | the two numbers of that arity: the count; the least and the most; the least; nothing; or the bit set of counts and the least of the open end, `-1` for none |
 | 4 | the flags (`HostFlags`: `DISCARD`, `REORDER`, `FOR_FIRST`) |
 
-The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. `ragwort-wasm-host` gives the declarations of its `HostDispatch` when a runtime starts.
+The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. After a refused name, `gc_host_clash()` returns the position of its host call, counted over the entries of every library in order. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. `ragwort-wasm-host` gives the declarations of its `HostDispatch` when a runtime starts.
 
 **Calling back into ragwort.** A host call may call a procedure and use what it returns (`HostCx::call`, as on the VM). The host runs it as `ragwort.host_code` runs a call (4.19), from inside the host call:
 
@@ -130,6 +130,7 @@ Every read checks that the header's type number is `L.number` and that each word
 | --- | --- | --- |
 | Kind of a value | From its bits, as `gc_kind_of` | `gc_kind_of` |
 | Shape test | Of layout `shape` | `gc_is_shape` |
+| Inline flonum | From its bits, by the `flonum.*` facts below. Making one from an `f64` needs no export either | `gc_as_flonum`, `gc_flonum` |
 | Boxed flonum | Field 0 of a `boxed_flonum` is the `f64`'s bits | `gc_as_flonum` |
 | Pair | Fields `pair.head` and `pair.tail` | `gc_car`, `gc_cdr` |
 | Vector | `vector` or `immutable_vector`: the item count is the length; item `i` below it | `gc_vector_len`, `gc_vector_ref` |
@@ -138,5 +139,10 @@ Every read checks that the header's type number is `L.number` and that each word
 | Counted view | An `extern_string` whose field `extern_string.hash` has its low `extern_string.counted_bits` bits not `0`: they are the character count plus one. Field `extern_string.range` is `start << 32 \| len`, `len` in bytes | `gc_string_len`, `gc_string_byte_len` |
 | Host's text | An `extern_string` whose field `extern_string.host` is not `0`: it is the handle of `gc_make_host_string`, and the part is `start..start + len` of field `extern_string.range`. Anything else has no host text | `gc_string_host_text` |
 | Table value | The read of 4.12, through cells of the host's own from `gc_hint_cells`. A miss calls `gc_table_get_hinted`, which fills the cell | `gc_table_get` |
+
+**Inline flonums.** A value is an inline flonum when `bits & flonum_mask == flonum_mask`. Below, `r` is `flonum.rotate`, `base` is `flonum.special_base`, `step` is `flonum.special_step`, `last` is `step * (flonum.specials - 1)`, and subtraction wraps.
+
+- Reading: if `bits - base` is at most `last`, the double is the special one `n = (bits - base) / step`, whose `f64` bits are `flonum.special.<n>`. Otherwise its `f64` bits are `rotr(bits & !flonum_mask | (2 - (bits >> 63)), r)`.
+- Making: a double whose `f64` bits `d` have `(d >> (64 - r)) & 3 == 2 - ((d >> (63 - r)) & 1)` is the word `w = rotl(d, r) | flonum_mask`, unless `w - base` is at most `last`; those doubles are boxed. The special double `flonum.special.<n>` is the word `base + n * step`. Every other double is boxed, by `gc_flonum`.
 
 The text of a view without a host handle is outside the arena, out of the host's reach: `gc_string_to_scratch` copies it. Writes, allocations, hash-table lookups and the host references of `gc_make_external` stay exports.

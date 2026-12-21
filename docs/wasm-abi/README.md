@@ -49,7 +49,7 @@ What a host must do, and what it may do for speed. Every fact comes from `assets
 
 | Speedup | Section | Export equivalent |
 | --- | --- | --- |
-| Host direct reads | 4.14 | `gc_car`, `gc_cdr`, `gc_vector_len`, `gc_vector_ref`, `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch`, `gc_string_host_text`, `gc_is_shape`, `gc_as_flonum`, `gc_table_get` |
+| Host direct reads | 4.14 | `gc_car`, `gc_cdr`, `gc_vector_len`, `gc_vector_ref`, `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch`, `gc_string_host_text`, `gc_is_shape`, `gc_flonum` (for an inline flonum), `gc_as_flonum`, `gc_table_get` |
 | Lazy stack writes | 4.4 | Writing each value to the current stack when the host gets it |
 | Lazy stack drops | 4.4 | Lowering `sp` when the host drops values |
 | Inline table-read cells, for compiled code | 4.12 | `gc_table_get` |
