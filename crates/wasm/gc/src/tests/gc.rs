@@ -45,10 +45,8 @@ fn the_runtime_objects_have_their_kinds() {
     assert!(has_kind::<crate::WasmContinuation>(Kind::Procedure));
     assert!(has_kind::<crate::WasmCoroutine>(Kind::Coroutine));
     assert!(has_kind::<crate::WasmWinder>(Kind::Object));
-    // The common objects have the kinds that they have in the bytecode back end.
+    // The common objects have their own kinds.
     assert!(has_kind::<objects::Box>(Kind::Box));
-    // The bytecode back end's own objects mean nothing here.
-    assert!(has_kind::<ragwort_bytecode_core::objects::Closure>(Kind::Object));
 }
 
 #[test]

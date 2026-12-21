@@ -3,46 +3,13 @@
 use std::borrow::Cow;
 use std::rc::{Rc, Weak};
 
-use ragwort_common_front::bundle::{Bundle, Requires, Shelf};
-use ragwort_common_front::module::{Import, Resolver};
-use ragwort_modules_core::{Error as LoadError, Located, Source, library_of, load_located};
-use crate::static_types::Value;
-use ragwort_common_types::gc::{self, Gc, Handle, Mutation};
-use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_bytecode_vm::objects::Module as ModuleObject;
-use ragwort_common_core::{Fault, PrinterDef};
+use ragwort_modules_core::library_of;
+use ragwort_wasm_host::WasmHandle;
 
-use crate::ragwort::{Hosts, RawRagwort, SHELF};
-use crate::{ConversionContext, Error, FromValue, Ragwort};
+use crate::ragwort::{Implicit, RawRagwort};
+use crate::{Error, Ragwort, Shown};
 
-/// A source file of a module.
-struct File {
-    path: Cow<'static, str>,
-    text: Cow<'static, str>,
-}
-
-/// A module that a new module imports without a `require`.
-enum Implicit {
-    Prebuilt(String),
-    Module(Module),
-}
-
-impl Implicit {
-    /// Returns the module to import. A prebuilt one is loaded onto `shelf` on first use.
-    fn load<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, shelf: Shelf<'gc>) -> Result<Gc<'gc, ModuleObject>, Error> {
-        let name = match self {
-            Implicit::Module(module) => return module.object(mc),
-            Implicit::Prebuilt(name) => name.as_str(),
-        };
-        match bundle.require(mc, shelf, name) {
-            Ok(Some(module)) => Ok(module),
-            Ok(None) => Err(Error::UnknownModule(name.to_string())),
-            Err(error) => Err(Error::Compile(format!("prebuilt module `{name}` could not be loaded: {error:?}"))),
-        }
-    }
-}
-
-/// A description of a module. [`ModuleBuilder::run`] compiles it and runs its top level.
+/// A description of a module. [`ModuleBuilder::run`] compiles it inside the runtime and runs its top level.
 ///
 /// ```
 /// # use ragwort::ModuleBuilder;
@@ -51,23 +18,23 @@ impl Implicit {
 ///     .implicit_prebuilt("scheme");
 /// ```
 pub struct ModuleBuilder {
-    name: String,
-    files: Vec<File>,
+    pub(crate) name: String,
+    /// Each file's path and text.
+    pub(crate) files: Vec<(Cow<'static, str>, Cow<'static, str>)>,
     /// Modules in the order they were given. A `require` finds the last one of its name.
-    requires: Vec<Module>,
-    implicit: Vec<Implicit>,
-    printer: Option<&'static PrinterDef>,
+    pub(crate) requires: Vec<Module>,
+    pub(crate) implicit: Vec<Implicit>,
 }
 
 impl ModuleBuilder {
     /// Starts a module called `name`, with no file.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new(), printer: Some(&ragwort_printer_scheme::PRINTER) }
+        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new() }
     }
 
     /// Adds a source file. Files are compiled in the order they are added, as one module. `path` names the file in errors.
     pub fn file(mut self, path: impl Into<Cow<'static, str>>, text: impl Into<Cow<'static, str>>) -> Self {
-        self.files.push(File { path: path.into(), text: text.into() });
+        self.files.push((path.into(), text.into()));
         self
     }
 
@@ -91,112 +58,30 @@ impl ModuleBuilder {
         self
     }
 
-    /// Sets the printer of interpolated strings. The default is Scheme's printer. With `None`, every interpolated value must be a string.
-    pub fn printer(mut self, printer: Option<&'static PrinterDef>) -> Self {
-        self.printer = printer;
-        self
-    }
-
     /// Compiles the module in `ragwort` and runs its top level. Returns the module and the value of its last form, or void if it
     /// has none. If either step fails, there is no module.
-    pub fn run(self, ragwort: &Ragwort) -> Result<(Module, Value), Error> {
-        let raw = ragwort.raw();
-        let mut call = raw.call()?;
-        let (bundle, hosts) = (&*raw.bundle, raw.hosts);
-        let compile_fuel = raw.compile_fuel();
-        let nested = call.is_nested();
-        let compiled = raw.step(|mc| {
-            let mut allowance = compile_fuel.saturating_mul(ragwort_bytecode_vm::PER_FUEL);
-            // A nested compile draws on the run around it: it gets no more than that run can still pay for.
-            if nested {
-                allowance = allowance.min(RawRagwort::payable(mc));
-            }
-            let outer = mc.begin_work(allowance);
-            let parts = self.compile(mc, bundle, hosts);
-            let worked = mc.end_work(outer);
-            if nested {
-                // The allowance was no more than what was left, so this is not refused.
-                let _ = mc.spend_work(worked);
-            }
-            parts
-        });
-        let parts = match compiled {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(Error::OutOfMemory)) => return Err(raw.out_of_memory()),
-            Ok(Err(error)) | Err(error) => return Err(error),
-        };
-        let value = call.run(&parts.thunks)?;
-        let module = Compiled { name: self.name, module: parts.module, warnings: parts.warnings, ragwort: Rc::downgrade(raw) };
-        Ok((Module(Rc::new(module)), value))
+    pub fn run(self, ragwort: &Ragwort) -> Result<(Module, Shown), Error> {
+        ragwort.raw().load(self)
     }
 
-    /// Compiles the module in the arena of `mc`. Its top level does not run yet.
-    fn compile<'gc>(&self, mc: &Mutation<'gc>, bundle: &Bundle, hosts: Hosts) -> Result<Parts, Error> {
-        let shelf = Shelf::of(mc, mc.root(SHELF)).ok_or(Error::Fault(Fault::Malformed))?;
-        let mut sessions = Vec::with_capacity(self.files.len());
-        for file in &self.files {
-            sessions.push(SyntaxSession::named(mc, &file.path, file.text.as_bytes())?);
+    /// Returns the message of a compile that failed: `message`, and for an unbound name of Scheme, the prebuilt module that
+    /// has it. `span` is where the problem is, in the file that the message names.
+    pub(crate) fn failure_message(&self, message: String, span: Option<(u32, u32)>) -> String {
+        let unbound = ragwort_scheme::ExpandErrorKind::Unbound.to_string();
+        let Some((start, end)) = span else { return message };
+        if !message.ends_with(&unbound) {
+            return message;
         }
-        let files: Vec<&SyntaxSession> = sessions.iter().collect();
-        let mut implicit = Vec::with_capacity(self.implicit.len());
-        for entry in &self.implicit {
-            implicit.push(entry.load(mc, bundle, shelf)?);
-        }
-        // A module of another runtime is refused even if the source does not require it.
-        for module in &self.requires {
-            module.object(mc)?;
-        }
-        let mut finder = Finder { required: &self.requires, bundle: bundle.resolver(shelf) };
-        let source = Source { name: &self.name, callable: hosts.callable(), printer: self.printer, files: &files, implicit: &implicit };
-        let loaded = match load_located(mc, shelf.symbols(mc), &source, &mut finder) {
-            Ok(loaded) => loaded,
-            Err(failed) => {
-                let mut message = self.compile_error_message(mc, &sessions, &failed);
-                if let Some(error) = finder.bundle.failed() {
-                    message.push_str(&format!("\na prebuilt module could not be loaded: {error:?}"));
-                }
-                return Err(Error::Compile(message));
+        for (path, text) in &self.files {
+            let prefix = format!("{path}:");
+            if !message.starts_with(&prefix) {
+                continue;
             }
-        };
-        let mut warnings = Vec::with_capacity(loaded.warnings.len());
-        for warning in &loaded.warnings {
-            warnings.push(warning.describe(mc));
-        }
-        let mut thunks = Vec::with_capacity(loaded.thunks.len());
-        for &thunk in &loaded.thunks {
-            thunks.push(Handle::new(mc, thunk)?);
-        }
-        Ok(Parts { module: Handle::new(mc, gc::Value::object(mc, loaded.module))?, thunks, warnings })
-    }
-
-    /// Formats a compile error as `file:line:column: problem`. `sessions` holds the files' sources, in the builder's order.
-    fn compile_error_message(&self, mc: &Mutation<'_>, sessions: &[SyntaxSession], failed: &Located) -> String {
-        let (problem, start) = match &failed.error {
-            LoadError::Read(error) => (error.kind.to_string(), Some(error.start)),
-            LoadError::Expand(error) => (error.kind.to_string(), Some(error.start)),
-            LoadError::Compile(error) => (error.to_string(), error.start()),
-        };
-        // A module-wide error has no file. With one file, it is that file's.
-        let index = match failed.file {
-            Some(index) => Some(index),
-            None if self.files.len() == 1 => Some(0),
-            None => None,
-        };
-        let file = index.and_then(|index| self.files.get(index));
-        let location = match (index, start) {
-            (Some(index), Some(start)) => sessions.get(index).and_then(|session| session.source(mc).ok()?.location(mc, start)),
-            _ => None,
-        };
-        let mut message = match (file, location) {
-            (Some(file), Some(location)) => format!("{}:{}:{}: {problem}", file.path, location.line, location.column),
-            (Some(file), None) => format!("{}: {problem}", file.path),
-            (None, _) => format!("module {}: {problem}", self.name),
-        };
-        if let (Some(file), Some((start, end))) = (file, failed.error.unbound())
-            && let Some(name) = file.text.get(start as usize..end as usize)
-            && let Some(provider) = library_of(name)
-        {
-            message.push_str(&format!("\n`{name}` is in `{provider}`"));
+            if let Some(name) = text.get(start as usize..end as usize)
+                && let Some(provider) = library_of(name)
+            {
+                return format!("{message}\n`{name}` is in `{provider}`");
+            }
         }
         message
     }
@@ -208,14 +93,26 @@ impl ModuleBuilder {
 #[derive(Clone)]
 pub struct Module(Rc<Compiled>);
 
+impl std::fmt::Debug for Module {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Module").field("name", &self.0.name).field("warnings", &self.0.warnings).finish()
+    }
+}
+
 struct Compiled {
     name: String,
-    module: Handle,
+    module: WasmHandle,
     warnings: Vec<String>,
+    /// The number of the runtime, which tells its modules from those of others.
+    runtime: u64,
     ragwort: Weak<RawRagwort>,
 }
 
 impl Module {
+    pub(crate) fn new(name: String, module: WasmHandle, warnings: Vec<String>, ragwort: &Rc<RawRagwort>) -> Self {
+        Self(Rc::new(Compiled { name, module, warnings, runtime: ragwort.id, ragwort: Rc::downgrade(ragwort) }))
+    }
+
     /// Returns the module's name.
     pub fn name(&self) -> &str {
         &self.0.name
@@ -231,64 +128,37 @@ impl Module {
         self.0.ragwort.upgrade().map(Ragwort::from_raw)
     }
 
-    /// Returns the value that the module provides as `name`, converted to `T`.
+    /// Returns the value that the module provides as `name`: an immediate, or the text that `write` gives it.
     ///
     /// It reads the variable as it is now, so it shows a `set!` that ran since the top level. It charges no fuel. Fails with
     /// [`Error::NotProvided`] if the module provides no value of that name, and with [`Error::Dropped`] if its runtime is gone.
     ///
     /// ```
-    /// # use ragwort::{Limits, ModuleBuilder, Ragwort, SCHEME};
-    /// # let bundle = Ragwort::build_bundle(&[&SCHEME], 64 << 20).unwrap();
-    /// # let limits = Limits { heap: 64 << 20, fuel: 1_000_000, cleanup_fuel: 10_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
+    /// # use ragwort::{Bundle, EngineOptions, Limits, ModuleBuilder, Ragwort, SCHEME, Shown};
+    /// # let bundle = Bundle::build(&[&SCHEME], EngineOptions::DEFAULT).unwrap();
+    /// # let limits = Limits { heap: 32 << 20, fuel: 1_000_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
     /// # let ragwort = Ragwort::new(bundle, limits).unwrap();
     /// let builder = ModuleBuilder::new("bot").file("bot.rg", "(provide prefix) (define prefix \"!\")");
     /// let (bot, _) = builder.run(&ragwort).unwrap();
-    /// assert_eq!(bot.get::<String>("prefix").unwrap(), "!");
+    /// assert_eq!(bot.get("prefix").unwrap(), Shown::Written("\"!\"".to_string()));
     /// ```
-    pub fn get<T: FromValue>(&self, name: &str) -> Result<T, Error> {
-        let ragwort = self.ragwort().ok_or(Error::Dropped)?;
-        let raw = ragwort.raw();
-        raw.usable()?;
-        let read = raw.step(|mc| {
-            let module = self.object(mc)?;
-            let Some(import) = Import::named(mc, module, name) else { return Err(Error::NotProvided(name.to_string())) };
-            let Some(value) = import.value(mc) else { return Err(Error::NotProvided(name.to_string())) };
-            Ok(T::from_gc_value(&ConversionContext::new(mc, &ragwort), value)?)
-        });
-        match read {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(Error::OutOfMemory)) => Err(raw.out_of_memory()),
-            Ok(Err(error)) | Err(error) => Err(error),
+    pub fn get(&self, name: &str) -> Result<Shown, Error> {
+        let ragwort = self.0.ragwort.upgrade().ok_or(Error::Dropped)?;
+        match ragwort.module_get(&self.0.module, name)? {
+            Some(value) => Ok(value),
+            None => Err(Error::NotProvided(name.to_string())),
         }
     }
 
-    fn object<'gc>(&self, mc: &Mutation<'gc>) -> Result<Gc<'gc, ModuleObject>, Error> {
-        self.0.module.get(mc)?.downcast::<ModuleObject>(mc).ok_or(Error::Foreign)
+    pub(crate) fn handle(&self) -> &WasmHandle {
+        &self.0.module
     }
-}
 
-/// What a compile leaves for the module.
-struct Parts {
-    module: Handle,
-    thunks: Vec<Handle>,
-    warnings: Vec<String>,
-}
-
-/// Resolves a `require`: first the modules given to the builder, then the bundle.
-struct Finder<'a, 'gc> {
-    required: &'a [Module],
-    bundle: Requires<'a, 'gc>,
-}
-
-impl<'gc> Resolver<'gc> for Finder<'_, 'gc> {
-    fn resolve(&mut self, mc: &Mutation<'gc>, name: &str, from: gc::Value<'gc>) -> Option<Gc<'gc, ModuleObject>> {
-        // The last module of a name replaces the ones given before it. `ModuleBuilder::compile` has checked that every given module is of
-        // this runtime.
-        for module in self.required.iter().rev() {
-            if module.name() == name {
-                return module.object(mc).ok();
-            }
+    /// Fails with [`Error::Foreign`] unless the module is of the runtime numbered `runtime`.
+    pub(crate) fn check_runtime(&self, runtime: u64) -> Result<(), Error> {
+        if self.0.runtime != runtime {
+            return Err(Error::Foreign);
         }
-        self.bundle.resolve(mc, name, from)
+        Ok(())
     }
 }

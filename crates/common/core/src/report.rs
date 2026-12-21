@@ -412,7 +412,7 @@ pub struct Report<'gc> {
 }
 
 impl<'gc> Report<'gc> {
-    /// Describes `raised`, a value that a program raised, such as the value in `ragwort_bytecode_vm::Outcome::Raised`. `code` describes
+    /// Describes `raised`, a value that a program raised, such as the value in [`Outcome::Raised`](crate::Outcome::Raised). `code` describes
     /// the runtime's code.
     pub fn of<C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, raised: Value<'gc>) -> Self {
         Report { value: raised, error: Reports(mc, code).decode(raised), trace: Reports(mc, code).trace(raised) }

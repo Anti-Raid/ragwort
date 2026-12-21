@@ -1,69 +1,185 @@
+//! Runtimes on the wasm runtime: a bundle of Scheme's modules, runs with requires, reading what a module provides, errors with
+//! their position, host calls by name, warnings, limits, cancelling, and blame.
+
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Bundle, CancelToken, Charged, Error, Fault, Limits, ModuleBuilder, Ragwort, SCHEME, Value};
+use crate::{Bundle, CancelToken, EngineOptions, Error, Fault, Limits, ModuleBuilder, Ragwort, SCHEME, Shown, Value};
 
 thread_local! {
-    /// Scheme's prebuilt modules, built once for the tests of a thread.
-    static BUNDLE: Rc<Bundle> = Rc::new(Ragwort::build_bundle(&[&SCHEME], 64 << 20).expect("Scheme's bundle builds"));
+    /// Scheme's modules, with the host calls of the tests, compiled once for the tests of a thread.
+    static BUNDLE: Rc<Bundle> = Rc::new(Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, crate::hosts!(Cancelling, Reenter)).expect("the bundle builds"));
+    /// The token that the host call `cancel-now` cancels.
+    static TOKEN: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+    /// The runtime that `reenter` reaches.
+    static RUNTIME: RefCell<Option<Ragwort>> = const { RefCell::new(None) };
 }
 
-/// The limits of most tests.
-const LIMITS: Limits = Limits { heap: 64 << 20, fuel: 10_000_000, cleanup_fuel: 100_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
+/// The runtime that the tests run: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names, such as a stress build.
+fn runtime_asset() -> Vec<u8> {
+    match std::env::var_os("RAGWORT_TEST_RUNTIME") {
+        Some(path) => std::fs::read(&path).expect("the runtime that RAGWORT_TEST_RUNTIME names"),
+        None => crate::RUNTIME.to_vec(),
+    }
+}
+
+/// The limits of most tests. The heap fits the runtime's region.
+const LIMITS: Limits = Limits { heap: 48 << 20, fuel: 100_000_000, compile_fuel: 100_000_000, depth: Limits::DEPTH };
 
 fn ragwort(limits: Limits) -> Ragwort {
     Ragwort::new(BUNDLE.with(Rc::clone), limits).expect("a runtime starts")
 }
 
 /// A module `main` of one file.
-fn main(text: &'static str) -> ModuleBuilder {
-    ModuleBuilder::new("main").file("main.rg", text)
+fn main(text: impl Into<String>) -> ModuleBuilder {
+    ModuleBuilder::new("main").file("main.rg", text.into())
 }
 
 /// Runs `builder` and returns the value of its last form.
-fn last_value(builder: ModuleBuilder, ragwort: &Ragwort) -> Result<Value, Error> {
-    builder.run(ragwort).map(|(_, value)| value)
+fn last_value(builder: ModuleBuilder, ragwort: &Ragwort) -> Result<Shown, Error> {
+    let (_, value) = builder.run(ragwort)?;
+    Ok(value)
 }
 
-/// The runtime compares two values as `eqv?` and `equal?` do. A value of another runtime is refused.
+/// The value of a run that gave the integer `integer`.
+fn integer(integer: i64) -> Shown {
+    Shown::Value(Value::Integer(integer))
+}
+
+/// Returns the first line of `message`: the error, without the traceback.
+fn first_line(message: &str) -> &str {
+    message.lines().next().unwrap_or("")
+}
+
+/// Returns the message of the error that `text` raises.
+fn raised(ragwort: &Ragwort, text: &str) -> String {
+    match main(text.to_string()).run(ragwort) {
+        Err(Error::Raised { message, .. }) => message,
+        Err(error) => panic!("{text}: {error:?}"),
+        Ok(_) => panic!("{text}: nothing raised"),
+    }
+}
+
+/// A host library with one call, `cancel-now`, which cancels the token in [`TOKEN`].
+#[derive(crate::host::HostLibrary)]
+#[host_library(crate = crate::host)]
+enum Cancelling {
+    CancelNow,
+}
+
+#[crate::host::host_call(crate = crate::host, name = "cancel-now")]
+fn cancel_now() -> i64 {
+    TOKEN.with_borrow(|token| {
+        if let Some(token) = token {
+            token.cancel();
+        }
+    });
+    0
+}
+
+/// A host library whose one operation reaches the runtime in [`RUNTIME`] from inside a run. See [`reenter_call`].
+#[derive(crate::host::HostLibrary)]
+#[host_library(crate = crate::host)]
+enum Reenter {
+    #[host(ReenterCall)]
+    Reenter,
+}
+
+/// `(reenter mode)`. Mode 0 runs another module and returns 1 if the runtime was busy. Mode 4 cancels the runtime's runs and
+/// returns 4. Any other mode panics.
+#[crate::host::host_call(name = "reenter", crate = crate::host)]
+fn reenter_call(mode: i64) -> i64 {
+    let ragwort = RUNTIME.with(|runtime| runtime.borrow().clone()).expect("a runtime to reach");
+    match mode {
+        0 => {
+            let busy = matches!(main("7").run(&ragwort), Err(Error::Busy));
+            if busy {
+                1
+            } else {
+                0
+            }
+        }
+        4 => {
+            ragwort.cancel_token().cancel();
+            4
+        }
+        _ => panic!("a host function panics"),
+    }
+}
+
+/// A runtime set as the one that `reenter` reaches.
+fn reentrant(limits: Limits) -> Ragwort {
+    let ragwort = ragwort(limits);
+    RUNTIME.with(|runtime| *runtime.borrow_mut() = Some(ragwort.clone()));
+    ragwort
+}
+
 #[test]
-fn the_runtime_compares_values() {
-    let ragwort = ragwort(LIMITS);
-    let text = "(require scheme) (list 1 \"two\" (vector 3))";
-    let first = last_value(main(text), &ragwort).unwrap();
-    let second = last_value(main(text), &ragwort).unwrap();
-    assert!(ragwort.eqv(&first, &first).unwrap() && !ragwort.eqv(&first, &second).unwrap());
-    assert!(ragwort.equal(&first, &second).unwrap() && !ragwort.equal(&first, &Value::Integer(1)).unwrap());
-    assert!(ragwort.eqv(&Value::Integer(7), &Value::Integer(7)).unwrap() && !ragwort.eqv(&Value::Integer(7), &Value::Float(7.0)).unwrap());
-    let other = self::ragwort(LIMITS);
-    let foreign = last_value(main(text), &other).unwrap();
-    assert!(matches!(ragwort.eqv(&first, &foreign), Err(Error::Foreign)));
-    assert!(matches!(ragwort.equal(&first, &foreign), Err(Error::Foreign)));
+fn plain_values_compare_as_eqv_and_equal() {
+    assert!(Value::Integer(7).eqv(&Value::Integer(7)) && !Value::Integer(7).eqv(&Value::Float(7.0)));
+    assert!(Value::Float(f64::NAN).eqv(&Value::Float(f64::NAN)) && !Value::Float(0.0).eqv(&Value::Float(-0.0)));
+    assert!(Value::Char('a').equal(&Value::Char('a')) && !Value::Null.equal(&Value::Nil));
 }
 
 #[test]
 fn run_returns_the_last_value() {
     let ragwort = ragwort(LIMITS);
-    assert_eq!(last_value(main("(require scheme) (define x 20) (+ x 1) (* x 2)"), &ragwort).unwrap(), Value::Integer(40));
-    assert_eq!(last_value(main("(require scheme) (define x 1)"), &ragwort).unwrap(), Value::Void);
+    assert_eq!(last_value(main("(require scheme) (define x 20) (+ x 1) (* x 2)"), &ragwort).unwrap(), integer(40));
+    assert_eq!(last_value(main("(require scheme) (define x 1)"), &ragwort).unwrap(), Shown::Value(Value::Void));
+}
+
+#[test]
+fn values_come_back_as_immediates_or_written() {
+    let ragwort = ragwort(LIMITS);
+    let cases: [(&str, Shown); 8] = [
+        ("#t", Shown::Value(Value::Boolean(true))),
+        ("'()", Shown::Value(Value::Null)),
+        ("#nil", Shown::Value(Value::Nil)),
+        ("#\\x", Shown::Value(Value::Char('x'))),
+        ("-7", integer(-7)),
+        ("1.5", Shown::Value(Value::Float(1.5))),
+        ("(list 1 \"two\" 'three)", Shown::Written("(1 \"two\" three)".to_string())),
+        ("(expt 2 100)", Shown::Written("1267650600228229401496703205376".to_string())),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(last_value(main(format!("(require scheme) {source}")), &ragwort).unwrap(), expected, "{source}");
+    }
 }
 
 #[test]
 fn a_module_requires_another_by_name() {
     let ragwort = ragwort(LIMITS);
-    let (util, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide twice) (define (twice x) (* 2 x))").run(&ragwort).unwrap();
-    assert_eq!(util.name(), "util");
-    let main = ModuleBuilder::new("main").file("main.rg", "(require util) (twice 21)").require(&util);
-    assert_eq!(last_value(main, &ragwort).unwrap(), Value::Integer(42));
+    let (util, value) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide twice) (define (twice x) (* 2 x))").run(&ragwort).unwrap();
+    assert_eq!((util.name(), value), ("util", Shown::Value(Value::Void)));
+    assert_eq!(last_value(main("(require util) (twice 21)").require(&util), &ragwort).unwrap(), integer(42));
+    // Without the require, `util` is unknown.
+    assert!(matches!(main("(require util) (twice 21)").run(&ragwort), Err(Error::Compile(_))));
 }
 
 #[test]
 fn a_module_imports_prebuilt_and_other_modules_implicitly() {
     let ragwort = ragwort(LIMITS);
-    assert_eq!(last_value(ModuleBuilder::new("main").file("main.rg", "(+ 1 2)").implicit_prebuilt("scheme"), &ragwort).unwrap(), Value::Integer(3));
+    assert_eq!(last_value(main("(+ 1 2)").implicit_prebuilt("scheme"), &ragwort).unwrap(), integer(3));
     let (util, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide answer) (define answer 42)").run(&ragwort).unwrap();
-    assert_eq!(last_value(ModuleBuilder::new("main").file("main.rg", "answer").implicit(&util), &ragwort).unwrap(), Value::Integer(42));
-    let missing = ModuleBuilder::new("main").file("main.rg", "1").implicit_prebuilt("no/such");
+    assert_eq!(last_value(main("answer").implicit(&util), &ragwort).unwrap(), integer(42));
+    let missing = main("1").implicit_prebuilt("no/such");
     assert!(matches!(missing.run(&ragwort), Err(Error::UnknownModule(name)) if name == "no/such"));
+}
+
+#[test]
+fn a_module_given_again_by_name_replaces_the_first() {
+    let ragwort = ragwort(LIMITS);
+    let (first, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide which) (define which 1)").run(&ragwort).unwrap();
+    let (second, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide which) (define which 2)").run(&ragwort).unwrap();
+    let builder = main("(require scheme util) which").require(&first).require(&second);
+    assert_eq!(last_value(builder, &ragwort).unwrap(), integer(2));
+}
+
+#[test]
+fn several_files_make_one_module() {
+    let ragwort = ragwort(LIMITS);
+    let builder = ModuleBuilder::new("main").file("a.rg", "(require scheme) (define a 40)").file("b.rg", "(+ a 2)");
+    assert_eq!(last_value(builder, &ragwort).unwrap(), integer(42));
 }
 
 #[test]
@@ -75,39 +191,56 @@ fn a_compile_error_names_the_file_and_place() {
     // An unbound name of Scheme says which prebuilt module has it.
     let Err(Error::Compile(message)) = main("(car '(1))").run(&ragwort) else { panic!("a compile error") };
     assert!(message.starts_with("main.rg:1:2: ") && message.contains("`car` is in `scheme/"), "{message}");
+    let Err(Error::Compile(message)) = ModuleBuilder::new("main").file("a.rg", "(require scheme)\n(+ 1 nope)").run(&ragwort) else { panic!("a compile error") };
+    assert_eq!(message, "a.rg:2:6: undefined identifier");
 }
 
 #[test]
 fn a_raised_value_is_reported() {
     let ragwort = ragwort(LIMITS);
-    let failed = ModuleBuilder::new("main").file("main.rg", "(require scheme) (error \"boom\" 1)").run(&ragwort);
-    let Err(Error::Raised { message, value }) = failed else { panic!("a raised value") };
+    let Err(Error::Raised { message, value }) = main("(require scheme) (error \"boom\" 1)").run(&ragwort) else { panic!("a raised value") };
     assert!(message.contains("boom"), "{message}");
-    assert!(matches!(value, Value::Error(_)));
+    assert!(matches!(value, Shown::Written(_)), "{value:?}");
+    let Err(Error::Raised { message, value }) = main("(require scheme) (raise 7)").run(&ragwort) else { panic!("a raised value") };
+    assert_eq!(value, integer(7));
+    assert!(message.contains('7'), "{message}");
     // The runtime goes on.
-    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), integer(3));
 }
 
 #[test]
-fn a_run_out_of_fuel_runs_its_exits() {
-    let ragwort = ragwort(Limits { fuel: 100_000, ..LIMITS });
-    let (flag, _) = ModuleBuilder::new("flag")
-        .file(
-            "flag.rg",
-            "(require scheme) (provide flag spin) (define flag (box #f)) (define (spin) (dynamic-wind (lambda () #f) (lambda () (let loop () (loop))) (lambda () (set-box! flag #t))))",
-        )
-        .run(&ragwort)
-        .unwrap();
-    let spin = ModuleBuilder::new("main").file("main.rg", "(require flag) (spin)").require(&flag);
-    assert!(matches!(spin.run(&ragwort), Err(Error::OutOfFuel)));
-    let read = ModuleBuilder::new("main").file("main.rg", "(require scheme flag) (unbox flag)").require(&flag);
-    assert_eq!(last_value(read, &ragwort).unwrap(), Value::Boolean(true));
+fn a_compile_returns_its_warnings() {
+    let ragwort = ragwort(LIMITS);
+    let source = "(require scheme)\n(define (f x) (case (type-of x) [(strng) 1] [else 2]))\n(f 1)";
+    let (module, value) = main(source).run(&ragwort).unwrap();
+    assert_eq!(value, integer(2));
+    assert_eq!(module.warnings(), ["main.rg:2:35: warning: unknown type-of kind: this datum will never match".to_string()]);
+}
+
+/// `Module::get` reads what a module provides, also what it passes on from another module. It reads no other definition and
+/// no macro.
+#[test]
+fn a_module_gives_what_it_provides() {
+    let ragwort = ragwort(LIMITS);
+    let text = "(require scheme) (provide count name twice bump!) (define count 3) (define name \"bot\") (define secret 9) (define (bump!) (set! count (+ count 1))) (define-syntax twice (syntax-rules () [(_ x) (* 2 x)]))";
+    let (inner, _) = ModuleBuilder::new("inner").file("inner.rg", text).run(&ragwort).unwrap();
+    assert_eq!(inner.get("count").unwrap(), integer(3));
+    assert_eq!(inner.get("name").unwrap(), Shown::Written("\"bot\"".to_string()));
+    assert!(matches!(inner.get("secret"), Err(Error::NotProvided(name)) if name == "secret"));
+    assert!(matches!(inner.get("twice"), Err(Error::NotProvided(_))));
+    // A `set!` since the top level shows.
+    last_value(main("(require inner) (bump!)").require(&inner), &ragwort).unwrap();
+    assert_eq!(inner.get("count").unwrap(), integer(4));
+    let (outer, _) = ModuleBuilder::new("outer").file("outer.rg", "(require inner) (provide count)").require(&inner).run(&ragwort).unwrap();
+    assert_eq!(outer.get("count").unwrap(), integer(4));
+    drop(ragwort);
+    assert!(matches!(outer.get("count"), Err(Error::Dropped)));
 }
 
 #[test]
 fn a_module_does_not_keep_its_runtime_alive() {
     let ragwort = ragwort(LIMITS);
-    let (module, _) = ModuleBuilder::new("main").file("main.rg", "1").run(&ragwort).unwrap();
+    let (module, _) = main("1").run(&ragwort).unwrap();
     assert!(module.ragwort().is_some());
     drop(ragwort);
     assert!(module.ragwort().is_none());
@@ -117,43 +250,75 @@ fn a_module_does_not_keep_its_runtime_alive() {
 fn a_module_of_another_runtime_is_refused() {
     let (first, second) = (ragwort(LIMITS), ragwort(LIMITS));
     let (util, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide one) (define one 1)").run(&first).unwrap();
-    let main = ModuleBuilder::new("main").file("main.rg", "(require util) one").require(&util);
-    assert!(matches!(main.run(&second), Err(Error::Foreign)));
+    assert!(matches!(main("(require util) one").require(&util).run(&second), Err(Error::Foreign)));
+    assert!(matches!(main("one").implicit(&util).run(&second), Err(Error::Foreign)));
 }
 
 #[test]
-fn running_out_of_memory_poisons_the_runtime() {
+fn out_of_fuel_is_an_error() {
+    let ragwort = ragwort(Limits { fuel: 1_000, compile_fuel: 2_000_000, ..LIMITS });
+    let result = main("(require scheme) (let loop ([n 0]) (loop (+ n 1)))").run(&ragwort);
+    assert!(matches!(result, Err(Error::OutOfFuel)), "{result:?}");
+}
+
+/// Decision A: a run that stops for lack of fuel runs no `dynamic-wind` exits.
+#[test]
+fn a_run_out_of_fuel_does_not_run_its_exits() {
+    let ragwort = ragwort(Limits { fuel: 100_000, ..LIMITS });
+    let (flag, _) = ModuleBuilder::new("flag")
+        .file(
+            "flag.rg",
+            "(require scheme) (provide flag spin) (define flag (box #f)) (define (spin) (dynamic-wind (lambda () #f) (lambda () (let loop () (loop))) (lambda () (set-box! flag #t))))",
+        )
+        .run(&ragwort)
+        .unwrap();
+    assert!(matches!(main("(require flag) (spin)").require(&flag).run(&ragwort), Err(Error::OutOfFuel)));
+    let read = main("(require scheme flag) (unbox flag)").require(&flag);
+    assert_eq!(last_value(read, &ragwort).unwrap(), Shown::Value(Value::Boolean(false)));
+}
+
+/// The steps of the host before and after a run, such as building the table of the modules it requires, get fuel of their own.
+#[test]
+fn a_run_after_one_out_of_fuel_has_fuel_for_its_requires() {
+    let ragwort = ragwort(Limits { fuel: 100_000, ..LIMITS });
+    let (spin, _) = ModuleBuilder::new("spin").file("spin.rg", "(provide spin) (define (spin) (let loop () (loop)))").run(&ragwort).unwrap();
+    assert!(matches!(main("(require spin) (spin)").require(&spin).run(&ragwort), Err(Error::OutOfFuel)));
+    assert_eq!(last_value(main("1").require(&spin), &ragwort).unwrap(), Shown::Value(Value::Integer(1)));
+    assert!(matches!(main("(require spin) (spin)").require(&spin).run(&ragwort), Err(Error::OutOfFuel)));
+    assert_eq!(spin.get("spin").map(|shown| matches!(shown, Shown::Written(_))).ok(), Some(true));
+}
+
+#[test]
+fn running_out_of_memory_is_an_error() {
     let ragwort = ragwort(Limits { heap: 4 << 20, ..LIMITS });
     let huge = main("(require scheme) (make-vector 10000000 0)");
     assert!(matches!(huge.run(&ragwort), Err(Error::OutOfMemory)));
-    assert!(matches!(main("1").run(&ragwort), Err(Error::Poisoned)));
 }
 
-/// An intrinsic that builds a list too long for the room left collects inside its step first. Before, the garbage of the last
-/// run made the second run fail in a 16 MB heap, depending on where the collector was in its cycle.
+/// An intrinsic that builds a list too long for the room left collects first. The garbage of the last run does not make the
+/// next one fail.
 #[test]
 fn a_long_reverse_collects_the_garbage_of_the_last_run() {
     let ragwort = ragwort(Limits { heap: 16 << 20, ..LIMITS });
     for round in 0..3 {
         let reversed = main("(require scheme) (define (build i acc) (if (= i 0) acc (build (- i 1) (cons i acc)))) (length (reverse (build 125000 '())))");
         let value = last_value(reversed, &ragwort);
-        assert!(matches!(value, Ok(Value::Integer(125_000))), "round {round}: {value:?}");
+        assert!(matches!(value, Ok(Shown::Value(Value::Integer(125_000)))), "round {round}: {value:?}");
     }
 }
 
+/// A compile and the top level share one allowance, so a compile that uses it up ends as a run does.
 #[test]
 fn a_compile_stops_when_its_fuel_is_used_up() {
-    let ragwort = ragwort(Limits { compile_fuel: 100_000, ..LIMITS });
+    let ragwort = ragwort(Limits { fuel: 0, compile_fuel: 100_000, ..LIMITS });
     // A macro that never returns.
     let spin = main("(require scheme) (define-syntax spin (lambda (stx) (let loop () (loop)))) (spin)");
-    let Err(Error::Compile(message)) = spin.run(&ragwort) else { panic!("compiled") };
-    assert!(message.contains("out of fuel"), "{message}");
+    assert!(matches!(spin.run(&ragwort), Err(Error::OutOfFuel)));
     // A file of many requires.
     let requires = "(require scheme) ".repeat(5_000);
-    let Err(Error::Compile(message)) = ModuleBuilder::new("main").file("main.rg", requires).run(&ragwort) else { panic!("compiled") };
-    assert!(message.contains("out of fuel"), "{message}");
+    assert!(matches!(main(requires).run(&ragwort), Err(Error::OutOfFuel)));
     // The runtime goes on.
-    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), integer(3));
 }
 
 #[test]
@@ -161,46 +326,36 @@ fn code_too_large_for_the_heap_does_not_compile() {
     let ragwort = ragwort(Limits { heap: 8 << 20, ..LIMITS });
     // Each branch result stays live until the call, so the sets of live values grow with the square of the count.
     let text = format!("(require scheme) (define (f x) (vector {}))", "(or x 1) ".repeat(3_000));
-    let Err(Error::Compile(message)) = ModuleBuilder::new("main").file("main.rg", text).run(&ragwort) else { panic!("compiled") };
-    assert!(message.contains("code too large"), "{message}");
-    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    let failed = main(text).run(&ragwort);
+    assert!(matches!(failed, Err(Error::Compile(ref message)) if message.contains("code too large")) || matches!(failed, Err(Error::OutOfMemory)), "{failed:?}");
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), integer(3));
 }
 
 #[test]
 fn a_top_level_that_yields_raises_an_error() {
     let ragwort = ragwort(LIMITS);
-    let Err(Error::Raised { message, .. }) = main("(require scheme) (co/yield 1)").run(&ragwort) else { panic!("not raised") };
+    let message = raised(&ragwort, "(require scheme) (co/yield 1)");
     assert!(message.contains("yield outside a coroutine"), "{message}");
     // A guard catches it, and the runtime goes on.
-    assert_eq!(last_value(main("(require scheme) (guard (e (#t 7)) (co/yield 1))"), &ragwort).unwrap(), Value::Integer(7));
-    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    assert_eq!(last_value(main("(require scheme) (guard (e (#t 7)) (co/yield 1))"), &ragwort).unwrap(), integer(7));
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), integer(3));
 }
 
 #[test]
 fn a_coroutine_lives_across_runs() {
     let ragwort = ragwort(LIMITS);
+    // Does nothing: the runtime does not compact idle coroutines.
     ragwort.set_idle_coroutines(Some(2)).unwrap();
-    // Six counters, so some leave the idle list and are compacted.
     let source = "(require scheme) (provide counters)
         (define (counter) (make-coroutine (lambda () (let loop ([n 1]) (co/yield n) (loop (+ n 1))))))
         (define counters (vector (counter) (counter) (counter) (counter) (counter) (counter)))";
     let (counters, _) = ModuleBuilder::new("counters").file("counters.rg", source).run(&ragwort).unwrap();
     let total = "(require scheme counters) (let loop ([i 0] [sum 0]) (if (= i 6) sum (loop (+ i 1) (+ sum (co/resume (vector-ref counters i))))))";
-    assert_eq!(last_value(main(total).require(&counters), &ragwort).unwrap(), Value::Integer(6));
-    assert_eq!(last_value(main(total).require(&counters), &ragwort).unwrap(), Value::Integer(12));
+    assert_eq!(last_value(main(total).require(&counters), &ragwort).unwrap(), integer(6));
+    assert_eq!(last_value(main(total).require(&counters), &ragwort).unwrap(), integer(12));
     // A top level that yields fails with an error. The counters go on.
     assert!(matches!(main("(require scheme) (co/yield 1)").run(&ragwort), Err(Error::Raised { .. })));
-    assert_eq!(last_value(main(total).require(&counters), &ragwort).unwrap(), Value::Integer(18));
-}
-
-#[test]
-fn a_macro_that_loops_runs_out_of_its_budget() {
-    let ragwort = ragwort(LIMITS);
-    let source = "(require scheme) (define-syntax spin (lambda (stx) (let loop () (loop)))) (spin)";
-    let Err(Error::Compile(message)) = main(source).run(&ragwort) else { panic!("not a compile error") };
-    assert!(message.ends_with("macro transformer ran out of fuel"), "{message}");
-    // The runtime still works.
-    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    assert_eq!(last_value(main(total).require(&counters), &ragwort).unwrap(), integer(18));
 }
 
 #[test]
@@ -209,12 +364,82 @@ fn a_fault_names_its_message_and_code() {
 }
 
 #[test]
-fn a_module_given_again_by_name_replaces_the_first() {
+fn an_imported_procedure_with_a_constant_inlines_into_its_caller() {
     let ragwort = ragwort(LIMITS);
-    let (first, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide which) (define which 1)").run(&ragwort).unwrap();
-    let (second, _) = ModuleBuilder::new("util").file("util.rg", "(require scheme) (provide which) (define which 2)").run(&ragwort).unwrap();
-    let builder = main("(require scheme util) which").require(&first).require(&second);
-    assert_eq!(last_value(builder, &ragwort).unwrap(), Value::Integer(2));
+    let util = "(require scheme) (provide pick) (define (pick i) (vector-ref #(red green blue) i))";
+    let (util, _) = ModuleBuilder::new("util").file("util.rg", util).run(&ragwort).expect("util loads");
+    // The template of `pick` holds a vector, which the inlined copy reads from `util`'s program vector.
+    assert_eq!(last_value(main("(require util) (pick 1)").require(&util), &ragwort).unwrap(), Shown::Written("green".to_string()));
+    let Err(Error::Raised { message, .. }) = main("(require util) (pick 7)").require(&util).run(&ragwort) else { panic!("a raise") };
+    // Inlined, the failing `vector-ref` is in `main`'s code: called, it would be in `pick`'s, at `util.rg`.
+    assert!(message.contains("main.rg:1") && !message.contains("util.rg"), "{message}");
+}
+
+/// A `car` of a non-pair names `car` and its argument in the message.
+#[test]
+fn an_inline_car_failure_names_car_and_its_argument() {
+    let ragwort = ragwort(LIMITS);
+    let message = raised(&ragwort, "(require scheme) (define (f x) (car x)) (f 5)");
+    assert_eq!(first_line(&message), "error: car: wrong type of argument: 5");
+}
+
+/// A prelude procedure whose `else` cp0 moved into a join keeps its inlined frame and the caller's line when that `else`
+/// raises: the join runs in the frame of the code around it.
+#[test]
+fn a_raise_in_an_inlined_branch_join_keeps_its_frames() {
+    let ragwort = ragwort(LIMITS);
+    let message = raised(&ragwort, "(require scheme)\n(max 1 'a)");
+    assert!(message.contains("\n  in max [inlined] (scheme/number:") && message.ends_with("\n  at main.rg:2"), "{message}");
+}
+
+#[test]
+fn spread_intrinsic_calls_give_their_values_and_errors() {
+    let ragwort = ragwort(LIMITS);
+    let values = [
+        ("(apply + '(1 2 3 4))", 10),
+        ("(apply + 1 2 '(3 4))", 10),
+        ("(rg/intr/apply + 1 '(2 3))", 6),
+        ("(string-length (apply string-append (list \"ab\" \"c\" \"def\")))", 6),
+        ("(apply max 3 '(9 2))", 9),
+        ("(apply + '())", 0),
+    ];
+    for (expression, expected) in values {
+        assert_eq!(last_value(main(format!("(require scheme) {expression}")), &ragwort).unwrap(), integer(expected), "{expression}");
+    }
+    // The first lines that the VM gave for the same errors.
+    let errors = [
+        ("(apply + 1 '(2 . 3))", "error: argument list is not a proper list"),
+        ("(apply + 1 'x)", "error: argument list is not a proper list"),
+        ("(apply + 1 '(2 a))", "error: +: wrong type of argument: 1 2 a"),
+        ("(rg/intr/apply string-append \"a\" '(1))", "error: string-append: wrong type of argument: \"a\" 1"),
+    ];
+    for (expression, expected) in errors {
+        let message = raised(&ragwort, &format!("(require scheme) {expression}"));
+        assert_eq!(first_line(&message), expected, "{expression}");
+    }
+}
+
+#[test]
+fn procedural_macros_and_datatypes_run() {
+    // A module-local `syntax-case` macro, one that calls `define-for-syntax` code, and `define-datatype` with `cases`, whose
+    // transformers the runtime runs while it compiles.
+    let source = "(require scheme)
+(define-for-syntax double (lambda (n) (* 2 n)))
+(define-syntax swap! (lambda (stx) (syntax-case stx () ((_ a b) #'(let ((t a)) (set! a b) (set! b t))))))
+(define-syntax const-doubled (lambda (stx) (syntax-case stx () ((_ n) (datum->syntax stx (double (syntax->datum #'n)))))))
+(define-datatype shape shape? (disc (r number?)) (quad (s number?)))
+(define (area x) (cases shape x (disc (r) (* 3 r r)) (quad (s) (* s s))))
+(define p 1)
+(define q 2)
+(swap! p q)
+(+ (* 1000 p) (* 100 q) (const-doubled 21) (area (disc 2)) (area (quad 3)))";
+    assert_eq!(last_value(main(source), &ragwort(LIMITS)).unwrap(), integer(2163));
+}
+
+#[test]
+fn source_calls_host_calls_by_name() {
+    let ragwort = ragwort(LIMITS);
+    assert_eq!(last_value(main("(rg/intr cancel-now)"), &ragwort).unwrap(), integer(0));
 }
 
 /// A host library with one call, `triple`.
@@ -238,129 +463,66 @@ static TRIPLED: crate::PrebuiltModule = crate::PrebuiltModule {
     requires: &[],
 };
 
-/// A bundle built with host calls runs them in its top levels. A runtime loads it only if its host calls start with the bundle's.
+/// A bundle's modules call the bundle's host calls, also in their top levels. Without the host calls, they do not load.
 #[test]
-fn a_bundle_calls_the_host_calls_it_was_built_with() {
-    let bundle = Rc::new(Ragwort::build_bundle_with_hosts(&[&SCHEME, &TRIPLED], 64 << 20, crate::hosts!(Tripling)).expect("the bundle builds"));
-    let ragwort = Ragwort::with_hosts(Rc::clone(&bundle), crate::hosts!(Tripling, Reenter), LIMITS).expect("a runtime starts");
-    assert_eq!(last_value(main("(require scheme lib/tripled) (+ nine (triple 5))"), &ragwort).unwrap(), Value::Integer(24));
-    assert!(matches!(Ragwort::with_hosts(Rc::clone(&bundle), crate::hosts!(Reenter, Tripling), LIMITS), Err(Error::Hosts(_))));
-    assert!(matches!(Ragwort::new(Rc::clone(&bundle), LIMITS), Err(Error::Hosts(_))));
-    // Without the host calls, the library does not compile.
-    assert!(Ragwort::build_bundle(&[&SCHEME, &TRIPLED], 64 << 20).is_err());
+fn a_bundle_calls_its_host_calls() {
+    let bundle = Bundle::build_runtime(&runtime_asset(), &[&SCHEME, &TRIPLED], EngineOptions::DEFAULT, crate::hosts!(Tripling)).expect("the bundle builds");
+    let ragwort = Ragwort::new(bundle, LIMITS).expect("a runtime starts");
+    assert_eq!(last_value(main("(require scheme lib/tripled) (+ nine (triple 5))"), &ragwort).unwrap(), integer(24));
+    let bare = Bundle::build_runtime(&runtime_asset(), &[&SCHEME, &TRIPLED], EngineOptions::DEFAULT, crate::Hosts::NONE).expect("the bundle builds");
+    assert!(matches!(Ragwort::new(bare, LIMITS), Err(Error::Compile(_))));
 }
 
-/// `hosts!` fills the tables of both back ends from the same library types, in the same order, and a runtime refuses hosts
-/// whose wasm tables are not those of its declarations.
+/// A bundle refuses hosts whose tables are not those of their declarations.
 #[test]
-fn hosts_hold_the_tables_of_both_back_ends() {
+fn hosts_must_match_their_declarations() {
     let hosts = crate::hosts!(Tripling, Reenter);
-    assert_eq!(hosts.wasm.len(), hosts.libs.len());
-    for ((vm, wasm), defs) in hosts.libs.iter().zip(hosts.wasm).zip(hosts.defs) {
-        assert_eq!(vm.defs, *defs);
+    for (wasm, defs) in hosts.wasm.iter().zip(hosts.defs) {
         assert_eq!(wasm.defs, *defs);
     }
     let missing = crate::Hosts { wasm: &[], ..hosts };
-    assert!(matches!(Ragwort::with_hosts(BUNDLE.with(Rc::clone), missing, LIMITS), Err(Error::Hosts(_))));
+    assert!(matches!(Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, missing), Err(Error::Hosts(_))));
 }
 
-/// A host library whose one operation reaches the runtime in [`RUNTIME`] from inside a run. See [`reenter`].
-#[derive(crate::host::HostLibrary)]
-#[host_library(crate = crate::host)]
-enum Reenter {
-    #[host(ReenterCall)]
-    Reenter,
-}
-
-thread_local! {
-    /// The runtime that `reenter` reaches.
-    static RUNTIME: std::cell::RefCell<Option<Ragwort>> = const { std::cell::RefCell::new(None) };
-}
-
-/// `(reenter mode)`. Mode 0 runs another module and returns its value. Mode 1 makes 10,000 pairs in a nested step and
-/// returns their count. Mode 2 asks for a step and returns 2 if it gets one. Mode 3 panics. Mode 4 cancels the runtime's runs
-/// and returns 4.
-#[crate::host::host_call(name = "reenter", crate = crate::host)]
-fn reenter_call(mode: i64) -> i64 {
-    let ragwort = RUNTIME.with(|runtime| runtime.borrow().clone()).expect("a runtime to reach");
-    match mode {
-        0 => match last_value(main("7"), &ragwort) {
-            Ok(Value::Integer(value)) => value,
-            _ => -1,
-        },
-        1 => ragwort.raw().mutate(made_pairs).expect("a nested step"),
-        2 => {
-            let stepped = ragwort.raw().step(|_| ()).is_ok();
-            if stepped {
-                2
-            } else {
-                0
-            }
-        }
-        4 => {
-            ragwort.cancel_token().cancel();
-            4
-        }
-        _ => panic!("a host function panics"),
-    }
-}
-
-/// Makes a list of 10,000 pairs and returns its length.
-fn made_pairs(mc: &ragwort_common_types::gc::Mutation<'_>) -> i64 {
-    let pairs = ragwort_common_types::pair::Pairs::new(mc);
-    let mut list = ragwort_common_types::gc::Value::NULL;
-    for _ in 0..10_000 {
-        list = pairs.cons(ragwort_common_types::gc::Value::NULL, list).expect("room for a pair").value(mc);
-    }
-    pairs.list_len(list).map_or(0, |len| len as i64)
-}
-
-/// Runs `(reenter mode)` in a runtime with the `reenter` host library, which `reenter` reaches through [`RUNTIME`].
-fn reentered(ragwort: &Ragwort, mode: i64) -> Result<Value, Error> {
-    let text = format!("(require scheme) (rg/intr reenter {mode})");
-    let builder = ModuleBuilder::new("main").file("main.rg", text);
-    builder.run(ragwort).map(|(_, value)| value)
-}
-
-/// A runtime with the `reenter` host library, set as the one that `reenter` reaches.
-fn reentrant(limits: Limits) -> Ragwort {
-    let ragwort = Ragwort::with_hosts(BUNDLE.with(Rc::clone), crate::hosts!(Reenter), limits).expect("a runtime starts");
-    RUNTIME.with(|runtime| *runtime.borrow_mut() = Some(ragwort.clone()));
-    ragwort
-}
-
-/// A host function reaches its runtime while the runtime runs it. It runs code there, and its steps nest in the step of the run.
-/// A panic poisons the runtime.
+/// A host call that calls the API of its own runtime while it runs gets [`Error::Busy`]. A panic poisons the runtime.
 #[test]
-fn a_host_function_reaches_its_runtime() {
+fn a_host_call_cannot_run_a_module_of_its_runtime() {
     let ragwort = reentrant(LIMITS);
-    assert_eq!(reentered(&ragwort, 0).unwrap(), Value::Integer(7));
-    assert_eq!(reentered(&ragwort, 1).unwrap(), Value::Integer(10_000));
-    assert_eq!(reentered(&ragwort, 2).unwrap(), Value::Integer(2));
-    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reentered(&ragwort, 3)));
+    assert_eq!(last_value(main("(require scheme) (rg/intr reenter 0)"), &ragwort).unwrap(), integer(1));
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), integer(3));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| main("(require scheme) (rg/intr reenter 3)").run(&ragwort)));
     assert!(panicked.is_err());
-    assert!(matches!(last_value(main("1"), &ragwort), Err(Error::Poisoned)));
+    assert!(matches!(main("1").run(&ragwort), Err(Error::Poisoned)));
     RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
 }
 
-/// A run that is cancelled ends at its next slice. Its `dynamic-wind` exits run, and the runtime runs code again once the token is
-/// reset.
+/// A run that is cancelled ends at its next pause, without running its `dynamic-wind` exits. The flag stays set, so the next
+/// call runs nothing, and the runtime runs code again once the token is reset.
 #[test]
-fn a_cancelled_run_ends_and_runs_its_exits() {
+fn a_cancelled_run_ends() {
     let ragwort = reentrant(LIMITS);
-    let state = ModuleBuilder::new("state").file("state.rg", "(require scheme) (provide left mark!) (define left 0) (define (mark!) (set! left 1))");
-    let (state, _) = state.run(&ragwort).unwrap();
-    assert_eq!(state.get::<i64>("left").unwrap(), 0);
+    let (state, _) = ModuleBuilder::new("state").file("state.rg", "(require scheme) (provide left mark!) (define left 0) (define (mark!) (set! left 1))").run(&ragwort).unwrap();
     let text = "(require scheme state) (dynamic-wind (lambda () #f) (lambda () (rg/intr reenter 4) (let loop () (loop))) (lambda () (mark!)))";
-    let spin = ModuleBuilder::new("main").file("main.rg", text).require(&state);
-    assert!(matches!(spin.run(&ragwort), Err(Error::Cancelled)));
-    assert_eq!(state.get::<i64>("left").unwrap(), 1);
-    // The flag stays set, so the next call runs nothing.
-    assert!(matches!(last_value(main("1"), &ragwort), Err(Error::Cancelled)));
+    assert!(matches!(main(text).require(&state).run(&ragwort), Err(Error::Cancelled)));
+    assert!(matches!(main("1").run(&ragwort), Err(Error::Cancelled)));
     ragwort.cancel_token().reset();
-    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), Value::Integer(3));
+    assert_eq!(state.get("left").unwrap(), integer(0));
+    assert_eq!(last_value(main("(require scheme) (+ 1 2)"), &ragwort).unwrap(), integer(3));
     RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
+}
+
+/// A loop that a host call cancels part way ends with `Cancelled` through a token that the runtime was given.
+#[test]
+fn a_run_that_the_host_cancels_ends_with_cancelled() {
+    let token = CancelToken::new();
+    TOKEN.with_borrow_mut(|slot| *slot = Some(token.clone()));
+    let ragwort = ragwort(LIMITS);
+    ragwort.set_cancel_token(token.clone());
+    let source = "(require scheme) (rg/intr cancel-now) (let loop ([n 0]) (loop (+ n 1)))";
+    assert!(matches!(main(source).run(&ragwort), Err(Error::Cancelled)));
+    token.reset();
+    assert_eq!(last_value(main("(require scheme) 3"), &ragwort).unwrap(), integer(3));
+    TOKEN.with_borrow_mut(|slot| *slot = None);
 }
 
 /// Any thread cancels a runtime through a clone of its token.
@@ -369,119 +531,8 @@ fn a_cancel_token_is_set_from_another_thread() {
     let ragwort = ragwort(LIMITS);
     let token = ragwort.cancel_token();
     std::thread::spawn(move || token.cancel()).join().expect("the thread ends");
-    assert!(matches!(last_value(main("1"), &ragwort), Err(Error::Cancelled)));
+    assert!(matches!(main("1").run(&ragwort), Err(Error::Cancelled)));
     // A new token replaces the one that is set.
     ragwort.set_cancel_token(CancelToken::new());
-    assert_eq!(last_value(main("1"), &ragwort).unwrap(), Value::Integer(1));
+    assert_eq!(last_value(main("1"), &ragwort).unwrap(), integer(1));
 }
-
-/// `Module::get` converts what a module provides, also what it passes on from another module. It reads no other definition
-/// and no macro.
-#[test]
-fn a_module_gives_what_it_provides() {
-    let ragwort = ragwort(LIMITS);
-    let text = "(require scheme) (provide count name twice) (define count 3) (define name \"bot\") (define secret 9) (define-syntax twice (syntax-rules () [(_ x) (* 2 x)]))";
-    let (inner, _) = ModuleBuilder::new("inner").file("inner.rg", text).run(&ragwort).unwrap();
-    assert_eq!(inner.get::<i64>("count").unwrap(), 3);
-    assert_eq!(inner.get::<String>("name").unwrap(), "bot");
-    assert_eq!(inner.get::<Value>("count").unwrap(), Value::Integer(3));
-    assert!(matches!(inner.get::<i64>("name"), Err(Error::Conversion(_))));
-    // A charged type limits the copy by itself, with no run in progress.
-    assert_eq!(inner.get::<Charged<String, 1>>("name").unwrap().0, "bot");
-    assert!(matches!(inner.get::<Charged<String, 0>>("name"), Err(Error::OutOfFuel)));
-    assert!(matches!(inner.get::<i64>("secret"), Err(Error::NotProvided(name)) if name == "secret"));
-    assert!(matches!(inner.get::<Value>("twice"), Err(Error::NotProvided(_))));
-    let outer = ModuleBuilder::new("outer").file("outer.rg", "(require inner) (provide count)").require(&inner);
-    let (outer, _) = outer.run(&ragwort).unwrap();
-    assert_eq!(outer.get::<i64>("count").unwrap(), 3);
-    drop(ragwort);
-    assert!(matches!(outer.get::<i64>("count"), Err(Error::Dropped)));
-}
-
-// Disabled: builtin structs of embedders were declared by intrinsic groups, and host calls do not declare them yet.
-#[cfg(any())]
-mod intervals {
-use super::*;
-
-/// A pair of numbers in order, which only [`Intervals::MakeInterval`] makes.
-#[derive(crate::vm::BuiltinStruct)]
-#[builtin(crate = crate::vm, name = "interval", constructor = Intervals::MakeInterval)]
-struct Interval<'gc> {
-    low: crate::gc::Value<'gc>,
-    high: crate::gc::Value<'gc>,
-}
-
-#[derive(crate::vm::Group)]
-#[group(crate = crate::vm, name = "intervals", number = 261, calls = intervals, structs(Interval))]
-enum Intervals {
-    // It refuses some arguments, so it is not `DISCARD`.
-    #[op("make-interval", 2, builds = Interval)] MakeInterval,
-    // Breaks its `builds`: it returns its argument.
-    #[op("fake-interval", 1, builds = Interval)] FakeInterval,
-}
-
-fn intervals<'gc>(operation: Intervals, cx: &mut crate::vm::HostContext<'_, 'gc>, args: impl crate::vm::Operands<'gc>) -> Result<crate::gc::Value<'gc>, Fault> {
-    let mc = cx.mc();
-    match operation {
-        Intervals::MakeInterval => {
-            let low = args.get(0).as_fixnum().ok_or(Fault::WrongType)?;
-            let high = args.get(1).as_fixnum().ok_or(Fault::WrongType)?;
-            if low > high {
-                return Err(Fault::OutOfRange);
-            }
-            Ok(Interval { low: args.get(0), high: args.get(1) }.make(mc)?.value(mc))
-        }
-        Intervals::FakeInterval => Ok(args.get(0)),
-    }
-}
-
-/// The derives of `ragwort::vm` declare a group and its struct with this crate alone. The name of the struct calls its
-/// constructor.
-#[test]
-fn an_embedder_declares_a_struct_and_its_constructor() {
-    let groups = crate::Groups::of::<crate::vm::Standard<crate::vm::intrinsics!(Intervals)>>();
-    let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
-    let ragwort = Ragwort::with_groups(bundle, groups, LIMITS).expect("a runtime starts");
-    let width = "(require scheme) (rg/builtin-struct interval) (let ([made (interval 2 9)]) (- (interval-high made) (interval-low made)))";
-    let builder = ModuleBuilder::new("main").file("main.rg", width).intrinsics(&[Intervals::TABLE]);
-    assert_eq!(builder.run(&ragwort).map(|(_, value)| value).unwrap(), Value::Integer(7));
-    let refused = "(require scheme) (rg/builtin-struct interval) (interval 9 2)";
-    let builder = ModuleBuilder::new("main").file("main.rg", refused).intrinsics(&[Intervals::TABLE]);
-    assert!(builder.run(&ragwort).is_err());
-}
-
-/// An operation that returns what its `builds` does not promise fails with an error that names both structs. A guard catches it.
-#[test]
-fn a_broken_builds_names_both_structs() {
-    let groups = crate::Groups::of::<crate::vm::Standard<crate::vm::intrinsics!(Intervals)>>();
-    let bundle = Ragwort::build_bundle_with(&[&SCHEME], 64 << 20, groups).expect("the bundle builds");
-    let ragwort = Ragwort::with_groups(bundle, groups, LIMITS).expect("a runtime starts");
-    let run = |text: &'static str| ModuleBuilder::new("main").file("main.rg", text).intrinsics(&[Intervals::TABLE]).run(&ragwort).map(|(_, value)| value);
-    let message = |result: Result<Value, Error>| match result {
-        Err(Error::Raised { message, .. }) => message.lines().next().unwrap_or_default().to_owned(),
-        other => format!("{other:?}"),
-    };
-    let other = "(require scheme) (struct point (x)) (rg/intr fake-interval (point 1))";
-    assert_eq!(message(run(other)), "error: fake-interval: returned an instance of struct point but declared it would return an instance of struct interval");
-    assert_eq!(message(run("(require scheme) (rg/intr fake-interval 5)")), "error: fake-interval: returned a value that is not a struct but declared it would return an instance of struct interval: 5");
-    let caught = "(require scheme) (guard (e [(error-object? e) (symbol->string (error-object-kind e))]) (rg/intr fake-interval 5))";
-    let kind = run(caught).expect("the guard catches it");
-    assert_eq!(<String as crate::FromValue>::from_value(kind, &ragwort).expect("a string"), "not-built");
-}
-}
-
-/// The garbage of nested steps is collected once the step of the run ends. A run whose host function makes many times the heap
-/// limit in garbage, a little at each call, finishes.
-#[test]
-fn nested_steps_are_collected_after_the_run_step() {
-    let ragwort = reentrant(Limits { heap: 8 << 20, ..LIMITS });
-    let text = "(require scheme) (let loop ([i 0]) (if (< i 200) (begin (rg/intr reenter 1) (loop (+ i 1))) i))";
-    let builder = ModuleBuilder::new("main").file("main.rg", text);
-    let ran = builder.run(&ragwort).map(|(_, value)| value);
-    RUNTIME.with(|runtime| *runtime.borrow_mut() = None);
-    assert_eq!(ran.unwrap(), Value::Integer(200));
-}
-
-
-#[path = "nested.rs"]
-mod nested;

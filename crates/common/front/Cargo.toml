@@ -7,8 +7,6 @@ edition = "2024"
 ragwort-common-alloc = { path = "../alloc" }
 ragwort-common-types = { path = "../types", default-features = false }
 ragwort-common-core = { path = "../core" }
-# Only for the keyword signature of an imported procedure, which reads its bytecode closure. See `keyword::CallShape::of_import`.
-ragwort-bytecode-core = { path = "../../bytecode/core" }
 ragwort-common-intrinsics = { path = "../intrinsics" }
 
 

@@ -29,11 +29,6 @@ ragwort-printer-scheme = { path = "../../scheme/printer", default-features = fal
 # every line a sweep frees is overwritten and a value read after its object died fails at once.
 stress = ["ragwort-common-types/poison"]
 
-[dev-dependencies]
-ragwort-bytecode-intrinsics = { path = "../../bytecode/intrinsics" }
-# The tests check the kinds of bytecode objects that the shared intrinsics make.
-ragwort-bytecode-core = { path = "../../bytecode/core" }
-
 # Like `ragwort-common-gc-region`, unsafe code is denied everywhere except `src/abi.rs`, which only uses
 # edition-2024 `#[unsafe(no_mangle)]` attributes on the exported `extern "C"` shims (no `unsafe` blocks).
 # It also declares the host's import in an `unsafe extern "C"` block whose functions are `safe fn`.

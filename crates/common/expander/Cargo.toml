@@ -10,14 +10,10 @@ ragwort-common-core = { path = "../core" }
 ragwort-common-intrinsics = { path = "../intrinsics" }
 ragwort-common-front = { path = "../front", default-features = false }
 
-[dev-dependencies]
-# The tests check the bytecode of every compile.
-ragwort-bytecode-compiler = { path = "../../bytecode/compiler", default-features = false, features = ["verify"] }
-
 [features]
 default = ["mmap", "arena"]
 mmap = ["ragwort-common-types/mmap", "ragwort-reader-scheme/mmap", "ragwort-common-front/mmap"]
-# Keeps each compile's trees in an arena; see ragwort-bytecode-compiler.
+# Keeps each compile's trees in an arena.
 arena = ["ragwort-common-front/arena"]
 
 [lints]

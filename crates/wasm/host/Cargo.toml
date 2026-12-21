@@ -15,9 +15,5 @@ ragwort-wasm-layout = { path = "../layout" }
 # a compile returns.
 ragwort-wasm-compiler = { path = "../compiler" }
 
-[dev-dependencies]
-# The doc test that a library of the VM's context does not run on wasm.
-ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false }
-
 [lints]
 workspace = true

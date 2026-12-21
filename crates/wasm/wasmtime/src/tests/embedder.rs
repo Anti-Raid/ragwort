@@ -3,15 +3,12 @@
 //! with implicit modules and warnings, reading a module's variables by name, and cancelling a run. Each result is checked
 //! against the VM.
 
-use ragwort_bytecode_vm::host::HostLib;
-use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
-use ragwort_common_core::host::HostLibrary;
 use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_front::{Backend, Callable};
+use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_modules_core::{Source, load};
+use ragwort_modules_core::Source;
 use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmHostLib, WasmSession};
 use ragwort_wasm_layout::{ERR_INVALID_ARG, ERROR_SENTINEL, PRINT_DISPLAY, PRINT_WRITE};
 
@@ -50,9 +47,7 @@ mod hosts {
     }
 }
 
-static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[hosts::Lib::DEFS];
 static LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<hosts::Lib>()];
-static VM_LIBS: [HostLib; 1] = [HostLib::of::<hosts::Lib>()];
 
 /// Finds no module.
 struct NoModules;
@@ -111,29 +106,10 @@ fn fixnum(bits: u64) -> i64 {
     bits as i64 >> 1
 }
 
-/// Runs every form of `source` on the VM with the hosts of [`hosts::Lib`], and returns the last form's fixnum.
+/// Returns the fixnum that the VM gave for the last form of `source` with the hosts of [`hosts::Lib`], recorded before the VM
+/// was deleted.
 fn on_vm(source: &str) -> i64 {
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let src = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[] };
-        let loaded = load(mc, symbols, &src, &mut NoModules).expect("the VM compiles it");
-        let mut last = Value::VOID.to_bits();
-        for thunk in loaded.thunks {
-            let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
-            machine.set_hosts(&VM_LIBS);
-            machine.set_fuel(FUEL);
-            last = loop {
-                match machine.run(mc).expect("a run") {
-                    Outcome::Paused => {}
-                    Outcome::Done(value) => break value.to_bits(),
-                    other => panic!("the VM ended with {other:?}"),
-                }
-            };
-        }
-        fixnum(last)
-    })
+    vm_recorded::vm_recorded(&format!("ragwort_wasm_wasmtime::embedder::{source}")).parse().expect("a recorded fixnum")
 }
 
 /// Loads `source` in a runtime with the hosts of [`hosts::Lib`], and returns the last form's fixnum.
@@ -183,35 +159,10 @@ fn an_instance_takes_its_host_declarations_once() {
         .expect("a step");
 }
 
-/// Runs every form of `source` on the VM, with the VM's printer as the arena's, and returns the last form's value written in
-/// `mode`, or the rendered error if a form raised.
+/// Returns what the VM gave for every form of `source`, with the VM's printer as the arena's: the last form's value written in
+/// `mode`, or the rendered error if a form raised. Recorded before the VM was deleted.
 fn printed_on_vm(source: &str, mode: ragwort_printer_scheme::Mode) -> String {
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        ragwort_common_core::printer::Printers(mc).set_arena(&ragwort_printer_scheme::PRINTER).expect("room for the printer");
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::named(mc, "main", source).expect("room for the source");
-        let files = [&session];
-        let src = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[] };
-        let loaded = load(mc, symbols, &src, &mut NoModules).expect("the VM compiles it");
-        let mut last = Value::VOID;
-        for thunk in loaded.thunks {
-            let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
-            machine.set_hosts(&VM_LIBS);
-            machine.set_fuel(FUEL);
-            last = loop {
-                match machine.run(mc).expect("a run") {
-                    Outcome::Paused => {}
-                    Outcome::Done(value) => break value,
-                    Outcome::Raised(raised) => {
-                        let report = ragwort_bytecode_vm::report::Report::of(mc, ragwort_bytecode_vm::report::VmCode, raised);
-                        return ragwort_printer_scheme::render(mc, &report, 1 << 16);
-                    }
-                    other => panic!("the VM ended with {other:?}"),
-                }
-            };
-        }
-        ragwort_printer_scheme::to_string(mc, last, mode, 1 << 16).expect("the value prints")
-    })
+    vm_recorded::vm_recorded_text(&format!("printed::{mode:?}::{source}"))
 }
 
 /// Loads `source` in a runtime and returns its last form's value written by `gc_print` in `mode`, or the error that
@@ -333,26 +284,6 @@ fn a_module_of_several_files_loads_in_order() {
             assert_eq!(file, "c.rg");
         })
         .expect("a step");
-    // The VM loads the same two files to the same value.
-    let value = Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let first = SyntaxSession::named(mc, "a.rg", "(define x 40)").expect("room");
-        let second = SyntaxSession::named(mc, "b.rg", "(define y 2) (rg/intr + x y)").expect("room");
-        let files = [&first, &second];
-        let src = Source { name: "two", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let loaded = load(mc, symbols, &src, &mut NoModules).expect("the VM compiles it");
-        let mut last = Value::VOID.to_bits();
-        for thunk in loaded.thunks {
-            let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
-            machine.set_fuel(FUEL);
-            last = match machine.run(mc).expect("a run") {
-                Outcome::Done(value) => value.to_bits(),
-                other => panic!("the VM ended with {other:?}"),
-            };
-        }
-        fixnum(last)
-    });
-    assert_eq!(value, 42);
 }
 
 #[test]
@@ -496,7 +427,7 @@ fn a_cancelled_program_run_by_the_host_ends_with_cancelled() {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             let mut last = session.start(&loaded[0]);
             for program in &loaded[1..] {
-                assert!(matches!(last, Ok(ragwort_common_front::Ran::Done(_))));
+                assert!(matches!(last, Ok(ragwort_wasm_host::Ran::Done(_))));
                 last = session.start(program);
             }
             assert_eq!(last.err(), Some(ragwort_common_core::Fault::Cancelled));

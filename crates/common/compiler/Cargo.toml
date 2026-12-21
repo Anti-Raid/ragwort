@@ -11,10 +11,6 @@ ragwort-common-types = { path = "../types", default-features = false }
 ragwort-common-core = { path = "../core" }
 ragwort-common-intrinsics = { path = "../intrinsics" }
 
-[dev-dependencies]
-# The tests of the passes lower code with the bytecode back end, which cp0 asks about the procedures it inlines.
-ragwort-bytecode-compiler = { path = "../../bytecode/compiler" }
-
 [features]
 default = ["mmap", "arena"]
 mmap = ["ragwort-common-types/mmap", "ragwort-common-front/mmap"]

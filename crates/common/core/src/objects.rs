@@ -15,7 +15,7 @@ objects! {
     pub struct Box { value: Value }
     /// Language printer constant referenced by interpolated-string bytecode. See [`crate::printer`].
     pub struct Printer { printer: Frozen<&'static crate::printer::PrinterDef> }
-    /// An exception condition object: `failure` classifies the error type and names the operation that raised it, while `message` and `irritants` hold the error message and detail values passed to `error`. For a fault raised by the VM, `message` is void and `irritants` holds the values the failed operation was given. `trace` is `#f` until the condition is first raised, and then holds the call trace recorded by `ragwort_bytecode_vm::report`.
+    /// An exception condition object: `failure` classifies the error type and names the operation that raised it, while `message` and `irritants` hold the error message and detail values passed to `error`. For a fault raised by the VM, `message` is void and `irritants` holds the values the failed operation was given. `trace` is `#f` until the condition is first raised, and then holds the call trace recorded by the back end.
     pub struct Condition { failure: Frozen<crate::failure::Failure>, message: Value, irritants: Value, trace: Value }
     /// A runtime module instance. Its items are the top-level variable slots, which the slot instructions access. A slot holds `UNDEFINED` until its variable is defined. `names` is an immutable vector of the variable names, used in diagnostic messages. `interface` is an opaque value defined by the compiler. It describes the module's exports to importing modules.
     pub struct Module {

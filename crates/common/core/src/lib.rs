@@ -1,5 +1,4 @@
-//! The data of Ragwort's virtual machine that every back end uses: objects, faults, arity, machine operations and images. The
-//! instructions and frames of the bytecode back end are in `ragwort-bytecode-core`. The machine that runs them is in `ragwort-bytecode-vm`.
+//! The data of Ragwort's virtual machine that every back end uses: objects, faults, arity and machine operations.
 //!
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 
@@ -12,7 +11,6 @@ pub mod failure;
 pub mod fault;
 pub mod fuel;
 pub mod host;
-pub mod image;
 pub mod kind;
 pub mod machine_op;
 pub mod operands;

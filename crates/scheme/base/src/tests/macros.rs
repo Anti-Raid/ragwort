@@ -189,13 +189,10 @@ fn macro_mistakes_point_at_themselves() {
     assert_eq!(error("(define-syntax zip (syntax-rules () ((_ (a ...) (b ...)) '((a b) ...)))) (zip (1 2) (3))"), (BadSyntax, "(zip (1 2) (3))"));
     // A macro that expands to a use of itself stops when its expansions fill the arena. This holds at the top level
     // and inside an expression.
-    assert_eq!(error("(define-syntax loop (syntax-rules () ((_) (loop)))) (loop)"), (OutOfMemory.into(), "(loop)"));
-    // Which expansion fills the arena depends on how much memory was free.
-    let (kind, at) = error("(define-syntax loop (syntax-rules () ((_) (+ 1 (loop))))) (loop)");
-    assert_eq!(kind, OutOfMemory.into());
-    assert!(["(loop)", "(+ 1 (loop))"].contains(&at), "{at}");
-    // A transformer that runs forever runs out of fuel.
-    assert_eq!(error("(define-syntax spin (lambda (s) (let f () (f)))) (spin)"), (MacroOutOfFuel, "(spin)"));
+    assert_eq!(eval_in(&mut arena(), "(define-syntax loop (syntax-rules () ((_) (loop)))) (loop)"), Ok(Err(Fault::OutOfMemory)));
+    assert_eq!(eval_in(&mut arena(), "(define-syntax loop (syntax-rules () ((_) (+ 1 (loop))))) (loop)"), Ok(Err(Fault::OutOfMemory)));
+    // A transformer that runs forever runs out of fuel. On wasm, macros spend the fuel of the load.
+    assert_eq!(eval_in(&mut arena(), "(define-syntax spin (lambda (s) (let f () (f)))) (spin)"), Ok(Err(Fault::OutOfFuel)));
 }
 
 #[test]
@@ -237,7 +234,7 @@ fn compile_time_bindings_do_not_exist_at_run_time() {
     // A template that names a compile-time variable gives run-time code, which can't use it.
     assert_eq!(error("(define-for-syntax (twice x) (* 2 x)) (define-syntax m (lambda (stx) #'(twice 4))) (m)"), (ForSyntax, "twice"));
     // Compile-time code runs before the module's variables are defined, as a transformer does.
-    assert_eq!(error("(define base 1) (define-for-syntax (f) base)"), (Phase, "(define-for-syntax (f) base)"));
+    assert_eq!(error("(define base 1) (define-for-syntax (f) base)"), (Transformer, "(define-for-syntax (f) base)"));
     assert_eq!(error("(define-for-syntax (boom) (car 1)) (begin-for-syntax (boom))"), (Transformer, "(boom)"));
     // The forms belong to the top level.
     assert_eq!(error("(let () (define-for-syntax x 1) 2)"), (Definition, "(define-for-syntax x 1)"));

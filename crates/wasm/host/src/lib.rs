@@ -3,11 +3,11 @@
 //! The host runs the runtime in a wasm engine and calls into it through the [`Engine`] and [`Access`] traits, so the same host
 //! calls run on any engine. `ragwort-wasm-wasmtime` implements them on wasmtime.
 //!
-//! - [`WasmCx`] is the context of a host call: the `#[host_call]` functions that run on the bytecode VM run here unchanged.
+//! - [`WasmCx`] is the context of a host call: the `#[host_call]` functions run here.
 //!   Immediates are decoded from their bits, and everything else is a call of the runtime's exports.
 //! - [`HostDispatch`] runs the import `ragwort.host_call` that compiled code calls. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9. It also runs
 //!   the typed imports `ragwort.host` / `<name>`.
-//! - [`Wasm`] is the back end as a [`ragwort_common_front::Backend`]. It compiles what the code generator can compile, and
+//! - [`Wasm`] is the back end. It compiles what the code generator can compile, and
 //!   fails with [`ragwort_common_front::CompileError::NotYet`] on the rest. [`WasmRuntime::load`] loads a compiled program, and
 //!   [`WasmSession::start`] runs it.
 
@@ -22,7 +22,7 @@ mod program;
 mod source;
 mod state;
 
-pub use backend::{Wasm, WasmRuntime, WasmSession};
+pub use backend::{Ran, Wasm, WasmRuntime, WasmSession};
 pub use calls::{call_procedure, host_code};
 pub use program::{Links, LoadError, SLICE, WasmModule, WasmProgram};
 pub use source::{Loaded, PRINT_LIMIT};

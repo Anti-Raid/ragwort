@@ -73,7 +73,7 @@
 //! - The base type has no fields, stores its variant types in `variants`, and is sealed once all variants are created.
 //! - Each variant is a sealed subtype with [`TypeFlags::VARIANT`], immutable fields, and its 0-based variant index (as a fixnum) in `variants`.
 //!
-//! [`Structs::variant_index`] returns a value's variant index for `ragwort_bytecode_core::Op::Switch` dispatch.
+//! [`Structs::variant_index`] returns a value's variant index for `match` dispatch.
 //! Variant instances display as `(Some 1)`, or `None` when fieldless.
 
 use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};

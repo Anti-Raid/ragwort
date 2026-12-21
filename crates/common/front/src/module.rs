@@ -17,9 +17,8 @@ use std::cell::RefCell;
 use crate::hash::{HashMap, HashSet};
 
 use ragwort_common_types::Wire;
-use ragwort_common_types::gc::image::{Kind, LoadError};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
-use ragwort_common_types::wire::{Malformed, Reader, Writer, mix, shape_of};
+use ragwort_common_types::wire::{Malformed, Reader, Writer, shape_of};
 use ragwort_common_types::string::{Strings, chars};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::syntax::SyntaxSpan;
@@ -30,7 +29,7 @@ use ragwort_common_core::PrinterDef;
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::structs::{self, Call, Declared, Member};
-use crate::template::{self, Inline};
+use crate::template::Inline;
 use crate::{BackendCompile, Callable, CompileError, Core, GlobalError, Place, Prim, Var, compile_in};
 use ragwort_common_core::printer::Printers;
 use ragwort_common_core::module::Modules;
@@ -185,45 +184,6 @@ impl Wire for Interface {
         Ok(Self { exports, locals, forwards, hidden, named, by_slot })
     }
 }
-
-/// Serializes a module's compiler interface into a heap image, writing the [`Interface`] if compilation succeeded, or an empty record if the module is incomplete. Unrecognized user data is ignored.
-fn save_interface(value: &dyn std::any::Any, out: &mut Writer) -> bool {
-    let Some(held) = value.downcast_ref::<Box<dyn std::any::Any>>() else { return false };
-    if let Some(interface) = held.downcast_ref::<Interface>() {
-        out.u8(1);
-        interface.write(out);
-        true
-    } else if held.is::<()>() {
-        out.u8(0);
-        true
-    } else {
-        false
-    }
-}
-
-fn read_interface(input: &mut Reader<'_>) -> Result<Box<dyn std::any::Any>, LoadError> {
-    let held: Box<dyn std::any::Any> = match input.u8()? {
-        0 => Box::new(()),
-        1 => Box::new(Interface::read(input)?),
-        _ => return Err(LoadError::Malformed),
-    };
-    // A module's interface field holds a boxed value of any type, so the frozen value is itself a box.
-    Ok(Box::new(held))
-}
-
-/// The GC image serialization descriptor for frozen module interfaces; see [`ragwort_common_types::gc::image`].
-pub const INTERFACE: Kind = Kind { save: save_interface, read: read_interface, shape: SHAPE };
-
-/// Type shape hash for [`Interface`], updated whenever the binary wire format of any interface type changes.
-const SHAPE: u64 = {
-    let shapes = [Interface::SHAPE, Forward::SHAPE, Export::SHAPE, StructDef::SHAPE, Field::SHAPE, Inline::SHAPE, template::Stored::SHAPE, template::StoredBind::SHAPE, template::StoredFunction::SHAPE, template::StoredClause::SHAPE, template::Line::SHAPE, template::Frame::SHAPE, template::Constant::SHAPE, template::Range::SHAPE, Prim::SHAPE, crate::SlotOp::SHAPE];
-    let (mut shape, mut i) = (0, 0);
-    while i < shapes.len() {
-        shape = mix(shape, shapes[i]);
-        i += 1;
-    }
-    shape
-};
 
 /// Describes an exported module variable and its inlining/structure metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]

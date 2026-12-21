@@ -17,7 +17,7 @@ use crate::ir::l1::{self, L1};
 use crate::ir::l2::{self, Bind, Fun, Id, L2, Node};
 use crate::ir::Supply;
 
-/// Maximum number of mutually recursive closures in a single `Fix` group. The emitter stages each closure of a group in one of its `STAGE` scratch registers, so a group cannot be larger than that. The bytecode back end checks at compile time that `STAGE` is at least this.
+/// Maximum number of mutually recursive closures in a single `Fix` group. The emitter stages each closure of a group in one of its `STAGE` scratch registers, so a group cannot be larger than that.
 pub const MAX_FIX_GROUP: usize = ragwort_common_types::gc::WINDOW / 4;
 
 impl<'id, 'gc> L2<'id, 'gc> {

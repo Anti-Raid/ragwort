@@ -213,7 +213,7 @@ impl Inline {
         }
     }
 
-    /// Returns whether the template is well formed, so its expansion cannot fail or blow up. A template from a damaged image may not
+    /// Returns whether the template is well formed, so its expansion cannot fail or blow up. A malformed template may not
     /// be. Checks that every index is in range, that each node and function has one parent, and that a node's children and the bodies
     /// of its functions come after it, so the code is a tree.
     pub fn is_valid(&self) -> bool {
@@ -497,8 +497,8 @@ impl<'gc> Placer<'gc> {
     /// that are not yet recorded, under `root`. A call in the procedure's own code with no file is at `own`. Returns `None` without
     /// memory for a name.
     fn frame(&mut self, mc: &Mutation<'gc>, sites: &mut Sites<'gc>, frame: u32, root: u32, own: u32) -> Option<Option<(Value<'gc>, u32)>> {
-        // The frames from `frame` outward that are not recorded yet. A frame's call is in an earlier frame. A template from a damaged
-        // image may break this, and then the call is taken to be in the procedure's own code.
+        // The frames from `frame` outward that are not recorded yet. A frame's call is in an earlier frame. A malformed
+        // template may break this, and then the call is taken to be in the procedure's own code.
         let mut chain = Vec::new();
         let mut at = frame as usize;
         while let Some((entry, None)) = self.frames.get(at.wrapping_sub(1)) {

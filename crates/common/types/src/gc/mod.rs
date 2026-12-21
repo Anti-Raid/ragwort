@@ -170,7 +170,6 @@ use ragwort_common_gc_region::Region;
 
 mod frozen;
 mod budget;
-pub mod image;
 #[doc(hidden)]
 pub mod raw;
 mod root;
@@ -2959,8 +2958,7 @@ impl<'gc> Mutation<'gc> {
     /// Returns the value that holds the arena's builtin struct types, or `()` before the first one is made. The VM keeps one
     /// type object for each builtin struct there.
     ///
-    /// It is a vector that holds an id as a fixnum and then the object with that id, for each object. An image saves such an
-    /// object as its id. See [`image`].
+    /// It is a vector that holds an id as a fixnum and then the object with that id, for each object.
     pub fn builtin_structs(&self) -> Value<'gc> {
         let roots = &self.heap.m.roots;
         Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 1].get())

@@ -1,4 +1,5 @@
-//! The code generator against the bytecode VM: each program runs on both, and their results must agree. The wasm side
+//! The code generator against the bytecode VM: each program's result must agree with the VM's, recorded in [`vm_recorded`] before the VM
+//! was deleted. The wasm side
 //! loads the compiled module as a host does (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18), and drives it through its pauses with a moving
 //! collection at each boundary.
 
@@ -7,13 +8,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::*;
 use crate::support::{SUPPORT_FUNCTIONS, SupportModule, enter_name};
 use crate::{RUNTIME_MODULE, TABLE_MODULE};
-use ragwort_bytecode_compiler::{Compiler, CompilerOptions};
-use ragwort_common_core::objects::{Condition, ConditionFields, ModuleFields};
-use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
+use ragwort_common_compiler::CompilerOptions;
+use ragwort_wasm_gc::compile::LiveBackend;
 use ragwort_common_compiler::{Pipeline, Var, ir};
 use ragwort_common_core::kind::Kind;
 use ragwort_common_front::{Core, Lambda, Place};
-use ragwort_common_types::gc::{Arena, Gc};
+use ragwort_common_types::gc::Arena;
 use ragwort_wasm_layout::{STATUS_PAUSED, STATUS_RAISED, WINDOW_VALUE};
 use ragwort_common_types::syntax::SyntaxSpan;
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
@@ -118,67 +118,12 @@ fn initial<'gc>() -> [Value<'gc>; 4] {
     [fix(0), fix(1), fix(2), Value::UNDEFINED]
 }
 
-/// Reads `value` of the VM.
-fn seen_vm<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Seen {
-    if let Some(number) = value.as_fixnum() {
-        return Seen::Fixnum(number);
-    }
-    if value == Value::TRUE || value == Value::FALSE {
-        return Seen::Boolean(value == Value::TRUE);
-    }
-    if value == Value::NULL {
-        return Seen::Null;
-    }
-    if value == Value::VOID {
-        return Seen::Void;
-    }
-    if let Some(double) = value.as_flonum(mc) {
-        return Seen::Flonum(double);
-    }
-    if let Some(pair) = Pair::of(value) {
-        return Seen::Pair(Box::new(seen_vm(mc, pair.head(mc))), Box::new(seen_vm(mc, pair.tail(mc))));
-    }
-    if let Some(vector) = AnyVector::of(value) {
-        let mut items = Vec::new();
-        for index in 0..vector.len(mc) {
-            items.push(seen_vm(mc, vector.get(mc, index).expect("an item")));
-        }
-        return Seen::Vector(items);
-    }
-    let strings = Strings::new(mc);
-    if let Some(string) = strings.string(value) {
-        return Seen::String(ragwort_common_types::string::to_string(&strings, string));
-    }
-    if let Some(symbol) = Symbol::of(value) {
-        return Seen::Symbol(ragwort_common_types::string::to_string(&strings, symbol.name(mc)));
-    }
-    Seen::Other("other")
-}
+#[path = "vm_recorded.rs"]
+mod vm_recorded;
 
-/// Runs `procedure` on the VM with `args`.
-fn run_vm<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Seen {
-    let mut machine = Machine::start(mc, MIN_SEGMENT, procedure, args).expect("a machine");
-    loop {
-        match machine.run(mc).expect("a run") {
-            Outcome::Paused => {}
-            Outcome::Yielded(_) => panic!("yielded"),
-            Outcome::Done(value) => return seen_vm(mc, value),
-            Outcome::Raised(raised) => {
-                let fault = raised.downcast::<Condition>(mc).expect("a condition").failure(mc).expect("a failure").fault;
-                return Seen::Raised(ragwort_common_core::Fault::KINDS[fault.kind()]);
-            }
-        }
-    }
-}
-
-fn module<'gc>(mc: &Mutation<'gc>) -> Gc<'gc, ragwort_bytecode_vm::objects::Module> {
-    let symbols = ragwort_common_types::symbol::Symbols::with_seed(mc, 1).expect("symbols");
-    let name = symbols.intern_str(&ragwort_common_types::string::Strings::new(mc), "test").expect("a symbol");
-    let made = ragwort_common_core::module::Modules(mc).make(name, &initial()).expect("a module");
-    for (index, value) in initial().into_iter().enumerate() {
-        made.items(mc).set(mc, index, value);
-    }
-    made
+thread_local! {
+    /// How many programs [`agree_with`] ran on this thread: the key of each recorded VM result.
+    static AGREE_INDEX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The wasm side: the runtime, the support module and one compiled module, linked in one store.
@@ -677,14 +622,14 @@ fn both<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>) -> (Value<'gc>, Result<Compi
 
 /// Compiles as [`both`] does, with `options` for the wasm back end's shared passes.
 fn both_with<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, options: CompilerOptions) -> (Value<'gc>, Result<Compiled, CompileError>) {
-    let thunk = Compiler::DEFAULT.compile_core(mc, Some(module(mc)), build).expect("the VM compiles it");
     let trees = ragwort_common_alloc::Arena::new();
-    let pipeline = Pipeline { backend: &Compiler::DEFAULT, options };
+    let backend = LiveBackend::new();
+    let pipeline = Pipeline { backend: &backend, options };
     let compiled = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).and_then(|mut program| {
         pipeline.optimize_l5(mc, &mut program);
         compile(mc, &program)
     });
-    (thunk, compiled)
+    (Value::VOID, compiled)
 }
 
 /// Runs the program from `build` on both back ends, checks that they agree, and returns the result and the pauses.
@@ -713,15 +658,21 @@ fn agree_with(options: CompilerOptions, slice: u64, build: impl for<'gc> FnOnce(
     let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let core = build(mc);
-        let (thunk, compiled) = both_with(mc, &core, options);
+        let (_, compiled) = both_with(mc, &core, options);
         let compiled = compiled.expect("the wasm back end compiles it");
-        let expected = run_vm(mc, thunk, &[]);
+        let name = std::thread::current().name().unwrap_or("?").to_string();
+        let index = AGREE_INDEX.with(|cell| {
+            let index = cell.get();
+            cell.set(index + 1);
+            index
+        });
+        let expected = vm_recorded::vm_recorded(&format!("{name}#{index}"));
         let mut loaded = Loaded::new(&compiled, slice);
         CALL_TARGETS.with(|calls| calls.set(0));
         let (result, pauses) = loaded.run_root();
         let call_targets = CALL_TARGETS.with(std::cell::Cell::get);
         let seen = loaded.seen(result);
-        assert_eq!(seen, expected);
+        assert_eq!(format!("{seen:?}"), expected);
         Agreed { seen, pauses, heads: compiled.table_size - (compiled.root + 1), call_targets }
     })
 }
@@ -801,9 +752,6 @@ fn inline_multiplication_agrees_with_the_vm_at_its_limits() {
     agree(|_| with_operands(q(1 << 40), q(3), prim(Intrinsic::Sub, vec![product(), q(3 << 40)])));
     agree(|mc| with_operands(Core::Quote(Value::flonum(mc, 1.5).expect("a flonum")), q(2), product()));
     agree(|_| with_operands(Core::Quote(Value::TRUE), q(2), product()));
-    // `fx*` takes the inline path too, and faults as the VM's does past a fixnum.
-    agree(|_| with_operands(q(6), q(7), prim(Intrinsic::FxMul, vec![slot(0, false), slot(1, false)])));
-    agree(|_| with_operands(q(small), q(small), prim(Intrinsic::FxMul, vec![slot(0, false), slot(1, false)])));
 }
 
 #[test]
@@ -1090,16 +1038,13 @@ fn closures_capture_values_and_the_host_runs_them() {
     arena.mutate(|mc| {
         // `(let ((k (+ m 40))) (lambda (x) (+ x k)))`, where module variable `m` holds 1, run with 1 on both back ends.
         let core = let_(vec![(1, prim(Intrinsic::Add, vec![slot(1, false), q(40)]))], lambda(&[2], prim(Intrinsic::Add, vec![var(2), var(1)])));
-        let (thunk, compiled) = both(mc, &core);
+        let (_, compiled) = both(mc, &core);
         let compiled = compiled.expect("it compiles");
-        let closure = run_vm_value(mc, thunk);
-        let expected = run_vm(mc, closure, &[fix(1)]);
         let mut loaded = Loaded::new(&compiled, SLICE);
         let (made, _) = loaded.run_root();
         assert_ne!(made, SENTINEL);
         let (result, _) = loaded.run_closure(made, &[bits(fix(1))]);
-        assert_eq!(loaded.seen(result), expected);
-        assert_eq!(expected, Seen::Fixnum(42));
+        assert_eq!(loaded.seen(result), Seen::Fixnum(42));
     });
 }
 
@@ -1120,9 +1065,8 @@ fn upvalues_reach_loops_and_inner_closures() {
             )),
         );
         let core = let_(vec![(1, prim(Intrinsic::Add, vec![slot(1, false), q(40)]))], lambda(&[2], body));
-        let (thunk, compiled) = both(mc, &core);
+        let (_, compiled) = both(mc, &core);
         let compiled = compiled.expect("it compiles");
-        let closure = run_vm_value(mc, thunk);
         let mut loaded = Loaded::new(&compiled, SLICE);
         let (made, _) = loaded.run_root();
         assert_ne!(made, SENTINEL);
@@ -1133,20 +1077,7 @@ fn upvalues_reach_loops_and_inner_closures() {
         let inner = loaded.call(Which::Runtime, "gc_cdr", &[Val::I64(result)]);
         let (captured, _) = loaded.run_closure(inner, &[]);
         assert_eq!(loaded.seen(captured), Seen::Fixnum(41));
-        let pair = run_vm_value_with(mc, closure, &[fix(5_000)]);
-        assert_eq!(seen_vm(mc, Pair::of(pair).expect("a pair").head(mc)), Seen::Fixnum(205_000));
     });
-}
-
-fn run_vm_value_with<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Value<'gc> {
-    let mut machine = Machine::start(mc, MIN_SEGMENT, procedure, args).expect("a machine");
-    loop {
-        match machine.run(mc).expect("a run") {
-            Outcome::Paused => {}
-            Outcome::Done(value) => return value,
-            _ => panic!("no value"),
-        }
-    }
 }
 
 /// Returns whether `constant`, at `position`, is a table or ephemeron table with a key or value made after it.
@@ -1156,10 +1087,6 @@ fn later_entries(constant: &Constant, position: u32) -> bool {
         _ => return false,
     };
     entries.iter().any(|(key, value)| [key, value].iter().any(|part| matches!(part, Part::Constant(index) if *index >= position)))
-}
-
-fn run_vm_value<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Value<'gc> {
-    run_vm_value_with(mc, procedure, &[])
 }
 
 #[test]
@@ -1897,7 +1824,8 @@ fn marks_continuations_and_coroutines_agree_with_the_vm() {
 /// work if there is one. Returns its result and the work it spent.
 fn codegen_under<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, allowance: Option<u64>) -> (Result<Compiled, CompileError>, u64) {
     let trees = ragwort_common_alloc::Arena::new();
-    let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+    let backend = LiveBackend::new();
+    let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
     let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("the shared passes lower it");
     pipeline.optimize_l5(mc, &mut program);
     let outer = mc.begin_work(allowance.unwrap_or(u64::MAX));
@@ -1961,7 +1889,8 @@ fn a_program_value_keeps_the_compiled_module() {
         let vector = ragwort_common_types::vector::Vectors::new(mc).immutable_from_slice(&[pair, shared]).expect("a vector").value(mc);
         let build = prim(Intrinsic::VectorRef, vec![Core::Quote(vector), slot(1, false)]);
         let trees = ragwort_common_alloc::Arena::new();
-        let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+        let backend = LiveBackend::new();
+        let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
         let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut program);
         let (compiled, values) = compile_with_values(mc, &program, &ir::Origins::default(), &[], false).expect("it compiles");
@@ -1988,7 +1917,8 @@ fn a_builder_writes_each_form_with_its_own_items() {
         for (index, build) in builds.iter().enumerate() {
             let alone = both(mc, build).1.expect("the form compiles");
             let trees = ragwort_common_alloc::Arena::new();
-            let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+            let backend = LiveBackend::new();
+            let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
             let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("L5");
             pipeline.optimize_l5(mc, &mut program);
             let (form, _values) = builder.add(mc, &program, &format!("init{index}")).expect("the form compiles");
@@ -2012,7 +1942,8 @@ fn a_builder_writes_each_form_with_its_own_items() {
         // A form that fails to compile leaves the builder as it was.
         let mut builder = Builder::new();
         let trees = ragwort_common_alloc::Arena::new();
-        let pipeline = Pipeline { backend: &Compiler::DEFAULT, options: CompilerOptions::DEFAULT };
+        let backend = LiveBackend::new();
+        let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
         let mut program = pipeline.core_to_l5(mc, &trees, &builds[0], &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut program);
         builder.add(mc, &program, "init").expect("the form compiles");

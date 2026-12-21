@@ -58,7 +58,7 @@
 //!
 //! New flat strings up to [`BUILD`] words are assembled on the stack and looked up in the intern
 //! table before allocating. Longer flat strings allocate an out-of-arena [`Store`] wrapped in an
-//! [`Extern`] view. Hash seeds are fixed per arena (and preserved across images), so cached hashes
+//! [`Extern`] view. Hash seeds are fixed per arena, so cached hashes
 //! remain valid.
 
 pub use ragwort_common_string::*;
@@ -502,11 +502,6 @@ impl<'a, 'gc, M: Meter> Strings<'a, 'gc, M> {
         place(mc, slots, probe.hash, string.0);
         symbols.set_strings(mc, array, living + 1);
         Ok(())
-    }
-
-    /// Returns whether `string` is a heap-allocated [`Flat`] object.
-    pub(crate) fn is_object(&self, string: Str<'gc>) -> bool {
-        matches!(Text::of(string.0), Some(Text::Flat(_)))
     }
 
     /// Returns the number of live interned string objects (for tests).

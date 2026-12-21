@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "crates/common/*",
-    "crates/bytecode/*",
     "crates/wasm/*",
     "crates/scheme/*",
     "crates/modules-core",

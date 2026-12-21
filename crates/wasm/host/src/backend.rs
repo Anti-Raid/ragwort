@@ -1,11 +1,11 @@
-//! [`Wasm`], the wasm back end as a [`Backend`], and [`WasmRuntime`], an instance of the runtime that hosts drive.
+//! [`Wasm`], the wasm back end, and [`WasmRuntime`], an instance of the runtime that hosts drive.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use ragwort_common_front::{Backend, BackendCompile, CompileError, Compiled, Lowered, Ran, ir, module};
+use ragwort_common_front::{BackendCompile, CompileError, Compiled, Lowered, ir, module};
 use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::objects::Module;
@@ -27,7 +27,7 @@ mod tests;
 /// The root slots that a runtime starts with. Each handle holds one, and the table grows when they are all held.
 const INITIAL_ROOTS: u32 = 64;
 
-/// The wasm back end on the engine `E`. It is a type, not a value of use: its methods are the [`Backend`] functions. A
+/// The wasm back end on the engine `E`. It is a type, not a value of use: its associated functions drive runs. A
 /// value from [`Wasm::linking`] also gathers the forms that it compiles into one module.
 pub struct Wasm<E> {
     engine: PhantomData<fn() -> E>,
@@ -121,6 +121,11 @@ impl<E: Engine> WasmRuntime<E> {
     /// [`crate::SLICE`] units of work. `None` takes the token away.
     pub fn set_cancel_token(&mut self, token: Option<ragwort_common_core::CancelToken>) {
         self.state.borrow_mut().cancel = token;
+    }
+
+    /// Sets how deep host calls may call back into this runtime. A value above [`crate::MAX_NESTED`] counts as that limit.
+    pub fn set_max_nested(&mut self, depth: u8) {
+        self.state.borrow_mut().max_nested = depth.min(crate::MAX_NESTED);
     }
 
     /// Runs `body` in a step, in which values do not move, and ends the step after it. See `docs/wasm-abi/steps-collection-and-fuel.md`, section 4.1.
@@ -233,7 +238,7 @@ fn check_stamp(instance: &mut dyn Access) -> Result<(), EngineError> {
 
 /// A step of a [`WasmRuntime`]: what the host holds while it drives the runtime. Dropping it ends the step.
 ///
-/// `'gc` is the step's, as for [`Backend::Session`]. Values of the runtime carry it, so none outlives the step.
+/// `'gc` is the step's. Values of the runtime carry it, so none outlives the step.
 pub struct WasmSession<'s, 'gc, E: Engine> {
     instance: &'s mut E::Instance,
     state: &'s Rc<RefCell<HostState>>,
@@ -320,11 +325,6 @@ impl<E: Engine> BackendCompile for Wasm<E> {
         None
     }
 
-    /// The runtime's objects live in its own memory, so the host's images hold only the shared types.
-    fn image_types(&self) -> ragwort_common_front::image::Types {
-        ragwort_common_front::image::Types::default()
-    }
-
     /// Wasm-compiled modules run in Wasm linear memory, not in the compiling arena, so importing their variables reads
     /// them dynamically via `module-ref`.
     fn imports_by_slot(&self) -> bool {
@@ -359,28 +359,19 @@ impl Runner for NoRunner {
 }
 
 /// Values, handles and coroutines go through the runtime's exports. [`WasmSession::start`] starts a run of a loaded program,
-/// and [`Backend::run`] goes on with it after a pause. Compiled code cannot switch coroutines yet, so [`Backend::resume`],
-/// [`Backend::raise_in`], [`Backend::close`] and [`Backend::kill`] fail with [`Fault::NotPending`]. The runtime's side of a
+/// and [`Wasm::run`] goes on with it after a pause. Compiled code cannot switch coroutines yet, so [`Wasm::resume`],
+/// [`Wasm::raise_in`], [`Wasm::close`] and [`Wasm::kill`] fail with [`Fault::NotPending`]. The runtime's side of a
 /// switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames stay on the coroutine's segment as continuation
 /// records, and a switch returns into the other coroutine's top record.
-impl<E: Engine> Backend for Wasm<E> {
-    type Value<'gc> = WasmValue<'gc>;
-    type Handle = WasmHandle;
-    type Session<'s, 'gc>
-        = WasmSession<'s, 'gc, E>
-    where
-        'gc: 's;
-    type Cx<'s, 'gc>
-        = WasmCx<'s, 'gc>
-    where
-        'gc: 's;
-
-    fn handle<'gc>(session: &mut Self::Session<'_, 'gc>, value: Self::Value<'gc>) -> Result<WasmHandle, Fault> {
+impl<E: Engine> Wasm<E> {
+    /// Returns a handle that keeps `value` across steps.
+    pub fn handle<'gc>(session: &mut WasmSession<'_, 'gc, E>, value: WasmValue<'gc>) -> Result<WasmHandle, Fault> {
         let mut state = session.state.borrow_mut();
         Calls { access: &mut *session.instance, error_word: state.last_error_word }.root(&mut state, value)
     }
 
-    fn value<'gc>(session: &mut Self::Session<'_, 'gc>, handle: &WasmHandle) -> Result<Self::Value<'gc>, Fault> {
+    /// Returns the value that `handle` keeps.
+    pub fn value<'gc>(session: &mut WasmSession<'_, 'gc, E>, handle: &WasmHandle) -> Result<WasmValue<'gc>, Fault> {
         let mut state = session.state.borrow_mut();
         let mut calls = Calls { access: &mut *session.instance, error_word: state.last_error_word };
         let value = calls.root_value(&mut state, handle)?;
@@ -389,7 +380,8 @@ impl<E: Engine> Backend for Wasm<E> {
         Ok(value)
     }
 
-    fn make_coroutine<'gc>(session: &mut Self::Session<'_, 'gc>, body: Self::Value<'gc>) -> Result<Self::Value<'gc>, Fault> {
+    /// Makes a coroutine that calls `body` when it is first resumed.
+    pub fn make_coroutine<'gc>(session: &mut WasmSession<'_, 'gc, E>, body: WasmValue<'gc>) -> Result<WasmValue<'gc>, Fault> {
         // A segment of 0 slots is the runtime's default.
         let bits = session.calls().value(Export::MakeCoroutine, &[body.bits(), 0])?;
         let mut state = session.state.borrow_mut();
@@ -397,29 +389,34 @@ impl<E: Engine> Backend for Wasm<E> {
         Ok(WasmValue::new(bits))
     }
 
-    fn resume<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>, values: &[Self::Value<'gc>]) -> Result<Ran<'gc, Self>, Fault> {
+    /// Resumes `coroutine` with `values`: the values of its yield, or of the host call that it waits in.
+    pub fn resume<'gc>(session: &mut WasmSession<'_, 'gc, E>, coroutine: WasmValue<'gc>, values: &[WasmValue<'gc>]) -> Result<Ran<'gc>, Fault> {
         crate::program::resume_coroutine(session, coroutine, values)
     }
 
-    fn raise_in<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>, raised: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
+    /// Raises `raised` in `coroutine`, at its yield or at the host call that it waits in.
+    pub fn raise_in<'gc>(session: &mut WasmSession<'_, 'gc, E>, coroutine: WasmValue<'gc>, raised: WasmValue<'gc>) -> Result<Ran<'gc>, Fault> {
         crate::program::raise_in_coroutine(session, coroutine, raised)
     }
 
-    fn run<'gc>(session: &mut Self::Session<'_, 'gc>) -> Result<Ran<'gc, Self>, Fault> {
+    /// Goes on with a run that paused.
+    pub fn run<'gc>(session: &mut WasmSession<'_, 'gc, E>) -> Result<Ran<'gc>, Fault> {
         crate::program::resume_run(session)
     }
 
-    fn close<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>) -> Result<Ran<'gc, Self>, Fault> {
+    /// Closes `coroutine`: runs the `after` thunks of its `dynamic-wind`s and ends it.
+    pub fn close<'gc>(session: &mut WasmSession<'_, 'gc, E>, coroutine: WasmValue<'gc>) -> Result<Ran<'gc>, Fault> {
         crate::program::close_coroutine(session, coroutine)
     }
 
-    fn kill<'gc>(session: &mut Self::Session<'_, 'gc>, coroutine: Self::Value<'gc>, fuel: u64) -> Result<Ran<'gc, Self>, Fault> {
+    /// Ends `coroutine` at once. Its `after` thunks run on `fuel` and cannot wait.
+    pub fn kill<'gc>(session: &mut WasmSession<'_, 'gc, E>, coroutine: WasmValue<'gc>, fuel: u64) -> Result<Ran<'gc>, Fault> {
         Self::set_fuel(session, fuel);
         crate::program::close_coroutine(session, coroutine)
     }
 
-    /// The runtime counts work, and a unit of fuel is [`PER_FUEL`] units of work.
-    fn fuel(session: &Self::Session<'_, '_>) -> u64 {
+    /// Returns the fuel left for runs. The runtime counts work, and a unit of fuel is [`PER_FUEL`] units of work.
+    pub fn fuel(session: &WasmSession<'_, '_, E>) -> u64 {
         let Some(address) = session.state.borrow().work_address else { return 0 };
         let mut bytes = [0; 8];
         if session.instance.read(address, &mut bytes).is_err() {
@@ -428,7 +425,21 @@ impl<E: Engine> Backend for Wasm<E> {
         u64::from_le_bytes(bytes) / PER_FUEL
     }
 
-    fn set_fuel(session: &mut Self::Session<'_, '_>, fuel: u64) {
+    /// Sets the fuel left for runs.
+    pub fn set_fuel(session: &mut WasmSession<'_, '_, E>, fuel: u64) {
         let _set = session.calls().status(Export::SetWork, &[fuel.saturating_mul(PER_FUEL)]);
     }
+}
+
+/// How a run that the host started or went on with ended.
+pub enum Ran<'gc> {
+    /// The coroutine returned this value. If it returned several values, this is the first. If it returned none, this is void.
+    Done(WasmValue<'gc>),
+    /// The coroutine raised this value, and no guard caught it.
+    Raised(WasmValue<'gc>),
+    /// The coroutine yielded the values in this list. `host` is `true` if a host call yielded and waits for the host, and `false`
+    /// if the coroutine yielded with `co/yield`.
+    Yielded { values: WasmValue<'gc>, host: bool },
+    /// A collection step is due. [`Wasm::run`] goes on.
+    Paused,
 }

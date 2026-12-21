@@ -15,34 +15,6 @@ use crate::{VectorsArea, WeakArea};
 #[repr(u16)]
 pub enum Intrinsic {
     #[area(ListsArea::dispatch)]
-    #[op("caar", 1, FOLD | REORDER, rule = ListsArea::cxr)] Caar,
-    #[op("cadr", 1, FOLD | REORDER, rule = ListsArea::cxr)] Cadr,
-    #[op("cdar", 1, FOLD | REORDER, rule = ListsArea::cxr)] Cdar,
-    #[op("cddr", 1, FOLD | REORDER, rule = ListsArea::cxr)] Cddr,
-    #[op("caaar", 1, FOLD, rule = ListsArea::cxr)] Caaar,
-    #[op("caadr", 1, FOLD, rule = ListsArea::cxr)] Caadr,
-    #[op("cadar", 1, FOLD, rule = ListsArea::cxr)] Cadar,
-    #[op("caddr", 1, FOLD, rule = ListsArea::cxr)] Caddr,
-    #[op("cdaar", 1, FOLD, rule = ListsArea::cxr)] Cdaar,
-    #[op("cdadr", 1, FOLD, rule = ListsArea::cxr)] Cdadr,
-    #[op("cddar", 1, FOLD, rule = ListsArea::cxr)] Cddar,
-    #[op("cdddr", 1, FOLD, rule = ListsArea::cxr)] Cdddr,
-    #[op("caaaar", 1, FOLD, rule = ListsArea::cxr)] Caaaar,
-    #[op("caaadr", 1, FOLD, rule = ListsArea::cxr)] Caaadr,
-    #[op("caadar", 1, FOLD, rule = ListsArea::cxr)] Caadar,
-    #[op("caaddr", 1, FOLD, rule = ListsArea::cxr)] Caaddr,
-    #[op("cadaar", 1, FOLD, rule = ListsArea::cxr)] Cadaar,
-    #[op("cadadr", 1, FOLD, rule = ListsArea::cxr)] Cadadr,
-    #[op("caddar", 1, FOLD, rule = ListsArea::cxr)] Caddar,
-    #[op("cadddr", 1, FOLD, rule = ListsArea::cxr)] Cadddr,
-    #[op("cdaaar", 1, FOLD, rule = ListsArea::cxr)] Cdaaar,
-    #[op("cdaadr", 1, FOLD, rule = ListsArea::cxr)] Cdaadr,
-    #[op("cdadar", 1, FOLD, rule = ListsArea::cxr)] Cdadar,
-    #[op("cdaddr", 1, FOLD, rule = ListsArea::cxr)] Cdaddr,
-    #[op("cddaar", 1, FOLD, rule = ListsArea::cxr)] Cddaar,
-    #[op("cddadr", 1, FOLD, rule = ListsArea::cxr)] Cddadr,
-    #[op("cdddar", 1, FOLD, rule = ListsArea::cxr)] Cdddar,
-    #[op("cddddr", 1, FOLD, rule = ListsArea::cxr)] Cddddr,
     /// `(length xs)`: returns the number of elements in proper list `xs`, evaluated in $O(1)$
     /// constant time.
     #[op("length", 1, FOLD | TRUTHY)] Length,
@@ -285,48 +257,8 @@ pub enum Intrinsic {
     /// `exact-integer?`: returns `#t` if `x` is an exact integer, and `#f` otherwise.
     #[op("exact-integer?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::inside(Kind::Number, Intrinsic::IsInteger))] IsExactInteger,
     #[area(FixnumArea::dispatch)]
-    /// `(fxquotient a b)`: divides fixnum `a` by fixnum `b`, rounding toward zero.
-    #[op("fxquotient", 2, FOLD | TRUTHY)] FxQuotient,
-    /// `(fxremainder a b)`: the remainder of `fxquotient`. It has the sign of `a`.
-    #[op("fxremainder", 2, FOLD | TRUTHY)] FxRemainder,
-    /// `(fxmodulo a b)`: the remainder of dividing `a` by `b` rounding down. It has the sign of `b`.
-    #[op("fxmodulo", 2, FOLD | TRUTHY)] FxModulo,
-    /// `(fxabs a)`: the absolute value of fixnum `a`.
-    #[op("fxabs", 1, FOLD | TRUTHY)] FxAbs,
-    /// `(fxmin a b)`: the smaller of two fixnums.
-    #[op("fxmin", 2, FOLD | TRUTHY | COMMUTE)] FxMin,
-    /// `(fxmax a b)`: the larger of two fixnums.
-    #[op("fxmax", 2, FOLD | TRUTHY | COMMUTE)] FxMax,
-    /// `(fxnot a)`: the bitwise complement of fixnum `a`.
-    #[op("fxnot", 1, FOLD | TRUTHY)] FxNot,
-    /// `(fxlshift a count)`: shifts fixnum `a` left by `count` bits, from 0 to 63. The result must be a fixnum.
-    #[op("fxlshift", 2, FOLD | TRUTHY)] FxLshift,
-    /// `(fxrshift a count)`: shifts fixnum `a` right by `count` bits, from 0 to 63, copying its sign bit.
-    #[op("fxrshift", 2, FOLD | TRUTHY)] FxRshift,
-    /// `(fixnum? x)`: returns `#t` if `x` is a fixnum. The `fx` intrinsics take only fixnums.
+    /// `(fixnum? x)`: returns `#t` if `x` is a fixnum.
     #[op("fixnum?", 1, FOLD | DISCARD | PREDICATE | DIRECT, returns = facts::BOOLEAN, test = facts::inside(Kind::Number, Intrinsic::IsExactInteger))] IsFixnum,
-    /// `(fx+ a b)`: adds two fixnums. The sum must be a fixnum.
-    #[op("fx+", 2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] FxAdd,
-    /// `(fx- a b)`: subtracts fixnum `b` from fixnum `a`. The difference must be a fixnum.
-    #[op("fx-", 2, FOLD | REORDER | TRUTHY | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] FxSub,
-    /// `(fx* a b)`: multiplies two fixnums. The product must be a fixnum.
-    #[op("fx*", 2, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] FxMul,
-    /// `(fx= a b)`: returns `#t` if two fixnums are equal.
-    #[op("fx=", 2, FOLD | COMMUTE | DIRECT, returns = facts::BOOLEAN, needs_all = Kinds::of(Kind::Number))] FxEq,
-    /// `(fx< a b)`: returns `#t` if fixnum `a` is less than fixnum `b`.
-    #[op("fx<", 2, FOLD | DIRECT, returns = facts::BOOLEAN, needs_all = Kinds::of(Kind::Number))] FxLt,
-    /// `(fx> a b)`: returns `#t` if fixnum `a` is greater than fixnum `b`.
-    #[op("fx>", 2, FOLD | DIRECT, returns = facts::BOOLEAN, needs_all = Kinds::of(Kind::Number))] FxGt,
-    /// `(fx<= a b)`: returns `#t` if fixnum `a` is at most fixnum `b`.
-    #[op("fx<=", 2, FOLD | DIRECT, returns = facts::BOOLEAN, needs_all = Kinds::of(Kind::Number))] FxLe,
-    /// `(fx>= a b)`: returns `#t` if fixnum `a` is at least fixnum `b`.
-    #[op("fx>=", 2, FOLD | DIRECT, returns = facts::BOOLEAN, needs_all = Kinds::of(Kind::Number))] FxGe,
-    /// `(fxand a b)`: the bitwise and of two fixnums.
-    #[op("fxand", 2, FOLD | TRUTHY | COMMUTE | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] FxAnd,
-    /// `(fxior a b)`: the bitwise inclusive or of two fixnums.
-    #[op("fxior", 2, FOLD | TRUTHY | COMMUTE | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] FxIor,
-    /// `(fxxor a b)`: the bitwise exclusive or of two fixnums.
-    #[op("fxxor", 2, FOLD | TRUTHY | COMMUTE | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] FxXor,
     #[area(TextArea::dispatch)]
     /// `(string-length s)`: returns the character count (Unicode scalar values) of string `s`.
     #[op("string-length", 1, FOLD | TRUTHY)] StringLength,

@@ -1,15 +1,15 @@
 //! Programs from source on the wasm back end. Each source goes through the module loader (`load_with`) with the wasm back
-//! end and with the bytecode compiler, runs on wasmtime and on the VM, and the two must give the same result.
+//! end and with the bytecode compiler, runs on wasmtime and on the VM, and the two must give the same result. The VM's results
+//! are recorded in [`super::vm_recorded`], since the VM was deleted.
 
-use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
-use ragwort_common_core::objects::{Condition, ConditionFields, ModuleFields};
-use ragwort_common_front::{Backend, Callable, Ran};
+use ragwort_common_core::objects::ModuleFields;
+use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_modules_core::{Error, Source, load, load_with};
+use ragwort_modules_core::{Error, Source, load_with};
 use ragwort_wasm_compiler::codegen::Compiled;
-use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmRuntime, WasmSession};
+use ragwort_wasm_host::{Export, HostDispatch, Ran, Wasm, WasmRuntime, WasmSession};
 
 use super::*;
 
@@ -46,32 +46,10 @@ fn seen_bits(bits: u64) -> Seen {
     Seen::Other
 }
 
-/// Runs every form of `source` on the VM and returns the last form's result.
-fn on_vm(source: &str) -> Seen {
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let loaded = load(mc, symbols, &source, &mut NoModules).expect("the VM compiles it");
-        let mut last = Seen::Other;
-        for thunk in loaded.thunks {
-            let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
-            machine.set_fuel(FUEL);
-            last = loop {
-                match machine.run(mc).expect("a run") {
-                    Outcome::Paused => {}
-                    Outcome::Yielded(_) => panic!("the program yielded"),
-                    Outcome::Done(value) => break seen_bits(value.to_bits()),
-                    Outcome::Raised(raised) => {
-                        let fault = raised.downcast::<Condition>(mc).expect("a condition").failure(mc).expect("a failure").fault;
-                        break Seen::Raised(ragwort_common_core::Fault::KINDS[fault.kind()]);
-                    }
-                }
-            };
-        }
-        last
-    })
+/// Returns what the VM gave for every form of `source`: the `Debug` form of the last form's result, recorded before the VM
+/// was deleted.
+fn on_vm(source: &str) -> &'static str {
+    vm_recorded::vm_recorded(&format!("ragwort_wasm_wasmtime::programs::{source}"))
 }
 
 /// Compiles `source` with the wasm back end, and returns each form's program and the module's count of variables.
@@ -97,7 +75,7 @@ fn compile_with(backend: &Wasm<Wasmtime>, source: &str) -> Result<(Vec<Compiled>
 }
 
 /// How a run on wasmtime ended, read inside its last step.
-fn ended(session: &mut WasmSession<'_, '_, Wasmtime>, ran: Ran<'_, Wasm<Wasmtime>>) -> Option<Seen> {
+fn ended(session: &mut WasmSession<'_, '_, Wasmtime>, ran: Ran<'_>) -> Option<Seen> {
     match ran {
         Ran::Done(value) => Some(seen_bits(value.bits())),
         Ran::Raised(value) => {
@@ -150,8 +128,8 @@ fn on_wasm(source: &str) -> (Seen, u32) {
 fn agree(source: &str) -> (Seen, u32) {
     let expected = on_vm(source);
     let (seen, pauses) = on_wasm(source);
-    assert_eq!(seen, expected, "{source}");
-    assert_eq!(on_wasm_linked(source), expected, "linked: {source}");
+    assert_eq!(format!("{seen:?}"), expected, "{source}");
+    assert_eq!(format!("{:?}", on_wasm_linked(source)), expected, "linked: {source}");
     (seen, pauses)
 }
 
@@ -368,23 +346,6 @@ fn run_wasm(runtime: &mut WasmRuntime<Wasmtime>, program: &ragwort_wasm_host::Wa
     outcome.unwrap_or(Seen::Other)
 }
 
-/// Runs `thunk` on the VM to its end.
-fn run_vm<'gc>(mc: &Mutation<'gc>, thunk: Value<'gc>) -> Seen {
-    let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
-    machine.set_fuel(FUEL);
-    loop {
-        match machine.run(mc).expect("a run") {
-            Outcome::Paused => {}
-            Outcome::Yielded(_) => panic!("the program yielded"),
-            Outcome::Done(value) => return seen_bits(value.to_bits()),
-            Outcome::Raised(raised) => {
-                let fault = raised.downcast::<Condition>(mc).expect("a condition").failure(mc).expect("a failure").fault;
-                return Seen::Raised(ragwort_common_core::Fault::KINDS[fault.kind()]);
-            }
-        }
-    }
-}
-
 /// Reads each form's program value of a wasm load.
 fn programs_of<'gc>(mc: &Mutation<'gc>, thunks: &[Value<'gc>]) -> Vec<Compiled> {
     let mut programs = Vec::new();
@@ -392,158 +353,6 @@ fn programs_of<'gc>(mc: &Mutation<'gc>, thunks: &[Value<'gc>]) -> Vec<Compiled> 
         programs.push(Compiled::from_value(mc, *thunk).expect("a program value").expect("a program value"));
     }
     programs
-}
-
-#[test]
-fn a_program_reads_the_variables_of_a_library_that_ran_on_the_vm() {
-    let library = "(provide (all-defined-out)) (define base 40) (define counter 1) (set! counter 2) (define label \"text\") (define (f) 0) (set! f f)";
-    // `base` and `label` are immutable, so they come in as constants; `counter` is assigned, so it is read from the
-    // library's vector. `f` is a procedure, which the image cannot copy, so reading it on wasm raises `unbound`.
-    let programs = [
-        ("(require \"lib\") (rg/intr + base counter)", Seen::Fixnum(42)),
-        ("(require \"lib\") (rg/intr string-length label)", Seen::Fixnum(4)),
-        ("(require \"lib\") (rg/intr procedure? f)", Seen::Raised("unbound")),
-    ];
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, library).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let lib = load(mc, symbols, &source, &mut NoModules).expect("the library compiles");
-        for thunk in lib.thunks {
-            run_vm(mc, thunk);
-        }
-
-        let engine = &test_engine().0;
-        let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
-        let image = ragwort_wasm_compiler::codegen::library_image(mc, lib.module).expect("an image");
-        runtime.add_library(&image).expect("the library's vector");
-
-        for (text, wanted) in programs {
-            let session = SyntaxSession::new(mc, text).expect("room for the source");
-            let files = [&session];
-            let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-            let on_vm = load(mc, symbols, &source, &mut OneLibrary { name: "lib", module: lib.module }).expect("the VM compiles it");
-            let mut expected = Seen::Other;
-            for thunk in on_vm.thunks {
-                expected = run_vm(mc, thunk);
-            }
-            let backend = Wasm::<Wasmtime>::new();
-            let resolver = &mut OneLibrary { name: "lib", module: lib.module };
-            let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("it compiles");
-            let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
-            let mut seen = Seen::Other;
-            for program in programs_of(mc, &compiled.thunks) {
-                let loaded = runtime.load(engine, &program, &module).expect("the program loads");
-                seen = run_wasm(&mut runtime, &loaded);
-            }
-            if wanted != Seen::Raised("unbound") {
-                assert_eq!(seen, expected, "{text}");
-            }
-            assert_eq!(seen, wanted, "{text}");
-        }
-    });
-}
-
-/// An arena that the library's 20,000 strings nearly fill.
-const HEAP: u32 = 4 << 20;
-
-#[test]
-fn a_library_loaded_under_memory_pressure_keeps_what_it_makes() {
-    // A table of 20,000 different strings, whose constants nearly fill the arena: whatever collects inside the loader's step
-    // must leave the values that the loader holds between its export calls.
-    let library = "(provide (all-defined-out))
-        (define (fill table count)
-          (if (rg/intr = count 0)
-              table
-              (begin (rg/intr table-set! table count (rg/intr string-append (rg/intr number->string count) \"-a-string-of-forty-characters-or-so\")) (fill table (rg/intr - count 1)))))
-        (define big (fill (rg/intr make-table) 20000))";
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, library).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let lib = load(mc, symbols, &source, &mut NoModules).expect("the library compiles");
-        for thunk in lib.thunks {
-            run_vm(mc, thunk);
-        }
-        let engine = &test_engine().0;
-        let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
-        let image = ragwort_wasm_compiler::codegen::library_image(mc, lib.module).expect("an image");
-        runtime.add_library(&image).expect("the library's vector");
-
-        let text = "(require \"lib\") (rg/intr + (rg/intr table-length big) (rg/intr string-length (rg/intr table-ref big 777 #f)))";
-        let session = SyntaxSession::new(mc, text).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let backend = Wasm::<Wasmtime>::new();
-        let resolver = &mut OneLibrary { name: "lib", module: lib.module };
-        let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("it compiles");
-        let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
-        let mut seen = Seen::Other;
-        for program in programs_of(mc, &compiled.thunks) {
-            let loaded = runtime.load(engine, &program, &module).expect("the program loads");
-            seen = run_wasm(&mut runtime, &loaded);
-        }
-        // 20,000 entries, and "777-a-string-of-forty-characters-or-so" has 38 characters.
-    assert_eq!(seen, Seen::Fixnum(20_038));
-    });
-}
-
-#[test]
-fn cyclic_constants_of_a_library_that_ran_on_the_vm_keep_their_identity() {
-    // Each value holds itself, or holds something that holds it: tables (one frozen), a table and a vector, an ephemeron
-    // table, and a struct whose mutable field holds it. A struct type's metadata is a frozen copy taken when the type is
-    // defined, so source cannot make it hold an instance.
-    let library = "(provide (all-defined-out))
-        (define t (rg/intr make-table)) (rg/intr table-set! t 'self t)
-        (define ft (rg/intr make-table)) (rg/intr table-set! ft 'me ft) (rg/intr table-freeze! ft)
-        (define m (rg/intr make-table)) (define v (rg/intr make-vector 1 #f)) (rg/intr table-set! m 'v v) (rg/intr vector-set! v 0 m)
-        (define e (rg/intr make-ephemeron-table)) (rg/intr ephemeron-table-set! e 'self e)
-        (struct node ([next #:mutable]))
-        (define n (node #f)) (set-node-next! n n)";
-    let main = "(require \"lib\")
-        (define (one x) (if x 1 0))
-        (rg/intr + (one (rg/intr eq? (rg/intr table-ref t 'self #f) t))
-          (rg/intr + (one (rg/intr eq? (rg/intr table-ref ft 'me #f) ft))
-            (rg/intr + (one (rg/intr eq? (rg/intr vector-ref (rg/intr table-ref m 'v #f) 0) m))
-              (rg/intr + (one (rg/intr eq? (rg/intr ephemeron-table-ref e 'self #f) e))
-                (rg/intr + (one (rg/intr eq? (rg/dot n next) n))
-                  (one (rg/guard x (begin (rg/intr table-set! ft 'x 1) #f) (rg/intr eq? (rg/intr error-object-kind x) 'immutable))))))))";
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, library).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let lib = load(mc, symbols, &source, &mut NoModules).expect("the library compiles");
-        for thunk in lib.thunks {
-            run_vm(mc, thunk);
-        }
-        let engine = &test_engine().0;
-        let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
-        let image = ragwort_wasm_compiler::codegen::library_image(mc, lib.module).expect("an image");
-        runtime.add_library(&image).expect("the library's vector");
-
-        let session = SyntaxSession::new(mc, main).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let on_vm = load(mc, symbols, &source, &mut OneLibrary { name: "lib", module: lib.module }).expect("the VM compiles it");
-        let mut expected = Seen::Other;
-        for thunk in on_vm.thunks {
-            expected = run_vm(mc, thunk);
-        }
-        let backend = Wasm::<Wasmtime>::new();
-        let resolver = &mut OneLibrary { name: "lib", module: lib.module };
-        let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("it compiles");
-        let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
-        let mut seen = Seen::Other;
-        for program in programs_of(mc, &compiled.thunks) {
-            let loaded = runtime.load(engine, &program, &module).expect("the program loads");
-            seen = run_wasm(&mut runtime, &loaded);
-        }
-        assert_eq!(expected, Seen::Fixnum(6));
-        assert_eq!(seen, expected);
-    });
 }
 
 #[test]
@@ -1017,41 +826,15 @@ mod phase4d_hosts {
 
 /// Runs `source` with `phase4d_hosts::Lib` on both the VM and Wasm (single-form and linked) and checks agreement.
 fn agree_hosted(source: &str) -> Seen {
-    use ragwort_bytecode_vm::host::HostLib;
     use ragwort_common_core::host::HostLibrary;
     use ragwort_wasm_host::WasmHostLib;
 
     static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[phase4d_hosts::Lib::DEFS];
     static WASM_LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<phase4d_hosts::Lib>()];
     const WASM_HOSTS: HostDispatch = HostDispatch { libs: &WASM_LIBS };
-    static VM_LIBS: [HostLib; 1] = [HostLib::of::<phase4d_hosts::Lib>()];
     let callable = Callable::new(DEFS);
 
-    let vm_seen = Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
-        let loaded = load(mc, symbols, &src, &mut NoModules).expect("the VM compiles it");
-        let mut last = Seen::Other;
-        for thunk in loaded.thunks {
-            let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
-            machine.set_hosts(&VM_LIBS);
-            machine.set_fuel(FUEL);
-            last = loop {
-                match machine.run(mc).expect("a run") {
-                    Outcome::Paused => {}
-                    Outcome::Yielded(_) => panic!("the program yielded"),
-                    Outcome::Done(value) => break seen_bits(value.to_bits()),
-                    Outcome::Raised(raised) => {
-                        let fault = raised.downcast::<Condition>(mc).expect("a condition").failure(mc).expect("a failure").fault;
-                        break Seen::Raised(ragwort_common_core::Fault::KINDS[fault.kind()]);
-                    }
-                }
-            };
-        }
-        last
-    });
+    let vm_seen = vm_recorded::vm_recorded(&format!("hosts::{source}"));
 
     // Single-form Wasm compile (uses selective typed `ragwort.host/<name>` imports + `ragwort.host_call`).
     let (programs, slots) = Arena::new(1 << 26, 0).mutate(|mc| {
@@ -1072,7 +855,7 @@ fn agree_hosted(source: &str) -> Seen {
         let loaded = runtime.load(engine, compiled, &module).expect("the program loads");
         wasm_seen = run_wasm(&mut runtime, &loaded);
     }
-    assert_eq!(wasm_seen, vm_seen, "single: {source}");
+    assert_eq!(format!("{wasm_seen:?}"), vm_seen, "single: {source}");
 
     // Linked Wasm compile (one module for all forms, typed host imports declared across the module).
     let (linked, linked_slots) = Arena::new(1 << 26, 0).mutate(|mc| {
@@ -1091,7 +874,7 @@ fn agree_hosted(source: &str) -> Seen {
     for program in &loaded {
         linked_seen = run_wasm(&mut linked_rt, program);
     }
-    assert_eq!(linked_seen, vm_seen, "linked: {source}");
+    assert_eq!(format!("{linked_seen:?}"), vm_seen, "linked: {source}");
     wasm_seen
 }
 
@@ -1321,7 +1104,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
             assert_eq!(seen_bits(done.bits()), Seen::Fixnum(142));
             let _ = inner;
 
-            // 4. `Backend::raise_in` on a `CORO_WAITING` coroutine catches inside its `rg/guard` and runs its `after` winder.
+            // 4. `Wasm::raise_in` on a `CORO_WAITING` coroutine catches inside its `rg/guard` and runs its `after` winder.
             let Ran::Yielded { host, .. } = Wasm::<Wasmtime>::resume(session, c3, &[]).expect("resume c3") else {
                 panic!("expected c3 host yield");
             };
@@ -1332,7 +1115,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
             };
             assert_eq!(seen_bits(done.bits()), Seen::Fixnum(1007));
 
-            // 5. `Backend::close` on a `CORO_WAITING` coroutine runs its `after` winder and marks it dead.
+            // 5. `Wasm::close` on a `CORO_WAITING` coroutine runs its `after` winder and marks it dead.
             let Ran::Yielded { host, .. } = Wasm::<Wasmtime>::resume(session, c4, &[]).expect("resume c4") else {
                 panic!("expected c4 host yield");
             };
@@ -1362,9 +1145,6 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
 
 #[test]
 fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
-    use std::collections::HashMap;
-    use ragwort_common_types::gc::Gc;
-    use ragwort_common_core::objects::Module;
 
     // Every runtime prelude library except `scheme/debug` (debug requests) and `scheme/syntax` / `scheme/datatype` (macro-only).
     const PRELUDE: &[&str] = &[
@@ -1381,13 +1161,6 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         "scheme/coro",
         "scheme/weak",
     ];
-
-    struct MapResolver<'gc>(HashMap<&'static str, Gc<'gc, Module>>);
-    impl<'gc> ragwort_common_front::module::Resolver<'gc> for MapResolver<'gc> {
-        fn resolve(&mut self, _: &Mutation<'gc>, name: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
-            self.0.get(name).copied()
-        }
-    }
 
     let program_src = r#"
         (require "scheme/core" "scheme/list" "scheme/number"
@@ -1439,37 +1212,6 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         (+ sum-sq dw-log caught st0 y1 st1 y2 st2 matched kv clv num-ok bv-sum tv sv)
     "#;
 
-    let mut vm_result = Seen::Other;
-    Arena::new(1 << 27, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let mut vm_mods = MapResolver(HashMap::new());
-
-        for &name in PRELUDE {
-            let text = ragwort_scheme::MODULES
-                .iter()
-                .find(|&&(n, _)| n == name)
-                .map(|&(_, s)| s)
-                .unwrap_or_else(|| panic!("missing prelude library {name}"));
-
-            let session = SyntaxSession::new(mc, text).expect("syntax");
-            let files = [&session];
-            let src = Source { name, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-            let vm_loaded = load(mc, symbols, &src, &mut vm_mods).unwrap_or_else(|e| panic!("VM failed on {name}: {e:?}"));
-            for thunk in vm_loaded.thunks {
-                run_vm(mc, thunk);
-            }
-            vm_mods.0.insert(name, vm_loaded.module);
-        }
-
-        let session = SyntaxSession::new(mc, program_src).expect("syntax");
-        let files = [&session];
-        let src = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let vm_main = load(mc, symbols, &src, &mut vm_mods).expect("VM compiles main");
-        for thunk in vm_main.thunks {
-            vm_result = run_vm(mc, thunk);
-        }
-    });
-
     // Compile & run the full 13-library prelude (including procedural `let/tbl` in `scheme/table`) and `main`
     // directly inside `ragwort_wasm_gc.wasm` via `gc_load_module` (zero VM involvement).
     let mut runtime = test_runtime(64 << 20, HostDispatch::NONE);
@@ -1509,8 +1251,7 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
     // sum-sq=55, dw-log=11, caught=100, st0=1, y1=11, st1=1, y2=12, st2=1,
     // matched=42, kv=10+16=26, clv=3+9=12, num-ok=1, bv-sum=11, tv=8, sv=7
     let expected = Seen::Fixnum(55 + 11 + 100 + 1 + 11 + 1 + 12 + 1 + 42 + 26 + 12 + 1 + 11 + 8 + 7);
-    assert_eq!(vm_result, expected);
-    assert_eq!(wasm_result, vm_result);
+    assert_eq!(wasm_result, expected);
 }
 
 /// Proves that `Interface::by_slot` keeps `Export::inline` intact so `cp0` inlines cross-module calls to

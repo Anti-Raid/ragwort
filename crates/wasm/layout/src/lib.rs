@@ -23,9 +23,8 @@ pub mod objects {
     use ragwort_common_types::gc::objects;
 
     objects! {
-    // Numbered after the VM's objects. The runtime uses the common ones for boxes, structs and conditions. The shared
-    // intrinsics still make some bytecode objects, such as winders, so these numbers must not overlap theirs.
-    pub kind WasmObj after ragwort_bytecode_core::objects::Vm;
+    // Numbered after the common objects. The runtime uses the common ones for boxes, structs and conditions.
+    pub kind WasmObj after ragwort_common_core::objects::Common;
 
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
     /// carries encoded parameter arity, and `items` holds captured upvalues.
@@ -119,7 +118,7 @@ pub mod objects {
     }
 }
 
-/// The kinds of the runtime's object types, from [`Common::BASE`] up. The bytecode back end's own types in between are objects.
+/// The kinds of the runtime's object types, from [`Common::BASE`] up.
 pub static KINDS: [Kind; (objects::WasmObj::END - Common::BASE) as usize] = wasm_kinds();
 
 const fn wasm_kinds<const N: usize>() -> [Kind; N] {

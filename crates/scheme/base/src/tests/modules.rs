@@ -1,48 +1,31 @@
-use ragwort_common_front::module::Resolver;
-use ragwort_common_types::pair::Pair;
-use ragwort_common_types::string::Strings;
-
 use super::*;
-
-/// A resolver that finds the modules registered in root 3.
-struct Registry;
-
-impl<'gc> Resolver<'gc> for Registry {
-    fn resolve(&mut self, mc: &Mutation<'gc>, name: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
-        let name = Symbols::of(mc.root(0))?.intern_str(&Strings::new(mc), name).ok()?.value(mc);
-        let mut entries = Pairs::new(mc).elements(mc.root(3)).filter_map(Pair::of);
-        entries.find(|entry| entry.head(mc) == name)?.tail(mc).downcast::<Module>(mc)
-    }
-}
 
 /// Loads the module `name` from the Scheme source `text`, runs it, and registers it so that modules
 /// loaded later can require it. Returns the written form of its last form's value, or the fault that a form raised.
-pub(super) fn module_in(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String, Fault>, Error> {
-    arena.mutate(|mc| {
-        let symbols = Symbols::of(mc.root(0)).unwrap();
-        let libraries: Vec<Gc<Module>> = Pairs::new(mc).elements(mc.root(2)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();
-        let session = SyntaxSession::new(mc, text).unwrap();
-        let loaded = load(mc, symbols, name, Some(&ragwort_printer_scheme::PRINTER), &[&session], &libraries, &mut Registry)?;
-        Ok(run_and_register(mc, name, loaded))
-    })
+pub(super) fn module_in(arena: &mut Repl, name: &str, text: &str) -> Result<Result<String, Fault>, Error> {
+    module_of_files(arena, name, &[(name, text)])
 }
 
-/// Runs the forms of `loaded`, and registers its module as `name`.
-fn run_and_register<'gc>(mc: &Mutation<'gc>, name: &str, loaded: ragwort_common_front::module::Loaded<'gc>) -> Result<String, Fault> {
-    let symbols = Symbols::of(mc.root(0)).unwrap();
-    let mut last = Value::VOID;
-    for thunk in loaded.thunks {
-        last = run(mc, thunk)?;
+/// Like [`module_in`], for a module of several files.
+fn module_of_files(arena: &mut Repl, name: &str, files: &[(&str, &str)]) -> Result<Result<String, Fault>, Error> {
+    let prelude: Vec<&WasmHandle> = arena.prelude.iter().collect();
+    let loaded = match arena.runtime.load_source(name, files, &arena.libraries, &prelude, LOAD_FUEL) {
+        Ok(loaded) => loaded,
+        Err(fault) => return Ok(Err(fault)),
+    };
+    match loaded {
+        Loaded::Ran { module, last, .. } => {
+            arena.runtime.add_to_libraries(&arena.libraries, name, &module).expect("room for the module");
+            Ok(Ok(arena.runtime.print(&last, true).expect("the value prints")))
+        }
+        Loaded::Raised { raised, .. } => Ok(Err(raised_fault(arena, &raised))),
+        Loaded::Failed { message, span } => Err(load_failure(&message, span)),
     }
-    let name = symbols.intern_str(&Strings::new(mc), name).unwrap().value(mc);
-    let entry = Pairs::new(mc).list_with_tail(vec![name], Value::object(mc, loaded.module)).unwrap();
-    mc.set_root(3, Pairs::new(mc).list_with_tail(vec![entry], mc.root(3)).unwrap());
-    Ok(show(mc, last))
 }
 
 /// Creates an arena with a module `lib` registered. `lib` provides `twice`, `bump!` and `total`. `total` is the number of
 /// calls of `bump!`, which assigns it.
-fn with_lib() -> Arena {
+fn with_lib() -> Repl {
     let mut arena = arena();
     let lib = "(provide twice bump! (rename-out (count total)))
                (define count 0)
@@ -55,7 +38,7 @@ fn with_lib() -> Arena {
 #[test]
 fn modules_require_what_other_modules_provide() {
     let mut arena = with_lib();
-    fn eval(arena: &mut Arena, text: &str) -> String {
+    fn eval(arena: &mut Repl, text: &str) -> String {
         module_in(arena, "main", text).unwrap().unwrap()
     }
     // A read of an export that its module assigns gives the value that the export has at the time of the read.
@@ -87,7 +70,7 @@ fn calls_of_wrappers_of_another_module_run_operands_in_order() {
 #[test]
 fn modules_mistakes_point_at_themselves() {
     let mut arena = with_lib();
-    fn error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {
+    fn error(arena: &mut Repl, text: &str) -> (ExpandErrorKind, String) {
         match module_in(arena, "main", text) {
             Err(Error::Expand(e)) => (e.kind, text[e.start as usize..e.end as usize].to_string()),
             other => panic!("{text} expanded: {other:?}"),
@@ -111,13 +94,13 @@ fn modules_mistakes_point_at_themselves() {
     // A name that nothing defines is an expansion error, before any code runs. That holds wherever the name occurs.
     assert_eq!(error(&mut arena, "(define (f) (g)) (define (g) 1) (define (h) nowhere)"), (Unbound, "nowhere".into()));
     // A transformer runs before the module's variables are defined.
-    assert_eq!(error(&mut arena, "(define helper 1) (define-syntax m (lambda (s) helper)) (m)"), (Phase, "(lambda (s) helper)".into()));
+    assert_eq!(error(&mut arena, "(define helper 1) (define-syntax m (lambda (s) helper)) (m)"), (Transformer, "(define-syntax m (lambda (s) helper))".into()));
 }
 
 #[test]
 fn a_variable_used_before_its_definition_runs_is_unbound() {
     let mut arena = arena();
-    fn eval(arena: &mut Arena, text: &str) -> Result<String, Fault> {
+    fn eval(arena: &mut Repl, text: &str) -> Result<String, Fault> {
         module_in(arena, "main", text).unwrap()
     }
     assert_eq!(eval(&mut arena, "(define (f) y) (define r (f)) (define y 1)"), Err(Fault::Unbound));
@@ -125,7 +108,7 @@ fn a_variable_used_before_its_definition_runs_is_unbound() {
 }
 
 /// Returns the kind of the expansion error of the module `text`, and the text that the error points at.
-fn provide_error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {
+fn provide_error(arena: &mut Repl, text: &str) -> (ExpandErrorKind, String) {
     match module_in(arena, "main", text) {
         Err(Error::Expand(e)) => (e.kind, text[e.start as usize..e.end as usize].to_string()),
         other => panic!("{text} expanded: {other:?}"),
@@ -171,10 +154,10 @@ fn a_name_that_starts_with_percent_is_private() {
 #[test]
 fn names_required_for_syntax_are_for_transformers() {
     let mut arena = with_lib();
-    fn eval(arena: &mut Arena, text: &str) -> String {
+    fn eval(arena: &mut Repl, text: &str) -> String {
         module_in(arena, "main", text).unwrap().unwrap()
     }
-    fn error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {
+    fn error(arena: &mut Repl, text: &str) -> (ExpandErrorKind, String) {
         match module_in(arena, "main", text) {
             Err(Error::Expand(e)) => (e.kind, text[e.start as usize..e.end as usize].to_string()),
             other => panic!("{text} expanded: {other:?}"),
@@ -206,15 +189,9 @@ fn compile_time_variables_are_shared_by_files_and_modules() {
                   (define-syntax doubled (lambda (stx) (syntax-case stx () ((_ n) (datum->syntax stx (twice (syntax->datum #'n)))))))
                   (define-syntax next (lambda (stx) (set! count (+ count 1)) (datum->syntax stx count)))
                   (list (doubled 4) (next))";
-    let value = arena.mutate(|mc| {
-        let symbols = Symbols::of(mc.root(0)).unwrap();
-        let libraries: Vec<Gc<Module>> = Pairs::new(mc).elements(mc.root(2)).map(|module| module.downcast::<Module>(mc).unwrap()).collect();
-        let sessions = [SyntaxSession::new(mc, first).unwrap(), SyntaxSession::new(mc, second).unwrap()];
-        let loaded = load(mc, symbols, "two", Some(&ragwort_printer_scheme::PRINTER), &[&sessions[0], &sessions[1]], &libraries, &mut Registry).unwrap();
-        run_and_register(mc, "two", loaded).unwrap()
-    });
+    let value = module_of_files(&mut arena, "two", &[("first", first), ("second", second)]).unwrap().unwrap();
     assert_eq!(value, "(8 101)");
-    fn error(arena: &mut Arena, text: &str) -> (ExpandErrorKind, String) {
+    fn error(arena: &mut Repl, text: &str) -> (ExpandErrorKind, String) {
         match module_in(arena, "main", text) {
             Err(Error::Expand(e)) => (e.kind, text[e.start as usize..e.end as usize].to_string()),
             other => panic!("{text} expanded: {other:?}"),

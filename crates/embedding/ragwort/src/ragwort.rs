@@ -1,91 +1,65 @@
-//! The runtime: an arena, its bundle of prebuilt modules and the machine that runs its code.
+//! The runtime: an instance of the wasm runtime with its own arena, and the bundle that a process shares between runtimes.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use ragwort_common_front::bundle::Bundle;
-use ragwort_modules_core::bundle::{BundleError, PrebuiltModule, SchemeLoader};
-use ragwort_printer_scheme::render;
-use crate::static_types::Value;
-use ragwort_common_types::gc::{Arena, Handle, Mutation};
-use ragwort_bytecode_vm::report::{Report, VmCode};
-use ragwort_common_front::Callable;
-use ragwort_bytecode_vm::host::{HostDef, HostLib};
-use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome, PER_FUEL, SLICE};
+use ragwort_common_core::host::{HostCx, HostDef};
 use ragwort_common_core::{CancelToken, Fault};
-use ragwort_wasm_host::WasmHostLib;
+use ragwort_common_front::Callable;
+use ragwort_common_types::gc::Value as GcValue;
+use ragwort_modules_core::bundle::PrebuiltModule;
+use ragwort_wasm_host::{Engine, EngineError, HostDispatch, Loaded, MAX_NESTED, WasmCx, WasmHandle, WasmHostLib, WasmRuntime, WasmValue};
+use ragwort_wasm_wasmtime::{EngineOptions, Wasmtime};
 
-use crate::Error;
-use crate::conversion::{ChargedComparison, Compared};
+use crate::module::{Module, ModuleBuilder};
+use crate::{Error, Shown, Value};
 
-/// The arena root that holds the shelf of loaded prebuilt modules.
-pub(crate) const SHELF: usize = 0;
-const ROOTS: usize = 1;
-/// The longest report of a raised value, in bytes.
-const REPORT: usize = 1 << 16;
-/// The most machines that stay ready between top-level calls. A deeper nested run leaves a machine that is dropped.
-const KEPT_MACHINES: usize = 4;
+/// The runtime asset that [`Bundle`] compiles (`ragwort_wasm_gc.wasm`).
+pub static RUNTIME: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm"));
+
+/// The fuel that loading the bundle's modules into a new runtime may use. The modules are the embedder's, not untrusted code.
+const BUNDLE_FUEL: u64 = 1 << 40;
+
+/// The number of the next runtime. A module knows its runtime by it.
+static RUNTIMES: AtomicU64 = AtomicU64::new(0);
 
 /// The limits of a [`Ragwort`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// The most memory the arena may use, in bytes.
+    /// The most memory the arena may use, in bytes. It must fit the runtime's region: 64 MB, unless the asset was built with
+    /// another `RAGWORT_REGION_MB`.
     pub heap: usize,
-    /// The fuel of one top level. The run fails with [`Error::OutOfFuel`] when it is used up. A nested run draws on it, and
-    /// starts only while more than 32,768 units are left.
+    /// The fuel of one run. The run fails with [`Error::OutOfFuel`] when it is used up.
     pub fuel: u64,
-    /// The fuel for the `dynamic-wind` exits of a run that ran out of fuel. Nested runs share the one of their top level.
-    pub cleanup_fuel: u64,
-    /// The fuel of one compile of a module: reading, macro expansion and the compiler's passes. The compile fails with
-    /// [`Error::Compile`] when it is used up. The compiler's own memory is checked against `heap` as it grows.
+    /// The fuel of one compile of a module: reading, macro expansion and the compiler's passes. A module's compile and its top
+    /// level share one allowance: `fuel` plus `compile_fuel`.
     pub compile_fuel: u64,
-    /// The most runs that host functions may nest in a top-level run. A host function that runs code in its own runtime starts a
-    /// nested run. A deeper run fails with [`Error::TooDeep`].
-    ///
-    /// Each nested run uses the host's stack: about 6 KB in an optimized build and about 150 KB in an unoptimized one, plus the
-    /// frames of the host function. A stack that overflows ends the process, so the limit must fit the thread. See
-    /// [`Limits::DEPTH`].
+    /// How deep host calls may call back into the runtime, one inside another. A deeper callback fails with an `out-of-range`
+    /// error that the script can catch. The runtime allows at most [`Limits::DEPTH`], and a larger value counts as that.
     pub depth: usize,
 }
 
 impl Limits {
-    /// A value of [`Limits::depth`] that fits a stack of 2 MiB: 200 in an optimized build, 8 in an unoptimized one.
-    pub const DEPTH: usize = if cfg!(debug_assertions) {
-        8
-    } else {
-        200
-    };
+    /// The deepest nesting of callbacks that the runtime allows. Each level holds native frames of the host and the engine.
+    pub const DEPTH: usize = MAX_NESTED as usize;
 }
 
-/// The host libraries of a runtime: what its machines run host calls from, and the declarations that its modules compile
-/// against, in the same order. [`hosts!`](crate::hosts) makes one from the library types.
-///
-/// It holds the tables of both back ends: `libs` for the bytecode VM and `wasm` for the wasm runtime, made from the same library
-/// types in the same order.
+/// The host libraries of a runtime: what host calls run from, and the declarations that its modules compile against, in the
+/// same order. [`hosts!`](crate::hosts) makes one from the library types.
 #[derive(Clone, Copy, Debug)]
 pub struct Hosts {
-    pub libs: &'static [HostLib],
     pub wasm: &'static [WasmHostLib],
     pub defs: &'static [&'static [HostDef]],
 }
 
 impl Hosts {
     /// No host calls.
-    pub const NONE: Hosts = Hosts { libs: &[], wasm: &[], defs: &[] };
-
-    /// Returns what the compiler resolves host call names with.
-    pub(crate) fn callable(self) -> Callable {
-        Callable::new(self.defs)
-    }
+    pub const NONE: Hosts = Hosts { wasm: &[], defs: &[] };
 
     /// Checks that the declarations are those of the libraries, and that no host call hides a standard primitive or another call.
     pub(crate) fn check(self) -> Result<(), Error> {
-        let mut same = self.libs.len() == self.defs.len() && self.wasm.len() == self.defs.len();
-        for (library, defs) in self.libs.iter().zip(self.defs) {
-            if library.defs != *defs {
-                same = false;
-            }
-        }
+        let mut same = self.wasm.len() == self.defs.len();
         for (library, defs) in self.wasm.iter().zip(self.defs) {
             if library.defs != *defs {
                 same = false;
@@ -94,14 +68,69 @@ impl Hosts {
         if !same {
             return Err(Error::Hosts("the declarations are not those of the host libraries".to_string()));
         }
-        if let Some(name) = self.callable().clash() {
+        if let Some(name) = Callable::new(self.defs).clash() {
             return Err(Error::Hosts(format!("host call `{name}` has the name of a standard primitive or another host call")));
         }
         Ok(())
     }
 }
 
-/// A runtime: one arena, the prebuilt modules its code can require, and the machine that runs the code.
+/// What a process shares between its runtimes: the engine, the compiled runtime, the host calls and the prebuilt modules,
+/// in an order in which each loads after those it requires.
+pub struct Bundle {
+    engine: Wasmtime,
+    runtime: <Wasmtime as Engine>::Module,
+    modules: Vec<&'static PrebuiltModule>,
+    hosts: Hosts,
+}
+
+impl Bundle {
+    /// Compiles the runtime with `options` and collects `modules` and the prebuilt modules they require. Their code calls no
+    /// host calls.
+    ///
+    /// Compiling the runtime takes a second or more. A process builds one bundle and shares it, with `Rc`, between its runtimes.
+    pub fn build(modules: &[&'static PrebuiltModule], options: EngineOptions) -> Result<Self, Error> {
+        Self::build_with_hosts(modules, options, Hosts::NONE)
+    }
+
+    /// Like [`Bundle::build`], for runtimes whose code calls the host calls of `hosts` by name with `rg/intr`.
+    ///
+    /// Fails with [`Error::Hosts`] if a host call has the name of a standard primitive or of an earlier host call, or if the
+    /// declarations of `hosts` are not those of its libraries. See [`hosts!`](crate::hosts).
+    pub fn build_with_hosts(modules: &[&'static PrebuiltModule], options: EngineOptions, hosts: Hosts) -> Result<Self, Error> {
+        Self::build_runtime(RUNTIME, modules, options, hosts)
+    }
+
+    /// Like [`Bundle::build_with_hosts`], with the runtime asset `runtime`, such as a test build of it.
+    pub(crate) fn build_runtime(runtime: &[u8], modules: &[&'static PrebuiltModule], options: EngineOptions, hosts: Hosts) -> Result<Self, Error> {
+        hosts.check()?;
+        let engine = Wasmtime::with_options(options).map_err(Error::of_engine)?;
+        let runtime = engine.load(runtime).map_err(Error::of_engine)?;
+        let mut ordered = Vec::new();
+        for module in modules {
+            Self::visit(module, &mut ordered);
+        }
+        Ok(Self { engine, runtime, modules: ordered, hosts })
+    }
+
+    /// Adds `module` to `ordered` after the modules it requires and sees implicitly, once.
+    fn visit(module: &'static PrebuiltModule, ordered: &mut Vec<&'static PrebuiltModule>) {
+        for seen in ordered.iter() {
+            if seen.name == module.name {
+                return;
+            }
+        }
+        for required in module.implicit {
+            Self::visit(required, ordered);
+        }
+        for required in module.requires {
+            Self::visit(required, ordered);
+        }
+        ordered.push(module);
+    }
+}
+
+/// A runtime: one arena with the bundle's modules loaded, and the modules that its code loaded since.
 ///
 /// It is a reference-counted handle. A clone refers to the same runtime.
 #[derive(Clone)]
@@ -109,108 +138,99 @@ pub struct Ragwort {
     raw: Rc<RawRagwort>,
 }
 
-/// The state behind a [`Ragwort`]. A [`Module`](crate::Module) refers to it weakly.
-///
-/// A step borrows the arena shared, so steps nest, and only the collector's work between steps borrows it mutably. See
-/// [`RawRagwort::step`]. A call takes a machine of its own, so a host function can run code while a run is in progress. See
-/// [`RawRagwort::call`].
+/// The state behind a [`Ragwort`]. A [`Module`] refers to it weakly.
 pub(crate) struct RawRagwort {
-    pub(crate) bundle: Rc<Bundle>,
-    pub(crate) hosts: Hosts,
+    /// The number that tells this runtime's modules from those of others.
+    pub(crate) id: u64,
+    runtime: RefCell<WasmRuntime<Wasmtime>>,
+    /// The bundle's modules, by name, that every module can require.
+    libraries: WasmHandle,
+    /// The modules of the bundle, as they loaded.
+    loaded: Vec<(&'static str, WasmHandle)>,
     limits: Limits,
-    arena: RefCell<Arena>,
-    /// The machines that no call uses. Each has finished its run, so the next call restarts it.
-    idle: RefCell<Vec<Machine>>,
-    /// The number of calls in progress. A call that starts while it is not zero is a nested run.
-    depth: Cell<usize>,
-    /// What is left of the cleanup fuel of the top-level call in progress. Its nested runs share it, so the exits of all of them
-    /// together get no more than one top level's.
-    cleanup: Cell<u64>,
-    /// Set when the arena ran out of memory, a stopped run was not cleaned up, or a call panicked. Every later call fails.
-    poisoned: Cell<bool>,
-    /// The token of the calls that start from now on. A call gives it to its machine.
     token: RefCell<CancelToken>,
+    /// Set when a call panicked part way, which can leave the runtime's state half changed. Every later call fails.
+    poisoned: Cell<bool>,
+    bundle: Rc<Bundle>,
 }
 
-/// One call of the API, which holds a machine until it returns. A panic during the call poisons the runtime: a host function
-/// that panics can leave the machine in the middle of a run.
-pub(crate) struct Call<'a> {
-    raw: &'a RawRagwort,
-    /// `None` once a fault left the machine in the middle of a run. Such a machine is never restarted.
-    machine: Option<Machine>,
-    /// The number of calls around this one. It is zero for a top-level call.
-    depth: usize,
-}
+/// Poisons the runtime if a call panics while it holds the runtime.
+struct PanicGuard<'a>(&'a Cell<bool>);
 
-impl Drop for Call<'_> {
+impl Drop for PanicGuard<'_> {
     fn drop(&mut self) {
-        let raw = self.raw;
-        raw.depth.set(self.depth);
         if std::thread::panicking() {
-            raw.poisoned.set(true);
-        }
-        if let Some(machine) = self.machine.take()
-            && let Ok(mut idle) = raw.idle.try_borrow_mut()
-        {
-            idle.push(machine);
-            // The machines of a deep nest hold their stacks. They go once no run is left that could need them.
-            if self.depth == 0 {
-                idle.truncate(KEPT_MACHINES);
-            }
+            self.0.set(true);
         }
     }
+}
+
+/// A module that a run may see without a `require`. See [`ModuleBuilder::implicit`].
+pub(crate) enum Implicit {
+    Prebuilt(String),
+    Module(Module),
 }
 
 impl Ragwort {
-    /// Builds `modules` and the prebuilt modules they require into a bundle.
-    /// 
-    /// Bundles are compiled in a temporary arena with a heap limit of `heap`. Once compiled, bundles
-    /// can be shared across instances
-    pub fn build_bundle(modules: &[&'static PrebuiltModule], heap: usize) -> Result<Bundle, BundleError> {
-        Bundle::build(&SchemeLoader, modules, heap, &ragwort_bytecode_compiler::Compiler::DEFAULT, Callable::NONE)
-    }
-
-    /// Like [`Ragwort::build_bundle`], for modules that call the host calls of `hosts` with `rg/intr`. Their top levels run with
-    /// them. A runtime that loads the bundle must have host calls that start with those of `hosts`, in the same order.
-    ///
-    /// Fails with [`BundleError::Image`] of [`ImageError::Hosts`](crate::ImageError::Hosts) if [`Ragwort::with_hosts`] would
-    /// refuse `hosts`.
-    pub fn build_bundle_with_hosts(modules: &[&'static PrebuiltModule], heap: usize, hosts: Hosts) -> Result<Bundle, BundleError> {
-        if hosts.check().is_err() {
-            return Err(BundleError::Image(crate::ImageError::Hosts));
-        }
-        let compiler = ragwort_bytecode_compiler::Compiler::DEFAULT.with_hosts(hosts.libs);
-        Bundle::build(&SchemeLoader, modules, heap, &compiler, hosts.callable())
-    }
-
-    /// Creates a runtime whose code can require the prebuilt modules of `bundle`. Its code calls no host calls.
+    /// Starts a runtime of the bundle with the arena and fuel of `limits`, and loads the bundle's modules from source.
     pub fn new(bundle: impl Into<Rc<Bundle>>, limits: Limits) -> Result<Self, Error> {
-        Self::with_hosts(bundle, Hosts::NONE, limits)
+        let bundle = bundle.into();
+        let heap = u32::try_from(limits.heap).map_err(|_| Error::OutOfMemory)?;
+        let dispatch = HostDispatch { libs: bundle.hosts.wasm };
+        let mut runtime = WasmRuntime::with_module(&bundle.engine, &bundle.runtime, heap, dispatch).map_err(Error::of_engine)?;
+        let depth = u8::try_from(limits.depth).unwrap_or(u8::MAX);
+        runtime.set_max_nested(depth);
+        let libraries = runtime.make_libraries().map_err(Error::of_fault)?;
+        let loaded = Self::load_bundle(&mut runtime, &bundle.modules, &libraries)?;
+        let raw = RawRagwort {
+            id: RUNTIMES.fetch_add(1, Ordering::Relaxed),
+            runtime: RefCell::new(runtime),
+            libraries,
+            loaded,
+            limits,
+            token: RefCell::new(CancelToken::new()),
+            poisoned: Cell::new(false),
+            bundle,
+        };
+        Ok(Self { raw: Rc::new(raw) })
     }
 
-    /// Like [`Ragwort::new`], for code that calls the host calls of `hosts` with `rg/intr`. Every module of the runtime can call
-    /// them. Prebuilt modules call those that the bundle was built with. See [`Ragwort::build_bundle_with_hosts`].
-    ///
-    /// Fails with [`Error::Hosts`] if a host call has the name of a standard primitive or of an earlier host call, or if the
-    /// declarations of `hosts` are not those of its libraries. See [`hosts!`](crate::hosts). It also fails if the host calls of
-    /// `hosts` do not start with those of the bundle.
-    pub fn with_hosts(bundle: impl Into<Rc<Bundle>>, hosts: Hosts, limits: Limits) -> Result<Self, Error> {
-        hosts.check()?;
-        let bundle = bundle.into();
-        if !hosts.callable().starts_with(&bundle.callable().names()) {
-            return Err(Error::Hosts("the bundle's host calls are not the first host calls of the runtime".to_string()));
+    /// Loads `modules` in order into `libraries`. A module whose `require` names a module that has not loaded yet goes to the
+    /// back of the line, so a module may come before one that it requires by name only.
+    fn load_bundle(runtime: &mut WasmRuntime<Wasmtime>, modules: &[&'static PrebuiltModule], libraries: &WasmHandle) -> Result<Vec<(&'static str, WasmHandle)>, Error> {
+        let mut loaded: Vec<(&'static str, WasmHandle)> = Vec::with_capacity(modules.len());
+        let mut pending: Vec<&'static PrebuiltModule> = modules.to_vec();
+        let mut misses = 0;
+        while !pending.is_empty() {
+            let module = pending.remove(0);
+            let mut implicit = Vec::with_capacity(module.implicit.len());
+            for wanted in module.implicit {
+                for (name, handle) in &loaded {
+                    if *name == wanted.name {
+                        implicit.push(handle);
+                    }
+                }
+            }
+            let mut files = Vec::with_capacity(module.files.len());
+            for file in module.files {
+                files.push((file.path, file.text));
+            }
+            match runtime.load_source(module.name, &files, libraries, &implicit, BUNDLE_FUEL).map_err(Error::of_fault)? {
+                Loaded::Ran { module: handle, .. } => {
+                    runtime.add_to_libraries(libraries, module.name, &handle).map_err(Error::of_fault)?;
+                    loaded.push((module.name, handle));
+                    misses = 0;
+                }
+                Loaded::Raised { message, .. } | Loaded::Failed { message, .. } => {
+                    misses += 1;
+                    if misses > pending.len() {
+                        return Err(Error::Compile(message));
+                    }
+                    pending.push(module);
+                }
+            }
         }
-        let mut arena = Arena::new(limits.heap, ROOTS);
-        let started = arena.step(|mc| {
-            let shelf = bundle.start(mc).map_err(|_| Fault::OutOfMemory)?;
-            mc.set_root(SHELF, shelf.value(mc));
-            Machine::empty(mc, MIN_SEGMENT)
-        });
-        let Ok(Ok(mut machine)) = started else { return Err(Error::OutOfMemory) };
-        machine.set_hosts(hosts.libs);
-        let (arena, idle) = (RefCell::new(arena), RefCell::new(vec![machine]));
-        let token = RefCell::new(CancelToken::new());
-        Ok(Self { raw: Rc::new(RawRagwort { bundle, hosts, limits, arena, idle, depth: Cell::new(0), cleanup: Cell::new(0), poisoned: Cell::new(false), token }) })
+        Ok(loaded)
     }
 
     pub(crate) fn from_raw(raw: Rc<RawRagwort>) -> Self {
@@ -221,118 +241,30 @@ impl Ragwort {
         &self.raw
     }
 
-    /// Returns the bundle of prebuilt modules that the runtime's code can require.
+    /// Returns the bundle that the runtime started from.
     pub fn bundle(&self) -> &Rc<Bundle> {
         &self.raw.bundle
     }
 
     /// Returns the token that cancels the runtime's runs. A clone shares its flag, and any thread can set it.
     ///
-    /// A run reads the flag each time it has spent 16,384 units of fuel. If the flag is set, the run ends with
-    /// [`Error::Cancelled`], after its `dynamic-wind` exits ran with the cleanup fuel. A call that starts while the flag is set
-    /// fails with the same error and runs nothing, until [`CancelToken::reset`]. A compile is not interrupted:
-    /// [`Limits::compile_fuel`] bounds it.
+    /// A run checks the flag at each pause; compiled code pauses at least every slice of work. If the flag is set, the run
+    /// ends with [`Error::Cancelled`]. Its `dynamic-wind` exits do not run. A call that starts while the flag is set fails with
+    /// the same error and runs nothing, until [`CancelToken::reset`].
     pub fn cancel_token(&self) -> CancelToken {
         self.raw.token.borrow().clone()
     }
 
-    /// Replaces the runtime's cancel token, such as with a new one for each run or one that several runtimes share. A run that
-    /// has started keeps the token that it started with.
+    /// Replaces the runtime's cancel token, such as with a new one for each run or one that several runtimes share.
     pub fn set_cancel_token(&self, token: CancelToken) {
         *self.raw.token.borrow_mut() = token;
     }
 
-    /// Sets the most suspended coroutines that keep their stack segment, or no limit for `None` (the default).
-    ///
-    /// A coroutine that keeps its segment resumes without copying, at about 1 KB of memory. Without a limit, a coroutine keeps it
-    /// until it has gone two major collections without running, and then a run compacts it. Until then, a coroutine that the
-    /// program dropped stays alive, with what its frames hold. A limit bounds that memory: past it, a coroutine that suspends
-    /// pushes another out of the list, which is compacted at once and copies its frames back when it is resumed.
-    pub fn set_idle_coroutines(&self, limit: Option<usize>) -> Result<(), Error> {
-        self.raw.usable()?;
-        self.raw.step(|mc| Machine::set_idle_coroutines(mc, limit))?.map_err(Error::Fault)
+    /// Does nothing: a suspended coroutine keeps its stack segment until it is collected. The runtime does not compact idle
+    /// coroutines yet.
+    pub fn set_idle_coroutines(&self, _limit: Option<usize>) -> Result<(), Error> {
+        self.raw.usable()
     }
-
-    /// Returns whether the two values are the same for `eqv?`. See [`Value::eqv`].
-    ///
-    /// The comparison is not work of a run, so no fuel limits it, unless one of the values is [`Charged`](crate::Charged).
-    pub fn eqv(&self, first: &impl Compared, second: &impl Compared) -> Result<bool, Error> {
-        let fuel = ChargedComparison::fuel(first, second);
-        let first = first.value();
-        let second = second.value();
-        let same = match fuel {
-            Some(fuel) => self.raw.step(|mc| ChargedComparison::Eqv.of(mc, fuel, first, second))?,
-            None => self.raw.step(|mc| first.eqv(mc, second))?,
-        };
-        Ok(same?)
-    }
-
-    /// Returns whether the two values are the same for `equal?`. See [`Value::equal`].
-    ///
-    /// The comparison is not work of a run, so no fuel limits it, unless one of the values is [`Charged`](crate::Charged).
-    pub fn equal(&self, first: &impl Compared, second: &impl Compared) -> Result<bool, Error> {
-        let fuel = ChargedComparison::fuel(first, second);
-        let first = first.value();
-        let second = second.value();
-        let same = match fuel {
-            Some(fuel) => self.raw.step(|mc| ChargedComparison::Equal.of(mc, fuel, first, second))?,
-            None => self.raw.step(|mc| first.equal(mc, second))?,
-        };
-        Ok(same?)
-    }
-}
-
-/// How a step of a run ended.
-enum Ran {
-    More,
-    Done(Value),
-    Raised(Error),
-    OutOfFuel,
-    Cancelled,
-    OutOfMemory,
-    Fault(Fault),
-}
-
-impl Ran {
-    /// Converts what a run of the machine returned, inside the step. Values leave the arena here.
-    fn of<'gc>(mc: &Mutation<'gc>, outcome: Result<Outcome<'gc>, Fault>) -> Ran {
-        match outcome {
-            Ok(Outcome::Paused) => Ran::More,
-            Ok(Outcome::Done(value)) => match Value::from_gc(mc, value) {
-                Ok(value) => Ran::Done(value),
-                Err(_) => Ran::OutOfMemory,
-            },
-            Ok(Outcome::Raised(raised)) => {
-                let message = render(mc, &Report::of(mc, VmCode, raised), REPORT);
-                match Value::from_gc(mc, raised) {
-                    Ok(value) => Ran::Raised(Error::Raised { message, value }),
-                    Err(_) => Ran::OutOfMemory,
-                }
-            }
-            // The machine's first task never yields: a yield there raises an error in the program.
-            Ok(Outcome::Yielded(_)) => Ran::Fault(Fault::NoCoroutine),
-            Err(Fault::OutOfFuel) => Ran::OutOfFuel,
-            Err(Fault::Cancelled) => Ran::Cancelled,
-            Err(Fault::OutOfMemory) => Ran::OutOfMemory,
-            Err(fault) => Ran::Fault(fault),
-        }
-    }
-}
-
-/// How the run of a thunk ended.
-enum Ended {
-    Value(Value),
-    /// Out of fuel. The machine waits for [`Call::clean_up`] to run its exits.
-    OutOfFuel,
-    /// Cancelled. The machine waits for [`Call::clean_up`] as well.
-    Cancelled,
-}
-
-/// How a step of a cleanup ended.
-enum Cleaned {
-    More,
-    Done,
-    Failed,
 }
 
 impl RawRagwort {
@@ -344,240 +276,161 @@ impl RawRagwort {
         Ok(())
     }
 
-    /// Returns the fuel of one compile. See [`Limits::compile_fuel`].
-    pub(crate) fn compile_fuel(&self) -> u64 {
-        self.limits.compile_fuel
-    }
-
-    /// Starts one call of the API. A call made while another one runs, such as from a host function, is a nested run: it gets a
-    /// machine of its own. Fails with [`Error::TooDeep`] past [`Limits::depth`] nested runs.
-    pub(crate) fn call(&self) -> Result<Call<'_>, Error> {
-        if self.poisoned.get() {
-            return Err(Error::Poisoned);
-        }
-        // A run would stop at its first step. The call fails here, so that the compile before the run is skipped too.
+    /// Loads the module that `builder` describes and runs its top level. Returns the module and the value of its last form.
+    pub(crate) fn load(self: &Rc<Self>, builder: ModuleBuilder) -> Result<(Module, Shown), Error> {
+        self.usable()?;
+        // A run would stop at its first pause. The call fails here, so that the compile before the run is skipped too.
         let token = self.token.borrow().clone();
         if token.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let depth = self.depth.get();
-        if depth > self.limits.depth {
-            return Err(Error::TooDeep);
+        for module in builder.requires.iter() {
+            module.check_runtime(self.id)?;
         }
-        // A kept machine is restarted. A new one for each nested run would fill the arena: nothing is collected inside a run.
-        let kept = self.idle.try_borrow_mut().map_err(|_| Error::Busy)?.pop();
-        let mut machine = match kept {
-            Some(machine) => machine,
-            None => self.new_machine()?,
-        };
-        machine.set_cancel_token(token);
-        self.depth.set(depth + 1);
-        Ok(Call { raw: self, machine: Some(machine), depth })
-    }
-
-    /// Makes a machine with no run. An arena with no room for it poisons the runtime.
-    fn new_machine(&self) -> Result<Machine, Error> {
-        match self.step(|mc| Machine::empty(mc, MIN_SEGMENT))? {
-            Ok(mut machine) => {
-                machine.set_hosts(self.hosts.libs);
-                Ok(machine)
+        let mut runtime = self.runtime.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let _guard = PanicGuard(&self.poisoned);
+        runtime.set_cancel_token(Some(token));
+        // A run before this one may have used up the fuel, and building the table spends some.
+        runtime.set_fuel(self.limits.fuel).map_err(Error::of_fault)?;
+        let own_table = if builder.requires.is_empty() {
+            None
+        } else {
+            let table = runtime.make_libraries().map_err(Error::of_fault)?;
+            for (library, module) in &self.loaded {
+                runtime.add_to_libraries(&table, library, module).map_err(Error::of_fault)?;
             }
-            Err(Fault::OutOfMemory) => Err(self.out_of_memory()),
-            Err(fault) => Err(Error::Fault(fault)),
-        }
-    }
-
-    /// Runs `body` in a step of the arena, and lets the collector work after it.
-    ///
-    /// The body borrows the arena shared, so it can run steps of its own. The collector's work borrows the arena mutably, so a
-    /// step inside another one never collects: it leaves that work to the outermost step. An allocation that failed, in the
-    /// body or a step inside it, poisons the runtime when the outermost step ends.
-    ///
-    /// Fails with [`Error::Busy`] only while the collector works.
-    pub(crate) fn step<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, Error> {
-        let arena = &self.arena;
-        // A step is alive, such as the one of the run that called a host function. This one nests in it.
-        let Ok(mut collector) = arena.try_borrow_mut() else {
-            return Ok(arena.try_borrow().map_err(|_| Error::Busy)?.mutate(body));
+            // A later module of a name replaces the entry of an earlier one.
+            for module in &builder.requires {
+                runtime.add_to_libraries(&table, module.name(), module.handle()).map_err(Error::of_fault)?;
+            }
+            Some(table)
         };
-        let begun = collector.begin_step();
-        drop(collector);
-        if begun.is_err() {
-            return Err(self.out_of_memory());
+        let table = match &own_table {
+            Some(table) => table,
+            None => &self.libraries,
+        };
+        let mut implicit = Vec::with_capacity(builder.implicit.len());
+        for entry in &builder.implicit {
+            implicit.push(self.implicit_handle(entry)?);
         }
-        let result = arena.try_borrow().map_err(|_| Error::Busy)?.mutate(body);
-        let ended = arena.try_borrow_mut().map_err(|_| Error::Busy)?.end_step();
-        if ended.is_err() {
-            return Err(self.out_of_memory());
+        let mut files = Vec::with_capacity(builder.files.len());
+        for (path, text) in &builder.files {
+            files.push((path.as_ref(), text.as_ref()));
         }
-        Ok(result)
-    }
-
-    /// Runs `body` in a step that never collects. Inside a host function, it nests in the step of the run. It fails with
-    /// [`Error::Busy`] only while the collector works, which no host function sees. An allocation that fails in it fails the
-    /// step around it.
-    // Only the tests call it until the runtime's handles do.
-    #[cfg(test)]
-    pub(crate) fn mutate<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, Error> {
-        if self.poisoned.get() {
-            return Err(Error::Poisoned);
+        let fuel = self.limits.fuel.saturating_add(self.limits.compile_fuel);
+        let loaded = runtime.load_source(&builder.name, &files, table, &implicit, fuel).map_err(Error::of_fault)?;
+        match loaded {
+            Loaded::Ran { module, last, warnings } => {
+                let shown = self.shown(&mut runtime, &last)?;
+                Ok((Module::new(builder.name, module, warnings, self), shown))
+            }
+            Loaded::Raised { raised, message } => {
+                let value = self.shown(&mut runtime, &raised)?;
+                Err(Error::Raised { message, value })
+            }
+            Loaded::Failed { message, span } => Err(Error::Compile(builder.failure_message(message, span))),
         }
-        Ok(self.arena.try_borrow().map_err(|_| Error::Busy)?.mutate(body))
     }
 
-    /// Returns the work that the run of this step can still pay for a nested run, in units of work.
-    ///
-    /// Two slices are held back. The run spends up to one slice itself before it pays, and a nested run that ends out of fuel
-    /// can have used up to one slice more than it was given.
-    pub(crate) fn payable(mc: &Mutation<'_>) -> u64 {
-        mc.work_left().saturating_sub(SLICE.saturating_mul(2).saturating_mul(PER_FUEL))
+    /// Returns the module of `entry`: a module of this runtime, or one of the bundle's by name.
+    fn implicit_handle<'a>(&'a self, entry: &'a Implicit) -> Result<&'a WasmHandle, Error> {
+        match entry {
+            Implicit::Module(module) => {
+                module.check_runtime(self.id)?;
+                Ok(module.handle())
+            }
+            Implicit::Prebuilt(name) => {
+                for (library, handle) in &self.loaded {
+                    if library == name {
+                        return Ok(handle);
+                    }
+                }
+                Err(Error::UnknownModule(name.clone()))
+            }
+        }
     }
 
-    /// Returns the number of machines that no call uses.
-    #[cfg(test)]
-    pub(crate) fn idle_machines(&self) -> usize {
-        self.idle.borrow().len()
+    /// Returns the value that `module` provides as `name`, or `None` if it provides no such value.
+    pub(crate) fn module_get(&self, module: &WasmHandle, name: &str) -> Result<Option<Shown>, Error> {
+        self.usable()?;
+        let mut runtime = self.runtime.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let _guard = PanicGuard(&self.poisoned);
+        runtime.set_fuel(self.limits.fuel).map_err(Error::of_fault)?;
+        match runtime.module_get(module, name).map_err(Error::of_fault)? {
+            Some(value) => Ok(Some(self.shown(&mut runtime, &value)?)),
+            None => Ok(None),
+        }
     }
 
-    /// Marks the runtime unusable after the arena ran out of memory, and returns the error.
-    pub(crate) fn out_of_memory(&self) -> Error {
-        self.poisoned.set(true);
-        Error::OutOfMemory
+    /// Returns `value` as an immediate, or as the text that `write` gives it. Printing spends fuel of its own, as the run may have
+    /// used up its fuel.
+    fn shown(&self, runtime: &mut WasmRuntime<Wasmtime>, value: &WasmHandle) -> Result<Shown, Error> {
+        let immediate = runtime
+            .step(|session| {
+                session.with_cx(|cx| {
+                    let value = cx.root_value(value)?;
+                    Ok::<Option<Value>, Fault>(Self::immediate(cx, value))
+                })
+            })
+            .map_err(Error::of_fault)?
+            .map_err(Error::of_fault)?;
+        if let Some(value) = immediate {
+            return Ok(Shown::Value(value));
+        }
+        runtime.set_fuel(self.limits.fuel).map_err(Error::of_fault)?;
+        let text = runtime.print(value, true).map_err(Error::of_fault)?;
+        Ok(Shown::Written(text))
+    }
+
+    /// Returns `value` as a [`Value`] if it is an immediate, or a flonum or an integer that fits an `i64`.
+    fn immediate<'gc>(cx: &mut WasmCx<'_, 'gc>, value: WasmValue<'gc>) -> Option<Value> {
+        let bits = value.bits();
+        if bits == GcValue::NULL.to_bits() {
+            return Some(Value::Null);
+        }
+        if bits == GcValue::NIL.to_bits() {
+            return Some(Value::Nil);
+        }
+        if bits == GcValue::NONE.to_bits() {
+            return Some(Value::None);
+        }
+        if bits == GcValue::VOID.to_bits() {
+            return Some(Value::Void);
+        }
+        if let Some(boolean) = cx.as_boolean(value) {
+            return Some(Value::Boolean(boolean));
+        }
+        if let Some(character) = cx.as_char(value) {
+            return Some(Value::Char(character));
+        }
+        if let Some(integer) = cx.as_integer(value) {
+            return Some(Value::Integer(integer));
+        }
+        if GcValue::from_bits(bits).is_flonum() {
+            return cx.as_real(value).map(Value::Float);
+        }
+        None
     }
 }
 
-impl Call<'_> {
-    /// Returns whether the call was made inside another one.
-    pub(crate) fn is_nested(&self) -> bool {
-        self.depth > 0
-    }
-
-    /// Returns the fuel of this call's run. A nested run draws on the run around it: it gets what that run can still pay for.
-    fn granted(&self) -> Result<u64, Error> {
-        let fuel = self.raw.limits.fuel;
-        if !self.is_nested() {
-            return Ok(fuel);
-        }
-        Ok(fuel.min(self.raw.step(RawRagwort::payable)? / PER_FUEL))
-    }
-
-    /// Counts the fuel that a nested run used against the allowance of the run around it, which pays for it as for its own work.
-    fn pay(&self, used: u64) {
-        if !self.is_nested() {
-            return;
-        }
-        // A refusal means the allowance is spent. The run around this one then stops for lack of fuel by itself.
-        let _ = self.raw.step(|mc| mc.spend_work(used.saturating_mul(PER_FUEL)).is_ok());
-    }
-
-    /// Runs `thunks` in order with one budget of fuel. Returns the value of the last one, or void if there is none.
-    pub(crate) fn run(&mut self, thunks: &[Handle]) -> Result<Value, Error> {
-        let granted = self.granted()?;
-        if granted == 0 {
-            return Err(Error::OutOfFuel);
-        }
-        if !self.is_nested() {
-            self.raw.cleanup.set(self.raw.limits.cleanup_fuel);
-        }
-        if let Some(machine) = &mut self.machine {
-            machine.set_fuel(granted);
-        }
-        let mut last = Ok(Ended::Value(Value::Void));
-        for thunk in thunks {
-            last = self.run_one(thunk);
-            if !matches!(last, Ok(Ended::Value(_))) {
-                break;
-            }
-        }
-        let used = match (&last, &self.machine) {
-            // A run that ends out of fuel can have used up to a slice more than it had.
-            (Ok(Ended::OutOfFuel), _) | (_, None) => granted.saturating_add(SLICE),
-            (_, Some(machine)) => granted.saturating_sub(machine.fuel()),
-        };
-        self.pay(used);
-        match last {
-            Ok(Ended::Value(value)) => Ok(value),
-            // The run is paid for by now, so its exits cannot draw on the same fuel again.
-            Ok(Ended::OutOfFuel) => self.clean_up(Error::OutOfFuel),
-            Ok(Ended::Cancelled) => self.clean_up(Error::Cancelled),
-            Err(error) => Err(error),
+impl Error {
+    /// The error of a fault of the runtime.
+    pub(crate) fn of_fault(fault: Fault) -> Self {
+        match fault {
+            Fault::OutOfFuel => Self::OutOfFuel,
+            Fault::OutOfMemory => Self::OutOfMemory,
+            Fault::Cancelled => Self::Cancelled,
+            // An engine trap broke the runtime part way.
+            Fault::Finished => Self::Poisoned,
+            fault => Self::Fault(fault),
         }
     }
 
-    /// Runs one thunk on the call's machine. The machine keeps the fuel left for the next thunk.
-    fn run_one(&mut self, thunk: &Handle) -> Result<Ended, Error> {
-        let Call { raw, machine: Some(machine), .. } = self else { return Err(Error::Fault(Fault::NotPending)) };
-        let started = raw.step(|mc| {
-            let thunk = thunk.get(mc)?;
-            machine.restart(mc, thunk, &[]).map_err(Error::Fault)
-        });
-        match started {
-            Ok(Ok(())) => {}
-            Ok(Err(Error::Fault(Fault::OutOfMemory))) => return Err(self.raw.out_of_memory()),
-            Ok(Err(Error::Fault(fault))) => {
-                self.machine = None;
-                return Err(Error::Fault(fault));
-            }
-            Ok(Err(error)) | Err(error) => return Err(error),
-        }
-        loop {
-            let Call { raw, machine: Some(machine), .. } = self else { return Err(Error::Fault(Fault::NotPending)) };
-            let stepped = raw.step(|mc| Ran::of(mc, machine.run(mc)))?;
-            match stepped {
-                Ran::More => {}
-                Ran::Done(value) => return Ok(Ended::Value(value)),
-                Ran::Raised(error) => return Err(error),
-                Ran::OutOfFuel => return Ok(Ended::OutOfFuel),
-                Ran::Cancelled => return Ok(Ended::Cancelled),
-                Ran::OutOfMemory => return Err(self.raw.out_of_memory()),
-                // The machine stopped in the middle of its task, and only a run out of fuel can be unwound.
-                Ran::Fault(fault) => {
-                    self.machine = None;
-                    return Err(Error::Fault(fault));
-                }
-            }
-        }
-    }
-
-    /// Ends a run that ran out of fuel or was cancelled. Its `dynamic-wind` exits run with what is left of the top level's
-    /// cleanup fuel, which nested runs share. So a run inside an exit that runs out of fuel has none for exits of its own.
-    /// Fails with `stopped`, the error of the run, once the exits have all run.
-    fn clean_up(&mut self, stopped: Error) -> Result<Value, Error> {
-        let cleanup_fuel = self.raw.cleanup.replace(0);
-        self.unwind(cleanup_fuel)?;
-        if let Some(machine) = &self.machine {
-            self.raw.cleanup.set(machine.fuel().min(cleanup_fuel));
-        }
-        Err(stopped)
-    }
-
-    /// Runs the exits of a run that stopped, with `cleanup_fuel`.
-    fn unwind(&mut self, cleanup_fuel: u64) -> Result<(), Error> {
-        let mut first = true;
-        loop {
-            let Call { raw, machine: Some(machine), .. } = self else { return Err(Error::Fault(Fault::NotPending)) };
-            let stepped = raw.step(|mc| {
-                let outcome = if first {
-                    machine.unwind(mc, cleanup_fuel)
-                } else {
-                    machine.run(mc)
-                };
-                match outcome {
-                    Ok(Outcome::Paused) => Cleaned::More,
-                    // An unwind ends by raising the fault that stopped the run.
-                    Ok(Outcome::Raised(_)) => Cleaned::Done,
-                    _ => Cleaned::Failed,
-                }
-            })?;
-            first = false;
-            match stepped {
-                Cleaned::More => {}
-                Cleaned::Done => return Ok(()),
-                Cleaned::Failed => {
-                    self.raw.poisoned.set(true);
-                    return Err(Error::Poisoned);
-                }
-            }
+    /// The error of an engine that could not compile or start the runtime.
+    fn of_engine(error: EngineError) -> Self {
+        match error {
+            EngineError::Start(_) => Self::OutOfMemory,
+            error => Self::Compile(format!("the wasm runtime: {error}")),
         }
     }
 }

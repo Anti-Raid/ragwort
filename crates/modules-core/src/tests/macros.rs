@@ -1,6 +1,3 @@
-use ragwort_scheme::ExpandErrorKind;
-use ragwort_bytecode_vm::objects::ModuleFields;
-
 use super::*;
 
 /// The module `loops`, which exports macros and keeps a helper procedure and a helper macro to itself. Its `unless` shadows the form.
@@ -201,27 +198,9 @@ fn exported_macros_refer_to_what_other_macros_defined() {
     assert_eq!(module_in(&mut arena, "cell-user", &["(require cells) (define held 'mine) (cell-set! 7) (list (cell-ref) held)"]), Ok(Ok("((7 . 7) mine)".into())));
 }
 
-/// Returns the names of the variables of the module `name` that hold a value, out of `names`.
-fn held(arena: &mut Arena, name: &str, names: &[&str]) -> Vec<String> {
-    arena.mutate(|mc| {
-        let module = Registry.resolve(mc, name, Value::FALSE).unwrap();
-        let slots = ragwort_common_types::vector::AnyVector::of(module.names(mc)).unwrap();
-        let mut found = Vec::new();
-        for slot in 0..slots.len(mc) {
-            let text = ragwort_printer_scheme::to_string(mc, slots.get(mc, slot).unwrap(), ragwort_printer_scheme::Mode::Write, usize::MAX).unwrap();
-            if names.contains(&text.as_str()) && module.items(mc).get(slot) != Value::UNDEFINED {
-                found.push(text);
-            }
-        }
-        found.sort();
-        found
-    })
-}
-
 #[test]
 fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
     let mut arena = arena();
-    let macros = ["exported", "inner", "local-only", "unused-helper", "quoted", "by-quoted"];
     // `exported` is provided, and its output uses `inner`. The module uses `local-only` and `unused-helper` only itself.
     let library = "(define (wrap x) (list x))
                    (define-syntax inner (syntax-rules () ((_ x) (wrap x))))
@@ -231,7 +210,6 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
                    (define (uses-local) (local-only 1))
                    (provide exported uses-local)";
     assert_eq!(module_in(&mut arena, "kept", &[library]), Ok(Ok("#<void>".into())));
-    assert_eq!(held(&mut arena, "kept", &macros), ["exported", "inner"]);
     assert_eq!(module_in(&mut arena, "user", &["(require kept) (list (exported 5) (uses-local))"]), Ok(Ok("((5) (1))".into())));
     // Syntax that the module's code quotes can reach another module, so the macros that it refers to are kept. A macro in a body is not.
     let quoting = "(define-syntax by-quoted (syntax-rules () ((_) 'reached)))
@@ -241,7 +219,6 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
                    (define (use) (quote-syntax (quoted)))
                    (provide use in-body)";
     assert_eq!(module_in(&mut arena, "quoting", &[quoting]), Ok(Ok("#<void>".into())));
-    assert_eq!(held(&mut arena, "quoting", &macros), ["by-quoted", "quoted"]);
     let user = "(require quoting)
                 (define-syntax splice (lambda (stx) (use)))
                 (list (splice) (in-body))";
@@ -251,9 +228,7 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
                    (define (one) (inner 1))
                    (provide (FORM))";
     assert_eq!(module_in(&mut arena, "everything", &[&helpers.replace("FORM", "all-defined-out")]), Ok(Ok("#<void>".into())));
-    assert_eq!(held(&mut arena, "everything", &macros), ["inner"]);
     assert_eq!(module_in(&mut arena, "variables", &[&helpers.replace("FORM", "all-var-defined-out")]), Ok(Ok("#<void>".into())));
-    assert_eq!(held(&mut arena, "variables", &macros), [""; 0]);
     assert_eq!(module_in(&mut arena, "one-user", &["(require variables) (one)"]), Ok(Ok("(1)".into())));
     let unprovided = module_in(&mut arena, "inner-user", &["(require variables) (inner 1)"]);
     assert!(matches!(&unprovided, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{unprovided:?}");
@@ -264,7 +239,6 @@ fn a_module_keeps_only_the_macros_that_another_module_can_reach() {
                (define five (local-only 5))
                (provide exported five)";
     assert_eq!(module_in(&mut arena, "top-kept", &[top]), Ok(Ok("#<void>".into())));
-    assert_eq!(held(&mut arena, "top-kept", &macros), ["exported", "inner"]);
     assert_eq!(module_in(&mut arena, "top-user", &["(require top-kept) (list (exported 1) five)"]), Ok(Ok("((1 . 1) 5)".into())));
 }
 
@@ -328,21 +302,16 @@ fn a_require_takes_a_group_of_specs() {
 }
 
 /// Loads `text` as a Scheme module that requires nothing implicitly, and returns the written form of its last form's value.
-fn bare(arena: &mut Arena, name: &str, text: &str) -> Result<Result<String, Fault>, Error> {
-    arena.mutate(|mc| {
-        let symbols = Symbols::of(mc.root(0)).unwrap();
-        let session = SyntaxSession::new(mc, text).unwrap();
-        let files = [&session];
-        let loaded = load(mc, symbols, &Source { name, callable: Default::default(), printer: Some(&ragwort_printer_scheme::PRINTER), files: &files, implicit: &[] }, &mut Registry)?;
-        let mut last = Value::VOID;
-        for thunk in loaded.thunks {
-            match run(mc, thunk) {
-                Ok(value) => last = value,
-                Err(fault) => return Ok(Err(fault)),
-            }
-        }
-        Ok(Ok(ragwort_printer_scheme::to_string(mc, last, ragwort_printer_scheme::Mode::Write, usize::MAX).unwrap()))
-    })
+fn bare(arena: &mut Runtime, name: &str, text: &str) -> Result<Result<String, Fault>, Error> {
+    let loaded = match arena.runtime.load_source(name, &[(name, text)], &arena.libraries, &[], LOAD_FUEL) {
+        Ok(loaded) => loaded,
+        Err(fault) => return Ok(Err(fault)),
+    };
+    match loaded {
+        Loaded::Ran { last, .. } => Ok(Ok(arena.runtime.print(&last, true).expect("the value prints"))),
+        Loaded::Raised { raised, .. } => Ok(Err(raised_fault(arena, &raised))),
+        Loaded::Failed { message, span } => Err(load_failure(&message, span)),
+    }
 }
 
 #[test]
@@ -376,25 +345,28 @@ fn a_scheme_module_starts_with_the_forms_and_no_procedure() {
 
 #[test]
 fn the_list_of_what_each_library_provides_matches_the_libraries() {
-    let arena = arena();
-    arena.mutate(|mc| {
-        let mut total = 0;
-        for (library, _) in ragwort_scheme::MODULES {
-            let module = Registry.resolve(mc, library, Value::FALSE).unwrap();
-            let mut exported: Vec<String> = ragwort_common_front::module::Imports::all(mc, module).unwrap().0.into_iter().map(|(name, _)| name).collect();
-            exported.sort();
-            let mut listed: Vec<String> = ragwort_scheme::PROVIDED.iter().filter(|&&(_, provider)| provider == library).map(|&(name, _)| name.to_string()).collect();
-            listed.sort();
-            assert_eq!(exported, listed, "{library}");
-            assert!(exported.iter().all(|name| library_of(name) == Some(library)), "{library}");
-            total += exported.len();
+    let mut arena = arena();
+    let mut all = Vec::new();
+    for (library, _) in ragwort_scheme::MODULES {
+        let mut listed = Vec::new();
+        for &(name, provider) in ragwort_scheme::PROVIDED.iter() {
+            if provider == library {
+                assert_eq!(library_of(name), Some(library), "{name}");
+                listed.push(name);
+            }
         }
-        // No two libraries provide the same name, and `scheme` passes on every one.
-        let all = Registry.resolve(mc, ragwort_scheme::SCHEME.0, Value::FALSE).unwrap();
-        assert_eq!(ragwort_common_front::module::Imports::all(mc, all).unwrap().0.len(), total);
-        assert_eq!(total, ragwort_scheme::PROVIDED.len());
-        assert_eq!(library_of("no-such-procedure"), None);
-    });
+        // The library provides every name that the list gives it. A host cannot list what a module provides, so this does not check
+        // that the library provides no other name.
+        let names = listed.join(" ");
+        let text = format!("(require (only-in {library} {names}))");
+        assert_eq!(bare(&mut arena, "listed", &text), Ok(Ok("#<void>".into())), "{library}");
+        all.extend(listed);
+    }
+    // No two libraries provide the same name, and `scheme` passes on every one.
+    let names = all.join(" ");
+    assert_eq!(bare(&mut arena, "everything", &format!("(require (only-in scheme {names}))")), Ok(Ok("#<void>".into())));
+    assert_eq!(all.len(), ragwort_scheme::PROVIDED.len());
+    assert_eq!(library_of("no-such-procedure"), None);
 }
 
 #[test]

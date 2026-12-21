@@ -17,7 +17,7 @@ fn symbols<'gc>(mc: &Mutation<'gc>) -> Symbols<'gc> {
 
 /// Returns `node` written as text, without the `#<syntax ...>` wrapper.
 fn show<'gc>(mc: &Mutation<'gc>, node: Syntax<'gc>) -> String {
-    let written = ragwort_printer_scheme::to_string(mc, node.value(mc), ragwort_printer_scheme::Mode::Write, usize::MAX).unwrap();
+    let written = ragwort_printer_scheme::to_string_with(mc, ragwort_printer_scheme::NoCode, node.value(mc), ragwort_printer_scheme::Mode::Write, usize::MAX).unwrap();
     written.strip_prefix("#<syntax ").and_then(|s| s.strip_suffix('>')).unwrap().to_string()
 }
 

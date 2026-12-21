@@ -4,13 +4,13 @@
 
 use ragwort_common_core::host::HostLibrary;
 use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_front::{Backend, Callable, Ran};
+use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_modules_core::{Source, load_with};
 use ragwort_wasm_compiler::codegen::Compiled;
-use ragwort_wasm_host::{HostDispatch, Wasm, WasmHostLib, WasmRuntime};
+use ragwort_wasm_host::{HostDispatch, Ran, Wasm, WasmHostLib, WasmRuntime};
 
 use super::*;
 
@@ -106,7 +106,7 @@ fn run_program(runtime: &mut WasmRuntime<Wasmtime>, program: &ragwort_wasm_host:
 }
 
 /// Returns the fixnum that a run returned, `i64::MIN` for another value, or `None` if it paused.
-fn ended(ran: Ran<'_, Wasm<Wasmtime>>) -> Option<i64> {
+fn ended(ran: Ran<'_>) -> Option<i64> {
     match ran {
         Ran::Done(value) => {
             let bits = value.bits();

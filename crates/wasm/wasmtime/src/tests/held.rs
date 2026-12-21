@@ -3,18 +3,16 @@
 //! a host call keeps its values above the frames of every run it starts. A capture stops at the innermost entry or start
 //! record, so no continuation holds a host value, and no throw writes over one.
 
-use ragwort_bytecode_vm::host::HostLib;
-use ragwort_bytecode_vm::{MIN_SEGMENT, Machine, Outcome};
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::{HostCx, HostLibrary};
 use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_front::{Backend, Callable, Ran};
+use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_modules_core::{Source, load, load_with};
+use ragwort_modules_core::{Source, load_with};
 use ragwort_wasm_compiler::codegen::Compiled;
-use ragwort_wasm_host::{Access, Export, HostDispatch, Wasm, WasmHostLib, WasmRuntime, WasmSession};
+use ragwort_wasm_host::{Access, Export, HostDispatch, Ran, Wasm, WasmHostLib, WasmRuntime, WasmSession};
 use ragwort_wasm_layout::WINDOW_SP;
 
 use super::*;
@@ -165,7 +163,6 @@ mod hosts {
 
 static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[hosts::Lib::DEFS];
 static LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<hosts::Lib>()];
-static VM_LIBS: [HostLib; 1] = [HostLib::of::<hosts::Lib>()];
 
 /// Finds no module.
 struct NoModules;
@@ -201,7 +198,7 @@ fn loaded(source: &str) -> (WasmRuntime<Wasmtime>, Vec<ragwort_wasm_host::WasmPr
 }
 
 /// Runs `program` to its end in the session, going on after each pause, and returns its result.
-fn run_to_end<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, program: &ragwort_wasm_host::WasmProgram<Wasmtime>) -> Ran<'gc, Wasm<Wasmtime>> {
+fn run_to_end<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, program: &ragwort_wasm_host::WasmProgram<Wasmtime>) -> Ran<'gc> {
     let mut ran = session.start(program).expect("the run starts");
     while matches!(ran, Ran::Paused) {
         ran = Wasm::<Wasmtime>::run(session).expect("the run goes on");
@@ -210,7 +207,7 @@ fn run_to_end<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, program: &ragwo
 }
 
 /// Returns the fixnum of `ran`, which must be a finished run.
-fn fixnum(ran: &Ran<'_, Wasm<Wasmtime>>) -> i64 {
+fn fixnum(ran: &Ran<'_>) -> i64 {
     let Ran::Done(value) = ran else { panic!("the run did not return") };
     let bits = value.bits();
     assert_eq!(bits & 1, 0, "not a fixnum");
@@ -245,29 +242,9 @@ fn check_outside<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, made: &[ragw
     }
 }
 
-/// Runs every form of `source` on the VM with the hosts of [`hosts::Lib`], and returns the last form's fixnum.
+/// Returns the fixnum that the VM gave for the last form of `source`, recorded before the VM was deleted.
 fn on_vm(source: &str) -> i64 {
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let src = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[] };
-        let loaded = load(mc, symbols, &src, &mut NoModules).expect("the VM compiles it");
-        let mut last = i64::MIN;
-        for thunk in loaded.thunks {
-            let mut machine = Machine::start(mc, MIN_SEGMENT, thunk, &[]).expect("a machine");
-            machine.set_hosts(&VM_LIBS);
-            machine.set_fuel(FUEL);
-            last = loop {
-                match machine.run(mc).expect("a run") {
-                    Outcome::Paused => {}
-                    Outcome::Done(value) => break value.to_bits() as i64 >> 1,
-                    other => panic!("the VM ended with {other:?}"),
-                }
-            };
-        }
-        last
-    })
+    vm_recorded::vm_recorded(&format!("ragwort_wasm_wasmtime::held::{source}")).parse().expect("a recorded fixnum")
 }
 
 /// A multi-shot continuation, captured below a host call that holds values and re-entered twice.
@@ -462,7 +439,7 @@ trait Ended {
     fn is_done(&self) -> bool;
 }
 
-impl Ended for Ran<'_, Wasm<Wasmtime>> {
+impl Ended for Ran<'_> {
     fn is_done(&self) -> bool {
         !matches!(self, Ran::Paused)
     }

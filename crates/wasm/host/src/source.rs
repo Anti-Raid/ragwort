@@ -7,7 +7,6 @@
 
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::HostCx;
-use ragwort_common_front::Backend;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{ERROR_SENTINEL, PRINT_DISPLAY, PRINT_WRITE};
 
@@ -26,8 +25,9 @@ pub enum Loaded {
     Ran { module: WasmHandle, last: WasmHandle, warnings: Vec<String> },
     /// A top-level form raised `raised`, which nothing caught. The forms before it ran. `message` is its rendered report.
     Raised { raised: WasmHandle, message: String },
-    /// The source did not read, expand or compile. `message` is `file:line:column: problem`.
-    Failed { message: String },
+    /// The source did not read, expand or compile. `message` is `file:line:column: problem`, and `span` the byte offsets where
+    /// the problem's source starts and ends, if it has a place.
+    Failed { message: String, span: Option<(u32, u32)> },
 }
 
 impl<E: Engine> WasmRuntime<E> {
@@ -56,6 +56,12 @@ impl<E: Engine> WasmRuntime<E> {
         })?
     }
 
+    /// Gives the runtime `fuel` units of fuel. The steps of the host, such as [`WasmRuntime::print`], spend it too, so a run that
+    /// used up its fuel leaves none for them.
+    pub fn set_fuel(&mut self, fuel: u64) -> Result<(), Fault> {
+        self.step(|session| Wasm::<E>::set_fuel(session, fuel))
+    }
+
     /// Loads the module `name` from `files`, each a file name and its text, with `gc_load_module`. Its `require`s resolve in
     /// `libraries` (see [`WasmRuntime::make_libraries`]), and it sees the modules of `implicit` without requiring them. The load
     /// has `fuel` units of fuel for reading, expanding, compiling and running.
@@ -65,7 +71,7 @@ impl<E: Engine> WasmRuntime<E> {
     pub fn load_source(&mut self, name: &str, files: &[(&str, &str)], libraries: &WasmHandle, implicit: &[&WasmHandle], fuel: u64) -> Result<Loaded, Fault> {
         let token = self.state().borrow().cancel.clone();
         let loaded = self.step(|session| {
-            <Wasm<E> as Backend>::set_fuel(session, fuel);
+            Wasm::<E>::set_fuel(session, fuel);
             load_in(session, name, files, libraries, implicit)
         })?;
         // Inside a load, a cancel stops the run as the end of the allowance does. The token tells them apart.
@@ -201,7 +207,8 @@ fn load_in<E: Engine>(session: &mut WasmSession<'_, '_, E>, name: &str, files: &
     }
     keep(session, rest)?;
     if tag != Value::FALSE.to_bits() {
-        return Ok(Loaded::Failed { message: located(session, rest)? });
+        let (message, span) = located(session, rest)?;
+        return Ok(Loaded::Failed { message, span });
     }
     let message = text_of(session, Export::RenderError, &[rest, u64::from(PRINT_LIMIT)])?;
     {
@@ -214,23 +221,33 @@ fn load_in<E: Engine>(session: &mut WasmSession<'_, '_, E>, name: &str, files: &
 }
 
 /// Formats the error object `error` of a source that did not compile as `file:line:column: problem`, as the bytecode back end
-/// does. Its irritants are the file and, if the error has a place, its line and column.
-fn located<E: Engine>(session: &mut WasmSession<'_, '_, E>, error: u64) -> Result<String, Fault> {
+/// did, with the byte offsets of the problem's source. Its irritants are the file and, if the error has a place, its line,
+/// column, start and end.
+fn located<E: Engine>(session: &mut WasmSession<'_, '_, E>, error: u64) -> Result<(String, Option<(u32, u32)>), Fault> {
     let problem = text_of(session, Export::ErrorMessage, &[error])?;
     let irritants = call(session, Export::ErrorIrritants, &[error])?;
     session.with_cx(|cx| {
         let items = cx.list_items(cx.value_from_bits(irritants))?.unwrap_or_default();
         let mut place = Vec::with_capacity(items.len());
+        let mut offsets = Vec::with_capacity(2);
         for item in items {
             if let Some(text) = cx.as_str(item) {
                 place.push(cx.str_text(text)?);
             } else if let Some(number) = cx.as_integer(item) {
-                place.push(number.to_string());
+                if place.len() < 3 {
+                    place.push(number.to_string());
+                } else {
+                    offsets.push(u32::try_from(number).map_err(|_| Fault::Malformed)?);
+                }
             }
         }
+        let span = match offsets[..] {
+            [start, end] => Some((start, end)),
+            _ => None,
+        };
         if place.is_empty() {
-            return Ok(problem);
+            return Ok((problem, span));
         }
-        Ok(format!("{}: {problem}", place.join(":")))
+        Ok((format!("{}: {problem}", place.join(":")), span))
     })
 }

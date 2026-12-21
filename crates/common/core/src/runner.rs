@@ -1,5 +1,5 @@
 //! What runs code at compile time sees of a machine: the [`Runner`] trait, the [`Outcome`] of a run, and the sizes of stack
-//! segments. The machine itself is in `ragwort-bytecode-vm`.
+//! segments.
 
 use ragwort_common_types::gc::{Mutation, Value, WINDOW};
 
@@ -28,7 +28,7 @@ pub enum Outcome<'gc> {
     /// An unhandled exception or condition raised by the task, returned after executing all intervening
     /// `dynamic-wind` `after` thunks. For VM faults, this contains a `Condition` object.
     Raised(Value<'gc>),
-    /// A coroutine that the host entered with `ragwort_bytecode_vm::Machine::resume_coroutine` yielded. This is the list of the values it
+    /// A coroutine that the host entered yielded. This is the list of the values it
     /// yielded. The machine is finished then, and the host resumes the coroutine with the same call.
     ///
     /// A host function that replies with [`Reply::HostYield`](crate::Reply::HostYield) ends the run this way too, from any coroutine.
@@ -36,12 +36,12 @@ pub enum Outcome<'gc> {
 }
 
 /// Runs code on a machine that it keeps for the next call. The front end, the expander and the builds of libraries run code through
-/// one. `ragwort_bytecode_vm::MachineRunner::boxed` makes one.
+/// one. `ragwort_common_front::BackendCompile::runner` makes one.
 pub trait Runner {
     /// Prepares a call of `procedure` with `args`. A machine that finished its last call is reused for it.
     fn start<'gc>(&mut self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<(), Fault>;
 
-    /// Runs the call, as `ragwort_bytecode_vm::Machine::run` does. Fails with [`Fault::NotPending`] if no call was started.
+    /// Runs the call. Fails with [`Fault::NotPending`] if no call was started.
     fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault>;
 
     /// Returns the fuel that the machine has left.

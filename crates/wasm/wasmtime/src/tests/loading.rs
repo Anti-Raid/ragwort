@@ -1,7 +1,6 @@
 //! Loading source inside the runtime with `gc_load_module` (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20): a failed load leaves the runtime as it
 //! was, untrusted source of any size fails with a status and never traps, and a load collects while it runs.
 
-use ragwort_common_front::Backend;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmRuntime, WasmSession};
 use ragwort_wasm_layout::{ERR_OUT_OF_MEMORY, ERROR_SENTINEL};
@@ -366,9 +365,18 @@ fn load_error(source: &str) -> (&'static str, String, Vec<i64>) {
 
 #[test]
 fn load_errors_say_what_and_where() {
-    assert_eq!(load_error("(require scheme)\n(define x (car '(1 2))"), ("syntax", "unclosed list, string, or comment".to_string(), vec![2, 1]));
-    assert_eq!(load_error("(require scheme)\n(+ 1 (frobnicate 1))"), ("syntax", "undefined identifier".to_string(), vec![2, 7]));
-    assert_eq!(load_error("(require scheme)\n(define y 1)\n  (let 5)"), ("syntax", "bad syntax".to_string(), vec![3, 8]));
+    // The irritants after the file are the line, the column, and the byte offsets where the wrong part starts and ends.
+    let cases = [
+        ("(require scheme)\n(define x (car '(1 2))", "unclosed list, string, or comment", [2, 1], "("),
+        ("(require scheme)\n(+ 1 (frobnicate 1))", "undefined identifier", [2, 7], "frobnicate"),
+        ("(require scheme)\n(define y 1)\n  (let 5)", "bad syntax", [3, 8], "5"),
+    ];
+    for (source, problem, place, wrong) in cases {
+        let (kind, message, numbers) = load_error(source);
+        assert_eq!((kind, message.as_str(), &numbers[..2]), ("syntax", problem, &place[..]), "{source}");
+        let [start, end] = numbers[2..] else { panic!("no span: {numbers:?}") };
+        assert_eq!(&source[start as usize..end as usize], wrong, "{source}");
+    }
 }
 
 /// A source of `count` definitions, each its own top-level form, and a last form that adds a few of them up.

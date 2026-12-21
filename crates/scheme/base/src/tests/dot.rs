@@ -28,7 +28,7 @@ fn a_dot_reads_and_sets_the_fields_of_structs() {
 #[test]
 fn a_failed_dot_names_the_object_and_the_field() {
     let text = "(struct point (x y)) (guard (e (#t (list (error-object-kind e) (length (error-object-irritants e)) (cadr (error-object-irritants e))))) (rg/dot (point 1 2) z))";
-    assert_eq!(eval(text), "(no-field 2 z)");
+    assert_eq!(eval(text), "(no-field 3 z)");
 }
 
 #[test]

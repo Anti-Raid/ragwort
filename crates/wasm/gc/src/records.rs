@@ -1447,7 +1447,7 @@ pub fn coroutine_close(co: u64, renew: u64) -> i32 {
     })
 }
 
-/// Resumes coroutine `co` from the host (`Backend::resume`), accepting `CORO_NEW`, `CORO_SUSPENDED`, or `CORO_WAITING`.
+/// Resumes coroutine `co` from the host (`Wasm::resume` on the host), accepting `CORO_NEW`, `CORO_SUSPENDED`, or `CORO_WAITING`.
 pub fn coroutine_host_resume(co: u64, value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
@@ -1460,7 +1460,7 @@ pub fn coroutine_host_resume(co: u64, value: u64) -> i32 {
     })
 }
 
-/// Resumes coroutine `co` from the host by raising `err` inside it (`Backend::raise_in`), accepting `CORO_NEW`,
+/// Resumes coroutine `co` from the host by raising `err` inside it (`Wasm::raise_in` on the host), accepting `CORO_NEW`,
 /// `CORO_SUSPENDED`, or `CORO_WAITING`.
 pub fn coroutine_host_resume_error(co: u64, err: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {

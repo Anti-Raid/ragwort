@@ -385,7 +385,7 @@ impl Stacks {
             if !walk.add(Found::Request(request.name)) {
                 return Ok(walk.found);
             }
-            // A spread request keeps the frame that made it, as the bytecode back end does, even in tail position.
+            // A spread request keeps the frame that made it, as the bytecode back end did, even in tail position.
             if request.tail && !request.spread {
                 if !walk.add(Found::Gap) {
                     return Ok(walk.found);

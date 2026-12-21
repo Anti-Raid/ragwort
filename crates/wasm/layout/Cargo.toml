@@ -10,8 +10,6 @@ ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-common-core = { path = "../../common/core" }
 # For the stamp: code names intrinsics by number, so the index of intrinsics is part of the layout.
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
-# Only for the number of the bytecode back end's last object type. See `objects::WasmObj`.
-ragwort-bytecode-core = { path = "../../bytecode/core" }
 
 [lints]
 workspace = true

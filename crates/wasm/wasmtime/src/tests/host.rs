@@ -1,7 +1,7 @@
 //! Host calls on the wasm runtime under wasmtime. The calls are those of the VM's tests (`modules-core/src/tests/hosts.rs`), and
 //! they give the same results. A small module stands in for compiled code: it calls the import `ragwort.host_call`.
 
-use ragwort_common_front::{Backend, BackendCompile, Callable};
+use ragwort_common_front::{BackendCompile, Callable};
 use ragwort_modules_core::{Error, Source, load_with};
 use ragwort_common_types::external::ExternalKind;
 use ragwort_common_types::gc::{Arena, Gc, Mutation, Value};

@@ -66,6 +66,10 @@ mod held;
 #[path = "tests/embedder.rs"]
 mod embedder;
 
+#[cfg(test)]
+#[path = "tests/vm_recorded.rs"]
+mod vm_recorded;
+
 /// Reads the runtime that the tests run: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names, such as the stress
 /// build that `scripts/build-wasm-gc.sh --stress` writes.
 #[cfg(test)]

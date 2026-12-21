@@ -9,11 +9,10 @@ use std::rc::Rc;
 
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::Called;
-use ragwort_common_front::Ran;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{ERR_BUSY, ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK};
 
-use crate::backend::Wasm;
+use crate::backend::Ran;
 use crate::cx::Calls;
 use crate::engine::{Access, Engine, Export};
 use crate::program::{Links, LoadError, enter_run, link_live, run_program};
@@ -81,7 +80,7 @@ fn run_call<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, 
         let coroutine = calls.value(Export::MakeCoroutine, &[procedure, 0])?;
         mark = held.held.mark();
         calls.keep(&mut held, coroutine)?;
-        // The first resume passes one value as itself and others as a list, as `Backend::resume` does.
+        // The first resume passes one value as itself and others as a list, as `Wasm::resume` does.
         let (val, list) = if args == Value::NULL.to_bits() {
             (Value::VALUES.to_bits(), Value::NULL.to_bits())
         } else if calls.value(Export::Cdr, &[args])? == Value::NULL.to_bits() {
@@ -141,10 +140,10 @@ fn ensure_support<E: Engine>(runtime: &mut E::Cx<'_>, links: &Links<E>) -> Resul
 
 /// Goes on with the run that `ran` began until it ends, and returns how it ended. A run that yields fails with
 /// [`Fault::NoCoroutine`].
-fn finish<'gc, E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, mut ran: Result<Ran<'gc, Wasm<E>>, Fault>) -> Result<Called<u64>, Fault> {
+fn finish<'gc, E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, mut ran: Result<Ran<'gc>, Fault>) -> Result<Called<u64>, Fault> {
     loop {
         match ran {
-            Ok(Ran::<Wasm<E>>::Paused) => {
+            Ok(Ran::Paused) => {
                 // The step cannot end inside the export or host call, so the collection that a pause is for runs inside it.
                 collect_in_step::<E>(runtime, state)?;
                 ran = enter_run::<E>(runtime, state, support, "continue_run", &[]);

@@ -10,9 +10,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use ragwort_common_core::Fault;
-use ragwort_common_front::Ran;
 use ragwort_common_types::gc::Value;
-use ragwort_wasm_compiler::codegen::{Compiled, Constant, LibraryImage, Linked as LinkedModule, Part};
+use ragwort_wasm_compiler::codegen::{Compiled, Constant, Linked as LinkedModule, Part};
 use ragwort_wasm_compiler::support::{SUPPORT_FUNCTIONS, enter_name};
 use ragwort_wasm_layout::{
     PAUSE_NOW, PROGRAM_CODE_HEADER, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE,
@@ -20,7 +19,7 @@ use ragwort_wasm_layout::{
     WINDOW_VALUES,
 };
 
-use crate::backend::{Wasm, WasmRuntime, WasmSession};
+use crate::backend::{Ran, WasmRuntime, WasmSession};
 use crate::cx::{Calls, ERROR_SENTINEL, WasmValue, fault_of};
 use crate::engine::{Access, Engine, EngineError, Export, TrapKind};
 use crate::state::{HostState, WasmHandle};
@@ -149,7 +148,7 @@ pub enum LoadError {
     Engine(EngineError),
     /// The runtime refused an operation of the load, such as making a constant.
     Fault(Fault),
-    /// The program imports a library of this name, which no [`WasmRuntime::add_library`] or
+    /// The program imports a library of this name, which no
     /// [`WasmRuntime::register_library`] gave the runtime.
     UnknownLibrary(String),
 }
@@ -180,26 +179,6 @@ impl<E: Engine> WasmRuntime<E> {
         calls.status(Export::EndStep, &[])?;
         cleared?;
         Ok(WasmModule { module: made?, slots, shared: RefCell::new(HashMap::new()) })
-    }
-
-    /// Makes the module of the library in `image`, a library that ran on the VM, and registers it under the image's name, so
-    /// that programs loaded later can import it. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
-    pub fn add_library(&mut self, image: &LibraryImage) -> Result<WasmModule, Fault> {
-        self.usable()?;
-        let slots = u32::try_from(image.items.len()).map_err(|_| Fault::OutOfMemory)?;
-        let (instance, state, _links) = self.parts_linked();
-        let mut state = state.borrow_mut();
-        let mut calls = Calls { access: instance, error_word: state.last_error_word };
-        calls.status(Export::BeginStep, &[])?;
-        calls.clear_held(&mut state)?;
-        let made = library_vector(&mut calls, &mut state, image, slots);
-        let cleared = calls.clear_held(&mut state);
-        calls.status(Export::EndStep, &[])?;
-        cleared?;
-        drop(state);
-        let module = WasmModule { module: made?, slots, shared: RefCell::new(HashMap::new()) };
-        self.register_library(&image.name, &module);
-        Ok(module)
     }
 
     /// Registers `module`, a library that runs in this runtime, under `name`, so that programs loaded later
@@ -526,32 +505,6 @@ fn set_entries(calls: &mut Calls<'_>, program: u64, table: u64, constant: &Const
     Ok(())
 }
 
-/// Makes the module of the library in `image`, with `slots` variables, in a root slot. Its constants go first into a scratch
-/// vector laid out as a program vector, so [`make_constant`] reads their parts from it.
-fn library_vector(calls: &mut Calls<'_>, state: &mut HostState, image: &LibraryImage, slots: u32) -> Result<WasmHandle, Fault> {
-    let count = u64::from(PROGRAM_CONSTANTS) + image.constants.len() as u64;
-    let constants = calls.value(Export::MakeVector, &[count, Value::VOID.to_bits()])?;
-    calls.keep(state, constants)?;
-    let mut shared = HashMap::new();
-    for (position, constant) in (0..).zip(&image.constants) {
-        let made = if defers_entries(constant, position) {
-            empty_table(calls, constant)?
-        } else {
-            make_constant(calls, state, constants, Some(&mut shared), constant)?
-        };
-        calls.status(Export::VectorSet, &[constants, u64::from(PROGRAM_CONSTANTS + position), made])?;
-    }
-    fill_cycles(calls, constants, &image.constants)?;
-    let vector = calls.value(Export::MakeVector, &[u64::from(slots), Value::UNDEFINED.to_bits()])?;
-    calls.keep(state, vector)?;
-    for (index, item) in (0u64..).zip(&image.items) {
-        let value = part(calls, constants, *item)?;
-        calls.status(Export::VectorSet, &[vector, index, value])?;
-    }
-    let module = calls.value(Export::MakeModule, &[Value::FALSE.to_bits(), vector])?;
-    calls.root(state, WasmValue::new(module))
-}
-
 /// Makes `constant` in the runtime, reading its parts from the program vector `program`.
 fn make_constant(
     calls: &mut Calls<'_>,
@@ -845,10 +798,10 @@ fn part(calls: &mut Calls<'_>, program: u64, part: Part) -> Result<u64, Fault> {
 
 impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     /// Starts a run of the body of `program`, a procedure of no arguments, and returns how it ended: a value, a raise, or a
-    /// pause for a step boundary, after which [`Backend::run`](ragwort_common_front::Backend::run) goes on with it. Collections
+    /// pause for a step boundary, after which [`Wasm::run`](crate::Wasm::run) goes on with it. Collections
     /// inside the step stay on: compiled code keeps its live values below `sp` at each call that may collect. See `docs/wasm-abi/compiled-programs-and-loading.md`,
     /// section 4.18.
-    pub fn start(&mut self, program: &WasmProgram<E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+    pub fn start(&mut self, program: &WasmProgram<E>) -> Result<Ran<'gc>, Fault> {
         let support = self.support();
         let (instance, state) = self.parts();
         let Some(support) = support else { return Err(Fault::NotPending) };
@@ -857,7 +810,7 @@ impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
 }
 
 /// Starts a run of the body of `program`, as [`WasmSession::start`] does.
-pub(crate) fn run_program<'gc, E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, program: &WasmProgram<E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+pub(crate) fn run_program<'gc, E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, program: &WasmProgram<E>) -> Result<Ran<'gc>, Fault> {
     let index = program.table_base + program.root;
     let held = state.borrow();
     let mut calls = Calls { access: &mut *cx, error_word: held.last_error_word };
@@ -868,20 +821,20 @@ pub(crate) fn run_program<'gc, E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell
     enter_run::<E>(cx, state, support, &enter_name(0), &[u64::from(index), closure])
 }
 
-/// Goes on with a run that paused, as [`Backend::run`](ragwort_common_front::Backend::run) does.
-pub(crate) fn resume_run<'gc, E: Engine>(session: &mut WasmSession<'_, 'gc, E>) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+/// Goes on with a run that paused, as [`Wasm::run`](crate::Wasm::run) does.
+pub(crate) fn resume_run<'gc, E: Engine>(session: &mut WasmSession<'_, 'gc, E>) -> Result<Ran<'gc>, Fault> {
     let support = session.support();
     let (instance, state) = session.parts();
     let Some(support) = support else { return Err(Fault::NotPending) };
     enter_run::<E>(&mut E::cx(instance), state, &support, "continue_run", &[])
 }
 
-/// Resumes `coroutine` with `values`, as [`Backend::resume`](ragwort_common_front::Backend::resume) does.
+/// Resumes `coroutine` with `values`, as [`Wasm::resume`](crate::Wasm::resume) does.
 pub(crate) fn resume_coroutine<'gc, E: Engine>(
     session: &mut WasmSession<'_, 'gc, E>,
     coroutine: WasmValue<'gc>,
     values: &[WasmValue<'gc>],
-) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+) -> Result<Ran<'gc>, Fault> {
     let support = session.support();
     let (instance, state) = session.parts();
     let Some(support) = support else { return Err(Fault::NotPending) };
@@ -902,23 +855,23 @@ pub(crate) fn resume_coroutine<'gc, E: Engine>(
     enter_run::<E>(&mut E::cx(instance), state, &support, "enter_resume", &[coroutine.bits(), val, list])
 }
 
-/// Resumes `coroutine` by raising `raised` inside it, as [`Backend::raise_in`](ragwort_common_front::Backend::raise_in) does.
+/// Resumes `coroutine` by raising `raised` inside it, as [`Wasm::raise_in`](crate::Wasm::raise_in) does.
 pub(crate) fn raise_in_coroutine<'gc, E: Engine>(
     session: &mut WasmSession<'_, 'gc, E>,
     coroutine: WasmValue<'gc>,
     raised: WasmValue<'gc>,
-) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+) -> Result<Ran<'gc>, Fault> {
     let support = session.support();
     let (instance, state) = session.parts();
     let Some(support) = support else { return Err(Fault::NotPending) };
     enter_run::<E>(&mut E::cx(instance), state, &support, "enter_raise_in", &[coroutine.bits(), raised.bits()])
 }
 
-/// Closes `coroutine`, running its `after` winders first, as [`Backend::close`](ragwort_common_front::Backend::close) does.
+/// Closes `coroutine`, running its `after` winders first, as [`Wasm::close`](crate::Wasm::close) does.
 pub(crate) fn close_coroutine<'gc, E: Engine>(
     session: &mut WasmSession<'_, 'gc, E>,
     coroutine: WasmValue<'gc>,
-) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+) -> Result<Ran<'gc>, Fault> {
     let support = session.support();
     let (instance, state) = session.parts();
     let Some(support) = support else { return Err(Fault::NotPending) };
@@ -935,7 +888,7 @@ pub(crate) fn enter_run<'gc, E: Engine>(
     support: &E::Code,
     name: &str,
     args: &[u64],
-) -> Result<Ran<'gc, Wasm<E>>, Fault> {
+) -> Result<Ran<'gc>, Fault> {
     // `continue_run` goes on with the frames of a paused run, which are already above the values held below it.
     let fresh = name != "continue_run";
     let pause_at = {

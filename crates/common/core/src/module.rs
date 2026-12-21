@@ -20,9 +20,8 @@ pub enum Reply<V> {
     Call(V, V),
     /// Raises an exception condition with the specified value, equivalent to calling `raise`.
     Raise(V),
-    /// Hands the values in the proper list to the host and waits for it. The run ends with `ragwort_bytecode_vm::Outcome::Yielded`. No coroutine
+    /// Hands the values in the proper list to the host and waits for it. The run ends with [`Outcome::Yielded`](crate::Outcome::Yielded). No coroutine
     /// sees the yield: the task that made the call waits, and so does every task that waits for it. The host resumes them as a whole.
-    /// See `ragwort_bytecode_vm::Machine::resume_coroutine`.
     ///
     /// The values that the host resumes with are the values of the call. A value that the host raises is raised at the call.
     /// A task that is being closed cannot wait: the call fails with [`Fault::NotPending`].
@@ -128,7 +127,7 @@ impl<'gc> Modules<'_, 'gc> {
         Ok(())
     }
 
-    /// Returns `true` if an encoded arity integer (formatted as in `ragwort_bytecode_core::objects::Bytecode`) accepts `count` arguments.
+    /// Returns `true` if an encoded arity integer (formatted as by [`crate::arity::Shape::encode`]) accepts `count` arguments.
     #[inline]
     pub fn takes(arity: i64, count: usize) -> bool {
         let count = count as i64;

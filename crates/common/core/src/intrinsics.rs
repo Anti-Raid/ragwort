@@ -28,7 +28,7 @@ bitflags::bitflags! {
         /// A call with two arguments gives the same result with them swapped.
         const COMMUTE = 1 << 7;
         /// A 1- or 2-operand instruction runs the operation on a fast path for simple operands. Only a
-        /// few intrinsics have one; see `Apply::small1` and `Apply::small` in `ragwort-bytecode-intrinsics`.
+        /// few intrinsics have one.
         const DIRECT = 1 << 8;
         /// The result of a [`Traits::FOLD`] operation can depend on state that a program changes, such as an element of a vector.
         const CHANGES = 1 << 9;

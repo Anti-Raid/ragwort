@@ -85,7 +85,8 @@ impl fmt::Display for PrintError {
 
 impl std::error::Error for PrintError {}
 
-/// Formats `report` as the text shown for an uncaught raised value. The value itself is limited to `limit` bytes.
+/// Formats `report` as the text shown for an uncaught raised value, for the runtime whose code `code` describes. The value
+/// itself is limited to `limit` bytes.
 ///
 /// The first line is `error:` and the message of an error object, or `uncaught:` and the written form of any other value. Each call of the trace follows on a line of its own, innermost first, as `  in name (file:line)`, where the line is that of the call or operation in progress. A procedure the compiler inlined is marked `[inlined]`, and top-level code is shown as `  at file:line`. The procedures whose frames tail calls replaced are one line, `  (...tail calls...)`.
 ///
@@ -96,12 +97,6 @@ impl std::error::Error for PrintError {}
 ///   in main (bot.rg:9)
 ///   at bot.rg:12
 /// ```
-#[cfg(feature = "vm")]
-pub fn render<'gc>(mc: &Mutation<'gc>, report: &Report<'gc>, limit: usize) -> String {
-    render_with(mc, ragwort_bytecode_vm::report::VmCode, report, limit)
-}
-
-/// Formats `report` as [`render`] does, for the runtime whose code `code` describes.
 pub fn render_with<'gc, C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, report: &Report<'gc>, limit: usize) -> String {
     let (label, mode) = if matches!(report.error, Raised::Value(_)) {
         ("uncaught", Mode::Write)
@@ -137,11 +132,6 @@ pub fn render_with<'gc, C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, report: &
     text
 }
 
-/// The printer of Scheme on the VM, for interpolated strings. It writes a value as `display` does. See
-/// `ragwort_bytecode_vm::printer`.
-#[cfg(feature = "vm")]
-pub static PRINTER: PrinterDef = printer::<ragwort_bytecode_vm::report::VmCode>();
-
 /// Returns the printer of Scheme for the runtime whose code `C` describes, for interpolated strings. It writes a value as
 /// `display` does.
 pub const fn printer<C: for<'gc> CodeInfo<'gc> + Default>() -> PrinterDef {
@@ -153,20 +143,6 @@ fn display_part<'gc, C: for<'c> CodeInfo<'c> + Default>(mc: &Mutation<'gc>, valu
         PrintError::TooLong => Fault::Str(StrError::TooLong),
         PrintError::Arena(error) => Fault::from(error),
     })
-}
-
-/// Returns `value` written as text in `mode`, for the VM. Fails with [`PrintError::TooLong`] if the text is longer than
-/// `limit` bytes.
-#[cfg(feature = "vm")]
-pub fn to_string<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, mode: Mode, limit: usize) -> Result<String, PrintError> {
-    to_string_with(mc, ragwort_bytecode_vm::report::VmCode, value, mode, limit)
-}
-
-/// Appends `value` to `out` as text in `mode`, for the VM. Fails with [`PrintError::TooLong`] once it has appended more than
-/// `limit` bytes. The text appended up to then stays in `out`.
-#[cfg(feature = "vm")]
-pub fn print<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, mode: Mode, limit: usize, out: &mut String) -> Result<(), PrintError> {
-    print_with(mc, ragwort_bytecode_vm::report::VmCode, value, mode, limit, out)
 }
 
 /// Returns `value` written as text in `mode`, for the runtime whose code `code` describes. Fails with

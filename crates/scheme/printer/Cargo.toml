@@ -6,15 +6,15 @@ edition = "2024"
 [dependencies]
 ragwort-common-types = { path = "../../common/types", default-features = false }
 ragwort-common-core = { path = "../../common/core" }
-# Only for the VM's printer and the VM shorthands (`PRINTER`, `to_string`, `print`). The printer itself writes for any back
-# end, through `ragwort_common_core::report::CodeInfo`.
-ragwort-bytecode-vm = { path = "../../bytecode/vm", default-features = false, optional = true }
 ragwort-parser-scheme = { path = "../parser" }
 
+[dev-dependencies]
+# The tests make structs with the shared intrinsics.
+ragwort-common-intrinsics = { path = "../../common/intrinsics" }
+
 [features]
-default = ["mmap", "vm"]
-mmap = ["ragwort-common-types/mmap", "ragwort-bytecode-vm?/mmap"]
-vm = ["dep:ragwort-bytecode-vm"]
+default = ["mmap"]
+mmap = ["ragwort-common-types/mmap"]
 
 [lints]
 workspace = true

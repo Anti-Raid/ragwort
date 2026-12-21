@@ -40,7 +40,7 @@ enum Probe {
     CallStringAppend,
     CallListTail,
     CallVectorSet,
-    CallFxAdd,
+    CallQuotient,
     CallLength,
     CallIsList,
     /// Inline table reads, each with its own cell.
@@ -71,7 +71,7 @@ impl Probe {
         Probe::CallStringAppend,
         Probe::CallListTail,
         Probe::CallVectorSet,
-        Probe::CallFxAdd,
+        Probe::CallQuotient,
         Probe::CallLength,
         Probe::CallIsList,
         Probe::TableRef,
@@ -101,7 +101,7 @@ impl Probe {
             Probe::CallStringAppend => "call_string_append",
             Probe::CallListTail => "call_list_tail",
             Probe::CallVectorSet => "call_vector_set",
-            Probe::CallFxAdd => "call_fx_add",
+            Probe::CallQuotient => "call_quotient",
             Probe::CallLength => "call_length",
             Probe::CallIsList => "call_is_list",
             Probe::TableRef => "table_ref",
@@ -118,7 +118,7 @@ impl Probe {
             | Probe::BoxSet
             | Probe::CallStringAppend
             | Probe::CallListTail
-            | Probe::CallFxAdd
+            | Probe::CallQuotient
             | Probe::TableRef
             | Probe::TableRefOther => &[ValType::I64, ValType::I64],
             Probe::MakeWinder | Probe::CallVectorSet => &[ValType::I64, ValType::I64, ValType::I64],
@@ -147,7 +147,7 @@ impl Probe {
             Probe::CallStringAppend => Some("string-append"),
             Probe::CallListTail => Some("list-tail"),
             Probe::CallVectorSet => Some("vector-set!"),
-            Probe::CallFxAdd => Some("fx+"),
+            Probe::CallQuotient => Some("quotient"),
             Probe::CallLength => Some("length"),
             Probe::CallIsList => Some("list?"),
             _ => None,
@@ -1155,14 +1155,9 @@ fn intrinsic_calls_return_what_the_intrinsics_return() {
     let tail = linked.probe_value::<(i64, i64)>("call_list_tail", (list as i64, fixnum(1) as i64)) as u64;
     assert_eq!(linked.runtime_value::<i64>("gc_car", tail as i64) as u64, fixnum(2));
 
-    assert_eq!(linked.probe_value::<(i64, i64)>("call_fx_add", (fixnum(2) as i64, fixnum(3) as i64)) as u64, fixnum(5));
-    // Two fixnums whose sum is not one, and the first argument must be the first operand.
-    let mut largest = i64::MAX;
-    while Value::fixnum(largest).is_none() {
-        largest >>= 1;
-    }
-    let big = fixnum(largest);
-    assert_eq!(linked.probe_value::<(i64, i64)>("call_fx_add", (big as i64, big as i64)) as u64, ERROR_SENTINEL);
+    // The first argument must be the first operand.
+    assert_eq!(linked.probe_value::<(i64, i64)>("call_quotient", (fixnum(7) as i64, fixnum(2) as i64)) as u64, fixnum(3));
+    assert_eq!(linked.probe_value::<(i64, i64)>("call_quotient", (fixnum(1) as i64, fixnum(0) as i64)) as u64, ERROR_SENTINEL);
 
     let vector = linked.runtime_value::<(i32, i64)>("gc_make_vector", (3, fixnum(0) as i64)) as u64;
     let stored = linked.probe_value::<(i64, i64, i64)>("call_vector_set", (vector as i64, fixnum(2) as i64, fixnum(9) as i64));

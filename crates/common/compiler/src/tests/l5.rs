@@ -60,12 +60,64 @@ fn set<'gc>(v: u32, value: Core<'gc>) -> Core<'gc> {
     Core::Set(Place::Local(Var(v)), Box::new(value))
 }
 
+/// A back end for tests that only lower to L5: it compiles nothing, runs nothing and inlines no other module's procedures.
+struct LowerOnly;
+
+/// The runner of [`LowerOnly`], which runs nothing.
+struct NoRun {
+    fuel: u64,
+}
+
+impl ragwort_common_core::Runner for NoRun {
+    fn start<'gc>(&mut self, _mc: &Mutation<'gc>, _procedure: Value<'gc>, _args: &[Value<'gc>]) -> Result<(), ragwort_common_core::Fault> {
+        Err(ragwort_common_core::Fault::NotPending)
+    }
+
+    fn run<'gc>(&mut self, _mc: &Mutation<'gc>) -> Result<ragwort_common_core::Outcome<'gc>, ragwort_common_core::Fault> {
+        Err(ragwort_common_core::Fault::NotPending)
+    }
+
+    fn fuel(&self) -> u64 {
+        self.fuel
+    }
+
+    fn set_fuel(&mut self, fuel: u64) {
+        self.fuel = fuel;
+    }
+}
+
+impl ragwort_common_front::BackendCompile for LowerOnly {
+    fn compile<'id, 'gc>(
+        &self,
+        _mc: &Mutation<'gc>,
+        _module: Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>>,
+        _form: ragwort_common_front::Lowered<'id, 'gc>,
+        _names: &mut crate::ir::Origins<'gc>,
+        _unit: Option<&crate::module::Unit<'_, 'gc>>,
+    ) -> Result<ragwort_common_front::Compiled<'gc>, crate::CompileError> {
+        Err(crate::CompileError::NotYet("a lowering-only back end"))
+    }
+
+    fn runner(&self, _segment: usize, fuel: u64) -> Box<dyn ragwort_common_core::Runner> {
+        Box::new(NoRun { fuel })
+    }
+
+    fn is_transformer<'gc>(&self, _mc: &Mutation<'gc>, _value: Value<'gc>) -> bool {
+        false
+    }
+
+    fn template_pool<'gc>(&self, _mc: &Mutation<'gc>, _procedure: Value<'gc>) -> Option<Value<'gc>> {
+        None
+    }
+
+}
+
 /// Lowers the expression from `build` to L5 and validates the result.
 fn l5_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
     let arena = Arena::new(1 << 24, 0);
     arena.mutate(|mc| {
         let trees = ragwort_common_alloc::Arena::new();
-        let pipeline = crate::Pipeline { backend: &ragwort_bytecode_compiler::Compiler::DEFAULT, options: crate::CompilerOptions::DEFAULT };
+        let pipeline = crate::Pipeline { backend: &LowerOnly, options: crate::CompilerOptions::DEFAULT };
         let f = pipeline.core_to_l5(mc, &trees, &build(mc), &mut crate::ir::Origins::default()).unwrap();
         f.verify().unwrap_or_else(|e| panic!("{e}\n{f}"));
         f.to_string()

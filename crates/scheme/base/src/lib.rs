@@ -26,7 +26,7 @@
 //! characters, however the string was made.
 //!
 //! `(rg/switch index [body ...] ... [else body ...])` runs the clause at position `index`, or the `else` clause if `index` is not
-//! the position of a clause. The VM always jumps to the clause by a table. `match` over three or more variants of an enum does too.
+//! the position of a clause. Compiled code always jumps to the clause by a table. `match` over three or more variants of an enum does too.
 //! So does `case` with three or more keys, when the compiler finds the keys. Fixnum keys that fill at least half of a range pick
 //! the clause by position. Other keys are fixnums, characters, symbols, keywords and strings. One instruction compares the key
 //! with up to eight of them, and looks it up in a table when there are more:
@@ -43,7 +43,7 @@
 //! A transformer is a procedure that takes the syntax object of a macro use and returns syntax.
 //! `syntax-case` destructures a syntax object and `syntax` builds one. `quasisyntax` is a `syntax` template with expressions in
 //! it: `` #`(list #,x #,@xs) ``. `quote-syntax` returns its
-//! argument as a syntax object, unchanged. The expander runs each transformer in a VM machine
+//! argument as a syntax object, unchanged. The expander runs each transformer in the runtime
 //! during expansion. Its
 //! transformer can refer to the names that the module requires. It cannot refer to the module's
 //! own variables, because they are not defined yet when the transformer runs.
@@ -57,7 +57,7 @@
 //! A module can provide a macro that it defines at the top level, and another Scheme module can require it. The names in the macro's
 //! output refer to the bindings of the module that defines the macro, whether or not that module provides them.
 //!
-//! [`load`] loads code as a module. The files of a module form one body. All top-level
+//! [`load_with`] loads code as a module. The files of a module form one body. All top-level
 //! definitions are bound before any expression is expanded, so definitions can refer to each
 //! other in any order and across files. An [`Expander`] expands a module's Scheme files into a
 //! [`ModuleBuilder`](ragwort_common_front::module::ModuleBuilder). Other front ends can add to the
@@ -96,9 +96,8 @@ mod matching;
 mod structs;
 mod transformer;
 
-// The tests compile with the bytecode compiler and run on the VM.
+// The tests load their sources inside the wasm runtime and run them there.
 #[cfg(test)]
-#[cfg(feature = "bytecode")]
 #[path = "tests/base.rs"]
 mod tests;
 
@@ -154,21 +153,6 @@ impl From<CompileError> for Error {
     fn from(error: CompileError) -> Self {
         Error::Compile(error)
     }
-}
-
-/// Builds the module named `name` from the Scheme source in `files`, and expands and compiles each
-/// of its forms with the bytecode compiler, as [`load_with`] does.
-#[cfg(feature = "bytecode")]
-pub fn load<'gc>(
-    mc: &Mutation<'gc>,
-    symbols: Symbols<'gc>,
-    name: &str,
-    printer: Option<&'static PrinterDef>,
-    files: &[&SyntaxSession],
-    implicit: &[Gc<'gc, Module>],
-    resolver: &mut dyn Resolver<'gc>,
-) -> Result<Loaded<'gc>, Error> {
-    load_with(mc, symbols, name, printer, files, implicit, resolver, &ragwort_bytecode_compiler::Compiler::DEFAULT)
 }
 
 /// Builds the module named `name` from the Scheme source in `files`, and expands and compiles each

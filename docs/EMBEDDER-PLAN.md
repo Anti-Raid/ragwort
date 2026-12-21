@@ -8,6 +8,8 @@ It was revised on 2026-12-06, after host functions became intrinsic groups. `Hos
 
 It was revised again on 2026-12-14, when host calls replaced intrinsic groups. Intrinsic groups, `derive(Group)` and embedder intrinsics are gone. An embedder declares host calls with `#[host_call]` and groups them with `#[derive(HostLibrary)]`. A host call is generic over its context, so it runs on the bytecode VM and on wasm. The `ragwort` crate takes them with `hosts!` and `Ragwort::with_hosts`. Call-then replies are dropped: `Reply::CallThen`, `Reply::TryCallThen`, `Machine::pending_call` and `Machine::answer` no longer exist, so step 5a and item 2 of step 4c describe removed code. The crate names in the tables below are the names from before the crates moved to `crates/common`, `crates/bytecode` and `crates/wasm`.
 
+On 2026-12-21 the bytecode VM was deleted, and wasm is the only back end. Steps and tables below that name the VM, images or `crates/bytecode` describe removed code.
+
 ## Decisions already made
 
 - (Replaced on 2026-12-14 by host calls.) **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `#[derive(Group)]` on an enum of its operations: plain Rust `fn`s and a static table. A `PrebuiltModule` lists the tables of its groups (`PrebuiltModule::intrinsics`). Host functions are not closures made at run time.

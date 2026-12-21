@@ -141,7 +141,7 @@ impl Shape {
         Ok((self.required as u8, fixed))
     }
 
-    /// Encodes this parameter shape as an `i64` arity representation stored in `ragwort_bytecode_core::objects::Bytecode`. Without optional parameters, it follows Chez Scheme encoding: `n >= 0` for exactly `n` arguments, and `-(n + 1)` for at least `n` arguments with a rest list. With optional parameters, required and optional counts (16 bits each) and the rest flag are tagged with the high `OPTIONAL` bit, ensuring calls take the general arity-checking path. Returns `None` if counts exceed 16 bits.
+    /// Encodes this parameter shape as an `i64` arity representation stored in compiled procedures. Without optional parameters, it follows Chez Scheme encoding: `n >= 0` for exactly `n` arguments, and `-(n + 1)` for at least `n` arguments with a rest list. With optional parameters, required and optional counts (16 bits each) and the rest flag are tagged with the high `OPTIONAL` bit, ensuring calls take the general arity-checking path. Returns `None` if counts exceed 16 bits.
     pub fn encode(self) -> Option<i64> {
         let required = i64::try_from(self.required).ok()?;
         Some(match (self.optional, self.rest) {

@@ -10,7 +10,6 @@
 //! - The printed text is limited. Its limit is the smallest of the longest string, the room left in the arena's budget, and the text that
 //!   the remaining fuel pays for. Text past the limit fails with out of fuel, out of memory or too long, after whichever limit it hit. The VM
 //!   charges fuel for the bytes printed. So a printer is safe even if it charges nothing itself.
-//! - An image names a printer by [`PrinterDef::name`]. The loader finds it again among the printers it is given. See [`crate::image::Registry`].
 
 use ragwort_common_types::gc::{Gc, Mutation, Value};
 
@@ -25,7 +24,7 @@ pub type DisplayFn = for<'gc> fn(&Mutation<'gc>, Value<'gc>, usize, &mut Fuel, &
 /// A language's printer. It is static, and shared by every arena.
 #[derive(Debug)]
 pub struct PrinterDef {
-    /// The printer's name. An image names the printer by it, so it must differ from the names of other printers.
+    /// The printer's name. It must differ from the names of other printers.
     pub name: &'static str,
     pub display: DisplayFn,
 }

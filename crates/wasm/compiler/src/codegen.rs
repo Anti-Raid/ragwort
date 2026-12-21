@@ -287,45 +287,6 @@ pub enum Constant {
 
 }
 
-/// The data of a library module that ran on the VM, for a runtime that runs code importing it. See
-/// [`library_image`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct LibraryImage {
-    /// The library's name, as a [`Constant::Module`] names it.
-    pub name: String,
-    /// The objects that the items refer to, each after its parts.
-    pub constants: Vec<Constant>,
-    /// One item for each of the library's variables.
-    pub items: Vec<Part>,
-}
-
-/// Copies the variables of `module`, a library that ran on the VM, as data. A variable whose value no constant can hold, such
-/// as a procedure, is `UNDEFINED` in the image, so code that reads it raises `unbound`. Charges compile work for each item.
-pub fn library_image<'gc>(mc: &Mutation<'gc>, library: ragwort_common_types::gc::Gc<'gc, objects::Module>) -> Result<LibraryImage, CompileError> {
-    let name = module_name(mc, library)?;
-    let items = library.items(mc);
-    let mut constants = Constants::new(false);
-    let mut parts = Vec::with_capacity(items.len());
-    for index in 0..items.len() {
-        mc.spend_work(ITEM_WORK)?;
-        let value = items.get(index);
-        if !is_object(value.to_bits()) {
-            parts.push(Part::Bits(value.to_bits()));
-            continue;
-        }
-        // A constant that fails part-way leaves its finished parts in the list, which costs room but changes nothing.
-        match constants.index(mc, value) {
-            Ok(position) => parts.push(Part::Constant(position)),
-            // A VM-run library's module slots legitimately hold VM closures and other values that cannot cross arenas.
-            Err(CompileError::NotYet(_) | CompileError::InvalidIrFound("VM control or host object in L5 constant")) => {
-                parts.push(Part::Bits(Value::UNDEFINED.to_bits()));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(LibraryImage { name, constants: constants.list, items: parts })
-}
-
 /// Returns the name of `module`, a string or a symbol.
 fn module_name<'gc>(mc: &Mutation<'gc>, module: ragwort_common_types::gc::Gc<'gc, objects::Module>) -> Result<String, CompileError> {
     let strings = Strings::new(mc);
@@ -1009,7 +970,7 @@ const LEVEL_WORK: u64 = 16;
 
 /// Returns the items of the site entry of site `site` in `function`: the procedures inlined there, innermost first, then
 /// `function` itself, each as its name, source, offset and arity. See `ragwort_wasm_gc::coroutines::records::debug` and `docs/wasm-abi/compiled-programs-and-loading.md`,
-/// section 4.21. The positions follow the bytecode back end's tables, so tracebacks match.
+/// section 4.21. The positions follow the bytecode back end's old tables, so tracebacks match.
 fn site_levels<'gc>(mc: &Mutation<'gc>, origins: &ir::Origins<'gc>, function: &l5::Function<'_, 'gc>, site: u32) -> Result<Vec<Value<'gc>>, CompileError> {
     let described = function.id.map(|id| origins.get(id)).unwrap_or_default();
     // The code of a top-level form has no lambda ID. Its name is void, so that a traceback can tell it apart from a procedure.
@@ -1251,7 +1212,7 @@ impl Compiled {
     /// Returns the **program value** of the module, which holds it in the arena that compiled it: an immutable vector of a
     /// mark, the module's bytes as a bytevector, an immutable vector of the constants' values in order, `table_size`,
     /// `root`, `slots`, `cells` and `init` (`-1` for `None`). `values` are the constants' values, as the compile made them.
-    /// The arena charges the value's memory, and an image keeps it like any other value.
+    /// The arena charges the value's memory.
     pub fn to_value<'gc>(&self, mc: &Mutation<'gc>, values: &[Value<'gc>]) -> Result<Value<'gc>, CompileError> {
         let bytes = Bytevectors::new(mc).from_slice(&self.bytes).map_err(|_| CompileError::OutOfMemory)?;
         self.program_value(mc, values, bytes.value(mc))

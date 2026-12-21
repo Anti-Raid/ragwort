@@ -1,5 +1,5 @@
 //! The intrinsics of Ragwort: the standard operations that run within one step and call no procedure. See [`Intrinsic`]. The
-//! VM and compiled Wasm both run them. The code of each area is in its own module, and [`Intrinsic`] declares them all.
+//! compiled Wasm runs them. The code of each area is in its own module, and [`Intrinsic`] declares them all.
 //!
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 

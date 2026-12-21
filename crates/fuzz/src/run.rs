@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use ragwort::{Bundle, Error, Limits, Module, ModuleBuilder, Ragwort, SCHEME};
+use ragwort::{Bundle, EngineOptions, Error, Limits, Module, ModuleBuilder, Ragwort, SCHEME};
 
 thread_local! {
     /// The message and position of the last panic of a run on this thread.
@@ -89,7 +89,7 @@ impl Runner {
                 }
             }));
         });
-        let bundle = Ragwort::build_bundle(&[&SCHEME], 64 << 20).expect("Scheme's libraries build");
+        let bundle = Bundle::build(&[&SCHEME], EngineOptions::DEFAULT).expect("Scheme's libraries build");
         Self { bundle: Rc::new(bundle), limits, slow }
     }
 
@@ -127,11 +127,9 @@ impl Runner {
             Ok(_) => ("ok", true, String::new()),
             Err(error @ Error::Compile(_)) => ("compile error", true, error.to_string()),
             Err(error @ Error::Raised { .. }) => ("raised", true, error.to_string()),
-            // The exits of a run out of fuel may not finish, and the runtime is then unusable by design.
-            Err(error @ Error::OutOfFuel) => ("out of fuel", false, error.to_string()),
+            // A run out of fuel ends at once without running its exits, and the runtime stays usable.
+            Err(error @ Error::OutOfFuel) => ("out of fuel", true, error.to_string()),
             Err(error @ Error::OutOfMemory) => ("out of memory", false, error.to_string()),
-            // A panic does not get here, so this is a run out of fuel whose exits did not finish in the cleanup fuel.
-            Err(error @ Error::Poisoned) => ("cleanup out of fuel", false, error.to_string()),
             Err(error) => return Report::new("fault", error.to_string(), Some(Finding::Fault(error.to_string()))),
         };
         if usable {

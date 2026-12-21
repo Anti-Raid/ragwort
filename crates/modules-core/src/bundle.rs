@@ -1,36 +1,20 @@
-//! Prebuilt modules written in Scheme. [`ragwort_common_front::bundle`] builds them into a bundle and shares them between arenas. This module
-//! describes their files and compiles them: [`SchemeLoader`] is the [`Load`] that reads them.
+//! Prebuilt modules written in Scheme. This module describes their files. A runtime loads them from source.
 //!
 //! ```text
-//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], printer: Some(&ragwort_printer_scheme::PRINTER), requires: &[] };
-//!
-//! let bundle = Bundle::build(&SchemeLoader, &[&QUEUE], 64 << 20, &ragwort_bytecode_compiler::Compiler::DEFAULT, Callable::NONE)?;
+//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], printer: None, requires: &[] };
 //! ```
 //!
 //! # Scheme's prebuilt modules
 //!
 //! A Scheme module starts with the forms of the language and with no procedure. The procedures are in the prebuilt modules of
 //! [`scheme::MODULES`], such as `scheme/number` and `scheme/list`, and [`SCHEME`] passes them all on. They are prebuilt modules like any
-//! other in the bundle: each is built once, shared, and loaded into an arena when the arena's code first requires it. So an arena holds
-//! only the parts of the language that its code uses.
+//! other.
 //!
 //! A prebuilt module's own code can use other prebuilt modules without requiring them: it names them in
 //! [`PrebuiltModule::implicit`](ragwort_common_front::bundle::PrebuiltModule::implicit). The `QUEUE` above is written against all of Scheme
 //! in this way. An embedder gives a program the same convenience with [`Source::implicit`](crate::Source::implicit).
 
-use ragwort_common_front::Callable;
-use ragwort_common_front::bundle::{self, Load};
-use ragwort_common_front::module::{Loaded, Resolver};
-use ragwort_common_types::gc::{Gc, Mutation};
-use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_common_core::objects::Module;
-
-use crate::{Located, Source, load_located};
-
-#[cfg(test)]
-#[path = "tests/bundle.rs"]
-mod tests;
+use ragwort_common_front::bundle;
 
 /// One source file of a [`PrebuiltModule`]. `path` names the file in error messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,39 +29,9 @@ impl ModuleFile {
     }
 }
 
-/// A prebuilt module of Scheme files. Its `intrinsics` are the intrinsic groups whose operations its code names with `rg/intr`. Its `printer` is
-/// as in [`Source`].
+/// A prebuilt module of Scheme files. Its `printer` is
+/// as in [`Source`](crate::Source).
 pub type PrebuiltModule = bundle::PrebuiltModule<ModuleFile>;
-
-/// The reason why a build of a bundle with [`SchemeLoader`] failed.
-pub type BundleError = bundle::BundleError<Located>;
-
-/// The [`Load`] for prebuilt modules of Scheme files. It builds each one as [`load_located`] builds a module.
-pub struct SchemeLoader;
-
-impl Load for SchemeLoader {
-    type File = ModuleFile;
-    type Error = Located;
-    const BUILD: &'static str = crate::image::BUILD;
-
-    fn load<'gc>(
-        &self,
-        mc: &Mutation<'gc>,
-        symbols: Symbols<'gc>,
-        prebuilt: &'static PrebuiltModule,
-        callable: Callable,
-        implicit: &[Gc<'gc, Module>],
-        resolver: &mut dyn Resolver<'gc>,
-    ) -> Result<Loaded<'gc>, Located> {
-        let mut sessions = Vec::with_capacity(prebuilt.files.len());
-        for file in prebuilt.files {
-            sessions.push(SyntaxSession::named(mc, file.path, file.text).map_err(|error| Located { error: error.into(), file: None })?);
-        }
-        let files: Vec<&SyntaxSession> = sessions.iter().collect();
-        let source = Source { name: prebuilt.name, callable, printer: prebuilt.printer, files: &files, implicit };
-        load_located(mc, symbols, &source, resolver)
-    }
-}
 
 /// The prebuilt modules that hold Scheme's procedures: one for each entry of [`ragwort_scheme::MODULES`], which lists the files of the prelude
 /// folder. None requires another. A prebuilt module that is written in Scheme names the ones that its code requires:
@@ -164,8 +118,7 @@ pub mod scheme {
     }
 }
 
-/// The prebuilt module `scheme`, which passes on every module of [`scheme::MODULES`]. Code that requires it has every procedure of the language. An arena
-/// that loads it loads them all.
+/// The prebuilt module `scheme`, which passes on every module of [`scheme::MODULES`]. Code that requires it has every procedure of the language.
 pub static SCHEME: PrebuiltModule = PrebuiltModule {
     name: ragwort_scheme::SCHEME.0,
     implicit: &[],

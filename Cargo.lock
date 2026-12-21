@@ -606,83 +606,13 @@ dependencies = [
 name = "ragwort"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-compiler",
- "ragwort-bytecode-vm",
  "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-types",
  "ragwort-modules-core",
- "ragwort-printer-scheme",
  "ragwort-scheme",
  "ragwort-wasm-host",
  "ragwort-wasm-wasmtime",
-]
-
-[[package]]
-name = "ragwort-bytecode-compiler"
-version = "0.1.0"
-dependencies = [
- "bitflags",
- "ragwort-bytecode-core",
- "ragwort-bytecode-intrinsics",
- "ragwort-bytecode-verify",
- "ragwort-bytecode-vm",
- "ragwort-common-alloc",
- "ragwort-common-compiler",
- "ragwort-common-core",
- "ragwort-common-front",
- "ragwort-common-types",
-]
-
-[[package]]
-name = "ragwort-bytecode-core"
-version = "0.1.0"
-dependencies = [
- "ragwort-common-core",
- "ragwort-common-types",
-]
-
-[[package]]
-name = "ragwort-bytecode-intrinsics"
-version = "0.1.0"
-dependencies = [
- "ragwort-bytecode-core",
- "ragwort-bytecode-state",
- "ragwort-common-core",
- "ragwort-common-intrinsics",
- "ragwort-common-types",
-]
-
-[[package]]
-name = "ragwort-bytecode-state"
-version = "0.1.0"
-dependencies = [
- "ragwort-bytecode-core",
- "ragwort-common-core",
- "ragwort-common-intrinsics",
- "ragwort-common-types",
-]
-
-[[package]]
-name = "ragwort-bytecode-verify"
-version = "0.1.0"
-dependencies = [
- "ragwort-bytecode-core",
- "ragwort-common-core",
- "ragwort-common-intrinsics",
- "ragwort-common-types",
-]
-
-[[package]]
-name = "ragwort-bytecode-vm"
-version = "0.1.0"
-dependencies = [
- "bitflags",
- "ragwort-bytecode-core",
- "ragwort-bytecode-intrinsics",
- "ragwort-bytecode-state",
- "ragwort-common-core",
- "ragwort-common-types",
 ]
 
 [[package]]
@@ -697,7 +627,6 @@ name = "ragwort-common-compiler"
 version = "0.1.0"
 dependencies = [
  "bitflags",
- "ragwort-bytecode-compiler",
  "ragwort-common-alloc",
  "ragwort-common-core",
  "ragwort-common-front",
@@ -727,7 +656,6 @@ dependencies = [
 name = "ragwort-common-expander"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-compiler",
  "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-intrinsics",
@@ -739,7 +667,6 @@ dependencies = [
 name = "ragwort-common-front"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-core",
  "ragwort-common-alloc",
  "ragwort-common-core",
  "ragwort-common-intrinsics",
@@ -792,14 +719,13 @@ dependencies = [
 name = "ragwort-modules-core"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-compiler",
- "ragwort-bytecode-vm",
  "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-types",
- "ragwort-printer-scheme",
  "ragwort-reader-scheme",
  "ragwort-scheme",
+ "ragwort-wasm-host",
+ "ragwort-wasm-wasmtime",
 ]
 
 [[package]]
@@ -807,23 +733,11 @@ name = "ragwort-parser-scheme"
 version = "0.1.0"
 
 [[package]]
-name = "ragwort-prebuilt-scheme"
-version = "0.1.0"
-dependencies = [
- "ragwort-bytecode-compiler",
- "ragwort-bytecode-vm",
- "ragwort-common-front",
- "ragwort-common-types",
- "ragwort-modules-core",
- "ragwort-printer-scheme",
-]
-
-[[package]]
 name = "ragwort-printer-scheme"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-vm",
  "ragwort-common-core",
+ "ragwort-common-intrinsics",
  "ragwort-common-types",
  "ragwort-parser-scheme",
 ]
@@ -841,23 +755,20 @@ dependencies = [
 name = "ragwort-scheme"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-compiler",
- "ragwort-bytecode-vm",
  "ragwort-common-core",
  "ragwort-common-expander",
  "ragwort-common-front",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
- "ragwort-printer-scheme",
  "ragwort-reader-scheme",
+ "ragwort-wasm-host",
+ "ragwort-wasm-wasmtime",
 ]
 
 [[package]]
 name = "ragwort-wasm-compiler"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-compiler",
- "ragwort-bytecode-vm",
  "ragwort-common-alloc",
  "ragwort-common-compiler",
  "ragwort-common-core",
@@ -876,8 +787,6 @@ dependencies = [
 name = "ragwort-wasm-gc"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-core",
- "ragwort-bytecode-intrinsics",
  "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-intrinsics",
@@ -893,7 +802,6 @@ dependencies = [
 name = "ragwort-wasm-host"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-vm",
  "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-types",
@@ -918,7 +826,6 @@ dependencies = [
 name = "ragwort-wasm-layout"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-core",
  "ragwort-common-core",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
@@ -928,7 +835,6 @@ dependencies = [
 name = "ragwort-wasm-wasmtime"
 version = "0.1.0"
 dependencies = [
- "ragwort-bytecode-vm",
  "ragwort-common-core",
  "ragwort-common-front",
  "ragwort-common-types",

@@ -59,7 +59,7 @@
 //! `#[host(Type)]`. The entries are numbered in order from 0.
 //!
 //! The generated code names `ragwort::host`, the module of the embedder crate. Inside ragwort, `#[host_call(crate = path)]` and
-//! `#[host_library(crate = path)]` name the module to use in its place, such as `ragwort_bytecode_vm::host`.
+//! `#[host_library(crate = path)]` name the module to use in its place, such as `ragwort_common_core::host`.
 
 use std::any::Any;
 use std::marker::PhantomData;

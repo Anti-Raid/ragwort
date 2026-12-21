@@ -241,8 +241,8 @@ See [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)
 | `gc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Moves to `co` and returns its top record, with `val` to deliver. Raises `not-pending` for a running, closing, waiting, or dead coroutine. |
 | `gc_coroutine_resume_error` | `(co: u64, err: u64) -> i32` | Switches onto pending `co` and raises `err` inside it (4.17). |
 | `gc_coroutine_close` | `(co: u64, renew: u64) -> i32` | Closes `co` (`renew == #f`) or resets it to procedure `renew`, unwinding `after` winders first in `CORO_CLOSING` state (4.17). |
-| `gc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | Host entry resume (`Backend::resume`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain (4.17). |
-| `gc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | Host entry raise (`Backend::raise_in`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain and raises `err` (4.17). |
+| `gc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | Host entry resume (`Wasm::resume`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain (4.17). |
+| `gc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | Host entry raise (`Wasm::raise_in`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain and raises `err` (4.17). |
 | `gc_coroutine_host_yield` | `(values: u64) -> i32` | Parks the running coroutine chain in `CORO_WAITING` and returns `values` through `HostYieldToHost` (4.17). |
 | `gc_coroutine_suspend` | `(val: u64) -> i32` | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val` (rewriting a `HostEntry` record to `YieldToHost`). Raises `no-coroutine` in the main program. |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | Marks the running coroutine dead and returns the resumer's top record with `val`. |

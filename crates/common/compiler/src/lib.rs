@@ -1,6 +1,6 @@
 //! The passes of the micropass compiler that every back end shares: from the `L0` form of a top-level form to the `L5`
-//! control flow graphs of its functions. See [`Pipeline`]. The bytecode back end, `ragwort-bytecode-compiler`, runs them and then
-//! emits bytecode from `L5`; its documentation lists every pass.
+//! control flow graphs of its functions. See [`Pipeline`]. The wasm back end, `ragwort-wasm-compiler`, runs them and then
+//! emits wasm from `L5`.
 //!
 //! This crate is internal and has no stable API. Embedders use the `ragwort` crate.
 

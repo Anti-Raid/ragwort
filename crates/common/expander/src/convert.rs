@@ -134,7 +134,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     }
 
     /// Returns the binding value for the syntax object of the identifier `id`, or `None` if `id` is ambiguous.
-    /// `free-identifier=?` in `ragwort_bytecode_vm` compares these values.
+    /// `free-identifier=?` compares these values.
     ///
     /// - The value of a keyword is the identifier's symbol. The value of a core form is the form's index in [`CoreForm::ALL`](crate::forms::CoreForm::ALL) as a fixnum.
     /// - A [`Stamp::Named`] binding has a mutable vector of two items: the module that binds the name, and the name. For a name of the module being

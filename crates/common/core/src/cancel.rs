@@ -1,9 +1,9 @@
-//! Cooperative cancellation for a running `ragwort_bytecode_vm::Machine`.
+//! Cooperative cancellation for a running program.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Thread-safe cancellation flag for a `ragwort_bytecode_vm::Machine`.
+/// Thread-safe cancellation flag for a running program.
 ///
 /// Checked at the start of each `Machine::run` slice, never inside the inner
 /// dispatch loop, so cancellation takes effect within one fuel slice with zero hot-loop overhead.

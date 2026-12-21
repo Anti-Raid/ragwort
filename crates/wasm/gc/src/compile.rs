@@ -295,9 +295,6 @@ impl BackendCompile for LiveBackend {
         crate::coroutines::records::debug::program_of(mc, procedure)
     }
 
-    fn image_types(&self) -> ragwort_common_front::image::Types {
-        ragwort_common_front::image::Types::default()
-    }
 
     fn object_kinds(&self) -> &'static [Kind] {
         &crate::KINDS
@@ -384,7 +381,7 @@ impl<'gc> Resolver<'gc> for TableResolver<'gc> {
 
 /// Returns `(#nil . error)` for a read, expand or compile error of the module named `name` from `session`: an error object
 /// of kind `syntax` whose message says what went wrong and whose irritants are the name, line and column where it starts,
-/// or the name alone when the error has no position. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
+/// then the byte offsets where its source starts and ends, or the name alone when the error has no position. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
 fn load_error<'gc>(mc: &Mutation<'gc>, error: &Error, name: &str, session: &SyntaxSession) -> Result<u64, i32> {
     let (message, start, end) = match error {
         Error::Read(error) => (error.kind.to_string(), error.start, error.end),
@@ -397,7 +394,7 @@ fn load_error<'gc>(mc: &Mutation<'gc>, error: &Error, name: &str, session: &Synt
     if start != 0 || end != 0 {
         let source = session.source(mc).map_err(|_| ERR_INVALID_ARG)?;
         if let Some(location) = source.location(mc, start) {
-            for number in [location.line, location.column] {
+            for number in [location.line, location.column, start, end] {
                 irritants.push(Value::fixnum(i64::from(number)).ok_or(crate::ERR_OUT_OF_BOUNDS)?);
             }
         }

@@ -55,12 +55,14 @@ pub struct HostState {
     pub(crate) broken: Option<String>,
     /// How many callbacks of host calls the state is nested in. See [`MAX_NESTED`].
     pub(crate) nested: u8,
+    /// The most callbacks that may nest: [`MAX_NESTED`] or less. See [`crate::WasmRuntime::set_max_nested`].
+    pub(crate) max_nested: u8,
     /// The token that the host cancels runs with. A run checks it at each pause and ends with [`Fault::Cancelled`] once it
     /// is cancelled. See [`crate::WasmRuntime::set_cancel_token`].
     pub(crate) cancel: Option<ragwort_common_core::CancelToken>,
 }
 
-/// How deep host calls may call back into the runtime, as on the VM (`ragwort_bytecode_vm::host::MAX_NESTED`). Each level
+/// How deep host calls may call back into the runtime. Each level
 /// holds a native frame of the host and of the engine, so the limit keeps untrusted scripts from exhausting the native stack.
 pub const MAX_NESTED: u8 = 8;
 
@@ -86,15 +88,16 @@ impl HostState {
             programs: Vec::new(),
             broken: None,
             nested: 0,
+            max_nested: MAX_NESTED,
             cancel: None,
         }
     }
 
     /// Moves the state out for a callback of a host call, and leaves a stand-in that refuses every use. The state that it
     /// returns is one level deeper and not running, so the callback can start a run. Fails with [`Fault::OutOfRange`] past
-    /// [`MAX_NESTED`], as on the VM. [`HostState::take_back`] undoes it with the `bool` that it returns.
+    /// the state's limit, at most [`MAX_NESTED`]. [`HostState::take_back`] undoes it with the `bool` that it returns.
     pub fn lend(&mut self) -> Result<(HostState, bool), Fault> {
-        if self.nested >= MAX_NESTED {
+        if self.nested >= self.max_nested {
             return Err(Fault::OutOfRange);
         }
         let mut stand_in = HostState::new();

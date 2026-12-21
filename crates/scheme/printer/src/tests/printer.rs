@@ -6,10 +6,9 @@ use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::{SyntaxMeta, SyntaxSpan};
 use ragwort_common_types::table::Tables;
 use ragwort_common_types::vector::Vectors;
-use ragwort_bytecode_vm::{Intrinsic, Run};
+use ragwort_common_intrinsics::{CommonBackend, Intrinsic};
 
 use super::*;
-use ragwort_bytecode_vm::structs::Structs;
 
 fn with<R>(f: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
     let arena = Arena::new(1 << 24, 0);
@@ -30,11 +29,11 @@ fn text<'gc>(mc: &Mutation<'gc>, s: &str) -> Value<'gc> {
 }
 
 fn write<'gc>(mc: &Mutation<'gc>, v: Value<'gc>) -> String {
-    to_string(mc, v, Mode::Write, usize::MAX).unwrap()
+    to_string_with(mc, NoCode, v, Mode::Write, usize::MAX).unwrap()
 }
 
 fn display<'gc>(mc: &Mutation<'gc>, v: Value<'gc>) -> String {
-    to_string(mc, v, Mode::Display, usize::MAX).unwrap()
+    to_string_with(mc, NoCode, v, Mode::Display, usize::MAX).unwrap()
 }
 
 #[test]
@@ -92,7 +91,7 @@ fn lists_vectors_and_bytevectors_nest() {
 }
 
 fn run<'gc>(mc: &Mutation<'gc>, op: Intrinsic, args: &[Value<'gc>]) -> Value<'gc> {
-    op.run(mc, args, &mut ragwort_bytecode_vm::Fuel { run: u64::MAX, rest: 0 }).unwrap()
+    op.run_outside::<CommonBackend>(mc, args, &mut ragwort_common_core::Fuel { run: u64::MAX, rest: 0 }).unwrap()
 }
 
 #[test]
@@ -165,7 +164,7 @@ fn output_stops_at_the_limit() {
             v = pairs.list(&[v, v]).unwrap();
         }
         let mut out = String::from("> ");
-        assert_eq!(print(mc, v, Mode::Write, 1000, &mut out), Err(PrintError::TooLong));
+        assert_eq!(print_with(mc, NoCode, v, Mode::Write, 1000, &mut out), Err(PrintError::TooLong));
         assert_eq!(out, "> ");
         // A labelled vector is walked only once, on whatever path it is reached.
         let big = Vectors::new(mc).make(100, pairs.list(&[number(mc, "7")]).unwrap()).unwrap();
@@ -174,30 +173,30 @@ fn output_stops_at_the_limit() {
         for _ in 0..10 {
             many = pairs.list(&[many, many]).unwrap();
         }
-        assert!(to_string(mc, many, Mode::Write, 20_000).unwrap().ends_with("#0#) (#0# #0#))))))))))"));
+        assert!(to_string_with(mc, NoCode, many, Mode::Write, 20_000).unwrap().ends_with("#0#) (#0# #0#))))))))))"));
         // The walk can succeed and the text can still be too long.
         let long = text(mc, &"x".repeat(2000));
-        assert_eq!(to_string(mc, pairs.list(&[long]).unwrap(), Mode::Display, 1000), Err(PrintError::TooLong));
-        assert_eq!(to_string(mc, number(mc, "12345"), Mode::Write, 4), Err(PrintError::TooLong));
-        assert_eq!(to_string(mc, number(mc, "12345"), Mode::Write, 5).unwrap(), "12345");
+        assert_eq!(to_string_with(mc, NoCode, pairs.list(&[long]).unwrap(), Mode::Display, 1000), Err(PrintError::TooLong));
+        assert_eq!(to_string_with(mc, NoCode, number(mc, "12345"), Mode::Write, 4), Err(PrintError::TooLong));
+        assert_eq!(to_string_with(mc, NoCode, number(mc, "12345"), Mode::Write, 5).unwrap(), "12345");
         // A single long string or bytevector is cut off just past the limit. It is not written in full first.
         let huge = text(mc, &"y".repeat(100_000));
         let bytes = Bytevectors::new(mc).immutable_from_slice(&[7; 100_000]).unwrap().value(mc);
         for (value, mode) in [(huge, Mode::Write), (huge, Mode::Display), (bytes, Mode::Write)] {
             let mut out = String::new();
-            assert_eq!(print(mc, value, mode, 50, &mut out), Err(PrintError::TooLong));
+            assert_eq!(print_with(mc, NoCode, value, mode, 50, &mut out), Err(PrintError::TooLong));
             assert!(out.len() > 50 && out.len() < 200, "{}", out.len());
         }
-        assert_eq!(to_string(mc, text(mc, "abc"), Mode::Display, 3).unwrap(), "abc");
-        assert_eq!(to_string(mc, text(mc, "abc"), Mode::Write, 5).unwrap(), "\"abc\"");
-        assert_eq!(to_string(mc, text(mc, "abcd"), Mode::Display, 3), Err(PrintError::TooLong));
+        assert_eq!(to_string_with(mc, NoCode, text(mc, "abc"), Mode::Display, 3).unwrap(), "abc");
+        assert_eq!(to_string_with(mc, NoCode, text(mc, "abc"), Mode::Write, 5).unwrap(), "\"abc\"");
+        assert_eq!(to_string_with(mc, NoCode, text(mc, "abcd"), Mode::Display, 3), Err(PrintError::TooLong));
         // The walk that finds cycles stops at the limit too.
         let mut wide = Value::NULL;
         for _ in 0..500 {
             wide = pairs.cons(pairs.list(&[number(mc, "1")]).unwrap(), wide).unwrap().value(mc);
         }
-        assert_eq!(to_string(mc, wide, Mode::Write, 100), Err(PrintError::TooLong));
-        assert!(to_string(mc, wide, Mode::Write, 10_000).is_ok());
+        assert_eq!(to_string_with(mc, NoCode, wide, Mode::Write, 100), Err(PrintError::TooLong));
+        assert!(to_string_with(mc, NoCode, wide, Mode::Write, 10_000).is_ok());
     });
 }
 

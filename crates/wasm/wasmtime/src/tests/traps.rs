@@ -6,13 +6,13 @@ use std::cell::RefCell;
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::HostLibrary;
 use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_front::{Backend, Callable, Ran};
+use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_modules_core::{Source, load_with};
 use ragwort_wasm_compiler::codegen::Compiled;
-use ragwort_wasm_host::{HostDispatch, LoadError, Wasm, WasmHostLib, WasmRuntime};
+use ragwort_wasm_host::{HostDispatch, LoadError, Ran, Wasm, WasmHostLib, WasmRuntime};
 
 use super::*;
 

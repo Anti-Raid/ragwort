@@ -1,5 +1,5 @@
 //! Shared compiler front end. Language front ends construct [`Core`] forms, which this crate lowers
-//! to [`L0`](ir::l0) for a [`Backend`] to compile.
+//! to [`L0`](ir::l0) for a [`BackendCompile`] to compile.
 //!
 //! - [`Core`]: Surface AST produced by language front ends, prior to name resolution.
 //! - [`module`]: Incremental module construction via [`ModuleBuilder`](module::ModuleBuilder).
@@ -8,12 +8,10 @@
 //! - `params`: Desugars optional parameters into plain `L0`.
 //! - [`template`]: Inline templates that the compiler makes and integrates, and that interfaces store.
 //! - [`ir`]: The `L0` IR table, origin names, and source site metadata.
-//! - [`image`]: Serialization and loading of initialized modules across arenas.
-//! - [`bundle`]: modules built ahead of time, shared between arenas and loaded on demand via [`Load`](bundle::Load).
+//! - [`bundle`]: modules declared ahead of time, which a runtime loads from source.
 
 pub mod backend;
 pub mod hash;
-pub mod image;
 pub mod ir;
 pub mod bundle;
 mod lower;
@@ -35,7 +33,7 @@ use ragwort_common_core::host::{HostDef, HostFlags};
 use ragwort_common_core::{ExpectedArity, MachineOp, Request, Traits};
 use ragwort_common_intrinsics::{Intrinsic, Needs};
 
-pub use backend::{Backend, BackendCompile, Ran};
+pub use backend::BackendCompile;
 
 #[cfg(test)]
 #[path = "tests/callable.rs"]
@@ -406,7 +404,7 @@ pub enum Core<'gc> {
     Ref(Place),
     If(Box<Core<'gc>>, Box<Core<'gc>>, Box<Core<'gc>>),
     /// `Switch(index, arms, default)`: if `index` evaluates to fixnum `k` within `0..arms.len()`,
-    /// evaluates `arms[k]`; otherwise evaluates `default`. Compiled to a jump table via [`Op::Switch`](ragwort_bytecode_core::Op::Switch).
+    /// evaluates `arms[k]`; otherwise evaluates `default`. Compiled to a jump table.
     Switch(Box<Core<'gc>>, Vec<Core<'gc>>, Box<Core<'gc>>),
     /// Parallel lexical bindings: none of the bound `Var`s are in scope within the initialization expressions.
     Let(Vec<(Var, Core<'gc>)>, Box<Core<'gc>>),
@@ -614,10 +612,6 @@ pub enum CompileError {
     TooManyConstants,
     /// Attempted to access a variable slot not present in the target module.
     UnknownSlot(u32),
-    /// A function needs more frame registers than are available. Its optional parameters do not fit in the parameter registers, its parameter counts cannot be encoded, or a group of mutually recursive closures is larger than the scratch registers.
-    TooManyRegisters,
-    /// A host function call supplied more arguments than can fit into an execution frame.
-    TooManyArguments,
     /// An import is referenced where it cannot be used as a value.
     Import(module::Unusable),
     /// A host call has the name of a standard primitive or of an earlier host call. See [`Callable::clash`].
@@ -637,9 +631,6 @@ pub enum CompileError {
     Unexpanded,
     /// Internal error: a back end received IR that violates a compiler invariant. The text names the violation.
     InvalidIrFound(&'static str),
-    /// Internal error: the bytecode check found `problem` at instruction `pc` of code that a back end made. `operand` is the number
-    /// the problem is about, such as a register.
-    Unverified { pc: u32, problem: &'static str, operand: Option<u32> },
     OutOfMemory,
     /// The compile used up its work allowance. See [`Mutation::spend_work`].
     OutOfFuel,
@@ -715,12 +706,8 @@ impl fmt::Display for CompileError {
             Self::Arity { prim: Prim::Slot(_, slot), expected, got } => write!(formatter, "wrong number of arguments to module variable {slot} ({expected}, got {got})"),
             Self::TooManyConstants => write!(formatter, "too many constants (exceeds 2^32)"),
             Self::UnknownSlot(slot) => write!(formatter, "module variable {slot} does not exist"),
-            Self::TooManyRegisters => write!(formatter, "too many parameters or mutually recursive procedures: they do not fit in the frame's registers"),
-            Self::TooManyArguments => write!(formatter, "too many arguments for host call frame"),
             Self::Unexpanded => write!(formatter, "internal error: a back end got optional parameters that were not expanded"),
             Self::InvalidIrFound(problem) => write!(formatter, "internal error: invalid IR ({problem})"),
-            Self::Unverified { pc, problem, operand: Some(operand) } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem} ({operand})"),
-            Self::Unverified { pc, problem, operand: None } => write!(formatter, "internal error: bad bytecode at instruction {pc}: {problem}"),
             Self::OutOfMemory => write!(formatter, "out of memory"),
             Self::OutOfFuel => write!(formatter, "out of fuel"),
             Self::TooLarge => write!(formatter, "code too large: the compiler needs more memory than the heap limit allows"),

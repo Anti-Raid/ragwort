@@ -191,34 +191,6 @@ impl ListsArea {
             Intrinsic::Memq => ListsArea::find(mc, Same::Eq, false, operands.get(0), operands.get(1), fuel)?,
             Intrinsic::Memv => ListsArea::find(mc, Same::Eqv, false, operands.get(0), operands.get(1), fuel)?,
             Intrinsic::Member => ListsArea::find(mc, Same::Equal, false, operands.get(0), operands.get(1), fuel)?,
-            Intrinsic::Caar => operands.get(0).car(mc)?.car(mc)?,
-            Intrinsic::Cadr => operands.get(0).cdr(mc)?.car(mc)?,
-            Intrinsic::Cdar => operands.get(0).car(mc)?.cdr(mc)?,
-            Intrinsic::Cddr => operands.get(0).cdr(mc)?.cdr(mc)?,
-            Intrinsic::Caaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?,
-            Intrinsic::Caadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?,
-            Intrinsic::Cadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?,
-            Intrinsic::Caddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?,
-            Intrinsic::Cdaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?,
-            Intrinsic::Cdadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?,
-            Intrinsic::Cddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?,
-            Intrinsic::Cdddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?,
-            Intrinsic::Caaaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?.car(mc)?,
-            Intrinsic::Caaadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?.car(mc)?,
-            Intrinsic::Caadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?.car(mc)?,
-            Intrinsic::Caaddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?.car(mc)?,
-            Intrinsic::Cadaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?.car(mc)?,
-            Intrinsic::Cadadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?.car(mc)?,
-            Intrinsic::Caddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?.car(mc)?,
-            Intrinsic::Cadddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?.car(mc)?,
-            Intrinsic::Cdaaar => operands.get(0).car(mc)?.car(mc)?.car(mc)?.cdr(mc)?,
-            Intrinsic::Cdaadr => operands.get(0).cdr(mc)?.car(mc)?.car(mc)?.cdr(mc)?,
-            Intrinsic::Cdadar => operands.get(0).car(mc)?.cdr(mc)?.car(mc)?.cdr(mc)?,
-            Intrinsic::Cdaddr => operands.get(0).cdr(mc)?.cdr(mc)?.car(mc)?.cdr(mc)?,
-            Intrinsic::Cddaar => operands.get(0).car(mc)?.car(mc)?.cdr(mc)?.cdr(mc)?,
-            Intrinsic::Cddadr => operands.get(0).cdr(mc)?.car(mc)?.cdr(mc)?.cdr(mc)?,
-            Intrinsic::Cdddar => operands.get(0).car(mc)?.cdr(mc)?.cdr(mc)?.cdr(mc)?,
-            Intrinsic::Cddddr => operands.get(0).cdr(mc)?.cdr(mc)?.cdr(mc)?.cdr(mc)?,
             Intrinsic::Length => {
                 let len = Pairs::new(mc).list_len(operands.get(0)).ok_or(Fault::WrongType)?;
                 i64::try_from(len).ok().and_then(Value::fixnum).ok_or(Fault::OutOfRange)?
@@ -235,26 +207,6 @@ impl ListsArea {
             Intrinsic::Assoc => ListsArea::find(mc, Same::Equal, true, operands.get(0), operands.get(1), fuel)?,
             _ => return Err(Fault::Malformed),
         })
-    }
-
-    /// Splits a composite accessor such as `cadr` whose argument is a new pair into calls of `car` and `cdr`: `(cadr x)` is
-    /// `(car (cdr x))`. The compiler then takes the parts of the pair.
-    pub(crate) fn cxr<'gc>(call: &mut Simplify<'_, 'gc>) -> Option<Rewrite<'gc>> {
-        if !call.made_by(0, Intrinsic::Cons) {
-            return None;
-        }
-        let path = call.callee().name().strip_prefix('c')?.strip_suffix('r')?;
-        let mut rewrite = Rewrite::new();
-        let mut part = rewrite.arg(0);
-        for letter in path.bytes().rev() {
-            let step = if letter == b'a' {
-                Intrinsic::Car
-            } else {
-                Intrinsic::Cdr
-            };
-            part = rewrite.call(step, &[part]);
-        }
-        Some(rewrite)
     }
 
     /// `(car (cons x y))` is `x`.

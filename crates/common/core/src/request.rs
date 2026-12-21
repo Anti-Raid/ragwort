@@ -1,7 +1,6 @@
 //! VM runtime requests that alter control flow, invoke procedures, or manipulate continuations,
 //! requiring execution by the outer VM loop. A request reads argument registers from the caller's
-//! frame, reifies the return continuation onto the chain, and executes, producing a `ragwort_bytecode_vm::machine::Then`
-//! directive. Dynamic state queries that only inspect task state without modifying continuations (such
+//! frame, reifies the return continuation onto the chain, and executes. Dynamic state queries that only inspect task state without modifying continuations (such
 //! as `mark-value`) are handled directly by the inner loop as
 //! [machine operations](crate::MachineOp).
 //!
@@ -22,17 +21,15 @@ named! {
         /// in registers.
         Apply = "apply",
         /// `(receive consumer producer arg ...)`: calls `producer` with `arg ...`, then calls `consumer`
-        /// with the values it returned. The compiler emits a call followed by
-        /// `ragwort_bytecode_core::Op::CallReceived` for it. The request itself runs only when its
+        /// with the values it returned. The compiler emits the call itself. The request itself runs only when its
         /// arguments are spread from a list.
         Receive = "receive",
         /// `(collect producer arg ...)`: calls `producer` with `arg ...` and returns the values it
-        /// returned as one list. The compiler emits a call followed by
-        /// `ragwort_bytecode_core::Op::LoadValues` for it, as it does for `receive`.
+        /// returned as one list. The compiler emits the call itself, as it does for `receive`.
         Collect = "collect",
         /// `(take-values count producer arg ...)`: calls `producer` with `arg ...` and takes exactly `count` values from it. Only
         /// the compiler makes it, as the value of a hidden variable, and `Intrinsic::Taken` reads each value. It never runs
-        /// as a request: the compiler emits a call followed by `ragwort_bytecode_core::Op::TakeValues`.
+        /// as a request.
         Take = "take-values",
         /// `(with-mark key value f arg ...)`: invokes `f` with arguments `arg ...`, attaching a continuation
         /// mark pairing `key` with `value` to the call's continuation. In tail position, replaces any existing
@@ -54,8 +51,7 @@ named! {
         /// only a second call of `k` fails, not a call after a return.
         CallOneShot = "call/1cc",
         /// `(raise obj)`: raises `obj`. The innermost guard catches it. If no guard does, executes all dynamic-wind `after` thunks;
-        /// for coroutines, fails the coroutine and reraises in its resumer; for the root task, terminates with
-        /// `ragwort_bytecode_vm::Outcome::Raised`.
+        /// for coroutines, fails the coroutine and reraises in its resumer; for the root task, ends the run with the raised value.
         Raise = "raise",
         /// `(co/resume co arg ...)`: resumes pending coroutine `co` until it yields, finishes, or raises an
         /// unhandled exception. Passes `arg ...` to initialize the coroutine procedure or as the return values
@@ -63,8 +59,7 @@ named! {
         /// reraises the unhandled condition at the call site.
         Resume = "co/resume",
         /// `(co/yield v ...)`: suspends the active coroutine and returns values `v ...` from the enclosing
-        /// `co/resume`. If invoked in the root task, terminates execution with
-        /// `ragwort_bytecode_vm::Outcome::Yielded`. When resumed, returns the arguments passed to
+        /// `co/resume`. If invoked in the root task, raises an error. When resumed, returns the arguments passed to
         /// `co/resume`.
         Yield = "co/yield",
         /// `(co/resume-error co obj)`: resumes pending coroutine `co` by raising `obj` inside it, at the

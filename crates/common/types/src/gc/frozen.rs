@@ -5,13 +5,6 @@
 //! that is set once. Only `Arena::finish` empties the slots of the values that a collection found dead, and it borrows the arena mutably.
 //! So the borrow checker rules out a reference that outlives its value.
 //!
-//! # Shared values
-//!
-//! An arena that loads an [image template](crate::gc::image::Template) holds the template's frozen values without copies of them: its table
-//! refers to the template's list of values, which every such arena shares. An arena can hold many such lists, one for each template that it
-//! loaded. The id of a shared value has the `SHARED` bit set, and holds the number of the list and the value's position in it. A shared
-//! value is not freed while the arena lives, even when no object holds it any more. It takes none of the arena's memory, so nothing is lost.
-//!
 //! A frozen value is live while a live object holds it. Tracing finds these values. A minor collection
 //! frees the values created since the last collection that no surviving object holds. A major collection
 //! frees every value that no live object holds.
@@ -19,7 +12,6 @@
 use std::any::Any;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::marker::PhantomData;
-use std::rc::Rc;
 
 use crate::gc::budget::Budget;
 use crate::gc::{Brand, OutOfMemory};
@@ -104,31 +96,11 @@ impl<T> FrozenRef<'_, T> {
     }
 }
 
-/// The bit of an id that says that the value is a shared one. The bits below it hold the number of the value's list, and the lowest
-/// `POSITION_BITS` bits the position of the value in the list.
-const SHARED: usize = 1 << 31;
-const POSITION_BITS: u32 = 20;
-/// The lists of shared values are kept in groups of this many, and there are this many groups. A group is allocated when its first list is added.
-const GROUP: usize = 32;
-
-/// One group of lists of shared values.
-type Group = [OnceCell<Rc<[Shared]>>; GROUP];
-
-/// A frozen value that arenas share, with the bytes that each of them is charged for it.
-pub(crate) struct Shared {
-    pub(crate) value: Box<dyn Any>,
-    pub(crate) cost: usize,
-}
+/// One more than the highest id: a field holds the id plus one in 32 bits.
+const IDS: usize = 1 << 31;
 
 /// The table of frozen values. It is made of chunks that are allocated as they are needed, so a slot never moves.
 pub(crate) struct FrozenTable {
-    /// The lists of values that the arena shares with others: one for each template that it loaded, in groups of `GROUP`.
-    shared: [OnceCell<Box<Group>>; GROUP],
-    /// The number of lists in `shared`.
-    lists: Cell<usize>,
-    /// The number of the shared values, and the bytes charged for them.
-    shared_count: Cell<usize>,
-    shared_cost: Cell<usize>,
     chunks: Box<[OnceCell<Box<[Slot]>>]>,
     /// One past the highest id handed out.
     next: Cell<usize>,
@@ -152,14 +124,10 @@ pub(crate) struct FrozenTable {
 impl FrozenTable {
     /// Creates a table with room for as many values as `limit` bytes can pay for.
     pub(crate) fn new(limit: usize) -> Self {
-        // The id of one of the arena's own values is the number of its slot, which must not reach the `SHARED` bit.
-        let room = (limit / FROZEN_COST).clamp(LARGEST, SHARED - 1);
+        // The id of a value is the number of its slot.
+        let room = (limit / FROZEN_COST).clamp(LARGEST, IDS - 1);
         let (last, _) = place(room - 1);
         Self {
-            shared: [const { OnceCell::new() }; GROUP],
-            lists: Cell::new(0),
-            shared_count: Cell::new(0),
-            shared_cost: Cell::new(0),
             chunks: (0..=last).map(|_| OnceCell::new()).collect(),
             room,
             next: Cell::new(0),
@@ -170,16 +138,6 @@ impl FrozenTable {
             live: Cell::new(0),
             young_bytes: Cell::new(0),
         }
-    }
-
-    /// Returns the shared value with the id `id`, or `None` if the id is of one of the arena's own values or of no value.
-    #[inline]
-    fn shared(&self, id: usize) -> Option<&Shared> {
-        if id & SHARED == 0 {
-            return None;
-        }
-        let (list, position) = ((id & !SHARED) >> POSITION_BITS, id & ((1 << POSITION_BITS) - 1));
-        self.shared.get(list / GROUP)?.get()?[list % GROUP].get()?.get(position)
     }
 
     /// Returns the arena's own slot with the number `number`, or `None` if its chunk has not been allocated.
@@ -193,43 +151,7 @@ impl FrozenTable {
     #[inline]
     pub(crate) fn get<T: Any>(&self, word: u64) -> Option<&T> {
         let id = (word as u32).checked_sub(1)? as usize;
-        if id & SHARED != 0 {
-            return self.shared(id)?.value.downcast_ref();
-        }
         self.own(id)?.value.get()?.downcast_ref()
-    }
-
-    /// Returns the value that the frozen field word `word` refers to, whatever its type, and the bytes charged for it.
-    pub(crate) fn any(&self, word: u64) -> Option<(&dyn Any, usize)> {
-        let id = (word as u32).checked_sub(1)? as usize;
-        if id & SHARED != 0 {
-            let shared = self.shared(id)?;
-            return Some((&*shared.value, shared.cost));
-        }
-        let slot = self.own(id)?;
-        Some((&**slot.value.get()?, slot.cost.get()))
-    }
-
-    /// Adds `shared` to the lists of values that the arena shares with others, and charges the arena for the values. Returns the id of
-    /// the first value. The ids of the others follow it in order. Returns `None` if the arena holds as many lists as it can, or if the list
-    /// is too long.
-    pub(crate) fn share(&self, budget: &Budget, shared: &Rc<[Shared]>) -> Result<Option<u32>, OutOfMemory> {
-        let list = self.lists.get();
-        if list >= GROUP * GROUP || shared.len() > 1 << POSITION_BITS {
-            return Ok(None);
-        }
-        let cost = shared.iter().fold(0usize, |total, value| total.saturating_add(value.cost));
-        budget.count_allocation()?;
-        budget.ensure(cost)?;
-        let group = self.shared[list / GROUP].get_or_init(|| Box::new([const { OnceCell::new() }; GROUP]));
-        if group[list % GROUP].set(shared.clone()).is_err() {
-            unreachable!("the next list of shared values is not set yet");
-        }
-        budget.force(cost);
-        self.lists.set(list + 1);
-        self.shared_count.set(self.shared_count.get() + shared.len());
-        self.shared_cost.set(self.shared_cost.get() + cost);
-        Ok(Some((SHARED | list << POSITION_BITS) as u32))
     }
 
     pub(crate) fn alloc<T: Any>(&self, budget: &Budget, marked: bool, value: T, owned: usize) -> Result<u32, OutOfMemory> {
@@ -269,12 +191,10 @@ impl FrozenTable {
         Ok(slot as u32)
     }
 
-    /// Marks the value that the frozen field word `word` refers to. A shared value needs no mark.
+    /// Marks the value that the frozen field word `word` refers to.
     pub(crate) fn mark(&self, word: u64) {
         let Some(id) = (word as u32).checked_sub(1) else { return };
-        if id as usize & SHARED == 0
-            && let Some(slot) = self.own(id as usize)
-        {
+        if let Some(slot) = self.own(id as usize) {
             slot.marked.set(true);
         }
     }
@@ -352,12 +272,12 @@ impl FrozenTable {
     /// Returns the bytes charged for the values not yet freed.
     #[cfg(test)]
     pub(crate) fn charged(&self) -> usize {
-        self.chunks.iter().filter_map(OnceCell::get).flat_map(|chunk| chunk.iter()).map(|slot| slot.cost.get()).sum::<usize>() + self.shared_cost.get()
+        self.chunks.iter().filter_map(OnceCell::get).flat_map(|chunk| chunk.iter()).map(|slot| slot.cost.get()).sum::<usize>()
     }
 
-    /// Returns the bytes charged for the old values and for the shared values.
+    /// Returns the bytes charged for the old values.
     pub(crate) fn live(&self) -> usize {
-        self.live.get() + self.shared_cost.get()
+        self.live.get()
     }
 
     /// Returns the bytes charged for the values created since the last collection.
@@ -365,9 +285,9 @@ impl FrozenTable {
         self.young_bytes.get()
     }
 
-    /// Returns the number of values that the arena holds: its own values not yet freed, and the shared values.
+    /// Returns the number of values that the arena holds and has not freed yet.
     pub(crate) fn count(&self) -> usize {
-        self.next.get() - self.free.borrow().len() + self.shared_count.get()
+        self.next.get() - self.free.borrow().len()
     }
 
     /// Returns the bytes that the table and its lists take, beyond the charges of the values themselves.

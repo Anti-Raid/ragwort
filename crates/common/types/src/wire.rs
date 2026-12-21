@@ -1,5 +1,5 @@
-//! A plain binary format for the values that an image stores outside the arena, such as a
-//! function's instructions. See [`crate::gc::image`] for the image itself.
+//! A plain binary format for values kept as bytes outside the arena, such as the shapes of
+//! `syntax-case` patterns.
 //!
 //! A type that can be serialized implements [`Wire`]. `#[derive(Wire)]` generates the
 //! implementation for a struct or an enum whose fields all implement [`Wire`]:
@@ -21,8 +21,8 @@
 //!
 //! The format is not self-describing: the bytes do not record their type. A reader must read
 //! the same types that were written, and the same build must have written them. To check this,
-//! [`Wire::SHAPE`] changes when a type's fields change, and an image is stamped with the shapes
-//! of the types it holds. A derived shape mixes in the shapes of its field types transitively.
+//! [`Wire::SHAPE`] changes when a type's fields change, so bytes can be stamped with the shapes
+//! of the types they hold. A derived shape mixes in the shapes of its field types transitively.
 //! It skips a field whose type names the type itself, which would otherwise be a cycle in const
 //! evaluation.
 

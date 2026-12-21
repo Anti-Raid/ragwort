@@ -980,7 +980,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.block(BlockType::Result(ValType::I64));
         self.convention.paths.push(code, &self.locals_of(args));
         code.i32_const(kind).i32_const(args.len() as i32);
-        // A spread request in tail position keeps the frame that made it, as the bytecode back end does; another replaces it.
+        // A spread request in tail position keeps the frame that made it, as the bytecode back end did; another replaces it.
         let position = if !tail || spread {
             self.site_position()
         } else {

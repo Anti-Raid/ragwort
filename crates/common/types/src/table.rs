@@ -134,7 +134,6 @@
 
 use std::any::Any;
 use std::cell::{Ref, RefCell};
-use std::collections::HashMap;
 use std::hash::Hasher;
 
 use crate::Error;
@@ -315,8 +314,8 @@ impl<'gc> Shape<'gc> {
 
     /// Returns whether a weak reference that a collection counts in [`crate::gc::Arena::hint_changes`] holds `self` or a
     /// shape that keeps `self` alive: a frozen twin through its shape, a meta twin through its plain shape's list, and a plain
-    /// shape through its parent's list of children, up to the arena's root shape. A shape of an image whose tree is not the
-    /// arena's, or that its parent does not list, is not held.
+    /// shape through its parent's list of children, up to the arena's root shape. A shape that its parent does not list is
+    /// not held.
     fn is_held(self, mc: &Mutation<'gc>) -> Result<bool, Error> {
         let mut shape = self;
         if let Some(thawed) = shape.0.thawed(mc) {
@@ -2802,118 +2801,6 @@ impl<'gc> Parts<'gc> {
     fn link(self, mc: &Mutation<'gc>, hash: u64, entry: usize) {
         link(mc, self.index, hash, entry);
     }
-}
-
-/// Reseeds an image-loaded table with the arena's `seed` and rebuilds its index if unshaped.
-pub(crate) fn reseed_table<'gc>(mc: &Mutation<'gc>, table: Gc<'gc, objects::Table>, seed: u64) -> Result<(), Error> {
-    table.set_seed(mc, seed);
-    let still = table.epoch(mc) == STILL;
-    // Shaped tables share their shape's index.
-    if table.shape(mc).is_none() {
-        Inside(table).reindex(mc)?;
-    }
-    // Preserve `STILL` so tables without identity-hashed keys do not start reindexing on GC.
-    if still {
-        table.set_epoch(mc, STILL);
-    }
-    Ok(())
-}
-
-/// Reseeds an image-loaded shape and rebuilds its shared index (deduplicated via `rebuilt`) and
-/// child hash index. Shapes whose arrays are `borrowed` from an earlier image are handled by [`reshare_shape`].
-pub(crate) fn reseed_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>, seed: u64, borrowed: bool, rebuilt: &mut HashMap<u64, Gc<'gc, objects::TableIndex>>) -> Result<(), Error> {
-    shape.set_seed(mc, seed);
-    if let (Some(index), Some(pairs), false) = (shape.index(mc), shape.pairs(mc), borrowed) {
-        let old = Value::object(mc, index).to_bits();
-        let fresh = match rebuilt.get(&old) {
-            Some(&fresh) => fresh,
-            None => {
-                let fresh = objects::TableIndex::new(mc, index.items(mc).len(), 0)?;
-                let entries = pairs.items(mc);
-                // The array holds the keys of every shape that shares it. A slot that no shape has used holds `Value::BROKEN`.
-                for position in 0..entries.len() / 2 {
-                    let key = entries.get(2 * position);
-                    if key != Value::BROKEN {
-                        link(mc, fresh.items(mc), hash(mc, seed, key)?.hash, position);
-                    }
-                }
-                rebuilt.insert(old, fresh);
-                fresh
-            }
-        };
-        shape.set_index(mc, Some(fresh));
-    }
-    if let (Some(links), Some(children)) = (shape.links(mc), shape.children(mc)) {
-        let fresh = objects::TableIndex::new(mc, links.items(mc).len(), 0)?;
-        let slots = children.items(mc);
-        for slot in 0..shape.listed(mc) as usize {
-            if let Some(child) = slots.get(slot) {
-                link(mc, fresh.items(mc), hash(mc, seed, child.key(mc))?.hash, slot);
-            }
-        }
-        shape.set_links(mc, Some(fresh));
-    }
-    Ok(())
-}
-
-/// Reattaches an image-loaded shape whose arrays came from an earlier image by re-adding its key
-/// to its parent's arrays (or copying on conflict). Must be called in ascending key-count order.
-pub(crate) fn reshare_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Result<(), Error> {
-    let Some(parent) = shape.parent(mc).map(Shape) else { return Ok(()) };
-    let key = shape.key(mc);
-    let (index, pairs) = parent.arrays_with(mc, key, hash(mc, parent.0.seed(mc), key)?.hash)?;
-    shape.set_index(mc, index);
-    shape.set_pairs(mc, pairs);
-    Ok(())
-}
-
-/// Returns whether a loaded shape is a frozen twin or a meta twin (see [`Shape::plain`]).
-pub(crate) fn shape_is_twin<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> bool {
-    shape.thawed(mc).is_some() || shape.plain(mc).is_some()
-}
-
-/// Syncs a loaded twin's arrays and seed from its plain shape, and back-links a frozen twin if absent.
-pub(crate) fn retwin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) {
-    let plain = Shape(shape).plain(mc).0;
-    if plain == shape {
-        return;
-    }
-    shape.set_index(mc, plain.index(mc));
-    shape.set_pairs(mc, plain.pairs(mc));
-    shape.set_seed(mc, plain.seed(mc));
-    if let Some(thawed) = shape.thawed(mc)
-        && thawed.frozen(mc).is_none()
-    {
-        thawed.set_frozen(mc, Some(shape));
-    }
-}
-
-/// Returns the key count of a loaded shape (used to order [`reshare_shape`] calls).
-pub(crate) fn shape_keys<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> u64 {
-    shape.count(mc)
-}
-
-/// Returns a shape's key array as a [`Value`], if allocated.
-pub(crate) fn shape_array<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Option<Value<'gc>> {
-    shape.pairs(mc).map(|pairs| Value::object(mc, pairs))
-}
-
-/// Registers an image-loaded shape with its parent if not already listed (e.g. when the parent
-/// came from an earlier image). Call after reseeding.
-pub(crate) fn rejoin_shape<'gc>(mc: &Mutation<'gc>, shape: Gc<'gc, objects::TableShape>) -> Result<(), Error> {
-    let shape = Shape(shape);
-    // Never register twins as children, or transitioning to that key would freeze the table or give it a meta table.
-    if shape.plain(mc) != shape {
-        return Ok(());
-    }
-    let Some(parent) = shape.parent(mc) else { return Ok(()) };
-    let key = shape.0.key(mc);
-    let hashed = hash(mc, parent.0.seed(mc), key)?;
-    // If the arena made a shape with this key from the parent in the meantime, that shape stays the parent's child.
-    if parent.found(mc, key, hashed.hash)?.is_none() {
-        parent.adopt(mc, shape, hashed.hash)?;
-    }
-    Ok(())
 }
 
 /// Inserts `(hash, entry)` into the linear-probing `index`.

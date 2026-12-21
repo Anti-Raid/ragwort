@@ -45,7 +45,7 @@ pub enum Fault {
     NoField,
     /// Host function yielded outside a coroutine.
     NoCoroutine,
-    /// The host cancelled the machine. See `ragwort_bytecode_vm::CancelToken`.
+    /// The host cancelled the machine. See [`crate::CancelToken`].
     Cancelled,
     /// `(set! p.x v)` named a field that is declared with a predicate. Only the field's mutator checks the value.
     CheckedField,
