@@ -22,7 +22,7 @@ use ragwort_common_core::report::{CodeInfo, Entry, GAP, Reports, TRACE};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Mutation, Value, slot};
-use ragwort_common_types::pair::{Pair, Pairs};
+use ragwort_common_types::pair::Pairs;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
@@ -44,8 +44,6 @@ const INLINED: i64 = -1;
 const TRACEBACK: u32 = 1;
 /// The bit of [`debug`]'s `kind` that says the request is in tail position.
 const TAIL: u32 = 2;
-/// The bit of [`debug`]'s `kind` that says the request spreads its last argument.
-const SPREAD: u32 = 4;
 
 /// The funcref-table slots of one form, and where its sites vector is: item `item` of the program vector in root slot
 /// `root`.
@@ -385,8 +383,7 @@ impl Stacks {
             if !walk.add(Found::Request(request.name)) {
                 return Ok(walk.found);
             }
-            // A spread request keeps the frame that made it, as the bytecode back end did, even in tail position.
-            if request.tail && !request.spread {
+            if request.tail {
                 if !walk.add(Found::Gap) {
                     return Ok(walk.found);
                 }
@@ -433,7 +430,6 @@ struct Request<'gc> {
     /// The site entry of the request, for a request that is not in tail position.
     site: Value<'gc>,
     tail: bool,
-    spread: bool,
 }
 
 /// One level of a stack, as `debug-info` and `debug-traceback` see it.
@@ -473,9 +469,9 @@ impl<'gc> Walk<'gc> {
 }
 
 /// Runs `debug-info` (`kind` without `TRACEBACK`) or `debug-traceback` on the top `count` slots below `sp`, deepest
-/// first, and pops them. With `SPREAD` in `kind`, the last slot is a list of further arguments. With `TAIL`, the request
-/// replaced the frame that made it; otherwise `site` is the site entry where that frame made it. Returns the value, or
-/// `VALUES` with the window's `values` for several, or [`ERROR_SENTINEL`] with the fault in the last-error word.
+/// first, and pops them. With `TAIL`, the request replaced the frame that made it; otherwise `site` is the site entry where
+/// that frame made it. Returns the value, or `VALUES` with the window's `values` for several, or [`ERROR_SENTINEL`] with the
+/// fault in the last-error word.
 pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let Runtime { arena, stacks, .. } = rt;
@@ -488,23 +484,12 @@ pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
             for word in slots {
                 args.push(Value::from_bits(word.get()));
             }
-            if kind & SPREAD != 0 {
-                let mut tail = args.pop().ok_or(Fault::Malformed)?;
-                while let Some(cell) = Pair::of(tail) {
-                    mc.spend_work(1)?;
-                    args.push(cell.head(mc));
-                    tail = cell.tail(mc);
-                }
-                if tail != Value::NULL {
-                    return Err(Fault::ImproperList);
-                }
-            }
             let name = if kind & TRACEBACK != 0 {
                 "traceback"
             } else {
                 "info"
             };
-            let request = Request { name, site: Value::from_bits(site), tail: kind & TAIL != 0, spread: kind & SPREAD != 0 };
+            let request = Request { name, site: Value::from_bits(site), tail: kind & TAIL != 0 };
             let inspect = Inspect { mc, stacks, request };
             let values = if kind & TRACEBACK != 0 {
                 vec![inspect.traceback(&args)?]

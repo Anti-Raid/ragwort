@@ -1347,16 +1347,14 @@ fn apply_agrees_with_the_vm() {
         let_(vec![(3, set_slot(0, f))], apply_call(vec![slot(0, false), q(1), q(2)]))
     });
 
-    // Spread `(rg/req/apply apply f args)` matches first-class `apply` in `core.rg`.
-    agree(|_| {
-        let f = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Mul, vec![var(2), var(3)])]));
-        let inner = prim(Intrinsic::Cons, vec![q(4), prim(Intrinsic::Cons, vec![q(5), Core::Quote(Value::NULL)])]);
-        let args_list = prim(Intrinsic::Cons, vec![q(2), prim(Intrinsic::Cons, vec![inner, Core::Quote(Value::NULL)])]);
-        let_(
-            vec![(4, set_slot(0, f))],
-            Core::ApplyIntrinsic(Prim::Request(Request::Apply), vec![slot(0, false), args_list], None),
-        )
-    });
+    // `apply`, `debug-info` and `debug-traceback` have no spread form: the libraries write them as `case-lambda`s of fixed-arity
+    // requests, so the code generator refuses a spread one.
+    for request in [Request::Apply, Request::DebugInfo, Request::DebugTraceback] {
+        for tail in [false, true] {
+            let checked = super::check_prim(&Prim::Request(request), true, tail);
+            assert_eq!(checked, Err(CompileError::InvalidIrFound("a spread request that cannot be spread")), "{request:?}");
+        }
+    }
 }
 
 /// Options of the shared passes that keep calls of known procedures as calls: no inlining and no contification.

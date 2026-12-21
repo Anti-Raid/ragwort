@@ -3607,6 +3607,9 @@ mod dot;
 #[path = "prims.rs"]
 mod prims;
 
+#[path = "apply.rs"]
+mod apply;
+
 #[test]
 fn faults_name_the_operation_and_what_it_was_given() {
     assert_eq!(displayed("(car 5)"), "car: wrong type of argument: 5");

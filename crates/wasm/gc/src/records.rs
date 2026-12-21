@@ -1159,43 +1159,6 @@ pub fn apply(procedure: u64, arguments: u64) -> i32 {
     })
 }
 
-/// Like [`apply`], for a spread `(rg/req/apply apply procedure args-list)` call where `args_list` holds the leading
-/// arguments followed by the final argument list. Unpacks the final element onto the leading arguments, charging work
-/// and memory, and writes an apply record. Raises `improper-list` or `arity` on a malformed `args_list`.
-pub fn apply_spread(procedure: u64, args_list: u64) -> i32 {
-    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
-        let Runtime { arena, stacks, .. } = rt;
-        let result = arena.mutate(|mc| {
-            let mut items = ScratchVec::new(mc);
-            let mut at = Value::from_bits(args_list);
-            while let Some(cell) = Pair::of(at) {
-                mc.spend_work(1).map_err(code)?;
-                items.push(cell.head(mc)).map_err(code)?;
-                at = cell.tail(mc);
-            }
-            if at != Value::NULL {
-                let jump = make_raise(mc, fault_condition(mc, Fault::ImproperList)?)?;
-                return stacks.jump(mc, jump);
-            }
-            let Some(mut combined) = items.pop() else {
-                let jump = make_raise(mc, fault_condition(mc, Fault::Arity)?)?;
-                return stacks.jump(mc, jump);
-            };
-            let pairs = Pairs::new(mc);
-            note_allocated(items.len().saturating_mul(MADE));
-            for value in items.iter().rev() {
-                mc.spend_work(1).map_err(code)?;
-                combined = pairs.cons(*value, combined).map_err(code)?.value(mc);
-            }
-            let values = [Value::from_bits(procedure), combined];
-            let offset = stacks.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &values)?;
-            stacks.window.value.set(Value::VOID.to_bits());
-            i32::try_from(offset).map_err(|_| ERR_OUT_OF_BOUNDS)
-        });
-        report(result)
-    })
-}
-
 /// Marks continuation `k` used: the call of `call/ec` or `call/1cc` that made it returned into its escape record at byte
 /// offset `record`. The support module's escape function calls it. Returns `1` for a one-shot continuation that was used
 /// already, whose records the return must not go on into: the escape function raises `continuation-used`.

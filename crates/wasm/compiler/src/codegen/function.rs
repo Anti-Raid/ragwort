@@ -853,7 +853,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// Emits a `Request` (either in tail position or after `call_stop` pushed the continuation record).
     fn request_call(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], spread: bool, tail: bool) -> Result<(), CompileError> {
         match request {
-            Request::Apply => self.apply_call(code, args, spread),
+            Request::Apply => self.apply_call(code, args),
             Request::Raise => {
                 let [value] = args else {
                     self.raise_fault(code, Fault::Arity);
@@ -952,7 +952,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.convention.control_call(code, Control::CoroutineClose);
             }
             Request::DebugInfo | Request::DebugTraceback => {
-                self.debug_request(code, request, args, spread, tail, self.wide);
+                self.debug_request(code, request, args, tail, self.wide);
                 if tail {
                     self.convention.return_value(code, self.wide);
                 }
@@ -963,9 +963,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Emits `debug-info` or `debug-traceback` through `gc_debug`, with its arguments below `sp` as `gc_intrinsic` takes
-    /// them, into local `into`. A request in tail position that does not spread replaced the frame that made it, so it gives
-    /// the runtime no site.
-    fn debug_request(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], spread: bool, tail: bool, into: u32) {
+    /// them, into local `into`. A request in tail position replaced the frame that made it, so it gives the runtime no site.
+    fn debug_request(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], tail: bool, into: u32) {
         let mut kind = 0;
         if request == Request::DebugTraceback {
             kind |= 1;
@@ -973,18 +972,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if tail {
             kind |= 2;
         }
-        if spread {
-            kind |= 4;
-        }
         self.convention.paths.keep(code, &self.keep);
         code.block(BlockType::Result(ValType::I64));
         self.convention.paths.push(code, &self.locals_of(args));
         code.i32_const(kind).i32_const(args.len() as i32);
-        // A spread request in tail position keeps the frame that made it, as the bytecode back end did; another replaces it.
-        let position = if !tail || spread {
-            self.site_position()
-        } else {
+        let position = if tail {
             None
+        } else {
+            self.site_position()
         };
         match position {
             Some(position) => {
@@ -1000,8 +995,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.raise_on_error(code, into);
     }
 
-    /// Emits `(apply f a0 .. ak rest)` (or spread `(rg/req/apply apply f a0 .. args_list)`) as a tail call.
-    fn apply_call(&self, code: &mut InstructionSink<'_>, args: &[Val], spread: bool) {
+    /// Emits `(apply f a0 .. ak rest)` as a tail call.
+    fn apply_call(&self, code: &mut InstructionSink<'_>, args: &[Val]) {
         let Some((&procedure, rest)) = args.split_first() else {
             self.raise_fault(code, Fault::Arity);
             return;
@@ -1013,12 +1008,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(self.local(tail_list)).local_set(self.wide);
         self.cons_leading(code, leading);
         code.local_get(self.local(procedure)).local_get(self.wide);
-        if spread {
-            code.call(Extra::ApplySpread.index());
-            self.convention.control_result(code);
-        } else {
-            self.convention.control_call(code, Control::Apply);
-        }
+        self.convention.control_call(code, Control::Apply);
     }
 
     /// Packs `vals` (or `leading...` + spread `tail_list`) into `self.wide` (single value or `Value::VALUES` with the
@@ -1246,9 +1236,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Prim { prim: Prim::Request(Request::Raise), args, spread: false, .. } => {
                 self.request_call(code, Request::Raise, args, false, false)?;
             }
-            Inst::Prim { dst, prim: Prim::Request(request @ (Request::DebugInfo | Request::DebugTraceback)), args, spread } => {
+            Inst::Prim { dst, prim: Prim::Request(request @ (Request::DebugInfo | Request::DebugTraceback)), args, .. } => {
                 let into = self.local(*dst);
-                self.debug_request(code, *request, args, *spread, false, into);
+                self.debug_request(code, *request, args, false, into);
                 if self.used[dst.0 as usize] {
                     code.local_get(into).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
                     self.raise_fault(code, Fault::ValueCount);

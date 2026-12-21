@@ -298,7 +298,6 @@ exports! {
     fn gc_call_target(procedure: value, count: u32) -> i32 = crate::coroutines::records::call_target;
     fn gc_apply_target(procedure: value, arguments: value) -> i64 = crate::coroutines::records::apply_target;
     fn gc_apply(procedure: value, arguments: value) -> i32 = crate::coroutines::records::apply;
-    fn gc_apply_spread(procedure: value, args_list: value) -> i32 = crate::coroutines::records::apply_spread;
     fn gc_continuation_winders(k: value) -> value = crate::control::continuation_winders;
     fn gc_make_coroutine(entry: value, slots: u32) -> value = crate::coroutines::make_coroutine;
     fn gc_coroutine_state(co: value) -> i32 = crate::control::coroutine_state;

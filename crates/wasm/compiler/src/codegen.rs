@@ -87,7 +87,6 @@ enum Extra {
     ClosureSet,
     ClosureGet,
     RootWindow,
-    ApplySpread,
     SetWinders,
     Running,
     MakeCoroutine,
@@ -101,12 +100,11 @@ enum Extra {
 }
 
 impl Extra {
-    const ALL: [Extra; 15] = [
+    const ALL: [Extra; 14] = [
         Extra::MakeCaseClosure,
         Extra::ClosureSet,
         Extra::ClosureGet,
         Extra::RootWindow,
-        Extra::ApplySpread,
         Extra::SetWinders,
         Extra::Running,
         Extra::MakeCoroutine,
@@ -125,7 +123,6 @@ impl Extra {
             Extra::ClosureSet => "gc_closure_set",
             Extra::ClosureGet => "gc_closure_get",
             Extra::RootWindow => "gc_root_window",
-            Extra::ApplySpread => "gc_apply_spread",
             Extra::SetWinders => "gc_set_winders",
             Extra::Running => "gc_running",
             Extra::MakeCoroutine => "gc_make_coroutine",
@@ -145,7 +142,6 @@ impl Extra {
             Extra::ClosureSet => &[ValType::I64, ValType::I32, ValType::I64],
             Extra::ClosureGet | Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
             Extra::RootWindow | Extra::Running => &[],
-            Extra::ApplySpread => &[ValType::I64, ValType::I64],
             Extra::SetWinders | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
             Extra::RaiseSite => &[ValType::I64, ValType::I32],
             Extra::StackSpread => &[ValType::I32],
@@ -164,9 +160,7 @@ impl Extra {
             | Extra::Debug
             | Extra::ErrorWho
             | Extra::ErrorTraceback => &[ValType::I64],
-            Extra::ClosureSet | Extra::RootWindow | Extra::ApplySpread | Extra::SetWinders | Extra::StackSpread | Extra::RaiseSite | Extra::AddSites => {
-                &[ValType::I32]
-            }
+            Extra::ClosureSet | Extra::RootWindow | Extra::SetWinders | Extra::StackSpread | Extra::RaiseSite | Extra::AddSites => &[ValType::I32],
         }
     }
 
@@ -1465,9 +1459,10 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
                 Ok(())
             }
         }
-        Prim::Request(Request::Apply | Request::Resume | Request::Yield) => Ok(()),
+        Prim::Request(Request::Resume | Request::Yield) => Ok(()),
         Prim::Request(
-            Request::Raise
+            Request::Apply
+            | Request::Raise
             | Request::WithMark
             | Request::CallCc
             | Request::CallEc
@@ -1476,7 +1471,9 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             | Request::Collect
             | Request::ResumeError
             | Request::Close
-            | Request::Reset,
+            | Request::Reset
+            | Request::DebugInfo
+            | Request::DebugTraceback,
         ) => {
             if spread {
                 // The expander rejects these in `rg/req/apply`, and no pass makes a spread call of one.
@@ -1487,7 +1484,6 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
         }
         // L5 lowers `take-values` to `Inst::Take`, so it never reaches here as a primitive.
         Prim::Request(Request::Take) => Err(CompileError::InvalidIrFound("a take-values request primitive")),
-        Prim::Request(Request::DebugInfo | Request::DebugTraceback) => Ok(()),
         Prim::Host { .. } => Ok(()),
     }
 }

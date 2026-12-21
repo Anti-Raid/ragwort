@@ -216,7 +216,6 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_values_list` | `(val: u64) -> u64` | Returns the list of values that `val` stands for. |
 | `gc_call_target` | `(procedure: u64, count: u32) -> i32` | Table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one, `-3` for a call through `Apply`, `-2` when the call cannot happen (4.16). |
 | `gc_apply` | `(procedure: u64, arguments: u64) -> i32` | Writes an apply record for a call through `Apply`, with `#<void>` at `Window.value`. Returns the record. |
-| `gc_apply_spread` | `(procedure: u64, args_list: u64) -> i32` | Unpacks the final list element of `args_list` onto the leading elements and writes an apply record for `Apply`. |
 | `gc_apply_target` | `(procedure: u64, arguments: u64) -> i64` | Where `Apply` calls: `index \| positional << 32 \| listed << 40` for a closure/`WasmCaseClosure`, `-1` for a continuation, `-2` for a refused fault, `-3` for a custom `Condition` at `Window.value`, `-4` for unwrapped `(procedure, arguments)` at `Window.value`/`Window.values` (4.16). |
 | `gc_make_winder` | `(before: u64, after: u64, parent: u64) -> u64` | Allocates a `dynamic-wind` chain node (`WasmWinder`). |
 | `gc_winder_before` | `(w: u64) -> u64` | Returns `before` thunk. |

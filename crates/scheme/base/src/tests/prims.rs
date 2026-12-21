@@ -10,7 +10,7 @@ fn rg_intr_calls_intrinsics() {
 
 #[test]
 fn rg_req_makes_requests() {
-    assert_eq!(eval("(list (rg/req apply + '(1 2)) (rg/req call/cc (lambda (k) (k 5))) (rg/req/apply apply + (list '(3 4))))"), "(3 5 7)");
+    assert_eq!(eval("(list (rg/req apply + '(1 2)) (rg/req call/cc (lambda (k) (k 5))) (rg/req apply + 3 '(4)))"), "(3 5 7)");
 }
 
 #[test]
@@ -28,7 +28,10 @@ fn each_form_names_only_its_own_kind() {
 
 #[test]
 fn rg_req_apply_spreads_only_rest_list_requests() {
-    for name in ["raise", "call/cc", "call/ec", "call/1cc", "with-mark", "receive", "collect", "co/resume-error", "co/close", "co/reset"] {
+    for name in [
+        "raise", "call/cc", "call/ec", "call/1cc", "with-mark", "receive", "collect", "co/resume-error", "co/close", "co/reset", "apply", "debug-info",
+        "debug-traceback",
+    ] {
         let text = format!("(rg/req/apply {name} '(1))");
         assert_eq!(error(&text), (ExpandErrorKind::NoSpread, name));
     }

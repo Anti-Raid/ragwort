@@ -22,7 +22,26 @@
 (define box? (lambda (x) (rg/intr box? x)))
 (define unbox (lambda (b) (rg/intr unbox b)))
 (define set-box! (lambda (b x) (rg/intr set-box! b x)))
-(define apply (lambda (f . args) (rg/req/apply apply f args)))
+; `(apply f a ... xs)` calls `f` with `a ...` and then the elements of the list `xs`. The `apply` request conses the leading
+; arguments onto `xs` itself. With more than four, the last clause conses the ones after the fourth onto `xs` first, looping over
+; a reversed copy, so a long list costs fuel and needs no deep recursion. The loops are inside the clause, so `apply` captures
+; nothing and cp0 can inline it.
+(define apply
+  (case-lambda
+    ((f xs) (rg/req apply f xs))
+    ((f a xs) (rg/req apply f a xs))
+    ((f a b xs) (rg/req apply f a b xs))
+    ((f a b c xs) (rg/req apply f a b c xs))
+    ((f a b c d . more)
+     (letrec ((onto (lambda (backwards acc)
+                      (if (rg/intr null? backwards)
+                          acc
+                          (onto (rg/intr cdr backwards) (rg/intr cons (rg/intr car backwards) acc)))))
+              (each (lambda (ys backwards)
+                      (if (rg/intr null? (rg/intr cdr ys))
+                          (onto backwards (rg/intr car ys))
+                          (each (rg/intr cdr ys) (rg/intr cons (rg/intr car ys) backwards))))))
+       (rg/req apply f a b c d (each more '()))))))
 (define values (lambda xs (rg/intr/apply values xs)))
 (define call-with-values
   (lambda (producer consumer)

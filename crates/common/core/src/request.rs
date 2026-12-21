@@ -119,7 +119,7 @@ impl Request {
     /// The others are spread with `apply` of their procedure, so backends need no spread path for them.
     #[inline]
     pub fn spreads(self) -> bool {
-        matches!(self, Request::Apply | Request::Resume | Request::Yield | Request::DebugInfo | Request::DebugTraceback)
+        matches!(self, Request::Resume | Request::Yield)
     }
 
     /// Returns the number of leading operands the request reads itself. The operands after them are passed on to a procedure or returned.

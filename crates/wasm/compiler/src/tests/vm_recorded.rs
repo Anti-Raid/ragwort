@@ -8,7 +8,6 @@ pub(super) static VM_RECORDED: &[(&str, &str)] = &[
     ("codegen::tests::apply_agrees_with_the_vm#0", "Fixnum(22)"),
     ("codegen::tests::apply_agrees_with_the_vm#1", "Fixnum(35)"),
     ("codegen::tests::apply_agrees_with_the_vm#2", "Raised(\"improper-list\")"),
-    ("codegen::tests::apply_agrees_with_the_vm#3", "Fixnum(22)"),
     ("codegen::tests::arithmetic_agrees_with_the_vm_and_overflows_to_bignums#0", "Fixnum(42)"),
     ("codegen::tests::arithmetic_agrees_with_the_vm_and_overflows_to_bignums#1", "Fixnum(-38)"),
     ("codegen::tests::arithmetic_agrees_with_the_vm_and_overflows_to_bignums#2", "Boolean(true)"),
