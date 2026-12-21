@@ -42,6 +42,11 @@ impl Trial<'_, '_, '_> {
     }
 }
 
+/// Returns the size of `inline` that [`CompilerOptions::own_inline_limit`](crate::CompilerOptions::own_inline_limit) counts.
+fn template_nodes(inline: &Inline) -> u32 {
+    u32::try_from(inline.nodes.len()).unwrap_or(u32::MAX)
+}
+
 /// What [`Cp0::prune`] knows about a parameter.
 #[derive(Clone, Copy)]
 enum Shape<'gc> {
@@ -366,6 +371,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Source::Import(import) => (import.template(self.mc, count)?.0.clause(count)?.params.len as usize, false),
             Source::Own(slot) => {
                 let own = self.unit?.own_template(slot, count)?;
+                if !self.own_fits(own.inline) {
+                    return None;
+                }
                 (own.inline.clause(count)?.params.len as usize, own.guarded)
             }
             Source::Struct(_) => return None,
@@ -405,6 +413,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let function = self.pop();
         self.at(site);
         let unit = self.unit;
+        let mut check = false;
         let (inline, procedure, origin, guarded, who, name) = match source {
             Source::Struct(slot) => return self.integrate_struct(slot, function, operands, site, then),
             Source::Import(import) => {
@@ -425,11 +434,18 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let Some((unit, own)) = unit.and_then(|unit| Some((unit, unit.own_template(slot, count)?))) else {
                     return self.residual(function, operands, site, then);
                 };
+                // An operand's tries may have used up what `integrable` saw left of the limit.
+                if !self.own_fits(own.inline) {
+                    return self.residual(function, operands, site, then);
+                }
+                check = own.check;
                 (own.inline, own.procedure, Origin::Own(unit), own.guarded, Who::Slot(slot), unit.slot_name(self.mc, slot))
             }
         };
+        let own = matches!(source, Source::Own(_));
         // With every trial aborted, a wrapper is not integrated either, so the code is the same as with no trials and no wrappers.
-        let wrapper = !guarded && self.passes.contains(Cp0Passes::WRAPPERS) && !self.always_abort && inline.wraps_call(count);
+        // A procedure of the module goes through a trial, which records its inlined call for tracebacks.
+        let wrapper = !own && self.passes.contains(Cp0Passes::WRAPPERS) && !self.always_abort && inline.wraps_call(count);
         // Without trials, only a wrapper's shortcut applies, and it takes no budget.
         if !self.passes.contains(Cp0Passes::INLINE) {
             if wrapper && let Some(made) = self.inline_wrapper(inline, &operands) {
@@ -445,15 +461,35 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return self.vals.push(made);
         }
         self.start_trial(who, function, operands.clone(), site);
-        let own = matches!(source, Source::Own(_));
+        // An abort keeps the count: the expansion cost compile time all the same.
+        if own {
+            self.own_nodes = self.own_nodes.saturating_add(template_nodes(inline));
+        }
         let Some(clause) = self.expand(inline, &operands, origin, procedure, name, own, site) else { return self.abort(then) };
         if guarded && let Some(procedure) = procedure {
             self.inline_guarded(clause, function, procedure, operands, then);
         } else {
-            let binds = self.bind_operands(clause, operands);
+            let mut binds = Vec::with_capacity(operands.len() + 2);
+            // The checked read of the callee stays as an effect: its variable is never read.
+            if check {
+                binds.push(BindIn::Val(self.supply.fresh_var(), Init::Done(function)));
+            }
+            binds.extend(self.bind_operands(clause, operands));
             self.open_let(binds, clause.body, then);
         }
         then.push(Task::TrialEnd);
+    }
+
+    /// Returns whether a call of the module's own procedure with template `inline` may be tried: [`Cp0Passes::OWN`] is on and the
+    /// template's nodes fit in what is left of the module's limit.
+    fn own_fits(&self, inline: &Inline) -> bool {
+        if !self.passes.contains(Cp0Passes::OWN) {
+            return false;
+        }
+        match self.own_limit {
+            Some(limit) => self.own_nodes.saturating_add(template_nodes(inline)) <= limit,
+            None => true,
+        }
     }
 
     /// Integrates a call of a thin wrapper (see [`Inline::wraps`]) without a trial: its one operation takes the operands in place of

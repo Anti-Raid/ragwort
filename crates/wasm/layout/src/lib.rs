@@ -397,6 +397,61 @@ pub const HOST_ARITY_AT_LEAST: u32 = 2;
 pub const HOST_ARITY_EVEN: u32 = 3;
 /// The arity kind of a host call that takes the counts in the bit set `a`, and also `b` or more arguments when `b` is not `-1`.
 pub const HOST_ARITY_ONE_OF: u32 = 4;
+/// The record at `gc_compiler_options_addr()`: the options with which `gc_load_module` compiles, which the host writes in place.
+/// `gc_init` writes the defaults. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
+#[repr(C)]
+pub struct CompilerOptionsRecord {
+    /// The optional passes that run: a set of [`PASS_BITS`].
+    pub passes: u32,
+    /// The optional parts of cp0 that run: a set of [`CP0_BITS`].
+    pub cp0: u32,
+    /// [`COMPILER_OPTIONS_ABORT_TRIALS`], or no bit.
+    pub flags: u32,
+    /// The most template nodes that a load may expand for calls of the module's own procedures. `0` turns that inlining off, and
+    /// [`OWN_INLINE_NO_LIMIT`] sets no limit.
+    pub own_inline_limit: u32,
+}
+
+/// Bytes of the compiler options record.
+pub const COMPILER_OPTIONS_BYTES: u32 = size_of::<CompilerOptionsRecord>() as u32;
+/// Byte offset of the record's `passes` word.
+pub const COMPILER_OPTIONS_PASSES: u32 = std::mem::offset_of!(CompilerOptionsRecord, passes) as u32;
+/// Byte offset of the record's `cp0` word.
+pub const COMPILER_OPTIONS_CP0: u32 = std::mem::offset_of!(CompilerOptionsRecord, cp0) as u32;
+/// Byte offset of the record's `flags` word.
+pub const COMPILER_OPTIONS_FLAGS: u32 = std::mem::offset_of!(CompilerOptionsRecord, flags) as u32;
+/// Byte offset of the record's `own_inline_limit` word.
+pub const COMPILER_OPTIONS_OWN_INLINE_LIMIT: u32 = std::mem::offset_of!(CompilerOptionsRecord, own_inline_limit) as u32;
+/// The bit of the record's `flags` that aborts every inlining trial, a check of the compiler: the code must be the same as
+/// without the `inline` and `wrappers` parts of cp0.
+pub const COMPILER_OPTIONS_ABORT_TRIALS: u32 = 1;
+/// The `own_inline_limit` that sets no limit, the default.
+pub const OWN_INLINE_NO_LIMIT: u32 = u32::MAX;
+/// The bits of the record's `passes`, by name: the `Passes` of `ragwort-common-compiler`, whose tests check them.
+pub const PASS_BITS: &[(&str, u32)] = &[
+    ("cp0", 1),
+    ("escapes", 1 << 1),
+    ("locals", 1 << 2),
+    ("prune", 1 << 3),
+    ("types", 1 << 4),
+    ("contify", 1 << 5),
+    ("cases", 1 << 6),
+    ("merge", 1 << 7),
+    ("licm", 1 << 8),
+    ("split", 1 << 9),
+];
+/// The bits of the record's `cp0`, by name: the `Cp0Passes` of `ragwort-common-compiler`, whose tests check them.
+pub const CP0_BITS: &[(&str, u32)] = &[
+    ("inline", 1),
+    ("wrappers", 1 << 1),
+    ("fold", 1 << 2),
+    ("branches", 1 << 3),
+    ("propagate", 1 << 4),
+    ("beta", 1 << 5),
+    ("rewrite", 1 << 6),
+    ("facts", 1 << 7),
+    ("own", 1 << 8),
+];
 
 /// The functions of the support module, which `ragwort-wasm-compiler` emits once for a runtime, in the order they sit in
 /// the funcref table from the base that `gc_set_support` records. Each is a resume function: `(record: i32, value: i64)
@@ -794,6 +849,19 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_arity.at_least", HOST_ARITY_AT_LEAST);
     facts.add("host_arity.even", HOST_ARITY_EVEN);
     facts.add("host_arity.one_of", HOST_ARITY_ONE_OF);
+    facts.add("compiler_options.bytes", COMPILER_OPTIONS_BYTES);
+    facts.add("compiler_options.passes", COMPILER_OPTIONS_PASSES);
+    facts.add("compiler_options.cp0", COMPILER_OPTIONS_CP0);
+    facts.add("compiler_options.flags", COMPILER_OPTIONS_FLAGS);
+    facts.add("compiler_options.own_inline_limit", COMPILER_OPTIONS_OWN_INLINE_LIMIT);
+    facts.add("compiler_options.abort_trials", COMPILER_OPTIONS_ABORT_TRIALS);
+    facts.add("compiler_options.no_limit", OWN_INLINE_NO_LIMIT);
+    for &(name, bit) in PASS_BITS {
+        facts.add(&format!("passes.{name}"), bit);
+    }
+    for &(name, bit) in CP0_BITS {
+        facts.add(&format!("cp0.{name}"), bit);
+    }
     for support in Support::ALL {
         facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
     }

@@ -4,9 +4,11 @@
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::string::{self, Strings};
 
-use super::load_module;
+use super::{OPTIONS, OptionsRecord, load_module};
 use crate::abi::{gc_collect, gc_init};
-use crate::{ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERROR_SENTINEL, OK, last_error, with_arena_mut};
+use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERROR_SENTINEL, OK, last_error, with_arena_mut};
+use ragwort_wasm_compiler::{CompilerOptions, Cp0Passes, Passes};
+use ragwort_wasm_layout::OWN_INLINE_NO_LIMIT;
 
 /// Makes a string of `text` in the arena.
 fn string_value(text: &str) -> u64 {
@@ -73,4 +75,73 @@ fn a_load_that_fails_to_compile_refunds_its_open_module() {
         // The load's garbage goes, so only a charge left behind could add up.
         assert_eq!(gc_collect(), OK);
     }
+}
+
+/// Returns the options that the next load compiles with.
+fn options() -> Result<CompilerOptions, i32> {
+    OPTIONS.with(OptionsRecord::options)
+}
+
+/// Writes the record's words as a host would.
+fn write_record(passes: u32, cp0: u32, flags: u32, own_inline_limit: u32) {
+    OPTIONS.with(|record| {
+        record.passes.set(passes);
+        record.cp0.set(cp0);
+        record.flags.set(flags);
+        record.own_inline_limit.set(own_inline_limit);
+    });
+}
+
+#[test]
+fn the_compiler_options_record_holds_what_loads_compile_with() {
+    assert_eq!(gc_init(1 << 24, 16), OK);
+    assert_eq!(options(), Ok(CompilerOptions::DEFAULT));
+    let all_passes = u32::from(Passes::all().bits());
+    let all_cp0 = u32::from(Cp0Passes::all().bits());
+    write_record(all_passes, all_cp0 - u32::from(Cp0Passes::OWN.bits()), 1, 7);
+    let expected = CompilerOptions {
+        passes: Passes::all(),
+        cp0: Cp0Passes::all() - Cp0Passes::OWN,
+        abort_trials: true,
+        own_inline_limit: Some(7),
+    };
+    assert_eq!(options(), Ok(expected));
+    write_record(0, 0, 0, 0);
+    let none = CompilerOptions { passes: Passes::empty(), cp0: Cp0Passes::empty(), abort_trials: false, own_inline_limit: Some(0) };
+    assert_eq!(options(), Ok(none));
+    // A bit that names nothing fails the load, in each word.
+    let unknown = [(all_passes << 1, all_cp0, 0), (all_passes, all_cp0 << 1, 0), (all_passes, all_cp0, 2)];
+    for (passes, cp0, flags) in unknown {
+        write_record(passes, cp0, flags, OWN_INLINE_NO_LIMIT);
+        assert_eq!(options(), Err(ERR_INVALID_ARG));
+        let name = string_value("m");
+        assert_eq!(load_module(name, Value::NULL.to_bits(), Value::NULL.to_bits(), Value::NULL.to_bits()), ERROR_SENTINEL);
+        assert_eq!(last_error(), ERR_INVALID_ARG as u32);
+    }
+    // `gc_init` writes the defaults again.
+    assert_eq!(gc_init(1 << 24, 16), OK);
+    assert_eq!(options(), Ok(CompilerOptions::DEFAULT));
+}
+
+/// Returns `bits` with owned names, to compare with the compiler's.
+fn owned(bits: &[(&str, u32)]) -> Vec<(String, u32)> {
+    let mut named = Vec::new();
+    for &(name, bit) in bits {
+        named.push((name.to_string(), bit));
+    }
+    named
+}
+
+#[test]
+fn the_layout_names_every_pass_bit_of_the_compiler() {
+    let mut passes = Vec::new();
+    for (name, pass) in Passes::all().iter_names() {
+        passes.push((name.to_lowercase(), u32::from(pass.bits())));
+    }
+    assert_eq!(owned(ragwort_wasm_layout::PASS_BITS), passes);
+    let mut parts = Vec::new();
+    for (name, part) in Cp0Passes::all().iter_names() {
+        parts.push((name.to_lowercase(), u32::from(part.bits())));
+    }
+    assert_eq!(owned(ragwort_wasm_layout::CP0_BITS), parts);
 }

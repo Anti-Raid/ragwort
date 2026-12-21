@@ -9,7 +9,7 @@ use ragwort_common_core::{CancelToken, Fault};
 use ragwort_common_front::Callable;
 use ragwort_common_types::gc::Value as GcValue;
 use ragwort_modules_core::bundle::PrebuiltModule;
-use ragwort_wasm_host::{Engine, EngineError, HostDispatch, Loaded, MAX_NESTED, WasmCx, WasmHandle, WasmHostLib, WasmRuntime, WasmValue};
+use ragwort_wasm_host::{Engine, EngineError, HostDispatch, CompilerOptions, Loaded, MAX_NESTED, WasmCx, WasmHandle, WasmHostLib, WasmRuntime, WasmValue};
 use ragwort_wasm_wasmtime::{EngineOptions, Wasmtime};
 
 use crate::module::{Module, ModuleBuilder};
@@ -82,6 +82,7 @@ pub struct Bundle {
     runtime: <Wasmtime as Engine>::Module,
     modules: Vec<&'static PrebuiltModule>,
     hosts: Hosts,
+    compiler_options: CompilerOptions,
 }
 
 impl Bundle {
@@ -110,7 +111,26 @@ impl Bundle {
         for module in modules {
             Self::visit(module, &mut ordered);
         }
-        Ok(Self { engine, runtime, modules: ordered, hosts })
+        Ok(Self { engine, runtime, modules: ordered, hosts, compiler_options: CompilerOptions::DEFAULT })
+    }
+
+    /// Sets the options with which the modules that [`ModuleBuilder::run`] loads compile, unless a module sets its own with
+    /// [`ModuleBuilder::compiler_options`]. The default is [`CompilerOptions::DEFAULT`]. The bundle's prebuilt modules always
+    /// compile with the default.
+    ///
+    /// Every set of options gives code that runs the same; they trade compile time for speed. For large scripts,
+    /// [`CompilerOptions::own_inline_limit`] bounds the compile time that inlining calls of a module's own procedures takes:
+    /// `Some(0)` turns it off.
+    ///
+    /// ```
+    /// use ragwort::{Bundle, CompilerOptions, EngineOptions, SCHEME};
+    ///
+    /// let options = CompilerOptions { own_inline_limit: Some(20_000), ..CompilerOptions::DEFAULT };
+    /// let bundle = Bundle::build(&[&SCHEME], EngineOptions::DEFAULT).unwrap().with_compiler_options(options);
+    /// ```
+    pub fn with_compiler_options(mut self, options: CompilerOptions) -> Self {
+        self.compiler_options = options;
+        self
     }
 
     /// Adds `module` to `ordered` after the modules it requires and sees implicitly, once.
@@ -318,7 +338,8 @@ impl RawRagwort {
             files.push((path.as_ref(), text.as_ref()));
         }
         let fuel = self.limits.fuel.saturating_add(self.limits.compile_fuel);
-        let loaded = runtime.load_source(&builder.name, &files, table, &implicit, fuel).map_err(Error::of_fault)?;
+        let options = builder.compiler_options.unwrap_or(self.bundle.compiler_options);
+        let loaded = runtime.load_source_with(&builder.name, &files, table, &implicit, fuel, &options).map_err(Error::of_fault)?;
         match loaded {
             Loaded::Ran { module, last, warnings } => {
                 let shown = self.shown(&mut runtime, &last)?;

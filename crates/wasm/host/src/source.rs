@@ -8,7 +8,11 @@
 use ragwort_common_core::Fault;
 use ragwort_common_core::host::HostCx;
 use ragwort_common_types::gc::Value;
-use ragwort_wasm_layout::{ERROR_SENTINEL, PRINT_DISPLAY, PRINT_WRITE};
+use ragwort_wasm_compiler::CompilerOptions;
+use ragwort_wasm_layout::{
+    COMPILER_OPTIONS_ABORT_TRIALS, COMPILER_OPTIONS_BYTES, COMPILER_OPTIONS_CP0, COMPILER_OPTIONS_FLAGS, COMPILER_OPTIONS_OWN_INLINE_LIMIT,
+    COMPILER_OPTIONS_PASSES, ERROR_SENTINEL, OWN_INLINE_NO_LIMIT, PRINT_DISPLAY, PRINT_WRITE,
+};
 
 use crate::backend::{Wasm, WasmRuntime, WasmSession};
 use crate::cx::fault_of;
@@ -28,6 +32,32 @@ pub enum Loaded {
     /// The source did not read, expand or compile. `message` is `file:line:column: problem`, and `span` the byte offsets where
     /// the problem's source starts and ends, if it has a place.
     Failed { message: String, span: Option<(u32, u32)> },
+}
+
+/// Returns the compiler options record of `options`, as `gc_load_module` reads it at `gc_compiler_options_addr()`.
+fn options_record(options: &CompilerOptions) -> [u8; COMPILER_OPTIONS_BYTES as usize] {
+    let flags = if options.abort_trials {
+        COMPILER_OPTIONS_ABORT_TRIALS
+    } else {
+        0
+    };
+    // The largest limit would read as none; one less is as good as none.
+    let limit = match options.own_inline_limit {
+        Some(limit) => limit.min(OWN_INLINE_NO_LIMIT - 1),
+        None => OWN_INLINE_NO_LIMIT,
+    };
+    let words = [
+        (COMPILER_OPTIONS_PASSES, u32::from(options.passes.bits())),
+        (COMPILER_OPTIONS_CP0, u32::from(options.cp0.bits())),
+        (COMPILER_OPTIONS_FLAGS, flags),
+        (COMPILER_OPTIONS_OWN_INLINE_LIMIT, limit),
+    ];
+    let mut record = [0; COMPILER_OPTIONS_BYTES as usize];
+    for (offset, word) in words {
+        let start = offset as usize;
+        record[start..start + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    record
 }
 
 impl<E: Engine> WasmRuntime<E> {
@@ -69,9 +99,25 @@ impl<E: Engine> WasmRuntime<E> {
     /// Fails with [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] when a limit stops the load, and with [`Fault::Cancelled`]
     /// when the runtime's cancel token stopped it.
     pub fn load_source(&mut self, name: &str, files: &[(&str, &str)], libraries: &WasmHandle, implicit: &[&WasmHandle], fuel: u64) -> Result<Loaded, Fault> {
+        self.load_source_with(name, files, libraries, implicit, fuel, &CompilerOptions::DEFAULT)
+    }
+
+    /// Like [`WasmRuntime::load_source`], compiling with `options`, which it writes to the runtime's compiler options record.
+    pub fn load_source_with(
+        &mut self,
+        name: &str,
+        files: &[(&str, &str)],
+        libraries: &WasmHandle,
+        implicit: &[&WasmHandle],
+        fuel: u64,
+        options: &CompilerOptions,
+    ) -> Result<Loaded, Fault> {
         let token = self.state().borrow().cancel.clone();
         let loaded = self.step(|session| {
             Wasm::<E>::set_fuel(session, fuel);
+            let (instance, state) = session.parts();
+            let address = state.borrow().compiler_options;
+            instance.write(address, &options_record(options)).map_err(|_| Fault::Malformed)?;
             load_in(session, name, files, libraries, implicit)
         })?;
         // Inside a load, a cancel stops the run as the end of the allowance does. The token tells them apart.

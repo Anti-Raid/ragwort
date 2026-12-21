@@ -101,6 +101,7 @@ impl<E: Engine> WasmRuntime<E> {
             state.last_error_word = calls.error_word;
             state.host_text_area = calls.raw(Export::HostTextAddr, &[]).map_err(|_| EngineError::Start(-1))? as u32;
             state.hint_epoch = calls.raw(Export::HintEpochAddr, &[]).map_err(|_| EngineError::Start(-1))? as u32;
+            state.compiler_options = calls.raw(Export::CompilerOptionsAddr, &[]).map_err(|_| EngineError::Start(-1))? as u32;
             calls.work_address(&mut state).map_err(|_| EngineError::Start(-1))?;
             calls.stack_window(&mut state).map_err(|_| EngineError::Start(-1))?;
             let heap_base = calls.raw(Export::HeapBase, &[]).map_err(|_| EngineError::Start(-1))? as u32;
@@ -302,12 +303,13 @@ impl<E: Engine> BackendCompile for Wasm<E> {
         names: &mut ir::Origins<'gc>,
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
+        let pipeline = ragwort_wasm_compiler::Pipeline { backend: self, options: ragwort_wasm_compiler::CompilerOptions::DEFAULT };
         if let Some(builder) = &self.builder {
             let mut builder = builder.borrow_mut();
             let joining = ragwort_wasm_compiler::codegen::Joining { builder: &mut builder, cell: None };
-            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, Some(joining), false)
+            ragwort_wasm_compiler::codegen::compile_form(mc, pipeline, form, names, unit, Some(joining), false)
         } else {
-            ragwort_wasm_compiler::codegen::compile_form(mc, self, form, names, unit, None, false)
+            ragwort_wasm_compiler::codegen::compile_form(mc, pipeline, form, names, unit, None, false)
         }
     }
 

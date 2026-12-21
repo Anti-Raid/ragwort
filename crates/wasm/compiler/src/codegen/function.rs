@@ -1054,20 +1054,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if leading.is_empty() {
             return;
         }
-        self.convention.paths.keep(code, &self.keep);
+        // The inline cons calls the runtime only when the bump window is full or the collector marks.
         for &arg in leading.iter().rev() {
-            code.local_get(self.local(arg)).local_get(self.wide);
-            self.convention.call_runtime(code, Control::Cons);
+            self.convention.paths.cons(code, self.local(arg), self.wide, &self.keep);
             code.local_set(self.wide);
             self.raise_on_error(code, self.wide);
         }
-        if self.keep.is_empty() {
-            return;
-        }
-        code.local_get(self.wide);
-        self.convention.paths.release(code, &self.keep);
-        code.local_set(self.wide);
-        self.raise_on_error(code, self.wide);
     }
 
     /// Raises `improper-list` unless the local `list` holds a proper list. The check pays for the list's length. Uses `self.wide`.

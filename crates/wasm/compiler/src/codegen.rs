@@ -11,8 +11,8 @@
 use std::collections::{HashMap, HashSet};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
-use ragwort_common_compiler::{CompileError, CompilerOptions, Pipeline, Prim, ir, module};
-use ragwort_common_front::{BackendCompile, Lowered, Made};
+use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir, module};
+use ragwort_common_front::{Lowered, Made};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_common_types::gc::{Gc, Mutation, Value};
@@ -1134,8 +1134,8 @@ impl Prefix {
     }
 }
 
-/// Compiles `form` through the shared passes and the code generator, as the wasm back end's
-/// [`BackendCompile::compile`] does. Its thunk is the program value of the module ([`Compiled::to_value`]); it stores no
+/// Compiles `form` through the shared passes of `pipeline` and the code generator, as the wasm back end's
+/// [`BackendCompile::compile`](ragwort_common_front::BackendCompile::compile) does. Its thunk is the program value of the module ([`Compiled::to_value`]); it stores no
 /// procedures, and its templates are those of the shared passes. Fails with [`CompileError::NotYet`] if the form uses
 /// what this round cannot compile.
 ///
@@ -1145,7 +1145,7 @@ impl Prefix {
 /// holds that code cell, which gets the module's bytes when the builder finishes.
 pub fn compile_form<'id, 'gc>(
     mc: &Mutation<'gc>,
-    backend: &dyn BackendCompile,
+    pipeline: Pipeline<'_>,
     form: Lowered<'id, 'gc>,
     names: &mut ir::Origins<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
@@ -1153,7 +1153,6 @@ pub fn compile_form<'id, 'gc>(
     live: bool,
 ) -> Result<ragwort_common_front::Compiled<'gc>, CompileError> {
     let trees = ragwort_common_alloc::Arena::new();
-    let pipeline = Pipeline { backend, options: CompilerOptions::DEFAULT };
     let (mut program, snapshots) = pipeline.lower_to_l5(mc, &trees, form, names, unit)?;
     Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
     pipeline.optimize_l5(mc, &mut program);

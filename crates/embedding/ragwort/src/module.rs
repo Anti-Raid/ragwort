@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::rc::{Rc, Weak};
 
 use ragwort_modules_core::library_of;
-use ragwort_wasm_host::WasmHandle;
+use ragwort_wasm_host::{CompilerOptions, WasmHandle};
 
 use crate::ragwort::{Implicit, RawRagwort};
 use crate::{Error, Ragwort, Shown};
@@ -24,12 +24,14 @@ pub struct ModuleBuilder {
     /// Modules in the order they were given. A `require` finds the last one of its name.
     pub(crate) requires: Vec<Module>,
     pub(crate) implicit: Vec<Implicit>,
+    /// `None` takes the bundle's options.
+    pub(crate) compiler_options: Option<CompilerOptions>,
 }
 
 impl ModuleBuilder {
     /// Starts a module called `name`, with no file.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new() }
+        Self { name: name.into(), files: Vec::new(), requires: Vec::new(), implicit: Vec::new(), compiler_options: None }
     }
 
     /// Adds a source file. Files are compiled in the order they are added, as one module. `path` names the file in errors.
@@ -55,6 +57,27 @@ impl ModuleBuilder {
     /// Imports the prebuilt module `name` without a `require`, such as `scheme`. See [`ModuleBuilder::implicit`].
     pub fn implicit_prebuilt(mut self, name: impl Into<String>) -> Self {
         self.implicit.push(Implicit::Prebuilt(name.into()));
+        self
+    }
+
+    /// Sets the options with which the module compiles, in place of the bundle's
+    /// ([`Bundle::with_compiler_options`](crate::Bundle::with_compiler_options)).
+    ///
+    /// ```
+    /// # use ragwort::{Bundle, CompilerOptions, EngineOptions, Limits, ModuleBuilder, Ragwort, SCHEME, Shown, Value};
+    /// # let bundle = Bundle::build(&[&SCHEME], EngineOptions::DEFAULT).unwrap();
+    /// # let limits = Limits { heap: 32 << 20, fuel: 1_000_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
+    /// # let ragwort = Ragwort::new(bundle, limits).unwrap();
+    /// let (_, value) = ModuleBuilder::new("big")
+    ///     .file("big.rg", "(define (twice x) (* 2 x)) (twice 21)")
+    ///     .implicit_prebuilt("scheme")
+    ///     .compiler_options(CompilerOptions { own_inline_limit: Some(0), ..CompilerOptions::DEFAULT })
+    ///     .run(&ragwort)
+    ///     .unwrap();
+    /// assert_eq!(value, Shown::Value(Value::Integer(42)));
+    /// ```
+    pub fn compiler_options(mut self, options: CompilerOptions) -> Self {
+        self.compiler_options = Some(options);
         self
     }
 

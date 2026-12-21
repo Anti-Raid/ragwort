@@ -21,7 +21,7 @@ flowchart LR
 - **Macro expansion** (`crates/common/expander`, `crates/scheme/base`):
   - Uses Racket-style **sets of scopes** for hygiene (`syntax-rules`, `syntax-case`, and cross-module macro hygiene).
   - Macro transformers are compiled and executed in the runtime *during* expansion under a fuel budget (`MACRO_FUEL`).
-  - Scheme files (with `match`, structs, optional params) expand to the `Core` AST. A module can have several files, which make up one body (`crates/modules-core`). Scheme's own libraries (`crates/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr` and `rg/req`, and a host's library calls its host functions with `rg/intr` too.
+  - Scheme files (with `match`, structs, optional params) expand to the `Core` AST. A module can have several files, which make up one body (`crates/scheme/base/src/load.rs`). Scheme's own libraries (`crates/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr` and `rg/req`, and a host's library calls its host functions with `rg/intr` too.
 
 ## 2. The Micropass Compiler (`crates/common/compiler`, `crates/wasm/compiler`)
 

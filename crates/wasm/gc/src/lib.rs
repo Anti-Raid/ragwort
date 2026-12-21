@@ -538,6 +538,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             }
             let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
             hints::new_arena();
+            compile::reset_compiler_options();
             let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, in_step: false, scratch: Vec::new() };
             runtime.show_roots();
             RUNTIME.with(|cell| {

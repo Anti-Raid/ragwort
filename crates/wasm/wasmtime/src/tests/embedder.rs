@@ -8,7 +8,7 @@ use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_modules_core::Source;
+use ragwort_scheme::Source;
 use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmHostLib, WasmSession};
 use ragwort_wasm_layout::{ERR_INVALID_ARG, ERROR_SENTINEL, PRINT_DISPLAY, PRINT_WRITE};
 
@@ -219,12 +219,11 @@ fn the_runtime_renders_raised_errors_as_the_vm_does() {
     for source in ["(rg/req raise 'plain)", "(rg/req raise (rg/intr make-error \"boom\" 1 \"two\"))", "(rg/intr string-ref \"abc\" 10)"] {
         assert_eq!(printed_on_wasm(source, PRINT_WRITE), printed_on_vm(source, ragwort_printer_scheme::Mode::Write), "{source}");
     }
-    // The VM inlines `inner` and `outer` into the top-level form, while the runtime's own compile calls them, so the frames
-    // differ; the error line and the frames that both have are the same.
+    // The VM inlines `inner` and `outer` into the top-level form, and so does the runtime's own compile.
     let nested = "(define (inner x) (rg/intr string-ref x 10))\n(define (outer x) (rg/intr string-append \"a\" (inner x)))\n(outer \"abc\")";
     let on_wasm = printed_on_wasm(nested, PRINT_WRITE);
-    assert_eq!(on_wasm, "error: string-ref: value out of range: \"abc\" 10\n  in inner (main:1)\n  in outer (main:2)");
-    assert!(printed_on_vm(nested, ragwort_printer_scheme::Mode::Write).starts_with("error: string-ref: value out of range: \"abc\" 10\n"));
+    assert_eq!(on_wasm, "error: string-ref: value out of range: \"abc\" 10\n  in inner [inlined] (main:1)\n  in outer [inlined] (main:2)\n  at main:3");
+    assert_eq!(on_wasm, printed_on_vm(nested, ragwort_printer_scheme::Mode::Write));
 }
 
 /// Loads the module `name` from `sources` with `gc_load_module`, requiring from `libraries` and seeing `implicit`, and returns
@@ -282,6 +281,28 @@ fn a_module_of_several_files_loads_in_order() {
             let file = call(session, Export::Car, &[irritants]);
             let file = session.with_cx(|cx| ragwort_common_core::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
             assert_eq!(file, "c.rg");
+        })
+        .expect("a step");
+}
+
+#[test]
+fn an_error_of_a_form_compiled_late_is_placed_in_its_own_file() {
+    let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, FUEL);
+            // `f` reads `g`, so it compiles after the last file is lowered. Its compile error still names its own file.
+            let late = [("a.rg", "(define (g) 1)"), ("b.rg", "(define (f) (rg/loop l () (rg/intr + (g) (rg/break l 2))))"), ("c.rg", "(define (h) 2)")];
+            let files = files_of(session, &late);
+            let sources = held(session, &files);
+            let (tag, error) = load_with_args(session, "late", sources, Value::FALSE.to_bits(), Value::FALSE.to_bits());
+            assert_eq!(tag, Value::NIL.to_bits());
+            let irritants = call(session, Export::ErrorIrritants, &[error]);
+            let file = call(session, Export::Car, &[irritants]);
+            let file = session.with_cx(|cx| ragwort_common_core::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
+            assert_eq!(file, "b.rg");
+            // A compile error has no position, so the file is the only irritant.
+            assert_eq!(call(session, Export::Cdr, &[irritants]), Value::NULL.to_bits());
         })
         .expect("a step");
 }
@@ -404,8 +425,8 @@ fn a_cancelled_program_run_by_the_host_ends_with_cancelled() {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, SPIN).expect("room for the source");
         let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let loaded = ragwort_modules_core::load_with(mc, symbols, &source, &mut NoModules, &Wasm::<Wasmtime>::new()).expect("it compiles");
+        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
+        let loaded = ragwort_scheme::load_with(mc, symbols, &source, &mut NoModules, &Wasm::<Wasmtime>::new()).expect("it compiles");
         let mut programs = Vec::new();
         for thunk in loaded.thunks {
             programs.push(ragwort_wasm_compiler::codegen::Compiled::from_value(mc, thunk).expect("a program value").expect("a program value"));

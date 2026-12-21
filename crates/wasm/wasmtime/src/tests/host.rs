@@ -2,7 +2,7 @@
 //! they give the same results. A small module stands in for compiled code: it calls the import `ragwort.host_call`.
 
 use ragwort_common_front::{BackendCompile, Callable};
-use ragwort_modules_core::{Error, Source, load_with};
+use ragwort_scheme::{Error, Source, load_with};
 use ragwort_common_types::external::ExternalKind;
 use ragwort_common_types::gc::{Arena, Gc, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
@@ -409,7 +409,7 @@ fn the_wasm_back_end_compiles_into_program_values() {
     let compiled = Arena::new(1 << 24, 0).mutate(|mc| {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, "1").expect("room for the source");
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &[&session], implicit: &[] };
+        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &[&session], implicit: &[], inline_own: true };
         let loaded = load_with(mc, symbols, &source, &mut NoModules, &backend as &dyn BackendCompile).map_err(|located| located.error)?;
         let mut programs = 0;
         for thunk in loaded.thunks {

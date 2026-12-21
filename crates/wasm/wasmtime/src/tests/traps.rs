@@ -10,7 +10,7 @@ use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_modules_core::{Source, load_with};
+use ragwort_scheme::{Source, load_with};
 use ragwort_wasm_compiler::codegen::Compiled;
 use ragwort_wasm_host::{HostDispatch, LoadError, Ran, Wasm, WasmHostLib, WasmRuntime};
 
@@ -62,7 +62,7 @@ fn compile(source: &str) -> (Compiled, u32) {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, source).expect("room for the source");
         let files = [&session];
-        let source = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[] };
+        let source = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[], inline_own: true };
         let loaded = load_with(mc, symbols, &source, &mut NoModules, &Wasm::<Wasmtime>::new()).expect("the wasm back end compiles it");
         let thunk = loaded.thunks.first().copied().expect("one form");
         (Compiled::from_value(mc, thunk).expect("a program value").expect("a program value"), loaded.module.items(mc).len() as u32)

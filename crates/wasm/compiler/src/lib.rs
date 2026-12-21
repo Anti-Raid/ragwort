@@ -24,6 +24,9 @@ use wasm_encoder::{
 pub mod codegen;
 pub mod support;
 
+// The settings of the shared passes, for the back ends that call `codegen::compile_form`.
+pub use ragwort_common_compiler::{CompilerOptions, Cp0Passes, Passes, Pipeline};
+
 /// Reads the runtime that the tests run: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names, such as the stress
 /// build that `scripts/build-wasm-gc.sh --stress` writes.
 #[cfg(test)]

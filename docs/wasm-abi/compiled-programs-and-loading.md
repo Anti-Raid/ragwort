@@ -12,7 +12,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 - it returns its value, or `VALUES` with the list at `Window.values`, which the caller checks as a resume function would;
 - to raise, it returns `ERROR_SENTINEL`: the last-error word `i32::MAX` (`NATIVE_RAISE`) raises the value at `Window.value`, and any other word is a status that the caller passes to `gc_raise_fault`. The caller raises in its own guard.
 
-**Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler did (`load_with` in `ragwort-modules-core`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells, init]`, which `Compiled::from_value` reads back. `init` is `-1` for a module of one form, whose export is `init`, and `k` for form `k` of a module of several, whose export is `init<k>`. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Wasm::run`, which do the steps below. Because Wasm-compiled libraries live in Wasm linear memory rather than the compiling arena, `BackendCompile::imports_by_slot` returns `true` for `Wasm`, setting `Interface::by_slot`: imported variables read dynamically via `module-ref`, while `Export::mutable` stays accurate so immutable library exports keep their `Export::inline` templates and `cp0` still inlines cross-module calls (e.g. prelude `+`, `car`, `map`).
+**Through the back end.** `ragwort_wasm_host::Wasm` compiles source as the bytecode compiler did (`load_with` in `ragwort-scheme`). Each thunk it returns is a **program value** in the compiling arena: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells, init]`, which `Compiled::from_value` reads back. `init` is `-1` for a module of one form, whose export is `init`, and `k` for form `k` of a module of several, whose export is `init<k>`. A host loads it with `WasmRuntime::load` and runs it with `WasmSession::start` and `Wasm::run`, which do the steps below. Because Wasm-compiled libraries live in Wasm linear memory rather than the compiling arena, `BackendCompile::imports_by_slot` returns `true` for `Wasm`, setting `Interface::by_slot`: imported variables read dynamically via `module-ref`, while `Export::mutable` stays accurate so immutable library exports keep their `Export::inline` templates and `cp0` still inlines cross-module calls (e.g. prelude `+`, `car`, `map`).
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
@@ -123,6 +123,31 @@ no compiler of its own. `gc_load_module(name, sources, libraries, implicit)` tak
 
 Calls of host functions in the source compile by the declarations that the host gave with `gc_set_hosts` (4.9); a runtime given
 none knows no host call.
+
+**Compiler options.** `gc_load_module` compiles with the options in the record at `gc_compiler_options_addr()`, as it is when
+the load starts. The host writes the record in place before a load, the same way from Rust or JS; it stays as written until the
+next write or `gc_init`, which writes the defaults. Every setting gives code that runs the same; the settings trade compile time
+for speed. The record holds four little-endian `u32` words, at the offsets of the `compiler_options.*` facts:
+
+- `passes`: the optional passes of the compiler that run, one bit each, named by the `passes.*` facts (`passes.cp0`,
+  `passes.escapes`, ... `passes.split`). The default is every bit.
+- `cp0`: the parts of `cp0`, the inliner and folder, that run, named by the `cp0.*` facts (`cp0.inline`, ... `cp0.facts`,
+  `cp0.own`). `cp0.own` lets it inline calls of procedures that the module itself defines, which copies their code into the
+  caller. The default is every bit.
+- `flags`: `compiler_options.abort_trials` makes `cp0` give up every inlining it tries, a check of the compiler. The default is 0.
+- `own_inline_limit`: how much code of the module's own procedures one load may inline, in the compiler's size measure of a
+  procedure: about one unit per operation, variable or constant of its body, so `(lambda (x) (+ x 1))` measures a few units.
+  Each call that the compiler tries to inline counts its procedure's size, also one that it then gives up as too big, since
+  that took compile time too. Once a procedure no longer fits in what is left, its calls compile as plain calls. Calls are taken
+  in compile order, so the same source always inlines the same calls. `compiler_options.no_limit` (`0xFFFF_FFFF`) is the
+  default and sets no limit.
+
+With own inlining on (the default), a form that calls the module's procedures waits until every form is read, and the forms
+then compile callees first, so a procedure defined after its caller is inlined too. That costs compile time on large modules.
+With it off (`own_inline_limit` 0, or `cp0.own`, `cp0.inline` or `passes.cp0` clear), each form compiles as soon as it is read,
+in source order. The forms run in source order either way, and a call that runs before its procedure's definition fails the
+same way. A bit that names no option makes the load fail with `ERR_INVALID_ARG`. The bits and offsets are part of the ABI, and
+the layout stamp (4.6) covers them.
 
 It reads, expands and compiles the module into the runtime's own arena, then runs its top-level forms in order, each through
 `ragwort.host_code` (4.19). So the host must define that import. The two parts follow different rules:

@@ -7,7 +7,7 @@ use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_modules_core::{Error, Source, load_with};
+use ragwort_scheme::{Error, Source, load_with};
 use ragwort_wasm_compiler::codegen::Compiled;
 use ragwort_wasm_host::{Export, HostDispatch, Ran, Wasm, WasmRuntime, WasmSession};
 
@@ -63,7 +63,7 @@ fn compile_with(backend: &Wasm<Wasmtime>, source: &str) -> Result<(Vec<Compiled>
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, source).expect("room for the source");
         let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
         let loaded = load_with(mc, symbols, &source, &mut NoModules, backend).map_err(|located| located.error)?;
         let mut programs = Vec::new();
         for thunk in loaded.thunks {
@@ -364,11 +364,11 @@ fn a_mutable_import_sees_the_library_s_later_stores() {
         let backend = Wasm::<Wasmtime>::new();
         let session = SyntaxSession::new(mc, library).expect("room for the source");
         let files = [&session];
-        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
         let lib = load_with(mc, symbols, &source, &mut NoModules, &backend).map_err(|located| located.error).expect("the library compiles");
         let session = SyntaxSession::new(mc, main).expect("room for the source");
         let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
+        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
         let resolver = &mut OneLibrary { name: "lib", module: lib.module };
         let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("the program compiles");
 
@@ -841,7 +841,7 @@ fn agree_hosted(source: &str) -> Seen {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, source).expect("room for the source");
         let files = [&session];
-        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
+        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[], inline_own: true };
         let backend = Wasm::<Wasmtime>::new();
         let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm compiles it");
         let programs = programs_of(mc, &loaded.thunks);
@@ -862,7 +862,7 @@ fn agree_hosted(source: &str) -> Seen {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, source).expect("room for the source");
         let files = [&session];
-        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
+        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[], inline_own: true };
         let backend = Wasm::<Wasmtime>::linking();
         let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm links it");
         (backend.finish_module().expect("linked module"), loaded.module.items(mc).len() as u32)
@@ -1016,7 +1016,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, source).expect("room for the source");
         let files = [&session];
-        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[] };
+        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[], inline_own: true };
         let backend = Wasm::<Wasmtime>::new();
         let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm compiles it");
         (programs_of(mc, &loaded.thunks), loaded.module.items(mc).len() as u32)

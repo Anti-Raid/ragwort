@@ -92,6 +92,7 @@
 mod derived;
 mod expand;
 mod formals;
+mod load;
 mod matching;
 mod structs;
 mod transformer;
@@ -101,19 +102,15 @@ mod transformer;
 #[path = "tests/base.rs"]
 mod tests;
 
-use ragwort_common_front::{BackendCompile, CompileError};
-use ragwort_common_front::module::{Loaded, Resolver};
-use ragwort_reader_scheme::{ReadError, Reading};
-use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
-use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_common_core::PrinterDef;
-use ragwort_common_core::objects::Module;
+use ragwort_common_front::CompileError;
+use ragwort_reader_scheme::ReadError;
+use ragwort_common_types::gc::OutOfMemory;
 
 pub use ragwort_common_expander::{ExpandError, ExpandErrorKind};
 pub(crate) use ragwort_common_expander::{scope, tree};
 
 pub use crate::expand::{Expander, Top};
+pub use crate::load::{Located, Source, load_with};
 
 // `MODULES`, `SCHEME` and `PROVIDED`, which the build script writes from the files of the `prelude` folder.
 include!(concat!(env!("OUT_DIR"), "/prelude.rs"));
@@ -129,6 +126,28 @@ pub enum Error {
     Read(ReadError),
     Expand(ExpandError),
     Compile(CompileError),
+}
+
+impl Error {
+    /// Returns the byte range of an unbound-identifier error. For standard Scheme procedures,
+    /// [`library_of`] gives the library to require.
+    pub fn unbound(&self) -> Option<(u32, u32)> {
+        match self {
+            Error::Expand(error) if error.kind == ExpandErrorKind::Unbound => Some((error.start, error.end)),
+            _ => None,
+        }
+    }
+
+    /// Returns the error of the arena that stopped the read, if one did: it ran out of memory or of work.
+    pub fn read_arena(&self) -> Option<ragwort_common_types::Error> {
+        match self {
+            Error::Read(error) => match error.kind {
+                ragwort_reader_scheme::ErrorKind::Arena(arena) => Some(arena),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 impl From<OutOfMemory> for Error {
@@ -153,58 +172,4 @@ impl From<CompileError> for Error {
     fn from(error: CompileError) -> Self {
         Error::Compile(error)
     }
-}
-
-/// Builds the module named `name` from the Scheme source in `files`, and expands and compiles each
-/// of its forms with `backend`, which also runs the code of the module that runs during expansion. The files form one body.
-/// Names are interned in `symbols`. The module implicitly requires each module of `implicit` in order, which must have run. An
-/// export of a later module shadows the same name from an earlier one. `resolver` finds the modules that `require` forms name.
-/// `printer` writes the values in the module's interpolated strings.
-#[allow(clippy::too_many_arguments)]
-pub fn load_with<'gc>(
-    mc: &Mutation<'gc>,
-    symbols: Symbols<'gc>,
-    name: &str,
-    printer: Option<&'static PrinterDef>,
-    files: &[&SyntaxSession],
-    implicit: &[Gc<'gc, Module>],
-    resolver: &mut dyn Resolver<'gc>,
-    backend: &dyn BackendCompile,
-) -> Result<Loaded<'gc>, Error> {
-    let mut expander = Expander::new(mc, symbols, name, printer, implicit, backend)?;
-    let mut tops = Vec::new();
-    let mut declared = Vec::new();
-    for session in files {
-        let mut reading = Reading::new(mc, symbols, session)?;
-        while let Some(node) = reading.read(&mut expander.tree)? {
-            let first = u32::try_from(tops.len()).map_err(|_| OutOfMemory)?;
-            expander.declare(node, first, &mut declared, resolver)?;
-            tops.append(&mut declared);
-        }
-    }
-    expander.provide()?;
-    expander.skip_unnamed_templates();
-    expander.builder().start(mc)?;
-    // A form that reads a variable defined as a frozen table waits until every form is lowered, so that its reads can be folded. See
-    // `ModuleBuilder::settle`.
-    let mut compiled = Vec::with_capacity(tops.len());
-    let mut waiting = Vec::new();
-    for (i, top) in tops.into_iter().enumerate() {
-        let index = u32::try_from(i).map_err(|_| OutOfMemory)?;
-        let form = expander.lower(top, index)?;
-        if expander.builder().reads_frozen_table(form.core()) {
-            waiting.push((index, form));
-            compiled.push(None);
-        } else {
-            compiled.push(Some(expander.builder().compile(mc, index, form)?));
-        }
-    }
-    expander.builder().settle(waiting.iter().map(|(_, form)| form.core()));
-    for (index, form) in waiting {
-        compiled[index as usize] = Some(expander.builder().compile(mc, index, form)?);
-    }
-    let thunks: Vec<Value<'gc>> = compiled.into_iter().flatten().collect();
-    let warnings = expander.take_warnings();
-    let module = expander.finish()?;
-    Ok(Loaded { module, thunks, warnings })
 }

@@ -10,7 +10,7 @@ use ragwort_common_front::Callable;
 use ragwort_common_types::gc::{Arena, Mutation, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_modules_core::{Source, load_with};
+use ragwort_scheme::{Source, load_with};
 use ragwort_wasm_compiler::codegen::Compiled;
 use ragwort_wasm_host::{Access, Export, HostDispatch, Ran, Wasm, WasmHostLib, WasmRuntime, WasmSession};
 use ragwort_wasm_layout::WINDOW_SP;
@@ -179,7 +179,7 @@ fn loaded(source: &str) -> (WasmRuntime<Wasmtime>, Vec<ragwort_wasm_host::WasmPr
         let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
         let session = SyntaxSession::new(mc, source).expect("room for the source");
         let files = [&session];
-        let source = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[] };
+        let source = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[], inline_own: true };
         let loaded = load_with(mc, symbols, &source, &mut NoModules, &Wasm::<Wasmtime>::new()).expect("the wasm back end compiles it");
         let mut programs = Vec::new();
         for thunk in loaded.thunks {

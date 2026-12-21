@@ -311,15 +311,15 @@ fn tracebacks_and_blame_match_the_bytecode_back_end() {
 
 #[test]
 fn debug_info_and_traceback_walk_the_records() {
-    // Level 0 is the request; level 1 is the frame that made it; a tail call leaves a gap. (The bytecode back end inlines
-    // `lines` into `wrapper` here, so it shows `wrapper` where this shows the gap.)
+    // Level 0 is the request; level 1 is the frame that made it; a tail call leaves a gap. (`lines` and `wrapper` are called
+    // through vectors, so that neither is inlined.)
     let source = r#"(require scheme)
 (define (named) (let ((r (debug/info 1 "n"))) r))
 (define (lines) (let ((r (debug/traceback))) r))
-(define (wrapper) (lines))
+(define (wrapper) ((vector-ref (vector lines) 0)))
 (+ (if (equal? (call-with-values (lambda () (debug/info 0 "sln")) list) '("[native]" -1 "info")) 1 0)
    (if (equal? (named) "named") 2 0)
-   (if (equal? (let ((r (wrapper))) r) "main:3 function lines\n(...tail calls...)\nmain:7\n") 4 0)
+   (if (equal? (let ((r ((vector-ref (vector wrapper) 0)))) r) "main:3 function lines\n(...tail calls...)\nmain:7\n") 4 0)
    (if (equal? (call-with-values (lambda () (debug/info named "na")) list) '("named" 0 #f)) 8 0))"#;
     assert_eq!(load_main(source), (Value::TRUE.to_bits(), fixnum(15)));
 }

@@ -4,7 +4,7 @@ use ragwort_common_core::{ExpectedArity, Fault};
 use ragwort_common_core::host::{HostCx, HostLibrary, host_call};
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
-use ragwort_scheme::ExpandErrorKind;
+use ragwort_scheme::{ExpandError, ExpandErrorKind};
 use ragwort_wasm_host::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmHostLib, WasmRuntime};
 use ragwort_wasm_wasmtime::Wasmtime;
 

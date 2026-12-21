@@ -21,8 +21,9 @@ use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{Vector, Vectors};
-use ragwort_modules_core::{Error, Source, load_with};
+use ragwort_scheme::{Error, Source, load_with};
 use ragwort_wasm_compiler::codegen::{Builder, Joining, ProgramValue, code_cell, compile_form, fill_code_cell};
+use ragwort_wasm_compiler::{CompilerOptions, Cp0Passes, Passes, Pipeline};
 
 use crate::calls::{Called, call, load, released, run_load};
 use crate::{
@@ -34,6 +35,79 @@ thread_local! {
     /// The host call declarations that [`set_hosts`] gave, by which loads compile calls of host functions. Set once for the
     /// life of the instance.
     static HOSTS: Cell<Option<&'static [&'static [HostDef]]>> = const { Cell::new(None) };
+    /// The compiler options record, which the host writes in place and each load reads.
+    static OPTIONS: OptionsRecord = const { OptionsRecord::new() };
+}
+
+/// The compiler options record of `ragwort_wasm_layout::CompilerOptionsRecord`, with cells, since the host writes it.
+#[repr(C)]
+pub(crate) struct OptionsRecord {
+    passes: Cell<u32>,
+    cp0: Cell<u32>,
+    flags: Cell<u32>,
+    own_inline_limit: Cell<u32>,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(OptionsRecord, passes) == ragwort_wasm_layout::COMPILER_OPTIONS_PASSES as usize);
+    assert!(std::mem::offset_of!(OptionsRecord, cp0) == ragwort_wasm_layout::COMPILER_OPTIONS_CP0 as usize);
+    assert!(std::mem::offset_of!(OptionsRecord, flags) == ragwort_wasm_layout::COMPILER_OPTIONS_FLAGS as usize);
+    assert!(std::mem::offset_of!(OptionsRecord, own_inline_limit) == ragwort_wasm_layout::COMPILER_OPTIONS_OWN_INLINE_LIMIT as usize);
+    assert!(size_of::<OptionsRecord>() == ragwort_wasm_layout::COMPILER_OPTIONS_BYTES as usize);
+};
+
+// The words of the record of `CompilerOptions::DEFAULT`.
+const DEFAULT_PASSES: u32 = Passes::all().bits() as u32;
+const DEFAULT_CP0: u32 = Cp0Passes::all().bits() as u32;
+
+impl OptionsRecord {
+    /// Returns the record of [`CompilerOptions::DEFAULT`].
+    const fn new() -> Self {
+        OptionsRecord {
+            passes: Cell::new(DEFAULT_PASSES),
+            cp0: Cell::new(DEFAULT_CP0),
+            flags: Cell::new(0),
+            own_inline_limit: Cell::new(ragwort_wasm_layout::OWN_INLINE_NO_LIMIT),
+        }
+    }
+
+    /// Writes the defaults.
+    fn reset(&self) {
+        self.passes.set(DEFAULT_PASSES);
+        self.cp0.set(DEFAULT_CP0);
+        self.flags.set(0);
+        self.own_inline_limit.set(ragwort_wasm_layout::OWN_INLINE_NO_LIMIT);
+    }
+
+    /// Returns the options that the record holds. Fails with `ERR_INVALID_ARG` for a bit that names no pass, part or flag.
+    fn options(&self) -> Result<CompilerOptions, i32> {
+        let passes = u16::try_from(self.passes.get()).ok().and_then(Passes::from_bits).ok_or(ERR_INVALID_ARG)?;
+        let cp0 = u16::try_from(self.cp0.get()).ok().and_then(Cp0Passes::from_bits).ok_or(ERR_INVALID_ARG)?;
+        let flags = self.flags.get();
+        if flags & !ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS != 0 {
+            return Err(ERR_INVALID_ARG);
+        }
+        let abort_trials = flags & ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS != 0;
+        let limit = self.own_inline_limit.get();
+        let own_inline_limit = if limit == ragwort_wasm_layout::OWN_INLINE_NO_LIMIT {
+            None
+        } else {
+            Some(limit)
+        };
+        Ok(CompilerOptions { passes, cp0, abort_trials, own_inline_limit })
+    }
+}
+
+/// Returns the byte address of the compiler options record, which `gc_init` fills with the defaults and the host may write
+/// before each load. It is a static, so its address never changes. See `docs/wasm-abi/compiled-programs-and-loading.md`, section
+/// 4.20.
+pub fn compiler_options_addr() -> u32 {
+    OPTIONS.with(|record| record.passes.as_ptr() as usize as u32)
+}
+
+/// Writes the default compiler options into the record, for `gc_init`.
+pub(crate) fn reset_compiler_options() {
+    OPTIONS.with(OptionsRecord::reset);
 }
 
 /// Returns the host call declarations of the instance: none until [`set_hosts`] gave them.
@@ -170,12 +244,18 @@ const OPEN_MODULE_BYTES: usize = 256 << 10;
 /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
 pub struct LiveBackend {
     open: Rc<RefCell<OpenModule>>,
+    options: CompilerOptions,
 }
 
 impl LiveBackend {
     /// Returns a back end with no open module.
     pub fn new() -> LiveBackend {
-        LiveBackend { open: Rc::new(RefCell::new(OpenModule { builder: Builder::live(), cell: None, charged: 0 })) }
+        Self::with_options(CompilerOptions::DEFAULT)
+    }
+
+    /// Returns a back end with no open module, which compiles with `options`.
+    pub fn with_options(options: CompilerOptions) -> LiveBackend {
+        LiveBackend { open: Rc::new(RefCell::new(OpenModule { builder: Builder::live(), cell: None, charged: 0 })), options }
     }
 
     /// Finishes the open module, if it has forms, so every program value that this back end made has its bytes.
@@ -271,7 +351,8 @@ impl BackendCompile for LiveBackend {
         let Ok(mut open) = self.open.try_borrow_mut() else { return Err(CompileError::InvalidIrFound("a nested compile in a load")) };
         let cell = open.cell(mc)?;
         let joining = Joining { builder: &mut open.builder, cell: Some(cell) };
-        let compiled = compile_form(mc, self, form, names, unit, Some(joining), true)?;
+        let pipeline = Pipeline { backend: self, options: self.options };
+        let compiled = compile_form(mc, pipeline, form, names, unit, Some(joining), true)?;
         open.charge(mc)?;
         if open.builder.code_bytes() >= OPEN_MODULE_BYTES {
             open.finish(mc)?;
@@ -430,7 +511,9 @@ fn load_error_status(error: &Error) -> i32 {
 /// Expands, compiles, links, and runs the Scheme module named `name` (a string) from `sources`: a string, the one file of the
 /// module, which takes the module's name, or a list of `(file-name . text)` pairs of strings, the files of the module in order.
 /// `require`s resolve in `libraries`, a table from library name strings to `Module`s, or `#f` for none. `implicit` is a list of
-/// `Module`s that the module sees without requiring them, as a language's prelude, or `()` or `#f` for none.
+/// `Module`s that the module sees without requiring them, as a language's prelude, or `()` or `#f` for none. It compiles with the
+/// options of the compiler options record ([`compiler_options_addr`]) as it is when the load starts; a bit that names nothing
+/// fails the load with `ERR_INVALID_ARG`.
 ///
 /// Returns `(#t . #(module last warnings))` if all top-level forms succeed, where `warnings` is the list of the compile's
 /// warnings as strings (`file:line:column: warning: message`); `(#f . raised)` if a top-level form raises an uncaught
@@ -441,6 +524,10 @@ fn load_error_status(error: &Error) -> i32 {
 /// from outside it, so a collection inside the step can run while they do; the module, the forms, the warnings and the last
 /// value stay in a frame that the root `LOADS` holds until the load ends.
 pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64 {
+    let options = match OPTIONS.with(OptionsRecord::options) {
+        Ok(options) => options,
+        Err(status) => return report_u64(Err(status)),
+    };
     let compiled = released(|mc| {
         let strings = Strings::new(mc);
         let name_str = strings.string(Value::from_bits(name)).ok_or(ERR_TYPE)?;
@@ -471,9 +558,10 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         for (session, _) in &sessions {
             session_refs.push(session);
         }
-        let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit };
+        let inline_own = options.inlines_own();
+        let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit, inline_own };
         let mut resolver = TableResolver(libraries);
-        let backend = LiveBackend::new();
+        let backend = LiveBackend::with_options(options);
         let _release = ReleaseOpen { backend: &backend, mc };
         let loaded = match load_with(mc, symbols, &src, &mut resolver, &backend) {
             Ok(loaded) => loaded,

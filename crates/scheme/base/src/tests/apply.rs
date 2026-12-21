@@ -75,8 +75,8 @@ fn debug_procedures_take_each_count_of_arguments() {
                                   (debug/traceback) (debug/traceback \"m\") (debug/traceback \"m\" 2) (debug/traceback co \"c\" 0)))
                 (define (h) (list (g)))
                 (h)";
-    let want = "((\"g\" 1 \"car\" \"main:4 function g\\nmain:5 function h\\n\" \"m\\nmain:4 function g\\nmain:5 function h\\n\" \
-                \"m\\nmain:5 function h\\n\" \"c\\nmain:1 function inner\\nmain:1\\n\"))";
+    let want = "((\"g\" 1 \"car\" \"main:4 function g\\nmain:5 function h\\nmain:6\\n\" \"m\\nmain:4 function g\\nmain:5 function h\\nmain:6\\n\" \
+                \"m\\nmain:5 function h\\nmain:6\\n\" \"c\\nmain:1 function inner\\nmain:1\\n\"))";
     assert_eq!(eval(text), want);
 }
 

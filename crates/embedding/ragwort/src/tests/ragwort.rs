@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Bundle, CancelToken, EngineOptions, Error, Fault, Limits, ModuleBuilder, Ragwort, SCHEME, Shown, Value};
+use crate::{
+    Bundle, CancelToken, CompilerOptions, EngineOptions, Error, Fault, Hosts, Limits, ModuleBuilder, Ragwort, SCHEME, Shown, Value,
+};
 
 thread_local! {
     /// Scheme's modules, with the host calls of the tests, compiled once for the tests of a thread.
@@ -535,4 +537,44 @@ fn a_cancel_token_is_set_from_another_thread() {
     // A new token replaces the one that is set.
     ragwort.set_cancel_token(CancelToken::new());
     assert_eq!(last_value(main("1"), &ragwort).unwrap(), integer(1));
+}
+
+/// A module whose two procedures call helpers defined after them, and whose last line raises in `outer{which}`, called through a
+/// vector so that only the helper can be inlined.
+fn own_calls(which: u32) -> ModuleBuilder {
+    let text = format!(
+        "(require scheme)\n(define (outer1 x) (+ 1 (h1 x)))\n(define (outer2 x) (+ 1 (h2 x)))\n(define (h1 y) (car y))\n(define (h2 y) (car y))\n((vector-ref (vector outer{which}) 0) 5)"
+    );
+    main(text)
+}
+
+/// Returns whether the helper of `outer{which}` was inlined, as the trace of what `builder` raised shows.
+fn helper_inlined(builder: ModuleBuilder, ragwort: &Ragwort, which: u32) -> bool {
+    let Err(Error::Raised { message, .. }) = builder.run(ragwort) else { panic!("a raised value") };
+    let inlined = format!("in h{which} [inlined] (main.rg:");
+    let called = format!("in h{which} (main.rg:");
+    assert!(message.contains(&inlined) || message.contains(&called), "{message}");
+    message.contains(&inlined)
+}
+
+/// Returns the default options with an own-inline limit of `limit`.
+fn own_limit(limit: u32) -> CompilerOptions {
+    CompilerOptions { own_inline_limit: Some(limit), ..CompilerOptions::DEFAULT }
+}
+
+#[test]
+fn compiler_options_are_set_per_bundle_and_per_module() {
+    let ragwort = ragwort(LIMITS);
+    assert!(helper_inlined(own_calls(2), &ragwort, 2));
+    assert!(!helper_inlined(own_calls(2).compiler_options(own_limit(0)), &ragwort, 2));
+    // Each helper's template has two nodes, so a limit of two inlines the first call only.
+    assert!(helper_inlined(own_calls(1).compiler_options(own_limit(2)), &ragwort, 1));
+    assert!(!helper_inlined(own_calls(2).compiler_options(own_limit(2)), &ragwort, 2));
+    assert!(helper_inlined(own_calls(2).compiler_options(CompilerOptions::DEFAULT), &ragwort, 2));
+    // A bundle's options are the default of its runtimes' modules, which a module's own options replace.
+    let bundle = Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, Hosts::NONE).expect("the bundle builds");
+    let off = Ragwort::new(bundle.with_compiler_options(own_limit(0)), LIMITS).expect("a runtime starts");
+    assert!(!helper_inlined(own_calls(1), &off, 1));
+    assert!(helper_inlined(own_calls(1).compiler_options(CompilerOptions::DEFAULT), &off, 1));
+    assert_eq!(last_value(main("(require scheme) (define (f x) (* x 2)) (f 21)"), &off).unwrap(), integer(42));
 }

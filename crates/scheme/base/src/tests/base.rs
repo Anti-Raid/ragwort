@@ -3660,7 +3660,7 @@ fn errors_record_the_calls_in_progress() {
     // `outer` is inlined into the guard's body, and `inner` into its expansion. A template keeps lines by file name, so their
     // entries have the lines of their own code.
     assert_eq!(traced(lines.into()), Ok(Ok("((inner \"main\" 2) (outer \"main\" 5) (#f \"main\" 7))".into())));
-    assert_eq!(traced(format!("(define (inner x) (car x)) (define (outer x) (inner x)) {names} (outer 5))")), Ok(Ok("(inner #f #f)".into())));
+    assert_eq!(traced(format!("(define (inner x) (car x)) (define (outer x) (inner x)) {names} (outer 5))")), Ok(Ok("(inner outer #f)".into())));
     // A guard that matches no clause raises the condition again, which keeps the trace of where it was first raised.
     let again = "(define (inner x) (car x)) (define (outer x) (+ 1 (inner x)))";
     assert_eq!(traced(format!("{again} {names} (guard (e2 ((string? e2) 'no)) (outer 5)))")), Ok(Ok("(inner outer #f)".into())));
@@ -3683,7 +3683,7 @@ fn error_object_traceback_refuses_what_is_not_a_condition() {
 fn a_host_reads_the_trace_of_a_raised_condition() {
     let report = reported("(define (f x) (+ 1 (car x))) (+ 1 (f 1))");
     let trace: Vec<&str> = report.lines().skip(1).collect();
-    assert_eq!(trace, ["  in f (main:1)", "  at main:1"], "{report}");
+    assert_eq!(trace, ["  in f [inlined] (main:1)", "  at main:1"], "{report}");
     // A call stack deeper than the trace records keeps its innermost calls.
     let deep = reported("(define (deep n) (if (= n 0) (car n) (+ 1 (deep (- n 1))))) (deep 200)");
     let lines: Vec<&str> = deep.lines().skip(1).collect();
@@ -3733,7 +3733,7 @@ fn traces_mark_the_frames_that_tail_calls_replaced() {
     let caught = format!("{text} (rg/guard e (top) (error-object-traceback e))");
     assert_eq!(eval(&caught), "((inner \"main\" 1) (#f \"(...tail calls...)\" #f) (call \"main\" 3) (top \"main\" 5) (#f \"main\" 5))");
     let rendered = reported(&format!("{text} (+ 1 (top))"));
-    assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in inner (main:1)\n  (...tail calls...)\n  in call (main:3)\n  in top (main:5)\n  at main:5");
+    assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in inner (main:1)\n  (...tail calls...)\n  in call (main:3)\n  in top [inlined] (main:5)\n  at main:5");
 }
 
 /// The report of what was raised names the operation and its operands, the procedure that was called, the arity it expected and
@@ -3767,7 +3767,7 @@ fn a_host_matches_on_what_was_raised() {
     assert_eq!(reported("(raise 'plain)"), "uncaught: plain");
     // Each procedure in progress has a line of the trace.
     let rendered = reported("(define (f x) (+ 1 (car x))) (define (g x) (+ 1 (f x))) (+ 1 (g 5))");
-    assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in f (main:1)\n  in g (main:1)\n  at main:1");
+    assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in f [inlined] (main:1)\n  in g [inlined] (main:1)\n  at main:1");
     // The parts of an error object are the program's to read too.
     let parts = "(map (lambda (thunk) (guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e)))) (thunk)))
                       (list (lambda () (car 5)) (lambda () (vector-ref (vector 1) 9)) (lambda () (error \"bad\" 1 2))))";
@@ -3936,7 +3936,7 @@ fn inlined_procedures_keep_their_place_in_a_trace() {
     assert_eq!(traced(format!("{looped}\n{names}\n  (+ 1 (outer 5)))")), Ok(Ok("((outer \"main\" 5) (#f \"main\" 7))".into())));
     // A host sees which entries were inlined, and the rendered report marks them.
     let rendered = reported(&format!("{once}\n(+ 1 (outer 5))"));
-    assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in helper [inlined] (main:3)\n  in outer (main:4)\n  at main:5");
+    assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in helper [inlined] (main:3)\n  in outer [inlined] (main:4)\n  at main:5");
     // An unfolded `for-each` has an entry of its own. The lambda passed to it is part of the caller. `walk` is called from a vector,
     // so it is not inlined.
     let rendered = reported("(define (walk xs)\n  (for-each (lambda (x) x) xs))\n((vector-ref (vector walk) 0) 5)");
@@ -4886,3 +4886,6 @@ fn the_else_of_an_and_test_runs_once_and_only_when_taken() {
                    (list (g 5) n (g 50) n (g -1) n (g 'a) n)";
     assert_eq!(eval(program), "(105 0 99 1 98 2 97 3)");
 }
+
+#[path = "order.rs"]
+mod order;

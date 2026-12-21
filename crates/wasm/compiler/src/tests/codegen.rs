@@ -146,6 +146,8 @@ thread_local! {
     static HINTED_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_call_target` from compiled code on this thread: the calls that took no inline or direct path.
     static CALL_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The calls of `gc_cons` from compiled code on this thread: the conses that took no inline path.
+    static RUNTIME_CONSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The engine, the runtime and the support module, compiled once for all the tests.
@@ -224,6 +226,13 @@ impl Loaded {
             .func_wrap(RUNTIME_MODULE, "gc_call_target", move |mut caller: wasmtime::Caller<'_, ()>, procedure: i64, count: i32| {
                 CALL_TARGETS.with(|calls| calls.set(calls.get() + 1));
                 target.call(&mut caller, (procedure, count))
+            })
+            .expect("the counted import");
+        let cons = runtime.get_typed_func::<(i64, i64), i64>(&mut store, "gc_cons").expect("the export");
+        linker
+            .func_wrap(RUNTIME_MODULE, "gc_cons", move |mut caller: wasmtime::Caller<'_, ()>, head: i64, tail: i64| {
+                RUNTIME_CONSES.with(|conses| conses.set(conses.get() + 1));
+                cons.call(&mut caller, (head, tail))
             })
             .expect("the counted import");
         let compiled_instance = linker.instantiate(&mut store, &compiled_module).expect("the compiled module links");
@@ -642,6 +651,8 @@ struct Agreed {
     heads: u32,
     /// The calls of `gc_call_target` in the wasm run.
     call_targets: u32,
+    /// The calls of `gc_cons` in the wasm run.
+    runtime_conses: u32,
 }
 
 fn agree(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> Agreed {
@@ -669,11 +680,13 @@ fn agree_with(options: CompilerOptions, slice: u64, build: impl for<'gc> FnOnce(
         let expected = vm_recorded::vm_recorded(&format!("{name}#{index}"));
         let mut loaded = Loaded::new(&compiled, slice);
         CALL_TARGETS.with(|calls| calls.set(0));
+        RUNTIME_CONSES.with(|conses| conses.set(0));
         let (result, pauses) = loaded.run_root();
         let call_targets = CALL_TARGETS.with(std::cell::Cell::get);
+        let runtime_conses = RUNTIME_CONSES.with(std::cell::Cell::get);
         let seen = loaded.seen(result);
         assert_eq!(format!("{seen:?}"), expected);
-        Agreed { seen, pauses, heads: compiled.table_size - (compiled.root + 1), call_targets }
+        Agreed { seen, pauses, heads: compiled.table_size - (compiled.root + 1), call_targets, runtime_conses }
     })
 }
 
@@ -1324,12 +1337,14 @@ fn apply_agrees_with_the_vm() {
         Core::Intrinsic(Prim::Request(Request::Apply), args, None)
     }
 
-    // Tail apply with leading args + list.
-    agree(|_| {
+    // Tail apply with leading args + list. The leading args are consed inline, as `cons` is: a runtime cons costs as much as
+    // the call it feeds.
+    let leading = agree(|_| {
         let f = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Mul, vec![var(2), var(3)])]));
         let tail = prim(Intrinsic::Cons, vec![q(4), prim(Intrinsic::Cons, vec![q(5), Core::Quote(Value::NULL)])]);
         let_(vec![(4, set_slot(0, f))], apply_call(vec![slot(0, false), q(2), tail]))
     });
+    assert_eq!(leading.runtime_conses, 0);
 
     // Non-tail apply (splits block + resumes).
     agree(|_| {
@@ -1360,7 +1375,7 @@ fn apply_agrees_with_the_vm() {
 /// Options of the shared passes that keep calls of known procedures as calls: no inlining and no contification.
 fn calls_kept() -> CompilerOptions {
     use ragwort_common_compiler::{Cp0Passes, Passes};
-    CompilerOptions { passes: Passes::all() - Passes::CONTIFY, cp0: Cp0Passes::all() - Cp0Passes::INLINE - Cp0Passes::WRAPPERS, abort_trials: false }
+    CompilerOptions { passes: Passes::all() - Passes::CONTIFY, cp0: Cp0Passes::all() - Cp0Passes::INLINE - Cp0Passes::WRAPPERS, abort_trials: false, own_inline_limit: None }
 }
 
 /// `(guard (v (#t handler)) body)`.

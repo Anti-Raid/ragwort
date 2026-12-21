@@ -12,7 +12,7 @@
 //! for small lambdas capturing only parameters and other immutable module slots, inline their call sites directly.
 //! Mutable exports are accessed dynamically at runtime via `module-ref`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::hash::{HashMap, HashSet};
 
@@ -815,6 +815,9 @@ pub struct Unit<'b, 'gc> {
     assigned: RefCell<Vec<u32>>,
     /// Frozen constant tables defined by this form, merged into the builder after compilation.
     frozen: RefCell<Vec<(u32, FrozenTable<'gc>)>>,
+    /// The template nodes that the module's forms expanded for calls of its own procedures so far, this form's included, merged
+    /// into the builder after compilation.
+    own_nodes: Cell<u32>,
 }
 
 impl<'b, 'gc> Unit<'b, 'gc> {
@@ -869,10 +872,12 @@ impl<'b, 'gc> Unit<'b, 'gc> {
 
     /// Returns the template of the module's procedure in variable `slot` for a call with `args` arguments.
     ///
-    /// Returns `None` if the variable is assigned or not yet defined, or if its template loses traceback entries. See [`Own`].
+    /// Returns `None` if the variable is assigned, if its form is not compiled yet, or if its template loses traceback entries. See
+    /// [`Own`].
     pub fn own_template(&self, slot: u32, args: usize) -> Option<Own<'_, 'gc>> {
         let builder = self.builder;
-        if builder.assigned.contains(&slot) || builder.defined_by.get(slot as usize).is_none_or(|&form| form >= self.form) {
+        let &defining = builder.defined_by.get(slot as usize)?;
+        if builder.assigned.contains(&slot) || defining == self.form {
             return None;
         }
         let &procedure = builder.own_inlines.get(&slot)?;
@@ -882,7 +887,21 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         if guarded && procedure.is_none() {
             return None;
         }
-        Some(Own { inline, procedure, guarded })
+        // A form before the callee's definition can run the call before that definition. Reading the variable first makes such a
+        // call fail as an undefined variable, as the call itself would. A guard reads it anyway.
+        let check = defining > self.form && !guarded;
+        Some(Own { inline, procedure, guarded, check })
+    }
+
+    /// Returns how many template nodes the module's forms expanded for calls of its own procedures so far. A compiler bounds the
+    /// cost of those calls with it.
+    pub fn own_nodes(&self) -> u32 {
+        self.own_nodes.get()
+    }
+
+    /// Records that the module's forms expanded `nodes` template nodes for calls of its own procedures so far, this form's included.
+    pub fn set_own_nodes(&self, nodes: u32) {
+        self.own_nodes.set(nodes);
     }
 
     /// Returns the procedure that the template of variable `slot` was made from, if it was made at compile time.
@@ -915,6 +934,9 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         self.builder.struct_call(slot, self.form).filter(|call| call.takes(args))
     }
 }
+
+/// The work charged for each node that [`ModuleBuilder::forms_read`] visits: a quarter of a unit of fuel.
+pub const GRAPH_WORK: u64 = 256;
 
 /// Converts a variable index into a `u32` slot number.
 fn bound_slot(slot: usize) -> u32 {
@@ -1015,6 +1037,8 @@ pub struct ModuleBuilder<'b, 'gc> {
     frozen_tables: HashMap<u32, FrozenTable<'gc>>,
     /// Same-module inlineable procedure slots mapped to their known closure value, if any (see [`Unit::own_template`]).
     own_inlines: HashMap<u32, Option<Value<'gc>>>,
+    /// The template nodes that its compiled forms expanded for calls of its own procedures (see [`Unit::own_nodes`]).
+    own_nodes: u32,
     /// The variables whose procedures the next form compiled with [`ModuleBuilder::compile`] gives templates, besides the one that
     /// a definition defines. See [`ModuleBuilder::template_for`].
     pending_templates: Vec<u32>,
@@ -1029,6 +1053,8 @@ pub struct Own<'u, 'gc> {
     pub procedure: Option<Value<'gc>>,
     /// Whether a program can still assign the variable. An integrated call then runs only if the variable holds `procedure`.
     pub guarded: bool,
+    /// Whether an integrated call without a guard reads the variable first, as a checked read: the template is of a later form.
+    pub check: bool,
 }
 
 /// Inline metadata collected when compiling a procedure definition (see [`Unit::own_template`]).
@@ -1105,6 +1131,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             settled: false,
             frozen_tables: HashMap::default(),
             own_inlines: HashMap::default(),
+            own_nodes: 0,
             pending_templates: Vec::new(),
             unnamed: HashSet::default(),
         }
@@ -1114,8 +1141,8 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     ///
     /// Once settled, immutable [`FrozenTable`] variables can be constant-folded and same-module inlined calls
     /// need no runtime identity guard. Drivers with all forms upfront call this before compiling; streaming
-    /// drivers defer only forms where [`ModuleBuilder::reads_frozen_table`] is true, then call `settle` before
-    /// compiling those deferred forms.
+    /// drivers defer the forms that read the module's own variables, or only those where [`ModuleBuilder::reads_frozen_table`] is
+    /// true, then call `settle` before compiling those deferred forms.
     pub fn settle<'c>(&mut self, forms: impl IntoIterator<Item = &'c Core<'gc>>)
     where
         'gc: 'c,
@@ -1135,14 +1162,13 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         self.settled = true;
     }
 
-    /// Returns whether `core` references any variable defined as a frozen constant table, signaling
-    /// streaming drivers to defer compiling it until [`ModuleBuilder::settle`].
-    pub fn reads_frozen_table(&self, core: &Core<'gc>) -> bool {
-        if self.frozen_tables.is_empty() {
-            return false;
-        }
+    /// Adds to `out` the forms other than `form` that define the module variables that `core` reads, each once. A driver compiles
+    /// those first, so that `core`'s calls of their procedures can be inlined. Charges [`GRAPH_WORK`] for each node of `core`.
+    pub fn forms_read(&self, mc: &Mutation<'gc>, form: u32, core: &Core<'gc>, out: &mut Vec<u32>) -> Result<(), CompileError> {
+        let mut seen: HashSet<u32> = out.iter().copied().collect();
         let mut todo = vec![core];
         while let Some(core) = todo.pop() {
+            mc.spend_work(GRAPH_WORK)?;
             let slot = match core {
                 Core::Ref(Place::Slot { slot, .. }) => Some(*slot),
                 Core::Global(name, _) => match self.binding(*name) {
@@ -1151,12 +1177,54 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
                 },
                 _ => None,
             };
-            if slot.is_some_and(|slot| self.frozen_tables.contains_key(&slot)) {
-                return true;
+            if let Some(&defining) = slot.and_then(|slot| self.defined_by.get(slot as usize))
+                && defining != form
+                && seen.insert(defining)
+            {
+                out.push(defining);
             }
             core.parts(&mut todo);
         }
-        false
+        Ok(())
+    }
+
+    /// Returns whether `core` reads a variable defined as a frozen constant table, for a driver that defers only those forms until
+    /// [`ModuleBuilder::settle`]. Charges [`GRAPH_WORK`] for each node of `core`.
+    pub fn reads_frozen_table(&self, mc: &Mutation<'gc>, core: &Core<'gc>) -> Result<bool, CompileError> {
+        if self.frozen_tables.is_empty() {
+            return Ok(false);
+        }
+        let mut todo = vec![core];
+        while let Some(core) = todo.pop() {
+            mc.spend_work(GRAPH_WORK)?;
+            let slot = match core {
+                Core::Ref(Place::Slot { slot, .. }) => Some(*slot),
+                Core::Global(name, _) => match self.binding(*name) {
+                    Some(Binding::Slot(slot)) => Some(slot),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(slot) = slot
+                && self.frozen_tables.contains_key(&slot)
+            {
+                return Ok(true);
+            }
+            core.parts(&mut todo);
+        }
+        Ok(false)
+    }
+
+    /// Takes the variables that [`ModuleBuilder::template_for`] named for the next form, for a driver that compiles that form later.
+    /// Give them back with [`ModuleBuilder::restore_templates`] just before it compiles the form.
+    pub fn take_templates(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_templates)
+    }
+
+    /// Makes the next form compiled with [`ModuleBuilder::compile`] give templates to the procedures it stores in `templates`, which
+    /// [`ModuleBuilder::take_templates`] took.
+    pub fn restore_templates(&mut self, templates: Vec<u32>) {
+        self.pending_templates = templates;
     }
 
     pub fn name(&self) -> Value<'gc> {
@@ -1778,9 +1846,11 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
                 (Core::Set(Place::Slot { slot, checked: false }, Box::new(value)), defining)
             }
         };
-        let unit = Unit { builder: self, form, defining, templates, assigned: RefCell::default(), frozen: RefCell::default() };
+        let own_nodes = Cell::new(self.own_nodes);
+        let unit = Unit { builder: self, form, defining, templates, assigned: RefCell::default(), frozen: RefCell::default(), own_nodes };
         let (thunk, defined) = compile_in(mc, self.module, &core, Some(&unit), self.backend)?;
-        let (assigned, frozen) = (unit.assigned.into_inner(), unit.frozen.into_inner());
+        let (assigned, frozen, own_nodes) = (unit.assigned.into_inner(), unit.frozen.into_inner(), unit.own_nodes.get());
+        self.own_nodes = own_nodes;
         self.assigned.extend(assigned);
         self.frozen_tables.extend(frozen);
         for defined in defined {

@@ -163,6 +163,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             imports,
             trials: Vec::new(),
             budget,
+            own_nodes: unit.map_or(0, Unit::own_nodes),
+            own_limit: options.own_inline_limit,
             always_abort: options.abort_trials,
             passes: options.cp0,
             kept_log: Vec::new(),
@@ -184,6 +186,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         }
         let root = pass.pop();
+        if let Some(unit) = unit {
+            unit.set_own_nodes(pass.own_nodes);
+        }
         (root, pass.supply)
     }
 }
@@ -550,6 +555,10 @@ pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     trials: Vec<Trial<'s, 'd, 'gc>>,
     /// The trials that the form may still start.
     budget: usize,
+    /// The template nodes that tries of the module's own procedures expanded so far in the module, this form's included.
+    own_nodes: u32,
+    /// The most template nodes that the module may expand for its own procedures (see [`CompilerOptions::own_inline_limit`]).
+    own_limit: Option<u32>,
     /// Whether every trial aborts (see [`CompilerOptions::abort_trials`]).
     always_abort: bool,
     /// The parts of cp0 that run.

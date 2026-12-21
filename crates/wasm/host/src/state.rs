@@ -38,6 +38,8 @@ pub struct HostState {
     pub(crate) host_text_area: u32,
     /// The address of the epoch word of the inline table read, read once at load. It is a static too.
     pub(crate) hint_epoch: u32,
+    /// The address of the compiler options record, read once at load. It is a static too.
+    pub(crate) compiler_options: u32,
     /// The address of the cells that the host's table reads use, once `gc_hint_cells` gave them, or 0 if it refused.
     pub(crate) table_cells: Option<u32>,
     /// The fault of the last host call that failed. See [`HostDispatch::run`](crate::HostDispatch::run).
@@ -81,6 +83,7 @@ impl HostState {
             last_error_word: 0,
             host_text_area: 0,
             hint_epoch: 0,
+            compiler_options: 0,
             table_cells: None,
             fault: None,
             objects: SharedObjects::default(),

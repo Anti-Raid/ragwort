@@ -43,10 +43,20 @@ pub struct CompilerOptions {
     /// Aborts every inlining trial and turns off [`Cp0Passes::WRAPPERS`]. The code must be the same as without `INLINE` and
     /// `WRAPPERS`; a difference means that an abort left a change behind.
     pub abort_trials: bool,
+    /// The most template nodes that cp0 may expand in one module for calls of the module's own procedures. Every try counts,
+    /// also one that aborts, since those cost compile time too. A call whose template no longer fits compiles as a plain call.
+    /// The calls are counted in compile order, which is the same for the same source. `None` sets no limit, and `Some(0)` turns
+    /// such inlining off, as clearing [`Cp0Passes::OWN`] does.
+    pub own_inline_limit: Option<u32>,
 }
 
 impl CompilerOptions {
-    pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false };
+    pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false, own_inline_limit: None };
+
+    /// Returns whether calls of a module's own procedures may be inlined. If not, a loader need not wait for a form's callees.
+    pub fn inlines_own(&self) -> bool {
+        self.passes.contains(Passes::CP0) && self.cp0.contains(Cp0Passes::INLINE | Cp0Passes::OWN) && self.own_inline_limit != Some(0)
+    }
 }
 
 impl Default for CompilerOptions {
@@ -86,7 +96,7 @@ bitflags::bitflags! {
 bitflags::bitflags! {
     /// A set of the parts of cp0, the optimizer that runs first. Every set gives code that runs the same.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Cp0Passes: u8 {
+    pub struct Cp0Passes: u16 {
         /// Inlines calls of known procedures, imported, own or local, by trials.
         const INLINE = 1;
         /// Turns a call of a procedure that only wraps one operation, such as `car`, into that operation, without a trial.
@@ -107,6 +117,9 @@ bitflags::bitflags! {
         /// Learns what variables hold, such as the parts of a pair or struct built in place, and uses it and the facts of tests
         /// in intrinsic calls, such as a field read of a known struct.
         const FACTS = 1 << 7;
+        /// Lets [`Cp0Passes::INLINE`] inline calls of the module's own procedures. Without it, a loader need not wait for a
+        /// form's callees before compiling it, which saves compile time on large modules.
+        const OWN = 1 << 8;
     }
 }
 
