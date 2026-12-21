@@ -1,22 +1,16 @@
-//! [`Wasm`], the wasm back end, and [`WasmRuntime`], an instance of the runtime that hosts drive.
+//! [`Wasm`], the runs of the wasm runtime, and [`WasmRuntime`], an instance of the runtime that hosts drive.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use ragwort_common_front::{BackendCompile, CompileError, Compiled, Lowered, ir, module};
-use ragwort_common_types::gc::{Gc, Mutation, Value};
-use ragwort_common_core::equal::PER_FUEL;
-use ragwort_common_core::objects::Module;
-use ragwort_common_core::runner::Outcome;
-use ragwort_common_core::{Fault, Runner};
-use ragwort_wasm_compiler::codegen::{Builder, Linked};
+use ragwort_embedding_host::Fault;
 
 use crate::cx::{Calls, Invariant, WasmCx, WasmValue};
 use crate::direct::Layouts;
 use crate::dispatch::HostDispatch;
 use crate::engine::{Access, Engine, EngineError, Export};
+use crate::layout::{STAMP, WORK_PER_FUEL};
 use crate::program::Links;
 use crate::state::{HostState, WasmHandle};
 
@@ -27,38 +21,9 @@ mod tests;
 /// The root slots that a runtime starts with. Each handle holds one, and the table grows when they are all held.
 const INITIAL_ROOTS: u32 = 64;
 
-/// The wasm back end on the engine `E`. It is a type, not a value of use: its associated functions drive runs. A
-/// value from [`Wasm::linking`] also gathers the forms that it compiles into one module.
+/// The runs of the wasm runtime on the engine `E`. It is a type, not a value: its associated functions drive runs.
 pub struct Wasm<E> {
     engine: PhantomData<fn() -> E>,
-    /// The module that compiles add their forms to, for a back end from [`Wasm::linking`].
-    builder: Option<RefCell<Builder>>,
-}
-
-impl<E> Wasm<E> {
-    /// Returns a back end whose compiles each make a module of their own.
-    pub const fn new() -> Self {
-        Self { engine: PhantomData, builder: None }
-    }
-
-    /// Returns a back end whose compiles add each form to one module, as the forms of a file. Each compile's program value
-    /// holds no bytes; [`Wasm::finish_module`] returns the module, which [`WasmRuntime::load_linked`] loads.
-    pub fn linking() -> Self {
-        Self { engine: PhantomData, builder: Some(RefCell::new(Builder::new())) }
-    }
-
-    /// Returns the module of the forms compiled since the last call, and starts a new one. Returns `None` for a back end from
-    /// [`Wasm::new`].
-    pub fn finish_module(&self) -> Option<Linked> {
-        let builder = self.builder.as_ref()?;
-        Some(builder.replace(Builder::new()).finish())
-    }
-}
-
-impl<E> Default for Wasm<E> {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// An instance of the runtime on the engine `E`, with its host calls.
@@ -67,8 +32,6 @@ pub struct WasmRuntime<E: Engine> {
     state: Rc<RefCell<HostState>>,
     /// The support module and the shared table's next free slot, once a program is loaded.
     links: Links<E>,
-    /// The vectors of the libraries that loaded programs may import, by name.
-    libraries: HashMap<String, WasmHandle>,
 }
 
 impl<E: Engine> WasmRuntime<E> {
@@ -93,7 +56,7 @@ impl<E: Engine> WasmRuntime<E> {
         if results[0] as i64 != 0 {
             return Err(EngineError::Start(results[0] as i64 as i32));
         }
-        let mut runtime = Self { instance, state, links, libraries: HashMap::new() };
+        let mut runtime = Self { instance, state, links };
         {
             let mut state = runtime.state.borrow_mut();
             let mut calls = Calls { access: &mut runtime.instance, error_word: 0 };
@@ -120,7 +83,7 @@ impl<E: Engine> WasmRuntime<E> {
     /// Sets the token that cancels this runtime's runs: a run that pauses after the token is cancelled ends with
     /// [`Fault::Cancelled`], its records dropped, as a VM run does at its next slice. Compiled code pauses at least every
     /// [`crate::SLICE`] units of work. `None` takes the token away.
-    pub fn set_cancel_token(&mut self, token: Option<ragwort_common_core::CancelToken>) {
+    pub fn set_cancel_token(&mut self, token: Option<ragwort_embedding_host::CancelToken>) {
         self.state.borrow_mut().cancel = token;
     }
 
@@ -135,8 +98,8 @@ impl<E: Engine> WasmRuntime<E> {
     /// across steps.
     ///
     /// ```compile_fail
-    /// use ragwort_common_core::Fault;
-    /// use ragwort_common_core::host::HostCx;
+    /// use ragwort_embedding_host::Fault;
+    /// use ragwort_embedding_host::host::HostCx;
     /// use ragwort_wasm_host::{Engine, WasmRuntime};
     ///
     /// fn escaped<E: Engine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
@@ -149,8 +112,8 @@ impl<E: Engine> WasmRuntime<E> {
     /// A value of one runtime is no value of another:
     ///
     /// ```compile_fail
-    /// use ragwort_common_core::Fault;
-    /// use ragwort_common_core::host::HostCx;
+    /// use ragwort_embedding_host::Fault;
+    /// use ragwort_embedding_host::host::HostCx;
     /// use ragwort_wasm_host::{Engine, WasmRuntime};
     ///
     /// fn mixed<E: Engine>(first: &mut WasmRuntime<E>, second: &mut WasmRuntime<E>) -> Result<(), Fault> {
@@ -182,19 +145,10 @@ impl<E: Engine> WasmRuntime<E> {
         Ok(WasmSession { instance: &mut self.instance, state: &self.state, links: &self.links, step: PhantomData })
     }
 
-    /// Returns the runtime's instance, its host state and what it has linked, apart.
-    pub(crate) fn parts_linked(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>, &Links<E>) {
-        (&mut self.instance, &self.state, &self.links)
-    }
-
     /// Returns how many modules that compiles inside the runtime made (`gc_load_module`) the host has linked. See
     /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
     pub fn live_modules(&self) -> usize {
         self.links.live_count()
-    }
-
-    pub(crate) fn libraries(&mut self) -> &mut HashMap<String, WasmHandle> {
-        &mut self.libraries
     }
 
     /// Runs a full collection, between steps, and drops the data of the external references that it freed. The root slots of
@@ -225,12 +179,12 @@ impl<E: Engine> WasmRuntime<E> {
     }
 }
 
-/// Checks that the runtime's layout stamp is this build's ([`ragwort_wasm_layout::stamp`]): the host reads memory by the
-/// same constants as the runtime.
+/// Checks that the runtime's layout stamp is the one of the layout JSON that this build read ([`STAMP`]): the host reads
+/// memory by the same facts as the runtime.
 fn check_stamp(instance: &mut dyn Access) -> Result<(), EngineError> {
     let mut results = [0];
     instance.call(Export::LayoutStamp, &[], &mut results)?;
-    let host = ragwort_wasm_layout::stamp();
+    let host = STAMP;
     if results[0] != host {
         return Err(EngineError::Stamp { runtime: results[0], host });
     }
@@ -292,77 +246,8 @@ impl<E: Engine> Drop for WasmSession<'_, '_, E> {
     }
 }
 
-/// A compile returns a program value as its thunk ([`ragwort_wasm_compiler::codegen::Compiled::to_value`]), which
-/// [`WasmRuntime::load`] loads. What the code generator cannot compile yet fails with [`CompileError::NotYet`].
-impl<E: Engine> BackendCompile for Wasm<E> {
-    fn compile<'id, 'gc>(
-        &self,
-        mc: &Mutation<'gc>,
-        _module: Option<Gc<'gc, Module>>,
-        form: Lowered<'id, 'gc>,
-        names: &mut ir::Origins<'gc>,
-        unit: Option<&module::Unit<'_, 'gc>>,
-    ) -> Result<Compiled<'gc>, CompileError> {
-        let pipeline = ragwort_wasm_compiler::Pipeline { backend: self, options: ragwort_wasm_compiler::CompilerOptions::DEFAULT };
-        if let Some(builder) = &self.builder {
-            let mut builder = builder.borrow_mut();
-            let joining = ragwort_wasm_compiler::codegen::Joining { builder: &mut builder, cell: None };
-            ragwort_wasm_compiler::codegen::compile_form(mc, pipeline, form, names, unit, Some(joining), false)
-        } else {
-            ragwort_wasm_compiler::codegen::compile_form(mc, pipeline, form, names, unit, None, false)
-        }
-    }
-
-    fn runner(&self, _segment: usize, fuel: u64) -> Box<dyn Runner> {
-        Box::new(NoRunner { fuel })
-    }
-
-    /// This back end runs no code at compile time, so nothing is a transformer.
-    fn is_transformer<'gc>(&self, _mc: &Mutation<'gc>, _value: Value<'gc>) -> bool {
-        false
-    }
-
-    /// This back end compiles no procedures, so none has a pool.
-    fn template_pool<'gc>(&self, _mc: &Mutation<'gc>, _procedure: Value<'gc>) -> Option<Value<'gc>> {
-        None
-    }
-
-    /// Wasm-compiled modules run in Wasm linear memory, not in the compiling arena, so importing their variables reads
-    /// them dynamically via `module-ref`.
-    fn imports_by_slot(&self) -> bool {
-        true
-    }
-}
-
-/// The compile-time runner of this back end, which runs no code at compile time. Every run fails with
-/// [`Fault::NotPending`]. So a module whose expansion runs code, such as a procedural macro transformer or `define-for-syntax`
-/// code, fails to compile here with a `Transformer` error: such modules compile inside the runtime (`gc_load_module`), the one
-/// place that runs compile-time code.
-struct NoRunner {
-    fuel: u64,
-}
-
-impl Runner for NoRunner {
-    fn start<'gc>(&mut self, _mc: &Mutation<'gc>, _procedure: Value<'gc>, _args: &[Value<'gc>]) -> Result<(), Fault> {
-        Err(Fault::NotPending)
-    }
-
-    fn run<'gc>(&mut self, _mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
-        Err(Fault::NotPending)
-    }
-
-    fn fuel(&self) -> u64 {
-        self.fuel
-    }
-
-    fn set_fuel(&mut self, fuel: u64) {
-        self.fuel = fuel;
-    }
-}
-
-/// Values, handles and coroutines go through the runtime's exports. [`WasmSession::start`] starts a run of a loaded program,
-/// and [`Wasm::run`] goes on with it after a pause. Compiled code cannot switch coroutines yet, so [`Wasm::resume`],
-/// [`Wasm::raise_in`], [`Wasm::close`] and [`Wasm::kill`] fail with [`Fault::NotPending`]. The runtime's side of a
+/// Values, handles and coroutines go through the runtime's exports. A run starts in a coroutine: [`Wasm::make_coroutine`]
+/// makes it, [`Wasm::resume`] starts it, and [`Wasm::run`] goes on with it after a pause. The runtime's side of a
 /// switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames stay on the coroutine's segment as continuation
 /// records, and a switch returns into the other coroutine's top record.
 impl<E: Engine> Wasm<E> {
@@ -417,19 +302,19 @@ impl<E: Engine> Wasm<E> {
         crate::program::close_coroutine(session, coroutine)
     }
 
-    /// Returns the fuel left for runs. The runtime counts work, and a unit of fuel is [`PER_FUEL`] units of work.
+    /// Returns the fuel left for runs. The runtime counts work, and a unit of fuel is [`WORK_PER_FUEL`] units of work.
     pub fn fuel(session: &WasmSession<'_, '_, E>) -> u64 {
         let Some(address) = session.state.borrow().work_address else { return 0 };
         let mut bytes = [0; 8];
         if session.instance.read(address, &mut bytes).is_err() {
             return 0;
         }
-        u64::from_le_bytes(bytes) / PER_FUEL
+        u64::from_le_bytes(bytes) / WORK_PER_FUEL
     }
 
     /// Sets the fuel left for runs.
     pub fn set_fuel(session: &mut WasmSession<'_, '_, E>, fuel: u64) {
-        let _set = session.calls().status(Export::SetWork, &[fuel.saturating_mul(PER_FUEL)]);
+        let _set = session.calls().status(Export::SetWork, &[fuel.saturating_mul(WORK_PER_FUEL)]);
     }
 }
 

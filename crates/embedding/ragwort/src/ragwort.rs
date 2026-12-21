@@ -4,11 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ragwort_common_core::host::{HostCx, HostDef};
-use ragwort_common_core::{CancelToken, Fault};
-use ragwort_common_front::Callable;
-use ragwort_common_types::gc::Value as GcValue;
-use ragwort_modules_core::bundle::PrebuiltModule;
+use ragwort_embedding_host::host::{HostCx, HostDef};
+use ragwort_embedding_host::{CancelToken, Fault};
+use ragwort_embedding_modules::bundle::PrebuiltModule;
+use ragwort_wasm_host::layout::{VALUE_NIL, VALUE_NONE, VALUE_NULL, VALUE_VOID};
 use ragwort_wasm_host::{Engine, EngineError, HostDispatch, CompilerOptions, Loaded, MAX_NESTED, WasmCx, WasmHandle, WasmHostLib, WasmRuntime, WasmValue};
 use ragwort_wasm_wasmtime::{EngineOptions, Wasmtime};
 
@@ -20,6 +19,9 @@ pub static RUNTIME: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "
 
 /// The fuel that loading the bundle's modules into a new runtime may use. The modules are the embedder's, not untrusted code.
 const BUNDLE_FUEL: u64 = 1 << 40;
+
+/// The arena of the instance that [`Hosts::check`] makes to try the declarations.
+const PROBE_HEAP: u32 = 8 << 20;
 
 /// The number of the next runtime. A module knows its runtime by it.
 static RUNTIMES: AtomicU64 = AtomicU64::new(0);
@@ -58,7 +60,7 @@ impl Hosts {
     pub const NONE: Hosts = Hosts { wasm: &[], defs: &[] };
 
     /// Checks that the declarations are those of the libraries, and that no host call hides a standard primitive or another call.
-    pub(crate) fn check(self) -> Result<(), Error> {
+    pub(crate) fn check(self, engine: &Wasmtime, runtime: &<Wasmtime as Engine>::Module) -> Result<(), Error> {
         let mut same = self.wasm.len() == self.defs.len();
         for (library, defs) in self.wasm.iter().zip(self.defs) {
             if library.defs != *defs {
@@ -68,10 +70,23 @@ impl Hosts {
         if !same {
             return Err(Error::Hosts("the declarations are not those of the host libraries".to_string()));
         }
-        if let Some(name) = Callable::new(self.defs).clash() {
-            return Err(Error::Hosts(format!("host call `{name}` has the name of a standard primitive or another host call")));
+        let mut seen = std::collections::HashSet::new();
+        for defs in self.defs {
+            for def in defs.iter() {
+                if !seen.insert(def.name) {
+                    return Err(Error::Hosts(format!("host call `{}` has the name of another host call", def.name)));
+                }
+            }
         }
-        Ok(())
+        if self.defs.is_empty() {
+            return Ok(());
+        }
+        // Only the runtime knows the names of the standard primitives. An instance refuses declarations that take one.
+        match WasmRuntime::with_module(engine, runtime, PROBE_HEAP, HostDispatch { libs: self.wasm }) {
+            Ok(_) => Ok(()),
+            Err(EngineError::Start(-1)) => Err(Error::Hosts("a host call has the name of a standard primitive".to_string())),
+            Err(error) => Err(Error::of_engine(error)),
+        }
     }
 }
 
@@ -104,9 +119,9 @@ impl Bundle {
 
     /// Like [`Bundle::build_with_hosts`], with the runtime asset `runtime`, such as a test build of it.
     pub(crate) fn build_runtime(runtime: &[u8], modules: &[&'static PrebuiltModule], options: EngineOptions, hosts: Hosts) -> Result<Self, Error> {
-        hosts.check()?;
         let engine = Wasmtime::with_options(options).map_err(Error::of_engine)?;
         let runtime = engine.load(runtime).map_err(Error::of_engine)?;
+        hosts.check(&engine, &runtime)?;
         let mut ordered = Vec::new();
         for module in modules {
             Self::visit(module, &mut ordered);
@@ -406,16 +421,16 @@ impl RawRagwort {
     /// Returns `value` as a [`Value`] if it is an immediate, or a flonum or an integer that fits an `i64`.
     fn immediate<'gc>(cx: &mut WasmCx<'_, 'gc>, value: WasmValue<'gc>) -> Option<Value> {
         let bits = value.bits();
-        if bits == GcValue::NULL.to_bits() {
+        if bits == VALUE_NULL {
             return Some(Value::Null);
         }
-        if bits == GcValue::NIL.to_bits() {
+        if bits == VALUE_NIL {
             return Some(Value::Nil);
         }
-        if bits == GcValue::NONE.to_bits() {
+        if bits == VALUE_NONE {
             return Some(Value::None);
         }
-        if bits == GcValue::VOID.to_bits() {
+        if bits == VALUE_VOID {
             return Some(Value::Void);
         }
         if let Some(boolean) = cx.as_boolean(value) {
@@ -427,7 +442,7 @@ impl RawRagwort {
         if let Some(integer) = cx.as_integer(value) {
             return Some(Value::Integer(integer));
         }
-        if GcValue::from_bits(bits).is_flonum() {
+        if value.is_flonum() {
             return cx.as_real(value).map(Value::Float);
         }
         None

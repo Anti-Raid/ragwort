@@ -19,6 +19,8 @@ needs faster or without a program.
 | `gc_marking_addr` | `() -> u32` | Returns the byte address of the marking flag (`0` if uninitialized). |
 | `gc_alloc_window` | `() -> u32` | Returns the byte address of the 12-byte bump-allocation window (`cursor`, `end`, `young`; `0` if uninitialized). |
 | `gc_layout_stamp` | `() -> u64` | Returns the stamp of the layout constants (Section 4.6). Works even if uninitialized. |
+| `gc_support_module` | `() -> u32` | Returns the byte address of the support module's bytes (Section 4.15). Works even if uninitialized. |
+| `gc_support_module_len` | `() -> u32` | Returns the length in bytes of the support module. Works even if uninitialized. |
 | `gc_reset` | `()` | Drops the arena, clears scratch/dead-handle queue, and resets error and collection-request flags. |
 | `gc_last_error_addr` | `() -> u32` | Returns the fixed byte address of the last-error word, the `i32` status of the most recent ABI call (Section 2). Works even if uninitialized. |
 | `gc_hint_epoch_addr` | `() -> u32` | Returns the fixed byte address of the epoch word of the inline table reads (Section 4.12). Works even if uninitialized. |

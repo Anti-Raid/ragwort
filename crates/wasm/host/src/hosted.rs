@@ -9,12 +9,23 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ragwort_common_core::host::{HostOut, HostTable, HostText, HostVector, Key};
-
-use ragwort_wasm_layout::host_object::*;
+use ragwort_embedding_host::host::{HostOut, HostTable, HostText, HostVector, Key};
 
 // The runtime's status codes that an access fails with. See `docs/wasm-abi/values-and-errors.md`, section 2.
-use ragwort_wasm_layout::{ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE};
+use crate::layout::{
+    HOST_OBJECT_OP_TABLE_LEN as TABLE_LEN, HOST_OBJECT_OP_TABLE_HAS as TABLE_HAS, HOST_OBJECT_OP_TABLE_GET as TABLE_GET,
+    HOST_OBJECT_OP_TABLE_SET as TABLE_SET, HOST_OBJECT_OP_TABLE_DELETE as TABLE_DELETE,
+    HOST_OBJECT_OP_TABLE_KEYS as TABLE_KEYS, HOST_OBJECT_OP_TABLE_GET_AT as TABLE_GET_AT,
+    HOST_OBJECT_OP_TABLE_CLEAR as TABLE_CLEAR, HOST_OBJECT_OP_VECTOR_GET as VECTOR_GET,
+    HOST_OBJECT_OP_VECTOR_SET as VECTOR_SET, HOST_OBJECT_OP_TAKE_TEXT as TAKE_TEXT,
+    HOST_OBJECT_OP_STRING_TEXT as STRING_TEXT, HOST_OBJECT_TAG_VOID as TAG_VOID, HOST_OBJECT_TAG_NONE as TAG_NONE,
+    HOST_OBJECT_TAG_BOOLEAN as TAG_BOOLEAN, HOST_OBJECT_TAG_CHAR as TAG_CHAR, HOST_OBJECT_TAG_INTEGER as TAG_INTEGER,
+    HOST_OBJECT_TAG_REAL as TAG_REAL, HOST_OBJECT_TAG_STRING as TAG_STRING, HOST_OBJECT_TAG_SYMBOL as TAG_SYMBOL,
+    HOST_OBJECT_TAG_TABLE as TAG_TABLE, HOST_OBJECT_TAG_VECTOR as TAG_VECTOR, HOST_OBJECT_KEY as KEY,
+    HOST_OBJECT_VALUE as VALUE, HOST_OBJECT_RESULT as RESULT, HOST_OBJECT_BUFFER as BUFFER, HOST_OBJECT_REFUSED as REFUSED,
+    HOST_OBJECT_NO_POSITIONS as NO_POSITIONS, HOST_OBJECT_NO_LIMIT as NO_LIMIT, STATUS_IMMUTABLE as ERR_IMMUTABLE,
+    STATUS_INVALID_ARG as ERR_INVALID_ARG, STATUS_OUT_OF_BOUNDS as ERR_OUT_OF_BOUNDS, STATUS_TYPE as ERR_TYPE,
+};
 
 /// The bit that marks a handle of [`HostObjects`], so a dead handle finds its owner. Handles of plain external references
 /// count up from 1 and never reach it.

@@ -2838,6 +2838,19 @@ impl<'gc> Mutation<'gc> {
         self.heap.needs_collection()
     }
 
+    /// Fails with [`Fault::NeedsCollection`] when allocating `bytes` should wait for a collection inside the step. An operation
+    /// calls it before it changes anything or charges fuel, so that its instruction loop can collect and run it again. See
+    /// [`Mutation::needs_collection`].
+    ///
+    /// [`Fault::NeedsCollection`]: ragwort_common_shared::Fault::NeedsCollection
+    #[inline]
+    pub fn check_room(&self, bytes: usize) -> Result<(), ragwort_common_shared::Fault> {
+        if self.needs_collection(bytes) {
+            return Err(ragwort_common_shared::Fault::NeedsCollection);
+        }
+        Ok(())
+    }
+
     /// Runs a collection inside the step, for an operation that [`Mutation::needs_collection`] stopped. Returns whether it ran.
     ///
     /// The caller vouches that every value it holds is reachable from the roots, as for [`Mutation::collecting`]. It runs

@@ -70,13 +70,13 @@ pub fn builtin_struct(input: proc_macro::TokenStream) -> proc_macro::TokenStream
     builtin::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
-/// Makes a host call of a function. See the docs of `ragwort_common_core::host` for the syntax and the generated code.
+/// Makes a host call of a function. See the docs of `ragwort_embedding_host::host` for the syntax and the generated code.
 #[proc_macro_attribute]
 pub fn host_call(attribute: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
     host::expand_call(attribute.into(), item.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
-/// Implements `ragwort_common_core::host::HostLibrary` for an enum of host calls. See the docs of that module.
+/// Implements `ragwort_embedding_host::host::HostLibrary` for an enum of host calls. See the docs of that module.
 #[proc_macro_derive(HostLibrary, attributes(host, host_library))]
 pub fn host_library(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     host::expand_library(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()

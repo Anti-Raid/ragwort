@@ -7,29 +7,30 @@ use std::any::Any;
 use std::marker::PhantomData;
 use std::ops::Range;
 
-use ragwort_common_types::external::ExternalKind;
-use ragwort_common_types::gc::Value;
-use ragwort_common_core::host::{AsShape, AsStr, AsSymbol, AsTable, AsValue, AsVector, Called, HostCx, HostTable, HostText, HostVector, ScopeBody, Typed};
-use ragwort_common_types::string::COPY_EXTERNAL;
-use ragwort_common_core::kind::Kind;
-use ragwort_common_core::Fault;
-use ragwort_common_core::equal::PER_FUEL;
+use ragwort_embedding_host::host::{AsShape, AsStr, AsSymbol, AsTable, AsValue, AsVector, Called, ExternalKind, HostCx, HostTable, HostText, HostVector, ScopeBody, Typed};
+use ragwort_embedding_host::Fault;
 
 use crate::direct::{self, Hinted, RootTable, Stack, TextPlace};
+use crate::encoding::{self, InlineText};
 use crate::engine::{Access, Export, Trap, TrapKind};
+use crate::layout::{
+    HINT_CELL_BYTES, HOST_ARITY_AT_LEAST, HOST_ARITY_EVEN, HOST_ARITY_EXACTLY, HOST_ARITY_ONE_OF, HOST_ARITY_RANGE,
+    HOST_TEXT_BYTES, HOST_TEXT_LEN, HOST_TEXT_START, KIND_EXTERNAL, KIND_NUMBER, KIND_PAIR, KIND_STRING, KIND_SYMBOL, KIND_TABLE,
+    KIND_VECTOR, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID, WORK_PER_FUEL,
+};
 use crate::state::{HOST_EXTERNAL_KIND, HostState, WasmHandle};
-use ragwort_wasm_layout::{HINT_CELL_BYTES, HOST_TEXT_BYTES, HOST_TEXT_LEN, HOST_TEXT_START};
 
 /// The status of a table read that found no entry.
-const ERR_NOT_FOUND: i64 = ragwort_wasm_layout::ERR_NOT_FOUND as i64;
+const ERR_NOT_FOUND: i64 = crate::layout::STATUS_NOT_FOUND as i64;
 /// The status of a shape that the runtime refused for a duplicate key or one that compares by identity.
-const ERR_INVALID_ARG: i64 = ragwort_wasm_layout::ERR_INVALID_ARG as i64;
+const ERR_INVALID_ARG: i64 = crate::layout::STATUS_INVALID_ARG as i64;
+
+/// Texts shorter than this many bytes are copied into the runtime: keeping the host's text costs more. The runtime's own
+/// strings use the same bound.
+const COPY_EXTERNAL: usize = 64;
 
 /// The work that a list or vector read pays for each item, as for 8 bytes of text. The VM charges the same.
 const ITEM_WORK: u64 = 8;
-
-/// The object kinds that the checks here read: none. They ask only for kinds that no object of the runtime has.
-const NO_OBJECTS: &[Kind] = &[];
 
 /// A type that is invariant in `'gc`, so a value of one step is no value of another.
 pub(crate) type Invariant<'gc> = fn(&'gc ()) -> &'gc ();
@@ -41,8 +42,8 @@ type Step<'gc> = PhantomData<Invariant<'gc>>;
 /// value cannot outlive its [`WasmSession`](crate::WasmSession). A handle keeps a value across steps.
 ///
 /// ```compile_fail
-/// use ragwort_common_core::Fault;
-/// use ragwort_common_core::host::HostCx;
+/// use ragwort_embedding_host::Fault;
+/// use ragwort_embedding_host::host::HostCx;
 /// use ragwort_wasm_host::{Engine, WasmRuntime};
 ///
 /// fn stale<E: Engine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
@@ -62,8 +63,8 @@ type Step<'gc> = PhantomData<Invariant<'gc>>;
 /// A handle carries the value across instead:
 ///
 /// ```
-/// use ragwort_common_core::Fault;
-/// use ragwort_common_core::host::HostCx;
+/// use ragwort_embedding_host::Fault;
+/// use ragwort_embedding_host::host::HostCx;
 /// use ragwort_wasm_host::{Engine, WasmRuntime};
 ///
 /// fn kept<E: Engine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
@@ -93,19 +94,19 @@ impl<'gc> WasmValue<'gc> {
         Self { bits, step: PhantomData }
     }
 
-    /// Returns the value of `value`, an immediate or one of the runtime's.
-    fn encoded(value: Value<'_>) -> Self {
-        Self::new(value.to_bits())
-    }
-
     /// Returns the bits, as compiled code and the runtime's exports take them.
     pub fn bits(self) -> u64 {
         self.bits
     }
 
-    /// Returns the value with these bits, for the readers of the value encoding, which this build shares with the runtime.
-    fn decoded(self) -> Value<'static> {
-        Value::from_bits(self.bits)
+    /// Returns whether the value is a flonum, from its bits.
+    pub fn is_flonum(self) -> bool {
+        encoding::is_flonum(self.bits)
+    }
+
+    /// Returns the number of the value's kind, from its bits and the layout facts.
+    fn kind(self) -> u8 {
+        encoding::kind_of(self.bits)
     }
 }
 
@@ -184,7 +185,7 @@ pub(crate) fn fault_of(status: i64) -> Fault {
 }
 
 /// What an export that returns a value returns when it fails. The last-error word gives the status.
-pub(crate) use ragwort_wasm_layout::ERROR_SENTINEL;
+pub(crate) use crate::layout::ERROR_SENTINEL;
 
 /// Calls of the runtime's exports, with their failures as faults.
 pub(crate) struct Calls<'a> {
@@ -429,7 +430,7 @@ impl Calls<'_> {
         self.flush(state)?;
         let table = self.roots(state)?;
         for slot in state.roots.freed() {
-            self.set_root(table, slot, Value::FALSE.to_bits())?;
+            self.set_root(table, slot, VALUE_FALSE)?;
         }
         Ok(())
     }
@@ -480,26 +481,26 @@ pub struct WasmCx<'a, 'gc> {
 }
 
 /// Returns the arity kind and the two numbers of `arity` in an entry of `gc_set_hosts`.
-fn arity_items(arity: ragwort_common_core::ExpectedArity) -> (u32, i64, i64) {
-    use ragwort_common_core::ExpectedArity;
+fn arity_items(arity: ragwort_embedding_host::ExpectedArity) -> (u32, i64, i64) {
+    use ragwort_embedding_host::ExpectedArity;
     match arity {
-        ExpectedArity::Exactly(count) => (ragwort_wasm_layout::HOST_ARITY_EXACTLY, i64::from(count), 0),
-        ExpectedArity::Range { min, max } => (ragwort_wasm_layout::HOST_ARITY_RANGE, i64::from(min), i64::from(max)),
-        ExpectedArity::AtLeast(min) => (ragwort_wasm_layout::HOST_ARITY_AT_LEAST, i64::from(min), 0),
-        ExpectedArity::Even => (ragwort_wasm_layout::HOST_ARITY_EVEN, 0, 0),
+        ExpectedArity::Exactly(count) => (HOST_ARITY_EXACTLY, i64::from(count), 0),
+        ExpectedArity::Range { min, max } => (HOST_ARITY_RANGE, i64::from(min), i64::from(max)),
+        ExpectedArity::AtLeast(min) => (HOST_ARITY_AT_LEAST, i64::from(min), 0),
+        ExpectedArity::Even => (HOST_ARITY_EVEN, 0, 0),
         ExpectedArity::OneOf { counts, at_least } => {
             let at_least = match at_least {
                 Some(min) => i64::from(min),
                 None => -1,
             };
-            (ragwort_wasm_layout::HOST_ARITY_ONE_OF, i64::from(counts), at_least)
+            (HOST_ARITY_ONE_OF, i64::from(counts), at_least)
         }
     }
 }
 
 /// Returns the fixnum `number` as a value.
 fn small<'gc>(number: i64) -> Result<WasmValue<'gc>, Fault> {
-    Ok(WasmValue::new(Value::fixnum(number).ok_or(Fault::OutOfRange)?.to_bits()))
+    Ok(WasmValue::new(encoding::fixnum(number).ok_or(Fault::OutOfRange)?))
 }
 
 /// The cells of the inline table read that a host's table reads use. A key's bits pick its cell.
@@ -625,7 +626,7 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
 
     /// Returns the character count and the byte length of `string`, if its layout is known.
     fn str_counts(&self, string: WasmStr<'gc>) -> Result<Option<(usize, usize)>, Fault> {
-        if let Some(inline) = direct::inline_string(string.bits) {
+        if let Some(inline) = InlineText::of(string.bits) {
             return Ok(Some((inline.chars(), inline.len())));
         }
         let memory = self.calls.memory()?;
@@ -682,7 +683,7 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
     /// Fills `vector` from `items`.
     fn filled(&mut self, items: &[WasmValue<'gc>]) -> Result<u64, Fault> {
         let len = u32::try_from(items.len()).map_err(|_| Fault::OutOfRange)?;
-        let vector = self.export()?.value(Export::MakeVector, &[u64::from(len), Value::FALSE.to_bits()])?;
+        let vector = self.export()?.value(Export::MakeVector, &[u64::from(len), VALUE_FALSE])?;
         for (index, item) in (0..len).zip(items) {
             self.export()?.status(Export::VectorSet, &[vector, u64::from(index), item.bits])?;
         }
@@ -709,22 +710,21 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn charge(&mut self, units: u64) -> Result<(), Fault> {
-        self.calls.spend(self.state, units.saturating_mul(PER_FUEL))
+        self.calls.spend(self.state, units.saturating_mul(WORK_PER_FUEL))
     }
 
     fn void(&self) -> WasmValue<'gc> {
-        WasmValue::encoded(Value::VOID)
+        WasmValue::new(VALUE_VOID)
     }
 
     fn boolean(&self, boolean: bool) -> WasmValue<'gc> {
-        WasmValue::encoded(Value::boolean(boolean))
+        WasmValue::new(encoding::boolean(boolean))
     }
 
     fn as_boolean(&self, value: WasmValue<'gc>) -> Option<bool> {
-        let decoded = value.decoded();
-        if decoded == Value::TRUE {
+        if value.bits == VALUE_TRUE {
             Some(true)
-        } else if decoded == Value::FALSE {
+        } else if value.bits == VALUE_FALSE {
             Some(false)
         } else {
             None
@@ -732,20 +732,20 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn is_true(&self, value: WasmValue<'gc>) -> bool {
-        value.decoded().is_true()
+        encoding::is_true(value.bits)
     }
 
     fn char(&self, character: char) -> WasmValue<'gc> {
-        WasmValue::encoded(Value::char(character))
+        WasmValue::new(encoding::char(character))
     }
 
     fn as_char(&self, value: WasmValue<'gc>) -> Option<char> {
-        value.decoded().as_char()
+        encoding::as_char(value.bits)
     }
 
     fn integer(&mut self, integer: i64) -> Result<WasmValue<'gc>, Fault> {
-        if let Some(fixnum) = Value::fixnum(integer) {
-            return Ok(WasmValue::encoded(fixnum));
+        if let Some(fixnum) = encoding::fixnum(integer) {
+            return Ok(WasmValue::new(fixnum));
         }
         let bits = self.export()?.value(Export::NumFromI64, &[integer as u64])?;
         Ok(WasmValue::new(self.kept(bits)?))
@@ -753,22 +753,19 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
 
     fn as_integer(&mut self, value: WasmValue<'gc>) -> Option<i64> {
         // A bignum that fits an `i64` has no export that reads it, so only fixnums are read.
-        value.decoded().as_fixnum()
+        encoding::as_fixnum(value.bits)
     }
 
     fn real(&mut self, real: f64) -> Result<WasmValue<'gc>, Fault> {
-        if let Some(inline) = Value::inline_flonum(real) {
-            return Ok(WasmValue::encoded(inline));
-        }
         let bits = self.export()?.value(Export::Flonum, &[real.to_bits()])?;
         Ok(WasmValue::new(self.kept(bits)?))
     }
 
     fn as_real(&mut self, value: WasmValue<'gc>) -> Option<f64> {
-        if let Some(fixnum) = value.decoded().as_fixnum() {
+        if let Some(fixnum) = encoding::as_fixnum(value.bits) {
             return Some(fixnum as f64);
         }
-        if Kind::of_in(value.decoded(), NO_OBJECTS) != Kind::Number {
+        if value.kind() != KIND_NUMBER {
             return None;
         }
         if let Ok(Some(boxed)) = self.state.layouts.boxed_flonum(self.calls.memory().ok()?, value.bits) {
@@ -790,7 +787,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn as_str(&mut self, value: WasmValue<'gc>) -> Option<WasmStr<'gc>> {
-        if Kind::of_in(value.decoded(), NO_OBJECTS) != Kind::String {
+        if value.kind() != KIND_STRING {
             return None;
         }
         Some(WasmStr::new(value.bits))
@@ -816,10 +813,9 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
 
     /// Spends work by the length, as the runtime does when it copies the text to its scratch buffer.
     fn str_text(&mut self, string: WasmStr<'gc>) -> Result<String, Fault> {
-        if let Some(inline) = direct::inline_string(string.bits) {
+        if let Some(inline) = InlineText::of(string.bits) {
             self.calls.spend(self.state, inline.len() as u64)?;
-            let bytes = inline.word().to_le_bytes();
-            let text = std::str::from_utf8(bytes.get(..inline.len()).ok_or(Fault::Malformed)?).map_err(|_| Fault::Malformed)?;
+            let text = std::str::from_utf8(inline.bytes()).map_err(|_| Fault::Malformed)?;
             return Ok(text.to_string());
         }
         let flat_len = self.state.layouts.flat(self.calls.memory()?, string.bits)?.map(|flat| flat.bytes.len());
@@ -867,7 +863,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn as_symbol(&mut self, value: WasmValue<'gc>) -> Option<WasmSymbol<'gc>> {
-        if Kind::of_in(value.decoded(), NO_OBJECTS) != Kind::Symbol {
+        if value.kind() != KIND_SYMBOL {
             return None;
         }
         Some(WasmSymbol::new(value.bits))
@@ -885,7 +881,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
 
     fn list(&mut self, items: &[WasmValue<'gc>]) -> Result<WasmValue<'gc>, Fault> {
         self.spend_items(items.len())?;
-        let mut list = Value::NULL.to_bits();
+        let mut list = VALUE_NULL;
         // Each pair is an argument of the next `gc_cons`, which keeps it if it collects.
         for item in items.iter().rev() {
             list = self.export()?.value(Export::Cons, &[item.bits, list])?;
@@ -896,14 +892,14 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     fn list_items(&mut self, value: WasmValue<'gc>) -> Result<Option<Vec<WasmValue<'gc>>>, Fault> {
         let mut items = Vec::new();
         let mut rest = value;
-        while Kind::of_in(rest.decoded(), NO_OBJECTS) == Kind::Pair {
+        while rest.kind() == KIND_PAIR {
             // A cycle never ends the list, so each item pays as it is read.
             self.spend_items(1)?;
             let item = self.pair_field(rest, false)?;
             items.push(WasmValue::new(self.kept(item.bits)?));
             rest = self.pair_field(rest, true)?;
         }
-        if rest.decoded() == Value::NULL {
+        if rest.bits == VALUE_NULL {
             Ok(Some(items))
         } else {
             Ok(None)
@@ -917,7 +913,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn as_vector(&mut self, value: WasmValue<'gc>) -> Option<WasmVector<'gc>> {
-        if Kind::of_in(value.decoded(), NO_OBJECTS) == Kind::Vector {
+        if value.kind() == KIND_VECTOR {
             return Some(WasmVector::new(value.bits));
         }
         None
@@ -965,7 +961,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn as_table(&mut self, value: WasmValue<'gc>) -> Option<WasmTable<'gc>> {
-        if Kind::of_in(value.decoded(), NO_OBJECTS) == Kind::Table {
+        if value.kind() == KIND_TABLE {
             return Some(WasmTable::new(value.bits));
         }
         None
@@ -1054,7 +1050,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         let (handle, writable, limit) = self.state.objects.borrow_mut().keep_table(Box::new(table));
         let shape = match shape {
             Some(shape) => shape.bits,
-            None => Value::FALSE.to_bits(),
+            None => VALUE_FALSE,
         };
         let args = [handle, shape, u64::from(writable), u64::from(bytes), u64::from(limit)];
         let bits = self.export()?.value(Export::MakeHostTable, &args)?;
@@ -1092,7 +1088,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
     }
 
     fn as_external<T: Any>(&mut self, value: WasmValue<'gc>) -> Option<&T> {
-        if Kind::of_in(value.decoded(), NO_OBJECTS) != Kind::External {
+        if value.kind() != KIND_EXTERNAL {
             return None;
         }
         let kind = self.export().ok()?.status(Export::ExternalKind, &[value.bits]).ok()?;

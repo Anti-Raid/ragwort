@@ -2164,20 +2164,8 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     }
 }
 
-/// Key passed to [`ExternalTable`] host methods.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Key<'a> {
-    String(&'a str),
-    Symbol(&'a str),
-    Integer(i64),
-    Float(f64),
-    Char(char),
-    Boolean(bool),
-}
-
-/// Returned by [`ExternalTable::set`] when the host rejects a key or value.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Refused;
+// The embedder side's host tables read the same keys.
+pub use ragwort_common_shared::host::{Key, Refused};
 
 /// Host-owned table exposed to the arena. See the [module docs](self) for caching and invariants.
 ///
@@ -2276,12 +2264,12 @@ impl<T: ExternalTable> Hosted for T {
         if let Some(entries) = self.entries(mc) {
             for entry in entries {
                 let (key, value) = entry?;
-                listed.extend([key.value(mc)?, value]);
+                listed.extend([key_value(key, mc)?, value]);
             }
             return Ok(true);
         }
         for key in self.keys() {
-            listed.push(key.value(mc)?);
+            listed.push(key_value(key, mc)?);
         }
         Ok(false)
     }
@@ -2303,28 +2291,26 @@ impl<T: ExternalTable> Hosted for T {
     }
 }
 
-impl Key<'_> {
-    /// Returns the key as an arena value.
-    fn value<'gc>(self, mc: &Mutation<'gc>) -> Result<Value<'gc>, Error> {
-        let strings = Strings::new(mc);
-        Ok(match self {
-            Key::String(text) => string::from_str(&strings, text)?.value(),
-            Key::Symbol(name) => Symbols::of_arena(mc)?.intern_str(&strings, name)?.value(mc),
-            Key::Integer(number) => match Value::fixnum(number) {
-                Some(fixnum) => fixnum,
-                None => Ints(&Nums::new(mc)).from_i128(i128::from(number))?.value(),
-            },
-            Key::Float(number) => Value::flonum(mc, number)?,
-            Key::Char(character) => Value::char(character),
-            Key::Boolean(flag) => {
-                if flag {
-                    Value::TRUE
-                } else {
-                    Value::FALSE
-                }
+/// Returns `key` as an arena value.
+fn key_value<'gc>(key: Key<'_>, mc: &Mutation<'gc>) -> Result<Value<'gc>, Error> {
+    let strings = Strings::new(mc);
+    Ok(match key {
+        Key::String(text) => string::from_str(&strings, text)?.value(),
+        Key::Symbol(name) => Symbols::of_arena(mc)?.intern_str(&strings, name)?.value(mc),
+        Key::Integer(number) => match Value::fixnum(number) {
+            Some(fixnum) => fixnum,
+            None => Ints(&Nums::new(mc)).from_i128(i128::from(number))?.value(),
+        },
+        Key::Float(number) => Value::flonum(mc, number)?,
+        Key::Char(character) => Value::char(character),
+        Key::Boolean(flag) => {
+            if flag {
+                Value::TRUE
+            } else {
+                Value::FALSE
             }
-        })
-    }
+        }
+    })
 }
 
 /// Max UTF-8 byte length stored inline in [`Text`] without heap allocation.

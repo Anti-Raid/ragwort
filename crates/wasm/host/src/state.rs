@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ragwort_common_core::Fault;
+use ragwort_embedding_host::Fault;
 use crate::direct::{Held, Layouts};
 use crate::engine::Access;
 use crate::hosted::{HostObjects, OBJECT_BIT, SharedObjects};
@@ -61,7 +61,7 @@ pub struct HostState {
     pub(crate) max_nested: u8,
     /// The token that the host cancels runs with. A run checks it at each pause and ends with [`Fault::Cancelled`] once it
     /// is cancelled. See [`crate::WasmRuntime::set_cancel_token`].
-    pub(crate) cancel: Option<ragwort_common_core::CancelToken>,
+    pub(crate) cancel: Option<ragwort_embedding_host::CancelToken>,
 }
 
 /// How deep host calls may call back into the runtime. Each level

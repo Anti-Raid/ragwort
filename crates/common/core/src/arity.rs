@@ -1,11 +1,12 @@
 //! The arity of procedures: the encoded form that code stores ([`Shape`]) and the form that messages describe
 //! ([`ExpectedArity`]).
 
-use std::fmt;
-
 use ragwort_common_types::gc::WINDOW;
 
 use crate::Fault;
+
+// The embedder side shares the arities of host calls.
+pub use ragwort_common_shared::ExpectedArity;
 
 #[cfg(test)]
 #[path = "tests/arity.rs"]
@@ -23,24 +24,27 @@ pub struct Shape {
     pub rest: bool,
 }
 
-/// Describes the expected number of arguments for a procedure, intrinsic, request, or host function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ragwort_common_types::Wire)]
-pub enum ExpectedArity {
-    /// Exactly `n` arguments.
-    Exactly(u32),
-    /// Between `min` and `max` arguments (inclusive).
-    Range { min: u32, max: u32 },
-    /// At least `min` arguments.
-    AtLeast(u32),
-    /// An even number of arguments (e.g. key/value pairs).
-    Even,
-    /// Union of discrete counts (bit `n` of `counts` for `n < 32`) plus all counts `>= at_least`, used for `case-lambda`.
-    OneOf { counts: u32, at_least: Option<u32> },
+impl From<Shape> for ExpectedArity {
+    #[inline]
+    fn from(shape: Shape) -> Self {
+        let min = u32::try_from(shape.required).unwrap_or(u32::MAX);
+        if shape.rest {
+            ExpectedArity::AtLeast(min)
+        } else if shape.optional == 0 {
+            ExpectedArity::Exactly(min)
+        } else {
+            let max = u32::try_from(shape.required.saturating_add(shape.optional)).unwrap_or(u32::MAX);
+            ExpectedArity::Range { min, max }
+        }
+    }
 }
 
-impl ExpectedArity {
+/// Bit flag (bit 48) marking an encoded arity integer that contains optional parameters, with parameter counts stored in the lower bits.
+const OPTIONAL: i64 = 1 << 48;
+
+impl Shape {
     /// Computes the union of accepted argument counts across `shapes`. Counts `< 32` are stored in a bitmask and variadic tails merge into `at_least`. If any non-variadic shape accepts a count `>= 32` outside `at_least`, falls back to `AtLeast` or `Range`.
-    pub fn union(shapes: &[Shape]) -> Self {
+    pub fn union(shapes: &[Shape]) -> ExpectedArity {
         let run = shapes.iter().filter(|shape| shape.rest).map(|shape| shape.required).min();
         let least = shapes.iter().map(|shape| shape.required).min().unwrap_or(0);
         let most = shapes.iter().map(|shape| shape.required + shape.optional).max().unwrap_or(0);
@@ -67,62 +71,6 @@ impl ExpectedArity {
         ExpectedArity::OneOf { counts, at_least }
     }
 
-    /// Returns whether `count` satisfies this expected arity.
-    #[inline]
-    pub fn takes(self, count: usize) -> bool {
-        match self {
-            ExpectedArity::Exactly(n) => count == n as usize,
-            ExpectedArity::Range { min, max } => count >= min as usize && count <= max as usize,
-            ExpectedArity::AtLeast(min) => count >= min as usize,
-            ExpectedArity::Even => count.is_multiple_of(2),
-            ExpectedArity::OneOf { counts, at_least } => (count < 32 && counts >> count & 1 == 1) || at_least.is_some_and(|least| count >= least as usize),
-        }
-    }
-}
-
-impl From<Shape> for ExpectedArity {
-    #[inline]
-    fn from(shape: Shape) -> Self {
-        let min = u32::try_from(shape.required).unwrap_or(u32::MAX);
-        if shape.rest {
-            ExpectedArity::AtLeast(min)
-        } else if shape.optional == 0 {
-            ExpectedArity::Exactly(min)
-        } else {
-            let max = u32::try_from(shape.required.saturating_add(shape.optional)).unwrap_or(u32::MAX);
-            ExpectedArity::Range { min, max }
-        }
-    }
-}
-
-impl fmt::Display for ExpectedArity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            ExpectedArity::Exactly(n) => write!(formatter, "expected {n}"),
-            ExpectedArity::Range { min, max } => write!(formatter, "expected {min} to {max}"),
-            ExpectedArity::AtLeast(min) => write!(formatter, "expected at least {min}"),
-            ExpectedArity::Even => formatter.write_str("expected an even number"),
-            ExpectedArity::OneOf { counts, at_least } => {
-                if counts == 0 && at_least.is_none() {
-                    return formatter.write_str("takes no number of arguments");
-                }
-                let mut listed: Vec<String> = (0..32).filter(|count| counts >> count & 1 == 1).map(|count| count.to_string()).collect();
-                listed.extend(at_least.map(|least| format!("at least {least}")));
-                let last = listed.pop().unwrap_or_default();
-                if listed.is_empty() {
-                    write!(formatter, "expected {last}")
-                } else {
-                    write!(formatter, "expected {} or {last}", listed.join(", "))
-                }
-            }
-        }
-    }
-}
-
-/// Bit flag (bit 48) marking an encoded arity integer that contains optional parameters, with parameter counts stored in the lower bits.
-const OPTIONAL: i64 = 1 << 48;
-
-impl Shape {
     /// Sentinel encoded arity for a zero-clause `case-lambda` that accepts no argument count.
     pub const NONE: i64 = i64::MIN;
 

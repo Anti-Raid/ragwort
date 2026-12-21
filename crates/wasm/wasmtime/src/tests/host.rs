@@ -1,26 +1,21 @@
-//! Host calls on the wasm runtime under wasmtime. The calls are those of the VM's tests (`modules-core/src/tests/hosts.rs`), and
+//! Host calls on the wasm runtime under wasmtime. The calls are those of the VM's tests (`scheme/base/src/tests/module_tests/hosts.rs`), and
 //! they give the same results. A small module stands in for compiled code: it calls the import `ragwort.host_call`.
 
-use ragwort_common_front::{BackendCompile, Callable};
-use ragwort_scheme::{Error, Source, load_with};
 use ragwort_common_types::external::ExternalKind;
-use ragwort_common_types::gc::{Arena, Gc, Mutation, Value};
-use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::{HostCx, HostLibrary, Reply, host_call};
-use ragwort_common_core::objects::Module;
+use ragwort_common_types::gc::Value;
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::{HostCx, HostLibrary, Reply, host_call};
 use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispatch, Wasm, WasmHostLib, WasmRuntime, WasmSession, WasmValue};
 
 use super::*;
 
 
-#[host_call(crate = ragwort_common_core::host, name = "shout", flags = DISCARD | REORDER)]
+#[host_call(crate = ragwort_embedding_host::host, name = "shout", flags = DISCARD | REORDER)]
 fn shout(text: String) -> String {
     text.to_uppercase()
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "sum-list")]
+#[host_call(crate = ragwort_embedding_host::host, name = "sum-list")]
 fn sum_list(items: Vec<i64>) -> Result<i64, Fault> {
     let mut sum = 0i64;
     for item in items {
@@ -29,24 +24,24 @@ fn sum_list(items: Vec<i64>) -> Result<i64, Fault> {
     Ok(sum)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "call-with")]
+#[host_call(crate = ragwort_embedding_host::host, name = "call-with")]
 fn call_with<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
     let args = cx.list(&[arg])?;
     Ok(Reply::Call(procedure, args))
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "raise-it")]
+#[host_call(crate = ragwort_embedding_host::host, name = "raise-it")]
 fn raise_it<'gc, C: HostCx<'gc>>(_cx: &mut C, value: C::Value) -> Reply<C::Value> {
     Reply::Raise(value)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "wait-host")]
+#[host_call(crate = ragwort_embedding_host::host, name = "wait-host")]
 fn wait_host<'gc, C: HostCx<'gc>>(cx: &mut C, value: C::Value) -> Result<Reply<C::Value>, Fault> {
     Ok(Reply::HostYield(cx.list(&[value])?))
 }
 
 /// Returns its arguments as a vector: a real, an integer, a character and a boolean, each made again from its Rust value.
-#[host_call(crate = ragwort_common_core::host, name = "echo")]
+#[host_call(crate = ragwort_embedding_host::host, name = "echo")]
 fn echo<'gc, C: HostCx<'gc>>(cx: &mut C, real: f64, integer: i64, character: char, boolean: bool) -> Result<C::Vector, Fault> {
     let items = [cx.real(real)?, cx.integer(integer)?, cx.char(character), cx.boolean(boolean)];
     cx.vector(&items)
@@ -57,18 +52,18 @@ struct Wrapped(i64);
 
 static WRAPPED: ExternalKind<Wrapped> = ExternalKind::by_identity("wrapped");
 
-#[host_call(crate = ragwort_common_core::host, name = "wrap")]
+#[host_call(crate = ragwort_embedding_host::host, name = "wrap")]
 fn wrap<'gc, C: HostCx<'gc>>(cx: &mut C, number: i64) -> Result<C::Value, Fault> {
     cx.external(&WRAPPED, Wrapped(number), 8)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "unwrap")]
+#[host_call(crate = ragwort_embedding_host::host, name = "unwrap")]
 fn unwrap_it<'gc, C: HostCx<'gc>>(cx: &mut C, wrapped: C::Value) -> Result<i64, Fault> {
     cx.as_external::<Wrapped>(wrapped).map(|data| data.0).ok_or(Fault::WrongType)
 }
 
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 enum Calls {
     #[host(Shout)]
     Shout,
@@ -392,32 +387,4 @@ fn a_reply_that_does_not_fit_grows_the_segment() {
         assert_eq!(top, base + (start + filler as u32) * 8);
         instance.write(window + 8, &(base + start * 8).to_le_bytes()).expect("sp is set");
     });
-}
-
-/// Finds no module.
-struct NoModules;
-
-impl<'gc> ragwort_common_front::module::Resolver<'gc> for NoModules {
-    fn resolve(&mut self, _: &Mutation<'gc>, _: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
-        None
-    }
-}
-
-#[test]
-fn the_wasm_back_end_compiles_into_program_values() {
-    let backend = Wasm::<Wasmtime>::new();
-    let compiled = Arena::new(1 << 24, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, "1").expect("room for the source");
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &[&session], implicit: &[], inline_own: true };
-        let loaded = load_with(mc, symbols, &source, &mut NoModules, &backend as &dyn BackendCompile).map_err(|located| located.error)?;
-        let mut programs = 0;
-        for thunk in loaded.thunks {
-            if ragwort_wasm_compiler::codegen::Compiled::from_value(mc, thunk).map_err(Error::Compile)?.is_some() {
-                programs += 1;
-            }
-        }
-        Ok::<usize, Error>(programs)
-    });
-    assert_eq!(compiled, Ok(1));
 }

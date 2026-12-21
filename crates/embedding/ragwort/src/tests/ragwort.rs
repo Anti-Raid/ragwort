@@ -461,7 +461,6 @@ static TRIPLED: crate::PrebuiltModule = crate::PrebuiltModule {
     name: "lib/tripled",
     implicit: &[&SCHEME],
     files: &[crate::ModuleFile::scheme("tripled.rg", "(provide nine triple) (define (triple n) (rg/intr triple n)) (define nine (triple 3))")],
-    printer: None,
     requires: &[],
 };
 

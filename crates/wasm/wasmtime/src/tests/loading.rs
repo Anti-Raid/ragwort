@@ -3,7 +3,7 @@
 
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmRuntime, WasmSession};
-use ragwort_wasm_layout::{ERR_OUT_OF_MEMORY, ERROR_SENTINEL};
+use ragwort_wasm_host::layout::{ERROR_SENTINEL, STATUS_OUT_OF_MEMORY as ERR_OUT_OF_MEMORY};
 
 use super::*;
 
@@ -37,8 +37,8 @@ fn load_in(session: &mut WasmSession<'_, '_, Wasmtime>, name: &str, source: &str
 fn kept_string(session: &mut WasmSession<'_, '_, Wasmtime>, text: &str) -> u64 {
     session
         .with_cx(|cx| {
-            let string = ragwort_common_core::host::HostCx::string(cx, text)?;
-            Ok::<u64, ragwort_common_core::Fault>(ragwort_common_core::host::HostCx::str_value(cx, string).bits())
+            let string = ragwort_embedding_host::host::HostCx::string(cx, text)?;
+            Ok::<u64, ragwort_embedding_host::Fault>(ragwort_embedding_host::host::HostCx::str_value(cx, string).bits())
         })
         .expect("the string is made")
 }
@@ -63,9 +63,9 @@ pub(crate) fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host:
             session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
             // Loads collect while their forms run, so the table goes to a root slot at once.
             let made = result[0];
-            let handle = session.with_cx(|cx| ragwort_common_core::host::HostCx::root(cx, cx.value_from_bits(made))).expect("a root slot");
-            let mut pending: Vec<(&str, &str)> = ragwort_scheme::MODULES.to_vec();
-            pending.push(ragwort_scheme::SCHEME);
+            let handle = session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root(cx, cx.value_from_bits(made))).expect("a root slot");
+            let mut pending: Vec<(&str, &str)> = ragwort_embedding_modules::MODULES.to_vec();
+            pending.push(ragwort_embedding_modules::SCHEME);
             // A library loads once the libraries it requires have, so the list goes round until each has.
             let mut misses = 0;
             while let Some((name, text)) = pending.first().copied() {
@@ -91,7 +91,7 @@ pub(crate) fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host:
 
 /// Returns the value in the root slot of `handle`, inside a step.
 pub(crate) fn libraries_of(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host::WasmHandle) -> u64 {
-    session.with_cx(|cx| ragwort_common_core::host::HostCx::root_value(cx, handle).map(|value| value.bits())).expect("the table")
+    session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root_value(cx, handle).map(|value| value.bits())).expect("the table")
 }
 
 /// A module that builds a list too long for the arena.
@@ -337,7 +337,7 @@ fn load_error(source: &str) -> (&'static str, String, Vec<i64>) {
             let instance = session.instance();
             let mut result = [0];
             instance.call(Export::ErrorKind, &[error], &mut result).expect("gc_error_kind");
-            let kind = ragwort_common_core::Fault::KINDS[result[0] as usize];
+            let kind = ragwort_embedding_host::Fault::KINDS[result[0] as usize];
             instance.call(Export::ErrorMessage, &[error], &mut result).expect("gc_error_message");
             let message = result[0];
             instance.call(Export::ErrorIrritants, &[error], &mut result).expect("gc_error_irritants");
@@ -354,7 +354,7 @@ fn load_error(source: &str) -> (&'static str, String, Vec<i64>) {
             let message = session
                 .with_cx(|cx| {
                     let message = cx.value_from_bits(message);
-                    ragwort_common_core::host::HostCx::as_string(cx, message)
+                    ragwort_embedding_host::host::HostCx::as_string(cx, message)
                 })
                 .expect("a message")
                 .expect("a string");

@@ -3,14 +3,9 @@
 //! with implicit modules and warnings, reading a module's variables by name, and cancelling a run. Each result is checked
 //! against the VM.
 
-use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_front::Callable;
-use ragwort_common_types::gc::{Arena, Mutation, Value};
-use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_scheme::Source;
+use ragwort_common_types::gc::Value;
+use ragwort_wasm_host::layout::{ERROR_SENTINEL, PRINT_MODE_DISPLAY as PRINT_DISPLAY, PRINT_MODE_WRITE as PRINT_WRITE, STATUS_INVALID_ARG as ERR_INVALID_ARG};
 use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmHostLib, WasmSession};
-use ragwort_wasm_layout::{ERR_INVALID_ARG, ERROR_SENTINEL, PRINT_DISPLAY, PRINT_WRITE};
 
 use super::*;
 
@@ -21,24 +16,24 @@ const HEAP: u32 = 16 << 20;
 const FUEL: u64 = 1 << 32;
 
 mod hosts {
-    use ragwort_common_core::Fault;
-    use ragwort_common_core::host::{HostLibrary, host_call};
+    use ragwort_embedding_host::Fault;
+    use ragwort_embedding_host::host::{HostLibrary, host_call};
 
     /// Adds two numbers. It takes two arguments, so compiled code calls its typed import.
-    #[host_call(crate = ragwort_common_core::host, name = "p52/add")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p52/add")]
     fn add(left: i64, right: i64) -> Result<i64, Fault> {
         left.checked_add(right).ok_or(Fault::OutOfRange)
     }
 
     /// Adds nine numbers. It takes more than eight arguments, so compiled code calls it through `ragwort.host_call`.
-    #[host_call(crate = ragwort_common_core::host, name = "p52/add9")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p52/add9")]
     #[allow(clippy::too_many_arguments)]
     fn add9(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64 {
         a + b + c + d + e + f + g + h + i
     }
 
     #[derive(HostLibrary)]
-    #[host_library(crate = ragwort_common_core::host)]
+    #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Lib {
         #[host(Add)]
         Add,
@@ -48,15 +43,6 @@ mod hosts {
 }
 
 static LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<hosts::Lib>()];
-
-/// Finds no module.
-struct NoModules;
-
-impl<'gc> ragwort_common_front::module::Resolver<'gc> for NoModules {
-    fn resolve(&mut self, _: &Mutation<'gc>, _: &str, _: Value<'gc>) -> Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>> {
-        None
-    }
-}
 
 /// What a load gave: every form ran (with the value of the last one), a form raised, or the source did not compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +63,8 @@ fn call(session: &mut WasmSession<'_, '_, Wasmtime>, export: Export, args: &[u64
 fn kept_string(session: &mut WasmSession<'_, '_, Wasmtime>, text: &str) -> u64 {
     session
         .with_cx(|cx| {
-            let string = ragwort_common_core::host::HostCx::string(cx, text)?;
-            Ok::<u64, ragwort_common_core::Fault>(ragwort_common_core::host::HostCx::str_value(cx, string).bits())
+            let string = ragwort_embedding_host::host::HostCx::string(cx, text)?;
+            Ok::<u64, ragwort_embedding_host::Fault>(ragwort_embedding_host::host::HostCx::str_value(cx, string).bits())
         })
         .expect("the string is made")
 }
@@ -181,7 +167,7 @@ fn printed_on_wasm(source: &str, mode: u32) -> String {
             session
                 .with_cx(|cx| {
                     let value = cx.value_from_bits(text);
-                    ragwort_common_core::host::HostCx::as_string(cx, value)
+                    ragwort_embedding_host::host::HostCx::as_string(cx, value)
                 })
                 .expect("the text reads")
                 .expect("a string")
@@ -253,12 +239,12 @@ fn files_of(session: &mut WasmSession<'_, '_, Wasmtime>, files: &[(&str, &str)])
 
 /// Holds `bits` in a root slot of the session, and returns the handle.
 fn rooted(session: &mut WasmSession<'_, '_, Wasmtime>, bits: u64) -> ragwort_wasm_host::WasmHandle {
-    session.with_cx(|cx| ragwort_common_core::host::HostCx::root(cx, cx.value_from_bits(bits))).expect("a root slot")
+    session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root(cx, cx.value_from_bits(bits))).expect("a root slot")
 }
 
 /// Returns the bits that the root slot of `handle` holds.
 fn held(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host::WasmHandle) -> u64 {
-    session.with_cx(|cx| ragwort_common_core::host::HostCx::root_value(cx, handle).map(|value| value.bits())).expect("the value")
+    session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root_value(cx, handle).map(|value| value.bits())).expect("the value")
 }
 
 #[test]
@@ -279,7 +265,7 @@ fn a_module_of_several_files_loads_in_order() {
             assert_eq!(tag, Value::NIL.to_bits());
             let irritants = call(session, Export::ErrorIrritants, &[error]);
             let file = call(session, Export::Car, &[irritants]);
-            let file = session.with_cx(|cx| ragwort_common_core::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
+            let file = session.with_cx(|cx| ragwort_embedding_host::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
             assert_eq!(file, "c.rg");
         })
         .expect("a step");
@@ -299,7 +285,7 @@ fn an_error_of_a_form_compiled_late_is_placed_in_its_own_file() {
             assert_eq!(tag, Value::NIL.to_bits());
             let irritants = call(session, Export::ErrorIrritants, &[error]);
             let file = call(session, Export::Car, &[irritants]);
-            let file = session.with_cx(|cx| ragwort_common_core::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
+            let file = session.with_cx(|cx| ragwort_embedding_host::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
             assert_eq!(file, "b.rg");
             // A compile error has no position, so the file is the only irritant.
             assert_eq!(call(session, Export::Cdr, &[irritants]), Value::NULL.to_bits());
@@ -348,7 +334,7 @@ fn a_load_returns_the_warnings_of_its_compile() {
             let warnings = call(session, Export::VectorRef, &[payload, 2]);
             let first = call(session, Export::Car, &[warnings]);
             assert_eq!(call(session, Export::Cdr, &[warnings]), Value::NULL.to_bits(), "one warning");
-            let text = session.with_cx(|cx| ragwort_common_core::host::HostCx::as_string(cx, cx.value_from_bits(first))).expect("the text").expect("a string");
+            let text = session.with_cx(|cx| ragwort_embedding_host::host::HostCx::as_string(cx, cx.value_from_bits(first))).expect("the text").expect("a string");
             assert_eq!(text, "main:2:35: warning: unknown type-of kind: this datum will never match");
         })
         .expect("a step");
@@ -389,7 +375,7 @@ const SPIN: &str = "(define (spin n) (if (rg/intr = n 0) 0 (spin (rg/intr - n 1)
 
 #[test]
 fn a_cancelled_run_ends_at_its_next_pause() {
-    let token = ragwort_common_core::CancelToken::new();
+    let token = ragwort_embedding_host::CancelToken::new();
     let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
     runtime.set_cancel_token(Some(token.clone()));
     // Not cancelled: the loop runs to its end.
@@ -421,37 +407,21 @@ fn a_cancelled_run_ends_at_its_next_pause() {
 
 #[test]
 fn a_cancelled_program_run_by_the_host_ends_with_cancelled() {
-    let (programs, slots) = Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, SPIN).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
-        let loaded = ragwort_scheme::load_with(mc, symbols, &source, &mut NoModules, &Wasm::<Wasmtime>::new()).expect("it compiles");
-        let mut programs = Vec::new();
-        for thunk in loaded.thunks {
-            programs.push(ragwort_wasm_compiler::codegen::Compiled::from_value(mc, thunk).expect("a program value").expect("a program value"));
-        }
-        (programs, loaded.module.items(mc).len() as u32)
-    });
-    let engine = &test_engine().0;
     let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
-    let module = runtime.make_module(slots).expect("a module");
-    let mut loaded = Vec::new();
-    for compiled in &programs {
-        loaded.push(runtime.load(engine, compiled, &module).expect("the program loads"));
-    }
-    let token = ragwort_common_core::CancelToken::new();
+    let spin = load_last(&mut runtime, "(define (spin n) (if (rg/intr = n 0) 0 (spin (rg/intr - n 1)))) (lambda () (spin 100000000))", FUEL);
+    let token = ragwort_embedding_host::CancelToken::new();
     runtime.set_cancel_token(Some(token.clone()));
     token.cancel();
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            let mut last = session.start(&loaded[0]);
-            for program in &loaded[1..] {
-                assert!(matches!(last, Ok(ragwort_wasm_host::Ran::Done(_))));
-                last = session.start(program);
+            let body = Wasm::<Wasmtime>::value(session, &spin).expect("the procedure");
+            let coroutine = Wasm::<Wasmtime>::make_coroutine(session, body).expect("a coroutine");
+            let mut ran = Wasm::<Wasmtime>::resume(session, coroutine, &[]);
+            while matches!(ran, Ok(ragwort_wasm_host::Ran::Paused)) {
+                ran = Wasm::<Wasmtime>::run(session);
             }
-            assert_eq!(last.err(), Some(ragwort_common_core::Fault::Cancelled));
+            assert_eq!(ran.err(), Some(ragwort_embedding_host::Fault::Cancelled));
         })
         .expect("a step");
 }

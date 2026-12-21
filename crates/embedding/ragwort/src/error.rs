@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use ragwort_common_core::Fault;
+use ragwort_embedding_host::Fault;
 
 use crate::Shown;
 

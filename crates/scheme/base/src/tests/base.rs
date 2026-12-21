@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use ragwort_common_core::{ExpectedArity, Fault};
 use ragwort_common_front::module;
-use ragwort_common_core::host::HostCx;
+use ragwort_embedding_host::host::HostCx;
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
 use ragwort_wasm_host::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmRuntime};
@@ -54,7 +54,7 @@ fn arena_of(bytes: usize) -> Repl {
     let mut runtime = WasmRuntime::with_module(engine, module, heap, HostDispatch::NONE).expect("a runtime");
     let libraries = runtime.make_libraries().expect("the libraries' table");
     let mut prelude = Vec::new();
-    for (name, source) in MODULES {
+    for (name, source) in ragwort_embedding_modules::MODULES {
         match runtime.load_source(name, &[(name, source)], &libraries, &[], LOAD_FUEL).expect("the library loads") {
             Loaded::Ran { module, warnings, .. } => {
                 assert_eq!(warnings, Vec::<String>::new(), "{name}");

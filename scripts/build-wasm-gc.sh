@@ -7,6 +7,19 @@ OUT_FILE="$OUT_DIR/ragwort_wasm_gc.wasm"
 OUT_JSON="$OUT_DIR/ragwort_wasm_gc.layout.json"
 BUILT="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.wasm"
 
+# The asset must be the same on every machine, so `--check` only fails for a source change: wasm-opt is required and its
+# version is pinned.
+WASM_OPT_VERSION="134"
+if ! command -v wasm-opt >/dev/null 2>&1; then
+    echo "error: wasm-opt (binaryen version $WASM_OPT_VERSION) is required; install binaryen" >&2
+    exit 1
+fi
+WASM_OPT_FOUND="$(wasm-opt --version)"
+if [[ "$WASM_OPT_FOUND" != "wasm-opt version $WASM_OPT_VERSION"* ]]; then
+    echo "error: wasm-opt version $WASM_OPT_VERSION is required, found: $WASM_OPT_FOUND" >&2
+    exit 1
+fi
+
 # `--stress` builds the test-only stress runtime (the `stress` feature of ragwort-wasm-gc) in a target directory of its own and
 # writes it to `target/wasm-stress/ragwort_wasm_gc.stress.wasm`. It never touches `assets/`. Tests run against it with
 # `RAGWORT_TEST_RUNTIME=target/wasm-stress/ragwort_wasm_gc.stress.wasm`; `RAGWORT_STRESS_EVERY=n` makes it collect at every
@@ -29,13 +42,10 @@ if [[ "${1:-}" == "--stress" ]]; then
         -p ragwort-wasm-gc \
         --features stress
     STRESS_BUILT="$STRESS_DIR/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.wasm"
-    STRESS_TMP="$STRESS_BUILT"
-    if command -v wasm-opt >/dev/null 2>&1; then
-        STRESS_TMP="$STRESS_DIR/ragwort_wasm_gc.stress.opt.wasm"
-        wasm-opt -O3 --strip-debug --strip-producers \
-            --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
-            "$STRESS_BUILT" -o "$STRESS_TMP"
-    fi
+    STRESS_TMP="$STRESS_DIR/ragwort_wasm_gc.stress.opt.wasm"
+    wasm-opt -O3 --strip-debug --strip-producers \
+        --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+        "$STRESS_BUILT" -o "$STRESS_TMP"
     cargo run -q \
         --manifest-path "$ROOT/Cargo.toml" \
         -p ragwort-wasm-layout \
@@ -51,13 +61,10 @@ cargo build \
     --profile wasm-release \
     -p ragwort-wasm-gc
 
-TMP="$BUILT"
-if command -v wasm-opt >/dev/null 2>&1; then
-    TMP="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.opt.wasm"
-    wasm-opt -O3 --strip-debug --strip-producers \
-        --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
-        "$BUILT" -o "$TMP"
-fi
+TMP="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.opt.wasm"
+wasm-opt -O3 --strip-debug --strip-producers \
+    --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+    "$BUILT" -o "$TMP"
 
 # The index of intrinsics (ragwort.intrinsics) and the layout JSON come from a host build of the same sources and settings
 # (RAGWORT_REGION_MB) as the runtime. The tests of ragwort-wasm-inline check them against the runtime.

@@ -5,18 +5,14 @@
 //! Every value that outlives the step it was made in goes to a root slot, as a [`WasmHandle`]. The exports are called with the
 //! host state free, since a load or a printer can run compiled code, whose host calls borrow it.
 
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::HostCx;
-use ragwort_common_types::gc::Value;
-use ragwort_wasm_compiler::CompilerOptions;
-use ragwort_wasm_layout::{
-    COMPILER_OPTIONS_ABORT_TRIALS, COMPILER_OPTIONS_BYTES, COMPILER_OPTIONS_CP0, COMPILER_OPTIONS_FLAGS, COMPILER_OPTIONS_OWN_INLINE_LIMIT,
-    COMPILER_OPTIONS_PASSES, ERROR_SENTINEL, OWN_INLINE_NO_LIMIT, PRINT_DISPLAY, PRINT_WRITE,
-};
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::HostCx;
 
 use crate::backend::{Wasm, WasmRuntime, WasmSession};
 use crate::cx::fault_of;
 use crate::engine::{Access, Engine, Export};
+use crate::layout::{ERROR_SENTINEL, PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_FALSE, VALUE_TRUE};
+use crate::options::CompilerOptions;
 use crate::state::WasmHandle;
 
 /// The longest text that [`WasmRuntime::print`] and the messages of a load give, in bytes.
@@ -32,32 +28,6 @@ pub enum Loaded {
     /// The source did not read, expand or compile. `message` is `file:line:column: problem`, and `span` the byte offsets where
     /// the problem's source starts and ends, if it has a place.
     Failed { message: String, span: Option<(u32, u32)> },
-}
-
-/// Returns the compiler options record of `options`, as `gc_load_module` reads it at `gc_compiler_options_addr()`.
-fn options_record(options: &CompilerOptions) -> [u8; COMPILER_OPTIONS_BYTES as usize] {
-    let flags = if options.abort_trials {
-        COMPILER_OPTIONS_ABORT_TRIALS
-    } else {
-        0
-    };
-    // The largest limit would read as none; one less is as good as none.
-    let limit = match options.own_inline_limit {
-        Some(limit) => limit.min(OWN_INLINE_NO_LIMIT - 1),
-        None => OWN_INLINE_NO_LIMIT,
-    };
-    let words = [
-        (COMPILER_OPTIONS_PASSES, u32::from(options.passes.bits())),
-        (COMPILER_OPTIONS_CP0, u32::from(options.cp0.bits())),
-        (COMPILER_OPTIONS_FLAGS, flags),
-        (COMPILER_OPTIONS_OWN_INLINE_LIMIT, limit),
-    ];
-    let mut record = [0; COMPILER_OPTIONS_BYTES as usize];
-    for (offset, word) in words {
-        let start = offset as usize;
-        record[start..start + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    record
 }
 
 impl<E: Engine> WasmRuntime<E> {
@@ -117,7 +87,7 @@ impl<E: Engine> WasmRuntime<E> {
             Wasm::<E>::set_fuel(session, fuel);
             let (instance, state) = session.parts();
             let address = state.borrow().compiler_options;
-            instance.write(address, &options_record(options)).map_err(|_| Fault::Malformed)?;
+            instance.write(address, &options.record()).map_err(|_| Fault::Malformed)?;
             load_in(session, name, files, libraries, implicit)
         })?;
         // Inside a load, a cancel stops the run as the end of the allowance does. The token tells them apart.
@@ -134,9 +104,9 @@ impl<E: Engine> WasmRuntime<E> {
     /// Returns the text of `value`, as `write` writes it (`write` true) or as `display` does, at most [`PRINT_LIMIT`] bytes.
     pub fn print(&mut self, value: &WasmHandle, write: bool) -> Result<String, Fault> {
         let mode = if write {
-            PRINT_WRITE
+            PRINT_MODE_WRITE
         } else {
-            PRINT_DISPLAY
+            PRINT_MODE_DISPLAY
         };
         self.step(|session| {
             let bits = session.with_cx(|cx| cx.root_value(value))?.bits();
@@ -153,7 +123,7 @@ impl<E: Engine> WasmRuntime<E> {
                 Ok::<u64, Fault>(cx.str_value(name).bits())
             })?;
             let found = call(session, Export::ModuleGet, &[module, name])?;
-            if found == Value::FALSE.to_bits() {
+            if found == VALUE_FALSE {
                 return Ok(None);
             }
             // `(#t . value)`. Nothing allocates between the export and the root slot.
@@ -233,7 +203,7 @@ fn load_in<E: Engine>(session: &mut WasmSession<'_, '_, E>, name: &str, files: &
     keep(session, result)?;
     let tag = call(session, Export::Car, &[result])?;
     let rest = call(session, Export::Cdr, &[result])?;
-    if tag == Value::TRUE.to_bits() {
+    if tag == VALUE_TRUE {
         let module = call(session, Export::VectorRef, &[rest, 0])?;
         let last = call(session, Export::VectorRef, &[rest, 1])?;
         let warnings = call(session, Export::VectorRef, &[rest, 2])?;
@@ -252,7 +222,7 @@ fn load_in<E: Engine>(session: &mut WasmSession<'_, '_, E>, name: &str, files: &
         return Ok(Loaded::Ran { module, last, warnings });
     }
     keep(session, rest)?;
-    if tag != Value::FALSE.to_bits() {
+    if tag != VALUE_FALSE {
         let (message, span) = located(session, rest)?;
         return Ok(Loaded::Failed { message, span });
     }

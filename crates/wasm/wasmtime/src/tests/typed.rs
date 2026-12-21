@@ -1,8 +1,8 @@
 //! Typed host-call imports (`ragwort.host` / `<name>`) under wasmtime: arguments as parameters and the reply as results. See
 //! `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9. A module built here stands in for compiled code.
 
-use ragwort_common_core::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
-use ragwort_common_core::{ExpectedArity, Fault};
+use ragwort_embedding_host::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
+use ragwort_embedding_host::{ExpectedArity, Fault};
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_MODULE, HOST_RAISE, HOST_VALUE, HostDispatch, WasmHostLib, WasmRuntime, WasmSession};
 use wasm_encoder::{CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, ImportSection, Module, TypeSection, ValType};
@@ -11,58 +11,58 @@ use wasmtime::Val;
 use super::*;
 
 
-#[host_call(crate = ragwort_common_core::host, name = "take0")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take0")]
 fn take0() -> i64 {
     7
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take1")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take1")]
 fn take1(first: i64) -> i64 {
     first
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take2")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take2")]
 fn take2(first: i64, second: i64) -> i64 {
     first + 2 * second
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take3")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take3")]
 fn take3(first: i64, second: i64, third: i64) -> i64 {
     first + 2 * second + 3 * third
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take4")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take4")]
 fn take4(first: i64, second: i64, third: i64, fourth: i64) -> i64 {
     first + 2 * second + 3 * third + 4 * fourth
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take5")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take5")]
 fn take5(first: i64, second: i64, third: i64, fourth: i64, fifth: i64) -> i64 {
     first + 2 * second + 3 * third + 4 * fourth + 5 * fifth
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take6")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take6")]
 fn take6(first: i64, second: i64, third: i64, fourth: i64, fifth: i64, sixth: i64) -> i64 {
     first + 2 * second + 3 * third + 4 * fourth + 5 * fifth + 6 * sixth
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take7")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take7")]
 fn take7(first: i64, second: i64, third: i64, fourth: i64, fifth: i64, sixth: i64, seventh: i64) -> i64 {
     first + 2 * second + 3 * third + 4 * fourth + 5 * fifth + 6 * sixth + 7 * seventh
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "take8")]
+#[host_call(crate = ragwort_embedding_host::host, name = "take8")]
 #[allow(clippy::too_many_arguments)]
 fn take8(first: i64, second: i64, third: i64, fourth: i64, fifth: i64, sixth: i64, seventh: i64, eighth: i64) -> i64 {
     first + 2 * second + 3 * third + 4 * fourth + 5 * fifth + 6 * sixth + 7 * seventh + 8 * eighth
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "raise-it")]
+#[host_call(crate = ragwort_embedding_host::host, name = "raise-it")]
 fn raise_it<'gc, C: HostCx<'gc>>(_cx: &mut C, value: C::Value) -> Reply<C::Value> {
     Reply::Raise(value)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "call-with")]
+#[host_call(crate = ragwort_embedding_host::host, name = "call-with")]
 fn call_with<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
     let args = cx.list(&[arg])?;
     Ok(Reply::Call(procedure, args))
@@ -70,7 +70,7 @@ fn call_with<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value
 
 /// Makes a string of the host's text, then `kilobytes` of garbage, each kilobyte in a scope of its own, then a string. Returns
 /// the list of `kept`, which only the call holds, and the two strings.
-#[host_call(crate = ragwort_common_core::host, name = "churn")]
+#[host_call(crate = ragwort_embedding_host::host, name = "churn")]
 fn churn<'gc, C: HostCx<'gc>>(cx: &mut C, kept: C::Value, kilobytes: i64) -> Result<C::Value, Fault> {
     // The runtime frees the text of a dead host string at once, so a string that the call failed to keep reads wrong.
     let before = cx.external_string(BEFORE)?;
@@ -97,7 +97,7 @@ fn make_kilobyte<'gc, C: HostCx<'gc>>(cx: &mut C, _data: &mut (), _carried: &[C:
 
 /// Makes a string of the host's text, then lists in scopes of their own until `kilobytes` of garbage are made, with no export
 /// call but `gc_cons`. Returns whether the string still reads as it was made.
-#[host_call(crate = ragwort_common_core::host, name = "lists-after")]
+#[host_call(crate = ragwort_embedding_host::host, name = "lists-after")]
 fn lists_after<'gc, C: HostCx<'gc>>(cx: &mut C, kilobytes: i64) -> Result<bool, Fault> {
     let before = cx.external_string(BEFORE)?;
     // Each list of 1000 items is about 24 KB.
@@ -117,7 +117,7 @@ fn make_list<'gc, C: HostCx<'gc>>(cx: &mut C, _data: &mut (), _carried: &[C::Val
 /// Reads the value of `key` in `table` twice, the first time in a scope that drops it, so the second read finds it through
 /// the cell that the first filled. Then it replaces the value in the table, so only the call holds it, and makes `kilobytes`
 /// of garbage. Returns the value's text.
-#[host_call(crate = ragwort_common_core::host, name = "read-then-churn")]
+#[host_call(crate = ragwort_embedding_host::host, name = "read-then-churn")]
 fn read_then_churn<'gc, C: HostCx<'gc>>(cx: &mut C, table: C::Table, key: C::Value, kilobytes: i64) -> Result<String, Fault> {
     let table_value = cx.table_value(table);
     cx.scope(&mut (), &[table_value, key], read_entry)?;
@@ -156,7 +156,7 @@ impl HostCall for SumAll {
 }
 
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 enum Typed {
     #[host(Take0)]
     Take0,

@@ -5,16 +5,19 @@
 //! - `ragwort.host_call` runs any host call by number. The arguments and the reply are slots of the running segment, which
 //!   the host reads and writes in place: a call makes no export call unless the segment has no room for the reply.
 
-use ragwort_common_core::host::{HostDef, HostLibrary, Reply};
-use ragwort_common_core::{ExpectedArity, Fault};
-use ragwort_common_types::gc::Value;
+use ragwort_embedding_host::host::{HostDef, HostLibrary, Reply};
+use ragwort_embedding_host::{ExpectedArity, Fault};
 
 use crate::cx::{Arguments, Calls, WasmCx, WasmValue};
 use crate::direct::{self, Stack};
 use crate::engine::{Access, Export};
+use crate::layout::VALUE_FALSE;
 use crate::state::HostState;
 
-pub use ragwort_wasm_layout::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HOST_YIELD};
+pub use crate::layout::{
+    HOST_STATUS_CALL as HOST_CALL, HOST_STATUS_FAULT as HOST_FAULT, HOST_STATUS_RAISE as HOST_RAISE, HOST_STATUS_VALUE as HOST_VALUE,
+    HOST_STATUS_YIELD as HOST_YIELD,
+};
 
 /// The most slots that a reply fills.
 const REPLY_SLOTS: u32 = 2;
@@ -29,7 +32,7 @@ pub const HOST_MODULE: &str = "ragwort.host";
 /// The function that runs an entry of a library on the runtime.
 type RunEntry = for<'a, 'c, 'gc> fn(u16, &'a mut WasmCx<'c, 'gc>) -> Result<Reply<WasmValue<'gc>>, Fault>;
 
-/// A [`HostLibrary`](ragwort_common_core::host::HostLibrary) as the wasm runtime runs it. Host calls are numbered across the libraries in order, as
+/// A [`HostLibrary`](ragwort_embedding_host::host::HostLibrary) as the wasm runtime runs it. Host calls are numbered across the libraries in order, as
 /// `ragwort_common_front::Callable` numbers them.
 #[derive(Clone, Copy)]
 pub struct WasmHostLib {
@@ -137,7 +140,7 @@ impl HostDispatch {
             Reply::Call(procedure, arguments) => (HOST_CALL, procedure.bits(), arguments.bits()),
             Reply::HostYield(values) => {
                 let mut calls = Calls { access, error_word: state.last_error_word };
-                if calls.raw(Export::CoroutineCurrent, &[])? == Value::FALSE.to_bits() {
+                if calls.raw(Export::CoroutineCurrent, &[])? == VALUE_FALSE {
                     return Err(Fault::NoCoroutine);
                 }
                 (HOST_YIELD, values.bits(), 0)
@@ -197,7 +200,7 @@ impl HostDispatch {
             Reply::Raise(raised) => (HOST_RAISE, raised, None),
             Reply::Call(procedure, arguments) => (HOST_CALL, procedure, Some(arguments)),
             Reply::HostYield(values) => {
-                if calls.raw(Export::CoroutineCurrent, &[])? == Value::FALSE.to_bits() {
+                if calls.raw(Export::CoroutineCurrent, &[])? == VALUE_FALSE {
                     return Err(Fault::NoCoroutine);
                 }
                 (HOST_YIELD, values, None)

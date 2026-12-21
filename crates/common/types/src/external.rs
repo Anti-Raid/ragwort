@@ -63,33 +63,8 @@ use crate::objects::{self, Data, ExternalFields};
 #[path = "tests/external.rs"]
 mod tests;
 
-/// The host's description of a type `T` whose values it hands to the arena. See the
-/// [module docs](self).
-pub struct ExternalKind<T: 'static> {
-    /// The name the printer shows for a reference of the kind.
-    pub name: &'static str,
-    /// How two values are compared and hashed, or `None` if a reference is equal only to itself.
-    pub by_value: Option<ByValue<T>>,
-}
-
-/// The equality and hash functions for values of type `T`. They are supplied together, because
-/// a table needs both and they must agree.
-pub struct ByValue<T: 'static> {
-    pub equal: fn(&T, &T) -> bool,
-    pub hash: fn(&T) -> u64,
-}
-
-impl<T: 'static> ExternalKind<T> {
-    /// Creates a kind in which each reference is equal only to itself.
-    pub const fn by_identity(name: &'static str) -> Self {
-        Self { name, by_value: None }
-    }
-
-    /// Creates a kind whose references are equal when `equal` returns `true` for their values.
-    pub const fn by_value(name: &'static str, equal: fn(&T, &T) -> bool, hash: fn(&T) -> u64) -> Self {
-        Self { name, by_value: Some(ByValue { equal, hash }) }
-    }
-}
+// The embedder side describes its kinds too, so the description is shared.
+pub use ragwort_common_shared::host::{ByValue, ExternalKind};
 
 /// A type-erased [`ExternalKind`], as stored in a reference.
 trait Kind: 'static {

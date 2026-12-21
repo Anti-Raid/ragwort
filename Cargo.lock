@@ -606,11 +606,8 @@ dependencies = [
 name = "ragwort"
 version = "0.1.0"
 dependencies = [
- "ragwort-common-core",
- "ragwort-common-front",
- "ragwort-common-types",
- "ragwort-modules-core",
- "ragwort-scheme",
+ "ragwort-embedding-host",
+ "ragwort-embedding-modules",
  "ragwort-wasm-host",
  "ragwort-wasm-wasmtime",
 ]
@@ -640,6 +637,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "ragwort-common-derive",
+ "ragwort-common-shared",
  "ragwort-common-types",
 ]
 
@@ -693,10 +691,23 @@ dependencies = [
 [[package]]
 name = "ragwort-common-num"
 version = "0.1.0"
+dependencies = [
+ "ragwort-common-shared",
+]
+
+[[package]]
+name = "ragwort-common-shared"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+]
 
 [[package]]
 name = "ragwort-common-string"
 version = "0.1.0"
+dependencies = [
+ "ragwort-common-shared",
+]
 
 [[package]]
 name = "ragwort-common-types"
@@ -705,27 +716,27 @@ dependencies = [
  "ragwort-common-derive",
  "ragwort-common-gc-region",
  "ragwort-common-num",
+ "ragwort-common-shared",
  "ragwort-common-string",
 ]
+
+[[package]]
+name = "ragwort-embedding-host"
+version = "0.1.0"
+dependencies = [
+ "ragwort-common-derive",
+ "ragwort-common-shared",
+]
+
+[[package]]
+name = "ragwort-embedding-modules"
+version = "0.1.0"
 
 [[package]]
 name = "ragwort-fuzz"
 version = "0.1.0"
 dependencies = [
  "ragwort",
-]
-
-[[package]]
-name = "ragwort-modules-core"
-version = "0.1.0"
-dependencies = [
- "ragwort-common-core",
- "ragwort-common-front",
- "ragwort-common-types",
- "ragwort-reader-scheme",
- "ragwort-scheme",
- "ragwort-wasm-host",
- "ragwort-wasm-wasmtime",
 ]
 
 [[package]]
@@ -760,6 +771,8 @@ dependencies = [
  "ragwort-common-front",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
+ "ragwort-embedding-host",
+ "ragwort-embedding-modules",
  "ragwort-reader-scheme",
  "ragwort-wasm-host",
  "ragwort-wasm-wasmtime",
@@ -801,11 +814,8 @@ dependencies = [
 name = "ragwort-wasm-host"
 version = "0.1.0"
 dependencies = [
- "ragwort-common-core",
- "ragwort-common-front",
- "ragwort-common-types",
- "ragwort-wasm-compiler",
- "ragwort-wasm-layout",
+ "bitflags",
+ "ragwort-embedding-host",
 ]
 
 [[package]]
@@ -834,14 +844,11 @@ dependencies = [
 name = "ragwort-wasm-wasmtime"
 version = "0.1.0"
 dependencies = [
- "ragwort-common-core",
- "ragwort-common-front",
  "ragwort-common-types",
+ "ragwort-embedding-host",
+ "ragwort-embedding-modules",
  "ragwort-printer-scheme",
- "ragwort-scheme",
- "ragwort-wasm-compiler",
  "ragwort-wasm-host",
- "ragwort-wasm-layout",
  "wasm-encoder 0.264.0",
  "wasmtime",
 ]

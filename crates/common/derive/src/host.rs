@@ -1,4 +1,4 @@
-//! `#[host_call]` and `#[derive(HostLibrary)]`. See the docs of `ragwort_common_core::host` for the syntax and the generated code.
+//! `#[host_call]` and `#[derive(HostLibrary)]`. See the docs of `ragwort_embedding_host::host` for the syntax and the generated code.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};

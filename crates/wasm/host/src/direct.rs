@@ -1,18 +1,18 @@
 //! Reads of the runtime's memory that need no export: the stack window, the root window, and the objects whose layout the
-//! constants of [`ragwort_wasm_layout`] give. The runtime is built from the same constants, which the stamp checks at load.
+//! facts of [`crate::layout`] give. The runtime is built from the same facts, which the stamp checks at load.
 //!
 //! Inside a step nothing moves, so an object's address stays valid until the next export call that may collect. Every
 //! read is bounds-checked: a broken runtime gives [`Fault::Malformed`], never a panic.
 
-use ragwort_common_core::Fault;
-use ragwort_common_types::string::Inline;
-use ragwort_wasm_layout::{
-    BOXED_FLONUM, BROKEN, EXTERN_COUNTED_BITS, EXTERN_STRING, EXTERN_STRING_HASH, EXTERN_STRING_HOST, EXTERN_STRING_RANGE,
-    EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FLAT_CHARS_BITS, FLAT_STRING, FLAT_STRING_CHARS,
-    FLAT_UNUSED_SHIFT, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK,
-    INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT, INLINE_STRING_TAG, LENGTH_SHIFT, OBJECT_TAG, ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, ROOTS_BASE, ROOTS_LEN,
-    SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD,
-    TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
+use ragwort_embedding_host::Fault;
+
+use crate::layout::{
+    BOXED_FLONUM, EXTERN_STRING, EXTERN_STRING_COUNTED_BITS as EXTERN_COUNTED_BITS, EXTERN_STRING_HASH, EXTERN_STRING_HOST,
+    EXTERN_STRING_RANGE, EXTERN_TABLE, EXTERN_TABLE_FIELDS_FIELD as EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FLAT_STRING,
+    FLAT_STRING_CHARS, FLAT_STRING_CHARS_BITS as FLAT_CHARS_BITS, FLAT_STRING_UNUSED_SHIFT as FLAT_UNUSED_SHIFT, HINT_ABSENT,
+    HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, OBJECT_TAG, ObjectLayout, PAIR,
+    PAIR_HEAD, PAIR_TAIL, ROOTS_BASE, ROOTS_LEN, SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE,
+    TAG_MASK, TYPE_MASK, TYPE_SHIFT, VALUE_BROKEN as BROKEN, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
 };
 
 /// Where the host reads objects in place: the heap base, once the runtime has an arena.
@@ -96,7 +96,7 @@ impl Layouts {
     }
 
     /// Returns the word of field `field` of the object at `header`, of layout `layout`.
-    fn field(memory: &[u8], header: u32, layout: ObjectLayout, field: usize) -> Result<u64, Fault> {
+    fn field(memory: &[u8], header: u32, layout: ObjectLayout, field: u32) -> Result<u64, Fault> {
         word(memory, header.wrapping_add(layout.field_offset(field)))
     }
 
@@ -277,15 +277,6 @@ impl Layouts {
         let address = u64::from(header) + offset;
         u32::try_from(address).map_err(|_| Fault::Malformed)
     }
-}
-
-/// Returns the bytes of the inline string `bits`, or `None` if it is none. They are in the value itself: the length in bits
-/// 4 to 7, the bytes from bit 8.
-pub(crate) fn inline_string(bits: u64) -> Option<Inline> {
-    if bits & TAG_MASK != INLINE_STRING_TAG {
-        return None;
-    }
-    Some(Inline::new(bits >> INLINE_BYTES_SHIFT, (bits >> INLINE_LEN_SHIFT & 0xF) as usize))
 }
 
 /// Reads the little-endian word at `address`.

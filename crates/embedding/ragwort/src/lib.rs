@@ -67,8 +67,8 @@ mod tests;
 pub use error::Error;
 pub use module::{Module, ModuleBuilder};
 pub use ragwort::{Bundle, Hosts, Limits, RUNTIME, Ragwort};
-pub use ragwort_common_core::{CancelToken, Expected, Fault};
-pub use ragwort_modules_core::bundle::{ModuleFile, PrebuiltModule, SCHEME};
+pub use ragwort_embedding_host::{CancelToken, Expected, Fault};
+pub use ragwort_embedding_modules::bundle::{ModuleFile, PrebuiltModule, SCHEME};
 pub use ragwort_wasm_host::{CompilerOptions, Cp0Passes, Passes};
 pub use ragwort_wasm_wasmtime::EngineOptions;
 pub use value::{Shown, Value};
@@ -96,7 +96,7 @@ pub use value::{Shown, Value};
 /// assert_eq!(value, Shown::Written("\"HI\"".to_string()));
 /// ```
 pub mod host {
-    pub use ragwort_common_core::host::*;
+    pub use ragwort_embedding_host::host::*;
     pub use ragwort_wasm_host::WasmHostLib;
 }
 

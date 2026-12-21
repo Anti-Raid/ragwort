@@ -6,14 +6,10 @@ edition = "2024"
 # Host calls and coroutine control for code that runs on the wasm runtime (`ragwort_wasm_gc.wasm`), through any engine that
 # implements `Engine`. It depends on no engine: `ragwort-wasm-wasmtime` implements it on wasmtime.
 [dependencies]
-ragwort-common-types = { path = "../../common/types", default-features = false }
-ragwort-common-core = { path = "../../common/core" }
-ragwort-common-front = { path = "../../common/front", default-features = false }
-# The layout constants that the host reads memory by, and their stamp.
-ragwort-wasm-layout = { path = "../layout" }
-# The code generator that `Wasm` compiles with, the support module that every runtime links, and the program values that
-# a compile returns.
-ragwort-wasm-compiler = { path = "../compiler" }
+ragwort-embedding-host = { path = "../../embedding/host" }
+# `CompilerOptions` sets of passes. The host reads every layout fact from the layout JSON (`build.rs`), so it needs no crate of
+# the runtime and generates no wasm.
+bitflags = "2"
 
 [lints]
 workspace = true

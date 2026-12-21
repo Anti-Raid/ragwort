@@ -8,12 +8,10 @@
 //! - `params`: Desugars optional parameters into plain `L0`.
 //! - [`template`]: Inline templates that the compiler makes and integrates, and that interfaces store.
 //! - [`ir`]: The `L0` IR table, origin names, and source site metadata.
-//! - [`bundle`]: modules declared ahead of time, which a runtime loads from source.
 
 pub mod backend;
 pub mod hash;
 pub mod ir;
-pub mod bundle;
 mod lower;
 pub mod module;
 mod params;
@@ -95,7 +93,7 @@ impl Prim {
             Prim::Machine(op) => op.traits(),
             Prim::Request(_) => Traits::DYNAMIC,
             Prim::Slot(..) => Traits::empty(),
-            Prim::Host { flags, .. } => flags.traits(),
+            Prim::Host { flags, .. } => Traits::of_host(flags),
         }
     }
 
@@ -189,7 +187,7 @@ impl Callable {
     /// No host calls.
     pub const NONE: Callable = Callable { hosts: &[] };
 
-    /// Returns the `Callable` of the host libraries `hosts`, whose declarations are [`HostLibrary::DEFS`](ragwort_common_core::host::HostLibrary::DEFS).
+    /// Returns the `Callable` of the host libraries `hosts`, whose declarations are `HostLibrary::DEFS`.
     pub const fn new(hosts: &'static [&'static [HostDef]]) -> Callable {
         Callable { hosts }
     }

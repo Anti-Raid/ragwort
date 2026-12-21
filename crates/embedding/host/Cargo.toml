@@ -1,0 +1,12 @@
+[package]
+name = "ragwort-embedding-host"
+version = "0.1.0"
+edition = "2024"
+
+# The host-call API, on the embedder side. It links no crate that is compiled into the runtime.
+[dependencies]
+ragwort-common-derive = { path = "../../common/derive" }
+ragwort-common-shared = { path = "../../common/shared" }
+
+[lints]
+workspace = true

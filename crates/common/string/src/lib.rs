@@ -52,13 +52,8 @@ pub const MAX_LEN: usize = if usize::BITS > 48 {
     isize::MAX as usize
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StrError {
-    OutOfRange,
-    TooLong,
-    /// Input bytes are not valid UTF-8.
-    NotUtf8,
-}
+// The runtime and the embedder side share the error, so it is defined with the faults.
+pub use ragwort_common_shared::StrError;
 
 /// The size of a string.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

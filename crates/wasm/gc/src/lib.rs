@@ -606,6 +606,24 @@ pub fn intrinsic_index_len() -> u32 {
     index().len() as u32
 }
 
+static SUPPORT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// The host instantiates these bytes, so it needs no code generator of its own.
+fn support_bytes() -> &'static [u8] {
+    SUPPORT.get_or_init(ragwort_wasm_compiler::support::SupportModule::bytes)
+}
+
+/// Returns the byte address of the support module's bytes (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15).
+/// Works before `gc_init`.
+pub fn support_module() -> u32 {
+    support_bytes().as_ptr() as usize as u32
+}
+
+/// Returns the length in bytes of the support module.
+pub fn support_module_len() -> u32 {
+    support_bytes().len() as u32
+}
+
 /// Returns the stamp of this build's layout ([`ragwort_wasm_layout::stamp`]). A compiled module compares it with the stamp
 /// it was built with before it reads any object, and the host does before it uses the runtime.
 pub fn layout_stamp() -> u64 {

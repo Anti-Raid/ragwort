@@ -12,25 +12,8 @@ use ragwort_common_types::vector::Vectors;
 use crate::objects::{Module, ModuleFields};
 use crate::{Fault, Fuel};
 
-/// The result returned by a host function invocation to the virtual machine. `V` is the back end's value type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reply<V> {
-    Value(V),
-    /// Invokes the specified procedure with arguments provided in a Scheme list as a tail call replacing the host call.
-    Call(V, V),
-    /// Raises an exception condition with the specified value, equivalent to calling `raise`.
-    Raise(V),
-    /// Hands the values in the proper list to the host and waits for it. The run ends with [`Outcome::Yielded`](crate::Outcome::Yielded). No coroutine
-    /// sees the yield: the task that made the call waits, and so does every task that waits for it. The host resumes them as a whole.
-    ///
-    /// The values that the host resumes with are the values of the call. A value that the host raises is raised at the call.
-    /// A task that is being closed cannot wait: the call fails with [`Fault::NotPending`].
-    HostYield(V),
-    /// Suspends the coroutine that made the call, as `co/yield` does. Its resumer gets the values in the proper list. The values that
-    /// resume the coroutine are the values of the call, and a value raised into it with `co/resume-error` is raised at the call.
-    /// Outside any coroutine, the call fails with [`Fault::NoCoroutine`]: the machine's first task does not yield this way.
-    Yield(V),
-}
+// The embedder side shares the replies of host calls.
+pub use ragwort_common_shared::Reply;
 
 /// Provides host functions with execution context: access to the garbage collector mutation context and VM fuel management.
 pub struct HostContext<'s, 'gc> {

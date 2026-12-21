@@ -5,8 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::{AsStr, AsTable, AsVector, HostCx, HostOut, HostTable, HostText, HostVector, Key, Kept, Refused};
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::{AsStr, AsTable, AsVector, HostCx, HostOut, HostTable, HostText, HostVector, Key, Kept, Refused};
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_host::{HostDispatch, WasmCx, WasmHandle, WasmRuntime};
 

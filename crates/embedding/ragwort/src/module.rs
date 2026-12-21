@@ -3,11 +3,15 @@
 use std::borrow::Cow;
 use std::rc::{Rc, Weak};
 
-use ragwort_modules_core::library_of;
+use ragwort_embedding_modules::library_of;
 use ragwort_wasm_host::{CompilerOptions, WasmHandle};
 
 use crate::ragwort::{Implicit, RawRagwort};
 use crate::{Error, Ragwort, Shown};
+
+/// The end of the runtime's message for an unbound name, the expander's `ExpandErrorKind::Unbound`. A test checks the hint
+/// that follows it.
+const UNBOUND: &str = "undefined identifier";
 
 /// A description of a module. [`ModuleBuilder::run`] compiles it inside the runtime and runs its top level.
 ///
@@ -90,9 +94,8 @@ impl ModuleBuilder {
     /// Returns the message of a compile that failed: `message`, and for an unbound name of Scheme, the prebuilt module that
     /// has it. `span` is where the problem is, in the file that the message names.
     pub(crate) fn failure_message(&self, message: String, span: Option<(u32, u32)>) -> String {
-        let unbound = ragwort_scheme::ExpandErrorKind::Unbound.to_string();
         let Some((start, end)) = span else { return message };
-        if !message.ends_with(&unbound) {
+        if !message.ends_with(UNBOUND) {
             return message;
         }
         for (path, text) in &self.files {

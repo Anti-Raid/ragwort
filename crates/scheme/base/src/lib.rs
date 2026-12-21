@@ -67,7 +67,7 @@
 //! # Libraries
 //!
 //! A Scheme module starts with the forms above and with no procedure. Procedures such as `car` and `+` are exports of libraries, which
-//! a module requires. [`MODULES`] lists them. Each is a file of the crate's `prelude` folder, written in Scheme. The build script finds
+//! a module requires. `MODULES` of `ragwort-embedding-modules` lists them. Each is a file of this crate's `prelude` folder, written in Scheme. The build script of that crate finds
 //! the files, so a new file there is a new library:
 //!
 //! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures, structs and external references
@@ -84,7 +84,7 @@
 //! - `scheme/debug`: `debug/info` and `debug/traceback`, which read the running code level by level as Luau's `debug` library does
 //! - `scheme/datatype`: `define-datatype` and `cases`, as in "Essentials of Programming Languages". They are `syntax-case` macros
 //!   over `enum` and `match`, and the library's source shows how such a macro is written
-//! - `scheme`: all of the above. See [`SCHEME`].
+//! - `scheme`: all of the above. See `SCHEME` of `ragwort-embedding-modules`.
 //!
 //! The forms need no library. `guard` and `with-continuation-mark`, for example, work in a module that requires nothing. An embedder can make a module
 //! require libraries implicitly. A module can define a name that an implicitly required library also exports. The module's definition then shadows it.
@@ -102,6 +102,11 @@ mod transformer;
 #[path = "tests/base.rs"]
 mod tests;
 
+// The tests of modules made from several files, requires, host calls and intrinsics, loaded inside the wasm runtime.
+#[cfg(test)]
+#[path = "tests/module_tests/modules.rs"]
+mod module_tests;
+
 use ragwort_common_front::CompileError;
 use ragwort_reader_scheme::ReadError;
 use ragwort_common_types::gc::OutOfMemory;
@@ -112,15 +117,6 @@ pub(crate) use ragwort_common_expander::{scope, tree};
 pub use crate::expand::{Expander, Top};
 pub use crate::load::{Located, Source, load_with};
 
-// `MODULES`, `SCHEME` and `PROVIDED`, which the build script writes from the files of the `prelude` folder.
-include!(concat!(env!("OUT_DIR"), "/prelude.rs"));
-
-/// Returns the name of the library that provides the procedure `name`, such as `scheme/list` for `car`. A report of an unbound name can
-/// then say which library to require.
-pub fn library_of(name: &str) -> Option<&'static str> {
-    PROVIDED.binary_search_by(|&(provided, _)| provided.cmp(name)).ok().map(|index| PROVIDED[index].1)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Read(ReadError),
@@ -130,7 +126,7 @@ pub enum Error {
 
 impl Error {
     /// Returns the byte range of an unbound-identifier error. For standard Scheme procedures,
-    /// [`library_of`] gives the library to require.
+    /// `library_of` of `ragwort-embedding-modules` gives the library to require.
     pub fn unbound(&self) -> Option<(u32, u32)> {
         match self {
             Error::Expand(error) if error.kind == ExpandErrorKind::Unbound => Some((error.start, error.end)),

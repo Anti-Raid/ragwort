@@ -8,6 +8,8 @@ ragwort-common-derive = { path = "../derive" }
 ragwort-common-gc-region = { path = "../gc-region", default-features = false }
 ragwort-common-num = { path = "../num" }
 ragwort-common-string = { path = "../string" }
+# Faults, host-table keys and external kinds, which the embedder side shares.
+ragwort-common-shared = { path = "../shared" }
 
 [features]
 default = ["mmap"]

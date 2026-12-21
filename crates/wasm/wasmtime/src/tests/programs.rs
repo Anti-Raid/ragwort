@@ -1,20 +1,17 @@
-//! Programs from source on the wasm back end. Each source goes through the module loader (`load_with`) with the wasm back
-//! end and with the bytecode compiler, runs on wasmtime and on the VM, and the two must give the same result. The VM's results
-//! are recorded in [`super::vm_recorded`], since the VM was deleted.
+//! Programs from source on the wasm back end. Each source loads inside the runtime (`gc_load_module`), runs on wasmtime, and
+//! must give the result that the VM gave. The VM's results are recorded in [`super::vm_recorded`], since the VM was deleted.
 
-use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_front::Callable;
-use ragwort_common_types::gc::{Arena, Mutation, Value};
-use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_scheme::{Error, Source, load_with};
-use ragwort_wasm_compiler::codegen::Compiled;
-use ragwort_wasm_host::{Export, HostDispatch, Ran, Wasm, WasmRuntime, WasmSession};
+use ragwort_embedding_host::Fault;
+use ragwort_common_types::gc::Value;
+use ragwort_wasm_host::{Export, HostDispatch, Loaded, Ran, Wasm, WasmHandle, WasmRuntime, WasmSession};
 
 use super::*;
 
 /// The fuel of each run, as hosts give it.
 const FUEL: u64 = 10_000_000;
+
+/// The fuel of each load, which also reads, expands and compiles the source.
+const LOAD_FUEL: u64 = 1 << 32;
 
 /// A result, the same on both back ends.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,15 +22,6 @@ enum Seen {
     Other,
     /// A raise of an error object of this fault kind.
     Raised(&'static str),
-}
-
-/// Finds no module.
-struct NoModules;
-
-impl<'gc> ragwort_common_front::module::Resolver<'gc> for NoModules {
-    fn resolve(&mut self, _: &Mutation<'gc>, _: &str, _: Value<'gc>) -> Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>> {
-        None
-    }
 }
 
 fn seen_bits(bits: u64) -> Seen {
@@ -52,114 +40,87 @@ fn on_vm(source: &str) -> &'static str {
     vm_recorded::vm_recorded(&format!("ragwort_wasm_wasmtime::programs::{source}"))
 }
 
-/// Compiles `source` with the wasm back end, and returns each form's program and the module's count of variables.
-fn compile_wasm(source: &str) -> Result<(Vec<Compiled>, u32), Error> {
-    compile_with(&Wasm::<Wasmtime>::new(), source)
+/// Returns the fault kind of the error object `raised`.
+fn error_kind(session: &mut WasmSession<'_, '_, Wasmtime>, raised: u64) -> &'static str {
+    let mut results = [0];
+    session.instance().call(Export::ErrorKind, &[raised], &mut results).expect("gc_error_kind");
+    Fault::KINDS[results[0] as usize]
 }
 
-/// Compiles `source` with `backend`, and returns each form's program and the module's count of variables.
-fn compile_with(backend: &Wasm<Wasmtime>, source: &str) -> Result<(Vec<Compiled>, u32), Error> {
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
-        let loaded = load_with(mc, symbols, &source, &mut NoModules, backend).map_err(|located| located.error)?;
-        let mut programs = Vec::new();
-        for thunk in loaded.thunks {
-            let compiled = Compiled::from_value(mc, thunk).map_err(Error::Compile)?.expect("a program value");
-            programs.push(compiled);
+/// Loads `source` as the module `main` with `gc_load_module`, requiring from `libraries`. Returns how its last form ended, and
+/// the last form's value if every form ran.
+fn load_main(runtime: &mut WasmRuntime<Wasmtime>, libraries: &WasmHandle, source: &str) -> (Seen, Option<WasmHandle>) {
+    match runtime.load_source("main", &[("main", source)], libraries, &[], LOAD_FUEL).expect("the load runs") {
+        Loaded::Ran { last, .. } => {
+            let seen = runtime.step(|session| Wasm::<Wasmtime>::value(session, &last).map(|value| seen_bits(value.bits()))).expect("a step");
+            (seen.expect("the last value"), Some(last))
         }
-        Ok((programs, loaded.module.items(mc).len() as u32))
-    })
+        Loaded::Raised { raised, .. } => {
+            let kind = runtime
+                .step(|session| {
+                    let value = Wasm::<Wasmtime>::value(session, &raised).expect("the raised value");
+                    error_kind(session, value.bits())
+                })
+                .expect("a step");
+            (Seen::Raised(kind), None)
+        }
+        Loaded::Failed { message, .. } => panic!("the source does not load: {message}"),
+    }
+}
+
+/// Runs `thunk`, a procedure of no arguments, as the body of a new coroutine on `fuel`, and goes on after each pause. Returns
+/// how it ended and the count of pauses.
+fn run_thunk(runtime: &mut WasmRuntime<Wasmtime>, thunk: &WasmHandle, fuel: u64) -> (Result<Seen, Fault>, u32) {
+    let mut outcome = runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, fuel);
+            let body = Wasm::<Wasmtime>::value(session, thunk)?;
+            let coroutine = Wasm::<Wasmtime>::make_coroutine(session, body)?;
+            Wasm::<Wasmtime>::resume(session, coroutine, &[]).map(|ran| ended(session, ran))
+        })
+        .expect("a step");
+    let mut pauses = 0;
+    while let Ok(None) = outcome {
+        pauses += 1;
+        outcome = runtime.step(|session| Wasm::<Wasmtime>::run(session).map(|ran| ended(session, ran))).expect("a step");
+    }
+    (outcome.map(|seen| seen.unwrap_or(Seen::Other)), pauses)
 }
 
 /// How a run on wasmtime ended, read inside its last step.
 fn ended(session: &mut WasmSession<'_, '_, Wasmtime>, ran: Ran<'_>) -> Option<Seen> {
     match ran {
         Ran::Done(value) => Some(seen_bits(value.bits())),
-        Ran::Raised(value) => {
-            let mut results = [0];
-            session.instance().call(Export::ErrorKind, &[value.bits()], &mut results).expect("gc_error_kind");
-            Some(Seen::Raised(ragwort_common_core::Fault::KINDS[results[0] as usize]))
-        }
+        Ran::Raised(value) => Some(Seen::Raised(error_kind(session, value.bits()))),
         Ran::Paused => None,
         Ran::Yielded { .. } => panic!("the program yielded"),
     }
 }
 
-/// Runs every form of `source` on wasmtime and returns the last form's result and the count of pauses.
-fn on_wasm(source: &str) -> (Seen, u32) {
-    let (programs, slots) = compile_wasm(source).expect("the wasm back end compiles it");
-    let engine = &test_engine().0;
+/// Runs every form of `source` on wasmtime and returns the last form's result.
+fn on_wasm(source: &str) -> Seen {
     let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
-    let module = runtime.make_module(slots).expect("a module");
-    let mut loaded = Vec::new();
-    for compiled in &programs {
-        loaded.push(runtime.load(engine, compiled, &module).expect("the program loads"));
-    }
-    let mut last = Seen::Other;
-    let mut pauses = 0;
-    for program in &loaded {
-        let mut outcome = runtime
-            .step(|session| {
-                Wasm::<Wasmtime>::set_fuel(session, FUEL);
-                let ran = session.start(program).expect("the run starts");
-                ended(session, ran)
-            })
-            .expect("a step");
-        while outcome.is_none() {
-            pauses += 1;
-            outcome = runtime
-                .step(|session| {
-                    let ran = Wasm::<Wasmtime>::run(session).expect("the run goes on");
-                    ended(session, ran)
-                })
-                .expect("a step");
-        }
-        if let Some(seen) = outcome {
-            last = seen;
-        }
-    }
-    (last, pauses)
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    load_main(&mut runtime, &libraries, source).0
 }
 
-/// Runs `source` on both back ends, checks that they agree, and returns the result and the wasm run's pauses.
-fn agree(source: &str) -> (Seen, u32) {
-    let expected = on_vm(source);
-    let (seen, pauses) = on_wasm(source);
-    assert_eq!(format!("{seen:?}"), expected, "{source}");
-    assert_eq!(format!("{:?}", on_wasm_linked(source)), expected, "linked: {source}");
-    (seen, pauses)
-}
-
-/// Runs every form of `source` on wasmtime from one linked module, and returns the last form's result.
-fn on_wasm_linked(source: &str) -> Seen {
-    let backend = Wasm::<Wasmtime>::linking();
-    let (programs, slots) = compile_with(&backend, source).expect("the wasm back end compiles it");
-    let linked = backend.finish_module().expect("a linking back end");
-    let engine = &test_engine().0;
-    let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
-    let module = runtime.make_module(slots).expect("a module");
-    let loaded = runtime.load_linked(engine, &linked, &module).expect("the module loads");
-    assert_eq!(loaded.len(), programs.len());
-    let mut last = Seen::Other;
-    for program in &loaded {
-        last = run_wasm(&mut runtime, program);
-    }
-    last
+/// Runs `source` on wasmtime, checks that it gives what the VM gave, and returns the result.
+fn agree(source: &str) -> Seen {
+    let seen = on_wasm(source);
+    assert_eq!(format!("{seen:?}"), on_vm(source), "{source}");
+    seen
 }
 
 #[test]
 fn programs_from_source_run_on_wasmtime_as_on_the_vm() {
-    assert_eq!(agree("(rg/intr + 40 2)").0, Seen::Fixnum(42));
+    assert_eq!(agree("(rg/intr + 40 2)"), Seen::Fixnum(42));
     // Module variables, across forms.
-    assert_eq!(agree("(define x 40) (define y (rg/intr + x 1)) (rg/intr + y 1)").0, Seen::Fixnum(42));
-    assert_eq!(agree("(define v '#(1 2 3)) (rg/intr vector-ref v 2)").0, Seen::Fixnum(3));
-    assert_eq!(agree("(if (rg/intr < 1 2) 'yes 'no)").0, Seen::Other);
-    assert_eq!(agree("(rg/intr eq? (rg/intr car '(a b)) 'a)").0, Seen::Boolean(true));
+    assert_eq!(agree("(define x 40) (define y (rg/intr + x 1)) (rg/intr + y 1)"), Seen::Fixnum(42));
+    assert_eq!(agree("(define v '#(1 2 3)) (rg/intr vector-ref v 2)"), Seen::Fixnum(3));
+    assert_eq!(agree("(if (rg/intr < 1 2) 'yes 'no)"), Seen::Other);
+    assert_eq!(agree("(rg/intr eq? (rg/intr car '(a b)) 'a)"), Seen::Boolean(true));
     // A fault raises the same error on both.
-    assert_eq!(agree("(rg/intr car 5)").0, Seen::Raised("wrong-type"));
+    assert_eq!(agree("(rg/intr car 5)"), Seen::Raised("wrong-type"));
 }
 
 #[test]
@@ -171,53 +132,42 @@ fn the_forms_of_a_file_link_into_one_module() {
         (define f (lambda (x) (rg/intr + x 1)))
         (define n (rg/loop l ((i 0) (acc 0)) (if (rg/intr = i 1000) (rg/break l acc) (rg/continue l (rg/intr + i 1) (rg/intr + acc (rg/intr table-ref t 'k 0))))))
         (rg/intr + n (rg/intr vector-ref v 2) (if (rg/intr procedure? f) 1 0))";
-    assert_eq!(agree(source).0, Seen::Fixnum(5004));
+    assert_eq!(agree(source), Seen::Fixnum(5004));
 }
 
 #[test]
 fn a_long_loop_pauses_and_goes_on() {
     let source = "(define n 300000) (rg/loop loop ((i n) (acc 0)) (if (rg/intr = i 0) (rg/break loop acc) (rg/continue loop (rg/intr - i 1) (rg/intr + acc i))))";
-    let (seen, pauses) = agree(source);
-    assert_eq!(seen, Seen::Fixnum(45_000_150_000));
+    assert_eq!(agree(source), Seen::Fixnum(45_000_150_000));
+    // The same loop in a procedure that the host runs pauses at step boundaries, and the host goes on with it.
+    let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    let thunk = format!("(lambda () {source})");
+    let thunk = load_main(&mut runtime, &libraries, &thunk).1.expect("a procedure");
+    let (seen, pauses) = run_thunk(&mut runtime, &thunk, FUEL);
+    assert_eq!(seen, Ok(Seen::Fixnum(45_000_150_000)));
     assert!(pauses > 0, "the loop never paused");
 }
 
 #[test]
 fn calls_guards_and_debug_requests_compile() {
-    let (seen, _) = agree("(define (f x) (rg/intr + x 1)) (f 2)");
+    let seen = agree("(define (f x) (rg/intr + x 1)) (f 2)");
     assert_eq!(seen, Seen::Fixnum(3));
-    let (seen, _) = agree("(rg/guard e (rg/intr raise 42) e)");
+    let seen = agree("(rg/guard e (rg/intr raise 42) e)");
     assert_eq!(seen, Seen::Fixnum(42));
     // Every request compiles now: a debug request at level 0 is the request itself, line -1.
-    let (seen, _) = agree("(rg/intr debug-info 0 \"l\")");
+    let seen = agree("(rg/intr debug-info 0 \"l\")");
     assert_eq!(seen, Seen::Fixnum(-1));
 }
 
 #[test]
 fn a_run_out_of_fuel_fails_and_the_runtime_runs_the_next_program() {
-    let (programs, slots) = compile_wasm("(rg/loop forever () 0) (rg/intr + 40 2)").expect("it compiles");
-    let engine = &test_engine().0;
     let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
-    let module = runtime.make_module(slots).expect("a module");
-    let forever = runtime.load(engine, &programs[0], &module).expect("the loop loads");
-    let answer = runtime.load(engine, &programs[1], &module).expect("the sum loads");
-    let mut outcome = runtime
-        .step(|session| {
-            Wasm::<Wasmtime>::set_fuel(session, 1000);
-            session.start(&forever).map(|ran| ended(session, ran))
-        })
-        .expect("a step");
-    while let Ok(None) = outcome {
-        outcome = runtime.step(|session| Wasm::<Wasmtime>::run(session).map(|ran| ended(session, ran))).expect("a step");
-    }
-    assert_eq!(outcome, Err(ragwort_common_core::Fault::OutOfFuel));
-    let seen = runtime
-        .step(|session| {
-            Wasm::<Wasmtime>::set_fuel(session, 1000);
-            session.start(&answer).map(|ran| ended(session, ran))
-        })
-        .expect("a step");
-    assert_eq!(seen, Ok(Some(Seen::Fixnum(42))));
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    let forever = load_main(&mut runtime, &libraries, "(lambda () (rg/loop forever () 0))").1.expect("a procedure");
+    let answer = load_main(&mut runtime, &libraries, "(lambda () (rg/intr + 40 2))").1.expect("a procedure");
+    assert_eq!(run_thunk(&mut runtime, &forever, 1000).0, Err(Fault::OutOfFuel));
+    assert_eq!(run_thunk(&mut runtime, &answer, 1000).0, Ok(Seen::Fixnum(42)));
 }
 
 /// Calls `procedure` with `args` through `gc_call`, an export that runs it from inside the runtime, and returns whether it
@@ -234,7 +184,7 @@ fn call_inside(session: &mut WasmSession<'_, '_, Wasmtime>, procedure: u64, args
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
     instance.call(Export::Call, &[procedure, list], &mut result).expect("gc_call");
-    if result[0] == ragwort_wasm_layout::ERROR_SENTINEL {
+    if result[0] == ragwort_wasm_host::layout::ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("the last-error word");
         return Err(i32::from_le_bytes(status));
@@ -253,22 +203,13 @@ fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
                   (define (bad) (rg/intr car 5))
                   (define (count n) (rg/loop loop ((i n) (acc 0)) (if (rg/intr = i 0) (rg/break loop acc) (rg/continue loop (rg/intr - i 1) (rg/intr + acc i)))))
                   (rg/intr vector sum-and-pair next bad count)";
-    let (programs, slots) = compile_wasm(source).expect("it compiles");
-    let engine = &test_engine().0;
     let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
-    let module = runtime.make_module(slots).expect("a module");
-    let mut loaded = Vec::new();
-    for compiled in &programs {
-        loaded.push(runtime.load(engine, compiled, &module).expect("the program loads"));
-    }
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    let loaded = load_main(&mut runtime, &libraries, source).1.expect("the procedures");
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            let mut procedures = Value::VOID.to_bits();
-            for program in &loaded {
-                let Ok(Ran::Done(value)) = session.start(program) else { panic!("a form did not return") };
-                procedures = value.bits();
-            }
+            let procedures = Wasm::<Wasmtime>::value(session, &loaded).expect("the vector").bits();
             let procedure = |session: &mut WasmSession<'_, '_, Wasmtime>, index: u64| {
                 let mut result = [0];
                 session.instance().call(Export::VectorRef, &[procedures, index], &mut result).expect("gc_vector_ref");
@@ -294,13 +235,13 @@ fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
             let (returned, raised) = call_inside(session, bad, &[]).expect("the call ends");
             assert!(!returned);
             session.instance().call(Export::ErrorKind, &[raised], &mut result).expect("gc_error_kind");
-            assert_eq!(ragwort_common_core::Fault::KINDS[result[0] as usize], "wrong-type");
+            assert_eq!(Fault::KINDS[result[0] as usize], "wrong-type");
             // A long run pauses inside the call and goes on.
             let count = procedure(session, 3);
             assert_eq!(call_inside(session, count, &[fixnum(300_000)]).map(|(_, value)| seen_bits(value)), Ok(Seen::Fixnum(45_000_150_000)));
             // A run that spends the allowance fails the export.
             Wasm::<Wasmtime>::set_fuel(session, 10);
-            assert_eq!(call_inside(session, count, &[fixnum(300_000)]), Err(ragwort_wasm_layout::ERR_OUT_OF_WORK));
+            assert_eq!(call_inside(session, count, &[fixnum(300_000)]), Err(ragwort_wasm_host::layout::STATUS_OUT_OF_WORK));
             // The runtime still runs procedures after it.
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             assert_eq!(call_inside(session, next, &[fixnum(1)]).map(|(_, value)| seen_bits(value)), Ok(Seen::Fixnum(2)));
@@ -310,96 +251,30 @@ fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
     runtime.collect().expect("a collection");
 }
 
-/// Finds the one library `name`.
-struct OneLibrary<'gc> {
-    name: &'static str,
-    module: ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>,
-}
-
-impl<'gc> ragwort_common_front::module::Resolver<'gc> for OneLibrary<'gc> {
-    fn resolve(&mut self, _: &Mutation<'gc>, name: &str, _: Value<'gc>) -> Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>> {
-        if name == self.name {
-            Some(self.module)
-        } else {
-            None
-        }
-    }
-}
-
-/// Runs `program` on wasmtime to its end and returns how it ended.
-fn run_wasm(runtime: &mut WasmRuntime<Wasmtime>, program: &ragwort_wasm_host::WasmProgram<Wasmtime>) -> Seen {
-    let mut outcome = runtime
-        .step(|session| {
-            Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            let ran = session.start(program).expect("the run starts");
-            ended(session, ran)
-        })
-        .expect("a step");
-    while outcome.is_none() {
-        outcome = runtime
-            .step(|session| {
-                let ran = Wasm::<Wasmtime>::run(session).expect("the run goes on");
-                ended(session, ran)
-            })
-            .expect("a step");
-    }
-    outcome.unwrap_or(Seen::Other)
-}
-
-/// Reads each form's program value of a wasm load.
-fn programs_of<'gc>(mc: &Mutation<'gc>, thunks: &[Value<'gc>]) -> Vec<Compiled> {
-    let mut programs = Vec::new();
-    for thunk in thunks {
-        programs.push(Compiled::from_value(mc, *thunk).expect("a program value").expect("a program value"));
-    }
-    programs
-}
-
 #[test]
 fn a_mutable_import_sees_the_library_s_later_stores() {
-    let library = "(provide counter) (define counter 1) (set! counter (rg/intr + counter 1))";
-    let main = "(require \"lib\") counter";
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let backend = Wasm::<Wasmtime>::new();
-        let session = SyntaxSession::new(mc, library).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "lib", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
-        let lib = load_with(mc, symbols, &source, &mut NoModules, &backend).map_err(|located| located.error).expect("the library compiles");
-        let session = SyntaxSession::new(mc, main).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "main", callable: Callable::NONE, printer: None, files: &files, implicit: &[], inline_own: true };
-        let resolver = &mut OneLibrary { name: "lib", module: lib.module };
-        let compiled = load_with(mc, symbols, &source, resolver, &backend).map_err(|located| located.error).expect("the program compiles");
+    let library = "(provide counter bump) (define counter 1) (set! counter (rg/intr + counter 1))
+                   (define (bump) (set! counter (rg/intr + counter 1)))";
+    let main = "(require \"lib\") (lambda () counter)";
+    let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    let Loaded::Ran { module: lib, .. } = runtime.load_source("lib", &[("lib", library)], &libraries, &[], LOAD_FUEL).expect("the load runs") else {
+        panic!("the library does not load");
+    };
+    runtime.add_to_libraries(&libraries, "lib", &lib).expect("the library is added");
+    // The library's forms store into its variables, and the program reads them.
+    let read = load_main(&mut runtime, &libraries, main).1.expect("the reader");
+    assert_eq!(run_thunk(&mut runtime, &read, FUEL).0, Ok(Seen::Fixnum(2)));
+    // The library stores again; the program sees the store.
+    let bump = runtime.module_get(&lib, "bump").expect("a read of the module").expect("bump");
+    run_thunk(&mut runtime, &bump, FUEL).0.expect("bump runs");
+    assert_eq!(run_thunk(&mut runtime, &read, FUEL).0, Ok(Seen::Fixnum(3)));
 
-        // Both run on wasmtime: the library's forms store into its vector, and the program reads it.
-        let engine = &test_engine().0;
-        let mut runtime = test_runtime(32 << 20, HostDispatch::NONE);
-        let library_module = runtime.make_module(lib.module.items(mc).len() as u32).expect("a module");
-        runtime.register_library("lib", &library_module);
-        let mut library_programs = Vec::new();
-        for program in programs_of(mc, &lib.thunks) {
-            let loaded = runtime.load(engine, &program, &library_module).expect("the library loads");
-            run_wasm(&mut runtime, &loaded);
-            library_programs.push(loaded);
-        }
-        let module = runtime.make_module(compiled.module.items(mc).len() as u32).expect("a module");
-        let mut reads = Vec::new();
-        for program in programs_of(mc, &compiled.thunks) {
-            reads.push(runtime.load(engine, &program, &module).expect("the program loads"));
-        }
-        let read = reads.last().expect("a read");
-        assert_eq!(run_wasm(&mut runtime, read), Seen::Fixnum(2));
-        // The library's `set!` runs again; the program sees its store.
-        run_wasm(&mut runtime, library_programs.last().expect("the store"));
-        assert_eq!(run_wasm(&mut runtime, read), Seen::Fixnum(3));
-
-        // A program that imports a library the runtime does not know is refused.
-        let mut fresh = test_runtime(32 << 20, HostDispatch::NONE);
-        let module = fresh.make_module(compiled.module.items(mc).len() as u32).expect("a module");
-        let program = programs_of(mc, &compiled.thunks).pop().expect("a program");
-        assert_eq!(fresh.load(engine, &program, &module).err(), Some(ragwort_wasm_host::LoadError::UnknownLibrary("lib".to_string())));
-    });
+    // A program that requires a library the runtime does not know does not load.
+    let mut fresh = test_runtime(32 << 20, HostDispatch::NONE);
+    let empty = fresh.make_libraries().expect("a table of libraries");
+    let loaded = fresh.load_source("main", &[("main", main)], &empty, &[], LOAD_FUEL).expect("the load runs");
+    assert!(matches!(loaded, Loaded::Failed { .. }), "a program with an unknown library loaded");
 }
 
 #[test]
@@ -417,7 +292,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     ";
 
     // Guard catches raise across dynamic-wind, running `after` before the handler runs.
-    let (seen, _) = agree(&format!(
+    let seen = agree(&format!(
         "{dynamic_wind}
          (define log 0)
          (define (note n) (set! log (rg/intr + (rg/intr * log 10) n)))
@@ -433,7 +308,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     assert_eq!(seen, Seen::Fixnum(12349));
 
     // Multi-shot `call/cc` escaping and re-entering a `dynamic-wind` runs `after` then `before` then `after`.
-    let (seen, _) = agree(&format!(
+    let seen = agree(&format!(
         "{dynamic_wind}
          (define log 0)
          (define saved #f)
@@ -453,7 +328,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     assert_eq!(seen, Seen::Fixnum(123153));
 
     // Escape continuation `call/ec` used after return raises `continuation-used`, caught by guard.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define saved #f)
          (rg/intr call/ec (lambda (k) (set! saved k) 1))
          (rg/guard e (saved 2) (rg/intr eq? (rg/intr error-object-kind e) 'continuation-used))",
@@ -461,7 +336,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     assert_eq!(seen, Seen::Boolean(true));
 
     // Coroutine yielding multiple times, raising unhandled error -> state becomes error (3), re-raised in resumer.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define co
            (rg/intr make-coroutine
              (lambda (x)
@@ -475,7 +350,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     assert_eq!(seen, Seen::Fixnum(3041));
 
     // `(co/running)` is a running coroutine both on the main stack and inside a coroutine.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define inner (rg/intr make-coroutine (lambda () (rg/intr eq? (rg/intr co/running) inner))))
          (let ((top (rg/intr co/running)))
            (if (rg/intr coroutine? top)
@@ -489,7 +364,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     assert_eq!(seen, Seen::Boolean(true));
 
     // Nested guards with `set!` on an outer variable + `set-winders!` validation.
-    let (seen, _) = agree(
+    let seen = agree(
         "(let ((x 1))
            (rg/guard outer
              (begin
@@ -505,21 +380,23 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     );
     assert_eq!(seen, Seen::Fixnum(13));
 
-    // `set-winders!` inline push/pop fast paths and slow-path validation of invalid pairs.
-    let (seen, _) = agree(
+    // `set-winders!` inline push/pop fast paths and slow-path validation of invalid pairs. A load runs each top-level form
+    // with the winders that it started with, so the pushes and pops are in one form, which the VM never ran.
+    let seen = on_wasm(
         "(define w (rg/intr make-winder (lambda () 0) (lambda () 0)))
          (define a (rg/guard e (rg/intr set-winders! (rg/intr cons 1 '())) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
          (define b (rg/guard e (rg/intr set-winders! (rg/intr cons w 5)) (if (rg/intr eq? (rg/intr error-object-kind e) 'wrong-type) 1 0)))
-         (rg/intr set-winders! (rg/intr cons w (rg/intr winders)))
-         (rg/intr set-winders! (rg/intr cons w (rg/intr winders)))
-         (rg/intr set-winders! (rg/intr cdr (rg/intr winders)))
-         (rg/intr set-winders! '())
-         (rg/intr + a b)",
+         (let ()
+           (rg/intr set-winders! (rg/intr cons w (rg/intr winders)))
+           (rg/intr set-winders! (rg/intr cons w (rg/intr winders)))
+           (rg/intr set-winders! (rg/intr cdr (rg/intr winders)))
+           (rg/intr set-winders! '())
+           (rg/intr + a b))",
     );
     assert_eq!(seen, Seen::Fixnum(2));
 
     // `error-object-irritants`, `error-object-who`, `error-object-traceback` on a condition and on a non-condition.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define err (rg/intr/apply make-error \"boom\" '(10 20)))
          (define a (rg/intr car (rg/intr error-object-irritants err)))
          (define b (if (rg/intr error-object-who err) 0 1))
@@ -533,7 +410,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
 #[test]
 fn optional_parameters_and_case_lambda_agree_with_the_vm() {
     // Optional parameters with dependent defaults, rest args, `apply`, and arity checks.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define f (lambda (a (b (rg/intr + a 10)) (c (rg/intr + b 100))) (rg/intr + a (rg/intr + b c))))
          (define g (lambda (a (b 5) . r) (rg/intr + a (rg/intr + b (rg/intr length r)))))
          (define err0 (rg/guard e (f) (if (rg/intr eq? (rg/intr error-object-kind e) 'arity) 1 0)))
@@ -548,7 +425,7 @@ fn optional_parameters_and_case_lambda_agree_with_the_vm() {
     assert_eq!(seen, Seen::Fixnum(123 + 105 + 6 + 105 + 15 + 33 + 1 + 1));
 
     // Optional parameters past `PARAMS_MAX` (7 positional parameters with 2 trailing optionals + rest).
-    let (seen, _) = agree(
+    let seen = agree(
         "(define wide (lambda (a b c d e (f 10) (g 20) . r)
                         (rg/intr + a (rg/intr + b (rg/intr + c (rg/intr + d (rg/intr + e (rg/intr + f (rg/intr + g (rg/intr length r))))))))))
          (rg/intr + (wide 1 2 3 4 5)
@@ -559,7 +436,7 @@ fn optional_parameters_and_case_lambda_agree_with_the_vm() {
     assert_eq!(seen, Seen::Fixnum(116));
 
     // `case-lambda` with shared captured upvalues, rest clause, `apply`, and empty `(case-lambda)`.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define (make-adder base)
            (case-lambda
              (() base)
@@ -586,14 +463,14 @@ fn optional_parameters_and_case_lambda_agree_with_the_vm() {
 #[test]
 fn syntax_at_run_time_agrees_with_the_vm() {
     // Quoted syntax keeps its datum and its scopes. A form's syntax of a list is read back as the list.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define s (quote-syntax (a b c)))
          (define d (rg/intr syntax->datum s))
          (if (rg/intr eq? (rg/intr car d) 'a) (rg/intr length d) 0)",
     );
     assert_eq!(seen, Seen::Fixnum(3));
     // `syntax-case` matches at run time: pattern variables, ellipses, a literal and a fender.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define (swap stx) (syntax-case stx () ((_ x y) (syntax (y x)))))
          (define (count stx) (syntax-case stx (to) ((_ to n ...) (rg/intr length (rg/intr syntax->datum (syntax (n ...))))) (_ 0)))
          (define (small stx) (syntax-case stx () ((_ n) (rg/intr < (rg/intr syntax->datum (syntax n)) 10) 1) (_ 2)))
@@ -606,7 +483,7 @@ fn syntax_at_run_time_agrees_with_the_vm() {
     );
     assert_eq!(seen, Seen::Fixnum(2 + 10 + 300 + 30000));
     // Identifiers: their scopes, their bindings, and new syntax in their context. Forms of a module share their scopes.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define y 1)
          (define a (quote-syntax x))
          (define b (quote-syntax y))
@@ -621,14 +498,14 @@ fn syntax_at_run_time_agrees_with_the_vm() {
     );
     assert_eq!(seen, Seen::Boolean(true));
     // Input that no clause matches raises a syntax error.
-    let (seen, _) = agree("(define (one stx) (syntax-case stx () ((_ x) 1))) (one (quote-syntax (f 1 2)))");
+    let seen = agree("(define (one stx) (syntax-case stx () ((_ x) 1))) (one (quote-syntax (f 1 2)))");
     assert_eq!(seen, Seen::Raised("syntax"));
 }
 
 #[test]
 fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
     // `co/resume-error`: caught inside coroutine, uncaught failing coroutine + running winders, and unstarted coroutine.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define (dw before thunk after)
            (let ((outside (rg/intr winders))
                  (w (rg/intr make-winder before after)))
@@ -668,7 +545,7 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
 
     // `co/close` and `co/reset`: nested winders innermost-first, `co/yield` refused during close,
     // `after` raising uncaught still resets on `co/reset`, and invalid thunk leaves coroutine untouched.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define (dw before thunk after)
            (let ((outside (rg/intr winders))
                  (w (rg/intr make-winder before after)))
@@ -742,32 +619,32 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
 // ---------------------------------------------------------------------------
 
 mod phase4d_hosts {
-    use ragwort_common_core::{ExpectedArity, Fault};
-    use ragwort_common_core::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
+    use ragwort_embedding_host::{ExpectedArity, Fault};
+    use ragwort_embedding_host::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
     use ragwort_common_types::num::NumError;
 
-    #[host_call(crate = ragwort_common_core::host, name = "p4d/shout", flags = DISCARD | REORDER)]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/shout", flags = DISCARD | REORDER)]
     fn shout(text: String) -> String {
         text.to_uppercase()
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "p4d/add2")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/add2")]
     fn add2(a: i64, b: i64) -> i64 {
         a + b
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "p4d/call-with")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/call-with")]
     fn call_with<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
         let args = cx.list(&[arg])?;
         Ok(Reply::Call(procedure, args))
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "p4d/raise-it")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/raise-it")]
     fn raise_it<'gc, C: HostCx<'gc>>(_cx: &mut C, value: C::Value) -> Reply<C::Value> {
         Reply::Raise(value)
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "p4d/checked-div")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/checked-div")]
     fn checked_div(a: i64, b: i64) -> Result<i64, Fault> {
         if b == 0 {
             return Err(Fault::Num(NumError::DivideByZero));
@@ -775,7 +652,7 @@ mod phase4d_hosts {
         Ok(a / b)
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "p4d/wait-host")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/wait-host")]
     fn wait_host<'gc, C: HostCx<'gc>>(cx: &mut C, value: C::Value) -> Result<Reply<C::Value>, Fault> {
         Ok(Reply::HostYield(cx.list(&[value])?))
     }
@@ -796,14 +673,14 @@ mod phase4d_hosts {
         }
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "p4d/sum9")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/sum9")]
     #[allow(clippy::too_many_arguments)]
     fn sum9(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64 {
         a + b + c + d + e + f + g + h + i
     }
 
     #[derive(HostLibrary)]
-    #[host_library(crate = ragwort_common_core::host)]
+    #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Lib {
         #[host(Shout)]
         Shout,
@@ -824,57 +701,19 @@ mod phase4d_hosts {
     }
 }
 
-/// Runs `source` with `phase4d_hosts::Lib` on both the VM and Wasm (single-form and linked) and checks agreement.
-fn agree_hosted(source: &str) -> Seen {
-    use ragwort_common_core::host::HostLibrary;
+/// The host calls of `phase4d_hosts::Lib`, as a runtime runs them.
+const PHASE4D_HOSTS: HostDispatch = {
     use ragwort_wasm_host::WasmHostLib;
-
-    static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[phase4d_hosts::Lib::DEFS];
     static WASM_LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<phase4d_hosts::Lib>()];
-    const WASM_HOSTS: HostDispatch = HostDispatch { libs: &WASM_LIBS };
-    let callable = Callable::new(DEFS);
+    HostDispatch { libs: &WASM_LIBS }
+};
 
-    let vm_seen = vm_recorded::vm_recorded(&format!("hosts::{source}"));
-
-    // Single-form Wasm compile (uses selective typed `ragwort.host/<name>` imports + `ragwort.host_call`).
-    let (programs, slots) = Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[], inline_own: true };
-        let backend = Wasm::<Wasmtime>::new();
-        let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm compiles it");
-        let programs = programs_of(mc, &loaded.thunks);
-        (programs, loaded.module.items(mc).len() as u32)
-    });
-    let engine = &test_engine().0;
-    let mut runtime = test_runtime(32 << 20, WASM_HOSTS);
-    let module = runtime.make_module(slots).expect("a module");
-    let mut wasm_seen = Seen::Other;
-    for compiled in &programs {
-        let loaded = runtime.load(engine, compiled, &module).expect("the program loads");
-        wasm_seen = run_wasm(&mut runtime, &loaded);
-    }
-    assert_eq!(format!("{wasm_seen:?}"), vm_seen, "single: {source}");
-
-    // Linked Wasm compile (one module for all forms, typed host imports declared across the module).
-    let (linked, linked_slots) = Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[], inline_own: true };
-        let backend = Wasm::<Wasmtime>::linking();
-        let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm links it");
-        (backend.finish_module().expect("linked module"), loaded.module.items(mc).len() as u32)
-    });
-    let mut linked_rt = test_runtime(32 << 20, WASM_HOSTS);
-    let linked_mod = linked_rt.make_module(linked_slots).expect("a module");
-    let loaded = linked_rt.load_linked(engine, &linked, &linked_mod).expect("the linked module loads");
-    let mut linked_seen = Seen::Other;
-    for program in &loaded {
-        linked_seen = run_wasm(&mut linked_rt, program);
-    }
-    assert_eq!(format!("{linked_seen:?}"), vm_seen, "linked: {source}");
+/// Runs `source` with `phase4d_hosts::Lib` on wasmtime and checks that it gives what the VM gave.
+fn agree_hosted(source: &str) -> Seen {
+    let mut runtime = test_runtime(32 << 20, PHASE4D_HOSTS);
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    let wasm_seen = load_main(&mut runtime, &libraries, source).0;
+    assert_eq!(format!("{wasm_seen:?}"), vm_recorded::vm_recorded(&format!("hosts::{source}")), "{source}");
     wasm_seen
 }
 
@@ -924,7 +763,7 @@ fn compiled_host_calls_agree_with_the_vm() {
 #[test]
 fn remaining_constant_kinds_agree_with_the_vm() {
     // Bytevector literal, immutability check, exact bignum, exact rational, exact & inexact complex numbers.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define bv '#u8(10 20 255))
          (define imm (rg/guard e (rg/intr bytevector-int-set! bv 0 1 #f 1) (if (rg/intr eq? (rg/intr error-object-kind e) 'immutable) 1 0)))
          (define big 1000000000000000000000000000000)
@@ -944,7 +783,7 @@ fn remaining_constant_kinds_agree_with_the_vm() {
     assert_eq!(seen, Seen::Fixnum(255 + 1 + 10 + 20 + 30 + 40 + 50));
 
     // Frozen table constant (produced by cp0 folding an immutable table / shape) and uninterned symbol constant.
-    let (seen, _) = agree(
+    let seen = agree(
         "(define t (rg/intr table 'a 10 'b 32))
          (rg/intr + (rg/intr table-ref t 'a 0) (rg/intr table-ref t 'b 0))",
     );
@@ -953,13 +792,7 @@ fn remaining_constant_kinds_agree_with_the_vm() {
 
 #[test]
 fn host_yields_and_backend_coroutines_work_end_to_end() {
-    use ragwort_common_core::host::{HostCx, HostLibrary};
-    use ragwort_wasm_host::WasmHostLib;
-
-    static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[phase4d_hosts::Lib::DEFS];
-    static WASM_LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<phase4d_hosts::Lib>()];
-    const WASM_HOSTS: HostDispatch = HostDispatch { libs: &WASM_LIBS };
-    let callable = Callable::new(DEFS);
+    use ragwort_embedding_host::host::HostCx;
 
     // Program returns a vector of 4 coroutines exercising:
     //   0: `co/yield` to host + multi-value resume from host
@@ -1012,40 +845,9 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
         (define (status-of co) (rg/intr coroutine-state co))
         (rg/intr vector c0 c1 c2 c3 c4 get-trace status-of inner)
     ";
-    let (programs, slots) = Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let src = Source { name: "main", callable, printer: None, files: &files, implicit: &[], inline_own: true };
-        let backend = Wasm::<Wasmtime>::new();
-        let loaded = load_with(mc, symbols, &src, &mut NoModules, &backend).expect("wasm compiles it");
-        (programs_of(mc, &loaded.thunks), loaded.module.items(mc).len() as u32)
-    });
-
-    let engine = &test_engine().0;
-    let mut runtime = test_runtime(32 << 20, WASM_HOSTS);
-    let module = runtime.make_module(slots).expect("a module");
-    let mut loaded = Vec::new();
-    for compiled in &programs {
-        loaded.push(runtime.load(engine, compiled, &module).expect("loads"));
-    }
-    let mut vec_handle = None;
-    for (idx, program) in loaded.iter().enumerate() {
-        let is_last = idx + 1 == loaded.len();
-        runtime
-            .step(|session| {
-                Wasm::<Wasmtime>::set_fuel(session, FUEL);
-                let mut ran = session.start(program).expect("starts");
-                while matches!(ran, Ran::Paused) {
-                    ran = Wasm::<Wasmtime>::run(session).expect("continues");
-                }
-                let Ran::Done(val) = ran else { panic!("expected Done") };
-                if is_last {
-                    vec_handle = Some(Wasm::<Wasmtime>::handle(session, val).expect("handle"));
-                }
-            })
-            .expect("step");
-    }
+    let mut runtime = test_runtime(32 << 20, PHASE4D_HOSTS);
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    let (_, vec_handle) = load_main(&mut runtime, &libraries, source);
     let vec_handle = vec_handle.expect("vector handle");
 
     runtime
@@ -1054,7 +856,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
             let vec_val = Wasm::<Wasmtime>::value(session, &vec_handle).expect("vec");
             let items = session
                 .with_cx(|cx| {
-                    let v = cx.as_vector(vec_val).ok_or(ragwort_common_core::Fault::WrongType)?;
+                    let v = cx.as_vector(vec_val).ok_or(ragwort_embedding_host::Fault::WrongType)?;
                     cx.vector_items(v)
                 })
                 .expect("items");
@@ -1130,7 +932,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
             };
             let mut kind = [0];
             session.instance().call(Export::ErrorKind, &[raised.bits()], &mut kind).expect("error kind");
-            assert_eq!(ragwort_common_core::Fault::KINDS[kind[0] as usize], "not-pending");
+            assert_eq!(Fault::KINDS[kind[0] as usize], "not-pending");
 
             // Verify `get-trace` recorded c3 before (1) + after (10) + c4 before (100) + after (1000) = 1111.
             let get_trace = items[5];
@@ -1226,7 +1028,7 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
             let _held = rooted(session, libraries);
 
             for &name in PRELUDE {
-                let text = ragwort_scheme::MODULES
+                let text = ragwort_embedding_modules::MODULES
                     .iter()
                     .find(|&&(n, _)| n == name)
                     .map(|&(_, s)| s)
@@ -1307,7 +1109,7 @@ fn wasm_inlines_cross_module_prelude_calls() {
             let _held = rooted(session, libraries);
 
             for &name in LIBS {
-                let text = ragwort_scheme::MODULES.iter().find(|&&(n, _)| n == name).map(|&(_, s)| s).expect("prelude library");
+                let text = ragwort_embedding_modules::MODULES.iter().find(|&&(n, _)| n == name).map(|&(_, s)| s).expect("prelude library");
                 // The key is made before the load: from the load's result to the table write nothing else allocates.
                 let key = kept_string(session, name);
                 let (ok, pair) = load_module_in(session, name, text, libraries)
@@ -1334,7 +1136,7 @@ fn wasm_inlines_cross_module_prelude_calls() {
             let rendered = session
                 .with_cx(|cx| {
                     let value = cx.value_from_bits(result[0]);
-                    ragwort_common_core::host::HostCx::as_string(cx, value)
+                    ragwort_embedding_host::host::HostCx::as_string(cx, value)
                 })
                 .expect("the text reads")
                 .expect("a string");
@@ -1350,15 +1152,15 @@ fn wasm_inlines_cross_module_prelude_calls() {
 
 /// Holds `bits` in a root slot until the handle drops.
 fn rooted(session: &mut WasmSession<'_, '_, Wasmtime>, bits: u64) -> ragwort_wasm_host::WasmHandle {
-    session.with_cx(|cx| ragwort_common_core::host::HostCx::root(cx, cx.value_from_bits(bits))).expect("a root slot")
+    session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root(cx, cx.value_from_bits(bits))).expect("a root slot")
 }
 
 /// Makes a string of `text` that the scope keeps until the step ends.
 fn kept_string(session: &mut WasmSession<'_, '_, Wasmtime>, text: &str) -> u64 {
     session
         .with_cx(|cx| {
-            let string = ragwort_common_core::host::HostCx::string(cx, text)?;
-            Ok::<u64, ragwort_common_core::Fault>(ragwort_common_core::host::HostCx::str_value(cx, string).bits())
+            let string = ragwort_embedding_host::host::HostCx::string(cx, text)?;
+            Ok::<u64, ragwort_embedding_host::Fault>(ragwort_embedding_host::host::HostCx::str_value(cx, string).bits())
         })
         .expect("the string is made")
 }
@@ -1377,7 +1179,7 @@ fn load_module_in(
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
     instance.call(Export::LoadModule, &[name_val, src_val, libraries, Value::FALSE.to_bits()], &mut result).expect("gc_load_module");
-    if result[0] == ragwort_wasm_layout::ERROR_SENTINEL {
+    if result[0] == ragwort_wasm_host::layout::ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("last_error");
         return Err(i32::from_le_bytes(status));
@@ -1404,7 +1206,7 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
 
             // Load prelude libraries (including `scheme/table` which defines procedural `let/tbl` with `define-for-syntax`!)
             for &name in &["scheme/core", "scheme/number", "scheme/list", "scheme/table"] {
-                let source = ragwort_scheme::MODULES
+                let source = ragwort_embedding_modules::MODULES
                     .iter()
                     .find(|&&(n, _)| n == name)
                     .map(|&(_, s)| s)
@@ -1458,7 +1260,7 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
                 (spin)
             "#;
             let failed = load_module_in(session, "spin", spin_src, libraries);
-            assert_eq!(failed, Err(ragwort_wasm_layout::ERR_OUT_OF_WORK));
+            assert_eq!(failed, Err(ragwort_wasm_host::layout::STATUS_OUT_OF_WORK));
         })
         .expect("a step");
 }

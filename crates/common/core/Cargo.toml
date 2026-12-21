@@ -7,6 +7,7 @@ edition = "2024"
 bitflags = "2"
 ragwort-common-derive = { path = "../derive" }
 ragwort-common-types = { path = "../types", default-features = false }
+ragwort-common-shared = { path = "../shared" }
 
 [lints]
 workspace = true

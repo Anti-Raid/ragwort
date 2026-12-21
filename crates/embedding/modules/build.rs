@@ -1,4 +1,4 @@
-//! Finds the libraries of the Scheme language in the crate's `prelude` folder, and generates the code that lists them.
+//! Finds the libraries of the Scheme language in the `prelude` folder of `ragwort-scheme`, and generates the code that lists them.
 //!
 //! # The folder
 //!
@@ -42,14 +42,16 @@
 //!   with `%`. A library can also leave out helpers in one line, with `(provide (except-out (all-var-defined-out) helper ...))`.
 //! - Each of its definitions starts at the beginning of a line.
 //!
-//! A test of the `ragwort-modules-core` crate checks `PROVIDED` against what the built libraries export.
+//! A test of the `ragwort-scheme` crate checks `PROVIDED` against what the built libraries export.
 
 use std::fmt::Write;
 use std::path::PathBuf;
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo says where the crate is"));
-    let folder = manifest.join("prelude");
+    // The libraries are the language's, so they stay with the language's crate. The runtime does not link them: the embedder
+    // hands their sources to it.
+    let folder = manifest.join("../../scheme/base/prelude");
     // A change to the folder, such as a new file, runs the script again.
     println!("cargo:rerun-if-changed={}", folder.display());
     let mut files: Vec<PathBuf> = Vec::new();

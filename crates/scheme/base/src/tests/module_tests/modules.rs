@@ -1,10 +1,11 @@
 use std::sync::OnceLock;
 
 use ragwort_common_core::{ExpectedArity, Fault};
-use ragwort_common_core::host::{HostCx, HostLibrary, host_call};
+use ragwort_embedding_host::host::{HostCx, HostLibrary, host_call};
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
-use ragwort_scheme::{ExpandError, ExpandErrorKind};
+use crate::{ExpandError, ExpandErrorKind};
+use ragwort_embedding_modules::library_of;
 use ragwort_wasm_host::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmHostLib, WasmRuntime};
 use ragwort_wasm_wasmtime::Wasmtime;
 
@@ -28,7 +29,7 @@ fn engine() -> &'static (Wasmtime, <Wasmtime as Engine>::Module) {
     ENGINE.get_or_init(|| {
         let path = match std::env::var("RAGWORT_TEST_RUNTIME") {
             Ok(path) => path,
-            Err(_) => concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/ragwort_wasm_gc.wasm").to_string(),
+            Err(_) => concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm").to_string(),
         };
         let bytes = std::fs::read(path).expect("the runtime asset");
         let engine = Wasmtime::new().expect("an engine");
@@ -74,7 +75,7 @@ fn arena_of(bytes: usize) -> Runtime {
     let mut runtime = WasmRuntime::with_module(engine, module, heap, HOSTS).expect("a runtime");
     let libraries = runtime.make_libraries().expect("the libraries' table");
     let mut scheme = None;
-    for (name, source) in ragwort_scheme::MODULES.iter().chain([&ragwort_scheme::SCHEME]) {
+    for (name, source) in ragwort_embedding_modules::MODULES.iter().chain([&ragwort_embedding_modules::SCHEME]) {
         match runtime.load_source(name, &[(name, source)], &libraries, &[], LOAD_FUEL).expect("the library loads") {
             Loaded::Ran { module, .. } => {
                 runtime.add_to_libraries(&libraries, name, &module).expect("room for the library");
@@ -254,12 +255,12 @@ fn arity_error(problem: &str) -> Option<ExpandErrorKind> {
 
 /// A library with one host call: `add` adds two fixnums.
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 enum Calc {
     Add,
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "add")]
+#[host_call(crate = ragwort_embedding_host::host, name = "add")]
 fn add(first: i64, second: i64) -> Result<i64, Fault> {
     first.checked_add(second).ok_or(Fault::OutOfRange)
 }
@@ -273,7 +274,7 @@ fn scheme_calls_intrinsics_with_rg_intr() {
     // `rg/intr` names the machine operations too. `mark-value` gives its default when no mark has the key.
     assert_eq!(module_in(&mut arena, "marks", &["(rg/intr mark-value 'missing 7)"]), Ok(Ok("7".into())));
     let unknown = module_in(&mut arena, "plain", &["(rg/intr frob 1 2)"]);
-    assert!(matches!(&unknown, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownIntrinsic), "{unknown:?}");
+    assert!(matches!(&unknown, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::UnknownIntrinsic), "{unknown:?}");
 }
 
 #[test]
@@ -304,7 +305,7 @@ fn a_modules_files_are_one_body() {
     let defines = "(define-syntax def-hidden (syntax-rules () ((_ get) (begin (define secret 42) (define (get) secret))))) (def-hidden get-secret)";
     assert_eq!(module_in(&mut arena, "other", &[defines, "(get-secret)"]), Ok(Ok("42".into())));
     let hidden = module_in(&mut arena, "other", &[defines, "secret"]);
-    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{hidden:?}");
+    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{hidden:?}");
     // A module can provide definitions from any of its files.
     let provides = "(provide twice) (define (twice x) (+ x x))";
     module_in(&mut arena, "mixed", &["(provide inc) (define (inc x) (+ x 1))", provides]).unwrap().unwrap();
@@ -325,7 +326,7 @@ fn procedures_with_optional_parameters_are_called_across_modules_and_files() {
     assert_eq!(module_in(&mut arena, "main", &[first, second]), Ok(Ok("3".into())));
     // There are no keyword procedures, so the intrinsic that made them is gone.
     let made = module_in(&mut arena, "made", &["(rg/intr keyword-procedure #f (lambda (k) k) '(#:k) '())"]);
-    assert!(matches!(&made, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownIntrinsic), "{made:?}");
+    assert!(matches!(&made, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::UnknownIntrinsic), "{made:?}");
 }
 
 /// A procedure that only its own definition names gets no template. A call that a macro builds from a string still runs it, but
@@ -411,7 +412,7 @@ fn a_library_holds_its_modules_values() {
     let clauses = "(require library) (list (pick 1) (pick 1 2) (pick 1 2 3) (apply pick '(4)) (guard (e (#t 'refused)) (none)))";
     assert_eq!(module_in(&mut arena, "clauses", &[clauses]), Ok(Ok("((one 1) (two 2) (3) (one 4) refused)".into())));
     let wrong = module_in(&mut arena, "wrong", &["(require library) (user \"ann\" 3)"]);
-    assert!(matches!(&wrong, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::NoConstructor), "{wrong:?}");
+    assert!(matches!(&wrong, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::NoConstructor), "{wrong:?}");
 }
 
 /// A table of a library is complete for the modules that use it after a collection. Its entries keep their order, and each key still finds its entry.
@@ -527,7 +528,7 @@ fn reads_of_frozen_tables_of_constants_are_folded() {
 
 /// Host-owned data exposed as external tables: an event that the host received, which programs read, and a set of counters, which programs also modify.
 mod events {
-    use ragwort_common_core::host::{HostCx, HostOut, HostTable, HostVector, Key, Refused};
+    use ragwort_embedding_host::host::{HostCx, HostOut, HostTable, HostVector, Key, Refused};
 
     use super::*;
 
@@ -671,7 +672,7 @@ mod events {
 
     /// The host calls that make the host's tables. They run on every back end.
     #[derive(HostLibrary)]
-    #[host_library(crate = ragwort_common_core::host)]
+    #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Events {
         #[host(MakeMessage)] Message,
         #[host(MakeCounters)] Counters,
@@ -690,7 +691,7 @@ mod events {
         pub static TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    impl ragwort_common_core::host::HostText for Counted {
+    impl ragwort_embedding_host::host::HostText for Counted {
         fn text(&self) -> &str {
             TEXT_READS.with(|reads| reads.set(reads.get() + 1));
             &self.0
@@ -698,7 +699,7 @@ mod events {
     }
 
     /// Makes a string of the host's text: `len` copies of `x`.
-    #[host_call(crate = ragwort_common_core::host, name = "make-text")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "make-text")]
     fn make_text<'gc, C: HostCx<'gc>>(cx: &mut C, len: i64) -> Result<C::Value, Fault> {
         let len = usize::try_from(len).map_err(|_| Fault::OutOfRange)?;
         let made = cx.external_string(Counted("x".repeat(len).into()))?;
@@ -706,7 +707,7 @@ mod events {
     }
 
     /// Returns the byte range of `string` in the host's text that it was made of, as a list, or `#f`.
-    #[host_call(crate = ragwort_common_core::host, name = "text-range")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "text-range")]
     fn text_range<'gc, C: HostCx<'gc>>(cx: &mut C, string: C::Value) -> Result<C::Value, Fault> {
         let string = cx.as_str(string).ok_or(Fault::WrongType)?;
         let Some((_, range)) = cx.host_text::<Counted>(string) else { return Ok(cx.boolean(false)) };
@@ -715,17 +716,17 @@ mod events {
         cx.list(&[start, end])
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "message")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "message")]
     fn make_message<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Table, Fault> {
         cx.external_table(Message, None, 0)
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "counters")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "counters")]
     fn make_counters<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Table, Fault> {
         cx.external_table(Counters::default(), None, 0)
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "numbers")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "numbers")]
     fn make_numbers<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Vector, Fault> {
         cx.external_vector(Numbers(vec![1, 2, 3]), 24)
     }
@@ -768,7 +769,7 @@ mod events {
     }
 
     /// Makes a `Squared` table with the cache limit `limit`, or with none if `limit` is negative.
-    #[host_call(crate = ragwort_common_core::host, name = "squared")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "squared")]
     fn make_squared<'gc, C: HostCx<'gc>>(cx: &mut C, limit: i64) -> Result<C::Table, Fault> {
         cx.external_table(Squared(usize::try_from(limit).ok()), None, 0)
     }
@@ -865,12 +866,12 @@ mod sums {
     use super::*;
 
     #[derive(HostLibrary)]
-    #[host_library(crate = ragwort_common_core::host)]
+    #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Sums {
         CombineSum,
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "combine-sum")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "combine-sum")]
     fn combine_sum(first: i64, second: i64) -> Result<i64, Fault> {
         first.checked_add(second).ok_or(Fault::OutOfRange)
     }
@@ -880,12 +881,12 @@ mod products {
     use super::*;
 
     #[derive(HostLibrary)]
-    #[host_library(crate = ragwort_common_core::host)]
+    #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Products {
         CombineProduct,
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "combine-product")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "combine-product")]
     fn combine_product(first: i64, second: i64) -> Result<i64, Fault> {
         first.checked_mul(second).ok_or(Fault::OutOfRange)
     }
@@ -903,7 +904,7 @@ fn each_library_calls_its_own_host_call() {
 
 #[test]
 fn structs_provided_without_their_constructor_are_only_matched() {
-    use ragwort_scheme::ExpandErrorKind;
+    use crate::ExpandErrorKind;
     let mut arena = arena();
     let users = "(provide (struct-out user #:omit-constructor) make-user)
                  (struct user (name [age #:mutable]) #:extra-constructor-name raw-user)
@@ -963,9 +964,9 @@ fn structs_are_used_across_modules() {
     assert_eq!(module_in(&mut arena, "uses-all", &[all]), Ok(Ok("(2 #t)".into())));
     // `struct-out` exports exactly the bindings that the struct form defines.
     let hidden = module_in(&mut arena, "hidden", &["(require shapes) set-point-x!"]);
-    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{hidden:?}");
+    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{hidden:?}");
     let not_one = module_in(&mut arena, "not-one", &["(provide (struct-out f)) (define (f) 1)"]);
-    assert!(matches!(&not_one, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::NotDefined), "{not_one:?}");
+    assert!(matches!(&not_one, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::NotDefined), "{not_one:?}");
     // A struct of another module can be extended, assigned, copied and matched. A module's files share their structs.
     module_in(&mut arena, "pairs", &["(provide (struct-out pair2)) (struct pair2 (a [b #:mutable]))"]).unwrap().unwrap();
     let pair_user = "(require pairs) (struct triple pair2 (c)) (define t (triple 1 2 3)) (set-pair2-b! t 20)
@@ -981,11 +982,11 @@ fn structs_are_used_across_modules() {
     let customer = "(require bank) (struct savings account (rate)) (define s (savings 1 5 2)) (set-account-balance! s 9) (list s (receipt-amount (receipt 3)))";
     assert_eq!(module_in(&mut arena, "customer", &[customer]), Ok(Ok("(#(struct:savings 1 9 2) 3)".into())));
     let sealed = module_in(&mut arena, "sealed", &["(require bank) (struct more receipt (x))"]);
-    assert!(matches!(&sealed, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::BadSyntax), "{sealed:?}");
+    assert!(matches!(&sealed, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::BadSyntax), "{sealed:?}");
     // Code cannot use the compiler-only intrinsics that a struct form is built from, by name or with `rg/intr`.
     for name in ["make-struct-type", "make-struct", "struct-ref", "struct-field", "struct-set!"] {
         let scheme = module_in(&mut arena, "direct", &[&format!("(require bank) ({name} struct:account 1 2)")]);
-        assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{name}: {scheme:?}");
+        assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{name}: {scheme:?}");
     }
     let direct = [
         ("make-struct-type", "(rg/intr make-struct-type 'forged #f '() '() 0)"),
@@ -997,14 +998,14 @@ fn structs_are_used_across_modules() {
     ];
     for (name, body) in direct {
         let result = module_in(&mut arena, "direct", &[&format!("(require bank) {body}")]);
-        assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::UnknownIntrinsic), "{name}: {result:?}");
+        assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::UnknownIntrinsic), "{name}: {result:?}");
     }
     // Any code can use the intrinsics that inspect a whole struct.
     let whole = "(require bank) (define a (account 1 5)) (cons (rg/intr struct-fields (rg/intr struct-type a)) (rg/intr struct->list a))";
     assert_eq!(module_in(&mut arena, "whole", &[whole]), Ok(Ok("((id balance) 1 5)".into())));
     // A module's other file cannot assign a binding that a struct form defines either.
     let assigned = module_in(&mut arena, "main", &["(struct point (x))", "(set! point-x 1)"]);
-    assert!(matches!(&assigned, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Immutable), "{assigned:?}");
+    assert!(matches!(&assigned, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Immutable), "{assigned:?}");
     assert_eq!(module_in(&mut arena, "main", &["(struct point (x))", "(point-x (point 4))"]), Ok(Ok("4".into())));
 }
 
@@ -1018,7 +1019,7 @@ fn enums_are_used_across_modules() {
     // A match over the variants of an enum from another module must handle each of them.
     let partial = "(require shapes) (define (f s) (match s [(Shape:Circle r) r] [Shape:Empty 0]))";
     let missing = module_in(&mut arena, "partial", &[partial]);
-    let rect = ragwort_scheme::ExpandErrorKind::MissingVariant { missing: "`Shape:Rect`".into() };
+    let rect = crate::ExpandErrorKind::MissingVariant { missing: "`Shape:Rect`".into() };
     assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == rect), "{missing:?}");
     // A module's files share an enum, and `enum-out` in one file exports an enum that another file declares.
     let mixed = ["(enum Light Red Green)", "(provide (enum-out Light)) (define (go? l) (match l [Light:Green #t] [Light:Red #f])) (list (go? Light:Green) (go? Light:Red))"];
@@ -1030,7 +1031,7 @@ fn enums_are_used_across_modules() {
     let used = "(require enum-macros) (two-sided Coin Heads Tails) (define (flip c) (match c [Coin:Heads Coin:Tails] [Coin:Tails Coin:Heads])) (eq? (flip Coin:Heads) Coin:Tails)";
     assert_eq!(module_in(&mut arena, "macro-user", &[used]), Ok(Ok("#t".into())));
     let direct = module_in(&mut arena, "direct", &["(%enum Coin Heads Tails)"]);
-    assert!(matches!(&direct, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::Unbound), "{direct:?}");
+    assert!(matches!(&direct, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{direct:?}");
 }
 
 #[test]
@@ -1049,7 +1050,7 @@ fn errors_in_any_file_of_a_module_are_reported() {
     // An empty require or provide spec is bad syntax.
     for text in ["(require ())", "(provide ())"] {
         let scheme = module_in(&mut arena, "main", &[text]);
-        assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == ragwort_scheme::ExpandErrorKind::BadSyntax), "{text}: {scheme:?}");
+        assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::BadSyntax), "{text}: {scheme:?}");
     }
 }
 
@@ -1195,7 +1196,7 @@ fn a_librarys_table_calls_keep_their_keys() {
 mod shaped {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ragwort_common_core::host::{HostCx, HostOut, HostTable, Key};
+    use ragwort_embedding_host::host::{HostCx, HostOut, HostTable, Key};
 
     use super::*;
 
@@ -1253,13 +1254,13 @@ mod shaped {
     /// module that names them calls it once for each kind and keeps the shapes in variables. `event` makes event `number` of kind
     /// `kind` with the shape that the caller passes.
     #[derive(HostLibrary)]
-    #[host_library(crate = ragwort_common_core::host)]
+    #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Shaped {
         EventShape,
         #[host(MakeEvent)] Event,
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "event-shape")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "event-shape")]
     fn event_shape<'gc, C: HostCx<'gc>>(cx: &mut C, kind: i64) -> Result<C::Shape, Fault> {
         let mut keys = Vec::new();
         for name in fields(kind) {
@@ -1269,7 +1270,7 @@ mod shaped {
         cx.shape(&keys)
     }
 
-    #[host_call(crate = ragwort_common_core::host, name = "event")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "event")]
     fn make_event<'gc, C: HostCx<'gc>>(cx: &mut C, shape: C::Shape, kind: i64, number: i64) -> Result<C::Table, Fault> {
         cx.external_table(Event(number, fields(kind)), Some(shape), 0)
     }

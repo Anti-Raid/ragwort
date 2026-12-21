@@ -151,7 +151,7 @@ impl TablesArea {
             }
             Intrinsic::TableToVector => {
                 let table = TablesArea::table_of(operands.get(0))?;
-                Fault::check_room(mc, ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(2)))?;
+                mc.check_room(ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(2)))?;
                 fuel.spend_work(mc, table.len(mc) as u64)?;
                 let entries = table.entries(mc)?;
                 // The host of an external table can list fewer entries than the table's length, so the listed entries are counted.
@@ -171,7 +171,7 @@ impl TablesArea {
             Intrinsic::TableCopy => {
                 let table = TablesArea::table_of(operands.get(0))?;
                 // A hash table keeps about twice as many slots as entries, each with a key and a value.
-                Fault::check_room(mc, ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(4)))?;
+                mc.check_room(ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(4)))?;
                 fuel.spend_work(mc, table.len(mc) as u64)?;
                 // A table with a shape is copied without a look at its keys. Any other copy hashes every key, and hashing a string key reads all its characters.
                 if table.is_external() || table.shape(mc).is_none() {

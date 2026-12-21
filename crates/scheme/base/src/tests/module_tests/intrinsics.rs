@@ -1,5 +1,5 @@
 use ragwort_common_core::{Argument, Expected, ExpectedArity};
-use ragwort_common_core::host::{self, HostCall, HostDef, HostFlags, Reply};
+use ragwort_embedding_host::host::{self, HostCall, HostDef, HostFlags, Reply};
 
 use super::*;
 
@@ -8,7 +8,7 @@ use super::*;
 ///
 /// `calc-nest` runs a procedure in a nested run. See [`nested`].
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 pub(super) enum Calc {
     #[host(CalcTwice)]
     Twice,
@@ -30,24 +30,24 @@ pub(super) enum Calc {
     ForReply,
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "calc-twice", flags = DISCARD)]
+#[host_call(crate = ragwort_embedding_host::host, name = "calc-twice", flags = DISCARD)]
 fn calc_twice<'gc, C: HostCx<'gc>>(cx: &mut C, number: C::Value) -> Result<i64, Fault> {
     let number = cx.as_integer(number).ok_or(Fault::WrongType)?;
     number.checked_mul(2).ok_or(Fault::OutOfRange)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "calc-call")]
+#[host_call(crate = ragwort_embedding_host::host, name = "calc-call")]
 fn calc_call<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
     Ok(Reply::Call(procedure, cx.list(&[arg])?))
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "calc-raise")]
+#[host_call(crate = ragwort_embedding_host::host, name = "calc-raise")]
 fn calc_raise<'gc, C: HostCx<'gc>>(_cx: &mut C, raised: C::Value) -> Reply<C::Value> {
     Reply::Raise(raised)
 }
 
 /// Its second argument must be a string.
-#[host_call(crate = ragwort_common_core::host, name = "calc-text")]
+#[host_call(crate = ragwort_embedding_host::host, name = "calc-text")]
 fn calc_text<'gc, C: HostCx<'gc>>(cx: &mut C, _first: C::Value, text: C::Value) -> Result<C::Value, Fault> {
     if cx.as_string(text)?.is_none() {
         return Err(Argument::new(1, Expected::String).wrong_type());
@@ -125,12 +125,12 @@ fn sum_for<'gc, C: HostCx<'gc>>(cx: &mut C) -> Result<C::Value, Fault> {
 
 /// Another library, which a machine can have after `calc`.
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 pub(super) enum Other {
     OtherZero,
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "other-zero")]
+#[host_call(crate = ragwort_embedding_host::host, name = "other-zero")]
 fn other_zero() -> i64 {
     0
 }

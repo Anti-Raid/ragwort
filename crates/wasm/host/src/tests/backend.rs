@@ -66,7 +66,7 @@ impl Access for FakeInstance {
 
 #[test]
 fn a_runtime_with_another_stamp_is_refused_at_load() {
-    let host = ragwort_wasm_layout::stamp();
+    let host = crate::layout::STAMP;
     let engine = FakeEngine { stamp: host ^ 1 };
     let refused = WasmRuntime::new(&engine, &[], 1 << 20, HostDispatch::NONE).err();
     assert_eq!(refused, Some(EngineError::Stamp { runtime: host ^ 1, host }));
@@ -76,7 +76,7 @@ fn a_runtime_with_another_stamp_is_refused_at_load() {
 
 #[test]
 fn a_runtime_with_this_stamp_gets_past_the_check() {
-    let engine = FakeEngine { stamp: ragwort_wasm_layout::stamp() };
+    let engine = FakeEngine { stamp: crate::layout::STAMP };
     // The fake traps at `gc_init`, the first call after the check.
     let error = WasmRuntime::new(&engine, &[], 1 << 20, HostDispatch::NONE).err();
     assert_eq!(error, Some(EngineError::Trap(Trap::other("gc_init is not faked"))));

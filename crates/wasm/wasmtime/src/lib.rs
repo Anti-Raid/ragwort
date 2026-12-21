@@ -15,12 +15,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use ragwort_wasm_host::{Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Links, Trap, Ty};
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::Called;
-use ragwort_wasm_compiler::TABLE_MODULE;
+use ragwort_wasm_host::{
+    Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Links, RUNTIME_MODULE, TABLE_MODULE,
+    Trap, Ty,
+};
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::Called;
 use wasmtime::{
     AsContext, AsContextMut, Caller, Config, ExternType, Func, Global, GlobalType, Inlining, Instance, Linker, Memory, Module, Mutability, Ref,
     RefType, Store, StoreContextMut, Table, TableType, TypedFunc, Val, ValType,
@@ -84,6 +86,7 @@ pub(crate) fn runtime_asset() -> Vec<u8> {
 
 #[cfg(test)]
 fn test_engine() -> &'static (Wasmtime, Module) {
+    use std::sync::OnceLock;
     static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
     SHARED.get_or_init(|| {
         let engine = Wasmtime::new().expect("the engine starts");
@@ -97,6 +100,31 @@ fn test_engine() -> &'static (Wasmtime, Module) {
 fn test_runtime(heap: u32, hosts: HostDispatch) -> ragwort_wasm_host::WasmRuntime<Wasmtime> {
     let (engine, module) = test_engine();
     ragwort_wasm_host::WasmRuntime::with_module(engine, module, heap, hosts).expect("the runtime starts")
+}
+
+/// Loads `source` as the module `main` with `gc_load_module` on `fuel`, with no libraries, and returns the last form's value in
+/// a root slot. Fails the test if the source does not load or a form raises.
+#[cfg(test)]
+fn load_last(runtime: &mut ragwort_wasm_host::WasmRuntime<Wasmtime>, source: &str, fuel: u64) -> ragwort_wasm_host::WasmHandle {
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    match runtime.load_source("main", &[("main", source)], &libraries, &[], fuel).expect("the load runs") {
+        ragwort_wasm_host::Loaded::Ran { last, .. } => last,
+        ragwort_wasm_host::Loaded::Raised { message, .. } => panic!("a form raised: {message}"),
+        ragwort_wasm_host::Loaded::Failed { message, .. } => panic!("the source does not load: {message}"),
+    }
+}
+
+/// Runs `body`, a procedure of no arguments, as a new coroutine in the session, going on after each pause, and returns how it
+/// ended.
+#[cfg(test)]
+fn run_body<'gc>(session: &mut ragwort_wasm_host::WasmSession<'_, 'gc, Wasmtime>, body: ragwort_wasm_host::WasmValue<'gc>) -> ragwort_wasm_host::Ran<'gc> {
+    use ragwort_wasm_host::{Ran, Wasm};
+    let coroutine = Wasm::<Wasmtime>::make_coroutine(session, body).expect("a coroutine");
+    let mut ran = Wasm::<Wasmtime>::resume(session, coroutine, &[]).expect("the run starts");
+    while matches!(ran, Ran::Paused) {
+        ran = Wasm::<Wasmtime>::run(session).expect("the run goes on");
+    }
+    ran
 }
 
 /// An epoch deadline far enough ahead not to fire until a caller sets one, while staying well below `u64::MAX` so adding
@@ -166,8 +194,6 @@ impl Memo {
 /// The wasmtime engine, configured for the runtime.
 pub struct Wasmtime {
     engine: wasmtime::Engine,
-    /// The support module, compiled once for every instance.
-    support: OnceLock<Module>,
     /// The compiled modules of this engine's runtimes, shared by them.
     memo: Arc<Mutex<Memo>>,
 }
@@ -212,7 +238,7 @@ impl Wasmtime {
         // Compiled code needs tail calls (`docs/wasm-abi/module-and-memory.md`, section 1).
         config.wasm_tail_call(true);
         let engine = wasmtime::Engine::new(&config).map_err(|error| EngineError::Module(error.to_string()))?;
-        Ok(Self { engine, support: OnceLock::new(), memo: Arc::new(Mutex::new(Memo::default())) })
+        Ok(Self { engine, memo: Arc::new(Mutex::new(Memo::default())) })
     }
 
     /// Returns how many compiled modules of loaded code this engine keeps for its runtimes to share.
@@ -400,14 +426,6 @@ impl Engine for Wasmtime {
         Memo::module(&memo, runtime.0.engine(), bytes)
     }
 
-    fn support(&self) -> Result<Module, EngineError> {
-        if let Some(compiled) = self.support.get() {
-            return Ok(compiled.clone());
-        }
-        let compiled = self.load(&ragwort_wasm_compiler::support::SupportModule::bytes())?;
-        Ok(self.support.get_or_init(|| compiled).clone())
-    }
-
     fn link_code(runtime: &mut Self::Cx<'_>, module: &Module, base: u32, slots: u32) -> Result<Instance, EngineError> {
         let store = &mut runtime.0;
         let table = store.data().table.ok_or(EngineError::Missing("table"))?;
@@ -475,7 +493,7 @@ impl Engine for Wasmtime {
             }
         }
         let instance = linker.instantiate(&mut store, runtime).map_err(refused)?;
-        linker.instance(&mut store, "gc", instance).map_err(refused)?;
+        linker.instance(&mut store, RUNTIME_MODULE, instance).map_err(refused)?;
         // Each module that links later defines its own `env.table_base`.
         linker.allow_shadowing(true);
         let table_type = TableType::new(RefType::FUNCREF, 0, None).map_err(refused)?;

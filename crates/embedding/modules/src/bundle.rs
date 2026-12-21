@@ -1,7 +1,7 @@
 //! Prebuilt modules written in Scheme. This module describes their files. A runtime loads them from source.
 //!
 //! ```text
-//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], printer: None, requires: &[] };
+//! static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", implicit: &[&SCHEME], files: &[ModuleFile::scheme("queue.rg", QUEUE_SOURCE)], requires: &[] };
 //! ```
 //!
 //! # Scheme's prebuilt modules
@@ -11,10 +11,8 @@
 //! other.
 //!
 //! A prebuilt module's own code can use other prebuilt modules without requiring them: it names them in
-//! [`PrebuiltModule::implicit`](ragwort_common_front::bundle::PrebuiltModule::implicit). The `QUEUE` above is written against all of Scheme
-//! in this way. An embedder gives a program the same convenience with [`Source::implicit`](crate::Source::implicit).
-
-use ragwort_common_front::bundle;
+//! [`PrebuiltModule::implicit`]. The `QUEUE` above is written against all of Scheme
+//! in this way. An embedder gives a program the same convenience with `Source::implicit`.
 
 /// One source file of a [`PrebuiltModule`]. `path` names the file in error messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,23 +27,32 @@ impl ModuleFile {
     }
 }
 
-/// A prebuilt module of Scheme files. Its `printer` is
-/// as in [`Source`](crate::Source).
-pub type PrebuiltModule = bundle::PrebuiltModule<ModuleFile>;
+/// A module declared ahead of time.
+///
+/// - `name`: Module name used in `require` (e.g. `std/queue`).
+/// - `implicit`: Prebuilt modules imported without a `require`, in order (later exports shadow earlier ones); loaded first.
+/// - `files`: Source files in compilation order, sharing one top-level body.
+/// - `requires`: Prebuilt modules that this module's code requires; loaded first.
+#[derive(Clone, Copy, Debug)]
+pub struct PrebuiltModule {
+    pub name: &'static str,
+    pub implicit: &'static [&'static PrebuiltModule],
+    pub files: &'static [ModuleFile],
+    pub requires: &'static [&'static PrebuiltModule],
+}
 
-/// The prebuilt modules that hold Scheme's procedures: one for each entry of [`ragwort_scheme::MODULES`], which lists the files of the prelude
+/// The prebuilt modules that hold Scheme's procedures: one for each entry of [`crate::MODULES`], which lists the files of the prelude
 /// folder. None requires another. A prebuilt module that is written in Scheme names the ones that its code requires:
 ///
 /// ```text
 /// static QUEUE: PrebuiltModule = PrebuiltModule { name: "std/queue", requires: &[scheme::module("scheme/list"), scheme::module("scheme/number")], ... };
 /// ```
 ///
-/// They have no printer. None of them uses an interpolated string.
 pub mod scheme {
     use super::{PrebuiltModule, ModuleFile};
 
     /// The number of modules.
-    const COUNT: usize = ragwort_scheme::MODULES.len();
+    const COUNT: usize = crate::MODULES.len();
 
     /// The source file of each prebuilt.
     static FILES: [[ModuleFile; 1]; COUNT] = files();
@@ -54,7 +61,7 @@ pub mod scheme {
         let mut files = [[ModuleFile::scheme("", "")]; COUNT];
         let mut index = 0;
         while index < COUNT {
-            let (name, source) = ragwort_scheme::MODULES[index];
+            let (name, source) = crate::MODULES[index];
             files[index] = [ModuleFile::scheme(name, source)];
             index += 1;
         }
@@ -62,10 +69,10 @@ pub mod scheme {
     }
 
     const fn modules() -> [PrebuiltModule; COUNT] {
-        let mut modules = [PrebuiltModule { name: "", implicit: &[], files: &[], printer: None, requires: &[] }; COUNT];
+        let mut modules = [PrebuiltModule { name: "", implicit: &[], files: &[], requires: &[] }; COUNT];
         let mut index = 0;
         while index < COUNT {
-            modules[index].name = ragwort_scheme::MODULES[index].0;
+            modules[index].name = crate::MODULES[index].0;
             modules[index].files = &FILES[index];
             index += 1;
         }
@@ -82,7 +89,7 @@ pub mod scheme {
         references
     }
 
-    /// The modules, in the order of [`ragwort_scheme::MODULES`].
+    /// The modules, in the order of [`crate::MODULES`].
     pub static MODULES: [PrebuiltModule; COUNT] = modules();
 
     /// A reference to each module of [`MODULES`], as a prebuilt module's `requires` holds them.
@@ -93,7 +100,7 @@ pub mod scheme {
     pub const fn module(name: &str) -> &'static PrebuiltModule {
         let mut index = 0;
         while index < COUNT {
-            if same(ragwort_scheme::MODULES[index].0, name) {
+            if same(crate::MODULES[index].0, name) {
                 return &MODULES[index];
             }
             index += 1;
@@ -120,9 +127,8 @@ pub mod scheme {
 
 /// The prebuilt module `scheme`, which passes on every module of [`scheme::MODULES`]. Code that requires it has every procedure of the language.
 pub static SCHEME: PrebuiltModule = PrebuiltModule {
-    name: ragwort_scheme::SCHEME.0,
+    name: crate::SCHEME.0,
     implicit: &[],
-    files: &[ModuleFile::scheme(ragwort_scheme::SCHEME.0, ragwort_scheme::SCHEME.1)],
-    printer: None,
+    files: &[ModuleFile::scheme(crate::SCHEME.0, crate::SCHEME.1)],
     requires: &scheme::ALL,
 };

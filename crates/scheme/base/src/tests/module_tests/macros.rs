@@ -347,9 +347,9 @@ fn a_scheme_module_starts_with_the_forms_and_no_procedure() {
 fn the_list_of_what_each_library_provides_matches_the_libraries() {
     let mut arena = arena();
     let mut all = Vec::new();
-    for (library, _) in ragwort_scheme::MODULES {
+    for (library, _) in ragwort_embedding_modules::MODULES {
         let mut listed = Vec::new();
-        for &(name, provider) in ragwort_scheme::PROVIDED.iter() {
+        for &(name, provider) in ragwort_embedding_modules::PROVIDED.iter() {
             if provider == library {
                 assert_eq!(library_of(name), Some(library), "{name}");
                 listed.push(name);
@@ -365,7 +365,7 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
     // No two libraries provide the same name, and `scheme` passes on every one.
     let names = all.join(" ");
     assert_eq!(bare(&mut arena, "everything", &format!("(require (only-in scheme {names}))")), Ok(Ok("#<void>".into())));
-    assert_eq!(all.len(), ragwort_scheme::PROVIDED.len());
+    assert_eq!(all.len(), ragwort_embedding_modules::PROVIDED.len());
     assert_eq!(library_of("no-such-procedure"), None);
 }
 

@@ -7,14 +7,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::Called;
-use ragwort_common_types::gc::Value;
-use ragwort_wasm_layout::{ERR_BUSY, ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK};
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::Called;
 
 use crate::backend::Ran;
 use crate::cx::Calls;
 use crate::engine::{Access, Engine, Export};
+use crate::layout::{
+    STATUS_BUSY as ERR_BUSY, STATUS_INVALID_ARG as ERR_INVALID_ARG, STATUS_NOT_INITIALIZED as ERR_NOT_INITIALIZED,
+    STATUS_OUT_OF_MEMORY as ERR_OUT_OF_MEMORY, STATUS_OUT_OF_WORK as ERR_OUT_OF_WORK, VALUE_NULL, VALUE_VALUES,
+};
 use crate::program::{Links, LoadError, enter_run, link_live, run_program};
 use crate::state::HostState;
 
@@ -81,12 +83,12 @@ fn run_call<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, 
         mark = held.held.mark();
         calls.keep(&mut held, coroutine)?;
         // The first resume passes one value as itself and others as a list, as `Wasm::resume` does.
-        let (val, list) = if args == Value::NULL.to_bits() {
-            (Value::VALUES.to_bits(), Value::NULL.to_bits())
-        } else if calls.value(Export::Cdr, &[args])? == Value::NULL.to_bits() {
-            (calls.value(Export::Car, &[args])?, Value::NULL.to_bits())
+        let (val, list) = if args == VALUE_NULL {
+            (VALUE_VALUES, VALUE_NULL)
+        } else if calls.value(Export::Cdr, &[args])? == VALUE_NULL {
+            (calls.value(Export::Car, &[args])?, VALUE_NULL)
         } else {
-            (Value::VALUES.to_bits(), args)
+            (VALUE_VALUES, args)
         };
         (coroutine, val, list)
     };
@@ -125,17 +127,28 @@ fn load<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, link
     answer(finish::<E>(runtime, state, &support, ran))
 }
 
-/// Ensures the support module is linked in `links`, compiling it through `E::load_code` if no program has linked yet.
+/// Ensures the support module is linked in `links`, compiling the bytes that the runtime gives (`gc_support_module`) through
+/// `E::load_code` if no program has linked yet.
 fn ensure_support<E: Engine>(runtime: &mut E::Cx<'_>, links: &Links<E>) -> Result<Rc<E::Code>, i32> {
     if let Some(support) = links.support() {
         return Ok(support);
     }
-    let module = E::load_code(runtime, &ragwort_wasm_compiler::support::SupportModule::bytes()).map_err(|_| ERR_NOT_INITIALIZED)?;
-    links.ensure_support(runtime, || Ok(module)).map_err(|error| match error {
+    let bytes = support_bytes(runtime).map_err(|_| ERR_NOT_INITIALIZED)?;
+    let module = E::load_code(runtime, &bytes).map_err(|_| ERR_NOT_INITIALIZED)?;
+    links.ensure_support(runtime, &module).map_err(|error| match error {
         LoadError::Fault(fault) => status(fault),
         _ => ERR_NOT_INITIALIZED,
     })?;
     links.support().ok_or(ERR_NOT_INITIALIZED)
+}
+
+/// Returns a copy of the support module's bytes, which the runtime keeps at `gc_support_module()`.
+fn support_bytes(runtime: &mut dyn Access) -> Result<Vec<u8>, Fault> {
+    let mut calls = Calls { access: runtime, error_word: 0 };
+    let start = calls.raw(Export::SupportModule, &[])? as u32 as usize;
+    let len = calls.raw(Export::SupportModuleLen, &[])? as u32 as usize;
+    let bytes = calls.memory()?.get(start..start.saturating_add(len)).ok_or(Fault::Malformed)?;
+    Ok(bytes.to_vec())
 }
 
 /// Goes on with the run that `ran` began until it ends, and returns how it ended. A run that yields fails with

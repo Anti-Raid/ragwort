@@ -2,6 +2,7 @@
 //! `ragwort-common-intrinsics`, and the machine operations are [`MachineOp`](crate::MachineOp).
 
 pub use crate::operands::{Operands, Rest};
+use ragwort_common_shared::HostFlags;
 
 bitflags::bitflags! {
     /// What the compiler may assume about the calls of an operation.
@@ -45,6 +46,22 @@ bitflags::bitflags! {
 }
 
 impl Traits {
+    /// Returns the [`Traits`] that the compiler uses for a call. A host call can see the running task, so without
+    /// [`HostFlags::REORDER`] it stays in place.
+    pub const fn of_host(flags: HostFlags) -> Traits {
+        let mut traits = Traits::DYNAMIC;
+        if flags.contains(HostFlags::DISCARD) {
+            traits = traits.union(Traits::DISCARD);
+        }
+        if flags.contains(HostFlags::REORDER) {
+            traits = traits.union(Traits::REORDER);
+        }
+        if flags.contains(HostFlags::FOR_FIRST) {
+            traits = traits.union(Traits::FOR_FIRST);
+        }
+        traits
+    }
+
     /// Returns whether calls can run in another order: they have no effect, or one that no other such call sees. A call may
     /// still fault, and then only which fault comes first changes.
     pub const fn is_reorderable(self) -> bool {

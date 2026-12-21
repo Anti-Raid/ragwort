@@ -17,7 +17,7 @@ fn an_arity_survives_its_encoding() {
 fn the_clauses_of_a_procedure_are_described_by_their_counts() {
     fn described(shapes: &[(u64, bool)]) -> String {
         let shapes: Vec<Shape> = shapes.iter().map(|&(required, rest)| Shape { required, optional: 0, rest }).collect();
-        ExpectedArity::union(&shapes).to_string()
+        Shape::union(&shapes).to_string()
     }
     assert_eq!(described(&[(1, false), (3, false)]), "expected 1 or 3");
     assert_eq!(described(&[(0, false), (2, false), (4, false)]), "expected 0, 2 or 4");
@@ -34,6 +34,6 @@ fn the_clauses_of_a_procedure_are_described_by_their_counts() {
     // One shape is described as an ordinary procedure is.
     assert_eq!(ExpectedArity::from(Shape { required: 1, optional: 2, rest: false }).to_string(), "expected 1 to 3");
     let shapes = [Shape { required: 0, optional: 0, rest: false }, Shape { required: 2, optional: 0, rest: false }, Shape { required: 4, optional: 0, rest: true }];
-    let expected = ExpectedArity::union(&shapes);
+    let expected = Shape::union(&shapes);
     assert_eq!((0..7).map(|count| expected.takes(count)).collect::<Vec<_>>(), [true, false, true, false, true, true, true]);
 }

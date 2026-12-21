@@ -138,6 +138,8 @@ exports! {
     fn gc_layout_stamp() -> u64 = crate::layout_stamp;
     fn gc_intrinsic_index() -> u32 = crate::intrinsic_index;
     fn gc_intrinsic_index_len() -> u32 = crate::intrinsic_index_len;
+    fn gc_support_module() -> u32 = crate::support_module;
+    fn gc_support_module_len() -> u32 = crate::support_module_len;
     fn gc_reset() = crate::reset;
     fn gc_last_error_addr() -> u32 = crate::last_error_addr;
     fn gc_hint_epoch_addr() -> u32 = crate::hints::hint_epoch_addr;

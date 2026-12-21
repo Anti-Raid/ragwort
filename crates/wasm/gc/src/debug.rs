@@ -198,7 +198,7 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
         if let [only] = shapes[..] {
             return Some(ExpectedArity::from(only));
         }
-        Some(ExpectedArity::union(&shapes))
+        Some(Shape::union(&shapes))
     }
 
     fn is_procedure(self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {

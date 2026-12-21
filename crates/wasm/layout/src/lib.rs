@@ -865,6 +865,9 @@ pub fn facts() -> Vec<Fact> {
     for support in Support::ALL {
         facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
     }
+    facts.add("support.count", Support::ALL.len() as u32);
+    // The units of work in a unit of fuel, by which a host turns fuel into a work allowance (`gc_set_work`).
+    facts.add("work_per_fuel", ragwort_common_core::equal::PER_FUEL);
     facts.add("continuation_kind.full", ContinuationKind::Full as u8);
     facts.add("continuation_kind.one_shot", ContinuationKind::OneShot as u8);
     facts.add("continuation_kind.escape", ContinuationKind::Escape as u8);

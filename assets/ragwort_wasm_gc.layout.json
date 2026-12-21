@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "stamp": "0x6a69a066d85643df",
+  "stamp": "0x42084d3ca8a3c1a6",
   "tag_mask": 15,
   "object_tag": 1,
   "type_shift": 16,
@@ -217,6 +217,8 @@
   "support.apply": 6,
   "support.yield_to_host": 7,
   "support.host_yield_to_host": 8,
+  "support.count": 9,
+  "work_per_fuel": 1024,
   "continuation_kind.full": 0,
   "continuation_kind.one_shot": 1,
   "continuation_kind.escape": 2,

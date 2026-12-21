@@ -8,8 +8,15 @@ use std::rc::Rc;
 use crate::dispatch::HostDispatch;
 use crate::program::Links;
 use crate::state::HostState;
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::Called;
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::Called;
+
+/// The module that compiled code and the support module import the runtime's exports and memory from. See
+/// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+pub const RUNTIME_MODULE: &str = "gc";
+
+/// The module that compiled code and the support module import the shared funcref table and their own table base from.
+pub const TABLE_MODULE: &str = "env";
 
 /// A wasm engine that runs the runtime module (`ragwort_wasm_gc.wasm`).
 pub trait Engine: Sized + 'static {
@@ -29,11 +36,6 @@ pub trait Engine: Sized + 'static {
 
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
-
-    /// Returns the support module (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15), compiled. An engine may compile it once and share it.
-    fn support(&self) -> Result<Self::Module, EngineError> {
-        self.load(&ragwort_wasm_compiler::support::SupportModule::bytes())
-    }
 
     /// Instantiates `module`, compiled code or the support module, against `runtime`: its exports as `gc`, the runtime's
     /// shared funcref table as `env.table`, and `base` as `env.table_base`. The table grows to hold `slots` slots from
@@ -175,6 +177,8 @@ macro_rules! exports {
 
 exports! {
     Init = "gc_init" (I32, I32) -> I32;
+    SupportModule = "gc_support_module" () -> I32;
+    SupportModuleLen = "gc_support_module_len" () -> I32;
     BeginStep = "gc_begin_step" () -> I32;
     EndStep = "gc_end_step" () -> I32;
     Collect = "gc_collect" () -> I32;

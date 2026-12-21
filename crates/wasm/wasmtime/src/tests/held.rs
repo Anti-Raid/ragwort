@@ -3,17 +3,10 @@
 //! a host call keeps its values above the frames of every run it starts. A capture stops at the innermost entry or start
 //! record, so no continuation holds a host value, and no throw writes over one.
 
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::{HostCx, HostLibrary};
-use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_front::Callable;
-use ragwort_common_types::gc::{Arena, Mutation, Value};
-use ragwort_common_types::symbol::Symbols;
-use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_scheme::{Source, load_with};
-use ragwort_wasm_compiler::codegen::Compiled;
-use ragwort_wasm_host::{Access, Export, HostDispatch, Ran, Wasm, WasmHostLib, WasmRuntime, WasmSession};
-use ragwort_wasm_layout::WINDOW_SP;
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::HostCx;
+use ragwort_wasm_host::layout::WINDOW_SP;
+use ragwort_wasm_host::{Access, Export, HostDispatch, Ran, Wasm, WasmHandle, WasmHostLib, WasmRuntime, WasmSession};
 
 use super::*;
 
@@ -24,12 +17,12 @@ const FUEL: u64 = 1 << 34;
 const HEAP: u32 = 8 << 20;
 
 mod hosts {
-    use ragwort_common_core::Fault;
-    use ragwort_common_core::host::{AsStr, Called, HostCx, HostKind, HostLibrary, Reply, host_call};
+    use ragwort_embedding_host::Fault;
+    use ragwort_embedding_host::host::{AsStr, Called, HostCx, HostKind, HostLibrary, Reply, host_call};
 
     /// Makes `count` strings, each with an export call, so the ones made before it are on the current stack when it may
     /// collect. Reads them all back at the end, and returns the sum of their lengths.
-    #[host_call(crate = ragwort_common_core::host, name = "p43/hold")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p43/hold")]
     fn hold<'gc, C: HostCx<'gc>>(cx: &mut C, count: i64) -> Result<i64, Fault> {
         let mut made = Vec::new();
         for index in 0..count {
@@ -47,7 +40,7 @@ mod hosts {
     }
 
     /// Makes `count` strings, as [`hold`] does, and yields them to the host in a list.
-    #[host_call(crate = ragwort_common_core::host, name = "p43/hold-wait")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p43/hold-wait")]
     fn hold_wait<'gc, C: HostCx<'gc>>(cx: &mut C, count: i64) -> Result<Reply<C::Value>, Fault> {
         let mut made = Vec::new();
         for index in 0..count {
@@ -58,21 +51,21 @@ mod hosts {
     }
 
     /// Calls `procedure` with `arg` after the host call returns.
-    #[host_call(crate = ragwort_common_core::host, name = "p43/call-with")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p43/call-with")]
     fn call_with<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
         let args = cx.list(&[arg])?;
         Ok(Reply::Call(procedure, args))
     }
 
     /// Calls `procedure` with `arg` as a callback, and returns what it returned or raises what it raised.
-    #[host_call(crate = ragwort_common_core::host, name = "p43b/call-procedure")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p43b/call-procedure")]
     fn call_procedure<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
         Ok(Reply::from(cx.call(procedure, &[arg])?))
     }
 
     /// Makes `count` strings, calls `procedure` with `count` as a callback, checks that every string still reads as it was
     /// made, and returns the callback's fixnum plus the strings' total length.
-    #[host_call(crate = ragwort_common_core::host, name = "p43b/hold-across-call")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p43b/hold-across-call")]
     fn hold_across_call<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, count: i64) -> Result<i64, Fault> {
         let mut made = Vec::new();
         for index in 0..count {
@@ -96,7 +89,7 @@ mod hosts {
 
     /// Calls `procedure` with no arguments as a callback, which must return a string, makes `count` more strings, and
     /// returns the length of the callback's string read after them.
-    #[host_call(crate = ragwort_common_core::host, name = "p43b/string-back")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p43b/string-back")]
     fn string_back<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, count: i64) -> Result<i64, Fault> {
         // The result is only looked at after the garbage, so nothing but the context holds it while the garbage collects.
         let returned = match cx.call(procedure, &[])? {
@@ -117,7 +110,7 @@ mod hosts {
     /// Calls `procedure` twice as a callback, each call returning a new string, makes `count` more strings, and returns the
     /// lengths of both results read after them. The second run replaces what the first left in the runtime, so only the
     /// context holds the first result.
-    #[host_call(crate = ragwort_common_core::host, name = "p43c/strings-back")]
+    #[host_call(crate = ragwort_embedding_host::host, name = "p43c/strings-back")]
     fn strings_back<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, count: i64) -> Result<i64, Fault> {
         let mut results = Vec::new();
         for _ in 0..2 {
@@ -142,7 +135,7 @@ mod hosts {
     }
 
     #[derive(HostLibrary)]
-    #[host_library(crate = ragwort_common_core::host)]
+    #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Lib {
         #[host(Hold)]
         Hold,
@@ -161,45 +154,63 @@ mod hosts {
     }
 }
 
-static DEFS: &[&[ragwort_common_core::host::HostDef]] = &[hosts::Lib::DEFS];
 static LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<hosts::Lib>()];
 
-/// Finds no module.
-struct NoModules;
-
-impl<'gc> ragwort_common_front::module::Resolver<'gc> for NoModules {
-    fn resolve(&mut self, _: &Mutation<'gc>, _: &str, _: Value<'gc>) -> Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>> {
-        None
-    }
-}
-
-/// Compiles `source` for wasm and loads it into a new runtime of [`HEAP`] bytes with the hosts of [`hosts::Lib`].
-fn loaded(source: &str) -> (WasmRuntime<Wasmtime>, Vec<ragwort_wasm_host::WasmProgram<Wasmtime>>) {
-    let (programs, slots) = Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let session = SyntaxSession::new(mc, source).expect("room for the source");
-        let files = [&session];
-        let source = Source { name: "main", callable: Callable::new(DEFS), printer: None, files: &files, implicit: &[], inline_own: true };
-        let loaded = load_with(mc, symbols, &source, &mut NoModules, &Wasm::<Wasmtime>::new()).expect("the wasm back end compiles it");
-        let mut programs = Vec::new();
-        for thunk in loaded.thunks {
-            programs.push(Compiled::from_value(mc, thunk).expect("a program value").expect("a program value"));
+/// Returns `source` with its last top-level form in a procedure of no arguments, so that the host runs it.
+fn with_last_as_thunk(source: &str) -> String {
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut last_start = 0;
+    for (index, character) in source.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
         }
-        (programs, loaded.module.items(mc).len() as u32)
-    });
-    let engine = &test_engine().0;
-    let mut runtime = test_runtime(HEAP, HostDispatch { libs: &LIBS });
-    let module = runtime.make_module(slots).expect("a module");
-    let mut loaded = Vec::new();
-    for compiled in &programs {
-        loaded.push(runtime.load(engine, compiled, &module).expect("the program loads"));
+        if character == '"' {
+            in_string = true;
+        } else if character == '(' {
+            if depth == 0 {
+                last_start = index;
+            }
+            depth += 1;
+        } else if character == ')' {
+            depth -= 1;
+        }
     }
-    (runtime, loaded)
+    format!("{}(lambda () {})", &source[..last_start], &source[last_start..])
 }
 
-/// Runs `program` to its end in the session, going on after each pause, and returns its result.
-fn run_to_end<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, program: &ragwort_wasm_host::WasmProgram<Wasmtime>) -> Ran<'gc> {
-    let mut ran = session.start(program).expect("the run starts");
+/// Loads `source` into a new runtime of [`HEAP`] bytes with the hosts of [`hosts::Lib`]. Every form but the last runs in the
+/// load; the last becomes the body of the procedure that it returns, which [`run_to_end`] runs.
+fn loaded(source: &str) -> (WasmRuntime<Wasmtime>, WasmHandle) {
+    let mut runtime = test_runtime(HEAP, HostDispatch { libs: &LIBS });
+    let last = load_last(&mut runtime, &with_last_as_thunk(source), FUEL);
+    (runtime, last)
+}
+
+/// Runs the procedure `last` from [`loaded`] to its end in the session, going on after each pause, and returns its result.
+fn run_to_end<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, last: &WasmHandle) -> Ran<'gc> {
+    let body = Wasm::<Wasmtime>::value(session, last).expect("the procedure");
+    run_body(session, body)
+}
+
+/// Makes the coroutine that runs the procedure `last` from [`loaded`]. The session holds it and the procedure until the step
+/// ends.
+fn coroutine_of<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, last: &WasmHandle) -> ragwort_wasm_host::WasmValue<'gc> {
+    let body = Wasm::<Wasmtime>::value(session, last).expect("the procedure");
+    Wasm::<Wasmtime>::make_coroutine(session, body).expect("a coroutine")
+}
+
+/// Runs `coroutine` from [`coroutine_of`] to its end, going on after each pause, and returns its result.
+fn finish<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, coroutine: ragwort_wasm_host::WasmValue<'gc>) -> Ran<'gc> {
+    let mut ran = Wasm::<Wasmtime>::resume(session, coroutine, &[]).expect("the run starts");
     while matches!(ran, Ran::Paused) {
         ran = Wasm::<Wasmtime>::run(session).expect("the run goes on");
     }
@@ -259,16 +270,14 @@ const MULTI_SHOT: &str = "(define saved #f)
 
 #[test]
 fn a_multi_shot_continuation_re_enters_twice_above_the_host_s_values() {
-    let (mut runtime, programs) = loaded(MULTI_SHOT);
+    let (mut runtime, last) = loaded(MULTI_SHOT);
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            for program in &programs[..programs.len() - 1] {
-                run_to_end(session, program);
-            }
             let made = hold_outside(session, 30);
+            let coroutine = coroutine_of(session, &last);
             let before = sp(session);
-            let ran = run_to_end(session, &programs[programs.len() - 1]);
+            let ran = finish(session, coroutine);
             assert_eq!(fixnum(&ran), 23);
             // The run's frames and the host calls' values are gone; the session's values are where they were.
             assert_eq!(sp(session), before);
@@ -287,16 +296,14 @@ const THROWN_AFTER_A_HOST_CALL: &str = "(define (once) (rg/intr + 1 (rg/intr cal
 
 #[test]
 fn continuations_thrown_after_a_host_call_land_where_they_were_captured() {
-    let (mut runtime, programs) = loaded(THROWN_AFTER_A_HOST_CALL);
+    let (mut runtime, last) = loaded(THROWN_AFTER_A_HOST_CALL);
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             let made = hold_outside(session, 30);
+            let coroutine = coroutine_of(session, &last);
             let before = sp(session);
-            for program in &programs[..programs.len() - 1] {
-                run_to_end(session, program);
-            }
-            let last = fixnum(&run_to_end(session, &programs[programs.len() - 1]));
+            let last = fixnum(&finish(session, coroutine));
             assert_eq!(last, 42 + 42 + 103);
             assert_eq!(sp(session), before);
             check_outside(session, &made);
@@ -318,15 +325,12 @@ const CALLED_BACK: &str = "(define saved #f)
 
 #[test]
 fn a_continuation_from_a_callback_behaves_as_on_the_vm() {
-    let (mut runtime, programs) = loaded(CALLED_BACK);
+    let (mut runtime, last) = loaded(CALLED_BACK);
     let wasm = runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             let made = hold_outside(session, 30);
-            for program in &programs[..programs.len() - 1] {
-                run_to_end(session, program);
-            }
-            let last = fixnum(&run_to_end(session, &programs[programs.len() - 1]));
+            let last = fixnum(&run_to_end(session, &last));
             check_outside(session, &made);
             last
         })
@@ -348,16 +352,12 @@ const WAITS: &str = "(define saved #f)
 
 #[test]
 fn a_coroutine_that_waits_for_the_host_goes_on_with_its_continuations() {
-    let (mut runtime, programs) = loaded(WAITS);
+    let (mut runtime, last) = loaded(WAITS);
     let coroutine = runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            let mut last = None;
-            for program in &programs {
-                let Ran::Done(value) = run_to_end(session, program) else { panic!("a form did not return") };
-                last = Some(Wasm::<Wasmtime>::handle(session, value).expect("a handle"));
-            }
-            last.expect("the coroutine")
+            let Ran::Done(value) = run_to_end(session, &last) else { panic!("the last form did not return") };
+            Wasm::<Wasmtime>::handle(session, value).expect("a handle")
         })
         .expect("a step");
     runtime
@@ -407,15 +407,13 @@ const PAUSES: &str = "(define (count n) (rg/loop loop ((i n) (acc 0)) (if (rg/in
 
 #[test]
 fn a_paused_run_does_not_go_on_over_values_held_since_it_paused() {
-    let (mut runtime, programs) = loaded(PAUSES);
-    let program = &programs[programs.len() - 1];
-    for earlier in &programs[..programs.len() - 1] {
-        runtime.step(|session| run_to_end(session, earlier).is_done()).expect("a step");
-    }
+    let (mut runtime, last) = loaded(PAUSES);
     let paused = runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            matches!(session.start(program).expect("the run starts"), Ran::Paused)
+            let body = Wasm::<Wasmtime>::value(session, &last).expect("the procedure");
+            let coroutine = Wasm::<Wasmtime>::make_coroutine(session, body).expect("a coroutine");
+            matches!(Wasm::<Wasmtime>::resume(session, coroutine, &[]).expect("the run starts"), Ran::Paused)
         })
         .expect("a step");
     assert!(paused, "the loop did not pause");
@@ -451,14 +449,11 @@ const GROWS: &str = "(define co (rg/intr make-coroutine (lambda () (rg/intr p43/
 
 #[test]
 fn a_host_call_grows_a_small_coroutine_segment_for_its_values() {
-    let (mut runtime, programs) = loaded(GROWS);
+    let (mut runtime, last) = loaded(GROWS);
     let done = runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            for program in &programs[..programs.len() - 1] {
-                run_to_end(session, program);
-            }
-            fixnum(&run_to_end(session, &programs[programs.len() - 1]))
+            fixnum(&run_to_end(session, &last))
         })
         .expect("a step");
     let one = "held value number 0 of the host call, long enough to live in the arena".len() as i64;
@@ -467,14 +462,12 @@ fn a_host_call_grows_a_small_coroutine_segment_for_its_values() {
     assert_eq!(done, on_vm(GROWS));
 }
 
-/// Runs `source` on wasm and on the VM, and checks that both end with the fixnum `expected`.
+/// Runs `source` on wasm and on the VM, and checks that both end with the fixnum `expected`. Every form runs in the load, as
+/// the VM ran them.
 fn agrees(source: &str, expected: i64) {
-    let (mut runtime, programs) = loaded(source);
-    let (last, earlier) = programs.split_last().expect("a form");
-    for program in earlier {
-        runtime.step(|session| matches!(run_to_end(session, program), Ran::Done(_))).expect("a step");
-    }
-    let last = runtime.step(|session| fixnum(&run_to_end(session, last))).expect("a step");
+    let mut runtime = test_runtime(HEAP, HostDispatch { libs: &LIBS });
+    let last = load_last(&mut runtime, source, FUEL);
+    let last = runtime.step(|session| Wasm::<Wasmtime>::value(session, &last).map(|value| fixnum(&Ran::Done(value)))).expect("a step").expect("the value");
     assert_eq!(last, expected, "wasm");
     assert_eq!(on_vm(source), expected, "the VM");
 }

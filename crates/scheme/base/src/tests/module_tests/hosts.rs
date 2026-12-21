@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use ragwort_common_core::ExpectedArity;
-use ragwort_common_core::host::{Called, HostDef, HostFlags, Reply};
+use ragwort_embedding_host::host::{Called, HostDef, HostFlags, Reply};
 use ragwort_common_front::Callable;
 
 use super::*;
@@ -15,12 +15,12 @@ thread_local! {
     static DROPPED: Cell<i64> = const { Cell::new(0) };
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "shout", flags = DISCARD | REORDER)]
+#[host_call(crate = ragwort_embedding_host::host, name = "shout", flags = DISCARD | REORDER)]
 fn shout(text: String) -> String {
     text.to_uppercase()
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "sum-list")]
+#[host_call(crate = ragwort_embedding_host::host, name = "sum-list")]
 fn sum_list(items: Vec<i64>) -> Result<i64, Fault> {
     let mut sum = 0i64;
     for item in items {
@@ -29,7 +29,7 @@ fn sum_list(items: Vec<i64>) -> Result<i64, Fault> {
     Ok(sum)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "call-twice")]
+#[host_call(crate = ragwort_embedding_host::host, name = "call-twice")]
 fn call_twice<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value) -> Result<Reply<C::Value>, Fault> {
     if let Called::Raised(raised) = cx.call(procedure, &[])? {
         return Ok(Reply::Raise(raised));
@@ -37,54 +37,54 @@ fn call_twice<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value) -> Result<Re
     Ok(cx.call(procedure, &[])?.into())
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "call-with")]
+#[host_call(crate = ragwort_embedding_host::host, name = "call-with")]
 fn call_with<'gc, C: HostCx<'gc>>(cx: &mut C, procedure: C::Value, arg: C::Value) -> Result<Reply<C::Value>, Fault> {
     let args = cx.list(&[arg])?;
     Ok(Reply::Call(procedure, args))
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "raise-it")]
+#[host_call(crate = ragwort_embedding_host::host, name = "raise-it")]
 fn raise_it<'gc, C: HostCx<'gc>>(_cx: &mut C, value: C::Value) -> Reply<C::Value> {
     Reply::Raise(value)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "wait-host")]
+#[host_call(crate = ragwort_embedding_host::host, name = "wait-host")]
 fn wait_host<'gc, C: HostCx<'gc>>(cx: &mut C, value: C::Value) -> Result<Reply<C::Value>, Fault> {
     Ok(Reply::HostYield(cx.list(&[value])?))
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "yield-up")]
+#[host_call(crate = ragwort_embedding_host::host, name = "yield-up")]
 fn yield_up<'gc, C: HostCx<'gc>>(cx: &mut C, value: C::Value) -> Result<Reply<C::Value>, Fault> {
     Ok(Reply::Yield(cx.list(&[value])?))
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "keep")]
+#[host_call(crate = ragwort_embedding_host::host, name = "keep")]
 fn keep<'gc, C: HostCx<'gc>>(cx: &mut C, kept: C::Handle) -> Result<C::Value, Fault> {
     cx.root_value(&kept)
 }
 
-#[host_call(crate = ragwort_common_core::host, name = "count-kept")]
+#[host_call(crate = ragwort_embedding_host::host, name = "count-kept")]
 fn count_kept() -> i64 {
     KEPT.set(KEPT.get() + 1);
     KEPT.get()
 }
 
 /// Has an effect although it is `DISCARD`, so a test sees whether the compiler dropped a call.
-#[host_call(crate = ragwort_common_core::host, name = "count-dropped", flags = DISCARD)]
+#[host_call(crate = ragwort_embedding_host::host, name = "count-dropped", flags = DISCARD)]
 fn count_dropped() -> i64 {
     DROPPED.set(DROPPED.get() + 1);
     DROPPED.get()
 }
 
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 pub(super) enum Text {
     Shout,
     SumList,
 }
 
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 pub(super) enum Calls {
     CallTwice,
     CallWith,
@@ -190,13 +190,13 @@ fn a_host_call_with_a_standard_name_is_refused() {
 }
 
 /// A host call with the name of a standard procedure.
-#[host_call(crate = ragwort_common_core::host, name = "car")]
+#[host_call(crate = ragwort_embedding_host::host, name = "car")]
 fn clash_car(number: i64) -> i64 {
     number
 }
 
 #[derive(HostLibrary)]
-#[host_library(crate = ragwort_common_core::host)]
+#[host_library(crate = ragwort_embedding_host::host)]
 enum Clash {
     ClashCar,
 }

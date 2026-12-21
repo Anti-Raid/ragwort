@@ -9,14 +9,8 @@ use std::hash::Hasher;
 
 use crate::bigint::{DIGIT_BITS, Digit, Digits, RWDigits};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NumError {
-    DivideByZero,
-    /// An infinity or a NaN was converted to an exact number. Neither has an exact value.
-    NoExactValue,
-    /// An integer operation received a number that is not an integer, such as `1.5`.
-    NotInteger,
-}
+// The runtime and the embedder side share the error, so it is defined with the faults.
+pub use ragwort_common_shared::NumError;
 
 /// An integer in the representation that the host stores.
 #[derive(Clone, Copy, Debug)]

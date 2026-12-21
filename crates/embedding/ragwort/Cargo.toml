@@ -4,19 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-common-types = { path = "../../common/types", default-features = false }
-# The types that every back end shares: faults, the printer definition, the cancel token.
-ragwort-common-core = { path = "../../common/core" }
+# The host-call API: faults, host calls, the cancel token.
+ragwort-embedding-host = { path = "../host" }
 # The wasm tables of host libraries, which `hosts!` fills.
 ragwort-wasm-host = { path = "../../wasm/host" }
 # The wasm back end's engine, which runs the runtime.
 ragwort-wasm-wasmtime = { path = "../../wasm/wasmtime" }
 # The prebuilt modules and their sources, such as `SCHEME`.
-ragwort-modules-core = { path = "../../modules-core", default-features = false }
-# The host call names that a runtime's code may not take.
-ragwort-common-front = { path = "../../common/front", default-features = false }
-# The kind of a compile error, for the hint that names the prebuilt module of an unbound name.
-ragwort-scheme = { path = "../../scheme/base", default-features = false }
+ragwort-embedding-modules = { path = "../modules" }
 
 [lints]
 workspace = true

@@ -1,8 +1,8 @@
 //! The host's direct reads of the runtime's memory under wasmtime: each agrees with the export that gives the same answer, and
 //! broken memory gives a fault, never a panic. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.14.
 
-use ragwort_common_core::Fault;
-use ragwort_common_core::host::{HostCx, HostOut, HostTable, Key};
+use ragwort_embedding_host::Fault;
+use ragwort_embedding_host::host::{HostCx, HostOut, HostTable, Key};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::layout::{INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, TYPE_MASK, VECTOR};
 use ragwort_wasm_host::{HostDispatch, WasmCx, WasmRuntime, WasmSession};
