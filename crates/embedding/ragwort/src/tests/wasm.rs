@@ -180,6 +180,27 @@ fn an_inline_car_failure_names_car_and_its_argument() {
     assert!(wasm_message.contains("car") && wasm_message.contains('5'), "{wasm_message}");
 }
 
+#[test]
+fn procedural_macros_and_datatypes_run_on_both_back_ends() {
+    // A module-local `syntax-case` macro, one that calls `define-for-syntax` code, and `define-datatype` with `cases`, whose
+    // transformers the runtime runs while it compiles.
+    let source = "(require scheme)
+(define-for-syntax double (lambda (n) (* 2 n)))
+(define-syntax swap! (lambda (stx) (syntax-case stx () ((_ a b) #'(let ((t a)) (set! a b) (set! b t))))))
+(define-syntax const-doubled (lambda (stx) (syntax-case stx () ((_ n) (datum->syntax stx (double (syntax->datum #'n)))))))
+(define-datatype shape shape? (disc (r number?)) (quad (s number?)))
+(define (area x) (cases shape x (disc (r) (* 3 r r)) (quad (s) (* s s))))
+(define p 1)
+(define q 2)
+(swap! p q)
+(+ (* 1000 p) (* 100 q) (const-doubled 21) (area (disc 2)) (area (quad 3)))";
+    let (_, wasm_value) = wasm().run("main", &[("main.rg", source)], &[]).unwrap();
+    let vm = Ragwort::new(VM_BUNDLE.with(Rc::clone), LIMITS).expect("a VM runtime starts");
+    let (_, vm_value) = ModuleBuilder::new("main").file("main.rg", source).run(&vm).unwrap();
+    assert_eq!(wasm_value, Shown::Value(Value::Integer(2163)));
+    assert_eq!(vm_value, Value::Integer(2163));
+}
+
 /// Returns the first line of `message`: the error, without the traceback.
 fn first_line(message: &str) -> &str {
     message.lines().next().unwrap_or("")

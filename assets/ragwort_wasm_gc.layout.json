@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "stamp": "0x61de81813009d5c1",
+  "stamp": "0xa16b75fcd5d5cacd",
   "tag_mask": 15,
   "object_tag": 1,
   "type_shift": 16,
@@ -261,7 +261,7 @@
   "host_status.call": 2,
   "host_status.yield": 3,
   "host_status.fault": -1,
-  "intrinsics": "0x1e8eaa6a7530c8a9",
+  "intrinsics": "0xfcd84fde5b755efb",
   "kind_names": "0xc3bca920758ea5cf",
   "kind.number": 0,
   "kind.string": 1,

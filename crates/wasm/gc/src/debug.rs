@@ -14,6 +14,7 @@
 use std::cell::{Cell, RefCell};
 
 use ragwort_common_core::ExpectedArity;
+use ragwort_common_core::arity::Shape;
 use ragwort_common_core::Fault;
 use ragwort_common_core::equal::STEP_WORK;
 use ragwort_common_core::objects::{Condition, ConditionFields};
@@ -186,8 +187,20 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
     }
 
     fn procedure_arity(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity> {
-        let closure = procedure.downcast::<WasmClosure>(mc)?;
-        Some(expected_of(closure.arity(mc)))
+        if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
+            return Some(expected_of(closure.arity(mc)));
+        }
+        // A `case-lambda` takes what any of its clauses takes
+        let closure = procedure.downcast::<WasmCaseClosure>(mc)?;
+        let items = closure.clauses(mc)?.items(mc);
+        let mut shapes = Vec::with_capacity(items.len());
+        for index in 0..items.len() {
+            shapes.push(shape_of((items.get(index) >> 32) as u32));
+        }
+        if let [only] = shapes[..] {
+            return Some(ExpectedArity::from(only));
+        }
+        Some(ExpectedArity::union(&shapes))
     }
 
     fn is_procedure(self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
@@ -220,6 +233,15 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
 
     fn intrinsic_arity(self, number: u16) -> Option<ExpectedArity> {
         Some(Intrinsic::from_u16(number)?.def().expected_arity())
+    }
+}
+
+/// Returns the shape of arity word `arity`.
+fn shape_of(arity: u32) -> Shape {
+    Shape {
+        required: u64::from(arity & ARITY_REQUIRED_MASK),
+        optional: u64::from((arity >> ARITY_OPTIONAL_SHIFT) & ARITY_OPTIONAL_MASK),
+        rest: arity & ARITY_REST != 0,
     }
 }
 

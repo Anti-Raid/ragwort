@@ -279,6 +279,14 @@ fn blamed_condition<'gc>(mc: &Mutation<'gc>, fault: Fault, operation: Option<Ope
     Ok(Value::object(mc, made))
 }
 
+/// Returns whether `value` can name the operation that a fault is blamed on: a symbol, or a pair whose head is a symbol.
+fn names_operation<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
+    if ragwort_common_types::symbol::Symbol::of(value).is_some() {
+        return true;
+    }
+    Pair::of(value).is_some_and(|pair| ragwort_common_types::symbol::Symbol::of(pair.head(mc)).is_some())
+}
+
 /// Makes the error object that [`raise_fault`] raises for `code`, with the operation and the values that the fault came
 /// from when the runtime knows them: an intrinsic's own arguments, or the procedure and the count of a refused call.
 fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value<'gc>, i32> {
@@ -305,6 +313,11 @@ fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value<'gc>, i32>
             items.push(Value::from_bits(bits)).map_err(crate::code)?;
         }
         let irritants = Pairs::new(mc).list(&items).map_err(crate::code)?;
+        // An operation that runs for its first argument is blamed on that argument when it names one, as on the VM.
+        let for_first = ragwort_common_intrinsics::Intrinsic::from_u16(operation).is_some_and(|intrinsic| intrinsic.def().runs_for_first());
+        if for_first && items.first().is_some_and(|&first| names_operation(mc, first)) {
+            return blamed_condition(mc, fault, Some(Operation::First), irritants);
+        }
         return blamed_condition(mc, fault, Some(Operation::Intrinsic(operation)), irritants);
     }
     fault_condition(mc, fault)

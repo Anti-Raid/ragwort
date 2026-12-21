@@ -333,7 +333,9 @@ impl<E: Engine> BackendCompile for Wasm<E> {
 }
 
 /// The compile-time runner of this back end, which runs no code at compile time. Every run fails with
-/// [`Fault::NotPending`].
+/// [`Fault::NotPending`]. So a module whose expansion runs code, such as a procedural macro transformer or `define-for-syntax`
+/// code, fails to compile here with a `Transformer` error: such modules compile inside the runtime (`gc_load_module`), the one
+/// place that runs compile-time code.
 struct NoRunner {
     fuel: u64,
 }

@@ -230,36 +230,21 @@ fn quasiquote_builds_what_it_unquotes() {
 }
 
 #[test]
-fn fixnum_operations_take_and_return_fixnums_only() {
-    assert_eq!(eval("(list (fx+ 2 3) (fx- 2 3) (fx* -4 5) (fxquotient -7 2) (fxremainder -7 2) (fxmodulo -7 2) (fxmodulo 7 -2) (fxabs -5) (fxmin 3 -1) (fxmax 3 -1))"), "(5 -1 -20 -3 -1 1 -1 5 -1 3)");
-    assert_eq!(eval("(list (fx= 1 1) (fx< 1 2) (fx> 1 2) (fx<= 2 2) (fx>= 1 2) (fixnum? 5) (fixnum? 1.5) (fixnum? (expt 2 70)))"), "(#t #t #f #t #f #t #f #f)");
-    assert_eq!(eval("(list (fxand 12 10) (fxior 12 10) (fxxor 12 10) (fxnot 0) (fxlshift 3 4) (fxrshift -16 2))"), "(8 14 6 -1 48 -4)");
-    // A result out of the fixnum range is an error. It never becomes a bignum.
-    let kinds = "(map (lambda (thunk) (guard (e (#t (error-object-kind e))) (thunk)))
-                      (list (lambda () (fx+ 4611686018427387903 1)) (lambda () (fx* 4611686018427387903 2)) (lambda () (fxlshift 1 62))
-                            (lambda () (fxabs -4611686018427387904)) (lambda () (fxrshift 1 64)) (lambda () (fxquotient 1 0))
-                            (lambda () (fx+ 1 1.5)) (lambda () (if (fx< 'a 1) 1 2))))";
-    assert_eq!(eval(kinds), "(out-of-range out-of-range out-of-range out-of-range out-of-range divide-by-zero wrong-type wrong-type)");
-    // A loop of fixnums gives the same as one of generic numbers.
-    assert_eq!(eval("(let loop ([i 0] [sum 0]) (if (fx< i 100) (loop (fx+ i 1) (fx+ sum (fx* i i))) sum))"), "328350");
-}
-
-#[test]
 fn comparisons_with_small_constants_agree_with_the_general_ones() {
     // A comparison with a small integer constant is one instruction. A value that is not a fixnum goes to the general comparison.
     let tests = "(define (below? x) (if (< x 100) 'yes 'no))
                  (define (zero? x) (if (= x 0) 'yes 'no))
-                 (define (at-most? x) (if (fx<= x -3) 'yes 'no))
+                 (define (at-most? x) (if (<= x -3) 'yes 'no))
                  (list (map below? (list 99 100 -5 99.5 100.5 +nan.0 (expt 2 70) (- (expt 2 70)) 1/2))
                        (map zero? (list 0 1 0.0 -0.0 +nan.0))
                        (map at-most? (list -4 -3 -2)))";
     assert_eq!(eval(tests), "((yes no yes yes no no no yes yes) (yes no yes yes no) (yes yes no))");
     let kinds = "(define (below? x) (if (< x 100) 'yes 'no))
-                 (define (at-most? x) (if (fx<= x -3) 'yes 'no))
+                 (define (at-most? x) (if (<= x -3) 'yes 'no))
                  (map (lambda (thunk) (guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e)))) (thunk)))
-                      (list (lambda () (below? 'a)) (lambda () (at-most? 1.5))))";
+                      (list (lambda () (below? 'a)) (lambda () (at-most? 'b))))";
     // The error names the comparison and both operands, as for a comparison of two registers.
-    assert_eq!(eval(kinds), "((wrong-type < (a 100)) (wrong-type fx<= (1.5 -3)))");
+    assert_eq!(eval(kinds), "((wrong-type < (a 100)) (wrong-type <= (b -3)))");
 }
 
 #[test]
@@ -5200,4 +5185,19 @@ fn predicates_are_combined_with_procedures() {
     // `or` of two predicates is the first one. A field predicate written that way gets a warning.
     use module::WarningKind::CombinedPredicate;
     assert_eq!(warnings_of("(struct user ([nick (or string? none?)] [age (and integer? positive?)] [name (or/c string? none?)]))"), [(CombinedPredicate, "(or string? none?)".to_string()), (CombinedPredicate, "(and integer? positive?)".to_string())]);
+}
+
+#[test]
+fn the_else_of_an_and_test_runs_once_and_only_when_taken() {
+    // cp0 moves an `else` that is not a constant or a variable into a join that both tests of the `and` jump to. The join runs it
+    // only when a test fails, and once.
+    let program = "(define n 0)
+                   (define (f x) (if (and (pair? x) (pair? (cdr x))) 'both (begin (set! n (+ n 1)) n)))
+                   (list (f '(1 2)) n (f 5) n (f '(1)) n (f '(1 2 3)) n)";
+    assert_eq!(eval(program), "(both 0 1 1 2 2 both 2)");
+    // The same with `cond`, `and` of three tests, and the `else` in non-tail position.
+    let program = "(define n 0)
+                   (define (g x) (+ 100 (cond ((and (rg/intr fixnum? x) (> x 0) (< x 10)) x) (else (set! n (+ n 1)) (- n)))))
+                   (list (g 5) n (g 50) n (g -1) n (g 'a) n)";
+    assert_eq!(eval(program), "(105 0 99 1 98 2 97 3)");
 }

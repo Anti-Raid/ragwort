@@ -76,20 +76,29 @@ fn main() {
         // The path is absolute, because `include_str!` would read a relative path from the output folder.
         writeln!(generated, "    ({name:?}, include_str!({:?})),", file.to_str().expect("a path in UTF-8")).expect("a line");
         let text = std::fs::read_to_string(file).expect("a library's source");
-        // The helpers that the library leaves out of its exports.
+        // The helpers that the library leaves out of its exports, and every name that a `provide` form names.
         let mut helpers: Vec<&str> = Vec::new();
+        let mut named: Vec<&str> = Vec::new();
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("(provide (except-out (all-var-defined-out) ") {
                 helpers.extend(rest.trim_end_matches(')').split_whitespace());
             }
+            if let Some(rest) = line.strip_prefix("(provide ") {
+                named.extend(rest.split_whitespace().map(|word| word.trim_matches(|c| c == '(' || c == ')')));
+            }
         }
         for line in text.lines() {
             // The name ends at the first space. The rest of the line is the start of the definition's value. A macro that a library
-            // defines is a name of the library too.
-            let rest = line.strip_prefix("(define ").or_else(|| line.strip_prefix("(define-syntax "));
+            // defines is a name of the library too, when a `provide` form names it: `all-var-defined-out` covers variables only.
+            let variable = line.strip_prefix("(define ");
+            let rest = match variable {
+                Some(rest) => Some(rest),
+                None => line.strip_prefix("(define-syntax "),
+            };
             if let Some(defined) = rest.and_then(|rest| rest.split_whitespace().next())
                 && !defined.starts_with('%')
                 && !helpers.contains(&defined)
+                && (variable.is_some() || named.contains(&defined))
             {
                 provided.push((defined.to_string(), name.clone()));
             }

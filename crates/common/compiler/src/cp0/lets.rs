@@ -34,6 +34,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             if stats.total == 0 {
                 return;
             }
+            if self.is_join(fun, stats) {
+                self.joins.insert(var);
+                // The join's `lambda` and `let` become a block of the frame.
+                self.uncount(2);
+            }
             if stats.total == 1
                 && stats.valid_calls == 1
                 && !stats.kept
@@ -57,6 +62,16 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Init::Moved(moved) => _ = self.subst.insert(var, Subst::Node(moved)),
             Init::Operand(_) => unreachable!("an operand is a source lambda"),
         }
+    }
+
+    /// Returns whether a variable bound to `fun` with use counts `stats` is a join: `fun` takes no parameters, and every use of the
+    /// variable is a call with no arguments, at least two of them.
+    fn is_join(&self, fun: Fun<'s>, stats: UseStats) -> bool {
+        let clauses = &self.src[self.src[fun].clauses];
+        if clauses.len() != 1 || !self.src[clauses[0].params].is_empty() || clauses[0].rest.is_some() {
+            return false;
+        }
+        stats.total >= 2 && stats.valid_calls == stats.total && stats.call_arity == 0
     }
 
     /// Records the optimized binding `var = init` in the innermost `let` frame and registers any newly learned value facts.

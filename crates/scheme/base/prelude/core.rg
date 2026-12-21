@@ -57,11 +57,10 @@
 ; `(keyword<? a b ...)` is true if each keyword comes before the next: by name, character by character.
 (define keyword<?
   (letrec ((ordered (lambda (first others)
-                      (if (rg/intr null? others)
-                          #t
-                          (if (rg/intr string<? (rg/intr keyword->string first) (rg/intr keyword->string (rg/intr car others)))
-                              (ordered (rg/intr car others) (rg/intr cdr others))
-                              #f)))))
+                      (cond ((rg/intr null? others) #t)
+                            ((rg/intr string<? (rg/intr keyword->string first) (rg/intr keyword->string (rg/intr car others)))
+                             (ordered (rg/intr car others) (rg/intr cdr others)))
+                            (else #f)))))
     (lambda (first second . others) (ordered first (rg/intr cons second others)))))
 (define keyword->string (lambda (k) (rg/intr keyword->string k)))
 (define string->keyword (lambda (s) (rg/intr string->keyword s)))
@@ -89,13 +88,20 @@
 (define or/c
   (case-lambda
     ((p) p)
-    ((p q) (lambda (v) (if (p v) #t (if (q v) #t #f))))
-    ((p q r) (lambda (v) (if (p v) #t (if (q v) #t (if (r v) #t #f)))))
+    ((p q) (lambda (v)
+             (cond ((p v) #t)
+                   ((q v) #t)
+                   (else #f))))
+    ((p q r) (lambda (v)
+               (cond ((p v) #t)
+                     ((q v) #t)
+                     ((r v) #t)
+                     (else #f))))
     ((p . more) (let ((rest (rg/req apply or/c more))) (lambda (v) (if (p v) #t (rest v)))))))
 (define and/c
   (case-lambda
     ((p) p)
-    ((p q) (lambda (v) (if (p v) (if (q v) #t #f) #f)))
-    ((p q r) (lambda (v) (if (p v) (if (q v) (if (r v) #t #f) #f) #f)))
+    ((p q) (lambda (v) (if (and (p v) (q v)) #t #f)))
+    ((p q r) (lambda (v) (if (and (p v) (q v) (r v)) #t #f)))
     ((p . more) (let ((rest (rg/req apply and/c more))) (lambda (v) (if (p v) (rest v) #f))))))
 (define not/c (lambda (p) (lambda (v) (if (p v) #f #t))))

@@ -484,3 +484,61 @@ b5:
   tail-call v3 v4
 ");
 }
+
+/// `(+ 1 (if (and s0 s1) 7 (s2 9)))`, as `and` expands: `(if (let ((t s0)) (if t s1 t)) 7 (s2 9))`.
+fn and_with_a_call_else<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    let test = let_(vec![(0, slot(0))], when(var(0), slot(1), var(0)));
+    add(q(1), when(test, q(7), app(slot(2), vec![q(9)])))
+}
+
+#[test]
+fn an_and_test_with_a_call_else_writes_the_else_once_and_makes_no_closure() {
+    let lowered = l5_of(and_with_a_call_else);
+    // One function: the join of the `else` became a block of the frame, not a closure.
+    assert_eq!(lowered.matches("function ").count(), 1, "{lowered}");
+    assert!(!lowered.contains("closure v1"), "{lowered}");
+    // The `else` call is written once.
+    assert_eq!(lowered.matches("load-slot 2").count(), 1, "{lowered}");
+    // Both tests branch straight to the code of the `then` or the `else`: the only block with a parameter is the one where the
+    // `if` ends. Without the rewrite, the value of the `and` would also pass through a block parameter and be tested again.
+    let merges = lowered.lines().filter(|line| line.starts_with('b') && line.contains('(')).count();
+    assert_eq!(merges, 1, "{lowered}");
+}
+
+/// `(let ((x s3)) (if (and s0 s1 s2) x (s4 x)))` in tail position: a chain of `and`s whose `else` reads a local.
+fn and3_with_a_local_else<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    let inner = let_(vec![(2, slot(1))], when(var(2), slot(2), var(2)));
+    let test = let_(vec![(1, slot(0))], when(var(1), inner, var(1)));
+    let_(vec![(0, slot(3))], when(test, var(0), app(slot(4), vec![var(0)])))
+}
+
+#[test]
+fn a_chain_of_ands_shares_one_join_for_its_else() {
+    let lowered = l5_of(and3_with_a_local_else);
+    assert_eq!(lowered.matches("function ").count(), 1, "{lowered}");
+    assert_eq!(lowered.matches("load-slot 4").count(), 1, "{lowered}");
+    // In tail position nothing merges: each test branches to the `then` or to the one `else`.
+    let merges = lowered.lines().filter(|line| line.starts_with('b') && line.contains('(')).count();
+    assert_eq!(merges, 0, "{lowered}");
+}
+
+/// `(fixnum? v)`.
+fn is_fixnum<'gc>(v: u32) -> Core<'gc> {
+    prim(Prim::Intrinsic(ragwort_common_intrinsics::Intrinsic::IsFixnum), vec![var(v)])
+}
+
+/// `(let ((x s0) (y s1)) (if (and (fixnum? x) (fixnum? y)) (+ x y) (s2 x y)))`: the shape of a prelude procedure with a fast
+/// path for fixnums and a call for everything else.
+fn fixnum_fast_path<'gc>(_: &Mutation<'gc>) -> Core<'gc> {
+    let test = let_(vec![(2, is_fixnum(0))], when(var(2), is_fixnum(1), var(2)));
+    let_(vec![(0, slot(0)), (1, slot(1))], when(test, add(var(0), var(1)), app(slot(2), vec![var(0), var(1)])))
+}
+
+#[test]
+fn a_fixnum_fast_path_joins_its_slow_call() {
+    let lowered = l5_of(fixnum_fast_path);
+    assert_eq!(lowered.matches("function ").count(), 1, "{lowered}");
+    assert_eq!(lowered.matches("load-slot 2").count(), 1, "{lowered}");
+    let merges = lowered.lines().filter(|line| line.starts_with('b') && line.contains('(')).count();
+    assert_eq!(merges, 0, "{lowered}");
+}

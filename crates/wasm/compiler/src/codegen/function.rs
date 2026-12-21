@@ -1575,22 +1575,23 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         if let [first, second] = locals[..] {
             match intrinsic {
-                Intrinsic::Add | Intrinsic::FxAdd | Intrinsic::Sub | Intrinsic::FxSub => {
-                    let adds = matches!(intrinsic, Intrinsic::Add | Intrinsic::FxAdd);
+                Intrinsic::Add | Intrinsic::Sub => {
+                    let adds = matches!(intrinsic, Intrinsic::Add);
                     self.arithmetic(code, op, adds, first, second, into);
                     return;
                 }
-                Intrinsic::NumEq | Intrinsic::FxEq => return self.compare(code, op, Compare::Eq, first, second, into),
-                Intrinsic::Lt | Intrinsic::FxLt => return self.compare(code, op, Compare::Lt, first, second, into),
-                Intrinsic::Gt | Intrinsic::FxGt => return self.compare(code, op, Compare::Gt, first, second, into),
-                Intrinsic::Le | Intrinsic::FxLe => return self.compare(code, op, Compare::Le, first, second, into),
-                Intrinsic::Ge | Intrinsic::FxGe => return self.compare(code, op, Compare::Ge, first, second, into),
+                Intrinsic::NumEq => return self.compare(code, op, Compare::Eq, first, second, into),
+                Intrinsic::Lt => return self.compare(code, op, Compare::Lt, first, second, into),
+                Intrinsic::Gt => return self.compare(code, op, Compare::Gt, first, second, into),
+                Intrinsic::Le => return self.compare(code, op, Compare::Le, first, second, into),
+                Intrinsic::Ge => return self.compare(code, op, Compare::Ge, first, second, into),
                 Intrinsic::Eq => {
                     self.boolean(code, into);
                     code.local_get(first).local_get(second).i64_eq().select().local_set(into);
                     return;
                 }
-                Intrinsic::Mul | Intrinsic::FxMul => return self.multiply(code, op, first, second, into),
+                Intrinsic::Mul => return self.multiply(code, op, first, second, into),
+                Intrinsic::BitwiseAnd => return self.bit_and(code, op, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
                 Intrinsic::Cons => {
                     self.convention.paths.cons(code, first, second, &self.keep);
@@ -1670,6 +1671,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     return;
                 }
                 Intrinsic::VectorLength => return self.vector_length(code, op, only, into),
+                Intrinsic::CharToInteger => return self.char_to_integer(code, op, only, into),
                 _ => {}
             }
             // A type predicate that tests the kind alone reads no memory.
@@ -1801,6 +1803,32 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i32_const(ERR_NOT_FOUND).i32_eq().if_(BlockType::Empty);
         code.local_get(default).local_set(into);
         code.end().end();
+        self.raise_on_error(code, into);
+    }
+
+    /// Ands two fixnums inline, or calls intrinsic `op` when either is no fixnum. The tag bit of a fixnum is 0, so the and of
+    /// two fixnums is the fixnum of the and of their numbers.
+    fn bit_and(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
+        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
+        code.local_get(first).local_get(second).i64_and().br(1).end();
+        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
+        code.end().local_set(into);
+        self.raise_on_error(code, into);
+    }
+
+    /// Turns a character into the fixnum of its code point inline, or calls intrinsic `op` when `value` is no character. A
+    /// character is a constant whose ID has the character flag set and holds the code point below it.
+    fn char_to_integer(&mut self, code: &mut InstructionSink<'_>, op: u32, value: u32, into: u32) {
+        // The character U+0000: the constant tag in the low half and the character flag in the high half.
+        let base = Value::char('\0').to_bits();
+        let mask = base & !0xFFFF_FFFF | 0xFFFF_FFFF;
+        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.local_get(value).i64_const(mask as i64).i64_and().i64_const(base as i64).i64_ne().br_if(0);
+        // Taking the base away leaves the code point in the high half; shifting it down by 31 makes it a fixnum.
+        code.local_get(value).i64_const(base as i64).i64_sub().i64_const(31).i64_shr_u().br(1).end();
+        self.convention.paths.intrinsic_call(code, op, &[value], &self.keep);
+        code.end().local_set(into);
         self.raise_on_error(code, into);
     }
 

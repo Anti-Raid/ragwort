@@ -144,6 +144,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             local_funs: Logged::default(),
             shapes: HashMap::default(),
             lone_funcs: Logged::default(),
+            joins: HashSet::default(),
             known_pairs: Logged::default(),
             known_made: Logged::default(),
             known_structs: Logged::default(),
@@ -293,6 +294,9 @@ enum Frozen<'d, 'gc> {
 enum Arm<'s, 'd> {
     Raw(Id<'s>),
     If(Id<'d>, usize, usize),
+    /// A call of the join `Var` with no arguments: an `else` branch moved into a join, so that it is written once. See
+    /// [`Cp0::split_other`].
+    Join(Var),
 }
 
 #[derive(Clone, Copy)]
@@ -467,6 +471,9 @@ enum Task<'s, 'd, 'gc> {
     Received { held: Var, count: usize, body: Id<'s> },
     /// Binds the built join `join` of a `receive` around `end`, the end of its thunk, whose branches pass their values to the join.
     Joined { join: Var, count: usize, end: Id<'d> },
+    /// Binds the built function of a branch join (see [`Cp0::split_other`]), built before the `if` that calls it, as `join` around
+    /// that `if`.
+    BranchJoined(Var),
 }
 
 pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
@@ -498,6 +505,10 @@ pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     single_use: Logged<Var, (Fun<'s>, bool)>,
     /// Unassigned `let`-bound lambdas, as built. A call of one is integrated under a trial.
     local_funs: Logged<Var, Fun<'d>>,
+    /// Joins: unassigned `let`-bound lambdas of no parameters that are only called, with no arguments, as
+    /// [`Cp0::split_other`] makes them. A call of one stays a call, which contification makes a jump, and the join's `let`, `lambda`
+    /// and calls do not count toward a trial. A template keeps a join, so an expansion of the template meets it here.
+    joins: HashSet<Var>,
     /// Interned table shapes for constant-key table literals, keyed by key value bits.
     shapes: HashMap<Vec<u64>, Value<'gc>>,
     /// Single-reference unassigned lambda bindings `(fun, let_frame)` whose body can be moved directly (see [`Cp0::taken`]).
@@ -728,6 +739,14 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let binds = self.out.list([Bind::Val(join, code)]);
                 self.out.add(Node::Let(binds, passed))
             }
+            Task::BranchJoined(join) => {
+                let body = self.pop();
+                let code = self.pop();
+                let binds = self.out.list([Bind::Val(join, code)]);
+                // The `let` and the join's `lambda` become a block of the frame, not code: they do not count toward a trial.
+                self.uncount(2);
+                self.out.add(Node::Let(binds, body))
+            }
             Task::Val(var) => {
                 let init = self.pop();
                 return self.bound(var, init);
@@ -948,10 +967,27 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
     }
 
+    /// Takes `nodes` nodes just built off the score of the innermost trial, if one is open.
+    fn uncount(&mut self, nodes: usize) {
+        if let Some(trial) = self.trials.last_mut() {
+            trial.uncounted += nodes;
+        }
+    }
+
     fn arm(&mut self, arm: usize, then: &mut Vec<Task<'s, 'd, 'gc>>) {
         match self.arms[arm] {
             Arm::Raw(expr) => then.push(Task::Expr(expr)),
             Arm::If(test, consequent, other) => self.simplify_if(test, consequent, other, then),
+            Arm::Join(join) => {
+                let function = self.out.add(Node::Ref(join));
+                let args = self.out.list([]);
+                // The join runs the branch, which may change module variables, as any call may.
+                self.slot_derived.clear();
+                let call = self.out.add(Node::App(function, args));
+                // A call of a join is a jump: it does not count toward a trial.
+                self.uncount(2);
+                then.push(Task::Push(call));
+            }
         }
     }
 

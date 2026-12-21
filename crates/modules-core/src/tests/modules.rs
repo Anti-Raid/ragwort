@@ -573,7 +573,7 @@ fn a_branch_on_a_comparison_with_a_small_integer_takes_it_as_a_constant() {
     let mut arena = arena();
     let ops = closure_ops(&mut arena, "below", "(define (f x) (if (< x 100) 'yes 'no))");
     assert!(ops.contains("BranchCmpImm { a: 1, imm: 100, compare: Lt") && !ops.contains("LoadConst { dst: 2, value: 100"), "{ops}");
-    let ops = closure_ops(&mut arena, "fixnum", "(define (f x) (if (fx>= x -7) 'yes 'no))");
+    let ops = closure_ops(&mut arena, "fixnum", "(define (f x) (if (rg/intr fx>= x -7) 'yes 'no))");
     assert!(ops.contains("imm: -7, compare: FxGe"), "{ops}");
     // A constant that needs more than 16 bits, a constant first operand, and a test whose result is also a value keep the general forms.
     for text in ["(define (f x) (if (< x 40000) 'yes 'no))", "(define (f x) (if (< 100 x) 'yes 'no))", "(define (f x) (let ((small (< x 100))) (if small small x)))"] {
@@ -785,7 +785,7 @@ fn loops_start_without_moves() {
     let mut arena = arena();
     let text = "(provide sum count)
                 (define (sum v) (let ([total 0]) (vector-for-each (lambda (x) (set! total (+ total x))) v) total))
-                (define (count s) (let ([n 0]) (string-for-each (lambda (c) (when (char=? c #\\a) (set! n (+ n 1)))) s) n))";
+                (define (count s) (let ([n 0]) (string-for-each (lambda (c) (when (eq? c #\\a) (set! n (+ n 1)))) s) n))";
     let ops = closure_ops(&mut arena, "moves", text);
     // Each procedure has one backward branch, to the start of its loop.
     assert_eq!((count(&ops, "Move"), count(&ops, "Move2"), count(&ops, "Jump")), (0, 0, 0), "{ops}");

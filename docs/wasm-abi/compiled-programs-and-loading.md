@@ -226,7 +226,10 @@ raise that left it.
 compiled code makes next; the error object then names them, as the bytecode back end's does. `gc_error_who` and
 `gc_error_irritants` read them as `error-object-who` and `error-object-irritants` do. `gc_car` and `gc_cdr`, the slow paths of compiled code's
 inline `car` and `cdr`, keep their blame the same way: a `car` of a value that is no pair raises an error that names `car` and
-the value.
+the value. A spread intrinsic call (`gc_intrinsic_apply`) keeps the elements of its last argument as irritants, not the list. An
+intrinsic that runs for its first argument, such as `wrong-type`, is blamed on that argument when it is a symbol, or a pair
+whose head is one: `(wrong-type 'cadr x)` raises an error that names `cadr` with `x` as its irritant. Library procedures
+written in Scheme raise their argument faults this way.
 
 **`debug-info` and `debug-traceback`.** Compiled code calls `gc_debug(kind, count, site)` with the request's arguments below `sp`,
 as for `gc_intrinsic`. `kind` has bit 0 for `debug-traceback`, bit 1 for a request in tail position, and bit 2 for a spread request,

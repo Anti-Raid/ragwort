@@ -165,6 +165,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             // A call of a local procedure is integrated under a trial. The wrappers apply to what the trial builds.
             Node::Ref(var)
                 if self.passes.contains(Cp0Passes::INLINE)
+                    && !self.joins.contains(&var)
                     && let Some(&fun) = self.local_funs.get(&var)
                     && self.out.chosen(fun, args.len()).is_some() =>
             {
@@ -176,6 +177,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 return then.extend(wraps.into_iter().rev());
             }
             _ => {
+                // A call of a join is a jump: it does not count toward a trial.
+                if matches!(self.out[function], Node::Ref(var) if self.joins.contains(&var)) {
+                    self.uncount(2);
+                }
                 let args = self.out.list(args);
                 self.slot_derived.clear();
                 self.out.add(Node::App(function, args))

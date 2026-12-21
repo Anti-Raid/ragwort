@@ -20,11 +20,53 @@
 (define char? (lambda (x) (rg/intr char? x)))
 (define char->integer (lambda (c) (rg/intr char->integer c)))
 (define integer->char (lambda (n) (rg/intr integer->char n)))
-(define char=? (lambda (c . cs) (rg/intr/apply char=? c cs)))
-(define char<? (lambda (c . cs) (rg/intr/apply char<? c cs)))
-(define char>? (lambda (c . cs) (rg/intr/apply char>? c cs)))
-(define char<=? (lambda (c . cs) (rg/intr/apply char<=? c cs)))
-(define char>=? (lambda (c . cs) (rg/intr/apply char>=? c cs)))
+; The comparisons of two characters run here. Any other call, and a call with a non-character, takes the intrinsic, which keeps
+; its results and errors.
+(define char=?
+  (case-lambda
+    ((a b)
+     (if (rg/intr char? a)
+         (if (rg/intr char? b)
+             (rg/intr eq? a b)
+             (rg/intr char=? a b))
+         (rg/intr char=? a b)))
+    ((a . cs) (rg/intr/apply char=? a cs))))
+(define char<?
+  (case-lambda
+    ((a b)
+     (if (rg/intr char? a)
+         (if (rg/intr char? b)
+             (rg/intr < (rg/intr char->integer a) (rg/intr char->integer b))
+             (rg/intr char<? a b))
+         (rg/intr char<? a b)))
+    ((a . cs) (rg/intr/apply char<? a cs))))
+(define char>?
+  (case-lambda
+    ((a b)
+     (if (rg/intr char? a)
+         (if (rg/intr char? b)
+             (rg/intr > (rg/intr char->integer a) (rg/intr char->integer b))
+             (rg/intr char>? a b))
+         (rg/intr char>? a b)))
+    ((a . cs) (rg/intr/apply char>? a cs))))
+(define char<=?
+  (case-lambda
+    ((a b)
+     (if (rg/intr char? a)
+         (if (rg/intr char? b)
+             (rg/intr <= (rg/intr char->integer a) (rg/intr char->integer b))
+             (rg/intr char<=? a b))
+         (rg/intr char<=? a b)))
+    ((a . cs) (rg/intr/apply char<=? a cs))))
+(define char>=?
+  (case-lambda
+    ((a b)
+     (if (rg/intr char? a)
+         (if (rg/intr char? b)
+             (rg/intr >= (rg/intr char->integer a) (rg/intr char->integer b))
+             (rg/intr char>=? a b))
+         (rg/intr char>=? a b)))
+    ((a . cs) (rg/intr/apply char>=? a cs))))
 
 ; More procedures on characters and strings, beyond the basic ones above.
 (define char-alphabetic? (lambda (c) (rg/intr char-alphabetic? c)))
@@ -80,7 +122,9 @@
   (letrec ((map1 (lambda (f xs)
                     (if (rg/intr null? xs) '() (rg/intr cons (f (rg/intr car xs)) (map1 f (rg/intr cdr xs))))))
             (any-null? (lambda (ls)
-                         (if (rg/intr null? ls) #f (if (rg/intr null? (rg/intr car ls)) #t (any-null? (rg/intr cdr ls))))))
+                         (cond ((rg/intr null? ls) #f)
+                               ((rg/intr null? (rg/intr car ls)) #t)
+                               (else (any-null? (rg/intr cdr ls))))))
             (cars (lambda (ls) (map1 (lambda (l) (rg/intr car l)) ls)))
             (cdrs (lambda (ls) (map1 (lambda (l) (rg/intr cdr l)) ls)))
             (mapn (lambda (f ls)
@@ -105,7 +149,9 @@
   (letrec ((map1 (lambda (f xs)
                     (if (rg/intr null? xs) '() (rg/intr cons (f (rg/intr car xs)) (map1 f (rg/intr cdr xs))))))
             (any-null? (lambda (ls)
-                         (if (rg/intr null? ls) #f (if (rg/intr null? (rg/intr car ls)) #t (any-null? (rg/intr cdr ls))))))
+                         (cond ((rg/intr null? ls) #f)
+                               ((rg/intr null? (rg/intr car ls)) #t)
+                               (else (any-null? (rg/intr cdr ls))))))
             (cars (lambda (ls) (map1 (lambda (l) (rg/intr car l)) ls)))
             (cdrs (lambda (ls) (map1 (lambda (l) (rg/intr cdr l)) ls)))
             (eachn (lambda (f ls)

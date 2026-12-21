@@ -1371,7 +1371,6 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         "scheme/core",
         "scheme/list",
         "scheme/number",
-        "scheme/fixnum",
         "scheme/string",
         "scheme/vector",
         "scheme/bytevector",
@@ -1391,7 +1390,7 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
     }
 
     let program_src = r#"
-        (require "scheme/core" "scheme/list" "scheme/number" "scheme/fixnum"
+        (require "scheme/core" "scheme/list" "scheme/number"
                  "scheme/string" "scheme/vector" "scheme/bytevector" "scheme/table"
                  "scheme/error" "scheme/cont" "scheme/dynamic-wind" "scheme/coro" "scheme/weak")
 
@@ -1515,27 +1514,12 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
 }
 
 /// Proves that `Interface::by_slot` keeps `Export::inline` intact so `cp0` inlines cross-module calls to
-/// Wasm-compiled prelude libraries (such as `+`, `-`, `*`, `<`, `car`, `cdr`, `cons`, `null?`, `map`), leaving
-/// zero `module-ref` references to those libraries when all calls are direct, while still supporting first-class
-/// use of those same imports via `module-ref`.
+/// Wasm-compiled prelude libraries (such as `+`, `-`, `*`, `<`, `car`, `cdr`, `cons`, `null?`, `map`), while still supporting
+/// first-class use of those same imports via `module-ref`. The libraries and programs compile inside the runtime
+/// (`gc_load_module`), because `scheme/list` defines a procedural macro, which only the runtime runs. An inlined `cadr` shows as
+/// an `[inlined]` frame of `scheme/list` in the traceback of its fault.
 #[test]
 fn wasm_inlines_cross_module_prelude_calls() {
-    use std::collections::HashMap;
-
-    use ragwort_wasm_compiler::codegen::Constant;
-
-    struct MapResolver<'gc>(HashMap<&'static str, ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>>);
-    impl<'gc> ragwort_common_front::module::Resolver<'gc> for MapResolver<'gc> {
-        fn resolve(
-            &mut self,
-            _mc: &Mutation<'gc>,
-            name: &str,
-            _from: Value<'gc>,
-        ) -> Option<ragwort_common_types::gc::Gc<'gc, ragwort_common_core::objects::Module>> {
-            self.0.get(name).copied()
-        }
-    }
-
     const LIBS: &[&str] = &["scheme/core", "scheme/number", "scheme/list"];
 
     // All calls to scheme/number and scheme/list here are direct and should inline completely.
@@ -1563,72 +1547,64 @@ fn wasm_inlines_cross_module_prelude_calls() {
         (apply-op + (list 1 2 3 4 5 6 7 8 9 10))
     "#;
 
-    let engine = &test_engine().0;
+    // A direct call of `cadr` on a non-pair: the fault's traceback names `cadr` of scheme/list as an inlined frame.
+    let fault_src = r#"
+        (require "scheme/list")
+
+        (define (second x) (cadr x))
+        (second 5)
+    "#;
+
     let mut runtime = test_runtime(64 << 20, HostDispatch::NONE);
+    let (direct, first_class, rendered) = runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, 50_000_000);
+            let mut result = [0];
+            session.instance().call(Export::MakeTable, &[], &mut result).expect("gc_make_table");
+            // Every call below may collect, so the table goes to a root slot at once.
+            let libraries = result[0];
+            let _held = rooted(session, libraries);
 
-    Arena::new(1 << 26, 0).mutate(|mc| {
-        let symbols = Symbols::with_seed(mc, 1).expect("room for symbols");
-        let mut wasm_mods = MapResolver(HashMap::new());
-
-        for &name in LIBS {
-            let text = ragwort_scheme::MODULES.iter().find(|&&(n, _)| n == name).map(|&(_, s)| s).expect("prelude library");
-            let session = SyntaxSession::new(mc, text).expect("syntax");
-            let files = [&session];
-            let src = Source { name, callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-            let backend = Wasm::<Wasmtime>::linking();
-            let wasm_loaded = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles library");
-            let linked = backend.finish_module().expect("linked library");
-            let wasm_mod = runtime.make_module(wasm_loaded.module.items(mc).len() as u32).expect("wasm module");
-            runtime.register_library(name, &wasm_mod);
-            let loaded = runtime.load_linked(engine, &linked, &wasm_mod).expect("library loads");
-            for prog in &loaded {
-                let res = run_wasm(&mut runtime, prog);
-                assert!(!matches!(res, Seen::Raised(_)), "library {name} raised: {res:?}");
+            for &name in LIBS {
+                let text = ragwort_scheme::MODULES.iter().find(|&&(n, _)| n == name).map(|&(_, s)| s).expect("prelude library");
+                // The key is made before the load: from the load's result to the table write nothing else allocates.
+                let key = kept_string(session, name);
+                let (ok, pair) = load_module_in(session, name, text, libraries)
+                    .unwrap_or_else(|status| panic!("Wasm gc_load_module failed on {name} with status {status}"));
+                assert!(ok, "library {name} raised");
+                session.instance().call(Export::VectorRef, &[pair, 0], &mut result).expect("gc_vector_ref");
+                let module = result[0];
+                session.instance().call(Export::TableSet, &[libraries, key, module], &mut result).expect("gc_table_set");
             }
-            wasm_mods.0.insert(name, wasm_loaded.module);
-        }
 
-        // Direct calls: zero `Constant::Module("scheme/number" | "scheme/list")` should remain!
-        let session = SyntaxSession::new(mc, direct_src).expect("syntax");
-        let files = [&session];
-        let src = Source { name: "direct", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let backend = Wasm::<Wasmtime>::linking();
-        let loaded_mod = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles direct");
-        let linked = backend.finish_module().expect("linked direct");
-        for (i, form) in linked.forms.iter().enumerate() {
-            for constant in &form.constants {
-                if let Constant::Module(name) = constant {
-                    assert!(
-                        name != "scheme/number" && name != "scheme/list",
-                        "direct form {i} unexpectedly kept a module-ref to {name:?}: {:?}",
-                        form.constants
-                    );
-                }
-            }
-        }
-        let wasm_mod = runtime.make_module(loaded_mod.module.items(mc).len() as u32).expect("direct module");
-        let loaded = runtime.load_linked(engine, &linked, &wasm_mod).expect("direct loads");
-        let mut out = Seen::Other;
-        for prog in &loaded {
-            out = run_wasm(&mut runtime, prog);
-        }
-        assert_eq!(out, Seen::Fixnum(385));
+            let (ok, pair) = load_module_in(session, "direct", direct_src, libraries).expect("Wasm compiles direct");
+            assert!(ok, "direct raised");
+            session.instance().call(Export::VectorRef, &[pair, 1], &mut result).expect("gc_vector_ref");
+            let direct = seen_bits(result[0]);
 
-        // First-class import value (`+` passed to a higher-order function) still works via `module-ref`.
-        let session = SyntaxSession::new(mc, first_class_src).expect("syntax");
-        let files = [&session];
-        let src = Source { name: "first-class", callable: Callable::NONE, printer: None, files: &files, implicit: &[] };
-        let backend = Wasm::<Wasmtime>::linking();
-        let loaded_mod = load_with(mc, symbols, &src, &mut wasm_mods, &backend).expect("Wasm compiles first-class");
-        let linked = backend.finish_module().expect("linked first-class");
-        let wasm_mod = runtime.make_module(loaded_mod.module.items(mc).len() as u32).expect("first-class module");
-        let loaded = runtime.load_linked(engine, &linked, &wasm_mod).expect("first-class loads");
-        let mut out = Seen::Other;
-        for prog in &loaded {
-            out = run_wasm(&mut runtime, prog);
-        }
-        assert_eq!(out, Seen::Fixnum(55));
-    });
+            let (ok, pair) = load_module_in(session, "first-class", first_class_src, libraries).expect("Wasm compiles first-class");
+            assert!(ok, "first-class raised");
+            session.instance().call(Export::VectorRef, &[pair, 1], &mut result).expect("gc_vector_ref");
+            let first_class = seen_bits(result[0]);
+
+            let (ok, raised) = load_module_in(session, "fault", fault_src, libraries).expect("Wasm compiles fault");
+            assert!(!ok, "fault did not raise");
+            session.instance().call(Export::RenderError, &[raised, 1 << 16], &mut result).expect("gc_render_error");
+            let rendered = session
+                .with_cx(|cx| {
+                    let value = cx.value_from_bits(result[0]);
+                    ragwort_common_core::host::HostCx::as_string(cx, value)
+                })
+                .expect("the text reads")
+                .expect("a string");
+            (direct, first_class, rendered)
+        })
+        .expect("a step");
+
+    assert_eq!(direct, Seen::Fixnum(385));
+    assert_eq!(first_class, Seen::Fixnum(55));
+    assert!(rendered.starts_with("error: cadr: wrong type of argument: 5"), "the fault names cadr: {rendered}");
+    assert!(rendered.contains("in cadr [inlined] (scheme/list:"), "cadr is inlined from scheme/list: {rendered}");
 }
 
 /// Holds `bits` in a root slot until the handle drops.

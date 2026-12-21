@@ -51,6 +51,8 @@ impl ControlArea {
     ) -> Result<Value<'gc>, Fault> {
         match op {
             Intrinsic::ErrorObjectKind | Intrinsic::ErrorObjectMessage | Intrinsic::MakeError => Self::run_condition(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::FailWrongType => Err(Fault::WrongType),
+            Intrinsic::FailOutOfRange => Err(Fault::OutOfRange),
             Intrinsic::Values | Intrinsic::Taken | Intrinsic::IsContinuation | Intrinsic::IsCoroutine | Intrinsic::IsProcedure | Intrinsic::IsErrorObject => Self::control::<B>(op, cx.mc, operands),
             _ => Err(Fault::Malformed),
         }

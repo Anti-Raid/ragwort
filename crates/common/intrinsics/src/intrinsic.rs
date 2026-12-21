@@ -730,6 +730,12 @@ pub enum Intrinsic {
     /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
     /// containing `message` and optional `irritants`, raised by standard `error`.
     #[op("make-error", ragwort_common_core::arity::Shape::at_least(1), TRUTHY)] MakeError,
+    /// `(wrong-type who arg ...)`: always fails with [`Fault::WrongType`](crate::Fault::WrongType), blamed on `who` with the
+    /// `arg`s as irritants. Library procedures written in Scheme raise their argument faults with it, so a fault names them as
+    /// it named the intrinsic they replace.
+    #[op("wrong-type", ragwort_common_core::arity::Shape::at_least(1), FOR_FIRST)] FailWrongType,
+    /// `(out-of-range who arg ...)`: as `wrong-type`, with [`Fault::OutOfRange`](crate::Fault::OutOfRange).
+    #[op("out-of-range", ragwort_common_core::arity::Shape::at_least(1), FOR_FIRST)] FailOutOfRange,
     /// `(error-object-message c)`: returns the error message string from condition `c`, or a
     /// descriptive textual representation of the fault kind for VM-generated faults.
     #[op("error-object-message", 1, TRUTHY)] ErrorObjectMessage,

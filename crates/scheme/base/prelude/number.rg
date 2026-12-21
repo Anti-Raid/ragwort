@@ -41,11 +41,9 @@
 ; A negative `count` is passed to `bit-field`, which raises the range error.
 (define logical-shift-left
   (lambda (n count width)
-    (if (rg/intr >= count width)
-         (rg/intr bit-field (rg/intr bit-field n count count) width width)
-         (if (rg/intr < count 0)
-              (rg/intr bit-field n count width)
-              (rg/intr arithmetic-shift (rg/intr bit-field n 0 (rg/intr - width count)) count)))))
+    (cond ((rg/intr >= count width) (rg/intr bit-field (rg/intr bit-field n count count) width width))
+          ((rg/intr < count 0) (rg/intr bit-field n count width))
+          (else (rg/intr arithmetic-shift (rg/intr bit-field n 0 (rg/intr - width count)) count)))))
 (define bit-field-replace (lambda (dest source start end) (rg/intr bit-field-replace dest source start end)))
 (define add1 (lambda (z) (rg/intr + z 1)))
 (define sub1 (lambda (z) (rg/intr + z -1)))
@@ -63,14 +61,88 @@
 (define nan? (lambda (z) (rg/intr nan? z)))
 (define infinite? (lambda (z) (rg/intr infinite? z)))
 (define finite? (lambda (z) (rg/intr finite? z)))
-(define zero? (lambda (z) (rg/intr zero? z)))
+; `zero?`, `odd?`, `even?`, `abs`, `max` and `min` handle fixnums here, so a call on fixnums needs no intrinsic. Other numbers
+; take the intrinsic, which keeps its results and errors.
+(define zero?
+  (lambda (z)
+    (cond ((rg/intr fixnum? z) (rg/intr eq? z 0))
+          ((rg/intr number? z) (rg/intr = z 0))
+          (else (rg/intr wrong-type 'zero? z)))))
 (define positive? (lambda (x) (rg/intr positive? x)))
 (define negative? (lambda (x) (rg/intr negative? x)))
-(define odd? (lambda (n) (rg/intr odd? n)))
-(define even? (lambda (n) (rg/intr even? n)))
-(define max (lambda (x . xs) (rg/intr/apply max x xs)))
-(define min (lambda (x . xs) (rg/intr/apply min x xs)))
-(define abs (lambda (x) (rg/intr abs x)))
+(define odd?
+  (lambda (n)
+    (if (rg/intr fixnum? n)
+        (rg/intr eq? (rg/intr bitwise-and n 1) 1)
+        (rg/intr odd? n))))
+(define even?
+  (lambda (n)
+    (if (rg/intr fixnum? n)
+        (rg/intr eq? (rg/intr bitwise-and n 1) 0)
+        (rg/intr even? n))))
+(define max
+  (case-lambda
+    ((x)
+     (if (rg/intr fixnum? x)
+         x
+         (rg/intr max x)))
+    ((x y)
+     (if (rg/intr fixnum? x)
+         (if (rg/intr fixnum? y)
+             (if (rg/intr < x y)
+                 y
+                 x)
+             (rg/intr max x y))
+         (rg/intr max x y)))
+    ((x y z)
+     (if (rg/intr fixnum? x)
+         (if (rg/intr fixnum? y)
+             (if (rg/intr fixnum? z)
+                 (let ((xy (if (rg/intr < x y)
+                               y
+                               x)))
+                   (if (rg/intr < xy z)
+                       z
+                       xy))
+                 (rg/intr max x y z))
+             (rg/intr max x y z))
+         (rg/intr max x y z)))
+    ((x . xs) (rg/intr/apply max x xs))))
+(define min
+  (case-lambda
+    ((x)
+     (if (rg/intr fixnum? x)
+         x
+         (rg/intr min x)))
+    ((x y)
+     (if (rg/intr fixnum? x)
+         (if (rg/intr fixnum? y)
+             (if (rg/intr < y x)
+                 y
+                 x)
+             (rg/intr min x y))
+         (rg/intr min x y)))
+    ((x y z)
+     (if (rg/intr fixnum? x)
+         (if (rg/intr fixnum? y)
+             (if (rg/intr fixnum? z)
+                 (let ((xy (if (rg/intr < y x)
+                               y
+                               x)))
+                   (if (rg/intr < z xy)
+                       z
+                       xy))
+                 (rg/intr min x y z))
+             (rg/intr min x y z))
+         (rg/intr min x y z)))
+    ((x . xs) (rg/intr/apply min x xs))))
+(define abs
+  (lambda (x)
+    (if (rg/intr fixnum? x)
+        (if (rg/intr < x 0)
+            (rg/intr - 0 x)
+            x)
+        (rg/intr abs x))))
 (define gcd (lambda ns (rg/intr/apply gcd ns)))
 (define lcm (lambda ns (rg/intr/apply lcm ns)))
 (define numerator (lambda (x) (rg/intr numerator x)))

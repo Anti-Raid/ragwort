@@ -42,6 +42,26 @@ fn note_origin(op: u32, arguments: &[Cell<u64>]) {
     LAST_ORIGIN.with(|last| *last.borrow_mut() = origin);
 }
 
+/// Notes that spread intrinsic `op` failed on the argument bits `arguments`, whose last is a list: its elements are noted in its
+/// place, so the irritants are the arguments that the intrinsic got, as on the VM. A list that ends improperly stops there.
+fn note_spread_origin<'gc>(mc: &Mutation<'gc>, op: u32, arguments: &[Cell<u64>]) {
+    let Some((last, leading)) = arguments.split_last() else {
+        note_origin(op, arguments);
+        return;
+    };
+    let mut bits = Vec::with_capacity(arguments.len());
+    for argument in leading {
+        bits.push(argument.get());
+    }
+    let mut tail = Value::from_bits(last.get());
+    while let Some(pair) = Pair::of(tail) {
+        bits.push(pair.head(mc).to_bits());
+        tail = pair.tail(mc);
+    }
+    let origin = u16::try_from(op).ok().map(|op| (op, bits));
+    LAST_ORIGIN.with(|origin_cell| *origin_cell.borrow_mut() = origin);
+}
+
 /// Notes that `intrinsic`, which compiled code runs inline with a runtime call as its slow path, failed with `fault` on the
 /// argument bits `arguments`, as a failed call of [`intrinsic`] notes it. The error object that compiled code raises next then
 /// blames it, as the VM's does.
@@ -222,7 +242,7 @@ impl Runtime {
                     if result.is_err()
                         && let Some(arguments) = segment.item_slots::<slot::u64>(mc).words().get(first..first + count)
                     {
-                        note_origin(op, arguments);
+                        note_spread_origin(mc, op, arguments);
                     }
                     result
                 }
