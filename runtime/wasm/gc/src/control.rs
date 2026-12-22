@@ -221,6 +221,7 @@ fn handle_hash(value: &HostHandle) -> u64 {
 pub fn make_external(kind_id: u32, handle: u64) -> u64 {
     with_mutation_u64(|mc| {
         room(mc, SMALL)?;
+        crate::hosted::ready_for_handle(mc, 0)?;
         let made = ExternalRefs::new(mc).make(&HOST, HostHandle { kind_id, handle }, 0, Value::NULL).map_err(code)?;
         Ok(made.value(mc))
     })

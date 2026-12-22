@@ -61,7 +61,7 @@ use std::cell::{Ref, RefCell};
 
 use crate::Error;
 use crate::cache::{self, CACHE_LIMIT, Ring, UNLIMITED};
-use crate::gc::{Gc, Mutation, OutOfMemory, Slots, Value};
+use crate::gc::{Arena, Gc, Mutation, OutOfMemory, Slots, Value};
 use crate::objects::{self, Data, ExternVectorFields, ImmutableVectorFields, VectorFields};
 pub use crate::table::Refused;
 
@@ -552,6 +552,11 @@ pub struct Vectors<'a, 'gc> {
 }
 
 impl<'a, 'gc> Vectors<'a, 'gc> {
+    /// Registers the mutable vector's object type on `arena`, so compiled code can allocate vectors inline before Rust does.
+    pub fn register(arena: &mut Arena) -> Result<(), OutOfMemory> {
+        arena.register::<objects::Vector>()
+    }
+
     /// Returns the bytes that a new vector of `len` items takes from the budget.
     pub const fn room(len: usize) -> usize {
         crate::gc::room_for_words(len.saturating_add(1))

@@ -1244,35 +1244,18 @@ pub fn call_target(procedure: u64, count: u32) -> i32 {
 /// - `-2`: refused fault (raise via `gc_raise_fault(-1)`)
 pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
     with_arena_mut(-i64::from(crate::ERR_NOT_INITIALIZED), |rt| {
-        let Runtime { arena, .. } = rt;
-        let result = arena.mutate(|mc| {
-            let mut count = 0;
-            let mut at = Value::from_bits(arguments);
-            while let Some(cell) = Pair::of(at) {
-                mc.spend_work(1).map_err(code)?;
-                count += 1;
-                at = cell.tail(mc);
-            }
-            if at != Value::NULL {
-                return Ok(i64::from(refuse(Fault::ImproperList)));
-            }
-            Ok(match resolve_target(mc, Value::from_bits(procedure), count) {
+        rt.arena.mutate(|mc| {
+            set_last_error(OK);
+            let Some(length) = Pairs::new(mc).list_len(Value::from_bits(arguments)) else {
+                return i64::from(refuse(Fault::ImproperList));
+            };
+            let count = usize::try_from(length).unwrap_or(usize::MAX);
+            match resolve_target(mc, Value::from_bits(procedure), count) {
                 Target::Function(func_idx, takes) => pack_apply_target(func_idx, takes),
                 Target::Continuation => -1,
                 Target::Refused(fault) => i64::from(refuse_call(fault, procedure, count)),
-            })
-        });
-        match result {
-            Ok(target) => {
-                set_last_error(OK);
-                target
             }
-            // Running out of work while walking the list is the fault that `raise_fault` then reports.
-            Err(error) => {
-                set_last_error(OK);
-                i64::from(refuse(status_fault(error)))
-            }
-        }
+        })
     })
 }
 

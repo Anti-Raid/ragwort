@@ -341,3 +341,29 @@ fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines()
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
+
+#[test]
+fn a_call_that_runs_out_of_memory_pays_for_the_collection_of_its_second_try() {
+    assert_eq!(gc_init(8 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    // 100,000 live pairs, which each collection traces.
+    let mut list = Value::NULL.to_bits();
+    for item in 0..100_000 {
+        list = gc_cons(fix(item), list);
+        assert_ne!(list, ERROR_SENTINEL);
+        set_root(0, list);
+    }
+    // Ten times the limit never fits.
+    let len: u32 = 10 << 20;
+    assert_eq!(gc_set_work(u64::MAX / 4), OK);
+    let before = gc_work_left();
+    assert_eq!(call("make-vector", &[fix(i64::from(len)), fix(0)]), ERROR_SENTINEL);
+    assert_eq!(last_fault(), Some(kind_name(Fault::OutOfMemory)));
+    let paid = before - gc_work_left() - 2 * u64::from(len);
+    assert!(paid >= 100_000 * 24, "paid only {paid} for the collection");
+    // An allowance that covers the first try alone runs out.
+    assert_eq!(gc_set_work(u64::from(len) + 1000), OK);
+    assert_eq!(call("make-vector", &[fix(i64::from(len)), fix(0)]), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
+    gc_reset();
+}

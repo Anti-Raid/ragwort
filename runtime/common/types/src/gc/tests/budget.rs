@@ -722,6 +722,28 @@ fn live_data_dropped_near_the_limit_inside_a_held_step_is_collected() {
     arena.end_step().expect("the step ends");
 }
 
+/// A large object takes the pages that a collection inside the step freed, also when they join the pages never used. Wasm memory
+/// never shrinks, so it should not grow for that object.
+#[test]
+fn a_large_object_reuses_the_last_pages_that_a_held_step_freed() {
+    let mut arena = Arena::new(16 << 20, 1);
+    arena.begin_step().expect("a fresh arena starts a step");
+    arena.open_step();
+    let small = arena.mutate(|mc| {
+        for _ in 0..100_000 {
+            Pair::new(mc, Value::NULL, Value::NULL).expect("room for a pair");
+        }
+        assert!(mc.collect_in_held_step());
+        mc.heap.m.high_water.get()
+    });
+    // Twice the pages of the pairs, so they fit only together with new ones.
+    let bytes = 2 * small * PAGE * 8;
+    arena.mutate(|mc| crate::bytevector::Bytevectors::new(mc).from_slice(&vec![1; bytes]).map(|_| ()).expect("room for the bytes"));
+    let high = arena.meta.high_water.get();
+    assert!(high < small * 5 / 2, "{high} pages used, {small} before");
+    arena.close_step();
+}
+
 #[test]
 fn a_held_step_collects_only_directly_inside_it_and_keeps_kept_values() {
     let mut arena = Arena::new(1 << 22, 1);

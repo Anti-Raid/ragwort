@@ -73,7 +73,7 @@ is. The loader reads `#<void>` for it from the program vector, makes every const
 The code stores values only where a call may collect, and only on that call's path:
 
 - `gc_intrinsic`, including a spread intrinsic call (`gc_stack_spread`, then `gc_intrinsic`): the values go just below the arguments, with one check for room.
-- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`) and of inline table reads (`gc_table_get_hinted`). The fast paths store nothing.
+- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, and `gc_intrinsic` for vectors and structs) and of inline table reads (`gc_table_get_hinted`). The fast paths store nothing.
 - `gc_make_case_closure`, `gc_running`, `gc_make_coroutine` and `gc_error_irritants`.
 - Each call of a native function, whose own calls may collect.
 - The conses that build a list of arguments or values: the procedure and the values not yet in the list are kept around all of them.

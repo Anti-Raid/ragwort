@@ -31,12 +31,14 @@ The call may be skipped when:
 
 Otherwise the call is needed: it sets the card bit and, while a major collection marks, marks the value. Their addresses stay the same until `gc_init` or `gc_reset`, so code loads them once after either. `ragwort-wasm-inline` emits this sequence (`FastPaths::write_barrier`).
 
-**Inline bump-pointer allocation.** Compiled code may allocate fixed-size pre-registered objects (`Pair`, `Box`, `WasmWinder`, and `WasmClosure` with up to `MAX_INLINE_UPVALUES` slots) without calling the runtime when:
+**Inline bump-pointer allocation.** Compiled code may allocate these pre-registered objects without calling the runtime: `Pair`, `Box`, `WasmWinder`, `WasmClosure` with up to `MAX_INLINE_UPVALUES` slots, and a mutable `Vector` or a `Struct` with up to `MAX_INLINE_ITEMS` items. It may do so when:
 
 1. the marking flag at `gc_marking_addr()` is 0 (during `Phase::Marking`, new objects must be colored marked by the runtime); and
 2. `cursor + size <= end` in the 12-byte bump window at `gc_alloc_window()` (`ALLOC_CURSOR`, `ALLOC_END`, `ALLOC_YOUNG`, all little-endian `u32`s), where `size = 1 + fields + items` words.
 
-The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`). `gc_init` pre-registers those four descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`).
+The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`), or for a vector or a struct to `gc_intrinsic` with `vector` or `make-struct`. `gc_init` pre-registers those six descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`, `make_vector`, `make_struct`).
+
+A struct is made inline only if its type is a struct type object whose `struct_type.field_count` word is the number of field values given. Its `struct.kind` word is the word index of the type. In any other case `make-struct` runs, and raises.
 
 ### 4.12 Inline table reads
 

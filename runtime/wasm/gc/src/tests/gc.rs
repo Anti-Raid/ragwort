@@ -1099,3 +1099,47 @@ fn every_export_clears_the_last_error_word_and_a_failure_sets_it() {
     assert_eq!(crate::last_error(), OK as u32);
     gc_reset();
 }
+
+/// Makes a value of the kind `case` from the first `len` bytes of the scratch buffer.
+fn from_scratch(case: &str, len: u32) -> u64 {
+    match case {
+        "string" => gc_string_from_scratch(len),
+        "symbol" => gc_intern_from_scratch(len),
+        _ => gc_bytevector_from_scratch(len, 0),
+    }
+}
+
+#[test]
+fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
+    const LARGE: u32 = 7000 << 10;
+    for case in ["string", "symbol", "bytevector"] {
+        assert_eq!(gc_init(8 << 20, 1), OK);
+        assert_eq!(gc_begin_step(), OK);
+        assert_ne!(gc_scratch_reserve(LARGE), 0);
+        with_arena_mut((), |rt| rt.scratch.fill(b'a'));
+        // Nothing holds what a round makes. The small text is too little garbage for a call to ask for a collection first.
+        for round in 0..6 {
+            assert_ne!(from_scratch(case, 900_000), ERROR_SENTINEL, "{case}, round {round}");
+            assert_ne!(from_scratch(case, LARGE), ERROR_SENTINEL, "{case}, round {round}");
+        }
+        assert_eq!(gc_end_step(), OK);
+        gc_reset();
+    }
+}
+
+#[test]
+fn pages_full_of_garbage_make_room_for_a_large_string() {
+    assert_eq!(gc_init(8 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert_ne!(gc_scratch_reserve(4 << 20), 0);
+    with_arena_mut((), |rt| rt.scratch.fill(b'a'));
+    // The characters of a large string are kept outside the pages, so it needs the budget of the pages that are free again.
+    for _ in 0..200_000 {
+        assert_ne!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
+    }
+    for round in 0..3 {
+        assert_ne!(gc_string_from_scratch(4 << 20), ERROR_SENTINEL, "round {round}");
+    }
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}

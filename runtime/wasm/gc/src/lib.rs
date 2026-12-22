@@ -136,15 +136,6 @@ impl Runtime {
         self.root_window.len.set(len);
     }
 
-    /// Charges for decoding `len` bytes of the scratch buffer into a string.
-    fn ready_scratch(&self, len: usize) -> Result<(), i32> {
-        self.arena.mutate(|mc| {
-            room(mc, len + SMALL)?;
-            // Decoding reads every byte.
-            mc.spend_work(len as u64).map_err(code)
-        })
-    }
-
     /// Asks compiled code to pause at its next charge when the step is due to end. Its inline allocations are not counted
     /// by [`room`], so a collection inside the step may not come in time for them; the pause brings them to a step
     /// boundary instead. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
@@ -166,6 +157,43 @@ impl Runtime {
     /// collection keeps them with the stacks and the roots.
     pub(crate) fn collect_for_call(&mut self) -> Result<(), i32> {
         self.collect_held(InStep::Full)
+    }
+
+    /// Collects inside the held step for an operation that ran out of memory, and returns whether the operation may run again.
+    /// It may not if it asked the host to change an object, or if no collection can run.
+    ///
+    /// The collection is charged as work. On a heap that live data fills, every small allocation could bring one.
+    fn collect_for_retry(&mut self) -> Result<bool, i32> {
+        if hosted::changed_host() || !self.arena.mutate(|mc| mc.may_collect_in_held_step()) {
+            return Ok(false);
+        }
+        // The collector's work until now is not this operation's.
+        self.arena.mutate(|mc| {
+            mc.forget_failure();
+            mc.take_collector_work(1);
+        });
+        self.collect_for_call()?;
+        self.arena.mutate(|mc| mc.spend_work(mc.take_collector_work(1) as u64)).map_err(code)?;
+        Ok(true)
+    }
+
+    /// Runs `f` in a mutation. If [`room`] stops it or the arena runs out of memory, collects and runs it once more. So `f`
+    /// must have the same effect when it runs again after it ran out of memory.
+    fn run_collecting<T>(&mut self, f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<T, i32>) -> Result<T, i32> {
+        hosted::begin_operation();
+        let first = self.arena.mutate(|mc| paid(mc, f(mc)));
+        let again = match first {
+            Err(ERR_NEEDS_COLLECTION) => {
+                self.collect_for_call()?;
+                true
+            }
+            Err(ERR_OUT_OF_MEMORY) => self.collect_for_retry()?,
+            _ => false,
+        };
+        if !again {
+            return first;
+        }
+        self.arena.mutate(|mc| paid(mc, f(mc)))
     }
 
     /// Does inside the held step the collector's work that the end of a step would do, moving nothing, for a pause of
@@ -425,13 +453,10 @@ pub(crate) fn with_arena_mut<R>(on_uninit: R, f: impl FnOnce(&mut Runtime) -> R)
     })
 }
 
-/// Runs `f` in a mutation and reports its result. If [`room`] stops it, collects and runs it again.
+/// Runs `f` as [`Runtime::run_collecting`] does and reports its result.
 pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Value<'gc>, i32>) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
-        let mut res = rt.arena.mutate(|mc| paid(mc, f(mc).map(Value::to_bits)));
-        if res == Err(ERR_NEEDS_COLLECTION) {
-            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc).map(Value::to_bits))));
-        }
+        let res = rt.run_collecting(|mc| f(mc).map(Value::to_bits));
         rt.pause_if_due();
         report_u64(res)
     })
@@ -462,10 +487,7 @@ fn report_u64(res: Result<u64, i32>) -> u64 {
 /// Like [`with_mutation_u64`] for an operation that returns a status.
 pub(crate) fn with_mutation_i32(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<i32, i32>) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let mut res = rt.arena.mutate(|mc| paid(mc, f(mc)));
-        if res == Err(ERR_NEEDS_COLLECTION) {
-            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc))));
-        }
+        let res = rt.run_collecting(f);
         report_i32(res)
     })
 }
@@ -500,6 +522,8 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             // Pre-register every type that compiled Wasm may allocate inline, so the collector knows its descriptor
             // even before Rust ever allocates one.
             let registered = ragwort_common_types::pair::Pairs::register(&mut arena)
+                .and_then(|()| ragwort_common_types::vector::Vectors::register(&mut arena))
+                .and_then(|()| arena.register::<ragwort_common_core::objects::Struct>())
                 .and_then(|()| arena.register::<ragwort_common_core::objects::Box>())
                 .and_then(|()| arena.register::<WasmWinder>())
                 .and_then(|()| arena.register::<WasmClosure>());
@@ -924,115 +948,79 @@ pub fn symbol_to_scratch(sym: u64) -> i32 {
 
 /// Decodes the first `len` bytes of the scratch buffer as UTF-8 into a Ragwort string.
 pub fn string_from_scratch(len: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let len = len as usize;
-        if len > rt.scratch.len() {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        }
-        let mut ready = rt.ready_scratch(len);
-        if ready == Err(ERR_NEEDS_COLLECTION) {
-            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
-        }
-        if let Err(status) = ready {
-            set_last_error(status);
-            return ERROR_SENTINEL;
-        }
-        let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
-            set_last_error(ERR_INVALID_ARG);
-            return ERROR_SENTINEL;
-        };
-        let res = rt.arena.mutate(|mc| string::from_str(&Strings::new(mc), text).map(|s| s.value().to_bits()));
-        match res {
-            Ok(bits) => {
-                set_last_error(OK);
-                bits
-            }
-            Err(error) => {
-                let status = code(error);
-                set_last_error(status);
-                ERROR_SENTINEL
-            }
-        }
-    })
+    let Some(scratch) = Scratch::take(len) else { return ERROR_SENTINEL };
+    let made = with_mutation_u64(|mc| {
+        let text = scratch.text(mc)?;
+        Ok(string::from_str(&Strings::new(mc), text).map_err(code)?.value())
+    });
+    scratch.give_back();
+    made
 }
 
 /// Decodes the first `len` bytes of the scratch buffer as UTF-8 and interns it as a symbol.
 pub fn intern_from_scratch(len: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let len = len as usize;
-        if len > rt.scratch.len() {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        }
-        let mut ready = rt.ready_scratch(len);
-        if ready == Err(ERR_NEEDS_COLLECTION) {
-            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
-        }
-        if let Err(status) = ready {
-            set_last_error(status);
-            return ERROR_SENTINEL;
-        }
-        let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
-            set_last_error(ERR_INVALID_ARG);
-            return ERROR_SENTINEL;
-        };
-        let res = rt.arena.mutate(|mc| {
-            let symbols = Symbols::of_arena(mc).map_err(code)?;
-            let sym = symbols.intern_str(&Strings::new(mc), text).map_err(code)?;
-            Ok::<u64, i32>(sym.value(mc).to_bits())
-        });
-        match res {
-            Ok(bits) => {
-                set_last_error(OK);
-                bits
-            }
-            Err(code) => {
-                set_last_error(code);
-                ERROR_SENTINEL
-            }
-        }
-    })
+    let Some(scratch) = Scratch::take(len) else { return ERROR_SENTINEL };
+    let made = with_mutation_u64(|mc| {
+        let text = scratch.text(mc)?;
+        let symbols = Symbols::of_arena(mc).map_err(code)?;
+        Ok(symbols.intern_str(&Strings::new(mc), text).map_err(code)?.value(mc))
+    });
+    scratch.give_back();
+    made
 }
 
 /// Makes a bytevector (immutable when `immutable != 0`, mutable otherwise) from the first `len` bytes of the scratch
 /// buffer.
 pub fn bytevector_from_scratch(len: u32, immutable: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
+    let Some(scratch) = Scratch::take(len) else { return ERROR_SENTINEL };
+    let made = with_mutation_u64(|mc| {
+        let bytes = scratch.bytes(mc)?;
+        let bvs = ragwort_common_types::bytevector::Bytevectors::new(mc);
+        if immutable != 0 {
+            Ok(bvs.immutable_from_slice(bytes).map_err(code)?.value(mc))
+        } else {
+            Ok(bvs.from_slice(bytes).map_err(code)?.value(mc))
+        }
+    });
+    scratch.give_back();
+    made
+}
+
+/// The scratch buffer, taken out of the runtime while an export reads it, so that a collection can run in between. Its
+/// address stays the same.
+struct Scratch {
+    buffer: Vec<u8>,
+    len: usize,
+}
+
+impl Scratch {
+    /// Takes the buffer to read its first `len` bytes. Sets the last error and returns `None` if it is shorter.
+    fn take(len: u32) -> Option<Self> {
         let len = len as usize;
-        if len > rt.scratch.len() {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        }
-        let mut ready = rt.ready_scratch(len);
-        if ready == Err(ERR_NEEDS_COLLECTION) {
-            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
-        }
-        if let Err(status) = ready {
-            set_last_error(status);
-            return ERROR_SENTINEL;
-        }
-        let bytes = &rt.scratch[..len];
-        let res = rt.arena.mutate(|mc| {
-            let bvs = ragwort_common_types::bytevector::Bytevectors::new(mc);
-            let value = if immutable != 0 {
-                bvs.immutable_from_slice(bytes).map_err(code)?.value(mc)
-            } else {
-                bvs.from_slice(bytes).map_err(code)?.value(mc)
-            };
-            Ok::<u64, i32>(value.to_bits())
-        });
-        match res {
-            Ok(bits) => {
-                set_last_error(OK);
-                bits
+        with_arena_mut(None, |rt| {
+            if len > rt.scratch.len() {
+                set_last_error(ERR_OUT_OF_BOUNDS);
+                return None;
             }
-            Err(code) => {
-                set_last_error(code);
-                ERROR_SENTINEL
-            }
-        }
-    })
+            Some(Self { buffer: std::mem::take(&mut rt.scratch), len })
+        })
+    }
+
+    /// Asks for room for a copy of the bytes, charges for reading them, and returns them.
+    fn bytes(&self, mc: &Mutation<'_>) -> Result<&[u8], i32> {
+        room(mc, self.len + SMALL)?;
+        mc.spend_work(self.len as u64).map_err(code)?;
+        self.buffer.get(..self.len).ok_or(ERR_OUT_OF_BOUNDS)
+    }
+
+    /// As [`Scratch::bytes`], for UTF-8 text.
+    fn text(&self, mc: &Mutation<'_>) -> Result<&str, i32> {
+        std::str::from_utf8(self.bytes(mc)?).map_err(|_| ERR_INVALID_ARG)
+    }
+
+    fn give_back(self) {
+        with_arena_mut((), |rt| rt.scratch = self.buffer);
+    }
 }
 
 /// Applies the GC write barrier after emitted Wasm directly stores `value` at word

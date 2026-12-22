@@ -5,6 +5,7 @@ use ragwort_common_types::gc::Value;
 
 use crate::abi::*;
 use crate::hosted::host_text_area;
+use crate::test_ops::set_root;
 use crate::{ERROR_SENTINEL, OK};
 
 fn fix(number: i64) -> u64 {
@@ -75,4 +76,107 @@ fn the_handle_of_a_host_string_goes_back() {
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_dead_handle(), 10);
     crate::reset();
+}
+
+/// Host strings that nothing holds make room for the next one, and each handle comes back once.
+#[test]
+fn host_strings_fit_once_garbage_is_freed_and_give_each_handle_back_once() {
+    const COUNT: u64 = 40;
+    assert_eq!(gc_init(8 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    for handle in 1..=COUNT {
+        // Between the large strings, a little garbage on the pages.
+        for _ in 0..5000 {
+            assert_ne!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
+        }
+        assert_ne!(gc_make_host_string(handle, 3 << 20, 3 << 20), ERROR_SENTINEL, "string {handle}");
+    }
+    // One that never fits gives its handle back too.
+    assert_eq!(gc_make_host_string(COUNT + 1, 9 << 20, 9 << 20), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), crate::ERR_OUT_OF_MEMORY as u32);
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect(), OK);
+    let mut dead = Vec::new();
+    loop {
+        let handle = gc_dead_handle();
+        if handle == 0 {
+            break;
+        }
+        dead.push(handle);
+    }
+    dead.sort_unstable();
+    assert_eq!(dead, (1..=COUNT + 1).collect::<Vec<_>>());
+    crate::reset();
+}
+
+/// A reference to a host's object never gives its handle back while it is in use, however full the arena is.
+#[test]
+fn a_reference_to_a_host_object_keeps_its_handle_through_a_second_try() {
+    assert_eq!(gc_init(1 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let mut last = 0;
+    for handle in 1..=200_000 {
+        let made = gc_make_external(1, handle);
+        assert_ne!(made, ERROR_SENTINEL, "reference {handle}");
+        set_root(0, made);
+        last = handle;
+    }
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect(), OK);
+    loop {
+        let handle = gc_dead_handle();
+        if handle == 0 {
+            break;
+        }
+        assert_ne!(handle, last, "the root still holds the last reference");
+    }
+    crate::reset();
+}
+
+/// If making the object fails after it took the handle, the handle goes back once and the call fails. A second try would use a
+/// handle that the host has freed.
+#[test]
+fn a_failure_after_an_object_took_its_handle_is_not_tried_again() {
+    for allocations in 0..4 {
+        for case in ["string", "table", "vector", "reference"] {
+            assert_eq!(gc_init(8 << 20, 1), OK);
+            assert_eq!(gc_begin_step(), OK);
+            // The builtin types of the object are made now, so only the object itself is left to allocate.
+            assert_ne!(make_held(case, 1), ERROR_SENTINEL);
+            crate::with_arena_mut((), |rt| {
+                std::rc::Rc::get_mut(&mut rt.arena).expect("the only owner").fail_after(Some(allocations));
+            });
+            let made = make_held(case, 2);
+            crate::with_arena_mut((), |rt| {
+                std::rc::Rc::get_mut(&mut rt.arena).expect("the only owner").fail_after(None);
+            });
+            if made != ERROR_SENTINEL {
+                set_root(0, made);
+            }
+            // The step may fail after the injected failure. The collection runs either way.
+            gc_end_step();
+            gc_collect();
+            let mut returned = 0;
+            loop {
+                match gc_dead_handle() {
+                    0 => break,
+                    2 => returned += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(returned, u32::from(made == ERROR_SENTINEL), "{case}, {allocations} allocations");
+            crate::reset();
+            while gc_dead_handle() != 0 {}
+        }
+    }
+}
+
+/// Makes an object of the kind `case` that holds the host's `handle`.
+fn make_held(case: &str, handle: u64) -> u64 {
+    match case {
+        "string" => gc_make_host_string(handle, 1000, 1000),
+        "table" => gc_make_host_table(handle, Value::FALSE.to_bits(), 0, 0, 0),
+        "vector" => gc_make_host_vector(handle, 10, 0, 0, 0),
+        _ => gc_make_external(1, handle),
+    }
 }

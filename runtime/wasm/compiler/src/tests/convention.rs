@@ -1592,15 +1592,17 @@ fn counting(count: i64) -> Vec<i64> {
 fn apply_passes_any_number_of_arguments() {
     let mut linked = Linked::new();
     let rest = linked.closure(Fun::RestList, ARITY_REST);
+    let mut costs = Vec::new();
     for count in [0, 6, 7, 100, 10_000] {
         let items = counting(count);
         let list = linked.make_list(&items);
         let before = linked.work_left();
         let result = linked.run(Fun::ApplyIt, &[rest, list]);
+        costs.push(before - linked.work_left());
         assert_eq!(linked.list(result), items, "{count} arguments");
-        // Walking the arguments costs work.
-        assert!(before - linked.work_left() >= count as u64);
     }
+    // The list knows its length, so nothing walks the arguments, and a long list costs no more work than an empty one.
+    assert_eq!(costs, vec![costs[0]; costs.len()]);
     // A closure of eight parameters takes the last three as a list.
     let spill = linked.closure(Fun::Spill8, 8);
     let items = counting(8);

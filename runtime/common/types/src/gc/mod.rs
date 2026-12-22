@@ -1627,27 +1627,6 @@ impl Flag<'_> {
     }
 }
 
-/// Refunds the free pages among `pages`, except for the first `warm` of them, which stay committed.
-///
-/// The whole region is reserved up front, and wasm memory never shrinks, so a free page costs nothing more than its
-/// reservation. Refunding it lets charges outside the pages, such as a compile's tables, use the room that a collection
-/// freed; otherwise the budget stays at its peak for good.
-fn give_back(memory: &Region, records: &Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
-    for index in pages {
-        let handed_out = index < meta.used.get() && !meta.released.contains(index);
-        if !handed_out || view(memory, records, meta).page(index).used().get() != 0 {
-            continue;
-        }
-        if warm > 0 {
-            warm -= 1;
-            continue;
-        }
-        meta.released.insert(index);
-        meta.budget.refund(PAGE_COST);
-        meta.committed.set(meta.committed.get() - 1);
-    }
-}
-
 /// A set of pages, stored as a bit set.
 struct PageSet(Box<[Cell<u64>]>);
 
@@ -2262,7 +2241,8 @@ impl Arena {
 
     /// Refunds freed pages after sweeping (keeping one nursery's worth warm) and trims `used`.
     fn settle(&mut self) {
-        let Self { memory, records, meta } = self;
+        let heap = self.heap();
+        let meta = heap.m;
         if meta.phase.get() != Phase::Idle {
             return;
         }
@@ -2271,9 +2251,9 @@ impl Arena {
         // outside the pages cannot use them, so only as many are kept as the objects of the last nursery filled.
         let warm = meta.nursery.get().min(meta.last_young.get()) / (PAGE * 8);
         if meta.settle.replace(false) {
-            give_back(memory, records, meta, 1..meta.used.get(), warm);
+            heap.give_back(1..meta.used.get(), warm);
         } else if !emptied.is_empty() {
-            give_back(memory, records, meta, emptied.into_iter().map(|page| page as usize), warm);
+            heap.give_back(emptied.into_iter().map(|page| page as usize), warm);
         } else {
             return;
         }
@@ -2288,9 +2268,9 @@ impl Arena {
         }
         self.heap().minor();
         self.finish(usize::MAX);
-        let Self { memory, records, meta } = self;
-        give_back(memory, records, meta, 1..meta.used.get(), 0);
-        meta.drop_released_end();
+        let heap = self.heap();
+        heap.give_back(1..heap.m.used.get(), 0);
+        heap.m.drop_released_end();
     }
 
     /// Runs `body` in a step that never collects. It takes `&self`, so `body` can run further
@@ -3086,6 +3066,11 @@ impl<'gc> Mutation<'gc> {
         self.heap.m.budget.fail()
     }
 
+    /// Forgets that an allocation of this step failed, for an operation that runs again after a collection.
+    pub fn forget_failure(&self) {
+        self.heap.m.budget.clear_failed();
+    }
+
     /// Returns whether an allocation touched the reserve, signaling that a full GC is due at the next safepoint.
     pub fn collection_due(&self) -> bool {
         self.heap.m.budget.due()
@@ -3541,6 +3526,28 @@ impl<'a> Heap<'a> {
         Ok(None)
     }
 
+    /// Refunds the free pages among `pages`, except for the first `warm` of them, which stay committed.
+    ///
+    /// The whole region is reserved up front, and wasm memory never shrinks, so a free page costs nothing more than its
+    /// reservation. Refunding it lets charges outside the pages, such as a compile's tables, use the room that a collection
+    /// freed; otherwise the budget stays at its peak for good.
+    fn give_back(self, pages: impl Iterator<Item = usize>, mut warm: usize) {
+        let meta = self.m;
+        for index in pages {
+            let handed_out = index < meta.used.get() && !meta.released.contains(index);
+            if !handed_out || self.page(index).used().get() != 0 {
+                continue;
+            }
+            if warm > 0 {
+                warm -= 1;
+                continue;
+            }
+            meta.released.insert(index);
+            meta.budget.refund(PAGE_COST);
+            meta.committed.set(meta.committed.get() - 1);
+        }
+    }
+
     /// Charges the budget again for the pages in `pages` that were released to the system, before they are reused.
     fn recommit(self, pages: Range<usize>) -> Result<(), OutOfMemory> {
         let released = pages.clone().filter(|&page| self.m.released.contains(page)).count();
@@ -3678,6 +3685,9 @@ impl<'a> Heap<'a> {
         self.start();
         self.work(usize::MAX);
         meta.in_step.set(false);
+        // Strings and other memory outside the pages may need the room of the pages that are free now.
+        self.give_back(1..meta.used.get(), 0);
+        meta.drop_released_end();
         meta.budget.clear_due();
         meta.step_collected.set(meta.budget.used().max(1));
         meta.step_collections.set(meta.step_collections.get() + 1);

@@ -19,7 +19,7 @@ use ragwort_wasm_layout::{
     CURSOR_TAG, Class, ERR_NOT_FOUND, EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FALSE, FALSE_IDS, FIXNUM_MASK,
     FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, MODULE,
     INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET, OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD,
-    PAIR_LENGTH, PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
+    PAIR_LENGTH, PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, STRUCT_TYPE_FIELDS, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
     TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE,
     WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT,
     WINDOW_END, WINDOW_SP, kind_of_constant, kind_of_type_in, kind_types_in,
@@ -32,6 +32,8 @@ const ERROR_SENTINEL: i64 = ragwort_wasm_layout::ERROR_SENTINEL as i64;
 const NULL: i64 = Value::NULL.to_bits() as i64;
 /// Maximum closure upvalue count allocated inline before falling back directly to `gc_make_closure`.
 pub const MAX_INLINE_UPVALUES: u32 = 8;
+/// The most items of a vector, or fields of a struct, that compiled code allocates inline.
+pub const MAX_INLINE_ITEMS: usize = 16;
 
 // Inline allocation writes every field of these layouts directly; fail to build if any layout changes.
 const _: () = {
@@ -39,6 +41,8 @@ const _: () = {
     assert!(BOX.fields == 1 && !BOX.items);
     assert!(WASM_WINDER.fields == 3 && !WASM_WINDER.items);
     assert!(WASM_CLOSURE.fields == 2 && WASM_CLOSURE.items);
+    assert!(VECTOR.fields == 0 && VECTOR.items);
+    assert!(STRUCT.fields == 1 && STRUCT.items);
     // `closure_item` reads the upvalues of either kind of closure at one offset.
     assert!(WASM_CASE_CLOSURE.items && WASM_CASE_CLOSURE.items_offset() == WASM_CLOSURE.items_offset());
 };
@@ -841,6 +845,57 @@ impl FastPaths {
         );
     }
 
+    /// Allocates a mutable vector of the values in locals `items` inline, or calls intrinsic `op`, which makes the same vector,
+    /// for more than [`MAX_INLINE_ITEMS`]. Overwrites `self.scratch`. The call keeps the values in locals `kept`.
+    pub fn make_vector(&self, code: &mut InstructionSink<'_>, op: u32, items: &[u32], kept: &[u32]) {
+        if items.len() > MAX_INLINE_ITEMS {
+            self.intrinsic_call(code, op, items, kept);
+            return;
+        }
+        self.alloc_object(
+            code,
+            VECTOR,
+            items.len() as u32,
+            |code| self.fill_items(code, VECTOR, items),
+            |code| self.intrinsic_call(code, op, items, kept),
+        );
+    }
+
+    /// Allocates an instance of the struct type in the first of the locals `args`, with the values in the others as its fields.
+    /// Calls intrinsic `op`, which does the same or fails, for more than [`MAX_INLINE_ITEMS`] fields, for a first argument that is
+    /// no struct type, and for a type with another number of fields. Overwrites `self.scratch`. The call keeps the values in
+    /// locals `kept`.
+    pub fn make_struct(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32]) {
+        let (kind, fields) = match args {
+            [kind, fields @ ..] if fields.len() <= MAX_INLINE_ITEMS => (*kind, fields),
+            _ => {
+                self.intrinsic_call(code, op, args, kept);
+                return;
+            }
+        };
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.is_object(code, kind, STRUCT_TYPE);
+        code.i32_eqz().br_if(0);
+        self.object_field(code, kind, STRUCT_TYPE, STRUCT_TYPE_FIELDS);
+        code.i64_const(fields.len() as i64).i64_ne().br_if(0);
+        self.bump(code, STRUCT, fields.len() as u32);
+        // The type field holds the type's word index.
+        code.local_get(self.scratch).local_get(kind).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u();
+        code.i64_store(self.memarg(STRUCT.field_offset(STRUCT_KIND)));
+        self.fill_items(code, STRUCT, fields);
+        code.local_set(self.result).br(1).end();
+        self.intrinsic_call(code, op, args, kept);
+        code.local_set(self.result).end().local_get(self.result);
+    }
+
+    /// Stores the values in locals `items` as the items of the new object of `layout` whose header is at `self.scratch`. The
+    /// object is young and no collection marks, so the stores need no barrier.
+    fn fill_items(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, items: &[u32]) {
+        for (position, item) in (0..).zip(items) {
+            code.local_get(self.scratch).local_get(*item).i64_store(self.memarg(layout.items_offset() + position * 8));
+        }
+    }
+
     /// Allocates an object of `layout` with `items` trailing item words via the bump-pointer window, or runs `slow`
     /// when a major collection is marking or the active hole has fewer than `1 + layout.fields + items` words left.
     ///
@@ -855,11 +910,23 @@ impl FastPaths {
         write_body: impl FnOnce(&mut InstructionSink<'_>),
         slow: impl FnOnce(&mut InstructionSink<'_>),
     ) {
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.bump(code, layout, items);
+        write_body(code);
+        code.local_set(self.result).br(1).end();
+        slow(code);
+        code.local_set(self.result).end().local_get(self.result);
+    }
+
+    /// Takes the room for an object of `layout` with `items` item words and writes its header, or branches to the end of the
+    /// innermost block when a major collection is marking or the active hole is too small. Leaves the byte address of the
+    /// header in `self.scratch` and the tagged object value on the operand stack. The caller must write every field and item
+    /// before any call.
+    fn bump(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, items: u32) {
         let size = 1 + layout.fields + items;
         let bytes = (size * 8) as i32;
         let header = u64::from(layout.number) | (u64::from(items) << LENGTH_SHIFT);
 
-        code.block(BlockType::Empty).block(BlockType::Empty);
         // Allocations during `Phase::Marking` must be colored marked; fall back to the runtime export.
         code.global_get(self.marking).i32_load(self.window_field(0)).br_if(0);
         // Check `cursor + size <= end`, saving the allocated word index `at` in `self.scratch`.
@@ -908,10 +975,6 @@ impl FastPaths {
             .i32_add()
             .local_tee(self.scratch);
         code.i64_const(header as i64).i64_store(self.memarg(0));
-        write_body(code);
-        code.local_set(self.result).br(1).end();
-        slow(code);
-        code.local_set(self.result).end().local_get(self.result);
     }
 
     /// Pushes the byte address of the page-record bitmap word holding the start bit of word index `at` (`i32` local),

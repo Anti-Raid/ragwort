@@ -169,3 +169,53 @@ fn a_long_allocating_loop_keeps_the_values_it_carries() {
     // The sum of 0 .. 59.
     assert_eq!(run(source), 1770);
 }
+
+#[test]
+fn values_live_across_inline_vectors_and_structs_survive_their_slow_paths() {
+    // One region with no charge, so nothing pauses. The objects use up the room for inline allocation several times, and the
+    // runtime then makes one of them. In a stress build that call collects, and only the values kept below `sp` keep `keep`, `w`
+    // and `g`. The strings at the end make every build collect.
+    for made in ["(rg/intr vector i i i i i i i i i i i i i i i i)", "(point i i i i i i i i i i i i i i i i)"] {
+        let mut lets = String::new();
+        let objects = format!("(set! sink {made})\n").repeat(100);
+        for index in 0..8 {
+            lets.push_str(&format!("(s{index} (rg/intr string-length (rg/intr make-string 2000000 #\\a)))\n"));
+        }
+        let source = format!(
+            "(struct point (a b c d e f g h i j k l m n o p))
+             (define seed 0)
+             (set! seed 1)
+             (define sink #f)
+             (define (probe i)
+               (let* ((keep (rg/intr cons seed 2))
+                      (w (rg/intr make-weak keep))
+                      (g (rg/intr make-weak (rg/intr cons seed 4)))
+                      (made (begin {objects} 0))
+                      {lets})
+                 (if (rg/intr = (rg/intr + s0 s7) 4000000) {VERDICT} 4)))
+             (probe 7)"
+        );
+        assert_eq!(run(&source), 1, "{made}");
+    }
+}
+
+#[test]
+fn garbage_never_makes_a_large_string_run_out_of_memory() {
+    // Small garbage goes unnoticed by the check before a call, so the large string is what finds the arena full.
+    for vectors in [0, 100, 250, 1000] {
+        let garbage = "(set! sink (rg/intr vector i i i i i i i i i i i i i i i i))\n".repeat(vectors);
+        let mut lets = String::new();
+        for index in 0..8 {
+            lets.push_str(&format!("(s{index} (rg/intr string-length (rg/intr make-string 2000000 #\\a)))\n"));
+        }
+        let source = format!(
+            "(define sink #f)
+             (define (probe i)
+               (let* ((made (begin {garbage} 0))
+                      {lets})
+                 (rg/intr + s0 s7)))
+             (probe 7)"
+        );
+        assert_eq!(run(&source), 4_000_000, "{vectors} vectors");
+    }
+}

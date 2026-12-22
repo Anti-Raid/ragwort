@@ -36,6 +36,11 @@ enum Probe {
     MakeWinder,
     MakeClosure,
     MakeClosureWide,
+    MakeVector,
+    MakeVectorEmpty,
+    MakeVectorWide,
+    /// Makes a struct of two fields.
+    MakeStruct,
     /// Reads of the first and third upvalue of a closure.
     ClosureFirst,
     ClosureThird,
@@ -53,7 +58,7 @@ enum Probe {
 }
 
 impl Probe {
-    const ALL: [Probe; 28] = [
+    const ALL: [Probe; 32] = [
         Probe::Car,
         Probe::Cdr,
         Probe::BoxGet,
@@ -71,6 +76,10 @@ impl Probe {
         Probe::MakeWinder,
         Probe::MakeClosure,
         Probe::MakeClosureWide,
+        Probe::MakeVector,
+        Probe::MakeVectorEmpty,
+        Probe::MakeVectorWide,
+        Probe::MakeStruct,
         Probe::ClosureFirst,
         Probe::ClosureThird,
         Probe::CallCar,
@@ -103,6 +112,10 @@ impl Probe {
             Probe::MakeWinder => "make_winder",
             Probe::MakeClosure => "make_closure",
             Probe::MakeClosureWide => "make_closure_wide",
+            Probe::MakeVector => "make_vector",
+            Probe::MakeVectorEmpty => "make_vector_empty",
+            Probe::MakeVectorWide => "make_vector_wide",
+            Probe::MakeStruct => "make_struct",
             Probe::ClosureFirst => "closure_first",
             Probe::ClosureThird => "closure_third",
             Probe::CallCar => "call_car",
@@ -129,7 +142,7 @@ impl Probe {
             | Probe::CallQuotient
             | Probe::TableRef
             | Probe::TableRefOther => &[ValType::I64, ValType::I64],
-            Probe::MakeWinder | Probe::CallVectorSet => &[ValType::I64, ValType::I64, ValType::I64],
+            Probe::MakeWinder | Probe::CallVectorSet | Probe::MakeVector | Probe::MakeStruct => &[ValType::I64, ValType::I64, ValType::I64],
             Probe::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
             _ => &[ValType::I64],
         }
@@ -187,6 +200,10 @@ impl Probe {
             Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2), &[]),
             Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3, &[]),
             Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2, &[]),
+            Probe::MakeVector => paths.make_vector(code, op_of("vector"), &[0, 1, 2], &[]),
+            Probe::MakeVectorEmpty => paths.make_vector(code, op_of("vector"), &[], &[]),
+            Probe::MakeVectorWide => paths.make_vector(code, op_of("vector"), &[0; MAX_INLINE_ITEMS + 1], &[]),
+            Probe::MakeStruct => paths.make_struct(code, op_of("make-struct"), &[0, 1, 2], &[]),
             Probe::ClosureFirst => paths.closure_item(code, 0, 0),
             Probe::ClosureThird => paths.closure_item(code, 0, 2),
             Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[]),
@@ -194,6 +211,11 @@ impl Probe {
             _ => {}
         }
     }
+}
+
+/// Returns the number of the intrinsic `name`.
+fn op_of(name: &str) -> u32 {
+    u32::from(Intrinsic::find(name).expect("the runtime has the intrinsic").to_u16())
 }
 
 /// The probe module's global that holds the address of its cells for inline table reads, which it exports as `cells`.
@@ -1803,4 +1825,129 @@ fn inline_alloc_falls_back_during_marking_and_across_holes_and_triggers_nursery_
     let alive = linked.intrinsic("weak/upgrade", &[watch as u64]) as i64;
     assert_ne!(alive, Value::NIL.to_bits() as i64, "dirty card on old inline box must retain young target (needs Bits::Starts)");
     assert_eq!(linked.runtime_call::<i64, i64>("gc_car", alive) as u64, fixnum(777));
+}
+
+#[test]
+fn inline_vectors_and_structs_survive_a_moving_collection() {
+    let mut linked = Linked::new();
+    let ty = linked.struct_type("point", Value::FALSE.to_bits(), &["x", "y"]) as i64;
+    // A pair that Rust made opens a hole. No vector or struct instance exists yet, so the collector knows both types only from
+    // their registration.
+    let seed = linked.cons(fixnum(98), fixnum(99)) as i64;
+    let (cursor, _, young) = read_alloc_window(&mut linked);
+    linked.fail();
+    let vector = linked.probe_call::<(i64, i64, i64), i64>("make_vector", (seed, fixnum(2) as i64, seed));
+    let point = linked.probe_call::<(i64, i64, i64), i64>("make_struct", (ty, vector, fixnum(5) as i64));
+    let empty = linked.probe_call::<i64, i64>("make_vector_empty", 0);
+    assert_ne!(linked.last_error(), 0, "the vectors and the struct are made inline");
+    let (after, _, after_young) = read_alloc_window(&mut linked);
+    // A header and three items, a header, the type and two fields, and a header alone.
+    assert_eq!(after - cursor, 4 + 4 + 1);
+    assert_eq!(after_young - young, (4 + 4 + 1) * 8);
+
+    let held = linked.cons(point as u64, empty as u64);
+    linked.set_root(0, held);
+    linked.collect("gc_collect_evacuating", None);
+    let held = linked.root(0) as i64;
+    let point = linked.runtime_value::<i64>("gc_car", held);
+    let empty = linked.runtime_value::<i64>("gc_cdr", held);
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_vector_len", empty), 0);
+    assert_eq!(linked.probe_call::<(i64, i32), i64>("struct_ref", (point, 1)) as u64, fixnum(5));
+    let vector = linked.probe_call::<(i64, i32), i64>("struct_ref", (point, 0));
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_vector_len", vector), 3);
+    assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (vector, 1)) as u64, fixnum(2));
+    let seed = linked.runtime_value::<(i64, i32)>("gc_vector_ref", (vector, 0));
+    assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (vector, 2)), seed);
+    assert_eq!(linked.runtime_value::<i64>("gc_cdr", seed) as u64, fixnum(99));
+    // The struct still names its type, and the vector is mutable.
+    let named = linked.intrinsic("struct-type", &[point as u64]) as i64;
+    assert_eq!(linked.probe_call::<(i64, i64), i32>("struct_is", (point, named)), 1);
+    assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (vector, 1, fixnum(3) as i64)), 0);
+}
+
+#[test]
+fn the_collector_traces_inline_vectors_and_structs_that_rust_never_made() {
+    let mut linked = Linked::new();
+    // Each pair is held by one inline object alone. A weak reference tells whether the collection traced it: the memory of a
+    // freed pair would still read as before.
+    let in_vector = linked.cons(fixnum(1), fixnum(2)) as i64;
+    let null = Value::NULL.to_bits() as i64;
+    linked.fail();
+    let vector = linked.probe_call::<(i64, i64, i64), i64>("make_vector", (in_vector, null, null));
+    assert_ne!(linked.last_error(), 0, "the vector is made inline");
+    let ty = linked.struct_type("point", Value::FALSE.to_bits(), &["x", "y"]) as i64;
+    let in_struct = linked.cons(fixnum(3), fixnum(4)) as i64;
+    linked.fail();
+    let point = linked.probe_call::<(i64, i64, i64), i64>("make_struct", (ty, in_struct, null));
+    assert_ne!(linked.last_error(), 0, "the struct is made inline");
+    let garbage = linked.cons(fixnum(5), fixnum(6));
+    let mut weaks = Vec::new();
+    for watched in [in_vector as u64, in_struct as u64, garbage] {
+        weaks.push(linked.intrinsic("make-weak", &[watched]));
+    }
+    let weaks = linked.list(&weaks);
+    let held = linked.cons(vector as u64, point as u64);
+    linked.set_root(0, held);
+    linked.set_root(1, weaks);
+    linked.collect("gc_collect_evacuating", None);
+    let mut at = linked.root(1) as i64;
+    for (name, lives) in [("the vector's item", true), ("the struct's field", true), ("garbage", false)] {
+        let weak = linked.runtime_value::<i64>("gc_car", at) as u64;
+        let found = linked.intrinsic("weak/upgrade", &[weak]);
+        assert_eq!(found != Value::NIL.to_bits(), lives, "{name}");
+        at = linked.runtime_value::<i64>("gc_cdr", at);
+    }
+}
+
+#[test]
+fn an_inline_struct_or_vector_falls_back_to_the_runtime() {
+    let mut linked = Linked::new();
+    let ty = linked.struct_type("point", Value::FALSE.to_bits(), &["x", "y"]) as i64;
+    let three = linked.struct_type("solid", Value::FALSE.to_bits(), &["x", "y", "z"]) as i64;
+    let one = linked.struct_type("dot", Value::FALSE.to_bits(), &["x"]) as i64;
+    // A vector whose words are all 2, so the word where a struct type holds its number of fields is right.
+    let vector = linked.runtime_value::<(i32, i64)>("gc_make_vector", (12, 2));
+    let (first, second) = (fixnum(1) as i64, fixnum(2) as i64);
+    // Every value that names no struct type of two fields fails as the runtime's own call does.
+    for kind in [three, one, vector, first, Value::FALSE.to_bits() as i64] {
+        let expected = linked.intrinsic("make-struct", &[kind as u64, first as u64, second as u64]);
+        let error = linked.last_error();
+        assert_eq!(expected, ERROR_SENTINEL, "{kind:#x}");
+        assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("make_struct", (kind, first, second)) as u64, ERROR_SENTINEL, "{kind:#x}");
+        assert_eq!(linked.last_error(), error, "{kind:#x}");
+    }
+    linked.fail();
+    let wide = linked.probe_call::<i64, i64>("make_vector_wide", first);
+    assert_eq!(linked.last_error(), 0, "a wide vector is made by the runtime");
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_vector_len", wide), MAX_INLINE_ITEMS as i32 + 1);
+
+    // While a major collection marks, the runtime makes both.
+    linked.set_root(0, ty as u64);
+    linked.collect("gc_collect_slice", Some(1));
+    let ty = linked.root(0) as i64;
+    let _ = linked.cons(fixnum(0), fixnum(0));
+    for name in ["make_vector", "make_struct"] {
+        linked.fail();
+        let made = linked.probe_call::<(i64, i64, i64), i64>(name, (ty, first, second));
+        assert_ne!(made as u64, ERROR_SENTINEL);
+        assert_eq!(linked.last_error(), 0, "{name} while marking");
+    }
+}
+
+#[test]
+fn inline_vectors_cross_holes() {
+    let mut linked = Linked::new();
+    let mut last = Value::NULL.to_bits() as i64;
+    for index in 0..2000i64 {
+        last = linked.probe_call::<(i64, i64, i64), i64>("make_vector", (fixnum(index) as i64, last, fixnum(-index) as i64));
+        linked.set_root(0, last as u64);
+    }
+    linked.collect("gc_collect_evacuating", None);
+    let mut at = linked.root(0) as i64;
+    for index in (0..2000i64).rev() {
+        assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (at, 0)) as u64, fixnum(index));
+        assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (at, 2)) as u64, fixnum(-index));
+        at = linked.runtime_value::<(i64, i32)>("gc_vector_ref", (at, 1));
+    }
+    assert_eq!(at as u64, Value::NULL.to_bits());
 }

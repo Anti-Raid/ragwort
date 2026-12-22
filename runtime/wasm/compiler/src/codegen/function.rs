@@ -1466,6 +1466,16 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         for arg in args {
             locals.push(self.local(*arg));
         }
+        if matches!(intrinsic, Intrinsic::MakeVectorOf | Intrinsic::MakeStruct) {
+            if intrinsic == Intrinsic::MakeVectorOf {
+                self.convention.paths.make_vector(code, op, &locals, &self.keep);
+            } else {
+                self.convention.paths.make_struct(code, op, &locals, &self.keep);
+            }
+            code.local_set(into);
+            self.raise_on_error(code, into);
+            return;
+        }
         if let [first, second] = locals[..] {
             match intrinsic {
                 Intrinsic::Add | Intrinsic::Sub => {

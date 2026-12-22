@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "stamp": "0xacc84b866664073e",
+  "stamp": "0x1b819366d5d95745",
   "tag_mask": 15,
   "object_tag": 1,
   "type_shift": 16,
@@ -60,6 +60,7 @@
   "struct_type.number": 45,
   "struct_type.fields": 10,
   "struct_type.items": 1,
+  "struct_type.field_count": 3,
   "flat_string.number": 6,
   "flat_string.fields": 1,
   "flat_string.items": 1,

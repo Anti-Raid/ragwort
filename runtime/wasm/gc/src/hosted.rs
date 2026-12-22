@@ -5,7 +5,8 @@
 //! See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 //!
 //! The import runs inside the mutation of the export that reads the table. Each such export asks [`room`](crate::room)
-//! before the access and nothing after it, so a collection never repeats a question to the host.
+//! before the access and nothing after it. If the operation then runs out of memory, it runs again after a collection, unless
+//! it asked the host to change an object. So the host may see a read twice, but never a write.
 
 use std::cell::{Cell, OnceCell, RefCell};
 
@@ -32,6 +33,8 @@ thread_local! {
     static BUFFER_TEXT: RefCell<Vec<u8>> = RefCell::new(vec![0; BUFFER_BYTES]);
     /// The status of the first question to the host that failed in the running export, which the export reports.
     static FAILED: Cell<Option<i32>> = const { Cell::new(None) };
+    /// Whether the running operation asked the host to change an object, or took its handle. See [`changed_host`].
+    static CHANGED: Cell<bool> = const { Cell::new(false) };
     /// The work of host texts read since an export last paid for them. See [`settle_work`].
     static TEXT_WORK: Cell<u64> = const { Cell::new(0) };
 }
@@ -85,6 +88,9 @@ fn ask(op: u32, handle: u64) -> Option<i64> {
 fn ask_written(op: u32, handle: u64) -> Option<i64> {
     let address = WORDS.with(|words| words.as_ptr() as usize as u32);
     set_word(RESULT, TAG_UNSET);
+    if matches!(op, TABLE_SET | TABLE_DELETE | TABLE_CLEAR | VECTOR_SET) {
+        CHANGED.set(true);
+    }
     // No borrow of the buffer is held while the host writes to it.
     let answer = crate::abi::host_object(op, handle, address);
     if answer < 0 {
@@ -93,6 +99,17 @@ fn ask_written(op: u32, handle: u64) -> Option<i64> {
         return None;
     }
     Some(answer)
+}
+
+/// Notes that an operation starts, for [`changed_host`].
+pub(crate) fn begin_operation() {
+    CHANGED.set(false);
+}
+
+/// Returns whether the running operation asked the host to change an object or took a handle of the host. It must not run
+/// again then: the host would see the change twice, or get a handle back that is in use. A read may be repeated.
+pub(crate) fn changed_host() -> bool {
+    CHANGED.get()
 }
 
 /// Keeps `status` as the failure of the running export, unless an earlier one is kept.
@@ -376,6 +393,7 @@ pub fn make_host_string(handle: u64, bytes: u32, chars: u32) -> u64 {
     let unused = Cell::new(Some(Handle(handle)));
     with_mutation_u64(|mc| {
         room(mc, SMALL + bytes as usize)?;
+        ready_for_handle(mc, bytes as usize)?;
         let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
         let number = handle.0;
         let text = RemoteText {
@@ -451,6 +469,20 @@ impl Drop for Handle {
     fn drop(&mut self) {
         queue_dead(self.0);
     }
+}
+
+/// The most that an object which holds a handle takes in the arena, with a new page for it.
+const HANDLE_ROOM: usize = 8 << 10;
+
+/// An operation calls this before it gives the host's handle to an object that counts `bytes` outside the arena's pages. If
+/// making the object fails, the handle goes back to the host, so the operation cannot run again after this. It fails here,
+/// where it still can, if there is no room.
+pub(crate) fn ready_for_handle(mc: &Mutation<'_>, bytes: usize) -> Result<(), i32> {
+    if !mc.fits(bytes.saturating_add(HANDLE_ROOM)) {
+        return Err(ERR_OUT_OF_MEMORY);
+    }
+    CHANGED.set(true);
+    Ok(())
 }
 
 /// Returns the cache limit that the host wrote as `word`.
@@ -631,6 +663,7 @@ pub fn make_host_table(handle: u64, shape: u64, writable: u32, bytes: u32, limit
         } else {
             Some(Shape::of(shape).ok_or(ERR_TYPE)?)
         };
+        ready_for_handle(mc, bytes as usize)?;
         let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
         let made = Made { writable: writable != 0, bytes: bytes as usize, limit: cache_limit(limit) };
         Ok(remote_table(mc, handle, shape, made).map_err(code)?.value(mc))
@@ -643,6 +676,7 @@ pub fn make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32, limit:
     let unused = Cell::new(Some(Handle(handle)));
     with_mutation_u64(|mc| {
         room(mc, SMALL + bytes as usize)?;
+        ready_for_handle(mc, bytes as usize)?;
         let handle = unused.take().ok_or(ERR_INVALID_ARG)?;
         let made = Made { writable: writable != 0, bytes: bytes as usize, limit: cache_limit(limit) };
         Ok(remote_vector(mc, handle, len as usize, made).map_err(code)?.value(mc))

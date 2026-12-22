@@ -681,3 +681,91 @@ fn a_host_text_that_changed_fails_the_read() {
         assert_eq!(export(&mut runtime, Export::StringByteLen, &[string]), 100);
     }
 }
+
+/// The same text under every key, and a count of the writes. `limit` is the table's cache limit.
+struct Archive {
+    counts: Rc<Counts>,
+    text: String,
+    limit: Option<usize>,
+}
+
+impl HostTable for Archive {
+    fn writable(&self) -> bool {
+        true
+    }
+
+    fn len(&self) -> usize {
+        0
+    }
+
+    fn has(&self, _: Key<'_>) -> bool {
+        true
+    }
+
+    fn get(&self, key: Key<'_>, out: &mut dyn HostOut) -> bool {
+        self.counts.read(key);
+        out.string(&self.text);
+        true
+    }
+
+    fn keys(&self) -> Vec<Key<'_>> {
+        Vec::new()
+    }
+
+    fn set(&mut self, _: Key<'_>, _: Key<'_>) -> Result<(), Refused> {
+        self.counts.writes.set(self.counts.writes.get() + 1);
+        Ok(())
+    }
+
+    fn cache_limit(&self) -> Option<usize> {
+        self.limit
+    }
+}
+
+/// The runtime learns the length of a host text only from the answer. If garbage leaves no room for it, the runtime frees the
+/// garbage and asks once more.
+#[test]
+fn a_large_host_text_fits_once_garbage_is_freed() {
+    const ROUNDS: usize = 20;
+    let mut runtime = runtime();
+    let counts = Rc::new(Counts::default());
+    in_step(&mut runtime, |cx| {
+        let archive = cx.external_table(Archive { counts: Rc::clone(&counts), text: "a".repeat(3 << 20), limit: Some(0) }, None, 0)?;
+        let archive = cx.table_value(archive);
+        for _ in 0..ROUNDS {
+            // Nothing holds the text after its round.
+            cx.scope(&mut (), &[archive], |cx, _, carried| {
+                let table = cx.as_table(carried[0]).ok_or(Fault::WrongType)?;
+                let text = cx.table_get(table, cx.value_from_bits(fixnum(1)))?.and_then(|text| cx.as_str(text)).ok_or(Fault::WrongType)?;
+                assert_eq!(cx.str_byte_len(text)?, 3 << 20);
+                Ok(cx.void())
+            })?;
+        }
+        Ok(())
+    });
+    assert!(counts.reads.get() > ROUNDS, "no read ran out of memory, so the test shows nothing");
+    assert!(counts.reads.get() <= 2 * ROUNDS);
+}
+
+/// A write that runs out of memory after the host stored the value fails. The host does not see it again.
+#[test]
+fn a_write_to_the_host_is_never_repeated() {
+    let mut runtime = runtime();
+    let counts = Rc::new(Counts::default());
+    let mut tried = 0;
+    let failed = runtime.step(|session| {
+        session.with_cx(|cx| {
+            let archive = cx.external_table(Archive { counts: Rc::clone(&counts), text: String::new(), limit: None }, None, 0)?;
+            // The runtime caches every value written, so the cache grows until it does not fit.
+            for number in 0..2_000_000 {
+                tried += 1;
+                let key = cx.value_from_bits(fixnum(number));
+                cx.table_set(archive, key, key)?;
+                assert_eq!(counts.writes.get(), tried);
+            }
+            Ok::<(), Fault>(())
+        })
+    });
+    assert!(!matches!(failed, Ok(Ok(()))), "no write ran out of memory, so the test shows nothing");
+    assert_eq!(counts.writes.get(), tried);
+}

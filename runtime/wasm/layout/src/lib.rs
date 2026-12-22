@@ -169,6 +169,7 @@ const _: () = {
     assert!(WASM_WINDER_PARENT < WASM_WINDER.fields as usize);
     assert!(WASM_COROUTINE_STATE < WASM_COROUTINE.fields as usize);
     assert!(STRUCT_KIND < STRUCT.fields as usize && STRUCT.items);
+    assert!(STRUCT_TYPE_FIELDS < STRUCT_TYPE.fields as usize);
     assert!(VECTOR.items && IMMUTABLE_VECTOR.items && VECTOR.fields == IMMUTABLE_VECTOR.fields);
     assert!(FLAT_STRING_CHARS < FLAT_STRING.fields as usize && FLAT_STRING.items);
     assert!(FLAT_CHARS_BITS < 64 && FLAT_UNUSED_SHIFT < 61);
@@ -755,6 +756,7 @@ pub fn facts() -> Vec<Fact> {
     facts.object("struct", STRUCT);
     facts.add("struct.kind", STRUCT_KIND as u64);
     facts.object("struct_type", STRUCT_TYPE);
+    facts.add("struct_type.field_count", STRUCT_TYPE_FIELDS as u64);
     facts.object("flat_string", FLAT_STRING);
     facts.add("flat_string.chars", FLAT_STRING_CHARS as u64);
     facts.add("flat_string.chars_bits", FLAT_CHARS_BITS);

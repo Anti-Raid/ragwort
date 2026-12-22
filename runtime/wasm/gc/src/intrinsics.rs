@@ -159,9 +159,23 @@ impl Runtime {
         // An operation in the runtime runs in a step that it does not hold, so it never asks for a collection itself. The
         // call asks first, as for a small allocation. The arguments are below `sp`, which the collection keeps.
         let asked = self.arena.mutate(|mc| room(mc, SMALL));
-        if asked == Err(ERR_NEEDS_COLLECTION) {
+        let collected = asked == Err(ERR_NEEDS_COLLECTION);
+        if collected {
             self.collect_for_call().map_err(Failed::Status)?;
         }
+        crate::hosted::begin_operation();
+        let mut result = self.call_intrinsic(op, fns, count);
+        // Only the operation knows how much it allocates, so a collection that would have made the room may not have run.
+        // Every operation allocates before it changes anything, or changes the same thing when it runs again.
+        if result == Err(Fault::OutOfMemory) && !collected && self.collect_for_retry().map_err(Failed::Status)? {
+            forget_failure();
+            result = self.call_intrinsic(op, fns, count);
+        }
+        result.map_err(Failed::Fault)
+    }
+
+    /// Calls `fns`, the entry points of intrinsic `op`, on the top `count` slots below `sp`, and notes what it allocated.
+    fn call_intrinsic(&mut self, op: u32, fns: ValueFns, count: usize) -> Result<u64, Fault> {
         let Runtime { arena, stacks, .. } = self;
         let (result, allocated) = arena.mutate(|mc| {
             let before = mc.made();
@@ -185,7 +199,7 @@ impl Runtime {
         });
         // The operation did not ask before it allocated, so the next call asks for what it took.
         note_allocated(allocated);
-        result.map_err(Failed::Fault)
+        result
     }
 
     /// Returns the entry points of intrinsic number `op`, which takes `count` arguments.
