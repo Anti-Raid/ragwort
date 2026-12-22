@@ -743,7 +743,10 @@ fn a_large_host_text_fits_once_garbage_is_freed() {
         }
         Ok(())
     });
-    assert!(counts.reads.get() > ROUNDS, "no read ran out of memory, so the test shows nothing");
+    // A stress build collects so often that no read runs out of memory.
+    if std::env::var_os("RAGWORT_STRESS_EVERY").is_none() {
+        assert!(counts.reads.get() > ROUNDS, "no read ran out of memory, so the test shows nothing");
+    }
     assert!(counts.reads.get() <= 2 * ROUNDS);
 }
 
