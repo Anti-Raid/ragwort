@@ -369,9 +369,8 @@ fn a_coroutine_that_waits_for_the_host_goes_on_with_its_continuations() {
                 panic!("the coroutine did not wait");
             };
             assert!(host);
-            let items = session.with_cx(|cx| cx.list_items(values)).expect("a list").expect("a proper list");
-            assert_eq!(items.len(), 5);
-            for (index, item) in items.iter().enumerate() {
+            assert_eq!(values.len(), 5);
+            for (index, item) in values.iter().enumerate() {
                 let text = session
                     .with_cx(|cx| {
                         let string = cx.as_str(*item).ok_or(Fault::WrongType)?;
@@ -523,4 +522,28 @@ fn a_long_callback_pauses_and_goes_on() {
     // Enough work to pass a slice, so the callback's run pauses inside the host call and collects there.
     let source = "(rg/intr p43b/call-procedure (lambda (n) (let loop ((i 0) (s 0)) (if (rg/intr < i n) (loop (rg/intr + i 1) (rg/intr + s 1)) s))) 3000000)";
     agrees(source, 3000000);
+}
+
+#[test]
+fn a_host_call_yields_any_number_of_values_to_the_host() {
+    for count in [0, 1, 2, 12] {
+        let (mut runtime, last) = loaded(&format!("(rg/intr p43/hold-wait {count})"));
+        runtime
+            .step(|session| {
+                Wasm::<Wasmtime>::set_fuel(session, FUEL);
+                let Ran::Yielded { values, host } = run_to_end(session, &last) else { panic!("the coroutine did not wait") };
+                assert!(host);
+                assert_eq!(values.len(), count);
+                for (index, value) in values.into_iter().enumerate() {
+                    let text = session
+                        .with_cx(|cx| {
+                            let string = cx.as_str(value).ok_or(Fault::WrongType)?;
+                            cx.str_text(string)
+                        })
+                        .expect("the text");
+                    assert_eq!(text, format!("waiting value number {index}, long enough to live in the arena"));
+                }
+            })
+            .expect("a step");
+    }
 }

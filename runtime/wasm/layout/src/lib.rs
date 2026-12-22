@@ -233,8 +233,8 @@ pub const WINDOW_FRAME: u32 = 12;
 pub const WINDOW_MARKS: u32 = 16;
 /// The running program's winders: a chain of `WasmWinder`s, innermost first, or the empty list. A `u64` value.
 pub const WINDOW_WINDERS: u32 = 24;
-/// The list of values that goes with a returned `VALUES`. A `u64` value.
-pub const WINDOW_VALUES: u32 = 32;
+/// How many values go with a returned `VALUES`. They are in the top slots of the running segment. A `u64` number.
+pub const WINDOW_COUNT: u32 = 32;
 /// The value that a control export leaves for compiled code to return into the record whose offset it returns. A `u64`
 /// value.
 pub const WINDOW_VALUE: u32 = 40;
@@ -809,7 +809,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("window.frame", WINDOW_FRAME);
     facts.add("window.marks", WINDOW_MARKS);
     facts.add("window.winders", WINDOW_WINDERS);
-    facts.add("window.values", WINDOW_VALUES);
+    facts.add("window.count", WINDOW_COUNT);
     facts.add("window.value", WINDOW_VALUE);
     facts.add("window.pause_at", WINDOW_PAUSE_AT);
     facts.add("window.bytes", WINDOW_BYTES);

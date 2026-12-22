@@ -200,6 +200,116 @@ fn values_live_across_inline_vectors_and_structs_survive_their_slow_paths() {
 }
 
 #[test]
+fn values_live_across_inline_pairs_and_closures_survive_their_slow_paths() {
+    // As above: the objects use up the room for inline allocation, and in a stress build the call that makes the next one collects.
+    for (made, count) in [("(rg/intr cons i i)", 1500), ("(lambda () (rg/intr vector i a b c d e f))", 300)] {
+        let mut lets = String::new();
+        let objects = format!("(set! sink {made})\n").repeat(count);
+        for index in 0..8 {
+            lets.push_str(&format!("(s{index} (rg/intr string-length (rg/intr make-string 2000000 #\\a)))\n"));
+        }
+        let source = format!(
+            "(define seed 0)
+             (set! seed 1)
+             (define sink #f)
+             (define (probe i a b c d e f)
+               (let* ((keep (rg/intr cons seed 2))
+                      (w (rg/intr make-weak keep))
+                      (g (rg/intr make-weak (rg/intr cons seed 4)))
+                      (made (begin {objects} 0))
+                      {lets})
+                 (if (rg/intr = (rg/intr + s0 s7) 4000000) {VERDICT} 4)))
+             (probe 7 1 2 3 4 5 6)"
+        );
+        assert_eq!(run(&source), 1, "{made}");
+    }
+}
+
+#[test]
+fn a_loop_pauses_and_goes_on_with_any_number_of_live_values() {
+    // The loop runs for several slices of work. A pause of up to 32 live values goes through a helper of the module.
+    for count in [1, 2, 20, 29, 30, 31, 32, 33, 40] {
+        let (mut binds, mut nexts, mut sum) = (String::new(), String::new(), String::from("0"));
+        for index in 0..count {
+            binds.push_str(&format!(" (v{index} {index})"));
+            nexts.push_str(&format!(" (rg/intr + v{index} {index})"));
+            sum = format!("(rg/intr + {sum} (rg/intr * {} v{index}))", index + 1);
+        }
+        let source = format!(
+            "(define (probe n)
+               (rg/loop l ((i 0){binds})
+                 (if (rg/intr = i n)
+                     (rg/break l {sum})
+                     (rg/continue l (rg/intr + i 1){nexts}))))
+             (probe 200000)"
+        );
+        let mut expected = 0;
+        for index in 0..count {
+            expected += (index + 1) * index * 200_001;
+        }
+        assert_eq!(run(&source), expected, "{count} values");
+    }
+}
+
+#[test]
+fn a_call_of_any_procedure_gets_every_argument_whatever_their_number() {
+    // The compiler does not know the callees, and only the first takes a call with no helper.
+    for count in [0, 1, 2, 7, 8, 9, 30, 31, 32, 40] {
+        let (mut names, mut arguments, mut sum) = (String::new(), String::new(), String::from("0"));
+        let mut expected = 0;
+        for index in 1..=count {
+            names.push_str(&format!(" a{index}"));
+            arguments.push_str(&format!(" {index}"));
+            sum = format!("(rg/intr + {sum} (rg/intr * {index} a{index}))");
+            expected += index * index;
+        }
+        let mut with_rest = String::from("rest");
+        if count > 0 {
+            with_rest = format!("({names} . rest)");
+        }
+        let source = format!(
+            "(define procedures (rg/intr vector
+               (lambda ({names}) {sum})
+               (case-lambda (({names}) {sum}) ((z{names}) -1))
+               (lambda {with_rest} (if (rg/intr null? rest) {sum} -1))))
+             (define (call index) ((rg/intr vector-ref procedures index){arguments}))
+             (rg/intr + (call 0) (rg/intr + (call 1) (call 2)))"
+        );
+        assert_eq!(run(&source), 3 * expected, "{count} arguments");
+    }
+}
+
+#[test]
+fn every_value_live_across_a_slow_path_survives_it_whatever_their_number() {
+    // Slow paths of up to 32 values go through a function that the module shares, and larger ones push their values in place.
+    // Each of the pairs is live across every addition to the bignum. The 40 sums take 20 MiB, and no loop pauses between them, so
+    // the collections run inside the additions.
+    let mut additions = String::new();
+    for number in 1..=40 {
+        additions.push_str(&format!("(set! sum (rg/intr + seed {number})) "));
+    }
+    for pairs in [1, 5, 27, 28, 29, 30, 31, 32, 33, 40] {
+        let (mut binds, mut weak, mut checks) = (String::new(), String::new(), String::from("0"));
+        for index in 0..pairs {
+            binds.push_str(&format!("(k{index} (rg/intr cons seed {index})) "));
+            weak.push_str(&format!(" (rg/intr make-weak k{index})"));
+            checks = format!("(rg/intr + {checks} (if (rg/intr eq? (rg/intr weak/upgrade (rg/intr vector-ref ws {index})) k{index}) 1 0))");
+        }
+        let source = format!(
+            "(define seed 0)
+             (define sum 0)
+             (set! seed (rg/intr expt 2 4194304))
+             (define (probe)
+               (let* ({binds} (ws (rg/intr vector{weak})))
+                 {additions}
+                 {checks}))
+             (probe)"
+        );
+        assert_eq!(run(&source), pairs, "{pairs} pairs");
+    }
+}
+
+#[test]
 fn garbage_never_makes_a_large_string_run_out_of_memory() {
     // Small garbage goes unnoticed by the check before a call, so the large string is what finds the arena full.
     for vectors in [0, 100, 250, 1000] {

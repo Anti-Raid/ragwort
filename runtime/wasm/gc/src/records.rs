@@ -29,7 +29,7 @@ use crate::{
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
     WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields, WasmContinuation,
     WasmContinuationFields, WasmCoroutine, WasmCoroutineFields, WasmJump, WasmJumpFields, WasmWinder, WasmWinderFields,
-    clear_error, code, note_allocated, set_last_error, with_arena_mut,
+    ERR_NEEDS_COLLECTION, clear_error, code, hosted, note_allocated, room, set_last_error, with_arena_mut,
 };
 
 #[cfg(test)]
@@ -871,7 +871,7 @@ impl Stacks {
         };
         self.window.value.set(jump.delivered(mc).to_bits());
         if jump.delivered(mc) == Value::VALUES {
-            self.window.values.set(jump.list(mc).to_bits());
+            self.put_list(mc, jump.list(mc))?;
         }
         Ok(Some(at))
     }
@@ -1012,8 +1012,8 @@ fn mark_of(pair: Value<'_>) -> Result<Pair<'_>, i32> {
 /// How a control call starts a jump.
 #[derive(Clone, Copy)]
 enum Begin {
-    /// Throws value `value` to continuation `k`.
-    Throw { k: u64, value: u64 },
+    /// Throws value `value` to continuation `k`. With `VALUES`, `list` holds the values.
+    Throw { k: u64, value: u64, list: u64 },
     /// Raises `value`.
     Raise(u64),
     /// Raises an error object for a fault. See [`raise_fault`].
@@ -1024,16 +1024,10 @@ enum Begin {
 
 impl Begin {
     /// Makes the jump.
-    fn jump<'gc>(self, mc: &Mutation<'gc>, stacks: &Stacks) -> Result<Gc<'gc, WasmJump>, i32> {
+    fn jump<'gc>(self, mc: &Mutation<'gc>) -> Result<Gc<'gc, WasmJump>, i32> {
         match self {
-            Begin::Throw { k, value } => {
-                let value = Value::from_bits(value);
-                let list = if value == Value::VALUES {
-                    Value::from_bits(stacks.window.values.get())
-                } else {
-                    Value::NULL
-                };
-                make_jump(mc, JumpKind::Throw, Value::from_bits(k), value, list)
+            Begin::Throw { k, value, list } => {
+                make_jump(mc, JumpKind::Throw, Value::from_bits(k), Value::from_bits(value), Value::from_bits(list))
             }
             Begin::Raise(value) => make_raise(mc, Value::from_bits(value)),
             Begin::Fault(code) => make_raise(mc, code_condition(mc, code)?),
@@ -1043,11 +1037,38 @@ impl Begin {
 }
 
 impl Runtime {
+    /// Pops the values that go with a returned `VALUES` and returns them as a list. They stay on the stack during a collection
+    /// that the list needs. Nothing roots the list, so no collection may run before it has a place.
+    fn listed_values(&mut self) -> Result<u64, i32> {
+        hosted::begin_operation();
+        let count = usize::try_from(self.stacks.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        let first = self.arena.mutate(|mc| {
+            room(mc, Pairs::room(count))?;
+            self.stacks.listed_values(mc).map(Value::to_bits)
+        });
+        let again = match first {
+            Err(ERR_NEEDS_COLLECTION) => {
+                self.collect_for_call()?;
+                true
+            }
+            Err(ERR_OUT_OF_MEMORY) => self.collect_for_retry()?,
+            _ => false,
+        };
+        let mut listed = first;
+        if again {
+            listed = self.arena.mutate(|mc| self.stacks.listed_values(mc).map(Value::to_bits));
+        }
+        let list = listed?;
+        self.stacks.pop(count);
+        self.pause_if_due();
+        Ok(list)
+    }
+
     /// Makes the jump that `begin` describes and runs it, and reports the record to return into.
     fn run_jump(&mut self, begin: Begin) -> i32 {
         let Runtime { arena, stacks, .. } = self;
         let result = arena.mutate(|mc| {
-            let jump = begin.jump(mc, stacks)?;
+            let jump = begin.jump(mc)?;
             stacks.jump(mc, jump)
         });
         report(result)
@@ -1056,9 +1077,19 @@ impl Runtime {
 
 /// Throws `value` to continuation `k`: runs the winders between here and `k`, then returns `value` to `k`'s top record,
 /// or to the record below an escape continuation's escape record. A used one-shot or escape continuation raises
-/// `continuation-used`. With `value` `VALUES`, the window's `values` go along.
+/// `continuation-used`. With `value` `VALUES`, the values on top of the stack go along.
 pub fn throw(k: u64, value: u64) -> i32 {
-    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::Throw { k, value }))
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let mut list = Value::NULL.to_bits();
+        // The jump cuts the stack, so it takes the values along in a list.
+        if value == Value::VALUES.to_bits() {
+            list = match rt.listed_values() {
+                Ok(list) => list,
+                Err(status) => return report(Err(status)),
+            };
+        }
+        rt.run_jump(Begin::Throw { k, value, list })
+    })
 }
 
 /// Raises `value`: runs the winders between here and the nearest guard, then returns `value` into the guard's record
@@ -1199,14 +1230,16 @@ pub fn mark_value(key: u64, default: u64) -> u64 {
     })
 }
 
-/// Returns the values that `value` stands for, as a list: the window's `values` for `VALUES`, else the one value.
+/// Returns the values that `value` stands for, as a list: for `VALUES` the ones on top of the stack, which it pops, else the one
+/// value.
 pub fn values_list(value: u64) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
-        let Runtime { arena, stacks, .. } = rt;
+        if value == Value::VALUES.to_bits() {
+            let result = rt.listed_values();
+            return report_value(result);
+        }
+        let Runtime { arena, .. } = rt;
         let result = arena.mutate(|mc| {
-            if value == Value::VALUES.to_bits() {
-                return Ok(stacks.window.values.get());
-            }
             note_allocated(MADE);
             let made = Pairs::new(mc).cons(Value::from_bits(value), Value::NULL).map_err(code)?;
             Ok(made.value(mc).to_bits())
@@ -1364,8 +1397,11 @@ pub fn coroutine_host_resume(co: u64, value: u64) -> i32 {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| {
             let co_val = Value::from_bits(co);
+            let value = Value::from_bits(value);
+            let taken = stacks.take_values(mc, value)?;
             let moved = stacks.host_enter(mc, co_val);
-            stacks.switched(mc, moved, Value::from_bits(value), Fault::NotPending)
+            stacks.put_taken(mc, taken, moved)?;
+            stacks.switched(mc, moved, value, Fault::NotPending)
         });
         report(result)
     })
@@ -1636,33 +1672,20 @@ impl Stacks {
         }
     }
 
-    /// Like [`Stacks::switched`] for `co/yield`: if the resumer is the host's entry record on the main segment,
-    /// converts `value` to a list and rewrites the entry record to `Support::YieldToHost`.
+    /// Like [`Stacks::switched`] for `co/yield`: if the resumer is the host's entry record on the main segment, rewrites the entry
+    /// record to `Support::YieldToHost`.
     pub(super) fn switched_suspend<'gc>(&mut self, mc: &Mutation<'gc>, result: Result<i32, i32>, value: Value<'gc>, refused: Fault) -> Result<i32, i32> {
-        match result {
-            Ok(at) => {
-                if self.current == Value::FALSE.to_bits() {
-                    let (words, top) = self.running(mc)?;
-                    if let Ok(header) = Header::read(words, top, at as usize)
-                        && header.kind == RecordKind::HostEntry
-                    {
-                        let list = if value == Value::VALUES {
-                            Value::from_bits(self.window.values.get())
-                        } else {
-                            note_allocated(MADE);
-                            Pairs::new(mc).cons(value, Value::NULL).map_err(code)?.value(mc)
-                        };
-                        let yield_to_host = support(Support::YieldToHost)?;
-                        rewrite_resume(words, at as usize, yield_to_host)?;
-                        self.window.value.set(list.to_bits());
-                        return Ok(at);
-                    }
-                }
-                self.window.value.set(value.to_bits());
-                Ok(at)
+        if let Ok(at) = result
+            && self.current == Value::FALSE.to_bits()
+        {
+            let (words, top) = self.running(mc)?;
+            if let Ok(header) = Header::read(words, top, at as usize)
+                && header.kind == RecordKind::HostEntry
+            {
+                rewrite_resume(words, at as usize, support(Support::YieldToHost)?)?;
             }
-            other => self.switched(mc, other, value, refused),
         }
+        self.switched(mc, result, value, refused)
     }
 
     /// Enters coroutine `co` from the host, accepting `CORO_NEW`, `CORO_SUSPENDED`, or `CORO_WAITING` (rejoining a
@@ -1764,7 +1787,14 @@ impl Stacks {
         self.one_shot = resumer_one_shot;
         let host_yield_to_host = support(Support::HostYieldToHost)?;
         rewrite_resume(main_words, main_frame, host_yield_to_host)?;
-        self.window.value.set(values.to_bits());
+        // One value is returned as itself, as from a function.
+        let only = Pair::of(values).filter(|pair| pair.tail(mc) == Value::NULL);
+        if let Some(only) = only {
+            self.window.value.set(only.head(mc).to_bits());
+        } else {
+            self.put_list(mc, values)?;
+            self.window.value.set(Value::VALUES.to_bits());
+        }
         i32::try_from(main_frame).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 

@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "stamp": "0x1b819366d5d95745",
+  "stamp": "0xa6681e07388ce6fa",
   "tag_mask": 15,
   "object_tag": 1,
   "type_shift": 16,
@@ -141,7 +141,7 @@
   "window.frame": 12,
   "window.marks": 16,
   "window.winders": 24,
-  "window.values": 32,
+  "window.count": 32,
   "window.value": 40,
   "window.pause_at": 48,
   "window.bytes": 56,

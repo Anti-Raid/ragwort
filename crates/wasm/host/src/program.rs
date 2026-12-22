@@ -14,8 +14,8 @@ use crate::cx::{Calls, ERROR_SENTINEL, WasmValue, fault_of};
 use crate::engine::{Access, Engine, EngineError, Export, TrapKind};
 use crate::layout::{
     PAUSE_NOW, PROGRAM_CODE_HEADER, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE,
-    STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, SUPPORT_COUNT, VALUE_NULL, VALUE_VALUES, VALUE_VOID, WINDOW_PAUSE_AT,
-    WINDOW_VALUE, WINDOW_VALUES,
+    STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, SUPPORT_COUNT, VALUE_NULL, VALUE_VALUES, VALUE_VOID, WINDOW_COUNT,
+    WINDOW_END, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE,
 };
 use crate::state::{HostState, WasmHandle};
 
@@ -254,6 +254,34 @@ pub(crate) fn resume_run<'gc, E: Engine>(session: &mut WasmSession<'_, 'gc, E>) 
     enter_run::<E>(&mut E::cx(instance), state, &support, "continue_run", &[])
 }
 
+impl Calls<'_> {
+    /// Returns the values that a run which just ended with `VALUES` left at `sp`. The next runtime call may overwrite them.
+    fn returned_values(&mut self, state: &mut HostState) -> Result<Vec<u64>, Fault> {
+        let window = self.stack_window(state)?;
+        let count = self.read_word(window + WINDOW_COUNT)?;
+        // `sp` and `end` are `u32`s.
+        let sp = self.read_word(window + WINDOW_SP)? as u32;
+        let end = self.read_word(window + WINDOW_END)? as u32;
+        if count > u64::from(end.saturating_sub(sp) / 8) {
+            return Err(Fault::Malformed);
+        }
+        let mut bytes = vec![0; count as usize * 8];
+        self.access.read(sp, &mut bytes).map_err(|_| Fault::Malformed)?;
+        let mut values = Vec::with_capacity(count as usize);
+        for word in bytes.as_chunks::<8>().0 {
+            values.push(u64::from_le_bytes(*word));
+        }
+        Ok(values)
+    }
+
+    /// Reads the `u64` at `address`.
+    fn read_word(&mut self, address: u32) -> Result<u64, Fault> {
+        let mut word = [0; 8];
+        self.access.read(address, &mut word).map_err(|_| Fault::Malformed)?;
+        Ok(u64::from_le_bytes(word))
+    }
+}
+
 /// Resumes `coroutine` with `values`, as [`Wasm::resume`](crate::Wasm::resume) does.
 pub(crate) fn resume_coroutine<'gc, E: Engine>(
     session: &mut WasmSession<'_, 'gc, E>,
@@ -370,15 +398,7 @@ pub(crate) fn enter_run<'gc, E: Engine>(
     };
     if result != ERROR_SENTINEL {
         let returned = if result == VALUE_VALUES {
-            let window = calls.stack_window(&mut held)?;
-            let mut word = [0; 8];
-            calls.access.read(window + WINDOW_VALUES, &mut word).map_err(|_| Fault::Malformed)?;
-            let list = u64::from_le_bytes(word);
-            if list == VALUE_NULL {
-                VALUE_VOID
-            } else {
-                calls.value(Export::Car, &[list])?
-            }
+            calls.returned_values(&mut held)?.first().copied().unwrap_or(VALUE_VOID)
         } else {
             result
         };
@@ -413,9 +433,19 @@ pub(crate) fn enter_run<'gc, E: Engine>(
     if status == i64::from(STATUS_YIELDED) || status == i64::from(STATUS_HOST_YIELDED) {
         let mut word = [0; 8];
         calls.access.read(window + WINDOW_VALUE, &mut word).map_err(|_| Fault::Malformed)?;
-        let values = u64::from_le_bytes(word);
-        calls.keep(&mut held, values)?;
-        return Ok(Ran::Yielded { values: WasmValue::new(values), host: status == i64::from(STATUS_HOST_YIELDED) });
+        let value = u64::from_le_bytes(word);
+        let yielded = if value == VALUE_VALUES {
+            calls.returned_values(&mut held)?
+        } else {
+            vec![value]
+        };
+        let mut values = Vec::with_capacity(yielded.len());
+        for bits in yielded {
+            held.held.hold(bits);
+            values.push(WasmValue::new(bits));
+        }
+        calls.flush(&mut held)?;
+        return Ok(Ran::Yielded { values, host: status == i64::from(STATUS_HOST_YIELDED) });
     }
     // A fatal fault: the run's records are dropped before the host enters again.
     calls.status(Export::UnwindRun, &[])?;

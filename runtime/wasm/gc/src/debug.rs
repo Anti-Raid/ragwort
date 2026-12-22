@@ -28,7 +28,7 @@ use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RecordKind};
 
-use super::{Header, Landing, Stacks};
+use super::{Header, Landing, Stacks, status_fault};
 use crate::{
     ERROR_SENTINEL, ErrorCode, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields,
     WasmContinuation, WasmCoroutine, WasmCoroutineFields, clear_error, code, set_last_error, with_arena_mut, with_mutation_i32,
@@ -493,12 +493,13 @@ impl<'gc> Walk<'gc> {
 
 /// Runs `debug-info` (`kind` without `TRACEBACK`) or `debug-traceback` on the top `count` slots below `sp`, deepest
 /// first, and pops them. With `TAIL`, the request replaced the frame that made it; otherwise `site` is the site entry where
-/// that frame made it. Returns the value, or `VALUES` with the window's `values` for several, or [`ERROR_SENTINEL`] with the
+/// that frame made it. Returns the value, or `VALUES` with several on the stack in their place, or [`ERROR_SENTINEL`] with the
 /// fault in the last-error word.
 pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         let count = count as usize;
+        let mut popped = false;
         let result = arena.mutate(|mc| {
             let (segment, first) = stacks.arguments(mc, count).map_err(|_| Fault::Malformed)?;
             let words = segment.item_slots::<slot::u64>(mc).words();
@@ -522,11 +523,14 @@ pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
             if let [value] = values[..] {
                 return Ok(value.to_bits());
             }
-            let list = Pairs::new(mc).list(&values)?;
-            stacks.window.values.set(list.to_bits());
+            stacks.pop(count);
+            popped = true;
+            stacks.put(mc, values.len(), values.iter().copied()).map_err(status_fault)?;
             Ok(Value::VALUES.to_bits())
         });
-        stacks.pop(count);
+        if !popped {
+            stacks.pop(count);
+        }
         match result {
             Ok(bits) => {
                 set_last_error(OK);

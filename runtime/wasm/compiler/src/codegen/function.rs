@@ -14,18 +14,18 @@ use ragwort_common_core::{Fault, MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
-use ragwort_wasm_inline::Import;
+use ragwort_wasm_inline::{Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
     ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
-    ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, RecordKind, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
-    WINDOW_BASE, WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES, WINDOW_WINDERS,
+    ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
+    WINDOW_BASE, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
     objects::{WasmContinuation, WasmWinder},
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
 use super::flow::{Flow, Stop, end_uses, inst_uses};
 use super::locals::{Locals, NONE};
-use super::{Constants, Extra, HOST_CALL_IMPORT, Plan, READ_LAST_ERROR, entry_params, is_object};
+use super::{Constants, Extra, HOST_CALL_IMPORT, Helper, Plan, READ_LAST_ERROR, entry_params, is_object};
 use crate::{Control, Convention, NATIVE_RAISE, Record, Scratch};
 
 /// A label that a branch can name, innermost last.
@@ -236,7 +236,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if work > 0 {
             let live: Vec<u32> = (0..self.params).collect();
             let resume = self.plan.resumes[self.index][&self.head];
-            self.convention.charge(&mut code, work, resume, &live);
+            let mut shared = None;
+            if !self.convention.native {
+                shared = self.helper(Helper::Pause(live.len()));
+            }
+            self.convention.charge(&mut code, work, resume, &live, shared);
         }
         if let Some(list_local) = self.tail_list {
             let positional = entry_params(self.function) - 2;
@@ -560,7 +564,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         let resume = self.plan.resumes[self.index][&next];
         let marked = matches!(inst, Inst::Prim { prim: Prim::Request(Request::WithMark), .. });
-        let record = Record { resume, kind: RecordKind::Call, marked };
+        let record = Record { marked, ..Record::call(resume) };
         self.convention.push_record(code, record, &live);
         // `record` is now on the stack and registered with `gc_add_guard` if guarded, so subsequent faults/raises land on it.
         let saved_guard = self.current_guard.take();
@@ -592,7 +596,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         for arg in args {
             locals.push(self.local(*arg));
         }
-        self.convention.call_procedure(code, self.local(f), &locals);
+        self.convention.call_procedure(code, self.local(f), &locals, self.helper(Helper::Call(locals.len())));
     }
 
     /// Pushes the parameters of a direct call: the closure `f`, `args`, and `Value::UNSUPPLIED` for each omitted optional
@@ -622,8 +626,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.paths.keep(code, &self.keep);
         self.push_arguments(code, *f, args, positional);
         code.call(native);
-        self.convention.paths.release(code, &self.keep);
-        code.local_set(result);
+        let returned_all = matches!(inst, Inst::Call { dst, .. } if index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst));
+        self.release_returned(code, result, returned_all);
         code.local_get(result).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         // Both are read before a guard's record is written, which may grow the segment and clear the last-error word.
         self.convention.paths.last_error(code);
@@ -641,9 +645,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.end();
         match inst {
             Inst::Call { dst, .. } => {
-                let returned_all = index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst);
                 if self.values.used[dst.0 as usize] && !returned_all {
-                    code.local_get(result).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
+                    self.convention.is_values(code, result);
+                    code.if_(BlockType::Empty);
                     self.raise_fault(code, Fault::ValueCount);
                     code.end();
                 }
@@ -655,34 +659,50 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         Ok(())
     }
 
-    /// Binds `dsts` to the values in `result`, which must be exactly as many, as the resume of an `Inst::Take` does.
+    /// Releases the kept values after a call that may have returned several, and moves the call's result into local `result`.
+    /// Returned values are above the kept ones. With `returned_all` they move down into their place, for the caller to return.
+    /// Otherwise they are popped, and [`Emitter::take`] reads them where they were.
+    fn release_returned(&self, code: &mut InstructionSink<'_>, result: u32, returned_all: bool) {
+        code.local_set(result);
+        if !returned_all {
+            self.convention.is_values(code, result);
+            code.if_(BlockType::Empty);
+            self.convention.pop_values(code);
+            code.end();
+        }
+        code.local_get(result);
+        self.convention.paths.release(code, &self.keep);
+        code.local_set(result);
+        if returned_all && !self.keep.is_empty() {
+            self.convention.is_values(code, result);
+            code.if_(BlockType::Empty);
+            self.convention.close_gap(code, self.keep.len() as u32);
+            code.end();
+        }
+    }
+
+    /// Binds `dsts` to the values that a native call returned in `result`, which must be exactly as many, as the resume of an
+    /// `Inst::Take` does. `sp` is already below the kept values, and the returned ones are above those.
     fn take(&self, code: &mut InstructionSink<'_>, result: u32, dsts: &[Val]) {
-        let values = Value::VALUES.to_bits() as i64;
-        let null = Value::NULL.to_bits() as i64;
+        self.convention.is_values(code, result);
         if let [only] = dsts {
-            code.local_get(result).i64_const(values).i64_eq().if_(BlockType::Empty);
+            code.if_(BlockType::Empty);
             self.raise_fault(code, Fault::Arity);
             code.end();
             code.local_get(result).local_set(self.local(*only));
             return;
         }
-        code.local_get(result).i64_const(values).i64_ne().if_(BlockType::Empty);
+        code.if_(BlockType::Result(ValType::I32));
+        self.convention.value_count(code);
+        code.i64_const(dsts.len() as i64).i64_ne().else_().i32_const(1).end();
+        code.if_(BlockType::Empty);
         self.raise_fault(code, Fault::Arity);
         code.end();
-        code.global_get(self.convention.paths.window).i64_load(self.memarg64(u64::from(WINDOW_VALUES))).local_set(result);
-        for dst in dsts {
-            self.convention.paths.is_pair(code, result);
-            code.i32_eqz().if_(BlockType::Empty);
-            self.raise_fault(code, Fault::Arity);
-            code.end();
-            self.convention.paths.car(code, result);
-            code.local_set(self.local(*dst));
-            self.convention.paths.cdr(code, result);
-            code.local_set(result);
+        let first = self.convention.scratch.address;
+        code.global_get(self.convention.paths.window).i32_load(self.memarg32(u64::from(WINDOW_SP))).local_set(first);
+        for (position, dst) in (self.keep.len() as u64..).zip(dsts) {
+            code.local_get(first).i64_load(self.memarg64(8 * position)).local_set(self.local(*dst));
         }
-        code.local_get(result).i64_const(null).i64_ne().if_(BlockType::Empty);
-        self.raise_fault(code, Fault::Arity);
-        code.end();
     }
 
     /// Emits a host call (`Prim::Host`): uses the typed `ragwort.host/<name>` import when declared for exact arity
@@ -727,7 +747,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if spread {
             // A failure pops the pushed slots and leaves its error in the last-error word: the refused fault for an improper
             // list, or the status of a fatal error.
-            code.i32_const(args.len() as i32).call(Extra::StackSpread.index()).local_tee(self.status);
+            code.i32_const(args.len() as i32).call(self.convention.control[Control::StackSpread as usize]).local_tee(self.status);
             code.i32_const(0).i32_lt_s().if_(BlockType::Empty);
             if tail {
                 self.push_guard_records(code);
@@ -837,7 +857,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.convention.call_runtime(code, Control::Capture);
                 code.local_set(self.wide);
                 self.raise_on_error(code, self.wide);
-                self.convention.call_procedure(code, self.local(*procedure), &[self.wide]);
+                self.convention.call_procedure(code, self.local(*procedure), &[self.wide], self.helper(Helper::Call(1)));
             }
             Request::Receive => {
                 if args.len() < 2 {
@@ -937,8 +957,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             }
         }
         code.call(Extra::Debug.index()).local_set(result).end().local_get(result);
-        self.convention.paths.release(code, &self.keep);
-        code.local_set(into);
+        self.release_returned(code, into, tail);
         self.raise_on_error(code, into);
     }
 
@@ -958,40 +977,22 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.control_call(code, Control::Apply);
     }
 
-    /// Packs `vals` (or `leading...` + spread `tail_list`) into `self.wide` (single value or `Value::VALUES` with the
-    /// list stored in `Window.values`), validating any spread list via fuel-charged `list?`.
+    /// Leaves in `self.wide` what stands for `vals`: the value if there is one, else `VALUES` with the values on top of the stack.
+    /// With `spread`, the last of `vals` is a list whose items take its place.
     fn pack_values(&self, code: &mut InstructionSink<'_>, vals: &[Val], spread: bool) {
-        if !spread {
-            if let [only] = vals {
-                code.local_get(self.local(*only)).local_set(self.wide);
+        if spread {
+            if vals.is_empty() {
+                self.raise_fault(code, Fault::Arity);
                 return;
             }
-            code.i64_const(Value::NULL.to_bits() as i64).local_set(self.wide);
-            self.cons_leading(code, vals);
-            self.values_in_window(code);
+            self.convention.spread_values(code, &self.locals_of(vals), self.wide);
+        } else if let [only] = vals {
+            code.local_get(self.local(*only)).local_set(self.wide);
             return;
-        }
-        let Some((&tail_list, leading)) = vals.split_last() else {
-            self.raise_fault(code, Fault::Arity);
-            return;
-        };
-        self.check_proper_list(code, self.local(tail_list));
-        code.local_get(self.local(tail_list)).local_set(self.wide);
-        self.cons_leading(code, leading);
-        if leading.len() <= 1 {
-            self.convention.paths.is_pair(code, self.wide);
-            code.local_tee(self.status).if_(BlockType::Empty);
-            self.convention.paths.cdr(code, self.wide);
-            code.i64_const(Value::NULL.to_bits() as i64).i64_eq().local_set(self.status).end();
-            code.local_get(self.status).if_(BlockType::Empty);
-            self.convention.paths.car(code, self.wide);
-            code.local_set(self.wide);
-            code.else_();
-            self.values_in_window(code);
-            code.end();
         } else {
-            self.values_in_window(code);
+            self.convention.push_values(code, &self.locals_of(vals), self.wide);
         }
+        self.raise_on_error(code, self.wide);
     }
 
     /// Conses the values of `leading` onto the list in `self.wide`, the last first. A cons that fails raises. The conses
@@ -1002,7 +1003,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         // The inline cons calls the runtime only when the bump window is full or the collector marks.
         for &arg in leading.iter().rev() {
-            self.convention.paths.cons(code, self.local(arg), self.wide, &self.keep);
+            self.convention.paths.cons(code, self.local(arg), self.wide, &self.keep, self.helper(Helper::kept(Import::Cons, self.keep.len())));
             code.local_set(self.wide);
             self.raise_on_error(code, self.wide);
         }
@@ -1010,18 +1011,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Raises `improper-list` unless the local `list` holds a proper list. The check pays for the list's length. Uses `self.wide`.
     fn check_proper_list(&self, code: &mut InstructionSink<'_>, list: u32) {
-        self.convention.paths.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[list], &self.keep);
+        self.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[list]);
         code.local_set(self.wide);
         self.raise_on_error(code, self.wide);
         code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
         self.raise_fault(code, Fault::ImproperList);
         code.end();
-    }
-
-    /// Stores the list of values in `self.wide` at `Window.values`, and sets `self.wide` to `#<values>`, which stands for them.
-    fn values_in_window(&self, code: &mut InstructionSink<'_>) {
-        code.global_get(self.convention.paths.window).local_get(self.wide).i64_store(self.memarg64(u64::from(WINDOW_VALUES)));
-        code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.wide);
     }
 
     /// Emits `(values args...)` (or `(apply values a0 .. tail)` when `spread`) in tail position.
@@ -1071,7 +1066,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     } else {
                         Intrinsic::Eqv
                     };
-                    self.convention.paths.intrinsic_call(code, u32::from(op as u16), &[value, self.wide], &self.keep);
+                    self.intrinsic_call(code, u32::from(op as u16), &[value, self.wide]);
                     code.local_set(self.wide);
                     self.raise_on_error(code, self.wide);
                     code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_ne().br_if(depth);
@@ -1213,12 +1208,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                         code.local_set(into);
                         self.raise_on_error(code, into);
                     } else {
+                        let mut shared = None;
+                        if made.captures.len() <= MAX_INLINE_UPVALUES as usize {
+                            shared = self.helper(Helper::kept(Import::MakeClosure, kept.len()));
+                        }
                         self.convention.paths.make_closure(
                             code,
                             |code| self.convention.table_index(code, self.plan.table + made.function),
                             self.plan.arities[made.function as usize],
                             made.captures.len() as u32,
                             &kept,
+                            shared,
                         );
                         code.local_set(into);
                         self.raise_on_error(code, into);
@@ -1256,7 +1256,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.paths.push(code, &self.locals_of(args));
         // The list's items replace it on the stack. A failure pops the pushed slots and leaves its error in the last-error word,
         // so the block leaves the sentinel and the error raises after the kept values are released, as for any failed call.
-        code.i32_const(args.len() as i32).call(Extra::StackSpread.index()).local_tee(self.status);
+        code.i32_const(args.len() as i32).call(self.convention.control[Control::StackSpread as usize]).local_tee(self.status);
         code.i32_const(0).i32_lt_s().if_(BlockType::Empty);
         code.i64_const(ERROR_SENTINEL as i64).local_set(result).br(1).end();
         code.i32_const(op as i32).local_get(self.status).call(self.convention.paths.imports[Import::Intrinsic as usize]);
@@ -1264,6 +1264,33 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.paths.release(code, &self.keep);
         code.local_set(into);
         self.raise_on_error(code, into);
+    }
+
+    /// Emits a call of intrinsic `op` on the values in locals `args`, which keeps [`Emitter::keep`] and pushes the result. It is
+    /// emitted in place: a shared call takes about 3 ns more, which counts for an operation that always calls the runtime.
+    fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32]) {
+        self.convention.paths.intrinsic_call(code, op, args, &self.keep, None);
+    }
+
+    /// Emits the same call where it seldom runs, such as the slow path of an inline operation. The module's shared intrinsic
+    /// call makes it, which keeps the site small.
+    fn slow_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32]) {
+        self.convention.paths.intrinsic_call(code, op, args, &self.keep, self.shared_call(args.len()));
+    }
+
+    /// Returns the module's shared intrinsic call for `args` arguments and the values of [`Emitter::keep`], if it has one.
+    fn shared_call(&self, args: usize) -> Option<u32> {
+        self.helper(Helper::Path(ragwort_wasm_inline::Helper::Intrinsic(self.keep.len() + args)))
+    }
+
+    /// Returns the module's write barrier for a stored object.
+    fn barrier(&self) -> Option<u32> {
+        self.helper(Helper::Path(ragwort_wasm_inline::Helper::WriteBarrier))
+    }
+
+    /// Returns the function of `helper`, which the module has from now on, or `None` if it would take too many values.
+    fn helper(&self, helper: Helper) -> Option<u32> {
+        self.plan.helpers.borrow_mut().function(helper)
     }
 
     /// Returns the locals that hold `args`, in order.
@@ -1432,7 +1459,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_set(into);
             }
             SlotOp::Store | SlotOp::StoreChecked => {
-                self.convention.paths.store_module_item(code, self.module, self.index_local, self.local(args[0]));
+                self.convention.paths.store_module_item(code, self.module, self.index_local, self.local(args[0]), self.barrier());
                 code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
             }
         }
@@ -1467,10 +1494,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             locals.push(self.local(*arg));
         }
         if matches!(intrinsic, Intrinsic::MakeVectorOf | Intrinsic::MakeStruct) {
-            if intrinsic == Intrinsic::MakeVectorOf {
-                self.convention.paths.make_vector(code, op, &locals, &self.keep);
+            // The first argument of a struct is its type. An object that is not allocated inline always calls the runtime.
+            let items = locals.len() - usize::from(intrinsic == Intrinsic::MakeStruct && !locals.is_empty());
+            let shared = if items <= MAX_INLINE_ITEMS {
+                self.shared_call(locals.len())
             } else {
-                self.convention.paths.make_struct(code, op, &locals, &self.keep);
+                None
+            };
+            if intrinsic == Intrinsic::MakeVectorOf {
+                self.convention.paths.make_vector(code, op, &locals, &self.keep, shared);
+            } else {
+                self.convention.paths.make_struct(code, op, &locals, &self.keep, shared);
             }
             code.local_set(into);
             self.raise_on_error(code, into);
@@ -1497,13 +1531,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::BitwiseAnd => return self.bit_and(code, op, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
                 Intrinsic::Cons => {
-                    self.convention.paths.cons(code, first, second, &self.keep);
+                    self.convention.paths.cons(code, first, second, &self.keep, self.helper(Helper::kept(Import::Cons, self.keep.len())));
                     code.local_set(into);
                     self.raise_on_error(code, into);
                     return;
                 }
                 Intrinsic::SetBox => {
-                    self.convention.paths.box_set(code, first, second);
+                    self.convention.paths.box_set(code, first, second, self.barrier());
                     code.local_set(self.status);
                     self.raise_on_negative(code, self.status);
                     code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
@@ -1587,7 +1621,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 return;
             }
         }
-        self.convention.paths.intrinsic_call(code, op, &locals, &self.keep);
+        if matches!(intrinsic, Intrinsic::FailWrongType | Intrinsic::FailOutOfRange) {
+            // These always raise.
+            self.slow_call(code, op, &locals);
+        } else {
+            self.intrinsic_call(code, op, &locals);
+        }
         code.local_set(into);
         self.raise_on_error(code, into);
     }
@@ -1618,7 +1657,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         code.i64_const(0).i64_lt_s().br_if(0);
         code.local_get(result).local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
+        self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }
@@ -1639,7 +1678,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // The product is a fixnum if shifting it into place and back keeps it.
         code.i64_const(1).i64_shl().i64_const(1).i64_shr_s().local_get(product).i64_ne().br_if(0);
         code.local_get(product).i64_const(1).i64_shl().local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
+        self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }
@@ -1662,7 +1701,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(self.index_local).i32_le_u().br_if(0);
         self.convention.paths.vector_item(code, vector, self.index_local);
         code.local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[vector, index], &self.keep);
+        self.slow_call(code, op, &[vector, index]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }
@@ -1675,9 +1714,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i32_eqz().br_if(0);
         self.convention.paths.vector_count(code, vector);
         code.local_get(self.index_local).i32_le_u().br_if(0);
-        self.convention.paths.store_vector_item(code, vector, self.index_local, new);
+        self.convention.paths.store_vector_item(code, vector, self.index_local, new, self.barrier());
         code.i64_const(Value::VOID.to_bits() as i64).local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[vector, index, new], &self.keep);
+        self.slow_call(code, op, &[vector, index, new]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }
@@ -1689,7 +1728,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i32_eqz().br_if(0);
         self.convention.paths.vector_count(code, vector);
         code.i64_extend_i32_u().i64_const(1).i64_shl().local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[vector], &self.keep);
+        self.slow_call(code, op, &[vector]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }
@@ -1699,7 +1738,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: u32, into: u32) {
         let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
         self.cells += 1;
-        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide, &self.keep);
+        let mut shared = None;
+        if let Some(get) = self.helper(Helper::kept(Import::TableGetHinted, self.keep.len()))
+            && let Some(read) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableRead))
+        {
+            shared = Some(TableHelpers { read, get });
+        }
+        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide, &self.keep, shared);
         code.local_set(into);
         code.local_get(into).i64_const(ragwort_wasm_layout::ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         self.convention.paths.last_error(code);
@@ -1715,7 +1760,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
         code.local_get(first).local_get(second).i64_and().local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
+        self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }
@@ -1730,7 +1775,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(value).i64_const(mask as i64).i64_and().i64_const(base as i64).i64_ne().br_if(0);
         // Taking the base away leaves the code point in the high half; shifting it down by 31 makes it a fixnum.
         code.local_get(value).i64_const(base as i64).i64_sub().i64_const(31).i64_shr_u().local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[value], &self.keep);
+        self.slow_call(code, op, &[value]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }
@@ -1749,7 +1794,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Compare::Ge => code.i64_ge_s(),
         };
         code.select().local_set(into).br(1).end();
-        self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
+        self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
     }

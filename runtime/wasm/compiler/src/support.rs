@@ -12,14 +12,14 @@ use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{
     APPLY_ARGUMENTS, APPLY_PROCEDURE, ENTRY_WINDERS, ERROR_SENTINEL, ESCAPE_CONTINUATION, RECORD_LINK, RECORD_RESUME_SHIFT, RecordKind,
     START_BODY, STATUS_HOST_YIELDED, STATUS_RAISED, STATUS_YIELDED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE,
-    WINDOW_VALUES, WINDOW_WINDERS,
+    WINDOW_WINDERS,
 };
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
     ImportSection, InstructionSink, MemArg, MemArgTarget, Module, TypeSection, ValType,
 };
 
-use crate::{CALLS, Control, Convention, Record, Scratch};
+use crate::{CALLS, Control, Convention, Record, ResumeIndex, Scratch};
 
 /// The result of a call that failed.
 const SENTINEL: i64 = ERROR_SENTINEL as i64;
@@ -181,13 +181,20 @@ impl SupportModule {
         code.i64_store(self.memarg(WINDOW_WINDERS));
     }
 
+    /// Lowers `sp` to the entry record for a return to the host. With `VALUES`, the values start at `sp`, where the host reads
+    /// them before its next call into the runtime.
+    fn leave_values(&self, code: &mut InstructionSink<'_>, own: Own) {
+        self.convention.lower_sp_below(code, own.record, own.value);
+        self.convention.lower_sp(code, own.record);
+    }
+
     fn emit(&self, which: Support, code: &mut InstructionSink<'_>) {
         let convention = &self.convention;
         let own = Own::new();
         match which {
             Support::ReturnToHost => {
                 self.restore_winders(code, own.record);
-                convention.lower_sp(code, own.record);
+                self.leave_values(code, own);
                 code.local_get(own.value);
             }
             Support::RaiseToHost => {
@@ -213,13 +220,7 @@ impl SupportModule {
                 code.i64_store(self.memarg(RECORD_LINK));
                 self.window(code);
                 code.local_get(own.record).i32_store(MemArg { align: 2, ..self.memarg(WINDOW_FRAME) });
-                code.local_get(own.value).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
-                code.local_get(own.first);
-                self.window(code);
-                code.i64_load(self.memarg(WINDOW_VALUES));
-                convention.control_call(code, Control::Apply);
-                code.end();
-                convention.call_procedure(code, own.first, &[own.value]);
+                convention.call_with_values(code, own.first, own.value, 0);
             }
             Support::Finish => {
                 code.local_get(own.value);
@@ -228,7 +229,7 @@ impl SupportModule {
             Support::EscapeExit => {
                 convention.record_value(code, own.record, ESCAPE_CONTINUATION);
                 code.local_set(own.first);
-                convention.lower_sp(code, own.record);
+                convention.lower_sp_below(code, own.record, own.value);
                 code.local_get(own.first).local_get(own.record);
                 convention.call_runtime(code, Control::EscapeDone);
                 code.local_tee(own.target).i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
@@ -252,7 +253,7 @@ impl SupportModule {
             Support::Apply => self.apply(code, own),
             Support::YieldToHost => {
                 self.restore_winders(code, own.record);
-                convention.lower_sp(code, own.record);
+                self.leave_values(code, own);
                 self.window(code);
                 code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
                 code.global_get(convention.paths.last_error).i32_const(STATUS_YIELDED);
@@ -261,7 +262,7 @@ impl SupportModule {
             }
             Support::HostYieldToHost => {
                 self.restore_winders(code, own.record);
-                convention.lower_sp(code, own.record);
+                self.leave_values(code, own);
                 self.window(code);
                 code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
                 code.global_get(convention.paths.last_error).i32_const(STATUS_HOST_YIELDED);
@@ -290,19 +291,9 @@ impl SupportModule {
         code.local_tee(own.packed).i64_const(0).i64_lt_s().if_(BlockType::Empty);
         code.local_get(own.packed).i64_const(-1).i64_eq().if_(BlockType::Empty);
         // A continuation receives one argument as its value, and any other count as that many values.
-        code.local_get(own.first);
-        paths.is_pair(code, own.second);
-        code.if_(BlockType::Result(ValType::I32));
-        paths.cdr(code, own.second);
-        code.i64_const(null).i64_eq();
-        code.else_().i32_const(0).end();
-        code.if_(BlockType::Result(ValType::I64));
-        paths.car(code, own.second);
-        code.else_();
-        self.window(code);
-        code.local_get(own.second).i64_store(self.memarg(WINDOW_VALUES));
-        code.i64_const(Value::VALUES.to_bits() as i64);
-        code.end();
+        convention.spread_values(code, &[own.second], own.value);
+        convention.raise_on_error(code, own.value);
+        code.local_get(own.first).local_get(own.value);
         convention.control_call(code, Control::Throw);
         code.end();
         code.i32_const(-1);
@@ -365,7 +356,7 @@ impl SupportModule {
         let winders = convention.scratch.value;
         self.window(code);
         code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
-        let record = Record { resume: Support::ReturnToHost as u32, kind: RecordKind::Entry, marked: true };
+        let record = Record { resume: ResumeIndex::Known(Support::ReturnToHost as u32), kind: RecordKind::Entry, marked: true };
         convention.push_record(code, record, &[winders]);
         // The entered code starts with no marks and no winders of its own.
         let empty = Value::NULL.to_bits() as i64;
@@ -384,7 +375,7 @@ impl SupportModule {
         let winders = convention.scratch.value;
         self.window(code);
         code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
-        let record = Record { resume: Support::ReturnToHost as u32, kind, marked: true };
+        let record = Record { resume: ResumeIndex::Known(Support::ReturnToHost as u32), kind, marked: true };
         convention.push_record(code, record, &[winders]);
         let empty = Value::NULL.to_bits() as i64;
         self.window(code);
@@ -397,9 +388,10 @@ impl SupportModule {
     fn enter_resume(&self, code: &mut InstructionSink<'_>) {
         let convention = self.convention.with_scratch(3);
         self.push_entry(code, convention, RecordKind::HostEntry);
-        code.local_get(1).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
-        self.window(code);
-        code.local_get(2).i64_store(self.memarg(WINDOW_VALUES));
+        convention.is_values(code, 1);
+        code.if_(BlockType::Empty);
+        convention.spread_values(code, &[2], 1);
+        code.local_get(1).i64_const(SENTINEL).i64_eq().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
         code.end();
         code.local_get(0).local_get(1);
         convention.control_call(code, Control::CoroutineHostResume);

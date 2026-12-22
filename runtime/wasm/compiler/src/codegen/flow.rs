@@ -48,8 +48,10 @@ pub(super) enum Stop {
 pub(super) enum Resume {
     /// Entry node 0 or a loop/merge head paused by `charge`.
     Pause,
-    /// Continuation of a single-value call or request. `pass_all` skips `one_value` for `End::ReturnAll`.
+    /// Continuation of a single-value call or request. `pass_all` skips `one_value` for a result that nothing reads.
     Single { pass_all: bool },
+    /// Continuation of a call whose results the function returns, however many they are.
+    ReturnAll,
     /// Continuation of `Inst::Take`, expecting `count` return values.
     Take { count: usize },
     /// Continuation of non-tail `Request::Collect`, turning returned values into a list via `gc_values_list`.
@@ -258,9 +260,11 @@ impl Flow {
                 resume = match inst {
                     Inst::Prim { prim: Prim::Request(Request::Collect), .. } => Resume::Collect,
                     Inst::Call { dst, .. } | Inst::Prim { dst, .. } => {
-                        let pass_all = !used[dst.0 as usize]
-                            || (index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst));
-                        Resume::Single { pass_all }
+                        if index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst) {
+                            Resume::ReturnAll
+                        } else {
+                            Resume::Single { pass_all: !used[dst.0 as usize] }
+                        }
                     }
                     Inst::Take { dsts, .. } => Resume::Take { count: dsts.len() },
                     _ => Resume::Pause,

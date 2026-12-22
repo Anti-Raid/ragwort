@@ -258,7 +258,7 @@ fn a_load_collects_while_its_forms_run() {
 
 /// Loads `source` as the module `main` in a runtime with the prelude, and returns what it returned: `(#t . #(module value warnings))`
 /// with the value's bits, `(#f . raised)`, or `(#nil . error)`.
-fn load_main(source: &str) -> (u64, u64) {
+pub(super) fn load_main(source: &str) -> (u64, u64) {
     let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
     let libraries = prelude(&mut runtime);
     runtime

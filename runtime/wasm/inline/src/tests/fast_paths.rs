@@ -175,11 +175,19 @@ impl Probe {
         }
     }
 
-    fn emit(self, paths: &FastPaths, code: &mut InstructionSink<'_>) {
+    /// Emits the probe, with calls of the helpers of [`PROBE_HELPERS`] from function `helpers` on if there are any.
+    fn emit(self, paths: &FastPaths, code: &mut InstructionSink<'_>, helpers: Option<u32>) {
+        let (mut barrier, mut tables, mut cons, mut make_closure) = (None, None, None, None);
+        if let Some(first) = helpers {
+            barrier = Some(first);
+            tables = Some(TableHelpers { read: first + 1, get: first + 2 });
+            cons = Some(first + 3);
+            make_closure = Some(first + 4);
+        }
         if let Some(name) = self.intrinsic() {
             let op = Intrinsic::find(name).expect("the runtime has the intrinsic").to_u16();
             let args: Vec<u32> = (0..self.params().len() as u32).collect();
-            paths.intrinsic_call(code, u32::from(op), &args, &[]);
+            paths.intrinsic_call(code, u32::from(op), &args, &[], None);
             return;
         }
         match self {
@@ -193,21 +201,21 @@ impl Probe {
             Probe::IsPair => paths.is_pair(code, 0),
             Probe::IsVector => paths.is_vector(code, 0),
             Probe::StructIs => paths.struct_is(code, 0, 1),
-            Probe::BoxSet => paths.box_set(code, 0, 1),
-            Probe::VectorSet => paths.vector_set(code, 0, 1, 2),
-            Probe::Cons => paths.cons(code, 0, 1, &[]),
+            Probe::BoxSet => paths.box_set(code, 0, 1, barrier),
+            Probe::VectorSet => paths.vector_set(code, 0, 1, 2, barrier),
+            Probe::Cons => paths.cons(code, 0, 1, &[], cons),
             Probe::MakeBox => paths.make_box(code, 0, &[]),
             Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2), &[]),
-            Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3, &[]),
-            Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2, &[]),
-            Probe::MakeVector => paths.make_vector(code, op_of("vector"), &[0, 1, 2], &[]),
-            Probe::MakeVectorEmpty => paths.make_vector(code, op_of("vector"), &[], &[]),
-            Probe::MakeVectorWide => paths.make_vector(code, op_of("vector"), &[0; MAX_INLINE_ITEMS + 1], &[]),
-            Probe::MakeStruct => paths.make_struct(code, op_of("make-struct"), &[0, 1, 2], &[]),
+            Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3, &[], make_closure),
+            Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2, &[], None),
+            Probe::MakeVector => paths.make_vector(code, op_of("vector"), &[0, 1, 2], &[], None),
+            Probe::MakeVectorEmpty => paths.make_vector(code, op_of("vector"), &[], &[], None),
+            Probe::MakeVectorWide => paths.make_vector(code, op_of("vector"), &[0; MAX_INLINE_ITEMS + 1], &[], None),
+            Probe::MakeStruct => paths.make_struct(code, op_of("make-struct"), &[0, 1, 2], &[], None),
             Probe::ClosureFirst => paths.closure_item(code, 0, 0),
             Probe::ClosureThird => paths.closure_item(code, 0, 2),
-            Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[]),
-            Probe::TableRefOther => paths.table_ref_hinted(code, 0, 1, CELLS, HINT_CELL_BYTES, 3, &[]),
+            Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[], tables),
+            Probe::TableRefOther => paths.table_ref_hinted(code, 0, 1, CELLS, HINT_CELL_BYTES, 3, &[], tables),
             _ => {}
         }
     }
@@ -217,6 +225,13 @@ impl Probe {
 fn op_of(name: &str) -> u32 {
     u32::from(Intrinsic::find(name).expect("the runtime has the intrinsic").to_u16())
 }
+
+/// The helpers that the probes of a sharing probe module call.
+const PROBE_HELPERS: [Helper; 5] =
+    [Helper::WriteBarrier, Helper::TableRead, Helper::Kept(Import::TableGetHinted, 0), Helper::Kept(Import::Cons, 0), Helper::Kept(Import::MakeClosure, 0)];
+
+/// The most values of the shared intrinsic calls that the probe module exports, from `shared_0` up.
+const SHARED_VALUES: u32 = 4;
 
 /// The probe module's global that holds the address of its cells for inline table reads, which it exports as `cells`.
 const CELLS: u32 = 7;
@@ -229,8 +244,8 @@ fn runtime_bytes() -> Vec<u8> {
 }
 
 /// Builds a module that imports the runtime as `gc`, exports `init` (loads the bases, asks for its cells the first time,
-/// returns whether the stamps match) and one function per probe.
-fn probe_module() -> Vec<u8> {
+/// returns whether the stamps match) and one function per probe. With `sharing`, the probes call [`PROBE_HELPERS`].
+fn probe_module(sharing: bool) -> Vec<u8> {
     let mut types = TypeSection::new();
     let mut imports = ImportSection::new();
     imports.import("gc", "memory", MemoryType { minimum: 0, maximum: None, memory64: false, shared: false, page_size_log2: None });
@@ -272,16 +287,40 @@ fn probe_module() -> Vec<u8> {
     exports.export("init", ExportKind::Func, first_function);
     exports.export("cells", ExportKind::Global, CELLS);
 
+    // The helpers follow the probes, the shared intrinsic calls and the helper of two kept values.
+    let mut helpers = None;
+    if sharing {
+        helpers = Some(first_function + 1 + Probe::ALL.len() as u32 + SHARED_VALUES + 2);
+    }
     for (position, probe) in (1..).zip(Probe::ALL) {
         types.ty().function(probe.params().iter().copied(), probe.results().iter().copied());
         declared.function(first_type + position);
         let paths = FastPaths { scratch: probe.params().len() as u32, result: probe.params().len() as u32 + 2, ..paths };
         // Locals after the parameters: the scratch `i32`, then an `i64` for the table reads and one for results.
         let mut function = Function::new([(1, ValType::I32), (2, ValType::I64)]);
-        probe.emit(&paths, &mut function.instructions());
+        probe.emit(&paths, &mut function.instructions(), helpers);
         function.instructions().end();
         code.function(&function);
         exports.export(probe.name(), ExportKind::Func, first_function + position);
+    }
+    for values in 0..=SHARED_VALUES {
+        let position = 1 + Probe::ALL.len() as u32 + values;
+        types.ty().function(vec![ValType::I64; values as usize + 2], [ValType::I64]);
+        declared.function(first_type + position);
+        code.function(&paths.helper(Helper::Intrinsic(values as usize)));
+        exports.export(&format!("shared_{values}"), ExportKind::Func, first_function + position);
+    }
+    let mut others = vec![Helper::Kept(Import::TableGetHinted, 2)];
+    if sharing {
+        others.extend(PROBE_HELPERS);
+    }
+    for (position, helper) in (1 + Probe::ALL.len() as u32 + SHARED_VALUES + 1..).zip(others) {
+        types.ty().function(vec![ValType::I64; helper.params()], [ValType::I64]);
+        declared.function(first_type + position);
+        code.function(&paths.helper(helper));
+        if helper == Helper::Kept(Import::TableGetHinted, 2) {
+            exports.export("table_get_keeping_two", ExportKind::Func, first_function + position);
+        }
     }
 
     let mut module = Module::new();
@@ -343,11 +382,24 @@ thread_local! {
     static TABLE_GET_HINTED: std::cell::Cell<Option<Func>> = const { std::cell::Cell::new(None) };
     /// The calls of the probe module to `gc_table_get_hinted`, the slow path of its table reads.
     static HINTED_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The runtime's memory, and the address of the stack window in it.
+    static STACK_WINDOW: std::cell::Cell<Option<(Memory, usize)>> = const { std::cell::Cell::new(None) };
+    /// The two words below `sp` at the last of those calls.
+    static HINTED_KEPT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 /// Stands for the runtime's `gc_table_get_hinted` in the probe module's imports, and counts its calls.
 fn counted_table_get_hinted(mut caller: Caller<'_, ()>, table: i64, key: i64, cell: i32) -> i64 {
     HINTED_CALLS.set(HINTED_CALLS.get() + 1);
+    let (memory, window) = STACK_WINDOW.get().expect("the runtime is linked");
+    let mut sp = [0; 4];
+    memory.read(&caller, window + WINDOW_SP as usize, &mut sp).expect("the window");
+    // `sp` is 0 until the first push, which makes the segment.
+    if let Some(at) = u32::from_le_bytes(sp).checked_sub(16) {
+        let mut kept = [0; 16];
+        memory.read(&caller, at as usize, &mut kept).expect("the stack");
+        HINTED_KEPT.set([word_of(&kept, 0), word_of(&kept, 1)]);
+    }
     let function = TABLE_GET_HINTED.get().expect("the runtime is linked");
     let typed = function.typed::<(i64, i64, i32), i64>(&caller).expect("the export's type");
     typed.call(&mut caller, (table, key, cell)).expect("gc_table_get_hinted")
@@ -365,9 +417,14 @@ struct Linked {
 
 impl Linked {
     fn new() -> Self {
+        Self::with(false)
+    }
+
+    /// Links a probe module whose probes call helpers for their slow parts, or one that has every fast path in place.
+    fn with(sharing: bool) -> Self {
         let engine = Engine::default();
         let runtime_module = wasmtime::Module::new(&engine, runtime_bytes()).expect("the runtime compiles");
-        let probe_module = wasmtime::Module::new(&engine, probe_module()).expect("the probe module is valid");
+        let probe_module = wasmtime::Module::new(&engine, probe_module(sharing)).expect("the probe module is valid");
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
         // The host knows one table, `HOST_TABLE`, and refuses every other object as a wrong type.
@@ -384,6 +441,7 @@ impl Linked {
         let mut linked = Self { store, runtime, probes, memory, error_word: 0 };
         linked.error_word = linked.runtime_call::<(), i32>("gc_last_error_addr", ()) as usize;
         linked.start();
+        STACK_WINDOW.set(Some((memory, linked.runtime_call::<(), i32>("gc_stack_window", ()) as usize)));
         linked
     }
 
@@ -990,7 +1048,12 @@ impl Linked {
 
 #[test]
 fn stores_return_what_the_exports_return_and_land() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_stores(Linked::with(sharing));
+    }
+}
+
+fn check_stores(mut linked: Linked) {
     let fresh = linked.cons(fixnum(5), fixnum(6));
     for value in linked.samples() {
         for new in [fixnum(9), fresh] {
@@ -1019,7 +1082,12 @@ fn stores_return_what_the_exports_return_and_land() {
 
 #[test]
 fn only_an_object_stored_into_an_old_owner_calls_the_barrier() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_barrier_calls(Linked::with(sharing));
+    }
+}
+
+fn check_barrier_calls(mut linked: Linked) {
     let young = linked.vector(2);
     let pair = linked.cons(fixnum(1), fixnum(2));
     linked.fail();
@@ -1041,7 +1109,12 @@ fn only_an_object_stored_into_an_old_owner_calls_the_barrier() {
 
 #[test]
 fn a_young_object_stored_into_an_old_one_survives_a_minor_collection() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_young_store(Linked::with(sharing));
+    }
+}
+
+fn check_young_store(mut linked: Linked) {
     let vector = linked.vector(200);
     linked.set_root(0, vector);
     linked.collect("gc_collect", None);
@@ -1147,7 +1220,12 @@ fn an_object_moved_into_a_marked_owner_while_a_major_collection_marks_survives_i
 
 #[test]
 fn a_store_into_a_dirty_card_skips_the_barrier_and_its_object_survives() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_dirty_card_store(Linked::with(sharing));
+    }
+}
+
+fn check_dirty_card_store(mut linked: Linked) {
     let vector = linked.vector(200);
     linked.set_root(0, vector);
     linked.collect("gc_collect", None);
@@ -1232,6 +1310,68 @@ fn intrinsic_calls_return_what_the_intrinsics_return() {
     assert_eq!(linked.stack_depth(), 0);
 }
 
+#[test]
+fn a_shared_intrinsic_call_returns_what_the_intrinsic_returns_and_lowers_sp() {
+    let mut linked = Linked::new();
+    let (left, right) = (linked.string("ab") as i64, linked.string("cd") as i64);
+    let append = i64::from(op_of("string-append"));
+    let (quotient, vector) = (i64::from(op_of("quotient")), i64::from(op_of("vector")));
+    let kept = fixnum(5) as i64;
+
+    // The arguments are the last of the values, whatever number of them is only kept.
+    let empty = linked.probe_value::<(i64, i64)>("shared_0", (append, 0)) as u64;
+    assert_eq!(linked.text(empty), "");
+    let joined = linked.probe_value::<(i64, i64, i64, i64)>("shared_2", (left, right, append, 2)) as u64;
+    assert_eq!(linked.text(joined), "abcd");
+    let joined = linked.probe_value::<(i64, i64, i64, i64, i64, i64)>("shared_4", (kept, kept, right, left, append, 2)) as u64;
+    assert_eq!(linked.text(joined), "cdab");
+    let made = linked.probe_value::<(i64, i64, i64)>("shared_1", (kept, vector, 0)) as u64;
+    assert_eq!(linked.runtime_call::<i64, i32>("gc_vector_len", made as i64), 0);
+    assert_eq!(linked.stack_depth(), 0);
+
+    // A failure is the intrinsic's, with its status in the last-error word.
+    let one = fixnum(1) as i64;
+    let failed = linked.probe_value::<(i64, i64, i64, i64, i64)>("shared_3", (kept, one, fixnum(0) as i64, quotient, 2)) as u64;
+    assert_eq!(failed, ERROR_SENTINEL);
+    let status = linked.last_error();
+    assert_eq!(linked.probe_value::<(i64, i64)>("call_quotient", (one, fixnum(0) as i64)) as u64, ERROR_SENTINEL);
+    assert_eq!(linked.last_error(), status);
+    assert_eq!(linked.stack_depth(), 0);
+}
+
+#[test]
+fn a_helper_that_keeps_values_has_them_on_the_stack_during_its_call() {
+    let mut linked = Linked::new();
+    let key = linked.symbol("a");
+    let table = linked.table(&[(key, fixnum(7))]);
+    let cell = linked.cells() as i64;
+    let (first, second) = (fixnum(11), fixnum(12));
+    let read = linked.probe_value::<(i64, i64, i64, i64, i64)>("table_get_keeping_two", (first as i64, second as i64, table as i64, key as i64, cell)) as u64;
+    assert_eq!(read, fixnum(7));
+    assert_eq!(HINTED_KEPT.get(), [first, second]);
+    assert_eq!(linked.stack_depth(), 0);
+}
+
+#[test]
+fn a_shared_intrinsic_call_grows_a_full_segment() {
+    let mut linked = Linked::new();
+    let (left, right) = (linked.string("ab") as i64, linked.string("cd") as i64);
+    let append = i64::from(op_of("string-append"));
+    let window = linked.runtime_call::<(), i32>("gc_stack_window", ()) as usize;
+    let mut fields = [0; 12];
+    linked.memory.read(&linked.store, window, &mut fields).expect("the window");
+    let base = u32::from_le_bytes([fields[0], fields[1], fields[2], fields[3]]);
+    let end = u32::from_le_bytes([fields[4], fields[5], fields[6], fields[7]]);
+    // One free slot is left, so the three values need another segment. The slots hold fixnums, as zeros are.
+    let filled = (end - base) / 8 - 1;
+    linked.memory.write(&mut linked.store, base as usize, &vec![0; filled as usize * 8]).expect("the segment");
+    linked.memory.write(&mut linked.store, window + 8, &(end - 8).to_le_bytes()).expect("sp");
+    assert_eq!(linked.stack_depth(), filled as i32);
+    let joined = linked.probe_value::<(i64, i64, i64, i64, i64)>("shared_3", (0, left, right, append, 2)) as u64;
+    assert_eq!(linked.text(joined), "abcd");
+    assert_eq!(linked.stack_depth(), filled as i32);
+}
+
 /// Tables of every kind that the inline read takes, and values that are no tables, with symbol keys `a` to `e` and
 /// fixnum keys. Each table kind is checked to be there.
 fn read_samples(linked: &mut Linked) -> (Vec<u64>, Vec<u64>) {
@@ -1280,7 +1420,12 @@ fn read_samples(linked: &mut Linked) -> (Vec<u64>, Vec<u64>) {
 
 #[test]
 fn inline_table_reads_answer_as_the_export_does() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_table_reads(Linked::with(sharing));
+    }
+}
+
+fn check_table_reads(mut linked: Linked) {
     let (tables, keys) = read_samples(&mut linked);
     // Each probe has one cell for every read, so each read may follow one of another key or table. The second probe
     // sees the reads in another order.
@@ -1301,7 +1446,12 @@ fn inline_table_reads_answer_as_the_export_does() {
 
 #[test]
 fn a_filled_cell_reads_without_calling_the_runtime() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_filled_cell(Linked::with(sharing));
+    }
+}
+
+fn check_filled_cell(mut linked: Linked) {
     let (tables, keys) = read_samples(&mut linked);
     let (a, e) = (keys[0], keys[4]);
     // Own tables with and without a shape, frozen, compact, and host tables with a cache of each kind.
@@ -1324,6 +1474,20 @@ fn a_filled_cell_reads_without_calling_the_runtime() {
     let before = linked.cell_shape(Probe::TableRef);
     linked.check_read(Probe::TableRef, tables[0], d);
     assert_eq!(linked.cell_shape(Probe::TableRef), before);
+}
+
+#[test]
+fn a_filled_cell_finds_no_value_in_a_table_of_the_same_shape_that_lacks_it() {
+    for sharing in [false, true] {
+        let mut linked = Linked::with(sharing);
+        let (tables, keys) = read_samples(&mut linked);
+        // A table with `b` and one that `b` was deleted from, then two records of a shape, the second with a value for `a` only.
+        for (full, lacking) in [(tables[0], tables[2]), (tables[6], tables[8])] {
+            assert_ne!(linked.check_read(Probe::TableRef, full, keys[1]), ERROR_SENTINEL);
+            assert_eq!(linked.shape_word_of(full), linked.shape_word_of(lacking));
+            assert_eq!(linked.check_read(Probe::TableRef, lacking, keys[1]), ERROR_SENTINEL);
+        }
+    }
 }
 
 /// A minor collection moves nothing, so one that frees no shape or symbol keeps every cell.
@@ -1355,7 +1519,12 @@ fn a_collection_that_frees_no_shape_keeps_the_cells() {
 /// A collection that frees a shape makes every cell call the runtime once, though the shape of the cell lives on.
 #[test]
 fn a_collection_that_frees_a_shape_makes_the_next_read_call_the_runtime() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_freed_shape(Linked::with(sharing));
+    }
+}
+
+fn check_freed_shape(mut linked: Linked) {
     let (a, b) = (linked.symbol("a"), linked.symbol("b"));
     let shape = linked.shape(&[a, b]);
     let record = linked.record(shape, &[fixnum(1), fixnum(2)]);
@@ -1381,7 +1550,12 @@ fn a_collection_that_frees_a_shape_makes_the_next_read_call_the_runtime() {
 /// call the runtime for an absent key every time, even when their shape word matches the cell.
 #[test]
 fn an_absent_key_of_a_shape_reads_without_calling_the_runtime() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_absent_key(Linked::with(sharing));
+    }
+}
+
+fn check_absent_key(mut linked: Linked) {
     let (tables, keys) = read_samples(&mut linked);
     let d = keys[3];
     // The grown table, the frozen table, and the compact records.
@@ -1409,7 +1583,12 @@ fn an_absent_key_of_a_shape_reads_without_calling_the_runtime() {
 
 #[test]
 fn a_cell_never_reads_for_a_shape_that_took_a_dead_shapes_index() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_reused_shape_index(Linked::with(sharing));
+    }
+}
+
+fn check_reused_shape_index(mut linked: Linked) {
     let a = linked.symbol("a");
     linked.set_root(0, a);
     let mut reused = 0;
@@ -1449,7 +1628,12 @@ fn a_cell_never_reads_for_a_shape_that_took_a_dead_shapes_index() {
 
 #[test]
 fn a_boundary_collection_that_moves_the_shape_makes_the_next_read_call_the_runtime() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_moved_shape(Linked::with(sharing));
+    }
+}
+
+fn check_moved_shape(mut linked: Linked) {
     let (a, b) = (linked.symbol("a"), linked.symbol("b"));
     // Vectors that die around a shape that lives, so that its page is nearly empty after a collection and is evacuated.
     let mut kept = 0;
@@ -1754,7 +1938,12 @@ fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
 
 #[test]
 fn inline_alloc_falls_back_during_marking_and_across_holes_and_triggers_nursery_gc() {
-    let mut linked = Linked::new();
+    for sharing in [false, true] {
+        check_allocation_fallback(Linked::with(sharing));
+    }
+}
+
+fn check_allocation_fallback(mut linked: Linked) {
     // 1. Allocate across many page holes (2000 pairs = 64 KiB > 16 pages) and verify list integrity.
     let mut list = Value::NULL.to_bits() as i64;
     linked.set_root(0, list as u64);

@@ -424,7 +424,7 @@ impl Emitter {
             Fun::Hold => {
                 code.local_get(second).i64_eqz().if_(BlockType::Empty);
                 // Always pauses: no slice is this large.
-                convention.charge(code, 1 << 62, Fun::HoldPaused.position(), &[]);
+                convention.charge(code, 1 << 62, Fun::HoldPaused.position(), &[], None);
                 code.end();
                 code.local_get(second).local_get(second);
                 self.cons(code);
@@ -594,7 +594,7 @@ impl Emitter {
                 self.ret(code, x1);
             }
             Fun::MarkLoop => {
-                convention.charge(code, 16, Fun::MarkLoopPaused.position(), &[second]);
+                convention.charge(code, 16, Fun::MarkLoopPaused.position(), &[second], None);
                 self.set_mark(code, second);
                 code.local_get(second).i64_eqz().if_(BlockType::Empty);
                 self.window(code);
@@ -768,14 +768,10 @@ impl Emitter {
                 self.ret(code, x0);
             }
             Fun::Producer => {
-                code.i64_const(fix(3)).i64_const(bits(Value::NULL));
-                self.cons(code);
-                code.local_set(x0).i64_const(fix(2)).local_get(x0);
-                self.cons(code);
-                code.local_set(x0).i64_const(fix(1)).local_get(x0);
-                self.cons(code);
-                code.local_set(x0);
-                convention.return_values(code, x0);
+                code.i64_const(fix(1)).local_set(x0).i64_const(fix(2)).local_set(x1).i64_const(fix(3)).local_set(x2);
+                convention.push_values(code, &[x0, x1, x2], x0);
+                convention.raise_on_error(code, x0);
+                self.ret(code, x0);
             }
             Fun::One => {
                 code.i64_const(fix(4)).local_set(x0);
@@ -791,11 +787,11 @@ impl Emitter {
                 self.tail(code, callee, &[]);
             }
             Fun::ReceiveAfter => {
-                self.lower(code);
                 code.local_get(second);
                 convention.call_runtime(code, Control::ValuesList);
                 code.local_set(x0);
                 convention.raise_on_error(code, x0);
+                self.lower(code);
                 self.ret(code, x0);
             }
             Fun::ReadOne => {
@@ -886,15 +882,15 @@ impl Emitter {
                 self.push(code, Fun::ReceiveAfter, &[]);
                 self.capture(code, ContinuationKind::Full, x0);
                 code.local_get(second).i64_eqz().if_(BlockType::Empty);
-                convention.call_procedure(code, x0, &[]);
+                convention.call_procedure(code, x0, &[], None);
                 code.end();
                 code.local_get(second).i64_const(fix(1)).i64_eq().if_(BlockType::Empty);
                 code.i64_const(fix(5)).local_set(x1);
-                convention.call_procedure(code, x0, &[x1]);
+                convention.call_procedure(code, x0, &[x1], None);
                 code.end();
                 code.i64_const(fix(1)).local_set(x1);
                 code.i64_const(fix(2)).local_set(x2);
-                convention.call_procedure(code, x0, &[x1, x2]);
+                convention.call_procedure(code, x0, &[x1, x2], None);
             }
             Fun::RestList => self.ret(code, second),
             Fun::Rest2 => {
@@ -924,9 +920,9 @@ impl Emitter {
                 code.i64_const(fix(2)).local_set(x1);
                 code.i64_const(fix(3)).local_set(x2);
                 if fun == Fun::CallSeven {
-                    convention.call_procedure(code, second, &[x0, x1, x0, x1, x0, x1, x2]);
+                    convention.call_procedure(code, second, &[x0, x1, x0, x1, x0, x1, x2], None);
                 } else {
-                    convention.call_procedure(code, second, &[x0, x1, x2]);
+                    convention.call_procedure(code, second, &[x0, x1, x2], None);
                 }
             }
             Fun::CapDeep => {

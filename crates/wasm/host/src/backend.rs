@@ -343,9 +343,9 @@ pub enum Ran<'gc> {
     Done(WasmValue<'gc>),
     /// The coroutine raised this value, and no guard caught it.
     Raised(WasmValue<'gc>),
-    /// The coroutine yielded the values in this list. `host` is `true` if a host call yielded and waits for the host, and `false`
+    /// The coroutine yielded these values. `host` is `true` if a host call yielded and waits for the host, and `false`
     /// if the coroutine yielded with `co/yield`.
-    Yielded { values: WasmValue<'gc>, host: bool },
+    Yielded { values: Vec<WasmValue<'gc>>, host: bool },
     /// A collection step is due. [`Wasm::run`] goes on.
     Paused,
 }

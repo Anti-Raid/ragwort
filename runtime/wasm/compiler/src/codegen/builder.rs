@@ -4,7 +4,8 @@
 //! table slots the forms before it took, so the module needs no linking step and no Wasm is ever read back. Each form keeps
 //! its own functions, globals, program vector and `init` export.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir};
@@ -21,7 +22,7 @@ use wasm_encoder::{
 use super::flow::{Flow, Resume, Stop, UNREACHED};
 use super::known::Known;
 use super::{
-    Constant, Constants, FIRST_OWN, INIT_TYPE, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, TYPED_HOST_MODULE,
+    Constant, Constants, FIRST_OWN, INIT_TYPE, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
     catch_function, check, check_function, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::Convention;
@@ -96,6 +97,8 @@ pub struct Builder {
     setup: Option<u32>,
     /// The module's raise helper, counted from the first own function. The first form writes it, right after its `init`.
     raise: Option<u32>,
+    /// The function of each of the module's helpers, counted from the first own function.
+    helpers: BTreeMap<Helper, u32>,
 }
 
 impl Default for Builder {
@@ -125,6 +128,7 @@ impl Builder {
             live: false,
             setup: None,
             raise: None,
+            helpers: BTreeMap::new(),
         }
     }
 
@@ -249,6 +253,7 @@ impl Builder {
             known,
             natives: Vec::new(),
             raise: 0,
+            helpers: RefCell::default(),
         };
         // The parameter count of each region type that this form declares, in order.
         let mut region_params = Vec::new();
@@ -264,7 +269,6 @@ impl Builder {
             }
             None => {
                 plan.raise = next_function;
-                self.raise = Some(next_function - own_base);
                 next_function += 1;
                 let ty = first_type + region_params.len() as u32;
                 region_params.push(3);
@@ -406,6 +410,13 @@ impl Builder {
             func
         });
 
+        // The helpers that this form adds follow all of these. Its emitters find out which.
+        let mut helpers = Helpers { next: next_function, ..Helpers::default() };
+        for (&helper, &offset) in &self.helpers {
+            helpers.functions.insert(helper, own_base + offset);
+        }
+        plan.helpers = RefCell::new(helpers);
+
         // The form's functions are written aside and added to the module only once all of them compiled.
         let mut declared = vec![INIT_TYPE];
         if let Some(ty) = raise_type {
@@ -489,6 +500,8 @@ impl Builder {
         mc.spend_work(u64::from(table_len))?;
         let sites = Vectors::new(mc).immutable_from_slice(&slot_entries).map_err(|_| CompileError::OutOfMemory)?.value(mc);
         let sites_item = ragwort_wasm_layout::PROGRAM_CONSTANTS + constants.index(mc, sites)?;
+        let helpers = plan.helpers.take();
+        next_function = helpers.next;
         let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + call_shims.len() + 3);
         // The setup that every form's `init` shares is written by the first form, after its other functions.
         let (setup, new_setup) = match self.setup {
@@ -538,6 +551,12 @@ impl Builder {
             table.push(func);
         }
 
+        for &helper in &helpers.added {
+            declared.push(first_type + region_params.len() as u32);
+            region_params.push(helper.params());
+            bodies.push(helper.function(convention));
+        }
+
         if new_setup {
             declared.push(INIT_TYPE);
             bodies.push(setup_function(convention));
@@ -556,6 +575,10 @@ impl Builder {
             self.typed_types = extra_types;
         }
 
+        self.raise = Some(plan.raise - own_base);
+        for (helper, function) in helpers.functions {
+            self.helpers.insert(helper, function - own_base);
+        }
         for params in &region_params {
             self.types.ty().function(vec![ValType::I64; *params], [ValType::I64]);
         }

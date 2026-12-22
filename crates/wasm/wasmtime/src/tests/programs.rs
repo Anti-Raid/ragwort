@@ -940,8 +940,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
                 panic!("expected c0 yield");
             };
             assert!(!host);
-            let yielded = session.with_cx(|cx| cx.list_items(values)).expect("list").expect("proper list");
-            assert_eq!(yielded.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(11), Seen::Fixnum(22)]);
+            assert_eq!(values.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(11), Seen::Fixnum(22)]);
             let (a, b) = session.with_cx(|cx| (cx.integer(20).unwrap(), cx.integer(22).unwrap()));
             let Ran::Done(done) = Wasm::<Wasmtime>::resume(session, c0, &[a, b]).expect("resume c0 again") else {
                 panic!("expected c0 done");
@@ -953,8 +952,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
                 panic!("expected c1 host yield");
             };
             assert!(host);
-            let yielded = session.with_cx(|cx| cx.list_items(values)).expect("list").expect("proper list");
-            assert_eq!(yielded.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(99)]);
+            assert_eq!(values.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(99)]);
             let mut st = [0];
             session.instance().call(Export::CoroutineCurrent, &[], &mut st).expect("current");
             assert_eq!(st[0], VALUE_FALSE);
@@ -969,8 +967,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
                 panic!("expected c2 nested host yield");
             };
             assert!(host);
-            let yielded = session.with_cx(|cx| cx.list_items(values)).expect("list").expect("proper list");
-            assert_eq!(yielded.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(77)]);
+            assert_eq!(values.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(77)]);
             let ans = session.with_cx(|cx| cx.integer(21).unwrap());
             let Ran::Done(done) = Wasm::<Wasmtime>::resume(session, c2, &[ans]).expect("resume c2 with answer") else {
                 panic!("expected c2 done");

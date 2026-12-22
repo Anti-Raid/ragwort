@@ -34,7 +34,7 @@ use std::cell::Cell;
 
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, ScratchVec, Segment, Stack, Value, slot};
-use ragwort_common_types::pair::Pair;
+use ragwort_common_types::pair::{Pair, Pairs};
 
 use ragwort_common_core::Fault;
 use ragwort_wasm_layout::START_RECORD_SLOTS;
@@ -67,10 +67,10 @@ const SLOT: usize = 8;
 const LOW_HALF: u64 = u32::MAX as u64;
 
 /// Where compiled code finds the current segment. In wasm32 it is four `u32`s: `base` at 0, `end` at 4, `sp` at 8 and
-/// `frame` at 12, then the `u64` values `marks` at 16, `winders` at 24, `values` at 32 and `value` at 40, and the `u64`
-/// number `pause_at` at 48.
+/// `frame` at 12, then the `u64` values `marks` at 16 and `winders` at 24, the `u64` number `count` at 32, the `u64` value
+/// `value` at 40, and the `u64` number `pause_at` at 48.
 ///
-/// The runtime keeps the four values in root slots from one settle to the next, so compiled code writes them with no
+/// The runtime keeps the three values in root slots from one settle to the next, so compiled code writes them with no
 /// barrier.
 #[repr(C)]
 pub struct Window {
@@ -87,8 +87,8 @@ pub struct Window {
     marks: Cell<u64>,
     /// The running program's winders: a chain of `WasmWinder`s, innermost first, or the empty list.
     winders: Cell<u64>,
-    /// The values that go with a returned `VALUES`, as a list.
-    values: Cell<u64>,
+    /// How many values go with a returned `VALUES`. They are in the top slots below `sp`, the last one on top.
+    count: Cell<u64>,
     /// The value that a control call leaves for compiled code to return into the record whose offset it returns.
     value: Cell<u64>,
     /// Compiled code pauses at a charge that would leave less work than this. See [`set_pause`].
@@ -104,7 +104,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Window, frame) == ragwort_wasm_layout::WINDOW_FRAME as usize);
     assert!(std::mem::offset_of!(Window, marks) == ragwort_wasm_layout::WINDOW_MARKS as usize);
     assert!(std::mem::offset_of!(Window, winders) == ragwort_wasm_layout::WINDOW_WINDERS as usize);
-    assert!(std::mem::offset_of!(Window, values) == ragwort_wasm_layout::WINDOW_VALUES as usize);
+    assert!(std::mem::offset_of!(Window, count) == ragwort_wasm_layout::WINDOW_COUNT as usize);
     assert!(std::mem::offset_of!(Window, value) == ragwort_wasm_layout::WINDOW_VALUE as usize);
     assert!(std::mem::offset_of!(Window, pause_at) == ragwort_wasm_layout::WINDOW_PAUSE_AT as usize);
     assert!(size_of::<Window>() == ragwort_wasm_layout::WINDOW_BYTES as usize);
@@ -120,7 +120,7 @@ impl Window {
             frame: Cell::new(0),
             marks: Cell::new(empty),
             winders: Cell::new(empty),
-            values: Cell::new(empty),
+            count: Cell::new(0),
             value: Cell::new(Value::VOID.to_bits()),
             pause_at: Cell::new(0),
         }
@@ -142,8 +142,6 @@ enum Root {
     Winders,
     /// The main program's winders while a coroutine runs.
     MainWinders,
-    /// The window's `values`.
-    Values,
     /// The window's `value`.
     Value,
     /// The main program's coroutine handle returned by `gc_running`, `#f` until requested.
@@ -196,6 +194,13 @@ pub(crate) struct Stacks {
     on: u64,
     /// Coroutine handle representing the main program for `(co/running)`, lazily allocated.
     main_coro: u64,
+}
+
+/// The values that [`Stacks::take_values`] took: `count` slots of `segment` from slot `first`.
+struct Taken<'gc> {
+    segment: Gc<'gc, Segment>,
+    first: usize,
+    count: usize,
 }
 
 impl Stacks {
@@ -251,6 +256,73 @@ impl Stacks {
     pub(crate) fn pop(&self, count: usize) {
         let window = &*self.window;
         window.sp.set(window.sp.get() - count * SLOT);
+    }
+
+    /// Takes the values that `value` stands for off the running stack: with `VALUES`, the window's `count` slots on top of it.
+    /// Until something else is pushed or a collection runs, they stay readable in the segment for [`Stacks::put_taken`].
+    fn take_values<'gc>(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Option<Taken<'gc>>, i32> {
+        // With no values there is nothing to move, and the window's `count` stays 0.
+        if value != Value::VALUES || self.window.count.get() == 0 {
+            return Ok(None);
+        }
+        let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        let (segment, first) = self.arguments(mc, count)?;
+        self.pop(count);
+        Ok(Some(Taken { segment, first, count }))
+    }
+
+    /// Pushes the values that `taken` took onto the running stack, the one that the switch `moved` to. See [`Stacks::put`]. If the
+    /// switch did not happen, they are dropped.
+    fn put_taken<'gc>(&mut self, mc: &Mutation<'gc>, taken: Option<Taken<'gc>>, moved: Result<i32, i32>) -> Result<(), i32> {
+        if let Some(taken) = taken
+            && moved.is_ok()
+        {
+            return self.copy_taken(mc, taken.segment, taken.first, taken.count);
+        }
+        Ok(())
+    }
+
+    /// Pushes `count` slots of `segment` from slot `first` onto the running stack. It is out of line so that a switch with one
+    /// value, the common one, stays small.
+    #[inline(never)]
+    fn copy_taken<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, first: usize, count: usize) -> Result<(), i32> {
+        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        self.put(mc, count, slots.iter().map(|slot| Value::from_bits(slot.get())))
+    }
+
+    /// Pushes the items of the proper list `list` onto the running stack. See [`Stacks::put`].
+    fn put_list<'gc>(&mut self, mc: &Mutation<'gc>, list: Value<'gc>) -> Result<(), i32> {
+        let count = Pairs::new(mc).list_len(list).ok_or(ERR_TYPE)?;
+        self.put(mc, usize::try_from(count).map_err(|_| ERR_OUT_OF_BOUNDS)?, Pairs::new(mc).elements(list))
+    }
+
+    /// Pushes the `count` values of `values` onto the running stack, where they go with a returned `VALUES`. Grows the segment if
+    /// it has no room, and charges a unit of work for each value.
+    pub(crate) fn put<'gc>(&mut self, mc: &Mutation<'gc>, count: usize, values: impl Iterator<Item = Value<'gc>>) -> Result<(), i32> {
+        mc.spend_work(count as u64).map_err(code)?;
+        let used = self.used()?;
+        let end = used.checked_add(count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let (segment, _) = self.arguments(mc, 0)?;
+        if end > segment.len(mc) {
+            self.grow(mc, count)?;
+        }
+        let (segment, _) = self.arguments(mc, 0)?;
+        let slots = segment.item_slots::<slot::u64>(mc).words().get(used..end).ok_or(ERR_OUT_OF_BOUNDS)?;
+        for (slot, value) in slots.iter().zip(values) {
+            slot.set(value.to_bits());
+        }
+        self.window.sp.set(self.window.base.get() + end * SLOT);
+        self.window.count.set(count as u64);
+        Ok(())
+    }
+
+    /// Returns the values that go with a returned `VALUES` as a list, and leaves them on the stack. Charges a unit of work for each.
+    fn listed_values<'gc>(&self, mc: &Mutation<'gc>) -> Result<Value<'gc>, i32> {
+        let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        let (segment, first) = self.arguments(mc, count)?;
+        mc.spend_work(count as u64).map_err(code)?;
+        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        Pairs::new(mc).list_with_tail(slots.iter().map(|slot| Value::from_bits(slot.get())), Value::NULL).map_err(code)
     }
 
     /// Points the window at `segment`, whose live frames end at slot `top`.
@@ -409,7 +481,6 @@ impl Stacks {
         let window = &*self.window;
         mc.set_root(Root::Marks as usize, Value::from_bits(window.marks.get()));
         mc.set_root(Root::Winders as usize, Value::from_bits(window.winders.get()));
-        mc.set_root(Root::Values as usize, Value::from_bits(window.values.get()));
         mc.set_root(Root::Value as usize, Value::from_bits(window.value.get()));
         mc.set_root(Root::MainMarks as usize, Value::from_bits(self.main_marks));
         mc.set_root(Root::MainWinders as usize, Value::from_bits(self.main_winders));
@@ -424,7 +495,6 @@ impl Stacks {
         let window = &*self.window;
         window.marks.set(mc.root(Root::Marks as usize).to_bits());
         window.winders.set(mc.root(Root::Winders as usize).to_bits());
-        window.values.set(mc.root(Root::Values as usize).to_bits());
         window.value.set(mc.root(Root::Value as usize).to_bits());
         self.main_marks = mc.root(Root::MainMarks as usize).to_bits();
         self.main_winders = mc.root(Root::MainWinders as usize).to_bits();
@@ -600,11 +670,14 @@ impl Runtime {
     fn switch(&mut self, switch: Switch, value: u64) -> i32 {
         let Runtime { arena, stacks, .. } = self;
         let result = arena.mutate(|mc| {
+            let value = Value::from_bits(value);
+            let taken = stacks.take_values(mc, value)?;
             let (moved, refused) = match switch {
                 Switch::Resume(co) => (stacks.resume(mc, Value::from_bits(co)), Fault::NotPending),
                 Switch::Finish => (stacks.leave(mc, CORO_DEAD), Fault::NoCoroutine),
             };
-            stacks.switched(mc, moved, Value::from_bits(value), refused)
+            stacks.put_taken(mc, taken, moved)?;
+            stacks.switched(mc, moved, value, refused)
         });
         report(result)
     }
@@ -695,6 +768,8 @@ pub fn suspend(value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| {
+            let value = Value::from_bits(value);
+            let taken = stacks.take_values(mc, value)?;
             let closing = Value::from_bits(stacks.current)
                 .downcast::<WasmCoroutine>(mc)
                 .is_some_and(|co| co.state(mc) == CORO_CLOSING);
@@ -704,7 +779,8 @@ pub fn suspend(value: u64) -> i32 {
                 stacks.leave(mc, CORO_SUSPENDED)
             };
             let refused = if closing { Fault::NotPending } else { Fault::NoCoroutine };
-            stacks.switched_suspend(mc, moved, Value::from_bits(value), refused)
+            stacks.put_taken(mc, taken, moved)?;
+            stacks.switched_suspend(mc, moved, value, refused)
         });
         report(result)
     })

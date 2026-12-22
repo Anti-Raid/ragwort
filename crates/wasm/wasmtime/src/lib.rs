@@ -55,6 +55,10 @@ mod programs;
 mod spills;
 
 #[cfg(test)]
+#[path = "tests/values.rs"]
+mod values;
+
+#[cfg(test)]
 #[path = "tests/traps.rs"]
 mod traps;
 

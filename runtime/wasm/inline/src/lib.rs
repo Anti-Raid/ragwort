@@ -24,7 +24,7 @@ use ragwort_wasm_layout::{
     WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT,
     WINDOW_END, WINDOW_SP, kind_of_constant, kind_of_type_in, kind_types_in,
 };
-use wasm_encoder::{BlockType, EntityType, ImportSection, InstructionSink, MemArg, MemArgTarget, TypeSection, ValType};
+use wasm_encoder::{BlockType, EntityType, Function, ImportSection, InstructionSink, MemArg, MemArgTarget, TypeSection, ValType};
 
 /// The result of a runtime call that failed: an impossible value, since object index 0 is never used. See `docs/wasm-abi/values-and-errors.md` §2.
 const ERROR_SENTINEL: i64 = ragwort_wasm_layout::ERROR_SENTINEL as i64;
@@ -34,6 +34,9 @@ const NULL: i64 = Value::NULL.to_bits() as i64;
 pub const MAX_INLINE_UPVALUES: u32 = 8;
 /// The most items of a vector, or fields of a struct, that compiled code allocates inline.
 pub const MAX_INLINE_ITEMS: usize = 16;
+/// The most values, kept values and arguments together, that a site passes to a [`Helper`]. A site with more does the work itself,
+/// so a module holds only a few of these functions.
+pub const MAX_SHARED_VALUES: usize = 32;
 
 // Inline allocation writes every field of these layouts directly; fail to build if any layout changes.
 const _: () = {
@@ -52,7 +55,7 @@ const _: () = {
 mod tests;
 
 /// A runtime export that the fast paths call.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Import {
     HeapBase,
     RecordsBase,
@@ -266,6 +269,79 @@ pub enum Slot {
     Field(ObjectLayout, usize),
     /// The item whose index is in `i32` local `.1`.
     Item(ObjectLayout, u32),
+    /// The word whose offset from the object's header is in `i64` local `.0`.
+    Offset(u32),
+}
+
+/// A function of a module that does a seldom-run part of its fast paths out of line, so that each site holds only a call. Its
+/// parameters are `i64`s, and so is its result.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Helper {
+    /// Makes the [`FastPaths::intrinsic_call`]s of `.0` values. Its parameters are the kept values, the arguments, the
+    /// intrinsic's number and the number of arguments.
+    Intrinsic(usize),
+    /// Calls import `.0`, which returns an `i64`, and keeps `.1` values through the call. Its parameters are the kept values, then
+    /// those of the import.
+    Kept(Import, usize),
+    /// Applies the write barrier after a store of an object. Its parameters are the owner, the word offset of the slot from the
+    /// owner's header, and the stored object. Its result means nothing.
+    WriteBarrier,
+    /// Reads a table of any kind through a hint cell. Its parameters are the table, the key and the cell's address. It returns
+    /// `Value::BROKEN` if only `gc_table_get_hinted` can answer.
+    TableRead,
+}
+
+impl Helper {
+    /// The number of values that a site passes, kept values and arguments together.
+    pub fn values(self) -> usize {
+        match self {
+            Helper::Intrinsic(values) => values,
+            Helper::Kept(import, kept) => kept + import.params().len(),
+            Helper::WriteBarrier | Helper::TableRead => 3,
+        }
+    }
+
+    /// The number of parameters.
+    pub fn params(self) -> usize {
+        match self {
+            Helper::Intrinsic(values) => values + 2,
+            _ => self.values(),
+        }
+    }
+}
+
+/// The functions of a module that a table read calls when its inline part does not find the value.
+#[derive(Clone, Copy, Debug)]
+pub struct TableHelpers {
+    /// [`Helper::TableRead`].
+    pub read: u32,
+    /// [`Helper::Kept`] of [`Import::TableGetHinted`], for the values that the site keeps.
+    pub get: u32,
+}
+
+/// The place of a hint cell of [`FastPaths::table_ref_hinted`].
+#[derive(Clone, Copy)]
+enum HintCell {
+    /// `offset` bytes past the address in a global.
+    Global { cells: u32, offset: u32 },
+    /// At the address in an `i32` local.
+    Local(u32),
+}
+
+impl HintCell {
+    /// Pushes an address, and returns the byte offset of the cell from it.
+    fn push(self, code: &mut InstructionSink<'_>) -> u32 {
+        match self {
+            HintCell::Global { cells, offset } => {
+                code.global_get(cells);
+                offset
+            }
+            HintCell::Local(address) => {
+                code.local_get(address);
+                0
+            }
+        }
+    }
 }
 
 /// The type test of an item read: one type, or either vector type.
@@ -498,7 +574,17 @@ impl FastPaths {
     ///
     /// The values in locals `kept` go below the arguments, so the collection keeps them too, and `sp` is lowered past them
     /// after the call. See [`FastPaths::keep`].
-    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32]) {
+    ///
+    /// `shared` is the module's [`Helper::Intrinsic`] for this many values, which does all of that out of line. Without one the
+    /// code is emitted here.
+    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
+        if let Some(shared) = shared {
+            for local in kept.iter().chain(args) {
+                code.local_get(*local);
+            }
+            code.i64_const(i64::from(op)).i64_const(args.len() as i64).call(shared);
+            return;
+        }
         code.block(BlockType::Empty);
         let mut values = Vec::with_capacity(kept.len() + args.len());
         values.extend_from_slice(kept);
@@ -508,6 +594,80 @@ impl FastPaths {
         code.i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic)).local_set(self.result);
         self.lower_past(code, kept);
         code.end().local_get(self.result);
+    }
+
+    /// Returns the function of `helper`.
+    pub fn helper(&self, helper: Helper) -> Function {
+        let params = helper.params() as u32;
+        // The locals after the parameters: two `i32`s, then two `i64`s.
+        let (cell, wide) = (params + 1, params + 3);
+        let paths = FastPaths { scratch: params, result: params + 2, ..*self };
+        let mut function = Function::new([(2, ValType::I32), (2, ValType::I64)]);
+        let mut code = function.instructions();
+        match helper {
+            Helper::Intrinsic(values) => paths.intrinsic_helper(&mut code, values as u32),
+            Helper::Kept(import, kept) => {
+                let locals: Vec<u32> = (0..kept as u32).collect();
+                paths.keep(&mut code, &locals);
+                for (local, ty) in (kept as u32..).zip(import.params()) {
+                    code.local_get(local);
+                    if *ty == ValType::I32 {
+                        code.i32_wrap_i64();
+                    }
+                }
+                code.call(paths.function(import));
+                paths.release(&mut code, &locals);
+            }
+            Helper::WriteBarrier => {
+                code.block(BlockType::Empty);
+                paths.object_barrier(&mut code, 0, Slot::Offset(1), 2);
+                code.end().i64_const(0);
+            }
+            Helper::TableRead => {
+                code.local_get(2).i32_wrap_i64().local_set(cell);
+                code.block(BlockType::Empty);
+                paths.read_any_table(&mut code, 0, 1, HintCell::Local(cell), wide);
+                code.i64_const(BROKEN as i64).return_().end().local_get(paths.result);
+            }
+        }
+        code.end();
+        function
+    }
+
+    /// Emits the body of [`Helper::Intrinsic`] for `values` values.
+    fn intrinsic_helper(&self, code: &mut InstructionSink<'_>, values: u32) {
+        let (op, count) = (values, values + 1);
+        let locals: Vec<u32> = (0..values).collect();
+        code.block(BlockType::Empty);
+        self.push(code, &locals);
+        code.local_get(op).i32_wrap_i64().local_get(count).i32_wrap_i64().call(self.function(Import::Intrinsic)).local_set(self.result);
+        // The call took the arguments off the stack. The kept values are the rest.
+        code.global_get(self.window).global_get(self.window).i32_load(self.window_field(WINDOW_SP));
+        code.i32_const(values as i32).local_get(count).i32_wrap_i64().i32_sub().i32_const(3).i32_shl().i32_sub();
+        code.i32_store(self.window_field(WINDOW_SP));
+        code.end().local_get(self.result);
+    }
+
+    /// Begins a call that keeps the values in locals `kept`: passes them to `shared`, a [`Helper::Kept`], or stores them as
+    /// [`FastPaths::keep`] does. The arguments follow, all of them `i64`s for a helper.
+    fn begin_kept(&self, code: &mut InstructionSink<'_>, kept: &[u32], shared: Option<u32>) {
+        if shared.is_none() {
+            self.keep(code, kept);
+            return;
+        }
+        for local in kept {
+            code.local_get(*local);
+        }
+    }
+
+    /// Makes the call of `import` that [`FastPaths::begin_kept`] began, and pushes its result.
+    fn end_kept(&self, code: &mut InstructionSink<'_>, import: Import, kept: &[u32], shared: Option<u32>) {
+        if let Some(shared) = shared {
+            code.call(shared);
+            return;
+        }
+        code.call(self.function(import));
+        self.release(code, kept);
     }
 
     /// Opens a block that leaves an `i64` in `result`: stores the values in locals `kept` at `sp` and raises `sp` past them, so a
@@ -581,15 +741,94 @@ impl FastPaths {
     /// whose host may answer for the key.
     ///
     /// The slow path keeps the values in locals `kept` through a collection in the call. See [`FastPaths::keep`].
+    ///
+    /// With `shared`, the site itself reads only a compact table or a table with a shape, for a key that is present. The helpers
+    /// do the rest.
     #[allow(clippy::too_many_arguments)]
-    pub fn table_ref_hinted(&self, code: &mut InstructionSink<'_>, table: u32, key: u32, cells: u32, cell: u32, wide: u32, kept: &[u32]) {
+    pub fn table_ref_hinted(
+        &self,
+        code: &mut InstructionSink<'_>,
+        table: u32,
+        key: u32,
+        cells: u32,
+        cell: u32,
+        wide: u32,
+        kept: &[u32],
+        shared: Option<TableHelpers>,
+    ) {
+        let hint = HintCell::Global { cells, offset: cell };
+        code.block(BlockType::Empty);
+        if let Some(TableHelpers { read, get }) = shared {
+            self.read_shaped_table(code, table, key, hint, wide);
+            code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
+            code.call(read).local_tee(self.result).i64_const(BROKEN as i64).i64_ne().br_if(0);
+            self.begin_kept(code, kept, Some(get));
+            code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
+            self.end_kept(code, Import::TableGetHinted, kept, Some(get));
+        } else {
+            self.read_any_table(code, table, key, hint, wide);
+            self.begin_kept(code, kept, None);
+            code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add();
+            self.end_kept(code, Import::TableGetHinted, kept, None);
+        }
+        code.local_set(self.result).end().local_get(self.result);
+    }
+
+    /// The part of [`FastPaths::table_ref_hinted`] that a site always does itself: reads the value of a key that is present in a
+    /// compact table or in a table with a shape. It is emitted directly inside a block. With the value in `result` it leaves
+    /// that block, and otherwise it goes on after its own code.
+    fn read_shaped_table(&self, code: &mut InstructionSink<'_>, table: u32, key: u32, cell: HintCell, wide: u32) {
+        let holder = self.scratch;
+        code.block(BlockType::Empty);
+        self.cell_key(code, cell);
+        code.local_get(key).i64_ne().br_if(0);
+        self.is_object(code, table, TABLE_RECORD);
+        code.if_(BlockType::Empty);
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz().br_if(1);
+        self.matches_cell(code, wide, cell);
+        code.i32_eqz().br_if(1);
+        self.shaped_value(code, TABLE_RECORD, cell, wide, 1);
+        code.end();
+        self.is_object(code, table, TABLE);
+        code.i32_eqz().br_if(0);
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(wide).i64_eqz().br_if(0);
+        self.matches_cell(code, wide, cell);
+        code.i32_eqz().br_if(0);
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(0);
+        self.member_header(code, wide);
+        code.local_set(holder);
+        self.shaped_value(code, TABLE_ENTRIES, cell, wide, 0);
+        code.end();
+    }
+
+    /// Reads the item at the cell's position of the object of `layout` whose header is at `scratch`, which holds one value per key
+    /// of its shape. It branches to `slow` if the position is past the items or the value is absent, else to `slow + 1` with the
+    /// value in `result`.
+    fn shaped_value(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, cell: HintCell, wide: u32, slow: u32) {
+        let holder = self.scratch;
+        self.cell_position(code, cell);
+        code.local_get(holder);
+        Self::item_count(code, self.memarg(0));
+        code.i32_ge_u().br_if(slow);
+        code.local_get(holder);
+        self.cell_position(code, cell);
+        code.i32_const(3).i32_shl().i32_add().i64_load(self.memarg(layout.items_offset())).local_tee(wide);
+        code.i64_const(BROKEN as i64).i64_eq().br_if(slow);
+        code.local_get(wide).local_set(self.result).br(slow + 1);
+    }
+
+    /// Reads any kind of table through the cell, without a call. It is emitted directly inside a block. With the answer in `result`
+    /// it leaves that block, and it goes on after its own code if only `gc_table_get_hinted` can answer.
+    fn read_any_table(&self, code: &mut InstructionSink<'_>, table: u32, key: u32, cell: HintCell, wide: u32) {
         let holder = self.scratch;
         code.block(BlockType::Empty);
         code.block(BlockType::Empty);
         code.block(BlockType::Empty);
-        code.block(BlockType::Empty);
         // Here a branch to 0 takes the compact path, to 1 the table path and to 2 the slow path.
-        code.global_get(cells).i64_load(self.memarg(cell + HINT_CELL_KEY)).local_get(key).i64_ne().br_if(2);
+        self.cell_key(code, cell);
+        code.local_get(key).i64_ne().br_if(2);
         self.is_object(code, table, EXTERN_TABLE);
         code.if_(BlockType::Empty);
         self.header(code, table);
@@ -612,16 +851,16 @@ impl FastPaths {
 
         // The compact path: a record and its shape. Here a branch to 1 takes the slow path and to 2 ends.
         code.local_get(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz().br_if(1);
-        self.matches_cell(code, wide, cells, cell);
+        self.matches_cell(code, wide, cell);
         code.i32_eqz().br_if(1);
-        self.cell_position(code, cells, cell);
+        self.cell_position(code, cell);
         code.local_get(holder);
         Self::item_count(code, self.memarg(0));
         code.i32_ge_u().if_(BlockType::Empty);
-        self.absent(code, table, cells, cell, 2);
+        self.absent(code, table, cell, 2);
         code.end();
         code.local_get(holder);
-        self.cell_position(code, cells, cell);
+        self.cell_position(code, cell);
         code.i32_const(3).i32_shl().i32_add().i64_load(self.memarg(TABLE_RECORD.items_offset())).local_tee(wide);
         code.i64_const(BROKEN as i64).i64_eq().br_if(1);
         code.local_get(wide).local_set(self.result).br(2);
@@ -629,34 +868,35 @@ impl FastPaths {
 
         // The table path: a table with or without a shape. Here a branch to 0 takes the slow path and to 1 ends.
         code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_set(wide);
-        self.matches_cell(code, wide, cells, cell);
+        self.matches_cell(code, wide, cell);
         code.i32_eqz().br_if(0);
         code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(0);
         self.member_header(code, wide);
         code.local_set(holder);
         // The low half of the cell's shape word is the shape's word index, or 0 for a table without a shape.
-        code.global_get(cells).i32_load(self.memarg32(cell + HINT_CELL_SHAPE));
+        let at = cell.push(code);
+        code.i32_load(self.memarg32(at + HINT_CELL_SHAPE));
         code.if_(BlockType::Empty);
         // A table with a shape holds one value per key of the shape. Here a branch to 1 takes the slow path.
-        self.cell_position(code, cells, cell);
+        self.cell_position(code, cell);
         code.local_get(holder);
         Self::item_count(code, self.memarg(0));
         code.i32_ge_u().if_(BlockType::Empty);
-        self.absent(code, table, cells, cell, 2);
+        self.absent(code, table, cell, 2);
         code.end();
         code.local_get(holder);
-        self.cell_position(code, cells, cell);
+        self.cell_position(code, cell);
         code.i32_const(3).i32_shl().i32_add().i64_load(self.memarg(TABLE_ENTRIES.items_offset())).local_tee(wide);
         code.i64_const(BROKEN as i64).i64_eq().br_if(1);
         code.local_get(wide).local_set(self.result).br(2);
         code.else_();
         // A table without a shape holds `(key, value)` pairs: the pair's key must be `key`.
-        self.cell_position(code, cells, cell);
+        self.cell_position(code, cell);
         code.i32_const(1).i32_shl().i32_const(1).i32_add().local_get(holder);
         Self::item_count(code, self.memarg(0));
         code.i32_ge_u().br_if(1);
         code.local_get(holder);
-        self.cell_position(code, cells, cell);
+        self.cell_position(code, cell);
         code.i32_const(4).i32_shl().i32_add().local_tee(holder).i64_load(self.memarg(TABLE_ENTRIES.items_offset()));
         code.local_get(key).i64_ne().br_if(1);
         code.local_get(holder).i64_load(self.memarg(TABLE_ENTRIES.items_offset() + 8)).local_tee(wide);
@@ -664,18 +904,12 @@ impl FastPaths {
         code.local_get(wide).local_set(self.result).br(2);
         code.end();
         code.end();
-
-        self.keep(code, kept);
-        code.local_get(table).local_get(key).global_get(cells).i32_const(cell as i32).i32_add();
-        code.call(self.function(Import::TableGetHinted));
-        self.release(code, kept);
-        code.local_set(self.result).end().local_get(self.result);
     }
 
     /// Answers an absent key for [`FastPaths::table_ref_hinted`] if the cell remembers its key as absent and `table` is no host
     /// table, by a branch to `slow + 1` with the error sentinel. Otherwise it branches to `slow`, the slow path.
-    fn absent(&self, code: &mut InstructionSink<'_>, table: u32, cells: u32, cell: u32, slow: u32) {
-        self.cell_position(code, cells, cell);
+    fn absent(&self, code: &mut InstructionSink<'_>, table: u32, cell: HintCell, slow: u32) {
+        self.cell_position(code, cell);
         code.i32_const(HINT_ABSENT as i32).i32_ne().br_if(slow);
         self.is_object(code, table, EXTERN_TABLE);
         code.br_if(slow);
@@ -697,14 +931,22 @@ impl FastPaths {
     }
 
     /// Pushes 1 if the shape word in the `i64` local `shape`, joined with the epoch, is the cell's shape word, else 0.
-    fn matches_cell(&self, code: &mut InstructionSink<'_>, shape: u32, cells: u32, cell: u32) {
+    fn matches_cell(&self, code: &mut InstructionSink<'_>, shape: u32, cell: HintCell) {
         code.local_get(shape).global_get(self.hint_epoch).i64_load(self.memarg(0)).i64_or();
-        code.global_get(cells).i64_load(self.memarg(cell + HINT_CELL_SHAPE)).i64_eq();
+        let at = cell.push(code);
+        code.i64_load(self.memarg(at + HINT_CELL_SHAPE)).i64_eq();
+    }
+
+    /// Pushes the key of the cell.
+    fn cell_key(&self, code: &mut InstructionSink<'_>, cell: HintCell) {
+        let at = cell.push(code);
+        code.i64_load(self.memarg(at + HINT_CELL_KEY));
     }
 
     /// Pushes the position of the cell as an `i32`.
-    fn cell_position(&self, code: &mut InstructionSink<'_>, cells: u32, cell: u32) {
-        code.global_get(cells).i32_load(self.memarg32(cell + HINT_CELL_POSITION));
+    fn cell_position(&self, code: &mut InstructionSink<'_>, cell: HintCell) {
+        let at = cell.push(code);
+        code.i32_load(self.memarg32(at + HINT_CELL_POSITION));
     }
 
     /// Returns the `MemArg` of an `i32` at byte `offset`.
@@ -714,8 +956,8 @@ impl FastPaths {
 
     /// `gc_cons`: allocates a pair `(head . tail)` inline via bump allocation, or calls `gc_cons` when the collector is
     /// marking or the active hole is full. Overwrites `self.scratch`. The call keeps the values in locals `kept`; see
-    /// [`FastPaths::keep`].
-    pub fn cons(&self, code: &mut InstructionSink<'_>, head: u32, tail: u32, kept: &[u32]) {
+    /// [`FastPaths::keep`]. `shared` is the module's [`Helper::Kept`] of [`Import::Cons`], which makes the call.
+    pub fn cons(&self, code: &mut InstructionSink<'_>, head: u32, tail: u32, kept: &[u32], shared: Option<u32>) {
         self.alloc_object(
             code,
             PAIR,
@@ -737,9 +979,9 @@ impl FastPaths {
                 code.local_get(self.scratch).local_get(length).i64_store(self.memarg(PAIR.field_offset(PAIR_LENGTH)));
             },
             |code| {
-                self.keep(code, kept);
-                code.local_get(head).local_get(tail).call(self.function(Import::Cons));
-                self.release(code, kept);
+                self.begin_kept(code, kept, shared);
+                code.local_get(head).local_get(tail);
+                self.end_kept(code, Import::Cons, kept, shared);
             },
         );
     }
@@ -804,6 +1046,8 @@ impl FastPaths {
     /// `gc_make_closure`: allocates a `WasmClosure` with `upvalues` slots initialized to `()` inline when
     /// `upvalues <= MAX_INLINE_UPVALUES`, or calls `gc_make_closure`. `emit_func_idx` must push the `i32` funcref
     /// table index without modifying `self.scratch`. Overwrites `self.scratch`. The call keeps the values in locals `kept`.
+    /// `shared` is the module's [`Helper::Kept`] of [`Import::MakeClosure`], which makes the call after an inline allocation that
+    /// found no room.
     pub fn make_closure(
         &self,
         code: &mut InstructionSink<'_>,
@@ -811,6 +1055,7 @@ impl FastPaths {
         arity: u32,
         upvalues: u32,
         kept: &[u32],
+        shared: Option<u32>,
     ) {
         if upvalues > MAX_INLINE_UPVALUES {
             self.keep(code, kept);
@@ -837,19 +1082,24 @@ impl FastPaths {
                 }
             },
             |code| {
-                self.keep(code, kept);
+                self.begin_kept(code, kept, shared);
                 emit_func_idx(code);
-                code.i32_const(arity as i32).i32_const(upvalues as i32).call(self.function(Import::MakeClosure));
-                self.release(code, kept);
+                if shared.is_some() {
+                    code.i64_extend_i32_u().i64_const(i64::from(arity)).i64_const(i64::from(upvalues));
+                } else {
+                    code.i32_const(arity as i32).i32_const(upvalues as i32);
+                }
+                self.end_kept(code, Import::MakeClosure, kept, shared);
             },
         );
     }
 
     /// Allocates a mutable vector of the values in locals `items` inline, or calls intrinsic `op`, which makes the same vector,
-    /// for more than [`MAX_INLINE_ITEMS`]. Overwrites `self.scratch`. The call keeps the values in locals `kept`.
-    pub fn make_vector(&self, code: &mut InstructionSink<'_>, op: u32, items: &[u32], kept: &[u32]) {
+    /// for more than [`MAX_INLINE_ITEMS`]. Overwrites `self.scratch`. The call keeps the values in locals `kept`. `shared` is that of
+    /// [`FastPaths::intrinsic_call`].
+    pub fn make_vector(&self, code: &mut InstructionSink<'_>, op: u32, items: &[u32], kept: &[u32], shared: Option<u32>) {
         if items.len() > MAX_INLINE_ITEMS {
-            self.intrinsic_call(code, op, items, kept);
+            self.intrinsic_call(code, op, items, kept, shared);
             return;
         }
         self.alloc_object(
@@ -857,19 +1107,19 @@ impl FastPaths {
             VECTOR,
             items.len() as u32,
             |code| self.fill_items(code, VECTOR, items),
-            |code| self.intrinsic_call(code, op, items, kept),
+            |code| self.intrinsic_call(code, op, items, kept, shared),
         );
     }
 
     /// Allocates an instance of the struct type in the first of the locals `args`, with the values in the others as its fields.
     /// Calls intrinsic `op`, which does the same or fails, for more than [`MAX_INLINE_ITEMS`] fields, for a first argument that is
     /// no struct type, and for a type with another number of fields. Overwrites `self.scratch`. The call keeps the values in
-    /// locals `kept`.
-    pub fn make_struct(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32]) {
+    /// locals `kept`. `shared` is that of [`FastPaths::intrinsic_call`].
+    pub fn make_struct(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
         let (kind, fields) = match args {
             [kind, fields @ ..] if fields.len() <= MAX_INLINE_ITEMS => (*kind, fields),
             _ => {
-                self.intrinsic_call(code, op, args, kept);
+                self.intrinsic_call(code, op, args, kept, shared);
                 return;
             }
         };
@@ -884,7 +1134,7 @@ impl FastPaths {
         code.i64_store(self.memarg(STRUCT.field_offset(STRUCT_KIND)));
         self.fill_items(code, STRUCT, fields);
         code.local_set(self.result).br(1).end();
-        self.intrinsic_call(code, op, args, kept);
+        self.intrinsic_call(code, op, args, kept, shared);
         code.local_set(self.result).end().local_get(self.result);
     }
 
@@ -1034,11 +1284,12 @@ impl FastPaths {
     }
 
     /// Stores `new` as item `index`, an `i32` local, of the mutable vector `value`, and applies the write barrier. `value` must
-    /// be a mutable vector and `index` below its [`FastPaths::vector_count`]. Overwrites the scratch local.
-    pub fn store_vector_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32) {
+    /// be a mutable vector and `index` below its [`FastPaths::vector_count`]. Overwrites the scratch local. `shared` is that of
+    /// [`FastPaths::write_barrier`].
+    pub fn store_vector_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32, shared: Option<u32>) {
         self.header(code, value);
         code.local_get(index).i32_const(3).i32_shl().i32_add().local_get(new).i64_store(self.memarg(VECTOR.items_offset()));
-        self.write_barrier(code, value, Slot::Item(VECTOR, index), new);
+        self.write_barrier(code, value, Slot::Item(VECTOR, index), new, shared);
     }
 
     /// Pushes variable `index`, an `i32` local, of the module `value`, for a `value` that is a module with more variables than
@@ -1062,11 +1313,11 @@ impl FastPaths {
     }
 
     /// Stores `new` as variable `index` of the module `value`, as [`FastPaths::module_item`] reads it, and applies the write
-    /// barrier. Overwrites the scratch local.
-    pub fn store_module_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32) {
+    /// barrier. Overwrites the scratch local. `shared` is that of [`FastPaths::write_barrier`].
+    pub fn store_module_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32, shared: Option<u32>) {
         self.header(code, value);
         code.local_get(index).i32_const(3).i32_shl().i32_add().local_get(new).i64_store(self.memarg(MODULE.items_offset()));
-        self.write_barrier(code, value, Slot::Item(MODULE, index), new);
+        self.write_barrier(code, value, Slot::Item(MODULE, index), new, shared);
     }
 
     /// `gc_struct_ref`: pushes field `index` of the struct instance `value`.
@@ -1118,21 +1369,23 @@ impl FastPaths {
         code.local_get(self.scratch);
     }
 
-    /// `gc_box_set`: stores `new` in the box `value` and pushes 0, the status of a success.
-    pub fn box_set(&self, code: &mut InstructionSink<'_>, value: u32, new: u32) {
+    /// `gc_box_set`: stores `new` in the box `value` and pushes 0, the status of a success. `shared` is that of
+    /// [`FastPaths::write_barrier`].
+    pub fn box_set(&self, code: &mut InstructionSink<'_>, value: u32, new: u32, shared: Option<u32>) {
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.is_object(code, value, BOX);
         code.i32_eqz().br_if(0);
         self.header(code, value);
         code.local_get(new).i64_store(self.memarg(BOX.field_offset(BOX_VALUE)));
-        self.write_barrier(code, value, Slot::Field(BOX, BOX_VALUE), new);
+        self.write_barrier(code, value, Slot::Field(BOX, BOX_VALUE), new, shared);
         code.i32_const(0).local_set(self.scratch).br(1).end();
         code.local_get(value).local_get(new).call(self.function(Import::BoxSet)).local_set(self.scratch).end();
         code.local_get(self.scratch);
     }
 
-    /// `gc_vector_set`: stores `new` as item `index` of the mutable vector `value` and pushes 0.
-    pub fn vector_set(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32) {
+    /// `gc_vector_set`: stores `new` as item `index` of the mutable vector `value` and pushes 0. `shared` is that of
+    /// [`FastPaths::write_barrier`].
+    pub fn vector_set(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32, shared: Option<u32>) {
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.is_object(code, value, VECTOR);
         code.i32_eqz().br_if(0);
@@ -1147,7 +1400,7 @@ impl FastPaths {
             .i32_add()
             .local_get(new)
             .i64_store(self.memarg(VECTOR.items_offset()));
-        self.write_barrier(code, value, Slot::Item(VECTOR, index), new);
+        self.write_barrier(code, value, Slot::Item(VECTOR, index), new, shared);
         code.i32_const(0).local_set(self.scratch).br(1).end();
         code.local_get(value).local_get(index).local_get(new).call(self.function(Import::VectorSet)).local_set(self.scratch).end();
         code.local_get(self.scratch);
@@ -1161,11 +1414,26 @@ impl FastPaths {
     /// card is already dirty.
     ///
     /// The slot must be inside `owner`, as after a checked store: the code reads the card of the slot's address.
-    pub fn write_barrier(&self, code: &mut InstructionSink<'_>, owner: u32, slot: Slot, value: u32) {
-        let page_shift = PAGE.trailing_zeros();
+    ///
+    /// `shared` is the module's [`Helper::WriteBarrier`]. With it, the site only tests whether `value` is an object.
+    pub fn write_barrier(&self, code: &mut InstructionSink<'_>, owner: u32, slot: Slot, value: u32, shared: Option<u32>) {
         code.block(BlockType::Empty);
         code.local_get(value).i32_wrap_i64().i32_const(TAG_MASK as i32).i32_and().i32_const(OBJECT_TAG as i32).i32_ne();
         code.br_if(0);
+        if let Some(shared) = shared {
+            code.local_get(owner);
+            Self::slot_offset(code, slot);
+            code.i64_extend_i32_u().local_get(value).call(shared).drop();
+        } else {
+            self.object_barrier(code, owner, slot, value);
+        }
+        code.end();
+    }
+
+    /// The part of [`FastPaths::write_barrier`] after its test of `value`, which is an object. It is emitted directly inside a
+    /// block, which it leaves when the store needs no call.
+    fn object_barrier(&self, code: &mut InstructionSink<'_>, owner: u32, slot: Slot, value: u32) {
+        let page_shift = PAGE.trailing_zeros();
         self.mark_word(code, owner);
         // A 64-bit shift uses only the low six bits of the index: the header's bit in its bitmap word.
         code.local_get(owner).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u().i64_shr_u().i64_const(1).i64_and().i64_eqz();
@@ -1204,7 +1472,7 @@ impl FastPaths {
             .end();
         code.local_get(owner);
         Self::slot_offset(code, slot);
-        code.local_get(value).call(self.function(Import::WriteBarrier)).drop().end();
+        code.local_get(value).call(self.function(Import::WriteBarrier)).drop();
     }
 
     /// Pushes the word offset of `slot` from its object's header.
@@ -1215,6 +1483,9 @@ impl FastPaths {
             }
             Slot::Item(layout, index) => {
                 code.local_get(index).i32_const(1 + layout.fields as i32).i32_add();
+            }
+            Slot::Offset(offset) => {
+                code.local_get(offset).i32_wrap_i64();
             }
         }
     }

@@ -502,3 +502,41 @@ fn frames_written_since_the_last_settle_survive_a_collection_between_steps() {
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
+
+/// Pushes `count` numbers from slot `at` as the values of a returned `VALUES`, which it returns.
+fn push_values(at: usize, count: usize) -> u64 {
+    for index in 0..count {
+        set_slot(at + index, fix(index as i64));
+    }
+    set_sp(at + count);
+    with_arena_mut((), |rt| rt.stacks.window.count.set(count as u64));
+    Value::VALUES.to_bits()
+}
+
+#[test]
+fn a_switch_moves_its_values_and_charges_for_each() {
+    /// Resumes a new coroutine, whose segment has `slots` slots, with `count` values and returns the work that took.
+    fn work_of(count: usize, slots: u32) -> u64 {
+        start(4 << 20, 1);
+        let co = gc_make_coroutine(Value::FALSE.to_bits(), slots);
+        set_root(0, co);
+        let main = sp();
+        let values = push_values(main, count);
+        let before = gc_work_left();
+        assert_eq!(gc_coroutine_resume(co, values), 0);
+        let spent = before - gc_work_left();
+        // They are on top of the coroutine's stack, which grows if it has no room for them.
+        assert_eq!((value(), sp()), (values, START_RECORD_SLOTS as usize + count));
+        for index in 0..count {
+            assert_eq!(slot(START_RECORD_SLOTS as usize + index), fix(index as i64));
+        }
+        assert_eq!(gc_coroutine_suspend(fix(1)), 0);
+        assert_eq!(sp(), main, "the resumer's stack is as it was");
+        assert_eq!(gc_end_step(), OK);
+        gc_reset();
+        spent
+    }
+    // Growing charges too, so the segments that are compared have room.
+    assert_eq!(work_of(1000, 2048), work_of(2, 2048) + 998);
+    assert!(work_of(1000, 16) > work_of(1000, 2048));
+}

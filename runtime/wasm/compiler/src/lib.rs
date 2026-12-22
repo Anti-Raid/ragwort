@@ -14,10 +14,10 @@ use ragwort_wasm_inline::{FastPaths, Import};
 use ragwort_wasm_layout::{
     ERROR_SENTINEL, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
     RECORD_RESUME_SHIFT, RECORD_SIZE, RECORD_TAIL, RecordKind, STATUS_PAUSED, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WINDOW_BASE,
-    WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE, WINDOW_VALUES,
+    WINDOW_COUNT, WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE,
 };
 use wasm_encoder::{
-    BlockType, ConstExpr, EntityType, GlobalSection, GlobalType, ImportSection, InstructionSink, MemArg, MemArgTarget, MemoryType,
+    BlockType, ConstExpr, EntityType, Function, GlobalSection, GlobalType, ImportSection, InstructionSink, MemArg, MemArgTarget, MemoryType,
     RefType, TableType, TypeSection, ValType,
 };
 
@@ -88,11 +88,12 @@ pub enum Control {
     CoroutineHostYield,
     CoroutineSuspend,
     CoroutineFinish,
+    StackSpread,
     WorkAddr,
 }
 
 impl Control {
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 25;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -118,6 +119,7 @@ impl Control {
         Control::CoroutineHostYield,
         Control::CoroutineSuspend,
         Control::CoroutineFinish,
+        Control::StackSpread,
         Control::WorkAddr,
     ];
 
@@ -147,13 +149,14 @@ impl Control {
             Control::CoroutineHostYield => "gc_coroutine_host_yield",
             Control::CoroutineSuspend => "gc_coroutine_suspend",
             Control::CoroutineFinish => "gc_coroutine_finish",
+            Control::StackSpread => "gc_stack_spread",
             Control::WorkAddr => "gc_work_addr",
         }
     }
 
     fn params(self) -> &'static [ValType] {
         match self {
-            Control::SetSupport | Control::Capture | Control::RaiseFault => &[ValType::I32],
+            Control::SetSupport | Control::Capture | Control::RaiseFault | Control::StackSpread => &[ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
             Control::Throw
             | Control::SetMark
@@ -253,11 +256,19 @@ impl Scratch {
     }
 }
 
+/// The resume function of a record, as an index into the funcref table from the module's table base.
+#[derive(Clone, Copy, Debug)]
+pub enum ResumeIndex {
+    /// The index itself.
+    Known(u32),
+    /// The index is in this `i64` local.
+    Local(u32),
+}
+
 /// A record to write: the function that a return into it calls, what it is, and whether it saves the marks.
 #[derive(Clone, Copy, Debug)]
 pub struct Record {
-    /// The resume function, as an index into the funcref table from the module's table base.
-    pub resume: u32,
+    pub resume: ResumeIndex,
     pub kind: RecordKind,
     /// True if a return into it restores the marks that are current when it is written.
     pub marked: bool,
@@ -266,7 +277,7 @@ pub struct Record {
 impl Record {
     /// A call record that returns into function `resume` of the module.
     pub fn call(resume: u32) -> Record {
-        Record { resume, kind: RecordKind::Call, marked: false }
+        Record { resume: ResumeIndex::Known(resume), kind: RecordKind::Call, marked: false }
     }
 }
 
@@ -403,7 +414,12 @@ impl Convention {
         if record.marked {
             code.i64_const(RECORD_MARKED as i64).i64_or();
         }
-        self.table_index(code, record.resume);
+        match record.resume {
+            ResumeIndex::Known(resume) => self.table_index(code, resume),
+            ResumeIndex::Local(resume) => {
+                code.global_get(self.table_base).local_get(resume).i32_wrap_i64().i32_add();
+            }
+        }
         code.i64_extend_i32_u().i64_const(i64::from(RECORD_RESUME_SHIFT)).i64_shl().i64_or();
         code.i64_store(self.memarg(RECORD_LINK, 3));
         code.local_get(address).i64_const(record.kind.size_word(slots) as i64).i64_store(self.memarg(RECORD_SIZE, 3));
@@ -517,7 +533,10 @@ impl Convention {
     /// Calls procedure `procedure` with `arguments` as a tail call: a closure through the funcref table, a continuation
     /// by a throw. Anything else, or a closure of another arity, raises. A call of more than `PARAMS_MAX` arguments, or
     /// one that the callee takes partly as a list, goes through the support module's `Apply`.
-    pub fn call_procedure(&self, code: &mut InstructionSink<'_>, procedure: u32, arguments: &[u32]) {
+    ///
+    /// `shared` is the module's [`Convention::call_helper`] for this many arguments. With it, the code here only calls a closure
+    /// of exactly this arity, and the helper does the rest.
+    pub fn call_procedure(&self, code: &mut InstructionSink<'_>, procedure: u32, arguments: &[u32], shared: Option<u32>) {
         let target = self.scratch.record;
         let count = arguments.len();
         if count <= PARAMS_MAX as usize {
@@ -536,6 +555,35 @@ impl Convention {
             code.local_get(target).return_call_indirect(self.table, self.types.calls[count]);
             code.end();
             code.end();
+        }
+        if let Some(shared) = shared {
+            code.local_get(procedure);
+            for argument in arguments {
+                code.local_get(*argument);
+            }
+            code.return_call(shared);
+            return;
+        }
+        self.call_other(code, procedure, arguments);
+    }
+
+    /// Returns the function that makes the calls of [`Convention::call_procedure`] with `arguments` arguments that are no call of a
+    /// closure of that arity. Its parameters are the procedure and the arguments.
+    pub fn call_helper(&self, arguments: u32) -> Function {
+        let convention = self.with_scratch(arguments + 1);
+        let locals: Vec<u32> = (1..=arguments).collect();
+        let mut function = Function::new(Scratch::LOCALS);
+        let mut code = function.instructions();
+        convention.call_other(&mut code, 0, &locals);
+        code.unreachable().end();
+        function
+    }
+
+    /// The part of [`Convention::call_procedure`] after its call of a closure whose arity is the number of arguments.
+    fn call_other(&self, code: &mut InstructionSink<'_>, procedure: u32, arguments: &[u32]) {
+        let target = self.scratch.record;
+        let count = arguments.len();
+        if count <= PARAMS_MAX as usize {
             code.local_get(procedure).i32_const(count as i32).call(self.function(Control::CallTarget)).local_tee(target);
             code.i32_const(0).i32_ge_s().if_(BlockType::Empty);
             code.local_get(procedure);
@@ -602,11 +650,163 @@ impl Convention {
         code.end();
     }
 
-    /// Returns the values in list `list`: `VALUES`, with the list in the window's `values`.
-    pub fn return_values(&self, code: &mut InstructionSink<'_>, list: u32) {
-        code.global_get(self.paths.window).local_get(list).i64_store(self.memarg(WINDOW_VALUES, 3));
-        code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.scratch.value);
-        self.return_value(code, self.scratch.value);
+    /// Pushes the values in locals `values` onto the stack, where they go with a returned `VALUES`, and leaves `VALUES` in local
+    /// `into`. If the segment has no room and cannot grow, leaves `ERROR_SENTINEL`, with its error.
+    pub fn push_values(&self, code: &mut InstructionSink<'_>, values: &[u32], into: u32) {
+        code.block(BlockType::Empty);
+        self.paths.push(code, values);
+        code.global_get(self.paths.window).i64_const(values.len() as i64).i64_store(self.memarg(WINDOW_COUNT, 3));
+        code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.paths.result).end();
+        code.local_get(self.paths.result).local_set(into);
+    }
+
+    /// Like [`Convention::push_values`], but the last of `values` is a list whose items take its place. A single value is left in
+    /// `into` as itself. An improper list leaves `ERROR_SENTINEL`, with its error.
+    pub fn spread_values(&self, code: &mut InstructionSink<'_>, values: &[u32], into: u32) {
+        let Scratch { address, record: count, .. } = self.scratch;
+        code.block(BlockType::Empty);
+        self.paths.push(code, values);
+        code.i64_const(SENTINEL).local_set(self.paths.result);
+        code.i32_const(values.len() as i32).call(self.function(Control::StackSpread)).local_tee(count);
+        code.i32_const(0).i32_lt_s().br_if(0);
+        code.local_get(count).i32_const(1).i32_eq().if_(BlockType::Empty);
+        self.window_u32(code, WINDOW_SP);
+        code.i32_const(SLOT as i32).i32_sub().local_set(address);
+        code.local_get(address).i64_load(self.memarg(0, 3)).local_set(self.paths.result);
+        code.global_get(self.paths.window).local_get(address).i32_store(self.memarg(WINDOW_SP, 2));
+        code.else_();
+        code.global_get(self.paths.window).local_get(count).i64_extend_i32_u().i64_store(self.memarg(WINDOW_COUNT, 3));
+        code.i64_const(Value::VALUES.to_bits() as i64).local_set(self.paths.result);
+        code.end().end();
+        code.local_get(self.paths.result).local_set(into);
+    }
+
+    /// Pushes whether local `value` is `VALUES`, which stands for the values on top of the stack.
+    pub fn is_values(&self, code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const(Value::VALUES.to_bits() as i64).i64_eq();
+    }
+
+    /// Pushes the number of values that go with a returned `VALUES`, as an `i64`.
+    pub fn value_count(&self, code: &mut InstructionSink<'_>) {
+        code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_COUNT, 3));
+    }
+
+    /// Lowers `sp` past the values that go with a returned `VALUES`. They stay readable above it until something is pushed or a
+    /// runtime call is made.
+    pub fn pop_values(&self, code: &mut InstructionSink<'_>) {
+        code.global_get(self.paths.window);
+        self.first_value(code);
+        code.i32_store(self.memarg(WINDOW_SP, 2));
+    }
+
+    /// Pushes the address of the first of the values that go with a returned `VALUES`.
+    fn first_value(&self, code: &mut InstructionSink<'_>) {
+        self.window_u32(code, WINDOW_SP);
+        self.value_count(code);
+        code.i32_wrap_i64().i32_const(SLOT.trailing_zeros() as i32).i32_shl().i32_sub();
+    }
+
+    /// Lowers `sp` to the record at offset `record`, as [`Convention::lower_sp`] does, for a resume function that returns
+    /// `value` on: with `VALUES`, the values move down onto the record's place.
+    pub fn lower_sp_below(&self, code: &mut InstructionSink<'_>, record: u32, value: u32) {
+        let Scratch { address: to, record: from, .. } = self.scratch;
+        self.is_values(code, value);
+        code.if_(BlockType::Empty);
+        self.first_value(code);
+        code.local_set(from);
+        self.window_u32(code, WINDOW_SP);
+        code.local_set(self.scratch.paths);
+        self.window_u32(code, WINDOW_BASE);
+        code.local_get(record).i32_add().local_set(to);
+        self.move_slots(code);
+        code.global_get(self.paths.window).local_get(to).i32_store(self.memarg(WINDOW_SP, 2));
+        code.else_();
+        self.lower_sp(code, record);
+        code.end();
+    }
+
+    /// Moves the values that go with a returned `VALUES` down over the `kept` slots that were below them. The caller has lowered
+    /// `sp` by `kept` slots already, so it is where the moved values end.
+    pub fn close_gap(&self, code: &mut InstructionSink<'_>, kept: u32) {
+        if kept == 0 {
+            return;
+        }
+        let Scratch { address: to, record: from, .. } = self.scratch;
+        let gap = (kept * SLOT) as i32;
+        self.first_value(code);
+        code.local_tee(to).i32_const(gap).i32_add().local_set(from);
+        self.window_u32(code, WINDOW_SP);
+        code.i32_const(gap).i32_add().local_set(self.scratch.paths);
+        self.move_slots(code);
+    }
+
+    /// Copies the slots from the address in the scratch local `record` up to the one in `paths` to the address in `address`,
+    /// which is lower. Leaves `address` past the last copy.
+    fn move_slots(&self, code: &mut InstructionSink<'_>) {
+        let Scratch { address: to, record: from, paths: end, .. } = self.scratch;
+        code.block(BlockType::Empty).loop_(BlockType::Empty);
+        code.local_get(from).local_get(end).i32_ge_u().br_if(1);
+        code.local_get(to).local_get(from).i64_load(self.memarg(0, 3)).i64_store(self.memarg(0, 3));
+        code.local_get(to).i32_const(SLOT as i32).i32_add().local_set(to);
+        code.local_get(from).i32_const(SLOT as i32).i32_add().local_set(from);
+        code.br(0).end().end();
+    }
+
+    /// Calls `procedure` as a tail call with the values that were returned as `value`, as `receive` does. The values are on top of
+    /// the stack, and the `below` slots under them are dropped with them; `procedure` may be in one of those.
+    ///
+    /// A closure of exactly that many parameters gets them from the stack. Any other procedure gets them in a list, through the
+    /// support module's `Apply`.
+    pub fn call_with_values(&self, code: &mut InstructionSink<'_>, procedure: u32, value: u32, below: u32) {
+        let Scratch { address, record: target, value: list, .. } = self.scratch;
+        let below = (below * SLOT) as i32;
+        self.is_values(code, value);
+        code.if_(BlockType::Empty);
+        self.paths.is_object(code, procedure, WASM_CLOSURE);
+        code.if_(BlockType::Empty);
+        self.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_ARITY);
+        self.value_count(code);
+        code.i64_eq();
+        // Past `PARAMS_MAX` parameters, the last one is a list.
+        self.value_count(code);
+        code.i64_const(i64::from(PARAMS_MAX)).i64_le_u().i32_and().if_(BlockType::Empty);
+        self.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_FUNC);
+        code.i32_wrap_i64().local_set(target);
+        self.first_value(code);
+        code.local_set(address);
+        code.global_get(self.paths.window).local_get(address).i32_const(below).i32_sub().i32_store(self.memarg(WINDOW_SP, 2));
+        for _ in 0..=PARAMS_MAX {
+            code.block(BlockType::Empty);
+        }
+        self.value_count(code);
+        code.i32_wrap_i64().br_table(0..PARAMS_MAX, PARAMS_MAX);
+        for count in 0..=PARAMS_MAX {
+            code.end();
+            code.local_get(procedure);
+            for position in 0..count {
+                code.local_get(address).i64_load(self.memarg(position * SLOT, 3));
+            }
+            code.local_get(target).return_call_indirect(self.table, self.types.calls[count as usize]);
+        }
+        code.end().end();
+        code.local_get(value).call(self.function(Control::ValuesList)).local_set(list);
+        self.raise_on_error(code, list);
+        self.drop_slots(code, below);
+        code.local_get(procedure).local_get(list);
+        self.control_call(code, Control::Apply);
+        code.end();
+        self.drop_slots(code, below);
+        self.call_procedure(code, procedure, &[value], None);
+    }
+
+    /// Lowers `sp` by `bytes`.
+    fn drop_slots(&self, code: &mut InstructionSink<'_>, bytes: i32) {
+        if bytes == 0 {
+            return;
+        }
+        code.global_get(self.paths.window);
+        self.window_u32(code, WINDOW_SP);
+        code.i32_const(bytes).i32_sub().i32_store(self.memarg(WINDOW_SP, 2));
     }
 
     /// Charges `amount` units of work. When that would leave less than the window's `pause_at`, writes a record that
@@ -616,7 +816,9 @@ impl Convention {
     ///
     /// A native function cannot pause: it takes what is left, down to `0`, so its caller's next charge pauses. Its work
     /// is bounded, as it has no loop and makes no call.
-    pub fn charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32]) {
+    ///
+    /// `shared` is the module's [`Convention::pause_helper`] for this many live values, which writes the record and pauses.
+    pub fn charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32], shared: Option<u32>) {
         let link = self.scratch.link;
         if self.native {
             code.global_get(self.work);
@@ -630,10 +832,34 @@ impl Convention {
         code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_PAUSE_AT, 3)).i64_const(amount as i64).i64_add();
         code.i64_lt_u();
         code.if_(BlockType::Empty);
-        self.push_record(code, Record::call(resume), live);
-        code.global_get(self.paths.last_error).i32_const(STATUS_PAUSED).i32_store(self.memarg(0, 2));
-        code.i64_const(SENTINEL).return_();
+        if let Some(shared) = shared {
+            for value in live {
+                code.local_get(*value);
+            }
+            code.i64_const(i64::from(resume)).return_call(shared);
+        } else {
+            self.pause(code, Record::call(resume), live);
+        }
         code.end();
         code.global_get(self.work).local_get(link).i64_const(amount as i64).i64_sub().i64_store(self.memarg(0, 3));
+    }
+
+    /// Writes `record` with `live` and pauses.
+    fn pause(&self, code: &mut InstructionSink<'_>, record: Record, live: &[u32]) {
+        self.push_record(code, record, live);
+        code.global_get(self.paths.last_error).i32_const(STATUS_PAUSED).i32_store(self.memarg(0, 2));
+        code.i64_const(SENTINEL).return_();
+    }
+
+    /// Returns the function that pauses with `live` live values. Its parameters are those values, then the resume function as an
+    /// index from the module's table base.
+    pub fn pause_helper(&self, live: u32) -> Function {
+        let convention = self.with_scratch(live + 1);
+        let locals: Vec<u32> = (0..live).collect();
+        let mut function = Function::new(Scratch::LOCALS);
+        let mut code = function.instructions();
+        convention.pause(&mut code, Record { resume: ResumeIndex::Local(live), ..Record::call(0) }, &locals);
+        code.end();
+        function
     }
 }

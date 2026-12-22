@@ -14,11 +14,11 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 | `+12` | `frame` | `u32` | Byte offset from `base` of the top continuation record (4.15). |
 | `+16` | `marks` | `u64` value | The running program's continuation marks: a list of `(key . value)` pairs, innermost first. |
 | `+24` | `winders` | `u64` value | The running program's winders: a chain of `WasmWinder`s, innermost first, or `()`. |
-| `+32` | `values` | `u64` value | The list of values that goes with a returned `VALUES`. |
+| `+32` | `count` | `u64` | How many values go with a returned `VALUES`. They are on the stack (4.15, Values). |
 | `+40` | `value` | `u64` value | The value that a control call leaves for compiled code to return into the record whose offset it returns. |
 | `+48` | `pause_at` | `u64` | Compiled code pauses at a charge that would leave less work than this (4.15). |
 
-Compiled code writes the four values with no barrier: the runtime keeps them in root slots from one step boundary to the next. A switch saves and restores `frame`, `marks` and `winders` for each coroutine.
+Compiled code writes the three values with no barrier: the runtime keeps them in root slots from one step boundary to the next. A switch saves and restores `frame`, `marks` and `winders` for each coroutine.
 
 **Coroutine states:**
 
@@ -124,7 +124,7 @@ Both header words are even, so a collection reads them as fixnums. The window's 
 
 **One-shot records.** The runtime keeps the one-shot continuations of each program whose escape records may still be on its stack, in a chain from the newest (`WasmContinuation.below`, the head saved per coroutine in `WasmCoroutine.one_shot`). A throw, raise or `gc_unwind_run` that cuts the stack below an escape record in the chain first copies that continuation's records into `WasmContinuation.copy`, charging work for each slot, so a capture costs O(1) and only a cut pays for the copy. `EscapeExit` calls `gc_escape_done(k, record)`, which drops `k` from the chain; when a throw already used `k`, the return is refused and `EscapeExit` raises `continuation-used`.
 
-A used one-shot continuation, an escape continuation whose `call/ec` returned, and a throw to something that is no procedure raise (`continuation-used`, `not-procedure`). With `v` `VALUES`, `Window.values` goes along. A continuation called with one argument throws it; called with none or several, it throws them as `VALUES` through `Apply`, so `(k 1 2)` delivers two values, as in the VM. There are no prompts: a continuation is delimited only by its run or its coroutine.
+A used one-shot continuation, an escape continuation whose `call/ec` returned, and a throw to something that is no procedure raise (`continuation-used`, `not-procedure`). With `v` `VALUES`, the values on top of the stack go along: a throw cuts the stack, so it carries them in a list and pushes them again where it lands. A continuation called with one argument throws it; called with none or several, it throws them as `VALUES` through `Apply`, so `(k 1 2)` delivers two values, as in the VM. There are no prompts: a continuation is delimited only by its run or its coroutine.
 
 **Winders.** `Window.winders` is the running program's chain: either linked `WasmWinder` nodes or a Scheme list of `(WasmWinder . parent)` pairs (as `prelude/dynamic-wind.rg` builds with `make-winder` and `cons`). `gc_set_winders(winders)` validates the chain and installs it in `Window.winders`. A jump (a throw or a raise) runs the thunks between the current chain and the target's: the `after`s of the winders that the target lacks, innermost first, then the `before`s of the winders that the current chain lacks, outermost first. Each thunk runs on top of the stack, with the winders outside its winder: the runtime writes a wind record (`record.wind_slots`: the jump at `record.wind_jump`, the winders after the thunk at `record.wind_winders`), and above it an apply record (`record.apply_slots`: the thunk at `record.apply_procedure`, the arguments at `record.apply_arguments`), and returns the apply record's offset. `Apply` calls the thunk; when it returns into the wind record, `Wind` sets the winders and calls `gc_jump`, which takes the next step. The jump finds its target again at each step, so a thunk that escapes or raises abandons it.
 
@@ -137,7 +137,17 @@ A used one-shot continuation, an escape continuation whose `call/ec` returned, a
 
 **Marks.** `Window.marks` holds the running program's marks. A frame's own marks lie above the marks saved in its top record, or above `()` when the top record is an entry or start record. `gc_set_mark(key, value)` replaces the frame's own mark for `key` (by identity) or adds one, so a loop that sets a mark in tail position runs in constant space; the first mark that a frame sets saves the old marks in its top call record and sets `marked`. A return restores them, so a callee's marks end with it. `gc_mark_value(key, default)` returns the nearest mark. A capture keeps the marks and a throw restores them; each coroutine has its own, and a run starts with none.
 
-**Values.** A function returns several values as `VALUES` (`value.values`) with their list at `Window.values`. A place that reads one value checks for `VALUES` and raises `value-count`. `receive` and `collect` take `gc_values_list(v)`: the list for `VALUES`, else `(v)`.
+**Values.** A function that returns one value returns the value itself. One that returns none, or several, returns `VALUES` (`value.values`) and leaves them on the stack: they are the top `n` slots below `sp`, the last one on top, and `n` is in `Window.count`. The count is only good until the next return, so the place that a `VALUES` reaches uses it at once:
+
+- A place that reads one value raises `value-count`.
+- A place that reads exactly `n` values checks the count and reads the slots. It raises `arity` for any other count.
+- `collect`, and a place with a rest list, calls `gc_values_list(v)`, which pops the values and returns their list; for one value it returns `(v)`. The call may collect, so the resume function makes it before it lowers `sp` past its record.
+- `receive` calls its consumer with the values. A closure of exactly `n` parameters, up to `params_max`, gets them straight from the slots. Any other consumer gets the list, through `Apply` (4.16).
+- A function that returns all the results of a call moves the slots down onto its own record, sets `sp` past them, and returns `VALUES` on.
+
+A coroutine switch that carries `VALUES` moves the slots to the other segment, which grows if it has no room, and charges one unit of work for each.
+
+When a run returns to the host with `VALUES`, the runtime lowers `sp` to where it was before the run. The values then start **at** `sp`, first to last, with their number in `Window.count`. Nothing keeps them there: the host reads them before its next call into the runtime, and holds the ones it needs as any other value (4.4).
 
 **Step boundaries.** Objects move only between steps, and only after every Wasm function has returned to the host. Compiled code charges its work at `gc_work_addr`. A charge that would leave less than `Window.pause_at` writes a record of the live values, sets the last-error word to `STATUS_PAUSED` and returns `ERROR_SENTINEL` to the host. The host reaches a boundary, sets the next slice with `gc_set_pause(gc_work_left() - slice)`, and calls the support module's `continue_run`, which returns `#<void>` into the record. The resume functions read their values from records, so a collection between them moves every value with its segment. `gc_unwind_run()` ends a run instead: it kills the coroutines the run entered and did not leave, and lowers `sp` and `frame` below its entry record, restoring the marks and winders of the code that entered.
 
@@ -152,8 +162,8 @@ A used one-shot continuation, an escape continuation whose `call/ec` returned, a
 | `EscapeExit` | 4 | An escape record. |
 | `Wind` | 5 | A wind record. |
 | `Apply` | 6 | An apply record: calls its procedure with its list of arguments (4.16). |
-| `YieldToHost` | 7 | A `HostEntry` record that `co/yield` reached: returns `ERROR_SENTINEL` with `STATUS_YIELDED` (`12`) and the yielded values list at `Window.value`. |
-| `HostYieldToHost` | 8 | A `HostEntry` record that `Reply::HostYield` reached: returns `ERROR_SENTINEL` with `STATUS_HOST_YIELDED` (`13`) and the yielded values list at `Window.value`. |
+| `YieldToHost` | 7 | A `HostEntry` record that `co/yield` reached: returns `ERROR_SENTINEL` with `STATUS_YIELDED` (`12`) and the yielded value at `Window.value`, or `VALUES` there with the values at `sp`. |
+| `HostYieldToHost` | 8 | A `HostEntry` record that `Reply::HostYield` reached: returns `ERROR_SENTINEL` with `STATUS_HOST_YIELDED` (`13`) and the yielded values as `YieldToHost` does. |
 
 `gc_call_target(procedure, count)` gives the table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one argument (the call is a throw), `-3` for a call that goes through `Apply` (4.16), or `-2` when the call cannot happen (`gc_raise_fault(-1)` raises why).
 
@@ -165,7 +175,7 @@ A closure's `arity` holds `required | (optional << arity.optional_shift) | (rest
 - A call of more than `params_max` arguments does the same without `gc_call_target`.
 - `Apply` calls `gc_apply_target(procedure, list)` in a loop:
   - `>= 0`: `index | positional << 32 | listed << 40` for a closure or matching `WasmCaseClosure` clause (`Apply` pads omitted optional parameters with `Value::UNSUPPLIED`, and passes the remaining list when `listed` is set).
-  - `-1`: continuation throw (`Apply` throws the single item, or `VALUES` with the list at `Window.values`).
+  - `-1`: continuation throw (`Apply` throws the single item, or puts the items on the stack and throws `VALUES`).
   - `-2`: refused fault (`gc_raise_fault(-1)`).
 - `WasmCaseClosure` stores `(table_base, clauses: Member<WasmClauses>)` plus captured upvalues (`items Value`). `WasmClauses` is a position-independent constant holding packed `(rel_func_idx, arity)` entries in declaration order; `gc_call_target` and `gc_apply_target` pick the first clause that fits `count` and add `table_base`.
 
@@ -174,4 +184,4 @@ A closure's `arity` holds `required | (optional << arity.optional_shift) | (rest
 - `co/close`: `gc_coroutine_close(co, #f)` closes a coroutine. If it is `CORO_NEW` or `CORO_SUSPENDED` with active winders, it enters `co` in state `CORO_CLOSING` (`5`), cuts its suspended body frames down to its `Start` record, and runs a `JumpKind::Close` jump to unwind all `after` winders innermost-first, then marks `co` `CORO_DEAD` and returns `#<void>` to the closer. `co/yield` raises `not-pending` while `CORO_CLOSING`.
 - `co/reset`: `gc_coroutine_close(co, thunk)` validates `thunk` is a procedure first, closes `co` as above, then re-initializes `co` as `CORO_NEW` with `thunk` on its segment and returns `co` (even if an `after` thunk raises an uncaught error, which still propagates to the caller).
 - `co/resume-error`: `gc_coroutine_resume_error(co, err)` switches onto pending `co` and raises `err` there, so `co`'s guards see it (an unstarted coroutine fails immediately without running its body).
-- Host yields and `Wasm` coroutine control: the support module exports `enter_resume(co, val, values_list)`, `enter_raise_in(co, err)` (pushing a `RecordKind::HostEntry` record), and `enter_close(co)` (pushing `RecordKind::Entry`). When a host call inside a host-resumed coroutine returns `Reply::HostYield(values)` (`HOST_YIELD`), compiled code calls `gc_coroutine_host_yield(values)`, which saves the coroutine chain in state `CORO_WAITING` (`6`, linked via `WasmCoroutine.waiting`), rewrites the `HostEntry` record to `HostYieldToHost`, and returns `Ran::Yielded { values, host: true }`. A `co/yield` reaching `HostEntry` rewrites it to `YieldToHost` (`Ran::Yielded { values, host: false }`). `gc_coroutine_host_resume` and `gc_coroutine_host_resume_error` accept `CORO_WAITING` (rejoining down to the innermost waiting coroutine), while Scheme `co/resume` refuses `CORO_WAITING` with `not-pending` and `coroutine-state` reports `5` (`waiting`).
+- Host yields and `Wasm` coroutine control: the support module exports `enter_resume(co, val, values_list)` (which resumes with `val`, or with the items of `values_list` if `val` is `VALUES`), `enter_raise_in(co, err)` (pushing a `RecordKind::HostEntry` record), and `enter_close(co)` (pushing `RecordKind::Entry`). When a host call inside a host-resumed coroutine returns `Reply::HostYield(values)` (`HOST_YIELD`), compiled code calls `gc_coroutine_host_yield(values)`, which saves the coroutine chain in state `CORO_WAITING` (`6`, linked via `WasmCoroutine.waiting`), rewrites the `HostEntry` record to `HostYieldToHost`, and returns `Ran::Yielded { values, host: true }`. A `co/yield` reaching `HostEntry` rewrites it to `YieldToHost` (`Ran::Yielded { values, host: false }`). `gc_coroutine_host_resume` and `gc_coroutine_host_resume_error` accept `CORO_WAITING` (rejoining down to the innermost waiting coroutine), while Scheme `co/resume` refuses `CORO_WAITING` with `not-pending` and `coroutine-state` reports `5` (`waiting`).

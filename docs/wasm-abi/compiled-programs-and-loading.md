@@ -9,7 +9,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 **Known callees and native calls.** A value is known to be a closure of one function of the program when the code made it with `Inst::Closures`, when it is a function's own closure, or when it is an upvalue that every closure of the function captures from such a value. A call of a known value picks the clause that `gc_call_target` would: the first of the function and its `case-lambda` clauses that takes the count of arguments. If that clause takes them as parameters, with no rest list and no more than `params_max` of them, the call is a `return_call` of the clause's entry with the closure as `this`, and `Value::UNSUPPLIED` for omitted optional parameters. Otherwise, as when no clause takes the count, the call goes through the paths of 4.16. A function or clause is **native** when its code is one region with no loop that makes no continuation call: no call, guard, or request but `raise`. When some call runs it natively, its module also holds a native variant of it, of the same type, in no table slot. A non-tail call that picks a native clause is a plain `call` of that variant, and the caller goes on in place:
 
 - the variant charges its work at its start without pausing, down to `0`, so the caller's next charge pauses. It has no loop or call, so its work is bounded;
-- it returns its value, or `VALUES` with the list at `Window.values`, which the caller checks as a resume function would;
+- it returns its value, or `VALUES` with the values on top of the stack (4.15), which the caller checks as a resume function would. They are above the values that the caller kept around the call, so the caller takes both off, or moves the returned ones down if it returns them on;
 - to raise, it returns `ERROR_SENTINEL`: the last-error word `i32::MAX` (`NATIVE_RAISE`) raises the value at `Window.value`, and any other word is a status that the caller passes to `gc_raise_fault`. The caller raises in its own guard.
 
 **Inside the runtime.** Only `gc_load_module` (4.20) runs the code generator, inside the runtime. Each form it compiles is a **program value**: an immutable vector `[mark, module bytes, constants, table_size, root, slots, cells, init]`. `init` is `-1` for a module of one form, whose export is `init`, and `k` for form `k` of a module of several, whose export is `init<k>`. The host links the code that `gc_program_code` gives, and the runtime makes the program vector (`gc_program`), which do the steps below.
@@ -76,9 +76,10 @@ The code stores values only where a call may collect, and only on that call's pa
 - The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, and `gc_intrinsic` for vectors and structs) and of inline table reads (`gc_table_get_hinted`). The fast paths store nothing.
 - `gc_make_case_closure`, `gc_running`, `gc_make_coroutine` and `gc_error_irritants`.
 - Each call of a native function, whose own calls may collect.
-- The conses that build a list of arguments or values: the procedure and the values not yet in the list are kept around all of them.
+- The conses that build a list of arguments: the procedure and the values not yet in the list are kept around all of them.
+- `gc_values_list`: the values it lists are on the stack, and those live after it are in the record below them.
 
-A call stop stores nothing more: its record already holds the values live after it, and the host keeps the arguments of a host call (4.17). Exports that never collect, such as `gc_stack_grow`, `gc_capture`, `gc_set_mark`, `gc_values_list`, `gc_call_target` and the reads, need nothing.
+A call stop stores nothing more: its record already holds the values live after it, and the host keeps the arguments of a host call (4.17). Exports that never collect, such as `gc_stack_grow`, `gc_capture`, `gc_set_mark`, `gc_call_target` and the reads, need nothing.
 
 Inline allocations bump the allocation window without asking the collector, so they can use up the step's allocation allowance before any call collects. An allocating export that finds the allowance used (`step_due`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host collects at the boundary, where objects may also move. `gc_begin_step` sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
 
@@ -243,6 +244,26 @@ then its caller gives the place of the call; the runtime keeps them in that orde
 the program vector, the item of its site entry (`-1` for none) and the status (`i64::MIN` to read the last-error word): the helper
 reads the status, gives the site, raises and returns into the landing record, so each site holds a call, not that sequence.
 
+**Helpers.** Work that seldom runs is in functions that all forms of a module share, so a site holds a call and not the code. The
+compiler adds a helper to the module when a form first needs it, one for each number of values that its sites pass. Its parameters
+and its result are `i64`s. A site that would pass more than 32 values does the work in place.
+
+| Helper | A site calls it when | Parameters |
+|---|---|---|
+| Intrinsic call | an operation that compiled code does inline, such as an addition, needs the runtime | the live values to keep, the arguments, the intrinsic's number, the number of arguments |
+| Allocation | there is no room to allocate a pair or a closure inline | the live values to keep, then the parameters of `gc_cons` or `gc_make_closure` |
+| Pause | the work left is used up (4.15) | the live values to save in the record, then the resume function's index from the table base |
+| Call | the procedure is no closure that takes exactly these arguments | the procedure, the arguments |
+| Write barrier | the stored value is an object (4.7) | the object that it is stored in, the slot's word offset from its header, the value |
+| Table read | the read at the site does not find the value (4.12) | the table, the key, the address of the cell |
+
+A helper that keeps live values stores them at `Window.sp`, makes its runtime call, takes them off again and returns the result. The
+site itself reads only records and tables with a shape. The table read helper covers the other rules of 4.12 and returns `BROKEN`
+if they do not answer either. The site then calls `gc_table_get_hinted` through a helper that keeps its live values.
+
+An operation that always calls the runtime, such as `string-append`, stores its values in place, as the extra call would cost it
+about 3 ns.
+
 **Call traces.** When an error object is raised for the first time, the runtime records its trace unless the guard that catches it
 opts out (bit 31 of `gc_add_guard`'s `winders_slot`). The trace is the raise sites, then the entry of each call record from
 `Window.frame` down, with a gap where a record has `record.tail`, then those of the programs that resumed the running coroutine, at
@@ -268,7 +289,7 @@ written in Scheme raise their argument faults this way.
 **`debug-info` and `debug-traceback`.** Compiled code calls `gc_debug(kind, count, site)` with the request's arguments below `sp`,
 as for `gc_intrinsic`. `kind` has bit 0 for `debug-traceback` and bit 1 for a request in tail position. The requests take a
 fixed number of arguments: `debug/info` and `debug/traceback` in `scheme/debug` have one `case-lambda` clause for each count. `site`
-is the request's entry, or `#f` for a tail request. It returns the value, or `VALUES` with the list at `Window.values`. Level 0 of
+is the request's entry, or `#f` for a tail request. It returns the value, or `VALUES` with the values on the stack (4.15). Level 0 of
 the running program is the request itself (`"[native]"`, line `-1`); level 1 is the frame that made it at `site`, or a gap when a
 tail request replaced that frame. The levels go on through the call records as a trace does, and stay in the program that the request names: the running one, or a
 suspended coroutine, whose level 0 is its top record. The `f` option is refused (`out-of-range`).

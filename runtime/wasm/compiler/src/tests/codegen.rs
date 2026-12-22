@@ -1695,6 +1695,30 @@ fn native_values_are_checked_as_a_resume_would() {
     });
 }
 
+#[test]
+fn a_native_call_that_returns_too_many_values_raises() {
+    use ragwort_common_core::Request;
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        // `(define (triple x) (values x (+ x 1) 5))`, taken by a consumer of three, then by one of two. A procedure that is called
+        // once would be inlined.
+        let triple = lambda(&[61], prim(Intrinsic::Values, vec![var(61), prim(Intrinsic::Add, vec![var(61), q(1)]), q(5)]));
+        let three = lambda(&[62, 63, 64], prim(Intrinsic::Add, vec![var(62), prim(Intrinsic::Mul, vec![var(63), var(64)])]));
+        let two = lambda(&[65, 66], var(65));
+        let mut received = Vec::new();
+        for consumer in [three, two] {
+            let producer = lambda(&[], app(var(60), vec![q(2)]));
+            received.push(Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, producer], None));
+        }
+        let core = letrec(vec![(60, triple)], prim(Intrinsic::Add, received));
+        let (_, compiled) = both_with(mc, &core, calls_kept());
+        let compiled = compiled.expect("it compiles");
+        let mut loaded = Loaded::new(&compiled, SLICE);
+        let (result, _) = loaded.run_root();
+        assert_eq!(loaded.seen(result), Seen::Raised("arity"));
+    });
+}
+
 /// A clause of a `case-lambda`.
 fn clause<'gc>(params: &[u32], rest: Option<u32>, body: Core<'gc>) -> Lambda<'gc> {
     Lambda { id: lambda_id(), params: params.iter().map(|&v| Var(v)).collect(), optional: 0, rest: rest.map(Var), body: Box::new(body), name: None, at: None }
@@ -2088,6 +2112,50 @@ fn a_builder_writes_each_form_with_its_own_items() {
         assert_eq!(failing.add(mc, &program, "init1").err(), Some(CompileError::InvalidIrFound("VM control or host object in L5 constant")));
         assert_eq!(failing.len(), 1);
         assert_eq!(failing.finish(), builder.finish(), "the failed form left nothing behind");
+    });
+}
+
+/// Returns the number of functions that the module `bytes` defines.
+fn functions_of(bytes: &[u8]) -> u32 {
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::FunctionSection(functions) = payload.expect("a valid module") {
+            return functions.count();
+        }
+    }
+    0
+}
+
+#[test]
+fn the_forms_of_a_module_share_their_slow_paths() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let trees = ragwort_common_alloc::Arena::new();
+        let backend = LiveBackend::new();
+        let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
+        let added = prim(Intrinsic::Add, vec![slot(0, false), slot(1, false)]);
+        let mut program = pipeline.core_to_l5(mc, &trees, &added, &mut ir::Origins::default()).expect("L5");
+        pipeline.optimize_l5(mc, &mut program);
+
+        let mut one = Builder::new();
+        one.add(mc, &program, "init0").expect("the form compiles");
+        let one = one.finish();
+        let mut two = Builder::new();
+        two.add(mc, &program, "init0").expect("the form compiles");
+        two.add(mc, &program, "init1").expect("the form compiles");
+        let two = two.finish();
+        validate_baseline(&one.bytes);
+        validate_baseline(&two.bytes);
+        // The second form needs no raise helper, no setup function, no shared call and no pause helper of its own.
+        assert_eq!(functions_of(&two.bytes), 2 * functions_of(&one.bytes) - 4);
+
+        // A first form that fails leaves no helper behind for the next one to call.
+        let refused = prim(Intrinsic::Add, vec![prim(Intrinsic::Add, vec![slot(0, false), slot(1, false)]), printer_constant(mc)]);
+        let mut refused = pipeline.core_to_l5(mc, &trees, &refused, &mut ir::Origins::default()).expect("L5");
+        pipeline.optimize_l5(mc, &mut refused);
+        let mut failing = Builder::new();
+        assert!(failing.add(mc, &refused, "init0").is_err());
+        failing.add(mc, &program, "init0").expect("the form compiles");
+        assert_eq!(failing.finish(), one);
     });
 }
 
