@@ -49,6 +49,99 @@ fn kind_name(fault: Fault) -> &'static str {
     Fault::KINDS[fault.kind()]
 }
 
+/// Makes a list of `items`.
+fn list(items: &[u64]) -> u64 {
+    let mut made = Value::NULL.to_bits();
+    for item in items.iter().rev() {
+        made = gc_cons(*item, made);
+    }
+    made
+}
+
+/// Returns the symbol `name`.
+fn symbol(name: &str) -> u64 {
+    call("string->symbol", &[string(name)])
+}
+
+/// Returns the number of the fault kind `name`.
+fn kind_number(name: &str) -> u32 {
+    Fault::KINDS.iter().position(|known| *known == name).expect("a fault kind") as u32
+}
+
+/// Returns the status with which the runtime refuses an error object of `kind`, `irritants` and `calls`.
+fn refused(kind: u32, irritants: u64, calls: u64) -> i32 {
+    assert_eq!(gc_make_error_object(kind, Value::VOID.to_bits(), irritants, calls), ERROR_SENTINEL);
+    crate::last_error() as i32
+}
+
+#[test]
+fn a_host_makes_error_objects_of_any_kind_a_guard_can_see() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    let (no, void, empty) = (Value::FALSE.to_bits(), Value::VOID.to_bits(), list(&[]));
+    let (procedure, file) = (symbol("f"), string("a.rg"));
+    let gap = list(&[no, string("(...tail calls...)"), no]);
+    let calls = list(&[list(&[procedure, file, fix(3)]), gap, list(&[no, no, no])]);
+    let irritants = list(&[fix(1), symbol("two")]);
+    let made = gc_make_error_object(kind_number("wrong-type"), string("not a row"), irritants, calls);
+    assert_eq!(gc_error_kind(made), kind_number("wrong-type") as i32);
+    assert_eq!(call("equal?", &[gc_error_message(made), string("not a row")]), Value::TRUE.to_bits());
+    assert_eq!(call("equal?", &[gc_error_irritants(made), irritants]), Value::TRUE.to_bits());
+    assert_eq!(gc_error_who(made), no);
+    // The calls read back as they were given, a gap included.
+    assert_eq!(call("equal?", &[gc_error_traceback(made), calls]), Value::TRUE.to_bits());
+    // A void message stands for the kind's own words.
+    let made = gc_make_error_object(kind_number("divide-by-zero"), void, empty, empty);
+    assert_eq!(call("equal?", &[call("error-object-message", &[made]), string("division by zero")]), Value::TRUE.to_bits());
+
+    let error = kind_number("error");
+    assert_eq!(refused(Fault::KINDS.len() as u32, empty, empty), ERR_OUT_OF_BOUNDS);
+    for kind in ["malformed", "out-of-memory", "finished", "out-of-fuel", "cancelled"] {
+        assert_eq!(refused(kind_number(kind), empty, empty), ERR_OUT_OF_BOUNDS, "{kind}");
+    }
+    assert_eq!(refused(error, gc_cons(fix(1), fix(2)), empty), ERR_TYPE);
+    assert_eq!(refused(error, empty, fix(5)), ERR_TYPE);
+    let malformed = [
+        fix(5),
+        list(&[procedure]),
+        list(&[procedure, file, fix(1), fix(2)]),
+        list(&[file, file, fix(1)]),
+        list(&[procedure, procedure, fix(1)]),
+        list(&[procedure, file, procedure]),
+    ];
+    for (index, bad) in malformed.into_iter().enumerate() {
+        assert_eq!(refused(error, empty, list(&[bad])), ERR_TYPE, "{index}");
+    }
+    for line in [0, -1, 1 << 32] {
+        assert_eq!(refused(error, empty, list(&[list(&[procedure, file, fix(line)])])), ERR_OUT_OF_BOUNDS, "{line}");
+    }
+    let long = string(&"a".repeat(4097));
+    assert_eq!(refused(error, empty, list(&[list(&[procedure, long, fix(1)])])), ERR_OUT_OF_BOUNDS);
+}
+
+/// A host may handle a failed call and go on, so the arguments noted for the next raise must neither go stale nor be blamed
+/// for a later failure.
+#[test]
+fn the_arguments_of_a_failed_call_stay_valid_until_it_is_forgotten() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    // Only the noted failure holds the vector, while garbage takes the place of every dead one.
+    let vector = gc_make_vector(100, fix(77));
+    assert_eq!(call("+", &[vector, fix(1)]), ERROR_SENTINEL);
+    assert_eq!(gc_collect_in_step(), OK);
+    for _ in 0..20_000 {
+        assert_ne!(gc_make_vector(100, fix(1)), ERROR_SENTINEL);
+    }
+    assert_eq!((gc_vector_ref(vector, 0), gc_vector_ref(vector, 99)), (fix(77), fix(77)));
+    // A host that reads the fault has handled the failure.
+    assert_eq!(call("+", &[vector, fix(1)]), ERROR_SENTINEL);
+    assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
+    assert!(crate::intrinsics::take_origin(Fault::WrongType).is_none());
+    // Objects may move between steps.
+    assert_eq!(call("+", &[vector, fix(1)]), ERROR_SENTINEL);
+    assert_eq!(gc_end_step(), OK);
+    assert!(crate::intrinsics::take_origin(Fault::WrongType).is_none());
+}
+
 #[test]
 fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     assert_eq!(gc_init(4 << 20, 1), OK);
@@ -138,8 +231,10 @@ fn a_spread_call_spreads_its_list_onto_the_stack_then_calls_the_intrinsic() {
     assert!(crate::coroutines::push(mixed) >= 0);
     assert_eq!(gc_stack_spread(2), 3);
     assert_eq!(gc_intrinsic(find("+"), 3), ERROR_SENTINEL);
-    assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
     let origin = crate::intrinsics::take_origin(Fault::WrongType).expect("the failure's origin");
+    assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
+    // Reading the fault forgets it.
+    assert_eq!(last_fault(), None);
     assert_eq!(origin.1, vec![fix(1), fix(2), Value::TRUE.to_bits()]);
     assert_eq!(crate::coroutines::depth(), 0);
     // An improper list, or a last argument that is no list, is refused without spreading. The spread pops the slots that the

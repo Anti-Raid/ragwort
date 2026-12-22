@@ -11,6 +11,8 @@
 //!   links the code that it makes: the host generates no wasm.
 //! - [`layout`] holds the runtime's layout facts, which `build.rs` reads from the layout JSON next to the asset.
 
+#![cfg_attr(not(feature = "precompile"), forbid(unsafe_code))]
+
 mod backend;
 mod calls;
 mod cx;

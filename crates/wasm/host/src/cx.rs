@@ -7,7 +7,7 @@ use std::any::Any;
 use std::marker::PhantomData;
 use std::ops::Range;
 
-use ragwort_embedding_host::host::{AsShape, AsStr, AsSymbol, AsTable, AsValue, AsVector, Called, ExternalKind, HostCx, HostTable, HostText, HostVector, ScopeBody, Typed};
+use ragwort_embedding_host::host::{AsShape, AsStr, AsSymbol, AsTable, AsValue, AsVector, Called, ExternalKind, HostCx, HostTable, HostText, HostVector, ScopeBody, TraceCall, Typed};
 use ragwort_embedding_host::Fault;
 
 use crate::direct::{self, Hinted, RootTable, Stack, TextPlace};
@@ -611,6 +611,31 @@ impl<'a, 'gc> WasmCx<'a, 'gc> {
         Ok(bits)
     }
 
+    /// Makes the arguments of [`Export::MakeErrorObject`] and calls it. The caller drops what this holds.
+    fn make_error_object(&mut self, fault: Fault, message: Option<&str>, irritants: &[WasmValue<'gc>], calls: &[TraceCall<'_>]) -> Result<u64, Fault> {
+        let message = match message {
+            Some(message) => HostCx::string(self, message)?.bits,
+            None => VALUE_VOID,
+        };
+        let irritants = HostCx::list(self, irritants)?;
+        let mut shown = Vec::with_capacity(calls.len());
+        for call in calls {
+            let mut parts = [WasmValue::new(VALUE_FALSE); 3];
+            if let Some(procedure) = call.procedure {
+                parts[0] = WasmValue::new(HostCx::symbol(self, procedure)?.bits);
+            }
+            if let Some(file) = call.file {
+                parts[1] = WasmValue::new(HostCx::string(self, file)?.bits);
+            }
+            if let Some(line) = call.line {
+                parts[2] = HostCx::integer(self, i64::from(line))?;
+            }
+            shown.push(HostCx::list(self, &parts)?);
+        }
+        let calls = HostCx::list(self, &shown)?;
+        self.export()?.value(Export::MakeErrorObject, &[fault.kind() as u64, message, irritants.bits, calls.bits])
+    }
+
     /// Returns the head (`tail` false) or the tail of the pair `pair`.
     fn pair_field(&mut self, pair: WasmValue<'gc>, tail: bool) -> Result<WasmValue<'gc>, Fault> {
         if let Some(bits) = self.state.layouts.pair_field(self.calls.memory()?, pair.bits, tail)? {
@@ -893,6 +918,15 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
             list = self.export()?.value(Export::Cons, &[item.bits, list])?;
         }
         Ok(WasmValue::new(self.kept(list)?))
+    }
+
+    fn error_object(&mut self, fault: Fault, message: Option<&str>, irritants: &[WasmValue<'gc>], calls: &[TraceCall<'_>]) -> Result<WasmValue<'gc>, Fault> {
+        let mark = self.state.held.mark();
+        let made = self.make_error_object(fault, message, irritants, calls);
+        let released = self.calls.release(self.state, mark);
+        let bits = made?;
+        released?;
+        Ok(WasmValue::new(self.kept(bits)?))
     }
 
     fn list_items(&mut self, value: WasmValue<'gc>) -> Result<Option<Vec<WasmValue<'gc>>>, Fault> {

@@ -16,7 +16,7 @@ ragwort-common-types = { path = "../../common/types", default-features = false }
 # The numbers of the intrinsics, and the runtime's list of exports.
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
 ragwort-wasm-gc = { path = "../gc" }
-wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime"] }
 
 [lints]
 workspace = true

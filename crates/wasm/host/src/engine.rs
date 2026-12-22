@@ -34,6 +34,52 @@ pub trait Engine: Sized + 'static {
     /// Compiles a module.
     fn load(&self, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
+    /// Compiles the runtime module `runtime` ahead of time, and returns bytes that [`Engine::load_precompiled_runtime`] loads
+    /// in place of compiling it again. The caller keeps them where it likes: the engine has no cache of its own.
+    ///
+    /// An engine that compiles nothing ahead of time refuses.
+    #[cfg(feature = "precompile")]
+    fn precompile_runtime(&self, runtime: &[u8]) -> Result<Vec<u8>, EngineError> {
+        let _ = runtime;
+        Err(EngineError::Module("this engine compiles nothing ahead of time".to_string()))
+    }
+
+    /// Loads the runtime from the output of [`Engine::precompile_runtime`]. Refuses bytes that an engine of another version,
+    /// target or configuration made.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be the unchanged output of [`Engine::precompile_runtime`] of this engine type, of any version of it. They
+    /// hold machine code that the process runs with no sandbox, and the engine checks little of it. Bytes read from a file
+    /// are only as safe as the file: nobody untrusted may be able to write it.
+    #[cfg(feature = "precompile")]
+    #[allow(unsafe_code)]
+    unsafe fn load_precompiled_runtime(&self, bytes: &[u8]) -> Result<Self::Module, EngineError> {
+        let _ = bytes;
+        Err(EngineError::Module("this engine compiles nothing ahead of time".to_string()))
+    }
+
+    /// Returns the machine code of every module that [`Engine::load_code`] has compiled for this engine and still keeps, such as
+    /// the libraries that its runtimes loaded, for [`Engine::load_precompiled_code`]. It does not hold the runtime itself.
+    #[cfg(feature = "precompile")]
+    fn precompiled_code(&self) -> Result<Vec<u8>, EngineError> {
+        Err(EngineError::Module("this engine compiles nothing ahead of time".to_string()))
+    }
+
+    /// Gives [`Engine::load_code`] the machine code in `bytes`, the output of [`Engine::precompiled_code`]. The engine uses the
+    /// code of a module only for the same wasm bytes, so code of a module that has changed since is never run. Refuses all
+    /// of it if an engine of another version, target or configuration made it.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be the unchanged output of [`Engine::precompiled_code`], as for [`Engine::load_precompiled_runtime`].
+    #[cfg(feature = "precompile")]
+    #[allow(unsafe_code)]
+    unsafe fn load_precompiled_code(&self, bytes: &[u8]) -> Result<(), EngineError> {
+        let _ = bytes;
+        Err(EngineError::Module("this engine compiles nothing ahead of time".to_string()))
+    }
+
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
@@ -235,6 +281,7 @@ exports! {
     MakeClosure = "gc_make_closure" (I32, I32, I32) -> I64;
     SetPause = "gc_set_pause" (I64) -> I32;
     UnwindRun = "gc_unwind_run" () -> I32;
+    MakeErrorObject = "gc_make_error_object" (I32, I64, I64, I64) -> I64;
     ErrorKind = "gc_error_kind" (I64) -> I32;
     ErrorMessage = "gc_error_message" (I64) -> I64;
     ErrorIrritants = "gc_error_irritants" (I64) -> I64;

@@ -10,6 +10,7 @@ pub use ragwort_common_core::layout::*;
 
 use std::sync::OnceLock;
 
+use ragwort_common_core::Fault;
 use ragwort_common_core::arity::Shape;
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::objects::Common;
@@ -957,6 +958,9 @@ pub fn facts() -> Vec<Fact> {
     facts.add("status.raised", STATUS_RAISED);
     facts.add("status.yielded", STATUS_YIELDED);
     facts.add("status.host_yielded", STATUS_HOST_YIELDED);
+    for (number, name) in Fault::KINDS.iter().enumerate() {
+        facts.add(&format!("fault_kind.{name}"), number as u64);
+    }
     facts.add("host_status.value", HOST_VALUE);
     facts.add("host_status.raise", HOST_RAISE);
     facts.add("host_status.call", HOST_CALL);

@@ -64,6 +64,6 @@ Both charge a unit of work for each byte of their text.
 
 ## 3. Object Identity & VM Compatibility
 
-Boxes (`gc_make_box`), structs, and error conditions (the `make-error` intrinsic) are the same `ragwort-common-core` object types used by the bytecode VM (`objects::Box`, `objects::Struct`, `objects::StructType`, `objects::Condition`). `equal?` uses `VmContent`, so structural equality matches the bytecode VM.
+Boxes (`gc_make_box`), structs, and error conditions (the `make-error` intrinsic and `gc_make_error_object`) are the same `ragwort-common-core` object types used by the bytecode VM (`objects::Box`, `objects::Struct`, `objects::StructType`, `objects::Condition`). `equal?` uses `VmContent`, so structural equality matches the bytecode VM.
 
 Wasm-specific runtime objects (`WasmClosure`, `WasmWinder`, `WasmContinuation`, `WasmJump`, `WasmCoroutine`) are assigned type tags immediately after `ragwort_bytecode_core::objects::Vm`.

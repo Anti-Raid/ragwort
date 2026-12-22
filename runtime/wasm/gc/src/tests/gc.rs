@@ -746,6 +746,18 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     assert_eq!(string_char_at(gc_error_message(made), 39), 68, "make_error");
     assert!(is_numbered(gc_car(gc_error_irritants(made)), 120), "make_error");
 
+    let (message, irritants) = (hold(1, repeated(68, 40)), hold(2, list(&[hold(3, numbered(120))])));
+    let calls = hold(4, list(&[list(&[no, hold(5, repeated(69, 40)), fix(3)])]));
+    let_go();
+    watch(&[message, irritants, calls]);
+    let made = gc_make_error_object(2, message, irritants, calls);
+    survived("make_error_object");
+    churn(made);
+    assert_eq!(string_char_at(gc_error_message(made), 39), 68, "make_error_object");
+    assert!(is_numbered(gc_car(gc_error_irritants(made)), 120), "make_error_object");
+    let call = gc_car(gc_error_traceback(made));
+    assert_eq!(string_char_at(gc_car(gc_cdr(call)), 39), 69, "make_error_object");
+
     let target = hold(1, numbered(130));
     let_go();
     watch(&[target]);

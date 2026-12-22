@@ -22,7 +22,7 @@ use ragwort_common_core::report::{CodeInfo, Entry, GAP, Reports, TRACE};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Mutation, Value, slot};
-use ragwort_common_types::pair::Pairs;
+use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
@@ -274,6 +274,21 @@ impl<'gc> Trace<'gc> {
         true
     }
 
+    /// Adds `calls`, the list that an error object was made with. Returns `false` if it has more calls than a trace holds.
+    fn given(&mut self, mc: &Mutation<'gc>, calls: Value<'gc>) -> Result<bool, i32> {
+        let not_inlined = Value::fixnum(0).unwrap_or(Value::FALSE);
+        for call in Entry::of_calls(mc, calls).map_err(|fault| fault.code())? {
+            if call.gap {
+                self.gap();
+                continue;
+            }
+            let line = Value::fixnum(i64::from(call.offset)).unwrap_or(Value::FALSE);
+            let entry = Vectors::new(mc).immutable_from_slice(&[call.name, call.source, line, not_inlined]).map_err(code)?;
+            self.call(entry.value(mc));
+        }
+        Ok(Pairs::new(mc).list_len(calls).is_some_and(|length| length <= TRACE as u64))
+    }
+
     /// Adds a gap, unless one is last. Returns `false` when the trace is full.
     fn gap(&mut self) -> bool {
         if self.values.len() >= 2 && self.values[self.values.len() - 2] == Value::TRUE {
@@ -316,24 +331,32 @@ impl Stacks {
     }
 
     /// Records the call trace in `raised` when it is an error object raised for the first time, unless `landing` is a guard
-    /// that opts out. Takes the site that compiled code gave for the raise.
+    /// that opts out. Calls that the error object was made with come first. Takes the site that compiled code gave for the raise.
     pub(super) fn trace_raise<'gc>(&self, mc: &Mutation<'gc>, raised: Value<'gc>, landing: &Landing<'gc>) -> Result<(), i32> {
         let sites = RAISE_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()));
         let Some(condition) = raised.downcast::<Condition>(mc) else { return Ok(()) };
-        if condition.trace(mc) != Value::FALSE {
+        let given = condition.trace(mc);
+        // A recorded trace is a vector; calls that wait for the first raise are a list.
+        if given != Value::FALSE && Pair::of(given).is_none() {
             return Ok(());
         }
         if let Landing::Guard { traced: false, .. } = landing {
             return Ok(());
         }
         let mut trace = Trace { values: Vec::new(), calls: 0 };
+        let mut complete = true;
+        if given != Value::FALSE {
+            complete = trace.given(mc, given)?;
+        }
         for site in sites {
             let site = Value::from_bits(site);
-            if AnyVector::of(site).is_some() {
-                trace.call(site);
+            if complete && AnyVector::of(site).is_some() {
+                complete = trace.call(site);
             }
         }
-        let complete = self.trace_programs(mc, &mut trace)?;
+        if complete {
+            complete = self.trace_programs(mc, &mut trace)?;
+        }
         if !complete {
             trace.values.push(Value::FALSE);
         }

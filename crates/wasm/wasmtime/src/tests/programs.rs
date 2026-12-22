@@ -619,7 +619,7 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
 
 mod phase4d_hosts {
     use ragwort_embedding_host::{ExpectedArity, Fault, NumError};
-    use ragwort_embedding_host::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
+    use ragwort_embedding_host::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, TraceCall, host_call};
 
     #[host_call(crate = ragwort_embedding_host::host, name = "p4d/shout", flags = DISCARD | REORDER)]
     fn shout(text: String) -> String {
@@ -677,6 +677,28 @@ mod phase4d_hosts {
         a + b + c + d + e + f + g + h + i
     }
 
+    /// Makes an error object as a host written in another language would, with `count` calls of its own.
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/foreign")]
+    fn foreign<'gc, C: HostCx<'gc>>(cx: &mut C, value: C::Value, count: i64) -> Result<C::Value, Fault> {
+        let mut calls = vec![TraceCall { procedure: Some("query"), file: Some("db.js"), line: Some(12) }, TraceCall::default()];
+        calls.resize(count as usize, TraceCall { procedure: Some("deep"), file: None, line: None });
+        let kept = cx.string("held across the call")?;
+        let made = cx.error_object(Fault::OutOfRange, Some("no such row"), &[value, value], &calls)?;
+        if cx.str_text(kept)? != "held across the call" {
+            return Err(Fault::Malformed);
+        }
+        Ok(made)
+    }
+
+    /// Asks for an error object that the runtime refuses, and goes on. Returns whether the fault was the expected one.
+    #[host_call(crate = ragwort_embedding_host::host, name = "p4d/refused")]
+    fn refused<'gc, C: HostCx<'gc>>(cx: &mut C) -> bool {
+        let fatal = cx.error_object(Fault::OutOfMemory, None, &[], &[]);
+        let long = "x".repeat(5000);
+        let named = cx.error_object(Fault::Error, None, &[], &[TraceCall { file: Some(&long), ..TraceCall::default() }]);
+        matches!(fatal, Err(Fault::OutOfRange)) && matches!(named, Err(Fault::OutOfRange))
+    }
+
     #[derive(HostLibrary)]
     #[host_library(crate = ragwort_embedding_host::host)]
     pub enum Lib {
@@ -696,6 +718,10 @@ mod phase4d_hosts {
         SumAll,
         #[host(Sum9)]
         Sum9,
+        #[host(Foreign)]
+        Foreign,
+        #[host(Refused)]
+        Refused,
     }
 }
 
@@ -713,6 +739,54 @@ fn agree_hosted(source: &str) -> Seen {
     let wasm_seen = load_main(&mut runtime, &libraries, source).0;
     assert_eq!(format!("{wasm_seen:?}"), vm_recorded::vm_recorded(&format!("hosts::{source}")), "{source}");
     wasm_seen
+}
+
+/// Loads `source` with `phase4d_hosts::Lib` and returns how its last form ended.
+fn hosted(source: &str) -> Seen {
+    let mut runtime = test_runtime(32 << 20, PHASE4D_HOSTS);
+    let libraries = runtime.make_libraries().expect("a table of libraries");
+    load_main(&mut runtime, &libraries, source).0
+}
+
+/// Checks that `form` gives `wanted`, where `made` is the error object that `p4d/foreign` makes with two calls.
+fn foreign_has(form: &str, wanted: &str) {
+    let source = format!("(define made (rg/intr p4d/foreign 7 2)) (rg/intr equal? {form} {wanted})");
+    assert_eq!(hosted(&source), Seen::Boolean(true), "{form}");
+}
+
+#[test]
+fn a_host_makes_error_objects_with_calls_of_its_own() {
+    foreign_has("(rg/intr error-object-kind made)", "'out-of-range");
+    foreign_has("(rg/intr error-object-message made)", "\"no such row\"");
+    foreign_has("(rg/intr error-object-irritants made)", "'(7 7)");
+    // Before a raise it has the host's calls alone.
+    foreign_has("(rg/intr error-object-traceback made)", "'((query \"db.js\" 12) (#f #f #f))");
+    // The first raise adds the program's calls after them, and a second raise changes nothing.
+    let raised = "(begin
+        (define (fail) (rg/intr + 1 (rg/intr raise made)))
+        (define trace (rg/guard e (rg/intr + 1 (fail)) (rg/intr error-object-traceback e)))
+        (define again (rg/guard e (rg/intr raise made) (rg/intr error-object-traceback e))))";
+    let source = format!(
+        "(define made (rg/intr p4d/foreign 7 2)) {raised}
+         (define rest (rg/intr cdr (rg/intr cdr trace)))
+         (if (rg/intr equal? trace again)
+             (if (rg/intr equal? (rg/intr car trace) '(query \"db.js\" 12))
+                 (rg/intr eq? (rg/intr car (rg/intr car rest)) 'fail)
+                 1)
+             2)"
+    );
+    assert_eq!(hosted(&source), Seen::Boolean(true));
+    // A guard that opts out of tracing adds no calls.
+    foreign_has("(rg/guard e #:no-traceback (rg/intr raise made) (rg/intr error-object-traceback e))", "'((query \"db.js\" 12) (#f #f #f))");
+    // The host's calls fill a trace: it holds 64, before a raise and after one.
+    let full = format!(
+        "(define made (rg/intr p4d/foreign 7 70)) (define before (rg/intr length (rg/intr error-object-traceback made)))
+         {raised} (rg/intr + (rg/intr * 1000 before) (rg/intr length trace))"
+    );
+    assert_eq!(hosted(&full), Seen::Fixnum(64_064));
+    assert_eq!(hosted("(rg/intr raise (rg/intr p4d/foreign 7 2))"), Seen::Raised("out-of-range"));
+    // A fault that ends the program and a long file name are refused, and the call goes on.
+    assert_eq!(hosted("(rg/intr p4d/refused)"), Seen::Boolean(true));
 }
 
 #[test]

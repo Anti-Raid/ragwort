@@ -55,6 +55,8 @@
 //! [`HostCx::call`](host::HostCx::call), at most [`Limits::depth`] deep. A call of the API while the runtime runs, such as from
 //! a host call, fails with [`Error::Busy`].
 
+#![cfg_attr(not(feature = "precompile"), forbid(unsafe_code))]
+
 mod error;
 mod module;
 mod ragwort;
@@ -70,7 +72,7 @@ pub use ragwort::{Bundle, Hosts, Limits, RUNTIME, Ragwort};
 pub use ragwort_embedding_host::{CancelToken, Expected, Fault};
 pub use ragwort_embedding_modules::bundle::{ModuleFile, PrebuiltModule, SCHEME};
 pub use ragwort_wasm_host::{CompilerOptions, Cp0Passes, Passes};
-pub use ragwort_wasm_wasmtime::EngineOptions;
+pub use ragwort_wasm_wasmtime::{EngineOptions, Pooling};
 pub use value::{Shown, Value};
 
 /// Host calls: Rust functions that the runtime's code calls by name with `rg/intr`. See [`Bundle::build_with_hosts`].

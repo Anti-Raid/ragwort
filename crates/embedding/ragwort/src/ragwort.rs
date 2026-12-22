@@ -121,6 +121,92 @@ impl Bundle {
     pub(crate) fn build_runtime(runtime: &[u8], modules: &[&'static PrebuiltModule], options: EngineOptions, hosts: Hosts) -> Result<Self, Error> {
         let engine = Wasmtime::with_options(options).map_err(Error::of_engine)?;
         let runtime = engine.load(runtime).map_err(Error::of_engine)?;
+        Self::with_runtime(engine, runtime, modules, hosts)
+    }
+
+    /// Returns the machine code of the runtime and of the modules that this bundle's runtimes have loaded so far, for
+    /// [`Bundle::build_precompiled`]. Start one [`Ragwort`] first, so that the bundle's own modules are among them.
+    ///
+    /// An embedder can save it once, such as when it is installed, and keep it where it likes: ragwort has no cache of its own.
+    /// It fits this version of wasmtime, this kind of machine and the options of the bundle. Keep it under a name that changes
+    /// with the build of the program, since the runtime of another build of ragwort may load.
+    ///
+    /// Modules that untrusted code loaded are among them too, so save it before running any.
+    #[cfg(feature = "precompile")]
+    pub fn precompiled(&self) -> Result<Vec<u8>, Error> {
+        let runtime = self.runtime.serialize().map_err(|error| Error::of_engine(EngineError::Module(error.to_string())))?;
+        let code = self.engine.precompiled_code().map_err(Error::of_engine)?;
+        let mut bytes = PRECOMPILED_MARK.to_vec();
+        bytes.extend_from_slice(&(runtime.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&runtime);
+        bytes.extend_from_slice(&code);
+        Ok(bytes)
+    }
+
+    /// Like [`Bundle::build_with_hosts`], with the machine code from `precompiled`, the output of [`Bundle::precompiled`], in
+    /// place of compiling it. A module that has changed since is compiled as usual.
+    ///
+    /// The bytes are copied and not needed afterwards. A program can map the file into memory in place of reading it, so that no
+    /// buffer of its size stays in the process.
+    ///
+    /// Fails if `precompiled` is from another version of wasmtime, another kind of machine or `options` that give other code.
+    /// The caller then builds the bundle as usual and saves it again:
+    ///
+    /// ```
+    /// use std::rc::Rc;
+    /// use ragwort::{Bundle, EngineOptions, Hosts, Limits, ModuleBuilder, Ragwort, SCHEME, Shown, Value};
+    ///
+    /// let options = EngineOptions::DEFAULT;
+    /// let limits = Limits { heap: 16 << 20, fuel: 1_000_000, compile_fuel: 10_000_000, depth: Limits::DEPTH };
+    ///
+    /// // Once: a program would write `kept` to a file that only it can write.
+    /// let bundle = Rc::new(Bundle::build(&[&SCHEME], options).unwrap());
+    /// Ragwort::new(Rc::clone(&bundle), limits).unwrap();
+    /// let kept = bundle.precompiled().unwrap();
+    ///
+    /// // At each later start.
+    /// // SAFETY: `kept` is the unchanged output of `precompiled`.
+    /// let bundle = unsafe { Bundle::build_precompiled(&kept, &[&SCHEME], options, Hosts::NONE) }.unwrap();
+    /// let ragwort = Ragwort::new(Rc::new(bundle), limits).unwrap();
+    /// let (_, value) = ModuleBuilder::new("main").file("main.rg", "(require scheme) (+ 40 2)").run(&ragwort).unwrap();
+    /// assert_eq!(value, Shown::Value(Value::Integer(42)));
+    /// ```
+    ///
+    /// # Safety
+    ///
+    /// `precompiled` must be the unchanged output of [`Bundle::precompiled`]. It holds machine code that the process runs with no
+    /// sandbox, and wasmtime checks little of it. Bytes read from a file are only as safe as the file: nobody untrusted may be
+    /// able to write it. Write it under another name and rename it, so that a crash leaves no half-written file. If the file
+    /// comes from another machine, such as a build server, check a signature of it first: ragwort checks none.
+    #[cfg(feature = "precompile")]
+    #[allow(unsafe_code)]
+    pub unsafe fn build_precompiled(
+        precompiled: &[u8],
+        modules: &[&'static PrebuiltModule],
+        options: EngineOptions,
+        hosts: Hosts,
+    ) -> Result<Self, Error> {
+        let mut parts = None;
+        if let Some(marked) = precompiled.strip_prefix(PRECOMPILED_MARK)
+            && let Some((length, rest)) = marked.split_first_chunk::<8>()
+            && let Ok(length) = usize::try_from(u64::from_le_bytes(*length))
+        {
+            parts = rest.split_at_checked(length);
+        }
+        let Some((runtime, code)) = parts else {
+            return Err(Error::of_engine(EngineError::Module("these bytes hold no precompiled bundle of this version of ragwort".to_string())));
+        };
+        let engine = Wasmtime::with_options(options).map_err(Error::of_engine)?;
+        // SAFETY: the caller vouches for the bytes, and both parts are as `precompiled` wrote them.
+        let runtime = unsafe {
+            engine.load_precompiled_code(code).map_err(Error::of_engine)?;
+            engine.load_precompiled_runtime(runtime).map_err(Error::of_engine)?
+        };
+        Self::with_runtime(engine, runtime, modules, hosts)
+    }
+
+    /// Makes the bundle of the compiled runtime `runtime`.
+    fn with_runtime(engine: Wasmtime, runtime: <Wasmtime as Engine>::Module, modules: &[&'static PrebuiltModule], hosts: Hosts) -> Result<Self, Error> {
         hosts.check(&engine, &runtime)?;
         let mut ordered = Vec::new();
         for module in modules {
@@ -164,6 +250,11 @@ impl Bundle {
         ordered.push(module);
     }
 }
+
+/// The start of the output of [`Bundle::precompiled`]. After it come the length of the runtime's machine code as a little-endian
+/// `u64`, that code, and the output of [`Engine::precompiled_code`]. The number at its end changes with this form.
+#[cfg(feature = "precompile")]
+const PRECOMPILED_MARK: &[u8; 8] = b"rgwpack1";
 
 /// A runtime: one arena with the bundle's modules loaded, and the modules that its code loaded since.
 ///

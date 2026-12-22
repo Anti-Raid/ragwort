@@ -331,6 +331,39 @@ impl Fault {
         }
     }
 
+    /// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], without the detail that some faults of a kind carry.
+    pub fn of_kind(kind: usize) -> Option<Fault> {
+        const ALL: [Fault; 26] = [
+            Fault::Malformed,
+            Fault::OutOfMemory,
+            Fault::WrongType,
+            Fault::OutOfRange,
+            Fault::Immutable,
+            Fault::Arity,
+            Fault::NotProcedure,
+            Fault::Unbound,
+            Fault::Finished,
+            Fault::OutOfFuel,
+            Fault::Error,
+            Fault::NotPending,
+            Fault::Num(NumError::DivideByZero),
+            Fault::Num(NumError::NoExactValue),
+            Fault::Num(NumError::NotInteger),
+            Fault::Str(StrError::TooLong),
+            Fault::Syntax,
+            Fault::Str(StrError::NotUtf8),
+            Fault::ValueCount,
+            Fault::ContinuationUsed,
+            Fault::NoField,
+            Fault::NoCoroutine,
+            Fault::Cancelled,
+            Fault::CheckedField,
+            Fault::NotBuilt,
+            Fault::ImproperList,
+        ];
+        ALL.get(kind).copied()
+    }
+
     /// Returns `true` for fatal faults that terminate execution immediately rather than raising a catchable condition (`Malformed`, `OutOfMemory`, `Finished`, `OutOfFuel`, `Cancelled`).
     #[inline]
     pub fn is_fatal(self) -> bool {

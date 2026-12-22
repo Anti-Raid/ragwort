@@ -224,11 +224,22 @@ Backed by `ragwort_common_core::objects::Condition`.
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_error_kind` | `(err: u64) -> i32` | host (optional) | Returns the kind of the error as an index into `Fault::KINDS` (`Fault::Error` = `11`), or negative error. |
+| `gc_make_error_object` | `(kind: u32, message: u64, irritants: u64, calls: u64) -> u64` | host | Makes an error object of kind `kind`, not raised. See below. |
+| `gc_error_kind` | `(err: u64) -> i32` | host (optional) | Returns the kind of the error as an index into `Fault::KINDS` (`Fault::Error` = `10`), or negative error. |
 | `gc_error_message` | `(err: u64) -> u64` | host | Returns the error message string. |
 | `gc_error_irritants` | `(err: u64) -> u64` | both | Returns the irritants list, as `error-object-irritants` gives it. |
 | `gc_error_who` | `(err: u64) -> u64` | compiled code | Returns the name of the operation or procedure that the error blames, or `#f`: `error-object-who`. |
 | `gc_error_traceback` | `(err: u64) -> u64` | compiled code | Returns the call trace as a list of `(name file line)`: `error-object-traceback` (4.21). |
+
+A kind is a number: the layout JSON gives each as `fault_kind.<name>`, where the name is what `error-object-kind` returns.
+
+`gc_make_error_object` makes an error object without raising it. `message` is `#<void>` for the kind's own words, `irritants` is
+a list, and `calls` is a list of `(name file line)` that the traceback shows first (4.21). Scripts have no such operation: they
+make errors of kind `error` with the `make-error` intrinsic, and cannot forge calls. It fails with:
+
+- `ERR_OUT_OF_BOUNDS` for an unknown kind, for `malformed`, `out-of-memory`, `finished`, `out-of-fuel` and `cancelled`, which end a
+  program instead, and for a name or a line in `calls` that is out of range;
+- `ERR_TYPE` for `irritants` or `calls` of another form.
 
 ### 5.17 Host External Handles
 
@@ -260,8 +271,8 @@ See Section 4.8.
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_intrinsic` | `(op: u32, count: u32) -> u64` | compiled code | Runs intrinsic number `op` on the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them. |
-| `gc_last_fault` | `() -> i32` | host (optional) | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. |
+| `gc_intrinsic` | `(op: u32, count: u32) -> u64` | both | Runs intrinsic number `op` on the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them. |
+| `gc_last_fault` | `() -> i32` | host (optional) | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. Forgets the failure. A host whose `gc_intrinsic` call failed reads it before compiled code runs again, or the next error may be blamed on that call. |
 
 ### 5.21 Syntax Objects
 

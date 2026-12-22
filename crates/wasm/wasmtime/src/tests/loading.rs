@@ -463,3 +463,20 @@ fn a_second_runtime_reuses_the_modules_that_the_first_compiled() {
     prelude(&mut second);
     assert_eq!(engine.compiled_modules(), compiled, "the second runtime compiled nothing new");
 }
+
+/// A pool of one runtime holds every module that the runtime loads, refuses a second runtime, and gives the memory of a dropped
+/// one to the next with nothing left in it.
+#[test]
+fn a_pool_bounds_the_runtimes_and_reuses_their_memory() {
+    let pooling = Some(Pooling { runtimes: 1 });
+    let options = EngineOptions { inlining: false, parallel_compilation: false, pooling, ..EngineOptions::DEFAULT };
+    let engine = Wasmtime::with_options(options).expect("the engine starts");
+    let module = engine.load(&runtime_asset()).expect("the runtime compiles");
+    for _ in 0..2 {
+        let mut runtime = WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).expect("the pool has room");
+        for number in 1..4 {
+            load_last(&mut runtime, &format!("(define v (rg/intr make-vector 1000 {number})) (rg/intr vector-ref v 999)"), 1 << 32);
+        }
+        assert!(WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).is_err(), "the pool holds one runtime");
+    }
+}

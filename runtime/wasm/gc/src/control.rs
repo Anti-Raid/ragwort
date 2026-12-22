@@ -8,7 +8,11 @@ use std::collections::VecDeque;
 
 use ragwort_common_types::external::{ExternalKind, ExternalRefs};
 use ragwort_common_types::gc::Value;
+use ragwort_common_types::pair::Pairs;
+use ragwort_common_core::Fault;
+use ragwort_common_core::failure::Failure;
 use ragwort_common_core::objects::{self, BoxFields, Condition, ConditionFields};
+use ragwort_common_core::report::Entry;
 use ragwort_common_core::structs::Structs;
 
 use crate::{
@@ -145,12 +149,40 @@ pub fn make_winder(before: u64, after: u64, parent: u64) -> u64 {
 // Errors
 // ---------------------------------------------------------------------------
 
-/// Returns the kind of an error object: its index in the VM's list of fault kinds (`error` is 11).
+/// Returns the kind of an error object: its index in the VM's list of fault kinds (`error` is 10).
 pub fn error_kind(err: u64) -> i32 {
     with_mutation_i32(|mc| {
         let condition = Value::from_bits(err).downcast::<Condition>(mc).ok_or(ERR_TYPE)?;
         let failure = condition.failure(mc).ok_or(ERR_INVALID_ARG)?;
         i32::try_from(failure.fault.kind()).map_err(|_| ERR_OUT_OF_BOUNDS)
+    })
+}
+
+/// Makes an error object of kind `kind`, an index into [`Fault::KINDS`], without raising it. A `message` of void stands for the
+/// kind's own words. `calls` is a list of `(name file line)` as `error-object-traceback` returns it: the calls of a host,
+/// innermost first, to which the first raise adds the program's.
+///
+/// Only a host makes these: a script could otherwise forge the calls of a traceback. A kind that ends the program is refused,
+/// since no guard ever sees one.
+pub fn make_error_object(kind: u32, message: u64, irritants: u64, calls: u64) -> u64 {
+    with_mutation_u64(|mc| {
+        let fault = Fault::of_kind(kind as usize).ok_or(ERR_OUT_OF_BOUNDS)?;
+        if fault.is_fatal() {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let irritants = Value::from_bits(irritants);
+        if !Pairs::new(mc).is_list(irritants) {
+            return Err(ERR_TYPE);
+        }
+        let mut calls = Value::from_bits(calls);
+        Entry::of_calls(mc, calls).map_err(code)?;
+        if calls == Value::NULL {
+            calls = Value::FALSE;
+        }
+        room(mc, SMALL)?;
+        let failure = mc.frozen(Failure { fault, operation: None }).map_err(code)?;
+        let made = Condition::new(mc, failure, Value::from_bits(message), irritants, calls).map_err(code)?;
+        Ok(Value::object(mc, made))
     })
 }
 

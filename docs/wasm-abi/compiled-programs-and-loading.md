@@ -250,6 +250,12 @@ most 64 calls. `gc_error_traceback` gives it as `error-object-traceback` does: a
 `(#f "(...tail calls...)" #f)` for a gap. A frame that a native call ran has no record, so it shows only through the raise sites of a
 raise that left it.
 
+A host can make an error object with calls of its own: the `calls` argument of `gc_make_error_object` (5.16), in the form that
+`error-object-traceback` returns. Each is `(name file line)`: a symbol or `#f`, a string or `#f`, and a line from 1 or `#f`, with
+names of at most 4,096 bytes. A host gives its own calls this way, innermost first, for an error that crosses from its language
+into the program. The error object shows them at once, and its first raise records the program's calls after them, still with
+at most 64 in all. A line without a file is not shown.
+
 **Blame.** An intrinsic that fails keeps its number and arguments, and a refused call its procedure and count, until the raise that
 compiled code makes next; the error object then names them, as the bytecode back end's does. `gc_error_who` and
 `gc_error_irritants` read them as `error-object-who` and `error-object-irritants` do. `gc_car` and `gc_cdr`, the slow paths of compiled code's

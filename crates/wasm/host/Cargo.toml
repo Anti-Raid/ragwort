@@ -11,5 +11,21 @@ ragwort-embedding-host = { path = "../../embedding/host" }
 # the runtime and generates no wasm.
 bitflags = "2"
 
-[lints]
-workspace = true
+[features]
+# `Engine::precompile_runtime` and `Engine::load_precompiled_runtime`.
+precompile = []
+
+# Not the workspace lints, which forbid unsafe code: the `precompile` feature needs one marked exception. Without the feature,
+# `src/lib.rs` forbids it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "forbid"
+undocumented_unsafe_blocks = "warn"
+disallowed_methods = "forbid"
+disallowed_macros = "forbid"
+disallowed_types = "forbid"
+ref_as_ptr = "forbid"
+borrow_as_ptr = "forbid"
+fn_to_numeric_cast_any = "forbid"

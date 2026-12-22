@@ -6,7 +6,7 @@ edition = "2024"
 # The wasm host's `Engine` on wasmtime. The one crate with a normal dependency on wasmtime.
 [dependencies]
 ragwort-wasm-host = { path = "../host" }
-wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "parallel-compilation", "pooling-allocator", "runtime"] }
 # The fault and the outcome of a callback of a host call (`Access::call_procedure`).
 ragwort-embedding-host = { path = "../../embedding/host" }
 
@@ -16,5 +16,21 @@ ragwort-embedding-modules = { path = "../../embedding/modules" }
 # The typed host-call tests build the module that stands in for compiled code.
 wasm-encoder = { version = "0.264", default-features = false }
 
-[lints]
-workspace = true
+[features]
+# Compiles the runtime ahead of time and loads the result. See `Engine::precompile_runtime`.
+precompile = ["ragwort-wasm-host/precompile"]
+
+# Not the workspace lints, which forbid unsafe code: the `precompile` feature needs one marked exception. Without the feature,
+# `src/lib.rs` forbids it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "forbid"
+undocumented_unsafe_blocks = "warn"
+disallowed_methods = "forbid"
+disallowed_macros = "forbid"
+disallowed_types = "forbid"
+ref_as_ptr = "forbid"
+borrow_as_ptr = "forbid"
+fn_to_numeric_cast_any = "forbid"

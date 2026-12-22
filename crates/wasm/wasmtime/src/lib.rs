@@ -12,6 +12,8 @@
 //! The runtime also imports `ragwort.host_code`, through which an export of the runtime runs compiled code. The linker and the
 //! table are in the store's data, so compiled code links and runs from inside an import as from the host.
 
+#![cfg_attr(not(feature = "precompile"), forbid(unsafe_code))]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -24,8 +26,8 @@ use ragwort_wasm_host::{
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::Called;
 use wasmtime::{
-    AsContext, AsContextMut, Caller, Config, ExternType, Func, Global, GlobalType, Inlining, Instance, Linker, Memory, Module, Mutability, Ref,
-    RefType, Store, StoreContextMut, Table, TableType, TypedFunc, Val, ValType,
+    AsContext, AsContextMut, Caller, Config, ExternType, Func, Global, GlobalType, Inlining, Instance, InstanceAllocationStrategy, Linker,
+    Memory, Module, Mutability, PoolingAllocationConfig, Ref, RefType, Store, StoreContextMut, Table, TableType, TypedFunc, Val, ValType,
 };
 
 #[cfg(test)]
@@ -59,6 +61,10 @@ mod traps;
 #[cfg(test)]
 #[path = "tests/loading.rs"]
 mod loading;
+
+#[cfg(all(test, feature = "precompile"))]
+#[path = "tests/precompile.rs"]
+mod precompile;
 
 #[cfg(test)]
 #[path = "tests/held.rs"]
@@ -156,6 +162,11 @@ pub struct EngineOptions {
     /// Whether Cranelift inlines across functions. Compiled code runs 5–20% faster with it, and the runtime compiles in about
     /// twice the time.
     pub inlining: bool,
+    /// Whether compiles use a thread for each core, from the process's global `rayon` pool. It covers the runtime and the code
+    /// of every module that a runtime loads, so with it on, one tenant's large script can keep every core busy while it compiles.
+    pub parallel_compilation: bool,
+    /// Reuses the memory of dropped runtimes from a pool, or with `None` maps new memory for each. See [`Pooling`].
+    pub pooling: Option<Pooling>,
     /// Whether wasmtime's own fuel bounds every call into wasm. It is a hard stop: see [`Wasmtime::with_limits`].
     pub hard_fuel: bool,
     /// Whether an epoch deadline can interrupt every call into wasm. It is a hard stop: see [`Wasmtime::with_limits`].
@@ -164,7 +175,27 @@ pub struct EngineOptions {
 
 impl EngineOptions {
     /// Inlining on, and no hard stops: the runtime's own fuel and the cancel token are the normal limits.
-    pub const DEFAULT: EngineOptions = EngineOptions { inlining: true, hard_fuel: false, hard_epoch: false };
+    pub const DEFAULT: EngineOptions =
+        EngineOptions { inlining: true, parallel_compilation: true, pooling: None, hard_fuel: false, hard_epoch: false };
+}
+
+/// The pool that an engine takes the linear memories of its runtimes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pooling {
+    /// The most runtimes that may live at once. Starting one more fails. The pool reserves 4 GB of address space for each when
+    /// the engine starts, though none of it uses memory until a runtime does.
+    pub runtimes: u32,
+}
+
+impl Pooling {
+    fn strategy(self) -> InstanceAllocationStrategy {
+        let mut config = PoolingAllocationConfig::new();
+        config.total_memories(self.runtimes);
+        config.total_tables(self.runtimes);
+        // Every module that a runtime loads is an instance. Only the heap limit bounds how many a script may load.
+        config.total_core_instances(u32::MAX);
+        InstanceAllocationStrategy::Pooling(config)
+    }
 }
 
 impl Default for EngineOptions {
@@ -185,13 +216,15 @@ struct Memo {
     modules: HashMap<Box<[u8]>, Module>,
     /// The bytes of the keys, which [`MEMO_BYTES`] bounds.
     bytes: usize,
+    /// The modules that the embedder loaded ahead of time. They stay when `modules` starts again empty.
+    preloaded: HashMap<Box<[u8]>, Module>,
 }
 
 impl Memo {
     /// Returns the module of `bytes`, compiling it with `engine` the first time.
     fn module(memo: &Mutex<Memo>, engine: &wasmtime::Engine, bytes: &[u8]) -> Result<Module, EngineError> {
         if let Ok(kept) = memo.lock()
-            && let Some(module) = kept.modules.get(bytes)
+            && let Some(module) = kept.preloaded.get(bytes).or_else(|| kept.modules.get(bytes))
         {
             return Ok(module.clone());
         }
@@ -208,6 +241,39 @@ impl Memo {
         }
         Ok(module)
     }
+}
+
+/// The form of [`Engine::precompiled_code`]: this mark, then for each module its wasm bytes and its machine code, each after its
+/// length as a little-endian `u64`.
+#[cfg(feature = "precompile")]
+const CODE_MARK: &[u8; 8] = b"rgwcode1";
+
+/// Appends `part` to `bytes` after its length.
+#[cfg(feature = "precompile")]
+fn write_part(bytes: &mut Vec<u8>, part: &[u8]) {
+    bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(part);
+}
+
+/// Takes the part that [`write_part`] wrote from the start of `rest`, or returns `None` if `rest` is too short.
+#[cfg(feature = "precompile")]
+fn read_part<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (length, after) = rest.split_first_chunk::<8>()?;
+    let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
+    let (part, after) = after.split_at_checked(length)?;
+    *rest = after;
+    Some(part)
+}
+
+/// Returns the wasm bytes and the machine code of each module in `bytes`, or `None` if they have another form.
+#[cfg(feature = "precompile")]
+fn read_code(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let mut rest = bytes.strip_prefix(CODE_MARK)?;
+    let mut modules = Vec::new();
+    while !rest.is_empty() {
+        modules.push((read_part(&mut rest)?, read_part(&mut rest)?));
+    }
+    Some(modules)
 }
 
 /// The wasmtime engine, configured for the runtime.
@@ -246,6 +312,10 @@ impl Wasmtime {
         } else {
             config.compiler_inlining(Inlining::No);
         }
+        config.parallel_compilation(options.parallel_compilation);
+        if let Some(pooling) = options.pooling {
+            config.allocation_strategy(pooling.strategy());
+        }
         config.consume_fuel(options.hard_fuel);
         config.epoch_interruption(options.hard_epoch);
         Self::with_config(config)
@@ -263,7 +333,7 @@ impl Wasmtime {
     /// Returns how many compiled modules of loaded code this engine keeps for its runtimes to share.
     pub fn compiled_modules(&self) -> usize {
         match self.memo.lock() {
-            Ok(memo) => memo.modules.len(),
+            Ok(memo) => memo.modules.len() + memo.preloaded.len(),
             Err(_) => 0,
         }
     }
@@ -438,6 +508,51 @@ impl Engine for Wasmtime {
 
     fn load(&self, bytes: &[u8]) -> Result<Module, EngineError> {
         Module::new(&self.engine, bytes).map_err(|error| EngineError::Module(error.to_string()))
+    }
+
+    #[cfg(feature = "precompile")]
+    fn precompile_runtime(&self, runtime: &[u8]) -> Result<Vec<u8>, EngineError> {
+        self.engine.precompile_module(runtime).map_err(|error| EngineError::Module(error.to_string()))
+    }
+
+    #[cfg(feature = "precompile")]
+    #[allow(unsafe_code)]
+    unsafe fn load_precompiled_runtime(&self, bytes: &[u8]) -> Result<Module, EngineError> {
+        // SAFETY: the caller vouches that `bytes` are the unchanged output of `precompile_runtime`, which is wasmtime's own.
+        // Wasmtime refuses those of another version, target or configuration.
+        let module = unsafe { Module::deserialize(&self.engine, bytes) };
+        module.map_err(|error| EngineError::Module(error.to_string()))
+    }
+
+    #[cfg(feature = "precompile")]
+    fn precompiled_code(&self) -> Result<Vec<u8>, EngineError> {
+        let memo = self.memo.lock().map_err(|_| EngineError::Module("a thread panicked with the engine's modules".to_string()))?;
+        let mut modules: Vec<(&Box<[u8]>, &Module)> = memo.preloaded.iter().chain(&memo.modules).collect();
+        // In a fixed order, so the same modules give the same bytes.
+        modules.sort_by_key(|(wasm, _)| *wasm);
+        let mut bytes = CODE_MARK.to_vec();
+        for (wasm, module) in modules {
+            let code = module.serialize().map_err(|error| EngineError::Module(error.to_string()))?;
+            write_part(&mut bytes, wasm);
+            write_part(&mut bytes, &code);
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(feature = "precompile")]
+    #[allow(unsafe_code)]
+    unsafe fn load_precompiled_code(&self, bytes: &[u8]) -> Result<(), EngineError> {
+        let parts = read_code(bytes).ok_or_else(|| EngineError::Module("these bytes hold no precompiled code".to_string()))?;
+        let mut loaded = Vec::with_capacity(parts.len());
+        for (wasm, code) in parts {
+            // SAFETY: the caller vouches that `bytes` are the unchanged output of `precompiled_code`, so `code` is that of
+            // `Module::serialize`.
+            let module = unsafe { Module::deserialize(&self.engine, code) };
+            loaded.push((wasm.into(), module.map_err(|error| EngineError::Module(error.to_string()))?));
+        }
+        let mut memo = self.memo.lock().map_err(|_| EngineError::Module("a thread panicked with the engine's modules".to_string()))?;
+        memo.preloaded.extend(loaded);
+        Ok(())
     }
 
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Module, EngineError> {

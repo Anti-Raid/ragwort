@@ -12,8 +12,8 @@ members = [
 ]
 resolver = "3"
 
-# Every crate but gc-region opts in. gc-region allows unsafe code in one file, for mapping memory
-# and giving it back, so the collector and everything above it have none.
+# Every crate opts in but gc-region, `runtime/wasm/gc`, and the three crates with a `precompile` feature. Those deny unsafe
+# code and allow it in marked places. gc-region allows it for mapping memory and giving it back, so the collector and everything above it have none.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

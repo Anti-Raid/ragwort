@@ -202,6 +202,14 @@ pub trait HostCx<'gc>: Sized {
     /// Returns the items of the proper list `value`, or `None` if it is no proper list. It costs fuel by its length.
     fn list_items(&mut self, value: Self::Value) -> Result<Option<Vec<Self::Value>>, Fault>;
 
+    /// Makes an error object of the kind of `fault` without raising it, for the program to hold or for [`Reply::Raise`]. With
+    /// no `message` it has the kind's own words. `calls` are calls of the host that led to the error, innermost first, such
+    /// as the frames of another language: the traceback shows them before the program's calls.
+    ///
+    /// Fails with [`Fault::OutOfRange`] for a fault that ends the program ([`Fault::is_fatal`]), and for a name in `calls`
+    /// longer than 4,096 bytes. A traceback shows at most 64 calls.
+    fn error_object(&mut self, fault: Fault, message: Option<&str>, irritants: &[Self::Value], calls: &[TraceCall<'_>]) -> Result<Self::Value, Fault>;
+
     /// Makes a vector of `items`. It costs fuel by its length.
     fn vector(&mut self, items: &[Self::Value]) -> Result<Self::Vector, Fault>;
     fn as_vector(&mut self, value: Self::Value) -> Option<Self::Vector>;
@@ -299,6 +307,15 @@ pub trait HostCx<'gc>: Sized {
     ///
     /// The procedure runs nested, inside this call: a yield in it fails with [`Fault::NoCoroutine`], as at the root.
     fn call(&mut self, procedure: Self::Value, args: &[Self::Value]) -> Result<Called<Self::Value>, Fault>;
+}
+
+/// A call of the host in the traceback of an error object. See [`HostCx::error_object`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceCall<'a> {
+    pub procedure: Option<&'a str>,
+    pub file: Option<&'a str>,
+    /// The line in `file`, from 1. Without a file it is not shown.
+    pub line: Option<u32>,
 }
 
 /// The body of a [`HostCx::scope`]: it takes the context `C`, the data and the carried values, and returns the value that

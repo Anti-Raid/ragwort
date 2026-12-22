@@ -262,6 +262,7 @@ exports! {
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
     fn gc_stack_spread(count: u32) -> i32 = crate::coroutines::stack_spread;
     fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
+    fn gc_make_error_object(kind: u32, message: value, irritants: value, calls: value) -> value = crate::control::make_error_object;
     fn gc_error_kind(err: value) -> i32 = crate::control::error_kind;
     fn gc_error_message(err: value) -> value = crate::control::error_message;
     fn gc_error_irritants(err: value) -> value = crate::coroutines::records::debug::error_irritants;

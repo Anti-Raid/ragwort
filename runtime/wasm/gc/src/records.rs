@@ -341,7 +341,7 @@ fn fault_of(code: i32) -> Result<Fault, i32> {
         REFUSED.get().ok_or(ERR_INVALID_ARG)?
     } else if code < 0 {
         let kind = usize::try_from(-(code + 2)).map_err(|_| ERR_INVALID_ARG)?;
-        simple_fault(kind).ok_or(ERR_INVALID_ARG)?
+        Fault::of_kind(kind).ok_or(ERR_INVALID_ARG)?
     } else {
         status_fault(code)
     };
@@ -356,41 +356,6 @@ fn fault_of(code: i32) -> Result<Fault, i32> {
         return Err(status);
     }
     Ok(fault)
-}
-
-/// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], for every fault kind.
-fn simple_fault(kind: usize) -> Option<Fault> {
-    use ragwort_common_types::num::NumError;
-    use ragwort_common_types::string::StrError;
-    const ALL: [Fault; 26] = [
-        Fault::Malformed,
-        Fault::OutOfMemory,
-        Fault::WrongType,
-        Fault::OutOfRange,
-        Fault::Immutable,
-        Fault::Arity,
-        Fault::NotProcedure,
-        Fault::Unbound,
-        Fault::Finished,
-        Fault::OutOfFuel,
-        Fault::Error,
-        Fault::NotPending,
-        Fault::Num(NumError::DivideByZero),
-        Fault::Num(NumError::NoExactValue),
-        Fault::Num(NumError::NotInteger),
-        Fault::Str(StrError::TooLong),
-        Fault::Syntax,
-        Fault::Str(StrError::NotUtf8),
-        Fault::ValueCount,
-        Fault::ContinuationUsed,
-        Fault::NoField,
-        Fault::NoCoroutine,
-        Fault::Cancelled,
-        Fault::CheckedField,
-        Fault::NotBuilt,
-        Fault::ImproperList,
-    ];
-    ALL.into_iter().find(|&fault| fault.kind() == kind)
 }
 
 /// Returns the fault of a runtime call that failed with `status`: the intrinsic's own when the call was `gc_intrinsic`.

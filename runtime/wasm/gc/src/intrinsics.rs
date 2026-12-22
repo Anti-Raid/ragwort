@@ -27,7 +27,7 @@ thread_local! {
     /// The fault of the last [`intrinsic`] call, if it failed with one.
     static LAST_FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
     /// The intrinsic and the argument bits of the last call that failed with a fault, for the error object that compiled
-    /// code raises next. Nothing collects between the failure and that raise, so the bits stay valid.
+    /// code raises next. A collection inside the step keeps them ([`origin_arguments`]), and a new step forgets them.
     static LAST_ORIGIN: RefCell<Option<(u16, Vec<u64>)>> = const { RefCell::new(None) };
 }
 
@@ -125,9 +125,23 @@ pub(crate) fn report_fault(fault: Fault) {
     Failed::Fault(fault).report();
 }
 
+/// Returns the argument bits that the next raise may blame, for a collection inside the step to keep.
+pub(crate) fn origin_arguments() -> Vec<u64> {
+    LAST_ORIGIN.with(|last| last.borrow().as_ref().map_or(Vec::new(), |(_, arguments)| arguments.clone()))
+}
+
+/// Forgets the last failure, so that no later raise blames it.
+pub(crate) fn forget_failure() {
+    LAST_FAULT.set(None);
+    LAST_ORIGIN.with(|last| *last.borrow_mut() = None);
+}
+
 /// Returns the fault of the last [`intrinsic`] call as an index into [`Fault::KINDS`], or `-1` if it did not fail with one.
+/// Forgets the failure: a host that reads it has handled it, so a later raise must not blame it.
 pub fn last_fault() -> i32 {
-    match LAST_FAULT.get() {
+    let fault = LAST_FAULT.get();
+    forget_failure();
+    match fault {
         Some(fault) => i32::try_from(fault.kind()).unwrap_or(i32::MAX),
         None => -1,
     }

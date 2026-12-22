@@ -154,6 +154,12 @@ impl Runtime {
         }
     }
 
+    /// Leaves the held step, for work that may move or free objects: the bits of a noted failure go stale.
+    fn leave_step(&mut self) {
+        self.arena.close_step();
+        intrinsics::forget_failure();
+    }
+
     /// Collects inside the held step for an operation that [`room`] stopped, keeping the value arguments that the export
     /// recorded. The export then runs the operation again. Outside a held step nothing collects, and the operation goes
     /// ahead. The values that the host holds inside the step are below `sp` of the running segment or in root slots, so the
@@ -176,6 +182,9 @@ impl Runtime {
             let mut kept = Vec::with_capacity(count);
             for index in 0..count {
                 let bits = HELD.with(|held| held[index].get());
+                kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
+            }
+            for bits in intrinsics::origin_arguments() {
                 kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
             }
             match how {
@@ -644,7 +653,7 @@ pub fn begin_step() -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.arena.close_step();
+        rt.leave_step();
         let begun = rt.alone().map_or(Ok(()), Arena::begin_step);
         let status = match begun {
             Ok(()) => {
@@ -671,7 +680,7 @@ pub fn end_step() -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.arena.close_step();
+        rt.leave_step();
         rt.in_step = false;
         let ended = rt.alone().map_or(Ok(()), Arena::end_step);
         let status = match ended {
@@ -695,7 +704,7 @@ pub fn collect() -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.arena.close_step();
+        rt.leave_step();
         if let Some(arena) = rt.alone() {
             arena.collect();
         }
@@ -713,7 +722,7 @@ pub fn collect_evacuating() -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.arena.close_step();
+        rt.leave_step();
         if let Some(arena) = rt.alone() {
             arena.set_evacuate_all(true);
             arena.collect();
@@ -732,7 +741,7 @@ pub fn collect_minor() -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.arena.close_step();
+        rt.leave_step();
         if let Some(arena) = rt.alone() {
             arena.collect_minor();
         }
@@ -761,7 +770,7 @@ pub fn collect_slice(work: u32) -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.arena.close_step();
+        rt.leave_step();
         if let Some(arena) = rt.alone() {
             arena.collect_slice(work as usize);
         }
@@ -800,7 +809,7 @@ pub fn trim() -> i32 {
         if let Err(status) = rt.not_busy() {
             return status;
         }
-        rt.arena.close_step();
+        rt.leave_step();
         if let Some(arena) = rt.alone() {
             arena.trim();
         }

@@ -130,7 +130,12 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
     fn recorded(self, condition: Gc<'gc, Condition>) -> (Vec<Entry<'gc>>, bool) {
         let mc = self.0;
         let mut entries = Vec::new();
-        let Some(calls) = AnyVector::of(condition.trace(mc)) else { return (entries, false) };
+        let trace = condition.trace(mc);
+        if let Some(length) = Pair::of(trace).and_then(|calls| calls.list_len(mc)) {
+            let given = Entry::of_calls(mc, trace).unwrap_or_default();
+            return (given, length > TRACE as u64);
+        }
+        let Some(calls) = AnyVector::of(trace) else { return (entries, false) };
         let len = calls.len(mc);
         for at in (0..len.saturating_sub(1)).step_by(2) {
             if calls.get(mc, at) == Some(Value::TRUE) {
@@ -367,6 +372,72 @@ pub struct Entry<'gc> {
     pub offset: u32,
     pub inlined: bool,
     pub gap: bool,
+}
+
+/// The most bytes in a procedure name or a file name of a call given to [`Entry::of_calls`]. A trace is copied to be shown,
+/// once for each call, so no call may make that copy large.
+const CALL_TEXT: usize = 4096;
+
+impl<'gc> Entry<'gc> {
+    /// Returns the first [`TRACE`] calls of `calls`, a list of `(name file line)` as [`Reports::traceback`] makes it: a symbol
+    /// or `#f`, a string or `#f`, and a line number or `#f`.
+    ///
+    /// Fails with [`Fault::WrongType`] if `calls` is not a list or one of those calls has another form, and with
+    /// [`Fault::OutOfRange`] for a name longer than 4,096 bytes or a line that is no positive `u32`.
+    pub fn of_calls(mc: &Mutation<'gc>, calls: Value<'gc>) -> Result<Vec<Self>, Fault> {
+        let length = Pairs::new(mc).list_len(calls).ok_or(Fault::WrongType)?;
+        let mut entries = Vec::new();
+        let mut rest = calls;
+        for _ in 0..length.min(TRACE as u64) {
+            let cell = Pair::of(rest).ok_or(Fault::WrongType)?;
+            entries.push(Self::of_call(mc, cell.head(mc))?);
+            rest = cell.tail(mc);
+        }
+        Ok(entries)
+    }
+
+    /// Returns the call `(name file line)`. See [`Entry::of_calls`].
+    fn of_call(mc: &Mutation<'gc>, call: Value<'gc>) -> Result<Self, Fault> {
+        let strings = Strings::new(mc);
+        if Pairs::new(mc).list_len(call) != Some(3) {
+            return Err(Fault::WrongType);
+        }
+        let mut items = [Value::FALSE; 3];
+        let mut rest = call;
+        for item in &mut items {
+            let cell = Pair::of(rest).ok_or(Fault::WrongType)?;
+            *item = cell.head(mc);
+            rest = cell.tail(mc);
+        }
+        let [name, source, line] = items;
+        if name != Value::FALSE {
+            let symbol = Symbol::of(name).ok_or(Fault::WrongType)?;
+            if string::byte_len(&strings, symbol.name(mc)) > CALL_TEXT {
+                return Err(Fault::OutOfRange);
+            }
+        }
+        let mut gap = false;
+        if source != Value::FALSE {
+            let file = strings.string(source).ok_or(Fault::WrongType)?;
+            let length = string::byte_len(&strings, file);
+            if length > CALL_TEXT {
+                return Err(Fault::OutOfRange);
+            }
+            gap = name == Value::FALSE && line == Value::FALSE && length == GAP.len() && string::to_string(&strings, file) == GAP;
+        }
+        if gap {
+            return Ok(Entry { name: Value::FALSE, source: Value::FALSE, offset: 0, inlined: false, gap: true });
+        }
+        let mut offset = 0;
+        if line != Value::FALSE {
+            let number = line.as_fixnum().ok_or(Fault::WrongType)?;
+            offset = u32::try_from(number).map_err(|_| Fault::OutOfRange)?;
+            if offset == 0 {
+                return Err(Fault::OutOfRange);
+            }
+        }
+        Ok(Entry { name, source, offset, inlined: false, gap: false })
+    }
 }
 
 /// Structured representation of a raised value for host matching, valid within the producing mutation.
