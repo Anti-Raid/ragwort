@@ -186,8 +186,6 @@ exports! {
     LayoutStamp = "gc_layout_stamp" () -> I64;
     SetWork = "gc_set_work" (I64) -> I32;
     WorkAddr = "gc_work_addr" () -> I32;
-    GetRoot = "gc_get_root" (I32) -> I64;
-    SetRoot = "gc_set_root" (I32, I64) -> I32;
     RootWindow = "gc_root_window" () -> I32;
     GrowRoots = "gc_grow_roots" (I32) -> I32;
     CollectInStep = "gc_collect_in_step" () -> I32;
@@ -229,7 +227,6 @@ exports! {
     TableDelete = "gc_table_delete" (I64, I64) -> I32;
     TableKeys = "gc_table_keys" (I64) -> I64;
     MakeShape = "gc_make_shape" (I64) -> I64;
-    IsShape = "gc_is_shape" (I64) -> I32;
     MakeShapedTable = "gc_make_shaped_table" (I64, I64) -> I64;
     InternFromScratch = "gc_intern_from_scratch" (I32) -> I64;
     SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
@@ -241,8 +238,6 @@ exports! {
     ErrorKind = "gc_error_kind" (I64) -> I32;
     ErrorMessage = "gc_error_message" (I64) -> I64;
     ErrorIrritants = "gc_error_irritants" (I64) -> I64;
-    ErrorWho = "gc_error_who" (I64) -> I64;
-    ErrorTraceback = "gc_error_traceback" (I64) -> I64;
     Call = "gc_call" (I64, I64) -> I64;
     LoadModule = "gc_load_module" (I64, I64, I64, I64) -> I64;
     SetHosts = "gc_set_hosts" (I64) -> I32;

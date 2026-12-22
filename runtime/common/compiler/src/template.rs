@@ -4,7 +4,7 @@
 //! A template is a strict tree: a procedure whose code shares a node or a function gets none. So the nodes of a template, in the
 //! order they were numbered, list each node before its children.
 
-use ragwort_common_front::module::{Import, Interface, Unit, interface};
+use ragwort_common_front::module::{Import, Unit, interface};
 use ragwort_common_front::template::{Constant, Inline, Line, MAX_STORED, NO_BODY, Placer, Range, Recorder, Stored, StoredBind, StoredClause, StoredFunction, origin_of};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::vector::AnyVector;
@@ -634,13 +634,6 @@ impl<'s, 'gc> Copy<'_, 's, 'gc> {
     fn read(&mut self, origin: Origin<'_, 'gc>, slot: u32) -> Option<Node<'s, 'gc>> {
         match origin {
             Origin::Import(import) => {
-                if interface(self.mc, import.module).is_some_and(Interface::by_slot) {
-                    let index = Value::fixnum(i64::from(slot))?;
-                    let module = self.src.add(Node::Quote(Value::object(self.mc, import.module)));
-                    let index = self.src.add(Node::Quote(index));
-                    let args = self.src.list([module, index]);
-                    return Some(Node::Intrinsic(Prim::Intrinsic(Intrinsic::ModuleRef), args));
-                }
                 let value = import.variable(self.mc, slot)?;
                 // A variable that the module's interface keeps a template for may be called by the expansion.
                 if let Some((name, export)) = interface(self.mc, import.module).and_then(|interface| interface.at_slot(slot)) {

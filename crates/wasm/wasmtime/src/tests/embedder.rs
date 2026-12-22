@@ -3,8 +3,7 @@
 //! with implicit modules and warnings, reading a module's variables by name, and cancelling a run. Each result is checked
 //! against the VM.
 
-use ragwort_common_types::gc::Value;
-use ragwort_wasm_host::layout::{ERROR_SENTINEL, PRINT_MODE_DISPLAY as PRINT_DISPLAY, PRINT_MODE_WRITE as PRINT_WRITE, STATUS_INVALID_ARG as ERR_INVALID_ARG};
+use ragwort_wasm_host::layout::{ERROR_SENTINEL, PRINT_MODE_DISPLAY as PRINT_DISPLAY, PRINT_MODE_WRITE as PRINT_WRITE, STATUS_INVALID_ARG as ERR_INVALID_ARG, VALUE_FALSE, VALUE_NIL, VALUE_NULL, VALUE_TRUE};
 use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmHostLib, WasmSession};
 
 use super::*;
@@ -73,13 +72,13 @@ fn kept_string(session: &mut WasmSession<'_, '_, Wasmtime>, text: &str) -> u64 {
 fn load_main(session: &mut WasmSession<'_, '_, Wasmtime>, source: &str) -> Loaded {
     let name = kept_string(session, "main");
     let text = kept_string(session, source);
-    let result = call(session, Export::LoadModule, &[name, text, Value::FALSE.to_bits(), Value::FALSE.to_bits()]);
+    let result = call(session, Export::LoadModule, &[name, text, VALUE_FALSE, VALUE_FALSE]);
     assert_ne!(result, ERROR_SENTINEL, "the load fails with a status");
     let tag = call(session, Export::Car, &[result]);
     let rest = call(session, Export::Cdr, &[result]);
-    if tag == Value::TRUE.to_bits() {
+    if tag == VALUE_TRUE {
         Loaded::Ran(call(session, Export::VectorRef, &[rest, 1]))
-    } else if tag == Value::FALSE.to_bits() {
+    } else if tag == VALUE_FALSE {
         Loaded::Raised(rest)
     } else {
         Loaded::Failed(rest)
@@ -139,15 +138,22 @@ fn an_instance_takes_its_host_declarations_once() {
     let mut runtime = test_runtime(HEAP, HostDispatch { libs: &LIBS });
     runtime
         .step(|session| {
-            let empty = call(session, Export::MakeVector, &[0, Value::FALSE.to_bits()]);
+            let empty = call(session, Export::MakeVector, &[0, VALUE_FALSE]);
             assert_eq!(call(session, Export::SetHosts, &[empty]) as i64 as i32, -ERR_INVALID_ARG);
         })
         .expect("a step");
 }
 
+/// How the VM's printer wrote a value. The names are part of the keys in `vm_recorded.rs`.
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Write,
+    Display,
+}
+
 /// Returns what the VM gave for every form of `source`, with the VM's printer as the arena's: the last form's value written in
 /// `mode`, or the rendered error if a form raised. Recorded before the VM was deleted.
-fn printed_on_vm(source: &str, mode: ragwort_printer_scheme::Mode) -> String {
+fn printed_on_vm(source: &str, mode: Mode) -> String {
     vm_recorded::vm_recorded_text(&format!("printed::{mode:?}::{source}"))
 }
 
@@ -177,9 +183,9 @@ fn printed_on_wasm(source: &str, mode: u32) -> String {
 
 /// Checks that the last value of `source` prints the same on the VM and in the runtime, in both modes.
 fn prints_alike(source: &str) {
-    let written = printed_on_vm(source, ragwort_printer_scheme::Mode::Write);
+    let written = printed_on_vm(source, Mode::Write);
     assert_eq!(printed_on_wasm(source, PRINT_WRITE), written, "write of {source}");
-    let displayed = printed_on_vm(source, ragwort_printer_scheme::Mode::Display);
+    let displayed = printed_on_vm(source, Mode::Display);
     assert_eq!(printed_on_wasm(source, PRINT_DISPLAY), displayed, "display of {source}");
 }
 
@@ -203,13 +209,13 @@ fn the_runtime_names_its_own_objects_as_the_vm_does() {
 #[test]
 fn the_runtime_renders_raised_errors_as_the_vm_does() {
     for source in ["(rg/intr raise 'plain)", "(rg/intr raise (rg/intr make-error \"boom\" 1 \"two\"))", "(rg/intr string-ref \"abc\" 10)"] {
-        assert_eq!(printed_on_wasm(source, PRINT_WRITE), printed_on_vm(source, ragwort_printer_scheme::Mode::Write), "{source}");
+        assert_eq!(printed_on_wasm(source, PRINT_WRITE), printed_on_vm(source, Mode::Write), "{source}");
     }
     // The VM inlines `inner` and `outer` into the top-level form, and so does the runtime's own compile.
     let nested = "(define (inner x) (rg/intr string-ref x 10))\n(define (outer x) (rg/intr string-append \"a\" (inner x)))\n(outer \"abc\")";
     let on_wasm = printed_on_wasm(nested, PRINT_WRITE);
     assert_eq!(on_wasm, "error: string-ref: value out of range: \"abc\" 10\n  in inner [inlined] (main:1)\n  in outer [inlined] (main:2)\n  at main:3");
-    assert_eq!(on_wasm, printed_on_vm(nested, ragwort_printer_scheme::Mode::Write));
+    assert_eq!(on_wasm, printed_on_vm(nested, Mode::Write));
 }
 
 /// Loads the module `name` from `sources` with `gc_load_module`, requiring from `libraries` and seeing `implicit`, and returns
@@ -223,7 +229,7 @@ fn load_with_args(session: &mut WasmSession<'_, '_, Wasmtime>, name: &str, sourc
 
 /// Makes the list of `(file-name . text)` pairs of `files` and holds it in a root slot.
 fn files_of(session: &mut WasmSession<'_, '_, Wasmtime>, files: &[(&str, &str)]) -> ragwort_wasm_host::WasmHandle {
-    let mut list = rooted(session, Value::NULL.to_bits());
+    let mut list = rooted(session, VALUE_NULL);
     for (name, text) in files.iter().rev() {
         let name = kept_string(session, name);
         let text = kept_string(session, text);
@@ -255,14 +261,14 @@ fn a_module_of_several_files_loads_in_order() {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             let files = files_of(session, &[("a.rg", "(define x 40)"), ("b.rg", "(define y 2) (rg/intr + x y)")]);
             let sources = held(session, &files);
-            let (tag, payload) = load_with_args(session, "two", sources, Value::FALSE.to_bits(), Value::FALSE.to_bits());
-            assert_eq!(tag, Value::TRUE.to_bits());
+            let (tag, payload) = load_with_args(session, "two", sources, VALUE_FALSE, VALUE_FALSE);
+            assert_eq!(tag, VALUE_TRUE);
             assert_eq!(fixnum(call(session, Export::VectorRef, &[payload, 1])), 42);
             // An error in the second file is placed in that file.
             let bad = files_of(session, &[("a.rg", "(define x 40)"), ("c.rg", "(rg/intr + x\n  nowhere)")]);
             let sources = held(session, &bad);
-            let (tag, error) = load_with_args(session, "bad", sources, Value::FALSE.to_bits(), Value::FALSE.to_bits());
-            assert_eq!(tag, Value::NIL.to_bits());
+            let (tag, error) = load_with_args(session, "bad", sources, VALUE_FALSE, VALUE_FALSE);
+            assert_eq!(tag, VALUE_NIL);
             let irritants = call(session, Export::ErrorIrritants, &[error]);
             let file = call(session, Export::Car, &[irritants]);
             let file = session.with_cx(|cx| ragwort_embedding_host::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
@@ -281,14 +287,14 @@ fn an_error_of_a_form_compiled_late_is_placed_in_its_own_file() {
             let late = [("a.rg", "(define (g) 1)"), ("b.rg", "(define (f) (rg/loop l () (rg/intr + (g) (rg/break l 2))))"), ("c.rg", "(define (h) 2)")];
             let files = files_of(session, &late);
             let sources = held(session, &files);
-            let (tag, error) = load_with_args(session, "late", sources, Value::FALSE.to_bits(), Value::FALSE.to_bits());
-            assert_eq!(tag, Value::NIL.to_bits());
+            let (tag, error) = load_with_args(session, "late", sources, VALUE_FALSE, VALUE_FALSE);
+            assert_eq!(tag, VALUE_NIL);
             let irritants = call(session, Export::ErrorIrritants, &[error]);
             let file = call(session, Export::Car, &[irritants]);
             let file = session.with_cx(|cx| ragwort_embedding_host::host::HostCx::as_string(cx, cx.value_from_bits(file))).expect("the file").expect("a string");
             assert_eq!(file, "b.rg");
             // A compile error has no position, so the file is the only irritant.
-            assert_eq!(call(session, Export::Cdr, &[irritants]), Value::NULL.to_bits());
+            assert_eq!(call(session, Export::Cdr, &[irritants]), VALUE_NULL);
         })
         .expect("a step");
 }
@@ -300,21 +306,21 @@ fn a_module_sees_its_implicit_modules() {
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             let source = kept_string(session, "(provide helper) (define (helper x) (rg/intr * x 2))");
-            let (tag, payload) = load_with_args(session, "lib", source, Value::FALSE.to_bits(), Value::FALSE.to_bits());
-            assert_eq!(tag, Value::TRUE.to_bits());
+            let (tag, payload) = load_with_args(session, "lib", source, VALUE_FALSE, VALUE_FALSE);
+            assert_eq!(tag, VALUE_TRUE);
             // From the load's result to the cons, nothing allocates; the cons keeps its arguments.
             let module = call(session, Export::VectorRef, &[payload, 0]);
-            let implicit = call(session, Export::Cons, &[module, Value::NULL.to_bits()]);
+            let implicit = call(session, Export::Cons, &[module, VALUE_NULL]);
             let implicit = rooted(session, implicit);
             let main = kept_string(session, "(helper 21)");
             let implicit = held(session, &implicit);
-            let (tag, payload) = load_with_args(session, "main", main, Value::FALSE.to_bits(), implicit);
-            assert_eq!(tag, Value::TRUE.to_bits());
+            let (tag, payload) = load_with_args(session, "main", main, VALUE_FALSE, implicit);
+            assert_eq!(tag, VALUE_TRUE);
             assert_eq!(fixnum(call(session, Export::VectorRef, &[payload, 1])), 42);
             // Without it, the name is unknown.
             let main = kept_string(session, "(helper 21)");
-            let (tag, _) = load_with_args(session, "alone", main, Value::FALSE.to_bits(), Value::NULL.to_bits());
-            assert_eq!(tag, Value::NIL.to_bits());
+            let (tag, _) = load_with_args(session, "alone", main, VALUE_FALSE, VALUE_NULL);
+            assert_eq!(tag, VALUE_NIL);
         })
         .expect("a step");
 }
@@ -328,12 +334,12 @@ fn a_load_returns_the_warnings_of_its_compile() {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             let table = super::loading::libraries_of(session, &libraries);
             let source = kept_string(session, "(require scheme)\n(define (f x) (case (type-of x) [(strng) 1] [else 2]))\n(f 1)");
-            let (tag, payload) = load_with_args(session, "main", source, table, Value::FALSE.to_bits());
-            assert_eq!(tag, Value::TRUE.to_bits());
+            let (tag, payload) = load_with_args(session, "main", source, table, VALUE_FALSE);
+            assert_eq!(tag, VALUE_TRUE);
             assert_eq!(fixnum(call(session, Export::VectorRef, &[payload, 1])), 2);
             let warnings = call(session, Export::VectorRef, &[payload, 2]);
             let first = call(session, Export::Car, &[warnings]);
-            assert_eq!(call(session, Export::Cdr, &[warnings]), Value::NULL.to_bits(), "one warning");
+            assert_eq!(call(session, Export::Cdr, &[warnings]), VALUE_NULL, "one warning");
             let text = session.with_cx(|cx| ragwort_embedding_host::host::HostCx::as_string(cx, cx.value_from_bits(first))).expect("the text").expect("a string");
             assert_eq!(text, "main:2:35: warning: unknown type-of kind: this datum will never match");
         })
@@ -350,21 +356,21 @@ fn a_host_reads_what_a_module_provides_by_name() {
                 session,
                 "(provide count bump!) (define count 1) (define (bump!) (set! count (rg/intr + count 1))) (bump!) (bump!)",
             );
-            let (tag, payload) = load_with_args(session, "counter", source, Value::FALSE.to_bits(), Value::FALSE.to_bits());
-            assert_eq!(tag, Value::TRUE.to_bits());
+            let (tag, payload) = load_with_args(session, "counter", source, VALUE_FALSE, VALUE_FALSE);
+            assert_eq!(tag, VALUE_TRUE);
             let module = call(session, Export::VectorRef, &[payload, 0]);
             let module = rooted(session, module);
             // A read shows the `set!`s that ran since the variable was defined.
             let name = kept_string(session, "count");
             let module_bits = held(session, &module);
             let read = call(session, Export::ModuleGet, &[module_bits, name]);
-            assert_eq!(call(session, Export::Car, &[read]), Value::TRUE.to_bits());
+            assert_eq!(call(session, Export::Car, &[read]), VALUE_TRUE);
             assert_eq!(fixnum(call(session, Export::Cdr, &[read])), 3);
             // A name the module does not provide reads as nothing.
             for missing in ["nothing", "missing"] {
                 let name = kept_string(session, missing);
                 let module_bits = held(session, &module);
-                assert_eq!(call(session, Export::ModuleGet, &[module_bits, name]), Value::FALSE.to_bits(), "{missing}");
+                assert_eq!(call(session, Export::ModuleGet, &[module_bits, name]), VALUE_FALSE, "{missing}");
             }
         })
         .expect("a step");
@@ -382,7 +388,7 @@ fn a_cancelled_run_ends_at_its_next_pause() {
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            assert_eq!(load_main(session, SPIN), Loaded::Ran(Value::fixnum(0).expect("a fixnum").to_bits()));
+            assert_eq!(load_main(session, SPIN), Loaded::Ran(crate::fixnum(0)));
         })
         .expect("a step");
     // Cancelled: the load stops at the loop's first pause, as the end of the allowance stops it, and the runtime goes on.
@@ -392,7 +398,7 @@ fn a_cancelled_run_ends_at_its_next_pause() {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             let name = kept_string(session, "main");
             let text = kept_string(session, SPIN);
-            let result = call(session, Export::LoadModule, &[name, text, Value::FALSE.to_bits(), Value::FALSE.to_bits()]);
+            let result = call(session, Export::LoadModule, &[name, text, VALUE_FALSE, VALUE_FALSE]);
             assert_eq!(result, ERROR_SENTINEL);
         })
         .expect("a step");
@@ -400,7 +406,7 @@ fn a_cancelled_run_ends_at_its_next_pause() {
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
-            assert_eq!(load_main(session, "(rg/intr + 40 2)"), Loaded::Ran(Value::fixnum(42).expect("a fixnum").to_bits()));
+            assert_eq!(load_main(session, "(rg/intr + 40 2)"), Loaded::Ran(crate::fixnum(42)));
         })
         .expect("a step");
 }

@@ -181,7 +181,7 @@ fn collections_between_calls_keep_the_stack() {
         assert_ne!(list, ERROR_SENTINEL);
         assert_eq!(crate::coroutines::depth(), 0);
         // Between calls the list lives only in a root.
-        assert_eq!(gc_set_root(0, list), OK);
+        set_root(0, list);
     }
     assert!(gc_majors() > majors, "no collection ran");
     crate::stress_collections(false);

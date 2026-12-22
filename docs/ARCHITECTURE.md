@@ -1,6 +1,6 @@
 # How Ragwort Works
 
-A concise map of Ragwort's 24-crate workspace: from source text (`.rg` Scheme) to Wasm running against a wasm runtime module with a generational GC. The bytecode VM was deleted on 2026-12-21.
+A concise map of Ragwort's 26-crate workspace: from source text (`.rg` Scheme) to Wasm running against a wasm runtime module with a generational GC. The bytecode VM was deleted on 2026-12-21.
 
 ## Pipeline Overview
 

@@ -2,7 +2,7 @@
 //! must give the result that the VM gave. The VM's results are recorded in [`super::vm_recorded`], since the VM was deleted.
 
 use ragwort_embedding_host::Fault;
-use ragwort_common_types::gc::Value;
+use ragwort_wasm_host::layout::{VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID};
 use ragwort_wasm_host::{Export, HostDispatch, Loaded, Ran, Wasm, WasmHandle, WasmRuntime, WasmSession};
 
 use super::*;
@@ -28,8 +28,8 @@ fn seen_bits(bits: u64) -> Seen {
     if bits & 1 == 0 {
         return Seen::Fixnum(bits as i64 >> 1);
     }
-    if bits == Value::TRUE.to_bits() || bits == Value::FALSE.to_bits() {
-        return Seen::Boolean(bits == Value::TRUE.to_bits());
+    if bits == VALUE_TRUE || bits == VALUE_FALSE {
+        return Seen::Boolean(bits == VALUE_TRUE);
     }
     Seen::Other
 }
@@ -176,7 +176,7 @@ fn a_run_out_of_fuel_fails_and_the_runtime_runs_the_next_program() {
 fn call_inside(session: &mut WasmSession<'_, '_, Wasmtime>, procedure: u64, args: &[u64]) -> Result<(bool, u64), i32> {
     let instance = session.instance();
     let mut result = [0];
-    let mut list = Value::NULL.to_bits();
+    let mut list = VALUE_NULL;
     for arg in args.iter().rev() {
         instance.call(Export::Cons, &[*arg, list], &mut result).expect("gc_cons");
         list = result[0];
@@ -191,7 +191,7 @@ fn call_inside(session: &mut WasmSession<'_, '_, Wasmtime>, procedure: u64, args
     }
     let pair = result[0];
     instance.call(Export::Car, &[pair], &mut result).expect("gc_car");
-    let returned = result[0] == Value::TRUE.to_bits();
+    let returned = result[0] == VALUE_TRUE;
     instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
     Ok((returned, result[0]))
 }
@@ -215,7 +215,6 @@ fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
                 session.instance().call(Export::VectorRef, &[procedures, index], &mut result).expect("gc_vector_ref");
                 result[0]
             };
-            let fixnum = |value: i64| Value::fixnum(value).expect("a fixnum").to_bits();
 
             // Several arguments, and allocations of the procedure, which go through the runtime's exports.
             let sum_and_pair = procedure(session, 0);
@@ -619,9 +618,8 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
 // ---------------------------------------------------------------------------
 
 mod phase4d_hosts {
-    use ragwort_embedding_host::{ExpectedArity, Fault};
+    use ragwort_embedding_host::{ExpectedArity, Fault, NumError};
     use ragwort_embedding_host::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
-    use ragwort_common_types::num::NumError;
 
     #[host_call(crate = ragwort_embedding_host::host, name = "p4d/shout", flags = DISCARD | REORDER)]
     fn shout(text: String) -> String {
@@ -885,7 +883,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
             assert_eq!(yielded.iter().map(|v| seen_bits(v.bits())).collect::<Vec<_>>(), vec![Seen::Fixnum(99)]);
             let mut st = [0];
             session.instance().call(Export::CoroutineCurrent, &[], &mut st).expect("current");
-            assert_eq!(st[0], Value::FALSE.to_bits());
+            assert_eq!(st[0], VALUE_FALSE);
             let ans = session.with_cx(|cx| cx.integer(41).unwrap());
             let Ran::Done(done) = Wasm::<Wasmtime>::resume(session, c1, &[ans]).expect("resume c1 with answer") else {
                 panic!("expected c1 done");
@@ -925,7 +923,7 @@ fn host_yields_and_backend_coroutines_work_end_to_end() {
             let Ran::Done(done) = Wasm::<Wasmtime>::close(session, c4).expect("close c4") else {
                 panic!("expected c4 closed");
             };
-            assert_eq!(done.bits(), Value::VOID.to_bits());
+            assert_eq!(done.bits(), VALUE_VOID);
             // Resuming a closed coroutine raises `not-pending`.
             let Ran::Raised(raised) = Wasm::<Wasmtime>::resume(session, c4, &[]).expect("resume dead c4") else {
                 panic!("expected not-pending raise");
@@ -1056,9 +1054,9 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
     assert_eq!(wasm_result, expected);
 }
 
-/// Proves that `Interface::by_slot` keeps `Export::inline` intact so `cp0` inlines cross-module calls to
+/// Proves that `cp0` inlines cross-module calls to
 /// Wasm-compiled prelude libraries (such as `+`, `-`, `*`, `<`, `car`, `cdr`, `cons`, `null?`, `map`), while still supporting
-/// first-class use of those same imports via `module-ref`. The libraries and programs compile inside the runtime
+/// first-class use of those same imports. The libraries and programs compile inside the runtime
 /// (`gc_load_module`), because `scheme/list` defines a procedural macro, which only the runtime runs. An inlined `cadr` shows as
 /// an `[inlined]` frame of `scheme/list` in the traceback of its fault.
 #[test]
@@ -1080,7 +1078,7 @@ fn wasm_inlines_cross_module_prelude_calls() {
         (sum-list (build 10 '()) 0)
     "#;
 
-    // Passing `+` as a first-class value to `foldl` still works via `module-ref`.
+    // Passing `+` as a first-class value to `foldl` still works.
     let first_class_src = r#"
         (require "scheme/core")
         (require "scheme/number")
@@ -1178,7 +1176,7 @@ fn load_module_in(
     let mut result = [0];
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
-    instance.call(Export::LoadModule, &[name_val, src_val, libraries, Value::FALSE.to_bits()], &mut result).expect("gc_load_module");
+    instance.call(Export::LoadModule, &[name_val, src_val, libraries, VALUE_FALSE], &mut result).expect("gc_load_module");
     if result[0] == ragwort_wasm_host::layout::ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("last_error");
@@ -1186,7 +1184,7 @@ fn load_module_in(
     }
     let pair = result[0];
     instance.call(Export::Car, &[pair], &mut result).expect("gc_car");
-    let ok = result[0] == Value::TRUE.to_bits();
+    let ok = result[0] == VALUE_TRUE;
     instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
     Ok((ok, result[0]))
 }
@@ -1292,7 +1290,7 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             let name = kept_string(session, "limited");
             let source = kept_string(session, "(+ 1 2)");
             session.instance().set_fuel(1_000).expect("set fuel");
-            let err = session.instance().call(Export::LoadModule, &[name, source, libraries, Value::FALSE.to_bits()], &mut result).unwrap_err();
+            let err = session.instance().call(Export::LoadModule, &[name, source, libraries, VALUE_FALSE], &mut result).unwrap_err();
             assert_eq!(err.kind, ragwort_wasm_host::TrapKind::OutOfFuel, "unexpected trap: {err}");
             assert_eq!(session.instance().fuel().expect("read fuel"), 0);
         })
@@ -1322,7 +1320,7 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             let source = kept_string(session, "(+ 3 4)");
             session.instance().set_epoch_deadline(1);
             engine.increment_epoch();
-            let err = session.instance().call(Export::LoadModule, &[name, source, libraries, Value::FALSE.to_bits()], &mut result).unwrap_err();
+            let err = session.instance().call(Export::LoadModule, &[name, source, libraries, VALUE_FALSE], &mut result).unwrap_err();
             assert_eq!(err.kind, ragwort_wasm_host::TrapKind::Interrupted, "unexpected trap: {err}");
         })
         .expect("a step");

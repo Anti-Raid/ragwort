@@ -11,11 +11,8 @@ wasmtime = { version = "51", default-features = false, features = ["cranelift", 
 ragwort-embedding-host = { path = "../../embedding/host" }
 
 [dev-dependencies]
-ragwort-common-types = { path = "../../../runtime/common/types", default-features = false }
 # The sources of Scheme's libraries, which the tests load.
 ragwort-embedding-modules = { path = "../../embedding/modules" }
-# The embedder tests compare what the runtime prints with what the VM's printer wrote (recorded in `tests/vm_recorded.rs`).
-ragwort-printer-scheme = { path = "../../../runtime/scheme/printer", default-features = false }
 # The typed host-call tests build the module that stands in for compiled code.
 wasm-encoder = { version = "0.264", default-features = false }
 

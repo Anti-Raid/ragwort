@@ -22,15 +22,16 @@ fn the_stamp_is_the_hash_of_the_facts_and_covers_each_one() {
         renamed[position].name.push('_');
         assert_ne!(hash(&stamp_bytes(&renamed)), stamp(), "the name of {}", facts[position].name);
     }
-    let intrinsics = i128::from(ragwort_common_intrinsics::index().hash());
+    let intrinsics = i128::from(Intrinsic::index_hash());
     assert!(facts.iter().any(|fact| fact.name == "intrinsics" && fact.value == intrinsics));
 }
 
 #[test]
 fn every_fact_has_its_own_name() {
-    let facts = facts();
+    let mut facts = facts();
+    facts.extend(intrinsic_facts());
     for (position, fact) in facts.iter().enumerate() {
-        assert!(!fact.name.is_empty() && !fact.name.contains(['"', '\\']), "{fact:?}");
+        assert!(!fact.name.is_empty() && !fact.name.contains(['"', '\\', ',', ':']), "{fact:?}");
         assert!(fact.name != "format" && fact.name != "stamp", "{fact:?}");
         for other in &facts[position + 1..] {
             assert_ne!(fact.name, other.name);
@@ -45,7 +46,8 @@ fn the_json_has_the_format_the_stamp_and_every_fact_in_order() {
     assert_eq!(lines.next(), Some("{"));
     assert_eq!(lines.next(), Some(format!("  \"format\": {JSON_FORMAT},").as_str()));
     assert_eq!(lines.next(), Some(format!("  \"stamp\": \"{:#018x}\",", stamp()).as_str()));
-    let facts = facts();
+    let mut facts = facts();
+    facts.extend(intrinsic_facts());
     for (position, fact) in facts.iter().enumerate() {
         let comma = if position + 1 < facts.len() {
             ","

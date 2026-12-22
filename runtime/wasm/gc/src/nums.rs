@@ -1,7 +1,7 @@
-//! Flonums and full numeric tower operations (`ragwort-common-num` in the arena).
+//! Flonums and exact integers (`ragwort-common-num` in the arena).
 
 use ragwort_common_types::gc::Value;
-use ragwort_common_types::num::{Complexes, Ints, Nums, Rationals};
+use ragwort_common_types::num::{Ints, Nums};
 
 use crate::{ERR_TYPE, OK, SMALL, code, room, set_last_error, with_arena_mut, with_mutation_u64};
 
@@ -36,26 +36,3 @@ pub fn num_from_i64(n: i64) -> u64 {
         Ok(int.value())
     })
 }
-
-pub fn make_ratio(num: u64, den: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        room(mc, SMALL)?;
-        let nums = Nums::new(mc);
-        let num = nums.integer(Value::from_bits(num)).ok_or(ERR_TYPE)?;
-        let den = nums.integer(Value::from_bits(den)).ok_or(ERR_TYPE)?;
-        let out = Rationals(&nums).from_parts(num, den).map_err(code)?;
-        Ok(out.value())
-    })
-}
-
-pub fn make_complex(re: u64, im: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        room(mc, SMALL)?;
-        let nums = Nums::new(mc);
-        let re = nums.real(Value::from_bits(re)).ok_or(ERR_TYPE)?;
-        let im = nums.real(Value::from_bits(im)).ok_or(ERR_TYPE)?;
-        let out = Complexes(&nums).rectangular(re, im).map_err(code)?;
-        Ok(out.value())
-    })
-}
-

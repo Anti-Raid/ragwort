@@ -478,7 +478,7 @@ impl FastPaths {
     }
 
     /// `gc_intrinsic`: pushes the result of intrinsic number `op` on the values in locals `args`, or the error sentinel. The
-    /// numbers come from the runtime's `IntrinsicIndex` (`ragwort_common_intrinsics`).
+    /// numbers are those of `ragwort_common_intrinsics::Intrinsic`.
     ///
     /// The arguments go at `sp` of the running segment, which keeps them through a collection in the call, and `sp` rises
     /// past them, with no call. The call lowers `sp` again. If the segment has no room, `gc_stack_grow` moves it first; if

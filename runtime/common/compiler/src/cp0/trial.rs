@@ -15,12 +15,10 @@
 use std::hash::Hash;
 use std::ops::Deref;
 
-use ragwort_common_front::module::{Import, interface};
 use ragwort_common_front::template::{Constant, Inline, Placer, Stored};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
-use ragwort_common_core::objects::Module;
 use ragwort_common_core::Request;
 use ragwort_common_intrinsics::Intrinsic;
 
@@ -344,21 +342,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let count = self.src[args].len();
         let source = match self.out[function] {
             Node::Quote(value) => Source::Import(*self.imports.get(&value.to_bits())?),
-            Node::Intrinsic(Prim::Intrinsic(Intrinsic::ModuleRef), operands) => {
-                let &[module, slot] = &self.out[operands] else { return None };
-                let (Node::Quote(module), Node::Quote(slot)) = (self.out[module], self.out[slot]) else { return None };
-                let module = module.downcast::<Module>(self.mc)?;
-                let slot = slot.as_fixnum().and_then(|slot| u32::try_from(slot).ok())?;
-                let interface = interface(self.mc, module)?;
-                if !interface.by_slot() {
-                    return None;
-                }
-                let (name, export) = interface.at_slot(slot)?;
-                if export.mutable {
-                    return None;
-                }
-                Source::Import(Import { module, export, name })
-            }
             Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), _) => {
                 if self.unit?.struct_call(slot, count).is_some() {
                     return Some((Source::Struct(slot), 0));
@@ -424,11 +407,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 } else {
                     Symbols::of_arena(self.mc).ok().and_then(|symbols| symbols.intern_str(&Strings::new(self.mc), import.name).ok()).map(|symbol| symbol.value(self.mc))
                 };
-                let who = match procedure {
-                    Some(procedure) => Who::Value(procedure.to_bits()),
-                    None => Who::Import(Value::object(self.mc, import.module).to_bits(), import.export.slot),
-                };
-                (inline, procedure, Origin::Import(import), false, who, name)
+                (inline, Some(procedure), Origin::Import(import), false, Who::Value(procedure.to_bits()), name)
             }
             Source::Own(slot) => {
                 let Some((unit, own)) = unit.and_then(|unit| Some((unit, unit.own_template(slot, count)?))) else {

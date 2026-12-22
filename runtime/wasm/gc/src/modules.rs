@@ -3,30 +3,11 @@
 
 use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_types::gc::Value;
-use ragwort_common_types::vector::{AnyVector, Vectors};
+use ragwort_common_types::vector::Vectors;
 use ragwort_wasm_compiler::codegen::ProgramValue;
 use ragwort_wasm_layout::{PROGRAM_CODE_HEADER, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE, PROGRAM_CONSTANTS};
 
 use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL, code, report_i32, room, with_arena_mut, with_mutation_i32, with_mutation_u64};
-
-/// Makes a module named `name` (a symbol, or anything for none) whose variables are the items of the vector `items`.
-/// Spends a unit of work per variable.
-pub fn make_module(name: u64, items: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        let items = AnyVector::of(Value::from_bits(items)).ok_or(ERR_TYPE)?;
-        let len = items.len(mc);
-        room(mc, len.saturating_mul(16) + 4 * SMALL)?;
-        mc.spend_work(len as u64).map_err(code)?;
-        let names = Vectors::new(mc).immutable_from_slice(&vec![Value::FALSE; len]).map_err(code)?.value(mc);
-        let interface: Box<dyn std::any::Any> = Box::new(());
-        let module = Module::new(mc, Value::from_bits(name), names, mc.frozen(interface).map_err(code)?, len, Value::UNDEFINED).map_err(code)?;
-        let variables = module.items(mc);
-        for index in 0..len {
-            variables.set(mc, index, items.get(mc, index).unwrap_or(Value::UNDEFINED));
-        }
-        Ok(Value::object(mc, module))
-    })
-}
 
 /// Makes the program vector of the program value `program`, code that a compile in this runtime made, for the module `module`:
 /// the module, then the values of the constants as they are. Fails with `ERR_TYPE` if `program` is no program value or `module`

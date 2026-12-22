@@ -797,7 +797,7 @@ pub enum Intrinsic {
     /// `(set-box! b x)`: mutates box `b` to store value `x`, returning `#<void>`.
     #[op("set-box!", 2, TRUTHY, needs_first = Kinds::of(Kind::Box))] SetBox,
     /// `(module-ref m k)`: retrieves exported variable `k` from [`objects::Module`](crate::objects::Module) `m`, or raises
-    /// [`Fault::Unbound`](crate::Fault::Unbound) if undefined (used when referencing exported mutable bindings and `by_slot`
-    /// modules across module boundaries). Flagged as [compiler-only](Intrinsic::is_compiler_only).
+    /// [`Fault::Unbound`](crate::Fault::Unbound) if undefined (used when referencing exported mutable bindings
+    /// across module boundaries). Flagged as [compiler-only](Intrinsic::is_compiler_only).
     #[op("module-ref", 2, COMPILER_ONLY)] ModuleRef,
 }

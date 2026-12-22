@@ -112,7 +112,7 @@ pub(crate) fn as_inline_flonum(bits: u64) -> Option<f64> {
     Some(f64::from_bits((bits & !FLONUM_MASK | (2 - below)).rotate_right(FLONUM_ROTATE)))
 }
 
-/// Returns the number of the kind of `bits`, as `gc_kind_of` does, from the bits alone.
+/// Returns the number of the kind of `bits`, as the runtime gives it, from the bits alone.
 pub(crate) fn kind_of(bits: u64) -> u8 {
     if bits & FIXNUM_MASK == 0 {
         return KIND_OF_CLASS_FIXNUM;

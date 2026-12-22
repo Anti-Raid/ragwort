@@ -1,82 +1,26 @@
-use super::{IntrinsicIndex, SECTION};
-use crate::{Intrinsic, ValueFns};
+use crate::{Def, Intrinsic, ValueFns};
 use ragwort_common_core::arity::{ExpectedArity, Shape};
 use ragwort_common_core::kind::Kind;
 
-/// Returns the index of three intrinsics, small enough to try every cut of its bytes.
-fn small() -> IntrinsicIndex {
-    let mut index = IntrinsicIndex::current();
-    let mut kept = Vec::new();
-    for intrinsic in [Intrinsic::Car, Intrinsic::IsPair, Intrinsic::MakeTableOf] {
-        kept.push(index.ops[usize::from(intrinsic.to_u16())].clone());
-    }
-    index.ops = kept;
-    index
+/// Returns the bytes that the hash covers for `def`.
+fn bytes_of(def: &Def) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    def.write(&mut bytes);
+    bytes
 }
 
 #[test]
-fn an_index_reads_back_what_it_wrote() {
-    let index = IntrinsicIndex::current();
-    let parsed = IntrinsicIndex::parse(&index.to_bytes()).expect("parses");
-    assert_eq!(parsed, index);
-    assert_eq!(index.find("+"), Some(Intrinsic::Add.to_u16()));
-    assert_eq!(index.find("no-such-op"), None);
-    let integer = &parsed.ops[usize::from(Intrinsic::IsExactInteger.to_u16())];
-    assert_eq!(integer.test.and_then(|test| test.within), Some(Intrinsic::IsInteger.to_u16()));
-    let table = &parsed.ops[usize::from(Intrinsic::MakeTableOf.to_u16())];
-    assert_eq!(table.arity, Shape::EVEN);
-}
-
-#[test]
-fn other_bytes_are_refused() {
-    let bytes = small().to_bytes();
-    let mut magic = bytes.clone();
-    magic[0] = b'x';
-    assert_eq!(IntrinsicIndex::parse(&magic), None);
-    let mut format = bytes.clone();
-    format[4] = 2;
-    assert_eq!(IntrinsicIndex::parse(&format), None);
-    for end in 0..bytes.len() {
-        assert_eq!(IntrinsicIndex::parse(&bytes[..end]), None, "{end}");
+fn the_hashed_bytes_tell_the_intrinsics_apart() {
+    let mut seen = std::collections::HashSet::new();
+    for intrinsic in Intrinsic::ALL {
+        assert!(seen.insert(bytes_of(intrinsic.def())), "{}", intrinsic.def().name);
     }
-    let mut longer = bytes;
-    longer.push(0);
-    assert_eq!(IntrinsicIndex::parse(&longer), None);
-}
-
-/// Appends a custom section named `name` holding `content`. The runtime's sections are written by `ragwort-wasm-tools`.
-fn append_custom_section(module: &mut Vec<u8>, name: &str, content: &[u8]) {
-    let mut section = Vec::new();
-    leb(&mut section, name.len() as u32);
-    section.extend(name.as_bytes());
-    section.extend(content);
-    module.push(0);
-    leb(module, section.len() as u32);
-    module.extend(section);
-}
-
-fn leb(bytes: &mut Vec<u8>, mut value: u32) {
-    loop {
-        let byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value == 0 {
-            bytes.push(byte);
-            return;
-        }
-        bytes.push(byte | 0x80);
-    }
-}
-
-#[test]
-fn the_index_is_found_among_other_sections() {
-    let index = small();
-    let mut module = b"\0asm\x01\0\0\0".to_vec();
-    append_custom_section(&mut module, "other", b"abc");
-    append_custom_section(&mut module, SECTION, &index.to_bytes());
-    assert_eq!(IntrinsicIndex::from_module(&module), Some(index));
-    let mut without = b"\0asm\x01\0\0\0".to_vec();
-    append_custom_section(&mut without, SECTION.trim_end_matches('s'), b"abc");
-    assert_eq!(IntrinsicIndex::from_module(&without), None);
+    // The predicate that `exact-integer?` is within comes last, by its number.
+    let integer = bytes_of(Intrinsic::IsExactInteger.def());
+    assert!(integer.ends_with(&Intrinsic::IsInteger.to_u16().to_le_bytes()));
+    let table = bytes_of(Intrinsic::MakeTableOf.def());
+    let name = Intrinsic::MakeTableOf.def().name;
+    assert_eq!(table[4 + name.len()..][..8], Shape::EVEN.to_le_bytes());
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 use ragwort_embedding_host::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
 use ragwort_embedding_host::{ExpectedArity, Fault};
-use ragwort_common_types::gc::Value;
+use ragwort_wasm_host::layout::{VALUE_NULL, VALUE_TRUE, WINDOW_SP};
 use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_MODULE, HOST_RAISE, HOST_VALUE, HostDispatch, WasmHostLib, WasmRuntime, WasmSession};
 use wasm_encoder::{CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, ImportSection, Module, TypeSection, ValType};
 use wasmtime::Val;
@@ -309,6 +309,25 @@ fn call_by_number(instance: &mut WasmtimeInstance, caller: wasmtime::Instance, i
     (status, u64::from_le_bytes(word))
 }
 
+/// Returns the number of the intrinsic `name`, from the layout JSON next to the asset.
+fn intrinsic_number(name: &str) -> i32 {
+    let json = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.layout.json"));
+    let key = format!("\"intrinsic.{name}.number\": ");
+    let (_, rest) = json.split_once(&key).expect("the intrinsic");
+    let (number, _) = rest.split_once(',').expect("the next key");
+    number.parse().expect("a number")
+}
+
+/// Runs the intrinsic `name` of the runtime on `argument`, stored at `sp`.
+fn intrinsic(instance: &mut WasmtimeInstance, name: &str, argument: u64) -> u64 {
+    let window = runtime_export(instance, Export::StackWindow, &[]) as u32;
+    let (_, _, sp) = window_fields(instance, window);
+    instance.write(sp, &argument.to_le_bytes()).expect("the argument is stored");
+    instance.write(window + WINDOW_SP, &(sp + 8).to_le_bytes()).expect("sp is set");
+    let run = runtime_func::<(i32, i32), i64>(instance, "gc_intrinsic");
+    run.call(&mut instance.store, (intrinsic_number(name), 1)).expect("the intrinsic returns") as u64
+}
+
 fn runtime_export(instance: &mut WasmtimeInstance, export: Export, args: &[u64]) -> u64 {
     let mut results = [0; 2];
     instance.call(export, args, &mut results).expect("the export returns");
@@ -327,10 +346,6 @@ fn runtime_func<P: wasmtime::WasmParams, R: wasmtime::WasmResults>(instance: &mu
     let export = instance.linker.borrow().get(&mut instance.store, "gc", name).expect(name);
     let func = export.into_func().expect(name);
     func.typed::<P, R>(&instance.store).expect(name)
-}
-
-fn fixnum(number: i64) -> u64 {
-    Value::fixnum(number).expect("a fixnum").to_bits()
 }
 
 #[test]
@@ -373,7 +388,7 @@ fn typed_imports_return_raises_and_tail_calls_as_their_status() {
         });
         assert_eq!(items.expect("a list"), vec![five]);
         // An argument of the wrong type faults, and the fault waits in the state.
-        assert_eq!(call(session.instance(), caller, "take1", &[Value::NULL.to_bits()]), (HOST_FAULT, 0, 0));
+        assert_eq!(call(session.instance(), caller, "take1", &[VALUE_NULL]), (HOST_FAULT, 0, 0));
     });
     let fault = linked.runtime.state().borrow_mut().take_fault();
     assert!(matches!(fault, Some(Fault::WrongArgument(_))), "{fault:?}");
@@ -414,12 +429,11 @@ fn a_host_call_allocates_past_the_arena_and_keeps_what_it_holds() {
         for by_number in [false, true] {
             let instance = session.instance();
             let majors = runtime_func::<(), i64>(instance, "gc_majors");
-            let weak_get = runtime_func::<i64, i64>(instance, "gc_weak_get");
             let before = majors.call(&mut instance.store, ()).expect("the count");
             // The pair is held only by the call's argument. A weak reference in a root slot tells whether it died.
             let pair = runtime_export(instance, Export::Cons, &[fixnum(1), fixnum(2)]);
-            let weak = runtime_func::<i64, i64>(instance, "gc_make_weak").call(&mut instance.store, pair as i64).expect("a weak reference");
-            let handle = session.with_cx(|cx| HostCx::root(cx, cx.value_from_bits(weak as u64))).expect("a root");
+            let weak = intrinsic(instance, "make-weak", pair);
+            let handle = session.with_cx(|cx| HostCx::root(cx, cx.value_from_bits(weak))).expect("a root");
             let instance = session.instance();
             let list = if by_number {
                 let (status, list) = call_by_number(instance, caller, CHURN, &[pair, fixnum(KILOBYTES)]);
@@ -433,9 +447,11 @@ fn a_host_call_allocates_past_the_arena_and_keeps_what_it_holds() {
             };
             // Each collection frees about an arena of garbage, which the next strings reuse.
             assert!(majors.call(&mut instance.store, ()).expect("the count") >= before + 2, "collections ran in the call");
+            // `gc_intrinsic` may collect before it runs, so a root slot holds the list, with the pair in it.
+            let _list_root = session.with_cx(|cx| HostCx::root(cx, cx.value_from_bits(list))).expect("a root");
             let weak = session.with_cx(|cx| HostCx::root_value(cx, &handle)).expect("the root").bits();
             let instance = session.instance();
-            assert_eq!(weak_get.call(&mut instance.store, weak as i64).expect("the target") as u64, pair, "the argument lived");
+            assert_eq!(intrinsic(instance, "weak/upgrade", weak), pair, "the argument lived");
             let texts = session.with_cx(|cx| {
                 let items = HostCx::list_items(cx, cx.value_from_bits(list))?.ok_or(Fault::WrongType)?;
                 assert_eq!(items[0].bits(), pair);
@@ -486,7 +502,7 @@ fn a_value_made_before_an_export_call_that_collects_survives() {
         let before = majors.call(&mut instance.store, ()).expect("the count");
         // 40 MB of lists in a 16 MB arena.
         let (status, kept, _) = call(instance, caller, "lists-after", &[fixnum(40 << 10)]);
-        assert_eq!((status, kept), (HOST_VALUE, Value::TRUE.to_bits()));
+        assert_eq!((status, kept), (HOST_VALUE, VALUE_TRUE));
         assert!(majors.call(&mut instance.store, ()).expect("the count") > before, "collections ran in the call");
     });
 }
@@ -509,8 +525,8 @@ fn a_value_read_directly_survives_an_allocation_that_collects() {
         let (table, key, text) = made.expect("the table");
         // A weak reference in a root slot tells whether the string died.
         let instance = session.instance();
-        let weak = runtime_func::<i64, i64>(instance, "gc_make_weak").call(&mut instance.store, text as i64).expect("a weak reference");
-        let weak = session.with_cx(|cx| HostCx::root(cx, cx.value_from_bits(weak as u64))).expect("a root");
+        let weak = intrinsic(instance, "make-weak", text);
+        let weak = session.with_cx(|cx| HostCx::root(cx, cx.value_from_bits(weak))).expect("a root");
         (table, key, weak)
     });
     let (table, key, weak) = kept;
@@ -519,14 +535,18 @@ fn a_value_read_directly_survives_an_allocation_that_collects() {
         let key = session.with_cx(|cx| HostCx::root_value(cx, &key)).expect("the key").bits();
         let weak = session.with_cx(|cx| HostCx::root_value(cx, &weak)).expect("the weak reference").bits();
         let instance = session.instance();
-        let weak_get = runtime_func::<i64, i64>(instance, "gc_weak_get");
-        let text = weak_get.call(&mut instance.store, weak as i64).expect("the target") as u64;
+        let text = intrinsic(instance, "weak/upgrade", weak);
         let majors = runtime_func::<(), i64>(instance, "gc_majors");
         let before = majors.call(&mut instance.store, ()).expect("the count");
         let (status, read, _) = call(instance, caller, "read-then-churn", &[table, key, fixnum(40 << 10)]);
         assert_eq!(status, HOST_VALUE);
         assert!(majors.call(&mut instance.store, ()).expect("the count") > before, "collections ran in the call");
-        assert_eq!(weak_get.call(&mut instance.store, weak as i64).expect("the target") as u64, text, "the value lived");
+        // `gc_intrinsic` may collect before it runs, so root slots hold both strings from here on. If the string of the table died
+        // in the call, the weak reference is empty already.
+        let _text_root = session.with_cx(|cx| HostCx::root(cx, cx.value_from_bits(text))).expect("a root");
+        let _read_root = session.with_cx(|cx| HostCx::root(cx, cx.value_from_bits(read))).expect("a root");
+        let instance = session.instance();
+        assert_eq!(intrinsic(instance, "weak/upgrade", weak), text, "the value lived");
         let read = session.with_cx(|cx| HostCx::as_string(cx, cx.value_from_bits(read)));
         assert_eq!(read.expect("a read").as_deref(), Some(BEFORE));
     });

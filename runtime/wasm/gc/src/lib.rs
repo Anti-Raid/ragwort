@@ -8,7 +8,6 @@
 //! exists) and record a status code readable via [`last_error`].
 
 mod abi;
-pub mod builders;
 pub mod calls;
 pub mod collections;
 pub mod compile;
@@ -20,8 +19,6 @@ pub mod intrinsics;
 pub mod modules;
 pub mod nums;
 pub mod print;
-pub mod syntax;
-pub mod weak;
 
 pub use abi::{EXPORTS, Returns, Signature};
 
@@ -32,7 +29,6 @@ use ragwort_common_types::Error;
 use ragwort_common_types::gc::{Arena, Mutation, OutOfMemory, OutOfWork, Value};
 use ragwort_common_types::table::TableError;
 use ragwort_common_core::Fault;
-use ragwort_common_core::kind::Kind;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 
@@ -45,7 +41,7 @@ pub use ragwort_wasm_layout::{
 /// step and runs it again, so no export returns it.
 pub(crate) const ERR_NEEDS_COLLECTION: i32 = 9;
 
-/// The most value arguments that an export takes. `gc_make_struct_type` takes six.
+/// The most value arguments that an export takes. `gc_load_module` takes four.
 const HELD_MAX: usize = 8;
 
 /// Bytes assumed for an allocation of a small object.
@@ -432,23 +428,6 @@ pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Va
     })
 }
 
-/// Runs `f` on the first `len` bytes of the scratch buffer, as [`with_mutation_u64`] runs an operation. The bytes are copied
-/// first, so a run again after a collection reads the same ones.
-pub(crate) fn with_scratch_u64(len: u32, f: impl for<'gc> Fn(&Mutation<'gc>, &[u8]) -> Result<Value<'gc>, i32>) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let Some(bytes) = rt.scratch.get(..len as usize).map(<[u8]>::to_vec) else {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        };
-        let mut res = rt.arena.mutate(|mc| paid(mc, f(mc, &bytes).map(Value::to_bits)));
-        if res == Err(ERR_NEEDS_COLLECTION) {
-            res = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| paid(mc, f(mc, &bytes).map(Value::to_bits))));
-        }
-        rt.pause_if_due();
-        report_u64(res)
-    })
-}
-
 /// Returns `res` once the host texts that the operation read are paid for. See [`hosted::settle_work`].
 pub(crate) fn paid<T>(mc: &Mutation<'_>, res: Result<T, i32>) -> Result<T, i32> {
     hosted::settle_work(mc)?;
@@ -589,23 +568,6 @@ const _: () = {
     assert!(ragwort_wasm_layout::ALLOC_BYTES == 12);
 };
 
-static INDEX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-
-fn index() -> &'static [u8] {
-    INDEX.get_or_init(|| ragwort_common_intrinsics::index().to_bytes())
-}
-
-/// Returns the byte address of the index of the intrinsics ([`ragwort_common_intrinsics::IntrinsicIndex`]).
-/// Works before `gc_init`.
-pub fn intrinsic_index() -> u32 {
-    index().as_ptr() as usize as u32
-}
-
-/// Returns the length in bytes of the index of the intrinsics.
-pub fn intrinsic_index_len() -> u32 {
-    index().len() as u32
-}
-
 static SUPPORT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 /// The host instantiates these bytes, so it needs no code generator of its own.
@@ -628,13 +590,6 @@ pub fn support_module_len() -> u32 {
 /// it was built with before it reads any object, and the host does before it uses the runtime.
 pub fn layout_stamp() -> u64 {
     ragwort_wasm_layout::stamp()
-}
-
-/// Returns the number of the kind of `bits` ([`ragwort_common_core::kind::Kind::of_in`]). Reads only the bits, so it works
-/// before `gc_init` and sets no error.
-/// Object kinds come from [`KINDS`].
-pub fn kind_of(bits: u64) -> i32 {
-    i32::from(Kind::of_in(Value::from_bits(bits), &KINDS).number())
 }
 
 /// Drops the current GC arena, releasing its backing memory. Fails with [`ERR_BUSY`] while an export that calls the host
@@ -856,32 +811,6 @@ pub fn trim() -> i32 {
     })
 }
 
-/// Reads root slot `index`. Returns [`ERROR_SENTINEL`] if uninitialized or out of bounds. The host reads the slots in
-/// place through [`root_window`]; this call is for code that has no view of the memory.
-pub fn get_root(index: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let found = rt.arena.mutate(|mc| mc.host_root(index as usize).map(Value::to_bits));
-        let Some(bits) = found else {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        };
-        set_last_error(OK);
-        bits
-    })
-}
-
-/// Writes `bits` into root slot `index`.
-pub fn set_root(index: u32, bits: u64) -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        if !rt.arena.mutate(|mc| mc.set_host_root(index as usize, Value::from_bits(bits))) {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return -ERR_OUT_OF_BOUNDS;
-        }
-        set_last_error(OK);
-        OK
-    })
-}
-
 /// Returns the address of the `RootWindow` (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`; the
 /// slots it shows move when they grow.
 pub fn root_window() -> u32 {
@@ -1057,84 +986,6 @@ pub fn intern_from_scratch(len: u32) -> u64 {
     })
 }
 
-/// Interns the UTF-8 keyword name currently in the first `len` bytes of the scratch buffer and
-/// returns its tagged `Keyword` value.
-pub fn keyword_from_scratch(len: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let len = len as usize;
-        if len > rt.scratch.len() {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        }
-        let mut ready = rt.ready_scratch(len);
-        if ready == Err(ERR_NEEDS_COLLECTION) {
-            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
-        }
-        if let Err(status) = ready {
-            set_last_error(status);
-            return ERROR_SENTINEL;
-        }
-        let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
-            set_last_error(ERR_INVALID_ARG);
-            return ERROR_SENTINEL;
-        };
-        let res = rt.arena.mutate(|mc| {
-            let symbols = Symbols::of_arena(mc).map_err(code)?;
-            let sym = symbols.intern_str(&Strings::new(mc), text).map_err(code)?;
-            let kw = symbols.keyword(mc, sym).map_err(code)?;
-            Ok::<u64, i32>(kw.value(mc).to_bits())
-        });
-        match res {
-            Ok(bits) => {
-                set_last_error(OK);
-                bits
-            }
-            Err(code) => {
-                set_last_error(code);
-                ERROR_SENTINEL
-            }
-        }
-    })
-}
-
-/// Makes an uninterned symbol whose name is the UTF-8 text in the first `len` bytes of the scratch buffer.
-pub fn uninterned_from_scratch(len: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let len = len as usize;
-        if len > rt.scratch.len() {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        }
-        let mut ready = rt.ready_scratch(len);
-        if ready == Err(ERR_NEEDS_COLLECTION) {
-            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(len));
-        }
-        if let Err(status) = ready {
-            set_last_error(status);
-            return ERROR_SENTINEL;
-        }
-        let Ok(text) = std::str::from_utf8(&rt.scratch[..len]) else {
-            set_last_error(ERR_INVALID_ARG);
-            return ERROR_SENTINEL;
-        };
-        let res = rt.arena.mutate(|mc| {
-            let symbols = Symbols::of_arena(mc).map_err(code)?;
-            let sym = symbols.unique_str(&Strings::new(mc), text).map_err(code)?;
-            Ok::<u64, i32>(sym.value(mc).to_bits())
-        });
-        match res {
-            Ok(bits) => {
-                set_last_error(OK);
-                bits
-            }
-            Err(code) => {
-                set_last_error(code);
-                ERROR_SENTINEL
-            }
-        }
-    })
-}
-
 /// Makes a bytevector (immutable when `immutable != 0`, mutable otherwise) from the first `len` bytes of the scratch
 /// buffer.
 pub fn bytevector_from_scratch(len: u32, immutable: u32) -> u64 {
@@ -1175,47 +1026,6 @@ pub fn bytevector_from_scratch(len: u32, immutable: u32) -> u64 {
     })
 }
 
-/// Makes an exact integer from `limbs` little-endian `u64` magnitude limbs in the scratch buffer (negative when
-/// `negative != 0`). Normalizes leading zero limbs and returns a fixnum if it fits.
-pub fn big_from_scratch(limbs: u32, negative: u32) -> u64 {
-    with_arena_mut(ERROR_SENTINEL, |rt| {
-        let Some(bytes_len) = (limbs as usize).checked_mul(8) else {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        };
-        if bytes_len > rt.scratch.len() {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return ERROR_SENTINEL;
-        }
-        let mut ready = rt.ready_scratch(bytes_len);
-        if ready == Err(ERR_NEEDS_COLLECTION) {
-            ready = rt.collect_for_call().and_then(|()| rt.ready_scratch(bytes_len));
-        }
-        if let Err(status) = ready {
-            set_last_error(status);
-            return ERROR_SENTINEL;
-        }
-        let (chunks, _) = rt.scratch[..bytes_len].as_chunks::<8>();
-        let cells: Vec<std::cell::Cell<u64>> = chunks.iter().map(|chunk| std::cell::Cell::new(u64::from_le_bytes(*chunk))).collect();
-        let res = rt.arena.mutate(|mc| {
-            let nums = ragwort_common_types::num::Nums::new(mc);
-            let digits = ragwort_common_types::num::bigint::Digits::new(&cells);
-            let made = ragwort_common_types::num::Ints(&nums).from_digits(negative != 0, digits).map_err(code)?;
-            Ok::<u64, i32>(made.value().to_bits())
-        });
-        match res {
-            Ok(bits) => {
-                set_last_error(OK);
-                bits
-            }
-            Err(code) => {
-                set_last_error(code);
-                ERROR_SENTINEL
-            }
-        }
-    })
-}
-
 /// Applies the GC write barrier after emitted Wasm directly stores `value` at word
 /// `owner_index + slot_offset` inside `owner`.
 pub fn write_barrier(owner: u64, slot_offset: u32, value: u64) -> i32 {
@@ -1225,14 +1035,9 @@ pub fn write_barrier(owner: u64, slot_offset: u32, value: u64) -> i32 {
     })
 }
 
-/// Returns the object type tag embedded in `bits` (`0..=65535`), or `-1` if `bits` is not an
-/// object reference. Useful for emitted Wasm inline header/tag checks.
-pub fn object_tag(bits: u64) -> i32 {
-    match Value::from_bits(bits).object_parts() {
-        Some((tag, _)) => i32::from(tag),
-        None => -1,
-    }
-}
+#[cfg(test)]
+#[path = "tests/abi.rs"]
+mod test_abi;
 
 #[cfg(test)]
 #[path = "tests/gc.rs"]

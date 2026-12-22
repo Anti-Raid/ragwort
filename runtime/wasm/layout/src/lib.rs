@@ -10,8 +10,10 @@ pub use ragwort_common_core::layout::*;
 
 use std::sync::OnceLock;
 
+use ragwort_common_core::arity::Shape;
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::objects::Common;
+use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::Value;
 
 #[cfg(test)]
@@ -961,7 +963,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_status.yield", HOST_YIELD);
     facts.add("host_status.fault", HOST_FAULT);
     // Code names intrinsics by number.
-    facts.add("intrinsics", ragwort_common_intrinsics::index().hash());
+    facts.add("intrinsics", Intrinsic::index_hash());
     // The kinds: their numbers, and the kind of each value as `Kind::of_in` gives it, so a change to it changes the stamp.
     facts.add("kind_names", kind_names());
     for &kind in Kind::ALL {
@@ -978,6 +980,30 @@ pub fn facts() -> Vec<Fact> {
     facts.add("kind_constants", KIND_CONSTANTS);
     for id in 0..=KIND_CONSTANTS {
         facts.add(&format!("kind_of_constant.{id}"), kind_of_constant(id).number());
+    }
+    facts.0
+}
+
+/// Returns what a host needs to call each intrinsic through `gc_intrinsic`: `intrinsic.<name>.number`, and the numbers of
+/// arguments it takes. [`layout_json`] writes these facts after those of [`facts`]. The stamp covers them through the hash in
+/// the fact `intrinsics`.
+///
+/// `args_max` is -1 if there is no maximum. `args_even` is 1, and present, only if the count must be even.
+pub fn intrinsic_facts() -> Vec<Fact> {
+    let mut facts = Facts::default();
+    for intrinsic in Intrinsic::ALL {
+        let def = intrinsic.def();
+        let shape = Shape::of(def.arity);
+        facts.add(&format!("intrinsic.{}.number", def.name), intrinsic.to_u16());
+        facts.add(&format!("intrinsic.{}.args_min", def.name), shape.required);
+        if shape.rest {
+            facts.add(&format!("intrinsic.{}.args_max", def.name), -1);
+        } else {
+            facts.add(&format!("intrinsic.{}.args_max", def.name), shape.required + shape.optional);
+        }
+        if def.arity == Shape::EVEN {
+            facts.add(&format!("intrinsic.{}.args_even", def.name), 1);
+        }
     }
     facts.0
 }
@@ -1002,11 +1028,11 @@ fn snake_case(name: &str) -> String {
 const JSON_SAFE: i128 = (1 << 53) - 1;
 
 /// Returns the layout as JSON, for a host or compiler that cannot use this crate: a flat object with `format`
-/// ([`JSON_FORMAT`]), `stamp`, and one key per fact in [`facts`] order. A value that JavaScript's numbers hold exactly is a
+/// ([`JSON_FORMAT`]), `stamp`, and one key per fact in [`facts`] order, then in [`intrinsic_facts`] order. A value that JavaScript's numbers hold exactly is a
 /// number; a larger one, and the stamp, are strings of their 64 bits in hex, for `BigInt`. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.6.
 pub fn layout_json() -> String {
     let mut json = format!("{{\n  \"format\": {JSON_FORMAT},\n  \"stamp\": \"{:#018x}\"", stamp());
-    for fact in facts() {
+    for fact in facts().into_iter().chain(intrinsic_facts()) {
         if (-JSON_SAFE..=JSON_SAFE).contains(&fact.value) {
             json.push_str(&format!(",\n  \"{}\": {}", fact.name, fact.value));
         } else {

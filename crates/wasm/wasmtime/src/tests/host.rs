@@ -1,8 +1,7 @@
 //! Host calls on the wasm runtime under wasmtime. The calls are those of the VM's tests (`scheme/base/src/tests/module_tests/hosts.rs`), and
 //! they give the same results. A small module stands in for compiled code: it calls the import `ragwort.host_call`.
 
-use ragwort_common_types::external::ExternalKind;
-use ragwort_common_types::gc::Value;
+use ragwort_embedding_host::ExternalKind;
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::{HostCx, HostLibrary, Reply, host_call};
 use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispatch, Wasm, WasmHostLib, WasmRuntime, WasmSession, WasmValue};
@@ -187,7 +186,7 @@ impl<'gc> Step<'_, '_, 'gc> {
 
     /// Returns the fixnum `number`.
     fn fixnum(&mut self, number: i64) -> WasmValue<'gc> {
-        self.session.with_cx(|cx| cx.value_from_bits(fixnum_bits(number)))
+        self.session.with_cx(|cx| cx.value_from_bits(fixnum(number)))
     }
 }
 
@@ -204,11 +203,6 @@ fn stack_window(instance: &mut WasmtimeInstance, window: u32) -> (u32, u32, u32)
     instance.read(window, &mut fields).expect("the stack window");
     let (halves, _) = fields.as_chunks::<4>();
     (u32::from_le_bytes(halves[0]), u32::from_le_bytes(halves[1]), u32::from_le_bytes(halves[2]))
-}
-
-/// Returns the bits of the fixnum `number`.
-fn fixnum_bits(number: i64) -> u64 {
-    Value::fixnum(number).expect("a fixnum").to_bits()
 }
 
 #[test]
@@ -262,7 +256,7 @@ fn immediates_and_boxed_numbers_go_both_ways() {
             assert_eq!(cx.as_char(items[2]), Some('λ'));
             assert_eq!(cx.as_boolean(items[3]), Some(true));
             let bignum = cx.integer(big).expect("a bignum");
-            assert!(Value::from_bits(bignum.bits()).as_fixnum().is_none());
+            assert!(as_fixnum(bignum.bits()).is_none());
         });
     });
 }
@@ -369,7 +363,7 @@ fn a_reply_that_does_not_fit_grows_the_segment() {
         let filler = ((end - sp) / 8 - 1) as usize;
         let mut stored = Vec::new();
         for number in 0..filler {
-            stored.extend(fixnum_bits(number as i64).to_le_bytes());
+            stored.extend(fixnum(number as i64).to_le_bytes());
         }
         instance.write(sp, &stored).expect("the filler is stored");
         instance.write(window + 8, &(sp + stored.len() as u32).to_le_bytes()).expect("sp is set");
@@ -382,7 +376,7 @@ fn a_reply_that_does_not_fit_grows_the_segment() {
         for number in 0..filler {
             let mut word = [0; 8];
             instance.read(base + (start + number as u32) * 8, &mut word).expect("a slot");
-            assert_eq!(u64::from_le_bytes(word), fixnum_bits(number as i64), "the growth kept slot {number}");
+            assert_eq!(u64::from_le_bytes(word), fixnum(number as i64), "the growth kept slot {number}");
         }
         assert_eq!(top, base + (start + filler as u32) * 8);
         instance.write(window + 8, &(base + start * 8).to_le_bytes()).expect("sp is set");

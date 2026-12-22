@@ -29,6 +29,8 @@ Compiled code writes the four values with no barrier: the runtime keeps them in 
 | `CORO_SUSPENDED` | `2` | Yielded via `gc_coroutine_suspend`. |
 | `CORO_DEAD` | `3` | Its body returned normally (or was unwound by `gc_unwind_run`). |
 | `CORO_FAILED` | `4` | An uncaught raise left it. |
+| `CORO_CLOSING` | `5` | Closing: it runs its `after` thunks (4.17). |
+| `CORO_WAITING` | `6` | Waits with its chain for the host, after a host yield (4.17). |
 
 **Compiled-code contract:**
 - Each slot is 8 bytes (`u64` `Value`). Check `sp + needed > end` before writing and call `gc_stack_grow(slots)` if needed. `gc_stack_grow` never collects, so values held in Wasm locals survive it.
@@ -71,7 +73,7 @@ The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code
 
 **Collections.** The call asks for room for a small allocation before it runs, and collects first when the arena needs it. The operation itself never asks, so one call that allocates a lot can draw on the reserve; the next call asks for what it took.
 
-**Index.** A compiler finds numbers in the index of intrinsics: the `ragwort.intrinsics` custom section of the runtime module, or the same bytes at `gc_intrinsic_index()`. `ragwort_common_intrinsics::IntrinsicIndex` reads and writes the format (format 3). It lists the intrinsics in the order of their numbers, with each one's name, encoded arity, traits, and the kind facts a compiler may use (`returns`, `makes`, `needs`, `test`). An arity of `Shape::EVEN` means an even count. The layout stamp (4.6) covers the index's hash.
+**Index.** The layout JSON (4.6) gives the number and the arity of each intrinsic: `intrinsic.<name>.number`, `intrinsic.<name>.args_min` and `intrinsic.<name>.args_max` (`-1` for no maximum), and `intrinsic.<name>.args_even` (`1`) if the count must be even. The layout stamp covers them.
 
 ### 4.15 Continuation records and the calling convention
 

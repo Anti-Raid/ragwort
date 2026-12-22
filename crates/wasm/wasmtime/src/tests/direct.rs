@@ -3,8 +3,7 @@
 
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::{HostCx, HostOut, HostTable, Key};
-use ragwort_common_types::gc::Value;
-use ragwort_common_types::layout::{INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, TYPE_MASK, VECTOR};
+use ragwort_wasm_host::layout::{INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VALUE_FALSE, VALUE_NULL, VECTOR};
 use ragwort_wasm_host::{HostDispatch, WasmCx, WasmRuntime, WasmSession};
 
 use super::*;
@@ -75,7 +74,7 @@ fn make(cx: &mut WasmCx<'_, '_>) -> Result<Made, Fault> {
         keys.push(cx.integer(number)?.bits());
     }
     keys.push(strings[1]);
-    let first = Value::fixnum(1).ok_or(Fault::Malformed)?.to_bits();
+    let first = fixnum(1);
     let item = cx.value_from_bits(strings[2]);
     let one = cx.value_from_bits(first);
     let void = cx.void();
@@ -111,7 +110,7 @@ fn make(cx: &mut WasmCx<'_, '_>) -> Result<Made, Fault> {
     let with_string_key = cx.table(&[(item, one)])?;
     tables.push(cx.table_value(with_string_key).bits());
 
-    let mut values = vec![first, Value::FALSE.to_bits(), Value::NULL.to_bits(), cx.shape_value(shape).bits()];
+    let mut values = vec![first, VALUE_FALSE, VALUE_NULL, cx.shape_value(shape).bits()];
     for real in [1.5, 1e300, -1e-300, f64::INFINITY] {
         values.push(cx.real(real)?.bits());
     }
@@ -146,7 +145,7 @@ fn scratch(session: &mut WasmSession<'_, '_, Wasmtime>, len: u64) -> Vec<u8> {
 fn exported_items(session: &mut WasmSession<'_, '_, Wasmtime>, list: u64) -> Option<Vec<u64>> {
     let mut items = Vec::new();
     let mut rest = list;
-    while rest != Value::NULL.to_bits() {
+    while rest != VALUE_NULL {
         let (head, status) = call(session, Export::Car, &[rest]);
         if status != 0 {
             return None;
@@ -167,8 +166,9 @@ fn every_direct_read_agrees_with_its_export() {
             let made = session.with_cx(make).expect("the values");
             for &value in &made.values {
                 let direct = session.with_cx(|cx| (cx.as_shape(cx.value_from_bits(value)).is_some(), cx.as_real(cx.value_from_bits(value))));
-                let (shape, _) = call(session, Export::IsShape, &[value]);
-                assert_eq!(direct.0, shape == 1, "shape of {value:#x}");
+                // No export tells a shape: its reference holds the type number.
+                let shape = value & (TAG_MASK | TYPE_MASK << TYPE_SHIFT) == SHAPE.reference_bits();
+                assert_eq!(direct.0, shape, "shape of {value:#x}");
                 // A fixnum is read from its bits, and `gc_as_flonum` takes only flonums.
                 let fixnum = session.with_cx(|cx| cx.as_integer(cx.value_from_bits(value)).is_some());
                 if direct.1.is_some() && !fixnum {

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::{AsStr, AsTable, AsVector, HostCx, HostOut, HostTable, HostText, HostVector, Key, Kept, Refused};
-use ragwort_common_types::gc::Value;
+use ragwort_wasm_host::layout::VALUE_NULL;
 use ragwort_wasm_host::{HostDispatch, WasmCx, WasmHandle, WasmRuntime};
 
 use super::*;
@@ -188,10 +188,6 @@ impl HostVector for Scores {
     }
 }
 
-fn fixnum(number: i64) -> u64 {
-    Value::fixnum(number).expect("a fixnum").to_bits()
-}
-
 /// Returns the bits of the symbol `name`.
 fn symbol(cx: &mut WasmCx<'_, '_>, name: &str) -> Result<u64, Fault> {
     let made = cx.symbol(name)?;
@@ -262,7 +258,7 @@ fn writes_to_a_host_table_reach_the_host() {
     assert_eq!(counts.reads.get(), 1);
     // A value that a key cannot say is refused before the host sees it, and one the host refuses is refused after: both as a
     // wrong type, as on the VM.
-    assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, Value::NULL.to_bits()]) as i64, -3);
+    assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, VALUE_NULL]) as i64, -3);
     assert_eq!(counts.writes.get(), 1);
     assert_eq!(export(&mut runtime, Export::TableSet, &[table, age, text]) as i64, -3);
     assert_eq!(counts.writes.get(), 2);
@@ -515,7 +511,7 @@ fn a_host_object_with_a_limit_of_zero_is_asked_every_time() {
 fn the_cache_of_a_host_object_fits_a_small_arena() {
     let mut runtime = test_runtime(8 << 20, HostDispatch::NONE);
     let counts = Rc::new(Counts::default());
-    let limit = Some(ragwort_common_types::cache::CACHE_LIMIT);
+    let limit = Author.cache_limit();
     let (table, vector): (Kept<WasmHandle, AsTable>, Kept<WasmHandle, AsVector>) = in_step(&mut runtime, |cx| {
         let table = cx.external_table(Squared { counts: Rc::clone(&counts), limit }, None, 0)?;
         let vector = cx.external_vector(SquaredItems { counts: Rc::clone(&counts), len: 200_000, limit }, 0)?;

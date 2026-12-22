@@ -4,7 +4,8 @@ use super::support::{SUPPORT_FUNCTIONS, SupportModule, enter_name};
 use super::*;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{
-    ARITY_REST, ContinuationKind, ERR_OUT_OF_WORK, STATUS_PAUSED, STATUS_RAISED, WINDOW_BASE, WINDOW_FRAME, WINDOW_SP, WINDOW_WINDERS,
+    ARITY_REST, ContinuationKind, ERR_OUT_OF_WORK, INDEX_MASK, INDEX_SHIFT, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED,
+    WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_BASE, WINDOW_FRAME, WINDOW_SP, WINDOW_WINDERS,
 };
 use wasm_encoder::{CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module};
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
@@ -1164,6 +1165,14 @@ impl Linked {
         self.module_call(Which::Runtime, name, params)
     }
 
+    /// Stores `value` in root slot `index`, as a host does.
+    fn set_root(&mut self, index: usize, value: i64) {
+        let window = self.runtime_call("gc_root_window", &[]) as usize;
+        assert!(index < self.read_u32(window + ROOTS_LEN as usize) as usize, "root {index}");
+        let address = self.read_u32(window + ROOTS_BASE as usize) as usize + index * 8;
+        self.memory.write(&mut self.store, address, &value.to_le_bytes()).expect("the root slot");
+    }
+
     /// Enters `fun` with `this` `#f` and `arguments`, and drives the run through its pauses. Returns the result.
     fn run(&mut self, fun: Fun, arguments: &[i64]) -> i64 {
         let mut params = vec![Val::I32(fun.table_index() as i32), Val::I64(bits(Value::FALSE))];
@@ -1218,6 +1227,13 @@ impl Linked {
 
     fn window_u64(&self, offset: u32) -> i64 {
         self.read_u64(self.window + offset as usize) as i64
+    }
+
+    /// Returns the state of a coroutine, from the word of its state field.
+    fn coroutine_state(&mut self, coroutine: i64) -> i64 {
+        let base = self.runtime_call("gc_heap_base", &[]) as u32 as usize;
+        let header = base + ((coroutine as u64 >> INDEX_SHIFT & INDEX_MASK) * 8) as usize;
+        self.read_u64(header + WASM_COROUTINE.field_offset(WASM_COROUTINE_STATE) as usize) as i64
     }
 
     fn car(&mut self, pair: i64) -> i64 {
@@ -1356,7 +1372,7 @@ fn ring_fuel(depth: i64, rounds: i64) -> u64 {
     let global = linked.global("depth");
     global.set(&mut linked.store, Val::I64(fix(depth))).expect("the depth");
     let vector = linked.runtime_call("gc_make_vector", &[Val::I32(64), Val::I64(bits(Value::FALSE))]);
-    assert_eq!(linked.runtime_call("gc_set_root", &[Val::I32(0), Val::I64(vector)]), 0);
+    linked.set_root(0, vector);
     for index in 0..64 {
         let co = linked.coroutine(Fun::RingBody);
         assert_eq!(linked.runtime_call("gc_vector_set", &[Val::I64(vector), Val::I32(index), Val::I64(co)]), 0);
@@ -1439,7 +1455,7 @@ fn a_raise_lands_in_the_nearest_guard_across_continuation_calls() {
     let co = linked.coroutine(Fun::RaiseBody);
     let pair = linked.run(Fun::GuardCo, &[co]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(3), fix(5)));
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(co)]), 4);
+    assert_eq!(linked.coroutine_state(co), 4);
 }
 
 /// Makes the two winders of the tests: `outer` with thunks 1 and 4, and `inner` inside it with thunks 2 and 3.
@@ -1448,7 +1464,7 @@ fn winders(linked: &mut Linked) -> i64 {
     let outer = linked.runtime_call("gc_make_winder", &[Val::I64(before1), Val::I64(after1), Val::I64(bits(Value::NULL))]);
     let (before2, after2) = (linked.closure(Fun::Before2, 0), linked.closure(Fun::After2, 0));
     let inner = linked.runtime_call("gc_make_winder", &[Val::I64(before2), Val::I64(after2), Val::I64(outer)]);
-    assert_eq!(linked.runtime_call("gc_set_root", &[Val::I32(1), Val::I64(inner)]), 0);
+    linked.set_root(1, inner);
     inner
 }
 
@@ -1491,14 +1507,14 @@ fn a_continuation_from_another_coroutine_replaces_the_running_stack_up_to_its_ba
     let a = linked.coroutine(Fun::CrossBody);
     let pair = linked.run(Fun::CrossMain, &[a]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(100), fix(8)));
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 2, "the coroutine it came from stays suspended");
+    assert_eq!(linked.coroutine_state(a), 2, "the coroutine it came from stays suspended");
     // Thrown in another coroutine: the copied records return into its start record, which finishes it.
     let a = linked.coroutine(Fun::CrossBody);
     let b = linked.coroutine(Fun::CrossB);
     let pair = linked.run(Fun::CrossDriveB, &[a, b]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(100), fix(9)));
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 2);
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(b)]), 3);
+    assert_eq!(linked.coroutine_state(a), 2);
+    assert_eq!(linked.coroutine_state(b), 3);
 }
 
 #[test]
@@ -1542,7 +1558,7 @@ fn convention_bench() {
         let global = linked.global("depth");
         global.set(&mut linked.store, Val::I64(fix(depth))).expect("the depth");
         let vector = linked.runtime_call("gc_make_vector", &[Val::I32(64), Val::I64(bits(Value::FALSE))]);
-        assert_eq!(linked.runtime_call("gc_set_root", &[Val::I32(0), Val::I64(vector)]), 0);
+        linked.set_root(0, vector);
         for index in 0..64 {
             let co = linked.coroutine(Fun::RingBody);
             assert_eq!(linked.runtime_call("gc_vector_set", &[Val::I64(vector), Val::I32(index), Val::I64(co)]), 0);
@@ -1670,9 +1686,9 @@ fn a_one_shot_continuation_from_another_coroutine_runs_its_records_once() {
     let a = linked.coroutine(Fun::CrossBody);
     let pair = linked.run(Fun::CrossMain, &[a]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(100), fix(8)));
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 2);
+    assert_eq!(linked.coroutine_state(a), 2);
     // The coroutine's own records are used: resuming into them raises in it, and the raise ends it.
     let result = linked.run(Fun::ResumeIt, &[a]);
     assert_eq!(linked.raised_kind(result), "continuation-used");
-    assert_eq!(linked.runtime_call("gc_coroutine_state", &[Val::I64(a)]), 4);
+    assert_eq!(linked.coroutine_state(a), 4);
 }

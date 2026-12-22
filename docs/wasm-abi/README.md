@@ -18,8 +18,8 @@ The ABI is split into one file per part of the system. Each section keeps its nu
 | [Compiled programs and loading](compiled-programs-and-loading.md) | 4.18–4.21 | Compiled programs, compiled code inside an export, loading source in the runtime, and source places. |
 | [Export reference](exports.md) | 5.1–5.21 | Every export, by group. |
 
-Reading order: the module and memory model, then values and errors, then steps, collection and fuel. A host that only
-calls exports needs those and the export reference. Compiled code adds the layout facts, then coroutines, records and
+Reading order: the module and memory model, then values and errors, then steps, collection and fuel. A host that
+runs no compiled code needs those, the export reference and the direct reads (4.14). Compiled code adds the layout facts, then coroutines, records and
 calls, then compiled programs and loading. A host with host calls or host objects adds that file.
 
 Every layout fact and the stamp are in `assets/ragwort_wasm_gc.layout.json` (section 4.6, in
@@ -27,12 +27,12 @@ Every layout fact and the stamp are in `assets/ragwort_wasm_gc.layout.json` (sec
 
 ## Host conformance
 
-What a host must do, and what it may do for speed. Every fact comes from `assets/ragwort_wasm_gc.layout.json` (4.6). The exports are the normative path: each speedup gives the answer of the exports it names, so a host in pure JavaScript can implement the ABI with the exports and the windows only.
+What a host must do, and what it may do for speed. Every fact comes from `assets/ragwort_wasm_gc.layout.json` (4.6). Reading `memory` by those facts is a normal part of the ABI for any host, one in JavaScript included: some reads, such as the kind of a value, have no export.
 
 **Required of every host:**
 
 - the imports: `ragwort.host_object` and `ragwort.host_code` for the runtime (4.10, 4.19); `ragwort.host_call` for compiled code (4.9); and, if a module imports `ragwort.host` / `<name>`, that import. A module decides which imports it uses, and an instance needs every one. A JavaScript host can define the typed imports generically, one function per host-call name in the import object: its `i64` parameters arrive as `BigInt`, and it returns its three results as an array, which the JS API takes for multi-value. That costs a `BigInt` per argument and an array per call. A later compile option could emit only `ragwort.host_call`, whose arguments are on the segment and read as two `u32` halves without `BigInt`; it is not built.
-- the exports for every operation (section 5), the statuses and the last-error word (section 2);
+- the exports that it needs (section 5), the statuses and the last-error word (section 2);
 - the stack window: arguments at `Window.sp`, and segments that move when they grow (4.4, 4.8, 4.9);
 - the root window, for values kept across steps (4.11);
 - the current stack and its rules (4.2, 4.4): there is always a current stack, and outside any coroutine it is the main stack. Collections inside a step are always on, so every object that the host holds inside a step is on the current stack below `sp`, or in a root slot, at each export call. Compiled code keeps its live values below `sp` at each call that may collect (4.18).
@@ -49,7 +49,7 @@ What a host must do, and what it may do for speed. Every fact comes from `assets
 
 | Speedup | Section | Export equivalent |
 | --- | --- | --- |
-| Host direct reads | 4.14 | `gc_car`, `gc_cdr`, `gc_vector_len`, `gc_vector_ref`, `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch`, `gc_string_host_text`, `gc_is_shape`, `gc_flonum` (for an inline flonum), `gc_as_flonum`, `gc_table_get` |
+| Host direct reads that have an export | 4.14 | `gc_car`, `gc_cdr`, `gc_vector_len`, `gc_vector_ref`, `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch`, `gc_string_host_text`, `gc_flonum` (for an inline flonum), `gc_as_flonum`, `gc_table_get` |
 | Lazy stack writes | 4.4 | Writing each value to the current stack when the host gets it |
 | Lazy stack drops | 4.4 | Lowering `sp` when the host drops values |
 | Inline table-read cells, for compiled code | 4.12 | `gc_table_get` |

@@ -102,6 +102,25 @@ fn test_runtime(heap: u32, hosts: HostDispatch) -> ragwort_wasm_host::WasmRuntim
     ragwort_wasm_host::WasmRuntime::with_module(engine, module, heap, hosts).expect("the runtime starts")
 }
 
+/// Returns the bits of the fixnum `number`, by the layout facts.
+#[cfg(test)]
+fn fixnum(number: i64) -> u64 {
+    use ragwort_wasm_host::layout::FIXNUM_MASK;
+    let bits = (number as u64) << FIXNUM_MASK.trailing_ones();
+    assert_eq!(as_fixnum(bits), Some(number), "{number} needs a bignum");
+    bits
+}
+
+/// Returns the integer of the fixnum `bits`, or `None` if they are none.
+#[cfg(test)]
+fn as_fixnum(bits: u64) -> Option<i64> {
+    use ragwort_wasm_host::layout::FIXNUM_MASK;
+    if bits & FIXNUM_MASK != 0 {
+        return None;
+    }
+    Some(bits as i64 >> FIXNUM_MASK.trailing_ones())
+}
+
 /// Loads `source` as the module `main` with `gc_load_module` on `fuel`, with no libraries, and returns the last form's value in
 /// a root slot. Fails the test if the source does not load or a form raises.
 #[cfg(test)]

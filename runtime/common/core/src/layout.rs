@@ -82,42 +82,6 @@ pub fn hash(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Returns the content of the first custom section named `name` of a Wasm module, or `None` if the module is malformed
-/// or has none.
-pub fn custom_section<'a>(module: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    let mut rest = module.strip_prefix(b"\0asm\x01\0\0\0")?;
-    while let Some((&id, after)) = rest.split_first() {
-        let (size, after) = read_leb(after)?;
-        let (payload, after) = after.split_at_checked(size as usize)?;
-        rest = after;
-        if id != 0 {
-            continue;
-        }
-        let (length, named) = read_leb(payload)?;
-        let (found, content) = named.split_at_checked(length as usize)?;
-        if found == name.as_bytes() {
-            return Some(content);
-        }
-    }
-    None
-}
-
-/// Reads an unsigned LEB128 `u32`. Returns it and the bytes after it.
-fn read_leb(bytes: &[u8]) -> Option<(u32, &[u8])> {
-    let mut value = 0_u32;
-    for (position, &byte) in bytes.iter().enumerate().take(5) {
-        // The fifth byte holds bits 28 to 31, so a larger one does not fit in a `u32`.
-        if position == 4 && byte > 0x0F {
-            return None;
-        }
-        value |= u32::from(byte & 0x7F) << (7 * position);
-        if byte & 0x80 == 0 {
-            return Some((value, &bytes[position + 1..]));
-        }
-    }
-    None
-}
-
 /// Returns the FNV-1a hash of the kind names in order, each followed by a zero byte.
 pub fn kind_names() -> u64 {
     let mut bytes = Vec::new();

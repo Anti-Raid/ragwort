@@ -27,23 +27,25 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 Each region function reads the program vector from its root slot when it starts, so it sees the vector wherever the last collection moved it. A constant that fits in a value word is an immediate in the code and needs no item. It then reads items with plain loads at fixed offsets from the vector's header: no type or bounds check at each read. `init` checks once that the program vector is a vector long enough for every item the code reads, so a host must not replace the vector in the root slot afterwards.
 
-**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: strings, interned symbols, uninterned symbols, interned keywords, boxed flonums, exact bignums, exact rationals, complex numbers, mutable and immutable bytevectors, pairs, immutable vectors, table shapes, mutable and frozen tables, plain `StructType` descriptors, enum bases and variants, `Struct` instances, `case-lambda` clause tables (`WasmClauses`), library modules (by name), and syntax: scopes, sources (without their text), contexts, origins, metadata, syntax nodes, and the patterns and templates of `syntax-case` (their shapes as `Wire` bytes, which the runtime checks before it builds them; see 5.21). The binding value `#(module key)` of an identifier bound to a module's variable comes in as `#(name key)`, as the runtime has no module objects, so `free-identifier=?` compares such bindings by their keys. Identity-bearing constants (`StructType`, `EnumBase`, `UninternedSymbol`, syntax scopes and sources) carry a compiler-side id, so all forms of a module share the exact same runtime object.
+**Constants.** `Compiled.constants` lists the objects that the code uses, each once, parts first: strings, interned symbols, uninterned symbols, interned keywords, boxed flonums, exact bignums, exact rationals, complex numbers, mutable and immutable bytevectors, pairs, immutable vectors, table shapes, mutable and frozen tables, plain `StructType` descriptors, enum bases and variants, `Struct` instances, `case-lambda` clause tables (`WasmClauses`), library modules (by name), and syntax: scopes, sources (without their text), contexts, origins, metadata, syntax nodes, and the patterns and templates of `syntax-case` (their shapes as `Wire` bytes). The binding value `#(module key)` of an identifier bound to a module's variable comes in as `#(name key)`, as the runtime has no module objects, so `free-identifier=?` compares such bindings by their keys. Identity-bearing constants (`StructType`, `EnumBase`, `UninternedSymbol`, syntax scopes and sources) carry a compiler-side id, so all forms of a module share the exact same runtime object.
 
 The list also holds boxes, weak references (one whose object died gives `#nil`), ephemeron tables, string builders and string
-buffers (by their text), and error objects (their failure as `Wire` bytes, made with `gc_condition_from_scratch`). A mutable one is
+buffers (by their text), and error objects (their failure as `Wire` bytes). A mutable one is
 made once per load, and every run of the code shares it, as on the VM.
 
 A constant may hold itself: a **cyclic** constant. Only vectors, boxes, tables, ephemeron tables, struct fields and struct types'
 metadata change after they are made, so every cycle passes through one of them, and the compiler cuts each cycle at such an edge.
 That part then refers to a **later** constant, one at or after its owner's position in the list, which is not made yet when its owner
-is. The loader reads `#<void>` for it from the program vector, makes every constant, and then fills each later part:
+is. The loader reads `#<void>` for it from the program vector, makes every constant, and then fills each later part. A program that
+`gc_load_module` compiles needs none of this: `gc_program` takes the values of its constants as they are.
 
-- an item of a vector (immutable ones too), the value of a box, or field `i` of a struct (immutable ones too) with
-  `gc_fill_constant(owner, item, value)`;
-- the metadata of a struct type with `gc_struct_set_meta`, unless the type already has some (`gc_struct_type_meta` is not `#f`),
-  as one that an earlier form made does;
+- an item of a vector (immutable ones too), the value of a box, or field `i` of a struct (immutable ones too) with a
+  store into the object, then `gc_write_barrier` (4.7);
+- the metadata of a struct type with the intrinsic `set-struct-meta!`, unless the type already has some (`struct-meta` is not
+  `#f`), as one that an earlier form made does;
 - a table or ephemeron table that has a later key or value is made empty and not frozen; the loader then sets all its entries in
-  order with `gc_table_set` or `gc_ephemeron_set`, and freezes a frozen table after them with `gc_table_freeze`.
+  order with `gc_table_set` or the intrinsic `ephemeron-table-set!`, and freezes a frozen table after them with the intrinsic
+  `table-freeze!`.
 
 **Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_intrinsic` otherwise:
 
@@ -86,12 +88,12 @@ The loader keeps what it holds between its export calls as any host does: the pr
 
 1. Instantiate the module against the runtime's `gc` exports, the shared table and its own `env.table_base`, with `table_size` free slots from there. Keep the support module's instance (4.15).
 2. Make the module vector, `gc_make_vector(slots, UNDEFINED)` or a shared one, and store the values of variables that are already defined. `Compiled.slots` is one more than the highest variable that the code uses.
-3. Make the program vector, `gc_make_vector(program.constants + constants, #<void>)`, put it in a root slot `r` with `gc_set_root`, and store the module vector at `program.module`.
+3. Make the program vector, `gc_make_vector(program.constants + constants, #<void>)`, store it in a root slot `r` (4.11), and store the module vector at `program.module`.
 4. Make each constant in order and store it at `program.constants + i`: `gc_string_from_scratch` and `gc_intern_from_scratch` for text, `gc_flonum`, `gc_cons`, and `gc_make_vector`, `gc_vector_set` and `gc_vector_freeze` for a vector. An item that is an earlier constant is read back from the program vector, so a collection between the steps of a load moves nothing that the loader holds.
    A library constant is the library's registered module vector itself, not a copy.
    A table or ephemeron table with a later part (above) is made empty instead. Then fill the later parts of cyclic constants as the paragraph on cyclic constants says.
 5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when `gc_hint_cells` refused the module's cells, `3` when root slot `r` holds no vector long enough for the code's items, and `1` after it has read the runtime's addresses and registered its guards and its sites (4.21). The stamp check and the reads of the runtime's addresses are in one setup function per module, which the first form writes and every form's `init` calls first.
-6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with `gc_closure_func` and `enter_n`.
+6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with its field `wasm_closure.func` (4.14) and `enter_n`.
 
 **One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its constants, `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. Inside the runtime, the back end of a load adds each form to the builder of its open module (4.20). The module is instantiated once with `Linked.table_size` slots, then steps 2 to 5 run for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
 

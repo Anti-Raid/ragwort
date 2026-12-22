@@ -25,8 +25,6 @@ In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `l
 
 **Last-error word.** Every export sets the `i32` at `gc_last_error_addr()` to `0` (`OK`) when it starts, and to the status `code` when it fails, so after any call the word is that call's status. A caller checks the result first, `ERROR_SENTINEL`, a negative `i32` or `NaN`, and only then reads the word with one `i32.load`; a success needs no read. It is a word, not a byte, because statuses are `i32`s that compiled code compares with `i32` instructions. The address is fixed once the module is instantiated, so a host or compiled code reads it once; reading it again is an export call, which clears the word. `ragwort_wasm_gc::EXPORTS` lists each export with its kind of result (`Returns`).
 
-> **Note:** Tag query functions (`gc_object_tag`, `gc_tag_*`) return `-1` when the value is not an object or the type has not yet been registered in the arena. That `-1` is not an error; for `gc_tag_*` it leaves the last-error word `0`.
-
 ### Status codes
 
 | Name | Value | Meaning |
@@ -66,6 +64,6 @@ Both charge a unit of work for each byte of their text.
 
 ## 3. Object Identity & VM Compatibility
 
-Boxes (`gc_make_box`), structs (`gc_make_struct_type`, `gc_make_struct`), and error conditions (the `make-error` intrinsic) are the same `ragwort-common-core` object types used by the bytecode VM (`objects::Box`, `objects::Struct`, `objects::StructType`, `objects::Condition`). `equal?` uses `VmContent`, so structural equality matches the bytecode VM.
+Boxes (`gc_make_box`), structs, and error conditions (the `make-error` intrinsic) are the same `ragwort-common-core` object types used by the bytecode VM (`objects::Box`, `objects::Struct`, `objects::StructType`, `objects::Condition`). `equal?` uses `VmContent`, so structural equality matches the bytecode VM.
 
 Wasm-specific runtime objects (`WasmClosure`, `WasmWinder`, `WasmContinuation`, `WasmJump`, `WasmCoroutine`) are assigned type tags immediately after `ragwort_bytecode_core::objects::Vm`.

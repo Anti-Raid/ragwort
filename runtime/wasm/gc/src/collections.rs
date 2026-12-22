@@ -1,18 +1,15 @@
-//! Pairs, vectors, bytevectors, tables, strings, symbols, and equality (`eqv?` / `equal?`).
+//! Pairs, vectors, tables, and strings.
 
 use ragwort_common_core::Fault;
 use ragwort_common_intrinsics::Intrinsic;
-use ragwort_common_types::Error;
-use ragwort_common_types::equal::Equality;
 use ragwort_common_types::gc::Value;
-use ragwort_common_core::equal::VmContent;
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::table::{Shape, ShapeError, Table, Tables};
 use ragwort_common_types::vector::{AnyVector, EveryVector, VectorError, Vectors};
 
 use crate::{
-    ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_WORK, ERR_TYPE, OK, SMALL, clear_error, room,
+    ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, SMALL, room,
     code, with_mutation_i32, with_mutation_u64,
 };
 
@@ -85,35 +82,6 @@ pub fn vector_ref(vec: u64, index: u32) -> u64 {
         // The cache may grow, and the host is asked only after the room is there.
         room(mc, SMALL)?;
         vec.get(mc, index as usize).map_err(code)?.ok_or(ERR_OUT_OF_BOUNDS)
-    })
-}
-
-/// Writes item `item` of `object`, a vector (immutable too), a box or a struct (field `item`, immutable too), while the loader
-/// builds a cyclic constant: one whose parts refer back to it. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
-pub fn fill_constant(object: u64, item: u32, val: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let object = Value::from_bits(object);
-        let val = Value::from_bits(val);
-        if let Some(vector) = ragwort_common_types::vector::AnyVector::of(object) {
-            if vector.fill(mc, item as usize, val) {
-                return Ok(OK);
-            }
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        if let Some(inst) = object.downcast::<ragwort_common_core::objects::Struct>(mc) {
-            let fields = ragwort_common_core::objects::StructFields::items(inst, mc);
-            if item as usize >= fields.len() {
-                return Err(ERR_OUT_OF_BOUNDS);
-            }
-            fields.set(mc, item as usize, val);
-            return Ok(OK);
-        }
-        let made = object.downcast::<ragwort_common_core::objects::Box>(mc).ok_or(ERR_TYPE)?;
-        if item != 0 {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        ragwort_common_core::objects::BoxFields::set_value(made, mc, val);
-        Ok(OK)
     })
 }
 
@@ -219,15 +187,6 @@ pub fn table_delete(table: u64, key: u64) -> i32 {
     })
 }
 
-/// Freezes `table` in place so future mutations fail with [`ERR_IMMUTABLE`].
-pub fn table_freeze(table: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
-        table.freeze(mc).map_err(code)?;
-        Ok(OK)
-    })
-}
-
 /// Returns a newly allocated vector of all keys in `table` in insertion order.
 pub fn table_keys(table: u64) -> u64 {
     with_mutation_u64(|mc| {
@@ -266,11 +225,6 @@ pub fn make_shape(keys: u64) -> u64 {
     })
 }
 
-/// Returns whether `value` is a shape: `1` or `0`.
-pub fn is_shape(value: u64) -> i32 {
-    with_mutation_i32(|_| Ok(i32::from(Shape::of(Value::from_bits(value)).is_some())))
-}
-
 /// Returns a table of `shape` whose values are the items of the vector `values`, in the order of its keys. It spends a unit of
 /// work for each.
 pub fn make_shaped_table(shape: u64, values: u64) -> u64 {
@@ -305,44 +259,5 @@ pub fn string_byte_len(s: u64) -> i32 {
         let strings = Strings::new(mc);
         let s = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
         i32::try_from(string::byte_len(&strings, s)).map_err(|_| ERR_OUT_OF_BOUNDS)
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Equality
-// ---------------------------------------------------------------------------
-
-pub fn eqv(a: u64, b: u64) -> i32 {
-    if a == b {
-        clear_error();
-        return 1;
-    }
-    with_mutation_i32(|mc| {
-        let same = Equality(mc).eqv_charged(Value::from_bits(a), Value::from_bits(b)).map_err(code)?;
-        Ok(i32::from(same))
-    })
-}
-
-/// Compares with Scheme `equal?`, including cyclic values. Each comparison spends a unit of the work allowance.
-pub fn equal(a: u64, b: u64) -> i32 {
-    if a == b {
-        clear_error();
-        return 1;
-    }
-    with_mutation_i32(|mc| {
-        let most = mc.work_left();
-        // Boxes and structs are the VM's, so they compare as in the VM.
-        match Equality(mc).equal(VmContent, Value::from_bits(a), Value::from_bits(b), most) {
-            Ok((same, compared)) => {
-                mc.spend_work(compared).map_err(code)?;
-                Ok(i32::from(same))
-            }
-            Err(Error::OutOfWork) => {
-                // The comparison stopped at the bound, so the allowance is spent.
-                let _spent = mc.spend_work(u64::MAX);
-                Err(ERR_OUT_OF_WORK)
-            }
-            Err(error) => Err(code(error)),
-        }
     })
 }

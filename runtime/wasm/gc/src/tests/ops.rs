@@ -3,10 +3,13 @@
 //! (`1`/`0` for a boolean) or a status negated.
 
 use ragwort_common_intrinsics::Intrinsic;
-use ragwort_common_types::gc::Value;
+use ragwort_common_types::gc::{Object, Value};
 
 use crate::abi::{gc_car, gc_cdr, gc_intrinsic};
-use crate::{ERR_NOT_FOUND, ERROR_SENTINEL, OK, last_error, set_last_error};
+use crate::{
+    ERR_NOT_FOUND, ERROR_SENTINEL, OK, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmCoroutine,
+    WasmCoroutineFields, WasmWinder, WasmWinderFields, last_error, set_last_error, with_arena_mut,
+};
 
 /// Calls the intrinsic `name` on `args` through the running segment.
 pub(crate) fn intrinsic(name: &str, args: &[u64]) -> u64 {
@@ -35,6 +38,14 @@ fn small(bits: u64) -> i32 {
     }
     let character = value.as_char().expect("a boolean, a fixnum or a character");
     character as i32
+}
+
+/// Returns [`OK`], or the last error negated if `bits` is `ERROR_SENTINEL`.
+fn status(bits: u64) -> i32 {
+    if bits == ERROR_SENTINEL {
+        return -(last_error() as i32);
+    }
+    OK
 }
 
 fn fix(number: u32) -> u64 {
@@ -244,4 +255,136 @@ pub(crate) fn make_error(message: u64, irritants: u64) -> u64 {
         rest = gc_cdr(rest);
     }
     intrinsic("make-error", &args)
+}
+
+/// Makes a struct type, as [`ragwort_common_core::structs::Structs::make_type`] does, with no owner.
+pub(crate) fn make_struct_type(name: u64, parent: u64, fields: u64, field_flags: u64, flags: u64) -> u64 {
+    intrinsic("make-struct-type", &[name, parent, fields, field_flags, flags])
+}
+
+/// Makes an instance of the struct type `kind` with a value for every field.
+pub(crate) fn make_struct(kind: u64, fields: &[u64]) -> u64 {
+    let mut args = vec![kind];
+    args.extend(fields);
+    intrinsic("make-struct", &args)
+}
+
+pub(crate) fn struct_set(instance: u64, index: u32, val: u64) -> i32 {
+    status(intrinsic("struct-set!", &[instance, struct_type(instance), fix(index), val]))
+}
+
+pub(crate) fn struct_set_meta(kind: u64, meta: u64) -> i32 {
+    status(intrinsic("set-struct-meta!", &[kind, meta]))
+}
+
+pub(crate) fn struct_meta(kind: u64) -> u64 {
+    intrinsic("struct-meta", &[kind])
+}
+
+pub(crate) fn table_freeze(table: u64) -> i32 {
+    status(intrinsic("table-freeze!", &[table]))
+}
+
+pub(crate) fn make_weak(target: u64) -> u64 {
+    intrinsic("make-weak", &[target])
+}
+
+/// The value of the weak reference `weak`, or `#nil` once the object it held has died.
+pub(crate) fn weak_get(weak: u64) -> u64 {
+    intrinsic("weak/upgrade", &[weak])
+}
+
+pub(crate) fn make_ephemeron_table() -> u64 {
+    intrinsic("make-ephemeron-table", &[])
+}
+
+pub(crate) fn ephemeron_set(table: u64, key: u64, val: u64) -> i32 {
+    status(intrinsic("ephemeron-table-set!", &[table, key, val]))
+}
+
+pub(crate) fn make_string_builder(bytes: u32) -> u64 {
+    intrinsic("make-string-builder", &[fix(bytes)])
+}
+
+pub(crate) fn string_builder_add(builder: u64, length: u32, added: u64) -> u64 {
+    intrinsic("string-builder-add!", &[builder, fix(length), added])
+}
+
+pub(crate) fn make_string_buffer(bytes: u32) -> u64 {
+    intrinsic("make-string-buffer", &[fix(bytes)])
+}
+
+pub(crate) fn string_buffer_add(buffer: u64, added: u64) -> i32 {
+    status(intrinsic("string-buffer-add!", &[buffer, added]))
+}
+
+/// Returns root slot `index`, which a host reads from the root window.
+pub(crate) fn root(index: u32) -> u64 {
+    with_arena_mut(None, |rt| rt.arena.mutate(|mc| mc.host_root(index as usize).map(Value::to_bits))).expect("a root slot")
+}
+
+/// Stores `bits` in host root slot `index` as the host does: a plain store into the table, with no barrier.
+pub(crate) fn set_root(index: u32, bits: u64) {
+    let stored = with_arena_mut(false, |rt| rt.arena.mutate(|mc| mc.set_host_root(index as usize, Value::from_bits(bits))));
+    assert!(stored, "slot {index} is in the table");
+}
+
+/// Returns whether `bits` is an object of type `T`.
+pub(crate) fn is_object<T: Object>(bits: u64) -> bool {
+    with_arena_mut(false, |rt| rt.arena.mutate(|mc| Value::from_bits(bits).downcast::<T>(mc).is_some()))
+}
+
+/// The function, the arity and the count of upvalues of a closure.
+pub(crate) fn closure_parts(closure: u64) -> (u32, u32, usize) {
+    let parts = with_arena_mut(None, |rt| {
+        rt.arena.mutate(|mc| {
+            let closure = Value::from_bits(closure).downcast::<WasmClosure>(mc)?;
+            Some((closure.func_idx(mc), closure.arity(mc), closure.len(mc)))
+        })
+    });
+    parts.expect("a closure")
+}
+
+/// The `before`, `after` and `parent` of a winder.
+pub(crate) fn winder_parts(winder: u64) -> (u64, u64, u64) {
+    let parts = with_arena_mut(None, |rt| {
+        rt.arena.mutate(|mc| {
+            let winder = Value::from_bits(winder).downcast::<WasmWinder>(mc)?;
+            Some((winder.before(mc).to_bits(), winder.after(mc).to_bits(), winder.parent(mc).to_bits()))
+        })
+    });
+    parts.expect("a winder")
+}
+
+pub(crate) fn continuation_winders(continuation: u64) -> u64 {
+    let winders = with_arena_mut(None, |rt| {
+        rt.arena.mutate(|mc| Some(Value::from_bits(continuation).downcast::<WasmContinuation>(mc)?.winders(mc).to_bits()))
+    });
+    winders.expect("a continuation")
+}
+
+pub(crate) fn coroutine_state(coroutine: u64) -> u32 {
+    let state = with_arena_mut(None, |rt| rt.arena.mutate(|mc| Some(Value::from_bits(coroutine).downcast::<WasmCoroutine>(mc)?.state(mc))));
+    state.expect("a coroutine")
+}
+
+/// The procedure and the winders of a coroutine.
+pub(crate) fn coroutine_parts(coroutine: u64) -> (u64, u64) {
+    let parts = with_arena_mut(None, |rt| {
+        rt.arena.mutate(|mc| {
+            let coroutine = Value::from_bits(coroutine).downcast::<WasmCoroutine>(mc)?;
+            Some((coroutine.proc(mc).to_bits(), coroutine.winders(mc).to_bits()))
+        })
+    });
+    parts.expect("a coroutine")
+}
+
+pub(crate) fn error_trace(error: u64) -> u64 {
+    let trace = with_arena_mut(None, |rt| {
+        rt.arena.mutate(|mc| {
+            let error = Value::from_bits(error).downcast::<ragwort_common_core::objects::Condition>(mc)?;
+            Some(ragwort_common_core::objects::ConditionFields::trace(error, mc).to_bits())
+        })
+    });
+    trace.expect("an error object")
 }

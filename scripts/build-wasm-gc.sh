@@ -42,15 +42,9 @@ if [[ "${1:-}" == "--stress" ]]; then
         -p ragwort-wasm-gc \
         --features stress
     STRESS_BUILT="$STRESS_DIR/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.wasm"
-    STRESS_TMP="$STRESS_DIR/ragwort_wasm_gc.stress.opt.wasm"
     wasm-opt -O3 --strip-debug --strip-producers \
         --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
-        "$STRESS_BUILT" -o "$STRESS_TMP"
-    cargo run -q \
-        --manifest-path "$ROOT/Cargo.toml" \
-        -p ragwort-wasm-layout \
-        --bin ragwort-intrinsics-section \
-        -- "$STRESS_TMP" "$STRESS_DIR/ragwort_wasm_gc.stress.wasm"
+        "$STRESS_BUILT" -o "$STRESS_DIR/ragwort_wasm_gc.stress.wasm"
     ls -lh "$STRESS_DIR/ragwort_wasm_gc.stress.wasm"
     exit 0
 fi
@@ -66,15 +60,8 @@ wasm-opt -O3 --strip-debug --strip-producers \
     --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
     "$BUILT" -o "$TMP"
 
-# The index of intrinsics (ragwort.intrinsics) and the layout JSON come from a host build of the same sources and settings
-# (RAGWORT_REGION_MB) as the runtime. The tests of ragwort-wasm-inline check them against the runtime.
-SECTIONED="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.layout.wasm"
-cargo run -q \
-    --manifest-path "$ROOT/Cargo.toml" \
-    -p ragwort-wasm-layout \
-    --bin ragwort-intrinsics-section \
-    -- "$TMP" "$SECTIONED"
-TMP="$SECTIONED"
+# The layout JSON, with the numbers of the intrinsics, comes from a host build of the same sources and settings
+# (RAGWORT_REGION_MB) as the runtime. The tests of ragwort-wasm-inline check it against the runtime.
 JSON="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.layout.json"
 cargo run -q \
     --manifest-path "$ROOT/Cargo.toml" \

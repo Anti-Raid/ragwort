@@ -66,6 +66,10 @@ fn main() {
     let objects = object_names(&facts);
     let mut names = BTreeMap::new();
     for (key, value) in &facts {
+        // The host calls no intrinsic by its number.
+        if key.starts_with("intrinsic.") {
+            continue;
+        }
         // These go to the tables below.
         if key.starts_with("kind_of_type.") || key.starts_with("kind_of_constant.") || key.starts_with("flonum.special.") {
             continue;

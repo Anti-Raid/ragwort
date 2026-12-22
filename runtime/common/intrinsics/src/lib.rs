@@ -10,7 +10,7 @@ mod def;
 mod facts;
 mod fixnum;
 mod intrinsic;
-pub mod intrinsic_index;
+mod intrinsic_index;
 mod lists;
 mod numeric;
 mod predicates;
@@ -45,13 +45,7 @@ use weak::WeakArea;
 
 pub use def::{CommonBackend, Def, IntrinsicBackend, Needs, OneFn, SliceFn, Test, ThreeFn, TwoFn, ValueFns};
 pub use intrinsic::Intrinsic;
-pub use intrinsic_index::IntrinsicIndex;
 pub use simplify::Rule;
-
-/// Returns the index of the intrinsics, which the runtime publishes.
-pub fn index() -> IntrinsicIndex {
-    IntrinsicIndex::current()
-}
 
 /// Returns a hash of the names of the intrinsics in the order of their numbers. An instruction holds an intrinsic by its
 /// number, so an image of compiled code is only good for a build with the same hash.

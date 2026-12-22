@@ -14,7 +14,10 @@ use ragwort_common_compiler::{Pipeline, Var, ir};
 use ragwort_common_core::kind::Kind;
 use ragwort_common_front::{Core, Lambda, Place};
 use ragwort_common_types::gc::Arena;
-use ragwort_wasm_layout::{STATUS_PAUSED, STATUS_RAISED, WINDOW_VALUE};
+use ragwort_wasm_layout::{
+    INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, VECTOR, WASM_CLAUSES, WASM_CLOSURE,
+    WASM_CLOSURE_FUNC, WINDOW_SP, WINDOW_VALUE,
+};
 use ragwort_common_types::syntax::SyntaxSpan;
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
 
@@ -267,20 +270,21 @@ impl Loaded {
         // may collect, so a collection inside the step keeps it.
         let count = ragwort_wasm_layout::PROGRAM_CONSTANTS + compiled.constants.len() as u32;
         let program = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(count as i32), Val::I64(bits(Value::VOID))]);
-        assert_eq!(self.call(Which::Runtime, "gc_set_root", &[Val::I32(0), Val::I64(program)]), 0);
+        self.set_root(0, program);
         let slots = compiled.slots.max(initial().len() as u32);
         let undefined = bits(Value::UNDEFINED);
-        let variables = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(slots as i32), Val::I64(undefined)]);
-        for (index, value) in (0..).zip(initial()) {
-            self.vector_set(variables, index, bits(value));
+        // Only the runtime makes modules, when it loads one. The code reads variable `i` at the offset of item `i` of a module, so a
+        // vector with as many items before the first variable as a module has fields stands for one.
+        let module = self.call(Which::Runtime, "gc_make_vector", &[Val::I32((MODULE.fields + slots) as i32), Val::I64(undefined)]);
+        for (index, value) in (MODULE.fields..).zip(initial()) {
+            self.vector_set(module, index, bits(value));
         }
-        let module = self.call(Which::Runtime, "gc_make_module", &[Val::I64(bits(Value::FALSE)), Val::I64(variables)]);
         self.vector_set(program, ragwort_wasm_layout::PROGRAM_MODULE, module);
         for (position, constant) in (0..).zip(&compiled.constants) {
             let made = if later_entries(constant, position) {
                 // A table with a part made after it starts empty and not frozen; its entries come last.
                 match constant {
-                    Constant::EphemeronTable(_) => self.call(Which::Runtime, "gc_make_ephemeron_table", &[]),
+                    Constant::EphemeronTable(_) => self.intrinsic("make-ephemeron-table", &[]),
                     _ => self.call(Which::Runtime, "gc_make_table", &[]),
                 }
             } else {
@@ -306,10 +310,84 @@ impl Loaded {
             for (item, index) in later {
                 let owner = self.part(program, Part::Constant(position));
                 let value = self.part(program, Part::Constant(index));
-                assert_eq!(self.call(Which::Runtime, "gc_fill_constant", &[Val::I64(owner), Val::I32(item as i32), Val::I64(value)]), 0);
+                // The value of a box and the items of an immutable vector both start right after the header.
+                let slot = item + 1;
+                self.write_word(owner, 8 * slot, value as u64);
+                assert_eq!(self.call(Which::Runtime, "gc_write_barrier", &[Val::I64(owner), Val::I32(slot as i32), Val::I64(value)]), 0);
             }
         }
         assert_eq!(self.call(Which::Compiled, "init", &[Val::I32(0)]), 1, "the stamps match");
+    }
+
+    /// Runs the intrinsic `name` on `args`, which it stores at `sp` of the running segment as compiled code does.
+    fn intrinsic(&mut self, name: &str, args: &[i64]) -> i64 {
+        let number = Intrinsic::find(name).expect("an intrinsic").to_u16();
+        let sp_address = self.window + WINDOW_SP as usize;
+        let mut word = [0; 4];
+        self.memory.read(&self.store, sp_address, &mut word).expect("the window");
+        let mut sp = u32::from_le_bytes(word);
+        for arg in args {
+            self.memory.write(&mut self.store, sp as usize, &arg.to_le_bytes()).expect("the segment");
+            sp += 8;
+        }
+        self.memory.write(&mut self.store, sp_address, &sp.to_le_bytes()).expect("the window");
+        let result = self.call(Which::Runtime, "gc_intrinsic", &[Val::I32(i32::from(number)), Val::I32(args.len() as i32)]);
+        assert_ne!(result, SENTINEL, "{name} failed with status {}", self.status());
+        result
+    }
+
+    /// Returns the address of the word `offset` bytes past the header of `object`.
+    fn word_address(&mut self, object: i64, offset: u32) -> usize {
+        let base = self.call(Which::Runtime, "gc_heap_base", &[]) as u32 as usize;
+        base + ((object as u64 >> INDEX_SHIFT & INDEX_MASK) * 8) as usize + offset as usize
+    }
+
+    /// Stores `value` in root slot `index`, as a host does.
+    fn set_root(&mut self, index: usize, value: i64) {
+        let window = self.call(Which::Runtime, "gc_root_window", &[]) as usize;
+        let mut word = [0; 4];
+        self.memory.read(&self.store, window + ROOTS_LEN as usize, &mut word).expect("the root window");
+        assert!(index < u32::from_le_bytes(word) as usize, "root {index}");
+        self.memory.read(&self.store, window + ROOTS_BASE as usize, &mut word).expect("the root window");
+        let address = u32::from_le_bytes(word) as usize + index * 8;
+        self.memory.write(&mut self.store, address, &value.to_le_bytes()).expect("the root slot");
+    }
+
+    fn write_word(&mut self, object: i64, offset: u32, word: u64) {
+        let address = self.word_address(object, offset);
+        self.memory.write(&mut self.store, address, &word.to_le_bytes()).expect("the object");
+    }
+
+    /// Makes the clause table of a `case-lambda`, which only the runtime's own loader makes: a vector of as many items, whose
+    /// header and reference get the type of a clause table.
+    fn clauses(&mut self, entries: &[(u32, u32)]) -> i64 {
+        const _: () = assert!(WASM_CLAUSES.fields == VECTOR.fields);
+        self.register_clauses();
+        let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(entries.len() as i32), Val::I64(bits(Value::VOID))]);
+        self.write_word(vector, 0, u64::from(WASM_CLAUSES.number) | (entries.len() as u64) << LENGTH_SHIFT);
+        for (index, &(rel, arity)) in entries.iter().enumerate() {
+            self.write_word(vector, WASM_CLAUSES.items_offset() + 8 * index as u32, u64::from(rel) | u64::from(arity) << 32);
+        }
+        let index = vector as u64 >> INDEX_SHIFT;
+        (index << INDEX_SHIFT | WASM_CLAUSES.reference_bits()) as i64
+    }
+
+    /// Has the runtime compile a `case-lambda`, which makes a clause table of its own. The collector keeps no object of a type
+    /// that the arena has not made yet. The load then fails, since these tests run no code from inside the runtime.
+    fn register_clauses(&mut self) {
+        let name = self.text("clauses");
+        self.set_root(1, name);
+        let source = self.text("(define pick (case-lambda ((one) one) ((one two) two)))");
+        let none = Val::I64(bits(Value::FALSE));
+        let loaded = self.call(Which::Runtime, "gc_load_module", &[Val::I64(name), Val::I64(source), none, none]);
+        assert_eq!(loaded, SENTINEL, "the load fails when it runs the form");
+    }
+
+    /// Makes a string of `text`.
+    fn text(&mut self, text: &str) -> i64 {
+        let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
+        self.memory.write(&mut self.store, address, text.as_bytes()).expect("the scratch buffer");
+        self.call(Which::Runtime, "gc_string_from_scratch", &[Val::I32(text.len() as i32)])
     }
 
     fn part(&mut self, program: i64, part: Part) -> i64 {
@@ -325,17 +403,17 @@ impl Loaded {
     /// Sets the entries of the table or ephemeron table `constant` in `table`, in order, and freezes a frozen one after them.
     fn set_entries(&mut self, program: i64, table: i64, constant: &Constant) {
         let (entries, setter) = match constant {
-            Constant::Table { entries, .. } => (entries, "gc_table_set"),
-            Constant::EphemeronTable(entries) => (entries, "gc_ephemeron_set"),
+            Constant::Table { entries, .. } => (entries, "table-set!"),
+            Constant::EphemeronTable(entries) => (entries, "ephemeron-table-set!"),
             _ => panic!("not a table"),
         };
         for (key, val) in entries {
             let key = self.part(program, *key);
             let val = self.part(program, *val);
-            assert_eq!(self.call(Which::Runtime, setter, &[Val::I64(table), Val::I64(key), Val::I64(val)]), 0);
+            self.intrinsic(setter, &[table, key, val]);
         }
         if let Constant::Table { frozen: true, .. } = constant {
-            assert_eq!(self.call(Which::Runtime, "gc_table_freeze", &[Val::I64(table)]), 0);
+            self.intrinsic("table-freeze!", &[table]);
         }
     }
 
@@ -348,13 +426,15 @@ impl Loaded {
                 let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
                 self.memory.write(&mut self.store, address, text.as_bytes()).expect("the scratch buffer");
                 let name = match constant {
-                    Constant::String(_) => "gc_string_from_scratch",
                     Constant::Symbol(_) => "gc_intern_from_scratch",
-                    Constant::UninternedSymbol { .. } => "gc_uninterned_from_scratch",
-                    Constant::Keyword(_) => "gc_keyword_from_scratch",
-                    _ => unreachable!(),
+                    _ => "gc_string_from_scratch",
                 };
-                self.call(Which::Runtime, name, &[Val::I32(text.len() as i32)])
+                let made = self.call(Which::Runtime, name, &[Val::I32(text.len() as i32)]);
+                match constant {
+                    Constant::UninternedSymbol { .. } => self.intrinsic("string->uninterned-symbol", &[made]),
+                    Constant::Keyword(_) => self.intrinsic("string->keyword", &[made]),
+                    _ => made,
+                }
             }
             Constant::Bytevector { bytes, immutable } => {
                 let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(bytes.len() as i32)]) as usize;
@@ -362,24 +442,25 @@ impl Loaded {
                 self.call(Which::Runtime, "gc_bytevector_from_scratch", &[Val::I32(bytes.len() as i32), Val::I32(i32::from(*immutable))])
             }
             Constant::BigInt { negative, limbs } => {
-                let bytes_len = limbs.len() * 8;
-                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(bytes_len as i32)]) as usize;
-                let mut raw = Vec::with_capacity(bytes_len);
-                for &limb in limbs {
-                    raw.extend_from_slice(&limb.to_le_bytes());
+                let mut digits = String::new();
+                if *negative {
+                    digits.push('-');
                 }
-                self.memory.write(&mut self.store, address, &raw).expect("the scratch buffer");
-                self.call(Which::Runtime, "gc_big_from_scratch", &[Val::I32(limbs.len() as i32), Val::I32(i32::from(*negative))])
+                for limb in limbs.iter().rev() {
+                    digits.push_str(&format!("{limb:016x}"));
+                }
+                let digits = self.make(program, &Constant::String(digits));
+                self.intrinsic("string->number", &[digits, bits(fix(16))])
             }
             Constant::Ratio(num, den) => {
                 let num = self.part(program, *num);
                 let den = self.part(program, *den);
-                self.call(Which::Runtime, "gc_make_ratio", &[Val::I64(num), Val::I64(den)])
+                self.intrinsic("/", &[num, den])
             }
             Constant::Complex(re, im) => {
                 let re = self.part(program, *re);
                 let im = self.part(program, *im);
-                self.call(Which::Runtime, "gc_make_complex", &[Val::I64(re), Val::I64(im)])
+                self.intrinsic("make-rectangular", &[re, im])
             }
             Constant::Shape(keys) => {
                 let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(keys.len() as i32), Val::I64(bits(Value::VOID))]);
@@ -406,20 +487,7 @@ impl Loaded {
             | Constant::ModuleBinding { .. }
             | Constant::SyntaxPattern { .. }
             | Constant::SyntaxTemplate { .. } => panic!("syntax constants are tested in ragwort-wasm-wasmtime"),
-            Constant::Clauses(entries) => {
-                let clauses = self.call(Which::Runtime, "gc_make_clauses", &[Val::I32(entries.len() as i32)]);
-                for (index, &(rel, arity)) in (0..).zip(entries) {
-                    assert_eq!(
-                        self.call(
-                            Which::Runtime,
-                            "gc_clauses_set",
-                            &[Val::I64(clauses), Val::I32(index), Val::I32(rel as i32), Val::I32(arity as i32)],
-                        ),
-                        0
-                    );
-                }
-                clauses
-            }
+            Constant::Clauses(entries) => self.clauses(entries),
             Constant::Flonum(double) => self.call(Which::Runtime, "gc_flonum", &[Val::F64(double.to_bits())]),
             Constant::Pair(head, tail) => {
                 let head = self.part(program, *head);
@@ -443,32 +511,36 @@ impl Loaded {
                     Some(target) => self.part(program, *target),
                     None => bits(Value::NIL),
                 };
-                self.call(Which::Runtime, "gc_make_weak", &[Val::I64(target)])
+                self.intrinsic("make-weak", &[target])
             }
             Constant::EphemeronTable(_) => {
-                let table = self.call(Which::Runtime, "gc_make_ephemeron_table", &[]);
+                let table = self.intrinsic("make-ephemeron-table", &[]);
                 self.set_entries(program, table, constant);
                 table
             }
             Constant::StringBuilder(text) | Constant::StringBuffer(text) => {
                 let added = self.make(program, &Constant::String(text.clone()));
+                // The next call may collect, so a root slot holds the text.
+                self.set_root(1, added);
+                let room = bits(fix(text.len() as i64));
                 if let Constant::StringBuilder(_) = constant {
-                    let builder = self.call(Which::Runtime, "gc_make_string_builder", &[Val::I32(text.len() as i32)]);
-                    self.call(Which::Runtime, "gc_string_builder_add", &[Val::I64(builder), Val::I32(0), Val::I64(added)])
+                    let builder = self.intrinsic("make-string-builder", &[room]);
+                    self.intrinsic("string-builder-add!", &[builder, bits(fix(0)), added])
                 } else {
-                    let buffer = self.call(Which::Runtime, "gc_make_string_buffer", &[Val::I32(text.len() as i32)]);
-                    assert_eq!(self.call(Which::Runtime, "gc_string_buffer_add", &[Val::I64(buffer), Val::I64(added)]), 0);
+                    let buffer = self.intrinsic("make-string-buffer", &[room]);
+                    self.intrinsic("string-buffer-add!", &[buffer, added]);
                     buffer
                 }
             }
             Constant::Condition { failure, message, irritants, trace } => {
+                // The tests quote only error objects that `make-error` makes: no irritants, not raised yet.
+                let error = ragwort_common_core::failure::Failure { fault: Fault::Error, operation: None };
+                let mut expected = ragwort_common_types::wire::Writer::new();
+                ragwort_common_types::Wire::write(&error, &mut expected);
+                assert_eq!(failure, &expected.finish());
+                assert_eq!((self.part(program, *irritants), self.part(program, *trace)), (bits(Value::NULL), bits(Value::FALSE)));
                 let message = self.part(program, *message);
-                let irritants = self.part(program, *irritants);
-                let trace = self.part(program, *trace);
-                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(failure.len() as i32)]) as usize;
-                self.memory.write(&mut self.store, address, failure).expect("the scratch buffer");
-                let len = failure.len() as i32;
-                self.call(Which::Runtime, "gc_condition_from_scratch", &[Val::I32(len), Val::I64(message), Val::I64(irritants), Val::I64(trace)])
+                self.intrinsic("make-error", &[message])
             }
             Constant::Module(name) => panic!("no library {name} in these tests"),
             Constant::Live => panic!("no live constant in these tests"),
@@ -523,7 +595,10 @@ impl Loaded {
 
     /// Runs the closure `procedure` of the compiled module with `args`, through its pauses.
     fn run_closure(&mut self, procedure: i64, args: &[i64]) -> (i64, u32) {
-        let index = self.call(Which::Runtime, "gc_closure_func", &[Val::I64(procedure)]);
+        let address = self.word_address(procedure, WASM_CLOSURE.field_offset(WASM_CLOSURE_FUNC));
+        let mut word = [0; 8];
+        self.memory.read(&self.store, address, &mut word).expect("the closure");
+        let index = u64::from_le_bytes(word);
         let mut params = vec![Val::I32(index as i32), Val::I64(procedure)];
         for arg in args {
             params.push(Val::I64(*arg));
@@ -569,7 +644,7 @@ impl Loaded {
                 return seen;
             }
         }
-        let kind = Kind::ALL[self.call(Which::Runtime, "gc_kind_of", &[Val::I64(value)]) as usize];
+        let kind = Kind::of_in(Value::from_bits(word), &ragwort_wasm_layout::KINDS);
         match kind {
             Kind::Number => {
                 let function = self.runtime.get_func(&mut self.store, "gc_as_flonum").expect("gc_as_flonum");

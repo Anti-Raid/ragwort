@@ -112,15 +112,15 @@ The host keeps values across steps in root slots: a table of `u64` values outsid
 
 `gc_init(limit, roots)` starts with `roots` slots. `gc_grow_roots(len)` grows them to at least `len`, and at least twice as many as before; the new slots hold `()`. It moves the slots, so read `base` and `len` again after it. The window's own address stays until `gc_init` or `gc_reset`. The slots cost 8 bytes each of the arena's budget, so growing fails cleanly with `-ERR_OUT_OF_MEMORY`. It spends one unit of work per old slot.
 
-A store into a slot needs no write barrier: every collection scans every slot, minor collections and the atomic phase of a major one alike, and an evacuation fixes them to where their values moved. So a value stored in a slot, at any time between export calls, lives until it is overwritten, and a slot read after a collection holds the value's new bits. `gc_get_root` and `gc_set_root` do the same reads and writes as exports.
+A store into a slot needs no write barrier: every collection scans every slot, minor collections and the atomic phase of a major one alike, and an evacuation fixes them to where their values moved. So a value stored in a slot, at any time between export calls, lives until it is overwritten, and a slot read after a collection holds the value's new bits.
 
 ### 4.13 Host scope
 
 The host scope, a table of slots of its own, is gone. The host keeps the values that it holds inside a step on the current stack (4.4).
 
-### 4.14 Host direct reads (optional)
+### 4.14 Host direct reads
 
-A host may read some objects in memory instead of calling an export. Each read gives the answer of the export named, and a host that uses only exports is correct (see Host conformance). Inside a step nothing moves (4.1), so an address read in a step stays valid until the step ends; a value from another step may be stale, and the host must not read it. A value that a host reads this way is a value it holds, and it keeps it on the current stack as one an export returned (4.4).
+A host reads some objects in memory. Where the table names an export, the read gives the same answer without a call, and a host may use either. The other reads have no export. Inside a step nothing moves (4.1), so an address read in a step stays valid until the step ends; a value from another step may be stale, and the host must not read it. A value that a host reads this way is a value it holds, and it keeps it on the current stack as one an export returned (4.4).
 
 Names are facts of the layout JSON (4.6). An object reference `bits` is of layout `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and the item count in `header >> length_shift`. Field `f` is the word at `header + 8 * (1 + f)`, and item `i` at `header + 8 * (1 + L.fields + i)`.
 
@@ -128,8 +128,12 @@ Every read checks that the header's type number is `L.number` and that each word
 
 | Read | How | Export |
 | --- | --- | --- |
-| Kind of a value | From its bits, as `gc_kind_of` | `gc_kind_of` |
-| Shape test | Of layout `shape` | `gc_is_shape` |
+| Kind of a value | From its bits, by the rules below | None |
+| Type of an object | The type number in the reference, `(bits >> type_shift) & type_mask`, against the `number` of a layout, such as `box.number`, `struct.number` or `wasm_closure.number` | None |
+| Shape test | Of layout `shape` | None |
+| Closure | Fields `wasm_closure.func` and `wasm_closure.arity` (4.16) of a `wasm_closure`; the item count is the number of upvalues | `gc_closure_get` for an upvalue |
+| Coroutine's state | Field `wasm_coroutine.state` of a `wasm_coroutine` (4.4) | None |
+| Root slot | The word at `base + 8 * index`, with `base` from the `RootWindow` (4.11) | None |
 | Inline flonum | From its bits, by the `flonum.*` facts below. Making one from an `f64` needs no export either | `gc_as_flonum`, `gc_flonum` |
 | Boxed flonum | Field 0 of a `boxed_flonum` is the `f64`'s bits | `gc_as_flonum` |
 | Pair | Fields `pair.head` and `pair.tail` | `gc_car`, `gc_cdr` |
@@ -139,6 +143,15 @@ Every read checks that the header's type number is `L.number` and that each word
 | Counted view | An `extern_string` whose field `extern_string.hash` has its low `extern_string.counted_bits` bits not `0`: they are the character count plus one. Field `extern_string.range` is `start << 32 \| len`, `len` in bytes | `gc_string_len`, `gc_string_byte_len` |
 | Host's text | An `extern_string` whose field `extern_string.host` is not `0`: it is the handle of `gc_make_host_string`, and the part is `start..start + len` of field `extern_string.range`. Anything else has no host text | `gc_string_host_text` |
 | Table value | The read of 4.12, through cells of the host's own from `gc_hint_cells`. A miss calls `gc_table_get_hinted`, which fills the cell | `gc_table_get` |
+
+**Kinds.** The kind of a value is a number of the `kind.*` facts. The first rule that fits gives it:
+
+1. `bits & fixnum_mask == 0`: `kind_of_class.fixnum`.
+2. `bits & flonum_mask == flonum_mask`: `kind_of_class.flonum`.
+3. The tag `bits & tag_mask` is `object_tag`: `kind_of_type.<n>`, where `n` is the type number, or `kind_types` if that is less.
+4. The tag is `inline_string_tag` or `cursor_tag`: `kind_of_class.inline_string` or `kind_of_class.cursor`.
+5. `bits & char_bit` is not `0`: `kind_of_class.char`.
+6. Otherwise: `kind_of_constant.<n>`, where `n` is `bits >> constant_shift`, or `kind_constants` if that is less.
 
 **Inline flonums.** A value is an inline flonum when `bits & flonum_mask == flonum_mask`. Below, `r` is `flonum.rotate`, `base` is `flonum.special_base`, `step` is `flonum.special_step`, `last` is `step * (flonum.specials - 1)`, and subtraction wraps.
 

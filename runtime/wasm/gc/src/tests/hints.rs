@@ -154,18 +154,18 @@ fn a_collection_inside_a_step_that_frees_the_shape_changes_the_epoch() {
     let (a, b) = (sym("a"), sym("b"));
     let shape = gc_make_shape(vector(&[a, b]));
     let record = gc_make_shaped_table(shape, vector(&[fix(1), fix(2)]));
-    assert_eq!(gc_set_root(0, gc_make_weak(shape)), OK);
-    assert_eq!(gc_set_root(1, a), OK);
+    set_root(0, make_weak(shape));
+    set_root(1, a);
     assert_eq!(gc_table_get_hinted(record, a, cells), fix(1));
     let index = shape >> ragwort_wasm_layout::INDEX_SHIFT & ragwort_wasm_layout::INDEX_MASK;
     assert_eq!(cell_words(cells).expect("a cell")[1], super::EPOCH.get() | index);
     // Nothing keeps the record, so its shape dies in a collection inside the step, which never moves an object. The last
     // export call held no value.
-    assert_eq!(gc_weak_get(gc_get_root(0)), shape);
+    assert_eq!(weak_get(root(0)), shape);
     let before = epoch();
-    gc_get_root(0);
+    gc_heap_base();
     assert_eq!(with_arena_mut(Err(-1), |runtime| runtime.collect_for_call()), Ok(()));
-    assert_ne!(gc_weak_get(gc_get_root(0)), shape, "the shape outlived the collection");
+    assert_ne!(weak_get(root(0)), shape, "the shape outlived the collection");
     assert_ne!(epoch(), before, "a collection inside the step kept the epoch, though it freed the shape");
 }
 
@@ -175,13 +175,13 @@ fn a_minor_collection_that_frees_a_shape_changes_the_epoch() {
     assert_eq!(gc_init(2 << 20, 4), OK);
     assert_eq!(gc_begin_step(), OK);
     let (a, b) = (sym("a"), sym("b"));
-    assert_eq!(gc_set_root(0, a), OK);
-    assert_eq!(gc_set_root(1, b), OK);
+    set_root(0, a);
+    set_root(1, b);
     let kept = gc_make_shape(vector(&[a, b]));
-    assert_eq!(gc_set_root(2, kept), OK);
+    set_root(2, kept);
     assert_eq!(gc_collect_minor(), OK);
     let before = epoch();
-    let (a, b) = (gc_get_root(0), gc_get_root(1));
+    let (a, b) = (root(0), root(1));
     // A shape of the same keys in another order, which nothing keeps.
     assert_ne!(gc_make_shape(vector(&[b, a])), ERROR_SENTINEL);
     assert_eq!(gc_collect_minor(), OK);

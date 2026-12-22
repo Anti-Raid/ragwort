@@ -4,7 +4,6 @@
 use std::cell::RefCell;
 
 use ragwort_embedding_host::Fault;
-use ragwort_common_types::gc::Value;
 use ragwort_wasm_host::{HostDispatch, Wasm, WasmHostLib, WasmRuntime};
 
 use super::*;
@@ -70,7 +69,7 @@ fn an_epoch_interrupt_mid_run_breaks_the_runtime_and_a_new_one_runs() {
     let mut fresh = WasmRuntime::with_module(&engine, &runtime_module, 32 << 20, HostDispatch { libs: &LIBS }).expect("a new runtime");
     let answer = load_last(&mut fresh, "(rg/intr * 6 7)", 1 << 32);
     let result = fresh.step(|session| Wasm::<Wasmtime>::value(session, &answer).map(|value| value.bits())).expect("a step");
-    assert_eq!(result, Ok(Value::fixnum(42).expect("a fixnum").to_bits()));
+    assert_eq!(result, Ok(fixnum(42)));
     TICKED.with(|ticked| ticked.borrow_mut().take());
 }
 

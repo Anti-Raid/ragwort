@@ -1,10 +1,11 @@
 use super::*;
 use ragwort_common_types::gc::Value;
-use ragwort_common_intrinsics::IntrinsicIndex;
+use ragwort_common_intrinsics::Intrinsic;
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT, IMMUTABLE_VECTOR,
-    INDEX_MASK, KINDS, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, TABLE, TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, VECTOR,
-    kind_of_type_in, kind_types_in,
+    INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
+    TABLE_RECORD_SHAPE, TABLE_SHAPE, VECTOR, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
+    WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP, kind_of_type_in, kind_types_in,
 };
 use wasm_encoder::{
     CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
@@ -154,9 +155,9 @@ impl Probe {
         }
     }
 
-    fn emit(self, paths: &FastPaths, index: &IntrinsicIndex, code: &mut InstructionSink<'_>) {
+    fn emit(self, paths: &FastPaths, code: &mut InstructionSink<'_>) {
         if let Some(name) = self.intrinsic() {
-            let op = index.find(name).expect("the runtime has the intrinsic");
+            let op = Intrinsic::find(name).expect("the runtime has the intrinsic").to_u16();
             let args: Vec<u32> = (0..self.params().len() as u32).collect();
             paths.intrinsic_call(code, u32::from(op), &args, &[]);
             return;
@@ -196,11 +197,6 @@ fn runtime_bytes() -> Vec<u8> {
     std::fs::read(RUNTIME).expect("the runtime asset: build it with scripts/build-wasm-gc.sh")
 }
 
-/// Returns the index of intrinsics in the runtime asset's custom section.
-fn runtime_index() -> IntrinsicIndex {
-    IntrinsicIndex::from_module(&runtime_bytes()).expect("the runtime asset has an intrinsics section")
-}
-
 /// Builds a module that imports the runtime as `gc`, exports `init` (loads the bases, asks for its cells the first time,
 /// returns whether the stamps match) and one function per probe.
 fn probe_module() -> Vec<u8> {
@@ -215,7 +211,6 @@ fn probe_module() -> Vec<u8> {
     let mut declared = FunctionSection::new();
     let mut code = CodeSection::new();
     let mut exports = ExportSection::new();
-    let index = runtime_index();
     let first_type = Import::COUNT as u32;
     let first_function = Import::COUNT as u32;
 
@@ -251,7 +246,7 @@ fn probe_module() -> Vec<u8> {
         let paths = FastPaths { scratch: probe.params().len() as u32, ..paths };
         // Locals after the parameters: the scratch `i32`, then an `i64` for the table reads.
         let mut function = Function::new([(1, ValType::I32), (1, ValType::I64)]);
-        probe.emit(&paths, &index, &mut function.instructions());
+        probe.emit(&paths, &mut function.instructions());
         function.instructions().end();
         code.function(&function);
         exports.export(probe.name(), ExportKind::Func, first_function + position);
@@ -416,6 +411,43 @@ impl Linked {
         list
     }
 
+    /// Runs the intrinsic `name` on `args`, which it stores at `sp` of the running segment as compiled code does.
+    fn intrinsic(&mut self, name: &str, args: &[u64]) -> u64 {
+        let number = Intrinsic::find(name).expect("an intrinsic").to_u16();
+        self.intrinsic_by_number(i32::from(number), args)
+    }
+
+    /// Runs the intrinsic with the number `number` as [`Linked::intrinsic`] does.
+    fn intrinsic_by_number(&mut self, number: i32, args: &[u64]) -> u64 {
+        let sp_address = self.runtime_call::<(), i32>("gc_stack_window", ()) as usize + WINDOW_SP as usize;
+        let mut word = [0; 4];
+        self.memory.read(&self.store, sp_address, &mut word).expect("the window");
+        let mut sp = u32::from_le_bytes(word);
+        for arg in args {
+            self.memory.write(&mut self.store, sp as usize, &arg.to_le_bytes()).expect("the segment");
+            sp += 8;
+        }
+        self.memory.write(&mut self.store, sp_address, &sp.to_le_bytes()).expect("the window");
+        self.runtime_value::<(i32, i32)>("gc_intrinsic", (number, args.len() as i32)) as u64
+    }
+
+    /// Returns the word `offset` bytes past the header of the object `object`.
+    fn object_word(&mut self, object: u64, offset: u32) -> u64 {
+        let base = self.runtime_call::<(), i32>("gc_heap_base", ()) as u32 as usize;
+        let header = base + ((object >> INDEX_SHIFT & INDEX_MASK) * 8) as usize;
+        let mut word = [0; 8];
+        self.memory.read(&self.store, header + offset as usize, &mut word).expect("the object");
+        u64::from_le_bytes(word)
+    }
+
+    /// Returns the function, the arity and the count of upvalues of a closure.
+    fn closure_parts(&mut self, closure: i64) -> (u32, u32, u64) {
+        let closure = closure as u64;
+        let func = self.object_word(closure, WASM_CLOSURE.field_offset(WASM_CLOSURE_FUNC)) as u32;
+        let arity = self.object_word(closure, WASM_CLOSURE.field_offset(WASM_CLOSURE_ARITY)) as u32;
+        (func, arity, self.object_word(closure, 0) >> LENGTH_SHIFT)
+    }
+
     /// Returns a struct type named `name` with fields `fields`, a subtype of `parent` unless it is `#f`.
     fn struct_type(&mut self, name: &str, parent: u64, fields: &[&str]) -> u64 {
         let name = self.symbol(name);
@@ -426,26 +458,20 @@ impl Linked {
             flags.push(fixnum(0));
         }
         let (names, flags) = (self.list(&names), self.list(&flags));
-        let no = Value::FALSE.to_bits() as i64;
-        let ty = self.runtime_value::<(i64, i64, i64, i64, i64, i64)>(
-            "gc_make_struct_type",
-            (name as i64, parent as i64, names as i64, flags as i64, fixnum(0) as i64, no),
-        );
-        assert_ne!(ty as u64, ERROR_SENTINEL);
-        ty as u64
+        let ty = self.intrinsic("make-struct-type", &[name, parent, names, flags, fixnum(0)]);
+        assert_ne!(ty, ERROR_SENTINEL);
+        ty
     }
 
     /// Returns an instance of `ty` whose `count` fields hold 10, 20, 30 and so on.
     fn instance_of(&mut self, ty: u64, count: i32) -> u64 {
-        let instance = self.runtime_value::<i64>("gc_make_struct", ty as i64);
+        let mut args = vec![ty];
         for field in 0..count {
-            let status = self.runtime_call::<(i64, i32, i64), i32>(
-                "gc_struct_init_field",
-                (instance, field, fixnum(10 * (i64::from(field) + 1)) as i64),
-            );
-            assert_eq!(status, 0);
+            args.push(fixnum(10 * (i64::from(field) + 1)));
         }
-        instance as u64
+        let instance = self.intrinsic("make-struct", &args);
+        assert_ne!(instance, ERROR_SENTINEL);
+        instance
     }
 
     /// Returns a struct instance whose three fields hold 10, 20 and 30.
@@ -668,10 +694,9 @@ fn type_tests_agree_with_the_runtime_kinds() {
     }
     assert!(values.len() > linked.samples().len(), "no other vector type: the test needs another sample");
     for value in values {
-        let kind = linked.runtime_call::<i64, i32>("gc_kind_of", value as i64);
-        assert_eq!(kind, i32::from(Kind::of_in(Value::from_bits(value), &KINDS).number()));
-        let is_pair = i32::from(kind == i32::from(Kind::Pair.number()));
-        let is_vector = i32::from(kind == i32::from(Kind::Vector.number()));
+        let kind = Kind::of_in(Value::from_bits(value), &KINDS);
+        let is_pair = i32::from(kind == Kind::Pair);
+        let is_vector = i32::from(kind == Kind::Vector);
         assert_eq!(linked.probe_call::<i64, i32>("is_pair", value as i64), is_pair, "{value:#x}");
         assert_eq!(linked.probe_call::<i64, i32>("is_vector", value as i64), is_vector, "{value:#x}");
         assert_eq!(linked.probe_call::<i64, i32>("is_fixnum", value as i64), i32::from(value & 1 == 0));
@@ -887,12 +912,26 @@ impl Linked {
         assert_eq!(self.runtime_call::<(), i32>("gc_begin_step", ()), 0);
     }
 
+    /// Returns the address of root slot `index`.
+    fn root_address(&mut self, index: i32) -> usize {
+        let window = self.runtime_call::<(), i32>("gc_root_window", ()) as u32 as usize;
+        let mut word = [0; 4];
+        self.memory.read(&self.store, window + ROOTS_LEN as usize, &mut word).expect("the root window");
+        assert!((index as u32) < u32::from_le_bytes(word), "root {index}");
+        self.memory.read(&self.store, window + ROOTS_BASE as usize, &mut word).expect("the root window");
+        u32::from_le_bytes(word) as usize + index as usize * 8
+    }
+
     fn root(&mut self, index: i32) -> u64 {
-        self.runtime_value::<i32>("gc_get_root", index) as u64
+        let address = self.root_address(index);
+        let mut slot = [0; 8];
+        self.memory.read(&self.store, address, &mut slot).expect("the root slot");
+        u64::from_le_bytes(slot)
     }
 
     fn set_root(&mut self, index: i32, value: u64) {
-        assert_eq!(self.runtime_call::<(i32, i64), i32>("gc_set_root", (index, value as i64)), 0);
+        let address = self.root_address(index);
+        self.memory.write(&mut self.store, address, &value.to_le_bytes()).expect("the root slot");
     }
 
     /// Returns a vector in root 0 that a major collection has made old.
@@ -908,7 +947,7 @@ impl Linked {
     fn store_watched_pair(&mut self) -> bool {
         let vector = self.root(0);
         let pair = self.cons(fixnum(7), fixnum(8));
-        let watch = self.runtime_value::<i64>("gc_make_weak", pair as i64) as u64;
+        let watch = self.intrinsic("make-weak", &[pair]);
         self.set_root(1, watch);
         self.fail();
         assert_eq!(self.probe_call::<(i64, i32, i64), i32>("vector_set", (vector as i64, 1, pair as i64)), 0);
@@ -978,12 +1017,12 @@ fn a_young_object_stored_into_an_old_one_survives_a_minor_collection() {
     let slot = (vector >> INDEX_SHIFT) + 1;
     let index = ((64 - slot % 64) % 64) as i32;
     let pair = linked.cons(fixnum(7), fixnum(8));
-    let watch = linked.runtime_value::<i64>("gc_make_weak", pair as i64) as u64;
+    let watch = linked.intrinsic("make-weak", &[pair]);
     linked.set_root(1, watch);
     assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", (vector as i64, index, pair as i64)), 0);
     linked.collect("gc_collect_minor", None);
     let watch = linked.root(1);
-    let pair = linked.runtime_value::<i64>("gc_weak_get", watch as i64) as u64;
+    let pair = linked.intrinsic("weak/upgrade", &[watch]);
     assert_ne!(pair, Value::NIL.to_bits(), "the stored pair was collected");
     let vector = linked.root(0);
     assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (vector as i64, index)) as u64, pair);
@@ -1053,7 +1092,7 @@ fn an_object_moved_into_a_marked_owner_while_a_major_collection_marks_survives_i
             continue;
         }
         reached += 1;
-        let watch = linked.runtime_value::<i64>("gc_make_weak", pair as i64) as u64;
+        let watch = linked.intrinsic("make-weak", &[pair]);
         linked.set_root(1, watch);
         // Dirty the slot's card first: while marking runs, a store into a dirty card still needs the barrier.
         assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", (target as i64, 1, witness as i64)), 0);
@@ -1064,7 +1103,7 @@ fn an_object_moved_into_a_marked_owner_while_a_major_collection_marks_survives_i
         assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", (end as i64, 0, empty)), 0);
         linked.collect("gc_collect", None);
         let watch = linked.root(1);
-        let pair = linked.runtime_value::<i64>("gc_weak_get", watch as i64) as u64;
+        let pair = linked.intrinsic("weak/upgrade", &[watch]);
         assert_ne!(pair, Value::NIL.to_bits(), "the moved pair was collected (owner {owner})");
         let target = linked.root(owner);
         assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (target as i64, 1)) as u64, pair);
@@ -1085,7 +1124,7 @@ fn a_store_into_a_dirty_card_skips_the_barrier_and_its_object_survives() {
     let mut called = Vec::new();
     for (root, at) in [(1, index), (2, index + 1), (3, index + 64)] {
         let pair = linked.cons(fixnum(i64::from(at)), fixnum(0));
-        let watch = linked.runtime_value::<i64>("gc_make_weak", pair as i64) as u64;
+        let watch = linked.intrinsic("make-weak", &[pair]);
         linked.set_root(root, watch);
         linked.fail();
         assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", (vector as i64, at, pair as i64)), 0);
@@ -1096,23 +1135,11 @@ fn a_store_into_a_dirty_card_skips_the_barrier_and_its_object_survives() {
     let vector = linked.root(0);
     for (root, at) in [(1, index), (2, index + 1), (3, index + 64)] {
         let watch = linked.root(root);
-        let pair = linked.runtime_value::<i64>("gc_weak_get", watch as i64) as u64;
+        let pair = linked.intrinsic("weak/upgrade", &[watch]);
         assert_ne!(pair, Value::NIL.to_bits(), "the pair at {at} was collected");
         assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (vector as i64, at)) as u64, pair);
         assert_eq!(linked.runtime_value::<i64>("gc_car", pair as i64) as u64, fixnum(i64::from(at)));
     }
-}
-
-#[test]
-fn the_runtime_publishes_one_index_of_intrinsics_in_its_section_and_its_memory() {
-    let mut linked = Linked::new();
-    let address = linked.runtime_call::<(), i32>("gc_intrinsic_index", ()) as usize;
-    let length = linked.runtime_call::<(), i32>("gc_intrinsic_index_len", ()) as usize;
-    let mut bytes = vec![0; length];
-    linked.memory.read(&linked.store, address, &mut bytes).expect("the index");
-    let exported = IntrinsicIndex::parse(&bytes).expect("the exported index parses");
-    assert_eq!(exported, runtime_index());
-    assert_eq!(exported, ragwort_common_intrinsics::index(), "the asset was built from other sources: rebuild it");
 }
 
 impl Linked {
@@ -1183,7 +1210,7 @@ fn read_samples(linked: &mut Linked) -> (Vec<u64>, Vec<u64>) {
     let deleted = linked.table(&[(a, fixnum(4)), (b, fixnum(5)), (c, fixnum(6))]);
     assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_table_delete", (deleted as i64, b as i64)), 1);
     let frozen = linked.table(&[(c, fixnum(7)), (a, fixnum(8))]);
-    assert_eq!(linked.runtime_call::<i64, i32>("gc_table_freeze", frozen as i64), 0);
+    assert_ne!(linked.intrinsic("table-freeze!", &[frozen]), ERROR_SENTINEL);
     // A fixnum key takes a table out of shape mode.
     let map = linked.table(&[(a, fixnum(11)), (fixnum(5), fixnum(55)), (e, fixnum(12))]);
     let emptied = linked.table(&[(fixnum(1), fixnum(9)), (a, fixnum(13))]);
@@ -1277,16 +1304,16 @@ fn a_collection_that_frees_no_shape_keeps_the_cells() {
         let shape = linked.shape(&[b, c]);
         let record = linked.record(shape, &[fixnum(3), fixnum(4)]);
         for (slot, value) in [(0, table), (1, record), (2, b), (3, c)] {
-            assert_eq!(linked.runtime_call::<(i32, i64), i32>("gc_set_root", (slot, value as i64)), 0);
+            linked.set_root(slot, value);
         }
         for (slot, expected) in [(0, fixnum(2)), (1, fixnum(3))] {
-            let object = linked.runtime_value::<i32>("gc_get_root", slot) as u64;
-            let key = linked.runtime_value::<i32>("gc_get_root", 2) as u64;
+            let object = linked.root(slot);
+            let key = linked.root(2);
             assert_eq!(linked.check_read(Probe::TableRef, object, key), expected);
             assert!(!linked.read_calls(Probe::TableRef, object, key, expected));
             assert_eq!(linked.runtime_call::<(), i32>(collection, ()), status, "{collection}");
-            let object = linked.runtime_value::<i32>("gc_get_root", slot) as u64;
-            let key = linked.runtime_value::<i32>("gc_get_root", 2) as u64;
+            let object = linked.root(slot);
+            let key = linked.root(2);
             assert!(!linked.read_calls(Probe::TableRef, object, key, expected), "a read after {collection} called the runtime");
         }
     }
@@ -1300,18 +1327,18 @@ fn a_collection_that_frees_a_shape_makes_the_next_read_call_the_runtime() {
     let shape = linked.shape(&[a, b]);
     let record = linked.record(shape, &[fixnum(1), fixnum(2)]);
     for (slot, value) in [(0, record), (1, a), (2, b)] {
-        assert_eq!(linked.runtime_call::<(i32, i64), i32>("gc_set_root", (slot, value as i64)), 0);
+        linked.set_root(slot, value);
     }
     for collection in ["gc_collect_minor", "gc_collect"] {
-        let record = linked.runtime_value::<i32>("gc_get_root", 0) as u64;
-        let (a, b) = (linked.runtime_value::<i32>("gc_get_root", 1) as u64, linked.runtime_value::<i32>("gc_get_root", 2) as u64);
+        let record = linked.root(0);
+        let (a, b) = (linked.root(1), linked.root(2));
         assert_eq!(linked.check_read(Probe::TableRef, record, a), fixnum(1));
         assert!(!linked.read_calls(Probe::TableRef, record, a, fixnum(1)));
         // A shape of the same keys in another order, which nothing keeps.
         linked.shape(&[b, a]);
         assert_eq!(linked.runtime_call::<(), i32>(collection, ()), 0);
-        let record = linked.runtime_value::<i32>("gc_get_root", 0) as u64;
-        let a = linked.runtime_value::<i32>("gc_get_root", 1) as u64;
+        let record = linked.root(0);
+        let a = linked.root(1);
         assert!(linked.read_calls(Probe::TableRef, record, a, fixnum(1)), "a read after {collection} freed a shape used an old cell");
         assert!(!linked.read_calls(Probe::TableRef, record, a, fixnum(1)));
     }
@@ -1351,12 +1378,12 @@ fn an_absent_key_of_a_shape_reads_without_calling_the_runtime() {
 fn a_cell_never_reads_for_a_shape_that_took_a_dead_shapes_index() {
     let mut linked = Linked::new();
     let a = linked.symbol("a");
-    assert_eq!(linked.runtime_call::<(i32, i64), i32>("gc_set_root", (0, a as i64)), 0);
+    linked.set_root(0, a);
     let mut reused = 0;
     for round in 0..40 {
         // A collection first, so that the shapes below take the space that the last round left.
         assert_eq!(linked.runtime_call::<(), i32>("gc_collect", ()), 0);
-        let a = linked.runtime_value::<i32>("gc_get_root", 0) as u64;
+        let a = linked.root(0);
         // Nothing keeps the record or its shape, in which `a` is at position 0.
         let filler = linked.symbol(&format!("x{round}"));
         let old_shape = linked.shape(&[a, filler]);
@@ -1368,7 +1395,7 @@ fn a_cell_never_reads_for_a_shape_that_took_a_dead_shapes_index() {
             "gc_collect"
         };
         assert_eq!(linked.runtime_call::<(), i32>(collection, ()), 0);
-        let a = linked.runtime_value::<i32>("gc_get_root", 0) as u64;
+        let a = linked.root(0);
         // New shapes of as many keys, with `a` at position 1, until one takes the old shape's index. That one is read while
         // the cell still holds what the read of the old record left.
         for other in 0..64 {
@@ -1399,8 +1426,8 @@ fn a_boundary_collection_that_moves_the_shape_makes_the_next_read_call_the_runti
             let filler = linked.symbol("z");
             let shape = linked.shape(&[filler, a, b]);
             kept = linked.record(shape, &[fixnum(1), fixnum(2), fixnum(3)]);
-            assert_eq!(linked.runtime_call::<(i32, i64), i32>("gc_set_root", (0, kept as i64)), 0);
-            assert_eq!(linked.runtime_call::<(i32, i64), i32>("gc_set_root", (1, a as i64)), 0);
+            linked.set_root(0, kept);
+            linked.set_root(1, a);
         }
     }
     let old_shape = linked.record_shape(kept);
@@ -1411,8 +1438,8 @@ fn a_boundary_collection_that_moves_the_shape_makes_the_next_read_call_the_runti
         assert_eq!(linked.runtime_call::<(), i32>("gc_end_step", ()), 0);
         assert_eq!(linked.runtime_call::<(), i32>("gc_collect", ()), 0);
         assert_eq!(linked.runtime_call::<(), i32>("gc_begin_step", ()), 0);
-        let record = linked.runtime_value::<i32>("gc_get_root", 0) as u64;
-        let key = linked.runtime_value::<i32>("gc_get_root", 1) as u64;
+        let record = linked.root(0);
+        let key = linked.root(1);
         moved = linked.record_shape(record) != old_shape;
         // A collection that moves nothing and frees no shape may keep the cell.
         let called = linked.read_calls(Probe::TableRef, record, key, fixnum(2));
@@ -1446,13 +1473,13 @@ fn every_export_returns_one_result() {
 #[test]
 fn a_failed_export_of_each_group_leaves_its_status_in_the_word() {
     const ERR_TYPE: i32 = 3;
-    const ERR_OUT_OF_BOUNDS: i32 = 4;
+    const ERR_OUT_OF_MEMORY: i32 = 2;
     const ERR_NOT_FOUND: i32 = 7;
     let mut linked = Linked::new();
     let pair = linked.cons(fixnum(1), fixnum(2));
-    // Lifecycle: a root past the slots.
-    assert_eq!(linked.runtime_call::<i32, i64>("gc_get_root", 1_000_000) as u64, ERROR_SENTINEL);
-    assert_eq!(linked.last_error(), ERR_OUT_OF_BOUNDS);
+    // Lifecycle: more root slots than the arena has room for.
+    assert_eq!(linked.runtime_call::<i32, i32>("gc_grow_roots", 100_000_000), -ERR_OUT_OF_MEMORY);
+    assert_eq!(linked.last_error(), ERR_OUT_OF_MEMORY);
     // Collections: the head of a fixnum, then a key that a table lacks. A success after a failure leaves 0.
     assert_eq!(linked.runtime_call::<i64, i64>("gc_car", fixnum(1) as i64) as u64, ERROR_SENTINEL);
     assert_eq!(linked.last_error(), ERR_TYPE);
@@ -1512,7 +1539,8 @@ fn parse_layout_json(text: &str) -> Option<Vec<(String, JsonValue)>> {
 fn the_layout_json_next_to_the_asset_has_every_constant_and_the_runtime_stamp() {
     let text = std::fs::read_to_string(LAYOUT_JSON).expect("the layout JSON: build it with scripts/build-wasm-gc.sh");
     let entries = parse_layout_json(&text).expect("the layout JSON is a flat object of integers and hex strings");
-    let facts = ragwort_wasm_layout::facts();
+    let mut facts = ragwort_wasm_layout::facts();
+    facts.extend(ragwort_wasm_layout::intrinsic_facts());
     assert_eq!(entries.len(), facts.len() + 2, "a key per fact, the format and the stamp");
     assert_eq!(entries[0], ("format".to_string(), JsonValue::Number(i128::from(ragwort_wasm_layout::JSON_FORMAT))));
     let mut linked = Linked::new();
@@ -1526,6 +1554,47 @@ fn the_layout_json_next_to_the_asset_has_every_constant_and_the_runtime_stamp() 
         };
         assert_eq!(read, fact.value, "{key}");
     }
+}
+
+#[test]
+fn the_layout_json_gives_the_numbers_and_arities_that_the_runtime_takes() {
+    let text = std::fs::read_to_string(LAYOUT_JSON).expect("the layout JSON: build it with scripts/build-wasm-gc.sh");
+    let entries = parse_layout_json(&text).expect("the layout JSON is a flat object of integers and hex strings");
+    let mut facts = std::collections::HashMap::new();
+    for (key, value) in entries {
+        if let (Some(key), JsonValue::Number(number)) = (key.strip_prefix("intrinsic."), value) {
+            facts.insert(key.to_string(), number);
+        }
+    }
+    let mut linked = Linked::new();
+    let pair = linked.cons(fixnum(1), fixnum(2));
+    assert_eq!(linked.intrinsic_by_number(facts["cdr.number"] as i32, &[pair]), fixnum(2));
+    let wrong_count = i32::try_from(ragwort_common_core::Fault::Arity.kind()).expect("a small number");
+    let mut numbers = Vec::new();
+    for (key, &number) in &facts {
+        let Some(name) = key.strip_suffix(".number") else { continue };
+        numbers.push(number);
+        let (least, most) = (facts[&format!("{name}.args_min")], facts[&format!("{name}.args_max")]);
+        // The runtime checks the count before it runs the intrinsic, so counts that it refuses are safe to try.
+        let mut refused = Vec::new();
+        if least > 0 {
+            refused.push(least - 1);
+        }
+        if most >= 0 {
+            refused.push(most + 1);
+        }
+        if facts.contains_key(&format!("{name}.args_even")) {
+            refused.push(1);
+        }
+        for count in refused {
+            let args = vec![fixnum(0); count as usize];
+            assert_eq!(linked.intrinsic_by_number(number as i32, &args), ERROR_SENTINEL, "{name} of {count}");
+            assert_eq!(linked.runtime_call::<(), i32>("gc_last_fault", ()), wrong_count, "{name} of {count}");
+        }
+    }
+    numbers.sort_unstable();
+    let expected: Vec<i128> = (0..Intrinsic::COUNT as i128).collect();
+    assert_eq!(numbers, expected, "each intrinsic of the runtime has one number in the JSON");
 }
 
 /// Reads `(cursor, end, young)` directly from the runtime's bump-allocation window in linear memory.
@@ -1600,10 +1669,10 @@ fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
 
     // Root only the outer list plus weak watchers on every inner object, then force an evacuating collection.
     // Because no Rust path has constructed a Pair, Box, WasmWinder, or WasmClosure yet, survival proves pre-registration.
-    let w_seed = linked.runtime_value::<i64>("gc_make_weak", seed);
-    let w_bx = linked.runtime_value::<i64>("gc_make_weak", bx);
-    let w_winder = linked.runtime_value::<i64>("gc_make_weak", winder);
-    let w_cl = linked.runtime_value::<i64>("gc_make_weak", cl);
+    let w_seed = linked.intrinsic("make-weak", &[seed as u64]) as i64;
+    let w_bx = linked.intrinsic("make-weak", &[bx as u64]) as i64;
+    let w_winder = linked.intrinsic("make-weak", &[winder as u64]) as i64;
+    let w_cl = linked.intrinsic("make-weak", &[cl as u64]) as i64;
     let watchers = linked.runtime_value::<(i32, i64)>("gc_make_vector", (4, Value::FALSE.to_bits() as i64));
     for (idx, weak) in [w_seed, w_bx, w_winder, w_cl].into_iter().enumerate() {
         assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (watchers, idx as i32, weak)), 0);
@@ -1615,7 +1684,7 @@ fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
     let watchers = linked.root(1) as i64;
     for (idx, name) in [(0, "seed"), (1, "bx"), (2, "winder"), (3, "cl")] {
         let weak = linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (watchers, idx));
-        let watched = linked.runtime_call::<i64, i64>("gc_weak_get", weak);
+        let watched = linked.intrinsic("weak/upgrade", &[weak as u64]) as i64;
         assert_ne!(watched, Value::NIL.to_bits() as i64, "{name} was not traced through inline-allocated parents");
     }
 
@@ -1631,13 +1700,11 @@ fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
 
     let seed = linked.runtime_call::<i64, i64>("gc_box_get", bx);
     assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_vector_ref", (seed, 0)) as u64, fixnum(99));
-    assert_eq!(linked.runtime_call::<i64, i64>("gc_winder_before", winder), bx);
-    assert_eq!(linked.runtime_call::<i64, i64>("gc_winder_after", winder) as u64, fixnum(7));
-    assert_eq!(linked.runtime_call::<i64, i64>("gc_winder_parent", winder), nil);
+    for (field, expected) in [(WASM_WINDER_BEFORE, bx as u64), (WASM_WINDER_AFTER, fixnum(7)), (WASM_WINDER_PARENT, nil as u64)] {
+        assert_eq!(linked.object_word(winder as u64, WASM_WINDER.field_offset(field)), expected, "winder field {field}");
+    }
 
-    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_func", cl), 17);
-    assert_eq!(linked.runtime_call::<i64, i64>("gc_closure_arity", cl) as u32, ARITY_REST | 2);
-    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_len", cl), 3);
+    assert_eq!(linked.closure_parts(cl), (17, ARITY_REST | 2, 3));
     assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 0)), bx);
     assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 1)), winder);
     assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 2)) as u64, fixnum(55));
@@ -1649,9 +1716,7 @@ fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
         assert_eq!(linked.last_error(), 0, "wide closure (> MAX_INLINE_UPVALUES) must call gc_make_closure");
         val
     };
-    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_func", wide_cl), 23);
-    assert_eq!(linked.runtime_call::<i64, i64>("gc_closure_arity", wide_cl), 1);
-    assert_eq!(linked.runtime_call::<i64, i32>("gc_closure_len", wide_cl), (MAX_INLINE_UPVALUES + 2) as i32);
+    assert_eq!(linked.closure_parts(wide_cl), (23, 1, u64::from(MAX_INLINE_UPVALUES) + 2));
 }
 
 #[test]
@@ -1719,12 +1784,12 @@ fn inline_alloc_falls_back_during_marking_and_across_holes_and_triggers_nursery_
     let old_box = linked.root(0) as i64;
     // Allocate a young pair held ONLY by `old_box`, then watch it with a weak ref across minor GC.
     let young_pair = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(777) as i64, Value::NULL.to_bits() as i64));
-    let watch = linked.runtime_value::<i64>("gc_make_weak", young_pair);
+    let watch = linked.intrinsic("make-weak", &[young_pair as u64]) as i64;
     linked.set_root(1, watch as u64);
     assert_eq!(linked.probe_call::<(i64, i64), i32>("box_set", (old_box, young_pair)), 0);
     linked.collect("gc_collect_minor", None);
     let watch = linked.root(1) as i64;
-    let alive = linked.runtime_call::<i64, i64>("gc_weak_get", watch);
+    let alive = linked.intrinsic("weak/upgrade", &[watch as u64]) as i64;
     assert_ne!(alive, Value::NIL.to_bits() as i64, "dirty card on old inline box must retain young target (needs Bits::Starts)");
     assert_eq!(linked.runtime_call::<i64, i64>("gc_car", alive) as u64, fixnum(777));
 }

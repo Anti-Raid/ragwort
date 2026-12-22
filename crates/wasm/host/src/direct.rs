@@ -174,7 +174,7 @@ impl Layouts {
         Ok(TextPlace::Host { handle, start: (range >> 32) as u32, len: range as u32 })
     }
 
-    /// Returns whether `bits` are of a shape, as `gc_is_shape` answers.
+    /// Returns whether `bits` are of a shape.
     pub(crate) fn is_shape(&self, memory: &[u8], bits: u64) -> Result<bool, Fault> {
         Ok(self.checked(memory, bits, SHAPE)?.is_some())
     }

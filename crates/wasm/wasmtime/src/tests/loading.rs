@@ -1,9 +1,8 @@
 //! Loading source inside the runtime with `gc_load_module` (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20): a failed load leaves the runtime as it
 //! was, untrusted source of any size fails with a status and never traps, and a load collects while it runs.
 
-use ragwort_common_types::gc::Value;
 use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmRuntime, WasmSession};
-use ragwort_wasm_host::layout::{ERROR_SENTINEL, STATUS_OUT_OF_MEMORY as ERR_OUT_OF_MEMORY};
+use ragwort_wasm_host::layout::{ERROR_SENTINEL, STATUS_OUT_OF_MEMORY as ERR_OUT_OF_MEMORY, VALUE_FALSE, VALUE_NULL, VALUE_TRUE};
 
 use super::*;
 
@@ -20,7 +19,7 @@ fn load_in(session: &mut WasmSession<'_, '_, Wasmtime>, name: &str, source: &str
     let mut result = [0];
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
-    instance.call(Export::LoadModule, &[name_value, source_value, libraries, Value::FALSE.to_bits()], &mut result).expect("gc_load_module does not trap");
+    instance.call(Export::LoadModule, &[name_value, source_value, libraries, VALUE_FALSE], &mut result).expect("gc_load_module does not trap");
     if result[0] == ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("the last-error word");
@@ -28,7 +27,7 @@ fn load_in(session: &mut WasmSession<'_, '_, Wasmtime>, name: &str, source: &str
     }
     let pair = result[0];
     instance.call(Export::Car, &[pair], &mut result).expect("gc_car");
-    let ran = result[0] == Value::TRUE.to_bits();
+    let ran = result[0] == VALUE_TRUE;
     instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
     Ok((ran, result[0]))
 }
@@ -129,7 +128,7 @@ fn a_failed_load_leaves_later_loads_working() {
             assert!(ran);
             let mut result = [0];
             session.instance().call(Export::VectorRef, &[user, 1], &mut result).expect("gc_vector_ref");
-            assert_eq!(result[0], Value::fixnum(1).expect("a fixnum").to_bits());
+            assert_eq!(result[0], fixnum(1));
         })
         .expect("a step");
 }
@@ -248,7 +247,7 @@ fn a_load_collects_while_its_forms_run() {
             assert!(ran);
             let mut result = [0];
             session.instance().call(Export::VectorRef, &[loaded, 1], &mut result).expect("gc_vector_ref");
-            assert_eq!(result[0], Value::fixnum(2002).expect("a fixnum").to_bits());
+            assert_eq!(result[0], fixnum(2002));
         })
         .expect("a step");
 }
@@ -267,25 +266,20 @@ fn load_main(source: &str) -> (u64, u64) {
             let text = kept_string(session, source);
             let instance = session.instance();
             let mut result = [0];
-            instance.call(Export::LoadModule, &[name, text, table, Value::FALSE.to_bits()], &mut result).expect("gc_load_module does not trap");
+            instance.call(Export::LoadModule, &[name, text, table, VALUE_FALSE], &mut result).expect("gc_load_module does not trap");
             assert_ne!(result[0], ERROR_SENTINEL, "the load fails with a status");
             let pair = result[0];
             instance.call(Export::Car, &[pair], &mut result).expect("gc_car");
             let head = result[0];
             instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
             let tail = result[0];
-            if head == Value::TRUE.to_bits() {
+            if head == VALUE_TRUE {
                 instance.call(Export::VectorRef, &[tail, 1], &mut result).expect("gc_vector_ref");
                 return (head, result[0]);
             }
             (head, tail)
         })
         .expect("a step")
-}
-
-/// Returns the bits of the fixnum `number`.
-fn fixnum(number: i64) -> u64 {
-    Value::fixnum(number).expect("a fixnum").to_bits()
 }
 
 #[test]
@@ -306,7 +300,7 @@ fn tracebacks_and_blame_match_the_bytecode_back_end() {
                '((car-of "main" 5) (#f "(...tail calls...)" #f) (call "main" 7) (#f "main" 11))) 2 0)
    (if (equal? (guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e)))) (table-has? 5 'x))
                '(wrong-type table-has? (5 x))) 4 0))"#;
-    assert_eq!(load_main(source), (Value::TRUE.to_bits(), fixnum(7)));
+    assert_eq!(load_main(source), (VALUE_TRUE, fixnum(7)));
 }
 
 #[test]
@@ -321,7 +315,7 @@ fn debug_info_and_traceback_walk_the_records() {
    (if (equal? (named) "named") 2 0)
    (if (equal? (let ((r ((vector-ref (vector wrapper) 0)))) r) "main:3 function lines\n(...tail calls...)\nmain:7\n") 4 0)
    (if (equal? (call-with-values (lambda () (debug/info named "na")) list) '("named" 0 #f)) 8 0))"#;
-    assert_eq!(load_main(source), (Value::TRUE.to_bits(), fixnum(15)));
+    assert_eq!(load_main(source), (VALUE_TRUE, fixnum(15)));
 }
 
 /// Loads `source` as `main`, which must fail to read, expand or compile, and returns the error's kind, message and
@@ -343,9 +337,9 @@ fn load_error(source: &str) -> (&'static str, String, Vec<i64>) {
             instance.call(Export::ErrorIrritants, &[error], &mut result).expect("gc_error_irritants");
             let mut at = result[0];
             let mut numbers = Vec::new();
-            while at != Value::NULL.to_bits() {
+            while at != VALUE_NULL {
                 instance.call(Export::Car, &[at], &mut result).expect("gc_car");
-                if let Some(number) = Value::from_bits(result[0]).as_fixnum() {
+                if let Some(number) = as_fixnum(result[0]) {
                     numbers.push(number);
                 }
                 instance.call(Export::Cdr, &[at], &mut result).expect("gc_cdr");
@@ -452,7 +446,7 @@ fn a_macro_runs_in_the_load_that_defines_it() {
 (define a (tripled))
 (define-syntax twice (syntax-rules () ((_ e) (+ e e))))
 (+ a (twice 5))";
-    assert_eq!(load_main(source), (Value::TRUE.to_bits(), fixnum(22)));
+    assert_eq!(load_main(source), (VALUE_TRUE, fixnum(22)));
 }
 
 /// A second runtime of an engine that loads the same source as the first gets the modules that the first compiled: the
