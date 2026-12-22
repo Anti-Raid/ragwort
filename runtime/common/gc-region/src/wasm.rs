@@ -8,7 +8,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
-use std::ops::Range;
 
 /// The size of a wasm page in bytes.
 const WASM_PAGE: usize = 65536;
@@ -99,14 +98,6 @@ impl Backing {
         // and every bit pattern is a valid `u64`. The slice borrows `self`, so it cannot outlive the backing, whose block
         // only returns to the free list on drop. `Backing` is `!Sync`, so all views are on one thread.
         unsafe { std::slice::from_raw_parts(self.start as *const Cell<u64>, self.len) }
-    }
-
-    pub(crate) fn release(&mut self, _range: Range<usize>) -> Range<usize> {
-        0..0
-    }
-
-    pub(crate) fn releases() -> bool {
-        false
     }
 
     /// Records that no word at or past `words` was written.

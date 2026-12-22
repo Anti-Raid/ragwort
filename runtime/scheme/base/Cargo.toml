@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-common-types = { path = "../../common/types", default-features = false }
-ragwort-reader-scheme = { path = "../reader", default-features = false }
+ragwort-common-types = { path = "../../common/types" }
+ragwort-reader-scheme = { path = "../reader" }
 ragwort-common-core = { path = "../../common/core" }
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
 ragwort-common-front = { path = "../../common/front", default-features = false }
@@ -20,8 +20,7 @@ ragwort-embedding-modules = { path = "../../../crates/embedding/modules" }
 ragwort-wasm-wasmtime = { path = "../../../crates/wasm/wasmtime" }
 
 [features]
-default = ["mmap", "arena"]
-mmap = ["ragwort-common-types/mmap", "ragwort-reader-scheme/mmap", "ragwort-common-front/mmap", "ragwort-common-expander/mmap"]
+default = ["arena"]
 # Keeps each compile's trees in an arena; see ragwort-common-compiler.
 arena = ["ragwort-common-front/arena", "ragwort-common-expander/arena"]
 

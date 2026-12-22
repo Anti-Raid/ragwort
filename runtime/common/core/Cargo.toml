@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 bitflags = "2"
 ragwort-common-derive = { path = "../../../crates/common/derive" }
-ragwort-common-types = { path = "../types", default-features = false }
+ragwort-common-types = { path = "../types" }
 ragwort-common-shared = { path = "../../../crates/common/shared" }
 
 [lints]

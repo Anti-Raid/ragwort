@@ -5,14 +5,13 @@ edition = "2024"
 
 [dependencies]
 ragwort-common-alloc = { path = "../alloc" }
-ragwort-common-types = { path = "../types", default-features = false }
+ragwort-common-types = { path = "../types" }
 ragwort-common-core = { path = "../core" }
 ragwort-common-intrinsics = { path = "../intrinsics" }
 
 
 [features]
-default = ["mmap", "arena"]
-mmap = ["ragwort-common-types/mmap"]
+default = ["arena"]
 # Keeps each compile's trees in one arena, freed at once, rather than one allocation each.
 arena = ["ragwort-common-alloc/bumpalo"]
 

@@ -276,7 +276,8 @@ fn read_code(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     Some(modules)
 }
 
-/// The wasmtime engine, configured for the runtime.
+/// The wasmtime engine, configured for the runtime. A clone is the same engine and shares its compiled modules.
+#[derive(Clone)]
 pub struct Wasmtime {
     engine: wasmtime::Engine,
     /// The compiled modules of this engine's runtimes, shared by them.

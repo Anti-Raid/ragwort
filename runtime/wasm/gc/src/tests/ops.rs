@@ -345,6 +345,14 @@ pub(crate) fn closure_parts(closure: u64) -> (u32, u32, usize) {
     parts.expect("a closure")
 }
 
+/// Upvalue `index` of a closure.
+pub(crate) fn upvalue(closure: u64, index: usize) -> u64 {
+    let read = with_arena_mut(None, |rt| {
+        rt.arena.mutate(|mc| Some(Value::from_bits(closure).downcast::<WasmClosure>(mc)?.items(mc).get(index).to_bits()))
+    });
+    read.expect("a closure")
+}
+
 /// The `before`, `after` and `parent` of a winder.
 pub(crate) fn winder_parts(winder: u64) -> (u64, u64, u64) {
     let parts = with_arena_mut(None, |rt| {

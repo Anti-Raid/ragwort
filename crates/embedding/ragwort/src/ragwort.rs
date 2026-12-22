@@ -206,7 +206,7 @@ impl Bundle {
     }
 
     /// Makes the bundle of the compiled runtime `runtime`.
-    fn with_runtime(engine: Wasmtime, runtime: <Wasmtime as Engine>::Module, modules: &[&'static PrebuiltModule], hosts: Hosts) -> Result<Self, Error> {
+    pub(crate) fn with_runtime(engine: Wasmtime, runtime: <Wasmtime as Engine>::Module, modules: &[&'static PrebuiltModule], hosts: Hosts) -> Result<Self, Error> {
         hosts.check(&engine, &runtime)?;
         let mut ordered = Vec::new();
         for module in modules {

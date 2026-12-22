@@ -144,7 +144,6 @@ arithmetic itself runs through `gc_intrinsic` (5.20).
 | `gc_box_set` | `(b: u64, val: u64) -> i32` | compiled code | Overwrites the value inside `b`. |
 | `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | both | Allocates a `WasmClosure` with table index `func_idx`, encoded `arity`, and `upvalues` GC-traced slots initialized to `NULL`. |
 | `gc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | compiled code | Allocates a `WasmCaseClosure` for `table_base` and `clauses` with `upvalues` GC-traced slots initialized to `NULL`. |
-| `gc_closure_get` | `(cl: u64, index: u32) -> u64` | compiled code | Reads upvalue `index` (supports both `WasmClosure` and `WasmCaseClosure`). |
 | `gc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | compiled code | Writes `val` to upvalue `index` (supports both `WasmClosure` and `WasmCaseClosure`). |
 
 ### 5.13 Structs & Subtypes

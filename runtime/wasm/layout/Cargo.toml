@@ -6,7 +6,7 @@ publish = false
 
 # The layout facts that the wasm runtime, the fast paths of compiled code and the host share, and the stamp over them.
 [dependencies]
-ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-common-types = { path = "../../common/types" }
 ragwort-common-core = { path = "../../common/core" }
 # For the stamp: code names intrinsics by number, so the index of intrinsics is part of the layout.
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }

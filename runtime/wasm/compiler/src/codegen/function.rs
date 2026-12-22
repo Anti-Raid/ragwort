@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use ragwort_common_compiler::l5::{Block, BlockData, Captured, End, Function, Inst, Keys, Val};
 use ragwort_common_compiler::{CompileError, Prim, SlotOp, ir};
 use ragwort_common_core::kind::{Kind, Kinds};
+use ragwort_common_core::objects::ModuleFields;
 use ragwort_common_core::{Fault, MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
@@ -1158,8 +1159,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Const(dst, value) => self.constant(code, *value, self.local(*dst))?,
             Inst::Upvalue(dst, upvalue) => {
                 let into = self.local(*dst);
-                code.local_get(self.local(self.function.this)).i32_const(*upvalue as i32).call(Extra::ClosureGet.index()).local_set(into);
-                self.raise_on_error(code, into);
+                self.convention.paths.closure_item(code, self.local(self.function.this), *upvalue);
+                code.local_set(into);
             }
             Inst::Caught { .. } => {}
             Inst::Pin { dst, src } => {
@@ -1288,7 +1289,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                                 code.local_get(self.local(*value));
                             }
                             Captured::Upvalue(upvalue) => {
-                                code.local_get(self.local(self.function.this)).i32_const(*upvalue as i32).call(Extra::ClosureGet.index());
+                                self.convention.paths.closure_item(code, self.local(self.function.this), *upvalue);
                             }
                         }
                         code.call(Extra::ClosureSet.index()).local_set(self.status);
@@ -1492,31 +1493,22 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
     }
 
-    /// Reads a variable of an imported library, as `(module-ref module slot)` does. The module must be a constant: the
-    /// loader puts the library's module in its place, so the read sees later stores.
+    /// Reads a variable of an imported library, as `(module-ref module slot)` does. Both must be constants: the loader puts the
+    /// library's module in place of the first, so the read sees later stores.
     fn module_ref(&mut self, code: &mut InstructionSink<'_>, into: u32, args: &[Val]) -> Result<(), CompileError> {
-        let [module, slot] = args else { return Err(CompileError::InvalidIrFound("a module-ref of a module that is no constant")) };
+        let [module, slot] = args else { return Err(CompileError::InvalidIrFound("a module-ref without a module and a slot")) };
         let constant = self.constant_of.get(&module.0).copied();
-        if constant.and_then(|value| value.downcast::<ragwort_common_core::objects::Module>(self.mc)).is_none() {
+        let Some(library) = constant.and_then(|value| value.downcast::<ragwort_common_core::objects::Module>(self.mc)) else {
             return Err(CompileError::InvalidIrFound("a module-ref of a module that is no constant"));
-        }
-        let module = self.local(*module);
-        let slot = self.local(*slot);
-        code.block(BlockType::Empty).block(BlockType::Empty).block(BlockType::Empty);
-        code.local_get(slot).i64_const(1).i64_and().i32_wrap_i64().br_if(1);
-        code.local_get(slot).i64_const(1).i64_shr_s().local_tee(self.wide).i64_const(i64::from(i32::MAX)).i64_gt_u().br_if(0);
-        code.local_get(self.wide).i32_wrap_i64().local_set(self.index_local);
-        self.convention.paths.is_module(code, module);
-        code.i32_eqz().br_if(1);
-        self.convention.paths.module_count(code, module);
-        code.local_get(self.index_local).i32_le_u().br_if(0);
-        self.convention.paths.module_item(code, module, self.index_local);
+        };
+        let index = self.constant_of.get(&slot.0).and_then(|value| value.as_fixnum()).and_then(|index| u32::try_from(index).ok());
+        // A module keeps its number of variables, so the code needs no check of its own.
+        let Some(index) = index.filter(|&index| (index as usize) < library.items(self.mc).len()) else {
+            return Err(CompileError::InvalidIrFound("a module-ref of a slot that is no variable of the module"));
+        };
+        self.convention.paths.module_slot(code, self.local(*module), index);
         code.local_tee(into).i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
         self.raise_fault(code, Fault::Unbound);
-        code.end().br(2).end();
-        self.raise_fault(code, Fault::OutOfRange);
-        code.br(1).end();
-        self.raise_fault(code, Fault::WrongType);
         code.end();
         Ok(())
     }

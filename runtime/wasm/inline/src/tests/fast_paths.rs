@@ -36,6 +36,9 @@ enum Probe {
     MakeWinder,
     MakeClosure,
     MakeClosureWide,
+    /// Reads of the first and third upvalue of a closure.
+    ClosureFirst,
+    ClosureThird,
     /// Calls of standard intrinsics through `gc_intrinsic`.
     CallCar,
     CallStringAppend,
@@ -50,7 +53,7 @@ enum Probe {
 }
 
 impl Probe {
-    const ALL: [Probe; 26] = [
+    const ALL: [Probe; 28] = [
         Probe::Car,
         Probe::Cdr,
         Probe::BoxGet,
@@ -68,6 +71,8 @@ impl Probe {
         Probe::MakeWinder,
         Probe::MakeClosure,
         Probe::MakeClosureWide,
+        Probe::ClosureFirst,
+        Probe::ClosureThird,
         Probe::CallCar,
         Probe::CallStringAppend,
         Probe::CallListTail,
@@ -98,6 +103,8 @@ impl Probe {
             Probe::MakeWinder => "make_winder",
             Probe::MakeClosure => "make_closure",
             Probe::MakeClosureWide => "make_closure_wide",
+            Probe::ClosureFirst => "closure_first",
+            Probe::ClosureThird => "closure_third",
             Probe::CallCar => "call_car",
             Probe::CallStringAppend => "call_string_append",
             Probe::CallListTail => "call_list_tail",
@@ -180,6 +187,8 @@ impl Probe {
             Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2), &[]),
             Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3, &[]),
             Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2, &[]),
+            Probe::ClosureFirst => paths.closure_item(code, 0, 0),
+            Probe::ClosureThird => paths.closure_item(code, 0, 2),
             Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[]),
             Probe::TableRefOther => paths.table_ref_hinted(code, 0, 1, CELLS, HINT_CELL_BYTES, 3, &[]),
             _ => {}
@@ -1705,9 +1714,9 @@ fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
     }
 
     assert_eq!(linked.closure_parts(cl), (17, ARITY_REST | 2, 3));
-    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 0)), bx);
-    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 1)), winder);
-    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_closure_get", (cl, 2)) as u64, fixnum(55));
+    assert_eq!(linked.probe_call::<i64, i64>("closure_first", cl), bx);
+    assert_eq!(linked.object_word(cl as u64, WASM_CLOSURE.items_offset() + 8), winder as u64);
+    assert_eq!(linked.probe_call::<i64, i64>("closure_third", cl) as u64, fixnum(55));
 
     // Also verify closures with > MAX_INLINE_UPVALUES fall back directly to `gc_make_closure`.
     let wide_cl = {

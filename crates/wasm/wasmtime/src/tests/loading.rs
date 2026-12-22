@@ -8,6 +8,9 @@ use super::*;
 
 /// The heap of the runtimes of these tests.
 const HEAP: u32 = 48 << 20;
+/// The heap of the tests that fill it or make several times its size of garbage. A stress run collects so often that its time
+/// grows with this.
+const SMALL_HEAP: u32 = 12 << 20;
 
 /// Loads `source` as the module `name` with `gc_load_module`. Returns whether every form ran and the module, or the raised
 /// value, or the status of a failure. A trap fails the test.
@@ -107,7 +110,7 @@ const USER: &str = "(require scheme printer)
 
 #[test]
 fn a_failed_load_leaves_later_loads_working() {
-    let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
+    let mut runtime = test_runtime(SMALL_HEAP, HostDispatch::NONE);
     let libraries = prelude(&mut runtime);
     // Running out of memory fails the step, so the host goes on in the next one.
     let failed = runtime.step(|session| {
@@ -230,14 +233,14 @@ const CHURN: &str = "(require scheme)
 (define (build n acc) (if (= n 0) acc (build (- n 1) (cons n acc))))
 (define kept (build 1000 (quote ())))
 (define (churn n) (if (= n 0) (quote done) (begin (build 100000 (quote ())) (churn (- n 1)))))
-(churn 300)
+(churn 75)
 (define also (vector kept (string-append \"a\" \"b\")))
-(churn 300)
+(churn 75)
 (+ (length kept) (length (vector-ref also 0)) (string-length (vector-ref also 1)))";
 
 #[test]
 fn a_load_collects_while_its_forms_run() {
-    let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
+    let mut runtime = test_runtime(SMALL_HEAP, HostDispatch::NONE);
     let libraries = prelude(&mut runtime);
     runtime
         .step(|session| {
@@ -432,6 +435,53 @@ fn a_raise_part_way_keeps_what_the_forms_before_it_did() {
             assert!(ran);
             session.instance().call(Export::VectorRef, &[loaded, 1], &mut result).expect("gc_vector_ref");
             assert_eq!(result[0], fixnum(1));
+        })
+        .expect("a step");
+}
+
+#[test]
+fn a_program_reads_an_assigned_library_variable_as_it_is_now() {
+    let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
+    let libraries = prelude(&mut runtime);
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, 1 << 32);
+            let table = libraries_of(session, &libraries);
+            let key = kept_string(session, "tally");
+            // `total` is not the first variable, so a read of the wrong slot shows.
+            let source = "(require scheme) (provide add! total) (define other 1) (set! other 2) (define total 10) (define (add! n) (set! total (+ total n)))";
+            let (ran, loaded) = load_in(session, "tally", source, table).expect("the library loads");
+            assert!(ran);
+            register(session, table, key, loaded);
+            let program = "(require scheme tally) (define (read) total) (define before (read)) (add! 5) (+ (* 100 before) (read))";
+            let (ran, loaded) = load_in(session, "main", program, table).expect("the load runs");
+            assert!(ran);
+            let mut result = [0];
+            session.instance().call(Export::VectorRef, &[loaded, 1], &mut result).expect("gc_vector_ref");
+            assert_eq!(result[0], fixnum(1015));
+        })
+        .expect("a step");
+}
+
+#[test]
+fn case_lambda_clauses_and_inner_closures_read_what_they_captured() {
+    let mut runtime = test_runtime(HEAP, HostDispatch::NONE);
+    let libraries = prelude(&mut runtime);
+    runtime
+        .step(|session| {
+            Wasm::<Wasmtime>::set_fuel(session, 1 << 32);
+            let table = libraries_of(session, &libraries);
+            // The vector keeps the procedures unknown to the compiler, so each call runs a closure and reads its upvalues.
+            let program = "(require scheme)
+(define (make a b c) (case-lambda [() c] [(x) (+ a x)] [(x y) (lambda (z) (+ (* 1000 a) (* 100 b) (* 10 c) x y z))]))
+(define made (vector (make 1 2 3) (make 4 5 6)))
+(define (pick i) (vector-ref made i))
+(+ (* 1000000 ((pick 0))) (* 100000 ((pick 1) 2)) (((pick 1) 1 1) 1))";
+            let (ran, loaded) = load_in(session, "main", program, table).expect("the load runs");
+            assert!(ran);
+            let mut result = [0];
+            session.instance().call(Export::VectorRef, &[loaded, 1], &mut result).expect("gc_vector_ref");
+            assert_eq!(result[0], fixnum(3_000_000 + 600_000 + 4_563));
         })
         .expect("a step");
 }

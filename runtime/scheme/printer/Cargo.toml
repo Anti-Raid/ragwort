@@ -4,17 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-common-types = { path = "../../common/types" }
 ragwort-common-core = { path = "../../common/core" }
 ragwort-parser-scheme = { path = "../parser" }
 
 [dev-dependencies]
 # The tests make structs with the shared intrinsics.
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
-
-[features]
-default = ["mmap"]
-mmap = ["ragwort-common-types/mmap"]
 
 [lints]
 workspace = true

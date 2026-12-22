@@ -3,20 +3,8 @@ name = "ragwort-common-gc-region"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-memmap2 = { version = "0.9.12", optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
-
-[features]
-default = ["mmap"]
-# Maps the region and gives freed pages back to the system. Without it, the region is a plain
-# allocation, and the crate's only unsafe code is one cast in `src/boxed.rs`.
-mmap = ["dep:memmap2", "dep:libc"]
-
-# Not the workspace lints, which forbid unsafe code: `src/mmap.rs`, `src/wasm.rs`, and
-# `src/boxed.rs` allow it, nothing else.
+# Not the workspace lints, which forbid unsafe code: `src/wasm.rs` and `src/boxed.rs`
+# allow it, nothing else.
 [lints.rust]
 unsafe_code = "deny"
 

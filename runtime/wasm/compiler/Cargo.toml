@@ -15,7 +15,7 @@ ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-common-alloc = { path = "../../common/alloc" }
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
 # The bits of the constant values that the convention passes, such as `VALUES` and `VOID`.
-ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-common-types = { path = "../../common/types" }
 ragwort-wasm-inline = { path = "../inline" }
 ragwort-wasm-layout = { path = "../layout" }
 wasm-encoder = { version = "0.264", default-features = false }

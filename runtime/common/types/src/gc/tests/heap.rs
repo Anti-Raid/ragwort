@@ -397,8 +397,7 @@ fn allocation_during_lazy_sweeping_is_kept() {
     assert_eq!(young, steps * 1000);
 }
 
-/// Free pages beyond one nursery's worth are released to the system, and are committed again when needed. With a
-/// backing that cannot release memory, the pages stay counted as committed.
+/// Free pages beyond one nursery's worth are released, and are committed again when needed.
 #[test]
 fn free_pages_are_given_back() {
     let mut arena = Arena::new(REGION, 2);
@@ -413,11 +412,7 @@ fn free_pages_are_given_back() {
     });
     arena.collect();
     let committed = arena.committed_bytes();
-    if ragwort_common_gc_region::Region::releases() {
-        assert!(committed < REGION / 16 * 3, "{committed} bytes still committed");
-    } else {
-        assert_eq!(committed, arena.pages_bytes());
-    }
+    assert!(committed < REGION / 16 * 3, "{committed} bytes still committed");
     assert_eq!(sum(&mut arena), (10_000 * 9_999 / 2, 10_000));
     // A new allocation reuses the released pages, and the data written there reads back.
     arena.mutate(|mc| {
@@ -916,9 +911,6 @@ fn characters_are_constants_apart_from_the_others() {
 /// A collection keeps a nursery's worth of free pages. `trim` releases them too, and the arena works as before afterwards.
 #[test]
 fn trim_releases_the_free_pages_that_a_collection_keeps() {
-    if !ragwort_common_gc_region::Region::releases() {
-        return;
-    }
     let mut arena = Arena::new(64 << 20, 1);
     build(&mut arena, 1000);
     // About 5 MB of garbage, in steps, so that minor collections run.

@@ -281,7 +281,7 @@ const FULL: u128 = u128::MAX >> (128 - LINES);
 const _: () = assert!(LINES <= 128 && PAGE.is_multiple_of(64) && PAGE.is_multiple_of(CARD));
 /// Words per [`Page`] metadata record.
 pub(crate) const PAGE_WORDS: usize = 2 * (PAGE / 64) + 7;
-/// Total words for all page records, stored in the mmap region so unused pages stay uncommitted.
+/// Total words for all page records, stored in the region so unused pages stay uncommitted.
 const RECORDS: usize = PAGES * PAGE_WORDS;
 
 /// Word offset of the object-start bitmap in a page record.
@@ -1478,7 +1478,7 @@ enum Lines {
     Used = 2 * (PAGE / 64) + 3,
 }
 
-/// Per-page metadata (`PAGE_WORDS` words at the end of the mmap region):
+/// Per-page metadata (`PAGE_WORDS` words at the end of the region):
 /// - `0..PAGE/64`: object-start bitmap (`Bits::Starts`)
 /// - `PAGE/64..2*(PAGE/64)`: mark bitmap (`Bits::Marks`)
 /// - `2*(PAGE/64)`: dirty-card bitmask
@@ -1627,47 +1627,24 @@ impl Flag<'_> {
     }
 }
 
-/// Releases contiguous runs of free pages in ascending `pages` to the OS, keeping `warm` free pages committed.
-/// Only pages fully released by the OS are refunded, or every free page of a run when the backing cannot release memory.
+/// Refunds the free pages among `pages`, except for the first `warm` of them, which stay committed.
 ///
-/// A backing that cannot release (wasm, where memory never shrinks) reserves the whole region up front, so a free page costs
-/// nothing more than its reservation. Refunding it lets charges outside the pages, such as a compile's tables, use the room
-/// that a collection freed; otherwise the budget stays at its peak for good.
-fn give_back(memory: &mut Region, records: &Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
-    let releases = Region::releases();
-    let mut run: Option<Range<usize>> = None;
-    for index in pages.map(Some).chain([None]) {
-        let handed = index.filter(|&index| index < meta.used.get() && !meta.released.contains(index));
-        let free = handed.is_some_and(|index| view(memory, records, meta).page(index).used().get() == 0);
-        let release = if free && warm > 0 {
-            warm -= 1;
-            false
-        } else {
-            free
-        };
-        if let (Some(range), Some(index)) = (&mut run, index)
-            && release
-            && range.end == index
-        {
-            range.end += 1;
+/// The whole region is reserved up front, and wasm memory never shrinks, so a free page costs nothing more than its
+/// reservation. Refunding it lets charges outside the pages, such as a compile's tables, use the room that a collection
+/// freed; otherwise the budget stays at its peak for good.
+fn give_back(memory: &Region, records: &Region, meta: &Meta, pages: impl Iterator<Item = usize>, mut warm: usize) {
+    for index in pages {
+        let handed_out = index < meta.used.get() && !meta.released.contains(index);
+        if !handed_out || view(memory, records, meta).page(index).used().get() != 0 {
             continue;
         }
-        if let Some(range) = run.take() {
-            let words = memory.release(range.start * PAGE..range.end * PAGE);
-            let gone = if releases {
-                words.start.div_ceil(PAGE).max(range.start)..(words.end / PAGE).min(range.end)
-            } else {
-                range
-            };
-            for page in gone {
-                meta.released.insert(page);
-                meta.budget.refund(PAGE_COST);
-                meta.committed.set(meta.committed.get() - 1);
-            }
+        if warm > 0 {
+            warm -= 1;
+            continue;
         }
-        if release {
-            run = index.map(|index| index..index + 1);
-        }
+        meta.released.insert(index);
+        meta.budget.refund(PAGE_COST);
+        meta.committed.set(meta.committed.get() - 1);
     }
 }
 
@@ -1765,7 +1742,7 @@ const _: () = {
     assert!(size_of::<Bump>() == 3 * size_of::<usize>());
 };
 
-/// Arena metadata outside the mmap region.
+/// Arena metadata outside the region.
 struct Meta {
     /// Maximum pages this arena can hand out (covers `2x` the budget limit for evacuation).
     page_count: usize,
@@ -1868,10 +1845,10 @@ struct Meta {
     last_work: Cell<usize>,
     /// True if the last reserve-triggered full GC left less than `1 / STARVED_FREE` free (see [`STARVED_FREE`]).
     starved: Cell<bool>,
-    /// Whether the arena's memory can give free pages back to the system.
-    releases: bool,
     /// One past the highest page ever handed out. No page at or past it was written.
     high_water: Cell<usize>,
+    /// Whether the last full collection inside the running step left less than `1 / STARVED_FREE` free.
+    short: Cell<bool>,
     /// The number of major cycles in a row that left the arena short of room, so that the next cycle had to start at once.
     cramped: Cell<usize>,
     /// True if the previous [`Arena::step`] failed an allocation.
@@ -2012,6 +1989,7 @@ impl Meta {
     fn start_step(&self) {
         self.step_end.set(self.made().saturating_add(self.step_allowance()));
         self.step_collected.set(0);
+        self.short.set(false);
         // A scope cannot outlive its step. One that was leaked must not let later steps collect.
         self.collecting.set(0);
         self.loops.set(0);
@@ -2031,6 +2009,18 @@ impl Meta {
         let threshold = self.threshold.get().saturating_sub(self.paced_bytes());
         let room = self.room().saturating_sub(self.cycle_work() / MAX_PACE + MIN_SLICE);
         nursery.min(threshold).min(room)
+    }
+
+    /// Gives the running step a new allowance after collector work inside it. Near a full heap [`Meta::step_allowance`] is
+    /// zero between cycles, and every allocation would start another cycle, so the allowance then has a lower bound.
+    fn renew_step(&self) {
+        let mut allowance = self.step_allowance();
+        if self.phase.get() == Phase::Idle {
+            allowance = allowance.max(self.cycle_work() / RETRY_SHARE + MIN_SLICE);
+        }
+        // A minor collection lowers `made`, so the next count starts after the work.
+        self.step_start.set(self.made());
+        self.step_end.set(self.made().saturating_add(allowance));
     }
 }
 
@@ -2061,6 +2051,9 @@ const SWEEP_COST: usize = PAGE;
 const MIN_SLICE: usize = 64 << 10;
 const STEP_MUL: usize = 2;
 const MAX_PACE: usize = 16;
+/// Collector work inside a step waits until the step made at least `1 / RETRY_SHARE` of the bytes that a major cycle handles.
+/// So filling an arena with live data takes a bounded number of cycles.
+const RETRY_SHARE: usize = 64;
 /// Minimum free fraction (`1 / STARVED_FREE`, i.e. 12.5%) required after a reserve-triggered full
 /// GC; falling below this marks the arena starved so [`Arena::step`] fails fast with
 /// [`StepError::OutOfMemoryCollectionFailed`] instead of thrashing.
@@ -2125,7 +2118,6 @@ impl Arena {
     /// Like [`Arena::new`], but returns `OutOfMemory` if the system cannot reserve the region's address space.
     pub fn try_new(limit: usize, roots: usize) -> Result<Self, OutOfMemory> {
         let memory = Region::new(WORDS + SLACK).ok_or(OutOfMemory)?;
-        let releases = Region::releases();
         let records = Region::new(RECORDS).ok_or(OutOfMemory)?;
         // Page 0 holds no object, so index 0 can mean no object. The page table covers twice the limit, so evacuation has room
         // to copy every object.
@@ -2191,8 +2183,8 @@ impl Arena {
             cycle_work: Cell::new(0),
             last_work: Cell::new(0),
             starved: Cell::new(false),
-            releases,
             high_water: Cell::new(1),
+            short: Cell::new(false),
             cramped: Cell::new(0),
             failed_last: Cell::new(false),
             depth: Cell::new(0),
@@ -2268,7 +2260,7 @@ impl Arena {
         }
     }
 
-    /// Releases freed pages to the OS after sweeping (keeping one nursery's worth warm) and trims `used`.
+    /// Refunds freed pages after sweeping (keeping one nursery's worth warm) and trims `used`.
     fn settle(&mut self) {
         let Self { memory, records, meta } = self;
         if meta.phase.get() != Phase::Idle {
@@ -2288,7 +2280,7 @@ impl Arena {
         meta.drop_released_end();
     }
 
-    /// Releases all reclaimable pages to the OS after a minor GC (for idle periods).
+    /// Refunds all reclaimable pages after a minor GC (for idle periods).
     /// No-op during an active major cycle; call [`Arena::collect`] first to release everything.
     pub fn trim(&mut self) {
         if self.meta.phase.get() != Phase::Idle {
@@ -3627,7 +3619,15 @@ impl<'a> Heap<'a> {
     fn pace_in_step(self) {
         let meta = self.m;
         if meta.budget.due() {
+            // Every page taken from the reserve makes a collection due. After one that freed too little, the next waits for the
+            // allowance, or for the limit to fail the allocation.
+            if meta.short.get() && meta.made() < meta.step_end.get() {
+                meta.budget.clear_due();
+                return;
+            }
             self.collect_in_step();
+            meta.short.set(meta.short_of_free());
+            meta.renew_step();
             return;
         }
         let allocated = meta.made().saturating_sub(meta.step_start.get());
@@ -3659,8 +3659,8 @@ impl<'a> Heap<'a> {
             }
         }
         meta.in_step.set(false);
-        // A minor collection lowers `made`, so the next count starts after the work.
-        meta.step_start.set(meta.made());
+        // The step goes on after the pause. Without a new allowance, it would stay due and pause at every charge.
+        meta.renew_step();
         if ran {
             meta.step_collected.set(meta.budget.used().max(1));
             meta.step_collections.set(meta.step_collections.get() + 1);
@@ -4483,11 +4483,7 @@ impl<'a> Heap<'a> {
         self.m.to_room.set(room);
         // A fresh page that cannot be given back stays charged after the sweep frees the pages copied from, and frozen values
         // cannot use it. So without a way to give pages back, fresh pages take at most half the budget's own room.
-        let fresh = if self.m.releases {
-            usize::MAX
-        } else {
-            self.m.budget.room_past(self.m.budget.used()) / 2
-        };
+        let fresh = self.m.budget.room_past(self.m.budget.used()) / 2;
         self.m.to_fresh.set(fresh);
         for index in 0..used {
             let page = self.page(index);

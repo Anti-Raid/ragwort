@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-common-types = { path = "../types", default-features = false }
+ragwort-common-types = { path = "../types" }
 ragwort-common-core = { path = "../core" }
 ragwort-common-derive = { path = "../../../crates/common/derive" }
 

@@ -2,7 +2,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ops::Range;
 
 pub(crate) struct Backing(Box<[Cell<u64>]>);
 
@@ -27,13 +26,5 @@ impl Backing {
     #[inline]
     pub(crate) fn words(&self) -> &[Cell<u64>] {
         &self.0
-    }
-
-    pub(crate) fn release(&mut self, _range: Range<usize>) -> Range<usize> {
-        0..0
-    }
-
-    pub(crate) fn releases() -> bool {
-        false
     }
 }

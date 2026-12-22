@@ -85,7 +85,6 @@ const CODE_LINK: usize = 2;
 enum Extra {
     MakeCaseClosure,
     ClosureSet,
-    ClosureGet,
     RootWindow,
     SetWinders,
     Running,
@@ -100,10 +99,9 @@ enum Extra {
 }
 
 impl Extra {
-    const ALL: [Extra; 14] = [
+    const ALL: [Extra; 13] = [
         Extra::MakeCaseClosure,
         Extra::ClosureSet,
-        Extra::ClosureGet,
         Extra::RootWindow,
         Extra::SetWinders,
         Extra::Running,
@@ -121,7 +119,6 @@ impl Extra {
         match self {
             Extra::MakeCaseClosure => "gc_make_case_closure",
             Extra::ClosureSet => "gc_closure_set",
-            Extra::ClosureGet => "gc_closure_get",
             Extra::RootWindow => "gc_root_window",
             Extra::SetWinders => "gc_set_winders",
             Extra::Running => "gc_running",
@@ -140,7 +137,7 @@ impl Extra {
         match self {
             Extra::MakeCaseClosure => &[ValType::I32, ValType::I64, ValType::I32],
             Extra::ClosureSet => &[ValType::I64, ValType::I32, ValType::I64],
-            Extra::ClosureGet | Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
+            Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
             Extra::RootWindow | Extra::Running => &[],
             Extra::SetWinders | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
             Extra::RaiseSite => &[ValType::I64, ValType::I32],
@@ -153,7 +150,6 @@ impl Extra {
     fn results(self) -> &'static [ValType] {
         match self {
             Extra::MakeCaseClosure
-            | Extra::ClosureGet
             | Extra::Running
             | Extra::MakeCoroutine
             | Extra::ErrorIrritants

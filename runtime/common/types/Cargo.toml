@@ -5,16 +5,13 @@ edition = "2024"
 
 [dependencies]
 ragwort-common-derive = { path = "../../../crates/common/derive" }
-ragwort-common-gc-region = { path = "../gc-region", default-features = false }
+ragwort-common-gc-region = { path = "../gc-region" }
 ragwort-common-num = { path = "../num" }
 ragwort-common-string = { path = "../string" }
 # Faults, host-table keys and external kinds, which the embedder side shares.
 ragwort-common-shared = { path = "../../../crates/common/shared" }
 
 [features]
-default = ["mmap"]
-# Gives freed pages back to the system. The unsafe code for it is in ragwort-common-gc-region.
-mmap = ["ragwort-common-gc-region/mmap"]
 # Makes the collector's pages 16 KB instead of 4 KB. 4 KB pages keep less memory for an arena that holds little, on Linux and on macOS.
 # Larger pages suit a program with a few large arenas.
 pages-16k = []

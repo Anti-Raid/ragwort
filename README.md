@@ -23,8 +23,6 @@ ragwort uses a segmented stack model to model its stack frames. This enables for
 ## Dependencies
 
 - `syn`
-- `memmap2` (gc region)
-- `libc` (gc region)
 
 ## (Key/Highlighted) Deviations from Scheme
 

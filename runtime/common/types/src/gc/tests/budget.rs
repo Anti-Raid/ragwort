@@ -249,20 +249,17 @@ fn a_minor_collection_gives_back_what_a_burst_freed() {
         for _ in 0..1_000_000 {
             pair(mc, Value::NULL, Value::NULL).unwrap();
         }
-        // Keep an object on the last page. The free pages before it are then released to the system, not trimmed from the count of pages handed out.
+        // Keep an object on the last page. The free pages before it are then released, not trimmed from the count of pages handed out.
         let last = pair(mc, Value::NULL, Value::NULL).unwrap();
         mc.set_root(0, last);
     });
     assert!(arena.committed_bytes() > 20 << 20, "{}", arena.committed_bytes());
     arena.collect_minor();
     assert_eq!(arena.collections(), (0, 1));
-    if ragwort_common_gc_region::Region::releases() {
-        assert!(arena.committed_bytes() <= arena.meta.nursery.get() + (1 << 20), "{} bytes committed", arena.committed_bytes());
-    }
+    assert!(arena.committed_bytes() <= arena.meta.nursery.get() + (1 << 20), "{} bytes committed", arena.committed_bytes());
 }
 
-/// Pages released to the system are refunded, and are charged again once they are reused. With a backing that
-/// cannot release memory, the pages stay charged.
+/// Freed pages are refunded, and are charged again once they are reused.
 #[test]
 fn released_pages_are_refunded() {
     let mut arena = Arena::new(64 << 20, 1);
@@ -270,7 +267,7 @@ fn released_pages_are_refunded() {
         for _ in 0..1_000_000 {
             pair(mc, Value::NULL, Value::NULL).unwrap();
         }
-        // Keep an object on the last page. The free pages before it are then released to the system, not trimmed from the count of pages handed out.
+        // Keep an object on the last page. The free pages before it are then released, not trimmed from the count of pages handed out.
         let last = pair(mc, Value::NULL, Value::NULL).unwrap();
         mc.set_root(0, last);
     });
@@ -280,11 +277,6 @@ fn released_pages_are_refunded() {
     let pages = arena.committed_bytes() / (PAGE * 8);
     assert!(arena.used() >= pages * PAGE_COST);
     assert!(arena.pages_bytes() > 20 << 20, "the pages were trimmed");
-    if !ragwort_common_gc_region::Region::releases() {
-        assert_eq!(arena.committed_bytes(), arena.pages_bytes());
-        assert!(arena.used() >= peak - (1 << 20), "{} of {peak}", arena.used());
-        return;
-    }
     assert!(arena.used() < peak / 4, "{} of {peak}", arena.used());
     arena.mutate(|mc| {
         for _ in 0..1_000_000 {
@@ -346,10 +338,6 @@ fn dead_hosts_and_frozen_values_pace_major_cycles() {
 /// With most of the limit live, major cycles still start early enough to finish in slices between the
 /// steps. So the reserve never forces a full collection, which would be one pause as long as a whole cycle.
 #[test]
-#[cfg_attr(
-    not(all(feature = "mmap", unix)),
-    ignore = "free pages cannot be given back, so pacing counts room that frozen values cannot use"
-)]
 fn a_nearly_full_heap_is_collected_in_slices() {
     let limit = 8 << 20;
     let mut arena = Arena::new(limit, 1);
@@ -652,6 +640,86 @@ fn a_held_step_counts_the_allocations_of_every_mutation_in_it() {
     arena.end_step().expect("the step ends");
     // A plain mutation starts its own step again.
     assert!(!arena.mutate(|mc| mc.step_due()));
+}
+
+#[test]
+fn pacing_inside_a_held_step_renews_its_allowance() {
+    let mut arena = Arena::new(1 << 22, 1);
+    arena.begin_step().expect("a fresh arena starts a step");
+    arena.open_step();
+    let mut allocated = 0u64;
+    let mut paces = 0u64;
+    while allocated < 200_000 {
+        let due = arena.mutate(|mc| {
+            pair(mc, Value::NULL, Value::NULL).expect("room");
+            mc.step_due()
+        });
+        allocated += 1;
+        if due {
+            assert!(arena.mutate(|mc| mc.pace_in_held_step()));
+            paces += 1;
+        }
+    }
+    // Without a new allowance, the step stays due after the first pace, and each allocation asks for another.
+    assert!(paces > 0);
+    assert!(paces < allocated / 100, "{paces} paces");
+    arena.close_step();
+    arena.end_step().expect("the step ends");
+}
+
+/// Pushes pairs on the list in root 0 inside the held step, pacing whenever the step is due, until an allocation fails or
+/// `most` pairs were made. Returns how many were made.
+fn push_paced(arena: &mut Arena, most: u64) -> u64 {
+    for made in 0..most {
+        let due = arena.mutate(|mc| {
+            let list = pair(mc, Value::NULL, mc.root(0)).ok()?;
+            mc.set_root(0, list);
+            Some(mc.step_due())
+        });
+        let Some(due) = due else { return made };
+        if due {
+            assert!(arena.mutate(|mc| mc.pace_in_held_step()));
+        }
+    }
+    most
+}
+
+/// Live data that fills the arena inside one step takes a bounded number of collections, whatever the limit. Otherwise a
+/// script that fills its memory costs the square of the limit in time.
+#[test]
+fn filling_the_arena_inside_a_held_step_takes_few_collections() {
+    for limit in [4 << 20, 12 << 20, 48 << 20] {
+        let mut arena = Arena::new(limit, 1);
+        arena.begin_step().expect("a fresh arena starts a step");
+        arena.open_step();
+        arena.mutate(|mc| mc.set_root(0, Value::NULL));
+        push_paced(&mut arena, u64::MAX);
+        assert!(arena.peak() > limit - limit / 32, "only {} of {limit} was used", arena.peak());
+        let (majors, minors) = arena.collections();
+        assert!(majors < 40 && minors < 200, "{majors} major and {minors} minor collections for {limit} bytes");
+        arena.close_step();
+    }
+}
+
+/// Live data that nearly fills the arena and is then dropped inside the same step is collected before the arena runs out.
+#[test]
+fn live_data_dropped_near_the_limit_inside_a_held_step_is_collected() {
+    let limit = 12 << 20;
+    let mut arena = Arena::new(limit, 1);
+    arena.begin_step().expect("a fresh arena starts a step");
+    arena.open_step();
+    arena.mutate(|mc| mc.set_root(0, Value::NULL));
+    let mut pairs = 0;
+    while !arena.meta.short.get() {
+        assert_eq!(push_paced(&mut arena, 1000), 1000, "the arena filled up before a collection left it short");
+        pairs += 1000;
+    }
+    for _ in 0..8 {
+        arena.mutate(|mc| mc.set_root(0, Value::NULL));
+        assert_eq!(push_paced(&mut arena, pairs / 2), pairs / 2);
+    }
+    arena.close_step();
+    arena.end_step().expect("the step ends");
 }
 
 #[test]

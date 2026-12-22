@@ -3,14 +3,18 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
+
+use ragwort_wasm_host::Engine;
+use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::{
     Bundle, CancelToken, CompilerOptions, EngineOptions, Error, Fault, Hosts, Limits, ModuleBuilder, Ragwort, SCHEME, Shown, Value,
 };
 
 thread_local! {
-    /// Scheme's modules, with the host calls of the tests, compiled once for the tests of a thread.
-    static BUNDLE: Rc<Bundle> = Rc::new(Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, crate::hosts!(Cancelling, Reenter)).expect("the bundle builds"));
+    /// Scheme's modules, with the host calls of the tests, made once for the tests of a thread.
+    static BUNDLE: Rc<Bundle> = Rc::new(bundle_of(&[&SCHEME], crate::hosts!(Cancelling, Reenter)).expect("the bundle builds"));
     /// The token that the host call `cancel-now` cancels.
     static TOKEN: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
     /// The runtime that `reenter` reaches.
@@ -23,6 +27,17 @@ fn runtime_asset() -> Vec<u8> {
         Some(path) => std::fs::read(&path).expect("the runtime that RAGWORT_TEST_RUNTIME names"),
         None => crate::RUNTIME.to_vec(),
     }
+}
+
+/// Makes a bundle of the runtime that every test shares, as compiling it takes far longer than any test.
+fn bundle_of(modules: &[&'static crate::PrebuiltModule], hosts: Hosts) -> Result<Bundle, Error> {
+    static COMPILED: OnceLock<(Wasmtime, <Wasmtime as Engine>::Module)> = OnceLock::new();
+    let (engine, runtime) = COMPILED.get_or_init(|| {
+        let engine = Wasmtime::with_options(EngineOptions::DEFAULT).expect("the engine starts");
+        let runtime = engine.load(&runtime_asset()).expect("the runtime compiles");
+        (engine, runtime)
+    });
+    Bundle::with_runtime(engine.clone(), runtime.clone(), modules, hosts)
 }
 
 /// The limits of most tests. The heap fits the runtime's region.
@@ -467,10 +482,10 @@ static TRIPLED: crate::PrebuiltModule = crate::PrebuiltModule {
 /// A bundle's modules call the bundle's host calls, also in their top levels. Without the host calls, they do not load.
 #[test]
 fn a_bundle_calls_its_host_calls() {
-    let bundle = Bundle::build_runtime(&runtime_asset(), &[&SCHEME, &TRIPLED], EngineOptions::DEFAULT, crate::hosts!(Tripling)).expect("the bundle builds");
+    let bundle = bundle_of(&[&SCHEME, &TRIPLED], crate::hosts!(Tripling)).expect("the bundle builds");
     let ragwort = Ragwort::new(bundle, LIMITS).expect("a runtime starts");
     assert_eq!(last_value(main("(require scheme lib/tripled) (+ nine (triple 5))"), &ragwort).unwrap(), integer(24));
-    let bare = Bundle::build_runtime(&runtime_asset(), &[&SCHEME, &TRIPLED], EngineOptions::DEFAULT, crate::Hosts::NONE).expect("the bundle builds");
+    let bare = bundle_of(&[&SCHEME, &TRIPLED], crate::Hosts::NONE).expect("the bundle builds");
     assert!(matches!(Ragwort::new(bare, LIMITS), Err(Error::Compile(_))));
 }
 
@@ -482,7 +497,7 @@ fn hosts_must_match_their_declarations() {
         assert_eq!(wasm.defs, *defs);
     }
     let missing = crate::Hosts { wasm: &[], ..hosts };
-    assert!(matches!(Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, missing), Err(Error::Hosts(_))));
+    assert!(matches!(bundle_of(&[&SCHEME], missing), Err(Error::Hosts(_))));
 }
 
 /// A host library whose call has the name of the standard primitive `car`.
@@ -500,7 +515,7 @@ fn shadow_car(number: i64) -> i64 {
 /// A bundle refuses a host call named like a standard primitive, and names it.
 #[test]
 fn a_host_call_named_like_a_primitive_is_refused_by_name() {
-    let refused = Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, crate::hosts!(Tripling, Shadowing));
+    let refused = bundle_of(&[&SCHEME], crate::hosts!(Tripling, Shadowing));
     let Err(Error::Hosts(message)) = refused else { panic!("the bundle refuses the hosts") };
     assert_eq!(message, "host call `car` has the name of a standard primitive");
 }
@@ -591,7 +606,7 @@ fn compiler_options_are_set_per_bundle_and_per_module() {
     assert!(!helper_inlined(own_calls(2).compiler_options(own_limit(2)), &ragwort, 2));
     assert!(helper_inlined(own_calls(2).compiler_options(CompilerOptions::DEFAULT), &ragwort, 2));
     // A bundle's options are the default of its runtimes' modules, which a module's own options replace.
-    let bundle = Bundle::build_runtime(&runtime_asset(), &[&SCHEME], EngineOptions::DEFAULT, Hosts::NONE).expect("the bundle builds");
+    let bundle = bundle_of(&[&SCHEME], Hosts::NONE).expect("the bundle builds");
     let off = Ragwort::new(bundle.with_compiler_options(own_limit(0)), LIMITS).expect("a runtime starts");
     assert!(!helper_inlined(own_calls(1), &off, 1));
     assert!(helper_inlined(own_calls(1).compiler_options(CompilerOptions::DEFAULT), &off, 1));

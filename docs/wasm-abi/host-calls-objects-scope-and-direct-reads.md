@@ -131,7 +131,7 @@ Every read checks that the header's type number is `L.number` and that each word
 | Kind of a value | From its bits, by the rules below | None |
 | Type of an object | The type number in the reference, `(bits >> type_shift) & type_mask`, against the `number` of a layout, such as `box.number`, `struct.number` or `wasm_closure.number` | None |
 | Shape test | Of layout `shape` | None |
-| Closure | Fields `wasm_closure.func` and `wasm_closure.arity` (4.16) of a `wasm_closure`; the item count is the number of upvalues | `gc_closure_get` for an upvalue |
+| Closure | Fields `wasm_closure.func` and `wasm_closure.arity` (4.16) of a `wasm_closure`; the item count is the number of upvalues, and item `i` is upvalue `i`. A `wasm_case_closure` holds its upvalues the same way | None |
 | Coroutine's state | Field `wasm_coroutine.state` of a `wasm_coroutine` (4.4) | None |
 | Root slot | The word at `base + 8 * index`, with `base` from the `RootWindow` (4.11) | None |
 | Inline flonum | From its bits, by the `flonum.*` facts below. Making one from an `f64` needs no export either | `gc_as_flonum`, `gc_flonum` |

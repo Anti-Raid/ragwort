@@ -251,7 +251,7 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
     assert_eq!(closure_parts(rest_cl), (8, rest_arity, 0));
     assert_eq!(gc_closure_set(cl, 0, b), OK);
     assert_eq!(gc_closure_set(cl, 1, fix(42)), OK);
-    assert_eq!(gc_closure_get(cl, 1), fix(42));
+    assert_eq!(upvalue(cl, 1), fix(42));
     set_root(1, cl);
 
     // Write barrier smoke test
@@ -284,9 +284,9 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
 
     // Verify closure + boxed upvalue survived collection
     let cl_after = root(1);
-    let b_after = gc_closure_get(cl_after, 0);
+    let b_after = upvalue(cl_after, 0);
     assert_eq!(gc_box_get(b_after), fix(99));
-    assert_eq!(gc_closure_get(cl_after, 1), fix(42));
+    assert_eq!(upvalue(cl_after, 1), fix(42));
 
     gc_reset();
 }

@@ -17,8 +17,35 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # The runtime asset is not in the repository, and `ragwort` needs it to compile. One job builds it for all the others.
+  runtime:
+    name: build the runtime
+    runs-on: ubuntu-latest
+    env:
+      # The version that `scripts/build-wasm-gc.sh` requires, with the checksum of its Linux build.
+      BINARYEN: version_134.a
+      BINARYEN_SHA256: 1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - name: install wasm-opt
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/binaryen-$BINARYEN-x86_64-linux.tar.gz"
+          echo "$BINARYEN_SHA256  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
+      - run: scripts/build-wasm-gc.sh
+      - name: the committed layout JSON is up to date
+        run: git diff --exit-code assets/ragwort_wasm_gc.layout.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime
+          path: assets/ragwort_wasm_gc.wasm
+          if-no-files-found: error
+
   check:
-    name: test (${{ matrix.os }}, ${{ matrix.label || matrix.features || 'default features' }})
+    needs: runtime
+    name: test (${{ matrix.os }}, ${{ matrix.features || 'default features' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -26,38 +53,43 @@ jobs:
         os: [ubuntu-latest]
         features: ["", "--no-default-features"]
         include:
-          # Every optional feature but `become`, which needs nightly. A new feature goes here.
           - os: ubuntu-latest
-            label: all stable features
-            features: --features ragwort-common-types/pages-16k,ragwort-bytecode-compiler/verify
+            features: --features ragwort/precompile
           - os: ubuntu-24.04-arm
             features: ""
           - os: macos-latest
             features: ""
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime
+          path: assets
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --locked --workspace --all-targets ${{ matrix.features }}
       - run: cargo test --locked --workspace ${{ matrix.features }}
 
-  nightly:
-    name: test (ubuntu-latest, nightly, --all-features)
+  pages-16k:
+    name: test the gc with 16 KB pages
     runs-on: ubuntu-latest
-    env:
-      # Pinned, so a new nightly cannot fail the build. Moved forward by hand.
-      NIGHTLY: nightly-2026-10-26
+    # Only the collector's crate: the runtime asset has 4 KB pages, so the crates that run it cannot use another size.
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install $NIGHTLY --profile minimal --component clippy && rustup default $NIGHTLY
-      - run: cargo clippy --locked --workspace --all-targets --all-features
-      - run: cargo test --locked --workspace --all-features
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --locked -p ragwort-common-types --all-targets --features pages-16k
+      - run: cargo test --locked -p ragwort-common-types --features pages-16k
 
   freebsd:
+    needs: runtime
     name: test (freebsd, default features)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime
+          path: assets
       - uses: vmactions/freebsd-vm@v1
         with:
           release: "15.1"

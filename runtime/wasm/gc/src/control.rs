@@ -77,24 +77,6 @@ pub fn make_case_closure(table_base: u32, clauses: u64, upvalues: u32) -> u64 {
     })
 }
 
-/// Reads upvalue `index` from a closure (single-clause or `case-lambda`).
-pub fn closure_get(cl: u64, index: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        let val = Value::from_bits(cl);
-        let items = if let Some(cl) = val.downcast::<WasmClosure>(mc) {
-            cl.items(mc)
-        } else if let Some(cl) = val.downcast::<WasmCaseClosure>(mc) {
-            cl.items(mc)
-        } else {
-            return Err(ERR_TYPE);
-        };
-        if index as usize >= items.len() {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        Ok(items.get(index as usize))
-    })
-}
-
 /// Writes `val` to upvalue `index` of a closure (single-clause or `case-lambda`).
 pub fn closure_set(cl: u64, index: u32, val: u64) -> i32 {
     with_mutation_i32(|mc| {

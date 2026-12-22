@@ -223,7 +223,6 @@ exports! {
     fn gc_box_set(b: value, val: value) -> i32 = crate::control::box_set;
     fn gc_make_closure(func_idx: u32, arity: u32, upvalues: u32) -> value = crate::control::make_closure;
     fn gc_make_case_closure(table_base: u32, clauses: value, upvalues: u32) -> value = crate::control::make_case_closure;
-    fn gc_closure_get(cl: value, index: u32) -> value = crate::control::closure_get;
     fn gc_closure_set(cl: value, index: u32, val: value) -> i32 = crate::control::closure_set;
     fn gc_struct_is(inst: value, ty: value) -> i32 = crate::control::struct_is;
     fn gc_struct_ref(inst: value, index: u32) -> value = crate::control::struct_ref;

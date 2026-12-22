@@ -12,7 +12,7 @@ wasm-encoder = { version = "0.264", default-features = false }
 
 # The tests run the fast paths in wasmtime against the runtime asset (`assets/ragwort_wasm_gc.wasm`).
 [dev-dependencies]
-ragwort-common-types = { path = "../../common/types", default-features = false }
+ragwort-common-types = { path = "../../common/types" }
 # The numbers of the intrinsics, and the runtime's list of exports.
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
 ragwort-wasm-gc = { path = "../gc" }
