@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use ragwort_embedding_host::Fault;
-use ragwort_wasm_host::{HostDispatch, Wasm, WasmHostLib, WasmRuntime};
+use ragwort_wasm_host_old::{HostDispatch, Wasm, WasmHostLib, WasmRuntime};
 
 use super::*;
 

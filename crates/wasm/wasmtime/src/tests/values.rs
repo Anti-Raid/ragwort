@@ -3,8 +3,8 @@
 //! first that failed, or 0.
 
 use ragwort_embedding_host::host::HostCx;
-use ragwort_wasm_host::layout::{VALUE_TRUE, VALUE_VOID};
-use ragwort_wasm_host::{HostDispatch, Ran, Wasm, WasmSession, WasmValue};
+use ragwort_wasm_host_old::layout::{VALUE_TRUE, VALUE_VOID};
+use ragwort_wasm_host_old::{HostDispatch, Ran, Wasm, WasmSession, WasmValue};
 
 use super::loading::load_main;
 use super::{Wasmtime, load_last, test_runtime};

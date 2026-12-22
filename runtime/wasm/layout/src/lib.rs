@@ -1,5 +1,5 @@
 //! The layout facts that the wasm runtime (`ragwort-wasm-gc`), the fast paths of compiled code (`ragwort-wasm-inline`)
-//! and the host (`ragwort-wasm-host`) share: the runtime's own object types, the kind of every object type, the windows
+//! and the host (`ragwort-wasm-engine`) share: the runtime's own object types, the kind of every object type, the windows
 //! that the host and compiled code read in place, and one [`stamp`] over all of them.
 //!
 //! Every fact is a constant of this build, taken from the declaration it describes. The three crates are built from the
@@ -220,54 +220,271 @@ const _: () = {
     assert!(((INDEX_MASK >> page_shift) + 1) * RECORD_WORDS * 8 <= i32::MAX as u64);
 };
 
+/// A `u64` of a record that holds a value.
+#[repr(transparent)]
+pub struct ValueWord(pub u64);
+
+/// What a field of a record holds, as the layout JSON names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordType {
+    Value,
+    /// A little-endian number of the named Rust type.
+    Word(&'static str),
+    /// The record of this name, in place.
+    Record(&'static str),
+}
+
+/// A field of a record, `offset` bytes from its start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RecordField {
+    pub name: &'static str,
+    pub offset: u32,
+    pub ty: RecordType,
+}
+
+/// A record outside the heap that a host or compiled code reads or writes in place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RecordDescription {
+    /// Its key in the layout JSON.
+    pub name: &'static str,
+    pub bytes: u32,
+    pub fields: &'static [RecordField],
+}
+
+impl RecordDescription {
+    /// Adds everything that the layout JSON says of the record to `hash`.
+    const fn hash(&self, hash: ConstHash) -> ConstHash {
+        let mut hash = hash.text(self.name).number(self.bytes as u64);
+        let mut position = 0;
+        while position < self.fields.len() {
+            let field = self.fields[position];
+            hash = hash.text(field.name).number(field.offset as u64);
+            hash = match field.ty {
+                RecordType::Value => hash.number(0),
+                RecordType::Word(name) => hash.number(1).text(name),
+                RecordType::Record(name) => hash.number(2).text(name),
+            };
+            position += 1;
+        }
+        hash
+    }
+}
+
+/// A type that a field of a record can have.
+trait InRecord {
+    const TYPE: RecordType;
+}
+
+impl InRecord for ValueWord {
+    const TYPE: RecordType = RecordType::Value;
+}
+
+impl InRecord for u32 {
+    const TYPE: RecordType = RecordType::Word("u32");
+}
+
+impl InRecord for u64 {
+    const TYPE: RecordType = RecordType::Word("u64");
+}
+
+/// Declares the records, each with its key in the layout JSON, and [`RECORDS`], which describes them.
+macro_rules! records {
+    ($($(#[$doc:meta])* pub struct $record:ident as $name:literal {
+        $($(#[$field_doc:meta])* pub $field:ident: $ty:ty,)*
+    })*) => {
+        $(
+            $(#[$doc])*
+            #[repr(C)]
+            pub struct $record {
+                $($(#[$field_doc])* pub $field: $ty,)*
+            }
+
+            impl InRecord for $record {
+                const TYPE: RecordType = RecordType::Record($name);
+            }
+        )*
+
+        /// Every record that the layout JSON describes.
+        pub const RECORDS: &[RecordDescription] = &[$(RecordDescription {
+            name: $name,
+            bytes: size_of::<$record>() as u32,
+            fields: &[$(RecordField {
+                name: stringify!($field),
+                offset: std::mem::offset_of!($record, $field) as u32,
+                ty: <$ty as InRecord>::TYPE,
+            }),*],
+        }),*];
+    };
+}
+
+records! {
+    /// The stack window at `gc_stack_window()`. The constants from [`WINDOW_BASE`] on document its fields.
+    pub struct StackWindow as "window" {
+        pub base: u32,
+        pub end: u32,
+        pub sp: u32,
+        pub frame: u32,
+        pub marks: ValueWord,
+        pub winders: ValueWord,
+        pub count: u64,
+        pub value: ValueWord,
+        pub pause_at: u64,
+    }
+
+    /// The bump-allocation window at `gc_alloc_window()`. The constants from [`ALLOC_CURSOR`] on document its fields.
+    pub struct AllocWindow as "alloc" {
+        pub cursor: u32,
+        pub end: u32,
+        pub young: u32,
+    }
+
+    /// The root window at `gc_root_window()`: the address of the root slots and their count.
+    pub struct RootsWindow as "roots" {
+        pub base: u32,
+        pub len: u32,
+    }
+
+    /// The header of a continuation record: the first slots of every record on a segment. `link` and `size` are even, so
+    /// the collector reads them as fixnums. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+    pub struct RecordHeader as "record" {
+        /// `parent | marked | resume << RECORD_RESUME_SHIFT`: the byte offset from `base` of the record below, the
+        /// [`RECORD_MARKED`] bit, and the funcref-table index of the function that a return into this record calls.
+        pub link: u64,
+        /// `slots << RECORD_SLOTS_SHIFT | kind << RECORD_KIND_SHIFT`: the record's length in slots, header included, and its
+        /// [`RecordKind`].
+        pub size: u64,
+        /// The marks that a return into the record restores, when the link word has [`RECORD_MARKED`]. Otherwise the fixnum 0,
+        /// which nothing reads but collections, so it keeps no object.
+        pub marks: ValueWord,
+    }
+
+    /// A cell of the inline table read. The constants from [`HINT_CELL_BYTES`] on document its fields.
+    pub struct HintCell as "hint_cell" {
+        pub key: ValueWord,
+        pub shape: u64,
+        pub position: u32,
+    }
+
+    /// The bytes before the module's code after `gc_program_code`. The constants from [`PROGRAM_CODE_HEADER`] on document its
+    /// fields.
+    pub struct ProgramCodeHeader as "program_code" {
+        pub table_size: u32,
+        pub root: u32,
+        pub init: u32,
+        pub link: u32,
+    }
+
+    /// The record at `gc_compiler_options_addr()`: the options with which `gc_load_module` compiles, which the host writes in place.
+    /// `gc_init` writes the defaults. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
+    pub struct CompilerOptionsRecord as "compiler_options" {
+        /// The optional passes that run: a set of [`PASS_BITS`].
+        pub passes: u32,
+        /// The optional parts of cp0 that run: a set of [`CP0_BITS`].
+        pub cp0: u32,
+        /// [`COMPILER_OPTIONS_ABORT_TRIALS`], or no bit.
+        pub flags: u32,
+        /// The most template nodes that a load may expand for calls of the module's own procedures. `0` turns that inlining off, and
+        /// [`OWN_INLINE_NO_LIMIT`] sets no limit.
+        pub own_inline_limit: u32,
+    }
+
+    /// The area at `gc_host_text_addr()`: the byte range of a part of a host's text.
+    pub struct HostTextRange as "host_text" {
+        pub start: u32,
+        pub len: u32,
+    }
+
+    /// An item of the exchange record of `ragwort.host_object`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`,
+    /// section 4.10.
+    pub struct HostObjectItem as "host_object_item" {
+        pub tag: u64,
+        pub bits: u64,
+        /// The address of the text of a key or a value.
+        pub extra: u64,
+        pub text_len: u64,
+    }
+
+    /// The exchange record of `ragwort.host_object`, with the buffer that the host writes a result's text to.
+    pub struct HostObjectExchange as "host_object_exchange" {
+        pub key: HostObjectItem,
+        pub value: HostObjectItem,
+        pub result: HostObjectItem,
+        pub buffer_address: u64,
+        pub buffer_capacity: u64,
+    }
+}
+
+/// The runtime's own object types that the layout JSON describes. See [`DATA_OBJECTS`].
+pub const WASM_OBJECTS: &[ObjectDescription] = &[
+    ObjectDescription::of::<objects::WasmClosure>("wasm_closure"),
+    ObjectDescription::of::<objects::WasmClauses>("wasm_clauses"),
+    ObjectDescription::of::<objects::WasmCaseClosure>("wasm_case_closure"),
+    ObjectDescription::of::<objects::WasmWinder>("wasm_winder"),
+    ObjectDescription::of::<objects::WasmContinuation>("wasm_continuation"),
+    ObjectDescription::of::<objects::WasmCoroutine>("wasm_coroutine"),
+    ObjectDescription::of::<objects::WasmJump>("wasm_jump"),
+];
+
+/// Every group of object types that the layout JSON describes.
+const OBJECTS: [&[ObjectDescription]; 3] = [DATA_OBJECTS, COMMON_OBJECTS, WASM_OBJECTS];
+
+// The stamp covers the objects and records by these two hashes, which are all that the runtime holds of their descriptions.
+const OBJECTS_HASH: u64 = {
+    let mut hash = ConstHash::START;
+    let mut group = 0;
+    while group < OBJECTS.len() {
+        let mut position = 0;
+        while position < OBJECTS[group].len() {
+            hash = OBJECTS[group][position].hash(hash);
+            position += 1;
+        }
+        group += 1;
+    }
+    hash.finish()
+};
+const RECORDS_HASH: u64 = {
+    let mut hash = ConstHash::START;
+    let mut position = 0;
+    while position < RECORDS.len() {
+        hash = RECORDS[position].hash(hash);
+        position += 1;
+    }
+    hash.finish()
+};
+
 /// Byte offsets in the stack window, the four `u32`s and four `u64`s at `gc_stack_window()`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.4.
 /// The runtime asserts them against its `Window` when it is built for wasm32.
-pub const WINDOW_BASE: u32 = 0;
+pub const WINDOW_BASE: u32 = std::mem::offset_of!(StackWindow, base) as u32;
 /// Address past the running segment's last slot.
-pub const WINDOW_END: u32 = 4;
+pub const WINDOW_END: u32 = std::mem::offset_of!(StackWindow, end) as u32;
 /// Address of the first free slot.
-pub const WINDOW_SP: u32 = 8;
+pub const WINDOW_SP: u32 = std::mem::offset_of!(StackWindow, sp) as u32;
 /// Byte offset from `base` of the top continuation record.
-pub const WINDOW_FRAME: u32 = 12;
+pub const WINDOW_FRAME: u32 = std::mem::offset_of!(StackWindow, frame) as u32;
 /// The running program's continuation marks: a list of `(key . value)` pairs, innermost first. A `u64` value.
-pub const WINDOW_MARKS: u32 = 16;
+pub const WINDOW_MARKS: u32 = std::mem::offset_of!(StackWindow, marks) as u32;
 /// The running program's winders: a chain of `WasmWinder`s, innermost first, or the empty list. A `u64` value.
-pub const WINDOW_WINDERS: u32 = 24;
+pub const WINDOW_WINDERS: u32 = std::mem::offset_of!(StackWindow, winders) as u32;
 /// How many values go with a returned `VALUES`. They are in the top slots of the running segment. A `u64` number.
-pub const WINDOW_COUNT: u32 = 32;
+pub const WINDOW_COUNT: u32 = std::mem::offset_of!(StackWindow, count) as u32;
 /// The value that a control export leaves for compiled code to return into the record whose offset it returns. A `u64`
 /// value.
-pub const WINDOW_VALUE: u32 = 40;
+pub const WINDOW_VALUE: u32 = std::mem::offset_of!(StackWindow, value) as u32;
 /// Compiled code pauses at a charge that would leave less work than this. The host lowers it by a slice at each step
 /// boundary. A `u64` value.
-pub const WINDOW_PAUSE_AT: u32 = 48;
+pub const WINDOW_PAUSE_AT: u32 = std::mem::offset_of!(StackWindow, pause_at) as u32;
 /// Bytes of the stack window.
-pub const WINDOW_BYTES: u32 = 56;
+pub const WINDOW_BYTES: u32 = size_of::<StackWindow>() as u32;
 
 /// Byte offsets in the bump-allocation window: three `u32`s (`usize` on wasm32) at `gc_alloc_window()`.
 /// Compiled code bumps `cursor` up to `end` and adds `size * 8` to `young` to allocate inline.
-pub const ALLOC_CURSOR: u32 = 0;
+pub const ALLOC_CURSOR: u32 = std::mem::offset_of!(AllocWindow, cursor) as u32;
 /// Fast-path upper bound on `cursor`, in words.
-pub const ALLOC_END: u32 = 4;
+pub const ALLOC_END: u32 = std::mem::offset_of!(AllocWindow, end) as u32;
 /// Bytes allocated since the last collection.
-pub const ALLOC_YOUNG: u32 = 8;
+pub const ALLOC_YOUNG: u32 = std::mem::offset_of!(AllocWindow, young) as u32;
 /// Bytes of the bump-allocation window.
-pub const ALLOC_BYTES: u32 = 12;
-
-/// The header of a continuation record: the first slots of every record on a segment. `link` and `size` are even, so
-/// the collector reads them as fixnums. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
-#[repr(C)]
-pub struct RecordHeader {
-    /// `parent | marked | resume << RECORD_RESUME_SHIFT`: the byte offset from `base` of the record below, the
-    /// [`RECORD_MARKED`] bit, and the funcref-table index of the function that a return into this record calls.
-    pub link: u64,
-    /// `slots << RECORD_SLOTS_SHIFT | kind << RECORD_KIND_SHIFT`: the record's length in slots, header included, and its
-    /// [`RecordKind`].
-    pub size: u64,
-    /// The marks that a return into the record restores, when the link word has [`RECORD_MARKED`]. Otherwise the fixnum 0,
-    /// which nothing reads but collections, so it keeps no object.
-    pub marks: u64,
-}
+pub const ALLOC_BYTES: u32 = size_of::<AllocWindow>() as u32;
 
 /// Byte offset of a record's link word.
 pub const RECORD_LINK: u32 = std::mem::offset_of!(RecordHeader, link) as u32;
@@ -372,16 +589,16 @@ pub const PROGRAM_CONSTANTS: u32 = 1;
 pub const PAUSE_NOW: u64 = u64::MAX >> 1;
 /// The bytes before the module's code in the scratch buffer after `gc_program_code`: four little-endian `u32` words, at the
 /// offsets below. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
-pub const PROGRAM_CODE_HEADER: u32 = 16;
+pub const PROGRAM_CODE_HEADER: u32 = size_of::<ProgramCodeHeader>() as u32;
 /// Offset in the header of the funcref-table slots that the program's module fills from its table base.
-pub const PROGRAM_CODE_TABLE_SIZE: u32 = 0;
+pub const PROGRAM_CODE_TABLE_SIZE: u32 = std::mem::offset_of!(ProgramCodeHeader, table_size) as u32;
 /// Offset in the header of the table slot, from the module's table base, of the program's body.
-pub const PROGRAM_CODE_ROOT: u32 = 4;
+pub const PROGRAM_CODE_ROOT: u32 = std::mem::offset_of!(ProgramCodeHeader, root) as u32;
 /// Offset in the header of the program's `init` export: `k` names `init<k>`, and [`PROGRAM_CODE_NONE`] names `init`.
-pub const PROGRAM_CODE_INIT: u32 = 8;
+pub const PROGRAM_CODE_INIT: u32 = std::mem::offset_of!(ProgramCodeHeader, init) as u32;
 /// Offset in the header of the link number that `gc_program_linked` recorded for the program's module, or
 /// [`PROGRAM_CODE_NONE`] if the module is not linked yet. A linked module's code is not copied.
-pub const PROGRAM_CODE_LINK: u32 = 12;
+pub const PROGRAM_CODE_LINK: u32 = std::mem::offset_of!(ProgramCodeHeader, link) as u32;
 /// A header word that says "none": the `init` export of a module of one form, or a module that is not linked yet.
 pub const PROGRAM_CODE_NONE: u32 = u32::MAX;
 /// The mode of `gc_print` that writes a value as `write` does. See `docs/wasm-abi/values-and-errors.md`, section 2.
@@ -401,21 +618,6 @@ pub const HOST_ARITY_AT_LEAST: u32 = 2;
 pub const HOST_ARITY_EVEN: u32 = 3;
 /// The arity kind of a host call that takes the counts in the bit set `a`, and also `b` or more arguments when `b` is not `-1`.
 pub const HOST_ARITY_ONE_OF: u32 = 4;
-/// The record at `gc_compiler_options_addr()`: the options with which `gc_load_module` compiles, which the host writes in place.
-/// `gc_init` writes the defaults. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
-#[repr(C)]
-pub struct CompilerOptionsRecord {
-    /// The optional passes that run: a set of [`PASS_BITS`].
-    pub passes: u32,
-    /// The optional parts of cp0 that run: a set of [`CP0_BITS`].
-    pub cp0: u32,
-    /// [`COMPILER_OPTIONS_ABORT_TRIALS`], or no bit.
-    pub flags: u32,
-    /// The most template nodes that a load may expand for calls of the module's own procedures. `0` turns that inlining off, and
-    /// [`OWN_INLINE_NO_LIMIT`] sets no limit.
-    pub own_inline_limit: u32,
-}
-
 /// Bytes of the compiler options record.
 pub const COMPILER_OPTIONS_BYTES: u32 = size_of::<CompilerOptionsRecord>() as u32;
 /// Byte offset of the record's `passes` word.
@@ -536,20 +738,20 @@ pub const STATUS_HOST_YIELDED: i32 = 13;
 
 /// Byte offsets in the root window, the two `u32`s at `gc_root_window()`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.11. The runtime asserts
 /// them against its `RootWindow` when it is built for wasm32.
-pub const ROOTS_BASE: u32 = 0;
-pub const ROOTS_LEN: u32 = 4;
+pub const ROOTS_BASE: u32 = std::mem::offset_of!(RootsWindow, base) as u32;
+pub const ROOTS_LEN: u32 = std::mem::offset_of!(RootsWindow, len) as u32;
 
 /// Bytes of one cell of the inline table read: the key at [`HINT_CELL_KEY`], the shape word at [`HINT_CELL_SHAPE`] and
 /// the position, a `u32`, at [`HINT_CELL_POSITION`]. `gc_hint_cells` gives them, zeroed. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
-pub const HINT_CELL_BYTES: u32 = 24;
+pub const HINT_CELL_BYTES: u32 = size_of::<HintCell>() as u32;
 /// Byte offset of a cell's key: the value bits of the key that the cell was filled for.
-pub const HINT_CELL_KEY: u32 = 0;
+pub const HINT_CELL_KEY: u32 = std::mem::offset_of!(HintCell, key) as u32;
 /// Byte offset of a cell's shape word: `epoch << HINT_EPOCH_SHIFT | shape`, where `shape` is the word index of the shape
 /// of the object that holds the values, or 0 for one without a shape. A zeroed cell matches nothing, since the epoch is
 /// never 0.
-pub const HINT_CELL_SHAPE: u32 = 8;
+pub const HINT_CELL_SHAPE: u32 = std::mem::offset_of!(HintCell, shape) as u32;
 /// Byte offset of a cell's position: the value's item in a shaped object, or the entry in one without a shape.
-pub const HINT_CELL_POSITION: u32 = 16;
+pub const HINT_CELL_POSITION: u32 = std::mem::offset_of!(HintCell, position) as u32;
 /// Shift of the epoch in a cell's shape word, and in the `u64` at `gc_hint_epoch_addr()`. A collection that moves objects or
 /// frees a shape or a symbol changes the epoch.
 pub const HINT_EPOCH_SHIFT: u32 = 32;
@@ -563,6 +765,8 @@ pub const HINT_CELLS_MAX: u32 = 1 << 20;
 /// the host keeps: the operations, the tags of the items of the exchange record, and where the items are in it. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`,
 /// section 4.10.
 pub mod host_object {
+    use super::{HostObjectExchange, HostObjectItem};
+
     pub const TABLE_LEN: u32 = 0;
     pub const TABLE_HAS: u32 = 1;
     pub const TABLE_GET: u32 = 2;
@@ -590,14 +794,14 @@ pub mod host_object {
     pub const TAG_UNSET: u64 = 0xFF;
 
     /// The words of an item: its tag, its bits, and two more. A key or value has the address and length of its text there.
-    pub const ITEM_WORDS: u32 = 4;
+    pub const ITEM_WORDS: u32 = (size_of::<HostObjectItem>() / 8) as u32;
     /// The first word of each item, and of the result buffer's address and capacity.
-    pub const KEY: u32 = 0;
-    pub const VALUE: u32 = KEY + ITEM_WORDS;
-    pub const RESULT: u32 = VALUE + ITEM_WORDS;
-    pub const BUFFER: u32 = RESULT + ITEM_WORDS;
+    pub const KEY: u32 = (std::mem::offset_of!(HostObjectExchange, key) / 8) as u32;
+    pub const VALUE: u32 = (std::mem::offset_of!(HostObjectExchange, value) / 8) as u32;
+    pub const RESULT: u32 = (std::mem::offset_of!(HostObjectExchange, result) / 8) as u32;
+    pub const BUFFER: u32 = (std::mem::offset_of!(HostObjectExchange, buffer_address) / 8) as u32;
     /// The words of the exchange record.
-    pub const EXCHANGE_WORDS: u32 = BUFFER + 2;
+    pub const EXCHANGE_WORDS: u32 = (size_of::<HostObjectExchange>() / 8) as u32;
 
     /// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host stored the value.
     pub const STORED: i64 = 0;
@@ -612,9 +816,9 @@ pub mod host_object {
 
 /// Bytes of the area at `gc_host_text_addr()`, where `gc_string_host_text` leaves the byte range of a part of a host's text:
 /// the start at [`HOST_TEXT_START`] and the length at [`HOST_TEXT_LEN`], both `u32`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
-pub const HOST_TEXT_BYTES: u32 = 8;
-pub const HOST_TEXT_START: u32 = 0;
-pub const HOST_TEXT_LEN: u32 = 4;
+pub const HOST_TEXT_BYTES: u32 = size_of::<HostTextRange>() as u32;
+pub const HOST_TEXT_START: u32 = std::mem::offset_of!(HostTextRange, start) as u32;
+pub const HOST_TEXT_LEN: u32 = std::mem::offset_of!(HostTextRange, len) as u32;
 
 /// Success status code returned by `i32`-returning ABI functions.
 pub const OK: i32 = 0;
@@ -658,15 +862,39 @@ pub const HOST_YIELD: i32 = 3;
 pub const HOST_FAULT: i32 = -1;
 
 /// The format of [`layout_json`]. It changes only if the file's shape changes, not when a fact does.
-pub const JSON_FORMAT: u32 = 1;
+pub const JSON_FORMAT: u32 = 3;
 
 /// A named fact of the layout.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Fact {
     /// A stable name, the fact's key in [`layout_json`].
     pub name: String,
+    /// The Rust type that a host gives the fact, such as `u32`: the type of the constant that it is of.
+    pub ty: &'static str,
     pub value: i128,
 }
+
+/// A constant that is a fact of the layout, with the name of its type.
+trait FactValue {
+    const TYPE: &'static str;
+
+    fn value(self) -> i128;
+}
+
+macro_rules! fact_values {
+    ($($ty:ty => $name:literal),* $(,)?) => {
+        $(impl FactValue for $ty {
+            const TYPE: &'static str = $name;
+
+            fn value(self) -> i128 {
+                self as i128
+            }
+        })*
+    };
+}
+
+// A `usize` of the runtime has 32 bits.
+fact_values!(bool => "bool", u8 => "u8", u16 => "u16", u32 => "u32", usize => "u32", u64 => "u64", i32 => "i32", i64 => "i64");
 
 /// Returns the stamp of this build's layout: the FNV-1a hash of every fact in [`facts`], names included. The runtime returns
 /// its own from `gc_layout_stamp()`, and a host or a compiled module refuses a runtime whose stamp differs.
@@ -695,15 +923,8 @@ pub fn stamp_bytes(facts: &[Fact]) -> Vec<u8> {
 struct Facts(Vec<Fact>);
 
 impl Facts {
-    fn add(&mut self, name: &str, value: impl Into<i128>) {
-        self.0.push(Fact { name: name.to_string(), value: value.into() });
-    }
-
-    /// Adds `<name>.number`, `<name>.fields` and `<name>.items`.
-    fn object(&mut self, name: &str, layout: ObjectLayout) {
-        self.add(&format!("{name}.number"), layout.number);
-        self.add(&format!("{name}.fields"), layout.fields);
-        self.add(&format!("{name}.items"), u8::from(layout.items));
+    fn add<T: FactValue>(&mut self, name: &str, value: T) {
+        self.0.push(Fact { name: name.to_string(), ty: T::TYPE, value: value.value() });
     }
 }
 
@@ -743,54 +964,13 @@ pub fn facts() -> Vec<Fact> {
     // Headers and the region.
     facts.add("index_mask", INDEX_MASK);
     facts.add("length_shift", LENGTH_SHIFT);
-    // Object layouts and the fields that code reads by number.
-    facts.object("pair", PAIR);
-    facts.add("pair.head", PAIR_HEAD as u64);
-    facts.add("pair.tail", PAIR_TAIL as u64);
-    facts.add("pair.length", PAIR_LENGTH as u64);
-    facts.object("vector", VECTOR);
-    facts.object("immutable_vector", IMMUTABLE_VECTOR);
-    facts.object("module", MODULE);
-    facts.object("box", BOX);
-    facts.add("box.value", BOX_VALUE as u64);
-    facts.object("struct", STRUCT);
-    facts.add("struct.kind", STRUCT_KIND as u64);
-    facts.object("struct_type", STRUCT_TYPE);
-    facts.add("struct_type.field_count", STRUCT_TYPE_FIELDS as u64);
-    facts.object("flat_string", FLAT_STRING);
-    facts.add("flat_string.chars", FLAT_STRING_CHARS as u64);
+    // The objects and records, whose fields the layout JSON describes, and the parts of their packed words.
+    facts.add("object_layouts", OBJECTS_HASH);
+    facts.add("record_layouts", RECORDS_HASH);
     facts.add("flat_string.chars_bits", FLAT_CHARS_BITS);
     facts.add("flat_string.unused_shift", FLAT_UNUSED_SHIFT);
-    facts.object("extern_string", EXTERN_STRING);
-    facts.add("extern_string.hash", EXTERN_STRING_HASH as u64);
     facts.add("extern_string.counted_bits", EXTERN_COUNTED_BITS);
-    facts.add("extern_string.range", EXTERN_STRING_RANGE as u64);
-    facts.add("extern_string.host", EXTERN_STRING_HOST as u64);
-    facts.object("boxed_flonum", BOXED_FLONUM);
-    facts.object("table", TABLE);
-    facts.add("table.shape", TABLE_SHAPE as u64);
-    facts.add("table.pairs", TABLE_PAIRS as u64);
-    facts.object("table_record", TABLE_RECORD);
-    facts.add("table_record.shape", TABLE_RECORD_SHAPE as u64);
-    facts.object("table_entries", TABLE_ENTRIES);
-    facts.object("shape", SHAPE);
-    facts.object("extern_table", EXTERN_TABLE);
-    facts.add("extern_table.memo", EXTERN_TABLE_MEMO as u64);
-    facts.add("extern_table.fields_field", EXTERN_TABLE_FIELDS as u64);
     facts.add("value.broken", BROKEN);
-    facts.object("wasm_closure", WASM_CLOSURE);
-    facts.add("wasm_closure.func", WASM_CLOSURE_FUNC as u64);
-    facts.add("wasm_closure.arity", WASM_CLOSURE_ARITY as u64);
-    facts.object("wasm_clauses", WASM_CLAUSES);
-    facts.object("wasm_case_closure", WASM_CASE_CLOSURE);
-    facts.object("wasm_winder", WASM_WINDER);
-    facts.add("wasm_winder.before", WASM_WINDER_BEFORE as u64);
-    facts.add("wasm_winder.after", WASM_WINDER_AFTER as u64);
-    facts.add("wasm_winder.parent", WASM_WINDER_PARENT as u64);
-    facts.object("wasm_continuation", ObjectLayout::of::<objects::WasmContinuation>());
-    facts.object("wasm_coroutine", WASM_COROUTINE);
-    facts.add("wasm_coroutine.state", WASM_COROUTINE_STATE as u64);
-    facts.object("wasm_jump", ObjectLayout::of::<objects::WasmJump>());
     // The page records that the write barrier and inline allocator read/write.
     facts.add("page", PAGE);
     facts.add("record_words", RECORD_WORDS);
@@ -798,25 +978,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("marks_offset", MARKS_OFFSET);
     facts.add("cards_offset", CARDS_OFFSET);
     facts.add("card", CARD);
-    // The windows.
-    facts.add("alloc.cursor", ALLOC_CURSOR);
-    facts.add("alloc.end", ALLOC_END);
-    facts.add("alloc.young", ALLOC_YOUNG);
-    facts.add("alloc.bytes", ALLOC_BYTES);
-    facts.add("window.base", WINDOW_BASE);
-    facts.add("window.end", WINDOW_END);
-    facts.add("window.sp", WINDOW_SP);
-    facts.add("window.frame", WINDOW_FRAME);
-    facts.add("window.marks", WINDOW_MARKS);
-    facts.add("window.winders", WINDOW_WINDERS);
-    facts.add("window.count", WINDOW_COUNT);
-    facts.add("window.value", WINDOW_VALUE);
-    facts.add("window.pause_at", WINDOW_PAUSE_AT);
-    facts.add("window.bytes", WINDOW_BYTES);
     // Continuation records.
-    facts.add("record.link", RECORD_LINK);
-    facts.add("record.size", RECORD_SIZE);
-    facts.add("record.marks", RECORD_MARKS);
     facts.add("record.marked", RECORD_MARKED);
     facts.add("record.tail", RECORD_TAIL);
     facts.add("record.parent_mask", RECORD_PARENT_MASK);
@@ -847,11 +1009,6 @@ pub fn facts() -> Vec<Fact> {
     facts.add("program.module", PROGRAM_MODULE);
     facts.add("program.constants", PROGRAM_CONSTANTS);
     facts.add("pause_now", PAUSE_NOW);
-    facts.add("program_code.header", PROGRAM_CODE_HEADER);
-    facts.add("program_code.table_size", PROGRAM_CODE_TABLE_SIZE);
-    facts.add("program_code.root", PROGRAM_CODE_ROOT);
-    facts.add("program_code.init", PROGRAM_CODE_INIT);
-    facts.add("program_code.link", PROGRAM_CODE_LINK);
     facts.add("program_code.none", PROGRAM_CODE_NONE);
     facts.add("print_mode.write", PRINT_WRITE);
     facts.add("print_mode.display", PRINT_DISPLAY);
@@ -861,11 +1018,6 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_arity.at_least", HOST_ARITY_AT_LEAST);
     facts.add("host_arity.even", HOST_ARITY_EVEN);
     facts.add("host_arity.one_of", HOST_ARITY_ONE_OF);
-    facts.add("compiler_options.bytes", COMPILER_OPTIONS_BYTES);
-    facts.add("compiler_options.passes", COMPILER_OPTIONS_PASSES);
-    facts.add("compiler_options.cp0", COMPILER_OPTIONS_CP0);
-    facts.add("compiler_options.flags", COMPILER_OPTIONS_FLAGS);
-    facts.add("compiler_options.own_inline_limit", COMPILER_OPTIONS_OWN_INLINE_LIMIT);
     facts.add("compiler_options.abort_trials", COMPILER_OPTIONS_ABORT_TRIALS);
     facts.add("compiler_options.no_limit", OWN_INLINE_NO_LIMIT);
     for &(name, bit) in PASS_BITS {
@@ -884,20 +1036,10 @@ pub fn facts() -> Vec<Fact> {
     facts.add("continuation_kind.one_shot", ContinuationKind::OneShot as u8);
     facts.add("continuation_kind.escape", ContinuationKind::Escape as u8);
     facts.add("value.values", Value::VALUES.to_bits());
-    facts.add("roots.base", ROOTS_BASE);
-    facts.add("roots.len", ROOTS_LEN);
     // The cells of the inline table read.
-    facts.add("hint_cell.bytes", HINT_CELL_BYTES);
-    facts.add("hint_cell.key", HINT_CELL_KEY);
-    facts.add("hint_cell.shape", HINT_CELL_SHAPE);
-    facts.add("hint_cell.position", HINT_CELL_POSITION);
     facts.add("hint_epoch_shift", HINT_EPOCH_SHIFT);
     facts.add("hint_cells_max", HINT_CELLS_MAX);
     facts.add("hint_absent", HINT_ABSENT);
-    // The area of `gc_string_host_text`.
-    facts.add("host_text.bytes", HOST_TEXT_BYTES);
-    facts.add("host_text.start", HOST_TEXT_START);
-    facts.add("host_text.len", HOST_TEXT_LEN);
     // The protocol of `ragwort.host_object`.
     {
         use host_object::*;
@@ -932,12 +1074,6 @@ pub fn facts() -> Vec<Fact> {
         ] {
             facts.add(&format!("host_object.tag.{name}"), tag);
         }
-        facts.add("host_object.item_words", ITEM_WORDS);
-        facts.add("host_object.key", KEY);
-        facts.add("host_object.value", VALUE);
-        facts.add("host_object.result", RESULT);
-        facts.add("host_object.buffer", BUFFER);
-        facts.add("host_object.exchange_words", EXCHANGE_WORDS);
         facts.add("host_object.stored", STORED);
         facts.add("host_object.refused", REFUSED);
         facts.add("host_object.no_positions", NO_POSITIONS);
@@ -961,7 +1097,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("status.yielded", STATUS_YIELDED);
     facts.add("status.host_yielded", STATUS_HOST_YIELDED);
     for (number, name) in Fault::KINDS.iter().enumerate() {
-        facts.add(&format!("fault_kind.{name}"), number as u64);
+        facts.add(&format!("fault_kind.{name}"), number);
     }
     facts.add("host_status.value", HOST_VALUE);
     facts.add("host_status.raise", HOST_RAISE);
@@ -1003,12 +1139,12 @@ pub fn intrinsic_facts() -> Vec<Fact> {
         facts.add(&format!("intrinsic.{}.number", def.name), intrinsic.to_u16());
         facts.add(&format!("intrinsic.{}.args_min", def.name), shape.required);
         if shape.rest {
-            facts.add(&format!("intrinsic.{}.args_max", def.name), -1);
+            facts.add(&format!("intrinsic.{}.args_max", def.name), -1i32);
         } else {
-            facts.add(&format!("intrinsic.{}.args_max", def.name), shape.required + shape.optional);
+            facts.add(&format!("intrinsic.{}.args_max", def.name), (shape.required + shape.optional) as i32);
         }
         if def.arity == Shape::EVEN {
-            facts.add(&format!("intrinsic.{}.args_even", def.name), 1);
+            facts.add(&format!("intrinsic.{}.args_even", def.name), true);
         }
     }
     facts.0
@@ -1033,17 +1169,110 @@ fn snake_case(name: &str) -> String {
 /// The largest integer that JavaScript's numbers hold exactly.
 const JSON_SAFE: i128 = (1 << 53) - 1;
 
-/// Returns the layout as JSON, for a host or compiler that cannot use this crate: a flat object with `format`
-/// ([`JSON_FORMAT`]), `stamp`, and one key per fact in [`facts`] order, then in [`intrinsic_facts`] order. A value that JavaScript's numbers hold exactly is a
-/// number; a larger one, and the stamp, are strings of their 64 bits in hex, for `BigInt`. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.6.
-pub fn layout_json() -> String {
-    let mut json = format!("{{\n  \"format\": {JSON_FORMAT},\n  \"stamp\": \"{:#018x}\"", stamp());
-    for fact in facts().into_iter().chain(intrinsic_facts()) {
-        if (-JSON_SAFE..=JSON_SAFE).contains(&fact.value) {
-            json.push_str(&format!(",\n  \"{}\": {}", fact.name, fact.value));
-        } else {
-            json.push_str(&format!(",\n  \"{}\": \"{:#018x}\"", fact.name, fact.value as u64));
+/// Writes [`layout_json`].
+struct JsonWriter(String);
+
+impl JsonWriter {
+    /// Writes the objects of the JSON: for each type its `number`, its `fields` and, if it has any, its `items`.
+    fn objects(&mut self) {
+        self.0.push_str(",\n  \"objects\": {");
+        let mut separator = "";
+        for object in OBJECTS.into_iter().flatten() {
+            self.0.push_str(&format!("{separator}\n    \"{}\": {{\n      \"number\": {}", object.name, object.layout.number));
+            let mut fields = Vec::new();
+            for field in object.fields {
+                fields.push((field.name, 8 * (1 + field.index as u32), Self::object_type(field.ty)));
+            }
+            self.fields(&fields);
+            if let Some(items) = object.items {
+                self.0.push_str(&format!(",\n      \"items\": {}", Self::entry(object.layout.items_offset(), &Self::object_type(items))));
+            }
+            self.0.push_str("\n    }");
+            separator = ",";
         }
+        self.0.push_str("\n  }");
+    }
+
+    /// Writes the records of the JSON: for each its size in `bytes` and its `fields`.
+    fn records(&mut self) {
+        self.0.push_str(",\n  \"records\": {");
+        let mut separator = "";
+        for record in RECORDS {
+            self.0.push_str(&format!("{separator}\n    \"{}\": {{\n      \"bytes\": {}", record.name, record.bytes));
+            let mut fields = Vec::new();
+            for field in record.fields {
+                let ty = match field.ty {
+                    RecordType::Value => "\"value\"".to_string(),
+                    RecordType::Word(name) => format!("\"{name}\""),
+                    RecordType::Record(name) => format!("\"record\", \"to\": \"{name}\""),
+                };
+                fields.push((field.name, field.offset, ty));
+            }
+            self.fields(&fields);
+            self.0.push_str("\n    }");
+            separator = ",";
+        }
+        self.0.push_str("\n  }");
+    }
+
+    /// Writes `fields`, each a name, a byte offset and a type, one to a line.
+    fn fields(&mut self, fields: &[(&str, u32, String)]) {
+        if fields.is_empty() {
+            self.0.push_str(",\n      \"fields\": {}");
+            return;
+        }
+        self.0.push_str(",\n      \"fields\": {");
+        let mut separator = "";
+        for (name, offset, ty) in fields {
+            self.0.push_str(&format!("{separator}\n        \"{name}\": {}", Self::entry(*offset, ty)));
+            separator = ",";
+        }
+        self.0.push_str("\n      }");
+    }
+
+    fn entry(offset: u32, ty: &str) -> String {
+        format!("{{ \"offset\": {offset}, \"type\": {ty} }}")
+    }
+
+    /// Returns the type of an object's field, and for a reference the name of the type that it refers to.
+    fn object_type(ty: FieldType) -> String {
+        match ty {
+            FieldType::Value => "\"value\"".to_string(),
+            FieldType::Reference(target) => format!("\"ref\"{}", Self::target(target)),
+            FieldType::Weak(target) => format!("\"weak\"{}", Self::target(target)),
+            FieldType::Word(name) => format!("\"{name}\""),
+            FieldType::Private => "\"private\"".to_string(),
+        }
+    }
+
+    /// Returns the `to` of a reference to the type `number`. The tests check that every type referred to is described.
+    fn target(number: Option<u16>) -> String {
+        for object in OBJECTS.into_iter().flatten() {
+            if Some(object.layout.number) == number {
+                return format!(", \"to\": \"{}\"", object.name);
+            }
+        }
+        String::new()
+    }
+}
+
+/// Returns the layout as JSON, for a host or compiler that cannot use this crate: an object with `format` ([`JSON_FORMAT`]),
+/// `stamp`, `objects`, `records`, and one key per fact in [`facts`] order, then in [`intrinsic_facts`] order. A fact is an object
+/// of its `type` and its `value`; a `bool` is 0 or 1. A value that JavaScript's numbers hold exactly is a number; a larger one, and
+/// the stamp, are strings of their 64 bits in hex, for `BigInt`. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section
+/// 4.6.
+pub fn layout_json() -> String {
+    let mut writer = JsonWriter(format!("{{\n  \"format\": {JSON_FORMAT},\n  \"stamp\": \"{:#018x}\"", stamp()));
+    writer.objects();
+    writer.records();
+    let mut json = writer.0;
+    for fact in facts().into_iter().chain(intrinsic_facts()) {
+        let value = if (-JSON_SAFE..=JSON_SAFE).contains(&fact.value) {
+            fact.value.to_string()
+        } else {
+            format!("\"{:#018x}\"", fact.value as u64)
+        };
+        json.push_str(&format!(",\n  \"{}\": {{ \"type\": \"{}\", \"value\": {value} }}", fact.name, fact.ty));
     }
     json.push_str("\n}\n");
     json

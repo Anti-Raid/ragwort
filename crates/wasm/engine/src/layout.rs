@@ -4,28 +4,16 @@
 //! The runtime returns the stamp of the facts it was built with from `gc_layout_stamp()`, and the host refuses a runtime
 //! whose stamp is not [`STAMP`], so every fact here is the runtime's.
 
-/// Where an object type keeps its fields and items: `<name>.number`, `<name>.fields` and `<name>.items` of the JSON.
+/// A type of object, as a host needs it to read one in place: an entry of `objects` in the JSON.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ObjectLayout {
-    /// The type number in references to the type.
+pub struct ObjectType {
+    /// The number that references and headers name the type by.
     pub number: u16,
-    /// Number of fields, each one word.
-    pub fields: u32,
-    /// Whether items follow the fields.
-    pub items: bool,
+    /// Byte offset from the header of the end of the fields, where the items start if the type has any.
+    pub items_offset: u32,
 }
 
-impl ObjectLayout {
-    /// Byte offset of field `field` from the header.
-    pub const fn field_offset(self, field: u32) -> u32 {
-        8 * (1 + field)
-    }
-
-    /// Byte offset of the first item from the header.
-    pub const fn items_offset(self) -> u32 {
-        8 * (1 + self.fields)
-    }
-
+impl ObjectType {
     /// The bits of a reference to this type under `TAG_MASK | TYPE_MASK << TYPE_SHIFT`.
     pub const fn reference_bits(self) -> u64 {
         (self.number as u64) << TYPE_SHIFT | OBJECT_TAG

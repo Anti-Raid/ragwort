@@ -12,7 +12,7 @@ use ragwort_embedding_host::host::Called;
 
 use crate::backend::Ran;
 use crate::cx::Calls;
-use crate::engine::{Access, Engine, Export};
+use crate::engine::{Access, Export, HostAccess, HostEngine};
 use crate::layout::{
     STATUS_BUSY as ERR_BUSY, STATUS_INVALID_ARG as ERR_INVALID_ARG, STATUS_NOT_INITIALIZED as ERR_NOT_INITIALIZED,
     STATUS_OUT_OF_MEMORY as ERR_OUT_OF_MEMORY, STATUS_OUT_OF_WORK as ERR_OUT_OF_WORK, VALUE_NULL, VALUE_VALUES,
@@ -36,7 +36,7 @@ const RAISED: i32 = 1;
 /// the code returned or raised to the `u64` at `exchange`, and answers `0` if it returned or `1` if it raised. A failure answers
 /// a negated status: `ERR_BUSY` while compiled code runs or the host holds `state`, `ERR_OUT_OF_WORK` once the work allowance
 /// is spent, and `ERR_INVALID_ARG` if the code yielded or `op` is unknown.
-pub fn host_code<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, op: u32, a: u64, b: u64, exchange: u32) -> i32 {
+pub fn host_code<E: HostEngine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, op: u32, a: u64, b: u64, exchange: u32) -> i32 {
     let ran = match op {
         CALL => call::<E>(runtime, state, links, a, b),
         LOAD => load::<E>(runtime, state, links, a, b),
@@ -53,7 +53,7 @@ pub fn host_code<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostStat
 
 /// Calls `procedure` with the items of the list `args` in a coroutine of its own, and returns what [`host_code`] answers with
 /// the value, or the status of its failure.
-fn call<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<(i32, u64), i32> {
+fn call<E: HostEngine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<(i32, u64), i32> {
     if state.try_borrow().map_or(true, |held| held.running) {
         return Err(ERR_BUSY);
     }
@@ -64,12 +64,12 @@ fn call<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, link
 /// lent it (see [`HostState::lend`]), and returns how it ended. It runs in a coroutine of its own above the values that the
 /// host holds, and the step's pauses collect inside the step, as [`host_code`]'s calls do. A procedure that yields fails with
 /// [`Fault::NoCoroutine`], as on the VM. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
-pub fn call_procedure<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
+pub fn call_procedure<E: HostEngine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
     run_call::<E>(runtime, state, links, procedure, args)
 }
 
 /// Runs `procedure` with the items of the list `args` in a coroutine of its own, to its end.
-fn run_call<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
+fn run_call<E: HostEngine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
     let support = ensure_support::<E>(runtime, links).map_err(fault)?;
     let mark;
     let (coroutine, val, list) = {
@@ -114,7 +114,7 @@ fn answer(ended: Result<Called<u64>, Fault>) -> Result<(i32, u64), i32> {
 
 /// Links the program value `program` with `module` and runs its body, and returns what [`host_code`] answers with the value, or
 /// the status of its failure.
-fn load<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, program: u64, module: u64) -> Result<(i32, u64), i32> {
+fn load<E: HostEngine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, program: u64, module: u64) -> Result<(i32, u64), i32> {
     let support = ensure_support::<E>(runtime, links)?;
     if state.try_borrow_mut().map_or(true, |held| held.running) {
         return Err(ERR_BUSY);
@@ -129,7 +129,7 @@ fn load<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, link
 
 /// Ensures the support module is linked in `links`, compiling the bytes that the runtime gives (`gc_support_module`) through
 /// `E::load_code` if no program has linked yet.
-fn ensure_support<E: Engine>(runtime: &mut E::Cx<'_>, links: &Links<E>) -> Result<Rc<E::Code>, i32> {
+fn ensure_support<E: HostEngine>(runtime: &mut E::Cx<'_>, links: &Links<E>) -> Result<Rc<E::Code>, i32> {
     if let Some(support) = links.support() {
         return Ok(support);
     }
@@ -143,7 +143,7 @@ fn ensure_support<E: Engine>(runtime: &mut E::Cx<'_>, links: &Links<E>) -> Resul
 }
 
 /// Returns a copy of the support module's bytes, which the runtime keeps at `gc_support_module()`.
-fn support_bytes(runtime: &mut dyn Access) -> Result<Vec<u8>, Fault> {
+fn support_bytes(runtime: &mut dyn HostAccess) -> Result<Vec<u8>, Fault> {
     let mut calls = Calls { access: runtime, error_word: 0 };
     let start = calls.raw(Export::SupportModule, &[])? as u32 as usize;
     let len = calls.raw(Export::SupportModuleLen, &[])? as u32 as usize;
@@ -153,7 +153,7 @@ fn support_bytes(runtime: &mut dyn Access) -> Result<Vec<u8>, Fault> {
 
 /// Goes on with the run that `ran` began until it ends, and returns how it ended. A run that yields fails with
 /// [`Fault::NoCoroutine`].
-fn finish<'gc, E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, mut ran: Result<Ran<'gc>, Fault>) -> Result<Called<u64>, Fault> {
+fn finish<'gc, E: HostEngine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, mut ran: Result<Ran<'gc>, Fault>) -> Result<Called<u64>, Fault> {
     loop {
         match ran {
             Ok(Ran::Paused) => {
@@ -170,7 +170,7 @@ fn finish<'gc, E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>
 }
 
 /// Collects inside the step at a pause of a run, keeping what the host holds. See [`finish`].
-fn collect_in_step<E: Engine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>) -> Result<(), Fault> {
+fn collect_in_step<E: HostEngine>(runtime: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>) -> Result<(), Fault> {
     let Ok(mut held) = state.try_borrow_mut() else { return Err(Fault::NotPending) };
     let mut calls = Calls { access: &mut *runtime, error_word: held.last_error_word };
     // The values that the host holds go to the current stack first, so the collection keeps them.

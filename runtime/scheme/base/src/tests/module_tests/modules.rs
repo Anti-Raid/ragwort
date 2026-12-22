@@ -6,7 +6,7 @@ use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
 use crate::{ExpandError, ExpandErrorKind};
 use ragwort_embedding_modules::library_of;
-use ragwort_wasm_host::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmHostLib, WasmRuntime};
+use ragwort_wasm_host_old::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmHostLib, WasmRuntime};
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use super::*;

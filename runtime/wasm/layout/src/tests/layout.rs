@@ -42,10 +42,12 @@ fn every_fact_has_its_own_name() {
 #[test]
 fn the_json_has_the_format_the_stamp_and_every_fact_in_order() {
     let json = layout_json();
-    let mut lines = json.lines();
-    assert_eq!(lines.next(), Some("{"));
-    assert_eq!(lines.next(), Some(format!("  \"format\": {JSON_FORMAT},").as_str()));
-    assert_eq!(lines.next(), Some(format!("  \"stamp\": \"{:#018x}\",", stamp()).as_str()));
+    let start = format!("{{\n  \"format\": {JSON_FORMAT},\n  \"stamp\": \"{:#018x}\",\n  \"objects\": {{\n", stamp());
+    assert!(json.starts_with(&start), "{}", &json[..200]);
+    // The facts follow the records, which end with the first closing brace at this depth after their key.
+    let (_, rest) = json.split_once("\n  \"records\": {").expect("the records");
+    let (_, rest) = rest.split_once("\n  },\n").expect("the end of the records");
+    let mut lines = rest.lines();
     let mut facts = facts();
     facts.extend(intrinsic_facts());
     for (position, fact) in facts.iter().enumerate() {
@@ -55,14 +57,147 @@ fn the_json_has_the_format_the_stamp_and_every_fact_in_order() {
             ""
         };
         let line = lines.next().expect("a line per fact");
-        let small = format!("  \"{}\": {}{comma}", fact.name, fact.value);
-        let large = format!("  \"{}\": \"{:#018x}\"{comma}", fact.name, fact.value as u64);
+        let start = format!("  \"{}\": {{ \"type\": \"{}\", \"value\": ", fact.name, fact.ty);
+        let small = format!("{start}{} }}{comma}", fact.value);
+        let large = format!("{start}\"{:#018x}\" }}{comma}", fact.value as u64);
         assert!(line == small || line == large, "{line}");
         // Values past 2^53 lose bits in JavaScript, so they are strings.
         assert_eq!(line == small, fact.value.unsigned_abs() < 1 << 53, "{line}");
     }
     assert_eq!(lines.next(), Some("}"));
     assert_eq!(lines.next(), None);
+}
+
+#[test]
+fn the_json_gives_the_fields_of_objects_and_records_as_they_are_declared() {
+    let json = layout_json();
+    let pair = format!(
+        "    \"pair\": {{
+      \"number\": {},
+      \"fields\": {{
+        \"head\": {{ \"offset\": 8, \"type\": \"value\" }},
+        \"tail\": {{ \"offset\": 16, \"type\": \"value\" }},
+        \"length\": {{ \"offset\": 24, \"type\": \"u64\" }}
+      }}
+    }},
+",
+        PAIR.number
+    );
+    assert!(json.contains(&pair));
+    let instance = format!(
+        "    \"struct\": {{
+      \"number\": {},
+      \"fields\": {{
+        \"kind\": {{ \"offset\": 8, \"type\": \"ref\", \"to\": \"struct_type\" }}
+      }},
+      \"items\": {{ \"offset\": 16, \"type\": \"value\" }}
+    }},
+",
+        STRUCT.number
+    );
+    assert!(json.contains(&instance));
+    let area = "    \"host_text\": {
+      \"bytes\": 8,
+      \"fields\": {
+        \"start\": { \"offset\": 0, \"type\": \"u32\" },
+        \"len\": { \"offset\": 4, \"type\": \"u32\" }
+      }
+    },
+";
+    assert!(json.contains(area));
+}
+
+#[test]
+fn every_object_that_a_field_refers_to_is_described() {
+    let mut names = std::collections::HashSet::new();
+    let mut numbers = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for object in OBJECTS.into_iter().flatten() {
+        assert!(names.insert(object.name) && numbers.insert(object.layout.number), "{} is there twice", object.name);
+        assert_eq!(object.fields.len(), object.layout.fields as usize, "{}: a field of one word each", object.name);
+        assert_eq!(object.items.is_some(), object.layout.items, "{}", object.name);
+        for (position, field) in object.fields.iter().enumerate() {
+            assert_eq!(field.index, position, "{}.{}", object.name, field.name);
+        }
+        for ty in object.fields.iter().map(|field| field.ty).chain(object.items) {
+            if let FieldType::Reference(target) | FieldType::Weak(target) = ty {
+                targets.push((object.name, target.expect("a type with a fixed number")));
+            }
+        }
+    }
+    for (name, target) in targets {
+        assert!(numbers.contains(&target), "{name} refers to type {target}, which is not described");
+    }
+}
+
+#[test]
+fn the_stamp_covers_every_part_of_an_object_and_a_record() {
+    const HEAD: FieldLayout = DATA_OBJECTS[0].fields[0];
+    const BASE: RecordField = RECORDS[0].fields[0];
+    static FIELDS: [FieldLayout; 9] = [
+        HEAD,
+        FieldLayout { name: "had", ..HEAD },
+        FieldLayout { index: 1, ..HEAD },
+        FieldLayout { ty: FieldType::Private, ..HEAD },
+        FieldLayout { ty: FieldType::Reference(Some(1)), ..HEAD },
+        FieldLayout { ty: FieldType::Reference(Some(2)), ..HEAD },
+        FieldLayout { ty: FieldType::Weak(Some(1)), ..HEAD },
+        FieldLayout { ty: FieldType::Word("u32"), ..HEAD },
+        FieldLayout { ty: FieldType::Word("u64"), ..HEAD },
+    ];
+    static RECORD_FIELDS: [RecordField; 6] = [
+        BASE,
+        RecordField { name: "bass", ..BASE },
+        RecordField { offset: 4, ..BASE },
+        RecordField { ty: RecordType::Value, ..BASE },
+        RecordField { ty: RecordType::Word("u64"), ..BASE },
+        RecordField { ty: RecordType::Record("u64"), ..BASE },
+    ];
+    let pair = DATA_OBJECTS[0];
+    let hash = pair.hash(ConstHash::START).finish();
+    let mut others = vec![ObjectDescription { name: "pear", ..pair }, ObjectDescription { items: Some(FieldType::Value), ..pair }];
+    others.push(ObjectDescription { layout: VECTOR, ..pair });
+    others.push(ObjectDescription { fields: &pair.fields[1..], ..pair });
+    let mut hashes = std::collections::HashSet::from([hash]);
+    for field in &FIELDS {
+        let other = ObjectDescription { fields: std::slice::from_ref(field), ..pair };
+        assert!(hashes.insert(other.hash(ConstHash::START).finish()), "{field:?}");
+    }
+    for other in others {
+        assert!(hashes.insert(other.hash(ConstHash::START).finish()), "{other:?}");
+    }
+
+    let window = RECORDS[0];
+    let mut hashes = std::collections::HashSet::from([window.hash(ConstHash::START).finish()]);
+    for field in &RECORD_FIELDS {
+        let other = RecordDescription { fields: std::slice::from_ref(field), ..window };
+        assert!(hashes.insert(other.hash(ConstHash::START).finish()), "{field:?}");
+    }
+    for other in [RecordDescription { name: "door", ..window }, RecordDescription { bytes: 8, ..window }] {
+        assert!(hashes.insert(other.hash(ConstHash::START).finish()), "{other:?}");
+    }
+    // The facts hold the hashes, and the stamp covers every fact.
+    let facts = facts();
+    assert_eq!((fact(&facts, "object_layouts"), fact(&facts, "record_layouts")), (OBJECTS_HASH, RECORDS_HASH));
+}
+
+#[test]
+fn every_fact_fits_its_type() {
+    let mut facts = facts();
+    facts.extend(intrinsic_facts());
+    for fact in &facts {
+        let fits = match fact.ty {
+            "bool" => (0..=1).contains(&fact.value),
+            "u8" => u8::try_from(fact.value).is_ok(),
+            "u16" => u16::try_from(fact.value).is_ok(),
+            "u32" => u32::try_from(fact.value).is_ok(),
+            "u64" => u64::try_from(fact.value).is_ok(),
+            "i32" => i32::try_from(fact.value).is_ok(),
+            "i64" => i64::try_from(fact.value).is_ok(),
+            other => panic!("{} is of the unknown type {other}", fact.name),
+        };
+        assert!(fits, "{} is {}, which is no {}", fact.name, fact.value, fact.ty);
+    }
 }
 
 /// Returns the value of the fact `name`.

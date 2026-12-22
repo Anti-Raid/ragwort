@@ -7,11 +7,11 @@
 use ragwort_embedding_host::Fault;
 
 use crate::layout::{
-    BOXED_FLONUM, EXTERN_STRING, EXTERN_STRING_COUNTED_BITS as EXTERN_COUNTED_BITS, EXTERN_STRING_HASH, EXTERN_STRING_HOST,
-    EXTERN_STRING_RANGE, EXTERN_TABLE, EXTERN_TABLE_FIELDS_FIELD as EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FLAT_STRING,
-    FLAT_STRING_CHARS, FLAT_STRING_CHARS_BITS as FLAT_CHARS_BITS, FLAT_STRING_UNUSED_SHIFT as FLAT_UNUSED_SHIFT, HINT_ABSENT,
-    HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, OBJECT_TAG, ObjectLayout, PAIR,
-    PAIR_HEAD, PAIR_TAIL, ROOTS_BASE, ROOTS_LEN, SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS, TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE,
+    BOXED_FLONUM, BOXED_FLONUM_VALUE_OFFSET, EXTERN_STRING, EXTERN_STRING_COUNTED_BITS as EXTERN_COUNTED_BITS, EXTERN_STRING_HASH_OFFSET, EXTERN_STRING_HOST_OFFSET,
+    EXTERN_STRING_RANGE_OFFSET, EXTERN_TABLE, EXTERN_TABLE_FIELDS_OFFSET, EXTERN_TABLE_MEMO_OFFSET, FLAT_STRING,
+    FLAT_STRING_CHARS_OFFSET, FLAT_STRING_CHARS_BITS as FLAT_CHARS_BITS, FLAT_STRING_UNUSED_SHIFT as FLAT_UNUSED_SHIFT, HINT_ABSENT,
+    HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, OBJECT_TAG, ObjectType, PAIR,
+    PAIR_HEAD_OFFSET, PAIR_TAIL_OFFSET, ROOTS_BASE, ROOTS_LEN, SHAPE, TABLE, TABLE_ENTRIES, TABLE_PAIRS_OFFSET, TABLE_RECORD, TABLE_RECORD_SHAPE_OFFSET, TABLE_SHAPE_OFFSET,
     TAG_MASK, TYPE_MASK, TYPE_SHIFT, VALUE_BROKEN as BROKEN, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
 };
 
@@ -56,7 +56,7 @@ impl Layouts {
     }
 
     /// Returns the address of the header of the object `bits` refers to, if it refers to one of layout `layout`.
-    fn header(&self, bits: u64, layout: ObjectLayout) -> Option<u32> {
+    fn header(&self, bits: u64, layout: ObjectType) -> Option<u32> {
         let heap_base = self.heap_base?;
         if bits & (TAG_MASK | TYPE_MASK << TYPE_SHIFT) != layout.reference_bits() {
             return None;
@@ -67,14 +67,14 @@ impl Layouts {
 
     /// Returns the address of the header of the object `bits` refers to, as [`Layouts::header`] does, once its header says
     /// that it is of layout `layout`. A header that says otherwise is broken memory.
-    fn checked(&self, memory: &[u8], bits: u64, layout: ObjectLayout) -> Result<Option<u32>, Fault> {
+    fn checked(&self, memory: &[u8], bits: u64, layout: ObjectType) -> Result<Option<u32>, Fault> {
         let Some(header) = self.header(bits, layout) else { return Ok(None) };
         Self::check(memory, header, layout)?;
         Ok(Some(header))
     }
 
     /// Fails with [`Fault::Malformed`] unless the header at `header` is of an object of layout `layout`.
-    fn check(memory: &[u8], header: u32, layout: ObjectLayout) -> Result<(), Fault> {
+    fn check(memory: &[u8], header: u32, layout: ObjectType) -> Result<(), Fault> {
         if word(memory, header)? & TYPE_MASK != u64::from(layout.number) {
             return Err(Fault::Malformed);
         }
@@ -83,7 +83,7 @@ impl Layouts {
 
     /// Returns the address of the header of the object of layout `layout` whose word index the field word `member` holds, as
     /// a field that refers to an object of a fixed type holds it.
-    fn member(&self, memory: &[u8], member: u64, layout: ObjectLayout) -> Result<u32, Fault> {
+    fn member(&self, memory: &[u8], member: u64, layout: ObjectType) -> Result<u32, Fault> {
         let heap_base = self.heap_base.ok_or(Fault::Malformed)?;
         let header = heap_base.wrapping_add((member as u32) << 3 & (INDEX_MASK << 3) as u32);
         Self::check(memory, header, layout)?;
@@ -95,24 +95,24 @@ impl Layouts {
         Ok((word(memory, header)? >> LENGTH_SHIFT) as u32)
     }
 
-    /// Returns the word of field `field` of the object at `header`, of layout `layout`.
-    fn field(memory: &[u8], header: u32, layout: ObjectLayout, field: u32) -> Result<u64, Fault> {
-        word(memory, header.wrapping_add(layout.field_offset(field)))
+    /// Returns the word of the field at byte `offset` of the object at `header`.
+    fn field(memory: &[u8], header: u32, offset: u32) -> Result<u64, Fault> {
+        word(memory, header.wrapping_add(offset))
     }
 
     /// Returns the head (`tail` false) or the tail of the pair `bits`, or `None` if `bits` is no pair.
     pub(crate) fn pair_field(&self, memory: &[u8], bits: u64, tail: bool) -> Result<Option<u64>, Fault> {
         let Some(header) = self.checked(memory, bits, PAIR)? else { return Ok(None) };
         let field = if tail {
-            PAIR_TAIL
+            PAIR_TAIL_OFFSET
         } else {
-            PAIR_HEAD
+            PAIR_HEAD_OFFSET
         };
-        Ok(Some(word(memory, header.wrapping_add(PAIR.field_offset(field)))?))
+        Ok(Some(Self::field(memory, header, field)?))
     }
 
     /// Returns the header of the vector `bits`, mutable or not, or `None` if it is no vector.
-    fn vector(&self, memory: &[u8], bits: u64) -> Result<Option<(u32, ObjectLayout)>, Fault> {
+    fn vector(&self, memory: &[u8], bits: u64) -> Result<Option<(u32, ObjectType)>, Fault> {
         if let Some(header) = self.checked(memory, bits, VECTOR)? {
             return Ok(Some((header, VECTOR)));
         }
@@ -140,9 +140,9 @@ impl Layouts {
     pub(crate) fn flat<'m>(&self, memory: &'m [u8], bits: u64) -> Result<Option<Flat<'m>>, Fault> {
         let Some(header) = self.checked(memory, bits, FLAT_STRING)? else { return Ok(None) };
         let items = Self::items(memory, header)? as usize;
-        let counts = word(memory, header.wrapping_add(FLAT_STRING.field_offset(FLAT_STRING_CHARS)))?;
+        let counts = Self::field(memory, header, FLAT_STRING_CHARS_OFFSET)?;
         let len = (items * 8).saturating_sub((counts >> FLAT_UNUSED_SHIFT & 7) as usize);
-        let start = header.wrapping_add(FLAT_STRING.items_offset()) as usize;
+        let start = header.wrapping_add(FLAT_STRING.items_offset) as usize;
         let bytes = memory.get(start..start.saturating_add(len)).ok_or(Fault::Malformed)?;
         let chars_mask = (1_u64 << FLAT_CHARS_BITS) - 1;
         Ok(Some(Flat { chars: (counts & chars_mask) as usize, bytes }))
@@ -152,11 +152,11 @@ impl Layouts {
     /// characters are counted, as `gc_string_len` and `gc_string_byte_len` give them. Otherwise `None`.
     pub(crate) fn extern_counts(&self, memory: &[u8], bits: u64) -> Result<Option<(usize, usize)>, Fault> {
         let Some(header) = self.checked(memory, bits, EXTERN_STRING)? else { return Ok(None) };
-        let counted = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_HASH)? & ((1 << EXTERN_COUNTED_BITS) - 1);
+        let counted = Self::field(memory, header, EXTERN_STRING_HASH_OFFSET)? & ((1 << EXTERN_COUNTED_BITS) - 1);
         if counted == 0 {
             return Ok(None);
         }
-        let range = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_RANGE)?;
+        let range = Self::field(memory, header, EXTERN_STRING_RANGE_OFFSET)?;
         Ok(Some((counted as usize - 1, (range & 0xFFFF_FFFF) as usize)))
     }
 
@@ -166,11 +166,11 @@ impl Layouts {
             return Ok(TextPlace::Unknown);
         }
         let Some(header) = self.checked(memory, bits, EXTERN_STRING)? else { return Ok(TextPlace::Runtime) };
-        let handle = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_HOST)?;
+        let handle = Self::field(memory, header, EXTERN_STRING_HOST_OFFSET)?;
         if handle == 0 {
             return Ok(TextPlace::Runtime);
         }
-        let range = Self::field(memory, header, EXTERN_STRING, EXTERN_STRING_RANGE)?;
+        let range = Self::field(memory, header, EXTERN_STRING_RANGE_OFFSET)?;
         Ok(TextPlace::Host { handle, start: (range >> 32) as u32, len: range as u32 })
     }
 
@@ -182,7 +182,7 @@ impl Layouts {
     /// Returns the `f64` of the boxed flonum `bits`, or `None` if it is none.
     pub(crate) fn boxed_flonum(&self, memory: &[u8], bits: u64) -> Result<Option<f64>, Fault> {
         let Some(header) = self.checked(memory, bits, BOXED_FLONUM)? else { return Ok(None) };
-        Ok(Some(f64::from_bits(Self::field(memory, header, BOXED_FLONUM, 0)?)))
+        Ok(Some(f64::from_bits(Self::field(memory, header, BOXED_FLONUM_VALUE_OFFSET)?)))
     }
 
     /// Reads the value of `key` in the table `table` through the cell at `cell`, as the inline table read of compiled code
@@ -199,12 +199,12 @@ impl Layouts {
         let compact;
         if let Some(header) = self.checked(memory, table, EXTERN_TABLE)? {
             hosted = true;
-            let fields = Self::field(memory, header, EXTERN_TABLE, EXTERN_TABLE_FIELDS)?;
+            let fields = Self::field(memory, header, EXTERN_TABLE_FIELDS_OFFSET)?;
             if fields != 0 {
                 holder = self.member(memory, fields, TABLE_RECORD)?;
                 compact = true;
             } else {
-                let memo = Self::field(memory, header, EXTERN_TABLE, EXTERN_TABLE_MEMO)?;
+                let memo = Self::field(memory, header, EXTERN_TABLE_MEMO_OFFSET)?;
                 if memo == 0 {
                     return Ok(Hinted::Miss);
                 }
@@ -221,17 +221,17 @@ impl Layouts {
             return Ok(Hinted::Miss);
         }
         if compact {
-            let shape = Self::field(memory, holder, TABLE_RECORD, TABLE_RECORD_SHAPE)?;
+            let shape = Self::field(memory, holder, TABLE_RECORD_SHAPE_OFFSET)?;
             if shape == 0 || shape | epoch != cell_shape {
                 return Ok(Hinted::Miss);
             }
             return Self::item_at(memory, holder, TABLE_RECORD, position, hosted);
         }
-        let shape = Self::field(memory, holder, TABLE, TABLE_SHAPE)?;
+        let shape = Self::field(memory, holder, TABLE_SHAPE_OFFSET)?;
         if shape | epoch != cell_shape {
             return Ok(Hinted::Miss);
         }
-        let pairs = Self::field(memory, holder, TABLE, TABLE_PAIRS)?;
+        let pairs = Self::field(memory, holder, TABLE_PAIRS_OFFSET)?;
         if pairs == 0 {
             return Ok(Hinted::Miss);
         }
@@ -257,7 +257,7 @@ impl Layouts {
 
     /// Returns the value at item `position` of the object at `holder`, one value per key of a shape. A position past the items
     /// is an absent key if the cell says so and the table is no host table.
-    fn item_at(memory: &[u8], holder: u32, layout: ObjectLayout, position: u32, hosted: bool) -> Result<Hinted, Fault> {
+    fn item_at(memory: &[u8], holder: u32, layout: ObjectType, position: u32, hosted: bool) -> Result<Hinted, Fault> {
         if position >= Self::items(memory, holder)? {
             if position == HINT_ABSENT && !hosted {
                 return Ok(Hinted::Absent);
@@ -272,8 +272,8 @@ impl Layouts {
     }
 
     /// Returns the address of item `item` of the object at `header`, of layout `layout`.
-    fn item_address(header: u32, layout: ObjectLayout, item: u64) -> Result<u32, Fault> {
-        let offset = u64::from(layout.items_offset()) + item * 8;
+    fn item_address(header: u32, layout: ObjectType, item: u64) -> Result<u32, Fault> {
+        let offset = u64::from(layout.items_offset) + item * 8;
         let address = u64::from(header) + offset;
         u32::try_from(address).map_err(|_| Fault::Malformed)
     }

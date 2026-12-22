@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ragwort_embedding_host::host::{HostCx, HostDef};
 use ragwort_embedding_host::{CancelToken, Fault};
 use ragwort_embedding_modules::bundle::PrebuiltModule;
-use ragwort_wasm_host::layout::{VALUE_NIL, VALUE_NONE, VALUE_NULL, VALUE_VOID};
-use ragwort_wasm_host::{Engine, EngineError, HostDispatch, CompilerOptions, Loaded, MAX_NESTED, WasmCx, WasmHandle, WasmHostLib, WasmRuntime, WasmValue};
+use ragwort_wasm_host_old::layout::{VALUE_NIL, VALUE_NONE, VALUE_NULL, VALUE_VOID};
+use ragwort_wasm_host_old::{Engine, EngineError, HostDispatch, CompilerOptions, Loaded, MAX_NESTED, WasmCx, WasmHandle, WasmHostLib, WasmRuntime, WasmValue};
 use ragwort_wasm_wasmtime::{EngineOptions, Wasmtime};
 
 use crate::module::{Module, ModuleBuilder};

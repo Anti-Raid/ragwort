@@ -1,8 +1,8 @@
 //! Loading source inside the runtime with `gc_load_module` (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20): a failed load leaves the runtime as it
 //! was, untrusted source of any size fails with a status and never traps, and a load collects while it runs.
 
-use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmRuntime, WasmSession};
-use ragwort_wasm_host::layout::{ERROR_SENTINEL, STATUS_OUT_OF_MEMORY as ERR_OUT_OF_MEMORY, VALUE_FALSE, VALUE_NULL, VALUE_TRUE};
+use ragwort_wasm_host_old::{Export, HostDispatch, Wasm, WasmRuntime, WasmSession};
+use ragwort_wasm_host_old::layout::{ERROR_SENTINEL, STATUS_OUT_OF_MEMORY as ERR_OUT_OF_MEMORY, VALUE_FALSE, VALUE_NULL, VALUE_TRUE};
 
 use super::*;
 
@@ -57,7 +57,7 @@ fn register(session: &mut WasmSession<'_, '_, Wasmtime>, libraries: u64, key: u6
 }
 
 /// Loads every library of Scheme and the `scheme` umbrella into a new table, and returns the table in a root slot.
-pub(crate) fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host::WasmHandle {
+pub(crate) fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host_old::WasmHandle {
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, 1 << 32);
@@ -92,7 +92,7 @@ pub(crate) fn prelude(runtime: &mut WasmRuntime<Wasmtime>) -> ragwort_wasm_host:
 }
 
 /// Returns the value in the root slot of `handle`, inside a step.
-pub(crate) fn libraries_of(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host::WasmHandle) -> u64 {
+pub(crate) fn libraries_of(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host_old::WasmHandle) -> u64 {
     session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root_value(cx, handle).map(|value| value.bits())).expect("the table")
 }
 
@@ -161,7 +161,7 @@ fn a_huge_source_fails_with_a_status() {
 }
 
 /// Loads a small module in a new step, as a host does after a load failed.
-fn still_loads(runtime: &mut WasmRuntime<Wasmtime>, libraries: &ragwort_wasm_host::WasmHandle) {
+fn still_loads(runtime: &mut WasmRuntime<Wasmtime>, libraries: &ragwort_wasm_host_old::WasmHandle) {
     runtime
         .step(|session| {
             Wasm::<Wasmtime>::set_fuel(session, 1 << 32);
@@ -505,11 +505,11 @@ fn a_macro_runs_in_the_load_that_defines_it() {
 fn a_second_runtime_reuses_the_modules_that_the_first_compiled() {
     let engine = Wasmtime::new().expect("an engine");
     let module = engine.load(&super::runtime_asset()).expect("the runtime compiles");
-    let mut first = ragwort_wasm_host::WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).expect("a runtime");
+    let mut first = ragwort_wasm_host_old::WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).expect("a runtime");
     prelude(&mut first);
     let compiled = engine.compiled_modules();
     assert!(compiled > 0, "the prelude's modules are kept");
-    let mut second = ragwort_wasm_host::WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).expect("a runtime");
+    let mut second = ragwort_wasm_host_old::WasmRuntime::with_module(&engine, &module, HEAP, HostDispatch::NONE).expect("a runtime");
     prelude(&mut second);
     assert_eq!(engine.compiled_modules(), compiled, "the second runtime compiled nothing new");
 }

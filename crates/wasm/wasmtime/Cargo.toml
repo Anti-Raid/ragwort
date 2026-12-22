@@ -3,11 +3,13 @@ name = "ragwort-wasm-wasmtime"
 version = "0.1.0"
 edition = "2024"
 
-# The wasm host's `Engine` on wasmtime. The one crate with a normal dependency on wasmtime.
+# `ragwort-wasm-engine` on wasmtime. The one crate with a normal dependency on wasmtime.
 [dependencies]
-ragwort-wasm-host = { path = "../host" }
+ragwort-wasm-engine = { path = "../engine" }
+# The host-call imports that an instance of the runtime is made with.
+ragwort-wasm-host-old = { path = "../host-old" }
 wasmtime = { version = "52", default-features = false, features = ["cranelift", "parallel-compilation", "pooling-allocator", "runtime"] }
-# The fault and the outcome of a callback of a host call (`Access::call_procedure`).
+# The fault and the outcome of a callback of a host call (`HostAccess::call_procedure`).
 ragwort-embedding-host = { path = "../../embedding/host" }
 
 [dev-dependencies]
@@ -18,7 +20,7 @@ wasm-encoder = { version = "0.264", default-features = false }
 
 [features]
 # Compiles the runtime ahead of time and loads the result. See `Engine::precompile_runtime`.
-precompile = ["ragwort-wasm-host/precompile"]
+precompile = ["ragwort-wasm-engine/precompile"]
 
 # Not the workspace lints, which forbid unsafe code: the `precompile` feature needs one marked exception. Without the feature,
 # `src/lib.rs` forbids it.

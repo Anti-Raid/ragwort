@@ -187,7 +187,7 @@ fn a_host_call_with_a_standard_name_is_refused() {
     // A runtime refuses host calls whose names clash, and names the call. `car` is the fourth call: the second of the second library.
     let (engine, module) = engine();
     let refused = WasmRuntime::with_module(engine, module, 1 << 24, CLASH_HOSTS).err();
-    assert_eq!(refused, Some(ragwort_wasm_host::EngineError::HostName("car")));
+    assert_eq!(refused, Some(ragwort_wasm_host_old::EngineError::HostName("car")));
 }
 
 /// A host call with a name of its own.

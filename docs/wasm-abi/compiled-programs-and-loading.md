@@ -94,7 +94,7 @@ The loader keeps what it holds between its export calls as any host does: the pr
    A library constant is the library's registered module vector itself, not a copy.
    A table or ephemeron table with a later part (above) is made empty instead. Then fill the later parts of cyclic constants as the paragraph on cyclic constants says.
 5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when `gc_hint_cells` refused the module's cells, `3` when root slot `r` holds no vector long enough for the code's items, and `1` after it has read the runtime's addresses and registered its guards and its sites (4.21). The stamp check and the reads of the runtime's addresses are in one setup function per module, which the first form writes and every form's `init` calls first.
-6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with its field `wasm_closure.func` (4.14) and `enter_n`.
+6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with its field `wasm_closure.func_idx` (4.14) and `enter_n`.
 
 **One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its constants, `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. Inside the runtime, the back end of a load adds each form to the builder of its open module (4.20). The module is instantiated once with `Linked.table_size` slots, then steps 2 to 5 run for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
 
@@ -213,7 +213,7 @@ the host gave it. The runtime and the host keep these values as they are; nothin
 
 The host runs a form of a load through `ragwort.host_code` operation `1` (4.19) in these steps:
 
-1. `gc_program_code(program)` copies the form's code to the scratch buffer after a header of `program_code.header` bytes: four
+1. `gc_program_code(program)` copies the form's code to the scratch buffer after a header of `program_code.bytes` bytes: four
    little-endian `u32` words, at the offsets `program_code.table_size` (the slots of the whole module), `program_code.root` (the
    form's body, from the module's table base), `program_code.init` (the form's `k`, or `program_code.none` for `init`) and
    `program_code.link` (the module's link number, or `program_code.none` before it is linked). A linked module's code is not copied.

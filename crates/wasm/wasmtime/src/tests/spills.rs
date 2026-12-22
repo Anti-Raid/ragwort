@@ -2,7 +2,7 @@
 //! so it keeps the live ones below `sp` around each call that may collect (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18). Each program holds a
 //! value across such calls, with a weak reference to it, and checks that the value was not freed.
 
-use ragwort_wasm_host::{HostDispatch, Wasm, WasmHostLib};
+use ragwort_wasm_host_old::{HostDispatch, Wasm, WasmHostLib};
 
 use super::*;
 

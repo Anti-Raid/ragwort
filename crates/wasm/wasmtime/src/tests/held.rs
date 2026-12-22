@@ -5,8 +5,8 @@
 
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::HostCx;
-use ragwort_wasm_host::layout::WINDOW_SP;
-use ragwort_wasm_host::{Access, Export, HostDispatch, Ran, Wasm, WasmHandle, WasmHostLib, WasmRuntime, WasmSession};
+use ragwort_wasm_host_old::layout::WINDOW_SP;
+use ragwort_wasm_host_old::{Access, Export, HostDispatch, Ran, Wasm, WasmHandle, WasmHostLib, WasmRuntime, WasmSession};
 
 use super::*;
 
@@ -203,13 +203,13 @@ fn run_to_end<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, last: &WasmHand
 
 /// Makes the coroutine that runs the procedure `last` from [`loaded`]. The session holds it and the procedure until the step
 /// ends.
-fn coroutine_of<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, last: &WasmHandle) -> ragwort_wasm_host::WasmValue<'gc> {
+fn coroutine_of<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, last: &WasmHandle) -> ragwort_wasm_host_old::WasmValue<'gc> {
     let body = Wasm::<Wasmtime>::value(session, last).expect("the procedure");
     Wasm::<Wasmtime>::make_coroutine(session, body).expect("a coroutine")
 }
 
 /// Runs `coroutine` from [`coroutine_of`] to its end, going on after each pause, and returns its result.
-fn finish<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, coroutine: ragwort_wasm_host::WasmValue<'gc>) -> Ran<'gc> {
+fn finish<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, coroutine: ragwort_wasm_host_old::WasmValue<'gc>) -> Ran<'gc> {
     let mut ran = Wasm::<Wasmtime>::resume(session, coroutine, &[]).expect("the run starts");
     while matches!(ran, Ran::Paused) {
         ran = Wasm::<Wasmtime>::run(session).expect("the run goes on");
@@ -236,7 +236,7 @@ fn sp(session: &mut WasmSession<'_, '_, Wasmtime>) -> u32 {
 }
 
 /// Makes `count` strings outside a host call, which the session holds on the current stack until the step ends.
-fn hold_outside<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, count: usize) -> Vec<ragwort_wasm_host::WasmStr<'gc>> {
+fn hold_outside<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, count: usize) -> Vec<ragwort_wasm_host_old::WasmStr<'gc>> {
     let mut made = Vec::new();
     for index in 0..count {
         let text = format!("outside value number {index}, long enough to live in the arena");
@@ -246,7 +246,7 @@ fn hold_outside<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, count: usize)
 }
 
 /// Checks that the strings of [`hold_outside`] still read as they were made.
-fn check_outside<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, made: &[ragwort_wasm_host::WasmStr<'gc>]) {
+fn check_outside<'gc>(session: &mut WasmSession<'_, 'gc, Wasmtime>, made: &[ragwort_wasm_host_old::WasmStr<'gc>]) {
     for (index, string) in made.iter().enumerate() {
         let text = session.with_cx(|cx| cx.str_text(*string)).expect("the text");
         assert_eq!(text, format!("outside value number {index}, long enough to live in the arena"));

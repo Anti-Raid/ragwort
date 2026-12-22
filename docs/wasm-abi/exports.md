@@ -10,7 +10,7 @@ intrinsic's number from the layout JSON. A plain read that no export gives, such
 by the facts of the layout JSON (4.14).
 
 **Called by** says who calls the export: the `host`, `compiled code`, or `both`. `host (optional)` marks an export that a host
-may use and that `ragwort-wasm-host` does not call. A host passes the exports of `compiled code` through when it instantiates a
+may use and that `ragwort-wasm-host-old` does not call. A host passes the exports of `compiled code` through when it instantiates a
 compiled module, and needs to know nothing more about them. The exception is `gc_intrinsic`, which a host may call too.
 
 ### 5.1 Lifecycle & Arena Statistics
@@ -21,7 +21,7 @@ compiled module, and needs to know nothing more about them. The exception is `gc
 | `gc_heap_base` | `() -> u32` | both | Returns byte address of arena word `0` in `memory` (`0` if uninitialized). |
 | `gc_records_base` | `() -> u32` | compiled code | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
 | `gc_marking_addr` | `() -> u32` | compiled code | Returns the byte address of the marking flag (`0` if uninitialized). |
-| `gc_alloc_window` | `() -> u32` | compiled code | Returns the byte address of the 12-byte bump-allocation window (`cursor`, `end`, `young`; `0` if uninitialized). |
+| `gc_alloc_window` | `() -> u32` | both | Returns the byte address of the 12-byte bump-allocation window (`cursor`, `end`, `young`; `0` if uninitialized). |
 | `gc_layout_stamp` | `() -> u64` | both | Returns the stamp of the layout constants (Section 4.6). Works even if uninitialized. |
 | `gc_support_module` | `() -> u32` | host | Returns the byte address of the support module's bytes (Section 4.15). Works even if uninitialized. |
 | `gc_support_module_len` | `() -> u32` | host | Returns the length in bytes of the support module. Works even if uninitialized. |
@@ -178,7 +178,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_print` | `(value: u64, mode: u32, limit: u32) -> u64` | host | Returns `value` written as text in a new string, as `write` (`print_mode.write`) or `display` (`print_mode.display`) writes it, in at most `limit` bytes (section 2). |
 | `gc_render_error` | `(raised: u64, limit: u32) -> u64` | host | Returns the text that a host shows for an uncaught raised value, with its traceback (section 2). |
 | `gc_program` | `(program: u64, module: u64) -> u64` | host | Makes the program vector of the program value `program`, which a load in this runtime compiled, for the module object `module`: the module, then the values of the constants as they are. Fails with `ERR_TYPE` if either is of the wrong kind, and with `ERR_OUT_OF_BOUNDS` if the code uses more variables than the module has (4.20). |
-| `gc_program_code` | `(program: u64) -> i32` | host | Copies the code of the program value `program` to the scratch buffer after a header of `program_code.header` bytes (table size of the module, root, `init<k>` number, link number), and returns the count of bytes written. A linked module's code is not copied. Fails with `ERR_INVALID_ARG` if the module is not finished (4.20). |
+| `gc_program_code` | `(program: u64) -> i32` | host | Copies the code of the program value `program` to the scratch buffer after a header of `program_code.bytes` bytes (table size of the module, root, `init<k>` number, link number), and returns the count of bytes written. A linked module's code is not copied. Fails with `ERR_INVALID_ARG` if the module is not finished (4.20). |
 | `gc_program_linked` | `(program: u64, link: u32) -> i32` | host | Records `link`, the number that the host gave the module of `program` when it linked it, in the module's code cell, so the other forms of the module reuse the instance. Records nothing for a module of one form. Fails with `ERR_TYPE` for no program value and `ERR_OUT_OF_BOUNDS` for `program_code.none` (4.20). |
 | `gc_raise_site` | `(program: u64, item: u32) -> i32` | compiled code | Gives the site entry at item `item` of the program vector `program`, for the raise that compiled code makes next (4.21). Fails with `ERR_TYPE` if there is no such item. |
 | `gc_add_sites` | `(start: u32, len: u32, root: u32, item: u32) -> i32` | compiled code | Registers a form's sites vector: item `item` of the program vector in root slot `root`, for the funcref-table slots `start` to `start + len` (4.21). Stays through `gc_init`. |

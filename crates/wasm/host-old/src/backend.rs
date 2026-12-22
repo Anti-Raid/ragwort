@@ -9,7 +9,7 @@ use ragwort_embedding_host::Fault;
 use crate::cx::{Calls, Invariant, WasmCx, WasmValue};
 use crate::direct::Layouts;
 use crate::dispatch::HostDispatch;
-use crate::engine::{Access, Engine, EngineError, Export};
+use crate::engine::{Access, EngineError, Export, HostAccess, HostEngine};
 use crate::layout::{STAMP, WORK_PER_FUEL};
 use crate::program::Links;
 use crate::state::{HostState, WasmHandle};
@@ -27,14 +27,14 @@ pub struct Wasm<E> {
 }
 
 /// An instance of the runtime on the engine `E`, with its host calls.
-pub struct WasmRuntime<E: Engine> {
+pub struct WasmRuntime<E: HostEngine> {
     instance: E::Instance,
     state: Rc<RefCell<HostState>>,
     /// The support module and the shared table's next free slot, once a program is loaded.
     links: Links<E>,
 }
 
-impl<E: Engine> WasmRuntime<E> {
+impl<E: HostEngine> WasmRuntime<E> {
     /// Loads the runtime module `runtime` (`ragwort_wasm_gc.wasm`) and starts an arena of `heap` bytes in it. Host calls run
     /// from `hosts`.
     ///
@@ -119,9 +119,9 @@ impl<E: Engine> WasmRuntime<E> {
     /// ```compile_fail
     /// use ragwort_embedding_host::Fault;
     /// use ragwort_embedding_host::host::HostCx;
-    /// use ragwort_wasm_host::{Engine, WasmRuntime};
+    /// use ragwort_wasm_host_old::{HostEngine, WasmRuntime};
     ///
-    /// fn escaped<E: Engine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
+    /// fn escaped<E: HostEngine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
     ///     // A collection after the step may move or free the string.
     ///     let text = runtime.step(|session| session.with_cx(|cx| HostCx::string(cx, "made in the step")))??;
     ///     Ok(())
@@ -133,9 +133,9 @@ impl<E: Engine> WasmRuntime<E> {
     /// ```compile_fail
     /// use ragwort_embedding_host::Fault;
     /// use ragwort_embedding_host::host::HostCx;
-    /// use ragwort_wasm_host::{Engine, WasmRuntime};
+    /// use ragwort_wasm_host_old::{HostEngine, WasmRuntime};
     ///
-    /// fn mixed<E: Engine>(first: &mut WasmRuntime<E>, second: &mut WasmRuntime<E>) -> Result<(), Fault> {
+    /// fn mixed<E: HostEngine>(first: &mut WasmRuntime<E>, second: &mut WasmRuntime<E>) -> Result<(), Fault> {
     ///     first.step(|first_session| {
     ///         let text = first_session.with_cx(|cx| HostCx::string(cx, "made in the first runtime"))?;
     ///         second.step(|second_session| second_session.with_cx(|cx| HostCx::str_len(cx, text)))?
@@ -200,7 +200,7 @@ impl<E: Engine> WasmRuntime<E> {
 
 /// Checks that the runtime's layout stamp is the one of the layout JSON that this build read ([`STAMP`]): the host reads
 /// memory by the same facts as the runtime.
-fn check_stamp(instance: &mut dyn Access) -> Result<(), EngineError> {
+fn check_stamp(instance: &mut dyn HostAccess) -> Result<(), EngineError> {
     let mut results = [0];
     instance.call(Export::LayoutStamp, &[], &mut results)?;
     let host = STAMP;
@@ -213,7 +213,7 @@ fn check_stamp(instance: &mut dyn Access) -> Result<(), EngineError> {
 /// A step of a [`WasmRuntime`]: what the host holds while it drives the runtime. Dropping it ends the step.
 ///
 /// `'gc` is the step's. Values of the runtime carry it, so none outlives the step.
-pub struct WasmSession<'s, 'gc, E: Engine> {
+pub struct WasmSession<'s, 'gc, E: HostEngine> {
     instance: &'s mut E::Instance,
     state: &'s Rc<RefCell<HostState>>,
     /// What the runtime has linked: the support module, which runs of compiled code enter through, once a program is loaded.
@@ -221,7 +221,7 @@ pub struct WasmSession<'s, 'gc, E: Engine> {
     step: PhantomData<(&'s &'gc (), Invariant<'gc>)>,
 }
 
-impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
+impl<'gc, E: HostEngine> WasmSession<'_, 'gc, E> {
     /// Returns the runtime's instance and its host state, apart.
     pub(crate) fn parts(&mut self) -> (&mut E::Instance, &Rc<RefCell<HostState>>) {
         (&mut *self.instance, self.state)
@@ -251,7 +251,7 @@ impl<'gc, E: Engine> WasmSession<'_, 'gc, E> {
     }
 }
 
-impl<E: Engine> Drop for WasmSession<'_, '_, E> {
+impl<E: HostEngine> Drop for WasmSession<'_, '_, E> {
     fn drop(&mut self) {
         // A runtime that a trap broke gets no more calls.
         if self.state.borrow_mut().usable(&*self.instance).is_err() {
@@ -269,7 +269,7 @@ impl<E: Engine> Drop for WasmSession<'_, '_, E> {
 /// makes it, [`Wasm::resume`] starts it, and [`Wasm::run`] goes on with it after a pause. The runtime's side of a
 /// switch is `gc_coroutine_resume` and `gc_coroutine_suspend`: frames stay on the coroutine's segment as continuation
 /// records, and a switch returns into the other coroutine's top record.
-impl<E: Engine> Wasm<E> {
+impl<E: HostEngine> Wasm<E> {
     /// Returns a handle that keeps `value` across steps.
     pub fn handle<'gc>(session: &mut WasmSession<'_, 'gc, E>, value: WasmValue<'gc>) -> Result<WasmHandle, Fault> {
         let mut state = session.state.borrow_mut();

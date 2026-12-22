@@ -1724,63 +1724,24 @@ fn a_failed_export_of_each_group_leaves_its_status_in_the_word() {
 /// The layout JSON next to the runtime asset, which `scripts/build-wasm-gc.sh` writes.
 const LAYOUT_JSON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.layout.json");
 
-/// A value of the layout JSON: a number, or a string of 64 bits in hex.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum JsonValue {
-    Number(i128),
-    Bits(u64),
-}
-
-/// Parses the layout JSON: one flat object whose keys are plain strings and whose values are integers or hex strings.
-/// Returns its entries in order, or `None` if it has any other shape.
-fn parse_layout_json(text: &str) -> Option<Vec<(String, JsonValue)>> {
-    let body = text.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let mut entries = Vec::new();
-    for entry in body.split(',') {
-        let (key, value) = entry.split_once(':')?;
-        let key = key.trim().strip_prefix('"')?.strip_suffix('"')?;
-        if key.contains(['"', '\\']) {
-            return None;
-        }
-        let value = value.trim();
-        let parsed = match value.strip_prefix('"') {
-            Some(quoted) => JsonValue::Bits(u64::from_str_radix(quoted.strip_suffix('"')?.strip_prefix("0x")?, 16).ok()?),
-            None => JsonValue::Number(value.parse().ok()?),
-        };
-        entries.push((key.to_string(), parsed));
-    }
-    Some(entries)
-}
-
 #[test]
-fn the_layout_json_next_to_the_asset_has_every_constant_and_the_runtime_stamp() {
+fn the_layout_json_next_to_the_asset_is_this_build_s_and_has_the_runtime_stamp() {
     let text = std::fs::read_to_string(LAYOUT_JSON).expect("the layout JSON: build it with scripts/build-wasm-gc.sh");
-    let entries = parse_layout_json(&text).expect("the layout JSON is a flat object of integers and hex strings");
-    let mut facts = ragwort_wasm_layout::facts();
-    facts.extend(ragwort_wasm_layout::intrinsic_facts());
-    assert_eq!(entries.len(), facts.len() + 2, "a key per fact, the format and the stamp");
-    assert_eq!(entries[0], ("format".to_string(), JsonValue::Number(i128::from(ragwort_wasm_layout::JSON_FORMAT))));
     let mut linked = Linked::new();
     let runtime_stamp = linked.runtime_call::<(), i64>("gc_layout_stamp", ()) as u64;
-    assert_eq!(entries[1], ("stamp".to_string(), JsonValue::Bits(runtime_stamp)), "the JSON is not the asset's: rebuild both");
-    for ((key, value), fact) in entries[2..].iter().zip(&facts) {
-        assert_eq!(key, &fact.name);
-        let read = match *value {
-            JsonValue::Number(number) => number,
-            JsonValue::Bits(bits) => i128::from(bits),
-        };
-        assert_eq!(read, fact.value, "{key}");
+    assert!(text.contains(&format!("\n  \"stamp\": \"{runtime_stamp:#018x}\",\n")), "the JSON is not the asset's: rebuild both");
+    for (line, (read, written)) in text.lines().zip(ragwort_wasm_layout::layout_json().lines()).enumerate() {
+        assert_eq!(read, written, "line {}: rebuild the JSON", line + 1);
     }
+    assert_eq!(text.len(), ragwort_wasm_layout::layout_json().len());
 }
 
 #[test]
 fn the_layout_json_gives_the_numbers_and_arities_that_the_runtime_takes() {
-    let text = std::fs::read_to_string(LAYOUT_JSON).expect("the layout JSON: build it with scripts/build-wasm-gc.sh");
-    let entries = parse_layout_json(&text).expect("the layout JSON is a flat object of integers and hex strings");
     let mut facts = std::collections::HashMap::new();
-    for (key, value) in entries {
-        if let (Some(key), JsonValue::Number(number)) = (key.strip_prefix("intrinsic."), value) {
-            facts.insert(key.to_string(), number);
+    for fact in ragwort_wasm_layout::intrinsic_facts() {
+        if let Some(key) = fact.name.strip_prefix("intrinsic.") {
+            facts.insert(key.to_string(), fact.value);
         }
     }
     let mut linked = Linked::new();

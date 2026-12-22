@@ -12,7 +12,7 @@ use ragwort_embedding_host::Fault;
 
 use crate::direct::{self, Hinted, RootTable, Stack, TextPlace};
 use crate::encoding::{self, InlineText};
-use crate::engine::{Access, Export, Trap, TrapKind};
+use crate::engine::{Export, HostAccess, Trap, TrapKind};
 use crate::layout::{
     HINT_CELL_BYTES, HOST_ARITY_AT_LEAST, HOST_ARITY_EVEN, HOST_ARITY_EXACTLY, HOST_ARITY_ONE_OF, HOST_ARITY_RANGE,
     HOST_TEXT_BYTES, HOST_TEXT_LEN, HOST_TEXT_START, KIND_EXTERNAL, KIND_NUMBER, KIND_PAIR, KIND_STRING, KIND_SYMBOL, KIND_TABLE,
@@ -44,9 +44,9 @@ type Step<'gc> = PhantomData<Invariant<'gc>>;
 /// ```compile_fail
 /// use ragwort_embedding_host::Fault;
 /// use ragwort_embedding_host::host::HostCx;
-/// use ragwort_wasm_host::{Engine, WasmRuntime};
+/// use ragwort_wasm_host_old::{HostEngine, WasmRuntime};
 ///
-/// fn stale<E: Engine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
+/// fn stale<E: HostEngine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
 ///     let mut text = None;
 ///     runtime.step(|session| {
 ///         text = Some(session.with_cx(|cx| HostCx::string(cx, "made in the first step"))?);
@@ -65,9 +65,9 @@ type Step<'gc> = PhantomData<Invariant<'gc>>;
 /// ```
 /// use ragwort_embedding_host::Fault;
 /// use ragwort_embedding_host::host::HostCx;
-/// use ragwort_wasm_host::{Engine, WasmRuntime};
+/// use ragwort_wasm_host_old::{HostEngine, WasmRuntime};
 ///
-/// fn kept<E: Engine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
+/// fn kept<E: HostEngine>(runtime: &mut WasmRuntime<E>) -> Result<(), Fault> {
 ///     let kept = runtime.step(|session| {
 ///         session.with_cx(|cx| {
 ///             let text = HostCx::string(cx, "made in the first step")?;
@@ -189,7 +189,7 @@ pub(crate) use crate::layout::ERROR_SENTINEL;
 
 /// Calls of the runtime's exports, with their failures as faults.
 pub(crate) struct Calls<'a> {
-    pub(crate) access: &'a mut dyn Access,
+    pub(crate) access: &'a mut dyn HostAccess,
     /// The address of the last-error word ([`HostState::last_error_word`]).
     pub(crate) error_word: u32,
 }
@@ -508,12 +508,12 @@ const TABLE_CELLS: u32 = 64;
 
 impl<'a, 'gc> WasmCx<'a, 'gc> {
     /// A context for a host call, which holds values until its next export call.
-    pub(crate) fn new(access: &'a mut dyn Access, state: &'a mut HostState, arguments: Arguments<'a>) -> Self {
+    pub(crate) fn new(access: &'a mut dyn HostAccess, state: &'a mut HostState, arguments: Arguments<'a>) -> Self {
         Self { calls: Calls { access, error_word: state.last_error_word }, state, arguments, eager: false, step: PhantomData }
     }
 
     /// A context for work outside a host call, which writes each value that it holds at once.
-    pub(crate) fn outside(access: &'a mut dyn Access, state: &'a mut HostState) -> Self {
+    pub(crate) fn outside(access: &'a mut dyn HostAccess, state: &'a mut HostState) -> Self {
         Self { calls: Calls { access, error_word: state.last_error_word }, state, arguments: Arguments::NONE, eager: true, step: PhantomData }
     }
 
@@ -1163,7 +1163,7 @@ impl<'gc> HostCx<'gc> for WasmCx<'_, 'gc> {
         Ok(WasmValue::new(self.kept(bits)?))
     }
 
-    /// Calls `procedure` as a callback, through the engine ([`Access::call_procedure`]): a run of its own above the values that the
+    /// Calls `procedure` as a callback, through the engine ([`HostAccess::call_procedure`]): a run of its own above the values that the
     /// host holds, on the same step and allowance. A deeper call than [`crate::MAX_NESTED`] fails with
     /// [`Fault::OutOfRange`], and a procedure that yields with [`Fault::NoCoroutine`], as on the VM. See
     /// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.

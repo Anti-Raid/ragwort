@@ -24,6 +24,14 @@ pub const STRUCT_TYPE_FIELDS: usize = objects::StructType::FIELDS.index();
 /// A module: its variables are its items.
 pub const MODULE: ObjectLayout = ObjectLayout::of::<objects::Module>();
 
+/// The object types of this crate that the layout JSON describes. See [`DATA_OBJECTS`].
+pub const COMMON_OBJECTS: &[ObjectDescription] = &[
+    ObjectDescription::of::<objects::Box>("box"),
+    ObjectDescription::of::<objects::Struct>("struct"),
+    ObjectDescription::of::<objects::StructType>("struct_type"),
+    ObjectDescription::of::<objects::Module>("module"),
+];
+
 /// Every constant id from this one up, below the character bit, has this one's kind.
 pub const KIND_CONSTANTS: u32 = 32;
 

@@ -11,9 +11,9 @@ use ragwort_embedding_host::Fault;
 
 use crate::backend::{Ran, WasmSession};
 use crate::cx::{Calls, ERROR_SENTINEL, WasmValue, fault_of};
-use crate::engine::{Access, Engine, EngineError, Export, TrapKind};
+use crate::engine::{Access, EngineError, Export, HostEngine, TrapKind};
 use crate::layout::{
-    PAUSE_NOW, PROGRAM_CODE_HEADER, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE,
+    PAUSE_NOW, PROGRAM_CODE_BYTES, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE,
     STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, SUPPORT_COUNT, VALUE_NULL, VALUE_VALUES, VALUE_VOID, WINDOW_COUNT,
     WINDOW_END, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE,
 };
@@ -25,7 +25,7 @@ pub const SLICE: u64 = 1 << 26;
 
 /// A compiled program linked into a runtime: its instance, where its functions are in the shared table, and its program
 /// vector, which a root slot keeps.
-pub(crate) struct WasmProgram<E: Engine> {
+pub(crate) struct WasmProgram<E: HostEngine> {
     /// Shared by the forms of one linked module. Never read: it keeps the engine's instance of the code as long as the program.
     #[allow(dead_code)]
     code: Rc<E::Code>,
@@ -36,7 +36,7 @@ pub(crate) struct WasmProgram<E: Engine> {
 
 /// What the runtime keeps of the compiled code that it runs: the support module, the next free slot of the shared table, and
 /// the modules that compiles inside the runtime made, each with its table base, by the link number that its code cell holds.
-struct Linked<E: Engine> {
+struct Linked<E: HostEngine> {
     support: Rc<E::Code>,
     next_base: u32,
     live: Vec<(Rc<E::Code>, u32)>,
@@ -44,9 +44,9 @@ struct Linked<E: Engine> {
 
 /// What a [`WasmRuntime`](crate::WasmRuntime) has linked of compiled code, shared with its engine's import `ragwort.host_code`, which runs
 /// compiled code from inside the runtime.
-pub struct Links<E: Engine>(Rc<RefCell<Option<Linked<E>>>>);
+pub struct Links<E: HostEngine>(Rc<RefCell<Option<Linked<E>>>>);
 
-impl<E: Engine> Links<E> {
+impl<E: HostEngine> Links<E> {
     pub(crate) fn new() -> Self {
         Self(Rc::new(RefCell::new(None)))
     }
@@ -85,7 +85,7 @@ impl<E: Engine> Links<E> {
     }
 }
 
-impl<E: Engine> Links<E> {
+impl<E: HostEngine> Links<E> {
     /// Returns the code and table base of the module that [`Links::add_live`] numbered `link`.
     fn live(&self, link: u32) -> Option<(Rc<E::Code>, u32)> {
         let linked = self.0.borrow();
@@ -108,7 +108,7 @@ impl<E: Engine> Links<E> {
     }
 }
 
-impl<E: Engine> Clone for Links<E> {
+impl<E: HostEngine> Clone for Links<E> {
     fn clone(&self) -> Self {
         Self(Rc::clone(&self.0))
     }
@@ -136,7 +136,7 @@ impl From<Fault> for LoadError {
 }
 
 /// Calls `init`, the init export of a form of `code`, with the root slot of its program vector. A trap breaks the runtime.
-fn call_init<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, code: &E::Code, init: &str, slot: u32) -> Result<(), LoadError> {
+fn call_init<E: HostEngine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, code: &E::Code, init: &str, slot: u32) -> Result<(), LoadError> {
     let ready = match E::call_code(cx, code, init, &[u64::from(slot)]) {
         Ok(ready) => ready,
         Err(trap) => {
@@ -163,7 +163,7 @@ fn call_init<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, code
 /// and calls its `init`. A module that several forms share is compiled and linked by its first form only: the host records
 /// its link number in the module's code cell (`gc_program_linked`), and the later forms reuse it. The support module must be
 /// linked. See `docs/wasm-abi/compiled-programs-and-loading.md`, sections 4.19 and 4.20.
-pub(crate) fn link_live<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, program: u64, module: u64) -> Result<WasmProgram<E>, LoadError> {
+pub(crate) fn link_live<E: HostEngine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, links: &Links<E>, program: u64, module: u64) -> Result<WasmProgram<E>, LoadError> {
     let (handle, header, bytes) = {
         let mut held = state.borrow_mut();
         let mut calls = Calls { access: &mut *cx, error_word: held.last_error_word };
@@ -172,7 +172,7 @@ pub(crate) fn link_live<E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostSt
         let address = calls.raw(Export::ScratchReserve, &[0])? as u32 as usize;
         let copied = calls.memory()?.get(address..address + total).ok_or(Fault::Malformed)?;
         let header = CodeHeader::read(copied).ok_or(Fault::Malformed)?;
-        let bytes = copied.get(PROGRAM_CODE_HEADER as usize..).ok_or(Fault::Malformed)?.to_vec();
+        let bytes = copied.get(PROGRAM_CODE_BYTES as usize..).ok_or(Fault::Malformed)?.to_vec();
         let vector = calls.value(Export::Program, &[program, module])?;
         let handle = calls.root(&mut held, WasmValue::new(vector))?;
         (handle, header, bytes)
@@ -235,7 +235,7 @@ impl CodeHeader {
 
 /// Starts a run of the body of `program`, a procedure of no arguments, and returns how it ended: a value, a raise, or a
 /// pause for a step boundary.
-pub(crate) fn run_program<'gc, E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, program: &WasmProgram<E>) -> Result<Ran<'gc>, Fault> {
+pub(crate) fn run_program<'gc, E: HostEngine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell<HostState>>, support: &E::Code, program: &WasmProgram<E>) -> Result<Ran<'gc>, Fault> {
     let index = program.table_base + program.root;
     let held = state.borrow();
     let mut calls = Calls { access: &mut *cx, error_word: held.last_error_word };
@@ -247,7 +247,7 @@ pub(crate) fn run_program<'gc, E: Engine>(cx: &mut E::Cx<'_>, state: &Rc<RefCell
 }
 
 /// Goes on with a run that paused, as [`Wasm::run`](crate::Wasm::run) does.
-pub(crate) fn resume_run<'gc, E: Engine>(session: &mut WasmSession<'_, 'gc, E>) -> Result<Ran<'gc>, Fault> {
+pub(crate) fn resume_run<'gc, E: HostEngine>(session: &mut WasmSession<'_, 'gc, E>) -> Result<Ran<'gc>, Fault> {
     let support = session.support();
     let (instance, state) = session.parts();
     let Some(support) = support else { return Err(Fault::NotPending) };
@@ -283,7 +283,7 @@ impl Calls<'_> {
 }
 
 /// Resumes `coroutine` with `values`, as [`Wasm::resume`](crate::Wasm::resume) does.
-pub(crate) fn resume_coroutine<'gc, E: Engine>(
+pub(crate) fn resume_coroutine<'gc, E: HostEngine>(
     session: &mut WasmSession<'_, 'gc, E>,
     coroutine: WasmValue<'gc>,
     values: &[WasmValue<'gc>],
@@ -309,7 +309,7 @@ pub(crate) fn resume_coroutine<'gc, E: Engine>(
 }
 
 /// Resumes `coroutine` by raising `raised` inside it, as [`Wasm::raise_in`](crate::Wasm::raise_in) does.
-pub(crate) fn raise_in_coroutine<'gc, E: Engine>(
+pub(crate) fn raise_in_coroutine<'gc, E: HostEngine>(
     session: &mut WasmSession<'_, 'gc, E>,
     coroutine: WasmValue<'gc>,
     raised: WasmValue<'gc>,
@@ -321,7 +321,7 @@ pub(crate) fn raise_in_coroutine<'gc, E: Engine>(
 }
 
 /// Closes `coroutine`, running its `after` winders first, as [`Wasm::close`](crate::Wasm::close) does.
-pub(crate) fn close_coroutine<'gc, E: Engine>(
+pub(crate) fn close_coroutine<'gc, E: HostEngine>(
     session: &mut WasmSession<'_, 'gc, E>,
     coroutine: WasmValue<'gc>,
 ) -> Result<Ran<'gc>, Fault> {
@@ -335,7 +335,7 @@ pub(crate) fn close_coroutine<'gc, E: Engine>(
 /// step stay on: compiled code keeps its values below `sp` around each call that may collect (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18).
 /// Compiled code pauses instead of running out of work, so a pause in the allowance's last slice is [`Fault::OutOfFuel`],
 /// and the host unwinds the run.
-pub(crate) fn enter_run<'gc, E: Engine>(
+pub(crate) fn enter_run<'gc, E: HostEngine>(
     instance: &mut E::Cx<'_>,
     state: &Rc<RefCell<HostState>>,
     support: &E::Code,

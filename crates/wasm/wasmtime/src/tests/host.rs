@@ -4,7 +4,7 @@
 use ragwort_embedding_host::ExternalKind;
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::{HostCx, HostLibrary, Reply, host_call};
-use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispatch, Wasm, WasmHostLib, WasmRuntime, WasmSession, WasmValue};
+use ragwort_wasm_host_old::{HOST_CALL, HOST_FAULT, HOST_RAISE, HOST_VALUE, HostDispatch, Wasm, WasmHostLib, WasmRuntime, WasmSession, WasmValue};
 
 use super::*;
 

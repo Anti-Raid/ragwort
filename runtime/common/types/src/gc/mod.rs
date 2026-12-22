@@ -362,6 +362,11 @@ impl Object for Boxed {
     const DESC: Desc = Desc::of::<Boxed>(1).numbered(0);
 }
 
+impl slot::Described for Boxed {
+    const FIELDS: &'static [slot::FieldLayout] = &[slot::FieldLayout { name: "value", index: 0, ty: slot::FieldType::Word("f64") }];
+    const ITEMS: Option<slot::FieldType> = None;
+}
+
 /// First type ID available to downstream `objects!` groups (lower IDs are reserved for `ragwort-common-types`).
 #[doc(hidden)]
 pub const FIRST_TYPE: u16 = crate::objects::Data::END;
@@ -1720,6 +1725,15 @@ const _: () = {
     assert!(std::mem::offset_of!(Bump, young) == 2 * size_of::<usize>());
     assert!(size_of::<Bump>() == 3 * size_of::<usize>());
 };
+
+/// Byte offset of `cursor` in the window at [`Arena::alloc_window`].
+pub const ALLOC_WINDOW_CURSOR: usize = std::mem::offset_of!(Bump, cursor);
+/// Byte offset of `end` in the window.
+pub const ALLOC_WINDOW_END: usize = std::mem::offset_of!(Bump, end);
+/// Byte offset of `young` in the window.
+pub const ALLOC_WINDOW_YOUNG: usize = std::mem::offset_of!(Bump, young);
+/// Bytes of the window.
+pub const ALLOC_WINDOW_BYTES: usize = size_of::<Bump>();
 
 /// Arena metadata outside the region.
 struct Meta {

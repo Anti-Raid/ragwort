@@ -7,7 +7,7 @@ edition = "2024"
 # The host-call API: faults, host calls, the cancel token.
 ragwort-embedding-host = { path = "../host" }
 # The wasm tables of host libraries, which `hosts!` fills.
-ragwort-wasm-host = { path = "../../wasm/host" }
+ragwort-wasm-host-old = { path = "../../wasm/host-old" }
 # The wasm back end's engine, which runs the runtime.
 ragwort-wasm-wasmtime = { path = "../../wasm/wasmtime" }
 # The prebuilt modules and their sources, such as `SCHEME`.
@@ -15,7 +15,7 @@ ragwort-embedding-modules = { path = "../modules" }
 
 [features]
 # Gives the machine code of a bundle to an embedder that keeps it for the next start. See `Bundle::precompiled`.
-precompile = ["ragwort-wasm-host/precompile", "ragwort-wasm-wasmtime/precompile"]
+precompile = ["ragwort-wasm-wasmtime/precompile"]
 
 # Not the workspace lints, which forbid unsafe code: the `precompile` feature needs one marked exception. Without the feature,
 # `src/lib.rs` forbids it.

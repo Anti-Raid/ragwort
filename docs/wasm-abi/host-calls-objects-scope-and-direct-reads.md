@@ -12,7 +12,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 ### 4.9 Host calls
 
-Compiled code calls a host call through imports that the host defines (`ragwort-wasm-host`'s `HostDispatch`):
+Compiled code calls a host call through imports that the host defines (`ragwort-wasm-host-old`'s `HostDispatch`):
 
 | Import | Signature | Description |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ A host call reads immediates from their bits, and flat strings, pairs, vectors a
 | 2, 3 | the two numbers of that arity: the count; the least and the most; the least; nothing; or the bit set of counts and the least of the open end, `-1` for none |
 | 4 | the flags (`HostFlags`: `DISCARD`, `REORDER`, `FOR_FIRST`) |
 
-The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. After a refused name, `gc_host_clash()` returns the position of its host call, counted over the entries of every library in order. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. `ragwort-wasm-host` gives the declarations of its `HostDispatch` when a runtime starts.
+The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. After a refused name, `gc_host_clash()` returns the position of its host call, counted over the entries of every library in order. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. `ragwort-wasm-host-old` gives the declarations of its `HostDispatch` when a runtime starts.
 
 **Calling back into ragwort.** A host call may call a procedure and use what it returns (`HostCx::call`, as on the VM). The host runs it as `ragwort.host_code` runs a call (4.19), from inside the host call:
 
@@ -53,7 +53,7 @@ The runtime keeps the declarations for the life of the instance and refuses a se
 3. A pause cannot end the step, since the host call is inside it, so the host collects inside the step with `gc_collect_in_step` and goes on with `continue_run`. The callback shares the run's allowance (4.3).
 4. When the coroutine returns or raises, the host drops it and lowers `sp` to where it was, and the host call gets the value or the raised value. It keeps the value on the current stack before its next export call.
 
-Host calls of the callback may call back in turn. Each level holds a native frame of the host and of the engine, so `ragwort-wasm-host` refuses a callback more than `MAX_NESTED = 8` levels deep with `out-of-range`, as the VM does. A callback that yields, to its resumer or to the host, fails with `no-coroutine`, as the VM's does. A host holds the state of a call while it runs, so `ragwort-wasm-host` lends it to the callback for the callback's own host calls and takes it back after (`Access::call_procedure`, `HostState::lend`).
+Host calls of the callback may call back in turn. Each level holds a native frame of the host and of the engine, so `ragwort-wasm-host-old` refuses a callback more than `MAX_NESTED = 8` levels deep with `out-of-range`, as the VM does. A callback that yields, to its resumer or to the host, fails with `no-coroutine`, as the VM's does. A host holds the state of a call while it runs, so `ragwort-wasm-host-old` lends it to the callback for the callback's own host calls and takes it back after (`HostAccess::call_procedure`, `HostState::lend`).
 
 ### 4.10 Host objects
 
@@ -65,7 +65,7 @@ The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `g
 | --- | --- | --- |
 | `ragwort.host_object` | `(op: i32, handle: i64, exchange: i32) -> i64` | Runs operation `op` of the host object `handle`, with the exchange record at address `exchange`. Returns the answer, or a status code negated. |
 
-The operations, the item tags and the word offsets below are `ragwort_wasm_layout::host_object`, and the layout facts give them as `host_object.*` (4.6). The exchange record is 14 little-endian `u64` words. Words `0..4` are the key item, `4..8` the value item and `8..12` the result item. A key or value item is `[tag, bits, text address, text length]`; its text stays where the runtime keeps it, and the host reads it there. Words `12` and `13` are the address and capacity of the buffer that the host writes the result's text to. A result item is `[tag, bits, extra, text length]`.
+The operations, the item tags and the word offsets below are `ragwort_wasm_layout::host_object`. The layout JSON gives the first two as `host_object.*`, and the exchange record as the records `host_object_exchange` and `host_object_item` (4.6). The exchange record is 14 little-endian `u64` words. Words `0..4` are the key item, `4..8` the value item and `8..12` the result item. A key or value item is `[tag, bits, text address, text length]`; its text stays where the runtime keeps it, and the host reads it there. Words `12` and `13` are the address and capacity of the buffer that the host writes the result's text to. A result item is `[tag, bits, extra, text length]`.
 
 | Tag | Kind | Bits |
 | --- | --- | --- |
@@ -122,7 +122,7 @@ The host scope, a table of slots of its own, is gone. The host keeps the values 
 
 A host reads some objects in memory. Where the table names an export, the read gives the same answer without a call, and a host may use either. The other reads have no export. Inside a step nothing moves (4.1), so an address read in a step stays valid until the step ends; a value from another step may be stale, and the host must not read it. A value that a host reads this way is a value it holds, and it keeps it on the current stack as one an export returned (4.4).
 
-Names are facts of the layout JSON (4.6). An object reference `bits` is of layout `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and the item count in `header >> length_shift`. Field `f` is the word at `header + 8 * (1 + f)`, and item `i` at `header + 8 * (1 + L.fields + i)`.
+Names are facts, objects and records of the layout JSON (4.6). An object reference `bits` is of the object type `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and the item count in `header >> length_shift`. Field `f` is the word at `header + L.fields.f.offset`, and item `i` at `header + L.items.offset + 8 * i`.
 
 Every read checks that the header's type number is `L.number` and that each word it reads is in memory. Memory that fails a check is broken: `ragwort-wasm-host` fails with the fault `malformed`, and never reads past the end.
 
@@ -131,11 +131,11 @@ Every read checks that the header's type number is `L.number` and that each word
 | Kind of a value | From its bits, by the rules below | None |
 | Type of an object | The type number in the reference, `(bits >> type_shift) & type_mask`, against the `number` of a layout, such as `box.number`, `struct.number` or `wasm_closure.number` | None |
 | Shape test | Of layout `shape` | None |
-| Closure | Fields `wasm_closure.func` and `wasm_closure.arity` (4.16) of a `wasm_closure`; the item count is the number of upvalues, and item `i` is upvalue `i`. A `wasm_case_closure` holds its upvalues the same way | None |
+| Closure | Fields `wasm_closure.func_idx` and `wasm_closure.arity` (4.16) of a `wasm_closure`; the item count is the number of upvalues, and item `i` is upvalue `i`. A `wasm_case_closure` holds its upvalues the same way | None |
 | Coroutine's state | Field `wasm_coroutine.state` of a `wasm_coroutine` (4.4) | None |
 | Root slot | The word at `base + 8 * index`, with `base` from the `RootWindow` (4.11) | None |
 | Inline flonum | From its bits, by the `flonum.*` facts below. Making one from an `f64` needs no export either | `gc_as_flonum`, `gc_flonum` |
-| Boxed flonum | Field 0 of a `boxed_flonum` is the `f64`'s bits | `gc_as_flonum` |
+| Boxed flonum | Field `boxed_flonum.value` is the `f64`'s bits | `gc_as_flonum` |
 | Pair | Fields `pair.head` and `pair.tail` | `gc_car`, `gc_cdr` |
 | Vector | `vector` or `immutable_vector`: the item count is the length; item `i` below it | `gc_vector_len`, `gc_vector_ref` |
 | Inline string | Tag `inline_string_tag`; the byte count in the 4 bits at `inline_string.len_shift`; the bytes from `inline_string.bytes_shift`, little-endian | `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch` |

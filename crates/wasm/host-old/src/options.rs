@@ -41,8 +41,8 @@ impl CompilerOptions {
             None => COMPILER_OPTIONS_NO_LIMIT,
         };
         let words = [
-            (COMPILER_OPTIONS_PASSES, u32::from(self.passes.bits())),
-            (COMPILER_OPTIONS_CP0, u32::from(self.cp0.bits())),
+            (COMPILER_OPTIONS_PASSES, self.passes.bits()),
+            (COMPILER_OPTIONS_CP0, self.cp0.bits()),
             (COMPILER_OPTIONS_FLAGS, flags),
             (COMPILER_OPTIONS_OWN_INLINE_LIMIT, limit),
         ];
@@ -65,7 +65,7 @@ bitflags::bitflags! {
     /// A set of the optional passes (`passes.*` of the layout JSON). A pass that is not in the set is not run. Every set gives
     /// code that runs the same.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Passes: u16 {
+    pub struct Passes: u32 {
         /// `cp0`, the optimizer that runs first. Without it, [`Cp0Passes`] does nothing.
         const CP0 = PASSES_CP0;
         /// `escapes`: turns escape-only continuations into local jumps.
@@ -94,7 +94,7 @@ bitflags::bitflags! {
     /// A set of the parts of cp0, the optimizer that runs first (`cp0.*` of the layout JSON). Every set gives code that runs the
     /// same.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct Cp0Passes: u16 {
+    pub struct Cp0Passes: u32 {
         /// Inlines calls of known procedures, imported, own or local, by trials.
         const INLINE = CP0_INLINE;
         /// Turns a call of a procedure that only wraps one operation, such as `car`, into that operation, without a trial.

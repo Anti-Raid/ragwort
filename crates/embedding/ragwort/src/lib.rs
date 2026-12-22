@@ -71,7 +71,7 @@ pub use module::{Module, ModuleBuilder};
 pub use ragwort::{Bundle, Hosts, Limits, RUNTIME, Ragwort};
 pub use ragwort_embedding_host::{CancelToken, Expected, Fault};
 pub use ragwort_embedding_modules::bundle::{ModuleFile, PrebuiltModule, SCHEME};
-pub use ragwort_wasm_host::{CompilerOptions, Cp0Passes, Passes};
+pub use ragwort_wasm_host_old::{CompilerOptions, Cp0Passes, Passes};
 pub use ragwort_wasm_wasmtime::{EngineOptions, Pooling};
 pub use value::{Shown, Value};
 
@@ -99,7 +99,7 @@ pub use value::{Shown, Value};
 /// ```
 pub mod host {
     pub use ragwort_embedding_host::host::*;
-    pub use ragwort_wasm_host::WasmHostLib;
+    pub use ragwort_wasm_host_old::WasmHostLib;
 }
 
 /// Makes the [`Hosts`] of the host library types given, in order.

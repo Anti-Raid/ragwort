@@ -3,8 +3,8 @@
 
 use ragwort_embedding_host::host::{HostCall, HostCx, HostDef, HostFlags, HostLibrary, Reply, host_call};
 use ragwort_embedding_host::{ExpectedArity, Fault};
-use ragwort_wasm_host::layout::{VALUE_NULL, VALUE_TRUE, WINDOW_SP};
-use ragwort_wasm_host::{HOST_CALL, HOST_FAULT, HOST_MODULE, HOST_RAISE, HOST_VALUE, HostDispatch, WasmHostLib, WasmRuntime, WasmSession};
+use ragwort_wasm_host_old::layout::{VALUE_NULL, VALUE_TRUE, WINDOW_SP};
+use ragwort_wasm_host_old::{HOST_CALL, HOST_FAULT, HOST_MODULE, HOST_RAISE, HOST_VALUE, HostDispatch, WasmHostLib, WasmRuntime, WasmSession};
 use wasm_encoder::{CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, ImportSection, Module, TypeSection, ValType};
 use wasmtime::Val;
 
@@ -312,9 +312,9 @@ fn call_by_number(instance: &mut WasmtimeInstance, caller: wasmtime::Instance, i
 /// Returns the number of the intrinsic `name`, from the layout JSON next to the asset.
 fn intrinsic_number(name: &str) -> i32 {
     let json = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.layout.json"));
-    let key = format!("\"intrinsic.{name}.number\": ");
+    let key = format!("\"intrinsic.{name}.number\": {{ \"type\": \"u16\", \"value\": ");
     let (_, rest) = json.split_once(&key).expect("the intrinsic");
-    let (number, _) = rest.split_once(',').expect("the next key");
+    let (number, _) = rest.split_once(' ').expect("the end of the fact");
     number.parse().expect("a number")
 }
 

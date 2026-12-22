@@ -4,14 +4,67 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 ### 4.6 Layout constants and stamp
 
-Compiled code and the host read objects without calling the runtime by constants that all three share: the module `ragwort_wasm_layout`, which the runtime and `ragwort-wasm-inline` are built with, and the layout JSON below, from which `ragwort-wasm-host` generates its constants at build time. The constants come from the declarations they describe (`objects!` layouts, the value encoding, the page records, the windows), and the runtime asserts the window offsets against its own structs when it is built for wasm32. Nothing reads a layout fact at run time and no fact is optional, so a fast path always reads memory.
+Compiled code and the host read objects without calling the runtime by constants that all three share: the module `ragwort_wasm_layout`, which the runtime and `ragwort-wasm-inline` are built with, and the layout JSON below, from which `ragwort-wasm-engine` generates its constants at build time. The constants come from the declarations they describe (`objects!` layouts, the value encoding, the page records, the windows), and the runtime asserts the window offsets against its own structs when it is built for wasm32. Nothing reads a layout fact at run time and no fact is optional, so a fast path always reads memory.
 
-**Stamp.** `ragwort_wasm_layout::stamp()` is the FNV-1a hash of every fact in `ragwort_wasm_layout::facts()`: each fact's name, a zero byte, and its value as a little-endian `i128`. The facts are the value encoding and the constant values, the kind numbers and the kind of every immediate class, type number and constant id, the header layout, the object layouts and the field numbers that code reads, the flat string counts, the page-record facts of the barrier (4.7), the window offsets (4.4, 4.11), the objects that a host reads in place (4.14), the statuses and the last-error word (section 2), the host-call statuses (4.9), the cells of the inline table reads (4.12), the compiler options record and its bits (4.20), the support module's functions and their count (4.15), the units of work in a unit of fuel (`work_per_fuel`), and the hash of the intrinsics' names, numbers and other traits (4.8). `gc_layout_stamp()` returns the runtime's. There is one stamp and no versioning: any changed fact changes it, and the ABI is not stable across builds.
+**Stamp.** `ragwort_wasm_layout::stamp()` is the FNV-1a hash of every fact in `ragwort_wasm_layout::facts()`: each fact's name, a zero byte, and its value as a little-endian `i128`. The facts are the value encoding and the constant values, the kind numbers and the kind of every immediate class, type number and constant id, the header layout, one hash over the described objects and one over the records (names, positions and types of every field), the flat string counts, the page-record facts of the barrier (4.7), the statuses and the last-error word (section 2), the host-call statuses (4.9), the limits of the cells of the inline table reads (4.12), the bits of the compiler options (4.20), the support module's functions and their count (4.15), the units of work in a unit of fuel (`work_per_fuel`), and the hash of the intrinsics' names, numbers and other traits (4.8). `gc_layout_stamp()` returns the runtime's. There is one stamp and no versioning: any changed fact changes it, and the ABI is not stable across builds.
 
 - The host compares `gc_layout_stamp()` with the stamp of the JSON it was built from when it loads the runtime, and refuses another with `EngineError::Stamp`.
 - A compiled module embeds the stamp it was built with and compares it with `gc_layout_stamp()` before its first direct read (`FastPaths::stamp_matches`). On a mismatch the module must be rebuilt.
 
-**JSON.** `scripts/build-wasm-gc.sh` also writes every fact to `assets/ragwort_wasm_gc.layout.json`, for a host or compiler that cannot use the Rust crates, such as one in JavaScript. It is one flat object: `format` (`1`, the shape of the file), `stamp`, and one key per fact, named as in `facts()` (such as `tag_mask`, `pair.head`, `status.type`, `kind_of_type.17`), in that order. The numbers and arities of the intrinsics (4.8) come after the facts. A value that JavaScript's numbers hold exactly is a number; a larger one, and the stamp, are strings of their 64 bits in hex (`"0x8000000000000000"`), for `BigInt`. `scripts/build-wasm-gc.sh --check` checks that it is up to date, and the tests of `ragwort-wasm-inline` that its values are the constants and its stamp the asset's.
+**JSON.** `scripts/build-wasm-gc.sh` also writes every fact to `assets/ragwort_wasm_gc.layout.json`, for a host or compiler that cannot use the Rust crates, such as one in JavaScript. It is one object: `format` (`3`, the shape of the file), `stamp`, `objects`, `records`, and then one key per fact.
+
+**Objects.** `objects` describes every type of heap object that a host or compiled code reads, with all of its fields. The descriptions come from the `objects!` declarations.
+
+```json
+"struct": {
+  "number": 46,
+  "fields": {
+    "kind": { "offset": 8, "type": "ref", "to": "struct_type" }
+  },
+  "items": { "offset": 16, "type": "value" }
+}
+```
+
+- `number` is the type number in references and headers (4.14). Take it from the file: the 46 is only an example.
+- `offset` counts bytes from the object's header. Item `i` is at `items.offset + 8 * i`. A type without `items` has none.
+- Every field and item takes one 64-bit word, whatever its type.
+
+| Type | The word holds |
+| --- | --- |
+| `value` | A value |
+| `ref` | The word index of an object of the type `to`, or 0 for none. It is no value: a host does not pass it to an export |
+| `weak` | As `ref`, but the object may have died. Only the runtime reads it |
+| `u32`, `u64`, `i64`, `f64`, `bool` | Plain data. A `bool` is 0 or 1 |
+| `private` | Data that only the runtime can use, such as the owner of a host's text |
+
+**Records.** `records` describes the areas outside the heap that a host or compiled code reads or writes in place: the stack window `window` (4.4), the bump window `alloc` (4.7), the root window `roots` (4.11), the header of a continuation record `record` (4.15), an inline table read's cell `hint_cell` (4.12), the header before a program's code `program_code` (4.20), `compiler_options` (4.20), and `host_text`, `host_object_item` and `host_object_exchange` (4.10).
+
+```json
+"roots": {
+  "bytes": 8,
+  "fields": {
+    "base": { "offset": 0, "type": "u32" },
+    "len": { "offset": 4, "type": "u32" }
+  }
+}
+```
+
+`bytes` is the record's size, and `offset` counts bytes from its start. Here a `u32` takes 4 bytes and a `u64` or a `value` takes 8, all little-endian. A field of type `record` is the record `to` in place.
+
+These documents write `pair.head` for the field `head` of the object `pair`, and `window.sp` for the field `sp` of the record `window`.
+
+**Facts.** Every other key is one fact on a line of its own, with its type and its value, named and ordered as in `facts()`. The numbers and arities of the intrinsics (4.8) come last.
+
+```json
+"tag_mask": { "type": "u64", "value": 15 },
+"status.type": { "type": "i32", "value": 3 },
+"char_bit": { "type": "u64", "value": "0x8000000000000000" },
+```
+
+- `type` is the type of the runtime's own constant: `bool`, `u8`, `u16`, `u32`, `u64`, `i32` or `i64`. A host in a typed language can declare its constants from it. A `bool` is 0 or 1. The stamp does not cover the type of a fact.
+- `value` is a number if JavaScript's numbers hold it exactly. A larger one, and the stamp, are strings of their 64 bits in hex, for `BigInt`. A host in JavaScript that computes with `u64` words turns every `u64` fact into a `BigInt`; `BigInt(fact.value)` takes both forms.
+
+`scripts/build-wasm-gc.sh --check` checks that it is up to date, and the tests of `ragwort-wasm-inline` that its values are the constants and its stamp the asset's.
 
 ### 4.7 Inline write barrier
 
@@ -38,7 +91,7 @@ Otherwise the call is needed: it sets the card bit and, while a major collection
 
 The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`), or for a vector or a struct to `gc_intrinsic` with `vector` or `make-struct`. `gc_init` pre-registers those six descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`, `make_vector`, `make_struct`).
 
-A struct is made inline only if its type is a struct type object whose `struct_type.field_count` word is the number of field values given. Its `struct.kind` word is the word index of the type. In any other case `make-struct` runs, and raises.
+A struct is made inline only if its type is a struct type object whose `struct_type.fields` word is the number of field values given. Its `struct.kind` word is the word index of the type. In any other case `make-struct` runs, and raises.
 
 ### 4.12 Inline table reads
 

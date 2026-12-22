@@ -3,8 +3,8 @@
 
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::{HostCx, HostOut, HostTable, Key};
-use ragwort_wasm_host::layout::{INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VALUE_FALSE, VALUE_NULL, VECTOR};
-use ragwort_wasm_host::{HostDispatch, WasmCx, WasmRuntime, WasmSession};
+use ragwort_wasm_host_old::layout::{INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VALUE_FALSE, VALUE_NULL, VECTOR};
+use ragwort_wasm_host_old::{HostDispatch, WasmCx, WasmRuntime, WasmSession};
 
 use super::*;
 

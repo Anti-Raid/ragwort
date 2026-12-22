@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use ragwort_wasm_host::Engine;
+use ragwort_wasm_host_old::Engine;
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::{

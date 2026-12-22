@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::rc::{Rc, Weak};
 
 use ragwort_embedding_modules::library_of;
-use ragwort_wasm_host::{CompilerOptions, WasmHandle};
+use ragwort_wasm_host_old::{CompilerOptions, WasmHandle};
 
 use crate::ragwort::{Implicit, RawRagwort};
 use crate::{Error, Ragwort, Shown};

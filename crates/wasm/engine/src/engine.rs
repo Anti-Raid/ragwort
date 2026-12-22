@@ -1,15 +1,7 @@
-//! What the host needs of a wasm engine: load the runtime, instantiate it with the host-call import, read and write its
-//! memory, and call its exports. To run compiled code it also links modules to the runtime and calls their exports.
+//! What the host needs of a wasm engine: load the runtime, read and write its memory, and call its exports. To run compiled
+//! code it also links modules to the runtime and calls their exports.
 
-use std::cell::RefCell;
 use std::fmt;
-use std::rc::Rc;
-
-use crate::dispatch::HostDispatch;
-use crate::program::Links;
-use crate::state::HostState;
-use ragwort_embedding_host::Fault;
-use ragwort_embedding_host::host::Called;
 
 /// The module that compiled code and the support module import the runtime's exports and memory from. See
 /// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
@@ -91,16 +83,6 @@ pub trait Engine: Sized + 'static {
     /// Calls export `name` of `code` with `args`, one per parameter, as [`Access::call`] passes them, and returns its result
     /// as [`Access::call`] does, or 0 if it has none.
     fn call_code(runtime: &mut Self::Cx<'_>, code: &Self::Code, name: &str, args: &[u64]) -> Result<u64, Trap>;
-
-    /// Instantiates the runtime module. Modules linked to it later import `ragwort.host_call`, which runs [`HostDispatch::run`]
-    /// with `hosts` and `state`, and `ragwort.host` / `<name>` for each host call that has a typed import
-    /// ([`HostDispatch::entries`]), which runs [`HostDispatch::run_typed`]. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
-    ///
-    /// The runtime imports `ragwort.host_object`, which runs [`host_object`](crate::host_object) with the objects of `state`
-    /// ([`HostState::objects`]), and `ragwort.host_code`, which runs [`host_code`](crate::host_code) with `state` and `links`. See
-    /// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10, and
-    /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
-    fn instantiate(&self, runtime: &Self::Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>, links: Links<Self>) -> Result<Self::Instance, EngineError>;
 }
 
 /// The memory and exports of an instance of the runtime. It is `dyn`, so a host call compiles once for every engine.
@@ -138,13 +120,6 @@ pub trait Access {
     /// Returns the message of the first trap of a call into the runtime or its compiled code, if one trapped. The engine
     /// records it however deep the call was, such as an export that a host call called.
     fn trapped(&self) -> Option<&str>;
-
-    /// Calls `procedure` with the items of the list `args` from inside a host call that holds `state`, and returns how it
-    /// ended. The values that the host holds stay below the run. An engine that cannot run compiled code from inside a host
-    /// call fails with [`Fault::NotPending`]. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
-    fn call_procedure(&mut self, _state: &mut HostState, _procedure: u64, _args: u64) -> Result<Called<u64>, Fault> {
-        Err(Fault::NotPending)
-    }
 }
 
 impl<A: Access + ?Sized> Access for &mut A {
@@ -162,10 +137,6 @@ impl<A: Access + ?Sized> Access for &mut A {
 
     fn trapped(&self) -> Option<&str> {
         (**self).trapped()
-    }
-
-    fn call_procedure(&mut self, state: &mut HostState, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
-        (**self).call_procedure(state, procedure, args)
     }
 }
 
@@ -236,6 +207,7 @@ exports! {
     GrowRoots = "gc_grow_roots" (I32) -> I32;
     CollectInStep = "gc_collect_in_step" () -> I32;
     StackWindow = "gc_stack_window" () -> I32;
+    AllocWindow = "gc_alloc_window" () -> I32;
     StackGrow = "gc_stack_grow" (I32) -> I32;
     HeapBase = "gc_heap_base" () -> I32;
     ScratchReserve = "gc_scratch_reserve" (I32) -> I32;

@@ -1,0 +1,15 @@
+[package]
+name = "ragwort-wasm-host-old"
+version = "0.1.0"
+edition = "2024"
+
+# The host that `ragwort` runs on until `ragwort-wasm-host` replaces it. Host calls and coroutine control for code that runs on the wasm runtime (`ragwort_wasm_gc.wasm`), through any engine that
+# implements `Engine`. It depends on no engine: `ragwort-wasm-wasmtime` implements it on wasmtime.
+[dependencies]
+ragwort-wasm-engine = { path = "../engine" }
+ragwort-embedding-host = { path = "../../embedding/host" }
+# `CompilerOptions` sets of passes.
+bitflags = "2"
+
+[lints]
+workspace = true

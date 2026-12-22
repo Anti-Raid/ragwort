@@ -10,7 +10,7 @@ use ragwort_embedding_host::{ExpectedArity, Fault};
 
 use crate::cx::{Arguments, Calls, WasmCx, WasmValue};
 use crate::direct::{self, Stack};
-use crate::engine::{Access, Export};
+use crate::engine::{Export, HostAccess};
 use crate::layout::VALUE_FALSE;
 use crate::state::HostState;
 
@@ -107,7 +107,7 @@ impl HostDispatch {
     /// keeps the fault in `state`.
     ///
     /// The arguments are kept on the current stack for the call, so a collection during it keeps them.
-    pub fn run_typed(&self, access: &mut dyn Access, state: &mut HostState, library: usize, entry: u16, args: &[u64]) -> (i32, i64, i64) {
+    pub fn run_typed(&self, access: &mut dyn HostAccess, state: &mut HostState, library: usize, entry: u16, args: &[u64]) -> (i32, i64, i64) {
         match self.reply_typed(access, state, library, entry, args) {
             Ok((status, first, second)) => (status, first as i64, second as i64),
             Err(fault) => {
@@ -119,7 +119,7 @@ impl HostDispatch {
     }
 
     /// Runs the call, as [`HostDispatch::run_typed`] does, with its fault as an error.
-    fn reply_typed(&self, access: &mut dyn Access, state: &mut HostState, library: usize, entry: u16, args: &[u64]) -> Result<(i32, u64, u64), Fault> {
+    fn reply_typed(&self, access: &mut dyn HostAccess, state: &mut HostState, library: usize, entry: u16, args: &[u64]) -> Result<(i32, u64, u64), Fault> {
         let lib = self.libs.get(library).ok_or(Fault::Malformed)?;
         let def = lib.defs.get(usize::from(entry)).ok_or(Fault::Malformed)?;
         if !def.arity.takes(args.len()) {
@@ -157,7 +157,7 @@ impl HostDispatch {
     ///
     /// A host yield fails with [`Fault::NoCoroutine`]. Wasm coroutines unwind their frames when they switch, so a yield
     /// needs compiled code that returns to the resume loop, and there is no wasm compiler yet.
-    pub fn run(&self, access: &mut dyn Access, state: &mut HostState, index: i32, base: i32, count: i32) -> i32 {
+    pub fn run(&self, access: &mut dyn HostAccess, state: &mut HostState, index: i32, base: i32, count: i32) -> i32 {
         match self.reply(access, state, index, base, count) {
             Ok(status) => status,
             Err(fault) => {
@@ -169,7 +169,7 @@ impl HostDispatch {
     }
 
     /// Runs the call, as [`HostDispatch::run`] does, with its fault as an error.
-    fn reply(&self, access: &mut dyn Access, state: &mut HostState, index: i32, base: i32, count: i32) -> Result<i32, Fault> {
+    fn reply(&self, access: &mut dyn HostAccess, state: &mut HostState, index: i32, base: i32, count: i32) -> Result<i32, Fault> {
         let (Ok(index), Ok(base), Ok(count)) = (u16::try_from(index), u32::try_from(base), u32::try_from(count)) else {
             return Err(Fault::Malformed);
         };
@@ -239,7 +239,7 @@ impl HostDispatch {
 
 /// Writes `-(fault.kind() + 2)` to the runtime's last-error word so compiled code can pass it straight to
 /// `gc_raise_fault` when a host call returns [`HOST_FAULT`].
-fn write_fault_kind(access: &mut dyn Access, state: &HostState, fault: Fault) {
+fn write_fault_kind(access: &mut dyn HostAccess, state: &HostState, fault: Fault) {
     let encoded = -(fault.kind() as i32 + 2);
     let _ = access.write(state.last_error_word, &encoded.to_le_bytes());
 }

@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::{AsStr, AsTable, AsVector, HostCx, HostOut, HostTable, HostText, HostVector, Key, Kept, Refused};
-use ragwort_wasm_host::layout::VALUE_NULL;
-use ragwort_wasm_host::{HostDispatch, WasmCx, WasmHandle, WasmRuntime};
+use ragwort_wasm_host_old::layout::VALUE_NULL;
+use ragwort_wasm_host_old::{HostDispatch, WasmCx, WasmHandle, WasmRuntime};
 
 use super::*;
 

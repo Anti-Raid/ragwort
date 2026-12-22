@@ -296,7 +296,13 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
         Some(Slot { path, .. }) => quote!(<#path as #krate::slot::Item>::ITEMS),
     };
 
+    let item_type = match items {
+        None => quote!(::core::option::Option::None),
+        Some(Slot { path, .. }) => quote!(::core::option::Option::Some(<#path as #krate::slot::Slot>::TYPE)),
+    };
+
     let field_names: Vec<&Ident> = fields.iter().map(|field| &field.name).collect();
+    let plain_names: Vec<String> = fields.iter().map(|field| field.name.unraw().to_string()).collect();
     let consts: Vec<Ident> = fields.iter().map(|field| format_ident!("{}", field.name.unraw().to_string().to_uppercase(), span = field.name.span())).collect();
     let setters: Vec<Ident> = fields.iter().map(|field| format_ident!("set_{}", field.name.unraw(), span = field.name.span())).collect();
     let paths: Vec<&TokenStream> = fields.iter().map(|field| &field.slot.path).collect();
@@ -344,6 +350,15 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
         impl #krate::Object for #name {
             const DESC: #krate::Desc =
                 #krate::Desc::layout::<#name>(&[#(#roles),*], #items_kind).numbered(#kind::BASE + #number);
+        }
+
+        impl #krate::slot::Described for #name {
+            const FIELDS: &'static [#krate::slot::FieldLayout] = &[#(#krate::slot::FieldLayout {
+                name: #plain_names,
+                index: #indices,
+                ty: <#paths as #krate::slot::Slot>::TYPE,
+            }),*];
+            const ITEMS: ::core::option::Option<#krate::slot::FieldType> = #item_type;
         }
 
         #[allow(dead_code)]

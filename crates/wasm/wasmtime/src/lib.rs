@@ -19,10 +19,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use ragwort_wasm_host::{
-    Access, Engine, EngineError, Export, HOST_FAULT, HOST_MODULE, HostDispatch, HostObjects, HostState, Links, RUNTIME_MODULE, TABLE_MODULE,
-    Trap, Ty,
-};
+use ragwort_wasm_engine::{Access, Engine, EngineError, Export, RUNTIME_MODULE, TABLE_MODULE, Trap, Ty};
+use ragwort_wasm_host_old::{HOST_FAULT, HOST_MODULE, HostAccess, HostDispatch, HostEngine, HostObjects, HostState, Links};
 use ragwort_embedding_host::Fault;
 use ragwort_embedding_host::host::Called;
 use wasmtime::{
@@ -107,15 +105,15 @@ fn test_engine() -> &'static (Wasmtime, Module) {
 }
 
 #[cfg(test)]
-fn test_runtime(heap: u32, hosts: HostDispatch) -> ragwort_wasm_host::WasmRuntime<Wasmtime> {
+fn test_runtime(heap: u32, hosts: HostDispatch) -> ragwort_wasm_host_old::WasmRuntime<Wasmtime> {
     let (engine, module) = test_engine();
-    ragwort_wasm_host::WasmRuntime::with_module(engine, module, heap, hosts).expect("the runtime starts")
+    ragwort_wasm_host_old::WasmRuntime::with_module(engine, module, heap, hosts).expect("the runtime starts")
 }
 
 /// Returns the bits of the fixnum `number`, by the layout facts.
 #[cfg(test)]
 fn fixnum(number: i64) -> u64 {
-    use ragwort_wasm_host::layout::FIXNUM_MASK;
+    use ragwort_wasm_host_old::layout::FIXNUM_MASK;
     let bits = (number as u64) << FIXNUM_MASK.trailing_ones();
     assert_eq!(as_fixnum(bits), Some(number), "{number} needs a bignum");
     bits
@@ -124,7 +122,7 @@ fn fixnum(number: i64) -> u64 {
 /// Returns the integer of the fixnum `bits`, or `None` if they are none.
 #[cfg(test)]
 fn as_fixnum(bits: u64) -> Option<i64> {
-    use ragwort_wasm_host::layout::FIXNUM_MASK;
+    use ragwort_wasm_host_old::layout::FIXNUM_MASK;
     if bits & FIXNUM_MASK != 0 {
         return None;
     }
@@ -134,20 +132,20 @@ fn as_fixnum(bits: u64) -> Option<i64> {
 /// Loads `source` as the module `main` with `gc_load_module` on `fuel`, with no libraries, and returns the last form's value in
 /// a root slot. Fails the test if the source does not load or a form raises.
 #[cfg(test)]
-fn load_last(runtime: &mut ragwort_wasm_host::WasmRuntime<Wasmtime>, source: &str, fuel: u64) -> ragwort_wasm_host::WasmHandle {
+fn load_last(runtime: &mut ragwort_wasm_host_old::WasmRuntime<Wasmtime>, source: &str, fuel: u64) -> ragwort_wasm_host_old::WasmHandle {
     let libraries = runtime.make_libraries().expect("a table of libraries");
     match runtime.load_source("main", &[("main", source)], &libraries, &[], fuel).expect("the load runs") {
-        ragwort_wasm_host::Loaded::Ran { last, .. } => last,
-        ragwort_wasm_host::Loaded::Raised { message, .. } => panic!("a form raised: {message}"),
-        ragwort_wasm_host::Loaded::Failed { message, .. } => panic!("the source does not load: {message}"),
+        ragwort_wasm_host_old::Loaded::Ran { last, .. } => last,
+        ragwort_wasm_host_old::Loaded::Raised { message, .. } => panic!("a form raised: {message}"),
+        ragwort_wasm_host_old::Loaded::Failed { message, .. } => panic!("the source does not load: {message}"),
     }
 }
 
 /// Runs `body`, a procedure of no arguments, as a new coroutine in the session, going on after each pause, and returns how it
 /// ended.
 #[cfg(test)]
-fn run_body<'gc>(session: &mut ragwort_wasm_host::WasmSession<'_, 'gc, Wasmtime>, body: ragwort_wasm_host::WasmValue<'gc>) -> ragwort_wasm_host::Ran<'gc> {
-    use ragwort_wasm_host::{Ran, Wasm};
+fn run_body<'gc>(session: &mut ragwort_wasm_host_old::WasmSession<'_, 'gc, Wasmtime>, body: ragwort_wasm_host_old::WasmValue<'gc>) -> ragwort_wasm_host_old::Ran<'gc> {
+    use ragwort_wasm_host_old::{Ran, Wasm};
     let coroutine = Wasm::<Wasmtime>::make_coroutine(session, body).expect("a coroutine");
     let mut ran = Wasm::<Wasmtime>::resume(session, coroutine, &[]).expect("the run starts");
     while matches!(ran, Ran::Paused) {
@@ -609,7 +607,9 @@ impl Engine for Wasmtime {
             _ => Err(Trap::other(format!("{name} returned a value that the host cannot read"))),
         }
     }
+}
 
+impl HostEngine for Wasmtime {
     fn instantiate(&self, runtime: &Module, hosts: HostDispatch, state: Rc<RefCell<HostState>>, links: Links<Self>) -> Result<WasmtimeInstance, EngineError> {
         let refused = |error: wasmtime::Error| EngineError::Module(error.to_string());
         let objects = state.borrow().objects();
@@ -659,7 +659,7 @@ fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) ->
     let state = Rc::clone(&caller.data().state);
     let hosts = caller.data().hosts;
     // A host call that is already running holds the state: compiled code cannot call the host from inside a host call.
-    let Ok(mut held) = state.try_borrow_mut() else { return ragwort_wasm_host::HOST_FAULT };
+    let Ok(mut held) = state.try_borrow_mut() else { return ragwort_wasm_host_old::HOST_FAULT };
     hosts.run(&mut Context(&mut caller), &mut held, index, base, count)
 }
 
@@ -707,7 +707,7 @@ fn host_object(mut caller: Caller<'_, Data>, op: i32, handle: i64, exchange: i32
     // The objects are apart from the state, which a host call that reads a host table holds. A host object never asks the
     // runtime, so nothing else holds them; a question that finds them held is refused as a wrong type.
     let Ok(mut objects) = data.objects.try_borrow_mut() else { return -3 };
-    ragwort_wasm_host::host_object(memory, &mut objects, op, handle, exchange)
+    ragwort_wasm_host_old::host_object(memory, &mut objects, op, handle, exchange)
 }
 
 /// The import `ragwort.host_code(op, a, b, exchange) -> status`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
@@ -715,7 +715,7 @@ fn host_code(mut caller: Caller<'_, Data>, op: i32, a: i64, b: i64, exchange: i3
     let state = Rc::clone(&caller.data().state);
     let links = caller.data().links.clone();
     let mut runtime = Context(caller.as_context_mut());
-    ragwort_wasm_host::host_code::<Wasmtime>(&mut runtime, &state, &links, op as u32, a as u64, b as u64, exchange as u32)
+    ragwort_wasm_host_old::host_code::<Wasmtime>(&mut runtime, &state, &links, op as u32, a as u64, b as u64, exchange as u32)
 }
 
 /// The runtime of a store or of a call into the host.
@@ -766,7 +766,9 @@ impl<C: AsContextMut<Data = Data>> Access for Context<C> {
     fn trapped(&self) -> Option<&str> {
         self.0.as_context().data().trapped.as_deref()
     }
+}
 
+impl<C: AsContextMut<Data = Data>> HostAccess for Context<C> {
     /// Runs the callback on a state of its own. The host call that asks holds the store's state, so the callback's host calls
     /// could not borrow it: the state moves into a new cell that the store names until the callback ends, and back.
     fn call_procedure(&mut self, state: &mut HostState, procedure: u64, args: u64) -> Result<Called<u64>, Fault> {
@@ -774,7 +776,7 @@ impl<C: AsContextMut<Data = Data>> Access for Context<C> {
         let lent = Rc::new(RefCell::new(lent));
         let links = self.0.as_context().data().links.clone();
         let outer = std::mem::replace(&mut self.0.as_context_mut().data_mut().state, Rc::clone(&lent));
-        let called = ragwort_wasm_host::call_procedure::<Wasmtime>(&mut Context(self.0.as_context_mut()), &lent, &links, procedure, args);
+        let called = ragwort_wasm_host_old::call_procedure::<Wasmtime>(&mut Context(self.0.as_context_mut()), &lent, &links, procedure, args);
         self.0.as_context_mut().data_mut().state = outer;
         // Nothing holds the cell once the callback has ended; a cell still held leaves the stand-in, which refuses every use.
         let Ok(mut back) = lent.try_borrow_mut() else { return Err(Fault::Malformed) };
@@ -874,3 +876,5 @@ impl Access for WasmtimeInstance {
         self.store.data().trapped.as_deref()
     }
 }
+
+impl HostAccess for WasmtimeInstance {}

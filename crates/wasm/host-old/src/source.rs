@@ -10,7 +10,7 @@ use ragwort_embedding_host::host::HostCx;
 
 use crate::backend::{Wasm, WasmRuntime, WasmSession};
 use crate::cx::fault_of;
-use crate::engine::{Access, Engine, Export};
+use crate::engine::{Access, Export, HostEngine};
 use crate::layout::{ERROR_SENTINEL, PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_FALSE, VALUE_TRUE};
 use crate::options::CompilerOptions;
 use crate::state::WasmHandle;
@@ -30,7 +30,7 @@ pub enum Loaded {
     Failed { message: String, span: Option<(u32, u32)> },
 }
 
-impl<E: Engine> WasmRuntime<E> {
+impl<E: HostEngine> WasmRuntime<E> {
     /// Makes an empty table for the libraries that loads require, in a root slot.
     pub fn make_libraries(&mut self) -> Result<WasmHandle, Fault> {
         self.step(|session| {
@@ -138,7 +138,7 @@ impl<E: Engine> WasmRuntime<E> {
 }
 
 /// Calls `export` with `args`, which returns a value, or [`ERROR_SENTINEL`] with a status.
-fn call<E: Engine>(session: &mut WasmSession<'_, '_, E>, export: Export, args: &[u64]) -> Result<u64, Fault> {
+fn call<E: HostEngine>(session: &mut WasmSession<'_, '_, E>, export: Export, args: &[u64]) -> Result<u64, Fault> {
     let (instance, state) = session.parts();
     let error_word = state.borrow().last_error_word;
     let mut result = [0];
@@ -152,7 +152,7 @@ fn call<E: Engine>(session: &mut WasmSession<'_, '_, E>, export: Export, args: &
 }
 
 /// Calls `export`, which returns a string, and reads its text.
-fn text_of<E: Engine>(session: &mut WasmSession<'_, '_, E>, export: Export, args: &[u64]) -> Result<String, Fault> {
+fn text_of<E: HostEngine>(session: &mut WasmSession<'_, '_, E>, export: Export, args: &[u64]) -> Result<String, Fault> {
     let text = call(session, export, args)?;
     session.with_cx(|cx| {
         let text = cx.value_from_bits(text);
@@ -162,12 +162,12 @@ fn text_of<E: Engine>(session: &mut WasmSession<'_, '_, E>, export: Export, args
 }
 
 /// Holds `bits` until the step ends, so a collection keeps them.
-fn keep<E: Engine>(session: &mut WasmSession<'_, '_, E>, bits: u64) -> Result<u64, Fault> {
+fn keep<E: HostEngine>(session: &mut WasmSession<'_, '_, E>, bits: u64) -> Result<u64, Fault> {
     session.with_cx(|cx| cx.keep_bits(bits))
 }
 
 /// Makes the arguments of a load, calls `gc_load_module` and sorts out its result, in one step.
-fn load_in<E: Engine>(session: &mut WasmSession<'_, '_, E>, name: &str, files: &[(&str, &str)], libraries: &WasmHandle, implicit: &[&WasmHandle]) -> Result<Loaded, Fault> {
+fn load_in<E: HostEngine>(session: &mut WasmSession<'_, '_, E>, name: &str, files: &[(&str, &str)], libraries: &WasmHandle, implicit: &[&WasmHandle]) -> Result<Loaded, Fault> {
     // Outside a host call, the context keeps each value that it makes until the step ends, so a collection inside the load
     // keeps the arguments.
     let name = session.with_cx(|cx| {
@@ -239,7 +239,7 @@ fn load_in<E: Engine>(session: &mut WasmSession<'_, '_, E>, name: &str, files: &
 /// Formats the error object `error` of a source that did not compile as `file:line:column: problem`, as the bytecode back end
 /// did, with the byte offsets of the problem's source. Its irritants are the file and, if the error has a place, its line,
 /// column, start and end.
-fn located<E: Engine>(session: &mut WasmSession<'_, '_, E>, error: u64) -> Result<(String, Option<(u32, u32)>), Fault> {
+fn located<E: HostEngine>(session: &mut WasmSession<'_, '_, E>, error: u64) -> Result<(String, Option<(u32, u32)>), Fault> {
     let problem = text_of(session, Export::ErrorMessage, &[error])?;
     let irritants = call(session, Export::ErrorIrritants, &[error])?;
     session.with_cx(|cx| {

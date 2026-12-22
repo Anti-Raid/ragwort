@@ -1,0 +1,30 @@
+[package]
+name = "ragwort-wasm-engine"
+version = "0.1.0"
+edition = "2024"
+
+# What a host needs of a wasm engine, and the layout facts of the runtime. Engines implement it and hosts build on it, so it
+# depends on neither.
+
+[features]
+# `Engine::precompile_runtime` and `Engine::load_precompiled_runtime`.
+precompile = []
+
+[build-dependencies]
+# Reads the layout JSON.
+serde_json = "1"
+
+# Not the workspace lints, which forbid unsafe code: the `precompile` feature needs one marked exception. Without the feature,
+# `src/lib.rs` forbids it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "forbid"
+undocumented_unsafe_blocks = "warn"
+disallowed_methods = "forbid"
+disallowed_macros = "forbid"
+disallowed_types = "forbid"
+ref_as_ptr = "forbid"
+borrow_as_ptr = "forbid"
+fn_to_numeric_cast_any = "forbid"

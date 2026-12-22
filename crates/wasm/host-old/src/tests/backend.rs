@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::engine::{Engine, Trap};
+use crate::engine::{Engine, HostAccess, Trap};
 
 /// An engine whose runtime answers only `gc_layout_stamp`, with `stamp`. Every other export traps.
 struct FakeEngine {
@@ -29,10 +29,6 @@ impl Engine for FakeEngine {
         Ok(())
     }
 
-    fn instantiate(&self, _runtime: &(), _hosts: HostDispatch, _state: Rc<RefCell<HostState>>, _links: Links<Self>) -> Result<FakeInstance, EngineError> {
-        Ok(FakeInstance { stamp: self.stamp })
-    }
-
     fn link_code(_runtime: &mut &mut FakeInstance, _module: &(), _base: u32, _slots: u32) -> Result<(), EngineError> {
         Err(EngineError::Module("no compiled code".to_string()))
     }
@@ -41,6 +37,14 @@ impl Engine for FakeEngine {
         Err(Trap::other(format!("{name} is not faked")))
     }
 }
+
+impl HostEngine for FakeEngine {
+    fn instantiate(&self, _runtime: &(), _hosts: HostDispatch, _state: Rc<RefCell<HostState>>, _links: Links<Self>) -> Result<FakeInstance, EngineError> {
+        Ok(FakeInstance { stamp: self.stamp })
+    }
+}
+
+impl HostAccess for FakeInstance {}
 
 impl Access for FakeInstance {
     fn memory(&self) -> Result<&[u8], Trap> {

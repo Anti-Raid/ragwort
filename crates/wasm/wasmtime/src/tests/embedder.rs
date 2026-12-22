@@ -3,8 +3,8 @@
 //! with implicit modules and warnings, reading a module's variables by name, and cancelling a run. Each result is checked
 //! against the VM.
 
-use ragwort_wasm_host::layout::{ERROR_SENTINEL, PRINT_MODE_DISPLAY as PRINT_DISPLAY, PRINT_MODE_WRITE as PRINT_WRITE, STATUS_INVALID_ARG as ERR_INVALID_ARG, VALUE_FALSE, VALUE_NIL, VALUE_NULL, VALUE_TRUE};
-use ragwort_wasm_host::{Export, HostDispatch, Wasm, WasmHostLib, WasmSession};
+use ragwort_wasm_host_old::layout::{ERROR_SENTINEL, PRINT_MODE_DISPLAY as PRINT_DISPLAY, PRINT_MODE_WRITE as PRINT_WRITE, STATUS_INVALID_ARG as ERR_INVALID_ARG, VALUE_FALSE, VALUE_NIL, VALUE_NULL, VALUE_TRUE};
+use ragwort_wasm_host_old::{Export, HostDispatch, Wasm, WasmHostLib, WasmSession};
 
 use super::*;
 
@@ -228,7 +228,7 @@ fn load_with_args(session: &mut WasmSession<'_, '_, Wasmtime>, name: &str, sourc
 }
 
 /// Makes the list of `(file-name . text)` pairs of `files` and holds it in a root slot.
-fn files_of(session: &mut WasmSession<'_, '_, Wasmtime>, files: &[(&str, &str)]) -> ragwort_wasm_host::WasmHandle {
+fn files_of(session: &mut WasmSession<'_, '_, Wasmtime>, files: &[(&str, &str)]) -> ragwort_wasm_host_old::WasmHandle {
     let mut list = rooted(session, VALUE_NULL);
     for (name, text) in files.iter().rev() {
         let name = kept_string(session, name);
@@ -244,12 +244,12 @@ fn files_of(session: &mut WasmSession<'_, '_, Wasmtime>, files: &[(&str, &str)])
 }
 
 /// Holds `bits` in a root slot of the session, and returns the handle.
-fn rooted(session: &mut WasmSession<'_, '_, Wasmtime>, bits: u64) -> ragwort_wasm_host::WasmHandle {
+fn rooted(session: &mut WasmSession<'_, '_, Wasmtime>, bits: u64) -> ragwort_wasm_host_old::WasmHandle {
     session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root(cx, cx.value_from_bits(bits))).expect("a root slot")
 }
 
 /// Returns the bits that the root slot of `handle` holds.
-fn held(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host::WasmHandle) -> u64 {
+fn held(session: &mut WasmSession<'_, '_, Wasmtime>, handle: &ragwort_wasm_host_old::WasmHandle) -> u64 {
     session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root_value(cx, handle).map(|value| value.bits())).expect("the value")
 }
 
@@ -424,7 +424,7 @@ fn a_cancelled_program_run_by_the_host_ends_with_cancelled() {
             let body = Wasm::<Wasmtime>::value(session, &spin).expect("the procedure");
             let coroutine = Wasm::<Wasmtime>::make_coroutine(session, body).expect("a coroutine");
             let mut ran = Wasm::<Wasmtime>::resume(session, coroutine, &[]);
-            while matches!(ran, Ok(ragwort_wasm_host::Ran::Paused)) {
+            while matches!(ran, Ok(ragwort_wasm_host_old::Ran::Paused)) {
                 ran = Wasm::<Wasmtime>::run(session);
             }
             assert_eq!(ran.err(), Some(ragwort_embedding_host::Fault::Cancelled));

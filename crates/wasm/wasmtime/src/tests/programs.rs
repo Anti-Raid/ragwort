@@ -2,8 +2,8 @@
 //! must give the result that the VM gave. The VM's results are recorded in [`super::vm_recorded`], since the VM was deleted.
 
 use ragwort_embedding_host::Fault;
-use ragwort_wasm_host::layout::{VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID};
-use ragwort_wasm_host::{Export, HostDispatch, Loaded, Ran, Wasm, WasmHandle, WasmRuntime, WasmSession};
+use ragwort_wasm_host_old::layout::{VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID};
+use ragwort_wasm_host_old::{Export, HostDispatch, Loaded, Ran, Wasm, WasmHandle, WasmRuntime, WasmSession};
 
 use super::*;
 
@@ -184,7 +184,7 @@ fn call_inside(session: &mut WasmSession<'_, '_, Wasmtime>, procedure: u64, args
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
     instance.call(Export::Call, &[procedure, list], &mut result).expect("gc_call");
-    if result[0] == ragwort_wasm_host::layout::ERROR_SENTINEL {
+    if result[0] == ragwort_wasm_host_old::layout::ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("the last-error word");
         return Err(i32::from_le_bytes(status));
@@ -240,7 +240,7 @@ fn an_export_of_the_runtime_runs_compiled_procedures_inside_it() {
             assert_eq!(call_inside(session, count, &[fixnum(300_000)]).map(|(_, value)| seen_bits(value)), Ok(Seen::Fixnum(45_000_150_000)));
             // A run that spends the allowance fails the export.
             Wasm::<Wasmtime>::set_fuel(session, 10);
-            assert_eq!(call_inside(session, count, &[fixnum(300_000)]), Err(ragwort_wasm_host::layout::STATUS_OUT_OF_WORK));
+            assert_eq!(call_inside(session, count, &[fixnum(300_000)]), Err(ragwort_wasm_host_old::layout::STATUS_OUT_OF_WORK));
             // The runtime still runs procedures after it.
             Wasm::<Wasmtime>::set_fuel(session, FUEL);
             assert_eq!(call_inside(session, next, &[fixnum(1)]).map(|(_, value)| seen_bits(value)), Ok(Seen::Fixnum(2)));
@@ -727,7 +727,7 @@ mod phase4d_hosts {
 
 /// The host calls of `phase4d_hosts::Lib`, as a runtime runs them.
 const PHASE4D_HOSTS: HostDispatch = {
-    use ragwort_wasm_host::WasmHostLib;
+    use ragwort_wasm_host_old::WasmHostLib;
     static WASM_LIBS: [WasmHostLib; 1] = [WasmHostLib::of::<phase4d_hosts::Lib>()];
     HostDispatch { libs: &WASM_LIBS }
 };
@@ -1220,7 +1220,7 @@ fn wasm_inlines_cross_module_prelude_calls() {
 }
 
 /// Holds `bits` in a root slot until the handle drops.
-fn rooted(session: &mut WasmSession<'_, '_, Wasmtime>, bits: u64) -> ragwort_wasm_host::WasmHandle {
+fn rooted(session: &mut WasmSession<'_, '_, Wasmtime>, bits: u64) -> ragwort_wasm_host_old::WasmHandle {
     session.with_cx(|cx| ragwort_embedding_host::host::HostCx::root(cx, cx.value_from_bits(bits))).expect("a root slot")
 }
 
@@ -1248,7 +1248,7 @@ fn load_module_in(
     instance.call(Export::LastErrorAddr, &[], &mut result).expect("gc_last_error_addr");
     let error_word = result[0] as u32;
     instance.call(Export::LoadModule, &[name_val, src_val, libraries, VALUE_FALSE], &mut result).expect("gc_load_module");
-    if result[0] == ragwort_wasm_host::layout::ERROR_SENTINEL {
+    if result[0] == ragwort_wasm_host_old::layout::ERROR_SENTINEL {
         let mut status = [0; 4];
         instance.read(error_word, &mut status).expect("last_error");
         return Err(i32::from_le_bytes(status));
@@ -1329,7 +1329,7 @@ fn in_runtime_compilation_runs_procedural_macros_on_wasm() {
                 (spin)
             "#;
             let failed = load_module_in(session, "spin", spin_src, libraries);
-            assert_eq!(failed, Err(ragwort_wasm_host::layout::STATUS_OUT_OF_WORK));
+            assert_eq!(failed, Err(ragwort_wasm_host_old::layout::STATUS_OUT_OF_WORK));
         })
         .expect("a step");
 }
@@ -1362,7 +1362,7 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             let source = kept_string(session, "(+ 1 2)");
             session.instance().set_fuel(1_000).expect("set fuel");
             let err = session.instance().call(Export::LoadModule, &[name, source, libraries, VALUE_FALSE], &mut result).unwrap_err();
-            assert_eq!(err.kind, ragwort_wasm_host::TrapKind::OutOfFuel, "unexpected trap: {err}");
+            assert_eq!(err.kind, ragwort_wasm_host_old::TrapKind::OutOfFuel, "unexpected trap: {err}");
             assert_eq!(session.instance().fuel().expect("read fuel"), 0);
         })
         .expect("a step");
@@ -1392,7 +1392,7 @@ fn wasmtime_fuel_and_epoch_limits_stop_compilation() {
             session.instance().set_epoch_deadline(1);
             engine.increment_epoch();
             let err = session.instance().call(Export::LoadModule, &[name, source, libraries, VALUE_FALSE], &mut result).unwrap_err();
-            assert_eq!(err.kind, ragwort_wasm_host::TrapKind::Interrupted, "unexpected trap: {err}");
+            assert_eq!(err.kind, ragwort_wasm_host_old::TrapKind::Interrupted, "unexpected trap: {err}");
         })
         .expect("a step");
 }

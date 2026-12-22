@@ -5,8 +5,11 @@
 //! object's header: its type number in the low 16 bits and its item count from bit [`LENGTH_SHIFT`]. The fields follow
 //! the header, and the items follow the fields.
 
+use crate::gc::slot::Described;
 use crate::gc::{Items, Object, Value};
 use crate::objects;
+
+pub use crate::gc::slot::{FieldLayout, FieldType};
 
 #[cfg(test)]
 #[path = "tests/layout.rs"]
@@ -104,6 +107,109 @@ impl ObjectLayout {
         (self.number as u64) << TYPE_SHIFT | OBJECT_TAG
     }
 }
+
+/// An FNV-1a hash that runs at compile time.
+#[derive(Clone, Copy)]
+pub struct ConstHash(u64);
+
+impl ConstHash {
+    pub const START: Self = Self(0xcbf2_9ce4_8422_2325);
+
+    pub const fn finish(self) -> u64 {
+        self.0
+    }
+
+    pub const fn number(mut self, number: u64) -> Self {
+        let mut shift = 0;
+        while shift < 64 {
+            self = self.byte((number >> shift) as u8);
+            shift += 8;
+        }
+        self
+    }
+
+    /// Hashes `text` and a zero byte.
+    pub const fn text(mut self, text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut position = 0;
+        while position < bytes.len() {
+            self = self.byte(bytes[position]);
+            position += 1;
+        }
+        self.byte(0)
+    }
+
+    const fn byte(self, byte: u8) -> Self {
+        Self((self.0 ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
+    }
+}
+
+/// An object type with the names and types of its fields, for the layout JSON. The runtime holds only a hash of it, so none
+/// of the names are compiled into it.
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectDescription {
+    /// Its key in the layout JSON.
+    pub name: &'static str,
+    pub layout: ObjectLayout,
+    pub fields: &'static [FieldLayout],
+    pub items: Option<FieldType>,
+}
+
+impl ObjectDescription {
+    pub const fn of<T: Described>(name: &'static str) -> Self {
+        Self { name, layout: ObjectLayout::of::<T>(), fields: T::FIELDS, items: T::ITEMS }
+    }
+
+    /// Adds everything that the layout JSON says of the type to `hash`.
+    pub const fn hash(&self, hash: ConstHash) -> ConstHash {
+        let mut hash = hash.text(self.name).number(self.layout.number as u64).number(self.layout.fields as u64);
+        let mut position = 0;
+        while position < self.fields.len() {
+            let field = self.fields[position];
+            hash = Self::hash_type(field.ty, hash.text(field.name).number(field.index as u64));
+            position += 1;
+        }
+        match self.items {
+            Some(items) => Self::hash_type(items, hash.number(1)),
+            None => hash.number(0),
+        }
+    }
+
+    const fn hash_type(ty: FieldType, hash: ConstHash) -> ConstHash {
+        match ty {
+            FieldType::Value => hash.number(0),
+            FieldType::Reference(target) => Self::hash_target(target, hash.number(1)),
+            FieldType::Weak(target) => Self::hash_target(target, hash.number(2)),
+            FieldType::Word(name) => hash.number(3).text(name),
+            FieldType::Private => hash.number(4),
+        }
+    }
+
+    const fn hash_target(target: Option<u16>, hash: ConstHash) -> ConstHash {
+        match target {
+            Some(number) => hash.number(number as u64),
+            None => hash.number(u64::MAX),
+        }
+    }
+}
+
+/// The object types of this crate that the layout JSON describes: those that a host or compiled code reads, and every type
+/// that their fields refer to.
+pub const DATA_OBJECTS: &[ObjectDescription] = &[
+    ObjectDescription::of::<objects::Pair>("pair"),
+    ObjectDescription::of::<objects::Vector>("vector"),
+    ObjectDescription::of::<objects::ImmutableVector>("immutable_vector"),
+    ObjectDescription::of::<crate::string::Flat>("flat_string"),
+    ObjectDescription::of::<crate::string::Extern>("extern_string"),
+    ObjectDescription::of::<crate::gc::Boxed>("boxed_flonum"),
+    ObjectDescription::of::<objects::Table>("table"),
+    ObjectDescription::of::<objects::TableRecord>("table_record"),
+    ObjectDescription::of::<objects::TableIndex>("table_index"),
+    ObjectDescription::of::<objects::TableEntries>("table_entries"),
+    ObjectDescription::of::<objects::TableShape>("shape"),
+    ObjectDescription::of::<objects::ShapeChildren>("shape_children"),
+    ObjectDescription::of::<objects::ExternTable>("extern_table"),
+];
 
 /// A flat string: its UTF-8 bytes packed little-endian, 8 to an item, after one field that packs its character count and the
 /// count of unused bytes in its last item.

@@ -84,6 +84,35 @@ pub enum Role {
     Ephemeron,
 }
 
+/// What a field or an item holds, as the layout JSON names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldType {
+    Value,
+    /// The word index of an object whose type has this number, or 0 for none.
+    Reference(Option<u16>),
+    /// Like [`FieldType::Reference`], but the object may die, which clears the word.
+    Weak(Option<u16>),
+    /// Plain data of the named Rust type, in a word of its own.
+    Word(&'static str),
+    /// Data that only the runtime can use, such as a frozen value.
+    Private,
+}
+
+/// A field as its `objects!` declaration gives it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FieldLayout {
+    pub name: &'static str,
+    /// The field's first word, counted from the word after the header.
+    pub index: usize,
+    pub ty: FieldType,
+}
+
+/// The names and types of an object's fields, for the layout JSON. `objects!` implements it.
+pub trait Described: Object {
+    const FIELDS: &'static [FieldLayout];
+    const ITEMS: Option<FieldType>;
+}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -91,6 +120,7 @@ mod sealed {
 /// A kind of field. The trait is sealed, because the collector traces only these kinds.
 pub trait Slot: sealed::Sealed + 'static {
     const ROLE: Role;
+    const TYPE: FieldType;
     /// The type that a read returns.
     type Out<'gc>;
     /// The type that a write takes.
@@ -127,6 +157,7 @@ macro_rules! words {
 
         impl Slot for $ty {
             const ROLE: Role = Role::Word;
+            const TYPE: FieldType = FieldType::Word(stringify!($ty));
             type Out<'gc> = $ty;
             type In<'gc> = $ty;
 
@@ -175,6 +206,7 @@ impl sealed::Sealed for Value {}
 
 impl Slot for Value {
     const ROLE: Role = Role::Value;
+    const TYPE: FieldType = FieldType::Value;
     type Out<'gc> = super::Value<'gc>;
     type In<'gc> = super::Value<'gc>;
 
@@ -213,6 +245,7 @@ impl<U: Object> sealed::Sealed for Member<U> {}
 
 impl<U: Object> Slot for Member<U> {
     const ROLE: Role = Role::Member;
+    const TYPE: FieldType = FieldType::Reference(U::DESC.number);
     type Out<'gc> = Option<Gc<'gc, U>>;
     type In<'gc> = Option<Gc<'gc, U>>;
 
@@ -251,6 +284,7 @@ impl<U: Object> sealed::Sealed for Weak<U> {}
 
 impl<U: Object> Slot for Weak<U> {
     const ROLE: Role = Role::Weak;
+    const TYPE: FieldType = FieldType::Weak(U::DESC.number);
     type Out<'gc> = Option<Gc<'gc, U>>;
     type In<'gc> = Option<Gc<'gc, U>>;
 
@@ -297,6 +331,7 @@ impl sealed::Sealed for Tagged {}
 
 impl Slot for Tagged {
     const ROLE: Role = Role::Weak;
+    const TYPE: FieldType = FieldType::Private;
     type Out<'gc> = (Option<super::Value<'gc>>, u32);
     type In<'gc> = (Option<super::Value<'gc>>, u32);
 
@@ -338,6 +373,7 @@ impl<U: Any> sealed::Sealed for Host<U> {}
 
 impl<U: Any> Slot for Host<U> {
     const ROLE: Role = Role::Host;
+    const TYPE: FieldType = FieldType::Private;
     type Out<'gc> = Option<HostRef<'gc, U>>;
     type In<'gc> = Option<HostRef<'gc, U>>;
 
@@ -361,6 +397,7 @@ impl sealed::Sealed for AnyHost {}
 
 impl Slot for AnyHost {
     const ROLE: Role = Role::Host;
+    const TYPE: FieldType = FieldType::Private;
     type Out<'gc> = Option<AnyHostRef<'gc>>;
     type In<'gc> = Option<AnyHostRef<'gc>>;
 
@@ -387,6 +424,7 @@ impl sealed::Sealed for Ephemeron {}
 
 impl Slot for Ephemeron {
     const ROLE: Role = Role::Ephemeron;
+    const TYPE: FieldType = FieldType::Private;
     type Out<'gc> = Option<(super::Value<'gc>, super::Value<'gc>)>;
     type In<'gc> = (super::Value<'gc>, super::Value<'gc>);
 
@@ -421,6 +459,7 @@ impl<U: Any> sealed::Sealed for Frozen<U> {}
 
 impl<U: Any> Slot for Frozen<U> {
     const ROLE: Role = Role::Frozen;
+    const TYPE: FieldType = FieldType::Private;
     type Out<'gc> = Option<&'gc U>;
     type In<'gc> = FrozenRef<'gc, U>;
 

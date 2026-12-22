@@ -1,7 +1,7 @@
 //! Tests of the order in which a load compiles its forms: callees first, whatever their place in the source, while the forms still
 //! run in source order.
 
-use ragwort_wasm_host::{CompilerOptions, Cp0Passes, Passes};
+use ragwort_wasm_host_old::{CompilerOptions, Cp0Passes, Passes};
 
 use super::*;
 

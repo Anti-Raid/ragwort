@@ -5,7 +5,7 @@ use ragwort_common_front::module;
 use ragwort_embedding_host::host::HostCx;
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
-use ragwort_wasm_host::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmRuntime};
+use ragwort_wasm_host_old::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmRuntime};
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use super::*;

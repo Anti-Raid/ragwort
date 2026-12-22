@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ragwort_embedding_host::Fault;
 use crate::direct::{Held, Layouts};
-use crate::engine::Access;
+use crate::engine::HostAccess;
 use crate::hosted::{HostObjects, OBJECT_BIT, SharedObjects};
 
 /// Numbers each [`HostState`], so a handle of another runtime is noticed.
@@ -131,7 +131,7 @@ impl HostState {
 
     /// Fails with [`Fault::Finished`] once an engine trap broke the runtime. A trap that `access` recorded, such as one of an
     /// export that the host called directly, breaks it too.
-    pub(crate) fn usable(&mut self, access: &dyn Access) -> Result<(), Fault> {
+    pub(crate) fn usable(&mut self, access: &dyn HostAccess) -> Result<(), Fault> {
         if self.broken.is_none()
             && let Some(message) = access.trapped()
         {

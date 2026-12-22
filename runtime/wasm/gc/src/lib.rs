@@ -595,10 +595,10 @@ pub fn alloc_window() -> u32 {
 const _: () = {
     // Compiled Wasm reads `Arena::alloc_window()` as three consecutive `u32`s at `ALLOC_*` offsets.
     assert!(size_of::<usize>() == 4);
-    assert!(ragwort_wasm_layout::ALLOC_CURSOR == 0);
-    assert!(ragwort_wasm_layout::ALLOC_END == 4);
-    assert!(ragwort_wasm_layout::ALLOC_YOUNG == 8);
-    assert!(ragwort_wasm_layout::ALLOC_BYTES == 12);
+    assert!(ragwort_wasm_layout::ALLOC_CURSOR as usize == ragwort_common_types::gc::ALLOC_WINDOW_CURSOR);
+    assert!(ragwort_wasm_layout::ALLOC_END as usize == ragwort_common_types::gc::ALLOC_WINDOW_END);
+    assert!(ragwort_wasm_layout::ALLOC_YOUNG as usize == ragwort_common_types::gc::ALLOC_WINDOW_YOUNG);
+    assert!(ragwort_wasm_layout::ALLOC_BYTES as usize == ragwort_common_types::gc::ALLOC_WINDOW_BYTES);
 };
 
 static SUPPORT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();

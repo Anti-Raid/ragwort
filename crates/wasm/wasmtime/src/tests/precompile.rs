@@ -1,7 +1,7 @@
 //! The runtime compiled ahead of time.
 #![allow(unsafe_code)]
 
-use ragwort_wasm_host::{Access, Engine, EngineError, Export, HostDispatch, Loaded, WasmRuntime};
+use ragwort_wasm_host_old::{Access, Engine, EngineError, Export, HostDispatch, Loaded, WasmRuntime};
 
 use super::{EngineOptions, MEMO_BYTES, Memo, Module, Wasmtime, read_code, runtime_asset};
 
