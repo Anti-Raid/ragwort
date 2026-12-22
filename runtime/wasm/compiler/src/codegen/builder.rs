@@ -22,7 +22,7 @@ use super::flow::{Flow, Resume, Stop, UNREACHED};
 use super::known::Known;
 use super::{
     Constant, Constants, FIRST_OWN, INIT_TYPE, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, TYPED_HOST_MODULE,
-    catch_function, check, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
+    catch_function, check, check_function, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::Convention;
 
@@ -337,7 +337,7 @@ impl Builder {
             let mut resumes = HashMap::new();
             let mut resume_functions = HashMap::new();
             for &block in &flow.order {
-                if flow.is_head[block as usize] && !matches!(flow.nodes[block as usize].resume, Resume::Caught) {
+                if flow.is_head[block as usize] && !matches!(flow.nodes[block as usize].resume, Resume::Caught | Resume::Cut) {
                     resumes.insert(block, next_slot);
                     resume_functions.insert(block, next_function);
                     next_slot += 1;
@@ -371,7 +371,7 @@ impl Builder {
         let mut call_shims: Vec<(usize, u32, u32, u32)> = Vec::new();
         for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
             for &node in &flow.order {
-                if !flow.is_head[node as usize] || matches!(flow.nodes[node as usize].resume, Resume::Pause | Resume::Caught) {
+                if !flow.is_head[node as usize] || matches!(flow.nodes[node as usize].resume, Resume::Pause | Resume::Caught | Resume::Cut) {
                     continue;
                 }
                 let Some(guard_idx) = function.blocks[flow.nodes[node as usize].block as usize].guard else { continue };
@@ -433,6 +433,7 @@ impl Builder {
         let mut regions = Vec::new();
         let mut written = 0;
         for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
+            let values = function::Values::of(function);
             for &block in &flow.order {
                 if !flow.is_head[block as usize] {
                     continue;
@@ -444,8 +445,9 @@ impl Builder {
                     plan.region_types[&params]
                 };
                 declared.push(ty);
-                let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, flow, index, block, cells, false)?;
+                let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, &values, flow, index, block, cells, false)?;
                 let region = emitter.region()?;
+                check_function(region.byte_len())?;
                 // The emitter's work is about one unit for each byte that it wrote, and the module holds every byte so far.
                 written += region.byte_len();
                 Pipeline::admit_bytes(mc, written, region.byte_len())?;
@@ -459,8 +461,10 @@ impl Builder {
                 continue;
             }
             declared.push(convention.types.calls[entry_params(function) - 1]);
-            let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, flow, index, 0, cells, true)?;
+            let values = function::Values::of(function);
+            let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, &values, flow, index, 0, cells, true)?;
             let native = emitter.region()?;
+            check_function(native.byte_len())?;
             written += native.byte_len();
             Pipeline::admit_bytes(mc, written, native.byte_len())?;
             slots = slots.max(emitter.slots());
@@ -502,7 +506,7 @@ impl Builder {
         }
         for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
             for &block in &flow.order {
-                if !flow.is_head[block as usize] || matches!(flow.nodes[block as usize].resume, Resume::Caught) {
+                if !flow.is_head[block as usize] || matches!(flow.nodes[block as usize].resume, Resume::Caught | Resume::Cut) {
                     continue;
                 }
                 declared.push(convention.types.resume);

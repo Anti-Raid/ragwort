@@ -235,6 +235,7 @@ fn probe_module() -> Vec<u8> {
         last_error: 5,
         hint_epoch: 6,
         scratch: 0,
+        result: 0,
         imports: functions,
     };
     let mut init = Function::new([]);
@@ -252,9 +253,9 @@ fn probe_module() -> Vec<u8> {
     for (position, probe) in (1..).zip(Probe::ALL) {
         types.ty().function(probe.params().iter().copied(), probe.results().iter().copied());
         declared.function(first_type + position);
-        let paths = FastPaths { scratch: probe.params().len() as u32, ..paths };
-        // Locals after the parameters: the scratch `i32`, then an `i64` for the table reads.
-        let mut function = Function::new([(1, ValType::I32), (1, ValType::I64)]);
+        let paths = FastPaths { scratch: probe.params().len() as u32, result: probe.params().len() as u32 + 2, ..paths };
+        // Locals after the parameters: the scratch `i32`, then an `i64` for the table reads and one for results.
+        let mut function = Function::new([(1, ValType::I32), (2, ValType::I64)]);
         probe.emit(&paths, &mut function.instructions());
         function.instructions().end();
         code.function(&function);
@@ -773,6 +774,7 @@ fn kind_module(sets: &[Kinds]) -> Vec<u8> {
         last_error: 0,
         hint_epoch: 0,
         scratch: 0,
+        result: 0,
         imports: [0; Import::COUNT],
     };
     for position in 0..=sets.len() {

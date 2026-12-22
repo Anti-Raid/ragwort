@@ -12,6 +12,8 @@ use ragwort_common_core::Request;
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_types::gc::Mutation;
 
+use super::MAX_REGION_PARAMS;
+
 /// A node that no path from the entry reaches.
 pub(super) const UNREACHED: u32 = u32::MAX;
 
@@ -20,12 +22,24 @@ const MAX_LIVENESS_WORDS: usize = 1 << 22;
 
 /// The units of compile work that a pass pays for each node and each edge it visits, and liveness for each word of a
 /// node's set. See [`Mutation::spend_work`].
-const VISIT_WORK: u64 = 64;
+pub(super) const VISIT_WORK: u64 = 64;
 
-/// How a [`Node`] ends: either at a non-tail call (resuming at `next`), or at its L5 block's `End`.
+/// The code that one region should have at most, as [`Flow::costs`] estimates it. The engine takes about 400 bytes of memory for
+/// each byte of a function while it compiles it, for several functions at once, so a larger region is cut.
+const REGION_BYTES: u64 = 32 << 10;
+
+/// The most code of a node in a function that is cut, in the same estimate. A region is cut between nodes.
+const NODE_BYTES: u64 = REGION_BYTES / 4;
+
+/// The estimated code of an instruction, and of each value live after it, which a call in its slow path keeps on the stack.
+const INST_BYTES: u64 = 100;
+const LIVE_BYTES: u64 = 8;
+
+/// How a [`Node`] ends: at a non-tail call (resuming at `next`), at a cut (going on at `next`), or at its L5 block's `End`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Stop {
     Call { inst: usize, next: u32 },
+    Cut { next: u32 },
     End,
 }
 
@@ -42,9 +56,11 @@ pub(super) enum Resume {
     Collect,
     /// Entry node of a guard handler (starts with `Inst::Caught`), entered via a guard catch shim.
     Caught,
+    /// The rest of a block after a cut, which nothing resumes.
+    Cut,
 }
 
-/// A slice of one L5 block between non-tail calls.
+/// A slice of one L5 block between non-tail calls and cuts.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Node {
     pub block: u32,
@@ -52,6 +68,21 @@ pub(super) struct Node {
     pub end: usize,
     pub stop: Stop,
     pub resume: Resume,
+}
+
+impl Node {
+    /// Adds up the `costs` of the node's instructions and of its stop.
+    fn cost(&self, costs: &[Vec<u64>]) -> u64 {
+        let block = &costs[self.block as usize];
+        let mut sum = 0;
+        for cost in &block[self.start..self.end] {
+            sum += cost;
+        }
+        if !matches!(self.stop, Stop::Cut { .. }) {
+            sum += block[self.end];
+        }
+        sum
+    }
 }
 
 /// Returns whether `inst` performs a non-tail continuation call that splits its block.
@@ -94,6 +125,8 @@ pub(super) struct Flow {
     pub preds: Vec<Vec<u32>>,
     /// Each node's region head, or [`UNREACHED`].
     pub region: Vec<u32>,
+    /// The nodes of each head's region, in reverse postorder.
+    pub members: Vec<Vec<u32>>,
     /// Whether a node is the head of its region.
     pub is_head: Vec<bool>,
     /// Whether a head is the target of an edge from its own region, so its region is a loop.
@@ -117,7 +150,63 @@ impl Flow {
     /// so a function that is too large for the compile's allowance fails with [`CompileError::OutOfFuel`].
     ///
     /// A call for which `inline` holds does not split its block: it is a native call, which returns in place.
+    ///
+    /// A region with more code than [`REGION_BYTES`] is cut into several. That fails with [`CompileError::TooLarge`] if a cut
+    /// would pass more than [`MAX_REGION_PARAMS`] live values on: the engine's memory grows with the locals of a function
+    /// times its blocks, so a large function with that many is never compiled whole.
     pub(super) fn of(mc: &Mutation<'_>, function: &Function<'_, '_>, inline: impl Fn(&Inst<'_, '_>) -> bool) -> Result<Flow, CompileError> {
+        let flow = Flow::build(mc, function, &inline, None)?;
+        let mut insts = 0;
+        for block in function.blocks.iter() {
+            insts += block.insts.len() as u64 + 1;
+        }
+        if insts.saturating_mul(INST_BYTES + LIVE_BYTES * u64::from(function.values)) <= REGION_BYTES {
+            return Ok(flow);
+        }
+        let costs = flow.costs(mc, function)?;
+        if !flow.is_large(&costs) {
+            return Ok(flow);
+        }
+        let cut = Flow::build(mc, function, &inline, Some(&costs))?;
+        for &node in &cut.order {
+            if cut.is_head[node as usize] && cut.node_params(function, node).len() + cut.live_in[node as usize].len() > MAX_REGION_PARAMS {
+                return Err(CompileError::TooLarge);
+            }
+        }
+        Ok(cut)
+    }
+
+    /// Estimates the code of each instruction of each block, and of the block's end after them.
+    fn costs(&self, mc: &Mutation<'_>, function: &Function<'_, '_>) -> Result<Vec<Vec<u64>>, CompileError> {
+        let mut costs = Vec::with_capacity(function.blocks.len());
+        for block in function.blocks.iter() {
+            costs.push(vec![INST_BYTES; block.insts.len() + 1]);
+        }
+        for &node in &self.order {
+            let info = self.nodes[node as usize];
+            let (after, _) = self.live_after(mc, function, node)?;
+            for (at, live) in (info.start..info.end).zip(&after) {
+                costs[info.block as usize][at] += LIVE_BYTES * live.len() as u64;
+            }
+        }
+        Ok(costs)
+    }
+
+    /// Returns whether a region has more code than [`REGION_BYTES`], given the instructions' `costs`.
+    fn is_large(&self, costs: &[Vec<u64>]) -> bool {
+        let mut regions = vec![0u64; self.nodes.len()];
+        for &node in &self.order {
+            let region = &mut regions[self.region[node as usize] as usize];
+            *region += self.nodes[node as usize].cost(costs);
+            if *region > REGION_BYTES {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Builds the flow of `function`, cutting its large regions if the instructions' `costs` are given. See [`Flow::of`].
+    fn build(mc: &Mutation<'_>, function: &Function<'_, '_>, inline: &impl Fn(&Inst<'_, '_>) -> bool, costs: Option<&[Vec<u64>]>) -> Result<Flow, CompileError> {
         let mut used = vec![false; function.values as usize];
         let mut seen = Vec::new();
         for block in function.blocks.iter() {
@@ -145,10 +234,24 @@ impl Flow {
             } else {
                 (0, Resume::Pause)
             };
+            let mut bytes = 0;
             for (index, inst) in block.insts.iter().enumerate().skip(start) {
+                if let Some(costs) = costs {
+                    let cost = costs[block_index][index];
+                    if bytes > 0 && bytes + cost > NODE_BYTES {
+                        let next = nodes.len() as u32 + 1;
+                        nodes.push(Node { block: block_id, start, end: index, stop: Stop::Cut { next }, resume });
+                        edges += 1;
+                        resume = Resume::Cut;
+                        start = index;
+                        bytes = 0;
+                    }
+                    bytes += cost;
+                }
                 if !is_call_inst(inst) || inline(inst) {
                     continue;
                 }
+                bytes = 0;
                 let next = nodes.len() as u32 + 1;
                 nodes.push(Node { block: block_id, start, end: index, stop: Stop::Call { inst: index, next }, resume });
                 edges += 1;
@@ -177,6 +280,7 @@ impl Flow {
             rank: vec![UNREACHED; count],
             preds: vec![Vec::new(); count],
             region: vec![UNREACHED; count],
+            members: vec![Vec::new(); count],
             is_head: vec![false; count],
             loops: vec![false; count],
             merges: vec![Vec::new(); count],
@@ -189,7 +293,7 @@ impl Flow {
         mc.spend_work(sweep)?;
         flow.number(function);
         mc.spend_work(sweep)?;
-        flow.split();
+        flow.split(costs);
         flow.dominate(mc, sweep)?;
         flow.liveness(mc, function, sweep)?;
         for &node in &flow.order {
@@ -212,6 +316,8 @@ impl Flow {
         let block = &function.blocks[info.block as usize];
         if matches!(info.resume, Resume::Caught) {
             block.insts[0].defs()
+        } else if matches!(info.resume, Resume::Cut) {
+            &[]
         } else if info.start == 0 {
             block.params.as_slice()
         } else {
@@ -223,7 +329,7 @@ impl Flow {
     fn nth_successor(&self, function: &Function<'_, '_>, node: u32, nth: usize) -> Option<u32> {
         let info = self.nodes[node as usize];
         match info.stop {
-            Stop::Call { next, .. } => (nth == 0).then_some(next),
+            Stop::Call { next, .. } | Stop::Cut { next } => (nth == 0).then_some(next),
             Stop::End => function.blocks[info.block as usize].end.successors().nth(nth).map(|target| self.entry_node[target.0 as usize]),
         }
     }
@@ -232,7 +338,7 @@ impl Flow {
     fn each_successor(&self, function: &Function<'_, '_>, node: u32, mut visit: impl FnMut(u32)) {
         let info = self.nodes[node as usize];
         match info.stop {
-            Stop::Call { next, .. } => visit(next),
+            Stop::Call { next, .. } | Stop::Cut { next } => visit(next),
             Stop::End => {
                 for target in function.blocks[info.block as usize].end.successors() {
                     visit(self.entry_node[target.0 as usize]);
@@ -268,7 +374,7 @@ impl Flow {
         for &node in &postorder {
             let info = self.nodes[node as usize];
             match info.stop {
-                Stop::Call { next, .. } => {
+                Stop::Call { next, .. } | Stop::Cut { next } => {
                     let preds = &mut self.preds[next as usize];
                     if !preds.contains(&node) {
                         preds.push(node);
@@ -288,12 +394,14 @@ impl Flow {
         self.order = postorder;
     }
 
-    /// Picks the heads and gives every reached node its region, in reverse postorder.
-    fn split(&mut self) {
+    /// Picks the heads and gives every reached node its region, in reverse postorder. With the instructions' `costs`, a node
+    /// that would take its region past [`REGION_BYTES`] starts a region of its own.
+    fn split(&mut self, costs: Option<&[Vec<u64>]>) {
+        let mut bytes = vec![0u64; self.nodes.len()];
         self.is_head[0] = true;
         for &node in &self.order {
             let index = node as usize;
-            if !matches!(self.nodes[index].resume, Resume::Pause) {
+            if !matches!(self.nodes[index].resume, Resume::Pause | Resume::Cut) {
                 self.is_head[index] = true;
             }
             for &pred in &self.preds[index] {
@@ -304,8 +412,13 @@ impl Flow {
         }
         for position in 0..self.order.len() {
             let node = self.order[position] as usize;
+            let cost = match costs {
+                Some(costs) => self.nodes[node].cost(costs),
+                None => 0,
+            };
             if self.is_head[node] {
                 self.region[node] = node as u32;
+                bytes[node] = cost;
                 continue;
             }
             // Every predecessor comes earlier, as only heads have retreating edges into them.
@@ -319,14 +432,17 @@ impl Flow {
                     mixed = true;
                 }
             }
-            if mixed {
+            if mixed || bytes[region as usize] + cost > REGION_BYTES {
                 self.is_head[node] = true;
                 self.region[node] = node as u32;
+                bytes[node] = cost;
             } else {
                 self.region[node] = region;
+                bytes[region as usize] += cost;
             }
         }
         for &node in &self.order {
+            self.members[self.region[node as usize] as usize].push(node);
             if self.is_head[node as usize] {
                 for &pred in &self.preds[node as usize] {
                     if self.region[pred as usize] == node {
@@ -450,6 +566,7 @@ impl Flow {
             uses_seen.clear();
             match info.stop {
                 Stop::Call { inst, .. } => inst_uses(&block.insts[inst], function.this, &mut uses_seen),
+                Stop::Cut { .. } => {}
                 Stop::End => end_uses(&block.end, &mut uses_seen),
             }
             for value in &uses_seen {
@@ -517,6 +634,19 @@ impl Flow {
         }
     }
 
+    /// Returns the values live into `node`.
+    pub(super) fn live_into(&self, node: u32) -> Vec<Val> {
+        let base = node as usize * self.words;
+        values_of(&self.live[base..base + self.words])
+    }
+
+    /// Returns the bit set of the values live out of `node`.
+    pub(super) fn live_out(&self, function: &Function<'_, '_>, node: u32) -> Vec<u64> {
+        let mut out = vec![0; self.words];
+        self.live_out_of(function, node, &self.live, self.words, &mut out);
+        out
+    }
+
     /// Returns the values live after each instruction of `node` up to its stop, and the values live out of the node. A
     /// collection inside an instruction's runtime call must keep the first; see [`super::function`]. Charges compile work
     /// for each word of a set at each instruction.
@@ -535,6 +665,7 @@ impl Flow {
                 }
                 inst_uses(&block.insts[inst], function.this, &mut seen);
             }
+            Stop::Cut { .. } => {}
             Stop::End => end_uses(&block.end, &mut seen),
         }
         for value in &seen {
@@ -581,7 +712,7 @@ fn set(words: &mut [u64], value: Val) {
     words[value.0 as usize / 64] |= 1 << (value.0 % 64);
 }
 
-fn has(words: &[u64], value: Val) -> bool {
+pub(super) fn has(words: &[u64], value: Val) -> bool {
     words[value.0 as usize / 64] & (1 << (value.0 % 64)) != 0
 }
 

@@ -1201,6 +1201,51 @@ fn a_constant_that_compiled_code_cannot_hold_is_refused() {
     assert_eq!(refused(printer_constant), CompileError::InvalidIrFound("VM control or host object in L5 constant"));
 }
 
+/// Returns the locals and the bytes of the largest function in `module`.
+fn largest_function(module: &[u8]) -> (u32, u64) {
+    let mut largest = (0, 0);
+    for payload in wasmparser::Parser::new(0).parse_all(module) {
+        let wasmparser::Payload::CodeSectionEntry(body) = payload.expect("a module") else { continue };
+        let mut locals = 0;
+        for group in body.get_locals_reader().expect("the locals") {
+            locals += group.expect("a group of locals").0;
+        }
+        let range = body.range();
+        largest = (locals.max(largest.0), (range.end - range.start).max(largest.1));
+    }
+    largest
+}
+
+/// `(lambda (v1) (let ((v2 (+ v1 1)) (v3 (+ v1 2)) ...) (+ v2 (+ v3 ...))))` with `count` variables that are live together.
+fn live_together<'gc>(count: u32) -> Core<'gc> {
+    let mut binds = Vec::new();
+    let mut sum = q(0);
+    for index in 0..count {
+        binds.push((index + 2, prim(Intrinsic::Add, vec![var(1), q(i64::from(index) + 1)])));
+        sum = prim(Intrinsic::Add, vec![var(count + 1 - index), sum]);
+    }
+    lambda(&[1], let_(binds, sum))
+}
+
+#[test]
+fn a_large_function_is_cut_into_small_ones_that_share_locals() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let mut nested = var(1);
+        for _ in 0..5000 {
+            nested = prim(Intrinsic::Car, vec![nested]);
+        }
+        let (_, compiled) = both(mc, &lambda(&[1], nested));
+        let (locals, bytes) = largest_function(&compiled.expect("it compiles").bytes);
+        assert!(locals < 30 && bytes < 64 << 10, "{locals} locals, {bytes} bytes");
+    });
+}
+
+#[test]
+fn a_large_function_that_cannot_be_cut_is_refused() {
+    assert_eq!(refused(|_| live_together(1100)), CompileError::TooLarge);
+}
+
 #[test]
 fn calls_recursion_and_closures_agree_with_the_vm() {
     // Non-tail recursive fib(14) through a closure variable (forces continuation records + pauses + moving GC).

@@ -24,7 +24,8 @@ use ragwort_wasm_layout::{
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
 use super::flow::{Flow, Stop, end_uses, inst_uses};
-use super::{Constants, Extra, HOST_CALL_IMPORT, Plan, READ_LAST_ERROR, check_locals, entry_params, is_listed, is_object};
+use super::locals::{Locals, NONE};
+use super::{Constants, Extra, HOST_CALL_IMPORT, Plan, READ_LAST_ERROR, entry_params, is_object};
 use crate::{Control, Convention, NATIVE_RAISE, Record, Scratch};
 
 /// A label that a branch can name, innermost last.
@@ -53,6 +54,40 @@ enum Action {
     Edge { from: u32, to: u32 },
 }
 
+/// What the emitters of a function's regions know of its values.
+pub(super) struct Values<'gc> {
+    /// The constant that each value holds, for a value that an `Inst::Const` of the function defines.
+    constant_of: HashMap<u32, Value<'gc>>,
+    /// Which SSA values are read anywhere in the function (for unused non-tail `(values ...)`).
+    used: Vec<bool>,
+}
+
+impl<'gc> Values<'gc> {
+    pub(super) fn of(function: &Function<'_, 'gc>) -> Values<'gc> {
+        let mut constant_of = HashMap::new();
+        let mut used = vec![false; function.values as usize];
+        let mut seen = Vec::new();
+        for data in function.blocks.iter() {
+            for inst in data.insts.iter() {
+                if let Inst::Const(dst, value) = inst {
+                    constant_of.insert(dst.0, *value);
+                }
+                seen.clear();
+                inst_uses(inst, function.this, &mut seen);
+                for value in &seen {
+                    used[value.0 as usize] = true;
+                }
+            }
+            seen.clear();
+            end_uses(&data.end, &mut seen);
+            for value in &seen {
+                used[value.0 as usize] = true;
+            }
+        }
+        Values { constant_of, used }
+    }
+}
+
 /// The emitter of one region's function.
 pub(super) struct Emitter<'e, 'a, 'gc> {
     mc: &'e Mutation<'gc>,
@@ -65,7 +100,7 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     /// The L5 function's index in the program.
     index: usize,
     head: u32,
-    /// The local of each value, or `u32::MAX` for a value that the region does not hold.
+    /// The local of each value, or [`NONE`] for a value that the region does not hold. See [`Locals`].
     local_of: Vec<u32>,
     /// The region function's parameters.
     params: u32,
@@ -82,12 +117,9 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     /// One more than the highest module slot that the region uses.
     slots: u32,
     locals: Vec<(u32, ValType)>,
-    /// The constant that each value holds, for a value that an `Inst::Const` of the function defines.
-    constant_of: HashMap<u32, Value<'gc>>,
+    values: &'e Values<'gc>,
     /// The local of the trailing argument list parameter when `head == 0` and extra parameters must be unpacked from it.
     tail_list: Option<u32>,
-    /// Which SSA values are read anywhere in the function (for unused non-tail `(values ...)`).
-    used: Vec<bool>,
     /// The number of the region's first inline table-read cell, and how many cells it has used.
     first_cell: u32,
     cells: u32,
@@ -114,106 +146,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         constants: &'e mut Constants<'gc>,
         origins: &'e ir::Origins<'gc>,
         function: &'e Function<'a, 'gc>,
+        values: &'e Values<'gc>,
         flow: &'e Flow,
         index: usize,
         head: u32,
         first_cell: u32,
         native: bool,
     ) -> Result<Emitter<'e, 'a, 'gc>, CompileError> {
-        let mut local_of = vec![u32::MAX; function.values as usize];
-        let mut next = 0;
-        let mut tail_list = None;
-        let mut extra_params: &[Val] = &[];
-        let mut extra_rest: Option<Val> = None;
-        if head == 0 {
-            local_of[function.this.0 as usize] = next;
-            next += 1;
-            if is_listed(function) {
-                let positional = entry_params(function) - 2;
-                for param in &function.params[..positional] {
-                    local_of[param.0 as usize] = next;
-                    next += 1;
-                }
-                let list_local = next;
-                next += 1;
-                if function.params.len() == positional {
-                    if let Some(rest) = function.rest {
-                        local_of[rest.0 as usize] = list_local;
-                    }
-                } else {
-                    tail_list = Some(list_local);
-                    extra_params = &function.params[positional..];
-                    extra_rest = function.rest;
-                }
-            } else {
-                for param in function.params.iter() {
-                    local_of[param.0 as usize] = next;
-                    next += 1;
-                }
-            }
-        } else {
-            for param in flow.node_params(function, head) {
-                local_of[param.0 as usize] = next;
-                next += 1;
-            }
-            for value in &flow.live_in[head as usize] {
-                local_of[value.0 as usize] = next;
-                next += 1;
-            }
-        }
-        let params = next;
-        for param in extra_params {
-            local_of[param.0 as usize] = next;
-            next += 1;
-        }
-        if let Some(rest) = extra_rest {
-            local_of[rest.0 as usize] = next;
-            next += 1;
-        }
-        for &node in &flow.order {
-            if flow.region[node as usize] != head {
-                continue;
-            }
-            let info = flow.nodes[node as usize];
-            let data = &function.blocks[info.block as usize];
-            if node != head {
-                for param in flow.node_params(function, node) {
-                    local_of[param.0 as usize] = next;
-                    next += 1;
-                }
-            }
-            for inst in &data.insts[info.start..info.end] {
-                for value in inst.defs() {
-                    local_of[value.0 as usize] = next;
-                    next += 1;
-                }
-            }
-        }
-        let mut constant_of = HashMap::new();
-        let mut used = vec![false; function.values as usize];
-        let mut seen = Vec::new();
-        for data in function.blocks.iter() {
-            for inst in data.insts.iter() {
-                if let Inst::Const(dst, value) = inst {
-                    constant_of.insert(dst.0, *value);
-                }
-                seen.clear();
-                inst_uses(inst, function.this, &mut seen);
-                for value in &seen {
-                    used[value.0 as usize] = true;
-                }
-            }
-            seen.clear();
-            end_uses(&data.end, &mut seen);
-            for value in &seen {
-                used[value.0 as usize] = true;
-            }
-        }
-        let values = next - params;
-        let program = next;
+        let assigned = Locals::of_region(mc, function, flow, head)?;
+        let program = assigned.count;
         let scratch_first = program + 6;
-        check_locals(scratch_first as usize + 5)?;
-        let locals = vec![(values + 3, ValType::I64), (3, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
+        let locals = vec![(program - assigned.params + 3, ValType::I64), (3, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
         Ok(Emitter {
             mc,
             convention: Convention { native, ..convention.with_scratch(scratch_first) },
@@ -223,8 +166,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             flow,
             index,
             head,
-            local_of,
-            params,
+            local_of: assigned.of,
+            params: assigned.params,
             program,
             module: program + 1,
             wide: program + 2,
@@ -235,9 +178,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             actions: Vec::new(),
             slots: 0,
             locals,
-            constant_of,
-            tail_list,
-            used,
+            values,
+            tail_list: assigned.tail_list,
             first_cell,
             cells: 0,
             current_guard: None,
@@ -266,11 +208,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn kept(&self, values: &[Val], defined: &[Val]) -> Result<Vec<u32>, CompileError> {
         let mut kept = Vec::with_capacity(values.len());
         for value in values {
-            if defined.contains(value) || self.constant_of.contains_key(&value.0) {
+            if defined.contains(value) || self.values.constant_of.contains_key(&value.0) {
                 continue;
             }
             let local = self.local(*value);
-            if local == u32::MAX {
+            if local == NONE {
                 return Err(CompileError::InvalidIrFound("a live value that the region does not hold"));
             }
             kept.push(local);
@@ -402,7 +344,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let function = self.function;
         let from_block = self.flow.nodes[from as usize].block;
         let mut arguments: &[Val] = &[];
-        if let End::Jump(_, args) = &function.blocks[from_block as usize].end {
+        if let (Stop::End, End::Jump(_, args)) = (self.flow.nodes[from as usize].stop, &function.blocks[from_block as usize].end) {
             arguments = args.as_slice();
         }
         let target = to as usize;
@@ -552,6 +494,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let mut stop_values = Vec::new();
         match info.stop {
             Stop::Call { inst, .. } => inst_uses(&data.insts[inst], function.this, &mut stop_values),
+            Stop::Cut { .. } => stop_values = out,
             Stop::End => {
                 stop_values = out;
                 end_uses(&data.end, &mut stop_values);
@@ -560,13 +503,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.keep = self.kept(&stop_values, &[])?;
         let stop_site = match info.stop {
             Stop::Call { inst, .. } => data.sites.get(inst).copied().unwrap_or(0),
-            Stop::End => data.end_site,
+            Stop::Cut { .. } | Stop::End => data.end_site,
         };
         if !matches!(data.end, End::Jump(..) | End::Branch { .. }) || matches!(info.stop, Stop::Call { .. }) {
             self.set_site(stop_site);
         }
         match info.stop {
             Stop::Call { inst, next } => self.call_stop(code, &data.insts[inst], next)?,
+            Stop::Cut { next } => self.edge(code, node, next),
             Stop::End => match &data.end {
                 End::Jump(to, _) => self.edge(code, node, self.flow.entry_node[to.0 as usize]),
                 End::Guard { body, .. } => self.edge(code, node, self.flow.entry_node[body.0 as usize]),
@@ -698,7 +642,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         match inst {
             Inst::Call { dst, .. } => {
                 let returned_all = index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst);
-                if self.used[dst.0 as usize] && !returned_all {
+                if self.values.used[dst.0 as usize] && !returned_all {
                     code.local_get(result).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
                     self.raise_fault(code, Fault::ValueCount);
                     code.end();
@@ -765,10 +709,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let scratch = self.convention.paths.scratch;
         let window = self.convention.paths.window;
         // The block leaves the sentinel if the segment had no room and could not grow; the error is in the last-error word.
-        code.block(BlockType::Result(ValType::I64));
+        let pushed = self.convention.paths.result;
+        code.block(BlockType::Empty);
         self.convention.paths.push(code, &self.locals_of(args));
-        code.i64_const(0).end();
-        code.i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+        code.i64_const(0).local_set(pushed).end();
+        code.local_get(pushed).i64_const(ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         self.raise_status(code, READ_LAST_ERROR);
         code.end();
         // Record `base_slot = (sp - base) >> 3` in `index_local` (survives segment growth).
@@ -974,7 +919,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             kind |= 2;
         }
         self.convention.paths.keep(code, &self.keep);
-        code.block(BlockType::Result(ValType::I64));
+        let result = self.convention.paths.result;
+        code.block(BlockType::Empty);
         self.convention.paths.push(code, &self.locals_of(args));
         code.i32_const(kind).i32_const(args.len() as i32);
         let position = if tail {
@@ -990,7 +936,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.i64_const(Value::FALSE.to_bits() as i64);
             }
         }
-        code.call(Extra::Debug.index()).end();
+        code.call(Extra::Debug.index()).local_set(result).end().local_get(result);
         self.convention.paths.release(code, &self.keep);
         code.local_set(into);
         self.raise_on_error(code, into);
@@ -1034,11 +980,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.cons_leading(code, leading);
         if leading.len() <= 1 {
             self.convention.paths.is_pair(code, self.wide);
-            code.if_(BlockType::Result(ValType::I32));
+            code.local_tee(self.status).if_(BlockType::Empty);
             self.convention.paths.cdr(code, self.wide);
-            code.i64_const(Value::NULL.to_bits() as i64).i64_eq();
-            code.else_().i32_const(0).end();
-            code.if_(BlockType::Empty);
+            code.i64_const(Value::NULL.to_bits() as i64).i64_eq().local_set(self.status).end();
+            code.local_get(self.status).if_(BlockType::Empty);
             self.convention.paths.car(code, self.wide);
             code.local_set(self.wide);
             code.else_();
@@ -1173,7 +1118,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 let into = self.local(*dst);
                 if let [only] = args.as_slice() {
                     code.local_get(self.local(*only)).local_set(into);
-                } else if !self.used[dst.0 as usize] {
+                } else if !self.values.used[dst.0 as usize] {
                     code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
                 } else {
                     self.raise_fault(code, Fault::ValueCount);
@@ -1187,17 +1132,16 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 };
                 let tail = self.local(tail_list);
                 self.check_proper_list(code, tail);
-                if !self.used[dst.0 as usize] {
+                if !self.values.used[dst.0 as usize] {
                     code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
                 } else {
                     match leading {
                         [] => {
                             self.convention.paths.is_pair(code, tail);
-                            code.if_(BlockType::Result(ValType::I32));
+                            code.local_tee(self.status).if_(BlockType::Empty);
                             self.convention.paths.cdr(code, tail);
-                            code.i64_const(Value::NULL.to_bits() as i64).i64_eq();
-                            code.else_().i32_const(0).end();
-                            code.if_(BlockType::Empty);
+                            code.i64_const(Value::NULL.to_bits() as i64).i64_eq().local_set(self.status).end();
+                            code.local_get(self.status).if_(BlockType::Empty);
                             self.convention.paths.car(code, tail);
                             code.local_set(into);
                             code.else_();
@@ -1232,7 +1176,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Prim { dst, prim: Prim::Request(request @ (Request::DebugInfo | Request::DebugTraceback)), args, .. } => {
                 let into = self.local(*dst);
                 self.debug_request(code, *request, args, false, into);
-                if self.used[dst.0 as usize] {
+                if self.values.used[dst.0 as usize] {
                     code.local_get(into).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
                     self.raise_fault(code, Fault::ValueCount);
                     code.end();
@@ -1248,7 +1192,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                             Captured::Val(value) => *value,
                             Captured::Upvalue(_) => self.function.this,
                         };
-                        if !self.constant_of.contains_key(&value.0) {
+                        if !self.values.constant_of.contains_key(&value.0) {
                             kept.push(self.local(value));
                         }
                     }
@@ -1307,15 +1251,16 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn intrinsic_apply(&self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, into: u32, args: &[Val]) {
         let op = u32::from(intrinsic as u16);
         self.convention.paths.keep(code, &self.keep);
-        code.block(BlockType::Result(ValType::I64));
+        let result = self.convention.paths.result;
+        code.block(BlockType::Empty);
         self.convention.paths.push(code, &self.locals_of(args));
         // The list's items replace it on the stack. A failure pops the pushed slots and leaves its error in the last-error word,
         // so the block leaves the sentinel and the error raises after the kept values are released, as for any failed call.
         code.i32_const(args.len() as i32).call(Extra::StackSpread.index()).local_tee(self.status);
         code.i32_const(0).i32_lt_s().if_(BlockType::Empty);
-        code.i64_const(ERROR_SENTINEL as i64).br(1).end();
+        code.i64_const(ERROR_SENTINEL as i64).local_set(result).br(1).end();
         code.i32_const(op as i32).local_get(self.status).call(self.convention.paths.imports[Import::Intrinsic as usize]);
-        code.end();
+        code.local_set(result).end().local_get(result);
         self.convention.paths.release(code, &self.keep);
         code.local_set(into);
         self.raise_on_error(code, into);
@@ -1497,11 +1442,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// library's module in place of the first, so the read sees later stores.
     fn module_ref(&mut self, code: &mut InstructionSink<'_>, into: u32, args: &[Val]) -> Result<(), CompileError> {
         let [module, slot] = args else { return Err(CompileError::InvalidIrFound("a module-ref without a module and a slot")) };
-        let constant = self.constant_of.get(&module.0).copied();
+        let constant = self.values.constant_of.get(&module.0).copied();
         let Some(library) = constant.and_then(|value| value.downcast::<ragwort_common_core::objects::Module>(self.mc)) else {
             return Err(CompileError::InvalidIrFound("a module-ref of a module that is no constant"));
         };
-        let index = self.constant_of.get(&slot.0).and_then(|value| value.as_fixnum()).and_then(|index| u32::try_from(index).ok());
+        let index = self.values.constant_of.get(&slot.0).and_then(|value| value.as_fixnum()).and_then(|index| u32::try_from(index).ok());
         // A module keeps its number of variables, so the code needs no check of its own.
         let Some(index) = index.filter(|&index| (index as usize) < library.items(self.mc).len()) else {
             return Err(CompileError::InvalidIrFound("a module-ref of a slot that is no variable of the module"));
@@ -1559,7 +1504,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         if let [table, key, default] = locals[..]
             && intrinsic == Intrinsic::TableRef
-            && self.constant_of.contains_key(&args[1].0)
+            && self.values.constant_of.contains_key(&args[1].0)
             && self.first_cell + self.cells < HINT_CELLS_MAX
         {
             return self.table_ref(code, table, key, default, into);
@@ -1645,7 +1590,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// Adds or subtracts two fixnums inline, or calls intrinsic `op` when either is no fixnum or the result overflows.
     fn arithmetic(&mut self, code: &mut InstructionSink<'_>, op: u32, adds: bool, first: u32, second: u32, into: u32) {
         let result = self.wide;
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
         code.local_get(first).local_get(second);
         if adds {
@@ -1662,9 +1607,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             code.local_get(first).local_get(second).i64_xor().local_get(first).local_get(result).i64_xor().i64_and();
         }
         code.i64_const(0).i64_lt_s().br_if(0);
-        code.local_get(result).br(1).end();
+        code.local_get(result).local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 
@@ -1673,7 +1618,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn multiply(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
         let product = self.wide;
         let other = self.convention.scratch.link;
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
         // Each factor must fit in 32 bits, so the 64-bit product cannot overflow.
         code.local_get(first).i64_const(1).i64_shr_s().local_tee(product);
@@ -1683,9 +1628,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(product).local_get(other).i64_mul().local_tee(product);
         // The product is a fixnum if shifting it into place and back keeps it.
         code.i64_const(1).i64_shl().i64_const(1).i64_shr_s().local_get(product).i64_ne().br_if(0);
-        code.local_get(product).i64_const(1).i64_shl().br(1).end();
+        code.local_get(product).i64_const(1).i64_shl().local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 
@@ -1699,43 +1644,43 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Reads item `index` of a vector inline, or calls intrinsic `op` for any other value, index or vector kind.
     fn vector_ref(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, index: u32, into: u32) {
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         self.small_index(code, index, 0);
         self.convention.paths.is_vector_object(code, vector);
         code.i32_eqz().br_if(0);
         self.convention.paths.vector_count(code, vector);
         code.local_get(self.index_local).i32_le_u().br_if(0);
         self.convention.paths.vector_item(code, vector, self.index_local);
-        code.br(1).end();
+        code.local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[vector, index], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 
     /// Stores item `index` of a mutable vector inline, or calls intrinsic `op` for any other value, index or vector kind.
     fn vector_set(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, index: u32, new: u32, into: u32) {
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         self.small_index(code, index, 0);
         self.convention.paths.is_object(code, vector, VECTOR);
         code.i32_eqz().br_if(0);
         self.convention.paths.vector_count(code, vector);
         code.local_get(self.index_local).i32_le_u().br_if(0);
         self.convention.paths.store_vector_item(code, vector, self.index_local, new);
-        code.i64_const(Value::VOID.to_bits() as i64).br(1).end();
+        code.i64_const(Value::VOID.to_bits() as i64).local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[vector, index, new], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 
     /// Reads the length of a vector inline, or calls intrinsic `op` for any other value.
     fn vector_length(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, into: u32) {
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         self.convention.paths.is_vector_object(code, vector);
         code.i32_eqz().br_if(0);
         self.convention.paths.vector_count(code, vector);
-        code.i64_extend_i32_u().i64_const(1).i64_shl().br(1).end();
+        code.i64_extend_i32_u().i64_const(1).i64_shl().local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[vector], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 
@@ -1757,11 +1702,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// Ands two fixnums inline, or calls intrinsic `op` when either is no fixnum. The tag bit of a fixnum is 0, so the and of
     /// two fixnums is the fixnum of the and of their numbers.
     fn bit_and(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
-        code.local_get(first).local_get(second).i64_and().br(1).end();
+        code.local_get(first).local_get(second).i64_and().local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 
@@ -1771,18 +1716,18 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // The character U+0000: the constant tag in the low half and the character flag in the high half.
         let base = Value::char('\0').to_bits();
         let mask = base & !0xFFFF_FFFF | 0xFFFF_FFFF;
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(value).i64_const(mask as i64).i64_and().i64_const(base as i64).i64_ne().br_if(0);
         // Taking the base away leaves the code point in the high half; shifting it down by 31 makes it a fixnum.
-        code.local_get(value).i64_const(base as i64).i64_sub().i64_const(31).i64_shr_u().br(1).end();
+        code.local_get(value).i64_const(base as i64).i64_sub().i64_const(31).i64_shr_u().local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[value], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 
     /// Compares two fixnums inline, or calls intrinsic `op` when either is no fixnum.
     fn compare(&mut self, code: &mut InstructionSink<'_>, op: u32, compare: Compare, first: u32, second: u32, into: u32) {
-        code.block(BlockType::Result(ValType::I64)).block(BlockType::Empty);
+        code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
         code.i64_const(Value::TRUE.to_bits() as i64).i64_const(Value::FALSE.to_bits() as i64);
         code.local_get(first).local_get(second);
@@ -1793,9 +1738,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Compare::Le => code.i64_le_s(),
             Compare::Ge => code.i64_ge_s(),
         };
-        code.select().br(1).end();
+        code.select().local_set(into).br(1).end();
         self.convention.paths.intrinsic_call(code, op, &[first, second], &self.keep);
-        code.end().local_set(into);
+        code.local_set(into).end();
         self.raise_on_error(code, into);
     }
 }

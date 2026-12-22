@@ -159,8 +159,10 @@ const UNLIMITED_EPOCH: u64 = u64::MAX / 2;
 /// How an embedder configures the engine. [`EngineOptions::DEFAULT`] is what [`Wasmtime::new`] uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineOptions {
-    /// Whether Cranelift inlines across functions. Compiled code runs 5–20% faster with it, and the runtime compiles in about
-    /// twice the time.
+    /// Whether Cranelift inlines across functions. Loops around calls of very small procedures run up to 1.7 times as fast with
+    /// it, and most other code runs at the same speed. Every compile takes at least twice the time, and wasmtime holds about
+    /// 0.5 MB for each function of a module until the module is compiled, so a script of a few KB can take gigabytes of the
+    /// host's memory. Leave it off for untrusted scripts.
     pub inlining: bool,
     /// Whether compiles use a thread for each core, from the process's global `rayon` pool. It covers the runtime and the code
     /// of every module that a runtime loads, so with it on, one tenant's large script can keep every core busy while it compiles.
@@ -174,9 +176,9 @@ pub struct EngineOptions {
 }
 
 impl EngineOptions {
-    /// Inlining on, and no hard stops: the runtime's own fuel and the cancel token are the normal limits.
+    /// Inlining off, and no hard stops: the runtime's own fuel and the cancel token are the normal limits.
     pub const DEFAULT: EngineOptions =
-        EngineOptions { inlining: true, parallel_compilation: true, pooling: None, hard_fuel: false, hard_epoch: false };
+        EngineOptions { inlining: false, parallel_compilation: true, pooling: None, hard_fuel: false, hard_epoch: false };
 }
 
 /// The pool that an engine takes the linear memories of its runtimes from.
@@ -298,11 +300,7 @@ impl Wasmtime {
     /// A trap while compiled code runs or a form's `init` runs marks the `WasmRuntime` broken: it makes no more export calls,
     /// every later call fails with `Fault::Finished`, and `HostState::broken` gives the trap's message.
     pub fn with_limits(fuel: bool, epoch: bool) -> Result<Self, EngineError> {
-        let mut config = Config::new();
-        config.compiler_inlining(Inlining::Yes);
-        config.consume_fuel(fuel);
-        config.epoch_interruption(epoch);
-        Self::with_config(config)
+        Self::with_options(EngineOptions { hard_fuel: fuel, hard_epoch: epoch, ..EngineOptions::DEFAULT })
     }
 
     /// Makes the engine with `options`.

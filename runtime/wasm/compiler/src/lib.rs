@@ -236,15 +236,20 @@ pub struct Scratch {
     pub link: u32,
     /// An `i64`: the value that a return delivers.
     pub value: u32,
+    /// An `i64` for the fast paths.
+    pub result: u32,
 }
 
 impl Scratch {
-    /// The scratch locals, three `i32`s then two `i64`s.
-    pub const LOCALS: [(u32, ValType); 2] = [(3, ValType::I32), (2, ValType::I64)];
+    /// The scratch locals, three `i32`s then three `i64`s.
+    pub const LOCALS: [(u32, ValType); 2] = [(3, ValType::I32), (3, ValType::I64)];
+
+    /// How many there are.
+    pub const COUNT: u32 = Scratch::LOCALS[0].0 + Scratch::LOCALS[1].0;
 
     /// Returns the scratch locals that start at local `first`.
     pub fn at(first: u32) -> Scratch {
-        Scratch { address: first, record: first + 1, paths: first + 2, link: first + 3, value: first + 4 }
+        Scratch { address: first, record: first + 1, paths: first + 2, link: first + 3, value: first + 4, result: first + 5 }
     }
 }
 
@@ -326,6 +331,7 @@ impl Convention {
             last_error: 6,
             hint_epoch: 7,
             scratch: scratch.paths,
+            result: scratch.result,
             imports: functions,
         };
         Convention { paths, control, types: convention_types, table: 0, table_base: 0, work: 8, scratch, native: false }
@@ -334,7 +340,7 @@ impl Convention {
     /// Returns the convention for a function whose scratch locals start at local `first`.
     pub fn with_scratch(self, first: u32) -> Convention {
         let scratch = Scratch::at(first);
-        Convention { scratch, paths: FastPaths { scratch: scratch.paths, ..self.paths }, ..self }
+        Convention { scratch, paths: FastPaths { scratch: scratch.paths, result: scratch.result, ..self.paths }, ..self }
     }
 
     fn function(&self, control: Control) -> u32 {

@@ -43,6 +43,7 @@ mod builder;
 mod flow;
 mod function;
 mod known;
+mod locals;
 
 use flow::{Flow, Resume};
 pub use builder::{Builder, Linked, LinkedForm};
@@ -55,8 +56,10 @@ mod tests;
 /// [`CompileError::TooLarge`].
 const MAX_REGION_PARAMS: usize = 1000;
 
-/// The most locals of one Wasm function, past which a compile fails with [`CompileError::TooLarge`].
-const MAX_LOCALS: usize = 50_000;
+/// The most bytes of code of one Wasm function, past which a compile fails with [`CompileError::TooLarge`]. The engine compiles
+/// the function outside the arena's budget and takes about 400 bytes of memory for each byte. [`Flow::of`] cuts large functions,
+/// so only one with a very large instruction comes near.
+const MAX_FUNCTION_BYTES: usize = 256 << 10;
 
 /// The units of compile work that each constant object costs, besides its items and its text.
 const CONSTANT_WORK: u64 = 64;
@@ -1585,7 +1588,7 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
     let live_count = flow.live_in[node as usize].len() as u32;
     let guarded = function.blocks[flow.nodes[node as usize].block as usize].guard.is_some();
     match resume {
-        Resume::Pause | Resume::Caught => {
+        Resume::Pause | Resume::Caught | Resume::Cut => {
             let mut wasm = Function::new([]);
             let mut code = wasm.instructions();
             let count = if node == 0 {
@@ -1621,7 +1624,7 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
         }
         Resume::Collect => {
             let convention = convention.with_scratch(2);
-            let list_local = 7u32;
+            let list_local = 2 + Scratch::COUNT;
             let mut locals = Scratch::LOCALS.to_vec();
             locals.push((1, ValType::I64));
             let mut wasm = Function::new(locals);
@@ -1641,8 +1644,8 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
         }
         Resume::Take { count } => {
             let convention = convention.with_scratch(2);
-            let list_local = 7u32;
-            let first_val = 8u32;
+            let list_local = 2 + Scratch::COUNT;
+            let first_val = list_local + 1;
             let mut locals = Scratch::LOCALS.to_vec();
             if count >= 2 {
                 locals.push((1 + count as u32, ValType::I64));
@@ -1725,8 +1728,8 @@ fn catch_function(convention: Convention, handler_region: u32, saved_live: &[l5:
 /// converts the producer's return value(s) to a list via `gc_values_list`, and tail-calls `gc_apply(consumer, list)`.
 fn receive_resume_function(convention: Convention) -> Function {
     let convention = convention.with_scratch(2);
-    let consumer = 7u32;
-    let list = 8u32;
+    let consumer = 2 + Scratch::COUNT;
+    let list = consumer + 1;
     let mut locals = Scratch::LOCALS.to_vec();
     locals.push((2, ValType::I64));
     let mut wasm = Function::new(locals);
@@ -1748,7 +1751,7 @@ fn receive_resume_function(convention: Convention) -> Function {
 /// via `gc_values_list`, and returns that list to the caller's record.
 fn collect_tail_resume_function(convention: Convention) -> Function {
     let convention = convention.with_scratch(2);
-    let list = 7u32;
+    let list = 2 + Scratch::COUNT;
     let mut locals = Scratch::LOCALS.to_vec();
     locals.push((1, ValType::I64));
     let mut wasm = Function::new(locals);
@@ -1763,9 +1766,9 @@ fn collect_tail_resume_function(convention: Convention) -> Function {
     wasm
 }
 
-/// Fails with [`CompileError::TooLarge`] if a function needs more than [`MAX_LOCALS`] locals.
-fn check_locals(count: usize) -> Result<(), CompileError> {
-    if count > MAX_LOCALS {
+/// Fails with [`CompileError::TooLarge`] if a function has more than [`MAX_FUNCTION_BYTES`] `bytes` of code.
+fn check_function(bytes: usize) -> Result<(), CompileError> {
+    if bytes > MAX_FUNCTION_BYTES {
         return Err(CompileError::TooLarge);
     }
     Ok(())

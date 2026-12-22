@@ -61,7 +61,7 @@ impl Own {
     const SCRATCH: u32 = 2;
 
     fn new() -> Own {
-        let after = Own::SCRATCH + 5;
+        let after = Own::SCRATCH + Scratch::COUNT;
         Own { record: 0, value: 1, first: after, second: after + 1, packed: after + 2, target: after + 3, count: after + 4 }
     }
 }
