@@ -1,133 +1,44 @@
-//! External references: values of the host's own types that the arena holds on the host's behalf.
+//! External references: opaque tokens that the host gives to a program.
 //!
-//! An [`ExternalRef`] wraps one value of a host type. A program can pass it around, store it and
-//! hand it back to the host's functions, but cannot inspect it. The arena drops the value once
-//! the reference is unreachable.
+//! An [`ExternalRef`] holds a kind and a number, and only the host knows what they mean. A program can pass a reference around,
+//! store it and hand it back to the host's functions, but it cannot make one.
 //!
-//! # Kinds
-//!
-//! The host describes each of its types once, in a static [`ExternalKind`]:
-//!
-//! - A name, which the printer shows. A reference of the kind named `user-id` is printed as
-//!   `#<user-id>`.
-//! - How two values of the type are compared and hashed. Without these functions, a reference
-//!   is equal only to itself.
+//! If the kind has the bit [`ExternalRef::INDEXED`], the number is an index in a list that the host keeps. A full collection then tells
+//! the host which indexes no reference names any more: see [`crate::gc::host_marks`].
 //!
 //! ```
-//! use ragwort_common_types::external::{ExternalKind, ExternalRefs};
-//! use ragwort_common_types::gc::{Arena, Value};
-//!
-//! struct UserId(u64);
-//!
-//! static USER_ID: ExternalKind<UserId> = ExternalKind::by_value("user-id", |first, second| first.0 == second.0, |id| id.0);
+//! use ragwort_common_types::external::ExternalRefs;
+//! use ragwort_common_types::gc::Arena;
 //!
 //! let mut arena = Arena::new(1 << 20, 0);
 //! arena.mutate(|mc| {
 //!     let externals = ExternalRefs::new(mc);
-//!     let ann = externals.make(&USER_ID, UserId(7), 0, Value::NULL).unwrap();
-//!     let same = externals.make(&USER_ID, UserId(7), 0, Value::NULL).unwrap();
+//!     let ann = externals.make(1, 7).unwrap();
+//!     let same = externals.make(1, 7).unwrap();
 //!     assert!(ann != same && ann.same(mc, same));
-//!     assert_eq!(ann.data::<UserId>(mc).map(|id| id.0), Some(7));
-//!     assert_eq!(ann.name(mc), "user-id");
+//!     assert_eq!((ann.kind(mc), ann.number(mc)), (1, 7));
 //! });
 //! ```
 //!
-//! # What uses a kind's equality
-//!
-//! - `equal?` compares two references of a kind with the kind's `equal`.
-//! - A table compares such a reference as a key by value: two references that are equal are
-//!   the same key.
-//! - `eq?` and `eqv?` do not use it. For them, a reference is the same as itself and nothing else.
-//!
-//! # What the host promises
-//!
-//! The arena relies on these promises and cannot check them:
-//!
-//! - `equal` is an equivalence relation: a value equals itself, and the order of the two
-//!   arguments does not matter.
-//! - Values that are equal have the same hash.
-//! - Neither result changes while the value is alive.
-//! - Two kinds of one type have different names. References of kinds with different names are
-//!   never equal.
-//!
-//! Both functions receive only the two values. They cannot access the arena or run a program. A
-//! broken promise makes a table lose a key or `equal?` return a wrong answer. It cannot cause
-//! memory unsafety.
+//! Two references with the same kind and number are `equal?` and the same key of a table. For `eq?` and `eqv?`, a reference is the
+//! same as itself and nothing else.
 
-use std::any::Any;
-
-use crate::gc::{Gc, Mutation, OutOfMemory, Value};
+use crate::gc::host_marks::INDEXED;
+use crate::gc::{Arena, Gc, Mutation, OutOfMemory, Value};
 use crate::objects::{self, Data, ExternalFields};
 
 #[cfg(test)]
 #[path = "tests/external.rs"]
 mod tests;
 
-/// The host's description of a type `T` whose values it hands to the arena. See the [module docs](self).
-pub struct ExternalKind<T: 'static> {
-    /// The name the printer shows for a reference of the kind.
-    pub name: &'static str,
-    /// How two values are compared and hashed, or `None` if a reference is equal only to itself.
-    pub by_value: Option<ByValue<T>>,
-}
-
-/// The equality and hash functions for values of type `T`. They are supplied together, because
-/// a table needs both and they must agree.
-pub struct ByValue<T: 'static> {
-    pub equal: fn(&T, &T) -> bool,
-    pub hash: fn(&T) -> u64,
-}
-
-impl<T: 'static> ExternalKind<T> {
-    /// Creates a kind in which each reference is equal only to itself.
-    pub const fn by_identity(name: &'static str) -> Self {
-        Self { name, by_value: None }
-    }
-
-    /// Creates a kind whose references are equal when `equal` returns `true` for their values.
-    pub const fn by_value(name: &'static str, equal: fn(&T, &T) -> bool, hash: fn(&T) -> u64) -> Self {
-        Self { name, by_value: Some(ByValue { equal, hash }) }
-    }
-}
-
-/// A type-erased [`ExternalKind`], as stored in a reference.
-trait Kind: 'static {
-    fn name(&self) -> &'static str;
-    /// Returns whether the kind compares by value and its `equal` function returns `true` for the
-    /// two values. Returns `false` if either is not a value of the kind's type.
-    fn equal(&self, first: &dyn Any, second: &dyn Any) -> bool;
-    /// Returns the hash of `value`, or `None` if the kind compares by identity.
-    fn hash(&self, value: &dyn Any) -> Option<u64>;
-}
-
-impl<T: 'static> Kind for ExternalKind<T> {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn equal(&self, first: &dyn Any, second: &dyn Any) -> bool {
-        match (&self.by_value, first.downcast_ref::<T>(), second.downcast_ref::<T>()) {
-            (Some(by_value), Some(first), Some(second)) => (by_value.equal)(first, second),
-            _ => false,
-        }
-    }
-
-    fn hash(&self, value: &dyn Any) -> Option<u64> {
-        Some((self.by_value.as_ref()?.hash)(value.downcast_ref::<T>()?))
-    }
-}
-
-/// The data that a reference stores outside the arena: the host's value and its kind.
-pub(crate) struct Held {
-    kind: &'static dyn Kind,
-    data: Box<dyn Any>,
-}
-
-/// A reference to a value of a host type.
+/// A reference to something of the host.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExternalRef<'gc>(Gc<'gc, objects::External>);
 
 impl<'gc> ExternalRef<'gc> {
+    /// The bit of a kind which says that the number is an index in the host's list.
+    pub const INDEXED: u32 = INDEXED;
+
     #[inline]
     pub fn of(value: Value<'gc>) -> Option<Self> {
         match Data::of(value) {
@@ -140,37 +51,22 @@ impl<'gc> ExternalRef<'gc> {
         Value::object(mc, self.0)
     }
 
-    /// Returns the name of the reference's kind.
-    pub fn name(self, mc: &Mutation<'gc>) -> &'static str {
-        self.0.payload(mc).map_or("external", |held| held.kind.name())
+    pub fn kind(self, mc: &Mutation<'gc>) -> u32 {
+        self.0.kind(mc)
     }
 
-    /// Returns the host's value, or `None` if it is not a `T`.
-    pub fn data<T: Any>(self, mc: &Mutation<'gc>) -> Option<&'gc T> {
-        self.0.payload(mc)?.data.downcast_ref()
+    pub fn number(self, mc: &Mutation<'gc>) -> u64 {
+        self.0.number(mc)
     }
 
-    /// Returns the arena value that the reference keeps alive.
-    pub fn kept(self, mc: &Mutation<'gc>) -> Value<'gc> {
-        self.0.kept(mc)
-    }
-
-    /// Returns whether the two are the same reference, or are references of one kind whose
-    /// `equal` function returns `true` for their values.
+    /// Returns whether the two have the same kind and number.
     pub fn same(self, mc: &Mutation<'gc>, other: Self) -> bool {
-        if self == other {
-            return true;
-        }
-        match (self.0.payload(mc), other.0.payload(mc)) {
-            (Some(first), Some(second)) => first.kind.name() == second.kind.name() && first.kind.equal(&*first.data, &*second.data),
-            _ => false,
-        }
+        self == other || self.kind(mc) == other.kind(mc) && self.number(mc) == other.number(mc)
     }
 
-    /// Returns the hash that the kind computes for the value, or `None` if the kind compares by identity.
-    pub fn hash(self, mc: &Mutation<'gc>) -> Option<u64> {
-        let held = self.0.payload(mc)?;
-        held.kind.hash(&*held.data)
+    /// Returns a hash of the kind and the number.
+    pub fn hash(self, mc: &Mutation<'gc>) -> u64 {
+        self.number(mc) ^ u64::from(self.kind(mc)).rotate_left(32)
     }
 }
 
@@ -181,22 +77,22 @@ pub struct ExternalRefs<'a, 'gc> {
 }
 
 impl<'a, 'gc> ExternalRefs<'a, 'gc> {
+    /// Registers the internal external object descriptor on `arena` so that a host can write references before Rust makes one.
+    pub fn register(arena: &mut Arena) -> Result<(), OutOfMemory> {
+        arena.register::<objects::External>()
+    }
+
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
         Self { mc }
     }
 
-    pub fn external(&self, value: Value<'gc>) -> Option<ExternalRef<'gc>> {
-        ExternalRef::of(value)
-    }
-
-    /// Creates a reference to `data`, of kind `kind`.
-    ///
-    /// - `bytes` is the size of the memory that `data` owns outside the arena. It is charged to
-    ///   the arena's budget until the reference is collected.
-    /// - `kept` is an arena value that stays alive as long as the reference does. Use it for
-    ///   arena data that belongs with the host's value. Pass [`Value::NULL`] for none.
-    pub fn make<T: Any>(&self, kind: &'static ExternalKind<T>, data: T, bytes: usize, kept: Value<'gc>) -> Result<ExternalRef<'gc>, OutOfMemory> {
-        let held = Held { kind, data: Box::new(data) };
-        Ok(ExternalRef(objects::External::new(self.mc, kept, self.mc.frozen_owning(held, bytes)?)?))
+    /// Creates a reference with the kind `kind` and the number `number`. A number that is an index must have a bit already: see
+    /// [`Mutation::grow_marks`].
+    pub fn make(&self, kind: u32, number: u64) -> Result<ExternalRef<'gc>, OutOfMemory> {
+        let made = objects::External::new(self.mc, kind, number)?;
+        if kind & INDEXED != 0 {
+            self.mc.mark_index(number);
+        }
+        Ok(ExternalRef(made))
     }
 }

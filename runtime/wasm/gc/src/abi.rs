@@ -253,6 +253,7 @@ exports! {
     fn gc_coroutine_resume(co: value, val: value) -> i32 = crate::coroutines::resume;
     fn gc_coroutine_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_resume_error;
     fn gc_coroutine_close(co: value, renew: value) -> i32 = crate::coroutines::records::coroutine_close;
+    fn gc_coroutine_finally(co: value, finalizer: value) -> i32 = crate::coroutines::records::finalizers::coroutine_finally;
     fn gc_coroutine_host_resume(co: value, val: value) -> i32 = crate::coroutines::records::coroutine_host_resume;
     fn gc_coroutine_host_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_host_resume_error;
     fn gc_coroutine_host_yield(values: value) -> i32 = crate::coroutines::records::coroutine_host_yield;
@@ -270,9 +271,10 @@ exports! {
     fn gc_error_irritants(err: value) -> value = crate::coroutines::records::debug::error_irritants;
     fn gc_error_who(err: value) -> value = crate::coroutines::records::debug::error_who;
     fn gc_error_traceback(err: value) -> value = crate::coroutines::records::debug::error_traceback;
-    fn gc_make_external(kind_id: u32, handle: u64) -> value = crate::control::make_external;
-    fn gc_external_kind(ext: value) -> i32 = crate::control::external_kind;
-    fn gc_external_handle(ext: value) -> number = crate::control::external_handle;
+    fn gc_make_external(kind: u32, number: u64) -> value = crate::control::make_external;
+    fn gch_charge(bytes: i64, against_heap: u32) -> i32 = crate::control::charge;
+    fn gc_external_marks() -> u32 = crate::control::external_marks;
+    fn gc_grow_external_marks(len: u32) -> i32 = crate::control::grow_external_marks;
     fn gc_dead_handle() -> u64 = crate::control::dead_handle;
     fn gc_make_host_table(handle: u64, shape: value, writable: u32, bytes: u32, limit: u32) -> value = crate::hosted::make_host_table;
     fn gc_make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32, limit: u32) -> value = crate::hosted::make_host_vector;
@@ -280,7 +282,7 @@ exports! {
     fn gc_string_host_text(s: value) -> number = crate::hosted::string_host_text;
     fn gc_host_text_addr() -> u32 = crate::hosted::host_text_addr;
     fn gc_call(procedure: value, args: value) -> value = crate::calls::call_procedure;
-    fn gc_run_procedure(procedure: value) -> value = crate::calls::run_procedure;
+    fn gc_run_procedure(procedure: value, arguments: value) -> value = crate::calls::run_procedure;
     fn gc_run_coroutine(co: value, values: value) -> value = crate::calls::run_coroutine;
     fn gc_run_coroutine_error(co: value, error: value) -> value = crate::calls::run_coroutine_error;
     fn gc_run_close(co: value, renew: value) -> value = crate::calls::run_close;

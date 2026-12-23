@@ -83,6 +83,7 @@ pub enum Control {
     CoroutineResume,
     CoroutineResumeError,
     CoroutineClose,
+    CoroutineFinally,
     CoroutineHostResume,
     CoroutineHostResumeError,
     CoroutineHostYield,
@@ -93,7 +94,7 @@ pub enum Control {
 }
 
 impl Control {
-    pub const COUNT: usize = 25;
+    pub const COUNT: usize = 26;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -114,6 +115,7 @@ impl Control {
         Control::CoroutineResume,
         Control::CoroutineResumeError,
         Control::CoroutineClose,
+        Control::CoroutineFinally,
         Control::CoroutineHostResume,
         Control::CoroutineHostResumeError,
         Control::CoroutineHostYield,
@@ -144,6 +146,7 @@ impl Control {
             Control::CoroutineResume => "gc_coroutine_resume",
             Control::CoroutineResumeError => "gc_coroutine_resume_error",
             Control::CoroutineClose => "gc_coroutine_close",
+            Control::CoroutineFinally => "gc_coroutine_finally",
             Control::CoroutineHostResume => "gc_coroutine_host_resume",
             Control::CoroutineHostResumeError => "gc_coroutine_host_resume_error",
             Control::CoroutineHostYield => "gc_coroutine_host_yield",
@@ -167,6 +170,7 @@ impl Control {
             | Control::CoroutineResume
             | Control::CoroutineResumeError
             | Control::CoroutineClose
+            | Control::CoroutineFinally
             | Control::CoroutineHostResume
             | Control::CoroutineHostResumeError => &[ValType::I64, ValType::I64],
             Control::Raise

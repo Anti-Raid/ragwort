@@ -6,12 +6,14 @@ use ragwort_common_types::gc::raw::Raw;
 use crate::abi::*;
 use crate::test_ops::{continuation_winders, coroutine_state, root, set_root};
 use ragwort_common_core::Fault;
+use ragwort_common_types::string::Strings;
+use ragwort_common_types::symbol::Symbols;
 use ragwort_wasm_layout::{
     ContinuationKind, ENTRY_RECORD_SLOTS, RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, START_BODY,
     START_RECORD_SLOTS, Support,
 };
 
-use crate::{CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, stress_collections, with_arena_mut};
+use crate::{CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, WasmCoroutine, WasmCoroutineFields, stress_collections, with_arena_mut};
 
 use super::{MAIN_SLOTS, SLOT};
 
@@ -123,6 +125,23 @@ fn set_registers(marks: u64, winders: u64) {
 /// Returns the resume function of the record at byte offset `at`.
 fn resume_of(at: usize) -> u32 {
     (slot(at / SLOT) >> RECORD_RESUME_SHIFT) as u32
+}
+
+/// Returns the symbol `name`.
+fn symbol(name: &str) -> u64 {
+    with_arena_mut(0, |rt| {
+        rt.arena.mutate(|mc| {
+            let symbols = Symbols::of_arena(mc).expect("symbols");
+            symbols.intern_str(&Strings::new(mc), name).expect("room").value(mc).to_bits()
+        })
+    })
+}
+
+/// Returns the finalizers of coroutine `co`.
+fn finalizers_of(co: u64) -> u64 {
+    with_arena_mut(0, |rt| {
+        rt.arena.mutate(|mc| Value::from_bits(co).downcast::<WasmCoroutine>(mc).expect("a coroutine").finalizers(mc).to_bits())
+    })
 }
 
 /// Returns the index in `Fault::KINDS` of fault kind `name`.
@@ -466,6 +485,7 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
     set_registers(fix(13), fix(14));
     let co = gc_make_coroutine(no, 16);
     set_root(0, co);
+    assert!(gc_coroutine_finally(co, gc_make_closure(1, 1, 0)) >= 0);
     assert_eq!(gc_coroutine_resume(co, no), 0);
     write_record(4, 0, 2, RecordKind::Call, &[]);
     set_frame(32);
@@ -475,8 +495,61 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
     assert_eq!((gc_coroutine_current(), sp(), frame()), (no, 3, 0));
     // The code that entered gets its marks and winders back.
     assert_eq!((marks(), winders()), (fix(11), fix(12)));
+    // Its finalizers did not run and are gone.
+    assert_eq!(finalizers_of(co), Value::NULL.to_bits());
     // Nothing is left to unwind: the record below is a call whose parent is not below it.
     assert_eq!(gc_unwind_run(), -ERR_OUT_OF_BOUNDS);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+/// Returns the procedure and the first argument of the apply record at byte offset `at`, which a finalizer's call wrote, then
+/// returns from it as the support module does. Returns the offset of the record that comes next too.
+fn finalizer_call(at: i32) -> (u64, u64, i32) {
+    let at = usize::try_from(at).expect("a record") / SLOT;
+    assert_eq!(resume_of(at * SLOT), support(Support::Apply));
+    let (procedure, arguments) = (slot(at + 3), slot(at + 4));
+    let wind = (slot(at) & 0xffff_ffff) as usize;
+    assert_eq!(resume_of(wind), support(Support::Wind));
+    let jump = slot(wind / SLOT + 3);
+    set_frame((slot(wind / SLOT) & 0xffff_ffff) as usize);
+    set_sp(wind / SLOT);
+    (procedure, gc_car(arguments), gc_jump(jump))
+}
+
+/// A host call yields inside a coroutine that another one resumed, and the outer one is closed. Both end, the inner one first.
+#[test]
+fn closing_a_waiting_chain_calls_the_finalizers_of_each_coroutine() {
+    start(4 << 20, 4);
+    let no = Value::FALSE.to_bits();
+    write_record(0, 0, support(Support::ReturnToHost), RecordKind::HostEntry, &[Value::NULL.to_bits()]);
+    set_slot(0, slot(0) | RECORD_MARKED);
+    set_frame(0);
+    set_sp(ENTRY_RECORD_SLOTS as usize);
+    let (outer, inner) = (gc_make_coroutine(no, 16), gc_make_coroutine(no, 16));
+    set_root(0, outer);
+    set_root(1, inner);
+    let mut finalizers = Vec::new();
+    for (index, co) in [outer, outer, inner, inner].into_iter().enumerate() {
+        let finalizer = gc_make_closure(index as u32, 1, 0);
+        assert_eq!(gc_coroutine_finally(co, finalizer), 0);
+        assert_eq!(value(), Value::VOID.to_bits());
+        finalizers.push(finalizer);
+    }
+    assert_eq!(gc_coroutine_resume(outer, no), 0);
+    assert_eq!(gc_coroutine_resume(inner, no), 0);
+    assert_eq!(gc_coroutine_host_yield(Value::NULL.to_bits()), 0);
+    assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_WAITING, CORO_WAITING));
+    let mut at = gc_coroutine_close(outer, no);
+    assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_DEAD, CORO_DEAD));
+    for finalizer in finalizers.iter().rev() {
+        let (procedure, how, next) = finalizer_call(at);
+        assert_eq!(procedure, *finalizer);
+        assert_eq!(how, symbol("cancelled"));
+        at = next;
+    }
+    // The close returns into the record that was on top.
+    assert_eq!((at, value()), (0, Value::VOID.to_bits()));
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }

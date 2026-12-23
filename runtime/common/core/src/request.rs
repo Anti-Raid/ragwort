@@ -77,6 +77,12 @@ named! {
         /// procedure `thunk` as its body. Returns `co`. If an `after` thunk raises with no handler, the
         /// value is raised at the call site, and `co` is still made pending with the new body.
         Reset = "co/reset",
+        /// `(co/finally co f)`: makes `f` a finalizer of coroutine `co`: whoever resumes or closes `co` calls it once `co` has
+        /// ended, before the resume or the close returns. It gets `'finished` and the returned values, `'error` and the raised
+        /// value, or `'cancelled` for a coroutine that `co/close` or `co/reset` ended. The finalizer added last runs first. One that
+        /// raises replaces the outcome, and the others do not run. Returns void. Fails for a coroutine that has ended or is being
+        /// closed, and for the main one.
+        Finally = "co/finally",
         /// `(debug-info [co] level options)` or `(debug-info procedure options)`: returns what a level of a task's stack runs, or
         /// what a procedure is, one value for each letter of `options`, as Luau's `debug.info` does. The module `debug` describes the levels.
         DebugInfo = "debug-info",
@@ -93,7 +99,7 @@ impl Request {
         match self {
             Request::Apply | Request::Receive | Request::Take => AtLeast(2),
             Request::WithMark => AtLeast(3),
-            Request::ResumeError | Request::Reset => Exactly(2),
+            Request::ResumeError | Request::Reset | Request::Finally => Exactly(2),
             Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
             Request::Resume | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
@@ -135,7 +141,7 @@ impl Request {
             | Request::Raise
             | Request::Resume
             | Request::Close => 1,
-            Request::Receive | Request::Take | Request::ResumeError | Request::Reset => 2,
+            Request::Receive | Request::Take | Request::ResumeError | Request::Reset | Request::Finally => 2,
             Request::WithMark => 3,
         }
     }

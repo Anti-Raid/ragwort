@@ -103,7 +103,7 @@ impl<'gc> Equality<'_, 'gc> {
     /// - Pairs or vectors whose contents are recursively `equal?` (ignoring vector mutability, per Racket semantics);
     /// - Objects that `content` compares by content, with the same type and shape, whose items are pairwise `equal?`;
     /// - Tables with the same keys, in any order, whose values are pairwise `equal?`. Keys are compared as a table lookup compares them.
-    /// - External references of the same kind that the kind's equality function reports as equal. See [`crate::external`].
+    /// - External references of the same kind and number. See [`crate::external`].
     ///
     /// Counts comparisons (counting strings/bytevectors as 1 plus 1 per 8 characters or bytes)
     /// and fails with [`Error::OutOfWork`] if they exceed `most`.

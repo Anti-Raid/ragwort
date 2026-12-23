@@ -124,27 +124,21 @@ fn host_strings_fit_once_garbage_is_freed_and_give_each_handle_back_once() {
     crate::reset();
 }
 
-/// A reference to a host's object never gives its handle back while it is in use, however full the arena is.
+/// An external keeps the bit of its index while it is in use, however often making one collects first.
 #[test]
-fn a_reference_to_a_host_object_keeps_its_handle_through_a_second_try() {
+fn an_external_keeps_its_index_through_a_second_try() {
+    const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
     assert_eq!(gc_init(1 << 20, 1), OK);
     assert_eq!(gc_begin_step(), OK);
-    let mut last = 0;
-    for handle in 1..=200_000 {
-        let made = gc_make_external(1, handle);
-        assert_ne!(made, ERROR_SENTINEL, "reference {handle}");
+    assert_eq!(gc_grow_external_marks(128), OK);
+    for number in 0..200_000 {
+        let made = gc_make_external(INDEXED, number % 128);
+        assert_ne!(made, ERROR_SENTINEL, "external {number}");
         set_root(0, made);
-        last = handle;
+        assert!(crate::with_arena_mut(false, |rt| rt.arena.is_index_marked(number % 128)), "external {number}");
     }
+    assert!(crate::with_arena_mut(0, |rt| rt.arena.mark_window().cycles.get()) > 0, "a full collection ran");
     assert_eq!(gc_end_step(), OK);
-    assert_eq!(gc_collect(), OK);
-    loop {
-        let handle = gc_dead_handle();
-        if handle == 0 {
-            break;
-        }
-        assert_ne!(handle, last, "the root still holds the last reference");
-    }
     crate::reset();
 }
 
@@ -153,7 +147,7 @@ fn a_reference_to_a_host_object_keeps_its_handle_through_a_second_try() {
 #[test]
 fn a_failure_after_an_object_took_its_handle_is_not_tried_again() {
     for allocations in 0..4 {
-        for case in ["string", "table", "vector", "reference"] {
+        for case in ["string", "table", "vector"] {
             assert_eq!(gc_init(8 << 20, 1), OK);
             assert_eq!(gc_begin_step(), OK);
             // The builtin types of the object are made now, so only the object itself is left to allocate.

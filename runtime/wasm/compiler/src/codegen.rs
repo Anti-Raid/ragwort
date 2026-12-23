@@ -1545,6 +1545,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             | Request::ResumeError
             | Request::Close
             | Request::Reset
+            | Request::Finally
             | Request::DebugInfo
             | Request::DebugTraceback,
         ) => {

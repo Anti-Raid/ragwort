@@ -632,6 +632,18 @@ pub(crate) fn check_resume(co: u64, values: u64) -> Result<(), i32> {
     })
 }
 
+/// Checks the arguments that [`crate::calls::run_procedure`] gets.
+pub(crate) fn check_list(list: u64) -> Result<(), i32> {
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        rt.arena.mutate(|mc| {
+            if !Pairs::new(mc).is_list(Value::from_bits(list)) {
+                return Err(ERR_TYPE);
+            }
+            Ok(())
+        })
+    })
+}
+
 /// Checks the coroutine that [`crate::calls::run_coroutine_error`] gets.
 pub(crate) fn check_coroutine(co: u64) -> Result<(), i32> {
     with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
@@ -728,6 +740,7 @@ pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
             Value::NULL,
             0,
             Value::FALSE,
+            Value::NULL,
         )
         .map_err(code)?;
         Ok(Value::object(mc, made))
@@ -867,7 +880,12 @@ pub fn suspend(value: u64) -> i32 {
 /// Marks the current coroutine dead, because its body returned `value`, and moves back to its resumer. Returns the byte
 /// offset of the resumer's top record, which compiled code returns `value` into.
 pub fn finish(value: u64) -> i32 {
-    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.switch(Switch::Finish, value))
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        if rt.has_finalizers() {
+            return rt.finish_finalized(value);
+        }
+        rt.switch(Switch::Finish, value)
+    })
 }
 
 /// Moves the current frames to a segment with at least `slots` more free slots, so a frame that would pass `end` fits.
@@ -950,6 +968,7 @@ impl Runtime {
                 Value::NULL,
                 0,
                 Value::FALSE,
+                Value::NULL,
             )
             .map_err(code)?;
             let value = Value::object(mc, made);

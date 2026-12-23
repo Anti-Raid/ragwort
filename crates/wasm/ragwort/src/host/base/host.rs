@@ -125,6 +125,7 @@ pub struct Addresses {
     pub stack_window: u32,
     pub alloc_window: u32,
     pub root_window: u32,
+    pub external_marks: u32,
     pub compiler_options: u32,
     pub host_text: u32,
     pub scratch_window: u32,
@@ -142,6 +143,7 @@ impl Addresses {
             stack_window: Self::ask(access, Export::StackWindow)?,
             alloc_window: Self::ask(access, Export::AllocWindow)?,
             root_window: Self::ask(access, Export::RootWindow)?,
+            external_marks: Self::ask(access, Export::ExternalMarks)?,
             compiler_options: Self::ask(access, Export::CompilerOptionsAddr)?,
             host_text: Self::ask(access, Export::HostTextAddr)?,
             scratch_window: Self::ask(access, Export::ScratchWindow)?,
@@ -156,7 +158,7 @@ impl Addresses {
     /// The addresses of a runtime that only allocates.
     #[cfg(test)]
     pub(crate) fn for_tests(alloc_window: u32, marking: u32, page_records: u32, heap_base: u32) -> Self {
-        Self { stack_window: 0, alloc_window, root_window: 0, compiler_options: 0, host_text: 0, scratch_window: 0, marking, page_records, work: 0, last_error: 0, heap_base }
+        Self { stack_window: 0, alloc_window, root_window: 0, external_marks: 0, compiler_options: 0, host_text: 0, scratch_window: 0, marking, page_records, work: 0, last_error: 0, heap_base }
     }
 
     fn ask(access: &mut dyn Access, export: Export) -> Result<u32, Fault> {
@@ -461,12 +463,21 @@ impl<'a> BaseHost<'a> {
         Ok(Self::room::<T>(memory, &self.addresses, items)?.is_some())
     }
 
+    /// Returns whether a major collection marks.
+    pub fn marking(&self) -> Result<bool, Fault> {
+        Self::marks(self.view()?, &self.addresses)
+    }
+
+    fn marks(memory: MemoryView<'_>, addresses: &Addresses) -> Result<bool, Fault> {
+        Ok(memory.word(u64::from(addresses.marking))? != 0)
+    }
+
     /// Returns the allocation window, and the cursor after a new `T` with `items` items, if there is room for one.
     fn room<'h, T: InlineObj>(
         memory: MemoryView<'h>, addresses: &Addresses, items: usize,
     ) -> Result<Option<(RecordView<'h, records::Alloc>, u32)>, Fault> {
         let [ty, ..] = T::TYPES else { return Ok(None) };
-        if memory.word(u64::from(addresses.marking))? != 0 {
+        if Self::marks(memory, addresses)? {
             return Ok(None);
         }
         let window = RecordView::<records::Alloc>::read(memory, addresses.alloc_window)?;

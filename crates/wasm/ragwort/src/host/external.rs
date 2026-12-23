@@ -1,4 +1,4 @@
-//! Tables and vectors whose data the host keeps. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
+//! Tables, vectors and strings whose data the host keeps. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
 //!
 //! The runtime holds a number for each one and asks the host through the import `ragwort.host_object`, which
 //! [`Externals::ask`] runs.
@@ -11,17 +11,21 @@ use ragwort_wasm_engine::layout::{
     HOST_OBJECT_ITEM_TEXT_LEN, HOST_OBJECT_NO_LIMIT, HOST_OBJECT_NO_POSITIONS,
     HOST_OBJECT_OP_TABLE_CLEAR, HOST_OBJECT_OP_TABLE_DELETE, HOST_OBJECT_OP_TABLE_GET, HOST_OBJECT_OP_TABLE_GET_AT,
     HOST_OBJECT_OP_TABLE_HAS, HOST_OBJECT_OP_TABLE_KEYS, HOST_OBJECT_OP_TABLE_LEN, HOST_OBJECT_OP_TABLE_SET,
-    HOST_OBJECT_OP_TAKE_TEXT, HOST_OBJECT_OP_VECTOR_GET, HOST_OBJECT_OP_VECTOR_SET, HOST_OBJECT_REFUSED, HOST_OBJECT_STORED,
+    HOST_OBJECT_OP_STRING_TEXT, HOST_OBJECT_OP_TAKE_TEXT, HOST_OBJECT_OP_VECTOR_GET, HOST_OBJECT_OP_VECTOR_SET,
+    HOST_OBJECT_REFUSED, HOST_OBJECT_STORED,
     HOST_OBJECT_TAG_BOOLEAN, HOST_OBJECT_TAG_CHAR, HOST_OBJECT_TAG_INTEGER, HOST_OBJECT_TAG_NONE, HOST_OBJECT_TAG_REAL,
     HOST_OBJECT_TAG_STRING, HOST_OBJECT_TAG_SYMBOL, HOST_OBJECT_TAG_TABLE, HOST_OBJECT_TAG_VECTOR, HOST_OBJECT_TAG_VOID,
     STATUS_IMMUTABLE, STATUS_INVALID_ARG, STATUS_OUT_OF_BOUNDS, STATUS_TYPE, VALUE_FALSE,
 };
 
-use crate::host::base::{BaseHost, Export, GcRef, MemoryView, RecordView, Slot, records};
-use crate::host::{Fault, Host};
+use crate::host::base::{BaseHost, Export, GcRef, MemoryView, RecordView, Slot, Word, objects, records};
+use crate::host::{Fault, Host, HeldList};
 
 /// The number of plain values that the runtime caches of a table or vector, unless its host chooses another limit.
 pub const CACHE_LIMIT: usize = 256;
+
+/// The bytes that a text needs for [`Host::make_external_string`] to leave it on the host. A shorter one costs no more as a copy.
+pub const EXTERNAL_TEXT: usize = 128;
 
 /// A key, or a value that a program stores in a table or vector of the host.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -247,7 +251,60 @@ impl Host<'_> {
         self.base.push_args(&[vector])
     }
 
-    /// Drops the host's tables and vectors that the runtime has collected. Each new [`Step`](crate::host::Step) does this too.
+    /// Returns a new string whose text stays in `text`, on the host. May collect. The string is not rooted: see
+    /// [`BaseHost::call_value`](crate::host::base::BaseHost::call_value).
+    ///
+    /// `text` is a `String`, an `Rc<str>`, a `&'static str` or a type of the embedder. It must return the same text each time.
+    /// Otherwise a run that needs the characters may fail with [`Fault::Malformed`].
+    ///
+    /// The runtime copies the text the first time that a program needs its characters, as `equal?` or `string-append` do, and keeps
+    /// the copy. Its length needs no copy, and neither does [`Host::read_string`]. The arena counts the bytes of the text from the
+    /// start. A text of less than [`EXTERNAL_TEXT`] bytes is copied at once.
+    ///
+    /// `text` is dropped once the runtime has collected the string, and every part of it that a program took, and
+    /// [`Host::clear_externals`] has run, or if this fails.
+    ///
+    /// ```
+    /// use std::rc::Rc;
+    ///
+    /// use ragwort::host::base::Slot;
+    /// use ragwort::host::{Fault, Host};
+    ///
+    /// /// Pushes the text of a page that the host goes on using.
+    /// fn push_page(host: &mut Host<'_>, page: &Rc<str>) -> Result<Slot, Fault> {
+    ///     host.push_external_string(Rc::clone(page))
+    /// }
+    /// ```
+    pub fn make_external_string<T: AsRef<str> + 'static>(&mut self, text: T) -> Result<GcRef<'_>, Fault> {
+        let content = text.as_ref();
+        if content.len() < EXTERNAL_TEXT {
+            return self.make_string(content);
+        }
+        let bytes = u32::try_from(content.len()).map_err(|_| Fault::OutOfMemory)?;
+        let chars = content.chars().count() as u64;
+        let handle = self.externals.keep_text(Box::new(text));
+        self.base.call_value(Export::MakeHostString, &[handle, u64::from(bytes), chars])
+    }
+
+    /// Pushes a new string whose text stays in `text`, and returns its slot. Otherwise like [`Host::make_external_string`].
+    pub fn push_external_string<T: AsRef<str> + 'static>(&mut self, text: T) -> Result<Slot, Fault> {
+        let string = self.make_external_string(text)?.word();
+        self.base.push_args(&[string])
+    }
+
+    /// Returns a copy of the text of `string` if it is an external string or a part of one. Does not call the runtime.
+    pub(super) fn external_text(&self, string: Word) -> Result<Option<String>, Fault> {
+        let Some(view) = self.base.value(string)?.view_cells::<objects::ExternString>()? else { return Ok(None) };
+        if view.host() == 0 {
+            return Ok(None);
+        }
+        let (start, len) = ((view.range() >> 32) as usize, view.range() as u32 as usize);
+        let slots = self.externals.slots.borrow();
+        let part = slots.text(view.host())?.get(start..start + len).ok_or(Fault::Malformed)?;
+        Ok(Some(part.to_string()))
+    }
+
+    /// Drops the host's tables, vectors and texts that the runtime has collected. Each new [`Step`](crate::host::Step) does this too.
     pub fn clear_externals(&mut self) -> Result<(), Fault> {
         self.externals.clear(&mut self.base)
     }
@@ -259,6 +316,7 @@ const HANDLE_BIT: u64 = 1 << 63;
 enum Object {
     Table(Box<dyn ExternalTable>),
     Vector(Box<dyn ExternalVector>),
+    Text(Box<dyn AsRef<str>>),
 }
 
 struct Kept {
@@ -276,20 +334,27 @@ struct Made {
     limit: u32,
 }
 
-/// The tables and vectors that the host keeps for one runtime. Pass it to every [`Host`] of that runtime.
+/// The tables, vectors and texts that the host keeps for one runtime. Pass it to every [`Host`] of that runtime.
 #[derive(Default)]
 pub struct Externals {
     slots: RefCell<Slots>,
+    held: HeldList,
 }
 
 impl Externals {
-    /// Returns how many tables and vectors the host keeps.
+    /// Returns how many tables, vectors and texts the host keeps.
     pub fn live(&self) -> usize {
         self.slots.borrow().live()
     }
 
-    /// Drops the tables and vectors that the runtime of `base` has collected.
+    /// Returns the values that externals stand for.
+    pub fn held(&self) -> &HeldList {
+        &self.held
+    }
+
+    /// Drops the tables, vectors and texts that the runtime of `base` has collected.
     pub fn clear(&self, base: &mut BaseHost<'_>) -> Result<(), Fault> {
+        self.held.clear(base)?;
         while self.live() > 0 {
             let handle = base.call(Export::DeadHandle, &[])?;
             if handle == 0 {
@@ -304,6 +369,11 @@ impl Externals {
 
     fn keep(&self, object: Object) -> Result<Made, Fault> {
         self.slots.borrow_mut().keep(object)
+    }
+
+    /// Keeps `text`, and returns its handle.
+    fn keep_text(&self, text: Box<dyn AsRef<str>>) -> u64 {
+        self.slots.borrow_mut().insert(Kept { object: Object::Text(text), writable: false })
     }
 
     /// Runs `ragwort.host_object(op, handle, exchange)` on the runtime's `memory`, and returns its answer.
@@ -342,6 +412,7 @@ impl Slots {
         let (writable, len, bytes, limit) = match &object {
             Object::Table(table) => (table.writable(), 0, table.bytes(), table.cache_limit()),
             Object::Vector(vector) => (vector.writable(), vector.len(), vector.bytes(), vector.cache_limit()),
+            Object::Text(_) => return Err(Fault::WrongType),
         };
         let len = u32::try_from(len).map_err(|_| Fault::OutOfRange)?;
         let bytes = u32::try_from(bytes).map_err(|_| Fault::OutOfMemory)?;
@@ -350,21 +421,26 @@ impl Slots {
             Some(limit) => u32::try_from(limit).unwrap_or(HOST_OBJECT_NO_LIMIT).min(HOST_OBJECT_NO_LIMIT - 1),
             None => HOST_OBJECT_NO_LIMIT,
         };
-        let kept = Some(Kept { object, writable });
+        let handle = self.insert(Kept { object, writable });
+        Ok(Made { handle, writable, len, bytes, limit })
+    }
+
+    /// Stores `kept` in a free place, and returns its handle.
+    fn insert(&mut self, kept: Kept) -> u64 {
         let index = match self.free.pop() {
             Some(index) => {
-                self.kept[index] = kept;
+                self.kept[index] = Some(kept);
                 index
             }
             None => {
-                self.kept.push(kept);
+                self.kept.push(Some(kept));
                 self.kept.len() - 1
             }
         };
-        Ok(Made { handle: HANDLE_BIT | index as u64, writable, len, bytes, limit })
+        HANDLE_BIT | index as u64
     }
 
-    /// Removes the table or vector of `handle`. Returns `None` for a handle of something else.
+    /// Removes the table, vector or text of `handle`. Returns `None` for a handle of something else.
     fn release(&mut self, handle: u64) -> Option<Kept> {
         let index = Self::index(handle).ok()?;
         let kept = self.kept.get_mut(index)?.take()?;
@@ -382,6 +458,13 @@ impl Slots {
     fn vector(&self, handle: u64) -> Result<&dyn ExternalVector, Fault> {
         match self.kept.get(Self::index(handle)?) {
             Some(Some(Kept { object: Object::Vector(vector), .. })) => Ok(&**vector),
+            _ => Err(Fault::WrongType),
+        }
+    }
+
+    fn text(&self, handle: u64) -> Result<&str, Fault> {
+        match self.kept.get(Self::index(handle)?) {
+            Some(Some(Kept { object: Object::Text(text), .. })) => Ok((**text).as_ref()),
             _ => Err(Fault::WrongType),
         }
     }
@@ -404,7 +487,7 @@ impl Slots {
         }
     }
 
-    /// Runs operation `op` on the table or vector of `handle`.
+    /// Runs operation `op` on the table, vector or text of `handle`.
     fn answer(&mut self, mut question: Question<'_>, op: u32, handle: u64) -> Result<i64, Fault> {
         match op {
             HOST_OBJECT_OP_TABLE_LEN => i64::try_from(self.table(handle)?.len()).map_err(|_| Fault::OutOfRange),
@@ -435,6 +518,13 @@ impl Slots {
             HOST_OBJECT_OP_VECTOR_SET => {
                 let index = question.index()?;
                 Ok(Self::stored(self.writable_vector(handle)?.set(index, question.value()?)))
+            }
+            HOST_OBJECT_OP_STRING_TEXT => {
+                let text = self.text(handle)?;
+                if !question.fill_buffer(text.as_bytes())? {
+                    return Err(Fault::Malformed);
+                }
+                i64::try_from(text.len()).map_err(|_| Fault::OutOfRange)
             }
             HOST_OBJECT_OP_TAKE_TEXT => {
                 let text = std::mem::take(&mut self.text);

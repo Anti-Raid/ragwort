@@ -25,3 +25,11 @@
 (define co/resume-error (lambda (co obj) (rg/intr co/resume-error co obj)))
 (define co/close (lambda (co) (rg/intr co/close co)))
 (define co/reset (lambda (co thunk) (rg/intr co/reset co thunk)))
+
+; Adds `f` to the finalizers of `co`. Once `co` has ended, whoever resumed or closed it calls them, the last one added first, before
+; its `co/resume`, `co/close` or `co/reset` returns. `f` gets `'finished` and the values that the body returned, `'error` and the
+; raised value, or `'cancelled` for a coroutine that was closed or reset. It may yield, as the code that resumed `co` may. If it
+; raises, that value takes the place of the outcome, and the remaining finalizers do not run.
+;
+; No finalizer runs for a coroutine that is never resumed again, or when the program runs out of fuel or memory.
+(define co/finally (lambda (co f) (rg/intr co/finally co f)))

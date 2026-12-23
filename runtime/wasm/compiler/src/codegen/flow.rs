@@ -107,6 +107,7 @@ pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
                             | Request::ResumeError
                             | Request::Close
                             | Request::Reset
+                            | Request::Finally
                             | Request::Yield
                     ),
                 ..

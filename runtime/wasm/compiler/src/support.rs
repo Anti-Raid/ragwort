@@ -90,7 +90,7 @@ impl SupportModule {
             params.extend(vec![ValType::I64; count + 1]);
             types.ty().function(params, [ValType::I64]);
         }
-        // enter_resume(co, val, values_list), enter_raise_in(co, err), enter_close(co, renew).
+        // enter_resume(co, val, values_list), enter_raise_in(co, err), enter_close(co, renew), enter_apply(procedure, arguments).
         let ty_enter_resume = first_type + 2 + CALLS as u32;
         types.ty().function([ValType::I64, ValType::I64, ValType::I64], [ValType::I64]);
         let ty_enter_raise_in = ty_enter_resume + 1;
@@ -161,6 +161,13 @@ impl SupportModule {
         enter_close.instructions().end();
         code.function(&enter_close);
         exports.export("enter_close", ExportKind::Func, next + 2);
+
+        declared.function(ty_enter_raise_in);
+        let mut enter_apply = Function::new(Scratch::LOCALS);
+        support.enter_apply(&mut enter_apply.instructions());
+        enter_apply.instructions().end();
+        code.function(&enter_apply);
+        exports.export("enter_apply", ExportKind::Func, next + 3);
 
         let mut elements = ElementSection::new();
         elements.active(Some(convention.table), &ConstExpr::global_get(convention.table_base), Elements::Functions(Cow::Owned(table)));
@@ -464,5 +471,13 @@ impl SupportModule {
         self.push_entry(code, convention, RecordKind::Entry);
         code.local_get(0).local_get(1);
         convention.control_call(code, Control::CoroutineClose);
+    }
+
+    /// Calls `procedure` from the host with the items of the list `arguments`: `enter_apply(procedure, arguments) -> i64`.
+    fn enter_apply(&self, code: &mut InstructionSink<'_>) {
+        let convention = self.convention.with_scratch(2);
+        self.push_entry(code, convention, RecordKind::Entry);
+        code.local_get(0).local_get(1);
+        convention.control_call(code, Control::Apply);
     }
 }

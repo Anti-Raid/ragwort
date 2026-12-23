@@ -5,7 +5,6 @@ use std::cell::RefCell;
 
 use crate::bytevector::ExternalBufferMut;
 use crate::store::Store;
-use crate::external::Held;
 use crate::table::Hosted;
 use crate::vector::HostedVector;
 use crate::gc::table::TableHead;
@@ -51,8 +50,8 @@ crate::gc::objects! {
     pub(crate) struct SyntaxMeta { kind: u32, context: Member<SyntaxContext>, origin: Member<SyntaxOrigin> }
     /// `binding` is `#f` if unbound.
     pub(crate) struct Syntax { datum: Value, source: Member<SyntaxSource>, span: u64, meta: Member<SyntaxMeta>, binding: Value }
-    /// Reference to a host-typed value (`payload` dropped when unreachable; `kept` stays alive with this object).
-    pub(crate) struct External { kept: Value, payload: Frozen<Held> }
+    /// A number of the host, of the host's kind `kind`. The number is an index if `kind` has the bit [`crate::gc::host_marks::INDEXED`].
+    pub(crate) struct External { kind: Indexed, number: u64 }
     /// Hash table. In map mode (`shape == None`): `pairs` holds insertion-ordered entries, `index` maps hashes to entries,
     /// `live` counts live entries, `used` counts occupied + tombstone slots, `seed` seeds hashes, and `epoch` tracks GC moves (`u64::MAX` if no identity-hashed keys).
     ///

@@ -5,7 +5,9 @@
 //! - [`Host`] builds on them. It works in linear memory where it can and calls the runtime otherwise.
 //! - [`Fault`] says why an operation failed.
 //! - [`Root`] keeps a value alive across steps. [`Roots`] tracks which root slots of a runtime are taken.
-//! - [`ExternalTable`] and [`ExternalVector`] are tables and vectors whose data the host keeps. [`Externals`] holds those of a runtime.
+//! - [`Host::push_external`] gives a program a token for a value of the host.
+//! - [`ExternalTable`] and [`ExternalVector`] are tables and vectors whose data the host keeps, and
+//!   [`Host::make_external_string`] makes a string whose text it keeps. [`Externals`] holds those of a runtime.
 
 use ragwort_wasm_engine::layout::{PAIR_HEAD_OFFSET, PAIR_LENGTH_OFFSET, PAIR_TAIL_OFFSET, VALUE_NULL};
 
@@ -18,7 +20,9 @@ mod errors;
 mod external;
 mod fault;
 mod load;
+mod numbers;
 mod options;
+mod held;
 mod roots;
 mod runtime;
 #[cfg(test)]
@@ -64,10 +68,11 @@ mod vm_recorded;
 pub use code::Code;
 pub use coroutines::Resumed;
 pub use errors::{ErrorKind, TraceCall};
-pub use external::{CACHE_LIMIT, ExternalTable, ExternalValue, ExternalVector, Externals, PlainValue, Refused};
+pub use external::{CACHE_LIMIT, EXTERNAL_TEXT, ExternalTable, ExternalValue, ExternalVector, Externals, PlainValue, Refused};
 pub use fault::Fault;
 pub use load::{LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
+pub use held::{EXTERNAL_COST, Held, HeldList, Size};
 pub use roots::{Root, Roots};
 pub use runtime::{Runtime, Step};
 

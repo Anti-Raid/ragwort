@@ -7,7 +7,7 @@
 //! - Strings compare by UTF-8 contents.
 //! - Numbers compare as `eqv?` (value and exactness, so `1` and `1.0` are distinct).
 //! - Symbols, characters, booleans, and other constants compare by value word (symbols are interned).
-//! - External references compare via their kind's `equal`, or by identity if none is defined (see [`crate::external`]).
+//! - External references compare by kind and number (see [`crate::external`]).
 //! - All other objects (e.g. pairs) compare by identity.
 //!
 //! # Layout
@@ -2838,7 +2838,7 @@ fn hash<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Hashed, E
     hash_other(mc, seed, key)
 }
 
-/// Out-of-line hash path for numbers (by value), external refs (via kind hook), and other values (by word).
+/// Out-of-line hash path for numbers (by value), external refs (by kind and number), and other values (by word).
 #[inline(never)]
 fn hash_other<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Hashed, Error> {
     let nums = Nums::new(mc);
@@ -2848,8 +2848,8 @@ fn hash_other<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Has
         Complexes(&nums).hash(number, &mut state);
         return Ok(Hashed { hash: state.finish(), by_place: false });
     }
-    if let Some(hash) = ExternalRef::of(key).and_then(|external| external.hash(mc)) {
-        return Ok(Hashed { hash: mix(hash ^ seed ^ EXTERNAL), by_place: false });
+    if let Some(external) = ExternalRef::of(key) {
+        return Ok(Hashed { hash: mix(external.hash(mc) ^ seed ^ EXTERNAL), by_place: false });
     }
     Ok(Hashed { hash: mix(key.to_bits() ^ seed), by_place: key.object_parts().is_some() })
 }

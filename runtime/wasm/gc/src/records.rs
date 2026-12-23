@@ -39,6 +39,11 @@ mod tests;
 #[path = "debug.rs"]
 pub mod debug;
 
+#[path = "finalizers.rs"]
+pub mod finalizers;
+
+use finalizers::{Ended, Finalizing};
+
 /// Bytes assumed for each object that a control call makes.
 const MADE: usize = 64;
 
@@ -225,6 +230,14 @@ enum Landing<'gc> {
     Refused(Fault),
 }
 
+/// What a jump that landed does next.
+enum Landed<'gc> {
+    /// Returns the window's `value` into the record at this byte offset.
+    At(usize),
+    /// Goes on as this jump, in the resumer of a coroutine that ended.
+    GoesOn(Gc<'gc, WasmJump>),
+}
+
 impl<'gc> Landing<'gc> {
     /// Returns the winders that the jump runs to before it lands.
     fn winders(&self, mc: &Mutation<'gc>) -> Value<'gc> {
@@ -259,9 +272,10 @@ fn winder_node<'gc>(mc: &Mutation<'gc>, at: Value<'gc>) -> Option<WinderNode<'gc
 }
 
 /// One thunk that a jump runs: `before` or `after` of a winder, called with the window's winders at `during`. When it
-/// returns, the jump goes on with the winders at `after`.
+/// returns, the jump goes on with the winders at `after`. A finalizer is run the same way, with arguments.
 struct Step<'gc> {
     thunk: Value<'gc>,
+    arguments: Value<'gc>,
     during: Value<'gc>,
     after: Value<'gc>,
 }
@@ -611,6 +625,13 @@ impl Stacks {
     fn jump<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>) -> Result<i32, i32> {
         let mut jump = jump;
         loop {
+            if jump.kind(mc) >= JumpKind::Finalize as u32 {
+                match self.finalize(mc, jump)? {
+                    Finalizing::At(at) => return Ok(at),
+                    Finalizing::GoesOn(raise) => jump = raise,
+                }
+                continue;
+            }
             let landing = if jump.kind(mc) == JumpKind::Throw as u32 {
                 self.throw_landing(mc, jump)?
             } else if jump.kind(mc) == JumpKind::Close as u32 {
@@ -627,8 +648,9 @@ impl Stacks {
             if let Some(step) = self.wind_step(mc, landing.winders(mc))? {
                 return self.run_thunk(mc, jump, step);
             }
-            if let Some(at) = self.land(mc, jump, landing)? {
-                return i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS);
+            match self.land(mc, jump, landing)? {
+                Landed::At(at) => return i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS),
+                Landed::GoesOn(next) => jump = next,
             }
         }
     }
@@ -749,10 +771,10 @@ impl Stacks {
         }
         if from.len() > common {
             let winder = from[0];
-            return Ok(Some(Step { thunk: winder.after, during: winder.parent, after: winder.parent }));
+            return Ok(Some(Step { thunk: winder.after, arguments: Value::NULL, during: winder.parent, after: winder.parent }));
         }
         let winder = to[to.len() - 1 - common];
-        Ok(Some(Step { thunk: winder.before, during: winder.parent, after: winder.node }))
+        Ok(Some(Step { thunk: winder.before, arguments: Value::NULL, during: winder.parent, after: winder.node }))
     }
 
     /// Validates that `winders` is a proper winder chain (accepting both `WasmWinder` and Scheme lists of `Winder`s) and
@@ -784,14 +806,14 @@ impl Stacks {
     fn run_thunk<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, step: Step<'gc>) -> Result<i32, i32> {
         self.push_record(mc, support(Support::Wind)?, RecordKind::Call, false, &[Value::object(mc, jump), step.after])?;
         self.window.winders.set(step.during.to_bits());
-        let at = self.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &[step.thunk, Value::NULL])?;
+        let at = self.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &[step.thunk, step.arguments])?;
         self.window.value.set(Value::VOID.to_bits());
         i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
-    /// Lands `jump`: cuts the stack to its record and leaves the value to deliver in the window. Returns the record, or
-    /// `None` when the jump goes on in the resumer of a coroutine that the raise ended.
-    fn land<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, landing: Landing<'gc>) -> Result<Option<usize>, i32> {
+    /// Lands `jump`: cuts the stack to its record and leaves the value to deliver in the window. Returns the record, or the jump
+    /// that goes on in the resumer of a coroutine that `jump` ended.
+    fn land<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, landing: Landing<'gc>) -> Result<Landed<'gc>, i32> {
         // Every landing cuts the records above the one it keeps.
         let keep = match &landing {
             Landing::Guard { at, .. } | Landing::Uncaught { at } | Landing::Escape { at, .. } | Landing::InPlace { at, .. } => *at,
@@ -824,26 +846,38 @@ impl Stacks {
                 // If an `after` thunk failed while `co/reset` was closing this coroutine, still reset its body.
                 let co = Value::from_bits(self.current).downcast::<WasmCoroutine>(mc);
                 let renew = co.filter(|c| c.state(mc) == CORO_CLOSING).map_or(Value::FALSE, |c| c.proc(mc));
+                let mut next = jump;
+                if let Some(co) = co
+                    && let Some(finalize) = Self::take_finalizers(mc, co, Ended::Error(jump.target(mc)))?
+                {
+                    next = finalize;
+                }
                 self.leave(mc, CORO_FAILED)?;
                 if let Some(co) = co
                     && renew != Value::FALSE
                 {
                     self.reset_coroutine_body(mc, co, renew)?;
                 }
-                return Ok(None);
+                return Ok(Landed::GoesOn(next));
             }
             Landing::Closed { renew } => {
                 let co_val = Value::from_bits(self.current);
                 let co = co_val.downcast::<WasmCoroutine>(mc).ok_or(ERR_INVALID_ARG)?;
-                let resumer_frame = self.leave(mc, CORO_DEAD)? as usize;
                 let returned = if renew != Value::FALSE {
-                    self.reset_coroutine_body(mc, co, renew)?;
                     co_val
                 } else {
                     Value::VOID
                 };
+                let finalize = Self::take_finalizers(mc, co, Ended::Cancelled { returned })?;
+                let resumer_frame = self.leave(mc, CORO_DEAD)? as usize;
+                if renew != Value::FALSE {
+                    self.reset_coroutine_body(mc, co, renew)?;
+                }
+                if let Some(finalize) = finalize {
+                    return Ok(Landed::GoesOn(finalize));
+                }
                 self.window.value.set(returned.to_bits());
-                return Ok(Some(resumer_frame));
+                return Ok(Landed::At(resumer_frame));
             }
             Landing::Escape { at, k } => {
                 k.set_used(mc, true);
@@ -873,7 +907,7 @@ impl Stacks {
         if jump.delivered(mc) == Value::VALUES {
             self.put_list(mc, jump.list(mc))?;
         }
-        Ok(Some(at))
+        Ok(Landed::At(at))
     }
 
     /// Replaces the records above `delimiter` with a copy of continuation `k`'s and shows its marks. Returns its top
@@ -946,7 +980,11 @@ impl Stacks {
                 self.window.winders.set(winders);
                 return Ok(OK);
             }
-            // A start record: the coroutine's body did not return, and it cannot go on.
+            // A start record: the coroutine's body did not return, and it cannot go on. After a fatal status nothing may run, so
+            // its finalizers do not either.
+            if let Some(co) = Value::from_bits(self.current).downcast::<WasmCoroutine>(mc) {
+                co.set_finalizers(mc, Value::NULL);
+            }
             self.leave(mc, CORO_DEAD)?;
         }
     }
@@ -1449,17 +1487,6 @@ pub fn coroutine_host_yield(values: u64) -> i32 {
     })
 }
 
-/// Returns the funcref-table index of the function that a call of `procedure` with no arguments calls. Fails with [`ERR_TYPE`]
-/// unless `procedure` is a closure with a clause of no parameters.
-pub(crate) fn entry_of_none(procedure: u64) -> Result<u32, i32> {
-    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
-        rt.arena.mutate(|mc| match resolve_target(mc, Value::from_bits(procedure), 0) {
-            Target::Function(entry, takes) if !takes.through_apply() => Ok(entry),
-            _ => Err(ERR_TYPE),
-        })
-    })
-}
-
 /// Returns the procedure that runs `forms`, a list of closures that take no arguments. See [`Support::RunForms`].
 pub(crate) fn forms_procedure<'gc>(mc: &Mutation<'gc>, forms: Value<'gc>) -> Result<Value<'gc>, i32> {
     let made = WasmClosure::new(mc, support(Support::RunForms)?, 0, 1, forms).map_err(code)?;
@@ -1525,6 +1552,7 @@ impl Stacks {
             let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
             return self.jump(mc, jump);
         };
+        let returned = if renew != Value::FALSE { co_val } else { Value::VOID };
         match co.state(mc) {
             CORO_NEW | CORO_SUSPENDED | CORO_WAITING => {
                 // If `co` is the outer coroutine of a nested waiting chain, clear and kill inner waiting coroutines first.
@@ -1533,6 +1561,7 @@ impl Stacks {
                 while let Some(inner) = child.downcast::<WasmCoroutine>(mc) {
                     mc.spend_work(1).map_err(code)?;
                     child = inner.waiting(mc);
+                    Self::adopt_finalizers(mc, co, inner)?;
                     self.keep_one_shots_of(mc, inner)?;
                     inner.set_waiting(mc, Value::FALSE);
                     inner.set_resumer(mc, Value::FALSE);
@@ -1555,6 +1584,7 @@ impl Stacks {
                     let jump = make_jump(mc, JumpKind::Close, co_val, renew, Value::NULL)?;
                     return self.jump(mc, jump);
                 }
+                let finalize = Self::take_finalizers(mc, co, Ended::Cancelled { returned })?;
                 self.keep_one_shots_of(mc, co)?;
                 if renew != Value::FALSE {
                     self.reset_coroutine_body(mc, co, renew)?;
@@ -1564,6 +1594,9 @@ impl Stacks {
                     co.set_winders(mc, Value::NULL);
                     co.set_marks(mc, Value::NULL);
                     co.set_state(mc, CORO_DEAD);
+                }
+                if let Some(finalize) = finalize {
+                    return self.jump(mc, finalize);
                 }
             }
             CORO_DEAD | CORO_FAILED => {
@@ -1576,7 +1609,6 @@ impl Stacks {
                 return self.jump(mc, jump);
             }
         }
-        let returned = if renew != Value::FALSE { co_val } else { Value::VOID };
         self.window.value.set(returned.to_bits());
         i32::try_from(self.window.frame.get()).map_err(|_| ERR_OUT_OF_BOUNDS)
     }

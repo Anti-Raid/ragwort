@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use ragwort_common_types::external::{ExternalKind, ExternalRefs};
+use ragwort_common_types::external::{ExternalRef, ExternalRefs};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::pair::Pairs;
 use ragwort_common_core::Fault;
@@ -16,7 +16,7 @@ use ragwort_common_core::report::Entry;
 use ragwort_common_core::structs::Structs;
 
 use crate::{
-    ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmCaseClosure, WasmCaseClosureFields,
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmCaseClosure, WasmCaseClosureFields,
     WasmClauses, WasmClosure, WasmClosureFields, WasmWinder, SMALL, clear_error, code, room, with_mutation_i32,
     with_mutation_u64,
 };
@@ -185,72 +185,63 @@ thread_local! {
     static DEAD: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// A host value that the arena holds: a kind the host chose and the host's handle for it. When the arena drops the
-/// reference, the handle goes on the dead list.
-struct HostHandle {
-    kind_id: u32,
-    handle: u64,
-}
-
-impl Drop for HostHandle {
-    fn drop(&mut self) {
-        // An arena dropped while the thread exits may outlive the list. The host is going away then, so nobody asks.
-        let _queued = DEAD.try_with(|dead| dead.borrow_mut().push_back(self.handle));
-    }
-}
-
 /// Puts `handle` on the dead list, for a host value that the arena dropped.
 pub(crate) fn queue_dead(handle: u64) {
     // An arena dropped while the thread exits may outlive the list. The host is going away then, so nobody asks.
     let _queued = DEAD.try_with(|dead| dead.borrow_mut().push_back(handle));
 }
 
-/// Two references to the same handle of the same kind are `equal?` and the same table key.
-static HOST: ExternalKind<HostHandle> = ExternalKind::by_value("host", same_handle, handle_hash);
-
-fn same_handle(first: &HostHandle, second: &HostHandle) -> bool {
-    first.kind_id == second.kind_id && first.handle == second.handle
-}
-
-fn handle_hash(value: &HostHandle) -> u64 {
-    value.handle ^ u64::from(value.kind_id).rotate_left(32)
-}
-
-/// Makes a reference to the host's value `handle`, of the host's kind `kind_id`. The arena reports the handle through
-/// [`dead_handle`] once the reference is unreachable and collected, once for each reference made.
-pub fn make_external(kind_id: u32, handle: u64) -> u64 {
+/// Makes an external of the host's kind `kind` with the number `number`, and sets the bit of its index if the kind has the bit
+/// [`ExternalRef::INDEXED`]. Fails with [`ERR_OUT_OF_BOUNDS`] for an index without a bit: see [`grow_external_marks`].
+pub fn make_external(kind: u32, number: u64) -> u64 {
     with_mutation_u64(|mc| {
-        room(mc, SMALL)?;
-        crate::hosted::ready_for_handle(mc, 0)?;
-        let made = ExternalRefs::new(mc).make(&HOST, HostHandle { kind_id, handle }, 0, Value::NULL).map_err(code)?;
-        Ok(made.value(mc))
-    })
-}
-
-pub fn external_kind(ext: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let made = ExternalRefs::new(mc).external(Value::from_bits(ext)).ok_or(ERR_TYPE)?;
-        let host = made.data::<HostHandle>(mc).ok_or(ERR_TYPE)?;
-        i32::try_from(host.kind_id).map_err(|_| ERR_OUT_OF_BOUNDS)
-    })
-}
-
-pub fn external_handle(ext: u64) -> u64 {
-    crate::with_arena_mut(0, |rt| {
-        let res = rt.arena.mutate(|mc| {
-            let made = ExternalRefs::new(mc).external(Value::from_bits(ext))?;
-            Some(made.data::<HostHandle>(mc)?.handle)
-        });
-        match res {
-            Some(handle) => {
-                crate::set_last_error(OK);
-                handle
-            }
-            None => {
-                crate::set_last_error(ERR_TYPE);
-                0
-            }
+        if kind & ExternalRef::INDEXED != 0 && !mc.mark_index(number) {
+            return Err(ERR_OUT_OF_BOUNDS);
         }
+        room(mc, SMALL)?;
+        Ok(ExternalRefs::new(mc).make(kind, number).map_err(code)?.value(mc))
+    })
+}
+
+/// Reports `bytes` that the host keeps for an external, or gives them back if `bytes` is negative. They make the next full collection
+/// come sooner. With `against_heap` not 0 they also count against the arena's limit, and the call fails with [`ERR_OUT_OF_MEMORY`] if
+/// they do not fit, after a full collection. The host then gives back what that collection freed and asks again.
+pub fn charge(bytes: i64, against_heap: u32) -> i32 {
+    // More than the address space holds never fits, and is as good as all of it for pacing.
+    let size = usize::try_from(bytes.unsigned_abs()).unwrap_or(usize::MAX);
+    let status = with_mutation_i32(|mc| {
+        if bytes < 0 {
+            mc.refund_outer(size, against_heap != 0);
+        } else {
+            mc.charge_outer(size, against_heap != 0).map_err(code)?;
+        }
+        Ok(OK)
+    });
+    if status == OK {
+        crate::with_arena_mut((), crate::Runtime::pause_if_due);
+    }
+    status
+}
+
+/// Returns the address of the window of the bits of the host's indexes (`0` if uninitialized). It stays the same until `gc_init` or
+/// `gc_reset`.
+pub fn external_marks() -> u32 {
+    // `base` is the window's first field, so its address is the window's.
+    crate::with_arena_mut(0, |rt| rt.arena.mark_window().base.as_ptr() as usize as u32)
+}
+
+/// Makes room for the bits of at least `len` indexes, and of twice as many as before, so a host that takes one index at a time calls
+/// this rarely. The bits move, and the window shows where to.
+pub fn grow_external_marks(len: u32) -> i32 {
+    crate::with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let old = rt.arena.mark_window().len.get();
+        let wanted = (len as usize).max(old.saturating_mul(2)).max(64);
+        // Growing copies every word of bits.
+        let grown = rt.arena.mutate(|mc| {
+            mc.spend_work(old as u64 / 64).map_err(code)?;
+            mc.grow_marks(wanted).map_err(code)
+        });
+        crate::report_i32(grown.map(|()| OK))
     })
 }
 

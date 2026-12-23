@@ -2488,6 +2488,102 @@ fn a_coroutine_resumed_with_an_error_raises_it_at_its_yield() {
     assert_eq!(coroutine_case("(co/resume-error 5 'bad)"), "(raised wrong-type)");
 }
 
+/// Evaluates `text` as [`coroutine_case`] does, with `(watch! co name)`, which adds a finalizer that notes `name` and what it gets.
+fn finalizer_case(text: &str) -> String {
+    coroutine_case(&format!("(define (watch! co name) (co/finally co (lambda got (note (cons name got))))) {text}"))
+}
+
+#[test]
+fn finalizers_learn_how_the_coroutine_ended() {
+    // It returned one value, none or several. They run before the resume returns, the last one added first.
+    let finished = "(let ((co (make-coroutine (lambda () (co/yield 1) 'done))))
+                      (list (watch! co 'a) (watch! co 'b) (co/resume co) (reverse log) (co/resume co) (co/status co) (reverse log)))";
+    assert_eq!(finalizer_case(finished), "(#<void> #<void> 1 () done dead ((b finished done) (a finished done)))");
+    let several = "(define (ends-with . results) (let ((co (make-coroutine (lambda () (apply values results))))) (watch! co 'a)
+                     (call-with-values (lambda () (co/resume co)) (lambda got (note got)))))
+                   (ends-with) (ends-with 1 2 3) (reverse log)";
+    assert_eq!(finalizer_case(several), "((a finished) () (a finished 1 2 3) (1 2 3))");
+    // It failed. The `after` thunks run first, in the coroutine.
+    let failed = "(let ((co (winding))) (watch! co 'a) (co/resume co)
+                    (list (guard (e (#t (list 'raised e (reverse log)))) (co/resume-error co 'bad)) (co/status co)))";
+    assert_eq!(finalizer_case(failed), "((raised bad (in1 in2 out2 out1 (a error bad))) error)");
+    // It was closed: suspended with and without `after` thunks, and before it started.
+    let closed = "(let ((co (winding))) (watch! co 'a) (co/resume co) (list (co/close co) (reverse log)))";
+    assert_eq!(finalizer_case(closed), "(#<void> (in1 in2 out2 out1 (a cancelled)))");
+    let new = "(let ((co (make-coroutine void))) (watch! co 'a) (list (co/close co) (co/close co) (co/status co) (reverse log)))";
+    assert_eq!(finalizer_case(new), "(#<void> #<void> dead ((a cancelled)))");
+    // An `after` thunk that raises while the coroutine is closed fails it.
+    let failing = "(let ((co (make-coroutine (lambda () (dynamic-wind void (lambda () (co/yield 1)) (lambda () (raise 'oops)))))))
+                     (watch! co 'a) (co/resume co) (list (guard (e (#t e)) (co/close co)) (co/status co) (reverse log)))";
+    assert_eq!(finalizer_case(failing), "(oops error ((a error oops)))");
+}
+
+#[test]
+fn finalizers_run_in_the_program_that_ended_the_coroutine() {
+    // The running coroutine, its marks and its guards are those of the resumer.
+    let place = "(define co (make-coroutine void))
+                 (define outer (make-coroutine (lambda () (with-continuation-mark 'k 'mine (car (list (co/resume co)))))))
+                 (co/finally co (lambda got (note (list (eq? (co/running) outer) (mark-value 'k 'none) (co/status co)))))
+                 (co/resume outer) (reverse log)";
+    assert_eq!(finalizer_case(place), "((#t mine dead))");
+    // One that yields suspends the resumer. The others run when that goes on, and the outcome is not lost.
+    let yields = "(define co (make-coroutine (lambda () (values 1 2))))
+                  (define outer (make-coroutine (lambda () (call-with-values (lambda () (co/resume co)) list))))
+                  (watch! co 'first) (co/finally co (lambda got (note (co/yield got)))) (watch! co 'last)
+                  (let* ((a (co/resume outer)) (seen (reverse log)) (b (co/resume outer 'back))) (list a seen b (reverse log)))";
+    assert_eq!(finalizer_case(yields), "((finished 1 2) ((last finished 1 2)) (1 2) ((last finished 1 2) back (first finished 1 2)))");
+    // One that raises replaces the outcome, a value or another error, and skips the others.
+    let raises = "(define (ends body) (let ((co (make-coroutine body))) (watch! co 'skipped) (co/finally co (lambda got (raise 'replaced))) (watch! co 'ran)
+                    (guard (e (#t (note e))) (co/resume co))))
+                  (ends (lambda () 1)) (ends (lambda () (raise 'boom))) (reverse log)";
+    assert_eq!(finalizer_case(raises), "((ran finished 1) replaced (ran error boom) replaced)");
+    // One can be entered again through a continuation. The finalizers after it run again.
+    let again = "(define k #f) (define turns 0)
+                 (define (run) (let ((co (make-coroutine (lambda () 'end)))) (watch! co 'after) (co/finally co (lambda got (call/cc (lambda (c) (set! k c))) (note 'here)))
+                   (co/resume co)))
+                 (define (all) (let ((end (run))) (set! turns (+ turns 1)) (if (< turns 3) (k 0) (list end (reverse log)))))
+                 (all)";
+    assert_eq!(finalizer_case(again), "(end (here (after finished end) here (after finished end) here (after finished end)))");
+}
+
+#[test]
+fn a_reset_coroutine_keeps_no_finalizers() {
+    let reset = "(let ((co (winding))) (watch! co 'a) (co/resume co)
+                   (let* ((same (eq? (co/reset co (lambda () 'new)) co)) (seen (reverse log)))
+                     (list same seen (co/resume co) (eq? seen (reverse log)) (length log))))";
+    assert_eq!(finalizer_case(reset), "(#t (in1 in2 out2 out1 (a cancelled)) new #f 5)");
+    // One that runs because of the reset sees the new body, and what it adds belongs to that.
+    let added = "(let ((co (make-coroutine void))) (co/finally co (lambda got (note (co/status co)) (watch! co 'new)))
+                   (co/reset co (lambda () 'end)) (list (co/resume co) (reverse log)))";
+    assert_eq!(finalizer_case(added), "(end (pending (new finished end)))");
+}
+
+#[test]
+fn finalizers_are_added_only_to_coroutines_that_can_end() {
+    // A running coroutine can add its own.
+    assert_eq!(finalizer_case("(co/resume (make-coroutine (lambda () (watch! (co/running) 'own) 5))) (reverse log)"), "((own finished 5))");
+    assert_eq!(finalizer_case("(let ((co (make-coroutine void))) (co/resume co) (watch! co 'late))"), "(raised not-pending)");
+    assert_eq!(finalizer_case("(let ((co (make-coroutine (lambda () (raise 1))))) (guard (e (#t e)) (co/resume co)) (watch! co 'late))"), "(raised not-pending)");
+    assert_eq!(finalizer_case("(watch! (co/running) 'main)"), "(raised not-pending)");
+    let closing = "(let ((co (make-coroutine (lambda () (dynamic-wind void (lambda () (co/yield 1)) (lambda () (watch! (co/running) 'late)))))))
+                     (co/resume co) (co/close co))";
+    assert_eq!(finalizer_case(closing), "(raised not-pending)");
+    assert_eq!(finalizer_case("(co/finally 5 void)"), "(raised wrong-type)");
+    assert_eq!(finalizer_case("(co/finally (make-coroutine void) 5)"), "(raised wrong-type)");
+    // The failed calls left no finalizer behind.
+    assert_eq!(finalizer_case("(let ((co (make-coroutine void))) (guard (e (#t e)) (co/finally co 5)) (co/resume co))"), "#<void>");
+}
+
+/// The error that a finalizer does not replace keeps its identity and the calls it was raised in.
+#[test]
+fn an_error_passes_the_finalizers_unchanged() {
+    let text = "(define (inner) (car (list (error \"bad\" 1))))
+                (define (calls watched) (let ((co (make-coroutine (lambda () (car (list (inner))))))) (if watched (co/finally co void)) 
+                  (guard (e (#t (error-object-traceback e))) (car (list (co/resume co))))))
+                (let ((plain (calls #f)) (watched (calls #t))) (list (equal? plain watched) (> (length plain) 1)))";
+    assert_eq!(finalizer_case(text), "(#t #t)");
+}
+
 /// Coroutines are made, suspended inside a `dynamic-wind` and closed, over and over. What a closed coroutine held must become free, or this does not fit in the arena.
 #[test]
 fn closed_coroutines_leave_nothing_behind() {

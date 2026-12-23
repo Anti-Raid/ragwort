@@ -697,8 +697,8 @@ impl TextArea {
                 fuel.made(mc, keyword.value(mc))
             }
             Intrinsic::ExternalKind => {
-                let name = ExternalRef::of(operands.get(0)).ok_or(Fault::WrongType)?.name(mc);
-                fuel.made(mc, Symbols::of_arena(mc)?.intern_str(&Strings::new(mc), name)?.value(mc))
+                let kind = ExternalRef::of(operands.get(0)).ok_or(Fault::WrongType)?.kind(mc);
+                Value::fixnum(i64::from(kind & !ExternalRef::INDEXED)).ok_or(Fault::Malformed)?
             }
             _ => return Err(Fault::Malformed),
         })

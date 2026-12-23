@@ -666,9 +666,9 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
                 write!(self.out, "{byte}")?;
             }
             self.out.push(')');
-        } else if let Some(external) = ExternalRef::of(value) {
-            // An external reference is written as the name of its kind, which the host chose.
-            write!(self.out, "#<{}>", external.name(mc))?;
+        } else if ExternalRef::of(value).is_some() {
+            // Its kind and number mean something only to the host.
+            write!(self.out, "#<external>")?;
         } else if let Some(name) = Reports(mc, self.code).procedure_name(value) {
             self.out.push_str("#<procedure ");
             self.symbol(name, false)?;

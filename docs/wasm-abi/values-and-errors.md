@@ -12,14 +12,14 @@ All Ragwort values cross the ABI as raw 64-bit `Value` bit patterns (`u64` / Was
 - Object references have low tag `0b0001`, a 16-bit type tag, and a non-zero word index into the arena.
 - **`ERROR_SENTINEL = 1` (`0x0000_0000_0000_0001`)**: Impossible `Value` bit pattern (object tag with word index `0`). Returned by `-> u64` functions on error.
 
-In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `limit` and the `handle` of `gc_make_external`, `gc_make_host_table`, `gc_make_host_vector` and `gc_make_host_string`, which are plain numbers. `src/abi.rs` declares each export once, and a value parameter there has the kind `value`: a collection inside the call (4.2) keeps it alive.
+In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `limit`, the `number` of `gc_make_external` and the `handle` of `gc_make_host_table`, `gc_make_host_vector` and `gc_make_host_string`, which are plain numbers. `src/abi.rs` declares each export once, and a value parameter there has the kind `value`: a collection inside the call (4.2) keeps it alive.
 
 ### Return conventions
 
 | Return type | Success | Failure |
 | --- | --- | --- |
 | `-> i32` | `0` (`OK`) or a non-negative integer / boolean (`0` or `1`) / enum tag | Negative error code (`-code`), and the last-error word is `code`. |
-| `-> u64` | Valid `Value` bits (or count/handle) | `ERROR_SENTINEL` (`1`), and the last-error word is `code`. `gc_external_handle` may return `1` as a handle, so only the word tells. *(Exception: `gc_majors`, `gc_minors`, `gc_work_left`, `gc_dead_handle` return `0` when uninitialized/empty.)* |
+| `-> u64` | Valid `Value` bits (or count/handle) | `ERROR_SENTINEL` (`1`), and the last-error word is `code`. *(Exception: `gc_majors`, `gc_minors`, `gc_work_left`, `gc_dead_handle` return `0` when uninitialized/empty.)* |
 | `-> u32` | Byte address or count | `0` if uninitialized (check the last-error word). |
 | `-> f64` | Decoded float (`gc_as_flonum`) | `NaN` with the last-error word `ERR_TYPE` or `ERR_NOT_INITIALIZED` (a valid `NaN` flonum leaves the word `0`). |
 

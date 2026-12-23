@@ -236,8 +236,9 @@ exports! {
     AsFlonum = "gc_as_flonum" (I64) -> F64;
     NumFromI64 = "gc_num_from_i64" (I64) -> I64;
     MakeExternal = "gc_make_external" (I32, I64) -> I64;
-    ExternalKind = "gc_external_kind" (I64) -> I32;
-    ExternalHandle = "gc_external_handle" (I64) -> I64;
+    Charge = "gch_charge" (I64, I32) -> I32;
+    ExternalMarks = "gc_external_marks" () -> I32;
+    GrowExternalMarks = "gc_grow_external_marks" (I32) -> I32;
     DeadHandle = "gc_dead_handle" () -> I64;
     MakeHostTable = "gc_make_host_table" (I64, I64, I32, I32, I32) -> I64;
     MakeHostVector = "gc_make_host_vector" (I64, I32, I32, I32, I32) -> I64;
@@ -271,7 +272,7 @@ exports! {
     ErrorMessage = "gc_error_message" (I64) -> I64;
     ErrorIrritants = "gc_error_irritants" (I64) -> I64;
     Call = "gc_call" (I64, I64) -> I64;
-    RunProcedure = "gc_run_procedure" (I64) -> I64;
+    RunProcedure = "gc_run_procedure" (I64, I64) -> I64;
     RunCoroutine = "gc_run_coroutine" (I64, I64) -> I64;
     RunCoroutineError = "gc_run_coroutine_error" (I64, I64) -> I64;
     RunClose = "gc_run_close" (I64, I64) -> I64;

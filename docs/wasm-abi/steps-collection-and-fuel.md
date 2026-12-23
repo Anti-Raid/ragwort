@@ -35,7 +35,7 @@ The caller promises that, at every allocating call, each value it still needs is
 
 `gc_set_work(limit)` sets the shared `u64` work allowance (also readable via `gc_work_left()` and directly in linear memory at `gc_work_addr()`).
 
-- Runtime operations whose cost scales with input size (vector/bytevector allocation & freeze, `gc_table_keys`, `gc_grow_roots`, `gc_string_from_scratch`, `gc_intern_from_scratch`, `gc_intrinsic` calls such as `equal?`, numeric tower & string/table ops) charge the same counter.
+- Runtime operations whose cost scales with input size (vector/bytevector allocation & freeze, `gc_table_keys`, `gc_grow_roots`, `gc_grow_external_marks`, `gc_string_from_scratch`, `gc_intern_from_scratch`, `gc_intrinsic` calls such as `equal?`, numeric tower & string/table ops) charge the same counter.
 - The collection that a call runs for its second try (4.2) charges the bytes it traced.
 - When the counter runs out, the call returns `ERR_OUT_OF_WORK` (leaving the counter at `0`).
 - `gc_set_work(limit)` resets the counter for the next slice; if `gc_set_work` is never called, the arena starts with its default unlimited/initial allowance.

@@ -1,5 +1,5 @@
 use ragwort_common_types::bytevector::Bytevectors;
-use ragwort_common_types::external::{ExternalKind, ExternalRefs};
+use ragwort_common_types::external::ExternalRefs;
 use ragwort_common_types::gc::Arena;
 use ragwort_common_types::pair::Pairs;
 use ragwort_common_types::symbol::Symbols;
@@ -264,10 +264,9 @@ fn tables_are_written_with_their_entries_in_order() {
 #[test]
 fn external_refs_and_undefined_print_as_what_they_are() {
     with(|mc| {
-        static BYTE: ExternalKind<u8> = ExternalKind::by_identity("byte");
-        let external = ExternalRefs::new(mc).make(&BYTE, 5, 0, Value::NULL).unwrap().value(mc);
+        let external = ExternalRefs::new(mc).make(1, 5).unwrap().value(mc);
         let list = Pairs::new(mc).list(&[external, Value::UNDEFINED]).unwrap();
-        assert_eq!(write(mc, list), "(#<byte> #<undefined>)");
+        assert_eq!(write(mc, list), "(#<external> #<undefined>)");
         let nothing = Pairs::new(mc).list(&[Value::NIL, Value::NONE, Value::FALSE, Value::NULL]).unwrap();
         assert_eq!((write(mc, nothing), display(mc, nothing)), ("(#nil #none #f ())".into(), "(#nil #none #f ())".into()));
     });

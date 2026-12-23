@@ -88,10 +88,11 @@ pub mod objects {
     pub struct WasmJump {
         /// A [`crate::JumpKind`].
         kind: u32,
-        /// The continuation to throw to, or the raised value.
+        /// The continuation to throw to, the raised value, or the finalizers that have not run yet.
         target: Value,
         /// The value that the jump delivers: one value, or `VALUES` with the list in `list`.
         delivered: Value,
+        /// For finalizers, the list of their arguments. The delivered `VALUES` are those after the first.
         list: Value,
     }
 
@@ -117,6 +118,9 @@ pub mod objects {
         one_shot: u32,
         /// While waiting for a host call in a nested coroutine, the direct child coroutine in the waiting chain, or `#f`.
         waiting: Value,
+        /// The list of the procedures of `co/finally`, the last one added first. For a coroutine that ended with this one, an
+        /// item is a pair of the procedure and the list of its arguments.
+        finalizers: Value,
     }
     }
 }
@@ -350,6 +354,14 @@ records! {
     pub struct RootsWindow as "roots" {
         pub base: u32,
         pub len: u32,
+    }
+
+    /// The record at `gc_external_marks()`: the address of the bits of the host's indexes, the number of indexes that have one, and the count of full
+    /// collections that have marked. The constants from [`EXTERNAL_MARKS_BASE`] on document its fields.
+    pub struct ExternalMarksWindow as "external_marks" {
+        pub base: u32,
+        pub len: u32,
+        pub cycles: u32,
     }
 
     /// The record at `gc_scratch_window()`: the address of the scratch buffer and its length in bytes.
@@ -772,6 +784,10 @@ pub enum JumpKind {
     Raise = 1,
     /// Finishes closing (or resetting) a coroutine once all its `after` winders have run.
     Close = 2,
+    /// Calls the finalizers of a coroutine that ended, one after the other, then delivers the value.
+    Finalize = 3,
+    /// Calls the finalizers as [`JumpKind::Finalize`] does, then raises the value.
+    FinalizeRaise = 4,
 }
 
 /// The status that a run returns with `ERROR_SENTINEL` when compiled code ran out of work and paused: its records stay,
@@ -791,6 +807,15 @@ pub const STATUS_HOST_YIELDED: i32 = 13;
 /// them against its `RootWindow` when it is built for wasm32.
 pub const ROOTS_BASE: u32 = std::mem::offset_of!(RootsWindow, base) as u32;
 pub const ROOTS_LEN: u32 = std::mem::offset_of!(RootsWindow, len) as u32;
+
+/// Byte offsets in the record `external_marks`, the three `u32`s at `gc_external_marks()`. See
+/// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.5. The runtime asserts them against its `MarkWindow` when
+/// it is built for wasm32.
+pub const EXTERNAL_MARKS_BASE: u32 = std::mem::offset_of!(ExternalMarksWindow, base) as u32;
+pub const EXTERNAL_MARKS_LEN: u32 = std::mem::offset_of!(ExternalMarksWindow, len) as u32;
+pub const EXTERNAL_MARKS_CYCLES: u32 = std::mem::offset_of!(ExternalMarksWindow, cycles) as u32;
+/// The bit of an external's kind which says that its number is an index.
+pub const EXTERNAL_INDEXED: u32 = ragwort_common_types::external::ExternalRef::INDEXED;
 
 /// Byte offsets in the scratch window, the two `u32`s at `gc_scratch_window()`. See `docs/wasm-abi/exports.md`, section 5.4. The
 /// runtime asserts them against its `ScratchWindow` when it is built for wasm32.
@@ -1079,6 +1104,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_code.returned", HOST_CODE_RETURNED);
     facts.add("host_code.raised", HOST_CODE_RAISED);
     facts.add("host_code.yielded", HOST_CODE_YIELDED);
+    facts.add("external.indexed", EXTERNAL_INDEXED);
     facts.add("host_decl.items", HOST_DECL_ITEMS);
     facts.add("host_arity.exactly", HOST_ARITY_EXACTLY);
     facts.add("host_arity.range", HOST_ARITY_RANGE);

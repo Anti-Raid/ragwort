@@ -75,7 +75,7 @@ fn called<'gc>(ended: Ended) -> Result<Called<'gc>, i32> {
 /// Only code inside [`released`] may call it.
 pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -> Result<Called<'gc>, i32> {
     let body = link(program.to_bits(), module.to_bits())?;
-    called(host_code(HOST_CODE_CALL, body, u64::from(coroutines::records::entry_of_none(body)?))?)
+    called(host_code(HOST_CODE_CALL, body, Value::NULL.to_bits())?)
 }
 
 /// Links `program` with `module` and returns the closure of its body, which takes no arguments. From outside [`released`] this may
@@ -125,10 +125,11 @@ fn report_run(made: Result<u64, i32>) -> u64 {
     report_u64(made)
 }
 
-/// Calls `procedure` with no arguments on the running stack, the main one if no compiled code runs, and returns how that ended as
-/// `run` does. The code cannot yield there. Fails with `ERR_TYPE` unless `procedure` is a closure that takes no parameters.
-pub fn run_procedure(procedure: u64) -> u64 {
-    report_run(coroutines::records::entry_of_none(procedure).and_then(|entry| run(HOST_CODE_CALL, procedure, u64::from(entry))))
+/// Calls `procedure` with the items of the list `arguments` on the running stack, the main one if no compiled code runs, and returns
+/// how that ended as `run` does. The code cannot yield there. A value that is no procedure, or one that does not take that many
+/// arguments, raises. Fails with `ERR_TYPE` if `arguments` is no proper list.
+pub fn run_procedure(procedure: u64, arguments: u64) -> u64 {
+    report_run(coroutines::check_list(arguments).and_then(|()| run(HOST_CODE_CALL, procedure, arguments)))
 }
 
 /// Resumes coroutine `co` with the items of the list `values`, the arguments of its procedure if it is new, and runs it until it

@@ -1,4 +1,4 @@
-//! Tables and vectors that the host keeps, as programs see them.
+//! Tables, vectors and strings that the host keeps, as programs see them.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -6,13 +6,13 @@ use std::rc::Rc;
 
 use ragwort_wasm_engine::layout::{
     HOST_OBJECT_OP_TABLE_GET, HOST_OBJECT_OP_TABLE_LEN, HOST_OBJECT_OP_TABLE_SET, HOST_OBJECT_OP_TAKE_TEXT,
-    HOST_OBJECT_OP_VECTOR_GET, STATUS_IMMUTABLE, STATUS_INVALID_ARG, STATUS_TYPE,
+    HOST_OBJECT_OP_STRING_TEXT, HOST_OBJECT_OP_VECTOR_GET, STATUS_IMMUTABLE, STATUS_INVALID_ARG, STATUS_TYPE,
 };
 
 use super::support::{FUEL, Loader};
 use crate::host::base::{Export, Slot};
 use crate::host::{
-    ExternalTable, ExternalValue, ExternalVector, Externals, Fault, Host, Loaded, PlainValue, PrintMode, Refused, Resumed, Root,
+    EXTERNAL_TEXT, ExternalTable, ExternalValue, ExternalVector, Externals, Fault, Host, Loaded, PlainValue, PrintMode, Refused, Resumed, Root,
 };
 
 const HEAP: u32 = 48 << 20;
@@ -315,8 +315,35 @@ impl Programs {
         host.root_slot(slot).expect("room")
     }
 
+    fn string<T: AsRef<str> + 'static>(&mut self, text: T) -> Root {
+        let mut step = self.loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        let slot = host.push_external_string(text).expect("room");
+        host.root_slot(slot).expect("room")
+    }
+
+    /// Returns the text of the string `it`, as the host reads it.
+    fn text(&mut self, it: &Root) -> String {
+        let mut step = self.loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        let slot = host.push_root(it).expect("room");
+        host.read_string(slot).expect("a string")
+    }
+
     /// Runs `body`, and returns its value or the message of what it raised as text.
     fn run(&mut self, it: &Root, body: &str) -> String {
+        match self.try_run(it, body).expect("the program runs") {
+            Resumed::Returned(values) => self.loader.print(&values, PrintMode::Write),
+            Resumed::Yielded(_) => panic!("the program yielded twice"),
+            Resumed::Raised(raised) => {
+                let report = self.loader.report(&raised);
+                report.lines().next().unwrap_or_default().to_string()
+            }
+        }
+    }
+
+    /// Runs `body`, in which `it` is the value at `it`.
+    fn try_run(&mut self, it: &Root, body: &str) -> Result<Resumed, Fault> {
         let co = {
             let mut step = self.loader.runtime.step().expect("a step");
             step.host().expect("memory").new_coroutine().expect("room")
@@ -328,20 +355,10 @@ impl Programs {
             Loaded::Failed(error) => panic!("{}", self.loader.problem(&error)),
             _ => panic!("the program did not ask for its value"),
         }
-        let ended = {
-            let mut step = self.loader.runtime.step().expect("a step");
-            let mut host = step.host().expect("memory");
-            host.set_fuel(FUEL).expect("a running runtime");
-            host.resume(&co, &[it]).expect("the program runs")
-        };
-        match ended {
-            Resumed::Returned(values) => self.loader.print(&values, PrintMode::Write),
-            Resumed::Yielded(_) => panic!("the program yielded twice"),
-            Resumed::Raised(raised) => {
-                let report = self.loader.report(&raised);
-                report.lines().next().unwrap_or_default().to_string()
-            }
-        }
+        let mut step = self.loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        host.set_fuel(FUEL).expect("a running runtime");
+        host.resume(&co, &[it])
     }
 }
 
@@ -465,6 +482,121 @@ fn the_host_s_data_is_dropped_after_its_table_is_collected() {
     assert_eq!((programs.loader.runtime.externals(), counts.dropped.get()), (0, 4));
 }
 
+/// A text that counts how often it is read, and that a test can change.
+struct Page {
+    text: Rc<RefCell<&'static str>>,
+    counts: Rc<Counts>,
+}
+
+impl AsRef<str> for Page {
+    fn as_ref(&self) -> &str {
+        self.counts.wrote();
+        *self.text.borrow()
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.counts.dropped.set(self.counts.dropped.get() + 1);
+    }
+}
+
+const ASCII: &str = "The quick brown fox jumps over the lazy dog, and then it does the same thing once more for the other dog. After that, both of them sleep.";
+const MIXED: &str = "Zwölf Boxkämpfer jagen Viktor quer über den großen Sylter Deich – und dann noch einmal zurück. Danach trinken alle Tee und erzählen von früher. 🥊🥊";
+
+#[test]
+fn a_program_reads_an_external_string_when_it_needs_the_characters() {
+    let mut programs = Programs::new();
+    for text in [ASCII, MIXED] {
+        let counts = Rc::new(Counts::default());
+        let page = programs.string(Page { text: Rc::new(RefCell::new(text)), counts: Rc::clone(&counts) });
+        // Making it reads the text once, for its length.
+        assert_eq!(counts.writes.get(), 1);
+        let lengths = format!("(({} {} #t #t))", text.chars().count(), text.len());
+        let asked = "(list (string-length it) (string-byte-length it) (string? it) (eq? it (vector-ref (vector it) 0)))";
+        assert_eq!(programs.run(&page, asked), lengths);
+        assert_eq!(counts.writes.get(), 1);
+        // The runtime takes the text once.
+        let source = format!("(list (equal? it \"{text}\") (string-append (string-upcase (substring it 0 3)) \"!\") (string-contains? it \"dog\"))");
+        let first: String = text.chars().take(3).collect();
+        let found = if text.contains("dog") { "#t" } else { "#f" };
+        assert_eq!(programs.run(&page, &source), format!("((#t \"{}!\" {found}))", first.to_uppercase()));
+        assert_eq!(programs.run(&page, "(string-ref it 1)"), format!("(#\\{})", text.chars().nth(1).expect("a character")));
+        assert_eq!(counts.writes.get(), 2);
+        // It is an equal key to a string of the arena with this text.
+        assert_eq!(programs.run(&page, &format!("(table-ref (table it 5) \"{text}\")")), "(5)");
+    }
+}
+
+#[test]
+fn the_host_reads_its_own_text_without_the_runtime() {
+    let mut programs = Programs::new();
+    let text: Rc<str> = MIXED.into();
+    let page = programs.string(Rc::clone(&text));
+    assert_eq!(programs.text(&page), MIXED);
+    assert_eq!(Rc::strong_count(&text), 2);
+    // A part of it that a program made, of a text whose parts share it.
+    let counts = Rc::new(Counts::default());
+    let page = programs.string(Page { text: Rc::new(RefCell::new(ASCII)), counts: Rc::clone(&counts) });
+    let Ok(Resumed::Returned(parts)) = programs.try_run(&page, "(substring it 4 90)") else { panic!("no value") };
+    let before = counts.writes.get();
+    let mut step = programs.loader.runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let parts = host.push_root(&parts).expect("room");
+    for _ in 0..2 {
+        assert_eq!(host.read_strings(parts).expect("strings"), [&ASCII[4..90]]);
+    }
+    // The host read its own text each time. The runtime would have asked for it once.
+    assert_eq!(counts.writes.get(), before + 2);
+}
+
+#[test]
+fn a_short_text_is_copied_at_once() {
+    let mut programs = Programs::new();
+    let counts = Rc::new(Counts::default());
+    for text in ["", "short", &ASCII[..EXTERNAL_TEXT - 1]] {
+        let page = programs.string(Page { text: Rc::new(RefCell::new(text)), counts: Rc::clone(&counts) });
+        assert_eq!(programs.loader.runtime.externals(), 0);
+        assert_eq!(programs.text(&page), text);
+    }
+    assert_eq!(counts.dropped.get(), 3);
+    programs.string(&ASCII[..EXTERNAL_TEXT]);
+    assert_eq!(programs.loader.runtime.externals(), 1);
+}
+
+#[test]
+fn the_text_is_dropped_after_its_last_part_is_collected() {
+    let mut programs = Programs::new();
+    let counts = Rc::new(Counts::default());
+    let page = programs.string(Page { text: Rc::new(RefCell::new(ASCII)), counts: Rc::clone(&counts) });
+    programs.loader.runtime.collect().expect("a collection");
+    assert_eq!((programs.loader.runtime.externals(), counts.dropped.get()), (1, 0));
+    assert_eq!(programs.text(&page), ASCII);
+    drop(page);
+    programs.loader.runtime.collect().expect("a collection");
+    assert_eq!((programs.loader.runtime.externals(), counts.dropped.get()), (0, 1));
+    // One that the arena has no room for goes too.
+    let mut step = programs.loader.runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    assert_eq!(host.push_external_string("x".repeat(HEAP as usize)), Err(Fault::OutOfMemory));
+    host.clear_externals().expect("a running runtime");
+    drop(step);
+    assert_eq!(programs.loader.runtime.externals(), 0);
+}
+
+/// The embedder broke the contract. The run fails, and the runtime goes on.
+#[test]
+fn a_text_that_changed_fails_the_run_that_reads_it() {
+    let mut programs = Programs::new();
+    for changed in ["shorter", MIXED] {
+        let text = Rc::new(RefCell::new(ASCII));
+        let page = programs.string(Page { text: Rc::clone(&text), counts: Rc::default() });
+        *text.borrow_mut() = changed;
+        assert_eq!(programs.try_run(&page, "(string-upcase it)").err(), Some(Fault::Malformed));
+        assert_eq!(programs.run(&page, "(string-length it)"), format!("({})", ASCII.len()));
+    }
+}
+
 #[test]
 fn an_external_object_that_cannot_be_made_is_dropped() {
     let mut programs = Programs::new();
@@ -508,6 +640,7 @@ fn a_question_that_makes_no_sense_gets_an_error() {
             assert_eq!(host.externals.ask(&mut memory, HOST_OBJECT_OP_TABLE_GET, handle, exchange), invalid);
         }
         assert_eq!(host.externals.ask(&mut memory, HOST_OBJECT_OP_TAKE_TEXT, handle, u32::MAX), invalid);
+        assert_eq!(host.externals.ask(&mut memory, HOST_OBJECT_OP_STRING_TEXT, handle, 0), wrong_type);
         assert_eq!(host.externals.ask(&mut memory, 99, handle, 0), invalid);
         handle
     };

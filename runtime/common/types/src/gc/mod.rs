@@ -175,11 +175,13 @@ pub mod raw;
 mod root;
 pub mod slot;
 mod scratch;
+pub mod host_marks;
 mod stack;
 pub mod table;
 mod vec;
 
 use frozen::FrozenTable;
+use host_marks::{HostMarks, INDEXED, MarkWindow};
 pub use frozen::FrozenRef;
 use budget::Budget;
 pub use budget::Charge;
@@ -505,6 +507,8 @@ pub struct Desc {
     /// Bitmask of ephemeron key fields (the value is in the immediately following field).
     /// Values stay alive only while their key is otherwise reachable; dead pairs become `Value::BROKEN`.
     pub ephemerons: u64,
+    /// Bitmask of [`slot::Indexed`] fields. The next field is an index if the word has the bit [`INDEXED`].
+    pub indexed: u64,
     pub items: Items,
     /// Optional fixed type ID (assigned by `objects!` for constant-time type checks; otherwise assigned dynamically per arena).
     pub number: Option<u16>,
@@ -523,6 +527,7 @@ impl Desc {
             weaks: 0,
             frozen: 0,
             ephemerons: 0,
+            indexed: 0,
             items: Items::None,
             number: None,
             traces: false,
@@ -548,6 +553,7 @@ impl Desc {
                 Role::Weak => desc.weaks |= bit,
                 Role::Host => desc.hosts |= bit,
                 Role::Frozen => desc.frozen |= bit,
+                Role::Indexed => desc.indexed |= bit,
                 Role::Ephemeron => {
                     desc.ephemerons |= bit;
                     desc.fields += 1;
@@ -584,6 +590,8 @@ impl Desc {
             Role::Host
         } else if self.frozen & bit != 0 {
             Role::Frozen
+        } else if self.indexed & bit != 0 {
+            Role::Indexed
         } else if self.ephemerons & bit != 0 && field + 1 < self.fields as usize {
             Role::Ephemeron
         } else if self.ephemerons & (bit | prev) != 0 {
@@ -631,7 +639,7 @@ impl Desc {
     }
 
     const fn find_traces(&self) -> bool {
-        self.values | self.members | self.hosts | self.weaks | self.frozen != 0
+        self.values | self.members | self.hosts | self.weaks | self.frozen | self.indexed != 0
             || self.has_ephemerons()
             || matches!(self.items, Items::Values | Items::Members | Items::Weaks)
     }
@@ -1820,6 +1828,7 @@ struct Meta {
     /// Dead host values queued for deferred dropping outside the collector.
     dead_hosts: RefCell<Vec<Box<dyn Any>>>,
     frozen: FrozenTable,
+    host_marks: HostMarks,
     work: RefCell<Work>,
     /// Last charged byte total for out-of-region collector tables and work lists.
     tables: Cell<usize>,
@@ -1879,6 +1888,11 @@ struct Meta {
     hint_deaths: Cell<u64>,
     /// Bytes charged for live host values.
     host_bytes: Cell<usize>,
+    /// Bytes that the host reported with [`Mutation::charge_outer`], against the budget and only for pacing.
+    outer_charged: Cell<usize>,
+    outer_paced: Cell<usize>,
+    /// `paced_bytes()` when the last major cycle ended, less the outer bytes given back since. It sets the threshold.
+    settled: Cell<usize>,
     /// Minimum starting generation for newly appended host slots (exceeds all truncated slots so stale refs never alias).
     host_floor: Cell<u32>,
 }
@@ -1906,10 +1920,28 @@ impl Meta {
         self.marking.set(u64::from(phase == Phase::Marking));
     }
 
-    /// Returns the heap size tracked for GC pacing: occupied pages plus live host and old frozen bytes
-    /// (since only major collections reclaim host and old frozen values).
+    /// Returns the heap size tracked for GC pacing: occupied pages plus live host, old frozen and outer bytes
+    /// (since only major collections reclaim them).
     fn paced_bytes(&self) -> usize {
+        self.inner_bytes() + self.outer_bytes()
+    }
+
+    /// Returns the part of [`Meta::paced_bytes`] that the arena itself holds.
+    fn inner_bytes(&self) -> usize {
         self.occupied.get() * PAGE * 8 + self.host_bytes.get() + self.frozen.live()
+    }
+
+    /// Returns the bytes that the host reported for what its externals keep alive.
+    fn outer_bytes(&self) -> usize {
+        self.outer_charged.get() + self.outer_paced.get()
+    }
+
+    /// Sets the size at which the next major cycle starts from [`Meta::settled`]: twice that size, but no more than half of what
+    /// the budget still has. Bytes that are only paced take nothing from the budget.
+    fn set_threshold(&self) {
+        let size = self.settled.get();
+        let left = self.budget.limit().saturating_sub(size.saturating_sub(self.outer_paced.get()));
+        self.threshold.set(size.saturating_mul(2).max(MIN_THRESHOLD).min(size.saturating_add(left / 2)));
     }
 
     /// Resizes the nursery to match post-GC live size (clamped to `[MIN_NURSERY, nursery_cap]`,
@@ -1917,7 +1949,7 @@ impl Meta {
     fn size_nursery(&self) {
         if !self.nursery_fixed.get() {
             let floor = MIN_NURSERY.min(self.nursery_cap);
-            self.nursery.set(self.paced_bytes().next_multiple_of(PAGE * 8).clamp(floor, self.nursery_cap));
+            self.nursery.set(self.inner_bytes().next_multiple_of(PAGE * 8).clamp(floor, self.nursery_cap));
         }
     }
 
@@ -1973,9 +2005,9 @@ impl Meta {
         self.room() <= self.cycle_work() / MAX_PACE + MIN_SLICE
     }
 
-    /// Returns total bytes allocated in young objects/frozen values plus live host values.
+    /// Returns total bytes allocated in young objects/frozen values plus live host values and outer bytes.
     fn made(&self) -> usize {
-        self.young_bytes() + self.host_bytes.get()
+        self.young_bytes() + self.host_bytes.get() + self.outer_bytes()
     }
 
     /// Sets up a step that is not nested: its allowance and its counts.
@@ -2023,6 +2055,8 @@ fn shrink<T>(table: &mut Vec<T>) {
         table.shrink_to(2 * table.len() + 16);
     }
 }
+/// The most outer bytes that are only paced. The limit keeps sums of sizes in range on wasm32.
+const MAX_PACED: usize = usize::MAX / 4;
 /// The bytes charged for a committed page: its words and its `Page` record.
 const PAGE_COST: usize = (PAGE + PAGE_WORDS) * 8;
 
@@ -2164,8 +2198,12 @@ impl Arena {
             free_hosts: RefCell::new(Vec::new()),
             dead_hosts: RefCell::new(Vec::new()),
             host_bytes: Cell::new(0),
+            outer_charged: Cell::new(0),
+            outer_paced: Cell::new(0),
+            settled: Cell::new(0),
             host_floor: Cell::new(0),
             frozen: FrozenTable::new(limit),
+            host_marks: HostMarks::new(),
             work: RefCell::new(Work::default()),
             tables: Cell::new(0),
             stress: Cell::new(None),
@@ -2626,6 +2664,16 @@ impl Arena {
         (table.as_ptr() as usize, table.len())
     }
 
+    /// Returns the window of the bits of the host's indexes (see [`host_marks`]). Its address stays the same for the arena's life.
+    pub fn mark_window(&self) -> &MarkWindow {
+        self.meta.host_marks.window()
+    }
+
+    /// Returns whether the bit of `index` is set.
+    pub fn is_index_marked(&self, index: u64) -> bool {
+        self.meta.host_marks.is_marked(index)
+    }
+
     /// Returns the address of the `u64` that holds the work left of the allowance. Compiled code counts its own work down
     /// there, so it and [`Mutation::spend_work`] share one allowance. The address stays the same for the arena's life.
     pub fn work_addr(&self) -> usize {
@@ -2944,6 +2992,57 @@ impl<'gc> Mutation<'gc> {
         *table = grown.into_boxed_slice();
         meta.budget.refund(old * 8);
         Ok(())
+    }
+
+    /// Reports `bytes` that the host holds outside the arena until a collection frees something, such as what an external names. They
+    /// make the next major cycle start sooner. With `against_budget` they also take room from the budget, and the call fails if there
+    /// is not enough. Such a failure does not fail the step.
+    pub fn charge_outer(&self, bytes: usize, against_budget: bool) -> Result<(), OutOfMemory> {
+        let meta = self.heap.m;
+        if against_budget {
+            if bytes > meta.budget.limit().saturating_sub(meta.budget.used()) {
+                return Err(OutOfMemory);
+            }
+            meta.budget.charge(bytes)?;
+            meta.outer_charged.set(meta.outer_charged.get() + bytes);
+        } else {
+            meta.outer_paced.set(meta.outer_paced.get().saturating_add(bytes).min(MAX_PACED));
+        }
+        Ok(())
+    }
+
+    /// Gives back `bytes` that [`Mutation::charge_outer`] took with the same `against_budget`, or all of them if they are fewer.
+    pub fn refund_outer(&self, bytes: usize, against_budget: bool) {
+        let meta = self.heap.m;
+        let held = if against_budget {
+            &meta.outer_charged
+        } else {
+            &meta.outer_paced
+        };
+        let bytes = bytes.min(held.get());
+        held.set(held.get() - bytes);
+        if against_budget {
+            meta.budget.refund(bytes);
+        }
+        // `made` fell, so what the step has left stays the same only if its limits fall too.
+        meta.step_start.set(meta.step_start.get().saturating_sub(bytes));
+        meta.step_end.set(meta.step_end.get().saturating_sub(bytes));
+        // The last cycle still counted these bytes: the host learns only from its marks that they are free.
+        meta.settled.set(meta.settled.get().saturating_sub(bytes));
+        if meta.phase.get() == Phase::Idle {
+            meta.set_threshold();
+        }
+    }
+
+    /// Makes room for the bits of at least `count` indexes. See [`host_marks`].
+    pub fn grow_marks(&self, count: usize) -> Result<(), OutOfMemory> {
+        let meta = self.heap.m;
+        meta.host_marks.grow(&meta.budget, count)
+    }
+
+    /// Sets the bit of `index`, for a new object that names it. Returns `false` if the index has no bit.
+    pub fn mark_index(&self, index: u64) -> bool {
+        self.heap.m.host_marks.mark(index)
     }
 
     /// Returns the arena's default printer value set by [`Mutation::set_printer`], or `()` if unset.
@@ -3994,6 +4093,7 @@ impl<'a> Heap<'a> {
         }
         meta.hosts.borrow_mut().iter_mut().for_each(|host| host.marked = false);
         meta.frozen.clear_marks();
+        meta.host_marks.clear();
         meta.evacuating.set(evacuating);
         meta.to_cursor.set(0);
         meta.to_end.set(0);
@@ -4080,6 +4180,7 @@ impl<'a> Heap<'a> {
             meta.evacuations.set(meta.evacuations.get() + 1);
         }
         meta.frozen.sweep_all(&meta.budget, meta.in_step.get());
+        meta.host_marks.finish();
         self.sweep_hosts();
         for (index, page) in self.pages(0..meta.used.get()).enumerate() {
             self.clear_cards(index);
@@ -4137,9 +4238,8 @@ impl<'a> Heap<'a> {
             occupied += usize::from(page.counted().get());
         }
         meta.occupied.set(occupied);
-        let size = meta.paced_bytes();
-        let limit = meta.budget.limit();
-        meta.threshold.set((size * 2).max(MIN_THRESHOLD).min(size + limit.saturating_sub(size) / 2));
+        meta.settled.set(meta.paced_bytes());
+        meta.set_threshold();
         meta.size_nursery();
         meta.last_work.set(meta.cycle_work.get());
         let cramped = if meta.short_of_room() {
@@ -4450,6 +4550,16 @@ impl<'a> Heap<'a> {
         while bits != 0 {
             if let Some(slot) = fields.get(bits.trailing_zeros() as usize) {
                 self.m.frozen.mark(slot.get());
+            }
+            bits &= bits - 1;
+        }
+        let mut bits = desc.indexed;
+        while bits != 0 {
+            let field = bits.trailing_zeros() as usize;
+            if let (Some(kind), Some(index)) = (fields.get(field), fields.get(field + 1))
+                && kind.get() as u32 & INDEXED != 0
+            {
+                self.m.host_marks.mark(index.get());
             }
             bits &= bits - 1;
         }

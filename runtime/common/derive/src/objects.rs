@@ -157,7 +157,7 @@ impl Parse for Field {
 
 fn slot(ty: &Type) -> syn::Result<Slot> {
     fn err(ty: &Type) -> Error {
-        let kinds = "Value, Member<T>, Weak<T>, Tagged, Host<T>, AnyHost, Frozen<T>, Ephemeron, u64, i64, u32, f64 or bool";
+        let kinds = "Value, Member<T>, Weak<T>, Tagged, Host<T>, AnyHost, Frozen<T>, Indexed, Ephemeron, u64, i64, u32, f64 or bool";
         Error::new_spanned(ty, format!("expected {kinds}"))
     }
     let krate = krate();
@@ -180,6 +180,10 @@ fn slot(ty: &Type) -> syn::Result<Slot> {
         ("Value", None) => Slot::new(quote!(#krate::slot::Value), value.clone(), value, Class::Value),
         ("u64" | "i64" | "u32" | "f64" | "bool", None) => {
             Slot::new(quote!(#krate::slot::#ident), quote!(::core::primitive::#ident), quote!(::core::primitive::#ident), Class::Word)
+        }
+        ("Indexed", None) => {
+            let word = quote!(::core::primitive::u32);
+            Slot::new(quote!(#krate::slot::Indexed), word.clone(), word, Class::Word)
         }
         ("Member" | "Weak", Some(inner)) => {
             let out = quote!(::core::option::Option<#krate::Gc<'gc, #inner>>);

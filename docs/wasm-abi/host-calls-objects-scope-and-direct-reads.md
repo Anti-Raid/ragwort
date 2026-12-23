@@ -2,13 +2,39 @@
 
 Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those of the index.
 
-### 4.5 Host external handles
+### 4.5 Externals
 
-`gc_make_external(kind_id, handle)` wraps a `(kind_id: u32, handle: u64)` pair in an `ExternalRef` with by-value equality (two externals with the same `kind_id` and `handle` are `equal?` and hash identically as table keys).
+An external is a token that the host gives to a program. It holds a kind, a `u32`, and a number, a `u64`, and only the host knows what they mean. A program can pass it around, store it and hand it back, but cannot make one. Two externals with the same kind and number are `equal?` and the same key of a table. `(external-kind x)` gives a program the kind.
 
-- **Do not use `0` as a handle**: `gc_dead_handle()` returns `0` to mean "queue empty".
-- When the GC collects an unreachable external, its `handle` is pushed onto an internal FIFO queue. The host drains it after collections by calling `gc_dead_handle()` until it returns `0`. The handles of host tables and vectors (4.10) go on the same queue, so the host numbers them apart from these.
-- `gc_reset()` clears the dead-handle queue.
+The number is one of two things:
+
+- **Plain data**, such as an id. The runtime keeps nothing else for it, and the host needs to do nothing when it is collected.
+- **An index** in a list that the host keeps, if the kind has the bit `external.indexed` (bit 31). Then the runtime tells the host which indexes are still in use.
+
+**Marks.** The runtime keeps one bit for each index. `gc_external_marks()` gives the address of the record `external_marks`, whose address stays the same until `gc_init` or `gc_reset`:
+
+| Byte offset | Field | Wasm type | Meaning |
+| --- | --- | --- | --- |
+| `+0` | `base` | `u32` | Byte address of the bits. The bit of index `n` is bit `n % 8` of the byte at `base + n / 8`. |
+| `+4` | `len` | `u32` | Number of indexes that have a bit. |
+| `+8` | `cycles` | `u32` | Counts the full collections that have marked. It wraps around. |
+
+A full collection clears the bits when it starts to mark, and sets the bit of each index that a live external names. Whoever makes an external sets the bit of its index: `gc_make_external` does it, and so does a host that writes the external in memory (4.7). So a host finds its free indexes like this, with no call:
+
+1. If `cycles` is what it was the last time, nothing is new.
+2. If the marking flag at `gc_marking_addr()` is not `0`, a collection is marking, and a bit that is not set says nothing yet. Try again later.
+3. Otherwise each index that the host uses and whose bit is not set is free. The host drops what it kept there and may use the index again.
+
+A new runtime has no bits. `gc_grow_external_marks(len)` makes room for at least `len` indexes, and at least twice as many as before. It moves the bits, so read `base` again after it. The bits count against the arena's budget.
+
+**What an external keeps alive.** The runtime sees only the token, not the data behind it. `gch_charge(bytes, against_heap)` tells it how many bytes that is, and with negative `bytes` that the host has dropped them:
+
+- Reported bytes make the next full collection come sooner, as the arena's own data does. With `against_heap` `0` they do nothing else, and the call cannot run out of memory.
+- With `against_heap` `1` they also count against the arena's limit. If they do not fit, the runtime runs a full collection and the call fails with `ERR_OUT_OF_MEMORY`. The host then drops what that collection freed, gives those bytes back and calls again.
+
+The host gives bytes back with the same `against_heap`. A host that makes many externals should report a few bytes for each, also if there is little behind them. Otherwise a program that makes them in a loop starts no full collection, and the host's list grows. The reports can be gathered: `ragwort` counts 128 bytes for each and reports every 8 KB.
+
+`gc_dead_handle` is not for externals. It gives back the handles of host tables, vectors and strings (4.10).
 
 ### 4.9 Host calls
 
@@ -99,7 +125,7 @@ The result buffer holds 256 bytes. When the result's text is longer, the host ke
 
 The import runs inside the export's mutation. The export asks for room (4.2) before the access and never after it. If making the result still runs out of memory, the runtime collects and asks once more, so the host may see a read twice. It never sees a set, a delete or a clear twice: an export that runs out of memory after one of those fails with `ERR_OUT_OF_MEMORY`. Making a result spends the length of its text in work, and the arena counts the cache. A failed question fails the export with its status. The host must answer without calling back into the runtime.
 
-In `ragwort::host`, an `ExternalTable` or `ExternalVector` is such an object. `Host::make_external_table` makes no table with a shape, so it answers `TABLE_GET_AT` with `2`, and it makes no host strings.
+In `ragwort::host`, an `ExternalTable` or `ExternalVector` is such an object. `Host::make_external_table` makes no table with a shape, so it answers `TABLE_GET_AT` with `2`. `Host::make_external_string` makes a host string.
 
 **Host strings.** `gc_make_host_string(handle, bytes, chars)` makes a string of the host's text `handle`, which has `bytes` UTF-8 bytes and `chars` characters, without reading it. The arena counts `bytes` for it, and the runtime takes the handle as for a table. The length, the byte length, `eq?`, storing it and passing it on read no text, and neither does a substring of an ASCII text that is long enough to share it. The first operation that needs the characters, such as `equal?`, a search, hashing it as a table key, interning it or printing it, reads the whole text once with `STRING_TEXT` and keeps it. The read checks that the host wrote exactly `bytes` bytes of UTF-8 with `chars` characters. Otherwise it fails with `ERR_INVALID_ARG`, as does every later operation that reads the text. The string keeps its lengths, and what an operation keeps of it, such as its hash, is that of text of the same lengths. The export that read the text pays its length in work when it ends. `gc_string_host_text(s)` gives the handle of the host's text that `s` is a part of and leaves the part's byte range in the area at `gc_host_text_addr()`: the start, a `u32`, at `HOST_TEXT_START` (`+0`) and the length, a `u32`, at `HOST_TEXT_LEN` (`+4`). So the host reads its own text with one export call and no read into the runtime. The string also holds the handle in a field, so a host may find it with no export call (4.14).
 
@@ -134,6 +160,7 @@ Every read checks that the header's type number is `L.number` and that each word
 | Type of an object | The type number in the reference, `(bits >> type_shift) & type_mask`, against the `number` of a layout, such as `box.number`, `struct.number` or `wasm_closure.number` | None |
 | Shape test | Of layout `shape` | None |
 | Closure | Fields `wasm_closure.func_idx` and `wasm_closure.arity` (4.16) of a `wasm_closure`; the item count is the number of upvalues, and item `i` is upvalue `i`. A `wasm_case_closure` holds its upvalues the same way | None |
+| External | Fields `external.kind` and `external.number` (4.5) | None |
 | Coroutine's state | Field `wasm_coroutine.state` of a `wasm_coroutine` (4.4) | None |
 | Root slot | The word at `base + 8 * index`, with `base` from the `RootWindow` (4.11) | None |
 | Inline flonum | From its bits, by the `flonum.*` facts below. Making one from an `f64` needs no export either | `gc_as_flonum`, `gc_flonum` |
@@ -162,4 +189,4 @@ Every read checks that the header's type number is `L.number` and that each word
 
 **Short strings.** A string of at most 7 bytes of UTF-8 is always an inline string, so a host makes one without an export: the bytes, little-endian, shifted left by `inline_string.bytes_shift`, with the byte count shifted left by `inline_string.len_shift` and `inline_string_tag` in the bits below. The unused bytes are zero. Longer strings come from `gc_string_from_scratch` (5.4): the arena holds each text of up to 512 bytes once, as a flat string, so the runtime looks for it first. A longer text is kept outside the arena.
 
-The text of a view without a host handle is outside the arena, out of the host's reach: `gc_string_to_scratch` copies it. Writes, allocations, hash-table lookups and the host references of `gc_make_external` stay exports.
+The text of a view without a host handle is outside the arena, out of the host's reach: `gc_string_to_scratch` copies it. Writes, allocations, and hash-table lookups stay exports, but for the allocations of 4.7.

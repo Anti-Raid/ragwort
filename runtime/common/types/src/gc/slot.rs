@@ -27,6 +27,10 @@ pub struct AnyHost;
 /// A field that holds a frozen value: a write-once `T` stored outside the region, read as `&'gc T`.
 pub struct Frozen<T>(PhantomData<fn() -> T>);
 
+/// A field that holds a `u32`. If it has the bit [`INDEXED`](super::host_marks::INDEXED), the next field is an index in a list of the host,
+/// which the collector marks. See [`super::host_marks`].
+pub struct Indexed;
+
 /// A field that holds a key and a value, in two words. The value is kept alive only while the key is reachable in some
 /// other way. Once the key dies, the field reads as `None`.
 pub struct Ephemeron;
@@ -81,6 +85,7 @@ pub enum Role {
     Weak,
     Host,
     Frozen,
+    Indexed,
     Ephemeron,
 }
 
@@ -200,6 +205,30 @@ words! {
     u32: |word| word as u32, |value| u64::from(value);
     f64: |word| f64::from_bits(word), |value| value.to_bits();
     bool: |word| word != 0, |value| u64::from(value);
+}
+
+impl sealed::Sealed for Indexed {}
+
+impl Slot for Indexed {
+    const ROLE: Role = Role::Indexed;
+    const TYPE: FieldType = <u32 as Slot>::TYPE;
+    type Out<'gc> = u32;
+    type In<'gc> = u32;
+
+    #[inline]
+    fn get<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize) -> u32 {
+        <u32 as Slot>::get(gc, mc, field)
+    }
+
+    #[inline]
+    fn set<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize, value: u32) {
+        <u32 as Slot>::set(gc, mc, field, value);
+    }
+
+    #[inline]
+    fn init(value: u32, words: &mut [u64]) {
+        <u32 as Slot>::init(value, words);
+    }
 }
 
 impl sealed::Sealed for Value {}

@@ -2,7 +2,7 @@
 
 use ragwort_wasm_engine::layout::{COROUTINE_STATE_SUSPENDED, COROUTINE_STATE_WAITING, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID};
 
-use crate::host::base::{Export, Slot, Word, objects};
+use crate::host::base::{Export, Kind, Slot, Word, objects};
 use crate::host::{Fault, Host, Root};
 
 /// How a run of a coroutine ended.
@@ -97,18 +97,51 @@ impl Host<'_> {
         Ok(roots)
     }
 
-    /// Calls the procedure at `procedure`, which takes no arguments, on the coroutine `co`. A coroutine other than the main one is
-    /// reset first. Leaves what it pushed on the stack.
-    pub fn run_on(&mut self, co: &Root, procedure: Slot) -> Result<Resumed, Fault> {
+    /// Calls the procedure at `procedure` with the values at `args` on the coroutine `co`. A coroutine other than the main one is reset
+    /// first: see [`Host::reset`]. May collect.
+    ///
+    /// Code on the main coroutine cannot yield. A procedure that does not take that many arguments gives [`Resumed::Raised`]. Fails with
+    /// [`Fault::WrongType`], and leaves `co` as it is, if there is no procedure at `procedure`. The other failures are those of
+    /// [`Host::resume`].
+    ///
+    /// ```
+    /// use ragwort::host::{Fault, Host, Resumed, Root};
+    ///
+    /// /// Calls `on-message`, which `module` provides, with `text`.
+    /// fn on_message(host: &mut Host<'_>, module: &Root, co: &Root, text: &str) -> Result<Option<Resumed>, Fault> {
+    ///     let Some(handler) = host.push_provided(module, "on-message")? else { return Ok(None) };
+    ///     let text = host.push_string(text)?;
+    ///     Ok(Some(host.run_on(co, handler, &[text])?))
+    /// }
+    /// ```
+    pub fn run_on(&mut self, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Resumed, Fault> {
+        let top = self.base.stack_top()?;
+        let resumed = self.run_above(co, procedure, args);
+        let popped = self.base.pop_to(top);
+        let resumed = resumed?;
+        popped?;
+        Ok(resumed)
+    }
+
+    /// Does the work of [`Host::run_on`], and leaves what it pushed on the stack.
+    fn run_above(&mut self, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Resumed, Fault> {
+        if self.base.slot(procedure)?.kind() != Kind::Procedure {
+            return Err(Fault::WrongType);
+        }
+        let mut list = self.base.push_args(&[Word::from_bits(VALUE_NULL)])?;
+        for arg in args.iter().rev() {
+            list = self.push_cons(*arg, list)?;
+        }
         let main = self.base.main_coroutine()?.word();
         let procedure = self.base.slot(procedure)?.word();
         if self.read_root(co)?.word() == main {
-            return self.run(Export::RunProcedure, &[procedure.bits()]);
+            let list = self.base.slot(list)?.word().bits();
+            return self.run(Export::RunProcedure, &[procedure.bits(), list]);
         }
         if let Some(raised) = self.close(co, procedure)? {
             return Ok(Resumed::Raised(raised));
         }
-        self.resume_above(co, &[])
+        self.resume_with(co, list)
     }
 
     /// Does the work of [`Host::resume`], and leaves what it pushed on the stack.
@@ -118,6 +151,11 @@ impl Host<'_> {
             let value = self.push_root(value)?;
             list = self.push_cons(value, list)?;
         }
+        self.resume_with(co, list)
+    }
+
+    /// Resumes the coroutine `co` with the items of the list at `list`.
+    fn resume_with(&mut self, co: &Root, list: Slot) -> Result<Resumed, Fault> {
         let list = self.base.slot(list)?.word().bits();
         let co = self.read_root(co)?.word().bits();
         self.run(Export::RunCoroutine, &[co, list])

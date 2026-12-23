@@ -450,7 +450,7 @@ pub enum Intrinsic {
     /// `(string->keyword s)`: constructs an interned keyword corresponding to identifier string
     /// `s` (read as `#:s`).
     #[op("string->keyword", 1)] StringToKeyword,
-    /// `(external-kind x)`: returns the name of the kind of external reference `x`, as a symbol. The host chose the name.
+    /// `(external-kind x)`: returns the kind of external reference `x`, a number that the host chose.
     #[op("external-kind", 1, REORDER | TRUTHY)] ExternalKind,
     /// `(keyword? x)`: returns `#t` if `x` is a keyword (e.g. `#:name`), and `#f` otherwise.
     #[op("keyword?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Keyword))] IsKeyword,

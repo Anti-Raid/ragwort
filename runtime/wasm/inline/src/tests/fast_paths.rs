@@ -1691,6 +1691,7 @@ fn every_export_returns_one_result() {
 fn a_failed_export_of_each_group_leaves_its_status_in_the_word() {
     const ERR_TYPE: i32 = 3;
     const ERR_OUT_OF_MEMORY: i32 = 2;
+    const ERR_OUT_OF_BOUNDS: i32 = 4;
     const ERR_NOT_FOUND: i32 = 7;
     let mut linked = Linked::new();
     let pair = linked.cons(fixnum(1), fixnum(2));
@@ -1711,13 +1712,12 @@ fn a_failed_export_of_each_group_leaves_its_status_in_the_word() {
     let nan = linked.runtime_value::<f64>("gc_flonum", f64::NAN);
     assert!(linked.runtime_call::<i64, f64>("gc_as_flonum", nan).is_nan());
     assert_eq!(linked.last_error(), 0);
-    // Control: a box read of a pair, and the handle of something that is no external reference.
+    // Control: a box read of a pair, and an external whose index has no bit.
     assert_eq!(linked.runtime_call::<i64, i64>("gc_box_get", pair as i64) as u64, ERROR_SENTINEL);
     assert_eq!(linked.last_error(), ERR_TYPE);
-    linked.runtime_call::<i64, i64>("gc_external_handle", pair as i64);
-    assert_eq!(linked.last_error(), ERR_TYPE);
-    let external = linked.runtime_value::<(i32, i64)>("gc_make_external", (7, 1));
-    assert_eq!(linked.runtime_call::<i64, i64>("gc_external_handle", external), 1);
+    assert_eq!(linked.runtime_call::<(i32, i64), i64>("gc_make_external", (i32::MIN, 1)) as u64, ERROR_SENTINEL);
+    assert_eq!(linked.last_error(), ERR_OUT_OF_BOUNDS);
+    linked.runtime_value::<(i32, i64)>("gc_make_external", (7, 1));
     assert_eq!(linked.last_error(), 0);
 }
 

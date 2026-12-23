@@ -151,6 +151,15 @@ const _: () = {
     assert!(std::mem::offset_of!(RootWindow, len) == ragwort_wasm_layout::ROOTS_LEN as usize);
 };
 
+// The offsets that the host reads the `MarkWindow` by. Only wasm32 has them: `usize` is wider elsewhere.
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    use ragwort_common_types::gc::host_marks::MarkWindow;
+    assert!(std::mem::offset_of!(MarkWindow, base) == ragwort_wasm_layout::EXTERNAL_MARKS_BASE as usize);
+    assert!(std::mem::offset_of!(MarkWindow, len) == ragwort_wasm_layout::EXTERNAL_MARKS_LEN as usize);
+    assert!(std::mem::offset_of!(MarkWindow, cycles) == ragwort_wasm_layout::EXTERNAL_MARKS_CYCLES as usize);
+};
+
 // The last-error word is a `Cell<u32>` that compiled code and hosts read as an `i32`.
 const _: () = assert!(size_of::<Cell<u32>>() == ragwort_wasm_layout::LAST_ERROR_BYTES as usize);
 
@@ -572,6 +581,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 .and_then(|()| ragwort_common_types::vector::Vectors::register(&mut arena))
                 .and_then(|()| arena.register::<ragwort_common_core::objects::Struct>())
                 .and_then(|()| arena.register::<ragwort_common_core::objects::Box>())
+                .and_then(|()| ragwort_common_types::external::ExternalRefs::register(&mut arena))
                 .and_then(|()| arena.register::<WasmWinder>())
                 .and_then(|()| arena.register::<WasmClosure>());
             if registered.is_err() {

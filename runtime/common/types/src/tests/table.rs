@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::external::{ExternalKind, ExternalRef, ExternalRefs};
+use crate::external::{ExternalRef, ExternalRefs};
 use crate::gc::Arena;
 use crate::num::Ints;
 use crate::pair::Pairs;
@@ -293,53 +293,47 @@ fn keys_by_identity_are_found_after_objects_move() {
     }
 }
 
-struct UserId(u64);
+/// Kinds of external references.
+const USER_ID: u32 = 1;
+const CHANNEL_ID: u32 = 2;
 
-static USER_ID: ExternalKind<UserId> = ExternalKind::by_value("user-id", |first, second| first.0 == second.0, |id| id.0);
-static OTHER_ID: ExternalKind<i64> = ExternalKind::by_value("other-id", |first, second| first == second, |id| *id as u64);
-static HANDLE: ExternalKind<u64> = ExternalKind::by_identity("handle");
-
-/// An external reference is compared as a key the way its kind specifies: by the host's equality, or by identity.
+/// An external reference is compared as a key by its kind and number, and a box by its identity.
 #[test]
-fn external_references_are_keys_as_their_kind_says() {
+fn external_references_are_keys_by_kind_and_number() {
     let mut arena = arena();
     arena.mutate(|mc| {
-        fn user<'gc>(mc: &Mutation<'gc>, externals: &ExternalRefs<'_, 'gc>, id: u64) -> Value<'gc> {
-            externals.make(&USER_ID, UserId(id), 0, Value::NULL).unwrap().value(mc)
-        }
-        let externals = ExternalRefs::new(mc);
         let (by_value, by_identity) = (Tables::new(mc).make().unwrap(), Tables::new(mc).make().unwrap());
         for id in 0..500 {
-            by_value.set(mc, user(mc, &externals, id), fix(id as i64)).unwrap();
+            by_value.set(mc, user(mc, USER_ID, id), fix(id as i64)).unwrap();
         }
-        // Another reference to an equal value is the same key. A reference of another kind is a different key, although it has the same hash. The number 7 is a different key too.
+        // Another reference to an equal value is the same key. A reference of another kind is a different key, although it has the same number. The number 7 is a different key too.
         assert_eq!(by_value.len(mc), 500);
-        by_value.set(mc, user(mc, &externals, 7), Value::TRUE).unwrap();
-        assert_eq!((by_value.len(mc), by_value.get(mc, user(mc, &externals, 7)), by_value.get(mc, user(mc, &externals, 8)), by_value.get(mc, user(mc, &externals, 500))), (500, Ok(Some(Value::TRUE)), Ok(Some(fix(8))), Ok(None)));
-        let other = externals.make(&OTHER_ID, 7, 0, Value::NULL).unwrap().value(mc);
+        by_value.set(mc, user(mc, USER_ID, 7), Value::TRUE).unwrap();
+        assert_eq!((by_value.len(mc), by_value.get(mc, user(mc, USER_ID, 7)), by_value.get(mc, user(mc, USER_ID, 8)), by_value.get(mc, user(mc, USER_ID, 500))), (500, Ok(Some(Value::TRUE)), Ok(Some(fix(8))), Ok(None)));
+        let other = user(mc, CHANNEL_ID, 7);
         assert_eq!((by_value.get(mc, other), by_value.get(mc, fix(7))), (Ok(None), Ok(None)));
         by_value.set(mc, other, Value::FALSE).unwrap();
-        assert_eq!((by_value.get(mc, other), by_value.get(mc, user(mc, &externals, 7)), by_value.len(mc)), (Ok(Some(Value::FALSE)), Ok(Some(Value::TRUE)), 501));
-        assert_eq!(by_value.delete(mc, user(mc, &externals, 7)), Ok(true));
-        assert_eq!((by_value.get(mc, user(mc, &externals, 7)), by_value.get(mc, other)), (Ok(None), Ok(Some(Value::FALSE))));
-        // For a kind without an equality function, each reference is its own key.
-        let handles: Vec<_> = (0..500).map(|number| externals.make(&HANDLE, number % 2, 0, Value::NULL).unwrap().value(mc)).collect();
+        assert_eq!((by_value.get(mc, other), by_value.get(mc, user(mc, USER_ID, 7)), by_value.len(mc)), (Ok(Some(Value::FALSE)), Ok(Some(Value::TRUE)), 501));
+        assert_eq!(by_value.delete(mc, user(mc, USER_ID, 7)), Ok(true));
+        assert_eq!((by_value.get(mc, user(mc, USER_ID, 7)), by_value.get(mc, other)), (Ok(None), Ok(Some(Value::FALSE))));
+        // Each pair is its own key.
+        let pairs = Pairs::new(mc);
+        let handles: Vec<_> = (0..500).map(|number| pairs.cons(fix(number % 2), Value::NULL).unwrap().value(mc)).collect();
         for (number, &handle) in handles.iter().enumerate() {
             by_identity.set(mc, handle, fix(number as i64)).unwrap();
         }
-        assert_eq!((by_identity.len(mc), by_identity.get(mc, handles[3]), by_identity.get(mc, externals.make(&HANDLE, 1, 0, Value::NULL).unwrap().value(mc))), (500, Ok(Some(fix(3))), Ok(None)));
-        let pairs = Pairs::new(mc);
+        assert_eq!((by_identity.len(mc), by_identity.get(mc, handles[3]), by_identity.get(mc, pairs.cons(fix(1), Value::NULL).unwrap().value(mc))), (500, Ok(Some(fix(3))), Ok(None)));
         mc.set_root(1, pairs.list(&[by_value.value(mc), by_identity.value(mc), pairs.list(&handles).unwrap()]).unwrap());
     });
     arena.set_evacuate_all(true);
     arena.collect();
     arena.mutate(|mc| {
-        let (externals, pairs) = (ExternalRefs::new(mc), Pairs::new(mc));
+        let pairs = Pairs::new(mc);
         let kept: Vec<_> = pairs.elements(mc.root(1)).collect();
         let (by_value, by_identity) = (Table::of(kept[0]).unwrap(), Table::of(kept[1]).unwrap());
-        // A key hashed by the host's hash function does not depend on its object word. A key compared by identity does.
+        // The hash of an external reference does not depend on its object word. A key compared by identity does.
         assert!(!by_value.is_stale(mc) && by_identity.is_stale(mc));
-        assert_eq!(by_value.get(mc, externals.make(&USER_ID, UserId(8), 0, Value::NULL).unwrap().value(mc)), Ok(Some(fix(8))));
+        assert_eq!(by_value.get(mc, user(mc, USER_ID, 8)), Ok(Some(fix(8))));
         for (number, handle) in pairs.elements(kept[2]).enumerate() {
             assert_eq!(by_identity.get(mc, handle), Ok(Some(fix(number as i64))));
         }
@@ -658,24 +652,22 @@ fn a_writable_external_table_changes_its_hosts_entries() {
     });
 }
 
-fn user<'gc>(mc: &Mutation<'gc>, kind: &'static ExternalKind<UserId>, id: u64) -> Value<'gc> {
-    ExternalRefs::new(mc).make(kind, UserId(id), 0, Value::NULL).unwrap().value(mc)
+fn user<'gc>(mc: &Mutation<'gc>, kind: u32, id: u64) -> Value<'gc> {
+    ExternalRefs::new(mc).make(kind, id).unwrap().value(mc)
 }
 
-static CHANNEL_ID: ExternalKind<UserId> = ExternalKind::by_value("channel-id", |first, second| first.0 == second.0, |id| id.0);
-
-/// Two kinds can share a type. Their references are never equal, in either order, and are two keys.
+/// References of two kinds are never equal, in either order, and are two keys.
 #[test]
-fn references_of_two_kinds_of_one_type_are_not_equal() {
+fn references_of_two_kinds_are_not_equal() {
     arena().mutate(|mc| {
-        let (ann, channel) = (user(mc, &USER_ID, 7), user(mc, &CHANNEL_ID, 7));
+        let (ann, channel) = (user(mc, USER_ID, 7), user(mc, CHANNEL_ID, 7));
         let (ann, channel) = (ExternalRef::of(ann).unwrap(), ExternalRef::of(channel).unwrap());
-        assert_eq!((ann.same(mc, channel), channel.same(mc, ann), ann.hash(mc) == channel.hash(mc)), (false, false, true));
-        assert!(ann.same(mc, ExternalRef::of(user(mc, &USER_ID, 7)).unwrap()));
+        assert_eq!((ann.same(mc, channel), channel.same(mc, ann)), (false, false));
+        assert!(ann.same(mc, ExternalRef::of(user(mc, USER_ID, 7)).unwrap()));
         let table = Tables::new(mc).make().unwrap();
         table.set(mc, ann.value(mc), fix(1)).unwrap();
         table.set(mc, channel.value(mc), fix(2)).unwrap();
-        assert_eq!((table.len(mc), table.get(mc, user(mc, &USER_ID, 7)), table.get(mc, user(mc, &CHANNEL_ID, 7))), (2, Ok(Some(fix(1))), Ok(Some(fix(2)))));
+        assert_eq!((table.len(mc), table.get(mc, user(mc, USER_ID, 7)), table.get(mc, user(mc, CHANNEL_ID, 7))), (2, Ok(Some(fix(1))), Ok(Some(fix(2)))));
     });
 }
 
@@ -907,11 +899,9 @@ fn a_shape_takes_keys_that_are_compared_by_value_once_each() {
         let pair = Pairs::new(mc).cons(fix(1), Value::NULL).unwrap().value(mc);
         assert_eq!(tables.shape(&[x, pair]).err(), Some(ShapeError::Identity(1)));
         assert_eq!(tables.shape(&[tables.make().unwrap().value(mc)]).err(), Some(ShapeError::Identity(0)));
-        // An external reference is a key of a shape only if its kind compares by value.
-        assert!(tables.shape(&[user(mc, &USER_ID, 7), user(mc, &USER_ID, 8)]).is_ok());
-        assert_eq!(tables.shape(&[user(mc, &USER_ID, 7), user(mc, &USER_ID, 7)]).err(), Some(ShapeError::Duplicate(1)));
-        let handle = ExternalRefs::new(mc).make(&HANDLE, 1, 0, Value::NULL).unwrap().value(mc);
-        assert_eq!(tables.shape(&[handle]).err(), Some(ShapeError::Identity(0)));
+        // External references compare by value, so they can be keys of a shape.
+        assert!(tables.shape(&[user(mc, USER_ID, 7), user(mc, USER_ID, 8)]).is_ok());
+        assert_eq!(tables.shape(&[user(mc, USER_ID, 7), user(mc, USER_ID, 7)]).err(), Some(ShapeError::Duplicate(1)));
     });
 }
 
@@ -1259,7 +1249,7 @@ fn equal_strings_are_one_key_of_a_shape() {
         fourth.set_field(mc, Value::flonum(mc, 2.5).unwrap(), fix(4)).unwrap();
         assert!(third.shape(mc).is_some() && third.shape(mc) == fourth.shape(mc));
         // Two equal external references are one key of a table. As field names they are shared only if they are the same object, so each table lists the reference it was given.
-        let (ann, same_ann) = (user(mc, &USER_ID, 7), user(mc, &USER_ID, 7));
+        let (ann, same_ann) = (user(mc, USER_ID, 7), user(mc, USER_ID, 7));
         let (fifth, sixth, seventh) = (tables.make().unwrap(), tables.make().unwrap(), tables.make().unwrap());
         fifth.set_field(mc, ann, fix(5)).unwrap();
         sixth.set_field(mc, same_ann, fix(6)).unwrap();

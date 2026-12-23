@@ -202,6 +202,7 @@ pub const DATA_OBJECTS: &[ObjectDescription] = &[
     ObjectDescription::of::<crate::string::Flat>("flat_string"),
     ObjectDescription::of::<crate::string::Extern>("extern_string"),
     ObjectDescription::of::<crate::gc::Boxed>("boxed_flonum"),
+    ObjectDescription::of::<objects::External>("external"),
     ObjectDescription::of::<objects::Table>("table"),
     ObjectDescription::of::<objects::TableRecord>("table_record"),
     ObjectDescription::of::<objects::TableIndex>("table_index"),

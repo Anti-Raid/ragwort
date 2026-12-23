@@ -66,6 +66,12 @@ impl FixedRecord for records::Roots {
     }
 }
 
+impl FixedRecord for records::ExternalMarks {
+    fn address(addresses: &Addresses) -> u32 {
+        addresses.external_marks
+    }
+}
+
 impl FixedRecord for records::CompilerOptions {
     fn address(addresses: &Addresses) -> u32 {
         addresses.compiler_options

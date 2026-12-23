@@ -353,8 +353,7 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
 
     // Host external handle
     let ext = gc_make_external(42, 0x1234_5678_9abc_def0);
-    assert_eq!(gc_external_kind(ext), 42);
-    assert_eq!(gc_external_handle(ext), 0x1234_5678_9abc_def0);
+    assert_eq!(external_parts(ext), (42, 0x1234_5678_9abc_def0));
     set_root(2, ext);
 
     // Extended collection, string, and numeric ops
@@ -401,7 +400,7 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     let (inst2, _, _) = winder_parts(holder2);
     assert_eq!(gc_struct_ref(inst2, 1), fix(21));
     let ext2 = root(2);
-    assert_eq!(gc_external_handle(ext2), 0x1234_5678_9abc_def0);
+    assert_eq!(external_parts(ext2), (42, 0x1234_5678_9abc_def0));
 
     gc_reset();
 }
@@ -510,19 +509,84 @@ fn structs_compare_by_fields_unless_their_type_is_an_identity_type() {
 }
 
 #[test]
-fn a_collected_external_gives_its_handle_back() {
+fn a_collection_finds_the_indexes_that_externals_name() {
+    const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
     assert_eq!(gc_init(4 << 20, 1), OK);
-    while gc_dead_handle() != 0 {}
     assert_eq!(gc_begin_step(), OK);
-    let kept = gc_make_external(1, 11);
-    set_root(0, kept);
-    assert_ne!(gc_make_external(1, 22), ERROR_SENTINEL);
+    assert_eq!(gc_make_external(INDEXED, 0), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
+    assert_eq!(gc_grow_external_marks(1), OK);
+    assert_eq!(indexes(), (vec![], 0));
+    set_root(0, gc_make_external(INDEXED, 11));
+    assert_ne!(gc_make_external(INDEXED | 3, 22), ERROR_SENTINEL);
+    // The number of this one is no index.
+    assert_ne!(gc_make_external(3, 33), ERROR_SENTINEL);
+    assert_eq!(indexes(), (vec![11, 22], 0));
+    assert_eq!(gc_grow_external_marks(65), OK);
+    assert_eq!(indexes(), (vec![11, 22], 0));
     assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_dead_handle(), 22);
-    assert_eq!(gc_dead_handle(), 0);
-    assert_eq!(gc_external_handle(root(0)), 11);
+    let (marked, collections) = indexes();
+    assert_eq!(marked, [11]);
+    assert!(collections > 0);
+    assert_eq!(external_parts(root(0)), (INDEXED, 11));
     gc_reset();
+}
+
+/// The arguments of a run are a proper list, or nothing runs.
+#[test]
+fn a_run_takes_its_arguments_as_a_list() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let one = Value::fixnum(1).unwrap().to_bits();
+    for arguments in [one, gc_cons(one, one)] {
+        assert_eq!(gc_run_procedure(one, arguments), ERROR_SENTINEL);
+        assert_eq!(crate::last_error(), ERR_TYPE as u32);
+    }
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+/// Bytes against the heap fail once they pass its limit, and fit again when the host gives some back. Others never fail.
+#[test]
+fn a_host_charges_for_what_its_externals_keep() {
+    assert_eq!(gc_init(8 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert_eq!(gch_charge(5 << 20, 1), OK);
+    assert_eq!(gch_charge(5 << 20, 1), -ERR_OUT_OF_MEMORY);
+    assert_eq!(gch_charge(i64::MAX, 1), -ERR_OUT_OF_MEMORY);
+    assert_eq!(gch_charge(1 << 40, 0), OK);
+    assert_eq!(gch_charge(-(1 << 40), 0), OK);
+    assert_eq!(gch_charge(-(5 << 20), 1), OK);
+    assert_eq!(gch_charge(5 << 20, 1), OK);
+    assert_eq!(gch_charge(i64::MIN, 1), OK);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+/// The kind and the number of an external.
+fn external_parts(external: u64) -> (u32, u64) {
+    let parts = with_arena_mut(None, |rt| {
+        rt.arena.mutate(|mc| {
+            let external = ragwort_common_types::external::ExternalRef::of(Value::from_bits(external))?;
+            Some((external.kind(mc), external.number(mc)))
+        })
+    });
+    parts.expect("an external")
+}
+
+/// The indexes whose bit is set, and the number of full collections that have marked.
+fn indexes() -> (Vec<u64>, usize) {
+    with_arena_mut((Vec::new(), 0), |rt| {
+        let len = rt.arena.mark_window().len.get() as u64;
+        let mut marked = Vec::new();
+        for index in 0..len {
+            if rt.arena.is_index_marked(index) {
+                marked.push(index);
+            }
+        }
+        (marked, rt.arena.mark_window().cycles.get())
+    })
 }
 
 #[test]

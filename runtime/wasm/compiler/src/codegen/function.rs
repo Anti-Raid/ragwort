@@ -917,6 +917,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_get(self.local(*co)).local_get(self.local(*thunk));
                 self.convention.control_call(code, Control::CoroutineClose);
             }
+            Request::Finally => {
+                let [co, finalizer] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                code.local_get(self.local(*co)).local_get(self.local(*finalizer));
+                self.convention.control_call(code, Control::CoroutineFinally);
+            }
             Request::DebugInfo | Request::DebugTraceback => {
                 self.debug_request(code, request, args, tail, self.wide);
                 if tail {

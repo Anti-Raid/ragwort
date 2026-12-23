@@ -53,7 +53,7 @@ impl<E: Engine> Code<E> {
         self.linker.roots()
     }
 
-    /// Returns the tables and vectors that the host keeps for the runtime.
+    /// Returns the tables, vectors and texts that the host keeps for the runtime.
     pub fn externals(&self) -> &Externals {
         &self.externals
     }
@@ -71,7 +71,7 @@ impl<E: Engine> Code<E> {
         }
         let ended = match op {
             HOST_CODE_RESUME => self.run(runtime, addresses, "enter_resume", &[a, VALUE_VALUES, b]),
-            HOST_CODE_CALL => self.run(runtime, addresses, "enter_0", &[b, a]),
+            HOST_CODE_CALL => self.run(runtime, addresses, "enter_apply", &[a, b]),
             HOST_CODE_LINK => self.link(runtime, addresses, a, b),
             HOST_CODE_RESUME_ERROR => self.run(runtime, addresses, "enter_raise_in", &[a, b]),
             HOST_CODE_CLOSE => self.run(runtime, addresses, "enter_close", &[a, b]),

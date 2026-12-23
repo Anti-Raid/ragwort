@@ -292,7 +292,7 @@ struct Broken {
 
 /// Where [`Broken`] keeps its window, its stack of two slots and its heap.
 const ADDRESSES: Addresses =
-    Addresses { stack_window: 0, alloc_window: 0, root_window: 0, compiler_options: 0, host_text: 0, scratch_window: 0, marking: 0, page_records: 0, work: 0, last_error: 60, heap_base: 128 };
+    Addresses { stack_window: 0, alloc_window: 0, root_window: 0, external_marks: 0, compiler_options: 0, host_text: 0, scratch_window: 0, marking: 0, page_records: 0, work: 0, last_error: 60, heap_base: 128 };
 const STACK: u32 = 64;
 
 impl Broken {

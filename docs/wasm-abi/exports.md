@@ -13,7 +13,7 @@ by the facts of the layout JSON (4.14).
 can load and run programs without. A host passes the exports of `compiled code` through when it instantiates a
 compiled module, and needs to know nothing more about them. The exception is `gc_intrinsic`, which a host may call too.
 
-The prefix `gch_` marks an export that exists only for hosts, in place of an intrinsic call: `gch_vector`.
+The prefix `gch_` marks an export that exists only for hosts, such as `gch_vector`, which stands in for an intrinsic call, and `gch_charge`.
 
 ### 5.1 Lifecycle & Arena Statistics
 
@@ -178,7 +178,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_throw` | `(k: u64, val: u64) -> i32` | compiled code | Throws `val` to `k`, running winders. Returns the record to return into. With `VALUES` it lists the values first, which may collect (4.15). |
 | `gc_raise` | `(val: u64) -> i32` | compiled code | Raises `val` to the nearest guard, running winders. |
 | `gc_call` | `(procedure: u64, args: u64) -> u64` | host (optional) | Calls `procedure` with the items of the list `args` from inside the runtime, through `ragwort.host_code` (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
-| `gc_run_procedure` | `(procedure: u64) -> u64` | host | Calls the closure `procedure` with no arguments on the running stack, where it cannot yield. Returns `(#t value ...)` or `(#f raised)` (4.19). Fails with `ERR_TYPE` or the status of the run. |
+| `gc_run_procedure` | `(procedure: u64, arguments: u64) -> u64` | host | Calls `procedure` with the items of the list `arguments` on the running stack, where it cannot yield. Returns `(#t value ...)` or `(#f raised)` (4.19). Fails with `ERR_TYPE` if `arguments` is no proper list, or with the status of the run. |
 | `gc_run_coroutine` | `(co: u64, values: u64) -> u64` | host | Resumes or starts `co` with the items of the list `values`, and runs it until it yields or ends. Returns `(#t value ...)`, `(#nil value ...)` if it yielded, or `(#f raised)` (4.19). Fails with `ERR_TYPE` or the status of the run. |
 | `gc_run_coroutine_error` | `(co: u64, error: u64) -> u64` | host | Resumes `co` by raising `error` inside it, and runs it until it yields or ends. Returns the same lists as `gc_run_coroutine` (4.19). Fails with `ERR_TYPE` or the status of the run. |
 | `gc_run_close` | `(co: u64, renew: u64) -> u64` | host | Closes `co` (`renew == #f`) or resets it to procedure `renew`, running its `after` thunks first. Returns a list that starts with `#t`, or `(#f raised)` if a thunk raised (4.19). Fails with `ERR_TYPE`, also for a coroutine that is running or the main one, or with the status of the run. |
@@ -222,6 +222,7 @@ See [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)
 | `gc_coroutine_resume` | `(co: u64, val: u64) -> i32` | compiled code | Moves to `co` and returns its top record, with `val` to deliver. Raises `not-pending` for a running, closing, waiting, or dead coroutine. |
 | `gc_coroutine_resume_error` | `(co: u64, err: u64) -> i32` | compiled code | Switches onto pending `co` and raises `err` inside it (4.17). |
 | `gc_coroutine_close` | `(co: u64, renew: u64) -> i32` | compiled code | Closes `co` (`renew == #f`) or resets it to procedure `renew`, unwinding `after` winders first in `CORO_CLOSING` state (4.17). |
+| `gc_coroutine_finally` | `(co: u64, finalizer: u64) -> i32` | compiled code | Adds procedure `finalizer` to those that run once `co` has ended, and returns the top record, with `#<void>` to deliver (4.17). Raises `not-pending` for a coroutine that has ended or is closing and for the main one, and `wrong-type` for other values. |
 | `gc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | compiled code | Host entry resume (`Wasm::resume`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain (4.17). |
 | `gc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | compiled code | Host entry raise (`Wasm::raise_in`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain and raises `err` (4.17). |
 | `gc_coroutine_host_yield` | `(values: u64) -> i32` | compiled code | Parks the running coroutine chain in `CORO_WAITING` and returns `values` through `HostYieldToHost` (4.17). |
@@ -253,14 +254,15 @@ make errors of kind `error` with the `make-error` intrinsic, and cannot forge ca
   program instead, and for a name or a line in `calls` that is out of range;
 - `ERR_TYPE` for `irritants` or `calls` of another form.
 
-### 5.17 Host External Handles
+### 5.17 Externals
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_make_external` | `(kind_id: u32, handle: u64) -> u64` | host | Wraps `(kind_id, handle)` in a GC-managed `ExternalRef` (`handle` should be non-zero). |
-| `gc_external_kind` | `(ext: u64) -> i32` | host | Returns `kind_id` as `i32` (or negative error). |
-| `gc_external_handle` | `(ext: u64) -> u64` | host | Returns the `u64` handle (or `ERROR_SENTINEL`). |
-| `gc_dead_handle` | `() -> u64` | host | Pops and returns the oldest finalized `handle` collected by GC, or `0` if the queue is empty. |
+| `gc_make_external` | `(kind: u32, number: u64) -> u64` | host | Makes an external of the host's kind `kind` with the number `number`, and sets the bit of its index if `kind` has the bit `external.indexed` (4.5). `ERR_OUT_OF_BOUNDS` for an index that has no bit. |
+| `gc_external_marks` | `() -> u32` | host | Fixed byte address of the record `external_marks` (4.5; `0` if uninitialized). |
+| `gc_grow_external_marks` | `(len: u32) -> i32` | host | Makes room for the bits of at least `len` indexes and at least twice as many as before, and updates the record `external_marks` (4.5). Returns `OK`, `-ERR_OUT_OF_MEMORY` or `-ERR_OUT_OF_WORK`. |
+| `gch_charge` | `(bytes: i64, against_heap: u32) -> i32` | host | Reports `bytes` that the host keeps for externals, or gives them back if `bytes` is negative (4.5). With `against_heap` not `0` they count against the arena's limit. Returns `OK`, `-ERR_OUT_OF_MEMORY` or `-ERR_OUT_OF_WORK`. |
+| `gc_dead_handle` | `() -> u64` | host | Pops and returns the oldest `handle` of a host table, vector or string that the collector freed (4.10), or `0` if the queue is empty. |
 | `gc_make_host_table` | `(handle: u64, shape: u64, writable: u32, bytes: u32, limit: u32) -> u64` | host | Makes an external table of the host's table `handle` (4.10), with `shape` or `#f`. Takes the handle. |
 | `gc_make_host_vector` | `(handle: u64, len: u32, writable: u32, bytes: u32, limit: u32) -> u64` | host | Makes an external vector of `len` items of the host's vector `handle` (4.10). Takes the handle. |
 | `gc_make_host_string` | `(handle: u64, bytes: u32, chars: u32) -> u64` | host | Makes a string of the host's text `handle` of `bytes` bytes and `chars` characters, without reading it (4.10). Takes the handle. `ERR_INVALID_ARG` if the counts cannot be UTF-8. |

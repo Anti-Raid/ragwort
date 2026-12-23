@@ -295,6 +295,54 @@ fn a_reset_runs_the_exits_of_a_suspended_load() {
     assert_eq!(chunks.notes(), "(in inner out)");
 }
 
+/// A program that adds a finalizer to the coroutine that it runs on, which notes what it gets.
+const WATCHED: &str = "(require scheme log) (co/finally (co/running) (lambda got (note! got)))";
+
+#[test]
+fn finalizers_run_before_the_host_gets_the_outcome() {
+    let mut chunks = Chunks::new(HEAP);
+    // The program returns, raises, is resumed with an error, and is reset.
+    assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 1)")), "(1)");
+    assert_eq!(chunks.notes(), "()");
+    assert_eq!(chunks.resumed(&[]), "returned ()");
+    assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 2) (raise 'boom)")), "(2)");
+    let Resumed::Raised(raised) = chunks.resume(&[]).expect("the coroutine runs") else { panic!("nothing was raised") };
+    assert_eq!(chunks.text(&raised), "boom");
+    assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 3)")), "(3)");
+    let error = chunks.value("'stop");
+    assert_eq!(chunks.resumed_error(&error), "raised stop");
+    assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 4)")), "(4)");
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.notes(), "((finished) (error boom) (error stop) (cancelled))");
+    // The next program on the coroutine does not see them.
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+    assert_eq!(chunks.notes(), "((finished) (error boom) (error stop) (cancelled))");
+}
+
+#[test]
+fn a_finalizer_that_the_host_waits_for_cannot_yield() {
+    let mut chunks = Chunks::new(HEAP);
+    let source = "(require scheme log) (co/finally (co/running) (lambda got (co/yield 'late))) (co/yield 1)";
+    chunks.yielded(source);
+    let ended = chunks.resumed(&[]);
+    assert!(ended.contains("yield outside a coroutine"), "{ended}");
+    // A reset reports what the finalizer raised, and the coroutine is ready all the same.
+    chunks.yielded(source);
+    assert!(chunks.reset().is_some());
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+}
+
+#[test]
+fn no_finalizer_runs_after_the_fuel_ran_out() {
+    let mut chunks = Chunks::new(HEAP);
+    let source = format!("{WATCHED} (define (spin n) (spin (+ n 1))) (spin 0)");
+    assert_eq!(chunks.try_load(&source, 1 << 20).err(), Some(Fault::OutOfFuel));
+    assert_eq!(chunks.notes(), "()");
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.notes(), "()");
+}
+
 #[test]
 fn a_load_leaves_a_suspended_coroutine_as_it_is() {
     let mut chunks = Chunks::new(HEAP);

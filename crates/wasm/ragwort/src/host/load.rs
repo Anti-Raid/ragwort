@@ -80,12 +80,18 @@ impl Host<'_> {
     /// Does not call the runtime for a text of up to 7 bytes. A longer one needs one call: the runtime reuses a string of the
     /// arena that has this text, or makes one.
     pub fn push_string(&mut self, text: &str) -> Result<Slot, Fault> {
+        let string = self.make_string(text)?.word();
+        self.base.push_args(&[string])
+    }
+
+    /// Returns a string with the text `text`. Otherwise like [`Host::push_string`]. The string is not rooted: see
+    /// [`BaseHost::call_value`](crate::host::base::BaseHost::call_value).
+    pub fn make_string(&mut self, text: &str) -> Result<GcRef<'_>, Fault> {
         if let Some(string) = Word::short_string(text) {
-            return self.base.push_args(&[string]);
+            return self.base.value(string);
         }
         self.base.write_scratch(text.as_bytes())?;
-        let string = self.base.call_value(Export::StringFromScratch, &[text.len() as u64])?.word();
-        self.base.push_args(&[string])
+        self.base.call_value(Export::StringFromScratch, &[text.len() as u64])
     }
 
     /// Pushes the symbol `name`, and returns its slot. May collect.
@@ -262,6 +268,22 @@ impl Host<'_> {
         self.run_forms(rest, co)
     }
 
+    /// Pushes the value that `module` provides as `name`, and returns its slot, or `None` if it provides no value of that name. May
+    /// collect.
+    ///
+    /// `module` is the one of [`Loaded::Ran`]. The value is the one that the variable has now. Fails with [`Fault::WrongType`] if
+    /// `module` is no module.
+    pub fn push_provided(&mut self, module: &Root, name: &str) -> Result<Option<Slot>, Fault> {
+        let name = self.make_string(name)?.word().bits();
+        let module = self.read_root(module)?.word().bits();
+        let found = self.base.call_value(Export::ModuleGet, &[module, name])?;
+        let value = match found.view_cells::<objects::Pair>()? {
+            Some(found) => found.tail().word(),
+            None => return Ok(None),
+        };
+        Ok(Some(self.base.push_args(&[value])?))
+    }
+
     /// Runs the forms of a load on the coroutine `co`. `result` is the vector `#(module procedure warnings)`, which the stack must
     /// keep alive.
     fn run_forms(&mut self, result: Word, co: &Root) -> Result<Loaded, Fault> {
@@ -274,7 +296,7 @@ impl Host<'_> {
         let module = self.root_word(module)?;
         let warnings = self.root_word(warnings)?;
         let procedure = self.base.push_args(&[procedure])?;
-        match self.run_on(co, procedure)? {
+        match self.run_on(co, procedure, &[])? {
             Resumed::Returned(values) => {
                 let values = self.read_root(&values)?;
                 let last = match values.view_cells::<objects::Pair>()? {
@@ -298,6 +320,9 @@ impl Host<'_> {
     fn text(&mut self, string: Word) -> Result<String, Fault> {
         if let Some(text) = self.base.value(string)?.text()? {
             return Ok(text.to_string());
+        }
+        if let Some(text) = self.external_text(string)? {
+            return Ok(text);
         }
         let len = self.base.call_status(Export::StringToScratch, &[string.bits()])?;
         Ok(std::str::from_utf8(self.base.scratch(len)?).map_err(|_| Fault::Malformed)?.to_string())
