@@ -73,6 +73,7 @@ impl Chunks {
         match self.resume(values).expect("the coroutine runs") {
             Resumed::Returned(values) => format!("returned {}", self.text(&values)),
             Resumed::Yielded(values) => format!("yielded {}", self.text(&values)),
+            Resumed::HostYielded(values) => format!("host-yielded {}", self.text(&values)),
             Resumed::Raised(raised) => format!("raised {}", self.loader.report(&raised)),
         }
     }
@@ -88,6 +89,7 @@ impl Chunks {
         match ended {
             Resumed::Returned(values) => format!("returned {}", self.text(&values)),
             Resumed::Yielded(values) => format!("yielded {}", self.text(&values)),
+            Resumed::HostYielded(values) => format!("host-yielded {}", self.text(&values)),
             Resumed::Raised(raised) => format!("raised {}", self.text(&raised)),
         }
     }
@@ -128,6 +130,7 @@ impl Chunks {
         match loaded {
             Loaded::Ran { last, .. } => format!("ran: {}", self.text(last)),
             Loaded::Yielded { values, .. } => format!("yielded: {}", self.text(values)),
+            Loaded::HostYielded { values, .. } => format!("host-yielded: {}", self.text(values)),
             Loaded::Raised(raised) => format!("raised: {}", self.loader.report(raised)),
             Loaded::Failed(error) => format!("failed: {}", self.loader.problem(error)),
         }

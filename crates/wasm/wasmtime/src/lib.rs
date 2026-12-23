@@ -16,6 +16,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -528,7 +529,20 @@ fn module_refused(error: wasmtime::Error) -> EngineError {
 /// The import `ragwort.host_call(index, base, count) -> status`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) -> i32 {
     let imports = Rc::clone(&caller.data().imports);
-    imports.host_call(&mut Context(caller.as_context_mut()), index, base, count)
+    let ran = catch_unwind(AssertUnwindSafe(|| imports.host_call(&mut Context(caller.as_context_mut()), index, base, count)));
+    pass_on(&mut caller, ran)
+}
+
+/// Returns the result of a host function, or passes its panic on. The panic leaves the runtime inside a run, so later calls are refused
+/// as after a trap. That is also why the state that the function leaves behind needs no check for unwind safety.
+fn pass_on<T>(caller: &mut Caller<'_, Data>, ran: std::thread::Result<T>) -> T {
+    match ran {
+        Ok(result) => result,
+        Err(panic) => {
+            let _recorded = record_trap(&mut *caller, Trap::other("a host function panicked"));
+            resume_unwind(panic)
+        }
+    }
 }
 
 /// Defines `ragwort.host` / `name`, the typed import at `position` of [`Imports::typed`], which takes `arity` `i64`s. See
@@ -539,7 +553,7 @@ fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) ->
 fn define_typed(linker: &mut Linker<Data>, name: &str, arity: u32, position: usize) -> Result<(), wasmtime::Error> {
     macro_rules! typed {
         ($($arg:ident),*) => {
-            linker.func_wrap(HOST_MODULE, name, move |mut caller: Caller<'_, Data>, $($arg: i64),*| -> (i32, i64, i64) {
+            linker.func_wrap(HOST_MODULE, name, move |mut caller: Caller<'_, Data>, $($arg: i64),*| -> (i32, i64) {
                 typed_call(&mut caller, position, &[$($arg as u64),*])
             })
         };
@@ -560,9 +574,10 @@ fn define_typed(linker: &mut Linker<Data>, name: &str, arity: u32, position: usi
 }
 
 /// Runs the typed host-call import at `position` of [`Imports::typed`] on `args`.
-fn typed_call(caller: &mut Caller<'_, Data>, position: usize, args: &[u64]) -> (i32, i64, i64) {
+fn typed_call(caller: &mut Caller<'_, Data>, position: usize, args: &[u64]) -> (i32, i64) {
     let imports = Rc::clone(&caller.data().imports);
-    imports.typed_call(&mut Context(caller.as_context_mut()), position, args)
+    let ran = catch_unwind(AssertUnwindSafe(|| imports.typed_call(&mut Context(caller.as_context_mut()), position, args)));
+    pass_on(caller, ran)
 }
 
 /// The import `ragwort.host_object(op, handle, exchange) -> answer`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.

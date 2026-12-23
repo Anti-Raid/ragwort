@@ -1,7 +1,7 @@
 //! Running compiled code until it ends or yields. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15, and
 //! `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
 
-use ragwort_wasm_engine::layout::{ERROR_SENTINEL, PAUSE_NOW, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED};
+use ragwort_wasm_engine::layout::{ERROR_SENTINEL, PAUSE_NOW, STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED};
 use ragwort_wasm_engine::{Access, Engine};
 
 use crate::host::Fault;
@@ -16,6 +16,8 @@ pub enum Ended {
     Returned(Word),
     Raised(Word),
     Yielded(Word),
+    /// A host function yielded to the host: see [`Reply::HostYield`](crate::host::Reply::HostYield).
+    HostYielded(Word),
 }
 
 /// A run of compiled code inside an export of the runtime.
@@ -68,6 +70,7 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
         match status {
             STATUS_RAISED => return Ok(Some(Ended::Raised(window.value().word()))),
             STATUS_YIELDED => return Ok(Some(Ended::Yielded(window.value().word()))),
+            STATUS_HOST_YIELDED => return Ok(Some(Ended::HostYielded(window.value().word()))),
             // Without a later pause point, only an allocation asks for a pause. Any other pause means that the work ran out.
             STATUS_PAUSED if pause_at > 0 || window.pause_at() == PAUSE_NOW => return Ok(None),
             _ => {}

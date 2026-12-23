@@ -2,13 +2,13 @@
 
 use std::sync::OnceLock;
 
-use ragwort_wasm_engine::Engine;
+use ragwort_wasm_engine::{Engine, EngineError};
 use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_NULL, VALUE_TRUE};
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::host::base::objects::{Pair, Vector};
 use crate::host::base::{Export, Word};
-use crate::host::{CompilerOptions, Fault, Host, LoadProblem, Loaded, PrintMode, Root, Runtime};
+use crate::host::{CompilerOptions, Fault, Host, HostFunction, LoadProblem, Loaded, PrintMode, Root, Runtime};
 use crate::modules::{MODULES, SCHEME};
 
 type Module = <Wasmtime as Engine>::Module;
@@ -18,6 +18,11 @@ pub const FUEL: u64 = 1 << 34;
 
 /// Starts the runtime that the tests share the code of: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names.
 pub fn runtime(heap: u32) -> Runtime<Wasmtime> {
+    start(heap, &[]).expect("the runtime starts")
+}
+
+/// As [`runtime`], with host functions.
+pub fn start(heap: u32, functions: &[&'static [HostFunction]]) -> Result<Runtime<Wasmtime>, EngineError> {
     static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
     let (engine, module) = SHARED.get_or_init(|| {
         let bytes = asset();
@@ -25,7 +30,7 @@ pub fn runtime(heap: u32) -> Runtime<Wasmtime> {
         let module = engine.load(&bytes).expect("the runtime compiles");
         (engine, module)
     });
-    Runtime::start(engine, module, heap).expect("the runtime starts")
+    Runtime::start(engine, module, heap, functions)
 }
 
 /// Returns the bytes of the runtime: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names.
@@ -50,7 +55,7 @@ pub fn run(runtime: &mut Runtime<Wasmtime>, source: &str) -> Root {
 fn ran(host: &mut Host<'_>, loaded: Loaded) -> (Root, Root) {
     match loaded {
         Loaded::Ran { module, last, .. } => (module, last),
-        Loaded::Yielded { .. } => panic!("a form yielded"),
+        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Raised(raised) => {
             let raised = host.push_root(&raised).expect("room");
             panic!("a form raised: {}", host.render_error(raised).expect("the report"));

@@ -249,11 +249,11 @@ fn case_lambda_clauses_and_inner_closures_read_what_they_captured() {
 fn a_second_runtime_reuses_the_modules_that_the_first_compiled() {
     let engine = Wasmtime::new().expect("an engine");
     let module = engine.load(&asset()).expect("the runtime compiles");
-    let mut first = Loader::over(Runtime::start(&engine, &module, HEAP).expect("a runtime"));
+    let mut first = Loader::over(Runtime::start(&engine, &module, HEAP, &[]).expect("a runtime"));
     first.add_scheme();
     let compiled = engine.compiled_modules();
     assert!(compiled > 0, "the prelude's modules are kept");
-    let mut second = Loader::over(Runtime::start(&engine, &module, HEAP).expect("a runtime"));
+    let mut second = Loader::over(Runtime::start(&engine, &module, HEAP, &[]).expect("a runtime"));
     second.add_scheme();
     assert_eq!(engine.compiled_modules(), compiled, "the second runtime compiled nothing new");
 }
@@ -267,11 +267,11 @@ fn a_pool_bounds_the_runtimes_and_reuses_their_memory() {
     let engine = Wasmtime::with_options(options).expect("the engine starts");
     let module = engine.load(&asset()).expect("the runtime compiles");
     for _ in 0..2 {
-        let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP).expect("the pool has room"));
+        let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP, &[]).expect("the pool has room"));
         for number in 1..4 {
             assert_eq!(loader.number(&format!("(define v (rg/intr make-vector 1000 {number})) (rg/intr vector-ref v 999)")), number);
         }
-        assert!(Runtime::start(&engine, &module, HEAP).is_err(), "the pool holds one runtime");
+        assert!(Runtime::start(&engine, &module, HEAP, &[]).is_err(), "the pool holds one runtime");
     }
 }
 

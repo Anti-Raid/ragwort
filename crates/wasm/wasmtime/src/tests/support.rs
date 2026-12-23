@@ -16,14 +16,14 @@ impl Imports<Wasmtime> for Echo {
         &self.typed
     }
 
-    /// Returns the position, the number of arguments, and their sum. Each argument has its own weight, so arguments in another
+    /// Returns the position and the number of arguments in one number, and the sum of the arguments. Each argument has its own weight, so arguments in another
     /// order give another sum.
-    fn typed_call(&self, _runtime: &mut <Wasmtime as Engine>::Cx<'_>, position: usize, args: &[u64]) -> (i32, i64, i64) {
+    fn typed_call(&self, _runtime: &mut <Wasmtime as Engine>::Cx<'_>, position: usize, args: &[u64]) -> (i32, i64) {
         let mut sum = 0;
         for (weight, arg) in (1..).zip(args) {
             sum += weight * *arg as i64;
         }
-        (position as i32, args.len() as i64, sum)
+        (10 * position as i32 + args.len() as i32, sum)
     }
 
     fn host_call(&self, _runtime: &mut <Wasmtime as Engine>::Cx<'_>, index: i32, base: i32, count: i32) -> i32 {

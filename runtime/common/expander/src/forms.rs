@@ -34,6 +34,8 @@ ragwort_common_types::named! {
         Intrinsic = "intrinsic",
         /// `(rg/intr/apply name arg ... list)`: as `rg/intr`, with the elements of `list` as the last arguments.
         ApplyIntrinsic = "apply-intrinsic",
+        /// `(rg/host name arg ...)`: calls the host function `name`.
+        Host = "host",
         /// A table of keys and values, which the reader writes for `{key value ...}`.
         Table = "table",
         /// A string joined from parts, which the reader writes for `#~"text {part}"`.
@@ -133,6 +135,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StringInterpolate), operands, this.position(stx))))
                 })
             }
+            (CoreForm::Host, &[name, ref args @ ..]) => host_call(self, stx, name, args.to_vec()),
             (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true),
             // `(loop name ((var init) ...) body ...)` runs its body again and again. Each `var` starts bound to its `init`. `(break name)` leaves
             // the loop of that name. `(continue name value ...)` starts its next round with one value for each variable, and `(continue name)`
@@ -655,6 +658,23 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     if spread {
         return H::exprs(args, move |this, args| Ok(Step::Done(Core::ApplyIntrinsic(prim, args, this.position(stx)))));
     }
+    if let Some(expected) = prim.expected_arity()
+        && !expected.takes(args.len())
+    {
+        return Err(this.error(ExpandErrorKind::Arity { expected, got: args.len() as u32 }, stx));
+    }
+    H::exprs(args, move |this, args| Ok(Step::Done(Core::Intrinsic(prim, args, this.position(stx)))))
+}
+
+/// Expands `(rg/host name arg ...)`. The name is a fixed symbol, so the host functions that a module calls are known when it compiles.
+fn host_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+    if !this.is_id(name) {
+        return Err(this.error(ExpandErrorKind::BadSyntax, name));
+    }
+    let prim = match this.host_function(name) {
+        Ok(prim) => prim,
+        Err(unknown) => return Err(this.error(unknown, name)),
+    };
     if let Some(expected) = prim.expected_arity()
         && !expected.takes(args.len())
     {

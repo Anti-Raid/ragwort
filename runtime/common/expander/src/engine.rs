@@ -22,6 +22,12 @@ use crate::{ExpandError, ExpandErrorKind};
 /// Shared execution fuel budget for all macro transformers during a load, preventing infinite loops.
 pub const MACRO_FUEL: u64 = 1 << 26;
 
+/// The most characters of a name that `rg/host` looks up. No longer name is found.
+const HOST_NAME_LIMIT: usize = 4096;
+
+/// The most characters of an unknown host function's name that its error shows.
+const SHOWN_NAME: usize = 100;
+
 /// Cache key for `Engine::binding_values`, identifying a binding carried by identifier syntax objects.
 ///
 /// - `Own(kind, id)` — binding local to this load:
@@ -901,8 +907,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(stx)
     }
 
-    /// Resolves `id` to an intrinsic, machine operation or request, if it names one, or else to a host call of the module's
-    /// [`Callable`](ragwort_common_front::Callable).
+    /// Resolves `id` to an intrinsic, machine operation or request, if it names one.
     pub fn primitive(&mut self, id: Stx) -> Result<Option<Prim>, ExpandError> {
         if self.prims.is_empty() {
             for intrinsic in Intrinsic::ALL {
@@ -916,15 +921,23 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             }
         }
         let symbol = self.tree.symbol(id).expect("only identifiers name intrinsics");
-        if let Some(&prim) = self.prims.get(&key(symbol, self.mc)) {
-            return Ok(Some(prim));
+        Ok(self.prims.get(&key(symbol, self.mc)).copied())
+    }
+
+    /// Resolves `id` to a host function of the module's [`Callable`](ragwort_common_front::Callable). Fails with
+    /// [`ExpandErrorKind::UnknownHost`] if none has that name.
+    pub fn host_function(&self, id: Stx) -> Result<Prim, ExpandErrorKind> {
+        let symbol = self.tree.symbol(id).expect("only identifiers name host functions");
+        // The copy is outside the arena, so its length must have a limit.
+        let mut name: String = chars(&self.strings, symbol.name(self.mc)).take(HOST_NAME_LIMIT + 1).collect();
+        if let Some(prim) = self.module.callable().find(&name) {
+            return Ok(prim);
         }
-        let callable = self.module.callable();
-        if callable.hosts.is_empty() {
-            return Ok(None);
+        if let Some((end, _)) = name.char_indices().nth(SHOWN_NAME) {
+            name.truncate(end);
+            name.push_str("...");
         }
-        let name: String = chars(&self.strings, symbol.name(self.mc)).collect();
-        Ok(callable.find(&name))
+        Err(ExpandErrorKind::UnknownHost { name: name.into() })
     }
 
     /// Creates an expander-internal identifier (`INTERNAL` scope) with `at`'s span, unreachable from user source.

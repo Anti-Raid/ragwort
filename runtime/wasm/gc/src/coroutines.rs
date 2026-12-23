@@ -195,6 +195,8 @@ pub(crate) struct Stacks {
     on: u64,
     /// Coroutine handle representing the main program for `(co/running)`, lazily allocated.
     main_coro: u64,
+    /// The coroutine that cannot yield, because the host runs code on its stack from inside a call, or `#f`. See [`pin_running`].
+    pinned: u64,
 }
 
 /// The values that [`Stacks::take_values`] took: `count` slots of `segment` from slot `first`.
@@ -229,6 +231,7 @@ impl Stacks {
             seen: Vec::new(),
             on: Value::FALSE.to_bits(),
             main_coro: Value::FALSE.to_bits(),
+            pinned: Value::FALSE.to_bits(),
         };
         stacks.show(mc, segment, 0);
         stacks.keep_registers(mc);
@@ -859,22 +862,23 @@ pub fn suspend(value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| {
-            let value = Value::from_bits(value);
-            let taken = stacks.take_values(mc, value)?;
-            let closing = Value::from_bits(stacks.current)
-                .downcast::<WasmCoroutine>(mc)
-                .is_some_and(|co| co.state(mc) == CORO_CLOSING);
-            let moved = if closing {
-                Err(ERR_INVALID_ARG)
-            } else {
-                stacks.leave(mc, CORO_SUSPENDED)
-            };
-            let refused = if closing { Fault::NotPending } else { Fault::NoCoroutine };
-            stacks.put_taken(mc, taken, moved)?;
-            stacks.switched_suspend(mc, moved, value, refused)
+            stacks.suspend(mc, Value::from_bits(value))
         });
         report(result)
     })
+}
+
+/// Keeps the running coroutine from yielding until [`pin`] gets the result, which is the coroutine that this kept from it before. The
+/// host is about to run code on the running stack from inside a call, and that call must end first.
+///
+/// One coroutine at a time is enough: code that runs on another one meanwhile cannot get back to a coroutine that was pinned before.
+pub(crate) fn pin_running() -> u64 {
+    with_arena_mut(Value::FALSE.to_bits(), |rt| std::mem::replace(&mut rt.stacks.pinned, rt.stacks.current))
+}
+
+/// Keeps the coroutine `pinned` from yielding, or none with `#f`.
+pub(crate) fn pin(pinned: u64) {
+    with_arena_mut((), |rt| rt.stacks.pinned = pinned);
 }
 
 /// Marks the current coroutine dead, because its body returned `value`, and moves back to its resumer. Returns the byte
@@ -1019,6 +1023,45 @@ impl Stacks {
         self.show_registers(self.registers_of(mc, co));
         self.one_shot = self.one_shot_of(mc, co);
         i32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+
+    /// Does the work of [`suspend`].
+    fn suspend<'gc>(&mut self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<i32, i32> {
+        let taken = self.take_values(mc, value)?;
+        let refused = match Value::from_bits(self.current).downcast::<WasmCoroutine>(mc) {
+            Some(running) => self.refuses_yield(mc, running),
+            None => Some(Fault::NoCoroutine),
+        };
+        let moved = if refused.is_some() {
+            Err(ERR_INVALID_ARG)
+        } else {
+            self.leave(mc, CORO_SUSPENDED)
+        };
+        self.put_taken(mc, taken, moved)?;
+        self.switched_suspend(mc, moved, value, refused.unwrap_or(Fault::NoCoroutine))
+    }
+
+    /// Returns why a yield cannot leave the running coroutine `co`, if it cannot.
+    fn refuses_yield<'gc>(&self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) -> Option<Fault> {
+        if co.state(mc) == CORO_CLOSING {
+            return Some(Fault::NotPending);
+        }
+        if Value::object(mc, co).to_bits() == self.pinned {
+            return Some(Fault::NoCoroutine);
+        }
+        None
+    }
+
+    /// Returns the values on top of the stack, the window's `count` of them, as a return passes them on: a single one is popped, and
+    /// anything else stays there and is `VALUES`.
+    fn counted_value<'gc>(&self, mc: &Mutation<'gc>) -> Result<Value<'gc>, i32> {
+        if self.window.count.get() != 1 {
+            return Ok(Value::VALUES);
+        }
+        let (segment, first) = self.arguments(mc, 1)?;
+        let only = segment.item_slots::<slot::u64>(mc).words().get(first).ok_or(ERR_OUT_OF_BOUNDS)?.get();
+        self.pop(1);
+        Ok(Value::from_bits(only))
     }
 
     /// Leaves the running coroutine in `state`, suspended or dead, and moves back to its resumer. Returns the resumer's top

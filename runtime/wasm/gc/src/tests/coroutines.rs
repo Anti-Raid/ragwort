@@ -9,7 +9,7 @@ use ragwort_common_core::Fault;
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
 use ragwort_wasm_layout::{
-    ContinuationKind, ENTRY_RECORD_SLOTS, RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, START_BODY,
+    ContinuationKind, ENTRY_RECORD_SLOTS, HOST_CO_YIELD, HOST_YIELD, RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, START_BODY,
     START_RECORD_SLOTS, Support,
 };
 
@@ -538,7 +538,8 @@ fn closing_a_waiting_chain_calls_the_finalizers_of_each_coroutine() {
     }
     assert_eq!(gc_coroutine_resume(outer, no), 0);
     assert_eq!(gc_coroutine_resume(inner, no), 0);
-    assert_eq!(gc_coroutine_host_yield(Value::NULL.to_bits()), 0);
+    push_values(sp(), 0);
+    assert_eq!(gc_coroutine_host_yield(HOST_YIELD), 0);
     assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_WAITING, CORO_WAITING));
     let mut at = gc_coroutine_close(outer, no);
     assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_DEAD, CORO_DEAD));
@@ -551,6 +552,50 @@ fn closing_a_waiting_chain_calls_the_finalizers_of_each_coroutine() {
     // The close returns into the record that was on top.
     assert_eq!((at, value()), (0, Value::VOID.to_bits()));
     assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+/// The values of a yield move to the stack of whoever gets them, and leave nothing on the one of the coroutine.
+#[test]
+fn a_yield_of_a_host_call_takes_its_values_along() {
+    for status in [HOST_YIELD, HOST_CO_YIELD] {
+        for count in 0..4 {
+            start(4 << 20, 1);
+            write_record(0, 0, support(Support::ReturnToHost), RecordKind::HostEntry, &[Value::NULL.to_bits()]);
+            set_slot(0, slot(0) | RECORD_MARKED);
+            set_frame(0);
+            set_sp(ENTRY_RECORD_SLOTS as usize);
+            let co = gc_make_coroutine(Value::FALSE.to_bits(), 16);
+            set_root(0, co);
+            assert_eq!(gc_coroutine_host_resume(co, Value::VOID.to_bits()), 0);
+            let below = sp();
+            push_values(below, count);
+            assert_eq!(gc_coroutine_host_yield(status), 0);
+            let first = ENTRY_RECORD_SLOTS as usize;
+            if count == 1 {
+                assert_eq!((value(), sp()), (fix(0), first), "{status}");
+            } else {
+                assert_eq!((value(), sp()), (Value::VALUES.to_bits(), first + count), "{status}");
+                for index in 0..count {
+                    assert_eq!(slot(first + index), fix(index as i64), "{status}");
+                }
+            }
+            assert_eq!(gc_coroutine_host_resume(co, fix(9)), 0);
+            assert_eq!((value(), sp()), (fix(9), below), "{status} {count}");
+            gc_reset();
+        }
+    }
+}
+
+#[test]
+fn a_host_call_with_an_unknown_status_ends_the_run() {
+    start(4 << 20, 1);
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    set_frame(0);
+    push_values(ENTRY_RECORD_SLOTS as usize, 1);
+    for status in [HOST_YIELD - 1, HOST_CO_YIELD + 1] {
+        assert!(gc_coroutine_host_yield(status) < 0, "{status}");
+    }
     gc_reset();
 }
 

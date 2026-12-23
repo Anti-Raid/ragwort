@@ -47,17 +47,17 @@ impl Host<'_> {
         &mut self, kind: ErrorKind, message: Option<&str>, irritants: &[Slot], calls: &[TraceCall<'_>],
     ) -> Result<Root, Fault> {
         let top = self.base.stack_top()?;
-        let error = self.new_error_above(kind, message, irritants, calls);
+        let error = self.new_error_above(kind, message, irritants, calls).and_then(|error| self.root_slot(error));
         let popped = self.base.pop_to(top);
         let error = error?;
         popped?;
         Ok(error)
     }
 
-    /// Does the work of [`Host::new_error`], and leaves what it pushed on the stack.
-    fn new_error_above(
+    /// Pushes the error object that [`Host::new_error`] makes, and returns its slot. Leaves what it is made from on the stack below it.
+    pub fn new_error_above(
         &mut self, kind: ErrorKind, message: Option<&str>, irritants: &[Slot], calls: &[TraceCall<'_>],
-    ) -> Result<Root, Fault> {
+    ) -> Result<Slot, Fault> {
         let message = match message {
             Some(message) => self.push_string(message)?,
             None => self.base.push_args(&[Word::from_bits(VALUE_VOID)])?,
@@ -72,7 +72,7 @@ impl Host<'_> {
         let irritants = self.base.slot(irritants)?.word().bits();
         let calls = self.base.slot(calls)?.word().bits();
         let error = self.base.call_value(Export::MakeErrorObject, &[kind as u64, message, irritants, calls])?.word();
-        self.root_word(error)
+        self.base.push_args(&[error])
     }
 
     /// Pushes `call` as the list `(name file line)`, with `#f` for each part that it does not have. Leaves the parts on the stack.

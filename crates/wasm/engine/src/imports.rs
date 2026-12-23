@@ -21,13 +21,16 @@ pub struct TypedImport {
 /// ([`Engine::instantiate`]) and knows nothing else of the host.
 ///
 /// The methods take `&self`, since the code that they run can call the host again.
+///
+/// A host function that panics leaves the runtime inside a run. So an engine passes the panic on to the host's outermost call, and
+/// afterwards refuses every call into the runtime, as after a trap ([`Access::trapped`](crate::Access::trapped)).
 pub trait Imports<E: Engine> {
     /// Returns the host calls that have a typed import. The list is the same for as long as the instance lives.
     fn typed(&self) -> &[TypedImport];
 
     /// Runs `ragwort.host` / `<name>` for the import at `position` of [`Imports::typed`], and returns its results: the status
-    /// and two words. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
-    fn typed_call(&self, runtime: &mut E::Cx<'_>, position: usize, args: &[u64]) -> (i32, i64, i64);
+    /// and a word. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
+    fn typed_call(&self, runtime: &mut E::Cx<'_>, position: usize, args: &[u64]) -> (i32, i64);
 
     /// Runs `ragwort.host_call(index, base, count) -> status`. See the same section.
     fn host_call(&self, runtime: &mut E::Cx<'_>, index: i32, base: i32, count: i32) -> i32;

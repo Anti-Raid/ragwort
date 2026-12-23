@@ -104,7 +104,7 @@ An export of the runtime holds the runtime while it runs, so compiled code that 
 
 | Import | Signature | Description |
 | --- | --- | --- |
-| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Does operation `op` (below) with `a` and `b`. Code that it runs, it runs until the code ends or yields. The host writes the value that the code returned, raised or yielded to the little-endian `u64` at address `exchange`, and returns `host_code.returned` (`0`), `host_code.raised` (`1`) or `host_code.yielded` (`2`). A failure returns a status negated: `ERR_BUSY` while a run of compiled code is under way (an export called from compiled code cannot nest another run), `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if `op` is unknown. |
+| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Does operation `op` (below) with `a` and `b`. Code that it runs, it runs until the code ends or yields. The host writes the value that the code returned, raised or yielded to the little-endian `u64` at address `exchange`, and returns `host_code.returned` (`0`), `host_code.raised` (`1`), `host_code.yielded` (`2`), or `host_code.host_yielded` (`3`) if a host call in it yielded to the host (4.9). A run can be inside another one, when a host call starts it (4.9). A failure returns a status negated: `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if `op` is unknown. |
 
 | `op` | What the host does |
 | --- | --- |
@@ -123,11 +123,11 @@ To call a procedure from inside its mutation, the runtime makes a coroutine of i
 **Running code from the host.** Four exports run code through operations `1`, `0`, `4` and `3`, for a host that calls no compiled code itself:
 
 - `gc_run_procedure(procedure, arguments)` calls `procedure` with the items of the list `arguments` on the running stack, the main one if no compiled code runs. Such code cannot yield. A value that is no procedure, or one that does not take that many arguments, raises.
-- `gc_run_coroutine(co, values)` resumes `co` with the items of the list `values`, or starts a new one with them as its arguments. It runs `co` until it yields or ends. A coroutine that cannot be resumed raises, as in `co/resume`.
+- `gc_run_coroutine(co, values)` resumes `co` with the items of the list `values`, or starts a new one with them as its arguments. It runs `co` until it yields or ends. A coroutine that cannot be resumed raises, as in `co/resume`. So does one that waits for the host inside another one that waits: the host resumes the outermost.
 - `gc_run_coroutine_error(co, error)` resumes `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends. A new coroutine fails with `error` and runs none of its code. A coroutine that cannot be resumed raises, as in `co/resume-error` (4.17).
 - `gc_run_close(co, renew)` closes `co`, or resets it to the procedure `renew` unless that is `#f` (4.17). The `after` thunks of a suspended coroutine run first. If one raises, `co` is closed or reset all the same.
 
-Each returns a list that starts with how the code ended: `(#t value ...)` with the values that it returned, `(#nil value ...)` with the values that it yielded, or `(#f raised)`. They run from outside a mutation, so the code collects as at the top level. They fail with `ERR_TYPE` for a wrong argument, which for `gc_run_close` includes the main coroutine and one that is running, and otherwise with the status of the run. After a run that failed, such as one out of work, the coroutine is dead, and can be reset.
+Each returns a list that starts with how the code ended: `(#t value ...)` with the values that it returned, `(#nil value ...)` with the values that it yielded, `(#none value ...)` with those that a host call in it yielded to the host (4.9), or `(#f raised)`. They run from outside a mutation, so the code collects as at the top level. They fail with `ERR_TYPE` for a wrong argument, which for `gc_run_close` includes the main coroutine and one that is running, and otherwise with the status of the run. After a run that failed, such as one out of work, the coroutine is dead, and can be reset.
 
 `gc_main_coroutine()` returns the coroutine that stands for the main program, so a host can take "which coroutine to run on" as one argument: for that coroutine it calls `gc_run_procedure(procedure, arguments)`, and for any other one `gc_run_close(co, procedure)` and then `gc_run_coroutine(co, arguments)`. That ends what a suspended coroutine was doing, so a host that wants to keep it reads `wasm_coroutine.state` first: `coroutine_state.suspended` or `coroutine_state.waiting` says that the coroutine can go on.
 
@@ -145,7 +145,7 @@ no compiler of its own. `gc_load_module(name, sources, libraries, implicit)` tak
 - `implicit`: a list of `Module` objects whose exports the module sees without requiring them, as a language's prelude, or `()` or
   `#f` for none.
 
-Calls of host functions in the source compile by the declarations that the host gave with `gc_set_hosts` (4.9); a runtime given
+Calls of host functions in the source, `(rg/host name arg ...)`, compile by the declarations that the host gave with `gc_set_hosts` (4.9); a runtime given
 none knows no host call.
 
 **Compiler options.** `gc_load_module` compiles with the options in the record at `gc_compiler_options_addr()`, as it is when
@@ -286,6 +286,7 @@ and its result are `i64`s. A site that would pass more than 32 values does the w
 | Allocation | there is no room to allocate a pair or a closure inline | the live values to keep, then the parameters of `gc_cons` or `gc_make_closure` |
 | Pause | the work left is used up (4.15) | the live values to save in the record, then the resume function's index from the table base |
 | Call | the procedure is no closure that takes exactly these arguments | the procedure, the arguments |
+| Host call's call | a host call answered `HOST_TAIL_CALL` (4.9) | the procedure |
 | Write barrier | the stored value is an object (4.7) | the object that it is stored in, the slot's word offset from its header, the value |
 | Table read | the read at the site does not find the value (4.12) | the table, the key, the address of the cell |
 

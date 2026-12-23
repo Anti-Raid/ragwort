@@ -40,7 +40,7 @@ pub enum Form {
     /// `(rg/dot object name ...)`: reads a field of a table or a struct, as the core form `dot` does. The reader writes it for
     /// `object.name`.
     Dot,
-    /// `rg/intr` and `rg/intr/apply`: the core forms that call primitives. See
+    /// `rg/intr`, `rg/intr/apply` and `rg/host`: the core forms that call primitives and host functions. See
     /// [`CoreForm::Intrinsic`] and the forms after it.
     Primitive(CoreForm),
     Define,
@@ -138,7 +138,7 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 65] = [
+const KEYWORDS: [(&str, Keyword); 66] = [
     ("rg/builtin-struct", Keyword::Form(Form::BuiltinStruct)),
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
@@ -151,6 +151,7 @@ const KEYWORDS: [(&str, Keyword); 65] = [
     ("rg/dot", Keyword::Form(Form::Dot)),
     ("rg/intr", Keyword::Form(Form::Primitive(CoreForm::Intrinsic))),
     ("rg/intr/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyIntrinsic))),
+    ("rg/host", Keyword::Form(Form::Primitive(CoreForm::Host))),
     ("rg/interpolate", Keyword::Form(Form::Interpolate)),
     ("define", Keyword::Form(Form::Define)),
     ("set!", Keyword::Form(Form::Set)),

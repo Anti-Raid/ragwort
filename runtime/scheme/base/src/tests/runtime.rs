@@ -64,9 +64,9 @@ fn fault_of(fault: ragwort::host::Fault) -> Fault {
         ragwort::host::Fault::OutOfMemory => Fault::OutOfMemory,
         ragwort::host::Fault::OutOfFuel => Fault::OutOfFuel,
         ragwort::host::Fault::WrongType => Fault::WrongType,
-        ragwort::host::Fault::OutOfRange => Fault::OutOfRange,
+        ragwort::host::Fault::OutOfRange | ragwort::host::Fault::TooDeep => Fault::OutOfRange,
         ragwort::host::Fault::Immutable => Fault::Immutable,
-        ragwort::host::Fault::Suspended => Fault::NotPending,
+        ragwort::host::Fault::Suspended | ragwort::host::Fault::Busy => Fault::NotPending,
     }
 }
 
@@ -78,7 +78,7 @@ impl TestRuntime {
     pub fn new(bytes: usize) -> Self {
         let (engine, module) = engine();
         let heap = u32::try_from(bytes).expect("a heap that fits the runtime");
-        Self(Runtime::start(engine, module, heap).expect("a runtime"))
+        Self(Runtime::start(engine, module, heap, &[]).expect("a runtime"))
     }
 
     /// Makes an empty table, in which `require`s look modules up by name.

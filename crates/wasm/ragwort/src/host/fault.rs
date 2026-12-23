@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::host::ErrorKind;
+
 /// Why a host operation failed.
 ///
 /// These are the failures of the host's own calls. An error that a program raises is a value of the program.
@@ -21,6 +23,32 @@ pub enum Fault {
     Immutable,
     /// The coroutine yielded and can still go on, so it is not free for a load. See [`Host::load`](crate::host::Host::load).
     Suspended,
+    /// The coroutine is running: a [`HostFunction`](crate::host::HostFunction) can run code on any coroutine but the one that called it
+    /// and those that wait for that one. Also the failure of an export that needs the runtime to itself, such as a collection.
+    Busy,
+    /// Too many [`HostFunction`](crate::host::HostFunction)s run code inside each other: see
+    /// [`MAX_NESTED_RUNS`](crate::host::MAX_NESTED_RUNS).
+    TooDeep,
+}
+
+impl Fault {
+    /// Returns the kind of the error object that a program gets for this failure of a [`HostFunction`](crate::host::HostFunction).
+    pub const fn kind(self) -> ErrorKind {
+        match self {
+            Fault::Malformed => ErrorKind::Malformed,
+            Fault::OutOfMemory => ErrorKind::OutOfMemory,
+            Fault::OutOfFuel => ErrorKind::OutOfFuel,
+            Fault::WrongType => ErrorKind::WrongType,
+            Fault::OutOfRange | Fault::TooDeep => ErrorKind::OutOfRange,
+            Fault::Immutable => ErrorKind::Immutable,
+            Fault::Suspended | Fault::Busy => ErrorKind::NotPending,
+        }
+    }
+
+    /// Returns whether this failure of a [`HostFunction`](crate::host::HostFunction) ends the run, so that no `guard` catches it.
+    pub const fn ends_run(self) -> bool {
+        matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::OutOfFuel)
+    }
 }
 
 impl fmt::Display for Fault {
@@ -33,6 +61,8 @@ impl fmt::Display for Fault {
             Fault::OutOfRange => "out of range",
             Fault::Immutable => "immutable object",
             Fault::Suspended => "the coroutine is suspended: resume or reset it",
+            Fault::Busy => "the coroutine is running",
+            Fault::TooDeep => "too many host functions run code inside each other",
         };
         formatter.write_str(message)
     }

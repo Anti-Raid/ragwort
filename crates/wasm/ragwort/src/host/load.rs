@@ -21,6 +21,8 @@ pub enum Loaded {
     /// A top-level form yielded `values`, a list: see [`Host::read_list`]. [`Host::resume`] goes on with the forms, and returns the
     /// value of the last one in the end. Until then `module` is only half loaded, so no other module may require it.
     Yielded { module: Root, values: Root, warnings: Root },
+    /// As `Yielded`, but a host function yielded `values` to the host: see [`Reply::HostYield`](crate::host::Reply::HostYield).
+    HostYielded { module: Root, values: Root, warnings: Root },
     /// A top-level form raised this value, and nothing caught it. The forms before it ran. See [`Host::render_error`].
     Raised(Root),
     /// The source did not read, expand or compile, and no form ran. The value is an error object: see [`Host::load_problem`].
@@ -225,8 +227,10 @@ impl Host<'_> {
     /// provide, without requiring them.
     ///
     /// Fails with [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the load. After [`Fault::OutOfMemory`] the
-    /// host must end the step. Fails with [`Fault::WrongType`] if `co` is no coroutine.
+    /// host must end the step. Fails with [`Fault::WrongType`] if `co` is no coroutine. Inside a
+    /// [`HostFunction`](crate::host::HostFunction), it fails as [`Host::resume`] does.
     pub fn load(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root], co: &Root) -> Result<Loaded, Fault> {
+        self.check_free(co)?;
         if self.is_suspended(co)? {
             return Err(Fault::Suspended);
         }
@@ -306,6 +310,7 @@ impl Host<'_> {
                 Ok(Loaded::Ran { module, last: self.root_word(last)?, warnings })
             }
             Resumed::Yielded(values) => Ok(Loaded::Yielded { module, values, warnings }),
+            Resumed::HostYielded(values) => Ok(Loaded::HostYielded { module, values, warnings }),
             Resumed::Raised(raised) => Ok(Loaded::Raised(raised)),
         }
     }

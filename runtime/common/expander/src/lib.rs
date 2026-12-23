@@ -104,9 +104,11 @@ pub enum ExpandErrorKind {
     NotAForm,
     /// An `rg/intr` or a form that applies it names something that is not an intrinsic available to the code.
     UnknownIntrinsic,
+    /// An `rg/host` names a function that the host does not have.
+    UnknownHost { name: Box<str> },
     /// An `rg/intr/apply` names a request that cannot be spread (see `Request::spreads`). `apply` of its procedure spreads it instead.
     NoSpread,
-    /// An `rg/intr` has a number of arguments that the primitive does not accept.
+    /// An `rg/intr` or `rg/host` has a number of arguments that the primitive or the host function does not accept.
     Arity { expected: ragwort_common_core::ExpectedArity, got: u32 },
     /// A `break` or `continue` names a loop that is not around it.
     Label,
@@ -179,6 +181,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::ForSyntax => "for-syntax binding used in runtime code",
             ExpandErrorKind::NotAForm => "list does not start with a form name",
             ExpandErrorKind::UnknownIntrinsic => "unknown intrinsic",
+            ExpandErrorKind::UnknownHost { name } => return write!(formatter, "no host function named {name}"),
             ExpandErrorKind::NoSpread => "request cannot be spread: use apply",
             ExpandErrorKind::Arity { .. } => unreachable!(),
             ExpandErrorKind::Label => "break or continue outside enclosing loop",

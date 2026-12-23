@@ -256,7 +256,7 @@ exports! {
     fn gc_coroutine_finally(co: value, finalizer: value) -> i32 = crate::coroutines::records::finalizers::coroutine_finally;
     fn gc_coroutine_host_resume(co: value, val: value) -> i32 = crate::coroutines::records::coroutine_host_resume;
     fn gc_coroutine_host_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_host_resume_error;
-    fn gc_coroutine_host_yield(values: value) -> i32 = crate::coroutines::records::coroutine_host_yield;
+    fn gc_coroutine_host_yield(status: i32) -> i32 = crate::coroutines::records::coroutine_host_yield;
     fn gc_coroutine_suspend(val: value) -> i32 = crate::coroutines::suspend;
     fn gc_coroutine_finish(val: value) -> i32 = crate::coroutines::finish;
     fn gc_coroutine_current() -> value = crate::coroutines::current;
@@ -265,6 +265,7 @@ exports! {
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
     fn gc_stack_spread(count: u32) -> i32 = crate::coroutines::stack_spread;
     fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
+    fn gch_host_fault(host: u32, kind: u32) -> value = crate::control::host_fault;
     fn gc_make_error_object(kind: u32, message: value, irritants: value, calls: value) -> value = crate::control::make_error_object;
     fn gc_error_kind(err: value) -> i32 = crate::control::error_kind;
     fn gc_error_message(err: value) -> value = crate::control::error_message;

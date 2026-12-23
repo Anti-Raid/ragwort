@@ -47,7 +47,7 @@ fn on_wasm(source: &str) -> Seen {
     let mut loader = Loader::bare(HEAP);
     match loader.load("main", source) {
         Loaded::Ran { last, .. } => seen(loader.word(&last)),
-        Loaded::Yielded { .. } => panic!("a form yielded"),
+        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Raised(raised) => Seen::Raised(loader.error_kind(&raised)),
         Loaded::Failed(error) => panic!("the source does not load: {}", loader.problem(&error)),
     }

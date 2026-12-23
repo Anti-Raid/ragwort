@@ -11,7 +11,7 @@ use super::*;
 const TYPED: [(&str, u32); 9] =
     [("take0", 0), ("take1", 1), ("take2", 2), ("take3", 3), ("take4", 4), ("take5", 5), ("take6", 6), ("take7", 7), ("take8", 8)];
 
-/// Builds a module that imports `imports` from `ragwort.host`, each as `arity` `i64`s to `(i32, i64, i64)`, and exports each
+/// Builds a module that imports `imports` from `ragwort.host`, each as `arity` `i64`s to `(i32, i64)`, and exports each
 /// under its own name as a function that passes its parameters on: what compiled code does for a host call. It also imports
 /// `ragwort.host_call` and exports it as `host_call`.
 fn caller(imports: &[(&str, u32)]) -> Vec<u8> {
@@ -22,7 +22,7 @@ fn caller(imports: &[(&str, u32)]) -> Vec<u8> {
     let mut code = CodeSection::new();
     let count = imports.len() as u32;
     for (index, (name, arity)) in (0..).zip(imports) {
-        types.ty().function(vec![ValType::I64; *arity as usize], [ValType::I32, ValType::I64, ValType::I64]);
+        types.ty().function(vec![ValType::I64; *arity as usize], [ValType::I32, ValType::I64]);
         imported.import(HOST_MODULE, name, EntityType::Function(index));
     }
     types.ty().function([ValType::I32, ValType::I32, ValType::I32], [ValType::I32]);
@@ -59,11 +59,11 @@ fn compiled_code_calls_the_host_and_gets_its_answers() {
             args.push(Val::I64(number));
             expected += number * number;
         }
-        let mut results = [Val::I32(0), Val::I64(0), Val::I64(0)];
+        let mut results = [Val::I32(0), Val::I64(0)];
         let func = linked.get_func(&mut instance.store, name).expect(name);
         func.call(&mut instance.store, &args, &mut results).expect("the call returns");
-        let results = (results[0].unwrap_i32(), results[1].unwrap_i64(), results[2].unwrap_i64());
-        assert_eq!(results, (position, i64::from(arity), expected), "{name}");
+        let results = (results[0].unwrap_i32(), results[1].unwrap_i64());
+        assert_eq!(results, (10 * position + arity as i32, expected), "{name}");
     }
     let host_call = linked.get_typed_func::<(i32, i32, i32), i32>(&mut instance.store, "host_call").expect("host_call");
     assert_eq!(host_call.call(&mut instance.store, (3, 2, 1)).expect("the call returns"), 321);

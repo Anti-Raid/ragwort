@@ -16,7 +16,7 @@ use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
 use ragwort_wasm_inline::{Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
-    ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
+    ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
     ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
     WINDOW_BASE, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
     objects::{WasmContinuation, WasmWinder},
@@ -709,9 +709,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// and `!spread`, otherwise passes arguments on the running segment through `ragwort.host_call`.
     ///
     /// For non-tail calls `call_stop` has already pushed the continuation record, so `HOST_VALUE`, `HOST_RAISE`,
-    /// `HOST_CALL`, `HOST_YIELD`, and `HOST_FAULT` all return or transfer control cleanly through the convention.
+    /// `HOST_TAIL_CALL`, `HOST_YIELD`, and `HOST_FAULT` all return or transfer control cleanly through the convention.
     fn host_call(&self, code: &mut InstructionSink<'_>, index: u16, args: &[Val], spread: bool, tail: bool) {
-        let second = self.convention.scratch.value;
         if !spread
             && let Some(&(func_idx, arity)) = self.plan.typed_hosts.get(&index)
             && args.len() == arity as usize
@@ -720,8 +719,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_get(self.local(arg));
             }
             code.call(func_idx);
-            code.local_set(second).local_set(self.wide).local_set(self.status);
-            self.host_dispatch_reply(code, second, tail);
+            code.local_set(self.wide).local_set(self.status);
+            self.host_dispatch_reply(code, tail);
             return;
         }
 
@@ -771,21 +770,21 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             .i32_shl()
             .i32_add()
             .local_set(scratch);
-        // Read reply slots before lowering `sp`.
+        // Read the reply before lowering `sp`.
         code.local_get(self.status).i32_const(0).i32_ge_s().if_(BlockType::Empty);
         code.local_get(scratch).i64_load(self.memarg64(0)).local_set(self.wide);
-        code.local_get(self.status).i32_const(HOST_CALL).i32_eq().if_(BlockType::Empty);
-        code.local_get(scratch).i64_load(self.memarg64(8)).local_set(second);
         code.end();
-        code.end();
-        // Restore `sp = slot_addr` (drops reply slots or untouched argument slots on fault).
+        // Restore `sp = slot_addr` (drops the reply or untouched argument slots on fault). The slots of `HOST_TAIL_CALL` stay for the
+        // call, and those of the yields for the runtime.
+        code.local_get(self.status).i32_const(HOST_TAIL_CALL).i32_lt_s().if_(BlockType::Empty);
         code.global_get(window).local_get(scratch).i32_store(self.memarg32(u64::from(WINDOW_SP)));
-        self.host_dispatch_reply(code, second, tail);
+        code.end();
+        self.host_dispatch_reply(code, tail);
     }
 
-    /// Dispatches the result of a host call: `self.status` is `HOST_*`, `self.wide` is the first reply word, and
-    /// `second` is the second reply word (for `HOST_CALL`).
-    fn host_dispatch_reply(&self, code: &mut InstructionSink<'_>, second: u32, tail: bool) {
+    /// Dispatches the result of a host call: `self.status` is `HOST_*`, and `self.wide` is the reply word. For `HOST_TAIL_CALL` that is
+    /// the procedure, which is also on the stack, below its arguments.
+    fn host_dispatch_reply(&self, code: &mut InstructionSink<'_>, tail: bool) {
         code.local_get(self.status).i32_const(HOST_VALUE).i32_eq().if_(BlockType::Empty);
         self.convention.return_value(code, self.wide);
         code.end();
@@ -796,12 +795,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(self.wide);
         self.convention.control_call(code, Control::Raise);
         code.end();
-        code.local_get(self.status).i32_const(HOST_CALL).i32_eq().if_(BlockType::Empty);
-        code.local_get(self.wide).local_get(second);
-        self.convention.control_call(code, Control::Apply);
+        code.local_get(self.status).i32_const(HOST_TAIL_CALL).i32_eq().if_(BlockType::Empty);
+        self.convention.host_requested_call(code, self.wide, self.helper(Helper::HostCall));
         code.end();
-        code.local_get(self.status).i32_const(HOST_YIELD).i32_eq().if_(BlockType::Empty);
-        code.local_get(self.wide);
+        // `HOST_YIELD` and `HOST_CO_YIELD`.
+        code.local_get(self.status).i32_const(HOST_YIELD).i32_ge_s().if_(BlockType::Empty);
+        code.local_get(self.status);
         self.convention.control_call(code, Control::CoroutineHostYield);
         code.end();
         // `HOST_FAULT`: the host wrote `-(fault.kind() + 2)` to `last_error`.

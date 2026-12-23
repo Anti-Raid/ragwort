@@ -567,7 +567,7 @@ impl Builder {
         if !new_typed_hosts.is_empty() {
             for (offset, &(_, name, arity)) in (0u32..).zip(&new_typed_hosts) {
                 let ty_idx = INIT_TYPE + 1 + offset;
-                self.types.ty().function(vec![ValType::I64; arity as usize], [ValType::I32, ValType::I64, ValType::I64]);
+                self.types.ty().function(vec![ValType::I64; arity as usize], [ValType::I32, ValType::I64]);
                 self.imports.import(TYPED_HOST_MODULE, name, EntityType::Function(ty_idx));
             }
             self.typed_hosts = typed_map;

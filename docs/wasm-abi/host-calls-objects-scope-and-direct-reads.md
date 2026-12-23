@@ -38,48 +38,84 @@ The host gives bytes back with the same `against_heap`. A host that makes many e
 
 ### 4.9 Host calls
 
-Compiled code calls a host call through imports that the host defines. `ragwort::host` has no way to add host calls yet, so it defines `ragwort.host_call` as one that always fails:
+A script calls a function of the host with `(rg/host name arg ...)`, where `name` is a fixed symbol. A name that the host did not declare is a compile error, `no host function named <name>`, and so is a number of arguments that the function does not take. Host calls have names of their own: a primitive of the same name, which `rg/intr` finds, does not get in the way. In Rust, `ragwort::host::HostFunction` is such a function.
+
+Compiled code calls a host call through imports that the host defines:
 
 | Import | Signature | Description |
 | --- | --- | --- |
-| `ragwort.host` / `<name>` | `(a1: i64, .., an: i64) -> (i32, i64, i64)` | Runs the host call `<name>` on its `n` arguments, given as parameters. Only for a host call of fixed arity `n`, at most `MAX_FLAT_HOST = 8`. Returns a status and the two slots of the reply below. |
+| `ragwort.host` / `<name>` | `(a1: i64, .., an: i64) -> (i32, i64)` | Runs the host call `<name>` on its `n` arguments, given as parameters. Only for a host call of fixed arity `n`, at most `MAX_FLAT_HOST = 8`. Returns a status and the word of the reply below. |
 | `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Runs host call `index` on the `count` arguments in slots `base..base + count` of the running segment, where slot `n` is at `Window.base + n * 8`. They must be the top slots: `base + count` slots are in use below `Window.sp`. Returns a status. For any host call; compiled code uses it for an optional or rest arity, for more than 8 arguments, and for a spread call. |
 
-A typed import takes no stores and no `Window` reads: the reply comes back as results, and its unused words are `0`. The host refuses to link a module that imports a `ragwort.host` name it has no host call of that fixed arity for (`EngineError::UnknownHost`).
+A typed import takes no stores and no `Window` reads: the reply comes back as results. For `HOST_FAULT` the word is `0`. The host refuses to link a module that imports a `ragwort.host` name it has no host call of that fixed arity for (`EngineError::UnknownHost`).
 
 For `ragwort.host_call`, compiled code
 
-stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host reads them in memory and writes the reply there, with no export call: on success it writes its reply from slot `base` up and sets `Window.sp` past it. A reply takes up to two slots. If `base + 2` slots do not fit the segment, the host calls `gc_stack_grow` before the call runs, while the arguments are below `sp`, since growing may collect. So compiled code reads `Window` again after the call. Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_common_front::Callable`):
+stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host reads them in memory and writes the reply there, with no export call: on success it writes its reply to slot `base` and sets `Window.sp` past it. If slot `base` does not fit the segment, which only happens without arguments, the host calls `gc_stack_grow` before the call runs, while the arguments are below `sp`, since growing may collect. So compiled code reads `Window` again after the call. Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_common_front::Callable`):
 
-| Status | Name | Slots from `base` |
+| Status | Name | The word, in slot `base` |
 | --- | --- | --- |
 | `0` | `HOST_VALUE` | The value of the call. |
 | `1` | `HOST_RAISE` | A value to raise at the call. |
-| `2` | `HOST_CALL` | A procedure, then the list of its arguments: a tail call that replaces the host call. |
-| `3` | `HOST_YIELD` | A list of yielded values (`Reply::HostYield`), parking the coroutine chain in `CORO_WAITING` (4.17). |
-| `-1` | `HOST_FAULT` | Unchanged, and `sp` too. The host keeps the fault and writes `-(fault.kind() + 2)` to the last-error word for `gc_raise_fault`. |
+| `2` | `HOST_TAIL_CALL` | A procedure to call in place of the host call, as a tail call. Its arguments are on the stack: see below. |
+| `3` | `HOST_YIELD` | None. The call yields the values on the stack to the host: see below. |
+| `4` | `HOST_CO_YIELD` | None. The call yields the values on the stack to whoever resumed the coroutine, as `co/yield` does. |
+| `-1` | `HOST_FAULT` | Unchanged, and `sp` too. The host writes `-(kind + 2)` to the last-error word for `gc_raise_fault`, where `kind` is a `fault_kind.*` number. |
 
-A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves inside a step, and the host keeps the arguments of a typed import and every value that it makes or reads on the current stack (4.4), so they stay valid until it returns. A host yield outside a host-resumed coroutine raises `no-coroutine`; inside one, compiled code calls `gc_coroutine_host_yield`, parking the coroutine chain in `CORO_WAITING` and returning `Ran::Yielded { values, host: true }` to the host (4.17).
+**`HOST_TAIL_CALL`.** The host leaves the procedure and then its arguments on the stack, sets `Window.sp` past them, and writes the number of arguments to `Window.count`. The procedure goes into slot `base`. For a typed import that is the slot at `Window.sp` as compiled code left it, and the procedure is also the word that the import returns. For `(handler "hello" 3)`:
+
+| Slot | Holds |
+| --- | --- |
+| `base` | `handler` |
+| `base + 1` | `"hello"` |
+| `base + 2` | `3` |
+
+and `Window.count` is `2`. A closure of exactly that many parameters, up to `params_max`, gets the arguments straight from the slots. Any other procedure gets them in a list, as with `receive` (4.15). A host must not leave anything else above `base`: a script can loop through such calls, and what stays would fill the stack.
+
+**`HOST_YIELD` and `HOST_CO_YIELD`.** The host leaves the values on the stack from slot `base` on, sets `Window.sp` past them, and writes their number to `Window.count`. There can be any number of them, also none. For `(rg/host fetch-user "ann")` whose host function yields the ticket `7`, slot `base` holds `7` and `Window.count` is `1`. Compiled code then calls `gc_coroutine_host_yield(status)`, which takes them. The coroutine waits, and what it is resumed with is the result of the host call; resuming it with an error raises that error at the call. The two differ in who gets the values:
+
+| | `HOST_CO_YIELD` | `HOST_YIELD` |
+| --- | --- | --- |
+| Gets the values | whoever resumed the coroutine, a script or the host | the host that resumed the outermost coroutine |
+| Waits | the coroutine | the coroutine, and each one that waits for it, up to the one that the host resumed |
+| The host reads | `host_code.yielded`, if it resumed the coroutine | `host_code.host_yielded` |
+| Goes on with | `co/resume`, or a resume by the host | a resume of the outermost coroutine by the host |
+
+If a host call resumed a coroutine on the way, that host call is the host here (below). Both raise `no-coroutine` on the main coroutine, and `not-pending` if a coroutine that would wait is closing.
+
+**Faults.** `HOST_FAULT` raises an error object that does not say where it comes from. So a host uses it only to end the run, with `out-of-memory`, `out-of-fuel` or `malformed`, which no guard catches. For any other fault it calls `gch_host_fault(index, kind)`, which makes an error object that names the host call, as in `send: wrong type of argument`, and answers with `HOST_RAISE`.
+
+**Work.** The Rust host spends one unit of work for each host call, so that a loop of host calls runs out of fuel. It does so by lowering the counter at `gc_work_addr()`.
+
+A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves inside a step, and the host keeps the arguments of a typed import and every value that it makes or reads on the current stack (4.4), so they stay valid until it returns.
 
 **Host calls in source the runtime loads.** Source that the runtime compiles itself (`gc_load_module`, 4.20) names host calls like any other code, so the runtime must know them. The host gives their declarations once, with `gc_set_hosts(decls)`, after `gc_init` and before the first load: `decls` is a vector with one vector per library, in the order the host numbers them, and each library holds one vector of `host_decl.items` (5) items per host call:
 
 | Item | Holds |
 | --- | --- |
-| 0 | the name, a string |
+| 0 | the name, a string; a script cannot call a name of more than 4,096 characters |
 | 1 | how the arity is given: `host_arity.exactly`, `range`, `at_least`, `even` or `one_of` |
 | 2, 3 | the two numbers of that arity: the count; the least and the most; the least; nothing; or the bit set of counts and the least of the open end, `-1` for none |
-| 4 | the flags (`HostFlags`: `DISCARD`, `REORDER`, `FOR_FIRST`) |
+| 4 | the flags: `host_flag.discard` lets the compiler drop a call whose result is unused, and `host_flag.reorder` lets it change the order of calls that have this flag |
 
-The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. After a refused name, `gc_host_clash()` returns the position of its host call, counted over the entries of every library in order. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. A host gives the declarations once, right after it starts the runtime.
+The runtime keeps the declarations for the life of the instance and refuses a second call, a name that repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. After a refused name, `gc_host_clash()` returns the position of its host call, counted over the entries of every library in order. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. A host gives the declarations once, right after it starts the runtime.
 
-**Calling back into ragwort.** A host call may call a procedure and use what it returns. The host runs it from inside the host call, in a coroutine, much as `ragwort.host_code` runs one (4.19):
+**Running code from a host call.** A host call may load source and run code on any coroutine that is not running, as a C function in Lua may resume another thread. It uses the exports that a host uses outside a run (4.19, 4.20):
 
-1. It writes the values that it holds, the procedure and the list of the arguments among them, to the current stack (4.4), and makes a coroutine of the procedure with `gc_make_coroutine(procedure, 0)`.
-2. It enters the coroutine with `enter_resume`. The run's entry record and frames go above the host's values, and a capture stops at the coroutine's start record (4.15), so no continuation holds the host call or its values.
-3. A pause cannot end the step, since the host call is inside it, so the host collects inside the step with `gc_collect_in_step` and goes on with `continue_run`. The callback shares the run's allowance (4.3).
-4. When the coroutine returns or raises, the host drops it and lowers `sp` to where it was, and the host call gets the value or the raised value. It keeps the value on the current stack before its next export call.
+1. It keeps the values that it still needs on the current stack (4.4) or in root slots.
+2. It resumes a coroutine with `gc_run_coroutine(co, values)`. For a procedure, it makes one with `gc_make_coroutine(procedure, 0)`, or resets one with `gc_run_close(co, procedure)`. The run's entry record goes above the host's values, and the frames go on the segment of `co`. A capture stops at the start record of `co` (4.15), so no continuation holds the host call or its values.
+3. The export asks for the run through `ragwort.host_code`, inside the run that called the host. The inner run sets a pause point of its own, so the host reads `Window.pause_at` before it and writes the same number back after it. Both runs share one allowance (4.3).
+4. The export returns how the run ended, and the host call goes on. A coroutine that yielded with `co/yield` stays suspended, and any later host call or script can resume it. One that a host yield left waiting can be resumed by any later host call, or by the host outside a run.
 
-Host calls of the callback may call back in turn. Each level holds a native frame of the host and of the engine, so a host refuses a callback that nests deeper than a limit of its own with `out-of-range`; 8 levels are enough in practice. A callback that yields, to its resumer or to the host, fails with `no-coroutine`. The host calls of the callback use the same host state as the host call that waits for it, so a host must be able to lend that state while a call runs.
+For example, the host call gets `(#t 3)` if the code returned `3`, `(#nil 1 2)` if it yielded `1` and `2`, `(#none 7)` if a host call in it yielded `7` to the host, and `(#f x)` if it raised `x`.
+
+The rules:
+
+- The coroutine that called the host is running, and so is every coroutine that waits for that one, the main one included. The host refuses to run anything on them. `HOST_TAIL_CALL` calls a procedure on the running coroutine.
+- Some code runs on the stack of the coroutine that called the host, below the host call: compile-time code of a load, and the finalizers of a coroutine that the host call closes. A yield there raises `no-coroutine`, since the host call could not wait with the coroutine.
+- A run that ends for its allowance or for memory ends inside the host call. The host unwinds it (`gc_unwind_run` ends the innermost run only), and its host call then returns `HOST_FAULT`, which ends the outer run too.
+- Each level holds a native frame of the host and of the engine, and an overflow of the native stack is a trap, so a host needs a limit on how deep these runs nest. `ragwort::host` allows 16 and fails with `out-of-range` past that.
+- The host calls of an inner run use the same host state as the host call that waits for it, so a host must be able to lend that state while a call runs.
 
 ### 4.10 Host objects
 

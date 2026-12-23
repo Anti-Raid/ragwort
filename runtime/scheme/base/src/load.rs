@@ -23,7 +23,7 @@ use crate::{Error, Expander, Top};
 /// What [`load_with`] builds a module from.
 ///
 /// - `name`: the module's name.
-/// - `callable`: the host calls that its code can call by name, besides the standard primitives.
+/// - `callable`: the host calls that its code can make by name.
 /// - `printer`: writes the values in its interpolated strings, such as `ragwort_printer_scheme::printer`. With `None`, every
 ///   interpolated value must be a string.
 /// - `files`: its files, in order. They form one body.

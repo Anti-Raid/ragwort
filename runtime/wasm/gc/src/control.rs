@@ -9,8 +9,10 @@ use std::collections::VecDeque;
 use ragwort_common_types::external::{ExternalRef, ExternalRefs};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::pair::Pairs;
+use ragwort_common_types::string::Strings;
+use ragwort_common_types::symbol::Symbols;
 use ragwort_common_core::Fault;
-use ragwort_common_core::failure::Failure;
+use ragwort_common_core::failure::{Failure, Operation};
 use ragwort_common_core::objects::{self, BoxFields, Condition, ConditionFields};
 use ragwort_common_core::report::Entry;
 use ragwort_common_core::structs::Structs;
@@ -164,6 +166,26 @@ pub fn make_error_object(kind: u32, message: u64, irritants: u64, calls: u64) ->
         room(mc, SMALL)?;
         let failure = mc.frozen(Failure { fault, operation: None }).map_err(code)?;
         let made = Condition::new(mc, failure, Value::from_bits(message), irritants, calls).map_err(code)?;
+        Ok(Value::object(mc, made))
+    })
+}
+
+/// Makes the error object of a fault of kind `kind`, an index into [`Fault::KINDS`], that host call `host` failed with, without
+/// raising it. The report names the host call, as it names a built-in procedure. Fails with [`ERR_OUT_OF_BOUNDS`] for a kind that ends the
+/// program, and for a host call that `gc_set_hosts` did not declare.
+pub fn host_fault(host: u32, kind: u32) -> u64 {
+    with_mutation_u64(|mc| {
+        let fault = Fault::of_kind(kind as usize).ok_or(ERR_OUT_OF_BOUNDS)?;
+        if fault.is_fatal() {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let number = u16::try_from(host).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        let declared = crate::compile::hosts().def(number).ok_or(ERR_OUT_OF_BOUNDS)?;
+        room(mc, SMALL + declared.name.len())?;
+        let name = Symbols::of_arena(mc).map_err(code)?.intern_str(&Strings::new(mc), declared.name).map_err(code)?;
+        let irritants = Pairs::new(mc).list(&[name.value(mc)]).map_err(code)?;
+        let failure = mc.frozen(Failure { fault, operation: Some(Operation::Host(number)) }).map_err(code)?;
+        let made = Condition::new(mc, failure, Value::VOID, irritants, Value::FALSE).map_err(code)?;
         Ok(Value::object(mc, made))
     })
 }

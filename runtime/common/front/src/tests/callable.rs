@@ -30,11 +30,11 @@ fn host_calls_get_only_their_flags() {
 }
 
 #[test]
-fn a_name_that_is_standard_or_taken_clashes() {
+fn only_a_name_that_is_taken_clashes() {
     const STANDARD: &[HostDef] = &[HostDef { name: "string-append", arity: ExpectedArity::AtLeast(0), flags: HostFlags::empty() }];
     const REQUEST: &[HostDef] = &[HostDef { name: "call/cc", arity: ExpectedArity::Exactly(1), flags: HostFlags::empty() }];
     assert_eq!(Callable::new(&[TEXT, MORE]).clash(), None);
-    assert_eq!(Callable::new(&[STANDARD]).clash(), Some("string-append"));
-    assert_eq!(Callable::new(&[REQUEST]).clash(), Some("call/cc"));
+    // `rg/host` finds only host calls, so they can share a name with a primitive.
+    assert_eq!(Callable::new(&[STANDARD, REQUEST]).clash(), None);
     assert_eq!(Callable::new(&[TEXT, TEXT]).clash(), Some("shout"));
 }

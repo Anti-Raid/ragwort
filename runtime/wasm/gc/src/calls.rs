@@ -16,7 +16,7 @@ use ragwort_common_types::pair::Pairs;
 
 use ragwort_wasm_layout::{
     HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
-    HOST_CODE_RETURNED, HOST_CODE_YIELDED,
+    HOST_CODE_HOST_YIELDED, HOST_CODE_RETURNED, HOST_CODE_YIELDED,
 };
 
 use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERROR_SENTINEL, RUNTIME, code, coroutines, last_error, report_u64, set_last_error};
@@ -40,6 +40,7 @@ enum Ended {
     Returned(u64),
     Raised(u64),
     Yielded(u64),
+    HostYielded(u64),
 }
 
 /// Runs `body` in a mutation of the arena with the runtime released, so that the procedures that it [`call`]s can call the
@@ -67,7 +68,7 @@ fn called<'gc>(ended: Ended) -> Result<Called<'gc>, i32> {
     match ended {
         Ended::Returned(value) => Ok(Called::Returned(Value::from_bits(coroutines::first_returned(value)?))),
         Ended::Raised(raised) => Ok(Called::Raised(Value::from_bits(raised))),
-        Ended::Yielded(_) => Err(ERR_INVALID_ARG),
+        Ended::Yielded(_) | Ended::HostYielded(_) => Err(ERR_INVALID_ARG),
     }
 }
 
@@ -90,7 +91,15 @@ pub(crate) fn link(program: u64, module: u64) -> Result<u64, i32> {
 /// Runs operation `op` of `ragwort.host_code` with `(a, b)` and reads its value from `EXCHANGE`.
 fn host_code(op: u32, a: u64, b: u64) -> Result<Ended, i32> {
     let exchange = EXCHANGE.with(|cell| cell.as_ptr() as usize as u32);
-    let status = crate::abi::host_code(op, a, b, exchange);
+    // These two run code on the running stack, so a yield there would leave this call. The others run code on another coroutine, or none.
+    let status = if matches!(op, HOST_CODE_CALL | HOST_CODE_CLOSE) {
+        let outer = coroutines::pin_running();
+        let status = crate::abi::host_code(op, a, b, exchange);
+        coroutines::pin(outer);
+        status
+    } else {
+        crate::abi::host_code(op, a, b, exchange)
+    };
     // The exports that ran in the call left their own errors and questions to the host.
     crate::hosted::begin();
     let value = EXCHANGE.get();
@@ -101,18 +110,20 @@ fn host_code(op: u32, a: u64, b: u64) -> Result<Ended, i32> {
         HOST_CODE_RETURNED => Ok(Ended::Returned(value)),
         HOST_CODE_RAISED => Ok(Ended::Raised(value)),
         HOST_CODE_YIELDED => Ok(Ended::Yielded(value)),
+        HOST_CODE_HOST_YIELDED => Ok(Ended::HostYielded(value)),
         _ => Err(ERR_INVALID_ARG),
     }
 }
 
 /// Runs operation `op` of `ragwort.host_code` from outside [`released`], so that the run may collect inside the step. Returns a
 /// list whose first item says how the run ended, and whose others are its values: `#t` if it returned them, `#nil` if it yielded
-/// them, and `#f` if it raised the only one.
+/// them, `#none` if a host call in it yielded them to the host, and `#f` if it raised the only one.
 fn run(op: u32, a: u64, b: u64) -> Result<u64, i32> {
     let (how, value) = match host_code(op, a, b)? {
         Ended::Returned(value) => (Value::TRUE, value),
         Ended::Raised(raised) => (Value::FALSE, raised),
         Ended::Yielded(value) => (Value::NIL, value),
+        Ended::HostYielded(value) => (Value::NONE, value),
     };
     coroutines::records::listed_run(how, value)
 }

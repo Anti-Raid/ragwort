@@ -7,7 +7,7 @@ use ragwort_wasm_engine::{Access, Engine, EngineError};
 
 use crate::host::base::{Addresses, BaseHost, Export, RootSlot, Slot};
 use crate::host::code::Code;
-use crate::host::{Fault, Host, Roots};
+use crate::host::{Fault, Functions, Host, HostFunction, Roots};
 
 /// The number of root slots that a runtime starts with. The table grows when they are all taken.
 const ROOTS: u32 = 64;
@@ -31,7 +31,7 @@ const ROOTS: u32 = 64;
 ///             host.print(last, PrintMode::Write)
 ///         }
 ///         // Only code on another coroutine than the main one can yield.
-///         Loaded::Yielded { .. } => Err(Fault::Malformed),
+///         Loaded::Yielded { .. } | Loaded::HostYielded { .. } => Err(Fault::Malformed),
 ///         Loaded::Raised(raised) => {
 ///             let raised = host.push_root(&raised)?;
 ///             host.render_error(raised)
@@ -53,9 +53,12 @@ impl<E: Engine> Runtime<E> {
     /// Instantiates `module`, the compiled runtime (`ragwort_wasm_gc.wasm`), and starts an arena of `heap` bytes in it. One
     /// compiled module can start any number of runtimes.
     ///
-    /// Fails with [`EngineError::Stamp`] if the runtime has another memory layout than the one this crate was built for.
-    pub fn start(engine: &E, module: &E::Module, heap: u32) -> Result<Self, EngineError> {
-        let code = Rc::new(Code::new(Roots::new(RootSlot::new(0))));
+    /// Scripts can call the functions of every table in `functions` with `rg/host`. See [`HostFunction`].
+    ///
+    /// Fails with [`EngineError::Stamp`] if the runtime has another memory layout than the one this crate was built for, and with
+    /// [`EngineError::HostName`] if two functions have the same name.
+    pub fn start(engine: &E, module: &E::Module, heap: u32, functions: &[&'static [HostFunction]]) -> Result<Self, EngineError> {
+        let code = Rc::new(Code::new(Roots::new(RootSlot::new(0)), Functions::new(functions)));
         let imports: Rc<Code<E>> = Rc::clone(&code);
         let mut instance = engine.instantiate(module, imports)?;
         let mut results = [0];
@@ -70,7 +73,12 @@ impl<E: Engine> Runtime<E> {
         }
         let addresses = Addresses::read(&mut instance).map_err(|_| EngineError::Start(-1))?;
         code.start(&mut E::cx(&mut instance), addresses).map_err(|_| EngineError::Start(-1))?;
-        Ok(Self { instance, addresses, code })
+        let mut runtime = Self { instance, addresses, code };
+        let code = Rc::clone(&runtime.code);
+        let mut step = runtime.step().map_err(|_| EngineError::Start(-1))?;
+        code.functions().declare(&mut step.host().map_err(|_| EngineError::Start(-1))?)?;
+        drop(step);
+        Ok(runtime)
     }
 
     /// Starts a step, which lasts until the returned [`Step`] is dropped. Objects never move inside a step.

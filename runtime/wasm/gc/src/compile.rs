@@ -114,15 +114,15 @@ pub(crate) fn reset_compiler_options() {
 }
 
 /// Returns the host call declarations of the instance: none until [`set_hosts`] gave them.
-fn hosts() -> Callable {
+pub(crate) fn hosts() -> Callable {
     Callable::new(HOSTS.with(Cell::get).unwrap_or(&[]))
 }
 
 /// Takes the declarations of the host's host calls, so that source loaded with [`load_module`] can call them by name. `decls`
 /// is a vector of libraries in the order that the host numbers them; each library is a vector of entries, and each entry a
 /// vector of `host_decl.items` items: the name (a string), the arity kind (`host_arity.*`), its two numbers, and the flags.
-/// Fails with `ERR_INVALID_ARG` if the instance has declarations already, if a name is that of a standard primitive or
-/// repeats an earlier one, or if there are more than 65,536 entries; with `ERR_TYPE` for a malformed entry. See
+/// Fails with `ERR_INVALID_ARG` if the instance has declarations already, if a name repeats an earlier one, or if there are
+/// more than 65,536 entries; with `ERR_TYPE` for a malformed entry. See
 /// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 ///
 /// The declarations live for the life of the instance, outside the arena, so the instance takes them only once.
@@ -150,8 +150,7 @@ pub fn set_hosts(decls: u64) -> i32 {
     }
 }
 
-/// Returns the position of the host call whose name the last [`set_hosts`] refused as a standard primitive's or an earlier
-/// call's, counted over the entries of every library in order, so the host can name it. Fails with `ERR_NOT_FOUND` if that
+/// Returns the position of the host call whose name the last [`set_hosts`] refused as an earlier call's, counted over the entries of every library in order, so the host can name it. Fails with `ERR_NOT_FOUND` if that
 /// call refused no name.
 pub fn host_clash() -> i32 {
     match CLASH.with(Cell::get) {

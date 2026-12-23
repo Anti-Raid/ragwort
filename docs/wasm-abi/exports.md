@@ -13,7 +13,7 @@ by the facts of the layout JSON (4.14).
 can load and run programs without. A host passes the exports of `compiled code` through when it instantiates a
 compiled module, and needs to know nothing more about them. The exception is `gc_intrinsic`, which a host may call too.
 
-The prefix `gch_` marks an export that exists only for hosts, such as `gch_vector`, which stands in for an intrinsic call, and `gch_charge`.
+The prefix `gch_` marks an export that exists only for hosts, such as `gch_vector`, which stands in for an intrinsic call, `gch_charge` and `gch_host_fault`.
 
 ### 5.1 Lifecycle & Arena Statistics
 
@@ -179,7 +179,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_raise` | `(val: u64) -> i32` | compiled code | Raises `val` to the nearest guard, running winders. |
 | `gc_call` | `(procedure: u64, args: u64) -> u64` | host (optional) | Calls `procedure` with the items of the list `args` from inside the runtime, through `ragwort.host_code` (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
 | `gc_run_procedure` | `(procedure: u64, arguments: u64) -> u64` | host | Calls `procedure` with the items of the list `arguments` on the running stack, where it cannot yield. Returns `(#t value ...)` or `(#f raised)` (4.19). Fails with `ERR_TYPE` if `arguments` is no proper list, or with the status of the run. |
-| `gc_run_coroutine` | `(co: u64, values: u64) -> u64` | host | Resumes or starts `co` with the items of the list `values`, and runs it until it yields or ends. Returns `(#t value ...)`, `(#nil value ...)` if it yielded, or `(#f raised)` (4.19). Fails with `ERR_TYPE` or the status of the run. |
+| `gc_run_coroutine` | `(co: u64, values: u64) -> u64` | host | Resumes or starts `co` with the items of the list `values`, and runs it until it yields or ends. Returns `(#t value ...)`, `(#nil value ...)` if it yielded, `(#none value ...)` if a host call yielded to the host, or `(#f raised)` (4.19). Fails with `ERR_TYPE` or the status of the run. |
 | `gc_run_coroutine_error` | `(co: u64, error: u64) -> u64` | host | Resumes `co` by raising `error` inside it, and runs it until it yields or ends. Returns the same lists as `gc_run_coroutine` (4.19). Fails with `ERR_TYPE` or the status of the run. |
 | `gc_run_close` | `(co: u64, renew: u64) -> u64` | host | Closes `co` (`renew == #f`) or resets it to procedure `renew`, running its `after` thunks first. Returns a list that starts with `#t`, or `(#f raised)` if a thunk raised (4.19). Fails with `ERR_TYPE`, also for a coroutine that is running or the main one, or with the status of the run. |
 | `gc_load_module` | `(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64` | host | Reads, expands and compiles the module `name` from `sources` (a string, or a list of `(file-name . text)` pairs), resolving its `require`s in the table `libraries` (or `#f`) and seeing the modules of the list `implicit` (or `#f`). Returns `(#t . #(module procedure warnings))`, where `procedure` runs the module's forms, or `(#nil . error)` for a source that does not load; fails with `ERR_TYPE`, `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`, or `ERR_INVALID_ARG` for a compiler options record with a bit that names nothing (4.20). |
@@ -225,7 +225,7 @@ See [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)
 | `gc_coroutine_finally` | `(co: u64, finalizer: u64) -> i32` | compiled code | Adds procedure `finalizer` to those that run once `co` has ended, and returns the top record, with `#<void>` to deliver (4.17). Raises `not-pending` for a coroutine that has ended or is closing and for the main one, and `wrong-type` for other values. |
 | `gc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | compiled code | Host entry resume (`Wasm::resume`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain (4.17). |
 | `gc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | compiled code | Host entry raise (`Wasm::raise_in`): enters `CORO_NEW`, `CORO_SUSPENDED`, or rejoins a `CORO_WAITING` chain and raises `err` (4.17). |
-| `gc_coroutine_host_yield` | `(values: u64) -> i32` | compiled code | Parks the running coroutine chain in `CORO_WAITING` and returns `values` through `HostYieldToHost` (4.17). |
+| `gc_coroutine_host_yield` | `(status: i32) -> i32` | compiled code | Yields the top `Window.count` slots for a host call that answered `status` (4.9): `HOST_YIELD` parks the running coroutine chain in `CORO_WAITING` and gives them to the host through `HostYieldToHost` (4.17), and `HOST_CO_YIELD` does what `gc_coroutine_suspend` does. |
 | `gc_coroutine_suspend` | `(val: u64) -> i32` | compiled code | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val` (rewriting a `HostEntry` record to `YieldToHost`). Raises `no-coroutine` in the main program. |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | compiled code | Marks the running coroutine dead and returns the resumer's top record with `val`. |
 | `gc_stack_grow` | `(slots: u32) -> i32` | both | Moves the running segment's records to one with at least `slots` more free words (at least doubling capacity), and updates `Window`. Never collects. |
@@ -238,6 +238,7 @@ Backed by `ragwort_common_core::objects::Condition`.
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
 | `gc_make_error_object` | `(kind: u32, message: u64, irritants: u64, calls: u64) -> u64` | host | Makes an error object of kind `kind`, not raised. See below. |
+| `gch_host_fault` | `(host: u32, kind: u32) -> u64` | host | Makes the error object of a fault of kind `kind` in host call `host`, not raised. Its report names the host call (4.9). Fails with `ERR_OUT_OF_BOUNDS` for a kind that ends a program and for a host call that was not declared. |
 | `gc_error_kind` | `(err: u64) -> i32` | host (optional) | Returns the kind of the error as an index into `Fault::KINDS` (`Fault::Error` = `10`), or negative error. |
 | `gc_error_message` | `(err: u64) -> u64` | host | Returns the error message string. |
 | `gc_error_irritants` | `(err: u64) -> u64` | both | Returns the irritants list, as `error-object-irritants` gives it. |

@@ -159,7 +159,11 @@ impl Control {
 
     fn params(self) -> &'static [ValType] {
         match self {
-            Control::SetSupport | Control::Capture | Control::RaiseFault | Control::StackSpread => &[ValType::I32],
+            Control::SetSupport
+            | Control::Capture
+            | Control::RaiseFault
+            | Control::StackSpread
+            | Control::CoroutineHostYield => &[ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
             Control::Throw
             | Control::SetMark
@@ -176,7 +180,6 @@ impl Control {
             Control::Raise
             | Control::Jump
             | Control::ValuesList
-            | Control::CoroutineHostYield
             | Control::CoroutineSuspend
             | Control::CoroutineFinish => &[ValType::I64],
             Control::CallTarget | Control::EscapeDone => &[ValType::I64, ValType::I32],
@@ -762,10 +765,18 @@ impl Convention {
     /// A closure of exactly that many parameters gets them from the stack. Any other procedure gets them in a list, through the
     /// support module's `Apply`.
     pub fn call_with_values(&self, code: &mut InstructionSink<'_>, procedure: u32, value: u32, below: u32) {
-        let Scratch { address, record: target, value: list, .. } = self.scratch;
-        let below = (below * SLOT) as i32;
         self.is_values(code, value);
         code.if_(BlockType::Empty);
+        self.call_with_pushed(code, procedure, below);
+        code.end();
+        self.drop_slots(code, (below * SLOT) as i32);
+        self.call_procedure(code, procedure, &[value], None);
+    }
+
+    /// The part of [`Convention::call_with_values`] for values on top of the stack, with their number in `Window.count`.
+    fn call_with_pushed(&self, code: &mut InstructionSink<'_>, procedure: u32, below: u32) {
+        let Scratch { address, record: target, value: list, .. } = self.scratch;
+        let below = (below * SLOT) as i32;
         self.paths.is_object(code, procedure, WASM_CLOSURE);
         code.if_(BlockType::Empty);
         self.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_ARITY);
@@ -793,14 +804,32 @@ impl Convention {
             code.local_get(target).return_call_indirect(self.table, self.types.calls[count as usize]);
         }
         code.end().end();
-        code.local_get(value).call(self.function(Control::ValuesList)).local_set(list);
+        code.i64_const(Value::VALUES.to_bits() as i64).call(self.function(Control::ValuesList)).local_set(list);
         self.raise_on_error(code, list);
         self.drop_slots(code, below);
         code.local_get(procedure).local_get(list);
         self.control_call(code, Control::Apply);
-        code.end();
-        self.drop_slots(code, below);
-        self.call_procedure(code, procedure, &[value], None);
+    }
+
+    /// Makes the call that a host call asked for with `HOST_TAIL_CALL`, as a tail call: through `shared`, the module's
+    /// [`Convention::host_call_helper`], or in place without one.
+    pub fn host_requested_call(&self, code: &mut InstructionSink<'_>, procedure: u32, shared: Option<u32>) {
+        if let Some(shared) = shared {
+            code.local_get(procedure).return_call(shared);
+            return;
+        }
+        self.call_with_pushed(code, procedure, 1);
+    }
+
+    /// Returns the function that calls its parameter, a procedure, for a host call that answered `HOST_TAIL_CALL`. The arguments are on
+    /// top of the stack, with their number in `Window.count`, and the procedure is in the slot below them.
+    pub fn host_call_helper(&self) -> Function {
+        let convention = self.with_scratch(1);
+        let mut function = Function::new(Scratch::LOCALS);
+        let mut code = function.instructions();
+        convention.call_with_pushed(&mut code, 0, 1);
+        code.unreachable().end();
+        function
     }
 
     /// Lowers `sp` by `bytes`.

@@ -176,8 +176,8 @@ impl From<Intrinsic> for Prim {
     }
 }
 
-/// What a module's code can call besides the standard primitives, which every module can name with `rg/intr`:
-/// the host calls of the runtime's host libraries, in the order that the runtime installs them.
+/// The host calls that a module's code can make with `rg/host`: those of the runtime's host libraries, in the order that the
+/// runtime installs them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Callable {
     pub hosts: &'static [&'static [HostDef]],
@@ -207,13 +207,13 @@ impl Callable {
         None
     }
 
-    /// Returns the name of the first host call that has the name of a standard primitive or of an earlier host call. `rg/intr` finds
-    /// the standard primitive or the earlier call by that name, so the host call would never run. A runtime refuses such libraries.
+    /// Returns the name of the first host call that has the name of an earlier one. `rg/host` finds the earlier call by that name, so
+    /// the host call would never run. A runtime refuses such libraries.
     pub fn clash(self) -> Option<&'static str> {
         let mut seen = std::collections::HashSet::new();
         for library in self.hosts {
             for def in library.iter() {
-                if is_standard_name(def.name) || !seen.insert(def.name) {
+                if !seen.insert(def.name) {
                     return Some(def.name);
                 }
             }
@@ -269,16 +269,6 @@ impl Callable {
     pub fn constructor_of(self, _declared: &ragwort_common_core::structs::BuiltinStruct) -> Option<Intrinsic> {
         None
     }
-}
-
-/// Returns whether `name` names an intrinsic, a machine operation or a request.
-fn is_standard_name(name: &str) -> bool {
-    for intrinsic in Intrinsic::ALL {
-        if intrinsic.name() == name {
-            return true;
-        }
-    }
-    name.parse::<MachineOp>().is_ok() || name.parse::<Request>().is_ok()
 }
 
 /// The operation performed by a [`Prim::Slot`]: load operations take 0 arguments, while store operations
@@ -612,7 +602,7 @@ pub enum CompileError {
     UnknownSlot(u32),
     /// An import is referenced where it cannot be used as a value.
     Import(module::Unusable),
-    /// A host call has the name of a standard primitive or of an earlier host call. See [`Callable::clash`].
+    /// A host call has the name of an earlier host call. See [`Callable::clash`].
     HostName(&'static str),
     /// The back end has no compiler yet, such as wasm until its compiler exists.
     NoCompiler,
@@ -687,7 +677,7 @@ impl fmt::Display for CompileError {
             Self::Global { kind: GlobalError::Unbound, .. } => write!(formatter, "undefined identifier"),
             Self::Global { kind: GlobalError::Immutable, .. } => write!(formatter, "cannot assign to immutable binding"),
             Self::Global { kind: GlobalError::Import(unusable), .. } => Self::Import(*unusable).fmt(formatter),
-            Self::HostName(name) => write!(formatter, "host call {name} has the name of a standard primitive or another host call"),
+            Self::HostName(name) => write!(formatter, "host call {name} has the name of another host call"),
             Self::NoCompiler => formatter.write_str("this back end cannot compile yet"),
             Self::NotYet(construct) => write!(formatter, "this back end cannot compile {construct} yet"),
             Self::Unbound(var) => write!(formatter, "unbound variable {}", var.0),

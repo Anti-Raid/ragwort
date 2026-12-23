@@ -1053,6 +1053,8 @@ enum Helper {
     Pause(usize),
     /// Calls a procedure with `.0` arguments. See [`Convention::call_helper`].
     Call(usize),
+    /// Makes the call that a host call asked for. See [`Convention::host_call_helper`].
+    HostCall,
 }
 
 impl Helper {
@@ -1067,6 +1069,7 @@ impl Helper {
             Helper::Path(path) => path.values(),
             Helper::Pause(live) => live,
             Helper::Call(arguments) => arguments + 1,
+            Helper::HostCall => 1,
         }
     }
 
@@ -1076,6 +1079,7 @@ impl Helper {
             Helper::Path(path) => path.params(),
             Helper::Pause(live) => live + 1,
             Helper::Call(arguments) => arguments + 1,
+            Helper::HostCall => 1,
         }
     }
 
@@ -1085,6 +1089,7 @@ impl Helper {
             Helper::Path(path) => convention.paths.helper(path),
             Helper::Pause(live) => convention.pause_helper(live as u32),
             Helper::Call(arguments) => convention.call_helper(arguments as u32),
+            Helper::HostCall => convention.host_call_helper(),
         }
     }
 }

@@ -952,7 +952,7 @@ struct Reached<'gc> {
 pub struct ModuleBuilder<'b, 'gc> {
     name: Symbol<'gc>,
     name_value: Value<'gc>,
-    /// What the module's code can call besides the standard primitives (see [`ModuleBuilder::set_callable`]).
+    /// The host calls that the module's code can make (see [`ModuleBuilder::set_callable`]).
     callable: Callable,
     backend: &'b dyn BackendCompile,
     /// Printer definition for interpolated strings, if configured.
@@ -1216,12 +1216,12 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         self.name_value
     }
 
-    /// Sets what the module's code can call besides the standard primitives.
+    /// Sets the host calls that the module's code can make.
     pub fn set_callable(&mut self, callable: Callable) {
         self.callable = callable;
     }
 
-    /// Returns the module's [`Callable`] intrinsic configuration.
+    /// Returns the host calls that the module's code can make.
     pub fn callable(&self) -> Callable {
         self.callable
     }

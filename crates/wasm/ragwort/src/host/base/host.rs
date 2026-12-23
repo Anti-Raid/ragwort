@@ -5,8 +5,8 @@ use std::fmt;
 
 use ragwort_wasm_engine::layout::{
     ALLOC_CURSOR, ALLOC_YOUNG, ERROR_SENTINEL, FIXNUM_MASK, INDEX_SHIFT, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT,
-    INLINE_STRING_TAG, LENGTH_SHIFT, PAGE, RECORD_WORDS, STARTS_OFFSET, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
-    STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_SP,
+    INLINE_STRING_TAG, LENGTH_SHIFT, PAGE, RECORD_WORDS, STARTS_OFFSET, STATUS_BUSY, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
+    STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_COUNT, WINDOW_PAUSE_AT, WINDOW_SP,
 };
 use ragwort_wasm_engine::{Access, Export, Trap, TrapKind};
 
@@ -309,8 +309,12 @@ impl<'a> BaseHost<'a> {
     /// Pops `slot` and every slot above it. Does nothing if `slot` is the next free one. As with [`BaseHost::pop_args`], the
     /// caller must have pushed them.
     pub fn pop_to(&mut self, slot: Slot) -> Result<(), Fault> {
-        let count = self.stack_top()?.0.checked_sub(slot.0).ok_or(Fault::OutOfRange)?;
-        self.pop_args(count)
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        if slot.0 > window.used() {
+            return Err(Fault::OutOfRange);
+        }
+        Window::set_sp(memory, window.base + 8 * slot.0, &self.addresses)
     }
 
     /// Returns a borrowed view of the value at `slot`, or [`Fault::OutOfRange`] if `slot` is at or above `stack_top`.
@@ -411,6 +415,22 @@ impl<'a> BaseHost<'a> {
         self.view()?.word(u64::from(self.addresses.work))
     }
 
+    /// Spends `units` units of work. Fails with [`Fault::OutOfFuel`] if fewer are left, and spends those.
+    pub fn spend_work(&mut self, units: u64) -> Result<(), Fault> {
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let left = MemoryView::new(memory, self.addresses.heap_base).word(u64::from(self.addresses.work))?;
+        Self::store(memory, u64::from(self.addresses.work), &left.saturating_sub(units).to_le_bytes())?;
+        if units > left {
+            return Err(Fault::OutOfFuel);
+        }
+        Ok(())
+    }
+
+    /// Sets the status that [`BaseHost::last_status`] returns, for compiled code that called the host.
+    pub fn set_last_status(&mut self, status: i32) -> Result<(), Fault> {
+        self.write(self.addresses.last_error, &status.to_le_bytes())
+    }
+
     /// Writes `bytes` to linear memory at `address`. The caller must own that memory, such as the scratch buffer or a record
     /// that the ABI lets a host write.
     pub fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), Fault> {
@@ -439,6 +459,30 @@ impl<'a> BaseHost<'a> {
             }
         }
         self.write(address, bytes)
+    }
+
+    /// Moves the top `count` slots down to `to`, and pops the slots that were between.
+    pub fn move_down(&mut self, to: Slot, count: u32) -> Result<(), Fault> {
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        let from = window.used().checked_sub(count).filter(|from| to.0 <= *from).ok_or(Fault::OutOfRange)?;
+        let first = (window.base + 8 * from) as usize;
+        let target = (window.base + 8 * to.0) as usize;
+        if window.sp as usize > memory.len() {
+            return Err(Fault::Malformed);
+        }
+        memory.copy_within(first..window.sp as usize, target);
+        Window::set_sp(memory, window.base + 8 * (to.0 + count), &self.addresses)
+    }
+
+    /// Sets the number of values that compiled code finds on top of the stack.
+    pub fn set_value_count(&mut self, count: u32) -> Result<(), Fault> {
+        self.write(self.addresses.stack_window + WINDOW_COUNT, &u64::from(count).to_le_bytes())
+    }
+
+    /// Sets the units of work left at which compiled code pauses. Unlike `gc_set_pause`, this keeps the last status.
+    pub fn set_pause_at(&mut self, work: u64) -> Result<(), Fault> {
+        self.write(self.addresses.stack_window + WINDOW_PAUSE_AT, &work.to_le_bytes())
     }
 
     /// Calls a status/count-returning `export`, decoding negative status codes into a [`Fault`].
@@ -556,6 +600,7 @@ impl<'a> BaseHost<'a> {
             STATUS_OUT_OF_BOUNDS => Fault::OutOfRange,
             STATUS_IMMUTABLE => Fault::Immutable,
             STATUS_OUT_OF_WORK => Fault::OutOfFuel,
+            STATUS_BUSY => Fault::Busy,
             _ => Fault::Malformed,
         }
     }

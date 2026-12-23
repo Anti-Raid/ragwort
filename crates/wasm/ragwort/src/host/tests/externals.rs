@@ -334,7 +334,7 @@ impl Programs {
     fn run(&mut self, it: &Root, body: &str) -> String {
         match self.try_run(it, body).expect("the program runs") {
             Resumed::Returned(values) => self.loader.print(&values, PrintMode::Write),
-            Resumed::Yielded(_) => panic!("the program yielded twice"),
+            Resumed::Yielded(_) | Resumed::HostYielded(_) => panic!("the program yielded twice"),
             Resumed::Raised(raised) => {
                 let report = self.loader.report(&raised);
                 report.lines().next().unwrap_or_default().to_string()
@@ -351,7 +351,7 @@ impl Programs {
         let source = format!("(require scheme) (let ((it (co/yield 0))) {body})");
         let loaded = self.loader.load_on("main", &[("main", &source)], &[], &co, FUEL).expect("the load runs");
         match loaded {
-            Loaded::Yielded { .. } => {}
+            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => {}
             Loaded::Failed(error) => panic!("{}", self.loader.problem(&error)),
             _ => panic!("the program did not ask for its value"),
         }

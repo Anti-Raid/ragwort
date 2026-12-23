@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 use ragwort_common_core::Fault;
 use ragwort_common_core::arity::Shape;
+use ragwort_common_core::host::HostFlags;
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::objects::Common;
 use ragwort_common_intrinsics::Intrinsic;
@@ -661,6 +662,8 @@ pub const HOST_CODE_RETURNED: u32 = 0;
 pub const HOST_CODE_RAISED: u32 = 1;
 /// What `ragwort.host_code` returns when the coroutine yielded.
 pub const HOST_CODE_YIELDED: u32 = 2;
+/// What `ragwort.host_code` returns when a host call in the coroutine yielded to the host.
+pub const HOST_CODE_HOST_YIELDED: u32 = 3;
 /// The items of one host call's entry in the declarations that `gc_set_hosts` takes: its name, how its arity is given, the two
 /// numbers of that arity, and its flags. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 pub const HOST_DECL_ITEMS: u32 = 5;
@@ -674,6 +677,10 @@ pub const HOST_ARITY_AT_LEAST: u32 = 2;
 pub const HOST_ARITY_EVEN: u32 = 3;
 /// The arity kind of a host call that takes the counts in the bit set `a`, and also `b` or more arguments when `b` is not `-1`.
 pub const HOST_ARITY_ONE_OF: u32 = 4;
+/// The flag of a host call that the compiler may drop when its result is unused.
+pub const HOST_FLAG_DISCARD: u32 = HostFlags::DISCARD.bits() as u32;
+/// The flag of a host call that the compiler may move past other calls with this flag.
+pub const HOST_FLAG_REORDER: u32 = HostFlags::REORDER.bits() as u32;
 /// Bytes of the compiler options record.
 pub const COMPILER_OPTIONS_BYTES: u32 = size_of::<CompilerOptionsRecord>() as u32;
 /// Byte offset of the record's `passes` word.
@@ -934,11 +941,15 @@ pub const LAST_ERROR_BYTES: u32 = 4;
 pub const HOST_VALUE: i32 = 0;
 /// The status of a host call that raises. The raised value is in slot `base`.
 pub const HOST_RAISE: i32 = 1;
-/// The status of a host call that tail-calls a procedure. The procedure is in slot `base`, and the list of its arguments in
-/// slot `base + 1`.
-pub const HOST_CALL: i32 = 2;
-/// The status of a host call that yields to the host. The list of yielded values is in slot `base`.
+/// The status of a host call that tail-calls a procedure. The procedure is in slot `base`, and its arguments are in the slots
+/// after it, up to `Window.sp`. Their number is in `Window.count`.
+pub const HOST_TAIL_CALL: i32 = 2;
+/// The status of a host call that yields to the host. The values are in the slots from `base` up to `Window.sp`, with their number
+/// in `Window.count`.
 pub const HOST_YIELD: i32 = 3;
+/// The status of a host call that yields to whoever resumed the coroutine, as `co/yield` does. The values are where [`HOST_YIELD`]
+/// has them.
+pub const HOST_CO_YIELD: i32 = 4;
 /// The status of a host call that failed. The host keeps the fault.
 pub const HOST_FAULT: i32 = -1;
 
@@ -1104,6 +1115,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_code.returned", HOST_CODE_RETURNED);
     facts.add("host_code.raised", HOST_CODE_RAISED);
     facts.add("host_code.yielded", HOST_CODE_YIELDED);
+    facts.add("host_code.host_yielded", HOST_CODE_HOST_YIELDED);
     facts.add("external.indexed", EXTERNAL_INDEXED);
     facts.add("host_decl.items", HOST_DECL_ITEMS);
     facts.add("host_arity.exactly", HOST_ARITY_EXACTLY);
@@ -1111,6 +1123,8 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_arity.at_least", HOST_ARITY_AT_LEAST);
     facts.add("host_arity.even", HOST_ARITY_EVEN);
     facts.add("host_arity.one_of", HOST_ARITY_ONE_OF);
+    facts.add("host_flag.discard", HOST_FLAG_DISCARD);
+    facts.add("host_flag.reorder", HOST_FLAG_REORDER);
     facts.add("compiler_options.abort_trials", COMPILER_OPTIONS_ABORT_TRIALS);
     facts.add("compiler_options.no_limit", OWN_INLINE_NO_LIMIT);
     for &(name, bit) in PASS_BITS {
@@ -1202,8 +1216,9 @@ pub fn facts() -> Vec<Fact> {
     }
     facts.add("host_status.value", HOST_VALUE);
     facts.add("host_status.raise", HOST_RAISE);
-    facts.add("host_status.call", HOST_CALL);
-    facts.add("host_status.yield", HOST_YIELD);
+    facts.add("host_status.tail_call", HOST_TAIL_CALL);
+    facts.add("host_status.host_yield", HOST_YIELD);
+    facts.add("host_status.co_yield", HOST_CO_YIELD);
     facts.add("host_status.fault", HOST_FAULT);
     // Code names intrinsics by number.
     facts.add("intrinsics", Intrinsic::index_hash());

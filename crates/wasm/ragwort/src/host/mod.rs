@@ -6,6 +6,7 @@
 //! - [`Fault`] says why an operation failed.
 //! - [`Root`] keeps a value alive across steps. [`Roots`] tracks which root slots of a runtime are taken.
 //! - [`Host::push_external`] gives a program a token for a value of the host.
+//! - [`HostFunction`] is a Rust function that a program calls.
 //! - [`ExternalTable`] and [`ExternalVector`] are tables and vectors whose data the host keeps, and
 //!   [`Host::make_external_string`] makes a string whose text it keeps. [`Externals`] holds those of a runtime.
 
@@ -19,6 +20,7 @@ mod coroutines;
 mod errors;
 mod external;
 mod fault;
+mod functions;
 mod load;
 mod numbers;
 mod options;
@@ -66,10 +68,11 @@ mod values;
 mod vm_recorded;
 
 pub use code::Code;
-pub use coroutines::Resumed;
+pub use coroutines::{MAX_NESTED_RUNS, Resumed};
 pub use errors::{ErrorKind, TraceCall};
 pub use external::{CACHE_LIMIT, EXTERNAL_TEXT, ExternalTable, ExternalValue, ExternalVector, Externals, PlainValue, Refused};
 pub use fault::Fault;
+pub use functions::{Args, Arity, Failure, Functions, HostFlags, HostFunction, Reply};
 pub use load::{LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
 pub use held::{EXTERNAL_COST, Held, HeldList, Size};
@@ -131,15 +134,22 @@ pub struct Host<'a> {
     base: BaseHost<'a>,
     roots: &'a Roots,
     externals: &'a Externals,
+    /// How many runs of code are under way around this host.
+    runs: u32,
 }
 
 impl<'a> Host<'a> {
     /// Creates a `Host` over `base`, and clears the dropped roots: see [`Host::clear_roots`]. `roots` and `externals` must be the
     /// ones of the runtime of `base`.
     pub fn new(base: BaseHost<'a>, roots: &'a Roots, externals: &'a Externals) -> Result<Self, Fault> {
-        let mut host = Self { base, roots, externals };
+        let mut host = Self { base, roots, externals, runs: 0 };
         host.clear_roots()?;
         Ok(host)
+    }
+
+    /// Returns this host for a [`HostFunction`] that code calls, with `runs` runs of code under way.
+    pub fn inside(self, runs: u32) -> Self {
+        Self { runs, ..self }
     }
 
     /// Returns the primitive operations that only read.

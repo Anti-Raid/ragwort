@@ -267,6 +267,7 @@ exports! {
     MakeClosure = "gc_make_closure" (I32, I32, I32) -> I64;
     SetPause = "gc_set_pause" (I64) -> I32;
     UnwindRun = "gc_unwind_run" () -> I32;
+    HostFault = "gch_host_fault" (I32, I32) -> I64;
     MakeErrorObject = "gc_make_error_object" (I32, I64, I64, I64) -> I64;
     ErrorKind = "gc_error_kind" (I64) -> I32;
     ErrorMessage = "gc_error_message" (I64) -> I64;
@@ -304,7 +305,7 @@ pub enum EngineError {
     CodeStamp,
     /// The runtime failed to start, with this status code.
     Start(i32),
-    /// The runtime refused the host call of this name, which a standard primitive or an earlier host call has.
+    /// The runtime refused the host call of this name, which an earlier host call has.
     HostName(&'static str),
     /// The engine trapped.
     Trap(Trap),
@@ -321,7 +322,7 @@ impl fmt::Display for EngineError {
             Self::UnknownHost(name) => write!(formatter, "the host has no host call {name} with a typed import"),
             Self::CodeStamp => write!(formatter, "compiled code was built against another layout of the runtime"),
             Self::Start(status) => write!(formatter, "the runtime did not start: status {status}"),
-            Self::HostName(name) => write!(formatter, "host call {name} has the name of a standard primitive or another host call"),
+            Self::HostName(name) => write!(formatter, "host call {name} has the name of another host call"),
             Self::Trap(trap) => write!(formatter, "{trap}"),
         }
     }
