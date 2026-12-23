@@ -80,11 +80,7 @@ impl<E: Engine> Code<E> {
     /// Enters the new coroutine `coroutine` with the items of the list `args`.
     fn enter(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, coroutine: u64, args: u64) -> Result<Ended, Fault> {
         let support = self.linker.support(runtime, addresses)?;
-        let top = BaseHost::new(runtime, addresses).stack_top()?;
-        let ended = Run::<E>::new(runtime, addresses, &support).to_end("enter_resume", &[coroutine, VALUE_VALUES, args])?;
-        // Several returned values are still on the stack.
-        BaseHost::new(runtime, addresses).pop_to(top)?;
-        Ok(ended)
+        Run::<E>::new(runtime, addresses, &support).finish("enter_resume", &[coroutine, VALUE_VALUES, args])
     }
 
     /// Links `program`, which a compile in the runtime made, with the module `module`, and runs its body.
@@ -92,7 +88,7 @@ impl<E: Engine> Code<E> {
         let support = self.linker.support(runtime, addresses)?;
         let body = u64::from(self.linker.link(runtime, addresses, program, module)?);
         let closure = BaseHost::new(runtime, addresses).call_value(Export::MakeClosure, &[body, 0, 0])?.word();
-        Run::<E>::new(runtime, addresses, &support).to_end("enter_0", &[body, closure.bits()])
+        Run::<E>::new(runtime, addresses, &support).finish("enter_0", &[body, closure.bits()])
     }
 }
 

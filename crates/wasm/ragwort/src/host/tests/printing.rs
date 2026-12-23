@@ -115,6 +115,35 @@ fn a_print_stops_when_the_fuel_or_the_memory_ends() {
 }
 
 #[test]
+fn the_text_of_a_failed_print_is_paid_for() {
+    let mut loader = Loader::bare(HEAP);
+    let source = "(let ((text (rg/intr make-string 1000000 #\\x))) (rg/loop next ((n 100) (rest '())) (if (rg/intr = n 0) (rg/break next rest) (rg/continue next (rg/intr - n 1) (rg/intr cons text rest)))))";
+    let texts = loader.last(source);
+    let mut step = loader.runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let slot = host.push_root(&texts).expect("room");
+    let before = host.base().work_left().expect("memory");
+    assert_eq!(host.print(slot, PrintMode::Write), Err(Fault::OutOfMemory));
+    let spent = before - host.base().work_left().expect("memory");
+    assert!(spent > 1_000_000, "the print took {spent} units of work");
+}
+
+#[test]
+fn a_string_that_the_heap_has_no_room_for_does_not_break_the_runtime() {
+    let mut loader = Loader::bare(64 << 20);
+    {
+        // The scratch buffer keeps its size, so the heap fills up before the arena reaches its limit.
+        let mut step = loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        host.push_string(&"x".repeat(8 << 20)).expect("room");
+    }
+    let source = "(define (held n rest) (if (rg/intr = n 0) rest (held (rg/intr - n 1) (rg/intr cons (rg/intr make-string 1000000 #\\x) rest))))\n(held 100 '())";
+    assert_eq!(loader.load_with("main", &[("main", source)], &[], FUEL).err(), Some(Fault::OutOfMemory));
+    assert_eq!(loader.number("(rg/intr + 40 2)"), 42);
+}
+
+#[test]
 fn a_print_that_fills_the_heap_does_not_break_the_runtime() {
     const LARGE: u32 = 60 << 20;
     let held = "(define (held n rest) (if (rg/intr = n 0) rest (held (rg/intr - n 1) (rg/intr cons (rg/intr make-string 1000000 #\\x) rest))))";

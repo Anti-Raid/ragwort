@@ -30,7 +30,7 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
     }
 
     /// Calls the function `entry` of the support module with `args`, and goes on after each pause until the run ends.
-    pub fn to_end(mut self, entry: &str, args: &[u64]) -> Result<Ended, Fault> {
+    pub fn finish(mut self, entry: &str, args: &[u64]) -> Result<Ended, Fault> {
         let mut ended = self.enter(entry, args)?;
         loop {
             if let Some(ended) = ended {
@@ -79,7 +79,8 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
         Err(BaseHost::failed(status))
     }
 
-    /// Returns the first of the values that lie at the top of the stack, for a caller that wants one, or `#<void>` if there is none.
+    /// Returns the first of the returned values, for a caller that wants one, or `#<void>` if there is none. They lie above the used
+    /// part of the stack until the next export call.
     fn first_value(&mut self) -> Result<Word, Fault> {
         let host = self.host();
         let window = host.view_record::<records::Window>()?;

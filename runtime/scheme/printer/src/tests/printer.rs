@@ -302,6 +302,35 @@ fn a_long_list_takes_no_table_of_its_own() {
     });
 }
 
+/// Returns what printing `COUNT` nested pairs or vectors gives with `outside` bytes for tables and text of at most `limit` bytes.
+fn print_nested(vectors: bool, outside: usize, limit: usize) -> Result<usize, PrintError> {
+    let arena = Arena::new(1 << 25, 0);
+    arena.set_outside_limit(outside);
+    arena.mutate(|mc| {
+        let mut nested = Value::NULL;
+        for _ in 0..100_000 {
+            if vectors {
+                nested = Vectors::new(mc).make(1, nested).unwrap().value(mc);
+            } else {
+                nested = Pairs::new(mc).cons(nested, Value::NULL).unwrap().value(mc);
+            }
+        }
+        to_string_with(mc, NoCode, nested, Mode::Write, limit).map(|text| text.len())
+    })
+}
+
+#[test]
+fn each_table_of_a_print_has_its_own_check() {
+    let full = Err(PrintError::Arena(Error::OutOfMemory));
+    // The path of the walk fills up before the walk has counted too many pairs.
+    assert_eq!(print_nested(false, 1 << 16, 50_000), full);
+    // The path has room for all the vectors that the walk may count, and the table of vectors on the path has not.
+    assert_eq!(print_nested(true, 1_800_000, 60_000), full);
+    // The walk has room, and the pieces that are still to be written have not.
+    assert_eq!(print_nested(false, 4 << 20, usize::MAX), full);
+    assert_eq!(print_nested(false, 1 << 24, usize::MAX), Ok(200_002));
+}
+
 #[test]
 fn the_tables_of_a_print_are_limited() {
     const COUNT: usize = 100_000;
