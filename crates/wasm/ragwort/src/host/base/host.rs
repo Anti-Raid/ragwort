@@ -286,6 +286,29 @@ impl<'a> BaseHost<'a> {
         Ok(Some(Slot(window.used())))
     }
 
+    /// Pushes the value words `args` of a call and spends the unit of work that the call costs. Returns the slot of the first one.
+    ///
+    /// Pushes nothing if it fails: with [`Fault::OutOfFuel`] if no work is left, and otherwise as [`BaseHost::push_args`] does.
+    pub fn push_call(&mut self, args: &[u64]) -> Result<Slot, Fault> {
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let view = MemoryView::new(memory, self.addresses.heap_base);
+        let window = Window::read(view, &self.addresses)?;
+        let left = view.word(u64::from(self.addresses.work))?;
+        if left == 0 || (window.free() as usize) < args.len() {
+            self.spend_work(1)?;
+            let words: Vec<Word> = args.iter().copied().map(Word::from_bits).collect();
+            return self.push_args(&words);
+        }
+        let start = window.sp as usize;
+        let slots = memory.get_mut(start..start + 8 * args.len()).ok_or(Fault::Malformed)?;
+        for (slot, bits) in slots.as_chunks_mut::<8>().0.iter_mut().zip(args) {
+            *slot = bits.to_le_bytes();
+        }
+        Self::store(memory, u64::from(self.addresses.work), &(left - 1).to_le_bytes())?;
+        Window::set_sp(memory, window.sp + 8 * args.len() as u32, &self.addresses)?;
+        Ok(Slot(window.used()))
+    }
+
     /// Pushes a copy of the value at `slot` and returns the slot of the copy. Never collects.
     ///
     /// Fails with [`Fault::OutOfRange`] if `slot` is at or above `stack_top`, and otherwise as [`BaseHost::push_args`] does.
@@ -315,6 +338,33 @@ impl<'a> BaseHost<'a> {
             return Err(Fault::OutOfRange);
         }
         Window::set_sp(memory, window.base + 8 * slot.0, &self.addresses)
+    }
+
+    /// Pops `first` and every slot above it, as [`BaseHost::pop_to`] does, and returns the value that was at `value`. Nothing keeps the
+    /// value alive after that. Fails with [`Fault::OutOfRange`], and pops nothing, if `value` is at or above `stack_top`.
+    pub fn pop_result(&mut self, first: Slot, value: Slot) -> Result<Word, Fault> {
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let view = MemoryView::new(memory, self.addresses.heap_base);
+        let window = Window::read(view, &self.addresses)?;
+        if first.0 > window.used() || value.0 >= window.used() {
+            return Err(Fault::OutOfRange);
+        }
+        let word = Word::from_bits(view.word(u64::from(window.base) + 8 * u64::from(value.0))?);
+        Window::set_sp(memory, window.base + 8 * first.0, &self.addresses)?;
+        Ok(word)
+    }
+
+    /// Pops every slot above `slot`, and stores `word` in `slot`, which may be the next free one.
+    ///
+    /// Fails with [`Fault::OutOfRange`], and changes nothing, if `slot` is above `stack_top` or the stack segment ends there.
+    pub fn set_top(&mut self, slot: Slot, word: Word) -> Result<(), Fault> {
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        if slot.0 > window.used() || window.base + 8 * slot.0 >= window.end {
+            return Err(Fault::OutOfRange);
+        }
+        Self::store(memory, u64::from(window.base) + 8 * u64::from(slot.0), &word.0)?;
+        Window::set_sp(memory, window.base + 8 * (slot.0 + 1), &self.addresses)
     }
 
     /// Returns a borrowed view of the value at `slot`, or [`Fault::OutOfRange`] if `slot` is at or above `stack_top`.

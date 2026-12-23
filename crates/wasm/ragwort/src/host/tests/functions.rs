@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use ragwort_wasm_engine::layout::{HOST_STATUS_FAULT, HOST_STATUS_RAISE, VALUE_NULL};
+use ragwort_wasm_engine::layout::{HOST_STATUS_FAULT, HOST_STATUS_RAISE, HOST_STATUS_VALUE, VALUE_NULL};
 
 use crate::host::code::call::Call;
 use crate::host::support::{FUEL, Loader, start};
@@ -29,6 +29,27 @@ fn list(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
 fn bytes(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let text = host.read_string(args.at(0)?)?;
     Ok(Reply::Value(host.push_integer(text.len() as i64)?))
+}
+
+/// `(immediate index ...)`: returns one of the values that need no slot, with something on the stack.
+fn immediate(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    let real = Immediate::real(-1.5).ok_or(Fault::OutOfRange)?;
+    let integer = Immediate::integer(-5_000_000_000).ok_or(Fault::OutOfRange)?;
+    let values = [
+        Immediate::VOID,
+        Immediate::EMPTY_LIST,
+        Immediate::NIL,
+        Immediate::NONE,
+        true.into(),
+        false.into(),
+        Immediate::from(i32::MIN),
+        Immediate::from(u32::MAX),
+        integer,
+        real,
+    ];
+    let index = host.read_integer(args.at(0)?)?;
+    host.push_string("left on the stack")?;
+    Ok(Reply::Immediate(values[index as usize]))
 }
 
 fn past_the_end(_host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
@@ -113,6 +134,8 @@ static ALL: &[HostFunction] = &[
 static MORE: &[HostFunction] = &[
     HostFunction::new("bytes", Arity::Exactly(1), bytes),
     HostFunction::new("bytes/any", Arity::AtLeast(1), bytes),
+    HostFunction::new("immediate", Arity::Exactly(1), immediate),
+    HostFunction::new("immediate/any", Arity::AtLeast(1), immediate),
     HostFunction::new("past-the-end", Arity::Exactly(0), past_the_end),
     HostFunction::new("refuse", Arity::Exactly(1), refuse),
     HostFunction::new("throw", Arity::Exactly(1), throw),
@@ -347,6 +370,8 @@ fn a_call_costs_one_unit_and_leaves_nothing_on_the_stack() {
     let word = host.base().slot(void).unwrap().word();
     let past = MORE.iter().position(|function| function.name == "past-the-end").unwrap() as u32;
     let throw = MORE.iter().position(|function| function.name == "throw").unwrap() as u32;
+    let end_run = MORE.iter().position(|function| function.name == "end-run").unwrap() as u32;
+    let immediate = MORE.iter().position(|function| function.name == "immediate").unwrap() as u32;
     let raised = Call { functions: &functions, number: throw }.typed(&mut host, &[word.bits()]).results();
     assert_eq!(raised, (HOST_STATUS_RAISE, word.bits() as i64));
     assert_eq!(host.base().work_left(), Ok(left - 1));
@@ -355,7 +380,14 @@ fn a_call_costs_one_unit_and_leaves_nothing_on_the_stack() {
     assert_eq!(Call { functions: &functions, number: throw }.on_stack(&mut host, void, 1), HOST_STATUS_RAISE);
     assert_eq!(host.base().slot(void).unwrap().word().bits(), word.bits());
     assert_eq!(host.base().stack_top(), Ok(void.above(1)));
-    host.spend_work(left - 2).unwrap();
+    // Compiled code lowers the stack after a typed import by itself, so only the host sees what a call leaves there.
+    let returned = Call { functions: &functions, number: immediate }.typed(&mut host, &[Word::from_u32(0).bits()]).results();
+    assert_eq!(returned, (HOST_STATUS_VALUE, word.bits() as i64));
+    assert_eq!(host.base().stack_top(), Ok(void.above(1)));
+    let ended = Call { functions: &functions, number: end_run }.typed(&mut host, &[Word::from_u32(0).bits()]).results();
+    assert_eq!(ended, (HOST_STATUS_FAULT, 0));
+    assert_eq!(host.base().stack_top(), Ok(void.above(1)));
+    host.spend_work(host.base().work_left().unwrap()).unwrap();
     assert_eq!(host.base().work_left(), Ok(0));
     assert_eq!(Call { functions: &functions, number: past }.typed(&mut host, &[]).results(), (HOST_STATUS_FAULT, 0));
     assert_eq!(host.base().last_status(), Ok(-(ErrorKind::OutOfFuel as i32 + 2)));
@@ -437,6 +469,16 @@ fn a_runtime_takes_many_functions() {
 }
 
 /// The example of [`HostFunction`]: a table that names an outbox by an external.
+#[test]
+fn an_immediate_is_returned_without_a_slot() {
+    let mut loader = loader();
+    let shown = "(#<void> () #nil #none #t #f -2147483648 4294967295 -5000000000 -1.5)";
+    for name in ["immediate", "immediate/any"] {
+        let source = format!("(map (lambda (index) (rg/host {name} index)) '(0 1 2 3 4 5 6 7 8 9))");
+        assert_eq!(loader.shows(&source), shown, "{name}");
+    }
+}
+
 #[test]
 fn state_arrives_as_an_external() {
     fn send(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {

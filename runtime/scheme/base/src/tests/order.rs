@@ -144,7 +144,7 @@ fn reported_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> String {
     match load_own(repl, text, own) {
         Loaded::Raised(raised) => repl.runtime.report(&raised),
         Loaded::Ran { .. } => panic!("{text} raised nothing"),
-        Loaded::Yielded { .. } => panic!("a form yielded"),
+        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
     }
 }
@@ -154,7 +154,7 @@ fn eval_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> String {
     match load_own(repl, text, own) {
         Loaded::Ran { last, .. } => repl.runtime.print(&last, true),
         Loaded::Raised(raised) => panic!("{text} raised: {}", repl.runtime.report(&raised)),
-        Loaded::Yielded { .. } => panic!("a form yielded"),
+        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
     }
 }

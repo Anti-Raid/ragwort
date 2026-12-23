@@ -40,7 +40,7 @@ fn arena_of(bytes: usize) -> Runtime {
                 scheme = Some(module);
             }
             Loaded::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
-            Loaded::Yielded { .. } => panic!("a form yielded"),
+            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
             Loaded::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
         }
     }
@@ -69,7 +69,7 @@ fn module_in(arena: &mut Runtime, name: &str, files: &[&str]) -> Result<Result<S
             Ok(Ok(arena.runtime.print(&last, true)))
         }
         Loaded::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
-        Loaded::Yielded { .. } => panic!("a form yielded"),
+        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
     }
 }
@@ -85,7 +85,7 @@ impl Runtime {
         match loaded {
             Loaded::Ran { last, .. } => Ok(Ok(self.runtime.print(&last, true))),
             Loaded::Raised(raised) => Ok(Err(self.runtime.raised_fault(&raised))),
-            Loaded::Yielded { .. } => panic!("a form yielded"),
+            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
             Loaded::Failed(error) => Err(load_failure(&self.runtime.problem(&error))),
         }
     }

@@ -9,7 +9,7 @@ use ragwort_wasm_engine::layout::{
 use ragwort_wasm_engine::{EngineError, MAX_FLAT_HOST, TypedImport};
 
 use crate::host::base::{Export, Slot, Word};
-use crate::host::{ErrorKind, Fault, Host};
+use crate::host::{ErrorKind, Fault, Host, Immediate};
 
 #[cfg(test)]
 #[path = "tests/functions.rs"]
@@ -22,7 +22,7 @@ mod tests;
 /// ```
 /// use std::cell::RefCell;
 ///
-/// use ragwort::host::{Args, Arity, Failure, Host, HostFunction, Reply};
+/// use ragwort::host::{Args, Arity, Failure, Host, HostFunction, Immediate, Reply};
 ///
 /// /// The messages that a script sends.
 /// #[derive(Default)]
@@ -35,7 +35,7 @@ mod tests;
 ///         return Err(host.failure("message is too long", &[args.at(1)?])?);
 ///     }
 ///     outbox.0.borrow_mut().push(text);
-///     Ok(Reply::Value(host.push_void()?))
+///     Ok(Reply::Immediate(Immediate::VOID))
 /// }
 ///
 /// static BOT: &[HostFunction] = &[HostFunction::new("send", Arity::Exactly(2), send)];
@@ -56,7 +56,7 @@ mod tests;
 /// and [`Reply::Yield`] and [`Reply::HostYield`] suspend it.
 ///
 /// ```
-/// use ragwort::host::{Args, Failure, Host, Reply, Resumed};
+/// use ragwort::host::{Args, Failure, Host, Immediate, Reply, Resumed};
 ///
 /// /// `(rg/host try handler event)` returns what `(handler event)` returns, or the message of its error.
 /// fn try_handler(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
@@ -66,7 +66,7 @@ mod tests;
 ///             let values = host.push_root(&values)?;
 ///             match host.read_list(values)?.first() {
 ///                 Some(value) => Ok(Reply::Value(host.push_root(value)?)),
-///                 None => Ok(Reply::Value(host.push_void()?)),
+///                 None => Ok(Reply::Immediate(Immediate::VOID)),
 ///             }
 ///         }
 ///         Resumed::Raised(error) => {
@@ -175,6 +175,18 @@ impl Args {
 pub enum Reply {
     /// The call returns the value at this slot.
     Value(Slot),
+    /// The call returns this value. Faster than [`Reply::Value`], since the function pushes nothing:
+    ///
+    /// ```
+    /// use ragwort::host::{Args, Failure, Host, Immediate, Reply};
+    ///
+    /// /// `(rg/host blank? text)`
+    /// fn is_blank(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    ///     let text = host.read_string(args.at(0)?)?;
+    ///     Ok(Reply::Immediate(Immediate::from(text.trim().is_empty())))
+    /// }
+    /// ```
+    Immediate(Immediate),
     /// The call becomes a call of a script's procedure, and returns what that returns. The arguments are the top `nargs` slots, the last
     /// one on top, and the procedure is in the slot below them:
     ///
@@ -197,12 +209,12 @@ pub enum Reply {
     /// ```
     /// use std::cell::RefCell;
     ///
-    /// use ragwort::host::{Args, Failure, Host, Reply};
+    /// use ragwort::host::{Args, Failure, Host, Immediate, Reply};
     ///
     /// /// `(rg/host next-line lines)` yields the number of lines that are left and the next line.
     /// fn next_line(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     ///     let lines = host.read_external::<RefCell<Vec<String>>>(args.at(0)?)?;
-    ///     let Some(line) = lines.borrow_mut().pop() else { return Ok(Reply::Value(host.push_boolean(false)?)) };
+    ///     let Some(line) = lines.borrow_mut().pop() else { return Ok(Reply::Immediate(Immediate::from(false))) };
     ///     host.push_integer(lines.borrow().len() as i64)?;
     ///     host.push_string(&line)?;
     ///     Ok(Reply::Yield { nargs: 2 })

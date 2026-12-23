@@ -48,6 +48,63 @@ fn slots_are_pushed_read_and_popped_in_order() {
 }
 
 #[test]
+fn a_call_pushes_its_arguments_and_spends_one_unit_of_work() {
+    let mut runtime = runtime(16 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let host = host.base_mut();
+    let start = host.stack_top().expect("the top");
+    // The last call does not fit the stack segment, and growing it costs work of its own.
+    let many: Vec<u64> = (0..50_000).map(|number| fixnum(number).bits()).collect();
+    for count in [0, 1, 8, many.len()] {
+        let work = host.work_left().expect("the work");
+        assert_eq!(host.push_call(&many[..count]), Ok(start));
+        let spent = work - host.work_left().expect("the work");
+        if count < many.len() {
+            assert_eq!(spent, 1, "{count} arguments");
+        } else {
+            assert!(spent > 1, "{spent}");
+        }
+        assert_eq!(host.stack_top(), Ok(start.above(count as u32)));
+        for index in 0..count as u32 {
+            assert_eq!(host.slot(start.above(index)).expect("a slot").word(), fixnum(i64::from(index)));
+        }
+        host.pop_to(start).expect("the slots");
+    }
+    host.spend_work(host.work_left().expect("the work")).expect("the rest");
+    assert_eq!(host.push_call(&many[..2]), Err(Fault::OutOfFuel));
+    assert_eq!((host.stack_top(), host.work_left()), (Ok(start), Ok(0)));
+}
+
+#[test]
+fn a_result_takes_the_place_of_the_slots_of_a_call() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let host = host.base_mut();
+    let start = host.push_args(&[fixnum(1), fixnum(2), fixnum(3), fixnum(4)]).expect("room");
+    let top = start.above(4);
+    assert_eq!(host.pop_result(start, top), Err(Fault::OutOfRange));
+    assert_eq!(host.pop_result(top.above(1), start), Err(Fault::OutOfRange));
+    assert_eq!(host.set_top(top.above(1), fixnum(9)), Err(Fault::OutOfRange));
+    assert_eq!(host.stack_top(), Ok(top));
+    // A result may be below the popped slots, and an empty call pops none.
+    assert_eq!((host.pop_result(top, start), host.stack_top()), (Ok(fixnum(1)), Ok(top)));
+    assert_eq!((host.pop_result(start.above(2), start.above(3)), host.stack_top()), (Ok(fixnum(4)), Ok(start.above(2))));
+    assert_eq!((host.set_top(start.above(2), fixnum(5)), host.stack_top()), (Ok(()), Ok(start.above(3))));
+    assert_eq!((host.set_top(start, fixnum(6)), host.stack_top()), (Ok(()), Ok(start.above(1))));
+    assert_eq!(host.slot(start).expect("a slot").word(), fixnum(6));
+    // Fills the segment: there is no room above its last slot.
+    let mut next = start.above(1);
+    while host.set_top(next, fixnum(7)).is_ok() {
+        next = next.above(1);
+    }
+    assert_eq!((host.set_top(next, fixnum(7)), host.stack_top()), (Err(Fault::OutOfRange), Ok(next)));
+    assert_eq!(host.push_args(&[fixnum(8)]), Ok(next));
+    host.pop_to(start).expect("the slots");
+}
+
+#[test]
 fn a_push_grows_the_stack_and_keeps_what_is_on_it() {
     let mut runtime = runtime(16 << 20);
     let mut step = runtime.step().expect("a step");

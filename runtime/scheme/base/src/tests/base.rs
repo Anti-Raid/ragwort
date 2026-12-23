@@ -38,7 +38,7 @@ fn arena_of(bytes: usize) -> Repl {
                 prelude.push(module);
             }
             Loaded::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
-            Loaded::Yielded { .. } => panic!("a form yielded"),
+            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
             Loaded::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
         }
     }
@@ -125,7 +125,7 @@ fn eval_with_fuel(repl: &mut Repl, text: &str, fuel: u64) -> Result<Result<Strin
             Ok(Ok(written))
         }
         Loaded::Raised(raised) => Ok(Err(repl.runtime.raised_fault(&raised))),
-        Loaded::Yielded { .. } => panic!("a form yielded"),
+        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Failed(error) => Err(load_failure(&repl.runtime.problem(&error))),
     }
 }
@@ -185,7 +185,7 @@ impl Repl {
         match self.load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
             Loaded::Raised(raised) => raised,
             Loaded::Ran { .. } => panic!("{text} raised nothing"),
-            Loaded::Yielded { .. } => panic!("a form yielded"),
+            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
             Loaded::Failed(error) => panic!("{text} did not load: {}", self.runtime.problem(&error)),
         }
     }
@@ -4416,7 +4416,7 @@ fn warnings_of(text: &str) -> Vec<(module::WarningKind, String)> {
     let warnings = match repl.load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
         Loaded::Ran { warnings, .. } => repl.runtime.strings(&warnings),
         Loaded::Raised(raised) => panic!("{text}: {}", repl.runtime.report(&raised)),
-        Loaded::Yielded { .. } => panic!("a form yielded"),
+        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Failed(error) => panic!("{text}: {}", repl.runtime.problem(&error)),
     };
     let mut found = Vec::new();
