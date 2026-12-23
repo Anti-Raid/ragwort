@@ -19,6 +19,8 @@ pub enum Fault {
     OutOfRange,
     /// The object cannot be changed.
     Immutable,
+    /// The coroutine yielded and can still go on, so it is not free for a load. See [`Host::load`](crate::host::Host::load).
+    Suspended,
 }
 
 impl fmt::Display for Fault {
@@ -30,6 +32,7 @@ impl fmt::Display for Fault {
             Fault::WrongType => "wrong type",
             Fault::OutOfRange => "out of range",
             Fault::Immutable => "immutable object",
+            Fault::Suspended => "the coroutine is suspended: resume or reset it",
         };
         formatter.write_str(message)
     }

@@ -19,6 +19,7 @@ fn printed(source: &str, mode: PrintMode) -> String {
     let mut loader = Loader::bare(HEAP);
     match loader.load("main", source) {
         Loaded::Ran { last, .. } => loader.print(&last, mode),
+        Loaded::Yielded { .. } => panic!("a form yielded"),
         Loaded::Raised(raised) => loader.report(&raised),
         Loaded::Failed(error) => panic!("the source does not load: {}", loader.problem(&error)),
     }

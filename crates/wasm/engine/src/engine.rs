@@ -244,6 +244,7 @@ exports! {
     HostTextAddr = "gc_host_text_addr" () -> I32;
     MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
     CoroutineCurrent = "gc_coroutine_current" () -> I64;
+    MainCoroutine = "gc_main_coroutine" () -> I64;
     MakeTable = "gc_make_table" () -> I64;
     TableLen = "gc_table_len" (I64) -> I32;
     TableGet = "gc_table_get" (I64, I64) -> I64;
@@ -268,6 +269,10 @@ exports! {
     ErrorMessage = "gc_error_message" (I64) -> I64;
     ErrorIrritants = "gc_error_irritants" (I64) -> I64;
     Call = "gc_call" (I64, I64) -> I64;
+    RunProcedure = "gc_run_procedure" (I64) -> I64;
+    RunCoroutine = "gc_run_coroutine" (I64, I64) -> I64;
+    RunCoroutineError = "gc_run_coroutine_error" (I64, I64) -> I64;
+    RunClose = "gc_run_close" (I64, I64) -> I64;
     LoadModule = "gc_load_module" (I64, I64, I64, I64) -> I64;
     SetHosts = "gc_set_hosts" (I64) -> I32;
     HostClash = "gc_host_clash" () -> I32;

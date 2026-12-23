@@ -3,11 +3,11 @@
 
 use std::fmt;
 
-use ragwort_wasm_engine::layout::{PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, WORK_PER_FUEL};
+use ragwort_wasm_engine::layout::{PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_NULL, VALUE_TRUE, VALUE_VOID, WORK_PER_FUEL};
 
 use crate::host::base::{Export, GcRef, Slot, Word, objects};
 use crate::host::options::CompilerOptions;
-use crate::host::{Fault, Host, Root};
+use crate::host::{Fault, Host, Resumed, Root};
 
 /// The longest text that [`Host::render_error`] gives for a value, in bytes, so that a large value does not hide the traceback.
 pub const REPORT_LIMIT: u32 = 1 << 16;
@@ -18,6 +18,9 @@ pub enum Loaded {
     /// Every top-level form ran. `last` is the value of the last one. `warnings` is a list of strings, each
     /// `file:line:column: warning: message`: see [`Host::read_strings`].
     Ran { module: Root, last: Root, warnings: Root },
+    /// A top-level form yielded `values`, a list: see [`Host::read_list`]. [`Host::resume`] goes on with the forms, and returns the
+    /// value of the last one in the end. Until then `module` is only half loaded, so no other module may require it.
+    Yielded { module: Root, values: Root, warnings: Root },
     /// A top-level form raised this value, and nothing caught it. The forms before it ran. See [`Host::render_error`].
     Raised(Root),
     /// The source did not read, expand or compile, and no form ran. The value is an error object: see [`Host::load_problem`].
@@ -83,6 +86,13 @@ impl Host<'_> {
         self.base.write_scratch(text.as_bytes())?;
         let string = self.base.call_value(Export::StringFromScratch, &[text.len() as u64])?.word();
         self.base.push_args(&[string])
+    }
+
+    /// Pushes the symbol `name`, and returns its slot. May collect.
+    pub fn push_symbol(&mut self, name: &str) -> Result<Slot, Fault> {
+        self.base.write_scratch(name.as_bytes())?;
+        let symbol = self.base.call_value(Export::InternFromScratch, &[name.len() as u64])?.word();
+        self.base.push_args(&[symbol])
     }
 
     /// Pushes a new empty table, and returns its slot. May collect.
@@ -200,16 +210,22 @@ impl Host<'_> {
         Ok(LoadProblem { file, message, place })
     }
 
-    /// Loads the module `name` from `files`, each a file name and its text, and runs its forms. May collect.
+    /// Loads the module `name` from `files`, each a file name and its text, and runs its forms on the coroutine `co`. May collect.
+    ///
+    /// Forms that run on the main coroutine ([`Host::main_coroutine`]) cannot yield. Any other coroutine may be new, dead or reset. One
+    /// that is suspended fails the load with [`Fault::Suspended`] and stays as it is: end what it was doing with [`Host::reset`] first.
     ///
     /// A `require` looks a module up by its name in the table at `libraries`. The module also sees what the modules of `implicit`
     /// provide, without requiring them.
     ///
     /// Fails with [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the load. After [`Fault::OutOfMemory`] the
-    /// host must end the step.
-    pub fn load(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Loaded, Fault> {
+    /// host must end the step. Fails with [`Fault::WrongType`] if `co` is no coroutine.
+    pub fn load(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root], co: &Root) -> Result<Loaded, Fault> {
+        if self.is_suspended(co)? {
+            return Err(Fault::Suspended);
+        }
         let top = self.base.stack_top()?;
-        let loaded = self.load_above(name, files, libraries, implicit);
+        let loaded = self.load_above(name, files, libraries, implicit, co);
         let popped = self.base.pop_to(top);
         let loaded = loaded?;
         popped?;
@@ -217,7 +233,7 @@ impl Host<'_> {
     }
 
     /// Does the work of [`Host::load`], and leaves what it pushed on the stack.
-    fn load_above(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Loaded, Fault> {
+    fn load_above(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root], co: &Root) -> Result<Loaded, Fault> {
         let name = self.push_string(name)?;
         let empty = self.base.push_args(&[Word::from_bits(VALUE_NULL)])?;
         let mut sources = empty;
@@ -240,36 +256,36 @@ impl Host<'_> {
         let result = self.base.push_args(&[result])?;
         let pair = self.base.view_cells::<objects::Pair>(result)?.ok_or(Fault::Malformed)?;
         let rest = pair.tail().word();
-        match pair.head().word().bits() {
-            VALUE_TRUE => self.ran(rest),
-            VALUE_FALSE => Ok(Loaded::Raised(self.root_word(rest)?)),
-            _ => Ok(Loaded::Failed(self.root_word(rest)?)),
+        if pair.head().word().bits() != VALUE_TRUE {
+            return Ok(Loaded::Failed(self.root_word(rest)?));
         }
+        self.run_forms(rest, co)
     }
 
-    /// Returns the result of a load whose forms all ran, from the vector `#(module last warnings)`.
-    fn ran(&mut self, result: Word) -> Result<Loaded, Fault> {
+    /// Runs the forms of a load on the coroutine `co`. `result` is the vector `#(module procedure warnings)`, which the stack must
+    /// keep alive.
+    fn run_forms(&mut self, result: Word, co: &Root) -> Result<Loaded, Fault> {
         let vector = self.base.value(result)?.view_cells::<objects::Vector>()?.ok_or(Fault::Malformed)?;
         let mut items = [result; 3];
         for (item, index) in items.iter_mut().zip(0..) {
             *item = vector.item(index).ok_or(Fault::Malformed)?.word();
         }
-        let [module, last, warnings] = items;
-        Ok(Loaded::Ran { module: self.root_word(module)?, last: self.root_word(last)?, warnings: self.root_word(warnings)? })
-    }
-
-    /// Returns the items of the proper list `list`, which the stack must keep alive: nothing else does.
-    fn items(&self, mut list: Word) -> Result<Vec<Word>, Fault> {
-        let mut items = Vec::new();
-        while let Some(pair) = self.base.value(list)?.view_cells::<objects::Pair>()? {
-            // The runtime makes the lists that are read here. A length of 0 means that this one is not proper.
-            if pair.length() == 0 {
-                return Err(Fault::Malformed);
+        let [module, procedure, warnings] = items;
+        let module = self.root_word(module)?;
+        let warnings = self.root_word(warnings)?;
+        let procedure = self.base.push_args(&[procedure])?;
+        match self.run_on(co, procedure)? {
+            Resumed::Returned(values) => {
+                let values = self.read_root(&values)?;
+                let last = match values.view_cells::<objects::Pair>()? {
+                    Some(values) => values.head().word(),
+                    None => Word::from_bits(VALUE_VOID),
+                };
+                Ok(Loaded::Ran { module, last: self.root_word(last)?, warnings })
             }
-            items.push(pair.head().word());
-            list = pair.tail().word();
+            Resumed::Yielded(values) => Ok(Loaded::Yielded { module, values, warnings }),
+            Resumed::Raised(raised) => Ok(Loaded::Raised(raised)),
         }
-        Ok(items)
     }
 
     /// Calls `export`, which returns a string, and returns its text.
@@ -285,13 +301,5 @@ impl Host<'_> {
         }
         let len = self.base.call_status(Export::StringToScratch, &[string.bits()])?;
         Ok(std::str::from_utf8(self.base.scratch(len)?).map_err(|_| Fault::Malformed)?.to_string())
-    }
-
-    /// Keeps `word` alive until the returned [`Root`] is dropped.
-    fn root_word(&mut self, word: Word) -> Result<Root, Fault> {
-        let slot = self.base.push_args(&[word])?;
-        let root = self.root_slot(slot)?;
-        self.base.pop_args(1)?;
-        Ok(root)
     }
 }

@@ -62,14 +62,7 @@ fn outside_limit() -> usize {
     }
 }
 
-/// Coroutine states for `WasmCoroutine`.
-pub const CORO_NEW: u32 = 0;
-pub const CORO_RUNNING: u32 = 1;
-pub const CORO_SUSPENDED: u32 = 2;
-pub const CORO_DEAD: u32 = 3;
-pub const CORO_FAILED: u32 = 4;
-pub const CORO_CLOSING: u32 = 5;
-pub const CORO_WAITING: u32 = 6;
+pub use ragwort_wasm_layout::{CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, CORO_WAITING};
 
 pub(crate) use ragwort_wasm_layout::objects::*;
 

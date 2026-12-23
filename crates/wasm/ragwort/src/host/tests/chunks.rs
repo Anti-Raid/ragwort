@@ -1,0 +1,516 @@
+//! Loads on coroutines: forms that yield, and resuming and resetting the coroutine that they run on.
+
+use super::support::{FUEL, Loader};
+use crate::host::base::objects::WasmCoroutine;
+use crate::host::{Fault, Loaded, PrintMode, Resumed, Root};
+
+const HEAP: u32 = 48 << 20;
+/// The heap of the tests that fill it.
+const SMALL_HEAP: u32 = 12 << 20;
+
+/// A module that keeps a list of what the programs of a test did.
+const LOG: &str = "(require scheme)
+(provide note! notes)
+(define seen '())
+(define (note! what) (set! seen (cons what seen)))
+(define (notes) (reverse seen))";
+
+/// A program that yields inside two `dynamic-wind`s.
+const WOUND: &str = "(require scheme log)
+(dynamic-wind (lambda () (note! 'in)) (lambda ()
+  (dynamic-wind void (lambda () (co/yield 1) (note! 'resumed)) (lambda () (note! 'inner))))
+  (lambda () (note! 'out)))";
+
+/// A runtime with a coroutine to load on.
+struct Chunks {
+    loader: Loader,
+    co: Root,
+}
+
+impl Chunks {
+    fn new(heap: u32) -> Self {
+        let mut loader = Loader::scheme(heap);
+        loader.add("log", LOG);
+        let co = {
+            let mut step = loader.runtime.step().expect("a step");
+            step.host().expect("memory").new_coroutine().expect("room")
+        };
+        Self { loader, co }
+    }
+
+    /// Loads `source` as the module `main` on the coroutine.
+    fn load(&mut self, source: &str) -> Loaded {
+        self.try_load(source, FUEL).expect("the load runs")
+    }
+
+    fn try_load(&mut self, source: &str, fuel: u64) -> Result<Loaded, Fault> {
+        self.loader.load_on("main", &[("main", source)], &[], &self.co, fuel)
+    }
+
+    /// Loads `source`, which must yield, and returns what it yielded as text.
+    fn yielded(&mut self, source: &str) -> String {
+        let loaded = self.load(source);
+        let Loaded::Yielded { values, .. } = loaded else { panic!("{}", self.ended(&loaded)) };
+        self.text(&values)
+    }
+
+    /// Loads `source`, whose forms must all run, and returns the last value as text.
+    fn last(&mut self, source: &str) -> String {
+        let loaded = self.load(source);
+        let Loaded::Ran { last, .. } = loaded else { panic!("{}", self.ended(&loaded)) };
+        self.text(&last)
+    }
+
+    fn resume(&mut self, values: &[&Root]) -> Result<Resumed, Fault> {
+        let mut step = self.loader.runtime.step()?;
+        let mut host = step.host()?;
+        host.set_fuel(FUEL)?;
+        host.resume(&self.co, values)
+    }
+
+    /// Resumes the coroutine with `values`, and returns how that ended as text.
+    fn resumed(&mut self, values: &[&Root]) -> String {
+        match self.resume(values).expect("the coroutine runs") {
+            Resumed::Returned(values) => format!("returned {}", self.text(&values)),
+            Resumed::Yielded(values) => format!("yielded {}", self.text(&values)),
+            Resumed::Raised(raised) => format!("raised {}", self.loader.report(&raised)),
+        }
+    }
+
+    /// Raises `error` in the coroutine, and returns how that ended as text.
+    fn resumed_error(&mut self, error: &Root) -> String {
+        let ended = {
+            let mut step = self.loader.runtime.step().expect("a step");
+            let mut host = step.host().expect("memory");
+            host.set_fuel(FUEL).expect("a running runtime");
+            host.resume_error(&self.co, error).expect("the coroutine runs")
+        };
+        match ended {
+            Resumed::Returned(values) => format!("returned {}", self.text(&values)),
+            Resumed::Yielded(values) => format!("yielded {}", self.text(&values)),
+            Resumed::Raised(raised) => format!("raised {}", self.text(&raised)),
+        }
+    }
+
+    /// Resets the coroutine, and returns the value that an exit raised as text.
+    fn reset(&mut self) -> Option<String> {
+        let raised = {
+            let mut step = self.loader.runtime.step().expect("a step");
+            let mut host = step.host().expect("memory");
+            host.set_fuel(FUEL).expect("a running runtime");
+            host.reset(&self.co).expect("the coroutine resets")
+        };
+        raised.map(|raised| self.text(&raised))
+    }
+
+    fn suspended(&mut self) -> bool {
+        let mut step = self.loader.runtime.step().expect("a step");
+        let host = step.host().expect("memory");
+        host.is_suspended(&self.co).expect("a coroutine")
+    }
+
+    /// Returns the value of `source`, which runs on the main coroutine.
+    fn value(&mut self, source: &str) -> Root {
+        self.loader.last(source)
+    }
+
+    /// Returns what the programs noted.
+    fn notes(&mut self) -> String {
+        let notes = self.value("(require scheme log) (notes)");
+        self.text(&notes)
+    }
+
+    fn text(&mut self, value: &Root) -> String {
+        self.loader.print(value, PrintMode::Write)
+    }
+
+    fn ended(&mut self, loaded: &Loaded) -> String {
+        match loaded {
+            Loaded::Ran { last, .. } => format!("ran: {}", self.text(last)),
+            Loaded::Yielded { values, .. } => format!("yielded: {}", self.text(values)),
+            Loaded::Raised(raised) => format!("raised: {}", self.loader.report(raised)),
+            Loaded::Failed(error) => format!("failed: {}", self.loader.problem(error)),
+        }
+    }
+}
+
+#[test]
+fn a_form_yields_and_the_load_goes_on() {
+    let mut chunks = Chunks::new(HEAP);
+    let source = "(require scheme)
+(define a (co/yield 1 \"two\"))
+(define b (call-with-values (lambda () (co/yield)) list))
+(co/yield a b)
+(values (list a b) 'more)";
+    assert_eq!(chunks.yielded(source), "(1 \"two\")");
+    let ten = chunks.value("10");
+    let text = chunks.value("(require scheme) (list 1 2)");
+    assert_eq!(chunks.resumed(&[&ten]), "yielded ()");
+    assert_eq!(chunks.resumed(&[&text, &ten, &ten]), "yielded (10 ((1 2) 10 10))");
+    assert_eq!(chunks.resumed(&[]), "returned ((10 ((1 2) 10 10)) more)");
+    // The coroutine is dead, so there is nothing to go on with.
+    assert!(chunks.resumed(&[]).starts_with("raised "));
+}
+
+#[test]
+fn a_load_that_does_not_yield_gives_the_same_on_any_coroutine() {
+    let mut chunks = Chunks::new(HEAP);
+    for source in ["", "(require scheme)", "(require scheme) (values)", "(require scheme) (values 4 5)", "(require scheme) (define x 1) (+ x 1)", "7 8"] {
+        let on_main = chunks.value(source);
+        let on_main = chunks.text(&on_main);
+        assert_eq!(chunks.last(source), on_main, "{source}");
+    }
+    assert_eq!(chunks.last("(require scheme) (values 4 5)"), "4");
+}
+
+#[test]
+fn the_values_of_a_run_are_a_list_that_the_host_can_split() {
+    let mut chunks = Chunks::new(HEAP);
+    let Loaded::Yielded { values, .. } = chunks.load("(require scheme) (co/yield 1 2 3)") else { panic!("it yields") };
+    let mut step = chunks.loader.runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let list = host.push_root(&values).expect("room");
+    let mut items = Vec::new();
+    for item in host.read_list(list).expect("a list") {
+        items.push(host.read_root(&item).expect("the root").word().as_fixnum());
+    }
+    assert_eq!(items, [Some(1), Some(2), Some(3)]);
+}
+
+#[test]
+fn a_run_ends_with_thousands_of_values() {
+    let mut chunks = Chunks::new(HEAP);
+    // More than the first stack of a coroutine holds.
+    assert_eq!(chunks.last("(require scheme) (define (build n l) (if (= n 0) l (build (- n 1) (cons n l)))) (apply values (build 9000 '()))"), "1");
+    let source = "(require scheme) (define (build n l) (if (= n 0) l (build (- n 1) (cons n l)))) (length (call-with-values (lambda () (apply co/yield (build 9000 '()))) list))";
+    let Loaded::Yielded { values, .. } = chunks.load(source) else { panic!("it yields") };
+    assert!(chunks.text(&values).ends_with(" 8999 9000)"));
+    let one = chunks.value("1");
+    assert_eq!(chunks.resumed(&vec![&one; 5000]), "returned (5000)");
+}
+
+#[test]
+fn forms_on_the_main_coroutine_cannot_yield() {
+    let mut chunks = Chunks::new(HEAP);
+    let loaded = chunks.loader.load("main", "(require scheme) (co/yield 1)");
+    let Loaded::Raised(raised) = loaded else { panic!("{}", chunks.ended(&loaded)) };
+    assert_eq!(chunks.loader.error_kind(&raised), "no-coroutine");
+}
+
+#[test]
+fn a_suspended_load_survives_collections_and_other_loads() {
+    let mut chunks = Chunks::new(SMALL_HEAP);
+    let source = "(require scheme)
+(define kept (list 1 (string-append \"a\" \"b\")))
+(define got (co/yield kept))
+(define (churn n) (if (= n 0) 0 (begin (make-vector 1000 n) (churn (- n 1)))))
+(churn 5000)
+(list kept got)";
+    assert_eq!(chunks.yielded(source), "((1 \"ab\"))");
+    for _ in 0..3 {
+        chunks.value("(require scheme) (define (churn n) (if (= n 0) 0 (begin (make-vector 1000 n) (churn (- n 1))))) (churn 5000)");
+        chunks.loader.runtime.collect().expect("a collection");
+    }
+    let text = chunks.value("(require scheme) (string-append \"c\" \"d\")");
+    assert_eq!(chunks.resumed(&[&text]), "returned (((1 \"ab\") \"cd\"))");
+}
+
+#[test]
+fn an_error_that_the_host_raises_reaches_the_guards_of_a_load() {
+    let mut chunks = Chunks::new(HEAP);
+    let error = chunks.value("(require scheme) (list 'timeout \"kv\")");
+    // A guard catches it, and the load goes on: it can yield again, and ends as usual.
+    let source = "(require scheme)
+(define caught (guard (e (#t (list 'caught e))) (co/yield 1)))
+(define again (co/yield caught))
+(list caught again)";
+    assert_eq!(chunks.yielded(source), "(1)");
+    assert_eq!(chunks.resumed_error(&error), "yielded ((caught (timeout \"kv\")))");
+    let five = chunks.value("5");
+    assert_eq!(chunks.resumed(&[&five]), "returned (((caught (timeout \"kv\")) 5))");
+}
+
+#[test]
+fn an_error_that_no_guard_catches_ends_the_load() {
+    let mut chunks = Chunks::new(HEAP);
+    let error = chunks.value("(require scheme) (list 'timeout \"kv\")");
+    // The exits run, the form does not go on, and no later form runs.
+    chunks.yielded(&format!("{WOUND} (note! 'later)"));
+    assert_eq!(chunks.resumed_error(&error), "raised (timeout \"kv\")");
+    assert_eq!(chunks.notes(), "(in inner out)");
+    assert!(!chunks.suspended());
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+}
+
+#[test]
+fn an_error_needs_a_coroutine_that_can_go_on() {
+    let mut chunks = Chunks::new(HEAP);
+    let error = chunks.value("(require scheme) 'mine");
+    // A new coroutine takes the error, and is free for a load after it.
+    assert_eq!(chunks.resumed_error(&error), "raised mine");
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+    // One that ended refuses it, and so does the main one.
+    let mut step = chunks.loader.runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let main = host.main_coroutine().expect("room");
+    let mut refused = Vec::new();
+    for co in [&chunks.co, &main] {
+        let Ok(Resumed::Raised(raised)) = host.resume_error(co, &error) else { panic!("it is refused") };
+        refused.push(raised);
+    }
+    assert_eq!(host.resume_error(&error, &error).err(), Some(Fault::WrongType));
+    drop(step);
+    for raised in refused {
+        assert_eq!(chunks.loader.error_kind(&raised), "not-pending");
+    }
+}
+
+#[test]
+fn a_reset_makes_a_coroutine_ready_for_the_next_load() {
+    let mut chunks = Chunks::new(HEAP);
+    // Before any load, twice in a row, after a yield, after a raise, and after a load that ended.
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.yielded("(require scheme) (co/yield 1)"), "(1)");
+    assert_eq!(chunks.reset(), None);
+    assert!(chunks.resumed(&[]).starts_with("raised "), "a reset coroutine has nothing to go on with");
+    assert_eq!(chunks.last("(require scheme) (+ 1 2)"), "3");
+    let loaded = chunks.load("(require scheme) (vector-ref (vector 1) 5)");
+    assert!(matches!(loaded, Loaded::Raised(_)), "{}", chunks.ended(&loaded));
+    // A load takes a coroutine that ended as it is.
+    assert_eq!(chunks.last("(require scheme) (+ 1 3)"), "4");
+}
+
+#[test]
+fn a_reset_runs_the_exits_of_a_suspended_load() {
+    let mut chunks = Chunks::new(HEAP);
+    chunks.yielded(WOUND);
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.notes(), "(in inner out)");
+    // Nothing is left to exit.
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.notes(), "(in inner out)");
+}
+
+#[test]
+fn a_load_leaves_a_suspended_coroutine_as_it_is() {
+    let mut chunks = Chunks::new(HEAP);
+    chunks.yielded(WOUND);
+    for source in ["(require scheme log) (note! 'ran)", "(require scheme) (nowhere)"] {
+        assert_eq!(chunks.try_load(source, FUEL).err(), Some(Fault::Suspended));
+    }
+    assert_eq!(chunks.notes(), "(in)");
+    assert!(chunks.resumed(&[]).starts_with("returned"));
+    assert_eq!(chunks.notes(), "(in resumed inner out)");
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+    // A reset makes it free too.
+    chunks.yielded(WOUND);
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.last("(require scheme log) (length (notes))"), "7");
+}
+
+#[test]
+fn a_coroutine_is_suspended_only_between_a_yield_and_its_end() {
+    let mut chunks = Chunks::new(HEAP);
+    assert!(!chunks.suspended());
+    chunks.yielded("(require scheme) (co/yield 1) (co/yield 2)");
+    assert!(chunks.suspended());
+    assert_eq!(chunks.resumed(&[]), "yielded (2)");
+    assert!(chunks.suspended());
+    assert!(chunks.resumed(&[]).starts_with("returned"));
+    assert!(!chunks.suspended());
+    chunks.yielded("(require scheme) (co/yield 1)");
+    assert_eq!(chunks.reset(), None);
+    assert!(!chunks.suspended());
+    let main = {
+        let mut step = chunks.loader.runtime.step().expect("a step");
+        step.host().expect("memory").main_coroutine().expect("room")
+    };
+    chunks.co = main;
+    assert!(!chunks.suspended());
+}
+
+#[test]
+fn an_exit_that_raises_is_reported_and_the_coroutine_is_reset() {
+    let mut chunks = Chunks::new(HEAP);
+    let source = "(require scheme log)
+(dynamic-wind void (lambda () (dynamic-wind void (lambda () (co/yield 1)) (lambda () (raise 'exit)))) (lambda () (note! 'out)))";
+    chunks.yielded(source);
+    assert_eq!(chunks.reset().as_deref(), Some("exit"));
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+    assert_eq!(chunks.notes(), "(out)");
+}
+
+#[test]
+fn a_coroutine_that_a_limit_stopped_can_be_reset() {
+    let mut chunks = Chunks::new(SMALL_HEAP);
+    let spin = "(require scheme) (define (spin n) (spin (+ n 1))) (spin 0)";
+    let fill = "(require scheme) (define (build n l) (if (= n 0) l (build (- n 1) (cons n l)))) (length (build 100000000 '()))";
+    for (source, fuel, fault) in [(spin, 1 << 20, Fault::OutOfFuel), (fill, FUEL, Fault::OutOfMemory)] {
+        assert_eq!(chunks.try_load(source, fuel).err(), Some(fault));
+        assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2", "{source}");
+        assert_eq!(chunks.try_load(source, fuel).err(), Some(fault));
+        assert_eq!(chunks.reset(), None);
+        assert_eq!(chunks.yielded("(require scheme) (co/yield 1)"), "(1)", "{source}");
+        assert_eq!(chunks.resumed(&[]), "returned ()", "{source}");
+    }
+}
+
+#[test]
+fn an_exit_that_runs_out_of_fuel_stops_the_reset() {
+    let mut chunks = Chunks::new(HEAP);
+    chunks.yielded("(require scheme) (define (spin n) (spin (+ n 1))) (dynamic-wind void (lambda () (co/yield 1)) (lambda () (spin 0)))");
+    let stopped = {
+        let mut step = chunks.loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        host.set_fuel(1 << 16).expect("a running runtime");
+        host.reset(&chunks.co).err()
+    };
+    assert_eq!(stopped, Some(Fault::OutOfFuel));
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+}
+
+#[test]
+fn only_a_coroutine_that_does_not_run_resets() {
+    let mut chunks = Chunks::new(HEAP);
+    let number = chunks.value("5");
+    let mut step = chunks.loader.runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let main = host.main_coroutine().expect("room");
+    assert_eq!(host.reset(&main).err(), Some(Fault::WrongType));
+    assert_eq!(host.reset(&number).err(), Some(Fault::WrongType));
+    assert_eq!(host.resume(&number, &[]).err(), Some(Fault::WrongType));
+    assert!(matches!(host.resume(&main, &[]), Ok(Resumed::Raised(_))));
+    let libraries = host.push_table().expect("room");
+    assert_eq!(host.load("main", &[("main", "1")], libraries, &[], &number).err(), Some(Fault::WrongType));
+    // The main coroutine is the same object each time.
+    let again = host.main_coroutine().expect("room");
+    assert_eq!(host.read_root(&main).expect("the root").word(), host.read_root(&again).expect("the root").word());
+}
+
+#[test]
+fn each_form_bounds_the_continuations_that_it_captures() {
+    // `k` holds the rest of the second form only. The third form calls it, and the load then goes on after the third form.
+    let source = "(require scheme log)
+(define k #f)
+(note! (+ 1 (call/cc (lambda (c) (set! k c) 1))))
+(define n (length (notes)))
+(if (< n 3) (k (* 10 n)) (note! 'done))
+(note! 'last)
+(notes)";
+    let mut chunks = Chunks::new(HEAP);
+    let on_main = chunks.value(source);
+    assert_eq!(chunks.text(&on_main), "(2 11 last)");
+    let mut chunks = Chunks::new(HEAP);
+    assert_eq!(chunks.last(source), "(2 11 last)");
+}
+
+#[test]
+fn marks_and_winders_of_a_form_end_with_it() {
+    let source = "(require scheme)
+(define (id x) x)
+(call-with-mark 'key 1 (lambda () (id 2)))
+(define after (mark-value 'key 'none))
+(define inside (call-with-mark 'key 1 (lambda () (mark-value 'key 'none))))
+(co/yield after inside)
+(mark-value 'key 'none)";
+    let mut chunks = Chunks::new(HEAP);
+    assert_eq!(chunks.yielded(source), "(none 1)");
+    assert_eq!(chunks.resumed(&[]), "returned (none)");
+}
+
+#[test]
+fn winders_that_a_form_left_installed_end_with_it() {
+    let mut chunks = Chunks::new(HEAP);
+    let source = "(require scheme log)
+(rg/intr set-winders! (rg/intr cons (rg/intr make-winder void (lambda () (note! 'left))) (rg/intr winders)))
+(co/yield 1)";
+    assert_eq!(chunks.yielded(source), "(1)");
+    assert_eq!(chunks.reset(), None);
+    assert_eq!(chunks.notes(), "()");
+}
+
+#[test]
+fn any_number_of_forms_runs_in_constant_stack() {
+    let mut chunks = Chunks::new(HEAP);
+    let mut used = Vec::new();
+    for count in [2, 500] {
+        chunks.yielded(&format!("(require scheme) {} (co/yield 1)", "(void) (values 1 2)".repeat(count)));
+        let mut step = chunks.loader.runtime.step().expect("a step");
+        let host = step.host().expect("memory");
+        let co = host.read_root(&chunks.co).expect("the root");
+        used.push(co.view_cells::<WasmCoroutine>().expect("memory").expect("a coroutine").top());
+        drop(step);
+        assert_eq!(chunks.reset(), None);
+    }
+    assert_eq!(used[0], used[1]);
+}
+
+#[test]
+fn a_program_can_call_the_procedure_of_a_load() {
+    let mut chunks = Chunks::new(HEAP);
+    let caller = "(require scheme)
+(define (call-it run) (+ 1 (run)))
+(call-with-mark 'key 7 (lambda () (call-it (co/yield))))";
+    // Each form sees the marks of the caller, as any procedure does.
+    let run = chunks.loader.procedure("inner", "(require scheme) (define seen (mark-value 'key 0)) (+ seen (mark-value 'key 0))");
+    chunks.yielded(caller);
+    assert_eq!(chunks.resumed(&[&run]), "returned (15)");
+    // The calls below the forms are in the traceback.
+    let run = chunks.loader.procedure("inner", "(require scheme) (define before 1) (+ 1 (vector-ref (vector 1) 5))");
+    chunks.yielded(caller);
+    let report = chunks.resumed(&[&run]);
+    assert!(report.starts_with("raised") && report.contains("inner:1") && report.contains("call-it"), "{report}");
+}
+
+#[test]
+fn a_raise_on_a_coroutine_has_the_traceback_that_it_has_on_the_main_one() {
+    let source = "(require scheme)
+(define (inner x) (vector-ref x 9))
+(define (outer x) (+ 1 (inner x)))
+(define before 1)
+(outer (vector 1))
+(define later 2)";
+    let mut chunks = Chunks::new(HEAP);
+    let Loaded::Raised(on_main) = chunks.loader.load("main", source) else { panic!("it raises") };
+    let on_main = chunks.loader.report(&on_main);
+    let Loaded::Raised(raised) = chunks.load(source) else { panic!("it raises") };
+    assert_eq!(chunks.loader.report(&raised), on_main);
+    assert!(on_main.contains("main:3") && on_main.contains("main:5"), "{on_main}");
+}
+
+#[test]
+fn a_program_can_start_coroutines_from_a_form_that_yields() {
+    let source = "(require scheme)
+(define inner (make-coroutine (lambda (x) (co/yield (* x 2)) 'end)))
+(define first (co/resume inner 21))
+(define given (co/yield first))
+(list first given (co/resume inner) (eq? (co/running) inner))";
+    let mut chunks = Chunks::new(HEAP);
+    assert_eq!(chunks.yielded(source), "(42)");
+    let seven = chunks.value("7");
+    assert_eq!(chunks.resumed(&[&seven]), "returned ((42 7 end #f))");
+}
+
+#[test]
+fn two_loads_take_turns() {
+    let mut chunks = Chunks::new(HEAP);
+    let source = "(require scheme log) (note! 'start) (co/yield) (note! 'end)";
+    assert_eq!(chunks.yielded(source), "()");
+    let other = {
+        let mut step = chunks.loader.runtime.step().expect("a step");
+        step.host().expect("memory").new_coroutine().expect("room")
+    };
+    let first = std::mem::replace(&mut chunks.co, other);
+    assert_eq!(chunks.yielded("(require scheme log) (note! 'other) (co/yield) (note! 'other-end)"), "()");
+    let other = std::mem::replace(&mut chunks.co, first);
+    assert!(chunks.resumed(&[]).starts_with("returned"));
+    chunks.co = other;
+    assert!(chunks.resumed(&[]).starts_with("returned"));
+    assert_eq!(chunks.notes(), "(start other end other-end)");
+}

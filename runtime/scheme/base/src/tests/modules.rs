@@ -19,6 +19,7 @@ fn module_of_files(arena: &mut Repl, name: &str, files: &[(&str, &str)]) -> Resu
             Ok(Ok(arena.runtime.print(&last, true)))
         }
         Loaded::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
+        Loaded::Yielded { .. } => panic!("a form yielded"),
         Loaded::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
     }
 }

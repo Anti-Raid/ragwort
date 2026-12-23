@@ -1,7 +1,7 @@
-//! Running compiled code until it ends. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15, and
+//! Running compiled code until it ends or yields. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15, and
 //! `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
 
-use ragwort_wasm_engine::layout::{ERROR_SENTINEL, PAUSE_NOW, STATUS_PAUSED, STATUS_RAISED, VALUE_VALUES, VALUE_VOID};
+use ragwort_wasm_engine::layout::{ERROR_SENTINEL, PAUSE_NOW, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED};
 use ragwort_wasm_engine::{Access, Engine};
 
 use crate::host::Fault;
@@ -10,10 +10,12 @@ use crate::host::base::{Addresses, BaseHost, Export, Word, records};
 /// The most units of work that a run does between two pauses. The collector can only do its work at a pause.
 const SLICE: u64 = 1 << 26;
 
-/// How a run ended.
+/// How a run ended. A returned or yielded value is `VALUES` if there is not exactly one: then they lie above the used part of the
+/// stack until the next export call, and the runtime reads them there.
 pub enum Ended {
     Returned(Word),
     Raised(Word),
+    Yielded(Word),
 }
 
 /// A run of compiled code inside an export of the runtime.
@@ -29,7 +31,7 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
         Self { runtime, addresses, support }
     }
 
-    /// Calls the function `entry` of the support module with `args`, and goes on after each pause until the run ends.
+    /// Calls the function `entry` of the support module with `args`, and goes on after each pause until the run ends or yields.
     pub fn finish(mut self, entry: &str, args: &[u64]) -> Result<Ended, Fault> {
         let mut ended = self.enter(entry, args)?;
         loop {
@@ -46,7 +48,7 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
         BaseHost::new(self.runtime, self.addresses)
     }
 
-    /// Runs compiled code until it ends or pauses. Returns `None` for a pause.
+    /// Runs compiled code until it ends, yields or pauses. Returns `None` for a pause.
     fn enter(&mut self, entry: &str, args: &[u64]) -> Result<Option<Ended>, Fault> {
         let mut host = self.host();
         let pause_at = host.work_left()?.saturating_sub(SLICE);
@@ -54,9 +56,6 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
         let result = E::call_code(self.runtime, self.support, entry, args).map_err(BaseHost::trapped)?;
         if self.runtime.trapped().is_some() {
             return Err(Fault::Malformed);
-        }
-        if result == VALUE_VALUES {
-            return Ok(Some(Ended::Returned(self.first_value()?)));
         }
         if result != ERROR_SENTINEL {
             return Ok(Some(Ended::Returned(Word::from_bits(result))));
@@ -68,6 +67,7 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
         let window = host.view_record::<records::Window>()?;
         match status {
             STATUS_RAISED => return Ok(Some(Ended::Raised(window.value().word()))),
+            STATUS_YIELDED => return Ok(Some(Ended::Yielded(window.value().word()))),
             // Without a later pause point, only an allocation asks for a pause. Any other pause means that the work ran out.
             STATUS_PAUSED if pause_at > 0 || window.pause_at() == PAUSE_NOW => return Ok(None),
             _ => {}
@@ -77,16 +77,5 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
             return Err(Fault::OutOfFuel);
         }
         Err(BaseHost::failed(status))
-    }
-
-    /// Returns the first of the returned values, for a caller that wants one, or `#<void>` if there is none. They lie above the used
-    /// part of the stack until the next export call.
-    fn first_value(&mut self) -> Result<Word, Fault> {
-        let host = self.host();
-        let window = host.view_record::<records::Window>()?;
-        if window.count() == 0 {
-            return Ok(Word::from_bits(VALUE_VOID));
-        }
-        Ok(Word::from_bits(host.view()?.word(u64::from(window.sp()))?))
     }
 }

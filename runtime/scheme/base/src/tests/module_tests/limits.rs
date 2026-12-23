@@ -16,6 +16,7 @@ impl Runtime {
         match self.load(text, LOAD_FUEL, options).expect("a load") {
             Loaded::Raised(raised) => self.runtime.report(&raised),
             Loaded::Ran { .. } => panic!("{text} raised nothing"),
+            Loaded::Yielded { .. } => panic!("a form yielded"),
             Loaded::Failed(error) => panic!("{text} did not load: {}", self.runtime.problem(&error)),
         }
     }
@@ -48,6 +49,7 @@ fn code_too_large_for_the_heap_does_not_compile() {
     let text = format!("(define (f x) (vector {}))", "(or x 1) ".repeat(3_000));
     match arena.load(&text, LOAD_FUEL, &CompilerOptions::DEFAULT) {
         Err(Fault::OutOfMemory) => {}
+        Ok(Loaded::Yielded { .. }) => panic!("a form yielded"),
         Ok(Loaded::Failed(error)) => {
             let problem = arena.runtime.problem(&error);
             assert!(problem.message.contains("code too large"), "{problem}");

@@ -66,6 +66,7 @@ fn fault_of(fault: ragwort::host::Fault) -> Fault {
         ragwort::host::Fault::WrongType => Fault::WrongType,
         ragwort::host::Fault::OutOfRange => Fault::OutOfRange,
         ragwort::host::Fault::Immutable => Fault::Immutable,
+        ragwort::host::Fault::Suspended => Fault::NotPending,
     }
 }
 
@@ -118,7 +119,8 @@ impl TestRuntime {
         host.set_fuel(fuel).map_err(fault_of)?;
         host.set_compiler_options(options).map_err(fault_of)?;
         let libraries = host.push_root(libraries).map_err(fault_of)?;
-        host.load(name, files, libraries, implicit).map_err(fault_of)
+        let main = host.main_coroutine().map_err(fault_of)?;
+        host.load(name, files, libraries, implicit, &main).map_err(fault_of)
     }
 
     /// Returns `value` as text: written if `write` is true, displayed if not.

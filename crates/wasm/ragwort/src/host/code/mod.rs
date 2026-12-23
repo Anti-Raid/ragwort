@@ -4,13 +4,14 @@
 //! The host compiles no ragwort code itself. Every module that it links comes from the runtime.
 //!
 //! - [`Linker`] links the modules that the runtime makes.
-//! - [`Run`] runs linked code until it ends.
+//! - [`Run`] runs linked code until it ends or yields.
 
 use std::cell::Cell;
 
 use ragwort_wasm_engine::layout::{
-    HOST_CODE_ENTER, HOST_CODE_LOAD, HOST_CODE_RAISED, HOST_CODE_RETURNED, HOST_STATUS_FAULT, STATUS_BUSY, STATUS_INVALID_ARG,
-    STATUS_NOT_INITIALIZED, STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK, STATUS_TYPE, VALUE_VALUES,
+    HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
+    HOST_CODE_RETURNED, HOST_CODE_YIELDED, HOST_STATUS_FAULT, STATUS_BUSY, STATUS_INVALID_ARG, STATUS_NOT_INITIALIZED, STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK, STATUS_TYPE,
+    VALUE_VALUES,
 };
 use ragwort_wasm_engine::{Access, Engine, Imports, TypedImport};
 
@@ -38,9 +39,12 @@ impl<E: Engine> Code<E> {
         Self { addresses: Cell::new(None), linker: Linker::new(roots), running: Cell::new(false) }
     }
 
-    /// Sets the addresses of the runtime. Must be called after `gc_init`, before the runtime loads anything.
-    pub fn start(&self, addresses: Addresses) {
+    /// Sets the addresses of the runtime, and links its support module. Must be called after `gc_init`, before the runtime loads
+    /// anything.
+    pub fn start(&self, runtime: &mut E::Cx<'_>, addresses: Addresses) -> Result<(), Fault> {
+        self.linker.support(runtime, addresses)?;
         self.addresses.set(Some(addresses));
+        Ok(())
     }
 
     /// Returns the root slots of the runtime.
@@ -60,8 +64,11 @@ impl<E: Engine> Code<E> {
             return Err(STATUS_BUSY);
         }
         let ended = match op {
-            HOST_CODE_ENTER => self.enter(runtime, addresses, a, b),
-            HOST_CODE_LOAD => self.load(runtime, addresses, a, b),
+            HOST_CODE_RESUME => self.run(runtime, addresses, "enter_resume", &[a, VALUE_VALUES, b]),
+            HOST_CODE_CALL => self.run(runtime, addresses, "enter_0", &[b, a]),
+            HOST_CODE_LINK => self.link(runtime, addresses, a, b),
+            HOST_CODE_RESUME_ERROR => self.run(runtime, addresses, "enter_raise_in", &[a, b]),
+            HOST_CODE_CLOSE => self.run(runtime, addresses, "enter_close", &[a, b]),
             _ => Err(Fault::Malformed),
         };
         self.running.set(false);
@@ -77,18 +84,17 @@ impl<E: Engine> Code<E> {
         }
     }
 
-    /// Enters the new coroutine `coroutine` with the items of the list `args`.
-    fn enter(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, coroutine: u64, args: u64) -> Result<Ended, Fault> {
+    /// Calls the function `entry` of the support module with `args`, and runs until the code ends or yields.
+    fn run(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, entry: &str, args: &[u64]) -> Result<Ended, Fault> {
         let support = self.linker.support(runtime, addresses)?;
-        Run::<E>::new(runtime, addresses, &support).finish("enter_resume", &[coroutine, VALUE_VALUES, args])
+        Run::<E>::new(runtime, addresses, &support).finish(entry, args)
     }
 
-    /// Links `program`, which a compile in the runtime made, with the module `module`, and runs its body.
-    fn load(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, program: u64, module: u64) -> Result<Ended, Fault> {
-        let support = self.linker.support(runtime, addresses)?;
+    /// Links `program`, which a compile in the runtime made, with the module `module`, and returns the closure of its body.
+    fn link(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, program: u64, module: u64) -> Result<Ended, Fault> {
         let body = u64::from(self.linker.link(runtime, addresses, program, module)?);
         let closure = BaseHost::new(runtime, addresses).call_value(Export::MakeClosure, &[body, 0, 0])?.word();
-        Run::<E>::new(runtime, addresses, &support).finish("enter_0", &[body, closure.bits()])
+        Ok(Ended::Returned(closure))
     }
 }
 
@@ -115,6 +121,7 @@ impl<E: Engine> Imports<E> for Code<E> {
         let (status, value) = match self.operate(runtime, op, a, b) {
             Ok(Ended::Returned(value)) => (HOST_CODE_RETURNED, value),
             Ok(Ended::Raised(raised)) => (HOST_CODE_RAISED, raised),
+            Ok(Ended::Yielded(value)) => (HOST_CODE_YIELDED, value),
             Err(status) => return -status,
         };
         match runtime.write(exchange, &value.bits().to_le_bytes()) {

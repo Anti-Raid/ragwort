@@ -380,7 +380,7 @@ impl Loaded {
         let source = self.text("(define pick (case-lambda ((one) one) ((one two) two)))");
         let none = Val::I64(bits(Value::FALSE));
         let loaded = self.call(Which::Runtime, "gc_load_module", &[Val::I64(name), Val::I64(source), none, none]);
-        assert_eq!(loaded, SENTINEL, "the load fails when it runs the form");
+        assert_eq!(loaded, SENTINEL, "the load fails when the host links its form");
     }
 
     /// Makes a string of `text`.

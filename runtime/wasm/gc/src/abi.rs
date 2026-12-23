@@ -259,6 +259,7 @@ exports! {
     fn gc_coroutine_finish(val: value) -> i32 = crate::coroutines::finish;
     fn gc_coroutine_current() -> value = crate::coroutines::current;
     fn gc_running() -> value = crate::coroutines::running;
+    fn gc_main_coroutine() -> value = crate::coroutines::main_coroutine;
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
     fn gc_stack_spread(count: u32) -> i32 = crate::coroutines::stack_spread;
     fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
@@ -278,6 +279,10 @@ exports! {
     fn gc_string_host_text(s: value) -> number = crate::hosted::string_host_text;
     fn gc_host_text_addr() -> u32 = crate::hosted::host_text_addr;
     fn gc_call(procedure: value, args: value) -> value = crate::calls::call_procedure;
+    fn gc_run_procedure(procedure: value) -> value = crate::calls::run_procedure;
+    fn gc_run_coroutine(co: value, values: value) -> value = crate::calls::run_coroutine;
+    fn gc_run_coroutine_error(co: value, error: value) -> value = crate::calls::run_coroutine_error;
+    fn gc_run_close(co: value, renew: value) -> value = crate::calls::run_close;
     fn gc_load_module(name: value, sources: value, libraries: value, implicit: value) -> value = crate::compile::load_module;
     fn gc_set_hosts(decls: value) -> i32 = crate::compile::set_hosts;
     fn gc_host_clash() -> i32 = crate::compile::host_clash;

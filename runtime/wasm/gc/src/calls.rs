@@ -14,7 +14,10 @@ use std::rc::Rc;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::pair::Pairs;
 
-use ragwort_wasm_layout::{HOST_CODE_ENTER, HOST_CODE_LOAD, HOST_CODE_RAISED, HOST_CODE_RETURNED};
+use ragwort_wasm_layout::{
+    HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
+    HOST_CODE_RETURNED, HOST_CODE_YIELDED,
+};
 
 use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERROR_SENTINEL, RUNTIME, code, coroutines, last_error, report_u64, set_last_error};
 
@@ -28,6 +31,15 @@ thread_local! {
 pub enum Called<'gc> {
     Returned(Value<'gc>),
     Raised(Value<'gc>),
+}
+
+/// How an operation of `ragwort.host_code` ended. The values are bits, as some of them outlive the mutation. A value is `VALUES`
+/// if there is not exactly one: then they lie above `sp`, and the next call into the runtime may overwrite them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Returned(u64),
+    Raised(u64),
+    Yielded(u64),
 }
 
 /// Runs `body` in a mutation of the arena with the runtime released, so that the procedures that it [`call`]s can call the
@@ -46,40 +58,98 @@ pub fn call<'gc>(_mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -
     if coroutine == ERROR_SENTINEL {
         return Err(last_error() as i32);
     }
-    host_code(HOST_CODE_ENTER, coroutine, args.to_bits())
+    called(host_code(HOST_CODE_RESUME, coroutine, args.to_bits())?)
+}
+
+/// Returns what a call that wants one value makes of `ended`: the first of several values, or `#<void>` if there is none. A
+/// procedure that yielded did not end, so the call fails.
+fn called<'gc>(ended: Ended) -> Result<Called<'gc>, i32> {
+    match ended {
+        Ended::Returned(value) => Ok(Called::Returned(Value::from_bits(coroutines::first_returned(value)?))),
+        Ended::Raised(raised) => Ok(Called::Raised(Value::from_bits(raised))),
+        Ended::Yielded(_) => Err(ERR_INVALID_ARG),
+    }
 }
 
 /// Links `program`, a program value made by a live compile in this runtime, with `module` and runs its body to completion.
 /// Only code inside [`released`] may call it.
 pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -> Result<Called<'gc>, i32> {
-    host_code(HOST_CODE_LOAD, program.to_bits(), module.to_bits())
+    let body = link(program.to_bits(), module.to_bits())?;
+    called(host_code(HOST_CODE_CALL, body, u64::from(coroutines::records::entry_of_none(body)?))?)
 }
 
-/// Links `program` with `module` and runs its body to completion, as [`load`] does, but from outside [`released`]. The exports
-/// that the host and the body call meanwhile run as at the top level, so they may collect inside the step: the caller keeps
-/// what it needs in a root. Returns whether the body returned, and the value that it returned or raised.
-pub(crate) fn run_load(program: u64, module: u64) -> Result<(bool, u64), i32> {
-    match host_code(HOST_CODE_LOAD, program, module)? {
-        Called::Returned(value) => Ok((true, value.to_bits())),
-        Called::Raised(raised) => Ok((false, raised.to_bits())),
+/// Links `program` with `module` and returns the closure of its body, which takes no arguments. From outside [`released`] this may
+/// collect inside the step, so the caller keeps what it needs in a root.
+pub(crate) fn link(program: u64, module: u64) -> Result<u64, i32> {
+    match host_code(HOST_CODE_LINK, program, module)? {
+        Ended::Returned(closure) => Ok(closure),
+        _ => Err(ERR_INVALID_ARG),
     }
 }
 
-/// Runs operation `op` of `ragwort.host_code` with `(a, b)` and reads the returned or raised value from `EXCHANGE`.
-fn host_code<'gc>(op: u32, a: u64, b: u64) -> Result<Called<'gc>, i32> {
+/// Runs operation `op` of `ragwort.host_code` with `(a, b)` and reads its value from `EXCHANGE`.
+fn host_code(op: u32, a: u64, b: u64) -> Result<Ended, i32> {
     let exchange = EXCHANGE.with(|cell| cell.as_ptr() as usize as u32);
     let status = crate::abi::host_code(op, a, b, exchange);
     // The exports that ran in the call left their own errors and questions to the host.
     crate::hosted::begin();
-    let value = Value::from_bits(EXCHANGE.get());
+    let value = EXCHANGE.get();
     if status < 0 {
         return Err(-status);
     }
     match status as u32 {
-        HOST_CODE_RETURNED => Ok(Called::Returned(value)),
-        HOST_CODE_RAISED => Ok(Called::Raised(value)),
+        HOST_CODE_RETURNED => Ok(Ended::Returned(value)),
+        HOST_CODE_RAISED => Ok(Ended::Raised(value)),
+        HOST_CODE_YIELDED => Ok(Ended::Yielded(value)),
         _ => Err(ERR_INVALID_ARG),
     }
+}
+
+/// Runs operation `op` of `ragwort.host_code` from outside [`released`], so that the run may collect inside the step. Returns a
+/// list whose first item says how the run ended, and whose others are its values: `#t` if it returned them, `#nil` if it yielded
+/// them, and `#f` if it raised the only one.
+fn run(op: u32, a: u64, b: u64) -> Result<u64, i32> {
+    let (how, value) = match host_code(op, a, b)? {
+        Ended::Returned(value) => (Value::TRUE, value),
+        Ended::Raised(raised) => (Value::FALSE, raised),
+        Ended::Yielded(value) => (Value::NIL, value),
+    };
+    coroutines::records::listed_run(how, value)
+}
+
+/// Reports the result of an export that calls the host.
+fn report_run(made: Result<u64, i32>) -> u64 {
+    if let Err(status) = made {
+        set_last_error(status);
+    }
+    report_u64(made)
+}
+
+/// Calls `procedure` with no arguments on the running stack, the main one if no compiled code runs, and returns how that ended as
+/// `run` does. The code cannot yield there. Fails with `ERR_TYPE` unless `procedure` is a closure that takes no parameters.
+pub fn run_procedure(procedure: u64) -> u64 {
+    report_run(coroutines::records::entry_of_none(procedure).and_then(|entry| run(HOST_CODE_CALL, procedure, u64::from(entry))))
+}
+
+/// Resumes coroutine `co` with the items of the list `values`, the arguments of its procedure if it is new, and runs it until it
+/// yields or ends. Returns how that ended as `run` does. A coroutine that cannot be resumed raises, as in `co/resume`. Fails with
+/// `ERR_TYPE` if `co` is no coroutine or `values` no proper list.
+pub fn run_coroutine(co: u64, values: u64) -> u64 {
+    report_run(coroutines::check_resume(co, values).and_then(|()| run(HOST_CODE_RESUME, co, values)))
+}
+
+/// Resumes coroutine `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends. Returns how
+/// that ended as `run` does. A new coroutine fails with `error` and runs none of its code. One that cannot be resumed raises, as in
+/// `co/resume-error`. Fails with `ERR_TYPE` if `co` is no coroutine.
+pub fn run_coroutine_error(co: u64, error: u64) -> u64 {
+    report_run(coroutines::check_coroutine(co).and_then(|()| run(HOST_CODE_RESUME_ERROR, co, error)))
+}
+
+/// Closes coroutine `co`, or resets it to `renew` unless that is `#f`. The `after` thunks of its `dynamic-wind`s run first. Returns
+/// how that ended as `run` does: a thunk may raise, and the coroutine is closed or reset all the same. Fails with `ERR_TYPE` if
+/// `co` is no coroutine, the main one, or one that runs, or if `renew` is neither `#f` nor a procedure.
+pub fn run_close(co: u64, renew: u64) -> u64 {
+    report_run(coroutines::check_close(co, renew).and_then(|()| run(HOST_CODE_CLOSE, co, renew)))
 }
 
 /// Calls `procedure` with the items of the list `args`, as [`call`] does, and returns `(#t . value)` if it returned `value`
@@ -93,8 +163,5 @@ pub fn call_procedure(procedure: u64, args: u64) -> u64 {
         let pair = Pairs::new(mc).cons(returned, value).map_err(code)?;
         Ok(pair.value(mc).to_bits())
     });
-    if let Err(status) = made {
-        set_last_error(status);
-    }
-    report_u64(made)
+    report_run(made)
 }

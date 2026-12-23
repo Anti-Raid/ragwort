@@ -37,7 +37,8 @@ use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, ScratchVec, Segment, S
 use ragwort_common_types::pair::{Pair, Pairs};
 
 use ragwort_common_core::Fault;
-use ragwort_wasm_layout::START_RECORD_SLOTS;
+use ragwort_common_core::kind::Kind;
+use ragwort_wasm_layout::{KINDS, START_RECORD_SLOTS};
 
 use crate::{
     CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL,
@@ -316,6 +317,37 @@ impl Stacks {
         Ok(())
     }
 
+    /// Returns the slots above `sp` that hold the values of a run that ended with `VALUES`.
+    fn left_values<'gc>(&self, mc: &Mutation<'gc>) -> Result<&'gc [Cell<u64>], i32> {
+        let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        let (segment, first) = self.arguments(mc, 0)?;
+        let end = first.checked_add(count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        segment.item_slots::<slot::u64>(mc).words().get(first..end).ok_or(ERR_OUT_OF_BOUNDS)
+    }
+
+    /// Pushes `how`, then the values that a run left as `value`, as the values that go with a returned `VALUES`.
+    fn put_run<'gc>(&mut self, mc: &Mutation<'gc>, how: Value<'gc>, value: Value<'gc>) -> Result<(), i32> {
+        if value != Value::VALUES {
+            return self.put(mc, 2, [how, value].into_iter());
+        }
+        let count = self.left_values(mc)?.len();
+        // The values get below `sp` first, so that growing the segment keeps them.
+        self.window.sp.set(self.window.sp.get() + count * SLOT);
+        if let Err(error) = self.put(mc, 1, std::iter::once(how)) {
+            self.pop(count);
+            return Err(error);
+        }
+        let (segment, first) = self.arguments(mc, count + 1)?;
+        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..=first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        mc.spend_work(count as u64).map_err(code)?;
+        let mut moved = how.to_bits();
+        for slot in slots {
+            moved = slot.replace(moved);
+        }
+        self.window.count.set(count as u64 + 1);
+        Ok(())
+    }
+
     /// Returns the values that go with a returned `VALUES` as a list, and leaves them on the stack. Charges a unit of work for each.
     fn listed_values<'gc>(&self, mc: &Mutation<'gc>) -> Result<Value<'gc>, i32> {
         let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
@@ -576,6 +608,52 @@ pub(crate) fn slot(index: usize) -> u64 {
     })
 }
 
+/// Returns the first of the values that a run left as `value`, or `#<void>` if there is none. With `VALUES` they are the slots above
+/// `sp`.
+pub(crate) fn first_returned(value: u64) -> Result<u64, i32> {
+    if value != Value::VALUES.to_bits() {
+        return Ok(value);
+    }
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        arena.mutate(|mc| Ok(stacks.left_values(mc)?.first().map_or(Value::VOID.to_bits(), Cell::get)))
+    })
+}
+
+/// Checks the arguments of [`crate::calls::run_coroutine`].
+pub(crate) fn check_resume(co: u64, values: u64) -> Result<(), i32> {
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        rt.arena.mutate(|mc| {
+            if Value::from_bits(co).downcast::<WasmCoroutine>(mc).is_none() || !Pairs::new(mc).is_list(Value::from_bits(values)) {
+                return Err(ERR_TYPE);
+            }
+            Ok(())
+        })
+    })
+}
+
+/// Checks the coroutine that [`crate::calls::run_coroutine_error`] gets.
+pub(crate) fn check_coroutine(co: u64) -> Result<(), i32> {
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        rt.arena.mutate(|mc| Value::from_bits(co).downcast::<WasmCoroutine>(mc).map(|_| ()).ok_or(ERR_TYPE))
+    })
+}
+
+/// Checks the arguments of [`crate::calls::run_close`].
+pub(crate) fn check_close(co: u64, renew: u64) -> Result<(), i32> {
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        rt.arena.mutate(|mc| {
+            let renew = Value::from_bits(renew);
+            let co = Value::from_bits(co).downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
+            let runs = matches!(co.state(mc), CORO_RUNNING | CORO_CLOSING);
+            if runs || (renew != Value::FALSE && Kind::of_in(renew, &KINDS) != Kind::Procedure) {
+                return Err(ERR_TYPE);
+            }
+            Ok(())
+        })
+    })
+}
+
 /// Lowers `sp` of the running segment by `count` slots.
 #[cfg(test)]
 pub(crate) fn pop(count: usize) {
@@ -820,17 +898,44 @@ pub fn running() -> u64 {
             set_last_error(OK);
             return rt.stacks.current;
         }
-        if rt.stacks.main_coro != Value::FALSE.to_bits() {
+        rt.main_coroutine()
+    })
+}
+
+/// Returns the persistent `CORO_RUNNING` coroutine that stands for the main program, also while a coroutine runs.
+pub fn main_coroutine() -> u64 {
+    with_arena_mut(crate::ERROR_SENTINEL, Runtime::main_coroutine)
+}
+
+/// Records `result` as the last error and returns it as a status.
+fn report(result: Result<i32, i32>) -> i32 {
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => -error,
+    };
+    let error = if status < 0 {
+        -status
+    } else {
+        OK
+    };
+    set_last_error(error);
+    status
+}
+
+impl Runtime {
+    /// Does the work of [`main_coroutine`].
+    fn main_coroutine(&mut self) -> u64 {
+        if self.stacks.main_coro != Value::FALSE.to_bits() {
             set_last_error(OK);
-            return rt.stacks.main_coro;
+            return self.stacks.main_coro;
         }
-        if rt.arena.mutate(|mc| room(mc, SMALL)) == Err(crate::ERR_NEEDS_COLLECTION)
-            && let Err(status) = rt.collect_for_call()
+        if self.arena.mutate(|mc| room(mc, SMALL)) == Err(crate::ERR_NEEDS_COLLECTION)
+            && let Err(status) = self.collect_for_call()
         {
             set_last_error(status);
             return crate::ERROR_SENTINEL;
         }
-        let Runtime { arena, stacks, .. } = rt;
+        let Runtime { arena, stacks, .. } = self;
         let result = arena.mutate(|mc| {
             let made = WasmCoroutine::new(
                 mc,
@@ -853,7 +958,7 @@ pub fn running() -> u64 {
             Ok::<u64, i32>(value.to_bits())
         });
         crate::note_allocated(SMALL);
-        rt.pause_if_due();
+        self.pause_if_due();
         match result {
             Ok(bits) => {
                 set_last_error(OK);
@@ -864,22 +969,7 @@ pub fn running() -> u64 {
                 crate::ERROR_SENTINEL
             }
         }
-    })
-}
-
-/// Records `result` as the last error and returns it as a status.
-fn report(result: Result<i32, i32>) -> i32 {
-    let status = match result {
-        Ok(status) => status,
-        Err(error) => -error,
-    };
-    let error = if status < 0 {
-        -status
-    } else {
-        OK
-    };
-    set_last_error(error);
-    status
+    }
 }
 
 impl Stacks {

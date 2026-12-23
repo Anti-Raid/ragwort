@@ -104,11 +104,32 @@ An export of the runtime holds the runtime while it runs, so compiled code that 
 
 | Import | Signature | Description |
 | --- | --- | --- |
-| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Runs operation `op` of compiled code to completion. Operation `host_code.enter` (`0`) enters the new coroutine `a` with the items of the list `b`. Operation `host_code.load` (`1`) runs the form `a` of a load with the module `b` (4.20). The host writes the value that the code returned or raised to the little-endian `u64` at address `exchange`, and returns `host_code.returned` (`0`) or `host_code.raised` (`1`). A failure returns a status negated: `ERR_BUSY` while a run of compiled code is under way (an export called from compiled code cannot nest another run), `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if the procedure yielded or `op` is unknown. |
+| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Does operation `op` (below) with `a` and `b`. Code that it runs, it runs until the code ends or yields. The host writes the value that the code returned, raised or yielded to the little-endian `u64` at address `exchange`, and returns `host_code.returned` (`0`), `host_code.raised` (`1`) or `host_code.yielded` (`2`). A failure returns a status negated: `ERR_BUSY` while a run of compiled code is under way (an export called from compiled code cannot nest another run), `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if `op` is unknown. |
 
-To call a procedure, the runtime makes a coroutine of it and asks for operation `0`. The host calls `enter_resume(a, VALUES, b)`, which passes the items of the list as the arguments, and goes on with `continue_run` after each pause (4.15). If the procedure returned several values, the host takes the first, which is at `sp`. It cannot end the step at a pause, so it calls `gc_collect_in_step` there first: the collector's work that the end of a step would do (a minor collection, a slice of a major cycle, or a full collection once the budget is due), which moves nothing, keeps the stacks and the roots, and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as `gc_load_module` runs a module's forms (4.20); in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, so the values that the export holds stay where they are. What needs the arena alone (`gc_begin_step`, `gc_end_step`, the collections, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
+| `op` | What the host does |
+| --- | --- |
+| `host_code.resume` (0) | Resumes the coroutine `a`, new or suspended, with the items of the list `b`: `enter_resume(a, VALUES, b)`. |
+| `host_code.call` (1) | Calls the closure `a` with no arguments on the running stack: `enter_0(b, a)`, where `b` is the funcref-table index of its function. |
+| `host_code.link` (2) | Links the form `a` of a load with the module `b` (4.20), and gives the closure of the form's body as the returned value. Runs no code of the form. |
+| `host_code.close` (3) | Closes the coroutine `a`, or resets it to the procedure `b` unless that is `#f`: `enter_close(a, b)`. |
+| `host_code.resume_error` (4) | Resumes the coroutine `a` by raising `b` inside it: `enter_raise_in(a, b)`. |
+
+The host goes on with `continue_run` after each pause (4.15). If the code returned or yielded `VALUES`, the host writes `VALUES`, leaves the values where they are, from `sp` up, and calls no export before it returns. The runtime reads them there.
+
+To call a procedure from inside its mutation, the runtime makes a coroutine of it and asks for operation `0`. It takes the first value that the procedure returned, or `#<void>` if there is none. A procedure that yields there makes the call fail with `ERR_INVALID_ARG`. The host cannot end the step at a pause, so it calls `gc_collect_in_step` there first: the collector's work that the end of a step would do (a minor collection, a slice of a major cycle, or a full collection once the budget is due), which moves nothing, keeps the stacks and the roots, and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as the `gc_run_*` exports below do; in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, so the values that the export holds stay where they are. What needs the arena alone (`gc_begin_step`, `gc_end_step`, the collections, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
 
 `gc_call` (5.14) is such an export. It is for hosts and tests: an expander inside the runtime runs its transformers the same way.
+
+**Running code from the host.** Four exports run code through operations `1`, `0`, `4` and `3`, for a host that calls no compiled code itself:
+
+- `gc_run_procedure(procedure)` calls a closure with no arguments on the running stack, the main one if no compiled code runs. Such code cannot yield.
+- `gc_run_coroutine(co, values)` resumes `co` with the items of the list `values`, or starts a new one with them as its arguments. It runs `co` until it yields or ends. A coroutine that cannot be resumed raises, as in `co/resume`.
+- `gc_run_coroutine_error(co, error)` resumes `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends. A new coroutine fails with `error` and runs none of its code. A coroutine that cannot be resumed raises, as in `co/resume-error` (4.17).
+- `gc_run_close(co, renew)` closes `co`, or resets it to the procedure `renew` unless that is `#f` (4.17). The `after` thunks of a suspended coroutine run first. If one raises, `co` is closed or reset all the same.
+
+Each returns a list that starts with how the code ended: `(#t value ...)` with the values that it returned, `(#nil value ...)` with the values that it yielded, or `(#f raised)`. They run from outside a mutation, so the code collects as at the top level. They fail with `ERR_TYPE` for a wrong argument, which for `gc_run_close` includes the main coroutine and one that is running, and otherwise with the status of the run. After a run that failed, such as one out of work, the coroutine is dead, and can be reset.
+
+`gc_main_coroutine()` returns the coroutine that stands for the main program, so a host can take "which coroutine to run on" as one argument: for that coroutine it calls `gc_run_procedure`, and for any other one `gc_run_close(co, procedure)` and then `gc_run_coroutine(co, ())`. That ends what a suspended coroutine was doing, so a host that wants to keep it reads `wasm_coroutine.state` first: `coroutine_state.suspended` or `coroutine_state.waiting` says that the coroutine can go on.
 
 ### 4.20 Loading source inside the runtime (`gc_load_module`)
 
@@ -152,14 +173,14 @@ in source order. The forms run in source order either way, and a call that runs 
 same way. A bit that names no option makes the load fail with `ERR_INVALID_ARG`. The bits and offsets are part of the ABI, and
 the layout stamp (4.6) covers them.
 
-It reads, expands and compiles the module into the runtime's own arena, then runs its top-level forms in order, each through
-`ragwort.host_code` (4.19). So the host must define that import. The two parts follow different rules:
+It reads, expands and compiles the module into the runtime's own arena, then has the host link its top-level forms through
+`ragwort.host_code` (4.19). So the host must define that import. It runs no form: it returns a procedure that does (below), as Lua's
+`load` returns a chunk. The two parts follow different rules:
 
 - **Reading, expanding and compiling** run with the runtime released, as 4.19 says: the runtime is busy, and nothing collects. The
   expander runs macro transformers and `for-syntax` code as compiled code in that state.
-- **Running the forms** happens from outside that mutation. The exports that the host and the forms call run as at the top level,
-  so they collect when the step's room runs short (4.2), and at each pause the host's
-  `gc_collect_in_step` collects (4.19). The module, the forms and the last value stay in a frame that a root of the runtime holds
+- **Linking the forms** happens from outside that mutation. The exports that the host calls run as at the top level,
+  so they collect when the step's room runs short (4.2). The module and the forms stay in a frame that a root of the runtime holds
   until the load returns. The host keeps what it holds itself, such as the `libraries` table, on the current stack or in a root slot as at
   any export call.
 
@@ -170,11 +191,10 @@ source too large to read or compile fails with `ERR_OUT_OF_MEMORY` before the he
 
 It returns:
 
-- `(#t . #(module last warnings))` when every form ran: `module` is the new `Module` object, which can go into the `libraries`
-  table of later loads, `last` is the value of the last form, or `#<void>`, and `warnings` is the list of the compile's warnings as
-  strings, each `file:line:column: warning: message` (the warnings never fail a load);
-- `(#f . raised)` when a form raised `raised` and nothing caught it. The forms before it have run;
-- `(#nil . error)` when the source did not read, expand or compile, and no form ran. `error` is an error object of kind `syntax`.
+- `(#t . #(module procedure warnings))` when the source compiled: `module` is the new `Module` object, `procedure` runs its forms, and
+  `warnings` is the list of the compile's warnings as strings, each `file:line:column: warning: message` (the warnings never fail a
+  load);
+- `(#nil . error)` when the source did not read, expand or compile. `error` is an error object of kind `syntax`.
   Its message says what is wrong, such as `undefined identifier`, and its irritants are the name of the file it is in, then the
   line and the column, both from 1, where the wrong part starts, then the byte offsets where the wrong part starts and ends in
   the module's source. An error that has no place, such as one of the compiler, has the
@@ -182,11 +202,23 @@ It returns:
 
 It fails with `ERR_TYPE` if `name` is not a string, `sources` is neither a string nor a proper list of pairs of strings, `libraries`
 is not a table or `#f`, or `implicit` is not a proper list of `Module`s or `#f`; with `ERR_OUT_OF_WORK` when the allowance runs out
-while reading, expanding, compiling or running, or when the host cancels a run of the load at a pause (4.3); and with `ERR_OUT_OF_MEMORY` when the arena does or a form is
+while reading, expanding or compiling, or when the host cancels a run of compile-time code at a pause (4.3); and with `ERR_OUT_OF_MEMORY` when the arena does or a form is
 too large to compile.
 
 Running out of memory fails the step (4.1), so after `ERR_OUT_OF_MEMORY` the host ends the step and goes on in a new one. The
 collection at the step's end frees what the failed load made, and the runtime loads again as before.
+
+**Running the forms.** `procedure` takes no arguments. It runs the forms in order, and returns what the last one returned, or `#<void>`
+if there are none. The host calls it as any procedure, on the main coroutine or on another one (4.19), where a form may yield and the
+forms go on when the host resumes the coroutine. A raise that nothing catches ends the call; the forms before it have run. `module` is
+only complete once the procedure returned, so the host puts it into the `libraries` table of later loads then, not while a form has
+yielded. Call the procedure once: a second call runs the forms again, on the same variables.
+
+The procedure is a closure of the support function `RunForms` with one upvalue, the list of the forms as closures. Before each form
+it writes a **form record** (`record.form_slots`), whose resume is `NextForm`: the forms still to run at `record.form_rest`, and the
+winders of the caller at `record.form_winders`. A return into the record drops the form's values, unless it was the last form, and
+runs the next. The record is a delimiter (4.15), so a continuation that a form captures ends with that form: called in a later form, it
+runs the rest of the first form, and the load then goes on after the form that called it. Marks end with the form too.
 
 **Reading a module's variables.** `gc_module_get(module, name)` reads the variable that `module` provides as `name`, a string, as
 it is now, so it shows the `set!`s that ran since. It returns `(#t . value)`, or `#f` if the module provides no value of that name:
@@ -201,7 +233,7 @@ new one, at three points:
   soon as it is compiled, so it finishes the module that it is in;
 - when its code grows past 256 KiB, so the code that a load holds outside the arena stays small; finished code is a
   bytevector in the arena;
-- when the forms are compiled, before the first of them runs.
+- when the forms are compiled, before the host links the first of them.
 
 So a load whose forms run no code while they compile, however many there are, makes one module per 256 KiB of code. Each form keeps its
 own program vector, its own `init<k>` and its own place in the order of the forms: only the module is shared.
@@ -211,7 +243,7 @@ vector `[bytes, table_size, link]`, the same for every form of the module. `byte
 `table_size` is the funcref-table slots of the whole module. `link` is `#f` until the host links the module, then the number that
 the host gave it. The runtime and the host keep these values as they are; nothing else reads them.
 
-The host runs a form of a load through `ragwort.host_code` operation `host_code.load` (4.19) in these steps:
+The host links a form of a load for the `ragwort.host_code` operation `host_code.link` (4.19) in these steps:
 
 1. `gc_program_code(program)` copies the form's code to the scratch buffer after a header of `program_code.bytes` bytes: four
    little-endian `u32` words, at the offsets `program_code.table_size` (the slots of the whole module), `program_code.root` (the
@@ -221,7 +253,7 @@ The host runs a form of a load through `ragwort.host_code` operation `host_code.
 3. If the module is not linked, the host compiles the code, instantiates it at a free range of the table, gives the module a link
    number of its own (from 0, never `program_code.none`) and records it with `gc_program_linked(program, link)`. Otherwise it takes
    the instance that it keeps for that number.
-4. It calls the form's `init<k>` export, or `init`, with the program vector's root slot, and runs the form's body.
+4. It calls the form's `init<k>` export, or `init`, with the program vector's root slot, and makes the closure of the form's body, `gc_make_closure(base + root, 0, 0)`, where `base` is the module's table base.
 
 ### 4.21 Source places: tracebacks, blame and `debug-info`
 

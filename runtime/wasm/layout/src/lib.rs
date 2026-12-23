@@ -155,6 +155,14 @@ pub const WASM_WINDER_PARENT: usize = objects::WasmWinder::PARENT.index();
 pub const WASM_COROUTINE: ObjectLayout = ObjectLayout::of::<objects::WasmCoroutine>();
 /// Field index of [`objects::WasmCoroutine`]'s `state` word (`CORO_NEW`..=`CORO_FAILED`).
 pub const WASM_COROUTINE_STATE: usize = objects::WasmCoroutine::STATE.index();
+/// Coroutine states for `WasmCoroutine`.
+pub const CORO_NEW: u32 = 0;
+pub const CORO_RUNNING: u32 = 1;
+pub const CORO_SUSPENDED: u32 = 2;
+pub const CORO_DEAD: u32 = 3;
+pub const CORO_FAILED: u32 = 4;
+pub const CORO_CLOSING: u32 = 5;
+pub const CORO_WAITING: u32 = 6;
 
 // The fields that code reads by number exist.
 const _: () = {
@@ -529,14 +537,21 @@ pub enum RecordKind {
     /// Written by `enter_resume` / `enter_raise_in`: a host-entered coroutine run, so `co/yield` and
     /// [`HOST_YIELD`] end the run in the host.
     HostEntry = 3,
+    /// Written before each form of a load: a return into it runs the next form. A raise and a traceback go on below it.
+    Form = 4,
 }
 
 impl RecordKind {
-    pub const ALL: [RecordKind; 4] = [RecordKind::Call, RecordKind::Entry, RecordKind::Start, RecordKind::HostEntry];
+    pub const ALL: [RecordKind; 5] = [RecordKind::Call, RecordKind::Entry, RecordKind::Start, RecordKind::HostEntry, RecordKind::Form];
 
     /// Returns whether this record is a host entry delimiter (`Entry` or `HostEntry`).
     pub const fn is_entry(self) -> bool {
         matches!(self, RecordKind::Entry | RecordKind::HostEntry)
+    }
+
+    /// Returns whether this record is the bottom one of a run or of a coroutine.
+    pub const fn is_bottom(self) -> bool {
+        matches!(self, RecordKind::Entry | RecordKind::HostEntry | RecordKind::Start)
     }
 
     /// Returns the kind numbered `number`, if any.
@@ -568,6 +583,12 @@ pub const WIND_JUMP: u32 = RECORD_HEADER_SLOTS;
 pub const WIND_WINDERS: u32 = WIND_JUMP + 1;
 /// Slots of a wind record.
 pub const WIND_RECORD_SLOTS: u32 = WIND_WINDERS + 1;
+/// Slot of a form record that holds the list of the forms that have not run yet, as closures. See [`Support::NextForm`].
+pub const FORM_REST: u32 = RECORD_HEADER_SLOTS;
+/// Slot of a form record that holds the winders of the code that called the forms.
+pub const FORM_WINDERS: u32 = FORM_REST + 1;
+/// Slots of a form record.
+pub const FORM_RECORD_SLOTS: u32 = FORM_WINDERS + 1;
 /// Slot of an apply record that holds the procedure. See [`Support::Apply`].
 pub const APPLY_PROCEDURE: u32 = RECORD_HEADER_SLOTS;
 /// Slot of an apply record that holds the list of arguments.
@@ -611,15 +632,23 @@ pub const PROGRAM_CODE_NONE: u32 = u32::MAX;
 pub const PRINT_WRITE: u32 = 0;
 /// The mode of `gc_print` that writes a value as `display` does.
 pub const PRINT_DISPLAY: u32 = 1;
-/// The operation of `ragwort.host_code` that enters a new coroutine with the items of a list and runs it to completion. See
+/// The operation of `ragwort.host_code` that resumes a coroutine with the items of a list. See
 /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
-pub const HOST_CODE_ENTER: u32 = 0;
-/// The operation of `ragwort.host_code` that links a program with its module and runs its body.
-pub const HOST_CODE_LOAD: u32 = 1;
+pub const HOST_CODE_RESUME: u32 = 0;
+/// The operation of `ragwort.host_code` that calls a closure with no arguments, on the running stack.
+pub const HOST_CODE_CALL: u32 = 1;
+/// The operation of `ragwort.host_code` that links a program with its module, and gives the closure of its body.
+pub const HOST_CODE_LINK: u32 = 2;
+/// The operation of `ragwort.host_code` that closes a coroutine, or resets it to a procedure.
+pub const HOST_CODE_CLOSE: u32 = 3;
+/// The operation of `ragwort.host_code` that resumes a coroutine by raising a value inside it.
+pub const HOST_CODE_RESUME_ERROR: u32 = 4;
 /// What `ragwort.host_code` returns when the code returned a value.
 pub const HOST_CODE_RETURNED: u32 = 0;
 /// What `ragwort.host_code` returns when the code raised.
 pub const HOST_CODE_RAISED: u32 = 1;
+/// What `ragwort.host_code` returns when the coroutine yielded.
+pub const HOST_CODE_YIELDED: u32 = 2;
 /// The items of one host call's entry in the declarations that `gc_set_hosts` takes: its name, how its arity is given, the two
 /// numbers of that arity, and its flags. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 pub const HOST_DECL_ITEMS: u32 = 5;
@@ -675,8 +704,8 @@ pub const CP0_BITS: &[(&str, u32)] = &[
 ];
 
 /// The functions of the support module, which `ragwort-wasm-compiler` emits once for a runtime, in the order they sit in
-/// the funcref table from the base that `gc_set_support` records. Each is a resume function: `(record: i32, value: i64)
-/// -> i64`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+/// the funcref table from the base that `gc_set_support` records. Each but [`Support::RunForms`] is a resume function:
+/// `(record: i32, value: i64) -> i64`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Support {
     /// Resume of an entry record: pops it and returns the value to the host.
@@ -698,10 +727,15 @@ pub enum Support {
     /// Resume of an entry record that a host-call yield reached: pops it and returns `ERROR_SENTINEL` with
     /// [`STATUS_HOST_YIELDED`].
     HostYieldToHost = 8,
+    /// Resume of a form record: runs the next form of a load, or returns the value if there is none.
+    NextForm = 9,
+    /// The function of the closure that runs the forms of a load, whose one upvalue is the list of them. It takes no arguments:
+    /// `(this: i64) -> i64`.
+    RunForms = 10,
 }
 
 impl Support {
-    pub const ALL: [Support; 9] = [
+    pub const ALL: [Support; 11] = [
         Support::ReturnToHost,
         Support::RaiseToHost,
         Support::Start,
@@ -711,6 +745,8 @@ impl Support {
         Support::Apply,
         Support::YieldToHost,
         Support::HostYieldToHost,
+        Support::NextForm,
+        Support::RunForms,
     ];
 }
 
@@ -1021,6 +1057,9 @@ pub fn facts() -> Vec<Fact> {
     facts.add("record.apply_procedure", APPLY_PROCEDURE);
     facts.add("record.apply_arguments", APPLY_ARGUMENTS);
     facts.add("record.apply_slots", APPLY_RECORD_SLOTS);
+    facts.add("record.form_rest", FORM_REST);
+    facts.add("record.form_winders", FORM_WINDERS);
+    facts.add("record.form_slots", FORM_RECORD_SLOTS);
     facts.add("params_max", PARAMS_MAX);
     facts.add("arity.required_mask", ARITY_REQUIRED_MASK);
     facts.add("arity.optional_shift", ARITY_OPTIONAL_SHIFT);
@@ -1032,10 +1071,14 @@ pub fn facts() -> Vec<Fact> {
     facts.add("program_code.none", PROGRAM_CODE_NONE);
     facts.add("print_mode.write", PRINT_WRITE);
     facts.add("print_mode.display", PRINT_DISPLAY);
-    facts.add("host_code.enter", HOST_CODE_ENTER);
-    facts.add("host_code.load", HOST_CODE_LOAD);
+    facts.add("host_code.resume", HOST_CODE_RESUME);
+    facts.add("host_code.call", HOST_CODE_CALL);
+    facts.add("host_code.link", HOST_CODE_LINK);
+    facts.add("host_code.close", HOST_CODE_CLOSE);
+    facts.add("host_code.resume_error", HOST_CODE_RESUME_ERROR);
     facts.add("host_code.returned", HOST_CODE_RETURNED);
     facts.add("host_code.raised", HOST_CODE_RAISED);
+    facts.add("host_code.yielded", HOST_CODE_YIELDED);
     facts.add("host_decl.items", HOST_DECL_ITEMS);
     facts.add("host_arity.exactly", HOST_ARITY_EXACTLY);
     facts.add("host_arity.range", HOST_ARITY_RANGE);
@@ -1056,6 +1099,14 @@ pub fn facts() -> Vec<Fact> {
     facts.add("support.count", Support::ALL.len() as u32);
     // The units of work in a unit of fuel, by which a host turns fuel into a work allowance (`gc_set_work`).
     facts.add("work_per_fuel", ragwort_common_core::equal::PER_FUEL);
+    // The states of a coroutine, in the field `wasm_coroutine.state`.
+    facts.add("coroutine_state.new", CORO_NEW);
+    facts.add("coroutine_state.running", CORO_RUNNING);
+    facts.add("coroutine_state.suspended", CORO_SUSPENDED);
+    facts.add("coroutine_state.dead", CORO_DEAD);
+    facts.add("coroutine_state.failed", CORO_FAILED);
+    facts.add("coroutine_state.closing", CORO_CLOSING);
+    facts.add("coroutine_state.waiting", CORO_WAITING);
     facts.add("continuation_kind.full", ContinuationKind::Full as u8);
     facts.add("continuation_kind.one_shot", ContinuationKind::OneShot as u8);
     facts.add("continuation_kind.escape", ContinuationKind::Escape as u8);

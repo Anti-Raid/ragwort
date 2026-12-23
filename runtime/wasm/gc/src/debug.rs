@@ -375,8 +375,13 @@ impl Stacks {
                 // A trace is a report: a stack it cannot read ends it, and the raise goes on.
                 let Ok(header) = Header::read(program.words, program.top, at) else { return Ok(true) };
                 mc.spend_work(1).map_err(code)?;
-                if header.kind != RecordKind::Call {
+                if header.kind.is_bottom() {
                     break header;
+                }
+                // The record of a form stands for no call.
+                if header.kind == RecordKind::Form {
+                    at = header.parent;
+                    continue;
                 }
                 if header.tail && !trace.gap() {
                     return Ok(false);
@@ -427,8 +432,13 @@ impl Stacks {
         loop {
             let header = Header::read(program.words, program.top, at)?;
             mc.spend_work(STEP_WORK).map_err(code)?;
-            if header.kind != RecordKind::Call {
+            if header.kind.is_bottom() {
                 return Ok(walk.found);
+            }
+            // The record of a form stands for no call.
+            if header.kind == RecordKind::Form {
+                at = header.parent;
+                continue;
             }
             if header.tail && !walk.add(Found::Gap) {
                 return Ok(walk.found);

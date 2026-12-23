@@ -142,7 +142,7 @@ struct Header {
 
 impl Header {
     /// Reads the record at byte offset `at` of `words`, of which the first `top` are in use. Fails with
-    /// [`ERR_OUT_OF_BOUNDS`] for a record that does not lie below `top`, and for a call record whose parent is not below
+    /// [`ERR_OUT_OF_BOUNDS`] for a record that does not lie below `top`, and for a call or form record whose parent is not below
     /// it, so a walk down the parents always ends.
     fn read(words: &[Cell<u64>], top: usize, at: usize) -> Result<Self, i32> {
         if !at.is_multiple_of(SLOT) {
@@ -157,7 +157,7 @@ impl Header {
         if slots < RECORD_HEADER_SLOTS as usize || slot + slots > top {
             return Err(ERR_OUT_OF_BOUNDS);
         }
-        if kind == RecordKind::Call && parent >= at {
+        if !kind.is_bottom() && parent >= at {
             return Err(ERR_OUT_OF_BOUNDS);
         }
         let marks = if link & RECORD_MARKED != 0 {
@@ -169,8 +169,8 @@ impl Header {
     }
 }
 
-/// The nearest record below the top that is not a call: the entry record of the run, or the start record of the running
-/// coroutine. Captures, throws and raises stop at it.
+/// The nearest record below the top that is not a call: the record of the running form, the entry record of the run, or the
+/// start record of the running coroutine. Captures and throws stop at it. A raise goes on below a form.
 struct Delimiter {
     /// Byte offset from `base` of the record.
     at: usize,
@@ -931,6 +931,10 @@ impl Stacks {
             let (words, top) = self.running(mc)?;
             let found = Delimiter::find(words, top, self.window.frame.get())?;
             self.keep_one_shots(mc, found.at)?;
+            if found.header.kind == RecordKind::Form {
+                self.window.frame.set(found.header.parent);
+                continue;
+            }
             let (words, _) = self.running(mc)?;
             if found.header.kind.is_entry() {
                 let winders = word(words, found.at / SLOT + ENTRY_WINDERS as usize)?.get();
@@ -955,7 +959,8 @@ impl Stacks {
         let header = Header::read(words, top, frame)?;
         let marks = Value::from_bits(self.window.marks.get());
         // A record without saved marks has seen no mark change while on top: the frame has none of its own yet. Code
-        // above an entry or start record starts with no marks, so all of them are its own.
+        // above an entry or start record starts with no marks, so all of them are its own. A form counts the marks of the
+        // code that called it as its own too: a return into its record restores them.
         let under = if header.kind != RecordKind::Call {
             Value::NULL
         } else {
@@ -1115,7 +1120,7 @@ pub fn jump(jump: u64) -> i32 {
 /// Captures a continuation of kind `kind`, a `ContinuationKind`. The caller has written its own record first, so the
 /// continuation returns into it.
 ///
-/// - `Full` copies the records above the delimiter: the run's entry record or the coroutine's start record.
+/// - `Full` copies the records above the delimiter: the form's record, the run's entry record or the coroutine's start record.
 /// - `OneShot` copies them too, then writes an escape record above the caller's, so the return of `call/1cc` uses it.
 /// - `Escape` copies nothing and writes an escape record, which marks it used when `call/ec` returns.
 ///
@@ -1441,6 +1446,33 @@ pub fn coroutine_host_yield(values: u64) -> i32 {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| stacks.host_yield(mc, Value::from_bits(values)));
         report(result)
+    })
+}
+
+/// Returns the funcref-table index of the function that a call of `procedure` with no arguments calls. Fails with [`ERR_TYPE`]
+/// unless `procedure` is a closure with a clause of no parameters.
+pub(crate) fn entry_of_none(procedure: u64) -> Result<u32, i32> {
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        rt.arena.mutate(|mc| match resolve_target(mc, Value::from_bits(procedure), 0) {
+            Target::Function(entry, takes) if !takes.through_apply() => Ok(entry),
+            _ => Err(ERR_TYPE),
+        })
+    })
+}
+
+/// Returns the procedure that runs `forms`, a list of closures that take no arguments. See [`Support::RunForms`].
+pub(crate) fn forms_procedure<'gc>(mc: &Mutation<'gc>, forms: Value<'gc>) -> Result<Value<'gc>, i32> {
+    let made = WasmClosure::new(mc, support(Support::RunForms)?, 0, 1, forms).map_err(code)?;
+    Ok(Value::object(mc, made))
+}
+
+/// Returns the list of `how` and the values that a run left as `value`: with `VALUES`, the window's `count` slots above `sp`.
+pub(crate) fn listed_run(how: Value<'_>, value: u64) -> Result<u64, i32> {
+    let how = how.to_bits();
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        arena.mutate(|mc| stacks.put_run(mc, Value::from_bits(how), Value::from_bits(value)))?;
+        rt.listed_values()
     })
 }
 

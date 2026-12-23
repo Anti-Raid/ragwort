@@ -24,11 +24,14 @@ const ROOTS: u32 = 64;
 ///     let mut host = step.host()?;
 ///     host.set_fuel(1_000_000)?;
 ///     let libraries = host.push_table()?;
-///     match host.load("main", &[("main", source)], libraries, &[])? {
+///     let main = host.main_coroutine()?;
+///     match host.load("main", &[("main", source)], libraries, &[], &main)? {
 ///         Loaded::Ran { last, .. } => {
 ///             let last = host.push_root(&last)?;
 ///             host.print(last, PrintMode::Write)
 ///         }
+///         // Only code on another coroutine than the main one can yield.
+///         Loaded::Yielded { .. } => Err(Fault::Malformed),
 ///         Loaded::Raised(raised) => {
 ///             let raised = host.push_root(&raised)?;
 ///             host.render_error(raised)
@@ -66,7 +69,7 @@ impl<E: Engine> Runtime<E> {
             return Err(EngineError::Start(status));
         }
         let addresses = Addresses::read(&mut instance).map_err(|_| EngineError::Start(-1))?;
-        code.start(addresses);
+        code.start(&mut E::cx(&mut instance), addresses).map_err(|_| EngineError::Start(-1))?;
         Ok(Self { instance, addresses, code })
     }
 

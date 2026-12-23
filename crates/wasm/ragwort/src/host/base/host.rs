@@ -48,6 +48,11 @@ impl Word {
         u64::from_le_bytes(self.0)
     }
 
+    /// Returns the integer `number`. It is no object, so it needs no root.
+    pub const fn from_u32(number: u32) -> Self {
+        Self::from_bits((number as u64) << FIXNUM_MASK.trailing_ones())
+    }
+
     /// Returns the integer that this value is, or `None` if it is no fixnum.
     pub const fn as_fixnum(self) -> Option<i64> {
         if self.bits() & FIXNUM_MASK != 0 {
@@ -385,6 +390,13 @@ impl<'a> BaseHost<'a> {
             return Err(Self::failed(self.last_status()?));
         }
         self.value(Word::from_bits(bits))
+    }
+
+    /// Returns the coroutine that stands for the main program. May collect.
+    ///
+    /// Code that runs on it cannot yield, and it cannot be resumed or reset.
+    pub fn main_coroutine(&mut self) -> Result<GcRef<'_>, Fault> {
+        self.call_value(Export::MainCoroutine, &[])
     }
 
     /// Returns the status that the last call of a value-returning export or of compiled code left.

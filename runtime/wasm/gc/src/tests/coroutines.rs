@@ -173,6 +173,23 @@ fn a_coroutine_keeps_its_frames_across_a_collection() {
 }
 
 #[test]
+fn the_main_coroutine_is_one_object_also_while_another_runs() {
+    start(4 << 20, 2);
+    let no = Value::FALSE.to_bits();
+    let co = gc_make_coroutine(no, 16);
+    set_root(0, co);
+    // Its first use is while another coroutine runs.
+    assert_eq!(gc_coroutine_resume(co, fix(5)), 0);
+    let main = gc_main_coroutine();
+    set_root(1, main);
+    assert_ne!(main, co);
+    assert_eq!((gc_running(), gc_coroutine_current()), (co, co));
+    assert_eq!(gc_coroutine_suspend(fix(6)), 0);
+    assert_eq!((gc_running(), gc_main_coroutine()), (main, main));
+    gc_reset();
+}
+
+#[test]
 fn a_suspended_coroutine_goes_back_to_the_coroutine_that_resumed_it() {
     start(4 << 20, 2);
     let no = Value::FALSE.to_bits();

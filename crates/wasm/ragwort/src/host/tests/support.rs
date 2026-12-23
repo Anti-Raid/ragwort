@@ -3,10 +3,10 @@
 use std::sync::OnceLock;
 
 use ragwort_wasm_engine::Engine;
-use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_NULL, VALUE_TRUE};
+use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_NULL, VALUE_TRUE};
 use ragwort_wasm_wasmtime::Wasmtime;
 
-use crate::host::base::objects::Pair;
+use crate::host::base::objects::{Pair, Vector};
 use crate::host::base::{Export, Word};
 use crate::host::{CompilerOptions, Fault, Host, LoadProblem, Loaded, PrintMode, Root, Runtime};
 use crate::modules::{MODULES, SCHEME};
@@ -41,7 +41,8 @@ pub fn run(runtime: &mut Runtime<Wasmtime>, source: &str) -> Root {
     let mut host = step.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let libraries = host.push_table().expect("a table of libraries");
-    let loaded = host.load("main", &[("main", source)], libraries, &[]).expect("the load runs");
+    let main = host.main_coroutine().expect("room");
+    let loaded = host.load("main", &[("main", source)], libraries, &[], &main).expect("the load runs");
     ran(&mut host, loaded).1
 }
 
@@ -49,6 +50,7 @@ pub fn run(runtime: &mut Runtime<Wasmtime>, source: &str) -> Root {
 fn ran(host: &mut Host<'_>, loaded: Loaded) -> (Root, Root) {
     match loaded {
         Loaded::Ran { module, last, .. } => (module, last),
+        Loaded::Yielded { .. } => panic!("a form yielded"),
         Loaded::Raised(raised) => {
             let raised = host.push_root(&raised).expect("room");
             panic!("a form raised: {}", host.render_error(raised).expect("the report"));
@@ -114,12 +116,21 @@ impl Loader {
     }
 
     pub fn load_with(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], fuel: u64) -> Result<Loaded, Fault> {
+        let main = {
+            let mut step = self.runtime.step()?;
+            step.host()?.main_coroutine()?
+        };
+        self.load_on(name, files, implicit, &main, fuel)
+    }
+
+    /// Loads the module `name` and runs its forms on the coroutine `co`.
+    pub fn load_on(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], co: &Root, fuel: u64) -> Result<Loaded, Fault> {
         let mut step = self.runtime.step()?;
         let mut host = step.host()?;
         host.set_fuel(fuel)?;
         host.set_compiler_options(&CompilerOptions::DEFAULT)?;
         let libraries = host.push_root(&self.libraries)?;
-        host.load(name, files, libraries, implicit)
+        host.load(name, files, libraries, implicit, co)
     }
 
     /// Runs `source` as the module `main` and returns its last value.
@@ -195,6 +206,26 @@ impl Loader {
             }
         }
         panic!("{number} is no kind of error")
+    }
+
+    /// Compiles `source` as the module `name`, and returns the procedure that runs its forms.
+    pub fn procedure(&mut self, name: &str, source: &str) -> Root {
+        let mut step = self.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        host.set_fuel(FUEL).expect("a running runtime");
+        let name = host.push_string(name).expect("room");
+        let source = host.push_string(source).expect("room");
+        let libraries = host.push_root(&self.libraries).expect("room");
+        let mut args = [VALUE_FALSE; 4];
+        for (arg, slot) in args.iter_mut().zip([name, source, libraries]) {
+            *arg = host.base().slot(slot).expect("the slot").word().bits();
+        }
+        let loaded = host.base_mut().call_value(Export::LoadModule, &args).expect("the load runs");
+        let loaded = loaded.view_cells::<Pair>().expect("memory").expect("a pair");
+        assert_eq!(loaded.head().word().bits(), VALUE_TRUE, "the source compiles");
+        let parts = loaded.tail().view_cells::<Vector>().expect("memory").expect("a vector");
+        let procedure = parts.item(1).expect("the procedure").word();
+        host.root_word(procedure).expect("room")
     }
 
     /// Calls `procedure` with the numbers `args` through `gc_call`. Returns whether it returned, and what it returned or raised.

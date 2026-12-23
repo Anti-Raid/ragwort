@@ -12,6 +12,8 @@ use base::{BaseHost, Export, GcRef, Slot, Word, objects};
 
 pub mod base;
 mod code;
+mod coroutines;
+mod errors;
 mod fault;
 mod load;
 mod options;
@@ -20,6 +22,12 @@ mod runtime;
 #[cfg(test)]
 #[path = "tests/support.rs"]
 mod support;
+#[cfg(test)]
+#[path = "tests/chunks.rs"]
+mod chunks;
+#[cfg(test)]
+#[path = "tests/errors.rs"]
+mod error_objects;
 #[cfg(test)]
 #[path = "tests/host.rs"]
 mod tests;
@@ -49,6 +57,8 @@ mod values;
 mod vm_recorded;
 
 pub use code::Code;
+pub use coroutines::Resumed;
+pub use errors::{ErrorKind, TraceCall};
 pub use fault::Fault;
 pub use load::{LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
@@ -185,6 +195,28 @@ impl<'a> Host<'a> {
             self.roots.cleared();
         }
         Ok(())
+    }
+
+    /// Returns the items of the proper list `list`, which the stack must keep alive: nothing else does.
+    fn items(&self, mut list: Word) -> Result<Vec<Word>, Fault> {
+        let mut items = Vec::new();
+        while let Some(pair) = self.base.value(list)?.view_cells::<objects::Pair>()? {
+            // The runtime makes the lists that are read here. A length of 0 means that this one is not proper.
+            if pair.length() == 0 {
+                return Err(Fault::Malformed);
+            }
+            items.push(pair.head().word());
+            list = pair.tail().word();
+        }
+        Ok(items)
+    }
+
+    /// Keeps `word` alive until the returned [`Root`] is dropped.
+    fn root_word(&mut self, word: Word) -> Result<Root, Fault> {
+        let slot = self.base.push_args(&[word])?;
+        let root = self.root_slot(slot)?;
+        self.base.pop_args(1)?;
+        Ok(root)
     }
 
     /// Returns the length of the list that a pair with this `tail` heads, or 0 if that is no proper list.
