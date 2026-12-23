@@ -344,6 +344,12 @@ records! {
         pub len: u32,
     }
 
+    /// The record at `gc_scratch_window()`: the address of the scratch buffer and its length in bytes.
+    pub struct ScratchWindow as "scratch" {
+        pub base: u32,
+        pub len: u32,
+    }
+
     /// The header of a continuation record: the first slots of every record on a segment. `link` and `size` are even, so
     /// the collector reads them as fixnums. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
     pub struct RecordHeader as "record" {
@@ -521,7 +527,7 @@ pub enum RecordKind {
     /// The bottom record of a coroutine's segment: a return into it finishes the coroutine.
     Start = 2,
     /// Written by `enter_resume` / `enter_raise_in`: a host-entered coroutine run, so `co/yield` and
-    /// `Reply::HostYield` deliver `Ran::Yielded` to the host.
+    /// [`HOST_YIELD`] end the run in the host.
     HostEntry = 3,
 }
 
@@ -605,6 +611,15 @@ pub const PROGRAM_CODE_NONE: u32 = u32::MAX;
 pub const PRINT_WRITE: u32 = 0;
 /// The mode of `gc_print` that writes a value as `display` does.
 pub const PRINT_DISPLAY: u32 = 1;
+/// The operation of `ragwort.host_code` that enters a new coroutine with the items of a list and runs it to completion. See
+/// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
+pub const HOST_CODE_ENTER: u32 = 0;
+/// The operation of `ragwort.host_code` that links a program with its module and runs its body.
+pub const HOST_CODE_LOAD: u32 = 1;
+/// What `ragwort.host_code` returns when the code returned a value.
+pub const HOST_CODE_RETURNED: u32 = 0;
+/// What `ragwort.host_code` returns when the code raised.
+pub const HOST_CODE_RAISED: u32 = 1;
 /// The items of one host call's entry in the declarations that `gc_set_hosts` takes: its name, how its arity is given, the two
 /// numbers of that arity, and its flags. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 pub const HOST_DECL_ITEMS: u32 = 5;
@@ -732,7 +747,7 @@ pub const STATUS_RAISED: i32 = 11;
 /// The status that a run returns with `ERROR_SENTINEL` when a host-resumed coroutine yielded via `co/yield`: the entry
 /// record is gone, and the list of yielded values is at [`WINDOW_VALUE`].
 pub const STATUS_YIELDED: i32 = 12;
-/// The status that a run returns with `ERROR_SENTINEL` when a coroutine paused in a host call returning `Reply::HostYield`:
+/// The status that a run returns with `ERROR_SENTINEL` when a coroutine paused in a host call returning [`HOST_YIELD`]:
 /// the entry record is gone, the coroutine is in `CORO_WAITING`, and the list of yielded values is at [`WINDOW_VALUE`].
 pub const STATUS_HOST_YIELDED: i32 = 13;
 
@@ -740,6 +755,11 @@ pub const STATUS_HOST_YIELDED: i32 = 13;
 /// them against its `RootWindow` when it is built for wasm32.
 pub const ROOTS_BASE: u32 = std::mem::offset_of!(RootsWindow, base) as u32;
 pub const ROOTS_LEN: u32 = std::mem::offset_of!(RootsWindow, len) as u32;
+
+/// Byte offsets in the scratch window, the two `u32`s at `gc_scratch_window()`. See `docs/wasm-abi/exports.md`, section 5.4. The
+/// runtime asserts them against its `ScratchWindow` when it is built for wasm32.
+pub const SCRATCH_BASE: u32 = std::mem::offset_of!(ScratchWindow, base) as u32;
+pub const SCRATCH_LEN: u32 = std::mem::offset_of!(ScratchWindow, len) as u32;
 
 /// Bytes of one cell of the inline table read: the key at [`HINT_CELL_KEY`], the shape word at [`HINT_CELL_SHAPE`] and
 /// the position, a `u32`, at [`HINT_CELL_POSITION`]. `gc_hint_cells` gives them, zeroed. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
@@ -856,7 +876,7 @@ pub const HOST_RAISE: i32 = 1;
 /// The status of a host call that tail-calls a procedure. The procedure is in slot `base`, and the list of its arguments in
 /// slot `base + 1`.
 pub const HOST_CALL: i32 = 2;
-/// The status of a host call that yields to the host (`Reply::HostYield`). The list of yielded values is in slot `base`.
+/// The status of a host call that yields to the host. The list of yielded values is in slot `base`.
 pub const HOST_YIELD: i32 = 3;
 /// The status of a host call that failed. The host keeps the fault.
 pub const HOST_FAULT: i32 = -1;
@@ -1012,6 +1032,10 @@ pub fn facts() -> Vec<Fact> {
     facts.add("program_code.none", PROGRAM_CODE_NONE);
     facts.add("print_mode.write", PRINT_WRITE);
     facts.add("print_mode.display", PRINT_DISPLAY);
+    facts.add("host_code.enter", HOST_CODE_ENTER);
+    facts.add("host_code.load", HOST_CODE_LOAD);
+    facts.add("host_code.returned", HOST_CODE_RETURNED);
+    facts.add("host_code.raised", HOST_CODE_RAISED);
     facts.add("host_decl.items", HOST_DECL_ITEMS);
     facts.add("host_arity.exactly", HOST_ARITY_EXACTLY);
     facts.add("host_arity.range", HOST_ARITY_RANGE);

@@ -52,9 +52,7 @@ pub fn program_code(program: u64) -> i32 {
             mc.spend_work(len as u64).map_err(code)?;
             let header = PROGRAM_CODE_HEADER as usize;
             let total = header + len;
-            if scratch.len() < total {
-                scratch.resize(total, 0);
-            }
+            scratch.reserve(total)?;
             let words = [
                 (PROGRAM_CODE_TABLE_SIZE, table_size),
                 (PROGRAM_CODE_ROOT, program.root),
@@ -63,10 +61,10 @@ pub fn program_code(program: u64) -> i32 {
             ];
             for (offset, word) in words {
                 let offset = offset as usize;
-                scratch[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+                scratch.bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
             }
             if let Some(bytes) = bytes {
-                scratch[header..total].copy_from_slice(&bytes.bytes(mc, 0, len));
+                scratch.bytes[header..total].copy_from_slice(&bytes.bytes(mc, 0, len));
             }
             i32::try_from(total).map_err(|_| ERR_OUT_OF_BOUNDS)
         });

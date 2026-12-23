@@ -2164,8 +2164,20 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     }
 }
 
-// The embedder side's host tables read the same keys.
-pub use ragwort_common_shared::host::{Key, Refused};
+/// Key passed to `ExternalTable` host methods.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Key<'a> {
+    String(&'a str),
+    Symbol(&'a str),
+    Integer(i64),
+    Float(f64),
+    Char(char),
+    Boolean(bool),
+}
+
+/// Returned by `ExternalTable::set` when the host rejects a key or value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Refused;
 
 /// Host-owned table exposed to the arena. See the [module docs](self) for caching and invariants.
 ///

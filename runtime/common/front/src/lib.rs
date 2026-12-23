@@ -187,7 +187,7 @@ impl Callable {
     /// No host calls.
     pub const NONE: Callable = Callable { hosts: &[] };
 
-    /// Returns the `Callable` of the host libraries `hosts`, whose declarations are `HostLibrary::DEFS`.
+    /// Returns the `Callable` of the host libraries `hosts`.
     pub const fn new(hosts: &'static [&'static [HostDef]]) -> Callable {
         Callable { hosts }
     }

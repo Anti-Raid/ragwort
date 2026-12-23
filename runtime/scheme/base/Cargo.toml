@@ -12,11 +12,9 @@ ragwort-common-front = { path = "../../common/front", default-features = false }
 ragwort-common-expander = { path = "../../common/expander", default-features = false }
 
 [dev-dependencies]
-# The tests load their sources inside the wasm runtime, on wasmtime, and run them there.
-ragwort-wasm-host-old = { path = "../../../crates/wasm/host-old" }
-ragwort-embedding-host = { path = "../../../crates/embedding/host" }
-# The sources of the libraries, which the tests load.
-ragwort-embedding-modules = { path = "../../../crates/embedding/modules" }
+# The tests load their sources, and the libraries, inside the wasm runtime, on wasmtime, and run them there.
+ragwort = { path = "../../../crates/wasm/ragwort" }
+ragwort-wasm-engine = { path = "../../../crates/wasm/engine" }
 ragwort-wasm-wasmtime = { path = "../../../crates/wasm/wasmtime" }
 
 [features]

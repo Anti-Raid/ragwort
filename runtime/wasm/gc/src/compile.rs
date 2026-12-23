@@ -426,7 +426,7 @@ struct Pending {
 }
 
 /// Runs compile-time thunks (`ProgramValue` via `host_code(LOAD)`) and macro transformers (closures via
-/// `host_code(CALL)`) inside the Wasm runtime.
+/// `host_code(ENTER)`) inside the Wasm runtime.
 struct LiveRunner {
     fuel: u64,
     pending: Option<Pending>,

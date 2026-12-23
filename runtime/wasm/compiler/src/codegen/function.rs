@@ -804,7 +804,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(self.wide);
         self.convention.control_call(code, Control::CoroutineHostYield);
         code.end();
-        // `HOST_FAULT`: `HostDispatch` wrote `-(fault.kind() + 2)` to `last_error`.
+        // `HOST_FAULT`: the host wrote `-(fault.kind() + 2)` to `last_error`.
         self.convention.paths.last_error(code);
         code.local_tee(self.status).i32_eqz().if_(BlockType::Empty);
         code.i32_const(-(Fault::Malformed.kind() as i32 + 2)).local_set(self.status);

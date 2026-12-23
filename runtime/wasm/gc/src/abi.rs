@@ -160,6 +160,7 @@ exports! {
     fn gc_root_window() -> u32 = crate::root_window;
     fn gc_grow_roots(len: u32) -> i32 = crate::grow_roots;
     fn gc_scratch_reserve(len: u32) -> u32 = crate::scratch_reserve;
+    fn gc_scratch_window() -> u32 = crate::scratch_window;
     fn gc_string_from_scratch(len: u32) -> value = crate::string_from_scratch;
     fn gc_string_to_scratch(s: value) -> i32 = crate::string_to_scratch;
     fn gc_intern_from_scratch(len: u32) -> value = crate::intern_from_scratch;
@@ -282,6 +283,6 @@ exports! {
     fn gc_host_clash() -> i32 = crate::compile::host_clash;
     fn gc_compiler_options_addr() -> u32 = crate::compile::compiler_options_addr;
     fn gc_module_get(module: value, name: value) -> value = crate::compile::module_get;
-    fn gc_print(value: value, mode: u32, limit: u32) -> value = crate::print::print_value;
+    fn gc_print(value: value, mode: u32) -> value = crate::print::print_value;
     fn gc_render_error(raised: value, limit: u32) -> value = crate::print::render_error;
 }

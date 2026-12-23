@@ -1,18 +1,13 @@
 [workspace]
 members = [
-    "crates/common/*",
     "crates/wasm/*",
-    "crates/embedding/ragwort",
-    "crates/embedding/host",
-    "crates/embedding/modules",
-    "crates/fuzz",
     "runtime/common/*",
     "runtime/wasm/*",
     "runtime/scheme/*",
 ]
 resolver = "3"
 
-# Every crate opts in but gc-region, `runtime/wasm/gc`, and the three crates with a `precompile` feature. Those deny unsafe
+# Every crate opts in but gc-region, `runtime/wasm/gc`, and the two crates with a `precompile` feature. Those deny unsafe
 # code and allow it in marked places. gc-region allows it for the memory of a region, so the collector and everything above it have none.
 [workspace.lints.rust]
 unsafe_code = "forbid"

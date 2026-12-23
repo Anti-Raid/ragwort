@@ -8,18 +8,18 @@ pub(super) fn module_in(arena: &mut Repl, name: &str, text: &str) -> Result<Resu
 
 /// Like [`module_in`], for a module of several files.
 fn module_of_files(arena: &mut Repl, name: &str, files: &[(&str, &str)]) -> Result<Result<String, Fault>, Error> {
-    let prelude: Vec<&WasmHandle> = arena.prelude.iter().collect();
+    let prelude: Vec<&Root> = arena.prelude.iter().collect();
     let loaded = match arena.runtime.load_source(name, files, &arena.libraries, &prelude, LOAD_FUEL) {
         Ok(loaded) => loaded,
         Err(fault) => return Ok(Err(fault)),
     };
     match loaded {
         Loaded::Ran { module, last, .. } => {
-            arena.runtime.add_to_libraries(&arena.libraries, name, &module).expect("room for the module");
-            Ok(Ok(arena.runtime.print(&last, true).expect("the value prints")))
+            arena.runtime.add_to_libraries(&arena.libraries, name, &module);
+            Ok(Ok(arena.runtime.print(&last, true)))
         }
-        Loaded::Raised { raised, .. } => Ok(Err(raised_fault(arena, &raised))),
-        Loaded::Failed { message, span } => Err(load_failure(&message, span)),
+        Loaded::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
+        Loaded::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
     }
 }
 

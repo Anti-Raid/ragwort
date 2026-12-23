@@ -1,7 +1,7 @@
 //! Tests of the order in which a load compiles its forms: callees first, whatever their place in the source, while the forms still
 //! run in source order.
 
-use ragwort_wasm_host_old::{CompilerOptions, Cp0Passes, Passes};
+use ragwort::host::{CompilerOptions, Cp0Passes, Passes};
 
 use super::*;
 
@@ -18,8 +18,9 @@ fn a_procedure_is_inlined_wherever_it_is_defined() {
     assert_eq!(rendered, "error: car: wrong type of argument: 5\n  in helper [inlined] (main:6)\n  in middle [inlined] (main:4)\n  in outer (main:2)");
     // Across files too.
     let files = [("one", "(define (outer x)\n  (+ 1 (helper x)))"), ("two", "(define (helper y)\n  (car y))\n((vector-ref (vector outer) 0) 5)")];
-    let Loaded::Raised { message, .. } = arena().load("main", &files, LOAD_FUEL).expect("a load") else { panic!("it raises") };
-    assert_eq!(message, "error: car: wrong type of argument: 5\n  in helper [inlined] (two:2)\n  in outer (one:2)");
+    let mut repl = arena();
+    let Loaded::Raised(raised) = repl.load("main", &files, LOAD_FUEL).expect("a load") else { panic!("it raises") };
+    assert_eq!(repl.runtime.report(&raised), "error: car: wrong type of argument: 5\n  in helper [inlined] (two:2)\n  in outer (one:2)");
 }
 
 #[test]
@@ -88,7 +89,7 @@ fn an_assigned_procedure_is_called_wherever_it_is_defined() {
     let files = [("one", "(define (f y) (sq y)) (define (sq x) (* x x)) (define before (f 5))"), ("two", "(set! sq (lambda (x) (+ x 1))) (list before (f 5))")];
     let mut repl = arena();
     let Loaded::Ran { last, .. } = repl.load("main", &files, LOAD_FUEL).expect("a load") else { panic!("it runs") };
-    assert_eq!(repl.runtime.print(&last, true).expect("it prints"), "(25 6)");
+    assert_eq!(repl.runtime.print(&last, true), "(25 6)");
 }
 
 #[test]
@@ -134,25 +135,25 @@ const fn capped(limit: u32) -> CompilerOptions {
 
 /// Loads `text` as `main` with `own`, seeing the libraries.
 fn load_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> Loaded {
-    let implicit: Vec<&WasmHandle> = repl.prelude.iter().collect();
+    let implicit: Vec<&Root> = repl.prelude.iter().collect();
     repl.runtime.load_source_with("main", &[("main", text)], &repl.libraries, &implicit, LOAD_FUEL, &own).expect("a load")
 }
 
 /// Returns the report of what `text` raises, loaded with `own`.
 fn reported_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> String {
     match load_own(repl, text, own) {
-        Loaded::Raised { message, .. } => message,
+        Loaded::Raised(raised) => repl.runtime.report(&raised),
         Loaded::Ran { .. } => panic!("{text} raised nothing"),
-        Loaded::Failed { message, .. } => panic!("{text} did not load: {message}"),
+        Loaded::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
     }
 }
 
 /// Returns the written value of the last form of `text`, loaded with `own`.
 fn eval_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> String {
     match load_own(repl, text, own) {
-        Loaded::Ran { last, .. } => repl.runtime.print(&last, true).expect("it prints"),
-        Loaded::Raised { message, .. } => panic!("{text} raised: {message}"),
-        Loaded::Failed { message, .. } => panic!("{text} did not load: {message}"),
+        Loaded::Ran { last, .. } => repl.runtime.print(&last, true),
+        Loaded::Raised(raised) => panic!("{text} raised: {}", repl.runtime.report(&raised)),
+        Loaded::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
     }
 }
 
@@ -171,8 +172,8 @@ fn with_own_inlining_off_no_own_call_is_inlined() {
     let without = CompilerOptions { cp0: Cp0Passes::all() - Cp0Passes::OWN, ..ON };
     assert_eq!(reported_own(&mut repl, after, without), "error: car: wrong type of argument: 5\n  in helper (main:4)\n  in outer (main:2)");
     // A later load with the default inlines again: the setting is the load's.
-    let Loaded::Raised { message, .. } = repl.load("main", &[("main", after)], LOAD_FUEL).expect("a load") else { panic!("it raises") };
-    assert_eq!(message, "error: car: wrong type of argument: 5\n  in helper [inlined] (main:4)\n  in outer (main:2)");
+    let Loaded::Raised(raised) = repl.load("main", &[("main", after)], LOAD_FUEL).expect("a load") else { panic!("it raises") };
+    assert_eq!(repl.runtime.report(&raised), "error: car: wrong type of argument: 5\n  in helper [inlined] (main:4)\n  in outer (main:2)");
 }
 
 #[test]
@@ -308,7 +309,7 @@ fn every_compiler_option_gives_the_same_results() {
 #[test]
 fn a_bit_that_names_no_option_fails_the_load() {
     let mut repl = arena();
-    let implicit: Vec<&WasmHandle> = repl.prelude.iter().collect();
+    let implicit: Vec<&Root> = repl.prelude.iter().collect();
     let unknown = [
         CompilerOptions { passes: Passes::from_bits_retain(1 << 15), ..ON },
         CompilerOptions { cp0: Cp0Passes::from_bits_retain(Cp0Passes::all().bits() | 1 << 12), ..ON },

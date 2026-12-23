@@ -37,7 +37,7 @@ pub use arity::ExpectedArity;
 pub use fault::{Argument, Described, Expected, Fault};
 pub use fuel::Fuel;
 pub use machine_op::MachineOp;
-pub use module::{HostArgs, HostContext, Reply};
+pub use module::{HostArgs, HostContext};
 pub use printer::PrinterDef;
 pub use request::Request;
 pub use runner::{MIN_SEGMENT, Outcome, Runner, SEGMENT};

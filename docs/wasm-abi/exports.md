@@ -10,7 +10,7 @@ intrinsic's number from the layout JSON. A plain read that no export gives, such
 by the facts of the layout JSON (4.14).
 
 **Called by** says who calls the export: the `host`, `compiled code`, or `both`. `host (optional)` marks an export that a host
-may use and that `ragwort-wasm-host-old` does not call. A host passes the exports of `compiled code` through when it instantiates a
+can load and run programs without. A host passes the exports of `compiled code` through when it instantiates a
 compiled module, and needs to know nothing more about them. The exception is `gc_intrinsic`, which a host may call too.
 
 ### 5.1 Lifecycle & Arena Statistics
@@ -19,8 +19,8 @@ compiled module, and needs to know nothing more about them. The exception is `gc
 | --- | --- | --- | --- |
 | `gc_init` | `(limit_bytes: u32, roots: u32) -> i32` | host | Initializes (or re-initializes, dropping the old arena first) the arena with `limit_bytes` memory budget and `roots` host root slots, which grow (4.11). Disables collection requests. Returns `OK`, `-ERR_INVALID_ARG`, or `-ERR_OUT_OF_MEMORY`. |
 | `gc_heap_base` | `() -> u32` | both | Returns byte address of arena word `0` in `memory` (`0` if uninitialized). |
-| `gc_records_base` | `() -> u32` | compiled code | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
-| `gc_marking_addr` | `() -> u32` | compiled code | Returns the byte address of the marking flag (`0` if uninitialized). |
+| `gc_records_base` | `() -> u32` | both | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
+| `gc_marking_addr` | `() -> u32` | both | Returns the byte address of the marking flag (`0` if uninitialized). |
 | `gc_alloc_window` | `() -> u32` | both | Returns the byte address of the 12-byte bump-allocation window (`cursor`, `end`, `young`; `0` if uninitialized). |
 | `gc_layout_stamp` | `() -> u64` | both | Returns the stamp of the layout constants (Section 4.6). Works even if uninitialized. |
 | `gc_support_module` | `() -> u32` | host | Returns the byte address of the support module's bytes (Section 4.15). Works even if uninitialized. |
@@ -62,11 +62,16 @@ See Section 4.11. The vector shadow stack is gone: values live in root slots or 
 
 ### 5.4 Scratch Buffer
 
+Text and code pass between the host and the runtime through one reusable buffer. The record `scratch` at `gc_scratch_window()` shows where it is: `scratch.base` is its byte address and `scratch.len` its length in bytes, both `u32`. The runtime keeps the record up to date, and the host only reads it.
+
+To make a string, the host writes the text at `scratch.base` and calls `gc_string_from_scratch`. It calls `gc_scratch_reserve` first only if the text is longer than `scratch.len`. To read a string, it calls `gc_string_to_scratch` and reads the bytes at `scratch.base`. A string of up to 7 bytes, and the text of a flat string, need neither (4.14).
+
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_scratch_reserve` | `(len: u32) -> u32` | host | Ensures the scratch buffer has at least `len` bytes and returns its linear-memory byte address (`0` if uninitialized). |
+| `gc_scratch_window` | `() -> u32` | host | Fixed byte address of the record `scratch` (`0` if uninitialized). |
+| `gc_scratch_reserve` | `(len: u32) -> u32` | host | Ensures the scratch buffer has at least `len` bytes and returns its linear-memory byte address. Returns `0` if uninitialized, and with `ERR_OUT_OF_MEMORY` if the heap has no room: a host must check, since writing the text at `0` would overwrite the runtime's own data. The buffer moves when it grows. |
 | `gc_string_from_scratch` | `(len: u32) -> u64` | host | Decodes `scratch[..len]` as UTF-8 into a Ragwort string. Spends `len` work units; fails with `ERR_INVALID_ARG` on invalid UTF-8 or `ERR_OUT_OF_BOUNDS` if `len` exceeds buffer size. |
-| `gc_string_to_scratch` | `(s: u64) -> i32` | host | Copies the UTF-8 bytes of string `s` to `scratch[..len]` and returns `len`, growing the buffer if needed: `gc_scratch_reserve(0)` gives its address after. Spends `len` work units before it copies (`ERR_TYPE` if `s` is not a string). |
+| `gc_string_to_scratch` | `(s: u64) -> i32` | host | Copies the UTF-8 bytes of string `s` to `scratch[..len]` and returns `len`, growing the buffer if needed: `scratch.base` is its address after. Spends `len` work units before it copies (`ERR_TYPE` if `s` is not a string). |
 | `gc_intern_from_scratch` | `(len: u32) -> u64` | host | Decodes `scratch[..len]` as UTF-8 and interns it as a Ragwort symbol. Spends `len` work units. |
 | `gc_bytevector_from_scratch` | `(len: u32, immutable: u32) -> u64` | host (optional) | Copies `scratch[..len]` into a new bytevector (immutable when `immutable != 0`, mutable otherwise). |
 | `gc_symbol_to_scratch` | `(sym: u64) -> i32` | host | Copies the UTF-8 bytes of the name of symbol `sym` to `scratch[..len]` and returns `len`, as `gc_string_to_scratch` does. Spends `len` work units (`ERR_TYPE` if `sym` is not a symbol). |
@@ -175,7 +180,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_host_clash` | `() -> i32` | host | The position of the host call whose name the last `gc_set_hosts` refused, counted over every library's entries in order, so the host can name it (4.9). Fails with `ERR_NOT_FOUND` if that call refused no name. |
 | `gc_compiler_options_addr` | `() -> u32` | host | Fixed byte address of the compiler options record (`compiler_options.bytes`, 16 bytes): four `u32` words that the host writes in place and each `gc_load_module` reads when it starts (4.20). `gc_init` writes the defaults. Works even if uninitialized. |
 | `gc_module_get` | `(module: u64, name: u64) -> u64` | host | Reads the variable that `module` provides as the string `name`: `(#t . value)`, or `#f` if it provides no value of that name (4.20). |
-| `gc_print` | `(value: u64, mode: u32, limit: u32) -> u64` | host | Returns `value` written as text in a new string, as `write` (`print_mode.write`) or `display` (`print_mode.display`) writes it, in at most `limit` bytes (section 2). |
+| `gc_print` | `(value: u64, mode: u32) -> u64` | host | Returns `value` written as text in a new string, as `write` (`print_mode.write`) or `display` (`print_mode.display`) writes it (section 2). `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY` if the text needs more than is left. |
 | `gc_render_error` | `(raised: u64, limit: u32) -> u64` | host | Returns the text that a host shows for an uncaught raised value, with its traceback (section 2). |
 | `gc_program` | `(program: u64, module: u64) -> u64` | host | Makes the program vector of the program value `program`, which a load in this runtime compiled, for the module object `module`: the module, then the values of the constants as they are. Fails with `ERR_TYPE` if either is of the wrong kind, and with `ERR_OUT_OF_BOUNDS` if the code uses more variables than the module has (4.20). |
 | `gc_program_code` | `(program: u64) -> i32` | host | Copies the code of the program value `program` to the scratch buffer after a header of `program_code.bytes` bytes (table size of the module, root, `init<k>` number, link number), and returns the count of bytes written. A linked module's code is not copied. Fails with `ERR_INVALID_ARG` if the module is not finished (4.20). |

@@ -49,6 +49,21 @@ fn a_host_string_is_read_only_for_its_characters() {
     crate::reset();
 }
 
+/// Copying a host string to the scratch buffer reads its text, so it reports the failed read. The next copy is not affected.
+#[test]
+fn a_host_string_that_cannot_be_read_is_not_copied_out() {
+    assert_eq!(gc_init(16 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let text = gc_make_host_string(7, 1000, 1000);
+    assert!(gc_string_to_scratch(text) < 0);
+    assert_ne!(crate::last_error(), OK as u32);
+    let own = call("make-string", &[fix(1000), Value::char('x').to_bits()]);
+    assert_eq!(gc_string_to_scratch(own), 1000);
+    assert_eq!(crate::last_error(), OK as u32);
+    assert_eq!(gc_end_step(), OK);
+    crate::reset();
+}
+
 /// A part of text that is not ASCII needs the characters to find its bytes, so it reads the text.
 #[test]
 fn a_part_of_text_that_is_not_ascii_reads_it() {

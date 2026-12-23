@@ -52,8 +52,13 @@ pub const MAX_LEN: usize = if usize::BITS > 48 {
     isize::MAX as usize
 };
 
-// The runtime and the embedder side share the error, so it is defined with the faults.
-pub use ragwort_common_shared::StrError;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StrError {
+    OutOfRange,
+    TooLong,
+    /// Input bytes are not valid UTF-8.
+    NotUtf8,
+}
 
 /// The size of a string.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -427,18 +432,30 @@ pub fn from_utf8<H: Host>(h: &H, bytes: &[u8]) -> Res<H> {
 
 /// Returns a value that formats `string`, for use with `write!` or `to_string`.
 pub fn display<H: Host>(h: &H, string: H::Str) -> Display<'_, H> {
-    Display { h, s: string }
+    display_prefix(h, string, usize::MAX)
+}
+
+/// Returns a value that formats only the characters of `string` that start in its first `most` bytes.
+pub fn display_prefix<H: Host>(h: &H, string: H::Str, most: usize) -> Display<'_, H> {
+    Display { h, s: string, most }
 }
 
 pub struct Display<'h, H: Host> {
     h: &'h H,
     s: H::Str,
+    /// Characters that start at this byte or later are left out.
+    most: usize,
 }
 
 impl<H: Host> fmt::Display for Display<'_, H> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut out = Utf8 { f: formatter, buf: [0; 256], n: 0 };
-        out.units(units(self.h, self.s))?;
+        let units = units(self.h, self.s);
+        let mut end = self.most.min(units.len());
+        while end < units.len() && units.byte(end) & 0xC0 == 0x80 {
+            end += 1;
+        }
+        out.units(units.slice(0..end))?;
         out.flush()
     }
 }

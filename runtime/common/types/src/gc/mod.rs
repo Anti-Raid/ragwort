@@ -2832,11 +2832,11 @@ impl<'gc> Mutation<'gc> {
     /// calls it before it changes anything or charges fuel, so that its instruction loop can collect and run it again. See
     /// [`Mutation::needs_collection`].
     ///
-    /// [`Fault::NeedsCollection`]: ragwort_common_shared::Fault::NeedsCollection
+    /// [`Fault::NeedsCollection`]: crate::fault::Fault::NeedsCollection
     #[inline]
-    pub fn check_room(&self, bytes: usize) -> Result<(), ragwort_common_shared::Fault> {
+    pub fn check_room(&self, bytes: usize) -> Result<(), crate::fault::Fault> {
         if self.needs_collection(bytes) {
-            return Err(ragwort_common_shared::Fault::NeedsCollection);
+            return Err(crate::fault::Fault::NeedsCollection);
         }
         Ok(())
     }
@@ -3161,6 +3161,11 @@ impl<'gc> Mutation<'gc> {
     /// limit of [`Arena::set_outside_limit`].
     pub fn fits(&self, bytes: usize) -> bool {
         self.heap.m.budget.fits(bytes)
+    }
+
+    /// Returns the most bytes that [`Mutation::fits`] accepts.
+    pub fn outside_room(&self) -> usize {
+        self.heap.m.budget.outside_room()
     }
 
     /// Checks whether `bytes` fit in the budget without charging them.

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 ragwort-common-types = { path = "../types" }
 ragwort-common-core = { path = "../core" }
-ragwort-common-derive = { path = "../../../crates/common/derive" }
+ragwort-common-derive = { path = "../derive" }
 
 [lints]
 workspace = true

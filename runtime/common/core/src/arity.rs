@@ -1,12 +1,13 @@
 //! The arity of procedures: the encoded form that code stores ([`Shape`]) and the form that messages describe
 //! ([`ExpectedArity`]).
 
+use std::fmt;
+
+use ragwort_common_types::Wire;
 use ragwort_common_types::gc::WINDOW;
+use ragwort_common_types::wire::{Malformed, Reader, Writer, shape_of};
 
 use crate::Fault;
-
-// The embedder side shares the arities of host calls.
-pub use ragwort_common_shared::ExpectedArity;
 
 #[cfg(test)]
 #[path = "tests/arity.rs"]
@@ -15,6 +16,98 @@ mod tests;
 /// The maximum number of arguments a call can pass directly in registers; arguments and the
 /// subsequent frame link occupy the remainder of the frame window.
 pub const MAX_ARGS: usize = WINDOW - 2;
+
+/// Describes the expected number of arguments for a procedure, intrinsic, request, or host function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedArity {
+    /// Exactly `n` arguments.
+    Exactly(u32),
+    /// Between `min` and `max` arguments (inclusive).
+    Range { min: u32, max: u32 },
+    /// At least `min` arguments.
+    AtLeast(u32),
+    /// An even number of arguments (e.g. key/value pairs).
+    Even,
+    /// Union of discrete counts (bit `n` of `counts` for `n < 32`) plus all counts `>= at_least`, used for `case-lambda`.
+    OneOf { counts: u32, at_least: Option<u32> },
+}
+
+impl ExpectedArity {
+    /// Returns whether `count` satisfies this expected arity.
+    #[inline]
+    pub fn takes(self, count: usize) -> bool {
+        match self {
+            ExpectedArity::Exactly(n) => count == n as usize,
+            ExpectedArity::Range { min, max } => count >= min as usize && count <= max as usize,
+            ExpectedArity::AtLeast(min) => count >= min as usize,
+            ExpectedArity::Even => count.is_multiple_of(2),
+            ExpectedArity::OneOf { counts, at_least } => (count < 32 && counts >> count & 1 == 1) || at_least.is_some_and(|least| count >= least as usize),
+        }
+    }
+}
+
+impl fmt::Display for ExpectedArity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            ExpectedArity::Exactly(n) => write!(formatter, "expected {n}"),
+            ExpectedArity::Range { min, max } => write!(formatter, "expected {min} to {max}"),
+            ExpectedArity::AtLeast(min) => write!(formatter, "expected at least {min}"),
+            ExpectedArity::Even => formatter.write_str("expected an even number"),
+            ExpectedArity::OneOf { counts, at_least } => {
+                if counts == 0 && at_least.is_none() {
+                    return formatter.write_str("takes no number of arguments");
+                }
+                let mut listed: Vec<String> = (0..32).filter(|count| counts >> count & 1 == 1).map(|count| count.to_string()).collect();
+                listed.extend(at_least.map(|least| format!("at least {least}")));
+                let last = listed.pop().unwrap_or_default();
+                if listed.is_empty() {
+                    write!(formatter, "expected {last}")
+                } else {
+                    write!(formatter, "expected {} or {last}", listed.join(", "))
+                }
+            }
+        }
+    }
+}
+
+impl Wire for ExpectedArity {
+    const SHAPE: u64 = shape_of("ExpectedArity Exactly Range AtLeast Even OneOf");
+
+    fn write(&self, out: &mut Writer) {
+        match *self {
+            ExpectedArity::Exactly(count) => {
+                out.u8(0);
+                count.write(out);
+            }
+            ExpectedArity::Range { min, max } => {
+                out.u8(1);
+                min.write(out);
+                max.write(out);
+            }
+            ExpectedArity::AtLeast(min) => {
+                out.u8(2);
+                min.write(out);
+            }
+            ExpectedArity::Even => out.u8(3),
+            ExpectedArity::OneOf { counts, at_least } => {
+                out.u8(4);
+                counts.write(out);
+                at_least.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(match input.u8()? {
+            0 => ExpectedArity::Exactly(Wire::read(input)?),
+            1 => ExpectedArity::Range { min: Wire::read(input)?, max: Wire::read(input)? },
+            2 => ExpectedArity::AtLeast(Wire::read(input)?),
+            3 => ExpectedArity::Even,
+            4 => ExpectedArity::OneOf { counts: Wire::read(input)?, at_least: Wire::read(input)? },
+            _ => return Err(Malformed),
+        })
+    }
+}
 
 /// Describes the parameter arity of a procedure: the number of `required` positional parameters, up to `optional` additional parameters (defaulting to [`Value::UNSUPPLIED`](ragwort_common_types::gc::Value::UNSUPPLIED) when omitted), and a boolean `rest` indicating whether further arguments are gathered into a rest list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

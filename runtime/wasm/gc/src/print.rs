@@ -17,13 +17,25 @@ use crate::{ERR_INVALID_ARG, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, code, with_muta
 pub static PRINTER: PrinterDef = ragwort_printer_scheme::printer::<WasmCode>();
 
 /// Returns `value` written as text, as `write` writes it for `mode` `print_mode.write` and as `display` does for
-/// `print_mode.display`, in a new string. The text is at most `limit` bytes; longer text fails with `ERR_INVALID_ARG`. Each
-/// byte costs a unit of work.
-pub fn print_value(value: u64, mode: u32, limit: u32) -> u64 {
+/// `print_mode.display`, in a new string. Each byte costs a unit of work.
+///
+/// Data that is shared without a cycle can be exponentially longer as text than in memory. So the text may only take the room
+/// that [`Mutation::outside_room`] gives and the work left. Longer text fails with `ERR_OUT_OF_MEMORY` or `ERR_OUT_OF_WORK`.
+pub fn print_value(value: u64, mode: u32) -> u64 {
     with_mutation_u64(|mc| {
         let mode = mode_of(mode)?;
-        let text = ragwort_printer_scheme::to_string_with(mc, WasmCode, Value::from_bits(value), mode, limit as usize).map_err(status_of)?;
-        string_of(mc, &text)
+        let room = mc.outside_room();
+        let paid = usize::try_from(mc.work_left()).unwrap_or(usize::MAX);
+        let limit = room.min(paid);
+        let mut text = String::new();
+        let printed = ragwort_printer_scheme::print_with(mc, WasmCode, Value::from_bits(value), mode, limit, &mut text);
+        // Writing the text took work even if the print failed.
+        mc.spend_work(text.len() as u64).map_err(|_| ERR_OUT_OF_WORK)?;
+        if printed == Err(PrintError::TooLong) && limit == paid {
+            return Err(ERR_OUT_OF_WORK);
+        }
+        printed.map_err(status_of)?;
+        Ok(string::from_str(&Strings::new(mc), &text).map_err(code)?.value())
     })
 }
 
@@ -52,7 +64,7 @@ fn mode_of(mode: u32) -> Result<Mode, i32> {
 /// Returns the status of a print that failed.
 fn status_of(error: PrintError) -> i32 {
     match error {
-        PrintError::TooLong => ERR_INVALID_ARG,
+        PrintError::TooLong => ERR_OUT_OF_MEMORY,
         PrintError::Arena(ragwort_common_types::Error::OutOfWork) => ERR_OUT_OF_WORK,
         PrintError::Arena(_) => ERR_OUT_OF_MEMORY,
     }

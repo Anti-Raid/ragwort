@@ -17,7 +17,7 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  # The runtime asset is not in the repository, and `ragwort` needs it to compile. One job builds it for all the others.
+  # The runtime asset is not in the repository, and the tests run it. One job builds it for all the others.
   runtime:
     name: build the runtime
     runs-on: ubuntu-latest
@@ -54,7 +54,7 @@ jobs:
         features: ["", "--no-default-features"]
         include:
           - os: ubuntu-latest
-            features: --features ragwort/precompile
+            features: --features ragwort-wasm-wasmtime/precompile
           - os: ubuntu-24.04-arm
             features: ""
           - os: macos-latest

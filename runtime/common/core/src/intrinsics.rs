@@ -2,7 +2,7 @@
 //! `ragwort-common-intrinsics`, and the machine operations are [`MachineOp`](crate::MachineOp).
 
 pub use crate::operands::{Operands, Rest};
-use ragwort_common_shared::HostFlags;
+use crate::host::HostFlags;
 
 bitflags::bitflags! {
     /// What the compiler may assume about the calls of an operation.

@@ -18,7 +18,7 @@ pub mod cache;
 pub mod constant;
 pub mod equal;
 pub mod external;
-mod fault;
+pub mod fault;
 pub mod gc;
 pub mod kind;
 pub mod layout;

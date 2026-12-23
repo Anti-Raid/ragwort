@@ -1,0 +1,78 @@
+//! Engine traps. A fuel or epoch limit of the engine can stop the runtime or compiled code part way, so every later call into that
+//! runtime fails. Other runtimes of the engine go on.
+
+use ragwort_wasm_engine::{Access, Engine, TrapKind};
+use ragwort_wasm_wasmtime::Wasmtime;
+
+use super::support::{FUEL, Loader, asset};
+use crate::host::base::Export;
+use crate::host::{Fault, Runtime};
+
+/// The heap of the runtimes of these tests.
+const HEAP: u32 = 16 << 20;
+
+const SPIN: &str = "(rg/loop l ((i 0)) (rg/continue l (rg/intr + i 1)))";
+
+/// Checks that `loader`'s runtime refuses every call.
+fn is_broken(loader: &mut Loader) {
+    assert!(loader.runtime.step().is_err());
+    assert!(loader.runtime.collect().is_err());
+    assert!(loader.load_with("main", &[("main", "1")], &[], FUEL).is_err());
+}
+
+#[test]
+fn a_trap_mid_run_breaks_the_runtime_and_a_new_one_runs() {
+    let engine = Wasmtime::with_limits(true, true).expect("an engine with limits");
+    let module = engine.load(&asset()).expect("the runtime compiles");
+
+    // Fuel for the load, but not for a loop that never ends.
+    let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP).expect("the runtime starts"));
+    loader.runtime.step().expect("a step").instance().set_fuel(1 << 28).expect("fuel is on");
+    let before = loader.runtime.step().expect("a step").instance().fuel().expect("fuel is on");
+    assert_eq!(loader.number("(rg/intr + 10 32)"), 42);
+    assert!(loader.runtime.step().expect("a step").instance().fuel().expect("fuel is on") < before);
+    assert!(loader.load_with("spin", &[("spin", SPIN)], &[], 1 << 50).is_err());
+    is_broken(&mut loader);
+
+    // An epoch deadline that passes while the loop runs.
+    let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP).expect("a new runtime starts"));
+    loader.runtime.step().expect("a step").instance().set_epoch_deadline(1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            engine.increment_epoch();
+        });
+        assert!(loader.load_with("spin", &[("spin", SPIN)], &[], 1 << 50).is_err());
+    });
+    is_broken(&mut loader);
+
+    // A cleared deadline stops nothing.
+    let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP).expect("a new runtime starts"));
+    loader.runtime.step().expect("a step").instance().set_epoch_deadline(1);
+    loader.runtime.step().expect("a step").instance().clear_epoch_deadline();
+    engine.increment_epoch();
+    assert_eq!(loader.number("(rg/intr * 6 7)"), 42);
+}
+
+#[test]
+fn a_trap_in_an_export_that_the_host_calls_breaks_the_runtime() {
+    let engine = Wasmtime::with_limits(true, true).expect("an engine with limits");
+    let module = engine.load(&asset()).expect("the runtime compiles");
+    let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP).expect("the runtime starts"));
+    let mut step = loader.runtime.step().expect("a step");
+    // The engine's fuel runs out inside the export that makes the string.
+    step.instance().set_fuel(10).expect("fuel is on");
+    let mut host = step.host().expect("memory");
+    assert_eq!(host.push_string("made outside a run"), Err(Fault::OutOfFuel));
+    drop(step);
+    is_broken(&mut loader);
+
+    let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP).expect("a new runtime starts"));
+    let mut step = loader.runtime.step().expect("a step");
+    step.instance().set_epoch_deadline(1);
+    engine.increment_epoch();
+    let trap = step.instance().call(Export::Cons, &[2, 4], &mut [0]).expect_err("the deadline passed");
+    assert_eq!(trap.kind, TrapKind::Interrupted);
+    drop(step);
+    is_broken(&mut loader);
+}

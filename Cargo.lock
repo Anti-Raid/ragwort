@@ -615,10 +615,10 @@ dependencies = [
 name = "ragwort"
 version = "0.1.0"
 dependencies = [
- "ragwort-embedding-host",
- "ragwort-embedding-modules",
- "ragwort-wasm-host-old",
+ "bitflags",
+ "ragwort-wasm-engine",
  "ragwort-wasm-wasmtime",
+ "serde_json",
 ]
 
 [[package]]
@@ -646,7 +646,6 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "ragwort-common-derive",
- "ragwort-common-shared",
  "ragwort-common-types",
 ]
 
@@ -696,23 +695,10 @@ dependencies = [
 [[package]]
 name = "ragwort-common-num"
 version = "0.1.0"
-dependencies = [
- "ragwort-common-shared",
-]
-
-[[package]]
-name = "ragwort-common-shared"
-version = "0.1.0"
-dependencies = [
- "bitflags",
-]
 
 [[package]]
 name = "ragwort-common-string"
 version = "0.1.0"
-dependencies = [
- "ragwort-common-shared",
-]
 
 [[package]]
 name = "ragwort-common-types"
@@ -721,27 +707,7 @@ dependencies = [
  "ragwort-common-derive",
  "ragwort-common-gc-region",
  "ragwort-common-num",
- "ragwort-common-shared",
  "ragwort-common-string",
-]
-
-[[package]]
-name = "ragwort-embedding-host"
-version = "0.1.0"
-dependencies = [
- "ragwort-common-derive",
- "ragwort-common-shared",
-]
-
-[[package]]
-name = "ragwort-embedding-modules"
-version = "0.1.0"
-
-[[package]]
-name = "ragwort-fuzz"
-version = "0.1.0"
-dependencies = [
- "ragwort",
 ]
 
 [[package]]
@@ -771,15 +737,14 @@ dependencies = [
 name = "ragwort-scheme"
 version = "0.1.0"
 dependencies = [
+ "ragwort",
  "ragwort-common-core",
  "ragwort-common-expander",
  "ragwort-common-front",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
- "ragwort-embedding-host",
- "ragwort-embedding-modules",
  "ragwort-reader-scheme",
- "ragwort-wasm-host-old",
+ "ragwort-wasm-engine",
  "ragwort-wasm-wasmtime",
 ]
 
@@ -823,27 +788,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ragwort-wasm-host"
-version = "0.1.0"
-dependencies = [
- "ragwort-common-shared",
- "ragwort-embedding-host",
- "ragwort-wasm-engine",
- "ragwort-wasm-host-old",
- "ragwort-wasm-wasmtime",
- "serde_json",
-]
-
-[[package]]
-name = "ragwort-wasm-host-old"
-version = "0.1.0"
-dependencies = [
- "bitflags",
- "ragwort-embedding-host",
- "ragwort-wasm-engine",
-]
-
-[[package]]
 name = "ragwort-wasm-inline"
 version = "0.1.0"
 dependencies = [
@@ -869,10 +813,7 @@ dependencies = [
 name = "ragwort-wasm-wasmtime"
 version = "0.1.0"
 dependencies = [
- "ragwort-embedding-host",
- "ragwort-embedding-modules",
  "ragwort-wasm-engine",
- "ragwort-wasm-host-old",
  "wasm-encoder",
  "wasmtime",
 ]

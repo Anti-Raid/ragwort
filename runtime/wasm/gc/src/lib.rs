@@ -29,7 +29,7 @@ use ragwort_common_types::Error;
 use ragwort_common_types::gc::{Arena, Mutation, OutOfMemory, OutOfWork, Value};
 use ragwort_common_types::table::TableError;
 use ragwort_common_core::Fault;
-use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::string::{self, Str, Strings};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 
 pub use ragwort_wasm_layout::{
@@ -85,7 +85,61 @@ pub(crate) struct Runtime {
     /// the setup of a step.
     pub(crate) in_step: bool,
     /// Reusable byte buffer for zero-unsafe string/symbol literal loading from Wasm data segments.
-    pub(crate) scratch: Vec<u8>,
+    pub(crate) scratch: ScratchBuffer,
+}
+
+/// The scratch buffer, with the window that shows the host where it is.
+pub(crate) struct ScratchBuffer {
+    pub(crate) bytes: Vec<u8>,
+    /// Boxed so that its address stays the same while the runtime moves.
+    window: Box<ScratchWindow>,
+}
+
+/// Where the host finds the scratch buffer: in wasm32 two `u32`s, `base` at 0 and `len` at 4. The host writes text to the buffer
+/// in place, and calls [`scratch_reserve`] only if the text is longer than `len`.
+#[repr(C)]
+struct ScratchWindow {
+    base: Cell<usize>,
+    len: Cell<usize>,
+}
+
+// The offsets that the host reads the scratch window by. Only wasm32 has them: `usize` is wider elsewhere.
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    assert!(std::mem::offset_of!(ScratchWindow, base) == ragwort_wasm_layout::SCRATCH_BASE as usize);
+    assert!(std::mem::offset_of!(ScratchWindow, len) == ragwort_wasm_layout::SCRATCH_LEN as usize);
+};
+
+impl ScratchBuffer {
+    fn new() -> Self {
+        Self { bytes: Vec::new(), window: Box::new(ScratchWindow { base: Cell::new(0), len: Cell::new(0) }) }
+    }
+
+    /// Makes the buffer at least `len` bytes long. The buffer moves when it grows. Fails with [`ERR_OUT_OF_MEMORY`], and keeps the
+    /// buffer as it is, if the heap has no room.
+    pub(crate) fn reserve(&mut self, len: usize) -> Result<(), i32> {
+        if self.bytes.len() < len {
+            self.bytes.try_reserve(len - self.bytes.len()).map_err(|_| ERR_OUT_OF_MEMORY)?;
+            self.bytes.resize(len, 0);
+            // The host can use the spare capacity too, so texts that get longer bit by bit rarely grow the buffer.
+            self.bytes.resize(self.bytes.capacity(), 0);
+            self.window.base.set(self.bytes.as_ptr() as usize);
+            self.window.len.set(self.bytes.len());
+        }
+        Ok(())
+    }
+
+    /// Copies `text` to the start of the buffer and returns its length in bytes, after spending a unit of work for each byte.
+    fn copy<'gc>(&mut self, mc: &Mutation<'gc>, text: Str<'gc>) -> Result<i32, i32> {
+        let strings = Strings::new(mc);
+        let len = string::byte_len(&strings, text);
+        mc.spend_work(len as u64).map_err(code)?;
+        let copied = i32::try_from(len).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        self.reserve(len)?;
+        string::copy_utf8(&strings, text, &mut self.bytes).ok_or(ERR_OUT_OF_BOUNDS)?;
+        // A host's text that failed to read is an error, whatever was copied for it.
+        paid(mc, hosted::failure().map_or(Ok(copied), Err))
+    }
 }
 
 /// Where the host finds the root slots: in wasm32 two `u32`s, `base` at 0 and `len` at 4. Slot `index` is the value at
@@ -551,7 +605,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
             hints::new_arena();
             compile::reset_compiler_options();
-            let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, in_step: false, scratch: Vec::new() };
+            let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, in_step: false, scratch: ScratchBuffer::new() };
             runtime.show_roots();
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(runtime);
@@ -868,49 +922,34 @@ pub fn grow_roots(len: u32) -> i32 {
 }
 
 /// Ensures the scratch buffer has at least `len` bytes and returns its byte address in Wasm
-/// linear memory (`0` if uninitialized).
+/// linear memory (`0` if uninitialized, or with `ERR_OUT_OF_MEMORY` if the heap has no room).
 pub fn scratch_reserve(len: u32) -> u32 {
     with_arena_mut(0, |rt| {
-        let len = len as usize;
-        if rt.scratch.len() < len {
-            rt.scratch.resize(len, 0);
+        if let Err(status) = rt.scratch.reserve(len as usize) {
+            set_last_error(status);
+            return 0;
         }
         set_last_error(OK);
-        rt.scratch.as_ptr() as usize as u32
+        rt.scratch.bytes.as_ptr() as usize as u32
     })
 }
 
+/// Returns the address of the `ScratchWindow` (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`; the
+/// buffer it shows moves when it grows.
+pub fn scratch_window() -> u32 {
+    // `base` is the window's first field, so its address is the window's.
+    with_arena_mut(0, |rt| rt.scratch.window.base.as_ptr() as usize as u32)
+}
+
 /// Copies the UTF-8 bytes of the string `s` to the start of the scratch buffer and returns their count. It spends a unit of work
-/// for each byte, before it copies. The buffer grows if it is shorter, so `gc_scratch_reserve(0)` gives its address after.
+/// for each byte, before it copies. The buffer grows if it is shorter, and the scratch window gives its address after.
 pub fn string_to_scratch(s: u64) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let copied = rt.arena.mutate(|mc| {
-            let strings = Strings::new(mc);
-            let text = strings.string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
-            let len = string::byte_len(&strings, text);
-            mc.spend_work(len as u64).map_err(code)?;
-            let mut bytes = String::with_capacity(len);
-            bytes.extend(string::chars(&strings, text));
-            // A host's text that failed to read is not copied out.
-            paid(mc, hosted::failure().map_or(Ok(bytes), Err))
+            let text = Strings::new(mc).string(Value::from_bits(s)).ok_or(ERR_TYPE)?;
+            rt.scratch.copy(mc, text)
         });
-        let text = match copied {
-            Ok(text) => text,
-            Err(status) => {
-                set_last_error(status);
-                return -status;
-            }
-        };
-        let Ok(len) = i32::try_from(text.len()) else {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return -ERR_OUT_OF_BOUNDS;
-        };
-        if rt.scratch.len() < text.len() {
-            rt.scratch.resize(text.len(), 0);
-        }
-        rt.scratch[..text.len()].copy_from_slice(text.as_bytes());
-        set_last_error(OK);
-        len
+        report_len(copied)
     })
 }
 
@@ -919,31 +958,25 @@ pub fn string_to_scratch(s: u64) -> i32 {
 pub fn symbol_to_scratch(sym: u64) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let copied = rt.arena.mutate(|mc| {
-            let strings = Strings::new(mc);
             let symbol = Symbol::of(Value::from_bits(sym)).ok_or(ERR_TYPE)?;
-            let name = symbol.name(mc);
-            mc.spend_work(string::byte_len(&strings, name) as u64).map_err(code)?;
-            let text = string::to_string(&strings, name);
-            paid(mc, hosted::failure().map_or(Ok(text), Err))
+            rt.scratch.copy(mc, symbol.name(mc))
         });
-        let text = match copied {
-            Ok(text) => text,
-            Err(status) => {
-                set_last_error(status);
-                return -status;
-            }
-        };
-        let Ok(len) = i32::try_from(text.len()) else {
-            set_last_error(ERR_OUT_OF_BOUNDS);
-            return -ERR_OUT_OF_BOUNDS;
-        };
-        if rt.scratch.len() < text.len() {
-            rt.scratch.resize(text.len(), 0);
-        }
-        rt.scratch[..text.len()].copy_from_slice(text.as_bytes());
-        set_last_error(OK);
-        len
+        report_len(copied)
     })
+}
+
+/// Records the error of `copied`, if any, and returns the length or the negated status.
+fn report_len(copied: Result<i32, i32>) -> i32 {
+    match copied {
+        Ok(len) => {
+            set_last_error(OK);
+            len
+        }
+        Err(status) => {
+            set_last_error(status);
+            -status
+        }
+    }
 }
 
 /// Decodes the first `len` bytes of the scratch buffer as UTF-8 into a Ragwort string.
@@ -998,11 +1031,11 @@ impl Scratch {
     fn take(len: u32) -> Option<Self> {
         let len = len as usize;
         with_arena_mut(None, |rt| {
-            if len > rt.scratch.len() {
+            if len > rt.scratch.bytes.len() {
                 set_last_error(ERR_OUT_OF_BOUNDS);
                 return None;
             }
-            Some(Self { buffer: std::mem::take(&mut rt.scratch), len })
+            Some(Self { buffer: std::mem::take(&mut rt.scratch.bytes), len })
         })
     }
 
@@ -1019,7 +1052,7 @@ impl Scratch {
     }
 
     fn give_back(self) {
-        with_arena_mut((), |rt| rt.scratch = self.buffer);
+        with_arena_mut((), |rt| rt.scratch.bytes = self.buffer);
     }
 }
 

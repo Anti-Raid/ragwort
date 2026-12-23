@@ -438,7 +438,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         for (base, covered) in &enums {
             for (position, variant) in Structs(mc).variants(*base).into_iter().enumerate() {
                 if !covered.contains(&position) {
-                    let name = Symbol::of(variant.name(mc)).map(|name| string::chars(&Strings::new(mc), name.name(mc)).collect::<String>());
+                    let name = Symbol::of(variant.name(mc)).map(|name| string::to_string(&Strings::new(mc), name.name(mc)));
                     missing.push(format!("`{}`", name.unwrap_or_default()));
                 }
             }
@@ -805,7 +805,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             View::List(items, tail) => (items, tail),
         };
         let name = match self.ex.engine.tree.symbol(items[0]) {
-            Some(symbol) if tail.is_none() => string::chars(&Strings::new(self.ex.engine.mc), symbol.name(self.ex.engine.mc)).collect::<String>(),
+            Some(symbol) if tail.is_none() => string::to_string(&Strings::new(self.ex.engine.mc), symbol.name(self.ex.engine.mc)),
             _ => return Err(self.ex.error(ExpandErrorKind::BadSyntax, pattern)),
         };
         let args = &items[1..];

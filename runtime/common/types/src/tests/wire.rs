@@ -56,7 +56,10 @@ fn a_type_that_holds_itself_has_a_shape_and_reads_back() {
 
 #[test]
 fn every_fault_reads_back() {
-    use ragwort_common_shared::{Argument, Expected, Fault, NumError, StrError};
+    use ragwort_common_num::NumError;
+    use ragwort_common_string::StrError;
+
+    use crate::fault::{Argument, Expected, Fault};
     let argument = Argument { position: 2, expected: Expected::Table, element: true };
     let mut faults = super::PLAIN_FAULTS.to_vec();
     faults.extend([Fault::Num(NumError::NotInteger), Fault::Str(StrError::NotUtf8), Fault::WrongArgument(argument), Fault::ArgumentOutOfRange(argument)]);

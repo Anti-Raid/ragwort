@@ -339,9 +339,9 @@ impl TextArea {
     }
 
     /// Appends `part` to `text` as `printer` writes it, and charges fuel for the bytes. The text is limited to the longest string, the room
-    /// left in the arena's budget, and what the fuel pays for. If it grows past that, the error says which limit it hit.
+    /// that [`Mutation::outside_room`] gives, and what the fuel pays for. If it grows past that, the error says which limit it hit.
     fn print_part<'gc>(mc: &Mutation<'gc>, printer: &PrinterDef, part: Value<'gc>, fuel: &mut Fuel, text: &mut String) -> Result<(), Fault> {
-        let room = mc.limit().saturating_sub(mc.used());
+        let room = mc.outside_room();
         let paid = usize::try_from(fuel.bytes_left()).unwrap_or(usize::MAX);
         let limit = string::FLAT_MAX.min(room).min(paid);
         let printed = (printer.display)(mc, part, limit, fuel, text);

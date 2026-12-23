@@ -12,9 +12,6 @@ use ragwort_common_types::vector::Vectors;
 use crate::objects::{Module, ModuleFields};
 use crate::{Fault, Fuel};
 
-// The embedder side shares the replies of host calls.
-pub use ragwort_common_shared::Reply;
-
 /// Provides host functions with execution context: access to the garbage collector mutation context and VM fuel management.
 pub struct HostContext<'s, 'gc> {
     pub mc: &'s Mutation<'gc>,

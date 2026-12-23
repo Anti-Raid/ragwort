@@ -408,14 +408,12 @@ macro_rules! places {
 
 places!(ragwort_common_num::NumError: DivideByZero, NoExactValue, NotInteger);
 places!(ragwort_common_string::StrError: OutOfRange, TooLong, NotUtf8);
-places!(ragwort_common_shared::Expected: Boolean, Char, Integer, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, Real, Number, String,
+places!(crate::fault::Expected: Boolean, Char, Integer, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, Real, Number, String,
     Symbol, Keyword, List, Pair, Vector, Table, Struct, Procedure, Bytevector, Coroutine, Box, StringCursor, StringBuilder, StringBuffer,
     Error, Syntax, StructType, WeakRef, EphemeronTable, External, Other);
 
-// The shared crate depends on no crate of Ragwort, so the shared types that images store are written here.
-
-impl Wire for ragwort_common_shared::Argument {
-    const SHAPE: u64 = mix(shape_of("Argument position expected element"), ragwort_common_shared::Expected::SHAPE);
+impl Wire for crate::fault::Argument {
+    const SHAPE: u64 = mix(shape_of("Argument position expected element"), crate::fault::Expected::SHAPE);
 
     fn write(&self, out: &mut Writer) {
         out.u8(self.position);
@@ -431,50 +429,9 @@ impl Wire for ragwort_common_shared::Argument {
     }
 }
 
-impl Wire for ragwort_common_shared::ExpectedArity {
-    const SHAPE: u64 = shape_of("ExpectedArity Exactly Range AtLeast Even OneOf");
-
-    fn write(&self, out: &mut Writer) {
-        use ragwort_common_shared::ExpectedArity;
-        match *self {
-            ExpectedArity::Exactly(count) => {
-                out.u8(0);
-                count.write(out);
-            }
-            ExpectedArity::Range { min, max } => {
-                out.u8(1);
-                min.write(out);
-                max.write(out);
-            }
-            ExpectedArity::AtLeast(min) => {
-                out.u8(2);
-                min.write(out);
-            }
-            ExpectedArity::Even => out.u8(3),
-            ExpectedArity::OneOf { counts, at_least } => {
-                out.u8(4);
-                counts.write(out);
-                at_least.write(out);
-            }
-        }
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        use ragwort_common_shared::ExpectedArity;
-        Ok(match input.u8()? {
-            0 => ExpectedArity::Exactly(Wire::read(input)?),
-            1 => ExpectedArity::Range { min: Wire::read(input)?, max: Wire::read(input)? },
-            2 => ExpectedArity::AtLeast(Wire::read(input)?),
-            3 => ExpectedArity::Even,
-            4 => ExpectedArity::OneOf { counts: Wire::read(input)?, at_least: Wire::read(input)? },
-            _ => return Err(Malformed),
-        })
-    }
-}
-
 /// The faults that carry no data, by their tags. The four that carry data take the tags after them.
-const PLAIN_FAULTS: [ragwort_common_shared::Fault; 22] = {
-    use ragwort_common_shared::Fault::*;
+const PLAIN_FAULTS: [crate::fault::Fault; 22] = {
+    use crate::fault::Fault::*;
     [
         Malformed, OutOfMemory, WrongType, OutOfRange, Immutable, Arity, NotProcedure, Unbound, Finished, OutOfFuel, Error, NotPending,
         Syntax, ValueCount, ContinuationUsed, NoField, NoCoroutine, Cancelled, CheckedField, NotBuilt, NeedsCollection, ImproperList,
@@ -487,18 +444,18 @@ const STR_FAULT: u8 = NUM_FAULT + 1;
 const WRONG_ARGUMENT_FAULT: u8 = NUM_FAULT + 2;
 const ARGUMENT_OUT_OF_RANGE_FAULT: u8 = NUM_FAULT + 3;
 
-impl Wire for ragwort_common_shared::Fault {
+impl Wire for crate::fault::Fault {
     const SHAPE: u64 = mix(
         shape_of(
             "Fault Malformed OutOfMemory WrongType OutOfRange Immutable Arity NotProcedure Unbound Finished OutOfFuel Error NotPending \
              Syntax ValueCount ContinuationUsed NoField NoCoroutine Cancelled CheckedField NotBuilt NeedsCollection ImproperList \
              Num Str WrongArgument ArgumentOutOfRange",
         ),
-        mix(ragwort_common_shared::Argument::SHAPE, mix(ragwort_common_num::NumError::SHAPE, ragwort_common_string::StrError::SHAPE)),
+        mix(crate::fault::Argument::SHAPE, mix(ragwort_common_num::NumError::SHAPE, ragwort_common_string::StrError::SHAPE)),
     );
 
     fn write(&self, out: &mut Writer) {
-        use ragwort_common_shared::Fault;
+        use crate::fault::Fault;
         match *self {
             Fault::Num(error) => {
                 out.u8(NUM_FAULT);
@@ -543,7 +500,7 @@ impl Wire for ragwort_common_shared::Fault {
     }
 
     fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        use ragwort_common_shared::Fault;
+        use crate::fault::Fault;
         let tag = input.u8()?;
         if let Some(plain) = PLAIN_FAULTS.get(usize::from(tag)) {
             return Ok(*plain);
@@ -555,18 +512,5 @@ impl Wire for ragwort_common_shared::Fault {
             ARGUMENT_OUT_OF_RANGE_FAULT => Fault::ArgumentOutOfRange(Wire::read(input)?),
             _ => return Err(Malformed),
         })
-    }
-}
-
-/// A prebuilt module stores the flags of the host calls that it calls.
-impl Wire for ragwort_common_shared::HostFlags {
-    const SHAPE: u64 = shape_of("HostFlags");
-
-    fn write(&self, out: &mut Writer) {
-        out.u8(self.bits());
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        ragwort_common_shared::HostFlags::from_bits(input.u8()?).ok_or(Malformed)
     }
 }

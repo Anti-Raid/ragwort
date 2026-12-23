@@ -50,12 +50,12 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`runtim
 - **Coroutines & host deferral**: Each coroutine is a heap `Task` that can park its segment on `co/yield` or `Reply::HostYield` (allowing async Rust hosts to suspend and resume scripts).
 - **Fuel metering**: Calls and backward jumps decrement `Fuel { run, rest }`, pausing cleanly at safepoints so GC slices and host time-slicing stay deterministic.
 
-## 4. Memory Safety, GC & Runtime Types (`runtime/common/types`, `runtime/common/gc-region`, `crates/common/derive`)
+## 4. Memory Safety, GC & Runtime Types (`runtime/common/types`, `runtime/common/gc-region`, `runtime/common/derive`)
 
 - **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `runtime/common/gc-region/src/wasm.rs`, one cast in `runtime/common/gc-region/src/boxed.rs`, and the export shims and host imports of `runtime/wasm/gc/src/abi.rs`.
 - **Word-addressed heap**: The heap is a contiguous region of `Cell<u64>` words (default 64 MiB, configurable via `RAGWORT_REGION_MB`), where every GC reference is a word index rather than a raw pointer. On wasm it is linear memory taken with `memory.grow`, which never shrinks: a page that a collection frees is refunded to the tenant's budget and reused, not returned to the OS. Native tests use a plain `Box<[Cell<u64>]>`.
 - **Collector (`types/src/gc`)**: 4 KiB pages (16 KiB with the `pages-16k` feature of `ragwort-common-types`), 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
-- **Typed descriptors (`crates/common/derive`)**: The `objects!` macro generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.
+- **Typed descriptors (`runtime/common/derive`)**: The `objects!` macro generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.
 - **Wire (`types/wire.rs`)**: Encodes values for the wasm ABI. Image snapshots were deleted with the VM.
 
 ## 5. Core Data Structures
@@ -64,22 +64,22 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`runtim
 - **Numeric tower (`runtime/common/num`)**: Heap-agnostic fixnums, arbitrary-precision bigints, exact rationals, flonums, and exact/inexact complex numbers.
 - **Strings (`runtime/common/string`)**: Immutable UTF-8 strings with O(1) ASCII fast paths, Unicode case folding, interning, and external host-owned text.
 
-## 6. Back Ends & Host Calls (`runtime/common/front`, `crates/embedding/host`, `crates/wasm/*`)
+## 6. Back Ends & Host Calls (`runtime/common/front`, `crates/wasm/*`)
 
-- **Back end**: `BackendCompile` is what shared code calls while it compiles. The runtime compiles source itself (`gc_load_module`) with `ragwort-wasm-compiler`; the host generates no wasm. `Wasm<E>` runs the compiled code on the wasm runtime in an engine. Its coroutine control (`make_coroutine`, `resume`, `raise_in`, `close`, `kill`) is its own associated functions.
-- **Host calls**: An embedder adds Rust functions with `#[host_call]` and groups them with `#[derive(HostLibrary)]`. Arity and conversions come from the Rust signature, and the only trusted flags are `DISCARD`, `REORDER` and `FOR_FIRST`. A host call is generic over its context (`C: HostCx<'gc>`). The API is in `ragwort-embedding-host`, which links nothing of the runtime; the plain data that both sides read (faults, arities, host declarations) is in `ragwort-common-shared`.
-- **Host values**: `HostCx` has typed values for tables, shapes, symbols, vectors and strings, checked once when an argument converts. Every operation on them is a method of the context. `Kept` handles hold a value across calls and collections without copying it. `HostTable` and `HostVector` let the host own a table or vector; on wasm each access calls the host through the `ragwort.host_object` import, and nothing is copied.
-- **Async hosts**: A host call replies `Reply::HostYield` to pause the run. A driver resumes the coroutine later through `Wasm::resume`, outside any host call.
+- **Back end**: `BackendCompile` is what shared code calls while it compiles. The runtime compiles source itself (`gc_load_module`) with `ragwort-wasm-compiler`; the host generates no wasm.
+- **Host calls**: The runtime and its compiler support functions of the host, which a host declares with `gc_set_hosts` (`docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9). The only flags that the compiler trusts are `DISCARD`, `REORDER` and `FOR_FIRST`. The `ragwort` crate has no API for them yet: the old one was removed, and the new one will be built on `ragwort::host`.
+- **Host values**: `ragwort::host` has three ways to name a value. A `GcRef` is a borrowed view that no later call can outlive, a `Slot` is a place on the runtime's stack, and a `Root` is an owned handle that keeps its value alive. The runtime can also read tables and vectors that the host owns, through the `ragwort.host_object` import; `ragwort::host` refuses them for now.
+- **Async hosts**: A host call can yield to the host, which resumes the coroutine later, outside any host call. The runtime supports this (`docs/wasm-abi/coroutines-records-and-calls.md`); it comes to `ragwort::host` with host calls.
 - **Wasm engines**: `ragwort-wasm-engine` holds the traits that a host needs of an engine, `Engine` and the dyn-safe `Access`. It also has every layout fact, as constants that its build script generates from `assets/ragwort_wasm_gc.layout.json`. `ragwort-wasm-wasmtime` implements the traits on wasmtime; it is the only crate with a normal dependency on wasmtime.
-- **Wasm hosts**: `ragwort-wasm-host` is the base layer of the host that is being built: `BaseHost` works on the runtime's stack and reads objects and records in place. `ragwort` runs on `ragwort-wasm-host-old` until the new host replaces it.
+- **Wasm hosts**: `ragwort` is the crate that embedders use. Its module `host` is the low-level host: `Runtime` starts a runtime and gives steps, `BaseHost` works on the runtime's stack and reads objects and records in place, and `Host` adds fast paths, roots, loading source and printing. The module `modules` lists the sources of Scheme's libraries. An engine crate knows no host: a host gives an instance its imports through the trait `Imports` of `ragwort-wasm-engine`.
 
 ## 7. Workspace Crate Map
 
-Crates compiled into the runtime asset are in `runtime/`; crates that the embedder links are in `crates/`. Crates that both sides use (`shared`, `derive`) stay in `crates/`, so no embedder crate depends on `runtime/`. A common crate depends only on other common crates.
+Crates compiled into the runtime asset are in `runtime/`; crates that the embedder links are in `crates/`. The two sides share no crate: the layout JSON is all that `crates/` takes from the runtime. A common crate depends only on other common crates.
 
 | Section | Crates |
 |---|---|
-| **Common** (`runtime/common/*`, `ragwort-common-*`) | `gc-region`, `alloc`, `types`, `num`, `string`, `core`, `intrinsics`, `front`, `expander`, `compiler`; in `crates/common/*`: `shared`, `derive` |
-| **Wasm** (`runtime/wasm/*`, `ragwort-wasm-*`) | `compiler`, `layout`, `gc` (the runtime module), `inline` (fast paths); in `crates/wasm/*`: `engine`, `host`, `host-old`, `wasmtime` |
+| **Common** (`runtime/common/*`, `ragwort-common-*`) | `gc-region`, `alloc`, `derive`, `types`, `num`, `string`, `core`, `intrinsics`, `front`, `expander`, `compiler` |
+| **Wasm** (`runtime/wasm/*`, `ragwort-wasm-*`) | `compiler`, `layout`, `gc` (the runtime module), `inline` (fast paths); in `crates/wasm/*`: `engine`, `wasmtime` |
 | **Scheme** (`runtime/scheme/*`) | `parser`, `reader`, `base`, `printer` |
-| **Embedding** (`crates/embedding/*`) | `ragwort` (package `ragwort`), `host` (the host-call API), `modules` (prebuilt modules and the libraries' sources); also `crates/fuzz` |
+| **Embedding** | `ragwort` (in `crates/wasm/ragwort`): the modules `host` and `modules`; the embedding API is being redone on top of it |

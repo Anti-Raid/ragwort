@@ -185,6 +185,20 @@ fn external_text_is_read_as_it_is() {
     }
 }
 
+/// A prefix ends after the last character that starts within its bytes, in every representation of a string.
+#[test]
+fn a_prefix_holds_whole_characters() {
+    let h = TestHost::new();
+    for text in [String::new(), "abc".to_string(), "é日".to_string(), "aé日😀".repeat(100)] {
+        for string in [from_str(&h, &text).unwrap(), h.external(ExternalText::new(text.clone())).unwrap()] {
+            for most in [0, 1, 2, 3, 4, 5, 255, 256, 257, 258, 259, text.len(), usize::MAX] {
+                let expected: String = text.char_indices().take_while(|&(at, _)| at < most).map(|(_, character)| character).collect();
+                assert_eq!(display_prefix(&h, string, most).to_string(), expected, "{most} bytes");
+            }
+        }
+    }
+}
+
 /// Strings that differ in one character, at each width and in each shape, compare as their
 /// characters do.
 #[test]

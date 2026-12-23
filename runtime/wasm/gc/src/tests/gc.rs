@@ -60,6 +60,8 @@ fn uninitialized_calls_report_not_initialized() {
 #[test]
 fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
     assert_eq!(gc_init(2 << 20, 4), OK);
+    // A call makes a coroutine, which needs the support module's place in the table.
+    assert_eq!(gc_set_support(0), OK);
     assert_eq!(gc_begin_step(), OK);
     let kept = crate::calls::released(|mc| {
         // Exports run nested in the released mutation, as those that a called procedure makes do.
@@ -161,7 +163,8 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
 #[test]
 fn heap_base_stack_tables_strings_and_nums() {
     assert_eq!(gc_init(4 << 20, 2), OK);
-    assert_ne!(gc_heap_base(), 0);
+    // `gc_heap_base` returns the low half of a native address, which can be 0, so this checks the whole address.
+    assert_ne!(crate::with_arena_mut(0, |rt| rt.arena.words_addr()), 0);
     assert_eq!(gc_begin_step(), OK);
 
     // The stack: push more items than the main segment holds to exercise growth, collect, and verify survival.
@@ -425,6 +428,31 @@ fn equal_finds_cycles_and_spends_work() {
     assert_eq!(equal(long, other), -ERR_OUT_OF_WORK);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_work_left(), 0);
+    assert_eq!(gc_end_step(), OK);
+    gc_reset();
+}
+
+#[test]
+fn a_copy_to_the_scratch_buffer_spends_work_for_each_byte() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let mut long = string_from_bv(make_bytevector(16, u32::from(b'x')), 0, 16);
+    while gc_string_byte_len(long) < 2048 {
+        long = string_concat(long, long);
+    }
+    let name = sym("a name");
+    assert_eq!(gc_set_work(3000), OK);
+    assert_eq!(gc_string_to_scratch(long), 2048);
+    assert!(with_arena_mut(false, |rt| rt.scratch.bytes[..2048].iter().all(|&byte| byte == b'x')));
+    assert_eq!(gc_work_left(), 3000 - 2048);
+    assert_eq!(gc_string_to_scratch(long), -ERR_OUT_OF_WORK);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
+
+    assert_eq!(gc_set_work(10), OK);
+    assert_eq!(gc_symbol_to_scratch(name), 6);
+    assert!(with_arena_mut(false, |rt| rt.scratch.bytes.starts_with(b"a name")));
+    assert_eq!(gc_work_left(), 4);
+    assert_eq!(gc_symbol_to_scratch(name), -ERR_OUT_OF_WORK);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
@@ -1116,7 +1144,7 @@ fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
         assert_eq!(gc_init(8 << 20, 1), OK);
         assert_eq!(gc_begin_step(), OK);
         assert_ne!(gc_scratch_reserve(LARGE), 0);
-        with_arena_mut((), |rt| rt.scratch.fill(b'a'));
+        with_arena_mut((), |rt| rt.scratch.bytes.fill(b'a'));
         // Nothing holds what a round makes. The small text is too little garbage for a call to ask for a collection first.
         for round in 0..6 {
             assert_ne!(from_scratch(case, 900_000), ERROR_SENTINEL, "{case}, round {round}");
@@ -1132,7 +1160,7 @@ fn pages_full_of_garbage_make_room_for_a_large_string() {
     assert_eq!(gc_init(8 << 20, 1), OK);
     assert_eq!(gc_begin_step(), OK);
     assert_ne!(gc_scratch_reserve(4 << 20), 0);
-    with_arena_mut((), |rt| rt.scratch.fill(b'a'));
+    with_arena_mut((), |rt| rt.scratch.bytes.fill(b'a'));
     // The characters of a large string are kept outside the pages, so it needs the budget of the pages that are free again.
     for _ in 0..200_000 {
         assert_ne!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);

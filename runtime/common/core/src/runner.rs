@@ -31,7 +31,7 @@ pub enum Outcome<'gc> {
     /// A coroutine that the host entered yielded. This is the list of the values it
     /// yielded. The machine is finished then, and the host resumes the coroutine with the same call.
     ///
-    /// A host function that replies with [`Reply::HostYield`](crate::Reply::HostYield) ends the run this way too, from any coroutine.
+    /// A host call that yields to the host ends the run this way too, from any coroutine.
     Yielded(Value<'gc>),
 }
 

@@ -1434,7 +1434,7 @@ pub fn coroutine_host_resume_error(co: u64, err: u64) -> i32 {
     })
 }
 
-/// Parks the running coroutine chain in `CORO_WAITING` because a host call returned `Reply::HostYield(values)`,
+/// Parks the running coroutine chain in `CORO_WAITING` because a host call returned `HOST_YIELD` with `values`,
 /// returning `values` to the host through `Support::HostYieldToHost`.
 pub fn coroutine_host_yield(values: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {

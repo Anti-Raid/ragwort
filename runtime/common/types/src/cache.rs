@@ -10,8 +10,8 @@ use crate::gc::{Gc, Mutation, Value};
 use crate::kind::Basic;
 use crate::objects::{self, VectorFields};
 
-// The embedder side reads the limit too.
-pub use ragwort_common_shared::CACHE_LIMIT;
+/// The number of plain values that an external table or vector caches unless its host chooses another limit.
+pub const CACHE_LIMIT: usize = 256;
 
 /// The limit word of an external object that caches every value it reads.
 pub(crate) const UNLIMITED: u64 = u64::MAX;

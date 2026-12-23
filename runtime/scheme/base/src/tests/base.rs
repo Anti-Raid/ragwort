@@ -1,45 +1,23 @@
-use std::sync::OnceLock;
-
 use ragwort_common_core::{ExpectedArity, Fault};
 use ragwort_common_front::module;
-use ragwort_embedding_host::host::HostCx;
-use ragwort_common_types::num::NumError;
-use ragwort_common_types::string::StrError;
-use ragwort_wasm_host_old::{Access, Engine, Export, HostDispatch, Loaded, WasmHandle, WasmRuntime};
-use ragwort_wasm_wasmtime::Wasmtime;
+use ragwort::host::{LoadProblem, Loaded, Root};
 
 use super::*;
+use crate::runtime::TestRuntime;
 use crate::ExpandErrorKind::*;
 
 /// The fuel of each load: enough for any test, so that only a test that loops forever runs out.
 const LOAD_FUEL: u64 = 1 << 40;
 
-/// The engine and the compiled runtime, shared by every test: the runtime compiles once per run of the tests.
-static ENGINE: OnceLock<(Wasmtime, <Wasmtime as Engine>::Module)> = OnceLock::new();
-
-/// Returns the shared engine and runtime. The runtime is the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names.
-fn engine() -> &'static (Wasmtime, <Wasmtime as Engine>::Module) {
-    ENGINE.get_or_init(|| {
-        let path = match std::env::var("RAGWORT_TEST_RUNTIME") {
-            Ok(path) => path,
-            Err(_) => concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm").to_string(),
-        };
-        let bytes = std::fs::read(path).expect("the runtime asset");
-        let engine = Wasmtime::new().expect("an engine");
-        let module = engine.load(&bytes).expect("the runtime compiles");
-        (engine, module)
-    })
-}
-
 /// A runtime with every library of the language loaded, and the modules that the tests loaded since, as a REPL has.
 struct Repl {
-    runtime: WasmRuntime<Wasmtime>,
+    runtime: TestRuntime,
     /// The table that `require`s resolve in: the libraries, and the modules that [`modules::module_in`] registered.
-    libraries: WasmHandle,
+    libraries: Root,
     /// The libraries' modules, in load order.
-    prelude: Vec<WasmHandle>,
+    prelude: Vec<Root>,
     /// The modules that [`eval_in`] loaded, in order.
-    loaded: Vec<WasmHandle>,
+    loaded: Vec<Root>,
 }
 
 /// Creates the runtime for the tests, with a heap of 16 MiB. See [`arena_of`].
@@ -49,67 +27,21 @@ fn arena() -> Repl {
 
 /// Creates a runtime with a heap of `bytes` bytes and loads every library of the language into it.
 fn arena_of(bytes: usize) -> Repl {
-    let (engine, module) = engine();
-    let heap = u32::try_from(bytes).expect("a heap that fits the runtime");
-    let mut runtime = WasmRuntime::with_module(engine, module, heap, HostDispatch::NONE).expect("a runtime");
-    let libraries = runtime.make_libraries().expect("the libraries' table");
+    let mut runtime = TestRuntime::new(bytes);
+    let libraries = runtime.make_libraries();
     let mut prelude = Vec::new();
-    for (name, source) in ragwort_embedding_modules::MODULES {
+    for (name, source) in ragwort::modules::MODULES {
         match runtime.load_source(name, &[(name, source)], &libraries, &[], LOAD_FUEL).expect("the library loads") {
             Loaded::Ran { module, warnings, .. } => {
-                assert_eq!(warnings, Vec::<String>::new(), "{name}");
-                runtime.add_to_libraries(&libraries, name, &module).expect("room for the library");
+                assert_eq!(runtime.strings(&warnings), Vec::<String>::new(), "{name}");
+                runtime.add_to_libraries(&libraries, name, &module);
                 prelude.push(module);
             }
-            Loaded::Raised { message, .. } | Loaded::Failed { message, .. } => panic!("{name}: {message}"),
+            Loaded::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
+            Loaded::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
         }
     }
     Repl { runtime, libraries, prelude, loaded: Vec::new() }
-}
-
-/// The fault of each kind of [`Fault::KINDS`], in its order: what a raised error object of that kind stands for here.
-const FAULTS: [Fault; 26] = [
-    Fault::Malformed,
-    Fault::OutOfMemory,
-    Fault::WrongType,
-    Fault::OutOfRange,
-    Fault::Immutable,
-    Fault::Arity,
-    Fault::NotProcedure,
-    Fault::Unbound,
-    Fault::Finished,
-    Fault::OutOfFuel,
-    Fault::Error,
-    Fault::NotPending,
-    Fault::Num(NumError::DivideByZero),
-    Fault::Num(NumError::NoExactValue),
-    Fault::Num(NumError::NotInteger),
-    Fault::Str(StrError::TooLong),
-    Fault::Syntax,
-    Fault::Str(StrError::NotUtf8),
-    Fault::ValueCount,
-    Fault::ContinuationUsed,
-    Fault::NoField,
-    Fault::NoCoroutine,
-    Fault::Cancelled,
-    Fault::CheckedField,
-    Fault::NotBuilt,
-    Fault::ImproperList,
-];
-
-/// Returns the fault of the error object `raised`, by its kind.
-fn raised_fault(repl: &mut Repl, raised: &WasmHandle) -> Fault {
-    let kind = repl
-        .runtime
-        .step(|session| {
-            let bits = session.with_cx(|cx| cx.root_value(raised)).expect("the raised value").bits();
-            let mut result = [0];
-            session.instance().call(Export::ErrorKind, &[bits], &mut result).expect("gc_error_kind");
-            result[0] as i32
-        })
-        .expect("a step");
-    let index = usize::try_from(kind).unwrap_or_else(|_| panic!("raised a value that is not an error object"));
-    FAULTS[index]
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
@@ -119,13 +51,13 @@ const EXPAND_KINDS: [ExpandErrorKind; 24] = [
     NoSpread, Label, LabelInLambda, Language,
 ];
 
-/// Returns the error of a source that did not load, from the `file:line:column: problem` message and the span of a load.
-fn load_failure(message: &str, span: Option<(u32, u32)>) -> Error {
-    let problem = match message.splitn(4, ':').nth(3) {
-        Some(problem) => problem.trim_start(),
-        None => message,
+/// Returns the error of a source that did not load, from what the load said.
+fn load_failure(failure: &LoadProblem) -> Error {
+    let problem = failure.message.as_str();
+    let (start, end) = match failure.place {
+        Some(place) => (place.start, place.end),
+        None => (0, 0),
     };
-    let (start, end) = span.unwrap_or((0, 0));
     for kind in EXPAND_KINDS {
         if kind.to_string() == problem {
             return Error::Expand(ExpandError { kind, start, end });
@@ -137,24 +69,19 @@ fn load_failure(message: &str, span: Option<(u32, u32)>) -> Error {
     if let Some(kind) = arity_error(problem) {
         return Error::Expand(ExpandError { kind, start, end });
     }
-    // A compile error has no line and column, so its problem follows the file name.
-    let compiled = match message.split_once(": ") {
-        Some((_, compiled)) => compiled,
-        None => message,
-    };
     let jump = CompileError::Jump { label: ragwort_common_front::Var(0), start, end };
-    if jump.to_string() == compiled {
+    if jump.to_string() == problem {
         return Error::Compile(jump);
     }
     for expected in 0..8 {
         for got in 0..8 {
             let count = CompileError::ContinueCount { expected, got, start, end };
-            if count.to_string() == compiled {
+            if count.to_string() == problem {
                 return Error::Compile(count);
             }
         }
     }
-    panic!("a load failed with {message}")
+    panic!("a load failed with {failure}")
 }
 
 /// Returns the arity error of an `rg/intr` whose message is `problem`, for the small counts that the tests use.
@@ -192,12 +119,12 @@ fn eval_with_fuel(repl: &mut Repl, text: &str, fuel: u64) -> Result<Result<Strin
     };
     match loaded {
         Loaded::Ran { module, last, .. } => {
-            let written = repl.runtime.print(&last, true).expect("the value prints");
+            let written = repl.runtime.print(&last, true);
             repl.loaded.push(module);
             Ok(Ok(written))
         }
-        Loaded::Raised { raised, .. } => Ok(Err(raised_fault(repl, &raised))),
-        Loaded::Failed { message, span } => Err(load_failure(&message, span)),
+        Loaded::Raised(raised) => Ok(Err(repl.runtime.raised_fault(&raised))),
+        Loaded::Failed(error) => Err(load_failure(&repl.runtime.problem(&error))),
     }
 }
 
@@ -212,14 +139,14 @@ fn eval(text: &str) -> String {
 fn uncaught(text: &str) -> String {
     let mut repl = arena();
     let raised = repl.raised(text);
-    repl.runtime.print(&raised, true).expect("the value prints")
+    repl.runtime.print(&raised, true)
 }
 
 /// Runs the forms of `text` until one raises a value that nothing catches, and returns that value as `display` shows it.
 fn displayed(text: &str) -> String {
     let mut repl = arena();
     let raised = repl.raised(text);
-    repl.runtime.print(&raised, false).expect("the value prints")
+    repl.runtime.print(&raised, false)
 }
 
 
@@ -227,7 +154,7 @@ impl Repl {
     /// Loads the module `name` from `files` with `fuel`. It sees every library and every module that [`eval_in`] loaded before
     /// it, as the input of a REPL does.
     fn load(&mut self, name: &str, files: &[(&str, &str)], fuel: u64) -> Result<Loaded, Fault> {
-        let mut implicit: Vec<&WasmHandle> = self.prelude.iter().collect();
+        let mut implicit: Vec<&Root> = self.prelude.iter().collect();
         implicit.extend(self.loaded.iter());
         self.runtime.load_source(name, files, &self.libraries, &implicit, fuel)
     }
@@ -252,11 +179,11 @@ impl Repl {
     }
 
     /// Runs the forms of `text` until one raises a value that nothing catches, and returns that value.
-    fn raised(&mut self, text: &str) -> WasmHandle {
+    fn raised(&mut self, text: &str) -> Root {
         match self.load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
-            Loaded::Raised { raised, .. } => raised,
+            Loaded::Raised(raised) => raised,
             Loaded::Ran { .. } => panic!("{text} raised nothing"),
-            Loaded::Failed { message, .. } => panic!("{text} did not load: {message}"),
+            Loaded::Failed(error) => panic!("{text} did not load: {}", self.runtime.problem(&error)),
         }
     }
 }
@@ -2253,7 +2180,7 @@ fn let_forms_bind_a_continuation_around_a_body() {
     let Loaded::Ran { last, .. } = repl.runtime.load_source("bare", &[("bare", "(let/ec k (k 4))")], &repl.libraries, &[], LOAD_FUEL).expect("a load") else {
         panic!("the bare module runs")
     };
-    assert_eq!(repl.runtime.print(&last, true).expect("the value prints"), "4");
+    assert_eq!(repl.runtime.print(&last, true), "4");
 }
 
 /// `rg/loop`, `rg/block`, `rg/break` and `rg/continue` are the core loop forms, with named labels. A jump is always a jump: one inside a
@@ -2445,7 +2372,7 @@ fn a_waiting_coroutines_frames_keep_what_they_hold() {
                     (let loop ((i 0) (waiting waiting) (lost 0))
                       (if (null? waiting) lost (loop (+ i 1) (cdr waiting) (if (kept? i (co/resume (car waiting))) lost (+ lost 1)))))))";
     eval_in(&mut arena, &format!("(define program (make-coroutine (lambda () {text}))) (define waited (co/resume program))")).unwrap().unwrap();
-    arena.runtime.collect().expect("a collection");
+    arena.runtime.collect();
     assert_eq!(eval_in(&mut arena, "(list waited (co/resume program))"), Ok(Ok("(waiting 0)".to_string())));
 }
 
@@ -3009,7 +2936,7 @@ fn a_large_table_keeps_its_entries_through_collections() {
                                    (+ bad 1)))
                         (list bad (table-length t) (car (table-keys t)) (table-ref t (car (table-keys t)))))))";
     eval_in(&mut arena, &format!("(define program (make-coroutine (lambda () {text}))) (define filled (co/resume program))")).unwrap().unwrap();
-    arena.runtime.collect().expect("a collection");
+    arena.runtime.collect();
     assert_eq!(eval_in(&mut arena, "(list filled (co/resume program))"), Ok(Ok("(14667 (0 14667 (0) 0))".to_string())));
 }
 
@@ -3715,11 +3642,9 @@ fn a_guard_can_opt_out_of_call_traces() {
 /// Runs the forms of `text` until one raises a value that nothing catches, and returns the report of the host: the value and the
 /// trace, as an embedder shows them.
 fn reported(text: &str) -> String {
-    match arena().load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
-        Loaded::Raised { message, .. } => message,
-        Loaded::Ran { .. } => panic!("{text} raised nothing"),
-        Loaded::Failed { message, .. } => panic!("{text} did not load: {message}"),
-    }
+    let mut repl = arena();
+    let raised = repl.raised(text);
+    repl.runtime.report(&raised)
 }
 
 #[test]
@@ -4239,8 +4164,8 @@ fn weak_references_do_not_keep_their_value_alive() {
                       (weak? (make-weak 1)) (vector? (weak/upgrade lost)))";
     assert_eq!(eval_in(&mut arena, text).unwrap(), Ok("(#t #f #(1 1) 5 #t #<weak> #t #t)".to_string()));
     // The next collection traces the dropped stack of the run once more, so what its registers held dies in the one after.
-    arena.runtime.collect().expect("a collection");
-    arena.runtime.collect().expect("a collection");
+    arena.runtime.collect();
+    arena.runtime.collect();
     let after = "(list (weak/upgrade held) (weak/upgrade lost) (weak/upgrade number) (eq? (weak/upgrade procedure) car))";
     assert_eq!(eval_in(&mut arena, after).unwrap(), Ok("(#(1 1) #nil 5 #t)".to_string()));
     assert_eq!(eval_in(&mut arena, "(weak/upgrade 5)").unwrap(), Err(Fault::WrongType));
@@ -4376,8 +4301,8 @@ fn ephemeron_tables_keep_entries_while_their_keys_live() {
                       (ephemeron-table-has? t kept) (ephemeron-table-has? t (make-vector 1 'kept)) t)";
     assert_eq!(eval_in(&mut arena, text).unwrap(), Ok("(#t #f 4 kept-value seven #f default #t #f #<ephemeron-table>)".to_string()));
     // The next collection traces the dropped stack of the run once more, so what its registers held dies in the one after.
-    arena.runtime.collect().expect("a collection");
-    arena.runtime.collect().expect("a collection");
+    arena.runtime.collect();
+    arena.runtime.collect();
     let after = "(list (ephemeron-table-length t) (ephemeron-table-ref t kept)
                        (let ((keys (ephemeron-table-current-keys t))) (list (length keys) (and (memq kept keys) #t) (and (memv 7 keys) #t)))
                        (let ((seen '())) (ephemeron-table-for-each (lambda (k v) (set! seen (cons v seen))) t) (length seen))
@@ -4388,9 +4313,11 @@ fn ephemeron_tables_keep_entries_while_their_keys_live() {
 
 /// Returns the warnings of `text`, loaded as a module, each with the text it is about.
 fn warnings_of(text: &str) -> Vec<(module::WarningKind, String)> {
-    let warnings = match arena().load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
-        Loaded::Ran { warnings, .. } => warnings,
-        Loaded::Raised { message, .. } | Loaded::Failed { message, .. } => panic!("{text}: {message}"),
+    let mut repl = arena();
+    let warnings = match repl.load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
+        Loaded::Ran { warnings, .. } => repl.runtime.strings(&warnings),
+        Loaded::Raised(raised) => panic!("{text}: {}", repl.runtime.report(&raised)),
+        Loaded::Failed(error) => panic!("{text}: {}", repl.runtime.problem(&error)),
     };
     let mut found = Vec::new();
     for warning in warnings {

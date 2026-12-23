@@ -1,0 +1,21 @@
+[package]
+name = "ragwort"
+version = "0.1.0"
+edition = "2024"
+
+# The crate that embedders use. It runs on any engine.
+[dependencies]
+ragwort-wasm-engine = { path = "../engine" }
+# `CompilerOptions` sets of passes.
+bitflags = "2"
+
+[build-dependencies]
+# Reads the layout JSON.
+serde_json = "1"
+
+[dev-dependencies]
+# The tests run the real runtime.
+ragwort-wasm-wasmtime = { path = "../wasmtime" }
+
+[lints]
+workspace = true

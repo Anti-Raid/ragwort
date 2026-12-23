@@ -12,7 +12,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 ### 4.9 Host calls
 
-Compiled code calls a host call through imports that the host defines (`ragwort-wasm-host-old`'s `HostDispatch`):
+Compiled code calls a host call through imports that the host defines. `ragwort::host` has no way to add host calls yet, so it defines `ragwort.host_call` as one that always fails:
 
 | Import | Signature | Description |
 | --- | --- | --- |
@@ -44,16 +44,16 @@ A host call reads immediates from their bits, and flat strings, pairs, vectors a
 | 2, 3 | the two numbers of that arity: the count; the least and the most; the least; nothing; or the bit set of counts and the least of the open end, `-1` for none |
 | 4 | the flags (`HostFlags`: `DISCARD`, `REORDER`, `FOR_FIRST`) |
 
-The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. After a refused name, `gc_host_clash()` returns the position of its host call, counted over the entries of every library in order. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. `ragwort-wasm-host-old` gives the declarations of its `HostDispatch` when a runtime starts.
+The runtime keeps the declarations for the life of the instance and refuses a second call, a name that is a standard primitive's or repeats an earlier one, and more than 65,536 host calls, each with `ERR_INVALID_ARG`; a malformed entry fails with `ERR_TYPE`. After a refused name, `gc_host_clash()` returns the position of its host call, counted over the entries of every library in order. Code it compiles then imports `ragwort.host` / `<name>` and calls `ragwort.host_call` by the same numbers as code the host compiled. A host gives the declarations once, right after it starts the runtime.
 
-**Calling back into ragwort.** A host call may call a procedure and use what it returns (`HostCx::call`, as on the VM). The host runs it as `ragwort.host_code` runs a call (4.19), from inside the host call:
+**Calling back into ragwort.** A host call may call a procedure and use what it returns. The host runs it from inside the host call, in a coroutine, much as `ragwort.host_code` runs one (4.19):
 
 1. It writes the values that it holds, the procedure and the list of the arguments among them, to the current stack (4.4), and makes a coroutine of the procedure with `gc_make_coroutine(procedure, 0)`.
 2. It enters the coroutine with `enter_resume`. The run's entry record and frames go above the host's values, and a capture stops at the coroutine's start record (4.15), so no continuation holds the host call or its values.
 3. A pause cannot end the step, since the host call is inside it, so the host collects inside the step with `gc_collect_in_step` and goes on with `continue_run`. The callback shares the run's allowance (4.3).
 4. When the coroutine returns or raises, the host drops it and lowers `sp` to where it was, and the host call gets the value or the raised value. It keeps the value on the current stack before its next export call.
 
-Host calls of the callback may call back in turn. Each level holds a native frame of the host and of the engine, so `ragwort-wasm-host-old` refuses a callback more than `MAX_NESTED = 8` levels deep with `out-of-range`, as the VM does. A callback that yields, to its resumer or to the host, fails with `no-coroutine`, as the VM's does. A host holds the state of a call while it runs, so `ragwort-wasm-host-old` lends it to the callback for the callback's own host calls and takes it back after (`HostAccess::call_procedure`, `HostState::lend`).
+Host calls of the callback may call back in turn. Each level holds a native frame of the host and of the engine, so a host refuses a callback that nests deeper than a limit of its own with `out-of-range`; 8 levels are enough in practice. A callback that yields, to its resumer or to the host, fails with `no-coroutine`. The host calls of the callback use the same host state as the host call that waits for it, so a host must be able to lend that state while a call runs.
 
 ### 4.10 Host objects
 
@@ -124,7 +124,7 @@ A host reads some objects in memory. Where the table names an export, the read g
 
 Names are facts, objects and records of the layout JSON (4.6). An object reference `bits` is of the object type `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and the item count in `header >> length_shift`. Field `f` is the word at `header + L.fields.f.offset`, and item `i` at `header + L.items.offset + 8 * i`.
 
-Every read checks that the header's type number is `L.number` and that each word it reads is in memory. Memory that fails a check is broken: `ragwort-wasm-host` fails with the fault `malformed`, and never reads past the end.
+Every read checks that the header's type number is `L.number` and that each word it reads is in memory. Memory that fails a check is broken: `ragwort` fails with the fault `malformed`, and never reads past the end.
 
 | Read | How | Export |
 | --- | --- | --- |
@@ -157,5 +157,7 @@ Every read checks that the header's type number is `L.number` and that each word
 
 - Reading: if `bits - base` is at most `last`, the double is the special one `n = (bits - base) / step`, whose `f64` bits are `flonum.special.<n>`. Otherwise its `f64` bits are `rotr(bits & !flonum_mask | (2 - (bits >> 63)), r)`.
 - Making: a double whose `f64` bits `d` have `(d >> (64 - r)) & 3 == 2 - ((d >> (63 - r)) & 1)` is the word `w = rotl(d, r) | flonum_mask`, unless `w - base` is at most `last`; those doubles are boxed. The special double `flonum.special.<n>` is the word `base + n * step`. Every other double is boxed, by `gc_flonum`.
+
+**Short strings.** A string of at most 7 bytes of UTF-8 is always an inline string, so a host makes one without an export: the bytes, little-endian, shifted left by `inline_string.bytes_shift`, with the byte count shifted left by `inline_string.len_shift` and `inline_string_tag` in the bits below. The unused bytes are zero. Longer strings come from `gc_string_from_scratch` (5.4): the arena holds each text of up to 512 bytes once, as a flat string, so the runtime looks for it first. A longer text is kept outside the arena.
 
 The text of a view without a host handle is outside the arena, out of the host's reach: `gc_string_to_scratch` copies it. Writes, allocations, hash-table lookups and the host references of `gc_make_external` stay exports.

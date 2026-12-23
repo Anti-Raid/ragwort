@@ -4,12 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ragwort-common-derive = { path = "../../../crates/common/derive" }
+ragwort-common-derive = { path = "../derive" }
 ragwort-common-gc-region = { path = "../gc-region" }
 ragwort-common-num = { path = "../num" }
 ragwort-common-string = { path = "../string" }
-# Faults, host-table keys and external kinds, which the embedder side shares.
-ragwort-common-shared = { path = "../../../crates/common/shared" }
 
 [features]
 # Makes the collector's pages 16 KB instead of 4 KB. 4 KB pages keep less memory for an arena that holds little, on Linux and on macOS.

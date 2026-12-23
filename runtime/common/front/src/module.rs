@@ -19,7 +19,7 @@ use crate::hash::{HashMap, HashSet};
 use ragwort_common_types::Wire;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::wire::{Malformed, Reader, Writer, shape_of};
-use ragwort_common_types::string::{Strings, chars};
+use ragwort_common_types::string::{Strings, chars, to_string};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_types::vector::AnyVector;
@@ -1526,7 +1526,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
                 continue;
             }
             let symbol = Symbol::of(self.names[slot as usize]).expect("variables are named by symbols");
-            let external: String = chars(&strings, symbol.name(mc)).collect();
+            let external = to_string(&strings, symbol.name(mc));
             if constructors || !matches!(member, Member::Make | Member::Built(_)) {
                 self.provide_as(&external, Provided::Variable(slot))?;
             } else if slot == constructor {
@@ -1548,7 +1548,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         }
         for (slot, name) in public {
             let symbol = Symbol::of(name).expect("variables are named by symbols");
-            let external: String = chars(&strings, symbol.name(mc)).collect();
+            let external = to_string(&strings, symbol.name(mc));
             if !is_private_name(&external) {
                 self.provide_as(&external, Provided::Variable(slot))?;
             }
@@ -1569,7 +1569,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         });
         for name in public.map(|(_, &name)| name).collect::<Vec<_>>() {
             let symbol = Symbol::of(name).expect("variables are named by symbols");
-            let external: String = chars(&strings, symbol.name(mc)).collect();
+            let external = to_string(&strings, symbol.name(mc));
             if !is_private_name(&external) {
                 self.provide(&external, name)?;
             }
@@ -1986,7 +1986,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     /// Returns the name of variable `slot` as text.
     fn text(&self, mc: &Mutation<'gc>, slot: u32) -> String {
         let symbol = Symbol::of(self.names[slot as usize]).expect("variables are named by symbols");
-        chars(&Strings::new(mc), symbol.name(mc)).collect()
+        to_string(&Strings::new(mc), symbol.name(mc))
     }
 
     /// Finalizes the module after all top-level forms are compiled, publishing its [`Interface`].

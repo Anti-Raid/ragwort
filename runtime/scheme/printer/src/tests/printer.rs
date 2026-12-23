@@ -63,6 +63,25 @@ fn strings_and_characters_are_escaped_only_by_write() {
     });
 }
 
+/// The text between escapes is copied as blocks, so escapes at the start, at the end and next to each other must keep their place.
+#[test]
+fn text_around_escapes_is_kept() {
+    with(|mc| {
+        let plain = "héllo 日本 😀 ".repeat(100);
+        assert_eq!(write(mc, text(mc, &plain)), format!("\"{plain}\""));
+        assert_eq!(display(mc, text(mc, &plain)), plain);
+        let escaped = format!("\n{plain}\"\\{plain}\u{200b}é\t");
+        assert_eq!(write(mc, text(mc, &escaped)), format!("\"\\n{plain}\\\"\\\\{plain}\\x200b;é\\t\""));
+        assert_eq!(display(mc, text(mc, &escaped)), escaped);
+        assert_eq!(write(mc, symbol(mc, "a b|é")), "|a b\\|é|");
+        // The limit counts bytes, and a character that crosses it is not split.
+        for limit in 0..6 {
+            assert_eq!(to_string_with(mc, NoCode, text(mc, "日本"), Mode::Display, limit), Err(PrintError::TooLong));
+        }
+        assert_eq!(to_string_with(mc, NoCode, text(mc, "日本"), Mode::Display, 6).unwrap(), "日本");
+    });
+}
+
 #[test]
 fn symbols_that_would_read_otherwise_are_quoted() {
     with(|mc| {
@@ -267,4 +286,46 @@ fn variants_are_written_as_they_are_made() {
         assert_eq!(display(mc, some), "(Some a)");
         assert_eq!(write(mc, Pairs::new(mc).list(&[nested, none]).unwrap()), "((Some (Some \"a\")) None)");
     });
+}
+
+#[test]
+fn a_long_list_takes_no_table_of_its_own() {
+    let arena = Arena::new(1 << 24, 0);
+    arena.set_outside_limit(1 << 20);
+    arena.mutate(|mc| {
+        let pairs = Pairs::new(mc);
+        let mut list = Value::NULL;
+        for _ in 0..200_000 {
+            list = pairs.cons(Value::TRUE, list).unwrap().value(mc);
+        }
+        assert_eq!(write(mc, list).len(), 3 * 200_000 + 1);
+    });
+}
+
+#[test]
+fn the_tables_of_a_print_are_limited() {
+    const COUNT: usize = 100_000;
+    for outside in [1 << 16, 1 << 24] {
+        let arena = Arena::new(1 << 25, 0);
+        arena.set_outside_limit(outside);
+        arena.mutate(|mc| {
+            let (pairs, vectors) = (Pairs::new(mc), Vectors::new(mc));
+            let (mut nested, mut vector, mut cyclic) = (Value::NULL, Value::NULL, Value::NULL);
+            for _ in 0..COUNT {
+                nested = pairs.cons(nested, Value::NULL).unwrap().value(mc);
+                vector = vectors.make(1, vector).unwrap().value(mc);
+                let own = vectors.make(1, Value::NULL).unwrap();
+                own.items(mc).set(mc, 0, own.value(mc));
+                cyclic = pairs.cons(own.value(mc), cyclic).unwrap().value(mc);
+            }
+            for (name, data) in [("pairs", nested), ("vectors", vector), ("cycles", cyclic)] {
+                let printed = to_string_with(mc, NoCode, data, Mode::Write, usize::MAX);
+                if outside == 1 << 16 {
+                    assert_eq!(printed, Err(PrintError::Arena(Error::OutOfMemory)), "{name}");
+                } else {
+                    assert!(printed.unwrap().len() > COUNT, "{name}");
+                }
+            }
+        });
+    }
 }

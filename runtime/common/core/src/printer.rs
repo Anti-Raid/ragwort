@@ -7,7 +7,7 @@
 //!   any other part as text.
 //! - Code compiled without a printer, such as a library that belongs to no language, passes `#f`. It then uses the arena's printer, which
 //!   the embedder sets with [`Printers::set_arena`]. Without that, every part must be a string.
-//! - The printed text is limited. Its limit is the smallest of the longest string, the room left in the arena's budget, and the text that
+//! - The printed text is limited. Its limit is the smallest of the longest string, the room for memory outside the arena, and the text that
 //!   the remaining fuel pays for. Text past the limit fails with out of fuel, out of memory or too long, after whichever limit it hit. The VM
 //!   charges fuel for the bytes printed. So a printer is safe even if it charges nothing itself.
 

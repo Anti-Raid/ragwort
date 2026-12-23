@@ -678,7 +678,10 @@ impl<'gc, M: Meter> Host for Strings<'_, 'gc, M> {
         }
         // Long strings allocate an out-of-arena `Store` and are interned lazily.
         mc.ensure(bytes)?;
-        let mut buffer = vec![0; bytes];
+        // The heap can be full while the budget has room. Then this fails as an arena allocation does, instead of aborting.
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(bytes).map_err(|_| mc.out_of_memory())?;
+        buffer.resize(bytes, 0);
         init(UnitsMut::Slice(&mut buffer));
         let store = mc.frozen_owning(Store::Owned(buffer.into_boxed_slice()), bytes)?;
         self.view_of(store, 0, bytes, Some(chars), 0)

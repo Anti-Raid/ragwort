@@ -11,7 +11,7 @@
 
 use ragwort_common_types::Wire;
 use ragwort_common_types::gc::{Immediate, Mutation, Value};
-use ragwort_common_types::string::{self, Strings, chars};
+use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::syntax::SyntaxSource;
 use ragwort_common_core::Request;
@@ -411,14 +411,14 @@ fn line_at<'gc>(mc: &Mutation<'gc>, at: Position<'gc>) -> Option<u32> {
 fn file_at<'gc>(mc: &Mutation<'gc>, at: Position<'gc>) -> Option<Box<str>> {
     let strings = Strings::new(mc);
     let name: String = match strings.string(at.source) {
-        Some(name) => chars(&strings, name).collect(),
+        Some(name) => string::to_string(&strings, name),
         None => String::from_utf8_lossy(SyntaxSource::of(at.source)?.name(mc)?.bytes(mc)).into_owned(),
     };
     Some(name.into_boxed_str())
 }
 
 fn name_of<'gc>(mc: &Mutation<'gc>, symbol: Symbol<'gc>) -> Box<str> {
-    let name: String = chars(&Strings::new(mc), symbol.name(mc)).collect();
+    let name = string::to_string(&Strings::new(mc), symbol.name(mc));
     name.into()
 }
 

@@ -48,11 +48,14 @@ In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `l
 The runtime prints values with the Scheme printer, written for compiled code, which is also the arena's printer: `to-string` and
 interpolated strings (`#~"..."`) write their values with it, as `display` does.
 
-- `gc_print(value, mode, limit)` returns `value` written as text in a new string: as `write` writes it for `mode`
+- `gc_print(value, mode)` returns `value` written as text in a new string: as `write` writes it for `mode`
   `print_mode.write` (`0`), and as `display` does for `print_mode.display` (`1`). The text reads back as the value, except for
   values with no read syntax: tables (`#table((key . value) ...)`), structs, and the runtime's own objects, written as
-  `#<procedure name>`, `#<procedure>`, `#<continuation>` or `#<coroutine>`. A cycle is labelled `#n=` and `#n#`. Text longer than
-  `limit` bytes fails with `ERR_INVALID_ARG`.
+  `#<procedure name>`, `#<procedure>`, `#<continuation>` or `#<coroutine>`. A cycle is labelled `#n=` and `#n#`. The text
+  has no fixed limit, but data that is shared without a cycle can be far longer as text than in memory. So printing fails with
+  `ERR_OUT_OF_WORK` once the text costs more work than is left, and with `ERR_OUT_OF_MEMORY` once it needs more memory than the
+  arena's budget has left, or more than a fifth of the heap that the runtime has outside the arena. `to-string` and interpolated
+  strings have the same limits.
 - `gc_render_error(raised, limit)` returns the text that a host shows for a value that a program raised and nothing caught, as
   the VM renders it: `error:` and the error object displayed, or `uncaught:` and any other value written, in at most `limit`
   bytes, then one line for each call of its traceback (4.21), innermost first: `  in name (file:line)`, `[inlined]` after a

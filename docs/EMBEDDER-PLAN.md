@@ -10,6 +10,8 @@ It was revised again on 2026-12-14, when host calls replaced intrinsic groups. I
 
 On 2026-12-21 the bytecode VM was deleted, and wasm is the only back end. Steps and tables below that name the VM, images or `crates/bytecode` describe removed code.
 
+On 2026-12-23 the old host crate was deleted, with `#[host_call]`, `HostLibrary`, `HostCx` and cancel tokens. The new API will be built on `ragwort::host`.
+
 ## Decisions already made
 
 - (Replaced on 2026-12-14 by host calls.) **The host API is fixed.** A program's host functions are the operations of an intrinsic group. A group is declared with `#[derive(Group)]` on an enum of its operations: plain Rust `fn`s and a static table. A `PrebuiltModule` lists the tables of its groups (`PrebuiltModule::intrinsics`). Host functions are not closures made at run time.

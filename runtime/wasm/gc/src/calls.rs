@@ -14,17 +14,9 @@ use std::rc::Rc;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::pair::Pairs;
 
-use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, RUNTIME, code, report_u64, set_last_error};
+use ragwort_wasm_layout::{HOST_CODE_ENTER, HOST_CODE_LOAD, HOST_CODE_RAISED, HOST_CODE_RETURNED};
 
-/// The operation of `ragwort.host_code` that calls a procedure.
-const CALL: u32 = 0;
-/// The operation of `ragwort.host_code` that links a live program value with its module and runs its body.
-const LOAD: u32 = 1;
-
-/// What [`call`] answers when the procedure returned.
-const RETURNED: i32 = 0;
-/// What [`call`] answers when the procedure raised.
-const RAISED: i32 = 1;
+use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERROR_SENTINEL, RUNTIME, code, coroutines, last_error, report_u64, set_last_error};
 
 thread_local! {
     /// Where the host writes the value that a call returned or raised.
@@ -46,24 +38,28 @@ pub fn released<R>(body: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<R, i32>)
     arena.mutate(body)
 }
 
-/// Calls `procedure` with the items of the list `args` and runs it to completion. Only code inside [`released`] may call it:
-/// otherwise the procedure's calls of the runtime fail. Fails with the status of a fault of the run, such as running out of
-/// work.
+/// Calls `procedure` with the items of the list `args`, in a coroutine of its own, and runs it to completion. Only code inside
+/// [`released`] may call it: otherwise the procedure's calls of the runtime fail. Fails with the status of a fault of the run,
+/// such as running out of work.
 pub fn call<'gc>(_mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -> Result<Called<'gc>, i32> {
-    host_code(CALL, procedure.to_bits(), args.to_bits())
+    let coroutine = coroutines::make_coroutine(procedure.to_bits(), 0);
+    if coroutine == ERROR_SENTINEL {
+        return Err(last_error() as i32);
+    }
+    host_code(HOST_CODE_ENTER, coroutine, args.to_bits())
 }
 
 /// Links `program`, a program value made by a live compile in this runtime, with `module` and runs its body to completion.
 /// Only code inside [`released`] may call it.
 pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -> Result<Called<'gc>, i32> {
-    host_code(LOAD, program.to_bits(), module.to_bits())
+    host_code(HOST_CODE_LOAD, program.to_bits(), module.to_bits())
 }
 
 /// Links `program` with `module` and runs its body to completion, as [`load`] does, but from outside [`released`]. The exports
 /// that the host and the body call meanwhile run as at the top level, so they may collect inside the step: the caller keeps
 /// what it needs in a root. Returns whether the body returned, and the value that it returned or raised.
 pub(crate) fn run_load(program: u64, module: u64) -> Result<(bool, u64), i32> {
-    match host_code(LOAD, program, module)? {
+    match host_code(HOST_CODE_LOAD, program, module)? {
         Called::Returned(value) => Ok((true, value.to_bits())),
         Called::Raised(raised) => Ok((false, raised.to_bits())),
     }
@@ -76,10 +72,12 @@ fn host_code<'gc>(op: u32, a: u64, b: u64) -> Result<Called<'gc>, i32> {
     // The exports that ran in the call left their own errors and questions to the host.
     crate::hosted::begin();
     let value = Value::from_bits(EXCHANGE.get());
-    match status {
-        RETURNED => Ok(Called::Returned(value)),
-        RAISED => Ok(Called::Raised(value)),
-        status if status < 0 => Err(-status),
+    if status < 0 {
+        return Err(-status);
+    }
+    match status as u32 {
+        HOST_CODE_RETURNED => Ok(Called::Returned(value)),
+        HOST_CODE_RAISED => Ok(Called::Raised(value)),
         _ => Err(ERR_INVALID_ARG),
     }
 }

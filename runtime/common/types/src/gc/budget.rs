@@ -133,7 +133,13 @@ impl Budget {
     /// Returns whether `bytes` more bytes fit under the limit, and under the outside limit. Unlike [`Budget::ensure`], it
     /// changes nothing: no collection becomes due, and the step does not fail.
     pub(crate) fn fits(&self, bytes: usize) -> bool {
-        bytes <= self.limit.saturating_sub(self.used.get()) && bytes <= self.outside_limit.get().saturating_sub(self.outside.get())
+        bytes <= self.outside_room()
+    }
+
+    /// Returns the most bytes that [`Budget::fits`] accepts.
+    pub(crate) fn outside_room(&self) -> usize {
+        let room = self.limit.saturating_sub(self.used.get());
+        room.min(self.outside_limit.get().saturating_sub(self.outside.get()))
     }
 
     /// Sets the most bytes that may be charged for memory outside the pages. Charges made before stay.

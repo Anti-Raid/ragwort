@@ -475,7 +475,7 @@ impl NumericArea {
                 let words = (len as u64).saturating_mul(4) / 64;
                 fuel.spend_work(mc, words.saturating_mul(words))?;
                 mc.ensure(len.saturating_mul(4))?;
-                let text: String = string::chars(&strings, string).collect();
+                let text = string::to_string(&strings, string);
                 match Complexes(&nums).parse_in(&text, radix)? {
                     Some(parsed) => parsed,
                     None => return Ok(Value::FALSE),

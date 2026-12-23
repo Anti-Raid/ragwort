@@ -162,7 +162,7 @@ pub fn print_with<'gc, C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, value: Val
         Map::default()
     };
     let start = out.len();
-    let mut printer = Printer { mc, code, mode, out, limit: start.saturating_add(limit), strings: Strings::new(mc), nums: Nums::new(mc), labels, next: 0, in_syntax: 0 };
+    let mut printer = Printer { mc, code, mode, out: Output { text: out, full: false }, limit: start.saturating_add(limit), strings: Strings::new(mc), nums: Nums::new(mc), labels, next: 0, in_syntax: 0 };
     printer.run(value)
 }
 
@@ -280,6 +280,7 @@ fn child<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, i: usize) -> Option<Value<'
 /// one byte to the output, so the walk fails once it has visited more than `limit` containers. Syntax objects are not counted, because nested syntax is written as its datum alone.
 fn cycles<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map<Label>, PrintError> {
     let (mut on_path, mut labels) = (Map::default(), Map::default());
+    let growth = Growth(mc);
     fn mutable<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
         Vector::of(value).is_some() || ExternVector::of(value).is_some() || Table::of(value).is_some() || value.downcast::<Struct>(mc).is_some()
     }
@@ -296,25 +297,106 @@ fn cycles<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map
             continue;
         };
         *index += 1;
+        // The tail of a pair takes the pair's place, so a long list does not make a long path. No pair is in `on_path`.
+        if *index == 2 && Pair::of(*parent).is_some() {
+            path.pop();
+        }
         if !is_container(mc, item) {
             continue;
         }
         if mutable(mc, item) {
             // A labelled container is written in full once and as its label after that, so it is not walked again.
             if on_path.contains_key(&item.to_bits()) || labels.contains_key(&item.to_bits()) {
+                growth.map(&labels)?;
                 labels.insert(item.to_bits(), Label::Pending);
                 continue;
             }
+            growth.map(&on_path)?;
             on_path.insert(item.to_bits(), ());
         }
         walked += usize::from(Syntax::of(item).is_none());
         if walked > limit {
             return Err(PrintError::TooLong);
         }
+        growth.stack(&path, 1)?;
         path.push((item, 0));
     }
     Ok(labels)
 }
+
+/// Checks that the printer's own tables can grow. They are outside the arena and grow with the data, which a script chose. A
+/// growing table holds its old memory and twice as much new memory at once, and that must fit what [`Mutation::fits`] allows.
+struct Growth<'m, 'gc>(&'m Mutation<'gc>);
+
+impl Growth<'_, '_> {
+    /// Checks that `stack` can take `more` items.
+    fn stack<T>(&self, stack: &Vec<T>, more: usize) -> Result<(), PrintError> {
+        self.check(stack.len() + more > stack.capacity(), stack.capacity(), size_of::<T>())
+    }
+
+    /// Checks that `map` can take one more entry.
+    fn map<V>(&self, map: &Map<V>) -> Result<(), PrintError> {
+        // A map keeps a byte for each entry, and an eighth of its entries free.
+        self.check(map.len() == map.capacity(), map.capacity(), size_of::<(u64, V)>() + 4)
+    }
+
+    fn check(&self, grows: bool, capacity: usize, item: usize) -> Result<(), PrintError> {
+        if grows && !self.0.fits(capacity.saturating_mul(3 * item)) {
+            return Err(PrintError::Arena(Error::OutOfMemory));
+        }
+        Ok(())
+    }
+}
+
+/// The text that the printer writes. An allocation that fails would abort the runtime, so text that the heap has no room for is left
+/// out, and `full` is set.
+struct Output<'a> {
+    text: &'a mut String,
+    full: bool,
+}
+
+impl Output<'_> {
+    fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    fn push(&mut self, character: char) {
+        if self.has_room(character.len_utf8()) {
+            self.text.push(character);
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if self.has_room(text.len()) {
+            self.text.push_str(text);
+        }
+    }
+
+    fn has_room(&mut self, bytes: usize) -> bool {
+        if self.text.try_reserve(bytes).is_err() {
+            self.full = true;
+        }
+        !self.full
+    }
+
+    /// Fails if some text was left out.
+    fn check(&self) -> Result<(), PrintError> {
+        if self.full {
+            return Err(PrintError::Arena(Error::OutOfMemory));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Write for Output<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
+/// At least as many pieces as the printer adds to its work stack for one piece that it takes off.
+const MOST_WORK: usize = 8;
 
 /// A piece of output that is still to be written. The work stack is popped from its end, so pieces are pushed in reverse order.
 enum Work<'gc> {
@@ -339,7 +421,7 @@ struct Printer<'a, 'gc, C> {
     /// What the printer knows of the runtime's procedures and objects.
     code: C,
     mode: Mode,
-    out: &'a mut String,
+    out: Output<'a>,
     /// The maximum length, in bytes, that `out` can grow to.
     limit: usize,
     strings: Strings<'a, 'gc>,
@@ -354,7 +436,9 @@ struct Printer<'a, 'gc, C> {
 impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
     fn run(&mut self, value: Value<'gc>) -> Result<(), PrintError> {
         let mut work = vec![Work::Value(value)];
+        let growth = Growth(self.mc);
         while let Some(next) = work.pop() {
+            growth.stack(&work, MOST_WORK)?;
             match next {
                 Work::Value(value) => self.value(value, &mut work)?,
                 Work::Text(text) => self.out.push_str(text),
@@ -396,6 +480,7 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
                 Work::LeaveSyntax => self.in_syntax -= 1,
                 Work::Mode(mode) => self.mode = mode,
             }
+            self.out.check()?;
             if self.out.len() > self.limit {
                 return Err(PrintError::TooLong);
             }
@@ -543,28 +628,20 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
             write!(self.out, "{fixnum}")?;
         } else if let Some(text) = self.strings.string(value) {
             if write {
-                self.write_string(text, '"');
+                self.write_string(text, '"')?;
             } else {
-                // Stop writing once we exceed the remaining byte budget, so multi-byte UTF-8 doesn't overshoot it.
-                let mut written = 0;
-                let room = self.room();
-                for character in string::chars(&self.strings, text) {
-                    let len = character.len_utf8();
-                    self.out.push(character);
-                    written += len;
-                    if written > room {
-                        break;
-                    }
-                }
+                // One byte more than still fits is enough to exceed the limit.
+                let most = self.room().saturating_add(1);
+                write!(self.out, "{}", string::display_prefix(&self.strings, text, most))?;
             }
         } else if let Some(symbol) = Symbol::of(value) {
             self.symbol(symbol, write)?;
         } else if let Some(keyword) = Keyword::of(value) {
-            let name = string::to_string(&self.strings, keyword.symbol(self.mc).name(self.mc));
+            let name = self.copy(keyword.symbol(self.mc).name(self.mc))?;
             self.out.push_str("#:");
             let bars = name.is_empty() || name.bytes().any(ends_name) || name.chars().any(|character| character.is_control() || character.is_whitespace());
             if write && bars {
-                self.write_text(name.chars(), '|')
+                self.write_text(&name, '|')
             } else {
                 self.out.push_str(&name)
             }
@@ -633,9 +710,9 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
     }
 
     fn symbol(&mut self, symbol: Symbol<'gc>, write: bool) -> Result<(), PrintError> {
-        let name = string::to_string(&self.strings, symbol.name(self.mc));
+        let name = self.copy(symbol.name(self.mc))?;
         if write && self.needs_bars(&name) {
-            self.write_text(name.chars(), '|');
+            self.write_text(&name, '|');
         } else {
             self.out.push_str(&name);
         }
@@ -654,11 +731,23 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
             || might_be_number(name) && Complexes(&self.nums).parse(name).map_or(true, |parsed| parsed.is_some())
     }
 
-    fn write_string(&mut self, text: ragwort_common_types::string::Str<'gc>, quote: char) {
-        // Each character takes at least one byte of output. Take only as many characters as could still fit.
-        let strings = self.strings;
+    fn write_string(&mut self, text: ragwort_common_types::string::Str<'gc>, quote: char) -> Result<(), PrintError> {
+        let shown = self.copy(text)?;
+        self.write_text(&shown, quote);
+        Ok(())
+    }
+
+    /// Returns a copy of `text`, or of its start if it is too long to print.
+    fn copy(&self, text: ragwort_common_types::string::Str<'gc>) -> Result<String, PrintError> {
+        // Each byte of text takes at least one byte of output. Copy out only as many bytes as could still fit.
         let most = self.room().saturating_add(1);
-        self.write_text(string::chars(&strings, text).take(most), quote);
+        let mut copied = String::new();
+        let mut out = Output { text: &mut copied, full: false };
+        if out.has_room(string::byte_len(&self.strings, text).min(most)) {
+            write!(out, "{}", string::display_prefix(&self.strings, text, most))?;
+        }
+        out.check()?;
+        Ok(copied)
     }
 
     /// Returns the number of bytes that can still be written before the output exceeds its limit.
@@ -666,10 +755,17 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
         self.limit.saturating_sub(self.out.len())
     }
 
-    /// Writes `chars` between two `quote` characters. A character that would not read back is written as an escape.
-    fn write_text(&mut self, chars: impl Iterator<Item = char>, quote: char) {
+    /// Writes `text` between two `quote` characters. A character that would not read back is written as an escape.
+    fn write_text(&mut self, text: &str, quote: char) {
         self.out.push(quote);
-        for character in chars {
+        // The characters between two escapes are copied as one block.
+        let mut copied = 0;
+        for (at, character) in text.char_indices() {
+            if character != '\\' && character != quote && !unseen(character) {
+                continue;
+            }
+            self.out.push_str(&text[copied..at]);
+            copied = at + character.len_utf8();
             match character {
                 '\\' => self.out.push_str("\\\\"),
                 _ if character == quote => {
@@ -682,10 +778,10 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
                 '\x07' => self.out.push_str("\\a"),
                 '\x08' => self.out.push_str("\\b"),
                 '\0' => self.out.push_str("\\0"),
-                _ if unseen(character) => _ = write!(self.out, "\\x{:x};", character as u32),
-                _ => self.out.push(character),
+                _ => _ = write!(self.out, "\\x{:x};", character as u32),
             }
         }
+        self.out.push_str(&text[copied..]);
         self.out.push(quote);
     }
 

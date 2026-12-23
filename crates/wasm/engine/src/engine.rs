@@ -2,6 +2,9 @@
 //! code it also links modules to the runtime and calls their exports.
 
 use std::fmt;
+use std::rc::Rc;
+
+use crate::imports::Imports;
 
 /// The module that compiled code and the support module import the runtime's exports and memory from. See
 /// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
@@ -71,6 +74,10 @@ pub trait Engine: Sized + 'static {
         let _ = bytes;
         Err(EngineError::Module("this engine compiles nothing ahead of time".to_string()))
     }
+
+    /// Instantiates the runtime module with the host's `imports`. Modules that are linked to it later get the same ones, which
+    /// include `ragwort.host` / `<name>` for each of [`Imports::typed`].
+    fn instantiate(&self, runtime: &Self::Module, imports: Rc<dyn Imports<Self>>) -> Result<Self::Instance, EngineError>;
 
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
@@ -208,9 +215,12 @@ exports! {
     CollectInStep = "gc_collect_in_step" () -> I32;
     StackWindow = "gc_stack_window" () -> I32;
     AllocWindow = "gc_alloc_window" () -> I32;
+    MarkingAddr = "gc_marking_addr" () -> I32;
+    RecordsBase = "gc_records_base" () -> I32;
     StackGrow = "gc_stack_grow" (I32) -> I32;
     HeapBase = "gc_heap_base" () -> I32;
     ScratchReserve = "gc_scratch_reserve" (I32) -> I32;
+    ScratchWindow = "gc_scratch_window" () -> I32;
     StringFromScratch = "gc_string_from_scratch" (I32) -> I64;
     StringToScratch = "gc_string_to_scratch" (I64) -> I32;
     Cons = "gc_cons" (I64, I64) -> I64;
@@ -263,7 +273,7 @@ exports! {
     HostClash = "gc_host_clash" () -> I32;
     CompilerOptionsAddr = "gc_compiler_options_addr" () -> I32;
     ModuleGet = "gc_module_get" (I64, I64) -> I64;
-    Print = "gc_print" (I64, I32, I32) -> I64;
+    Print = "gc_print" (I64, I32) -> I64;
     RenderError = "gc_render_error" (I64, I32) -> I64;
     Program = "gc_program" (I64, I64) -> I64;
     ProgramCode = "gc_program_code" (I64) -> I32;

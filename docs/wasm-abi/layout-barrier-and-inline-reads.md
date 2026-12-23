@@ -37,7 +37,7 @@ Compiled code and the host read objects without calling the runtime by constants
 | `u32`, `u64`, `i64`, `f64`, `bool` | Plain data. A `bool` is 0 or 1 |
 | `private` | Data that only the runtime can use, such as the owner of a host's text |
 
-**Records.** `records` describes the areas outside the heap that a host or compiled code reads or writes in place: the stack window `window` (4.4), the bump window `alloc` (4.7), the root window `roots` (4.11), the header of a continuation record `record` (4.15), an inline table read's cell `hint_cell` (4.12), the header before a program's code `program_code` (4.20), `compiler_options` (4.20), and `host_text`, `host_object_item` and `host_object_exchange` (4.10).
+**Records.** `records` describes the areas outside the heap that a host or compiled code reads or writes in place: the stack window `window` (4.4), the bump window `alloc` (4.7), the root window `roots` (4.11), the scratch buffer's window `scratch` (5.4), the header of a continuation record `record` (4.15), an inline table read's cell `hint_cell` (4.12), the header before a program's code `program_code` (4.20), `compiler_options` (4.20), and `host_text`, `host_object_item` and `host_object_exchange` (4.10).
 
 ```json
 "roots": {
@@ -84,12 +84,12 @@ The call may be skipped when:
 
 Otherwise the call is needed: it sets the card bit and, while a major collection marks, marks the value. Their addresses stay the same until `gc_init` or `gc_reset`, so code loads them once after either. `ragwort-wasm-inline` emits this sequence (`FastPaths::write_barrier`).
 
-**Inline bump-pointer allocation.** Compiled code may allocate these pre-registered objects without calling the runtime: `Pair`, `Box`, `WasmWinder`, `WasmClosure` with up to `MAX_INLINE_UPVALUES` slots, and a mutable `Vector` or a `Struct` with up to `MAX_INLINE_ITEMS` items. It may do so when:
+**Inline bump-pointer allocation.** Compiled code and hosts may allocate these pre-registered objects without calling the runtime: `Pair`, `Box`, `WasmWinder`, `WasmClosure` with up to `MAX_INLINE_UPVALUES` slots, and a mutable `Vector` or a `Struct` with up to `MAX_INLINE_ITEMS` items. It may do so when:
 
 1. the marking flag at `gc_marking_addr()` is 0 (during `Phase::Marking`, new objects must be colored marked by the runtime); and
 2. `cursor + size <= end` in the 12-byte bump window at `gc_alloc_window()` (`ALLOC_CURSOR`, `ALLOC_END`, `ALLOC_YOUNG`, all little-endian `u32`s), where `size = 1 + fields + items` words.
 
-The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`), or for a vector or a struct to `gc_intrinsic` with `vector` or `make-struct`. `gc_init` pre-registers those six descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`, `make_vector`, `make_struct`).
+The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`), or for a vector or a struct to `gc_intrinsic` with `vector` or `make-struct`. `gc_init` pre-registers those six descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`, `make_vector`, `make_struct`), and `ragwort` does the same for a pair (`Host::cons`).
 
 A struct is made inline only if its type is a struct type object whose `struct_type.fields` word is the number of field values given. Its `struct.kind` word is the word index of the type. In any other case `make-struct` runs, and raises.
 

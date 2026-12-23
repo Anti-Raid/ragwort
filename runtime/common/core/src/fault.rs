@@ -1,4 +1,5 @@
 //! Runtime faults. See [`Fault`].
 
-// The embedder side shares the faults.
-pub use ragwort_common_shared::fault::*;
+pub use ragwort_common_types::fault::*;
+pub use ragwort_common_types::num::NumError;
+pub use ragwort_common_types::string::StrError;
