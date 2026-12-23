@@ -10,13 +10,13 @@ use std::cell::Cell;
 
 use ragwort_wasm_engine::layout::{
     HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
-    HOST_CODE_RETURNED, HOST_CODE_YIELDED, HOST_STATUS_FAULT, STATUS_BUSY, STATUS_INVALID_ARG, STATUS_NOT_INITIALIZED, STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK, STATUS_TYPE,
+    HOST_CODE_RETURNED, HOST_CODE_YIELDED, HOST_STATUS_FAULT, STATUS_BUSY, STATUS_INVALID_ARG, STATUS_NOT_INITIALIZED, STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK,
     VALUE_VALUES,
 };
 use ragwort_wasm_engine::{Access, Engine, Imports, TypedImport};
 
 use crate::host::base::{Addresses, BaseHost, Export};
-use crate::host::{Fault, Roots};
+use crate::host::{Externals, Fault, Roots};
 
 pub mod link;
 pub mod run;
@@ -29,6 +29,7 @@ pub struct Code<E: Engine> {
     /// Set once the runtime has started. The runtime runs no code before that.
     addresses: Cell<Option<Addresses>>,
     linker: Linker<E>,
+    externals: Externals,
     /// Whether an operation of `ragwort.host_code` runs. An export that compiled code calls cannot start another one.
     running: Cell<bool>,
 }
@@ -36,7 +37,7 @@ pub struct Code<E: Engine> {
 impl<E: Engine> Code<E> {
     /// Creates the state of a runtime that has linked no code. `roots` must be the one of that runtime.
     pub fn new(roots: Roots) -> Self {
-        Self { addresses: Cell::new(None), linker: Linker::new(roots), running: Cell::new(false) }
+        Self { addresses: Cell::new(None), linker: Linker::new(roots), externals: Externals::default(), running: Cell::new(false) }
     }
 
     /// Sets the addresses of the runtime, and links its support module. Must be called after `gc_init`, before the runtime loads
@@ -50,6 +51,11 @@ impl<E: Engine> Code<E> {
     /// Returns the root slots of the runtime.
     pub fn roots(&self) -> &Roots {
         self.linker.roots()
+    }
+
+    /// Returns the tables and vectors that the host keeps for the runtime.
+    pub fn externals(&self) -> &Externals {
+        &self.externals
     }
 
     /// Returns how many modules are linked that several forms share.
@@ -92,7 +98,7 @@ impl<E: Engine> Code<E> {
 
     /// Links `program`, which a compile in the runtime made, with the module `module`, and returns the closure of its body.
     fn link(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, program: u64, module: u64) -> Result<Ended, Fault> {
-        let body = u64::from(self.linker.link(runtime, addresses, program, module)?);
+        let body = u64::from(self.linker.link(runtime, addresses, &self.externals, program, module)?);
         let closure = BaseHost::new(runtime, addresses).call_value(Export::MakeClosure, &[body, 0, 0])?.word();
         Ok(Ended::Returned(closure))
     }
@@ -112,9 +118,8 @@ impl<E: Engine> Imports<E> for Code<E> {
         HOST_STATUS_FAULT
     }
 
-    /// Refuses the question: this host makes no host objects yet, so the runtime has none to ask about.
-    fn host_object(&self, _memory: &mut [u8], _op: i32, _handle: i64, _exchange: i32) -> i64 {
-        -i64::from(STATUS_TYPE)
+    fn host_object(&self, memory: &mut [u8], op: i32, handle: i64, exchange: i32) -> i64 {
+        self.externals.ask(memory, op as u32, handle as u64, exchange as u32)
     }
 
     fn host_code(&self, runtime: &mut E::Cx<'_>, op: u32, a: u64, b: u64, exchange: u32) -> i32 {

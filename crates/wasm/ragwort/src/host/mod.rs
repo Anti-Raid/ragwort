@@ -5,6 +5,7 @@
 //! - [`Host`] builds on them. It works in linear memory where it can and calls the runtime otherwise.
 //! - [`Fault`] says why an operation failed.
 //! - [`Root`] keeps a value alive across steps. [`Roots`] tracks which root slots of a runtime are taken.
+//! - [`ExternalTable`] and [`ExternalVector`] are tables and vectors whose data the host keeps. [`Externals`] holds those of a runtime.
 
 use ragwort_wasm_engine::layout::{PAIR_HEAD_OFFSET, PAIR_LENGTH_OFFSET, PAIR_TAIL_OFFSET, VALUE_NULL};
 
@@ -14,6 +15,7 @@ pub mod base;
 mod code;
 mod coroutines;
 mod errors;
+mod external;
 mod fault;
 mod load;
 mod options;
@@ -28,6 +30,9 @@ mod chunks;
 #[cfg(test)]
 #[path = "tests/errors.rs"]
 mod error_objects;
+#[cfg(test)]
+#[path = "tests/externals.rs"]
+mod externals;
 #[cfg(test)]
 #[path = "tests/host.rs"]
 mod tests;
@@ -59,6 +64,7 @@ mod vm_recorded;
 pub use code::Code;
 pub use coroutines::Resumed;
 pub use errors::{ErrorKind, TraceCall};
+pub use external::{CACHE_LIMIT, ExternalTable, ExternalValue, ExternalVector, Externals, PlainValue, Refused};
 pub use fault::Fault;
 pub use load::{LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
@@ -67,6 +73,9 @@ pub use runtime::{Runtime, Step};
 
 // `Host::cons` lists the fields of a pair in this order.
 const _: () = assert!(PAIR_HEAD_OFFSET == 8 && PAIR_TAIL_OFFSET == 16 && PAIR_LENGTH_OFFSET == 24);
+
+/// The most items of a vector that a host may allocate in linear memory: `MAX_INLINE_ITEMS` of the ABI.
+const MAX_INLINE_ITEMS: usize = 16;
 
 /// Fast host operations on a runtime instance, built on a [`BaseHost`].
 ///
@@ -116,13 +125,14 @@ const _: () = assert!(PAIR_HEAD_OFFSET == 8 && PAIR_TAIL_OFFSET == 16 && PAIR_LE
 pub struct Host<'a> {
     base: BaseHost<'a>,
     roots: &'a Roots,
+    externals: &'a Externals,
 }
 
 impl<'a> Host<'a> {
-    /// Creates a `Host` over `base`, and clears the dropped roots: see [`Host::clear_roots`]. `roots` must be the one of the
-    /// runtime of `base`.
-    pub fn new(base: BaseHost<'a>, roots: &'a Roots) -> Result<Self, Fault> {
-        let mut host = Self { base, roots };
+    /// Creates a `Host` over `base`, and clears the dropped roots: see [`Host::clear_roots`]. `roots` and `externals` must be the
+    /// ones of the runtime of `base`.
+    pub fn new(base: BaseHost<'a>, roots: &'a Roots, externals: &'a Externals) -> Result<Self, Fault> {
+        let mut host = Self { base, roots, externals };
         host.clear_roots()?;
         Ok(host)
     }
@@ -143,10 +153,10 @@ impl<'a> Host<'a> {
     pub fn cons(&mut self, head: Word, tail: Word) -> Result<GcRef<'_>, Fault> {
         let memory = self.base.view()?;
         let length = Self::length_with(GcRef::new(tail, memory))?;
-        if !self.base.has_room::<objects::Pair>(memory)? {
+        if !self.base.has_room::<objects::Pair>(memory, 0)? {
             return self.base.call_value(Export::Cons, &[head.bits(), tail.bits()]);
         }
-        self.base.allocate::<objects::Pair>(&[head.bits().to_le_bytes(), tail.bits().to_le_bytes(), length.to_le_bytes()])
+        self.base.allocate::<objects::Pair>(&[head.bits().to_le_bytes(), tail.bits().to_le_bytes(), length.to_le_bytes()], &[])
     }
 
     /// Pushes a new pair of the values at `head` and `tail`, and returns its slot. May collect.
@@ -158,6 +168,59 @@ impl<'a> Host<'a> {
         // A push never collects, so the pair is still there when it reaches the stack.
         let pair = self.cons(head, tail)?.word();
         self.base.push_args(&[pair])
+    }
+
+    /// Returns a new box that holds `value`. May collect. The box is not rooted: see [`BaseHost::call_value`].
+    ///
+    /// Calls `gc_make_box` only when [`Host::cons`] would call its export.
+    pub fn make_box(&mut self, value: Word) -> Result<GcRef<'_>, Fault> {
+        if !self.base.has_room::<objects::Box>(self.base.view()?, 0)? {
+            return self.base.call_value(Export::MakeBox, &[value.bits()]);
+        }
+        self.base.allocate::<objects::Box>(&[value.bits().to_le_bytes()], &[])
+    }
+
+    /// Pushes a new box that holds the value at `value`, and returns its slot. Otherwise like [`Host::make_box`].
+    pub fn push_box(&mut self, value: Slot) -> Result<Slot, Fault> {
+        let value = self.base.slot(value)?.word();
+        let made = self.make_box(value)?.word();
+        self.base.push_args(&[made])
+    }
+
+    /// Returns a new vector of `items`, which programs can change. May collect. The vector is not rooted: see
+    /// [`BaseHost::call_value`].
+    ///
+    /// Calls the runtime for more than 16 items, and when [`Host::cons`] would call its export.
+    pub fn make_vector(&mut self, items: &[Word]) -> Result<GcRef<'_>, Fault> {
+        if items.len() <= MAX_INLINE_ITEMS && self.base.has_room::<objects::Vector>(self.base.view()?, items.len())? {
+            return self.base.allocate::<objects::Vector>(&[], items);
+        }
+        let count = u32::try_from(items.len()).map_err(|_| Fault::OutOfMemory)?;
+        self.base.push_args(items)?;
+        // The export pops the items, also if it fails.
+        self.base.call_value(Export::Vector, &[u64::from(count)])
+    }
+
+    /// Pushes a new vector of the values at `items`, and returns its slot. Otherwise like [`Host::make_vector`].
+    ///
+    /// ```
+    /// use ragwort::host::base::Slot;
+    /// use ragwort::host::{Fault, Host};
+    ///
+    /// /// Pushes the vector `#("ada" "grace")`.
+    /// fn push_names(host: &mut Host<'_>) -> Result<Slot, Fault> {
+    ///     let ada = host.push_string("ada")?;
+    ///     let grace = host.push_string("grace")?;
+    ///     host.push_vector(&[ada, grace])
+    /// }
+    /// ```
+    pub fn push_vector(&mut self, items: &[Slot]) -> Result<Slot, Fault> {
+        let mut words = Vec::with_capacity(items.len());
+        for item in items {
+            words.push(self.base.slot(*item)?.word());
+        }
+        let vector = self.make_vector(&words)?.word();
+        self.base.push_args(&[vector])
     }
 
     /// Keeps the value at `slot` alive until the returned [`Root`] is dropped, also after the slot is popped.

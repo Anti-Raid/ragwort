@@ -1,5 +1,7 @@
 use ragwort_wasm_engine::Trap;
-use ragwort_wasm_engine::layout::{INDEX_MASK, INDEX_SHIFT, PAGE, PAIR, RECORD_WORDS, STARTS_OFFSET, VALUE_NULL};
+use ragwort_wasm_engine::layout::{
+    INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAGE, PAIR, RECORD_WORDS, STARTS_OFFSET, VALUE_NULL, VECTOR,
+};
 
 use super::*;
 use crate::host::base::objects::Pair;
@@ -57,7 +59,8 @@ fn a_pair_is_the_one_that_the_runtime_makes() {
     let addresses = Addresses::read(step.instance()).expect("the addresses");
     let mut watched = Watched { access: step.instance(), calls: Vec::new() };
     let roots = Roots::new(RootSlot::new(0));
-    let mut host = Host::new(BaseHost::new(&mut watched, addresses), &roots).expect("memory");
+    let externals = Externals::default();
+    let mut host = Host::new(BaseHost::new(&mut watched, addresses), &roots, &externals).expect("memory");
     for (index, tail) in tails.into_iter().enumerate() {
         let theirs = host.base_mut().call_value(Export::Cons, &[fixnum(7).bits(), tail.bits()]).expect("room").word();
         assert!(free_words(host.base()) >= 4, "the window has no room for the next pair");
@@ -84,7 +87,8 @@ fn pairs_live_through_collections_and_garbage_is_freed() {
     let addresses = Addresses::read(step.instance()).expect("the addresses");
     let mut watched = Watched { access: step.instance(), calls: Vec::new() };
     let roots = Roots::new(RootSlot::new(0));
-    let mut host = Host::new(BaseHost::new(&mut watched, addresses), &roots).expect("memory");
+    let externals = Externals::default();
+    let mut host = Host::new(BaseHost::new(&mut watched, addresses), &roots, &externals).expect("memory");
     let list = host.base().stack_top().expect("the top");
     host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)]).expect("room");
     for number in 0..KEPT {
@@ -287,12 +291,13 @@ fn a_root_past_the_budget_fails_and_takes_no_slot() {
 fn a_root_of_another_runtime_is_refused() {
     let mut runtime = runtime(4 << 20);
     let theirs = Roots::new(RootSlot::new(0));
+    let externals = Externals::default();
     let mut step = runtime.step().expect("a step");
     let mut host = step.host().expect("memory");
     let number = host.base_mut().push_args(&[fixnum(3)]).expect("room");
     let ours = host.root_slot(number).expect("room");
     let addresses = Addresses::read(step.instance()).expect("the addresses");
-    let mut host = Host::new(BaseHost::new(step.instance(), addresses), &theirs).expect("memory");
+    let mut host = Host::new(BaseHost::new(step.instance(), addresses), &theirs, &externals).expect("memory");
     assert_eq!(host.read_root(&ours).err(), Some(Fault::WrongType));
     assert_eq!(host.push_root(&ours), Err(Fault::WrongType));
 }
@@ -321,7 +326,7 @@ impl Plain {
 
     fn cons(&mut self) -> Result<Word, Fault> {
         let addresses = Addresses::for_tests(Self::WINDOW, Self::MARKING, Self::RECORDS, Self::HEAP);
-        Host::new(BaseHost::new(self, addresses), &Roots::new(RootSlot::new(0)))?.cons(fixnum(1), fixnum(2)).map(GcRef::word)
+        Host::new(BaseHost::new(self, addresses), &Roots::new(RootSlot::new(0)), &Externals::default())?.cons(fixnum(1), fixnum(2)).map(GcRef::word)
     }
 
     fn word(&self, address: u32) -> u64 {
@@ -360,11 +365,12 @@ fn a_root_that_could_not_be_cleared_is_cleared_later() {
     plain.write(0, &TABLE.to_le_bytes()).expect("memory");
     plain.write(TABLE, &fixnum(1).bits().to_le_bytes()).expect("memory");
     let roots = Roots::new(RootSlot::new(0));
+    let externals = Externals::default();
     drop(roots.take(1).expect("a slot"));
     // The table is empty, so there is no slot to clear.
-    assert_eq!(Host::new(BaseHost::new(&mut plain, addresses), &roots).err(), Some(Fault::OutOfRange));
+    assert_eq!(Host::new(BaseHost::new(&mut plain, addresses), &roots, &externals).err(), Some(Fault::OutOfRange));
     plain.write(4, &1u32.to_le_bytes()).expect("memory");
-    assert!(Host::new(BaseHost::new(&mut plain, addresses), &roots).is_ok());
+    assert!(Host::new(BaseHost::new(&mut plain, addresses), &roots, &externals).is_ok());
     assert_eq!(plain.word(TABLE), VALUE_NULL);
 }
 
@@ -419,8 +425,8 @@ fn an_allocation_without_room_is_a_fault_and_changes_nothing() {
         let before = plain.memory.clone();
         let addresses = Addresses::for_tests(Plain::WINDOW, Plain::MARKING, Plain::RECORDS, Plain::HEAP);
         let mut host = BaseHost::new(plain, addresses);
-        assert_eq!(host.has_room::<Pair>(host.view().expect("memory")), Ok(false));
-        assert_eq!(host.allocate::<Pair>(&[[1; 8]; 3]).err(), Some(Fault::Malformed));
+        assert_eq!(host.has_room::<Pair>(host.view().expect("memory"), 0), Ok(false));
+        assert_eq!(host.allocate::<Pair>(&[[1; 8]; 3], &[]).err(), Some(Fault::Malformed));
         assert!(plain.memory == before);
     }
 }
@@ -434,4 +440,119 @@ fn a_broken_window_is_a_fault_and_changes_nothing() {
         assert_eq!(plain.cons(), Err(Fault::Malformed));
         assert!(plain.memory == before);
     }
+}
+
+/// Returns the items of the vector `value`.
+fn items(value: GcRef<'_>) -> Vec<Word> {
+    let vector = value.view_cells::<objects::Vector>().expect("sound memory").expect("a vector");
+    let mut items = Vec::new();
+    for index in 0..vector.len() {
+        items.push(vector.item(index).expect("an item").word());
+    }
+    items
+}
+
+#[test]
+fn boxes_and_vectors_are_the_ones_that_the_runtime_makes() {
+    let mut runtime = runtime(16 << 20);
+    let mut step = runtime.step().expect("a step");
+    let addresses = Addresses::read(step.instance()).expect("the addresses");
+    let mut watched = Watched { access: step.instance(), calls: Vec::new() };
+    let roots = Roots::new(RootSlot::new(0));
+    let externals = Externals::default();
+    let mut host = Host::new(BaseHost::new(&mut watched, addresses), &roots, &externals).expect("memory");
+    let top = host.base().stack_top();
+    let heap = host.base_mut().call(Export::HeapBase, &[]).expect("a running runtime");
+    let words: Vec<Word> = (0..1_000).map(fixnum).collect();
+    for count in [0, 1, 2, 15, 16, 17, 1_000] {
+        let words = &words[..count];
+        host.base_mut().push_args(words).expect("room");
+        let theirs = host.base_mut().call_value(Export::Vector, &[count as u64]).expect("room").word();
+        let theirs = host.base_mut().push_args(&[theirs]).expect("room");
+        let before = host.base().view_record::<records::Alloc>().expect("the window");
+        let (cursor, young, room) = (before.cursor(), before.young(), before.end() - before.cursor());
+        let ours = host.make_vector(words).expect("room").word();
+        assert_eq!(items(host.base().value(ours).expect("memory")), words);
+        let theirs = host.base().slot(theirs).expect("the vector").word();
+        assert_eq!(items(host.base().value(theirs).expect("memory")), words);
+        assert_eq!(header(&host, heap, ours), header(&host, heap, theirs));
+        if count <= MAX_INLINE_ITEMS && room > count as u32 {
+            let after = host.base().view_record::<records::Alloc>().expect("the window");
+            let size = count as u32 + 1;
+            assert_eq!((after.cursor(), after.young()), (cursor + size, young + 8 * size));
+        }
+        host.base_mut().pop_args(1).expect("the vector");
+    }
+    let theirs = host.base_mut().call_value(Export::MakeBox, &[fixnum(7).bits()]).expect("room").word();
+    host.base_mut().push_args(&[theirs]).expect("room");
+    let ours = host.make_box(fixnum(7)).expect("room").word();
+    for made in [theirs, ours] {
+        let made = host.base().value(made).expect("memory").view_cells::<objects::Box>().expect("sound memory").expect("a box");
+        assert_eq!(made.value().word(), fixnum(7));
+    }
+    host.base_mut().pop_args(1).expect("the box");
+    assert_eq!(host.base().stack_top(), top);
+    let made_by_hosts = watched.calls.iter().filter(|export| **export == Export::Vector).count();
+    assert!((9..=14).contains(&made_by_hosts), "{made_by_hosts} calls for 7 vectors of the test and 2 long ones");
+}
+
+/// Returns the header word of the object `word`, in a heap that starts at `heap`.
+fn header(host: &Host<'_>, heap: u64, word: Word) -> u64 {
+    host.base().view().expect("memory").word(heap + 8 * (word.bits() >> INDEX_SHIFT & INDEX_MASK)).expect("the header")
+}
+
+#[test]
+fn boxes_and_vectors_keep_what_they_hold_through_collections() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let text = host.push_string("a text that is too long to be inline").expect("room");
+    let boxed = host.push_box(text).expect("room");
+    let short = host.push_vector(&[text, boxed]).expect("room");
+    let long = host.push_vector(&[short; 40]).expect("room");
+    assert_eq!(long, text.above(3));
+    assert_eq!(host.push_box(text.above(4)), Err(Fault::OutOfRange));
+    assert_eq!(host.push_vector(&[text, text.above(4)]), Err(Fault::OutOfRange));
+    // Garbage of several times the heap.
+    for _ in 0..50_000 {
+        host.push_vector(&[text; 16]).expect("room");
+        host.push_vector(&[boxed; 17]).expect("room");
+        host.push_box(short).expect("room");
+        host.base_mut().pop_args(3).expect("three values");
+    }
+    host.base_mut().call_status(Export::CollectInStep, &[]).expect("a collection");
+    let word_at = [text, boxed, short].map(|slot| host.base().slot(slot).expect("a value").word());
+    assert_eq!(items(host.base().slot(long).expect("a vector")), [word_at[2]; 40]);
+    assert_eq!(items(host.base().slot(short).expect("a vector")), word_at[..2]);
+    let boxed = host.base().slot(boxed).expect("a box").view_cells::<objects::Box>().expect("sound memory").expect("a box");
+    assert_eq!(boxed.value().word(), word_at[0]);
+    assert_eq!(host.read_string(text), Ok("a text that is too long to be inline".to_string()));
+}
+
+#[test]
+fn a_vector_that_does_not_fit_fails_and_leaves_the_stack_alone() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let top = host.base().stack_top();
+    let words = vec![fixnum(1); 450_000];
+    assert_eq!(host.make_vector(&words).err(), Some(Fault::OutOfMemory));
+    assert_eq!(host.base().stack_top(), top);
+    assert_eq!(items(host.make_vector(&words[..100]).expect("room")).len(), 100);
+}
+
+#[test]
+fn a_vector_is_written_where_the_window_is() {
+    let addresses = Addresses::for_tests(Plain::WINDOW, Plain::MARKING, Plain::RECORDS, Plain::HEAP);
+    let mut plain = Plain::new(8, 11);
+    let mut host = BaseHost::new(&mut plain, addresses);
+    assert_eq!(host.has_room::<objects::Vector>(host.view().expect("memory"), 3), Ok(false));
+    assert_eq!(host.allocate::<objects::Vector>(&[], &[fixnum(1); 3]).err(), Some(Fault::Malformed));
+    let vector = host.allocate::<objects::Vector>(&[], &[fixnum(5), fixnum(6)]).expect("room").word();
+    assert_eq!(vector.bits(), 8 << INDEX_SHIFT | VECTOR.reference_bits());
+    let object = Plain::HEAP + 64;
+    assert_eq!(plain.word(object), u64::from(VECTOR.number) | 2 << LENGTH_SHIFT);
+    assert_eq!([plain.word(object + 8), plain.word(object + 16)], [fixnum(5).bits(), fixnum(6).bits()]);
+    assert_eq!(plain.word(Plain::WINDOW), 11 << 32 | 11);
+    assert_eq!(plain.word(Plain::WINDOW + 8), 124);
 }

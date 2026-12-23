@@ -226,7 +226,9 @@ exports! {
     Cons = "gc_cons" (I64, I64) -> I64;
     Car = "gc_car" (I64) -> I64;
     Cdr = "gc_cdr" (I64) -> I64;
+    MakeBox = "gc_make_box" (I64) -> I64;
     MakeVector = "gc_make_vector" (I32, I64) -> I64;
+    Vector = "gch_vector" (I32) -> I64;
     VectorLen = "gc_vector_len" (I64) -> I32;
     VectorRef = "gc_vector_ref" (I64, I32) -> I64;
     VectorSet = "gc_vector_set" (I64, I32, I64) -> I32;

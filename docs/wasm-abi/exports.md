@@ -13,6 +13,8 @@ by the facts of the layout JSON (4.14).
 can load and run programs without. A host passes the exports of `compiled code` through when it instantiates a
 compiled module, and needs to know nothing more about them. The exception is `gc_intrinsic`, which a host may call too.
 
+The prefix `gch_` marks an export that exists only for hosts, in place of an intrinsic call: `gch_vector`.
+
 ### 5.1 Lifecycle & Arena Statistics
 
 | Function | Signature | Called by | Description |
@@ -97,6 +99,7 @@ The kind and the type number of a value are read from its bits (4.14).
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
 | `gc_make_vector` | `(len: u32, fill: u64) -> u64` | host | Allocates a mutable vector of `len` slots initialized to `fill`. Spends `len` work units. |
+| `gch_vector` | `(count: u32) -> u64` | host | Makes a mutable vector of the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them, also on a failure. Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, if fewer slots are in use. |
 | `gc_vector_len` | `(vec: u64) -> i32` | both | Returns length of a mutable or immutable vector. |
 | `gc_vector_ref` | `(vec: u64, index: u32) -> u64` | both | Reads element `index` of a mutable or immutable vector. |
 | `gc_vector_set` | `(vec: u64, index: u32, val: u64) -> i32` | both | Writes `val` at `index` of a mutable vector (`-ERR_IMMUTABLE` if frozen). |
@@ -144,7 +147,7 @@ arithmetic itself runs through `gc_intrinsic` (5.20).
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_make_box` | `(val: u64) -> u64` | compiled code | Allocates a mutable 1-slot box (`objects::Box`) initialized to `val`. |
+| `gc_make_box` | `(val: u64) -> u64` | both | Allocates a mutable 1-slot box (`objects::Box`) initialized to `val`. |
 | `gc_box_get` | `(b: u64) -> u64` | compiled code | Reads the value inside `b`. |
 | `gc_box_set` | `(b: u64, val: u64) -> i32` | compiled code | Overwrites the value inside `b`. |
 | `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | both | Allocates a `WasmClosure` with table index `func_idx`, encoded `arity`, and `upvalues` GC-traced slots initialized to `NULL`. |

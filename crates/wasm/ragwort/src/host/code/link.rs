@@ -10,7 +10,7 @@ use ragwort_wasm_engine::layout::{
 };
 
 use crate::host::base::{Addresses, BaseHost, Export};
-use crate::host::{Fault, Host, Root, Roots};
+use crate::host::{Externals, Fault, Host, Root, Roots};
 
 /// The modules that a runtime made, linked into it.
 pub struct Linker<E: Engine> {
@@ -72,7 +72,9 @@ impl<E: Engine> Linker<E> {
     }
 
     /// Links `program` with the module `module`, and returns the table slot of its body.
-    pub fn link(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, program: u64, module: u64) -> Result<u32, Fault> {
+    pub fn link(
+        &self, runtime: &mut E::Cx<'_>, addresses: Addresses, externals: &Externals, program: u64, module: u64,
+    ) -> Result<u32, Fault> {
         let mut host = BaseHost::new(runtime, addresses);
         // The next call that uses the scratch buffer overwrites the code, so it is copied before that.
         let len = host.call_status(Export::ProgramCode, &[program])?;
@@ -80,7 +82,7 @@ impl<E: Engine> Linker<E> {
         let header = Header::read(copied)?;
         let bytes = copied.get(PROGRAM_CODE_BYTES as usize..).ok_or(Fault::Malformed)?.to_vec();
         let vector = host.call_value(Export::Program, &[program, module])?.word();
-        let mut host = Host::new(host, &self.roots)?;
+        let mut host = Host::new(host, &self.roots, externals)?;
         let slot = host.base_mut().push_args(&[vector])?;
         let vector = host.root_slot(slot)?;
         host.base_mut().pop_args(1)?;

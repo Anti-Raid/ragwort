@@ -119,6 +119,14 @@ pub fn intrinsic(op: u32, count: u32) -> u64 {
     })
 }
 
+/// Makes a mutable vector of the top `count` slots below `sp`, deepest first, and pops them as [`intrinsic`] does. A failure is not
+/// noted for the next raise, since no program called this.
+pub fn vector(count: u32) -> u64 {
+    let made = intrinsic(u32::from(Intrinsic::MakeVectorOf.to_u16()), count);
+    forget_failure();
+    made
+}
+
 /// Reports `fault` as the failure of a runtime call, for the last-error word and [`take_origin`], as a failed intrinsic does.
 pub(crate) fn report_fault(fault: Fault) {
     LAST_ORIGIN.with(|last| *last.borrow_mut() = None);

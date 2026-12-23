@@ -5,7 +5,7 @@ use std::fmt;
 
 use ragwort_wasm_engine::layout::{
     ALLOC_CURSOR, ALLOC_YOUNG, ERROR_SENTINEL, FIXNUM_MASK, INDEX_SHIFT, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT,
-    INLINE_STRING_TAG, PAGE, RECORD_WORDS, STARTS_OFFSET, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
+    INLINE_STRING_TAG, LENGTH_SHIFT, PAGE, RECORD_WORDS, STARTS_OFFSET, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
     STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_SP,
 };
 use ragwort_wasm_engine::{Access, Export, Trap, TrapKind};
@@ -453,41 +453,46 @@ impl<'a> BaseHost<'a> {
         Ok(GcRef::new(word, self.view()?))
     }
 
-    /// Returns whether [`BaseHost::allocate`] can make a `T` without items. It cannot while a major collection marks, or if the
+    /// Returns whether [`BaseHost::allocate`] can make a `T` with `items` items. It cannot while a major collection marks, or if the
     /// allocation window has no room: the caller then calls the export that makes a `T`.
     ///
     /// `memory` must be the current [`BaseHost::view`] of this host.
-    pub fn has_room<T: InlineObj>(&self, memory: MemoryView<'_>) -> Result<bool, Fault> {
-        Ok(Self::room::<T>(memory, &self.addresses)?.is_some())
+    pub fn has_room<T: InlineObj>(&self, memory: MemoryView<'_>, items: usize) -> Result<bool, Fault> {
+        Ok(Self::room::<T>(memory, &self.addresses, items)?.is_some())
     }
 
-    /// Returns the allocation window, and the cursor after a new `T`, if there is room for one.
-    fn room<'h, T: InlineObj>(memory: MemoryView<'h>, addresses: &Addresses) -> Result<Option<(RecordView<'h, records::Alloc>, u32)>, Fault> {
+    /// Returns the allocation window, and the cursor after a new `T` with `items` items, if there is room for one.
+    fn room<'h, T: InlineObj>(
+        memory: MemoryView<'h>, addresses: &Addresses, items: usize,
+    ) -> Result<Option<(RecordView<'h, records::Alloc>, u32)>, Fault> {
         let [ty, ..] = T::TYPES else { return Ok(None) };
         if memory.word(u64::from(addresses.marking))? != 0 {
             return Ok(None);
         }
         let window = RecordView::<records::Alloc>::read(memory, addresses.alloc_window)?;
-        let next = window.cursor().checked_add(ty.items_offset / 8).ok_or(Fault::Malformed)?;
+        let items = u32::try_from(items).map_err(|_| Fault::Malformed)?;
+        let size = items.checked_add(ty.items_offset / 8).ok_or(Fault::Malformed)?;
+        let next = window.cursor().checked_add(size).ok_or(Fault::Malformed)?;
         if next > window.end() {
             return Ok(None);
         }
         Ok(Some((window, next)))
     }
 
-    /// Allocates a `T` with `fields` and no items from the bump window, without calling the runtime. Fails with
+    /// Allocates a `T` with `fields` and `items` from the bump window, without calling the runtime. Fails with
     /// [`Fault::Malformed`], and changes nothing, if [`BaseHost::has_room`] is false. The object is not rooted. See
     /// `docs/wasm-abi/layout-barrier-and-inline-reads.md`, "Inline bump-pointer allocation".
     ///
-    /// `T` must be one of the types that the document lists, and `fields` must be what the runtime would store.
-    pub fn allocate<T: InlineObj>(&mut self, fields: &T::Fields) -> Result<GcRef<'_>, Fault> {
+    /// `T` must be one of the types that the document lists, with no more items than it allows, and `fields` must be what the runtime
+    /// would store.
+    pub fn allocate<T: InlineObj>(&mut self, fields: &T::Fields, items: &[Word]) -> Result<GcRef<'_>, Fault> {
         let [ty, ..] = T::TYPES else { return Err(Fault::Malformed) };
         let fields = fields.as_ref().as_flattened();
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
         let view = MemoryView::new(memory, self.addresses.heap_base);
-        let (window, next) = Self::room::<T>(view, &self.addresses)?.ok_or(Fault::Malformed)?;
+        let (window, next) = Self::room::<T>(view, &self.addresses, items.len())?.ok_or(Fault::Malformed)?;
         let at = window.cursor();
-        let young = window.young().wrapping_add(ty.items_offset);
+        let young = window.young().wrapping_add((next - at) * 8);
         let index = u64::from(at);
         let starts_word = index / PAGE * RECORD_WORDS + STARTS_OFFSET + index % PAGE / 64;
         let starts_address = u64::from(self.addresses.page_records) + 8 * starts_word;
@@ -497,14 +502,21 @@ impl<'a> BaseHost<'a> {
         let object = u64::from(self.addresses.heap_base) + 8 * index;
         let window_address = u64::from(self.addresses.alloc_window);
         Self::store(memory, object + 8, fields)?;
-        Self::store(memory, object, &u64::from(ty.number).to_le_bytes())?;
+        let mut address = object + u64::from(ty.items_offset);
+        for item in items {
+            Self::store(memory, address, &item.0)?;
+            address += 8;
+        }
+        let header = u64::from(ty.number) | (items.len() as u64) << LENGTH_SHIFT;
+        Self::store(memory, object, &header.to_le_bytes())?;
         Self::store(memory, starts_address, &starts.to_le_bytes())?;
         Self::store(memory, window_address + u64::from(ALLOC_YOUNG), &young.to_le_bytes())?;
         Self::store(memory, window_address + u64::from(ALLOC_CURSOR), &next.to_le_bytes())?;
         Ok(GcRef::new(Word::from_bits(index << INDEX_SHIFT | ty.reference_bits()), MemoryView::new(memory, self.addresses.heap_base)))
     }
 
-    fn store(memory: &mut [u8], address: u64, bytes: &[u8]) -> Result<(), Fault> {
+    /// Writes `bytes` to `memory` at `address`.
+    pub fn store(memory: &mut [u8], address: u64, bytes: &[u8]) -> Result<(), Fault> {
         let start = usize::try_from(address).map_err(|_| Fault::Malformed)?;
         let target = memory.get_mut(start..).and_then(|rest| rest.get_mut(..bytes.len())).ok_or(Fault::Malformed)?;
         target.copy_from_slice(bytes);

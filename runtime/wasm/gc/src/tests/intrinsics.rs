@@ -6,7 +6,7 @@ use ragwort_common_intrinsics::Intrinsic;
 
 use crate::test_ops::*;
 use crate::abi::*;
-use crate::{ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};
+use crate::{ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};
 
 fn fix(n: i64) -> u64 {
     Value::fixnum(n).expect("fixnum").to_bits()
@@ -366,4 +366,40 @@ fn a_call_that_runs_out_of_memory_pays_for_the_collection_of_its_second_try() {
     assert_eq!(call("make-vector", &[fix(i64::from(len)), fix(0)]), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     gc_reset();
+}
+
+#[test]
+fn a_vector_of_the_slots_on_the_stack_blames_nothing() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert_eq!(gc_set_work(u64::MAX / 4), OK);
+    assert!(crate::coroutines::push(fix(7)) >= 0);
+    for number in 0..20 {
+        assert!(crate::coroutines::push(fix(number)) >= 0);
+    }
+    let vector = gch_vector(20);
+    assert_eq!((gc_vector_len(vector), crate::coroutines::depth()), (20, 1));
+    for index in 0..20 {
+        assert_eq!(gc_vector_ref(vector, index as u32), fix(index));
+    }
+    assert_eq!(gc_vector_len(gch_vector(0)), 0);
+    // More slots than there are: the stack stays as it is.
+    assert_eq!((gch_vector(2), crate::last_error()), (ERROR_SENTINEL, ERR_OUT_OF_BOUNDS as u32));
+    assert_eq!(crate::coroutines::depth(), 1);
+    // Vectors that the stack keeps, until memory runs out. The failure pops the items, and is not kept for a later raise.
+    let mut kept = 1;
+    loop {
+        for number in 0..1_000 {
+            assert!(crate::coroutines::push(fix(number)) >= 0);
+        }
+        let vector = gch_vector(1_000);
+        if vector == ERROR_SENTINEL {
+            break;
+        }
+        assert!(crate::coroutines::push(vector) >= 0);
+        kept += 1;
+    }
+    assert_eq!(crate::last_error(), ERR_OUT_OF_MEMORY as u32);
+    assert!(kept > 300, "{kept}");
+    assert_eq!((gc_last_fault(), crate::coroutines::depth()), (-1, kept));
 }

@@ -76,16 +76,23 @@ impl<E: Engine> Runtime<E> {
     /// Starts a step, which lasts until the returned [`Step`] is dropped. Objects never move inside a step.
     pub fn step(&mut self) -> Result<Step<'_, E>, Fault> {
         let mut host = BaseHost::new(&mut self.instance, self.addresses);
+        self.code.externals().clear(&mut host)?;
         host.call_status(Export::BeginStep, &[])?;
         let bottom = host.stack_top()?;
         Ok(Step { runtime: self, bottom })
     }
 
-    /// Runs a full collection. The values of dropped [`Root`](crate::host::Root)s are freed too.
+    /// Runs a full collection. The values of dropped [`Root`](crate::host::Root)s are freed too. Drops the host's tables and vectors
+    /// that were collected.
     pub fn collect(&mut self) -> Result<(), Fault> {
-        let mut host = Host::new(BaseHost::new(&mut self.instance, self.addresses), self.code.roots())?;
+        let mut host = Host::new(BaseHost::new(&mut self.instance, self.addresses), self.code.roots(), self.code.externals())?;
         host.base_mut().call_status(Export::Collect, &[])?;
-        Ok(())
+        host.clear_externals()
+    }
+
+    /// Returns how many tables and vectors the host keeps for the runtime.
+    pub fn externals(&self) -> usize {
+        self.code.externals().live()
     }
 
     /// Returns how many modules are linked that loads made.
@@ -105,7 +112,7 @@ impl<E: Engine> Step<'_, E> {
     /// Returns the host's operations on the runtime. What one `Host` pushed is still there for the next one.
     pub fn host(&mut self) -> Result<Host<'_>, Fault> {
         let Runtime { instance, addresses, code } = &mut *self.runtime;
-        Host::new(BaseHost::new(instance, *addresses), code.roots())
+        Host::new(BaseHost::new(instance, *addresses), code.roots(), code.externals())
     }
 
     /// Returns the engine's instance, for exports that [`BaseHost`] does not cover.

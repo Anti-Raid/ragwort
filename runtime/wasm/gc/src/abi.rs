@@ -181,6 +181,7 @@ exports! {
     fn gc_car(pair: value) -> value = crate::collections::car;
     fn gc_cdr(pair: value) -> value = crate::collections::cdr;
     fn gc_make_vector(len: u32, fill: value) -> value = crate::collections::make_vector;
+    fn gch_vector(count: u32) -> value = crate::intrinsics::vector;
     fn gc_program(program: value, module: value) -> value = crate::modules::program;
     fn gc_program_code(program: value) -> i32 = crate::modules::program_code;
     fn gc_program_linked(program: value, link: u32) -> i32 = crate::modules::program_linked;
