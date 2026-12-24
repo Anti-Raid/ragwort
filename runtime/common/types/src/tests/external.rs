@@ -16,7 +16,7 @@ fn a_reference_holds_a_kind_and_a_number() {
     let mut arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
         let externals = ExternalRefs::new(mc);
-        let made = externals.make(3, u64::MAX).unwrap();
+        let made = externals.make(3, u32::MAX).unwrap();
         assert_eq!((ExternalRef::of(made.value(mc)), ExternalRef::of(Value::NULL)), (Some(made), None));
         mc.set_root(0, made.value(mc));
     });
@@ -24,7 +24,7 @@ fn a_reference_holds_a_kind_and_a_number() {
     arena.collect();
     arena.mutate(|mc| {
         let made = ExternalRef::of(mc.root(0)).unwrap();
-        assert_eq!((made.kind(mc), made.number(mc)), (3, u64::MAX));
+        assert_eq!((made.kind(mc), made.number(mc)), (3, u32::MAX));
     });
 }
 

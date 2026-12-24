@@ -51,12 +51,16 @@ fn an_external_id_holds_a_kind_and_a_number() {
     let mut runtime = runtime(4 << 20);
     let mut step = runtime.step().unwrap();
     let mut host = step.host().unwrap();
-    for (kind, number) in [(0, 0), (1, 0), (7, 12), ((1 << 31) - 1, u64::MAX)] {
+    for (kind, number) in [(0, 0), (1, 0), (7, 12), ((1 << 14) - 1, u32::MAX)] {
         let slot = host.push_external_id(kind, number).unwrap();
         assert_eq!(host.read_external_id(slot), Ok((kind, number)));
         assert_eq!(host.read_external::<String>(slot).err(), Some(Fault::WrongType));
     }
-    assert_eq!(host.push_external_id(1 << 31, 0), Err(Fault::OutOfRange));
+    // The index 0 is in use, so only the kind is wrong.
+    host.push_external(Rc::new(1_u32)).unwrap();
+    for kind in [1 << 14, 1 << 15, 1 << 31] {
+        assert_eq!(host.push_external_id(kind, 0), Err(Fault::OutOfRange));
+    }
 }
 
 /// A value lives as long as an external of it can be reached, through collections that move the external too.
@@ -442,5 +446,28 @@ fn an_external_made_while_a_collection_marks_keeps_its_index() {
             let slot = host.push_root(root).unwrap();
             assert_eq!(host.read_external::<Counted>(slot).unwrap().number, number);
         }
+    }
+}
+
+/// An external is one word, the header, whether the host writes it or the export makes it.
+#[test]
+fn an_external_takes_one_word() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().unwrap();
+    let mut host = step.host().unwrap();
+    let host = host.base_mut();
+    let before = host.view_record::<records::Alloc>().unwrap();
+    let (cursor, end, young) = (before.cursor(), before.end(), before.young());
+    assert!(end - cursor >= 2, "the window has no room");
+    let ours = host.make_external(5, 6).unwrap().word();
+    let theirs = host.call_value(Export::MakeExternal, &[5, 6]).unwrap().word();
+    for made in [ours, theirs] {
+        let external = host.value(made).unwrap().view_cells::<objects::External>().unwrap().unwrap();
+        assert_eq!((external.kind(), external.number()), (5, 6));
+    }
+    let after = host.view_record::<records::Alloc>().unwrap();
+    // The stress runtime collects in the call.
+    if after.young() > young {
+        assert_eq!((after.cursor(), after.young()), (cursor + 2, young + 16));
     }
 }

@@ -12,7 +12,7 @@ All Ragwort values cross the ABI as raw 64-bit `Value` bit patterns (`u64` / Was
 - Object references have low tag `0b0001`, a 16-bit type tag, and a non-zero word index into the arena.
 - **`ERROR_SENTINEL = 1` (`0x0000_0000_0000_0001`)**: Impossible `Value` bit pattern (object tag with word index `0`). Returned by `-> u64` functions on error.
 
-In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `limit` and the `number` of `gc_make_external`, which are plain numbers. `src/abi.rs` declares each export once, and a value parameter there has the kind `value`: a collection inside the call (4.2) keeps it alive.
+In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `limit`, which is a plain number. `src/abi.rs` declares each export once, and a value parameter there has the kind `value`: a collection inside the call (4.2) keeps it alive.
 
 ### Return conventions
 

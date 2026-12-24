@@ -34,7 +34,7 @@ impl Access for Watched<'_> {
 }
 
 /// Returns the head, tail and length of the pair `value`.
-fn parts(value: GcRef<'_>) -> (Word, Word, u64) {
+fn parts(value: GcRef<'_>) -> (Word, Word, u32) {
     let pair = value.view_cells::<Pair>().expect("sound memory").expect("a pair");
     (pair.head().word(), pair.tail().word(), pair.length())
 }
@@ -63,7 +63,7 @@ fn a_pair_is_the_one_that_the_runtime_makes() {
     let mut host = Host::new(BaseHost::new(&mut watched, addresses), &roots, &externals).expect("memory");
     for (index, tail) in tails.into_iter().enumerate() {
         let theirs = host.base_mut().call_value(Export::Cons, &[fixnum(7).bits(), tail.bits()]).expect("room").word();
-        assert!(free_words(host.base()) >= 4, "the window has no room for the next pair");
+        assert!(free_words(host.base()) >= 3, "the window has no room for the next pair");
         let before = host.base().view_record::<records::Alloc>().expect("the window");
         let (cursor, young) = (before.cursor(), before.young());
         let ours = host.cons(fixnum(7), tail).expect("room").word();
@@ -72,7 +72,7 @@ fn a_pair_is_the_one_that_the_runtime_makes() {
         assert_eq!(theirs.2, [1, 0, 0, 4, 0][index]);
         let after = host.base().view_record::<records::Alloc>().expect("the window");
         assert_eq!((ours.bits() >> INDEX_SHIFT & INDEX_MASK) as u32, cursor);
-        assert_eq!((after.cursor(), after.young()), (cursor + 4, young + 32));
+        assert_eq!((after.cursor(), after.young()), (cursor + 3, young + 24));
     }
     assert_eq!(watched.calls, [Export::Cons; 5], "only the test calls the export");
 }
@@ -110,7 +110,7 @@ fn pairs_live_through_collections_and_garbage_is_freed() {
     let mut rest = host.base().slot(list).expect("the list");
     for number in (0..KEPT).rev() {
         let (inner, tail, length) = parts(rest);
-        assert_eq!(length, u64::from(number) + 1);
+        assert_eq!(length, number + 1);
         let inner = parts(host.base().value(inner).expect("memory"));
         assert_eq!(inner, (fixnum(i64::from(number)), Word::from_bits(VALUE_NULL), 1));
         rest = host.base().value(tail).expect("memory");
@@ -377,19 +377,19 @@ fn a_root_that_could_not_be_cleared_is_cleared_later() {
 #[test]
 fn a_pair_is_written_where_the_window_is() {
     // The first word of the heap, the last that fits into a page, and one in the middle of the third page.
-    for at in [0, PAGE as u32 - 4, 2 * PAGE as u32 + 200] {
-        let mut plain = Plain::new(at, at + 4);
+    for at in [0, PAGE as u32 - 3, 2 * PAGE as u32 + 200] {
+        let mut plain = Plain::new(at, at + 3);
         let pair = plain.cons().expect("room");
         assert_eq!(pair.bits(), u64::from(at) << INDEX_SHIFT | PAIR.reference_bits());
         assert!(plain.calls.is_empty());
         let object = Plain::HEAP + 8 * at;
         assert_eq!(plain.word(object), u64::from(PAIR.number));
-        assert_eq!([plain.word(object + 8), plain.word(object + 16), plain.word(object + 24)], [fixnum(1).bits(), fixnum(2).bits(), 0]);
+        assert_eq!([plain.word(object + 8), plain.word(object + 16)], [fixnum(1).bits(), fixnum(2).bits()]);
         let page = at / PAGE as u32;
         let starts = Plain::RECORDS + 8 * (page * RECORD_WORDS as u32 + STARTS_OFFSET as u32 + at % PAGE as u32 / 64);
         assert_eq!(plain.word(starts), 1 << (at % 64));
-        assert_eq!(plain.word(Plain::WINDOW), u64::from(at + 4) << 32 | u64::from(at + 4));
-        assert_eq!(plain.word(Plain::WINDOW + 8), 132);
+        assert_eq!(plain.word(Plain::WINDOW), u64::from(at + 3) << 32 | u64::from(at + 3));
+        assert_eq!(plain.word(Plain::WINDOW + 8), 124);
     }
 }
 
@@ -403,8 +403,8 @@ fn a_pair_keeps_the_start_bits_of_its_neighbours() {
 
 #[test]
 fn the_export_makes_the_pair_when_memory_cannot() {
-    // Three free words, none, and a marking collection.
-    let mut full = Plain::new(4, 7);
+    // Two free words, none, and a marking collection.
+    let mut full = Plain::new(4, 6);
     let mut empty = Plain::new(0, 0);
     let mut marking = Plain::new(4, 100);
     marking.write(Plain::MARKING, &1u64.to_le_bytes()).expect("memory");
@@ -418,7 +418,7 @@ fn the_export_makes_the_pair_when_memory_cannot() {
 
 #[test]
 fn an_allocation_without_room_is_a_fault_and_changes_nothing() {
-    let mut full = Plain::new(4, 7);
+    let mut full = Plain::new(4, 6);
     let mut marking = Plain::new(4, 100);
     marking.write(Plain::MARKING, &1u64.to_le_bytes()).expect("memory");
     for plain in [&mut full, &mut marking] {
@@ -426,7 +426,7 @@ fn an_allocation_without_room_is_a_fault_and_changes_nothing() {
         let addresses = Addresses::for_tests(Plain::WINDOW, Plain::MARKING, Plain::RECORDS, Plain::HEAP);
         let mut host = BaseHost::new(plain, addresses);
         assert_eq!(host.has_room::<Pair>(host.view().expect("memory"), 0), Ok(false));
-        assert_eq!(host.allocate::<Pair>(&[[1; 8]; 3], &[]).err(), Some(Fault::Malformed));
+        assert_eq!(host.allocate::<Pair>([1], &[[1; 8]; 2], &[]).err(), Some(Fault::Malformed));
         assert!(plain.memory == before);
     }
 }
@@ -547,8 +547,8 @@ fn a_vector_is_written_where_the_window_is() {
     let mut plain = Plain::new(8, 11);
     let mut host = BaseHost::new(&mut plain, addresses);
     assert_eq!(host.has_room::<objects::Vector>(host.view().expect("memory"), 3), Ok(false));
-    assert_eq!(host.allocate::<objects::Vector>(&[], &[fixnum(1); 3]).err(), Some(Fault::Malformed));
-    let vector = host.allocate::<objects::Vector>(&[], &[fixnum(5), fixnum(6)]).expect("room").word();
+    assert_eq!(host.allocate::<objects::Vector>([], &[], &[fixnum(1); 3]).err(), Some(Fault::Malformed));
+    let vector = host.allocate::<objects::Vector>([], &[], &[fixnum(5), fixnum(6)]).expect("room").word();
     assert_eq!(vector.bits(), 8 << INDEX_SHIFT | VECTOR.reference_bits());
     let object = Plain::HEAP + 64;
     assert_eq!(plain.word(object), u64::from(VECTOR.number) | 2 << LENGTH_SHIFT);

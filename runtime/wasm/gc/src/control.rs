@@ -200,10 +200,11 @@ pub fn error_message(err: u64) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Makes an external of the host's kind `kind` with the number `number`, and sets the bit of its index if the kind has the bit
-/// [`ExternalRef::INDEXED`]. Fails with [`ERR_OUT_OF_BOUNDS`] for an index without a bit: see [`grow_external_marks`].
-pub fn make_external(kind: u32, number: u64) -> u64 {
+/// [`ExternalRef::INDEXED`]. Fails with [`ERR_OUT_OF_BOUNDS`] for a kind over [`ExternalRef::MAX_KIND`], and for an index without a
+/// bit: see [`grow_external_marks`].
+pub fn make_external(kind: u32, number: u32) -> u64 {
     with_mutation_u64(|mc| {
-        if kind & ExternalRef::INDEXED != 0 && !mc.mark_index(number) {
+        if kind > ExternalRef::MAX_KIND || kind & ExternalRef::INDEXED != 0 && !mc.mark_index(u64::from(number)) {
             return Err(ERR_OUT_OF_BOUNDS);
         }
         room(mc, SMALL)?;

@@ -114,9 +114,14 @@ pub trait InlineObj: sealed::Sealed + Sized {
     const TYPES: &'static [ObjectType];
     /// Fixed-size array of 8-byte little-endian field words.
     type Fields: AsRef<[[u8; 8]]>;
+    /// Fixed-size array of the fields that the header holds, that with the lowest bits first.
+    type Header;
 
     /// Slices the leading field words, or returns `None` if fewer words are present than expected.
     fn fields(words: &[[u8; 8]]) -> Option<&Self::Fields>;
+
+    /// Returns the header bits that hold the fields `header`, without the bits of a field that do not fit.
+    fn header_bits(header: Self::Header) -> u64;
 }
 
 mod sealed {
@@ -134,9 +139,9 @@ mod sealed {
 ///
 /// fn second(host: &BaseHost<'_>, slot: Slot) -> Result<Option<u64>, Fault> {
 ///     let Some(pair) = host.view_cells::<objects::Pair>(slot)? else { return Ok(None) };
-///     let length: u64 = pair.length();
+///     let length: u32 = pair.length();
 ///     let rest: GcRef<'_> = pair.tail();
-///     let Some(next) = rest.view_cells::<objects::Pair>()? else { return Ok(Some(length)) };
+///     let Some(next) = rest.view_cells::<objects::Pair>()? else { return Ok(Some(u64::from(length))) };
 ///     Ok(Some(next.head().word().bits()))
 /// }
 /// ```
@@ -152,6 +157,7 @@ pub mod objects {
 
 /// Zero-copy view of a heap object `T`'s fields and trailing items in linear memory.
 pub struct Cells<'h, T: InlineObj> {
+    header: u64,
     fields: &'h T::Fields,
     items: &'h [[u8; 8]],
     view: MemoryView<'h>,
@@ -173,8 +179,12 @@ impl<'h, T: InlineObj> Cells<'h, T> {
         for ty in types {
             if header & TYPE_MASK == u64::from(ty.number) {
                 let fields = T::fields(view.words(address + 8, ty.items_offset / 8 - 1)?).ok_or(Fault::Malformed)?;
-                let items = view.words(address + u64::from(ty.items_offset), (header >> LENGTH_SHIFT) as u32)?;
-                return Ok(Self { fields, items, view });
+                let mut count = 0;
+                if ty.items {
+                    count = (header >> LENGTH_SHIFT) as u32;
+                }
+                let items = view.words(address + u64::from(ty.items_offset), count)?;
+                return Ok(Self { header, fields, items, view });
             }
         }
         Err(Fault::Malformed)

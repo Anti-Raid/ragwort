@@ -26,7 +26,35 @@ struct Object {
     vis: Visibility,
     name: Ident,
     fields: Vec<Field>,
+    header: Vec<HeaderField>,
     items: Option<Slot>,
+}
+
+/// A field that lives in the object's header, in the bits that the collector leaves free.
+struct HeaderField {
+    docs: Vec<Attribute>,
+    name: Ident,
+    place: HeaderPlace,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HeaderPlace {
+    Bits,
+    Count,
+    /// Like `Count`, for a number that is an index in the host's list if the field in `Bits` says so.
+    Index,
+}
+
+impl HeaderPlace {
+    /// Returns the `HeaderPart` that holds the field.
+    fn part(self) -> TokenStream {
+        let krate = krate();
+        if self == Self::Bits {
+            quote!(#krate::slot::HeaderPart::Bits)
+        } else {
+            quote!(#krate::slot::HeaderPart::Count)
+        }
+    }
 }
 
 struct Field {
@@ -113,10 +141,17 @@ impl Parse for Object {
         let attrs = input.call(Attribute::parse_outer)?;
         let vis = input.parse()?;
         input.parse::<Token![struct]>()?;
-        let name = input.parse()?;
+        let name: Ident = input.parse()?;
         let content;
         braced!(content in input);
         let fields = Punctuated::<Field, Token![,]>::parse_terminated(&content)?.into_iter().collect();
+        let mut header: Vec<HeaderField> = Vec::new();
+        if keyword(input, "header") {
+            input.parse::<Ident>()?;
+            let content;
+            braced!(content in input);
+            header.extend(Punctuated::<HeaderField, Token![,]>::parse_terminated(&content)?);
+        }
         let items = if keyword(input, "items") {
             let word: Ident = input.parse()?;
             let slot = slot(&input.parse()?)?;
@@ -133,7 +168,40 @@ impl Parse for Object {
         if input.peek(Token![;]) {
             input.parse::<Token![;]>()?;
         }
-        Ok(Self { attrs, vis, name, fields, items })
+        let mut in_bits = 0;
+        for field in &header {
+            if field.place == HeaderPlace::Bits {
+                in_bits += 1;
+            } else if items.is_some() {
+                return Err(Error::new(field.name.span(), "the header holds the item count here, so only `Bits` is free"));
+            }
+        }
+        if in_bits > 1 || header.len() - in_bits > 1 {
+            return Err(Error::new(name.span(), "a header has room for one `Bits` and one `Count` or `Index`"));
+        }
+        if in_bits == 0 && header.iter().any(|field| field.place == HeaderPlace::Index) {
+            return Err(Error::new(name.span(), "an `Index` needs a field in `Bits` that says whether it is one"));
+        }
+        Ok(Self { attrs, vis, name, fields, header, items })
+    }
+}
+
+impl Parse for HeaderField {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let docs = input.call(Attribute::parse_outer)?;
+        let name: Ident = input.parse()?;
+        if RESERVED.contains(&name.unraw().to_string().as_str()) {
+            return Err(Error::new(name.span(), "reserved: a method of `Gc` or a constructor parameter"));
+        }
+        input.parse::<Token![:]>()?;
+        let place: Ident = input.parse()?;
+        let place = match place.to_string().as_str() {
+            "Bits" => HeaderPlace::Bits,
+            "Count" => HeaderPlace::Count,
+            "Index" => HeaderPlace::Index,
+            _ => return Err(Error::new(place.span(), "expected Bits, Count or Index")),
+        };
+        Ok(Self { docs, name, place })
     }
 }
 
@@ -157,7 +225,7 @@ impl Parse for Field {
 
 fn slot(ty: &Type) -> syn::Result<Slot> {
     fn err(ty: &Type) -> Error {
-        let kinds = "Value, Member<T>, Weak<T>, Tagged, Host<T>, AnyHost, Frozen<T>, Indexed, Ephemeron, u64, i64, u32, f64 or bool";
+        let kinds = "Value, Member<T>, Weak<T>, Tagged, Host<T>, AnyHost, Frozen<T>, Ephemeron, u64, i64, u32, f64 or bool";
         Error::new_spanned(ty, format!("expected {kinds}"))
     }
     let krate = krate();
@@ -180,10 +248,6 @@ fn slot(ty: &Type) -> syn::Result<Slot> {
         ("Value", None) => Slot::new(quote!(#krate::slot::Value), value.clone(), value, Class::Value),
         ("u64" | "i64" | "u32" | "f64" | "bool", None) => {
             Slot::new(quote!(#krate::slot::#ident), quote!(::core::primitive::#ident), quote!(::core::primitive::#ident), Class::Word)
-        }
-        ("Indexed", None) => {
-            let word = quote!(::core::primitive::u32);
-            Slot::new(quote!(#krate::slot::Indexed), word.clone(), word, Class::Word)
         }
         ("Member" | "Weak", Some(inner)) => {
             let out = quote!(::core::option::Option<#krate::Gc<'gc, #inner>>);
@@ -272,7 +336,7 @@ pub(crate) fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
 fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result<TokenStream> {
     let krate = krate();
-    let Object { attrs, vis, name, fields, items } = object;
+    let Object { attrs, vis, name, fields, header, items } = object;
     let mut seen = std::collections::HashSet::new();
     for field in fields {
         let base = field.name.unraw().to_string();
@@ -280,6 +344,12 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
             if !seen.insert(method.clone()) {
                 return Err(Error::new(field.name.span(), format!("`{method}` would be generated twice")));
             }
+        }
+    }
+    for field in header {
+        let method = field.name.unraw().to_string();
+        if !seen.insert(method.clone()) {
+            return Err(Error::new(field.name.span(), format!("`{method}` would be generated twice")));
         }
     }
 
@@ -316,6 +386,18 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
     let indices: Vec<Literal> = starts.iter().map(|&start| Literal::usize_unsuffixed(start)).collect();
     let ends: Vec<Literal> = fields.iter().zip(&starts).map(|(field, &start)| Literal::usize_unsuffixed(start + field.slot.width())).collect();
 
+    let header_names: Vec<&Ident> = header.iter().map(|field| &field.name).collect();
+    let header_plain: Vec<String> = header.iter().map(|field| field.name.unraw().to_string()).collect();
+    let header_parts: Vec<TokenStream> = header.iter().map(|field| field.place.part()).collect();
+    let header_docs: Vec<&Vec<Attribute>> = header.iter().map(|field| &field.docs).collect();
+    let indexed = header.iter().any(|field| field.place == HeaderPlace::Index);
+    // Items are written after the header, so the constructor adds the header's fields once the object is there.
+    let add_header = if header.is_empty() || items.is_none() {
+        quote!()
+    } else {
+        quote!(.inspect(|made| made.add_header(mc, __header)))
+    };
+
     // A constructor without items only calls `alloc_fixed`. It is small enough to inline
     // everywhere, and the inlining must be forced: otherwise LLVM stops inlining it into large functions.
     let inline = if items.is_none() {
@@ -324,7 +406,7 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
         quote!(#[inline])
     };
     let (params, alloc, items_sig, items_impl) = match items {
-        None => (quote!(), quote!(mc.alloc::<#name, #words>(__words)), quote!(), quote!()),
+        None => (quote!(), quote!(mc.alloc_headed::<#name, #words>(__words, __header)), quote!(), quote!()),
         Some(Slot { class: Class::Ephemeron, .. }) => (
             quote!(entries: usize),
             quote!(mc.alloc_items::<#name, #words>(__words, entries.saturating_mul(2), #krate::Value::BROKEN)),
@@ -353,7 +435,7 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
 
         impl #krate::Object for #name {
             const DESC: #krate::Desc =
-                #krate::Desc::layout::<#name>(&[#(#roles),*], #items_kind).numbered(#kind::BASE + #number);
+                #krate::Desc::layout::<#name>(&[#(#roles),*], #items_kind).with_index(#indexed).numbered(#kind::BASE + #number);
         }
 
         impl #krate::slot::Described for #name {
@@ -361,6 +443,10 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
                 name: #plain_names,
                 index: #indices,
                 ty: <#paths as #krate::slot::Slot>::TYPE,
+            }),*];
+            const HEADER: &'static [#krate::slot::HeaderLayout] = &[#(#krate::slot::HeaderLayout {
+                name: #header_plain,
+                part: #header_parts,
             }),*];
             const ITEMS: ::core::option::Option<#krate::slot::FieldType> = #item_type;
         }
@@ -374,12 +460,14 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
             #vis fn new<'gc>(
                 mc: &#krate::Mutation<'gc>,
                 #(#field_names: #inputs,)*
+                #(#header_names: ::core::primitive::u32,)*
                 #params
             ) -> ::core::result::Result<#krate::Gc<'gc, #name>, #krate::OutOfMemory> {
                 #[allow(unused_mut)]
                 let mut __words = [0u64; #words];
                 #(<#paths as #krate::slot::Slot>::init(#field_names, &mut __words[#indices..#ends]);)*
-                #alloc
+                let __header = 0u64 #(| #header_parts.store(#header_names))*;
+                #alloc #add_header
             }
         }
 
@@ -390,6 +478,10 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
                 #(#docs)*
                 fn #field_names(self, mc: &#krate::Mutation<'gc>) -> #outs;
                 fn #setters(self, mc: &#krate::Mutation<'gc>, value: #inputs);
+            )*
+            #(
+                #(#header_docs)*
+                fn #header_names(self, mc: &#krate::Mutation<'gc>) -> ::core::primitive::u32;
             )*
             #items_sig
         }
@@ -404,6 +496,12 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
                 #[inline(always)]
                 fn #setters(self, mc: &#krate::Mutation<'gc>, value: #inputs) {
                     self.set(mc, #name::#consts, value);
+                }
+            )*
+            #(
+                #[inline(always)]
+                fn #header_names(self, mc: &#krate::Mutation<'gc>) -> ::core::primitive::u32 {
+                    self.header_part(mc, #header_parts)
                 }
             )*
             #items_impl

@@ -626,13 +626,13 @@ impl<'a> BaseHost<'a> {
         Ok(Some((window, next)))
     }
 
-    /// Allocates a `T` with `fields` and `items` from the bump window, without calling the runtime. Fails with
+    /// Allocates a `T` with `header`, `fields` and `items` from the bump window, without calling the runtime. Fails with
     /// [`Fault::Malformed`], and changes nothing, if [`BaseHost::has_room`] is false. The object is not rooted. See
     /// `docs/wasm-abi/layout-barrier-and-inline-reads.md`, "Inline bump-pointer allocation".
     ///
-    /// `T` must be one of the types that the document lists, with no more items than it allows, and `fields` must be what the runtime
-    /// would store.
-    pub fn allocate<T: InlineObj>(&mut self, fields: &T::Fields, items: &[Word]) -> Result<GcRef<'_>, Fault> {
+    /// `T` must be one of the types that the document lists, with no more items than it allows, and `header` and `fields` must be what
+    /// the runtime would store.
+    pub fn allocate<T: InlineObj>(&mut self, header: T::Header, fields: &T::Fields, items: &[Word]) -> Result<GcRef<'_>, Fault> {
         let [ty, ..] = T::TYPES else { return Err(Fault::Malformed) };
         let fields = fields.as_ref().as_flattened();
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
@@ -654,7 +654,7 @@ impl<'a> BaseHost<'a> {
             Self::store(memory, address, &item.0)?;
             address += 8;
         }
-        let header = u64::from(ty.number) | (items.len() as u64) << LENGTH_SHIFT;
+        let header = u64::from(ty.number) | (items.len() as u64) << LENGTH_SHIFT | T::header_bits(header);
         Self::store(memory, object, &header.to_le_bytes())?;
         Self::store(memory, starts_address, &starts.to_le_bytes())?;
         Self::store(memory, window_address + u64::from(ALLOC_YOUNG), &young.to_le_bytes())?;

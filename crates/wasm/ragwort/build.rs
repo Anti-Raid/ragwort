@@ -143,29 +143,70 @@ fn write_object(generated: &mut String, name: &str, objects: &Map<String, Value>
     let mut described = format!("`{name}`");
     for (same, other) in SAME {
         if other == name {
-            assert!(objects[same]["fields"] == object["fields"] && objects[same]["items"] == object["items"], "{same} is laid out as {name}");
+            for part in ["fields", "header", "items"] {
+                assert!(objects[same].get(part) == object.get(part), "{same} is laid out as {name}");
+            }
             layouts.push(format!("layout::{}", same.to_ascii_uppercase()));
             write!(described, " or `{same}`")?;
         }
     }
     let count = fields.len();
+    let header = header_fields(object);
     let ty = type_name(name);
     writeln!(generated, "/// Heap object layout for runtime type {described}.")?;
     writeln!(generated, "#[derive(Clone, Copy, Debug)]\npub struct {ty};\n")?;
     writeln!(generated, "impl Sealed for {ty} {{}}\n")?;
     writeln!(generated, "impl InlineObj for {ty} {{")?;
     writeln!(generated, "    const TYPES: &'static [layout::ObjectType] = &[{}];", layouts.join(", "))?;
-    writeln!(generated, "    type Fields = [[u8; 8]; {count}];\n")?;
+    writeln!(generated, "    type Fields = [[u8; 8]; {count}];")?;
+    writeln!(generated, "    type Header = [u32; {}];\n", header.len())?;
+    write_header_bits(generated, &header)?;
     writeln!(generated, "    fn fields(words: &[[u8; 8]]) -> Option<&Self::Fields> {{\n        words.first_chunk()\n    }}\n}}\n")?;
     writeln!(generated, "impl<'h> Cells<'h, {ty}> {{")?;
     for (field, entry) in fields {
         let offset = entry["offset"].as_u64().expect("a field has an offset");
         write_field(generated, field, entry, &format!("self.fields[{}]", offset / 8 - 1))?;
     }
+    for (field, shift, bits) in header {
+        writeln!(generated, "    /// Reads field `{field}`, which the header holds.")?;
+        writeln!(generated, "    pub fn {field}(&self) -> u32 {{\n        (self.header >> {shift} & {:#x}) as u32\n    }}\n", mask(bits))?;
+    }
     if let Some(items) = object.get("items") {
         write_items(generated, items)?;
     }
     writeln!(generated, "}}\n")
+}
+
+/// Returns the fields that the header of `object` holds: the name, the lowest bit and the number of bits of each.
+/// The field with the lowest bits comes first.
+fn header_fields(object: &Value) -> Vec<(&String, u64, u64)> {
+    let mut fields = Vec::new();
+    for (field, entry) in object.get("header").and_then(Value::as_object).into_iter().flatten() {
+        let shift = entry["shift"].as_u64().expect("a header field has a shift");
+        let bits = entry["bits"].as_u64().expect("a header field has a number of bits");
+        assert!(bits <= 32 && shift + bits <= 64, "the header field `{field}` holds a u32");
+        fields.push((field, shift, bits));
+    }
+    fields.sort_by_key(|(_, shift, _)| *shift);
+    fields
+}
+
+/// Writes the function that packs the fields of a header.
+fn write_header_bits(generated: &mut String, header: &[(&String, u64, u64)]) -> std::fmt::Result {
+    let mut names = Vec::new();
+    let mut packed = Vec::new();
+    for (field, shift, bits) in header {
+        names.push(field.as_str());
+        packed.push(format!("(u64::from({field}) & {:#x}) << {shift}", mask(*bits)));
+    }
+    if packed.is_empty() {
+        packed.push("0".to_string());
+    }
+    writeln!(generated, "    fn header_bits([{}]: Self::Header) -> u64 {{\n        {}\n    }}\n", names.join(", "), packed.join(" | "))
+}
+
+fn mask(bits: u64) -> u64 {
+    (1 << bits) - 1
 }
 
 /// Generates an accessor for `field` from `word`, skipping `private` and `weak` fields (weak refs may point to dead objects).

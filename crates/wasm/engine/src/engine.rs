@@ -236,7 +236,7 @@ exports! {
     Flonum = "gc_flonum" (F64) -> I64;
     AsFlonum = "gc_as_flonum" (I64) -> F64;
     NumFromI64 = "gc_num_from_i64" (I64) -> I64;
-    MakeExternal = "gc_make_external" (I32, I64) -> I64;
+    MakeExternal = "gc_make_external" (I32, I32) -> I64;
     Charge = "gch_charge" (I64, I32) -> I32;
     ExternalMarks = "gc_external_marks" () -> I32;
     GrowExternalMarks = "gc_grow_external_marks" (I32) -> I32;

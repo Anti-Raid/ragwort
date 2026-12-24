@@ -352,8 +352,8 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert!(is_object::<objects::Condition>(err));
 
     // Host external handle
-    let ext = gc_make_external(42, 0x1234_5678_9abc_def0);
-    assert_eq!(external_parts(ext), (42, 0x1234_5678_9abc_def0));
+    let ext = gc_make_external(42, 0x9abc_def0);
+    assert_eq!(external_parts(ext), (42, 0x9abc_def0));
     set_root(2, ext);
 
     // Extended collection, string, and numeric ops
@@ -414,7 +414,7 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     let (inst2, _, _) = winder_parts(holder2);
     assert_eq!(gc_struct_ref(inst2, 1), fix(21));
     let ext2 = root(2);
-    assert_eq!(external_parts(ext2), (42, 0x1234_5678_9abc_def0));
+    assert_eq!(external_parts(ext2), (42, 0x9abc_def0));
 
     gc_reset();
 }
@@ -535,6 +535,10 @@ fn a_collection_finds_the_indexes_that_externals_name() {
     assert_ne!(gc_make_external(INDEXED | 3, 22), ERROR_SENTINEL);
     // The number of this one is no index.
     assert_ne!(gc_make_external(3, 33), ERROR_SENTINEL);
+    // The header has no room for a larger kind.
+    assert_ne!(gc_make_external(INDEXED - 1, 33), ERROR_SENTINEL);
+    assert_eq!(gc_make_external(2 * INDEXED, 33), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
     assert_eq!(indexes(), (vec![11, 22], 0));
     assert_eq!(gc_grow_external_marks(65), OK);
     assert_eq!(indexes(), (vec![11, 22], 0));
@@ -558,7 +562,7 @@ fn an_external_keeps_its_index_through_a_second_try() {
         let made = gc_make_external(INDEXED, number % 128);
         assert_ne!(made, ERROR_SENTINEL, "external {number}");
         set_root(0, made);
-        assert!(crate::with_arena_mut(false, |rt| rt.arena.is_index_marked(number % 128)), "external {number}");
+        assert!(crate::with_arena_mut(false, |rt| rt.arena.is_index_marked(u64::from(number % 128))), "external {number}");
     }
     assert!(gc_majors() > 0, "a full collection ran");
     assert_eq!(gc_end_step(), OK);
@@ -597,7 +601,7 @@ fn a_host_charges_for_what_its_externals_keep() {
 }
 
 /// The kind and the number of an external.
-fn external_parts(external: u64) -> (u32, u64) {
+fn external_parts(external: u64) -> (u32, u32) {
     let parts = with_arena_mut(None, |rt| {
         rt.arena.mutate(|mc| {
             let external = ragwort_common_types::external::ExternalRef::of(Value::from_bits(external))?;

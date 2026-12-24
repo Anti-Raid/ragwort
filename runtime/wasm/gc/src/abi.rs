@@ -268,7 +268,7 @@ exports! {
     fn gc_error_who(err: value) -> value = crate::coroutines::records::debug::error_who;
     fn gc_error_traceback(err: value) -> value = crate::coroutines::records::debug::error_traceback;
     fn gch_traceback(raised: value, trace: value) -> value = crate::coroutines::records::debug::traceback;
-    fn gc_make_external(kind: u32, number: u64) -> value = crate::control::make_external;
+    fn gc_make_external(kind: u32, number: u32) -> value = crate::control::make_external;
     fn gch_charge(bytes: i64, against_heap: u32) -> i32 = crate::control::charge;
     fn gc_external_marks() -> u32 = crate::control::external_marks;
     fn gc_grow_external_marks(len: u32) -> i32 = crate::control::grow_external_marks;

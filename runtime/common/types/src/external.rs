@@ -38,6 +38,8 @@ pub struct ExternalRef<'gc>(Gc<'gc, objects::External>);
 impl<'gc> ExternalRef<'gc> {
     /// The bit of a kind which says that the number is an index in the host's list.
     pub const INDEXED: u32 = INDEXED;
+    /// The highest kind, that bit included.
+    pub const MAX_KIND: u32 = 2 * INDEXED - 1;
 
     #[inline]
     pub fn of(value: Value<'gc>) -> Option<Self> {
@@ -55,7 +57,7 @@ impl<'gc> ExternalRef<'gc> {
         self.0.kind(mc)
     }
 
-    pub fn number(self, mc: &Mutation<'gc>) -> u64 {
+    pub fn number(self, mc: &Mutation<'gc>) -> u32 {
         self.0.number(mc)
     }
 
@@ -66,7 +68,7 @@ impl<'gc> ExternalRef<'gc> {
 
     /// Returns a hash of the kind and the number.
     pub fn hash(self, mc: &Mutation<'gc>) -> u64 {
-        self.number(mc) ^ u64::from(self.kind(mc)).rotate_left(32)
+        u64::from(self.number(mc)) | u64::from(self.kind(mc)) << 32
     }
 }
 
@@ -86,12 +88,12 @@ impl<'a, 'gc> ExternalRefs<'a, 'gc> {
         Self { mc }
     }
 
-    /// Creates a reference with the kind `kind` and the number `number`. A number that is an index must have a bit already: see
+    /// Creates a reference with the kind `kind`, at most [`ExternalRef::MAX_KIND`], and the number `number`. A number that is an index must have a bit already: see
     /// [`Mutation::grow_marks`].
-    pub fn make(&self, kind: u32, number: u64) -> Result<ExternalRef<'gc>, OutOfMemory> {
+    pub fn make(&self, kind: u32, number: u32) -> Result<ExternalRef<'gc>, OutOfMemory> {
         let made = objects::External::new(self.mc, kind, number)?;
         if kind & INDEXED != 0 {
-            self.mc.mark_index(number);
+            self.mc.mark_index(u64::from(number));
         }
         Ok(ExternalRef(made))
     }

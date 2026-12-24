@@ -11,7 +11,7 @@ Compiled code and the host read objects without calling the runtime by constants
 - The host compares `gc_layout_stamp()` with the stamp of the JSON it was built from when it loads the runtime, and refuses another with `EngineError::Stamp`.
 - A compiled module embeds the stamp it was built with and compares it with `gc_layout_stamp()` before its first direct read (`FastPaths::stamp_matches`). On a mismatch the module must be rebuilt.
 
-**JSON.** `scripts/build-wasm-gc.sh` also writes every fact to `assets/ragwort_wasm_gc.layout.json`, for a host or compiler that cannot use the Rust crates, such as one in JavaScript. It is one object: `format` (`3`, the shape of the file), `stamp`, `objects`, `records`, and then one key per fact.
+**JSON.** `scripts/build-wasm-gc.sh` also writes every fact to `assets/ragwort_wasm_gc.layout.json`, for a host or compiler that cannot use the Rust crates, such as one in JavaScript. It is one object: `format` (`4`, the shape of the file), `stamp`, `objects`, `records`, and then one key per fact.
 
 **Objects.** `objects` describes every type of heap object that a host or compiled code reads, with all of its fields. The descriptions come from the `objects!` declarations.
 
@@ -36,6 +36,30 @@ Compiled code and the host read objects without calling the runtime by constants
 | `weak` | As `ref`, but the object may have died. Only the runtime reads it |
 | `u32`, `u64`, `i64`, `f64`, `bool` | Plain data. A `bool` is 0 or 1 |
 | `private` | Data that only the runtime can use, such as the owner of a long string's text |
+
+**Header fields.** A type can also keep small fields in the part of its header that the type number and the collector do not use. `header` lists them:
+
+```json
+"pair": {
+  "number": 15,
+  "fields": {
+    "head": { "offset": 8, "type": "value" },
+    "tail": { "offset": 16, "type": "value" }
+  },
+  "header": {
+    "length": { "shift": 32, "bits": 32 }
+  }
+}
+```
+
+A header field is the plain number `(header >> shift) & ((1 << bits) - 1)`. This is the whole header, from its lowest bit:
+
+| Bits | Hold |
+| --- | --- |
+| 0–15 | The type number |
+| 16 | A bit of the collector's, 0 whenever a host or compiled code runs |
+| 17–31 | A header field, such as `external.kind`, or 0 |
+| 32–63 | The item count of a type with items. Otherwise a header field, such as `pair.length` or `external.number`, or 0 |
 
 **Records.** `records` describes the areas outside the heap that a host or compiled code reads or writes in place: the stack window `window` (4.4), the bump window `alloc` (4.7), the root window `roots` (4.11), the marks of the host's externals `external_marks` (4.5), the scratch buffer's window `scratch` (5.4), the header of a continuation record `record` (4.15), an inline table read's cell `hint_cell` (4.12), the header before a program's code `program_code` (4.20), and `compiler_options` (4.20).
 
@@ -89,7 +113,7 @@ Otherwise the call is needed: it sets the card bit and, while a major collection
 1. the marking flag at `gc_marking_addr()` is 0 (during `Phase::Marking`, new objects must be colored marked by the runtime); and
 2. `cursor + size <= end` in the 12-byte bump window at `gc_alloc_window()` (`ALLOC_CURSOR`, `ALLOC_END`, `ALLOC_YOUNG`, all little-endian `u32`s), where `size = 1 + fields + items` words.
 
-The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`), or for a vector or a struct to `gc_intrinsic` with `vector` or `make-struct`. A host calls `gch_vector` for a vector, `gc_make_external` for an external and `gch_shaped_table` for a table. An external that names an index also needs the bit of its index set (4.5). `gc_init` pre-registers those eight descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`, `make_vector`, `make_struct`), and `ragwort` does the same for a pair, a box, a vector, an external and a table (`Host::cons`, `make_box`, `make_vector`, `BaseHost::make_external`, `Host::make_shaped_table`).
+The fast path advances `cursor` by `size`, adds `size * 8` to `young`, sets bit `at % 64` of page record word `STARTS_OFFSET + (at % PAGE) / 64` on page `at / PAGE`, writes the header (`type | (items << LENGTH_SHIFT)`, with the header fields that the type has, 4.6) and every field and item word at `heap_base + at * 8`, and returns `(at << INDEX_SHIFT) | (type << TYPE_SHIFT) | OBJECT_TAG`. Otherwise it falls back to the corresponding runtime export (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`), or for a vector or a struct to `gc_intrinsic` with `vector` or `make-struct`. A host calls `gch_vector` for a vector, `gc_make_external` for an external and `gch_shaped_table` for a table. A pair needs its `length`: 1 if the tail is `()`, one more than the tail's if that is a pair whose length is not 0, and else 0. An external that names an index also needs the bit of its index set (4.5). `gc_init` pre-registers those eight descriptors so the collector traces inline-allocated objects even before Rust allocates one. `ragwort-wasm-inline` emits these sequences (`FastPaths::cons`, `make_box`, `make_winder`, `make_closure`, `make_vector`, `make_struct`), and `ragwort` does the same for a pair, a box, a vector, an external and a table (`Host::cons`, `make_box`, `make_vector`, `BaseHost::make_external`, `Host::make_shaped_table`).
 
 A struct is made inline only if its type is a struct type object whose `struct_type.fields` word is the number of field values given. Its `struct.kind` word is the word index of the type. In any other case `make-struct` runs, and raises.
 

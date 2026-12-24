@@ -1,13 +1,15 @@
 {
-  "format": 3,
-  "stamp": "0x955e52ffaa845cc7",
+  "format": 4,
+  "stamp": "0xdf554e4e6e42503b",
   "objects": {
     "pair": {
       "number": 15,
       "fields": {
         "head": { "offset": 8, "type": "value" },
-        "tail": { "offset": 16, "type": "value" },
-        "length": { "offset": 24, "type": "u64" }
+        "tail": { "offset": 16, "type": "value" }
+      },
+      "header": {
+        "length": { "shift": 32, "bits": 32 }
       }
     },
     "vector": {
@@ -43,9 +45,10 @@
     },
     "external": {
       "number": 29,
-      "fields": {
-        "kind": { "offset": 8, "type": "u32" },
-        "number": { "offset": 16, "type": "u64" }
+      "fields": {},
+      "header": {
+        "kind": { "shift": 17, "bits": 15 },
+        "number": { "shift": 32, "bits": 32 }
       }
     },
     "table": {
@@ -328,7 +331,7 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0xe1ba440018c17f2b" },
+  "object_layouts": { "type": "u64", "value": "0x86f570822f516528" },
   "record_layouts": { "type": "u64", "value": "0x77f8465223359e36" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
@@ -395,7 +398,7 @@
   "host_code.raised": { "type": "u32", "value": 1 },
   "host_code.yielded": { "type": "u32", "value": 2 },
   "host_code.host_yielded": { "type": "u32", "value": 3 },
-  "external.indexed": { "type": "u32", "value": 2147483648 },
+  "external.indexed": { "type": "u32", "value": 16384 },
   "host_decl.items": { "type": "u32", "value": 5 },
   "host_arity.exactly": { "type": "u32", "value": 0 },
   "host_arity.range": { "type": "u32", "value": 1 },

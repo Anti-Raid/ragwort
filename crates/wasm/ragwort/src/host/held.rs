@@ -53,7 +53,7 @@ impl Held {
         self.entries.len() - self.free.len()
     }
 
-    fn get(&self, index: u64) -> Option<&Rc<dyn Any>> {
+    fn get(&self, index: u32) -> Option<&Rc<dyn Any>> {
         let entry = self.entries.get(usize::try_from(index).ok()?)?.as_ref()?;
         Some(&entry.value)
     }
@@ -213,20 +213,20 @@ impl BaseHost<'_> {
     /// Returns a new external with the number `number`, of the host's kind `kind`. The number is an index if `kind` has the bit
     /// `EXTERNAL_INDEXED`: the caller must have made room for its bit with `gc_grow_external_marks`. May collect. The external is not
     /// rooted: see [`BaseHost::call_value`].
-    pub fn make_external(&mut self, kind: u32, number: u64) -> Result<GcRef<'_>, Fault> {
+    pub fn make_external(&mut self, kind: u32, number: u32) -> Result<GcRef<'_>, Fault> {
         if !self.has_room::<objects::External>(self.view()?, 0)? {
-            return self.call_value(Export::MakeExternal, &[u64::from(kind), number]);
+            return self.call_value(Export::MakeExternal, &[u64::from(kind), u64::from(number)]);
         }
         if kind & EXTERNAL_INDEXED != 0 {
             let window = self.view_record::<records::ExternalMarks>()?;
-            if number >= u64::from(window.len()) {
+            if number >= window.len() {
                 return Err(Fault::OutOfRange);
             }
-            let address = u64::from(window.base()) + number / 8;
+            let address = u64::from(window.base()) + u64::from(number / 8);
             let bits = *self.view()?.from(address)?.first().ok_or(Fault::Malformed)?;
             self.write(address as u32, &[bits | 1 << (number % 8)])?;
         }
-        self.allocate::<objects::External>(&[u64::from(kind).to_le_bytes(), number.to_le_bytes()], &[])
+        self.allocate::<objects::External>([kind, number], &[], &[])
     }
 }
 
@@ -268,7 +268,7 @@ impl Host<'_> {
     pub fn push_external_sized<T: Any>(&mut self, value: Rc<T>, size: Size) -> Result<Slot, Fault> {
         let list = self.externals;
         let index = list.reserve(&mut self.base, size)?;
-        let made = match self.base.make_external(EXTERNAL_INDEXED, u64::from(index)) {
+        let made = match self.base.make_external(EXTERNAL_INDEXED, index) {
             Ok(made) => Ok(made.word()),
             Err(fault) => Err(fault),
         };
@@ -304,9 +304,9 @@ impl Host<'_> {
     /// Pushes an external that holds only the number `number` of the host's kind `kind`, and returns its slot. May collect.
     ///
     /// The host keeps nothing for it. Two with the same kind and number are `equal?` and the same key of a table. A kind is less than
-    /// 2^31, or the call fails with [`Fault::OutOfRange`].
-    pub fn push_external_id(&mut self, kind: u32, number: u64) -> Result<Slot, Fault> {
-        if kind & EXTERNAL_INDEXED != 0 {
+    /// 2^14, or the call fails with [`Fault::OutOfRange`].
+    pub fn push_external_id(&mut self, kind: u32, number: u32) -> Result<Slot, Fault> {
+        if kind >= EXTERNAL_INDEXED {
             return Err(Fault::OutOfRange);
         }
         let made = self.base.make_external(kind, number)?.word();
@@ -315,7 +315,7 @@ impl Host<'_> {
 
     /// Returns the kind and the number of an external that [`Host::push_external_id`] made. Fails with [`Fault::WrongType`] for any
     /// other value.
-    pub fn read_external_id(&self, slot: Slot) -> Result<(u32, u64), Fault> {
+    pub fn read_external_id(&self, slot: Slot) -> Result<(u32, u32), Fault> {
         let external = self.base.view_cells::<objects::External>(slot)?.ok_or(Fault::WrongType)?;
         if external.kind() & EXTERNAL_INDEXED != 0 {
             return Err(Fault::WrongType);

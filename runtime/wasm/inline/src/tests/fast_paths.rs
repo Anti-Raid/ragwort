@@ -3,7 +3,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT,
-    INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
+    EXTERNAL_INDEXED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
     WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP,
 };
@@ -1656,9 +1656,9 @@ fn a_failed_export_of_each_group_leaves_its_status_in_the_word() {
     // Control: a box read of a pair, and an external whose index has no bit.
     assert_eq!(linked.runtime_call::<i64, i64>("gc_box_get", pair as i64) as u64, ERROR_SENTINEL);
     assert_eq!(linked.last_error(), ERR_TYPE);
-    assert_eq!(linked.runtime_call::<(i32, i64), i64>("gc_make_external", (i32::MIN, 1)) as u64, ERROR_SENTINEL);
+    assert_eq!(linked.runtime_call::<(i32, i32), i64>("gc_make_external", (EXTERNAL_INDEXED as i32, 1)) as u64, ERROR_SENTINEL);
     assert_eq!(linked.last_error(), ERR_OUT_OF_BOUNDS);
-    linked.runtime_value::<(i32, i64)>("gc_make_external", (7, 1));
+    linked.runtime_value::<(i32, i32)>("gc_make_external", (7, 1));
     assert_eq!(linked.last_error(), 0);
 }
 
@@ -1774,8 +1774,8 @@ fn inline_alloc_fresh_arena_survives_moving_gc_and_computes_list_lengths() {
     let p1 = linked.probe_call::<(i64, i64), i64>("cons", (bx, p2));
     assert_ne!(linked.last_error(), 0, "cons should take the fast path");
     let (c4, _, y4) = read_alloc_window(&mut linked);
-    assert_eq!(c4 - c3, 12, "three inline pairs take 12 words");
-    assert_eq!(y4 - y3, 96, "three inline pairs charge 96 young bytes");
+    assert_eq!(c4 - c3, 9, "three inline pairs take 9 words");
+    assert_eq!(y4 - y3, 72, "three inline pairs charge 72 young bytes");
 
     let dotted = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(1) as i64, fixnum(2) as i64));
     let nested_dotted = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(0) as i64, dotted));

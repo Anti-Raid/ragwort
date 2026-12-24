@@ -27,10 +27,6 @@ pub struct AnyHost;
 /// A field that holds a frozen value: a write-once `T` stored outside the region, read as `&'gc T`.
 pub struct Frozen<T>(PhantomData<fn() -> T>);
 
-/// A field that holds a `u32`. If it has the bit [`INDEXED`](super::host_marks::INDEXED), the next field is an index in a list of the host,
-/// which the collector marks. See [`super::host_marks`].
-pub struct Indexed;
-
 /// A field that holds a key and a value, in two words. The value is kept alive only while the key is reachable in some
 /// other way. Once the key dies, the field reads as `None`.
 pub struct Ephemeron;
@@ -85,7 +81,6 @@ pub enum Role {
     Weak,
     Host,
     Frozen,
-    Indexed,
     Ephemeron,
 }
 
@@ -112,9 +107,58 @@ pub struct FieldLayout {
     pub ty: FieldType,
 }
 
+/// A part of the header that can hold a field of the object. The type number and the collector's own bit take the rest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeaderPart {
+    /// The 15 bits above the collector's bit.
+    Bits,
+    /// The upper 32 bits. They hold the item count if the type has items.
+    Count,
+}
+
+impl HeaderPart {
+    /// The position of the part's lowest bit.
+    pub const fn shift(self) -> u32 {
+        match self {
+            Self::Bits => 17,
+            Self::Count => 32,
+        }
+    }
+
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Bits => 15,
+            Self::Count => 32,
+        }
+    }
+
+    /// Returns the header bits that hold `value`, without the bits of it that do not fit.
+    #[inline(always)]
+    pub const fn store(self, value: u32) -> u64 {
+        (value as u64 & self.mask()) << self.shift()
+    }
+
+    #[inline(always)]
+    pub const fn load(self, header: u64) -> u32 {
+        (header >> self.shift() & self.mask()) as u32
+    }
+
+    const fn mask(self) -> u64 {
+        (1 << self.bits()) - 1
+    }
+}
+
+/// A field in the header, as its `objects!` declaration gives it. It holds a `u32`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HeaderLayout {
+    pub name: &'static str,
+    pub part: HeaderPart,
+}
+
 /// The names and types of an object's fields, for the layout JSON. `objects!` implements it.
 pub trait Described: Object {
     const FIELDS: &'static [FieldLayout];
+    const HEADER: &'static [HeaderLayout];
     const ITEMS: Option<FieldType>;
 }
 
@@ -205,30 +249,6 @@ words! {
     u32: |word| word as u32, |value| u64::from(value);
     f64: |word| f64::from_bits(word), |value| value.to_bits();
     bool: |word| word != 0, |value| u64::from(value);
-}
-
-impl sealed::Sealed for Indexed {}
-
-impl Slot for Indexed {
-    const ROLE: Role = Role::Indexed;
-    const TYPE: FieldType = <u32 as Slot>::TYPE;
-    type Out<'gc> = u32;
-    type In<'gc> = u32;
-
-    #[inline]
-    fn get<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize) -> u32 {
-        <u32 as Slot>::get(gc, mc, field)
-    }
-
-    #[inline]
-    fn set<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize, value: u32) {
-        <u32 as Slot>::set(gc, mc, field, value);
-    }
-
-    #[inline]
-    fn init(value: u32, words: &mut [u64]) {
-        <u32 as Slot>::init(value, words);
-    }
 }
 
 impl sealed::Sealed for Value {}

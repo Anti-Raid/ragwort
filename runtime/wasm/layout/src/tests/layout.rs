@@ -76,8 +76,10 @@ fn the_json_gives_the_fields_of_objects_and_records_as_they_are_declared() {
       \"number\": {},
       \"fields\": {{
         \"head\": {{ \"offset\": 8, \"type\": \"value\" }},
-        \"tail\": {{ \"offset\": 16, \"type\": \"value\" }},
-        \"length\": {{ \"offset\": 24, \"type\": \"u64\" }}
+        \"tail\": {{ \"offset\": 16, \"type\": \"value\" }}
+      }},
+      \"header\": {{
+        \"length\": {{ \"shift\": 32, \"bits\": 32 }}
       }}
     }},
 ",
@@ -157,6 +159,12 @@ fn the_stamp_covers_every_part_of_an_object_and_a_record() {
     let mut others = vec![ObjectDescription { name: "pear", ..pair }, ObjectDescription { items: Some(FieldType::Value), ..pair }];
     others.push(ObjectDescription { layout: VECTOR, ..pair });
     others.push(ObjectDescription { fields: &pair.fields[1..], ..pair });
+    const LENGTH: HeaderLayout = DATA_OBJECTS[0].header[0];
+    static HEADERS: [HeaderLayout; 2] = [HeaderLayout { name: "size", ..LENGTH }, HeaderLayout { part: HeaderPart::Bits, ..LENGTH }];
+    others.push(ObjectDescription { header: &[], ..pair });
+    for header in &HEADERS {
+        others.push(ObjectDescription { header: std::slice::from_ref(header), ..pair });
+    }
     let mut hashes = std::collections::HashSet::from([hash]);
     for field in &FIELDS {
         let other = ObjectDescription { fields: std::slice::from_ref(field), ..pair };

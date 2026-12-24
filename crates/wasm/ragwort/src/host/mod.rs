@@ -9,7 +9,7 @@
 //! - [`Host::push_external`] gives a program a token for a value of the host. [`Externals`] holds those values for a runtime.
 //! - [`HostFunction`] is a Rust function that a program calls.
 
-use ragwort_wasm_engine::layout::{PAIR_HEAD_OFFSET, PAIR_LENGTH_OFFSET, PAIR_TAIL_OFFSET, VALUE_NULL};
+use ragwort_wasm_engine::layout::{PAIR_HEAD_OFFSET, PAIR_TAIL_OFFSET, VALUE_NULL};
 
 use base::{BaseHost, Export, GcRef, Slot, Word, objects};
 
@@ -84,7 +84,7 @@ pub use runtime::{Runtime, Step};
 pub use shapes::Shape;
 
 // `Host::cons` lists the fields of a pair in this order.
-const _: () = assert!(PAIR_HEAD_OFFSET == 8 && PAIR_TAIL_OFFSET == 16 && PAIR_LENGTH_OFFSET == 24);
+const _: () = assert!(PAIR_HEAD_OFFSET == 8 && PAIR_TAIL_OFFSET == 16);
 
 /// The most items of a vector, or values of a table with a shape, that a host may allocate in linear memory: `MAX_INLINE_ITEMS` of the ABI.
 const MAX_INLINE_ITEMS: usize = 16;
@@ -175,7 +175,7 @@ impl<'a> Host<'a> {
         if !self.base.has_room::<objects::Pair>(memory, 0)? {
             return self.base.call_value(Export::Cons, &[head.bits(), tail.bits()]);
         }
-        self.base.allocate::<objects::Pair>(&[head.bits().to_le_bytes(), tail.bits().to_le_bytes(), length.to_le_bytes()], &[])
+        self.base.allocate::<objects::Pair>([length], &[head.bits().to_le_bytes(), tail.bits().to_le_bytes()], &[])
     }
 
     /// Pushes a new pair of the values at `head` and `tail`, and returns its slot. May collect.
@@ -196,7 +196,7 @@ impl<'a> Host<'a> {
         if !self.base.has_room::<objects::Box>(self.base.view()?, 0)? {
             return self.base.call_value(Export::MakeBox, &[value.bits()]);
         }
-        self.base.allocate::<objects::Box>(&[value.bits().to_le_bytes()], &[])
+        self.base.allocate::<objects::Box>([], &[value.bits().to_le_bytes()], &[])
     }
 
     /// Pushes a new box that holds the value at `value`, and returns its slot. Otherwise like [`Host::make_box`].
@@ -212,7 +212,7 @@ impl<'a> Host<'a> {
     /// Calls the runtime for more than 16 items, and when [`Host::cons`] would call its export.
     pub fn make_vector(&mut self, items: &[Word]) -> Result<GcRef<'_>, Fault> {
         if items.len() <= MAX_INLINE_ITEMS && self.base.has_room::<objects::Vector>(self.base.view()?, items.len())? {
-            return self.base.allocate::<objects::Vector>(&[], items);
+            return self.base.allocate::<objects::Vector>([], &[], items);
         }
         let count = u32::try_from(items.len()).map_err(|_| Fault::OutOfMemory)?;
         self.base.push_args(items)?;
@@ -300,7 +300,7 @@ impl<'a> Host<'a> {
     }
 
     /// Returns the length of the list that a pair with this `tail` heads, or 0 if that is no proper list.
-    fn length_with(tail: GcRef<'_>) -> Result<u64, Fault> {
+    fn length_with(tail: GcRef<'_>) -> Result<u32, Fault> {
         if tail.word().bits() == VALUE_NULL {
             return Ok(1);
         }

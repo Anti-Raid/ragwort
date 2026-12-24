@@ -430,7 +430,7 @@ fn the_runtime_s_records_are_read_in_place() {
     let mut host = step.host().expect("memory");
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
-    // A pair takes four words from the bump-allocation window, or moves the window to other free space.
+    // A pair takes three words from the bump-allocation window, or moves the window to other free space.
     let mut moved = 0;
     for number in 0..100 {
         let before = host.view_record::<records::Alloc>().expect("the window");
@@ -439,9 +439,9 @@ fn the_runtime_s_records_are_read_in_place() {
         let pair = host.call_value(Export::Cons, &[fixnum(number).bits(), VALUE_NULL]).expect("room").word();
         let after = host.view_record::<records::Alloc>().expect("the window");
         // A collection in the call, as the stress runtime runs, starts `young` again and may move the window.
-        if end - cursor >= 4 && after.young() > young {
+        if end - cursor >= 3 && after.young() > young {
             let at = (pair.bits() >> INDEX_SHIFT & INDEX_MASK) as u32;
-            assert_eq!((at, after.cursor(), after.end(), after.young()), (cursor, cursor + 4, end, young + 32));
+            assert_eq!((at, after.cursor(), after.end(), after.young()), (cursor, cursor + 3, end, young + 24));
             moved += 1;
         }
     }
@@ -484,7 +484,8 @@ fn an_object_that_breaks_its_layout_is_a_fault() {
     assert_eq!(Broken::new(VECTOR, 15).len(), Ok(Some(15)));
     assert_eq!(Broken::new(VECTOR, 16).len(), Err(Fault::Malformed));
     assert_eq!(Broken::new(VECTOR, u64::from(u32::MAX)).len(), Err(Fault::Malformed));
-    assert_eq!(Broken::new(PAIR, 0).is_a::<Pair>(), Ok(true));
+    // A pair has no items: the upper half of its header is its length.
+    assert_eq!(Broken::new(PAIR, u64::from(u32::MAX)).is_a::<Pair>(), Ok(true));
     assert_eq!(Broken::new(BOX, 0).is_a::<objects::Box>(), Ok(true));
     // The header is of another type than the reference says.
     for layout in [PAIR, STRUCT, VECTOR, IMMUTABLE_VECTOR] {

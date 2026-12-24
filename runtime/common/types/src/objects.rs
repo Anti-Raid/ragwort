@@ -20,12 +20,12 @@ crate::gc::objects! {
     /// Keyword (`#:name`) wrapping its [`Sym`].
     pub(crate) struct Keyword { symbol: Member<Sym> }
     /// Cons pair (`length` is the proper-list length starting here, or `0` if improper).
-    pub(crate) struct Pair { head: Value, tail: Value, length: u64 }
+    pub(crate) struct Pair { head: Value, tail: Value } header { length: Count }
     pub(crate) struct Vector {} items Value
     pub(crate) struct ImmutableVector {} items Value
-    /// Bytevector of `bytes` bytes, packed 8 bytes per little-endian `u64` word.
-    pub(crate) struct Bytevector { bytes: u64 } items u64
-    pub(crate) struct ImmutableBytevector { bytes: u64 } items u64
+    /// Bytes packed 8 per little-endian `u64` word. The last `unused` bytes of the last word are not part of the bytevector.
+    pub(crate) struct Bytevector {} header { unused: Bits } items u64
+    pub(crate) struct ImmutableBytevector {} header { unused: Bits } items u64
     /// Read-only bytevector viewing a slice of `owner` (`bytes` packs `(start << 32) | len`).
     pub(crate) struct ExternBytevector { bytes: u64, owner: Frozen<Store> }
     /// Raw source bytes (encoding-agnostic).
@@ -44,7 +44,7 @@ crate::gc::objects! {
     /// `binding` is `#f` if unbound.
     pub(crate) struct Syntax { datum: Value, source: Member<SyntaxSource>, span: u64, meta: Member<SyntaxMeta>, binding: Value }
     /// A number of the host, of the host's kind `kind`. The number is an index if `kind` has the bit [`crate::gc::host_marks::INDEXED`].
-    pub(crate) struct External { kind: Indexed, number: u64 }
+    pub(crate) struct External {} header { kind: Bits, number: Index }
     /// Hash table. In map mode (`shape == None`): `pairs` holds insertion-ordered entries, `index` maps hashes to entries,
     /// `live` counts live entries, `used` counts occupied + tombstone slots, `seed` seeds hashes, and `epoch` tracks GC moves (`u64::MAX` if no identity-hashed keys).
     ///

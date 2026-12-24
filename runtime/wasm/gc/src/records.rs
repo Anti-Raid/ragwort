@@ -123,7 +123,7 @@ fn support(which: Support) -> Result<u32, i32> {
 /// and the raised value. `winders` is the slot of the record that holds the winders at the guard's start, or `0` if the
 /// guard did not save them. With bit 31 of `winders` set, the guard opts out of tracebacks: a value that it catches is
 /// raised with no call trace. With bit 30 set, the handler takes the call trace of a value that is no error object with
-/// [`take_trace`] before it does anything else. Stays through `gc_init`.
+/// `take_trace` before it does anything else. Stays through `gc_init`.
 pub fn add_guard(resume: u32, handler: u32, winders: u32) -> i32 {
     let traces = if winders & QUIET_GUARD != 0 {
         Traces::None
@@ -1455,7 +1455,7 @@ pub fn raise(value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::Raise(value)))
 }
 
-/// Raises `value` as [`raise`] does, with the calls `trace` that [`take_trace`] gave when a guard caught it.
+/// Raises `value` as [`raise`] does, with the calls `trace` that `take_trace` gave when a guard caught it.
 pub fn raise_again(value: u64, trace: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::RaiseAgain { value, trace }))
 }

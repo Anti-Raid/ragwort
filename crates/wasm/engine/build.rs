@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 /// The shape of the JSON that this script reads, its `format`.
-const FORMAT: i128 = 3;
+const FORMAT: i128 = 4;
 
 /// A fact of the JSON.
 struct Fact {
@@ -91,7 +91,8 @@ impl Constants {
             if let Some(items) = object.get("items") {
                 assert!(read_number(&key, &items["offset"]) == items_offset, "the items of `{key}` do not follow its fields");
             }
-            let object_type = format!("ObjectType {{ number: {number}, items_offset: {items_offset} }}");
+            let items = object.get("items").is_some();
+            let object_type = format!("ObjectType {{ number: {number}, items_offset: {items_offset}, items: {items} }}");
             self.add(&key, &constant_name(name), "ObjectType", &object_type);
             for (field, entry) in fields {
                 let offset = read_number(&key, &entry["offset"]);

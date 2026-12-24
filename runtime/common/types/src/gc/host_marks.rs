@@ -1,5 +1,5 @@
-//! One bit for each index in a list that the host keeps, such as its table of `Rc`s. An object names an index through a field of the
-//! kind [`slot::Indexed`](super::slot::Indexed), and the bits tell the host which indexes no live object names.
+//! One bit for each index in a list that the host keeps, such as its table of `Rc`s. An object names an index in its
+//! header (see [`Desc::indexed`](super::Desc::indexed)), and the bits tell the host which indexes no live object names.
 //!
 //! A full collection clears the bits when it starts, and sets the bit of each index that it finds named. Whoever makes an object
 //! sets the bit of its index too. A minor collection clears only the bits that were set since the last collection, because it does not
@@ -10,8 +10,8 @@ use std::cell::{Cell, RefCell};
 use super::OutOfMemory;
 use super::budget::Budget;
 
-/// The bit of a [`slot::Indexed`](super::slot::Indexed) word which says that the next word is an index.
-pub const INDEXED: u32 = 1 << 31;
+/// The bit of the field in [`HeaderPart::Bits`](super::slot::HeaderPart::Bits) which says that the header holds an index: the highest.
+pub const INDEXED: u32 = 1 << (super::slot::HeaderPart::Bits.bits() - 1);
 
 /// Where the host finds the bits: in wasm32 three `u32`s. The bit of index `n` is bit `n % 8` of the byte at `base + n / 8`.
 #[repr(C)]

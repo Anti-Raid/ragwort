@@ -366,13 +366,15 @@ impl Object for Boxed {
 
 impl slot::Described for Boxed {
     const FIELDS: &'static [slot::FieldLayout] = &[slot::FieldLayout { name: "value", index: 0, ty: slot::FieldType::Word("f64") }];
+    const HEADER: &'static [slot::HeaderLayout] = &[];
     const ITEMS: Option<slot::FieldType> = None;
 }
 
 /// First type ID available to downstream `objects!` groups (lower IDs are reserved for `ragwort-common-types`).
 #[doc(hidden)]
 pub const FIRST_TYPE: u16 = crate::objects::Data::END;
-/// Header layout: low 16 bits = type ID, bit 16 = `FORWARDED`, upper 32 bits = item count (or forwarding index when `FORWARDED`).
+/// Header layout: low 16 bits = type ID, bit 16 = `FORWARDED`, bits 17 to 31 = a field of the object, upper 32 bits = item count, or
+/// another field of a type without items (forwarding index when `FORWARDED`). See [`slot::HeaderPart`].
 pub(crate) const TYPE_BITS: u64 = 0xFFFF;
 const FORWARDED: u64 = 1 << 16;
 /// Type numbers whose deaths [`Arena::hint_changes`] counts.
@@ -507,8 +509,8 @@ pub struct Desc {
     /// Bitmask of ephemeron key fields (the value is in the immediately following field).
     /// Values stay alive only while their key is otherwise reachable; dead pairs become `Value::BROKEN`.
     pub ephemerons: u64,
-    /// Bitmask of [`slot::Indexed`] fields. The next field is an index if the word has the bit [`INDEXED`].
-    pub indexed: u64,
+    /// Whether the header's upper 32 bits are an index in the host's list if its lower field has the bit [`INDEXED`].
+    pub indexed: bool,
     pub items: Items,
     /// Optional fixed type ID (assigned by `objects!` for constant-time type checks; otherwise assigned dynamically per arena).
     pub number: Option<u16>,
@@ -527,7 +529,7 @@ impl Desc {
             weaks: 0,
             frozen: 0,
             ephemerons: 0,
-            indexed: 0,
+            indexed: false,
             items: Items::None,
             number: None,
             traces: false,
@@ -553,7 +555,6 @@ impl Desc {
                 Role::Weak => desc.weaks |= bit,
                 Role::Host => desc.hosts |= bit,
                 Role::Frozen => desc.frozen |= bit,
-                Role::Indexed => desc.indexed |= bit,
                 Role::Ephemeron => {
                     desc.ephemerons |= bit;
                     desc.fields += 1;
@@ -590,8 +591,6 @@ impl Desc {
             Role::Host
         } else if self.frozen & bit != 0 {
             Role::Frozen
-        } else if self.indexed & bit != 0 {
-            Role::Indexed
         } else if self.ephemerons & bit != 0 && field + 1 < self.fields as usize {
             Role::Ephemeron
         } else if self.ephemerons & (bit | prev) != 0 {
@@ -600,6 +599,11 @@ impl Desc {
             Role::Word
         };
         Some(role)
+    }
+
+    /// Says whether the header holds an index: see the field `indexed`.
+    pub const fn with_index(self, indexed: bool) -> Self {
+        Self { indexed, ..self }.settled()
     }
 
     pub const fn numbered(self, number: u16) -> Self {
@@ -639,7 +643,8 @@ impl Desc {
     }
 
     const fn find_traces(&self) -> bool {
-        self.values | self.members | self.hosts | self.weaks | self.frozen | self.indexed != 0
+        self.values | self.members | self.hosts | self.weaks | self.frozen != 0
+            || self.indexed
             || self.has_ephemerons()
             || matches!(self.items, Items::Values | Items::Members | Items::Weaks)
     }
@@ -1058,6 +1063,21 @@ impl<'gc, T: Object> Gc<'gc, T> {
 
     pub fn is_empty(self, mc: &Mutation<'gc>) -> bool {
         self.len(mc) == 0
+    }
+
+    /// Returns the field that the header holds in `part`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn header_part(self, mc: &Mutation<'gc>, part: slot::HeaderPart) -> u32 {
+        part.load(mc.heap.words()[mask(self.index as usize)].get())
+    }
+
+    /// Writes the fields that the header of this new object holds. See [`slot::HeaderPart::store`].
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn add_header(self, mc: &Mutation<'gc>, header: u64) {
+        let word = &mc.heap.words()[mask(self.index as usize)];
+        word.set(word.get() | header);
     }
 
     /// Returns entry `index` of `Items::Ephemerons` items, or `None` once the entry's key has died. Panics if
@@ -2815,7 +2835,14 @@ impl<'gc> Mutation<'gc> {
     #[doc(hidden)]
     #[inline]
     pub fn alloc<T: Object, const N: usize>(&self, fields: [u64; N]) -> Result<Gc<'gc, T>, OutOfMemory> {
-        self.heap.alloc_fixed(&T::DESC, &fields).map(Gc::new)
+        self.alloc_headed(fields, 0)
+    }
+
+    /// Like [`Mutation::alloc`], with the fields that the header holds. See [`slot::HeaderPart::store`].
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn alloc_headed<T: Object, const N: usize>(&self, fields: [u64; N], header: u64) -> Result<Gc<'gc, T>, OutOfMemory> {
+        self.heap.alloc_fixed(&T::DESC, &fields, header).map(Gc::new)
     }
 
     /// Like `alloc_items` with zero-initialized items; kept small enough to inline for frequent small allocations.
@@ -3498,12 +3525,12 @@ impl<'a> Heap<'a> {
 
     /// Fixed-size fast path of `alloc` (kept small so LLVM inlines it at every call site).
     #[inline(always)]
-    fn alloc_fixed(self, desc: &'static Desc, fields: &[u64]) -> Result<u32, OutOfMemory> {
+    fn alloc_fixed(self, desc: &'static Desc, fields: &[u64], header: u64) -> Result<u32, OutOfMemory> {
         let ty = self.type_index(desc).ok_or_else(|| self.m.budget.fail())?;
         let size = 1 + desc.fields as usize;
         let at = self.reserve(size)?;
         let object = &self.words()[at..at + size];
-        object[0].set(u64::from(ty));
+        object[0].set(u64::from(ty) | header);
         for (slot, &word) in object[1..].iter().zip(fields.iter().chain(std::iter::repeat(&0))) {
             slot.set(word);
         }
@@ -4602,15 +4629,8 @@ impl<'a> Heap<'a> {
             }
             bits &= bits - 1;
         }
-        let mut bits = desc.indexed;
-        while bits != 0 {
-            let field = bits.trailing_zeros() as usize;
-            if let (Some(kind), Some(index)) = (fields.get(field), fields.get(field + 1))
-                && kind.get() as u32 & INDEXED != 0
-            {
-                self.m.host_marks.mark(index.get());
-            }
-            bits &= bits - 1;
+        if desc.indexed && slot::HeaderPart::Bits.load(header) & INDEXED != 0 {
+            self.m.host_marks.mark(u64::from(slot::HeaderPart::Count.load(header)));
         }
         let mut size = 1 + desc.fields as usize;
         if desc.items != Items::None {

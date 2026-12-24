@@ -4,12 +4,12 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 ### 4.5 Externals
 
-An external is a token that the host gives to a program. It holds a kind, a `u32`, and a number, a `u64`, and only the host knows what they mean. A program can pass it around, store it and hand it back, but cannot make one. Two externals with the same kind and number are `equal?` and the same key of a table. `(external-kind x)` gives a program the kind.
+An external is a token that the host gives to a program. It holds a kind of 15 bits and a number, a `u32`, and only the host knows what they mean. Both are in its header (4.6), so an external is one word. A program can pass it around, store it and hand it back, but cannot make one. Two externals with the same kind and number are `equal?` and the same key of a table. `(external-kind x)` gives a program the kind.
 
 The number is one of two things:
 
 - **Plain data**, such as an id. The runtime keeps nothing else for it, and the host needs to do nothing when it is collected.
-- **An index** in a list that the host keeps, if the kind has the bit `external.indexed` (bit 31). Then the runtime tells the host which indexes are still in use.
+- **An index** in a list that the host keeps, if the kind has the bit `external.indexed` (bit 14, the highest). Then the runtime tells the host which indexes are still in use.
 
 **Marks.** The runtime keeps one bit for each index. `gc_external_marks()` gives the address of the record `external_marks`, whose address stays the same until `gc_init` or `gc_reset`:
 
@@ -140,7 +140,7 @@ The host scope, a table of slots of its own, is gone. The host keeps the values 
 
 A host reads some objects in memory. Where the table names an export, the read gives the same answer without a call, and a host may use either. The other reads have no export. Inside a step nothing moves (4.1), so an address read in a step stays valid until the step ends; a value from another step may be stale, and the host must not read it. A value that a host reads this way is a value it holds, and it keeps it on the current stack as one an export returned (4.4).
 
-Names are facts, objects and records of the layout JSON (4.6). An object reference `bits` is of the object type `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and the item count in `header >> length_shift`. Field `f` is the word at `header + L.fields.f.offset`, and item `i` at `header + L.items.offset + 8 * i`.
+Names are facts, objects and records of the layout JSON (4.6). An object reference `bits` is of the object type `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and, if the type has items, their count in `header >> length_shift`. Some types keep fields in the header too (4.6). Field `f` is the word at `header + L.fields.f.offset`, and item `i` at `header + L.items.offset + 8 * i`.
 
 Every read checks that the header's type number is `L.number` and that each word it reads is in memory. Memory that fails a check is broken: `ragwort` fails with the fault `malformed`, and never reads past the end.
 
@@ -150,12 +150,13 @@ Every read checks that the header's type number is `L.number` and that each word
 | Type of an object | The type number in the reference, `(bits >> type_shift) & type_mask`, against the `number` of a layout, such as `box.number`, `struct.number` or `wasm_closure.number` | None |
 | Shape test | Of layout `shape` | None |
 | Closure | Fields `wasm_closure.func_idx` and `wasm_closure.arity` (4.16) of a `wasm_closure`; the item count is the number of upvalues, and item `i` is upvalue `i`. A `wasm_case_closure` holds its upvalues the same way | None |
-| External | Fields `external.kind` and `external.number` (4.5) | None |
+| External | Header fields `external.kind` and `external.number` (4.5) | None |
 | Coroutine's state | Field `wasm_coroutine.state` of a `wasm_coroutine` (4.4) | None |
 | Root slot | The word at `base + 8 * index`, with `base` from the `RootWindow` (4.11) | None |
 | Inline flonum | From its bits, by the `flonum.*` facts below. Making one from an `f64` needs no export either | `gc_as_flonum`, `gc_flonum` |
 | Boxed flonum | Field `boxed_flonum.value` is the `f64`'s bits | `gc_as_flonum` |
 | Pair | Fields `pair.head` and `pair.tail` | `gc_car`, `gc_cdr` |
+| Length of a list | Header field `pair.length` of its first pair, or 0 if the pairs do not end in `()` | None |
 | Vector | `vector` or `immutable_vector`: the item count is the length; item `i` below it | `gc_vector_len`, `gc_vector_ref` |
 | Inline string | Tag `inline_string_tag`; the byte count in the 4 bits at `inline_string.len_shift`; the bytes from `inline_string.bytes_shift`, little-endian | `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch` |
 | Flat string | Field `flat_string.chars`: the character count in its low `flat_string.chars_bits` bits, and the unused bytes of the last item in the 3 bits at `flat_string.unused_shift`. The bytes are the items, `8 * count - unused` of them | The same |

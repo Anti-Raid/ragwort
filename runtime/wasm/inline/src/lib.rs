@@ -19,7 +19,7 @@ use ragwort_wasm_layout::{
     CURSOR_TAG, Class, ERR_NOT_FOUND, FALSE, FALSE_IDS, FIXNUM_MASK,
     FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, MODULE,
     INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET, OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD,
-    PAIR_LENGTH, PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, STRUCT_TYPE_FIELDS, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
+    PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, STRUCT_TYPE_FIELDS, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
     TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE,
     WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT,
     WINDOW_END, WINDOW_SP, kind_of_constant, kind_of_type_in, kind_types_in,
@@ -40,7 +40,7 @@ pub const MAX_SHARED_VALUES: usize = 32;
 
 // Inline allocation writes every field of these layouts directly; fail to build if any layout changes.
 const _: () = {
-    assert!(PAIR.fields == 3 && !PAIR.items);
+    assert!(PAIR.fields == 2 && !PAIR.items);
     assert!(BOX.fields == 1 && !BOX.items);
     assert!(WASM_WINDER.fields == 3 && !WASM_WINDER.items);
     assert!(WASM_CLOSURE.fields == 2 && WASM_CLOSURE.items);
@@ -952,7 +952,8 @@ impl FastPaths {
             |code| {
                 code.local_get(self.scratch).local_get(head).i64_store(self.memarg(PAIR.field_offset(PAIR_HEAD)));
                 code.local_get(self.scratch).local_get(tail).i64_store(self.memarg(PAIR.field_offset(PAIR_TAIL)));
-                // Compute proper-list length: 1 for `()`, `tail.length + 1` for a proper-list pair, else 0.
+                // Compute proper-list length: 1 for `()`, `tail.length + 1` for a proper-list pair, else 0. It takes the upper
+                // half of the header.
                 let length = self.result;
                 code.i64_const(1).local_set(length);
                 code.local_get(tail).i64_const(NULL).i64_ne().if_(BlockType::Empty);
@@ -960,10 +961,10 @@ impl FastPaths {
                 self.is_object(code, tail, PAIR);
                 code.if_(BlockType::Empty);
                 self.header(code, tail);
-                code.i64_load(self.memarg(PAIR.field_offset(PAIR_LENGTH))).local_tee(length);
+                code.i64_load32_u(self.memarg32(LENGTH_SHIFT / 8)).local_tee(length);
                 code.i64_const(1).i64_add().i64_const(0).local_get(length).i64_const(0).i64_ne().select().local_set(length);
                 code.end().end();
-                code.local_get(self.scratch).local_get(length).i64_store(self.memarg(PAIR.field_offset(PAIR_LENGTH)));
+                code.local_get(self.scratch).local_get(length).i64_store32(self.memarg32(LENGTH_SHIFT / 8));
             },
             |code| {
                 self.begin_kept(code, kept, shared);

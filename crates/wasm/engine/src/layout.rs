@@ -11,6 +11,8 @@ pub struct ObjectType {
     pub number: u16,
     /// Byte offset from the header of the end of the fields, where the items start if the type has any.
     pub items_offset: u32,
+    /// Whether the type has items. The header then holds their number.
+    pub items: bool,
 }
 
 impl ObjectType {

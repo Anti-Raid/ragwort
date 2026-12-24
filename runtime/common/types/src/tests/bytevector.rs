@@ -103,3 +103,36 @@ fn bytes_outside_the_arena_live_while_a_bytevector_reads_them() {
     arena.mutate(|_| {});
     assert_eq!(arena.frozen_values(), 0, "the store went with its bytevector");
 }
+
+/// The header holds how many bytes of the last word are unused, and it moves with the object.
+#[test]
+fn every_length_survives_a_move() {
+    let mut arena = Arena::new(4 << 20, 1);
+    arena.mutate(|mc| {
+        let bytevectors = Bytevectors::new(mc);
+        let mut made = Vec::new();
+        for len in 0..=17u8 {
+            let bytes: Vec<u8> = (1..=len).collect();
+            made.push(bytevectors.from_slice(&bytes).unwrap().value(mc));
+            made.push(bytevectors.immutable_from_slice(&bytes).unwrap().value(mc));
+            made.push(bytevectors.make(usize::from(len), 9).unwrap().value(mc));
+        }
+        mc.set_root(0, crate::pair::Pairs::new(mc).list(&made).unwrap());
+    });
+    arena.set_evacuate_all(true);
+    arena.collect();
+    arena.mutate(|mc| {
+        let pairs = crate::pair::Pairs::new(mc);
+        for (position, value) in pairs.elements(mc.root(0)).enumerate() {
+            let len = position / 3;
+            let bytes: Vec<u8> = match position % 3 {
+                2 => vec![9; len],
+                _ => (1..=len as u8).collect(),
+            };
+            let bytevector = AnyBytevector::of(value).unwrap();
+            assert_eq!((bytevector.len(mc), bytevector.to_vec(mc)), (len, bytes));
+            assert_eq!((bytevector.get(mc, len), bytevector.is_mutable()), (None, position % 3 != 1));
+        }
+        assert_eq!(pairs.list_len(mc.root(0)), Some(54));
+    });
+}

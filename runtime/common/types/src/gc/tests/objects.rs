@@ -312,3 +312,16 @@ fn any_host_fields_hold_any_type() {
     arena.collect();
     assert_eq!(live_hosts(&arena), 1);
 }
+
+/// A value that is too large for its part of the header loses bits, and leaves the rest of the header alone.
+#[test]
+fn a_header_field_stays_in_its_part() {
+    use crate::gc::slot::HeaderPart;
+    for value in [0, 1, 0x7fff, 0x8000, u32::MAX] {
+        let bits = HeaderPart::Bits.store(value);
+        assert_eq!((bits & !0xfffe_0000, HeaderPart::Bits.load(bits)), (0, value & 0x7fff));
+        let count = HeaderPart::Count.store(value);
+        assert_eq!((count as u32, HeaderPart::Count.load(count)), (0, value));
+        assert_eq!(HeaderPart::Bits.load(bits | count | 0x1_ffff), value & 0x7fff);
+    }
+}

@@ -170,7 +170,6 @@ pub const CORO_WAITING: u32 = 6;
 const _: () = {
     assert!(PAIR_HEAD < PAIR.fields as usize);
     assert!(PAIR_TAIL < PAIR.fields as usize);
-    assert!(PAIR_LENGTH < PAIR.fields as usize);
     assert!(BOX_VALUE < BOX.fields as usize);
     assert!(WASM_CLOSURE_FUNC < WASM_CLOSURE.fields as usize);
     assert!(WASM_CLOSURE_ARITY < WASM_CLOSURE.fields as usize && WASM_CLOSURE.items);
@@ -881,7 +880,7 @@ pub const HOST_CO_YIELD: i32 = 4;
 pub const HOST_FAULT: i32 = -1;
 
 /// The format of [`layout_json`]. It changes only if the file's shape changes, not when a fact does.
-pub const JSON_FORMAT: u32 = 3;
+pub const JSON_FORMAT: u32 = 4;
 
 /// A named fact of the layout.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1184,7 +1183,7 @@ const JSON_SAFE: i128 = (1 << 53) - 1;
 struct JsonWriter(String);
 
 impl JsonWriter {
-    /// Writes the objects of the JSON: for each type its `number`, its `fields` and, if it has any, its `items`.
+    /// Writes the objects of the JSON: for each type its `number`, its `fields` and, if it has any, its `header` fields and `items`.
     fn objects(&mut self) {
         self.0.push_str(",\n  \"objects\": {");
         let mut separator = "";
@@ -1195,6 +1194,7 @@ impl JsonWriter {
                 fields.push((field.name, 8 * (1 + field.index as u32), Self::object_type(field.ty)));
             }
             self.fields(&fields);
+            self.header(object.header);
             if let Some(items) = object.items {
                 self.0.push_str(&format!(",\n      \"items\": {}", Self::entry(object.layout.items_offset(), &Self::object_type(items))));
             }
@@ -1202,6 +1202,20 @@ impl JsonWriter {
             separator = ",";
         }
         self.0.push_str("\n  }");
+    }
+
+    /// Writes the fields that the header holds, each with its lowest bit and its number of bits.
+    fn header(&mut self, header: &[HeaderLayout]) {
+        if header.is_empty() {
+            return;
+        }
+        self.0.push_str(",\n      \"header\": {");
+        let mut separator = "";
+        for HeaderLayout { name, part } in header {
+            self.0.push_str(&format!("{separator}\n        \"{name}\": {{ \"shift\": {}, \"bits\": {} }}", part.shift(), part.bits()));
+            separator = ",";
+        }
+        self.0.push_str("\n      }");
     }
 
     /// Writes the records of the JSON: for each its size in `bytes` and its `fields`.

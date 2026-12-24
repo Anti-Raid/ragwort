@@ -3,13 +3,13 @@
 //!
 //! An object reference is `index << INDEX_SHIFT | type << TYPE_SHIFT | OBJECT_TAG`. Word `index` of the region is the
 //! object's header: its type number in the low 16 bits and its item count from bit [`LENGTH_SHIFT`]. The fields follow
-//! the header, and the items follow the fields.
+//! the header, and the items follow the fields. Some types keep small fields in the rest of the header: see [`HeaderPart`].
 
 use crate::gc::slot::Described;
 use crate::gc::{Items, Object, Value};
 use crate::objects;
 
-pub use crate::gc::slot::{FieldLayout, FieldType};
+pub use crate::gc::slot::{FieldLayout, FieldType, HeaderLayout, HeaderPart};
 
 #[cfg(test)]
 #[path = "tests/layout.rs"]
@@ -152,12 +152,14 @@ pub struct ObjectDescription {
     pub name: &'static str,
     pub layout: ObjectLayout,
     pub fields: &'static [FieldLayout],
+    /// The fields that the header holds.
+    pub header: &'static [HeaderLayout],
     pub items: Option<FieldType>,
 }
 
 impl ObjectDescription {
     pub const fn of<T: Described>(name: &'static str) -> Self {
-        Self { name, layout: ObjectLayout::of::<T>(), fields: T::FIELDS, items: T::ITEMS }
+        Self { name, layout: ObjectLayout::of::<T>(), fields: T::FIELDS, header: T::HEADER, items: T::ITEMS }
     }
 
     /// Adds everything that the layout JSON says of the type to `hash`.
@@ -167,6 +169,12 @@ impl ObjectDescription {
         while position < self.fields.len() {
             let field = self.fields[position];
             hash = Self::hash_type(field.ty, hash.text(field.name).number(field.index as u64));
+            position += 1;
+        }
+        let mut position = 0;
+        while position < self.header.len() {
+            let field = self.header[position];
+            hash = hash.text(field.name).number(field.part.shift() as u64).number(field.part.bits() as u64);
             position += 1;
         }
         match self.items {
@@ -238,7 +246,6 @@ pub const BOXED_FLONUM: ObjectLayout = ObjectLayout::of::<crate::gc::Boxed>();
 pub const PAIR: ObjectLayout = ObjectLayout::of::<objects::Pair>();
 pub const PAIR_HEAD: usize = objects::Pair::HEAD.index();
 pub const PAIR_TAIL: usize = objects::Pair::TAIL.index();
-pub const PAIR_LENGTH: usize = objects::Pair::LENGTH.index();
 /// A mutable vector: values as items, no fields.
 pub const VECTOR: ObjectLayout = ObjectLayout::of::<objects::Vector>();
 /// An immutable vector, laid out as [`VECTOR`].

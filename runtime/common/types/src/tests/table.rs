@@ -332,7 +332,7 @@ fn external_references_are_keys_by_kind_and_number() {
     });
 }
 
-fn user<'gc>(mc: &Mutation<'gc>, kind: u32, id: u64) -> Value<'gc> {
+fn user<'gc>(mc: &Mutation<'gc>, kind: u32, id: u32) -> Value<'gc> {
     ExternalRefs::new(mc).make(kind, id).unwrap().value(mc)
 }
 

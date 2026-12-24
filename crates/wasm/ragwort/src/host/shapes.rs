@@ -46,7 +46,7 @@ impl Host<'_> {
         if values.len() <= MAX_INLINE_ITEMS && self.base.has_room::<objects::TableRecord>(self.base.view()?, values.len())? {
             let index = shape.bits() >> INDEX_SHIFT;
             let fields = [index.to_le_bytes(), [0; 8], (values.len() as u64).to_le_bytes()];
-            return self.base.allocate::<objects::TableRecord>(&fields, values);
+            return self.base.allocate::<objects::TableRecord>([], &fields, values);
         }
         self.base.push_args(values)?;
         // The export pops the values, also if it fails.

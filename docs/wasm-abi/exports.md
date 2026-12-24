@@ -272,7 +272,7 @@ make errors of kind `error` with the `make-error` intrinsic, and cannot forge ca
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_make_external` | `(kind: u32, number: u64) -> u64` | host | Makes an external of the host's kind `kind` with the number `number`, and sets the bit of its index if `kind` has the bit `external.indexed` (4.5). `ERR_OUT_OF_BOUNDS` for an index that has no bit. |
+| `gc_make_external` | `(kind: u32, number: u32) -> u64` | host | Makes an external of the host's kind `kind` with the number `number`, and sets the bit of its index if `kind` has the bit `external.indexed` (4.5). `ERR_OUT_OF_BOUNDS` for a kind of more than 15 bits, and for an index that has no bit. |
 | `gc_external_marks` | `() -> u32` | host | Fixed byte address of the record `external_marks` (4.5; `0` if uninitialized). |
 | `gc_grow_external_marks` | `(len: u32) -> i32` | host | Makes room for the bits of at least `len` indexes and at least twice as many as before, and updates the record `external_marks` (4.5). Returns `OK`, `-ERR_OUT_OF_MEMORY` or `-ERR_OUT_OF_WORK`. |
 | `gch_charge` | `(bytes: i64, against_heap: u32) -> i32` | host | Reports `bytes` that the host keeps for externals, or gives them back if `bytes` is negative (4.5). With `against_heap` not `0` they count against the arena's limit. Returns `OK`, `-ERR_OUT_OF_MEMORY` or `-ERR_OUT_OF_WORK`. |

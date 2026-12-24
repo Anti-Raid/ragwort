@@ -39,7 +39,7 @@ impl<'gc> Bytevector<'gc> {
     /// Sets the byte at `index`. Returns `false` if `index` is out of range.
     pub fn set(self, mc: &Mutation<'gc>, index: usize, byte: u8) -> bool {
         let bytevector = self.0;
-        if index as u64 >= bytevector.bytes(mc) {
+        if index >= used(bytevector.len(mc), bytevector.unused(mc)) {
             return false;
         }
         let items = bytevector.items(mc);
@@ -52,7 +52,7 @@ impl<'gc> Bytevector<'gc> {
     /// Writes the low `size` (1..=8) little-endian bytes of `value` at `index`. Returns `false` if out of range.
     pub fn set_uint(self, mc: &Mutation<'gc>, index: usize, size: usize, value: u64) -> bool {
         let bytevector = self.0;
-        if index.checked_add(size).is_none_or(|end| end as u64 > bytevector.bytes(mc)) {
+        if index.checked_add(size).is_none_or(|end| end > used(bytevector.len(mc), bytevector.unused(mc))) {
             return false;
         }
         let (items, at, shift, mask) = (bytevector.items(mc), index / 8, index % 8 * 8, low_bytes(size));
@@ -124,8 +124,8 @@ impl<'gc> AnyBytevector<'gc> {
 
     pub fn len(self, mc: &Mutation<'gc>) -> usize {
         match self {
-            Self::Mutable(bytevector) => bytevector.0.bytes(mc) as usize,
-            Self::Immutable(bytevector) => bytevector.0.bytes(mc) as usize,
+            Self::Mutable(bytevector) => used(bytevector.0.len(mc), bytevector.0.unused(mc)),
+            Self::Immutable(bytevector) => used(bytevector.0.len(mc), bytevector.0.unused(mc)),
             Self::External(bytevector) => range_of(bytevector.0.bytes(mc)).1,
         }
     }
@@ -149,8 +149,8 @@ impl<'gc> AnyBytevector<'gc> {
     #[inline(always)]
     fn inside(self, mc: &Mutation<'gc>) -> Option<(usize, Slots<'gc, slot::u64>)> {
         match self {
-            Self::Mutable(bytevector) => Some((bytevector.0.bytes(mc) as usize, bytevector.0.items(mc))),
-            Self::Immutable(bytevector) => Some((bytevector.0.bytes(mc) as usize, bytevector.0.items(mc))),
+            Self::Mutable(bytevector) => Some((used(bytevector.0.len(mc), bytevector.0.unused(mc)), bytevector.0.items(mc))),
+            Self::Immutable(bytevector) => Some((used(bytevector.0.len(mc), bytevector.0.unused(mc)), bytevector.0.items(mc))),
             Self::External(_) => None,
         }
     }
@@ -236,8 +236,8 @@ pub struct Bytevectors<'a, 'gc> {
 impl<'a, 'gc> Bytevectors<'a, 'gc> {
     /// Returns the bytes that a new bytevector of `len` bytes takes from the budget.
     pub const fn room(len: usize) -> usize {
-        // A header and the length, then the bytes packed into words.
-        crate::gc::room_for_words(len.div_ceil(8).saturating_add(2))
+        // A header, then the bytes packed into words.
+        crate::gc::room_for_words(len.div_ceil(8).saturating_add(1))
     }
 
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
@@ -259,13 +259,13 @@ impl<'a, 'gc> Bytevectors<'a, 'gc> {
     /// Returns a bytevector of `len` copies of `fill`.
     pub fn make(&self, len: usize, fill: u8) -> Result<Bytevector<'gc>, OutOfMemory> {
         let word = u64::from_le_bytes([fill; 8]);
-        let bytevector = objects::Bytevector::new(self.mc, len as u64, words(len), word)?;
+        let bytevector = objects::Bytevector::new(self.mc, unused(len), words(len), word)?;
         clear_slack(self.mc, bytevector.items(self.mc), len, word);
         Ok(Bytevector(bytevector))
     }
 
     pub fn from_slice(&self, bytes: &[u8]) -> Result<Bytevector<'gc>, OutOfMemory> {
-        let bytevector = objects::Bytevector::new(self.mc, bytes.len() as u64, words(bytes.len()), 0)?;
+        let bytevector = objects::Bytevector::new(self.mc, unused(bytes.len()), words(bytes.len()), 0)?;
         pack(self.mc, bytevector.items(self.mc), bytes);
         Ok(Bytevector(bytevector))
     }
@@ -277,10 +277,21 @@ impl<'a, 'gc> Bytevectors<'a, 'gc> {
     }
 
     pub fn immutable_from_slice(&self, bytes: &[u8]) -> Result<AnyBytevector<'gc>, OutOfMemory> {
-        let bytevector = objects::ImmutableBytevector::new(self.mc, bytes.len() as u64, words(bytes.len()), 0)?;
+        let bytevector = objects::ImmutableBytevector::new(self.mc, unused(bytes.len()), words(bytes.len()), 0)?;
         pack(self.mc, bytevector.items(self.mc), bytes);
         Ok(AnyBytevector::Immutable(ImmutableBytevector(bytevector)))
     }
+}
+
+/// Returns how many bytes of its last word a bytevector of `len` bytes leaves unused.
+fn unused(len: usize) -> u32 {
+    (words(len) * 8 - len) as u32
+}
+
+/// Returns the length of a bytevector of `words` words that leaves `unused` bytes of the last one unused.
+#[inline(always)]
+fn used(words: usize, unused: u32) -> usize {
+    (words * 8).saturating_sub(unused as usize)
 }
 
 /// Returns a mask of the low `size` bytes of a word. `size` is 1 to 8.
