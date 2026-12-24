@@ -85,8 +85,8 @@ pub struct Signature {
     pub returns: Returns,
 }
 
-/// Every export that `exports!` declares, by group.
-pub const EXPORTS: [&[Signature]; 4] = [LIFECYCLE, COLLECTIONS, NUMBERS, CONTROL];
+/// Every export, by group.
+pub const EXPORTS: [&[Signature]; 5] = [LIFECYCLE, intrinsics::INTRINSICS, COLLECTIONS, NUMBERS, CONTROL];
 
 /// Records parameter `param` if it is a value.
 macro_rules! hold {
@@ -158,8 +158,42 @@ exports! {
     fn gc_bytevector_from_scratch(len: u32, immutable: u32) -> value = crate::bytevector_from_scratch;
     fn gc_symbol_to_scratch(sym: value) -> i32 = crate::symbol_to_scratch;
     fn gc_write_barrier(owner: value, slot_offset: u32, value: value) -> i32 = crate::write_barrier;
-    fn gc_intrinsic(op: u32, count: u32) -> value = crate::intrinsics::intrinsic;
     fn gc_last_fault() -> i32 = crate::intrinsics::last_fault;
+}
+
+// ---------------------------------------------------------------------------
+// Intrinsics
+// ---------------------------------------------------------------------------
+
+/// Declares an export for each intrinsic, `gc_i_<name>(count: u32) -> value`, which runs it on the top `count` slots. See
+/// [`crate::intrinsics::call`].
+macro_rules! intrinsic_exports {
+    ($($variant:ident $export:literal;)*) => {
+        $(
+            #[unsafe(export_name = $export)]
+            pub extern "C" fn $variant(count: u32) -> u64 {
+                crate::start_call();
+                crate::intrinsics::call::<Operation<{ Intrinsic::$variant.to_u16() }>>(count)
+            }
+        )*
+
+        /// The exports of the intrinsics, in the order of the intrinsics' numbers.
+        pub const INTRINSICS: &[Signature] = &[$(Signature { name: $export, returns: Returns::Value }),*];
+
+        /// The functions of [`INTRINSICS`], for tests that name an intrinsic at run time.
+        #[cfg(test)]
+        pub const FUNCTIONS: &[extern "C" fn(u32) -> u64] = &[$($variant),*];
+    };
+}
+
+/// The exports of the intrinsics. Each function has the name of its [`Intrinsic`].
+#[allow(non_snake_case)]
+pub mod intrinsics {
+    use ragwort_common_intrinsics::{Intrinsic, Operation};
+
+    use super::{Returns, Signature};
+
+    ragwort_common_intrinsics::each_intrinsic!(intrinsic_exports);
 }
 
 // ---------------------------------------------------------------------------

@@ -69,7 +69,7 @@ fn a_call_record_keeps_no_stale_value_in_its_marks_slot() {
 #[test]
 fn values_live_across_allocating_intrinsics_survive_collections_inside_the_step() {
     // One region with no charge between the calls, so nothing pauses: every collection here runs inside the step, in a
-    // call of `gc_intrinsic`, and only the values kept below `sp` keep `keep`, `w` and `g`.
+    // call of an intrinsic, and only the values kept below `sp` keep `keep`, `w` and `g`.
     let mut lets = String::new();
     for index in 0..8 {
         lets.push_str(&format!("(s{index} (rg/intr string-length (rg/intr make-string 2000000 #\\a)))\n"));

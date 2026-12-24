@@ -60,7 +60,7 @@ wasm-opt -O3 --strip-debug --strip-producers \
     --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
     "$BUILT" -o "$TMP"
 
-# The layout JSON, with the numbers of the intrinsics, comes from a host build of the same sources and settings
+# The layout JSON, with the arities of the intrinsics, comes from a host build of the same sources and settings
 # (RAGWORT_REGION_MB) as the runtime. The tests of ragwort-wasm-inline check it against the runtime.
 JSON="$ROOT/target/wasm32-unknown-unknown/wasm-release/ragwort_wasm_gc.layout.json"
 cargo run -q \

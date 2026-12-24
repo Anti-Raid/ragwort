@@ -8,15 +8,25 @@
 (define string-append (lambda xs (rg/intr/apply string-append xs)))
 ; `to-string` returns `x` as `display` writes it. The library has no printer of its own, so it writes with the arena's printer.
 (define to-string (lambda (x) #~"{x}"))
-(define substring (lambda (s start . end) (rg/intr/apply substring s start end)))
+(define substring
+  (case-lambda
+    ((s start) (rg/intr substring s start))
+    ((s start end) (rg/intr substring s start end))))
 (define string-ref (lambda (s k) (rg/intr string-ref s k)))
 (define string=? (lambda (s . ss) (rg/intr/apply string=? s ss)))
 (define string<? (lambda (s . ss) (rg/intr/apply string<? s ss)))
 (define string>? (lambda (s . ss) (rg/intr/apply string>? s ss)))
 (define string<=? (lambda (s . ss) (rg/intr/apply string<=? s ss)))
 (define string>=? (lambda (s . ss) (rg/intr/apply string>=? s ss)))
-(define string->list (lambda (s . range) (rg/intr/apply string->list s range)))
-(define string-join (lambda (strs . sep) (rg/intr/apply string-join strs sep)))
+(define string->list
+  (case-lambda
+    ((s) (rg/intr string->list s))
+    ((s start) (rg/intr string->list s start))
+    ((s start end) (rg/intr string->list s start end))))
+(define string-join
+  (case-lambda
+    ((strs) (rg/intr string-join strs))
+    ((strs sep) (rg/intr string-join strs sep))))
 (define char? (lambda (x) (rg/intr char? x)))
 (define char->integer (lambda (c) (rg/intr char->integer c)))
 (define integer->char (lambda (n) (rg/intr integer->char n)))
@@ -68,7 +78,10 @@
 (define char-ci>? (lambda (c . cs) (rg/intr/apply char-ci>? c cs)))
 (define char-ci<=? (lambda (c . cs) (rg/intr/apply char-ci<=? c cs)))
 (define char-ci>=? (lambda (c . cs) (rg/intr/apply char-ci>=? c cs)))
-(define make-string (lambda (k . c) (rg/intr/apply make-string k c)))
+(define make-string
+  (case-lambda
+    ((k) (rg/intr make-string k))
+    ((k c) (rg/intr make-string k c))))
 (define string (lambda cs (rg/intr list->string cs)))
 (define list->string (lambda (cs) (rg/intr list->string cs)))
 (define string-upcase (lambda (s) (rg/intr string-upcase s)))
@@ -79,8 +92,16 @@
 (define string-ci>? (lambda (s . ss) (rg/intr/apply string-ci>? s ss)))
 (define string-ci<=? (lambda (s . ss) (rg/intr/apply string-ci<=? s ss)))
 (define string-ci>=? (lambda (s . ss) (rg/intr/apply string-ci>=? s ss)))
-(define string->vector (lambda (s . range) (rg/intr/apply string->vector s range)))
-(define vector->string (lambda (v . range) (rg/intr/apply vector->string v range)))
+(define string->vector
+  (case-lambda
+    ((s) (rg/intr string->vector s))
+    ((s start) (rg/intr string->vector s start))
+    ((s start end) (rg/intr string->vector s start end))))
+(define vector->string
+  (case-lambda
+    ((v) (rg/intr vector->string v))
+    ((v start) (rg/intr vector->string v start))
+    ((v start end) (rg/intr vector->string v start end))))
 
 ; Returns the string of the characters that `f` returns for the characters of the strings. `f` is called as `map` calls it for lists.
 ; The loop is inside the lambda, as in `map`, so a call with one string is unfolded into the caller. It walks the string with
@@ -171,12 +192,24 @@
   (case-lambda
     ((s from to) (rg/intr string-replace s from to #t))
     ((s from to all?) (rg/intr string-replace s from to all?))))
-(define string-find (lambda (s part . start) (rg/intr/apply string-find s part start)))
-(define string-find-last (lambda (s part . end) (rg/intr/apply string-find-last s part end)))
+(define string-find
+  (case-lambda
+    ((s part) (rg/intr string-find s part))
+    ((s part start) (rg/intr string-find s part start))))
+(define string-find-last
+  (case-lambda
+    ((s part) (rg/intr string-find-last s part))
+    ((s part end) (rg/intr string-find-last s part end))))
 
 ; String cursors: positions that take constant time to use in any text. A procedure that takes a position takes an index or a cursor.
-(define string-find-cursor (lambda (s part . start) (rg/intr/apply string-find-cursor s part start)))
-(define string-find-last-cursor (lambda (s part . end) (rg/intr/apply string-find-last-cursor s part end)))
+(define string-find-cursor
+  (case-lambda
+    ((s part) (rg/intr string-find-cursor s part))
+    ((s part start) (rg/intr string-find-cursor s part start))))
+(define string-find-last-cursor
+  (case-lambda
+    ((s part) (rg/intr string-find-last-cursor s part))
+    ((s part end) (rg/intr string-find-last-cursor s part end))))
 (define string-cursor? (lambda (v) (rg/intr string-cursor? v)))
 (define string-cursor-start (lambda (s) (rg/intr string-cursor-start s)))
 (define string-cursor-end (lambda (s) (rg/intr string-cursor-end s)))

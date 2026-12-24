@@ -5,13 +5,12 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 ## 5. Exported Function Reference
 
 An operation that a program can run as an intrinsic, such as arithmetic, string and bytevector operations, `eqv?` and `equal?`,
-weak references and string builders, has no export of its own: a host runs it through `gc_intrinsic` (5.20), with the
-intrinsic's number from the layout JSON. A plain read that no export gives, such as the kind of a value, is a read of `memory`
+weak references and string builders, has the export `gc_i_<name>` (5.20), which takes its arguments on the stack. A plain read that no export gives, such as the kind of a value, is a read of `memory`
 by the facts of the layout JSON (4.14).
 
 **Called by** says who calls the export: the `host`, `compiled code`, or `both`. `host (optional)` marks an export that a host
 can load and run programs without. A host passes the exports of `compiled code` through when it instantiates a
-compiled module, and needs to know nothing more about them. The exception is `gc_intrinsic`, which a host may call too.
+compiled module, and needs to know nothing more about them. The exception is `gc_i_<name>`, which a host may call too.
 
 The prefix `gch_` marks an export that exists only for hosts, such as `gch_vector`, `gch_shaped_table` and `gch_table_freeze`, which stand in for an intrinsic call, `gch_charge` and `gch_host_fault`.
 
@@ -126,7 +125,7 @@ intrinsic.
 | `gc_table_len` | `(table: u64) -> i32` | host | Number of entries in `table`. |
 | `gc_table_get` | `(table: u64, key: u64) -> u64` | host | Looks up `key`; returns `ERROR_SENTINEL` with `ERR_NOT_FOUND` if absent. |
 | `gc_table_get_hinted` | `(table: u64, key: u64, cell: u32) -> u64` | both | As `gc_table_get`, and fills the cell at `cell` for the inline read (Section 4.12). |
-| `gc_table_set_hinted` | `(cell: u32) -> u64` | compiled code | Runs `table-set!` on the top three slots, the table, the key and the value, and pops them as `gc_intrinsic` does. Fills the cell at `cell` for the inline write (Section 4.12). Returns `#<void>`. With a `cell` that is none it fails with `ERR_INVALID_ARG` and pops nothing. |
+| `gc_table_set_hinted` | `(cell: u32) -> u64` | compiled code | Runs `table-set!` on the top three slots, the table, the key and the value, and pops them as `gc_i_table-set!` does. Fills the cell at `cell` for the inline write (Section 4.12). Returns `#<void>`. With a `cell` that is none it fails with `ERR_INVALID_ARG` and pops nothing. |
 | `gc_table_has` | `(table: u64, key: u64) -> i32` | host (optional) | Returns `1` if `key` is present, `0` if absent, or negative error. |
 | `gc_table_set` | `(table: u64, key: u64, val: u64) -> i32` | host | Inserts or updates `(key, val)`. Fails with `-ERR_IMMUTABLE` if frozen. |
 | `gc_table_delete` | `(table: u64, key: u64) -> i32` | host (optional) | Removes `key`. Returns `1` if removed, `0` if absent, or negative error (`-ERR_IMMUTABLE` if frozen). |
@@ -145,7 +144,7 @@ intrinsic.
 ### 5.11 Numbers (Full Numeric Tower)
 
 All arithmetic functions accept any Ragwort number (fixnum, bignum, rational, flonum, complex) unless noted as real-only. The
-arithmetic itself runs through `gc_intrinsic` (5.20).
+arithmetic itself runs through intrinsics such as `gc_i_+` (5.20).
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
@@ -242,7 +241,7 @@ See [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)
 | `gc_coroutine_suspend` | `(val: u64) -> i32` | compiled code | Leaves the running coroutine suspended with its top record at `Window.frame`, and returns the resumer's top record with `val` (rewriting a `HostEntry` record to `YieldToHost`). Raises `no-coroutine` in the main program. |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | compiled code | Marks the running coroutine dead and returns the resumer's top record with `val`. |
 | `gc_stack_grow` | `(slots: u32) -> i32` | both | Moves the running segment's records to one with at least `slots` more free words (at least doubling capacity), and updates `Window`. Never collects. |
-| `gc_stack_spread` | `(count: u32) -> i32` | compiled code | Unpacks the final list argument among the top `count` slots on the running segment, growing the segment if needed; returns the new total slot count. On a failure it pops the `count` slots, so `sp` is back where the caller found it, and returns a negative value with the failure in the last-error word: `-1` for an improper list (the refused fault, `improper-list`, which `gc_raise_fault` raises from that word as from any other), or a fatal status. It charges one unit of work per item. Spread host calls and spread intrinsic calls (`(rg/intr/apply op args...)`) both use it: the caller pushes its arguments, spreads, then calls `ragwort.host_call` or `gc_intrinsic` with the new count. `(apply values args...)` uses it to return the items (4.15). |
+| `gc_stack_spread` | `(count: u32) -> i32` | compiled code | Unpacks the final list argument among the top `count` slots on the running segment, growing the segment if needed; returns the new total slot count. On a failure it pops the `count` slots, so `sp` is back where the caller found it, and returns a negative value with the failure in the last-error word: `-1` for an improper list (the refused fault, `improper-list`, which `gc_raise_fault` raises from that word as from any other), or a fatal status. It charges one unit of work per item. Spread host calls and spread intrinsic calls (`(rg/intr/apply op args...)`) both use it: the caller pushes its arguments, spreads, then calls `ragwort.host_call` or `gc_i_<name>` with the new count. `(apply values args...)` uses it to return the items (4.15). |
 
 ### 5.16 Error Objects
 
@@ -280,22 +279,22 @@ make errors of kind `error` with the `make-error` intrinsic, and cannot forge ca
 
 ### 5.18 Weak References & Ephemeron Tables
 
-These operations are intrinsics, which a host runs with `gc_intrinsic` (5.20): `make-weak`, `weak/upgrade`,
+These operations are intrinsics, which a host runs with `gc_i_<name>` (5.20): `make-weak`, `weak/upgrade`,
 `make-ephemeron-table`, `ephemeron-table-set!` and the others of `scheme/weak`.
 
 ### 5.19 String Builders & String Buffers
 
-These operations are intrinsics, which a host runs with `gc_intrinsic` (5.20): `make-string-builder`, `string-builder-add!`,
+These operations are intrinsics, which a host runs with `gc_i_<name>` (5.20): `make-string-builder`, `string-builder-add!`,
 `make-string-buffer`, `string-buffer-add!` and the others.
 
 ### 5.20 Intrinsics
 
-See Section 4.8.
+See Section 4.8. [Intrinsics](intrinsics.md) lists every `<name>`.
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_intrinsic` | `(op: u32, count: u32) -> u64` | both | Runs intrinsic number `op` on the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them. |
-| `gc_last_fault` | `() -> i32` | host (optional) | Fault of the last `gc_intrinsic` call as an index into `Fault::KINDS`, or `-1`. Forgets the failure. A host whose `gc_intrinsic` call failed reads it before compiled code runs again, or the next error may be blamed on that call. |
+| `gc_i_<name>` | `(count: u32) -> u64` | both | Runs the intrinsic `<name>` on the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them. |
+| `gc_last_fault` | `() -> i32` | host (optional) | Fault of the last `gc_i_<name>` call as an index into `Fault::KINDS`, or `-1`. Forgets the failure. A host whose call failed reads it before compiled code runs again, or the next error may be blamed on that call. |
 
 ### 5.21 Syntax Objects
 

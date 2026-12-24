@@ -9,7 +9,7 @@
 //! `call` (see `known`). What this round cannot compile fails with [`CompileError::NotYet`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir, module};
@@ -335,6 +335,8 @@ struct Plan {
     raise: u32,
     /// The module's helpers. An emitter asks for one when it writes a call of it.
     helpers: RefCell<Helpers>,
+    /// The module's imports of intrinsics. An emitter asks for one when it writes a call of it.
+    intrinsics: RefCell<Imported>,
 }
 
 /// A function of a module that does seldom-run work out of line for the code of its forms. Its parameters are `i64`s, and so is its
@@ -417,6 +419,77 @@ impl Helpers {
     }
 }
 
+/// The function indices that a module keeps for the intrinsics that it imports. Most modules call fewer than 20 of them. Each index
+/// that no import takes costs an empty function, which the engine compiles.
+const INTRINSIC_ROOM: usize = 96;
+
+/// The intrinsics that a module imports, in the order of their first calls. Forms are added one at a time, so the module's own
+/// functions come after `room` function indices that are kept for these imports. [`Builder::finish`] fills those that no import
+/// took.
+#[derive(Clone, Default)]
+struct Imported {
+    /// The function index of the first one.
+    first: u32,
+    /// [`INTRINSIC_ROOM`], or as many as the first form needs if that is more.
+    room: usize,
+    used: Vec<Intrinsic>,
+    /// The function index of each of `used`.
+    functions: HashMap<Intrinsic, u32>,
+}
+
+impl Imported {
+    /// Returns the function of `intrinsic`, importing it at its first use.
+    fn function(&mut self, intrinsic: Intrinsic) -> u32 {
+        if let Some(&function) = self.functions.get(&intrinsic) {
+            return function;
+        }
+        let function = self.first + self.used.len() as u32;
+        self.used.push(intrinsic);
+        self.functions.insert(intrinsic, function);
+        function
+    }
+
+    /// Returns whether `needs` and the intrinsics imported so far fit in the kept indices.
+    fn has_room(&self, needs: &Needs) -> bool {
+        let mut wanted = self.used.len();
+        for intrinsic in &needs.0 {
+            if !self.functions.contains_key(intrinsic) {
+                wanted += 1;
+            }
+        }
+        wanted <= self.room
+    }
+}
+
+/// The intrinsics that the code of a form may call.
+struct Needs(HashSet<Intrinsic>);
+
+impl Needs {
+    /// Finds the needs of `program`, charging compile work for each instruction.
+    fn of(mc: &Mutation<'_>, program: &l5::Program<'_, '_>) -> Result<Needs, CompileError> {
+        // A list that a call spreads is tested with `list?`, and a switch compares its keys with `eqv?` or `equal?`.
+        let mut needs = HashSet::from([Intrinsic::IsList, Intrinsic::Eqv, Intrinsic::Equal]);
+        for function in program.functions.iter() {
+            for block in function.blocks.iter() {
+                mc.spend_work(block.insts.len() as u64 + 1)?;
+                for inst in block.insts.iter() {
+                    if let l5::Inst::Prim { prim: Prim::Intrinsic(intrinsic), .. } = inst {
+                        needs.insert(*intrinsic);
+                    }
+                }
+            }
+        }
+        Ok(Needs(needs))
+    }
+}
+
+/// The host functions that a module can declare typed imports for.
+struct HostImports {
+    hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
+    /// Whether only the host functions that the form calls are imported, as in a module of one form.
+    only_used: bool,
+}
+
 /// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.
 pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Compiled<'gc>, CompileError> {
     compile_with_hosts(mc, program, &ir::Origins::default(), &[])
@@ -430,7 +503,7 @@ fn compile_with_hosts<'gc>(
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
 ) -> Result<Compiled<'gc>, CompileError> {
     let mut builder = Builder::new();
-    let (form, constants) = builder.add_with_hosts(mc, program, origins, "init", hosts, true)?;
+    let (form, constants) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, origins, "init", HostImports { hosts, only_used: true })?;
     let linked = builder.finish();
     Ok(Compiled { bytes: linked.bytes, constants, table_size: linked.table_size, root: form.root, slots: form.slots, cells: form.cells, init: None })
 }
@@ -453,8 +526,12 @@ pub(super) const HOST_CALL_IMPORT: u32 = Convention::IMPORTED_FUNCTIONS + Extra:
 /// The type of a module's `init`. Typed host-call types and region types follow it.
 const INIT_TYPE: u32 = HOST_CALL_TYPE + 1;
 
-/// The index of a module's first own function (before any typed host imports).
-const FIRST_OWN: u32 = HOST_CALL_IMPORT + 1;
+/// The function index of a module's first typed host import. Its imports of intrinsics follow those, and its own functions follow
+/// the [`Intrinsic::COUNT`] indices kept for them.
+const FIRST_TYPED_HOST: u32 = HOST_CALL_IMPORT + 1;
+
+/// The type of the export of an intrinsic, `(i32) -> i64`, which `gc_table_set_hinted` has too.
+const INTRINSIC_TYPE: u32 = Import::TableSetHinted as u32;
 
 /// The globals that each module of a form declares after the convention's: `roots`, `program` and `cells` of [`Plan`].
 const OWN_GLOBALS: u32 = 3;
@@ -497,16 +574,16 @@ impl Prefix {
 /// procedures, and its templates are those of the shared passes. Fails with [`CompileError::NotYet`] if the form uses
 /// what this round cannot compile.
 ///
-/// With `into`, the form goes into that builder's module as its next form, and the program value holds no bytes: the
-/// module comes from [`Builder::finish`], and the value's `root` counts from that module's table base. With a
-/// [`Joining::cell`], the program value holds that code cell, which gets the module's bytes when the builder finishes.
+/// With `into`, the form goes into that module as its next form, and the program value holds the module's code cell in place
+/// of bytes. The value's `root` counts from that module's table base. If the module has no room for the form's imports, it is
+/// finished first, and the form starts the next one.
 pub fn compile_form<'id, 'gc>(
     mc: &Mutation<'gc>,
     pipeline: Pipeline<'_>,
     form: Lowered<'id, 'gc>,
     names: &mut ir::Origins<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
-    into: Option<Joining<'_, 'gc>>,
+    into: Option<&mut dyn SharedModule<'gc>>,
 ) -> Result<ragwort_common_front::Compiled<'gc>, CompileError> {
     let trees = ragwort_common_alloc::Arena::new();
     let (mut program, snapshots) = pipeline.lower_to_l5(mc, &trees, form, names, unit)?;
@@ -514,11 +591,16 @@ pub fn compile_form<'id, 'gc>(
     pipeline.optimize_l5(mc, &mut program);
     let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
     let mut cell = None;
-    let mut compiled = if let Some(Joining { builder, cell: joined }) = into {
+    let mut compiled = if let Some(module) = into {
+        let needs = Needs::of(mc, &program)?;
+        if !module.builder().has_room(&needs) {
+            module.finish(mc)?;
+        }
+        cell = Some(module.cell(mc)?);
+        let builder = module.builder();
         let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
         let init = format!("init{number}");
-        let (form, constants) = builder.add_with_hosts(mc, &program, names, &init, hosts, false)?;
-        cell = joined;
+        let (form, constants) = builder.add_with_hosts(mc, &program, &needs, names, &init, HostImports { hosts, only_used: false })?;
         Compiled {
             bytes: Vec::new(),
             constants,
@@ -698,10 +780,15 @@ pub fn fill_code_cell<'gc>(mc: &Mutation<'gc>, cell: Value<'gc>, bytes: &[u8], t
     Ok(())
 }
 
-/// A builder that [`compile_form`] adds a form to, and the code cell that the form's program value holds, if any.
-pub struct Joining<'b, 'gc> {
-    pub builder: &'b mut Builder,
-    pub cell: Option<Value<'gc>>,
+/// The module that the forms of a load share, which [`compile_form`] adds a form to.
+pub trait SharedModule<'gc> {
+    fn builder(&mut self) -> &mut Builder;
+
+    /// Returns the code cell ([`code_cell`]) that the program values of the module's forms hold, making one for its first form.
+    fn cell(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, CompileError>;
+
+    /// Writes the module and puts it into its code cell, then starts a new one. Does nothing without a form.
+    fn finish(&mut self, mc: &Mutation<'gc>) -> Result<(), CompileError>;
 }
 
 /// Returns the Wasm parameters of a function's entry: `this`, then up to `PARAMS_MAX` argument parameters.

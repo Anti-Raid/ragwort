@@ -70,7 +70,10 @@
 (define bit-field-replace (lambda (dest source start end) (rg/intr bit-field-replace dest source start end)))
 (define add1 (lambda (z) (rg/intr + z 1)))
 (define sub1 (lambda (z) (rg/intr + z -1)))
-(define number->string (lambda (z . radix) (rg/intr/apply number->string z radix)))
+(define number->string
+  (case-lambda
+    ((z) (rg/intr number->string z))
+    ((z radix) (rg/intr number->string z radix))))
 
 ; Numeric procedures.
 (define number? (lambda (x) (rg/intr number? x)))
@@ -181,15 +184,24 @@
 (define inexact->exact (lambda (z) (rg/intr exact z)))
 (define exact->inexact (lambda (z) (rg/intr inexact z)))
 (define number->integer (lambda (x) (rg/intr exact (rg/intr truncate x))))
-(define string->number (lambda (s . radix) (rg/intr/apply string->number s radix)))
+(define string->number
+  (case-lambda
+    ((s) (rg/intr string->number s))
+    ((s radix) (rg/intr string->number s radix))))
 (define exp (lambda (z) (rg/intr exp z)))
-(define log (lambda (z . base) (rg/intr/apply log z base)))
+(define log
+  (case-lambda
+    ((z) (rg/intr log z))
+    ((z base) (rg/intr log z base))))
 (define sin (lambda (z) (rg/intr sin z)))
 (define cos (lambda (z) (rg/intr cos z)))
 (define tan (lambda (z) (rg/intr tan z)))
 (define asin (lambda (z) (rg/intr asin z)))
 (define acos (lambda (z) (rg/intr acos z)))
-(define atan (lambda (z . x) (rg/intr/apply atan z x)))
+(define atan
+  (case-lambda
+    ((z) (rg/intr atan z))
+    ((z x) (rg/intr atan z x))))
 (define sqrt (lambda (z) (rg/intr sqrt z)))
 (define make-rectangular (lambda (x y) (rg/intr make-rectangular x y)))
 (define make-polar (lambda (m a) (rg/intr make-polar m a)))

@@ -20,6 +20,68 @@ fn a_call_runs_the_first_clause_that_takes_its_arguments() {
 }
 
 #[test]
+fn library_procedures_with_optional_arguments_take_every_number_of_them() {
+    // The vector keeps each procedure unknown to the compiler, so the call picks a clause as it runs.
+    let cases = [
+        ("substring", "\"abcdef\" 2", "\"cdef\""),
+        ("substring", "\"abcdef\" 2 4", "\"cd\""),
+        ("string->list", "\"abc\"", "(#\\a #\\b #\\c)"),
+        ("string->list", "\"abc\" 1", "(#\\b #\\c)"),
+        ("string->list", "\"abc\" 1 2", "(#\\b)"),
+        ("string->vector", "\"abc\"", "#(#\\a #\\b #\\c)"),
+        ("string->vector", "\"abc\" 1", "#(#\\b #\\c)"),
+        ("string->vector", "\"abc\" 1 2", "#(#\\b)"),
+        ("vector->string", "(vector #\\a #\\b #\\c)", "\"abc\""),
+        ("vector->string", "(vector #\\a #\\b #\\c) 1", "\"bc\""),
+        ("vector->string", "(vector #\\a #\\b #\\c) 1 2", "\"b\""),
+        ("string-join", "'(\"a\" \"b\")", "\"a b\""),
+        ("string-join", "'(\"a\" \"b\") \"-\"", "\"a-b\""),
+        ("string-length", "(make-string 3)", "3"),
+        ("make-string", "3 #\\x", "\"xxx\""),
+        ("string-find", "\"abab\" \"b\"", "1"),
+        ("string-find", "\"abab\" \"b\" 2", "3"),
+        ("string-find-last", "\"abab\" \"b\"", "3"),
+        ("string-find-last", "\"abab\" \"b\" 3", "1"),
+        ("string-find-cursor", "\"abab\" \"z\"", "#f"),
+        ("string-find-cursor", "\"abab\" \"z\" 2", "#f"),
+        ("string-find-last-cursor", "\"abab\" \"z\"", "#f"),
+        ("string-find-last-cursor", "\"abab\" \"z\" 2", "#f"),
+        ("number->string", "255", "\"255\""),
+        ("number->string", "255 16", "\"ff\""),
+        ("string->number", "\"11\"", "11"),
+        ("string->number", "\"11\" 2", "3"),
+        ("log", "1", "0"),
+        ("log", "8.0 2.0", "3.0"),
+        ("atan", "0", "0"),
+        ("atan", "0.0 1.0", "0.0"),
+        ("vector-length", "(make-vector 2)", "2"),
+        ("make-vector", "2 7", "#(7 7)"),
+        ("bytevector-length", "(make-bytevector 2)", "2"),
+        ("make-bytevector", "2 7", "#u8(7 7)"),
+        ("bytevector-copy", "(make-bytevector 3 1)", "#u8(1 1 1)"),
+        ("bytevector-copy", "(make-bytevector 3 1) 1", "#u8(1 1)"),
+        ("bytevector-copy", "(make-bytevector 3 1) 1 2", "#u8(1)"),
+        ("string->utf8", "\"AB\"", "#u8(65 66)"),
+        ("string->utf8", "\"AB\" 1", "#u8(66)"),
+        ("string->utf8", "\"ABC\" 1 2", "#u8(66)"),
+        ("utf8->string", "(string->utf8 \"ABC\")", "\"ABC\""),
+        ("utf8->string", "(string->utf8 \"ABC\") 1", "\"BC\""),
+        ("utf8->string", "(string->utf8 \"ABC\") 1 2", "\"B\""),
+        ("make-table", "", "#table()"),
+        ("make-table", "4", "#table()"),
+    ];
+    for (name, arguments, expected) in cases {
+        assert_eq!(eval(&format!("((vector-ref (vector {name}) 0) {arguments})")), expected, "{name} {arguments}");
+        assert_eq!(eval(&format!("({name} {arguments})")), expected, "{name} {arguments}, called directly");
+    }
+    // Too many arguments are the procedure's own error, for a direct call and for an unknown one.
+    for call in ["(substring \"abc\" 1 2 3)", "((vector-ref (vector substring) 0) \"abc\" 1 2 3)"] {
+        assert_eq!(raised(call), "substring: wrong number of arguments (expected 2 or 3, got 4)");
+    }
+    assert_eq!(raised("(make-table 1 2)"), "make-table: wrong number of arguments (expected 0 or 1, got 2)");
+}
+
+#[test]
 fn clauses_share_the_variables_around_them() {
     // Each call of `counter` makes one procedure. Its clauses read and set the same `n`.
     let counter = "(define (counter n) (case-lambda [() n] [(by) (set! n (+ n by)) n] [(by times) (set! n (+ n (* by times))) n]))

@@ -4,9 +4,16 @@
 (provide (all-var-defined-out))
 
 (define bytevector? (lambda (x) (rg/intr bytevector? x)))
-(define make-bytevector (lambda (k . fill) (rg/intr/apply make-bytevector k fill)))
+(define make-bytevector
+  (case-lambda
+    ((k) (rg/intr make-bytevector k))
+    ((k fill) (rg/intr make-bytevector k fill))))
 (define bytevector-length (lambda (bv) (rg/intr bytevector-length bv)))
-(define bytevector-copy (lambda (bv . range) (rg/intr/apply bytevector-copy bv range)))
+(define bytevector-copy
+  (case-lambda
+    ((bv) (rg/intr bytevector-copy bv))
+    ((bv start) (rg/intr bytevector-copy bv start))
+    ((bv start end) (rg/intr bytevector-copy bv start end))))
 (define bytevector-mutable? (lambda (bv) (rg/intr bytevector-mutable? bv)))
 
 ; Each procedure below reads or writes an integer at byte index k. The last two arguments of the intrinsic
@@ -39,5 +46,13 @@
 (define bytevector-s64le-set! (lambda (bv k n) (rg/intr bytevector-int-set! bv k n #f -8)))
 (define bytevector-s64be-ref (lambda (bv k) (rg/intr bytevector-int-ref bv k #t -8)))
 (define bytevector-s64be-set! (lambda (bv k n) (rg/intr bytevector-int-set! bv k n #t -8)))
-(define string->utf8 (lambda (s . range) (rg/intr/apply string->utf8 s range)))
-(define utf8->string (lambda (bv . range) (rg/intr/apply utf8->string bv range)))
+(define string->utf8
+  (case-lambda
+    ((s) (rg/intr string->utf8 s))
+    ((s start) (rg/intr string->utf8 s start))
+    ((s start end) (rg/intr string->utf8 s start end))))
+(define utf8->string
+  (case-lambda
+    ((bv) (rg/intr utf8->string bv))
+    ((bv start) (rg/intr utf8->string bv start))
+    ((bv start end) (rg/intr utf8->string bv start end))))

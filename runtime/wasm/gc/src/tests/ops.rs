@@ -1,4 +1,4 @@
-//! The operations of the exports that `gc_intrinsic` replaced (`docs/wasm-abi/exports.md`), for the runtime's tests. Each
+//! The operations of the exports that intrinsics replaced (`docs/wasm-abi/exports.md`), for the runtime's tests. Each
 //! runs its intrinsic and keeps the return convention of the export it replaces: a value or `ERROR_SENTINEL`, or an `i32`
 //! (`1`/`0` for a boolean) or a status negated.
 
@@ -6,7 +6,7 @@ use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Object, Value};
 use ragwort_common_types::table::Tables;
 
-use crate::abi::{gc_car, gc_cdr, gc_intrinsic, gch_shaped_table};
+use crate::abi::{gc_car, gc_cdr, gch_shaped_table};
 use crate::{
     ERR_NOT_FOUND, ERROR_SENTINEL, OK, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmCoroutine,
     WasmCoroutineFields, WasmWinder, WasmWinderFields, last_error, set_last_error, with_arena_mut,
@@ -14,11 +14,16 @@ use crate::{
 
 /// Calls the intrinsic `name` on `args` through the running segment.
 pub(crate) fn intrinsic(name: &str, args: &[u64]) -> u64 {
-    let number = u32::from(Intrinsic::find(name).expect("an intrinsic").to_u16());
     for arg in args {
         assert!(crate::coroutines::push(*arg) >= 0);
     }
-    gc_intrinsic(number, args.len() as u32)
+    run(name, args.len() as u32)
+}
+
+/// Runs the export of the intrinsic `name` on the top `count` slots.
+pub(crate) fn run(name: &str, count: u32) -> u64 {
+    let intrinsic = Intrinsic::find(name).expect("an intrinsic");
+    crate::abi::intrinsics::FUNCTIONS[usize::from(intrinsic.to_u16())](count)
 }
 
 /// Returns `bits` as the `i32` of an export: `1` or `0` for a boolean, the number of a fixnum, the code point of a character,

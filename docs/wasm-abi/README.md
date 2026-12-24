@@ -17,6 +17,7 @@ The ABI is split into one file per part of the system. Each section keeps its nu
 | [Host calls, externals, the scope and direct reads](host-calls-objects-scope-and-direct-reads.md) | 4.5, 4.9–4.11, 4.13, 4.14 | Externals, host calls, root slots, and host direct reads. 4.10 only says what replaces host objects, and 4.13 only points to 4.4. |
 | [Compiled programs and loading](compiled-programs-and-loading.md) | 4.18–4.21 | Compiled programs, compiled code inside an export, loading source in the runtime, and source places. |
 | [Export reference](exports.md) | 5.1–5.21 | Every export, by group. |
+| [Intrinsics](intrinsics.md) | — | The export of every intrinsic, with the arguments that it takes. |
 
 Reading order: the module and memory model, then values and errors, then steps, collection and fuel. A host that
 runs no compiled code needs those, the export reference and the direct reads (4.14). Compiled code adds the layout facts, then coroutines, records and

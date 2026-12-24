@@ -1133,7 +1133,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_status.host_yield", HOST_YIELD);
     facts.add("host_status.co_yield", HOST_CO_YIELD);
     facts.add("host_status.fault", HOST_FAULT);
-    // Code names intrinsics by number.
+    // The names of the intrinsics, which their exports have too, and their arities.
     facts.add("intrinsics", Intrinsic::index_hash());
     // The kinds: their numbers, and the kind of each value as `Kind::of_in` gives it, so a change to it changes the stamp.
     facts.add("kind_names", kind_names());
@@ -1155,8 +1155,7 @@ pub fn facts() -> Vec<Fact> {
     facts.0
 }
 
-/// Returns what a host needs to call each intrinsic through `gc_intrinsic`: `intrinsic.<name>.number`, and the numbers of
-/// arguments it takes. [`layout_json`] writes these facts after those of [`facts`]. The stamp covers them through the hash in
+/// Returns the numbers of arguments that each intrinsic takes. Its export is `gc_i_<name>`. [`layout_json`] writes these facts after those of [`facts`]. The stamp covers them through the hash in
 /// the fact `intrinsics`.
 ///
 /// `args_max` is -1 if there is no maximum. `args_even` is 1, and present, only if the count must be even.
@@ -1165,7 +1164,6 @@ pub fn intrinsic_facts() -> Vec<Fact> {
     for intrinsic in Intrinsic::ALL {
         let def = intrinsic.def();
         let shape = Shape::of(def.arity);
-        facts.add(&format!("intrinsic.{}.number", def.name), intrinsic.to_u16());
         facts.add(&format!("intrinsic.{}.args_min", def.name), shape.required);
         if shape.rest {
             facts.add(&format!("intrinsic.{}.args_max", def.name), -1i32);

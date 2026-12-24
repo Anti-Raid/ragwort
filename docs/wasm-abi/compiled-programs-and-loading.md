@@ -16,7 +16,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_root_window`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `gc_caught_trace`, `ragwort.host_call`, and typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_root_window`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `gc_caught_trace`, `ragwort.host_call`, typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls, and `gc_i_<name>` for each intrinsic that it calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
 **Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps for the lifetime of the runtime (so closures created by a form never alias a reused root slot):
 
@@ -34,13 +34,13 @@ Each region function reads the program vector from its root slot when it starts,
 - A mutable constant is shared by every run of the code.
 - Two constants are the code generator's own: the clause table of a `case-lambda` (`WasmClauses`, 4.16) and the sites vector (4.21).
 
-**Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_intrinsic` otherwise:
+**Inline operations.** Besides `+`, `-`, the comparisons, `eq?`, `car`, `cdr`, `not` and `null?`, the code does these with no runtime call in the common case, and calls `gc_i_<name>` otherwise:
 
 - `*` on two fixnums that each fit in 32 bits, whose product is a fixnum. Any other operands, and a product past the fixnums, take the call, which makes a bignum or faults.
 - `vector-ref`, `vector-set!` and `vector-length` on a vector and a fixnum index inside it. `vector-set!` takes only a mutable vector and applies the write barrier (4.5).
 - Type predicates that test only the kind (`pair?`, `vector?`, `string?`, `symbol?`, `procedure?`, `table?` and the like), and `fixnum?`. They read no memory.
 
-**Inline table reads.** A `table-ref` whose key is a constant reads through a hint cell of its own (4.12). A module asks for all of its cells in `init` with `gc_hint_cells(cells)`, where `cells` is the last item of the program value. An absent key gives the read's default; any fault raises as from `gc_intrinsic`.
+**Inline table reads.** A `table-ref` whose key is a constant reads through a hint cell of its own (4.12). A module asks for all of its cells in `init` with `gc_hint_cells(cells)`, where `cells` is the last item of the program value. An absent key gives the read's default; any fault raises as from an intrinsic.
 
 **Library imports.** A program reads an assigned variable of a library it requires with `module-ref` on the library's module vector, a constant, so the read sees every later store to it. The host registers each library by name first, in the libraries table that it passes to `gc_load_module` (4.20). A variable that the library never assigns comes in as a constant at compile time and needs no registration. A load whose library is not registered fails.
 
@@ -59,8 +59,8 @@ Each region function reads the program vector from its root slot when it starts,
 
 The code stores values only where a call may collect, and only on that call's path:
 
-- `gc_intrinsic`, including a spread intrinsic call (`gc_stack_spread`, then `gc_intrinsic`): the values go just below the arguments, with one check for room.
-- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, and `gc_intrinsic` for vectors and structs) and of inline table reads and writes (`gc_table_get_hinted`, `gc_table_set_hinted`). The fast paths store nothing.
+- `gc_i_<name>`, including a spread intrinsic call (`gc_stack_spread`, then `gc_i_<name>`): the values go just below the arguments, with one check for room.
+- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, and `gc_i_vector` and `gc_i_make-struct`) and of inline table reads and writes (`gc_table_get_hinted`, `gc_table_set_hinted`). The fast paths store nothing.
 - `gc_make_case_closure`, `gc_running`, `gc_make_coroutine` and `gc_error_irritants`.
 - Each call of a native function, whose own calls may collect.
 - The conses that build a list of arguments: the procedure and the values not yet in the list are kept around all of them.
@@ -81,7 +81,7 @@ The loader keeps what it holds between its export calls as any host does: the pr
 5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when `gc_hint_cells` refused the module's cells, `3` when root slot `r` holds no vector long enough for the code's items, and `1` after it has read the runtime's addresses and registered its guards and its sites (4.21). The stamp check and the reads of the runtime's addresses are in one setup function per module, which the first form writes and every form's `init` calls first.
 6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with its field `wasm_closure.func_idx` (4.14) and `enter_n`.
 
-**One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. Inside the runtime, the back end of a load adds each form to the builder of its open module (4.20). The module is instantiated once with `Linked.table_size` slots, then steps 2 to 5 run for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
+**One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. The builder learns which intrinsics a module calls only as the forms arrive, and Wasm numbers imports before a module's own functions. So it keeps 96 function numbers for them, or as many as the first form needs if that is more, and `finish` gives the numbers that no import took to empty functions, which nothing calls. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. Inside the runtime, the back end of a load adds each form to the builder of its open module (4.20). The module is instantiated once with `Linked.table_size` slots, then steps 2 to 5 run for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
 
 ### 4.19 Compiled code inside an export
 
@@ -212,15 +212,16 @@ that the module passes on reads the variable of the module that defines it. It c
 
 **Modules of a load.** The forms that a load compiles share one module, the **open module**, written as one module per file is
 (4.18), so the engine compiles a load in a few modules, not one per form. The open module is finished, and the next form starts a
-new one, at three points:
+new one, at four points:
 
 - when code in it must run before the load ends: compile-time code, such as a transformer or a `define-for-syntax` value, runs as
   soon as it is compiled, so it finishes the module that it is in;
 - when its code grows past 256 KiB, so the code that a load holds outside the arena stays small; finished code is a
   bytevector in the arena;
+- when the next form would take it past the 96 intrinsics that a module has room for (4.18);
 - when the forms are compiled, before the host links the first of them.
 
-So a load whose forms run no code while they compile, however many there are, makes one module per 256 KiB of code. Each form keeps its
+So a load whose forms run no code while they compile, however many there are, makes one module per 256 KiB of code, unless they call more than 96 intrinsics. Each form keeps its
 own program vector, its own `init<k>` and its own place in the order of the forms: only the module is shared.
 
 A form of an open module holds its module's **code cell** where a program value of a module of its own holds the bytes: a mutable
@@ -262,12 +263,12 @@ the program vector, the item of its site entry (`-1` for none) and the status (`
 reads the status, gives the site, raises and returns into the landing record, so each site holds a call, not that sequence.
 
 **Helpers.** Work that seldom runs is in functions that all forms of a module share, so a site holds a call and not the code. The
-compiler adds a helper to the module when a form first needs it, one for each number of values that its sites pass. Its parameters
+compiler adds a helper to the module when a form first needs it, one for each number of values that its sites pass, and for an intrinsic call one for each intrinsic too. Its parameters
 and its result are `i64`s. A site that would pass more than 32 values does the work in place.
 
 | Helper | A site calls it when | Parameters |
 |---|---|---|
-| Intrinsic call | an operation that compiled code does inline, such as an addition, needs the runtime | the live values to keep, the arguments, the intrinsic's number, the number of arguments |
+| Intrinsic call | an operation that compiled code does inline, such as an addition, needs the runtime | the live values to keep, the arguments |
 | Allocation | there is no room to allocate a pair or a closure inline | the live values to keep, then the parameters of `gc_cons` or `gc_make_closure` |
 | Pause | the work left is used up (4.15) | the live values to save in the record, then the resume function's index from the table base |
 | Call | the procedure is no closure that takes exactly these arguments | the procedure, the arguments |
@@ -321,13 +322,13 @@ at most 64 in all. A line without a file is not shown.
 compiled code makes next; the error object then names them, as the bytecode back end's does. `gc_error_who` and
 `gc_error_irritants` read them as `error-object-who` and `error-object-irritants` do. `gc_car` and `gc_cdr`, the slow paths of compiled code's
 inline `car` and `cdr`, keep their blame the same way: a `car` of a value that is no pair raises an error that names `car` and
-the value. A spread intrinsic call keeps the elements of its last argument as irritants, not the list: `gc_stack_spread` puts them on the stack in its place, and `gc_intrinsic` blames the arguments it got. An
+the value. A spread intrinsic call keeps the elements of its last argument as irritants, not the list: `gc_stack_spread` puts them on the stack in its place, and the intrinsic blames the arguments it got. An
 intrinsic that runs for its first argument, such as `wrong-type`, is blamed on that argument when it is a symbol, or a pair
 whose head is one: `(wrong-type 'cadr x)` raises an error that names `cadr` with `x` as its irritant. Library procedures
 written in Scheme raise their argument faults this way.
 
 **`debug-info` and `debug-traceback`.** Compiled code calls `gc_debug(kind, count, site)` with the request's arguments below `sp`,
-as for `gc_intrinsic`. `kind` has bit 0 for `debug-traceback` and bit 1 for a request in tail position. The requests take a
+as for an intrinsic. `kind` has bit 0 for `debug-traceback` and bit 1 for a request in tail position. The requests take a
 fixed number of arguments: `debug/info` and `debug/traceback` in `scheme/debug` have one `case-lambda` clause for each count. `site`
 is the request's entry, or `#f` for a tail request. It returns the value, or `VALUES` with the values on the stack (4.15). Level 0 of
 the running program is the request itself (`"[native]"`, line `-1`); level 1 is the frame that made it at `site`, or a gap when a

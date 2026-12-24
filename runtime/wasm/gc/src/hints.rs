@@ -18,7 +18,7 @@
 use std::cell::{Cell, RefCell};
 
 use ragwort_common_core::{Fault, Fuel};
-use ragwort_common_intrinsics::{Intrinsic, ValueFns};
+use ragwort_common_intrinsics::{Direct, Entry, Intrinsic, IntrinsicBackend};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Table;
 use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT, TABLE_READS_SEED, TableReads};
@@ -240,7 +240,7 @@ pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
     })
 }
 
-/// Runs `table-set!` on the top three slots below `sp`, the table, the key and the value, as `gc_intrinsic` does, and fills the cell at
+/// Runs `table-set!` on the top three slots below `sp`, the table, the key and the value, as `gc_i_table-set!` does, and fills the cell at
 /// byte address `cell` with where the inline write finds the value, when it can. The slow path of `Helper::TableWrite`.
 ///
 /// A write that adds the key gives the table another shape, so it does not fill the cell: the next table that comes to the same
@@ -251,12 +251,18 @@ pub fn table_set_hinted(cell: u32) -> u64 {
         return ERROR_SENTINEL;
     };
     WRITTEN.set(place);
-    crate::intrinsics::intrinsic_through(u32::from(Intrinsic::TableSet.to_u16()), 3, Some(set_entry))
+    crate::intrinsics::call::<HintedSet>(3)
 }
 
 /// The entry point of `table-set!` for [`table_set_hinted`].
-fn set_entry<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc> {
-    ValueFns::returned(set_filling(mc, fuel, args), fault)
+struct HintedSet;
+
+impl Direct for HintedSet {
+    const INTRINSIC: Intrinsic = Intrinsic::TableSet;
+
+    fn run<'gc, B: IntrinsicBackend>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc> {
+        Entry::returned(set_filling(mc, fuel, args), fault)
+    }
 }
 
 /// Sets a key of a table, and fills the cell at [`WRITTEN`] if the table had the key and has a shape.

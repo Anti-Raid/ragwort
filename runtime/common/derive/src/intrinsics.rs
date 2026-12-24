@@ -160,42 +160,58 @@ impl Operation {
         entry
     }
 
-    /// Returns the [`ValueFns`] entry for this operation in `fns::<B>()`.
-    fn fns_entry(&self, item: &Ident, area: usize) -> TokenStream {
+    /// Returns the implementation of `crate::Direct` for this operation, whose number is `number`.
+    fn direct(&self, item: &Ident, number: u16, area: usize) -> TokenStream {
+        let core = quote!(::ragwort_common_core);
         let arity = &self.written.arity;
         let variant = &self.variant;
-        let [slice, one, two, three] = Wrappers::names(area);
+        let wrapper = Wrappers::name(area);
         let backend = self.area.backend.then(|| quote!(B,));
         quote! {
-            crate::ValueFns {
-                slice: #item::#slice::<#backend { #item::#variant as u16 }, { #arity }>,
-                one: #item::#one::<#backend { #item::#variant as u16 }, { #arity }>,
-                two: #item::#two::<#backend { #item::#variant as u16 }, { #arity }>,
-                three: #item::#three::<#backend { #item::#variant as u16 }, { #arity }>,
+            impl crate::Direct for crate::Operation<#number> {
+                const INTRINSIC: #item = #item::#variant;
+
+                #[inline(always)]
+                fn run<'gc, B: crate::IntrinsicBackend>(
+                    mc: &#core::gc::Mutation<'gc>,
+                    fuel: &mut #core::Fuel,
+                    fault: &mut #core::Fault,
+                    args: &[#core::gc::Value<'gc>],
+                ) -> #core::gc::Value<'gc> {
+                    #item::#wrapper::<#backend #number, { #arity }>(mc, fuel, fault, args)
+                }
             }
         }
     }
+
+    /// Returns the entry point of this operation in the table of `entry::<B>()`.
+    fn entry_point(&self, item: &Ident, area: usize) -> TokenStream {
+        let arity = &self.written.arity;
+        let variant = &self.variant;
+        let wrapper = Wrappers::name(area);
+        let backend = self.area.backend.then(|| quote!(B,));
+        quote!(#item::#wrapper::<#backend { #item::#variant as u16 }, { #arity }>)
+    }
 }
 
-/// The functions that the table names for the operations of one area.
+/// The functions that run the operations of one area.
 struct Wrappers;
 
 impl Wrappers {
-    /// Returns the names of the functions of area `area`: for a slice of arguments, and for one, two and three.
-    fn names(area: usize) -> [Ident; 4] {
-        [format_ident!("call_slice_{area}"), format_ident!("call_one_{area}"), format_ident!("call_two_{area}"), format_ident!("call_three_{area}")]
+    /// Returns the name of the function of area `area`.
+    fn name(area: usize) -> Ident {
+        format_ident!("call_{area}")
     }
 
-    /// Returns the functions of area `area` of `item`, whose operations `spec` runs. Each checks the count and calls `spec.path`
-    /// itself, so that a function holds the code of one area. Each area has its own functions because a build without
+    /// Returns the function of area `area` of `item`, whose operations `spec` runs. It checks the count and calls `spec.path`
+    /// itself, so that it holds the code of one area. Each area has its own function because a build without
     /// optimizations copies the code that they inline into every operation.
     fn of(item: &Ident, area: usize, spec: &AreaSpec) -> TokenStream {
         let core = quote!(::ragwort_common_core);
-        let fns = quote!(crate::ValueFns);
+        let entry = quote!(crate::Entry);
         let path = &spec.path;
-        let [slice, one, two, three] = Wrappers::names(area);
+        let wrapper = Wrappers::name(area);
         let backend_param = spec.backend.then(|| quote!(B: crate::IntrinsicBackend,));
-        let backend_arg = spec.backend.then(|| quote!(B,));
         let call_path = if spec.backend { quote!(#path::<B>) } else { quote!(#path) };
         // `OP` is a constant, so the operation is found when the function is compiled.
         let of = quote!(let op = const { #item::ALL[OP as usize] };);
@@ -208,56 +224,24 @@ impl Wrappers {
         quote! {
             /// Runs the operation `OP`, whose encoded arity is `ARITY`, on a slice of arguments.
             #[inline(never)]
-            fn #slice<'gc, #backend_param const OP: u16, const ARITY: i64>(#leading args: &[#core::gc::Value<'gc>]) -> #core::gc::Value<'gc> {
-                if !#fns::accepts(ARITY, args.len() as u64) {
-                    return #fns::failed(fault, #core::Fault::Arity);
+            fn #wrapper<'gc, #backend_param const OP: u16, const ARITY: i64>(#leading args: &[#core::gc::Value<'gc>]) -> #core::gc::Value<'gc> {
+                if !#entry::accepts(ARITY, args.len() as u64) {
+                    return #entry::failed(fault, #core::Fault::Arity);
                 }
-                if #fns::in_arrays(ARITY) {
-                    return match *args {
-                        [first] => #item::#one::<#backend_arg OP, ARITY>(mc, fuel, fault, first),
-                        [first, second] => #item::#two::<#backend_arg OP, ARITY>(mc, fuel, fault, first, second),
-                        [first, second, third] => #item::#three::<#backend_arg OP, ARITY>(mc, fuel, fault, first, second, third),
-                        _ => #fns::failed(fault, #core::Fault::Arity),
+                #of
+                if #entry::in_arrays(ARITY) {
+                    // An array has its length in its type, so the operation is compiled for each number of arguments.
+                    let result = match *args {
+                        [first] => #call_path(op, #context, [first]),
+                        [first, second] => #call_path(op, #context, [first, second]),
+                        [first, second, third] => #call_path(op, #context, [first, second, third]),
+                        _ => ::core::result::Result::Err(#core::Fault::Arity),
                     };
+                    return #entry::returned(result, fault);
                 }
-                #of
-                #fns::returned(#call_path(op, #context, args), fault)
+                #entry::returned(#call_path(op, #context, args), fault)
             }
 
-            /// Runs the operation `OP` on one argument.
-            #[inline(never)]
-            fn #one<'gc, #backend_param const OP: u16, const ARITY: i64>(#leading first: #core::gc::Value<'gc>) -> #core::gc::Value<'gc> {
-                if !#fns::accepts(ARITY, 1) {
-                    return #fns::failed(fault, #core::Fault::Arity);
-                }
-                #of
-                #fns::returned(#call_path(op, #context, [first]), fault)
-            }
-
-            /// Runs the operation `OP` on two arguments.
-            #[inline(never)]
-            fn #two<'gc, #backend_param const OP: u16, const ARITY: i64>(#leading first: #core::gc::Value<'gc>, second: #core::gc::Value<'gc>) -> #core::gc::Value<'gc> {
-                if !#fns::accepts(ARITY, 2) {
-                    return #fns::failed(fault, #core::Fault::Arity);
-                }
-                #of
-                #fns::returned(#call_path(op, #context, [first, second]), fault)
-            }
-
-            /// Runs the operation `OP` on three arguments.
-            #[inline(never)]
-            fn #three<'gc, #backend_param const OP: u16, const ARITY: i64>(
-                #leading
-                first: #core::gc::Value<'gc>,
-                second: #core::gc::Value<'gc>,
-                third: #core::gc::Value<'gc>,
-            ) -> #core::gc::Value<'gc> {
-                if !#fns::accepts(ARITY, 3) {
-                    return #fns::failed(fault, #core::Fault::Arity);
-                }
-                #of
-                #fns::returned(#call_path(op, #context, [first, second, third]), fault)
-            }
         }
     }
 }
@@ -289,7 +273,9 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
     // The areas, in the order of their first operations. An area's operations need not be next to each other.
     let mut areas: Vec<&AreaSpec> = Vec::new();
     let mut entries = Vec::new();
-    let mut fn_entries = Vec::new();
+    let mut entry_points = Vec::new();
+    let mut exports = Vec::new();
+    let mut directs = Vec::new();
     for (number, operation) in operations.iter().enumerate() {
         if !names.insert(operation.written.name.value()) {
             return Err(Error::new_spanned(&operation.written.name, "two operations have this name"));
@@ -311,7 +297,9 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
             }
         };
         entries.push(operation.entry());
-        fn_entries.push(operation.fns_entry(name, area));
+        exports.push(LitStr::new(&format!("gc_i_{}", operation.written.name.value()), operation.written.name.span()));
+        directs.push(operation.direct(name, number as u16, area));
+        entry_points.push(operation.entry_point(name, area));
     }
     let mut wrappers = Vec::new();
     for (area, spec) in areas.iter().enumerate() {
@@ -357,10 +345,10 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
                 &DEFS[self as usize]
             }
 
-            /// Returns the entry points of this operation for backend `B`.
+            /// Returns the entry point of this operation for backend `B`, for a caller that learns the operation as it runs.
             #[inline]
-            pub fn fns<B: crate::IntrinsicBackend>(self) -> crate::ValueFns {
-                let table: &'static [crate::ValueFns; #total] = const { &[#(#fn_entries),*] };
+            pub fn entry<B: crate::IntrinsicBackend>(self) -> crate::EntryFn {
+                let table: &'static [crate::EntryFn; #total] = const { &[#(#entry_points),*] };
                 table[self as usize]
             }
 
@@ -370,7 +358,24 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
                 self.def().name
             }
 
+            /// Returns the name of the runtime export that runs this operation: `gc_i_` and its Scheme name.
+            pub const fn export(self) -> &'static str {
+                match self {
+                    #(#name::#variants => #exports,)*
+                }
+            }
+
             #(#wrappers)*
+        }
+
+        #(#directs)*
+
+        /// Calls the macro `$then` with every operation, in the order of their numbers: its variant and the name of its export.
+        #[macro_export]
+        macro_rules! each_intrinsic {
+            ($then:ident) => {
+                $then! { #(#variants #exports;)* }
+            };
         }
     })
 }

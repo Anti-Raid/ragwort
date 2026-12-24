@@ -646,7 +646,7 @@ fn fault_of(code: i32) -> Result<Fault, i32> {
     Ok(fault)
 }
 
-/// Returns the fault of a runtime call that failed with `status`: the intrinsic's own when the call was `gc_intrinsic`.
+/// Returns the fault of a runtime call that failed with `status`: the intrinsic's own when the call ran one.
 fn status_fault(status: i32) -> Fault {
     if let Some(fault) = crate::intrinsics::last_fault_value()
         && fault.code() == status

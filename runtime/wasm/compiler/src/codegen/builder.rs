@@ -9,23 +9,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir};
-use ragwort_common_core::host::HostDef;
 use ragwort_common_core::{ExpectedArity, MachineOp, Request};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::vector::Vectors;
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RECORD_HEADER_SLOTS};
 use wasm_encoder::{
-    CodeSection, ConstExpr, ElementSection, Elements, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
-    ImportSection, Module, TypeSection, ValType,
+    ConstExpr, ElementSection, Elements, Encode, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
+    ImportSection, Module, RawSection, SectionId, TypeSection, ValType,
 };
 
 use super::flow::{Flow, Resume, Stop, UNREACHED};
 use super::known::Known;
 use super::{
-    Constants, FIRST_OWN, INIT_TYPE, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
+    Constants, FIRST_TYPED_HOST, HostImports, INIT_TYPE, INTRINSIC_ROOM, INTRINSIC_TYPE, Imported, Needs, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
     catch_function, check, check_function, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
-use crate::Convention;
+use crate::{Convention, RUNTIME_MODULE};
 
 /// The bit of a guard's `winders` word for `gc_add_guard` that opts out of tracebacks. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 const QUIET_GUARD: u32 = 1 << 31;
@@ -77,8 +76,10 @@ pub struct Builder {
     imports: ImportSection,
     globals: GlobalSection,
     convention: Convention,
-    declared: FunctionSection,
-    code: CodeSection,
+    /// The type of each own function.
+    declared: Vec<u32>,
+    /// The encoded bodies of the own functions, in the same order.
+    code: Vec<u8>,
     exports: ExportSection,
     /// The function of each table slot, from the table base.
     table: Vec<u32>,
@@ -97,6 +98,8 @@ pub struct Builder {
     raise: Option<u32>,
     /// The function of each of the module's helpers, counted from the first own function.
     helpers: BTreeMap<Helper, u32>,
+    /// The intrinsics that the module imports.
+    intrinsics: Imported,
 }
 
 impl Default for Builder {
@@ -114,8 +117,8 @@ impl Builder {
             imports,
             globals,
             convention,
-            declared: FunctionSection::new(),
-            code: CodeSection::new(),
+            declared: Vec::new(),
+            code: Vec::new(),
             exports: ExportSection::new(),
             table: Vec::new(),
             taken: Taken::default(),
@@ -126,6 +129,7 @@ impl Builder {
             setup: None,
             raise: None,
             helpers: BTreeMap::new(),
+            intrinsics: Imported::default(),
         }
     }
 
@@ -141,36 +145,48 @@ impl Builder {
 
     /// Returns the bytes of the code of the forms added so far, which the builder holds outside the arena until it finishes.
     pub fn code_bytes(&self) -> usize {
-        self.code.byte_len()
+        self.code.len()
     }
 
     /// Returns an upper estimate of the bytes that the builder holds outside the arena: its code, its table of functions, and
     /// `HELD_PER_ITEM` bytes for each type, global, function and export, whose sections give only a count.
     pub fn held_bytes(&self) -> usize {
-        let items = self.types.len() as usize + self.globals.len() as usize + self.declared.len() as usize + self.exports.len() as usize;
+        let items = self.types.len() as usize + self.globals.len() as usize + self.declared.len() + self.exports.len() as usize;
         let table = self.table.len().saturating_mul(size_of::<u32>());
-        self.code.byte_len().saturating_add(table).saturating_add(items.saturating_mul(HELD_PER_ITEM))
+        self.code.len().saturating_add(table).saturating_add(items.saturating_mul(HELD_PER_ITEM))
+    }
+
+    /// Returns whether the module can import the intrinsics that a next form needs. A module without a form always can.
+    pub(super) fn has_room(&self, needs: &Needs) -> bool {
+        self.forms.is_empty() || self.intrinsics.has_room(needs)
     }
 
     /// Adds `program` as the next form, whose `init` is exported as `init`. Returns the form and its constants, as
-    /// [`super::Compiled::constants`]. A compile that fails leaves the builder as it was.
+    /// [`super::Compiled::constants`]. A compile that fails leaves the builder as it was. Fails with [`CompileError::TooLarge`] if
+    /// the forms together call more intrinsics than a module has room for.
     pub fn add<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, init: &str) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
-        self.add_with_hosts(mc, program, &ir::Origins::default(), init, &[], false)
+        self.add_with_hosts(mc, program, &Needs::of(mc, program)?, &ir::Origins::default(), init, HostImports { hosts: &[], only_used: false })
     }
 
-    /// Like [`Builder::add`], also declaring typed `ragwort.host/<name>` imports from `hosts` before the first form.
-    /// When `only_used` is true (a single-form module), only typed host calls actually invoked by `program` are imported.
+    /// Like [`Builder::add`], for a program that needs the intrinsics `needs`, also declaring typed `ragwort.host/<name>` imports from `hosts` before the first form.
     pub(super) fn add_with_hosts<'gc>(
         &mut self,
         mc: &Mutation<'gc>,
         program: &l5::Program<'_, 'gc>,
+        needs: &Needs,
         origins: &ir::Origins<'gc>,
         init: &str,
-        hosts: &'static [&'static [HostDef]],
-        only_used: bool,
+        HostImports { hosts, only_used }: HostImports,
     ) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
+        if !self.has_room(needs) {
+            return Err(CompileError::TooLarge);
+        }
         for function in program.functions.iter() {
             check(function)?;
+        }
+        let mut room = self.intrinsics.room;
+        if self.forms.is_empty() {
+            room = needs.0.len().max(INTRINSIC_ROOM);
         }
         // A native function makes no call, so its flow is the same whatever its calls are. It is native only if that flow is
         // one region with no loop, which the flows of its callers depend on.
@@ -208,7 +224,7 @@ impl Builder {
                         && seen_names.insert(def.name)
                         && used.as_ref().is_none_or(|set| set.contains(&host_index))
                     {
-                        let func_idx = FIRST_OWN + extra_imports;
+                        let func_idx = FIRST_TYPED_HOST + extra_imports;
                         typed_map.insert(host_index, (func_idx, arity));
                         new_typed_hosts.push((host_index, def.name, arity));
                         extra_imports += 1;
@@ -221,7 +237,8 @@ impl Builder {
 
         let convention = self.convention;
         let taken = self.taken;
-        let first_own = FIRST_OWN + extra_imports + taken.functions;
+        let own_base = Self::first_own(extra_imports, room);
+        let first_own = own_base + taken.functions;
         let first_type = INIT_TYPE + 1 + extra_types + taken.types;
         let roots = Convention::DECLARED_GLOBALS + taken.globals;
         let count = program.functions.len() as u32;
@@ -244,13 +261,12 @@ impl Builder {
             natives: Vec::new(),
             raise: 0,
             helpers: RefCell::default(),
+            intrinsics: RefCell::new(Imported { first: FIRST_TYPED_HOST + extra_imports, room, ..self.intrinsics.clone() }),
         };
         // The parameter count of each region type that this form declares, in order.
         let mut region_params = Vec::new();
         // The init function first, then every region function, then resumes, guard catch shims, and shared shims.
         let mut next_function = first_own + 1;
-        // The first form declares the typed host imports, before every own function.
-        let own_base = FIRST_OWN + extra_imports;
         // The first form writes the raise helper right after its `init`, with a type of its own.
         let raise_type = match self.raise {
             Some(offset) => {
@@ -491,6 +507,10 @@ impl Builder {
         let sites = Vectors::new(mc).immutable_from_slice(&slot_entries).map_err(|_| CompileError::OutOfMemory)?.value(mc);
         let sites_item = ragwort_wasm_layout::PROGRAM_CONSTANTS + constants.index(mc, sites)?;
         let helpers = plan.helpers.take();
+        let intrinsics = plan.intrinsics.take();
+        if intrinsics.used.len() > intrinsics.room {
+            return Err(CompileError::InvalidIrFound("a call of an intrinsic that its form does not name"));
+        }
         next_function = helpers.next;
         let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + call_shims.len() + 3);
         // The setup that every form's `init` shares is written by the first form, after its other functions.
@@ -566,6 +586,7 @@ impl Builder {
         }
 
         self.raise = Some(plan.raise - own_base);
+        self.intrinsics = intrinsics;
         for (helper, function) in helpers.functions {
             self.helpers.insert(helper, function - own_base);
         }
@@ -573,11 +594,9 @@ impl Builder {
             self.types.ty().function(vec![ValType::I64; *params], [ValType::I64]);
         }
         Prefix::own_globals(&mut self.globals);
-        for ty in declared {
-            self.declared.function(ty);
-        }
+        self.declared.extend(declared);
         for body in &bodies {
-            self.code.function(body);
+            body.encode(&mut self.code);
         }
         self.table.extend(table);
         self.exports.export(init, ExportKind::Func, first_own);
@@ -585,7 +604,7 @@ impl Builder {
         let form = LinkedForm { root: taken.table + count - 1, slots, cells, table_size, init: init.to_string() };
         self.forms.push(form.clone());
         self.taken = Taken {
-            functions: next_function - (FIRST_OWN + self.typed_imports),
+            functions: next_function - own_base,
             types: taken.types + region_params.len() as u32,
             globals: taken.globals + OWN_GLOBALS,
             table: next_slot,
@@ -593,8 +612,36 @@ impl Builder {
         Ok((form, constants.values))
     }
 
+    /// Returns the index of the first own function of a module with `typed_imports` typed host imports and room for `room`
+    /// intrinsics.
+    fn first_own(typed_imports: u32, room: usize) -> u32 {
+        FIRST_TYPED_HOST + typed_imports + room as u32
+    }
+
     /// Writes the module of every form added.
-    pub fn finish(self) -> Linked {
+    ///
+    /// The own functions were numbered as if the module imported as many intrinsics as it has room for. Empty functions take the
+    /// numbers that are left, since an import would cost every instance of the module memory and time.
+    pub fn finish(mut self) -> Linked {
+        for intrinsic in &self.intrinsics.used {
+            self.imports.import(RUNTIME_MODULE, intrinsic.export(), EntityType::Function(INTRINSIC_TYPE));
+        }
+        let mut functions = FunctionSection::new();
+        let mut code = Vec::new();
+        let unused = self.intrinsics.room - self.intrinsics.used.len();
+        (unused + self.declared.len()).encode(&mut code);
+        for _ in 0..unused {
+            functions.function(INTRINSIC_TYPE);
+            let mut empty = Function::new([]);
+            empty.instructions().unreachable().end();
+            empty.encode(&mut code);
+        }
+        for ty in &self.declared {
+            functions.function(*ty);
+        }
+        code.extend_from_slice(&self.code);
+        // The code is not held twice while the module is written.
+        self.code = Vec::new();
         let mut elements = ElementSection::new();
         let table_size = self.taken.table;
         elements.active(Some(self.convention.table), &ConstExpr::global_get(self.convention.table_base), Elements::Functions(self.table.into()));
@@ -602,11 +649,11 @@ impl Builder {
         module
             .section(&self.types)
             .section(&self.imports)
-            .section(&self.declared)
+            .section(&functions)
             .section(&self.globals)
             .section(&self.exports)
             .section(&elements)
-            .section(&self.code);
+            .section(&RawSection { id: SectionId::Code.into(), data: &code });
         Linked { bytes: module.finish(), table_size, forms: self.forms }
     }
 }

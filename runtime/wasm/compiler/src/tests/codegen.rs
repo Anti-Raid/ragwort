@@ -346,9 +346,8 @@ impl Loaded {
 
     /// Runs the intrinsic `name` on `args`, which it stores at `sp` of the running segment as compiled code does.
     fn intrinsic(&mut self, name: &str, args: &[i64]) -> i64 {
-        let number = Intrinsic::find(name).expect("an intrinsic").to_u16();
         self.push(args);
-        let result = self.call(Which::Runtime, "gc_intrinsic", &[Val::I32(i32::from(number)), Val::I32(args.len() as i32)]);
+        let result = self.call(Which::Runtime, &format!("gc_i_{name}"), &[Val::I32(args.len() as i32)]);
         assert_ne!(result, SENTINEL, "{name} failed with status {}", self.status());
         result
     }
@@ -2064,11 +2063,127 @@ fn a_builder_writes_each_form_with_its_own_items() {
     });
 }
 
-/// Returns the number of functions that the module `bytes` defines.
+/// Returns the names of the runtime functions that the module `bytes` imports for intrinsics, and of those that its functions call,
+/// in the order of the calls.
+fn intrinsics_of(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    let (mut functions, mut imported, mut called) = (Vec::new(), Vec::new(), Vec::new());
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        match payload.expect("a valid module") {
+            wasmparser::Payload::ImportSection(imports) => {
+                for import in imports.into_imports() {
+                    let import = import.expect("an import");
+                    if !matches!(import.ty, wasmparser::TypeRef::Func(_)) {
+                        continue;
+                    }
+                    if import.name.starts_with("gc_i_") {
+                        imported.push(import.name.to_string());
+                    }
+                    functions.push(import.name.to_string());
+                }
+            }
+            wasmparser::Payload::CodeSectionEntry(body) => {
+                for operator in body.get_operators_reader().expect("a body") {
+                    let wasmparser::Operator::Call { function_index } = operator.expect("an operator") else { continue };
+                    let Some(name) = functions.get(function_index as usize) else { continue };
+                    if name.starts_with("gc_i_") {
+                        called.push(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (imported, called)
+}
+
+#[test]
+fn a_module_imports_the_intrinsics_that_its_forms_call_and_no_others() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let builds = [
+            prim(Intrinsic::Quotient, vec![slot(0, false), slot(1, false)]),
+            prim(Intrinsic::Gcd, vec![slot(0, false), slot(1, false)]),
+            prim(Intrinsic::Quotient, vec![slot(1, false), slot(0, false)]),
+            prim(Intrinsic::Expt, vec![slot(0, false), slot(1, false)]),
+        ];
+        let trees = ragwort_common_alloc::Arena::new();
+        let backend = LiveBackend::new();
+        let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
+        let mut builder = Builder::new();
+        for (index, build) in builds.iter().enumerate() {
+            let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("L5");
+            pipeline.optimize_l5(mc, &mut program);
+            builder.add(mc, &program, &format!("init{index}")).expect("the form compiles");
+        }
+        let linked = builder.finish();
+        validate_baseline(&linked.bytes);
+        let (imported, called) = intrinsics_of(&linked.bytes);
+        assert_eq!(imported, ["gc_i_quotient", "gc_i_gcd", "gc_i_expt"], "each once, in the order of the first calls");
+        // Later forms add imports, but the calls of the earlier ones still reach the same functions.
+        assert_eq!(called, ["gc_i_quotient", "gc_i_gcd", "gc_i_quotient", "gc_i_expt"]);
+
+        let mut none = Builder::new();
+        let mut program = pipeline.core_to_l5(mc, &trees, &q(1), &mut ir::Origins::default()).expect("L5");
+        pipeline.optimize_l5(mc, &mut program);
+        none.add(mc, &program, "init").expect("the form compiles");
+        assert_eq!(intrinsics_of(&none.finish().bytes), (Vec::new(), Vec::new()));
+    });
+}
+
+/// Returns a program that calls `count` intrinsics on slots, starting with number `skip` of those whose names start with one of a
+/// few words, and makes a vector of the results.
+fn calls_of<'gc>(skip: usize, count: usize) -> Core<'gc> {
+    let mut calls = Vec::new();
+    for intrinsic in Intrinsic::ALL {
+        let name = intrinsic.name();
+        if !["string", "char", "bit", "bytevector", "ephemeron", "symbol", "keyword", "syntax", "table", "exact", "make-string"].iter().any(|word| name.starts_with(word)) {
+            continue;
+        }
+        let required = ragwort_common_core::arity::Shape::of(intrinsic.def().arity).required as usize;
+        calls.push(prim(intrinsic, (0..required).map(|index| slot(index as u32, false)).collect()));
+    }
+    let calls: Vec<Core<'gc>> = calls.into_iter().skip(skip).take(count).collect();
+    assert_eq!(calls.len(), count);
+    prim(Intrinsic::MakeVectorOf, calls)
+}
+
+#[test]
+fn a_module_has_room_for_a_fixed_number_of_intrinsics_or_for_its_first_form() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let trees = ragwort_common_alloc::Arena::new();
+        let backend = LiveBackend::new();
+        let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
+        let mut programs = Vec::new();
+        for build in [calls_of(0, 60), calls_of(40, 60), calls_of(0, 20), calls_of(0, 118)] {
+            let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
+            pipeline.optimize_l5(mc, &mut program);
+            programs.push(program);
+        }
+        let mut builder = Builder::new();
+        builder.add(mc, &programs[0], "init0").expect("the form compiles");
+        // Another 40 intrinsics do not fit, and refusing them leaves the module as it was. A form that brings no new ones does.
+        assert_eq!(builder.add(mc, &programs[1], "init1").err(), Some(CompileError::TooLarge));
+        builder.add(mc, &programs[2], "init1").expect("the form compiles");
+        let linked = builder.finish();
+        validate_baseline(&linked.bytes);
+        assert!((50..=INTRINSIC_ROOM).contains(&intrinsics_of(&linked.bytes).0.len()));
+
+        let mut builder = Builder::new();
+        builder.add(mc, &programs[3], "init0").expect("a form alone always has room");
+        builder.add(mc, &programs[2], "init1").expect("the form compiles");
+        let linked = builder.finish();
+        validate_baseline(&linked.bytes);
+        assert!(intrinsics_of(&linked.bytes).0.len() > INTRINSIC_ROOM);
+    });
+}
+
+/// Returns the number of functions that the module `bytes` defines, without the empty ones that stand for unused imports.
 fn functions_of(bytes: &[u8]) -> u32 {
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
         if let wasmparser::Payload::FunctionSection(functions) = payload.expect("a valid module") {
-            return functions.count();
+            let (imported, _called) = intrinsics_of(bytes);
+            return functions.count() - (INTRINSIC_ROOM - imported.len()) as u32;
         }
     }
     0

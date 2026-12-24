@@ -41,8 +41,8 @@ The state is the field `wasm_coroutine.state` of the coroutine object, and the l
 - Store record links as **byte offsets from `base`**, never raw linear-memory addresses: both `gc_stack_grow` and moving GC relocate the segment.
 - Before `gc_end_step`, every Wasm function has returned to the host (a pause, 4.15), and `Window.sp` is current.
 - Before any call that may allocate, store the live values below `sp` and write `Window.sp`: collections inside a step are always on (see 4.2).
-- Re-read `base` and `end` after `gc_begin_step`, `gc_stack_grow`, every control call (4.15), `gc_intrinsic` and `ragwort.host_call`: the segment may have moved or switched. Offsets from `base` stay valid.
-- `gc_intrinsic` (4.8) and `ragwort.host_call` (4.9) take their arguments from the top of the segment and leave their results there.
+- Re-read `base` and `end` after `gc_begin_step`, `gc_stack_grow`, every control call (4.15), every `gc_i_<name>` and `ragwort.host_call`: the segment may have moved or switched. Offsets from `base` stay valid.
+- `gc_i_<name>` (4.8) and `ragwort.host_call` (4.9) take their arguments from the top of the segment and leave their results there.
 - Main program starts with a 2048-slot segment. New coroutines default to 32 slots (`slots == 0`, minimum 8 slots). A coroutine that has ended has no segment: its field `wasm_coroutine.segment` is `#f`.
 
 **Host values.** There is always a current stack: the running coroutine's segment, or the main stack when no coroutine runs. The window shows it. The host keeps the values that it holds inside a step on it, as Lua and Luau keep a C function's values on the current thread's stack:
@@ -60,14 +60,13 @@ The state is the field `wasm_coroutine.state` of the coroutine object, and the l
 
 ### 4.8 Intrinsics
 
-The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code. The VM runs the same intrinsics. Each has a number: its position in the `Intrinsic` enum.
+The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code. Each has an export of its own, `gc_i_<name>(count) -> value`, where `<name>` is its Scheme name: `gc_i_quotient`, `gc_i_string-append`, `gc_i_table-set!`. [Intrinsics](intrinsics.md) lists them.
 
-**Call.** Compiled code stores the arguments in order at `Window.sp` (4.4), raises `sp` past them, and calls `gc_intrinsic(op, count)`, with no call for the stores. If `sp + count * 8 > end`, it calls `gc_stack_grow(count)` first and reads `Window` again. `op` is the intrinsic's number, from the index below. The call lowers `sp` by `count` whether it succeeds or fails, and the segment keeps the arguments through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
+**Call.** Compiled code stores the arguments in order at `Window.sp` (4.4), raises `sp` past them, and calls `gc_i_<name>(count)`, with no call for the stores. If `sp + count * 8 > end`, it calls `gc_stack_grow(count)` first and reads `Window` again. The call lowers `sp` by `count` whether it succeeds or fails, and the segment keeps the arguments through a collection in the call. `ragwort-wasm-inline` emits the sequence (`FastPaths::intrinsic_call`).
 
 **Refusals.** Nothing runs when:
 
 - fewer than `count` slots are in use below `sp`: `ERR_OUT_OF_BOUNDS`, and `sp` stays;
-- the intrinsic does not exist: fault `malformed`;
 - the arity refuses `count`: fault `arity`.
 
 **Faults.** A failed operation returns `ERROR_SENTINEL` with its status in the last-error word. If `gc_stack_grow` fails, `FastPaths::intrinsic_call` returns `ERROR_SENTINEL`, and the word holds the status of the growth. `gc_last_fault()` returns its fault as an index into `ragwort_common_core::Fault::KINDS`, or `-1` when the call did not fail with a fault.
@@ -76,7 +75,9 @@ The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code
 
 **Collections.** The call asks for room for a small allocation before it runs, and collects first when the arena needs it. The operation itself never asks, so one call that allocates a lot can draw on the reserve; the next call asks for what it took.
 
-**Index.** The layout JSON (4.6) gives the number and the arity of each intrinsic: `intrinsic.<name>.number`, `intrinsic.<name>.args_min` and `intrinsic.<name>.args_max` (`-1` for no maximum), and `intrinsic.<name>.args_even` (`1`) if the count must be even. The layout stamp covers them.
+**Imports.** A module imports only the intrinsics that it calls, so no call goes through a number or a table. A module that names an intrinsic the runtime lacks does not link.
+
+**Arities.** The layout JSON (4.6) gives the arity of each intrinsic: `intrinsic.<name>.args_min` and `intrinsic.<name>.args_max` (`-1` for no maximum), and `intrinsic.<name>.args_even` (`1`) if the count must be even. The layout stamp covers them.
 
 ### 4.15 Continuation records and the calling convention
 
@@ -152,7 +153,7 @@ An escape continuation that was used or whose `call/ec` returned, and a throw to
 - an entry record: its resume becomes `RaiseToHost`, which restores the winders and returns `ERROR_SENTINEL` with `STATUS_RAISED`, the value at `Window.value`;
 - a start record: the coroutine dies, and the raise goes on in its resumer.
 
-**Faults.** A runtime call that fails returns `ERROR_SENTINEL` and a status. Compiled code raises it with `gc_raise_fault(status)`, which makes the error object that the VM raises for the same fault: the intrinsic's own fault after `gc_intrinsic`, or `wrong-type`, `out-of-range`, `immutable`... for a status. `gc_raise_fault(-(kind + 2))` raises the fault of index `kind` in `Fault::KINDS` (for `value-count`, `arity`...), and `gc_raise_fault(-1)` the fault of the last refused `gc_call_target`. A fault that no guard may catch (`out-of-memory`, `out-of-fuel`) is fatal instead.
+**Faults.** A runtime call that fails returns `ERROR_SENTINEL` and a status. Compiled code raises it with `gc_raise_fault(status)`, which makes the error object that the VM raises for the same fault: the intrinsic's own fault after `gc_i_<name>`, or `wrong-type`, `out-of-range`, `immutable`... for a status. `gc_raise_fault(-(kind + 2))` raises the fault of index `kind` in `Fault::KINDS` (for `value-count`, `arity`...), and `gc_raise_fault(-1)` the fault of the last refused `gc_call_target`. A fault that no guard may catch (`out-of-memory`, `out-of-fuel`) is fatal instead.
 
 **Marks.** `Window.marks` holds the running program's marks. A frame's own marks lie above the marks saved in its top record, or above `()` when the top record is an entry, start or form record. `gc_set_mark(key, value)` replaces the frame's own mark for `key` (by identity) or adds one, so a loop that sets a mark in tail position runs in constant space; the first mark that a frame sets saves the old marks in its top call record and sets `marked`. A return restores them, so a callee's marks end with it. `gc_mark_value(key, default)` returns the nearest mark. A capture keeps the marks and a throw restores them; each coroutine has its own, and a run starts with none.
 

@@ -5,7 +5,7 @@ use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_core::arity::{ExpectedArity, Shape};
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_common_core::module::Modules;
-use ragwort_common_core::{Fault, Fuel, Operands, Traits};
+use ragwort_common_core::{Fault, Fuel, Traits};
 
 use crate::Intrinsic;
 use crate::simplify::Rule;
@@ -55,34 +55,27 @@ impl IntrinsicBackend for CommonBackend {
     const CONTINUATION_TYPE: Option<u16> = None;
 }
 
-/// The entry point of an intrinsic for any number of arguments, passed as a slice. See [`ValueFns`].
-pub type SliceFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, &mut Fault, &[Value<'gc>]) -> Value<'gc>;
+/// The entry point of an intrinsic. On error, it writes the [`Fault`] to its out-parameter and returns [`Value::VALUES`], which no
+/// intrinsic returns.
+pub type EntryFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, &mut Fault, &[Value<'gc>]) -> Value<'gc>;
 
-/// The entry point of an intrinsic for one argument. See [`ValueFns`].
-pub type OneFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, &mut Fault, Value<'gc>) -> Value<'gc>;
+/// The intrinsic numbered `NUMBER`, as a type. See [`Direct`].
+pub struct Operation<const NUMBER: u16>;
 
-/// The entry point of an intrinsic for two arguments. See [`ValueFns`].
-pub type TwoFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, &mut Fault, Value<'gc>, Value<'gc>) -> Value<'gc>;
+/// An entry point of an intrinsic that is known when the caller is compiled, so that a call of it goes through no table.
+/// `#[derive(Intrinsics)]` implements it for the [`Operation`] of each intrinsic.
+pub trait Direct {
+    /// The intrinsic that a failure blames.
+    const INTRINSIC: Intrinsic;
 
-/// The entry point of an intrinsic for three arguments. See [`ValueFns`].
-pub type ThreeFn = for<'gc> fn(&Mutation<'gc>, &mut Fuel, &mut Fault, Value<'gc>, Value<'gc>, Value<'gc>) -> Value<'gc>;
-
-/// The entry points of an intrinsic. `one`, `two` and `three` take their arguments in registers, and `slice` takes any other
-/// number.
-///
-/// On error, an entry point writes the [`Fault`] to its out-parameter and returns [`Value::VALUES`], which no intrinsic returns.
-#[derive(Clone, Copy, Debug)]
-pub struct ValueFns {
-    pub slice: SliceFn,
-    pub one: OneFn,
-    pub two: TwoFn,
-    pub three: ThreeFn,
+    /// Runs the intrinsic on `args`. It checks their number, and it fails as [`EntryFn`] says.
+    fn run<'gc, B: IntrinsicBackend>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc>;
 }
 
-/// The most operands that [`ValueFns::call`] copies to an array on the stack. More are copied to a `Vec`.
-const ON_STACK: usize = 8;
+/// What the entry points of the intrinsics share. See [`EntryFn`].
+pub struct Entry;
 
-impl ValueFns {
+impl Entry {
     /// Unwraps `result`, or writes the error into `fault` and returns [`Value::VALUES`]. The entry points of `#[derive(Intrinsics)]`
     /// use it.
     #[doc(hidden)]
@@ -97,38 +90,12 @@ impl ValueFns {
         }
     }
 
-    /// Writes `error` to `fault` and returns [`Value::VALUES`]. See [`ValueFns::returned`].
+    /// Writes `error` to `fault` and returns [`Value::VALUES`]. See [`Entry::returned`].
     #[doc(hidden)]
     #[cold]
     pub fn failed<'gc>(fault: &mut Fault, error: Fault) -> Value<'gc> {
         *fault = error;
         Value::VALUES
-    }
-
-    /// Runs the intrinsic on `operands`, through the entry point for their number.
-    #[inline(always)]
-    pub fn call<'gc>(&self, mc: &Mutation<'gc>, fuel: &mut Fuel, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
-        let mut fault = Fault::WrongType;
-        let value = match operands.count() {
-            1 => (self.one)(mc, fuel, &mut fault, operands.get(0)),
-            2 => (self.two)(mc, fuel, &mut fault, operands.get(0), operands.get(1)),
-            3 => (self.three)(mc, fuel, &mut fault, operands.get(0), operands.get(1), operands.get(2)),
-            count if count <= ON_STACK => {
-                let mut values = [Value::VOID; ON_STACK];
-                for (position, slot) in values[..count].iter_mut().enumerate() {
-                    *slot = operands.get(position);
-                }
-                (self.slice)(mc, fuel, &mut fault, &values[..count])
-            }
-            count => {
-                let mut values = Vec::with_capacity(count);
-                for position in 0..count {
-                    values.push(operands.get(position));
-                }
-                (self.slice)(mc, fuel, &mut fault, &values)
-            }
-        };
-        ValueFns::checked(value, fault)
     }
 
     /// Turns the value and the out-parameter `fault` of an entry point back into a `Result`. Callers start `fault` at
@@ -370,6 +337,6 @@ impl Intrinsic {
         fuel: &mut Fuel,
     ) -> Result<Value<'gc>, Fault> {
         let mut fault = Fault::WrongType;
-        ValueFns::checked((self.fns::<B>().slice)(mc, fuel, &mut fault, args), fault)
+        Entry::checked(self.entry::<B>()(mc, fuel, &mut fault, args), fault)
     }
 }

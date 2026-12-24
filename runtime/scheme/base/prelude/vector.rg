@@ -4,7 +4,10 @@
 (provide (all-var-defined-out))
 
 (define vector? (lambda (x) (rg/intr vector? x)))
-(define make-vector (lambda (k . fill) (rg/intr/apply make-vector k fill)))
+(define make-vector
+  (case-lambda
+    ((k) (rg/intr make-vector k))
+    ((k fill) (rg/intr make-vector k fill))))
 (define vector (lambda xs (rg/intr/apply vector xs)))
 (define vector-length (lambda (v) (rg/intr vector-length v)))
 (define vector-ref (lambda (v k) (rg/intr vector-ref v k)))

@@ -7,7 +7,10 @@
 ; a character or a boolean is a key by its value. Anything else is a key by identity. For a key
 ; the table does not have, `table-ref` gives its third argument, or #f without one.
 (define table? (lambda (x) (rg/intr table? x)))
-(define make-table (lambda room (rg/intr/apply make-table room)))
+(define make-table
+  (case-lambda
+    (() (rg/intr make-table))
+    ((room) (rg/intr make-table room))))
 (define table (lambda entries (rg/intr/apply table entries)))
 (define table-ref (lambda (t key [default #f]) (rg/intr table-ref t key default)))
 (define table-set! (lambda (t key value) (rg/intr table-set! t key value)))

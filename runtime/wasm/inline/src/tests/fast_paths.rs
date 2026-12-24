@@ -44,7 +44,7 @@ enum Probe {
     /// Reads of the first and third upvalue of a closure.
     ClosureFirst,
     ClosureThird,
-    /// Calls of standard intrinsics through `gc_intrinsic`.
+    /// Calls of standard intrinsics through their exports.
     CallCar,
     CallStringAppend,
     CallListTail,
@@ -185,9 +185,8 @@ impl Probe {
             make_closure = Some(first + 4);
         }
         if let Some(name) = self.intrinsic() {
-            let op = Intrinsic::find(name).expect("the runtime has the intrinsic").to_u16();
             let args: Vec<u32> = (0..self.params().len() as u32).collect();
-            paths.intrinsic_call(code, u32::from(op), &args, &[], None);
+            paths.intrinsic_call(code, import_of(name), &args, &[], None);
             return;
         }
         match self {
@@ -208,10 +207,10 @@ impl Probe {
             Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2), &[]),
             Probe::MakeClosure => paths.make_closure(code, |c| { c.local_get(0); }, ARITY_REST | 2, 3, &[], make_closure),
             Probe::MakeClosureWide => paths.make_closure(code, |c| { c.local_get(0); }, 1, MAX_INLINE_UPVALUES + 2, &[], None),
-            Probe::MakeVector => paths.make_vector(code, op_of("vector"), &[0, 1, 2], &[], None),
-            Probe::MakeVectorEmpty => paths.make_vector(code, op_of("vector"), &[], &[], None),
-            Probe::MakeVectorWide => paths.make_vector(code, op_of("vector"), &[0; MAX_INLINE_ITEMS + 1], &[], None),
-            Probe::MakeStruct => paths.make_struct(code, op_of("make-struct"), &[0, 1, 2], &[], None),
+            Probe::MakeVector => paths.make_vector(code, import_of("vector"), &[0, 1, 2], &[], None),
+            Probe::MakeVectorEmpty => paths.make_vector(code, import_of("vector"), &[], &[], None),
+            Probe::MakeVectorWide => paths.make_vector(code, import_of("vector"), &[0; MAX_INLINE_ITEMS + 1], &[], None),
+            Probe::MakeStruct => paths.make_struct(code, import_of("make-struct"), &[0, 1, 2], &[], None),
             Probe::ClosureFirst => paths.closure_item(code, 0, 0),
             Probe::ClosureThird => paths.closure_item(code, 0, 2),
             Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[], tables),
@@ -221,17 +220,29 @@ impl Probe {
     }
 }
 
-/// Returns the number of the intrinsic `name`.
-fn op_of(name: &str) -> u32 {
-    u32::from(Intrinsic::find(name).expect("the runtime has the intrinsic").to_u16())
+/// The intrinsics that the probe module imports, after the imports of [`Import`].
+const PROBE_INTRINSICS: [&str; 9] = ["car", "string-append", "list-tail", "vector-set!", "quotient", "length", "list?", "vector", "make-struct"];
+
+/// Returns the function of the probe module's import of the intrinsic `name`.
+fn import_of(name: &str) -> u32 {
+    let position = PROBE_INTRINSICS.iter().position(|intrinsic| *intrinsic == name).expect("an import of the probe module");
+    (Import::COUNT + position) as u32
 }
 
 /// The helpers that the probes of a sharing probe module call.
 const PROBE_HELPERS: [Helper; 5] =
     [Helper::WriteBarrier, Helper::TableRead, Helper::Kept(Import::TableGetHinted, 0), Helper::Kept(Import::Cons, 0), Helper::Kept(Import::MakeClosure, 0)];
 
-/// The most values of the shared intrinsic calls that the probe module exports, from `shared_0` up.
-const SHARED_VALUES: u32 = 4;
+/// The shared intrinsic calls that the probe module exports: a name, the intrinsic, and the numbers of its arguments and of the
+/// values it keeps.
+const SHARED: [(&str, &str, usize, usize); 6] = [
+    ("append_none", "string-append", 0, 0),
+    ("append", "string-append", 2, 0),
+    ("append_keeping_one", "string-append", 2, 1),
+    ("append_keeping_two", "string-append", 2, 2),
+    ("vector_keeping_one", "vector", 0, 1),
+    ("quotient_keeping_one", "quotient", 2, 1),
+];
 
 /// The probe module's global that holds the address of its cells for inline table reads, which it exports as `cells`.
 const CELLS: u32 = 7;
@@ -250,6 +261,11 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     let mut imports = ImportSection::new();
     imports.import("gc", "memory", MemoryType { minimum: 0, maximum: None, memory64: false, shared: false, page_size_log2: None });
     let functions = Import::declare(&mut types, &mut imports, "gc", 0, 0);
+    for name in PROBE_INTRINSICS {
+        let intrinsic = Intrinsic::find(name).expect("the runtime has the intrinsic");
+        // `gc_table_set_hinted` has the same type.
+        imports.import("gc", intrinsic.export(), EntityType::Function(Import::TableSetHinted as u32));
+    }
     let mut globals = GlobalSection::new();
     for _ in 0..=CELLS {
         globals.global(GlobalType { val_type: ValType::I32, mutable: true, shared: false }, &ConstExpr::i32_const(0));
@@ -258,7 +274,7 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     let mut code = CodeSection::new();
     let mut exports = ExportSection::new();
     let first_type = Import::COUNT as u32;
-    let first_function = Import::COUNT as u32;
+    let first_function = (Import::COUNT + PROBE_INTRINSICS.len()) as u32;
 
     types.ty().function([], [ValType::I32]);
     declared.function(first_type);
@@ -290,7 +306,7 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     // The helpers follow the probes, the shared intrinsic calls and the helper of two kept values.
     let mut helpers = None;
     if sharing {
-        helpers = Some(first_function + 1 + Probe::ALL.len() as u32 + SHARED_VALUES + 2);
+        helpers = Some(first_function + 1 + (Probe::ALL.len() + SHARED.len()) as u32 + 1);
     }
     for (position, probe) in (1..).zip(Probe::ALL) {
         types.ty().function(probe.params().iter().copied(), probe.results().iter().copied());
@@ -303,12 +319,11 @@ fn probe_module(sharing: bool) -> Vec<u8> {
         code.function(&function);
         exports.export(probe.name(), ExportKind::Func, first_function + position);
     }
-    for values in 0..=SHARED_VALUES {
-        let position = 1 + Probe::ALL.len() as u32 + values;
-        types.ty().function(vec![ValType::I64; values as usize + 2], [ValType::I64]);
+    for (position, (name, intrinsic, args, kept)) in (1 + Probe::ALL.len() as u32..).zip(SHARED) {
+        types.ty().function(vec![ValType::I64; kept + args], [ValType::I64]);
         declared.function(first_type + position);
-        code.function(&paths.helper(Helper::Intrinsic(values as usize)));
-        exports.export(&format!("shared_{values}"), ExportKind::Func, first_function + position);
+        code.function(&paths.helper(Helper::Intrinsic { function: import_of(intrinsic), args, kept }));
+        exports.export(name, ExportKind::Func, first_function + position);
     }
     let mut others = vec![Helper::Kept(Import::TableGetHinted, 2)];
     if sharing {
@@ -316,7 +331,7 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     }
     others.extend([Helper::TableWrite, Helper::TableSet(4)]);
     others.extend(EXPORTED_HELPERS.iter().map(|(helper, _)| *helper));
-    for (position, helper) in (1 + Probe::ALL.len() as u32 + SHARED_VALUES + 1..).zip(others) {
+    for (position, helper) in (1 + (Probe::ALL.len() + SHARED.len()) as u32..).zip(others) {
         types.ty().function(vec![ValType::I64; helper.params()], [ValType::I64]);
         declared.function(first_type + position);
         code.function(&paths.helper(helper));
@@ -480,14 +495,8 @@ impl Linked {
 
     /// Runs the intrinsic `name` on `args`, which it stores at `sp` of the running segment as compiled code does.
     fn intrinsic(&mut self, name: &str, args: &[u64]) -> u64 {
-        let number = Intrinsic::find(name).expect("an intrinsic").to_u16();
-        self.intrinsic_by_number(i32::from(number), args)
-    }
-
-    /// Runs the intrinsic with the number `number` as [`Linked::intrinsic`] does.
-    fn intrinsic_by_number(&mut self, number: i32, args: &[u64]) -> u64 {
         self.push(args);
-        self.runtime_value::<(i32, i32)>("gc_intrinsic", (number, args.len() as i32)) as u64
+        self.runtime_value::<i32>(&format!("gc_i_{name}"), args.len() as i32) as u64
     }
 
     /// Pushes `args` on the running segment, which must have room for them.
@@ -1267,24 +1276,22 @@ fn intrinsic_calls_return_what_the_intrinsics_return() {
 fn a_shared_intrinsic_call_returns_what_the_intrinsic_returns_and_lowers_sp() {
     let mut linked = Linked::new();
     let (left, right) = (linked.string("ab") as i64, linked.string("cd") as i64);
-    let append = i64::from(op_of("string-append"));
-    let (quotient, vector) = (i64::from(op_of("quotient")), i64::from(op_of("vector")));
     let kept = fixnum(5) as i64;
 
-    // The arguments are the last of the values, whatever number of them is only kept.
-    let empty = linked.probe_value::<(i64, i64)>("shared_0", (append, 0)) as u64;
+    // The arguments are the last of the values, after those that are only kept.
+    let empty = linked.probe_value::<()>("append_none", ()) as u64;
     assert_eq!(linked.text(empty), "");
-    let joined = linked.probe_value::<(i64, i64, i64, i64)>("shared_2", (left, right, append, 2)) as u64;
+    let joined = linked.probe_value::<(i64, i64)>("append", (left, right)) as u64;
     assert_eq!(linked.text(joined), "abcd");
-    let joined = linked.probe_value::<(i64, i64, i64, i64, i64, i64)>("shared_4", (kept, kept, right, left, append, 2)) as u64;
+    let joined = linked.probe_value::<(i64, i64, i64, i64)>("append_keeping_two", (kept, kept, right, left)) as u64;
     assert_eq!(linked.text(joined), "cdab");
-    let made = linked.probe_value::<(i64, i64, i64)>("shared_1", (kept, vector, 0)) as u64;
+    let made = linked.probe_value::<i64>("vector_keeping_one", kept) as u64;
     assert_eq!(linked.runtime_call::<i64, i32>("gc_vector_len", made as i64), 0);
     assert_eq!(linked.stack_depth(), 0);
 
     // A failure is the intrinsic's, with its status in the last-error word.
     let one = fixnum(1) as i64;
-    let failed = linked.probe_value::<(i64, i64, i64, i64, i64)>("shared_3", (kept, one, fixnum(0) as i64, quotient, 2)) as u64;
+    let failed = linked.probe_value::<(i64, i64, i64)>("quotient_keeping_one", (kept, one, fixnum(0) as i64)) as u64;
     assert_eq!(failed, ERROR_SENTINEL);
     let status = linked.last_error();
     assert_eq!(linked.probe_value::<(i64, i64)>("call_quotient", (one, fixnum(0) as i64)) as u64, ERROR_SENTINEL);
@@ -1309,7 +1316,6 @@ fn a_helper_that_keeps_values_has_them_on_the_stack_during_its_call() {
 fn a_shared_intrinsic_call_grows_a_full_segment() {
     let mut linked = Linked::new();
     let (left, right) = (linked.string("ab") as i64, linked.string("cd") as i64);
-    let append = i64::from(op_of("string-append"));
     let window = linked.runtime_call::<(), i32>("gc_stack_window", ()) as usize;
     let mut fields = [0; 12];
     linked.memory.read(&linked.store, window, &mut fields).expect("the window");
@@ -1320,7 +1326,7 @@ fn a_shared_intrinsic_call_grows_a_full_segment() {
     linked.memory.write(&mut linked.store, base as usize, &vec![0; filled as usize * 8]).expect("the segment");
     linked.memory.write(&mut linked.store, window + 8, &(end - 8).to_le_bytes()).expect("sp");
     assert_eq!(linked.stack_depth(), filled as i32);
-    let joined = linked.probe_value::<(i64, i64, i64, i64, i64)>("shared_3", (0, left, right, append, 2)) as u64;
+    let joined = linked.probe_value::<(i64, i64, i64)>("append_keeping_one", (0, left, right)) as u64;
     assert_eq!(linked.text(joined), "abcd");
     assert_eq!(linked.stack_depth(), filled as i32);
 }
@@ -2068,7 +2074,7 @@ fn the_layout_json_next_to_the_asset_is_this_build_s_and_has_the_runtime_stamp()
 }
 
 #[test]
-fn the_layout_json_gives_the_numbers_and_arities_that_the_runtime_takes() {
+fn the_layout_json_gives_the_arities_that_the_runtime_takes() {
     let mut facts = std::collections::HashMap::new();
     for fact in ragwort_wasm_layout::intrinsic_facts() {
         if let Some(key) = fact.name.strip_prefix("intrinsic.") {
@@ -2076,14 +2082,12 @@ fn the_layout_json_gives_the_numbers_and_arities_that_the_runtime_takes() {
         }
     }
     let mut linked = Linked::new();
-    let pair = linked.cons(fixnum(1), fixnum(2));
-    assert_eq!(linked.intrinsic_by_number(facts["cdr.number"] as i32, &[pair]), fixnum(2));
     let wrong_count = i32::try_from(ragwort_common_core::Fault::Arity.kind()).expect("a small number");
-    let mut numbers = Vec::new();
-    for (key, &number) in &facts {
-        let Some(name) = key.strip_suffix(".number") else { continue };
-        numbers.push(number);
-        let (least, most) = (facts[&format!("{name}.args_min")], facts[&format!("{name}.args_max")]);
+    let mut names = Vec::new();
+    for (key, &least) in &facts {
+        let Some(name) = key.strip_suffix(".args_min") else { continue };
+        names.push(name);
+        let most = facts[&format!("{name}.args_max")];
         // The runtime checks the count before it runs the intrinsic, so counts that it refuses are safe to try.
         let mut refused = Vec::new();
         if least > 0 {
@@ -2097,13 +2101,14 @@ fn the_layout_json_gives_the_numbers_and_arities_that_the_runtime_takes() {
         }
         for count in refused {
             let args = vec![fixnum(0); count as usize];
-            assert_eq!(linked.intrinsic_by_number(number as i32, &args), ERROR_SENTINEL, "{name} of {count}");
+            assert_eq!(linked.intrinsic(name, &args), ERROR_SENTINEL, "{name} of {count}");
             assert_eq!(linked.runtime_call::<(), i32>("gc_last_fault", ()), wrong_count, "{name} of {count}");
         }
     }
-    numbers.sort_unstable();
-    let expected: Vec<i128> = (0..Intrinsic::COUNT as i128).collect();
-    assert_eq!(numbers, expected, "each intrinsic of the runtime has one number in the JSON");
+    names.sort_unstable();
+    let mut expected: Vec<&str> = Intrinsic::ALL.iter().map(|intrinsic| intrinsic.name()).collect();
+    expected.sort_unstable();
+    assert_eq!(names, expected, "the JSON has each intrinsic of the runtime once");
 }
 
 /// Reads `(cursor, end, young)` directly from the runtime's bump-allocation window in linear memory.

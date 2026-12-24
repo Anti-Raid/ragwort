@@ -151,7 +151,6 @@ pub enum Import {
     BoxSet,
     StackWindow,
     StackGrow,
-    Intrinsic,
     HintEpochAddr,
     HintCells,
     TableGetHinted,
@@ -159,7 +158,7 @@ pub enum Import {
 }
 
 impl Import {
-    pub const COUNT: usize = 27;
+    pub const COUNT: usize = 26;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
@@ -183,7 +182,6 @@ impl Import {
         Import::BoxSet,
         Import::StackWindow,
         Import::StackGrow,
-        Import::Intrinsic,
         Import::HintEpochAddr,
         Import::HintCells,
         Import::TableGetHinted,
@@ -215,7 +213,6 @@ impl Import {
             Import::BoxSet => "gc_box_set",
             Import::StackWindow => "gc_stack_window",
             Import::StackGrow => "gc_stack_grow",
-            Import::Intrinsic => "gc_intrinsic",
             Import::HintEpochAddr => "gc_hint_epoch_addr",
             Import::HintCells => "gc_hint_cells",
             Import::TableGetHinted => "gc_table_get_hinted",
@@ -236,7 +233,6 @@ impl Import {
             Import::Car | Import::Cdr | Import::MakeBox | Import::BoxGet | Import::VectorLen => &[ValType::I64],
             Import::StackGrow | Import::HintCells | Import::TableSetHinted => &[ValType::I32],
             Import::TableGetHinted => &[ValType::I64, ValType::I64, ValType::I32],
-            Import::Intrinsic => &[ValType::I32, ValType::I32],
             Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
             Import::Cons | Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
             Import::MakeWinder => &[ValType::I64, ValType::I64, ValType::I64],
@@ -271,7 +267,6 @@ impl Import {
             | Import::MakeClosure
             | Import::VectorRef
             | Import::StructRef
-            | Import::Intrinsic
             | Import::TableGetHinted
             | Import::TableSetHinted => &[ValType::I64],
         }
@@ -353,9 +348,9 @@ pub enum Slot {
 /// parameters are `i64`s, and so is its result.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Helper {
-    /// Makes the [`FastPaths::intrinsic_call`]s of `.0` values. Its parameters are the kept values, the arguments, the
-    /// intrinsic's number and the number of arguments.
-    Intrinsic(usize),
+    /// Makes a [`FastPaths::intrinsic_call`] of `function` with `args` arguments that keeps `kept` values. Its parameters are the
+    /// kept values, then the arguments.
+    Intrinsic { function: u32, args: usize, kept: usize },
     /// Calls import `.0`, which returns an `i64`, and keeps `.1` values through the call. Its parameters are the kept values, then
     /// those of the import.
     Kept(Import, usize),
@@ -417,7 +412,7 @@ impl Helper {
     /// The number of values that a site passes, kept values and arguments together.
     pub fn values(self) -> usize {
         match self {
-            Helper::Intrinsic(values) => values,
+            Helper::Intrinsic { args, kept, .. } => kept + args,
             Helper::Kept(import, kept) => kept + import.params().len(),
             Helper::WriteBarrier | Helper::TableRead => 3,
             Helper::TableWrite => 4,
@@ -431,7 +426,6 @@ impl Helper {
     /// The number of parameters.
     pub fn params(self) -> usize {
         match self {
-            Helper::Intrinsic(values) => values + 2,
             Helper::TableSet(values) => values + 1,
             _ => self.values(),
         }
@@ -693,8 +687,8 @@ impl FastPaths {
         self.field(code, value, PAIR, PAIR_TAIL, Import::Cdr);
     }
 
-    /// `gc_intrinsic`: pushes the result of intrinsic number `op` on the values in locals `args`, or the error sentinel. The
-    /// numbers are those of `ragwort_common_intrinsics::Intrinsic`.
+    /// Pushes the result of an intrinsic on the values in locals `args`, or the error sentinel. `function` is the module's import of
+    /// the intrinsic's export, `gc_i_<name>`.
     ///
     /// The arguments go at `sp` of the running segment, which keeps them through a collection in the call, and `sp` rises
     /// past them, with no call. The call lowers `sp` again. If the segment has no room, `gc_stack_grow` moves it first; if
@@ -703,14 +697,14 @@ impl FastPaths {
     /// The values in locals `kept` go below the arguments, so the collection keeps them too, and `sp` is lowered past them
     /// after the call. See [`FastPaths::keep`].
     ///
-    /// `shared` is the module's [`Helper::Intrinsic`] for this many values, which does all of that out of line. Without one the
+    /// `shared` is the module's [`Helper::Intrinsic`] for this call, which does all of that out of line. Without one the
     /// code is emitted here.
-    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
+    pub fn intrinsic_call(&self, code: &mut InstructionSink<'_>, function: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
         if let Some(shared) = shared {
             for local in kept.iter().chain(args) {
                 code.local_get(*local);
             }
-            code.i64_const(i64::from(op)).i64_const(args.len() as i64).call(shared);
+            code.call(shared);
             return;
         }
         code.block(BlockType::Empty);
@@ -719,7 +713,7 @@ impl FastPaths {
         values.extend_from_slice(args);
         self.push(code, &values);
         let count = args.len() as i32;
-        code.i32_const(op as i32).i32_const(count).call(self.function(Import::Intrinsic)).local_set(self.result);
+        code.i32_const(count).call(function).local_set(self.result);
         self.lower_past(code, kept);
         code.end().local_get(self.result);
     }
@@ -737,7 +731,11 @@ impl FastPaths {
         let mut function = Function::new(locals);
         let mut code = function.instructions();
         match helper {
-            Helper::Intrinsic(values) => paths.intrinsic_helper(&mut code, values as u32),
+            Helper::Intrinsic { function, args, kept } => {
+                let locals: Vec<u32> = (0..(kept + args) as u32).collect();
+                let (kept, args) = locals.split_at(kept);
+                paths.intrinsic_call(&mut code, function, args, kept, None);
+            }
             Helper::Kept(import, kept) => {
                 let locals: Vec<u32> = (0..kept as u32).collect();
                 paths.keep(&mut code, &locals);
@@ -1263,20 +1261,6 @@ impl FastPaths {
         code.i64_const(FLONUM_SPECIAL_BASE as i64).i64_add().return_();
     }
 
-    /// Emits the body of [`Helper::Intrinsic`] for `values` values.
-    fn intrinsic_helper(&self, code: &mut InstructionSink<'_>, values: u32) {
-        let (op, count) = (values, values + 1);
-        let locals: Vec<u32> = (0..values).collect();
-        code.block(BlockType::Empty);
-        self.push(code, &locals);
-        code.local_get(op).i32_wrap_i64().local_get(count).i32_wrap_i64().call(self.function(Import::Intrinsic)).local_set(self.result);
-        // The call took the arguments off the stack. The kept values are the rest.
-        code.global_get(self.window).global_get(self.window).i32_load(self.window_field(WINDOW_SP));
-        code.i32_const(values as i32).local_get(count).i32_wrap_i64().i32_sub().i32_const(3).i32_shl().i32_sub();
-        code.i32_store(self.window_field(WINDOW_SP));
-        code.end().local_get(self.result);
-    }
-
     /// Begins a call that keeps the values in locals `kept`: passes them to `shared`, a [`Helper::Kept`], or stores them as
     /// [`FastPaths::keep`] does. The arguments follow, all of them `i64`s for a helper.
     fn begin_kept(&self, code: &mut InstructionSink<'_>, kept: &[u32], shared: Option<u32>) {
@@ -1711,12 +1695,12 @@ impl FastPaths {
         );
     }
 
-    /// Allocates a mutable vector of the values in locals `items` inline, or calls intrinsic `op`, which makes the same vector,
+    /// Allocates a mutable vector of the values in locals `items` inline, or calls `function`, the import of the intrinsic that makes the same vector,
     /// for more than [`MAX_INLINE_ITEMS`]. Overwrites `self.scratch`. The call keeps the values in locals `kept`. `shared` is that of
     /// [`FastPaths::intrinsic_call`].
-    pub fn make_vector(&self, code: &mut InstructionSink<'_>, op: u32, items: &[u32], kept: &[u32], shared: Option<u32>) {
+    pub fn make_vector(&self, code: &mut InstructionSink<'_>, function: u32, items: &[u32], kept: &[u32], shared: Option<u32>) {
         if items.len() > MAX_INLINE_ITEMS {
-            self.intrinsic_call(code, op, items, kept, shared);
+            self.intrinsic_call(code, function, items, kept, shared);
             return;
         }
         self.alloc_object(
@@ -1724,19 +1708,19 @@ impl FastPaths {
             VECTOR,
             items.len() as u32,
             |code| self.fill_items(code, VECTOR, items),
-            |code| self.intrinsic_call(code, op, items, kept, shared),
+            |code| self.intrinsic_call(code, function, items, kept, shared),
         );
     }
 
     /// Allocates an instance of the struct type in the first of the locals `args`, with the values in the others as its fields.
-    /// Calls intrinsic `op`, which does the same or fails, for more than [`MAX_INLINE_ITEMS`] fields, for a first argument that is
+    /// Calls `function`, the import of the intrinsic that does the same or fails, for more than [`MAX_INLINE_ITEMS`] fields, for a first argument that is
     /// no struct type, and for a type with another number of fields. Overwrites `self.scratch`. The call keeps the values in
     /// locals `kept`. `shared` is that of [`FastPaths::intrinsic_call`].
-    pub fn make_struct(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
+    pub fn make_struct(&self, code: &mut InstructionSink<'_>, function: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
         let (kind, fields) = match args {
             [kind, fields @ ..] if fields.len() <= MAX_INLINE_ITEMS => (*kind, fields),
             _ => {
-                self.intrinsic_call(code, op, args, kept, shared);
+                self.intrinsic_call(code, function, args, kept, shared);
                 return;
             }
         };
@@ -1751,7 +1735,7 @@ impl FastPaths {
         code.i64_store(self.memarg(STRUCT.field_offset(STRUCT_KIND)));
         self.fill_items(code, STRUCT, fields);
         code.local_set(self.result).br(1).end();
-        self.intrinsic_call(code, op, args, kept, shared);
+        self.intrinsic_call(code, function, args, kept, shared);
         code.local_set(self.result).end().local_get(self.result);
     }
 

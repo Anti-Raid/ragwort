@@ -2,7 +2,6 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::Fault;
-use ragwort_common_intrinsics::Intrinsic;
 
 use crate::test_ops::*;
 use crate::abi::*;
@@ -21,18 +20,9 @@ fn string(text: &str) -> u64 {
     string_from_bv(bytes, 0, text.len() as u32)
 }
 
-/// Returns the number of the intrinsic `name`.
-fn find(name: &str) -> u32 {
-    u32::from(Intrinsic::find(name).expect("operation").to_u16())
-}
-
 /// Calls the intrinsic `name` on `args` through the running segment.
 fn call(name: &str, args: &[u64]) -> u64 {
-    let number = find(name);
-    for arg in args {
-        assert!(crate::coroutines::push(*arg) >= 0);
-    }
-    gc_intrinsic(number, args.len() as u32)
+    intrinsic(name, args)
 }
 
 /// Returns the fault of the last call, by its name in [`Fault::KINDS`].
@@ -147,20 +137,9 @@ fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     assert_eq!(gc_init(4 << 20, 1), OK);
     assert_eq!(gc_begin_step(), OK);
     // Fewer slots than arguments: nothing is popped.
-    let car = find("car");
-    assert_eq!(gc_intrinsic(car, 1), ERROR_SENTINEL);
+    assert_eq!(run("car", 1), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
     assert_eq!(last_fault(), None);
-    // No such operation.
-    assert!(crate::coroutines::push(fix(1)) >= 0);
-    assert_eq!(gc_intrinsic(Intrinsic::COUNT as u32, 1), ERROR_SENTINEL);
-    assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
-    assert_eq!(last_fault(), Some("malformed"));
-    assert_eq!(crate::coroutines::depth(), 0);
-    assert!(crate::coroutines::push(fix(1)) >= 0);
-    assert_eq!(gc_intrinsic(u32::from(u16::MAX) + 1, 1), ERROR_SENTINEL);
-    assert_eq!(last_fault(), Some("malformed"));
-    assert_eq!(crate::coroutines::depth(), 0);
     // A count that the arity refuses, including an odd count for `table`.
     assert_eq!(call("car", &[fix(1), fix(2)]), ERROR_SENTINEL);
     assert_eq!(last_fault(), Some(kind_name(Fault::Arity)));
@@ -218,19 +197,19 @@ fn a_spread_call_spreads_its_list_onto_the_stack_then_calls_the_intrinsic() {
     assert_eq!(gc_init(16 << 20, 1), OK);
     assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_set_work(u64::MAX / 4), OK);
-    // `(rg/intr/apply + 1 '(2 3 4))`: the list's items take its slot, then `gc_intrinsic` runs on all of them.
+    // `(rg/intr/apply + 1 '(2 3 4))`: the list's items take its slot, then `+` runs on all of them.
     assert!(crate::coroutines::push(fix(1)) >= 0);
     assert!(crate::coroutines::push(list_of(&[2, 3, 4])) >= 0);
     assert_eq!(gc_stack_spread(2), 4);
     assert_eq!(crate::coroutines::depth(), 4);
-    assert_eq!(gc_intrinsic(find("+"), 4), fix(10));
+    assert_eq!(run("+", 4), fix(10));
     assert_eq!(crate::coroutines::depth(), 0);
     // The irritants of a failing operation are the arguments it got: the list's elements in its place.
     assert!(crate::coroutines::push(fix(1)) >= 0);
     let mixed = gc_cons(fix(2), gc_cons(Value::TRUE.to_bits(), Value::NULL.to_bits()));
     assert!(crate::coroutines::push(mixed) >= 0);
     assert_eq!(gc_stack_spread(2), 3);
-    assert_eq!(gc_intrinsic(find("+"), 3), ERROR_SENTINEL);
+    assert_eq!(run("+", 3), ERROR_SENTINEL);
     let origin = crate::intrinsics::take_origin(Fault::WrongType).expect("the failure's origin");
     assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
     // Reading the fault forgets it.
@@ -315,7 +294,7 @@ fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines()
     assert_eq!(call("kind-index", &[cl]), fix(i64::from(Kind::Procedure.number())));
     assert_eq!(call("kind-index", &[co]), fix(i64::from(Kind::Coroutine.number())));
 
-    // `procedure?`, `coroutine?`, `continuation?` through `gc_intrinsic`
+    // `procedure?`, `coroutine?`, `continuation?` through their exports
     assert_eq!(call("procedure?", &[cl]), t);
     assert_eq!(call("procedure?", &[cont]), t);
     assert_eq!(call("procedure?", &[co]), f);

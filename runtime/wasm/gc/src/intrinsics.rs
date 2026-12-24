@@ -6,7 +6,7 @@ use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::{Fault, Fuel};
-use ragwort_common_intrinsics::{Intrinsic, IntrinsicBackend, SliceFn, ValueFns};
+use ragwort_common_intrinsics::{Direct, Intrinsic, IntrinsicBackend, Operation};
 
 /// Wasm runtime backend for [`IntrinsicBackend`].
 pub struct WasmBackend;
@@ -24,25 +24,26 @@ impl IntrinsicBackend for WasmBackend {
 use crate::{ERR_NEEDS_COLLECTION, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, ErrorCode, OK, Runtime, SMALL, note_allocated, room, set_last_error, with_arena_mut};
 
 thread_local! {
-    /// The fault of the last [`intrinsic`] call, if it failed with one.
+    /// The fault of the last [`call`], if it failed with one.
     static LAST_FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
     /// The intrinsic and the argument bits of the last call that failed with a fault, for the error object that compiled
     /// code raises next. A collection inside the step keeps them ([`origin_arguments`]), and a new step forgets them.
     static LAST_ORIGIN: RefCell<Option<(u16, Vec<u64>)>> = const { RefCell::new(None) };
 }
 
-/// Notes that intrinsic `op` failed on the argument bits `arguments`. See [`take_origin`].
-fn note_origin(op: u32, arguments: &[Cell<u64>]) {
+/// Notes that `intrinsic` failed on the argument bits `arguments`. See [`take_origin`].
+#[cold]
+#[inline(never)]
+fn note_origin(intrinsic: Intrinsic, arguments: &[Cell<u64>]) {
     let mut bits = Vec::with_capacity(arguments.len());
     for argument in arguments {
         bits.push(argument.get());
     }
-    let origin = u16::try_from(op).ok().map(|op| (op, bits));
-    LAST_ORIGIN.with(|last| *last.borrow_mut() = origin);
+    LAST_ORIGIN.with(|last| *last.borrow_mut() = Some((intrinsic.to_u16(), bits)));
 }
 
 /// Notes that `intrinsic`, which compiled code runs inline with a runtime call as its slow path, failed with `fault` on the
-/// argument bits `arguments`, as a failed call of [`intrinsic`] notes it. The error object that compiled code raises next then
+/// argument bits `arguments`, as a failed [`call`] notes it. The error object that compiled code raises next then
 /// blames it, as the VM's does.
 pub(crate) fn note_inline_failure(intrinsic: Intrinsic, fault: Fault, arguments: &[u64]) {
     LAST_ORIGIN.with(|last| *last.borrow_mut() = Some((intrinsic.to_u16(), arguments.to_vec())));
@@ -64,12 +65,14 @@ const ON_STACK: usize = 8;
 enum Failed {
     /// A status of the runtime itself, such as a collection that ran out of memory.
     Status(i32),
-    /// The operation, or the lookup of it, failed with this fault.
+    /// The operation failed with this fault.
     Fault(Fault),
 }
 
 impl Failed {
     /// Records the failure for the last-error word and `gc_last_fault`.
+    #[cold]
+    #[inline(never)]
     fn report(self) {
         match self {
             Failed::Status(status) => {
@@ -84,18 +87,15 @@ impl Failed {
     }
 }
 
-/// Runs intrinsic number `op` on the top `count` slots below `sp` of the running segment, deepest first, and pops them by
+/// Runs the intrinsic of `O` on the top `count` slots below `sp` of the running segment, deepest first, and pops them by
 /// lowering `sp`. Compiled code stores the arguments there and raises `sp` itself, with no call. Returns the result, or
 /// [`ERROR_SENTINEL`] with the error in the last-error word.
 ///
 /// Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, when fewer than `count` slots are in use. Every other failure pops the
 /// arguments too.
-pub fn intrinsic(op: u32, count: u32) -> u64 {
-    intrinsic_through(op, count, None)
-}
-
-/// Runs an intrinsic as [`intrinsic`] does, but through `entry` in place of its own entry point if there is one.
-pub(crate) fn intrinsic_through(op: u32, count: u32, entry: Option<SliceFn>) -> u64 {
+///
+/// Each export of an intrinsic is a copy of this function that calls the intrinsic directly.
+pub fn call<O: Direct>(count: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let count = count as usize;
         let in_use = rt.stacks.used().unwrap_or(0);
@@ -103,7 +103,7 @@ pub(crate) fn intrinsic_through(op: u32, count: u32, entry: Option<SliceFn>) -> 
             Failed::Status(ERR_OUT_OF_BOUNDS).report();
             return ERROR_SENTINEL;
         }
-        let result = rt.run_intrinsic(op, count, entry);
+        let result = rt.run_intrinsic::<O>(count);
         // The arguments go even when the allowance is spent: popping them is cleanup.
         rt.stacks.pop(count);
         rt.pause_if_due();
@@ -121,10 +121,10 @@ pub(crate) fn intrinsic_through(op: u32, count: u32, entry: Option<SliceFn>) -> 
     })
 }
 
-/// Makes a mutable vector of the top `count` slots below `sp`, deepest first, and pops them as [`intrinsic`] does. A failure is not
+/// Makes a mutable vector of the top `count` slots below `sp`, deepest first, and pops them as [`call`] does. A failure is not
 /// noted for the next raise, since no program called this.
 pub fn vector(count: u32) -> u64 {
-    let made = intrinsic(u32::from(Intrinsic::MakeVectorOf.to_u16()), count);
+    let made = call::<Operation<{ Intrinsic::MakeVectorOf.to_u16() }>>(count);
     forget_failure();
     made
 }
@@ -146,7 +146,7 @@ pub(crate) fn forget_failure() {
     LAST_ORIGIN.with(|last| *last.borrow_mut() = None);
 }
 
-/// Returns the fault of the last [`intrinsic`] call as an index into [`Fault::KINDS`], or `-1` if it did not fail with one.
+/// Returns the fault of the last [`call`] as an index into [`Fault::KINDS`], or `-1` if it did not fail with one.
 /// Forgets the failure: a host that reads it has handled it, so a later raise must not blame it.
 pub fn last_fault() -> i32 {
     let fault = LAST_FAULT.get();
@@ -157,17 +157,16 @@ pub fn last_fault() -> i32 {
     }
 }
 
-/// Returns the fault of the last [`intrinsic`] call, if it failed with one.
+/// Returns the fault of the last [`call`], if it failed with one.
 pub(crate) fn last_fault_value() -> Option<Fault> {
     LAST_FAULT.get()
 }
 
 impl Runtime {
-    /// Runs one intrinsic on the top `count` slots below `sp`. See [`intrinsic`].
-    fn run_intrinsic(&mut self, op: u32, count: usize, entry: Option<SliceFn>) -> Result<u64, Failed> {
-        let mut fns = Runtime::value_fns(op, count).map_err(Failed::Fault)?;
-        if let Some(entry) = entry {
-            fns.slice = entry;
+    /// Runs one intrinsic on the top `count` slots below `sp`. See [`call`].
+    fn run_intrinsic<O: Direct>(&mut self, count: usize) -> Result<u64, Failed> {
+        if !O::INTRINSIC.def().takes(count) {
+            return Err(Failed::Fault(Fault::Arity));
         }
         // An operation in the runtime runs in a step that it does not hold, so it never asks for a collection itself. The
         // call asks first, as for a small allocation. The arguments are below `sp`, which the collection keeps.
@@ -176,28 +175,32 @@ impl Runtime {
         if collected {
             self.collect_for_call().map_err(Failed::Status)?;
         }
-        let mut result = self.call_intrinsic(op, fns, count);
-        // Only the operation knows how much it allocates, so a collection that would have made the room may not have run.
-        // Every operation allocates before it changes anything, or changes the same thing when it runs again.
-        if result == Err(Fault::OutOfMemory) && !collected && self.collect_for_retry().map_err(Failed::Status)? {
-            forget_failure();
-            result = self.call_intrinsic(op, fns, count);
+        let mut may_retry = !collected;
+        loop {
+            let result = self.call_intrinsic::<O>(count);
+            // Only the operation knows how much it allocates, so a collection that would have made the room may not have run.
+            // Every operation allocates before it changes anything, or changes the same thing when it runs again.
+            if result == Err(Fault::OutOfMemory) && may_retry && self.collect_for_retry().map_err(Failed::Status)? {
+                forget_failure();
+                may_retry = false;
+                continue;
+            }
+            return result.map_err(Failed::Fault);
         }
-        result.map_err(Failed::Fault)
     }
 
-    /// Calls `fns`, the entry points of intrinsic `op`, on the top `count` slots below `sp`, and notes what it allocated.
-    fn call_intrinsic(&mut self, op: u32, fns: ValueFns, count: usize) -> Result<u64, Fault> {
+    /// Calls the intrinsic of `O` on the top `count` slots below `sp`, and notes what it allocated.
+    fn call_intrinsic<O: Direct>(&mut self, count: usize) -> Result<u64, Fault> {
         let Runtime { arena, stacks, .. } = self;
         let (result, allocated) = arena.mutate(|mc| {
             let before = mc.made();
             let result = match stacks.arguments(mc, count) {
                 Ok((segment, first)) => {
-                    let result = Runtime::call_value(mc, fns, segment, first, count);
+                    let result = Runtime::call_value::<O>(mc, segment, first, count);
                     if result.is_err()
                         && let Some(arguments) = segment.item_slots::<slot::u64>(mc).words().get(first..first + count)
                     {
-                        note_origin(op, arguments);
+                        note_origin(O::INTRINSIC, arguments);
                     }
                     result
                 }
@@ -210,45 +213,45 @@ impl Runtime {
         result
     }
 
-    /// Returns the entry points of intrinsic number `op`, which takes `count` arguments.
-    fn value_fns(op: u32, count: usize) -> Result<ValueFns, Fault> {
-        let number = u16::try_from(op).map_err(|_| Fault::Malformed)?;
-        let intrinsic = Intrinsic::from_u16(number).ok_or(Fault::Malformed)?;
-        if !intrinsic.def().takes(count) {
-            return Err(Fault::Arity);
-        }
-        Ok(intrinsic.fns::<WasmBackend>())
-    }
-
-    /// Calls `fns` on the `count` slots of `segment` from `first` up.
-    fn call_value<'gc>(mc: &Mutation<'gc>, fns: ValueFns, segment: Gc<'gc, Segment>, first: usize, count: usize) -> Result<u64, Fault> {
+    /// Calls the intrinsic of `O` on the `count` slots of `segment` from `first` up.
+    fn call_value<'gc, O: Direct>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, first: usize, count: usize) -> Result<u64, Fault> {
         let words = segment.item_slots::<slot::u64>(mc).words();
         let slots = words.get(first..first + count).ok_or(Fault::Malformed)?;
-        if count <= ON_STACK {
-            let mut args = [Value::NULL; ON_STACK];
-            for (arg, word) in args.iter_mut().zip(slots) {
+        let mut few = [Value::NULL; ON_STACK];
+        let mut many = ScratchVec::new(mc);
+        let args = if count <= ON_STACK {
+            for (arg, word) in few.iter_mut().zip(slots) {
                 *arg = Value::from_bits(word.get());
             }
-            return Runtime::metered(mc, fns, &args[..count]);
-        }
-        let mut args = ScratchVec::new(mc);
-        args.reserve(count).map_err(|_| Fault::OutOfMemory)?;
+            &few[..count]
+        } else {
+            Runtime::copy_many(&mut many, slots)?;
+            &many[..]
+        };
+        Runtime::metered::<O>(mc, args)
+    }
+
+    /// Copies the values of `slots` to `args`, for more than [`ON_STACK`] of them.
+    #[cold]
+    #[inline(never)]
+    fn copy_many<'gc>(args: &mut ScratchVec<'gc, Value<'gc>>, slots: &[Cell<u64>]) -> Result<(), Fault> {
+        args.reserve(slots.len()).map_err(|_| Fault::OutOfMemory)?;
         for word in slots {
             args.push(Value::from_bits(word.get())).map_err(|_| Fault::OutOfMemory)?;
         }
-        Runtime::metered(mc, fns, &args)
+        Ok(())
     }
 
-    /// Calls `fns` on `args`, paying from the one allowance that compiled code counts down: whole units of [`PER_FUEL`]
+    /// Calls the intrinsic of `O` on `args`, paying from the one allowance that compiled code counts down: whole units of [`PER_FUEL`]
     /// as fuel, and the rest as work, as in a run of the VM. Work beyond the allowance leaves it at zero.
-    fn metered<'gc>(mc: &Mutation<'gc>, fns: ValueFns, args: &[Value<'gc>]) -> Result<u64, Fault> {
+    fn metered<'gc, O: Direct>(mc: &Mutation<'gc>, args: &[Value<'gc>]) -> Result<u64, Fault> {
         let left = mc.work_left();
         let units = left / PER_FUEL;
         let mut fuel = Fuel { run: units, rest: 0 };
         let mut fault = Fault::WrongType;
         // The work that the operation counts itself may use the whole allowance. It pays for it below.
         let outer = mc.begin_work(left);
-        let value = (fns.slice)(mc, &mut fuel, &mut fault, args);
+        let value = O::run::<WasmBackend>(mc, &mut fuel, &mut fault, args);
         let worked = mc.end_work(outer);
         let spent = (units - fuel.left()).saturating_mul(PER_FUEL).saturating_add(worked);
         let failed = value == Value::VALUES;

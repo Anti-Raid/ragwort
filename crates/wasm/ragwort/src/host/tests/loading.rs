@@ -205,6 +205,35 @@ fn the_forms_of_a_load_share_a_few_modules() {
     assert_eq!(loader.runtime.modules() - before, 1);
 }
 
+/// The layout JSON next to the runtime asset, which names every intrinsic.
+const LAYOUT_JSON: &str = include_str!("../../../../../../assets/ragwort_wasm_gc.layout.json");
+
+#[test]
+fn a_load_that_calls_more_intrinsics_than_a_module_has_room_for_takes_a_second_module() {
+    let mut source = String::from("(require scheme)\n");
+    let mut count = 0;
+    for line in LAYOUT_JSON.lines() {
+        let Some((name, value)) = line.trim().strip_prefix("\"intrinsic.").and_then(|fact| fact.split_once(".args_min\": ")) else { continue };
+        if !["string", "char", "bit", "bytevector", "ephemeron", "symbol", "keyword"].iter().any(|word| name.starts_with(word)) {
+            continue;
+        }
+        let least: usize = value.trim_end_matches([' ', '}', ',']).rsplit(' ').next().expect("a value").parse().expect("a number");
+        let parameters: Vec<String> = (0..least).map(|index| format!("a{index}")).collect();
+        let parameters = parameters.join(" ");
+        source.push_str(&format!("(define (call-{name} {parameters}) (rg/intr {name} {parameters}))\n"));
+        count += 1;
+    }
+    assert!(count > 96, "only {count} intrinsics: name more of them here");
+    // Calls into both modules reach the right intrinsics.
+    source.push_str(
+        "(+ (string-length (call-string-append)) (* 10 (call-string-length \"abcd\")) (* 100 (call-bit-count 7)) (* 1000 (call-bytevector-length (make-bytevector 5))))\n",
+    );
+    let mut loader = Loader::scheme(HEAP);
+    let before = loader.runtime.modules();
+    assert_eq!(loader.number(&source), 5_340);
+    assert_eq!(loader.runtime.modules() - before, 2);
+}
+
 /// A library with a counter that later loads can see.
 const COUNTER: &str = "(require scheme)
 (provide bump! seen)

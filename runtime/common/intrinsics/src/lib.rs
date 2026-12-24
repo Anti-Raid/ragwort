@@ -43,20 +43,9 @@ use text::TextArea;
 use vectors::VectorsArea;
 use weak::WeakArea;
 
-pub use def::{CommonBackend, Def, IntrinsicBackend, Needs, OneFn, SliceFn, Test, ThreeFn, TwoFn, ValueFns};
+pub use def::{CommonBackend, Def, Direct, IntrinsicBackend, Entry, EntryFn, Needs, Operation, Test};
 pub use intrinsic::Intrinsic;
 pub use simplify::Rule;
-
-/// Returns a hash of the names of the intrinsics in the order of their numbers. An instruction holds an intrinsic by its
-/// number, so an image of compiled code is only good for a build with the same hash.
-pub fn stamp() -> u64 {
-    let mut bytes = Vec::new();
-    for intrinsic in Intrinsic::ALL {
-        bytes.extend(intrinsic.name().as_bytes());
-        bytes.push(0);
-    }
-    ragwort_common_core::layout::hash(&bytes)
-}
 
 /// Argument checks and small results shared by the areas.
 pub(crate) trait Argument<'gc>: Copy {

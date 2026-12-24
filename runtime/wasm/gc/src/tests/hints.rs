@@ -64,7 +64,7 @@ fn a_hinted_write_fills_its_cell_once_the_key_is_there() {
     assert_eq!((filled[0], filled[1] >> HINT_EPOCH_SHIFT, filled[2]), (x, epoch(), 0));
     assert_ne!(filled[1] as u32, 0, "the cell names the shape");
     assert_eq!(gc_table_get(table, x), fix(2));
-    // A failed write reports as `gc_intrinsic` does, pops its arguments and leaves the cell.
+    // A failed write reports as `gc_i_table-set!` does, pops its arguments and leaves the cell.
     assert_eq!(gch_table_freeze(table), OK);
     assert_eq!(set_hinted(table, x, fix(3), cells), ERROR_SENTINEL);
     assert_eq!(last_error(), crate::ERR_IMMUTABLE as u32);

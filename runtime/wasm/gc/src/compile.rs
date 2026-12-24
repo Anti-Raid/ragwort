@@ -21,7 +21,7 @@ use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{Vector, Vectors};
 use ragwort_scheme::{Error, Source, load_with};
-use ragwort_wasm_compiler::codegen::{Builder, Joining, ProgramValue, code_cell, compile_form, fill_code_cell};
+use ragwort_wasm_compiler::codegen::{Builder, ProgramValue, SharedModule, code_cell, compile_form, fill_code_cell};
 use ragwort_wasm_compiler::{CompilerOptions, Cp0Passes, Passes, Pipeline};
 
 use crate::calls::{Called, call, link, load, released};
@@ -271,8 +271,8 @@ const OPEN_MODULE_BYTES: usize = 256 << 10;
 /// A [`BackendCompile`] that compiles forms into live [`ProgramValue`]s in the runtime's own arena, and runs
 /// compile-time expressions and macro transformers through `ragwort.host_code`.
 ///
-/// The forms that it compiles go into one module, the **open module**, until code must run or the module grows past 256 KiB
-/// of code: then the module is finished and the next form starts a new one. So the runtime forms of a load share
+/// The forms that it compiles go into one module, the **open module**, until code must run, the module grows past 256 KiB
+/// of code or it has no room for a form's imports: then the module is finished and the next form starts a new one. So the runtime forms of a load share
 /// a few modules, while compile-time code, which runs as soon as it is compiled, finishes the module it is in. See
 /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
 pub struct LiveBackend {
@@ -351,8 +351,14 @@ impl OpenModule {
         self.charged = 0;
     }
 
-    /// Returns the code cell of the open module, making one for its first form.
-    fn cell<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, CompileError> {
+}
+
+impl<'gc> SharedModule<'gc> for OpenModule {
+    fn builder(&mut self) -> &mut Builder {
+        &mut self.builder
+    }
+
+    fn cell(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, CompileError> {
         if let Some(bits) = self.cell {
             return Ok(Value::from_bits(bits));
         }
@@ -361,8 +367,7 @@ impl OpenModule {
         Ok(cell)
     }
 
-    /// Writes the open module and puts it into its code cell, then starts a new one. Does nothing without a form.
-    fn finish<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<(), CompileError> {
+    fn finish(&mut self, mc: &Mutation<'gc>) -> Result<(), CompileError> {
         let Some(cell) = self.cell.take() else { return Ok(()) };
         let builder = std::mem::replace(&mut self.builder, Builder::new());
         let linked = builder.finish();
@@ -382,10 +387,8 @@ impl BackendCompile for LiveBackend {
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<Compiled<'gc>, CompileError> {
         let Ok(mut open) = self.open.try_borrow_mut() else { return Err(CompileError::InvalidIrFound("a nested compile in a load")) };
-        let cell = open.cell(mc)?;
-        let joining = Joining { builder: &mut open.builder, cell: Some(cell) };
         let pipeline = Pipeline { backend: self, options: self.options };
-        let compiled = compile_form(mc, pipeline, form, names, unit, Some(joining))?;
+        let compiled = compile_form(mc, pipeline, form, names, unit, Some(&mut *open))?;
         open.charge(mc)?;
         if open.builder.code_bytes() >= OPEN_MODULE_BYTES {
             open.finish(mc)?;

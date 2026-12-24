@@ -1,4 +1,4 @@
-use crate::{Def, Intrinsic, ValueFns};
+use crate::{Def, Entry, Intrinsic};
 use ragwort_common_core::arity::{ExpectedArity, Shape};
 use ragwort_common_core::kind::Kind;
 
@@ -29,7 +29,7 @@ fn an_even_arity_takes_only_even_counts() {
     assert_eq!(table.expected_arity(), ExpectedArity::Even);
     for count in 0..8 {
         assert_eq!(table.takes(count), count % 2 == 0, "{count}");
-        assert_eq!(ValueFns::accepts(Shape::EVEN, count as u64), count % 2 == 0, "{count}");
+        assert_eq!(Entry::accepts(Shape::EVEN, count as u64), count % 2 == 0, "{count}");
     }
     // Code that does not check for the bit reads it as any count, never fewer.
     let shape = Shape::of(Shape::EVEN);

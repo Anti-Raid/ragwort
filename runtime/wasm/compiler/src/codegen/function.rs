@@ -947,7 +947,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         Ok(())
     }
 
-    /// Emits `debug-info` or `debug-traceback` through `gc_debug`, with its arguments below `sp` as `gc_intrinsic` takes
+    /// Emits `debug-info` or `debug-traceback` through `gc_debug`, with its arguments below `sp` as an intrinsic takes
     /// them, into local `into`. A request in tail position replaced the frame that made it, so it gives the runtime no site.
     fn debug_request(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], tail: bool, into: u32) {
         let mut kind = 0;
@@ -1030,7 +1030,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Raises `improper-list` unless the local `list` holds a proper list. The check pays for the list's length. Uses `self.wide`.
     fn check_proper_list(&self, code: &mut InstructionSink<'_>, list: u32) {
-        self.intrinsic_call(code, u32::from(Intrinsic::IsList as u16), &[list]);
+        self.intrinsic_call(code, Intrinsic::IsList, &[list]);
         code.local_set(self.wide);
         self.raise_on_error(code, self.wide);
         code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_eq().if_(BlockType::Empty);
@@ -1085,7 +1085,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     } else {
                         Intrinsic::Eqv
                     };
-                    self.intrinsic_call(code, u32::from(op as u16), &[value, self.wide]);
+                    self.intrinsic_call(code, op, &[value, self.wide]);
                     code.local_set(self.wide);
                     self.raise_on_error(code, self.wide);
                     code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_ne().br_if(depth);
@@ -1266,9 +1266,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Emits a spread intrinsic call `(rg/intr/apply op args...)`: pushes the arguments, spreads the list in the last of them
-    /// onto the stack with `gc_stack_spread`, then calls `gc_intrinsic` on all of them, as for any intrinsic call.
+    /// onto the stack with `gc_stack_spread`, then calls the intrinsic's export on all of them, as for any intrinsic call.
     fn intrinsic_apply(&self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, into: u32, args: &[Val]) {
-        let op = u32::from(intrinsic as u16);
         self.convention.paths.keep(code, &self.keep);
         let result = self.convention.paths.result;
         code.block(BlockType::Empty);
@@ -1278,7 +1277,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i32_const(args.len() as i32).call(self.convention.control[Control::StackSpread as usize]).local_tee(self.status);
         code.i32_const(0).i32_lt_s().if_(BlockType::Empty);
         code.i64_const(ERROR_SENTINEL as i64).local_set(result).br(1).end();
-        code.i32_const(op as i32).local_get(self.status).call(self.convention.paths.imports[Import::Intrinsic as usize]);
+        code.local_get(self.status).call(self.import(intrinsic));
         code.local_set(result).end().local_get(result);
         self.convention.paths.release(code, &self.keep);
         code.local_set(into);
@@ -1287,19 +1286,24 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Emits a call of intrinsic `op` on the values in locals `args`, which keeps [`Emitter::keep`] and pushes the result. It is
     /// emitted in place: a shared call takes about 3 ns more, which counts for an operation that always calls the runtime.
-    fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32]) {
-        self.convention.paths.intrinsic_call(code, op, args, &self.keep, None);
+    fn intrinsic_call(&self, code: &mut InstructionSink<'_>, op: Intrinsic, args: &[u32]) {
+        self.convention.paths.intrinsic_call(code, self.import(op), args, &self.keep, None);
     }
 
     /// Emits the same call where it seldom runs, such as the slow path of an inline operation. The module's shared intrinsic
     /// call makes it, which keeps the site small.
-    fn slow_call(&self, code: &mut InstructionSink<'_>, op: u32, args: &[u32]) {
-        self.convention.paths.intrinsic_call(code, op, args, &self.keep, self.shared_call(args.len()));
+    fn slow_call(&self, code: &mut InstructionSink<'_>, op: Intrinsic, args: &[u32]) {
+        self.convention.paths.intrinsic_call(code, self.import(op), args, &self.keep, self.shared_call(op, args.len()));
     }
 
-    /// Returns the module's shared intrinsic call for `args` arguments and the values of [`Emitter::keep`], if it has one.
-    fn shared_call(&self, args: usize) -> Option<u32> {
-        self.helper(Helper::Path(ragwort_wasm_inline::Helper::Intrinsic(self.keep.len() + args)))
+    /// Returns the module's import of intrinsic `op`, which the module has from now on.
+    fn import(&self, op: Intrinsic) -> u32 {
+        self.plan.intrinsics.borrow_mut().function(op)
+    }
+
+    /// Returns the module's shared call of intrinsic `op` with `args` arguments and the values of [`Emitter::keep`], if it has one.
+    fn shared_call(&self, op: Intrinsic, args: usize) -> Option<u32> {
+        self.helper(Helper::Path(ragwort_wasm_inline::Helper::Intrinsic { function: self.import(op), args, kept: self.keep.len() }))
     }
 
     /// Returns the module's write barrier for a stored object.
@@ -1508,9 +1512,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Emits intrinsic `intrinsic` on `args` into local `into`: inline for the common cases on fixnums, else through
-    /// `gc_intrinsic`. A fault raises.
+    /// its export. A fault raises.
     fn intrinsic(&mut self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, into: u32, args: &[Val]) {
-        let op = u32::from(intrinsic as u16);
         let mut locals = Vec::with_capacity(args.len());
         for arg in args {
             locals.push(self.local(*arg));
@@ -1519,14 +1522,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             // The first argument of a struct is its type. An object that is not allocated inline always calls the runtime.
             let items = locals.len() - usize::from(intrinsic == Intrinsic::MakeStruct && !locals.is_empty());
             let shared = if items <= MAX_INLINE_ITEMS {
-                self.shared_call(locals.len())
+                self.shared_call(intrinsic, locals.len())
             } else {
                 None
             };
             if intrinsic == Intrinsic::MakeVectorOf {
-                self.convention.paths.make_vector(code, op, &locals, &self.keep, shared);
+                self.convention.paths.make_vector(code, self.import(intrinsic), &locals, &self.keep, shared);
             } else {
-                self.convention.paths.make_struct(code, op, &locals, &self.keep, shared);
+                self.convention.paths.make_struct(code, self.import(intrinsic), &locals, &self.keep, shared);
             }
             code.local_set(into);
             self.raise_on_error(code, into);
@@ -1536,34 +1539,34 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             match intrinsic {
                 Intrinsic::Add | Intrinsic::Sub => {
                     let adds = matches!(intrinsic, Intrinsic::Add);
-                    self.arithmetic(code, op, adds, first, second, into);
+                    self.arithmetic(code, intrinsic, adds, first, second, into);
                     return;
                 }
-                Intrinsic::NumEq => return self.compare(code, op, Compare::Eq, first, second, into),
-                Intrinsic::Lt => return self.compare(code, op, Compare::Lt, first, second, into),
-                Intrinsic::Gt => return self.compare(code, op, Compare::Gt, first, second, into),
-                Intrinsic::Le => return self.compare(code, op, Compare::Le, first, second, into),
-                Intrinsic::Ge => return self.compare(code, op, Compare::Ge, first, second, into),
+                Intrinsic::NumEq => return self.compare(code, intrinsic, Compare::Eq, first, second, into),
+                Intrinsic::Lt => return self.compare(code, intrinsic, Compare::Lt, first, second, into),
+                Intrinsic::Gt => return self.compare(code, intrinsic, Compare::Gt, first, second, into),
+                Intrinsic::Le => return self.compare(code, intrinsic, Compare::Le, first, second, into),
+                Intrinsic::Ge => return self.compare(code, intrinsic, Compare::Ge, first, second, into),
                 Intrinsic::Eq => {
                     self.boolean(code, into);
                     code.local_get(first).local_get(second).i64_eq().select().local_set(into);
                     return;
                 }
-                Intrinsic::Mul => return self.multiply(code, op, first, second, into),
+                Intrinsic::Mul => return self.multiply(code, intrinsic, first, second, into),
                 Intrinsic::Div => {
                     code.block(BlockType::Empty);
                     self.float(code, FloatOp::Div, first, second, into);
-                    self.slow_call(code, op, &[first, second]);
+                    self.slow_call(code, intrinsic, &[first, second]);
                     code.local_set(into).end();
                     self.raise_on_error(code, into);
                     return;
                 }
-                Intrinsic::BitwiseAnd => return self.bit_and(code, op, first, second, into),
-                Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
-                Intrinsic::TableHas => return self.table_has(code, op, first, second, into),
-                Intrinsic::StringRef => return self.through_helper(code, op, ragwort_wasm_inline::Helper::StringRef, &locals, into),
-                Intrinsic::StringCursorAfter => return self.through_helper(code, op, ragwort_wasm_inline::Helper::CursorAfter, &locals, into),
-                Intrinsic::StringCursorEq => return self.cursor_eq(code, op, first, second, into),
+                Intrinsic::BitwiseAnd => return self.bit_and(code, intrinsic, first, second, into),
+                Intrinsic::VectorRef => return self.vector_ref(code, intrinsic, first, second, into),
+                Intrinsic::TableHas => return self.table_has(code, intrinsic, first, second, into),
+                Intrinsic::StringRef => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StringRef, &locals, into),
+                Intrinsic::StringCursorAfter => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::CursorAfter, &locals, into),
+                Intrinsic::StringCursorEq => return self.cursor_eq(code, intrinsic, first, second, into),
                 Intrinsic::Cons => {
                     self.convention.paths.cons(code, first, second, &self.keep, self.helper(Helper::kept(Import::Cons, self.keep.len())));
                     code.local_set(into);
@@ -1597,15 +1600,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         if locals.len() == 3 && !self.values.constant_of.contains_key(&args[1].0) {
             match intrinsic {
-                Intrinsic::TableRef => return self.through_helper(code, op, ragwort_wasm_inline::Helper::KeyedRead, &locals, into),
-                Intrinsic::TableSet => return self.through_helper(code, op, ragwort_wasm_inline::Helper::KeyedWrite, &locals, into),
+                Intrinsic::TableRef => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::KeyedRead, &locals, into),
+                Intrinsic::TableSet => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::KeyedWrite, &locals, into),
                 _ => {}
             }
         }
         if let [vector, index, new] = locals[..]
             && intrinsic == Intrinsic::VectorSet
         {
-            return self.vector_set(code, op, vector, index, new, into);
+            return self.vector_set(code, intrinsic, vector, index, new, into);
         }
         if let [only] = locals[..] {
             match intrinsic {
@@ -1656,10 +1659,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     code.select().local_set(into);
                     return;
                 }
-                Intrinsic::VectorLength => return self.vector_length(code, op, only, into),
-                Intrinsic::StringLength => return self.through_helper(code, op, ragwort_wasm_inline::Helper::StringLength, &locals, into),
-                Intrinsic::TableLength => return self.through_helper(code, op, ragwort_wasm_inline::Helper::TableLength, &locals, into),
-                Intrinsic::CharToInteger => return self.char_to_integer(code, op, only, into),
+                Intrinsic::VectorLength => return self.vector_length(code, intrinsic, only, into),
+                Intrinsic::StringLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StringLength, &locals, into),
+                Intrinsic::TableLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableLength, &locals, into),
+                Intrinsic::CharToInteger => return self.char_to_integer(code, intrinsic, only, into),
                 _ => {}
             }
             // A type predicate that tests the kind alone reads no memory.
@@ -1674,9 +1677,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         if matches!(intrinsic, Intrinsic::FailWrongType | Intrinsic::FailOutOfRange) {
             // These always raise.
-            self.slow_call(code, op, &locals);
+            self.slow_call(code, intrinsic, &locals);
         } else {
-            self.intrinsic_call(code, op, &locals);
+            self.intrinsic_call(code, intrinsic, &locals);
         }
         code.local_set(into);
         self.raise_on_error(code, into);
@@ -1688,7 +1691,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Adds or subtracts two fixnums inline, or calls intrinsic `op` when either is no fixnum or the result overflows.
-    fn arithmetic(&mut self, code: &mut InstructionSink<'_>, op: u32, adds: bool, first: u32, second: u32, into: u32) {
+    fn arithmetic(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, adds: bool, first: u32, second: u32, into: u32) {
         let result = self.wide;
         code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
@@ -1739,7 +1742,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Computes intrinsic `op` on `args` through `helper`, or by calling the intrinsic if the helper cannot.
-    fn through_helper(&mut self, code: &mut InstructionSink<'_>, op: u32, helper: ragwort_wasm_inline::Helper, args: &[u32], into: u32) {
+    fn through_helper(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, helper: ragwort_wasm_inline::Helper, args: &[u32], into: u32) {
         code.block(BlockType::Empty);
         self.try_helper(code, helper, args, into);
         self.slow_call(code, op, args);
@@ -1748,7 +1751,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Tells whether a table has a key, through the helper that reads its value. No table holds the default that it passes.
-    fn table_has(&mut self, code: &mut InstructionSink<'_>, op: u32, table: u32, key: u32, into: u32) {
+    fn table_has(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, table: u32, key: u32, into: u32) {
         code.block(BlockType::Empty);
         if let Some(function) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::KeyedRead)) {
             let absent = Value::UNDEFINED.to_bits() as i64;
@@ -1764,7 +1767,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Compares two cursors inline, or calls intrinsic `op` when either is none. A cursor is its offset and the hash of its text.
-    fn cursor_eq(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
+    fn cursor_eq(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, first: u32, second: u32, into: u32) {
         self.convention.paths.are_cursors(code, first, second);
         code.if_(BlockType::Empty);
         self.boolean(code, into);
@@ -1776,7 +1779,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Multiplies two fixnums inline, or calls intrinsic `op` when either is no fixnum, either is too large, or the product
     /// is no fixnum.
-    fn multiply(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
+    fn multiply(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, first: u32, second: u32, into: u32) {
         let product = self.wide;
         let other = self.convention.scratch.link;
         code.block(BlockType::Empty).block(BlockType::Empty);
@@ -1805,7 +1808,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Reads item `index` of a vector inline, or calls intrinsic `op` for any other value, index or vector kind.
-    fn vector_ref(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, index: u32, into: u32) {
+    fn vector_ref(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, vector: u32, index: u32, into: u32) {
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.small_index(code, index, 0);
         self.convention.paths.is_vector_object(code, vector);
@@ -1820,7 +1823,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Stores item `index` of a mutable vector inline, or calls intrinsic `op` for any other value, index or vector kind.
-    fn vector_set(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, index: u32, new: u32, into: u32) {
+    fn vector_set(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, vector: u32, index: u32, new: u32, into: u32) {
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.small_index(code, index, 0);
         self.convention.paths.is_object(code, vector, VECTOR);
@@ -1835,7 +1838,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Reads the length of a vector inline, or calls intrinsic `op` for any other value.
-    fn vector_length(&mut self, code: &mut InstructionSink<'_>, op: u32, vector: u32, into: u32) {
+    fn vector_length(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, vector: u32, into: u32) {
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.convention.paths.is_vector_object(code, vector);
         code.i32_eqz().br_if(0);
@@ -1891,7 +1894,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Ands two fixnums inline, or calls intrinsic `op` when either is no fixnum. The tag bit of a fixnum is 0, so the and of
     /// two fixnums is the fixnum of the and of their numbers.
-    fn bit_and(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
+    fn bit_and(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, first: u32, second: u32, into: u32) {
         code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
         code.local_get(first).local_get(second).i64_and().local_set(into).br(1).end();
@@ -1902,7 +1905,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Turns a character into the fixnum of its code point inline, or calls intrinsic `op` when `value` is no character. A
     /// character is a constant whose ID has the character flag set and holds the code point below it.
-    fn char_to_integer(&mut self, code: &mut InstructionSink<'_>, op: u32, value: u32, into: u32) {
+    fn char_to_integer(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, value: u32, into: u32) {
         // The character U+0000: the constant tag in the low half and the character flag in the high half.
         let base = Value::char('\0').to_bits();
         let mask = base & !0xFFFF_FFFF | 0xFFFF_FFFF;
@@ -1916,7 +1919,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Compares two fixnums inline, or calls intrinsic `op` when either is no fixnum.
-    fn compare(&mut self, code: &mut InstructionSink<'_>, op: u32, compare: Compare, first: u32, second: u32, into: u32) {
+    fn compare(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, compare: Compare, first: u32, second: u32, into: u32) {
         code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
         code.i64_const(Value::TRUE.to_bits() as i64).i64_const(Value::FALSE.to_bits() as i64);
