@@ -71,7 +71,7 @@ impl Waits {
             Loaded::Ran { last, .. } => ("ran", last),
             Loaded::Yielded { values, .. } => ("yielded", values),
             Loaded::HostYielded { values, .. } => ("asked", values),
-            Loaded::Raised(raised) => ("raised", raised),
+            Loaded::Raised(raised) => ("raised", raised.value),
             Loaded::Failed(error) => panic!("{}", self.loader.problem(&error)),
         };
         self.told(ended)
@@ -109,7 +109,7 @@ impl Waits {
             Resumed::Returned(values) => ("returned", values),
             Resumed::Yielded(values) => ("yielded", values),
             Resumed::HostYielded(values) => ("asked", values),
-            Resumed::Raised(raised) => ("raised", raised),
+            Resumed::Raised(raised) => ("raised", raised.value),
         };
         self.told(ended)
     }

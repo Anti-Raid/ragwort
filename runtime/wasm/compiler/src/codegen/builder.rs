@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir};
 use ragwort_common_core::host::HostDef;
-use ragwort_common_core::{ExpectedArity, Request};
+use ragwort_common_core::{ExpectedArity, MachineOp, Request};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::vector::Vectors;
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RECORD_HEADER_SLOTS};
@@ -29,6 +29,8 @@ use crate::Convention;
 
 /// The bit of a guard's `winders` word for `gc_add_guard` that opts out of tracebacks. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 const QUIET_GUARD: u32 = 1 << 31;
+/// The bit that asks for the calls that led to a raise which the guard catches, whatever the raised value is.
+const TRACE_GUARD: u32 = 1 << 30;
 
 /// The forms of a module, written into one module by [`Builder::finish`].
 #[derive(Clone, Debug, PartialEq)]
@@ -366,7 +368,7 @@ impl Builder {
                 next_slot += 1;
                 next_function += 1;
                 slots[guard_idx] = Some(slot);
-                let winders = winders_slot(&flow.live_in[handler_node as usize], guard_winders(function, guard_idx as u32)) | quiet(guard.traced);
+                let winders = winders_slot(&flow.live_in[handler_node as usize], guard_winders(function, guard_idx as u32)) | trace_bits(function, guard);
                 guard_regs.push((slot, slot, winders));
                 self_shims.push((index, handler_node, func));
             }
@@ -388,7 +390,7 @@ impl Builder {
                 next_slot += 1;
                 next_function += 1;
                 let resume_slot = plan.resumes[index][&node];
-                let winders = winders_slot(&flow.live_in[node as usize], guard_winders(function, guard_idx)) | quiet(function.guards[guard_idx as usize].traced);
+                let winders = winders_slot(&flow.live_in[node as usize], guard_winders(function, guard_idx)) | trace_bits(function, &function.guards[guard_idx as usize]);
                 guard_regs.push((resume_slot, catch_slot, winders));
                 call_shims.push((index, node, handler_node, func));
             }
@@ -630,10 +632,13 @@ fn guard_winders(function: &l5::Function<'_, '_>, guard: u32) -> Option<l5::Val>
     }
 }
 
-/// Returns the bit of a guard's `winders` word for `gc_add_guard` that says the guard opts out of tracebacks, when it is
-/// not `traced`.
-fn quiet(traced: bool) -> u32 {
-    if traced {
+/// Returns the bits of a guard's `winders` word for `gc_add_guard` that say which calls to record. The handler asks for those of
+/// every raised value with [`MachineOp::CaughtTrace`], which is gone if the handler cannot raise the value again.
+fn trace_bits(function: &l5::Function<'_, '_>, guard: &l5::Guard) -> u32 {
+    let handler = &function.blocks[guard.handler.0 as usize];
+    if handler.insts.iter().any(|inst| matches!(inst, Inst::Prim { prim: Prim::Machine(MachineOp::CaughtTrace), .. })) {
+        TRACE_GUARD
+    } else if guard.traced {
         0
     } else {
         QUIET_GUARD

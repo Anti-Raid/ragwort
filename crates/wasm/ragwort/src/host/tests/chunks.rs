@@ -90,7 +90,7 @@ impl Chunks {
             Resumed::Returned(values) => format!("returned {}", self.text(&values)),
             Resumed::Yielded(values) => format!("yielded {}", self.text(&values)),
             Resumed::HostYielded(values) => format!("host-yielded {}", self.text(&values)),
-            Resumed::Raised(raised) => format!("raised {}", self.text(&raised)),
+            Resumed::Raised(raised) => format!("raised {}", self.text(&raised.value)),
         }
     }
 
@@ -102,7 +102,7 @@ impl Chunks {
             host.set_fuel(FUEL).expect("a running runtime");
             host.reset(&self.co).expect("the coroutine resets")
         };
-        raised.map(|raised| self.text(&raised))
+        raised.map(|raised| self.text(&raised.value))
     }
 
     fn suspended(&mut self) -> bool {
@@ -197,7 +197,7 @@ fn forms_on_the_main_coroutine_cannot_yield() {
     let mut chunks = Chunks::new(HEAP);
     let loaded = chunks.loader.load("main", "(require scheme) (co/yield 1)");
     let Loaded::Raised(raised) = loaded else { panic!("{}", chunks.ended(&loaded)) };
-    assert_eq!(chunks.loader.error_kind(&raised), "no-coroutine");
+    assert_eq!(chunks.loader.error_kind(&raised.value), "no-coroutine");
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn an_error_needs_a_coroutine_that_can_go_on() {
     assert_eq!(host.resume_error(&error, &error).err(), Some(Fault::WrongType));
     drop(step);
     for raised in refused {
-        assert_eq!(chunks.loader.error_kind(&raised), "not-pending");
+        assert_eq!(chunks.loader.error_kind(&raised.value), "not-pending");
     }
 }
 
@@ -310,7 +310,7 @@ fn finalizers_run_before_the_host_gets_the_outcome() {
     assert_eq!(chunks.resumed(&[]), "returned ()");
     assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 2) (raise 'boom)")), "(2)");
     let Resumed::Raised(raised) = chunks.resume(&[]).expect("the coroutine runs") else { panic!("nothing was raised") };
-    assert_eq!(chunks.text(&raised), "boom");
+    assert_eq!(chunks.text(&raised.value), "boom");
     assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 3)")), "(3)");
     let error = chunks.value("'stop");
     assert_eq!(chunks.resumed_error(&error), "raised stop");

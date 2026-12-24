@@ -16,7 +16,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each item of each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_root_window`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `ragwort.host_call`, and typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_root_window`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `gc_caught_trace`, `ragwort.host_call`, and typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
 **Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps for the lifetime of the runtime (so closures created by a form never alias a reused root slot):
 
@@ -127,7 +127,7 @@ To call a procedure from inside its mutation, the runtime makes a coroutine of i
 - `gc_run_coroutine_error(co, error)` resumes `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends. A new coroutine fails with `error` and runs none of its code. A coroutine that cannot be resumed raises, as in `co/resume-error` (4.17).
 - `gc_run_close(co, renew)` closes `co`, or resets it to the procedure `renew` unless that is `#f` (4.17). The `after` thunks of a suspended coroutine run first. If one raises, `co` is closed or reset all the same.
 
-Each returns a list that starts with how the code ended: `(#t value ...)` with the values that it returned, `(#nil value ...)` with the values that it yielded, `(#none value ...)` with those that a host call in it yielded to the host (4.9), or `(#f raised)`. They run from outside a mutation, so the code collects as at the top level. They fail with `ERR_TYPE` for a wrong argument, which for `gc_run_close` includes the main coroutine and one that is running, and otherwise with the status of the run. After a run that failed, such as one out of work, the coroutine is dead, and can be reset.
+Each returns a list that starts with how the code ended: `(#t value ...)` with the values that it returned, `(#nil value ...)` with the values that it yielded, `(#none value ...)` with those that a host call in it yielded to the host (4.9), or `(#f raised trace)` with the value that it raised and nothing caught. `trace` holds the calls that led to the raise, for `gc_render_error` and `gch_traceback`. It is `#f` if `raised` is an error object, which holds its own (4.21). They run from outside a mutation, so the code collects as at the top level. They fail with `ERR_TYPE` for a wrong argument, which for `gc_run_close` includes the main coroutine and one that is running, and otherwise with the status of the run. After a run that failed, such as one out of work, the coroutine is dead, and can be reset.
 
 `gc_main_coroutine()` returns the coroutine that stands for the main program, so a host can take "which coroutine to run on" as one argument: for that coroutine it calls `gc_run_procedure(procedure, arguments)`, and for any other one `gc_run_close(co, procedure)` and then `gc_run_coroutine(co, arguments)`. That ends what a suspended coroutine was doing, so a host that wants to keep it reads `wasm_coroutine.state` first: `coroutine_state.suspended` or `coroutine_state.waiting` says that the coroutine can go on.
 
@@ -303,6 +303,16 @@ opts out (bit 31 of `gc_add_guard`'s `winders_slot`). The trace is the raise sit
 most 64 calls. `gc_error_traceback` gives it as `error-object-traceback` does: a list of `(name file line)`, with
 `(#f "(...tail calls...)" #f)` for a gap. A frame that a native call ran has no record, so it shows only through the raise sites of a
 raise that left it.
+
+Any other raised value, such as a symbol or a list, has no room for a trace. The raise holds it instead, and only if the value leaves its
+coroutine or the run, so catching such a value in the coroutine that raised it records nothing. If the run ends with that raise, the host gets the
+trace beside the value (4.19), and `gch_traceback(raised, trace)` gives its calls in the form of `gc_error_traceback`. For a value that crosses
+several coroutines, the trace starts with the calls of the first one.
+
+A guard that has no clause for a value raises it again, and `call-with-exception-handler` always does. The calls of the first raise go
+along. Bit 30 of `gc_add_guard`'s `winders_slot` asks for them, whatever the raised value is. The handler then calls `gc_caught_trace` before
+anything else, keeps the result, and passes it to `gc_raise_again`. The compiler sets the bit only for a handler that can raise the value again
+in this way: a guard with an `else` clause records nothing. If a clause calls `(raise e)` itself, that is a new raise with a new trace.
 
 A host can make an error object with calls of its own: the `calls` argument of `gc_make_error_object` (5.16), in the form that
 `error-object-traceback` returns. Each is `(name file line)`: a symbol or `#f`, a string or `#f`, and a line from 1 or `#f`, with

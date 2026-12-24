@@ -226,6 +226,8 @@ exports! {
     fn gc_capture(kind: u32) -> value = crate::coroutines::records::capture;
     fn gc_throw(k: value, val: value) -> i32 = crate::coroutines::records::throw;
     fn gc_raise(val: value) -> i32 = crate::coroutines::records::raise;
+    fn gc_raise_again(val: value, trace: value) -> i32 = crate::coroutines::records::raise_again;
+    fn gc_caught_trace() -> value = crate::coroutines::records::take_trace;
     fn gc_raise_fault(code: i32) -> i32 = crate::coroutines::records::raise_fault;
     fn gc_raise_site(program: value, item: u32) -> i32 = crate::coroutines::records::debug::raise_site;
     fn gc_add_sites(start: u32, len: u32, root: u32, item: u32) -> i32 = crate::coroutines::records::debug::add_sites;
@@ -265,6 +267,7 @@ exports! {
     fn gc_error_irritants(err: value) -> value = crate::coroutines::records::debug::error_irritants;
     fn gc_error_who(err: value) -> value = crate::coroutines::records::debug::error_who;
     fn gc_error_traceback(err: value) -> value = crate::coroutines::records::debug::error_traceback;
+    fn gch_traceback(raised: value, trace: value) -> value = crate::coroutines::records::debug::traceback;
     fn gc_make_external(kind: u32, number: u64) -> value = crate::control::make_external;
     fn gch_charge(bytes: i64, against_heap: u32) -> i32 = crate::control::charge;
     fn gc_external_marks() -> u32 = crate::control::external_marks;
@@ -280,5 +283,5 @@ exports! {
     fn gc_compiler_options_addr() -> u32 = crate::compile::compiler_options_addr;
     fn gc_module_get(module: value, name: value) -> value = crate::compile::module_get;
     fn gc_print(value: value, mode: u32) -> value = crate::print::print_value;
-    fn gc_render_error(raised: value, limit: u32) -> value = crate::print::render_error;
+    fn gc_render_error(raised: value, trace: value, limit: u32) -> value = crate::print::render_error;
 }

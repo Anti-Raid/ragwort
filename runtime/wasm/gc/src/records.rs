@@ -76,6 +76,19 @@ thread_local! {
 /// The bit of [`add_guard`]'s `winders` argument that says the guard opts out of tracebacks (`#:no-traceback`).
 const QUIET_GUARD: u32 = 1 << 31;
 
+/// The bit of [`add_guard`]'s `winders` argument that says the guard's handler reads the calls that led to the raise ([`take_trace`]).
+const TRACE_GUARD: u32 = 1 << 30;
+
+/// Which raises that a guard catches record the calls that led to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Traces {
+    None,
+    /// Those of error objects, which hold the calls.
+    Errors,
+    /// All. The guard's handler takes the calls of any other value with [`take_trace`].
+    All,
+}
+
 /// The handler of the records that a guard covers.
 #[derive(Clone, Copy, Debug)]
 struct Guard {
@@ -83,8 +96,7 @@ struct Guard {
     handler: u32,
     /// The slot of the record that holds the winders at the guard's start, if the guard saved them.
     winders: Option<u32>,
-    /// Whether a value that the guard catches gets a call trace when it is raised.
-    traced: bool,
+    traces: Traces,
 }
 
 /// Records `base` as the funcref-table index of the support module's first function. The runtime writes records that
@@ -110,16 +122,23 @@ fn support(which: Support) -> Result<u32, i32> {
 /// Records that a raise reaching a record whose resume function is `resume` calls `handler` in its place, with the record
 /// and the raised value. `winders` is the slot of the record that holds the winders at the guard's start, or `0` if the
 /// guard did not save them. With bit 31 of `winders` set, the guard opts out of tracebacks: a value that it catches is
-/// raised with no call trace. Stays through `gc_init`.
+/// raised with no call trace. With bit 30 set, the handler takes the call trace of a value that is no error object with
+/// [`take_trace`] before it does anything else. Stays through `gc_init`.
 pub fn add_guard(resume: u32, handler: u32, winders: u32) -> i32 {
-    let traced = winders & QUIET_GUARD == 0;
-    let winders = winders & !QUIET_GUARD;
+    let traces = if winders & QUIET_GUARD != 0 {
+        Traces::None
+    } else if winders & TRACE_GUARD != 0 {
+        Traces::All
+    } else {
+        Traces::Errors
+    };
+    let winders = winders & !(QUIET_GUARD | TRACE_GUARD);
     let winders = if winders == 0 {
         None
     } else {
         Some(winders)
     };
-    GUARDS.with(|guards| guards.borrow_mut().insert(resume, Guard { handler, winders, traced }));
+    GUARDS.with(|guards| guards.borrow_mut().insert(resume, Guard { handler, winders, traces }));
     clear_error();
     OK
 }
@@ -472,7 +491,7 @@ impl<'gc> Captured<'gc> {
 enum Landing<'gc> {
     /// The record `found`, which a guard covers. A raise returns into it through `handler`, after the window shows
     /// `marks`, the marks of the frame that the record returns to, when they differ from the window's.
-    Guard { found: Frame<'gc>, handler: u32, winders: Value<'gc>, marks: Option<u64>, traced: bool },
+    Guard { found: Frame<'gc>, handler: u32, winders: Value<'gc>, marks: Option<u64>, traces: Traces },
     /// The entry record at `at`, which a raise with no guard reaches.
     Uncaught { at: usize },
     /// The start record of the running coroutine, which a raise with no guard reaches.
@@ -595,7 +614,7 @@ fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value<'gc>, i32>
 /// Makes a jump of `kind` to `target` that delivers `value`, with `list` when `value` is `VALUES`.
 fn make_jump<'gc>(mc: &Mutation<'gc>, kind: JumpKind, target: Value<'gc>, value: Value<'gc>, list: Value<'gc>) -> Result<Gc<'gc, WasmJump>, i32> {
     note_allocated(MADE);
-    WasmJump::new(mc, kind as u32, target, value, list).map_err(code)
+    WasmJump::new(mc, kind as u32, target, value, list, Value::FALSE).map_err(code)
 }
 
 /// Makes a raise of `raised`.
@@ -971,7 +990,7 @@ impl Stacks {
                 Landing::Closed { renew: jump.delivered(mc) }
             } else {
                 let landing = self.raise_landing(mc)?;
-                self.trace_raise(mc, jump.target(mc), &landing)?;
+                self.trace_raise(mc, jump, &landing)?;
                 landing
             };
             if let Landing::Refused(fault) = landing {
@@ -1043,7 +1062,7 @@ impl Stacks {
                 };
                 // A guard inside a winder that the raise leaves is passed over, as in the VM.
                 if Self::is_tail(mc, saved, winders)? {
-                    return Ok(Landing::Guard { found, handler: guard.handler, winders: saved, marks, traced: guard.traced });
+                    return Ok(Landing::Guard { found, handler: guard.handler, winders: saved, marks, traces: guard.traces });
                 }
             }
             if found.header.marks.is_some() {
@@ -1162,8 +1181,11 @@ impl Stacks {
         self.window.delimiter.set(delimiter);
         let (words, top) = self.running(mc)?;
         let at = match landing {
-            Landing::Guard { found, handler, marks, .. } => {
+            Landing::Guard { found, handler, marks, traces, .. } => {
                 let at = self.cut_to_found(mc, &found)?;
+                if traces == Traces::All {
+                    self.raise_trace = jump.trace(mc).to_bits();
+                }
                 let (words, _) = self.running(mc)?;
                 let link = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
                 link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(handler) << RECORD_RESUME_SHIFT);
@@ -1178,6 +1200,7 @@ impl Stacks {
                 let resume = support(Support::RaiseToHost)?;
                 link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(resume) << RECORD_RESUME_SHIFT);
                 self.cut_to(at, header.slots);
+                self.raise_trace = jump.trace(mc).to_bits();
                 at
             }
             Landing::Failed => {
@@ -1188,6 +1211,7 @@ impl Stacks {
                 if let Some(co) = co
                     && let Some(finalize) = Self::take_finalizers(mc, co, Ended::Error(jump.target(mc)))?
                 {
+                    finalize.set_trace(mc, jump.trace(mc));
                     next = finalize;
                 }
                 self.leave(mc, CORO_FAILED)?;
@@ -1341,6 +1365,8 @@ enum Begin {
     Throw { k: u64, value: u64, list: u64 },
     /// Raises `value`.
     Raise(u64),
+    /// Raises `value` again, with the calls `trace` that [`take_trace`] gave when a guard caught it.
+    RaiseAgain { value: u64, trace: u64 },
     /// Raises an error object for a fault. See [`raise_fault`].
     Fault(i32),
     /// Goes on with a `WasmJump` after a winder's thunk returned.
@@ -1355,6 +1381,11 @@ impl Begin {
                 make_jump(mc, JumpKind::Throw, Value::from_bits(k), Value::from_bits(value), Value::from_bits(list))
             }
             Begin::Raise(value) => make_raise(mc, Value::from_bits(value)),
+            Begin::RaiseAgain { value, trace } => {
+                let raise = make_raise(mc, Value::from_bits(value))?;
+                raise.set_trace(mc, Value::from_bits(trace));
+                Ok(raise)
+            }
             Begin::Fault(code) => make_raise(mc, code_condition(mc, code)?),
             Begin::Resume(jump) => Value::from_bits(jump).downcast::<WasmJump>(mc).ok_or(ERR_TYPE),
         }
@@ -1422,6 +1453,11 @@ pub fn throw(k: u64, value: u64) -> i32 {
 /// a coroutine, the coroutine dies and the raise goes on in its resumer.
 pub fn raise(value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::Raise(value)))
+}
+
+/// Raises `value` as [`raise`] does, with the calls `trace` that [`take_trace`] gave when a guard caught it.
+pub fn raise_again(value: u64, trace: u64) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| rt.run_jump(Begin::RaiseAgain { value, trace }))
 }
 
 /// Raises an error object for a fault, as the VM raises its faults: for `code >= 0`, the fault of a runtime call that
@@ -1783,6 +1819,24 @@ pub fn coroutine_host_yield(status: i32) -> i32 {
 pub(crate) fn forms_procedure<'gc>(mc: &Mutation<'gc>, forms: Value<'gc>) -> Result<Value<'gc>, i32> {
     let made = WasmClosure::new(mc, support(Support::RunForms)?, 0, 1, forms).map_err(code)?;
     Ok(Value::object(mc, made))
+}
+
+/// Returns the calls that led to the raise that ended the last run or that a guard with [`Traces::All`] has just caught, as
+/// [`WasmJump`] holds them, and forgets them. Returns `#f` for an error object, which holds its own.
+pub(crate) fn take_trace() -> u64 {
+    let none = Value::FALSE.to_bits();
+    with_arena_mut(none, |rt| std::mem::replace(&mut rt.stacks.raise_trace, none))
+}
+
+/// Returns the list `(#f raised trace)` for a run that ended with the raise of `raised`: see [`take_trace`] for the trace.
+pub(crate) fn listed_raise(raised: u64) -> Result<u64, i32> {
+    let trace = take_trace();
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let items = [Value::FALSE.to_bits(), raised, trace];
+        arena.mutate(|mc| stacks.put(mc, items.len(), items.into_iter().map(Value::from_bits)))?;
+        rt.listed_values()
+    })
 }
 
 /// Returns the list of `how` and the values that a run left as `value`: with `VALUES`, the window's `count` slots above `sp`.

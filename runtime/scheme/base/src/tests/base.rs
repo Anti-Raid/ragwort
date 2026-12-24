@@ -1,6 +1,6 @@
 use ragwort_common_core::{ExpectedArity, Fault};
 use ragwort_common_front::module;
-use ragwort::host::{LoadProblem, Loaded, Root};
+use ragwort::host::{LoadProblem, Loaded, Raised, Root};
 
 use super::*;
 use crate::runtime::TestRuntime;
@@ -141,14 +141,14 @@ fn eval(text: &str) -> String {
 fn uncaught(text: &str) -> String {
     let mut repl = arena();
     let raised = repl.raised(text);
-    repl.runtime.print(&raised, true)
+    repl.runtime.print(&raised.value, true)
 }
 
 /// Runs the forms of `text` until one raises a value that nothing catches, and returns that value as `display` shows it.
 fn displayed(text: &str) -> String {
     let mut repl = arena();
     let raised = repl.raised(text);
-    repl.runtime.print(&raised, false)
+    repl.runtime.print(&raised.value, false)
 }
 
 
@@ -181,7 +181,7 @@ impl Repl {
     }
 
     /// Runs the forms of `text` until one raises a value that nothing catches, and returns that value.
-    fn raised(&mut self, text: &str) -> Root {
+    fn raised(&mut self, text: &str) -> Raised {
         match self.load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
             Loaded::Raised(raised) => raised,
             Loaded::Ran { .. } => panic!("{text} raised nothing"),

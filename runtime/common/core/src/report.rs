@@ -126,11 +126,19 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         Ok(list)
     }
 
-    /// Returns the entries of the trace recorded in `condition`, innermost first, and whether the trace was truncated.
-    fn recorded(self, condition: Gc<'gc, Condition>) -> (Vec<Entry<'gc>>, bool) {
+    /// Returns the trace of `raised`, which a program raised: the one that it holds if it is a condition, or else `trace`.
+    pub fn trace_of(self, raised: Value<'gc>, trace: Value<'gc>) -> Value<'gc> {
+        let mc = self.0;
+        match raised.downcast::<Condition>(mc) {
+            Some(condition) => condition.trace(mc),
+            None => trace,
+        }
+    }
+
+    /// Returns the entries of the recorded `trace`, innermost first, and whether the trace was truncated.
+    fn recorded(self, trace: Value<'gc>) -> (Vec<Entry<'gc>>, bool) {
         let mc = self.0;
         let mut entries = Vec::new();
-        let trace = condition.trace(mc);
         if let Some(length) = Pair::of(trace).and_then(|calls| calls.list_len(mc)) {
             let given = Entry::of_calls(mc, trace).unwrap_or_default();
             return (given, length > TRACE as u64);
@@ -165,12 +173,11 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         (file, line)
     }
 
-    /// Returns the call trace recorded in `raised` when it was raised. The trace is empty if `raised` is not a condition or has never been raised.
-    pub fn trace(self, raised: Value<'gc>) -> Trace {
+    /// Decodes the recorded `trace`: see [`Reports::trace_of`]. The result is empty for a value that is no trace, such as `#f`.
+    pub fn trace(self, trace: Value<'gc>) -> Trace {
         let mc = self.0;
-        let Some(condition) = raised.downcast::<Condition>(mc) else { return Trace::default() };
         let strings = Strings::new(mc);
-        let (entries, truncated) = self.recorded(condition);
+        let (entries, truncated) = self.recorded(trace);
         let mut contexts = Vec::with_capacity(entries.len());
         for entry in entries {
             let procedure = Symbol::of(entry.name).map(|symbol| string::to_string(&strings, symbol.name(mc)));
@@ -180,12 +187,12 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         Trace { contexts, truncated }
     }
 
-    /// Builds the Scheme list for `(error-object-traceback condition)` with `(name file line)` entries
+    /// Builds the Scheme list for `error-object-traceback` from the recorded `trace`, with `(name file line)` entries
     /// (innermost first, `#f` when unknown, `(#f "(...tail calls...)" #f)` for tail-call gaps).
-    pub fn traceback(self, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
+    pub fn traceback(self, trace: Value<'gc>) -> Result<Value<'gc>, Fault> {
         let mc = self.0;
         let (pairs, strings) = (Pairs::new(mc), Strings::new(mc));
-        let (recorded, _) = self.recorded(condition);
+        let (recorded, _) = self.recorded(trace);
         let mut entries = Vec::with_capacity(recorded.len());
         for entry in recorded {
             if entry.gap {
@@ -484,9 +491,10 @@ pub struct Report<'gc> {
 
 impl<'gc> Report<'gc> {
     /// Describes `raised`, a value that a program raised, such as the value in [`Outcome::Raised`](crate::Outcome::Raised). `code` describes
-    /// the runtime's code.
-    pub fn of<C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, raised: Value<'gc>) -> Self {
-        Report { value: raised, error: Reports(mc, code).decode(raised), trace: Reports(mc, code).trace(raised) }
+    /// the runtime's code. `trace` is the trace that the runtime recorded for a value that is no condition, or `#f`.
+    pub fn of<C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, raised: Value<'gc>, trace: Value<'gc>) -> Self {
+        let reports = Reports(mc, code);
+        Report { value: raised, error: reports.decode(raised), trace: reports.trace(reports.trace_of(raised, trace)) }
     }
 }
 

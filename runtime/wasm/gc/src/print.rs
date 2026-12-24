@@ -41,10 +41,11 @@ pub fn print_value(value: u64, mode: u32) -> u64 {
 
 /// Returns the text that a host shows for `raised`, a value that a program raised and nothing caught, in a new string: as
 /// the VM renders it, `error:` and the message of an error object or `uncaught:` and any other value written, then one
-/// line for each call of its traceback. The value is written in at most `limit` bytes. Each byte costs a unit of work.
-pub fn render_error(raised: u64, limit: u32) -> u64 {
+/// line for each call of its traceback. That is `trace`, which the run returned beside `raised`, unless `raised` is an error object,
+/// which holds its own. The value is written in at most `limit` bytes. Each byte costs a unit of work.
+pub fn render_error(raised: u64, trace: u64, limit: u32) -> u64 {
     with_mutation_u64(|mc| {
-        let report = Report::of(mc, WasmCode, Value::from_bits(raised));
+        let report = Report::of(mc, WasmCode, Value::from_bits(raised), Value::from_bits(trace));
         let text = ragwort_printer_scheme::render_with(mc, WasmCode, &report, limit as usize);
         string_of(mc, &text)
     })

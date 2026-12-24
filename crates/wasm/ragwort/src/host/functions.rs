@@ -58,7 +58,7 @@ mod tests;
 /// ```
 /// use ragwort::host::{Args, Failure, Host, Immediate, Reply, Resumed};
 ///
-/// /// `(rg/host try handler event)` returns what `(handler event)` returns, or the message of its error.
+/// /// `(rg/host try handler event)` returns what `(handler event)` returns, or the report of its error.
 /// fn try_handler(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
 ///     let co = host.new_coroutine()?;
 ///     match host.run_on(&co, args.at(0)?, &[args.at(1)?])? {
@@ -69,9 +69,8 @@ mod tests;
 ///                 None => Ok(Reply::Immediate(Immediate::VOID)),
 ///             }
 ///         }
-///         Resumed::Raised(error) => {
-///             let error = host.push_root(&error)?;
-///             let message = host.render_error(error)?;
+///         Resumed::Raised(raised) => {
+///             let message = host.render_raised(&raised)?;
 ///             Ok(Reply::Value(host.push_string(&message)?))
 ///         }
 ///         Resumed::Yielded(_) | Resumed::HostYielded(_) => Err(host.failure("the handler yielded", &[])?),

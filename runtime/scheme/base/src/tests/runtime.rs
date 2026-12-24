@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ragwort::host::base::Export;
-use ragwort::host::{CompilerOptions, LoadProblem, Loaded, PrintMode, Root, Runtime};
+use ragwort::host::{CompilerOptions, LoadProblem, Loaded, PrintMode, Raised, Root, Runtime};
 use ragwort_common_core::Fault;
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
@@ -137,11 +137,10 @@ impl TestRuntime {
     }
 
     /// Returns the report of the raised value `raised`, as a host shows it.
-    pub fn report(&mut self, raised: &Root) -> String {
+    pub fn report(&mut self, raised: &Raised) -> String {
         let mut step = self.0.step().expect("a step");
         let mut host = step.host().expect("memory");
-        let raised = host.push_root(raised).expect("room");
-        host.render_error(raised).expect("the report")
+        host.render_raised(raised).expect("the report")
     }
 
     /// Returns what the error of a load that failed says.
@@ -161,10 +160,10 @@ impl TestRuntime {
     }
 
     /// Returns the fault of the error object `raised`, by its kind.
-    pub fn raised_fault(&mut self, raised: &Root) -> Fault {
+    pub fn raised_fault(&mut self, raised: &Raised) -> Fault {
         let mut step = self.0.step().expect("a step");
         let mut host = step.host().expect("memory");
-        let bits = host.read_root(raised).expect("the raised value").word().bits();
+        let bits = host.read_root(&raised.value).expect("the raised value").word().bits();
         let kind = host.base_mut().call(Export::ErrorKind, &[bits]).expect("gc_error_kind") as i32;
         let index = usize::try_from(kind).unwrap_or_else(|_| panic!("raised a value that is not an error object"));
         FAULTS[index]

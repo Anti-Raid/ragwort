@@ -48,7 +48,7 @@ fn on_wasm(source: &str) -> Seen {
     match loader.load("main", source) {
         Loaded::Ran { last, .. } => seen(loader.word(&last)),
         Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Raised(raised) => Seen::Raised(loader.error_kind(&raised)),
+        Loaded::Raised(raised) => Seen::Raised(loader.error_kind(&raised.value)),
         Loaded::Failed(error) => panic!("the source does not load: {}", loader.problem(&error)),
     }
 }

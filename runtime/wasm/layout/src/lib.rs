@@ -90,6 +90,9 @@ pub mod objects {
         delivered: Value,
         /// For finalizers, the list of their arguments. The delivered `VALUES` are those after the first.
         list: Value,
+        /// The calls that led to a raise of a value that is no error object and that its coroutine or run did not catch, else `#f`. An
+        /// error object holds its own.
+        trace: Value,
     }
 
     /// Coroutine whose frames live on its own segment. See `ragwort_wasm_gc::coroutines`.

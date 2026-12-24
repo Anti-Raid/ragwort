@@ -16,4 +16,4 @@
 ; the value again, with its original traceback. So a handler that only logs does not hide the error. Unlike Racket, the
 ; stack has already unwound when `handler` runs. Use `guard` to catch an error.
 (define call-with-exception-handler
-  (lambda (handler thunk) (rg/guard e (thunk) (begin (handler e) (rg/intr raise e)))))
+  (lambda (handler thunk) (guard (e ((begin (handler e) #f) #f)) (thunk))))

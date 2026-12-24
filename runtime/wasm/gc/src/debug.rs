@@ -21,17 +21,17 @@ use ragwort_common_core::objects::{Condition, ConditionFields};
 use ragwort_common_core::report::{CodeInfo, Entry, GAP, Reports, TRACE};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::raw::Raw;
-use ragwort_common_types::gc::{Mutation, Value, slot};
+use ragwort_common_types::gc::{Gc, Mutation, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RecordKind};
 
-use super::{Frames, Landing, Stacks, status_fault};
+use super::{Frames, Landing, Stacks, Traces, status_fault};
 use crate::{
     ERROR_SENTINEL, ErrorCode, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields,
-    WasmContinuation, WasmCoroutine, WasmCoroutineFields, clear_error, code, set_last_error, with_arena_mut, with_mutation_i32,
+    WasmContinuation, WasmCoroutine, WasmCoroutineFields, WasmJump, WasmJumpFields, clear_error, code, set_last_error, with_arena_mut, with_mutation_i32,
 };
 
 /// The items of one level of a site entry.
@@ -330,18 +330,30 @@ impl Stacks {
         Ok(Program { words, top, frame, owner })
     }
 
-    /// Records the call trace in `raised` when it is an error object raised for the first time, unless `landing` is a guard
-    /// that opts out. Calls that the error object was made with come first. Takes the site that compiled code gave for the raise.
-    pub(super) fn trace_raise<'gc>(&self, mc: &Mutation<'gc>, raised: Value<'gc>, landing: &Landing<'gc>) -> Result<(), i32> {
+    /// Records the call trace of the raise `jump`, which goes to `landing`. An error object gets it when it is raised for the first
+    /// time, unless `landing` is a guard that opts out. Calls that the error object was made with come first. For any other value,
+    /// `jump` gets it, unless `landing` is a guard whose handler has no use for it, so that such a catch costs nothing. Takes the site
+    /// that compiled code gave for the raise.
+    pub(super) fn trace_raise<'gc>(&self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, landing: &Landing<'gc>) -> Result<(), i32> {
         let sites = RAISE_SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()));
-        let Some(condition) = raised.downcast::<Condition>(mc) else { return Ok(()) };
-        let given = condition.trace(mc);
+        let condition = jump.target(mc).downcast::<Condition>(mc);
+        let given = match condition {
+            Some(condition) => condition.trace(mc),
+            None => jump.trace(mc),
+        };
         // A recorded trace is a vector; calls that wait for the first raise are a list.
         if given != Value::FALSE && Pair::of(given).is_none() {
             return Ok(());
         }
-        if let Landing::Guard { traced: false, .. } = landing {
-            return Ok(());
+        if let Landing::Guard { traces, .. } = landing {
+            let recorded = match traces {
+                Traces::None => false,
+                Traces::Errors => condition.is_some(),
+                Traces::All => true,
+            };
+            if !recorded {
+                return Ok(());
+            }
         }
         let mut trace = Trace { values: Vec::new(), calls: 0 };
         let mut complete = true;
@@ -361,7 +373,10 @@ impl Stacks {
             trace.values.push(Value::FALSE);
         }
         let made = Vectors::new(mc).immutable_from_slice(&trace.values).map_err(code)?;
-        condition.set_trace(mc, made.value(mc));
+        match condition {
+            Some(condition) => condition.set_trace(mc, made.value(mc)),
+            None => jump.set_trace(mc, made.value(mc)),
+        }
         Ok(())
     }
 
@@ -809,7 +824,16 @@ pub fn error_who(err: u64) -> u64 {
 pub fn error_traceback(err: u64) -> u64 {
     crate::with_mutation_u64(|mc| {
         let condition = Value::from_bits(err).downcast::<Condition>(mc).ok_or(crate::ERR_TYPE)?;
-        Reports(mc, WasmCode).traceback(condition).map_err(|fault| fault.code())
+        Reports(mc, WasmCode).traceback(condition.trace(mc)).map_err(|fault| fault.code())
+    })
+}
+
+/// Returns the calls that led to a raise that a run ended with, as [`error_traceback`] gives those of an error object. `raised` and
+/// `trace` are what the run returned.
+pub fn traceback(raised: u64, trace: u64) -> u64 {
+    crate::with_mutation_u64(|mc| {
+        let trace = Reports(mc, WasmCode).trace_of(Value::from_bits(raised), Value::from_bits(trace));
+        Reports(mc, WasmCode).traceback(trace).map_err(|fault| fault.code())
     })
 }
 

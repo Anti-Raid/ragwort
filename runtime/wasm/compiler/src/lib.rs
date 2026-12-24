@@ -70,6 +70,7 @@ pub enum Control {
     Capture,
     Throw,
     Raise,
+    RaiseAgain,
     RaiseFault,
     Jump,
     EscapeDone,
@@ -95,7 +96,7 @@ pub enum Control {
 }
 
 impl Control {
-    pub const COUNT: usize = 27;
+    pub const COUNT: usize = 28;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -103,6 +104,7 @@ impl Control {
         Control::Capture,
         Control::Throw,
         Control::Raise,
+        Control::RaiseAgain,
         Control::RaiseFault,
         Control::Jump,
         Control::EscapeDone,
@@ -135,6 +137,7 @@ impl Control {
             Control::Capture => "gc_capture",
             Control::Throw => "gc_throw",
             Control::Raise => "gc_raise",
+            Control::RaiseAgain => "gc_raise_again",
             Control::RaiseFault => "gc_raise_fault",
             Control::Jump => "gc_jump",
             Control::EscapeDone => "gc_escape_done",
@@ -170,6 +173,7 @@ impl Control {
             | Control::CoroutineHostYield => &[ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
             Control::Throw
+            | Control::RaiseAgain
             | Control::SetMark
             | Control::MarkValue
             | Control::ApplyTarget

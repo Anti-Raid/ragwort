@@ -102,8 +102,7 @@ fn give_user(loader: &mut Loader, module: &Root, name: &str, frozen: bool) -> St
             host.read_list(values).expect("the values").remove(0)
         }
         Resumed::Raised(raised) => {
-            let raised = host.push_root(&raised).expect("room");
-            return host.render_error(raised).expect("the report").lines().next().unwrap_or_default().to_string();
+            return host.render_raised(&raised).expect("the report").lines().next().unwrap_or_default().to_string();
         }
         _ => panic!("the call neither returned nor raised"),
     };

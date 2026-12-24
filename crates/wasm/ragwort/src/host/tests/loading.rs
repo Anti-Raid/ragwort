@@ -219,7 +219,7 @@ fn a_raise_part_way_keeps_what_the_forms_before_it_did() {
     // The forms run in order: the first counts, the second raises, and the third never runs.
     let loaded = loader.load("main", "(require scheme counter) (bump!) (raise 7) (bump!)");
     let Loaded::Raised(raised) = loaded else { panic!("{loaded:?}") };
-    assert_eq!(loader.word(&raised).as_fixnum(), Some(7));
+    assert_eq!(loader.word(&raised.value).as_fixnum(), Some(7));
     assert_eq!(loader.number("(require scheme counter) (seen)"), 1);
 }
 

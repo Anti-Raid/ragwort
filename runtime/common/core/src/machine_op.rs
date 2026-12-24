@@ -41,6 +41,10 @@ named! {
         ErrorObjectTraceback = ("error-object-traceback", takes(1, 0)),
         /// `(error-object-who c)`: returns the name of the built-in operation or host function that raised condition `c` as a symbol, or `#f` if no such operation raised `c`.
         ErrorObjectWho = ("error-object-who", takes(1, 0)),
+        /// `(caught-trace)`: returns the calls that led to the raise that a guard has just caught, or `#f` if the raised value is an
+        /// error object, which holds its own. Only the compiler makes it, as the first operation of a guard's handler, for
+        /// [`Request::RaiseAgain`](crate::Request::RaiseAgain). A guard whose handler has none records no calls.
+        CaughtTrace = ("caught-trace", takes(0, DISCARD | DYNAMIC)),
     }
 }
 

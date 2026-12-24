@@ -56,9 +56,9 @@ interpolated strings (`#~"..."`) write their values with it, as `display` does.
   `ERR_OUT_OF_WORK` once the text costs more work than is left, and with `ERR_OUT_OF_MEMORY` once it needs more memory than the
   arena's budget has left, or more than a fifth of the heap that the runtime has outside the arena. `to-string` and interpolated
   strings have the same limits.
-- `gc_render_error(raised, limit)` returns the text that a host shows for a value that a program raised and nothing caught, as
+- `gc_render_error(raised, trace, limit)` returns the text that a host shows for a value that a program raised and nothing caught, as
   the VM renders it: `error:` and the error object displayed, or `uncaught:` and any other value written, in at most `limit`
-  bytes, then one line for each call of its traceback (4.21), innermost first: `  in name (file:line)`, `[inlined]` after a
+  bytes, then one line for each call of its traceback (4.21), which is `trace` unless `raised` is an error object, innermost first: `  in name (file:line)`, `[inlined]` after a
   procedure the compiler inlined, `  at file:line` for top-level code, and `  (...tail calls...)` where tail calls replaced
   frames. The frames are the ones the runtime recorded, so a call that the VM's compiler inlines and the runtime's does not shows
   as a frame of its own, and a native call shows no frame.

@@ -155,10 +155,12 @@ enum Root {
     Value,
     /// The main program's coroutine handle returned by `gc_running`, `#f` until requested.
     MainCoro,
+    /// The calls that led to the last raise. See [`records::take_trace`].
+    RaiseTrace,
 }
 
 /// The number of the arena's own root slots.
-pub(crate) const STACK_ROOTS: usize = Root::MainCoro as usize + 1;
+pub(crate) const STACK_ROOTS: usize = Root::RaiseTrace as usize + 1;
 
 /// The marks, the winders and the delimiter of a program while it is away.
 #[derive(Clone, Copy)]
@@ -207,6 +209,8 @@ pub(crate) struct Stacks {
     on: u64,
     /// Coroutine handle representing the main program for `(co/running)`, lazily allocated.
     main_coro: u64,
+    /// The calls that led to the last raise, as [`WasmJump`] holds them, until [`records::take_trace`] takes them.
+    raise_trace: u64,
     /// The coroutine that cannot yield, because the host runs code on its stack from inside a call, or `#f`. See [`pin_running`].
     pinned: u64,
 }
@@ -244,6 +248,7 @@ impl Stacks {
             regrow: (0, 0),
             on: Value::FALSE.to_bits(),
             main_coro: Value::FALSE.to_bits(),
+            raise_trace: Value::FALSE.to_bits(),
             pinned: Value::FALSE.to_bits(),
         };
         stacks.show(mc, segment, 0);
@@ -568,6 +573,7 @@ impl Stacks {
         mc.set_root(Root::MainMarks as usize, Value::from_bits(self.main_marks));
         mc.set_root(Root::MainWinders as usize, Value::from_bits(self.main_winders));
         mc.set_root(Root::MainCoro as usize, Value::from_bits(self.main_coro));
+        mc.set_root(Root::RaiseTrace as usize, Value::from_bits(self.raise_trace));
     }
 
     /// Reads the values held as bits again after a collection, which may have moved them, and points the window at the
@@ -582,6 +588,7 @@ impl Stacks {
         self.main_marks = mc.root(Root::MainMarks as usize).to_bits();
         self.main_winders = mc.root(Root::MainWinders as usize).to_bits();
         self.main_coro = mc.root(Root::MainCoro as usize).to_bits();
+        self.raise_trace = mc.root(Root::RaiseTrace as usize).to_bits();
         self.on = self.current;
         self.regrow.0 = self.current;
         let segment = self.stack.segment(mc);

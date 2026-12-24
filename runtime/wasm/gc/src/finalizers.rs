@@ -160,6 +160,7 @@ impl Stacks {
                 JumpKind::Finalize
             };
             let next = make_jump(mc, kind, finalizers.tail(mc), delivered, jump.list(mc))?;
+            next.set_trace(mc, jump.trace(mc));
             let mut thunk = finalizers.head(mc);
             let mut arguments = jump.list(mc);
             if let Some(adopted) = Pair::of(thunk) {
@@ -171,7 +172,9 @@ impl Stacks {
             return Ok(Finalizing::At(at));
         }
         if raises {
-            return Ok(Finalizing::GoesOn(make_raise(mc, delivered)?));
+            let raise = make_raise(mc, delivered)?;
+            raise.set_trace(mc, jump.trace(mc));
+            return Ok(Finalizing::GoesOn(raise));
         }
         self.window.value.set(delivered.to_bits());
         if delivered == Value::VALUES {

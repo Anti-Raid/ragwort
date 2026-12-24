@@ -427,7 +427,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Expands `guard` to `(guard var (let () body ...) (cond clause ... (else (raise var))))`, appending a re-raising `else` if omitted.
-    /// `#:no-traceback` selects `guard/no-traceback`.
+    /// `#:no-traceback` selects `guard/no-traceback`. Without it, the `else` that is appended passes on the calls that led to the first
+    /// raise, which a hidden variable of the handler holds.
     fn guard(&mut self, stx: Stx, spec: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
         let parts = self.proper(spec)?;
         let Some((&var, clauses)) = parts.split_first().filter(|(var, _)| self.is_id(**var)) else {
@@ -446,21 +447,34 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             },
             None => false,
         };
+        let mut trace = None;
         if !has_else {
             let otherwise = self.introduce("else", stx)?;
-            let again = self.build(stx, "raise", &[&[var]])?;
+            let again = if quiet {
+                self.build(stx, "raise", &[&[var]])?
+            } else {
+                let calls = self.introduce("calls", stx)?;
+                trace = Some(calls);
+                let raise = self.core_form_id(CoreForm::RaiseAgain, stx)?;
+                self.list(&[raise, var, calls], stx)?
+            };
             clauses.push(self.list(&[otherwise, again], stx)?);
         }
         let none = self.list(&[], stx)?;
         let body = self.build(stx, "let", &[&[none], body])?;
-        let cond = self.build(stx, "cond", &[&clauses])?;
+        let mut handler = self.build(stx, "cond", &[&clauses])?;
+        if let Some(calls) = trace {
+            let caught = self.core_form_id(CoreForm::CaughtTrace, stx)?;
+            let caught = self.list(&[caught], stx)?;
+            handler = self.with_temp(stx, calls, caught, handler)?;
+        }
         let form = if quiet {
             CoreForm::GuardQuiet
         } else {
             CoreForm::Guard
         };
         let form = self.core_form_id(form, stx)?;
-        self.list(&[form, var, body, cond], stx)
+        self.list(&[form, var, body, handler], stx)
     }
 
     /// Expands `case` using `member` (`equal?` comparison, matching Racket), rewriting `=> f` clauses to `(f t)`.

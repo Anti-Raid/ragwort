@@ -14,7 +14,7 @@ fn told(host: &mut Host<'_>, ran: Result<Resumed, Fault>) -> Result<Reply, Failu
         Ok(Resumed::Yielded(values)) => ("yielded", host.push_root(&values)?),
         Ok(Resumed::HostYielded(values)) => ("host-yielded", host.push_root(&values)?),
         Ok(Resumed::Raised(raised)) => {
-            let raised = host.push_root(&raised)?;
+            let raised = host.push_root(&raised.value)?;
             let end = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;
             ("raised", host.push_cons(raised, end)?)
         }

@@ -3,11 +3,11 @@
 
 use std::fmt;
 
-use ragwort_wasm_engine::layout::{PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_NULL, VALUE_TRUE, VALUE_VOID, WORK_PER_FUEL};
+use ragwort_wasm_engine::layout::{PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID, WORK_PER_FUEL};
 
 use crate::host::base::{Export, GcRef, Slot, Word, objects};
 use crate::host::options::CompilerOptions;
-use crate::host::{Fault, Host, MAX_INLINE_ITEMS, Resumed, Root};
+use crate::host::{Fault, Host, MAX_INLINE_ITEMS, Raised, Resumed, Root};
 
 /// The longest text that [`Host::render_error`] gives for a value, in bytes, so that a large value does not hide the traceback.
 pub const REPORT_LIMIT: u32 = 1 << 16;
@@ -23,8 +23,8 @@ pub enum Loaded {
     Yielded { module: Root, values: Root, warnings: Root },
     /// As `Yielded`, but a host function yielded `values` to the host: see [`Reply::HostYield`](crate::host::Reply::HostYield).
     HostYielded { module: Root, values: Root, warnings: Root },
-    /// A top-level form raised this value, and nothing caught it. The forms before it ran. See [`Host::render_error`].
-    Raised(Root),
+    /// A top-level form raised a value, and nothing caught it. The forms before it ran.
+    Raised(Raised),
     /// The source did not read, expand or compile, and no form ran. The value is an error object: see [`Host::load_problem`].
     Failed(Root),
 }
@@ -196,11 +196,37 @@ impl Host<'_> {
         Ok(texts)
     }
 
-    /// Returns the report of the raised value at `slot`, as a host shows it: the message and irritants of an error object, or any
-    /// other value written, and then the calls of its traceback. A value over [`REPORT_LIMIT`] bytes is shown as `...`. May collect.
+    /// Returns the report of `raised`, as a host shows it: the message and irritants of an error object, or any other value written,
+    /// and then the calls that led to the raise. A value over [`REPORT_LIMIT`] bytes is shown as `...`. May collect.
+    pub fn render_raised(&mut self, raised: &Raised) -> Result<String, Fault> {
+        let [value, trace] = self.raised_words(raised)?;
+        self.text_from(Export::RenderError, &[value, trace, u64::from(REPORT_LIMIT)])
+    }
+
+    /// Returns the report of the error object at `slot`, as [`Host::render_raised`] does. The report of any other value shows no calls.
+    /// May collect.
     pub fn render_error(&mut self, slot: Slot) -> Result<String, Fault> {
         let raised = self.base.slot(slot)?.word().bits();
-        self.text_from(Export::RenderError, &[raised, u64::from(REPORT_LIMIT)])
+        self.text_from(Export::RenderError, &[raised, VALUE_FALSE, u64::from(REPORT_LIMIT)])
+    }
+
+    /// Returns the calls that led to `raised`, innermost first, as `error-object-traceback` does: a list of `(name file line)`, with `#f`
+    /// for what is not known. The value is not rooted: see [`BaseHost::call_value`].
+    ///
+    /// [`BaseHost::call_value`]: crate::host::base::BaseHost::call_value
+    pub fn traceback(&mut self, raised: &Raised) -> Result<GcRef<'_>, Fault> {
+        let words = self.raised_words(raised)?;
+        self.base.call_value(Export::Traceback, &words)
+    }
+
+    /// Returns the value and the trace of `raised`, as the runtime's exports take them.
+    fn raised_words(&self, raised: &Raised) -> Result<[u64; 2], Fault> {
+        let value = self.read_root(&raised.value)?.word().bits();
+        let trace = match &raised.trace {
+            Some(trace) => self.read_root(trace)?.word().bits(),
+            None => VALUE_FALSE,
+        };
+        Ok([value, trace])
     }
 
     /// Returns the message of the error object at `slot`, a string, or [`Fault::WrongType`] if it is no error object. The value is

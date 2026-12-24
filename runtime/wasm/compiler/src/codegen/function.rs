@@ -831,6 +831,18 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_get(self.local(*value));
                 self.convention.control_call(code, Control::Raise);
             }
+            Request::RaiseAgain => {
+                let [value, trace] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                if !tail {
+                    self.note_site(code);
+                }
+                self.push_guard_records(code);
+                code.local_get(self.local(*value)).local_get(self.local(*trace));
+                self.convention.control_call(code, Control::RaiseAgain);
+            }
             Request::WithMark => {
                 if args.len() < 3 {
                     self.raise_fault(code, Fault::Arity);
@@ -1172,8 +1184,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             }
             Inst::Prim { dst, prim: Prim::Slot(op, slot), args, .. } => self.slot(code, *op, *slot, self.local(*dst), args),
             Inst::Prim { dst, prim: Prim::Machine(op), args, .. } => self.machine_op(code, *op, self.local(*dst), args),
-            Inst::Prim { prim: Prim::Request(Request::Raise), args, spread: false, .. } => {
-                self.request_call(code, Request::Raise, args, false, false)?;
+            Inst::Prim { prim: Prim::Request(request @ (Request::Raise | Request::RaiseAgain)), args, spread: false, .. } => {
+                self.request_call(code, *request, args, false, false)?;
             }
             Inst::Prim { dst, prim: Prim::Request(request @ (Request::DebugInfo | Request::DebugTraceback)), args, .. } => {
                 let into = self.local(*dst);
@@ -1341,6 +1353,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.convention.paths.release(code, &self.keep);
                 code.local_set(into);
                 self.raise_on_error(code, into);
+            }
+            MachineOp::CaughtTrace => {
+                code.call(Extra::CaughtTrace.index()).local_set(into);
             }
             MachineOp::Winders => {
                 code.global_get(self.convention.paths.window).i64_load(self.memarg64(u64::from(WINDOW_WINDERS))).local_set(into);

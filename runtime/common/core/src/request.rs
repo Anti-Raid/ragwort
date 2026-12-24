@@ -83,6 +83,10 @@ named! {
         /// `(debug-traceback [co] [message [level]])`: returns a string with one line for each level of a task's stack, as Luau's
         /// `debug.traceback` does. The module `debug` describes the levels.
         DebugTraceback = "debug-traceback",
+        /// `(raise-again obj trace)`: raises `obj` as [`Request::Raise`] does, with the calls that
+        /// [`MachineOp::CaughtTrace`](crate::MachineOp::CaughtTrace) gave when a guard caught it. Only the compiler makes it, so a program
+        /// cannot make up calls.
+        RaiseAgain = "raise-again",
     }
 }
 
@@ -93,7 +97,7 @@ impl Request {
         match self {
             Request::Apply | Request::Receive | Request::Take => AtLeast(2),
             Request::WithMark => AtLeast(3),
-            Request::ResumeError | Request::Reset | Request::Finally => Exactly(2),
+            Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => Exactly(2),
             Request::CallCc | Request::CallEc | Request::Raise | Request::Close => Exactly(1),
             Request::Resume | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
@@ -134,7 +138,7 @@ impl Request {
             | Request::Raise
             | Request::Resume
             | Request::Close => 1,
-            Request::Receive | Request::Take | Request::ResumeError | Request::Reset | Request::Finally => 2,
+            Request::Receive | Request::Take | Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => 2,
             Request::WithMark => 3,
         }
     }

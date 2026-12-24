@@ -67,7 +67,11 @@ pub fn call<'gc>(_mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -
 fn called<'gc>(ended: Ended) -> Result<Called<'gc>, i32> {
     match ended {
         Ended::Returned(value) => Ok(Called::Returned(Value::from_bits(coroutines::first_returned(value)?))),
-        Ended::Raised(raised) => Ok(Called::Raised(Value::from_bits(raised))),
+        Ended::Raised(raised) => {
+            // The caller reports an error of its own, so the calls are not needed.
+            coroutines::records::take_trace();
+            Ok(Called::Raised(Value::from_bits(raised)))
+        }
         Ended::Yielded(_) | Ended::HostYielded(_) => Err(ERR_INVALID_ARG),
     }
 }
@@ -115,11 +119,12 @@ fn host_code(op: u32, a: u64, b: u64) -> Result<Ended, i32> {
 
 /// Runs operation `op` of `ragwort.host_code` from outside [`released`], so that the run may collect inside the step. Returns a
 /// list whose first item says how the run ended, and whose others are its values: `#t` if it returned them, `#nil` if it yielded
-/// them, `#none` if a host call in it yielded them to the host, and `#f` if it raised the only one.
+/// them, `#none` if a host call in it yielded them to the host, and `#f` if it raised the first one. The second one is then the
+/// trace of the raise, or `#f` for an error object, which holds its own.
 fn run(op: u32, a: u64, b: u64) -> Result<u64, i32> {
     let (how, value) = match host_code(op, a, b)? {
         Ended::Returned(value) => (Value::TRUE, value),
-        Ended::Raised(raised) => (Value::FALSE, raised),
+        Ended::Raised(raised) => return coroutines::records::listed_raise(raised),
         Ended::Yielded(value) => (Value::NIL, value),
         Ended::HostYielded(value) => (Value::NONE, value),
     };

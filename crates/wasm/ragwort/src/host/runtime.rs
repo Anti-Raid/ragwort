@@ -32,10 +32,7 @@ const ROOTS: u32 = 64;
 ///         }
 ///         // Only code on another coroutine than the main one can yield.
 ///         Loaded::Yielded { .. } | Loaded::HostYielded { .. } => Err(Fault::Malformed),
-///         Loaded::Raised(raised) => {
-///             let raised = host.push_root(&raised)?;
-///             host.render_error(raised)
-///         }
+///         Loaded::Raised(raised) => host.render_raised(&raised),
 ///         Loaded::Failed(error) => {
 ///             let error = host.push_root(&error)?;
 ///             Ok(host.load_problem(error)?.to_string())

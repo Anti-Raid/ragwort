@@ -37,6 +37,9 @@ mod chunks;
 #[path = "tests/errors.rs"]
 mod error_objects;
 #[cfg(test)]
+#[path = "tests/traces.rs"]
+mod traces;
+#[cfg(test)]
 #[path = "tests/host.rs"]
 mod tests;
 #[cfg(test)]
@@ -68,7 +71,7 @@ mod values;
 mod vm_recorded;
 
 pub use code::Code;
-pub use coroutines::{MAX_NESTED_RUNS, Resumed};
+pub use coroutines::{MAX_NESTED_RUNS, Raised, Resumed};
 pub use errors::{ErrorKind, TraceCall};
 pub use fault::Fault;
 pub use functions::{Args, Arity, Failure, Functions, HostFlags, HostFunction, Reply};

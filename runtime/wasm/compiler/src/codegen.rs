@@ -100,10 +100,11 @@ enum Extra {
     Debug,
     ErrorWho,
     ErrorTraceback,
+    CaughtTrace,
 }
 
 impl Extra {
-    const ALL: [Extra; 12] = [
+    const ALL: [Extra; 13] = [
         Extra::MakeCaseClosure,
         Extra::ClosureSet,
         Extra::RootWindow,
@@ -116,6 +117,7 @@ impl Extra {
         Extra::Debug,
         Extra::ErrorWho,
         Extra::ErrorTraceback,
+        Extra::CaughtTrace,
     ];
 
     fn name(self) -> &'static str {
@@ -132,6 +134,7 @@ impl Extra {
             Extra::Debug => "gc_debug",
             Extra::ErrorWho => "gc_error_who",
             Extra::ErrorTraceback => "gc_error_traceback",
+            Extra::CaughtTrace => "gc_caught_trace",
         }
     }
 
@@ -140,7 +143,7 @@ impl Extra {
             Extra::MakeCaseClosure => &[ValType::I32, ValType::I64, ValType::I32],
             Extra::ClosureSet => &[ValType::I64, ValType::I32, ValType::I64],
             Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
-            Extra::RootWindow | Extra::Running => &[],
+            Extra::RootWindow | Extra::Running | Extra::CaughtTrace => &[],
             Extra::SetWinders | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
             Extra::RaiseSite => &[ValType::I64, ValType::I32],
             Extra::AddSites => &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
@@ -156,7 +159,8 @@ impl Extra {
             | Extra::ErrorIrritants
             | Extra::Debug
             | Extra::ErrorWho
-            | Extra::ErrorTraceback => &[ValType::I64],
+            | Extra::ErrorTraceback
+            | Extra::CaughtTrace => &[ValType::I64],
             Extra::ClosureSet | Extra::RootWindow | Extra::SetWinders | Extra::RaiseSite | Extra::AddSites => &[ValType::I32],
         }
     }
@@ -1541,6 +1545,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
         Prim::Request(
             Request::Apply
             | Request::Raise
+            | Request::RaiseAgain
             | Request::WithMark
             | Request::CallCc
             | Request::CallEc

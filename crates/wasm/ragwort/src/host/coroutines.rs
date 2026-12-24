@@ -25,8 +25,17 @@ pub enum Resumed {
     /// A host function yielded these values to the host with [`Reply::HostYield`](crate::host::Reply::HostYield), in the coroutine or in
     /// one that it resumed. [`Host::resume`] goes on with it, and gives that function's call its result.
     HostYielded(Root),
-    /// The code raised this value, and nothing caught it. See [`Host::render_error`].
-    Raised(Root),
+    /// The code raised a value, and nothing caught it.
+    Raised(Raised),
+}
+
+/// A value that code raised and nothing caught. [`Host::render_raised`] returns its report.
+#[derive(Debug)]
+pub struct Raised {
+    pub value: Root,
+    /// The calls that led to the raise, in the runtime's own form: see [`Host::traceback`]. `None` for an error object, which holds
+    /// its own.
+    pub trace: Option<Root>,
 }
 
 impl Host<'_> {
@@ -114,7 +123,7 @@ impl Host<'_> {
     ///
     /// Fails with [`Fault::WrongType`] if `co` is no coroutine, or the main one. Inside a [`HostFunction`](crate::host::HostFunction), it
     /// fails as [`Host::resume`] does.
-    pub fn reset(&mut self, co: &Root) -> Result<Option<Root>, Fault> {
+    pub fn reset(&mut self, co: &Root) -> Result<Option<Raised>, Fault> {
         self.check_free(co)?;
         let top = self.base.stack_top()?;
         let raised = self.close(co, Word::from_bits(VALUE_FALSE));
@@ -201,7 +210,7 @@ impl Host<'_> {
 
     /// Closes the coroutine `co`, or resets it to the procedure `renew` unless that is `#f`. Returns the value that an `after` thunk
     /// raised. Leaves what it pushed on the stack.
-    fn close(&mut self, co: &Root, renew: Word) -> Result<Option<Root>, Fault> {
+    fn close(&mut self, co: &Root, renew: Word) -> Result<Option<Raised>, Fault> {
         let co = self.read_root(co)?.word().bits();
         match self.run(Export::RunClose, &[co, renew.bits()])? {
             Resumed::Raised(raised) => Ok(Some(raised)),
@@ -217,8 +226,17 @@ impl Host<'_> {
         let how = ended.head().word().bits();
         let values = ended.tail();
         if how == VALUE_FALSE {
-            let raised = values.view_cells::<objects::Pair>()?.ok_or(Fault::Malformed)?.head().word();
-            return Ok(Resumed::Raised(self.root_word(raised)?));
+            let raised = values.view_cells::<objects::Pair>()?.ok_or(Fault::Malformed)?;
+            let value = raised.head().word();
+            let trace = raised.tail().view_cells::<objects::Pair>()?.ok_or(Fault::Malformed)?.head().word();
+            // The list on the stack keeps the trace alive.
+            let value = self.root_word(value)?;
+            let trace = if trace.bits() == VALUE_FALSE {
+                None
+            } else {
+                Some(self.root_word(trace)?)
+            };
+            return Ok(Resumed::Raised(Raised { value, trace }));
         }
         let values = values.word();
         let values = self.root_word(values)?;

@@ -20,6 +20,9 @@ fn rg_intr_rejects_unknown_names() {
     assert_eq!(error("(rg/intr struct-ref 1 2 3)"), (ExpandErrorKind::UnknownIntrinsic, "struct-ref"));
     assert_eq!(error("(rg/intr take-values 1 (lambda () 1))"), (ExpandErrorKind::UnknownIntrinsic, "take-values"));
     assert_eq!(error("(rg/intr/apply take-values 1 (lambda () 1) '())"), (ExpandErrorKind::UnknownIntrinsic, "take-values"));
+    // A program cannot make up the calls of a raise.
+    assert_eq!(error("(rg/intr raise-again 1 '())"), (ExpandErrorKind::UnknownIntrinsic, "raise-again"));
+    assert_eq!(error("(rg/intr caught-trace)"), (ExpandErrorKind::UnknownIntrinsic, "caught-trace"));
     assert_eq!(error("(rg/intr 5)"), (ExpandErrorKind::BadSyntax, "5"));
     assert!(matches!(error("(rg/intr car 1 2)").0, ExpandErrorKind::Arity { got: 2, .. }));
     assert!(matches!(error("(rg/intr call/cc 1 2)").0, ExpandErrorKind::Arity { got: 2, .. }));

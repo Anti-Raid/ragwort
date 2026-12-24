@@ -54,6 +54,10 @@ ragwort_common_types::named! {
         Switch = "switch",
         /// A guard that records no traceback.
         GuardQuiet = "guard/no-traceback",
+        /// `(caught-trace)`: see [`MachineOp::CaughtTrace`](ragwort_common_core::MachineOp::CaughtTrace).
+        CaughtTrace = "caught-trace",
+        /// `(raise-again value trace)`: see [`Request::RaiseAgain`](ragwort_common_core::Request::RaiseAgain).
+        RaiseAgain = "raise-again",
         Begin = "begin",
         CaseLambda = "case-lambda",
         Define = "define",
@@ -182,6 +186,14 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Self::expr(handler, move |_, handler| Ok(Step::Done(Core::Guard(Box::new(Guard { var, body, handler, traced })))))
                 })
             }
+            (CoreForm::CaughtTrace, &[]) => {
+                let position = self.position(stx);
+                Ok(Step::Done(Core::Intrinsic(Prim::Machine(ragwort_common_core::MachineOp::CaughtTrace), Vec::new(), position)))
+            }
+            (CoreForm::RaiseAgain, &[value, trace]) => Self::exprs(vec![value, trace], move |this, args| {
+                let position = this.position(stx);
+                Ok(Step::Done(Core::Intrinsic(Prim::Request(ragwort_common_core::Request::RaiseAgain), args, position)))
+            }),
             // `(switch index arm ... #:else default)` evaluates `index`. If it is the fixnum `k`, and there are more than `k` arms, the
             // switch evaluates arm `k`. Otherwise it evaluates `default`, which is `#<void>` if left out. It is a `Core::Switch`, which the
             // compiler always turns into a jump by a table.
@@ -643,8 +655,9 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     // A compiler-only intrinsic is unknown to every source. A form that needs one builds its call itself.
     let hidden = match prim {
         Prim::Intrinsic(found) => found.is_compiler_only(),
-        // Only the compiler makes this request. See `Request::Take`.
-        Prim::Request(found) => found == ragwort_common_core::Request::Take,
+        // Only the compiler makes these. See `Request::Take` and `Request::RaiseAgain`.
+        Prim::Request(found) => matches!(found, ragwort_common_core::Request::Take | ragwort_common_core::Request::RaiseAgain),
+        Prim::Machine(found) => found == ragwort_common_core::MachineOp::CaughtTrace,
         _ => false,
     };
     if hidden {

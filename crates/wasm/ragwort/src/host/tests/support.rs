@@ -8,7 +8,7 @@ use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::host::base::objects::{Pair, Vector};
 use crate::host::base::{Export, Word};
-use crate::host::{CompilerOptions, Fault, Host, HostFunction, LoadProblem, Loaded, PrintMode, Root, Runtime};
+use crate::host::{CompilerOptions, Fault, Host, HostFunction, LoadProblem, Loaded, PrintMode, Raised, Root, Runtime};
 use crate::modules::{MODULES, SCHEME};
 
 type Module = <Wasmtime as Engine>::Module;
@@ -57,8 +57,7 @@ fn ran(host: &mut Host<'_>, loaded: Loaded) -> (Root, Root) {
         Loaded::Ran { module, last, .. } => (module, last),
         Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
         Loaded::Raised(raised) => {
-            let raised = host.push_root(&raised).expect("room");
-            panic!("a form raised: {}", host.render_error(raised).expect("the report"));
+            panic!("a form raised: {}", host.render_raised(&raised).expect("the report"));
         }
         Loaded::Failed(error) => {
             let error = host.push_root(&error).expect("room");
@@ -151,12 +150,11 @@ impl Loader {
         ran(&mut host, loaded)
     }
 
-    /// Returns the report of the raised value `raised`.
-    pub fn report(&mut self, raised: &Root) -> String {
+    /// Returns the report of `raised`.
+    pub fn report(&mut self, raised: &Raised) -> String {
         let mut step = self.runtime.step().expect("a step");
         let mut host = step.host().expect("memory");
-        let raised = host.push_root(raised).expect("room");
-        host.render_error(raised).expect("the report")
+        host.render_raised(raised).expect("the report")
     }
 
     /// Returns what the error of a load that failed says.

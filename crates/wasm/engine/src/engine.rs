@@ -279,7 +279,8 @@ exports! {
     CompilerOptionsAddr = "gc_compiler_options_addr" () -> I32;
     ModuleGet = "gc_module_get" (I64, I64) -> I64;
     Print = "gc_print" (I64, I32) -> I64;
-    RenderError = "gc_render_error" (I64, I32) -> I64;
+    RenderError = "gc_render_error" (I64, I64, I32) -> I64;
+    Traceback = "gch_traceback" (I64, I64) -> I64;
     Program = "gc_program" (I64, I64) -> I64;
     ProgramCode = "gc_program_code" (I64) -> I32;
     ProgramLinked = "gc_program_linked" (I64, I32) -> I32;
