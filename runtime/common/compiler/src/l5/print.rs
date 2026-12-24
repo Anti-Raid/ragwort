@@ -60,6 +60,8 @@ impl fmt::Display for PrimName {
             Prim::Intrinsic(intrinsic) => formatter.write_str(intrinsic.name()),
             Prim::Request(request) => formatter.write_str(request.name()),
             Prim::Machine(op) => formatter.write_str(op.name()),
+            Prim::Values => formatter.write_str("values"),
+            Prim::Taken => formatter.write_str("taken"),
             Prim::Host { index, .. } => write!(formatter, "host{index}"),
             Prim::Slot(op, slot) => {
                 let name = match op {
@@ -206,6 +208,7 @@ impl<'a, 'gc> Function<'a, 'gc> {
                 }
                 End::Return(value) => writeln!(formatter, "  return {value}")?,
                 End::ReturnAll(value) => writeln!(formatter, "  return-all {value}")?,
+                End::ReturnValues { args: operands, spread: applied } => writeln!(formatter, "  {}return-values{}", Spread(*applied), Args(operands))?,
                 End::TailCall { f: callee, args: operands } => writeln!(formatter, "  tail-call {callee}{}", Args(operands))?,
                 End::TailPrim { prim, args: operands, spread: applied } => writeln!(formatter, "  tail {}{}{}", Spread(*applied), PrimName(*prim), Args(operands))?,
                 End::Guard { body, handler } => {

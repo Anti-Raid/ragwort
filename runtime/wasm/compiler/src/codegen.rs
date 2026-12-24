@@ -825,6 +825,7 @@ fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
             | End::Branch { .. }
             | End::Return(_)
             | End::ReturnAll(_)
+            | End::ReturnValues { .. }
             | End::Switch { .. }
             | End::TailCall { .. }
             | End::Guard { .. } => {}
@@ -837,7 +838,14 @@ fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
 /// Fails with [`CompileError::NotYet`] if `prim` is an operation that this round cannot compile.
 fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError> {
     match prim {
-        Prim::Intrinsic(Intrinsic::Values) => Ok(()),
+        Prim::Values => {
+            if tail {
+                Err(CompileError::InvalidIrFound("`values` as a primitive in tail position"))
+            } else {
+                Ok(())
+            }
+        }
+        Prim::Taken => Err(CompileError::InvalidIrFound("a read of taken values")),
         Prim::Intrinsic(Intrinsic::ModuleRef) => {
             if spread {
                 Err(CompileError::InvalidIrFound("a spread module-ref"))

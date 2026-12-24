@@ -14,7 +14,6 @@ use ragwort_common_compiler::CompileError;
 use ragwort_common_compiler::l5::{Captured, End, Function, Inst, Program, Val};
 use ragwort_common_compiler::Prim;
 use ragwort_common_core::Request;
-use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::Mutation;
 use ragwort_wasm_layout::PARAMS_MAX;
 
@@ -249,7 +248,8 @@ fn may_be_native(function: &Function<'_, '_>) -> bool {
                 | End::Switch { .. }
                 | End::Return(_)
                 | End::ReturnAll(_)
-                | End::TailPrim { prim: Prim::Intrinsic(Intrinsic::Values) | Prim::Request(Request::Raise), .. }
+                | End::ReturnValues { .. }
+                | End::TailPrim { prim: Prim::Request(Request::Raise), .. }
         );
         insts && end
     })

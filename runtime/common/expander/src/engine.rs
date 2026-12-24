@@ -907,12 +907,13 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
         Ok(stx)
     }
 
-    /// Resolves `id` to an intrinsic, machine operation or request, if it names one.
+    /// Resolves `id` to an intrinsic, machine operation, request or `values`, if it names one.
     pub fn primitive(&mut self, id: Stx) -> Result<Option<Prim>, ExpandError> {
         if self.prims.is_empty() {
             for intrinsic in Intrinsic::ALL {
                 self.prims.insert(key(self.symbols.intern_str(&self.strings, intrinsic.name())?, self.mc), Prim::Intrinsic(intrinsic));
             }
+            self.prims.insert(key(self.symbols.intern_str(&self.strings, "values")?, self.mc), Prim::Values);
             for &op in MachineOp::ALL {
                 self.prims.insert(key(self.symbols.intern_str(&self.strings, op.name())?, self.mc), Prim::Machine(op));
             }

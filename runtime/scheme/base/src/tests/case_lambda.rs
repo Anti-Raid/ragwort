@@ -208,3 +208,15 @@ fn local_case_procedures_run_the_clause_of_each_call() {
     assert_eq!(eval("(let loop ([n 300000]) (define count (case-lambda [(n) (count n 0)] [(n acc) (if (= n 0) acc (count (- n 1) (+ acc 1)))])) (count n))"), "300000");
     assert!(raised("(let ([f (case-lambda [(a) a] [(a b) b])]) (f 1 2 3))").contains("expected 1 or 2"), "{}", raised("(let ([f (case-lambda [(a) a] [(a b) b])]) (f 1 2 3))"));
 }
+
+#[test]
+fn a_value_that_the_compiler_moves_to_tail_position_must_still_be_one() {
+    // The compiler replaces each expression by a part of it, which then ends the procedure. There `values` could return any number.
+    for moved in ["(car (cons (values 1 2) 3))", "(car (cons (values) 3))", "(let ((x (values 1 2))) x)", "(let ((x (values))) x)", "(let* ((x (values 1 2)) (y x)) y)"] {
+        assert_eq!(raised(&format!("(call-with-values (lambda () {moved}) list)")), "wrong number of values", "{moved}");
+    }
+    assert_eq!(eval("(call-with-values (lambda () (car (cons (values 1) 3))) list)"), "(1)");
+    assert_eq!(eval("(call-with-values (lambda () (let ((x (values 1))) x)) list)"), "(1)");
+    // The failure happens inside the guard, so the compiler must keep the guard.
+    assert_eq!(eval("(list (guard (e (#t (error-object-kind e))) (car (cons (values 1 2) 3))))"), "(value-count)");
+}

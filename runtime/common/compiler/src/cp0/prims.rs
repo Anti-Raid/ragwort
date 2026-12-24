@@ -11,9 +11,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if prim == Prim::Request(Request::Receive) && self.passes.contains(Cp0Passes::REWRITE) {
             return self.receive(args);
         }
-        let Prim::Intrinsic(intrinsic) = prim else {
+        if !matches!(prim, Prim::Intrinsic(_) | Prim::Values) {
             return self.plain_intrinsic(prim, args);
-        };
+        }
         // Hoists leading `Seq` effects and `Let` bindings out of the first argument (which evaluates first):
         // `(f (seq e x) y ...) -> (seq e (f x y ...))`, exposing `x` directly to peephole rules.
         // Because let-bound variables are globally unique, later arguments cannot capture them:
@@ -22,12 +22,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if let Some(first) = args.first_mut() {
             *first = self.peel(*first, &mut wraps);
         }
-        let made = self.rules(prim, intrinsic, args);
-        // `values` gives as many values as it has arguments. Every other intrinsic here gives one.
-        let made = if intrinsic == Intrinsic::Values {
-            made
-        } else {
+        // `values` gives as many values as it has arguments. An intrinsic gives one.
+        let made = if let Prim::Intrinsic(intrinsic) = prim {
+            let made = self.rules(prim, intrinsic, args);
             self.single(made)
+        } else {
+            self.make(prim, args)
         };
         self.rewrap(wraps, made)
     }
@@ -52,7 +52,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return expr;
         }
         if let Node::Intrinsic(prim, _) = self.out[expr]
-            && prim != Prim::Intrinsic(Intrinsic::Values)
+            && prim != Prim::Values
             && !prim.calls()
         {
             return expr;
@@ -61,11 +61,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         while let Some(end) = ends.pop() {
             match self.out[end] {
                 Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Set(..) => {}
-                Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values) if self.out[values].len() == 1 => {}
-                Node::Intrinsic(prim, _) if prim != Prim::Intrinsic(Intrinsic::Values) && !prim.calls() => {}
+                Node::Intrinsic(Prim::Values, values) if self.out[values].len() == 1 => {}
+                Node::Intrinsic(prim, _) if prim != Prim::Values && !prim.calls() => {}
                 Node::Seq(_, inner) | Node::Let(_, inner) => ends.push(inner),
                 Node::If(_, consequent, other) => ends.extend([consequent, other]),
-                _ => return self.make(Prim::Intrinsic(Intrinsic::Values), vec![expr]),
+                _ => return self.make(Prim::Values, vec![expr]),
             }
         }
         expr

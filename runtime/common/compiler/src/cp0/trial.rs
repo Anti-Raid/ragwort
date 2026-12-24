@@ -567,7 +567,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// all of it would be quadratic.
     fn flat(&self, id: Id<'d>) -> bool {
         let mut nodes = self.out.frame(id);
-        let flat = nodes.by_ref().take(MAX_WALK).all(|node| matches!(self.out[node], Node::Quote(_) | Node::Ref(_) | Node::Intrinsic(Prim::Intrinsic(_) | Prim::Machine(_), _)));
+        let flat = nodes.by_ref().take(MAX_WALK).all(|node| matches!(self.out[node], Node::Quote(_) | Node::Ref(_) | Node::Intrinsic(Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Values | Prim::Taken, _)));
         flat && nodes.next().is_none()
     }
 

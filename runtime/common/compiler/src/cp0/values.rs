@@ -31,7 +31,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let known = match end {
             Some(Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::Set(..) | Node::App(..)) => true,
             Some(Node::Intrinsic(prim, _)) => !prim.calls(),
-            Some(Node::ApplyIntrinsic(prim, _)) => prim == Prim::Intrinsic(Intrinsic::Values),
+            Some(Node::ApplyIntrinsic(prim, _)) => prim == Prim::Values,
             _ => false,
         };
         let Some((consumer, producer, mut body)) = direct.filter(|_| known) else {
@@ -43,7 +43,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let mut wraps = Vec::new();
         body = self.peel(body, &mut wraps);
         let made = match self.out[body] {
-            Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values) => {
+            Node::Intrinsic(Prim::Values, values) => {
                 let values = self.out[values].to_vec();
                 self.pass(consumer, values)
             }
@@ -88,7 +88,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         }
         for (index, &bind) in self.src[inner].iter().enumerate() {
             let Bind::Val(_, read) = bind else { return None };
-            let Node::Intrinsic(Prim::Intrinsic(Intrinsic::Taken), parts) = self.src[read] else { return None };
+            let Node::Intrinsic(Prim::Taken, parts) = self.src[read] else { return None };
             let &[from, at] = &self.src[parts] else { return None };
             let from_held = matches!(self.src[from], Node::Ref(var) if var == held);
             let at_index = matches!(self.src[at], Node::Quote(value) if value.as_fixnum() == i64::try_from(index).ok());
@@ -142,7 +142,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return then.extend(wraps.into_iter().rev());
         }
         match end.map(|end| self.out[end]) {
-            Some(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values)) if self.out[values].len() == count => {
+            Some(Node::Intrinsic(Prim::Values, values)) if self.out[values].len() == count => {
                 let values = self.out[values].to_vec();
                 let Node::Let(inner, rest) = self.src[body] else { unreachable!("a receive binds its variables") };
                 let mut binds = Vec::with_capacity(count);
@@ -178,7 +178,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             match self.out[expr] {
                 Node::If(_, consequent, other) => todo.extend([consequent, other]),
                 Node::Let(_, inner) | Node::Seq(_, inner) => todo.push(inner),
-                Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values) if self.out[values].len() == count => {}
+                Node::Intrinsic(Prim::Values, values) if self.out[values].len() == count => {}
                 Node::App(..) => {}
                 _ => return false,
             }
@@ -203,7 +203,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     Node::If(test, consequent, other) => todo.extend([Step::If(test), Step::Visit(other), Step::Visit(consequent)]),
                     Node::Let(binds, inner) => todo.extend([Step::Let(binds), Step::Visit(inner)]),
                     Node::Seq(prefix, inner) => todo.extend([Step::Seq(prefix), Step::Visit(inner)]),
-                    Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values) => {
+                    Node::Intrinsic(Prim::Values, values) => {
                         let callee = self.out.add(Node::Ref(join));
                         built.push(self.out.add(Node::App(callee, values)));
                     }
@@ -219,7 +219,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         for index in 0..count {
                             let read = self.out.add(Node::Ref(held));
                             let index = self.quote(Value::fixnum(index as i64).expect("a small index is a fixnum"));
-                            values.push(self.make(Prim::Intrinsic(Intrinsic::Taken), vec![read, index]));
+                            values.push(self.make(Prim::Taken, vec![read, index]));
                         }
                         let callee = self.out.add(Node::Ref(join));
                         let values = self.out.list(values);
@@ -276,7 +276,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         for (index, param) in params.into_iter().enumerate() {
             let take = self.out.add(Node::Ref(temp));
             let index = self.quote(Value::fixnum(index as i64).expect("a small index is a fixnum"));
-            binds.push(Bind::Val(param, self.make(Prim::Intrinsic(Intrinsic::Taken), vec![take, index])));
+            binds.push(Bind::Val(param, self.make(Prim::Taken, vec![take, index])));
         }
         let binds = self.out.list(binds);
         Some(self.out.add(Node::Let(binds, clause.body)))

@@ -673,12 +673,6 @@ pub enum Intrinsic {
     /// `(error-object-kind c)`: returns the fault kind symbol corresponding to condition `c` from
     /// [`Fault::KINDS`](crate::Fault::KINDS).
     #[op("error-object-kind", 1, TRUTHY)] ErrorObjectKind,
-    /// `(values x)`: returns `x`; fails with [`Fault::ValueCount`](crate::Fault::ValueCount) for any other argument count because intrinsics return a single value. Tail-position `values` compiles to a multi-value return instead.
-    #[op("values", -1, DISCARD)] Values,
-    /// `(taken take index)`: the value at `index` of the values that the request `take` took. See `Request::Take`. It is
-    /// [compiler-only](Intrinsic::is_compiler_only), and it never runs: the compiler reads the value from where the
-    /// call left it.
-    #[op("taken", 2, DISCARD | COMPILER_ONLY)] Taken,
     /// `(procedure? x)`: returns `#t` if `x` is callable (a closure or a continuation), and `#f`
     /// otherwise.
     #[op("procedure?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Procedure))] IsProcedure,

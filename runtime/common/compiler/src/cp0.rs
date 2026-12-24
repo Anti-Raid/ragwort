@@ -1010,7 +1010,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Handles execution of code with arbitrary side effects (e.g. host calls or effectful primitives) by invalidating all facts about module-level variables.
     fn ran(&mut self, prim: Prim) {
         let keeps = match prim {
-            Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _) => true,
+            Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Values | Prim::Taken | Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _) => true,
             // A host call can call a procedure that changes the module's variables.
             Prim::Request(_) | Prim::Host { .. } | Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, _) => false,
         };

@@ -749,7 +749,7 @@ pub(super) fn inst_uses(inst: &Inst<'_, '_>, this: Val, out: &mut Vec<Val>) {
 /// Appends the values that `end` reads to `out`.
 pub(super) fn end_uses(end: &End<'_, '_>, out: &mut Vec<Val>) {
     match end {
-        End::Jump(_, args) | End::TailPrim { args, .. } => out.extend(args.iter().copied()),
+        End::Jump(_, args) | End::ReturnValues { args, .. } | End::TailPrim { args, .. } => out.extend(args.iter().copied()),
         End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) | End::ReturnAll(test) => out.push(*test),
         End::TailCall { f, args } => {
             out.push(*f);

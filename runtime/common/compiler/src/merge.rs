@@ -219,7 +219,7 @@ impl<'gc> Function<'_, 'gc> {
                         }
                         let (operation, commutes) = match *prim {
                             Prim::Intrinsic(intrinsic) => (intrinsic, intrinsic.is_commutative_binary()),
-                            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } => continue,
+                            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } | Prim::Values | Prim::Taken => continue,
                         };
                         if commutes && args.len() == 2 && keyed[1] < keyed[0] {
                             keyed.swap(0, 1);

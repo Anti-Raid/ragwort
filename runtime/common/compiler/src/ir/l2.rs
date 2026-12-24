@@ -210,8 +210,8 @@ impl<'id, 'gc> L2<'id, 'gc> {
                     continue;
                 }
                 // `values` gives one value only with one argument. With any other number it fails where one value is read.
-                Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), args) if self[args].len() != 1 => return false,
-                Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Host { .. }), args) if prim.is_discardable() => args,
+                Node::Intrinsic(Prim::Values, args) if self[args].len() != 1 => return false,
+                Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Values | Prim::Taken | Prim::Host { .. }), args) if prim.is_discardable() => args,
                 Node::Intrinsic(_, args) if self.made_struct(mc, id).is_some() => args,
                 // A new table from a shape, frozen or not. Its values are the arguments that remain to check.
                 Node::Intrinsic(..) if let Some((_, args)) = self.made_table(mc, id) => args,

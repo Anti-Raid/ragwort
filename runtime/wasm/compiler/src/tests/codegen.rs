@@ -61,6 +61,10 @@ fn var<'gc>(v: u32) -> Core<'gc> {
     Core::Ref(Place::Local(Var(v)))
 }
 
+fn values<'gc>(args: Vec<Core<'gc>>) -> Core<'gc> {
+    Core::Intrinsic(Prim::Values, args, None)
+}
+
 fn prim<'gc>(intrinsic: Intrinsic, args: Vec<Core<'gc>>) -> Core<'gc> {
     Core::Intrinsic(Prim::Intrinsic(intrinsic), args, None)
 }
@@ -1310,7 +1314,7 @@ fn multi_value_returns_and_take_agree_with_the_vm() {
 
     // Producer returning 3 values consumed by call-with-values (lowers to Inst::Take).
     agree(|_| {
-        let producer = lambda(&[], prim(Intrinsic::Values, vec![q(10), q(20), q(30)]));
+        let producer = lambda(&[], values(vec![q(10), q(20), q(30)]));
         let consumer = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Mul, vec![var(2), var(3)])]));
         let_(
             vec![(4, set_slot(0, producer))],
@@ -1320,7 +1324,7 @@ fn multi_value_returns_and_take_agree_with_the_vm() {
 
     // Producer returning 0 values consumed by 0-arg lambda.
     agree(|_| {
-        let producer = lambda(&[], prim(Intrinsic::Values, vec![]));
+        let producer = lambda(&[], values(vec![]));
         let consumer = lambda(&[], q(77));
         let_(
             vec![(1, set_slot(0, producer))],
@@ -1330,11 +1334,11 @@ fn multi_value_returns_and_take_agree_with_the_vm() {
 
     // Mismatched value count (2 values into 1-value context and 3-arg consumer) raises value-count.
     agree(|_| {
-        let producer = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let producer = lambda(&[], values(vec![q(1), q(2)]));
         let_(vec![(1, set_slot(0, producer))], prim(Intrinsic::Add, vec![app(slot(0, false), vec![]), q(1)]))
     });
     agree(|_| {
-        let producer = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let producer = lambda(&[], values(vec![q(1), q(2)]));
         let consumer = lambda(&[1, 2, 3], var(1));
         let_(
             vec![(4, set_slot(0, producer))],
@@ -1343,7 +1347,7 @@ fn multi_value_returns_and_take_agree_with_the_vm() {
     });
 
     // Unused multi-value in effect position succeeds.
-    agree(|_| let_(vec![(1, prim(Intrinsic::Values, vec![q(1), q(2)]))], q(99)));
+    agree(|_| let_(vec![(1, values(vec![q(1), q(2)]))], q(99)));
 
     // Reading an upvalue after a non-tail call (ensures `this` stays live across continuation records).
     agree(|_| {
@@ -1364,13 +1368,13 @@ fn multi_value_returns_and_take_agree_with_the_vm() {
     // Spread `(apply values ...)` with 1 value, multiple values, and improper list (`improper-list`).
     agree(|_| {
         let single = prim(Intrinsic::Cons, vec![q(42), Core::Quote(Value::NULL)]);
-        Core::ApplyIntrinsic(Prim::Intrinsic(Intrinsic::Values), vec![single], None)
+        Core::ApplyIntrinsic(Prim::Values, vec![single], None)
     });
     agree(|_| {
         let producer = lambda(
             &[],
             Core::ApplyIntrinsic(
-                Prim::Intrinsic(Intrinsic::Values),
+                Prim::Values,
                 vec![q(5), prim(Intrinsic::Cons, vec![q(6), Core::Quote(Value::NULL)])],
                 None,
             ),
@@ -1381,7 +1385,7 @@ fn multi_value_returns_and_take_agree_with_the_vm() {
             Core::Intrinsic(Prim::Request(Request::Receive), vec![consumer, lambda(&[], app(slot(0, false), vec![]))], None),
         )
     });
-    agree(|_| Core::ApplyIntrinsic(Prim::Intrinsic(Intrinsic::Values), vec![q(7)], None));
+    agree(|_| Core::ApplyIntrinsic(Prim::Values, vec![q(7)], None));
 }
 
 #[test]
@@ -1606,7 +1610,7 @@ fn native_values_are_checked_as_a_resume_would() {
     use ragwort_common_core::Request;
     // `(define (pair x) (values x (+ x 1)))`.
     fn pair<'gc>() -> Core<'gc> {
-        lambda(&[61], prim(Intrinsic::Values, vec![var(61), prim(Intrinsic::Add, vec![var(61), q(1)])]))
+        lambda(&[61], values(vec![var(61), prim(Intrinsic::Add, vec![var(61), q(1)])]))
     }
     /// `(call-with-values (lambda () (pair arg)) consumer)`.
     fn receive<'gc>(consumer: Core<'gc>, arg: i64) -> Core<'gc> {
@@ -1637,7 +1641,7 @@ fn a_native_call_that_returns_too_many_values_raises() {
     arena.mutate(|mc| {
         // `(define (triple x) (values x (+ x 1) 5))`, taken by a consumer of three, then by one of two. A procedure that is called
         // once would be inlined.
-        let triple = lambda(&[61], prim(Intrinsic::Values, vec![var(61), prim(Intrinsic::Add, vec![var(61), q(1)]), q(5)]));
+        let triple = lambda(&[61], values(vec![var(61), prim(Intrinsic::Add, vec![var(61), q(1)]), q(5)]));
         let three = lambda(&[62, 63, 64], prim(Intrinsic::Add, vec![var(62), prim(Intrinsic::Mul, vec![var(63), var(64)])]));
         let two = lambda(&[65, 66], var(65));
         let mut received = Vec::new();
@@ -1728,7 +1732,7 @@ fn guards_and_pinned_mutations_agree_with_the_vm() {
 
     // Guard catching value-count mismatch on a call returning 2 values into a single-value context.
     agree(|_| {
-        let two = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let two = lambda(&[], values(vec![q(1), q(2)]));
         let_(
             vec![(1, set_slot(0, two))],
             guard(2, prim(Intrinsic::Add, vec![app(slot(0, false), vec![]), q(1)]), prim(Intrinsic::ErrorObjectKind, vec![var(2)])),
@@ -1737,7 +1741,7 @@ fn guards_and_pinned_mutations_agree_with_the_vm() {
 
     // Guard catching arity mismatch on `Inst::Take` (2 values into 3-arg consumer).
     agree(|_| {
-        let two = lambda(&[], prim(Intrinsic::Values, vec![q(1), q(2)]));
+        let two = lambda(&[], values(vec![q(1), q(2)]));
         let consumer = lambda(&[1, 2, 3], var(1));
         let_(
             vec![(4, set_slot(0, two))],
@@ -1839,14 +1843,14 @@ fn marks_continuations_and_coroutines_agree_with_the_vm() {
 
     // `collect` in non-tail and tail position, and `receive` with a non-lambda consumer.
     agree(|_| {
-        let prod = lambda(&[], prim(Intrinsic::Values, vec![q(3), q(4), q(5)]));
+        let prod = lambda(&[], values(vec![q(3), q(4), q(5)]));
         let_(
             vec![(1, set_slot(0, prod))],
             Core::Intrinsic(Prim::Request(Request::Collect), vec![slot(0, false)], None),
         )
     });
     agree(|_| {
-        let prod = lambda(&[], prim(Intrinsic::Values, vec![q(3), q(4), q(5)]));
+        let prod = lambda(&[], values(vec![q(3), q(4), q(5)]));
         let add3 = lambda(&[1, 2, 3], prim(Intrinsic::Add, vec![var(1), prim(Intrinsic::Add, vec![var(2), var(3)])]));
         let_(
             vec![(4, set_slot(0, prod)), (5, set_slot(1, add3))],

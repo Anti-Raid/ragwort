@@ -25,10 +25,6 @@ impl ControlArea {
         operands: impl Operands<'gc>,
     ) -> Result<Value<'gc>, Fault> {
         Ok(match op {
-            Intrinsic::Values if operands.count() == 1 => operands.get(0),
-            Intrinsic::Values => return Err(Fault::ValueCount),
-            // The compiler never emits a call of it.
-            Intrinsic::Taken => return Err(Fault::Malformed),
             Intrinsic::IsContinuation => Value::boolean(B::is_continuation(operands.get(0))),
             Intrinsic::IsCoroutine => Value::boolean(B::is_coroutine(operands.get(0))),
             Intrinsic::IsProcedure => Value::boolean(B::is_procedure(operands.get(0))),
@@ -53,7 +49,7 @@ impl ControlArea {
             Intrinsic::ErrorObjectKind | Intrinsic::ErrorObjectMessage | Intrinsic::MakeError => Self::run_condition(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::FailWrongType => Err(Fault::WrongType),
             Intrinsic::FailOutOfRange => Err(Fault::OutOfRange),
-            Intrinsic::Values | Intrinsic::Taken | Intrinsic::IsContinuation | Intrinsic::IsCoroutine | Intrinsic::IsProcedure | Intrinsic::IsErrorObject => Self::control::<B>(op, cx.mc, operands),
+            Intrinsic::IsContinuation | Intrinsic::IsCoroutine | Intrinsic::IsProcedure | Intrinsic::IsErrorObject => Self::control::<B>(op, cx.mc, operands),
             _ => Err(Fault::Malformed),
         }
     }

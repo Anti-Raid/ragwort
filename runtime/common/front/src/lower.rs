@@ -56,7 +56,6 @@
 //!     =>   (let ((j (lambda (x) rest'))) (guard e (if c #<void> (outside 1 (j 1))) (j h)))
 //! ```
 
-use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::syntax::{SyntaxSource, SyntaxSpan};
 use ragwort_common_types::vector::AnyVector;
@@ -789,7 +788,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
 
     /// Builds the node of a `receive` of `vars` from its lowered `producer` and `body`.
     fn received(&mut self, vars: &[Var], producer: Id<'id>, body: Id<'id>) -> Id<'id> {
-        if let Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), values) = self.tree[producer]
+        if let Node::Intrinsic(Prim::Values, values) = self.tree[producer]
             && self.tree[values].len() == vars.len()
         {
             let values = self.tree[values].to_vec();
@@ -807,7 +806,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             let read = self.tree.add(Node::Ref(held));
             let index = self.tree.add(Node::Quote(Value::fixnum(index as i64).expect("a small index is a fixnum")));
             let args = self.tree.list([read, index]);
-            binds.push((var, self.tree.add(Node::Intrinsic(Prim::Intrinsic(Intrinsic::Taken), args))));
+            binds.push((var, self.tree.add(Node::Intrinsic(Prim::Taken, args))));
         }
         let binds = self.tree.list(binds);
         let inner = self.tree.add(Node::Let(binds, body));

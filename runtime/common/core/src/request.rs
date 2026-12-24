@@ -28,7 +28,7 @@ named! {
         /// returned as one list. The compiler emits the call itself, as it does for `receive`.
         Collect = "collect",
         /// `(take-values count producer arg ...)`: calls `producer` with `arg ...` and takes exactly `count` values from it. Only
-        /// the compiler makes it, as the value of a hidden variable, and `Intrinsic::Taken` reads each value. It never runs
+        /// the compiler makes it, as the value of a hidden variable, and `Prim::Taken` reads each value. It never runs
         /// as a request.
         Take = "take-values",
         /// `(with-mark key value f arg ...)`: invokes `f` with arguments `arg ...`, attaching a continuation

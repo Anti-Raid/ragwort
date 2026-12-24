@@ -178,7 +178,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             match self.out[expr] {
                 Node::Seq(prefix, inner) => todo.extend([inner, prefix]),
-                Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Host { .. }), args) if prim.is_discardable() => todo.extend(self.out[args].iter().rev()),
+                Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Values | Prim::Taken | Prim::Host { .. }), args) if prim.is_discardable() => todo.extend(self.out[args].iter().rev()),
                 Node::If(test, consequent, other) if self.out.is_pure(self.mc, consequent) && self.out.is_pure(self.mc, other) => todo.push(test),
                 Node::Switch(index, arms, other) if self.out[arms].iter().chain([&other]).all(|&arm| self.out.is_pure(self.mc, arm)) => todo.push(index),
                 _ => effects.push(expr),

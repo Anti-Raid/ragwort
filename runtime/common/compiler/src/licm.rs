@@ -166,7 +166,7 @@ impl Inst<'_, '_> {
     fn is_quiet(&self) -> bool {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => true,
-            Inst::Prim { prim: prim @ (Prim::Intrinsic(_) | Prim::Machine(_)), spread: false, .. } => prim.is_discardable() && !prim.is_dynamic(),
+            Inst::Prim { prim: prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Values), spread: false, .. } => prim.is_discardable() && !prim.is_dynamic(),
             _ => false,
         }
     }

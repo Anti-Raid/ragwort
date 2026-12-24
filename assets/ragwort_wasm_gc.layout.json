@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x393a753f76690f59",
+  "stamp": "0xd93e71b1844ff00a",
   "objects": {
     "pair": {
       "number": 15,
@@ -530,7 +530,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0x33f584e87d0f392b" },
+  "intrinsics": { "type": "u64", "value": "0xcd3f2fe0b25479ad" },
   "kind_names": { "type": "u64", "value": "0xc3bca920758ea5cf" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -1135,10 +1135,6 @@
   "intrinsic.error-object-message.args_max": { "type": "i32", "value": 1 },
   "intrinsic.error-object-kind.args_min": { "type": "u64", "value": 1 },
   "intrinsic.error-object-kind.args_max": { "type": "i32", "value": 1 },
-  "intrinsic.values.args_min": { "type": "u64", "value": 0 },
-  "intrinsic.values.args_max": { "type": "i32", "value": -1 },
-  "intrinsic.taken.args_min": { "type": "u64", "value": 2 },
-  "intrinsic.taken.args_max": { "type": "i32", "value": 2 },
   "intrinsic.procedure?.args_min": { "type": "u64", "value": 1 },
   "intrinsic.procedure?.args_max": { "type": "i32", "value": 1 },
   "intrinsic.continuation?.args_min": { "type": "u64", "value": 1 },

@@ -265,6 +265,7 @@ enum Use {
     TailCall(Val),
     Prim(Prim, bool),
     TailPrim(Prim, bool),
+    ReturnValues(bool),
     /// Calls the second argument with the arguments after it, and takes this many values. See [`Inst::Take`].
     Take(u8),
     Jump(Var),
@@ -669,8 +670,8 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.todo.push(Task::Expr(callee, Ctx::Value));
             }
             // Where the function's values are expected, `values` returns its arguments as those values.
-            (Node::Intrinsic(prim @ Prim::Intrinsic(Intrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, false)),
-            (Node::ApplyIntrinsic(prim @ Prim::Intrinsic(Intrinsic::Values), args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::TailPrim(prim, true)),
+            (Node::Intrinsic(Prim::Values, args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::ReturnValues(false)),
+            (Node::ApplyIntrinsic(Prim::Values, args), Ctx::Tail | Ctx::Returned) => self.args(args, None, Use::ReturnValues(true)),
             (Node::Intrinsic(prim, args), Ctx::Tail) if prim.calls() => self.args(args, None, Use::TailPrim(prim, false)),
             (Node::ApplyIntrinsic(prim @ (Prim::Request(_) | Prim::Host { .. }), args), Ctx::Tail) => self.args(args, None, Use::TailPrim(prim, true)),
             (Node::Intrinsic(prim, args), Ctx::Returned) if prim.calls() => {
@@ -696,7 +697,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 };
                 self.args(args, None, Use::Take(count));
             }
-            (Node::Intrinsic(prim @ Prim::Intrinsic(Intrinsic::Taken), args), Ctx::Value) => {
+            (Node::Intrinsic(prim @ Prim::Taken, args), Ctx::Value) => {
                 let found = match *self.tree[args].iter().map(|&arg| self.tree[arg]).collect::<std::vec::Vec<_>>().as_slice() {
                     [Node::Ref(VarRef::Local(take)), Node::Quote(index)] => {
                         let take = self.lookup(take)?;
@@ -711,7 +712,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.ret = Some(value);
             }
             // Where one value is expected, `(values x)` is `x`.
-            (Node::Intrinsic(Prim::Intrinsic(Intrinsic::Values), args), Ctx::Value) if self.tree[args].len() == 1 => {
+            (Node::Intrinsic(Prim::Values, args), Ctx::Value) if self.tree[args].len() == 1 => {
                 let only = self.tree[args][0];
                 self.todo.push(Task::Expr(only, Ctx::Value));
             }
@@ -866,6 +867,10 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
             Use::Prim(prim, spread) => Some(self.def(|dst| Inst::Prim { dst, prim, args, spread })),
             Use::TailPrim(prim, spread) => {
                 self.end(End::TailPrim { prim, args, spread });
+                None
+            }
+            Use::ReturnValues(spread) => {
+                self.end(End::ReturnValues { args, spread });
                 None
             }
             Use::Take(count) => {
@@ -1113,7 +1118,7 @@ impl<'id> L4<'id, '_> {
             Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) | Node::If(..) | Node::Switch(..) | Node::Cases(..) | Node::Seq(..) => true,
             Node::Let(binds, _) => self[binds].iter().all(|bind| matches!(bind, Bind::Val(..))),
             Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, _), _) => true,
-            Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Host { .. }), _) => prim.is_reorderable(),
+            Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Values | Prim::Taken | Prim::Host { .. }), _) => prim.is_reorderable(),
             _ => false,
         })
     }

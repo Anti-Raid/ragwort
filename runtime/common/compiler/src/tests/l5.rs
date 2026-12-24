@@ -300,6 +300,19 @@ b0:
 ");
 }
 
+#[test]
+fn values_end_the_function_in_tail_position_and_are_an_instruction_elsewhere() {
+    let returned = l5_of(|_| prim(Prim::Values, vec![slot(0), slot(1)]));
+    assert!(returned.contains("return-values v"), "{returned}");
+    let applied = l5_of(|_| Core::ApplyIntrinsic(Prim::Values, vec![slot(0)], None));
+    assert!(applied.contains("return-values v") && applied != returned, "{applied}");
+    // Where one value is needed, the block goes on: one argument is the value itself, and any other number is checked as it runs.
+    let one = l5_of(|_| add(q(1), prim(Prim::Values, vec![slot(0)])));
+    assert!(!one.contains("values"), "{one}");
+    let two = l5_of(|_| add(q(1), prim(Prim::Values, vec![slot(0), slot(1)])));
+    assert!(two.contains("= values v") && !two.contains("return-values"), "{two}");
+}
+
 fn function<'a, 'gc>(arena: &'a Trees, values: u32, blocks: Vec<BlockData<'a, 'gc>>) -> Function<'a, 'gc> {
     let blocks = blocks.into_iter().collect_in(arena);
     Function { id: None, this: Val(0), params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: false, upvalues: 0, blocks, values, guards: arena.vec() }

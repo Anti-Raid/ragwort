@@ -247,8 +247,6 @@ call one. The layout JSON has the same numbers of arguments: `intrinsic.<name>.a
 | `gc_i_out-of-range` | 1 or more |
 | `gc_i_error-object-message` | 1 |
 | `gc_i_error-object-kind` | 1 |
-| `gc_i_values` | 0 or more |
-| `gc_i_taken` | 2 |
 | `gc_i_procedure?` | 1 |
 | `gc_i_continuation?` | 1 |
 | `gc_i_coroutine?` | 1 |

@@ -177,6 +177,8 @@ pub enum End<'a, 'gc> {
     Return(Val),
     /// Returns every value of the call that produced the value: the call is the block's last instruction. See `lower::Ctx::Returned`.
     ReturnAll(Val),
+    /// Returns `args` as the function's values. If `spread` is true, the last argument is a list, and its items are values too.
+    ReturnValues { args: Vec<'a, Val>, spread: bool },
     TailCall { f: Val, args: Vec<'a, Val> },
     /// A VM request occurring in tail position.
     TailPrim { prim: Prim, args: Vec<'a, Val>, spread: bool },
@@ -259,7 +261,7 @@ impl End<'_, '_> {
             End::Branch { then, other, .. } => ([Some(*then), Some(*other)], &[][..]),
             End::Guard { body, handler } => ([Some(*body), Some(*handler)], &[][..]),
             End::Switch { targets, default, .. } => ([None, Some(*default)], targets.as_slice()),
-            End::Return(_) | End::ReturnAll(_) | End::TailCall { .. } | End::TailPrim { .. } => ([None, None], &[][..]),
+            End::Return(_) | End::ReturnAll(_) | End::ReturnValues { .. } | End::TailCall { .. } | End::TailPrim { .. } => ([None, None], &[][..]),
         };
         table.iter().copied().chain(to.into_iter().flatten())
     }
@@ -273,7 +275,7 @@ impl End<'_, '_> {
 
     pub fn each_use(&self, mut visit: impl FnMut(Val)) {
         match self {
-            End::Jump(_, args) | End::TailPrim { args, .. } => args.iter().for_each(|&value| visit(value)),
+            End::Jump(_, args) | End::ReturnValues { args, .. } | End::TailPrim { args, .. } => args.iter().for_each(|&value| visit(value)),
             End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) | End::ReturnAll(test) => visit(*test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
             End::Guard { .. } => {}
@@ -283,7 +285,7 @@ impl End<'_, '_> {
     /// Invokes `visit` with a mutable reference to each SSA value read (used) by this terminator.
     pub fn each_use_mut(&mut self, mut visit: impl FnMut(&mut Val)) {
         match self {
-            End::Jump(_, args) | End::TailPrim { args, .. } => args.iter_mut().for_each(visit),
+            End::Jump(_, args) | End::ReturnValues { args, .. } | End::TailPrim { args, .. } => args.iter_mut().for_each(visit),
             End::Branch { test, .. } | End::Switch { index: test, .. } | End::Return(test) | End::ReturnAll(test) => visit(test),
             End::TailCall { f: callee, args } => iter::once(callee).chain(args).for_each(visit),
             End::Guard { .. } => {}

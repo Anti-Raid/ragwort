@@ -60,6 +60,12 @@ pub enum Prim {
     /// Host call `index`, numbered across the libraries of the module's [`Callable`] in order. Its arity and flags are copied
     /// here, so the compiler needs no table.
     Host { index: u16, arity: ExpectedArity, flags: HostFlags },
+    /// `(values x ...)`: gives its arguments as its values. In tail position they are the values of the function. Where one value
+    /// is needed, any other number is a [`Fault::ValueCount`](ragwort_common_core::Fault::ValueCount).
+    Values,
+    /// `(taken take index)`: the value at `index` of the values that the request `take` took. See [`Request::Take`]. Only the
+    /// compiler makes it, and it never runs: the compiler reads the value from where the call left it.
+    Taken,
 }
 
 impl Prim {
@@ -71,6 +77,8 @@ impl Prim {
             Prim::Machine(op) => Some(op.expected_arity()),
             Prim::Slot(op, _) => Some(ExpectedArity::Exactly(op.arity() as u32)),
             Prim::Host { arity, .. } => Some(arity),
+            Prim::Values => Some(ExpectedArity::AtLeast(0)),
+            Prim::Taken => Some(ExpectedArity::Exactly(2)),
         }
     }
 
@@ -93,6 +101,7 @@ impl Prim {
             Prim::Request(_) => Traits::DYNAMIC,
             Prim::Slot(..) => Traits::empty(),
             Prim::Host { flags, .. } => Traits::of_host(flags),
+            Prim::Values | Prim::Taken => Traits::DISCARD,
         }
     }
 
@@ -100,7 +109,7 @@ impl Prim {
     pub fn makes(self) -> Option<ragwort_common_core::kind::Kind> {
         match self {
             Prim::Intrinsic(intrinsic) => intrinsic.makes(),
-            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } => None,
+            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } | Prim::Values | Prim::Taken => None,
         }
     }
 
@@ -154,7 +163,8 @@ impl Prim {
     pub fn is_compiler_only(self) -> bool {
         match self {
             Prim::Intrinsic(intrinsic) => intrinsic.is_compiler_only(),
-            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } => false,
+            Prim::Taken => true,
+            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } | Prim::Values => false,
         }
     }
 
@@ -163,7 +173,7 @@ impl Prim {
     pub fn callee(self) -> Option<Intrinsic> {
         match self {
             Prim::Intrinsic(intrinsic) => Some(intrinsic),
-            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } => None,
+            Prim::Request(_) | Prim::Machine(_) | Prim::Slot(..) | Prim::Host { .. } | Prim::Values | Prim::Taken => None,
         }
     }
 }
@@ -690,6 +700,8 @@ impl fmt::Display for CompileError {
             Self::Arity { prim: Prim::Request(request), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", request.name()),
             Self::Arity { prim: Prim::Host { index, .. }, expected, got } => write!(formatter, "wrong number of arguments to host call {index} ({expected}, got {got})"),
             Self::Arity { prim: Prim::Machine(op), expected, got } => write!(formatter, "wrong number of arguments to {} ({expected}, got {got})", op.name()),
+            Self::Arity { prim: Prim::Values, expected, got } => write!(formatter, "wrong number of arguments to values ({expected}, got {got})"),
+            Self::Arity { prim: Prim::Taken, expected, got } => write!(formatter, "wrong number of arguments to taken ({expected}, got {got})"),
             Self::Arity { prim: Prim::Slot(_, slot), expected, got } => write!(formatter, "wrong number of arguments to module variable {slot} ({expected}, got {got})"),
             Self::TooManyConstants => write!(formatter, "too many constants (exceeds 2^32)"),
             Self::UnknownSlot(slot) => write!(formatter, "module variable {slot} does not exist"),

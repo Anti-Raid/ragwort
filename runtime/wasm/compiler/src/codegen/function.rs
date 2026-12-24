@@ -539,7 +539,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.convention.mark_tail(code);
                     self.tail_call(code, *f, args);
                 }
-                End::TailPrim { prim: Prim::Intrinsic(Intrinsic::Values), args, spread } => self.tail_values(code, args, *spread),
+                End::ReturnValues { args, spread } => self.tail_values(code, args, *spread),
                 End::TailPrim { prim: Prim::Request(request), args, spread } => {
                     if matches!(request, Request::Apply | Request::WithMark | Request::CallCc | Request::CallEc) {
                         self.convention.mark_tail(code);
@@ -1128,7 +1128,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Store { operands: [home, value] } => {
                 code.local_get(self.local(*value)).local_set(self.local(*home));
             }
-            Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::Values), args, spread: false } => {
+            Inst::Prim { dst, prim: Prim::Values, args, spread: false } => {
                 let into = self.local(*dst);
                 if let [only] = args.as_slice() {
                     code.local_get(self.local(*only)).local_set(into);
@@ -1138,7 +1138,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_fault(code, Fault::ValueCount);
                 }
             }
-            Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::Values), args, spread: true } => {
+            Inst::Prim { dst, prim: Prim::Values, args, spread: true } => {
                 let into = self.local(*dst);
                 let Some((&tail_list, leading)) = args.split_last() else {
                     self.raise_fault(code, Fault::Arity);
