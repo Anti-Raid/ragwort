@@ -46,7 +46,7 @@ fn the_tags_and_the_false_values_agree_with_the_value_methods() {
     assert_eq!(Value::char('a').to_bits() & (CHAR_BIT | TAG_MASK), CHAR_BIT | CONSTANT_TAG);
     assert_eq!(Value::NULL.to_bits() >> CONSTANT_SHIFT, u64::from(Value::NULL.constant_id()));
     assert_eq!(Value::NULL.to_bits() & TAG_MASK, CONSTANT_TAG);
-    assert_eq!(Value::cursor(3, 9).expect("cursor").to_bits() & TAG_MASK, CURSOR_TAG);
+    assert_eq!(Value::cursor(3, 9).expect("cursor").to_bits(), 9 << CURSOR_TEXT_SHIFT | 3 << CURSOR_OFFSET_SHIFT | CURSOR_TAG);
     for false_value in [Value::FALSE, Value::NIL, Value::NONE] {
         assert_eq!(false_value.to_bits() & !FALSE_IDS, FALSE);
     }

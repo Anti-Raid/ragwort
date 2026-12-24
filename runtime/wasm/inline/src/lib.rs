@@ -15,14 +15,18 @@ use std::sync::OnceLock;
 use ragwort_common_core::gc::Value;
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_wasm_layout::{
-    ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG,
-    CURSOR_TAG, Class, ERR_NOT_FOUND, FALSE, FALSE_IDS, FIXNUM_MASK,
-    FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, FLONUM_SPECIALS, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, MODULE,
-    INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET, OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD,
-    PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, STRUCT_TYPE_FIELDS, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
-    TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE,
-    WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT,
-    WINDOW_END, WINDOW_SP, kind_of_constant, kind_of_type_in, kind_types_in,
+    Class, ObjectLayout, ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT,
+    CONSTANT_TAG, CURSOR_OFFSET_SHIFT, CURSOR_TAG, CURSOR_TEXT_SHIFT, ERR_NOT_FOUND, EXTERN_COUNTED_BITS, EXTERN_STRING, EXTERN_STRING_HASH,
+    FALSE, FALSE_IDS, FIXNUM_MASK, FLAT_CHARS_BITS, FLAT_HASH_SHIFT, FLAT_INTERNED, FLAT_STRING, FLAT_STRING_CHARS, FLAT_UNUSED_SHIFT,
+    FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT,
+    HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT,
+    INLINE_STRING_TAG, KINDS, KIND_CONSTANTS, LENGTH_SHIFT, MARKS_OFFSET, MODULE, OBJECT_TAG, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL,
+    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_PAIRS, SHAPE_THAWED, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE,
+    STRUCT_TYPE_FIELDS, SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
+    TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
+    TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
+    WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_END, WINDOW_SP,
+    kind_of_constant, kind_of_type_in, kind_types_in,
 };
 use wasm_encoder::{BlockType, EntityType, Function, ImportSection, InstructionSink, MemArg, MemArgTarget, TypeSection, ValType};
 
@@ -36,6 +40,62 @@ const TRUE: i64 = Value::TRUE.to_bits() as i64;
 const LAST_SPECIAL: i64 = (FLONUM_SPECIAL_STEP * (FLONUM_SPECIALS.len() as u64 - 1)) as i64;
 /// Every integer from the negative of this one up to it is an `f64`.
 const EXACT_INTEGERS: i64 = 1 << f64::MANTISSA_DIGITS;
+/// The character U+0000. The code point of a character is in the bits from [`CONSTANT_SHIFT`] up, below [`CHAR_BIT`].
+const CHAR: u64 = CHAR_BIT | CONSTANT_TAG;
+/// The top bits of an inline string's bytes, which are clear in a text of ASCII characters.
+const INLINE_NOT_ASCII: u64 = 0x8080_8080_8080_8080 >> INLINE_BYTES_SHIFT << INLINE_BYTES_SHIFT;
+/// The locals of the search for a table key, besides `scratch`, `result` and `wide`.
+#[derive(Clone, Copy)]
+struct Search {
+    /// `i32`: the address of the values, or of the `(key, value)` pairs of a table without a shape.
+    values: u32,
+    /// `i32`: the address of the first index word.
+    index: u32,
+    /// `i32`: the number of index words minus one.
+    mask: u32,
+    /// `i32`: the slot of the index that is read next.
+    at: u32,
+    /// `i32`: the index words that may still be read.
+    left: u32,
+    /// `i32`: the address of the keys.
+    keys: u32,
+    /// `i64`: the upper half of the key's hash.
+    tag: u32,
+    /// `i64`: the index word that was read, then the item of the value.
+    word: u32,
+    /// `i64`: the number of entries that belong to the table.
+    limit: u32,
+    /// `i64`: the number of items at `values`.
+    count: u32,
+    /// `i64`: the word index of the shape, or 0.
+    shape: u32,
+    /// `i64`: for a write, the word offset of item 0 from the header of the object that holds the values.
+    first: u32,
+}
+
+impl Search {
+    const LOCALS: [(u32, ValType); 2] = [(6, ValType::I32), (6, ValType::I64)];
+
+    /// Returns the locals of a helper with `params` parameters, which follow its other four.
+    fn after(params: u32) -> Self {
+        let at = params + 4;
+        Self {
+            values: at,
+            index: at + 1,
+            mask: at + 2,
+            at: at + 3,
+            left: at + 4,
+            keys: at + 5,
+            tag: at + 6,
+            word: at + 7,
+            limit: at + 8,
+            count: at + 9,
+            shape: at + 10,
+            first: at + 11,
+        }
+    }
+}
+
 /// The empty list `()`.
 const NULL: i64 = Value::NULL.to_bits() as i64;
 /// Maximum closure upvalue count allocated inline before falling back directly to `gc_make_closure`.
@@ -55,6 +115,8 @@ const _: () = {
     assert!(VECTOR.fields == 0 && VECTOR.items);
     assert!(STRUCT.fields == 1 && STRUCT.items);
     // The flonum helpers compute the words of 0.0 and -0.0.
+    // A cursor and a flat string keep the hash of their text in the same bits, and an offset that overflows runs into them.
+    assert!(CURSOR_TEXT_SHIFT == 32 && FLAT_HASH_SHIFT == 32);
     assert!(FLONUM_SPECIALS[0] == 0 && FLONUM_SPECIALS[1] == 1 << 63 && FLONUM_SPECIAL_STEP.is_power_of_two());
     // `closure_item` reads the upvalues of either kind of closure at one offset.
     assert!(WASM_CASE_CLOSURE.items && WASM_CASE_CLOSURE.items_offset() == WASM_CLOSURE.items_offset());
@@ -312,6 +374,22 @@ pub enum Helper {
     /// Computes with two numbers of which at least one is a flonum. Its parameters are the numbers. It returns `Value::BROKEN` for
     /// any other operands, and when the operands or the result need the runtime.
     Float(FloatOp),
+    /// Reads the value of a key that is a fixnum, a string or a symbol from any table. Its parameters are the table, the key and the
+    /// default, which it returns if the table lacks the key. It returns `Value::BROKEN` if the runtime has to search.
+    KeyedRead,
+    /// Writes the value of a key that [`Helper::KeyedRead`] finds. Its parameters are the table, the key and the value. It returns
+    /// `Value::VOID`, or `Value::BROKEN` if it wrote nothing.
+    KeyedWrite,
+    /// Returns the number of entries of a table, or `Value::BROKEN` for any other value and for a compact table that grew past its shape.
+    TableLength,
+    /// Returns the number of characters of a string, or `Value::BROKEN` for any other value and if they have to be counted.
+    StringLength,
+    /// Reads a character of a string. Its parameters are the string and a position, an index or a cursor. It returns `Value::BROKEN`
+    /// unless the character is ASCII and the text is in the arena, and for an index unless all of the text is ASCII.
+    StringRef,
+    /// Moves a cursor past a character. Its parameters are the cursor and the character. It returns `Value::BROKEN` for other values and
+    /// when the offset would overflow.
+    CursorAfter,
 }
 
 /// An operation of [`Helper::Float`].
@@ -344,7 +422,9 @@ impl Helper {
             Helper::WriteBarrier | Helper::TableRead => 3,
             Helper::TableWrite => 4,
             Helper::TableSet(values) => values,
-            Helper::Float(_) => 2,
+            Helper::Float(_) | Helper::StringRef | Helper::CursorAfter => 2,
+            Helper::KeyedRead | Helper::KeyedWrite => 3,
+            Helper::TableLength | Helper::StringLength => 1,
         }
     }
 
@@ -647,10 +727,14 @@ impl FastPaths {
     /// Returns the function of `helper`.
     pub fn helper(&self, helper: Helper) -> Function {
         let params = helper.params() as u32;
-        // The locals after the parameters: two `i32`s, then two `i64`s.
+        // The locals after the parameters: two `i32`s, then two `i64`s, then those of a `Search`.
         let (cell, wide) = (params + 1, params + 3);
         let paths = FastPaths { scratch: params, result: params + 2, ..*self };
-        let mut function = Function::new([(2, ValType::I32), (2, ValType::I64)]);
+        let mut locals = vec![(2, ValType::I32), (2, ValType::I64)];
+        if matches!(helper, Helper::KeyedRead | Helper::KeyedWrite) {
+            locals.extend(Search::LOCALS);
+        }
+        let mut function = Function::new(locals);
         let mut code = function.instructions();
         match helper {
             Helper::Intrinsic(values) => paths.intrinsic_helper(&mut code, values as u32),
@@ -691,6 +775,12 @@ impl FastPaths {
                 code.end().local_get(paths.result);
             }
             Helper::Float(op) => paths.float_operation(&mut code, op),
+            Helper::KeyedRead => paths.read_keyed(&mut code, Search::after(params), wide),
+            Helper::KeyedWrite => paths.write_keyed(&mut code, Search::after(params), wide),
+            Helper::TableLength => paths.table_length(&mut code),
+            Helper::StringLength => paths.string_length(&mut code),
+            Helper::StringRef => paths.string_ref(&mut code, cell, wide),
+            Helper::CursorAfter => paths.cursor_after(&mut code, wide),
         }
         code.end();
         function
@@ -744,6 +834,349 @@ impl FastPaths {
         code.local_get(wide).i64_const(1 + layout.fields as i64).i64_add().local_set(wide);
         self.write_barrier(code, owner, Slot::Offset(wide), value, None);
         code.i64_const(VOID).return_();
+    }
+
+    /// Emits the body of [`Helper::KeyedRead`].
+    fn read_keyed(&self, code: &mut InstructionSink<'_>, search: Search, wide: u32) {
+        let (table, key, default) = (0, 1, 2);
+        code.block(BlockType::Empty);
+        self.is_fixnum(code, key);
+        code.i32_eqz().br_if(0);
+        self.entries_of(code, table, wide);
+        code.drop();
+        self.numbered_entry(code, key, wide);
+        code.i64_load(self.memarg(TABLE_ENTRIES.items_offset() + 8)).return_().end();
+        // A branch to 0 answers that the key is absent, and one to 1 leaves the read to the runtime.
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.find_keyed(code, search, wide, None);
+        code.i64_load(self.memarg(0)).local_tee(wide).i64_const(BROKEN as i64).i64_eq().br_if(0);
+        code.local_get(wide).return_();
+        code.end().local_get(default).return_();
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Emits the body of [`Helper::KeyedWrite`].
+    fn write_keyed(&self, code: &mut InstructionSink<'_>, search: Search, wide: u32) {
+        let (table, key, value) = (0, 1, 2);
+        code.block(BlockType::Empty);
+        self.is_fixnum(code, key);
+        code.i32_eqz().br_if(0);
+        self.entries_of(code, table, wide);
+        code.i64_const((HEADER_BITS_MASK << HEADER_BITS_SHIFT) as i64).i64_and().i64_const(0).i64_ne().br_if(0);
+        // `numbered_entry` needs `wide` for the item, so the array's word index waits in `result`.
+        code.local_get(wide).local_set(self.result);
+        self.numbered_entry(code, key, wide);
+        code.local_get(value).i64_store(self.memarg(TABLE_ENTRIES.items_offset() + 8));
+        self.entries_reference(code, self.result, table);
+        // The value follows the key, and the items follow the header and the fields.
+        code.local_get(wide).i64_const(2 + TABLE_ENTRIES.fields as i64).i64_add().local_set(wide);
+        self.write_barrier(code, table, Slot::Offset(wide), value, None);
+        code.i64_const(VOID).return_().end();
+        // The runtime adds a key that is absent, so both branches lead to it.
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.find_keyed(code, search, wide, Some(table));
+        code.local_tee(self.scratch).i64_load(self.memarg(0)).i64_const(BROKEN as i64).i64_eq().br_if(0);
+        code.local_get(self.scratch).local_get(value).i64_store(self.memarg(0));
+        code.local_get(search.word).local_get(search.first).i64_add().local_set(wide);
+        self.write_barrier(code, table, Slot::Offset(wide), value, None);
+        code.i64_const(VOID).return_();
+        code.end().end().i64_const(BROKEN as i64);
+    }
+
+    /// Sets the local `into` to a reference to the entries array at word index `array`: the write barrier takes the object that holds the slot.
+    fn entries_reference(&self, code: &mut InstructionSink<'_>, array: u32, into: u32) {
+        code.local_get(array).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(TABLE_ENTRIES.reference_bits() as i64).i64_or().local_set(into);
+    }
+
+    /// Searches the table in local 0 for the key in local 1, and pushes the address of the value, which may be `Value::BROKEN`. It branches to
+    /// 0 if the key is absent, and to 1 if the runtime has to search. For a write, `owner` is a local that gets the object that holds the
+    /// value, `search.word` gets the item of the value and `search.first` the word offset of item 0, and a frozen table branches to 1.
+    fn find_keyed(&self, code: &mut InstructionSink<'_>, search: Search, wide: u32, owner: Option<u32>) {
+        let (table, key) = (0, 1);
+        let holder = self.scratch;
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.is_object(code, table, TABLE);
+        code.if_(BlockType::Empty);
+        self.header(code, table);
+        code.local_set(holder).br(1).end();
+        self.is_object(code, table, TABLE_RECORD);
+        code.i32_eqz().br_if(3);
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(search.shape);
+        code.i64_eqz().if_(BlockType::Empty);
+        // The record grew into a table of its own.
+        code.local_get(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_OWN))).local_tee(wide).i64_eqz().br_if(4);
+        self.member_header(code, wide);
+        code.local_set(holder).br(1).end();
+        self.items_of(code, search, TABLE_RECORD);
+        if owner.is_some() {
+            code.i64_const(1 + TABLE_RECORD.fields as i64).local_set(search.first);
+        }
+        code.br(1).end();
+
+        // A table that is not compact. Its index finds a key that is hashed by its value even when it is stale for others.
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_EPOCH))).i64_const(TABLE_UNLINKED as i64).i64_eq().br_if(2);
+        if owner.is_some() {
+            code.local_get(holder).i64_load(self.memarg(0)).i64_const((HEADER_BITS_MASK << HEADER_BITS_SHIFT) as i64).i64_and();
+            code.i64_const(0).i64_ne().br_if(2);
+        }
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_set(search.shape);
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_INDEX_ARRAY))).local_set(search.word);
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(1);
+        if let Some(owner) = owner {
+            self.entries_reference(code, wide, owner);
+            code.i64_const(1 + TABLE_ENTRIES.fields as i64).local_set(search.first);
+        }
+        self.member_header(code, wide);
+        code.local_set(holder);
+        self.items_of(code, search, TABLE_ENTRIES);
+        code.end();
+
+        code.local_get(search.shape).i64_eqz().if_(BlockType::Empty);
+        code.local_get(search.values).local_set(search.keys);
+        code.local_get(search.count).i64_const(1).i64_shr_u().local_set(search.limit);
+        code.else_();
+        self.member_header(code, search.shape);
+        code.local_set(holder);
+        if owner.is_some() {
+            code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_THAWED))).i64_const(0).i64_ne().br_if(2);
+        }
+        code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_INDEX))).local_set(search.word);
+        code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_COUNT))).local_set(search.limit);
+        code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_PAIRS))).local_set(wide);
+        self.member_header(code, wide);
+        code.i32_const(TABLE_ENTRIES.items_offset() as i32).i32_add().local_set(search.keys);
+        code.end();
+        // Without an index there is no key.
+        code.local_get(search.word).i64_eqz().br_if(0);
+        self.member_header(code, search.word);
+        code.local_tee(holder).i32_const(TABLE_INDEX.items_offset() as i32).i32_add().local_set(search.index);
+        code.local_get(holder);
+        Self::item_count(code, self.memarg(0));
+        code.i32_const(1).i32_sub().local_set(search.mask);
+
+        self.key_tag(code, key, search, wide);
+        code.local_get(search.tag).i32_wrap_i64().local_get(search.mask).i32_and().local_set(search.at);
+        code.i32_const(TABLE_PROBES as i32).local_set(search.left);
+        code.block(BlockType::Empty).loop_(BlockType::Empty);
+        code.local_get(search.index).local_get(search.at).i32_const(3).i32_shl().i32_add().i64_load(self.memarg(0));
+        code.local_tee(search.word).i64_eqz().br_if(2);
+        code.local_get(search.word).i64_const(32).i64_shr_u().local_get(search.tag).i64_eq().if_(BlockType::Empty);
+        code.local_get(search.word).i64_const(TABLE_INDEX_ENTRY as i64).i64_and().i64_const(1).i64_sub().local_tee(search.word);
+        code.local_get(search.limit).i64_lt_u().if_(BlockType::Empty);
+        code.local_get(search.keys).local_get(search.word).i32_wrap_i64().i32_const(4).i32_shl().i32_add().i64_load(self.memarg(0));
+        code.local_tee(wide).local_get(key).i64_eq().br_if(3);
+        // A deleted entry has no key, and the search goes on. Two keys with one hash and different words are rare, and only the runtime
+        // tells whether they are equal.
+        code.local_get(wide).i64_const(BROKEN as i64).i64_ne().br_if(5);
+        code.end().end();
+        code.local_get(search.at).i32_const(1).i32_add().local_get(search.mask).i32_and().local_set(search.at);
+        code.local_get(search.left).i32_const(1).i32_sub().local_tee(search.left).br_if(0);
+        code.br(3).end().end();
+
+        // A shape has one item for each key, a table without one has the key before its value.
+        code.local_get(search.word).i64_const(1).i64_shl().i64_const(1).i64_or();
+        code.local_get(search.word).local_get(search.shape).i64_eqz().select().local_tee(search.word);
+        code.local_get(search.count).i64_ge_u().br_if(0);
+        code.local_get(search.values).local_get(search.word).i32_wrap_i64().i32_const(3).i32_shl().i32_add();
+    }
+
+    /// Sets `search.tag` to the upper half of the hash that the runtime gives a fixnum, a string or a symbol as a table key. It branches to 1 for
+    /// any other key, and for a text of more than 512 bytes.
+    fn key_tag(&self, code: &mut InstructionSink<'_>, key: u32, search: Search, wide: u32) {
+        let word = search.word;
+        code.block(BlockType::Empty);
+        self.is_object(code, key, FLAT_STRING);
+        code.if_(BlockType::Empty);
+        self.header(code, key);
+        code.i64_load(self.memarg(FLAT_STRING.field_offset(FLAT_STRING_CHARS))).local_tee(word);
+        code.i64_const(FLAT_INTERNED as i64).i64_and().i64_eqz().br_if(3);
+        code.local_get(word).i64_const(i64::from(FLAT_HASH_SHIFT)).i64_shr_u().i64_const(TABLE_HASH_STRING as i64).i64_xor().local_set(word);
+        code.br(1).end();
+        self.is_object(code, key, SYMBOL);
+        code.if_(BlockType::Empty);
+        self.header(code, key);
+        code.i64_load(self.memarg(SYMBOL.field_offset(SYMBOL_HASH))).i64_const(TABLE_HASH_SYMBOL as i64).i64_xor().local_set(word);
+        code.br(1).end();
+        self.is_fixnum(code, key);
+        code.local_get(key).i64_const(TAG_MASK as i64).i64_and().i64_const(INLINE_STRING_TAG as i64).i64_eq().i32_or().i32_eqz().br_if(2);
+        code.local_get(key).global_get(self.hint_epoch).i64_load(self.memarg(TABLE_READS_SEED)).i64_xor().local_set(word);
+        code.end();
+
+        // The upper half of `low ^ high`, the two halves of the 128-bit product of the word and the multiplier. Wasm has no such product, so
+        // this adds up those of the 32-bit halves.
+        let (low, high) = ((TABLE_HASH_MULTIPLIER & 0xFFFF_FFFF) as i64, (TABLE_HASH_MULTIPLIER >> 32) as i64);
+        let (first, second) = (self.result, wide);
+        code.local_get(word).i64_const(0xFFFF_FFFF).i64_and().local_tee(first).i64_const(high).i64_mul();
+        code.local_get(first).i64_const(low).i64_mul().i64_const(32).i64_shr_u().i64_add().local_set(first);
+        code.local_get(word).i64_const(32).i64_shr_u().local_tee(second).i64_const(low).i64_mul();
+        code.local_get(first).i64_const(0xFFFF_FFFF).i64_and().i64_add().i64_const(32).i64_shr_u();
+        code.local_get(first).i64_const(32).i64_shr_u().i64_add();
+        code.local_get(second).i64_const(high).i64_mul().i64_add();
+        code.local_get(word).i64_const(TABLE_HASH_MULTIPLIER as i64).i64_mul().i64_xor().i64_const(32).i64_shr_u().local_set(search.tag);
+    }
+
+    /// Sets `values` and `count` to the items of the object of `layout` whose header is at `scratch`.
+    fn items_of(&self, code: &mut InstructionSink<'_>, search: Search, layout: ObjectLayout) {
+        code.local_get(self.scratch).i32_const(layout.items_offset() as i32).i32_add().local_set(search.values);
+        code.local_get(self.scratch).i64_load(self.memarg(0)).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().local_set(search.count);
+    }
+    /// Pushes the header word of the table without a shape in local `table`, and sets `scratch` to the header address of its entries array and
+    /// `wide` to that array's word index. It branches to 0 for any other value and for a table without entries.
+    fn entries_of(&self, code: &mut InstructionSink<'_>, table: u32, wide: u32) {
+        let holder = self.scratch;
+        self.is_object(code, table, TABLE);
+        code.i32_eqz().br_if(0);
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).i64_const(0).i64_ne().br_if(0);
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(0);
+        code.local_get(holder).i64_load(self.memarg(0));
+        self.member_header(code, wide);
+        code.local_set(holder);
+    }
+
+    /// Pushes the address of the entry of the fixnum `key` in the entries array at `scratch`, 8 bytes per item from the array's header, and
+    /// sets `wide` to the item of the key. It branches to 0 if the entry that the distance from the first key names has another key.
+    fn numbered_entry(&self, code: &mut InstructionSink<'_>, key: u32, wide: u32) {
+        let holder = self.scratch;
+        // An entries array always has room for an entry. A fixnum is twice its number and an entry takes two items, so the distance of
+        // two fixnums is the item. A key before the first gives a large unsigned distance.
+        code.local_get(key).local_get(holder).i64_load(self.memarg(TABLE_ENTRIES.items_offset())).i64_sub().local_tee(wide);
+        code.local_get(holder).i64_load(self.memarg(0)).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().i64_ge_u().br_if(0);
+        code.local_get(holder).local_get(wide).i32_wrap_i64().i32_const(3).i32_shl().i32_add().local_tee(holder);
+        // The key itself is compared, so a first key that is no fixnum, or a deleted one, only makes this fail.
+        code.i64_load(self.memarg(TABLE_ENTRIES.items_offset())).local_get(key).i64_ne().br_if(0);
+        code.local_get(holder);
+    }
+
+    /// Emits the body of [`Helper::TableLength`].
+    fn table_length(&self, code: &mut InstructionSink<'_>) {
+        let (table, holder) = (0, self.scratch);
+        self.is_object(code, table, TABLE);
+        code.if_(BlockType::Empty);
+        self.header(code, table);
+        code.i64_load(self.memarg(0)).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().i64_const(1).i64_shl().return_();
+        code.end();
+        code.block(BlockType::Empty);
+        self.is_object(code, table, TABLE_RECORD);
+        code.i32_eqz().br_if(0);
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).i64_eqz().br_if(0);
+        code.local_get(holder).i64_load(self.memarg(0)).i64_const(i64::from(HEADER_BITS_SHIFT)).i64_shr_u();
+        code.i64_const(HEADER_BITS_MASK as i64).i64_and().i64_const(1).i64_shl().return_();
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Emits the body of [`Helper::StringLength`].
+    fn string_length(&self, code: &mut InstructionSink<'_>) {
+        let string = 0;
+        self.is_object(code, string, FLAT_STRING);
+        code.if_(BlockType::Empty);
+        self.header(code, string);
+        code.i64_load(self.memarg(FLAT_STRING.field_offset(FLAT_STRING_CHARS)));
+        code.i64_const((1 << FLAT_CHARS_BITS) - 1).i64_and().i64_const(1).i64_shl().return_();
+        code.end();
+        code.block(BlockType::Empty);
+        self.is_object(code, string, EXTERN_STRING);
+        code.if_(BlockType::Empty);
+        self.header(code, string);
+        code.i64_load(self.memarg(EXTERN_STRING.field_offset(EXTERN_STRING_HASH)));
+        // The field holds one more than the count, or 0 before the characters are counted.
+        code.i64_const((1 << EXTERN_COUNTED_BITS) - 1).i64_and().local_tee(self.result).i64_eqz().br_if(1);
+        code.local_get(self.result).i64_const(1).i64_sub().i64_const(1).i64_shl().return_();
+        code.end();
+        self.is_ascii_inline(code, string);
+        code.i32_eqz().br_if(0);
+        Self::inline_length(code, string);
+        code.i64_const(1).i64_shl().return_();
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Emits the body of [`Helper::StringRef`].
+    fn string_ref(&self, code: &mut InstructionSink<'_>, bytes: u32, wide: u32) {
+        let (string, position) = (0, 1);
+        let (holder, at) = (self.scratch, self.result);
+        code.block(BlockType::Empty);
+        self.is_object(code, string, FLAT_STRING);
+        code.i32_eqz().if_(BlockType::Empty);
+        // An inline string keeps no hash to compare a cursor's with. Here a branch to 1 takes the slow path.
+        self.is_ascii_inline(code, string);
+        code.i32_eqz().br_if(1);
+        code.local_get(position).i64_const(FIXNUM_MASK as i64).i64_and().i32_wrap_i64().br_if(1);
+        code.local_get(position).i64_const(1).i64_shr_u().local_tee(at);
+        Self::inline_length(code, string);
+        code.i64_ge_u().br_if(1);
+        code.local_get(string).local_get(at).i64_const(3).i64_shl().i64_const(i64::from(INLINE_BYTES_SHIFT)).i64_add().i64_shr_u();
+        code.i64_const(0xFF).i64_and();
+        Self::character(code);
+        code.return_().end();
+
+        self.header(code, string);
+        code.local_tee(holder).i64_load(self.memarg(FLAT_STRING.field_offset(FLAT_STRING_CHARS))).local_set(wide);
+        code.local_get(holder);
+        Self::item_count(code, self.memarg(0));
+        code.i32_const(3).i32_shl();
+        code.local_get(wide).i64_const(i64::from(FLAT_UNUSED_SHIFT)).i64_shr_u().i32_wrap_i64().i32_const(7).i32_and().i32_sub().local_set(bytes);
+        code.local_get(position).i64_const(FIXNUM_MASK as i64).i64_and().i64_eqz().if_(BlockType::Empty);
+        // An index is a byte offset if every character has one byte.
+        code.local_get(wide).i32_wrap_i64().i32_const((1 << FLAT_CHARS_BITS) - 1).i32_and().local_get(bytes).i32_ne().br_if(1);
+        code.local_get(position).i64_const(1).i64_shr_u().local_set(at);
+        code.else_();
+        code.local_get(position).i32_wrap_i64().i32_const(TAG_MASK as i32).i32_and().i32_const(CURSOR_TAG as i32).i32_ne().br_if(1);
+        // The cursor was made for this text if both have its hash. A string that has none yet has 0, which is no text's hash.
+        code.local_get(position).local_get(wide).i64_xor().i64_const(i64::from(CURSOR_TEXT_SHIFT)).i64_shr_u().i64_const(0).i64_ne().br_if(1);
+        code.local_get(position).i32_wrap_i64().i32_const(CURSOR_OFFSET_SHIFT as i32).i32_shr_u().i64_extend_i32_u().local_set(at);
+        code.end();
+        code.local_get(at).local_get(bytes).i64_extend_i32_u().i64_ge_u().br_if(0);
+        code.local_get(holder).local_get(at).i32_wrap_i64().i32_add();
+        code.i64_load8_u(MemArg { align: 0, ..self.memarg(FLAT_STRING.items_offset()) }).local_tee(at);
+        // An ASCII byte is a whole character wherever it stands.
+        code.i64_const(0x80).i64_ge_u().br_if(0);
+        code.local_get(at);
+        Self::character(code);
+        code.return_().end().i64_const(BROKEN as i64);
+    }
+
+    /// Emits the body of [`Helper::CursorAfter`].
+    fn cursor_after(&self, code: &mut InstructionSink<'_>, wide: u32) {
+        let (cursor, character) = (0, 1);
+        let point = self.result;
+        code.block(BlockType::Empty);
+        code.local_get(cursor).i32_wrap_i64().i32_const(TAG_MASK as i32).i32_and().i32_const(CURSOR_TAG as i32).i32_ne().br_if(0);
+        code.local_get(character).i64_const((CHAR_BIT | 0xFFFF_FFFF) as i64).i64_and().i64_const(CHAR as i64).i64_ne().br_if(0);
+        code.local_get(character).i64_const(CHAR as i64).i64_sub().i64_const(i64::from(CONSTANT_SHIFT)).i64_shr_u().local_set(point);
+        // The bytes of a character in UTF-8.
+        code.i32_const(1);
+        for first in [0x80, 0x800, 0x1_0000] {
+            code.local_get(point).i64_const(first).i64_ge_u().i32_add();
+        }
+        code.i64_extend_i32_u().i64_const(i64::from(CURSOR_OFFSET_SHIFT)).i64_shl().local_get(cursor).i64_add().local_tee(wide);
+        // An offset that overflows changes the hash.
+        code.local_get(cursor).i64_xor().i64_const(i64::from(CURSOR_TEXT_SHIFT)).i64_shr_u().i64_const(0).i64_ne().br_if(0);
+        code.local_get(wide).return_();
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Pushes 1 if `value` is an inline string of ASCII characters, else 0.
+    fn is_ascii_inline(&self, code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const((INLINE_NOT_ASCII | TAG_MASK) as i64).i64_and().i64_const(INLINE_STRING_TAG as i64).i64_eq();
+    }
+
+    /// Pushes the number of bytes of the inline string `value` as an `i64`.
+    fn inline_length(code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const(i64::from(INLINE_LEN_SHIFT)).i64_shr_u().i64_const(0xF).i64_and();
+    }
+
+    /// Replaces the code point on the stack, an `i64`, with its character.
+    fn character(code: &mut InstructionSink<'_>) {
+        code.i64_const(i64::from(CONSTANT_SHIFT)).i64_shl().i64_const(CHAR as i64).i64_or();
+    }
+
+    /// Pushes 1 if both values are string cursors, else 0.
+    pub fn are_cursors(&self, code: &mut InstructionSink<'_>, first: u32, second: u32) {
+        code.local_get(first).i64_const(CURSOR_TAG as i64).i64_xor();
+        code.local_get(second).i64_const(CURSOR_TAG as i64).i64_xor().i64_or();
+        code.i64_const(TAG_MASK as i64).i64_and().i64_eqz();
     }
 
     /// Emits the body of [`Helper::Float`].

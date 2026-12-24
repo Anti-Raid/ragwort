@@ -599,9 +599,9 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 mc.set_root(LOADS, Value::NULL);
                 // `to-string` and interpolated strings write values with the arena's printer.
                 ragwort_common_core::printer::Printers(mc).set_arena(&print::PRINTER)?;
-                coroutines::Stacks::new(mc)
+                Ok::<_, ragwort_common_types::Error>((coroutines::Stacks::new(mc)?, ragwort_common_types::symbol::Symbols::of_arena(mc)?.seed(mc)))
             });
-            let Ok(stacks) = made else {
+            let Ok((stacks, seed)) = made else {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;
             };
@@ -612,7 +612,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 return -ERR_OUT_OF_MEMORY;
             }
             let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
-            hints::new_arena();
+            hints::new_arena(seed);
             compile::reset_compiler_options();
             let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, in_step: false, scratch: ScratchBuffer::new() };
             runtime.show_roots();
@@ -698,7 +698,7 @@ pub fn reset() {
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = None;
     });
-    hints::new_arena();
+    hints::new_arena(0);
     clear_error();
 }
 

@@ -5013,6 +5013,138 @@ fn inline_field_writes_agree_with_the_runtime() {
     );
 }
 
+/// Tables of number keys, filled in and out of order, read and written at every key around theirs.
+#[test]
+fn inline_reads_and_writes_by_number_agree_with_the_runtime() {
+    let program = "
+        (define least -4611686018427387904)
+        (define most 4611686018427387903)
+        (define (filled . keys) (let ((t (make-table))) (for-each (lambda (key) (table-set! t key (list key))) keys) t))
+        (define (without t . keys) (for-each (lambda (key) (table-delete! t key)) keys) t)
+        (define (tables)
+          (list (filled 1 2 3 4 5 6 7 8 9) (filled 0 1 2 3) (filled -3 -2 -1 0 1) (filled 5 6 7) (filled 3 2 1) (filled 1 2 4 5 3) (filled 1 3 5 7)
+                (without (filled 1 2 3 4 5) 1) (without (filled 1 2 3 4 5) 3) (without (filled 1 2 3) 1 2 3) (filled 'a 1 2 3) (filled 1 'a 2 3)
+                (filled 1.0 2 3) (filled \"key\" 1 2) (filled least (+ least 1) 0) (filled (- most 1) most least) (filled most) (filled)
+                (table 1 '(1) 2 '(2) 3 '(3)) (table 'x 1) (let ((t (make-table))) (table-set! t 'a 1) (table-set! t 'b 2) t) (let ((t (table 'x 1))) (table-set! t 1 '(1)) (table-set! t 2 '(2)) t)
+                (let ((t (without (filled 1 2 3 4) 2))) (table-set! t 2 '(2)) t)
+                (table-freeze! (filled 1 2 3)) (table-freeze! (table 1 2)) (table-copy (table-freeze! (filled 1 2 3)))
+                'none 7))
+        (define keys (list 1 2 3 4 5 6 7 8 9 10 0 -1 -2 -3 -4 100 1.0 2.0 1.5 'a 'x \"key\" #f #t #\\a (list 1) least (+ least 1) most (- most 1) (expt 2 62)))
+        (define-syntax result (syntax-rules () ((_ body) (guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) body))))
+        (define (contents t) (if (table? t) (list (table-length t) (table->vector t)) t))
+        (define wrong '())
+        (define count 0)
+        (define (check! what inline called) (set! count (+ count 1)) (if (equal? inline called) #f (set! wrong (cons (list what inline called) wrong))))
+        (for-each
+          (lambda (key)
+            (for-each
+              (lambda (inline called)
+                (check! 'ref (result (table-ref inline key 'absent)) (result (rg/intr/apply table-ref (list called key 'absent))))
+                (check! 'length (result (table-length inline)) (result (rg/intr/apply table-length (list called))))
+                (check! 'set (car (cons #t (result (table-set! inline key 'new)))) (car (cons #t (result (rg/intr/apply table-set! (list called key 'new))))))
+                (check! 'after (contents inline) (contents called)))
+              (tables) (tables)))
+          keys)
+        (list count wrong)";
+    assert_eq!(eval(program), "(3472 ())");
+    // An error names the operation and its arguments.
+    assert_eq!(
+        eval("(define (put! t k) (table-set! t k 2)) (guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) (put! 5 1))"),
+        "(wrong-type (5 1 2))"
+    );
+}
+
+/// Tables of every form with keys of every kind, read and written at each key and at keys that they lack.
+#[test]
+fn inline_reads_and_writes_by_computed_key_agree_with_the_runtime() {
+    let program = "
+        (define (repeat text times) (if (= times 0) \"\" (string-append text (repeat text (- times 1)))))
+        (define long (repeat \"0123456789\" 60))
+        (define unique (gensym \"a\"))
+        (define object (list 1))
+        ; Each call makes its strings again, so that equal texts are not one object by accident.
+        (define (keys)
+          (list 'a 'b 'c 'name unique 'some-longer-symbol (string->symbol \"ab\")
+                \"\" \"a\" \"b\" \"name\" \"abcdefg\" (string-append \"abcd\" \"efgh\") (string-append \"some-longer\" \"-symbol\") \"\\xe9;\" (string-append \"caf\\xe9;\" \" au lait\")
+                (string-append long \"\") (string-append long \"!\") (substring long 0 400) (substring (string-append long \"?\") 0 400) (repeat \"x\" 512) (repeat \"x\" 513)
+                0 1 2 -1 1234567890123 1099511627776001 (expt 2 62) (expt 2 70) 1.0 0.5 -0.0 0.0 #\\a #t #f '() '#:key object (list 1) (string-cursor-start \"abc\")))
+        (define (fill! t keys) (for-each (lambda (key) (table-set! t key (list key))) keys) t)
+        (define (take-first keys n) (if (or (= n 0) (null? keys)) '() (cons (car keys) (take-first (cdr keys) (- n 1)))))
+        (define (many) (let loop ((i 0) (t (fill! (make-table) (keys)))) (if (= i 300) t (begin (table-set! t (string-append \"key number \" (number->string i)) i) (table-set! t (* i 1000003) i) (loop (+ i 1) t)))))
+        (define (tables)
+          (list (make-table) (fill! (make-table) '(a b c name some-longer-symbol)) (fill! (make-table) (keys)) (fill! (make-table) (reverse (keys))) (many)
+                (table 'a 1 'b 2 'name 3) (table \"a\" 1 'a 2 \"abcdefgh\" 3) (fill! (table 'a 1 'b 2) (keys)) (fill! (table 'a 1) '(name c))
+                (let ((t (fill! (make-table) (keys)))) (for-each (lambda (key) (table-delete! t key)) (list 'a \"b\" \"abcdefgh\" 1 0.5)) t)
+                (let ((t (table 'a 1 'b 2 'c 3))) (table-delete! t 'b) t)
+                (let ((t (fill! (make-table) (keys)))) (table-clear! t) (table-set! t \"name\" 5) t)
+                (table-freeze! (fill! (make-table) (keys))) (table-freeze! (table 'a 1 'b 2)) (table-freeze! (fill! (make-table) '(a b c)))
+                (table-copy (table-freeze! (table 'a 1 'b 2))) (table-copy (many)) (fill! (make-table) (take-first (keys) 12))
+                'none \"a\" 7))
+        (define-syntax result (syntax-rules () ((_ body) (guard (e (#t (list (error-object-kind e)))) body))))
+        (define (contents t) (if (table? t) (list (table-length t) (table->vector t)) t))
+        (define wrong '())
+        (define count 0)
+        (define (check! what key inline called) (set! count (+ count 1)) (if (equal? inline called) #f (set! wrong (cons (list what key) wrong))))
+        (define (compare all-inline all-called)
+          (for-each
+            (lambda (key)
+              (for-each
+                (lambda (inline called)
+                  (check! 'ref key (result (table-ref inline key 'absent)) (result (rg/intr/apply table-ref (list called key 'absent))))
+                  (check! 'has key (result (table-has? inline key)) (result (rg/intr/apply table-has? (list called key))))
+                  (check! 'set key (result (begin (table-set! inline key 'new) #t)) (result (begin (rg/intr/apply table-set! (list called key 'new)) #t)))
+                  (check! 'again key (result (table-ref inline key 'absent)) (result (rg/intr/apply table-ref (list called key 'absent))))
+                  (check! 'object key (result (begin (table-set! inline key (vector key)) #t)) (result (begin (rg/intr/apply table-set! (list called key (vector key))) #t))))
+                all-inline all-called))
+            (append (keys) (list \"no such key at all\" \"none\" 'no-such-key 77 1099511627776002)))
+          (for-each (lambda (inline called) (check! 'after #f (contents inline) (contents called))) all-inline all-called))
+        (compare (tables) (tables))
+        (list (> count 3000) wrong)";
+    assert_eq!(eval(program), "(#t ())");
+}
+
+/// Strings of every representation, read at every position, through indices and through cursors of their own and of other texts.
+#[test]
+fn inline_reads_of_strings_agree_with_the_runtime() {
+    let program = "
+        (define (repeat text times) (if (= times 0) \"\" (string-append text (repeat text (- times 1)))))
+        (define long (repeat \"0123456789\" 60))
+        (define strings
+          (list \"\" \"a\" \"abcdefg\" \"abcdefgh\" \"abcdefghi\" \"a text of a few more words\" \"\\x0;\\x7f;\" \"\\x7f;234567\\x7f;9\"
+                \"\\xe9;\" \"ab\\xe9;\" \"\\xe9;bcdefghijkl\" \"abcdefghijk\\xe9;\" \"\\x1F600; and text\" \"text and \\x1F600;\" \"\\x20AC;\\x20AC;\\x20AC;\\x20AC;\"
+                (repeat \"0123456789\" 51) long (string-append long \"\\xe9;\") (substring long 3 500) (string-append \"abc\" \"defghij\") (symbol->string 'a-symbol-of-some-length)))
+        (define-syntax result (syntax-rules () ((_ body) (guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) body))))
+        (define wrong '())
+        (define count 0)
+        (define (check! what inline called) (set! count (+ count 1)) (if (equal? inline called) #f (set! wrong (cons (list what inline called) wrong))))
+        (define (cursors s) (let loop ((at (string-cursor-start s)) (all '())) (if (string-cursor=? at (string-cursor-end s)) (cons at all) (loop (string-cursor-next s at) (cons at all)))))
+        ; The characters of these long pieces are not counted before the first length.
+        (define padded (string-append \"  \" long \"\\xe9;  \"))
+        (check! 'trimmed (string-length (string-trim padded)) 601)
+        (check! 'split (map (lambda (piece) (string-length piece)) (string-split (string-append long \"\\xe9;,\" long) \",\")) '(601 600))
+        (define others (list 0.0 1.0 'x #f #\\a \"\" (expt 2 62) 4611686018427387903 -4611686018427387904))
+        (define (ref s at) (check! 'ref (result (string-ref s at)) (result (rg/intr/apply string-ref (list s at)))))
+        (define (walked s) (let ((all '())) (string-for-each (lambda (c) (set! all (cons c all))) s) (reverse all)))
+        (for-each
+          (lambda (s)
+            (check! 'length (string-length s) (rg/intr/apply string-length (list s)))
+            (check! 'walk (walked s) (string->list s))
+            (for-each (lambda (at) (ref s at)) others)
+            (for-each (lambda (other) (for-each (lambda (at) (ref s at)) (if (or (eq? s other) (< (string-length other) 30)) (cursors other) '()))) strings)
+            (let loop ((i -2)) (if (< i (+ 3 (string-length s))) (begin (ref s i) (loop (+ i 1))) #f)))
+          strings)
+        (for-each (lambda (v) (ref v 0) (check! 'length (result (string-length v)) (result (rg/intr/apply string-length (list v))))) (list 5 'x #f '() (vector 1) (string->utf8 \"abcdefghijk\")))
+        (define all (append (cursors \"ab\\xe9;\\x20AC;\\x1F600;\") (cursors \"other text\") others))
+        (for-each
+          (lambda (a)
+            (for-each (lambda (b) (check! 'eq (result (string-cursor=? a b)) (result (rg/intr/apply string-cursor=? (list a b))))) all)
+            (for-each (lambda (c) (check! 'next (result (string-cursor-after a c)) (result (rg/intr/apply string-cursor-after (list a c)))))
+              (list #\\x0 #\\x7f #\\x80 #\\x7ff #\\x800 #\\xffff #\\x10000 #\\x10ffff 1 'x #t '())))
+          all)
+        (list (> count 5000) wrong)";
+    assert_eq!(eval(program), "(#t ())");
+}
+
 /// The collector sees an object that only an inline write put into an old table. Each value is read 200 turns after its write, so
 /// minor collections run in between.
 #[test]

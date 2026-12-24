@@ -29,6 +29,10 @@ pub const INDEX_SHIFT: u32 = 32;
 pub const INDEX_MASK: u64 = crate::gc::WORDS as u64 - 1;
 /// Position of the item count in a header.
 pub const LENGTH_SHIFT: u32 = 32;
+/// Position of the smaller header field, below the item count.
+pub const HEADER_BITS_SHIFT: u32 = crate::gc::slot::HeaderPart::Bits.shift();
+/// The smaller header field's bits, once shifted down.
+pub const HEADER_BITS_MASK: u64 = (1 << crate::gc::slot::HeaderPart::Bits.bits()) - 1;
 /// Bit that is clear in a fixnum. The number is the value shifted right by one.
 pub const FIXNUM_MASK: u64 = 1;
 /// Bits that are both set in an inline flonum.
@@ -45,6 +49,10 @@ pub const FLONUM_SPECIAL_STEP: u64 = crate::gc::SPECIAL_STEP;
 pub const INLINE_STRING_TAG: u64 = crate::gc::INLINE_STRING;
 /// Tag of a string cursor.
 pub const CURSOR_TAG: u64 = crate::gc::CURSOR;
+/// Position of a cursor's byte offset, which ends below [`CURSOR_TEXT_SHIFT`].
+pub const CURSOR_OFFSET_SHIFT: u32 = 4;
+/// Position of the 32-bit hash of the text that a cursor was made for.
+pub const CURSOR_TEXT_SHIFT: u32 = 32;
 /// Tag of a constant, such as `#t` or the empty list, and of a character.
 pub const CONSTANT_TAG: u64 = crate::gc::CONSTANT;
 /// Position of a constant's id. The bits between the tag and the id are not read.
@@ -205,6 +213,7 @@ impl ObjectDescription {
 /// that their fields refer to.
 pub const DATA_OBJECTS: &[ObjectDescription] = &[
     ObjectDescription::of::<objects::Pair>("pair"),
+    ObjectDescription::of::<objects::Sym>("symbol"),
     ObjectDescription::of::<objects::Vector>("vector"),
     ObjectDescription::of::<objects::ImmutableVector>("immutable_vector"),
     ObjectDescription::of::<crate::string::Flat>("flat_string"),
@@ -228,6 +237,10 @@ pub const FLAT_STRING_CHARS: usize = crate::string::Flat::CHARS.index();
 pub const FLAT_CHARS_BITS: u32 = crate::string::COUNT.count_ones();
 /// Bit shift of the 3-bit count of unused bytes in the last item.
 pub const FLAT_UNUSED_SHIFT: u32 = crate::string::UNUSED_SHIFT;
+/// Bit shift of the text's hash in the counts field, or 0 there if it is not computed yet.
+pub const FLAT_HASH_SHIFT: u32 = crate::string::HASH_SHIFT;
+/// Bit of the counts field of an interned string. It has its hash, and no other string has its text.
+pub const FLAT_INTERNED: u64 = crate::string::INTERNED;
 /// Bit shift of an inline string's byte count, a 4-bit field above its tag.
 pub const INLINE_LEN_SHIFT: u32 = crate::string::INLINE_LEN_SHIFT;
 /// Bit shift of an inline string's bytes, little-endian above its byte count.
@@ -262,6 +275,39 @@ pub const TABLE_PAIRS: usize = objects::Table::PAIRS.index();
 pub const TABLE_RECORD: ObjectLayout = ObjectLayout::of::<objects::TableRecord>();
 /// The field of a compact table that holds the word index of its shape, or 0 once it grew past it.
 pub const TABLE_RECORD_SHAPE: usize = objects::TableRecord::SHAPE.index();
+/// The field of a compact table that holds the word index of the table that it grew into.
+pub const TABLE_RECORD_OWN: usize = objects::TableRecord::OWN.index();
+/// The field of a table that holds the word index of its index, or 0 before the first entry.
+pub const TABLE_INDEX_ARRAY: usize = objects::Table::INDEX.index();
+/// The field of a table that says whether its index is current.
+pub const TABLE_EPOCH: usize = objects::Table::EPOCH.index();
+/// The epoch of a table whose index is only part built. For any other, the index finds every key that is hashed by its value.
+pub const TABLE_UNLINKED: u64 = crate::table::UNLINKED;
+/// The index of a table or a shape: words as items, whose number is a power of two. A word of 0 ends a search. Any other has the upper half
+/// of the key's hash in its upper half, and the number of the entry plus one in its lower.
+pub const TABLE_INDEX: ObjectLayout = ObjectLayout::of::<objects::TableIndex>();
+/// The bits of an index word that hold the number of the entry plus one.
+pub const TABLE_INDEX_ENTRY: u64 = crate::table::ENTRY;
+/// Index words that compiled code reads before it leaves a search to the runtime, which charges long ones.
+pub const TABLE_PROBES: u32 = crate::table::PROBES as u32;
+/// The multiplier of the hash of table keys.
+pub const TABLE_HASH_MULTIPLIER: u64 = crate::table::MULTIPLIER;
+/// Constant that sets the hash of a symbol key apart.
+pub const TABLE_HASH_SYMBOL: u64 = crate::table::SYMBOL;
+/// Constant that sets the hash of a string key apart.
+pub const TABLE_HASH_STRING: u64 = crate::table::STRING;
+/// A symbol.
+pub const SYMBOL: ObjectLayout = ObjectLayout::of::<objects::Sym>();
+/// The field of a symbol that holds its hash.
+pub const SYMBOL_HASH: usize = objects::Sym::HASH.index();
+/// The field of a shape that holds the word index of its index, or 0 if it has no keys.
+pub const SHAPE_INDEX: usize = objects::TableShape::INDEX.index();
+/// The field of a shape that holds the word index of its keys, laid out as the entries of a table.
+pub const SHAPE_PAIRS: usize = objects::TableShape::PAIRS.index();
+/// The field of a shape that counts its keys. The arrays may hold more, of the shapes made from it.
+pub const SHAPE_COUNT: usize = objects::TableShape::COUNT.index();
+/// The field of a shape that is not 0 if the shape is one of frozen tables.
+pub const SHAPE_THAWED: usize = objects::TableShape::THAWED.index();
 /// The shape of a table, which is a value of its own.
 pub const SHAPE: ObjectLayout = ObjectLayout::of::<objects::TableShape>();
 /// The entries array of a table: values, or `(key, value)` pairs, as items.

@@ -29,7 +29,7 @@ The prefix `gch_` marks an export that exists only for hosts, such as `gch_vecto
 | `gc_support_module_len` | `() -> u32` | host | Returns the length in bytes of the support module. Works even if uninitialized. |
 | `gc_reset` | `()` | host (optional) | Drops the arena, clears the scratch buffer, and resets error and collection-request flags. |
 | `gc_last_error_addr` | `() -> u32` | both | Returns the fixed byte address of the last-error word, the `i32` status of the most recent ABI call (Section 2). Works even if uninitialized. |
-| `gc_hint_epoch_addr` | `() -> u32` | both | Returns the fixed byte address of the epoch word of the inline table reads (Section 4.12). Works even if uninitialized. |
+| `gc_hint_epoch_addr` | `() -> u32` | both | Returns the fixed byte address of the record `table_reads`: the epoch word of the inline table reads and the seed of the arena's hashes (Section 4.12). Works even if uninitialized. |
 | `gc_hint_cells` | `(count: u32) -> u32` | both | Returns the address of `count` new zeroed cells for inline table reads, or `0` (Section 4.12). The arena's budget counts them. Works even if uninitialized. |
 | `gc_used_bytes` | `() -> u32` | host (optional) | Approximate bytes currently occupied in the arena (`0` if uninitialized). |
 | `gc_limit_bytes` | `() -> u32` | host (optional) | Configured arena byte limit (`0` if uninitialized). |

@@ -12,7 +12,7 @@ The ABI is split into one file per part of the system. Each section keeps its nu
 | [Module exports and memory model](module-and-memory.md) | 1 | The exports, the Wasm baseline, and the fixed addresses in `memory`. |
 | [Values, errors and object identity](values-and-errors.md) | 2, 3 | Value encoding, return conventions, status codes, and the objects shared with the bytecode VM. |
 | [Steps, collection and fuel](steps-collection-and-fuel.md) | 4.1–4.3 | Steps, collections inside a step, and the work allowance. |
-| [Layout facts, the write barrier and inline reads](layout-barrier-and-inline-reads.md) | 4.6, 4.7, 4.12 | The layout constants and stamp, the inline write barrier, and inline table reads. |
+| [Layout facts, the write barrier and inline reads](layout-barrier-and-inline-reads.md) | 4.6, 4.7, 4.12, 4.22 | The layout constants and stamp, the inline write barrier, and inline reads of tables and strings. |
 | [Coroutines, records and calls](coroutines-records-and-calls.md) | 4.4, 4.8, 4.15–4.17 | Segmented stacks, intrinsic calls, continuation records and the calling convention, arguments, and closing coroutines. |
 | [Host calls, externals, the scope and direct reads](host-calls-objects-scope-and-direct-reads.md) | 4.5, 4.9–4.11, 4.13, 4.14 | Externals, host calls, root slots, and host direct reads. 4.10 only says what replaces host objects, and 4.13 only points to 4.4. |
 | [Compiled programs and loading](compiled-programs-and-loading.md) | 4.18–4.21 | Compiled programs, compiled code inside an export, loading source in the runtime, and source places. |

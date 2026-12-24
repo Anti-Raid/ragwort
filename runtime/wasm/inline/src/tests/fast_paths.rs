@@ -315,6 +315,7 @@ fn probe_module(sharing: bool) -> Vec<u8> {
         others.extend(PROBE_HELPERS);
     }
     others.extend([Helper::TableWrite, Helper::TableSet(4)]);
+    others.extend(EXPORTED_HELPERS.iter().map(|(helper, _)| *helper));
     for (position, helper) in (1 + Probe::ALL.len() as u32 + SHARED_VALUES + 1..).zip(others) {
         types.ty().function(vec![ValType::I64; helper.params()], [ValType::I64]);
         declared.function(first_type + position);
@@ -328,12 +329,27 @@ fn probe_module(sharing: bool) -> Vec<u8> {
         if helper == Helper::TableSet(4) {
             exports.export("table_set_keeping_one", ExportKind::Func, first_function + position);
         }
+        for (exported, name) in EXPORTED_HELPERS {
+            if helper == exported {
+                exports.export(name, ExportKind::Func, first_function + position);
+            }
+        }
     }
 
     let mut module = Module::new();
     module.section(&types).section(&imports).section(&declared).section(&globals).section(&exports).section(&code);
     module.finish()
 }
+
+/// The helpers that the test module exports, whose parameters are all values.
+const EXPORTED_HELPERS: [(Helper, &str); 6] = [
+    (Helper::KeyedRead, "keyed_read"),
+    (Helper::KeyedWrite, "keyed_write"),
+    (Helper::TableLength, "table_length"),
+    (Helper::StringLength, "string_length"),
+    (Helper::StringRef, "string_ref"),
+    (Helper::CursorAfter, "cursor_after"),
+];
 
 /// Returns little-endian word `index` of `bytes`.
 fn word_of(bytes: &[u8], index: usize) -> u64 {
@@ -1418,6 +1434,330 @@ fn inline_table_writes_store_the_value_and_apply_the_barrier() {
             assert_eq!(linked.intrinsic("car", &[pair as u64]), fixnum(position as i64));
         }
     }
+}
+
+/// The entries lie in the order that they were added in, from any first key. Each write goes to an old object, as above.
+#[test]
+fn numbered_writes_store_the_value_and_apply_the_barrier() {
+    for (first, count) in [(1, 9), (0, 100), (-50, 100)] {
+        let mut linked = Linked::new();
+        let entries: Vec<(u64, u64)> = (first..first + count).map(|key| (fixnum(key), fixnum(0))).collect();
+        let table = linked.table(&entries);
+        assert_eq!(linked.shape_word_of(table), 0);
+        linked.set_root(0, table);
+        linked.collect("gc_collect", None);
+        for key in first..first + count {
+            let pair = linked.cons(fixnum(key), fixnum(8));
+            let watch = linked.intrinsic("make-weak", &[pair]);
+            linked.set_root(1, watch);
+            let table = linked.root(0) as i64;
+            let written = linked.probe_call::<(i64, i64, i64), i64>("keyed_write", (table, fixnum(key) as i64, pair as i64));
+            assert_eq!(written as u64, Value::VOID.to_bits(), "key {key}");
+            linked.collect("gc_collect_minor", None);
+            let watch = linked.root(1);
+            assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair, "key {key}: the stored pair was collected");
+        }
+        let table = linked.root(0) as i64;
+        for key in first..first + count {
+            let pair = linked.runtime_call::<(i64, i64), i64>("gc_table_get", (table, fixnum(key) as i64));
+            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("keyed_read", (table, fixnum(key) as i64, 0)), pair);
+            assert_eq!(linked.intrinsic("car", &[pair as u64]), fixnum(key));
+        }
+        assert_eq!(linked.probe_call::<i64, i64>("table_length", table) as u64, fixnum(count));
+        // The table lacks a key past either end. The runtime adds it, and refuses every write to a frozen table.
+        for key in [first - 1, first + count, i64::MAX >> 1, i64::MIN >> 1] {
+            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("keyed_read", (table, fixnum(key) as i64, 6)), 6);
+            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("keyed_write", (table, fixnum(key) as i64, 2)) as u64, BROKEN);
+        }
+        linked.intrinsic("table-freeze!", &[table as u64]);
+        assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("keyed_write", (table, fixnum(first) as i64, 2)) as u64, BROKEN);
+        assert!(![6, BROKEN].contains(&(linked.probe_call::<(i64, i64, i64), i64>("keyed_read", (table, fixnum(first) as i64, 6)) as u64)));
+    }
+}
+
+/// The ways in which a table can keep its keys.
+#[derive(Clone, Copy, Debug)]
+enum Keeps {
+    /// A compact table.
+    Record,
+    /// A compact table that grew past its shape.
+    Grown,
+    /// A table with a shape of its own.
+    Shaped,
+    /// A table without a shape.
+    Map,
+}
+
+impl Linked {
+    /// Returns key `number` of the tests below: a symbol, a string in its word, a string in the arena or a large number. Two calls with one
+    /// number give the same key.
+    fn key(&mut self, number: usize, symbols: bool) -> u64 {
+        match number % 4 {
+            _ if symbols => self.symbol(&format!("symbol{number}")),
+            0 => self.symbol(&format!("symbol{number}")),
+            1 => self.string(&format!("s{number}")),
+            2 => self.string(&format!("a longer string {number}")),
+            _ => fixnum(1_099_511_627_776_000 + 7_919_777 * number as i64),
+        }
+    }
+
+    /// Returns a table that keeps keys `0..count` as `keeps` says, each with the value 0, and the keys.
+    fn table_that(&mut self, keeps: Keeps, count: usize) -> u64 {
+        let symbols = matches!(keeps, Keeps::Record | Keeps::Shaped);
+        let keys: Vec<u64> = (0..count).map(|number| self.key(number, symbols)).collect();
+        let entries: Vec<(u64, u64)> = keys.iter().map(|&key| (key, fixnum(0))).collect();
+        match keeps {
+            Keeps::Record => {
+                let shape = self.shape(&keys);
+                self.record(shape, &vec![fixnum(0); count])
+            }
+            Keeps::Grown => {
+                let shape = self.shape(&keys[..1]);
+                let table = self.record(shape, &[fixnum(0)]);
+                for (key, value) in &entries[1..] {
+                    assert_eq!(self.runtime_call::<(i64, i64, i64), i32>("gc_table_set", (table as i64, *key as i64, *value as i64)), 0);
+                }
+                table
+            }
+            Keeps::Shaped | Keeps::Map => self.table(&entries),
+        }
+    }
+
+    fn keyed_read(&mut self, table: u64, key: u64, default: u64) -> u64 {
+        self.probe_call::<(i64, i64, i64), i64>("keyed_read", (table as i64, key as i64, default as i64)) as u64
+    }
+
+    fn keyed_write(&mut self, table: u64, key: u64, value: u64) -> u64 {
+        self.probe_call::<(i64, i64, i64), i64>("keyed_write", (table as i64, key as i64, value as i64)) as u64
+    }
+}
+
+/// Every key is found without the runtime, so the hashes agree with it. Each write goes to an old object, as above.
+#[test]
+fn keyed_reads_and_writes_find_every_kind_of_key() {
+    let absent = fixnum(-1);
+    for (keeps, count) in [(Keeps::Record, 16), (Keeps::Grown, 9), (Keeps::Grown, 60), (Keeps::Shaped, 16), (Keeps::Map, 9), (Keeps::Map, 200)] {
+        let symbols = matches!(keeps, Keeps::Record | Keeps::Shaped);
+        let mut linked = Linked::new();
+        // The second arena has another seed.
+        for _ in 0..2 {
+            linked.start();
+            let table = linked.table_that(keeps, count);
+            linked.set_root(0, table);
+            linked.collect("gc_collect", None);
+            let mut left = 0;
+            for number in 0..count {
+                let key = linked.key(number, symbols);
+                let pair = linked.cons(fixnum(number as i64), fixnum(8));
+                let watch = linked.intrinsic("make-weak", &[pair]);
+                linked.set_root(1, watch);
+                let table = linked.root(0);
+                let written = linked.keyed_write(table, key, pair);
+                if written == BROKEN {
+                    // A search of more than `TABLE_PROBES` slots, which few keys of a large table take.
+                    left += 1;
+                    assert_eq!(linked.runtime_call::<(i64, i64, i64), i32>("gc_table_set", (table as i64, key as i64, pair as i64)), 0);
+                } else {
+                    assert_eq!(written, Value::VOID.to_bits(), "{keeps:?} {count}: key {number}");
+                }
+                linked.collect("gc_collect_minor", None);
+                let watch = linked.root(1);
+                assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair, "{keeps:?} {count}: the pair stored at key {number} was collected");
+            }
+            for number in 0..count {
+                let (table, key) = (linked.root(0), linked.key(number, symbols));
+                let pair = linked.runtime_call::<(i64, i64), i64>("gc_table_get", (table as i64, key as i64)) as u64;
+                assert_eq!(linked.intrinsic("car", &[pair]), fixnum(number as i64));
+                let read = linked.keyed_read(table, key, absent);
+                assert!(read == pair || read == BROKEN && left > 0, "{keeps:?} {count}: key {number}");
+            }
+            // The seed is random, so a few keys may lie far from their slot. A wrong hash would leave nearly all of them.
+            assert!(left <= count / 4 + 1, "{keeps:?} {count}: the runtime searched for {left} keys");
+            for number in count..count + 8 {
+                let (table, key) = (linked.root(0), linked.key(number, symbols));
+                assert!([absent, BROKEN].contains(&linked.keyed_read(table, key, absent)));
+                assert_eq!(linked.keyed_write(table, key, 2), BROKEN, "the runtime adds a key");
+            }
+            let (table, key) = (linked.root(0), linked.key(2, symbols));
+            linked.intrinsic("table-delete!", &[table, key]);
+            assert!([absent, BROKEN].contains(&linked.keyed_read(table, key, absent)), "{keeps:?} {count}: a deleted key");
+            assert_eq!(linked.keyed_write(table, key, 2), BROKEN);
+            linked.intrinsic("table-freeze!", &[table]);
+            for number in [0, 1, 3] {
+                let (table, key) = (linked.root(0), linked.key(number, symbols));
+                assert_eq!(linked.keyed_write(table, key, 2), BROKEN, "{keeps:?} {count}: a frozen table was written");
+                assert!(![absent, BROKEN].contains(&linked.keyed_read(table, key, absent)) || left > 0);
+            }
+        }
+    }
+}
+
+impl Linked {
+    /// Returns the seed of the arena's hashes.
+    fn seed(&mut self) -> u64 {
+        let address = self.runtime_call::<(), i32>("gc_hint_epoch_addr", ()) as u32 + ragwort_wasm_layout::TABLE_READS_SEED;
+        let mut word = [0; 8];
+        self.memory.read(&self.store, address as usize, &mut word).expect("the seed");
+        u64::from_le_bytes(word)
+    }
+}
+
+/// Returns the upper half of the hash of the key whose word, xor the seed, is `word`.
+fn tag_of(word: u64) -> u64 {
+    let product = u128::from(word) * u128::from(ragwort_wasm_layout::TABLE_HASH_MULTIPLIER);
+    ((product >> 64) as u64 ^ product as u64) >> 32
+}
+
+/// Compiled code adds the product up from four smaller ones. In these keys, the carry from the lowest ones reaches the bits that the tag uses,
+/// which it does for about one key in 2^32.
+#[test]
+fn the_hash_of_a_key_counts_every_carry() {
+    let mut linked = Linked::new();
+    let seed = linked.seed();
+    let multiplier = ragwort_wasm_layout::TABLE_HASH_MULTIPLIER;
+    let (low, high) = (multiplier & 0xFFFF_FFFF, multiplier >> 32);
+    let mut found = 0;
+    for upper in 1..2_000_u64 {
+        // The lower half that fills the bits below the tag's with ones, but for the carry.
+        let missing = 0xFFFF_FFFF - ((upper * high + ((upper * low) >> 32)) & 0xFFFF_FFFF);
+        let start = (u128::from(missing) << 64).div_ceil(u128::from(multiplier));
+        for lower in start..start + 2 {
+            let Ok(lower) = u32::try_from(lower) else { continue };
+            let word = upper << 32 | u64::from(lower);
+            let middle = u64::from(lower) * high + ((u64::from(lower) * low) >> 32);
+            let without = upper * high + (middle >> 32) + ((upper * low) >> 32);
+            let key = word ^ seed;
+            if key & 1 != 0 || (without ^ word.wrapping_mul(multiplier)) >> 32 == tag_of(word) {
+                continue;
+            }
+            found += 1;
+            let table = linked.table(&[(6, 6), (key, fixnum(5))]);
+            assert_eq!(linked.keyed_read(table, key, 6), fixnum(5), "word {word:#x}");
+        }
+    }
+    assert!(found > 50, "{found} such keys");
+}
+
+/// Two numbers with one tag. The search meets the first when it looks for the second, and must not take it for that.
+#[test]
+fn a_key_with_the_hash_of_another_is_not_that_key() {
+    let mut linked = Linked::new();
+    let seed = linked.seed();
+    let mut seen = std::collections::HashMap::new();
+    let mut found = 0;
+    for number in 1..400_000_u64 {
+        // Consecutive numbers have hashes that are too even to meet.
+        let key = fixnum((number.wrapping_mul(0x5851_F42D_4C95_7F2D) >> 3) as i64);
+        if let Some(first) = seen.insert(tag_of(key ^ seed), key) {
+            found += 1;
+            let table = linked.table(&[(fixnum(-1), 6), (first, fixnum(5))]);
+            assert_eq!(linked.keyed_read(table, first, 6), fixnum(5));
+            assert_eq!(linked.keyed_read(table, key, 6), BROKEN, "only the runtime tells that the keys differ");
+            assert_eq!(linked.keyed_write(table, key, 6), BROKEN);
+        }
+    }
+    assert!(found > 0, "no two numbers have one tag");
+}
+
+/// With so few keys no search is long, so each answer comes without the runtime.
+#[test]
+fn a_keyed_read_answers_for_a_deleted_key() {
+    for keeps in [Keeps::Record, Keeps::Grown, Keeps::Shaped, Keeps::Map] {
+        let symbols = matches!(keeps, Keeps::Record | Keeps::Shaped);
+        let mut linked = Linked::new();
+        let table = linked.table_that(keeps, 4);
+        let (deleted, kept, never) = (linked.key(2, symbols), linked.key(1, symbols), linked.key(5, symbols));
+        linked.intrinsic("table-delete!", &[table, deleted]);
+        assert_eq!(linked.keyed_read(table, deleted, 6), 6, "{keeps:?}");
+        assert_eq!(linked.keyed_read(table, never, 6), 6, "{keeps:?}");
+        assert_eq!(linked.keyed_read(table, kept, 6), fixnum(0), "{keeps:?}");
+    }
+}
+
+/// A shape shares its arrays with the shapes made from it, whose keys it lacks.
+#[test]
+fn a_keyed_read_finds_no_key_of_a_longer_shape() {
+    let mut linked = Linked::new();
+    let (first, second) = (linked.symbol("first"), linked.symbol("second"));
+    let short = linked.shape(&[first]);
+    let long = linked.shape(&[first, second]);
+    let (one, two) = (linked.record(short, &[fixnum(1)]), linked.record(long, &[fixnum(1), fixnum(2)]));
+    assert_eq!(linked.keyed_read(two, second, 6), fixnum(2));
+    assert_eq!(linked.keyed_read(one, second, 6), 6);
+    assert_eq!(linked.keyed_write(one, second, 6), BROKEN);
+}
+
+/// A rebuild that failed left some keys out of the index, so a search must not answer that a key is absent.
+#[test]
+fn a_keyed_read_leaves_a_part_built_index_to_the_runtime() {
+    let mut linked = Linked::new();
+    let table = linked.table_that(Keeps::Map, 9);
+    let key = linked.key(0, false);
+    assert_eq!(linked.keyed_read(table, key, 6), fixnum(0));
+    let base = linked.runtime_call::<(), i32>("gc_heap_base", ()) as u32 as usize;
+    let header = base + ((table >> INDEX_SHIFT & INDEX_MASK) * 8) as usize;
+    let epoch = header + TABLE.field_offset(ragwort_wasm_layout::TABLE_EPOCH) as usize;
+    linked.memory.write(&mut linked.store, epoch, &ragwort_wasm_layout::TABLE_UNLINKED.to_le_bytes()).expect("the epoch");
+    assert_eq!(linked.keyed_read(table, key, 6), BROKEN);
+    assert_eq!(linked.keyed_write(table, key, 6), BROKEN);
+}
+
+/// The object after the entries holds the key and a value where an entry past the end would have them.
+#[test]
+fn a_numbered_read_stays_inside_the_entries() {
+    let mut linked = Linked::new();
+    let entries: Vec<(u64, u64)> = (1..=6).map(|key| (fixnum(key), fixnum(0))).collect();
+    let table = linked.table(&entries);
+    let vector = linked.intrinsic("vector", &[fixnum(0), fixnum(8), fixnum(99)]);
+    let array = linked.object_word(table, TABLE.field_offset(TABLE_PAIRS)) & INDEX_MASK;
+    // The header and the 12 items of 6 entries.
+    assert_eq!(vector >> INDEX_SHIFT & INDEX_MASK, array + 13, "the vector does not follow the entries");
+    assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("keyed_read", (table as i64, fixnum(8) as i64, 6)), 6);
+}
+
+/// The helpers answer these themselves, so that the comparisons with the runtime test them and not their slow paths.
+#[test]
+fn strings_in_the_arena_are_read_without_the_runtime() {
+    let mut linked = Linked::new();
+    let inline = linked.string("abcdefg");
+    let flat = linked.string("a text of several words");
+    let mixed = linked.string("caf\u{e9} and more text");
+    for (string, text) in [(inline, "abcdefg"), (flat, "a text of several words")] {
+        assert_eq!(linked.probe_call::<i64, i64>("string_length", string as i64) as u64, fixnum(text.len() as i64));
+        for (index, character) in text.chars().enumerate() {
+            let read = linked.probe_call::<(i64, i64), i64>("string_ref", (string as i64, fixnum(index as i64) as i64));
+            assert_eq!(read as u64, Value::char(character).to_bits());
+        }
+        let read = linked.probe_call::<(i64, i64), i64>("string_ref", (string as i64, fixnum(text.len() as i64) as i64));
+        assert_eq!(read as u64, BROKEN);
+    }
+    assert_eq!(linked.probe_call::<i64, i64>("string_length", mixed as i64) as u64, fixnum(18));
+    assert_eq!(linked.probe_call::<(i64, i64), i64>("string_ref", (mixed as i64, 0)) as u64, BROKEN);
+    // A cursor reads the ASCII characters of any text in the arena. This text has its hash once a cursor was made for it.
+    let mut cursor = linked.intrinsic("string-cursor-start", &[mixed]);
+    for character in "caf\u{e9} and more text".chars() {
+        let read = linked.probe_call::<(i64, i64), i64>("string_ref", (mixed as i64, cursor as i64)) as u64;
+        let expected = if character.is_ascii() {
+            Value::char(character).to_bits()
+        } else {
+            BROKEN
+        };
+        assert_eq!(read, expected);
+        assert_eq!(linked.probe_call::<(i64, i64), i64>("string_ref", (flat as i64, cursor as i64)) as u64, BROKEN, "a cursor of another text");
+        cursor = linked.probe_call::<(i64, i64), i64>("cursor_after", (cursor as i64, Value::char(character).to_bits() as i64)) as u64;
+    }
+    assert_eq!(cursor, linked.intrinsic("string-cursor-end", &[mixed]));
+    assert_eq!(linked.probe_call::<(i64, i64), i64>("string_ref", (mixed as i64, cursor as i64)) as u64, BROKEN, "the end");
+}
+
+#[test]
+fn a_cursor_never_moves_past_the_largest_offset() {
+    let mut linked = Linked::new();
+    let last = Value::cursor(Value::MAX_CURSOR - 2, 7).unwrap().to_bits() as i64;
+    let moved = linked.probe_call::<(i64, i64), i64>("cursor_after", (last, Value::char('\u{e9}').to_bits() as i64));
+    assert_eq!(moved as u64, Value::cursor(Value::MAX_CURSOR, 7).unwrap().to_bits());
+    let moved = linked.probe_call::<(i64, i64), i64>("cursor_after", (last, Value::char('\u{20ac}').to_bits() as i64));
+    assert_eq!(moved as u64, BROKEN);
 }
 
 #[test]

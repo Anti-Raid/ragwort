@@ -378,6 +378,13 @@ records! {
         pub position: u32,
     }
 
+    /// The record at `gc_hint_epoch_addr()`, which the inline table reads and writes use: the epoch of the cells, shifted by
+    /// [`HINT_EPOCH_SHIFT`], and the seed of the arena's hashes. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
+    pub struct TableReads as "table_reads" {
+        pub epoch: u64,
+        pub seed: u64,
+    }
+
     /// The bytes before the module's code after `gc_program_code`. The constants from [`PROGRAM_CODE_HEADER`] on document its
     /// fields.
     pub struct ProgramCodeHeader as "program_code" {
@@ -828,6 +835,8 @@ pub const HINT_CELL_POSITION: u32 = std::mem::offset_of!(HintCell, position) as 
 /// Shift of the epoch in a cell's shape word, and in the `u64` at `gc_hint_epoch_addr()`. A collection that moves objects or
 /// frees a shape or a symbol changes the epoch.
 pub const HINT_EPOCH_SHIFT: u32 = 32;
+/// Byte offset of the hash seed from `gc_hint_epoch_addr()`.
+pub const TABLE_READS_SEED: u32 = std::mem::offset_of!(TableReads, seed) as u32;
 /// The position of a cell that remembers its key as absent from its shape. It is past every object's items, so a read that
 /// checks the bounds only never takes it for a value.
 pub const HINT_ABSENT: u32 = u32::MAX;
@@ -969,6 +978,8 @@ pub fn facts() -> Vec<Fact> {
     facts.add("inline_string.len_shift", INLINE_LEN_SHIFT);
     facts.add("inline_string.bytes_shift", INLINE_BYTES_SHIFT);
     facts.add("cursor_tag", CURSOR_TAG);
+    facts.add("cursor.offset_shift", CURSOR_OFFSET_SHIFT);
+    facts.add("cursor.text_shift", CURSOR_TEXT_SHIFT);
     facts.add("constant_tag", CONSTANT_TAG);
     facts.add("constant_shift", CONSTANT_SHIFT);
     facts.add("char_bit", CHAR_BIT);
@@ -987,6 +998,8 @@ pub fn facts() -> Vec<Fact> {
     facts.add("record_layouts", RECORDS_HASH);
     facts.add("flat_string.chars_bits", FLAT_CHARS_BITS);
     facts.add("flat_string.unused_shift", FLAT_UNUSED_SHIFT);
+    facts.add("flat_string.hash_shift", FLAT_HASH_SHIFT);
+    facts.add("flat_string.interned", FLAT_INTERNED);
     facts.add("extern_string.counted_bits", EXTERN_COUNTED_BITS);
     facts.add("value.broken", BROKEN);
     // The page records that the write barrier and inline allocator read/write.
@@ -1086,6 +1099,12 @@ pub fn facts() -> Vec<Fact> {
     facts.add("value.values", Value::VALUES.to_bits());
     // The cells of the inline table read.
     facts.add("hint_epoch_shift", HINT_EPOCH_SHIFT);
+    // The search for a table key that is not constant.
+    facts.add("table_hash.multiplier", TABLE_HASH_MULTIPLIER);
+    facts.add("table_hash.symbol", TABLE_HASH_SYMBOL);
+    facts.add("table_hash.string", TABLE_HASH_STRING);
+    facts.add("table_index.entry", TABLE_INDEX_ENTRY);
+    facts.add("table_unlinked", TABLE_UNLINKED);
     facts.add("hint_cells_max", HINT_CELLS_MAX);
     facts.add("hint_absent", HINT_ABSENT);
     // Results, statuses and the last-error word.

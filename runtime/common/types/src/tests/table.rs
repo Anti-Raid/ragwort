@@ -1306,6 +1306,53 @@ fn a_table_agrees_with_a_list_through_additions_and_deletions() {
 }
 
 #[test]
+fn growing_moves_every_index_word() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        for delete_at in [None, Some(3), Some(700)] {
+            let table = Tables::new(mc).make().unwrap();
+            let mut expected = Vec::new();
+            for number in 0..1_000i64 {
+                let key = match number % 3 {
+                    0 => fix(number),
+                    1 => text(mc, &format!("the key with number {number}")),
+                    // Hashed by its address.
+                    _ => Pairs::new(mc).cons(fix(number), Value::NULL).unwrap().value(mc),
+                };
+                table.set(mc, key, fix(number)).unwrap();
+                expected.push((key, fix(number)));
+                if delete_at == Some(number) {
+                    let (gone, _) = expected.remove(2);
+                    assert!(table.delete(mc, gone).unwrap());
+                }
+            }
+            assert_eq!(table.entries(mc).collect::<Vec<_>>(), expected);
+            for (key, value) in expected {
+                assert_eq!(table.get(mc, key), Ok(Some(value)));
+            }
+            assert_eq!(table.get(mc, fix(1)), Ok(None));
+        }
+    });
+}
+
+/// The start of a search comes from the upper half of the hash, so that half has to spread every kind of key.
+#[test]
+fn regular_keys_spread_over_the_index() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        for shift in [0, 1, 3, 8, 16, 24, 31, 32, 33, 40, 48] {
+            let mut taken = vec![0u32; 2_048];
+            for number in 0..1_024i64 {
+                let hash = hash(mc, fix(number << shift)).unwrap().hash >> 32;
+                taken[hash as usize & 2_047] += 1;
+            }
+            let most = taken.iter().max().unwrap();
+            assert!(*most <= 16, "{most} of 1,024 multiples of 2^{shift} start at one slot");
+        }
+    });
+}
+
+#[test]
 fn a_long_search_costs_work() {
     let arena = arena();
     arena.mutate(|mc| {
@@ -1315,7 +1362,7 @@ fn a_long_search_costs_work() {
         // Keys that all start their search at the same slot.
         let mut keys = Vec::new();
         for number in 0.. {
-            if hash(mc, fix(number)).unwrap().hash & mask == 0 {
+            if hash(mc, fix(number)).unwrap().hash >> 32 & mask == 0 {
                 keys.push(fix(number));
                 if keys.len() == 80 {
                     break;

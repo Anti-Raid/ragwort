@@ -16,7 +16,8 @@
 //!
 //! - **Entries**: alternating `(key, value)` pairs in insertion order; deletions leave tombstones.
 //! - **Index**: linear-probing hash table storing `(hash_hi32 << 32) | (entry_index + 1)` so probes
-//!   filter collisions before reading the entries array.
+//!   filter collisions before reading the entries array. A search starts at the slot that the low bits
+//!   of `hash_hi32` name, so growing moves the words to a larger index without hashing a key.
 //!
 //! When the entries array fills, both arrays rebuild, compacting tombstones and sizing the index
 //! to <= 50% load (growing by doubling, or shrinking after heavy deletions).
@@ -53,7 +54,8 @@
 //!
 //! # Hashes
 //!
-//! Hashes use the arena's random symbol-table seed to resist hash-flooding. Identity-compared
+//! Hashes use the arena's random symbol-table seed to resist hash-flooding. A fixnum or an inline string is hashed by
+//! its word, which compiled code also does (`docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12). Identity-compared
 //! objects hash by their arena index (except symbols, which hash by name); tables holding such
 //! keys reindex lazily on first use after a GC evacuation.
 
@@ -86,15 +88,17 @@ const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
 const STILL: u64 = u64::MAX;
 /// Sentinel `epoch` for a table whose index a failed rebuild left part built (always stale, so the next access reindexes).
-const UNLINKED: u64 = u64::MAX - 1;
+pub(crate) const UNLINKED: u64 = u64::MAX - 1;
 /// Mask for the low 32 bits of an index slot (`entry_index + 1`).
-const ENTRY: u64 = u32::MAX as u64;
+pub(crate) const ENTRY: u64 = u32::MAX as u64;
 /// Index slots that a search reads for one unit of work. Most searches end sooner and cost none.
-const PROBES: usize = 8;
+pub(crate) const PROBES: usize = 8;
 /// Domain-separation constants mixed into symbol, string, and external-value hashes.
-const SYMBOL: u64 = 0x5851_F42D_4C95_7F2D;
-const STRING: u64 = 0xD6E8_FEB8_6659_FD93;
+pub(crate) const SYMBOL: u64 = 0x5851_F42D_4C95_7F2D;
+pub(crate) const STRING: u64 = 0xD6E8_FEB8_6659_FD93;
 const EXTERNAL: u64 = 0x1405_7B7E_F767_814F;
+/// The multiplier of [`mix`].
+pub(crate) const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Error returned by a failed table operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -386,7 +390,7 @@ impl<'gc> Shape<'gc> {
         };
         let mask = links.len().wrapping_sub(1);
         let tag = hash_of_key >> 32;
-        let mut at = hash_of_key as usize & mask;
+        let mut at = tag as usize & mask;
         for _ in 0..links.len() {
             let word = links.get(at);
             if word == 0 {
@@ -1324,9 +1328,22 @@ impl<'gc> Inside<'gc> {
             return self.compact(mc, parts);
         }
         let fresh = sized(mc, slots)?;
+        let used = self.0.used(mc) as usize;
         let mut kept = 0;
-        if let Some(old) = self.parts(mc) {
-            for entry in 0..self.0.used(mc) as usize {
+        if let Some(old) = self.parts(mc)
+            && self.len(mc) == used
+            && let (Some(from), Some(to)) = (old.entries.slice(0..2 * used), fresh.parts.entries.slice(0..2 * used))
+        {
+            // No entry is deleted, so each keeps its number and its index word.
+            to.copy_from(mc, from);
+            for word in old.index.words() {
+                if word.get() != 0 {
+                    link_word(mc, fresh.parts.index, word.get());
+                }
+            }
+            kept = used;
+        } else if let Some(old) = self.parts(mc) {
+            for entry in 0..used {
                 let key = old.entries.get(2 * entry);
                 let value = old.entries.get(2 * entry + 1);
                 if key == Value::BROKEN || value == Value::BROKEN {
@@ -1894,7 +1911,7 @@ impl<'gc> Parts<'gc> {
     fn find_below(self, mc: &Mutation<'gc>, key: Value<'gc>, hash: u64, limit: usize) -> Result<Option<usize>, Error> {
         let mask = self.index.len().wrapping_sub(1);
         let tag = hash >> 32;
-        let mut at = hash as usize & mask;
+        let mut at = tag as usize & mask;
         // Bound probes to one full pass so a corrupted index cannot loop forever.
         for probe in 1..=self.index.len() {
             let word = self.index.get(at);
@@ -1926,7 +1943,7 @@ impl<'gc> Parts<'gc> {
     /// names a deleted entry. Without the reuse, deleting and adding one key again and again would lengthen its path each time.
     fn link_new(self, mc: &Mutation<'gc>, hash: u64, entry: usize) {
         let mask = self.index.len().wrapping_sub(1);
-        let mut at = hash as usize & mask;
+        let mut at = (hash >> 32) as usize & mask;
         for _ in 0..self.index.len() {
             let word = self.index.get(at);
             let held = ((word & ENTRY) as usize).wrapping_sub(1);
@@ -1941,11 +1958,17 @@ impl<'gc> Parts<'gc> {
 
 /// Inserts `(hash, entry)` into the linear-probing `index`.
 fn link<'gc>(mc: &Mutation<'gc>, index: Slots<'gc, slot::u64>, hash: u64, entry: usize) {
+    link_word(mc, index, hash >> 32 << 32 | (entry as u64 + 1));
+}
+
+/// Inserts the index word `word`. Its place depends only on the hash bits that it holds, so a word can move to a larger index
+/// without its key.
+fn link_word<'gc>(mc: &Mutation<'gc>, index: Slots<'gc, slot::u64>, word: u64) {
     let mask = index.len().wrapping_sub(1);
-    let mut at = hash as usize & mask;
+    let mut at = (word >> 32) as usize & mask;
     for _ in 0..index.len() {
         if index.get(at) == 0 {
-            index.set(mc, at, hash >> 32 << 32 | (entry as u64 + 1));
+            index.set(mc, at, word);
             return;
         }
         at = (at + 1) & mask;
@@ -1967,7 +1990,8 @@ fn seed(mc: &Mutation<'_>) -> Result<u64, Error> {
 /// Hashes `key` consistently with [`same`].
 #[inline]
 fn hash<'gc>(mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Hashed, Error> {
-    if key.is_fixnum() {
+    // Equal inline strings have equal words, and a text that fits one is never in another form.
+    if key.is_fixnum() || key.to_bits() & crate::gc::TAG == crate::gc::INLINE_STRING {
         return Ok(Hashed { hash: mix(key.to_bits() ^ seed(mc)?), by_place: false });
     }
     // Symbols store a pre-seeded name hash.
@@ -2053,7 +2077,7 @@ fn same_contents<'gc>(mc: &Mutation<'gc>, held: Value<'gc>, key: Value<'gc>) -> 
 /// Mixes `word` so that every bit of it affects both halves of the result.
 #[inline]
 fn mix(word: u64) -> u64 {
-    let product = u128::from(word) * 0x9E37_79B9_7F4A_7C15;
+    let product = u128::from(word) * u128::from(MULTIPLIER);
     (product >> 64) as u64 ^ product as u64
 }
 

@@ -12,7 +12,7 @@ fn fix(n: i64) -> u64 {
 
 /// Returns the epoch, as the epoch word holds it.
 fn epoch() -> u64 {
-    super::EPOCH.get() >> HINT_EPOCH_SHIFT
+    super::epoch_word() >> HINT_EPOCH_SHIFT
 }
 
 /// Returns a table that maps fixnum 1 to 10 and 2 to 20, without a shape.
@@ -236,7 +236,7 @@ fn a_collection_inside_a_step_that_frees_the_shape_changes_the_epoch() {
     set_root(1, a);
     assert_eq!(gc_table_get_hinted(record, a, cells), fix(1));
     let index = shape >> ragwort_wasm_layout::INDEX_SHIFT & ragwort_wasm_layout::INDEX_MASK;
-    assert_eq!(cell_words(cells).expect("a cell")[1], super::EPOCH.get() | index);
+    assert_eq!(cell_words(cells).expect("a cell")[1], super::epoch_word() | index);
     // Nothing keeps the record, so its shape dies in a collection inside the step, which never moves an object. The last
     // export call held no value.
     assert_eq!(weak_get(root(0)), shape);

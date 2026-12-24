@@ -1560,6 +1560,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 }
                 Intrinsic::BitwiseAnd => return self.bit_and(code, op, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
+                Intrinsic::TableHas => return self.table_has(code, op, first, second, into),
+                Intrinsic::StringRef => return self.through_helper(code, op, ragwort_wasm_inline::Helper::StringRef, &locals, into),
+                Intrinsic::StringCursorAfter => return self.through_helper(code, op, ragwort_wasm_inline::Helper::CursorAfter, &locals, into),
+                Intrinsic::StringCursorEq => return self.cursor_eq(code, op, first, second, into),
                 Intrinsic::Cons => {
                     self.convention.paths.cons(code, first, second, &self.keep, self.helper(Helper::kept(Import::Cons, self.keep.len())));
                     code.local_set(into);
@@ -1590,6 +1594,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             && self.table_set(code, table, key, new, into)
         {
             return;
+        }
+        if locals.len() == 3 && !self.values.constant_of.contains_key(&args[1].0) {
+            match intrinsic {
+                Intrinsic::TableRef => return self.through_helper(code, op, ragwort_wasm_inline::Helper::KeyedRead, &locals, into),
+                Intrinsic::TableSet => return self.through_helper(code, op, ragwort_wasm_inline::Helper::KeyedWrite, &locals, into),
+                _ => {}
+            }
         }
         if let [vector, index, new] = locals[..]
             && intrinsic == Intrinsic::VectorSet
@@ -1646,6 +1657,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     return;
                 }
                 Intrinsic::VectorLength => return self.vector_length(code, op, only, into),
+                Intrinsic::StringLength => return self.through_helper(code, op, ragwort_wasm_inline::Helper::StringLength, &locals, into),
+                Intrinsic::TableLength => return self.through_helper(code, op, ragwort_wasm_inline::Helper::TableLength, &locals, into),
                 Intrinsic::CharToInteger => return self.char_to_integer(code, op, only, into),
                 _ => {}
             }
@@ -1709,11 +1722,56 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// Computes `op` on two numbers that are not both fixnums, through the module's helper for flonums. It is emitted directly inside a
     /// block: with the result in `into` it leaves that block, and it goes on after its own code if the runtime must compute it.
     fn float(&self, code: &mut InstructionSink<'_>, op: FloatOp, first: u32, second: u32, into: u32) {
-        let Some(helper) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::Float(op))) else { return };
+        self.try_helper(code, ragwort_wasm_inline::Helper::Float(op), &[first, second], into);
+    }
+
+    /// Calls `helper` on `args`, which returns `Value::BROKEN` if the runtime must do the operation. It is emitted directly inside a block:
+    /// with the result in `into` it leaves that block, else it goes on after its own code.
+    fn try_helper(&self, code: &mut InstructionSink<'_>, helper: ragwort_wasm_inline::Helper, args: &[u32], into: u32) {
+        let Some(function) = self.helper(Helper::Path(helper)) else { return };
+        for arg in args {
+            code.local_get(*arg);
+        }
         // `into` may be the local of an operand, which the runtime call still needs.
-        code.local_get(first).local_get(second).call(helper).local_tee(self.wide);
+        code.call(function).local_tee(self.wide);
         code.i64_const(ragwort_wasm_layout::BROKEN as i64).i64_ne().if_(BlockType::Empty);
         code.local_get(self.wide).local_set(into).br(1).end();
+    }
+
+    /// Computes intrinsic `op` on `args` through `helper`, or by calling the intrinsic if the helper cannot.
+    fn through_helper(&mut self, code: &mut InstructionSink<'_>, op: u32, helper: ragwort_wasm_inline::Helper, args: &[u32], into: u32) {
+        code.block(BlockType::Empty);
+        self.try_helper(code, helper, args, into);
+        self.slow_call(code, op, args);
+        code.local_set(into).end();
+        self.raise_on_error(code, into);
+    }
+
+    /// Tells whether a table has a key, through the helper that reads its value. No table holds the default that it passes.
+    fn table_has(&mut self, code: &mut InstructionSink<'_>, op: u32, table: u32, key: u32, into: u32) {
+        code.block(BlockType::Empty);
+        if let Some(function) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::KeyedRead)) {
+            let absent = Value::UNDEFINED.to_bits() as i64;
+            code.block(BlockType::Empty);
+            code.local_get(table).local_get(key).i64_const(absent).call(function).local_tee(self.wide);
+            code.i64_const(ragwort_wasm_layout::BROKEN as i64).i64_eq().br_if(0);
+            self.boolean(code, into);
+            code.local_get(self.wide).i64_const(absent).i64_ne().select().local_set(into).br(1).end();
+        }
+        self.slow_call(code, op, &[table, key]);
+        code.local_set(into).end();
+        self.raise_on_error(code, into);
+    }
+
+    /// Compares two cursors inline, or calls intrinsic `op` when either is none. A cursor is its offset and the hash of its text.
+    fn cursor_eq(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
+        self.convention.paths.are_cursors(code, first, second);
+        code.if_(BlockType::Empty);
+        self.boolean(code, into);
+        code.local_get(first).local_get(second).i64_eq().select().local_set(into).else_();
+        self.slow_call(code, op, &[first, second]);
+        code.local_set(into).end();
+        self.raise_on_error(code, into);
     }
 
     /// Multiplies two fixnums inline, or calls intrinsic `op` when either is no fixnum, either is too large, or the product

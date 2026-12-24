@@ -103,9 +103,9 @@ pub(crate) const UNUSED_SHIFT: u32 = 28;
 /// Mask for char count and unused-byte count in `Flat`'s `chars` word.
 const SHAPE: u64 = (1 << 31) - 1;
 /// Bit flag marking an interned string in `Flat::chars` or `Extern::hash`.
-const INTERNED: u64 = 1 << 31;
+pub(crate) const INTERNED: u64 = 1 << 31;
 /// Bit shift for the cached 32-bit hash.
-const HASH_SHIFT: u32 = 32;
+pub(crate) const HASH_SHIFT: u32 = 32;
 /// Stack buffer size (in `u64` words) for building and deduplicating flat strings before allocation.
 pub const BUILD: usize = 64;
 /// Smaller stack buffer size (in `u64` words) to avoid zeroing [`BUILD`] words for short strings.

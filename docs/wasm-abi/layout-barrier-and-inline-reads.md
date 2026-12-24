@@ -130,7 +130,7 @@ Compiled code reads a table's value with no call when a cell of its read site re
 
 - `gc_hint_cells(count) -> u32` returns the address of `count` zeroed cells of `HINT_CELL_BYTES` (24) bytes each, or `0` with `ERR_INVALID_ARG` for `0` or more than `HINT_CELLS_MAX` (`1 << 20`) cells, or `ERR_OUT_OF_MEMORY`. They stay for the life of the module, through `gc_init` and `gc_reset`, so a module asks once. The arena's budget counts them: a call whose cells do not fit fails with `ERR_OUT_OF_MEMORY`, and `gc_init` counts the cells already given against the new arena's budget and fails with `ERR_OUT_OF_MEMORY` if they do not fit. A call before `gc_init` has no budget to count against. All calls together give at most `HINT_CELLS_MAX` cells, and a call past that fails with `ERR_OUT_OF_MEMORY`.
 - A cell holds the key's bits at `HINT_CELL_KEY` (`+0`), the shape word at `HINT_CELL_SHAPE` (`+8`) and the position, a `u32`, at `HINT_CELL_POSITION` (`+16`). The shape word is `epoch << HINT_EPOCH_SHIFT | shape`: `shape` is the word index of the table's shape, or `0` if it has none. A position of `HINT_ABSENT` (`u32::MAX`) means the shape lacks the key.
-- `gc_hint_epoch_addr() -> u32` is the fixed address of a `u64` that holds `epoch << HINT_EPOCH_SHIFT`. The epoch starts at `1`, so a zeroed cell matches nothing. It changes after a collection, minor or major, that moves objects or frees a table shape or a symbol, including one inside a step (4.2) and the one of `gc_trim`, and at `gc_init` and `gc_reset`. A collection that frees only other objects keeps it. The runtime fills a cell only with a shape that the shape tree holds weakly, with its keys or an absent key that is not an object or is an interned symbol, so a cell filled in the current epoch names a live shape and a live key. When the epoch would pass `u32::MAX`, every cell is zeroed and it starts again at `1`.
+- `gc_hint_epoch_addr() -> u32` is the fixed address of the record `table_reads`. Its first field is a `u64` that holds `epoch << HINT_EPOCH_SHIFT`, and its second is the seed of the arena's hashes, which `gc_init` sets. The epoch starts at `1`, so a zeroed cell matches nothing. It changes after a collection, minor or major, that moves objects or frees a table shape or a symbol, including one inside a step (4.2) and the one of `gc_trim`, and at `gc_init` and `gc_reset`. A collection that frees only other objects keeps it. The runtime fills a cell only with a shape that the shape tree holds weakly, with its keys or an absent key that is not an object or is an interned symbol, so a cell filled in the current epoch names a live shape and a live key. When the epoch would pass `u32::MAX`, every cell is zeroed and it starts again at `1`.
 - `gc_table_get_hinted(table, key, cell) -> u64` answers as `gc_table_get`, and fills the cell at address `cell` when the read below would find the value, or with `HINT_ABSENT` when the key is absent from a table or record that has a shape. A `cell` that is not the start of a cell from `gc_hint_cells` fails with `ERR_INVALID_ARG`.
 
 The read, with names from `ragwort_wasm_layout` (4.6):
@@ -146,10 +146,51 @@ Any other failed check calls `gc_table_get_hinted`. Table reads have no meta-tab
 
 A host may read tables the same way, with cells of its own (4.14).
 
-**Writes.** A `table-set!` of a constant key has a cell of its own too, which only `gc_table_set_hinted(cell)` fills. The write is inline when the key is already there and the table has a shape:
+**Writes.** A `table-set!` with a constant key also gets a hint cell, populated only by `gc_table_set_hinted(cell)`. The write runs inline when updating an existing key in a shaped table:
 
-1. The checks 1 to 3 of the read must hold, and the shape field must not be `0`.
-2. The position must be below the item count, and the item there must not be `BROKEN`. Adding a key changes the shape or the count, so the runtime does it.
-3. The code stores the value and applies the write barrier (4.7). Its owner is the object that holds the item: the record, or the entries array of a table.
+1. Checks 1–3 of the inline read pass, and the shape field is non-zero.
+2. `position` is below the item count, and the existing item is not `BROKEN` (inserting a new key changes the shape or count, so the runtime handles it).
+3. The code stores the value and applies the write barrier (4.7), with the record or the table's entries array as the owner.
 
-A frozen table has a shape of its own, and `gc_table_set_hinted` fills a cell only after a write that succeeded, so no cell of a write names a frozen shape. A write that adds a key does not fill the cell, and a cell that names another shape is filled again only now and then, since filling it costs more than the write. Any other failed check pushes the table, the key and the value and calls `gc_table_set_hinted`.
+Frozen tables use a distinct frozen shape twin, and `gc_table_set_hinted` only populates a cell after a write succeeds, so a write cell never matches a frozen shape. Inserting a new key leaves the cell unchanged, and a cell that already names another shape is only overwritten occasionally to avoid thrashing. Any failed check pushes the table, key, and value and calls `gc_table_set_hinted`.
+
+**Computed keys.** Dynamic keys (non-constants) do not get a hint cell. Instead, for fixnum, string, and symbol keys, compiled code performs `table-ref`, `table-has?`, and in-place `table-set!` (updating an existing key) inline in Wasm, falling back to the runtime for everything else. This is purely an optimization with no observable difference.
+
+For fixnum keys, compiled code tries a direct position shortcut first. An unshaped table stores entries in insertion order, so a table populated with consecutive integers maps directly from its first key:
+
+1. `key` is a fixnum, and the table is an unshaped `TABLE` (`TABLE_SHAPE == 0`, `TABLE_PAIRS != 0`).
+2. `at = key.bits - entries[0].bits` (unsigned). Because a fixnum is `n << 1` and each entry occupies two slots `(key, value)`, `at` is the entry's key-slot index. It must be below the entries array's item count.
+3. `entries[at] == key` (this also rejects a deleted or non-fixnum first key). The value is at `entries[at + 1]`.
+
+Otherwise, compiled code probes the hash index directly:
+
+1. **Hash.** Compute `word` from the key:
+   - flat string (interned / unique text): upper 32 bits of `flat_string.chars` XOR `table_hash.string`;
+   - symbol: `symbol.hash` XOR `table_hash.symbol`;
+   - fixnum or inline string: the value's word XOR the `seed` field of `table_reads` at `gc_hint_epoch_addr()`.
+
+   Multiply `word` by `table_hash.multiplier` (128-bit product `high:low`); `tag` is the upper 32 bits of `low ^ high`.
+2. **Backing arrays.** Shaped tables use their shape's `index`, `pairs`, and `count`; unshaped tables use their own `index`, `pairs`, and `pairs.len / 2`. A `TABLE_RECORD` with `shape == 0` has migrated to the `TABLE` in its `own` field. If `epoch == table_unlinked`, the index is stale and the runtime takes over.
+3. **Probe.** Starting at `tag % n` (wrapping modulo the power-of-two index length `n`), scan up to 8 buckets:
+   - `0` → key is absent.
+   - Upper 32 bits equal `tag` and `entry = (word & table_index.entry) - 1 < count` → inspect `keys[2 * entry]`:
+     - equals `key` → hit;
+     - equals `BROKEN` → tombstone, keep probing;
+     - anything else → hash collision where keys may still be equal by value; fall back to the runtime.
+4. **Value.** Stored at `items[entry]` for a `TABLE_RECORD` or shaped `TABLE`, or `pairs[2 * entry + 1]` for an unshaped `TABLE` (`BROKEN` means absent).
+
+After 8 probes, the lookup falls back to the runtime (which charges work for long probes). `table-set!` writes the value and runs the write barrier (4.7) against the record or entries array, falling back to the runtime for absent keys and frozen tables (`frozen != 0` in the table header, or `thawed != 0` on its shape).
+
+**Lengths.** `table-length` reads the header field `live` directly from a `TABLE` or from a `TABLE_RECORD` with a non-zero `shape`.
+
+### 4.22 Inline string operations
+
+Compiled code handles common string operations inline without a runtime call, using the string layouts in 4.14. Strings longer than 512 bytes live outside the arena, so only their cached length is read inline.
+
+- `string-length`: byte count of an all-ASCII inline string, character count of a flat string, or cached count of a counted view.
+- `string-ref` (by index): all-ASCII strings where character index equals byte offset (for a flat string, `char_count == byte_count`).
+- `string-ref` (by cursor): flat strings where the byte at the cursor's offset is ASCII (other bytes in the string may be non-ASCII).
+- `string-cursor=?`: direct word equality.
+- `string-cursor-after`: advances the cursor's byte offset by the UTF-8 character width without decoding the text.
+
+A cursor word packs `cursor_tag`, a byte offset in bits `cursor.offset_shift..cursor.text_shift`, and the 32-bit text hash above `cursor.text_shift`. A flat string caches its text hash at `flat_string.hash_shift` in `flat_string.chars` (or `0` if not yet hashed). Cursor operations require the hashes to match and the offset to be in bounds; everything else falls back to the intrinsic.

@@ -21,7 +21,7 @@ use ragwort_common_core::{Fault, Fuel};
 use ragwort_common_intrinsics::{Intrinsic, ValueFns};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Table;
-use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT};
+use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT, TABLE_READS_SEED, TableReads};
 
 use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, RUNTIME, code, set_error, with_mutation_u64};
 
@@ -30,9 +30,27 @@ const CELL_WORDS: usize = (HINT_CELL_BYTES / 8) as usize;
 /// The multiplier of the linear congruential generator of [`one_in_eight`].
 const MULTIPLIER: u32 = 1_664_525;
 
+/// The record [`TableReads`], as the runtime writes it.
+#[repr(C)]
+struct Reads {
+    epoch: Cell<u64>,
+    seed: Cell<u64>,
+}
+
+const _: () = assert!(size_of::<Reads>() == size_of::<TableReads>() && std::mem::offset_of!(Reads, seed) as u32 == TABLE_READS_SEED);
+
+/// Returns the epoch shifted to its place in a cell's shape word.
+fn epoch_word() -> u64 {
+    READS.with(|reads| reads.epoch.get())
+}
+
+fn set_epoch_word(word: u64) {
+    READS.with(|reads| reads.epoch.set(word));
+}
+
 thread_local! {
-    /// The epoch shifted to its place in a cell's shape word. It starts at 1, so a zeroed cell matches no table.
-    static EPOCH: Cell<u64> = const { Cell::new(1 << HINT_EPOCH_SHIFT) };
+    /// What compiled code reads for its inline table reads. The epoch starts at 1, so a zeroed cell matches no table.
+    static READS: Reads = const { Reads { epoch: Cell::new(1 << HINT_EPOCH_SHIFT), seed: Cell::new(0) } };
     /// The areas of cells that `gc_hint_cells` made, by address: every miss looks for the area of its cell.
     static AREAS: RefCell<Vec<Box<[Cell<u64>]>>> = const { RefCell::new(Vec::new()) };
     /// The arena's `Arena::hint_changes` when the epoch last changed.
@@ -52,8 +70,9 @@ pub(crate) fn saw_changes(changes: u64) {
     }
 }
 
-/// Starts a new epoch for a new arena, whose objects reuse the word indices of the old one.
-pub(crate) fn new_arena() {
+/// Starts a new epoch for a new arena, whose objects reuse the word indices of the old one and whose hashes use `seed`.
+pub(crate) fn new_arena(seed: u64) {
+    READS.with(|reads| reads.seed.set(seed));
     SEEN.set(0);
     new_epoch();
 }
@@ -69,15 +88,15 @@ pub(crate) fn cell_bytes() -> usize {
     })
 }
 
-/// Returns the byte address of the epoch word, a `u64` that holds the epoch shifted by `HINT_EPOCH_SHIFT`. It is a static,
+/// Returns the byte address of the record [`TableReads`], whose first word holds the epoch shifted by `HINT_EPOCH_SHIFT`. It is a static,
 /// so its address never changes and works before `gc_init`.
 pub fn hint_epoch_addr() -> u32 {
-    EPOCH.with(|epoch| epoch.as_ptr() as usize as u32)
+    READS.with(|reads| reads.epoch.as_ptr() as usize as u32)
 }
 
 /// Starts a new epoch, after which every cell misses. When the epoch would wrap, every cell is zeroed and it starts again at 1.
 fn new_epoch() {
-    let next = (EPOCH.get() >> HINT_EPOCH_SHIFT) + 1;
+    let next = (epoch_word() >> HINT_EPOCH_SHIFT) + 1;
     if next >> (64 - HINT_EPOCH_SHIFT) != 0 {
         AREAS.with(|areas| {
             for area in areas.borrow().iter() {
@@ -86,9 +105,9 @@ fn new_epoch() {
                 }
             }
         });
-        EPOCH.set(1 << HINT_EPOCH_SHIFT);
+        set_epoch_word(1 << HINT_EPOCH_SHIFT);
     } else {
-        EPOCH.set(next << HINT_EPOCH_SHIFT);
+        set_epoch_word(next << HINT_EPOCH_SHIFT);
     }
 }
 
@@ -183,7 +202,7 @@ impl Place {
     /// Returns whether the cell names a shape of this epoch for `key`.
     fn is_filled(self, key: u64) -> bool {
         let [known, shape, _] = self.read();
-        known == key && shape >> HINT_EPOCH_SHIFT == EPOCH.get() >> HINT_EPOCH_SHIFT
+        known == key && shape >> HINT_EPOCH_SHIFT == epoch_word() >> HINT_EPOCH_SHIFT
     }
 }
 
@@ -207,13 +226,13 @@ pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
         match table.find(mc, key).map_err(code)? {
             Some((found, value)) => {
                 if let Some((shape, position)) = table.inline_place(mc, key, found.position).map_err(code)? {
-                    place.fill(key.to_bits(), EPOCH.get() | u64::from(shape), position);
+                    place.fill(key.to_bits(), epoch_word() | u64::from(shape), position);
                 }
                 Ok(value)
             }
             None => {
                 if let Some(shape) = table.inline_absent(mc, key).map_err(code)? {
-                    place.fill(key.to_bits(), EPOCH.get() | u64::from(shape), HINT_ABSENT);
+                    place.fill(key.to_bits(), epoch_word() | u64::from(shape), HINT_ABSENT);
                 }
                 Err(ERR_NOT_FOUND)
             }
@@ -256,7 +275,7 @@ fn set_filling<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, args: &[Value<'gc>]) ->
         && (!cell.is_filled(key.to_bits()) || one_in_eight())
         && let Ok(Some((shape, position))) = table.inline_place(mc, key, found.position)
     {
-        cell.fill(key.to_bits(), EPOCH.get() | u64::from(shape), position);
+        cell.fill(key.to_bits(), epoch_word() | u64::from(shape), position);
     }
     Ok(Value::VOID)
 }
@@ -264,7 +283,7 @@ fn set_filling<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, args: &[Value<'gc>]) ->
 /// Sets the epoch, for tests of its wrap.
 #[cfg(test)]
 fn set_epoch(epoch: u64) {
-    EPOCH.set(epoch << HINT_EPOCH_SHIFT);
+    set_epoch_word(epoch << HINT_EPOCH_SHIFT);
 }
 
 /// Returns the key, shape word and position of the cell at byte address `cell`.

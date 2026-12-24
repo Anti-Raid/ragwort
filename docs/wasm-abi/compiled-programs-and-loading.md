@@ -292,6 +292,10 @@ and its result are `i64`s. A site that would pass more than 32 values does the w
 | Table write | the program sets a constant key of a table (4.12) | the table, the key, the value, the address of the cell |
 | Table write's call | the table write helper returned `BROKEN` | the live values to keep, the table, the key, the value, the address of the cell |
 | Flonum operation | the operands of `+`, `-`, `*`, `=`, `<`, `>`, `<=` or `>=` are not both fixnums or the result is none, and for every `/` of two numbers | the two operands |
+| Keyed read, keyed write | the program reads, asks for or sets a key of a table that is not constant (4.12) | the table, the key, and the default or the value |
+| Table length, string length | the program asks for one (4.12, 4.22) | the table or the string |
+| Character | the program calls `string-ref` (4.22) | the string, the index or the cursor |
+| Cursor after | the program calls `string-cursor-after` (4.22) | the cursor, the character |
 
 A helper that keeps live values stores them at `Window.sp`, makes its runtime call, takes them off again and returns the result. The
 site itself reads only records and tables with a shape. The table read helper covers the other rules of 4.12 and returns `BROKEN`
@@ -299,7 +303,8 @@ if they do not answer either. The site then calls `gc_table_get_hinted` through 
 
 A flonum helper computes with flonums that are in the value word itself, and with a fixnum beside one. It gives the results of the
 runtime: a product with exact `0` is exact, and an integer is compared exactly. It returns `BROKEN` for everything else, such as a boxed
-flonum, an infinity or a NaN as an operand or a result, and the site then calls the intrinsic.
+flonum, an infinity or a NaN as an operand or a result, and the site then calls the intrinsic. The helpers after it in the table answer
+`BROKEN` in the same way.
 
 An operation that always calls the runtime, such as `string-append`, stores its values in place, as the extra call would cost it
 about 3 ns.
