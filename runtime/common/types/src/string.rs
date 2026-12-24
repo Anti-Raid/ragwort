@@ -66,7 +66,7 @@ pub use crate::gc::Error;
 use std::cell::Cell;
 use std::marker::PhantomData;
 
-use crate::gc::{Gc, INLINE_STRING, Meter, Metered, Mutation, Slots, TAG, Unmetered, Value, slot};
+use crate::gc::{Gc, INLINE_STRING, Meter, Metered, Mutation, Object, ObjectGroup, Slots, TAG, Unmetered, Value, slot};
 use crate::bytevector::{AnyBytevector, Bytevectors};
 use crate::gc::{FrozenRef, ScratchVec};
 use crate::objects::{InternSlots, InternSlotsFields};
@@ -78,15 +78,28 @@ use crate::symbol::Symbols;
 #[path = "tests/strings.rs"]
 mod tests;
 
-crate::gc::objects! {
-    /// GC-allocated string object types.
-    pub kind Text after crate::gc::table::Containers;
+/// GC-allocated string object types.
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+#[group(base = crate::gc::table::Containers::END)]
+pub enum Text<'gc> {
+    Flat(Gc<'gc, Flat>),
+    Extern(Gc<'gc, Extern>),
+}
 
-    /// Flat UTF-8 string packed 8 bytes per `u64` item; `chars` packs char count, trailing unused bytes, interned flag, and hash. See [module docs](self).
-    pub struct Flat { chars: u64 } items u64
-    /// Flat UTF-8 view into an out-of-arena `owner` [`Store`]. `hash` packs char count, interned flag, and hash;
-    /// `range` packs `(start << 32) | len`. See [module docs](self).
-    pub struct Extern { owner: Frozen<Store>, hash: u64, range: u64 }
+/// Flat UTF-8 string packed 8 bytes per `u64` item; `chars` packs char count, trailing unused bytes, interned flag, and hash. See [module docs](self).
+#[derive(Object)]
+#[items(u64)]
+pub struct Flat {
+    chars: u64,
+}
+
+/// Flat UTF-8 view into an out-of-arena `owner` [`Store`]. `hash` packs char count, interned flag, and hash;
+/// `range` packs `(start << 32) | len`. See [module docs](self).
+#[derive(Object)]
+pub struct Extern {
+    owner: slot::Frozen<Store>,
+    hash: u64,
+    range: u64,
 }
 
 /// Maximum byte length of a string (bounded by [`Extern`]'s 31-bit start/len/char fields).

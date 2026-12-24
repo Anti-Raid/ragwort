@@ -1,11 +1,17 @@
 use super::*;
 
-objects! {
-    kind Kind;
-    /// An object that holds a number, so that a test can check whether the object is still alive.
-    struct Num { n: i64 }
-    struct Pair { car: Value, cdr: Value }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Num(Gc<'gc, Num>),
+    Pair(Gc<'gc, Pair>),
 }
+
+/// An object that holds a number, so that a test can check whether the object is still alive.
+#[derive(Object)]
+struct Num { n: i64 }
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
 
 fn arena() -> Arena {
     Arena::new(4 << 20, 1)

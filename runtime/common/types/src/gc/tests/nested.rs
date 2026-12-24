@@ -1,9 +1,12 @@
 use super::*;
 
-objects! {
-    kind Kind;
-    struct Pair { car: Value, cdr: Value }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Pair(Gc<'gc, Pair>),
 }
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
 
 fn pair<'gc>(mc: &Mutation<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> Result<Value<'gc>, OutOfMemory> {
     Ok(Value::object(mc, Pair::new(mc, car, cdr)?))

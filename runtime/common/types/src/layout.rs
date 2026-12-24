@@ -91,7 +91,7 @@ pub struct ObjectLayout {
 }
 
 impl ObjectLayout {
-    /// Returns the layout of `T`, which must have a fixed type number, as every `objects!` type has.
+    /// Returns the layout of `T`, which must have a fixed type number, as every type in an object group has.
     pub const fn of<T: Object>() -> Self {
         let number = match T::DESC.number {
             Some(number) => number,

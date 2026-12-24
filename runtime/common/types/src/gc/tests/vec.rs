@@ -1,13 +1,23 @@
 use super::*;
-use crate::gc::{Arena, StepError, objects};
+use crate::gc::{Arena, ObjectGroup, StepError};
 
-objects! {
-    kind Kind;
-    struct Num { n: i64 }
-    /// A filler object. The tests allocate it with 2000 items, which is about one page.
-    struct Filler {} items u64
-    struct Pair { car: Value, cdr: Value }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Num(Gc<'gc, Num>),
+    Filler(Gc<'gc, Filler>),
+    Pair(Gc<'gc, Pair>),
 }
+
+#[derive(Object)]
+struct Num { n: i64 }
+
+/// A filler object. The tests allocate it with 2000 items, which is about one page.
+#[derive(Object)]
+#[items(u64)]
+struct Filler;
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
 
 fn words<'gc>(mc: &Mutation<'gc>) -> GcVec<'gc, slot::u64> {
     GcVec::of(mc.root(0).downcast::<VecHead<slot::u64>>(mc).unwrap())

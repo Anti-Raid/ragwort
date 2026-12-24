@@ -8,25 +8,44 @@ pub use ragwort_common_num::*;
 pub use crate::gc::Error;
 use std::marker::PhantomData;
 
-use crate::gc::{Meter, Metered, Mutation, Unmetered, Value};
+use crate::gc::{Gc, Meter, Metered, Mutation, Object, ObjectGroup, Unmetered, Value, slot};
 
 #[cfg(test)]
 #[path = "tests/nums.rs"]
 mod tests;
 
-crate::gc::objects! {
-    /// Every kind of number object, except boxed flonums.
-    pub kind Numbers after crate::string::Text;
+/// Every kind of number object, except boxed flonums.
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+#[group(base = crate::string::Text::END)]
+pub enum Numbers<'gc> {
+    Big(Gc<'gc, Big>),
+    Ratio(Gc<'gc, Ratio>),
+    Complex(Gc<'gc, Complex>),
+}
 
-    /// A bignum as a sign and a magnitude, with no leading zero digits. It is never zero and never
-    /// in fixnum range. The magnitude is the first `digits` items. The remaining items are spare
-    /// capacity from construction and are zero.
-    pub struct Big { negative: bool, digits: u64 } items u64
-    /// A fraction in lowest terms whose denominator is above one. Both parts are [`Integer`]s.
-    pub struct Ratio { num: Value, den: Value }
-    /// A complex number with a nonzero imaginary part. The parts are [`Real`]s, both exact,
-    /// both flonums, or an exact zero real part and a flonum imaginary part.
-    pub struct Complex { re: Value, im: Value }
+/// A bignum as a sign and a magnitude, with no leading zero digits. It is never zero and never
+/// in fixnum range. The magnitude is the first `digits` items. The remaining items are spare
+/// capacity from construction and are zero.
+#[derive(Object)]
+#[items(u64)]
+pub struct Big {
+    negative: bool,
+    digits: u64,
+}
+
+/// A fraction in lowest terms whose denominator is above one. Both parts are [`Integer`]s.
+#[derive(Object)]
+pub struct Ratio {
+    num: slot::Value,
+    den: slot::Value,
+}
+
+/// A complex number with a nonzero imaginary part. The parts are [`Real`]s, both exact,
+/// both flonums, or an exact zero real part and a flonum imaginary part.
+#[derive(Object)]
+pub struct Complex {
+    re: slot::Value,
+    im: slot::Value,
 }
 
 macro_rules! views {

@@ -24,34 +24,51 @@ mod tests;
 
 #[allow(clippy::enum_variant_names)]
 pub mod objects {
-    use ragwort_common_types::gc::objects;
+    use ragwort_common_types::gc::slot::{Member, Value};
+    use ragwort_common_types::gc::{Gc, Object, ObjectGroup};
 
-    objects! {
     // Numbered after the common objects. The runtime uses the common ones for boxes, structs and conditions.
-    pub kind WasmObj after ragwort_common_core::objects::Common;
+    #[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+    #[group(base = ragwort_common_core::objects::Common::END)]
+    pub enum WasmObj<'gc> {
+        WasmClosure(Gc<'gc, WasmClosure>),
+        WasmClauses(Gc<'gc, WasmClauses>),
+        WasmCaseClosure(Gc<'gc, WasmCaseClosure>),
+        WasmWinder(Gc<'gc, WasmWinder>),
+        WasmContinuation(Gc<'gc, WasmContinuation>),
+        WasmJump(Gc<'gc, WasmJump>),
+        WasmCoroutine(Gc<'gc, WasmCoroutine>),
+    }
 
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
     /// carries encoded parameter arity, and `items` holds captured upvalues.
     ///
     /// `arity` encodes `required | (optional << ARITY_OPTIONAL_SHIFT) | (rest ? ARITY_REST : 0)`.
     /// See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.16.
+    #[derive(Object)]
+    #[items(Value)]
     pub struct WasmClosure {
         func_idx: u32,
         arity: u32,
-    } items Value
+    }
 
     /// Immutable clause table for a `case-lambda`: each `u64` item packs
     /// `u64::from(rel_func_idx) | (u64::from(arity) << 32)` in declaration order.
-    pub struct WasmClauses {} items u64
+    #[derive(Object)]
+    #[items(u64)]
+    pub struct WasmClauses;
 
     /// AOT-compiled `case-lambda` closure: `table_base` is the defining module's funcref-table base,
     /// `clauses` holds `(rel_func_idx, arity)` entries, and `items` holds captured upvalues.
+    #[derive(Object)]
+    #[items(Value)]
     pub struct WasmCaseClosure {
         table_base: u32,
         clauses: Member<WasmClauses>,
-    } items Value
+    }
 
     /// `dynamic-wind` entry linking `before`/`after` thunks to the enclosing winder chain.
+    #[derive(Object)]
     pub struct WasmWinder {
         before: Value,
         after: Value,
@@ -61,6 +78,8 @@ pub mod objects {
     /// Captured continuation (`call/cc`, `call/ec`). It holds the records that were on the stack above its delimiter, or for an
     /// escape continuation none. Records keep the byte offsets that they had on their segment. The records of an earlier
     /// capture stay in that continuation, which `next` names. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+    #[derive(Object)]
+    #[items(Value)]
     pub struct WasmContinuation {
         winders: Value,
         /// The continuation marks that a return into its top record restores.
@@ -78,9 +97,10 @@ pub mod objects {
         /// A [`crate::ContinuationKind`].
         kind: u32,
         used: bool,
-    } items Value
+    }
 
     /// A jump in progress: what a jump does once the winders it crosses have run. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+    #[derive(Object)]
     pub struct WasmJump {
         /// A [`crate::JumpKind`].
         kind: u32,
@@ -96,6 +116,7 @@ pub mod objects {
     }
 
     /// Coroutine whose frames live on its own segment. See `ragwort_wasm_gc::coroutines`.
+    #[derive(Object)]
     pub struct WasmCoroutine {
         proc: Value,
         /// The coroutine's segment, replaced when it grows. `#f` once the coroutine has ended.
@@ -119,7 +140,6 @@ pub mod objects {
         /// The list of the procedures of `co/finally`, the last one added first. For a coroutine that ended with this one, an
         /// item is a pair of the procedure and the list of its arguments.
         finalizers: Value,
-    }
     }
 }
 

@@ -3,14 +3,29 @@ use std::rc::Rc;
 
 use super::*;
 
-objects! {
-    kind Kind;
-    struct Text { chars: Frozen<Box<[u8]>> }
-    struct Wide { units: Frozen<Box<[u32]>>, tag: u64 }
-    struct Named { name: Frozen<String> }
-    struct Dropper { counted: Frozen<Counted> }
-    struct Pair { car: Value, cdr: Value }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Text(Gc<'gc, Text>),
+    Wide(Gc<'gc, Wide>),
+    Named(Gc<'gc, Named>),
+    Dropper(Gc<'gc, Dropper>),
+    Pair(Gc<'gc, Pair>),
 }
+
+#[derive(Object)]
+struct Text { chars: slot::Frozen<Box<[u8]>> }
+
+#[derive(Object)]
+struct Wide { units: slot::Frozen<Box<[u32]>>, tag: u64 }
+
+#[derive(Object)]
+struct Named { name: slot::Frozen<String> }
+
+#[derive(Object)]
+struct Dropper { counted: slot::Frozen<Counted> }
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
 
 /// Increments a shared counter when dropped.
 struct Counted(Rc<Cell<usize>>);

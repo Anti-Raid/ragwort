@@ -1,10 +1,13 @@
 use super::*;
-use crate::gc::{Arena, Value, objects};
+use crate::gc::{Arena, Gc, Object, ObjectGroup, Value, slot};
 
-objects! {
-    kind Kind;
-    struct Text { chars: Frozen<Box<[u8]>>, next: Member<Text> }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Text(Gc<'gc, Text>),
 }
+
+#[derive(Object)]
+struct Text { chars: slot::Frozen<Box<[u8]>>, next: slot::Member<Text> }
 
 /// The chunks follow each other without a gap: every slot number has one place, and the places of a chunk are its slots in order.
 #[test]

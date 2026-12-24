@@ -1,29 +1,81 @@
 use super::raw::Raw;
 use super::*;
 
-objects! {
-    /// The types these tests use.
-    kind Kind;
-
-    struct Pair { car: Value, cdr: Value }
-    /// A list cell with a typed link.
-    struct Node { n: i64, next: Member<Node> }
-    struct Words { a: u64, b: u32, c: f64, d: bool, e: i64 }
-    struct Holder { target: Weak<Node>, keep: Member<Node> }
-    struct Labelled { label: Host<String> }
-    struct Cached { n: Value, cache: Ephemeron, after: u64 }
-    struct Vector {} items Value
-    struct Bytes { tag: u64 } items u64
-    struct Table {} items Ephemeron
-    struct Anything { what: AnyHost }
-    struct Counted { n: Value } header { mut some: Bits, mut many: Count }
-    struct Listed {} header { mut some: Bits } items Value
+/// The types these tests use.
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Pair(Gc<'gc, Pair>),
+    Node(Gc<'gc, Node>),
+    Words(Gc<'gc, Words>),
+    Holder(Gc<'gc, Holder>),
+    Labelled(Gc<'gc, Labelled>),
+    Cached(Gc<'gc, Cached>),
+    Vector(Gc<'gc, Vector>),
+    Bytes(Gc<'gc, Bytes>),
+    Table(Gc<'gc, Table>),
+    Anything(Gc<'gc, Anything>),
+    Counted(Gc<'gc, Counted>),
+    Listed(Gc<'gc, Listed>),
 }
 
-objects! {
-    kind Later after Kind;
-    struct Box1 { v: Value }
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
+
+/// A list cell with a typed link.
+#[derive(Object)]
+struct Node { n: i64, next: slot::Member<Node> }
+
+#[derive(Object)]
+struct Words { a: u64, b: u32, c: f64, d: bool, e: i64 }
+
+#[derive(Object)]
+struct Holder { target: slot::Weak<Node>, keep: slot::Member<Node> }
+
+#[derive(Object)]
+struct Labelled { label: slot::Host<String> }
+
+#[derive(Object)]
+struct Cached { n: slot::Value, cache: slot::Ephemeron, after: u64 }
+
+#[derive(Object)]
+#[items(slot::Value)]
+struct Vector;
+
+#[derive(Object)]
+#[items(u64)]
+struct Bytes { tag: u64 }
+
+#[derive(Object)]
+#[items(slot::Ephemeron)]
+struct Table;
+
+#[derive(Object)]
+struct Anything { what: slot::AnyHost }
+
+#[derive(Object)]
+struct Counted {
+    n: slot::Value,
+    #[header(bits, mutable)]
+    some: u32,
+    #[header(count, mutable)]
+    many: u32,
 }
+
+#[derive(Object)]
+#[items(slot::Value)]
+struct Listed {
+    #[header(bits, mutable)]
+    some: u32,
+}
+
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+#[group(base = Kind::END)]
+enum Later<'gc> {
+    Box1(Gc<'gc, Box1>),
+}
+
+#[derive(Object)]
+struct Box1 { v: slot::Value }
 
 fn fixnum<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).unwrap()
@@ -248,10 +300,13 @@ fn unnumbered_types_stay_clear_of_groups() {
 mod overlapping {
     use super::super::*;
 
-    objects! {
-        kind Clash;
-        pub struct Clashing { v: Value }
+    #[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+    enum Clash<'gc> {
+        Clashing(Gc<'gc, Clashing>),
     }
+
+    #[derive(Object)]
+    pub struct Clashing { v: slot::Value }
 }
 
 #[test]

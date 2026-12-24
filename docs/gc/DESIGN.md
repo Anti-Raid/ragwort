@@ -147,7 +147,7 @@ ones it follows while marking.
   kind of thing the items are. Only the first 64 fields can hold references (`Desc::layout` checks this).
 - If a type holds no references at all, there is nothing to follow. Such an object is marked but never queued for tracing
   (`Desc::traces` is cached for this, see `Heap::mark`).
-- Types declared with a fixed number (through `objects!`) get exactly that number. Every other type gets a number counting down
+- Types declared with a fixed number (through an object group) get exactly that number. Every other type gets a number counting down
   from `TYPES - 1`. Two types asking for the same fixed number is a bug and panics when they are registered
   (`type_index_slow`). The boxed flonum is always type 0.
 - Compiled code can allocate objects itself, without going through Rust. Before it does, it must register the type with

@@ -1,4 +1,4 @@
-//! Procedural macros for `ragwort_common_types`: `objects!`, which declares `ragwort_common_types::gc` object
+//! Procedural macros for `ragwort_common_types`: `#[derive(Object)]` and `#[derive(ObjectGroup)]`, which declare `ragwort_common_types::gc` object
 //! types, and `named!`, which declares enums of named built-ins. The code they
 //! generate is safe Rust.
 //!
@@ -10,11 +10,17 @@ mod intrinsics;
 mod named;
 mod objects;
 
-/// Declares a group of `ragwort_common_types::gc` object types, with typed fields and an enum over the
-/// group. See the docs of that module for the syntax and the generated code.
-#[proc_macro]
-pub fn objects(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    objects::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+/// Declares a `ragwort_common_types::gc` object type with the fields of a struct. See the docs of that module for the syntax
+/// and the generated code.
+#[proc_macro_derive(Object, attributes(items, header))]
+pub fn object(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    objects::expand_object(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Numbers the object types that an enum lists. See the docs of `ragwort_common_types::gc` for the syntax and the generated code.
+#[proc_macro_derive(ObjectGroup, attributes(group))]
+pub fn object_group(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    objects::expand_group(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Declares an enum in which each variant has a name. A variant is written `Variant = "name"`,

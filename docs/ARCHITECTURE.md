@@ -55,7 +55,7 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`runtim
 - **Zero `unsafe` above `gc-region`**: Workspace lints forbid `unsafe_code`, `unwrap_used`, and raw pointers everywhere except `runtime/common/gc-region/src/wasm.rs`, one cast in `runtime/common/gc-region/src/boxed.rs`, and the export shims and host imports of `runtime/wasm/gc/src/abi.rs`.
 - **Word-addressed heap**: The heap is a contiguous region of `Cell<u64>` words (default 64 MiB, configurable via `RAGWORT_REGION_MB`), where every GC reference is a word index rather than a raw pointer. On wasm it is linear memory taken with `memory.grow`, which never shrinks: a page that a collection frees is refunded to the tenant's budget and reused, not returned to the OS. Native tests use a plain `Box<[Cell<u64>]>`.
 - **Collector (`types/src/gc`)**: 4 KiB pages (16 KiB with the `pages-16k` feature of `ragwort-common-types`), 128-byte lines, 512-byte cards, sticky mark bits for minor collections, incremental major marking, weak references and ephemerons, forwarding-header evacuation of fragmented pages, lazy sweeping, and strict memory budgets.
-- **Typed descriptors (`runtime/common/derive`)**: The `objects!` macro generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.
+- **Typed descriptors (`runtime/common/derive`)**: `#[derive(Object)]` generates both safe Rust getters/setters and the GC's field descriptors from a single declaration so they cannot disagree.
 
 ## 5. Core Data Structures
 

@@ -1,4 +1,4 @@
-//! The kinds of data that an object's field can hold, under the names that `objects!` declarations use. Each kind defines
+//! The kinds of data that an object's field can hold: the types of the fields of a `#[derive(Object)]` struct. Each kind defines
 //! the descriptor mask that its field belongs to, the Rust type that a read returns, and the
 //! write barrier that a write applies.
 
@@ -84,6 +84,24 @@ pub enum Role {
     Ephemeron,
 }
 
+impl Role {
+    /// Returns how many words fields with these roles take together.
+    #[doc(hidden)]
+    pub const fn words(roles: &[Self]) -> usize {
+        let mut words = 0;
+        let mut at = 0;
+        while at < roles.len() {
+            words += if matches!(roles[at], Self::Ephemeron) {
+                2
+            } else {
+                1
+            };
+            at += 1;
+        }
+        words
+    }
+}
+
 /// What a field or an item holds, as the layout JSON names it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldType {
@@ -98,7 +116,7 @@ pub enum FieldType {
     Private,
 }
 
-/// A field as its `objects!` declaration gives it.
+/// A field as its declaration gives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FieldLayout {
     pub name: &'static str,
@@ -154,14 +172,14 @@ impl HeaderPart {
     }
 }
 
-/// A field in the header, as its `objects!` declaration gives it. It holds a `u32`.
+/// A field in the header, as its declaration gives it. It holds a `u32`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HeaderLayout {
     pub name: &'static str,
     pub part: HeaderPart,
 }
 
-/// The names and types of an object's fields, for the layout JSON. `objects!` implements it.
+/// The names and types of an object's fields, for the layout JSON. `#[derive(Object)]` implements it.
 pub trait Described: Object {
     const FIELDS: &'static [FieldLayout];
     const HEADER: &'static [HeaderLayout];
@@ -173,6 +191,7 @@ mod sealed {
 }
 
 /// A kind of field. The trait is sealed, because the collector traces only these kinds.
+#[diagnostic::on_unimplemented(message = "an object's field cannot hold `{Self}`", note = "a field is `u64`, `i64`, `u32`, `f64`, `bool` or a type of `gc::slot`")]
 pub trait Slot: sealed::Sealed + 'static {
     const ROLE: Role;
     const TYPE: FieldType;

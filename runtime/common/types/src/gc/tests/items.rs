@@ -1,13 +1,27 @@
 use super::raw::Raw;
 use super::*;
 
-objects! {
-    kind Kind;
-    struct Node { n: i64 }
-    struct Nodes {} items Member<Node>
-    struct Weaks {} items Weak<Node>
-    struct Pair { car: Value, cdr: Value }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Node(Gc<'gc, Node>),
+    Nodes(Gc<'gc, Nodes>),
+    Weaks(Gc<'gc, Weaks>),
+    Pair(Gc<'gc, Pair>),
 }
+
+#[derive(Object)]
+struct Node { n: i64 }
+
+#[derive(Object)]
+#[items(slot::Member<Node>)]
+struct Nodes;
+
+#[derive(Object)]
+#[items(slot::Weak<Node>)]
+struct Weaks;
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
 
 const BIG: usize = 100_000;
 

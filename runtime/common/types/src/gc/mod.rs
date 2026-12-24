@@ -14,21 +14,44 @@
 //!
 //! # Typed objects
 //!
-//! [`objects!`] declares a group of types. Each field declares the kind of data it holds. The macro
-//! derives the collector's descriptor from the declarations, so the two cannot disagree:
+//! `#[derive(Object)]` declares a type, and `#[derive(ObjectGroup)]` numbers the types of a group. The type of each field is the
+//! kind of data it holds, from [`slot`]. The macro derives the collector's descriptor from the declarations, so the two cannot disagree:
 //!
 //! ```
 //! use ragwort_common_types::gc::*;
 //!
-//! objects! {
-//!     /// Every type the program allocates.
-//!     pub kind Kind;
-//!
-//!     pub struct Pair { car: Value, cdr: Value }
-//!     pub struct Node { n: i64, next: Member<Node>, cache: Weak<Node> }
-//!     pub struct Labelled { label: Host<String>, flags: u32 }
-//!     pub struct Vector {} items Value
+//! /// Every type the program allocates.
+//! #[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+//! pub enum Kind<'gc> {
+//!     Pair(Gc<'gc, Pair>),
+//!     Node(Gc<'gc, Node>),
+//!     Labelled(Gc<'gc, Labelled>),
+//!     Vector(Gc<'gc, Vector>),
 //! }
+//!
+//! #[derive(Object)]
+//! pub struct Pair {
+//!     car: slot::Value,
+//!     cdr: slot::Value,
+//! }
+//!
+//! #[derive(Object)]
+//! pub struct Node {
+//!     n: i64,
+//!     next: slot::Member<Node>,
+//!     cache: slot::Weak<Node>,
+//! }
+//!
+//! #[derive(Object)]
+//! pub struct Labelled {
+//!     label: slot::Host<String>,
+//!     #[header(bits, mutable)]
+//!     flags: u32,
+//! }
+//!
+//! #[derive(Object)]
+//! #[items(slot::Value)]
+//! pub struct Vector;
 //!
 //! let mut arena = Arena::new(1 << 20, 1);
 //! arena.mutate(|mc| {
@@ -51,12 +74,12 @@
 //! });
 //! ```
 //!
-//! For each `struct`, the macro generates:
-//! - a unit struct implementing [`Object`];
+//! The struct is only the declaration: no program makes one, and a [`Gc`] refers to the object. For each struct, the macro generates:
+//! - its implementation of [`Object`];
 //! - a [`Field`] constant per field, named in capitals (`Pair::CAR`), for [`Gc::get`] and
 //!   [`Gc::set`];
 //! - `new(mc, fields…)`, which also takes a length and fill value when the type has items, or
-//!   an entry count for `items Ephemeron`;
+//!   an entry count for `#[items(slot::Ephemeron)]`;
 //! - a trait `PairFields` for `Gc<Pair>`, with a getter and a `set_` setter per field, and
 //!   an `items` method for every kind of items except ephemerons. `Gc::entry` reads ephemeron items.
 //!
@@ -66,11 +89,16 @@
 //! an [`AnyHostRef`], which refers to a host value of any type and checks the type on each read. Each write applies the write barrier that its kind needs. A member or weak read
 //! checks that the target has the type declared by the field or the items.
 //!
+//! A `u32` field with the attribute `header` lives in the object's header and takes no word of its own. `#[header(bits)]` puts it in the
+//! 15 bits above the collector's bit, and `#[header(count)]` in the upper 32 bits, which hold the item count if the type has items.
+//! `#[header(index)]` is a `count` that is an index in the host's list if the field in `bits` says so. With `mutable`, the field has a setter.
+//! Header fields come last.
+//!
 //! The group's enum, `Kind` here, has a variant per type. `Kind::of(value)` reads the type
 //! number stored in the value, so it needs no memory read. Types get fixed numbers from
-//! `Kind::BASE`, in declaration order. Groups used in one arena must not overlap: declare the
-//! second group as `kind Extra after Kind;`. If two groups overlap, the first allocation of a clashing type
-//! panics. `kind Name at N;` starts the group at `N` instead.
+//! `Kind::BASE`, in the order of the variants. A type that no group lists does not compile. Groups used in one arena must not overlap:
+//! declare the second group with `#[group(base = Kind::END)]`. If two groups overlap, the first allocation of a clashing type
+//! panics.
 //!
 //! A field cannot have the name of a `Gc` method or of a constructor parameter. The underlying raw API,
 //! which addresses fields by number, is in the hidden `raw` module.
@@ -85,7 +113,15 @@
 //! ```
 //! use ragwort_common_types::gc::*;
 //!
-//! objects! { kind Kind; struct Text { chars: Frozen<Box<[u8]>> } }
+//! #[derive(ObjectGroup)]
+//! enum Kind<'gc> {
+//!     Text(Gc<'gc, Text>),
+//! }
+//!
+//! #[derive(Object)]
+//! struct Text {
+//!     chars: slot::Frozen<Box<[u8]>>,
+//! }
 //!
 //! let mut arena = Arena::new(1 << 20, 1);
 //! arena.mutate(|mc| {
@@ -96,7 +132,8 @@
 //!
 //! ```compile_fail
 //! # use ragwort_common_types::gc::*;
-//! # objects! { kind Kind; struct Text { chars: Frozen<Box<[u8]>> } }
+//! # #[derive(ObjectGroup)] enum Kind<'gc> { Text(Gc<'gc, Text>) }
+//! # #[derive(Object)] struct Text { chars: slot::Frozen<Box<[u8]>> }
 //! let mut arena = Arena::new(1 << 20, 1);
 //! let chars: &[u8] = arena.mutate(|mc| {
 //!     let text = Text::new(mc, mc.frozen(Box::from(*b"hello")).unwrap()).unwrap();
@@ -116,7 +153,9 @@
 //!
 //! ```compile_fail
 //! # use ragwort_common_types::gc::*;
-//! # objects! { kind Kind; struct Pair { car: Value, cdr: Value } struct Node { next: Member<Node> } }
+//! # #[derive(ObjectGroup)] enum Kind<'gc> { Pair(Gc<'gc, Pair>), Node(Gc<'gc, Node>) }
+//! # #[derive(Object)] struct Pair { car: slot::Value, cdr: slot::Value }
+//! # #[derive(Object)] struct Node { next: slot::Member<Node> }
 //! # let mut arena = Arena::new(1 << 20, 1);
 //! arena.mutate(|mc| {
 //!     let pair = Pair::new(mc, Value::NULL, Value::NULL).unwrap();
@@ -129,7 +168,9 @@
 //!
 //! ```compile_fail
 //! # use ragwort_common_types::gc::*;
-//! # objects! { kind Kind; struct Pair { car: Value, cdr: Value } struct Node { next: Member<Node> } }
+//! # #[derive(ObjectGroup)] enum Kind<'gc> { Pair(Gc<'gc, Pair>), Node(Gc<'gc, Node>) }
+//! # #[derive(Object)] struct Pair { car: slot::Value, cdr: slot::Value }
+//! # #[derive(Object)] struct Node { next: slot::Member<Node> }
 //! # let mut arena = Arena::new(1 << 20, 1);
 //! arena.mutate(|mc| {
 //!     let node = Node::new(mc, None).unwrap();
@@ -141,7 +182,8 @@
 //!
 //! ```compile_fail
 //! # use ragwort_common_types::gc::*;
-//! # objects! { kind Kind; struct Pair { car: Value, cdr: Value } }
+//! # #[derive(ObjectGroup)] enum Kind<'gc> { Pair(Gc<'gc, Pair>) }
+//! # #[derive(Object)] struct Pair { car: slot::Value, cdr: slot::Value }
 //! const CAR_AS_WORD: Field<Pair, slot::u64> = Field::new(0);
 //! # let mut arena = Arena::new(1 << 20, 1);
 //! arena.mutate(|mc| {
@@ -154,7 +196,12 @@
 //!
 //! ```compile_fail
 //! # use ragwort_common_types::gc::*;
-//! objects! { kind Kind; struct Buffer { len: u64 } items u64 }
+//! # #[derive(ObjectGroup)] enum Kind<'gc> { Buffer(Gc<'gc, Buffer>) }
+//! #[derive(Object)]
+//! #[items(u64)]
+//! struct Buffer {
+//!     len: u64,
+//! }
 //! ```
 
 use std::any::{Any, TypeId};
@@ -186,7 +233,7 @@ pub use frozen::FrozenRef;
 use budget::Budget;
 pub use budget::Charge;
 use raw::Raw;
-pub use ragwort_common_derive::objects;
+pub use ragwort_common_derive::{Object, ObjectGroup};
 use root::{ROOT_COST, RootRecord};
 use root::RootTable;
 pub use root::{ForeignRoot, Handle, Kept, Root, ValueRoot, WeakHandle};
@@ -370,7 +417,7 @@ impl slot::Described for Boxed {
     const ITEMS: Option<slot::FieldType> = None;
 }
 
-/// First type ID available to downstream `objects!` groups (lower IDs are reserved for `ragwort-common-types`).
+/// First type ID available to downstream object groups (lower IDs are reserved for `ragwort-common-types`).
 #[doc(hidden)]
 pub const FIRST_TYPE: u16 = crate::objects::Data::END;
 /// Header layout: low 16 bits = type ID, bit 16 = `FORWARDED`, bits 17 to 31 = a field of the object, upper 32 bits = item count, or
@@ -512,7 +559,7 @@ pub struct Desc {
     /// Whether the header's upper 32 bits are an index in the host's list if its lower field has the bit [`INDEXED`].
     pub indexed: bool,
     pub items: Items,
-    /// Optional fixed type ID (assigned by `objects!` for constant-time type checks; otherwise assigned dynamically per arena).
+    /// Optional fixed type ID (assigned by an [`ObjectGroup`](derive@ObjectGroup) for constant-time type checks; otherwise assigned dynamically per arena).
     pub number: Option<u16>,
     /// Cached flag indicating whether instances require GC tracing (kept in sync by builders; avoids ~4% marking overhead).
     traces: bool,
@@ -665,6 +712,13 @@ impl Desc {
 /// Arena-allocated GC object type. Safe to implement: a wrong `DESC` can only produce wrong results, never UB.
 pub trait Object: 'static {
     const DESC: Desc;
+}
+
+/// A type with a number from its group. `#[derive(ObjectGroup)]` implements it for each type that the group's enum lists.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(message = "no object group lists `{Self}`", note = "add it to the enum with `#[derive(ObjectGroup)]`")]
+pub trait InGroup {
+    const NUMBER: u16;
 }
 
 /// Tagged 64-bit value: fixnum (`n << 1`), inline flonum, object `(index, type)`, inline string, cursor, or constant.
@@ -880,7 +934,7 @@ impl<'gc> Value<'gc> {
         }
     }
 
-    /// Extracts `(type_id, object_index)` if `self` is an object reference (used by `objects!` enums).
+    /// Extracts `(type_id, object_index)` if `self` is an object reference (used by the enums of object groups).
     #[doc(hidden)]
     #[inline]
     pub fn object_parts(self) -> Option<(u16, u32)> {
@@ -1024,7 +1078,7 @@ impl<'gc, T: Object> Gc<'gc, T> {
         Self { index, _marker: PhantomData }
     }
 
-    /// Unchecked constructor from a region index (used by `objects!` enums after tag dispatch).
+    /// Unchecked constructor from a region index (used by the enums of object groups after tag dispatch).
     #[doc(hidden)]
     pub const fn forge(index: u32) -> Self {
         Self::new(index)
@@ -1145,7 +1199,7 @@ fn wrong_target(index: u32, ty: u16) -> ! {
     panic!("object {index} isn't of type {ty}, which the field it was read from declares")
 }
 
-/// Typed field handle generated by `objects!`; mismatched slot kinds fail at compile time.
+/// Typed field handle generated by `#[derive(Object)]`; mismatched slot kinds fail at compile time.
 pub struct Field<T, S> {
     index: usize,
     _marker: PhantomData<fn() -> (T, S)>,
@@ -2839,7 +2893,7 @@ pub struct Mutation<'gc> {
 }
 
 impl<'gc> Mutation<'gc> {
-    /// Allocates a `T` whose fields hold the words in `fields`. `objects!` constructors call it.
+    /// Allocates a `T` whose fields hold the words in `fields`. The constructors of `#[derive(Object)]` call it.
     #[doc(hidden)]
     #[inline]
     pub fn alloc<T: Object, const N: usize>(&self, fields: [u64; N]) -> Result<Gc<'gc, T>, OutOfMemory> {
@@ -3428,7 +3482,7 @@ impl<'a> Heap<'a> {
             match slot.get() {
                 None => slot.set(Some(desc)),
                 Some(registered) if registered.type_id == desc.type_id => {}
-                Some(_) => panic!("two types have type number {ty}: declare one objects! group `after` the other"),
+                Some(_) => panic!("two types have type number {ty}: start one object group at the `END` of the other"),
             }
             meta.low.set(meta.low.get().max(ty + 1));
             ty

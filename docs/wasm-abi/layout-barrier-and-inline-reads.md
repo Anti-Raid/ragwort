@@ -4,7 +4,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 ### 4.6 Layout constants and stamp
 
-Compiled code and the host read objects without calling the runtime by constants that all three share: the module `ragwort_wasm_layout`, which the runtime and `ragwort-wasm-inline` are built with, and the layout JSON below, from which `ragwort-wasm-engine` generates its constants at build time. The constants come from the declarations they describe (`objects!` layouts, the value encoding, the page records, the windows), and the runtime asserts the window offsets against its own structs when it is built for wasm32. Nothing reads a layout fact at run time and no fact is optional, so a fast path always reads memory.
+Compiled code and the host read objects without calling the runtime by constants that all three share: the module `ragwort_wasm_layout`, which the runtime and `ragwort-wasm-inline` are built with, and the layout JSON below, from which `ragwort-wasm-engine` generates its constants at build time. The constants come from the declarations they describe (object layouts, the value encoding, the page records, the windows), and the runtime asserts the window offsets against its own structs when it is built for wasm32. Nothing reads a layout fact at run time and no fact is optional, so a fast path always reads memory.
 
 **Stamp.** `ragwort_wasm_layout::stamp()` is the FNV-1a hash of every fact in `ragwort_wasm_layout::facts()`: each fact's name, a zero byte, and its value as a little-endian `i128`. The facts are the value encoding and the constant values, the kind numbers and the kind of every immediate class, type number and constant id, the header layout, one hash over the described objects and one over the records (names, positions and types of every field), the flat string counts, the page-record facts of the barrier (4.7), the statuses and the last-error word (section 2), the host-call statuses (4.9), the limits of the cells of the inline table reads (4.12), the bits of the compiler options (4.20), the support module's functions and their count (4.15), the units of work in a unit of fuel (`work_per_fuel`), and the hash of the intrinsics' names, numbers and other traits (4.8). `gc_layout_stamp()` returns the runtime's. There is one stamp and no versioning: any changed fact changes it, and the ABI is not stable across builds.
 
@@ -13,7 +13,7 @@ Compiled code and the host read objects without calling the runtime by constants
 
 **JSON.** `scripts/build-wasm-gc.sh` also writes every fact to `assets/ragwort_wasm_gc.layout.json`, for a host or compiler that cannot use the Rust crates, such as one in JavaScript. It is one object: `format` (`4`, the shape of the file), `stamp`, `objects`, `records`, and then one key per fact.
 
-**Objects.** `objects` describes every type of heap object that a host or compiled code reads, with all of its fields. The descriptions come from the `objects!` declarations.
+**Objects.** `objects` describes every type of heap object that a host or compiled code reads, with all of its fields. The descriptions come from the `#[derive(Object)]` declarations.
 
 ```json
 "struct": {

@@ -1,14 +1,20 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::gc::{Arena, StepError, objects};
+use crate::gc::{Arena, ObjectGroup, StepError};
 
-objects! {
-    kind Types;
-    /// A symbol whose name is a number. It stores the hash of its name.
-    struct Sym { n: i64, hash: u64 }
-    struct Pair { car: Value, cdr: Value }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Types<'gc> {
+    Sym(Gc<'gc, Sym>),
+    Pair(Gc<'gc, Pair>),
 }
+
+/// A symbol whose name is a number. It stores the hash of its name.
+#[derive(Object)]
+struct Sym { n: i64, hash: u64 }
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
 
 fn churn(mc: &Mutation<'_>) {
     for _ in 0..200_000 {

@@ -1,10 +1,16 @@
 use super::*;
 
-objects! {
-    kind Kind;
-    struct Node { n: i64, next: Member<Node> }
-    struct Watch { target: Weak<Node> }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Node(Gc<'gc, Node>),
+    Watch(Gc<'gc, Watch>),
 }
+
+#[derive(Object)]
+struct Node { n: i64, next: slot::Member<Node> }
+
+#[derive(Object)]
+struct Watch { target: slot::Weak<Node> }
 
 #[test]
 fn roots_keep_objects_across_collections_and_moves() {

@@ -6,17 +6,45 @@ use std::time::{Duration, Instant};
 
 use ragwort_common_types::gc::*;
 
-objects! {
-    kind Kind;
-    struct Node { n: u64, next: Member<Node> }
-    struct Pair { car: Value, cdr: Value }
-    struct Vector {} items Value
-    struct Holder { target: Weak<Node>, next: Member<Holder> }
-    struct Table {} items Ephemeron
-    struct HostBox { data: Host<u64> }
-    struct Nodes {} items Member<Node>
-    struct Weaks {} items Weak<Node>
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Node(Gc<'gc, Node>),
+    Pair(Gc<'gc, Pair>),
+    Vector(Gc<'gc, Vector>),
+    Holder(Gc<'gc, Holder>),
+    Table(Gc<'gc, Table>),
+    HostBox(Gc<'gc, HostBox>),
+    Nodes(Gc<'gc, Nodes>),
+    Weaks(Gc<'gc, Weaks>),
 }
+
+#[derive(Object)]
+struct Node { n: u64, next: slot::Member<Node> }
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
+
+#[derive(Object)]
+#[items(slot::Value)]
+struct Vector;
+
+#[derive(Object)]
+struct Holder { target: slot::Weak<Node>, next: slot::Member<Holder> }
+
+#[derive(Object)]
+#[items(slot::Ephemeron)]
+struct Table;
+
+#[derive(Object)]
+struct HostBox { data: slot::Host<u64> }
+
+#[derive(Object)]
+#[items(slot::Member<Node>)]
+struct Nodes;
+
+#[derive(Object)]
+#[items(slot::Weak<Node>)]
+struct Weaks;
 
 fn fixnum<'gc>(n: i64) -> Value<'gc> {
     Value::fixnum(n).expect("fixnum")

@@ -2,19 +2,45 @@ use std::rc::Rc;
 
 use super::*;
 
-objects! {
-    kind Kind;
-    struct Pair { car: Value, cdr: Value }
-    struct Node { n: u64, next: Member<Node> }
-    struct Vector {} items Value
-    struct Boxed { data: Host<String> }
-    struct Counter { count: Host<i32> }
-    /// Holds a weak reference to a node, and a link to the next holder.
-    struct Holder { target: Weak<Node>, next: Member<Holder> }
-    struct Table {} items Ephemeron
-    /// Field 0 is a value. Fields 1 and 2 hold an ephemeron.
-    struct Cached { n: Value, cache: Ephemeron }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Pair(Gc<'gc, Pair>),
+    Node(Gc<'gc, Node>),
+    Vector(Gc<'gc, Vector>),
+    Boxed(Gc<'gc, Boxed>),
+    Counter(Gc<'gc, Counter>),
+    Holder(Gc<'gc, Holder>),
+    Table(Gc<'gc, Table>),
+    Cached(Gc<'gc, Cached>),
 }
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
+
+#[derive(Object)]
+struct Node { n: u64, next: slot::Member<Node> }
+
+#[derive(Object)]
+#[items(slot::Value)]
+struct Vector;
+
+#[derive(Object)]
+struct Boxed { data: slot::Host<String> }
+
+#[derive(Object)]
+struct Counter { count: slot::Host<i32> }
+
+/// Holds a weak reference to a node, and a link to the next holder.
+#[derive(Object)]
+struct Holder { target: slot::Weak<Node>, next: slot::Member<Holder> }
+
+#[derive(Object)]
+#[items(slot::Ephemeron)]
+struct Table;
+
+/// Field 0 is a value. Fields 1 and 2 hold an ephemeron.
+#[derive(Object)]
+struct Cached { n: slot::Value, cache: slot::Ephemeron }
 
 /// Builds a list of the fixnums `0..n` in root 0, with the last number first.
 fn build(arena: &mut Arena, n: i64) {

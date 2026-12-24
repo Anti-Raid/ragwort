@@ -1,11 +1,20 @@
 use super::*;
 
-objects! {
-    kind Kind;
-    struct Pair { car: Value, cdr: Value }
-    struct Owner { text: Host<String> }
-    struct Bytes { data: Frozen<Box<[u8]>> }
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Pair(Gc<'gc, Pair>),
+    Owner(Gc<'gc, Owner>),
+    Bytes(Gc<'gc, Bytes>),
 }
+
+#[derive(Object)]
+struct Pair { car: slot::Value, cdr: slot::Value }
+
+#[derive(Object)]
+struct Owner { text: slot::Host<String> }
+
+#[derive(Object)]
+struct Bytes { data: slot::Frozen<Box<[u8]>> }
 
 fn pair<'gc>(mc: &Mutation<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> Result<Value<'gc>, OutOfMemory> {
     Ok(Value::object(mc, Pair::new(mc, car, cdr)?))

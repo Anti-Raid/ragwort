@@ -15,26 +15,46 @@ use std::marker::PhantomData;
 
 use crate::gc::raw::Raw;
 use crate::gc::slot;
-use crate::gc::{Desc, Gc, Items, Mutation, Object, OutOfMemory, Slots, Value};
+use crate::gc::{Desc, Gc, Items, Mutation, Object, ObjectGroup, OutOfMemory, Slots, Value};
 
 #[cfg(test)]
 #[path = "tests/table.rs"]
 mod tests;
 
-crate::gc::objects! {
-    /// Built-in collector containers.
-    pub kind Containers at 2;
-
-    /// Table header referencing the probe-key array (`keys`) and entry array (`buf`).
-    /// `used` counts non-empty slots (including tombstones); for identity tables, `epoch`
-    /// records the evacuation count at the last rehash.
-    pub struct TableHead { keys: Member<Keys>, buf: Value, used: u64, epoch: u64 }
-    /// Probe keys (`hash | 1`); `0` marks an unused slot.
-    pub struct Keys {} items u64
-    /// Strong table entries as `(key, value)` pairs; unused/removed slots hold `Value::BROKEN`.
-    pub struct Pairs {} items Value
-    pub struct EphemeronPairs {} items Ephemeron
+/// Built-in collector containers.
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+#[group(base = 2)]
+pub enum Containers<'gc> {
+    TableHead(Gc<'gc, TableHead>),
+    Keys(Gc<'gc, Keys>),
+    Pairs(Gc<'gc, Pairs>),
+    EphemeronPairs(Gc<'gc, EphemeronPairs>),
 }
+
+/// Table header referencing the probe-key array (`keys`) and entry array (`buf`).
+/// `used` counts non-empty slots (including tombstones); for identity tables, `epoch`
+/// records the evacuation count at the last rehash.
+#[derive(Object)]
+pub struct TableHead {
+    keys: slot::Member<Keys>,
+    buf: slot::Value,
+    used: u64,
+    epoch: u64,
+}
+
+/// Probe keys (`hash | 1`); `0` marks an unused slot.
+#[derive(Object)]
+#[items(u64)]
+pub struct Keys;
+
+/// Strong table entries as `(key, value)` pairs; unused/removed slots hold `Value::BROKEN`.
+#[derive(Object)]
+#[items(slot::Value)]
+pub struct Pairs;
+
+#[derive(Object)]
+#[items(slot::Ephemeron)]
+pub struct EphemeronPairs;
 
 /// Minimum slot count once a table allocates its backing arrays.
 const MIN_SLOTS: usize = 8;

@@ -5,14 +5,21 @@ use crate::gc::raw::Raw;
 use crate::string::{Str, Strings, concat, display, equal, equal_str, from_str, hash, len, substring};
 use crate::gc::table::{Ephemerons, Strong, TableHead, WeakObjects};
 
-objects! {
-    kind Kind;
-
-    /// Item `i` holds `id + i`, and element `i` of the frozen data holds `5 * id + i`. So a payload that was moved wrongly or overwritten
-    /// is detected.
-    struct Obj { id: i64, next: Member<Obj>, owned: Host<u64>, cache: Weak<Obj>, data: Frozen<Box<[u64]>>, text: Value } items u64
-    struct Holder {} items Member<Obj>
+#[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
+enum Kind<'gc> {
+    Obj(Gc<'gc, Obj>),
+    Holder(Gc<'gc, Holder>),
 }
+
+/// Item `i` holds `id + i`, and element `i` of the frozen data holds `5 * id + i`. So a payload that was moved wrongly or overwritten
+/// is detected.
+#[derive(Object)]
+#[items(u64)]
+struct Obj { id: i64, next: slot::Member<Obj>, owned: slot::Host<u64>, cache: slot::Weak<Obj>, data: slot::Frozen<Box<[u64]>>, text: slot::Value }
+
+#[derive(Object)]
+#[items(slot::Member<Obj>)]
+struct Holder;
 
 const SLOTS: usize = 16;
 /// The number of roots. Root 0 holds the slots. Roots 1 to 3 hold the ephemeron table, the weak-object table and the strong table. Root 4 holds the
