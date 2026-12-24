@@ -1,5 +1,5 @@
 //! Procedural macros for `ragwort_common_types`: `objects!`, which declares `ragwort_common_types::gc` object
-//! types, `named!`, which declares enums of named built-ins, and `#[derive(Wire)]`. The code they
+//! types, and `named!`, which declares enums of named built-ins. The code they
 //! generate is safe Rust.
 //!
 //! `#[derive(Intrinsics)]` declares the intrinsics of `ragwort_common_intrinsics`. `#[derive(BuiltinStruct)]` is for `ragwort_common_core`, which
@@ -9,7 +9,6 @@ mod builtin;
 mod intrinsics;
 mod named;
 mod objects;
-mod wire;
 
 /// Declares a group of `ragwort_common_types::gc` object types, with typed fields and an enum over the
 /// group. See the docs of that module for the syntax and the generated code.
@@ -44,15 +43,6 @@ pub fn objects(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn named(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     named::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
-}
-
-/// Implements `ragwort_common_types::wire::Wire` for a struct or an enum whose fields all implement it.
-/// The fields are written in order. For an enum, the index of the variant is written first.
-/// `SHAPE` is computed from the names and types of the fields and variants, so it changes when
-/// they change.
-#[proc_macro_derive(Wire)]
-pub fn wire(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    wire::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Implements `ragwort_common_core::Group` for an enum of operations. See the docs of that trait for the syntax and the

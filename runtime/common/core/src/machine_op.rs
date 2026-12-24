@@ -1,7 +1,7 @@
 //! Operations that read or change the state of the running task, or that need the back end's view of its code. See
 //! [`MachineOp`].
 
-use ragwort_common_types::{Wire, named};
+use ragwort_common_types::named;
 
 use crate::arity::ExpectedArity;
 use crate::Traits;
@@ -13,7 +13,7 @@ named! {
     /// The compiler knows only the name, arity and [`Traits`] of each. It has no rules for them and never folds them.
     #[repr(u8)]
     #[data(Declared)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Wire)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum MachineOp {
         /// `(mark-value key default)`: retrieves the value of the closest continuation mark associated
         /// with `key` in the running task's continuation, or returns `default` if no such mark exists.

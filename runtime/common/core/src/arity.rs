@@ -3,9 +3,7 @@
 
 use std::fmt;
 
-use ragwort_common_types::Wire;
 use ragwort_common_types::gc::WINDOW;
-use ragwort_common_types::wire::{Malformed, Reader, Writer, shape_of};
 
 use crate::Fault;
 
@@ -67,45 +65,6 @@ impl fmt::Display for ExpectedArity {
                 }
             }
         }
-    }
-}
-
-impl Wire for ExpectedArity {
-    const SHAPE: u64 = shape_of("ExpectedArity Exactly Range AtLeast Even OneOf");
-
-    fn write(&self, out: &mut Writer) {
-        match *self {
-            ExpectedArity::Exactly(count) => {
-                out.u8(0);
-                count.write(out);
-            }
-            ExpectedArity::Range { min, max } => {
-                out.u8(1);
-                min.write(out);
-                max.write(out);
-            }
-            ExpectedArity::AtLeast(min) => {
-                out.u8(2);
-                min.write(out);
-            }
-            ExpectedArity::Even => out.u8(3),
-            ExpectedArity::OneOf { counts, at_least } => {
-                out.u8(4);
-                counts.write(out);
-                at_least.write(out);
-            }
-        }
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        Ok(match input.u8()? {
-            0 => ExpectedArity::Exactly(Wire::read(input)?),
-            1 => ExpectedArity::Range { min: Wire::read(input)?, max: Wire::read(input)? },
-            2 => ExpectedArity::AtLeast(Wire::read(input)?),
-            3 => ExpectedArity::Even,
-            4 => ExpectedArity::OneOf { counts: Wire::read(input)?, at_least: Wire::read(input)? },
-            _ => return Err(Malformed),
-        })
     }
 }
 

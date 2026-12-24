@@ -6,8 +6,7 @@
 extern crate self as ragwort_common_types;
 
 pub use gc::Error;
-pub use ragwort_common_derive::{Wire, named};
-pub use wire::Wire;
+pub use ragwort_common_derive::named;
 
 /// The error for a name that no variant of an enum has. The `FromStr` implementation that [`named!`] generates returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,4 +29,3 @@ pub mod symbol;
 pub mod syntax;
 pub mod table;
 pub mod vector;
-pub mod wire;

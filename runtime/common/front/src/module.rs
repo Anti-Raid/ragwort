@@ -16,9 +16,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::hash::{HashMap, HashSet};
 
-use ragwort_common_types::Wire;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
-use ragwort_common_types::wire::{Malformed, Reader, Writer, shape_of};
 use ragwort_common_types::string::{Strings, chars, to_string};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::syntax::SyntaxSpan;
@@ -57,7 +55,7 @@ pub struct Interface {
 }
 
 /// Re-export forwarded from another module stored in `holder` under its original export `name`.
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Forward {
     pub holder: u32,
     pub name: Box<str>,
@@ -92,90 +90,8 @@ impl Interface {
     }
 }
 
-/// Writes `exports` sorted by name.
-fn write_exports(exports: &HashMap<Box<str>, Export>, out: &mut Writer) {
-    let mut exports: Vec<(&Box<str>, &Export)> = exports.iter().collect();
-    exports.sort_by_key(|&(name, _)| name);
-    out.length(exports.len());
-    for (name, export) in exports {
-        name.write(out);
-        export.write(out);
-    }
-}
-
-fn read_exports(input: &mut Reader<'_>) -> Result<HashMap<Box<str>, Export>, Malformed> {
-    let mut exports = HashMap::default();
-    for _ in 0..input.length()? {
-        let name = Box::<str>::read(input)?;
-        exports.insert(name, read_export(input)?);
-    }
-    Ok(exports)
-}
-
-/// Reads an export. A template that is not well formed is dropped, so an expansion never checks it.
-fn read_export(input: &mut Reader<'_>) -> Result<Export, Malformed> {
-    let mut export = Export::read(input)?;
-    if export.inline.as_ref().is_some_and(|inline| !inline.is_valid()) {
-        export.inline = None;
-    }
-    Ok(export)
-}
-
-/// Serializes module exports sorted lexicographically by export name.
-impl Wire for Interface {
-    const SHAPE: u64 = shape_of("Interface with locals, forwards, hidden and named");
-
-    fn write(&self, out: &mut Writer) {
-        write_exports(&self.exports, out);
-        write_exports(&self.locals, out);
-        let mut forwards: Vec<(&Box<str>, &Forward)> = self.forwards.iter().collect();
-        forwards.sort_by_key(|&(name, _)| name);
-        out.length(forwards.len());
-        for (name, forward) in forwards {
-            name.write(out);
-            forward.write(out);
-        }
-        let mut hidden: Vec<(&u32, &(Box<str>, Export))> = self.hidden.iter().collect();
-        hidden.sort_by_key(|&(slot, _)| slot);
-        out.length(hidden.len());
-        for (&slot, (name, export)) in hidden {
-            out.u32(slot);
-            name.write(out);
-            export.write(out);
-        }
-        let mut named: Vec<(&u32, &Box<str>)> = self.named.iter().collect();
-        named.sort_by_key(|&(slot, _)| slot);
-        out.length(named.len());
-        for (&slot, name) in named {
-            out.u32(slot);
-            name.write(out);
-        }
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        let (exports, locals) = (read_exports(input)?, read_exports(input)?);
-        let mut forwards = HashMap::default();
-        for _ in 0..input.length()? {
-            let name = Box::<str>::read(input)?;
-            forwards.insert(name, Forward::read(input)?);
-        }
-        let mut hidden = HashMap::default();
-        for _ in 0..input.length()? {
-            let slot = input.u32()?;
-            let name = Box::<str>::read(input)?;
-            hidden.insert(slot, (name, read_export(input)?));
-        }
-        let mut named = HashMap::default();
-        for _ in 0..input.length()? {
-            let slot = input.u32()?;
-            named.insert(slot, Box::<str>::read(input)?);
-        }
-        Ok(Self { exports, locals, forwards, hidden, named })
-    }
-}
-
 /// Describes an exported module variable and its inlining/structure metadata.
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Export {
     pub slot: u32,
     /// Indicates whether this variable is mutated within the defining module, requiring dynamic reads via `module-ref`.
@@ -193,7 +109,7 @@ pub struct Export {
 }
 
 /// Field descriptor of an exported struct type. Private fields are accessible via `p.x` only within the defining module.
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: Box<str>,
     pub mutable: bool,
@@ -206,7 +122,7 @@ pub struct Field {
 }
 
 /// The structural definition and capabilities of an exported struct type.
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDef {
     /// The module slot index holding the struct type descriptor object.
     pub kind: u32,

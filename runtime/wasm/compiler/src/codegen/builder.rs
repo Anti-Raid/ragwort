@@ -22,7 +22,7 @@ use wasm_encoder::{
 use super::flow::{Flow, Resume, Stop, UNREACHED};
 use super::known::Known;
 use super::{
-    Constant, Constants, FIRST_OWN, INIT_TYPE, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
+    Constants, FIRST_OWN, INIT_TYPE, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
     catch_function, check, check_function, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::Convention;
@@ -46,8 +46,6 @@ pub struct Linked {
 /// One form of a [`Linked`] module.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkedForm {
-    /// The constants of the form's program vector, as [`super::Compiled::constants`].
-    pub constants: Vec<Constant>,
     /// The table slot of the form's body, from the module's table base.
     pub root: u32,
     /// As [`super::Compiled::slots`].
@@ -92,8 +90,6 @@ pub struct Builder {
     typed_imports: u32,
     /// Number of typed host function types declared after `INIT_TYPE`.
     typed_types: u32,
-    /// Whether the constants are taken as they are, for code that runs in the arena that compiled it. See [`Builder::live`].
-    live: bool,
     /// The module's setup function, which every form's `init` calls, counted from the first own function. The first form
     /// writes it.
     setup: Option<u32>,
@@ -127,18 +123,10 @@ impl Builder {
             typed_hosts: HashMap::new(),
             typed_imports: 0,
             typed_types: 0,
-            live: false,
             setup: None,
             raise: None,
             helpers: BTreeMap::new(),
         }
-    }
-
-    /// Returns a builder whose forms run in the arena that compiles them, such as code that a compile inside the runtime makes.
-    /// Their constants are the values that the code quotes, as they are: [`Constant::Live`](crate::codegen::Constant::Live) in the
-    /// list, so any value can be one, and the loader puts the values themselves into the program vector.
-    pub fn live() -> Builder {
-        Builder { live: true, ..Builder::new() }
     }
 
     /// Returns the number of forms added so far.
@@ -164,8 +152,8 @@ impl Builder {
         self.code.byte_len().saturating_add(table).saturating_add(items.saturating_mul(HELD_PER_ITEM))
     }
 
-    /// Adds `program` as the next form, whose `init` is exported as `init`. Returns the form and the value of each of its
-    /// constants, in the order of [`LinkedForm::constants`]. A compile that fails leaves the builder as it was.
+    /// Adds `program` as the next form, whose `init` is exported as `init`. Returns the form and its constants, as
+    /// [`super::Compiled::constants`]. A compile that fails leaves the builder as it was.
     pub fn add<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, init: &str) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
         self.add_with_hosts(mc, program, &ir::Origins::default(), init, &[], false)
     }
@@ -424,7 +412,7 @@ impl Builder {
         if let Some(ty) = raise_type {
             declared.push(ty);
         }
-        let mut constants = Constants::new(self.live);
+        let mut constants = Constants::default();
         for (index, function) in program.functions.iter().enumerate() {
             if !function.takes_none && function.more.is_empty() {
                 plan.clauses.push(None);
@@ -594,7 +582,7 @@ impl Builder {
         self.table.extend(table);
         self.exports.export(init, ExportKind::Func, first_own);
         let table_size = next_slot - taken.table;
-        let form = LinkedForm { constants: constants.list, root: taken.table + count - 1, slots, cells, table_size, init: init.to_string() };
+        let form = LinkedForm { root: taken.table + count - 1, slots, cells, table_size, init: init.to_string() };
         self.forms.push(form.clone());
         self.taken = Taken {
             functions: next_function - (FIRST_OWN + self.typed_imports),

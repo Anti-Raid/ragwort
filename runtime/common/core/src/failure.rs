@@ -1,11 +1,10 @@
 //! Fault and operation metadata attached to a [`Condition`](crate::objects::Condition).
 
-use ragwort_common_types::Wire;
 
 use crate::{Fault, MachineOp};
 
 /// A built-in operation that can raise a fault.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     /// The intrinsic of this number. Its name and arity come from the back end, through
     /// [`CodeInfo`](crate::report::CodeInfo).
@@ -21,7 +20,7 @@ pub enum Operation {
 }
 
 /// Fault kind and optional blaming operation stored in a [`Condition`](crate::objects::Condition).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub fault: Fault,
     pub operation: Option<Operation>,

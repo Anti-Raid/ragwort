@@ -227,31 +227,6 @@ impl<'gc> SyntaxScope<'gc> {
     }
 }
 
-/// An object that syntax nodes are made of, other than a node: a scope that [`SyntaxScope::new`] made, a source, a context, an
-/// origin or metadata. [`SyntaxPart::of`] tells them apart by the type number alone.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SyntaxPart<'gc> {
-    Scope(SyntaxScope<'gc>),
-    Source(SyntaxSource<'gc>),
-    Context(SyntaxContext<'gc>),
-    Origin(SyntaxOrigin<'gc>),
-    Meta(SyntaxMeta<'gc>),
-}
-
-impl<'gc> SyntaxPart<'gc> {
-    #[inline]
-    pub fn of(value: Value<'gc>) -> Option<Self> {
-        Some(match Data::of(value)? {
-            Data::SyntaxScope(_) => Self::Scope(SyntaxScope(value)),
-            Data::SyntaxSource(source) => Self::Source(SyntaxSource(source)),
-            Data::SyntaxContext(context) => Self::Context(SyntaxContext(context)),
-            Data::SyntaxOrigin(origin) => Self::Origin(SyntaxOrigin(origin)),
-            Data::SyntaxMeta(meta) => Self::Meta(SyntaxMeta(meta)),
-            _ => return None,
-        })
-    }
-}
-
 /// An identifier's scopes. Each scope appears once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SyntaxContext<'gc>(Gc<'gc, objects::SyntaxContext>);

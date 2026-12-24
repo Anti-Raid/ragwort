@@ -8,12 +8,12 @@
 //! Racket), exception handling, `dynamic-wind` unwind/rewind trampolines, and coroutine resumption and
 //! yielding.
 
-use ragwort_common_types::{Wire, named};
+use ragwort_common_types::named;
 
 
 named! {
     #[repr(u16)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Request {
         /// `(apply f x ... list)`: invokes `f` with positional arguments `x ...` followed by the unpacked
         /// elements of `list`. Elements are bound to fixed parameters with any remaining elements collected

@@ -9,31 +9,17 @@
 //! `call` (see `known`). What this round cannot compile fails with [`CompileError::NotYet`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir, module};
 use ragwort_common_front::{Lowered, Made};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
-use ragwort_common_types::gc::{Gc, Mutation, Value};
-use ragwort_common_types::kind::Basic;
+use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{OBJECT_TAG, TAG_MASK};
-use ragwort_common_types::num::{BigFields, ComplexFields, Numbers, RatioFields};
-use ragwort_common_types::pair::Pair;
-use ragwort_common_types::string::{self, Strings};
-use ragwort_common_types::symbol::{Keyword, Symbol};
-use ragwort_common_types::syntax::{Syntax, SyntaxPart, SyntaxSpan};
-use ragwort_common_types::Wire;
-use ragwort_common_types::wire::Writer;
-use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::{AnyVector, Vector, Vectors};
 use ragwort_common_core::{Fault, Request};
-use ragwort_common_core::objects::{
-    self, BoxFields, Common, ConditionFields, EphemeronTableFields, ModuleFields, StringBuilderFields, StructFields, StructTypeFields,
-    SyntaxPatternFields, SyntaxTemplateFields, WeakRefFields,
-};
-use ragwort_common_core::structs::{Structs, TypeFlags};
 use ragwort_wasm_inline::{Import, MAX_SHARED_VALUES};
 use ragwort_wasm_layout::objects::{WasmClauses, WasmClausesFields};
 use ragwort_wasm_layout::{PARAMS_MAX, RECORD_HEADER_SLOTS, WINDOW_FRAME, WINDOW_SP};
@@ -173,11 +159,11 @@ impl Extra {
 
 /// A module of compiled code and what a host needs to load it. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Compiled {
+pub struct Compiled<'gc> {
     /// The module's bytes.
     pub bytes: Vec<u8>,
     /// The constants that the program vector holds from item `PROGRAM_CONSTANTS`, in order.
-    pub constants: Vec<Constant>,
+    pub constants: Vec<Value<'gc>>,
     /// The funcref-table slots that the module fills from its table base.
     pub table_size: u32,
     /// The table slot, from the table base, of the program's body: a procedure of no arguments.
@@ -191,131 +177,15 @@ pub struct Compiled {
     pub init: Option<u32>,
 }
 
-/// A constant that the loader makes in the runtime. Parts that are other constants come earlier in the list.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Constant {
-    String(String),
-    /// An interned symbol of this name.
-    Symbol(String),
-    /// An uninterned symbol with this name and compiler-side identity `id`.
-    UninternedSymbol { id: u64, name: String },
-    /// An interned keyword (`#:name`).
-    Keyword(String),
-    /// A flonum that does not fit in a value word.
-    Flonum(f64),
-    /// An exact bignum: sign and little-endian `u64` magnitude limbs.
-    BigInt { negative: bool, limbs: Vec<u64> },
-    /// An exact rational (`num / den`).
-    Ratio(Part, Part),
-    /// A complex number (`re + im*i`).
-    Complex(Part, Part),
-    /// A bytevector (mutable or immutable).
-    Bytevector { bytes: Vec<u8>, immutable: bool },
-    Pair(Part, Part),
-    /// An immutable vector.
-    Vector(Vec<Part>),
-    /// A table shape, by its ordered key parts.
-    Shape(Vec<Part>),
-    /// A table (mutable or frozen), by its `(key, value)` entries.
-    Table { entries: Vec<(Part, Part)>, frozen: bool },
-    /// A plain struct type descriptor, identified by compiler-side `id` so forms of a module share one runtime type.
-    StructType {
-        id: u64,
-        name: Part,
-        parent: Part,
-        fields: Vec<Part>,
-        field_flags: Vec<u8>,
-        flags: u32,
-        owner: Part,
-        meta: Part,
-    },
-    /// An enum base type and its variants `(variant_name, field_names, field_flags)`, identified by compiler-side `id`.
-    EnumBase {
-        id: u64,
-        name: Part,
-        variants: Vec<(Part, Vec<Part>, Vec<u8>)>,
-        fold: bool,
-    },
-    /// Variant `index` of enum base type `base`.
-    EnumVariant { base: Part, index: u32 },
-    /// A struct instance of type `kind` with field values `fields`.
-    Struct { kind: Part, fields: Vec<Part> },
-    /// A `case-lambda` clause table: `(rel_func_offset, encoded_arity)` entries in declaration order.
-    Clauses(Vec<(u32, u32)>),
-    /// The variables of the library of this name, which the host registered with the runtime. Code reads them through the
-    /// library's own vector, so it sees later stores. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
-    Module(String),
-    /// A scope of syntax objects. Syntax compares scopes by identity, so all forms of a module share the one of compiler-side `id`.
-    SyntaxScope { id: u64 },
-    /// The metadata of a source without its text: its name, its length and the offsets where its lines start. Shared by `id` as
-    /// a scope is.
-    SyntaxSource { id: u64, name: Option<Vec<u8>>, size: u32, lines: Vec<u32> },
-    /// The scopes of an identifier.
-    SyntaxContext(Vec<Part>),
-    /// A span `start | end << 32` of `source` in an expansion's history, and the origin before it. Each part is `#f` for none.
-    SyntaxOrigin { source: Part, span: u64, parent: Part },
-    /// The kind of syntax, as `SyntaxKind::tag` numbers it, its context and its origin.
-    SyntaxMeta { kind: u32, context: Part, origin: Part },
-    /// A syntax node: its datum, its span of `source`, its metadata, and its binding value.
-    Syntax { datum: Part, source: Part, span: u64, meta: Part, binding: Part },
-    /// The binding value of an identifier bound to variable `key` of a module: `#(name key)` with the module's name, as the
-    /// runtime has no module objects. `free-identifier=?` compares such bindings by their keys.
-    ModuleBinding { module: String, key: Part },
-    /// A value of the arena that compiled the code, which runs there: the loader takes it as it is. See [`Builder::live`].
-    Live,
-    /// A pattern of `syntax-case`: its shape as `Wire` writes it, and its items.
-    SyntaxPattern { shape: Vec<u8>, items: Vec<Part> },
-    /// A template of `syntax`, as a pattern is.
-    SyntaxTemplate { shape: Vec<u8>, items: Vec<Part> },
-    /// A box that holds the constant `value`. Every run of the code shares it, as on the VM.
-    Box(Part),
-    /// A weak reference to the constant `target`, or `None` for one whose object died: it gives `#nil`.
-    WeakRef(Option<Part>),
-    /// An ephemeron table with these keys and values.
-    EphemeronTable(Vec<(Part, Part)>),
-    /// A string builder that holds this text.
-    StringBuilder(String),
-    /// A string buffer that holds this text.
-    StringBuffer(String),
-    /// An error object: its failure as `Wire` writes it, its message, its irritants and its call trace.
-    Condition { failure: Vec<u8>, message: Part, irritants: Part, trace: Part },
-
-}
-
-/// Returns the name of `module`, a string or a symbol.
-fn module_name<'gc>(mc: &Mutation<'gc>, module: ragwort_common_types::gc::Gc<'gc, objects::Module>) -> Result<String, CompileError> {
-    let strings = Strings::new(mc);
-    let name = module.name(mc);
-    if let Some(text) = strings.string(name) {
-        return Ok(string::to_string(&strings, text));
-    }
-    if let Some(symbol) = Symbol::of(name) {
-        return Ok(string::to_string(&strings, symbol.name(mc)));
-    }
-    Err(CompileError::InvalidIrFound("module constant without a symbol or string name"))
-}
-
-/// An item of a pair or vector constant.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Part {
-    /// A value word that needs no object.
-    Bits(u64),
-    /// An earlier constant, by its position in [`Compiled::constants`].
-    Constant(u32),
-}
-
 /// Returns whether `bits` refers to an object.
 pub(crate) fn is_object(bits: u64) -> bool {
     bits & TAG_MASK == OBJECT_TAG
 }
 
-/// The constants of a compile, each made once. Each one costs compile work for itself, its items and its text, so a large
-/// constant counts against the compile's allowance.
+/// The constants of a compile, each listed once. Compiled code runs in the arena that compiled it, so a constant is the value
+/// that the code quotes, whatever it is. Each one costs compile work.
+#[derive(Default)]
 struct Constants<'gc> {
-    /// Whether values are taken as they are, as [`Constant::Live`]. See [`Builder::live`].
-    live: bool,
-    list: Vec<Constant>,
-    /// The value of each constant, in the order of `list`.
     values: Vec<Value<'gc>>,
     index_of: HashMap<u64, u32>,
     /// The site entry of each place that the form describes, by function index and site number. See
@@ -326,10 +196,6 @@ struct Constants<'gc> {
 }
 
 impl<'gc> Constants<'gc> {
-    fn new(live: bool) -> Constants<'gc> {
-        Constants { live, list: Vec::new(), values: Vec::new(), index_of: HashMap::new(), sites: HashMap::new(), entries: HashMap::new() }
-    }
-
     /// Returns the site entry of site `site` in function number `index` of the program, `function`, making it once.
     /// Site 0 gives the entry of the function's definition.
     fn site_entry(&mut self, mc: &Mutation<'gc>, origins: &ir::Origins<'gc>, index: usize, function: &l5::Function<'_, 'gc>, site: u32) -> Result<Value<'gc>, CompileError> {
@@ -350,117 +216,21 @@ impl<'gc> Constants<'gc> {
         Ok(entry)
     }
 
-    /// Returns the position of the object `root` in the list, adding it and its parts first.
-    fn index(&mut self, mc: &Mutation<'gc>, root: Value<'gc>) -> Result<u32, CompileError> {
-        if let Some(found) = self.index_of.get(&root.to_bits()) {
-            return Ok(*found);
-        }
-        if self.live {
-            mc.spend_work(CONSTANT_WORK)?;
-            let position = u32::try_from(self.list.len()).map_err(|_| CompileError::TooManyConstants)?;
-            self.list.push(Constant::Live);
-            self.values.push(root);
-            self.index_of.insert(root.to_bits(), position);
+    /// Returns the position of the object `value` in the list, adding it at its first use.
+    fn index(&mut self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<u32, CompileError> {
+        if let Some(&position) = self.index_of.get(&value.to_bits()) {
             return Ok(position);
         }
-        // Parts go first, with an explicit stack. An entry is opened when its parts are pushed, and added once they are
-        // all in the list. A part that is open is its own ancestor: a cycle. Each cycle is cut at one edge from an object
-        // that the loader can write after making it: that part then refers to a constant later in the list, which the loader
-        // writes once it has made every constant (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18). An object whose constant is made before such a
-        // part exists is made again at the end, so its constant names the part's position.
-        let mut stack = vec![(root, false)];
-        let mut open: HashSet<u64> = HashSet::new();
-        let mut cuts: HashSet<(u64, u64)> = HashSet::new();
-        let mut owners: Vec<u64> = Vec::new();
-        let mut later: Vec<Value<'gc>> = Vec::new();
-        loop {
-            while let Some(&(value, opened)) = stack.last() {
-                let bits = value.to_bits();
-                if self.index_of.contains_key(&bits) {
-                    stack.pop();
-                    continue;
-                }
-                if opened {
-                    let constant = self.constant(mc, value)?;
-                    let position = u32::try_from(self.list.len()).map_err(|_| CompileError::TooManyConstants)?;
-                    self.list.push(constant);
-                    self.values.push(value);
-                    self.index_of.insert(bits, position);
-                    open.remove(&bits);
-                    stack.pop();
-                    continue;
-                }
-                open.insert(bits);
-                if let Some(top) = stack.last_mut() {
-                    top.1 = true;
-                }
-                mc.spend_work(CONSTANT_WORK)?;
-                let mut unwound = false;
-                for part in parts_of(mc, value)? {
-                    let part_bits = part.to_bits();
-                    if !is_object(part_bits) || self.index_of.contains_key(&part_bits) || cuts.contains(&(bits, part_bits)) {
-                        continue;
-                    }
-                    if !open.contains(&part_bits) {
-                        stack.push((part, false));
-                        continue;
-                    }
-                    if fillable(mc, value, part) {
-                        cuts.insert((bits, part_bits));
-                        owners.push(bits);
-                        continue;
-                    }
-                    // The edge from `value` cannot be written later, so the cycle is cut at the nearest edge of the open path
-                    // from `part` that can. Everything opened after that edge's owner is closed again and comes back later.
-                    let path: Vec<usize> = (0..stack.len()).filter(|&at| stack[at].1).collect();
-                    let from = path.iter().position(|&at| stack[at].0.to_bits() == part_bits).ok_or(CompileError::InvalidIrFound("a cycle's start is not open"))?;
-                    let mut cut = None;
-                    for step in (from..path.len()).rev() {
-                        let owner = stack[path[step]].0;
-                        let child = match path.get(step + 1) {
-                            Some(&next) => stack[next].0,
-                            None => part,
-                        };
-                        if fillable(mc, owner, child) {
-                            cut = Some((path[step], owner, child));
-                            break;
-                        }
-                    }
-                    let Some((at, owner, child)) = cut else {
-                        return Err(CompileError::InvalidIrFound("a cycle through no object that the loader can write"));
-                    };
-                    cuts.insert((owner.to_bits(), child.to_bits()));
-                    owners.push(owner.to_bits());
-                    later.push(child);
-                    for (entry, entry_opened) in stack.drain(at..) {
-                        if entry_opened {
-                            open.remove(&entry.to_bits());
-                        }
-                    }
-                    stack.push((owner, false));
-                    unwound = true;
-                    break;
-                }
-                if unwound {
-                    continue;
-                }
-            }
-            match later.pop() {
-                Some(next) => stack.push((next, false)),
-                None => break,
-            }
-        }
-        // The owners of cut edges are made again: every part has a position now.
-        let mut remade: HashSet<u64> = HashSet::new();
-        for owner in owners {
-            if !remade.insert(owner) {
-                continue;
-            }
-            let position = self.index_of.get(&owner).copied().ok_or(CompileError::InvalidIrFound("a filled constant missing"))?;
-            let value = self.values[position as usize];
-            self.list[position as usize] = self.constant(mc, value)?;
-        }
-        self.index_of.get(&root.to_bits()).copied().ok_or(CompileError::InvalidIrFound("constant root missing after indexing"))
+        mc.spend_work(CONSTANT_WORK)?;
+        self.add(value)
+    }
+
+    /// Adds `value`, which is not in the list yet, and returns its position.
+    fn add(&mut self, value: Value<'gc>) -> Result<u32, CompileError> {
+        let position = u32::try_from(self.values.len()).map_err(|_| CompileError::TooManyConstants)?;
+        self.values.push(value);
+        self.index_of.insert(value.to_bits(), position);
+        Ok(position)
     }
 
     /// Adds a `case-lambda` clause table constant and returns its position in [`Compiled::constants`].
@@ -471,493 +241,13 @@ impl<'gc> Constants<'gc> {
         for (i, &(rel, arity)) in entries.iter().enumerate() {
             items.set(mc, i, u64::from(rel) | (u64::from(arity) << 32));
         }
-        let value = Value::object(mc, clauses);
-        let position = u32::try_from(self.list.len()).map_err(|_| CompileError::TooManyConstants)?;
-        self.list.push(Constant::Clauses(entries.to_vec()));
-        self.values.push(value);
-        self.index_of.insert(value.to_bits(), position);
-        Ok(position)
-    }
-
-    fn part(&self, value: Value<'_>) -> Part {
-        let bits = value.to_bits();
-        if is_object(bits) {
-            // A part not made yet is a cycle's, which the list's end fills: see `Constants::index`.
-            match self.index_of.get(&bits) {
-                Some(&position) => Part::Constant(position),
-                None => Part::Bits(Value::VOID.to_bits()),
-            }
-        } else {
-            Part::Bits(bits)
-        }
-    }
-
-    /// Returns the constant for `value`, whose parts are in the list already.
-    fn constant(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Constant, CompileError> {
-        let none = Part::Bits(Value::FALSE.to_bits());
-        let span = |span: SyntaxSpan<'gc>| (span.source().map_or(none, |source| self.part(source.value(mc))), u64::from(span.start()) | u64::from(span.end()) << 32);
-        Ok(match Object::of(mc, value) {
-            Object::Flonum(double) => Constant::Flonum(double),
-            Object::Number(Numbers::Big(big)) => {
-                let count = big.digits(mc) as usize;
-                mc.spend_work((count as u64).saturating_mul(ITEM_WORK))?;
-                let limbs = big.items(mc).words().iter().take(count).map(|cell| cell.get()).collect();
-                Constant::BigInt { negative: big.negative(mc), limbs }
-            }
-            Object::Number(Numbers::Ratio(ratio)) => Constant::Ratio(self.part(ratio.num(mc)), self.part(ratio.den(mc))),
-            Object::Number(Numbers::Complex(complex)) => Constant::Complex(self.part(complex.re(mc)), self.part(complex.im(mc))),
-            Object::String => {
-                let strings = Strings::new(mc);
-                let string = strings.string(value).ok_or(CompileError::InvalidIrFound("a string constant that is no string"))?;
-                let text = string::to_string(&strings, string);
-                mc.spend_work(text.len() as u64)?;
-                Constant::String(text)
-            }
-            Object::Symbol(symbol) => {
-                let name = string::to_string(&Strings::new(mc), symbol.name(mc));
-                mc.spend_work(name.len() as u64)?;
-                if symbol.is_interned(mc) {
-                    Constant::Symbol(name)
-                } else {
-                    Constant::UninternedSymbol { id: symbol.unique_number(mc).unwrap_or(value.to_bits()), name }
-                }
-            }
-            Object::Keyword(keyword) => {
-                let name = string::to_string(&Strings::new(mc), keyword.symbol(mc).name(mc));
-                mc.spend_work(name.len() as u64)?;
-                Constant::Keyword(name)
-            }
-            Object::Pair(pair) => Constant::Pair(self.part(pair.head(mc)), self.part(pair.tail(mc))),
-            Object::Vector(vector) => {
-                mc.spend_work((vector.len(mc) as u64).saturating_mul(ITEM_WORK))?;
-                let mut items = Vec::with_capacity(vector.len(mc));
-                for index in 0..vector.len(mc) {
-                    let item = vector.get(mc, index).ok_or(CompileError::InvalidIrFound("vector constant item out of bounds"))?;
-                    items.push(self.part(item));
-                }
-                Constant::Vector(items)
-            }
-            Object::ModuleBinding(module, key) => {
-                let name = module_name(mc, module)?;
-                mc.spend_work(name.len() as u64)?;
-                Constant::ModuleBinding { module: name, key: self.part(key) }
-            }
-            Object::Bytevector(bytevector) => {
-                let bytes = bytevector.to_vec(mc);
-                mc.spend_work(bytes.len() as u64)?;
-                Constant::Bytevector { bytes, immutable: Bytevectors::new(mc).mutable(value).is_none() }
-            }
-            Object::Shape(shape) => {
-                let len = shape.len(mc);
-                mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
-                let mut keys = Vec::with_capacity(len);
-                for index in 0..len {
-                    let key = shape.key(mc, index).ok_or(CompileError::InvalidIrFound("table shape key out of bounds"))?;
-                    keys.push(self.part(key));
-                }
-                Constant::Shape(keys)
-            }
-            Object::Table(table) => {
-                let mut entries = Vec::new();
-                for (key, val) in table.entries(mc) {
-                    mc.spend_work(2 * ITEM_WORK)?;
-                    entries.push((self.part(key), self.part(val)));
-                }
-                Constant::Table { entries, frozen: table.is_frozen(mc) }
-            }
-            Object::Clauses(clauses) => {
-                let items = clauses.items(mc);
-                mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-                Constant::Clauses((0..items.len()).map(|index| items.get(index)).map(|packed| (packed as u32, (packed >> 32) as u32)).collect())
-            }
-            Object::Syntax(syntax) => {
-                let (source, span) = span(syntax.span(mc));
-                let meta = syntax.metadata(mc).map_or(none, |meta| self.part(meta.value(mc)));
-                let binding = syntax.binding(mc).map_or(none, |binding| self.part(binding));
-                Constant::Syntax { datum: self.part(syntax.datum(mc)), source, span, meta, binding }
-            }
-            Object::SyntaxPart(SyntaxPart::Scope(_)) => Constant::SyntaxScope { id: value.to_bits() },
-            Object::SyntaxPart(SyntaxPart::Source(source)) => {
-                let lines = source.line_starts(mc).to_vec();
-                let name = source.name(mc).map(|name| name.bytes(mc).to_vec());
-                mc.spend_work((lines.len() + name.as_ref().map_or(0, Vec::len)) as u64)?;
-                let size = u32::try_from(source.byte_len(mc)).map_err(|_| CompileError::TooLarge)?;
-                Constant::SyntaxSource { id: value.to_bits(), name, size, lines }
-            }
-            Object::SyntaxPart(SyntaxPart::Context(context)) => Constant::SyntaxContext(context.scopes(mc).map(|scope| self.part(scope.value())).collect()),
-            Object::SyntaxPart(SyntaxPart::Origin(origin)) => {
-                let (source, span) = span(origin.span(mc));
-                let parent = origin.parent(mc).map_or(none, |parent| self.part(parent.value(mc)));
-                Constant::SyntaxOrigin { source, span, parent }
-            }
-            Object::SyntaxPart(SyntaxPart::Meta(meta)) => {
-                let kind = meta.kind(mc).ok_or(CompileError::InvalidIrFound("syntax metadata of no kind"))?.tag();
-                let context = meta.context(mc).map_or(none, |context| self.part(context.value(mc)));
-                let origin = meta.origin(mc).map_or(none, |origin| self.part(origin.value(mc)));
-                Constant::SyntaxMeta { kind, context, origin }
-            }
-            Object::Common(Common::SyntaxPattern(pattern)) => {
-                let shape = pattern.shape(mc).ok_or(CompileError::InvalidIrFound("a pattern without a shape"))?;
-                let items = pattern.items(mc);
-                Constant::SyntaxPattern { shape: self.wire(mc, &**shape)?, items: (0..items.len()).map(|index| self.part(items.get(index))).collect() }
-            }
-            Object::Common(Common::SyntaxTemplate(template)) => {
-                let shape = template.shape(mc).ok_or(CompileError::InvalidIrFound("a template without a shape"))?;
-                let items = template.items(mc);
-                Constant::SyntaxTemplate { shape: self.wire(mc, &**shape)?, items: (0..items.len()).map(|index| self.part(items.get(index))).collect() }
-            }
-            Object::Common(Common::StructType(st)) => self.struct_type(mc, value, st)?,
-            Object::Common(Common::Struct(inst)) => {
-                let kind = inst.kind(mc).ok_or(CompileError::InvalidIrFound("struct instance missing struct type"))?;
-                let items = inst.items(mc);
-                mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-                Constant::Struct { kind: self.part(Value::object(mc, kind)), fields: (0..items.len()).map(|index| self.part(items.get(index))).collect() }
-            }
-            Object::Common(Common::Module(module)) => {
-                let name = module_name(mc, module)?;
-                mc.spend_work(name.len() as u64)?;
-                Constant::Module(name)
-            }
-            Object::Common(Common::Box(made)) => Constant::Box(self.part(made.value(mc))),
-            Object::Common(Common::WeakRef(weak)) => match weak.target(mc) {
-                (Some(target), _) => Constant::WeakRef(Some(self.part(target))),
-                (None, objects::HELD) => Constant::WeakRef(None),
-                (None, _) => Constant::WeakRef(Some(self.part(weak.value(mc)))),
-            },
-            Object::Common(Common::EphemeronTable(table)) => {
-                let mut entries = Vec::new();
-                if let Some(head) = table.table(mc) {
-                    for (key, entry) in ragwort_common_types::gc::table::Table::<ragwort_common_types::gc::table::Ephemerons>::of(head).entries(mc) {
-                        mc.spend_work(ITEM_WORK)?;
-                        entries.push((self.part(key), self.part(entry)));
-                    }
-                }
-                Constant::EphemeronTable(entries)
-            }
-            Object::Common(Common::StringBuilder(builder)) => {
-                let builders = ragwort_common_core::builder::Builders(mc);
-                let length = builder.written(mc) as usize;
-                let text = builders.builder_to_string(builder, length, &mut CompileWork).map_err(fault_error)?;
-                Constant::StringBuilder(self.text_of(mc, text)?)
-            }
-            Object::Common(Common::StringBuffer(buffer)) => {
-                let text = ragwort_common_core::builder::Builders(mc).buffer_to_string(buffer, &mut CompileWork).map_err(fault_error)?;
-                Constant::StringBuffer(self.text_of(mc, text)?)
-            }
-            Object::Common(Common::Condition(condition)) => {
-                let failure = condition.failure(mc).ok_or(CompileError::InvalidIrFound("an error object without a failure"))?;
-                Constant::Condition {
-                    failure: self.wire(mc, failure)?,
-                    message: self.part(condition.message(mc)),
-                    irritants: self.part(condition.irritants(mc)),
-                    trace: self.part(condition.trace(mc)),
-                }
-            }
-            Object::Unsupported => return Err(CompileError::InvalidIrFound("a string cursor in L5 constant")),
-            // 3D syntax is not allowed by the expander, so VM control/host objects (procedures, continuations,
-            // coroutines, externals, etc.) should never appear in L5 constants.
-            Object::Common(Common::Printer(_)) | Object::Other => {
-                return Err(CompileError::InvalidIrFound("VM control or host object in L5 constant"));
-            }
-        })
-    }
-
-    /// Returns the constant for the struct type `st`, the value `value`: a variant of an enum, an enum, or a plain struct type.
-    fn struct_type(&self, mc: &Mutation<'gc>, value: Value<'gc>, st: Gc<'gc, objects::StructType>) -> Result<Constant, CompileError> {
-        if let Some((base, index)) = Structs(mc).variant_of(st) {
-            return Ok(Constant::EnumVariant { base: self.part(Value::object(mc, base)), index: index as u32 });
-        }
-        if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
-            let count = variants_vec.len(mc);
-            mc.spend_work((count as u64).saturating_mul(ITEM_WORK))?;
-            let mut variants = Vec::with_capacity(count);
-            let mut fold = false;
-            for i in 0..count {
-                let v = variants_vec
-                    .get(mc, i)
-                    .and_then(|val| val.downcast::<objects::StructType>(mc))
-                    .ok_or(CompileError::InvalidIrFound("enum variant entry is not a struct type"))?;
-                if i == 0 {
-                    fold = TypeFlags::from_bits_truncate(v.flags(mc)).contains(TypeFlags::FOLD_CONST);
-                }
-                let v_names = AnyVector::of(v.names(mc)).ok_or(CompileError::InvalidIrFound("enum variant field names is not a vector"))?;
-                let v_flags = AnyBytevector::of(v.field_flags(mc)).ok_or(CompileError::InvalidIrFound("enum variant field flags is not a bytevector"))?;
-                let n_fields = v.fields(mc) as usize;
-                let mut field_names = Vec::with_capacity(n_fields);
-                let mut field_flags = Vec::with_capacity(n_fields);
-                for f in 0..n_fields {
-                    let fname = v_names.get(mc, f).ok_or(CompileError::InvalidIrFound("enum variant field name out of bounds"))?;
-                    field_names.push(self.part(fname));
-                    field_flags.push(v_flags.get(mc, f).unwrap_or(0));
-                }
-                variants.push((self.part(v.name(mc)), field_names, field_flags));
-            }
-            return Ok(Constant::EnumBase { id: value.to_bits(), name: self.part(st.name(mc)), variants, fold });
-        }
-        let supers = st.items(mc);
-        let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
-        let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
-        let total_fields = st.fields(mc) as usize;
-        let names_vec = AnyVector::of(st.names(mc)).ok_or(CompileError::InvalidIrFound("struct type field names is not a vector"))?;
-        let flags_bv = AnyBytevector::of(st.field_flags(mc)).ok_or(CompileError::InvalidIrFound("struct type field flags is not a bytevector"))?;
-        let mut fields = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
-        let mut field_flags = Vec::with_capacity(total_fields.saturating_sub(parent_fields));
-        for f in parent_fields..total_fields {
-            let fname = names_vec.get(mc, f).ok_or(CompileError::InvalidIrFound("struct type field name out of bounds"))?;
-            fields.push(self.part(fname));
-            field_flags.push(flags_bv.get(mc, f).unwrap_or(0));
-        }
-        Ok(Constant::StructType {
-            id: value.to_bits(),
-            name: self.part(st.name(mc)),
-            parent: self.part(parent_val),
-            fields,
-            field_flags,
-            flags: st.flags(mc),
-            owner: self.part(st.owner(mc)),
-            meta: self.part(st.meta(mc)),
-        })
-    }
-
-    /// Returns the bytes that `Wire` writes for `shape`, charging compile work for each.
-    /// Returns the text of the string `value`, charging compile work for it.
-    fn text_of(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<String, CompileError> {
-        let strings = Strings::new(mc);
-        let string = strings.string(value).ok_or(CompileError::InvalidIrFound("the text of a builder is no string"))?;
-        let text = string::to_string(&strings, string);
-        mc.spend_work(text.len() as u64)?;
-        Ok(text)
-    }
-
-    fn wire(&self, mc: &Mutation<'gc>, shape: &impl Wire) -> Result<Vec<u8>, CompileError> {
-        let mut writer = Writer::new();
-        shape.write(&mut writer);
-        let bytes = writer.finish();
-        mc.spend_work(bytes.len() as u64)?;
-        Ok(bytes)
-    }
-}
-
-/// What the value of a constant is. [`Object::of`] finds it from the value's tag and type number, with a `match` for each group
-/// of types, so [`Constants::constant`] and [`parts_of`] each take a value apart with one `match`.
-#[derive(Clone, Copy)]
-enum Object<'gc> {
-    Flonum(f64),
-    Number(Numbers<'gc>),
-    String,
-    Symbol(Symbol<'gc>),
-    Keyword(Keyword<'gc>),
-    Pair(Pair<'gc>),
-    Vector(AnyVector<'gc>),
-    /// The binding value `#(module key)` of an identifier bound to a module's variable, where `module` is a module object.
-    ModuleBinding(Gc<'gc, objects::Module>, Value<'gc>),
-    Bytevector(AnyBytevector<'gc>),
-    Table(Table<'gc>),
-    Shape(Shape<'gc>),
-    Clauses(Gc<'gc, WasmClauses>),
-    Syntax(Syntax<'gc>),
-    SyntaxPart(SyntaxPart<'gc>),
-    /// An object of a type that every back end has.
-    Common(Common<'gc>),
-    /// A kind of value that no constant holds yet.
-    Unsupported,
-    /// Anything else, such as a procedure, which no constant holds.
-    Other,
-}
-
-impl<'gc> Object<'gc> {
-    fn of(mc: &Mutation<'gc>, value: Value<'gc>) -> Object<'gc> {
-        let found = match Basic::of(value) {
-            Basic::Number if value.is_flonum() => value.as_flonum(mc).map(Object::Flonum),
-            Basic::Number => Numbers::of(value).map(Object::Number),
-            Basic::String => Some(Object::String),
-            Basic::Symbol => Symbol::of(value).map(Object::Symbol),
-            Basic::Keyword => Keyword::of(value).map(Object::Keyword),
-            Basic::Pair => Pair::of(value).map(Object::Pair),
-            Basic::Vector => match module_binding(mc, value) {
-                Some((module, key)) => Some(Object::ModuleBinding(module, key)),
-                None => AnyVector::of(value).map(Object::Vector),
-            },
-            Basic::Bytevector => AnyBytevector::of(value).map(Object::Bytevector),
-            Basic::Table => Table::of(value).map(Object::Table),
-            Basic::Syntax => Syntax::of(value).map(Object::Syntax),
-            Basic::StringCursor => Some(Object::Unsupported),
-            Basic::Other => Common::of(value)
-                .map(Object::Common)
-                .or_else(|| SyntaxPart::of(value).map(Object::SyntaxPart))
-                .or_else(|| Shape::of(value).map(Object::Shape))
-                .or_else(|| value.downcast::<WasmClauses>(mc).map(Object::Clauses)),
-            _ => None,
-        };
-        found.unwrap_or(Object::Other)
+        self.add(Value::object(mc, clauses))
     }
 }
 
 /// Returns item `index` of the program value `vector`, or `#f` past its end.
 fn program_item<'gc>(mc: &Mutation<'gc>, vector: AnyVector<'gc>, index: usize) -> Value<'gc> {
     vector.get(mc, index).unwrap_or(Value::FALSE)
-}
-
-/// Returns the module and the key of `value` if it is the binding value of an identifier bound to a module's variable:
-/// `#(module key)`, where `module` is a module object.
-fn module_binding<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<(Gc<'gc, objects::Module>, Value<'gc>)> {
-    let vector = AnyVector::of(value).filter(|vector| vector.len(mc) == 2)?;
-    Some((vector.get(mc, 0)?.downcast::<objects::Module>(mc)?, vector.get(mc, 1)?))
-}
-
-/// Returns the values that the constant of `value` refers to, which go into the list before it.
-fn parts_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Vec<Value<'gc>>, CompileError> {
-    let mut parts = Vec::new();
-    match Object::of(mc, value) {
-        Object::Pair(pair) => {
-            mc.spend_work(2 * ITEM_WORK)?;
-            parts.extend([pair.head(mc), pair.tail(mc)]);
-        }
-        Object::Vector(vector) => {
-            mc.spend_work((vector.len(mc) as u64).saturating_mul(ITEM_WORK))?;
-            parts.extend((0..vector.len(mc)).filter_map(|index| vector.get(mc, index)));
-        }
-        Object::ModuleBinding(_, key) => {
-            mc.spend_work(ITEM_WORK)?;
-            parts.push(key);
-        }
-        Object::Number(Numbers::Ratio(ratio)) => {
-            mc.spend_work(2 * ITEM_WORK)?;
-            parts.extend([ratio.num(mc), ratio.den(mc)]);
-        }
-        Object::Number(Numbers::Complex(complex)) => {
-            mc.spend_work(2 * ITEM_WORK)?;
-            parts.extend([complex.re(mc), complex.im(mc)]);
-        }
-        Object::Shape(shape) => {
-            let len = shape.len(mc);
-            mc.spend_work((len as u64).saturating_mul(ITEM_WORK))?;
-            parts.extend((0..len).filter_map(|index| shape.key(mc, index)));
-        }
-        Object::Table(table) => {
-            for (key, val) in table.entries(mc) {
-                mc.spend_work(2 * ITEM_WORK)?;
-                parts.extend([key, val]);
-            }
-        }
-        Object::Syntax(syntax) => {
-            parts.push(syntax.datum(mc));
-            parts.extend(syntax.span(mc).source().map(|source| source.value(mc)));
-            parts.extend(syntax.metadata(mc).map(|meta| meta.value(mc)));
-            parts.extend(syntax.binding(mc));
-        }
-        Object::SyntaxPart(SyntaxPart::Context(context)) => {
-            mc.spend_work((context.scopes(mc).len() as u64).saturating_mul(ITEM_WORK))?;
-            parts.extend(context.scopes(mc).map(|scope| scope.value()));
-        }
-        Object::SyntaxPart(SyntaxPart::Origin(origin)) => {
-            parts.extend(origin.span(mc).source().map(|source| source.value(mc)));
-            parts.extend(origin.parent(mc).map(|parent| parent.value(mc)));
-        }
-        Object::SyntaxPart(SyntaxPart::Meta(meta)) => {
-            parts.extend(meta.context(mc).map(|context| context.value(mc)));
-            parts.extend(meta.origin(mc).map(|origin| origin.value(mc)));
-        }
-        Object::Common(Common::SyntaxPattern(pattern)) => {
-            let items = pattern.items(mc);
-            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-            parts.extend((0..items.len()).map(|index| items.get(index)));
-        }
-        Object::Common(Common::SyntaxTemplate(template)) => {
-            let items = template.items(mc);
-            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-            parts.extend((0..items.len()).map(|index| items.get(index)));
-        }
-        Object::Common(Common::StructType(st)) => struct_type_parts(mc, st, &mut parts)?,
-        Object::Common(Common::Struct(inst)) => {
-            parts.extend(inst.kind(mc).map(|kind| Value::object(mc, kind)));
-            let items = inst.items(mc);
-            mc.spend_work((items.len() as u64).saturating_mul(ITEM_WORK))?;
-            parts.extend((0..items.len()).map(|index| items.get(index)));
-        }
-        Object::Common(Common::Box(made)) => parts.push(made.value(mc)),
-        Object::Common(Common::WeakRef(weak)) => match weak.target(mc) {
-            (Some(target), _) => parts.push(target),
-            (None, _) => parts.push(weak.value(mc)),
-        },
-        Object::Common(Common::EphemeronTable(table)) => {
-            if let Some(head) = table.table(mc) {
-                for (key, entry) in ragwort_common_types::gc::table::Table::<ragwort_common_types::gc::table::Ephemerons>::of(head).entries(mc) {
-                    mc.spend_work(ITEM_WORK)?;
-                    parts.extend([key, entry]);
-                }
-            }
-        }
-        Object::Common(Common::Condition(condition)) => parts.extend([condition.message(mc), condition.irritants(mc), condition.trace(mc)]),
-        _ => {}
-    }
-    Ok(parts)
-}
-
-/// Returns whether the loader can write the part `part` of constant `value` after making it: an item of a vector, the value
-/// of a box, a key or value of a table or ephemeron table, a field of a struct, or the metadata of a struct type. Every cycle
-/// passes through one, as only those objects change after they are made.
-fn fillable<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, part: Value<'gc>) -> bool {
-    match Object::of(mc, value) {
-        Object::Vector(_) | Object::Table(_) | Object::Common(Common::Box(_) | Common::EphemeronTable(_)) => true,
-        Object::Common(Common::Struct(inst)) => {
-            let items = inst.items(mc);
-            (0..items.len()).any(|index| items.get(index).to_bits() == part.to_bits())
-        }
-        Object::Common(Common::StructType(st)) => Structs(mc).variant_of(st).is_none() && st.meta(mc).to_bits() == part.to_bits(),
-        _ => false,
-    }
-}
-
-/// Charges the work of reading a string builder or buffer at compile time to the compile's allowance.
-struct CompileWork;
-
-impl ragwort_common_core::builder::Meter for CompileWork {
-    fn spend_work(&mut self, mc: &Mutation<'_>, work: u64) -> Result<(), Fault> {
-        Ok(mc.spend_work(work)?)
-    }
-}
-
-/// Returns the compile error for a fault of compile-time work.
-fn fault_error(fault: Fault) -> CompileError {
-    if fault == Fault::OutOfFuel {
-        CompileError::OutOfFuel
-    } else {
-        CompileError::OutOfMemory
-    }
-}
-
-/// Adds the parts of the struct type `st` to `parts`: an enum variant's enum, an enum's names, or a plain type's name, parent,
-/// owner, meta table and field names.
-fn struct_type_parts<'gc>(mc: &Mutation<'gc>, st: Gc<'gc, objects::StructType>, parts: &mut Vec<Value<'gc>>) -> Result<(), CompileError> {
-    if let Some((base, _)) = Structs(mc).variant_of(st) {
-        mc.spend_work(ITEM_WORK)?;
-        parts.push(Value::object(mc, base));
-    } else if let Some(variants_vec) = AnyVector::of(st.variants(mc)) {
-        parts.push(st.name(mc));
-        for i in 0..variants_vec.len(mc) {
-            mc.spend_work(ITEM_WORK)?;
-            if let Some(v) = variants_vec.get(mc, i).and_then(|val| val.downcast::<objects::StructType>(mc)) {
-                parts.push(v.name(mc));
-                if let Some(v_names) = AnyVector::of(v.names(mc)) {
-                    parts.extend((0..v.fields(mc) as usize).filter_map(|f| v_names.get(mc, f)));
-                }
-            }
-        }
-    } else {
-        parts.push(st.name(mc));
-        let supers = st.items(mc);
-        let parent_val = if !supers.is_empty() { supers.get(supers.len() - 1) } else { Value::FALSE };
-        parts.extend([parent_val, st.owner(mc), st.meta(mc)]);
-        let parent_fields = parent_val.downcast::<objects::StructType>(mc).map_or(0, |p| p.fields(mc) as usize);
-        if let Some(names_vec) = AnyVector::of(st.names(mc)) {
-            for f in parent_fields..st.fields(mc) as usize {
-                mc.spend_work(ITEM_WORK)?;
-                parts.extend(names_vec.get(mc, f));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The units of compile work that each level of a site entry costs.
@@ -1128,36 +418,21 @@ impl Helpers {
 }
 
 /// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.
-pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Compiled, CompileError> {
-    compile_with_values(mc, program, &ir::Origins::default(), &[], false).map(|(compiled, _values)| compiled)
+pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Compiled<'gc>, CompileError> {
+    compile_with_hosts(mc, program, &ir::Origins::default(), &[])
 }
 
-/// Compiles `program` as [`compile`] does, and also returns the value of each constant, in the order of
-/// [`Compiled::constants`].
-fn compile_with_values<'gc>(
+/// Compiles `program` as [`compile`] does, with the host functions `hosts` that it may call.
+fn compile_with_hosts<'gc>(
     mc: &Mutation<'gc>,
     program: &l5::Program<'_, 'gc>,
     origins: &ir::Origins<'gc>,
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
-    live: bool,
-) -> Result<(Compiled, Vec<Value<'gc>>), CompileError> {
-    let mut builder = if live {
-        Builder::live()
-    } else {
-        Builder::new()
-    };
-    let (form, values) = builder.add_with_hosts(mc, program, origins, "init", hosts, true)?;
+) -> Result<Compiled<'gc>, CompileError> {
+    let mut builder = Builder::new();
+    let (form, constants) = builder.add_with_hosts(mc, program, origins, "init", hosts, true)?;
     let linked = builder.finish();
-    let compiled = Compiled {
-        bytes: linked.bytes,
-        constants: form.constants,
-        table_size: linked.table_size,
-        root: form.root,
-        slots: form.slots,
-        cells: form.cells,
-        init: None,
-    };
-    Ok((compiled, values))
+    Ok(Compiled { bytes: linked.bytes, constants, table_size: linked.table_size, root: form.root, slots: form.slots, cells: form.cells, init: None })
 }
 
 /// The most fixed arguments of a host call that uses a typed `ragwort.host/<name>` import.
@@ -1223,9 +498,8 @@ impl Prefix {
 /// what this round cannot compile.
 ///
 /// With `into`, the form goes into that builder's module as its next form, and the program value holds no bytes: the
-/// module comes from [`Builder::finish`], and the value's `root` counts from that module's table base. The builder says then
-/// whether constants are live. Otherwise `live` says it: see [`Builder::live`]. With a [`Joining::cell`], the program value
-/// holds that code cell, which gets the module's bytes when the builder finishes.
+/// module comes from [`Builder::finish`], and the value's `root` counts from that module's table base. With a
+/// [`Joining::cell`], the program value holds that code cell, which gets the module's bytes when the builder finishes.
 pub fn compile_form<'id, 'gc>(
     mc: &Mutation<'gc>,
     pipeline: Pipeline<'_>,
@@ -1233,7 +507,6 @@ pub fn compile_form<'id, 'gc>(
     names: &mut ir::Origins<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
     into: Option<Joining<'_, 'gc>>,
-    live: bool,
 ) -> Result<ragwort_common_front::Compiled<'gc>, CompileError> {
     let trees = ragwort_common_alloc::Arena::new();
     let (mut program, snapshots) = pipeline.lower_to_l5(mc, &trees, form, names, unit)?;
@@ -1241,69 +514,66 @@ pub fn compile_form<'id, 'gc>(
     pipeline.optimize_l5(mc, &mut program);
     let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
     let mut cell = None;
-    let (compiled, mut values) = if let Some(Joining { builder, cell: joined }) = into {
+    let mut compiled = if let Some(Joining { builder, cell: joined }) = into {
         let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
         let init = format!("init{number}");
-        let (form, values) = builder.add_with_hosts(mc, &program, names, &init, hosts, false)?;
-        let compiled = Compiled {
+        let (form, constants) = builder.add_with_hosts(mc, &program, names, &init, hosts, false)?;
+        cell = joined;
+        Compiled {
             bytes: Vec::new(),
-            constants: form.constants,
+            constants,
             table_size: form.table_size,
             root: form.root,
             slots: form.slots,
             cells: form.cells,
             init: Some(number),
-        };
-        cell = joined;
-        (compiled, values)
+        }
     } else {
-        compile_with_values(mc, &program, names, hosts, live)?
+        compile_with_hosts(mc, &program, names, hosts)?
     };
-    // In the runtime's own arena, a template's constants go after the form's, so the template finds them in its procedure's
-    // program vector (`BackendCompile::template_pool`). A host-side compile reads imports by slot and keeps only templates
-    // without constants.
+    // A template's constants go after the form's, so the template finds them in its procedure's program vector
+    // (`BackendCompile::template_pool`).
     let mut templates = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
         let mut inline = snapshot.inline;
-        if live && !snapshot.constants.is_empty() {
+        if !snapshot.constants.is_empty() {
             let mut pool = Vec::with_capacity(snapshot.constants.len());
             for constant in snapshot.constants {
                 // Constant `i` of the form is item `PROGRAM_CONSTANTS + i` of its program vector.
-                let item = values.len().checked_add(ragwort_wasm_layout::PROGRAM_CONSTANTS as usize).ok_or(CompileError::TooLarge)?;
+                let item = compiled.constants.len().checked_add(ragwort_wasm_layout::PROGRAM_CONSTANTS as usize).ok_or(CompileError::TooLarge)?;
                 pool.push(u32::try_from(item).map_err(|_| CompileError::TooLarge)?);
-                values.push(constant);
+                compiled.constants.push(constant);
             }
             inline.pool = pool.into();
         }
         templates.push(Made { slot: snapshot.slot, inline, whole: snapshot.whole });
     }
     let thunk = match cell {
-        Some(cell) => compiled.to_shared_value(mc, &values, cell)?,
-        None => compiled.to_value(mc, &values)?,
+        Some(cell) => compiled.to_shared_value(mc, cell)?,
+        None => compiled.to_value(mc)?,
     };
     Ok(ragwort_common_front::Compiled { thunk, stored: Vec::new(), templates })
 }
 
-impl Compiled {
+impl<'gc> Compiled<'gc> {
     /// Returns the **program value** of the module, which holds it in the arena that compiled it: an immutable vector of a
     /// mark, the module's bytes as a bytevector, an immutable vector of the constants' values in order, `table_size`,
-    /// `root`, `slots`, `cells` and `init` (`-1` for `None`). `values` are the constants' values, as the compile made them.
-    /// The arena charges the value's memory.
-    pub fn to_value<'gc>(&self, mc: &Mutation<'gc>, values: &[Value<'gc>]) -> Result<Value<'gc>, CompileError> {
+    /// `root`, `slots`, `cells` and `init` (`-1` for `None`). The arena charges the value's memory.
+    pub fn to_value(&self, mc: &Mutation<'gc>) -> Result<Value<'gc>, CompileError> {
         let bytes = Bytevectors::new(mc).from_slice(&self.bytes).map_err(|_| CompileError::OutOfMemory)?;
-        self.program_value(mc, values, bytes.value(mc))
+        self.program_value(mc, bytes.value(mc))
     }
 
     /// Returns the program value of a form of a module that several forms share, as [`Compiled::to_value`] does, but with the
     /// code cell `cell` ([`code_cell`]) where the bytes go. Every form of the module holds the same cell.
-    pub fn to_shared_value<'gc>(&self, mc: &Mutation<'gc>, values: &[Value<'gc>], cell: Value<'gc>) -> Result<Value<'gc>, CompileError> {
-        self.program_value(mc, values, cell)
+    pub fn to_shared_value(&self, mc: &Mutation<'gc>, cell: Value<'gc>) -> Result<Value<'gc>, CompileError> {
+        self.program_value(mc, cell)
     }
 
     /// Makes the program value whose item for the code is `code`.
-    fn program_value<'gc>(&self, mc: &Mutation<'gc>, values: &[Value<'gc>], code: Value<'gc>) -> Result<Value<'gc>, CompileError> {
+    fn program_value(&self, mc: &Mutation<'gc>, code: Value<'gc>) -> Result<Value<'gc>, CompileError> {
         let vectors = Vectors::new(mc);
-        let constants = vectors.immutable_from_slice(values).map_err(|_| CompileError::OutOfMemory)?;
+        let constants = vectors.immutable_from_slice(&self.constants).map_err(|_| CompileError::OutOfMemory)?;
         let mut items = Vec::with_capacity(PROGRAM_ITEMS);
         items.push(Value::fixnum(PROGRAM_MARK).ok_or(CompileError::OutOfMemory)?);
         items.push(code);
@@ -1318,36 +588,10 @@ impl Compiled {
         items.push(Value::fixnum(init).ok_or(CompileError::OutOfMemory)?);
         Ok(vectors.immutable_from_slice(&items).map_err(|_| CompileError::OutOfMemory)?.value(mc))
     }
-
-    /// Reads back a program value that [`Compiled::to_value`] made. Returns `None` if `value` is no program value. Each
-    /// constant costs compile work again, as when it was compiled.
-    pub fn from_value<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Option<Compiled>, CompileError> {
-        let Some(ProgramValue { code, values, table_size, root, slots, cells, init }) = ProgramValue::of(mc, value) else { return Ok(None) };
-        // A form of a shared module is no program of its own to load.
-        let ProgramCode::Own(bytes) = code else { return Ok(None) };
-        let numbers = [table_size, root, slots, cells];
-        // Every value has its position before any constant is made, so a cycle's part refers to a later one, as it did.
-        let mut constants = Constants::new(false);
-        for index in 0..values.len(mc) {
-            let constant = values.get(mc, index).unwrap_or(Value::FALSE);
-            if !is_object(constant.to_bits()) {
-                return Ok(None);
-            }
-            constants.index_of.insert(constant.to_bits(), index as u32);
-        }
-        for index in 0..values.len(mc) {
-            let constant = values.get(mc, index).unwrap_or(Value::FALSE);
-            mc.spend_work(CONSTANT_WORK)?;
-            constants.list.push(constants.constant(mc, constant)?);
-        }
-        let [table_size, root, slots, cells] = numbers;
-        Ok(Some(Compiled { bytes: bytes.to_vec(mc), constants: constants.list, table_size, root, slots, cells, init }))
-    }
 }
 
 /// The parts of a program value that [`Compiled::to_value`] made, as they are in the arena: the module's bytes and the
-/// constants' values. A loader of code that runs in the arena that compiled it puts the values into the program vector as they
-/// are. See [`Builder::live`].
+/// constants' values, which the loader puts into the program vector as they are.
 #[derive(Clone, Copy)]
 pub struct ProgramValue<'gc> {
     pub code: ProgramCode<'gc>,

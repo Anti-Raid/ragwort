@@ -1,6 +1,5 @@
 //! In-runtime Scheme expansion and compilation: expands and compiles modules inside the Wasm GC arena, running
-//! phase-1 compile-time code and macro transformers through [`crate::calls`] (`ragwort.host_code`) with live
-//! in-arena constants (`Constant::Live`).
+//! phase-1 compile-time code and macro transformers through [`crate::calls`] (`ragwort.host_code`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -289,7 +288,7 @@ impl LiveBackend {
 
     /// Returns a back end with no open module, which compiles with `options`.
     pub fn with_options(options: CompilerOptions) -> LiveBackend {
-        LiveBackend { open: Rc::new(RefCell::new(OpenModule { builder: Builder::live(), cell: None, charged: 0 })), options }
+        LiveBackend { open: Rc::new(RefCell::new(OpenModule { builder: Builder::new(), cell: None, charged: 0 })), options }
     }
 
     /// Finishes the open module, if it has forms, so every program value that this back end made has its bytes.
@@ -365,7 +364,7 @@ impl OpenModule {
     /// Writes the open module and puts it into its code cell, then starts a new one. Does nothing without a form.
     fn finish<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<(), CompileError> {
         let Some(cell) = self.cell.take() else { return Ok(()) };
-        let builder = std::mem::replace(&mut self.builder, Builder::live());
+        let builder = std::mem::replace(&mut self.builder, Builder::new());
         let linked = builder.finish();
         // The bytes move into the arena, which charges them as it allocates.
         self.refund(mc);
@@ -386,7 +385,7 @@ impl BackendCompile for LiveBackend {
         let cell = open.cell(mc)?;
         let joining = Joining { builder: &mut open.builder, cell: Some(cell) };
         let pipeline = Pipeline { backend: self, options: self.options };
-        let compiled = compile_form(mc, pipeline, form, names, unit, Some(joining), true)?;
+        let compiled = compile_form(mc, pipeline, form, names, unit, Some(joining))?;
         open.charge(mc)?;
         if open.builder.code_bytes() >= OPEN_MODULE_BYTES {
             open.finish(mc)?;

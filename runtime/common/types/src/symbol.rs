@@ -54,16 +54,6 @@ impl<'gc> Symbol<'gc> {
     pub fn is_interned(self, mc: &Mutation<'gc>) -> bool {
         self.0.hash(mc) & UNIQUE == 0
     }
-
-    /// Returns the unique per-arena ID of an uninterned symbol, or `None` if interned.
-    #[inline]
-    pub fn unique_number(self, mc: &Mutation<'gc>) -> Option<u64> {
-        let stored = self.0.hash(mc);
-        if stored & UNIQUE == 0 {
-            return None;
-        }
-        Some(stored & !UNIQUE)
-    }
 }
 
 /// A keyword. Keywords are interned, so two keywords are equal exactly when they are the same object.

@@ -11,7 +11,7 @@ use crate::{VectorsArea, WeakArea};
 ///
 /// Each operation has one `#[op(..)]` line: its Scheme name, its arity, its [`Traits`](ragwort_common_core::Traits), and its
 /// facts for the compiler. `#[area(..)]` names the function that runs the operations from there on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ragwort_common_derive::Intrinsics, ragwort_common_derive::Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ragwort_common_derive::Intrinsics)]
 #[repr(u16)]
 pub enum Intrinsic {
     #[area(ListsArea::dispatch)]

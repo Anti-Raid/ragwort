@@ -22,7 +22,6 @@ pub mod template;
 use std::fmt;
 
 
-use ragwort_common_types::Wire;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, OutOfWork, Value};
 use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_types::vector::AnyVector;
@@ -50,7 +49,7 @@ pub enum Place {
     Slot { slot: u32, checked: bool },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prim {
     Intrinsic(Intrinsic),
     Request(Request),
@@ -273,7 +272,7 @@ impl Callable {
 
 /// The operation performed by a [`Prim::Slot`]: load operations take 0 arguments, while store operations
 /// take 1 argument (the value to write). Checked variants raise an error at runtime if the slot is uninitialized.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotOp {
     Load,
     LoadChecked,

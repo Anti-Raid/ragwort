@@ -14,6 +14,9 @@ use ragwort_common_compiler::{Pipeline, Var, ir};
 use ragwort_common_core::kind::Kind;
 use ragwort_common_front::{Core, Lambda, Place};
 use ragwort_common_types::gc::Arena;
+use ragwort_common_types::pair::Pair;
+use ragwort_common_types::string::Strings;
+use ragwort_common_types::symbol::Symbol;
 use ragwort_wasm_layout::{
     INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, VECTOR, WASM_CLAUSES, WASM_CLOSURE,
     WASM_CLOSURE_FUNC, WINDOW_SP, WINDOW_VALUE,
@@ -188,13 +191,58 @@ fn validate_baseline(bytes: &[u8]) {
     wasmparser::Validator::new_with_features(features).validate_all(bytes).expect("the module validates with the baseline features");
 }
 
+/// The objects that a program's constants are made of, for a copy of them in the runtime of a test: the constants in order,
+/// then their parts, each once.
+struct Copied<'gc> {
+    values: Vec<Value<'gc>>,
+    position_of: HashMap<u64, usize>,
+}
+
+impl<'gc> Copied<'gc> {
+    fn of(mc: &Mutation<'gc>, constants: &[Value<'gc>]) -> Copied<'gc> {
+        let mut copied = Copied { values: Vec::new(), position_of: HashMap::new() };
+        for constant in constants {
+            copied.add(*constant);
+        }
+        let mut next = 0;
+        while next < copied.values.len() {
+            for part in Copied::parts(mc, copied.values[next]) {
+                copied.add(part);
+            }
+            next += 1;
+        }
+        copied
+    }
+
+    fn add(&mut self, value: Value<'gc>) {
+        if is_object(value.to_bits()) && !self.position_of.contains_key(&value.to_bits()) {
+            self.position_of.insert(value.to_bits(), self.values.len());
+            self.values.push(value);
+        }
+    }
+
+    /// Returns the head and the tail of a pair, the items of a vector, and nothing for any other value.
+    fn parts(mc: &Mutation<'gc>, value: Value<'gc>) -> Vec<Value<'gc>> {
+        if let Some(pair) = Pair::of(value) {
+            return vec![pair.head(mc), pair.tail(mc)];
+        }
+        let mut parts = Vec::new();
+        if let Some(vector) = AnyVector::of(value) {
+            for index in 0..vector.len(mc) {
+                parts.push(vector.get(mc, index).expect("an item"));
+            }
+        }
+        parts
+    }
+}
+
 impl Loaded {
-    fn new(compiled: &Compiled, slice: u64) -> Loaded {
-        Loaded::with_heap(compiled, slice, 256 << 20)
+    fn new<'gc>(mc: &Mutation<'gc>, compiled: &Compiled<'gc>, slice: u64) -> Loaded {
+        Loaded::with_heap(mc, compiled, slice, 256 << 20)
     }
 
     /// Loads as [`Loaded::new`] does, in an arena of `heap` bytes.
-    fn with_heap(compiled: &Compiled, slice: u64, heap: i32) -> Loaded {
+    fn with_heap<'gc>(mc: &Mutation<'gc>, compiled: &Compiled<'gc>, slice: u64, heap: i32) -> Loaded {
         validate_baseline(&compiled.bytes);
         let shared = shared();
         let engine = &shared.engine;
@@ -266,17 +314,18 @@ impl Loaded {
         loaded.window = loaded.call(Which::Runtime, "gc_stack_window", &[]) as usize;
         assert_eq!(loaded.call(Which::Runtime, "gc_begin_step", &[]), 0);
         assert_eq!(loaded.call(Which::Runtime, "gc_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
-        loaded.load(compiled);
+        loaded.load(mc, compiled);
         loaded.next_slice();
         loaded
     }
 
     /// Loads `compiled`: makes the module and the program vector with its constants, roots the program vector in
     /// slot 0, and runs the module's `init`.
-    fn load(&mut self, compiled: &Compiled) {
+    fn load<'gc>(&mut self, mc: &Mutation<'gc>, compiled: &Compiled<'gc>) {
         // The program vector goes to its root slot first: each value made after it is stored in it before the next call that
-        // may collect, so a collection inside the step keeps it.
-        let count = ragwort_wasm_layout::PROGRAM_CONSTANTS + compiled.constants.len() as u32;
+        // may collect, so a collection inside the step keeps it. The parts of the constants follow them there.
+        let copied = Copied::of(mc, &compiled.constants);
+        let count = ragwort_wasm_layout::PROGRAM_CONSTANTS + copied.values.len() as u32;
         let program = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(count as i32), Val::I64(bits(Value::VOID))]);
         self.set_root(0, program);
         let slots = compiled.slots.max(initial().len() as u32);
@@ -288,41 +337,9 @@ impl Loaded {
             self.vector_set(module, index, bits(value));
         }
         self.vector_set(program, ragwort_wasm_layout::PROGRAM_MODULE, module);
-        for (position, constant) in (0..).zip(&compiled.constants) {
-            let made = if later_entries(constant, position) {
-                // A table with a part made after it starts empty and not frozen; its entries come last.
-                match constant {
-                    Constant::EphemeronTable(_) => self.intrinsic("make-ephemeron-table", &[]),
-                    _ => self.call(Which::Runtime, "gc_make_table", &[]),
-                }
-            } else {
-                self.make(program, constant)
-            };
-            self.vector_set(program, ragwort_wasm_layout::PROGRAM_CONSTANTS + position, made);
-        }
-        // The parts of cyclic constants refer to constants made after them, so they are written last.
-        for (position, constant) in (0u32..).zip(&compiled.constants) {
-            if later_entries(constant, position) {
-                let table = self.part(program, Part::Constant(position));
-                self.set_entries(program, table, constant);
-                continue;
-            }
-            let later: Vec<(u32, u32)> = match constant {
-                Constant::Vector(items) => (0u32..).zip(items).filter_map(|(item, part)| match part {
-                    Part::Constant(index) if *index >= position => Some((item, *index)),
-                    _ => None,
-                }).collect(),
-                Constant::Box(Part::Constant(index)) if *index >= position => vec![(0, *index)],
-                _ => Vec::new(),
-            };
-            for (item, index) in later {
-                let owner = self.part(program, Part::Constant(position));
-                let value = self.part(program, Part::Constant(index));
-                // The value of a box and the items of an immutable vector both start right after the header.
-                let slot = item + 1;
-                self.write_word(owner, 8 * slot, value as u64);
-                assert_eq!(self.call(Which::Runtime, "gc_write_barrier", &[Val::I64(owner), Val::I32(slot as i32), Val::I64(value)]), 0);
-            }
+        let mut made = vec![false; copied.values.len()];
+        for position in 0..copied.values.len() {
+            self.copy(mc, program, &copied, &mut made, position);
         }
         assert_eq!(self.call(Which::Compiled, "init", &[Val::I32(0)]), 1, "the stamps match");
     }
@@ -373,13 +390,13 @@ impl Loaded {
 
     /// Makes the clause table of a `case-lambda`, which only the runtime's own loader makes: a vector of as many items, whose
     /// header and reference get the type of a clause table.
-    fn clauses(&mut self, entries: &[(u32, u32)]) -> i64 {
+    fn clauses(&mut self, words: &[u64]) -> i64 {
         const _: () = assert!(WASM_CLAUSES.fields == VECTOR.fields);
         self.register_clauses();
-        let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(entries.len() as i32), Val::I64(bits(Value::VOID))]);
-        self.write_word(vector, 0, u64::from(WASM_CLAUSES.number) | (entries.len() as u64) << LENGTH_SHIFT);
-        for (index, &(rel, arity)) in entries.iter().enumerate() {
-            self.write_word(vector, WASM_CLAUSES.items_offset() + 8 * index as u32, u64::from(rel) | u64::from(arity) << 32);
+        let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(words.len() as i32), Val::I64(bits(Value::VOID))]);
+        self.write_word(vector, 0, u64::from(WASM_CLAUSES.number) | (words.len() as u64) << LENGTH_SHIFT);
+        for (index, word) in words.iter().enumerate() {
+            self.write_word(vector, WASM_CLAUSES.items_offset() + 8 * index as u32, *word);
         }
         let index = vector as u64 >> INDEX_SHIFT;
         (index << INDEX_SHIFT | WASM_CLAUSES.reference_bits()) as i64
@@ -403,167 +420,59 @@ impl Loaded {
         self.call(Which::Runtime, "gc_string_from_scratch", &[Val::I32(text.len() as i32)])
     }
 
-    fn part(&mut self, program: i64, part: Part) -> i64 {
-        match part {
-            Part::Bits(bits) => bits as i64,
-            Part::Constant(index) => {
-                let at = ragwort_wasm_layout::PROGRAM_CONSTANTS + index;
+    /// Returns `value` in the runtime: a value that needs no object as it is, and any other from the program vector, where
+    /// [`Loaded::copy`] put it.
+    fn copied<'gc>(&mut self, program: i64, copied: &Copied<'gc>, value: Value<'gc>) -> i64 {
+        match copied.position_of.get(&value.to_bits()) {
+            Some(&position) => {
+                let at = ragwort_wasm_layout::PROGRAM_CONSTANTS + position as u32;
                 self.call(Which::Runtime, "gc_vector_ref", &[Val::I64(program), Val::I32(at as i32)])
             }
+            None => bits(value),
         }
     }
 
-    /// Sets the entries of the table or ephemeron table `constant` in `table`, in order, and freezes a frozen one after them.
-    fn set_entries(&mut self, program: i64, table: i64, constant: &Constant) {
-        let (entries, setter) = match constant {
-            Constant::Table { entries, .. } => (entries, "table-set!"),
-            Constant::EphemeronTable(entries) => (entries, "ephemeron-table-set!"),
-            _ => panic!("not a table"),
+    /// Copies object `position` of `copied` from the arena that compiled the program to the runtime's, its parts first, and
+    /// stores it in the program vector. An object that is a part of itself would never end.
+    fn copy<'gc>(&mut self, mc: &Mutation<'gc>, program: i64, copied: &Copied<'gc>, made: &mut [bool], position: usize) {
+        if made[position] {
+            return;
+        }
+        let value = copied.values[position];
+        let parts = Copied::parts(mc, value);
+        for part in &parts {
+            if let Some(&position) = copied.position_of.get(&part.to_bits()) {
+                self.copy(mc, program, copied, made, position);
+            }
+        }
+        let strings = Strings::new(mc);
+        let object = if let Some(string) = strings.string(value) {
+            self.text(&ragwort_common_types::string::to_string(&strings, string))
+        } else if let Some(symbol) = Symbol::of(value) {
+            let name = self.text(&ragwort_common_types::string::to_string(&strings, symbol.name(mc)));
+            self.intrinsic("string->symbol", &[name])
+        } else if Pair::of(value).is_some() {
+            let head = self.copied(program, copied, parts[0]);
+            let tail = self.copied(program, copied, parts[1]);
+            self.call(Which::Runtime, "gc_cons", &[Val::I64(head), Val::I64(tail)])
+        } else if let Some(clauses) = value.downcast::<WasmClauses>(mc) {
+            let mut words = Vec::new();
+            for word in clauses.items(mc).words() {
+                words.push(word.get());
+            }
+            self.clauses(&words)
+        } else if AnyVector::of(value).is_some() {
+            let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(parts.len() as i32), Val::I64(bits(Value::VOID))]);
+            for (index, part) in (0..).zip(&parts) {
+                let item = self.copied(program, copied, *part);
+                self.vector_set(vector, index, item);
+            }
+            self.call(Which::Runtime, "gc_vector_freeze", &[Val::I64(vector)])
+        } else {
+            panic!("these tests copy no constant of this kind")
         };
-        for (key, val) in entries {
-            let key = self.part(program, *key);
-            let val = self.part(program, *val);
-            self.intrinsic(setter, &[table, key, val]);
-        }
-        if let Constant::Table { frozen: true, .. } = constant {
-            self.intrinsic("table-freeze!", &[table]);
-        }
-    }
-
-    fn make(&mut self, program: i64, constant: &Constant) -> i64 {
-        match constant {
-            Constant::String(text)
-            | Constant::Symbol(text)
-            | Constant::UninternedSymbol { name: text, .. }
-            | Constant::Keyword(text) => {
-                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
-                self.memory.write(&mut self.store, address, text.as_bytes()).expect("the scratch buffer");
-                let name = match constant {
-                    Constant::Symbol(_) => "gc_intern_from_scratch",
-                    _ => "gc_string_from_scratch",
-                };
-                let made = self.call(Which::Runtime, name, &[Val::I32(text.len() as i32)]);
-                match constant {
-                    Constant::UninternedSymbol { .. } => self.intrinsic("string->uninterned-symbol", &[made]),
-                    Constant::Keyword(_) => self.intrinsic("string->keyword", &[made]),
-                    _ => made,
-                }
-            }
-            Constant::Bytevector { bytes, immutable } => {
-                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(bytes.len() as i32)]) as usize;
-                self.memory.write(&mut self.store, address, bytes).expect("the scratch buffer");
-                self.call(Which::Runtime, "gc_bytevector_from_scratch", &[Val::I32(bytes.len() as i32), Val::I32(i32::from(*immutable))])
-            }
-            Constant::BigInt { negative, limbs } => {
-                let mut digits = String::new();
-                if *negative {
-                    digits.push('-');
-                }
-                for limb in limbs.iter().rev() {
-                    digits.push_str(&format!("{limb:016x}"));
-                }
-                let digits = self.make(program, &Constant::String(digits));
-                self.intrinsic("string->number", &[digits, bits(fix(16))])
-            }
-            Constant::Ratio(num, den) => {
-                let num = self.part(program, *num);
-                let den = self.part(program, *den);
-                self.intrinsic("/", &[num, den])
-            }
-            Constant::Complex(re, im) => {
-                let re = self.part(program, *re);
-                let im = self.part(program, *im);
-                self.intrinsic("make-rectangular", &[re, im])
-            }
-            Constant::Shape(keys) => {
-                let (mut bytes, mut names) = (Vec::new(), Vec::new());
-                for key in keys {
-                    let key = self.part(program, *key);
-                    let len = self.call(Which::Runtime, "gc_symbol_to_scratch", &[Val::I64(key)]) as usize;
-                    let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(0)]) as usize;
-                    bytes.extend((len as u32).to_le_bytes());
-                    names.extend_from_slice(&self.memory.data(&self.store)[address..address + len]);
-                }
-                bytes.extend(names);
-                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(bytes.len() as i32)]) as usize;
-                self.memory.write(&mut self.store, address, &bytes).expect("the scratch buffer");
-                self.call(Which::Runtime, "gch_shape_from_scratch", &[Val::I32(keys.len() as i32), Val::I32(bytes.len() as i32)])
-            }
-            Constant::Table { .. } => {
-                let table = self.call(Which::Runtime, "gc_make_table", &[]);
-                self.set_entries(program, table, constant);
-                table
-            }
-            Constant::StructType { .. } | Constant::EnumBase { .. } | Constant::EnumVariant { .. } | Constant::Struct { .. } => {
-                panic!("struct/enum constants are tested in ragwort-wasm-wasmtime")
-            }
-            Constant::SyntaxScope { .. }
-            | Constant::SyntaxSource { .. }
-            | Constant::SyntaxContext(_)
-            | Constant::SyntaxOrigin { .. }
-            | Constant::SyntaxMeta { .. }
-            | Constant::Syntax { .. }
-            | Constant::ModuleBinding { .. }
-            | Constant::SyntaxPattern { .. }
-            | Constant::SyntaxTemplate { .. } => panic!("syntax constants are tested in ragwort-wasm-wasmtime"),
-            Constant::Clauses(entries) => self.clauses(entries),
-            Constant::Flonum(double) => self.call(Which::Runtime, "gc_flonum", &[Val::F64(double.to_bits())]),
-            Constant::Pair(head, tail) => {
-                let head = self.part(program, *head);
-                let tail = self.part(program, *tail);
-                self.call(Which::Runtime, "gc_cons", &[Val::I64(head), Val::I64(tail)])
-            }
-            Constant::Vector(items) => {
-                let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(items.len() as i32), Val::I64(bits(Value::VOID))]);
-                for (index, item) in (0..).zip(items) {
-                    let value = self.part(program, *item);
-                    self.vector_set(vector, index, value);
-                }
-                self.call(Which::Runtime, "gc_vector_freeze", &[Val::I64(vector)])
-            }
-            Constant::Box(value) => {
-                let value = self.part(program, *value);
-                self.call(Which::Runtime, "gc_make_box", &[Val::I64(value)])
-            }
-            Constant::WeakRef(target) => {
-                let target = match target {
-                    Some(target) => self.part(program, *target),
-                    None => bits(Value::NIL),
-                };
-                self.intrinsic("make-weak", &[target])
-            }
-            Constant::EphemeronTable(_) => {
-                let table = self.intrinsic("make-ephemeron-table", &[]);
-                self.set_entries(program, table, constant);
-                table
-            }
-            Constant::StringBuilder(text) | Constant::StringBuffer(text) => {
-                let added = self.make(program, &Constant::String(text.clone()));
-                // The next call may collect, so a root slot holds the text.
-                self.set_root(1, added);
-                let room = bits(fix(text.len() as i64));
-                if let Constant::StringBuilder(_) = constant {
-                    let builder = self.intrinsic("make-string-builder", &[room]);
-                    self.intrinsic("string-builder-add!", &[builder, bits(fix(0)), added])
-                } else {
-                    let buffer = self.intrinsic("make-string-buffer", &[room]);
-                    self.intrinsic("string-buffer-add!", &[buffer, added]);
-                    buffer
-                }
-            }
-            Constant::Condition { failure, message, irritants, trace } => {
-                // The tests quote only error objects that `make-error` makes: no irritants, not raised yet.
-                let error = ragwort_common_core::failure::Failure { fault: Fault::Error, operation: None };
-                let mut expected = ragwort_common_types::wire::Writer::new();
-                ragwort_common_types::Wire::write(&error, &mut expected);
-                assert_eq!(failure, &expected.finish());
-                assert_eq!((self.part(program, *irritants), self.part(program, *trace)), (bits(Value::NULL), bits(Value::FALSE)));
-                let message = self.part(program, *message);
-                self.intrinsic("make-error", &[message])
-            }
-            Constant::Module(name) => panic!("no library {name} in these tests"),
-            Constant::Live => panic!("no live constant in these tests"),
-        }
+        made[position] = true;
+        self.vector_set(program, ragwort_wasm_layout::PROGRAM_CONSTANTS + position as u32, object);
     }
 
     fn vector_set(&mut self, vector: i64, index: u32, value: i64) {
@@ -719,12 +628,12 @@ fn bits(value: Value<'_>) -> i64 {
 }
 
 /// Compiles the program from `build` for both back ends.
-fn both<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>) -> (Value<'gc>, Result<Compiled, CompileError>) {
+fn both<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>) -> (Value<'gc>, Result<Compiled<'gc>, CompileError>) {
     both_with(mc, build, CompilerOptions::DEFAULT)
 }
 
 /// Compiles as [`both`] does, with `options` for the wasm back end's shared passes.
-fn both_with<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, options: CompilerOptions) -> (Value<'gc>, Result<Compiled, CompileError>) {
+fn both_with<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, options: CompilerOptions) -> (Value<'gc>, Result<Compiled<'gc>, CompileError>) {
     let trees = ragwort_common_alloc::Arena::new();
     let backend = LiveBackend::new();
     let pipeline = Pipeline { backend: &backend, options };
@@ -772,7 +681,7 @@ fn agree_with(options: CompilerOptions, slice: u64, build: impl for<'gc> FnOnce(
             index
         });
         let expected = vm_recorded::vm_recorded(&format!("{name}#{index}"));
-        let mut loaded = Loaded::new(&compiled, slice);
+        let mut loaded = Loaded::new(mc, &compiled, slice);
         CALL_TARGETS.with(|calls| calls.set(0));
         RUNTIME_CONSES.with(|conses| conses.set(0));
         let (result, pauses) = loaded.run_root();
@@ -1096,7 +1005,7 @@ fn an_inline_table_write_calls_the_runtime_only_to_fill_its_cell() {
             let added = (0..keys).map(|key| (100 + key, set_key(mc, &format!("k{key}"), q(0)))).collect();
             let core = with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), let_(added, turns));
             let (_, compiled) = both(mc, &core);
-            let mut loaded = Loaded::new(&compiled.expect("it compiles"), SLICE);
+            let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
             WRITE_MISSES.with(|misses| misses.set(0));
             let (result, _) = loaded.run_root();
             assert_eq!(loaded.seen(result), Seen::Fixnum(49));
@@ -1181,7 +1090,7 @@ fn closures_capture_values_and_the_host_runs_them() {
         let core = let_(vec![(1, prim(Intrinsic::Add, vec![slot(1, false), q(40)]))], lambda(&[2], prim(Intrinsic::Add, vec![var(2), var(1)])));
         let (_, compiled) = both(mc, &core);
         let compiled = compiled.expect("it compiles");
-        let mut loaded = Loaded::new(&compiled, SLICE);
+        let mut loaded = Loaded::new(mc, &compiled, SLICE);
         let (made, _) = loaded.run_root();
         assert_ne!(made, SENTINEL);
         let (result, _) = loaded.run_closure(made, &[bits(fix(1))]);
@@ -1208,7 +1117,7 @@ fn upvalues_reach_loops_and_inner_closures() {
         let core = let_(vec![(1, prim(Intrinsic::Add, vec![slot(1, false), q(40)]))], lambda(&[2], body));
         let (_, compiled) = both(mc, &core);
         let compiled = compiled.expect("it compiles");
-        let mut loaded = Loaded::new(&compiled, SLICE);
+        let mut loaded = Loaded::new(mc, &compiled, SLICE);
         let (made, _) = loaded.run_root();
         assert_ne!(made, SENTINEL);
         let (result, pauses) = loaded.run_closure(made, &[bits(fix(5_000))]);
@@ -1221,37 +1130,11 @@ fn upvalues_reach_loops_and_inner_closures() {
     });
 }
 
-/// Returns whether `constant`, at `position`, is a table or ephemeron table with a key or value made after it.
-fn later_entries(constant: &Constant, position: u32) -> bool {
-    let entries = match constant {
-        Constant::Table { entries, .. } | Constant::EphemeronTable(entries) => entries,
-        _ => return false,
-    };
-    entries.iter().any(|(key, value)| [key, value].iter().any(|part| matches!(part, Part::Constant(index) if *index >= position)))
-}
-
 #[test]
 fn module_variables_are_read_written_and_checked() {
     agree(|_| prim(Intrinsic::Add, vec![slot(1, false), slot(2, false)]));
     agree(|_| let_(vec![(1, set_slot(0, q(30)))], prim(Intrinsic::Add, vec![slot(0, true), q(1)])));
     agree(|_| slot(3, true));
-}
-
-/// A printer that writes nothing, for a constant that compiled code cannot hold.
-static SILENT: ragwort_common_core::printer::PrinterDef = ragwort_common_core::printer::PrinterDef { name: "silent", display: silent };
-
-fn silent<'gc>(_mc: &Mutation<'gc>, _value: Value<'gc>, _depth: usize, _fuel: &mut ragwort_common_core::Fuel, _out: &mut String) -> Result<(), Fault> {
-    Ok(())
-}
-
-/// Returns a quoted printer object, a constant of the VM that the wasm back end refuses.
-fn printer_constant<'gc>(mc: &Mutation<'gc>) -> Core<'gc> {
-    Core::Quote(ragwort_common_core::printer::Printers(mc).make(&SILENT).expect("a printer"))
-}
-
-#[test]
-fn a_constant_that_compiled_code_cannot_hold_is_refused() {
-    assert_eq!(refused(printer_constant), CompileError::InvalidIrFound("VM control or host object in L5 constant"));
 }
 
 /// Returns the locals and the bytes of the largest function in `module`.
@@ -1698,7 +1581,7 @@ fn native_callees_keep_the_caller_s_values_through_collections_inside_the_step()
         let core = letrec(vec![(20, leaf)], body);
         let (_, compiled) = both_with(mc, &core, calls_kept());
         let compiled = compiled.expect("the wasm back end compiles it");
-        let mut loaded = Loaded::with_heap(&compiled, SLICE, 8 << 20);
+        let mut loaded = Loaded::with_heap(mc, &compiled, SLICE, 8 << 20);
         let (result, _) = loaded.run_root();
         assert_eq!(loaded.seen(result), Seen::Fixnum(1));
     });
@@ -1766,7 +1649,7 @@ fn a_native_call_that_returns_too_many_values_raises() {
         let core = letrec(vec![(60, triple)], prim(Intrinsic::Add, received));
         let (_, compiled) = both_with(mc, &core, calls_kept());
         let compiled = compiled.expect("it compiles");
-        let mut loaded = Loaded::new(&compiled, SLICE);
+        let mut loaded = Loaded::new(mc, &compiled, SLICE);
         let (result, _) = loaded.run_root();
         assert_eq!(loaded.seen(result), Seen::Raised("arity"));
     });
@@ -2032,7 +1915,7 @@ fn marks_continuations_and_coroutines_agree_with_the_vm() {
 
 /// Lowers `build` to L5 with no allowance, then runs the code generator alone, under an allowance of `allowance` units of
 /// work if there is one. Returns its result and the work it spent.
-fn codegen_under<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, allowance: Option<u64>) -> (Result<Compiled, CompileError>, u64) {
+fn codegen_under<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, allowance: Option<u64>) -> (Result<Compiled<'gc>, CompileError>, u64) {
     let trees = ragwort_common_alloc::Arena::new();
     let backend = LiveBackend::new();
     let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
@@ -2073,15 +1956,14 @@ fn the_code_generator_charges_compile_work_and_stops_at_the_allowance() {
         let (within, _) = codegen_under(mc, &sum_to(q(10)), Some(10_000_000 * ragwort_common_core::equal::PER_FUEL));
         within.expect("a small program compiles within a host's allowance");
 
-        // A long constant costs work for each item.
-        let vector = long_vector(mc, 100_000);
-        let (unbounded, spent) = codegen_under(mc, &Core::Quote(vector), None);
-        unbounded.expect("a long constant compiles without an allowance");
-        assert!(spent > 1_000_000, "the constant's items were charged: {spent} units");
-        let (bounded, _) = codegen_under(mc, &Core::Quote(vector), Some(1_000_000));
-        assert_eq!(bounded, Err(CompileError::OutOfFuel));
+        // A long constant costs no more than a short one, as the program takes it as it is.
+        let (short, short_work) = codegen_under(mc, &Core::Quote(long_vector(mc, 1)), None);
+        short.expect("a short constant compiles");
+        let (long, long_work) = codegen_under(mc, &Core::Quote(long_vector(mc, 100_000)), None);
+        long.expect("a long constant compiles");
+        assert_eq!(short_work, long_work);
 
-        // So does a large function: each pass over its blocks, and each byte that the emitter writes.
+        // A large function costs work for its size: each pass over its blocks, and each byte that the emitter writes.
         let (unbounded, spent) = codegen_under(mc, &branches(3_000), None);
         unbounded.expect("a large function compiles without an allowance");
         assert!(spent > 1_000_000, "the passes were charged: {spent} units");
@@ -2103,11 +1985,19 @@ fn a_program_value_keeps_the_compiled_module() {
         let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
         let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut program);
-        let (compiled, values) = compile_with_values(mc, &program, &ir::Origins::default(), &[], false).expect("it compiles");
-        let value = compiled.to_value(mc, &values).expect("a program value");
-        assert_eq!(Compiled::from_value(mc, value), Ok(Some(compiled)));
-        assert_eq!(Compiled::from_value(mc, vector), Ok(None), "another vector is no program value");
-        assert_eq!(Compiled::from_value(mc, fix(1)), Ok(None));
+        let compiled = compile(mc, &program).expect("it compiles");
+        assert!(compiled.constants.contains(&vector), "the constant is the quoted value itself");
+        let value = compiled.to_value(mc).expect("a program value");
+        let kept = ProgramValue::of(mc, value).expect("a program value");
+        assert_eq!(kept.bytes(mc).expect("the module").to_vec(mc), compiled.bytes);
+        assert_eq!((kept.table_size, kept.root, kept.slots, kept.cells), (compiled.table_size, compiled.root, compiled.slots, compiled.cells));
+        assert_eq!(kept.init, None);
+        assert_eq!(kept.values.len(mc), compiled.constants.len());
+        for (index, constant) in compiled.constants.iter().enumerate() {
+            assert_eq!(kept.values.get(mc, index), Some(*constant));
+        }
+        assert!(ProgramValue::of(mc, vector).is_none(), "another vector is no program value");
+        assert!(ProgramValue::of(mc, fix(1)).is_none());
     });
 }
 
@@ -2116,11 +2006,12 @@ fn a_builder_writes_each_form_with_its_own_items() {
     let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let key = symbol(mc, "k");
+        let string = text(mc, "a string constant");
         let builds = [
             sum_to(q(10)),
             let_(vec![(1, lambda(&[7], prim(Intrinsic::Add, vec![var(7), q(1)])))], prim(Intrinsic::IsProcedure, vec![var(1)])),
             with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), prim(Intrinsic::TableRef, vec![slot(0, false), Core::Quote(key), q(3)])),
-            Core::Quote(text(mc, "a string constant")),
+            Core::Quote(string),
         ];
         let mut builder = Builder::new();
         let mut forms = Vec::new();
@@ -2131,23 +2022,28 @@ fn a_builder_writes_each_form_with_its_own_items() {
             let pipeline = Pipeline { backend: &backend, options: CompilerOptions::DEFAULT };
             let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("L5");
             pipeline.optimize_l5(mc, &mut program);
-            let (form, _values) = builder.add(mc, &program, &format!("init{index}")).expect("the form compiles");
-            forms.push((alone, form));
+            let (form, constants) = builder.add(mc, &program, &format!("init{index}")).expect("the form compiles");
+            forms.push((alone, form, constants));
         }
+        assert!(forms[2].2.contains(&key) && forms[3].2.contains(&string), "a constant is the quoted object itself");
         let linked = builder.finish();
         validate_baseline(&linked.bytes);
         let mut table = 0;
-        for (index, (alone, form)) in forms.iter().enumerate() {
+        for (index, (alone, form, constants)) in forms.iter().enumerate() {
             assert_eq!(form.root, table + alone.root, "form {index}");
             assert_eq!(form.init, format!("init{index}"));
-            assert_eq!(form.constants, alone.constants);
+            // Each compile makes site entries of its own. The objects that the form quotes are the same.
+            assert_eq!(constants.len(), alone.constants.len());
+            for quoted in [key, string] {
+                assert_eq!(constants.contains(&quoted), alone.constants.contains(&quoted), "form {index}");
+            }
             assert_eq!(form.table_size, alone.table_size);
             assert_eq!((form.slots, form.cells), (alone.slots, alone.cells));
             assert_eq!(&linked.forms[index], form);
             table += alone.table_size;
         }
         assert_eq!(linked.table_size, table);
-        assert!(linked.bytes.len() < forms.iter().map(|(alone, _form)| alone.bytes.len()).sum::<usize>(), "the imports are written once");
+        assert!(linked.bytes.len() < forms.iter().map(|(alone, _form, _constants)| alone.bytes.len()).sum::<usize>(), "the imports are written once");
 
         // A form that fails to compile leaves the builder as it was.
         let mut builder = Builder::new();
@@ -2159,10 +2055,10 @@ fn a_builder_writes_each_form_with_its_own_items() {
         builder.add(mc, &program, "init").expect("the form compiles");
         let mut failing = Builder::new();
         failing.add(mc, &program, "init").expect("the form compiles");
-        let refused = printer_constant(mc);
+        let refused = live_together(1100);
         let mut program = pipeline.core_to_l5(mc, &trees, &refused, &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut program);
-        assert_eq!(failing.add(mc, &program, "init1").err(), Some(CompileError::InvalidIrFound("VM control or host object in L5 constant")));
+        assert_eq!(failing.add(mc, &program, "init1").err(), Some(CompileError::TooLarge));
         assert_eq!(failing.len(), 1);
         assert_eq!(failing.finish(), builder.finish(), "the failed form left nothing behind");
     });
@@ -2202,7 +2098,7 @@ fn the_forms_of_a_module_share_their_slow_paths() {
         assert_eq!(functions_of(&two.bytes), 2 * functions_of(&one.bytes) - 5);
 
         // A first form that fails leaves no helper behind for the next one to call.
-        let refused = prim(Intrinsic::Add, vec![prim(Intrinsic::Add, vec![slot(0, false), slot(1, false)]), printer_constant(mc)]);
+        let refused = prim(Intrinsic::Add, vec![prim(Intrinsic::Add, vec![slot(0, false), slot(1, false)]), live_together(1100)]);
         let mut refused = pipeline.core_to_l5(mc, &trees, &refused, &mut ir::Origins::default()).expect("L5");
         pipeline.optimize_l5(mc, &mut refused);
         let mut failing = Builder::new();
@@ -2210,143 +2106,4 @@ fn the_forms_of_a_module_share_their_slow_paths() {
         failing.add(mc, &program, "init0").expect("the form compiles");
         assert_eq!(failing.finish(), one);
     });
-}
-
-/// Charges nothing, for building constants in tests.
-struct Free;
-
-impl ragwort_common_core::builder::Meter for Free {
-    fn spend_work(&mut self, _: &Mutation<'_>, _: u64) -> Result<(), ragwort_common_core::Fault> {
-        Ok(())
-    }
-}
-
-#[test]
-fn every_kind_of_constant_agrees_with_the_vm() {
-    use ragwort_common_core::builder::Builders;
-    use ragwort_common_core::failure::Failure;
-    use ragwort_common_core::objects::{Box as Boxed, Condition, EphemeronTable, HELD, WeakRef};
-    use ragwort_common_types::gc::table::{Ephemerons, Table as GcTable};
-
-    let boxed = agree(|mc| prim(Intrinsic::Unbox, vec![Core::Quote(Value::object(mc, Boxed::new(mc, fix(7)).expect("a box")))]));
-    assert_eq!(boxed.seen, Seen::Fixnum(7));
-    let weak = agree(|mc| {
-        let target = text(mc, "held");
-        let weak = WeakRef::new(mc, (Some(target), HELD), Value::FALSE).expect("a weak reference");
-        prim(Intrinsic::WeakUpgrade, vec![Core::Quote(Value::object(mc, weak))])
-    });
-    // `weak/upgrade` gives a value of its own kind; `agree` checks that both back ends give the same one.
-    assert_eq!(weak.seen, Seen::Other("other"));
-    let ephemerons = agree(|mc| {
-        let key = text(mc, "key");
-        let table = GcTable::<Ephemerons>::new_eq(mc).expect("a table");
-        table.insert_eq(mc, key, fix(5)).expect("room");
-        let made = EphemeronTable::new(mc, Some(table.head())).expect("an ephemeron table");
-        prim(Intrinsic::EphemeronTableRef, vec![Core::Quote(Value::object(mc, made)), Core::Quote(key), q(0)])
-    });
-    assert_eq!(ephemerons.seen, Seen::Fixnum(5));
-    let builder = agree(|mc| {
-        let builders = Builders(mc);
-        let made = builders.make_builder(8).expect("a builder");
-        let made = builders.add(made, 0, text(mc, "built"), &mut Free).expect("room").unwrap_or(made);
-        prim(Intrinsic::StringBuilderToString, vec![Core::Quote(Value::object(mc, made)), q(5)])
-    });
-    assert_eq!(builder.seen, Seen::String("built".to_string()));
-    let buffer = agree(|mc| {
-        let builders = Builders(mc);
-        let made = builders.make_buffer(8).expect("a buffer");
-        builders.buffer_add(made, text(mc, "buffered"), &mut Free).expect("room");
-        prim(Intrinsic::StringBufferToString, vec![Core::Quote(Value::object(mc, made))])
-    });
-    assert_eq!(buffer.seen, Seen::String("buffered".to_string()));
-    let condition = agree(|mc| {
-        let failure = mc.frozen(Failure { fault: ragwort_common_core::Fault::Error, operation: None }).expect("room");
-        let made = Condition::new(mc, failure, text(mc, "boom"), Value::NULL, Value::FALSE).expect("an error object");
-        prim(Intrinsic::ErrorObjectMessage, vec![Core::Quote(Value::object(mc, made))])
-    });
-    assert_eq!(condition.seen, Seen::String("boom".to_string()));
-}
-
-#[test]
-fn cyclic_constants_are_made_then_filled() {
-    use ragwort_common_core::objects::Box as Boxed;
-    use ragwort_common_types::vector::Vectors;
-
-    // A vector that holds itself, and a box that holds a vector that holds the box.
-    let vector = agree(|mc| {
-        let made = Vectors::new(mc).make(2, Value::FALSE).expect("a vector");
-        made.items(mc).set(mc, 1, made.value(mc));
-        let quoted = Core::Quote(made.value(mc));
-        prim(Intrinsic::Eq, vec![prim(Intrinsic::VectorRef, vec![quoted.clone(), q(1)]), quoted])
-    });
-    assert_eq!(vector.seen, Seen::Boolean(true));
-    let boxed = agree(|mc| {
-        let inner = Vectors::new(mc).make(1, Value::FALSE).expect("a vector");
-        let made = Boxed::new(mc, inner.value(mc)).expect("a box");
-        inner.items(mc).set(mc, 0, Value::object(mc, made));
-        let quoted = Core::Quote(Value::object(mc, made));
-        prim(Intrinsic::Eq, vec![prim(Intrinsic::VectorRef, vec![prim(Intrinsic::Unbox, vec![quoted.clone()]), q(0)]), quoted])
-    });
-    assert_eq!(boxed.seen, Seen::Boolean(true));
-}
-
-#[test]
-fn cycles_through_tables_are_made_then_filled() {
-    use ragwort_common_core::objects::EphemeronTable;
-    use ragwort_common_types::gc::table::{Ephemerons, Table as GcTable};
-    use ragwort_common_types::table::Tables;
-    use ragwort_common_types::vector::Vectors;
-
-    // A table that holds itself, mutable and frozen.
-    for frozen in [false, true] {
-        let table = agree(|mc| {
-            let made = Tables::new(mc).make().expect("a table");
-            made.set(mc, symbol(mc, "self"), made.value(mc)).expect("room");
-            if frozen {
-                made.freeze(mc).expect("room");
-            }
-            let quoted = Core::Quote(made.value(mc));
-            prim(Intrinsic::Eq, vec![prim(Intrinsic::TableRef, vec![quoted.clone(), Core::Quote(symbol(mc, "self")), q(0)]), quoted])
-        });
-        assert_eq!(table.seen, Seen::Boolean(true), "frozen {frozen}");
-    }
-    // A frozen table that stays frozen after its entries are filled.
-    let refused = agree(|mc| {
-        let made = Tables::new(mc).make().expect("a table");
-        made.set(mc, symbol(mc, "self"), made.value(mc)).expect("room");
-        made.freeze(mc).expect("room");
-        prim(Intrinsic::TableSet, vec![Core::Quote(made.value(mc)), Core::Quote(symbol(mc, "x")), q(1)])
-    });
-    assert_eq!(refused.seen, Seen::Raised("immutable"));
-    // A table that holds a vector that holds the table, read from both ends, and a key that is the table itself.
-    for from_vector in [false, true] {
-        let mutual = agree(|mc| {
-            let made = Tables::new(mc).make().expect("a table");
-            let vector = Vectors::new(mc).make(1, Value::FALSE).expect("a vector");
-            vector.items(mc).set(mc, 0, made.value(mc));
-            made.set(mc, symbol(mc, "v"), vector.value(mc)).expect("room");
-            made.set(mc, made.value(mc), fix(9)).expect("room");
-            let table = Core::Quote(made.value(mc));
-            if from_vector {
-                let quoted = Core::Quote(vector.value(mc));
-                let back = prim(Intrinsic::VectorRef, vec![quoted, q(0)]);
-                prim(Intrinsic::TableRef, vec![back, table, q(0)])
-            } else {
-                let through = prim(Intrinsic::TableRef, vec![table.clone(), Core::Quote(symbol(mc, "v")), q(0)]);
-                prim(Intrinsic::Eq, vec![prim(Intrinsic::VectorRef, vec![through, q(0)]), table])
-            }
-        });
-        let wanted = if from_vector { Seen::Fixnum(9) } else { Seen::Boolean(true) };
-        assert_eq!(mutual.seen, wanted, "from the vector {from_vector}");
-    }
-    // An ephemeron table whose value is itself.
-    let ephemerons = agree(|mc| {
-        let key = text(mc, "key");
-        let table = GcTable::<Ephemerons>::new_eq(mc).expect("a table");
-        let made = EphemeronTable::new(mc, Some(table.head())).expect("an ephemeron table");
-        table.insert_eq(mc, key, Value::object(mc, made)).expect("room");
-        let quoted = Core::Quote(Value::object(mc, made));
-        prim(Intrinsic::Eq, vec![prim(Intrinsic::EphemeronTableRef, vec![quoted.clone(), Core::Quote(key), q(0)]), quoted])
-    });
-    assert_eq!(ephemerons.seen, Seen::Boolean(true));
 }

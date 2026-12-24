@@ -9,7 +9,6 @@
 //! - [`Recorder`] turns the sites of the code into lines when a template is made.
 //! - [`Placer`] turns them back into sites when a template is integrated.
 
-use ragwort_common_types::Wire;
 use ragwort_common_types::gc::{Immediate, Mutation, Value};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
@@ -30,7 +29,7 @@ pub const NO_BODY: u32 = u32::MAX;
 const MAX_FRAMES: usize = 16;
 
 /// A range of a template's list.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Range {
     pub start: u32,
     pub len: u32,
@@ -40,15 +39,10 @@ impl Range {
     pub fn indices(self) -> std::ops::Range<usize> {
         self.start as usize..self.start as usize + self.len as usize
     }
-
-    /// Returns whether the range is within a list of `len` items.
-    fn within(self, len: usize) -> bool {
-        self.start as usize + self.len as usize <= len
-    }
 }
 
 /// A constant of a template.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Constant {
     Immediate(Immediate),
     /// Entry `n` of [`Inline::pool`]: the index of the constant in the constant pool of the procedure's code.
@@ -57,7 +51,7 @@ pub enum Constant {
 
 /// A node of a template. Nodes refer to other nodes by index into [`Inline::nodes`], and to variables by local number: the
 /// procedure's parameters and every variable that the code binds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stored {
     Quote(Constant),
     Ref(u32),
@@ -82,7 +76,7 @@ pub enum Stored {
 }
 
 /// A binding of a [`Stored::Let`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredBind {
     Val(u32, u32),
     /// A group of mutually recursive functions in [`Inline::groups`], as pairs of a local and a function.
@@ -90,7 +84,7 @@ pub enum StoredBind {
 }
 
 /// A function of a template: clauses in [`Inline::clauses`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoredFunction {
     pub clauses: Range,
     /// Whether the function is a branch join that cp0 made: the calls of a join stay calls when the template is integrated.
@@ -98,7 +92,7 @@ pub struct StoredFunction {
 }
 
 /// A clause of a [`StoredFunction`]. Its parameters are locals in [`Inline::vars`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoredClause {
     pub optional: u32,
     pub params: Range,
@@ -107,7 +101,7 @@ pub struct StoredClause {
 }
 
 /// The source line of an operation in a template.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Wire)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Line {
     /// 0 for the procedure's own code, or the index of an [`Inline::frames`] entry plus one.
     pub frame: u32,
@@ -117,7 +111,7 @@ pub struct Line {
 
 /// A call that was inlined into a procedure before its template was made. Each integration records the call again, so tracebacks
 /// keep its entry.
-#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     /// The name of the inlined procedure.
     pub name: Box<str>,
@@ -129,7 +123,7 @@ pub struct Frame {
 
 /// The template of a procedure: a flat copy of its code. Function 0 is the procedure itself. A call runs its first clause that takes
 /// the call's number of arguments.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Wire)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inline {
     pub nodes: Box<[Stored]>,
     /// The lines of the nodes, as runs: an entry gives the line of its node and of the nodes after it, up to the next entry's. Nodes
@@ -211,24 +205,6 @@ impl Inline {
         } else {
             Some(clause)
         }
-    }
-
-    /// Returns whether the template is well formed, so its expansion cannot fail or blow up. A malformed template may not
-    /// be. Checks that every index is in range, that each node and function has one parent, and that a node's children and the bodies
-    /// of its functions come after it, so the code is a tree.
-    pub fn is_valid(&self) -> bool {
-        if self.functions.is_empty() {
-            return false;
-        }
-        let mut next = 0;
-        for &(start, _) in &self.lines {
-            if start < next || start as usize >= self.nodes.len() {
-                return false;
-            }
-            next = start + 1;
-        }
-        let mut check = Check { inline: self, seen: vec![false; self.nodes.len()], made: vec![false; self.functions.len()], functions: vec![(0, None)] };
-        check.run()
     }
 
     /// Returns the line of node `node`. See [`Inline::lines`].
@@ -531,177 +507,5 @@ impl<'gc> Placer<'gc> {
             Some((_, Some(made))) => Some(*made),
             _ => self.file.map(|file| (file, root)),
         }
-    }
-}
-
-/// The state of [`Inline::is_valid`].
-struct Check<'i> {
-    inline: &'i Inline,
-    /// Whether each node has a parent.
-    seen: Vec<bool>,
-    /// Whether each function is made.
-    made: Vec<bool>,
-    /// The functions to check, with the node that makes each. Function 0 is the procedure.
-    functions: Vec<(u32, Option<usize>)>,
-}
-
-impl Check<'_> {
-    fn run(&mut self) -> bool {
-        let count = self.inline.nodes.len();
-        let mut index = 0;
-        loop {
-            while let Some((function, parent)) = self.functions.pop() {
-                if !self.function(function, parent) {
-                    return false;
-                }
-            }
-            if index == count {
-                return true;
-            }
-            if !self.seen[index] || !self.node(index) {
-                return false;
-            }
-            index += 1;
-        }
-    }
-
-    fn local(&self, local: u32) -> bool {
-        local < self.inline.locals
-    }
-
-    /// Records `node` as a child of `parent`, or as the body of a clause of the procedure if `parent` is `None`.
-    fn child(&mut self, node: u32, parent: Option<usize>) -> bool {
-        let index = node as usize;
-        if index >= self.seen.len() || parent.is_some_and(|parent| index <= parent) || self.seen[index] {
-            return false;
-        }
-        self.seen[index] = true;
-        true
-    }
-
-    fn ids(&self, range: Range) -> Option<&[u32]> {
-        if range.within(self.inline.ids.len()) {
-            Some(&self.inline.ids[range.indices()])
-        } else {
-            None
-        }
-    }
-
-    /// Checks function `function`, made by node `parent`.
-    fn function(&mut self, function: u32, parent: Option<usize>) -> bool {
-        let inline = self.inline;
-        let index = function as usize;
-        if index >= inline.functions.len() || (index == 0) != parent.is_none() || self.made[index] {
-            return false;
-        }
-        self.made[index] = true;
-        let clauses = inline.functions[index].clauses;
-        if !clauses.within(inline.clauses.len()) {
-            return false;
-        }
-        for clause in &inline.clauses[clauses.indices()] {
-            if !clause.params.within(inline.vars.len()) || clause.optional > clause.params.len || !clause.rest.is_none_or(|rest| self.local(rest)) {
-                return false;
-            }
-            if !inline.vars[clause.params.indices()].iter().all(|&var| self.local(var)) {
-                return false;
-            }
-            // Only the procedure's own clauses may be too big to store.
-            let unstored = clause.body == NO_BODY && parent.is_none();
-            if !unstored && !self.child(clause.body, parent) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Checks node `index`, and records its children.
-    fn node(&mut self, index: usize) -> bool {
-        let inline = self.inline;
-        let mut children = Vec::new();
-        match inline.nodes[index] {
-            Stored::Quote(Constant::Immediate(_)) | Stored::Slot(_) => {}
-            Stored::Quote(Constant::Pooled(entry)) => {
-                if entry as usize >= inline.pool.len() {
-                    return false;
-                }
-            }
-            Stored::Ref(var) => {
-                if !self.local(var) {
-                    return false;
-                }
-            }
-            Stored::If(test, then, other) => children.extend([test, then, other]),
-            Stored::Switch(at, arms, other) => {
-                let Some(arms) = self.ids(arms) else { return false };
-                children.push(at);
-                children.extend_from_slice(arms);
-                children.push(other);
-            }
-            Stored::Seq(first, second) => children.extend([first, second]),
-            Stored::Outside(_, call) => children.push(call),
-            Stored::Guard(var, _, body, handler) => {
-                if !self.local(var) {
-                    return false;
-                }
-                children.extend([body, handler]);
-            }
-            Stored::Let(binds, body) => {
-                if !binds.within(inline.binds.len()) {
-                    return false;
-                }
-                for &bind in &inline.binds[binds.indices()] {
-                    match bind {
-                        StoredBind::Val(var, init) => {
-                            if !self.local(var) {
-                                return false;
-                            }
-                            children.push(init);
-                        }
-                        StoredBind::Fix(group) => {
-                            if !group.within(inline.groups.len()) {
-                                return false;
-                            }
-                            for &(var, made) in &inline.groups[group.indices()] {
-                                if !self.local(var) {
-                                    return false;
-                                }
-                                self.functions.push((made, Some(index)));
-                            }
-                        }
-                    }
-                }
-                children.push(body);
-            }
-            Stored::Set(var, value) => {
-                if !self.local(var) {
-                    return false;
-                }
-                children.push(value);
-            }
-            Stored::App(callee, args) => {
-                let Some(args) = self.ids(args) else { return false };
-                children.push(callee);
-                children.extend_from_slice(args);
-            }
-            Stored::Lambda(made) => self.functions.push((made, Some(index))),
-            Stored::Intrinsic(prim, args) => {
-                let Some(args) = self.ids(args) else { return false };
-                if !prim.takes(args.len()) {
-                    return false;
-                }
-                children.extend_from_slice(args);
-            }
-            Stored::ApplyIntrinsic(_, args) => {
-                let Some(args) = self.ids(args) else { return false };
-                children.extend_from_slice(args);
-            }
-        }
-        for node in children {
-            if !self.child(node, Some(index)) {
-                return false;
-            }
-        }
-        true
     }
 }

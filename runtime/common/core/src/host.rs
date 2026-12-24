@@ -1,8 +1,5 @@
 //! The declarations of host calls, which the compiler reads.
 
-use ragwort_common_types::Wire;
-use ragwort_common_types::wire::{Malformed, Reader, Writer, shape_of};
-
 use crate::ExpectedArity;
 
 bitflags::bitflags! {
@@ -26,17 +23,4 @@ pub struct HostDef {
     pub name: &'static str,
     pub arity: ExpectedArity,
     pub flags: HostFlags,
-}
-
-/// A prebuilt module stores the flags of the host calls that it calls.
-impl Wire for HostFlags {
-    const SHAPE: u64 = shape_of("HostFlags");
-
-    fn write(&self, out: &mut Writer) {
-        out.u8(self.bits());
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        HostFlags::from_bits(input.u8()?).ok_or(Malformed)
-    }
 }
