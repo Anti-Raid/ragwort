@@ -1,6 +1,4 @@
-use std::cell::Cell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::*;
@@ -60,7 +58,7 @@ fn strings_live_in_the_arena() {
     });
 }
 
-/// Runs the operations that a bot performs on a message, on an external string and on a string joined from
+/// Runs the operations that a bot performs on a message, on a string outside the arena and on a string joined from
 /// it. The results survive collections that move them.
 #[test]
 fn text_operations_work_on_every_kind_of_string() {
@@ -70,7 +68,7 @@ fn text_operations_work_on_every_kind_of_string() {
     let command = message.trim();
     arena.mutate(|mc| {
         let h = Strings::new(mc);
-        let external = h.external(ExternalText::new(message.clone())).unwrap();
+        let external = h.stored(&message).unwrap();
         let joined = concat(&h, string(&h, &"x".repeat(600)), external).unwrap();
         assert!(h.is_external(external));
         let trimmed = trim(&h, external).unwrap();
@@ -166,8 +164,8 @@ fn parts_join_a_word_at_a_time() {
     arena(8 << 20).mutate(|mc| {
         let h = Strings::new(mc);
         let long = string(&h, "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz");
-        let external = h.external(ExternalText::new("an external string, long enough to stay outside")).unwrap();
-        let outside = h.external(ExternalText::new("an external string that's long enough to be kept outside the arena")).unwrap();
+        let external = h.stored("an external string, long enough to stay outside").unwrap();
+        let outside = h.stored("an external string that's long enough to be kept outside the arena").unwrap();
         assert!(h.is_external(outside));
         let cases = [
             (vec![string(&h, "<@"), string(&h, "user"), string(&h, ">")], "<@user>"),
@@ -232,45 +230,28 @@ fn errors_come_back_as_the_crate_error() {
     });
 }
 
-/// External characters that record when they are dropped.
-struct Watched(ExternalText<Arc<str>>, Rc<Cell<bool>>);
-
-impl External for Watched {
-    fn text(&self) -> &str {
-        self.0.text()
-    }
-}
-
-impl Drop for Watched {
-    fn drop(&mut self) {
-        self.1.set(true);
-    }
-}
-
-/// External characters stay outside the arena while the string is reachable, through moving
-/// collections. Their owner is dropped once the string is unreachable.
+/// Characters outside the arena stay there while the string is reachable, through moving
+/// collections. Their store is dropped once the string is unreachable.
 #[test]
-fn external_strings_keep_their_owner_while_reachable() {
+fn stores_live_while_a_string_reads_from_them() {
     let mut arena = arena(8 << 20);
     arena.set_evacuate_all(true);
-    let dropped = [Rc::new(Cell::new(false)), Rc::new(Cell::new(false))];
     let texts: [Arc<str>; 2] = ["a message from discord, long enough to stay outside ".repeat(20).into(), "日本語のメッセージ 😀 ".repeat(20).into()];
     arena.mutate(|mc| {
         let h = Strings::new(mc);
-        for (text, dropped) in texts.iter().zip(&dropped) {
-            let s = h.external(Watched(ExternalText::new(text.clone()), dropped.clone())).unwrap();
+        for text in &texts {
+            let s = h.stored(text).unwrap();
             assert!(h.is_external(s));
             let with = concat(&h, from_str(&h, "> ").unwrap(), s).unwrap();
             root(mc).push(mc, s.value()).unwrap();
             root(mc).push(mc, with.value()).unwrap();
         }
-        let short = h.external(ExternalText::new("short")).unwrap();
-        assert!(!h.is_external(short), "short externals are copied");
-        assert_eq!(display(&h, short).to_string(), "short");
     });
     arena.collect();
     arena.collect();
-    assert!(dropped.iter().all(|d| !d.get()));
+    arena.mutate(|_| {});
+    // Each text has a store, and so has each string joined from it.
+    assert_eq!(arena.frozen_values(), 4);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         for (i, text) in texts.iter().enumerate() {
@@ -283,29 +264,30 @@ fn external_strings_keep_their_owner_while_reachable() {
     });
     arena.collect();
     arena.collect();
-    assert_eq!(dropped.each_ref().map(|d| d.get()), [false, true], "the second owner went with its strings");
+    arena.mutate(|_| {});
+    assert_eq!(arena.frozen_values(), 2, "the stores of the second text went with its strings");
 }
 
-/// An external string holds text of any characters as the host has it. Its characters are counted when it is first read.
+/// A store holds text of any characters. Its characters are counted when it is first read.
 #[test]
-fn external_text_of_any_characters_stays_outside() {
+fn text_of_any_characters_is_kept_outside() {
     let arena = arena(1 << 20);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
         let text: Arc<str> = Arc::from("😀 é ".repeat(20));
-        let outside = h.external(ExternalText::new(text.clone())).unwrap();
+        let outside = h.stored(&text).unwrap();
         assert!(h.is_external(outside));
         assert_eq!((len(&h, outside), byte_len(&h, outside), display(&h, outside).to_string()), (80, 160, text.to_string()));
         assert_eq!((char_at(&h, outside, 0), char_at(&h, outside, 2), char_at(&h, outside, 78), char_at(&h, outside, 80).is_err()), (Ok('😀'), Ok('é'), Ok('é'), true));
         assert_eq!(substring(&h, outside, 4, 8).map(|part| display(&h, part).to_string()), Ok("😀 é ".to_string()));
-        // The host gets the text of an external string back as it is, with no copy. A string in the arena is copied out.
+        // The text of a string outside the arena is lent with no copy. A string in the arena is copied out.
         let inside = string(&h, "text that the arena holds");
         assert_eq!((h.as_str(outside), h.as_str(inside), h.as_str(string(&h, "id"))), (Some(&*text), None, None));
         assert_eq!((to_string(&h, outside), to_string(&h, inside)), (text.to_string(), "text that the arena holds".to_string()));
     });
 }
 
-/// A string's hash depends on its characters only, and is kept in a flat string object and in an external string without changing what the string reads as.
+/// A string's hash depends on its characters only, and is kept in a flat string object and in a view of a store without changing what the string reads as.
 #[test]
 fn a_string_keeps_its_hash() {
     const LONG: &str = "a string that is long enough to be an object, with é and more";
@@ -318,7 +300,7 @@ fn a_string_keeps_its_hash() {
         let joined = concat(&h, repeat(&h, 'x', 600).unwrap(), object).unwrap();
         let same_joined = concat(&h, string(&h, &"x".repeat(300)), concat(&h, string(&h, &"x".repeat(300)), again).unwrap()).unwrap();
         let padded: Arc<str> = Arc::from(format!("{LONG}{}", " ".repeat(40)));
-        let outside = h.external(ExternalText::new(padded.clone())).unwrap();
+        let outside = h.stored(&padded).unwrap();
         let inside = string(&h, &padded);
         // A flat string is interned when it is made, so making the same text again gives the same string.
         assert!(h.is_external(outside) && !h.is_external(inside) && object == again);
@@ -390,10 +372,10 @@ fn a_text_has_one_flat_string() {
     });
 }
 
-/// A long string that concatenation makes is kept outside the arena, as an external string is, and is interned only when it is
+/// A long string that concatenation makes is kept outside the arena, and is interned only when it is
 /// compared or used as a key.
 #[test]
-fn long_and_external_strings_meet_the_interned_strings() {
+fn strings_outside_the_arena_meet_the_interned_strings() {
     let arena = arena(1 << 22);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
@@ -410,26 +392,26 @@ fn long_and_external_strings_meet_the_interned_strings() {
         assert_eq!((equal(&h, other, joined), h.intern(other), h.interned(other), h.interned_count()), (Ok(true), Ok(joined), Ok(Some(joined)), before + 1));
         assert_eq!((display(&h, other).to_string(), h.hash(other)), (format!("{head}{tail}"), h.hash(joined)));
         let interned = joined;
-        // An external string is not interned when it is made. A lookup finds nothing and leaves it as it is.
+        // A view of a store is not interned when it is made. A lookup finds nothing and leaves it as it is.
         let text: Arc<str> = Arc::from("external text of a length that is kept outside the arena, well past the limit");
-        let outside = h.external(ExternalText::new(text.clone())).unwrap();
+        let outside = h.stored(&text).unwrap();
         let count = h.interned_count();
         assert!(h.is_external(outside));
         assert_eq!((h.interned(outside), h.is_interned(outside), equal(&h, outside, interned), h.is_interned(outside), h.interned_count()), (Ok(None), false, Ok(false), false, count));
-        // Interned, it is the interned string itself, and its characters stay outside. A flat string that is made with them afterwards is the external string.
+        // Interned, it is the interned string itself, and its characters stay outside. A flat string that is made with them afterwards is that view.
         assert_eq!((h.intern(outside), h.is_interned(outside), h.is_external(outside), h.interned_count()), (Ok(outside), true, true, count + 1));
         assert_eq!((string(&h, &text), h.interned(outside), h.interned_count()), (outside, Ok(Some(outside)), count + 1));
-        // A second external string with the same characters leads to the first, and stays as it is.
-        let second = h.external(ExternalText::new(text.clone())).unwrap();
+        // A second view with the same characters leads to the first, and stays as it is.
+        let second = h.stored(&text).unwrap();
         assert_eq!((equal(&h, second, outside), h.intern(second), h.interned(second), h.is_interned(second), second == outside, h.interned_count()), (Ok(true), Ok(outside), Ok(Some(outside)), false, false, count + 1));
-        // Where the flat string was made first, it is the interned string, and a comparison with an external string finds it.
+        // Where the flat string was made first, it is the interned string, and a comparison with a view finds it.
         let other: Arc<str> = Arc::from("another external text, which the arena has as a flat string before it arrives");
         let inside = string(&h, &other);
-        let late = h.external(ExternalText::new(other.clone())).unwrap();
+        let late = h.stored(&other).unwrap();
         assert_eq!((equal(&h, late, inside), h.intern(late), h.is_interned(late), equal(&h, late, outside), h.interned_count()), (Ok(true), Ok(inside), false, Ok(false), count + 2));
-        // A comparison of an external string with a string of its length interns it. A string made with its characters then leads to it.
+        // A comparison of a view with a string of its length interns it. A string made with its characters then leads to it.
         let long: Arc<str> = Arc::from(format!("{head}{}", "w".repeat(40)));
-        let wide = h.external(ExternalText::new(long.clone())).unwrap();
+        let wide = h.stored(&long).unwrap();
         assert_eq!((equal(&h, wide, joined), h.is_interned(wide)), (Ok(false), true));
         let made = concat(&h, string(&h, &head), string(&h, &"w".repeat(40))).unwrap();
         assert_eq!((equal(&h, made, wide), h.intern(made), display(&h, made).to_string()), (Ok(true), Ok(wide), long.to_string()));
@@ -550,6 +532,24 @@ fn a_flat_string_hashes_as_its_text() {
     });
 }
 
+/// A long ASCII string gives a part without a read of its text, and checks the indexes there. Another one checks them later.
+#[test]
+fn a_part_of_a_long_string_stays_inside_it() {
+    let arena = arena(1 << 22);
+    arena.mutate(|mc| {
+        let h = Strings::new(mc);
+        for text in ["ascii ".repeat(400), "ünïcode ".repeat(400)] {
+            let whole = string(&h, &text);
+            let count = len(&h, whole);
+            for (start, end) in [(0, count + 1), (100, count + 1), (count + 1, count + 1), (200, 199), (0, usize::MAX)] {
+                assert_eq!(substring(&h, whole, start, end).err(), Some(Error::Str(StrError::OutOfRange)), "{start}..{end}");
+            }
+            assert_eq!(len(&h, substring(&h, whole, 100, count).unwrap()), count - 100);
+            assert_eq!(len(&h, substring(&h, whole, count, count).unwrap()), 0);
+        }
+    });
+}
+
 /// A long flat string lives in a store outside the arena, and is a view of it. A large part of it is a view of the same store, and a small part is copied.
 #[test]
 fn long_strings_are_views_of_a_store() {
@@ -611,8 +611,8 @@ fn equal_long_strings_come_to_share_a_store() {
     let text: Arc<str> = Arc::from("the same payload text, given to the arena twice. ".repeat(30));
     arena.mutate(|mc| {
         let h = Strings::new(mc);
-        let first = h.external(ExternalText::new(text.clone())).unwrap();
-        let second = h.external(ExternalText::new(text.clone())).unwrap();
+        let first = h.stored(&text).unwrap();
+        let second = h.stored(&text).unwrap();
         let made = string(&h, &text);
         for kept in [first, second, made] {
             root(mc).push(mc, kept.value()).unwrap();
@@ -635,15 +635,15 @@ fn equal_long_strings_come_to_share_a_store() {
     });
 }
 
-/// The text in a large part of an external bytevector becomes a string without a copy: the string reads from the store of the bytevector. A small part is copied, and bytes that are no text are refused.
+/// The text in a large part of a bytevector outside the arena becomes a string without a copy: the string reads from the store of the bytevector. A small part is copied, and bytes that are no text are refused.
 #[test]
 fn text_in_an_external_bytevector_is_shared() {
-    use crate::bytevector::Bytevectors;
     let mut arena = arena(1 << 22);
     let payload: Vec<u8> = format!("{{\"content\": \"{}\", \"tail\": \"é😀\"}}", "words of a message ".repeat(20)).into_bytes();
     arena.mutate(|mc| {
         let h = Strings::new(mc);
-        let bytes = Bytevectors::new(mc).external(payload.clone()).unwrap();
+        let text = h.stored(std::str::from_utf8(&payload).unwrap()).unwrap();
+        let bytes = h.utf8_of(text, 0, payload.len()).unwrap();
         let whole = h.from_utf8_of(bytes, 0, payload.len()).unwrap();
         let content = h.from_utf8_of(bytes, 13, payload.len() - 20).unwrap();
         let key = h.from_utf8_of(bytes, 2, 9).unwrap();
@@ -702,60 +702,20 @@ fn the_bytes_of_a_long_string_are_shared() {
     });
 }
 
-
-/// Text that counts the reads of its characters. Its length answers without a read.
-struct Lazy(String, Rc<Cell<usize>>);
-
-impl External for Lazy {
-    fn text(&self) -> &str {
-        self.1.set(self.1.get() + 1);
-        &self.0
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-/// A string of counted text answers its lengths and gives a shared part of ASCII text without reading it. Comparing it with
-/// other text, and hashing it, read it. Counts that no UTF-8 text has are refused.
+/// A string whose characters are counted answers its lengths from its own words, in place of counting again. A part of ASCII
+/// text is counted too.
 #[test]
-fn counted_external_text_is_read_only_for_its_characters() {
+fn a_part_of_counted_text_is_counted() {
     let arena = arena(8 << 20);
     arena.mutate(|mc| {
         let h = Strings::new(mc);
-        let reads = Rc::new(Cell::new(0));
-        let text = h.external_counted(Lazy("q".repeat(100), Rc::clone(&reads)), 100, 0).unwrap();
-        assert_eq!((len(&h, text), byte_len(&h, text)), (100, 100));
-        let part = substring(&h, text, 10, 90).unwrap();
-        assert_eq!((len(&h, part), h.external_of(part).map(|(_, start, len)| (start, len))), (80, Some((10, 80))));
-        assert_eq!(reads.get(), 0);
-        assert!(equal(&h, text, string(&h, &"q".repeat(100))).unwrap());
-        assert!(reads.get() > 0);
-        let read = reads.get();
-        h.hash(part).unwrap();
-        assert!(reads.get() > read);
-
-        let wide = h.external_counted(Lazy("\u{e9}".repeat(50), Rc::new(Cell::new(0))), 50, 0).unwrap();
-        assert_eq!((len(&h, wide), byte_len(&h, wide)), (50, 100));
-        assert!(h.external_counted(Lazy("q".repeat(10), Rc::new(Cell::new(0))), 20, 0).is_err());
-        assert!(h.external_counted(Lazy("q".repeat(100), Rc::new(Cell::new(0))), 20, 0).is_err());
-    });
-}
-
-/// The number that the host gave its text stays with every view of the text: a shared part, and a view that interning
-/// points at the text of an equal string.
-#[test]
-fn a_host_number_follows_the_views_of_its_text() {
-    let arena = arena(8 << 20);
-    arena.mutate(|mc| {
-        let h = Strings::new(mc);
-        let text = h.external_counted(Lazy("q".repeat(100), Rc::new(Cell::new(0))), 100, 7).unwrap();
-        assert_eq!(h.host_of(text), Some((7, 0, 100)));
-        let part = substring(&h, text, 10, 90).unwrap();
-        assert_eq!(h.host_of(part), Some((7, 10, 80)));
-        let unnumbered = h.external_counted(Lazy("q".repeat(100), Rc::new(Cell::new(0))), 100, 0).unwrap();
-        assert_eq!(h.host_of(unnumbered), None);
-        assert_eq!(h.host_of(string(&h, "short")), None);
+        let text = concat(&h, string(&h, &"q".repeat(300)), string(&h, &"q".repeat(300))).unwrap();
+        let part = substring(&h, text, 10, 590).unwrap();
+        for (counted, chars) in [(text, 600), (part, 580)] {
+            let Some(Text::Extern(external)) = Text::of(counted.value()) else { panic!("a long string is a view of a store") };
+            assert_eq!(h.counted_info(external).map(|info| (info.bytes, info.chars)), Some((chars, chars)));
+        }
+        let uncounted = h.stored(&"\u{e9}".repeat(50)).unwrap();
+        assert_eq!((len(&h, uncounted), byte_len(&h, uncounted)), (50, 100));
     });
 }

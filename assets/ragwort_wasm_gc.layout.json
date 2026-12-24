@@ -1,6 +1,6 @@
 {
   "format": 3,
-  "stamp": "0xb437d865c6265307",
+  "stamp": "0x61566f3845e1f406",
   "objects": {
     "pair": {
       "number": 15,
@@ -32,8 +32,7 @@
       "fields": {
         "owner": { "offset": 8, "type": "private" },
         "hash": { "offset": 16, "type": "u64" },
-        "range": { "offset": 24, "type": "u64" },
-        "host": { "offset": 32, "type": "u64" }
+        "range": { "offset": 24, "type": "u64" }
       }
     },
     "boxed_flonum": {
@@ -43,14 +42,14 @@
       }
     },
     "external": {
-      "number": 30,
+      "number": 29,
       "fields": {
         "kind": { "offset": 8, "type": "u32" },
         "number": { "offset": 16, "type": "u64" }
       }
     },
     "table": {
-      "number": 31,
+      "number": 30,
       "fields": {
         "index": { "offset": 8, "type": "ref", "to": "table_index" },
         "pairs": { "offset": 16, "type": "ref", "to": "table_entries" },
@@ -63,7 +62,7 @@
       }
     },
     "table_record": {
-      "number": 34,
+      "number": 31,
       "fields": {
         "shape": { "offset": 8, "type": "ref", "to": "shape" },
         "own": { "offset": 16, "type": "ref", "to": "table" },
@@ -72,17 +71,17 @@
       "items": { "offset": 32, "type": "value" }
     },
     "table_index": {
-      "number": 37,
+      "number": 34,
       "fields": {},
       "items": { "offset": 8, "type": "u64" }
     },
     "table_entries": {
-      "number": 38,
+      "number": 35,
       "fields": {},
       "items": { "offset": 8, "type": "value" }
     },
     "shape": {
-      "number": 35,
+      "number": 32,
       "fields": {
         "index": { "offset": 8, "type": "ref", "to": "table_index" },
         "pairs": { "offset": 16, "type": "ref", "to": "table_entries" },
@@ -101,40 +100,25 @@
       }
     },
     "shape_children": {
-      "number": 36,
+      "number": 33,
       "fields": {},
       "items": { "offset": 8, "type": "weak", "to": "shape" }
     },
-    "extern_table": {
-      "number": 33,
-      "fields": {
-        "memo": { "offset": 8, "type": "ref", "to": "table" },
-        "fields": { "offset": 16, "type": "ref", "to": "table_record" },
-        "walk": { "offset": 24, "type": "ref", "to": "table_entries" },
-        "shape": { "offset": 32, "type": "ref", "to": "shape" },
-        "writable": { "offset": 40, "type": "bool" },
-        "meta": { "offset": 48, "type": "value" },
-        "limit": { "offset": 56, "type": "u64" },
-        "cursor": { "offset": 64, "type": "u64" },
-        "plain": { "offset": 72, "type": "u64" },
-        "host": { "offset": 80, "type": "private" }
-      }
-    },
     "box": {
-      "number": 41,
+      "number": 38,
       "fields": {
         "value": { "offset": 8, "type": "value" }
       }
     },
     "struct": {
-      "number": 46,
+      "number": 43,
       "fields": {
         "kind": { "offset": 8, "type": "ref", "to": "struct_type" }
       },
       "items": { "offset": 16, "type": "value" }
     },
     "struct_type": {
-      "number": 45,
+      "number": 42,
       "fields": {
         "name": { "offset": 8, "type": "value" },
         "names": { "offset": 16, "type": "value" },
@@ -150,7 +134,7 @@
       "items": { "offset": 88, "type": "value" }
     },
     "module": {
-      "number": 44,
+      "number": 41,
       "fields": {
         "name": { "offset": 8, "type": "value" },
         "names": { "offset": 16, "type": "value" },
@@ -159,7 +143,7 @@
       "items": { "offset": 32, "type": "value" }
     },
     "wasm_closure": {
-      "number": 51,
+      "number": 48,
       "fields": {
         "func_idx": { "offset": 8, "type": "u32" },
         "arity": { "offset": 16, "type": "u32" }
@@ -167,12 +151,12 @@
       "items": { "offset": 24, "type": "value" }
     },
     "wasm_clauses": {
-      "number": 52,
+      "number": 49,
       "fields": {},
       "items": { "offset": 8, "type": "u64" }
     },
     "wasm_case_closure": {
-      "number": 53,
+      "number": 50,
       "fields": {
         "table_base": { "offset": 8, "type": "u32" },
         "clauses": { "offset": 16, "type": "ref", "to": "wasm_clauses" }
@@ -180,7 +164,7 @@
       "items": { "offset": 24, "type": "value" }
     },
     "wasm_winder": {
-      "number": 54,
+      "number": 51,
       "fields": {
         "before": { "offset": 8, "type": "value" },
         "after": { "offset": 16, "type": "value" },
@@ -188,7 +172,7 @@
       }
     },
     "wasm_continuation": {
-      "number": 55,
+      "number": 52,
       "fields": {
         "winders": { "offset": 8, "type": "value" },
         "marks": { "offset": 16, "type": "value" },
@@ -204,7 +188,7 @@
       "items": { "offset": 88, "type": "value" }
     },
     "wasm_coroutine": {
-      "number": 57,
+      "number": 54,
       "fields": {
         "proc": { "offset": 8, "type": "value" },
         "segment": { "offset": 16, "type": "value" },
@@ -221,7 +205,7 @@
       }
     },
     "wasm_jump": {
-      "number": 56,
+      "number": 53,
       "fields": {
         "kind": { "offset": 8, "type": "u32" },
         "target": { "offset": 16, "type": "value" },
@@ -308,32 +292,6 @@
         "flags": { "offset": 8, "type": "u32" },
         "own_inline_limit": { "offset": 12, "type": "u32" }
       }
-    },
-    "host_text": {
-      "bytes": 8,
-      "fields": {
-        "start": { "offset": 0, "type": "u32" },
-        "len": { "offset": 4, "type": "u32" }
-      }
-    },
-    "host_object_item": {
-      "bytes": 32,
-      "fields": {
-        "tag": { "offset": 0, "type": "u64" },
-        "bits": { "offset": 8, "type": "u64" },
-        "extra": { "offset": 16, "type": "u64" },
-        "text_len": { "offset": 24, "type": "u64" }
-      }
-    },
-    "host_object_exchange": {
-      "bytes": 112,
-      "fields": {
-        "key": { "offset": 0, "type": "record", "to": "host_object_item" },
-        "value": { "offset": 32, "type": "record", "to": "host_object_item" },
-        "result": { "offset": 64, "type": "record", "to": "host_object_item" },
-        "buffer_address": { "offset": 96, "type": "u64" },
-        "buffer_capacity": { "offset": 104, "type": "u64" }
-      }
     }
   },
   "tag_mask": { "type": "u64", "value": 15 },
@@ -369,8 +327,8 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0x3a0274d0013fad94" },
-  "record_layouts": { "type": "u64", "value": "0xbe0f6e89863dbd19" },
+  "object_layouts": { "type": "u64", "value": "0x4d362d770cf9eefe" },
+  "record_layouts": { "type": "u64", "value": "0x727e51279910708a" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
   "extern_string.counted_bits": { "type": "u32", "value": 31 },
@@ -485,33 +443,6 @@
   "hint_epoch_shift": { "type": "u32", "value": 32 },
   "hint_cells_max": { "type": "u32", "value": 1048576 },
   "hint_absent": { "type": "u32", "value": 4294967295 },
-  "host_object.op.table_len": { "type": "u32", "value": 0 },
-  "host_object.op.table_has": { "type": "u32", "value": 1 },
-  "host_object.op.table_get": { "type": "u32", "value": 2 },
-  "host_object.op.table_set": { "type": "u32", "value": 3 },
-  "host_object.op.table_delete": { "type": "u32", "value": 4 },
-  "host_object.op.table_keys": { "type": "u32", "value": 5 },
-  "host_object.op.table_get_at": { "type": "u32", "value": 6 },
-  "host_object.op.table_clear": { "type": "u32", "value": 7 },
-  "host_object.op.vector_get": { "type": "u32", "value": 8 },
-  "host_object.op.vector_set": { "type": "u32", "value": 9 },
-  "host_object.op.take_text": { "type": "u32", "value": 10 },
-  "host_object.op.string_text": { "type": "u32", "value": 11 },
-  "host_object.tag.void": { "type": "u64", "value": 0 },
-  "host_object.tag.none": { "type": "u64", "value": 1 },
-  "host_object.tag.boolean": { "type": "u64", "value": 2 },
-  "host_object.tag.char": { "type": "u64", "value": 3 },
-  "host_object.tag.integer": { "type": "u64", "value": 4 },
-  "host_object.tag.real": { "type": "u64", "value": 5 },
-  "host_object.tag.string": { "type": "u64", "value": 6 },
-  "host_object.tag.symbol": { "type": "u64", "value": 7 },
-  "host_object.tag.table": { "type": "u64", "value": 8 },
-  "host_object.tag.vector": { "type": "u64", "value": 9 },
-  "host_object.tag.unset": { "type": "u64", "value": 255 },
-  "host_object.stored": { "type": "i64", "value": 0 },
-  "host_object.refused": { "type": "i64", "value": 1 },
-  "host_object.no_positions": { "type": "i64", "value": 2 },
-  "host_object.no_limit": { "type": "u32", "value": 4294967295 },
   "error_sentinel": { "type": "u64", "value": 1 },
   "last_error_bytes": { "type": "u32", "value": 4 },
   "status.ok": { "type": "i32", "value": 0 },
@@ -560,7 +491,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0x76e545019961b890" },
+  "intrinsics": { "type": "u64", "value": "0x33f584e87d0f392b" },
   "kind_names": { "type": "u64", "value": "0xc3bca920758ea5cf" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -595,7 +526,7 @@
   "kind_of_class.char": { "type": "u8", "value": 10 },
   "kind_of_class.inline_string": { "type": "u8", "value": 1 },
   "kind_of_class.cursor": { "type": "u8", "value": 21 },
-  "kind_types": { "type": "u16", "value": 58 },
+  "kind_types": { "type": "u16", "value": 55 },
   "kind_of_type.0": { "type": "u8", "value": 0 },
   "kind_of_type.1": { "type": "u8", "value": 27 },
   "kind_of_type.2": { "type": "u8", "value": 27 },
@@ -617,44 +548,41 @@
   "kind_of_type.18": { "type": "u8", "value": 15 },
   "kind_of_type.19": { "type": "u8", "value": 15 },
   "kind_of_type.20": { "type": "u8", "value": 15 },
-  "kind_of_type.21": { "type": "u8", "value": 15 },
+  "kind_of_type.21": { "type": "u8", "value": 27 },
   "kind_of_type.22": { "type": "u8", "value": 27 },
   "kind_of_type.23": { "type": "u8", "value": 27 },
   "kind_of_type.24": { "type": "u8", "value": 27 },
   "kind_of_type.25": { "type": "u8", "value": 27 },
   "kind_of_type.26": { "type": "u8", "value": 27 },
   "kind_of_type.27": { "type": "u8", "value": 27 },
-  "kind_of_type.28": { "type": "u8", "value": 27 },
-  "kind_of_type.29": { "type": "u8", "value": 24 },
-  "kind_of_type.30": { "type": "u8", "value": 16 },
+  "kind_of_type.28": { "type": "u8", "value": 24 },
+  "kind_of_type.29": { "type": "u8", "value": 16 },
+  "kind_of_type.30": { "type": "u8", "value": 6 },
   "kind_of_type.31": { "type": "u8", "value": 6 },
-  "kind_of_type.32": { "type": "u8", "value": 7 },
-  "kind_of_type.33": { "type": "u8", "value": 6 },
-  "kind_of_type.34": { "type": "u8", "value": 6 },
+  "kind_of_type.32": { "type": "u8", "value": 27 },
+  "kind_of_type.33": { "type": "u8", "value": 27 },
+  "kind_of_type.34": { "type": "u8", "value": 27 },
   "kind_of_type.35": { "type": "u8", "value": 27 },
   "kind_of_type.36": { "type": "u8", "value": 27 },
   "kind_of_type.37": { "type": "u8", "value": 27 },
-  "kind_of_type.38": { "type": "u8", "value": 27 },
+  "kind_of_type.38": { "type": "u8", "value": 19 },
   "kind_of_type.39": { "type": "u8", "value": 27 },
-  "kind_of_type.40": { "type": "u8", "value": 27 },
-  "kind_of_type.41": { "type": "u8", "value": 19 },
-  "kind_of_type.42": { "type": "u8", "value": 27 },
-  "kind_of_type.43": { "type": "u8", "value": 17 },
-  "kind_of_type.44": { "type": "u8", "value": 27 },
-  "kind_of_type.45": { "type": "u8", "value": 20 },
-  "kind_of_type.46": { "type": "u8", "value": 14 },
-  "kind_of_type.47": { "type": "u8", "value": 25 },
-  "kind_of_type.48": { "type": "u8", "value": 26 },
-  "kind_of_type.49": { "type": "u8", "value": 22 },
-  "kind_of_type.50": { "type": "u8", "value": 23 },
-  "kind_of_type.51": { "type": "u8", "value": 8 },
-  "kind_of_type.52": { "type": "u8", "value": 27 },
-  "kind_of_type.53": { "type": "u8", "value": 8 },
-  "kind_of_type.54": { "type": "u8", "value": 27 },
-  "kind_of_type.55": { "type": "u8", "value": 8 },
-  "kind_of_type.56": { "type": "u8", "value": 27 },
-  "kind_of_type.57": { "type": "u8", "value": 18 },
-  "kind_of_type.58": { "type": "u8", "value": 27 },
+  "kind_of_type.40": { "type": "u8", "value": 17 },
+  "kind_of_type.41": { "type": "u8", "value": 27 },
+  "kind_of_type.42": { "type": "u8", "value": 20 },
+  "kind_of_type.43": { "type": "u8", "value": 14 },
+  "kind_of_type.44": { "type": "u8", "value": 25 },
+  "kind_of_type.45": { "type": "u8", "value": 26 },
+  "kind_of_type.46": { "type": "u8", "value": 22 },
+  "kind_of_type.47": { "type": "u8", "value": 23 },
+  "kind_of_type.48": { "type": "u8", "value": 8 },
+  "kind_of_type.49": { "type": "u8", "value": 27 },
+  "kind_of_type.50": { "type": "u8", "value": 8 },
+  "kind_of_type.51": { "type": "u8", "value": 27 },
+  "kind_of_type.52": { "type": "u8", "value": 8 },
+  "kind_of_type.53": { "type": "u8", "value": 27 },
+  "kind_of_type.54": { "type": "u8", "value": 18 },
+  "kind_of_type.55": { "type": "u8", "value": 27 },
   "kind_constants": { "type": "u32", "value": 32 },
   "kind_of_constant.0": { "type": "u8", "value": 5 },
   "kind_of_constant.1": { "type": "u8", "value": 5 },

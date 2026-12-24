@@ -514,11 +514,10 @@ pub enum Intrinsic {
     /// `(bytevector-length bv)`: returns the length in bytes of bytevector `bv`.
     #[op("bytevector-length", 1, FOLD | TRUTHY)] BytevectorLength,
     /// `(bytevector-copy bv [start [end]])`: returns a new mutable bytevector with the bytes of `bv` in range `[start, end)`.
-    /// It is the way to get bytes that can be written from a read-only bytevector, such as the result of `string->utf8` or 
-    /// an immutable external bytevector.
+    /// It is the way to get bytes that can be written from a read-only bytevector, such as the result of `string->utf8`.
     #[op("bytevector-copy", ragwort_common_core::arity::Shape::between(1, 3), TRUTHY)] BytevectorCopy,
     /// `(bytevector-mutable? bv)`: returns `#t` if the bytes of bytevector `bv` can be written, and `#f` if `bv` is read-only:
-    /// a literal, the result of `string->utf8`, or bytes that the host handed over as read-only.
+    /// a literal or the result of `string->utf8`.
     #[op("bytevector-mutable?", 1, FOLD)] IsBytevectorMutable,
     /// `(bytevector-int-ref bv k big kind)`: decodes an integer starting at byte offset `k` in
     /// bytevector `bv`; `big` specifies endianness (`#t` for big-endian, `#f` for little-endian), and
@@ -549,7 +548,7 @@ pub enum Intrinsic {
     /// `(vector? x)`: returns `#t` if `x` is a vector, and `#f` otherwise.
     #[op("vector?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Vector))] IsVector,
     /// `(vector-ref v k)`: returns the element at zero-based index `k` in vector `v`.
-    #[op("vector-ref", 2, FOLD | CHANGES, needs_first = Kinds::of(Kind::Vector).or(Kinds::of(Kind::External)))] VectorRef,
+    #[op("vector-ref", 2, FOLD | CHANGES, needs_first = Kinds::of(Kind::Vector))] VectorRef,
     #[area(TablesArea::dispatch)]
     /// `(make-table [room])`: allocates an empty table. With `room`, the table can take that many
     /// entries before it has to grow.

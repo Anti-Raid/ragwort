@@ -16,7 +16,7 @@ use ragwort_common_core::gc::Value;
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG,
-    CURSOR_TAG, Class, ERR_NOT_FOUND, EXTERN_TABLE, EXTERN_TABLE_FIELDS, EXTERN_TABLE_MEMO, FALSE, FALSE_IDS, FIXNUM_MASK,
+    CURSOR_TAG, Class, ERR_NOT_FOUND, FALSE, FALSE_IDS, FIXNUM_MASK,
     FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, MODULE,
     INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET, OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD,
     PAIR_LENGTH, PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, STRUCT_TYPE_FIELDS, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
@@ -729,16 +729,15 @@ impl FastPaths {
     /// cell is `cell` bytes past the address in global `cells` (see [`FastPaths::hint_cells`]); each read site has its own.
     /// `wide` is an `i64` local that it overwrites, as it does the scratch local.
     ///
-    /// The values are in the table itself, or in the cache of a host table: a compact table that holds one value per key
+    /// The table is a compact table that holds one value per key
     /// of its shape, or a table that holds them in its entries array. The read compares `key` with the cell's key, and
-    /// that object's shape word, or 0 without a shape, joined with the epoch, with the cell's shape word. On a match it
+    /// the table's shape word, or 0 without a shape, joined with the epoch, with the cell's shape word. On a match it
     /// reads the value at the cell's position; without a shape it also compares the entry's key word with `key`. Anything else, an absent value included, calls
     /// `gc_table_get_hinted`, which reads the value as `gc_table_get` does and fills the cell. A collection that moves objects
     /// or frees a shape or a symbol changes the epoch, so no cell outlives the shape it names. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     ///
     /// A cell whose position is `HINT_ABSENT` remembers that the shape lacks `key`. The read then answers as `gc_table_get`
-    /// does for an absent key, the error sentinel with `ERR_NOT_FOUND` in the last-error word, unless `table` is a host table,
-    /// whose host may answer for the key.
+    /// does for an absent key, the error sentinel with `ERR_NOT_FOUND` in the last-error word.
     ///
     /// The slow path keeps the values in locals `kept` through a collection in the call. See [`FastPaths::keep`].
     ///
@@ -829,16 +828,6 @@ impl FastPaths {
         // Here a branch to 0 takes the compact path, to 1 the table path and to 2 the slow path.
         self.cell_key(code, cell);
         code.local_get(key).i64_ne().br_if(2);
-        self.is_object(code, table, EXTERN_TABLE);
-        code.if_(BlockType::Empty);
-        self.header(code, table);
-        code.local_tee(holder).i64_load(self.memarg(EXTERN_TABLE.field_offset(EXTERN_TABLE_FIELDS))).local_tee(wide).i64_eqz();
-        code.if_(BlockType::Empty);
-        code.local_get(holder).i64_load(self.memarg(EXTERN_TABLE.field_offset(EXTERN_TABLE_MEMO))).local_tee(wide).i64_eqz().br_if(4);
-        self.member_header(code, wide);
-        code.local_set(holder).br(3).end();
-        self.member_header(code, wide);
-        code.local_set(holder).br(1).end();
         self.is_object(code, table, TABLE_RECORD);
         code.if_(BlockType::Empty);
         self.header(code, table);
@@ -857,7 +846,7 @@ impl FastPaths {
         code.local_get(holder);
         Self::item_count(code, self.memarg(0));
         code.i32_ge_u().if_(BlockType::Empty);
-        self.absent(code, table, cell, 2);
+        self.absent(code, cell, 2);
         code.end();
         code.local_get(holder);
         self.cell_position(code, cell);
@@ -882,7 +871,7 @@ impl FastPaths {
         code.local_get(holder);
         Self::item_count(code, self.memarg(0));
         code.i32_ge_u().if_(BlockType::Empty);
-        self.absent(code, table, cell, 2);
+        self.absent(code, cell, 2);
         code.end();
         code.local_get(holder);
         self.cell_position(code, cell);
@@ -906,13 +895,11 @@ impl FastPaths {
         code.end();
     }
 
-    /// Answers an absent key for [`FastPaths::table_ref_hinted`] if the cell remembers its key as absent and `table` is no host
-    /// table, by a branch to `slow + 1` with the error sentinel. Otherwise it branches to `slow`, the slow path.
-    fn absent(&self, code: &mut InstructionSink<'_>, table: u32, cell: HintCell, slow: u32) {
+    /// Answers an absent key for [`FastPaths::table_ref_hinted`] if the cell remembers its key as absent, by
+    /// a branch to `slow + 1` with the error sentinel. Otherwise it branches to `slow`, the slow path.
+    fn absent(&self, code: &mut InstructionSink<'_>, cell: HintCell, slow: u32) {
         self.cell_position(code, cell);
         code.i32_const(HINT_ABSENT as i32).i32_ne().br_if(slow);
-        self.is_object(code, table, EXTERN_TABLE);
-        code.br_if(slow);
         code.global_get(self.last_error).i32_const(ERR_NOT_FOUND).i32_store(self.memarg32(0));
         code.i64_const(ERROR_SENTINEL).local_set(self.result).br(slow + 1);
     }
@@ -1259,7 +1246,7 @@ impl FastPaths {
         self.item(code, value, index, Self::vectors(), Import::VectorRef);
     }
 
-    /// Pushes 1 if `value` refers to a vector, mutable or not, else 0. An external vector is no such object.
+    /// Pushes 1 if `value` refers to a vector, mutable or not, else 0.
     pub fn is_vector_object(&self, code: &mut InstructionSink<'_>, value: u32) {
         self.is_owner(code, value, Self::vectors());
     }

@@ -5,10 +5,9 @@
 //! - [`Host`] builds on them. It works in linear memory where it can and calls the runtime otherwise.
 //! - [`Fault`] says why an operation failed.
 //! - [`Root`] keeps a value alive across steps. [`Roots`] tracks which root slots of a runtime are taken.
-//! - [`Host::push_external`] gives a program a token for a value of the host.
+//! - [`Shape`] is the keys of tables that a host makes many of.
+//! - [`Host::push_external`] gives a program a token for a value of the host. [`Externals`] holds those values for a runtime.
 //! - [`HostFunction`] is a Rust function that a program calls.
-//! - [`ExternalTable`] and [`ExternalVector`] are tables and vectors whose data the host keeps, and
-//!   [`Host::make_external_string`] makes a string whose text it keeps. [`Externals`] holds those of a runtime.
 
 use ragwort_wasm_engine::layout::{PAIR_HEAD_OFFSET, PAIR_LENGTH_OFFSET, PAIR_TAIL_OFFSET, VALUE_NULL};
 
@@ -18,7 +17,6 @@ pub mod base;
 mod code;
 mod coroutines;
 mod errors;
-mod external;
 mod fault;
 mod functions;
 mod immediate;
@@ -28,6 +26,7 @@ mod options;
 mod held;
 mod roots;
 mod runtime;
+mod shapes;
 #[cfg(test)]
 #[path = "tests/support.rs"]
 mod support;
@@ -37,9 +36,6 @@ mod chunks;
 #[cfg(test)]
 #[path = "tests/errors.rs"]
 mod error_objects;
-#[cfg(test)]
-#[path = "tests/externals.rs"]
-mod externals;
 #[cfg(test)]
 #[path = "tests/host.rs"]
 mod tests;
@@ -71,20 +67,20 @@ mod vm_recorded;
 pub use code::Code;
 pub use coroutines::{MAX_NESTED_RUNS, Resumed};
 pub use errors::{ErrorKind, TraceCall};
-pub use external::{CACHE_LIMIT, EXTERNAL_TEXT, ExternalTable, ExternalValue, ExternalVector, Externals, PlainValue, Refused};
 pub use fault::Fault;
 pub use functions::{Args, Arity, Failure, Functions, HostFlags, HostFunction, Reply};
 pub use immediate::Immediate;
 pub use load::{LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
-pub use held::{EXTERNAL_COST, Held, HeldList, Size};
+pub use held::{EXTERNAL_COST, Externals, Held, Size};
 pub use roots::{Root, Roots};
 pub use runtime::{Runtime, Step};
+pub use shapes::Shape;
 
 // `Host::cons` lists the fields of a pair in this order.
 const _: () = assert!(PAIR_HEAD_OFFSET == 8 && PAIR_TAIL_OFFSET == 16 && PAIR_LENGTH_OFFSET == 24);
 
-/// The most items of a vector that a host may allocate in linear memory: `MAX_INLINE_ITEMS` of the ABI.
+/// The most items of a vector, or values of a table with a shape, that a host may allocate in linear memory: `MAX_INLINE_ITEMS` of the ABI.
 const MAX_INLINE_ITEMS: usize = 16;
 
 /// Fast host operations on a runtime instance, built on a [`BaseHost`].
@@ -232,10 +228,8 @@ impl<'a> Host<'a> {
     /// }
     /// ```
     pub fn push_vector(&mut self, items: &[Slot]) -> Result<Slot, Fault> {
-        let mut words = Vec::with_capacity(items.len());
-        for item in items {
-            words.push(self.base.slot(*item)?.word());
-        }
+        let mut words = vec![Word::from_u32(0); items.len()];
+        self.base.read_slots(items, &mut words)?;
         let vector = self.make_vector(&words)?.word();
         self.base.push_args(&[vector])
     }

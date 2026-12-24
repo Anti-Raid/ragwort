@@ -90,17 +90,17 @@ impl<E: Engine> Runtime<E> {
         Ok(Step { runtime: self, bottom })
     }
 
-    /// Runs a full collection. The values of dropped [`Root`](crate::host::Root)s are freed too. Drops the host's tables, vectors and
-    /// texts that were collected.
+    /// Runs a full collection. The values of dropped [`Root`](crate::host::Root)s are freed too. Drops the values
+    /// whose externals were collected.
     pub fn collect(&mut self) -> Result<(), Fault> {
         let mut host = Host::new(BaseHost::new(&mut self.instance, self.addresses), self.code.roots(), self.code.externals())?;
         host.base_mut().call_status(Export::Collect, &[])?;
         host.clear_externals()
     }
 
-    /// Returns how many tables, vectors, texts and values of externals the host keeps for the runtime.
+    /// Returns how many values the host keeps for externals of the runtime.
     pub fn externals(&self) -> usize {
-        self.code.externals().live() + self.code.externals().held().live()
+        self.code.externals().live()
     }
 
     /// Returns how many modules are linked that loads made.

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::gc::raw::Raw;
-use crate::string::{ExternalText, Str, Strings, concat, display, equal, equal_str, from_str, hash, len, substring};
+use crate::string::{Str, Strings, concat, display, equal, equal_str, from_str, hash, len, substring};
 use crate::gc::table::{Ephemerons, Strong, TableHead, WeakObjects};
 
 objects! {
@@ -279,7 +279,7 @@ fn model_fuzz() {
             let live = world.live();
             // The plan for a text operation, computed from the model: the slot whose object gets new text,
             // and the text that the object should then hold.
-            let external = rng.chance(2);
+            let outside = rng.chance(2);
             let mut cut = None;
             let text_plan = match op {
                 16 => {
@@ -382,8 +382,8 @@ fn model_fuzz() {
                             }
                             16 if plan.is_some() => {
                                 let fresh = plan.as_ref().unwrap().1.clone();
-                                let s = if external {
-                                    h.external(ExternalText::new(fresh))?
+                                let s = if outside {
+                                    h.stored(&fresh)?
                                 } else {
                                     from_str(&h, &fresh)?
                                 };

@@ -98,10 +98,7 @@ pub fn intrinsic(op: u32, count: u32) -> u64 {
             Failed::Status(ERR_OUT_OF_BOUNDS).report();
             return ERROR_SENTINEL;
         }
-        let mut result = rt.run_intrinsic(op, count);
-        if let Some(status) = crate::hosted::failure() {
-            result = Err(Failed::Status(status));
-        }
+        let result = rt.run_intrinsic(op, count);
         // The arguments go even when the allowance is spent: popping them is cleanup.
         rt.stacks.pop(count);
         rt.pause_if_due();
@@ -171,7 +168,6 @@ impl Runtime {
         if collected {
             self.collect_for_call().map_err(Failed::Status)?;
         }
-        crate::hosted::begin_operation();
         let mut result = self.call_intrinsic(op, fns, count);
         // Only the operation knows how much it allocates, so a collection that would have made the room may not have run.
         // Every operation allocates before it changes anything, or changes the same thing when it runs again.
@@ -187,7 +183,7 @@ impl Runtime {
         let Runtime { arena, stacks, .. } = self;
         let (result, allocated) = arena.mutate(|mc| {
             let before = mc.made();
-            let mut result = match stacks.arguments(mc, count) {
+            let result = match stacks.arguments(mc, count) {
                 Ok((segment, first)) => {
                     let result = Runtime::call_value(mc, fns, segment, first, count);
                     if result.is_err()
@@ -199,10 +195,6 @@ impl Runtime {
                 }
                 Err(_) => Err(Fault::Malformed),
             };
-            // The host texts that the operation read are paid for as its work.
-            if crate::hosted::settle_work(mc).is_err() {
-                result = Err(Fault::OutOfFuel);
-            }
             (result, mc.made().saturating_sub(before))
         });
         // The operation did not ask before it allocated, so the next call asks for what it took.

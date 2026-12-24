@@ -96,10 +96,10 @@ fn the_json_gives_the_fields_of_objects_and_records_as_they_are_declared() {
         STRUCT.number
     );
     assert!(json.contains(&instance));
-    let area = "    \"host_text\": {
+    let area = "    \"scratch\": {
       \"bytes\": 8,
       \"fields\": {
-        \"start\": { \"offset\": 0, \"type\": \"u32\" },
+        \"base\": { \"offset\": 0, \"type\": \"u32\" },
         \"len\": { \"offset\": 4, \"type\": \"u32\" }
       }
     },
@@ -145,13 +145,12 @@ fn the_stamp_covers_every_part_of_an_object_and_a_record() {
         FieldLayout { ty: FieldType::Word("u32"), ..HEAD },
         FieldLayout { ty: FieldType::Word("u64"), ..HEAD },
     ];
-    static RECORD_FIELDS: [RecordField; 6] = [
+    static RECORD_FIELDS: [RecordField; 5] = [
         BASE,
         RecordField { name: "bass", ..BASE },
         RecordField { offset: 4, ..BASE },
         RecordField { ty: RecordType::Value, ..BASE },
         RecordField { ty: RecordType::Word("u64"), ..BASE },
-        RecordField { ty: RecordType::Record("u64"), ..BASE },
     ];
     let pair = DATA_OBJECTS[0];
     let hash = pair.hash(ConstHash::START).finish();

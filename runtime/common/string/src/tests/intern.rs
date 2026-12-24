@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::testing::*;
-use crate::{ExternalText, concat, display};
+use crate::{concat, display};
 
 thread_local! {
     /// The mask of hash bits that [`probe_hash`] keeps.
@@ -81,9 +81,9 @@ fn one_symbol_per_name() {
     for text in ["content", "", "café", "日本語", "😀", &"long name ".repeat(300)] {
         let half = (0..=text.len() / 2).rev().find(|&i| text.is_char_boundary(i)).unwrap();
         let joined = concat(&h, from_str(&h, &text[..half]).unwrap(), from_str(&h, &text[half..]).unwrap()).unwrap();
-        let external = h.external(ExternalText::new(String::from(text))).unwrap();
+        let slice = h.slice_of(text);
         let first = intern(&h, &table, joined).unwrap();
-        for s in [from_str(&h, text).unwrap(), joined, external] {
+        for s in [from_str(&h, text).unwrap(), joined, slice] {
             assert_eq!(intern(&h, &table, s), Ok(first), "{text:?}");
         }
         assert_eq!(intern_str(&h, &table, text), Ok(first));

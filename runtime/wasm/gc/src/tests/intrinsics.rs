@@ -6,7 +6,7 @@ use ragwort_common_intrinsics::Intrinsic;
 
 use crate::test_ops::*;
 use crate::abi::*;
-use crate::{ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};
+use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};
 
 fn fix(n: i64) -> u64 {
     Value::fixnum(n).expect("fixnum").to_bits()
@@ -366,6 +366,148 @@ fn a_call_that_runs_out_of_memory_pays_for_the_collection_of_its_second_try() {
     assert_eq!(call("make-vector", &[fix(i64::from(len)), fix(0)]), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     gc_reset();
+}
+
+#[test]
+fn a_shaped_table_takes_the_slots_on_the_stack() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert!(crate::coroutines::push(fix(7)) >= 0);
+    let shape = shape_of(&[fix(1), fix(2), fix(3)]);
+    assert_eq!(gc_set_work(1_000), OK);
+    let table = shaped_table(shape, &[fix(10), fix(20), fix(30)]);
+    for key in 1..4 {
+        assert_eq!(gc_table_get(table, fix(key)), fix(10 * key));
+    }
+    assert_eq!((crate::coroutines::depth(), gc_work_left()), (1, 997));
+    // A failure pops the slots too.
+    let numbers: Vec<u64> = (0..65).map(fix).collect();
+    assert_eq!((shaped_table(shape, &numbers), crate::last_error()), (ERROR_SENTINEL, ERR_OUT_OF_BOUNDS as u32));
+    assert_eq!((shaped_table(table, &[fix(1)]), crate::last_error()), (ERROR_SENTINEL, ERR_TYPE as u32));
+    assert_eq!(crate::coroutines::depth(), 1);
+    // A key without a value is absent.
+    let short = shaped_table(shape, &[fix(10), fix(20)]);
+    assert_eq!((gc_table_get(short, fix(2)), gc_table_len(short)), (fix(20), 2));
+    assert_eq!((gc_table_get(short, fix(3)), crate::last_error()), (ERROR_SENTINEL, ERR_NOT_FOUND as u32));
+    assert_eq!(crate::coroutines::depth(), 1);
+    // More slots than there are: the stack stays as it is.
+    assert_eq!((gch_shaped_table(shape, 3), crate::last_error()), (ERROR_SENTINEL, ERR_OUT_OF_BOUNDS as u32));
+    assert_eq!(crate::coroutines::depth(), 1);
+}
+
+#[test]
+fn names_in_the_scratch_buffer_make_a_shape() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let names = ["id", "a much longer name", "", "\u{e9}t\u{e9}"];
+    let mut keys = Vec::new();
+    for name in names {
+        write_text(name);
+        keys.push(gc_intern_from_scratch(name.len() as u32));
+    }
+    let (count, len) = write_texts(&names);
+    assert_eq!(gc_set_work(1_000), OK);
+    let shape = gch_shape_from_scratch(count, len);
+    assert_eq!(gc_work_left(), 1_000 - u64::from(len));
+    assert_eq!(shape_of(&keys), shape);
+    keys.reverse();
+    assert_ne!(shape_of(&keys), shape);
+    let (count, len) = write_texts(&[]);
+    assert_eq!(gch_shape_from_scratch(count, len), shape_of(&[]));
+
+    let many: Vec<String> = (0..65).map(|number| format!("key-{number}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for (names, status) in [(&["a", "b", "a"][..], ERR_INVALID_ARG), (&many[..], ERR_OUT_OF_BOUNDS)] {
+        let (count, len) = write_texts(names);
+        assert_eq!((gch_shape_from_scratch(count, len), crate::last_error()), (ERROR_SENTINEL, status as u32));
+    }
+    let (count, len) = write_texts(&many[..64]);
+    assert_ne!(gch_shape_from_scratch(count, len), ERROR_SENTINEL);
+}
+
+#[test]
+fn texts_in_the_scratch_buffer_become_strings_on_the_stack() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert!(crate::coroutines::push(fix(7)) >= 0);
+    let long = "x".repeat(5_000);
+    let texts = ["short", "", "a text of the arena", &long, "\u{1f600} is one character"];
+    let (count, len) = write_texts(&texts);
+    assert_eq!(gc_set_work(100_000), OK);
+    assert_eq!(gch_strings_from_scratch(count, len), 1);
+    assert_eq!((crate::coroutines::depth(), gc_work_left()), (6, 100_000 - u64::from(len)));
+    for (index, text) in texts.iter().enumerate() {
+        let string = crate::coroutines::slot(1 + index);
+        let copied = gc_string_to_scratch(string);
+        let bytes = with_arena_mut(Vec::new(), |rt| rt.scratch.bytes[..copied as usize].to_vec());
+        assert_eq!(bytes, text.as_bytes());
+    }
+    // More strings than the segment has room for.
+    let many: Vec<String> = (0..20_000).map(|number| format!("text number {number}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let (count, len) = write_texts(&many);
+    assert_eq!(gc_set_work(u64::MAX / 4), OK);
+    assert_eq!(gch_strings_from_scratch(count, len), 6);
+    assert_eq!(crate::coroutines::depth(), 20_006);
+    write_text(many[19_999]);
+    assert_eq!(crate::coroutines::slot(20_005), gc_string_from_scratch(many[19_999].len() as u32));
+    let (count, len) = write_texts(&[]);
+    assert_eq!(gch_strings_from_scratch(count, len), 20_006);
+}
+
+/// A collection that is due runs before the first string or symbol is made, since only the stack keeps them.
+#[test]
+fn texts_from_the_scratch_buffer_ask_for_a_collection_first() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let names = ["a first new name", "a second new name", "a third new name"];
+    crate::stress_collections(true);
+    for shape in [true, false] {
+        // The collection comes only after something was allocated.
+        assert_ne!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
+        let (count, len) = write_texts(&names);
+        let collections = (gc_majors(), gc_minors());
+        if shape {
+            assert_ne!(gch_shape_from_scratch(count, len), ERROR_SENTINEL);
+        } else {
+            assert_eq!(gch_strings_from_scratch(count, len), 0);
+        }
+        assert_ne!((gc_majors(), gc_minors()), collections, "shape: {shape}");
+    }
+    crate::stress_collections(false);
+    for (index, name) in names.into_iter().enumerate() {
+        write_text(name);
+        assert_eq!(crate::coroutines::slot(index), gc_string_from_scratch(name.len() as u32));
+    }
+}
+
+/// Each failure makes nothing and leaves the stack and the buffer as they were.
+#[test]
+fn texts_that_do_not_fit_the_scratch_buffer_are_refused() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let (count, len) = write_texts(&["first text", "second text"]);
+    let capacity = with_arena_mut(0, |rt| rt.scratch.bytes.len()) as u32;
+    // Fewer bytes than the texts have, no room for the lengths, a count whose lengths no memory holds, and more than the buffer.
+    let mut refused = vec![(count, len - 1, ERR_OUT_OF_BOUNDS), (count, 7, ERR_OUT_OF_BOUNDS), (u32::MAX, len, ERR_OUT_OF_BOUNDS)];
+    refused.push((count, capacity + 1, ERR_OUT_OF_BOUNDS));
+    for (count, len, status) in refused {
+        assert_eq!((gch_shape_from_scratch(count, len), crate::last_error()), (ERROR_SENTINEL, status as u32), "{count}, {len}");
+        assert_eq!((gch_strings_from_scratch(count, len), crate::last_error()), (-status, status as u32), "{count}, {len}");
+    }
+    // The length of a text reaches far past the end, and then a text ends inside a character.
+    with_arena_mut((), |rt| rt.scratch.bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes()));
+    assert_eq!((gch_strings_from_scratch(count, len), crate::last_error()), (-ERR_OUT_OF_BOUNDS, ERR_OUT_OF_BOUNDS as u32));
+    let (count, len) = write_texts(&["\u{e9}"]);
+    with_arena_mut((), |rt| rt.scratch.bytes[0] = 1);
+    assert_eq!((gch_shape_from_scratch(count, len), crate::last_error()), (ERROR_SENTINEL, ERR_INVALID_ARG as u32));
+    assert_eq!((gch_strings_from_scratch(count, len), crate::last_error()), (-ERR_INVALID_ARG, ERR_INVALID_ARG as u32));
+    // Without work left, nothing is read.
+    let (count, len) = write_texts(&["first text", "second text"]);
+    assert_eq!(gc_set_work(u64::from(len) - 1), OK);
+    assert_eq!(gch_strings_from_scratch(count, len), -ERR_OUT_OF_WORK);
+    assert_eq!(gc_set_work(100), OK);
+    assert_eq!((crate::coroutines::depth(), gch_strings_from_scratch(count, len)), (0, 0));
 }
 
 #[test]

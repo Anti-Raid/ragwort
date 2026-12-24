@@ -13,7 +13,7 @@ by the facts of the layout JSON (4.14).
 can load and run programs without. A host passes the exports of `compiled code` through when it instantiates a
 compiled module, and needs to know nothing more about them. The exception is `gc_intrinsic`, which a host may call too.
 
-The prefix `gch_` marks an export that exists only for hosts, such as `gch_vector`, which stands in for an intrinsic call, `gch_charge` and `gch_host_fault`.
+The prefix `gch_` marks an export that exists only for hosts, such as `gch_vector`, `gch_shaped_table` and `gch_table_freeze`, which stand in for an intrinsic call, `gch_charge` and `gch_host_fault`.
 
 ### 5.1 Lifecycle & Arena Statistics
 
@@ -27,7 +27,7 @@ The prefix `gch_` marks an export that exists only for hosts, such as `gch_vecto
 | `gc_layout_stamp` | `() -> u64` | both | Returns the stamp of the layout constants (Section 4.6). Works even if uninitialized. |
 | `gc_support_module` | `() -> u32` | host | Returns the byte address of the support module's bytes (Section 4.15). Works even if uninitialized. |
 | `gc_support_module_len` | `() -> u32` | host | Returns the length in bytes of the support module. Works even if uninitialized. |
-| `gc_reset` | `()` | host (optional) | Drops the arena, clears scratch/dead-handle queue, and resets error and collection-request flags. |
+| `gc_reset` | `()` | host (optional) | Drops the arena, clears the scratch buffer, and resets error and collection-request flags. |
 | `gc_last_error_addr` | `() -> u32` | both | Returns the fixed byte address of the last-error word, the `i32` status of the most recent ABI call (Section 2). Works even if uninitialized. |
 | `gc_hint_epoch_addr` | `() -> u32` | both | Returns the fixed byte address of the epoch word of the inline table reads (Section 4.12). Works even if uninitialized. |
 | `gc_hint_cells` | `(count: u32) -> u32` | both | Returns the address of `count` new zeroed cells for inline table reads, or `0` (Section 4.12). The arena's budget counts them. Works even if uninitialized. |
@@ -68,11 +68,19 @@ Text and code pass between the host and the runtime through one reusable buffer.
 
 To make a string, the host writes the text at `scratch.base` and calls `gc_string_from_scratch`. It calls `gc_scratch_reserve` first only if the text is longer than `scratch.len`. To read a string, it calls `gc_string_to_scratch` and reads the bytes at `scratch.base`. A string of up to 7 bytes, and the text of a flat string, need neither (4.14).
 
+`gch_strings_from_scratch` and `gch_shape_from_scratch` (5.9) take several texts in one call. The host first writes the length of each text in bytes, as a little-endian `u32`, and then the texts themselves, one directly after the other. `count` is the number of texts, and `len` the number of bytes with the lengths. For `"id"` and `"name"`, `count` is 2 and `len` is 14:
+
+```text
+02 00 00 00  04 00 00 00  69 64  6e 61 6d 65
+length 2     length 4     i  d   n  a  m  e
+```
+
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
 | `gc_scratch_window` | `() -> u32` | host | Fixed byte address of the record `scratch` (`0` if uninitialized). |
 | `gc_scratch_reserve` | `(len: u32) -> u32` | host | Ensures the scratch buffer has at least `len` bytes and returns its linear-memory byte address. Returns `0` if uninitialized, and with `ERR_OUT_OF_MEMORY` if the heap has no room: a host must check, since writing the text at `0` would overwrite the runtime's own data. The buffer moves when it grows. |
 | `gc_string_from_scratch` | `(len: u32) -> u64` | host | Decodes `scratch[..len]` as UTF-8 into a Ragwort string. Spends `len` work units; fails with `ERR_INVALID_ARG` on invalid UTF-8 or `ERR_OUT_OF_BOUNDS` if `len` exceeds buffer size. |
+| `gch_strings_from_scratch` | `(count: u32, len: u32) -> i32` | host | Pushes a string for each of the `count` texts in `scratch[..len]`, in order, and returns the slot of the first one, counted from `Window.base`. Grows the stack segment if needed. Spends `len` work units. Pushes nothing on a failure: `-ERR_INVALID_ARG` for invalid UTF-8, `-ERR_OUT_OF_BOUNDS` for texts that reach past `len`. |
 | `gc_string_to_scratch` | `(s: u64) -> i32` | host | Copies the UTF-8 bytes of string `s` to `scratch[..len]` and returns `len`, growing the buffer if needed: `scratch.base` is its address after. Spends `len` work units before it copies (`ERR_TYPE` if `s` is not a string). |
 | `gc_intern_from_scratch` | `(len: u32) -> u64` | host | Decodes `scratch[..len]` as UTF-8 and interns it as a Ragwort symbol. Spends `len` work units. |
 | `gc_bytevector_from_scratch` | `(len: u32, immutable: u32) -> u64` | host (optional) | Copies `scratch[..len]` into a new bytevector (immutable when `immutable != 0`, mutable otherwise). |
@@ -122,8 +130,9 @@ intrinsic.
 | `gc_table_set` | `(table: u64, key: u64, val: u64) -> i32` | host | Inserts or updates `(key, val)`. Fails with `-ERR_IMMUTABLE` if frozen. |
 | `gc_table_delete` | `(table: u64, key: u64) -> i32` | host (optional) | Removes `key`. Returns `1` if removed, `0` if absent, or negative error (`-ERR_IMMUTABLE` if frozen). |
 | `gc_table_keys` | `(table: u64) -> u64` | host | Returns a newly allocated vector of all keys in insertion order. Spends `len` work units. |
-| `gc_make_shape` | `(keys: u64) -> u64` | host | Returns the shape of tables whose keys are the items of vector `keys`, in order. Spends `len` work units. A duplicate key or one without a stable identity fails with `ERR_INVALID_ARG`, too many keys with `ERR_OUT_OF_BOUNDS`. |
-| `gc_make_shaped_table` | `(shape: u64, values: u64) -> u64` | host | Returns a table of `shape` whose values are the items of vector `values`, in the order of its keys. Spends `len` work units. |
+| `gch_table_freeze` | `(table: u64) -> i32` | host | Makes `table` read-only for good, as `table-freeze!` does. The values in it can still change, and so can other tables of its shape. |
+| `gch_shape_from_scratch` | `(count: u32, len: u32) -> u64` | host | Returns the shape of tables whose keys are the symbols named by the `count` texts in `scratch[..len]`, in this order. The texts are laid out as in 5.4. Spends `len` work units. A duplicate key or invalid UTF-8 fails with `ERR_INVALID_ARG`. More than 64 keys, or texts that reach past `len`, fail with `ERR_OUT_OF_BOUNDS`. |
+| `gch_shaped_table` | `(shape: u64, count: u32) -> u64` | host | Returns a table of `shape` whose values are the top `count` slots below `Window.sp`, deepest first, in the order of its keys, and lowers `sp` past them, also on a failure. Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, if fewer slots are in use. Spends `count` work units. Keys past the last value stay absent, and values past the last key are ignored. A host can also write a small table itself (4.7). |
 
 ### 5.10 Strings, Symbols & Equality
 
@@ -263,12 +272,6 @@ make errors of kind `error` with the `make-error` intrinsic, and cannot forge ca
 | `gc_external_marks` | `() -> u32` | host | Fixed byte address of the record `external_marks` (4.5; `0` if uninitialized). |
 | `gc_grow_external_marks` | `(len: u32) -> i32` | host | Makes room for the bits of at least `len` indexes and at least twice as many as before, and updates the record `external_marks` (4.5). Returns `OK`, `-ERR_OUT_OF_MEMORY` or `-ERR_OUT_OF_WORK`. |
 | `gch_charge` | `(bytes: i64, against_heap: u32) -> i32` | host | Reports `bytes` that the host keeps for externals, or gives them back if `bytes` is negative (4.5). With `against_heap` not `0` they count against the arena's limit. Returns `OK`, `-ERR_OUT_OF_MEMORY` or `-ERR_OUT_OF_WORK`. |
-| `gc_dead_handle` | `() -> u64` | host | Pops and returns the oldest `handle` of a host table, vector or string that the collector freed (4.10), or `0` if the queue is empty. |
-| `gc_make_host_table` | `(handle: u64, shape: u64, writable: u32, bytes: u32, limit: u32) -> u64` | host | Makes an external table of the host's table `handle` (4.10), with `shape` or `#f`. Takes the handle. |
-| `gc_make_host_vector` | `(handle: u64, len: u32, writable: u32, bytes: u32, limit: u32) -> u64` | host | Makes an external vector of `len` items of the host's vector `handle` (4.10). Takes the handle. |
-| `gc_make_host_string` | `(handle: u64, bytes: u32, chars: u32) -> u64` | host | Makes a string of the host's text `handle` of `bytes` bytes and `chars` characters, without reading it (4.10). Takes the handle. `ERR_INVALID_ARG` if the counts cannot be UTF-8. |
-| `gc_string_host_text` | `(s: u64) -> u64` | host | The handle of the host's text that string `s` is a part of, with the part's byte range left at `gc_host_text_addr()` (4.10), or `0` and the area unchanged if `s` is no part of one. Reads no text. Sets the last-error word. |
-| `gc_host_text_addr` | `() -> u32` | host | The fixed byte address of the `HOST_TEXT_BYTES` (8) bytes where `gc_string_host_text` leaves a byte range (4.10). Works even if uninitialized. |
 
 ### 5.18 Weak References & Ephemeron Tables
 

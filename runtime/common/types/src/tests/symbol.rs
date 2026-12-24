@@ -32,9 +32,9 @@ fn one_symbol_per_name() {
             let half = text.len() / 2;
             let half = (0..=half).rev().find(|&i| text.is_char_boundary(i)).unwrap();
             let joined = concat(&h, from_str(&h, &text[..half]).unwrap(), from_str(&h, &text[half..]).unwrap()).unwrap();
-            let external = h.external(ExternalText::new(String::from(text))).unwrap();
+            let outside = h.stored(text).unwrap();
             let first = symbols.intern_str(&h, text).unwrap();
-            for s in [from_str(&h, text).unwrap(), joined, external] {
+            for s in [from_str(&h, text).unwrap(), joined, outside] {
                 assert_eq!(symbols.intern(&h, s), Ok(first), "{text:?}");
             }
             assert_eq!(symbols.intern_str(&h, text), Ok(first));

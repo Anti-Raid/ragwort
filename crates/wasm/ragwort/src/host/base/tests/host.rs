@@ -105,6 +105,21 @@ fn a_result_takes_the_place_of_the_slots_of_a_call() {
 }
 
 #[test]
+fn slots_are_read_in_the_order_that_the_host_lists_them() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let host = host.base_mut();
+    let start = host.push_args(&[fixnum(1), fixnum(2), fixnum(3)]).expect("room");
+    let mut words = [fixnum(0); 4];
+    let slots = [start.above(2), start, start, start.above(1)];
+    assert_eq!((host.read_slots(&slots, &mut words), words), (Ok(()), [3, 1, 1, 2].map(fixnum)));
+    assert_eq!(host.read_slots(&[], &mut []), Ok(()));
+    assert_eq!(host.read_slots(&[start, start.above(3)], &mut words), Err(Fault::OutOfRange));
+    assert_eq!(host.stack_top(), Ok(start.above(3)));
+}
+
+#[test]
 fn a_push_grows_the_stack_and_keeps_what_is_on_it() {
     let mut runtime = runtime(16 << 20);
     let mut step = runtime.step().expect("a step");
@@ -301,8 +316,7 @@ fn a_host_s_own_values_and_the_runtime_s_objects_have_a_kind() {
     let host = host.base_mut();
     // The kind number and the handle are the host's own.
     let external = host.call_value(Export::MakeExternal, &[1, 7]).expect("room").word();
-    let no_keys = host.call_value(Export::MakeVector, &[0, VALUE_NULL]).expect("room").word().bits();
-    let shape = host.call_value(Export::MakeShape, &[no_keys]).expect("room").word();
+    let shape = host.call_value(Export::ShapeFromScratch, &[0, 0]).expect("room").word();
     let start = host.push_args(&[external, shape]).expect("room");
     assert_eq!(host.slot(start).expect("a slot").kind(), Kind::External);
     assert_eq!(host.slot(start.above(1)).expect("a slot").kind(), Kind::Object);
@@ -349,7 +363,7 @@ struct Broken {
 
 /// Where [`Broken`] keeps its window, its stack of two slots and its heap.
 const ADDRESSES: Addresses =
-    Addresses { stack_window: 0, alloc_window: 0, root_window: 0, external_marks: 0, compiler_options: 0, host_text: 0, scratch_window: 0, marking: 0, page_records: 0, work: 0, last_error: 60, heap_base: 128 };
+    Addresses { stack_window: 0, alloc_window: 0, root_window: 0, external_marks: 0, compiler_options: 0, scratch_window: 0, marking: 0, page_records: 0, work: 0, last_error: 60, heap_base: 128 };
 const STACK: u32 = 64;
 
 impl Broken {
@@ -451,23 +465,18 @@ fn the_runtime_s_records_are_read_in_place() {
 #[test]
 fn a_record_s_fields_are_at_their_offsets() {
     let mut broken = Broken::new(PAIR, 0);
-    // An exchange record of 112 bytes: every word holds its own number.
-    for word in 0..14 {
+    // Every word holds its own number.
+    for word in 0..3 {
         broken.word(128 + 8 * word, u64::from(word) + 100);
     }
     let host = BaseHost::new(&mut broken, ADDRESSES);
-    let exchange = host.view_record_at::<records::HostObjectExchange>(128).expect("the record");
-    let result = exchange.result().expect("a part of the record");
-    assert_eq!((result.tag(), result.bits(), result.extra(), result.text_len()), (108, 109, 110, 111));
-    assert_eq!(exchange.key().expect("a part of the record").tag(), 100);
-    assert_eq!((exchange.buffer_address(), exchange.buffer_capacity()), (112, 113));
     let cell = host.view_record_at::<records::HintCell>(128).expect("the record");
     assert_eq!((cell.key().word(), cell.shape(), cell.position()), (Word::from_bits(100), 101, 102));
 
     // The memory has 256 bytes.
-    assert!(host.view_record_at::<records::HostObjectExchange>(144).is_ok());
-    assert_eq!(host.view_record_at::<records::HostObjectExchange>(145).err(), Some(Fault::Malformed));
-    assert_eq!(host.view_record_at::<records::HostText>(u32::MAX).err(), Some(Fault::Malformed));
+    assert!(host.view_record_at::<records::HintCell>(232).is_ok());
+    assert_eq!(host.view_record_at::<records::HintCell>(233).err(), Some(Fault::Malformed));
+    assert_eq!(host.view_record_at::<records::Scratch>(u32::MAX).err(), Some(Fault::Malformed));
 }
 
 #[test]

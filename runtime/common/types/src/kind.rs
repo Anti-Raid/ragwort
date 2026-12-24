@@ -113,14 +113,11 @@ const fn objects() -> [Basic; TYPES] {
     table = set::<objects::Pair>(table, Basic::Pair);
     table = set::<objects::Vector>(table, Basic::Vector);
     table = set::<objects::ImmutableVector>(table, Basic::Vector);
-    table = set::<objects::ExternVector>(table, Basic::Vector);
     table = set::<objects::Bytevector>(table, Basic::Bytevector);
     table = set::<objects::ImmutableBytevector>(table, Basic::Bytevector);
     table = set::<objects::ExternBytevector>(table, Basic::Bytevector);
-    table = set::<objects::ExternMutBytevector>(table, Basic::Bytevector);
     table = set::<objects::Table>(table, Basic::Table);
     table = set::<objects::TableRecord>(table, Basic::Table);
-    table = set::<objects::ExternTable>(table, Basic::Table);
     table = set::<objects::External>(table, Basic::External);
     table = set::<objects::Syntax>(table, Basic::Syntax);
     table

@@ -127,7 +127,6 @@ pub struct Addresses {
     pub root_window: u32,
     pub external_marks: u32,
     pub compiler_options: u32,
-    pub host_text: u32,
     pub scratch_window: u32,
     marking: u32,
     page_records: u32,
@@ -145,7 +144,6 @@ impl Addresses {
             root_window: Self::ask(access, Export::RootWindow)?,
             external_marks: Self::ask(access, Export::ExternalMarks)?,
             compiler_options: Self::ask(access, Export::CompilerOptionsAddr)?,
-            host_text: Self::ask(access, Export::HostTextAddr)?,
             scratch_window: Self::ask(access, Export::ScratchWindow)?,
             marking: Self::ask(access, Export::MarkingAddr)?,
             page_records: Self::ask(access, Export::RecordsBase)?,
@@ -158,7 +156,7 @@ impl Addresses {
     /// The addresses of a runtime that only allocates.
     #[cfg(test)]
     pub(crate) fn for_tests(alloc_window: u32, marking: u32, page_records: u32, heap_base: u32) -> Self {
-        Self { stack_window: 0, alloc_window, root_window: 0, external_marks: 0, compiler_options: 0, host_text: 0, scratch_window: 0, marking, page_records, work: 0, last_error: 0, heap_base }
+        Self { stack_window: 0, alloc_window, root_window: 0, external_marks: 0, compiler_options: 0, scratch_window: 0, marking, page_records, work: 0, last_error: 0, heap_base }
     }
 
     fn ask(access: &mut dyn Access, export: Export) -> Result<u32, Fault> {
@@ -377,6 +375,22 @@ impl<'a> BaseHost<'a> {
         Ok(GcRef::new(Word::from_bits(view.word(u64::from(window.base) + 8 * u64::from(slot.0))?), view))
     }
 
+    /// Copies the values at `slots` to `words`, which must be as long. Looks memory up once, unlike a [`BaseHost::slot`] for each.
+    ///
+    /// Fails with [`Fault::OutOfRange`] if one of `slots` is at or above `stack_top`.
+    pub fn read_slots(&self, slots: &[Slot], words: &mut [Word]) -> Result<(), Fault> {
+        let view = self.view()?;
+        let window = Window::read(view, &self.addresses)?;
+        let used = window.used();
+        for (slot, word) in slots.iter().zip(words) {
+            if slot.0 >= used {
+                return Err(Fault::OutOfRange);
+            }
+            *word = Word::from_bits(view.word(u64::from(window.base) + 8 * u64::from(slot.0))?);
+        }
+        Ok(())
+    }
+
     /// Returns the number of root slots.
     pub fn root_count(&self) -> Result<u32, Fault> {
         Ok(self.view_record::<records::Roots>()?.len())
@@ -499,16 +513,44 @@ impl<'a> BaseHost<'a> {
 
     /// Writes `bytes` to the start of the scratch buffer. Calls the runtime only if the buffer is too short.
     pub fn write_scratch(&mut self, bytes: &[u8]) -> Result<(), Fault> {
-        let len = u32::try_from(bytes.len()).map_err(|_| Fault::OutOfMemory)?;
-        let window = self.view_record::<records::Scratch>()?;
-        let mut address = window.base();
-        if window.len() < len {
-            address = self.call(Export::ScratchReserve, &[u64::from(len)])? as u32;
-            if address == 0 {
-                return Err(Self::failed(self.last_status()?));
-            }
-        }
+        let address = self.reserve_scratch(bytes.len())?;
         self.write(address, bytes)
+    }
+
+    /// Returns the address of the scratch buffer, which has room for `len` bytes. Calls the runtime only if it was too short.
+    fn reserve_scratch(&mut self, len: usize) -> Result<u32, Fault> {
+        let len = u32::try_from(len).map_err(|_| Fault::OutOfMemory)?;
+        let window = self.view_record::<records::Scratch>()?;
+        if window.len() >= len {
+            return Ok(window.base());
+        }
+        let address = self.call(Export::ScratchReserve, &[u64::from(len)])? as u32;
+        if address == 0 {
+            return Err(Self::failed(self.last_status()?));
+        }
+        Ok(address)
+    }
+
+    /// Writes `texts` to the scratch buffer as the exports that take several texts read them: first the length of each in bytes, as
+    /// a `u32`, and then the texts one directly after the other. Returns the number of bytes. Calls the runtime only if the buffer
+    /// is too short.
+    pub fn write_scratch_texts(&mut self, texts: &[&str]) -> Result<u32, Fault> {
+        let mut len = 4 * texts.len();
+        for text in texts {
+            len += text.len();
+        }
+        let start = self.reserve_scratch(len)? as usize;
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let buffer = memory.get_mut(start..).and_then(|rest| rest.get_mut(..len)).ok_or(Fault::Malformed)?;
+        let (lengths, mut rest) = buffer.split_at_mut(4 * texts.len());
+        for (length, text) in lengths.as_chunks_mut::<4>().0.iter_mut().zip(texts) {
+            // The sum of the lengths fits a `u32`.
+            *length = (text.len() as u32).to_le_bytes();
+            let (target, after) = rest.split_at_mut(text.len());
+            target.copy_from_slice(text.as_bytes());
+            rest = after;
+        }
+        Ok(len as u32)
     }
 
     /// Moves the top `count` slots down to `to`, and pops the slots that were between.

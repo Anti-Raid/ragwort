@@ -29,7 +29,7 @@ use crate::{
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
     WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields, WasmContinuation,
     WasmContinuationFields, WasmCoroutine, WasmCoroutineFields, WasmJump, WasmJumpFields, WasmWinder, WasmWinderFields,
-    ERR_NEEDS_COLLECTION, clear_error, code, hosted, note_allocated, room, set_last_error, with_arena_mut,
+    ERR_NEEDS_COLLECTION, clear_error, code, note_allocated, room, set_last_error, with_arena_mut,
 };
 
 #[cfg(test)]
@@ -1083,7 +1083,6 @@ impl Runtime {
     /// Pops the values that go with a returned `VALUES` and returns them as a list. They stay on the stack during a collection
     /// that the list needs. Nothing roots the list, so no collection may run before it has a place.
     fn listed_values(&mut self) -> Result<u64, i32> {
-        hosted::begin_operation();
         let count = usize::try_from(self.stacks.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
         let first = self.arena.mutate(|mc| {
             room(mc, Pairs::room(count))?;

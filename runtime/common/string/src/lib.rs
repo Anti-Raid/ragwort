@@ -1,6 +1,6 @@
 //! Immutable UTF-8 strings parameterized over an arbitrary heap via [`Host`].
 //!
-//! A string is one run of UTF-8 bytes, in the host's heap or [`External`]. Concatenation copies; a program that builds a long
+//! A string is one run of UTF-8 bytes. Concatenation copies; a program that builds a long
 //! string a piece at a time uses a string builder instead.
 //!
 //! # Positions
@@ -15,7 +15,6 @@
 
 mod case;
 mod digit;
-mod external;
 mod hash;
 mod intern;
 mod iter;
@@ -36,7 +35,6 @@ use std::fmt;
 
 pub use case::{compare_ci, downcase, downcase_char, foldcase, foldcase_char, upcase, upcase_char};
 pub use digit::digit_value;
-pub use external::{External, ExternalText, check_external};
 pub use hash::{hash, hash_str, hash_units};
 pub use intern::{Table, intern, intern_str};
 pub use iter::Chars;
@@ -114,7 +112,7 @@ pub trait Host {
         Info { bytes: view.units.len(), chars: view.chars }
     }
 
-    /// Returns `string`'s [`Info`] if the host knows it without reading the text, such as for text that is read on first use.
+    /// Returns `string`'s [`Info`] if the host knows it without reading the text.
     #[inline]
     fn known_info(&self, string: Self::Str) -> Option<Info> {
         let _ = string;

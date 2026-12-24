@@ -14,7 +14,6 @@ pub mod compile;
 pub mod control;
 pub mod coroutines;
 pub mod hints;
-mod hosted;
 pub mod intrinsics;
 pub mod modules;
 pub mod nums;
@@ -130,8 +129,7 @@ impl ScratchBuffer {
         let copied = i32::try_from(len).map_err(|_| ERR_OUT_OF_BOUNDS)?;
         self.reserve(len)?;
         string::copy_utf8(&strings, text, &mut self.bytes).ok_or(ERR_OUT_OF_BOUNDS)?;
-        // A host's text that failed to read is an error, whatever was copied for it.
-        paid(mc, hosted::failure().map_or(Ok(copied), Err))
+        Ok(copied)
     }
 }
 
@@ -216,11 +214,11 @@ impl Runtime {
     }
 
     /// Collects inside the held step for an operation that ran out of memory, and returns whether the operation may run again.
-    /// It may not if it asked the host to change an object, or if no collection can run.
+    /// It may not if no collection can run.
     ///
     /// The collection is charged as work. On a heap that live data fills, every small allocation could bring one.
     fn collect_for_retry(&mut self) -> Result<bool, i32> {
-        if hosted::changed_host() || !self.arena.mutate(|mc| mc.may_collect_in_held_step()) {
+        if !self.arena.mutate(|mc| mc.may_collect_in_held_step()) {
             return Ok(false);
         }
         // The collector's work until now is not this operation's.
@@ -236,8 +234,7 @@ impl Runtime {
     /// Runs `f` in a mutation. If [`room`] stops it or the arena runs out of memory, collects and runs it once more. So `f`
     /// must have the same effect when it runs again after it ran out of memory.
     fn run_collecting<T>(&mut self, f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<T, i32>) -> Result<T, i32> {
-        hosted::begin_operation();
-        let first = self.arena.mutate(|mc| paid(mc, f(mc)));
+        let first = self.arena.mutate(&f);
         let again = match first {
             Err(ERR_NEEDS_COLLECTION) => {
                 self.collect_for_call()?;
@@ -249,7 +246,7 @@ impl Runtime {
         if !again {
             return first;
         }
-        self.arena.mutate(|mc| paid(mc, f(mc)))
+        self.arena.mutate(f)
     }
 
     /// Does inside the held step the collector's work that the end of a step would do, moving nothing, for a pause of
@@ -371,7 +368,6 @@ fn stress_due() -> bool {
 pub(crate) fn start_call() {
     clear_error();
     HELD_COUNT.set(0);
-    hosted::begin();
     #[cfg(feature = "stress")]
     STRESS_FIRED.set(false);
 }
@@ -436,8 +432,6 @@ impl ErrorCode for TableError {
     fn code(self) -> i32 {
         match self {
             TableError::Immutable => ERR_IMMUTABLE,
-            // The VM refuses a value that the host cannot keep as a wrong type.
-            TableError::Refused => ERR_TYPE,
             TableError::Arena(error) => error.code(),
         }
     }
@@ -518,16 +512,8 @@ pub(crate) fn with_mutation_u64(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<Va
     })
 }
 
-/// Returns `res` once the host texts that the operation read are paid for. See [`hosted::settle_work`].
-pub(crate) fn paid<T>(mc: &Mutation<'_>, res: Result<T, i32>) -> Result<T, i32> {
-    hosted::settle_work(mc)?;
-    res
-}
-
 /// Records the error of `res`, if any, and returns its value or [`ERROR_SENTINEL`].
 fn report_u64(res: Result<u64, i32>) -> u64 {
-    // A question to the host that failed fails the export, whatever the operation made of the answer.
-    let res = hosted::failure().map_or(res, Err);
     match res {
         Ok(bits) => {
             set_last_error(OK);
@@ -540,6 +526,26 @@ fn report_u64(res: Result<u64, i32>) -> u64 {
     }
 }
 
+/// Like [`with_mutation_u64`] for an operation on the top `count` slots below `sp` of the running segment, deepest first. Pops them
+/// afterwards, also if the operation failed.
+///
+/// Fails with [`ERR_OUT_OF_BOUNDS`] if `count` is more than `MOST`, or if fewer slots are in use. The latter pops nothing.
+pub(crate) fn with_slots<const MOST: usize>(count: u32, f: impl for<'gc> Fn(&Mutation<'gc>, &[u64]) -> Result<Value<'gc>, i32>) -> u64 {
+    with_arena_mut(ERROR_SENTINEL, |rt| {
+        let count = count as usize;
+        let mut copied = [0; MOST];
+        // The slots keep the values alive if the operation collects, and nothing moves inside a step. So the copies stay valid.
+        let made = match rt.stacks.copy_top(&rt.arena, count, &mut copied) {
+            Err(status) => return report_u64(Err(status)),
+            Ok(None) => Err(ERR_OUT_OF_BOUNDS),
+            Ok(Some(words)) => rt.run_collecting(|mc| f(mc, words).map(Value::to_bits)),
+        };
+        rt.stacks.pop(count);
+        rt.pause_if_due();
+        report_u64(made)
+    })
+}
+
 /// Like [`with_mutation_u64`] for an operation that returns a status.
 pub(crate) fn with_mutation_i32(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<i32, i32>) -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
@@ -550,7 +556,6 @@ pub(crate) fn with_mutation_i32(f: impl for<'gc> Fn(&Mutation<'gc>) -> Result<i3
 
 /// Records the error of `res`, if any, and returns its value or the negated error.
 pub(crate) fn report_i32(res: Result<i32, i32>) -> i32 {
-    let res = hosted::failure().map_or(res, Err);
     match res {
         Ok(val) => {
             set_last_error(OK);
@@ -582,6 +587,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 .and_then(|()| arena.register::<ragwort_common_core::objects::Struct>())
                 .and_then(|()| arena.register::<ragwort_common_core::objects::Box>())
                 .and_then(|()| ragwort_common_types::external::ExternalRefs::register(&mut arena))
+                .and_then(|()| ragwort_common_types::table::Tables::register(&mut arena))
                 .and_then(|()| arena.register::<WasmWinder>())
                 .and_then(|()| arena.register::<WasmClosure>());
             if registered.is_err() {
@@ -993,6 +999,30 @@ pub fn string_from_scratch(len: u32) -> u64 {
     made
 }
 
+/// Pushes a string for each of the `count` texts in the first `len` bytes of the scratch buffer, in order, and returns the slot of
+/// the first one. See [`Texts`]. It pushes nothing if it fails.
+pub fn strings_from_scratch(count: u32, len: u32) -> i32 {
+    let Some(scratch) = Scratch::take(len) else { return -ERR_OUT_OF_BOUNDS };
+    let pushed = with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
+        let made = rt.run_collecting(|mc| {
+            let texts = scratch.texts(mc, count, SMALL)?;
+            let strings = Strings::new(mc);
+            let mut made = Vec::new();
+            made.try_reserve_exact(count as usize).map_err(|_| ERR_OUT_OF_MEMORY)?;
+            for text in texts {
+                made.push(string::from_str(&strings, text?).map_err(code)?.value().to_bits());
+            }
+            Ok(made)
+        });
+        // Nothing collects before the slots keep the strings alive.
+        let pushed = made.and_then(|made| rt.push_words(&made));
+        rt.pause_if_due();
+        report_i32(pushed)
+    });
+    scratch.give_back();
+    pushed
+}
+
 /// Decodes the first `len` bytes of the scratch buffer as UTF-8 and interns it as a symbol.
 pub fn intern_from_scratch(len: u32) -> u64 {
     let Some(scratch) = Scratch::take(len) else { return ERROR_SENTINEL };
@@ -1054,8 +1084,46 @@ impl Scratch {
         std::str::from_utf8(self.bytes(mc)?).map_err(|_| ERR_INVALID_ARG)
     }
 
+    /// Asks for room for the bytes and `each` more for each of the `count` texts, charges for reading the lengths, and returns the
+    /// texts. Whatever makes a string or a symbol of a text charges for its bytes.
+    fn texts(&self, mc: &Mutation<'_>, count: u32, each: usize) -> Result<Texts<'_>, i32> {
+        let count = count as usize;
+        let bytes = self.buffer.get(..self.len).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let (lengths, texts) = count.checked_mul(4).and_then(|end| bytes.split_at_checked(end)).ok_or(ERR_OUT_OF_BOUNDS)?;
+        // One question for all: an operation that is asked to collect a second time fails.
+        room(mc, self.len.saturating_add(count.saturating_mul(each)).saturating_add(SMALL))?;
+        mc.spend_work(lengths.len() as u64).map_err(code)?;
+        Ok(Texts { lengths: lengths.as_chunks().0.iter(), texts })
+    }
+
     fn give_back(self) {
         with_arena_mut((), |rt| rt.scratch.bytes = self.buffer);
+    }
+}
+
+/// Several texts that the host wrote to the scratch buffer: the length of each in bytes, as a little-endian `u32`, and then the
+/// texts themselves, one directly after the other.
+struct Texts<'s> {
+    lengths: std::slice::Iter<'s, [u8; 4]>,
+    /// The texts that were not read yet, and whatever follows them.
+    texts: &'s [u8],
+}
+
+impl<'s> Texts<'s> {
+    /// Splits off the first `len` bytes of the texts. Fails if the buffer has fewer, or if they are not UTF-8.
+    fn take(&mut self, len: usize) -> Result<&'s str, i32> {
+        let (text, rest) = self.texts.split_at_checked(len).ok_or(ERR_OUT_OF_BOUNDS)?;
+        self.texts = rest;
+        std::str::from_utf8(text).map_err(|_| ERR_INVALID_ARG)
+    }
+}
+
+impl<'s> Iterator for Texts<'s> {
+    type Item = Result<&'s str, i32>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let len = u32::from_le_bytes(*self.lengths.next()?);
+        Some(self.take(len as usize))
     }
 }
 

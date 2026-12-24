@@ -108,7 +108,7 @@ The wanted message is `double: wrong type of argument: "hi"`.
 **Build.**
 
 - A `bench/` folder with one `.rg` file for each benchmark. Each file states its expected result in its first line.
-- Two more benchmarks: `structs` (construction, predicates, `match`) and `bot_event` (reading the fields of an external table, matching a command, building a reply).
+- Two more benchmarks: `structs` (construction, predicates, `match`) and `bot_event` (reading the fields of a table with a shape, matching a command, building a reply).
 - A runner, as a small program of its own under `bench/`. It is not a subcommand of the `ragwort` command, which stays small. It runs each file several times, fails on a wrong result, and reports the time and the instruction count. It writes a baseline file and compares against one.
 - A check that fails when a benchmark's instruction count rises by more than a set share.
 - Comparisons with other languages stay outside the repository.

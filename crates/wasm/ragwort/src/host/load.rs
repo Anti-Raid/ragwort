@@ -7,7 +7,7 @@ use ragwort_wasm_engine::layout::{PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_NU
 
 use crate::host::base::{Export, GcRef, Slot, Word, objects};
 use crate::host::options::CompilerOptions;
-use crate::host::{Fault, Host, Resumed, Root};
+use crate::host::{Fault, Host, MAX_INLINE_ITEMS, Resumed, Root};
 
 /// The longest text that [`Host::render_error`] gives for a value, in bytes, so that a large value does not hide the traceback.
 pub const REPORT_LIMIT: u32 = 1 << 16;
@@ -84,6 +84,44 @@ impl Host<'_> {
     pub fn push_string(&mut self, text: &str) -> Result<Slot, Fault> {
         let string = self.make_string(text)?.word();
         self.base.push_args(&[string])
+    }
+
+    /// Pushes a string for each text of `texts`, in order, and returns the slot of the first one. May collect. The others follow
+    /// it: the string of `texts[1]` is at `first.above(1)`. Pushes nothing if it fails.
+    ///
+    /// Calls the runtime at most once, so it is faster than a [`Host::push_string`] for each if two or more texts are longer than
+    /// 7 bytes. With only one such text it is slightly slower.
+    ///
+    /// ```
+    /// use ragwort::host::base::Slot;
+    /// use ragwort::host::{Fault, Host, Shape};
+    ///
+    /// /// Pushes a table with the fields `name` and `topic`. `channel` is `host.new_shape(&["name", "topic"])?`, made once.
+    /// fn push_channel(host: &mut Host<'_>, channel: &Shape, name: &str, topic: &str) -> Result<Slot, Fault> {
+    ///     let first = host.push_strings(&[name, topic])?;
+    ///     host.push_shaped_table(channel, &[first, first.above(1)])
+    /// }
+    /// ```
+    pub fn push_strings(&mut self, texts: &[&str]) -> Result<Slot, Fault> {
+        let mut few = [Word::from_u32(0); MAX_INLINE_ITEMS];
+        if let Some(words) = few.get_mut(..texts.len())
+            && Self::short_strings(texts, words)
+        {
+            return self.base.push_args(words);
+        }
+        let len = self.base.write_scratch_texts(texts)?;
+        let first = self.base.call_status(Export::StringsFromScratch, &[texts.len() as u64, u64::from(len)])?;
+        Ok(Slot::new(first))
+    }
+
+    /// Stores the strings of `texts` in `words`, which must be as long, and returns true if every text is short enough for a
+    /// [`Word::short_string`].
+    fn short_strings(texts: &[&str], words: &mut [Word]) -> bool {
+        for (text, word) in texts.iter().zip(words) {
+            let Some(string) = Word::short_string(text) else { return false };
+            *word = string;
+        }
+        true
     }
 
     /// Returns a string with the text `text`. Otherwise like [`Host::push_string`]. The string is not rooted: see
@@ -325,9 +363,6 @@ impl Host<'_> {
     fn text(&mut self, string: Word) -> Result<String, Fault> {
         if let Some(text) = self.base.value(string)?.text()? {
             return Ok(text.to_string());
-        }
-        if let Some(text) = self.external_text(string)? {
-            return Ok(text);
         }
         let len = self.base.call_status(Export::StringToScratch, &[string.bits()])?;
         Ok(std::str::from_utf8(self.base.scratch(len)?).map_err(|_| Fault::Malformed)?.to_string())

@@ -65,7 +65,7 @@ impl TablesArea {
                     }
                     _ => Value::boolean(table.has(mc, key)?),
                 };
-                // Each of these operations can allocate. A table rebuilds a stale index, and an external table caches the values it reads from its host.
+                // Each of these operations can allocate: a table rebuilds a stale index.
                 fuel.made(mc, result)
             }
             Intrinsic::TableFreeze => {
@@ -142,7 +142,7 @@ impl TablesArea {
                 let table = TablesArea::table_of(operands.get(0))?;
                 let key = operands.get(1);
                 TablesArea::charge(mc, table, key, fuel)?;
-                // Deleting can allocate. A table rebuilds a stale index, and an external table caches the values it reads from its host.
+                // Deleting can allocate: a table rebuilds a stale index.
                 fuel.made(mc, Value::boolean(table.delete(mc, key)?))
             }
             Intrinsic::TableClear => {
@@ -153,16 +153,10 @@ impl TablesArea {
                 let table = TablesArea::table_of(operands.get(0))?;
                 mc.check_room(ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(2)))?;
                 fuel.spend_work(mc, table.len(mc) as u64)?;
-                let entries = table.entries(mc)?;
-                // The host of an external table can list fewer entries than the table's length, so the listed entries are counted.
-                let count = if table.is_external() {
-                    entries.count()
-                } else {
-                    table.len(mc)
-                };
+                let count = table.len(mc);
                 let vector = Vectors::new(mc).make(2 * count, Value::VOID)?;
                 let items = vector.items(mc);
-                for (position, (key, value)) in entries.take(count).enumerate() {
+                for (position, (key, value)) in table.entries(mc).take(count).enumerate() {
                     items.set(mc, 2 * position, key);
                     items.set(mc, 2 * position + 1, value);
                 }
@@ -174,9 +168,9 @@ impl TablesArea {
                 mc.check_room(ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(4)))?;
                 fuel.spend_work(mc, table.len(mc) as u64)?;
                 // A table with a shape is copied without a look at its keys. Any other copy hashes every key, and hashing a string key reads all its characters.
-                if table.is_external() || table.shape(mc).is_none() {
+                if table.shape(mc).is_none() {
                     let strings = Strings::new(mc);
-                    for (key, _) in table.entries(mc)? {
+                    for (key, _) in table.entries(mc) {
                         if let Some(text) = strings.string(key) {
                             fuel.spend_work(mc, string::len(&strings, text) as u64)?;
                         }

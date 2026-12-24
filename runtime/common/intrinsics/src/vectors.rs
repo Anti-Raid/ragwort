@@ -4,7 +4,7 @@ use ragwort_common_types::bytevector::{AnyBytevector, Bytevectors};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::num::{Ints, Nums};
 use ragwort_common_types::pair::Pairs;
-use ragwort_common_types::vector::{AnyVector, EveryVector, ExternVector, Vectors};
+use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_common_core::HostContext;
 
 use crate::Fuel;
@@ -15,23 +15,6 @@ use super::{Operands, Argument, Bounds};
 use crate::Intrinsic;
 
 impl VectorsArea {
-    /// Implements `(vector-ref vector k)` for a `vector` that is not a vector in the arena. Returns element `k` of an external vector. The first read of an element fetches it from the host.
-    #[inline(never)]
-    pub(super) fn external_ref<'gc>(mc: &Mutation<'gc>, vector: Value<'gc>, k: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        let vector = ExternVector::of(vector).ok_or(Fault::WrongType)?;
-        let element = vector.get(mc, k.as_index()?)?.ok_or(Fault::OutOfRange)?;
-        // The first read of an element can allocate, and the vector caches the element.
-        Ok(fuel.made(mc, element))
-    }
-
-    /// Implements `(vector-set! vector k value)` for a `vector` that is not a vector in the arena. Passes `value` to the host of an external vector. Fails if the vector is not writable or the host rejects the value.
-    #[inline(never)]
-    pub(super) fn external_set<'gc>(mc: &Mutation<'gc>, vector: Value<'gc>, k: Value<'gc>, value: Value<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
-        let vector = ExternVector::of(vector).ok_or(Fault::WrongType)?;
-        vector.set(mc, k.as_index()?, value)?;
-        Ok(fuel.made(mc, Value::VOID))
-    }
-
     /// Parses a bytevector endianness indicator value into a boolean (`true` for big-endian `#t`,
     /// `false` for little-endian `#f`).
     fn big_endian(value: Value<'_>) -> Result<bool, Fault> {
@@ -71,7 +54,7 @@ impl VectorsArea {
         match op {
             Intrinsic::BytevectorCopy | Intrinsic::BytevectorLength | Intrinsic::BytevectorRef | Intrinsic::BytevectorSet | Intrinsic::IsBytevectorMutable | Intrinsic::MakeBytevector => Self::run_bytevector(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::ListToVector | Intrinsic::MakeVector | Intrinsic::MakeVectorOf | Intrinsic::VectorToList => Self::run_vector(op, cx.mc, operands, &mut *cx.fuel),
-            Intrinsic::VectorLength | Intrinsic::VectorSet | Intrinsic::IsBytevector | Intrinsic::IsVector | Intrinsic::VectorRef => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::VectorLength | Intrinsic::VectorSet | Intrinsic::IsBytevector | Intrinsic::IsVector | Intrinsic::VectorRef => Self::run_root(op, cx.mc, operands),
             _ => Err(Fault::Malformed),
         }
     }
@@ -99,14 +82,14 @@ impl VectorsArea {
                 fuel.made(mc, vector.value(mc))
             }
             Intrinsic::VectorToList => {
-                let vector = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
+                let vector = AnyVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let len = vector.len(mc);
                 mc.check_room(ragwort_common_types::pair::Pairs::room(len))?;
                 fuel.spend_work(mc, len as u64)?;
                 let pairs = Pairs::new(mc);
                 let mut list = Value::NULL;
                 for i in (0..len).rev() {
-                    list = pairs.cons(vector.get(mc, i)?.ok_or(Fault::Malformed)?, list)?.value(mc);
+                    list = pairs.cons(vector.get(mc, i).ok_or(Fault::Malformed)?, list)?.value(mc);
                 }
                 fuel.made(mc, list)
             }
@@ -206,31 +189,26 @@ impl VectorsArea {
 
     /// Runs the operations of the group that have no function of their own.
     #[inline(always)]
-    fn run_root<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+    fn run_root<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
         Ok(match op {
             Intrinsic::IsBytevector => Value::boolean(AnyBytevector::of(operands.get(0)).is_some()),
-            Intrinsic::IsVector => Value::boolean(EveryVector::of(operands.get(0)).is_some()),
-            // A vector in the arena is read and written inline. An external vector, whose elements are owned by the host, is handled by an out-of-line function.
-            Intrinsic::VectorRef => match AnyVector::of(operands.get(0)) {
-                Some(vector) => vector.get(mc, operands.get(1).as_index()?).ok_or(Fault::OutOfRange)?,
-                None => VectorsArea::external_ref(mc, operands.get(0), operands.get(1), fuel)?,
-            },
+            Intrinsic::IsVector => Value::boolean(AnyVector::of(operands.get(0)).is_some()),
+            Intrinsic::VectorRef => {
+                let vector = AnyVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
+                vector.get(mc, operands.get(1).as_index()?).ok_or(Fault::OutOfRange)?
+            }
             Intrinsic::VectorLength => {
-                let len = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?.len(mc);
+                let len = AnyVector::of(operands.get(0)).ok_or(Fault::WrongType)?.len(mc);
                 Value::fixnum(len as i64).expect("lengths are fixnums")
             }
-            Intrinsic::VectorSet => match AnyVector::of(operands.get(0)) {
-                Some(AnyVector::Mutable(vector)) => {
-                    let (items, position) = (vector.items(mc), operands.get(1).as_index()?);
-                    if position >= items.len() {
-                        return Err(Fault::OutOfRange);
-                    }
-                    items.set(mc, position, operands.get(2));
-                    Value::VOID
+            Intrinsic::VectorSet => {
+                let vector = AnyVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
+                if !vector.is_mutable() {
+                    return Err(Fault::Immutable);
                 }
-                Some(AnyVector::Immutable(_)) => return Err(Fault::Immutable),
-                None => VectorsArea::external_set(mc, operands.get(0), operands.get(1), operands.get(2), fuel)?,
-            },
+                vector.set(mc, operands.get(1).as_index()?, operands.get(2))?;
+                Value::VOID
+            }
             _ => return Err(Fault::Malformed),
         })
     }

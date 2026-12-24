@@ -213,10 +213,6 @@ fn write_record(generated: &mut String, name: &str, record: &Value) -> std::fmt:
             "value" => ("GcRef<'h>".to_string(), format!("self.value_in({})", bytes_at(offset, 8))),
             "u64" => ("u64".to_string(), format!("u64::from_le_bytes({})", bytes_at(offset, 8))),
             "u32" => ("u32".to_string(), format!("u32::from_le_bytes({})", bytes_at(offset, 4))),
-            "record" => {
-                let part = type_name(entry["to"].as_str().expect("a record in place has a type"));
-                (format!("Result<RecordView<'h, {part}>, Fault>"), format!("self.record_in(&self.bytes[{offset}..])"))
-            }
             other => panic!("`{name}.{field}` has the type {other}, which this script does not know"),
         };
         writeln!(generated, "    /// Reads field `{field}`.\n    pub fn {field}(&self) -> {returned} {{\n        {read}\n    }}\n")?;

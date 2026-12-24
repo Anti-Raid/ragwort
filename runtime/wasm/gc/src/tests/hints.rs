@@ -138,22 +138,14 @@ fn sym(name: &str) -> u64 {
 }
 
 /// Makes a vector of `items`.
-fn vector(items: &[u64]) -> u64 {
-    let made = gc_make_vector(items.len() as u32, fix(0));
-    for (index, &item) in items.iter().enumerate() {
-        assert_eq!(gc_vector_set(made, index as u32, item), OK);
-    }
-    made
-}
-
 #[test]
 fn a_collection_inside_a_step_that_frees_the_shape_changes_the_epoch() {
     assert_eq!(gc_init(2 << 20, 4), OK);
     assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(1);
     let (a, b) = (sym("a"), sym("b"));
-    let shape = gc_make_shape(vector(&[a, b]));
-    let record = gc_make_shaped_table(shape, vector(&[fix(1), fix(2)]));
+    let shape = shape_of(&[a, b]);
+    let record = shaped_table(shape, &[fix(1), fix(2)]);
     set_root(0, make_weak(shape));
     set_root(1, a);
     assert_eq!(gc_table_get_hinted(record, a, cells), fix(1));
@@ -177,13 +169,13 @@ fn a_minor_collection_that_frees_a_shape_changes_the_epoch() {
     let (a, b) = (sym("a"), sym("b"));
     set_root(0, a);
     set_root(1, b);
-    let kept = gc_make_shape(vector(&[a, b]));
+    let kept = shape_of(&[a, b]);
     set_root(2, kept);
     assert_eq!(gc_collect_minor(), OK);
     let before = epoch();
     let (a, b) = (root(0), root(1));
     // A shape of the same keys in another order, which nothing keeps.
-    assert_ne!(gc_make_shape(vector(&[b, a])), ERROR_SENTINEL);
+    assert_ne!(shape_of(&[b, a]), ERROR_SENTINEL);
     assert_eq!(gc_collect_minor(), OK);
     assert_ne!(epoch(), before, "a minor collection freed a shape and kept the epoch");
 }
@@ -194,15 +186,15 @@ fn hinted_position(table: u64, key: u64, cells: u32) -> u64 {
     cell_words(cells).expect("a cell")[2]
 }
 
-/// A record remembers an absent key that is no object, or an interned symbol. A table without a shape and a host table never do.
+/// A record remembers an absent key that is no object, or an interned symbol. A table without a shape never does.
 #[test]
-fn only_a_shape_of_the_arena_remembers_an_absent_key() {
+fn only_a_shape_remembers_an_absent_key() {
     assert_eq!(gc_init(2 << 20, 4), OK);
     assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(1);
     let (a, b, c) = (sym("a"), sym("b"), sym("c"));
-    let shape = gc_make_shape(vector(&[a, b]));
-    let record = gc_make_shaped_table(shape, vector(&[fix(1), fix(2)]));
+    let shape = shape_of(&[a, b]);
+    let record = shaped_table(shape, &[fix(1), fix(2)]);
     let absent = u64::from(ragwort_wasm_layout::HINT_ABSENT);
     for key in [c, fix(7)] {
         assert_eq!(gc_table_get_hinted(record, key, cells), gc_table_get(record, key));
@@ -213,10 +205,5 @@ fn only_a_shape_of_the_arena_remembers_an_absent_key() {
     // A table without a shape.
     assert_eq!(hinted_position(table(), c, cells), 0);
     assert_eq!(hinted_position(table(), fix(9), cells), 0);
-    assert_eq!(cell_words(cells).expect("a cell")[0], a);
-    // A host table with the shape: this build has no host, and the read fails, but no cell is filled either way.
-    let host = gc_make_host_table(5, shape, 0, 64, 0);
-    assert_ne!(host, ERROR_SENTINEL);
-    hinted_position(host, c, cells);
     assert_eq!(cell_words(cells).expect("a cell")[0], a);
 }

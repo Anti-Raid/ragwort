@@ -3,8 +3,7 @@
 //! [`Wasmtime`] instantiates the runtime module and defines the import `ragwort.host_call`, which runs host calls through the
 //! host's [`Imports`], and a typed import `ragwort.host` / `<name>` for each host call that has one. Modules linked to the
 //! runtime later import it as `gc`. Cranelift inlines across modules, so compiled code
-//! inlines the runtime's small exports. It also defines `ragwort.host_object`, which the runtime imports to ask about the tables
-//! and vectors that the host keeps.
+//! inlines the runtime's small exports.
 //!
 //! Each instance of the runtime has one shared funcref table, which compiled code and the support module import as
 //! `env.table`. [`Engine::link_code`] grows it and defines each module's own `env.table_base`.
@@ -444,7 +443,6 @@ impl Engine for Wasmtime {
         store.set_epoch_deadline(UNLIMITED_EPOCH);
         let mut linker = shared.borrow_mut();
         linker.func_wrap("ragwort", "host_call", host_call).map_err(refused)?;
-        linker.func_wrap("ragwort", "host_object", host_object).map_err(refused)?;
         linker.func_wrap("ragwort", "host_code", host_code).map_err(refused)?;
         for (position, import) in imports.typed().iter().enumerate() {
             define_typed(&mut linker, &import.name, import.arity, position).map_err(refused)?;
@@ -578,13 +576,6 @@ fn typed_call(caller: &mut Caller<'_, Data>, position: usize, args: &[u64]) -> (
     let imports = Rc::clone(&caller.data().imports);
     let ran = catch_unwind(AssertUnwindSafe(|| imports.typed_call(&mut Context(caller.as_context_mut()), position, args)));
     pass_on(caller, ran)
-}
-
-/// The import `ragwort.host_object(op, handle, exchange) -> answer`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
-fn host_object(mut caller: Caller<'_, Data>, op: i32, handle: i64, exchange: i32) -> i64 {
-    let Some(memory) = caller.data().runtime.as_ref().map(|runtime| runtime.memory) else { return -3 };
-    let imports = Rc::clone(&caller.data().imports);
-    imports.host_object(memory.data_mut(&mut caller), op, handle, exchange)
 }
 
 /// The import `ragwort.host_code(op, a, b, exchange) -> status`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.

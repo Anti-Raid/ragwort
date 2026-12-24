@@ -52,24 +52,16 @@ fn the_tags_and_the_false_values_agree_with_the_value_methods() {
     }
 }
 
-/// A string of the host's text that compiled code or a host reads in place: its range, its counted characters and the
-/// host's number for the text.
+/// A string outside the arena that compiled code or a host reads in place: its range and its counted characters.
 #[test]
-fn a_view_of_host_text_holds_its_range_count_and_host_number() {
-    struct Text(String);
-    impl ragwort_common_string::External for Text {
-        fn text(&self) -> &str {
-            &self.0
-        }
-    }
+fn a_view_of_a_store_holds_its_range_and_count() {
     Arena::new(4 << 20, 1).mutate(|mc| {
         let strings = crate::string::Strings::new(mc);
-        let text = strings.external_counted(Text("\u{e9}".repeat(40)), 40, 9).expect("room").value();
+        let text = crate::string::from_str(&strings, &"\u{e9}".repeat(400)).expect("room").value();
         assert_eq!(text.to_bits() & (TAG_MASK | TYPE_MASK << TYPE_SHIFT), EXTERN_STRING.reference_bits());
-        assert_eq!(word_at(mc, text, EXTERN_STRING.field_offset(EXTERN_STRING_HOST)), 9);
-        assert_eq!(word_at(mc, text, EXTERN_STRING.field_offset(EXTERN_STRING_RANGE)), 80);
+        assert_eq!(word_at(mc, text, EXTERN_STRING.field_offset(EXTERN_STRING_RANGE)), 800);
         let counted = word_at(mc, text, EXTERN_STRING.field_offset(EXTERN_STRING_HASH)) & ((1 << EXTERN_COUNTED_BITS) - 1);
-        assert_eq!(counted, 41);
+        assert_eq!(counted, 401);
     });
 }
 

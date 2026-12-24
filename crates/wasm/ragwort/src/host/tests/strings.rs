@@ -52,6 +52,109 @@ fn a_string_of_any_length_keeps_its_text() {
 }
 
 #[test]
+fn several_texts_become_strings_in_order() {
+    let mut runtime = runtime(HEAP);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let all = texts();
+    let mut long = Vec::new();
+    let mut short = Vec::new();
+    for text in &all {
+        if text.len() <= 7 {
+            short.push(text.as_str());
+        } else {
+            long.push(text.as_str());
+        }
+    }
+    let mut mixed: Vec<&str> = all.iter().map(String::as_str).collect();
+    mixed.push("");
+    // More short texts than fit the array on the host's side, and more texts than the stack segment has room for.
+    let many_short = ["short"; 40];
+    let many: Vec<String> = (0..5_000).map(|number| format!("text number {number}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for texts in [&short[..], &long, &mixed, &many_short, &many, &[]] {
+        let top = host.base().stack_top().expect("a stack");
+        let first = host.push_strings(texts).expect("room");
+        assert_eq!(first, top);
+        assert_eq!(host.base().stack_top(), Ok(first.above(texts.len() as u32)));
+        for (index, text) in texts.iter().enumerate() {
+            let slot = first.above(index as u32);
+            assert_eq!(host.read_string(slot).as_deref(), Ok(*text));
+            if text.len() <= 512 {
+                // The same word as the string that is made on its own.
+                let alone = host.push_string(text).expect("room");
+                assert_eq!(host.base().slot(slot).expect("a slot").word(), host.base().slot(alone).expect("a slot").word());
+                host.base_mut().pop_to(alone).expect("the string");
+            }
+        }
+        host.base_mut().pop_to(first).expect("the strings");
+    }
+}
+
+#[test]
+fn strings_that_cannot_be_made_leave_the_stack_alone() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let kept = host.push_string("a text before it").expect("room");
+    let top = host.base().stack_top();
+    let large = "x".repeat(200 << 20);
+    assert_eq!(host.push_strings(&["a first text", &large]), Err(Fault::OutOfMemory));
+    // It fits the scratch buffer and not the heap of the program.
+    let large = "x".repeat(5 << 20);
+    assert_eq!(host.push_strings(&["a first text", &large]), Err(Fault::OutOfMemory));
+    assert_eq!(host.base().stack_top(), top);
+    // The runtime charges for the text, but not for texts that need no call.
+    host.set_fuel(0).expect("a running runtime");
+    assert_eq!(host.push_strings(&["a first text", "a second text"]), Err(Fault::OutOfFuel));
+    assert_eq!(host.new_shape(&["id"]).err(), Some(Fault::OutOfFuel));
+    assert_eq!(host.base().stack_top(), top);
+    let short = host.push_strings(&["one", "two"]).expect("no call");
+    assert_eq!(host.read_string(short.above(1)).as_deref(), Ok("two"));
+    assert_eq!(host.read_string(kept).as_deref(), Ok("a text before it"));
+}
+
+/// The runtime's addresses are 32 bits wide, so the size of the lengths of this many texts does not fit one.
+#[test]
+fn a_number_of_texts_that_no_memory_holds_is_a_fault() {
+    let mut runtime = runtime(HEAP);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let host = host.base_mut();
+    let len = u64::from(host.write_scratch_texts(&["a first text", "a second text"]).expect("room"));
+    for count in [3, 100, 1 << 30, (1 << 30) + 2, u32::MAX] {
+        assert_eq!(host.call_status(Export::StringsFromScratch, &[u64::from(count), len]), Err(Fault::OutOfRange), "{count}");
+        assert_eq!(host.call_value(Export::ShapeFromScratch, &[u64::from(count), len]).err(), Some(Fault::OutOfRange), "{count}");
+    }
+    assert!(host.call_status(Export::StringsFromScratch, &[2, len]).is_ok());
+}
+
+#[test]
+fn strings_made_together_live_through_collections() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let kept = host.push_strings(&["the first kept text", "short", "the last kept text"]).expect("room");
+    // Garbage of several times the heap.
+    for round in 0..3_000 {
+        let first = format!("{round} {}", "a".repeat(400));
+        let last = format!("{round} {}", "b".repeat(4_000));
+        let made = host.push_strings(&[&first, "short", &last]).expect("room");
+        assert_eq!(host.read_string(made).as_deref(), Ok(first.as_str()));
+        assert_eq!(host.read_string(made.above(2)).as_deref(), Ok(last.as_str()));
+        host.base_mut().pop_to(made).expect("the strings");
+    }
+    host.base_mut().call_status(Export::CollectInStep, &[]).expect("a collection");
+    for (index, text) in ["the first kept text", "short", "the last kept text"].into_iter().enumerate() {
+        assert_eq!(host.read_string(kept.above(index as u32)).as_deref(), Ok(text));
+    }
+}
+
+#[test]
 fn a_table_holds_the_strings_of_the_host() {
     let mut loader = Loader::bare(HEAP);
     let lib = loader.last("(rg/intr make-table)");

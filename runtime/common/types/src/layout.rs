@@ -209,7 +209,6 @@ pub const DATA_OBJECTS: &[ObjectDescription] = &[
     ObjectDescription::of::<objects::TableEntries>("table_entries"),
     ObjectDescription::of::<objects::TableShape>("shape"),
     ObjectDescription::of::<objects::ShapeChildren>("shape_children"),
-    ObjectDescription::of::<objects::ExternTable>("extern_table"),
 ];
 
 /// A flat string: its UTF-8 bytes packed little-endian, 8 to an item, after one field that packs its character count and the
@@ -225,7 +224,7 @@ pub const FLAT_UNUSED_SHIFT: u32 = crate::string::UNUSED_SHIFT;
 pub const INLINE_LEN_SHIFT: u32 = crate::string::INLINE_LEN_SHIFT;
 /// Bit shift of an inline string's bytes, little-endian above its byte count.
 pub const INLINE_BYTES_SHIFT: u32 = crate::string::INLINE_BYTES_SHIFT;
-/// A view of text outside the arena: of the host's text, or of a long string's bytes.
+/// A view of text outside the arena: of a long string's bytes.
 pub const EXTERN_STRING: ObjectLayout = ObjectLayout::of::<crate::string::Extern>();
 /// The field of a view that packs its character count plus one at the bottom, or 0 if they are not counted yet.
 pub const EXTERN_STRING_HASH: usize = crate::string::Extern::HASH.index();
@@ -233,8 +232,6 @@ pub const EXTERN_STRING_HASH: usize = crate::string::Extern::HASH.index();
 pub const EXTERN_COUNTED_BITS: u32 = crate::string::COUNTED.count_ones();
 /// The field of a view that packs its byte range in the text: `start << 32 | len`.
 pub const EXTERN_STRING_RANGE: usize = crate::string::Extern::RANGE.index();
-/// The field of a view that holds the number that the host gave its text, or 0 for text that the host did not give.
-pub const EXTERN_STRING_HOST: usize = crate::string::Extern::HOST.index();
 /// A boxed flonum: the `f64`'s bits in field 0.
 pub const BOXED_FLONUM: ObjectLayout = ObjectLayout::of::<crate::gc::Boxed>();
 
@@ -262,11 +259,5 @@ pub const TABLE_RECORD_SHAPE: usize = objects::TableRecord::SHAPE.index();
 pub const SHAPE: ObjectLayout = ObjectLayout::of::<objects::TableShape>();
 /// The entries array of a table: values, or `(key, value)` pairs, as items.
 pub const TABLE_ENTRIES: ObjectLayout = ObjectLayout::of::<objects::TableEntries>();
-/// A table that the host keeps. The values it read are cached in a compact table or in a table without a shape.
-pub const EXTERN_TABLE: ObjectLayout = ObjectLayout::of::<objects::ExternTable>();
-/// The field of a host table that holds the word index of its cache without a shape, or 0.
-pub const EXTERN_TABLE_MEMO: usize = objects::ExternTable::MEMO.index();
-/// The field of a host table that holds the word index of its compact cache, or 0. A table with one uses no other.
-pub const EXTERN_TABLE_FIELDS: usize = objects::ExternTable::FIELDS.index();
 /// The word of an absent value in a table's values, and of a removed key.
 pub const BROKEN: u64 = Value::BROKEN.to_bits();

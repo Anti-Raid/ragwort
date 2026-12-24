@@ -369,6 +369,20 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(table_freeze(tbl), OK);
     assert_eq!(gc_table_set(tbl, fix(3), fix(30)), -ERR_IMMUTABLE);
 
+    // The export for hosts freezes one table of a shape, and leaves the others and the shape as they are.
+    let shape = shape_of(&[fix(1), fix(2)]);
+    let [frozen, other] = [shaped_table(shape, &[fix(5); 2]), shaped_table(shape, &[fix(5); 2])];
+    assert_eq!(gch_table_freeze(frozen), OK);
+    assert_eq!(gch_table_freeze(frozen), OK);
+    assert_eq!(gc_table_set(frozen, fix(1), fix(30)), -ERR_IMMUTABLE);
+    assert_eq!(gc_table_get(frozen, fix(1)), fix(5));
+    assert_eq!(gc_table_set(other, fix(1), fix(30)), OK);
+    assert_eq!(gc_table_set(shaped_table(shape, &[fix(5); 2]), fix(1), fix(30)), OK);
+    let unshaped = gc_make_table();
+    assert_eq!(gch_table_freeze(unshaped), OK);
+    assert_eq!(gc_table_set(unshaped, fix(1), fix(30)), -ERR_IMMUTABLE);
+    assert_eq!(gch_table_freeze(v), -ERR_TYPE);
+
     let bv = make_bytevector(6, 0);
     for (i, b) in b"abcdef".iter().enumerate() {
         assert_eq!(bytevector_set(bv, i as u32, u32::from(*b)), OK);
@@ -531,6 +545,24 @@ fn a_collection_finds_the_indexes_that_externals_name() {
     assert!(collections > 0);
     assert_eq!(external_parts(root(0)), (INDEXED, 11));
     gc_reset();
+}
+
+/// An external keeps the bit of its index while it is in use, however often making one collects first.
+#[test]
+fn an_external_keeps_its_index_through_a_second_try() {
+    const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
+    assert_eq!(gc_init(1 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    assert_eq!(gc_grow_external_marks(128), OK);
+    for number in 0..200_000 {
+        let made = gc_make_external(INDEXED, number % 128);
+        assert_ne!(made, ERROR_SENTINEL, "external {number}");
+        set_root(0, made);
+        assert!(crate::with_arena_mut(false, |rt| rt.arena.is_index_marked(number % 128)), "external {number}");
+    }
+    assert!(crate::with_arena_mut(0, |rt| rt.arena.mark_window().cycles.get()) > 0, "a full collection ran");
+    assert_eq!(gc_end_step(), OK);
+    crate::reset();
 }
 
 /// The arguments of a run are a proper list, or nothing runs.
@@ -1197,6 +1229,19 @@ fn from_scratch(case: &str, len: u32) -> u64 {
     match case {
         "string" => gc_string_from_scratch(len),
         "symbol" => gc_intern_from_scratch(len),
+        "shape" | "strings" => {
+            // One text that takes the rest of the bytes.
+            with_arena_mut((), |rt| rt.scratch.bytes[..4].copy_from_slice(&(len - 4).to_le_bytes()));
+            if case == "shape" {
+                return gch_shape_from_scratch(1, len);
+            }
+            let first = gch_strings_from_scratch(1, len);
+            if first < 0 {
+                return ERROR_SENTINEL;
+            }
+            with_arena_mut((), |rt| rt.stacks.pop(1));
+            first as u64
+        }
         _ => gc_bytevector_from_scratch(len, 0),
     }
 }
@@ -1204,7 +1249,7 @@ fn from_scratch(case: &str, len: u32) -> u64 {
 #[test]
 fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
     const LARGE: u32 = 7000 << 10;
-    for case in ["string", "symbol", "bytevector"] {
+    for case in ["string", "symbol", "bytevector", "shape", "strings"] {
         assert_eq!(gc_init(8 << 20, 1), OK);
         assert_eq!(gc_begin_step(), OK);
         assert_ne!(gc_scratch_reserve(LARGE), 0);

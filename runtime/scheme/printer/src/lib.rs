@@ -9,7 +9,7 @@
 //! Cycles, shared data and the output limit:
 //!
 //! - Pairs and immutable vectors cannot change after they are created. So every cycle goes through
-//!   a mutable vector, an external vector, a struct or a table.
+//!   a mutable vector, a struct or a table.
 //! - `write` and `display` label each of those containers that a cycle leads back to. The first
 //!   occurrence is written as `#n=` and the datum, and each later occurrence as `#n#`. So printing always terminates.
 //! - Labels are the only output that the reader does not read back. A cyclic value has no other written form.
@@ -38,7 +38,7 @@ use ragwort_common_types::string::{self, StrError, Strings};
 use ragwort_common_types::symbol::{Keyword, Symbol};
 use ragwort_common_types::syntax::{Abbreviation, Syntax, SyntaxKind};
 use ragwort_common_types::table::Table;
-use ragwort_common_types::vector::{EveryVector, ExternVector, Vector};
+use ragwort_common_types::vector::{AnyVector, Vector};
 use ragwort_common_core::{Fault, Fuel, PrinterDef};
 use ragwort_common_core::failure::Failure;
 use ragwort_common_core::report::{CodeInfo, Name, Raised, Report, Reports};
@@ -232,7 +232,7 @@ enum Label {
 /// Returns whether `value` holds other values that the printer writes.
 fn is_container<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
     Pair::of(value).is_some()
-        || EveryVector::of(value).is_some()
+        || AnyVector::of(value).is_some()
         || Table::of(value).is_some()
         || Syntax::of(value).is_some()
         || value.downcast::<Condition>(mc).is_some()
@@ -244,9 +244,8 @@ fn child<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, i: usize) -> Option<Value<'
     if let Some(pair) = Pair::of(value) {
         return [pair.head(mc), pair.tail(mc)].get(i).copied();
     }
-    // An external vector reads its elements from the host as the walk reaches them. If an element cannot be read because allocation fails, the vector is treated as ending there.
-    if let Some(vector) = EveryVector::of(value) {
-        return vector.get(mc, i).ok().flatten();
+    if let Some(vector) = AnyVector::of(value) {
+        return vector.get(mc, i);
     }
     // Both slots of a removed entry hold `Value::BROKEN`. It is not a container, so the walks skip it.
     if let Some(table) = Table::of(value) {
@@ -276,13 +275,13 @@ fn child<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, i: usize) -> Option<Value<'
     [condition.message(mc), condition.irritants(mc)].get(i).copied()
 }
 
-/// Returns the labels for the mutable vectors, external vectors, structs and tables in `root` that a cycle leads back to. Each container that the walk visits adds at least
+/// Returns the labels for the mutable vectors, structs and tables in `root` that a cycle leads back to. Each container that the walk visits adds at least
 /// one byte to the output, so the walk fails once it has visited more than `limit` containers. Syntax objects are not counted, because nested syntax is written as its datum alone.
 fn cycles<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map<Label>, PrintError> {
     let (mut on_path, mut labels) = (Map::default(), Map::default());
     let growth = Growth(mc);
     fn mutable<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-        Vector::of(value).is_some() || ExternVector::of(value).is_some() || Table::of(value).is_some() || value.downcast::<Struct>(mc).is_some()
+        Vector::of(value).is_some() || Table::of(value).is_some() || value.downcast::<Struct>(mc).is_some()
     }
     if mutable(mc, root) {
         on_path.insert(root.to_bits(), ());
@@ -505,7 +504,7 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
         if let Some(pair) = Pair::of(value) {
             self.out.push('(');
             work.extend([Work::Text(")"), Work::Tail(pair.tail(mc)), Work::Value(pair.head(mc))]);
-        } else if EveryVector::of(value).is_some() {
+        } else if AnyVector::of(value).is_some() {
             self.out.push_str("#(");
             work.extend([Work::Text(")"), Work::Items(value, 0)]);
         } else if let Some(table) = Table::of(value) {

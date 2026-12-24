@@ -222,6 +222,7 @@ exports! {
     ScratchReserve = "gc_scratch_reserve" (I32) -> I32;
     ScratchWindow = "gc_scratch_window" () -> I32;
     StringFromScratch = "gc_string_from_scratch" (I32) -> I64;
+    StringsFromScratch = "gch_strings_from_scratch" (I32, I32) -> I32;
     StringToScratch = "gc_string_to_scratch" (I64) -> I32;
     Cons = "gc_cons" (I64, I64) -> I64;
     Car = "gc_car" (I64) -> I64;
@@ -239,12 +240,6 @@ exports! {
     Charge = "gch_charge" (I64, I32) -> I32;
     ExternalMarks = "gc_external_marks" () -> I32;
     GrowExternalMarks = "gc_grow_external_marks" (I32) -> I32;
-    DeadHandle = "gc_dead_handle" () -> I64;
-    MakeHostTable = "gc_make_host_table" (I64, I64, I32, I32, I32) -> I64;
-    MakeHostVector = "gc_make_host_vector" (I64, I32, I32, I32, I32) -> I64;
-    MakeHostString = "gc_make_host_string" (I64, I32, I32) -> I64;
-    StringHostText = "gc_string_host_text" (I64) -> I64;
-    HostTextAddr = "gc_host_text_addr" () -> I32;
     MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
     CoroutineCurrent = "gc_coroutine_current" () -> I64;
     MainCoroutine = "gc_main_coroutine" () -> I64;
@@ -258,8 +253,9 @@ exports! {
     TableSet = "gc_table_set" (I64, I64, I64) -> I32;
     TableDelete = "gc_table_delete" (I64, I64) -> I32;
     TableKeys = "gc_table_keys" (I64) -> I64;
-    MakeShape = "gc_make_shape" (I64) -> I64;
-    MakeShapedTable = "gc_make_shaped_table" (I64, I64) -> I64;
+    TableFreeze = "gch_table_freeze" (I64) -> I32;
+    ShapeFromScratch = "gch_shape_from_scratch" (I32, I32) -> I64;
+    ShapedTable = "gch_shaped_table" (I64, I32) -> I64;
     InternFromScratch = "gc_intern_from_scratch" (I32) -> I64;
     SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
     StringLen = "gc_string_len" (I64) -> I32;

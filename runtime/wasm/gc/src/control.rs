@@ -3,9 +3,6 @@
 //! Boxes, structs and errors are the VM's objects ([`ragwort_common_core::objects`]), so the printer, `equal?` and the
 //! intrinsics treat them the same way in both runtimes.
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
-
 use ragwort_common_types::external::{ExternalRef, ExternalRefs};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::pair::Pairs;
@@ -19,7 +16,7 @@ use ragwort_common_core::structs::Structs;
 
 use crate::{
     ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmCaseClosure, WasmCaseClosureFields,
-    WasmClauses, WasmClosure, WasmClosureFields, WasmWinder, SMALL, clear_error, code, room, with_mutation_i32,
+    WasmClauses, WasmClosure, WasmClosureFields, WasmWinder, SMALL, code, room, with_mutation_i32,
     with_mutation_u64,
 };
 
@@ -202,17 +199,6 @@ pub fn error_message(err: u64) -> u64 {
 // Host external value handles
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    /// Handles of host values whose references the arena has dropped, oldest first. See [`dead_handle`].
-    static DEAD: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
-}
-
-/// Puts `handle` on the dead list, for a host value that the arena dropped.
-pub(crate) fn queue_dead(handle: u64) {
-    // An arena dropped while the thread exits may outlive the list. The host is going away then, so nobody asks.
-    let _queued = DEAD.try_with(|dead| dead.borrow_mut().push_back(handle));
-}
-
 /// Makes an external of the host's kind `kind` with the number `number`, and sets the bit of its index if the kind has the bit
 /// [`ExternalRef::INDEXED`]. Fails with [`ERR_OUT_OF_BOUNDS`] for an index without a bit: see [`grow_external_marks`].
 pub fn make_external(kind: u32, number: u64) -> u64 {
@@ -265,11 +251,4 @@ pub fn grow_external_marks(len: u32) -> i32 {
         });
         crate::report_i32(grown.map(|()| OK))
     })
-}
-
-/// Takes the oldest handle whose reference the arena dropped, so the host can free its value. Returns `0` when there
-/// is none; the host does not use `0` as a handle.
-pub fn dead_handle() -> u64 {
-    clear_error();
-    DEAD.with(|dead| dead.borrow_mut().pop_front().unwrap_or(0))
 }

@@ -39,8 +39,6 @@ mod sealed {
 // Generated record accessors may expose a `len()` field without an `is_empty()` method.
 #[allow(clippy::len_without_is_empty)]
 pub mod records {
-    use crate::host::Fault;
-
     use super::sealed::Sealed;
     use super::{InlineRecord, RecordView};
     use crate::host::base::GcRef;
@@ -78,12 +76,6 @@ impl FixedRecord for records::CompilerOptions {
     }
 }
 
-impl FixedRecord for records::HostText {
-    fn address(addresses: &Addresses) -> u32 {
-        addresses.host_text
-    }
-}
-
 impl FixedRecord for records::Scratch {
     fn address(addresses: &Addresses) -> u32 {
         addresses.scratch_window
@@ -116,10 +108,5 @@ impl<'h, T: InlineRecord> RecordView<'h, T> {
 
     fn value_in(&self, bytes: [u8; 8]) -> GcRef<'h> {
         GcRef::new(Word::from_bits(u64::from_le_bytes(bytes)), self.view)
-    }
-
-    /// Wraps a nested sub-record starting at `memory` within this record's bytes.
-    fn record_in<U: InlineRecord>(&self, memory: &'h [u8]) -> Result<RecordView<'h, U>, Fault> {
-        RecordView::start_of(memory, self.view)
     }
 }

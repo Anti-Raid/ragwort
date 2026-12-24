@@ -381,10 +381,7 @@ impl From<VectorError> for Fault {
     fn from(error: VectorError) -> Self {
         match error {
             VectorError::Immutable => Self::Immutable,
-            // External vector host rejected the value; surface as WrongType.
-            VectorError::Refused => Self::WrongType,
             VectorError::OutOfRange => Self::OutOfRange,
-            VectorError::Arena(error) => error.into(),
         }
     }
 }
@@ -394,8 +391,6 @@ impl From<TableError> for Fault {
     fn from(error: TableError) -> Self {
         match error {
             TableError::Immutable => Self::Immutable,
-            // External table host rejected the key or value; surface as WrongType.
-            TableError::Refused => Self::WrongType,
             TableError::Arena(error) => error.into(),
         }
     }

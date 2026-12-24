@@ -1,4 +1,4 @@
-# Host calls, host objects, the scope and direct reads
+# Host calls, externals, the scope and direct reads
 
 Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those of the index.
 
@@ -33,8 +33,6 @@ A new runtime has no bits. `gc_grow_external_marks(len)` makes room for at least
 - With `against_heap` `1` they also count against the arena's limit. If they do not fit, the runtime runs a full collection and the call fails with `ERR_OUT_OF_MEMORY`. The host then drops what that collection freed, gives those bytes back and calls again.
 
 The host gives bytes back with the same `against_heap`. A host that makes many externals should report a few bytes for each, also if there is little behind them. Otherwise a program that makes them in a loop starts no full collection, and the host's list grows. The reports can be gathered: `ragwort` counts 128 bytes for each and reports every 8 KB.
-
-`gc_dead_handle` is not for externals. It gives back the handles of host tables, vectors and strings (4.10).
 
 ### 4.9 Host calls
 
@@ -119,51 +117,7 @@ The rules:
 
 ### 4.10 Host objects
 
-A table or vector that the host keeps is an external table or vector of the arena, made by `gc_make_host_table(handle, shape, writable, bytes, limit)` or `gc_make_host_vector(handle, len, writable, bytes, limit)`. `handle` is the host's number for the object, `shape` a shape for position reads or `#f`, `writable` whether programs may change it, `len` the vector's length, which is read once, `bytes` what the arena counts for it, and `limit` its cache limit, `u32::MAX` for none. The runtime takes the handle: it reports it through `gc_dead_handle` when the table or vector is collected, or at once if making it fails, so the host never frees it itself.
-
-The table and vector exports (`gc_table_len`, `gc_table_get`, `gc_table_has`, `gc_table_set`, `gc_table_delete`, `gc_table_keys`, `gc_vector_len`, `gc_vector_ref`, `gc_vector_set`) and the intrinsics work on them as on the VM's external tables. Nothing is copied when the object is made. The runtime caches each value it reads: the host sees a key, position or index once, until a program writes it or the cache limit pushes it out. Past `limit` plain values, each new one pushes out the oldest; `0` caches none. A miss is not cached. `has` and `len` ask the host each time. The key listing is cached until the next write. A set stores the written value in the cache, a delete drops it, and a clear drops everything. A nested table or vector is always cached and does not count against the limit, so later reads give the same object. A miss asks the host through one import:
-
-| Import | Signature | Description |
-| --- | --- | --- |
-| `ragwort.host_object` | `(op: i32, handle: i64, exchange: i32) -> i64` | Runs operation `op` of the host object `handle`, with the exchange record at address `exchange`. Returns the answer, or a status code negated. |
-
-The operations, the item tags and the word offsets below are `ragwort_wasm_layout::host_object`. The layout JSON gives the first two as `host_object.*`, and the exchange record as the records `host_object_exchange` and `host_object_item` (4.6). The exchange record is 14 little-endian `u64` words. Words `0..4` are the key item, `4..8` the value item and `8..12` the result item. A key or value item is `[tag, bits, text address, text length]`; its text stays where the runtime keeps it, and the host reads it there. Words `12` and `13` are the address and capacity of the buffer that the host writes the result's text to. A result item is `[tag, bits, extra, text length]`.
-
-| Tag | Kind | Bits |
-| --- | --- | --- |
-| `0` | void | — |
-| `1` | none | — |
-| `2` | boolean | `0` or `1` |
-| `3` | char | Unicode scalar value |
-| `4` | integer | `i64` |
-| `5` | real | `f64` bits |
-| `6` | string | — (text) |
-| `7` | symbol | — (name in text) |
-| `8` | host table | the host's handle of a new table. `extra` is `bytes << 1 \| writable`, and word 3 is `limit << 32`. Result only. |
-| `9` | host vector | as for a table, with the length in the low half of word 3. Result only. |
-
-| `op` | Name | Items read | Answer |
-| --- | --- | --- | --- |
-| `0` | `TABLE_LEN` | — | Number of entries. |
-| `1` | `TABLE_HAS` | key | `1` or `0`. |
-| `2` | `TABLE_GET` | key | `1` with the result item, or `0` if absent. |
-| `3` | `TABLE_SET` | key, value | `0`, or `1` if the host refuses the value. `-ERR_IMMUTABLE` for a read-only table. |
-| `4` | `TABLE_DELETE` | key | `1` if removed, `0` if absent. `-ERR_IMMUTABLE` for a read-only table. |
-| `5` | `TABLE_KEYS` | — | The number of keys. The result's text lists them, each as `tag`, `bits` and text length as words, then its text padded to a word. |
-| `6` | `TABLE_GET_AT` | key (bits: position) | As `TABLE_GET` for position `position` of the table's shape, or `2` if the host reads by key only. |
-| `7` | `TABLE_CLEAR` | — | `0`. `-ERR_IMMUTABLE` for a read-only table. |
-| `8` | `VECTOR_GET` | key (bits: index) | `1` with the result item. `-ERR_OUT_OF_BOUNDS` past the end. |
-| `9` | `VECTOR_SET` | key (bits: index), value | `0`, or `1` if the host refuses the value. `-ERR_IMMUTABLE` for a read-only vector. |
-| `10` | `TAKE_TEXT` | — | Writes the text of the last result to the buffer, which the runtime grew to its length. |
-| `11` | `STRING_TEXT` | — | Writes the text of the host string `handle` to the buffer, which the runtime made as long as the string. Answers the bytes written. `-ERR_INVALID_ARG` if the text does not fit. |
-
-The result buffer holds 256 bytes. When the result's text is longer, the host keeps it, and the runtime grows the buffer and asks again with `TAKE_TEXT`. An unknown handle answers `-ERR_TYPE`. A key or written value that is not a boolean, a char, an integer, a real, a string or a symbol never reaches the host: a read answers absent and a write fails with `ERR_TYPE`, as does a value the host refuses.
-
-The import runs inside the export's mutation. The export asks for room (4.2) before the access and never after it. If making the result still runs out of memory, the runtime collects and asks once more, so the host may see a read twice. It never sees a set, a delete or a clear twice: an export that runs out of memory after one of those fails with `ERR_OUT_OF_MEMORY`. Making a result spends the length of its text in work, and the arena counts the cache. A failed question fails the export with its status. The host must answer without calling back into the runtime.
-
-In `ragwort::host`, an `ExternalTable` or `ExternalVector` is such an object. `Host::make_external_table` makes no table with a shape, so it answers `TABLE_GET_AT` with `2`. `Host::make_external_string` makes a host string.
-
-**Host strings.** `gc_make_host_string(handle, bytes, chars)` makes a string of the host's text `handle`, which has `bytes` UTF-8 bytes and `chars` characters, without reading it. The arena counts `bytes` for it, and the runtime takes the handle as for a table. The length, the byte length, `eq?`, storing it and passing it on read no text, and neither does a substring of an ASCII text that is long enough to share it. The first operation that needs the characters, such as `equal?`, a search, hashing it as a table key, interning it or printing it, reads the whole text once with `STRING_TEXT` and keeps it. The read checks that the host wrote exactly `bytes` bytes of UTF-8 with `chars` characters. Otherwise it fails with `ERR_INVALID_ARG`, as does every later operation that reads the text. The string keeps its lengths, and what an operation keeps of it, such as its hash, is that of text of the same lengths. The export that read the text pays its length in work when it ends. `gc_string_host_text(s)` gives the handle of the host's text that `s` is a part of and leaves the part's byte range in the area at `gc_host_text_addr()`: the start, a `u32`, at `HOST_TEXT_START` (`+0`) and the length, a `u32`, at `HOST_TEXT_LEN` (`+4`). So the host reads its own text with one export call and no read into the runtime. The string also holds the handle in a field, so a host may find it with no export call (4.14).
+Tables, vectors and strings whose data the host keeps are gone. A host copies the data that programs read into tables with a shape (`gch_shape_from_scratch` and `gch_shaped_table`, 5.9), vectors and strings. It leaves large or changing data on its side, behind an external (4.5) that its host functions take (4.9).
 
 ### 4.11 Host root slots
 
@@ -206,7 +160,6 @@ Every read checks that the header's type number is `L.number` and that each word
 | Inline string | Tag `inline_string_tag`; the byte count in the 4 bits at `inline_string.len_shift`; the bytes from `inline_string.bytes_shift`, little-endian | `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch` |
 | Flat string | Field `flat_string.chars`: the character count in its low `flat_string.chars_bits` bits, and the unused bytes of the last item in the 3 bits at `flat_string.unused_shift`. The bytes are the items, `8 * count - unused` of them | The same |
 | Counted view | An `extern_string` whose field `extern_string.hash` has its low `extern_string.counted_bits` bits not `0`: they are the character count plus one. Field `extern_string.range` is `start << 32 \| len`, `len` in bytes | `gc_string_len`, `gc_string_byte_len` |
-| Host's text | An `extern_string` whose field `extern_string.host` is not `0`: it is the handle of `gc_make_host_string`, and the part is `start..start + len` of field `extern_string.range`. Anything else has no host text | `gc_string_host_text` |
 | Table value | The read of 4.12, through cells of the host's own from `gc_hint_cells`. A miss calls `gc_table_get_hinted`, which fills the cell | `gc_table_get` |
 
 **Kinds.** The kind of a value is a number of the `kind.*` facts. The first rule that fits gives it:
@@ -223,6 +176,6 @@ Every read checks that the header's type number is `L.number` and that each word
 - Reading: if `bits - base` is at most `last`, the double is the special one `n = (bits - base) / step`, whose `f64` bits are `flonum.special.<n>`. Otherwise its `f64` bits are `rotr(bits & !flonum_mask | (2 - (bits >> 63)), r)`.
 - Making: a double whose `f64` bits `d` have `(d >> (64 - r)) & 3 == 2 - ((d >> (63 - r)) & 1)` is the word `w = rotl(d, r) | flonum_mask`, unless `w - base` is at most `last`; those doubles are boxed. The special double `flonum.special.<n>` is the word `base + n * step`. Every other double is boxed, by `gc_flonum`.
 
-**Short strings.** A string of at most 7 bytes of UTF-8 is always an inline string, so a host makes one without an export: the bytes, little-endian, shifted left by `inline_string.bytes_shift`, with the byte count shifted left by `inline_string.len_shift` and `inline_string_tag` in the bits below. The unused bytes are zero. Longer strings come from `gc_string_from_scratch` (5.4): the arena holds each text of up to 512 bytes once, as a flat string, so the runtime looks for it first. A longer text is kept outside the arena.
+**Short strings.** A string of at most 7 bytes of UTF-8 is always an inline string, so a host makes one without an export: the bytes, little-endian, shifted left by `inline_string.bytes_shift`, with the byte count shifted left by `inline_string.len_shift` and `inline_string_tag` in the bits below. The unused bytes are zero. Longer strings come from `gc_string_from_scratch`, or several at once from `gch_strings_from_scratch` (5.4): the arena holds each text of up to 512 bytes once, as a flat string, so the runtime looks for it first. A longer text is kept outside the arena.
 
 The text of a view without a host handle is outside the arena, out of the host's reach: `gc_string_to_scratch` copies it. Writes, allocations, and hash-table lookups stay exports, but for the allocations of 4.7.

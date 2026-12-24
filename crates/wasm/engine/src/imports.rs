@@ -35,10 +35,6 @@ pub trait Imports<E: Engine> {
     /// Runs `ragwort.host_call(index, base, count) -> status`. See the same section.
     fn host_call(&self, runtime: &mut E::Cx<'_>, index: i32, base: i32, count: i32) -> i32;
 
-    /// Runs `ragwort.host_object(op, handle, exchange) -> answer` on the runtime's `memory`. See
-    /// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
-    fn host_object(&self, memory: &mut [u8], op: i32, handle: i64, exchange: i32) -> i64;
-
     /// Runs `ragwort.host_code(op, a, b, exchange) -> status`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
     fn host_code(&self, runtime: &mut E::Cx<'_>, op: u32, a: u64, b: u64, exchange: u32) -> i32;
 }

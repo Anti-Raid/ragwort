@@ -1,12 +1,7 @@
 //! Crate-private GC object definitions backing public views. Keeping them private prevents
 //! external mutation of immutable types like pairs and literal vectors.
 
-use std::cell::RefCell;
-
-use crate::bytevector::ExternalBufferMut;
 use crate::store::Store;
-use crate::table::Hosted;
-use crate::vector::HostedVector;
 use crate::gc::table::TableHead;
 
 crate::gc::objects! {
@@ -31,10 +26,8 @@ crate::gc::objects! {
     /// Bytevector of `bytes` bytes, packed 8 bytes per little-endian `u64` word.
     pub(crate) struct Bytevector { bytes: u64 } items u64
     pub(crate) struct ImmutableBytevector { bytes: u64 } items u64
-    /// Read-only external bytevector viewing a slice of `owner` (`bytes` packs `(start << 32) | len`).
+    /// Read-only bytevector viewing a slice of `owner` (`bytes` packs `(start << 32) | len`).
     pub(crate) struct ExternBytevector { bytes: u64, owner: Frozen<Store> }
-    /// Mutable external bytevector backed by a host `buffer` of fixed length `bytes`.
-    pub(crate) struct ExternMutBytevector { bytes: u64, buffer: Frozen<RefCell<Box<dyn ExternalBufferMut>>> }
     /// Raw source bytes (encoding-agnostic).
     pub(crate) struct SyntaxText { bytes: Frozen<Box<[u8]>> }
     /// Source metadata: `name`, weak `text` (alive while held by a [`Session`]), byte `size`, and 0-based `lines` start offsets.
@@ -59,12 +52,6 @@ crate::gc::objects! {
     ///
     /// `meta` is the table's meta table, or `#f`.
     pub(crate) struct Table { index: Member<TableIndex>, pairs: Member<TableEntries>, live: u64, used: u64, seed: u64, epoch: u64, shape: Member<TableShape>, meta: Value }
-    /// Host-backed vector of `count` elements. `memo` lazily caches read elements (flat vector if short, chunked if long; see `ExternVector::remembered`).
-    /// `limit` caps the plain elements cached, whose indices `ring` lists from `next` (see [`crate::cache`]).
-    pub(crate) struct ExternVector { count: u64, writable: bool, memo: Member<Vector>, limit: u64, ring: Member<Vector>, next: u64, host: Frozen<RefCell<Box<dyn HostedVector>>> }
-    /// Host-backed table. Lazily caches reads in `memo` (unshaped) or `fields` (shaped via `shape`), and caches iteration order in `walk` until the next write.
-    /// `limit` caps the plain values cached, `plain` counts them, and `cursor` is the cache entry where the search for the oldest one starts (see [`crate::cache`]).
-    pub(crate) struct ExternTable { memo: Member<Table>, fields: Member<TableRecord>, walk: Member<TableEntries>, shape: Member<TableShape>, writable: bool, meta: Value, limit: u64, cursor: u64, plain: u64, host: Frozen<RefCell<Box<dyn Hosted>>> }
     /// Compact shaped table storing values inline in `shape` key order (`Value::BROKEN` for absent keys; `live` counts present keys).
     /// Adding a key outside `shape` migrates entries to `own` and clears `shape`. The meta table is in `shape` (a meta twin), or in `own`.
     pub(crate) struct TableRecord { shape: Member<TableShape>, own: Member<Table>, live: u64 } items Value

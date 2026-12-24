@@ -33,7 +33,7 @@
 use std::cell::Cell;
 
 use ragwort_common_types::gc::raw::Raw;
-use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, ScratchVec, Segment, Stack, Value, slot};
+use ragwort_common_types::gc::{Arena, Gc, Mutation, OutOfMemory, ScratchVec, Segment, Stack, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
 
 use ragwort_common_core::Fault;
@@ -254,6 +254,40 @@ impl Stacks {
         let first = self.used()?.checked_sub(count).ok_or(ERR_OUT_OF_BOUNDS)?;
         let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
         Ok((segment, first))
+    }
+
+    /// Copies the top `count` slots below `sp` to `words`, and returns the copies, or `None` if `words` is too short for them. Fails
+    /// with [`ERR_OUT_OF_BOUNDS`] if fewer slots are in use.
+    pub(crate) fn copy_top<'a>(&self, arena: &Arena, count: usize, words: &'a mut [u64]) -> Result<Option<&'a [u64]>, i32> {
+        if count > self.used()? {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let Some(words) = words.get_mut(..count) else { return Ok(None) };
+        arena.mutate(|mc| {
+            let (segment, first) = self.arguments(mc, count)?;
+            let slots = segment.item_slots::<slot::u64>(mc).words().get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+            for (word, slot) in words.iter_mut().zip(slots) {
+                *word = slot.get();
+            }
+            Ok(Some(&*words))
+        })
+    }
+
+    /// Pushes `words` onto the running stack, and returns the slot of the first one. Grows the segment if it has no room.
+    fn push_words(&mut self, mc: &Mutation<'_>, words: &[u64]) -> Result<i32, i32> {
+        let first = self.used()?;
+        let end = first.checked_add(words.len()).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let (segment, _) = self.arguments(mc, 0)?;
+        if end > segment.len(mc) {
+            self.grow(mc, words.len())?;
+        }
+        let (segment, _) = self.arguments(mc, 0)?;
+        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..end).ok_or(ERR_OUT_OF_BOUNDS)?;
+        for (slot, word) in slots.iter().zip(words) {
+            slot.set(*word);
+        }
+        self.window.sp.set(self.window.base.get() + end * SLOT);
+        i32::try_from(first).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
     /// Lowers `sp` by `count` slots, which the caller checked are in use. The collector voids the slots above `sp`.
@@ -545,6 +579,12 @@ impl Runtime {
     fn grow_stack(&mut self, slots: usize) -> Result<i32, i32> {
         let Runtime { arena, stacks, .. } = self;
         arena.mutate(|mc| stacks.grow(mc, slots))
+    }
+
+    /// Pushes `words` onto the running stack, and returns the slot of the first one. Never collects.
+    pub(crate) fn push_words(&mut self, words: &[u64]) -> Result<i32, i32> {
+        let Runtime { arena, stacks, .. } = self;
+        arena.mutate(|mc| stacks.push_words(mc, words))
     }
 
     pub(crate) fn settle_stacks(&mut self) -> Result<(), i32> {

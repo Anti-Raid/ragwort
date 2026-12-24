@@ -59,7 +59,7 @@ fn strings_match_a_model() {
                     let s = match rng.below(3) {
                         0 => make(&h, &text),
                         1 => from_str(&h, &text.iter().collect::<String>()).unwrap(),
-                        _ => h.external(ExternalText::new(text.iter().collect::<String>())).unwrap(),
+                        _ => h.slice_of(&text.iter().collect::<String>()),
                     };
                     (s, text)
                 }
@@ -174,23 +174,12 @@ fn ranges_are_checked() {
     assert_eq!(concat_all(&h, &[]).map(|s| len(&h, s)), Ok(0));
 }
 
-/// An external string holds the text of the host as it is, whatever characters it has.
-#[test]
-fn external_text_is_read_as_it_is() {
-    let h = TestHost::new();
-    for text in ["", "ascii only", "café", "日本語", "mixed 😀 width"] {
-        let s = h.external(ExternalText::new(text)).unwrap();
-        assert_eq!(display(&h, s).to_string(), text);
-        assert_eq!(equal(&h, s, from_str(&h, text).unwrap()), Ok(true));
-    }
-}
-
 /// A prefix ends after the last character that starts within its bytes, in every representation of a string.
 #[test]
 fn a_prefix_holds_whole_characters() {
     let h = TestHost::new();
     for text in [String::new(), "abc".to_string(), "é日".to_string(), "aé日😀".repeat(100)] {
-        for string in [from_str(&h, &text).unwrap(), h.external(ExternalText::new(text.clone())).unwrap()] {
+        for string in [from_str(&h, &text).unwrap(), h.slice_of(&text)] {
             for most in [0, 1, 2, 3, 4, 5, 255, 256, 257, 258, 259, text.len(), usize::MAX] {
                 let expected: String = text.char_indices().take_while(|&(at, _)| at < most).map(|(_, character)| character).collect();
                 assert_eq!(display_prefix(&h, string, most).to_string(), expected, "{most} bytes");

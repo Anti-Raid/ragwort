@@ -47,9 +47,6 @@
 //! - A shape shares a few twins. A record with a meta table that has no twin moves to a table of its shape with a word for it.
 //! - Any other table has a word for it.
 //!
-//! External tables can also be shaped via [`Tables::external_shaped`] to cache host-fetched values
-//! by slot index (see [`ExternalTable::get_at`]).
-//!
 //! Shape keys must compare by value (strings, symbols, numbers, characters, booleans, or
 //! value-compared external refs); identity-hashed keys cannot be shaped because GC evacuation
 //! changes their hashes.
@@ -59,89 +56,14 @@
 //! Hashes use the arena's random symbol-table seed to resist hash-flooding. Identity-compared
 //! objects hash by their arena index (except symbols, which hash by name); tables holding such
 //! keys reindex lazily on first use after a GC evacuation.
-//!
-//! # External tables
-//!
-//! A table can wrap host-owned data via [`ExternalTable`], copying values into the arena lazily on
-//! read.
-//!
-//! ```
-//! use ragwort_common_types::Error;
-//! use ragwort_common_types::gc::{Arena, Mutation, Value};
-//! use ragwort_common_types::table::{ExternalTable, Key, Tables};
-//!
-//! /// A message as the host received it. Its fields are read in place, without copying.
-//! struct Message {
-//!     id: i64,
-//!     pinned: bool,
-//! }
-//!
-//! impl ExternalTable for Message {
-//!     fn len(&self) -> usize {
-//!         2
-//!     }
-//!
-//!     fn has(&self, key: Key<'_>) -> bool {
-//!         matches!(key, Key::Symbol("id" | "pinned"))
-//!     }
-//!
-//!     fn get<'gc>(&self, _: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
-//!         Ok(match key {
-//!             Key::Symbol("id") => Value::fixnum(self.id),
-//!             Key::Symbol("pinned") => Some(if self.pinned {
-//!                 Value::TRUE
-//!             } else {
-//!                 Value::FALSE
-//!             }),
-//!             _ => None,
-//!         })
-//!     }
-//!
-//!     fn keys(&self) -> impl Iterator<Item = Key<'_>> {
-//!         [Key::Symbol("id"), Key::Symbol("pinned")].into_iter()
-//!     }
-//! }
-//!
-//! let mut arena = Arena::new(1 << 20, 0);
-//! arena.mutate(|mc| {
-//!     let table = Tables::new(mc).external(Message { id: 7, pinned: false }, 0).unwrap();
-//!     assert_eq!(table.len(mc), 2);
-//!     assert!(table.is_external() && !table.is_writable(mc));
-//! });
-//! ```
-//!
-//! Arena behavior for external tables:
-//!
-//! - Read values are cached so repeated reads skip the host and preserve nested-table identity.
-//!   Plain values are cached up to [`ExternalTable::cache_limit`]; a nested table or vector stays.
-//! - Iteration requests all keys at once and caches the walk until the next mutation; implementing
-//!   [`ExternalTable::entries`] supplies values in the same pass.
-//! - Writes are rejected unless [`ExternalTable::WRITABLE`] is `true`.
-//!
-//! Host invariants (relied on by the arena; violations cause stale/wrong values, never memory unsafety):
-//!
-//! - `has` agrees with `get`, and `len` matches the number of items yielded by `keys`.
-//! - `keys` yields unique keys in a stable order while unmodified, with no aliasing between keys.
-//! - Non-writable tables and frozen tables (`table-freeze!`) are permanently immutable (enabling
-//!   indefinite caching and compile-time folding).
-//! - A key's value only changes via `set`, `delete`, or `clear`.
-//! - Methods must not re-enter the same table.
-//! - Tables created with [`Tables::external_shaped`] start with only keys in their shape, and
-//!   `get_at` agrees with `get`.
-//!
-//! External tables only accept strings, symbols, `i64` integers, flonums, characters, and booleans
-//! as keys; other keys miss on lookup and fail writes with [`TableError::Refused`].
 
-use std::any::Any;
-use std::cell::{Ref, RefCell};
 use std::hash::Hasher;
 
 use crate::Error;
-use crate::cache::{self, CACHE_LIMIT, UNLIMITED};
 use crate::external::ExternalRef;
-use crate::gc::{Gc, Mutation, OutOfMemory, Slots, Value, slot};
-use crate::num::{Complexes, Ints, Nums};
-use crate::objects::{self, Data, ExternTableFields, ShapeChildrenFields, TableEntriesFields, TableFields, TableIndexFields, TableRecordFields, TableShapeFields};
+use crate::gc::{Arena, Gc, Mutation, OutOfMemory, Slots, Value, slot};
+use crate::num::{Complexes, Nums};
+use crate::objects::{self, Data, ShapeChildrenFields, TableEntriesFields, TableFields, TableIndexFields, TableRecordFields, TableShapeFields};
 use crate::string::{self, Strings};
 use crate::symbol::{Symbol, Symbols};
 
@@ -175,10 +97,8 @@ const EXTERNAL: u64 = 0x1405_7B7E_F767_814F;
 /// Error returned by a failed table operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TableError {
-    /// The table is frozen or a read-only external table.
+    /// The table is frozen.
     Immutable,
-    /// Host rejected the key/value, or the key kind is unsupported by external tables. See [`Refused`].
-    Refused,
     Arena(Error),
 }
 
@@ -228,7 +148,7 @@ pub struct Shape<'gc>(Gc<'gc, objects::TableShape>);
 /// - **Unshaped (`shape: None`)**: `position` is an entry index that still requires comparing the key word.
 ///
 /// Always store the `Place` returned by the lookup directly rather than querying [`Table::shape`]
-/// separately, because an external table's cache layout may diverge from its initial shape.
+/// separately.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Place<'gc> {
     pub shape: Option<Shape<'gc>>,
@@ -582,7 +502,7 @@ impl<'gc> Shape<'gc> {
 /// The index and the key array of a shape.
 type Arrays<'gc> = (Option<Gc<'gc, objects::TableIndex>>, Option<Gc<'gc, objects::TableEntries>>);
 
-/// A table. Its entries are stored in the arena or owned by the host. See the [module docs](self).
+/// A table. See the [module docs](self).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Table<'gc>(Kept<'gc>);
 
@@ -590,7 +510,6 @@ pub struct Table<'gc>(Kept<'gc>);
 enum Kept<'gc> {
     Inside(Inside<'gc>),
     Record(Record<'gc>),
-    Outside(Outside<'gc>),
 }
 
 impl<'gc> Table<'gc> {
@@ -599,7 +518,6 @@ impl<'gc> Table<'gc> {
         match Data::of(value) {
             Some(Data::Table(table)) => Some(Self(Kept::Inside(Inside(table)))),
             Some(Data::TableRecord(table)) => Some(Self(Kept::Record(Record(table)))),
-            Some(Data::ExternTable(table)) => Some(Self(Kept::Outside(Outside(table)))),
             _ => None,
         }
     }
@@ -608,27 +526,7 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => Value::object(mc, table.0),
             Kept::Record(table) => Value::object(mc, table.0),
-            Kept::Outside(table) => Value::object(mc, table.0),
         }
-    }
-
-    /// Returns whether the entries are owned by the host.
-    pub fn is_external(self) -> bool {
-        matches!(self.0, Kept::Outside(_))
-    }
-
-    /// Returns whether the table can be modified. Only an external table can be read-only.
-    pub fn is_writable(self, mc: &Mutation<'gc>) -> bool {
-        match self.0 {
-            Kept::Inside(_) | Kept::Record(_) => true,
-            Kept::Outside(table) => table.0.writable(mc),
-        }
-    }
-
-    /// Borrows the host object backing an external table if it has type `T`.
-    pub fn host<T: ExternalTable>(self, mc: &Mutation<'gc>) -> Option<Ref<'gc, T>> {
-        let Kept::Outside(table) = self.0 else { return None };
-        Ref::filter_map(table.0.host(mc)?.try_borrow().ok()?, |host| host.as_any().downcast_ref::<T>()).ok()
     }
 
     /// Returns the number of entries.
@@ -636,11 +534,10 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.len(mc),
             Kept::Record(table) => table.len(mc),
-            Kept::Outside(table) => table.len(mc),
         }
     }
 
-    /// Returns the table's current [`Shape`] (or the cache shape for an external table), if any.
+    /// Returns the table's current [`Shape`], if any.
     /// Used by inline caches with [`Table::get_hinted`] and [`Table::find`].
     #[inline]
     pub fn shape(self, mc: &Mutation<'gc>) -> Option<Shape<'gc>> {
@@ -648,18 +545,16 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.0.shape(mc).map(|shape| Shape(shape).thawed(mc)),
             Kept::Record(table) => table.shape(mc).map(|shape| shape.thawed(mc)),
-            Kept::Outside(table) => table.shape(mc),
         }
     }
 
-    /// Returns whether this arena table uses `shape` (always `false` for unshaped or external tables),
+    /// Returns whether this arena table uses `shape` (always `false` for unshaped tables),
     /// enabling negative inline-cache checks without hashing.
     #[inline(always)]
     pub fn is_shaped(self, mc: &Mutation<'gc>, shape: Value<'gc>) -> bool {
         match self.0 {
             Kept::Inside(table) => table.is_shaped(mc, shape),
             Kept::Record(table) => table.is_shaped(mc, shape),
-            Kept::Outside(_) => false,
         }
     }
 
@@ -680,7 +575,6 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.get(mc, key),
             Kept::Record(table) => table.get(mc, key),
-            Kept::Outside(table) => table.get(mc, key),
         }
     }
 
@@ -688,13 +582,11 @@ impl<'gc> Table<'gc> {
     ///
     /// Matches immediate/interned keys (symbols, fixnums, chars, booleans, inline strings) cached
     /// from an earlier [`Table::find`]. Returns `None` on mismatch or if the table rebuilt.
-    /// For external tables, `position` indexes the value cache.
     #[inline]
     pub fn get_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Option<Value<'gc>> {
         match self.0 {
             Kept::Inside(table) => table.get_at(mc, key, position),
             Kept::Record(table) => table.get_at(mc, key, position),
-            Kept::Outside(table) => table.cached(mc)?.get_at(mc, key, position),
         }
     }
 
@@ -704,7 +596,6 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.get_hinted(mc, key, position, shape),
             Kept::Record(table) => table.get_hinted(mc, key, position, shape),
-            Kept::Outside(table) => table.cached(mc)?.get_hinted(mc, key, position, shape),
         }
     }
 
@@ -712,8 +603,7 @@ impl<'gc> Table<'gc> {
     /// index of the shape of the object that holds the values (0 for one without a shape) and the position. Returns
     /// `None` if that read would not find `key` there.
     ///
-    /// The read takes the values from this table, or from the cache of a host table, and checks only that object's shape
-    /// word. So a shape is returned only if the object's own shape has `key` at `position`. Without a shape, the read
+    /// The read checks only the table's shape word. So a shape is returned only if that shape has `key` at `position`. Without a shape, the read
     /// compares the key word of the entry at `position` itself.
     ///
     /// A shape is returned only if it is held as [`crate::gc::Arena::hint_changes`] needs, which costs work for each of its
@@ -723,11 +613,6 @@ impl<'gc> Table<'gc> {
         let found = match self.0 {
             Kept::Inside(table) => table.inline_shape(mc, key, position),
             Kept::Record(record) => record.inline_shape(mc, key, position),
-            Kept::Outside(table) => match table.cached(mc) {
-                Some(Memo::Plain(cache)) => cache.inline_shape(mc, key, position),
-                Some(Memo::Fields(cache)) => cache.inline_shape(mc, key, position),
-                None => None,
-            },
         };
         let Some((shape, word)) = found else { return Ok(None) };
         if let Some(shape) = shape
@@ -739,14 +624,13 @@ impl<'gc> Table<'gc> {
     }
 
     /// Returns the word index of the shape that the inline read of compiled code may remember `key` as absent from, or
-    /// `None` (see [`Table::inline_place`]). Only a table of the arena with a shape that lacks `key` qualifies: the shape fixes
-    /// the keys, and a host may answer for a key later. The key must be one that no collection frees and replaces unnoticed: not
+    /// `None` (see [`Table::inline_place`]). Only a table with a shape that lacks `key` qualifies: the shape fixes
+    /// the keys. The key must be one that no collection frees and replaces unnoticed: not
     /// an object, or an interned symbol. The shape must be held as [`crate::gc::Arena::hint_changes`] needs.
     pub fn inline_absent(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<u32>, Error> {
         let shape = match self.0 {
             Kept::Inside(table) => table.0.shape(mc),
             Kept::Record(record) => record.0.shape(mc),
-            Kept::Outside(_) => None,
         };
         let Some(shape) = shape.map(Shape) else { return Ok(None) };
         if key.to_bits() & crate::layout::TAG_MASK == crate::layout::OBJECT_TAG {
@@ -762,37 +646,28 @@ impl<'gc> Table<'gc> {
     }
 
     /// Like [`Table::find`], probing `position` first by value equality to avoid hashing (e.g. for long strings).
-    /// For shaped external tables, fetches and caches via [`ExternalTable::get_at`] on a position hit.
     pub fn find_from(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
         match self.0 {
             Kept::Inside(table) => Ok(Self::shown(mc, table.find_from(mc, key, position)?)),
             Kept::Record(table) => Ok(Self::shown(mc, table.find_from(mc, key, position)?)),
-            Kept::Outside(table) => match table.find_at(mc, key, position)? {
-                AtPosition::Found(place, value) => Ok(Some((place, value))),
-                AtPosition::Absent => Ok(None),
-                AtPosition::Unknown => self.find(mc, key),
-            },
         }
     }
 
     /// Looks up `key` and returns `(Place, value)` for inline caching with [`Table::get_hinted`],
-    /// [`Table::set_hinted`], [`Table::get_at`], and [`Table::set_at`] (cache place for external tables).
+    /// [`Table::set_hinted`], [`Table::get_at`], and [`Table::set_at`].
     pub fn find(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
         match self.0 {
             Kept::Inside(table) => Ok(Self::shown(mc, table.find(mc, key)?)),
             Kept::Record(table) => Ok(Self::shown(mc, table.find(mc, key)?)),
-            Kept::Outside(table) => table.find(mc, key),
         }
     }
 
     /// Fast-path update at `position` if its key word equals `key` (analogous to [`Table::get_at`]).
-    /// Always returns `false` for external tables so writes notify the host.
     #[inline]
     pub fn set_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, value: Value<'gc>) -> bool {
         match self.0 {
             Kept::Inside(table) => table.set_at(mc, key, position, value),
             Kept::Record(table) => table.set_at(mc, key, position, value),
-            Kept::Outside(_) => false,
         }
     }
 
@@ -805,32 +680,25 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.set_hinted(mc, key, position, shape, value),
             Kept::Record(table) => table.set_hinted(mc, key, position, shape, value),
-            Kept::Outside(_) => false,
         }
     }
 
     /// Returns whether the table is frozen (rejects all mutations with [`TableError::Immutable`]).
-    /// Read-only external tables are frozen from creation.
     pub fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
         match self.0 {
             Kept::Inside(table) => table.is_frozen(mc),
             Kept::Record(table) => table.is_frozen(mc),
-            Kept::Outside(table) => !table.0.writable(mc),
         }
     }
 
     /// Permanently freezes the table (shallowly; nested tables remain mutable). [`Table::copy`] returns a mutable copy.
     ///
     /// Shaped tables switch to their shape's frozen twin (keeping hinted writes branch-free),
-    /// unshaped tables set the high bit of `live`, and external tables clear `writable`.
+    /// and unshaped tables set the high bit of `live`.
     pub fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
         match self.0 {
             Kept::Inside(table) => table.freeze(mc),
             Kept::Record(table) => table.freeze(mc),
-            Kept::Outside(table) => {
-                table.0.set_writable(mc, false);
-                Ok(())
-            }
         }
     }
 
@@ -839,7 +707,6 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.0.meta(mc),
             Kept::Record(table) => table.meta(mc),
-            Kept::Outside(table) => table.0.meta(mc),
         }
     }
 
@@ -859,17 +726,15 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.0.set_meta(mc, meta),
             Kept::Record(table) => table.set_meta(mc, meta)?,
-            Kept::Outside(table) => table.0.set_meta(mc, meta),
         }
         Ok(())
     }
 
-    /// Returns [`TableError::Immutable`] if this arena table is frozen (external tables check on write).
+    /// Returns [`TableError::Immutable`] if this table is frozen.
     fn thawed(self, mc: &Mutation<'gc>) -> Result<(), TableError> {
         let frozen = match self.0 {
             Kept::Inside(table) => table.is_frozen(mc),
             Kept::Record(table) => table.is_frozen(mc),
-            Kept::Outside(_) => false,
         };
         if frozen {
             Err(TableError::Immutable)
@@ -878,13 +743,12 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns whether the table has an entry for `key`. For an external table, this does not read the value.
+    /// Returns whether the table has an entry for `key`.
     #[inline]
     pub fn has(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, Error> {
         match self.0 {
             Kept::Inside(table) => Ok(table.get(mc, key)?.is_some()),
             Kept::Record(table) => Ok(table.get(mc, key)?.is_some()),
-            Kept::Outside(table) => table.has(mc, key),
         }
     }
 
@@ -897,27 +761,25 @@ impl<'gc> Table<'gc> {
         self.set_finding(mc, key, value).map(drop)
     }
 
-    /// Like [`Table::set`], returning the entry's [`Place`] (or `None` for external tables).
-    pub fn set_finding(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Option<Place<'gc>>, TableError> {
+    /// Like [`Table::set`], returning the entry's [`Place`].
+    pub fn set_finding(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, TableError> {
         self.thawed(mc)?;
         let key = stored(mc, key)?;
         match self.0 {
-            Kept::Inside(table) => Ok(Some(table.set(mc, key, value)?)),
-            Kept::Record(table) => Ok(Some(table.set(mc, key, value)?)),
-            Kept::Outside(table) => table.set(mc, key, value).map(|()| None),
+            Kept::Inside(table) => Ok(table.set(mc, key, value)?),
+            Kept::Record(table) => Ok(table.set(mc, key, value)?),
         }
     }
 
     /// Like [`Table::set_finding`], treating any shape-eligible key (not just symbols) as a field
     /// name so shaped tables keep their shape. Falls back to unshaped mode on [`ShapeError`].
     /// See [`Shape::child`].
-    pub fn set_field(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Option<Place<'gc>>, TableError> {
+    pub fn set_field(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, TableError> {
         self.thawed(mc)?;
         let key = stored(mc, key)?;
         match self.0 {
-            Kept::Inside(table) => Ok(Some(table.set_field(mc, key, value)?)),
-            Kept::Record(table) => Ok(Some(table.set_field(mc, key, value)?)),
-            Kept::Outside(table) => table.set(mc, key, value).map(|()| None),
+            Kept::Inside(table) => Ok(table.set_field(mc, key, value)?),
+            Kept::Record(table) => Ok(table.set_field(mc, key, value)?),
         }
     }
 
@@ -927,7 +789,6 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => Ok(table.delete(mc, key)?),
             Kept::Record(table) => Ok(table.delete(mc, key)?),
-            Kept::Outside(table) => table.delete(mc, key),
         }
     }
 
@@ -939,14 +800,12 @@ impl<'gc> Table<'gc> {
                 Ok(())
             }
             Kept::Record(table) => Ok(table.clear(mc)?),
-            Kept::Outside(table) => table.clear(mc),
         }
     }
 
     /// Returns a shallow mutable arena copy of this table preserving entry order, shape and meta table.
     ///
-    /// Shaped arena copies use a compact record (like [`Tables::shaped`]); shaped external copies
-    /// insert keys via [`Table::set_field`] in host order.
+    /// A shaped copy uses a compact record (like [`Tables::shaped`]).
     pub fn copy(self, mc: &Mutation<'gc>) -> Result<Self, Error> {
         let copy = self.copied(mc)?;
         copy.put_meta(mc, self.meta(mc))?;
@@ -956,60 +815,31 @@ impl<'gc> Table<'gc> {
     fn copied(self, mc: &Mutation<'gc>) -> Result<Self, Error> {
         let tables = Tables::new(mc);
         // Copies are mutable; `shape()` unwraps any frozen twin.
-        let shape = self.shape(mc);
-        if let Some(shape) = shape
-            && !self.is_external()
-        {
+        if let Some(shape) = self.shape(mc) {
             return tables.shaped(shape, (0..shape.len(mc)).map(|position| self.held(mc, 2 * position + 1).filter(|&value| value != Value::BROKEN)));
         }
-        let fielded = shape.is_some();
-        let capacity = if fielded {
-            0
-        } else {
-            self.len(mc)
-        };
-        let copy = tables.inside(capacity)?;
-        if fielded {
-            copy.0.set_shape(mc, Some(tables.root()?.0));
-        }
-        for (key, value) in self.entries(mc)? {
-            if fielded {
-                copy.set_field(mc, key, value)?;
-            } else {
-                copy.set(mc, key, value)?;
-            }
+        let copy = tables.inside(self.len(mc))?;
+        for (key, value) in self.entries(mc) {
+            copy.set(mc, key, value)?;
         }
         Ok(Self(Kept::Inside(copy)))
     }
 
-    /// Returns an iterator over entries in insertion order (or host order for external tables,
-    /// fetching any uncached values).
-    pub fn entries(self, mc: &Mutation<'gc>) -> Result<Entries<'gc>, Error> {
+    /// Returns an iterator over entries in insertion order.
+    pub fn entries(self, mc: &Mutation<'gc>) -> Entries<'gc> {
         match self.0 {
-            Kept::Inside(table) => Ok(table.entries(mc)),
-            Kept::Record(table) => Ok(table.entries(mc)),
-            Kept::Outside(table) => {
-                let walk = table.walk(mc)?;
-                Ok(Entries { entries: Some(walk), values: None, at: 0, end: walk.len() / 2 })
-            }
+            Kept::Inside(table) => table.entries(mc),
+            Kept::Record(table) => table.entries(mc),
         }
     }
 
     /// Returns raw slot `index` of the alternating `(key, value)` entry array (`Value::BROKEN` for
-    /// tombstones), or `None` if out of bounds (or on external-table OOM). Intended for generic
+    /// tombstones), or `None` if out of bounds. Intended for generic
     /// positional traversals such as printers; prefer [`Table::entries`] for normal iteration.
     pub fn held(self, mc: &Mutation<'gc>, index: usize) -> Option<Value<'gc>> {
         match self.0 {
             Kept::Inside(table) => table.held(mc, index),
             Kept::Record(table) => table.held(mc, index),
-            Kept::Outside(table) => {
-                let walk = table.walk(mc).ok()?;
-                if index < walk.len() {
-                    Some(walk.get(index))
-                } else {
-                    None
-                }
-            }
         }
     }
 
@@ -1018,7 +848,6 @@ impl<'gc> Table<'gc> {
         match self.0 {
             Kept::Inside(table) => table.is_stale(mc),
             Kept::Record(table) => table.own(mc).is_some_and(|own| own.is_stale(mc)),
-            Kept::Outside(_) => false,
         }
     }
 }
@@ -1561,21 +1390,6 @@ impl<'gc> Inside<'gc> {
         }
         Ok(parts)
     }
-
-    /// Removes the entry numbered `entry`, as [`Inside::delete`] does. `entry` must hold a key.
-    #[cfg_attr(target_arch = "wasm32", inline(always))]
-    fn remove_at(self, mc: &Mutation<'gc>, entry: usize) {
-        if self.0.shape(mc).is_some() {
-            if let Some(values) = self.0.pairs(mc) {
-                values.items(mc).set(mc, entry, Value::BROKEN);
-            }
-        } else if let Some(entries) = self.0.pairs(mc) {
-            let entries = entries.items(mc);
-            entries.set(mc, 2 * entry, Value::BROKEN);
-            entries.set(mc, 2 * entry + 1, Value::BROKEN);
-        }
-        self.0.set_live(mc, self.0.live(mc) - 1);
-    }
 }
 
 /// Iterator over live `(key, value)` entries returned by [`Table::entries`].
@@ -1945,117 +1759,6 @@ impl<'gc> Record<'gc> {
             values.set(mc, position, Value::BROKEN);
         }
     }
-
-    /// Returns the raw slot at `position` (`Value::BROKEN` if absent), or `None` if grown or out of bounds.
-    fn slot(self, mc: &Mutation<'gc>, position: usize) -> Option<Value<'gc>> {
-        self.0.shape(mc)?;
-        let values = self.0.items(mc);
-        if position < values.len() {
-            Some(values.get(position))
-        } else {
-            None
-        }
-    }
-
-    /// Writes `value` directly to `position` on an un-grown record (used by external-table caches,
-    /// where insertion order is irrelevant).
-    fn fill(self, mc: &Mutation<'gc>, position: usize, value: Value<'gc>) {
-        let values = self.0.items(mc);
-        if values.get(position) == Value::BROKEN {
-            self.0.set_live(mc, self.0.live(mc) + 1);
-        }
-        values.set(mc, position, value);
-    }
-
-    /// Removes the entry numbered `entry`, as [`Record::delete`] does. `entry` must hold a key.
-    fn remove_at(self, mc: &Mutation<'gc>, entry: usize) {
-        match self.own(mc) {
-            Some(own) => own.remove_at(mc, entry),
-            None => {
-                self.0.items(mc).set(mc, entry, Value::BROKEN);
-                self.0.set_live(mc, self.0.live(mc) - 1);
-            }
-        }
-    }
-}
-
-/// Cache of values fetched from an external table (unshaped [`Inside`] or shaped [`Record`]).
-#[derive(Clone, Copy)]
-enum Memo<'gc> {
-    Plain(Inside<'gc>),
-    Fields(Record<'gc>),
-}
-
-impl<'gc> Memo<'gc> {
-    fn get(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<Value<'gc>>, Error> {
-        match self {
-            Self::Plain(table) => table.get(mc, key),
-            Self::Fields(record) => record.get(mc, key),
-        }
-    }
-
-    fn find(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
-        match self {
-            Self::Plain(table) => table.find(mc, key),
-            Self::Fields(record) => record.find(mc, key),
-        }
-    }
-
-    #[inline]
-    fn get_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Option<Value<'gc>> {
-        match self {
-            Self::Plain(table) => table.get_at(mc, key, position),
-            Self::Fields(record) => record.get_at(mc, key, position),
-        }
-    }
-
-    #[inline(always)]
-    fn get_hinted(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>) -> Option<Value<'gc>> {
-        match self {
-            // The cache of a table without a shape is made without a shape, and never gets one.
-            Self::Plain(table) => table.get_at_own(mc, key, position),
-            Self::Fields(record) => record.get_hinted(mc, key, position, shape),
-        }
-    }
-
-    fn delete(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, Error> {
-        match self {
-            Self::Plain(table) => table.delete(mc, key),
-            Self::Fields(record) => record.delete(mc, key),
-        }
-    }
-
-    /// Returns raw slot `index` of the cache's entries, as [`Table::held`] does.
-    #[cfg_attr(target_arch = "wasm32", inline(always))]
-    fn held(self, mc: &Mutation<'gc>, index: usize) -> Option<Value<'gc>> {
-        match self {
-            Self::Plain(table) => table.held(mc, index),
-            Self::Fields(record) => record.held(mc, index),
-        }
-    }
-
-    /// Removes the entry numbered `entry`, which must hold a key.
-    #[cfg_attr(target_arch = "wasm32", inline(always))]
-    fn remove_at(self, mc: &Mutation<'gc>, entry: usize) {
-        match self {
-            Self::Plain(table) => table.remove_at(mc, entry),
-            Self::Fields(record) => record.remove_at(mc, entry),
-        }
-    }
-
-    /// Caches `(key, value)` and returns its [`Place`] (placing shaped keys at their shape slot).
-    fn cache(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, Error> {
-        match self {
-            Self::Plain(table) => table.set(mc, key, value),
-            Self::Fields(record) => {
-                if let Some(position) = record.position(mc, key)? {
-                    record.fill(mc, position, value);
-                    return Ok(Place { shape: record.0.shape(mc).map(Shape), position });
-                }
-                record.set(mc, key, value)
-            }
-        }
-    }
 }
 
 /// Scoped table operations for an arena step.
@@ -2065,6 +1768,11 @@ pub struct Tables<'a, 'gc> {
 }
 
 impl<'a, 'gc> Tables<'a, 'gc> {
+    /// Registers the object type of compact shaped tables on `arena`, so that a host can write such tables before Rust makes one.
+    pub fn register(arena: &mut Arena) -> Result<(), OutOfMemory> {
+        arena.register::<objects::TableRecord>()
+    }
+
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
         Self { mc }
     }
@@ -2142,588 +1850,6 @@ impl<'a, 'gc> Tables<'a, 'gc> {
             table.set_pairs(mc, Some(fresh.entries));
         }
         Ok(Inside(table))
-    }
-
-    /// Wraps `host` as an external table, charging `bytes` to the arena budget until collected. See the [module docs](self).
-    pub fn external<T: ExternalTable>(&self, host: T, bytes: usize) -> Result<Table<'gc>, Error> {
-        let mc = self.mc;
-        let limit = cache::limit_word(host.cache_limit());
-        let host: RefCell<Box<dyn Hosted>> = RefCell::new(Box::new(host));
-        let table = objects::ExternTable::new(mc, None, None, None, None, T::WRITABLE, Value::FALSE, limit, 0, 0, mc.frozen_owning(host, bytes)?)?;
-        Ok(Table(Kept::Outside(Outside(table))))
-    }
-
-    /// Like [`Tables::external`], with a known `shape` so cached values are stored by slot index
-    /// and first reads can use [`ExternalTable::get_at`]. The host promises no initial key lies outside `shape`.
-    pub fn external_shaped<T: ExternalTable>(&self, shape: Shape<'gc>, host: T, bytes: usize) -> Result<Table<'gc>, Error> {
-        let mc = self.mc;
-        let limit = cache::limit_word(host.cache_limit());
-        let host: RefCell<Box<dyn Hosted>> = RefCell::new(Box::new(host));
-        let table = objects::ExternTable::new(mc, None, None, None, Some(shape.0), T::WRITABLE, Value::FALSE, limit, 0, 0, mc.frozen_owning(host, bytes)?)?;
-        Ok(Table(Kept::Outside(Outside(table))))
-    }
-}
-
-/// Key passed to `ExternalTable` host methods.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Key<'a> {
-    String(&'a str),
-    Symbol(&'a str),
-    Integer(i64),
-    Float(f64),
-    Char(char),
-    Boolean(bool),
-}
-
-/// Returned by `ExternalTable::set` when the host rejects a key or value.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Refused;
-
-/// Host-owned table exposed to the arena. See the [module docs](self) for caching and invariants.
-///
-/// Read-only by default (implement `len`, `has`, `get`, `keys`); set [`ExternalTable::WRITABLE`] to
-/// `true` and override `set`, `delete`, and `clear` for writable tables.
-pub trait ExternalTable: 'static {
-    /// Whether mutations are allowed (checked once at creation).
-    const WRITABLE: bool = false;
-
-    /// Returns the number of entries.
-    fn len(&self) -> usize;
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Returns whether there is an entry for `key`.
-    fn has(&self, key: Key<'_>) -> bool;
-
-    /// Returns the value of `key`, allocated in the arena, or `None` if there is no such entry.
-    fn get<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error>;
-
-    /// Returns an iterator over every key. Each key is yielded once.
-    fn keys(&self) -> impl Iterator<Item = Key<'_>>;
-
-    /// Optional single-pass iterator over `(key, value)` pairs in [`ExternalTable::keys`] order,
-    /// agreeing with [`ExternalTable::get`]. Returning `None` (default) falls back to `keys` + `get`.
-    fn entries<'gc>(&self, mc: &Mutation<'gc>) -> Option<impl Iterator<Item = Result<(Key<'_>, Value<'gc>), Error>>> {
-        let _ = mc;
-        None::<std::iter::Empty<Result<(Key<'_>, Value<'gc>), Error>>>
-    }
-
-    /// Optional positional lookup for [`Tables::external_shaped`] tables (must agree with [`ExternalTable::get`]).
-    /// Returning `None` (default) falls back to `get` by key.
-    fn get_at<'gc>(&self, mc: &Mutation<'gc>, position: usize) -> Option<Result<Option<Value<'gc>>, Error>> {
-        let _ = (mc, position);
-        None
-    }
-
-    /// Sets `key` to `value`. The host must copy any data it needs out of `value` rather than retaining it.
-    fn set<'gc>(&mut self, mc: &Mutation<'gc>, key: Key<'_>, value: Value<'gc>) -> Result<(), Refused> {
-        let _ = (mc, key, value);
-        Err(Refused)
-    }
-
-    /// Removes the entry of `key`. Returns whether there was one.
-    fn delete(&mut self, key: Key<'_>) -> bool {
-        let _ = key;
-        false
-    }
-
-    /// Removes every entry.
-    fn clear(&mut self) {}
-
-    /// Returns how many plain values the arena caches: `Some(0)` caches none, so every read asks the host, and `None` caches
-    /// every value read. Past the limit, a new plain value pushes out the oldest. A nested table or vector is always cached,
-    /// so it stays the same object, and it does not count. It is read once, when the table is created.
-    fn cache_limit(&self) -> Option<usize> {
-        Some(CACHE_LIMIT)
-    }
-}
-
-/// A type-erased [`ExternalTable`], as stored in a table object.
-pub(crate) trait Hosted: 'static {
-    fn count(&self) -> usize;
-    fn contains(&self, key: Key<'_>) -> bool;
-    fn fetch<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error>;
-    fn fetch_at<'gc>(&self, mc: &Mutation<'gc>, position: usize) -> Option<Result<Option<Value<'gc>>, Error>>;
-    /// Appends arena-converted keys to `listed`. If [`ExternalTable::entries`] is implemented,
-    /// appends alternating `(key, value)` pairs and returns `true`; otherwise returns `false`.
-    fn list<'gc>(&self, mc: &Mutation<'gc>, listed: &mut Vec<Value<'gc>>) -> Result<bool, Error>;
-    fn store<'gc>(&mut self, mc: &Mutation<'gc>, key: Key<'_>, value: Value<'gc>) -> Result<(), Refused>;
-    fn remove(&mut self, key: Key<'_>) -> bool;
-    fn empty(&mut self);
-    fn as_any(&self) -> &dyn Any;
-}
-
-impl<T: ExternalTable> Hosted for T {
-    fn count(&self) -> usize {
-        self.len()
-    }
-
-    fn contains(&self, key: Key<'_>) -> bool {
-        self.has(key)
-    }
-
-    fn fetch<'gc>(&self, mc: &Mutation<'gc>, key: Key<'_>) -> Result<Option<Value<'gc>>, Error> {
-        self.get(mc, key)
-    }
-
-    fn fetch_at<'gc>(&self, mc: &Mutation<'gc>, position: usize) -> Option<Result<Option<Value<'gc>>, Error>> {
-        self.get_at(mc, position)
-    }
-
-    fn list<'gc>(&self, mc: &Mutation<'gc>, listed: &mut Vec<Value<'gc>>) -> Result<bool, Error> {
-        if let Some(entries) = self.entries(mc) {
-            for entry in entries {
-                let (key, value) = entry?;
-                listed.extend([key_value(key, mc)?, value]);
-            }
-            return Ok(true);
-        }
-        for key in self.keys() {
-            listed.push(key_value(key, mc)?);
-        }
-        Ok(false)
-    }
-
-    fn store<'gc>(&mut self, mc: &Mutation<'gc>, key: Key<'_>, value: Value<'gc>) -> Result<(), Refused> {
-        self.set(mc, key, value)
-    }
-
-    fn remove(&mut self, key: Key<'_>) -> bool {
-        self.delete(key)
-    }
-
-    fn empty(&mut self) {
-        self.clear();
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Returns `key` as an arena value.
-fn key_value<'gc>(key: Key<'_>, mc: &Mutation<'gc>) -> Result<Value<'gc>, Error> {
-    let strings = Strings::new(mc);
-    Ok(match key {
-        Key::String(text) => string::from_str(&strings, text)?.value(),
-        Key::Symbol(name) => Symbols::of_arena(mc)?.intern_str(&strings, name)?.value(mc),
-        Key::Integer(number) => match Value::fixnum(number) {
-            Some(fixnum) => fixnum,
-            None => Ints(&Nums::new(mc)).from_i128(i128::from(number))?.value(),
-        },
-        Key::Float(number) => Value::flonum(mc, number)?,
-        Key::Char(character) => Value::char(character),
-        Key::Boolean(flag) => {
-            if flag {
-                Value::TRUE
-            } else {
-                Value::FALSE
-            }
-        }
-    })
-}
-
-/// Max UTF-8 byte length stored inline in [`Text`] without heap allocation.
-const SHORT: usize = 40;
-
-/// UTF-8 copy of an arena string or symbol name (inline up to [`SHORT`] bytes, `String` otherwise).
-struct Text {
-    short: [u8; SHORT],
-    len: usize,
-    /// Heap buffer when longer than [`SHORT`] bytes; empty otherwise.
-    long: String,
-}
-
-impl Text {
-    fn copy<'gc>(strings: &Strings<'_, 'gc>, string: string::Str<'gc>) -> Self {
-        let mut short = [0; SHORT];
-        match string::copy_utf8(strings, string, &mut short) {
-            Some(len) => Self { short, len, long: String::new() },
-            None => Self { short, len: 0, long: string::to_string(strings, string) },
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        if self.long.is_empty() {
-            std::str::from_utf8(&self.short[..self.len]).expect("a whole string was copied in")
-        } else {
-            &self.long
-        }
-    }
-}
-
-/// Arena key converted for [`ExternalTable`] host calls.
-enum HostKey {
-    String(Text),
-    Symbol(Text),
-    Plain(Key<'static>),
-}
-
-impl HostKey {
-    /// Converts `key` for the host, or `None` if external tables do not support this key kind.
-    fn of<'gc>(mc: &Mutation<'gc>, key: Value<'gc>) -> Option<Self> {
-        if let Some(number) = key.as_fixnum() {
-            return Some(Self::Plain(Key::Integer(number)));
-        }
-        let strings = Strings::new(mc);
-        if let Some(symbol) = Symbol::of(key) {
-            // Uninterned symbols are identity-compared and cannot be represented by name alone.
-            if !symbol.is_interned(mc) {
-                return None;
-            }
-            return Some(Self::Symbol(Text::copy(&strings, symbol.name(mc))));
-        }
-        if let Some(text) = strings.string(key) {
-            return Some(Self::String(Text::copy(&strings, text)));
-        }
-        if let Some(character) = key.as_char() {
-            return Some(Self::Plain(Key::Char(character)));
-        }
-        if key == Value::TRUE || key == Value::FALSE {
-            return Some(Self::Plain(Key::Boolean(key == Value::TRUE)));
-        }
-        if key.is_flonum() {
-            return key.as_flonum(mc).map(|number| Self::Plain(Key::Float(number)));
-        }
-        // An integer outside the fixnum range that still fits in an `i64`.
-        let nums = Nums::new(mc);
-        let number = Ints(&nums).to_i64(nums.integer(key)?)?;
-        Some(Self::Plain(Key::Integer(number)))
-    }
-
-    fn key(&self) -> Key<'_> {
-        match self {
-            Self::String(text) => Key::String(text.as_str()),
-            Self::Symbol(name) => Key::Symbol(name.as_str()),
-            Self::Plain(key) => *key,
-        }
-    }
-}
-
-/// A copy of a value that a host reads as a [`Key`]: a string, an interned symbol, a number that fits an `i64` or `f64`, a character
-/// or a boolean. Host-owned tables read their keys this way, and host-owned tables and vectors also read the values they store.
-pub struct KeyCopy(HostKey);
-
-impl KeyCopy {
-    /// Copies `value`, or returns `None` if a [`Key`] cannot say it. It copies the text of a string or symbol.
-    pub fn of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Self> {
-        HostKey::of(mc, value).map(Self)
-    }
-
-    pub fn key(&self) -> Key<'_> {
-        self.0.key()
-    }
-}
-
-/// Result of a positional lookup on a shaped external table (see [`Outside::find_at`]).
-enum AtPosition<'gc> {
-    Found(Place<'gc>, Value<'gc>),
-    Absent,
-    /// Could not resolve at `position` (unshaped, key mismatch, or grown cache); fall back to general lookup.
-    Unknown,
-}
-
-/// A table whose entries are owned by the host.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Outside<'gc>(Gc<'gc, objects::ExternTable>);
-
-impl<'gc> Outside<'gc> {
-    /// Returns the cache's current shape, or `None` once a write outside the initial shape causes the cache to grow.
-    #[inline]
-    fn shape(self, mc: &Mutation<'gc>) -> Option<Shape<'gc>> {
-        match self.0.fields(mc) {
-            Some(fields) => Record(fields).shape(mc),
-            None => self.0.shape(mc).map(Shape),
-        }
-    }
-
-    fn len(self, mc: &Mutation<'gc>) -> usize {
-        self.0.host(mc).and_then(|host| host.try_borrow().ok()).map_or(0, |host| host.count())
-    }
-
-    /// Returns the value cache if already created.
-    #[inline(always)]
-    fn cached(self, mc: &Mutation<'gc>) -> Option<Memo<'gc>> {
-        match self.0.fields(mc) {
-            Some(fields) => Some(Memo::Fields(Record(fields))),
-            None => self.0.memo(mc).map(|memo| Memo::Plain(Inside(memo))),
-        }
-    }
-
-    /// Returns or lazily allocates the value cache (a [`Record`] if shaped, an [`Inside`] table otherwise).
-    #[cfg_attr(target_arch = "wasm32", inline(always))]
-    fn memo(self, mc: &Mutation<'gc>) -> Result<Memo<'gc>, Error> {
-        if let Some(memo) = self.cached(mc) {
-            return Ok(memo);
-        }
-        let tables = Tables::new(mc);
-        match self.0.shape(mc) {
-            Some(shape) => {
-                // Start empty; slots are populated lazily on read.
-                let fields = tables.record(Shape(shape), std::iter::empty())?;
-                self.0.set_fields(mc, Some(fields.0));
-                Ok(Memo::Fields(fields))
-            }
-            None => {
-                let memo = tables.inside(0)?;
-                self.0.set_memo(mc, Some(memo.0));
-                Ok(Memo::Plain(memo))
-            }
-        }
-    }
-
-    /// Returns the cached value for `key`, if any.
-    fn known(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<Value<'gc>>, Error> {
-        match self.cached(mc) {
-            Some(memo) => memo.get(mc, key),
-            None => Ok(None),
-        }
-    }
-
-    /// Looks up `key` at `position` of the table's shape without hashing (checking cache, then [`ExternalTable::get_at`]).
-    fn find_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Result<AtPosition<'gc>, Error> {
-        let Some(shape) = self.0.shape(mc) else { return Ok(AtPosition::Unknown) };
-        if !Shape(shape).has_at(mc, key, position)? {
-            return Ok(AtPosition::Unknown);
-        }
-        let Memo::Fields(fields) = self.memo(mc)? else { return Ok(AtPosition::Unknown) };
-        let Some(known) = fields.slot(mc, position) else { return Ok(AtPosition::Unknown) };
-        let place = Place { shape: fields.0.shape(mc).map(Shape), position };
-        if known != Value::BROKEN {
-            return Ok(AtPosition::Found(place, known));
-        }
-        let Some(host) = self.0.host(mc) else { return Ok(AtPosition::Unknown) };
-        let Ok(host) = host.try_borrow() else { return Ok(AtPosition::Unknown) };
-        let fetched = host.fetch_at(mc, position);
-        drop(host);
-        // Fall back to key-based fetch if the host does not implement `get_at`.
-        let value = match fetched {
-            Some(fetched) => fetched?,
-            None => self.fetch(mc, key)?,
-        };
-        let Some(value) = value else { return Ok(AtPosition::Absent) };
-        if self.admit(mc, key, value, None)? {
-            fields.fill(mc, position, value);
-        }
-        Ok(AtPosition::Found(place, value))
-    }
-
-    /// Fetches `key` from the host, or `None` if absent or unsupported.
-    fn fetch(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<Value<'gc>>, Error> {
-        let (Some(host_key), Some(host)) = (HostKey::of(mc, key), self.0.host(mc)) else { return Ok(None) };
-        let Ok(host) = host.try_borrow() else { return Ok(None) };
-        host.fetch(mc, host_key.key())
-    }
-
-    /// Returns `(cache_place, value)`, fetching and caching from the host on miss.
-    fn find(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<(Place<'gc>, Value<'gc>)>, Error> {
-        if let Some(memo) = self.cached(mc)
-            && let Some(found) = memo.find(mc, key)?
-        {
-            return Ok(Some(found));
-        }
-        let Some(value) = self.fetch(mc, key)? else { return Ok(None) };
-        // A place without a shape is checked against the key, so an uncached value leaves a place that never matches another key.
-        let place = self.keep(mc, key, value, None)?.unwrap_or(Place { shape: None, position: 0 });
-        Ok(Some((place, value)))
-    }
-
-    /// Caches `value` for `key` and returns its place, or returns `None` if the value is not cached (see [`Outside::admit`]).
-    /// `old` is the value cached for `key` before, if any.
-    fn keep(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>, old: Option<Value<'gc>>) -> Result<Option<Place<'gc>>, Error> {
-        if !self.admit(mc, key, value, old)? {
-            return Ok(None);
-        }
-        Ok(Some(self.memo(mc)?.cache(mc, key, value)?))
-    }
-
-    /// Makes room to cache `value` for `key`, replacing `old`, and returns whether to cache it. A new plain value pushes out the
-    /// oldest plain value once the table holds its limit. A table with a limit of `0` caches no plain value, and drops the value
-    /// cached for `key`. See [`crate::cache`].
-    fn admit(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>, old: Option<Value<'gc>>) -> Result<bool, Error> {
-        let limit = self.0.limit(mc);
-        if limit == UNLIMITED {
-            return Ok(true);
-        }
-        let replaces_plain = old.is_some_and(cache::evictable);
-        if !cache::evictable(value) {
-            if replaces_plain {
-                self.0.set_plain(mc, self.0.plain(mc).saturating_sub(1));
-            }
-            return Ok(true);
-        }
-        if limit == 0 {
-            if old.is_some()
-                && let Some(memo) = self.cached(mc)
-            {
-                memo.delete(mc, key)?;
-            }
-            return Ok(false);
-        }
-        if !replaces_plain {
-            if self.0.plain(mc) >= limit {
-                self.evict(mc)?;
-            }
-            self.0.set_plain(mc, self.0.plain(mc) + 1);
-        }
-        Ok(true)
-    }
-
-    /// Drops the oldest plain value: the first one in cache order from the cursor on, wrapping to the start once. A table or
-    /// other object is skipped. Each entry looked at is charged as work. A rebuild moves the entries to the front, so the cursor
-    /// then usually lies past the last one, and the next search starts again at the front.
-    fn evict(self, mc: &Mutation<'gc>) -> Result<(), Error> {
-        let Some(memo) = self.cached(mc) else {
-            self.0.set_plain(mc, 0);
-            return Ok(());
-        };
-        let start = self.0.cursor(mc) as usize;
-        let mut entry = start;
-        let mut wrapped = false;
-        let mut looked = 0;
-        loop {
-            if wrapped && entry >= start {
-                break;
-            }
-            let Some(key) = memo.held(mc, 2 * entry) else {
-                if wrapped {
-                    break;
-                }
-                wrapped = true;
-                entry = 0;
-                continue;
-            };
-            looked += 1;
-            let value = memo.held(mc, 2 * entry + 1).unwrap_or(Value::BROKEN);
-            if key != Value::BROKEN && value != Value::BROKEN && cache::evictable(value) {
-                memo.remove_at(mc, entry);
-                self.0.set_cursor(mc, entry as u64 + 1);
-                self.0.set_plain(mc, self.0.plain(mc).saturating_sub(1));
-                mc.spend_work(looked)?;
-                return Ok(());
-            }
-            entry += 1;
-        }
-        // The cache holds no plain value, so the count starts again.
-        self.0.set_plain(mc, 0);
-        mc.spend_work(looked)?;
-        Ok(())
-    }
-
-    fn get(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<Value<'gc>>, Error> {
-        if let Some(known) = self.known(mc, key)? {
-            return Ok(Some(known));
-        }
-        let Some(value) = self.fetch(mc, key)? else { return Ok(None) };
-        // Never cache misses so scripts cannot exhaust arena memory by probing unbounded missing keys.
-        self.keep(mc, key, value, None)?;
-        Ok(Some(value))
-    }
-
-    fn has(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, Error> {
-        if self.known(mc, key)?.is_some() {
-            return Ok(true);
-        }
-        let (Some(host_key), Some(host)) = (HostKey::of(mc, key), self.0.host(mc)) else { return Ok(false) };
-        Ok(host.try_borrow().is_ok_and(|host| host.contains(host_key.key())))
-    }
-
-    fn set(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<(), TableError> {
-        if !self.0.writable(mc) {
-            return Err(TableError::Immutable);
-        }
-        let (Some(host_key), Some(host)) = (HostKey::of(mc, key), self.0.host(mc)) else { return Err(TableError::Refused) };
-        host.try_borrow_mut().map_err(|_| TableError::Refused)?.store(mc, host_key.key(), value).map_err(|Refused| TableError::Refused)?;
-        self.0.set_walk(mc, None);
-        // Cache the written value so subsequent reads return the exact same arena value.
-        let old = self.known(mc, key)?;
-        self.keep(mc, key, value, old)?;
-        Ok(())
-    }
-
-    fn delete(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, TableError> {
-        if !self.0.writable(mc) {
-            return Err(TableError::Immutable);
-        }
-        let (Some(host_key), Some(host)) = (HostKey::of(mc, key), self.0.host(mc)) else { return Ok(false) };
-        let removed = host.try_borrow_mut().map_err(|_| TableError::Refused)?.remove(host_key.key());
-        self.0.set_walk(mc, None);
-        if let Some(memo) = self.cached(mc)
-            && let Some(old) = memo.get(mc, key)?
-        {
-            if cache::evictable(old) && self.0.limit(mc) != UNLIMITED {
-                self.0.set_plain(mc, self.0.plain(mc).saturating_sub(1));
-            }
-            memo.delete(mc, key)?;
-        }
-        Ok(removed)
-    }
-
-    fn clear(self, mc: &Mutation<'gc>) -> Result<(), TableError> {
-        if !self.0.writable(mc) {
-            return Err(TableError::Immutable);
-        }
-        if let Some(host) = self.0.host(mc) {
-            host.try_borrow_mut().map_err(|_| TableError::Refused)?.empty();
-        }
-        self.0.set_walk(mc, None);
-        self.0.set_memo(mc, None);
-        self.0.set_fields(mc, None);
-        self.0.set_cursor(mc, 0);
-        self.0.set_plain(mc, 0);
-        Ok(())
-    }
-
-    /// Returns alternating `(key, value)` slots in host order, cached until the next write.
-    fn walk(self, mc: &Mutation<'gc>) -> Result<Slots<'gc>, Error> {
-        if let Some(walk) = self.0.walk(mc) {
-            return Ok(walk.items(mc));
-        }
-        let mut listed = Vec::new();
-        let mut with_values = false;
-        if let Some(host) = self.0.host(mc) {
-            let Ok(host) = host.try_borrow() else {
-                // Host is mutably borrowed by an active write; return an uncached empty walk.
-                return Ok(objects::TableEntries::new(mc, 0, Value::BROKEN)?.items(mc));
-            };
-            with_values = host.list(mc, &mut listed)?;
-        }
-        let slots = if with_values {
-            listed.len()
-        } else {
-            2 * listed.len()
-        };
-        let walk = objects::TableEntries::new(mc, slots, Value::BROKEN)?;
-        let items = walk.items(mc);
-        let mut place = 0;
-        if with_values {
-            for &[key, given] in listed.as_chunks::<2>().0 {
-                // Prefer already-cached values to preserve nested-table identity.
-                let value = match self.known(mc, key)? {
-                    Some(known) => known,
-                    None => {
-                        self.keep(mc, key, given, None)?;
-                        given
-                    }
-                };
-                items.set(mc, place, key);
-                items.set(mc, place + 1, value);
-                place += 2;
-            }
-        } else {
-            for key in listed {
-                // Skip keys that `get` reports absent (trailing slots stay `Value::BROKEN`).
-                if let Some(value) = self.get(mc, key)? {
-                    items.set(mc, place, key);
-                    items.set(mc, place + 1, value);
-                    place += 2;
-                }
-            }
-        }
-        self.0.set_walk(mc, Some(walk));
-        Ok(items)
     }
 }
 

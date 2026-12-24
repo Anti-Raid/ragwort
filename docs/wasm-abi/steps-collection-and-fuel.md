@@ -22,8 +22,6 @@ An allocating call checks whether the arena has allocated at least `1/8` of its 
 
 A call that runs out of memory in spite of that check runs the same collection and tries once more, so garbage alone does not make it fail. These calls fail without a second try:
 
-- a call that already asked the host to change an object (4.10), because the host would see the change twice;
-- a call that already gave a host's handle to the object it makes (4.10); it checks for room before that;
 - `gc_stack_grow` and the calls that change the running stack (calls through `Apply`, continuations, coroutines, winders and marks), which never collect;
 - `gc_load_module`, which collects only between its own operations.
 
@@ -35,7 +33,7 @@ The caller promises that, at every allocating call, each value it still needs is
 
 `gc_set_work(limit)` sets the shared `u64` work allowance (also readable via `gc_work_left()` and directly in linear memory at `gc_work_addr()`).
 
-- Runtime operations whose cost scales with input size (vector/bytevector allocation & freeze, `gc_table_keys`, `gc_grow_roots`, `gc_grow_external_marks`, `gc_string_from_scratch`, `gc_intern_from_scratch`, `gc_intrinsic` calls such as `equal?`, numeric tower & string/table ops) charge the same counter.
+- Runtime operations whose cost scales with input size (vector/bytevector allocation & freeze, `gc_table_keys`, `gc_grow_roots`, `gc_grow_external_marks`, `gc_string_from_scratch`, `gch_strings_from_scratch`, `gch_shape_from_scratch`, `gc_intern_from_scratch`, `gc_intrinsic` calls such as `equal?`, numeric tower & string/table ops) charge the same counter.
 - The collection that a call runs for its second try (4.2) charges the bytes it traced.
 - When the counter runs out, the call returns `ERR_OUT_OF_WORK` (leaving the counter at `0`).
 - `gc_set_work(limit)` resets the counter for the next slice; if `gc_set_work` is never called, the arena starts with its default unlimited/initial allowance.

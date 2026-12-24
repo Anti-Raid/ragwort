@@ -43,7 +43,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Resolves `expr` to a statically known frozen table (effect-free, so rules may drop `expr`):
-    /// a frozen constant/external table (see [`ragwort_common_types::table`]), a variable in
+    /// a frozen constant table (see [`ragwort_common_types::table`]), a variable in
     /// [`Cp0::known_tables`], or an unchecked `SlotOp::Load` of a module-level frozen table constant.
     pub(super) fn frozen(&self, expr: Id<'d>) -> Option<Frozen<'d, 'gc>> {
         match self.out[expr] {

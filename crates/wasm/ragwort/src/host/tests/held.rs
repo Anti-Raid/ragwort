@@ -98,6 +98,23 @@ fn a_collection_drops_the_values_that_nothing_names() {
     assert_eq!((dropped.get(), runtime.externals()), (300, 0));
 }
 
+/// A collection that a program causes tells the host nothing, so the host looks when a step begins.
+#[test]
+fn a_new_step_drops_the_values_that_a_collection_freed() {
+    let dropped = Rc::new(Cell::new(0));
+    let mut runtime = runtime(4 << 20);
+    {
+        let mut step = runtime.step().unwrap();
+        let mut host = step.host().unwrap();
+        let slot = host.push_external(counted(1, &dropped)).unwrap();
+        host.base_mut().pop_to(slot).unwrap();
+        host.base_mut().call_status(Export::Collect, &[]).unwrap();
+    }
+    assert_eq!((dropped.get(), runtime.externals()), (0, 1));
+    drop(runtime.step().unwrap());
+    assert_eq!((dropped.get(), runtime.externals()), (1, 0));
+}
+
 /// The host looks at no marks while it keeps nothing. So the first value may come after a collection that the host has not noticed.
 #[test]
 fn the_first_value_after_a_collection_stays() {
@@ -156,7 +173,7 @@ fn a_size_in_the_heap_is_freed_to_make_room() {
     };
     assert_eq!(failed, Fault::OutOfMemory);
     assert!((4..8).contains(&held), "{held} of 1 MB fit in 8");
-    assert_eq!(host.externals.held().live(), held);
+    assert_eq!(host.externals.live(), held);
     host.base_mut().pop_to(top).unwrap();
     host.push_external_sized(counted(0, &dropped), Size::Heap(1 << 20)).unwrap();
 }
@@ -327,10 +344,10 @@ fn a_push_that_fails_takes_its_report_back() {
         }
     };
     assert_eq!(full, Fault::OutOfMemory);
-    let owed = host.externals.held().held.borrow().owed;
+    let owed = host.externals.held.borrow().owed;
     assert_eq!(host.push_external(Rc::new(0_u8)), Err(Fault::OutOfMemory));
-    assert_eq!(host.externals.held().held.borrow().owed, owed);
-    assert_eq!(host.externals.held().live(), 1);
+    assert_eq!(host.externals.held.borrow().owed, owed);
+    assert_eq!(host.externals.live(), 1);
 }
 
 /// The export and the write in linear memory make the same external, also while a collection marks.

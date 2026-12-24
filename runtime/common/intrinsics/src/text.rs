@@ -6,7 +6,7 @@ use ragwort_common_types::gc::{Mutation, ScratchVec, Value};
 use ragwort_common_types::pair::Pairs;
 use ragwort_common_types::string::{self, Str, StrError, Strings};
 use ragwort_common_types::symbol::{Keyword, Symbol, Symbols};
-use ragwort_common_types::vector::{EveryVector, Vectors};
+use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_common_core::HostContext;
 
 use crate::Fuel;
@@ -511,14 +511,14 @@ impl TextArea {
                 vector.value(mc)
             }
             Intrinsic::VectorToString => {
-                let vector = EveryVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
+                let vector = AnyVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(vector.len(mc))?;
                 // A character takes up to four bytes, in the scratch vector and in the string.
                 mc.check_room(ragwort_common_types::string::Strings::room((end - start).saturating_mul(8)))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
                 let mut chars = ScratchVec::new(mc);
                 for i in start..end {
-                    chars.push(vector.get(mc, i)?.ok_or(Fault::OutOfRange)?.as_character()?)?;
+                    chars.push(vector.get(mc, i).ok_or(Fault::OutOfRange)?.as_character()?)?;
                 }
                 string::from_chars(&strings, chars.iter().copied())?.value()
             }
@@ -527,7 +527,7 @@ impl TextArea {
                 let (start, end) = operands.range(bytes.len(mc))?;
                 mc.check_room(ragwort_common_types::string::Strings::room(end - start))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
-                // The bytes are checked once. A large part of an external bytevector is not copied: the string reads the same bytes.
+                // The bytes are checked once. A large part of a long string's bytes is not copied: the string reads the same bytes.
                 strings.from_utf8_of(bytes, start, end)?.value()
             }
             Intrinsic::IsStringPrefix | Intrinsic::IsStringSuffix | Intrinsic::IsStringContains => {

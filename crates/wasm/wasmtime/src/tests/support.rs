@@ -30,10 +30,6 @@ impl Imports<Wasmtime> for Echo {
         100 * index + 10 * base + count
     }
 
-    fn host_object(&self, _memory: &mut [u8], _op: i32, _handle: i64, _exchange: i32) -> i64 {
-        -1
-    }
-
     fn host_code(&self, _runtime: &mut <Wasmtime as Engine>::Cx<'_>, _op: u32, _a: u64, _b: u64, _exchange: u32) -> i32 {
         -1
     }

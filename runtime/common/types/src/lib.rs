@@ -14,7 +14,6 @@ pub use wire::Wire;
 pub struct UnknownName;
 
 pub mod bytevector;
-pub mod cache;
 pub mod constant;
 pub mod equal;
 pub mod external;

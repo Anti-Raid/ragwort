@@ -10,7 +10,7 @@ use crate::num::{Complexes, Nums};
 use crate::pair::Pair;
 use crate::string::{self, Strings};
 use crate::table::{Entries, Table};
-use crate::vector::EveryVector;
+use crate::vector::AnyVector;
 
 #[cfg(test)]
 #[path = "tests/equal.rs"]
@@ -120,8 +120,7 @@ impl<'gc> Equality<'_, 'gc> {
                     if index + 1 < first.len(mc) {
                         todo.push(Work::Items(first, second, index + 1))?;
                     }
-                    // Only a host that shrinks an external vector during the comparison leaves an index out of range.
-                    let (Some(left), Some(right)) = (first.get(mc, index)?, second.get(mc, index)?) else { return Ok((false, compared)) };
+                    let (Some(left), Some(right)) = (first.get(mc, index), second.get(mc, index)) else { return Ok((false, compared)) };
                     (left, right)
                 }
                 Some(Work::Fields(first, second, index, count)) => {
@@ -211,14 +210,7 @@ impl<'gc> Equality<'_, 'gc> {
                 (Compound::Vector(first), Compound::Vector(second)) if !first.is_empty(mc) => todo.push(Work::Items(first, second, 0))?,
                 (Compound::Object(shape), Compound::Object(_)) if shape.count > 0 => todo.push(Work::Fields(left, right, 0, shape.count))?,
                 (Compound::Table(first), Compound::Table(second)) if !first.is_empty(mc) => {
-                    // An external table reads every entry from its host here, even if the comparison stops before it has used them all.
-                    if first.is_external() {
-                        compared = compared.saturating_add(first.len(mc) as u64);
-                        if compared > most {
-                            return Err(Error::OutOfWork);
-                        }
-                    }
-                    todo.push(Work::Entries(first.entries(mc)?, second))?;
+                    todo.push(Work::Entries(first.entries(mc), second))?;
                 }
                 _ => {}
             }
@@ -231,7 +223,7 @@ impl<'gc> Equality<'_, 'gc> {
 /// or the entries of a table that are still to be looked up in another table.
 enum Work<'gc> {
     Values(Value<'gc>, Value<'gc>),
-    Items(EveryVector<'gc>, EveryVector<'gc>, usize),
+    Items(AnyVector<'gc>, AnyVector<'gc>, usize),
     Fields(Value<'gc>, Value<'gc>, usize, usize),
     Entries(Entries<'gc>, Table<'gc>),
 }
@@ -248,7 +240,7 @@ struct Shape {
 #[derive(Clone, Copy)]
 enum Compound<'gc> {
     Pair(Pair<'gc>),
-    Vector(EveryVector<'gc>),
+    Vector(AnyVector<'gc>),
     Table(Table<'gc>),
     Object(Shape),
 }
@@ -258,7 +250,7 @@ impl<'gc> Compound<'gc> {
         if let Some(pair) = Pair::of(value) {
             return Some(Compound::Pair(pair));
         }
-        if let Some(vector) = EveryVector::of(value) {
+        if let Some(vector) = AnyVector::of(value) {
             return Some(Compound::Vector(vector));
         }
         if let Some(table) = Table::of(value) {

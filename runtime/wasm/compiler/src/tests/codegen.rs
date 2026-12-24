@@ -201,7 +201,6 @@ impl Loaded {
         store.set_fuel(FUEL).expect("fuel");
         let mut linker = Linker::new(engine);
         linker.allow_shadowing(true);
-        linker.func_wrap("ragwort", "host_object", |_op: i32, _handle: i64, _exchange: i32| -> i64 { -3 }).expect("the import");
         // These tests run no compiled code from inside the runtime.
         linker.func_wrap("ragwort", "host_code", |_op: i32, _a: i64, _b: i64, _exchange: i32| -> i32 { -1 }).expect("the import");
         linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import");
@@ -322,6 +321,14 @@ impl Loaded {
     /// Runs the intrinsic `name` on `args`, which it stores at `sp` of the running segment as compiled code does.
     fn intrinsic(&mut self, name: &str, args: &[i64]) -> i64 {
         let number = Intrinsic::find(name).expect("an intrinsic").to_u16();
+        self.push(args);
+        let result = self.call(Which::Runtime, "gc_intrinsic", &[Val::I32(i32::from(number)), Val::I32(args.len() as i32)]);
+        assert_ne!(result, SENTINEL, "{name} failed with status {}", self.status());
+        result
+    }
+
+    /// Pushes `args` on the running segment, which must have room for them.
+    fn push(&mut self, args: &[i64]) {
         let sp_address = self.window + WINDOW_SP as usize;
         let mut word = [0; 4];
         self.memory.read(&self.store, sp_address, &mut word).expect("the window");
@@ -331,9 +338,6 @@ impl Loaded {
             sp += 8;
         }
         self.memory.write(&mut self.store, sp_address, &sp.to_le_bytes()).expect("the window");
-        let result = self.call(Which::Runtime, "gc_intrinsic", &[Val::I32(i32::from(number)), Val::I32(args.len() as i32)]);
-        assert_ne!(result, SENTINEL, "{name} failed with status {}", self.status());
-        result
     }
 
     /// Returns the address of the word `offset` bytes past the header of `object`.
@@ -463,12 +467,18 @@ impl Loaded {
                 self.intrinsic("make-rectangular", &[re, im])
             }
             Constant::Shape(keys) => {
-                let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(keys.len() as i32), Val::I64(bits(Value::VOID))]);
-                for (index, key) in (0..).zip(keys) {
-                    let value = self.part(program, *key);
-                    self.vector_set(vector, index, value);
+                let (mut bytes, mut names) = (Vec::new(), Vec::new());
+                for key in keys {
+                    let key = self.part(program, *key);
+                    let len = self.call(Which::Runtime, "gc_symbol_to_scratch", &[Val::I64(key)]) as usize;
+                    let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(0)]) as usize;
+                    bytes.extend((len as u32).to_le_bytes());
+                    names.extend_from_slice(&self.memory.data(&self.store)[address..address + len]);
                 }
-                self.call(Which::Runtime, "gc_make_shape", &[Val::I64(vector)])
+                bytes.extend(names);
+                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(bytes.len() as i32)]) as usize;
+                self.memory.write(&mut self.store, address, &bytes).expect("the scratch buffer");
+                self.call(Which::Runtime, "gch_shape_from_scratch", &[Val::I32(keys.len() as i32), Val::I32(bytes.len() as i32)])
             }
             Constant::Table { .. } => {
                 let table = self.call(Which::Runtime, "gc_make_table", &[]);

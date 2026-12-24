@@ -1,14 +1,8 @@
-//! Stores: read-only memory outside the arena that strings and bytevectors read from.
+//! Stores: read-only memory outside the arena, for the bytes of a string that is too long to keep in the arena.
 //!
 //! A store is kept once, as a frozen value, and its bytes are charged to the arena's budget. It never changes.
 //! A string or a bytevector that reads from a store is a view: it holds the store, a start and a length. So several
 //! values can read from one store, and a part of a long text needs no bytes of its own.
-//!
-//! # What is in a store
-//!
-//! - Text that the host handed over, such as the body of a message. It stays where the host has it.
-//! - Bytes that the host handed over, for a read-only bytevector.
-//! - Bytes that the arena made, for a flat string that is too long to keep in the arena.
 //!
 //! # Sharing a part
 //!
@@ -16,58 +10,24 @@
 //! of the store and at least [`SHARE_MIN`] bytes. A smaller part is copied, and the store can be freed
 //! once nothing else reads from it.
 
-use std::ops::Range;
-
-use ragwort_common_string::External;
-
-use crate::bytevector::ExternalBuffer;
-
-/// Read-only bytes outside the arena. See the [module docs](self).
-pub enum Store {
-    /// Text that the host owns.
-    Text(Box<dyn External>),
-    /// Bytes that the host owns.
-    Bytes(Box<dyn ExternalBuffer>),
-    /// Bytes that the arena made. They are UTF-8 if a string made them.
-    Owned(Box<[u8]>),
-}
+/// Read-only bytes outside the arena. They are UTF-8, since a string made them. See the [module docs](self).
+pub struct Store(Box<[u8]>);
 
 impl Store {
+    pub(crate) fn new(bytes: Box<[u8]>) -> Self {
+        Self(bytes)
+    }
+
     /// Returns the bytes.
     #[inline]
     pub(crate) fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Text(text) => text.text().as_bytes(),
-            Self::Bytes(bytes) => (**bytes).as_ref(),
-            Self::Owned(bytes) => bytes,
-        }
+        &self.0
     }
 
-    /// Returns the number of bytes. Text that is read on first use answers without reading it.
+    /// Returns the number of bytes.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Text(text) => text.len(),
-            Self::Bytes(bytes) => (**bytes).as_ref().len(),
-            Self::Owned(bytes) => bytes.len(),
-        }
-    }
-
-    /// Returns the host's text, if the store is one.
-    pub(crate) fn external(&self) -> Option<&dyn External> {
-        match self {
-            Self::Text(text) => Some(&**text),
-            _ => None,
-        }
-    }
-
-    /// Returns the bytes in `range` as text, or `None` if they are no text or `range` is not in the store.
-    /// Text of the host is returned without a check. Other bytes are checked each time.
-    pub(crate) fn text(&self, range: Range<usize>) -> Option<&str> {
-        match self {
-            Self::Text(text) => text.text().get(range),
-            _ => std::str::from_utf8(self.bytes().get(range)?).ok(),
-        }
+        self.0.len()
     }
 }
 

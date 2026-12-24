@@ -10,7 +10,6 @@
 //!
 //! - They key tables by identity, like interned symbols.
 //! - They print as their name; reading that text produces the interned symbol.
-//! - External tables only accept plain data keys and never match uninterned symbols.
 
 use std::hash::{BuildHasher, RandomState};
 

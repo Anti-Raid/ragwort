@@ -555,7 +555,7 @@ impl<'gc> Constants<'gc> {
             }
             Object::Table(table) => {
                 let mut entries = Vec::new();
-                for (key, val) in table.entries(mc).map_err(|_| CompileError::OutOfMemory)? {
+                for (key, val) in table.entries(mc) {
                     mc.spend_work(2 * ITEM_WORK)?;
                     entries.push((self.part(key), self.part(val)));
                 }
@@ -831,7 +831,7 @@ fn parts_of<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Vec<Value<'gc>
             parts.extend((0..len).filter_map(|index| shape.key(mc, index)));
         }
         Object::Table(table) => {
-            for (key, val) in table.entries(mc).map_err(|_| CompileError::OutOfMemory)? {
+            for (key, val) in table.entries(mc) {
                 mc.spend_work(2 * ITEM_WORK)?;
                 parts.extend([key, val]);
             }

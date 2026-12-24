@@ -2,16 +2,16 @@ use super::*;
 use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_wasm_layout::{
-    ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT, IMMUTABLE_VECTOR,
+    ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT,
     INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
-    TABLE_RECORD_SHAPE, TABLE_SHAPE, VECTOR, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
-    WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP, kind_of_type_in, kind_types_in,
+    TABLE_RECORD_SHAPE, TABLE_SHAPE, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
+    WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP,
 };
 use wasm_encoder::{
     CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
     MemoryType, Module,
 };
-use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Store, TypedFunc, WasmParams, WasmResults};
+use wasmtime::{Caller, Engine, Func, Instance, Linker, Memory, Store, TypedFunc, WasmParams, WasmResults};
 
 const ERROR_SENTINEL: u64 = 1;
 const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
@@ -328,50 +328,6 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     module.finish()
 }
 
-/// The handle of the one host table of these tests. Its keys are the fixnums 0 to 99, each mapped to ten times itself,
-/// and the symbols `a` to `e`, mapped to 100 to 500.
-const HOST_TABLE: i64 = 77;
-
-/// Answers the runtime's questions about host objects (`docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10) for [`HOST_TABLE`].
-fn host_object(mut caller: Caller<'_, ()>, op: i32, handle: i64, exchange: i32) -> i64 {
-    use ragwort_wasm_layout::host_object::{KEY, NO_POSITIONS, RESULT, TABLE_GET, TABLE_GET_AT, TAG_INTEGER, TAG_SYMBOL};
-    const WRONG_TYPE: i64 = -(ragwort_wasm_layout::ERR_TYPE as i64);
-    if handle != HOST_TABLE {
-        return WRONG_TYPE;
-    }
-    let memory = caller.get_export("memory").and_then(Extern::into_memory).expect("the runtime's memory");
-    let exchange = exchange as u32 as usize;
-    match op as u32 {
-        // The table reads by key only.
-        TABLE_GET_AT => NO_POSITIONS,
-        TABLE_GET => {
-            let mut key = [0; 32];
-            memory.read(&caller, exchange + 8 * KEY as usize, &mut key).expect("the key item");
-            let (tag, bits) = (word_of(&key, 0), word_of(&key, 1));
-            let (text, text_len) = (word_of(&key, 2), word_of(&key, 3));
-            let number = match tag {
-                TAG_INTEGER if bits < 100 => bits * 10,
-                TAG_SYMBOL if text_len == 1 => {
-                    let mut name = [0];
-                    memory.read(&caller, text as usize, &mut name).expect("the key's name");
-                    if (b'a'..=b'e').contains(&name[0]) {
-                        u64::from(name[0] - b'a' + 1) * 100
-                    } else {
-                        return 0;
-                    }
-                }
-                _ => return 0,
-            };
-            let mut result = [0; 32];
-            result[..8].copy_from_slice(&TAG_INTEGER.to_le_bytes());
-            result[8..16].copy_from_slice(&number.to_le_bytes());
-            memory.write(&mut caller, exchange + 8 * RESULT as usize, &result).expect("the result item");
-            1
-        }
-        _ => WRONG_TYPE,
-    }
-}
-
 /// Returns little-endian word `index` of `bytes`.
 fn word_of(bytes: &[u8], index: usize) -> u64 {
     u64::from_le_bytes(bytes[8 * index..8 * index + 8].try_into().expect("a word"))
@@ -427,8 +383,6 @@ impl Linked {
         let probe_module = wasmtime::Module::new(&engine, probe_module(sharing)).expect("the probe module is valid");
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
-        // The host knows one table, `HOST_TABLE`, and refuses every other object as a wrong type.
-        linker.func_wrap("ragwort", "host_object", host_object).expect("the import is defined");
         linker.func_wrap("ragwort", "host_code", |_op: i32, _a: i64, _b: i64, _exchange: i32| -> i32 { -1 }).expect("the import is defined");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
@@ -509,6 +463,12 @@ impl Linked {
 
     /// Runs the intrinsic with the number `number` as [`Linked::intrinsic`] does.
     fn intrinsic_by_number(&mut self, number: i32, args: &[u64]) -> u64 {
+        self.push(args);
+        self.runtime_value::<(i32, i32)>("gc_intrinsic", (number, args.len() as i32)) as u64
+    }
+
+    /// Pushes `args` on the running segment, which must have room for them.
+    fn push(&mut self, args: &[u64]) {
         let sp_address = self.runtime_call::<(), i32>("gc_stack_window", ()) as usize + WINDOW_SP as usize;
         let mut word = [0; 4];
         self.memory.read(&self.store, sp_address, &mut word).expect("the window");
@@ -518,7 +478,6 @@ impl Linked {
             sp += 8;
         }
         self.memory.write(&mut self.store, sp_address, &sp.to_le_bytes()).expect("the window");
-        self.runtime_value::<(i32, i32)>("gc_intrinsic", (number, args.len() as i32)) as u64
     }
 
     /// Returns the word `offset` bytes past the header of the object `object`.
@@ -588,7 +547,7 @@ impl Linked {
         u64::from_le_bytes(word)
     }
 
-    /// Returns the shape word of `table`, a table that is no host table.
+    /// Returns the shape word of `table`, a table that is no compact one.
     fn table_shape_word(&mut self, table: u64) -> u64 {
         let base = self.runtime_call::<(), i32>("gc_heap_base", ()) as u32 as usize;
         let header = base + ((table >> INDEX_SHIFT & INDEX_MASK) * 8) as usize;
@@ -627,35 +586,29 @@ impl Linked {
         table
     }
 
-    fn vector_of(&mut self, items: &[u64]) -> i64 {
-        let vector = self.runtime_value::<(i32, i64)>("gc_make_vector", (items.len() as i32, fixnum(0) as i64));
-        for (index, &item) in items.iter().enumerate() {
-            let status = self.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (vector, index as i32, item as i64));
-            assert_eq!(status, 0);
-        }
-        vector
-    }
-
+    /// Returns the shape of the tables with the symbols `keys`.
     fn shape(&mut self, keys: &[u64]) -> u64 {
-        let keys = self.vector_of(keys);
-        let shape = self.runtime_value::<i64>("gc_make_shape", keys) as u64;
+        let (mut bytes, mut names) = (Vec::new(), Vec::new());
+        for &key in keys {
+            let len = self.runtime_call::<i64, i32>("gc_symbol_to_scratch", key as i64) as usize;
+            let address = self.runtime_call::<i32, i32>("gc_scratch_reserve", 0) as usize;
+            bytes.extend((len as u32).to_le_bytes());
+            names.extend_from_slice(&self.memory.data(&self.store)[address..address + len]);
+        }
+        bytes.extend(names);
+        let address = self.runtime_call::<i32, i32>("gc_scratch_reserve", bytes.len() as i32) as usize;
+        self.memory.write(&mut self.store, address, &bytes).expect("scratch");
+        let shape = self.runtime_value::<(i32, i32)>("gch_shape_from_scratch", (keys.len() as i32, bytes.len() as i32)) as u64;
         assert_ne!(shape, ERROR_SENTINEL);
         shape
     }
 
     /// Returns a compact table of `shape` with `values`.
     fn record(&mut self, shape: u64, values: &[u64]) -> u64 {
-        let vector = self.vector_of(values);
-        let record = self.runtime_value::<(i64, i64)>("gc_make_shaped_table", (shape as i64, vector)) as u64;
+        self.push(values);
+        let record = self.runtime_value::<(i64, i32)>("gch_shaped_table", (shape as i64, values.len() as i32)) as u64;
         assert_ne!(record, ERROR_SENTINEL);
         record
-    }
-
-    /// Returns a read-only host table of handle [`HOST_TABLE`], with `shape` or `#f`.
-    fn host_table(&mut self, shape: u64) -> u64 {
-        let table = self.runtime_value::<(i64, i64, i32, i32, i32)>("gc_make_host_table", (HOST_TABLE, shape as i64, 0, 64, -1));
-        assert_ne!(table as u64, ERROR_SENTINEL);
-        table as u64
     }
 
     /// Reads `key` of `table` through probe `probe` and checks that it answers as `gc_table_get`.
@@ -687,20 +640,6 @@ impl Linked {
         let before = HINTED_CALLS.get();
         self.check_read(probe, table, key);
         HINTED_CALLS.get() != before
-    }
-
-    /// Like [`Linked::slow_read`], but reads through the probe before `gc_table_get` does, which can change a host table's cache.
-    fn first_read_calls(&mut self, probe: Probe, table: u64, key: u64) -> bool {
-        let before = HINTED_CALLS.get();
-        let got = self.probe_call::<(i64, i64), i64>(probe.name(), (table as i64, key as i64));
-        let called = HINTED_CALLS.get() != before;
-        let status = self.last_error();
-        let expected = self.runtime_call::<(i64, i64), i64>("gc_table_get", (table as i64, key as i64));
-        assert_eq!(got, expected, "{} of {table:#x} at {key:#x}", probe.name());
-        if expected as u64 == ERROR_SENTINEL {
-            assert_eq!(status, self.last_error(), "{} of {table:#x} at {key:#x}", probe.name());
-        }
-        called
     }
 
     /// Values of many kinds, including ones that no fast path accepts.
@@ -774,16 +713,7 @@ fn item_reads_check_the_index_as_the_exports_do() {
 #[test]
 fn type_tests_agree_with_the_runtime_kinds() {
     let mut linked = Linked::new();
-    // References to the other vector types, such as external vectors: `vector?` is true for them, though no item read
-    // reads them inline. Only the bits are tested, so no such object is needed.
-    let mut values = linked.samples();
-    for number in 0..kind_types_in(&KINDS) {
-        if kind_of_type_in(number, &KINDS) == Kind::Vector && number != VECTOR.number && number != IMMUTABLE_VECTOR.number {
-            values.push(1 << INDEX_SHIFT | u64::from(number) << TYPE_SHIFT | OBJECT_TAG);
-        }
-    }
-    assert!(values.len() > linked.samples().len(), "no other vector type: the test needs another sample");
-    for value in values {
+    for value in linked.samples() {
         let kind = Kind::of_in(Value::from_bits(value), &KINDS);
         let is_pair = i32::from(kind == Kind::Pair);
         let is_vector = i32::from(kind == Kind::Vector);
@@ -1396,8 +1326,6 @@ fn read_samples(linked: &mut Linked) -> (Vec<u64>, Vec<u64>) {
     let record = linked.record(abc, &[fixnum(100), fixnum(200), fixnum(300)]);
     let other_record = linked.record(ca, &[fixnum(30), fixnum(10)]);
     let short_record = linked.record(abc, &[fixnum(1)]);
-    let host = linked.host_table(Value::FALSE.to_bits());
-    let shaped_host = linked.host_table(ca);
     let pair = linked.cons(a, fixnum(1));
     let tables = vec![
         grown,
@@ -1409,8 +1337,6 @@ fn read_samples(linked: &mut Linked) -> (Vec<u64>, Vec<u64>) {
         record,
         other_record,
         short_record,
-        host,
-        shaped_host,
         pair,
         fixnum(3),
         Value::FALSE.to_bits(),
@@ -1454,8 +1380,8 @@ fn a_filled_cell_reads_without_calling_the_runtime() {
 fn check_filled_cell(mut linked: Linked) {
     let (tables, keys) = read_samples(&mut linked);
     let (a, e) = (keys[0], keys[4]);
-    // Own tables with and without a shape, frozen, compact, and host tables with a cache of each kind.
-    let present = [(tables[0], a), (tables[3], a), (tables[4], e), (tables[5], a), (tables[6], a), (tables[9], a), (tables[10], a)];
+    // Tables with and without a shape, frozen and compact.
+    let present = [(tables[0], a), (tables[3], a), (tables[4], e), (tables[5], a), (tables[6], a)];
     for (table, key) in present {
         let value = linked.check_read(Probe::TableRef, table, key);
         assert_ne!(value, ERROR_SENTINEL);
@@ -1486,6 +1412,22 @@ fn a_filled_cell_finds_no_value_in_a_table_of_the_same_shape_that_lacks_it() {
             assert_ne!(linked.check_read(Probe::TableRef, full, keys[1]), ERROR_SENTINEL);
             assert_eq!(linked.shape_word_of(full), linked.shape_word_of(lacking));
             assert_eq!(linked.check_read(Probe::TableRef, lacking, keys[1]), ERROR_SENTINEL);
+        }
+    }
+}
+
+/// Only `HINT_ABSENT` means an absent key. The runtime writes no other position past the items, so this test does.
+#[test]
+fn a_position_past_the_items_calls_the_runtime() {
+    for sharing in [false, true] {
+        let mut linked = Linked::with(sharing);
+        let (tables, keys) = read_samples(&mut linked);
+        // A table with a shape and a record.
+        for table in [tables[0], tables[6]] {
+            assert_ne!(linked.check_read(Probe::TableRef, table, keys[0]), ERROR_SENTINEL);
+            let position = linked.cells() + HINT_CELL_POSITION as usize;
+            linked.memory.write(&mut linked.store, position, &1_000_u32.to_le_bytes()).expect("the cell");
+            assert!(linked.slow_read(Probe::TableRef, table, keys[0]), "{table:#x} was read without the runtime");
         }
     }
 }
@@ -1546,8 +1488,8 @@ fn check_freed_shape(mut linked: Linked) {
     }
 }
 
-/// A cell of a shape that lacks the key answers as `gc_table_get` does, with no call. A table without a shape and a host table
-/// call the runtime for an absent key every time, even when their shape word matches the cell.
+/// A cell of a shape that lacks the key answers as `gc_table_get` does, with no call. A table without a shape
+/// calls the runtime for an absent key every time.
 #[test]
 fn an_absent_key_of_a_shape_reads_without_calling_the_runtime() {
     for sharing in [false, true] {
@@ -1564,19 +1506,18 @@ fn check_absent_key(mut linked: Linked) {
             linked.slow_read(Probe::TableRef, table, key);
             assert_eq!(linked.cell_shape(Probe::TableRef) as u32 as u64, linked.shape_word_of(table), "{table:#x} at {key:#x}");
             assert!(!linked.slow_read(Probe::TableRef, table, key), "an absent key of {table:#x} called the runtime");
+            // The answer leaves its own status, not the one of the call before it.
+            linked.fail();
+            let absent = linked.probe_call::<(i64, i64), i64>(Probe::TableRef.name(), (table as i64, key as i64)) as u64;
+            assert_eq!((absent, linked.last_error()), (ERROR_SENTINEL, ragwort_wasm_layout::ERR_NOT_FOUND));
         }
     }
-    // A table that left shape mode, and the host tables, one of which shares the second record's shape. A read of `a` makes the
-    // caches of the host tables.
-    for table in [tables[4], tables[5], tables[9], tables[10]] {
-        linked.check_read(Probe::TableRef, table, keys[0]);
-        // The host knows `d` but not 150.
+    // Two tables that left shape mode.
+    for table in [tables[4], tables[5]] {
         for key in [d, fixnum(150)] {
             linked.slow_read(Probe::TableRef, tables[7], key);
-            assert!(linked.first_read_calls(Probe::TableRef, table, key), "a key of {table:#x} was answered from another table's cell");
-            if linked.check_read(Probe::TableRef, table, key) == ERROR_SENTINEL {
-                assert!(linked.slow_read(Probe::TableRef, table, key), "an absent key of {table:#x} was remembered");
-            }
+            assert!(linked.slow_read(Probe::TableRef, table, key), "a key of {table:#x} was answered from another table's cell");
+            assert!(linked.slow_read(Probe::TableRef, table, key), "an absent key of {table:#x} was remembered");
         }
     }
 }

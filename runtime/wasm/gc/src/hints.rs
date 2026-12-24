@@ -21,7 +21,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_types::table::Table;
 use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT};
 
-use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, RUNTIME, SMALL, code, room, set_error, with_mutation_u64};
+use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, RUNTIME, code, set_error, with_mutation_u64};
 
 /// Words of one cell.
 const CELL_WORDS: usize = (HINT_CELL_BYTES / 8) as usize;
@@ -161,10 +161,6 @@ pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
     }
     with_mutation_u64(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
-        if table.is_external() {
-            // The cache may grow, and the host is asked only after the room is there.
-            room(mc, SMALL)?;
-        }
         let key = Value::from_bits(key);
         match table.find(mc, key).map_err(code)? {
             Some((found, value)) => {

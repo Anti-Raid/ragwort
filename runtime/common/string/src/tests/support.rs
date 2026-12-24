@@ -69,7 +69,6 @@ enum Node {
     Slice(Box<[u8]>, usize),
     Packed { words: Box<[Cell<u64>]>, len: usize, chars: usize },
     Inline(Inline),
-    External(Box<dyn External>, usize),
 }
 
 pub struct TestHost {
@@ -95,10 +94,9 @@ impl TestHost {
         TestStr(at)
     }
 
-    pub fn external(&self, text: impl External) -> Result<TestStr, TestError> {
-        check_external(text.text())?;
-        let chars = text.text().chars().count();
-        Ok(self.push(Node::External(Box::new(text), chars)))
+    /// Returns a string whose bytes are one slice, whatever its length.
+    pub fn slice_of(&self, text: &str) -> TestStr {
+        self.push(Node::Slice(text.as_bytes().into(), text.chars().count()))
     }
 
     /// Asserts that `s` is valid UTF-8 and has the number of characters that it reports.
@@ -120,7 +118,6 @@ impl Host for TestHost {
             Node::Slice(bytes, chars) => StrView { units: Units::Slice(bytes), chars: *chars },
             Node::Packed { words, len, chars } => StrView { units: Units::Packed(Packed::new(words, *len)), chars: *chars },
             Node::Inline(inline) => StrView { units: Units::Inline(*inline), chars: inline.chars() },
-            Node::External(text, chars) => StrView { units: Units::Slice(text.text().as_bytes()), chars: *chars },
         }
     }
 
@@ -156,7 +153,7 @@ impl Host for TestHost {
     }
 }
 
-/// Returns `text` in two representations: in the host's heap and external.
+/// Returns `text` in two representations: as the library makes it, and as one slice.
 pub fn shapes(h: &TestHost, text: &[char]) -> Vec<TestStr> {
-    vec![from_chars(h, text.iter().copied()).unwrap(), h.external(ExternalText::new(text.iter().collect::<String>())).unwrap()]
+    vec![from_chars(h, text.iter().copied()).unwrap(), h.slice_of(&text.iter().collect::<String>())]
 }

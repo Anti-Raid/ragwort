@@ -4,8 +4,9 @@
 
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Object, Value};
+use ragwort_common_types::table::Tables;
 
-use crate::abi::{gc_car, gc_cdr, gc_intrinsic};
+use crate::abi::{gc_car, gc_cdr, gc_intrinsic, gch_shaped_table};
 use crate::{
     ERR_NOT_FOUND, ERROR_SENTINEL, OK, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmCoroutine,
     WasmCoroutineFields, WasmWinder, WasmWinderFields, last_error, set_last_error, with_arena_mut,
@@ -283,6 +284,43 @@ pub(crate) fn struct_meta(kind: u64) -> u64 {
 
 pub(crate) fn table_freeze(table: u64) -> i32 {
     status(intrinsic("table-freeze!", &[table]))
+}
+
+/// Returns the shape of tables with the keys `keys`, which can be of any kind, unlike the ones of `gch_shape_from_scratch`.
+pub(crate) fn shape_of(keys: &[u64]) -> u64 {
+    crate::with_mutation_u64(|mc| {
+        let keys: Vec<Value<'_>> = keys.iter().copied().map(Value::from_bits).collect();
+        Ok(Tables::new(mc).shape(&keys).map_err(|_| crate::ERR_INVALID_ARG)?.value(mc))
+    })
+}
+
+/// Writes `text` to the start of the scratch buffer.
+pub(crate) fn write_text(text: &str) {
+    assert_ne!(crate::scratch_reserve(text.len().max(1) as u32), 0);
+    crate::with_arena_mut((), |rt| rt.scratch.bytes[..text.len()].copy_from_slice(text.as_bytes()));
+}
+
+/// Writes `texts` to the scratch buffer as `gch_shape_from_scratch` and `gch_strings_from_scratch` read them, and returns their
+/// number and the number of bytes.
+pub(crate) fn write_texts(texts: &[&str]) -> (u32, u32) {
+    let mut bytes = Vec::new();
+    for text in texts {
+        bytes.extend((text.len() as u32).to_le_bytes());
+    }
+    for text in texts {
+        bytes.extend(text.as_bytes());
+    }
+    assert_ne!(crate::scratch_reserve(bytes.len().max(1) as u32), 0);
+    crate::with_arena_mut((), |rt| rt.scratch.bytes[..bytes.len()].copy_from_slice(&bytes));
+    (texts.len() as u32, bytes.len() as u32)
+}
+
+/// Returns a table of `shape` with the values `values`.
+pub(crate) fn shaped_table(shape: u64, values: &[u64]) -> u64 {
+    for &value in values {
+        assert!(crate::coroutines::push(value) >= 0);
+    }
+    gch_shaped_table(shape, values.len() as u32)
 }
 
 pub(crate) fn make_weak(target: u64) -> u64 {

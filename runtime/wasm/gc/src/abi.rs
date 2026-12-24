@@ -103,19 +103,9 @@ macro_rules! hold {
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "ragwort")]
 unsafe extern "C" {
-    /// Runs operation `op` of the host's table or vector `handle`, with the exchange record at `exchange`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`,
-    /// section 4.10, and [`crate::hosted`].
-    pub(crate) safe fn host_object(op: u32, handle: u64, exchange: u32) -> i64;
-
     /// Runs operation `op` of compiled code with `a` and `b`, writing its value to the `u64` at `exchange`. See `docs/wasm-abi/compiled-programs-and-loading.md`,
     /// section 4.19, and [`crate::calls`].
     pub(crate) safe fn host_code(op: u32, a: u64, b: u64, exchange: u32) -> i32;
-}
-
-/// A native build has no host: every host object is unknown to it.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn host_object(_op: u32, _handle: u64, _exchange: u32) -> i64 {
-    -i64::from(crate::ERR_TYPE)
 }
 
 /// A native build has no host to run compiled code.
@@ -163,6 +153,7 @@ exports! {
     fn gc_scratch_window() -> u32 = crate::scratch_window;
     fn gc_string_from_scratch(len: u32) -> value = crate::string_from_scratch;
     fn gc_string_to_scratch(s: value) -> i32 = crate::string_to_scratch;
+    fn gch_strings_from_scratch(count: u32, len: u32) -> i32 = crate::strings_from_scratch;
     fn gc_intern_from_scratch(len: u32) -> value = crate::intern_from_scratch;
     fn gc_bytevector_from_scratch(len: u32, immutable: u32) -> value = crate::bytevector_from_scratch;
     fn gc_symbol_to_scratch(sym: value) -> i32 = crate::symbol_to_scratch;
@@ -197,8 +188,9 @@ exports! {
     fn gc_table_set(table: value, key: value, val: value) -> i32 = crate::collections::table_set;
     fn gc_table_delete(table: value, key: value) -> i32 = crate::collections::table_delete;
     fn gc_table_keys(table: value) -> value = crate::collections::table_keys;
-    fn gc_make_shape(keys: value) -> value = crate::collections::make_shape;
-    fn gc_make_shaped_table(shape: value, values: value) -> value = crate::collections::make_shaped_table;
+    fn gch_table_freeze(table: value) -> i32 = crate::collections::table_freeze;
+    fn gch_shape_from_scratch(count: u32, len: u32) -> value = crate::collections::shape_from_scratch;
+    fn gch_shaped_table(shape: value, count: u32) -> value = crate::collections::shaped_table;
     fn gc_string_len(s: value) -> i32 = crate::collections::string_len;
     fn gc_string_byte_len(s: value) -> i32 = crate::collections::string_byte_len;
 }
@@ -276,12 +268,6 @@ exports! {
     fn gch_charge(bytes: i64, against_heap: u32) -> i32 = crate::control::charge;
     fn gc_external_marks() -> u32 = crate::control::external_marks;
     fn gc_grow_external_marks(len: u32) -> i32 = crate::control::grow_external_marks;
-    fn gc_dead_handle() -> u64 = crate::control::dead_handle;
-    fn gc_make_host_table(handle: u64, shape: value, writable: u32, bytes: u32, limit: u32) -> value = crate::hosted::make_host_table;
-    fn gc_make_host_vector(handle: u64, len: u32, writable: u32, bytes: u32, limit: u32) -> value = crate::hosted::make_host_vector;
-    fn gc_make_host_string(handle: u64, bytes: u32, chars: u32) -> value = crate::hosted::make_host_string;
-    fn gc_string_host_text(s: value) -> number = crate::hosted::string_host_text;
-    fn gc_host_text_addr() -> u32 = crate::hosted::host_text_addr;
     fn gc_call(procedure: value, args: value) -> value = crate::calls::call_procedure;
     fn gc_run_procedure(procedure: value, arguments: value) -> value = crate::calls::run_procedure;
     fn gc_run_coroutine(co: value, values: value) -> value = crate::calls::run_coroutine;

@@ -93,13 +93,13 @@ impl Held {
     }
 }
 
-/// The [`Held`] of a runtime, for a [`Host`] to share.
+/// The [`Held`] of a runtime. Pass it to every [`Host`] of that runtime.
 #[derive(Default)]
-pub struct HeldList {
+pub struct Externals {
     held: RefCell<Held>,
 }
 
-impl HeldList {
+impl Externals {
     /// Returns how many values the list holds.
     pub fn live(&self) -> usize {
         self.held.borrow().live()
@@ -117,8 +117,8 @@ impl HeldList {
         let mut charged = 0;
         for entry in &dead {
             match entry.size {
-                Size::Paced(bytes) => self.owe(-HeldList::signed(bytes)),
-                Size::Heap(bytes) => charged += HeldList::signed(bytes),
+                Size::Paced(bytes) => self.owe(-Externals::signed(bytes)),
+                Size::Heap(bytes) => charged += Externals::signed(bytes),
             }
         }
         // No borrow is left, so the embedder's own drop code may run.
@@ -135,13 +135,13 @@ impl HeldList {
         self.clear(base)?;
         match size {
             Size::Paced(bytes) => {
-                self.owe(HeldList::signed(bytes));
+                self.owe(Externals::signed(bytes));
                 if self.report(base, REPORT)? {
                     self.clear(base)?;
                 }
             }
             Size::Heap(bytes) => {
-                let bytes = HeldList::signed(bytes) as u64;
+                let bytes = Externals::signed(bytes) as u64;
                 match base.call_status(Export::Charge, &[bytes, 1]) {
                     Err(Fault::OutOfMemory) => {
                         // The runtime has collected, so what that freed may now leave enough room.
@@ -165,8 +165,8 @@ impl HeldList {
     /// Takes back the report of a value that got no external.
     fn give_back(&self, base: &mut BaseHost<'_>, size: Size) -> Result<(), Fault> {
         match size {
-            Size::Paced(bytes) => self.owe(-HeldList::signed(bytes)),
-            Size::Heap(bytes) => _ = base.call_status(Export::Charge, &[-HeldList::signed(bytes) as u64, 1])?,
+            Size::Paced(bytes) => self.owe(-Externals::signed(bytes)),
+            Size::Heap(bytes) => _ = base.call_status(Export::Charge, &[-Externals::signed(bytes) as u64, 1])?,
         }
         Ok(())
     }
@@ -250,7 +250,7 @@ impl Host<'_> {
     ///
     /// Fails with [`Fault::OutOfMemory`] if a [`Size::Heap`] does not fit the memory limit, after a collection.
     pub fn push_external_sized<T: Any>(&mut self, value: Rc<T>, size: Size) -> Result<Slot, Fault> {
-        let list = self.externals.held();
+        let list = self.externals;
         let index = list.reserve(&mut self.base, size)?;
         let made = match self.base.make_external(EXTERNAL_INDEXED, u64::from(index)) {
             Ok(made) => Ok(made.word()),
@@ -280,7 +280,7 @@ impl Host<'_> {
         if external.kind() != EXTERNAL_INDEXED {
             return Err(Fault::WrongType);
         }
-        let indexes = self.externals.held().held.borrow();
+        let indexes = self.externals.held.borrow();
         let value = indexes.get(external.number()).ok_or(Fault::Malformed)?;
         Rc::clone(value).downcast().map_err(|_| Fault::WrongType)
     }
@@ -305,5 +305,10 @@ impl Host<'_> {
             return Err(Fault::WrongType);
         }
         Ok((external.kind(), external.number()))
+    }
+
+    /// Drops the values whose externals the runtime has collected. Each new [`Step`](crate::host::Step) does this too.
+    pub fn clear_externals(&mut self) -> Result<(), Fault> {
+        self.externals.clear(&mut self.base)
     }
 }

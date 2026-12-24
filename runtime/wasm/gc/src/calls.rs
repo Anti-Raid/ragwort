@@ -100,8 +100,6 @@ fn host_code(op: u32, a: u64, b: u64) -> Result<Ended, i32> {
     } else {
         crate::abi::host_code(op, a, b, exchange)
     };
-    // The exports that ran in the call left their own errors and questions to the host.
-    crate::hosted::begin();
     let value = EXCHANGE.get();
     if status < 0 {
         return Err(-status);

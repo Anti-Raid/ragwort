@@ -188,7 +188,6 @@ const _: () = {
     assert!(FLAT_CHARS_BITS < 64 && FLAT_UNUSED_SHIFT < 61);
     assert!(EXTERN_STRING_HASH < EXTERN_STRING.fields as usize && EXTERN_COUNTED_BITS < 32);
     assert!(EXTERN_STRING_RANGE < EXTERN_STRING.fields as usize);
-    assert!(EXTERN_STRING_HOST < EXTERN_STRING.fields as usize);
     assert!(BOXED_FLONUM.fields == 1);
 };
 
@@ -198,14 +197,11 @@ const _: () = {
     assert!(TABLE_PAIRS < TABLE.fields as usize);
     assert!(TABLE_RECORD_SHAPE < TABLE_RECORD.fields as usize);
     assert!(TABLE_RECORD.items && TABLE_ENTRIES.items);
-    assert!(EXTERN_TABLE_MEMO < EXTERN_TABLE.fields as usize);
-    assert!(EXTERN_TABLE_FIELDS < EXTERN_TABLE.fields as usize);
     assert!(INDEX_MASK < 1 << HINT_EPOCH_SHIFT);
     assert!(HINT_CELL_KEY + 8 <= HINT_CELL_SHAPE);
     assert!(HINT_CELL_SHAPE + 8 <= HINT_CELL_POSITION);
     assert!(HINT_CELL_POSITION + 4 <= HINT_CELL_BYTES);
     assert!(HINT_CELL_BYTES.is_multiple_of(8));
-    assert!(HOST_TEXT_START + 4 <= HOST_TEXT_LEN && HOST_TEXT_LEN + 4 <= HOST_TEXT_BYTES);
 };
 
 // A record's header words are slots, and its fields fit the words they share.
@@ -243,8 +239,6 @@ pub enum RecordType {
     Value,
     /// A little-endian number of the named Rust type.
     Word(&'static str),
-    /// The record of this name, in place.
-    Record(&'static str),
 }
 
 /// A field of a record, `offset` bytes from its start.
@@ -275,7 +269,6 @@ impl RecordDescription {
             hash = match field.ty {
                 RecordType::Value => hash.number(0),
                 RecordType::Word(name) => hash.number(1).text(name),
-                RecordType::Record(name) => hash.number(2).text(name),
             };
             position += 1;
         }
@@ -310,10 +303,6 @@ macro_rules! records {
             #[repr(C)]
             pub struct $record {
                 $($(#[$field_doc])* pub $field: $ty,)*
-            }
-
-            impl InRecord for $record {
-                const TYPE: RecordType = RecordType::Record($name);
             }
         )*
 
@@ -413,31 +402,6 @@ records! {
         /// The most template nodes that a load may expand for calls of the module's own procedures. `0` turns that inlining off, and
         /// [`OWN_INLINE_NO_LIMIT`] sets no limit.
         pub own_inline_limit: u32,
-    }
-
-    /// The area at `gc_host_text_addr()`: the byte range of a part of a host's text.
-    pub struct HostTextRange as "host_text" {
-        pub start: u32,
-        pub len: u32,
-    }
-
-    /// An item of the exchange record of `ragwort.host_object`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`,
-    /// section 4.10.
-    pub struct HostObjectItem as "host_object_item" {
-        pub tag: u64,
-        pub bits: u64,
-        /// The address of the text of a key or a value.
-        pub extra: u64,
-        pub text_len: u64,
-    }
-
-    /// The exchange record of `ragwort.host_object`, with the buffer that the host writes a result's text to.
-    pub struct HostObjectExchange as "host_object_exchange" {
-        pub key: HostObjectItem,
-        pub value: HostObjectItem,
-        pub result: HostObjectItem,
-        pub buffer_address: u64,
-        pub buffer_capacity: u64,
     }
 }
 
@@ -849,65 +813,6 @@ pub const HINT_ABSENT: u32 = u32::MAX;
 /// The most cells that one `gc_hint_cells` call gives.
 pub const HINT_CELLS_MAX: u32 = 1 << 20;
 
-/// The protocol of the import `ragwort.host_object`, through which the runtime asks the host about the tables and vectors that
-/// the host keeps: the operations, the tags of the items of the exchange record, and where the items are in it. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`,
-/// section 4.10.
-pub mod host_object {
-    use super::{HostObjectExchange, HostObjectItem};
-
-    pub const TABLE_LEN: u32 = 0;
-    pub const TABLE_HAS: u32 = 1;
-    pub const TABLE_GET: u32 = 2;
-    pub const TABLE_SET: u32 = 3;
-    pub const TABLE_DELETE: u32 = 4;
-    pub const TABLE_KEYS: u32 = 5;
-    pub const TABLE_GET_AT: u32 = 6;
-    pub const TABLE_CLEAR: u32 = 7;
-    pub const VECTOR_GET: u32 = 8;
-    pub const VECTOR_SET: u32 = 9;
-    pub const TAKE_TEXT: u32 = 10;
-    pub const STRING_TEXT: u32 = 11;
-
-    pub const TAG_VOID: u64 = 0;
-    pub const TAG_NONE: u64 = 1;
-    pub const TAG_BOOLEAN: u64 = 2;
-    pub const TAG_CHAR: u64 = 3;
-    pub const TAG_INTEGER: u64 = 4;
-    pub const TAG_REAL: u64 = 5;
-    pub const TAG_STRING: u64 = 6;
-    pub const TAG_SYMBOL: u64 = 7;
-    pub const TAG_TABLE: u64 = 8;
-    pub const TAG_VECTOR: u64 = 9;
-    /// What the runtime writes to the result before each question, so a result that the host did not write is noticed.
-    pub const TAG_UNSET: u64 = 0xFF;
-
-    /// The words of an item: its tag, its bits, and two more. A key or value has the address and length of its text there.
-    pub const ITEM_WORDS: u32 = (size_of::<HostObjectItem>() / 8) as u32;
-    /// The first word of each item, and of the result buffer's address and capacity.
-    pub const KEY: u32 = (std::mem::offset_of!(HostObjectExchange, key) / 8) as u32;
-    pub const VALUE: u32 = (std::mem::offset_of!(HostObjectExchange, value) / 8) as u32;
-    pub const RESULT: u32 = (std::mem::offset_of!(HostObjectExchange, result) / 8) as u32;
-    pub const BUFFER: u32 = (std::mem::offset_of!(HostObjectExchange, buffer_address) / 8) as u32;
-    /// The words of the exchange record.
-    pub const EXCHANGE_WORDS: u32 = (size_of::<HostObjectExchange>() / 8) as u32;
-
-    /// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host stored the value.
-    pub const STORED: i64 = 0;
-    /// The answer of [`TABLE_SET`] or [`VECTOR_SET`] when the host refused the value.
-    pub const REFUSED: i64 = 1;
-    /// The answer of [`TABLE_GET_AT`] for a table that reads by key only.
-    pub const NO_POSITIONS: i64 = 2;
-
-    /// The cache limit word of a host table or vector that caches every value it reads.
-    pub const NO_LIMIT: u32 = u32::MAX;
-}
-
-/// Bytes of the area at `gc_host_text_addr()`, where `gc_string_host_text` leaves the byte range of a part of a host's text:
-/// the start at [`HOST_TEXT_START`] and the length at [`HOST_TEXT_LEN`], both `u32`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.10.
-pub const HOST_TEXT_BYTES: u32 = size_of::<HostTextRange>() as u32;
-pub const HOST_TEXT_START: u32 = std::mem::offset_of!(HostTextRange, start) as u32;
-pub const HOST_TEXT_LEN: u32 = std::mem::offset_of!(HostTextRange, len) as u32;
-
 /// Success status code returned by `i32`-returning ABI functions.
 pub const OK: i32 = 0;
 /// Error: `gc_init` has not been called yet.
@@ -1155,45 +1060,6 @@ pub fn facts() -> Vec<Fact> {
     facts.add("hint_epoch_shift", HINT_EPOCH_SHIFT);
     facts.add("hint_cells_max", HINT_CELLS_MAX);
     facts.add("hint_absent", HINT_ABSENT);
-    // The protocol of `ragwort.host_object`.
-    {
-        use host_object::*;
-        for (name, op) in [
-            ("table_len", TABLE_LEN),
-            ("table_has", TABLE_HAS),
-            ("table_get", TABLE_GET),
-            ("table_set", TABLE_SET),
-            ("table_delete", TABLE_DELETE),
-            ("table_keys", TABLE_KEYS),
-            ("table_get_at", TABLE_GET_AT),
-            ("table_clear", TABLE_CLEAR),
-            ("vector_get", VECTOR_GET),
-            ("vector_set", VECTOR_SET),
-            ("take_text", TAKE_TEXT),
-            ("string_text", STRING_TEXT),
-        ] {
-            facts.add(&format!("host_object.op.{name}"), op);
-        }
-        for (name, tag) in [
-            ("void", TAG_VOID),
-            ("none", TAG_NONE),
-            ("boolean", TAG_BOOLEAN),
-            ("char", TAG_CHAR),
-            ("integer", TAG_INTEGER),
-            ("real", TAG_REAL),
-            ("string", TAG_STRING),
-            ("symbol", TAG_SYMBOL),
-            ("table", TAG_TABLE),
-            ("vector", TAG_VECTOR),
-            ("unset", TAG_UNSET),
-        ] {
-            facts.add(&format!("host_object.tag.{name}"), tag);
-        }
-        facts.add("host_object.stored", STORED);
-        facts.add("host_object.refused", REFUSED);
-        facts.add("host_object.no_positions", NO_POSITIONS);
-        facts.add("host_object.no_limit", NO_LIMIT);
-    }
     // Results, statuses and the last-error word.
     facts.add("error_sentinel", ERROR_SENTINEL);
     facts.add("last_error_bytes", LAST_ERROR_BYTES);
@@ -1320,7 +1186,6 @@ impl JsonWriter {
                 let ty = match field.ty {
                     RecordType::Value => "\"value\"".to_string(),
                     RecordType::Word(name) => format!("\"{name}\""),
-                    RecordType::Record(name) => format!("\"record\", \"to\": \"{name}\""),
                 };
                 fields.push((field.name, field.offset, ty));
             }

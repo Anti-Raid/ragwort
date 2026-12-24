@@ -58,7 +58,7 @@ impl<E: Engine> Code<E> {
         self.linker.roots()
     }
 
-    /// Returns the tables, vectors and texts that the host keeps for the runtime.
+    /// Returns the values that the externals of the runtime stand for.
     pub fn externals(&self) -> &Externals {
         &self.externals
     }
@@ -144,10 +144,6 @@ impl<E: Engine> Imports<E> for Code<E> {
     fn host_call(&self, runtime: &mut E::Cx<'_>, index: i32, base: i32, count: i32) -> i32 {
         let Ok(mut host) = self.host(runtime) else { return HOST_STATUS_FAULT };
         Call { functions: &self.functions, number: index as u32 }.on_stack(&mut host, Slot::new(base as u32), count as u32)
-    }
-
-    fn host_object(&self, memory: &mut [u8], op: i32, handle: i64, exchange: i32) -> i64 {
-        self.externals.ask(memory, op as u32, handle as u64, exchange as u32)
     }
 
     fn host_code(&self, runtime: &mut E::Cx<'_>, op: u32, a: u64, b: u64, exchange: u32) -> i32 {

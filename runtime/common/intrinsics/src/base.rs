@@ -44,7 +44,7 @@ impl BaseArea {
                 let most = fuel.left().saturating_add(1).saturating_mul(equal::PER_FUEL) - 1;
                 let (same, compared) = Equality(mc).equal(operands.get(0), operands.get(1), most)?;
                 fuel.spend_work(mc, compared)?;
-                // The comparison can allocate. An external table or vector caches the values it reads from its host.
+                // The comparison can allocate: a table rebuilds a stale index.
                 fuel.made(mc, Value::boolean(same))
             }
             Intrinsic::IsBox => Value::boolean(operands.get(0).downcast::<objects::Box>(mc).is_some()),
