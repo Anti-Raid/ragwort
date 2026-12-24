@@ -13,8 +13,10 @@ pub mod backend;
 pub mod hash;
 pub mod ir;
 mod lower;
+mod machine_op;
 pub mod module;
 mod params;
+mod request;
 pub mod steps;
 pub mod structs;
 pub mod template;
@@ -27,10 +29,12 @@ use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_types::vector::AnyVector;
 use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_core::host::{HostDef, HostFlags};
-use ragwort_common_core::{ExpectedArity, MachineOp, Request, Traits};
+use ragwort_common_core::{ExpectedArity, Traits};
 use ragwort_common_intrinsics::{Intrinsic, Needs};
 
 pub use backend::BackendCompile;
+pub use machine_op::MachineOp;
+pub use request::Request;
 
 #[cfg(test)]
 #[path = "tests/callable.rs"]

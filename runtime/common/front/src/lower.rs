@@ -799,7 +799,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         let thunk = self.procedure_of(none, producer);
         let count = self.tree.add(Node::Quote(Value::fixnum(vars.len() as i64).expect("a small count is a fixnum")));
         let take = self.tree.list([count, thunk]);
-        let take = self.tree.add(Node::Intrinsic(Prim::Request(ragwort_common_core::Request::Take), take));
+        let take = self.tree.add(Node::Intrinsic(Prim::Request(crate::Request::Take), take));
         let held = self.fresh_var();
         let mut binds = Vec::with_capacity(vars.len());
         for (index, &var) in vars.iter().enumerate() {

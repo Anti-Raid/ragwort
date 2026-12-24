@@ -1310,7 +1310,7 @@ fn rest_args_and_many_parameters_agree_with_the_vm() {
 
 #[test]
 fn multi_value_returns_and_take_agree_with_the_vm() {
-    use ragwort_common_core::Request;
+    use ragwort_common_front::Request;
 
     // Producer returning 3 values consumed by call-with-values (lowers to Inst::Take).
     agree(|_| {
@@ -1390,7 +1390,7 @@ fn multi_value_returns_and_take_agree_with_the_vm() {
 
 #[test]
 fn apply_agrees_with_the_vm() {
-    use ragwort_common_core::Request;
+    use ragwort_common_front::Request;
 
     fn apply_call<'gc>(args: Vec<Core<'gc>>) -> Core<'gc> {
         Core::Intrinsic(Prim::Request(Request::Apply), args, None)
@@ -1444,7 +1444,7 @@ fn guarded<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
 
 /// `(raise value)`.
 fn raise<'gc>(value: Core<'gc>) -> Core<'gc> {
-    Core::Intrinsic(Prim::Request(ragwort_common_core::Request::Raise), vec![value], None)
+    Core::Intrinsic(Prim::Request(ragwort_common_front::Request::Raise), vec![value], None)
 }
 
 /// `(define (leaf x y) (if (< x y) (* x y) (- x y)))`, then the sum of `(leaf i 50)` and `(leaf 50 i)` for `i` below
@@ -1492,7 +1492,7 @@ fn calls_of_closures_of_exact_arity_skip_the_runtime() {
     // A continuation is no closure.
     agree(|_| {
         let escape = lambda(&[1], prim(Intrinsic::Add, vec![app(var(1), vec![q(5)]), q(100)]));
-        Core::Intrinsic(Prim::Request(ragwort_common_core::Request::CallEc), vec![escape], None)
+        Core::Intrinsic(Prim::Request(ragwort_common_front::Request::CallEc), vec![escape], None)
     });
 }
 
@@ -1607,7 +1607,7 @@ fn native_raises_land_in_the_callers_guard() {
 
 #[test]
 fn native_values_are_checked_as_a_resume_would() {
-    use ragwort_common_core::Request;
+    use ragwort_common_front::Request;
     // `(define (pair x) (values x (+ x 1)))`.
     fn pair<'gc>() -> Core<'gc> {
         lambda(&[61], values(vec![var(61), prim(Intrinsic::Add, vec![var(61), q(1)])]))
@@ -1636,7 +1636,7 @@ fn native_values_are_checked_as_a_resume_would() {
 
 #[test]
 fn a_native_call_that_returns_too_many_values_raises() {
-    use ragwort_common_core::Request;
+    use ragwort_common_front::Request;
     let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         // `(define (triple x) (values x (+ x 1) 5))`, taken by a consumer of three, then by one of two. A procedure that is called
@@ -1708,7 +1708,7 @@ fn calls_of_known_case_lambdas_pick_their_clause_at_compile_time() {
 
 #[test]
 fn guards_and_pinned_mutations_agree_with_the_vm() {
-    use ragwort_common_core::Request;
+    use ragwort_common_front::Request;
     use ragwort_common_front::{Guard, Place};
 
     fn guard<'gc>(v: u32, body: Core<'gc>, handler: Core<'gc>) -> Core<'gc> {
@@ -1782,7 +1782,7 @@ fn guards_and_pinned_mutations_agree_with_the_vm() {
 
 #[test]
 fn marks_continuations_and_coroutines_agree_with_the_vm() {
-    use ragwort_common_core::{MachineOp, Request};
+    use ragwort_common_front::{MachineOp, Request};
 
     // Non-tail `with-mark` restores outer mark on return; tail `with-mark` replaces mark in place.
     agree(|_| {

@@ -171,7 +171,7 @@ impl<'gc> Checks<'gc> {
             Some(make_error) => Core::Intrinsic(Prim::Intrinsic(make_error), vec![Core::Quote(check.message), value.clone()], None),
             None => Core::Quote(check.message),
         };
-        let raise = Core::Intrinsic(Prim::Request(ragwort_common_core::Request::Raise), vec![error], None);
+        let raise = Core::Intrinsic(Prim::Request(crate::Request::Raise), vec![error], None);
         let passes = Core::App(Box::new(check.predicate.clone()), vec![value], None);
         Some(Core::If(Box::new(passes), Box::new(Core::Quote(Value::VOID)), Box::new(raise)))
     }

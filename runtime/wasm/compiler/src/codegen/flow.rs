@@ -8,7 +8,7 @@
 
 use ragwort_common_compiler::l5::{End, Function, Inst, Val};
 use ragwort_common_compiler::{CompileError, Prim};
-use ragwort_common_core::Request;
+use ragwort_common_front::Request;
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_types::gc::Mutation;
 

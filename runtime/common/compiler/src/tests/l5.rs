@@ -1,5 +1,5 @@
 use ragwort_common_types::gc::{Arena, Mutation, Value};
-use ragwort_common_core::Request;
+use ragwort_common_front::Request;
 use ragwort_common_intrinsics::Intrinsic::{Add, Car, Cons, Eq};
 
 use std::vec::Vec;

@@ -34,11 +34,11 @@ fn rg_intr_rejects_unknown_names() {
 /// `rg/intr` looks a name up among intrinsics, machine operations and requests, so a request cannot share a name with the others.
 #[test]
 fn request_names_are_not_intrinsic_or_machine_op_names() {
-    for &request in ragwort_common_core::Request::ALL {
+    for &request in ragwort_common_front::Request::ALL {
         for intrinsic in ragwort_common_intrinsics::Intrinsic::ALL {
             assert_ne!(request.name(), intrinsic.name(), "a request and an intrinsic share a name");
         }
-        for &op in ragwort_common_core::MachineOp::ALL {
+        for &op in ragwort_common_front::MachineOp::ALL {
             assert_ne!(request.name(), op.name(), "a request and a machine operation share a name");
         }
     }

@@ -2,112 +2,89 @@ use std::collections::HashSet;
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{Error, Expr, ExprLit, Fields, ItemEnum, Lit, LitStr, Type};
+use syn::parse::{Parse, ParseStream};
+use syn::{Data, DeriveInput, Error, Expr, Fields, LitStr, Token, Type};
 
-pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
-    let mut item: ItemEnum = syn::parse2(input)?;
+use crate::attribute;
+
+/// What `#[name(..)]` says of a variant: its name, and its value if the enum has `#[data(Type)]`.
+struct Written {
+    name: LitStr,
+    value: Option<Expr>,
+}
+
+impl Parse for Written {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let name = input.parse()?;
+        let mut value = None;
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+            value = Some(input.parse()?);
+        }
+        Ok(Self { name, value })
+    }
+}
+
+pub(crate) fn expand(input: TokenStream) -> syn::Result<TokenStream> {
+    let item: DeriveInput = syn::parse2(input)?;
+    let name = &item.ident;
+    let Data::Enum(declared) = &item.data else {
+        return Err(Error::new_spanned(name, "only an enum has named variants"));
+    };
     if !item.generics.params.is_empty() {
         return Err(Error::new_spanned(&item.generics, "a named enum can't be generic"));
     }
-    // With `#[data(Type)]` on the enum, each variant is also written with a value of that type.
-    let mut data_type = None;
-    if let Some(at) = item.attrs.iter().position(|attr| attr.path().is_ident("data")) {
-        data_type = Some(item.attrs.remove(at).parse_args::<Type>()?);
-    }
+    let data: Option<Type> = match attribute(&item.attrs, "data")? {
+        Some(attribute) => Some(attribute.parse_args()?),
+        None => None,
+    };
     let mut seen = HashSet::new();
     let mut variants = Vec::new();
-    let mut data = Vec::new();
-    for variant in &mut item.variants {
-        let written = variant.discriminant.take().map(|(_, written)| written);
-        let name = match (written, &data_type) {
-            (Some(Expr::Lit(ExprLit { lit: Lit::Str(name), .. })), None) => name,
-            (Some(Expr::Tuple(both)), Some(_)) if both.elems.len() == 2 => {
-                let Expr::Lit(ExprLit { lit: Lit::Str(name), .. }) = &both.elems[0] else {
-                    return Err(Error::new_spanned(&both.elems[0], "the name comes first, as a string"));
-                };
-                data.push(both.elems[1].clone());
-                name.clone()
-            }
-            (_, None) => return Err(Error::new_spanned(&variant.ident, "write each variant as `Variant = \"name\"`, after any fields")),
-            (_, Some(_)) => return Err(Error::new_spanned(&variant.ident, "write each variant as `Variant = (\"name\", data)`")),
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for variant in &declared.variants {
+        if !matches!(variant.fields, Fields::Unit) {
+            return Err(Error::new_spanned(variant, "a named variant has no fields"));
+        }
+        let Some(attribute) = attribute(&variant.attrs, "name")? else {
+            return Err(Error::new_spanned(variant, "write `#[name(\"..\")]` on the variant"));
         };
-        if !seen.insert(name.value()) {
-            return Err(Error::new_spanned(&name, "two variants have this name"));
+        let written: Written = attribute.parse_args()?;
+        if !seen.insert(written.name.value()) {
+            return Err(Error::new_spanned(&written.name, "two variants have this name"));
         }
-        let ident = &variant.ident;
-        let pattern = match variant.fields {
-            Fields::Unit => quote!(Self::#ident),
-            Fields::Named(_) => quote!(Self::#ident { .. }),
-            Fields::Unnamed(_) => quote!(Self::#ident(..)),
-        };
-        variants.push((ident.clone(), pattern, name));
+        match (written.value, &data) {
+            (Some(value), Some(_)) => values.push(value),
+            (None, None) => {}
+            (Some(value), None) => return Err(Error::new_spanned(value, "a variant has a value only if the enum has `#[data(Type)]`")),
+            (None, Some(_)) => return Err(Error::new_spanned(&written.name, "the value of the variant comes after its name")),
+        }
+        variants.push(&variant.ident);
+        names.push(written.name);
     }
-    let name = &item.ident;
-    let patterns = variants.iter().map(|(_, pattern, _)| pattern);
-    let names: Vec<&LitStr> = variants.iter().map(|(_, _, name)| name).collect();
-    let ordinal_patterns = variants.iter().map(|(_, pattern, _)| pattern);
-    let ordinals = 0..variants.len();
-    let count = variants.len();
-    let named = quote! {
-        #item
-
-        impl #name {
-            /// The number of variants.
-            pub const VARIANTS: usize = #count;
-
-            /// Returns the name of the variant.
-            pub fn name(&self) -> &'static str {
-                match self {
-                    #(#patterns => #names,)*
-                }
-            }
-
-            /// Returns the position of the variant in the declaration, from `0`.
-            #[inline(always)]
-            pub const fn ordinal(&self) -> usize {
-                match self {
-                    #(#ordinal_patterns => #ordinals,)*
-                }
-            }
-        }
-    };
-    if !item.variants.iter().all(|variant| matches!(variant.fields, Fields::Unit)) {
-        if let Some(data_type) = data_type {
-            return Err(Error::new_spanned(data_type, "only an enum whose variants have no fields has data"));
-        }
-        return Ok(named);
-    }
-    let idents: Vec<_> = variants.iter().map(|(ident, _, _)| ident).collect();
-    let with_data = data_type.map(|data_type| {
+    let with_data = data.map(|data| {
         quote! {
-            impl #name {
-                /// Returns the value that the variant is declared with, after its name.
-                const fn data(&self) -> #data_type {
-                    match self {
-                        #(Self::#idents => #data,)*
-                    }
+            /// Returns the value that the variant is declared with, after its name.
+            const fn data(&self) -> #data {
+                match self {
+                    #(Self::#variants => #values,)*
                 }
             }
         }
     });
     Ok(quote! {
-        #named
-        #with_data
-
         impl #name {
             /// Every variant, in the order of declaration.
-            pub const ALL: &'static [#name] = &[#(#name::#idents),*];
-        }
+            pub const ALL: &'static [#name] = &[#(#name::#variants),*];
 
-        impl ::core::str::FromStr for #name {
-            type Err = ::ragwort_common_types::UnknownName;
-
-            fn from_str(name: &str) -> ::core::result::Result<Self, Self::Err> {
-                match name {
-                    #(#names => ::core::result::Result::Ok(#name::#idents),)*
-                    _ => ::core::result::Result::Err(::ragwort_common_types::UnknownName),
+            /// Returns the name of the variant.
+            pub fn name(&self) -> &'static str {
+                match self {
+                    #(Self::#variants => #names,)*
                 }
             }
+
+            #with_data
         }
     })
 }

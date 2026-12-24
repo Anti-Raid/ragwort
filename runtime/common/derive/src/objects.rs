@@ -4,26 +4,14 @@ use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::{Attribute, Data, DeriveInput, Error, Expr, Fields, GenericArgument, GenericParam, Ident, PathArguments, Token, Type};
 
+use crate::attribute;
+
 /// Names that a field cannot have. They are the methods of `Gc`, which would hide the field's
 /// accessors, and the parameters of the constructor.
 const RESERVED: [&str; 10] = ["get", "set", "len", "is_empty", "entry", "set_entry", "items", "mc", "fill", "entries"];
 
 fn krate() -> TokenStream {
     quote!(::ragwort_common_types::gc)
-}
-
-/// Returns the one attribute of `attrs` named `name`, or `None` if there is none.
-fn attribute<'a>(attrs: &'a [Attribute], name: &str) -> syn::Result<Option<&'a Attribute>> {
-    let mut found = None;
-    for attribute in attrs {
-        if attribute.path().is_ident(name) {
-            if found.is_some() {
-                return Err(Error::new_spanned(attribute, format!("`#[{name}(..)]` is written twice")));
-            }
-            found = Some(attribute);
-        }
-    }
-    Ok(found)
 }
 
 fn docs(attrs: &[Attribute]) -> Vec<Attribute> {

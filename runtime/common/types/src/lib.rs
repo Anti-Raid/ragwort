@@ -6,11 +6,7 @@
 extern crate self as ragwort_common_types;
 
 pub use gc::Error;
-pub use ragwort_common_derive::named;
-
-/// The error for a name that no variant of an enum has. The `FromStr` implementation that [`named!`] generates returns it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnknownName;
+pub use ragwort_common_derive::Named;
 
 pub mod bytevector;
 pub mod constant;

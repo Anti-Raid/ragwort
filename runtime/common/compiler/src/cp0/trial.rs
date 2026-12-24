@@ -19,7 +19,7 @@ use ragwort_common_front::template::{Constant, Inline, Placer, Stored};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
-use ragwort_common_core::Request;
+use ragwort_common_front::Request;
 use ragwort_common_intrinsics::Intrinsic;
 
 use super::{Arg, BindIn, Cp0, Init, KeptUndo, MAX_REST_INLINE, MAX_WALK, Source, Task, Trial, Who};

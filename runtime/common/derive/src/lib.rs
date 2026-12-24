@@ -1,5 +1,5 @@
 //! Procedural macros for `ragwort_common_types`: `#[derive(Object)]` and `#[derive(ObjectGroup)]`, which declare `ragwort_common_types::gc` object
-//! types, and `named!`, which declares enums of named built-ins. The code they
+//! types, and `#[derive(Named)]`, which declares enums of named built-ins. The code they
 //! generate is safe Rust.
 //!
 //! `#[derive(Intrinsics)]` declares the intrinsics of `ragwort_common_intrinsics`. `#[derive(BuiltinStruct)]` is for `ragwort_common_core`, which
@@ -9,6 +9,22 @@ mod builtin;
 mod intrinsics;
 mod named;
 mod objects;
+
+use syn::{Attribute, Error};
+
+/// Returns the one attribute of `attrs` named `name`, or `None` if there is none.
+fn attribute<'a>(attrs: &'a [Attribute], name: &str) -> syn::Result<Option<&'a Attribute>> {
+    let mut found = None;
+    for attribute in attrs {
+        if attribute.path().is_ident(name) {
+            if found.is_some() {
+                return Err(Error::new_spanned(attribute, format!("`#[{name}(..)]` is written twice")));
+            }
+            found = Some(attribute);
+        }
+    }
+    Ok(found)
+}
 
 /// Declares a `ragwort_common_types::gc` object type with the fields of a struct. See the docs of that module for the syntax
 /// and the generated code.
@@ -23,30 +39,25 @@ pub fn object_group(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     objects::expand_group(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
-/// Declares an enum in which each variant has a name. A variant is written `Variant = "name"`,
-/// after any fields. The generated `name` method returns the name of a variant. If no variant has
-/// fields, the enum also gets `ALL`, a slice of its variants in order, and a `FromStr`
-/// implementation, which maps a name back to its variant and fails with
-/// `ragwort_common_types::UnknownName`. The names must be distinct.
+/// Gives each variant of an enum the name in its `#[name("..")]`. The generated `name` method returns the name of a variant, and
+/// `ALL` is a slice of the variants in order. The variants have no fields, and the names must be distinct.
 ///
 /// # Data
 ///
-/// With `#[data(Type)]` on an enum whose variants have no fields, each variant is written
-/// `Variant = ("name", value)`. The enum then gets a private `const fn data(&self) -> Type`, which
-/// returns the value of a variant. The properties of each variant are then written once, on the
+/// With `#[data(Type)]` on the enum, each variant has `#[name("..", value)]`. The enum then gets a private
+/// `const fn data(&self) -> Type`, which returns the value of a variant. The properties of each variant are then written once, on the
 /// line that declares it:
 ///
 /// ```text
-/// named! {
-///     #[data(u8)]
-///     pub enum Shape {
-///         /// Three sides.
-///         Triangle = ("triangle", 3),
-///         Square = ("square", 4),
-///     }
+/// #[derive(Named)]
+/// #[data(u8)]
+/// pub enum Shape {
+///     /// Three sides.
+///     #[name("triangle", 3)] Triangle,
+///     #[name("square", 4)] Square,
 /// }
 /// ```
-#[proc_macro]
+#[proc_macro_derive(Named, attributes(name, data))]
 pub fn named(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     named::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }

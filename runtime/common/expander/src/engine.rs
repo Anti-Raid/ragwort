@@ -9,7 +9,8 @@ use ragwort_common_types::string::{Strings, chars};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::syntax::{Abbreviation, SyntaxContext, SyntaxMeta, SyntaxScope, SyntaxSpan};
 use ragwort_common_types::vector::{AnyVector, Vector, Vectors};
-use ragwort_common_core::{MachineOp, Request, Runner};
+use ragwort_common_core::Runner;
+use ragwort_common_front::{MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_core::objects::{Module, ModuleFields};
 

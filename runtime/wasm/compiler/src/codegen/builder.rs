@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ragwort_common_compiler::l5::{self, End, Inst};
 use ragwort_common_compiler::{CompileError, Pipeline, Prim, ir};
-use ragwort_common_core::{ExpectedArity, MachineOp, Request};
+use ragwort_common_core::ExpectedArity;
+use ragwort_common_front::{MachineOp, Request};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::vector::Vectors;
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RECORD_HEADER_SLOTS};

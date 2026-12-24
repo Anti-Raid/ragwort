@@ -687,7 +687,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                 self.todo.push(Task::Expr(expr, Ctx::Value));
             }
             // The compiler made these two for a `call-with-values` whose consumer is a lambda. See `Inst::Take`.
-            (Node::Intrinsic(prim @ Prim::Request(ragwort_common_core::Request::Take), args), Ctx::Value) => {
+            (Node::Intrinsic(prim @ Prim::Request(ragwort_common_front::Request::Take), args), Ctx::Value) => {
                 let count = match self.tree[args].first().map(|&count| self.tree[count]) {
                     Some(Node::Quote(count)) => count.as_fixnum().and_then(|count| u8::try_from(count).ok()),
                     _ => None,
@@ -751,7 +751,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         // Only a call can change the `dynamic-wind` state. The VM restores the state from this value when it catches a raise.
         let winders = if self.tree.makes_calls(body) {
             let args = arena.vec();
-            Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Machine(ragwort_common_core::MachineOp::Winders), args, spread: false }))
+            Some(self.def(|dst| Inst::Prim { dst, prim: Prim::Machine(ragwort_common_front::MachineOp::Winders), args, spread: false }))
         } else {
             None
         };
@@ -1105,7 +1105,7 @@ impl<'id> L4<'id, '_> {
     fn makes_calls(&self, expr: Id<'id>) -> bool {
         self.frame(expr).any(|id| match self[id] {
             Node::App(..) => true,
-            Node::Intrinsic(Prim::Machine(ragwort_common_core::MachineOp::Winders), _) => false,
+            Node::Intrinsic(Prim::Machine(ragwort_common_front::MachineOp::Winders), _) => false,
             Node::Intrinsic(prim, _) | Node::ApplyIntrinsic(prim, _) => prim.calls() || prim.is_dynamic(),
             _ => false,
         })

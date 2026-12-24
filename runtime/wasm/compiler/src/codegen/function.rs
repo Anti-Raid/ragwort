@@ -10,7 +10,8 @@ use ragwort_common_compiler::l5::{Block, BlockData, Captured, End, Function, Ins
 use ragwort_common_compiler::{CompileError, Prim, SlotOp, ir};
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_common_core::objects::ModuleFields;
-use ragwort_common_core::{Fault, MachineOp, Request};
+use ragwort_common_core::Fault;
+use ragwort_common_front::{MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};

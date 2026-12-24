@@ -8,6 +8,7 @@
 
 use ragwort_common_front::steps::Step;
 use ragwort_common_front::{CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var};
+use ragwort_common_types::Named;
 use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 
@@ -17,63 +18,61 @@ use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-ragwort_common_types::named! {
-    /// A core form. Each has an internal name, which [`Engine::core_form_id`](crate::engine::Engine::core_form_id) gives an identifier.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum CoreForm {
-        Quote = "quote",
-        If = "if",
-        Let = "let",
-        LetStar = "let*",
-        Letrec = "letrec",
-        Set = "set!",
-        Lambda = "lambda",
-        App = "app",
-        /// `(rg/intr name arg ...)`: calls the intrinsic `name`, such as `car`, or makes the request `name`, such as `apply` or `call/cc`. A
-        /// [compiler-only](ragwort_common_intrinsics::Intrinsic::is_compiler_only) intrinsic is unknown to it.
-        Intrinsic = "intrinsic",
-        /// `(rg/intr/apply name arg ... list)`: as `rg/intr`, with the elements of `list` as the last arguments.
-        ApplyIntrinsic = "apply-intrinsic",
-        /// `(rg/host name arg ...)`: calls the host function `name`.
-        Host = "host",
-        /// A table of keys and values, which the reader writes for `{key value ...}`.
-        Table = "table",
-        /// A string joined from parts, which the reader writes for `#~"text {part}"`.
-        Interpolate = "interpolate",
-        /// `(rg/dot object name ...)`: reads a field of a table or a struct, and then a field of that, and so on. The reader writes it
-        /// for `object.name`. See [`dot`].
-        Dot = "dot",
-        Loop = "loop",
-        Block = "block",
-        Break = "break",
-        Continue = "continue",
-        /// `(receive (var ...) producer body ...)`: binds each `var` to one of the values of `producer`. Unlike a lambda, its body
-        /// can `break` and `continue`.
-        Receive = "receive",
-        Guard = "guard",
-        Switch = "switch",
-        /// A guard that records no traceback.
-        GuardQuiet = "guard/no-traceback",
-        /// `(caught-trace)`: see [`MachineOp::CaughtTrace`](ragwort_common_core::MachineOp::CaughtTrace).
-        CaughtTrace = "caught-trace",
-        /// `(raise-again value trace)`: see [`Request::RaiseAgain`](ragwort_common_core::Request::RaiseAgain).
-        RaiseAgain = "raise-again",
-        Begin = "begin",
-        CaseLambda = "case-lambda",
-        Define = "define",
-        DefineSyntax = "define-syntax",
-        Struct = "struct",
-        Enum = "enum",
-        Require = "require",
-        Provide = "provide",
-        SyntaxCase = "syntax-case",
-        Syntax = "syntax",
-        SyntaxRules = "syntax-rules",
-        /// `...` in a pattern or a template.
-        Ellipsis = "...",
-        /// `_` in a pattern.
-        Underscore = "_",
-    }
+/// A core form. Each has an internal name, which [`Engine::core_form_id`](crate::engine::Engine::core_form_id) gives an identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Named)]
+pub enum CoreForm {
+    #[name("quote")] Quote,
+    #[name("if")] If,
+    #[name("let")] Let,
+    #[name("let*")] LetStar,
+    #[name("letrec")] Letrec,
+    #[name("set!")] Set,
+    #[name("lambda")] Lambda,
+    #[name("app")] App,
+    /// `(rg/intr name arg ...)`: calls the intrinsic `name`, such as `car`, or makes the request `name`, such as `apply` or `call/cc`. A
+    /// [compiler-only](ragwort_common_intrinsics::Intrinsic::is_compiler_only) intrinsic is unknown to it.
+    #[name("intrinsic")] Intrinsic,
+    /// `(rg/intr/apply name arg ... list)`: as `rg/intr`, with the elements of `list` as the last arguments.
+    #[name("apply-intrinsic")] ApplyIntrinsic,
+    /// `(rg/host name arg ...)`: calls the host function `name`.
+    #[name("host")] Host,
+    /// A table of keys and values, which the reader writes for `{key value ...}`.
+    #[name("table")] Table,
+    /// A string joined from parts, which the reader writes for `#~"text {part}"`.
+    #[name("interpolate")] Interpolate,
+    /// `(rg/dot object name ...)`: reads a field of a table or a struct, and then a field of that, and so on. The reader writes it
+    /// for `object.name`. See [`dot`].
+    #[name("dot")] Dot,
+    #[name("loop")] Loop,
+    #[name("block")] Block,
+    #[name("break")] Break,
+    #[name("continue")] Continue,
+    /// `(receive (var ...) producer body ...)`: binds each `var` to one of the values of `producer`. Unlike a lambda, its body
+    /// can `break` and `continue`.
+    #[name("receive")] Receive,
+    #[name("guard")] Guard,
+    #[name("switch")] Switch,
+    /// A guard that records no traceback.
+    #[name("guard/no-traceback")] GuardQuiet,
+    /// `(caught-trace)`: see [`MachineOp::CaughtTrace`](ragwort_common_front::MachineOp::CaughtTrace).
+    #[name("caught-trace")] CaughtTrace,
+    /// `(raise-again value trace)`: see [`Request::RaiseAgain`](ragwort_common_front::Request::RaiseAgain).
+    #[name("raise-again")] RaiseAgain,
+    #[name("begin")] Begin,
+    #[name("case-lambda")] CaseLambda,
+    #[name("define")] Define,
+    #[name("define-syntax")] DefineSyntax,
+    #[name("struct")] Struct,
+    #[name("enum")] Enum,
+    #[name("require")] Require,
+    #[name("provide")] Provide,
+    #[name("syntax-case")] SyntaxCase,
+    #[name("syntax")] Syntax,
+    #[name("syntax-rules")] SyntaxRules,
+    /// `...` in a pattern or a template.
+    #[name("...")] Ellipsis,
+    /// `_` in a pattern.
+    #[name("_")] Underscore,
 }
 
 impl CoreForm {
@@ -188,11 +187,11 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
             }
             (CoreForm::CaughtTrace, &[]) => {
                 let position = self.position(stx);
-                Ok(Step::Done(Core::Intrinsic(Prim::Machine(ragwort_common_core::MachineOp::CaughtTrace), Vec::new(), position)))
+                Ok(Step::Done(Core::Intrinsic(Prim::Machine(ragwort_common_front::MachineOp::CaughtTrace), Vec::new(), position)))
             }
             (CoreForm::RaiseAgain, &[value, trace]) => Self::exprs(vec![value, trace], move |this, args| {
                 let position = this.position(stx);
-                Ok(Step::Done(Core::Intrinsic(Prim::Request(ragwort_common_core::Request::RaiseAgain), args, position)))
+                Ok(Step::Done(Core::Intrinsic(Prim::Request(ragwort_common_front::Request::RaiseAgain), args, position)))
             }),
             // `(switch index arm ... #:else default)` evaluates `index`. If it is the fixnum `k`, and there are more than `k` arms, the
             // switch evaluates arm `k`. Otherwise it evaluates `default`, which is `#<void>` if left out. It is a `Core::Switch`, which the
@@ -656,8 +655,8 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     let hidden = match prim {
         Prim::Intrinsic(found) => found.is_compiler_only(),
         // Only the compiler makes these. See `Request::Take` and `Request::RaiseAgain`.
-        Prim::Request(found) => matches!(found, ragwort_common_core::Request::Take | ragwort_common_core::Request::RaiseAgain),
-        Prim::Machine(found) => found == ragwort_common_core::MachineOp::CaughtTrace,
+        Prim::Request(found) => matches!(found, ragwort_common_front::Request::Take | ragwort_common_front::Request::RaiseAgain),
+        Prim::Machine(found) => found == ragwort_common_front::MachineOp::CaughtTrace,
         _ => false,
     };
     if hidden {

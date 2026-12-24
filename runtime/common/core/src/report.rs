@@ -45,7 +45,6 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
     pub fn operation_name(self, operation: Operation) -> Option<&'static str> {
         match operation {
             Operation::Intrinsic(number) => self.1.intrinsic_name(number),
-            Operation::Machine(op) => Some(op.name()),
             Operation::Host(_) | Operation::First => None,
         }
     }
@@ -54,7 +53,6 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
     pub fn operation_arity(self, operation: Operation) -> Option<ExpectedArity> {
         match operation {
             Operation::Intrinsic(number) => self.1.intrinsic_arity(number),
-            Operation::Machine(op) => Some(op.expected_arity()),
             Operation::Host(_) | Operation::First => None,
         }
     }

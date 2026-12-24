@@ -287,33 +287,31 @@ impl<'gc> SyntaxOrigin<'gc> {
     }
 }
 
-crate::named! {
-    /// A reader abbreviation for quoting or unquoting data or syntax. Each variant is named after
-    /// the form it stands for.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Abbreviation {
-        /// `'`
-        Quote = "quote",
-        /// `` ` ``
-        Quasiquote = "quasiquote",
-        /// `,`
-        Unquote = "unquote",
-        /// `,@`
-        UnquoteSplicing = "unquote-splicing",
-        /// `#'`
-        Syntax = "syntax",
-        /// `` #` ``
-        Quasisyntax = "quasisyntax",
-        /// `#,`
-        Unsyntax = "unsyntax",
-        /// `#,@`
-        UnsyntaxSplicing = "unsyntax-splicing",
-        /// `{` and `}` around the keys and values of a table. The datum is the list of them: `{a 1}` stands for `(rg/table (a 1))`.
-        Table = "rg/table",
-        /// `#~"` and `"` around an interpolated string. The datum is the list of its pieces of text and the data in its holes:
-        /// `#~"a {x}"` stands for `(rg/interpolate ("a " x))`.
-        Interpolate = "rg/interpolate",
-    }
+/// A reader abbreviation for quoting or unquoting data or syntax. Each variant is named after
+/// the form it stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, crate::Named)]
+pub enum Abbreviation {
+    /// `'`
+    #[name("quote")] Quote,
+    /// `` ` ``
+    #[name("quasiquote")] Quasiquote,
+    /// `,`
+    #[name("unquote")] Unquote,
+    /// `,@`
+    #[name("unquote-splicing")] UnquoteSplicing,
+    /// `#'`
+    #[name("syntax")] Syntax,
+    /// `` #` ``
+    #[name("quasisyntax")] Quasisyntax,
+    /// `#,`
+    #[name("unsyntax")] Unsyntax,
+    /// `#,@`
+    #[name("unsyntax-splicing")] UnsyntaxSplicing,
+    /// `{` and `}` around the keys and values of a table. The datum is the list of them: `{a 1}` stands for `(rg/table (a 1))`.
+    #[name("rg/table")] Table,
+    /// `#~"` and `"` around an interpolated string. The datum is the list of its pieces of text and the data in its holes:
+    /// `#~"a {x}"` stands for `(rg/interpolate ("a " x))`.
+    #[name("rg/interpolate")] Interpolate,
 }
 
 /// The shape of a reader datum.

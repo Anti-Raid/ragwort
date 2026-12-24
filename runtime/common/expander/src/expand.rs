@@ -11,7 +11,7 @@ use ragwort_common_front::steps::{self, Step};
 use ragwort_common_front::{Core, Lambda, Prim, Var};
 use ragwort_common_types::gc::Value;
 use ragwort_common_core::syntax_case::SyntaxCase;
-use ragwort_common_core::Request;
+use ragwort_common_front::Request;
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::case::local;

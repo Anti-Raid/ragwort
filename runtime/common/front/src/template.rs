@@ -13,7 +13,7 @@ use ragwort_common_types::gc::{Immediate, Mutation, Value};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::syntax::SyntaxSource;
-use ragwort_common_core::Request;
+use crate::Request;
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::hash::HashMap;

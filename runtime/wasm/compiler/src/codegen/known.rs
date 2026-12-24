@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use ragwort_common_compiler::CompileError;
 use ragwort_common_compiler::l5::{Captured, End, Function, Inst, Program, Val};
 use ragwort_common_compiler::Prim;
-use ragwort_common_core::Request;
+use ragwort_common_front::Request;
 use ragwort_common_types::gc::Mutation;
 use ragwort_wasm_layout::PARAMS_MAX;
 
