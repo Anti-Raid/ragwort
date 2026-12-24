@@ -6,7 +6,7 @@
 //! - `kinds.rs` — the `Kind` enum and classification lookup tables for `src/host/base/kind.rs`;
 //! - `error_kinds.rs` — the `ErrorKind` enum for `src/host/errors.rs`.
 //!
-//! `build/prelude.rs` generates the list of the Scheme libraries for `src/modules.rs`.
+//! `build/prelude.rs` generates the list of the Scheme libraries for `src/host/modules.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

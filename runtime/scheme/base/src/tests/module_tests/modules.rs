@@ -1,7 +1,7 @@
 use ragwort_common_core::{ExpectedArity, Fault};
 use crate::{ExpandError, ExpandErrorKind};
 use ragwort::host::{LoadProblem, Loaded, Root};
-use ragwort::modules::library_of;
+use ragwort::host::modules::library_of;
 
 use super::*;
 use crate::runtime::TestRuntime;
@@ -33,7 +33,7 @@ fn arena_of(bytes: usize) -> Runtime {
     let mut runtime = TestRuntime::new(bytes);
     let libraries = runtime.make_libraries();
     let mut scheme = None;
-    for (name, source) in ragwort::modules::MODULES.iter().chain([&ragwort::modules::SCHEME]) {
+    for (name, source) in ragwort::host::modules::MODULES.iter().chain([&ragwort::host::modules::SCHEME]) {
         match runtime.load_source(name, &[(name, source)], &libraries, &[], LOAD_FUEL).expect("the library loads") {
             Loaded::Ran { module, .. } => {
                 runtime.add_to_libraries(&libraries, name, &module);

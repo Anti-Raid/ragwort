@@ -58,7 +58,7 @@ fn a_call_pushes_its_arguments_and_spends_one_unit_of_work() {
     let many: Vec<u64> = (0..50_000).map(|number| fixnum(number).bits()).collect();
     for count in [0, 1, 8, many.len()] {
         let work = host.work_left().expect("the work");
-        assert_eq!(host.push_call(&many[..count]), Ok(start));
+        assert_eq!(host.push_call(&many[..count], 1), Ok(start));
         let spent = work - host.work_left().expect("the work");
         if count < many.len() {
             assert_eq!(spent, 1, "{count} arguments");
@@ -72,8 +72,26 @@ fn a_call_pushes_its_arguments_and_spends_one_unit_of_work() {
         host.pop_to(start).expect("the slots");
     }
     host.spend_work(host.work_left().expect("the work")).expect("the rest");
-    assert_eq!(host.push_call(&many[..2]), Err(Fault::OutOfFuel));
+    assert_eq!(host.push_call(&many[..2], 1), Err(Fault::OutOfFuel));
+    assert_eq!(host.enter_call().err(), Some(Fault::OutOfFuel));
+    assert_eq!(host.push_call(&many[..2], 0), Ok(start));
+    host.pop_to(start).expect("the slots");
     assert_eq!((host.stack_top(), host.work_left()), (Ok(start), Ok(0)));
+}
+
+#[test]
+fn slots_in_place_are_those_in_use() {
+    let mut runtime = runtime(4 << 20);
+    let mut step = runtime.step().expect("a step");
+    let mut host = step.host().expect("memory");
+    let host = host.base_mut();
+    let first = host.push_args(&[1, 2, 3].map(fixnum)).expect("room");
+    let (_, slots) = host.slots_in_place(first, 3).expect("the slots");
+    assert_eq!(slots, [1, 2, 3].map(|number| fixnum(number).bits().to_le_bytes()));
+    assert!(host.slots_in_place(first.above(3), 0).expect("no slots").1.is_empty());
+    for (first, count) in [(first, 4), (first.above(3), 1), (first, u32::MAX), (Slot::new(u32::MAX), 1)] {
+        assert_eq!(host.slots_in_place(first, count).err(), Some(Fault::OutOfRange), "{count} from {first:?}");
+    }
 }
 
 #[test]
@@ -388,13 +406,13 @@ impl Broken {
 
     /// Reads the object on the stack, and returns whether it is a `T`.
     fn is_a<T: InlineObj>(&mut self) -> Result<bool, Fault> {
-        let host = BaseHost::new(self, ADDRESSES);
+        let host = BaseHost::new(self, &ADDRESSES);
         Ok(host.view_cells::<T>(Slot::new(0))?.is_some())
     }
 
     /// Returns the length of the vector on the stack.
     fn len(&mut self) -> Result<Option<usize>, Fault> {
-        let host = BaseHost::new(self, ADDRESSES);
+        let host = BaseHost::new(self, &ADDRESSES);
         let vector = host.view_cells::<Vector>(Slot::new(0))?;
         Ok(vector.map(|vector| vector.len()))
     }
@@ -469,7 +487,7 @@ fn a_record_s_fields_are_at_their_offsets() {
     for word in 0..3 {
         broken.word(128 + 8 * word, u64::from(word) + 100);
     }
-    let host = BaseHost::new(&mut broken, ADDRESSES);
+    let host = BaseHost::new(&mut broken, &ADDRESSES);
     let cell = host.view_record_at::<records::HintCell>(128).expect("the record");
     assert_eq!((cell.key().word(), cell.shape(), cell.position()), (Word::from_bits(100), 101, 102));
 
@@ -502,12 +520,12 @@ fn an_object_that_breaks_its_layout_is_a_fault() {
 #[test]
 fn a_reference_of_the_runtime_to_an_object_of_another_type_is_a_fault() {
     let mut broken = Broken::new(STRUCT, 0);
-    let host = BaseHost::new(&mut broken, ADDRESSES);
+    let host = BaseHost::new(&mut broken, &ADDRESSES);
     let object = host.view_cells::<Struct>(Slot::new(0)).expect("sound memory").expect("a struct");
     assert!(object.kind().expect("no reference").is_none());
     // Word 4 of the heap is a header of type 0, a boxed flonum.
     broken.word(ADDRESSES.heap_base + STRUCT_KIND_OFFSET, 4);
-    let host = BaseHost::new(&mut broken, ADDRESSES);
+    let host = BaseHost::new(&mut broken, &ADDRESSES);
     let object = host.view_cells::<Struct>(Slot::new(0)).expect("sound memory").expect("a struct");
     assert_eq!(object.kind().err(), Some(Fault::Malformed));
 }
@@ -517,7 +535,7 @@ fn a_broken_stack_window_is_a_fault() {
     for (field, value) in [(WINDOW_SP, STACK - 8), (WINDOW_SP, STACK + 24), (WINDOW_SP, STACK + 4), (WINDOW_BASE, STACK + 16)] {
         let mut broken = Broken::new(PAIR, 0);
         broken.half(field, value);
-        let mut host = BaseHost::new(&mut broken, ADDRESSES);
+        let mut host = BaseHost::new(&mut broken, &ADDRESSES);
         assert_eq!(host.stack_top(), Err(Fault::Malformed));
         assert_eq!(host.push_args(&[fixnum(1)]), Err(Fault::Malformed));
         assert_eq!(host.pop_args(0), Err(Fault::Malformed));
@@ -527,7 +545,7 @@ fn a_broken_stack_window_is_a_fault() {
     broken.half(WINDOW_BASE, 1 << 20);
     broken.half(WINDOW_SP, (1 << 20) + 8);
     broken.half(WINDOW_END, (1 << 20) + 16);
-    let mut host = BaseHost::new(&mut broken, ADDRESSES);
+    let mut host = BaseHost::new(&mut broken, &ADDRESSES);
     assert_eq!(host.slot(Slot::new(0)).err(), Some(Fault::Malformed));
     assert_eq!(host.push_args(&[fixnum(1)]), Err(Fault::Malformed));
 }
@@ -535,7 +553,7 @@ fn a_broken_stack_window_is_a_fault() {
 #[test]
 fn a_growth_that_gives_no_room_and_a_trap_are_faults() {
     let mut broken = Broken::new(PAIR, 0);
-    let mut host = BaseHost::new(&mut broken, ADDRESSES);
+    let mut host = BaseHost::new(&mut broken, &ADDRESSES);
     assert_eq!(host.push_args(&[fixnum(1), fixnum(2)]), Err(Fault::Malformed));
     assert_eq!(host.stack_top(), Ok(Slot::new(1)));
     assert_eq!(host.call(Export::Car, &[0]), Err(Fault::Malformed));

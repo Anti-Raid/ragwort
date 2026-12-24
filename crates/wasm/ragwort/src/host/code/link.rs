@@ -59,7 +59,7 @@ impl<E: Engine> Linker<E> {
         if let Some(support) = &*self.support.borrow() {
             return Ok(Rc::clone(support));
         }
-        let mut host = BaseHost::new(runtime, addresses);
+        let mut host = BaseHost::new(runtime, &addresses);
         let start = host.call(Export::SupportModule, &[])? as u32;
         let len = host.call(Export::SupportModuleLen, &[])? as u32;
         let bytes = host.view()?.from(u64::from(start))?.get(..len as usize).ok_or(Fault::Malformed)?.to_vec();
@@ -75,7 +75,7 @@ impl<E: Engine> Linker<E> {
     pub fn link(
         &self, runtime: &mut E::Cx<'_>, addresses: Addresses, externals: &Externals, program: u64, module: u64,
     ) -> Result<u32, Fault> {
-        let mut host = BaseHost::new(runtime, addresses);
+        let mut host = BaseHost::new(runtime, &addresses);
         // The next call that uses the scratch buffer overwrites the code, so it is copied before that.
         let len = host.call_status(Export::ProgramCode, &[program])?;
         let copied = host.scratch(len)?;
@@ -113,7 +113,7 @@ impl<E: Engine> Linker<E> {
         if header.init != PROGRAM_CODE_NONE {
             let link = self.modules() as u64;
             self.modules.borrow_mut().push(Linked { code: Rc::clone(&code), base });
-            BaseHost::new(runtime, addresses).call_status(Export::ProgramLinked, &[program, link])?;
+            BaseHost::new(runtime, &addresses).call_status(Export::ProgramLinked, &[program, link])?;
         }
         Ok(Linked { code, base })
     }

@@ -176,6 +176,7 @@ struct Window {
 
 impl Window {
     /// Reads the current stack window. Re-read on every stack operation because calls may grow or switch stacks.
+    #[inline]
     fn read(view: MemoryView<'_>, addresses: &Addresses) -> Result<Self, Fault> {
         let record = RecordView::<records::Window>::read(view, addresses.stack_window)?;
         let window = Self { base: record.base(), end: record.end(), sp: record.sp() };
@@ -186,16 +187,19 @@ impl Window {
     }
 
     /// Makes `sp` the top of the current stack.
+    #[inline]
     fn set_sp(memory: &mut [u8], sp: u32, addresses: &Addresses) -> Result<(), Fault> {
         BaseHost::store(memory, u64::from(addresses.stack_window) + u64::from(WINDOW_SP), &sp.to_le_bytes())
     }
 
     /// Number of occupied 8-byte slots below `sp`.
+    #[inline]
     fn used(self) -> u32 {
         (self.sp - self.base) / 8
     }
 
     /// Number of free 8-byte slots available above `sp`.
+    #[inline]
     fn free(self) -> u32 {
         (self.end - self.sp) / 8
     }
@@ -235,23 +239,41 @@ impl Window {
 /// ```
 pub struct BaseHost<'a> {
     access: &'a mut dyn Access,
-    addresses: Addresses,
+    addresses: &'a Addresses,
 }
 
 impl<'a> BaseHost<'a> {
     /// Creates a `BaseHost` over `access` using the `addresses` queried from that instance.
-    pub fn new(access: &'a mut dyn Access, addresses: Addresses) -> Self {
+    #[inline]
+    pub fn new(access: &'a mut dyn Access, addresses: &'a Addresses) -> Self {
         Self { access, addresses }
+    }
+
+    /// Returns a `BaseHost` over the same instance that borrows this one.
+    #[inline]
+    pub fn reborrow(&mut self) -> BaseHost<'_> {
+        BaseHost { access: &mut *self.access, addresses: self.addresses }
+    }
+
+    /// Spends the unit of work that a host call costs. Returns the memory to read its arguments in, and the next free slot. Looks memory
+    /// up once.
+    #[inline]
+    pub fn enter_call(&mut self) -> Result<(MemoryView<'_>, Slot), Fault> {
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let top = Slot(Window::read(MemoryView::new(memory, self.addresses.heap_base), self.addresses)?.used());
+        let work = memory.get_mut(self.addresses.work as usize..).and_then(|rest| rest.first_chunk_mut::<8>()).ok_or(Fault::Malformed)?;
+        *work = u64::from_le_bytes(*work).checked_sub(1).ok_or(Fault::OutOfFuel)?.to_le_bytes();
+        Ok((MemoryView::new(memory, self.addresses.heap_base), top))
     }
 
     /// Returns the fixed addresses of the runtime.
     pub fn addresses(&self) -> &Addresses {
-        &self.addresses
+        self.addresses
     }
 
     /// Returns the index of the next free stack slot (the current stack height).
     pub fn stack_top(&self) -> Result<Slot, Fault> {
-        Ok(Slot(Window::read(self.view()?, &self.addresses)?.used()))
+        Ok(Slot(Window::read(self.view()?, self.addresses)?.used()))
     }
 
     /// Pushes `words` onto the active stack in order (last word on top), rooting them across GC until popped. Returns the
@@ -271,7 +293,7 @@ impl<'a> BaseHost<'a> {
     /// Pushes the `count` words of `words`, or returns `None` and changes nothing if the stack segment has no room for them.
     fn push_in_segment(&mut self, words: &[Word], count: u32) -> Result<Option<Slot>, Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), self.addresses)?;
         if window.free() < count {
             return Ok(None);
         }
@@ -280,20 +302,21 @@ impl<'a> BaseHost<'a> {
         for (slot, word) in slots.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *slot = word.0;
         }
-        Window::set_sp(memory, window.sp + 8 * count, &self.addresses)?;
+        Window::set_sp(memory, window.sp + 8 * count, self.addresses)?;
         Ok(Some(Slot(window.used())))
     }
 
-    /// Pushes the value words `args` of a call and spends the unit of work that the call costs. Returns the slot of the first one.
+    /// Pushes the value words `args` of a call and spends `work` units of work. Returns the slot of the first one. Looks memory up once.
     ///
-    /// Pushes nothing if it fails: with [`Fault::OutOfFuel`] if no work is left, and otherwise as [`BaseHost::push_args`] does.
-    pub fn push_call(&mut self, args: &[u64]) -> Result<Slot, Fault> {
+    /// Pushes nothing if it fails: with [`Fault::OutOfFuel`] if too little work is left, and otherwise as [`BaseHost::push_args`] does.
+    #[inline]
+    pub fn push_call(&mut self, args: &[u64], work: u64) -> Result<Slot, Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
         let view = MemoryView::new(memory, self.addresses.heap_base);
-        let window = Window::read(view, &self.addresses)?;
+        let window = Window::read(view, self.addresses)?;
         let left = view.word(u64::from(self.addresses.work))?;
-        if left == 0 || (window.free() as usize) < args.len() {
-            self.spend_work(1)?;
+        if left < work || (window.free() as usize) < args.len() {
+            self.spend_work(work)?;
             let words: Vec<Word> = args.iter().copied().map(Word::from_bits).collect();
             return self.push_args(&words);
         }
@@ -302,8 +325,8 @@ impl<'a> BaseHost<'a> {
         for (slot, bits) in slots.as_chunks_mut::<8>().0.iter_mut().zip(args) {
             *slot = bits.to_le_bytes();
         }
-        Self::store(memory, u64::from(self.addresses.work), &(left - 1).to_le_bytes())?;
-        Window::set_sp(memory, window.sp + 8 * args.len() as u32, &self.addresses)?;
+        Self::store(memory, u64::from(self.addresses.work), &(left - work).to_le_bytes())?;
+        Window::set_sp(memory, window.sp + 8 * args.len() as u32, self.addresses)?;
         Ok(Slot(window.used()))
     }
 
@@ -320,55 +343,72 @@ impl<'a> BaseHost<'a> {
     /// Callers must only pop slots they pushed; slots below belong to active Scheme frames.
     pub fn pop_args(&mut self, count: u32) -> Result<(), Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), self.addresses)?;
         if count > window.used() {
             return Err(Fault::Malformed);
         }
-        Window::set_sp(memory, window.sp - 8 * count, &self.addresses)
+        Window::set_sp(memory, window.sp - 8 * count, self.addresses)
     }
 
     /// Pops `slot` and every slot above it. Does nothing if `slot` is the next free one. As with [`BaseHost::pop_args`], the
     /// caller must have pushed them.
+    #[inline]
     pub fn pop_to(&mut self, slot: Slot) -> Result<(), Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), self.addresses)?;
         if slot.0 > window.used() {
             return Err(Fault::OutOfRange);
         }
-        Window::set_sp(memory, window.base + 8 * slot.0, &self.addresses)
+        Window::set_sp(memory, window.base + 8 * slot.0, self.addresses)
     }
 
     /// Pops `first` and every slot above it, as [`BaseHost::pop_to`] does, and returns the value that was at `value`. Nothing keeps the
     /// value alive after that. Fails with [`Fault::OutOfRange`], and pops nothing, if `value` is at or above `stack_top`.
+    #[inline]
     pub fn pop_result(&mut self, first: Slot, value: Slot) -> Result<Word, Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
         let view = MemoryView::new(memory, self.addresses.heap_base);
-        let window = Window::read(view, &self.addresses)?;
+        let window = Window::read(view, self.addresses)?;
         if first.0 > window.used() || value.0 >= window.used() {
             return Err(Fault::OutOfRange);
         }
         let word = Word::from_bits(view.word(u64::from(window.base) + 8 * u64::from(value.0))?);
-        Window::set_sp(memory, window.base + 8 * first.0, &self.addresses)?;
+        Window::set_sp(memory, window.base + 8 * first.0, self.addresses)?;
         Ok(word)
     }
 
     /// Pops every slot above `slot`, and stores `word` in `slot`, which may be the next free one.
     ///
     /// Fails with [`Fault::OutOfRange`], and changes nothing, if `slot` is above `stack_top` or the stack segment ends there.
+    #[inline]
     pub fn set_top(&mut self, slot: Slot, word: Word) -> Result<(), Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), self.addresses)?;
         if slot.0 > window.used() || window.base + 8 * slot.0 >= window.end {
             return Err(Fault::OutOfRange);
         }
         Self::store(memory, u64::from(window.base) + 8 * u64::from(slot.0), &word.0)?;
-        Window::set_sp(memory, window.base + 8 * (slot.0 + 1), &self.addresses)
+        Window::set_sp(memory, window.base + 8 * (slot.0 + 1), self.addresses)
+    }
+
+    /// Returns the memory, and the bytes of the `count` slots from `first` in it. Looks memory up once.
+    ///
+    /// Fails with [`Fault::OutOfRange`] if the last slot is at or above `stack_top`.
+    pub fn slots_in_place(&self, first: Slot, count: u32) -> Result<(MemoryView<'_>, &[[u8; 8]]), Fault> {
+        let memory = self.view()?;
+        let window = Window::read(memory, self.addresses)?;
+        if u64::from(first.0) + u64::from(count) > u64::from(window.used()) {
+            return Err(Fault::OutOfRange);
+        }
+        let bytes = memory.from(u64::from(window.base) + 8 * u64::from(first.0))?;
+        Ok((memory, bytes.as_chunks::<8>().0.get(..count as usize).ok_or(Fault::Malformed)?))
     }
 
     /// Returns a borrowed view of the value at `slot`, or [`Fault::OutOfRange`] if `slot` is at or above `stack_top`.
+    #[inline]
     pub fn slot(&self, slot: Slot) -> Result<GcRef<'_>, Fault> {
         let view = self.view()?;
-        let window = Window::read(view, &self.addresses)?;
+        let window = Window::read(view, self.addresses)?;
         if slot.0 >= window.used() {
             return Err(Fault::OutOfRange);
         }
@@ -380,7 +420,7 @@ impl<'a> BaseHost<'a> {
     /// Fails with [`Fault::OutOfRange`] if one of `slots` is at or above `stack_top`.
     pub fn read_slots(&self, slots: &[Slot], words: &mut [Word]) -> Result<(), Fault> {
         let view = self.view()?;
-        let window = Window::read(view, &self.addresses)?;
+        let window = Window::read(view, self.addresses)?;
         let used = window.used();
         for (slot, word) in slots.iter().zip(words) {
             if slot.0 >= used {
@@ -407,13 +447,13 @@ impl<'a> BaseHost<'a> {
     /// Returns a borrowed view of the value in root slot `root`, or [`Fault::OutOfRange`] if there is no such slot.
     pub fn read_root(&self, root: RootSlot) -> Result<GcRef<'_>, Fault> {
         let view = self.view()?;
-        Ok(GcRef::new(Word::from_bits(view.word(Self::root_address(view, &self.addresses, root)?)?), view))
+        Ok(GcRef::new(Word::from_bits(view.word(Self::root_address(view, self.addresses, root)?)?), view))
     }
 
     /// Stores `word` in root slot `root`, or fails with [`Fault::OutOfRange`] if there is no such slot.
     pub fn set_root(&mut self, root: RootSlot, word: Word) -> Result<(), Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let address = Self::root_address(MemoryView::new(memory, self.addresses.heap_base), &self.addresses, root)?;
+        let address = Self::root_address(MemoryView::new(memory, self.addresses.heap_base), self.addresses, root)?;
         // Every collection scans every root slot, so the store needs no write barrier.
         Self::store(memory, address, &word.0)
     }
@@ -433,7 +473,7 @@ impl<'a> BaseHost<'a> {
 
     /// Reads the fixed runtime record `T` (such as [`records::Alloc`]) directly from linear memory without calling Wasm.
     pub fn view_record<T: FixedRecord>(&self) -> Result<RecordView<'_, T>, Fault> {
-        self.view_record_at(T::address(&self.addresses))
+        self.view_record_at(T::address(self.addresses))
     }
 
     /// Reads an inline record of type `T` at byte `address` in linear memory.
@@ -556,7 +596,7 @@ impl<'a> BaseHost<'a> {
     /// Moves the top `count` slots down to `to`, and pops the slots that were between.
     pub fn move_down(&mut self, to: Slot, count: u32) -> Result<(), Fault> {
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), &self.addresses)?;
+        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), self.addresses)?;
         let from = window.used().checked_sub(count).filter(|from| to.0 <= *from).ok_or(Fault::OutOfRange)?;
         let first = (window.base + 8 * from) as usize;
         let target = (window.base + 8 * to.0) as usize;
@@ -564,7 +604,7 @@ impl<'a> BaseHost<'a> {
             return Err(Fault::Malformed);
         }
         memory.copy_within(first..window.sp as usize, target);
-        Window::set_sp(memory, window.base + 8 * (to.0 + count), &self.addresses)
+        Window::set_sp(memory, window.base + 8 * (to.0 + count), self.addresses)
     }
 
     /// Sets the number of values that compiled code finds on top of the stack.
@@ -596,12 +636,12 @@ impl<'a> BaseHost<'a> {
     ///
     /// `memory` must be the current [`BaseHost::view`] of this host.
     pub fn has_room<T: InlineObj>(&self, memory: MemoryView<'_>, items: usize) -> Result<bool, Fault> {
-        Ok(Self::room::<T>(memory, &self.addresses, items)?.is_some())
+        Ok(Self::room::<T>(memory, self.addresses, items)?.is_some())
     }
 
     /// Returns whether a major collection marks.
     pub fn marking(&self) -> Result<bool, Fault> {
-        Self::marks(self.view()?, &self.addresses)
+        Self::marks(self.view()?, self.addresses)
     }
 
     fn marks(memory: MemoryView<'_>, addresses: &Addresses) -> Result<bool, Fault> {
@@ -637,7 +677,7 @@ impl<'a> BaseHost<'a> {
         let fields = fields.as_ref().as_flattened();
         let memory = self.access.memory_mut().map_err(Self::trapped)?;
         let view = MemoryView::new(memory, self.addresses.heap_base);
-        let (window, next) = Self::room::<T>(view, &self.addresses, items.len())?.ok_or(Fault::Malformed)?;
+        let (window, next) = Self::room::<T>(view, self.addresses, items.len())?.ok_or(Fault::Malformed)?;
         let at = window.cursor();
         let young = window.young().wrapping_add((next - at) * 8);
         let index = u64::from(at);

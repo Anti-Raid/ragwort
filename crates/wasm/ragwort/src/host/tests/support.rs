@@ -8,8 +8,9 @@ use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::host::base::objects::{Pair, Vector};
 use crate::host::base::{Export, Word};
-use crate::host::{CompilerOptions, Fault, Host, HostFunction, LoadProblem, Loaded, PrintMode, Raised, Root, Runtime};
-use crate::modules::{MODULES, SCHEME};
+use crate::host::{CompilerOptions, Fault, Host, HostFunctions, LoadProblem, Loaded, PrintMode, Raised, Root, Runtime};
+use crate::host::{Args, Failure, HostCall, Reply};
+use crate::host::modules::{MODULES, SCHEME};
 
 type Module = <Wasmtime as Engine>::Module;
 
@@ -21,8 +22,8 @@ pub fn runtime(heap: u32) -> Runtime<Wasmtime> {
     start(heap, &[]).expect("the runtime starts")
 }
 
-/// As [`runtime`], with host functions.
-pub fn start(heap: u32, functions: &[&'static [HostFunction]]) -> Result<Runtime<Wasmtime>, EngineError> {
+/// As [`runtime`], with the host functions that `tables` define.
+pub fn start(heap: u32, tables: &[fn(&mut HostFunctions)]) -> Result<Runtime<Wasmtime>, EngineError> {
     static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
     let (engine, module) = SHARED.get_or_init(|| {
         let bytes = asset();
@@ -30,7 +31,11 @@ pub fn start(heap: u32, functions: &[&'static [HostFunction]]) -> Result<Runtime
         let module = engine.load(&bytes).expect("the runtime compiles");
         (engine, module)
     });
-    Runtime::start(engine, module, heap, functions)
+    let mut functions = HostFunctions::new();
+    for define in tables {
+        define(&mut functions);
+    }
+    Runtime::start(engine, module, heap, &functions)
 }
 
 /// Returns the bytes of the runtime: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names.
@@ -258,3 +263,13 @@ impl Loader {
 pub fn fixnum(number: i64) -> Word {
     Word::from_bits((number as u64) << FIXNUM_MASK.trailing_ones())
 }
+
+/// Returns `run` as a host function that takes its arguments on the stack.
+pub fn stack(run: OnStack) -> impl Fn(HostCall<'_>) -> Result<Reply, Failure> + 'static {
+    move |call| {
+        let (mut host, args) = call.push_args()?;
+        run(&mut host, args)
+    }
+}
+
+pub type OnStack = fn(&mut Host<'_>, Args) -> Result<Reply, Failure>;

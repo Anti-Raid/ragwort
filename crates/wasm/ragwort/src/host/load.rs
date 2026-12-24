@@ -157,8 +157,8 @@ impl Host<'_> {
         Ok(())
     }
 
-    /// Returns a copy of the text of the string at `slot`, or [`Fault::WrongType`] if it is no string. [`GcRef::text`] reads most
-    /// strings without a copy.
+    /// Returns a copy of the text of the string at `slot`, or [`Fault::WrongType`] if it is no string. [`Word::short_text`] reads one
+    /// of up to 7 bytes without a copy, and [`objects::FlatString`] one of up to 512.
     pub fn read_string(&mut self, slot: Slot) -> Result<String, Fault> {
         let string = self.base.slot(slot)?.word();
         self.text(string)
@@ -292,7 +292,7 @@ impl Host<'_> {
     ///
     /// Fails with [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the load. After [`Fault::OutOfMemory`] the
     /// host must end the step. Fails with [`Fault::WrongType`] if `co` is no coroutine. Inside a
-    /// [`HostFunction`](crate::host::HostFunction), it fails as [`Host::resume`] does.
+    /// [host function](crate::host::HostCall), it fails as [`Host::resume`] does.
     pub fn load(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root], co: &Root) -> Result<Loaded, Fault> {
         self.check_free(co)?;
         if self.is_suspended(co)? {
@@ -387,9 +387,13 @@ impl Host<'_> {
 
     /// Returns the text of `string`, or [`Fault::WrongType`] if it is no string.
     fn text(&mut self, string: Word) -> Result<String, Fault> {
-        if let Some(text) = self.base.value(string)?.text()? {
+        if let Some(text) = string.short_text()? {
             return Ok(text.to_string());
         }
+        if let Some(flat) = self.base.value(string)?.view_cells::<objects::FlatString>()? {
+            return Ok(flat.text()?.to_string());
+        }
+        // The runtime keeps a longer text outside the arena.
         let len = self.base.call_status(Export::StringToScratch, &[string.bits()])?;
         Ok(std::str::from_utf8(self.base.scratch(len)?).map_err(|_| Fault::Malformed)?.to_string())
     }

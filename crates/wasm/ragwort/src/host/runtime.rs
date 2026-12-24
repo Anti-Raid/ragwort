@@ -7,7 +7,7 @@ use ragwort_wasm_engine::{Access, Engine, EngineError};
 
 use crate::host::base::{Addresses, BaseHost, Export, RootSlot, Slot};
 use crate::host::code::Code;
-use crate::host::{Fault, Functions, Host, HostFunction, Roots};
+use crate::host::{Fault, Host, HostFunctions, Roots};
 
 /// The number of root slots that a runtime starts with. The table grows when they are all taken.
 const ROOTS: u32 = 64;
@@ -50,12 +50,12 @@ impl<E: Engine> Runtime<E> {
     /// Instantiates `module`, the compiled runtime (`ragwort_wasm_gc.wasm`), and starts an arena of `heap` bytes in it. One
     /// compiled module can start any number of runtimes.
     ///
-    /// Scripts can call the functions of every table in `functions` with `rg/host`. See [`HostFunction`].
+    /// Scripts can call `functions` with `rg/host`. See [`HostCall`](crate::host::HostCall).
     ///
     /// Fails with [`EngineError::Stamp`] if the runtime has another memory layout than the one this crate was built for, and with
     /// [`EngineError::HostName`] if two functions have the same name.
-    pub fn start(engine: &E, module: &E::Module, heap: u32, functions: &[&'static [HostFunction]]) -> Result<Self, EngineError> {
-        let code = Rc::new(Code::new(Roots::new(RootSlot::new(0)), Functions::new(functions)));
+    pub fn start(engine: &E, module: &E::Module, heap: u32, functions: &HostFunctions) -> Result<Self, EngineError> {
+        let code = Rc::new(Code::new(Roots::new(RootSlot::new(0)), functions.clone()));
         let imports: Rc<Code<E>> = Rc::clone(&code);
         let mut instance = engine.instantiate(module, imports)?;
         let mut results = [0];
@@ -75,12 +75,13 @@ impl<E: Engine> Runtime<E> {
         let mut step = runtime.step().map_err(|_| EngineError::Start(-1))?;
         code.functions().declare(&mut step.host().map_err(|_| EngineError::Start(-1))?)?;
         drop(step);
+        code.functions().link::<E>(&mut runtime.instance)?;
         Ok(runtime)
     }
 
     /// Starts a step, which lasts until the returned [`Step`] is dropped. Objects never move inside a step.
     pub fn step(&mut self) -> Result<Step<'_, E>, Fault> {
-        let mut host = BaseHost::new(&mut self.instance, self.addresses);
+        let mut host = BaseHost::new(&mut self.instance, &self.addresses);
         self.code.externals().clear(&mut host)?;
         host.call_status(Export::BeginStep, &[])?;
         let bottom = host.stack_top()?;
@@ -90,7 +91,7 @@ impl<E: Engine> Runtime<E> {
     /// Runs a full collection. The values of dropped [`Root`](crate::host::Root)s are freed too. Drops the values
     /// whose externals were collected.
     pub fn collect(&mut self) -> Result<(), Fault> {
-        let mut host = Host::new(BaseHost::new(&mut self.instance, self.addresses), self.code.roots(), self.code.externals())?;
+        let mut host = Host::new(BaseHost::new(&mut self.instance, &self.addresses), self.code.roots(), self.code.externals())?;
         host.base_mut().call_status(Export::Collect, &[])?;
         host.clear_externals()
     }
@@ -117,7 +118,7 @@ impl<E: Engine> Step<'_, E> {
     /// Returns the host's operations on the runtime. What one `Host` pushed is still there for the next one.
     pub fn host(&mut self) -> Result<Host<'_>, Fault> {
         let Runtime { instance, addresses, code } = &mut *self.runtime;
-        Host::new(BaseHost::new(instance, *addresses), code.roots(), code.externals())
+        Host::new(BaseHost::new(instance, addresses), code.roots(), code.externals())
     }
 
     /// Returns the engine's instance, for exports that [`BaseHost`] does not cover.
@@ -126,7 +127,7 @@ impl<E: Engine> Step<'_, E> {
     }
 
     fn base(&mut self) -> BaseHost<'_> {
-        BaseHost::new(&mut self.runtime.instance, self.runtime.addresses)
+        BaseHost::new(&mut self.runtime.instance, &self.runtime.addresses)
     }
 }
 

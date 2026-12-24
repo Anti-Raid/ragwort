@@ -7,7 +7,8 @@
 //! - [`Root`] keeps a value alive across steps. [`Roots`] tracks which root slots of a runtime are taken.
 //! - [`Shape`] is the keys of tables that a host makes many of.
 //! - [`Host::push_external`] gives a program a token for a value of the host. [`Externals`] holds those values for a runtime.
-//! - [`HostFunction`] is a Rust function that a program calls.
+//! - [`HostFunctions`] are the Rust functions that programs call. [`HostCall`] is one call.
+//! - [`modules`] has the sources of Scheme's libraries.
 
 use ragwort_wasm_engine::layout::{PAIR_HEAD_OFFSET, PAIR_TAIL_OFFSET, VALUE_NULL};
 
@@ -21,6 +22,7 @@ mod fault;
 mod functions;
 mod immediate;
 mod load;
+pub mod modules;
 mod numbers;
 mod options;
 mod held;
@@ -71,10 +73,11 @@ mod values;
 mod vm_recorded;
 
 pub use code::Code;
+pub use code::call::{HostCall, Values};
 pub use coroutines::{MAX_NESTED_RUNS, Raised, Resumed};
 pub use errors::{ErrorKind, TraceCall};
 pub use fault::Fault;
-pub use functions::{Args, Arity, Failure, Functions, HostFlags, HostFunction, Reply};
+pub use functions::{Args, Arity, Defined, Failure, HostFlags, HostFunctions, Reply};
 pub use immediate::Immediate;
 pub use load::{LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
@@ -145,13 +148,15 @@ pub struct Host<'a> {
 impl<'a> Host<'a> {
     /// Creates a `Host` over `base`, and clears the dropped roots: see [`Host::clear_roots`]. `roots` and `externals` must be the
     /// ones of the runtime of `base`.
+    #[inline]
     pub fn new(base: BaseHost<'a>, roots: &'a Roots, externals: &'a Externals) -> Result<Self, Fault> {
         let mut host = Self { base, roots, externals, runs: 0 };
         host.clear_roots()?;
         Ok(host)
     }
 
-    /// Returns this host for a [`HostFunction`] that code calls, with `runs` runs of code under way.
+    /// Returns this host for a host function that code calls, with `runs` runs of code under way.
+    #[inline]
     pub fn inside(self, runs: u32) -> Self {
         Self { runs, ..self }
     }
@@ -269,6 +274,7 @@ impl<'a> Host<'a> {
     }
 
     /// Clears the root slots of all dropped [`Root`]s, so that the next collection can free their values.
+    #[inline]
     pub fn clear_roots(&mut self) -> Result<(), Fault> {
         while let Some(slot) = self.roots.dropped() {
             self.base.set_root(slot, Word::from_bits(VALUE_NULL))?;

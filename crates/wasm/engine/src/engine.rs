@@ -4,7 +4,7 @@
 use std::fmt;
 use std::rc::Rc;
 
-use crate::imports::Imports;
+use crate::imports::HostCallbacks;
 
 /// The module that compiled code and the support module import the runtime's exports and memory from. See
 /// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
@@ -25,6 +25,11 @@ pub trait Engine: Sized + 'static {
 
     /// Returns `instance` as compiled code is linked and called through.
     fn cx(instance: &mut Self::Instance) -> Self::Cx<'_>;
+
+    /// Defines the import `ragwort.host` / `name` of `arity` parameters, [`MAX_FLAT_HOST`](crate::MAX_FLAT_HOST) or fewer, for the modules
+    /// that are linked to `instance` later. It calls [`HostCallbacks::host_import`] with `number`. A module that imports another name, or
+    /// one with another number of parameters, does not link.
+    fn define(instance: &mut Self::Instance, name: &str, arity: u32, number: u32) -> Result<(), EngineError>;
 
     /// Compiles a module.
     fn load(&self, bytes: &[u8]) -> Result<Self::Module, EngineError>;
@@ -75,9 +80,8 @@ pub trait Engine: Sized + 'static {
         Err(EngineError::Module("this engine compiles nothing ahead of time".to_string()))
     }
 
-    /// Instantiates the runtime module with the host's `imports`. Modules that are linked to it later get the same ones, which
-    /// include `ragwort.host` / `<name>` for each of [`Imports::typed`].
-    fn instantiate(&self, runtime: &Self::Module, imports: Rc<dyn Imports<Self>>) -> Result<Self::Instance, EngineError>;
+    /// Instantiates the runtime module with the host's `callbacks`. Modules that are linked to it later get the same ones.
+    fn instantiate(&self, runtime: &Self::Module, callbacks: Rc<dyn HostCallbacks<Self>>) -> Result<Self::Instance, EngineError>;
 
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;

@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use ragwort_wasm_engine::layout::{HOST_STATUS_FAULT, HOST_STATUS_RAISE, HOST_STATUS_VALUE, VALUE_NULL};
 
-use crate::host::code::call::Call;
-use crate::host::support::{FUEL, Loader, start};
+use crate::host::base::{Kind, objects};
+use crate::host::code::call::Caller;
+use crate::host::support::{FUEL, Loader, stack, start};
 use crate::host::{Loaded, PrintMode, Resumed};
 
 use super::*;
@@ -116,47 +117,47 @@ fn panics(_host: &mut Host<'_>, _args: Args) -> Result<Reply, Failure> {
 
 /// Adds its second argument to the counter that is its first.
 fn count(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-    let counter = host.read_external::<Cell<i64>>(args.at(0)?)?;
+    let counter = host.read_external::<Rc<Cell<i64>>>(args.at(0)?)?;
     counter.set(counter.get() + host.read_integer(args.at(1)?)?);
     Ok(Reply::Value(host.push_integer(counter.get())?))
 }
 
-static ALL: &[HostFunction] = &[
-    HostFunction::new("list0", Arity::Exactly(0), list),
-    HostFunction::new("list1", Arity::Exactly(1), list),
-    HostFunction::new("list3", Arity::Exactly(3), list),
-    HostFunction::new("list8", Arity::Exactly(8), list),
-    HostFunction::new("list9", Arity::Exactly(9), list),
-    HostFunction::new("some", Arity::Range { min: 1, max: 3 }, list),
+fn all(functions: &mut HostFunctions) {
+    functions.define("list0", Arity::Exactly(0), stack(list));
+    functions.define("list1", Arity::Exactly(1), stack(list));
+    functions.define("list3", Arity::Exactly(3), stack(list));
+    functions.define("list8", Arity::Exactly(8), stack(list));
+    functions.define("list9", Arity::Exactly(9), stack(list));
+    functions.define("some", Arity::Range { min: 1, max: 3 }, stack(list));
     // A script can still call the primitive of this name.
-    HostFunction::new("car", Arity::AtLeast(0), list),
-];
-static MORE: &[HostFunction] = &[
-    HostFunction::new("bytes", Arity::Exactly(1), bytes),
-    HostFunction::new("bytes/any", Arity::AtLeast(1), bytes),
-    HostFunction::new("immediate", Arity::Exactly(1), immediate),
-    HostFunction::new("immediate/any", Arity::AtLeast(1), immediate),
-    HostFunction::new("past-the-end", Arity::Exactly(0), past_the_end),
-    HostFunction::new("refuse", Arity::Exactly(1), refuse),
-    HostFunction::new("throw", Arity::Exactly(1), throw),
-    HostFunction::new("throw/any", Arity::AtLeast(1), throw),
-    HostFunction::new("end-run", Arity::Exactly(1), end_run),
-    HostFunction::new("end-run/any", Arity::AtLeast(1), end_run),
-    HostFunction::new("call", Arity::Exactly(2), call),
-    HostFunction::new("depth", Arity::Exactly(1), depth),
-    HostFunction::new("call/any", Arity::AtLeast(1), call),
-    HostFunction::new("collecting", Arity::Exactly(1), collecting),
-    HostFunction::new("collecting/any", Arity::AtLeast(1), collecting),
-    HostFunction::new("messy", Arity::Exactly(1), messy),
-    HostFunction::new("messy/any", Arity::AtLeast(1), messy),
-    HostFunction::new("work", Arity::Exactly(1), work),
-    HostFunction::new("panics", Arity::Exactly(0), panics),
-    HostFunction::new("count", Arity::Exactly(2), count),
-    HostFunction::new("count/unused", Arity::Exactly(2), count).with_flags(HostFlags::DISCARD),
-];
+    functions.define("car", Arity::AtLeast(0), stack(list));
+}
+fn more(functions: &mut HostFunctions) {
+    functions.define("bytes", Arity::Exactly(1), stack(bytes));
+    functions.define("bytes/any", Arity::AtLeast(1), stack(bytes));
+    functions.define("immediate", Arity::Exactly(1), stack(immediate));
+    functions.define("immediate/any", Arity::AtLeast(1), stack(immediate));
+    functions.define("past-the-end", Arity::Exactly(0), stack(past_the_end));
+    functions.define("refuse", Arity::Exactly(1), stack(refuse));
+    functions.define("throw", Arity::Exactly(1), stack(throw));
+    functions.define("throw/any", Arity::AtLeast(1), stack(throw));
+    functions.define("end-run", Arity::Exactly(1), stack(end_run));
+    functions.define("end-run/any", Arity::AtLeast(1), stack(end_run));
+    functions.define("call", Arity::Exactly(2), stack(call));
+    functions.define("depth", Arity::Exactly(1), stack(depth));
+    functions.define("call/any", Arity::AtLeast(1), stack(call));
+    functions.define("collecting", Arity::Exactly(1), stack(collecting));
+    functions.define("collecting/any", Arity::AtLeast(1), stack(collecting));
+    functions.define("messy", Arity::Exactly(1), stack(messy));
+    functions.define("messy/any", Arity::AtLeast(1), stack(messy));
+    functions.define("work", Arity::Exactly(1), stack(work));
+    functions.define("panics", Arity::Exactly(0), stack(panics));
+    functions.define("count", Arity::Exactly(2), stack(count));
+    functions.define("count/unused", Arity::Exactly(2), stack(count)).flags(HostFlags::DISCARD);
+}
 
 fn loader() -> Loader {
-    let mut loader = Loader::over(start(HEAP, &[ALL, MORE]).expect("the runtime starts"));
+    let mut loader = Loader::over(start(HEAP, &[all, more]).expect("the runtime starts"));
     loader.add_scheme();
     loader
 }
@@ -235,7 +236,7 @@ fn a_call_that_cannot_work_does_not_compile() {
 
 #[test]
 fn two_functions_cannot_share_a_name() {
-    let refused = start(HEAP, &[ALL, MORE, ALL]).err();
+    let refused = start(HEAP, &[all, more, all]).err();
     assert!(matches!(refused, Some(EngineError::HostName("list0"))), "{refused:?}");
 }
 
@@ -357,10 +358,25 @@ fn a_function_spends_work() {
     assert_eq!(loader.load_with("main", &[("main", source)], &[], 1 << 20).err(), Some(Fault::OutOfFuel));
 }
 
+/// Runs the function `name` as its import does, and returns the import's results.
+fn by_import(host: &mut Host<'_>, functions: &HostFunctions, name: &str, args: &[u64]) -> (i32, i64) {
+    let number = functions.all.iter().position(|defined| defined.name == name).unwrap() as u32;
+    let mut caller = Caller::new(host.base.reborrow(), host.roots, host.externals, 0);
+    caller.import(args, number, functions.get(number).unwrap())
+}
+
+/// Runs the function `name` as `ragwort.host_call` does, on the arguments `args`, and returns the status.
+fn by_stack(host: &mut Host<'_>, functions: &HostFunctions, name: &str, args: Args) -> i32 {
+    let number = functions.all.iter().position(|defined| defined.name == name).unwrap() as u32;
+    let mut caller = Caller::new(host.base.reborrow(), host.roots, host.externals, 0);
+    caller.on_stack(args, number, functions.get(number).unwrap())
+}
+
 /// The compiled code around a call spends work too, so this runs the functions as an import does.
 #[test]
 fn a_call_costs_one_unit_and_leaves_nothing_on_the_stack() {
-    let functions = Functions::new(&[MORE]);
+    let mut functions = HostFunctions::new();
+    more(&mut functions);
     let mut loader = loader();
     let mut step = loader.runtime.step().unwrap();
     let mut host = step.host().unwrap();
@@ -368,29 +384,191 @@ fn a_call_costs_one_unit_and_leaves_nothing_on_the_stack() {
     let void = host.push_void().unwrap();
     let top = host.base().stack_top().unwrap();
     let word = host.base().slot(void).unwrap().word();
-    let past = MORE.iter().position(|function| function.name == "past-the-end").unwrap() as u32;
-    let throw = MORE.iter().position(|function| function.name == "throw").unwrap() as u32;
-    let end_run = MORE.iter().position(|function| function.name == "end-run").unwrap() as u32;
-    let immediate = MORE.iter().position(|function| function.name == "immediate").unwrap() as u32;
-    let raised = Call { functions: &functions, number: throw }.typed(&mut host, &[word.bits()]).results();
+    let raised = by_import(&mut host, &functions, "throw", &[word.bits()]);
     assert_eq!(raised, (HOST_STATUS_RAISE, word.bits() as i64));
     assert_eq!(host.base().work_left(), Ok(left - 1));
     assert_eq!(host.base().stack_top(), Ok(top));
     // The answer of the other import takes the place of its arguments.
-    assert_eq!(Call { functions: &functions, number: throw }.on_stack(&mut host, void, 1), HOST_STATUS_RAISE);
+    assert_eq!(by_stack(&mut host, &functions, "throw", Args::new(void, 1)), HOST_STATUS_RAISE);
     assert_eq!(host.base().slot(void).unwrap().word().bits(), word.bits());
     assert_eq!(host.base().stack_top(), Ok(void.above(1)));
-    // Compiled code lowers the stack after a typed import by itself, so only the host sees what a call leaves there.
-    let returned = Call { functions: &functions, number: immediate }.typed(&mut host, &[Word::from_u32(0).bits()]).results();
+    // Compiled code lowers the stack after a typed import by itself, so a call may leave slots there.
+    let returned = by_import(&mut host, &functions, "immediate", &[Word::from_u32(0).bits()]);
     assert_eq!(returned, (HOST_STATUS_VALUE, word.bits() as i64));
-    assert_eq!(host.base().stack_top(), Ok(void.above(1)));
-    let ended = Call { functions: &functions, number: end_run }.typed(&mut host, &[Word::from_u32(0).bits()]).results();
+    host.base_mut().pop_to(void.above(1)).unwrap();
+    let ended = by_import(&mut host, &functions, "end-run", &[Word::from_u32(0).bits()]);
     assert_eq!(ended, (HOST_STATUS_FAULT, 0));
     assert_eq!(host.base().stack_top(), Ok(void.above(1)));
     host.spend_work(host.base().work_left().unwrap()).unwrap();
     assert_eq!(host.base().work_left(), Ok(0));
-    assert_eq!(Call { functions: &functions, number: past }.typed(&mut host, &[]).results(), (HOST_STATUS_FAULT, 0));
+    assert_eq!(by_import(&mut host, &functions, "past-the-end", &[]), (HOST_STATUS_FAULT, 0));
     assert_eq!(host.base().last_status(), Ok(-(ErrorKind::OutOfFuel as i32 + 2)));
+}
+
+/// Functions that read their arguments where compiled code passed them.
+fn direct(functions: &mut HostFunctions) {
+    functions.define("digits", Arity::Exactly(3), digits);
+    functions.define("digits/any", Arity::AtLeast(0), digits);
+    functions.define("bytes-of", Arity::Exactly(1), |mut call| {
+        match call.values()?.at(0)?.view_cells::<objects::FlatString>()? {
+            Some(string) => Ok(Reply::Immediate(Immediate::from(string.text()?.len() as u32))),
+            None => Err(Fault::WrongType.into()),
+        }
+    });
+    functions.define("add", Arity::Exactly(1), |mut call| {
+        let externals = call.externals();
+        let counter: Rc<Cell<i64>> = externals.find(call.values()?.at(0)?)?;
+        counter.set(counter.get() + 1);
+        Ok(Reply::Immediate(Immediate::VOID))
+    });
+    functions.define("nothing", Arity::Exactly(0), |_call| Ok(Reply::Immediate(Immediate::VOID)));
+    functions.define("both", Arity::Exactly(2), both);
+    functions.define("both/any", Arity::AtLeast(0), both);
+    functions.define("next", Arity::Exactly(1), next);
+    functions.define("next/any", Arity::AtLeast(0), next);
+    functions.define("host-only", Arity::Exactly(1), |call| {
+        call.host()?.push_integer(5)?;
+        Ok(Reply::Immediate(Immediate::VOID))
+    });
+}
+
+/// `(digits 1 2 3)`: 123.
+fn digits(mut call: HostCall<'_>) -> Result<Reply, Failure> {
+    let mut number = 0;
+    let digits = call.values()?;
+    for index in 0..digits.len() {
+        number = 10 * number + digits.at(index)?.word().as_fixnum().ok_or(Fault::WrongType)?;
+    }
+    Ok(Reply::Immediate(Immediate::integer(number).ok_or(Fault::OutOfRange)?))
+}
+
+/// `(both a b)`: returns `(kind a b)` after it read its arguments in place and then pushed them.
+fn both(mut call: HostCall<'_>) -> Result<Reply, Failure> {
+    let values = call.values()?;
+    assert_eq!((values.len(), values.at(2).err()), (2, Some(Fault::OutOfRange)));
+    let is_string = values.at(0)?.kind() == Kind::String;
+    let words = [values.at(0)?.word(), values.at(1)?.word()];
+    let (mut host, args) = call.push_args()?;
+    for (index, word) in (0..).zip(words) {
+        assert_eq!(host.base().slot(args.at(index)?)?.word(), word);
+    }
+    let end = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;
+    let second = host.push_cons(args.at(1)?, end)?;
+    let first = host.push_cons(args.at(0)?, second)?;
+    let kind = host.push_boolean(is_string)?;
+    Ok(Reply::Value(host.push_cons(kind, first)?))
+}
+
+/// `(next n)`: returns `(n + 1)`, and pushes values but not its argument.
+fn next(mut call: HostCall<'_>) -> Result<Reply, Failure> {
+    let number = call.values()?.at(0)?.word().as_fixnum().ok_or(Fault::WrongType)?;
+    let mut host = call.host()?;
+    host.push_integer(0)?;
+    let number = host.push_integer(number + 1)?;
+    let end = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;
+    Ok(Reply::Value(host.push_cons(number, end)?))
+}
+
+#[test]
+fn a_function_reads_its_arguments_with_and_without_the_stack() {
+    let mut loader = Loader::over(start(HEAP, &[direct]).expect("the runtime starts"));
+    loader.add_scheme();
+    for name in ["digits", "digits/any"] {
+        assert_eq!(loader.shows(&format!("(rg/host {name} 1 2 3)")), "123");
+        let report = loader.raises(&format!("(rg/host {name} 1 'two 3)"));
+        assert!(report.starts_with(&format!("error: {name}: wrong type of argument")), "{report}");
+    }
+    assert_eq!(loader.shows("(rg/host digits/any)"), "0");
+    assert_eq!(loader.shows("(rg/host digits/any 1 2 3 4 5 6 7 8 9 0)"), "1234567890");
+    for name in ["both", "both/any"] {
+        assert_eq!(loader.shows(&format!("(rg/host {name} \"a longer text\" 2)")), "(#t \"a longer text\" 2)");
+        assert_eq!(loader.shows(&format!("(rg/host {name} 1 '(2))")), "(#f 1 (2))");
+    }
+    for name in ["next", "next/any"] {
+        assert_eq!(loader.shows(&format!("(rg/host {name} 41)")), "(42)");
+    }
+    assert_eq!(loader.shows("(rg/host bytes-of (string-append \"twelve\" \" bytes\"))"), "12");
+}
+
+/// A function that takes no host leaves the stack alone, and one without work left does not run.
+#[test]
+fn arguments_that_are_read_in_place_are_not_pushed() {
+    let mut functions = HostFunctions::new();
+    direct(&mut functions);
+    let mut loader = loader();
+    let mut step = loader.runtime.step().unwrap();
+    let mut host = step.host().unwrap();
+    let counter = Rc::new(Cell::new(0_i64));
+    let external = host.push_external(Rc::clone(&counter)).unwrap();
+    let external = host.base().slot(external).unwrap().word().bits();
+    let (left, top) = (host.base().work_left().unwrap(), host.base().stack_top().unwrap());
+    let digits = [1, 2, 3].map(|digit| Word::from_u32(digit).bits());
+    assert_eq!(by_import(&mut host, &functions, "digits", &digits), (HOST_STATUS_VALUE, Word::from_u32(123).bits() as i64));
+    assert_eq!(by_import(&mut host, &functions, "add", &[external]).0, HOST_STATUS_VALUE);
+    assert_eq!(by_import(&mut host, &functions, "nothing", &[]).0, HOST_STATUS_VALUE);
+    assert_eq!((host.base().work_left().unwrap(), host.base().stack_top().unwrap()), (left - 3, top));
+    // Each of them spends one unit too, whether or not it read its arguments first.
+    for (name, spent) in [("both", 4), ("next", 5), ("host-only", 6)] {
+        let args = &digits[..1 + usize::from(name == "both")];
+        assert_eq!(by_import(&mut host, &functions, name, args).0, HOST_STATUS_VALUE, "{name}");
+        assert_eq!(host.base().work_left().unwrap(), left - spent, "{name}");
+        host.base_mut().pop_to(top).unwrap();
+    }
+    assert_eq!(by_import(&mut host, &functions, "add", &digits[..1]).0, HOST_STATUS_RAISE);
+    assert_eq!(host.base().stack_top().unwrap(), top);
+    host.spend_work(host.base().work_left().unwrap()).unwrap();
+    for (name, args) in [("add", [external].as_slice()), ("nothing", &[]), ("both", &digits[..2]), ("host-only", &digits[..1])] {
+        assert_eq!(by_import(&mut host, &functions, name, args), (HOST_STATUS_FAULT, 0), "{name}");
+    }
+    assert_eq!((counter.get(), host.base().stack_top().unwrap()), (1, top));
+}
+
+/// A function that replies with an immediate leaves what it pushed on the stack, and the code that called it takes it off.
+#[test]
+fn what_a_function_leaves_on_the_stack_goes_with_its_call() {
+    fn leaving(functions: &mut HostFunctions) {
+        functions.define("leave", Arity::Exactly(1), |call| {
+            let (mut host, _) = call.push_args()?;
+            for number in 0..100 {
+                host.push_integer(number)?;
+            }
+            Ok(Reply::Immediate(Immediate::from(7)))
+        });
+    }
+    let mut loader = Loader::over(start(HEAP, &[leaving]).expect("the runtime starts"));
+    loader.add_scheme();
+    // Were the slots to stay, a loop would need 80 MB of stack.
+    for call in ["(rg/host leave i)", "(tail i)", "(guard (e (#t e)) (rg/host leave i))", "(guard (e (#t 7)) (rg/host leave i) (raise i))"] {
+        let source = format!(
+            "(define (tail i) (rg/host leave i))
+             (define (go i sum) (if (< i 100000) (go (+ i 1) (+ sum {call})) sum))
+             (define (among a) (list a {call_with} a (call-with-values (lambda () (values a {call_with} a)) list)))
+             (list (go 0 0) (among 'a))",
+            call_with = call.replace(" i)", " 1)"),
+        );
+        assert_eq!(loader.shows(&source), "(700000 (a 7 a (a 7 a)))", "{call}");
+    }
+    let source = "(define (each) (let loop ((i 0)) (if (< i 100000) (begin (co/yield (rg/host leave i)) (loop (+ i 1))) (rg/host leave i))))
+        (define co (make-coroutine each))
+        (let loop ((i 0) (sum 0)) (if (< i 100001) (loop (+ i 1) (+ sum (co/resume co))) (list sum (co/status co))))";
+    assert_eq!(loader.shows(source), "(700007 dead)");
+    let source = "(define k #f) (define count 0)
+        (define (again) (+ 1 (call/cc (lambda (c) (set! k c) (rg/host leave 0)))))
+        (let ((n (again))) (set! count (+ count 1)) (if (< count 3) (k (rg/host leave 0)) (list n count)))";
+    assert_eq!(loader.shows(source), "(8 3)");
+    // The same from the host, whose own slots stay where they are.
+    let module = loader.add("bot", "(require scheme) (provide on) (define (on i) (rg/host leave i))");
+    let mut step = loader.runtime.step().unwrap();
+    let mut host = step.host().unwrap();
+    let co = host.new_coroutine().unwrap();
+    let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
+    let number = host.push_integer(5).unwrap();
+    let top = host.base().stack_top().unwrap();
+    for _ in 0..3 {
+        assert!(matches!(host.run_on(&co, on, &[number]).unwrap(), Resumed::Returned(_)));
+        assert_eq!(host.base().stack_top().unwrap(), top);
+    }
+    assert_eq!(host.read_integer(number), Ok(5));
 }
 
 #[test]
@@ -457,18 +635,17 @@ fn a_macro_calls_a_function() {
 /// More functions than a stack segment has room for.
 #[test]
 fn a_runtime_takes_many_functions() {
-    let mut functions = Vec::new();
-    for number in 0..3_000 {
-        let name: &'static str = Box::leak(format!("function/{number}").into_boxed_str());
-        functions.push(HostFunction::new(name, Arity::Exactly(1), list));
+    fn many(functions: &mut HostFunctions) {
+        for number in 0..3_000 {
+            let name: &'static str = Box::leak(format!("function/{number}").into_boxed_str());
+            functions.define(name, Arity::Exactly(1), stack(list));
+        }
     }
-    let table: &'static [HostFunction] = Box::leak(functions.into_boxed_slice());
-    let mut loader = Loader::over(start(HEAP, &[table]).expect("the runtime starts"));
+    let mut loader = Loader::over(start(HEAP, &[many]).expect("the runtime starts"));
     loader.add_scheme();
     assert_eq!(loader.shows("(cons (rg/host function/0 1) (rg/host function/2999 2))"), "((1) 2)");
 }
 
-/// The example of [`HostFunction`]: a table that names an outbox by an external.
 #[test]
 fn an_immediate_is_returned_without_a_slot() {
     let mut loader = loader();
@@ -479,16 +656,19 @@ fn an_immediate_is_returned_without_a_slot() {
     }
 }
 
+/// The example of [`HostCall`]: a function that names an outbox by an external.
 #[test]
 fn state_arrives_as_an_external() {
     fn send(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-        let outbox = host.read_external::<RefCell<Vec<String>>>(args.at(0)?)?;
+        let outbox = host.read_external::<Rc<RefCell<Vec<String>>>>(args.at(0)?)?;
         let text = host.read_string(args.at(1)?)?;
         outbox.borrow_mut().push(text);
         Ok(Reply::Value(host.push_void()?))
     }
-    static BOT: &[HostFunction] = &[HostFunction::new("send", Arity::Exactly(2), send)];
-    let mut loader = Loader::over(start(HEAP, &[BOT]).expect("the runtime starts"));
+    fn bot(functions: &mut HostFunctions) {
+        functions.define("send", Arity::Exactly(2), stack(send));
+    }
+    let mut loader = Loader::over(start(HEAP, &[bot]).expect("the runtime starts"));
     loader.add_scheme();
     let source = "(require scheme) (provide on) (define (on outbox name) (rg/host send outbox (string-append \"hi \" name)))";
     let module = loader.add("bot", source);

@@ -1,112 +1,21 @@
 //! Host functions: Rust functions that a script calls with `(rg/host name arg ...)`. See
 //! `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 
-use std::collections::HashSet;
+use std::rc::Rc;
 
 use ragwort_wasm_engine::layout::{
     HOST_ARITY_AT_LEAST, HOST_ARITY_EXACTLY, HOST_ARITY_RANGE, HOST_FLAG_DISCARD, HOST_FLAG_REORDER,
 };
-use ragwort_wasm_engine::{EngineError, MAX_FLAT_HOST, TypedImport};
+use ragwort_wasm_engine::{Engine, EngineError, MAX_FLAT_HOST};
 
 use crate::host::base::{Export, Slot, Word};
-use crate::host::{ErrorKind, Fault, Host, Immediate};
+use crate::host::{ErrorKind, Fault, Host, HostCall, Immediate};
 
 #[cfg(test)]
 #[path = "tests/functions.rs"]
 mod tests;
 
-/// A Rust function that a script calls by its name.
-///
-/// It is a plain `fn`, so one static table serves any number of runtimes. State arrives as an argument, as an external:
-///
-/// ```
-/// use std::cell::RefCell;
-///
-/// use ragwort::host::{Args, Arity, Failure, Host, HostFunction, Immediate, Reply};
-///
-/// /// The messages that a script sends.
-/// #[derive(Default)]
-/// struct Outbox(RefCell<Vec<String>>);
-///
-/// fn send(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-///     let outbox = host.read_external::<Outbox>(args.at(0)?)?;
-///     let text = host.read_string(args.at(1)?)?;
-///     if text.len() > 2000 {
-///         return Err(host.failure("message is too long", &[args.at(1)?])?);
-///     }
-///     outbox.0.borrow_mut().push(text);
-///     Ok(Reply::Immediate(Immediate::VOID))
-/// }
-///
-/// static BOT: &[HostFunction] = &[HostFunction::new("send", Arity::Exactly(2), send)];
-/// ```
-///
-/// A script calls it as `(rg/host send outbox "hello")`. `rg/host` is a form and not a procedure, so a library usually wraps it:
-///
-/// ```scheme
-/// (provide send)
-/// (define (send outbox text) (rg/host send outbox text))
-/// ```
-///
-/// [`Runtime::start`](crate::host::Runtime::start) takes the tables of functions. A call spends one unit of work.
-///
-/// The function can load and run code on another coroutine with [`Host::load`], [`Host::run_on`] and [`Host::resume`]. That code shares the
-/// fuel of the run that called the function. If it yields, the function gets the values, and can resume it later. On the coroutine that
-/// called the function, these fail with [`Fault::Busy`]: [`Reply::TailCall`] calls a script's procedure there, in the function's place,
-/// and [`Reply::Yield`] and [`Reply::HostYield`] suspend it.
-///
-/// ```
-/// use ragwort::host::{Args, Failure, Host, Immediate, Reply, Resumed};
-///
-/// /// `(rg/host try handler event)` returns what `(handler event)` returns, or the report of its error.
-/// fn try_handler(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-///     let co = host.new_coroutine()?;
-///     match host.run_on(&co, args.at(0)?, &[args.at(1)?])? {
-///         Resumed::Returned(values) => {
-///             let values = host.push_root(&values)?;
-///             match host.read_list(values)?.first() {
-///                 Some(value) => Ok(Reply::Value(host.push_root(value)?)),
-///                 None => Ok(Reply::Immediate(Immediate::VOID)),
-///             }
-///         }
-///         Resumed::Raised(raised) => {
-///             let message = host.render_raised(&raised)?;
-///             Ok(Reply::Value(host.push_string(&message)?))
-///         }
-///         Resumed::Yielded(_) | Resumed::HostYielded(_) => Err(host.failure("the handler yielded", &[])?),
-///     }
-/// }
-/// ```
-///
-/// The function cannot wait with that code, as a Rust function cannot be suspended. So if a function that the code calls replies with
-/// [`Reply::HostYield`], the values stop here, as [`Resumed::HostYielded`](crate::host::Resumed::HostYielded), and do not reach the host
-/// that runs the outer script. To let them pass, leave the call of the procedure to the script: in `(rg/host finish (handler event))`,
-/// the handler can wait, and `finish` gets its result.
-///
-/// A panic of the function goes on to whoever started the run. The runtime then refuses all later work.
-#[derive(Clone, Copy, Debug)]
-pub struct HostFunction {
-    /// The name that scripts call it by. No longer than 4,096 characters.
-    pub name: &'static str,
-    /// How many arguments it takes. A call with another number of arguments does not compile.
-    pub arity: Arity,
-    pub flags: HostFlags,
-    pub run: fn(&mut Host<'_>, Args) -> Result<Reply, Failure>,
-}
-
-impl HostFunction {
-    /// Returns the function `run` under the name `name`, with no flags.
-    pub const fn new(name: &'static str, arity: Arity, run: fn(&mut Host<'_>, Args) -> Result<Reply, Failure>) -> Self {
-        Self { name, arity, flags: HostFlags::empty(), run }
-    }
-
-    /// Returns this function with the flags `flags`.
-    pub const fn with_flags(self, flags: HostFlags) -> Self {
-        Self { flags, ..self }
-    }
-}
-
-/// How many arguments a [`HostFunction`] takes.
+/// How many arguments a host function takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arity {
     Exactly(u32),
@@ -127,7 +36,7 @@ impl Arity {
 }
 
 bitflags::bitflags! {
-    /// What the compiler may assume about the calls of a [`HostFunction`]. The runtime trusts these flags.
+    /// What the compiler may assume about the calls of a host function. The runtime trusts these flags.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct HostFlags: u32 {
         /// A call whose result is unused can be dropped, and its error with it.
@@ -137,7 +46,7 @@ bitflags::bitflags! {
     }
 }
 
-/// The arguments of a call of a [`HostFunction`]. They stay on the stack while the function runs, so whatever it calls, they stay
+/// The arguments of a call of a host function. They stay on the stack while the function runs, so whatever it calls, they stay
 /// valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Args {
@@ -149,6 +58,11 @@ impl Args {
     /// Returns the `count` arguments that start at `first`.
     pub const fn new(first: Slot, count: u32) -> Self {
         Self { first, count }
+    }
+
+    /// Returns the slot that the first argument has, or would have.
+    pub const fn first(self) -> Slot {
+        self.first
     }
 
     /// Returns the slot of argument `index`, from 0. Fails with [`Fault::OutOfRange`] if the call has fewer arguments.
@@ -169,7 +83,7 @@ impl Args {
     }
 }
 
-/// What a [`HostFunction`] returns. What it pushed is popped after that, so it does not have to clean up.
+/// What a host function returns. What it pushed is popped after that, so it does not have to clean up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
     /// The call returns the value at this slot.
@@ -177,10 +91,11 @@ pub enum Reply {
     /// The call returns this value. Faster than [`Reply::Value`], since the function pushes nothing:
     ///
     /// ```
-    /// use ragwort::host::{Args, Failure, Host, Immediate, Reply};
+    /// use ragwort::host::{Failure, HostCall, Immediate, Reply};
     ///
     /// /// `(rg/host blank? text)`
-    /// fn is_blank(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    /// fn is_blank(call: HostCall<'_>) -> Result<Reply, Failure> {
+    ///     let (mut host, args) = call.push_args()?;
     ///     let text = host.read_string(args.at(0)?)?;
     ///     Ok(Reply::Immediate(Immediate::from(text.trim().is_empty())))
     /// }
@@ -190,10 +105,11 @@ pub enum Reply {
     /// one on top, and the procedure is in the slot below them:
     ///
     /// ```
-    /// use ragwort::host::{Args, Failure, Host, Reply};
+    /// use ragwort::host::{Failure, HostCall, Reply};
     ///
     /// /// `(rg/host greet handler)` becomes `(handler "hello" 3)`.
-    /// fn greet(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    /// fn greet(call: HostCall<'_>) -> Result<Reply, Failure> {
+    ///     let (mut host, args) = call.push_args()?;
     ///     host.base_mut().push_slot(args.at(0)?)?;
     ///     host.push_string("hello")?;
     ///     host.push_integer(3)?;
@@ -207,12 +123,14 @@ pub enum Reply {
     ///
     /// ```
     /// use std::cell::RefCell;
+    /// use std::rc::Rc;
     ///
-    /// use ragwort::host::{Args, Failure, Host, Immediate, Reply};
+    /// use ragwort::host::{Failure, HostCall, Immediate, Reply};
     ///
     /// /// `(rg/host next-line lines)` yields the number of lines that are left and the next line.
-    /// fn next_line(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-    ///     let lines = host.read_external::<RefCell<Vec<String>>>(args.at(0)?)?;
+    /// fn next_line(call: HostCall<'_>) -> Result<Reply, Failure> {
+    ///     let (mut host, args) = call.push_args()?;
+    ///     let lines = host.read_external::<Rc<RefCell<Vec<String>>>>(args.at(0)?)?;
     ///     let Some(line) = lines.borrow_mut().pop() else { return Ok(Reply::Immediate(Immediate::from(false))) };
     ///     host.push_integer(lines.borrow().len() as i64)?;
     ///     host.push_string(&line)?;
@@ -228,16 +146,18 @@ pub enum Reply {
     ///
     /// ```
     /// use std::cell::RefCell;
+    /// use std::rc::Rc;
     ///
-    /// use ragwort::host::{Args, Failure, Host, Reply};
+    /// use ragwort::host::{Failure, HostCall, Reply};
     ///
     /// /// The names of the users that scripts wait for.
     /// #[derive(Default)]
     /// struct Requests(RefCell<Vec<String>>);
     ///
     /// /// `(rg/host fetch-user requests name)` returns the user, once the host has it.
-    /// fn fetch_user(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-    ///     let requests = host.read_external::<Requests>(args.at(0)?)?;
+    /// fn fetch_user(call: HostCall<'_>) -> Result<Reply, Failure> {
+    ///     let (mut host, args) = call.push_args()?;
+    ///     let requests = host.read_external::<Rc<Requests>>(args.at(0)?)?;
     ///     let name = host.read_string(args.at(1)?)?;
     ///     let ticket = requests.0.borrow().len();
     ///     requests.0.borrow_mut().push(name);
@@ -251,7 +171,7 @@ pub enum Reply {
     HostYield { nargs: u32 },
 }
 
-/// Why a [`HostFunction`] failed.
+/// Why a host function failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// Raises an error object that names the function, such as `send: wrong type of argument`. A script's `guard` can catch every fault
@@ -269,60 +189,110 @@ impl From<Fault> for Failure {
 
 impl Host<'_> {
     /// Returns a failure that raises an error object with the message `message` and the values at `irritants`, as `error` does in a
-    /// script. May collect. Leaves values on the stack, so it is only for a [`HostFunction`] that returns the failure.
+    /// script. May collect. Leaves values on the stack, so it is only for a host function that returns the failure.
     pub fn failure(&mut self, message: &str, irritants: &[Slot]) -> Result<Failure, Fault> {
         Ok(Failure::Raise(self.new_error_above(ErrorKind::Error, Some(message), irritants, &[])?))
     }
 
     /// Spends `units` units of work, of which one unit of fuel has
-    /// [`WORK_PER_FUEL`](ragwort_wasm_engine::layout::WORK_PER_FUEL). A [`HostFunction`] calls it for work that grows with its arguments.
+    /// [`WORK_PER_FUEL`](ragwort_wasm_engine::layout::WORK_PER_FUEL). A host function calls it for work that grows with its arguments.
     /// Fails with [`Fault::OutOfFuel`] if fewer are left, and spends those.
     pub fn spend_work(&mut self, units: u64) -> Result<(), Fault> {
         self.base.spend_work(units)
     }
 }
 
-/// The host functions of one runtime. Each one's number is its position over all tables, in order.
-#[derive(Default)]
-pub struct Functions {
-    all: Vec<&'static HostFunction>,
-    /// The functions of a fixed number of arguments, which compiled code imports by name.
-    typed: Vec<TypedImport>,
-    /// The number of the function at each position of `typed`.
-    typed_numbers: Vec<u32>,
+/// The host functions that a runtime starts with. One set serves any number of runtimes.
+///
+/// ```
+/// use ragwort::host::{Arity, HostFunctions, Immediate, Reply};
+///
+/// fn functions() -> HostFunctions {
+///     let mut functions = HostFunctions::new();
+///     functions.define("void?", Arity::Exactly(1), |mut call| {
+///         let value = call.values()?.at(0)?;
+///         Ok(Reply::Immediate(Immediate::from(value.word() == Immediate::VOID.word())))
+///     });
+///     functions.define("log", Arity::AtLeast(1), |call| {
+///         let (mut host, args) = call.push_args()?;
+///         for index in 0..args.len() {
+///             println!("{}", host.read_string(args.at(index)?)?);
+///         }
+///         Ok(Reply::Immediate(Immediate::VOID))
+///     });
+///     functions
+/// }
+/// ```
+///
+/// A script calls the second one as `(rg/host log "hello")`. `rg/host` is a form and not a procedure, so a library usually wraps it:
+///
+/// ```scheme
+/// (provide log)
+/// (define (log text) (rg/host log text))
+/// ```
+///
+/// See [`HostCall`] for what a function can do.
+#[derive(Clone, Default)]
+pub struct HostFunctions {
+    /// Each function's number is its position.
+    all: Vec<Defined>,
 }
 
-impl Functions {
-    pub fn new(tables: &[&'static [HostFunction]]) -> Self {
-        let mut functions = Self::default();
-        // An engine refuses two imports of one name. The runtime refuses the functions then, and says which name it is.
-        let mut names = HashSet::new();
-        for function in tables.iter().copied().flatten() {
-            let first = names.insert(function.name);
-            if let Arity::Exactly(arity) = function.arity
-                && first
-                && arity <= MAX_FLAT_HOST
-            {
-                functions.typed.push(TypedImport { name: function.name.to_string(), arity });
-                functions.typed_numbers.push(functions.all.len() as u32);
-            }
-            functions.all.push(function);
-        }
-        functions
+/// A function of [`HostFunctions`].
+#[derive(Clone)]
+pub struct Defined {
+    name: &'static str,
+    arity: Arity,
+    flags: HostFlags,
+    run: Rc<Run>,
+}
+
+/// What runs a host function.
+pub type Run = dyn Fn(HostCall<'_>) -> Result<Reply, Failure>;
+
+impl Defined {
+    /// Gives the function the flags `flags`.
+    pub fn flags(&mut self, flags: HostFlags) {
+        self.flags = flags;
+    }
+}
+
+impl HostFunctions {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn typed(&self) -> &[TypedImport] {
-        &self.typed
-    }
-
-    /// Returns the number of the function at `position` of [`Functions::typed`].
-    pub fn typed_number(&self, position: usize) -> Option<u32> {
-        self.typed_numbers.get(position).copied()
+    /// Adds the function `run` as `name`, which has at most 4,096 characters. A call with a number of arguments that `arity` does not allow
+    /// does not compile.
+    ///
+    /// Compiled code passes the arguments of a function of [`Arity::Exactly`] [`MAX_FLAT_HOST`] or fewer as parameters. It pushes those of
+    /// any other one, which makes the calls slower.
+    pub fn define<F>(&mut self, name: &'static str, arity: Arity, run: F) -> &mut Defined
+    where
+        F: Fn(HostCall<'_>) -> Result<Reply, Failure> + 'static,
+    {
+        let position = self.all.len();
+        self.all.push(Defined { name, arity, flags: HostFlags::empty(), run: Rc::new(run) });
+        &mut self.all[position]
     }
 
     /// Returns the function of number `number`.
-    pub fn get(&self, number: u32) -> Option<&'static HostFunction> {
-        self.all.get(number as usize).copied()
+    #[inline]
+    pub fn get(&self, number: u32) -> Option<&Run> {
+        let defined = self.all.get(number as usize)?;
+        Some(&*defined.run)
+    }
+
+    /// Defines the imports of the functions in `instance`. Their names must be different, which [`HostFunctions::declare`] checks.
+    pub fn link<E: Engine>(&self, instance: &mut E::Instance) -> Result<(), EngineError> {
+        for (number, function) in (0..).zip(&self.all) {
+            if let Arity::Exactly(arity) = function.arity
+                && arity <= MAX_FLAT_HOST
+            {
+                E::define(instance, function.name, arity, number)?;
+            }
+        }
+        Ok(())
     }
 
     /// Declares the functions to the runtime of `host`, which must not have loaded anything. Leaves values on the stack.
@@ -339,7 +309,7 @@ impl Functions {
             return Ok(());
         }
         let clash = host.base.call(Export::HostClash, &[]).map_err(not_declared)? as i32;
-        match u32::try_from(clash).ok().and_then(|number| self.get(number)) {
+        match usize::try_from(clash).ok().and_then(|number| self.all.get(number)) {
             Some(function) => Err(EngineError::HostName(function.name)),
             None => Err(EngineError::Start(status.saturating_neg())),
         }

@@ -2,7 +2,7 @@
 
 use crate::host::Root;
 
-use super::nested::NESTED;
+use super::nested::nested;
 use super::*;
 
 /// Pushes the arguments again, above something that is not yielded.
@@ -33,19 +33,19 @@ fn too_many(_host: &mut Host<'_>, _args: Args) -> Result<Reply, Failure> {
     Ok(Reply::HostYield { nargs: 1 << 20 })
 }
 
-static YIELDS: &[HostFunction] = &[
-    HostFunction::new("ask", Arity::AtLeast(0), ask),
-    HostFunction::new("ask/0", Arity::Exactly(0), ask),
-    HostFunction::new("ask/1", Arity::Exactly(1), ask),
-    HostFunction::new("ask/3", Arity::Exactly(3), ask),
-    HostFunction::new("give", Arity::AtLeast(0), give),
-    HostFunction::new("give/0", Arity::Exactly(0), give),
-    HostFunction::new("give/1", Arity::Exactly(1), give),
-    HostFunction::new("give/3", Arity::Exactly(3), give),
-    HostFunction::new("ask-args", Arity::AtLeast(0), ask_args),
-    HostFunction::new("ask-args/3", Arity::Exactly(3), ask_args),
-    HostFunction::new("too-many", Arity::Exactly(0), too_many),
-];
+fn yields(functions: &mut HostFunctions) {
+    functions.define("ask", Arity::AtLeast(0), stack(ask));
+    functions.define("ask/0", Arity::Exactly(0), stack(ask));
+    functions.define("ask/1", Arity::Exactly(1), stack(ask));
+    functions.define("ask/3", Arity::Exactly(3), stack(ask));
+    functions.define("give", Arity::AtLeast(0), stack(give));
+    functions.define("give/0", Arity::Exactly(0), stack(give));
+    functions.define("give/1", Arity::Exactly(1), stack(give));
+    functions.define("give/3", Arity::Exactly(3), stack(give));
+    functions.define("ask-args", Arity::AtLeast(0), stack(ask_args));
+    functions.define("ask-args/3", Arity::Exactly(3), stack(ask_args));
+    functions.define("too-many", Arity::Exactly(0), stack(too_many));
+}
 
 /// A runtime with a coroutine that the host runs programs on, each call in a step of its own.
 struct Waits {
@@ -55,7 +55,7 @@ struct Waits {
 
 impl Waits {
     fn new() -> Self {
-        let mut loader = Loader::over(start(HEAP, &[YIELDS, NESTED, MORE]).expect("the runtime starts"));
+        let mut loader = Loader::over(start(HEAP, &[yields, nested, more]).expect("the runtime starts"));
         loader.add_scheme();
         let co = {
             let mut step = loader.runtime.step().unwrap();

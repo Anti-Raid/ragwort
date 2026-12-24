@@ -23,16 +23,16 @@ pub enum Fault {
     Immutable,
     /// The coroutine yielded and can still go on, so it is not free for a load. See [`Host::load`](crate::host::Host::load).
     Suspended,
-    /// The coroutine is running: a [`HostFunction`](crate::host::HostFunction) can run code on any coroutine but the one that called it
+    /// The coroutine is running: a [host function](crate::host::HostCall) can run code on any coroutine but the one that called it
     /// and those that wait for that one. Also the failure of an export that needs the runtime to itself, such as a collection.
     Busy,
-    /// Too many [`HostFunction`](crate::host::HostFunction)s run code inside each other: see
+    /// Too many [host function](crate::host::HostCall)s run code inside each other: see
     /// [`MAX_NESTED_RUNS`](crate::host::MAX_NESTED_RUNS).
     TooDeep,
 }
 
 impl Fault {
-    /// Returns the kind of the error object that a program gets for this failure of a [`HostFunction`](crate::host::HostFunction).
+    /// Returns the kind of the error object that a program gets for this failure of a [host function](crate::host::HostCall).
     pub const fn kind(self) -> ErrorKind {
         match self {
             Fault::Malformed => ErrorKind::Malformed,
@@ -45,7 +45,7 @@ impl Fault {
         }
     }
 
-    /// Returns whether this failure of a [`HostFunction`](crate::host::HostFunction) ends the run, so that no `guard` catches it.
+    /// Returns whether this failure of a [host function](crate::host::HostCall) ends the run, so that no `guard` catches it.
     pub const fn ends_run(self) -> bool {
         matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::OutOfFuel)
     }

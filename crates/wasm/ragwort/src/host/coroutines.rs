@@ -8,7 +8,7 @@ use ragwort_wasm_engine::layout::{
 use crate::host::base::{Export, Kind, Slot, Word, objects};
 use crate::host::{Fault, Host, Root};
 
-/// How deep [`HostFunction`](crate::host::HostFunction)s can run code inside each other. Every level uses native stack, and a runtime whose
+/// How deep [host function](crate::host::HostCall)s can run code inside each other. Every level uses native stack, and a runtime whose
 /// native stack overflows is broken.
 pub const MAX_NESTED_RUNS: u32 = 16;
 
@@ -53,7 +53,7 @@ impl Host<'_> {
         self.root_word(co)
     }
 
-    /// Checks that code can run on the coroutine `co` now. Inside a [`HostFunction`](crate::host::HostFunction), the coroutine that called
+    /// Checks that code can run on the coroutine `co` now. Inside a [host function](crate::host::HostCall), the coroutine that called
     /// it runs already, and so do those that wait for that one.
     pub fn check_free(&self, co: &Root) -> Result<(), Fault> {
         let state = self.read_root(co)?.view_cells::<objects::WasmCoroutine>()?.ok_or(Fault::WrongType)?.state();
@@ -85,7 +85,7 @@ impl Host<'_> {
     /// in a program. So does one that waits for the host inside another one: resume the outer one. Fails with
     /// [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the code. The coroutine is dead then.
     ///
-    /// Inside a [`HostFunction`](crate::host::HostFunction), fails with [`Fault::Busy`] if `co` is running, and with [`Fault::TooDeep`] past
+    /// Inside a [host function](crate::host::HostCall), fails with [`Fault::Busy`] if `co` is running, and with [`Fault::TooDeep`] past
     /// [`MAX_NESTED_RUNS`].
     pub fn resume(&mut self, co: &Root, values: &[&Root]) -> Result<Resumed, Fault> {
         self.check_free(co)?;
@@ -121,7 +121,7 @@ impl Host<'_> {
     /// If `co` had yielded, the `after` thunks of its `dynamic-wind`s run first, so a reset can use fuel and run any code of the
     /// program. Returns the value that such a thunk raised, if one did. The coroutine is reset all the same.
     ///
-    /// Fails with [`Fault::WrongType`] if `co` is no coroutine, or the main one. Inside a [`HostFunction`](crate::host::HostFunction), it
+    /// Fails with [`Fault::WrongType`] if `co` is no coroutine, or the main one. Inside a [host function](crate::host::HostCall), it
     /// fails as [`Host::resume`] does.
     pub fn reset(&mut self, co: &Root) -> Result<Option<Raised>, Fault> {
         self.check_free(co)?;

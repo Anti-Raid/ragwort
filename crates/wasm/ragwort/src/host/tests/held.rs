@@ -1,7 +1,8 @@
 use std::cell::Cell;
+use std::rc::Rc;
 
-use crate::host::support::{FUEL, Loader, runtime, start};
-use crate::host::{Args, Arity, Failure, HostFunction, Reply, Resumed, Root, Runtime};
+use crate::host::support::{FUEL, Loader, runtime, stack, start};
+use crate::host::{Args, Arity, Failure, HostFunctions, Reply, Resumed, Root, Runtime};
 
 use ragwort_wasm_wasmtime::Wasmtime;
 
@@ -38,11 +39,11 @@ fn an_external_gives_its_value_back() {
     let mut host = step.host().unwrap();
     let value = Rc::new(String::from("ada"));
     let slot = host.push_external(Rc::clone(&value)).unwrap();
-    assert!(Rc::ptr_eq(&host.read_external::<String>(slot).unwrap(), &value));
-    assert_eq!(host.read_external::<u32>(slot).err(), Some(Fault::WrongType));
+    assert!(Rc::ptr_eq(&host.read_external::<Rc<String>>(slot).unwrap(), &value));
+    assert_eq!(host.read_external::<Rc<u32>>(slot).err(), Some(Fault::WrongType));
     assert_eq!(host.read_external_id(slot), Err(Fault::WrongType));
     let void = host.push_void().unwrap();
-    assert_eq!(host.read_external::<String>(void).err(), Some(Fault::WrongType));
+    assert_eq!(host.read_external::<Rc<String>>(void).err(), Some(Fault::WrongType));
     assert_eq!(host.print(slot, crate::host::PrintMode::Write).unwrap(), "#<external>");
 }
 
@@ -54,7 +55,7 @@ fn an_external_id_holds_a_kind_and_a_number() {
     for (kind, number) in [(0, 0), (1, 0), (7, 12), ((1 << 14) - 1, u32::MAX)] {
         let slot = host.push_external_id(kind, number).unwrap();
         assert_eq!(host.read_external_id(slot), Ok((kind, number)));
-        assert_eq!(host.read_external::<String>(slot).err(), Some(Fault::WrongType));
+        assert_eq!(host.read_external::<Rc<String>>(slot).err(), Some(Fault::WrongType));
     }
     // The index 0 is in use, so only the kind is wrong.
     host.push_external(Rc::new(1_u32)).unwrap();
@@ -94,7 +95,7 @@ fn a_collection_drops_the_values_that_nothing_names() {
                 100 + position
             };
             let slot = host.push_root(root).unwrap();
-            assert_eq!(host.read_external::<Counted>(slot).unwrap().number, expected);
+            assert_eq!(host.read_external::<Rc<Counted>>(slot).unwrap().number, expected);
         }
     }
     drop(roots);
@@ -132,7 +133,7 @@ fn the_first_value_after_a_collection_stays() {
     assert!(host.base().has_room::<objects::External>(host.base().view().unwrap(), 0).unwrap());
     let slot = host.push_external(Rc::new(5_u8)).unwrap();
     host.clear_externals().unwrap();
-    assert_eq!(*host.read_external::<u8>(slot).unwrap(), 5);
+    assert_eq!(*host.read_external::<Rc<u8>>(slot).unwrap(), 5);
 }
 
 /// A loop that makes externals and forgets them keeps few of them, although the program itself allocates almost nothing.
@@ -161,7 +162,7 @@ fn a_size_in_the_heap_is_freed_to_make_room() {
     host.set_fuel(FUEL).unwrap();
     for number in 0..100 {
         let slot = host.push_external_sized(counted(number, &dropped), Size::Heap(1 << 20)).unwrap();
-        assert_eq!(host.read_external::<Counted>(slot).unwrap().number, number);
+        assert_eq!(host.read_external::<Rc<Counted>>(slot).unwrap().number, number);
         host.base_mut().pop_args(1).unwrap();
     }
     assert!(dropped.get() >= 92, "{} dropped", dropped.get());
@@ -269,7 +270,7 @@ fn a_program_holds_an_external_of_the_host() {
     let mut step = loader.runtime.step().unwrap();
     let mut host = step.host().unwrap();
     let kept = host.push_provided(&module, "kept").unwrap().unwrap();
-    assert_eq!(host.read_external::<Counted>(kept).unwrap().number, 5);
+    assert_eq!(host.read_external::<Rc<Counted>>(kept).unwrap().number, 5);
 }
 
 /// Puts `head` in front of the list at `list`, and leaves the new list in the place of the old one.
@@ -334,11 +335,13 @@ fn a_collection_that_marks_drops_no_value() {
 
 /// `(token counter)`: returns a new external whose value counts its drop in `counter`.
 fn token(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-    let counter = Rc::clone(&host.read_external::<Counted>(args.at(0)?)?.dropped);
+    let counter = Rc::clone(&host.read_external::<Rc<Counted>>(args.at(0)?)?.dropped);
     Ok(Reply::Value(host.push_external(counted(1, &counter))?))
 }
 
-static TOKENS: &[HostFunction] = &[HostFunction::new("token", Arity::Exactly(1), token)];
+fn tokens(functions: &mut HostFunctions) {
+    functions.define("token", Arity::Exactly(1), stack(token));
+}
 
 /// Externals that die young are dropped by minor collections, both inside a step and between steps. No full collection runs: that
 /// would drop the old external that nothing names any more. The stress runtime runs full ones all the time.
@@ -349,7 +352,7 @@ fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
 (provide churn)
 (define churn (lambda (counter n) (if (= n 0) #t (begin (rg/host token counter) (churn counter (- n 1))))))
 ";
-    let mut loader = Loader::over(start(32 << 20, &[TOKENS]).unwrap());
+    let mut loader = Loader::over(start(32 << 20, &[tokens]).unwrap());
     loader.add_scheme();
     let module = loader.add("churn", source);
     let (old, young) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
@@ -444,7 +447,7 @@ fn an_external_made_while_a_collection_marks_keeps_its_index() {
         let mut host = step.host().unwrap();
         for (number, root) in roots[1..].iter().enumerate() {
             let slot = host.push_root(root).unwrap();
-            assert_eq!(host.read_external::<Counted>(slot).unwrap().number, number);
+            assert_eq!(host.read_external::<Rc<Counted>>(slot).unwrap().number, number);
         }
     }
 }

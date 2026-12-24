@@ -9,7 +9,7 @@
 //!
 //! # What the script generates
 //!
-//! The script writes the file `prelude.rs` to the build's output folder, and `src/modules.rs` includes it. For a folder that holds
+//! The script writes the file `prelude.rs` to the build's output folder, and `src/host/modules.rs` includes it. For a folder that holds
 //! `list.rg` and `number.rg`, the file reads:
 //!
 //! ```text

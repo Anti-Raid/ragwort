@@ -36,7 +36,7 @@ The host gives bytes back with the same `against_heap`. A host that makes many e
 
 ### 4.9 Host calls
 
-A script calls a function of the host with `(rg/host name arg ...)`, where `name` is a fixed symbol. A name that the host did not declare is a compile error, `no host function named <name>`, and so is a number of arguments that the function does not take. Host calls have names of their own: a primitive of the same name, which `rg/intr` finds, does not get in the way. In Rust, `ragwort::host::HostFunction` is such a function.
+A script calls a function of the host with `(rg/host name arg ...)`, where `name` is a fixed symbol. A name that the host did not declare is a compile error, `no host function named <name>`, and so is a number of arguments that the function does not take. Host calls have names of their own: a primitive of the same name, which `rg/intr` finds, does not get in the way. In Rust, `ragwort::host::HostFunctions::define` adds such a function.
 
 Compiled code calls a host call through imports that the host defines:
 
@@ -45,7 +45,7 @@ Compiled code calls a host call through imports that the host defines:
 | `ragwort.host` / `<name>` | `(a1: i64, .., an: i64) -> (i32, i64)` | Runs the host call `<name>` on its `n` arguments, given as parameters. Only for a host call of fixed arity `n`, at most `MAX_FLAT_HOST = 8`. Returns a status and the word of the reply below. |
 | `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Runs host call `index` on the `count` arguments in slots `base..base + count` of the running segment, where slot `n` is at `Window.base + n * 8`. They must be the top slots: `base + count` slots are in use below `Window.sp`. Returns a status. For any host call; compiled code uses it for an optional or rest arity, for more than 8 arguments, and for a spread call. |
 
-A typed import takes no stores and no `Window` reads: the reply comes back as results. For `HOST_FAULT` the word is `0`. The host refuses to link a module that imports a `ragwort.host` name it has no host call of that fixed arity for (`EngineError::UnknownHost`).
+A typed import takes no stores and no `Window` reads: the reply comes back as results. For `HOST_FAULT` the word is `0`. With `HOST_VALUE`, the host may leave `Window.sp` higher than it was: the code that goes on with the value sets it to its own record. The host refuses to link a module that imports a `ragwort.host` name it has no host call of that fixed arity for (`EngineError::UnknownHost`).
 
 For `ragwort.host_call`, compiled code
 

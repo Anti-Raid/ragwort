@@ -2,7 +2,7 @@
 //!
 //! - [`Engine`] loads modules and links them, and [`Access`] reaches the memory and exports of one instance of the runtime.
 //!   `ragwort-wasm-wasmtime` implements them on wasmtime.
-//! - [`Imports`] is what the host gives an instance: the functions that the runtime and its compiled code import.
+//! - [`HostCallbacks`] is what the host gives an instance: the functions that the runtime and its compiled code import.
 //! - [`Export`] lists the runtime's exports that a host calls.
 //! - [`layout`] holds the runtime's layout facts, which `build.rs` reads from the layout JSON next to the asset.
 
@@ -13,4 +13,4 @@ mod imports;
 pub mod layout;
 
 pub use engine::{Access, Engine, EngineError, Export, RUNTIME_MODULE, TABLE_MODULE, Trap, TrapKind, Ty};
-pub use imports::{HOST_MODULE, Imports, MAX_FLAT_HOST, TypedImport};
+pub use imports::{HOST_MODULE, HostCallbacks, MAX_FLAT_HOST};

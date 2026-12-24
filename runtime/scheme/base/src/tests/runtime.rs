@@ -78,7 +78,7 @@ impl TestRuntime {
     pub fn new(bytes: usize) -> Self {
         let (engine, module) = engine();
         let heap = u32::try_from(bytes).expect("a heap that fits the runtime");
-        Self(Runtime::start(engine, module, heap, &[]).expect("a runtime"))
+        Self(Runtime::start(engine, module, heap, &ragwort::host::HostFunctions::new()).expect("a runtime"))
     }
 
     /// Makes an empty table, in which `require`s look modules up by name.

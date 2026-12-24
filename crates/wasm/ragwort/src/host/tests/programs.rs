@@ -7,7 +7,7 @@ use super::support::Loader;
 use super::vm_recorded;
 use crate::host::base::{Export, Word};
 use crate::host::{Fault, Loaded, PrintMode, Root};
-use crate::modules::MODULES;
+use crate::host::modules::MODULES;
 
 /// The heap of the runtimes of these tests.
 const HEAP: u32 = 32 << 20;

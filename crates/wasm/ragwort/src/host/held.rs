@@ -3,7 +3,6 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::rc::Rc;
 
 use ragwort_wasm_engine::layout::EXTERNAL_INDEXED;
 
@@ -14,7 +13,7 @@ use crate::host::{Fault, Host};
 #[path = "tests/held.rs"]
 mod tests;
 
-/// What [`Host::push_external`] reports for each value: its index, its `Rc` and a little data.
+/// What [`Host::push_external`] reports for each value: the index of the value, its box and a little data.
 pub const EXTERNAL_COST: usize = 128;
 
 /// Reports of paced bytes are gathered until they reach this many, so that most externals need no call for theirs.
@@ -30,7 +29,7 @@ pub enum Size {
 }
 
 struct Entry {
-    value: Rc<dyn Any>,
+    value: Box<dyn Any>,
     size: Size,
 }
 
@@ -53,9 +52,9 @@ impl Held {
         self.entries.len() - self.free.len()
     }
 
-    fn get(&self, index: u32) -> Option<&Rc<dyn Any>> {
+    fn get(&self, index: u32) -> Option<&dyn Any> {
         let entry = self.entries.get(usize::try_from(index).ok()?)?.as_ref()?;
-        Some(&entry.value)
+        Some(&*entry.value)
     }
 
     /// Returns the index that the next value gets.
@@ -119,6 +118,18 @@ impl Externals {
     /// Returns how many values the list holds.
     pub fn live(&self) -> usize {
         self.held.borrow().live()
+    }
+
+    /// Returns a clone of what the external `value` stands for. Fails as [`Host::read_external`] does.
+    #[inline]
+    pub fn find<T: Clone + 'static>(&self, value: GcRef<'_>) -> Result<T, Fault> {
+        let external = value.view_cells::<objects::External>()?.ok_or(Fault::WrongType)?;
+        if external.kind() != EXTERNAL_INDEXED {
+            return Err(Fault::WrongType);
+        }
+        let indexes = self.held.borrow();
+        let held = indexes.get(external.number()).ok_or(Fault::Malformed)?;
+        held.downcast_ref::<T>().cloned().ok_or(Fault::WrongType)
     }
 
     /// Drops the values that no external names any more, and gives their bytes back. Reads one word unless a collection ran.
@@ -237,7 +248,10 @@ impl Host<'_> {
     /// until the external is collected. Reports [`EXTERNAL_COST`] bytes: use [`Host::push_external_sized`] if `value` keeps much more
     /// alive.
     ///
-    /// Each call makes an external of its own, so two for the same `value` are not `equal?`. Make it once and keep it in a
+    /// [`Host::read_external`] gives a clone, so a clone must be cheap and must share the state of its original. Put other values in an
+    /// `Rc`.
+    ///
+    /// Each call makes an external of its own, so two for the same state are not `equal?`. Make it once and keep it in a
     /// [`Root`](crate::host::Root) if a program may compare them.
     ///
     /// ```
@@ -258,14 +272,14 @@ impl Host<'_> {
     ///     Ok(slot)
     /// }
     /// ```
-    pub fn push_external<T: Any>(&mut self, value: Rc<T>) -> Result<Slot, Fault> {
+    pub fn push_external<T: Clone + 'static>(&mut self, value: T) -> Result<Slot, Fault> {
         self.push_external_sized(value, Size::Paced(EXTERNAL_COST))
     }
 
     /// Like [`Host::push_external`], for a `value` that keeps `size` alive.
     ///
     /// Fails with [`Fault::OutOfMemory`] if a [`Size::Heap`] does not fit the memory limit, after a collection.
-    pub fn push_external_sized<T: Any>(&mut self, value: Rc<T>, size: Size) -> Result<Slot, Fault> {
+    pub fn push_external_sized<T: Clone + 'static>(&mut self, value: T, size: Size) -> Result<Slot, Fault> {
         let list = self.externals;
         let index = list.reserve(&mut self.base, size)?;
         let made = match self.base.make_external(EXTERNAL_INDEXED, index) {
@@ -278,7 +292,7 @@ impl Host<'_> {
         };
         match pushed {
             Ok(slot) => {
-                list.held.borrow_mut().fill(Entry { value, size });
+                list.held.borrow_mut().fill(Entry { value: Box::new(value), size });
                 Ok(slot)
             }
             Err(fault) => {
@@ -288,17 +302,11 @@ impl Host<'_> {
         }
     }
 
-    /// Returns the value that the external at `slot` stands for.
+    /// Returns a clone of the value that the external at `slot` stands for.
     ///
     /// Fails with [`Fault::WrongType`] if there is another value at `slot`, or if the external stands for something else than a `T`.
-    pub fn read_external<T: Any>(&self, slot: Slot) -> Result<Rc<T>, Fault> {
-        let external = self.base.view_cells::<objects::External>(slot)?.ok_or(Fault::WrongType)?;
-        if external.kind() != EXTERNAL_INDEXED {
-            return Err(Fault::WrongType);
-        }
-        let indexes = self.externals.held.borrow();
-        let value = indexes.get(external.number()).ok_or(Fault::Malformed)?;
-        Rc::clone(value).downcast().map_err(|_| Fault::WrongType)
+    pub fn read_external<T: Clone + 'static>(&self, slot: Slot) -> Result<T, Fault> {
+        self.externals.find(self.base.slot(slot)?)
     }
 
     /// Pushes an external that holds only the number `number` of the host's kind `kind`, and returns its slot. May collect.

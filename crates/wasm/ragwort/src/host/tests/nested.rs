@@ -116,21 +116,21 @@ fn swallow(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     Ok(Reply::Value(host.base_mut().push_args(&[Word::from_bits(VALUE_VOID)])?))
 }
 
-pub static NESTED: &[HostFunction] = &[
-    HostFunction::new("run-new", Arity::AtLeast(1), run_new),
+pub fn nested(functions: &mut HostFunctions) {
+    functions.define("run-new", Arity::AtLeast(1), stack(run_new));
     // The same through a typed import.
-    HostFunction::new("run-new/0", Arity::Exactly(1), run_new),
-    HostFunction::new("run-in", Arity::AtLeast(2), run_in),
-    HostFunction::new("resume", Arity::AtLeast(1), resume),
-    HostFunction::new("resume-error", Arity::Exactly(2), resume_error),
-    HostFunction::new("reset", Arity::Exactly(1), reset),
-    HostFunction::new("load", Arity::Exactly(2), load),
-    HostFunction::new("pause-kept?", Arity::Exactly(1), pause_kept),
-    HostFunction::new("swallow", Arity::Exactly(1), swallow),
-];
+    functions.define("run-new/0", Arity::Exactly(1), stack(run_new));
+    functions.define("run-in", Arity::AtLeast(2), stack(run_in));
+    functions.define("resume", Arity::AtLeast(1), stack(resume));
+    functions.define("resume-error", Arity::Exactly(2), stack(resume_error));
+    functions.define("reset", Arity::Exactly(1), stack(reset));
+    functions.define("load", Arity::Exactly(2), stack(load));
+    functions.define("pause-kept?", Arity::Exactly(1), stack(pause_kept));
+    functions.define("swallow", Arity::Exactly(1), stack(swallow));
+}
 
 fn loader() -> Loader {
-    let mut loader = Loader::over(start(HEAP, &[NESTED, MORE]).expect("the runtime starts"));
+    let mut loader = Loader::over(start(HEAP, &[nested, more]).expect("the runtime starts"));
     loader.add_scheme();
     loader
 }

@@ -1,7 +1,7 @@
 //! Strings that the host makes and reads: inside the value word, in the arena, and outside it.
 
 use super::support::{FUEL, Loader, runtime};
-use crate::host::base::{Export, Kind, Word, records};
+use crate::host::base::{Export, Kind, Word, objects, records};
 use crate::host::{Fault, PrintMode};
 
 /// The heap of the runtimes of these tests.
@@ -31,11 +31,10 @@ fn a_string_of_any_length_keeps_its_text() {
         assert_eq!(host.read_string(slot).expect("a string"), text);
         let value = host.base().slot(slot).expect("the string");
         assert_eq!(value.kind(), Kind::String);
-        let read = value.text().expect("sound memory");
-        if text.len() <= 512 {
-            assert_eq!(read.expect("a text within reach"), text);
-        } else {
-            assert!(read.is_none(), "{} bytes are outside the arena", text.len());
+        let flat = value.view_cells::<objects::FlatString>().expect("sound memory");
+        assert_eq!(flat.is_some(), (8..=512).contains(&text.len()), "{} bytes", text.len());
+        if let Some(flat) = flat {
+            assert_eq!(flat.text().expect("sound memory"), text);
         }
         // The runtime agrees on the length, and would make the same word for a short string.
         let string = value.word();
@@ -196,7 +195,6 @@ fn a_value_that_is_no_string_has_no_text() {
     let table = host.push_table().expect("room");
     let number = host.base_mut().push_args(&[super::support::fixnum(5)]).expect("room");
     for slot in [table, number] {
-        assert!(host.base().slot(slot).expect("a slot").text().expect("sound memory").is_none());
         assert_eq!(host.read_string(slot), Err(Fault::WrongType));
         assert_eq!(host.load_problem(slot), Err(Fault::WrongType));
         assert_eq!(host.error_message(slot).err(), Some(Fault::WrongType));
@@ -229,12 +227,9 @@ fn the_scratch_window_follows_the_buffer() {
 
 #[test]
 fn a_string_that_is_not_utf8_is_a_fault() {
-    let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let host = step.host().expect("memory");
     // 0xFF is in no UTF-8 text.
     let broken = Word::from_bits(Word::short_string("a").expect("a short text").bits() | 0xFF << 8);
-    assert_eq!(host.base().value(broken).expect("memory").text().err(), Some(Fault::Malformed));
+    assert_eq!(broken.short_text().err(), Some(Fault::Malformed));
 }
 
 #[test]

@@ -47,7 +47,7 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
     }
 
     fn host(&mut self) -> BaseHost<'_> {
-        BaseHost::new(self.runtime, self.addresses)
+        BaseHost::new(self.runtime, &self.addresses)
     }
 
     /// Runs compiled code until it ends, yields or pauses. Returns `None` for a pause.

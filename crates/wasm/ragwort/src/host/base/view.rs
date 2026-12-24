@@ -21,27 +21,32 @@ pub struct MemoryView<'h> {
 
 impl<'h> MemoryView<'h> {
     /// Creates a view of `memory`, the runtime's whole linear memory. `heap_base` must be what `gc_heap_base` returns.
+    #[inline]
     pub fn new(memory: &'h [u8], heap_base: u32) -> Self {
         Self { memory, heap_base }
     }
 
     /// Returns the `u64` at `address`.
+    #[inline]
     pub fn word(self, address: u64) -> Result<u64, Fault> {
         Ok(u64::from_le_bytes(*self.from(address)?.first_chunk().ok_or(Fault::Malformed)?))
     }
 
     /// Returns the `u32` at `address`.
+    #[inline]
     pub fn half(self, address: u64) -> Result<u32, Fault> {
         Ok(u32::from_le_bytes(*self.from(address)?.first_chunk().ok_or(Fault::Malformed)?))
     }
 
     /// Returns the memory from `address` to its end.
+    #[inline]
     pub fn from(self, address: u64) -> Result<&'h [u8], Fault> {
         let start = usize::try_from(address).map_err(|_| Fault::Malformed)?;
         self.memory.get(start..).ok_or(Fault::Malformed)
     }
 
     /// Returns the `count` words at `address`.
+    #[inline]
     fn words(self, address: u64, count: u32) -> Result<&'h [[u8; 8]], Fault> {
         let count = usize::try_from(count).map_err(|_| Fault::Malformed)?;
         self.from(address)?.as_chunks::<8>().0.get(..count).ok_or(Fault::Malformed)
@@ -58,11 +63,13 @@ pub struct GcRef<'h> {
 
 impl<'h> GcRef<'h> {
     /// Creates a view of the value `word`. It must come from the runtime of `view`, and no call since may have collected it.
+    #[inline]
     pub fn new(word: Word, view: MemoryView<'h>) -> Self {
         Self { word, view }
     }
 
     /// Extracts the unrooted [`Word`] bits (e.g. to push onto the stack).
+    #[inline]
     pub fn word(self) -> Word {
         self.word
     }
@@ -86,19 +93,6 @@ impl<'h> GcRef<'h> {
             }
         }
         Ok(None)
-    }
-
-    /// Returns the text of a string without calling the runtime, or `None` if this is no string or its text is out of reach: the
-    /// runtime keeps the text of a string over 512 bytes outside the arena, and [`Host::read_string`] copies that out.
-    ///
-    /// The text borrows this `GcRef`, since a string of up to 7 bytes has its text in the value word.
-    ///
-    /// [`Host::read_string`]: crate::host::Host::read_string
-    pub fn text(&self) -> Result<Option<&str>, Fault> {
-        if let Some(string) = self.view_cells::<objects::FlatString>()? {
-            return Ok(Some(string.text()?));
-        }
-        self.word.short_text()
     }
 }
 

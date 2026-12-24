@@ -30,7 +30,7 @@ fn arena_of(bytes: usize) -> Repl {
     let mut runtime = TestRuntime::new(bytes);
     let libraries = runtime.make_libraries();
     let mut prelude = Vec::new();
-    for (name, source) in ragwort::modules::MODULES {
+    for (name, source) in ragwort::host::modules::MODULES {
         match runtime.load_source(name, &[(name, source)], &libraries, &[], LOAD_FUEL).expect("the library loads") {
             Loaded::Ran { module, warnings, .. } => {
                 assert_eq!(runtime.strings(&warnings), Vec::<String>::new(), "{name}");

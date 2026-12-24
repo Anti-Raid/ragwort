@@ -76,6 +76,7 @@ impl Roots {
     }
 
     /// Returns a slot whose last [`Root`] was dropped, if there is one. The caller clears it and then calls [`Roots::cleared`].
+    #[inline]
     pub fn dropped(&self) -> Option<RootSlot> {
         self.slots.borrow().dropped.last().copied().map(RootSlot::new)
     }
