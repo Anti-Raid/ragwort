@@ -1000,7 +1000,7 @@ pub fn string_from_scratch(len: u32) -> u64 {
 }
 
 /// Pushes a string for each of the `count` texts in the first `len` bytes of the scratch buffer, in order, and returns the slot of
-/// the first one. See [`Texts`]. It pushes nothing if it fails.
+/// the first one. See `Texts`. It pushes nothing if it fails.
 pub fn strings_from_scratch(count: u32, len: u32) -> i32 {
     let Some(scratch) = Scratch::take(len) else { return -ERR_OUT_OF_BOUNDS };
     let pushed = with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {

@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
-use crate::host::support::{FUEL, Loader, runtime};
-use crate::host::{Resumed, Root, Runtime};
+use crate::host::support::{FUEL, Loader, runtime, start};
+use crate::host::{Args, Arity, Failure, HostFunction, Reply, Resumed, Root, Runtime};
 
 use ragwort_wasm_wasmtime::Wasmtime;
 
@@ -326,6 +326,61 @@ fn a_collection_that_marks_drops_no_value() {
         }
     }
     assert_eq!(checked, 6, "a collection marked after another had ended");
+}
+
+/// `(token counter)`: returns a new external whose value counts its drop in `counter`.
+fn token(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    let counter = Rc::clone(&host.read_external::<Counted>(args.at(0)?)?.dropped);
+    Ok(Reply::Value(host.push_external(counted(1, &counter))?))
+}
+
+static TOKENS: &[HostFunction] = &[HostFunction::new("token", Arity::Exactly(1), token)];
+
+/// Externals that die young are dropped by minor collections, both inside a step and between steps. No full collection runs: that
+/// would drop the old external that nothing names any more. The stress runtime runs full ones all the time.
+#[test]
+fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
+    let source = "
+(require scheme)
+(provide churn)
+(define churn (lambda (counter n) (if (= n 0) #t (begin (rg/host token counter) (churn counter (- n 1))))))
+";
+    let mut loader = Loader::over(start(32 << 20, &[TOKENS]).unwrap());
+    loader.add_scheme();
+    let module = loader.add("churn", source);
+    let (old, young) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let root = keep(&mut loader.runtime, 0, &old);
+    let counter = keep(&mut loader.runtime, 0, &young);
+    loader.runtime.collect().unwrap();
+    drop(root);
+    {
+        let mut step = loader.runtime.step().unwrap();
+        let mut host = step.host().unwrap();
+        host.set_fuel(FUEL).unwrap();
+        let main = host.main_coroutine().unwrap();
+        let churn = host.push_provided(&module, "churn").unwrap().unwrap();
+        let args = [host.push_root(&counter).unwrap(), host.push_integer(100_000).unwrap()];
+        assert!(matches!(host.run_on(&main, churn, &args).unwrap(), Resumed::Returned(_)));
+    }
+    let inside = young.get();
+    assert!(inside > 60_000, "{inside} of 100,000 values were dropped inside the step");
+    let mut most = 0;
+    for _ in 0..1_000 {
+        let mut step = loader.runtime.step().unwrap();
+        let mut host = step.host().unwrap();
+        for _ in 0..100 {
+            let slot = host.push_external(counted(1, &young)).unwrap();
+            host.base_mut().pop_to(slot).unwrap();
+        }
+        most = most.max(host.externals.live());
+    }
+    let between = young.get() - inside;
+    assert!(between > 60_000 && most < 40_000, "{between} of 100,000 values were dropped between steps, {most} were there at once");
+    if std::env::var_os("RAGWORT_TEST_RUNTIME").is_none() {
+        assert_eq!(old.get(), 0, "a full collection ran");
+    }
+    loader.runtime.collect().unwrap();
+    assert_eq!((old.get(), loader.runtime.externals()), (1, 1));
 }
 
 /// An external that finds no room leaves no report of its value.

@@ -1891,6 +1891,13 @@ struct Meta {
     /// Bytes that the host reported with [`Mutation::charge_outer`], against the budget and only for pacing.
     outer_charged: Cell<usize>,
     outer_paced: Cell<usize>,
+    /// The outer bytes reported since the last collection. A minor collection may free the objects that they are for.
+    outer_young: Cell<usize>,
+    /// The outer bytes reported since the last major cycle ended, less those given back after a minor collection. `settled` does not
+    /// count them.
+    outer_new: Cell<usize>,
+    /// Whether the last collection was a minor one.
+    minor_last: Cell<bool>,
     /// `paced_bytes()` when the last major cycle ended, less the outer bytes given back since. It sets the threshold.
     settled: Cell<usize>,
     /// Minimum starting generation for newly appended host slots (exceeds all truncated slots so stale refs never alias).
@@ -1920,10 +1927,10 @@ impl Meta {
         self.marking.set(u64::from(phase == Phase::Marking));
     }
 
-    /// Returns the heap size tracked for GC pacing: occupied pages plus live host, old frozen and outer bytes
+    /// Returns the heap size tracked for GC pacing: occupied pages plus live host, old frozen and old outer bytes
     /// (since only major collections reclaim them).
     fn paced_bytes(&self) -> usize {
-        self.inner_bytes() + self.outer_bytes()
+        self.inner_bytes() + self.outer_bytes() - self.outer_young.get()
     }
 
     /// Returns the part of [`Meta::paced_bytes`] that the arena itself holds.
@@ -1934,6 +1941,26 @@ impl Meta {
     /// Returns the bytes that the host reported for what its externals keep alive.
     fn outer_bytes(&self) -> usize {
         self.outer_charged.get() + self.outer_paced.get()
+    }
+
+    /// Counts `bytes` that the host reported just now.
+    fn add_outer(&self, bytes: usize) {
+        let most = self.outer_bytes();
+        self.outer_young.set(self.outer_young.get().saturating_add(bytes).min(most));
+        self.outer_new.set(self.outer_new.get().saturating_add(bytes).min(most));
+    }
+
+    /// Accounts for `bytes` that the host gave back just now. It learned from the bits of the last collection that they are free.
+    fn drop_outer(&self, bytes: usize) {
+        // A minor collection frees objects made since the last cycle, whose bytes that cycle did not count.
+        let mut new = 0;
+        if self.minor_last.get() {
+            new = bytes.min(self.outer_new.get());
+        }
+        let most = self.outer_bytes();
+        self.outer_new.set((self.outer_new.get() - new).min(most));
+        self.outer_young.set(self.outer_young.get().min(most));
+        self.settled.set(self.settled.get().saturating_sub(bytes - new));
     }
 
     /// Sets the size at which the next major cycle starts from [`Meta::settled`]: twice that size, but no more than half of what
@@ -2025,12 +2052,17 @@ impl Meta {
         self.bump.young.get() + self.frozen.young_bytes()
     }
 
+    /// Returns the bytes that fill the nursery: the young ones, and what the host reported since the last collection.
+    fn nursery_bytes(&self) -> usize {
+        self.young_bytes() + self.outer_young.get()
+    }
+
     /// Returns bytes the current step can allocate before [`Arena::step`] owes a minor GC or major slice.
     fn step_allowance(&self) -> usize {
         if self.phase.get() != Phase::Idle {
             return (MIN_SLICE - self.debt.get().min(MIN_SLICE)).div_ceil(self.pace.get().max(1));
         }
-        let nursery = self.nursery.get().saturating_sub(self.young_bytes());
+        let nursery = self.nursery.get().saturating_sub(self.nursery_bytes());
         let threshold = self.threshold.get().saturating_sub(self.paced_bytes());
         let room = self.room().saturating_sub(self.cycle_work() / MAX_PACE + MIN_SLICE);
         nursery.min(threshold).min(room)
@@ -2200,6 +2232,9 @@ impl Arena {
             host_bytes: Cell::new(0),
             outer_charged: Cell::new(0),
             outer_paced: Cell::new(0),
+            outer_young: Cell::new(0),
+            outer_new: Cell::new(0),
+            minor_last: Cell::new(false),
             settled: Cell::new(0),
             host_floor: Cell::new(0),
             frozen: FrozenTable::new(limit),
@@ -2455,11 +2490,14 @@ impl Arena {
             return Ok(());
         }
         let meta = &self.meta;
-        if meta.phase.get() == Phase::Idle && meta.young_bytes() >= meta.nursery.get() {
+        // The host gives back what this minor collection frees only later. So the bytes that it reported last do not count yet.
+        let mut unsettled = 0;
+        if meta.phase.get() == Phase::Idle && meta.nursery_bytes() >= meta.nursery.get() {
+            unsettled = meta.outer_young.get();
             self.heap().minor();
         }
         let meta = &self.meta;
-        if meta.phase.get() == Phase::Idle && (meta.paced_bytes() >= meta.threshold.get() || meta.short_of_room()) {
+        if meta.phase.get() == Phase::Idle && (meta.paced_bytes() - unsettled >= meta.threshold.get() || meta.short_of_room()) {
             // Cycles that each leave the arena short of room follow each other at once, and each frees little. Many in a row
             // could run for a long time without reaching the reserve, so the arena is then treated as if it had reached it.
             if meta.cramped.get() > CRAMPED_CYCLES {
@@ -2995,8 +3033,9 @@ impl<'gc> Mutation<'gc> {
     }
 
     /// Reports `bytes` that the host holds outside the arena until a collection frees something, such as what an external names. They
-    /// make the next major cycle start sooner. With `against_budget` they also take room from the budget, and the call fails if there
-    /// is not enough. Such a failure does not fail the step.
+    /// make the next minor collection start sooner, and the next major cycle if the host has not given them back by then. With
+    /// `against_budget` they also take room from the budget, and the call fails if there is not enough. Such a failure does not fail
+    /// the step.
     pub fn charge_outer(&self, bytes: usize, against_budget: bool) -> Result<(), OutOfMemory> {
         let meta = self.heap.m;
         if against_budget {
@@ -3008,6 +3047,7 @@ impl<'gc> Mutation<'gc> {
         } else {
             meta.outer_paced.set(meta.outer_paced.get().saturating_add(bytes).min(MAX_PACED));
         }
+        meta.add_outer(bytes);
         Ok(())
     }
 
@@ -3027,8 +3067,7 @@ impl<'gc> Mutation<'gc> {
         // `made` fell, so what the step has left stays the same only if its limits fall too.
         meta.step_start.set(meta.step_start.get().saturating_sub(bytes));
         meta.step_end.set(meta.step_end.get().saturating_sub(bytes));
-        // The last cycle still counted these bytes: the host learns only from its marks that they are free.
-        meta.settled.set(meta.settled.get().saturating_sub(bytes));
+        meta.drop_outer(bytes);
         if meta.phase.get() == Phase::Idle {
             meta.set_threshold();
         }
@@ -3760,11 +3799,14 @@ impl<'a> Heap<'a> {
         // A cycle that started outside the step with candidates finishes without evacuating them.
         meta.evacuating.set(false);
         let mut ran = false;
-        if meta.phase.get() == Phase::Idle && meta.young_bytes() >= meta.nursery.get() {
+        // As in `Arena::after_step`.
+        let mut unsettled = 0;
+        if meta.phase.get() == Phase::Idle && meta.nursery_bytes() >= meta.nursery.get() {
+            unsettled = meta.outer_young.get();
             self.minor();
             ran = true;
         }
-        if meta.phase.get() == Phase::Idle && (meta.paced_bytes() >= meta.threshold.get() || meta.short_of_room()) {
+        if meta.phase.get() == Phase::Idle && (meta.paced_bytes() - unsettled >= meta.threshold.get() || meta.short_of_room()) {
             if meta.young_bytes() > 0 {
                 self.minor();
             }
@@ -4037,6 +4079,7 @@ impl<'a> Heap<'a> {
             return;
         }
         let mut work = std::mem::take(&mut *self.m.work.borrow_mut());
+        self.m.host_marks.clear_young();
         self.mark_roots(&mut work);
         self.scan_cards(&mut work);
         // A minor collection traces the young objects that survive and sweeps the young ones.
@@ -4045,6 +4088,9 @@ impl<'a> Heap<'a> {
         self.trace_ephemerons(&mut work);
         self.clear_weaks(&mut work);
         self.m.frozen.sweep_young();
+        self.m.host_marks.finish();
+        self.m.outer_young.set(0);
+        self.m.minor_last.set(true);
         self.m.last_young.set(self.m.bump.young.get());
         work.holders.clear();
         work.weak_runs.clear();
@@ -4238,6 +4284,9 @@ impl<'a> Heap<'a> {
             occupied += usize::from(page.counted().get());
         }
         meta.occupied.set(occupied);
+        meta.outer_young.set(0);
+        meta.outer_new.set(0);
+        meta.minor_last.set(false);
         meta.settled.set(meta.paced_bytes());
         meta.set_threshold();
         meta.size_nursery();

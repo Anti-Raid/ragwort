@@ -196,7 +196,7 @@ pub fn table_freeze(table: u64) -> i32 {
 }
 
 /// Returns the shape of the tables whose keys are the symbols named by the `count` texts in the first `len` bytes of the scratch
-/// buffer. See [`Texts`](crate::Texts).
+/// buffer. See `Texts` in the crate root.
 pub fn shape_from_scratch(count: u32, len: u32) -> u64 {
     if count as usize > SHAPE_KEYS {
         set_last_error(ERR_OUT_OF_BOUNDS);

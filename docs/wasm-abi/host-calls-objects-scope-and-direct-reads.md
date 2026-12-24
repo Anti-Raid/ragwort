@@ -17,22 +17,22 @@ The number is one of two things:
 | --- | --- | --- | --- |
 | `+0` | `base` | `u32` | Byte address of the bits. The bit of index `n` is bit `n % 8` of the byte at `base + n / 8`. |
 | `+4` | `len` | `u32` | Number of indexes that have a bit. |
-| `+8` | `cycles` | `u32` | Counts the full collections that have marked. It wraps around. |
+| `+8` | `cycles` | `u32` | Counts the collections that have marked, minor and full ones. It wraps around. |
 
-A full collection clears the bits when it starts to mark, and sets the bit of each index that a live external names. Whoever makes an external sets the bit of its index: `gc_make_external` does it, and so does a host that writes the external in memory (4.7). So a host finds its free indexes like this, with no call:
+A full collection clears the bits when it starts to mark, and sets the bit of each index that a live external names. A minor collection does the same only for the externals made since the last collection of either kind. So the index of an external that dies young is free after the next minor collection, and that of an older one after the next full collection. Whoever makes an external sets the bit of its index: `gc_make_external` does it, and so does a host that writes the external in memory (4.7). So a host finds its free indexes like this, with no call:
 
 1. If `cycles` is what it was the last time, nothing is new.
-2. If the marking flag at `gc_marking_addr()` is not `0`, a collection is marking, and a bit that is not set says nothing yet. Try again later.
+2. If the marking flag at `gc_marking_addr()` is not `0`, a full collection is marking, and a bit that is not set says nothing yet. Try again later.
 3. Otherwise each index that the host uses and whose bit is not set is free. The host drops what it kept there and may use the index again.
 
-A new runtime has no bits. `gc_grow_external_marks(len)` makes room for at least `len` indexes, and at least twice as many as before. It moves the bits, so read `base` again after it. The bits count against the arena's budget.
+A new runtime has no bits. `gc_grow_external_marks(len)` makes room for at least `len` indexes, and at least twice as many as before. It moves the bits, so read `base` again after it. The bits count against the arena's budget, twice, since the runtime keeps a copy for its minor collections.
 
 **What an external keeps alive.** The runtime sees only the token, not the data behind it. `gch_charge(bytes, against_heap)` tells it how many bytes that is, and with negative `bytes` that the host has dropped them:
 
-- Reported bytes make the next full collection come sooner, as the arena's own data does. With `against_heap` `0` they do nothing else, and the call cannot run out of memory.
+- Reported bytes make the next minor collection come sooner, as the arena's own data does. Those that the host has not given back after it make the next full collection come sooner. With `against_heap` `0` they do nothing else, and the call cannot run out of memory.
 - With `against_heap` `1` they also count against the arena's limit. If they do not fit, the runtime runs a full collection and the call fails with `ERR_OUT_OF_MEMORY`. The host then drops what that collection freed, gives those bytes back and calls again.
 
-The host gives bytes back with the same `against_heap`. A host that makes many externals should report a few bytes for each, also if there is little behind them. Otherwise a program that makes them in a loop starts no full collection, and the host's list grows. The reports can be gathered: `ragwort` counts 128 bytes for each and reports every 8 KB.
+The host gives bytes back with the same `against_heap`. A host that makes many externals should report a few bytes for each, also if there is little behind them. Otherwise a program that makes them in a loop starts few collections, and the host's list grows. The reports can be gathered: `ragwort` counts 128 bytes for each and reports every 8 KB.
 
 ### 4.9 Host calls
 

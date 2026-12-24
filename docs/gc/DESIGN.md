@@ -204,6 +204,8 @@ The "Generations" section above gave the idea. Here are the exact rules.
 - **Host values and old frozen values are only reclaimed by majors.** A minor sweeps only young frozen values
   (`frozen.sweep_young`); host values are swept in the atomic phase (`sweep_hosts`). Because minors can't free them, the pacing
   counts them separately (`Meta::paced_bytes`).
+- **Indexes of externals are freed by both.** The bits in `HostMarks` are sticky too: a minor first puts back the bits that the last
+  collection left, and then marks the indexes of the young externals that it reaches.
 - **During a major cycle, a mark means "reached in this cycle", not "old".** `Heap::start` clears every mark bit, line map, live
   count and card before marking begins.
 - **No minor runs while a major cycle is in progress.** `Heap::minor` does nothing unless the collector is idle, so the young
@@ -274,9 +276,11 @@ Idle ──start──▶ Marking ──work…──▶ (nothing left to trace)
 
 The decision is made after each step, in `Arena::after_step`:
 
-- a **minor** runs when the young bytes reach the nursery size;
+- a **minor** runs when the young bytes, plus the bytes that the host reported for its externals since the last collection, reach
+  the nursery size;
 - a **new major cycle** starts when `paced_bytes` reaches the threshold, or when the arena is running short of room
-  (`short_of_room`);
+  (`short_of_room`). Right after a minor, the bytes that the host reported before it do not count yet: the host first has to see
+  which externals the minor freed;
 - while a major is under way, a **slice** of its work runs whenever the debt (bytes allocated × pace) reaches `MIN_SLICE`. That
   is how the work gets spread over many steps instead of one long pause.
 

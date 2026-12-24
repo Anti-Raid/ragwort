@@ -2,8 +2,8 @@
 //! kind [`slot::Indexed`](super::slot::Indexed), and the bits tell the host which indexes no live object names.
 //!
 //! A full collection clears the bits when it starts, and sets the bit of each index that it finds named. Whoever makes an object
-//! sets the bit of its index too. A minor collection clears no bits. So once a full collection has marked, an index whose bit is
-//! not set is free.
+//! sets the bit of its index too. A minor collection clears only the bits that were set since the last collection, because it does not
+//! trace the old objects again. So once a collection has marked, an index whose bit is not set is free.
 
 use std::cell::{Cell, RefCell};
 
@@ -19,7 +19,7 @@ pub struct MarkWindow {
     pub base: Cell<usize>,
     /// The number of indexes that have a bit.
     pub len: Cell<usize>,
-    /// Counts the full collections that have marked. It wraps around.
+    /// Counts the collections that have marked, minor and full ones. It wraps around.
     pub cycles: Cell<usize>,
 }
 
@@ -27,12 +27,14 @@ pub(crate) struct HostMarks {
     /// Boxed so that its address stays the same while the arena moves.
     window: Box<MarkWindow>,
     words: RefCell<Box<[Cell<u64>]>>,
+    /// The bits as the last collection left them, as many as `words` has: the indexes that old objects name.
+    old: RefCell<Box<[Cell<u64>]>>,
 }
 
 impl HostMarks {
     pub(super) fn new() -> Self {
         let window = MarkWindow { base: Cell::new(0), len: Cell::new(0), cycles: Cell::new(0) };
-        Self { window: Box::new(window), words: RefCell::new(Box::new([])) }
+        Self { window: Box::new(window), words: RefCell::new(Box::new([])), old: RefCell::new(Box::new([])) }
     }
 
     pub(super) fn window(&self) -> &MarkWindow {
@@ -59,34 +61,54 @@ impl HostMarks {
         }
     }
 
-    /// Tells the host that a full collection has set the bits.
+    /// Clears the bits that were set since the last collection, at the start of a minor one.
+    pub(super) fn clear_young(&self) {
+        for (word, old) in self.words.borrow().iter().zip(self.old.borrow().iter()) {
+            word.set(old.get());
+        }
+    }
+
+    /// Tells the host that a collection has set the bits, and keeps them for [`HostMarks::clear_young`]. Objects made from here on
+    /// are young.
     pub(super) fn finish(&self) {
+        for (word, old) in self.words.borrow().iter().zip(self.old.borrow().iter()) {
+            old.set(word.get());
+        }
         self.window.cycles.set(self.window.cycles.get().wrapping_add(1));
     }
 
     /// Makes room for the bits of at least `count` indexes. The bits move, and `budget` pays for the new ones.
     pub(super) fn grow(&self, budget: &Budget, count: usize) -> Result<(), OutOfMemory> {
         let mut words = self.words.borrow_mut();
-        let old = words.len();
+        let mut old = self.old.borrow_mut();
+        let before = words.len();
         let len = count.div_ceil(64);
-        if len <= old {
+        if len <= before {
             return Ok(());
         }
-        let bytes = len.checked_mul(8).ok_or(OutOfMemory)?;
+        // Two tables of 8 bytes a word.
+        let bytes = len.checked_mul(16).ok_or(OutOfMemory)?;
         budget.charge(bytes)?;
-        let mut grown = Vec::new();
-        if grown.try_reserve_exact(len).is_err() {
+        let (Some(grown), Some(grown_old)) = (Self::longer(&words, len), Self::longer(&old, len)) else {
             budget.refund(bytes);
             return Err(OutOfMemory);
-        }
-        for word in words.iter() {
-            grown.push(Cell::new(word.get()));
-        }
-        grown.resize_with(len, || Cell::new(0));
-        *words = grown.into_boxed_slice();
-        budget.refund(old * 8);
+        };
+        *words = grown;
+        *old = grown_old;
+        budget.refund(before * 16);
         self.window.base.set(words.as_ptr() as usize);
         self.window.len.set(len * 64);
         Ok(())
+    }
+
+    /// Returns a copy of `words` with zeros up to `len` words, or `None` if there is no memory for it.
+    fn longer(words: &[Cell<u64>], len: usize) -> Option<Box<[Cell<u64>]>> {
+        let mut grown = Vec::new();
+        grown.try_reserve_exact(len).ok()?;
+        for word in words {
+            grown.push(Cell::new(word.get()));
+        }
+        grown.resize_with(len, || Cell::new(0));
+        Some(grown.into_boxed_slice())
     }
 }

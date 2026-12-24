@@ -346,7 +346,7 @@ records! {
         pub len: u32,
     }
 
-    /// The record at `gc_external_marks()`: the address of the bits of the host's indexes, the number of indexes that have one, and the count of full
+    /// The record at `gc_external_marks()`: the address of the bits of the host's indexes, the number of indexes that have one, and the count of
     /// collections that have marked. The constants from [`EXTERNAL_MARKS_BASE`] on document its fields.
     pub struct ExternalMarksWindow as "external_marks" {
         pub base: u32,

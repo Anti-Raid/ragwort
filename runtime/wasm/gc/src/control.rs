@@ -211,7 +211,7 @@ pub fn make_external(kind: u32, number: u64) -> u64 {
     })
 }
 
-/// Reports `bytes` that the host keeps for an external, or gives them back if `bytes` is negative. They make the next full collection
+/// Reports `bytes` that the host keeps for an external, or gives them back if `bytes` is negative. They make the next collection
 /// come sooner. With `against_heap` not 0 they also count against the arena's limit, and the call fails with [`ERR_OUT_OF_MEMORY`] if
 /// they do not fit, after a full collection. The host then gives back what that collection freed and asks again.
 pub fn charge(bytes: i64, against_heap: u32) -> i32 {
@@ -244,9 +244,9 @@ pub fn grow_external_marks(len: u32) -> i32 {
     crate::with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let old = rt.arena.mark_window().len.get();
         let wanted = (len as usize).max(old.saturating_mul(2)).max(64);
-        // Growing copies every word of bits.
+        // Growing copies every word of bits, and of the bits that the last collection left.
         let grown = rt.arena.mutate(|mc| {
-            mc.spend_work(old as u64 / 64).map_err(code)?;
+            mc.spend_work(old as u64 / 32).map_err(code)?;
             mc.grow_marks(wanted).map_err(code)
         });
         crate::report_i32(grown.map(|()| OK))

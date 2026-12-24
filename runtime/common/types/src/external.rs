@@ -3,7 +3,7 @@
 //! An [`ExternalRef`] holds a kind and a number, and only the host knows what they mean. A program can pass a reference around,
 //! store it and hand it back to the host's functions, but it cannot make one.
 //!
-//! If the kind has the bit [`ExternalRef::INDEXED`], the number is an index in a list that the host keeps. A full collection then tells
+//! If the kind has the bit [`ExternalRef::INDEXED`], the number is an index in a list that the host keeps. A collection then tells
 //! the host which indexes no reference names any more: see [`crate::gc::host_marks`].
 //!
 //! ```

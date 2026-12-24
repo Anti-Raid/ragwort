@@ -39,7 +39,9 @@ struct Entry {
 pub struct Held {
     entries: Vec<Option<Entry>>,
     free: Vec<u32>,
-    /// The runtime's count of full collections when the list was last compared with the marks.
+    /// A bit for each entry that holds a value, laid out as the runtime's marks are.
+    used: Vec<u64>,
+    /// The runtime's count of collections when the list was last compared with the marks.
     cycles: u32,
     /// Paced bytes not reported yet: taken, less given back.
     owed: i64,
@@ -66,25 +68,39 @@ impl Held {
 
     /// Puts `entry` at the index that [`Held::next`] returned.
     fn fill(&mut self, entry: Entry) {
-        match self.free.pop() {
-            Some(index) => self.entries[index as usize] = Some(entry),
-            None => self.entries.push(Some(entry)),
+        let index = match self.free.pop() {
+            Some(index) => {
+                self.entries[index as usize] = Some(entry);
+                index as usize
+            }
+            None => {
+                self.entries.push(Some(entry));
+                self.entries.len() - 1
+            }
+        };
+        if index / 64 == self.used.len() {
+            self.used.push(0);
         }
+        self.used[index / 64] |= 1 << (index % 64);
     }
 
-    /// Takes out the values whose index no external names any more, if a full collection has marked since the last call.
+    /// Takes out the values whose index no external names any more, if a collection has marked since the last call.
     fn sweep(&mut self, base: &BaseHost<'_>) -> Result<Vec<Entry>, Fault> {
         let mut dead = Vec::new();
         let window = base.view_record::<records::ExternalMarks>()?;
-        // While a collection marks, a bit that is not set says nothing.
+        // While a full collection marks, a bit that is not set says nothing.
         if window.cycles() == self.cycles || base.marking()? {
             return Ok(dead);
         }
-        let bits = base.view()?.from(u64::from(window.base()))?;
-        for (index, entry) in (0..).zip(&mut self.entries) {
-            let byte = bits.get(index as usize / 8).ok_or(Fault::Malformed)?;
-            if entry.is_some() && byte >> (index % 8) & 1 == 0 {
-                dead.extend(entry.take());
+        let memory = base.view()?;
+        for (position, used) in (0..).zip(&mut self.used) {
+            let marked = memory.word(u64::from(window.base()) + 8 * u64::from(position))?;
+            let mut unnamed = *used & !marked;
+            *used &= marked;
+            while unnamed != 0 {
+                let index: u32 = 64 * position + unnamed.trailing_zeros();
+                unnamed &= unnamed - 1;
+                dead.extend(self.entries[index as usize].take());
                 self.free.push(index);
             }
         }
@@ -105,7 +121,7 @@ impl Externals {
         self.held.borrow().live()
     }
 
-    /// Drops the values that no external names any more, and gives their bytes back. Reads one word unless a full collection ran.
+    /// Drops the values that no external names any more, and gives their bytes back. Reads one word unless a collection ran.
     pub fn clear(&self, base: &mut BaseHost<'_>) -> Result<(), Fault> {
         if self.live() == 0 {
             return Ok(());

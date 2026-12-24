@@ -1,5 +1,6 @@
 use crate::gc::Arena;
 use crate::pair::Pairs;
+use crate::vector::Vectors;
 
 use super::*;
 
@@ -63,6 +64,121 @@ fn a_full_collection_finds_the_indexes_that_are_still_named() {
         // A second collection finds it again, now that it is old.
         arena.collect();
         assert!(bit(&arena, 70));
+    }
+}
+
+/// A minor collection frees the indexes of young references that died. It leaves the bits of old references, dead or alive, since it
+/// does not trace them again.
+#[test]
+fn a_minor_collection_finds_the_young_indexes_that_are_still_named() {
+    let mut arena = Arena::new(1 << 20, 2);
+    arena.mutate(|mc| {
+        mc.grow_marks(200).unwrap();
+        let externals = ExternalRefs::new(mc);
+        let old = externals.make(ExternalRef::INDEXED, 1).unwrap().value(mc);
+        mc.set_root(0, Vectors::new(mc).make(4, old).unwrap().value(mc));
+        mc.set_root(1, externals.make(ExternalRef::INDEXED, 2).unwrap().value(mc));
+    });
+    arena.collect();
+    let marked = arena.mark_window().cycles.get();
+    for round in 0..3 {
+        arena.mutate(|mc| {
+            let externals = ExternalRefs::new(mc);
+            externals.make(ExternalRef::INDEXED, 70).unwrap();
+            // Only an old vector names this one, and the old reference in the other root dies.
+            let young = externals.make(ExternalRef::INDEXED, 130 + round).unwrap().value(mc);
+            let holder = Vectors::new(mc).vector(mc.root(0)).unwrap();
+            holder.set(mc, 1 + round as usize, young).unwrap();
+            mc.set_root(1, Value::NULL);
+        });
+        assert!(bit(&arena, 70));
+        arena.collect_minor();
+        assert_eq!(arena.mark_window().cycles.get(), marked + 1 + round as usize);
+        assert_eq!((bit(&arena, 1), bit(&arena, 2), bit(&arena, 70)), (true, true, false), "round {round}");
+        for kept in 0..=round {
+            assert!(bit(&arena, 130 + kept as usize), "index {kept} in round {round}");
+        }
+    }
+    // Growing the table keeps what the next minor collection needs.
+    arena.mutate(|mc| mc.grow_marks(1_000).unwrap());
+    arena.collect_minor();
+    assert_eq!((bit(&arena, 1), bit(&arena, 70), bit(&arena, 132)), (true, false, true));
+    arena.collect();
+    assert_eq!((bit(&arena, 1), bit(&arena, 2), bit(&arena, 132)), (true, false, true));
+}
+
+/// A reference made at any point of a full collection has its bit after the minor collection that follows.
+#[test]
+fn a_reference_made_during_a_full_collection_keeps_its_index_through_the_next_minor_one() {
+    let mut arena = Arena::new(4 << 20, 1);
+    arena.mutate(|mc| {
+        mc.grow_marks(4_096).unwrap();
+        let mut list = Value::NULL;
+        for _ in 0..20_000 {
+            list = Pairs::new(mc).cons(Value::TRUE, list).unwrap().value(mc);
+        }
+        mc.set_root(0, list);
+    });
+    let (before, _) = arena.collections();
+    let marked = arena.mark_window().cycles.get();
+    let (mut made, mut while_it_swept) = (0, 0);
+    while arena.collections().0 == before {
+        arena.collect_slice(1 << 10);
+        while_it_swept += usize::from(arena.collections().0 == before && arena.mark_window().cycles.get() != marked);
+        arena.mutate(|mc| {
+            let external = ExternalRefs::new(mc).make(ExternalRef::INDEXED, made).unwrap().value(mc);
+            mc.set_root(0, Pairs::new(mc).cons(external, mc.root(0)).unwrap().value(mc));
+        });
+        made += 1;
+    }
+    // The search for room sweeps too, so the sweep takes few slices.
+    assert!(while_it_swept > 0 && made as usize > while_it_swept + 1, "{made} made, {while_it_swept} of them while it swept");
+    for _ in 0..2 {
+        arena.collect_minor();
+        for index in 0..made {
+            assert!(bit(&arena, index as usize), "index {index} of {made}");
+        }
+    }
+}
+
+/// A host whose references all die young gets their indexes and bytes back from minor collections alone, also if two of them report
+/// more bytes than the arena holds.
+#[test]
+fn young_references_bring_no_full_collection() {
+    for (against_budget, bytes, count) in [(false, 1_024, 20_000), (true, 1_024, 20_000), (false, 1 << 20, 200), (true, 1 << 20, 200)] {
+        let mut arena = Arena::new(64 << 20, 1);
+        arena.mutate(|mc| mc.grow_marks(1 << 16).unwrap());
+        // Live data, so that a full collection would cost something.
+        let _full = arena.step(|mc| {
+            let mut list = Value::NULL;
+            for _ in 0..50_000 {
+                list = Pairs::new(mc).cons(Value::TRUE, list).unwrap().value(mc);
+            }
+            mc.set_root(0, list);
+        });
+        arena.collect();
+        let (before, minors) = arena.collections();
+        let mut marked = arena.mark_window().cycles.get();
+        let (mut used, mut most) = (0, 0);
+        for _ in 0..count {
+            if arena.mark_window().cycles.get() != marked {
+                marked = arena.mark_window().cycles.get();
+                for index in 0..used {
+                    assert!(!bit(&arena, index as usize));
+                }
+                arena.mutate(|mc| mc.refund_outer(used as usize * bytes, against_budget));
+                used = 0;
+            }
+            arena.step(|mc| {
+                mc.charge_outer(bytes, against_budget).unwrap();
+                ExternalRefs::new(mc).make(ExternalRef::INDEXED, used).unwrap();
+            }).unwrap();
+            used += 1;
+            most = most.max(used);
+        }
+        let after = arena.collections();
+        assert_eq!(after.0, before, "{bytes} bytes each, against the budget: {against_budget}");
+        assert!(after.1 > minors + 2 && most < count / 2, "{} minor collections, {most} references at once", after.1 - minors);
     }
 }
 

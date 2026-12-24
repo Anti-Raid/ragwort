@@ -560,7 +560,7 @@ fn an_external_keeps_its_index_through_a_second_try() {
         set_root(0, made);
         assert!(crate::with_arena_mut(false, |rt| rt.arena.is_index_marked(number % 128)), "external {number}");
     }
-    assert!(crate::with_arena_mut(0, |rt| rt.arena.mark_window().cycles.get()) > 0, "a full collection ran");
+    assert!(gc_majors() > 0, "a full collection ran");
     assert_eq!(gc_end_step(), OK);
     crate::reset();
 }
@@ -607,7 +607,7 @@ fn external_parts(external: u64) -> (u32, u64) {
     parts.expect("an external")
 }
 
-/// The indexes whose bit is set, and the number of full collections that have marked.
+/// The indexes whose bit is set, and the number of collections that have marked.
 fn indexes() -> (Vec<u64>, usize) {
     with_arena_mut((Vec::new(), 0), |rt| {
         let len = rt.arena.mark_window().len.get() as u64;
