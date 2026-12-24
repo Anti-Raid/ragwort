@@ -24,7 +24,7 @@ use ragwort_wasm_layout::{
     RECORD_SLOTS_SHIFT, RECORD_TAIL, RecordKind, START_RECORD_SLOTS, Support,
 };
 
-use super::{FRESH_SLOTS, LOW_HALF, SLOT, Stacks, report};
+use super::{DEFAULT_SLOTS, FRESH_SLOTS, LOW_HALF, SLOT, Stacks, report};
 use crate::{
     CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG,
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
@@ -1850,11 +1850,12 @@ pub(crate) fn listed_run(how: Value<'_>, value: u64) -> Result<u64, i32> {
 }
 
 impl Stacks {
-    /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on its segment.
-    fn reset_coroutine_body<'gc>(&self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<(), i32> {
-        let segment = co.segment(mc).downcast::<Segment>(mc).ok_or(ERR_INVALID_ARG)?;
-        let words = segment.item_slots::<slot::u64>(mc).words();
-        Self::write_start(words, renew)?;
+    /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on a new segment.
+    fn reset_coroutine_body<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<(), i32> {
+        let segment = Self::start_segment(mc, DEFAULT_SLOTS)?;
+        crate::note_allocated(DEFAULT_SLOTS as usize * SLOT);
+        self.drop_segment(mc, co);
+        co.set_segment(mc, Value::object(mc, segment));
         co.set_proc(mc, renew);
         co.set_resumer(mc, Value::FALSE);
         co.set_winders(mc, Value::NULL);
@@ -1897,6 +1898,7 @@ impl Stacks {
                     inner.set_winders(mc, Value::NULL);
                     inner.set_marks(mc, Value::NULL);
                     inner.set_state(mc, CORO_DEAD);
+                    self.drop_segment(mc, inner);
                 }
                 if co.winders(mc) != Value::NULL {
                     // Switch onto `co` in `CORO_CLOSING`, drop its suspended body frames (keeping its winders/marks),
@@ -1920,6 +1922,7 @@ impl Stacks {
                     co.set_winders(mc, Value::NULL);
                     co.set_marks(mc, Value::NULL);
                     co.set_state(mc, CORO_DEAD);
+                    self.drop_segment(mc, co);
                 }
                 if let Some(finalize) = finalize {
                     return self.jump(mc, finalize);
@@ -2187,12 +2190,18 @@ impl Stacks {
     }
 
     /// Writes a coroutine's start record at the bottom of `words`: a return into it calls the support module's start
-    /// function, which calls `body`.
-    pub(super) fn write_start(words: &[Cell<u64>], body: Value<'_>) -> Result<(), i32> {
+    /// function, which calls the body that [`Stacks::write_body`] wrote.
+    pub(super) fn write_start(words: &[Cell<u64>]) -> Result<(), i32> {
         let start = support(Support::Start)?;
         word(words, RECORD_LINK as usize / SLOT)?.set(u64::from(start) << RECORD_RESUME_SHIFT);
         word(words, RECORD_SIZE as usize / SLOT)?.set(RecordKind::Start.size_word(ragwort_wasm_layout::START_RECORD_SLOTS));
         word(words, RECORD_MARKS as usize / SLOT)?.set(Value::NULL.to_bits());
+        Ok(())
+    }
+
+    /// Writes `body` to the start record at the bottom of `words`. The first resume does this, because a collection before it
+    /// does not see the record, and may move the body.
+    pub(super) fn write_body(words: &[Cell<u64>], body: Value<'_>) -> Result<(), i32> {
         word(words, ragwort_wasm_layout::START_BODY as usize)?.set(body.to_bits());
         Ok(())
     }

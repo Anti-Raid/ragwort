@@ -35,6 +35,8 @@ struct HeaderField {
     docs: Vec<Attribute>,
     name: Ident,
     place: HeaderPlace,
+    /// Whether the field is declared `mut`, which gives it a setter.
+    mutable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -189,6 +191,7 @@ impl Parse for Object {
 impl Parse for HeaderField {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let docs = input.call(Attribute::parse_outer)?;
+        let mutable = input.parse::<Option<Token![mut]>>()?.is_some();
         let name: Ident = input.parse()?;
         if RESERVED.contains(&name.unraw().to_string().as_str()) {
             return Err(Error::new(name.span(), "reserved: a method of `Gc` or a constructor parameter"));
@@ -201,7 +204,7 @@ impl Parse for HeaderField {
             "Index" => HeaderPlace::Index,
             _ => return Err(Error::new(place.span(), "expected Bits, Count or Index")),
         };
-        Ok(Self { docs, name, place })
+        Ok(Self { docs, name, place, mutable })
     }
 }
 
@@ -347,9 +350,15 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
         }
     }
     for field in header {
-        let method = field.name.unraw().to_string();
-        if !seen.insert(method.clone()) {
-            return Err(Error::new(field.name.span(), format!("`{method}` would be generated twice")));
+        let base = field.name.unraw().to_string();
+        let mut methods = vec![base.clone()];
+        if field.mutable {
+            methods.push(format!("set_{base}"));
+        }
+        for method in methods {
+            if !seen.insert(method.clone()) {
+                return Err(Error::new(field.name.span(), format!("`{method}` would be generated twice")));
+            }
         }
     }
 
@@ -391,6 +400,14 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
     let header_parts: Vec<TokenStream> = header.iter().map(|field| field.place.part()).collect();
     let header_docs: Vec<&Vec<Attribute>> = header.iter().map(|field| &field.docs).collect();
     let indexed = header.iter().any(|field| field.place == HeaderPlace::Index);
+    let mut set_names = Vec::new();
+    let mut set_parts = Vec::new();
+    for field in header {
+        if field.mutable {
+            set_names.push(format_ident!("set_{}", field.name.unraw(), span = field.name.span()));
+            set_parts.push(field.place.part());
+        }
+    }
     // Items are written after the header, so the constructor adds the header's fields once the object is there.
     let add_header = if header.is_empty() || items.is_none() {
         quote!()
@@ -483,6 +500,9 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
                 #(#header_docs)*
                 fn #header_names(self, mc: &#krate::Mutation<'gc>) -> ::core::primitive::u32;
             )*
+            #(
+                fn #set_names(self, mc: &#krate::Mutation<'gc>, value: ::core::primitive::u32);
+            )*
             #items_sig
         }
 
@@ -502,6 +522,12 @@ fn expand_object(object: &Object, kind: &Ident, number: &Literal) -> syn::Result
                 #[inline(always)]
                 fn #header_names(self, mc: &#krate::Mutation<'gc>) -> ::core::primitive::u32 {
                     self.header_part(mc, #header_parts)
+                }
+            )*
+            #(
+                #[inline(always)]
+                fn #set_names(self, mc: &#krate::Mutation<'gc>, value: ::core::primitive::u32) {
+                    self.set_header_part(mc, #set_parts, value);
                 }
             )*
             #items_impl

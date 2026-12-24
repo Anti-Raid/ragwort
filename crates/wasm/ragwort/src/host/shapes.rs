@@ -1,6 +1,6 @@
 //! Shapes: tables that a host makes in one piece, because their keys are known in advance.
 
-use ragwort_wasm_engine::layout::{INDEX_SHIFT, TABLE_RECORD_LIVE_OFFSET, TABLE_RECORD_OWN_OFFSET, TABLE_RECORD_SHAPE_OFFSET};
+use ragwort_wasm_engine::layout::{INDEX_SHIFT, TABLE_RECORD_OWN_OFFSET, TABLE_RECORD_SHAPE_OFFSET};
 
 use super::base::{Export, GcRef, Slot, Word, objects};
 use super::{Fault, Host, MAX_INLINE_ITEMS, Root};
@@ -10,7 +10,7 @@ use super::{Fault, Host, MAX_INLINE_ITEMS, Root};
 mod tests;
 
 // `Host::make_shaped_table` lists the fields of a table in this order.
-const _: () = assert!(TABLE_RECORD_SHAPE_OFFSET == 8 && TABLE_RECORD_OWN_OFFSET == 16 && TABLE_RECORD_LIVE_OFFSET == 24);
+const _: () = assert!(TABLE_RECORD_SHAPE_OFFSET == 8 && TABLE_RECORD_OWN_OFFSET == 16);
 
 /// The keys of tables that a host makes many of. Made once by [`Host::new_shape`], and used by [`Host::push_shaped_table`].
 ///
@@ -45,8 +45,9 @@ impl Host<'_> {
         let shape = self.read_root(&shape.root)?.word();
         if values.len() <= MAX_INLINE_ITEMS && self.base.has_room::<objects::TableRecord>(self.base.view()?, values.len())? {
             let index = shape.bits() >> INDEX_SHIFT;
-            let fields = [index.to_le_bytes(), [0; 8], (values.len() as u64).to_le_bytes()];
-            return self.base.allocate::<objects::TableRecord>([], &fields, values);
+            // At most `MAX_INLINE_ITEMS`, so it fits.
+            let live = values.len() as u32;
+            return self.base.allocate::<objects::TableRecord>([live], &[index.to_le_bytes(), [0; 8]], values);
         }
         self.base.push_args(values)?;
         // The export pops the values, also if it fails.

@@ -40,6 +40,92 @@ fn a_hinted_read_fills_its_cell_and_answers_as_a_plain_read() {
     assert_eq!(gc_table_get_hinted(fix(1), fix(3), cells), gc_table_get(fix(1), fix(3)));
 }
 
+/// Pushes the table, the key and the value, and writes through `cell`.
+fn set_hinted(table: u64, key: u64, value: u64, cell: u32) -> u64 {
+    for word in [table, key, value] {
+        assert!(crate::coroutines::push(word) >= 0);
+    }
+    gc_table_set_hinted(cell)
+}
+
+#[test]
+fn a_hinted_write_fills_its_cell_once_the_key_is_there() {
+    assert_eq!(gc_init(2 << 20, 4), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let cells = gc_hint_cells(1);
+    let x = sym("x");
+    let table = gc_make_table();
+    let depth = crate::coroutines::depth();
+    // The first write adds the key, which gives the table another shape.
+    assert_eq!(set_hinted(table, x, fix(1), cells), Value::VOID.to_bits());
+    assert_eq!(cell_words(cells), Some([0, 0, 0]));
+    assert_eq!(set_hinted(table, x, fix(2), cells), Value::VOID.to_bits());
+    let filled = cell_words(cells).expect("a cell");
+    assert_eq!((filled[0], filled[1] >> HINT_EPOCH_SHIFT, filled[2]), (x, epoch(), 0));
+    assert_ne!(filled[1] as u32, 0, "the cell names the shape");
+    assert_eq!(gc_table_get(table, x), fix(2));
+    // A failed write reports as `gc_intrinsic` does, pops its arguments and leaves the cell.
+    assert_eq!(gch_table_freeze(table), OK);
+    assert_eq!(set_hinted(table, x, fix(3), cells), ERROR_SENTINEL);
+    assert_eq!(last_error(), crate::ERR_IMMUTABLE as u32);
+    assert_eq!((cell_words(cells), gc_table_get(table, x)), (Some(filled), fix(2)));
+    assert_eq!(set_hinted(fix(1), x, fix(3), cells), ERROR_SENTINEL);
+    assert_eq!((last_error(), cell_words(cells)), (crate::ERR_TYPE as u32, Some(filled)));
+    assert_eq!(crate::coroutines::depth(), depth);
+    // Without a cell it writes nothing and leaves the arguments.
+    let other = gc_make_table();
+    assert_eq!(set_hinted(other, x, fix(3), cells + 8), ERROR_SENTINEL);
+    assert_eq!((last_error(), crate::coroutines::depth(), gc_table_len(other)), (ERR_INVALID_ARG as u32, depth + 3, 0));
+}
+
+/// A site that meets other shapes, or only adds keys, still fills its cell again once it writes to one shape.
+#[test]
+fn the_cell_of_a_write_follows_the_site_to_another_shape() {
+    assert_eq!(gc_init(2 << 20, 4), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let cells = gc_hint_cells(1);
+    let (x, y) = (sym("x"), sym("y"));
+    let (one, other) = (gc_make_table(), gc_make_table());
+    for table in [one, other] {
+        assert_eq!(gc_table_set(table, x, fix(0)), OK);
+    }
+    assert_eq!(gc_table_set(other, y, fix(0)), OK);
+    for turn in 0..20 {
+        let added = gc_make_table();
+        assert_eq!(set_hinted(added, x, fix(turn), cells), Value::VOID.to_bits());
+        assert_eq!(gc_table_get(added, x), fix(turn));
+    }
+    assert_eq!(cell_words(cells).expect("a cell")[1], 0, "adding a key filled the cell");
+    let mut last = 0;
+    for table in [one, other, one] {
+        let mut turn = 0;
+        while cell_words(cells).expect("a cell")[1] == last {
+            turn += 1;
+            assert!(turn < 200, "the cell never followed");
+            assert_eq!(set_hinted(table, x, fix(turn), cells), Value::VOID.to_bits());
+            assert_eq!(gc_table_get(table, x), fix(turn));
+        }
+        last = cell_words(cells).expect("a cell")[1];
+    }
+}
+
+/// The areas lie wherever the allocator puts them, in any order.
+#[test]
+fn every_cell_of_many_areas_is_found() {
+    let mut cells = Vec::new();
+    for turn in 0..60 {
+        let count = turn * 37 % 101 + 1;
+        cells.push((gc_hint_cells(count), count));
+    }
+    assert!(!cells.is_sorted(), "the areas happen to lie in order, so this tests nothing");
+    for (first, count) in cells {
+        assert_ne!(first, 0);
+        for number in 0..count {
+            assert!(super::Place::of(first + number * HINT_CELL_BYTES).is_some(), "cell {number} of {count}");
+        }
+    }
+}
+
 #[test]
 fn only_a_cell_that_the_runtime_gave_is_filled() {
     assert_eq!(gc_init(2 << 20, 4), OK);

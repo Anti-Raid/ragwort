@@ -16,10 +16,6 @@ ragwort's heap is a 64MB region of 64-bit words (or another power of two if buil
 
 See ``runtime/common/types/src/gc`` for ragwort's GC. Internally uses a incremental tristate mark-sweep gc with generations (because scheme code tends to be full of short-lived allocations so most objects will likely fall into young generation), and evacuates fragmented pages.
 
-## Stack
-
-ragwort uses a segmented stack model to model its stack frames. This enables for fast ``call/cc`` by splitting the segmented stack (record `(segment, start, end)` in continuation and GC `(end top)` internally when continuation ends).
-
 ## Dependencies
 
 - `syn`

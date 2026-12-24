@@ -17,7 +17,7 @@ use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT, CONSTANT_TAG,
     CURSOR_TAG, Class, ERR_NOT_FOUND, FALSE, FALSE_IDS, FIXNUM_MASK,
-    FLONUM_MASK, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, MODULE,
+    FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, FLONUM_SPECIALS, HINT_ABSENT, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, MODULE,
     INLINE_STRING_TAG, KIND_CONSTANTS, KINDS, LENGTH_SHIFT, MARKS_OFFSET, OBJECT_TAG, ObjectLayout, PAGE, PAIR, PAIR_HEAD,
     PAIR_TAIL, RECORD_WORDS, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE, STRUCT_TYPE_FIELDS, TABLE, TABLE_ENTRIES, TABLE_PAIRS,
     TABLE_RECORD, TABLE_RECORD_SHAPE, TABLE_SHAPE, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE,
@@ -28,6 +28,14 @@ use wasm_encoder::{BlockType, EntityType, Function, ImportSection, InstructionSi
 
 /// The result of a runtime call that failed: an impossible value, since object index 0 is never used. See `docs/wasm-abi/values-and-errors.md` §2.
 const ERROR_SENTINEL: i64 = ragwort_wasm_layout::ERROR_SENTINEL as i64;
+/// `#<void>`, the result of a write.
+const VOID: i64 = Value::VOID.to_bits() as i64;
+/// `#t`.
+const TRUE: i64 = Value::TRUE.to_bits() as i64;
+/// The distance of the last special double's word from the first one's.
+const LAST_SPECIAL: i64 = (FLONUM_SPECIAL_STEP * (FLONUM_SPECIALS.len() as u64 - 1)) as i64;
+/// Every integer from the negative of this one up to it is an `f64`.
+const EXACT_INTEGERS: i64 = 1 << f64::MANTISSA_DIGITS;
 /// The empty list `()`.
 const NULL: i64 = Value::NULL.to_bits() as i64;
 /// Maximum closure upvalue count allocated inline before falling back directly to `gc_make_closure`.
@@ -46,6 +54,8 @@ const _: () = {
     assert!(WASM_CLOSURE.fields == 2 && WASM_CLOSURE.items);
     assert!(VECTOR.fields == 0 && VECTOR.items);
     assert!(STRUCT.fields == 1 && STRUCT.items);
+    // The flonum helpers compute the words of 0.0 and -0.0.
+    assert!(FLONUM_SPECIALS[0] == 0 && FLONUM_SPECIALS[1] == 1 << 63 && FLONUM_SPECIAL_STEP.is_power_of_two());
     // `closure_item` reads the upvalues of either kind of closure at one offset.
     assert!(WASM_CASE_CLOSURE.items && WASM_CASE_CLOSURE.items_offset() == WASM_CLOSURE.items_offset());
 };
@@ -83,10 +93,11 @@ pub enum Import {
     HintEpochAddr,
     HintCells,
     TableGetHinted,
+    TableSetHinted,
 }
 
 impl Import {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 27;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
@@ -114,6 +125,7 @@ impl Import {
         Import::HintEpochAddr,
         Import::HintCells,
         Import::TableGetHinted,
+        Import::TableSetHinted,
     ];
 
     /// The export's name in the runtime module.
@@ -145,6 +157,7 @@ impl Import {
             Import::HintEpochAddr => "gc_hint_epoch_addr",
             Import::HintCells => "gc_hint_cells",
             Import::TableGetHinted => "gc_table_get_hinted",
+            Import::TableSetHinted => "gc_table_set_hinted",
         }
     }
 
@@ -159,7 +172,7 @@ impl Import {
             | Import::StackWindow
             | Import::HintEpochAddr => &[],
             Import::Car | Import::Cdr | Import::MakeBox | Import::BoxGet | Import::VectorLen => &[ValType::I64],
-            Import::StackGrow | Import::HintCells => &[ValType::I32],
+            Import::StackGrow | Import::HintCells | Import::TableSetHinted => &[ValType::I32],
             Import::TableGetHinted => &[ValType::I64, ValType::I64, ValType::I32],
             Import::Intrinsic => &[ValType::I32, ValType::I32],
             Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
@@ -197,7 +210,8 @@ impl Import {
             | Import::VectorRef
             | Import::StructRef
             | Import::Intrinsic
-            | Import::TableGetHinted => &[ValType::I64],
+            | Import::TableGetHinted
+            | Import::TableSetHinted => &[ValType::I64],
         }
     }
 
@@ -289,6 +303,36 @@ pub enum Helper {
     /// Reads a table of any kind through a hint cell. Its parameters are the table, the key and the cell's address. It returns
     /// `Value::BROKEN` if only `gc_table_get_hinted` can answer.
     TableRead,
+    /// Writes a value to a table through a hint cell. Its parameters are the table, the key, the value and the cell's address. It
+    /// returns `Value::VOID`, or `Value::BROKEN` if it wrote nothing and only `gc_table_set_hinted` can write.
+    TableWrite,
+    /// Calls `gc_table_set_hinted`. Its parameters are `.0` values, which are the kept values, the table, the key and the value, and
+    /// then the cell's address.
+    TableSet(usize),
+    /// Computes with two numbers of which at least one is a flonum. Its parameters are the numbers. It returns `Value::BROKEN` for
+    /// any other operands, and when the operands or the result need the runtime.
+    Float(FloatOp),
+}
+
+/// An operation of [`Helper::Float`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+impl FloatOp {
+    /// Returns whether the result is a boolean.
+    fn is_comparison(self) -> bool {
+        matches!(self, FloatOp::Eq | FloatOp::Lt | FloatOp::Gt | FloatOp::Le | FloatOp::Ge)
+    }
 }
 
 impl Helper {
@@ -298,6 +342,9 @@ impl Helper {
             Helper::Intrinsic(values) => values,
             Helper::Kept(import, kept) => kept + import.params().len(),
             Helper::WriteBarrier | Helper::TableRead => 3,
+            Helper::TableWrite => 4,
+            Helper::TableSet(values) => values,
+            Helper::Float(_) => 2,
         }
     }
 
@@ -305,6 +352,7 @@ impl Helper {
     pub fn params(self) -> usize {
         match self {
             Helper::Intrinsic(values) => values + 2,
+            Helper::TableSet(values) => values + 1,
             _ => self.values(),
         }
     }
@@ -629,9 +677,157 @@ impl FastPaths {
                 paths.read_any_table(&mut code, 0, 1, HintCell::Local(cell), wide);
                 code.i64_const(BROKEN as i64).return_().end().local_get(paths.result);
             }
+            Helper::TableWrite => {
+                code.local_get(3).i32_wrap_i64().local_set(cell);
+                paths.write_shaped_table(&mut code, HintCell::Local(cell), wide);
+            }
+            Helper::TableSet(values) => {
+                let locals: Vec<u32> = (0..values as u32).collect();
+                code.block(BlockType::Empty);
+                paths.push(&mut code, &locals);
+                code.local_get(values as u32).i32_wrap_i64().call(paths.function(Import::TableSetHinted)).local_set(paths.result);
+                // The call took the table, the key and the value off the stack.
+                paths.lower_past(&mut code, &locals[..values.saturating_sub(3)]);
+                code.end().local_get(paths.result);
+            }
+            Helper::Float(op) => paths.float_operation(&mut code, op),
         }
         code.end();
         function
+    }
+
+    /// Emits the body of [`Helper::TableWrite`]. It writes to a compact table or a table with a shape that has the key. A key that is
+    /// absent changes the table's shape or count, so the runtime adds it.
+    fn write_shaped_table(&self, code: &mut InstructionSink<'_>, cell: HintCell, wide: u32) {
+        let (table, key) = (0, 1);
+        let holder = self.scratch;
+        code.block(BlockType::Empty);
+        self.cell_key(code, cell);
+        code.local_get(key).i64_ne().br_if(0);
+        self.is_object(code, table, TABLE_RECORD);
+        code.if_(BlockType::Empty);
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz().br_if(1);
+        // A frozen table has a shape of its own, which no cell of a write names.
+        self.matches_cell(code, wide, cell);
+        code.i32_eqz().br_if(1);
+        self.write_shaped_value(code, TABLE_RECORD, table, cell, wide, 1);
+        code.end();
+        self.is_object(code, table, TABLE);
+        code.i32_eqz().br_if(0);
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(wide).i64_eqz().br_if(0);
+        self.matches_cell(code, wide, cell);
+        code.i32_eqz().br_if(0);
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(0);
+        self.member_header(code, wide);
+        code.local_set(holder);
+        // The write barrier takes the entries array, which holds the slot, as a reference.
+        code.local_get(wide).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(TABLE_ENTRIES.reference_bits() as i64).i64_or().local_set(table);
+        self.write_shaped_value(code, TABLE_ENTRIES, table, cell, wide, 0);
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Stores local 2 as the item at the cell's position of the object `owner` of `layout`, whose header is at `scratch`, applies
+    /// the write barrier and returns `Value::VOID`. It branches to `slow` if the position is past the items or the value is absent.
+    fn write_shaped_value(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, owner: u32, cell: HintCell, wide: u32, slow: u32) {
+        let (holder, value) = (self.scratch, 2);
+        self.cell_position(code, cell);
+        code.local_get(holder);
+        Self::item_count(code, self.memarg(0));
+        code.i32_ge_u().br_if(slow);
+        self.cell_position(code, cell);
+        code.i64_extend_i32_u().local_set(wide);
+        code.local_get(holder).local_get(wide).i32_wrap_i64().i32_const(3).i32_shl().i32_add().local_tee(holder);
+        code.i64_load(self.memarg(layout.items_offset())).i64_const(BROKEN as i64).i64_eq().br_if(slow);
+        code.local_get(holder).local_get(value).i64_store(self.memarg(layout.items_offset()));
+        code.local_get(wide).i64_const(1 + layout.fields as i64).i64_add().local_set(wide);
+        self.write_barrier(code, owner, Slot::Offset(wide), value, None);
+        code.i64_const(VOID).return_();
+    }
+
+    /// Emits the body of [`Helper::Float`].
+    fn float_operation(&self, code: &mut InstructionSink<'_>, op: FloatOp) {
+        let (first, second) = (0, 1);
+        code.block(BlockType::Empty);
+        // Two exact integers are here because their result is no fixnum.
+        code.local_get(first).local_get(second).i64_or().i64_const(FIXNUM_MASK as i64).i64_and().i64_eqz().br_if(0);
+        self.push_float(code, first, op);
+        self.push_float(code, second, op);
+        match op {
+            FloatOp::Add => code.f64_add(),
+            FloatOp::Sub => code.f64_sub(),
+            FloatOp::Mul => code.f64_mul(),
+            FloatOp::Div => code.f64_div(),
+            FloatOp::Eq => code.f64_eq(),
+            FloatOp::Lt => code.f64_lt(),
+            FloatOp::Gt => code.f64_gt(),
+            FloatOp::Le => code.f64_le(),
+            FloatOp::Ge => code.f64_ge(),
+        };
+        if op.is_comparison() {
+            code.if_(BlockType::Empty).i64_const(TRUE).return_().end();
+            code.i64_const(FALSE as i64).return_();
+        } else {
+            self.return_float(code);
+        }
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Pushes the number in local `value` as an `f64`, for one operand of `op`. It is emitted directly inside a block, which it
+    /// leaves if the runtime must compute the result: for a value that is neither a fixnum nor a flonum in the word itself, for an
+    /// infinity or a NaN, and where an exact integer follows other rules than its `f64`.
+    fn push_float(&self, code: &mut InstructionSink<'_>, value: u32, op: FloatOp) {
+        code.local_get(value).i64_const(FLONUM_MASK as i64).i64_and().i64_const(FLONUM_MASK as i64).i64_eq();
+        code.if_(BlockType::Result(ValType::F64));
+        Self::special_distance(code, value);
+        code.i64_const(LAST_SPECIAL).i64_le_u().if_(BlockType::Result(ValType::F64));
+        Self::special_distance(code, value);
+        // The first two special doubles are 0.0 and -0.0, whose words differ by the step, a single bit.
+        code.i64_const(FLONUM_SPECIAL_STEP as i64).i64_gt_u().br_if(2);
+        Self::special_distance(code, value);
+        code.i64_const(i64::from(FLONUM_SPECIAL_STEP.leading_zeros())).i64_shl().f64_reinterpret_i64();
+        code.else_();
+        code.local_get(value).i64_const(!(FLONUM_MASK as i64)).i64_and();
+        code.i64_const(2).local_get(value).i64_const(63).i64_shr_u().i64_sub().i64_or();
+        code.i64_const(i64::from(FLONUM_ROTATE)).i64_rotr().f64_reinterpret_i64();
+        code.end();
+        code.else_();
+        code.local_get(value).i64_const(FIXNUM_MASK as i64).i64_and().i32_wrap_i64().br_if(1);
+        if matches!(op, FloatOp::Mul | FloatOp::Div) {
+            // The product with exact 0 is exact, and so is exact 0 divided by a flonum. A division by exact 0 is an error.
+            code.local_get(value).i64_eqz().br_if(1);
+        }
+        if op.is_comparison() {
+            // Comparisons are exact, so the integer must be one that an `f64` holds exactly.
+            code.local_get(value).i64_const(1).i64_shr_s().i64_const(EXACT_INTEGERS).i64_add();
+            code.i64_const(2 * EXACT_INTEGERS).i64_gt_u().br_if(1);
+        }
+        code.local_get(value).i64_const(1).i64_shr_s().f64_convert_i64_s();
+        code.end();
+    }
+
+    /// Pushes the distance of the word in local `value` from the word of 0.0, the first of the special doubles.
+    fn special_distance(code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const(FLONUM_SPECIAL_BASE as i64).i64_sub();
+    }
+
+    /// Returns the `f64` on the Wasm stack as a flonum. It is emitted directly inside a block, and goes on after its own code if the
+    /// flonum does not fit in a word.
+    fn return_float(&self, code: &mut InstructionSink<'_>) {
+        let bits = self.result;
+        code.i64_reinterpret_f64().local_tee(bits);
+        // The top three bits of the exponent are `011` or `100` for the doubles whose word is their bits rotated.
+        code.i64_const(60).i64_shr_u().i64_const(0b111).i64_and().i64_const(0b011).i64_sub().i64_const(2).i64_lt_u();
+        code.if_(BlockType::Empty);
+        code.local_get(bits).i64_const(i64::from(FLONUM_ROTATE)).i64_rotl().i64_const(FLONUM_MASK as i64).i64_or().local_tee(bits);
+        // Six of them have the words of the special doubles, so they are boxed.
+        code.i64_const(FLONUM_SPECIAL_BASE as i64).i64_sub().i64_const(LAST_SPECIAL).i64_le_u().br_if(1);
+        code.local_get(bits).return_().end();
+        // 0.0 and -0.0, as `push_float` reads them.
+        code.local_get(bits).i64_const(1).i64_shl().i64_const(0).i64_ne().br_if(0);
+        code.local_get(bits).i64_const(i64::from(FLONUM_SPECIAL_STEP.leading_zeros())).i64_shr_u();
+        code.i64_const(FLONUM_SPECIAL_BASE as i64).i64_add().return_();
     }
 
     /// Emits the body of [`Helper::Intrinsic`] for `values` values.

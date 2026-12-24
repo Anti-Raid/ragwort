@@ -247,6 +247,7 @@ exports! {
     TableLen = "gc_table_len" (I64) -> I32;
     TableGet = "gc_table_get" (I64, I64) -> I64;
     TableGetHinted = "gc_table_get_hinted" (I64, I64, I32) -> I64;
+    TableSetHinted = "gc_table_set_hinted" (I32) -> I64;
     HintCells = "gc_hint_cells" (I32) -> I32;
     HintEpochAddr = "gc_hint_epoch_addr" () -> I32;
     TableHas = "gc_table_has" (I64, I64) -> I32;

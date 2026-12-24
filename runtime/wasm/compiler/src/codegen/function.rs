@@ -14,7 +14,7 @@ use ragwort_common_core::{Fault, MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
-use ragwort_wasm_inline::{Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
+use ragwort_wasm_inline::{FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
     ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
     ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
@@ -1550,6 +1550,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     return;
                 }
                 Intrinsic::Mul => return self.multiply(code, op, first, second, into),
+                Intrinsic::Div => {
+                    code.block(BlockType::Empty);
+                    self.float(code, FloatOp::Div, first, second, into);
+                    self.slow_call(code, op, &[first, second]);
+                    code.local_set(into).end();
+                    self.raise_on_error(code, into);
+                    return;
+                }
                 Intrinsic::BitwiseAnd => return self.bit_and(code, op, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, op, first, second, into),
                 Intrinsic::Cons => {
@@ -1574,6 +1582,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             && self.first_cell + self.cells < HINT_CELLS_MAX
         {
             return self.table_ref(code, table, key, default, into);
+        }
+        if let [table, key, new] = locals[..]
+            && intrinsic == Intrinsic::TableSet
+            && self.values.constant_of.contains_key(&args[1].0)
+            && self.first_cell + self.cells < HINT_CELLS_MAX
+            && self.table_set(code, table, key, new, into)
+        {
+            return;
         }
         if let [vector, index, new] = locals[..]
             && intrinsic == Intrinsic::VectorSet
@@ -1679,9 +1695,25 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         code.i64_const(0).i64_lt_s().br_if(0);
         code.local_get(result).local_set(into).br(1).end();
+        let float = if adds {
+            FloatOp::Add
+        } else {
+            FloatOp::Sub
+        };
+        self.float(code, float, first, second, into);
         self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
+    }
+
+    /// Computes `op` on two numbers that are not both fixnums, through the module's helper for flonums. It is emitted directly inside a
+    /// block: with the result in `into` it leaves that block, and it goes on after its own code if the runtime must compute it.
+    fn float(&self, code: &mut InstructionSink<'_>, op: FloatOp, first: u32, second: u32, into: u32) {
+        let Some(helper) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::Float(op))) else { return };
+        // `into` may be the local of an operand, which the runtime call still needs.
+        code.local_get(first).local_get(second).call(helper).local_tee(self.wide);
+        code.i64_const(ragwort_wasm_layout::BROKEN as i64).i64_ne().if_(BlockType::Empty);
+        code.local_get(self.wide).local_set(into).br(1).end();
     }
 
     /// Multiplies two fixnums inline, or calls intrinsic `op` when either is no fixnum, either is too large, or the product
@@ -1700,6 +1732,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // The product is a fixnum if shifting it into place and back keeps it.
         code.i64_const(1).i64_shl().i64_const(1).i64_shr_s().local_get(product).i64_ne().br_if(0);
         code.local_get(product).i64_const(1).i64_shl().local_set(into).br(1).end();
+        self.float(code, FloatOp::Mul, first, second, into);
         self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
@@ -1776,6 +1809,28 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.raise_on_error(code, into);
     }
 
+    /// Writes `new` to the constant key in `key` of `table` through an inline cache cell of this site. Emits nothing and returns `false`
+    /// if the site keeps too many values for a helper. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
+    fn table_set(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, new: u32, into: u32) -> bool {
+        let Some(set) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableSet(self.keep.len() + 3))) else { return false };
+        let Some(write) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableWrite)) else { return false };
+        let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
+        self.cells += 1;
+        code.block(BlockType::Empty);
+        code.local_get(table).local_get(key).local_get(new);
+        code.global_get(self.plan.cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
+        code.call(write).local_tee(self.wide).i64_const(ragwort_wasm_layout::BROKEN as i64).i64_ne().br_if(0);
+        for local in &self.keep {
+            code.local_get(*local);
+        }
+        code.local_get(table).local_get(key).local_get(new);
+        code.global_get(self.plan.cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
+        code.call(set).local_set(self.wide).end();
+        code.local_get(self.wide).local_set(into);
+        self.raise_on_error(code, into);
+        true
+    }
+
     /// Ands two fixnums inline, or calls intrinsic `op` when either is no fixnum. The tag bit of a fixnum is 0, so the and of
     /// two fixnums is the fixnum of the and of their numbers.
     fn bit_and(&mut self, code: &mut InstructionSink<'_>, op: u32, first: u32, second: u32, into: u32) {
@@ -1816,6 +1871,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Compare::Ge => code.i64_ge_s(),
         };
         code.select().local_set(into).br(1).end();
+        let float = match compare {
+            Compare::Eq => FloatOp::Eq,
+            Compare::Lt => FloatOp::Lt,
+            Compare::Gt => FloatOp::Gt,
+            Compare::Le => FloatOp::Le,
+            Compare::Ge => FloatOp::Ge,
+        };
+        self.float(code, float, first, second, into);
         self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);

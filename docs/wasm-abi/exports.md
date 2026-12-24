@@ -126,6 +126,7 @@ intrinsic.
 | `gc_table_len` | `(table: u64) -> i32` | host | Number of entries in `table`. |
 | `gc_table_get` | `(table: u64, key: u64) -> u64` | host | Looks up `key`; returns `ERROR_SENTINEL` with `ERR_NOT_FOUND` if absent. |
 | `gc_table_get_hinted` | `(table: u64, key: u64, cell: u32) -> u64` | both | As `gc_table_get`, and fills the cell at `cell` for the inline read (Section 4.12). |
+| `gc_table_set_hinted` | `(cell: u32) -> u64` | compiled code | Runs `table-set!` on the top three slots, the table, the key and the value, and pops them as `gc_intrinsic` does. Fills the cell at `cell` for the inline write (Section 4.12). Returns `#<void>`. With a `cell` that is none it fails with `ERR_INVALID_ARG` and pops nothing. |
 | `gc_table_has` | `(table: u64, key: u64) -> i32` | host (optional) | Returns `1` if `key` is present, `0` if absent, or negative error. |
 | `gc_table_set` | `(table: u64, key: u64, val: u64) -> i32` | host | Inserts or updates `(key, val)`. Fails with `-ERR_IMMUTABLE` if frozen. |
 | `gc_table_delete` | `(table: u64, key: u64) -> i32` | host (optional) | Removes `key`. Returns `1` if removed, `0` if absent, or negative error (`-ERR_IMMUTABLE` if frozen). |
@@ -227,7 +228,7 @@ See [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
 | `gc_stack_window` | `() -> u32` | both | Fixed byte address of the 64-byte `Window` struct in linear memory. |
-| `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | both | Allocates a `WasmCoroutine` in `CORO_NEW` state with body `entry` and a segment of `slots` words (`0` → 128; minimum 8) that starts with a start record. `ERR_INVALID_ARG` before `gc_set_support`. |
+| `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | both | Allocates a `WasmCoroutine` in `CORO_NEW` state with body `entry` and a segment of `slots` words (`0` → 32; minimum 8) that starts with a start record. `ERR_INVALID_ARG` before `gc_set_support`. |
 | `gc_coroutine_current` | `() -> u64` | host | Returns the currently running coroutine, or `#f` when running on the main stack. |
 | `gc_running` | `() -> u64` | compiled code | Returns the currently running coroutine, or a persistent `CORO_RUNNING` coroutine handle representing the main stack (for `co/running`). |
 | `gc_main_coroutine` | `() -> u64` | host | Returns the persistent coroutine handle that represents the main stack, also while a coroutine runs (4.19). |

@@ -2,6 +2,7 @@
 
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::gc::raw::Raw;
+use ragwort_common_types::gc::slot;
 
 use crate::abi::*;
 use crate::test_ops::{continuation_winders, coroutine_state, root, set_root};
@@ -15,7 +16,7 @@ use ragwort_wasm_layout::{
 
 use crate::{CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, WasmCoroutine, WasmCoroutineFields, stress_collections, with_arena_mut};
 
-use super::{MAIN_SLOTS, SLOT, push};
+use super::{DEFAULT_SLOTS, MAIN_SLOTS, SLOT, push};
 
 fn fix(n: i64) -> u64 {
     Value::fixnum(n).expect("fixnum").to_bits()
@@ -27,6 +28,16 @@ fn set_slot(index: usize, bits: u64) {
         rt.arena.mutate(|mc| {
             let (segment, _) = rt.stacks.place(mc, Value::from_bits(rt.stacks.current)).expect("a segment");
             segment.slots(mc).set(mc, index, Value::from_bits(bits));
+        });
+    });
+}
+
+/// Writes `bits` to slot `index` of the current segment as compiled code does, without a write barrier.
+fn set_unseen_slot(index: usize, bits: u64) {
+    with_arena_mut((), |rt| {
+        rt.arena.mutate(|mc| {
+            let (segment, _) = rt.stacks.place(mc, Value::from_bits(rt.stacks.current)).expect("a segment");
+            segment.item_slots::<slot::u64>(mc).words()[index].set(bits);
         });
     });
 }
@@ -135,6 +146,13 @@ fn symbol(name: &str) -> u64 {
             let symbols = Symbols::of_arena(mc).expect("symbols");
             symbols.intern_str(&Strings::new(mc), name).expect("room").value(mc).to_bits()
         })
+    })
+}
+
+/// Returns the body of coroutine `co`.
+fn proc_of(co: u64) -> u64 {
+    with_arena_mut(0, |rt| {
+        rt.arena.mutate(|mc| Value::from_bits(co).downcast::<WasmCoroutine>(mc).expect("a coroutine").proc(mc).to_bits())
     })
 }
 
@@ -438,6 +456,135 @@ fn collect_between_steps() {
 }
 
 #[test]
+fn the_body_of_a_coroutine_follows_a_move_before_the_first_resume() {
+    start(4 << 20, 1);
+    for number in 0..2000 {
+        gc_cons(fix(number), fix(0));
+    }
+    let co = gc_make_coroutine(gc_cons(fix(7), fix(8)), 0);
+    set_root(0, co);
+    let before = proc_of(co);
+    collect_between_steps();
+    let co = root(0);
+    let body = proc_of(co);
+    assert_ne!(body, before, "the collection moved nothing");
+    assert_eq!(gc_coroutine_resume(co, fix(5)), 0);
+    assert_eq!(slot(START_BODY as usize), body);
+}
+
+/// Returns whether coroutine `co` has a segment.
+fn has_segment(co: u64) -> bool {
+    with_arena_mut(false, |rt| {
+        rt.arena.mutate(|mc| Value::from_bits(co).downcast::<WasmCoroutine>(mc).expect("a coroutine").segment(mc) != Value::FALSE)
+    })
+}
+
+/// Returns the bytes in use after a full collection between steps, without the pages that it freed.
+fn used_after_collection() -> usize {
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect(), OK);
+    assert_eq!(gc_trim(), OK);
+    let used = gc_used_bytes() as usize;
+    assert_eq!(gc_begin_step(), OK);
+    used
+}
+
+#[test]
+fn an_ended_coroutine_keeps_no_segment() {
+    start(4 << 20, 1);
+    let no = Value::FALSE.to_bits();
+    set_sp(2);
+    // Ended by its body, and closed before and after its first resume.
+    let finished = gc_make_coroutine(no, 0);
+    assert_eq!(gc_coroutine_resume(finished, fix(1)), 0);
+    assert!(has_segment(finished));
+    assert_eq!(gc_coroutine_finish(fix(2)), 0);
+    let closed = gc_make_coroutine(no, 0);
+    assert_eq!(gc_coroutine_close(closed, no), 0);
+    let suspended = gc_make_coroutine(no, 0);
+    assert_eq!(gc_coroutine_resume(suspended, fix(1)), 0);
+    assert_eq!(gc_coroutine_suspend(fix(2)), 0);
+    assert!(has_segment(suspended));
+    assert_eq!(gc_coroutine_close(suspended, no), 0);
+    for co in [finished, closed, suspended] {
+        assert_eq!((coroutine_state(co), has_segment(co)), (CORO_DEAD, false));
+        // It cannot run again.
+        gc_coroutine_resume(co, no);
+        assert_eq!(gc_coroutine_current(), no);
+    }
+}
+
+#[test]
+fn idle_and_ended_coroutines_are_small() {
+    const COUNT: usize = 2000;
+    for (ended, most) in [(false, 440), (true, 144)] {
+        start(4 << 20, 1);
+        let no = Value::FALSE.to_bits();
+        let before = used_after_collection();
+        let mut list = Value::NULL.to_bits();
+        for _ in 0..COUNT {
+            let co = gc_make_coroutine(no, 0);
+            assert_eq!(gc_coroutine_resume(co, no), 0);
+            let moved = if ended {
+                gc_coroutine_finish(no)
+            } else {
+                gc_coroutine_suspend(no)
+            };
+            assert_eq!(moved, 0);
+            list = gc_cons(co, list);
+            set_root(0, list);
+        }
+        let each = (used_after_collection() - before) / COUNT;
+        assert!(each <= most, "{each} bytes for each coroutine, ended: {ended}");
+    }
+}
+
+/// An ended coroutine's segment that survived a collection stays on the heap until a full one. What was on it does not.
+#[test]
+fn a_minor_collection_frees_what_an_ended_coroutine_had_on_its_stack() {
+    const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
+    start(4 << 20, 1);
+    assert_eq!(gc_grow_external_marks(64), OK);
+    let co = gc_make_coroutine(Value::FALSE.to_bits(), 0);
+    set_root(0, co);
+    assert_eq!(gc_coroutine_resume(co, fix(1)), 0);
+    write_record(4, 0, 7, RecordKind::Call, &[fix(2)]);
+    set_frame(4 * SLOT);
+    set_sp(8);
+    // The collection leaves the runtime's stack on the segment, with 8 slots in use.
+    assert_eq!((gc_end_step(), gc_collect(), gc_begin_step()), (OK, OK, OK));
+    assert_eq!(gc_coroutine_current(), root(0));
+    set_unseen_slot(7, gc_make_external(INDEXED, 5));
+    assert_eq!(gc_coroutine_finish(fix(2)), 0);
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect_minor(), OK);
+    assert!(!with_arena_mut(true, |rt| rt.arena.is_index_marked(5)));
+}
+
+#[test]
+fn a_reset_coroutine_gets_a_new_segment() {
+    start(4 << 20, 2);
+    let no = Value::FALSE.to_bits();
+    set_sp(2);
+    let co = gc_make_coroutine(no, 0);
+    set_root(0, co);
+    assert_eq!(gc_coroutine_resume(co, fix(1)), 0);
+    assert_eq!(gc_stack_grow(500), OK);
+    assert!(len() > 500);
+    assert_eq!(gc_coroutine_finish(fix(2)), 0);
+    collect_between_steps();
+    // Any procedure is a body.
+    let body = gc_make_closure(3, 0, 0);
+    set_root(1, body);
+    assert_eq!(gc_coroutine_close(root(0), root(1)), 0);
+    collect_between_steps();
+    assert_eq!(coroutine_state(root(0)), crate::CORO_NEW);
+    assert_eq!(gc_coroutine_resume(root(0), fix(5)), 0);
+    assert_eq!((len(), sp(), slot(START_BODY as usize)), (DEFAULT_SLOTS as usize, START_RECORD_SLOTS as usize, root(1)));
+    assert_eq!(resume_of(0), support(Support::Start));
+}
+
+#[test]
 fn a_small_continuation_is_copied_and_returns_above_any_delimiter() {
     start(4 << 20, 2);
     // An entry record at slot 0, then two call records: one at slot 5 holding a pair, one at slot 9.
@@ -668,6 +815,7 @@ fn closing_a_waiting_chain_calls_the_finalizers_of_each_coroutine() {
     assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_WAITING, CORO_WAITING));
     let mut at = gc_coroutine_close(outer, no);
     assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_DEAD, CORO_DEAD));
+    assert!(!has_segment(outer) && !has_segment(inner));
     for finalizer in finalizers.iter().rev() {
         let (procedure, how, next) = finalizer_call(at);
         assert_eq!(procedure, *finalizer);

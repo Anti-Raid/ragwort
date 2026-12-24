@@ -46,16 +46,16 @@ crate::gc::objects! {
     /// A number of the host, of the host's kind `kind`. The number is an index if `kind` has the bit [`crate::gc::host_marks::INDEXED`].
     pub(crate) struct External {} header { kind: Bits, number: Index }
     /// Hash table. In map mode (`shape == None`): `pairs` holds insertion-ordered entries, `index` maps hashes to entries,
-    /// `live` counts live entries, `used` counts occupied + tombstone slots, `seed` seeds hashes, and `epoch` tracks GC moves (`u64::MAX` if no identity-hashed keys).
+    /// `live` counts live entries, `used` counts occupied + tombstone slots, and `epoch` tracks GC moves (`u64::MAX` if no identity-hashed keys).
     ///
     /// In shape mode (`shape != None`): `index` is unused and `pairs` stores one value per shape slot (`Value::BROKEN` if absent).
     ///
-    /// `meta` is the table's meta table, or `#f`.
-    pub(crate) struct Table { index: Member<TableIndex>, pairs: Member<TableEntries>, live: u64, used: u64, seed: u64, epoch: u64, shape: Member<TableShape>, meta: Value }
+    /// `meta` is the table's meta table, or `#f`. `frozen` is 1 for a frozen table without a shape. A frozen table with one has the shape's frozen twin.
+    pub(crate) struct Table { index: Member<TableIndex>, pairs: Member<TableEntries>, used: u64, epoch: u64, shape: Member<TableShape>, meta: Value } header { mut live: Count, mut frozen: Bits }
     /// Compact shaped table storing values inline in `shape` key order (`Value::BROKEN` for absent keys; `live` counts present keys).
     /// Adding a key outside `shape` migrates entries to `own` and clears `shape`. The meta table is in `shape` (a meta twin), or in `own`.
-    pub(crate) struct TableRecord { shape: Member<TableShape>, own: Member<Table>, live: u64 } items Value
-    /// Shared key layout for shaped tables: first `count` keys in `pairs` (with unused value slots) and hash `index` with `seed`.
+    pub(crate) struct TableRecord { shape: Member<TableShape>, own: Member<Table> } header { mut live: Bits } items Value
+    /// Shared key layout for shaped tables: first `count` keys in `pairs` (with unused value slots) and hash `index`.
     ///
     /// Forms a tree via `parent`/`key` and weak `children` (`listed` entries, optionally indexed by `links`).
     /// Shapes share `pairs`/`index` with their first child, so reads stop at `count`.
@@ -63,7 +63,7 @@ crate::gc::objects! {
     /// `frozen` points to an internal frozen twin sharing the same arrays; the twin points back via `thawed` and has no children.
     ///
     /// A meta twin is a shape of records with the meta table `meta`. It shares the arrays of `plain`, which lists it weakly in `metas`.
-    pub(crate) struct TableShape { index: Member<TableIndex>, pairs: Member<TableEntries>, seed: u64, count: u64, parent: Member<TableShape>, key: Value, children: Member<ShapeChildren>, links: Member<TableIndex>, listed: u64, frozen: Member<TableShape>, thawed: Member<TableShape>, meta: Value, plain: Member<TableShape>, metas: Member<ShapeChildren> }
+    pub(crate) struct TableShape { index: Member<TableIndex>, pairs: Member<TableEntries>, count: u64, parent: Member<TableShape>, key: Value, children: Member<ShapeChildren>, links: Member<TableIndex>, listed: u64, frozen: Member<TableShape>, thawed: Member<TableShape>, meta: Value, plain: Member<TableShape>, metas: Member<ShapeChildren> }
     /// Weak child-shape list; dead slots remain empty until compacted on resize.
     pub(crate) struct ShapeChildren {} items Weak<TableShape>
     /// Linear-probing hash index: `0` is empty, otherwise `(hash_hi32 << 32) | (entry_index + 1)`.

@@ -3,7 +3,7 @@
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
-use ragwort_common_types::table::{Shape, Table, Tables};
+use ragwort_common_types::table::{Place, Shape, Table, Tables};
 use ragwort_common_types::vector::Vectors;
 use ragwort_common_core::HostContext;
 
@@ -56,13 +56,13 @@ impl TablesArea {
             Intrinsic::TableRef | Intrinsic::TableSet | Intrinsic::TableHas => {
                 let table = TablesArea::table_of(operands.get(0))?;
                 let key = operands.get(1);
+                if op == Intrinsic::TableSet {
+                    Intrinsic::table_set(mc, fuel, table, key, operands.get(2))?;
+                    return Ok(Value::VOID);
+                }
                 TablesArea::charge(mc, table, key, fuel)?;
                 let result = match op {
                     Intrinsic::TableRef => table.get(mc, key)?.unwrap_or(operands.get(2)),
-                    Intrinsic::TableSet => {
-                        table.set(mc, key, operands.get(2))?;
-                        Value::VOID
-                    }
                     _ => Value::boolean(table.has(mc, key)?),
                 };
                 // Each of these operations can allocate: a table rebuilds a stale index.
@@ -106,6 +106,17 @@ impl TablesArea {
             fuel.spend_work(mc, table.len(mc) as u64)?;
         }
         Ok(())
+    }
+}
+
+impl Intrinsic {
+    /// Sets `key` of `table` to `value` as `table-set!` does, with its charges, and returns where the value is.
+    #[inline(always)]
+    pub fn table_set<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, table: Table<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, Fault> {
+        TablesArea::charge(mc, table, key, fuel)?;
+        let place = table.set_finding(mc, key, value)?;
+        fuel.made(mc, Value::VOID);
+        Ok(place)
     }
 }
 

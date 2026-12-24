@@ -73,7 +73,7 @@ is. The loader reads `#<void>` for it from the program vector, makes every const
 The code stores values only where a call may collect, and only on that call's path:
 
 - `gc_intrinsic`, including a spread intrinsic call (`gc_stack_spread`, then `gc_intrinsic`): the values go just below the arguments, with one check for room.
-- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, and `gc_intrinsic` for vectors and structs) and of inline table reads (`gc_table_get_hinted`). The fast paths store nothing.
+- The slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, and `gc_intrinsic` for vectors and structs) and of inline table reads and writes (`gc_table_get_hinted`, `gc_table_set_hinted`). The fast paths store nothing.
 - `gc_make_case_closure`, `gc_running`, `gc_make_coroutine` and `gc_error_irritants`.
 - Each call of a native function, whose own calls may collect.
 - The conses that build a list of arguments: the procedure and the values not yet in the list are kept around all of them.
@@ -289,10 +289,17 @@ and its result are `i64`s. A site that would pass more than 32 values does the w
 | Host call's call | a host call answered `HOST_TAIL_CALL` (4.9) | the procedure |
 | Write barrier | the stored value is an object (4.7) | the object that it is stored in, the slot's word offset from its header, the value |
 | Table read | the read at the site does not find the value (4.12) | the table, the key, the address of the cell |
+| Table write | the program sets a constant key of a table (4.12) | the table, the key, the value, the address of the cell |
+| Table write's call | the table write helper returned `BROKEN` | the live values to keep, the table, the key, the value, the address of the cell |
+| Flonum operation | the operands of `+`, `-`, `*`, `=`, `<`, `>`, `<=` or `>=` are not both fixnums or the result is none, and for every `/` of two numbers | the two operands |
 
 A helper that keeps live values stores them at `Window.sp`, makes its runtime call, takes them off again and returns the result. The
 site itself reads only records and tables with a shape. The table read helper covers the other rules of 4.12 and returns `BROKEN`
 if they do not answer either. The site then calls `gc_table_get_hinted` through a helper that keeps its live values.
+
+A flonum helper computes with flonums that are in the value word itself, and with a fixnum beside one. It gives the results of the
+runtime: a product with exact `0` is exact, and an integer is compared exactly. It returns `BROKEN` for everything else, such as a boxed
+flonum, an infinity or a NaN as an operand or a result, and the site then calls the intrinsic.
 
 An operation that always calls the runtime, such as `string-append`, stores its values in place, as the extra call would cost it
 about 3 ns.

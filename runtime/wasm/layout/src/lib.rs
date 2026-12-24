@@ -98,7 +98,7 @@ pub mod objects {
     /// Coroutine whose frames live on its own segment. See `ragwort_wasm_gc::coroutines`.
     pub struct WasmCoroutine {
         proc: Value,
-        /// The coroutine's segment, replaced when it grows.
+        /// The coroutine's segment, replaced when it grows. `#f` once the coroutine has ended.
         segment: Value,
         /// The coroutine that resumed it while it runs, `#f` for the main program or while it is away.
         resumer: Value,

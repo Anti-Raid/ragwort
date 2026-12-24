@@ -2440,6 +2440,25 @@ fn a_reset_coroutine_runs_a_new_body() {
 }
 
 #[test]
+fn ended_coroutines_give_their_stacks_back() {
+    // The stacks of all of them would need several times the heap. Each ends in one of four ways, and then runs a new body.
+    let source = "(define (deep n) (if (eqv? n 0) (co/yield 1) (+ 1 (deep (- n 1)))))
+        (define (ended i)
+          (define co (make-coroutine (lambda () (deep 400))))
+          (co/resume co)
+          (case (remainder i 4)
+            ((0) (co/resume co 0))
+            ((1) (co/close co))
+            ((2) (guard (e (#t e)) (co/resume-error co 'bad)))
+            (else (co/reset co (lambda () (values 1 2))) (call-with-values (lambda () (co/resume co)) list)))
+          co)
+        (define kept (let loop ((i 0) (made '())) (if (eqv? i 8000) made (loop (+ i 1) (cons (ended i) made)))))
+        (define (again co) (co/reset co (lambda () (+ 1 (deep 3)))) (co/resume co) (co/resume co 5))
+        (list (length kept) (foldl + 0 (map again kept)))";
+    assert_eq!(eval_in(&mut arena_of(16 << 20), source), Ok(Ok("(8000 72000)".to_string())));
+}
+
+#[test]
 fn a_coroutine_resumed_with_an_error_raises_it_at_its_yield() {
     // The coroutine catches the value where it yielded, and goes on.
     let caught = "(let ((co (make-coroutine (lambda () (let ((got (guard (e (#t (list 'caught e))) (co/yield 'ready)))) (co/yield got) 'end)))))
@@ -4891,3 +4910,138 @@ mod order;
 
 #[path = "large.rs"]
 mod large;
+
+/// Every pair of these numbers gives the same result inline and through the runtime, which `rg/intr/apply` always calls.
+#[test]
+fn inline_arithmetic_on_flonums_agrees_with_the_runtime() {
+    // The doubles around 2^-255 have the words of 0.0, the infinities and the NaNs, so they are boxed. The inline range ends near 2^-255
+    // and 2^257. Integers past 2^53 are not all doubles.
+    let program = "
+        (define tiny (expt 2.0 -255))
+        (define next (+ 1.0 (expt 2.0 -52)))
+        (define huge (expt 2.0 257))
+        (define some (list 0.0 -0.0 1.0 -1.0 0.5 1.5 -2.25 0.1 3.0 1e10 1e-10 1e70 -1e-70 1e200 -1e200 1e-200 1e308 5e-324
+            tiny (- tiny) (* tiny next) (* tiny next next) (* tiny next next next) (* 2.0 tiny) (* 0.5 tiny) (* 4.0 tiny) huge (- huge) (* 0.5 huge) (* huge (- 1.0 (expt 2.0 -53)))
+            +inf.0 -inf.0 +nan.0 9007199254740992.0 9007199254740994.0
+            0 1 -1 2 3 7 9007199254740991 9007199254740992 9007199254740993 -9007199254740993 4611686018427387903 -4611686018427387904
+            (expt 2 80) (/ 1 3) 'x))
+        (define (same? a b) (or (eqv? a b) (and (number? a) (number? b) (nan? a) (nan? b))))
+        (define-syntax result (syntax-rules () ((_ body) (guard (e (#t (error-object-kind e))) body))))
+        (define wrong '())
+        (define-syntax check
+          (syntax-rules ()
+            ((_ op a b)
+             (let ((inline (result (op a b))) (called (result (rg/intr/apply op (list a b)))))
+               (if (same? inline called) #f (set! wrong (cons (list 'op a b inline called) wrong)))))))
+        (define count 0)
+        (for-each
+          (lambda (a)
+            (for-each
+              (lambda (b)
+                (set! count (+ count 1))
+                (check + a b) (check - a b) (check * a b) (check / a b)
+                (check = a b) (check < a b) (check > a b) (check <= a b) (check >= a b))
+              some))
+          some)
+        (list count wrong)";
+    assert_eq!(eval(program), "(2500 ())");
+    assert_eq!(eval("(list (+ -0.0 -0.0) (rg/intr/apply + (list -0.0 -0.0 -0.0)) (+ 0 -0.0))"), "(-0.0 -0.0 0.0)");
+}
+
+/// Chains of random operations, so that results become operands.
+#[test]
+fn chains_of_inline_flonum_operations_agree_with_the_runtime() {
+    let program = "
+        (define (next r) (bitwise-and (+ (* r 1103515245) 12345) 1073741823))
+        (define (step which a b)
+          (case which ((0) (+ a b)) ((1) (- a b)) ((2) (* a b)) (else (/ a b))))
+        (define (called which a b)
+          (case which ((0) (rg/intr/apply + (list a b))) ((1) (rg/intr/apply - (list a b))) ((2) (rg/intr/apply * (list a b))) (else (rg/intr/apply / (list a b)))))
+        (let loop ((i 0) (r 7) (a 1.5) (b 1.5) (restarts 0))
+          (if (= i 30000)
+              (list 'same (> restarts 0))
+              (let* ((operand (- (/ (bitwise-and r 4095) 256.0) 8.0)) (which (bitwise-and (arithmetic-shift r -12) 3))
+                     (inline (step which a operand)) (runtime (called which b operand)))
+                (cond ((or (nan? inline) (infinite? inline) (= inline 0.0)) (loop (+ i 1) (next r) 1.5 1.5 (+ restarts 1)))
+                      ((eqv? inline runtime) (loop (+ i 1) (next r) inline runtime restarts))
+                      (else (list which a operand inline runtime))))))";
+    assert_eq!(eval(program), "(same #t)");
+}
+
+#[test]
+fn inline_field_writes_agree_with_the_runtime() {
+    // One site writes to a record, to a table with a shape, to one that lacks the key, to one without a shape and to a frozen one.
+    let program = "
+        (define (put! t v) (table-set! t 'x v) t)
+        (define (grown) (let ((t (make-table))) (table-set! t 'y 0) (table-set! t 'x 0) t))
+        (define (plain) (let ((t (make-table))) (table-set! t 5 0) (table-set! t 'x 0) t))
+        (define (without) (let ((t (table 'x 0 'y 1))) (table-delete! t 'x) t))
+        (define (state t) (list (table-ref t 'x) (table-length t) (table-keys t)))
+        (define (turn i)
+          (let ((record (table 'x 0 'y 1)) (shaped (grown)) (map (plain)) (gone (without)) (empty (make-table)) (frozen (table-freeze! (table 'x 0 'y 1))))
+            (put! record i) (put! record i) (put! shaped i) (put! map i) (put! gone i) (put! empty i)
+            (list (map-state record) (state shaped) (state map) (state gone) (state empty)
+                  (guard (e (#t (list (error-object-kind e) (table-ref frozen 'x)))) (put! frozen i))
+                  (guard (e (#t (error-object-kind e))) (put! i i)))))
+        (define (map-state t) (state t))
+        (let loop ((i 0) (last #f)) (if (= i 50) last (loop (+ i 1) (turn i))))";
+    assert_eq!(eval(program), "((49 2 (x y)) (49 2 (y x)) (49 2 (5 x)) (49 2 (y x)) (49 1 (x)) (immutable 0) wrong-type)");
+    // Each kind of table has a site of its own here, whose cell stays filled, so the writes are inline. Reading the whole table back
+    // shows a write to another entry.
+    let program = "
+        (define record (table 'x 0 'y 1 'z 2))
+        (define shaped (make-table))
+        (table-set! shaped 'w 5) (table-set! shaped 'x 0) (table-set! shaped 'y 1)
+        (define gone (table 'x 0 'y 1))
+        (define (contents t) (map (lambda (key) (list key (table-ref t key))) (table-keys t)))
+        (let loop ((i 0))
+          (if (< i 50)
+              (begin
+                (table-set! record 'y i)
+                (table-set! shaped 'x i)
+                ; The key goes and comes back, so the site meets an entry without a value.
+                (table-set! gone 'x i)
+                (if (= (remainder i 7) 6) (table-delete! gone 'x) #f)
+                (loop (+ i 1)))
+              #f))
+        (list (contents record) (contents shaped) (contents gone) (table-length gone))";
+    assert_eq!(eval(program), "(((x 0) (y 49) (z 2)) ((w 5) (x 49) (y 1)) ((y 1) (x 49)) 2)");
+    // The error names the operation and its arguments.
+    assert_eq!(
+        eval("(define (put! t) (table-set! t 'x 2)) (put! (table 'x 1)) (put! (table 'x 1)) (guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) (put! 5))"),
+        "(wrong-type (5 x 2))"
+    );
+}
+
+/// The collector sees an object that only an inline write put into an old table. Each value is read 200 turns after its write, so
+/// minor collections run in between.
+#[test]
+fn objects_written_inline_into_old_tables_survive() {
+    let program = "
+        (define count 200)
+        (define records (make-vector count #f))
+        (define shaped (make-vector count #f))
+        (let fill ((i 0))
+          (if (< i count)
+              (let ((grown (make-table)))
+                (table-set! grown 'a 0)
+                (table-set! grown 'x #f)
+                (vector-set! records i (table 'x #f 'y #f))
+                (vector-set! shaped i grown)
+                (fill (+ i 1)))
+              #f))
+        (define (waste n) (if (= n 0) #f (begin (vector n n n n) (waste (- n 1)))))
+        (let loop ((i 0))
+          (if (= i 6000)
+              'kept
+              (let* ((at (remainder i count)) (record (vector-ref records at)) (grown (vector-ref shaped at)) (old (- i count)))
+                (if (or (< old 0)
+                        (and (equal? (table-ref record 'x) (list old (+ old 1))) (equal? (table-ref grown 'x) (vector old (list old)))))
+                    (begin
+                      (table-set! record 'x (list i (+ i 1)))
+                      (table-set! grown 'x (vector i (list i)))
+                      (waste 200)
+                      (loop (+ i 1)))
+                    (list 'lost i)))))";
+    assert_eq!(eval(program), "kept");
+}

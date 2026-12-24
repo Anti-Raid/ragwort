@@ -89,6 +89,8 @@ const STILL: u64 = u64::MAX;
 const UNLINKED: u64 = u64::MAX - 1;
 /// Mask for the low 32 bits of an index slot (`entry_index + 1`).
 const ENTRY: u64 = u32::MAX as u64;
+/// Index slots that a search reads for one unit of work. Most searches end sooner and cost none.
+const PROBES: usize = 8;
 /// Domain-separation constants mixed into symbol, string, and external-value hashes.
 const SYMBOL: u64 = 0x5851_F42D_4C95_7F2D;
 const STRING: u64 = 0xD6E8_FEB8_6659_FD93;
@@ -190,7 +192,7 @@ impl<'gc> Shape<'gc> {
 
     /// Returns `key`'s slot index in this shape, or `None` if absent.
     pub fn position(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<usize>, Error> {
-        self.position_hashed(mc, key, hash(mc, self.0.seed(mc), key)?.hash)
+        self.position_hashed(mc, key, hash(mc, key)?.hash)
     }
 
     /// Like [`Shape::position`] using a precomputed `hash_of_key`.
@@ -263,7 +265,7 @@ impl<'gc> Shape<'gc> {
             mc.spend_work(1)?;
             let Some(parent) = shape.0.parent(mc) else { return Ok(root == Some(shape.0)) };
             let key = shape.0.key(mc);
-            let hashed = hash(mc, parent.seed(mc), key)?;
+            let hashed = hash(mc, key)?;
             if Self(parent).found(mc, key, hashed.hash)? != Some(shape) {
                 return Ok(false);
             }
@@ -307,7 +309,7 @@ impl<'gc> Shape<'gc> {
             }
         }
         let Some(slot) = free else { return Ok(None) };
-        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.seed(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, None, meta, Some(shape), None)?;
+        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, None, meta, Some(shape), None)?;
         slots.set(mc, slot, Some(twin));
         Ok(Some(Self(twin)))
     }
@@ -327,7 +329,7 @@ impl<'gc> Shape<'gc> {
             return Ok(Self(twin));
         }
         let shape = self.0;
-        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.seed(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape), Value::FALSE, None, None)?;
+        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape), Value::FALSE, None, None)?;
         shape.set_frozen(mc, Some(twin));
         Ok(Self(twin))
     }
@@ -343,7 +345,7 @@ impl<'gc> Shape<'gc> {
             return plain.child(mc, key);
         }
         let key = stored(mc, key)?;
-        let hashed = hash(mc, self.0.seed(mc), key)?;
+        let hashed = hash(mc, key)?;
         if self.position_hashed(mc, key, hashed.hash)?.is_some() {
             return Err(ShapeError::Duplicate(self.len(mc)));
         }
@@ -434,14 +436,13 @@ impl<'gc> Shape<'gc> {
             None
         };
         let slots = grown.items(mc);
-        let seed = self.0.seed(mc);
         let mut kept = 0;
         if let Some(children) = children {
             for slot in 0..listed {
                 if let Some(sibling) = children.get(slot) {
                     slots.set(mc, kept, Some(sibling));
                     if let Some(links) = links {
-                        link(mc, links.items(mc), hash(mc, seed, sibling.key(mc))?.hash, kept);
+                        link(mc, links.items(mc), hash(mc, sibling.key(mc))?.hash, kept);
                     }
                     kept += 1;
                 }
@@ -461,13 +462,12 @@ impl<'gc> Shape<'gc> {
     fn extended(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Self, Error> {
         let count = self.len(mc);
         let (index, pairs) = self.arrays_with(mc, key, hash_of_key)?;
-        Ok(Self(objects::TableShape::new(mc, index, pairs, self.0.seed(mc), count as u64 + 1, Some(self.0), key, None, None, 0, None, None, Value::FALSE, None, None)?))
+        Ok(Self(objects::TableShape::new(mc, index, pairs, count as u64 + 1, Some(self.0), key, None, None, 0, None, None, Value::FALSE, None, None)?))
     }
 
     /// Returns shared or freshly copied `(index, pairs)` arrays containing `self`'s keys plus `key`.
     fn arrays_with(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Arrays<'gc>, Error> {
         let count = self.len(mc);
-        let seed = self.0.seed(mc);
         let next = self.parts(mc).filter(|parts| count < parts.room()).map(|parts| parts.entries.get(2 * count));
         let shared = match (self.parts(mc), next) {
             (Some(parts), Some(held)) if held == Value::BROKEN => {
@@ -486,7 +486,7 @@ impl<'gc> Shape<'gc> {
             for position in 0..count {
                 let held = parts.entries.get(2 * position);
                 fresh.parts.entries.set(mc, 2 * position, held);
-                fresh.parts.link(mc, hash(mc, seed, held)?.hash, position);
+                fresh.parts.link(mc, hash(mc, held)?.hash, position);
             }
         }
         fresh.parts.entries.set(mc, 2 * count, key);
@@ -762,6 +762,7 @@ impl<'gc> Table<'gc> {
     }
 
     /// Like [`Table::set`], returning the entry's [`Place`].
+    #[inline(always)]
     pub fn set_finding(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, TableError> {
         self.thawed(mc)?;
         let key = stored(mc, key)?;
@@ -852,22 +853,18 @@ impl<'gc> Table<'gc> {
     }
 }
 
-/// High bit of `Table::live` marking an unshaped table as frozen (shaped tables use a frozen twin
-/// shape instead; see [`Table::freeze`]). Cleared on read in [`Inside::len`].
-const FROZEN: u64 = 1 << 63;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Inside<'gc>(Gc<'gc, objects::Table>);
 
 impl<'gc> Inside<'gc> {
     fn len(self, mc: &Mutation<'gc>) -> usize {
-        (self.0.live(mc) & !FROZEN) as usize
+        self.0.live(mc) as usize
     }
 
     fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
         match self.0.shape(mc) {
             Some(shape) => Shape(shape).is_frozen(mc),
-            None => self.0.live(mc) & FROZEN != 0,
+            None => self.0.frozen(mc) != 0,
         }
     }
 
@@ -884,7 +881,7 @@ impl<'gc> Inside<'gc> {
     fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
         match self.0.shape(mc) {
             Some(shape) => self.0.set_shape(mc, Some(Shape(shape).frozen(mc)?.0)),
-            None => self.0.set_live(mc, self.0.live(mc) | FROZEN),
+            None => self.0.set_frozen(mc, 1),
         }
         Ok(())
     }
@@ -940,7 +937,7 @@ impl<'gc> Inside<'gc> {
             return Ok(self.find_shaped(mc, Shape(shape), key)?.map(|(_, value)| value));
         }
         let Some(parts) = self.settled(mc)? else { return Ok(None) };
-        let hashed = hash(mc, self.0.seed(mc), key)?;
+        let hashed = hash(mc, key)?;
         Ok(parts.find(mc, key, hashed.hash)?.map(|entry| parts.entries.get(2 * entry + 1)))
     }
 
@@ -1004,7 +1001,7 @@ impl<'gc> Inside<'gc> {
         let Some(entries) = self.0.pairs(mc).map(|pairs| pairs.items(mc)) else { return false };
         let Some(place) = position.checked_mul(2).filter(|&place| place < entries.len() && entries.get(place) == key) else { return false };
         // Check frozen flag only after confirming a key match to keep misses cheap.
-        if self.0.live(mc) & FROZEN != 0 {
+        if self.0.frozen(mc) != 0 {
             return false;
         }
         entries.set(mc, place + 1, value);
@@ -1082,7 +1079,7 @@ impl<'gc> Inside<'gc> {
             return self.find_shaped(mc, Shape(shape), key);
         }
         let Some(parts) = self.settled(mc)? else { return Ok(None) };
-        let hashed = hash(mc, self.0.seed(mc), key)?;
+        let hashed = hash(mc, key)?;
         Ok(parts.find(mc, key, hashed.hash)?.map(|entry| (Place { shape: None, position: entry }, parts.entries.get(2 * entry + 1))))
     }
 
@@ -1105,7 +1102,7 @@ impl<'gc> Inside<'gc> {
             }
             self.leave_shape(mc)?;
         }
-        let hashed = hash(mc, self.0.seed(mc), key)?;
+        let hashed = hash(mc, key)?;
         let parts = self.settled(mc)?;
         if let Some(parts) = parts
             && let Some(entry) = parts.find(mc, key, hashed.hash)?
@@ -1124,7 +1121,7 @@ impl<'gc> Inside<'gc> {
         }
         parts.entries.set(mc, 2 * entry, key);
         parts.entries.set(mc, 2 * entry + 1, value);
-        parts.link(mc, hashed.hash, entry);
+        parts.link_new(mc, hashed.hash, entry);
         self.0.set_used(mc, entry as u64 + 1);
         self.0.set_live(mc, live + 1);
         if hashed.by_place && self.0.epoch(mc) == STILL {
@@ -1137,7 +1134,7 @@ impl<'gc> Inside<'gc> {
     /// mode (non-field key, [`ShapeError`], or re-inserting a deleted key that must move to the end).
     fn put_shaped(self, mc: &Mutation<'gc>, shape: Shape<'gc>, key: Value<'gc>, value: Value<'gc>, field: bool) -> Result<Option<Place<'gc>>, Error> {
         // The key is hashed once, for the search of the shape and for the search of the shapes made from it.
-        let hashed = hash(mc, shape.0.seed(mc), key)?;
+        let hashed = hash(mc, key)?;
         if let Some(position) = shape.position_hashed(mc, key, hashed.hash)? {
             let place = if self.replace(mc, position, value) {
                 Some(Place { shape: Some(shape), position })
@@ -1187,12 +1184,11 @@ impl<'gc> Inside<'gc> {
     #[inline(never)]
     fn leave_shape(self, mc: &Mutation<'gc>) -> Result<(), Error> {
         let fresh = arrays(mc, self.0.live(mc) as usize + 1)?;
-        let seed = self.0.seed(mc);
         let mut kept = 0;
         for (key, value) in self.entries(mc) {
             fresh.parts.entries.set(mc, 2 * kept, key);
             fresh.parts.entries.set(mc, 2 * kept + 1, value);
-            fresh.parts.link(mc, hash(mc, seed, key)?.hash, kept);
+            fresh.parts.link(mc, hash(mc, key)?.hash, kept);
             kept += 1;
         }
         self.0.set_shape(mc, None);
@@ -1213,9 +1209,9 @@ impl<'gc> Inside<'gc> {
             return Ok(true);
         }
         let Some(parts) = self.settled(mc)? else { return Ok(false) };
-        let hashed = hash(mc, self.0.seed(mc), key)?;
+        let hashed = hash(mc, key)?;
         let Some(entry) = parts.find(mc, key, hashed.hash)? else { return Ok(false) };
-        // The index slot is kept, so probes continue past it. The entry becomes a tombstone, which the next rebuild drops.
+        // The index slot is kept, so probes continue past it, until a new key takes it. The entry becomes a tombstone, which the next rebuild drops.
         parts.entries.set(mc, 2 * entry, Value::BROKEN);
         parts.entries.set(mc, 2 * entry + 1, Value::BROKEN);
         self.0.set_live(mc, self.0.live(mc) - 1);
@@ -1300,11 +1296,10 @@ impl<'gc> Inside<'gc> {
         };
         let index = objects::TableIndex::new(mc, old.index.len(), 0)?;
         let parts = Parts { index: index.items(mc), entries: old.entries };
-        let seed = self.0.seed(mc);
         for entry in 0..self.0.used(mc) as usize {
             let key = old.entries.get(2 * entry);
             if key != Value::BROKEN {
-                parts.link(mc, hash(mc, seed, key)?.hash, entry);
+                parts.link(mc, hash(mc, key)?.hash, entry);
             }
         }
         self.0.set_index(mc, Some(index));
@@ -1329,7 +1324,6 @@ impl<'gc> Inside<'gc> {
             return self.compact(mc, parts);
         }
         let fresh = sized(mc, slots)?;
-        let seed = self.0.seed(mc);
         let mut kept = 0;
         if let Some(old) = self.parts(mc) {
             for entry in 0..self.0.used(mc) as usize {
@@ -1340,7 +1334,7 @@ impl<'gc> Inside<'gc> {
                 }
                 fresh.parts.entries.set(mc, 2 * kept, key);
                 fresh.parts.entries.set(mc, 2 * kept + 1, value);
-                fresh.parts.link(mc, hash(mc, seed, key)?.hash, kept);
+                fresh.parts.link(mc, hash(mc, key)?.hash, kept);
                 kept += 1;
             }
         }
@@ -1374,9 +1368,8 @@ impl<'gc> Inside<'gc> {
         }
         parts.index.fill(mc, 0);
         self.0.set_used(mc, kept as u64);
-        let seed = self.0.seed(mc);
         for entry in 0..kept {
-            match hash(mc, seed, parts.entries.get(2 * entry)) {
+            match hash(mc, parts.entries.get(2 * entry)) {
                 Ok(hashed) => parts.link(mc, hashed.hash, entry),
                 Err(error) => {
                     // The index is part built. A stale table rebuilds its index on the next access, so it still finds every key.
@@ -1812,7 +1805,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         if let Some(root) = symbols.shapes(mc) {
             return Ok(Shape(root));
         }
-        let root = objects::TableShape::new(mc, None, None, symbols.seed(mc), 0, None, Value::BROKEN, None, None, 0, None, None, Value::FALSE, None, None)?;
+        let root = objects::TableShape::new(mc, None, None, 0, None, Value::BROKEN, None, None, 0, None, None, Value::FALSE, None, None)?;
         symbols.set_shapes(mc, root);
         Ok(Shape(root))
     }
@@ -1842,8 +1835,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     /// Returns an empty table without a shape, with room for `entries` entries.
     fn inside(&self, entries: usize) -> Result<Inside<'gc>, Error> {
         let mc = self.mc;
-        let seed = Symbols::of_arena(mc)?.seed(mc);
-        let table = objects::Table::new(mc, None, None, 0, 0, seed, STILL, None, Value::FALSE)?;
+        let table = objects::Table::new(mc, None, None, 0, STILL, None, Value::FALSE, 0, 0)?;
         if entries > 0 {
             let fresh = arrays(mc, entries)?;
             table.set_index(mc, Some(fresh.index));
@@ -1904,7 +1896,7 @@ impl<'gc> Parts<'gc> {
         let tag = hash >> 32;
         let mut at = hash as usize & mask;
         // Bound probes to one full pass so a corrupted index cannot loop forever.
-        for _ in 0..self.index.len() {
+        for probe in 1..=self.index.len() {
             let word = self.index.get(at);
             if word == 0 {
                 return Ok(None);
@@ -1916,6 +1908,10 @@ impl<'gc> Parts<'gc> {
                     return Ok(Some(entry));
                 }
             }
+            // Most searches end at the first slot, so only the others count.
+            if probe % PROBES == 0 {
+                mc.spend_work(1)?;
+            }
             at = (at + 1) & mask;
         }
         Ok(None)
@@ -1924,6 +1920,22 @@ impl<'gc> Parts<'gc> {
     /// Inserts `(hash, entry)` into the hash index.
     fn link(self, mc: &Mutation<'gc>, hash: u64, entry: usize) {
         link(mc, self.index, hash, entry);
+    }
+
+    /// Inserts `(hash, entry)` for a key that [`Parts::find`] did not find, into the first slot on its probe path that is empty or
+    /// names a deleted entry. Without the reuse, deleting and adding one key again and again would lengthen its path each time.
+    fn link_new(self, mc: &Mutation<'gc>, hash: u64, entry: usize) {
+        let mask = self.index.len().wrapping_sub(1);
+        let mut at = hash as usize & mask;
+        for _ in 0..self.index.len() {
+            let word = self.index.get(at);
+            let held = ((word & ENTRY) as usize).wrapping_sub(1);
+            if word == 0 || (held < self.room() && self.entries.get(2 * held) == Value::BROKEN) {
+                self.index.set(mc, at, hash >> 32 << 32 | (entry as u64 + 1));
+                return;
+            }
+            at = (at + 1) & mask;
+        }
     }
 }
 
@@ -1946,11 +1958,17 @@ struct Hashed {
     by_place: bool,
 }
 
+/// Returns the arena's hash seed, which every table and shape uses.
+#[inline]
+fn seed(mc: &Mutation<'_>) -> Result<u64, Error> {
+    Ok(Symbols::of_arena(mc)?.seed(mc))
+}
+
 /// Hashes `key` consistently with [`same`].
 #[inline]
-fn hash<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Hashed, Error> {
+fn hash<'gc>(mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Hashed, Error> {
     if key.is_fixnum() {
-        return Ok(Hashed { hash: mix(key.to_bits() ^ seed), by_place: false });
+        return Ok(Hashed { hash: mix(key.to_bits() ^ seed(mc)?), by_place: false });
     }
     // Symbols store a pre-seeded name hash.
     if let Some(symbol) = Symbol::of(key) {
@@ -1961,12 +1979,13 @@ fn hash<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Hashed, E
     if let Some(text) = strings.string(key) {
         return Ok(Hashed { hash: mix(u64::from(strings.hash(text)?) ^ STRING), by_place: false });
     }
-    hash_other(mc, seed, key)
+    hash_other(mc, key)
 }
 
 /// Out-of-line hash path for numbers (by value), external refs (by kind and number), and other values (by word).
 #[inline(never)]
-fn hash_other<'gc>(mc: &Mutation<'gc>, seed: u64, key: Value<'gc>) -> Result<Hashed, Error> {
+fn hash_other<'gc>(mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Hashed, Error> {
+    let seed = seed(mc)?;
     let nums = Nums::new(mc);
     if let Some(number) = nums.number(key) {
         nums.charge_hash(number)?;

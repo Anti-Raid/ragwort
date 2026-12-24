@@ -121,10 +121,10 @@ A table that is written this way is a `table_record`. A host makes its shape onc
 
 - `table_record.shape` is the word index of the shape, which is `(bits >> index_shift) & index_mask` of its reference. It is read again in each step, since a collection between steps may move the shape.
 - `table_record.own` is `0`.
-- `table_record.live` is the number of keys of the shape.
+- `table_record.live` is the number of keys of the shape. It is in the header (4.6).
 - The items are the values, one for each key, in the order of the keys.
 
-### 4.12 Inline table reads
+### 4.12 Inline table reads and writes
 
 Compiled code reads a table's value with no call when a cell of its read site remembers where the value was last time (`FastPaths::table_ref_hinted`), or that the key was absent. The cells live outside the arena, so the collector does not see them; instead, an epoch makes every cell stale when a collection could have freed or moved what a cell names.
 
@@ -145,3 +145,11 @@ The read, with names from `ragwort_wasm_layout` (4.6):
 Any other failed check calls `gc_table_get_hinted`. Table reads have no meta-table fallback, so a shape that lacks a key answers absent.
 
 A host may read tables the same way, with cells of its own (4.14).
+
+**Writes.** A `table-set!` of a constant key has a cell of its own too, which only `gc_table_set_hinted(cell)` fills. The write is inline when the key is already there and the table has a shape:
+
+1. The checks 1 to 3 of the read must hold, and the shape field must not be `0`.
+2. The position must be below the item count, and the item there must not be `BROKEN`. Adding a key changes the shape or the count, so the runtime does it.
+3. The code stores the value and applies the write barrier (4.7). Its owner is the object that holds the item: the record, or the entries array of a table.
+
+A frozen table has a shape of its own, and `gc_table_set_hinted` fills a cell only after a write that succeeded, so no cell of a write names a frozen shape. A write that adds a key does not fill the cell, and a cell that names another shape is filled again only now and then, since filling it costs more than the write. Any other failed check pushes the table, the key and the value and calls `gc_table_set_hinted`.

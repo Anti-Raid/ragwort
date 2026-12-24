@@ -589,7 +589,15 @@ impl NumericArea {
     #[inline(always)]
     fn run_root<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         Ok(match op {
-            Intrinsic::Add => NumericArea::arith(mc, fuel, Arith::Add, Value::small_fixnum(0), operands.from(0))?,
+            Intrinsic::Add => {
+                // Exact 0 plus -0.0 is 0.0, so a sum of several operands starts from the first one.
+                let (first, rest) = if operands.count() > 1 {
+                    (operands.get(0), 1)
+                } else {
+                    (Value::small_fixnum(0), 0)
+                };
+                NumericArea::arith(mc, fuel, Arith::Add, first, operands.from(rest))?
+            }
             Intrinsic::Mul => NumericArea::arith(mc, fuel, Arith::Mul, Value::small_fixnum(1), operands.from(0))?,
             Intrinsic::Sub if operands.count() == 0 => return Err(Fault::Arity),
             Intrinsic::Sub => {

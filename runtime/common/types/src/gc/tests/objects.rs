@@ -16,6 +16,8 @@ objects! {
     struct Bytes { tag: u64 } items u64
     struct Table {} items Ephemeron
     struct Anything { what: AnyHost }
+    struct Counted { n: Value } header { mut some: Bits, mut many: Count }
+    struct Listed {} header { mut some: Bits } items Value
 }
 
 objects! {
@@ -218,7 +220,7 @@ fn kinds_tell_the_group_types_apart() {
         let v = Kind::Node(n).value(mc);
         assert_eq!(v.downcast::<Node>(mc), Some(n));
     });
-    assert_eq!((Kind::BASE, Kind::END, Later::BASE, Later::END), (FIRST_TYPE, FIRST_TYPE + 10, FIRST_TYPE + 10, FIRST_TYPE + 11));
+    assert_eq!((Kind::BASE, Kind::END, Later::BASE, Later::END), (FIRST_TYPE, FIRST_TYPE + 12, FIRST_TYPE + 12, FIRST_TYPE + 13));
 }
 
 /// The arena numbers the types without a fixed number downwards from the top, so they never take a number that belongs to a group.
@@ -311,6 +313,33 @@ fn any_host_fields_hold_any_type() {
     });
     arena.collect();
     assert_eq!(live_hosts(&arena), 1);
+}
+
+/// A header field that is written changes nothing else in the header, and moves with its object.
+#[test]
+fn a_written_header_field_leaves_the_rest_of_the_header_alone() {
+    let mut arena = Arena::new(1 << 20, 2);
+    arena.mutate(|mc| {
+        let counted = Counted::new(mc, fixnum(1), 3, 4).unwrap();
+        let listed = Listed::new(mc, 5, 6, fixnum(7)).unwrap();
+        counted.set_some(mc, 0x7fff);
+        assert_eq!((counted.some(mc), counted.many(mc)), (0x7fff, 4));
+        counted.set_many(mc, u32::MAX);
+        counted.set_some(mc, 2);
+        listed.set_some(mc, 0);
+        assert_eq!((listed.some(mc), listed.items(mc).len()), (0, 6));
+        listed.set_some(mc, 9);
+        mc.set_root(0, Value::object(mc, counted));
+        mc.set_root(1, Value::object(mc, listed));
+    });
+    arena.set_evacuate_all(true);
+    arena.collect();
+    arena.mutate(|mc| {
+        let counted = mc.root(0).downcast::<Counted>(mc).expect("still a `Counted`");
+        assert_eq!((counted.some(mc), counted.many(mc), counted.n(mc)), (2, u32::MAX, fixnum(1)));
+        let listed = mc.root(1).downcast::<Listed>(mc).expect("still a `Listed`");
+        assert_eq!((listed.some(mc), listed.items(mc).len(), listed.items(mc).get(5)), (9, 6, fixnum(7)));
+    });
 }
 
 /// A value that is too large for its part of the header loses bits, and leaves the rest of the header alone.

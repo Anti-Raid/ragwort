@@ -314,12 +314,19 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     if sharing {
         others.extend(PROBE_HELPERS);
     }
+    others.extend([Helper::TableWrite, Helper::TableSet(4)]);
     for (position, helper) in (1 + Probe::ALL.len() as u32 + SHARED_VALUES + 1..).zip(others) {
         types.ty().function(vec![ValType::I64; helper.params()], [ValType::I64]);
         declared.function(first_type + position);
         code.function(&paths.helper(helper));
         if helper == Helper::Kept(Import::TableGetHinted, 2) {
             exports.export("table_get_keeping_two", ExportKind::Func, first_function + position);
+        }
+        if helper == Helper::TableWrite {
+            exports.export("table_write", ExportKind::Func, first_function + position);
+        }
+        if helper == Helper::TableSet(4) {
+            exports.export("table_set_keeping_one", ExportKind::Func, first_function + position);
         }
     }
 
@@ -1366,6 +1373,49 @@ fn check_table_reads(mut linked: Linked) {
             for &table in tables.iter().rev() {
                 linked.check_read(Probe::TableRefOther, table, key);
             }
+        }
+    }
+}
+
+/// Each write goes to an old object at another slot, so a barrier with the wrong owner or slot dirties the wrong card.
+#[test]
+fn inline_table_writes_store_the_value_and_apply_the_barrier() {
+    for (keys, shaped) in [(16, true), (16, false), (40, false)] {
+        let mut linked = Linked::new();
+        let names: Vec<String> = (0..keys).map(|key| format!("key{key}")).collect();
+        let symbols: Vec<u64> = names.iter().map(|name| linked.symbol(name)).collect();
+        let table = if shaped {
+            let shape = linked.shape(&symbols);
+            linked.record(shape, &vec![fixnum(0); keys])
+        } else {
+            let entries: Vec<(u64, u64)> = symbols.iter().map(|&key| (key, fixnum(0))).collect();
+            linked.table(&entries)
+        };
+        linked.set_root(0, table);
+        linked.collect("gc_collect", None);
+        let cell = linked.cells() as i64;
+        for (position, name) in names.iter().enumerate() {
+            let (table, key) = (linked.root(0), linked.symbol(name));
+            let written = linked.probe_call::<(i64, i64, i64, i64), i64>("table_write", (table as i64, key as i64, fixnum(1) as i64, cell));
+            assert_eq!(written as u64, BROKEN, "the cell is of another key");
+            let before = linked.stack_depth();
+            let set = linked.probe_call::<(i64, i64, i64, i64, i64), i64>("table_set_keeping_one", (fixnum(5) as i64, table as i64, key as i64, fixnum(2) as i64, cell));
+            assert_eq!(set as u64, Value::VOID.to_bits());
+            assert_eq!(linked.stack_depth(), before, "the call left its values on the stack");
+            let pair = linked.cons(fixnum(position as i64), fixnum(8));
+            let watch = linked.intrinsic("make-weak", &[pair]);
+            linked.set_root(1, watch);
+            let written = linked.probe_call::<(i64, i64, i64, i64), i64>("table_write", (table as i64, key as i64, pair as i64, cell));
+            assert_eq!(written as u64, Value::VOID.to_bits(), "{name} of {keys}");
+            linked.collect("gc_collect_minor", None);
+            let watch = linked.root(1);
+            assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair, "{name} of {keys}: the stored pair was collected");
+        }
+        // Every value is where the export finds it, so no write went to another entry.
+        for (position, name) in names.iter().enumerate() {
+            let (table, key) = (linked.root(0), linked.symbol(name));
+            let pair = linked.runtime_call::<(i64, i64), i64>("gc_table_get", (table as i64, key as i64));
+            assert_eq!(linked.intrinsic("car", &[pair as u64]), fixnum(position as i64));
         }
     }
 }

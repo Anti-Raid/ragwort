@@ -1072,6 +1072,14 @@ impl<'gc, T: Object> Gc<'gc, T> {
         part.load(mc.heap.words()[mask(self.index as usize)].get())
     }
 
+    /// Sets the field that the header holds in `part`. See [`slot::HeaderPart::replace`].
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn set_header_part(self, mc: &Mutation<'gc>, part: slot::HeaderPart, value: u32) {
+        let word = &mc.heap.words()[mask(self.index as usize)];
+        word.set(part.replace(word.get(), value));
+    }
+
     /// Writes the fields that the header of this new object holds. See [`slot::HeaderPart::store`].
     #[doc(hidden)]
     #[inline(always)]

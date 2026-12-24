@@ -138,6 +138,12 @@ impl HeaderPart {
         (value as u64 & self.mask()) << self.shift()
     }
 
+    /// Returns `header` with `value` in this part, without the bits of `value` that do not fit.
+    #[inline(always)]
+    pub const fn replace(self, header: u64, value: u32) -> u64 {
+        header & !(self.mask() << self.shift()) | self.store(value)
+    }
+
     #[inline(always)]
     pub const fn load(self, header: u64) -> u32 {
         (header >> self.shift() & self.mask()) as u32

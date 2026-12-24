@@ -59,7 +59,7 @@ pub(crate) const MAIN_SLOTS: usize = 2048;
 const FRESH_SLOTS: usize = 512;
 
 /// Slots of a coroutine's segment when its maker asks for none.
-const DEFAULT_SLOTS: u32 = 128;
+const DEFAULT_SLOTS: u32 = 32;
 
 /// Fewest slots of a coroutine's segment.
 const MIN_SLOTS: u32 = 8;
@@ -199,7 +199,8 @@ pub(crate) struct Stacks {
     main_seen: bool,
     /// Coroutines entered since the last settle.
     seen: Vec<u64>,
-    /// The segments that continuations took over since the last settle, with the slots that they use. See [`Stacks::hand_over`].
+    /// The segments that continuations took over since the last settle, with the slots that they use. See [`Stacks::hand_over`]. Also
+    /// those of coroutines that ended, with 0. See [`Stacks::drop_segment`].
     handed: Vec<(u64, usize)>,
     /// The program that last left its segment to a continuation, and the slots that it used. When it grows its stack again, the
     /// segment gets that size at once, which saves the copies of growing step by step. A collection keeps this only for the running
@@ -788,10 +789,7 @@ pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
             slots.max(MIN_SLOTS)
         };
         room(mc, slots as usize * SLOT + SMALL)?;
-        // The segment starts with every slot void.
-        mc.spend_work(u64::from(slots)).map_err(code)?;
-        let segment = Segment::new(mc, slots as usize).map_err(code)?;
-        Stacks::write_start(segment.item_slots::<slot::u64>(mc).words(), Value::from_bits(entry))?;
+        let segment = Stacks::start_segment(mc, slots)?;
         let made = WasmCoroutine::new(
             mc,
             Value::from_bits(entry),
@@ -1069,6 +1067,9 @@ impl Stacks {
             return Err(ERR_INVALID_ARG);
         }
         let (segment, top) = self.place(mc, co).ok_or(ERR_INVALID_ARG)?;
+        if state == CORO_NEW {
+            Self::write_body(segment.item_slots::<slot::u64>(mc).words(), made.proc(mc))?;
+        }
         let used = self.used()?;
         let resumer = Value::from_bits(self.current);
         self.save_top(mc, resumer, used);
@@ -1137,7 +1138,7 @@ impl Stacks {
         let (segment, resumer_top) = self.place(mc, resumer).ok_or(ERR_INVALID_ARG)?;
         let resumer_frame = self.frame_of(mc, resumer);
         let resumed = i32::try_from(resumer_frame).map_err(|_| ERR_OUT_OF_BOUNDS)?;
-        // A dead or failed coroutine keeps no frames, so the collector frees what they held.
+        // A dead or failed coroutine keeps no frames and no segment, so the collector frees them and what they held.
         let dead = state == CORO_DEAD || state == CORO_FAILED;
         let (kept, kept_frame) = if dead {
             (0, 0)
@@ -1151,12 +1152,33 @@ impl Stacks {
         made.set_state(mc, state);
         made.set_resumer(mc, Value::FALSE);
         made.set_waiting(mc, Value::FALSE);
+        if dead {
+            self.drop_segment(mc, made);
+        }
         self.current = resumer.to_bits();
         self.enter(mc, resumer);
         self.show(mc, segment, resumer_top);
         self.window.frame.set(resumer_frame);
         self.show_registers(resumer_registers);
         Ok(resumed)
+    }
+
+    /// Makes a segment of `slots` slots that starts with a start record.
+    fn start_segment<'gc>(mc: &Mutation<'gc>, slots: u32) -> Result<Gc<'gc, Segment>, i32> {
+        // The segment starts with every slot void.
+        mc.spend_work(u64::from(slots)).map_err(code)?;
+        let segment = Segment::new(mc, slots as usize).map_err(code)?;
+        Self::write_start(segment.item_slots::<slot::u64>(mc).words())?;
+        Ok(segment)
+    }
+
+    /// Takes its segment from `co`, which has ended, so that the next collection can free it.
+    fn drop_segment<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) {
+        if co.seen(mc) == self.epoch {
+            // Compiled code wrote the segment without a write barrier, and the stack may be on it. The next settle clears it.
+            self.handed.push((co.segment(mc).to_bits(), 0));
+        }
+        co.set_segment(mc, Value::FALSE);
     }
 
     fn grow<'gc>(&mut self, mc: &Mutation<'gc>, slots: usize) -> Result<i32, i32> {

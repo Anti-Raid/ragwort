@@ -21,7 +21,7 @@ fn shape(host: &mut Host<'_>, names: &[String]) -> Shape {
 
 /// Returns what the memory of the table `value` holds: the number of present values, whether it has a table for other keys, and the
 /// values.
-fn parts(value: GcRef<'_>) -> (u64, bool, Vec<u64>) {
+fn parts(value: GcRef<'_>) -> (u32, bool, Vec<u64>) {
     let table = value.view_cells::<TableRecord>().expect("sound memory").expect("a table with a shape");
     let mut values = Vec::new();
     for position in 0..table.len() {
@@ -58,14 +58,14 @@ fn a_shaped_table_is_the_one_that_the_runtime_makes() {
         assert_eq!(ours, theirs.above(1));
         if count <= 16 && room > 20 {
             let after = host.base().view_record::<records::Alloc>().expect("the window");
-            let size = count as u32 + 4;
+            let size = count as u32 + 3;
             assert_eq!((after.cursor(), after.young()), (cursor + size, young + 8 * size));
         }
         let [ours, theirs] = [ours, theirs].map(|slot| host.base().slot(slot).expect("a table"));
         assert_eq!(ours.kind(), Kind::Table);
         assert_eq!(parts(ours), parts(theirs));
-        // The header, the shape, the other table and the number of values.
-        for word in 0..4 {
+        // The header, which has the number of values, the shape and the other table.
+        for word in 0..3 {
             let [ours, theirs] = [ours, theirs].map(|table| {
                 let address = heap + 8 * (table.word().bits() >> INDEX_SHIFT) + 8 * word;
                 host.base().view().expect("memory").word(address).expect("the word")

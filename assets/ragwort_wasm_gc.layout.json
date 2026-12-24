@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0xdf554e4e6e42503b",
+  "stamp": "0x4c542491adbbe15f",
   "objects": {
     "pair": {
       "number": 15,
@@ -56,22 +56,26 @@
       "fields": {
         "index": { "offset": 8, "type": "ref", "to": "table_index" },
         "pairs": { "offset": 16, "type": "ref", "to": "table_entries" },
-        "live": { "offset": 24, "type": "u64" },
-        "used": { "offset": 32, "type": "u64" },
-        "seed": { "offset": 40, "type": "u64" },
-        "epoch": { "offset": 48, "type": "u64" },
-        "shape": { "offset": 56, "type": "ref", "to": "shape" },
-        "meta": { "offset": 64, "type": "value" }
+        "used": { "offset": 24, "type": "u64" },
+        "epoch": { "offset": 32, "type": "u64" },
+        "shape": { "offset": 40, "type": "ref", "to": "shape" },
+        "meta": { "offset": 48, "type": "value" }
+      },
+      "header": {
+        "live": { "shift": 32, "bits": 32 },
+        "frozen": { "shift": 17, "bits": 15 }
       }
     },
     "table_record": {
       "number": 31,
       "fields": {
         "shape": { "offset": 8, "type": "ref", "to": "shape" },
-        "own": { "offset": 16, "type": "ref", "to": "table" },
-        "live": { "offset": 24, "type": "u64" }
+        "own": { "offset": 16, "type": "ref", "to": "table" }
       },
-      "items": { "offset": 32, "type": "value" }
+      "header": {
+        "live": { "shift": 17, "bits": 15 }
+      },
+      "items": { "offset": 24, "type": "value" }
     },
     "table_index": {
       "number": 34,
@@ -88,18 +92,17 @@
       "fields": {
         "index": { "offset": 8, "type": "ref", "to": "table_index" },
         "pairs": { "offset": 16, "type": "ref", "to": "table_entries" },
-        "seed": { "offset": 24, "type": "u64" },
-        "count": { "offset": 32, "type": "u64" },
-        "parent": { "offset": 40, "type": "ref", "to": "shape" },
-        "key": { "offset": 48, "type": "value" },
-        "children": { "offset": 56, "type": "ref", "to": "shape_children" },
-        "links": { "offset": 64, "type": "ref", "to": "table_index" },
-        "listed": { "offset": 72, "type": "u64" },
-        "frozen": { "offset": 80, "type": "ref", "to": "shape" },
-        "thawed": { "offset": 88, "type": "ref", "to": "shape" },
-        "meta": { "offset": 96, "type": "value" },
-        "plain": { "offset": 104, "type": "ref", "to": "shape" },
-        "metas": { "offset": 112, "type": "ref", "to": "shape_children" }
+        "count": { "offset": 24, "type": "u64" },
+        "parent": { "offset": 32, "type": "ref", "to": "shape" },
+        "key": { "offset": 40, "type": "value" },
+        "children": { "offset": 48, "type": "ref", "to": "shape_children" },
+        "links": { "offset": 56, "type": "ref", "to": "table_index" },
+        "listed": { "offset": 64, "type": "u64" },
+        "frozen": { "offset": 72, "type": "ref", "to": "shape" },
+        "thawed": { "offset": 80, "type": "ref", "to": "shape" },
+        "meta": { "offset": 88, "type": "value" },
+        "plain": { "offset": 96, "type": "ref", "to": "shape" },
+        "metas": { "offset": 104, "type": "ref", "to": "shape_children" }
       }
     },
     "shape_children": {
@@ -331,7 +334,7 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0x86f570822f516528" },
+  "object_layouts": { "type": "u64", "value": "0x20602b56c650277e" },
   "record_layouts": { "type": "u64", "value": "0x77f8465223359e36" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },

@@ -17,7 +17,9 @@
 
 use std::cell::{Cell, RefCell};
 
-use ragwort_common_types::gc::Value;
+use ragwort_common_core::{Fault, Fuel};
+use ragwort_common_intrinsics::{Intrinsic, ValueFns};
+use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Table;
 use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT};
 
@@ -25,14 +27,20 @@ use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_S
 
 /// Words of one cell.
 const CELL_WORDS: usize = (HINT_CELL_BYTES / 8) as usize;
+/// The multiplier of the linear congruential generator of [`one_in_eight`].
+const MULTIPLIER: u32 = 1_664_525;
 
 thread_local! {
     /// The epoch shifted to its place in a cell's shape word. It starts at 1, so a zeroed cell matches no table.
     static EPOCH: Cell<u64> = const { Cell::new(1 << HINT_EPOCH_SHIFT) };
-    /// The areas of cells that `gc_hint_cells` made.
+    /// The areas of cells that `gc_hint_cells` made, by address: every miss looks for the area of its cell.
     static AREAS: RefCell<Vec<Box<[Cell<u64>]>>> = const { RefCell::new(Vec::new()) };
     /// The arena's `Arena::hint_changes` when the epoch last changed.
     static SEEN: Cell<u64> = const { Cell::new(0) };
+    /// The state of the generator of [`one_in_eight`].
+    static MISSES: Cell<u32> = const { Cell::new(0) };
+    /// The cell of the running [`table_set_hinted`], for its entry point, which gets only the arguments of the operation.
+    static WRITTEN: Cell<Place> = const { Cell::new(Place { area: 0, first: 0 }) };
 }
 
 /// Starts a new epoch if a collection since the last call moved objects or freed a shape or a symbol. `changes` is
@@ -117,66 +125,140 @@ pub fn hint_cells(count: u32) -> u32 {
     }
     let area = cells.into_boxed_slice();
     let address = area.as_ptr() as usize as u32;
-    AREAS.with(|areas| areas.borrow_mut().push(area));
+    AREAS.with(|areas| {
+        let mut areas = areas.borrow_mut();
+        let at = areas.partition_point(|other| (other.as_ptr() as usize as u32) < address);
+        areas.insert(at, area);
+    });
     address
 }
 
-/// Fills the cell at byte address `cell`, if an area has a cell there.
-fn fill(cell: u32, key: u64, shape: u64, position: u32) {
-    AREAS.with(|areas| {
-        for area in areas.borrow().iter() {
-            let base = area.as_ptr() as usize as u32;
-            let bytes = (area.len() * 8) as u32;
-            if cell < base || cell - base >= bytes || !(cell - base).is_multiple_of(HINT_CELL_BYTES) {
-                continue;
-            }
-            let first = ((cell - base) / 8) as usize;
-            area[first + (HINT_CELL_KEY / 8) as usize].set(key);
-            area[first + (HINT_CELL_SHAPE / 8) as usize].set(shape);
-            area[first + (HINT_CELL_POSITION / 8) as usize].set(u64::from(position));
-        }
-    });
+/// Where a cell lies in [`AREAS`].
+#[derive(Clone, Copy)]
+struct Place {
+    area: usize,
+    /// The number of the cell's first word in the area.
+    first: usize,
 }
 
-/// Returns whether a cell starts at byte address `cell`.
-fn is_cell(cell: u32) -> bool {
-    AREAS.with(|areas| {
-        for area in areas.borrow().iter() {
-            let base = area.as_ptr() as usize as u32;
-            let bytes = (area.len() * 8) as u32;
-            if cell >= base && cell - base < bytes {
-                return (cell - base).is_multiple_of(HINT_CELL_BYTES);
+impl Place {
+    /// Returns the place of the cell at byte address `cell`, or `None` if no cell starts there.
+    fn of(cell: u32) -> Option<Place> {
+        AREAS.with(|areas| {
+            let areas = areas.borrow();
+            let number = areas.partition_point(|area| area.as_ptr() as usize as u32 <= cell).checked_sub(1)?;
+            let area = areas.get(number)?;
+            let offset = cell - area.as_ptr() as usize as u32;
+            if (offset as usize) < area.len() * 8 && offset.is_multiple_of(HINT_CELL_BYTES) {
+                Some(Place { area: number, first: (offset / 8) as usize })
+            } else {
+                None
             }
-        }
-        false
-    })
+        })
+    }
+
+    /// Returns the key, the shape word and the position of the cell.
+    fn read(self) -> [u64; 3] {
+        AREAS.with(|areas| {
+            let mut words = [0; 3];
+            if let Some(area) = areas.borrow().get(self.area) {
+                for (word, offset) in words.iter_mut().zip([HINT_CELL_KEY, HINT_CELL_SHAPE, HINT_CELL_POSITION]) {
+                    *word = area[self.first + (offset / 8) as usize].get();
+                }
+            }
+            words
+        })
+    }
+
+    fn fill(self, key: u64, shape: u64, position: u32) {
+        AREAS.with(|areas| {
+            if let Some(area) = areas.borrow().get(self.area) {
+                area[self.first + (HINT_CELL_KEY / 8) as usize].set(key);
+                area[self.first + (HINT_CELL_SHAPE / 8) as usize].set(shape);
+                area[self.first + (HINT_CELL_POSITION / 8) as usize].set(u64::from(position));
+            }
+        });
+    }
+
+    /// Returns whether the cell names a shape of this epoch for `key`.
+    fn is_filled(self, key: u64) -> bool {
+        let [known, shape, _] = self.read();
+        known == key && shape >> HINT_EPOCH_SHIFT == EPOCH.get() >> HINT_EPOCH_SHIFT
+    }
+}
+
+/// Returns `true` one time in eight. A plain count could stay in step with a loop, and then pick the same site each time.
+fn one_in_eight() -> bool {
+    let next = MISSES.get().wrapping_mul(MULTIPLIER).wrapping_add(1);
+    MISSES.set(next);
+    next >> 29 == 0
 }
 
 /// Returns the value of `key` in `table`, as `gc_table_get` does, and fills the cell at byte address `cell` with where the
 /// inline read finds it, when it can. The slow path of `FastPaths::table_ref_hinted`.
 pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
-    if !is_cell(cell) {
+    let Some(place) = Place::of(cell) else {
         set_error(ERR_INVALID_ARG);
         return ERROR_SENTINEL;
-    }
+    };
     with_mutation_u64(|mc| {
         let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
         let key = Value::from_bits(key);
         match table.find(mc, key).map_err(code)? {
             Some((found, value)) => {
                 if let Some((shape, position)) = table.inline_place(mc, key, found.position).map_err(code)? {
-                    fill(cell, key.to_bits(), EPOCH.get() | u64::from(shape), position);
+                    place.fill(key.to_bits(), EPOCH.get() | u64::from(shape), position);
                 }
                 Ok(value)
             }
             None => {
                 if let Some(shape) = table.inline_absent(mc, key).map_err(code)? {
-                    fill(cell, key.to_bits(), EPOCH.get() | u64::from(shape), HINT_ABSENT);
+                    place.fill(key.to_bits(), EPOCH.get() | u64::from(shape), HINT_ABSENT);
                 }
                 Err(ERR_NOT_FOUND)
             }
         }
     })
+}
+
+/// Runs `table-set!` on the top three slots below `sp`, the table, the key and the value, as `gc_intrinsic` does, and fills the cell at
+/// byte address `cell` with where the inline write finds the value, when it can. The slow path of `Helper::TableWrite`.
+///
+/// A write that adds the key gives the table another shape, so it does not fill the cell: the next table that comes to the same
+/// place in the program lacks the key too.
+pub fn table_set_hinted(cell: u32) -> u64 {
+    let Some(place) = Place::of(cell) else {
+        set_error(ERR_INVALID_ARG);
+        return ERROR_SENTINEL;
+    };
+    WRITTEN.set(place);
+    crate::intrinsics::intrinsic_through(u32::from(Intrinsic::TableSet.to_u16()), 3, Some(set_entry))
+}
+
+/// The entry point of `table-set!` for [`table_set_hinted`].
+fn set_entry<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc> {
+    ValueFns::returned(set_filling(mc, fuel, args), fault)
+}
+
+/// Sets a key of a table, and fills the cell at [`WRITTEN`] if the table had the key and has a shape.
+///
+/// Finding what to fill the cell with costs more than the write. So a cell that names another shape is filled at one write in eight: a
+/// site that meets several shapes keeps one of them for a while.
+fn set_filling<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
+    let [table, key, value] = *args else { return Err(Fault::Arity) };
+    let table = Table::of(table).ok_or(Fault::WrongType)?;
+    let before = table.shape(mc);
+    let found = Intrinsic::table_set(mc, fuel, table, key, value)?;
+    let cell = WRITTEN.get();
+    // The write is done, so a failure here only leaves the cell as it was.
+    if before.is_some()
+        && table.shape(mc) == before
+        && (!cell.is_filled(key.to_bits()) || one_in_eight())
+        && let Ok(Some((shape, position))) = table.inline_place(mc, key, found.position)
+    {
+        cell.fill(key.to_bits(), EPOCH.get() | u64::from(shape), position);
+    }
+    Ok(Value::VOID)
 }
 
 /// Sets the epoch, for tests of its wrap.

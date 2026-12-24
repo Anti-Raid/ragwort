@@ -1183,3 +1183,155 @@ fn an_absent_key_is_remembered_only_for_a_shape() {
         assert!(empty.inline_absent(mc, y).unwrap().is_some());
     });
 }
+
+#[test]
+fn the_counts_of_a_table_are_in_its_header() {
+    use crate::layout::ObjectLayout;
+    // With the header, 56 bytes for a table and 24 for a record without its items.
+    assert_eq!((ObjectLayout::of::<objects::Table>().fields, ObjectLayout::of::<objects::TableRecord>().fields), (6, 2));
+    let mut arena = arena();
+    arena.mutate(|mc| {
+        let names: Vec<String> = (0..SHAPE_KEYS).map(|number| format!("key{number}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let record = shaped(mc, shape_of(mc, &names), &[Some(1); SHAPE_KEYS]);
+        for (gone, name) in names.iter().enumerate() {
+            assert_eq!(record.len(mc), SHAPE_KEYS - gone);
+            assert_eq!(record.delete(mc, symbol(mc, name)), Ok(true));
+        }
+        assert_eq!((record.len(mc), entries(mc, record).len()), (0, 0));
+        let kept = objects::TableEntries::new(mc, 2, Value::BROKEN).unwrap();
+        mc.set_root(1, Value::object(mc, kept));
+        for frozen in [false, true] {
+            let map = Tables::new(mc).with_room(4).unwrap();
+            for number in 0..100 {
+                map.set(mc, fix(number), fix(number)).unwrap();
+            }
+            map.delete(mc, fix(7)).unwrap();
+            if frozen {
+                map.freeze(mc).unwrap();
+            }
+            kept.items(mc).set(mc, usize::from(frozen), map.value(mc));
+        }
+    });
+    arena.set_evacuate_all(true);
+    arena.collect();
+    arena.mutate(|mc| {
+        let kept = mc.root(1).downcast::<objects::TableEntries>(mc).unwrap();
+        for frozen in [false, true] {
+            let map = Table::of(kept.items(mc).get(usize::from(frozen))).unwrap();
+            assert_eq!((map.len(mc), map.is_frozen(mc)), (99, frozen));
+            assert_eq!((map.get(mc, fix(8)), map.get(mc, fix(7))), (Ok(Some(fix(8))), Ok(None)));
+        }
+    });
+}
+
+/// Without a seed that a script cannot know, it could choose integers that all land in one place of the index.
+#[test]
+fn integer_keys_hash_with_the_seed_of_the_arena() {
+    let mut hashes = Vec::new();
+    for seed in [1, 2] {
+        let arena = Arena::new(1 << 20, 1);
+        arena.mutate(|mc| {
+            mc.set_root(0, Symbols::with_seed(mc, seed).unwrap().value(mc));
+            for key in [fix(5), Value::flonum(mc, 1e300).unwrap()] {
+                hashes.push(hash(mc, key).unwrap().hash);
+            }
+        });
+    }
+    assert!(hashes[0] != hashes[2] && hashes[1] != hashes[3]);
+}
+
+/// Returns the number of index slots in use of `table`, which has no shape.
+fn index_slots_used<'gc>(mc: &Mutation<'gc>, table: Table<'gc>) -> usize {
+    let Kept::Inside(table) = table.0 else { panic!("a table without a shape") };
+    let index = table.parts(mc).unwrap().index;
+    let mut used = 0;
+    for slot in 0..index.len() {
+        used += usize::from(index.get(slot) != 0);
+    }
+    used
+}
+
+#[test]
+fn a_key_added_again_takes_the_index_slot_of_a_deleted_one() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let table = Tables::new(mc).with_room(100).unwrap();
+        for number in 0..100 {
+            table.set(mc, fix(number), fix(number)).unwrap();
+        }
+        for round in 0..1_000 {
+            assert_eq!(table.delete(mc, fix(70)), Ok(true));
+            table.set(mc, fix(70), fix(round)).unwrap();
+            assert_eq!(index_slots_used(mc, table), 100, "round {round}");
+        }
+        assert_eq!((table.len(mc), table.get(mc, fix(70))), (100, Ok(Some(fix(999)))));
+        // The key moved to the end.
+        assert_eq!(entries(mc, table).last(), Some(&(fix(70), fix(999))));
+    });
+}
+
+/// Any order of additions and deletions leaves the entries that a plain list of them would have.
+#[test]
+fn a_table_agrees_with_a_list_through_additions_and_deletions() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let table = Tables::new(mc).with_room(1).unwrap();
+        let mut expected: Vec<(i64, i64)> = Vec::new();
+        let mut random = 1_u64;
+        for round in 0..20_000 {
+            random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let key = (random >> 33) as i64 % 60;
+            let held = expected.iter().position(|(other, _)| *other == key);
+            if random >> 63 == 0 {
+                assert_eq!(table.delete(mc, fix(key)), Ok(held.is_some()));
+                if let Some(held) = held {
+                    expected.remove(held);
+                }
+            } else {
+                table.set(mc, fix(key), fix(round)).unwrap();
+                match held {
+                    Some(held) => expected[held].1 = round,
+                    None => expected.push((key, round)),
+                }
+            }
+            assert_eq!(table.get(mc, fix(key)).unwrap().is_some(), random >> 63 == 1);
+        }
+        let mut found = Vec::new();
+        for (key, value) in &expected {
+            found.push((fix(*key), fix(*value)));
+        }
+        assert_eq!(entries(mc, table), found);
+    });
+}
+
+#[test]
+fn a_long_search_costs_work() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let table = Tables::new(mc).with_room(600).unwrap();
+        let Kept::Inside(inside) = table.0 else { panic!("a table without a shape") };
+        let mask = inside.parts(mc).unwrap().index.len() as u64 - 1;
+        // Keys that all start their search at the same slot.
+        let mut keys = Vec::new();
+        for number in 0.. {
+            if hash(mc, fix(number)).unwrap().hash & mask == 0 {
+                keys.push(fix(number));
+                if keys.len() == 80 {
+                    break;
+                }
+            }
+        }
+        for key in &keys {
+            table.set(mc, *key, *key).unwrap();
+        }
+        let outer = mc.begin_work(1_000);
+        assert_eq!(table.get(mc, keys[0]), Ok(Some(keys[0])));
+        assert_eq!(mc.work_left(), 1_000);
+        assert_eq!(table.get(mc, keys[79]), Ok(Some(keys[79])));
+        assert_eq!(mc.end_work(outer), 9);
+        let outer = mc.begin_work(8);
+        assert!(table.get(mc, keys[79]).is_err());
+        mc.end_work(outer);
+    });
+}

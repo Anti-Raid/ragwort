@@ -6,7 +6,7 @@ use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::{Fault, Fuel};
-use ragwort_common_intrinsics::{Intrinsic, IntrinsicBackend, ValueFns};
+use ragwort_common_intrinsics::{Intrinsic, IntrinsicBackend, SliceFn, ValueFns};
 
 /// Wasm runtime backend for [`IntrinsicBackend`].
 pub struct WasmBackend;
@@ -91,6 +91,11 @@ impl Failed {
 /// Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, when fewer than `count` slots are in use. Every other failure pops the
 /// arguments too.
 pub fn intrinsic(op: u32, count: u32) -> u64 {
+    intrinsic_through(op, count, None)
+}
+
+/// Runs an intrinsic as [`intrinsic`] does, but through `entry` in place of its own entry point if there is one.
+pub(crate) fn intrinsic_through(op: u32, count: u32, entry: Option<SliceFn>) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let count = count as usize;
         let in_use = rt.stacks.used().unwrap_or(0);
@@ -98,7 +103,7 @@ pub fn intrinsic(op: u32, count: u32) -> u64 {
             Failed::Status(ERR_OUT_OF_BOUNDS).report();
             return ERROR_SENTINEL;
         }
-        let result = rt.run_intrinsic(op, count);
+        let result = rt.run_intrinsic(op, count, entry);
         // The arguments go even when the allowance is spent: popping them is cleanup.
         rt.stacks.pop(count);
         rt.pause_if_due();
@@ -159,8 +164,11 @@ pub(crate) fn last_fault_value() -> Option<Fault> {
 
 impl Runtime {
     /// Runs one intrinsic on the top `count` slots below `sp`. See [`intrinsic`].
-    fn run_intrinsic(&mut self, op: u32, count: usize) -> Result<u64, Failed> {
-        let fns = Runtime::value_fns(op, count).map_err(Failed::Fault)?;
+    fn run_intrinsic(&mut self, op: u32, count: usize, entry: Option<SliceFn>) -> Result<u64, Failed> {
+        let mut fns = Runtime::value_fns(op, count).map_err(Failed::Fault)?;
+        if let Some(entry) = entry {
+            fns.slice = entry;
+        }
         // An operation in the runtime runs in a step that it does not hold, so it never asks for a collection itself. The
         // call asks first, as for a small allocation. The arguments are below `sp`, which the collection keeps.
         let asked = self.arena.mutate(|mc| room(mc, SMALL));

@@ -147,6 +147,8 @@ struct Loaded {
 thread_local! {
     /// The calls of `gc_table_get_hinted` from compiled code on this thread: the misses of its inline table reads.
     static HINTED_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The calls of `gc_table_set_hinted` by compiled code.
+    static WRITE_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_call_target` from compiled code on this thread: the calls that took no inline or direct path.
     static CALL_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_cons` from compiled code on this thread: the conses that took no inline path.
@@ -221,6 +223,13 @@ impl Loaded {
             .func_wrap(RUNTIME_MODULE, "gc_table_get_hinted", move |mut caller: wasmtime::Caller<'_, ()>, table: i64, key: i64, cell: i32| {
                 HINTED_MISSES.with(|misses| misses.set(misses.get() + 1));
                 hinted.call(&mut caller, (table, key, cell))
+            })
+            .expect("the counted import");
+        let written = runtime.get_typed_func::<i32, i64>(&mut store, "gc_table_set_hinted").expect("the export");
+        linker
+            .func_wrap(RUNTIME_MODULE, "gc_table_set_hinted", move |mut caller: wasmtime::Caller<'_, ()>, cell: i32| {
+                WRITE_MISSES.with(|misses| misses.set(misses.get() + 1));
+                written.call(&mut caller, cell)
             })
             .expect("the counted import");
         let target = runtime.get_typed_func::<(i64, i32), i32>(&mut store, "gc_call_target").expect("the export");
@@ -1061,6 +1070,40 @@ fn an_inline_table_read_follows_shape_changes_and_absent_keys() {
     assert_eq!(seen.seen, Seen::Fixnum(50 * 101));
     let misses = HINTED_MISSES.with(std::cell::Cell::get);
     assert!(misses <= 6, "the cells missed {misses} times in 100 reads");
+}
+
+/// Sets key `name` of the table in slot 0.
+fn set_key<'gc>(mc: &Mutation<'gc>, name: &str, value: Core<'gc>) -> Core<'gc> {
+    prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, name)), value])
+}
+
+/// A record and a table past the size of a record take the inline write once the cell of the site is filled.
+#[test]
+fn an_inline_table_write_calls_the_runtime_only_to_fill_its_cell() {
+    for keys in [1, 20] {
+        let arena = Arena::new(1 << 26, 0);
+        arena.mutate(|mc| {
+            let span = SyntaxSpan::default();
+            let turns = Core::Loop(
+                Var(90),
+                vec![(Var(91), q(0))],
+                Box::new(when(
+                    prim(Intrinsic::NumEq, vec![var(91), q(50)]),
+                    Core::Break(Var(90), Box::new(prim(Intrinsic::TableRef, vec![slot(0, false), Core::Quote(symbol(mc, "k0")), q(-1)])), span),
+                    let_(vec![(93, set_key(mc, "k0", var(91)))], Core::Continue(Var(90), vec![prim(Intrinsic::Add, vec![var(91), q(1)])], span)),
+                )),
+            );
+            let added = (0..keys).map(|key| (100 + key, set_key(mc, &format!("k{key}"), q(0)))).collect();
+            let core = with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), let_(added, turns));
+            let (_, compiled) = both(mc, &core);
+            let mut loaded = Loaded::new(&compiled.expect("it compiles"), SLICE);
+            WRITE_MISSES.with(|misses| misses.set(0));
+            let (result, _) = loaded.run_root();
+            assert_eq!(loaded.seen(result), Seen::Fixnum(49));
+            let misses = WRITE_MISSES.with(std::cell::Cell::get);
+            assert!(misses <= keys + 2, "{keys} keys: {misses} calls of the runtime");
+        });
+    }
 }
 
 #[test]
@@ -2155,8 +2198,8 @@ fn the_forms_of_a_module_share_their_slow_paths() {
         let two = two.finish();
         validate_baseline(&one.bytes);
         validate_baseline(&two.bytes);
-        // The second form needs no raise helper, no setup function, no shared call and no pause helper of its own.
-        assert_eq!(functions_of(&two.bytes), 2 * functions_of(&one.bytes) - 4);
+        // The second form needs no raise helper, no setup function, no shared call, no flonum helper and no pause helper of its own.
+        assert_eq!(functions_of(&two.bytes), 2 * functions_of(&one.bytes) - 5);
 
         // A first form that fails leaves no helper behind for the next one to call.
         let refused = prim(Intrinsic::Add, vec![prim(Intrinsic::Add, vec![slot(0, false), slot(1, false)]), printer_constant(mc)]);
