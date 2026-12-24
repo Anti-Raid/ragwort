@@ -55,6 +55,9 @@ pub mod records;
 /// Slots of the main program's segment.
 pub(crate) const MAIN_SLOTS: usize = 2048;
 
+/// Free slots of the segment that a program goes on in after a continuation took over the one it was on.
+const FRESH_SLOTS: usize = 512;
+
 /// Slots of a coroutine's segment when its maker asks for none.
 const DEFAULT_SLOTS: u32 = 128;
 
@@ -69,7 +72,7 @@ const LOW_HALF: u64 = u32::MAX as u64;
 
 /// Where compiled code finds the current segment. In wasm32 it is four `u32`s: `base` at 0, `end` at 4, `sp` at 8 and
 /// `frame` at 12, then the `u64` values `marks` at 16 and `winders` at 24, the `u64` number `count` at 32, the `u64` value
-/// `value` at 40, and the `u64` number `pause_at` at 48.
+/// `value` at 40, the `u64` number `pause_at` at 48, and the `u32` `delimiter` at 56.
 ///
 /// The runtime keeps the three values in root slots from one settle to the next, so compiled code writes them with no
 /// barrier.
@@ -94,6 +97,9 @@ pub struct Window {
     value: Cell<u64>,
     /// Compiled code pauses at a charge that would leave less work than this. See [`set_pause`].
     pause_at: Cell<u64>,
+    /// Byte offset from `base` of the running program's delimiter: the nearest record at or below the top that is not a call.
+    /// Each delimiter record but a start record, which is at the bottom, holds the offset of the one below it.
+    delimiter: Cell<usize>,
 }
 
 // The offsets that the host and compiled code read the window by. Only wasm32 has them: `usize` is wider elsewhere.
@@ -108,6 +114,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Window, count) == ragwort_wasm_layout::WINDOW_COUNT as usize);
     assert!(std::mem::offset_of!(Window, value) == ragwort_wasm_layout::WINDOW_VALUE as usize);
     assert!(std::mem::offset_of!(Window, pause_at) == ragwort_wasm_layout::WINDOW_PAUSE_AT as usize);
+    assert!(std::mem::offset_of!(Window, delimiter) == ragwort_wasm_layout::WINDOW_DELIMITER as usize);
     assert!(size_of::<Window>() == ragwort_wasm_layout::WINDOW_BYTES as usize);
 };
 
@@ -124,6 +131,7 @@ impl Window {
             count: Cell::new(0),
             value: Cell::new(Value::VOID.to_bits()),
             pause_at: Cell::new(0),
+            delimiter: Cell::new(0),
         }
     }
 }
@@ -152,11 +160,12 @@ enum Root {
 /// The number of the arena's own root slots.
 pub(crate) const STACK_ROOTS: usize = Root::MainCoro as usize + 1;
 
-/// The marks and winders of a program while it is away.
+/// The marks, the winders and the delimiter of a program while it is away.
 #[derive(Clone, Copy)]
 struct Registers {
     marks: u64,
     winders: u64,
+    delimiter: usize,
 }
 
 /// The runtime's stack, the window onto it, and what the main program keeps while a coroutine runs.
@@ -180,17 +189,20 @@ pub(crate) struct Stacks {
     main_marks: u64,
     /// The main program's winders while a coroutine runs, also in their root slot.
     main_winders: u64,
-    /// Byte offset from `base` of the escape record of the running program's innermost one-shot continuation whose
-    /// records are in place, `0` for none. Each such continuation names the next one below it. See [`records`].
-    one_shot: usize,
-    /// The main program's `one_shot` while a coroutine runs.
-    main_one_shot: usize,
+    /// The main program's delimiter while a coroutine runs.
+    main_delimiter: usize,
     /// Counts the settles. A coroutine entered since the last one has this in its `seen` field.
     epoch: u64,
     /// True if the main program's segment was entered since the last settle.
     main_seen: bool,
     /// Coroutines entered since the last settle.
     seen: Vec<u64>,
+    /// The segments that continuations took over since the last settle, with the slots that they use. See [`Stacks::hand_over`].
+    handed: Vec<(u64, usize)>,
+    /// The program that last left its segment to a continuation, and the slots that it used. When it grows its stack again, the
+    /// segment gets that size at once, which saves the copies of growing step by step. A collection keeps this only for the running
+    /// program.
+    regrow: (u64, usize),
     /// The coroutine, or `#f` for the main program, whose segment the last settle left the stack on.
     on: u64,
     /// Coroutine handle representing the main program for `(co/running)`, lazily allocated.
@@ -224,11 +236,12 @@ impl Stacks {
             main_frame: 0,
             main_marks: Value::NULL.to_bits(),
             main_winders: Value::NULL.to_bits(),
-            one_shot: 0,
-            main_one_shot: 0,
+            main_delimiter: 0,
             epoch: 1,
             main_seen: true,
             seen: Vec::new(),
+            handed: Vec::new(),
+            regrow: (0, 0),
             on: Value::FALSE.to_bits(),
             main_coro: Value::FALSE.to_bits(),
             pinned: Value::FALSE.to_bits(),
@@ -440,46 +453,36 @@ impl Stacks {
         }
     }
 
-    /// Returns the marks and the winders of `owner`, a coroutine or `#f` for the main program, while it is away.
+    /// Returns the marks, the winders and the delimiter of `owner`, a coroutine or `#f` for the main program, while it is away.
     fn registers_of<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> Registers {
         match owner.downcast::<WasmCoroutine>(mc) {
-            Some(made) => Registers { marks: made.marks(mc).to_bits(), winders: made.winders(mc).to_bits() },
-            None => Registers { marks: self.main_marks, winders: self.main_winders },
+            Some(made) => Registers {
+                marks: made.marks(mc).to_bits(),
+                winders: made.winders(mc).to_bits(),
+                delimiter: made.delimiter(mc) as usize,
+            },
+            None => Registers { marks: self.main_marks, winders: self.main_winders, delimiter: self.main_delimiter },
         }
     }
 
-    /// Saves the window's marks and winders as those of `owner`, a coroutine or `#f` for the main program, while it is
+    /// Saves the window's marks, winders and delimiter as those of `owner`, a coroutine or `#f` for the main program, while it is
     /// away.
     fn save_registers<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>) {
         let marks = self.window.marks.get();
         let winders = self.window.winders.get();
+        let delimiter = self.window.delimiter.get();
         match owner.downcast::<WasmCoroutine>(mc) {
             Some(made) => {
                 made.set_marks(mc, Value::from_bits(marks));
                 made.set_winders(mc, Value::from_bits(winders));
+                // A record lies in a segment, whose byte length fits.
+                made.set_delimiter(mc, u32::try_from(delimiter).unwrap_or(u32::MAX));
             }
             None => {
                 self.main_marks = marks;
                 self.main_winders = winders;
+                self.main_delimiter = delimiter;
             }
-        }
-    }
-
-    /// Returns the `one_shot` of `owner`, a coroutine or `#f` for the main program, while it is away.
-    fn one_shot_of<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> usize {
-        match owner.downcast::<WasmCoroutine>(mc) {
-            Some(made) => made.one_shot(mc) as usize,
-            None => self.main_one_shot,
-        }
-    }
-
-    /// Saves `one_shot` as that of `owner`, a coroutine or `#f` for the main program, while it is away.
-    fn save_one_shot<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>, one_shot: usize) {
-        // An escape record lies in a segment, whose byte length fits.
-        let one_shot = u32::try_from(one_shot).unwrap_or(u32::MAX);
-        match owner.downcast::<WasmCoroutine>(mc) {
-            Some(made) => made.set_one_shot(mc, one_shot),
-            None => self.main_one_shot = one_shot as usize,
         }
     }
 
@@ -487,6 +490,7 @@ impl Stacks {
     fn show_registers(&self, registers: Registers) {
         self.window.marks.set(registers.marks);
         self.window.winders.set(registers.winders);
+        self.window.delimiter.set(registers.delimiter);
     }
 
     /// Notes that compiled code may write the segment of `owner` before the next settle.
@@ -515,6 +519,16 @@ impl Stacks {
         if let Some((segment, top)) = self.place(mc, Value::from_bits(self.on))
             && segment == self.stack.segment(mc)
         {
+            self.stack.set_top_after_unseen_writes(top);
+        }
+        if self.regrow.0 != self.current {
+            self.regrow = (0, 0);
+        }
+        for (segment, top) in std::mem::take(&mut self.handed) {
+            let Some(segment) = Value::from_bits(segment).downcast::<Segment>(mc) else { continue };
+            if segment != self.stack.segment(mc) {
+                self.stack.switch(mc, segment);
+            }
             self.stack.set_top_after_unseen_writes(top);
         }
         for index in 0..self.seen.len() {
@@ -569,6 +583,7 @@ impl Stacks {
         self.main_winders = mc.root(Root::MainWinders as usize).to_bits();
         self.main_coro = mc.root(Root::MainCoro as usize).to_bits();
         self.on = self.current;
+        self.regrow.0 = self.current;
         let segment = self.stack.segment(mc);
         self.show(mc, segment, self.stack.top());
     }
@@ -1052,7 +1067,6 @@ impl Stacks {
         self.save_top(mc, resumer, used);
         self.save_frame(mc, resumer, self.window.frame.get());
         self.save_registers(mc, resumer);
-        self.save_one_shot(mc, resumer, self.one_shot);
         made.set_resumer(mc, resumer);
         made.set_state(mc, next_state);
         self.current = co.to_bits();
@@ -1061,7 +1075,6 @@ impl Stacks {
         let frame = made.frame(mc) as usize;
         self.window.frame.set(frame);
         self.show_registers(self.registers_of(mc, co));
-        self.one_shot = self.one_shot_of(mc, co);
         i32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
@@ -1125,14 +1138,6 @@ impl Stacks {
             (top, frame)
         };
         let resumer_registers = self.registers_of(mc, resumer);
-        let resumer_one_shot = self.one_shot_of(mc, resumer);
-        // A dead coroutine's one-shot continuations were copied out when its records were cut. See [`records`].
-        let kept_one_shot = if dead {
-            0
-        } else {
-            self.one_shot
-        };
-        made.set_one_shot(mc, u32::try_from(kept_one_shot).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         made.set_top(mc, u32::try_from(kept).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         made.set_frame(mc, u32::try_from(kept_frame).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         self.save_registers(mc, Value::from_bits(self.current));
@@ -1144,7 +1149,6 @@ impl Stacks {
         self.show(mc, segment, resumer_top);
         self.window.frame.set(resumer_frame);
         self.show_registers(resumer_registers);
-        self.one_shot = resumer_one_shot;
         Ok(resumed)
     }
 
@@ -1153,13 +1157,30 @@ impl Stacks {
         let owner = Value::from_bits(self.current);
         let (old, _) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
         let wanted = top.checked_add(slots).ok_or(ERR_OUT_OF_BOUNDS)?;
-        let len = wanted.max(old.len(mc).saturating_mul(2));
+        let least = wanted.max(old.len(mc).saturating_mul(2));
+        let mut len = least;
+        let (grower, used) = std::mem::take(&mut self.regrow);
+        if grower == self.current {
+            len = len.max(used);
+        }
         // Copying the frames costs one unit a slot, and the new segment starts with every slot void.
         mc.spend_work(len as u64).map_err(code)?;
-        let segment = Segment::new(mc, len).map_err(code)?;
+        let mut made = Segment::new(mc, len);
+        if made.is_err() && len > least {
+            len = least;
+            made = Segment::new(mc, len);
+        }
+        let segment = made.map_err(code)?;
         crate::note_allocated(len.saturating_mul(SLOT));
         let frames = old.slots(mc).slice(0..top).ok_or(ERR_OUT_OF_BOUNDS)?;
         segment.slots(mc).slice(0..top).ok_or(ERR_OUT_OF_BOUNDS)?.copy_from(mc, frames);
+        self.go_on_in(mc, segment, top);
+        Ok(OK)
+    }
+
+    /// Makes `segment` the running program's segment, with its first `top` slots in use.
+    fn go_on_in<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, top: usize) {
+        let owner = Value::from_bits(self.current);
         let made = Value::object(mc, segment);
         match owner.downcast::<WasmCoroutine>(mc) {
             Some(co) => co.set_segment(mc, made),
@@ -1170,6 +1191,23 @@ impl Stacks {
         }
         self.save_top(mc, owner, top);
         self.show(mc, segment, top);
-        Ok(OK)
+    }
+
+    /// Leaves the running segment, whose first `used` slots hold records, to a continuation. The program goes on in a new segment
+    /// of [`FRESH_SLOTS`] more than the first `kept` slots, which are copied. Nothing may write the old one again.
+    #[inline(never)]
+    fn hand_over(&mut self, mc: &Mutation<'_>, kept: usize, used: usize) -> Result<(), i32> {
+        let (old, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+        let len = kept + FRESH_SLOTS;
+        mc.spend_work(len as u64).map_err(code)?;
+        let segment = Segment::new(mc, len).map_err(code)?;
+        crate::note_allocated(len * SLOT);
+        let frames = old.slots(mc).slice(0..kept).ok_or(ERR_OUT_OF_BOUNDS)?;
+        segment.slots(mc).slice(0..kept).ok_or(ERR_OUT_OF_BOUNDS)?.copy_from(mc, frames);
+        self.go_on_in(mc, segment, kept);
+        // The collector must know what the segment holds before it runs again.
+        self.handed.push((Value::object(mc, old).to_bits(), used));
+        self.regrow = (self.current, used + FRESH_SLOTS);
+        Ok(())
     }
 }

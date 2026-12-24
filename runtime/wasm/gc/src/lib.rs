@@ -1079,9 +1079,12 @@ impl Scratch {
         self.buffer.get(..self.len).ok_or(ERR_OUT_OF_BOUNDS)
     }
 
-    /// As [`Scratch::bytes`], for UTF-8 text.
+    /// Asks for room for a copy of the bytes, and returns them as UTF-8 text. Whatever makes a string or a symbol of the text
+    /// charges for its bytes.
     fn text(&self, mc: &Mutation<'_>) -> Result<&str, i32> {
-        std::str::from_utf8(self.bytes(mc)?).map_err(|_| ERR_INVALID_ARG)
+        room(mc, self.len + SMALL)?;
+        let bytes = self.buffer.get(..self.len).ok_or(ERR_OUT_OF_BOUNDS)?;
+        std::str::from_utf8(bytes).map_err(|_| ERR_INVALID_ARG)
     }
 
     /// Asks for room for the bytes and `each` more for each of the `count` texts, charges for reading the lengths, and returns the

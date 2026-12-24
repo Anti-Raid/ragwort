@@ -51,6 +51,9 @@ fn push_record(at: usize, parent: usize, resume: u32, kind: RecordKind, values: 
     with_arena_mut((), |rt| {
         let window = &rt.stacks.window;
         window.frame.set(at * SLOT);
+        if kind != RecordKind::Call {
+            window.delimiter.set(at * SLOT);
+        }
         window.sp.set(window.base.get() + (at + RECORD_HEADER_SLOTS as usize + values.len()) * SLOT);
     });
 }
@@ -76,12 +79,12 @@ fn a_mark_set_again_in_the_same_frame_replaces_the_old_one() {
     let (key, other) = (gc_cons(fix(1), fix(1)), gc_cons(fix(2), fix(2)));
     let missing = Value::FALSE.to_bits();
     // A run's entry record is the top record: the code that the host entered has no own marks yet.
-    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits()]);
+    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits(), 0]);
     set_slot(0, slot(0) | RECORD_MARKED);
     assert_eq!(gc_set_mark(key, fix(0)), OK);
     assert_eq!(gc_mark_value(key, missing), fix(0));
     // A call record above it: the callee's marks lie above the record's snapshot.
-    push_record(4, 0, 7, RecordKind::Call, &[]);
+    push_record(5, 0, 7, RecordKind::Call, &[]);
     let outer = marks();
     for round in 1..=1000 {
         assert_eq!(gc_set_mark(key, fix(round)), OK);
@@ -93,8 +96,8 @@ fn a_mark_set_again_in_the_same_frame_replaces_the_old_one() {
     assert_eq!(gc_mark_value(key, missing), fix(6));
     assert_eq!(gc_mark_value(other, missing), fix(5));
     // The record keeps the marks of the frame that it returns to, and its flag says so.
-    assert_eq!(slot(4) & RECORD_MARKED, RECORD_MARKED);
-    assert_eq!(slot(6), outer);
+    assert_eq!(slot(5) & RECORD_MARKED, RECORD_MARKED);
+    assert_eq!(slot(7), outer);
     assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
@@ -104,19 +107,19 @@ fn a_raise_lands_in_the_nearest_guard() {
     start();
     assert_eq!(gc_add_guard(10, 20, 0), OK);
     assert_eq!(gc_add_guard(11, 21, 0), OK);
-    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits()]);
+    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits(), 0]);
     set_slot(0, slot(0) | RECORD_MARKED);
-    push_record(4, 0, 10, RecordKind::Call, &[]);
-    push_record(7, 32, 50, RecordKind::Call, &[]);
-    push_record(10, 56, 11, RecordKind::Call, &[]);
-    push_record(13, 80, 51, RecordKind::Call, &[]);
+    push_record(5, 0, 10, RecordKind::Call, &[]);
+    push_record(8, 40, 50, RecordKind::Call, &[]);
+    push_record(11, 64, 11, RecordKind::Call, &[]);
+    push_record(14, 88, 51, RecordKind::Call, &[]);
     let raised = fix(9);
-    assert_eq!(gc_raise(raised), 80);
+    assert_eq!(gc_raise(raised), 88);
     // The guard's record now returns into its handler, with the raised value.
-    assert_eq!(slot(10) >> RECORD_RESUME_SHIFT, 21);
+    assert_eq!(slot(11) >> RECORD_RESUME_SHIFT, 21);
     with_arena_mut((), |rt| {
         let window = &rt.stacks.window;
-        assert_eq!((window.frame.get(), (window.sp.get() - window.base.get()) / SLOT), (80, 13));
+        assert_eq!((window.frame.get(), (window.sp.get() - window.base.get()) / SLOT), (88, 14));
         assert_eq!(window.value.get(), raised);
     });
     assert_eq!(gc_end_step(), OK);

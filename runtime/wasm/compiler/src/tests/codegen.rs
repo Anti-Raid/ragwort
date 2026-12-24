@@ -1885,7 +1885,7 @@ fn marks_continuations_and_coroutines_agree_with_the_vm() {
         )
     });
 
-    // `call/cc`, `call/ec`, `call/1cc` (both non-tail and tail at the base of the stack) plus `continuation?`.
+    // `call/cc`, `call/ec` (both non-tail and tail at the base of the stack) plus `continuation?`.
     agree(|_| {
         Core::Intrinsic(
             Prim::Request(Request::CallCc),
@@ -1909,7 +1909,7 @@ fn marks_continuations_and_coroutines_agree_with_the_vm() {
         )
     });
     agree(|_| {
-        Core::Intrinsic(Prim::Request(Request::CallOneShot), vec![lambda(&[1], app(var(1), vec![q(55)]))], None)
+        Core::Intrinsic(Prim::Request(Request::CallEc), vec![lambda(&[1], app(var(1), vec![q(55)]))], None)
     });
 
     // `collect` in non-tail and tail position, and `receive` with a non-lambda consumer.

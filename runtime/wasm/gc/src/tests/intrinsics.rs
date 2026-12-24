@@ -298,21 +298,8 @@ fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines()
     assert_ne!(co, ERROR_SENTINEL);
     let cont = with_arena_mut(ERROR_SENTINEL, |rt| {
         rt.arena.mutate(|mc| {
-            let made = crate::WasmContinuation::new(
-                mc,
-                Value::NULL,
-                Value::NULL,
-                Value::FALSE,
-                0,
-                0,
-                0,
-                ragwort_wasm_layout::ContinuationKind::Full as u32,
-                false,
-                Value::FALSE,
-                0,
-                0,
-                Value::NULL,
-            )
+            let kind = ragwort_wasm_layout::ContinuationKind::Full as u32;
+            let made = crate::WasmContinuation::new(mc, Value::NULL, Value::NULL, Value::FALSE, Value::NULL, 0, 0, 0, kind, false, 0, Value::NULL)
             .expect("allocate continuation");
             Value::object(mc, made).to_bits()
         })
@@ -393,6 +380,29 @@ fn a_shaped_table_takes_the_slots_on_the_stack() {
     // More slots than there are: the stack stays as it is.
     assert_eq!((gch_shaped_table(shape, 3), crate::last_error()), (ERROR_SENTINEL, ERR_OUT_OF_BOUNDS as u32));
     assert_eq!(crate::coroutines::depth(), 1);
+}
+
+#[test]
+fn one_text_in_the_scratch_buffer_is_charged_once() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    assert_eq!(gc_begin_step(), OK);
+    let long = "x".repeat(5_000);
+    for text in ["short", "a text of the arena", &long] {
+        let len = text.len() as u32;
+        write_text(text);
+        // The first lookup makes the symbol, and the second one finds it.
+        for made in [gc_string_from_scratch, gc_intern_from_scratch, gc_intern_from_scratch] {
+            assert_eq!(gc_set_work(100_000), OK);
+            assert_ne!(made(len), ERROR_SENTINEL);
+            assert_eq!(100_000 - gc_work_left(), u64::from(len));
+        }
+        assert_eq!(gc_set_work(100_000), OK);
+        assert_ne!(gc_bytevector_from_scratch(len, 0), ERROR_SENTINEL);
+        assert_eq!(100_000 - gc_work_left(), u64::from(len));
+        assert_eq!(gc_set_work(u64::from(len) - 1), OK);
+        assert_eq!((gc_string_from_scratch(len), crate::last_error()), (ERROR_SENTINEL, ERR_OUT_OF_WORK as u32));
+    }
+    gc_reset();
 }
 
 #[test]

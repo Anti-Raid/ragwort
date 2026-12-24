@@ -101,9 +101,9 @@ enum Fun {
     CrossDriveB1,
     CrossDriveB2,
     Fatal,
-    OnceLoopStart,
-    OnceLoopAfter,
-    OnceLoopNest,
+    CcLoopStart,
+    CcLoopAfter,
+    CcLoopNest,
     KCall,
     RestList,
     Rest2,
@@ -189,9 +189,9 @@ impl Fun {
         Fun::CrossDriveB1,
         Fun::CrossDriveB2,
         Fun::Fatal,
-        Fun::OnceLoopStart,
-        Fun::OnceLoopAfter,
-        Fun::OnceLoopNest,
+        Fun::CcLoopStart,
+        Fun::CcLoopAfter,
+        Fun::CcLoopNest,
         Fun::KCall,
         Fun::RestList,
         Fun::Rest2,
@@ -247,7 +247,7 @@ impl Fun {
             | Fun::WindRe
             | Fun::CrossBody
             | Fun::CrossMain
-            | Fun::OnceLoopStart
+            | Fun::CcLoopStart
             | Fun::CrossB
             | Fun::KCall
             | Fun::RestList
@@ -256,7 +256,7 @@ impl Fun {
             | Fun::CapLeaf
             | Fun::PromoteInner
             | Fun::ResumeIt => Shape::Call(1),
-            Fun::Drive | Fun::RingDrive | Fun::OnceLoopNest | Fun::CrossDriveB | Fun::ApplyIt | Fun::CapDeep => Shape::Call(2),
+            Fun::Drive | Fun::RingDrive | Fun::CcLoopNest | Fun::CrossDriveB | Fun::ApplyIt | Fun::CapDeep => Shape::Call(2),
             Fun::Rest2 => Shape::Call(3),
             Fun::Spill8 => Shape::Call(6),
             _ => Shape::Resume,
@@ -847,31 +847,31 @@ impl Emitter {
                 code.local_get(x0).i64_const(void);
                 convention.control_call(code, Control::CoroutineResume);
             }
-            Fun::OnceLoopStart => {
-                self.push(code, Fun::OnceLoopAfter, &[]);
-                self.capture(code, ContinuationKind::OneShot, x0);
+            Fun::CcLoopStart => {
+                self.push(code, Fun::CcLoopAfter, &[]);
+                self.capture(code, ContinuationKind::Full, x0);
                 code.local_get(x0).local_get(second);
                 convention.control_call(code, Control::Throw);
             }
-            Fun::OnceLoopAfter => {
-                // `(let loop ([n n]) (unless (zero? n) (loop (call/1cc (lambda (k) (k (- n 1)))))))`
+            Fun::CcLoopAfter => {
+                // `(let loop ([n n]) (unless (zero? n) (loop (call/cc (lambda (k) (k (- n 1)))))))`
                 self.lower(code);
                 code.local_get(second).i64_eqz().if_(BlockType::Empty);
                 self.ret(code, second);
                 code.end();
                 code.local_get(second).i64_const(fix(1)).i64_sub().local_set(second);
-                self.push(code, Fun::OnceLoopAfter, &[]);
-                self.capture(code, ContinuationKind::OneShot, x0);
+                self.push(code, Fun::CcLoopAfter, &[]);
+                self.capture(code, ContinuationKind::Full, x0);
                 code.local_get(x0).local_get(second);
                 convention.control_call(code, Control::Throw);
             }
-            Fun::OnceLoopNest => {
+            Fun::CcLoopNest => {
                 code.local_get(third).i64_eqz().if_(BlockType::Empty);
-                self.tail(code, Fun::OnceLoopStart, &[second]);
+                self.tail(code, Fun::CcLoopStart, &[second]);
                 code.end();
                 self.push(code, Fun::Plain, &[]);
                 code.local_get(third).i64_const(fix(1)).i64_sub().local_set(third);
-                self.tail(code, Fun::OnceLoopNest, &[second, third]);
+                self.tail(code, Fun::CcLoopNest, &[second, third]);
             }
             Fun::Fatal => {
                 self.push(code, Fun::Plain, &[]);
@@ -943,7 +943,7 @@ impl Emitter {
                 self.ret(code, x1);
             }
             Fun::Promote => {
-                // `(call/ec (lambda (e) (cons 7 (call/1cc (lambda (k) (e 1))))))`, after which the caller throws 5 to `k`.
+                // `(call/ec (lambda (e) (cons 7 (call/cc (lambda (k) (e 1))))))`, after which the caller throws 5 to `k`.
                 self.push(code, Fun::PromoteEsc, &[]);
                 self.capture(code, ContinuationKind::Escape, x0);
                 self.tail(code, Fun::PromoteInner, &[x0]);
@@ -951,7 +951,7 @@ impl Emitter {
             Fun::PromoteInner => {
                 code.i64_const(fix(7)).local_set(x1);
                 self.push(code, Fun::EscAfter, &[x1]);
-                self.capture(code, ContinuationKind::OneShot, x0);
+                self.capture(code, ContinuationKind::Full, x0);
                 code.local_get(x0).global_set(Slot::K.global());
                 code.local_get(second).i64_const(fix(1));
                 convention.control_call(code, Control::Throw);
@@ -965,10 +965,10 @@ impl Emitter {
                 self.ret(code, second);
             }
             Fun::OnceDeep => {
-                // `(cons 7 (call/1cc (lambda (k) (+ 0 (+ 0 (k 5))))))`
+                // `(cons 7 (call/cc (lambda (k) (+ 0 (+ 0 (k 5))))))`
                 code.i64_const(fix(7)).local_set(x1);
                 self.push(code, Fun::EscAfter, &[x1]);
-                self.capture(code, ContinuationKind::OneShot, x0);
+                self.capture(code, ContinuationKind::Full, x0);
                 code.local_get(x0).global_set(Slot::K.global());
                 self.push(code, Fun::Plain, &[]);
                 self.push(code, Fun::Plain, &[]);
@@ -1393,12 +1393,10 @@ fn a_multi_shot_continuation_is_reentered_three_times() {
 }
 
 #[test]
-fn one_shot_and_escape_continuations_are_refused_after_they_return() {
+fn escape_continuations_are_refused_after_they_return() {
     let mut linked = Linked::new();
-    for kind in [ContinuationKind::OneShot, ContinuationKind::Escape] {
-        let result = linked.run(Fun::Once, &[fix(kind as i64)]);
-        assert_eq!(linked.raised_kind(result), "continuation-used");
-    }
+    let result = linked.run(Fun::Once, &[fix(ContinuationKind::Escape as i64)]);
+    assert_eq!(linked.raised_kind(result), "continuation-used");
     // An escape inside its extent lands in the record below `call/ec`.
     let pair = linked.run(Fun::Escape, &[]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(7), fix(42)));
@@ -1503,6 +1501,10 @@ fn a_continuation_from_another_coroutine_replaces_the_running_stack_up_to_its_ba
     let pair = linked.run(Fun::CrossMain, &[a]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(100), fix(8)));
     assert_eq!(linked.coroutine_state(a), 2, "the coroutine it came from stays suspended");
+    // It goes on in its own records.
+    let pair = linked.run(Fun::ResumeIt, &[a]);
+    assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(100), bits(Value::VOID)));
+    assert_eq!(linked.coroutine_state(a), 3);
     // Thrown in another coroutine: the copied records return into its start record, which finishes it.
     let a = linked.coroutine(Fun::CrossBody);
     let b = linked.coroutine(Fun::CrossB);
@@ -1523,8 +1525,8 @@ fn a_fatal_fault_ends_the_run_and_unwinding_lowers_the_stack() {
 }
 
 /// Runs `CONVENTION_BENCH="<case> <rounds>"` once, for instruction counts by two-run difference. Cases: `gen` (a generator
-/// round trip), `ring1` and `ring50` (64 coroutines in turn, each yielding at depth 1 or 50), `once0` and `once50` (a
-/// `call/1cc` capture and throw under 0 or 50 records).
+/// round trip), `ring1` and `ring50` (64 coroutines in turn, each yielding at depth 1 or 50), `cc0` and `cc50` (a
+/// `call/cc` capture and throw under 0 or 50 records).
 #[test]
 #[ignore = "a benchmark, run by hand"]
 fn convention_bench() {
@@ -1541,9 +1543,9 @@ fn convention_bench() {
     if case == "gen" {
         let co = linked.coroutine(Fun::GenBody);
         linked.run(Fun::Drive, &[co, fix(rounds)]);
-    } else if let Some(depth) = case.strip_prefix("once") {
+    } else if let Some(depth) = case.strip_prefix("cc") {
         let depth: i64 = depth.parse().expect("a depth");
-        assert_eq!(linked.run(Fun::OnceLoopNest, &[fix(rounds), fix(depth)]), 0);
+        assert_eq!(linked.run(Fun::CcLoopNest, &[fix(rounds), fix(depth)]), 0);
     } else {
         let depth = if case == "ring50" {
             50
@@ -1642,50 +1644,34 @@ fn capture_work(linked: &mut Linked, depth: i64, kind: ContinuationKind) -> u64 
 }
 
 #[test]
-fn a_one_shot_capture_copies_nothing_at_any_depth() {
+fn an_escape_capture_costs_the_same_at_any_depth() {
     let mut linked = Linked::new();
     // Grows the main segment first, so the runs below never grow it.
     assert_eq!(linked.run(Fun::Deep, &[fix(5000)]), fix(5000));
-    let shallow = capture_work(&mut linked, 1, ContinuationKind::OneShot);
-    let deep = capture_work(&mut linked, 2000, ContinuationKind::OneShot);
-    assert_eq!(shallow, deep, "a one-shot capture costs the same at depth 1 and 2000");
-    let full_shallow = capture_work(&mut linked, 1, ContinuationKind::Full);
-    let full_deep = capture_work(&mut linked, 2000, ContinuationKind::Full);
-    assert!(full_deep > full_shallow + 2000, "a full capture copies the records: {full_shallow} and {full_deep}");
+    let shallow = capture_work(&mut linked, 1, ContinuationKind::Escape);
+    let deep = capture_work(&mut linked, 2000, ContinuationKind::Escape);
+    assert_eq!(shallow, deep);
 }
 
 #[test]
-fn a_one_shot_continuation_thrown_from_above_lands_in_place_once() {
+fn a_continuation_thrown_from_above_lands_any_number_of_times() {
     let mut linked = Linked::new();
     let start = linked.sp();
     let pair = linked.run(Fun::OnceDeep, &[]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(7), fix(5)));
     assert_eq!(linked.sp(), start);
-    let result = linked.run(Fun::ThrowK, &[]);
-    assert_eq!(linked.raised_kind(result), "continuation-used");
+    for _ in 0..2 {
+        let pair = linked.run(Fun::ThrowK, &[]);
+        assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(7), fix(9)));
+        assert_eq!(linked.sp(), start);
+    }
 }
 
 #[test]
-fn a_one_shot_continuation_survives_an_escape_that_cuts_its_records() {
+fn a_continuation_survives_an_escape_that_cuts_its_records() {
     let mut linked = Linked::new();
     let pair = linked.run(Fun::Promote, &[]);
     assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(7), fix(5)));
-    let result = linked.run(Fun::ThrowK, &[]);
-    assert_eq!(linked.raised_kind(result), "continuation-used");
-}
-
-#[test]
-fn a_one_shot_continuation_from_another_coroutine_runs_its_records_once() {
-    let mut linked = Linked::new();
-    let kind = linked.global("kind");
-    kind.set(&mut linked.store, Val::I64(fix(ContinuationKind::OneShot as i64))).expect("the kind");
-    // Thrown in the main program: a copy of the coroutine's records returns into the run's entry record.
-    let a = linked.coroutine(Fun::CrossBody);
-    let pair = linked.run(Fun::CrossMain, &[a]);
-    assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(100), fix(8)));
-    assert_eq!(linked.coroutine_state(a), 2);
-    // The coroutine's own records are used: resuming into them raises in it, and the raise ends it.
-    let result = linked.run(Fun::ResumeIt, &[a]);
-    assert_eq!(linked.raised_kind(result), "continuation-used");
-    assert_eq!(linked.coroutine_state(a), 4);
+    let pair = linked.run(Fun::ThrowK, &[]);
+    assert_eq!((linked.car(pair), linked.cdr(pair)), (fix(7), fix(9)));
 }

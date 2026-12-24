@@ -46,7 +46,7 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`runtim
 
 - **Instructions**: Fixed 8-byte `Op` enum (`crates/bytecode/core/src/op.rs`) with `u8` register operands inside a frame window, plus 280 fast-path `Intrinsic` operations and control-flow `Request`s (`apply`, `call/cc`, prompts, coroutines).
 - **Execution loops**: A tight inner loop (`vm/src/run.rs`) executes within the active stack segment and exits to the outer loop (`vm/src/machine.rs`) only on segment overflow/underflow, fuel pause, non-closure calls, control requests, or host deferrals.
-- **Segmented stacks & continuations**: Stack frames live in heap-allocated `Segment`s. Capturing a continuation (`call/cc` or delimited prompt capture) splits the segment into immutable `Frames` records without copying the whole stack; one-shot continuations resume in place.
+- **Segmented stacks & continuations**: Stack frames live in heap-allocated `Segment`s. Capturing a continuation (`call/cc`) moves the records into the continuation without copying the whole stack, and later captures share them.
 - **Coroutines & host deferral**: Each coroutine is a heap `Task` that can park its segment on `co/yield` or `Reply::HostYield` (allowing async Rust hosts to suspend and resume scripts).
 - **Fuel metering**: Calls and backward jumps decrement `Fuel { run, rest }`, pausing cleanly at safepoints so GC slices and host time-slicing stay deterministic.
 

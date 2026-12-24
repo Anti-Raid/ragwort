@@ -58,31 +58,26 @@ pub mod objects {
         parent: Value,
     }
 
-    /// Captured continuation (`call/cc`, `call/1cc`, `call/ec`). A copy of the segment slots above its delimiter record,
-    /// or for an escape or one-shot continuation none. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+    /// Captured continuation (`call/cc`, `call/ec`). It holds the records that were on the stack above its delimiter, or for an
+    /// escape continuation none. Records keep the byte offsets that they had on their segment. The records of an earlier
+    /// capture stay in that continuation, which `next` names. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
     pub struct WasmContinuation {
         winders: Value,
-        /// The continuation marks current when it was captured.
+        /// The continuation marks that a return into its top record restores.
         marks: Value,
-        /// For an escape continuation, the coroutine whose segment holds its escape record, `#f` for the main program.
-        owner: Value,
-        /// Byte offset of the top record from the first copied slot. For an escape continuation, the byte offset from
-        /// `base` of its escape record.
-        /// For a one-shot continuation, the byte offset from `base` of its escape record: its records stay in place.
+        /// The continuation that holds the record below the ones that this one holds, `#f` if that is the delimiter.
+        next: Value,
+        /// The marks that a return into that record restores, if `next_at` has [`crate::RECORD_MARKED`].
+        next_marks: Value,
+        /// Byte offset of the top record.
         top: u32,
-        /// Byte offset from `base` of the first copied slot when it was captured.
+        /// Byte offset of the first slot that it holds. A record whose parent lies below it is the bottom one.
         start: u32,
-        /// Byte offset from `base` of the delimiter record that the copied records return into.
-        delimiter: u32,
+        /// Byte offset of the record in `next`, with [`crate::RECORD_MARKED`] and [`crate::RECORD_TAIL`] in its low bits.
+        next_at: u32,
         /// A [`crate::ContinuationKind`].
         kind: u32,
         used: bool,
-        /// For a one-shot continuation whose records a jump cut from the stack before it was used: a full continuation
-        /// holding a copy of them. `#f` while its records are in place.
-        copy: Value,
-        /// For a one-shot continuation, the escape record of the next one-shot continuation below it whose records are in
-        /// place on the same stack, `0` for none. See [`crate::ContinuationKind::OneShot`].
-        below: u32,
     } items Value
 
     /// A jump in progress: what a jump does once the winders it crosses have run. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
@@ -114,9 +109,8 @@ pub mod objects {
         seen: u64,
         /// Its continuation marks while it is away.
         marks: Value,
-        /// The escape record of its innermost one-shot continuation whose records are in place, `0` for none, while it is
-        /// away.
-        one_shot: u32,
+        /// Byte offset of its delimiter record while it is away.
+        delimiter: u32,
         /// While waiting for a host call in a nested coroutine, the direct child coroutine in the waiting chain, or `#f`.
         waiting: Value,
         /// The list of the procedures of `co/finally`, the last one added first. For a coroutine that ended with this one, an
@@ -331,6 +325,7 @@ records! {
         pub count: u64,
         pub value: ValueWord,
         pub pause_at: u64,
+        pub delimiter: u32,
     }
 
     /// The bump-allocation window at `gc_alloc_window()`. The constants from [`ALLOC_CURSOR`] on document its fields.
@@ -443,7 +438,7 @@ const RECORDS_HASH: u64 = {
     hash.finish()
 };
 
-/// Byte offsets in the stack window, the four `u32`s and four `u64`s at `gc_stack_window()`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.4.
+/// Byte offsets in the stack window at `gc_stack_window()`: four `u32`s, five `u64`s and one more `u32`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.4.
 /// The runtime asserts them against its `Window` when it is built for wasm32.
 pub const WINDOW_BASE: u32 = std::mem::offset_of!(StackWindow, base) as u32;
 /// Address past the running segment's last slot.
@@ -464,6 +459,8 @@ pub const WINDOW_VALUE: u32 = std::mem::offset_of!(StackWindow, value) as u32;
 /// Compiled code pauses at a charge that would leave less work than this. The host lowers it by a slice at each step
 /// boundary. A `u64` value.
 pub const WINDOW_PAUSE_AT: u32 = std::mem::offset_of!(StackWindow, pause_at) as u32;
+/// Byte offset from `base` of the running program's delimiter: the nearest record at or below the top that is not a call.
+pub const WINDOW_DELIMITER: u32 = std::mem::offset_of!(StackWindow, delimiter) as u32;
 /// Bytes of the stack window.
 pub const WINDOW_BYTES: u32 = size_of::<StackWindow>() as u32;
 
@@ -501,8 +498,8 @@ pub const RECORD_SLOTS_SHIFT: u32 = 1;
 /// Shift of the [`RecordKind`] in the size word.
 pub const RECORD_KIND_SHIFT: u32 = 32;
 
-/// What a record is. Capture, reinstatement, raises and unwinding stop at the first record below the top that is not a
-/// call: the delimiter.
+/// What a record is. Capture, reinstatement, raises and unwinding stop at the first record below the top that is neither a
+/// call nor a link: the delimiter.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecordKind {
     /// Written by a continuation call: the rest of the caller.
@@ -516,10 +513,14 @@ pub enum RecordKind {
     HostEntry = 3,
     /// Written before each form of a load: a return into it runs the next form. A raise and a traceback go on below it.
     Form = 4,
+    /// Written by a capture right above the delimiter, in place of the records that moved into the continuation: a return into
+    /// it copies the next of them back and returns into that one. See [`Support::Underflow`].
+    Link = 5,
 }
 
 impl RecordKind {
-    pub const ALL: [RecordKind; 5] = [RecordKind::Call, RecordKind::Entry, RecordKind::Start, RecordKind::HostEntry, RecordKind::Form];
+    pub const ALL: [RecordKind; 6] =
+        [RecordKind::Call, RecordKind::Entry, RecordKind::Start, RecordKind::HostEntry, RecordKind::Form, RecordKind::Link];
 
     /// Returns whether this record is a host entry delimiter (`Entry` or `HostEntry`).
     pub const fn is_entry(self) -> bool {
@@ -548,8 +549,10 @@ pub const START_BODY: u32 = RECORD_HEADER_SLOTS;
 pub const START_RECORD_SLOTS: u32 = START_BODY + 1;
 /// Slot of an entry record that holds the winders of the code that entered.
 pub const ENTRY_WINDERS: u32 = RECORD_HEADER_SLOTS;
+/// Slot of an entry record that holds the byte offset of the delimiter below it, a plain number.
+pub const ENTRY_DELIMITER: u32 = ENTRY_WINDERS + 1;
 /// Slots of an entry record.
-pub const ENTRY_RECORD_SLOTS: u32 = ENTRY_WINDERS + 1;
+pub const ENTRY_RECORD_SLOTS: u32 = ENTRY_DELIMITER + 1;
 /// Slot of an escape record that holds its continuation. See [`Support::EscapeExit`].
 pub const ESCAPE_CONTINUATION: u32 = RECORD_HEADER_SLOTS;
 /// Slots of an escape record.
@@ -564,8 +567,22 @@ pub const WIND_RECORD_SLOTS: u32 = WIND_WINDERS + 1;
 pub const FORM_REST: u32 = RECORD_HEADER_SLOTS;
 /// Slot of a form record that holds the winders of the code that called the forms.
 pub const FORM_WINDERS: u32 = FORM_REST + 1;
+/// Slot of a form record that holds the byte offset of the delimiter below it, a plain number.
+pub const FORM_DELIMITER: u32 = FORM_WINDERS + 1;
 /// Slots of a form record.
-pub const FORM_RECORD_SLOTS: u32 = FORM_WINDERS + 1;
+pub const FORM_RECORD_SLOTS: u32 = FORM_DELIMITER + 1;
+/// Slot of a link record that holds the continuation whose record it stands for.
+pub const LINK_CONTINUATION: u32 = RECORD_HEADER_SLOTS;
+/// Slot of a link record that holds the byte offset of that record, a plain number.
+pub const LINK_AT: u32 = LINK_CONTINUATION + 1;
+/// Slot of a link record that holds the bytes of records that the next return into it may copy back, a plain number. It
+/// copies at least one record.
+pub const LINK_RUN: u32 = LINK_AT + 1;
+/// Slots of a link record.
+pub const LINK_RECORD_SLOTS: u32 = LINK_RUN + 1;
+/// The bit of a delimiter's byte offset, in the stack window and in the records that save it, that says a link record lies
+/// right above the delimiter.
+pub const DELIMITER_LINKED: u32 = 2;
 /// Slot of an apply record that holds the procedure. See [`Support::Apply`].
 pub const APPLY_PROCEDURE: u32 = RECORD_HEADER_SLOTS;
 /// Slot of an apply record that holds the list of arguments.
@@ -712,13 +729,16 @@ pub enum Support {
     HostYieldToHost = 8,
     /// Resume of a form record: runs the next form of a load, or returns the value if there is none.
     NextForm = 9,
+    /// Resume of a link record: copies the next records of its continuation back onto the stack and returns the value into the
+    /// top one.
+    Underflow = 10,
     /// The function of the closure that runs the forms of a load, whose one upvalue is the list of them. It takes no arguments:
     /// `(this: i64) -> i64`.
-    RunForms = 10,
+    RunForms = 11,
 }
 
 impl Support {
-    pub const ALL: [Support; 11] = [
+    pub const ALL: [Support; 12] = [
         Support::ReturnToHost,
         Support::RaiseToHost,
         Support::Start,
@@ -729,6 +749,7 @@ impl Support {
         Support::YieldToHost,
         Support::HostYieldToHost,
         Support::NextForm,
+        Support::Underflow,
         Support::RunForms,
     ];
 }
@@ -736,14 +757,12 @@ impl Support {
 /// What a continuation is. See [`objects::WasmContinuation`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ContinuationKind {
-    /// `call/cc`: a copy, reinstated any number of times.
+    /// `call/cc`: holds its records, and can be reinstated any number of times.
     Full = 0,
-    /// `call/1cc`: used once: by a throw or by the return of `call/1cc`. Its records stay where they are; a jump that cuts
-    /// them from the stack first copies them, and a throw from another program copies them from the program that holds
-    /// them.
-    OneShot = 1,
-    /// `call/ec`: no copy, usable until `call/ec` returns.
-    Escape = 2,
+    /// `call/ec`: holds no records, and is usable until `call/ec` returns.
+    Escape = 1,
+    /// Made by `call/cc` over many records: its only item is the segment that holds them where they were. `gc_capture` does not take it.
+    Segment = 2,
 }
 
 /// What a jump does once its winders have run. See [`objects::WasmJump`].
@@ -989,6 +1008,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("record.start_body", START_BODY);
     facts.add("record.start_slots", START_RECORD_SLOTS);
     facts.add("record.entry_winders", ENTRY_WINDERS);
+    facts.add("record.entry_delimiter", ENTRY_DELIMITER);
     facts.add("record.entry_slots", ENTRY_RECORD_SLOTS);
     facts.add("record.escape_continuation", ESCAPE_CONTINUATION);
     facts.add("record.escape_slots", ESCAPE_RECORD_SLOTS);
@@ -1000,6 +1020,12 @@ pub fn facts() -> Vec<Fact> {
     facts.add("record.apply_slots", APPLY_RECORD_SLOTS);
     facts.add("record.form_rest", FORM_REST);
     facts.add("record.form_winders", FORM_WINDERS);
+    facts.add("record.form_delimiter", FORM_DELIMITER);
+    facts.add("record.link_slots", LINK_RECORD_SLOTS);
+    facts.add("record.link_continuation", LINK_CONTINUATION);
+    facts.add("record.link_at", LINK_AT);
+    facts.add("record.link_run", LINK_RUN);
+    facts.add("record.delimiter_linked", DELIMITER_LINKED);
     facts.add("record.form_slots", FORM_RECORD_SLOTS);
     facts.add("params_max", PARAMS_MAX);
     facts.add("arity.required_mask", ARITY_REQUIRED_MASK);
@@ -1053,8 +1079,8 @@ pub fn facts() -> Vec<Fact> {
     facts.add("coroutine_state.closing", CORO_CLOSING);
     facts.add("coroutine_state.waiting", CORO_WAITING);
     facts.add("continuation_kind.full", ContinuationKind::Full as u8);
-    facts.add("continuation_kind.one_shot", ContinuationKind::OneShot as u8);
     facts.add("continuation_kind.escape", ContinuationKind::Escape as u8);
+    facts.add("continuation_kind.segment", ContinuationKind::Segment as u8);
     facts.add("value.values", Value::VALUES.to_bits());
     // The cells of the inline table read.
     facts.add("hint_epoch_shift", HINT_EPOCH_SHIFT);

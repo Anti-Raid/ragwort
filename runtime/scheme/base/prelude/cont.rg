@@ -12,8 +12,6 @@
 (define mark-value (lambda (key default) (rg/intr mark-value key default)))
 (define call/cc (lambda (f) (rg/intr call/cc f)))
 (define call-with-current-continuation (lambda (f) (rg/intr call/cc f)))
-; `call/ec` gives an escape continuation, which works only until `call/ec` returns, as in Racket. `call/1cc` gives a one-shot
-; continuation, which works once, as in Chez Scheme. Both cost less than `call/cc`.
+; `call/ec` gives an escape continuation, which works only until `call/ec` returns, as in Racket.
 (define call/ec (lambda (f) (rg/intr call/ec f)))
 (define call-with-escape-continuation (lambda (f) (rg/intr call/ec f)))
-(define call/1cc (lambda (f) (rg/intr call/1cc f)))

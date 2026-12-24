@@ -40,7 +40,7 @@ pub enum Fault {
     Syntax,
     /// Single-value context received zero or multiple values (e.g. `(+ 1 (values 2 3))`).
     ValueCount,
-    /// Invoked an expired continuation (`call/1cc` already resumed or returned; `call/ec` already exited).
+    /// Invoked an expired continuation (`call/ec` already exited).
     ContinuationUsed,
     /// Struct field lookup (`p.x`) named a missing field or a field private to another module.
     NoField,

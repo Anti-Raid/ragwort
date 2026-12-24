@@ -28,7 +28,7 @@ use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RecordKind};
 
-use super::{Header, Landing, Stacks, status_fault};
+use super::{Frames, Landing, Stacks, status_fault};
 use crate::{
     ERROR_SENTINEL, ErrorCode, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields,
     WasmContinuation, WasmCoroutine, WasmCoroutineFields, clear_error, code, set_last_error, with_arena_mut, with_mutation_i32,
@@ -370,17 +370,18 @@ impl Stacks {
     fn trace_programs<'gc>(&self, mc: &Mutation<'gc>, trace: &mut Trace<'gc>) -> Result<bool, i32> {
         let mut program = self.running_program(mc)?;
         loop {
-            let mut at = program.frame;
+            let mut frames = Frames::new(program.words, program.top, program.frame);
             let header = loop {
                 // A trace is a report: a stack it cannot read ends it, and the raise goes on.
-                let Ok(header) = Header::read(program.words, program.top, at) else { return Ok(true) };
+                let Ok(found) = frames.read(mc) else { return Ok(true) };
+                let header = found.header;
+                frames.down(mc, &found);
                 mc.spend_work(1).map_err(code)?;
                 if header.kind.is_bottom() {
                     break header;
                 }
                 // The record of a form stands for no call.
                 if header.kind == RecordKind::Form {
-                    at = header.parent;
                     continue;
                 }
                 if header.tail && !trace.gap() {
@@ -391,7 +392,6 @@ impl Stacks {
                 {
                     return Ok(false);
                 }
-                at = header.parent;
             };
             if header.kind != RecordKind::Start {
                 return Ok(true);
@@ -428,16 +428,17 @@ impl Stacks {
         } else {
             self.away_program(mc, owner)?
         };
-        let mut at = program.frame;
+        let mut frames = Frames::new(program.words, program.top, program.frame);
         loop {
-            let header = Header::read(program.words, program.top, at)?;
+            let found = frames.read(mc)?;
+            let header = found.header;
+            frames.down(mc, &found);
             mc.spend_work(STEP_WORK).map_err(code)?;
             if header.kind.is_bottom() {
                 return Ok(walk.found);
             }
             // The record of a form stands for no call.
             if header.kind == RecordKind::Form {
-                at = header.parent;
                 continue;
             }
             if header.tail && !walk.add(Found::Gap) {
@@ -452,7 +453,6 @@ impl Stacks {
                     }
                 }
             }
-            at = header.parent;
         }
     }
 }

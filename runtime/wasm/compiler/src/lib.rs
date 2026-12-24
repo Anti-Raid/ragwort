@@ -73,6 +73,7 @@ pub enum Control {
     RaiseFault,
     Jump,
     EscapeDone,
+    Underflow,
     SetMark,
     MarkValue,
     ValuesList,
@@ -94,7 +95,7 @@ pub enum Control {
 }
 
 impl Control {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 27;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -105,6 +106,7 @@ impl Control {
         Control::RaiseFault,
         Control::Jump,
         Control::EscapeDone,
+        Control::Underflow,
         Control::SetMark,
         Control::MarkValue,
         Control::ValuesList,
@@ -136,6 +138,7 @@ impl Control {
             Control::RaiseFault => "gc_raise_fault",
             Control::Jump => "gc_jump",
             Control::EscapeDone => "gc_escape_done",
+            Control::Underflow => "gc_underflow",
             Control::SetMark => "gc_set_mark",
             Control::MarkValue => "gc_mark_value",
             Control::ValuesList => "gc_values_list",
@@ -162,6 +165,7 @@ impl Control {
             Control::SetSupport
             | Control::Capture
             | Control::RaiseFault
+            | Control::Underflow
             | Control::StackSpread
             | Control::CoroutineHostYield => &[ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
@@ -180,9 +184,10 @@ impl Control {
             Control::Raise
             | Control::Jump
             | Control::ValuesList
+            | Control::EscapeDone
             | Control::CoroutineSuspend
             | Control::CoroutineFinish => &[ValType::I64],
-            Control::CallTarget | Control::EscapeDone => &[ValType::I64, ValType::I32],
+            Control::CallTarget => &[ValType::I64, ValType::I32],
             Control::WorkAddr => &[],
         }
     }

@@ -231,7 +231,8 @@ exports! {
     fn gc_add_sites(start: u32, len: u32, root: u32, item: u32) -> i32 = crate::coroutines::records::debug::add_sites;
     fn gc_debug(kind: u32, count: u32, site: value) -> value = crate::coroutines::records::debug::debug;
     fn gc_jump(jump: value) -> i32 = crate::coroutines::records::jump;
-    fn gc_escape_done(k: value, record: u32) -> i32 = crate::coroutines::records::escape_done;
+    fn gc_escape_done(k: value) -> i32 = crate::coroutines::records::escape_done;
+    fn gc_underflow(record: u32) -> i32 = crate::coroutines::records::underflow;
     fn gc_unwind_run() -> i32 = crate::coroutines::records::unwind_run;
     fn gc_set_mark(key: value, val: value) -> i32 = crate::coroutines::records::set_mark;
     fn gc_set_winders(winders: value) -> i32 = crate::coroutines::records::set_winders;

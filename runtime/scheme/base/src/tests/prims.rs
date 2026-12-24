@@ -44,7 +44,7 @@ fn request_names_are_not_intrinsic_or_machine_op_names() {
 #[test]
 fn rg_intr_apply_spreads_only_rest_list_requests() {
     for name in [
-        "raise", "call/cc", "call/ec", "call/1cc", "with-mark", "receive", "collect", "co/resume-error", "co/close", "co/reset", "apply", "debug-info",
+        "raise", "call/cc", "call/ec", "with-mark", "receive", "collect", "co/resume-error", "co/close", "co/reset", "apply", "debug-info",
         "debug-traceback",
     ] {
         let text = format!("(rg/intr/apply {name} '(1))");

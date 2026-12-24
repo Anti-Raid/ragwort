@@ -2112,37 +2112,13 @@ fn escape_continuations_work_until_their_call_returns() {
     assert_eq!(eval("(define saved #f) (call/ec (lambda (k) (set! saved k) 1)) (guard (e (#t (error-object-kind e))) (saved 2))"), "continuation-used");
 }
 
-/// A continuation from `call/1cc` works as one from `call/cc` does, once. Returning from the procedure that `call/1cc` called uses it
-/// too. A use after that fails, wherever its frames went.
-/// A continuation captured by `call/cc` holds the frames too. Then the one-shot continuation can be used again. The program reads
-/// `full`, since a `call/cc` whose continuation is never used becomes a jump.
+/// A continuation from `call/cc` goes back into frames that an escape, a raise or a yield left.
 #[test]
-#[ignore = "wasm: a call/cc inside a call/1cc does not make the one-shot continuation reusable"]
-fn a_full_capture_makes_a_one_shot_continuation_reusable() {
-    let promoted = "(let ([n 0] [one #f] [full #f])
-                      (let ([v (call/1cc (lambda (k) (call/cc (lambda (c) (set! one k) (set! full c) 0))))])
-                        (set! n (+ n 1))
-                        (if (< n 3) (one n) (list v n (procedure? full)))))";
-    assert_eq!(eval(promoted), "(2 3 #t)");
-}
-
-#[test]
-fn one_shot_continuations_work_once() {
-    assert_eq!(eval("(+ 1 (call/1cc (lambda (k) (+ 10 (k 5)))))"), "6");
-    assert_eq!(eval("(+ 1 (call/1cc (lambda (k) 7)))"), "8");
-    assert_eq!(eval("(call-with-values (lambda () (call/1cc (lambda (k) (+ 0 (k 1 2))))) list)"), "(1 2)");
-    assert_eq!(eval("(define (deep n k) (if (= n 0) (+ 1 (k 'bottom)) (+ 1 (deep (- n 1) k)))) (call/1cc (lambda (k) (deep 10000 k)))"), "bottom");
-    assert_eq!(eval_in(&mut arena(), "(define saved #f) (define r (call/1cc (lambda (k) (set! saved k) 1))) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
-    let twice = "(let ([n 0] [saved #f])
-                   (let ([v (call/1cc (lambda (k) (set! saved k) 0))])
-                     (set! n (+ n 1))
-                     (if (< n 3) (saved n) n)))";
-    assert_eq!(eval_in(&mut arena(), twice), Ok(Err(Fault::ContinuationUsed)));
-    // A `call/1cc` with no frames of its own to hold still counts its calls. Here it is the whole form, so its continuation ends the form.
-    assert_eq!(eval_in(&mut arena(), "(define saved #f) (call/1cc (lambda (k) (set! saved k) 0)) (saved 1) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
-    // A guard below the call catches a raise from inside it. The continuation stays usable, as in Chez Scheme.
+fn continuations_go_back_into_frames_that_a_jump_left() {
+    assert_eq!(eval("(define (deep n k) (if (= n 0) (+ 1 (k 'bottom)) (+ 1 (deep (- n 1) k)))) (call/cc (lambda (k) (deep 10000 k)))"), "bottom");
+    // A guard below the call catches a raise from inside it. The continuation stays usable.
     let caught = "(let ([saved #f])
-                    (let ([v (guard (e (#t 'caught)) (call/1cc (lambda (k) (set! saved k) (raise 'boom))))])
+                    (let ([v (guard (e (#t 'caught)) (call/cc (lambda (k) (set! saved k) (raise 'boom))))])
                       (if (eq? v 'caught) (saved 'again) v)))";
     assert_eq!(eval(caught), "again");
     // A generator: each continuation is used once, to go back into frames that an escape left.
@@ -2150,31 +2126,28 @@ fn one_shot_continuations_work_once() {
                        (define return #f)
                        (define resume #f)
                        (lambda ()
-                         (call/1cc (lambda (r)
+                         (call/cc (lambda (r)
                            (set! return r)
                            (if resume
                                (resume 'go)
-                               (begin (for-each (lambda (x) (call/1cc (lambda (res) (set! resume res) (return x)))) items)
+                               (begin (for-each (lambda (x) (call/cc (lambda (res) (set! resume res) (return x)))) items)
                                       (return 'done)))))))
                      (define g (make-gen '(1 2 3)))
                      (let* ([a (g)] [b (g)] [c (g)] [d (g)]) (list a b c d))";
     assert_eq!(eval(generator), "(1 2 3 done)");
-    // A coroutine returns into frames that the root task used through the continuation. The error is raised in the coroutine.
-    let coroutine = "(define co (make-coroutine (lambda () (list (call/1cc (lambda (k) (co/yield k) 'normal))))))
+    // The root task uses the frames of a suspended coroutine through the continuation. The coroutine keeps its own.
+    let coroutine = "(define co (make-coroutine (lambda () (list (call/cc (lambda (k) (co/yield k) 'normal))))))
                      (define k (co/resume co))
-                     (list (co/resume (make-coroutine (lambda () (k 'root))))
-                           (guard (e (#t (error-object-kind e))) (co/resume co)))";
-    assert_eq!(eval(coroutine), "((root) continuation-used)");
+                     (list (co/resume (make-coroutine (lambda () (k 'root)))) (co/resume co))";
+    assert_eq!(eval(coroutine), "((root) (normal))");
 }
 
-/// `let/cc`, `let/ec` and `let/1cc` bind the continuation of `call/cc`, `call/ec` and `call/1cc` around a body. They need no library.
+/// `let/cc` and `let/ec` bind the continuation of `call/cc` and `call/ec` around a body. They need no library.
 #[test]
 fn let_forms_bind_a_continuation_around_a_body() {
     assert_eq!(eval("(+ 1 (let/cc k (+ 10 (k 5))))"), "6");
     assert_eq!(eval("(+ 1 (let/ec k (define x 2) (+ 10 (k x))))"), "3");
-    assert_eq!(eval("(+ 1 (let/1cc k 7))"), "8");
     assert_eq!(eval("(define (first-neg l) (let/ec return (for-each (lambda (x) (when (< x 0) (return x))) l) #f)) (first-neg '(1 -2 3))"), "-2");
-    assert_eq!(eval_in(&mut arena(), "(define saved #f) (define r (let/1cc k (set! saved k) 1)) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
     assert_eq!(eval_in(&mut arena(), "(define saved #f) (let/ec k (set! saved k) 1) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
     assert_eq!(error("(let/cc (k) 1)"), (BadSyntax, "(let/cc (k) 1)"));
     assert_eq!(error("(let/ec k)"), (BadSyntax, "(let/ec k)"));
@@ -2353,10 +2326,9 @@ fn calls_the_vm_builds_work_at_any_stack_depth() {
                            (let ((co (make-coroutine (lambda () (co/yield 1 2) 3)))) (call-with-values (lambda () (co/resume co)) (lambda (a b) a)))
                            (car ((car (list apply)) list 1 2 (list 3)))
                            (call/ec (lambda (k) (+ 0 (k 1))))
-                           (call/1cc (lambda (k) (+ 0 (k 1))))
                            (level (- n 1)))))
                   (level 300))";
-    assert_eq!(eval(text), "3600");
+    assert_eq!(eval(text), "3300");
 }
 
 /// A coroutine that waits while several others yield has its frames copied into storage of their own size. The coroutines here wait at different depths, some too deep to be copied. What their frames hold must stay alive: here each holds values nothing else refers to, the collector runs, and new allocations reuse whatever it freed.
@@ -3358,10 +3330,10 @@ fn guards_are_code_of_their_procedure() {
                        (if (= n 1) (k 'x) (reverse results)))))
                  (test)";
     assert_eq!(eval(again), "(2 (caught #t))");
-    // A raise under a one-shot continuation, before and after it is used.
+    // A raise under a continuation, before and after it is used.
     let deep = "(define (f n) (if (= n 0) (raise 'deep) (+ 1 (f (- n 1)))))";
-    assert_eq!(eval(&format!("{deep} (guard (e (#t (list 'c e))) (+ 1 (call/1cc (lambda (k) (f 100)))))")), "(c deep)");
-    assert_eq!(eval("(guard (e (#t (list 'c e))) (let ([v (call/1cc (lambda (k) (+ 1 (k 2))))]) (raise v)))"), "(c 2)");
+    assert_eq!(eval(&format!("{deep} (guard (e (#t (list 'c e))) (+ 1 (call/cc (lambda (k) (f 100)))))")), "(c deep)");
+    assert_eq!(eval("(guard (e (#t (list 'c e))) (let ([v (call/cc (lambda (k) (+ 1 (k 2))))]) (raise v)))"), "(c 2)");
     // A coroutine that yields inside a guard is still guarded when it is resumed.
     let resumed = "(define co (make-coroutine (lambda () (guard (e (#t (list 'caught e))) (co/yield 1) (raise 'late)))))
                    (let* ([first (co/resume co)] [second (co/resume co)]) (list first second))";

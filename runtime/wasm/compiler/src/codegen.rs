@@ -1544,7 +1544,6 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             | Request::WithMark
             | Request::CallCc
             | Request::CallEc
-            | Request::CallOneShot
             | Request::Receive
             | Request::Collect
             | Request::ResumeError

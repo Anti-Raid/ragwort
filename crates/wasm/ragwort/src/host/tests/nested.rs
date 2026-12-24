@@ -277,7 +277,7 @@ fn the_control_state_of_the_caller_is_kept() {
         (list shown (reverse seen))";
     let shown = "((\"kept\" (\"returned\" inner) outer escaped) (in inner-in inner-out between out))";
     assert_eq!(loader.shows(source), shown);
-    for capture in ["call/ec", "call/cc", "call/1cc"] {
+    for capture in ["call/ec", "call/cc"] {
         let shape = "(define (shape x) (if (error-object? x) (error-object-kind x) x))";
         let by_script = format!(
             "{shape} (guard (e (#t (shape e))) ({capture} (lambda (k) (call-with-values (lambda () (co/try-resume (make-coroutine (lambda () (k 5))))) (lambda (ok x) (list ok (shape x)))))))"

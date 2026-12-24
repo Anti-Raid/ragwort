@@ -18,12 +18,13 @@ use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_wasm_layout::{
     APPLY_RECORD_SLOTS, ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, ContinuationKind,
-    ENTRY_WINDERS, ESCAPE_CONTINUATION, ESCAPE_RECORD_SLOTS, HOST_CO_YIELD, HOST_YIELD, JumpKind, KINDS, PARAMS_MAX, RECORD_HEADER_SLOTS,
+    DELIMITER_LINKED, ENTRY_DELIMITER, ENTRY_WINDERS, ESCAPE_CONTINUATION, FORM_DELIMITER, HOST_CO_YIELD, HOST_YIELD, JumpKind,
+    KINDS, LINK_AT, LINK_CONTINUATION, LINK_RECORD_SLOTS, LINK_RUN, PARAMS_MAX, RECORD_HEADER_SLOTS,
     RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
     RECORD_SLOTS_SHIFT, RECORD_TAIL, RecordKind, START_RECORD_SLOTS, Support,
 };
 
-use super::{LOW_HALF, SLOT, Stacks, report};
+use super::{FRESH_SLOTS, LOW_HALF, SLOT, Stacks, report};
 use crate::{
     CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG,
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
@@ -47,14 +48,18 @@ use finalizers::{Ended, Finalizing};
 /// Bytes assumed for each object that a control call makes.
 const MADE: usize = 64;
 
+/// The most slots of records that a capture copies and leaves where they are. A return into them is then an ordinary one, which costs
+/// less than a return into a link record.
+const COPIED: usize = 32;
+
+/// The most bytes of records that a return into a link record copies back at once, unless one record is longer.
+const MAX_RUN: usize = 2048;
+
 /// What [`raise_fault`] raises for code `-1`: the fault of the last [`call_target`] or [`apply_target`] that refused.
 const REFUSED_FAULT: i32 = -1;
 
 /// What [`call_target`] returns for a call that goes through the support module's `Apply`, with its arguments in a list.
 const THROUGH_APPLY: i32 = -3;
-
-/// What [`escape_done`] returns for a one-shot continuation that was used already.
-const USED: i32 = 1;
 
 thread_local! {
     /// The funcref-table index of the support module's first function. See [`set_support`].
@@ -77,7 +82,7 @@ struct Guard {
     /// The resume function that a raise calls in place of the record's own.
     handler: u32,
     /// The slot of the record that holds the winders at the guard's start, if the guard saved them.
-    winders: Option<usize>,
+    winders: Option<u32>,
     /// Whether a value that the guard catches gets a call trace when it is raised.
     traced: bool,
 }
@@ -112,7 +117,7 @@ pub fn add_guard(resume: u32, handler: u32, winders: u32) -> i32 {
     let winders = if winders == 0 {
         None
     } else {
-        Some(winders as usize)
+        Some(winders)
     };
     GUARDS.with(|guards| guards.borrow_mut().insert(resume, Guard { handler, winders, traced }));
     clear_error();
@@ -146,20 +151,59 @@ struct Header {
 }
 
 impl Header {
-    /// Reads the record at byte offset `at` of `words`, of which the first `top` are in use. Fails with
-    /// [`ERR_OUT_OF_BOUNDS`] for a record that does not lie below `top`, and for a call or form record whose parent is not below
-    /// it, so a walk down the parents always ends.
+    /// Reads the record at byte offset `at` of a segment's `words`. See [`Stretch::header`].
     fn read(words: &[Cell<u64>], top: usize, at: usize) -> Result<Self, i32> {
-        if !at.is_multiple_of(SLOT) {
+        Stretch { words, top, origin: 0 }.header(at)
+    }
+}
+
+/// Words that hold records: those of a segment, or those that a continuation holds.
+#[derive(Clone, Copy)]
+struct Stretch<'gc> {
+    words: &'gc [Cell<u64>],
+    /// The words in use.
+    top: usize,
+    /// The byte offset of the first word. A continuation's records keep the offsets they had on their segment.
+    origin: usize,
+}
+
+impl<'gc> Stretch<'gc> {
+    /// Returns the records that `continuation` holds.
+    fn held(mc: &Mutation<'gc>, continuation: Gc<'gc, WasmContinuation>) -> Self {
+        if let Some(segment) = segment_of(mc, continuation) {
+            let words = segment.item_slots::<slot::u64>(mc).words();
+            return Stretch { words, top: words.len(), origin: 0 };
+        }
+        let words = continuation.item_slots::<slot::u64>(mc).words();
+        Stretch { words, top: words.len(), origin: continuation.start(mc) as usize }
+    }
+
+    /// Returns the index of the word at byte offset `at`.
+    fn index(&self, at: usize) -> Result<usize, i32> {
+        let from = at.checked_sub(self.origin).ok_or(ERR_OUT_OF_BOUNDS)?;
+        if !from.is_multiple_of(SLOT) {
             return Err(ERR_OUT_OF_BOUNDS);
         }
-        let slot = at / SLOT;
+        Ok(from / SLOT)
+    }
+
+    /// Returns slot `slot` of the record at byte offset `at`.
+    fn slot(&self, at: usize, slot: u32) -> Result<u64, i32> {
+        Ok(word(self.words, self.index(at)? + slot as usize)?.get())
+    }
+
+    /// Reads the record at byte offset `at`. Fails with [`ERR_OUT_OF_BOUNDS`] for a record that does not lie below the words in
+    /// use, and for one whose parent is not below it unless it is the bottom record of a run or a coroutine. So a walk down the
+    /// parents always ends.
+    fn header(&self, at: usize) -> Result<Header, i32> {
+        let words = self.words;
+        let slot = self.index(at)?;
         let link = word(words, slot + RECORD_LINK as usize / SLOT)?.get();
         let size = word(words, slot + RECORD_SIZE as usize / SLOT)?.get();
         let slots = ((size & LOW_HALF) >> RECORD_SLOTS_SHIFT) as usize;
         let kind = RecordKind::from_number(size >> RECORD_KIND_SHIFT).ok_or(ERR_OUT_OF_BOUNDS)?;
         let parent = (link & RECORD_PARENT_MASK) as usize;
-        if slots < RECORD_HEADER_SLOTS as usize || slot + slots > top {
+        if slots < RECORD_HEADER_SLOTS as usize || slot + slots > self.top {
             return Err(ERR_OUT_OF_BOUNDS);
         }
         if !kind.is_bottom() && parent >= at {
@@ -174,58 +218,271 @@ impl Header {
     }
 }
 
-/// The nearest record below the top that is not a call: the record of the running form, the entry record of the run, or the
+/// Returns the segment that holds the records of `continuation`, or `None` if its items hold them.
+fn segment_of<'gc>(mc: &Mutation<'gc>, continuation: Gc<'gc, WasmContinuation>) -> Option<Gc<'gc, Segment>> {
+    if continuation.kind(mc) != ContinuationKind::Segment as u32 {
+        return None;
+    }
+    continuation.items(mc).get(0).downcast::<Segment>(mc)
+}
+
+/// A record that a continuation holds, as a link record or another continuation names it.
+#[derive(Clone, Copy)]
+struct Held<'gc> {
+    continuation: Gc<'gc, WasmContinuation>,
+    /// Byte offset of the record.
+    at: usize,
+    /// The marks that a return into the record restores, if it does.
+    marks: Option<u64>,
+    /// Whether tail calls replaced frames above the record since it moved into the continuation.
+    tail: bool,
+}
+
+impl<'gc> Held<'gc> {
+    /// Returns the record that the link record at byte offset `at` stands for.
+    fn of_link(mc: &Mutation<'gc>, stretch: &Stretch<'gc>, at: usize, link: &Header) -> Result<Self, i32> {
+        let continuation = Value::from_bits(stretch.slot(at, LINK_CONTINUATION)?).downcast(mc).ok_or(ERR_OUT_OF_BOUNDS)?;
+        Ok(Held { continuation, at: stretch.slot(at, LINK_AT)? as usize, marks: link.marks, tail: link.tail })
+    }
+
+    /// Returns the record below the ones that `continuation` holds, or `None` if that is the delimiter.
+    fn below(mc: &Mutation<'gc>, continuation: Gc<'gc, WasmContinuation>) -> Option<Self> {
+        let next = continuation.next(mc).downcast::<WasmContinuation>(mc)?;
+        let word = u64::from(continuation.next_at(mc));
+        let marks = if word & RECORD_MARKED != 0 {
+            Some(continuation.next_marks(mc).to_bits())
+        } else {
+            None
+        };
+        Some(Held { continuation: next, at: (word & RECORD_PARENT_MASK) as usize, marks, tail: word & RECORD_TAIL != 0 })
+    }
+
+    /// Returns the record that a return into `continuation` reaches first, or `None` if that is the delimiter.
+    fn top(mc: &Mutation<'gc>, continuation: Gc<'gc, WasmContinuation>) -> Option<Self> {
+        if continuation.items(mc).is_empty() {
+            return Held::below(mc, continuation);
+        }
+        Some(Held { continuation, at: continuation.top(mc) as usize, marks: None, tail: false })
+    }
+
+    /// Returns this record in a new continuation that holds only it and the records below it, if they are less than a quarter of
+    /// the words that its continuation keeps alive. The returns through the other words have paid for the copy.
+    #[inline(never)]
+    fn trimmed(&self, mc: &Mutation<'gc>) -> Result<Option<Self>, i32> {
+        let from = self.continuation;
+        let start = from.start(mc) as usize;
+        let held = Stretch::held(mc, from);
+        let end = self.at + held.header(self.at)?.slots * SLOT;
+        let count = end.saturating_sub(start) / SLOT;
+        if held.words.len() <= COPIED || count > held.words.len() / 4 {
+            return Ok(None);
+        }
+        mc.spend_work(count as u64).map_err(code)?;
+        note_allocated(count * SLOT + MADE);
+        let made = WasmContinuation::new(
+            mc,
+            Value::NULL,
+            Value::NULL,
+            from.next(mc),
+            from.next_marks(mc),
+            offset_word(self.at)?,
+            offset_word(start)?,
+            from.next_at(mc),
+            ContinuationKind::Full as u32,
+            false,
+            count,
+            Value::VOID,
+        )
+        .map_err(code)?;
+        let source = match segment_of(mc, from) {
+            Some(segment) => segment.slots(mc),
+            None => from.items(mc),
+        };
+        let first = held.index(start)?;
+        made.items(mc).copy_from(mc, source.slice(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?);
+        Ok(Some(Held { continuation: made, at: self.at, marks: self.marks, tail: self.tail }))
+    }
+
+    /// Returns the byte offset of the record, with its flags in the low bits, as [`WasmContinuation`] holds it.
+    fn word(&self) -> Result<u32, i32> {
+        let mut flags = 0;
+        if self.marks.is_some() {
+            flags |= RECORD_MARKED;
+        }
+        if self.tail {
+            flags |= RECORD_TAIL;
+        }
+        Ok(offset_word(self.at)? | flags as u32)
+    }
+}
+
+/// A record that [`Frames`] reached.
+struct Frame<'gc> {
+    /// The record's header, which also says whether tail calls replaced frames above a link record that stood for it.
+    header: Header,
+    /// Byte offset of the record, on the segment or in `held`.
+    at: usize,
+    /// The continuation that holds the record, if it is not on the segment.
+    held: Option<Gc<'gc, WasmContinuation>>,
+    /// Byte offset of the delimiter below the link record that led here. It counts only with `held`.
+    delimiter: usize,
+    /// The marks that a return into the link record that stood for this one restores, if it does.
+    marks: Option<u64>,
+}
+
+/// Walks down the records of a program. The records that a link record stands for come in its place.
+struct Frames<'gc> {
+    segment: Stretch<'gc>,
+    /// Where the next record is, with the continuation that holds it if it is not on the segment.
+    now: Stretch<'gc>,
+    held: Option<Gc<'gc, WasmContinuation>>,
+    at: usize,
+    /// Byte offset of the delimiter that the records of `held` return into.
+    delimiter: usize,
+    marks: Option<u64>,
+    tail: bool,
+}
+
+impl<'gc> Frames<'gc> {
+    /// Starts at the record at byte offset `at` of a segment, whose first `top` `words` are in use.
+    fn new(words: &'gc [Cell<u64>], top: usize, at: usize) -> Self {
+        let segment = Stretch { words, top, origin: 0 };
+        Frames { segment, now: segment, held: None, at, delimiter: 0, marks: None, tail: false }
+    }
+
+    fn enter(&mut self, mc: &Mutation<'gc>, record: Held<'gc>) {
+        self.now = Stretch::held(mc, record.continuation);
+        self.held = Some(record.continuation);
+        self.at = record.at;
+        self.marks = record.marks;
+        self.tail = record.tail;
+    }
+
+    /// Reads the record that the walk is at.
+    fn read(&mut self, mc: &Mutation<'gc>) -> Result<Frame<'gc>, i32> {
+        let mut header = self.now.header(self.at)?;
+        if header.kind == RecordKind::Link {
+            // Links lie only on a segment.
+            if self.held.is_some() {
+                return Err(ERR_OUT_OF_BOUNDS);
+            }
+            self.delimiter = header.parent;
+            let record = Held::of_link(mc, &self.now, self.at, &header)?;
+            self.enter(mc, record);
+            header = self.now.header(self.at)?;
+        }
+        header.tail |= self.tail;
+        Ok(Frame { header, at: self.at, held: self.held, delimiter: self.delimiter, marks: self.marks })
+    }
+
+    /// Returns slot `slot` of the record that the walk is at.
+    fn slot(&self, slot: u32) -> Result<u64, i32> {
+        self.now.slot(self.at, slot)
+    }
+
+    /// Goes to the record below `frame`, which [`Frames::read`] returned last.
+    fn down(&mut self, mc: &Mutation<'gc>, frame: &Frame<'gc>) {
+        self.marks = None;
+        self.tail = false;
+        let Some(held) = self.held else {
+            self.at = frame.header.parent;
+            return;
+        };
+        if frame.header.parent >= held.start(mc) as usize {
+            self.at = frame.header.parent;
+            return;
+        }
+        if let Some(record) = Held::below(mc, held) {
+            self.enter(mc, record);
+            return;
+        }
+        self.now = self.segment;
+        self.held = None;
+        self.at = self.delimiter;
+    }
+}
+
+/// The nearest record below the top that is neither a call nor a link: the record of the running form, the entry record of the run, or the
 /// start record of the running coroutine. Captures and throws stop at it. A raise goes on below a form.
 struct Delimiter {
     /// Byte offset from `base` of the record.
     at: usize,
     header: Header,
-    /// The call records above it.
-    passed: usize,
+    /// Whether a link record lies right above it.
+    linked: bool,
+}
+
+/// Returns the byte offset in the delimiter word `delimiter`, without [`DELIMITER_LINKED`].
+fn delimiter_at(delimiter: usize) -> usize {
+    delimiter & !(DELIMITER_LINKED as usize)
 }
 
 impl Delimiter {
-    /// Walks down the parents from the record at byte offset `frame` of `words`, of which the first `top` are in use.
-    fn find(words: &[Cell<u64>], top: usize, frame: usize) -> Result<Self, i32> {
-        let mut at = frame;
-        let mut passed = 0;
-        loop {
-            let header = Header::read(words, top, at)?;
-            if header.kind != RecordKind::Call {
-                return Ok(Delimiter { at, header, passed });
-            }
-            at = header.parent;
-            passed += 1;
+    /// Reads the delimiter that the delimiter word `delimiter` names in `words`, of which the first `top` are in use. Fails with
+    /// [`ERR_OUT_OF_BOUNDS`] for a call or link record.
+    fn read(words: &[Cell<u64>], top: usize, delimiter: usize) -> Result<Self, i32> {
+        let at = delimiter_at(delimiter);
+        let header = Header::read(words, top, at)?;
+        if matches!(header.kind, RecordKind::Call | RecordKind::Link) {
+            return Err(ERR_OUT_OF_BOUNDS);
         }
+        Ok(Delimiter { at, header, linked: delimiter != at })
     }
 
     /// Byte offset from `base` of the first slot above the record.
     fn end(&self) -> usize {
         self.at + self.header.slots * SLOT
     }
+
+    /// Returns the delimiter word of the delimiter below this one, which the record holds. A start record has none.
+    fn below(&self, words: &[Cell<u64>]) -> Result<usize, i32> {
+        let slot = match self.header.kind {
+            RecordKind::Entry | RecordKind::HostEntry => ENTRY_DELIMITER,
+            RecordKind::Form => FORM_DELIMITER,
+            RecordKind::Call | RecordKind::Link | RecordKind::Start => return Err(ERR_OUT_OF_BOUNDS),
+        };
+        usize::try_from(word(words, self.at / SLOT + slot as usize)?.get()).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+}
+
+/// What a capture found. See the fields of [`WasmContinuation`].
+struct Captured<'gc> {
+    winders: Value<'gc>,
+    marks: Value<'gc>,
+    /// The continuation that holds the record below, or `#f`.
+    below: Value<'gc>,
+    next_marks: Value<'gc>,
+    next_at: u32,
+    /// Byte offset of the top record.
+    frame: usize,
+    start: usize,
+}
+
+impl<'gc> Captured<'gc> {
+    /// Makes the continuation, with `count` items that are `fill`.
+    fn make(&self, mc: &Mutation<'gc>, kind: ContinuationKind, count: usize, fill: Value<'gc>) -> Result<Gc<'gc, WasmContinuation>, i32> {
+        let (top, start) = (offset_word(self.frame)?, offset_word(self.start)?);
+        let kind = kind as u32;
+        WasmContinuation::new(mc, self.winders, self.marks, self.below, self.next_marks, top, start, self.next_at, kind, false, count, fill)
+            .map_err(code)
+    }
 }
 
 /// Where a jump lands once its winders have run.
 enum Landing<'gc> {
-    /// The record at `at`, which a guard covers. A raise returns into it through `handler`, after the window shows
+    /// The record `found`, which a guard covers. A raise returns into it through `handler`, after the window shows
     /// `marks`, the marks of the frame that the record returns to, when they differ from the window's.
-    Guard { at: usize, handler: u32, winders: Value<'gc>, marks: Option<u64>, traced: bool },
+    Guard { found: Frame<'gc>, handler: u32, winders: Value<'gc>, marks: Option<u64>, traced: bool },
     /// The entry record at `at`, which a raise with no guard reaches.
     Uncaught { at: usize },
     /// The start record of the running coroutine, which a raise with no guard reaches.
     Failed,
     /// Closing (or resetting, when `renew != FALSE`) a coroutine once all its `after` winders have run.
     Closed { renew: Value<'gc> },
-    /// The escape record at `at` of continuation `k`.
-    Escape { at: usize, k: Gc<'gc, WasmContinuation> },
-    /// The escape record at `at` of one-shot continuation `k`, whose records are in place below it. The escape record's
-    /// return uses `k`.
-    InPlace { at: usize, k: Gc<'gc, WasmContinuation> },
-    /// A copy of continuation `k`'s records above `delimiter`. `once` is the one-shot continuation that `k` copies, which
-    /// the jump uses.
-    Reinstate { delimiter: Delimiter, k: Gc<'gc, WasmContinuation>, once: Option<Gc<'gc, WasmContinuation>> },
-    /// A copy of one-shot continuation `k`'s records, which lie in place on another program's segment, above `delimiter`.
-    Borrow { delimiter: Delimiter, k: Gc<'gc, WasmContinuation> },
+    /// The escape record `found` of continuation `k`.
+    Escape { found: Frame<'gc>, k: Gc<'gc, WasmContinuation> },
+    /// Continuation `k`'s records above `delimiter`.
+    Reinstate { delimiter: Delimiter, k: Gc<'gc, WasmContinuation> },
     /// A throw that cannot happen: it raises `fault` instead.
     Refused(Fault),
 }
@@ -245,9 +502,7 @@ impl<'gc> Landing<'gc> {
             Landing::Guard { winders, .. } => *winders,
             // A run and a coroutine start with no winders.
             Landing::Uncaught { .. } | Landing::Failed | Landing::Closed { .. } | Landing::Refused(_) => Value::NULL,
-            Landing::Escape { k, .. } | Landing::InPlace { k, .. } | Landing::Reinstate { k, .. } | Landing::Borrow { k, .. } => {
-                k.winders(mc)
-            }
+            Landing::Escape { k, .. } | Landing::Reinstate { k, .. } => k.winders(mc),
         }
     }
 }
@@ -394,6 +649,22 @@ fn status_fault(status: i32) -> Fault {
     }
 }
 
+/// Moves `count` words from index `from` to index `to`. The two ranges may overlap.
+fn move_words(words: &[Cell<u64>], from: usize, to: usize, count: usize) -> Result<(), i32> {
+    if from == to {
+        return Ok(());
+    }
+    for step in 0..count {
+        let index = if to > from {
+            count - 1 - step
+        } else {
+            step
+        };
+        word(words, to + index)?.set(word(words, from + index)?.get());
+    }
+    Ok(())
+}
+
 impl Stacks {
     /// Returns the running segment's words, the slots in use, and the running coroutine.
     fn running<'gc>(&self, mc: &Mutation<'gc>) -> Result<(&'gc [Cell<u64>], usize), i32> {
@@ -436,188 +707,250 @@ impl Stacks {
         self.window.sp.set(self.window.base.get() + at + slots * SLOT);
     }
 
+    /// Captures a continuation. A full one takes the records above the delimiter, or above the link record that an earlier capture
+    /// left there. A few are copied. More move into the continuation, and a link record that stands for them takes their place,
+    /// so that no capture copies them again.
     fn capture<'gc>(&mut self, mc: &Mutation<'gc>, kind: ContinuationKind) -> Result<Value<'gc>, i32> {
+        note_allocated(MADE);
         let winders = Value::from_bits(self.window.winders.get());
         let marks = Value::from_bits(self.window.marks.get());
-        let owner = Value::from_bits(self.current);
         if kind == ContinuationKind::Escape {
-            note_allocated(MADE);
-            let made =
-                WasmContinuation::new(mc, winders, marks, owner, 0, 0, 0, kind as u32, false, Value::FALSE, 0, 0, Value::VOID).map_err(code)?;
+            let made = WasmContinuation::new(mc, winders, marks, Value::FALSE, Value::FALSE, 0, 0, 0, kind as u32, false, 0, Value::VOID)
+                .map_err(code)?;
             let k = Value::object(mc, made);
-            let at = self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
-            made.set_top(mc, offset_word(at)?);
+            self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
             return Ok(k);
         }
         let (words, top) = self.running(mc)?;
+        let found = Delimiter::read(words, top, self.window.delimiter.get())?;
         let frame = self.window.frame.get();
-        if kind == ContinuationKind::OneShot {
-            // When there are no call records above the delimiter (tail `call/1cc` at the base), returning does not
-            // invalidate the continuation; only calling it twice fails.
-            if Header::read(words, top, frame)?.kind != RecordKind::Call {
-                let found = Delimiter::find(words, top, frame)?;
-                let start = found.end();
-                if frame != found.at || top != start / SLOT {
-                    return Err(ERR_OUT_OF_BOUNDS);
-                }
-                note_allocated(MADE * 2);
-                let empty = WasmContinuation::new(
-                    mc,
-                    winders,
-                    marks,
-                    owner,
-                    0,
-                    offset_word(start)?,
-                    offset_word(found.at)?,
-                    ContinuationKind::Full as u32,
-                    false,
-                    Value::FALSE,
-                    0,
-                    0,
-                    Value::VOID,
-                )
-                .map_err(code)?;
-                let made = WasmContinuation::new(
-                    mc,
-                    winders,
-                    marks,
-                    owner,
-                    0,
-                    0,
-                    0,
-                    kind as u32,
-                    false,
-                    Value::object(mc, empty),
-                    0,
-                    0,
-                    Value::VOID,
-                )
-                .map_err(code)?;
-                return Ok(Value::object(mc, made));
-            }
-            // The records stay where they are, so capturing copies nothing and costs the same at any depth. The escape
-            // record above the caller's uses the continuation when `call/1cc` returns.
-            note_allocated(MADE);
-            let below = offset_word(self.one_shot)?;
-            let made =
-                WasmContinuation::new(mc, winders, marks, owner, 0, 0, 0, kind as u32, false, Value::FALSE, below, 0, Value::VOID).map_err(code)?;
-            let k = Value::object(mc, made);
-            let at = self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
-            made.set_top(mc, offset_word(at)?);
-            self.one_shot = at;
-            return Ok(k);
-        }
-        let found = Delimiter::find(words, top, frame)?;
+        let header = Header::read(words, top, frame)?;
         let start = found.end();
-        let (count, top_offset) = if frame < start {
-            if frame != found.at || top != start / SLOT {
-                return Err(ERR_OUT_OF_BOUNDS);
-            }
-            (0, 0)
-        } else {
-            (top - start / SLOT, offset_word(frame - start)?)
+        // The caller calls the procedure next as a tail call, so what lies above the top record is not needed.
+        let count = (frame + header.slots * SLOT).saturating_sub(start) / SLOT;
+        if found.linked || count > COPIED {
+            return self.capture_many(mc);
+        }
+        // A return into the top record restores these marks.
+        let marks = header.marks.map_or(marks, Value::from_bits);
+        let captured = Captured { winders, marks, below: Value::FALSE, next_marks: Value::NULL, next_at: 0, frame, start };
+        Ok(Value::object(mc, self.copied(mc, &captured, count)?))
+    }
+
+    /// Captures a full continuation over many records, or over a link record. See [`Stacks::capture`].
+    #[inline(never)]
+    fn capture_many<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, i32> {
+        let (words, top) = self.running(mc)?;
+        let segment = Stretch { words, top, origin: 0 };
+        let found = Delimiter::read(words, top, self.window.delimiter.get())?;
+        let frame = self.window.frame.get();
+        let header = segment.header(frame)?;
+        let mut captured = Captured {
+            winders: Value::from_bits(self.window.winders.get()),
+            marks: Value::from_bits(header.marks.unwrap_or(self.window.marks.get())),
+            below: Value::FALSE,
+            next_marks: Value::NULL,
+            next_at: 0,
+            frame,
+            start: found.end(),
         };
-        // Copying costs one unit a slot, and the walk one a record.
-        mc.spend_work((count + found.passed) as u64).map_err(code)?;
-        note_allocated(count * SLOT + MADE);
-        let start_offset = offset_word(start)?;
-        let delimiter = offset_word(found.at)?;
-        let made = WasmContinuation::new(
-            mc,
-            winders,
-            marks,
-            owner,
-            top_offset,
-            start_offset,
-            delimiter,
-            kind as u32,
-            false,
-            Value::FALSE,
-            0,
-            count,
-            Value::VOID,
-        )
-        .map_err(code)?;
-        if count > 0 {
-            let (segment, _) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
-            let source = segment.slots(mc).slice(start / SLOT..top).ok_or(ERR_OUT_OF_BOUNDS)?;
-            made.items(mc).copy_from(mc, source);
+        if found.linked {
+            let link = segment.header(captured.start)?;
+            let mut record = Held::of_link(mc, &segment, captured.start, &link)?;
+            if record.at != record.continuation.top(mc) as usize
+                && let Some(trimmed) = record.trimmed(mc)?
+            {
+                word(words, captured.start / SLOT + LINK_CONTINUATION as usize)?.set(Value::object(mc, trimmed.continuation).to_bits());
+                record = trimmed;
+            }
+            captured.next_at = record.word()?;
+            captured.next_marks = record.marks.map_or(Value::NULL, Value::from_bits);
+            captured.below = Value::object(mc, record.continuation);
+            captured.start += link.slots * SLOT;
+        }
+        let first = captured.start / SLOT;
+        let end = frame / SLOT + header.slots;
+        let count = end.saturating_sub(first);
+        let made = if count > first + FRESH_SLOTS {
+            // The continuation takes over the segment, which costs less than a copy of the records.
+            let (old, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+            let made = captured.make(mc, ContinuationKind::Segment, 1, Value::object(mc, old))?;
+            self.hand_over(mc, first, end)?;
+            made
+        } else {
+            let room = LINK_RECORD_SLOTS as usize;
+            if count > COPIED && !found.linked && first + room > words.len() {
+                self.grow(mc, room)?;
+            }
+            self.copied(mc, &captured, count)?
+        };
+        if count > COPIED {
+            self.leave_link(mc, &found, Held { continuation: made, at: frame, marks: header.marks, tail: false })?;
         }
         Ok(Value::object(mc, made))
     }
 
-    /// Returns the one-shot continuation of the escape record at byte offset `at` of `words`, of which the first `top` are
-    /// in use. Fails with [`ERR_OUT_OF_BOUNDS`] if there is none.
-    fn one_shot_at<'gc>(mc: &Mutation<'gc>, words: &[Cell<u64>], top: usize, at: usize) -> Result<Gc<'gc, WasmContinuation>, i32> {
-        let header = Header::read(words, top, at)?;
-        if header.kind != RecordKind::Call || support(Support::EscapeExit) != Ok(header.resume) {
-            return Err(ERR_OUT_OF_BOUNDS);
+    /// Returns a continuation with a copy of `count` slots of records.
+    fn copied<'gc>(&self, mc: &Mutation<'gc>, captured: &Captured<'gc>, count: usize) -> Result<Gc<'gc, WasmContinuation>, i32> {
+        // Copying costs one unit a slot.
+        mc.spend_work(count as u64).map_err(code)?;
+        note_allocated(count * SLOT);
+        let made = captured.make(mc, ContinuationKind::Full, count, Value::VOID)?;
+        if count > 0 {
+            let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+            let first = captured.start / SLOT;
+            made.items(mc).copy_from(mc, segment.slots(mc).slice(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?);
         }
-        let held = Value::from_bits(word(words, at / SLOT + ESCAPE_CONTINUATION as usize)?.get());
-        let k = held.downcast::<WasmContinuation>(mc).ok_or(ERR_OUT_OF_BOUNDS)?;
-        if k.kind(mc) != ContinuationKind::OneShot as u32 {
-            return Err(ERR_OUT_OF_BOUNDS);
-        }
-        Ok(k)
-    }
-
-    /// Copies the records of one-shot continuation `k`, which lie in place below its escape record at byte offset `at` of
-    /// `segment`, into a new full continuation.
-    fn copy_one_shot<'gc>(
-        mc: &Mutation<'gc>,
-        segment: Gc<'gc, Segment>,
-        at: usize,
-        k: Gc<'gc, WasmContinuation>,
-    ) -> Result<Gc<'gc, WasmContinuation>, i32> {
-        let words = segment.item_slots::<slot::u64>(mc).words();
-        // The records below the escape record end where it starts.
-        let end = at / SLOT;
-        let caller = Header::read(words, end + ESCAPE_RECORD_SLOTS as usize, at)?.parent;
-        let found = Delimiter::find(words, end, caller)?;
-        let start = found.end();
-        if caller < start {
-            return Err(ERR_INVALID_ARG);
-        }
-        let count = end - start / SLOT;
-        // Copying costs one unit a slot, and the walk one a record.
-        mc.spend_work((count + found.passed) as u64).map_err(code)?;
-        note_allocated(count * SLOT + MADE);
-        let made = WasmContinuation::new(
-            mc,
-            k.winders(mc),
-            k.marks(mc),
-            k.owner(mc),
-            offset_word(caller - start)?,
-            offset_word(start)?,
-            offset_word(found.at)?,
-            ContinuationKind::Full as u32,
-            false,
-            Value::FALSE,
-            0,
-            count,
-            Value::VOID,
-        )
-        .map_err(code)?;
-        let source = segment.slots(mc).slice(start / SLOT..end).ok_or(ERR_OUT_OF_BOUNDS)?;
-        made.items(mc).copy_from(mc, source);
         Ok(made)
     }
 
-    /// Before a jump cuts the records above byte offset `keep` from the running stack, copies the records of every unused
-    /// one-shot continuation whose escape record lies above it, so the continuation still works once they are gone.
-    fn keep_one_shots<'gc>(&mut self, mc: &Mutation<'gc>, keep: usize) -> Result<(), i32> {
-        while self.one_shot > keep {
-            let at = self.one_shot;
-            let (words, top) = self.running(mc)?;
-            let k = Self::one_shot_at(mc, words, top, at)?;
-            self.one_shot = k.below(mc) as usize;
-            if !k.used(mc) && k.copy(mc) == Value::FALSE {
-                let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
-                let copy = Self::copy_one_shot(mc, segment, at, k)?;
-                k.set_copy(mc, Value::object(mc, copy));
-            }
-        }
+    /// Cuts the records above `delimiter` and makes a link record that stands for `record`, which a continuation took, the top
+    /// record in their place.
+    #[inline(never)]
+    fn leave_link<'gc>(&mut self, mc: &Mutation<'gc>, delimiter: &Delimiter, record: Held<'gc>) -> Result<(), i32> {
+        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
+        self.write_link(mc, segment.item_slots::<slot::u64>(mc).words(), delimiter, record, 0)?;
+        self.cut_to(delimiter.end(), LINK_RECORD_SLOTS as usize);
         Ok(())
+    }
+
+    /// Writes the link record that stands for `record` above `delimiter`, and says so in the window. The next return into it may copy
+    /// back `run` bytes.
+    fn write_link<'gc>(&self, mc: &Mutation<'gc>, words: &[Cell<u64>], delimiter: &Delimiter, record: Held<'gc>, run: usize) -> Result<(), i32> {
+        let first = delimiter.end() / SLOT;
+        let slots = words.get(first..first + LINK_RECORD_SLOTS as usize).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let mut link = delimiter.at as u64 | u64::from(support(Support::Underflow)?) << RECORD_RESUME_SHIFT;
+        if record.marks.is_some() {
+            link |= RECORD_MARKED;
+        }
+        if record.tail {
+            link |= RECORD_TAIL;
+        }
+        let held = [
+            link,
+            RecordKind::Link.size_word(LINK_RECORD_SLOTS),
+            record.marks.unwrap_or(Value::NULL.to_bits()),
+            Value::object(mc, record.continuation).to_bits(),
+            record.at as u64,
+            run as u64,
+        ];
+        for (slot, bits) in slots.iter().zip(held) {
+            slot.set(bits);
+        }
+        self.window.delimiter.set(delimiter.at | DELIMITER_LINKED as usize);
+        Ok(())
+    }
+
+    /// Copies `record` back from its continuation, and the records below it that fit in `run` bytes with it, to right above
+    /// `delimiter`, where nothing is left but `values` slots on top of the stack. Those stay on top. A link record below the copies
+    /// stands for the records that are left. Makes the copy of `record` the top record and returns its offset.
+    fn bring_back<'gc>(&mut self, mc: &Mutation<'gc>, delimiter: &Delimiter, record: Held<'gc>, run: usize, values: usize) -> Result<usize, i32> {
+        let start = record.continuation.start(mc) as usize;
+        let held = Stretch::held(mc, record.continuation);
+        let mut bottom = record.at;
+        let mut header = held.header(bottom)?;
+        let end = bottom + header.slots * SLOT;
+        while header.parent >= start && end - header.parent <= run {
+            bottom = header.parent;
+            header = held.header(bottom)?;
+        }
+        let mut left = Held::below(mc, record.continuation);
+        if header.parent >= start {
+            let marks = held.header(header.parent)?.marks;
+            left = Some(Held { continuation: record.continuation, at: header.parent, marks, tail: false });
+        }
+        let count = (end - bottom) / SLOT;
+        // Copying costs one unit a slot.
+        mc.spend_work((count + values) as u64).map_err(code)?;
+        let first = delimiter.end() / SLOT;
+        let mut to = first;
+        if left.is_some() {
+            to += LINK_RECORD_SLOTS as usize;
+        }
+        let top = self.used()?;
+        let used = to + count + values;
+        let (words, _) = self.running(mc)?;
+        if used > words.len() {
+            self.grow(mc, used - top)?;
+        }
+        let (words, _) = self.running(mc)?;
+        move_words(words, top - values, to + count, values)?;
+        let copies = words.get(to..to + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let source = held.index(bottom)?;
+        for (copy, original) in copies.iter().zip(held.words.get(source..source + count).ok_or(ERR_OUT_OF_BOUNDS)?) {
+            copy.set(original.get());
+        }
+        // The parents move with their records, and the bottom one is what lies below the copies.
+        let mut at = record.at;
+        loop {
+            let link = word(words, to + (at - bottom) / SLOT + RECORD_LINK as usize / SLOT)?;
+            let parent = (link.get() & RECORD_PARENT_MASK) as usize;
+            if at == bottom {
+                let below = if left.is_some() {
+                    delimiter.end()
+                } else {
+                    delimiter.at
+                };
+                link.set(link.get() & !RECORD_PARENT_MASK | below as u64);
+                break;
+            }
+            link.set(link.get() & !RECORD_PARENT_MASK | (to * SLOT + (parent - bottom)) as u64);
+            at = parent;
+        }
+        if let Some(left) = left {
+            // Each return doubles what the next one copies, so that a deep return calls the runtime seldom.
+            self.write_link(mc, words, delimiter, left, (2 * count * SLOT).min(MAX_RUN))?;
+        } else {
+            self.window.delimiter.set(delimiter.at);
+        }
+        let frame = to * SLOT + (record.at - bottom);
+        self.window.frame.set(frame);
+        self.window.sp.set(self.window.base.get() + used * SLOT);
+        Ok(frame)
+    }
+
+    /// Makes `found` the top record, and copies it back first if a continuation holds it. Returns its offset.
+    fn cut_to_found<'gc>(&mut self, mc: &Mutation<'gc>, found: &Frame<'gc>) -> Result<usize, i32> {
+        let Some(continuation) = found.held else {
+            self.cut_to(found.at, found.header.slots);
+            return Ok(found.at);
+        };
+        let (words, top) = self.running(mc)?;
+        let delimiter = Delimiter::read(words, top, found.delimiter)?;
+        self.cut_to(delimiter.at, delimiter.header.slots);
+        let record = Held { continuation, at: found.at, marks: None, tail: false };
+        self.bring_back(mc, &delimiter, record, 0, 0)
+    }
+
+    /// Does the work of [`underflow`].
+    fn underflow<'gc>(&mut self, mc: &Mutation<'gc>, record: usize) -> Result<i32, i32> {
+        let (words, top) = self.running(mc)?;
+        let delimiter = Delimiter::read(words, top, self.window.delimiter.get())?;
+        if !delimiter.linked || record != delimiter.end() {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let segment = Stretch { words, top, origin: 0 };
+        let link = segment.header(record)?;
+        let held = Held::of_link(mc, &segment, record, &link)?;
+        let run = segment.slot(record, LINK_RUN)? as usize;
+        let values = top - record / SLOT - link.slots;
+        let at = self.bring_back(mc, &delimiter, held, run, values)?;
+        i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+
+    /// Returns the delimiter word of the innermost delimiter at or below byte offset `at` of the running segment.
+    fn delimiter_below(&self, mc: &Mutation<'_>, at: usize) -> Result<usize, i32> {
+        let mut delimiter = self.window.delimiter.get();
+        while delimiter_at(delimiter) > at {
+            let (words, top) = self.running(mc)?;
+            let below = Delimiter::read(words, top, delimiter)?.below(words)?;
+            if below >= delimiter {
+                return Err(ERR_OUT_OF_BOUNDS);
+            }
+            mc.spend_work(1).map_err(code)?;
+            delimiter = below;
+        }
+        Ok(delimiter)
     }
 
     /// Runs `jump` until it lands, or until it needs to call a winder's thunk. Returns the record to return the window's
@@ -663,67 +996,60 @@ impl Stacks {
             return Ok(Landing::Refused(Fault::ContinuationUsed));
         }
         let (words, top) = self.running(mc)?;
-        let kind = k.kind(mc);
-        if kind == ContinuationKind::Full as u32 {
-            let delimiter = Delimiter::find(words, top, self.window.frame.get())?;
-            return Ok(Landing::Reinstate { delimiter, k, once: None });
+        if k.kind(mc) != ContinuationKind::Escape as u32 {
+            let delimiter = Delimiter::read(words, top, self.window.delimiter.get())?;
+            return Ok(Landing::Reinstate { delimiter, k });
         }
-        if kind == ContinuationKind::OneShot as u32 {
-            if let Some(copy) = k.copy(mc).downcast::<WasmContinuation>(mc) {
-                let delimiter = Delimiter::find(words, top, self.window.frame.get())?;
-                return Ok(Landing::Reinstate { delimiter, k: copy, once: Some(k) });
+        // While the call of `call/ec` has not returned, its escape record is among those of this run. A capture may have moved it.
+        let escape = support(Support::EscapeExit)?;
+        let wanted = Value::object(mc, k).to_bits();
+        let mut frames = Frames::new(words, top, self.window.frame.get());
+        loop {
+            let found = frames.read(mc)?;
+            mc.spend_work(1).map_err(code)?;
+            if found.header.kind.is_bottom() {
+                return Ok(Landing::Refused(Fault::ContinuationUsed));
             }
-            if k.owner(mc).to_bits() != self.current {
-                let delimiter = Delimiter::find(words, top, self.window.frame.get())?;
-                return Ok(Landing::Borrow { delimiter, k });
+            if found.header.resume == escape && frames.slot(ESCAPE_CONTINUATION)? == wanted {
+                return Ok(Landing::Escape { found, k });
             }
+            frames.down(mc, &found);
         }
-        // The escape record is still where `call/ec` or `call/1cc` wrote it, so its call has not returned.
-        let at = k.top(mc) as usize;
-        let held = Header::read(words, top, at).is_ok_and(|header| {
-            header.kind == RecordKind::Call
-                && support(Support::EscapeExit) == Ok(header.resume)
-                && words.get(at / SLOT + ESCAPE_CONTINUATION as usize).map(Cell::get) == Some(Value::object(mc, k).to_bits())
-        });
-        if k.owner(mc).to_bits() != self.current || !held {
-            return Ok(Landing::Refused(Fault::ContinuationUsed));
-        }
-        if kind == ContinuationKind::OneShot as u32 {
-            return Ok(Landing::InPlace { at, k });
-        }
-        Ok(Landing::Escape { at, k })
     }
 
     fn raise_landing<'gc>(&self, mc: &Mutation<'gc>) -> Result<Landing<'gc>, i32> {
         let (words, top) = self.running(mc)?;
         let winders = Value::from_bits(self.window.winders.get());
-        let mut at = self.window.frame.get();
+        let mut frames = Frames::new(words, top, self.window.frame.get());
         let mut marks = None;
         loop {
-            let header = Header::read(words, top, at)?;
+            let found = frames.read(mc)?;
             // Searching costs one unit a record, as in the VM.
             mc.spend_work(1).map_err(code)?;
-            if header.kind.is_entry() {
-                return Ok(Landing::Uncaught { at });
+            if found.header.kind.is_entry() {
+                return Ok(Landing::Uncaught { at: found.at });
             }
-            if header.kind == RecordKind::Start {
+            if found.header.kind == RecordKind::Start {
                 return Ok(Landing::Failed);
             }
-            let guard = GUARDS.with(|guards| guards.borrow().get(&header.resume).copied());
+            if found.marks.is_some() {
+                marks = found.marks;
+            }
+            let guard = GUARDS.with(|guards| guards.borrow().get(&found.header.resume).copied());
             if let Some(guard) = guard {
                 let saved = match guard.winders {
-                    Some(slot) => Value::from_bits(word(words, at / SLOT + slot)?.get()),
+                    Some(slot) => Value::from_bits(frames.slot(slot)?),
                     None => winders,
                 };
                 // A guard inside a winder that the raise leaves is passed over, as in the VM.
                 if Self::is_tail(mc, saved, winders)? {
-                    return Ok(Landing::Guard { at, handler: guard.handler, winders: saved, marks, traced: guard.traced });
+                    return Ok(Landing::Guard { found, handler: guard.handler, winders: saved, marks, traced: guard.traced });
                 }
             }
-            if header.marks.is_some() {
-                marks = header.marks;
+            if found.header.marks.is_some() {
+                marks = found.header.marks;
             }
-            at = header.parent;
+            frames.down(mc, &found);
         }
     }
 
@@ -816,22 +1142,34 @@ impl Stacks {
     fn land<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, landing: Landing<'gc>) -> Result<Landed<'gc>, i32> {
         // Every landing cuts the records above the one it keeps.
         let keep = match &landing {
-            Landing::Guard { at, .. } | Landing::Uncaught { at } | Landing::Escape { at, .. } | Landing::InPlace { at, .. } => *at,
-            Landing::Reinstate { delimiter, .. } | Landing::Borrow { delimiter, .. } => delimiter.at,
+            Landing::Guard { found, .. } | Landing::Escape { found, .. } => {
+                if found.held.is_some() {
+                    found.delimiter
+                } else {
+                    found.at
+                }
+            }
+            Landing::Uncaught { at } => *at,
+            Landing::Reinstate { delimiter, .. } => delimiter.at,
             Landing::Failed | Landing::Closed { .. } => 0,
             Landing::Refused(_) => return Err(ERR_INVALID_ARG),
         };
-        self.keep_one_shots(mc, keep)?;
+        let mut delimiter = self.delimiter_below(mc, keep)?;
+        if delimiter_at(delimiter) == keep {
+            // A link record above it is cut too.
+            delimiter = keep;
+        }
+        self.window.delimiter.set(delimiter);
         let (words, top) = self.running(mc)?;
         let at = match landing {
-            Landing::Guard { at, handler, marks, .. } => {
-                let header = Header::read(words, top, at)?;
+            Landing::Guard { found, handler, marks, .. } => {
+                let at = self.cut_to_found(mc, &found)?;
+                let (words, _) = self.running(mc)?;
                 let link = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
                 link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(handler) << RECORD_RESUME_SHIFT);
                 if let Some(marks) = marks {
                     self.window.marks.set(marks);
                 }
-                self.cut_to(at, header.slots);
                 at
             }
             Landing::Uncaught { at } => {
@@ -879,28 +1217,11 @@ impl Stacks {
                 self.window.value.set(returned.to_bits());
                 return Ok(Landed::At(resumer_frame));
             }
-            Landing::Escape { at, k } => {
+            Landing::Escape { found, k } => {
                 k.set_used(mc, true);
-                self.cut_to(at, ESCAPE_RECORD_SLOTS as usize);
-                at
+                self.cut_to_found(mc, &found)?
             }
-            // The escape record's return uses the continuation.
-            Landing::InPlace { at, .. } => {
-                self.cut_to(at, ESCAPE_RECORD_SLOTS as usize);
-                at
-            }
-            Landing::Reinstate { delimiter, k, once } => {
-                if let Some(once) = once {
-                    once.set_used(mc, true);
-                }
-                self.install(mc, &delimiter, k)?
-            }
-            Landing::Borrow { delimiter, k } => {
-                let (segment, _) = self.place(mc, k.owner(mc)).ok_or(ERR_INVALID_ARG)?;
-                let copy = Self::copy_one_shot(mc, segment, k.top(mc) as usize, k)?;
-                k.set_used(mc, true);
-                self.install(mc, &delimiter, copy)?
-            }
+            Landing::Reinstate { delimiter, k } => self.install(mc, &delimiter, k)?,
             Landing::Refused(_) => return Err(ERR_INVALID_ARG),
         };
         self.window.value.set(jump.delivered(mc).to_bits());
@@ -910,66 +1231,25 @@ impl Stacks {
         Ok(Landed::At(at))
     }
 
-    /// Replaces the records above `delimiter` with a copy of continuation `k`'s and shows its marks. Returns its top
-    /// record.
+    /// Replaces the records above `delimiter` with those of continuation `k`, which come back as returns reach them, and shows its
+    /// marks. Returns its top record.
     fn install<'gc>(&mut self, mc: &Mutation<'gc>, delimiter: &Delimiter, k: Gc<'gc, WasmContinuation>) -> Result<usize, i32> {
-        let items = k.items(mc);
-        if items.is_empty() {
-            mc.spend_work(delimiter.passed as u64).map_err(code)?;
-            self.window.sp.set(self.window.base.get() + delimiter.end());
-            self.window.frame.set(delimiter.at);
-            self.window.marks.set(k.marks(mc).to_bits());
-            return Ok(delimiter.at);
-        }
-        let (words, top) = self.running(mc)?;
-        let first = delimiter.end() / SLOT;
-        let items = k.items(mc);
-        let end = first + items.len();
-        // Copying costs one unit a slot, and the walk one a record.
-        mc.spend_work((items.len() + delimiter.passed) as u64).map_err(code)?;
-        if end > words.len() {
-            self.grow(mc, end - top)?;
-        }
-        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
-        segment.slots(mc).slice(first..end).ok_or(ERR_OUT_OF_BOUNDS)?.copy_from(mc, items);
-        // The copied records keep the offsets they had where they were captured. Each parent moves with them, and the
-        // bottom one returns into this delimiter.
-        let words = segment.item_slots::<slot::u64>(mc).words();
-        let old_start = k.start(mc) as usize;
-        let old_delimiter = k.delimiter(mc) as usize;
-        let frame = delimiter.end() + k.top(mc) as usize;
-        let mut at = frame;
-        loop {
-            let cell = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
-            let link = cell.get();
-            let parent = (link & RECORD_PARENT_MASK) as usize;
-            if parent == old_delimiter {
-                cell.set(link & !RECORD_PARENT_MASK | delimiter.at as u64);
-                break;
-            }
-            let moved = parent.checked_sub(old_start).ok_or(ERR_OUT_OF_BOUNDS)? + delimiter.end();
-            if moved >= at {
-                return Err(ERR_OUT_OF_BOUNDS);
-            }
-            cell.set(link & !RECORD_PARENT_MASK | moved as u64);
-            at = moved;
-        }
-        self.window.sp.set(self.window.base.get() + end * SLOT);
-        self.window.frame.set(frame);
+        self.cut_to(delimiter.at, delimiter.header.slots);
         self.window.marks.set(k.marks(mc).to_bits());
-        Ok(frame)
+        let Some(record) = Held::top(mc, k) else {
+            return Ok(delimiter.at);
+        };
+        self.bring_back(mc, delimiter, record, 0, 0)
     }
 
     fn unwind_run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<i32, i32> {
         loop {
             let (words, top) = self.running(mc)?;
-            let found = Delimiter::find(words, top, self.window.frame.get())?;
-            self.keep_one_shots(mc, found.at)?;
+            let found = Delimiter::read(words, top, self.window.delimiter.get())?;
             if found.header.kind == RecordKind::Form {
-                self.window.frame.set(found.header.parent);
+                self.window.delimiter.set(self.delimiter_below(mc, found.header.parent)?);
                 continue;
             }
-            let (words, _) = self.running(mc)?;
             if found.header.kind.is_entry() {
                 let winders = word(words, found.at / SLOT + ENTRY_WINDERS as usize)?.get();
                 self.window.sp.set(self.window.base.get() + found.at);
@@ -978,6 +1258,7 @@ impl Stacks {
                     self.window.marks.set(marks);
                 }
                 self.window.winders.set(winders);
+                self.window.delimiter.set(found.below(words)?);
                 return Ok(OK);
             }
             // A start record: the coroutine's body did not return, and it cannot go on. After a fatal status nothing may run, so
@@ -995,14 +1276,15 @@ impl Stacks {
         let (words, top) = self.running(mc)?;
         let frame = self.window.frame.get();
         let header = Header::read(words, top, frame)?;
+        let returns = matches!(header.kind, RecordKind::Call | RecordKind::Link);
         let marks = Value::from_bits(self.window.marks.get());
         // A record without saved marks has seen no mark change while on top: the frame has none of its own yet. Code
         // above an entry or start record starts with no marks, so all of them are its own. A form counts the marks of the
         // code that called it as its own too: a return into its record restores them.
-        let under = if header.kind != RecordKind::Call {
-            Value::NULL
-        } else {
+        let under = if returns {
             header.marks.map_or(marks, Value::from_bits)
+        } else {
+            Value::NULL
         };
         let mut own = Vec::new();
         let mut at = marks;
@@ -1037,7 +1319,7 @@ impl Stacks {
             let pair = pairs.cons(key, value).map_err(code)?.value(mc);
             pairs.cons(pair, marks).map_err(code)?.value(mc)
         };
-        if header.kind == RecordKind::Call && header.marks.is_none() {
+        if returns && header.marks.is_none() {
             word(words, frame / SLOT + RECORD_MARKS as usize / SLOT)?.set(marks.to_bits());
             let link = word(words, frame / SLOT + RECORD_LINK as usize / SLOT)?;
             link.set(link.get() | RECORD_MARKED);
@@ -1113,12 +1395,13 @@ impl Runtime {
             let jump = begin.jump(mc)?;
             stacks.jump(mc, jump)
         });
+        self.pause_if_due();
         report(result)
     }
 }
 
 /// Throws `value` to continuation `k`: runs the winders between here and `k`, then returns `value` to `k`'s top record,
-/// or to the record below an escape continuation's escape record. A used one-shot or escape continuation raises
+/// or to the record below an escape continuation's escape record. A used escape continuation raises
 /// `continuation-used`. With `value` `VALUES`, the values on top of the stack go along.
 pub fn throw(k: u64, value: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
@@ -1157,9 +1440,9 @@ pub fn jump(jump: u64) -> i32 {
 /// Captures a continuation of kind `kind`, a `ContinuationKind`. The caller has written its own record first, so the
 /// continuation returns into it.
 ///
-/// - `Full` copies the records above the delimiter: the form's record, the run's entry record or the coroutine's start record.
-/// - `OneShot` copies them too, then writes an escape record above the caller's, so the return of `call/1cc` uses it.
-/// - `Escape` copies nothing and writes an escape record, which marks it used when `call/ec` returns.
+/// - `Full` takes the records above the delimiter: the form's record, the run's entry record or the coroutine's start record. A few
+///   are copied; more move into the continuation, and a link record takes their place.
+/// - `Escape` moves nothing and writes an escape record, which marks it used when `call/ec` returns.
 ///
 /// The caller then calls the procedure with the continuation as a tail call, so it returns into the top record.
 pub fn capture(kind: u32) -> u64 {
@@ -1168,8 +1451,6 @@ pub fn capture(kind: u32) -> u64 {
         let result = arena.mutate(|mc| {
             let kind = if kind == ContinuationKind::Full as u32 {
                 ContinuationKind::Full
-            } else if kind == ContinuationKind::OneShot as u32 {
-                ContinuationKind::OneShot
             } else if kind == ContinuationKind::Escape as u32 {
                 ContinuationKind::Escape
             } else {
@@ -1177,7 +1458,19 @@ pub fn capture(kind: u32) -> u64 {
             };
             stacks.capture(mc, kind).map(Value::to_bits)
         });
+        rt.pause_if_due();
         report_value(result)
+    })
+}
+
+/// Copies records back from the continuation that the link record at `record` names, and returns the offset of the top one. A
+/// return into the link record goes on into that one, with the same value. The values that go with a returned `VALUES` stay on
+/// top of the stack. The support module's underflow function calls it.
+pub fn underflow(record: u32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        let result = arena.mutate(|mc| stacks.underflow(mc, record as usize));
+        report(result)
     })
 }
 
@@ -1197,23 +1490,12 @@ pub fn apply(procedure: u64, arguments: u64) -> i32 {
     })
 }
 
-/// Marks continuation `k` used: the call of `call/ec` or `call/1cc` that made it returned into its escape record at byte
-/// offset `record`. The support module's escape function calls it. Returns `1` for a one-shot continuation that was used
-/// already, whose records the return must not go on into: the escape function raises `continuation-used`.
-pub fn escape_done(k: u64, record: u32) -> i32 {
+/// Marks escape continuation `k` used: the call of `call/ec` that made it returned into its escape record. The support module's
+/// escape function calls it.
+pub fn escape_done(k: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
-        let Runtime { arena, stacks, .. } = rt;
-        let result = arena.mutate(|mc| {
+        let result = rt.arena.mutate(|mc| {
             let made = Value::from_bits(k).downcast::<WasmContinuation>(mc).ok_or(ERR_TYPE)?;
-            if made.kind(mc) == ContinuationKind::OneShot as u32 {
-                // The record is the running program's innermost one-shot escape record, unless it is a copy.
-                if stacks.one_shot == record as usize {
-                    stacks.one_shot = made.below(mc) as usize;
-                }
-                if made.used(mc) {
-                    return Ok(USED);
-                }
-            }
             made.set_used(mc, true);
             Ok(OK)
         });
@@ -1526,29 +1808,8 @@ impl Stacks {
         co.set_top(mc, START_RECORD_SLOTS);
         co.set_frame(mc, 0);
         co.set_state(mc, CORO_NEW);
-        co.set_one_shot(mc, 0);
+        co.set_delimiter(mc, 0);
         co.set_waiting(mc, Value::FALSE);
-        Ok(())
-    }
-
-    /// Copies out any unused one-shot continuations still in place on suspended coroutine `co`'s segment before discarding it.
-    fn keep_one_shots_of<'gc>(&self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) -> Result<(), i32> {
-        let mut one_shot = co.one_shot(mc) as usize;
-        if one_shot == 0 {
-            return Ok(());
-        }
-        let segment = co.segment(mc).downcast::<Segment>(mc).ok_or(ERR_INVALID_ARG)?;
-        let top = co.top(mc) as usize;
-        while one_shot > 0 {
-            let words = segment.item_slots::<slot::u64>(mc).words();
-            let k = Self::one_shot_at(mc, words, top, one_shot)?;
-            one_shot = k.below(mc) as usize;
-            if !k.used(mc) && k.copy(mc) == Value::FALSE {
-                let copy = Self::copy_one_shot(mc, segment, k.top(mc) as usize, k)?;
-                k.set_copy(mc, Value::object(mc, copy));
-            }
-        }
-        co.set_one_shot(mc, 0);
         Ok(())
     }
 
@@ -1575,7 +1836,6 @@ impl Stacks {
                     mc.spend_work(1).map_err(code)?;
                     child = inner.waiting(mc);
                     Self::adopt_finalizers(mc, co, inner)?;
-                    self.keep_one_shots_of(mc, inner)?;
                     inner.set_waiting(mc, Value::FALSE);
                     inner.set_resumer(mc, Value::FALSE);
                     inner.set_top(mc, 0);
@@ -1591,14 +1851,13 @@ impl Stacks {
                         co.set_state(mc, CORO_SUSPENDED);
                     }
                     self.enter_coroutine(mc, co_val, CORO_CLOSING)?;
-                    self.keep_one_shots(mc, 0)?;
+                    self.window.delimiter.set(0);
                     self.cut_to(0, START_RECORD_SLOTS as usize);
                     co.set_proc(mc, renew);
                     let jump = make_jump(mc, JumpKind::Close, co_val, renew, Value::NULL)?;
                     return self.jump(mc, jump);
                 }
                 let finalize = Self::take_finalizers(mc, co, Ended::Cancelled { returned })?;
-                self.keep_one_shots_of(mc, co)?;
                 if renew != Value::FALSE {
                     self.reset_coroutine_body(mc, co, renew)?;
                 } else {
@@ -1783,7 +2042,6 @@ impl Stacks {
         self.save_top(mc, resumer, used);
         self.save_frame(mc, resumer, self.window.frame.get());
         self.save_registers(mc, resumer);
-        self.save_one_shot(mc, resumer, self.one_shot);
         made.set_resumer(mc, resumer);
         let mut curr = made;
         loop {
@@ -1805,7 +2063,6 @@ impl Stacks {
         let frame = curr.frame(mc) as usize;
         self.window.frame.set(frame);
         self.show_registers(self.registers_of(mc, target));
-        self.one_shot = self.one_shot_of(mc, target);
         i32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
@@ -1850,7 +2107,6 @@ impl Stacks {
         }
         curr.set_top(mc, u32::try_from(used).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         curr.set_frame(mc, u32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)?);
-        curr.set_one_shot(mc, u32::try_from(self.one_shot).map_err(|_| ERR_OUT_OF_BOUNDS)?);
         self.save_registers(mc, Value::object(mc, curr));
         curr.set_state(mc, CORO_WAITING);
         curr.set_waiting(mc, Value::FALSE);
@@ -1864,13 +2120,11 @@ impl Stacks {
         outermost.set_resumer(mc, Value::FALSE);
         // Switch back to the host's entry record with `HostYieldToHost`.
         let resumer_registers = self.registers_of(mc, owner);
-        let resumer_one_shot = self.one_shot_of(mc, owner);
         self.current = owner.to_bits();
         self.enter(mc, owner);
         self.show(mc, segment, top);
         self.window.frame.set(resumed);
         self.show_registers(resumer_registers);
-        self.one_shot = resumer_one_shot;
         rewrite_resume(segment.item_slots::<slot::u64>(mc).words(), resumed, support(Support::HostYieldToHost)?)?;
         let at = i32::try_from(resumed).map_err(|_| ERR_OUT_OF_BOUNDS)?;
         self.put_taken(mc, taken, Ok(at))?;

@@ -7,12 +7,12 @@
 
 use std::borrow::Cow;
 
-use ragwort_common_core::Fault;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{
-    APPLY_ARGUMENTS, APPLY_PROCEDURE, ENTRY_WINDERS, ERROR_SENTINEL, ESCAPE_CONTINUATION, FORM_REST, FORM_WINDERS, RECORD_LINK,
+    APPLY_ARGUMENTS, APPLY_PROCEDURE, ENTRY_DELIMITER, ENTRY_WINDERS, ERROR_SENTINEL, ESCAPE_CONTINUATION, FORM_DELIMITER, FORM_REST,
+    FORM_WINDERS, RECORD_LINK,
     RECORD_RESUME_SHIFT, RecordKind,
-    START_BODY, STATUS_HOST_YIELDED, STATUS_RAISED, STATUS_YIELDED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE,
+    START_BODY, STATUS_HOST_YIELDED, STATUS_RAISED, STATUS_YIELDED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_DELIMITER, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE,
     WINDOW_WINDERS,
 };
 use wasm_encoder::{
@@ -180,16 +180,43 @@ impl SupportModule {
         MemArg { offset: u64::from(offset), align: 3, target: MemArgTarget::Memory(self.convention.paths.memory), ordering: None }
     }
 
+    /// The memory argument of a `u32` at `offset`.
+    fn word(&self, offset: u32) -> MemArg {
+        MemArg { align: 2, ..self.memarg(offset) }
+    }
+
     /// Pushes the window's address.
     fn window(&self, code: &mut InstructionSink<'_>) {
         code.global_get(self.convention.paths.window);
     }
 
-    /// Restores the winders saved in the entry record at offset `record`.
-    fn restore_winders(&self, code: &mut InstructionSink<'_>, record: u32) {
+    /// Restores the winders and the delimiter saved in the entry record at offset `record`.
+    fn restore_entry(&self, code: &mut InstructionSink<'_>, record: u32) {
         self.window(code);
         self.convention.record_value(code, record, ENTRY_WINDERS);
         code.i64_store(self.memarg(WINDOW_WINDERS));
+        self.restore_delimiter(code, record, ENTRY_DELIMITER);
+    }
+
+    /// Sets the window's delimiter to the one saved in slot `slot` of the record at offset `record`.
+    fn restore_delimiter(&self, code: &mut InstructionSink<'_>, record: u32, slot: u32) {
+        self.window(code);
+        self.convention.record_value(code, record, slot);
+        code.i32_wrap_i64().i32_store(self.word(WINDOW_DELIMITER));
+    }
+
+    /// Writes a delimiter record that holds the locals `values`, then the offset of the delimiter below it, and makes it the
+    /// window's delimiter.
+    fn push_delimiter(&self, code: &mut InstructionSink<'_>, convention: Convention, record: Record, values: &[u32]) {
+        let below = convention.scratch.result;
+        self.window(code);
+        code.i64_load32_u(self.word(WINDOW_DELIMITER)).local_set(below);
+        let mut held = values.to_vec();
+        held.push(below);
+        convention.push_record(code, record, &held);
+        self.window(code);
+        self.window(code);
+        code.i32_load(self.word(WINDOW_FRAME)).i32_store(self.word(WINDOW_DELIMITER));
     }
 
     /// Lowers `sp` to the entry record for a return to the host. With `VALUES`, the values start at `sp`, where the host reads
@@ -204,12 +231,12 @@ impl SupportModule {
         let own = Own::new();
         match which {
             Support::ReturnToHost => {
-                self.restore_winders(code, own.record);
+                self.restore_entry(code, own.record);
                 self.leave_values(code, own);
                 code.local_get(own.value);
             }
             Support::RaiseToHost => {
-                self.restore_winders(code, own.record);
+                self.restore_entry(code, own.record);
                 convention.lower_sp(code, own.record);
                 self.window(code);
                 code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
@@ -241,13 +268,9 @@ impl SupportModule {
                 convention.record_value(code, own.record, ESCAPE_CONTINUATION);
                 code.local_set(own.first);
                 convention.lower_sp_below(code, own.record, own.value);
-                code.local_get(own.first).local_get(own.record);
+                code.local_get(own.first);
                 convention.call_runtime(code, Control::EscapeDone);
-                code.local_tee(own.target).i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
-                // A one-shot continuation that a throw used already: its records must not run twice.
-                code.local_get(own.target).if_(BlockType::Empty);
-                convention.raise_fault(code, Fault::ContinuationUsed);
-                code.end();
+                code.i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
                 convention.return_value(code, own.value);
             }
             Support::Wind => {
@@ -263,7 +286,7 @@ impl SupportModule {
             }
             Support::Apply => self.apply(code, own),
             Support::YieldToHost => {
-                self.restore_winders(code, own.record);
+                self.restore_entry(code, own.record);
                 self.leave_values(code, own);
                 self.window(code);
                 code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
@@ -272,7 +295,7 @@ impl SupportModule {
                 code.i64_const(SENTINEL);
             }
             Support::HostYieldToHost => {
-                self.restore_winders(code, own.record);
+                self.restore_entry(code, own.record);
                 self.leave_values(code, own);
                 self.window(code);
                 code.local_get(own.value).i64_store(self.memarg(WINDOW_VALUE));
@@ -281,6 +304,12 @@ impl SupportModule {
                 code.i64_const(SENTINEL);
             }
             Support::NextForm => self.next_form(code, own),
+            Support::Underflow => {
+                code.local_get(own.record);
+                convention.call_runtime(code, Control::Underflow);
+                code.i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
+                convention.return_value(code, own.value);
+            }
             // `SupportModule::bytes` emits it with `run_forms`, as it is no resume function.
             Support::RunForms => {
                 code.unreachable();
@@ -313,6 +342,7 @@ impl SupportModule {
         code.local_set(winders);
         self.window(code);
         code.local_get(winders).i64_store(self.memarg(WINDOW_WINDERS));
+        self.restore_delimiter(code, own.record, FORM_DELIMITER);
         code.local_get(forms).i64_const(Value::NULL.to_bits() as i64).i64_eq().if_(BlockType::Empty);
         convention.lower_sp_below(code, own.record, own.value);
         convention.return_value(code, own.value);
@@ -329,7 +359,7 @@ impl SupportModule {
     /// Writes a form record that holds the locals `forms`, the forms still to run, and `winders`.
     fn push_form(&self, code: &mut InstructionSink<'_>, convention: Convention, forms: u32, winders: u32) {
         let record = Record { resume: ResumeIndex::Known(Support::NextForm as u32), kind: RecordKind::Form, marked: true };
-        convention.push_record(code, record, &[forms, winders]);
+        self.push_delimiter(code, convention, record, &[forms, winders]);
     }
 
     /// Calls the procedure of an apply record with its list of arguments: a closure with as many as it takes as
@@ -417,7 +447,7 @@ impl SupportModule {
         self.window(code);
         code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
         let record = Record { resume: ResumeIndex::Known(Support::ReturnToHost as u32), kind: RecordKind::Entry, marked: true };
-        convention.push_record(code, record, &[winders]);
+        self.push_delimiter(code, convention, record, &[winders]);
         // The entered code starts with no marks and no winders of its own.
         let empty = Value::NULL.to_bits() as i64;
         self.window(code);
@@ -436,7 +466,7 @@ impl SupportModule {
         self.window(code);
         code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
         let record = Record { resume: ResumeIndex::Known(Support::ReturnToHost as u32), kind, marked: true };
-        convention.push_record(code, record, &[winders]);
+        self.push_delimiter(code, convention, record, &[winders]);
         let empty = Value::NULL.to_bits() as i64;
         self.window(code);
         code.i64_const(empty).i64_store(self.memarg(WINDOW_MARKS));

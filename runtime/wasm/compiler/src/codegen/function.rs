@@ -541,7 +541,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 }
                 End::TailPrim { prim: Prim::Intrinsic(Intrinsic::Values), args, spread } => self.tail_values(code, args, *spread),
                 End::TailPrim { prim: Prim::Request(request), args, spread } => {
-                    if matches!(request, Request::Apply | Request::WithMark | Request::CallCc | Request::CallEc | Request::CallOneShot) {
+                    if matches!(request, Request::Apply | Request::WithMark | Request::CallCc | Request::CallEc) {
                         self.convention.mark_tail(code);
                     }
                     self.request_call(code, *request, args, *spread, true)?;
@@ -842,15 +842,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.raise_on_negative(code, self.status);
                 self.tail_call(code, args[2], &args[3..]);
             }
-            Request::CallCc | Request::CallEc | Request::CallOneShot => {
+            Request::CallCc | Request::CallEc => {
                 let [procedure] = args else {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());
                 };
-                let kind = match request {
-                    Request::CallCc => ContinuationKind::Full,
-                    Request::CallEc => ContinuationKind::Escape,
-                    _ => ContinuationKind::OneShot,
+                let kind = if request == Request::CallCc {
+                    ContinuationKind::Full
+                } else {
+                    ContinuationKind::Escape
                 };
                 code.i32_const(kind as i32);
                 self.convention.call_runtime(code, Control::Capture);

@@ -4,7 +4,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 
 ### 4.4 Coroutine segmented stacks
 
-Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through a single 56-byte `#[repr(C)]` `Window` at `gc_stack_window()`:
+Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through a single 64-byte `#[repr(C)]` `Window` at `gc_stack_window()`:
 
 | Byte offset | Field | Wasm type | Meaning |
 | --- | --- | --- | --- |
@@ -17,8 +17,9 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 | `+32` | `count` | `u64` | How many values go with a returned `VALUES`. They are on the stack (4.15, Values). |
 | `+40` | `value` | `u64` value | The value that a control call leaves for compiled code to return into the record whose offset it returns. |
 | `+48` | `pause_at` | `u64` | Compiled code pauses at a charge that would leave less work than this (4.15). |
+| `+56` | `delimiter` | `u32` | Byte offset from `base` of the delimiter, the record where a capture stops (4.15). Bit `record.delimiter_linked` (2) says that a link record lies right above it. |
 
-Compiled code writes the three values with no barrier: the runtime keeps them in root slots from one step boundary to the next. A switch saves and restores `frame`, `marks` and `winders` for each coroutine.
+Compiled code writes the three values with no barrier: the runtime keeps them in root slots from one step boundary to the next. A switch saves and restores `frame`, `marks`, `winders` and `delimiter` for each coroutine.
 
 **Coroutine states:**
 
@@ -86,7 +87,7 @@ Compiled code keeps its continuation in **records** on the running segment, not 
 | Word | Contents |
 | --- | --- |
 | `record.link` (`+0`) | `parent \| marked \| resume << record.resume_shift`. `parent` (masked by `record.parent_mask`) is the offset of the record below; `marked` is `record.marked` (2); `resume` is the funcref-table index of the record's resume function. |
-| `record.size` (`+8`) | `slots << record.slots_shift \| kind << record.kind_shift`: the record's slots, header included, and its kind (`record_kind.call` 0, `record_kind.entry` 1, `record_kind.start` 2, `record_kind.host_entry` 3, `record_kind.form` 4). |
+| `record.size` (`+8`) | `slots << record.slots_shift \| kind << record.kind_shift`: the record's slots, header included, and its kind (`record_kind.call` 0, `record_kind.entry` 1, `record_kind.start` 2, `record_kind.host_entry` 3, `record_kind.form` 4, `record_kind.link` 5). |
 | `record.marks` (`+16`) | The marks that a return into the record restores. Read only when `marked` is set. |
 
 **Tail calls.** Bit `record.tail` (4) of a link word says that calls in tail position replaced frames above the record. Compiled
@@ -94,7 +95,9 @@ code sets it on the top record (`Window.frame`) before each tail call of a proce
 continuation request; a record that a call writes starts without it. Tracebacks and `debug-info` show a gap there (4.21). The bit
 lies below the parent offset and above the fixnum bit, so a collection still reads the word as a fixnum.
 
-Both header words are even, so a collection reads them as fixnums. The window's `frame` is the offset of the top record. Every record below `frame` is reachable by following `parent`. The first record below the top that is not a call is the **delimiter**: the record of the running form of a load (4.20), the run's entry record or the running coroutine's start record. Captures and throws stop there. A raise and a traceback go on below a form record, down to the entry or start record.
+Both header words are even, so a collection reads them as fixnums. The window's `frame` is the offset of the top record. Every record below `frame` is reachable by following `parent`. 
+
+**Delimiter.** Captures and throws stop at the **delimiter**: the record of the running form of a load (4.20), the run's entry record or the running coroutine's start record, whichever is innermost. `Window.delimiter` holds its offset, so no search is needed. Code that writes an entry or a form record saves the window's `delimiter` in it (`record.entry_delimiter`, `record.form_delimiter`), stores the new record's offset in the window, and restores the saved word when the record returns. A start record lies at offset `0` and saves nothing. A raise and a traceback go on below a form record, down to the entry or start record.
 
 **Function types.** A procedure of `n` arguments has type `(this: i64, args: i64 × n) -> i64`, for `n` up to `params_max` (6); a call of more arguments goes through `Apply` (4.16). A resume function has type `(record: i32, value: i64) -> i64`. Every function that a record or a closure names is in the shared table.
 
@@ -106,27 +109,41 @@ Both header words are even, so a collection reads them as fixnums. The window's 
 
 **Control calls.** `gc_coroutine_resume`, `gc_coroutine_suspend`, `gc_coroutine_finish`, `gc_throw`, `gc_raise`, `gc_raise_fault` and `gc_jump` return the offset of a record that they made the top record, with the value to deliver at `Window.value`. Compiled code returns that value into the record, as for an ordinary return. A Scheme error inside the call, such as resuming a dead coroutine, becomes a raise, so the record is then a guard's. A negative result is a fatal status: compiled code returns `ERROR_SENTINEL`, and the host calls `gc_unwind_run`.
 
-**Entry.** The support module exports `enter_n(function: i32, this: i64, args: i64 × n) -> i64` for `n` up to `params_max`. It writes an entry record of kind `entry` (`record.entry_slots`; slot `record.entry_winders` holds `Window.winders`), marked with the current marks, whose resume is `ReturnToHost`; sets `marks` and `winders` to `()`; and tail-calls the function. `ReturnToHost` restores the winders, lowers `sp` and returns the value to the host. A run that the host enters inside a host call nests: its entry record sits above the outer run's records.
+**Entry.** The support module exports `enter_n(function: i32, this: i64, args: i64 × n) -> i64` for `n` up to `params_max`. It writes an entry record of kind `entry` (`record.entry_slots`; slot `record.entry_winders` holds `Window.winders`, slot `record.entry_delimiter` holds `Window.delimiter`), marked with the current marks, whose resume is `ReturnToHost`; makes it the delimiter; sets `marks` and `winders` to `()`; and tail-calls the function. `ReturnToHost` restores the winders and the delimiter, lowers `sp` and returns the value to the host. A run that the host enters inside a host call nests: its entry record sits above the outer run's records.
 
-**Coroutines.** `gc_make_coroutine(body, slots)` writes a start record (`record.start_slots`, the body at slot `record.start_body`) at offset `0` of the new segment, whose resume is `Start`. The first resume returns its value into it: `Start` rewrites the record's resume to `Finish`, keeps the record, and calls the body with the value. When the body returns, `Finish` calls `gc_coroutine_finish` with the value. `gc_coroutine_resume(co, v)`, `gc_coroutine_suspend(v)` and `gc_coroutine_finish(v)` save the leaving program's `sp`, `frame`, marks and winders, show the other's, and return its `frame` with `v` at `Window.value`. A resume of a coroutine that is running or dead raises `not-pending`; a suspend in the main program raises `no-coroutine`.
+**Coroutines.** `gc_make_coroutine(body, slots)` writes a start record (`record.start_slots`, the body at slot `record.start_body`) at offset `0` of the new segment, whose resume is `Start`. The first resume returns its value into it: `Start` rewrites the record's resume to `Finish`, keeps the record, and calls the body with the value. When the body returns, `Finish` calls `gc_coroutine_finish` with the value. `gc_coroutine_resume(co, v)`, `gc_coroutine_suspend(v)` and `gc_coroutine_finish(v)` save the leaving program's `sp`, `frame`, marks, winders and delimiter, show the other's, and return its `frame` with `v` at `Window.value`. A resume of a coroutine that is running or dead raises `not-pending`; a suspend in the main program raises `no-coroutine`.
 
-**Captures.** `gc_capture(kind)` makes a continuation of the code that returns into the top record, which the caller wrote first; the caller then calls the procedure with it as a tail call.
+**Captures.** `gc_capture(kind)` makes a continuation of the code that returns into the top record, which the caller wrote first; the caller then calls the procedure with it as a tail call. The call never collects. It may move the top record away, lower `sp` and change the segment, so the caller takes the procedure from a Wasm local.
 
 | `continuation_kind` | Scheme | What `gc_capture` does |
 | --- | --- | --- |
-| `full` (0) | `call/cc` | Copies the records above the delimiter, with the marks and winders. |
-| `one_shot` (1) | `call/1cc` | Copies nothing: the records stay where they are and the continuation owns them. Writes an escape record above the caller's, so the return of `call/1cc` uses the continuation. |
-| `escape` (2) | `call/ec` | Copies nothing, and writes an escape record (`record.escape_slots`, the continuation at `record.escape_continuation`) whose resume, `EscapeExit`, marks the continuation used when `call/ec` returns. |
+| `full` (0) | `call/cc` | Makes a continuation that holds the records above the delimiter, the marks and the winders. |
+| `escape` (1) | `call/ec` | Copies nothing, and writes an escape record (`record.escape_slots`, the continuation at `record.escape_continuation`) whose resume, `EscapeExit`, marks the continuation used when `call/ec` returns. |
 
 `gc_throw(k, v)` runs the winders between here and `k`, then:
 
-- for `full`, replaces the records above the **running** program's delimiter with a copy of `k`'s, fixes their parents, shows `k`'s marks, and returns `v` into `k`'s top record. A continuation captured in coroutine A and thrown while coroutine B (or the main program) runs replaces B's records up to B's base: it does not switch to A, and A stays as it was. When the copied records have all returned, the last one returns into B's start record, which finishes B with the value, into the run's entry record, which returns it to the host, or into a form record, which goes on with the next form. The bytecode VM does the same (its `go_to` clears the current task's chain to its base and installs the continuation there);
-- for `escape`, checks in O(1) that the escape record is still at its offset in the coroutine that made it, cuts the stack to it, and returns `v` into it;
-- for `one_shot`, does what `escape` does when the escape record is still there, so its return uses the continuation. Otherwise a jump cut the records, and the runtime copied them first (below), so the throw installs that copy as for `full` and the continuation is used. Thrown from another coroutine, it installs a copy of the owner's records and is used, so the owner's own records raise `continuation-used` when the owner resumes into them.
+- for `full`, replaces the records above the **running** program's delimiter with those of `k`, shows `k`'s marks, and returns `v` into `k`'s top record. A continuation captured in coroutine A and thrown while coroutine B (or the main program) runs replaces B's records up to B's base: it does not switch to A, and A stays as it was. When `k`'s records have all returned, the last one returns into B's start record, which finishes B with the value, into the run's entry record, which returns it to the host, or into a form record, which goes on with the next form. The bytecode VM does the same (its `go_to` clears the current task's chain to its base and installs the continuation there);
+- for `escape`, looks for its escape record from the top record down to the entry or start record, for one unit of work a record, cuts the stack to it, and returns `v` into it. If there is none, `call/ec` has returned.
 
-**One-shot records.** The runtime keeps the one-shot continuations of each program whose escape records may still be on its stack, in a chain from the newest (`WasmContinuation.below`, the head saved per coroutine in `WasmCoroutine.one_shot`). A throw, raise or `gc_unwind_run` that cuts the stack below an escape record in the chain first copies that continuation's records into `WasmContinuation.copy`, charging work for each slot, so a capture costs O(1) and only a cut pays for the copy. `EscapeExit` calls `gc_escape_done(k, record)`, which drops `k` from the chain; when a throw already used `k`, the return is refused and `EscapeExit` raises `continuation-used`.
+**Records in a continuation.** A capture costs the same at any depth, because records are not copied again and again:
 
-A used one-shot continuation, an escape continuation whose `call/ec` returned, and a throw to something that is no procedure raise (`continuation-used`, `not-procedure`). With `v` `VALUES`, the values on top of the stack go along: a throw cuts the stack, so it carries them in a list and pushes them again where it lands. A continuation called with one argument throws it; called with none or several, it throws them as `VALUES` through `Apply`, so `(k 1 2)` delivers two values, as in the VM. There are no prompts: a continuation is delimited only by its form, its run or its coroutine.
+- Up to 32 slots of records are copied into the continuation, and stay on the stack too.
+- More slots **move** into the continuation, and a **link record** takes their place right above the delimiter. The next capture takes only the records above the link, and its continuation points to the earlier one (`WasmContinuation.next`) for the rest.
+- If there are over 512 slots more to move than there are below them, the continuation takes over the whole segment (its `kind` is then `continuation_kind.segment`, which `gc_capture` does not take). The program goes on in a new, small segment, which gets a copy of the slots below the moved records.
+
+A link record is of kind `link` and has `record.link_slots` slots:
+
+| Slot | Contents |
+| --- | --- |
+| `record.link_continuation` | The continuation that holds the records. |
+| `record.link_at` | The byte offset of the record that the link stands for. Records in a continuation keep the offsets that they had on their segment. |
+| `record.link_run` | How many bytes of records the next return through the link may copy back. |
+
+The resume of a link record is `Underflow`. A return into it calls `gc_underflow(record)`, which copies the record that the link stands for back above the delimiter, along with as many below it as the link allows, and puts a new link below them for the rest. The first return copies one record, and each one after it up to twice as much, up to 2 KB. So a return costs little, however many records are left, and a continuation can be thrown any number of times. `gc_throw` puts back the top record in the same way.
+
+A raise, a traceback and an escape follow a link to the records behind it. Compiled code never reads a record other than its own, so only the runtime knows about links. If a program has returned through most of a continuation's records, the next capture copies the rest to a smaller one, so the others can be freed.
+
+An escape continuation that was used or whose `call/ec` returned, and a throw to something that is no procedure raise (`continuation-used`, `not-procedure`). With `v` `VALUES`, the values on top of the stack go along: a throw cuts the stack, so it carries them in a list and pushes them again where it lands. A continuation called with one argument throws it; called with none or several, it throws them as `VALUES` through `Apply`, so `(k 1 2)` delivers two values, as in the VM. There are no prompts: a continuation is delimited only by its form, its run or its coroutine.
 
 **Winders.** `Window.winders` is the running program's chain: either linked `WasmWinder` nodes or a Scheme list of `(WasmWinder . parent)` pairs (as `prelude/dynamic-wind.rg` builds with `make-winder` and `cons`). `gc_set_winders(winders)` validates the chain and installs it in `Window.winders`. A jump (a throw or a raise) runs the thunks between the current chain and the target's: the `after`s of the winders that the target lacks, innermost first, then the `before`s of the winders that the current chain lacks, outermost first. Each thunk runs on top of the stack, with the winders outside its winder: the runtime writes a wind record (`record.wind_slots`: the jump at `record.wind_jump`, the winders after the thunk at `record.wind_winders`), and above it an apply record (`record.apply_slots`: the thunk at `record.apply_procedure`, the arguments at `record.apply_arguments`), and returns the apply record's offset. `Apply` calls the thunk; when it returns into the wind record, `Wind` sets the winders and calls `gc_jump`, which takes the next step. The jump finds its target again at each step, so a thunk that escapes or raises abandons it.
 
@@ -167,7 +184,8 @@ When a run returns to the host with `VALUES`, the runtime lowers `sp` to where i
 | `YieldToHost` | 7 | A `HostEntry` record that `co/yield` reached: returns `ERROR_SENTINEL` with `STATUS_YIELDED` (`12`) and the yielded value at `Window.value`, or `VALUES` there with the values at `sp`. |
 | `HostYieldToHost` | 8 | A `HostEntry` record that a host yield (`HOST_YIELD`) reached: returns `ERROR_SENTINEL` with `STATUS_HOST_YIELDED` (`13`) and the yielded values as `YieldToHost` does. |
 | `NextForm` | 9 | A form record: runs the next form of a load, or returns the value if there is none (4.20). |
-| `RunForms` | 10 | None. It is the function of the procedure that runs the forms of a load, of type `(this: i64) -> i64` (4.20). |
+| `Underflow` | 10 | A link record: calls `gc_underflow`, which copies back the records that come next, and returns the value into the top one. |
+| `RunForms` | 11 | None. It is the function of the procedure that runs the forms of a load, of type `(this: i64) -> i64` (4.20). |
 
 `gc_call_target(procedure, count)` gives the table index of a closure that takes `count` arguments as parameters, `-1` for a continuation called with one argument (the call is a throw), `-3` for a call that goes through `Apply` (4.16), or `-2` when the call cannot happen (`gc_raise_fault(-1)` raises why).
 

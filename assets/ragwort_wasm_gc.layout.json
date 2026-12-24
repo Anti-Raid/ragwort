@@ -1,6 +1,6 @@
 {
   "format": 3,
-  "stamp": "0x61566f3845e1f406",
+  "stamp": "0x157e8ad79a2c3330",
   "objects": {
     "pair": {
       "number": 15,
@@ -176,16 +176,15 @@
       "fields": {
         "winders": { "offset": 8, "type": "value" },
         "marks": { "offset": 16, "type": "value" },
-        "owner": { "offset": 24, "type": "value" },
-        "top": { "offset": 32, "type": "u32" },
-        "start": { "offset": 40, "type": "u32" },
-        "delimiter": { "offset": 48, "type": "u32" },
-        "kind": { "offset": 56, "type": "u32" },
-        "used": { "offset": 64, "type": "bool" },
-        "copy": { "offset": 72, "type": "value" },
-        "below": { "offset": 80, "type": "u32" }
+        "next": { "offset": 24, "type": "value" },
+        "next_marks": { "offset": 32, "type": "value" },
+        "top": { "offset": 40, "type": "u32" },
+        "start": { "offset": 48, "type": "u32" },
+        "next_at": { "offset": 56, "type": "u32" },
+        "kind": { "offset": 64, "type": "u32" },
+        "used": { "offset": 72, "type": "bool" }
       },
-      "items": { "offset": 88, "type": "value" }
+      "items": { "offset": 80, "type": "value" }
     },
     "wasm_coroutine": {
       "number": 54,
@@ -199,7 +198,7 @@
         "state": { "offset": 56, "type": "u32" },
         "seen": { "offset": 64, "type": "u64" },
         "marks": { "offset": 72, "type": "value" },
-        "one_shot": { "offset": 80, "type": "u32" },
+        "delimiter": { "offset": 80, "type": "u32" },
         "waiting": { "offset": 88, "type": "value" },
         "finalizers": { "offset": 96, "type": "value" }
       }
@@ -216,7 +215,7 @@
   },
   "records": {
     "window": {
-      "bytes": 56,
+      "bytes": 64,
       "fields": {
         "base": { "offset": 0, "type": "u32" },
         "end": { "offset": 4, "type": "u32" },
@@ -226,7 +225,8 @@
         "winders": { "offset": 24, "type": "value" },
         "count": { "offset": 32, "type": "u64" },
         "value": { "offset": 40, "type": "value" },
-        "pause_at": { "offset": 48, "type": "u64" }
+        "pause_at": { "offset": 48, "type": "u64" },
+        "delimiter": { "offset": 56, "type": "u32" }
       }
     },
     "alloc": {
@@ -327,8 +327,8 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0x4d362d770cf9eefe" },
-  "record_layouts": { "type": "u64", "value": "0x727e51279910708a" },
+  "object_layouts": { "type": "u64", "value": "0xbe0d050fdcfc2f4f" },
+  "record_layouts": { "type": "u64", "value": "0x77f8465223359e36" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
   "extern_string.counted_bits": { "type": "u32", "value": 31 },
@@ -351,10 +351,12 @@
   "record_kind.start": { "type": "u8", "value": 2 },
   "record_kind.host_entry": { "type": "u8", "value": 3 },
   "record_kind.form": { "type": "u8", "value": 4 },
+  "record_kind.link": { "type": "u8", "value": 5 },
   "record.start_body": { "type": "u32", "value": 3 },
   "record.start_slots": { "type": "u32", "value": 4 },
   "record.entry_winders": { "type": "u32", "value": 3 },
-  "record.entry_slots": { "type": "u32", "value": 4 },
+  "record.entry_delimiter": { "type": "u32", "value": 4 },
+  "record.entry_slots": { "type": "u32", "value": 5 },
   "record.escape_continuation": { "type": "u32", "value": 3 },
   "record.escape_slots": { "type": "u32", "value": 4 },
   "record.wind_jump": { "type": "u32", "value": 3 },
@@ -365,7 +367,13 @@
   "record.apply_slots": { "type": "u32", "value": 5 },
   "record.form_rest": { "type": "u32", "value": 3 },
   "record.form_winders": { "type": "u32", "value": 4 },
-  "record.form_slots": { "type": "u32", "value": 5 },
+  "record.form_delimiter": { "type": "u32", "value": 5 },
+  "record.link_slots": { "type": "u32", "value": 6 },
+  "record.link_continuation": { "type": "u32", "value": 3 },
+  "record.link_at": { "type": "u32", "value": 4 },
+  "record.link_run": { "type": "u32", "value": 5 },
+  "record.delimiter_linked": { "type": "u32", "value": 2 },
+  "record.form_slots": { "type": "u32", "value": 6 },
   "params_max": { "type": "u32", "value": 6 },
   "arity.required_mask": { "type": "u32", "value": 65535 },
   "arity.optional_shift": { "type": "u32", "value": 16 },
@@ -426,8 +434,9 @@
   "support.yield_to_host": { "type": "u8", "value": 7 },
   "support.host_yield_to_host": { "type": "u8", "value": 8 },
   "support.next_form": { "type": "u8", "value": 9 },
-  "support.run_forms": { "type": "u8", "value": 10 },
-  "support.count": { "type": "u32", "value": 11 },
+  "support.underflow": { "type": "u8", "value": 10 },
+  "support.run_forms": { "type": "u8", "value": 11 },
+  "support.count": { "type": "u32", "value": 12 },
   "work_per_fuel": { "type": "u64", "value": 1024 },
   "coroutine_state.new": { "type": "u32", "value": 0 },
   "coroutine_state.running": { "type": "u32", "value": 1 },
@@ -437,8 +446,8 @@
   "coroutine_state.closing": { "type": "u32", "value": 5 },
   "coroutine_state.waiting": { "type": "u32", "value": 6 },
   "continuation_kind.full": { "type": "u8", "value": 0 },
-  "continuation_kind.one_shot": { "type": "u8", "value": 1 },
-  "continuation_kind.escape": { "type": "u8", "value": 2 },
+  "continuation_kind.escape": { "type": "u8", "value": 1 },
+  "continuation_kind.segment": { "type": "u8", "value": 2 },
   "value.values": { "type": "u64", "value": 25769803789 },
   "hint_epoch_shift": { "type": "u32", "value": 32 },
   "hint_cells_max": { "type": "u32", "value": 1048576 },

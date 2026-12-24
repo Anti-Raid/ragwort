@@ -88,10 +88,9 @@ pub enum Macro {
     Quasiquote,
     Guard,
     WithMark,
-    /// `let/cc`, `let/ec` and `let/1cc`, which give `call/cc`, `call/ec` and `call/1cc` a body. See [`crate::derived`].
+    /// `let/cc` and `let/ec`, which give `call/cc` and `call/ec` a body. See [`crate::derived`].
     LetCc,
     LetEc,
-    LetOneShot,
     /// `rg/block`, `rg/loop`, `rg/break` and `rg/continue`, which are the core forms `block`, `loop`, `break` and `continue`. See
     /// [`crate::derived`].
     Block,
@@ -138,7 +137,7 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 66] = [
+const KEYWORDS: [(&str, Keyword); 65] = [
     ("rg/builtin-struct", Keyword::Form(Form::BuiltinStruct)),
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
@@ -191,7 +190,6 @@ const KEYWORDS: [(&str, Keyword); 66] = [
     ("with-continuation-mark", Keyword::Macro(Macro::WithMark)),
     ("let/cc", Keyword::Macro(Macro::LetCc)),
     ("let/ec", Keyword::Macro(Macro::LetEc)),
-    ("let/1cc", Keyword::Macro(Macro::LetOneShot)),
     ("rg/block", Keyword::Macro(Macro::Block)),
     ("rg/loop", Keyword::Macro(Macro::Loop)),
     ("rg/break", Keyword::Macro(Macro::Break)),

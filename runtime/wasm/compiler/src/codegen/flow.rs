@@ -100,7 +100,6 @@ pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
                             | Request::WithMark
                             | Request::CallCc
                             | Request::CallEc
-                            | Request::CallOneShot
                             | Request::Receive
                             | Request::Collect
                             | Request::Resume

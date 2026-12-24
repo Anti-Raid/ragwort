@@ -183,7 +183,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | --- | --- | --- | --- |
 | `gc_set_support` | `(base: u32) -> i32` | compiled code | Records the support module's table base. Stays through `gc_init`. |
 | `gc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | compiled code | Registers a guard: a raise that reaches a record with resume `resume` calls `handler`. Bit 31 of `winders_slot` says the guard opts out of tracebacks (`#:no-traceback`). Stays through `gc_init`. |
-| `gc_capture` | `(kind: u32) -> u64` | compiled code | Captures a continuation of kind `continuation_kind.*` (including an empty continuation at the delimiter). |
+| `gc_capture` | `(kind: u32) -> u64` | compiled code | Captures a continuation of kind `continuation_kind.full` or `continuation_kind.escape` (including an empty continuation at the delimiter). May move the records above the delimiter into it (4.15). |
 | `gc_throw` | `(k: u64, val: u64) -> i32` | compiled code | Throws `val` to `k`, running winders. Returns the record to return into. With `VALUES` it lists the values first, which may collect (4.15). |
 | `gc_raise` | `(val: u64) -> i32` | compiled code | Raises `val` to the nearest guard, running winders. |
 | `gc_call` | `(procedure: u64, args: u64) -> u64` | host (optional) | Calls `procedure` with the items of the list `args` from inside the runtime, through `ragwort.host_code` (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
@@ -206,7 +206,8 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_debug` | `(kind: u32, count: u32, site: u64) -> u64` | compiled code | Runs `debug-info` or `debug-traceback` on the top `count` slots below `sp`, and pops them (4.21). Several results take their place, as `VALUES` (4.15). |
 | `gc_raise_fault` | `(code: i32) -> i32` | compiled code | Raises the error object of a status (`code >= 0`), of the last refused call target (`-1`), or of fault kind `-(code + 2)`. |
 | `gc_jump` | `(jump: u64) -> i32` | compiled code | Goes on with a jump after a winder's thunk returned (the `Wind` support function). |
-| `gc_escape_done` | `(k: u64, record: u32) -> i32` | compiled code | Marks `k` used and drops it from the one-shot chain when `record` is its escape record (the `EscapeExit` support function). `1` when a throw used the one-shot `k` already: `EscapeExit` raises `continuation-used`. |
+| `gc_escape_done` | `(k: u64) -> i32` | compiled code | Marks the escape continuation `k` used, since its `call/ec` returned (the `EscapeExit` support function). |
+| `gc_underflow` | `(record: u32) -> i32` | compiled code | Copies records back from the continuation that the link record at `record` names, and returns the offset of the top one (the `Underflow` support function, 4.15). The values that go with a `VALUES` stay on top of the stack. |
 | `gc_unwind_run` | `() -> i32` | host | Ends the innermost run after a fatal status (4.15). `-ERR_OUT_OF_BOUNDS` without an entry record. |
 | `gc_set_mark` | `(key: u64, val: u64) -> i32` | compiled code | Sets mark `key` of the running frame. |
 | `gc_set_winders` | `(winders: u64) -> i32` | compiled code | Validates that `winders` is a proper winder chain (`WasmWinder` or `(WasmWinder . parent)` pairs) and sets `Window.winders`. |
@@ -223,7 +224,7 @@ See [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_stack_window` | `() -> u32` | both | Fixed byte address of the 56-byte `Window` struct in linear memory. |
+| `gc_stack_window` | `() -> u32` | both | Fixed byte address of the 64-byte `Window` struct in linear memory. |
 | `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | both | Allocates a `WasmCoroutine` in `CORO_NEW` state with body `entry` and a segment of `slots` words (`0` → 128; minimum 8) that starts with a start record. `ERR_INVALID_ARG` before `gc_set_support`. |
 | `gc_coroutine_current` | `() -> u64` | host | Returns the currently running coroutine, or `#f` when running on the main stack. |
 | `gc_running` | `() -> u64` | compiled code | Returns the currently running coroutine, or a persistent `CORO_RUNNING` coroutine handle representing the main stack (for `co/running`). |

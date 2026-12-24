@@ -25,7 +25,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
   - `gc_last_error_addr() -> u32`: Fixed byte address of the last-error word, the little-endian `i32` status of the last export call (see section 2). It does not depend on `gc_init`.
   - `gc_layout_stamp() -> u64`: The stamp of the layout constants that the runtime was built with (see 4.6). It does not depend on `gc_init`.
   - `gc_work_addr() -> u32`: Fixed byte address of the shared `u64` work-left counter (little-endian). Compiled code decrements this directly to share the allowance with runtime operations.
-  - `gc_stack_window() -> u32`: Fixed byte address of the 56-byte `#[repr(C)]` coroutine stack `Window` (see [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)).
+  - `gc_stack_window() -> u32`: Fixed byte address of the 64-byte `#[repr(C)]` coroutine stack `Window` (see [Section 4.4](coroutines-records-and-calls.md#44-coroutine-segmented-stacks)).
   - `gc_root_window() -> u32`: Fixed byte address of the 8-byte `RootWindow`, which shows where the host root slots are (see [Section 4.11](host-calls-objects-scope-and-direct-reads.md#411-host-root-slots)). Stable until `gc_init` or `gc_reset`.
   - `gc_external_marks() -> u32`: Fixed byte address of the 12-byte record `external_marks`, which shows where the bits of the host's externals are (see [Section 4.5](host-calls-objects-scope-and-direct-reads.md#45-externals)). Stable until `gc_init` or `gc_reset`.
   - `gc_scratch_window() -> u32`: Fixed byte address of the 8-byte record `scratch`, which shows where the scratch buffer is and how long it is (see [Section 5.4](exports.md#54-scratch-buffer)). Stable until `gc_init` or `gc_reset`.

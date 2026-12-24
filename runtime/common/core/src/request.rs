@@ -44,12 +44,6 @@ named! {
         /// [`Fault::ContinuationUsed`](crate::Fault::ContinuationUsed). `call/ec` pushes a prompt with a tag of its own, and calling `k` aborts to it, so no frames are
         /// saved for `k`.
         CallEc = "call/ec",
-        /// `(call/1cc f)`: calls `(f k)` with one-shot continuation `k`, as in Chez Scheme. `k` behaves as a continuation from `call/cc`,
-        /// but it can be used once: by calling it, or by returning from `f`. Using it again fails with [`Fault::ContinuationUsed`](crate::Fault::ContinuationUsed). Its
-        /// frames are taken back in place, never copied. A continuation captured later by `call/cc` makes `k` a multi-shot continuation.
-        /// A call with no frames of its own, as in tail position at the bottom of the stack, gives `k` of kind `prompts::ONCE`. Then
-        /// only a second call of `k` fails, not a call after a return.
-        CallOneShot = "call/1cc",
         /// `(raise obj)`: raises `obj`. The innermost guard catches it. If no guard does, executes all dynamic-wind `after` thunks;
         /// for coroutines, fails the coroutine and reraises in its resumer; for the root task, ends the run with the raised value.
         Raise = "raise",
@@ -100,7 +94,7 @@ impl Request {
             Request::Apply | Request::Receive | Request::Take => AtLeast(2),
             Request::WithMark => AtLeast(3),
             Request::ResumeError | Request::Reset | Request::Finally => Exactly(2),
-            Request::CallCc | Request::CallEc | Request::CallOneShot | Request::Raise | Request::Close => Exactly(1),
+            Request::CallCc | Request::CallEc | Request::Raise | Request::Close => Exactly(1),
             Request::Resume | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::DebugInfo => Range { min: 2, max: 3 },
@@ -108,10 +102,10 @@ impl Request {
         }
     }
 
-    /// Returns whether the request captures a continuation: `call/cc`, `call/ec` or `call/1cc`.
+    /// Returns whether the request captures a continuation: `call/cc` or `call/ec`.
     #[inline]
     pub fn captures_continuation(self) -> bool {
-        matches!(self, Request::CallCc | Request::CallEc | Request::CallOneShot)
+        matches!(self, Request::CallCc | Request::CallEc)
     }
 
     /// Returns whether the request accepts `args` arguments; bytecode supplying any other argument count
@@ -137,7 +131,6 @@ impl Request {
             | Request::Collect
             | Request::CallCc
             | Request::CallEc
-            | Request::CallOneShot
             | Request::Raise
             | Request::Resume
             | Request::Close => 1,

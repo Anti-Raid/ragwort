@@ -40,6 +40,9 @@ mod error_objects;
 #[path = "tests/host.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "tests/continuations.rs"]
+mod continuations;
+#[cfg(test)]
 #[path = "tests/loading.rs"]
 mod loading;
 #[cfg(test)]

@@ -9,13 +9,13 @@ use ragwort_common_core::Fault;
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
 use ragwort_wasm_layout::{
-    ContinuationKind, ENTRY_RECORD_SLOTS, HOST_CO_YIELD, HOST_YIELD, RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, START_BODY,
+    ContinuationKind, ENTRY_RECORD_SLOTS, HOST_CO_YIELD, HOST_YIELD, LINK_RECORD_SLOTS, RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, START_BODY,
     START_RECORD_SLOTS, Support,
 };
 
 use crate::{CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, WasmCoroutine, WasmCoroutineFields, stress_collections, with_arena_mut};
 
-use super::{MAIN_SLOTS, SLOT};
+use super::{MAIN_SLOTS, SLOT, push};
 
 fn fix(n: i64) -> u64 {
     Value::fixnum(n).expect("fixnum").to_bits()
@@ -92,7 +92,8 @@ fn write_record(at: usize, parent: usize, resume: u32, kind: RecordKind, values:
 
 /// Writes the entry record of a run at slot `at`, whose marks are `marks` and winders `winders`, and makes it the top record.
 fn write_entry(at: usize, parent: usize, marks: u64, winders: u64) {
-    write_record(at, parent, support(Support::ReturnToHost), RecordKind::Entry, &[winders]);
+    let below = with_arena_mut(0, |rt| rt.stacks.window.delimiter.replace(at * SLOT)) as u64;
+    write_record(at, parent, support(Support::ReturnToHost), RecordKind::Entry, &[winders, below]);
     set_slot(at, slot(at) | RECORD_MARKED);
     set_slot(at + 2, marks);
     set_frame(at * SLOT);
@@ -392,79 +393,203 @@ fn a_young_value_on_an_old_segment_survives_a_minor_collection() {
     gc_reset();
 }
 
+/// Slots of a link record.
+const LINKED: usize = LINK_RECORD_SLOTS as usize;
+
+/// The function that the first of the records of [`write_records`] returns into, above those of the support module.
+const FIRST: u32 = 1000;
+
+/// Writes `count` call records of one value each from slot `at`, the first with parent `parent`. Record `index` returns into function
+/// `FIRST + index` and holds `index`. Makes the last one the top record.
+fn write_records(at: usize, parent: usize, count: usize) {
+    let mut parent = parent;
+    for index in 0..count {
+        let first = at + 4 * index;
+        write_record(first, parent, FIRST + index as u32, RecordKind::Call, &[fix(index as i64)]);
+        parent = first * SLOT;
+    }
+    set_frame(parent);
+    set_sp(at + 4 * count);
+}
+
+/// Returns into the top record as compiled code does, through link records, and returns its resume function and its value. The
+/// record is gone afterwards.
+fn return_into() -> (u32, u64) {
+    let mut at = frame();
+    if resume_of(at) == support(Support::Underflow) {
+        set_frame(parent_of(at));
+        at = usize::try_from(gc_underflow(at as u32)).expect("the records come back");
+        assert_eq!(at, frame());
+    }
+    set_frame(parent_of(at));
+    set_sp(at / SLOT);
+    (resume_of(at), slot(at / SLOT + 3))
+}
+
+/// Returns the offset of the parent of the record at byte offset `at`.
+fn parent_of(at: usize) -> usize {
+    (slot(at / SLOT) & ragwort_wasm_layout::RECORD_PARENT_MASK) as usize
+}
+
+fn collect_between_steps() {
+    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect_evacuating(), OK);
+    assert_eq!(gc_begin_step(), OK);
+}
+
 #[test]
-fn a_continuation_copies_the_records_above_its_delimiter_and_moves_their_parents() {
+fn a_small_continuation_is_copied_and_returns_above_any_delimiter() {
     start(4 << 20, 2);
-    // An entry record at slot 0, then two call records: one at slot 4 holding a pair, one at slot 8.
+    // An entry record at slot 0, then two call records: one at slot 5 holding a pair, one at slot 9.
     write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
     let pair = gc_cons(fix(7), fix(8));
-    write_record(4, 0, 2, RecordKind::Call, &[pair]);
-    write_record(8, 32, 3, RecordKind::Call, &[fix(4)]);
-    set_frame(64);
-    set_sp(12);
+    write_record(5, 0, 2, RecordKind::Call, &[pair]);
+    write_record(9, 40, 3, RecordKind::Call, &[fix(4)]);
+    set_frame(72);
+    set_sp(13);
     let k = gc_capture(ContinuationKind::Full as u32);
     assert_ne!(k, ERROR_SENTINEL);
     set_root(0, k);
     assert_eq!(continuation_winders(k), Value::NULL.to_bits());
-    // The run goes on under a second entry record, at slot 15.
-    write_record(12, 64, 1, RecordKind::Call, &[]);
-    write_entry(15, 96, Value::NULL.to_bits(), Value::NULL.to_bits());
-    write_record(19, 120, 1, RecordKind::Call, &[]);
-    set_frame(152);
-    set_sp(22);
-    assert_eq!(gc_end_step(), OK);
-    assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
+    // The records are still on the stack.
+    assert_eq!((frame(), sp()), (72, 13));
+    // The run goes on under a second entry record, at slot 16.
+    write_record(13, 72, 1, RecordKind::Call, &[]);
+    write_entry(16, 104, Value::NULL.to_bits(), Value::NULL.to_bits());
+    write_record(21, 128, 1, RecordKind::Call, &[]);
+    set_frame(168);
+    set_sp(24);
+    collect_between_steps();
     for round in 0..3 {
-        assert_eq!(gc_throw(root(0), fix(round)), 152 + 32);
-        assert_eq!((sp(), frame(), value()), (27, 184, fix(round)));
-        // The records sit above the second entry record, and their parents moved with them.
-        assert_eq!(slot(23), 152 | 3 << RECORD_RESUME_SHIFT);
-        assert_eq!(slot(19), 120 | 2 << RECORD_RESUME_SHIFT);
-        assert_eq!(gc_car(slot(22)), fix(7));
+        // The top record comes back above a link record, which stands for the other one.
+        let top = (21 + LINKED) * SLOT;
+        assert_eq!(gc_throw(root(0), fix(round)), top as i32);
+        assert_eq!((frame(), value(), parent_of(top)), (top, fix(round), 168));
+        assert_eq!(return_into(), (3, fix(4)));
+        let (resume, held) = return_into();
+        assert_eq!((resume, gc_car(held)), (2, fix(7)));
+        // Nothing is left of the continuation: what comes next is the second entry record.
+        assert_eq!((frame(), sp()), (128, 21));
         // The run goes on from its call record again.
-        write_record(19, 120, 1, RecordKind::Call, &[]);
-        set_frame(152);
-        set_sp(22);
+        write_record(21, 128, 1, RecordKind::Call, &[]);
+        set_frame(168);
+        set_sp(24);
+    }
+    gc_reset();
+}
+
+/// Captures over `count` records, collects, and returns through them, through the first capture's link and again after a throw.
+fn capture_and_return(count: usize) {
+    start(8 << 20, 1);
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    let first = ENTRY_RECORD_SLOTS as usize;
+    let missing = (first + 4 * count + 8).saturating_sub(with_arena_mut(0, |rt| (rt.stacks.window.end.get() - rt.stacks.window.base.get()) / SLOT));
+    if missing > 0 {
+        set_frame(0);
+        set_sp(first);
+        assert_eq!(gc_stack_grow((4 * count + 8) as u32), OK);
+    }
+    write_records(first, 0, count);
+    let k = gc_capture(ContinuationKind::Full as u32);
+    assert_ne!(k, ERROR_SENTINEL);
+    set_root(0, k);
+    for _ in 0..2 {
+        collect_between_steps();
+        for index in (0..count).rev() {
+            assert_eq!(return_into(), (FIRST + index as u32, fix(index as i64)), "record {index} of {count}");
+        }
+        assert_eq!((frame(), sp()), (0, first), "the entry record is next");
+        assert!(gc_throw(root(0), fix(0)) > 0);
     }
     gc_reset();
 }
 
 #[test]
-fn a_one_shot_continuation_is_refused_on_its_second_use() {
+fn records_come_back_in_order_at_every_depth() {
+    // Copied in place, moved into the continuation, and left on a segment that the continuation takes over.
+    for count in [1, 8, 9, 100, 128, 200, 3000] {
+        capture_and_return(count);
+    }
+}
+
+#[test]
+fn a_capture_of_many_records_moves_them_once() {
+    start(8 << 20, 2);
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    set_frame(0);
+    set_sp(ENTRY_RECORD_SLOTS as usize);
+    assert_eq!(gc_stack_grow(12_100), OK);
+    let first = ENTRY_RECORD_SLOTS as usize;
+    write_records(first, 0, 3000);
+    let before = gc_work_left();
+    set_root(0, gc_capture(ContinuationKind::Full as u32));
+    let spent = before - gc_work_left();
+    assert!(spent < 1000, "a capture of 12,000 slots spent {spent} units");
+    // One link record is all that is left on the stack, and a capture right above it adds none.
+    assert_eq!((frame(), sp()), (first * SLOT, first + LINKED));
+    set_root(1, gc_capture(ContinuationKind::Full as u32));
+    assert_eq!((frame(), sp()), (first * SLOT, first + LINKED));
+    for k in [0, 1] {
+        assert!(gc_throw(root(k), fix(0)) > 0);
+        assert_eq!(return_into(), (FIRST + 2999, fix(2999)));
+    }
+    gc_reset();
+}
+
+#[test]
+fn values_stay_on_top_of_the_records_that_come_back() {
     start(4 << 20, 1);
     write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
-    write_record(4, 0, 2, RecordKind::Call, &[fix(1)]);
-    set_frame(32);
-    set_sp(8);
-    let k = gc_capture(ContinuationKind::OneShot as u32);
+    let first = ENTRY_RECORD_SLOTS as usize;
+    write_records(first, 0, 20);
+    set_root(0, gc_capture(ContinuationKind::Full as u32));
+    let mut expected = 19;
+    while expected >= 0 {
+        // A return with three values into the top record.
+        for value in 100..103 {
+            push(fix(value));
+        }
+        let mut at = frame();
+        if resume_of(at) == support(Support::Underflow) {
+            set_frame(parent_of(at));
+            at = usize::try_from(gc_underflow(at as u32)).expect("the records come back");
+        }
+        let values = [slot(sp() - 3), slot(sp() - 2), slot(sp() - 1)];
+        assert_eq!(values, [fix(100), fix(101), fix(102)]);
+        assert_eq!((slot(at / SLOT + 3), at / SLOT + 4), (fix(expected), sp() - 3));
+        set_frame(parent_of(at));
+        set_sp(at / SLOT);
+        expected -= 1;
+    }
+    assert_eq!((frame(), sp()), (0, first));
+    gc_reset();
+}
+
+#[test]
+fn an_escape_continuation_is_refused_after_its_call_returned() {
+    start(4 << 20, 1);
+    write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
+    write_record(5, 0, 2, RecordKind::Call, &[fix(1)]);
+    set_frame(40);
+    set_sp(9);
+    let k = gc_capture(ContinuationKind::Escape as u32);
     set_root(0, k);
-    // The escape record above the caller's makes the return of `call/1cc` use the continuation.
-    assert_eq!((frame(), sp(), resume_of(64)), (64, 12, support(Support::EscapeExit)));
-    // The records stay in place: the throw lands in the escape record, whose return uses the continuation.
-    assert_eq!(gc_throw(k, fix(2)), 64);
-    assert_eq!((sp(), frame(), value()), (12, 64, fix(2)));
-    assert_eq!(gc_escape_done(k, 64), OK);
-    set_frame(32);
-    set_sp(8);
-    // A second return into the escape record finds the continuation used.
-    assert_eq!(gc_escape_done(k, 64), 1);
+    // The escape record lies above the caller's.
+    assert_eq!((frame(), sp(), resume_of(72)), (72, 13, support(Support::EscapeExit)));
+    assert_eq!(gc_escape_done(k), OK);
+    set_frame(40);
+    set_sp(9);
     assert_eq!(gc_throw(k, fix(3)), 0);
     assert_eq!(gc_error_kind(value()), kind("continuation-used"));
     assert_eq!((sp(), frame()), (ENTRY_RECORD_SLOTS as usize, 0));
     // Capturing at the delimiter (with no call records above it) produces an empty continuation that returns directly to the delimiter.
     write_entry(0, 0, Value::NULL.to_bits(), Value::NULL.to_bits());
-    let empty_full = gc_capture(ContinuationKind::Full as u32);
-    assert_ne!(empty_full, ERROR_SENTINEL);
-    assert_eq!(gc_throw(empty_full, fix(7)), 0);
-    assert_eq!((sp(), frame(), value()), (ENTRY_RECORD_SLOTS as usize, 0, fix(7)));
-    let empty_once = gc_capture(ContinuationKind::OneShot as u32);
-    assert_ne!(empty_once, ERROR_SENTINEL);
-    assert_eq!(gc_throw(empty_once, fix(8)), 0);
-    assert_eq!((sp(), frame(), value()), (ENTRY_RECORD_SLOTS as usize, 0, fix(8)));
-    // A second throw to an empty one-shot continuation raises `continuation-used`.
-    assert_eq!(gc_throw(empty_once, fix(9)), 0);
-    assert_eq!(gc_error_kind(value()), kind("continuation-used"));
+    let empty = gc_capture(ContinuationKind::Full as u32);
+    assert_ne!(empty, ERROR_SENTINEL);
+    for round in 7..9 {
+        assert_eq!(gc_throw(empty, fix(round)), 0);
+        assert_eq!((sp(), frame(), value()), (ENTRY_RECORD_SLOTS as usize, 0, fix(round)));
+    }
     // A throw to what is no continuation raises.
     assert_eq!(gc_throw(fix(3), fix(4)), 0);
     assert_eq!(gc_error_kind(value()), kind("not-procedure"));
@@ -479,9 +604,9 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
     // An older run's call record, then this run's entry record and one call record.
     write_record(0, 0, 1, RecordKind::Call, &[]);
     write_entry(3, 0, fix(11), fix(12));
-    write_record(7, 24, 2, RecordKind::Call, &[]);
-    set_frame(56);
-    set_sp(10);
+    write_record(8, 24, 2, RecordKind::Call, &[]);
+    set_frame(64);
+    set_sp(11);
     set_registers(fix(13), fix(14));
     let co = gc_make_coroutine(no, 16);
     set_root(0, co);
@@ -522,7 +647,7 @@ fn finalizer_call(at: i32) -> (u64, u64, i32) {
 fn closing_a_waiting_chain_calls_the_finalizers_of_each_coroutine() {
     start(4 << 20, 4);
     let no = Value::FALSE.to_bits();
-    write_record(0, 0, support(Support::ReturnToHost), RecordKind::HostEntry, &[Value::NULL.to_bits()]);
+    write_record(0, 0, support(Support::ReturnToHost), RecordKind::HostEntry, &[Value::NULL.to_bits(), 0]);
     set_slot(0, slot(0) | RECORD_MARKED);
     set_frame(0);
     set_sp(ENTRY_RECORD_SLOTS as usize);
@@ -561,7 +686,7 @@ fn a_yield_of_a_host_call_takes_its_values_along() {
     for status in [HOST_YIELD, HOST_CO_YIELD] {
         for count in 0..4 {
             start(4 << 20, 1);
-            write_record(0, 0, support(Support::ReturnToHost), RecordKind::HostEntry, &[Value::NULL.to_bits()]);
+            write_record(0, 0, support(Support::ReturnToHost), RecordKind::HostEntry, &[Value::NULL.to_bits(), 0]);
             set_slot(0, slot(0) | RECORD_MARKED);
             set_frame(0);
             set_sp(ENTRY_RECORD_SLOTS as usize);
