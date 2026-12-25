@@ -557,7 +557,7 @@ fn load_error_status(error: &Error) -> i32 {
 /// runtime status (`ERR_TYPE`, `ERR_OUT_OF_MEMORY`, `ERR_OUT_OF_WORK`) on invalid arguments or when a limit stops the load.
 ///
 /// Reading, expanding and compiling run with the runtime released ([`released`]), where nothing collects. The host then links the
-/// forms from outside it, so a collection inside the step can run between them; the module, the warnings and the forms stay in a
+/// forms from outside it, so a collection that moves nothing can run between them; the module, the warnings and the forms stay in a
 /// frame that the root `LOADS` holds until the load ends.
 pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64 {
     let options = match OPTIONS.with(OptionsRecord::options) {
@@ -756,8 +756,8 @@ fn pop_frame() {
     });
 }
 
-/// Makes `(#t . #(module procedure warnings))` from the newest load's frame, whose forms are linked. It collects first if the step
-/// is due, keeping the frame, which a root holds.
+/// Makes `(#t . #(module procedure warnings))` from the newest load's frame, whose forms are linked. It collects first if a
+/// collection is due, keeping the frame, which a root holds.
 fn load_result() -> Result<u64, i32> {
     // The exports that linked the forms recorded their own arguments, which a collection here must not keep.
     crate::start_call();

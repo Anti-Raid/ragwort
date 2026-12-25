@@ -149,7 +149,7 @@ fn young_references_bring_no_full_collection() {
         let mut arena = Arena::new(64 << 20, 1);
         arena.mutate(|mc| mc.grow_marks(1 << 16).unwrap());
         // Live data, so that a full collection would cost something.
-        let _full = arena.step(|mc| {
+        let _full = arena.mutate_and_collect(|mc| {
             let mut list = Value::NULL;
             for _ in 0..50_000 {
                 list = Pairs::new(mc).cons(Value::TRUE, list).unwrap().value(mc);
@@ -169,7 +169,7 @@ fn young_references_bring_no_full_collection() {
                 arena.mutate(|mc| mc.refund_outer(used as usize * bytes, against_budget));
                 used = 0;
             }
-            arena.step(|mc| {
+            arena.mutate_and_collect(|mc| {
                 mc.charge_outer(bytes, against_budget).unwrap();
                 ExternalRefs::new(mc).make(ExternalRef::INDEXED, used).unwrap();
             }).unwrap();
@@ -213,7 +213,7 @@ fn outer_bytes_bring_a_collection() {
         let (before, _) = arena.collections();
         for _ in 0..40 {
             // The host never gives any back, so no more than one collection for each doubling is due.
-            let _full = arena.step(|mc| mc.charge_outer(1 << 20, against_budget).unwrap());
+            let _full = arena.mutate_and_collect(|mc| mc.charge_outer(1 << 20, against_budget).unwrap());
         }
         let collections = arena.collections().0 - before;
         assert!((1..=12).contains(&collections), "{collections} full collections, against the budget: {against_budget}");
@@ -221,13 +221,13 @@ fn outer_bytes_bring_a_collection() {
         quiet.collect();
         let (before, _) = quiet.collections();
         for _ in 0..40 {
-            let _full = quiet.step(|_| ());
+            let _full = quiet.mutate_and_collect(|_| ());
         }
         assert_eq!(quiet.collections().0, before);
     }
 }
 
-/// Bytes that only pace may pass the limit. A heap that keeps that much alive is not collected at every step.
+/// Bytes that only pace may pass the limit. A heap that keeps that much alive is not collected every time.
 #[test]
 fn paced_bytes_may_pass_the_limit() {
     let mut arena = Arena::new(4 << 20, 0);
@@ -235,7 +235,7 @@ fn paced_bytes_may_pass_the_limit() {
     arena.collect();
     let (before, _) = arena.collections();
     for _ in 0..1_000 {
-        let _full = arena.step(|mc| {
+        let _full = arena.mutate_and_collect(|mc| {
             for _ in 0..100 {
                 Pairs::new(mc).cons(Value::NULL, Value::NULL).unwrap();
             }
@@ -258,7 +258,7 @@ fn outer_bytes_against_the_budget_take_room_and_give_it_back() {
     });
     assert_eq!(arena.used(), used);
     // The failed charge did not fail the arena.
-    assert!(arena.step(|_| ()).is_ok());
+    assert!(arena.mutate_and_collect(|_| ()).is_ok());
 }
 
 /// Once the host gives its bytes back, the next collection comes as soon as it would have without them.
@@ -270,7 +270,7 @@ fn giving_outer_bytes_back_lowers_the_next_threshold() {
     arena.mutate(|mc| mc.refund_outer(60 << 20, false));
     let (before, _) = arena.collections();
     for _ in 0..40 {
-        let _full = arena.step(|mc| mc.charge_outer(1 << 20, false).unwrap());
+        let _full = arena.mutate_and_collect(|mc| mc.charge_outer(1 << 20, false).unwrap());
     }
     assert!(arena.collections().0 > before, "40 MB are more than twice what was left");
 }

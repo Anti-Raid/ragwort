@@ -600,7 +600,7 @@ fn random_stack_traffic_under_stress() {
             let op = rng.below(20);
             let top = stack.top().min(LEN);
             arena
-                .step(|mc| match op {
+                .mutate_and_collect(|mc| match op {
                     0 if stack.base() + 1 < top => {
                         let at = stack.base() + 1 + rng.below(top - stack.base() - 1);
                         let range = stack.capture(mc, at).unwrap();

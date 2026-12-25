@@ -1,4 +1,4 @@
-//! Unbranded handles that keep arena values alive across steps from outside the arena.
+//! Unbranded handles that keep arena values alive across mutations from outside the arena.
 //!
 //! - [`Root`] / [`ValueRoot`]: allocate a shared `Rc` record per root (shared across clones).
 //!   Best for long-lived roots such as loaded modules.
@@ -22,8 +22,8 @@ pub(crate) struct RootRecord {
     pub(crate) word: Cell<u64>,
 }
 
-/// Unbranded strong handle keeping an object alive across steps (e.g., in a task).
-/// Call [`Root::get`] inside a step to access it; once the last clone is dropped, the next GC can collect it.
+/// Unbranded strong handle keeping an object alive across mutations (e.g., in a task).
+/// Call [`Root::get`] inside a mutation to access it; once the last clone is dropped, the next GC can collect it.
 pub struct Root<T> {
     arena: u64,
     record: Rc<RootRecord>,
@@ -66,7 +66,7 @@ impl<T: Object> Root<T> {
     }
 }
 
-/// Unbranded strong handle keeping any [`Value`] alive across steps (like [`Root`] for arbitrary
+/// Unbranded strong handle keeping any [`Value`] alive across mutations (like [`Root`] for arbitrary
 /// values). Immediate (non-object) values are stored inline at no arena cost.
 #[derive(Clone)]
 pub struct ValueRoot {
@@ -114,7 +114,7 @@ pub(crate) struct RootTable {
     strong: Slots,
     /// Weak handle slots; not traced as roots and cleared to `0` when their target is collected.
     weak: Slots,
-    /// Slots of [`Kept`] values, traced as roots. They live only within one step.
+    /// Slots of [`Kept`] values, traced as roots. They live only within one mutation.
     kept: Slots,
 }
 
@@ -238,9 +238,9 @@ impl RootTable {
     }
 }
 
-/// A value that a step keeps alive through the collections that run inside it. See [`Mutation::collecting`].
+/// A value that a mutation keeps alive through the collections that run inside it. See [`Mutation::collecting`].
 ///
-/// It is a slot of the arena's root table that is freed when the `Kept` is dropped. It cannot leave the step, so nothing moves
+/// It is a slot of the arena's root table that is freed when the `Kept` is dropped. It cannot leave the mutation, so nothing moves
 /// its value, and [`Kept::set`] can replace the value as an operation goes on.
 pub struct Kept<'gc> {
     table: &'gc RootTable,
@@ -282,7 +282,7 @@ impl Drop for Kept<'_> {
 /// Creating a handle reuses a free slot without allocating (growing only when full). Clones share
 /// the slot, which is freed when the last one is dropped; immediate values are stored inline without taking a slot.
 ///
-/// Call [`Handle::get`] inside a step to access the value. Object handles are rejected by other arenas.
+/// Call [`Handle::get`] inside a mutation to access the value. Object handles are rejected by other arenas.
 pub struct Handle {
     /// Owning arena's root table, or `None` for immediate values.
     table: Option<Rc<RootTable>>,
@@ -388,7 +388,7 @@ impl WeakHandle {
         Ok(Self { table: Some(table.clone()), word: u64::from(table.weak.take(word)) })
     }
 
-    /// Upgrades to a strong [`Handle`] without needing a step, or returns `None` if collected.
+    /// Upgrades to a strong [`Handle`] without needing a mutation, or returns `None` if collected.
     pub fn upgrade(&self) -> Option<Handle> {
         let Some(table) = &self.table else { return Some(Handle { table: None, word: self.word }) };
         let word = table.weak.word(self.word as u32);

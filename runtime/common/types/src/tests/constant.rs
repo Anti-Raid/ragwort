@@ -172,7 +172,7 @@ fn constants_keep_their_slots_as_objects_move() {
 }
 
 #[test]
-fn failed_steps_leave_the_pool_whole() {
+fn failed_mutations_leave_the_pool_whole() {
     let mut arena = Arena::new(8 << 20, 1);
     let mut pool = arena.mutate(|mc| {
         mc.set_root(0, Symbols::of_arena(mc).unwrap().value(mc));
@@ -181,7 +181,7 @@ fn failed_steps_leave_the_pool_whole() {
     let mut seen = HashMap::new();
     for fail in 0..60 {
         arena.fail_after(Some(fail));
-        let _ = arena.step(|mc| {
+        let _ = arena.mutate_and_collect(|mc| {
             let symbols = Symbols::of(mc.root(0)).unwrap();
             (0..200).try_for_each(|i| pool.add(mc, make(mc, symbols, i + fail as usize)?).map(drop))
         });
@@ -200,7 +200,7 @@ fn failed_steps_leave_the_pool_whole() {
     }
 }
 
-/// Returns the values that each step adds to the pool. Some have contents that are deduplicated.
+/// Returns the values that each mutation adds to the pool. Some have contents that are deduplicated.
 /// The others are pairs, which take a new slot every time they are added.
 fn values<'gc>(mc: &Mutation<'gc>) -> GcVec<'gc> {
     GcVec::of(mc.root(1).downcast(mc).unwrap())
@@ -221,7 +221,7 @@ fn running_out_leaves_the_pool_whole() {
         ConstPool::new(mc).unwrap()
     });
     let mut steps = 0;
-    while let Ok(Ok(())) = arena.step(|mc| values(mc).iter(mc).try_for_each(|v| pool.add(mc, v).map(drop))) {
+    while let Ok(Ok(())) = arena.mutate_and_collect(|mc| values(mc).iter(mc).try_for_each(|v| pool.add(mc, v).map(drop))) {
         steps += 1;
         assert!(steps < 100_000, "the arena never ran out");
     }

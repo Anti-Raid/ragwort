@@ -12,9 +12,9 @@ fn pair<'gc>(mc: &Mutation<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> Result<Val
     Ok(Value::object(mc, Pair::new(mc, car, cdr)?))
 }
 
-/// A nested step sees what the outer step made, and the outer step sees what it made.
+/// A nested mutation sees what the outer one made, and the outer one sees what it made.
 #[test]
-fn nested_steps_share_the_heap() {
+fn nested_mutations_share_the_heap() {
     let arena = Arena::new(1 << 20, 2);
     arena.mutate(|mc| {
         mc.set_root(0, pair(mc, Value::TRUE, Value::NULL).unwrap());
@@ -29,17 +29,17 @@ fn nested_steps_share_the_heap() {
     });
 }
 
-/// Only the outermost step sets the allocation window, and the depth unwinds.
+/// A nested mutation leaves the allowance as it is, and the depth unwinds.
 #[test]
-fn a_nested_step_keeps_the_window() {
+fn a_nested_mutation_keeps_the_allowance() {
     let arena = Arena::new(1 << 20, 1);
     arena.mutate(|mc| {
-        let end = arena.meta.step_end.get();
+        let end = arena.meta.due_at.get();
         for _ in 0..100 {
             pair(mc, Value::NULL, Value::NULL).unwrap();
         }
         arena.mutate(|_| assert_eq!(arena.meta.depth.get(), 2));
-        assert_eq!(arena.meta.step_end.get(), end);
+        assert_eq!(arena.meta.due_at.get(), end);
         assert_eq!(arena.meta.depth.get(), 1);
     });
     assert_eq!(arena.meta.depth.get(), 0);
@@ -48,11 +48,10 @@ fn a_nested_step_keeps_the_window() {
     assert_eq!(arena.meta.depth.get(), 0);
 }
 
-/// An allocation that fails in a nested step fails the step around it.
+/// An allocation that fails in a nested mutation is known after the outer one.
 #[test]
-fn a_nested_failure_fails_the_outer_step() {
+fn a_nested_failure_is_noted_in_the_outer_mutation() {
     let mut arena = Arena::new(1 << 20, 1);
-    arena.begin_step().unwrap();
     arena.mutate(|_| {
         arena.mutate(|mc| {
             while let Ok(list) = pair(mc, Value::NULL, mc.root(0)) {
@@ -60,34 +59,20 @@ fn a_nested_failure_fails_the_outer_step() {
             }
         });
     });
-    assert_eq!(arena.end_step(), Err(StepError::OutOfMemoryCollectionFailed));
+    assert_eq!(arena.maybe_collect(), Err(OutOfMemory));
     arena.mutate(|mc| mc.set_root(0, Value::NULL));
     arena.collect();
-    arena.step(|mc| pair(mc, Value::NULL, Value::NULL).map(drop)).unwrap().unwrap();
+    arena.mutate_and_collect(|mc| pair(mc, Value::NULL, Value::NULL).map(drop)).unwrap().unwrap();
 }
 
-/// Steps made of `begin_step`, `mutate` and `end_step` collect as `step` does.
+/// Garbage made in one mutation after another is collected, and memory stays within the limit.
 #[test]
-fn split_steps_collect() {
-    let mut arena = Arena::new(1 << 20, 1);
-    for _ in 0..200 {
-        arena.begin_step().unwrap();
-        arena.mutate(|mc| (0..1000).try_for_each(|_| pair(mc, Value::NULL, Value::NULL).map(drop))).unwrap();
-        arena.end_step().unwrap();
-    }
-    let (majors, minors) = arena.collections();
-    assert!(majors + minors > 0);
-    assert!(arena.peak() <= arena.limit());
-}
-
-/// Steps with no `begin_step` still collect, and stay within the limit.
-#[test]
-fn unmatched_end_steps_collect() {
+fn maybe_collect_keeps_the_arena_within_its_limit() {
     let mut arena = Arena::new(1 << 20, 1);
     for _ in 0..200 {
         arena.mutate(|mc| (0..1000).try_for_each(|_| pair(mc, Value::NULL, Value::NULL).map(drop))).unwrap();
-        arena.end_step().unwrap();
-        arena.end_step().unwrap();
+        arena.maybe_collect().unwrap();
+        arena.maybe_collect().unwrap();
     }
     let (majors, minors) = arena.collections();
     assert!(majors + minors > 0);

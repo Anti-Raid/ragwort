@@ -44,7 +44,7 @@ impl<'gc> Pair<'gc> {
     }
 }
 
-/// Pair operations for one step.
+/// Pair operations for one mutation.
 #[derive(Clone, Copy)]
 pub struct Pairs<'a, 'gc> {
     mc: &'a Mutation<'gc>,

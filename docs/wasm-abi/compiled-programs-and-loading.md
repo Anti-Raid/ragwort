@@ -68,7 +68,7 @@ The code stores values only where a call may collect, and only on that call's pa
 
 A call stop stores nothing more: its record already holds the values live after it, and the host keeps the arguments of a host call (4.17). Exports that never collect, such as `gc_stack_grow`, `gc_capture`, `gc_set_mark`, `gc_call_target` and the reads, need nothing.
 
-Inline allocations bump the allocation window without asking the collector, so they can use up the allocation allowance before any call collects. An allocating export that finds the allowance used (`step_due`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host calls `gc_maybe_collect`. That sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
+Inline allocations bump the allocation window without asking the collector, so they can use up the allocation allowance before any call collects. An allocating export that finds the allowance used (`should_collect`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host calls `gc_maybe_collect`. That sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
 
 The loader keeps what it holds between its export calls as any host does: the program vector in a root slot, and each value that it makes and still needs after a later allocating call on the current stack (4.4).
 

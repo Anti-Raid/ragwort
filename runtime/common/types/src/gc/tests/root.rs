@@ -186,7 +186,7 @@ fn handles_hold_values_that_are_no_objects_themselves() {
 
 /// Handles are made, cloned and dropped while the arena collects in steps and moves its objects. Every handle that is alive reads the object it was made for.
 #[test]
-fn handles_survive_collections_in_steps() {
+fn handles_survive_collections_after_mutations() {
     let mut arena = Arena::new(1 << 18, 1);
     arena.set_evacuate_all(true);
     let mut held: Vec<(Handle, i64)> = Vec::new();
@@ -195,7 +195,7 @@ fn handles_survive_collections_in_steps() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let choice = (seed >> 33) % 8;
         arena
-            .step(|mc| {
+            .mutate_and_collect(|mc| {
                 // Garbage, so that collections run all the time.
                 for filler in 0..8 {
                     Node::new(mc, filler, None).unwrap();

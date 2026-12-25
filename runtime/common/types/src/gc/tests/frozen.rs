@@ -156,7 +156,7 @@ fn frozen_values_stored_into_marked_objects_survive() {
     arena.set_stress(Some(4 << 10));
     for round in 0..40 {
         arena
-            .step(|mc| {
+            .mutate_and_collect(|mc| {
                 let texts: Vec<_> = each(mc, mc.root(0)).into_iter().map(|t| t.downcast::<Text>(mc).unwrap()).collect();
                 for (i, t) in texts.iter().enumerate().skip(round % 7).step_by(7) {
                     t.set_chars(mc, bytes(mc, &format!("round {round} {i}")));
@@ -205,7 +205,7 @@ fn frozen_values_fail_as_allocations_do() {
         assert_eq!(mc.frozen_owning((), usize::MAX).err(), Some(OutOfMemory));
     });
     arena.fail_after(Some(0));
-    assert!(arena.step(|mc| mc.frozen(8u64).map(drop)).is_err());
+    assert!(arena.mutate_and_collect(|mc| mc.frozen(8u64).map(drop)).is_err());
     arena.fail_after(None);
     assert_eq!(arena.frozen_values(), 0);
 }

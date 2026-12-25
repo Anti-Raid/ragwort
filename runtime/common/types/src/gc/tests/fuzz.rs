@@ -339,7 +339,7 @@ fn model_fuzz() {
                 _ => {
                     let (world_ref, plan) = (&world, &text_plan);
                     let (rng, stack) = (&mut rng, &mut stack);
-                    let result = arena.step(|mc| -> Result<Got, Error> {
+                    let result = arena.mutate_and_collect(|mc| -> Result<Got, Error> {
                         let items = slots(mc);
                         let h = Strings::new(mc);
                         Ok(match op {
@@ -521,7 +521,7 @@ fn model_fuzz() {
                     });
                     let got = match result {
                         Ok(Ok(got)) => got,
-                        Ok(Err(Error::OutOfMemory)) | Err(StepError::OutOfMemory | StepError::OutOfMemoryCollectionFailed) => {
+                        Ok(Err(Error::OutOfMemory)) | Err(OutOfMemory) => {
                             ooms += 1;
                             continue;
                         }

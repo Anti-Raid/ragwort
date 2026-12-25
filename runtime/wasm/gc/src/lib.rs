@@ -36,8 +36,8 @@ pub use ragwort_wasm_layout::{
     ERR_TYPE, ERROR_SENTINEL, OK,
 };
 
-/// Status inside the runtime: the operation would draw on the reserve and changed nothing. Its export collects inside the
-/// step and runs it again, so no export returns it.
+/// Status inside the runtime: the operation would draw on the reserve and changed nothing. Its export collects
+/// and runs it again, so no export returns it.
 pub(crate) const ERR_NEEDS_COLLECTION: i32 = 9;
 
 /// The most value arguments that an export takes. `gc_load_module` takes four.
@@ -189,28 +189,22 @@ impl Runtime {
         self.root_window.len.set(len);
     }
 
-    /// Asks compiled code to pause at its next charge when the step is due to end. Its inline allocations are not counted
-    /// by [`room`], so a collection inside the step may not come in time for them; the pause brings them to
+    /// Asks compiled code to pause at its next charge when the collector owes work. Its inline allocations are not counted
+    /// by [`room`], so a collection for a call may not come in time for them; the pause brings them to
     /// [`maybe_collect`] instead. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     pub(crate) fn pause_if_due(&mut self) {
-        if self.arena.mutate(|mc| mc.step_due()) {
+        if self.arena.mutate(|mc| mc.should_collect()) {
             self.stacks.pause_now();
         }
     }
 
-    /// Leaves the held step, for work that may move or free objects: the bits of a noted failure go stale.
-    fn leave_step(&mut self) {
-        self.arena.close_step();
-        intrinsics::forget_failure();
-    }
-
     /// Returns whether the collector has work to do between two runs. In a stress build, always.
     fn owes_work(&self) -> bool {
-        cfg!(feature = "stress") || self.arena.step_end_due()
+        cfg!(feature = "stress") || self.arena.should_collect()
     }
 
-    /// Does the collector's work that is due while no compiled code runs, so objects may move. The arena then holds a new step
-    /// open. In a stress build, every object that can move does.
+    /// Does the collector's work that is due while no compiled code runs, so objects may move.
+    /// In a stress build, every object that can move does.
     ///
     /// Fails with [`ERR_OUT_OF_MEMORY`] if live data nearly fills the arena.
     fn collect_between_runs(&mut self) -> Result<(), i32> {
@@ -219,18 +213,14 @@ impl Runtime {
         if cfg!(feature = "stress") && self.arena.used() < self.arena.limit() / 2 {
             self.evacuate();
         }
-        self.leave_step();
-        let begun = match self.alone() {
-            Some(arena) => {
-                // The call that ran out of memory has reported it. What matters now is whether the collection made room.
-                let _reported = arena.end_step();
-                arena.begin_step()
-            }
+        // The bits of a noted failure go stale.
+        intrinsics::forget_failure();
+        let paced = match self.alone() {
+            Some(arena) => arena.maybe_collect(),
             None => Ok(()),
         };
-        self.arena.open_step();
         let status = self.collected(settled, OK);
-        if begun.is_err() {
+        if paced.is_err() {
             return Err(ERR_OUT_OF_MEMORY);
         }
         if status < 0 {
@@ -241,29 +231,27 @@ impl Runtime {
 
     /// Runs a full collection that moves every object that it can.
     fn evacuate(&mut self) {
-        self.leave_step();
+        intrinsics::forget_failure();
         if let Some(arena) = self.alone() {
             arena.set_evacuate_all(true);
             arena.collect();
             arena.set_evacuate_all(false);
         }
-        self.arena.open_step();
     }
 
-    /// Collects inside the held step for an operation that [`room`] stopped, keeping the value arguments that the export
-    /// recorded. The export then runs the operation again. Outside a held step nothing collects, and the operation goes
-    /// ahead. The values that the host holds inside the step are below `sp` of the running segment or in root slots, so the
+    /// Collects for an operation that [`room`] stopped, moving nothing, and keeps the value arguments that the export
+    /// recorded. The export then runs the operation again. The values that the host holds are below `sp` of the running segment or in root slots, so the
     /// collection keeps them with the stacks and the roots.
     pub(crate) fn collect_for_call(&mut self) -> Result<(), i32> {
-        self.collect_held(InStep::Full)
+        self.collect_keeping(Work::Full)
     }
 
-    /// Collects inside the held step for an operation that ran out of memory, and returns whether the operation may run again.
+    /// Collects for an operation that ran out of memory, moving nothing, and returns whether the operation may run again.
     /// It may not if no collection can run.
     ///
     /// The collection is charged as work. On a heap that live data fills, every small allocation could bring one.
     fn collect_for_retry(&mut self) -> Result<bool, i32> {
-        if !self.arena.mutate(|mc| mc.may_collect_in_held_step()) {
+        if !self.arena.mutate(|mc| mc.may_collect_nonmoving()) {
             return Ok(false);
         }
         // The collector's work until now is not this operation's.
@@ -294,14 +282,14 @@ impl Runtime {
         self.arena.mutate(f)
     }
 
-    /// Does inside the held step the collector's work that the end of a step would do, moving nothing, for a pause of
+    /// Does the collector's work that is due, moving nothing, for a pause of
     /// compiled code that runs from inside an export. Keeps what [`Runtime::collect_for_call`] keeps.
     pub(crate) fn pace_for_pause(&mut self) -> Result<(), i32> {
-        self.collect_held(InStep::Paced)
+        self.collect_keeping(Work::Due)
     }
 
-    /// Collects inside the held step as `how` says, keeping the value arguments that the export recorded.
-    fn collect_held(&mut self, how: InStep) -> Result<(), i32> {
+    /// Does `work`, moving nothing, and keeps the value arguments that the export recorded.
+    fn collect_keeping(&mut self, work: Work) -> Result<(), i32> {
         let settled = self.settle_stacks();
         let count = HELD_COUNT.get();
         let collected: Result<(), i32> = self.arena.mutate(|mc| {
@@ -313,9 +301,9 @@ impl Runtime {
             for bits in intrinsics::origin_arguments() {
                 kept.push(mc.keep(Value::from_bits(bits)).map_err(code)?);
             }
-            match how {
-                InStep::Full => mc.collect_in_held_step(),
-                InStep::Paced => mc.pace_in_held_step(),
+            match work {
+                Work::Full => mc.collect_nonmoving(),
+                Work::Due => mc.maybe_collect_nonmoving(),
             };
             Ok(())
         });
@@ -331,13 +319,13 @@ impl Runtime {
     }
 }
 
-/// How [`Runtime`] collects inside a held step.
+/// What the collector does while code runs.
 #[derive(Clone, Copy)]
-enum InStep {
+enum Work {
     /// A full collection, for an operation that the reserve stopped.
     Full,
-    /// The work that the end of a step would do, for a pause.
-    Paced,
+    /// The work that is due, for a pause.
+    Due,
 }
 
 thread_local! {
@@ -497,7 +485,7 @@ pub(crate) fn room(mc: &Mutation<'_>, bytes: usize) -> Result<(), i32> {
         return Err(ERR_NEEDS_COLLECTION);
     }
     #[cfg(feature = "stress")]
-    if since > 0 && mc.may_collect_in_held_step() && stress_due() {
+    if since > 0 && mc.may_collect_nonmoving() && stress_due() {
         return Err(ERR_NEEDS_COLLECTION);
     }
     if mc.fits_before_reserve(bytes) || since < mc.limit() / 8 {
@@ -579,7 +567,7 @@ pub(crate) fn with_slots<const MOST: usize>(count: u32, f: impl for<'gc> Fn(&Mut
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let count = count as usize;
         let mut copied = [0; MOST];
-        // The slots keep the values alive if the operation collects, and nothing moves inside a step. So the copies stay valid.
+        // The slots keep the values alive if the operation collects, and nothing moves while code runs. So the copies stay valid.
         let made = match rt.stacks.copy_top(&rt.arena, count, &mut copied) {
             Err(status) => return report_u64(Err(status)),
             Ok(None) => Err(ERR_OUT_OF_BOUNDS),
@@ -662,8 +650,6 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             hints::new_arena(seed);
             compile::reset_compiler_options();
             let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, scratch: ScratchBuffer::new() };
-            // The step stays open: only a collection between two runs closes it.
-            runtime.arena.open_step();
             runtime.show_roots();
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(runtime);
@@ -789,11 +775,10 @@ pub fn collect() -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.leave_step();
+        intrinsics::forget_failure();
         if let Some(arena) = rt.alone() {
             arena.collect();
         }
-        rt.arena.open_step();
         set_last_error(OK);
         rt.collected(synced, OK)
     })
@@ -820,11 +805,10 @@ pub fn collect_minor() -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.leave_step();
+        intrinsics::forget_failure();
         if let Some(arena) = rt.alone() {
             arena.collect_minor();
         }
-        rt.arena.open_step();
         set_last_error(OK);
         rt.collected(synced, OK)
     })
@@ -892,11 +876,10 @@ pub fn collect_slice(work: u32) -> i32 {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.leave_step();
+        intrinsics::forget_failure();
         if let Some(arena) = rt.alone() {
             arena.collect_slice(work as usize);
         }
-        rt.arena.open_step();
         set_last_error(OK);
         rt.collected(synced, OK)
     })
@@ -931,12 +914,11 @@ pub fn trim() -> i32 {
         if let Err(status) = rt.not_busy() {
             return status;
         }
-        rt.leave_step();
+        intrinsics::forget_failure();
         if let Some(arena) = rt.alone() {
             arena.trim();
         }
         hints::saw_changes(rt.arena.hint_changes());
-        rt.arena.open_step();
         set_last_error(OK);
         OK
     })

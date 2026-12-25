@@ -25,12 +25,12 @@ impl Fuel {
         (self.run, self.rest) = (0, self.left());
     }
 
-    /// Returns newly allocated `value`, pausing the VM fuel budget if GC step thresholds have
-    /// been reached so the execution step can yield and the garbage collector can proceed at the next
+    /// Returns newly allocated `value`, pausing the VM fuel budget if GC thresholds have
+    /// been reached so the execution can yield and the garbage collector can proceed at the next
     /// call or jump boundary.
     #[inline(always)]
     pub fn made<'gc>(&mut self, mc: &Mutation<'gc>, value: Value<'gc>) -> Value<'gc> {
-        if mc.step_due() {
+        if mc.should_collect() {
             self.pause();
         }
         value

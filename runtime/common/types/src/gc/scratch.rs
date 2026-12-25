@@ -6,9 +6,9 @@ use crate::gc::{Charge, Mutation, OutOfMemory};
 #[path = "tests/scratch.rs"]
 mod tests;
 
-/// A vector stored outside the arena, for scratch space within one step, such as a reader's open lists.
+/// A vector stored outside the arena, for scratch space within one mutation, such as a reader's open lists.
 /// Its capacity is charged to the arena's budget while it lives. A small vector doubles when it grows. Past [`ScratchVec::DOUBLING`] bytes,
-/// it grows by an eighth, so a large vector holds little spare room. It cannot outlive the step, and no collection runs during a step. So it
+/// it grows by an eighth, so a large vector holds little spare room. It cannot outlive the mutation, and no object moves during a mutation. So it
 /// can hold `'gc` values without being traced.
 pub struct ScratchVec<'gc, T> {
     items: Vec<T>,

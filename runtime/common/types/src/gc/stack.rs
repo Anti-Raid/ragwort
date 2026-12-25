@@ -367,7 +367,7 @@ impl Stack {
         self.record.top.get() as usize
     }
 
-    /// Sets the live-frame end to `top` and unparks the stack. Call before the step ends so the
+    /// Sets the live-frame end to `top` and unparks the stack. Call before the mutation ends so the
     /// next GC resets dead slots above `top` to void.
     pub fn set_top(&self, top: usize) {
         self.record.top.set(top.try_into().unwrap_or(u32::MAX));

@@ -84,7 +84,7 @@ fn lists_survive_every_kind_of_collection() {
 fn garbage_is_reused() {
     let mut arena = Arena::new(4 << 20, 1);
     for _ in 0..50 {
-        arena.step(|mc| {
+        arena.mutate_and_collect(|mc| {
             for i in 0..10_000 {
                 Pair::new(mc, Value::fixnum(i).unwrap(), Value::NULL).unwrap();
             }
@@ -277,10 +277,10 @@ fn incremental_marking_keeps_what_the_mutator_moves_around() {
 /// Steps pace collection by themselves: minor collections as the nursery fills, and major cycles as the surviving
 /// data grows. The list in root 0 grows by one pair per step. Everything else is garbage.
 #[test]
-fn steps_collect_as_they_go() {
+fn mutations_collect_as_they_go() {
     let mut arena = Arena::new(64 << 20, 1);
     for step in 0..20_000 {
-        arena.step(|mc| {
+        arena.mutate_and_collect(|mc| {
             for i in 0..100 {
                 Pair::new(mc, Value::fixnum(i).unwrap(), Value::NULL).unwrap();
             }
@@ -299,7 +299,7 @@ fn steps_collect_as_they_go() {
 fn garbage_alone_needs_only_minors() {
     let mut arena = Arena::new(16 << 20, 1);
     for _ in 0..2000 {
-        arena.step(|mc| {
+        arena.mutate_and_collect(|mc| {
             for i in 0..1000 {
                 Pair::new(mc, Value::fixnum(i).unwrap(), Value::NULL).unwrap();
             }
@@ -315,7 +315,7 @@ fn garbage_alone_needs_only_minors() {
 fn large_objects_reuse_freed_pages() {
     let mut arena = Arena::new(16 << 20, 1);
     for _ in 0..200 {
-        arena.step(|mc| Vector::new(mc, 128 << 10, Value::NULL).map(|_| ())).unwrap().unwrap();
+        arena.mutate_and_collect(|mc| Vector::new(mc, 128 << 10, Value::NULL).map(|_| ())).unwrap().unwrap();
     }
     assert!(arena.pages_bytes() <= 16 << 20);
 }
@@ -942,7 +942,7 @@ fn trim_releases_the_free_pages_that_a_collection_keeps() {
     // About 5 MB of garbage, in steps, so that minor collections run.
     for _ in 0..200 {
         arena
-            .step(|mc| {
+            .mutate_and_collect(|mc| {
                 for i in 0..1000 {
                     Pair::new(mc, Value::fixnum(i).unwrap(), Value::NULL).unwrap();
                 }

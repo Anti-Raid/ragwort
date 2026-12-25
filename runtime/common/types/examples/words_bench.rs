@@ -85,12 +85,12 @@ fn main() {
         let mut arena = Arena::new(REGION, 1);
         let start = Instant::now();
         for _ in 0..4000 {
-            arena.step(|mc| {
+            arena.mutate(|mc| {
                 for i in 0..1000 {
                     black_box(Node::new(mc, i, None).expect("alloc"));
                 }
-            })
-            .expect("step");
+            });
+            arena.maybe_collect().expect("room");
         }
         start.elapsed()
     });
@@ -454,12 +454,12 @@ fn main() {
         let mut arena = Arena::new(REGION, 1);
         let start = Instant::now();
         for _ in 0..4000 {
-            arena.step(|mc| {
+            arena.mutate(|mc| {
                 for i in 0..1000 {
                     black_box(Value::flonum(mc, 1e300 * (i as f64 + 1.0)).expect("alloc"));
                 }
-            })
-            .expect("step");
+            });
+            arena.maybe_collect().expect("room");
         }
         start.elapsed()
     });

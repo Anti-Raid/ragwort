@@ -10,7 +10,7 @@
 //! Memory is counted against a budget with a reserve. VM stacks have segments, continuation capture and parking.
 //!
 //! The arena has a fixed number of value roots, set when the arena is created. A [`Root`] keeps an object
-//! alive across steps from outside the arena, such as from a task.
+//! alive across mutations from outside the arena, such as from a task.
 //!
 //! # Typed objects
 //!
@@ -107,7 +107,7 @@
 //!
 //! A `Frozen<T>` field holds a value stored outside the region. [`Mutation::frozen`] creates the value once, and
 //! a read returns `&'gc T`. Use it for data that is too big to copy into items as cells, such as the text of a source file.
-//! No frozen value is freed while a step runs, and a collection needs the arena mutably. So the borrow checker
+//! No frozen value is freed while a mutation runs, and a collection needs the arena mutably. So the borrow checker
 //! stops a reference from outliving its value.
 //!
 //! ```
@@ -145,7 +145,7 @@
 //! # Containers, strings and numbers
 //!
 //! [`GcVec`] is a growable array. [`Table`] is a hash table of strong, ephemeron or weak entries.
-//! [`ScratchVec`] is scratch space for one step, stored outside the arena and counted against the arena's budget.
+//! [`ScratchVec`] is scratch space for one mutation, stored outside the arena and counted against the arena's budget.
 //! [`crate::string`] and [`crate::num`] hold `ragwort-common-string`'s strings and `ragwort-common-num`'s numbers. A flat
 //! string's characters are packed into its own items, and a bignum's digits are its items.
 //!
@@ -480,16 +480,6 @@ impl Meter for Unmetered {
 pub struct Allowance {
     left: u64,
     limit: u64,
-}
-
-/// Failure reason returned by [`Arena::step`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StepError {
-    /// An allocation failed; a full GC ran afterward, so the caller can retry the failed step/instruction.
-    OutOfMemory,
-    /// A full GC failed to reclaim enough space (or two consecutive steps hit OOM). Treat as fatal
-    /// unless the host drops external roots/values first.
-    OutOfMemoryCollectionFailed,
 }
 
 /// The error type of string and number operations.
@@ -1914,16 +1904,14 @@ struct Meta {
     work: RefCell<Work>,
     /// Last charged byte total for out-of-region collector tables and work lists.
     tables: Cell<usize>,
-    /// Test-only stress mode: runs a minor GC and a major slice of this many bytes every step.
+    /// Test-only stress mode: runs a minor GC and a major slice of this many bytes in every [`Arena::maybe_collect`].
     stress: Cell<Option<usize>>,
     /// Major-cycle work bytes performed per byte allocated.
     pace: Cell<usize>,
     /// Accumulated major-cycle work debt (flushed once `>= MIN_SLICE`).
     debt: Cell<usize>,
-    /// `made()` threshold at which the current step owes GC work.
-    step_end: Cell<usize>,
-    /// True while a step that [`Arena::open_step`] opened is held. It counts as one level of `depth`.
-    held: Cell<bool>,
+    /// `made()` threshold at which GC work is due.
+    due_at: Cell<usize>,
     /// Work bytes completed in the current (`cycle_work`) and previous (`last_work`) major cycles.
     cycle_work: Cell<usize>,
     last_work: Cell<usize>,
@@ -1931,29 +1919,27 @@ struct Meta {
     starved: Cell<bool>,
     /// One past the highest page ever handed out. No page at or past it was written.
     high_water: Cell<usize>,
-    /// Whether the last full collection inside the running step left less than `1 / STARVED_FREE` free.
+    /// Whether the last full collection that moved nothing left less than `1 / STARVED_FREE` free.
     short: Cell<bool>,
     /// The number of major cycles in a row that left the arena short of room, so that the next cycle had to start at once.
     cramped: Cell<usize>,
-    /// True if the previous [`Arena::step`] failed an allocation.
-    failed_last: Cell<bool>,
     /// The number of [`Arena::mutate`] calls running, counting nested ones.
     depth: Cell<usize>,
     /// The number of [`Collecting`] scopes open. See [`Mutation::collecting`].
     collecting: Cell<usize>,
-    /// Whether a collection runs inside a step. Nothing may move then.
-    in_step: Cell<bool>,
+    /// Whether a collection runs inside a mutation. Nothing may move then.
+    nonmoving: Cell<bool>,
     /// How many instruction loops are running. See [`Mutation::enter_loop`].
     loops: Cell<u32>,
-    /// `budget.used()` after the last collection inside the current step, or 0 if none ran.
-    step_collected: Cell<usize>,
-    /// The number of collections that ran inside a step.
-    step_collections: Cell<u64>,
-    /// Whether a collection inside a step refunded dead values whose memory is not freed yet. The next
+    /// `budget.used()` after the last collection inside a mutation, or 0 if none ran since the last [`Arena::finish`].
+    collected_at: Cell<usize>,
+    /// The number of collections that ran inside a mutation.
+    nonmoving_collections: Cell<u64>,
+    /// Whether a collection inside a mutation refunded dead values whose memory is not freed yet. The next
     /// [`Arena::finish`] then frees all of them.
     refunded_dead: Cell<bool>,
-    /// `made()` when [`Arena::begin_step`] last ran.
-    step_start: Cell<usize>,
+    /// `made()` when the pacing last counted what was made.
+    paced_at: Cell<usize>,
     /// Unaccounted collector work bytes for VM fuel (see [`Mutation::take_collector_work`]).
     unpaid: Cell<usize>,
     /// The work left of the current allowance, and the allowance. See [`Mutation::spend_work`]. The work left is boxed so
@@ -2119,16 +2105,6 @@ impl Meta {
         self.young_bytes() + self.host_bytes.get() + self.outer_bytes()
     }
 
-    /// Sets up a step that is not nested: its allowance and its counts.
-    fn start_step(&self) {
-        self.step_end.set(self.made().saturating_add(self.step_allowance()));
-        self.step_collected.set(0);
-        self.short.set(false);
-        // A scope cannot outlive its step. One that was leaked must not let later steps collect.
-        self.collecting.set(0);
-        self.loops.set(0);
-    }
-
     /// Returns young bytes (objects + young frozen values) reclaimable by a minor collection.
     fn young_bytes(&self) -> usize {
         self.bump.young.get() + self.frozen.young_bytes()
@@ -2139,8 +2115,8 @@ impl Meta {
         self.young_bytes() + self.outer_young.get()
     }
 
-    /// Returns bytes the current step can allocate before [`Arena::step`] owes a minor GC or major slice.
-    fn step_allowance(&self) -> usize {
+    /// Returns the bytes that can be allocated before a minor GC or major slice is due.
+    fn allowance(&self) -> usize {
         if self.phase.get() != Phase::Idle {
             return (MIN_SLICE - self.debt.get().min(MIN_SLICE)).div_ceil(self.pace.get().max(1));
         }
@@ -2150,16 +2126,21 @@ impl Meta {
         nursery.min(threshold).min(room)
     }
 
-    /// Gives the running step a new allowance after collector work inside it. Near a full heap [`Meta::step_allowance`] is
+    /// Sets the point at which GC work is due next, by the collector's state now.
+    fn set_due(&self) {
+        self.due_at.set(self.made().saturating_add(self.allowance()));
+    }
+
+    /// Sets a new allowance after collector work inside a mutation. Near a full heap [`Meta::allowance`] is
     /// zero between cycles, and every allocation would start another cycle, so the allowance then has a lower bound.
-    fn renew_step(&self) {
-        let mut allowance = self.step_allowance();
+    fn renew_allowance(&self) {
+        let mut allowance = self.allowance();
         if self.phase.get() == Phase::Idle {
             allowance = allowance.max(self.cycle_work() / RETRY_SHARE + MIN_SLICE);
         }
         // A minor collection lowers `made`, so the next count starts after the work.
-        self.step_start.set(self.made());
-        self.step_end.set(self.made().saturating_add(allowance));
+        self.paced_at.set(self.made());
+        self.due_at.set(self.made().saturating_add(allowance));
     }
 }
 
@@ -2192,12 +2173,11 @@ const SWEEP_COST: usize = PAGE;
 const MIN_SLICE: usize = 64 << 10;
 const STEP_MUL: usize = 2;
 const MAX_PACE: usize = 16;
-/// Collector work inside a step waits until the step made at least `1 / RETRY_SHARE` of the bytes that a major cycle handles.
+/// Collector work inside a mutation waits until the program made at least `1 / RETRY_SHARE` of the bytes that a major cycle handles.
 /// So filling an arena with live data takes a bounded number of cycles.
 const RETRY_SHARE: usize = 64;
 /// Minimum free fraction (`1 / STARVED_FREE`, i.e. 12.5%) required after a reserve-triggered full
-/// GC; falling below this marks the arena starved so [`Arena::step`] fails fast with
-/// [`StepError::OutOfMemoryCollectionFailed`] instead of thrashing.
+/// GC; falling below this marks the arena starved so [`Arena::maybe_collect`] fails instead of thrashing.
 const STARVED_FREE: usize = 8;
 /// Major cycles in a row that may leave the arena short of room before it counts as having reached the reserve.
 const CRAMPED_CYCLES: usize = 8;
@@ -2209,7 +2189,7 @@ const MAX_ITEMS: usize = if usize::BITS > 32 {
 } else {
     usize::MAX / 16
 };
-/// The most dead host values, and the most dead frozen values, that are freed after one step.
+/// The most dead host values, and the most dead frozen values, that one [`Arena::maybe_collect`] frees.
 const FREE_BATCH: usize = 1024;
 
 /// Counts a running [`Arena::mutate`] until it returns or unwinds.
@@ -2325,8 +2305,7 @@ impl Arena {
             tables: Cell::new(0),
             stress: Cell::new(None),
             pace: Cell::new(STEP_MUL),
-            step_end: Cell::new(0),
-            held: Cell::new(false),
+            due_at: Cell::new(0),
             debt: Cell::new(0),
             cycle_work: Cell::new(0),
             last_work: Cell::new(0),
@@ -2334,15 +2313,14 @@ impl Arena {
             high_water: Cell::new(1),
             short: Cell::new(false),
             cramped: Cell::new(0),
-            failed_last: Cell::new(false),
             depth: Cell::new(0),
             collecting: Cell::new(0),
-            in_step: Cell::new(false),
+            nonmoving: Cell::new(false),
             loops: Cell::new(0),
-            step_collected: Cell::new(0),
-            step_collections: Cell::new(0),
+            collected_at: Cell::new(0),
+            nonmoving_collections: Cell::new(0),
             refunded_dead: Cell::new(false),
-            step_start: Cell::new(0),
+            paced_at: Cell::new(0),
             unpaid: Cell::new(0),
             work_left: Box::new(Cell::new(u64::MAX)),
             marking: Box::new(Cell::new(0)),
@@ -2356,6 +2334,7 @@ impl Arena {
             boxed.set(Some(&Boxed::DESC));
         }
         meta.budget.force((roots + RESERVED_ROOTS) * 8);
+        meta.set_due();
         Ok(Self { memory, records, meta })
     }
 
@@ -2368,7 +2347,7 @@ impl Arena {
     /// Finalizes a collection: releases excess free pages, drops up to `free` dead host and frozen
     /// values (bounding drop pauses), and reconciles collector-table budget charges.
     fn finish(&mut self, free: usize) {
-        // Dead values that a collection inside a step refunded are freed at once, so memory stays over the limit for one step at most.
+        // Dead values that a collection inside a mutation refunded are freed at once, so memory does not stay over the limit.
         let free = if self.meta.refunded_dead.replace(false) {
             usize::MAX
         } else {
@@ -2384,6 +2363,10 @@ impl Arena {
         let meta = &mut self.meta;
         meta.frozen.free_dead(&meta.budget, free);
         self.charge_tables();
+        let meta = &self.meta;
+        meta.set_due();
+        meta.collected_at.set(0);
+        meta.short.set(false);
     }
 
     /// Reconciles budget charges for out-of-region collector tables and work lists (which grow infallibly during GC).
@@ -2442,50 +2425,26 @@ impl Arena {
         heap.m.drop_released_end();
     }
 
-    /// Runs `body` in a step that never collects. It takes `&self`, so `body` can run further
-    /// steps on the same arena. A nested step allocates from the window of the step it runs in.
+    /// Runs `body` with access to the arena's objects. It takes `&self`, so `body` can call it again on the same arena.
     ///
-    /// The collector works only through methods that take `&mut self`, such as [`Arena::step`] and
-    /// [`Arena::end_step`]. So no object or stack segment moves while any step is alive.
+    /// The collector moves objects only in methods that take `&mut self`, such as [`Arena::maybe_collect`]. So no object or
+    /// stack segment moves while any mutation runs.
     pub fn mutate<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
         let meta = &self.meta;
         let depth = meta.depth.get();
         if depth == 0 {
-            meta.start_step();
+            // A scope cannot outlive its mutation. One that was leaked must not let later mutations collect.
+            meta.collecting.set(0);
+            meta.loops.set(0);
         }
         meta.depth.set(depth + 1);
         let _nested = Nested(&meta.depth);
         body(&Mutation { heap: self.heap(), _brand: PhantomData })
     }
 
-    /// Holds a step open until [`Arena::close_step`], for a host that enters the arena through many short calls, such as
-    /// the exports of a Wasm runtime. Each [`Arena::mutate`] then runs nested in it: it skips the setup of a step, and no
-    /// collection runs inside it except [`Mutation::collect_in_held_step`]. Opening a held step does nothing.
-    ///
-    /// Close the step before [`Arena::end_step`] or a collection, so that they see the step's end.
-    pub fn open_step(&self) {
-        let meta = &self.meta;
-        if meta.held.get() {
-            return;
-        }
-        if meta.depth.get() == 0 {
-            meta.start_step();
-        }
-        meta.depth.set(meta.depth.get() + 1);
-        meta.held.set(true);
-    }
-
-    /// Ends the step that [`Arena::open_step`] holds. Closing when none is held does nothing.
-    pub fn close_step(&self) {
-        let meta = &self.meta;
-        if meta.held.replace(false) {
-            meta.depth.set(meta.depth.get() - 1);
-        }
-    }
-
-    /// Frees the Rust-owned memory of the dead values that collections inside the step refunded. Nothing borrows them
-    /// while the arena is borrowed mutably, so a host that collects inside a held step frees them here, not when the step
-    /// ends. Otherwise a long step holds memory past the limit.
+    /// Frees the Rust-owned memory of the dead values that collections inside a mutation refunded. Nothing borrows them
+    /// while the arena is borrowed mutably, so a host that collects there calls this after the mutation. Otherwise it holds
+    /// memory past the limit until the next [`Arena::maybe_collect`].
     pub fn free_refunded(&mut self) {
         if !self.meta.refunded_dead.replace(false) {
             return;
@@ -2496,96 +2455,58 @@ impl Arena {
         meta.frozen.free_dead(&meta.budget, usize::MAX);
     }
 
-    /// Runs `body` like `mutate`, then performs paced GC work (minor GC when the nursery fills,
-    /// major cycle start/slices when thresholds or reserve proximity require it, plus one batch of
-    /// dead host/frozen drops).
+    /// Does the collector's work that is due: a minor collection once the nursery is full, the start or a slice of a major cycle
+    /// as the pacing asks, and one batch of dead host and frozen values. Runs a full collection instead if an allocation failed or
+    /// drew on the reserve since the last call. Objects may move.
     ///
-    /// - If `body` draws on the reserve, runs a full GC; if < 1/8 of the limit remains free, marks
-    ///   the arena starved so subsequent steps fail with [`StepError::OutOfMemoryCollectionFailed`]
-    ///   until memory is freed.
-    /// - If any allocation fails, drops `body`'s return value, runs a full GC, and returns
-    ///   [`StepError::OutOfMemory`] (or [`StepError::OutOfMemoryCollectionFailed`] if starved or
-    ///   if the previous step also failed). Mutations made before the failure persist so the caller
-    ///   can resume/retry.
-    ///
-    /// This is [`Arena::begin_step`], [`Arena::mutate`] and [`Arena::end_step`] in one call.
-    pub fn step<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, StepError> {
-        self.begin_step()?;
-        let result = self.mutate(body);
-        if self.meta.budget.failed() {
-            drop(result);
-            return Err(self.failed_step());
+    /// Fails if a full collection leaves less than an eighth of the limit free. The arena is then starved: each further call runs
+    /// a full collection and fails, until the host drops enough values.
+    pub fn maybe_collect(&mut self) -> Result<(), OutOfMemory> {
+        let meta = &self.meta;
+        if meta.starved.get() || meta.budget.failed() || meta.budget.due() {
+            self.collect_starving();
+        } else {
+            self.pace(meta.made().saturating_sub(meta.paced_at.get()));
         }
-        self.end_step()?;
-        Ok(result)
-    }
-
-    /// Starts a step whose body runs through [`Arena::mutate`], for a host that keeps the arena where
-    /// only `&Arena` reaches it during the body. [`Arena::end_step`] finishes the step.
-    ///
-    /// Fails with [`StepError::OutOfMemoryCollectionFailed`] if the arena is starved and a full
-    /// collection frees too little.
-    pub fn begin_step(&mut self) -> Result<(), StepError> {
-        if self.meta.starved.get() {
-            self.collect();
-            self.meta.starved.set(self.meta.short_of_free());
-            if self.meta.starved.get() {
-                return Err(StepError::OutOfMemoryCollectionFailed);
-            }
-            // The host dropped some of its values. A failed allocation can be tried again.
-            self.meta.failed_last.set(false);
+        let meta = &self.meta;
+        meta.budget.clear_failed();
+        // A minor collection lowers `made`, so the next count starts after the work.
+        meta.paced_at.set(meta.made());
+        if meta.starved.get() {
+            return Err(OutOfMemory);
         }
-        self.meta.budget.clear_failed();
-        self.meta.step_start.set(self.meta.made());
         Ok(())
     }
 
-    /// Finishes a step that [`Arena::begin_step`] started: does the collector's work that
-    /// [`Arena::step`] does after its body, and fails in the same way.
-    ///
-    /// Without a matching `begin_step`, it still paces the collector by what was made since the
-    /// last step ended.
-    pub fn end_step(&mut self) -> Result<(), StepError> {
-        let allocated = self.meta.made().saturating_sub(self.meta.step_start.get());
-        let ended = self.after_step(allocated);
-        // A minor collection lowers `made`, so the next count starts after the work.
-        self.meta.step_start.set(self.meta.made());
-        ended
-    }
-
-    /// Returns whether ending the step and starting another one would do more than count what was made: the collector owes work,
-    /// an allocation failed, or dead values outside the pages wait to be freed. A host with many short steps goes on in the same
-    /// one until then.
-    pub fn step_end_due(&self) -> bool {
+    /// Returns whether [`Arena::maybe_collect`] would do more than count what was made: the collector owes work, an allocation
+    /// failed, or dead values outside the pages wait to be freed.
+    pub fn should_collect(&self) -> bool {
         let meta = &self.meta;
         let budget = &meta.budget;
         budget.failed()
             || budget.due()
             || meta.starved.get()
             || meta.stress.get().is_some()
-            || meta.made() >= meta.step_end.get()
+            || meta.made() >= meta.due_at.get()
             || meta.refunded_dead.get()
             || !meta.dead_hosts.borrow().is_empty()
             || meta.frozen.has_dead()
     }
 
-    /// Does the collector's work after a step in which `allocated` bytes were made.
-    fn after_step(&mut self, allocated: usize) -> Result<(), StepError> {
-        if self.meta.budget.failed() {
-            return Err(self.failed_step());
-        }
-        self.meta.failed_last.set(false);
-        if self.meta.budget.due() {
-            self.collect();
-            self.meta.starved.set(self.meta.short_of_free());
-            return Ok(());
-        }
+    /// Runs a full collection and notes whether it left the arena starved.
+    fn collect_starving(&mut self) {
+        self.collect();
+        self.meta.starved.set(self.meta.short_of_free());
+    }
+
+    /// Paces the collector by the `allocated` bytes that were made since it last did.
+    fn pace(&mut self, allocated: usize) {
         if let Some(work) = self.meta.stress.get() {
             self.heap().minor();
             self.heap().start();
             self.heap().work(work);
             self.finish(FREE_BATCH);
-            return Ok(());
+            return;
         }
         let meta = &self.meta;
         // The host gives back what this minor collection frees only later. So the bytes that it reported last do not count yet.
@@ -2600,9 +2521,8 @@ impl Arena {
             // could run for a long time without reaching the reserve, so the arena is then treated as if it had reached it.
             if meta.cramped.get() > CRAMPED_CYCLES {
                 meta.cramped.set(0);
-                self.collect();
-                self.meta.starved.set(self.meta.short_of_free());
-                return Ok(());
+                self.collect_starving();
+                return;
             }
             if meta.young_bytes() > 0 {
                 self.heap().minor();
@@ -2623,18 +2543,6 @@ impl Arena {
             }
         }
         self.finish(FREE_BATCH);
-        Ok(())
-    }
-
-    /// Handles a step in which an allocation failed: runs a full collection and returns the error.
-    fn failed_step(&mut self) -> StepError {
-        self.collect();
-        self.meta.starved.set(self.meta.short_of_free());
-        // A step after a failed one starts after a full collection. If it fails again, the allocation cannot be made.
-        if self.meta.failed_last.replace(true) || self.meta.starved.get() {
-            return StepError::OutOfMemoryCollectionFailed;
-        }
-        StepError::OutOfMemory
     }
 
     /// Finishes any cycle in progress, then runs a full cycle.
@@ -2850,9 +2758,10 @@ impl Arena {
             Some(bytes) => meta.nursery.set(bytes.next_multiple_of(PAGE * 8).max(PAGE * 8)),
             None => meta.size_nursery(),
         }
+        meta.set_due();
     }
 
-    /// Sets the reserve size (default 1/16 of the limit) used to let a step finish once the main budget fills; optional allocations never draw on it.
+    /// Sets the reserve size (default 1/16 of the limit) used to let a mutation finish once the main budget fills; optional allocations never draw on it.
     pub fn set_reserve(&mut self, bytes: usize) {
         self.meta.budget.set_reserve(bytes);
     }
@@ -2869,13 +2778,33 @@ impl Arena {
         meta.bump.end.set(limit);
     }
 
-    /// For testing. Makes every step end with a minor collection and a cycle slice of `work` bytes. `None` turns this off.
+    /// For testing. Makes every [`Arena::maybe_collect`] run a minor collection and a cycle slice of `work` bytes. `None` turns this off.
     pub fn set_stress(&mut self, work: Option<usize>) {
         self.meta.stress.set(work);
     }
 
     pub fn set_evacuate_all(&mut self, on: bool) {
         self.meta.evacuate_all.set(on);
+    }
+}
+
+/// How the tests run a mutation and then the collector's work that is due.
+#[cfg(test)]
+impl Arena {
+    /// Runs `body`, then [`Arena::maybe_collect`]. Fails if an allocation in `body` failed. If the arena is starved, `body` runs only
+    /// if a collection makes room, and the call fails otherwise.
+    pub(crate) fn mutate_and_collect<R>(&mut self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> Result<R, OutOfMemory> {
+        if self.meta.starved.get() {
+            self.maybe_collect()?;
+        }
+        let result = self.mutate(body);
+        let failed = self.meta.budget.failed();
+        // The next call reports that the arena is starved now.
+        let _starved = self.maybe_collect();
+        if failed {
+            return Err(OutOfMemory);
+        }
+        Ok(result)
     }
 }
 
@@ -2975,16 +2904,16 @@ impl<'gc> Mutation<'gc> {
         roots[..roots.len() - RESERVED_ROOTS][index].set(value.word);
     }
 
-    /// Opens a scope in which an allocation that would draw on the reserve first runs a full collection, inside the step.
+    /// Opens a scope in which an allocation that would draw on the reserve first runs a full collection, inside the mutation.
     ///
     /// The collection moves nothing, but it frees every object that no root reaches. So while the scope is open, a value that
     /// is used after an allocation must be reachable from a root: a [`Kept`], or an object that one reaches. Values in Rust
     /// locals are not roots. Code that opens a scope vouches for all the code that runs inside it.
     ///
-    /// Only a step that is not nested collects: an outer step runs code that holds values the collector does not know.
+    /// Only a mutation that is not nested collects: an outer one runs code that holds values the collector does not know.
     ///
     /// Objects, frozen values, host values and [`Mutation::ensure`] collect. A [`Charge`] does not. The collection refunds dead
-    /// frozen values at once but frees their memory when the step ends, so memory can pass the limit until then.
+    /// frozen values at once but frees their memory after the mutation, so memory can pass the limit until then.
     pub fn collecting(&self) -> Collecting<'gc> {
         let meta = self.heap.m;
         meta.collecting.set(meta.collecting.get() + 1);
@@ -3007,9 +2936,9 @@ impl<'gc> Mutation<'gc> {
     /// with [`Mutation::collect_now`] and run it again. The operation must not have changed anything yet.
     ///
     /// That is the case when the bytes would draw on the reserve, the operation runs in the outermost instruction loop (see
-    /// [`Mutation::enter_loop`]) outside any scope, the step is not nested, and a collection may run now. Right after a
+    /// [`Mutation::enter_loop`]) outside any scope, the mutation is not nested, and a collection may run now. Right after a
     /// collection it is false, so the operation does not stop again when it runs again. It is also false for less than a
-    /// page: the reserve is there for small allocations, and the collection at the step's end follows them.
+    /// page: the reserve is there for small allocations, and [`Arena::maybe_collect`] follows them.
     #[inline]
     pub fn needs_collection(&self, bytes: usize) -> bool {
         // Most allocations are small or fit, so these are checked first.
@@ -3019,7 +2948,7 @@ impl<'gc> Mutation<'gc> {
         self.heap.needs_collection()
     }
 
-    /// Fails with [`Fault::NeedsCollection`] when allocating `bytes` should wait for a collection inside the step. An operation
+    /// Fails with [`Fault::NeedsCollection`] when allocating `bytes` should wait for a collection inside the mutation. An operation
     /// calls it before it changes anything or charges fuel, so that its instruction loop can collect and run it again. See
     /// [`Mutation::needs_collection`].
     ///
@@ -3032,71 +2961,71 @@ impl<'gc> Mutation<'gc> {
         Ok(())
     }
 
-    /// Runs a collection inside the step, for an operation that [`Mutation::needs_collection`] stopped. Returns whether it ran.
+    /// Runs a collection inside the mutation, for an operation that [`Mutation::needs_collection`] stopped. Returns whether it ran.
     ///
     /// The caller vouches that every value it holds is reachable from the roots, as for [`Mutation::collecting`]. It runs
-    /// only in the outermost instruction loop, or outside any loop, and in a step that is not nested.
+    /// only in the outermost instruction loop, or outside any loop, and in a mutation that is not nested.
     pub fn collect_now(&self) -> bool {
         if self.heap.m.loops.get() > 1 || !self.heap.may_collect() {
             return false;
         }
-        self.heap.collect_in_step();
+        self.heap.collect_nonmoving();
         true
     }
 
-    /// Runs a collection that moves nothing, inside a step that [`Arena::open_step`] holds. Returns whether it ran.
+    /// Runs a full collection that moves nothing. Returns whether it ran.
     ///
     /// It is for a host that enters the arena through many short calls and, between them, stores every value it holds
     /// where the collector traces them. The caller vouches for that, and keeps the values of its own call with
-    /// [`Mutation::keep`]. It runs only in a mutation directly inside the held step, outside any instruction loop or
+    /// [`Mutation::keep`]. It runs only in a mutation that is not nested, outside any instruction loop or
     /// [`Collecting`] scope.
-    pub fn collect_in_held_step(&self) -> bool {
-        if !self.may_collect_in_held_step() {
+    pub fn collect_nonmoving(&self) -> bool {
+        if !self.may_collect_nonmoving() {
             return false;
         }
-        self.heap.collect_in_step();
+        self.heap.collect_nonmoving();
         true
     }
 
-    /// Does inside a step that [`Arena::open_step`] holds the collector's work that the end of a step would do, moving nothing:
-    /// a minor collection once the nursery is full, the start and slices of a major cycle as the pacing asks, and a full
-    /// collection only once the budget is due. Returns whether it ran. The same promise as [`Mutation::collect_in_held_step`].
+    /// Does the collector's work that is due, as [`Arena::maybe_collect`] does, but moves nothing: a minor collection once the
+    /// nursery is full, the start and slices of a major cycle as the pacing asks, and a full collection only once the budget is
+    /// due. Returns whether it ran. The same promise as [`Mutation::collect_nonmoving`].
     ///
-    /// A host that cannot end the step at a pause of compiled code calls this there. A full collection at every pause would
+    /// A host calls this at a pause of compiled code that still holds raw values. A full collection at every pause would
     /// trace the whole heap each time.
-    pub fn pace_in_held_step(&self) -> bool {
-        if !self.may_collect_in_held_step() {
+    pub fn maybe_collect_nonmoving(&self) -> bool {
+        if !self.may_collect_nonmoving() {
             return false;
         }
-        self.heap.pace_in_step();
+        self.heap.pace_nonmoving();
         true
     }
 
-    /// Returns whether [`Mutation::collect_in_held_step`] would run a collection now. A test mode that collects as often
+    /// Returns whether [`Mutation::collect_nonmoving`] would run a collection now. A test mode that collects as often
     /// as it can asks first, so it never stops an operation that has no way to collect.
-    pub fn may_collect_in_held_step(&self) -> bool {
+    pub fn may_collect_nonmoving(&self) -> bool {
         let meta = self.heap.m;
-        if !meta.held.get() || meta.depth.get() != 2 || meta.loops.get() != 0 || meta.collecting.get() != 0 {
+        if meta.loops.get() != 0 || meta.collecting.get() != 0 {
             return false;
         }
-        !meta.budget.injecting() && meta.tables_free()
+        self.heap.may_collect()
     }
 
-    /// Keeps `value` alive through the collections inside this step. See [`Mutation::collecting`].
+    /// Keeps `value` alive through the collections inside this mutation. See [`Mutation::collecting`].
     pub fn keep(&self, value: Value<'gc>) -> Result<Kept<'gc>, OutOfMemory> {
         Kept::new(self, value)
     }
 
     /// Returns the bytes of the objects made since the last collection, including those made in pages that a collection
-    /// freed, which [`Mutation::used`] does not count again. A host that paces its own collections inside a step counts by it.
+    /// freed, which [`Mutation::used`] does not count again. A host that paces its own collections counts by it.
     pub fn made(&self) -> usize {
         self.heap.m.made()
     }
 
-    /// Returns the number of collections that ran inside a step. A cache of objects that a step keeps outside the roots is
+    /// Returns the number of collections that ran inside a mutation. A cache of objects that a mutation keeps outside the roots is
     /// stale once it changes.
-    pub fn step_collections(&self) -> u64 {
-        self.heap.m.step_collections.get()
+    pub fn nonmoving_collections(&self) -> u64 {
+        self.heap.m.nonmoving_collections.get()
     }
 
     /// Returns host root slot `index`, or `None` past the last slot.
@@ -3139,8 +3068,8 @@ impl<'gc> Mutation<'gc> {
 
     /// Reports `bytes` that the host holds outside the arena until a collection frees something, such as what an external names. They
     /// make the next minor collection start sooner, and the next major cycle if the host has not given them back by then. With
-    /// `against_budget` they also take room from the budget, and the call fails if there is not enough. Such a failure does not fail
-    /// the step.
+    /// `against_budget` they also take room from the budget, and the call fails if there is not enough. Such a failure does not count
+    /// as a failed allocation.
     pub fn charge_outer(&self, bytes: usize, against_budget: bool) -> Result<(), OutOfMemory> {
         let meta = self.heap.m;
         if against_budget {
@@ -3169,9 +3098,9 @@ impl<'gc> Mutation<'gc> {
         if against_budget {
             meta.budget.refund(bytes);
         }
-        // `made` fell, so what the step has left stays the same only if its limits fall too.
-        meta.step_start.set(meta.step_start.get().saturating_sub(bytes));
-        meta.step_end.set(meta.step_end.get().saturating_sub(bytes));
+        // `made` fell, so what is left of the allowance stays the same only if its limits fall too.
+        meta.paced_at.set(meta.paced_at.get().saturating_sub(bytes));
+        meta.due_at.set(meta.due_at.get().saturating_sub(bytes));
         meta.drop_outer(bytes);
         if meta.phase.get() == Phase::Idle {
             meta.set_threshold();
@@ -3301,7 +3230,7 @@ impl<'gc> Mutation<'gc> {
     }
 
     /// Stores an immutable `value` outside the region as a `Frozen<T>` (read as `&'gc T`).
-    /// Must be stored into a reachable object during this step or it will be collected.
+    /// Must be stored into a reachable object during this mutation or it will be collected.
     pub fn frozen<T: Any>(&self, value: T) -> Result<FrozenRef<'gc, T>, OutOfMemory> {
         self.frozen_owning(value, 0)
     }
@@ -3313,17 +3242,17 @@ impl<'gc> Mutation<'gc> {
         meta.frozen.alloc(&meta.budget, false, value, bytes).map(FrozenRef::new)
     }
 
-    /// Runs `allocate` without touching the reserve or failing the enclosing step on OOM.
+    /// Runs `allocate` without touching the reserve or recording a failure on OOM.
     pub fn optional<R>(&self, allocate: impl FnOnce() -> Result<R, OutOfMemory>) -> Result<R, OutOfMemory> {
         self.heap.m.budget.optional(allocate)
     }
 
-    /// Marks the current step as failed due to OOM and returns `OutOfMemory` (e.g. on size overflow).
+    /// Records that an allocation failed and returns `OutOfMemory` (e.g. on size overflow).
     pub fn out_of_memory(&self) -> OutOfMemory {
         self.heap.m.budget.fail()
     }
 
-    /// Forgets that an allocation of this step failed, for an operation that runs again after a collection.
+    /// Forgets that an allocation failed, for an operation that runs again after a collection.
     pub fn forget_failure(&self) {
         self.heap.m.budget.clear_failed();
     }
@@ -3333,11 +3262,11 @@ impl<'gc> Mutation<'gc> {
         self.heap.m.budget.due()
     }
 
-    /// Returns whether this step has exceeded its allocation allowance or touched the reserve,
-    /// signaling the interpreter to yield to [`Arena::step`] at the next safepoint.
-    pub fn step_due(&self) -> bool {
+    /// Returns whether the allocation allowance is used up or an allocation touched the reserve, signaling compiled code to
+    /// pause for [`Arena::maybe_collect`] at the next safepoint.
+    pub fn should_collect(&self) -> bool {
         let meta = self.heap.m;
-        meta.made() >= meta.step_end.get() || meta.budget.due()
+        meta.made() >= meta.due_at.get() || meta.budget.due()
     }
 
     /// Consumes and returns whole `unit`-byte increments of unpaid collector work for VM fuel accounting.
@@ -3399,8 +3328,8 @@ impl<'gc> Mutation<'gc> {
         self.heap.m.budget.refund_outside(bytes);
     }
 
-    /// Returns whether `bytes` more bytes fit in the budget. Unlike [`Mutation::ensure`], a `false` does not fail the step. It
-    /// is for memory outside the arena that is freed again within the step, such as a compiler's tables. It also checks the
+    /// Returns whether `bytes` more bytes fit in the budget. Unlike [`Mutation::ensure`], a `false` does not count as a failed allocation. It
+    /// is for memory outside the arena that is freed again within the mutation, such as a compiler's tables. It also checks the
     /// limit of [`Arena::set_outside_limit`].
     pub fn fits(&self, bytes: usize) -> bool {
         self.heap.m.budget.fits(bytes)
@@ -3843,11 +3772,11 @@ impl<'a> Heap<'a> {
         Ok(None)
     }
 
-    /// Runs a collection inside the step if `bytes` more would draw on the reserve and a [`Collecting`] scope allows it. Returns
+    /// Runs a collection inside the mutation if `bytes` more would draw on the reserve and a [`Collecting`] scope allows it. Returns
     /// whether it collected.
     fn collect_for(self, bytes: usize) -> bool {
         let meta = self.m;
-        // A nested step runs inside code that holds values the collector does not know. A borrow of a table that the
+        // A nested mutation runs inside code that holds values the collector does not know. A borrow of a table that the
         // collector changes, such as a host value's `Ref`, would make the collection panic.
         if meta.collecting.get() == 0 || !self.may_collect() {
             return false;
@@ -3855,13 +3784,13 @@ impl<'a> Heap<'a> {
         if bytes <= meta.budget.room_past(meta.budget.used()) {
             return false;
         }
-        // Another collection waits until the step has charged an eighth of the limit more. So an operation on a heap that live
+        // Another collection waits until an eighth of the limit more was charged. So an operation on a heap that live
         // data fills does not collect for every page.
-        let last = meta.step_collected.get();
+        let last = meta.collected_at.get();
         if last != 0 && meta.budget.used() < last.saturating_add(meta.budget.limit() / 8) {
             return false;
         }
-        self.collect_in_step();
+        self.collect_nonmoving();
         true
     }
 
@@ -3873,38 +3802,38 @@ impl<'a> Heap<'a> {
         if meta.loops.get() != 1 || meta.collecting.get() != 0 || !self.may_collect() {
             return false;
         }
-        let last = meta.step_collected.get();
+        let last = meta.collected_at.get();
         last == 0 || meta.budget.used() >= last.saturating_add(meta.budget.limit() / 8)
     }
 
-    /// Returns whether a collection may run inside the step now.
+    /// Returns whether a collection may run inside the mutation now.
     fn may_collect(self) -> bool {
         let meta = self.m;
         meta.depth.get() == 1 && !meta.budget.injecting() && meta.tables_free()
     }
 
-    /// Paces the collector inside the step by what was made since the step began or was last paced, as `Arena::after_step`
-    /// does at the end of a step, and moves nothing. A due budget gets a full collection ([`Heap::collect_in_step`]).
-    fn pace_in_step(self) {
+    /// Paces the collector inside a mutation by what was made since it was last paced, as `Arena::pace` does, and moves
+    /// nothing. A due budget gets a full collection ([`Heap::collect_nonmoving`]).
+    fn pace_nonmoving(self) {
         let meta = self.m;
         if meta.budget.due() {
             // Every page taken from the reserve makes a collection due. After one that freed too little, the next waits for the
             // allowance, or for the limit to fail the allocation.
-            if meta.short.get() && meta.made() < meta.step_end.get() {
+            if meta.short.get() && meta.made() < meta.due_at.get() {
                 meta.budget.clear_due();
                 return;
             }
-            self.collect_in_step();
+            self.collect_nonmoving();
             meta.short.set(meta.short_of_free());
-            meta.renew_step();
+            meta.renew_allowance();
             return;
         }
-        let allocated = meta.made().saturating_sub(meta.step_start.get());
-        meta.in_step.set(true);
-        // A cycle that started outside the step with candidates finishes without evacuating them.
+        let allocated = meta.made().saturating_sub(meta.paced_at.get());
+        meta.nonmoving.set(true);
+        // A cycle that started outside a mutation with candidates finishes without evacuating them.
         meta.evacuating.set(false);
         let mut ran = false;
-        // As in `Arena::after_step`.
+        // As in `Arena::pace`.
         let mut unsettled = 0;
         if meta.phase.get() == Phase::Idle && meta.nursery_bytes() >= meta.nursery.get() {
             unsettled = meta.outer_young.get();
@@ -3915,7 +3844,7 @@ impl<'a> Heap<'a> {
             if meta.young_bytes() > 0 {
                 self.minor();
             }
-            // `in_step` is set, so the cycle takes no candidates.
+            // `nonmoving` is set, so the cycle takes no candidates.
             self.start();
             meta.pace.set(meta.cycle_work().div_ceil(meta.room().max(1)).max(STEP_MUL));
             meta.debt.set(0);
@@ -3930,32 +3859,32 @@ impl<'a> Heap<'a> {
                 ran = true;
             }
         }
-        meta.in_step.set(false);
-        // The step goes on after the pause. Without a new allowance, it would stay due and pause at every charge.
-        meta.renew_step();
+        meta.nonmoving.set(false);
+        // The code goes on after the pause. Without a new allowance, it would pause at every charge.
+        meta.renew_allowance();
         if ran {
-            meta.step_collected.set(meta.budget.used().max(1));
-            meta.step_collections.set(meta.step_collections.get() + 1);
+            meta.collected_at.set(meta.budget.used().max(1));
+            meta.nonmoving_collections.set(meta.nonmoving_collections.get() + 1);
             meta.refunded_dead.set(true);
         }
     }
 
     /// Runs a full collection that moves nothing: a cycle in progress finishes without evacuating, and the new cycle takes no
-    /// candidates. Rust-owned memory of dead values is freed only after the step, so `&'gc` references stay valid.
-    fn collect_in_step(self) {
+    /// candidates. Rust-owned memory of dead values is freed only after the mutation, so `&'gc` references stay valid.
+    fn collect_nonmoving(self) {
         let meta = self.m;
-        meta.in_step.set(true);
+        meta.nonmoving.set(true);
         meta.evacuating.set(false);
         self.work(usize::MAX);
         self.start();
         self.work(usize::MAX);
-        meta.in_step.set(false);
+        meta.nonmoving.set(false);
         // Strings and other memory outside the pages may need the room of the pages that are free now.
         self.give_back(1..meta.used.get(), 0);
         meta.drop_released_end();
         meta.budget.clear_due();
-        meta.step_collected.set(meta.budget.used().max(1));
-        meta.step_collections.set(meta.step_collections.get() + 1);
+        meta.collected_at.set(meta.budget.used().max(1));
+        meta.nonmoving_collections.set(meta.nonmoving_collections.get() + 1);
         meta.refunded_dead.set(true);
     }
 
@@ -4237,8 +4166,8 @@ impl<'a> Heap<'a> {
             page.evacuating().set(candidate);
         }
         meta.dirty_pages.clear();
-        // A collection inside a step moves nothing, because the step holds values in Rust locals.
-        let evacuating = (count > 1 || all && count > 0) && !meta.in_step.get();
+        // A collection inside a mutation moves nothing, because the mutation holds values in Rust locals.
+        let evacuating = (count > 1 || all && count > 0) && !meta.nonmoving.get();
         if !evacuating {
             pages.for_each(|page| page.evacuating().set(false));
         }
@@ -4330,7 +4259,7 @@ impl<'a> Heap<'a> {
             self.evacuate(work);
             meta.evacuations.set(meta.evacuations.get() + 1);
         }
-        meta.frozen.sweep_all(&meta.budget, meta.in_step.get());
+        meta.frozen.sweep_all(&meta.budget, meta.nonmoving.get());
         meta.host_marks.finish();
         self.sweep_hosts();
         for (index, page) in self.pages(0..meta.used.get()).enumerate() {

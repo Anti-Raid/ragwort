@@ -172,7 +172,7 @@ struct Registers {
 
 /// The runtime's stack, the window onto it, and what the main program keeps while a coroutine runs.
 ///
-/// It holds values as bits between calls. Nothing moves inside a step, and [`Stacks::refresh`] reads them again from
+/// It holds values as bits between calls. Nothing moves while code runs, and [`Stacks::refresh`] reads them again from
 /// their roots after each collection.
 pub(crate) struct Stacks {
     /// On the segment that the last settle left it on.

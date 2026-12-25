@@ -6,7 +6,7 @@ use crate::facts;
 use crate::{BaseArea, BuilderArea, ControlArea, FixnumArea, ListsArea, NumericArea, StructsArea, SyntaxArea, TablesArea, TextArea};
 use crate::{VectorsArea, WeakArea};
 
-/// An intrinsic: an operation that runs within one step, without calling procedures. An instruction holds its number. See
+/// An intrinsic: an operation that runs within one mutation, without calling procedures. An instruction holds its number. See
 /// [`Intrinsic::to_u16`].
 ///
 /// Each operation has one `#[op(..)]` line: its Scheme name, its arity, its [`Traits`](ragwort_common_core::Traits), and its

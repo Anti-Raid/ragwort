@@ -1,7 +1,7 @@
 //! Frozen values: write-once values stored outside the region, such as the text of a source file or the positions where its lines start. An
-//! object holds a frozen value in a `Frozen<T>` field. A read returns `&'gc T`, which is valid for the rest of the step.
+//! object holds a frozen value in a `Frozen<T>` field. A read returns `&'gc T`, which is valid for the rest of the mutation.
 //!
-//! This needs no unsafe code, because no frozen value is freed during a step. Each value is in a slot
+//! This needs no unsafe code, because no frozen value is freed during a mutation. Each value is in a slot
 //! that is set once. Only `Arena::finish` empties the slots of the values that a collection found dead, and it borrows the arena mutably.
 //! So the borrow checker rules out a reference that outlives its value.
 //!
@@ -71,7 +71,7 @@ struct Slot {
     cost: Cell<usize>,
 }
 
-/// A reference to a frozen `T` created in this step. A constructor stores it in a field.
+/// A reference to a frozen `T` created in this mutation. A constructor stores it in a field.
 pub struct FrozenRef<'gc, T> {
     id: u32,
     _marker: PhantomData<(Brand<'gc>, fn() -> T)>,
@@ -112,7 +112,7 @@ pub(crate) struct FrozenTable {
     /// The most slots that the table can have.
     room: usize,
     /// The number of slots in the chunks allocated so far, kept for charging. Counting them instead would take a pass over the table
-    /// after every step.
+    /// after every collection.
     made: Cell<usize>,
     /// The bytes charged for the old values: the values that survived a collection and have not been found dead since.
     /// Young values are not included, because a minor collection can free them.
@@ -226,7 +226,7 @@ impl FrozenTable {
     /// Runs after the marking of a major collection. Every unmarked value is dead. That includes the values that a
     /// minor collection found dead and `free_dead` has not emptied yet, so the dead list is rebuilt from scratch.
     /// With `refund`, the cost of each dead value goes back to `budget` at once, although its memory is only freed by
-    /// `free_dead`. A collection inside a step does this, so the step can use the room.
+    /// `free_dead`. A collection inside a mutation does this, so the mutation can use the room.
     pub(crate) fn sweep_all(&self, budget: &Budget, refund: bool) {
         let mut dead = self.dead.borrow_mut();
         dead.clear();
@@ -252,7 +252,7 @@ impl FrozenTable {
         self.young_bytes.set(0);
     }
 
-    /// Empties the slots of up to `max` dead values. It runs between steps, when nothing can
+    /// Empties the slots of up to `max` dead values. It runs between mutations, when nothing can
     /// borrow the values.
     pub(crate) fn has_dead(&self) -> bool {
         !self.dead.borrow().is_empty()

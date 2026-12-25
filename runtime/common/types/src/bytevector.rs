@@ -227,7 +227,7 @@ impl<'gc> AnyBytevector<'gc> {
     }
 }
 
-/// Scoped bytevector operations for an arena step.
+/// Scoped bytevector operations for an arena mutation.
 #[derive(Clone, Copy)]
 pub struct Bytevectors<'a, 'gc> {
     mc: &'a Mutation<'gc>,

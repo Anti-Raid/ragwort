@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::gc::{Arena, ObjectGroup, StepError};
+use crate::gc::{Arena, ObjectGroup};
 
 #[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
 enum Types<'gc> {
@@ -281,11 +281,11 @@ fn failures_leave_the_table_as_it_was() {
     // The seventh entry needs a rebuild. Each allocation of the rebuild is failed in turn.
     for fail in 0..2 {
         arena.fail_after(Some(fail));
-        let result = arena.step(|mc| {
+        let result = arena.mutate_and_collect(|mc| {
             let t = table::<Strong>(mc, 0);
             t.insert(mc, hash(6, u64::MAX), |k| Ok::<_, OutOfMemory>(k == fix(6)), fix(6), fix(6)).map(drop)
         });
-        assert!(matches!(result, Err(StepError::OutOfMemory | StepError::OutOfMemoryCollectionFailed) | Ok(Err(OutOfMemory))), "{fail}: {result:?}");
+        assert!(matches!(result, Err(OutOfMemory) | Ok(Err(OutOfMemory))), "{fail}: {result:?}");
         arena.fail_after(None);
         arena.mutate(|mc| {
             let t = table::<Strong>(mc, 0);

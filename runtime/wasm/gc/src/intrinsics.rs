@@ -27,7 +27,7 @@ thread_local! {
     /// The fault of the last [`call`], if it failed with one.
     static LAST_FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
     /// The intrinsic and the argument bits of the last call that failed with a fault, for the error object that compiled
-    /// code raises next. A collection inside the step keeps them ([`origin_arguments`]), and a new run forgets them.
+    /// code raises next. A collection for a call keeps them ([`origin_arguments`]), and a new run forgets them.
     static LAST_ORIGIN: RefCell<Option<(u16, Vec<u64>)>> = const { RefCell::new(None) };
 }
 
@@ -135,7 +135,7 @@ pub(crate) fn report_fault(fault: Fault) {
     Failed::Fault(fault).report();
 }
 
-/// Returns the argument bits that the next raise may blame, for a collection inside the step to keep.
+/// Returns the argument bits that the next raise may blame, for a collection for a call to keep.
 pub(crate) fn origin_arguments() -> Vec<u64> {
     LAST_ORIGIN.with(|last| last.borrow().as_ref().map_or(Vec::new(), |(_, arguments)| arguments.clone()))
 }
@@ -168,7 +168,7 @@ impl Runtime {
         if !O::INTRINSIC.def().takes(count) {
             return Err(Failed::Fault(Fault::Arity));
         }
-        // An operation in the runtime runs in a step that it does not hold, so it never asks for a collection itself. The
+        // An operation in the runtime runs outside any instruction loop, so it never asks for a collection itself. The
         // call asks first, as for a small allocation. The arguments are below `sp`, which the collection keeps.
         let asked = self.arena.mutate(|mc| room(mc, SMALL));
         let collected = asked == Err(ERR_NEEDS_COLLECTION);

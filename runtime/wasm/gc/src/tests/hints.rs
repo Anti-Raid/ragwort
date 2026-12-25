@@ -188,7 +188,7 @@ fn only_a_collection_that_frees_a_shape_or_moves_changes_the_epoch() {
     changed(&mut seen, "a reset");
     assert_eq!(gc_init(2 << 20, 4), OK);
     changed(&mut seen, "an init");
-    // A step without a collection keeps it.
+    // A run without a collection keeps it.
     let kept = epoch();
     assert_eq!(epoch(), kept);
 }
@@ -217,7 +217,7 @@ fn sym(name: &str) -> u64 {
 
 /// Makes a vector of `items`.
 #[test]
-fn a_collection_inside_a_step_that_frees_the_shape_changes_the_epoch() {
+fn a_collection_for_a_call_that_frees_the_shape_changes_the_epoch() {
     assert_eq!(gc_init(2 << 20, 4), OK);
     let cells = gc_hint_cells(1);
     let (a, b) = (sym("a"), sym("b"));
@@ -228,14 +228,14 @@ fn a_collection_inside_a_step_that_frees_the_shape_changes_the_epoch() {
     assert_eq!(gc_table_get_hinted(record, a, cells), fix(1));
     let index = shape >> ragwort_wasm_layout::INDEX_SHIFT & ragwort_wasm_layout::INDEX_MASK;
     assert_eq!(cell_words(cells).expect("a cell")[1], super::epoch_word() | index);
-    // Nothing keeps the record, so its shape dies in a collection inside the step, which never moves an object. The last
+    // Nothing keeps the record, so its shape dies in a collection for a call, which never moves an object. The last
     // export call held no value.
     assert_eq!(weak_get(root(0)), shape);
     let before = epoch();
     gc_heap_base();
     assert_eq!(with_arena_mut(Err(-1), |runtime| runtime.collect_for_call()), Ok(()));
     assert_ne!(weak_get(root(0)), shape, "the shape outlived the collection");
-    assert_ne!(epoch(), before, "a collection inside the step kept the epoch, though it freed the shape");
+    assert_ne!(epoch(), before, "a collection for a call kept the epoch, though it freed the shape");
 }
 
 /// A minor collection that frees a shape changes the epoch, even when its keys live on.

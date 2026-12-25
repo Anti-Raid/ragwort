@@ -29,7 +29,7 @@ const VERDICT: &str = "(if (rg/intr eq? (rg/intr weak/upgrade w) keep)
                            2)";
 
 #[test]
-fn a_call_that_allocates_past_the_arena_collects_inside_the_step() {
+fn a_call_that_allocates_past_the_arena_collects() {
     // About 64 MiB of pairs in an arena of 8 MiB: the call collects many times, and the value live across it stays.
     // `g` comes first; `a_call_record_keeps_no_stale_value_in_its_marks_slot` makes it last.
     let source = format!(
@@ -67,7 +67,7 @@ fn a_call_record_keeps_no_stale_value_in_its_marks_slot() {
 }
 
 #[test]
-fn values_live_across_allocating_intrinsics_survive_collections_inside_the_step() {
+fn values_live_across_allocating_intrinsics_survive_collections() {
     // One region with no charge between the calls, so nothing pauses: every collection here runs in a
     // call of an intrinsic, and only the values kept below `sp` keep `keep`, `w` and `g`.
     let mut lets = String::new();
@@ -89,7 +89,7 @@ fn values_live_across_allocating_intrinsics_survive_collections_inside_the_step(
 }
 
 #[test]
-fn large_vectors_made_in_one_region_are_freed_inside_the_step() {
+fn large_vectors_made_in_one_region_are_freed() {
     // A hundred vectors of 160 KB, about 16 MB, in one region of an arena of 8 MiB: the vectors that nothing holds are
     // freed by collections inside the run, and `keep` stays.
     let mut lets = String::new();

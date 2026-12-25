@@ -62,7 +62,7 @@ A minor never frees old objects. An old object that has died stays until the nex
 The goal is to find every dead object, old ones included.
 
 1. **Clear every mark bit in the heap**, so that "marked" means "reached in this collection".
-2. **Mark everything reachable from the roots** in slices (so the work is split into small chunks spread across many steps) a.k.a incremental marking.
+2. **Mark everything reachable from the roots** in slices (so the work is split into small chunks spread out over time) a.k.a incremental marking.
 3. **Atomic phase**. This is one uninterrupted pause at the end of marking. It catches anything the program changed between slices, clears weak references to dead objects, and optionally evacuates (it copies the few live objects off mostly-empty pages so those pages become free hence avoiding fragmentation)
 4. **Sweep lazily**. Sweeping means going through each page and turning lines with no live objects back into free space. "Lazily" means pages aren't swept all at once: each one is swept either in a later slice or just before the allocator wants to use it.
 
@@ -274,7 +274,8 @@ Idle ──start──▶ Marking ──work…──▶ (nothing left to trace)
 
 ### When does a collection happen?
 
-The decision is made after each step, in `Arena::after_step`:
+The host asks with `Arena::maybe_collect` when no compiled code runs, and with `Mutation::maybe_collect_nonmoving` while it does.
+Both decide the same way (`Arena::pace`, `Heap::pace_nonmoving`):
 
 - a **minor** runs when the young bytes, plus the bytes that the host reported for its externals since the last collection, reach
   the nursery size;
@@ -282,7 +283,7 @@ The decision is made after each step, in `Arena::after_step`:
   (`short_of_room`). Right after a minor, the bytes that the host reported before it do not count yet: the host first has to see
   which externals the minor freed;
 - while a major is under way, a **slice** of its work runs whenever the debt (bytes allocated × pace) reaches `MIN_SLICE`. That
-  is how the work gets spread over many steps instead of one long pause.
+  is how the work gets spread over many short pauses instead of one long one.
 
 ## What moves, and when
 
@@ -291,11 +292,11 @@ So moving is kept to a few safe moments.
 
 - **Only the atomic phase of a major cycle moves objects** (`Heap::evacuate`), and only if `Heap::start` picked at least two
   pages to evacuate (or one, with `evacuate_all`). Minors never move anything.
-- **A collection that runs inside a step never moves anything.** `Heap::start` won't plan an evacuation while `in_step` is set,
-  and `collect_in_step` turns evacuation off for a cycle that is already running.
-- **Nothing moves while a step is alive, and the compiler enforces it.** Every collector entry point needs `&mut Arena`, while
+- **A collection that runs inside a mutation never moves anything.** `Heap::start` won't plan an evacuation while `nonmoving` is
+  set, and `collect_nonmoving` turns evacuation off for a cycle that is already running.
+- **Nothing moves while a mutation runs, and the compiler enforces it.** Every entry point that may move needs `&mut Arena`, while
   running code (`Arena::mutate`) only holds `&self`, so the two can't overlap. Raw values held in Rust locals are tied to their
-  step by the `'gc` lifetime, so they can't be kept past it.
+  mutation by the `'gc` lifetime, so they can't be kept past it.
 - **A moved object leaves a forwarding address behind.** Its old header gets the `FORWARDED` bit and the new index in its upper
   32 bits (`move_object`). The copy is marked and the original unmarked, so the sweep frees the original.
 - **Evacuation is opportunistic.** If an object finds no room to move to, it just stays where it is (`to_reserve`), and the line
@@ -312,30 +313,38 @@ So moving is kept to a few safe moments.
   (`wasm/gc/src/coroutines.rs`, `grow`). This happens outside the collector, so compiled code re-reads the stack window after any
   call that may grow it ([coroutines and calls](../wasm-abi/coroutines-records-and-calls.md), section 4.4).
 
-## Steps, the budget and the reserve
+## Mutations, the budget and the reserve
 
-A **step** is one stretch of running code between two points where the collector is allowed to do its bigger work. The arena also
-has a **budget**: a limit on how much memory it may use in total.
+A **mutation** (`Arena::mutate`) is one stretch of Rust code that reads and writes objects. The arena also has a **budget**: a limit
+on how much memory it may use in total.
+
+There are four ways to collect:
+
+| | may move objects | moves nothing |
+|---|---|---|
+| **everything** | `Arena::collect` | `Mutation::collect_nonmoving` |
+| **only what is due** | `Arena::maybe_collect` | `Mutation::maybe_collect_nonmoving` |
+
+- **Work is due** once the allowance is used up: the bytes that may be allocated before the next minor, major cycle or slice
+  (`Meta::allowance`). Each collection sets a new one. `should_collect` tells whether work is due.
 
 - **The budget counts everything the arena keeps:** committed pages together with their records (`PAGE_COST`), roots, stacks, host
   values, frozen values, the collector's own tables and work lists (`charge_tables`), and explicit `Charge`s (`budget.rs`).
 - **The last sixteenth of the limit is a reserve** (`limit / 16` at start, `Budget::new`). Think of it as a safety margin: an
-  allocation that dips into the reserve still succeeds, but it makes a full collection due at the end of the step. An allocation
-  that would go past the whole limit fails the step (see the `budget.rs` doc comment).
-- **A failed step runs a full collection.** If the next step fails too, or less than `1 / STARVED_FREE` of the limit is free even
-  after a full collection, the arena gives up with `OutOfMemoryCollectionFailed` (`failed_step`, `begin_step`).
-- **Collecting in the middle of a step needs a promise from the caller** that every value it still needs is reachable from a root
-  (`Mutation::collecting`, `Kept`, `Mutation::collect_now`, `Mutation::collect_in_held_step`). It only happens:
-  - in a step that isn't nested inside another (`may_collect`; a held step allows depth 2),
+  allocation that dips into the reserve still succeeds, but it makes a full collection due. An allocation
+  that would go past the whole limit fails, and makes one due too (see the `budget.rs` doc comment).
+- **A starved arena.** If less than `1 / STARVED_FREE` of the limit is free even after such a full collection,
+  `Arena::maybe_collect` fails with `OutOfMemory`, and so does every later call until the host drops enough values.
+- **Collecting in the middle of a mutation needs a promise from the caller** that every value it still needs is reachable from a root
+  (`Mutation::collecting`, `Kept`, `Mutation::collect_now`, `Mutation::collect_nonmoving`). It only happens:
+  - in a mutation that isn't nested inside another (`may_collect`),
   - outside any inner instruction loop (`Mutation::enter_loop`),
   - while no collector table is borrowed (`Meta::tables_free`).
 
   After one such collection, the next waits until another eighth of the limit has been charged (`collect_for`).
-- **Rust-owned memory of dead values is freed only after the step ends**, so `&'gc` references stay valid for the whole step.
+- **Rust-owned memory of dead values is freed only after the mutation ends**, so `&'gc` references stay valid for all of it.
   Dead host values wait in `dead_hosts`, dead frozen values in their table, and both are dropped in `Arena::finish` or
   `Arena::free_refunded` (`refunded_dead`).
-- **A held step** (`Arena::open_step` / `close_step`) lets a host that comes in through many short calls, like the wasm runtime's
-  exports, keep one step open across them. Nested `mutate` calls then skip the step setup.
 
 ## Weak references, ephemerons, host values and frozen values
 
@@ -352,9 +361,9 @@ These are the special kinds of references, and each needs a little extra care.
 - **Host values** are Rust objects that ragwort values can refer to. They live in a slot table outside the region. A `HostRef`
   word is `(id + 1) | generation << 32`. When a slot is freed its generation goes up, and `host_floor` stops a truncated slot from
   being reused with an old generation, so a stale reference can never accidentally point at a new value (`sweep_hosts`). Dead host
-  values are dropped in batches of `FREE_BATCH` per step (`Arena::finish`).
+  values are dropped in batches of `FREE_BATCH` (`Arena::finish`).
 - **Frozen values** also live outside the region. They are freed only in `Arena::finish`, which needs `&mut Arena`, so no frozen
-  value is ever freed in the middle of a step (`frozen.rs`). Values shared from an image template are never freed while the arena
+  value is ever freed in the middle of a mutation (`frozen.rs`). Values shared from an image template are never freed while the arena
   lives.
 
 ## Giving memory back
@@ -379,9 +388,9 @@ These numbers were picked, not derived, and the reasoning behind each one hasn't
 | `STEP_MUL` | 2 | The smallest pace for incremental work. |
 | `MAX_PACE` | 16 | The largest pace assumed when deciding whether to start a cycle (`short_of_room`). |
 | `STARVED_FREE` | 8 | The arena counts as starved when less than 1/8 of the limit is free after a full collection. |
-| `CRAMPED_CYCLES` | 8 | How many cycles in a row may end short of room before a full collection is forced (`after_step`). |
+| `CRAMPED_CYCLES` | 8 | How many cycles in a row may end short of room before a full collection is forced (`Arena::pace`). |
 | reserve | `limit / 16` | The safety margin at the top of the budget (`Budget::new`). |
-| `FREE_BATCH` | 1024 | How many dead host and frozen values are dropped per step. |
+| `FREE_BATCH` | 1024 | How many dead host and frozen values one `Arena::maybe_collect` drops. |
 | evacuation rule | live words ≤ half a page, within half the free room | Which pages `Heap::start` picks to evacuate. |
 
 ## Sharp edges

@@ -72,7 +72,7 @@ impl<'gc> ExternalRef<'gc> {
     }
 }
 
-/// External reference operations for one step.
+/// External reference operations for one mutation.
 #[derive(Clone, Copy)]
 pub struct ExternalRefs<'a, 'gc> {
     mc: &'a Mutation<'gc>,

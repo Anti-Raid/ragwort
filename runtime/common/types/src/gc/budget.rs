@@ -6,15 +6,15 @@ use super::{Mutation, OutOfMemory};
 /// stacks, host values, frozen values, the collector's work lists, and the bytes that [`Charge`]s hold.
 ///
 /// The last bytes under the limit are a reserve. An allocation that needs the reserve succeeds, but
-/// makes a full collection due at the end of the step. So a heap full of garbage does not fail
-/// the step. An allocation that would pass the limit fails, and so does the step.
+/// makes a full collection due. So a heap full of garbage does not fail an allocation. One that would
+/// pass the limit fails, and makes a full collection due too.
 pub(crate) struct Budget {
     used: Cell<usize>,
     peak: Cell<usize>,
     limit: usize,
     reserve: Cell<usize>,
     due: Cell<bool>,
-    /// Whether an optional allocation is running. An optional allocation does not draw on the reserve, and its failure does not fail the step.
+    /// Whether an optional allocation is running. An optional allocation does not draw on the reserve, and its failure is not recorded.
     in_optional: Cell<bool>,
     failed: Cell<bool>,
     /// For testing: the number of allocations to let succeed before one is failed. `u64::MAX` means that no failure is injected.
@@ -86,7 +86,7 @@ impl Budget {
         self.failed.set(false);
     }
 
-    /// Marks the step as failed, unless the allocation is optional. Returns the error.
+    /// Records the failure, unless the allocation is optional. Returns the error.
     pub(crate) fn fail(&self) -> OutOfMemory {
         if !self.in_optional.get() {
             self.failed.set(true);
@@ -131,7 +131,7 @@ impl Budget {
     }
 
     /// Returns whether `bytes` more bytes fit under the limit, and under the outside limit. Unlike [`Budget::ensure`], it
-    /// changes nothing: no collection becomes due, and the step does not fail.
+    /// changes nothing: no collection becomes due, and no failure is recorded.
     pub(crate) fn fits(&self, bytes: usize) -> bool {
         bytes <= self.outside_room()
     }

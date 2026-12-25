@@ -336,7 +336,7 @@ fn growing_moves_the_frames_to_a_larger_segment() {
 }
 
 #[test]
-fn growing_never_collects_inside_a_step() {
+fn growing_never_collects() {
     start(1 << 20, 1);
     stress_collections(true);
     // Compiled code holds this pair only in a Wasm local while the segment grows.
@@ -428,7 +428,7 @@ fn parent_of(at: usize) -> usize {
     (slot(at / SLOT) & ragwort_wasm_layout::RECORD_PARENT_MASK) as usize
 }
 
-fn collect_between_steps() {
+fn collect_after_runs() {
     assert_eq!(gc_collect_evacuating(), OK);
 }
 
@@ -441,7 +441,7 @@ fn the_body_of_a_coroutine_follows_a_move_before_the_first_resume() {
     let co = gc_make_coroutine(gc_cons(fix(7), fix(8)), 0);
     set_root(0, co);
     let before = proc_of(co);
-    collect_between_steps();
+    collect_after_runs();
     let co = root(0);
     let body = proc_of(co);
     assert_ne!(body, before, "the collection moved nothing");
@@ -545,12 +545,12 @@ fn a_reset_coroutine_gets_a_new_segment() {
     assert_eq!(gc_stack_grow(500), OK);
     assert!(len() > 500);
     assert_eq!(gc_coroutine_finish(fix(2)), 0);
-    collect_between_steps();
+    collect_after_runs();
     // Any procedure is a body.
     let body = gc_make_closure(3, 0, 0);
     set_root(1, body);
     assert_eq!(gc_coroutine_close(root(0), root(1)), 0);
-    collect_between_steps();
+    collect_after_runs();
     assert_eq!(coroutine_state(root(0)), crate::CORO_NEW);
     assert_eq!(gc_coroutine_resume(root(0), fix(5)), 0);
     assert_eq!((len(), sp(), slot(START_BODY as usize)), (DEFAULT_SLOTS as usize, START_RECORD_SLOTS as usize, root(1)));
@@ -579,7 +579,7 @@ fn a_small_continuation_is_copied_and_returns_above_any_delimiter() {
     write_record(21, 128, 1, RecordKind::Call, &[]);
     set_frame(168);
     set_sp(24);
-    collect_between_steps();
+    collect_after_runs();
     for round in 0..3 {
         // The top record comes back above a link record, which stands for the other one.
         let top = (21 + LINKED) * SLOT;
@@ -614,7 +614,7 @@ fn capture_and_return(count: usize) {
     assert_ne!(k, ERROR_SENTINEL);
     set_root(0, k);
     for _ in 0..2 {
-        collect_between_steps();
+        collect_after_runs();
         for index in (0..count).rev() {
             assert_eq!(return_into(), (FIRST + index as u32, fix(index as i64)), "record {index} of {count}");
         }
@@ -843,7 +843,7 @@ fn a_host_call_with_an_unknown_status_ends_the_run() {
 }
 
 #[test]
-fn a_collection_inside_a_step_keeps_the_values_below_sp() {
+fn a_collection_for_a_call_keeps_the_values_below_sp() {
     assert_eq!(gc_init(1 << 20, 1), OK);
     // Compiled code stored a young pair in its frame before it called the allocator.
     let kept = gc_cons(fix(7), fix(8));
@@ -854,7 +854,7 @@ fn a_collection_inside_a_step_keeps_the_values_below_sp() {
     while gc_majors() == majors {
         assert_ne!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
         made += 1;
-        assert!(made < 1 << 20, "no collection ran inside the step");
+        assert!(made < 1 << 20, "no collection ran");
     }
     assert_eq!(slot(0), kept);
     assert_eq!(gc_car(kept), fix(7));
@@ -863,7 +863,7 @@ fn a_collection_inside_a_step_keeps_the_values_below_sp() {
 }
 
 #[test]
-fn frames_written_since_the_last_settle_survive_a_collection_between_steps() {
+fn frames_written_since_the_last_settle_survive_a_collection_between_runs() {
     assert_eq!(gc_init(1 << 20, 1), OK);
     // The main program unwound one frame that holds a young pair.
     set_slot(0, gc_cons(fix(7), fix(8)));

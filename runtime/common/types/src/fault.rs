@@ -60,7 +60,7 @@ pub enum Fault {
     /// An argument was outside the range that the operation takes. Its kind is `out-of-range`, as for [`Fault::OutOfRange`], and the
     /// message names the argument.
     ArgumentOutOfRange(Argument),
-    /// An operation needs room that a collection inside the step could free. The instruction loop runs it again inside a
+    /// An operation needs room that a collection inside the mutation could free. The instruction loop runs it again inside a
     /// `Collecting` scope, so no program sees this fault. Anywhere else it counts as [`Fault::OutOfMemory`].
     NeedsCollection,
     /// The list of arguments of a spread call, such as the last argument of `apply`, is not a proper list.

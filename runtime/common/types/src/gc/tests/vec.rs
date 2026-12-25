@@ -1,5 +1,5 @@
 use super::*;
-use crate::gc::{Arena, ObjectGroup, StepError};
+use crate::gc::{Arena, ObjectGroup};
 
 #[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
 enum Kind<'gc> {
@@ -194,8 +194,8 @@ fn failed_growth_leaves_the_vector_as_it_was() {
         assert_eq!(v.reserve(mc, usize::MAX), Err(OutOfMemory));
     });
     arena.fail_after(Some(0));
-    let result = arena.step(|mc| words(mc).reserve(mc, 1 << 16));
-    assert!(matches!(result, Err(StepError::OutOfMemory) | Ok(Err(OutOfMemory))));
+    let result = arena.mutate_and_collect(|mc| words(mc).reserve(mc, 1 << 16));
+    assert!(matches!(result, Err(OutOfMemory) | Ok(Err(OutOfMemory))));
     arena.fail_after(None);
     arena.mutate(|mc| assert_eq!(words(mc).iter(mc).collect::<Vec<_>>(), [0, 1, 2, 3]));
 }

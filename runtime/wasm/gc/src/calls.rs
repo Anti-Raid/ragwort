@@ -91,7 +91,7 @@ pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -
 }
 
 /// Links `program` with `module` and returns the closure of its body, which takes no arguments. From outside [`released`] this may
-/// collect inside the step, so the caller keeps what it needs in a root.
+/// collect, so the caller keeps what it needs in a root.
 pub(crate) fn link(program: u64, module: u64) -> Result<u64, i32> {
     match host_code(HOST_CODE_LINK, program, module)? {
         Ended::Returned(closure) => Ok(closure),
@@ -126,7 +126,7 @@ fn host_code(op: u32, a: u64, b: u64) -> Result<Ended, i32> {
     }
 }
 
-/// Runs operation `op` of `ragwort.host_code` from outside [`released`], so that the run may collect inside the step. Returns a
+/// Runs operation `op` of `ragwort.host_code` from outside [`released`], so that the run may collect. Returns a
 /// list whose first item says how the run ended, and whose others are its values: `#t` if it returned them, `#nil` if it yielded
 /// them, `#none` if a host call in it yielded them to the host, and `#f` if it raised the first one. The second one is then the
 /// trace of the raise, or `#f` for an error object, which holds its own.

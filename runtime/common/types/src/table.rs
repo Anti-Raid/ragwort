@@ -1771,7 +1771,7 @@ impl<'gc> Record<'gc> {
     }
 }
 
-/// Scoped table operations for an arena step.
+/// Scoped table operations for an arena mutation.
 #[derive(Clone, Copy)]
 pub struct Tables<'a, 'gc> {
     mc: &'a Mutation<'gc>,

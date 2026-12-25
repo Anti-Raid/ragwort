@@ -594,7 +594,7 @@ fn indexes() -> (Vec<u64>, usize) {
 }
 
 #[test]
-fn collections_inside_a_long_step_free_its_garbage_and_keep_the_arguments() {
+fn collections_for_calls_free_garbage_and_keep_the_arguments() {
     assert_eq!(gc_init(1 << 20, 1), OK);
     // Nothing else reaches the pair: only each call's own arguments keep it.
     let head = gc_cons(fix(7), fix(8));
@@ -603,7 +603,7 @@ fn collections_inside_a_long_step_free_its_garbage_and_keep_the_arguments() {
     for _ in 0..(1 << 18) {
         assert_ne!(gc_cons(head, Value::NULL.to_bits()), ERROR_SENTINEL);
     }
-    assert!(gc_majors() > majors, "no collection ran inside the step");
+    assert!(gc_majors() > majors, "no collection ran");
     // Had the pair been freed, a newer pair would have reused its memory.
     assert_eq!(gc_car(head), fix(7));
     assert_eq!(gc_cdr(head), fix(8));
@@ -611,7 +611,7 @@ fn collections_inside_a_long_step_free_its_garbage_and_keep_the_arguments() {
 }
 
 #[test]
-fn live_data_that_fills_the_arena_runs_out_of_memory_inside_a_step() {
+fn live_data_that_fills_the_arena_runs_out_of_memory() {
     assert_eq!(gc_init(1 << 20, 1), OK);
     // Live pairs fill memory, so the collections free nothing.
     let mut list = Value::NULL.to_bits();
@@ -660,7 +660,7 @@ fn the_start_of_a_run_collects_what_is_due_and_returns_its_arguments_moved() {
     while gc_majors() == before.0 {
         with_arena_mut((), |rt| {
             // Garbage of compiled code, which allocates inline and so never collects itself.
-            rt.arena.mutate(|mc| while !mc.step_due() && ragwort_common_types::pair::Pairs::new(mc).cons(Value::NULL, Value::NULL).is_ok() {});
+            rt.arena.mutate(|mc| while !mc.should_collect() && ragwort_common_types::pair::Pairs::new(mc).cons(Value::NULL, Value::NULL).is_ok() {});
         });
         let Ok(args) = crate::begin_run(moved) else { panic!("the run does not start") };
         moved = args;
@@ -1132,7 +1132,7 @@ fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
     gc_reset();
 }
 
-/// The host stores young values into a root table that is older than they are, with no barrier: during a step, while a
+/// The host stores young values into a root table that is older than they are, with no barrier: between calls, while a
 /// major collection marks, and before an evacuation. The collector scans and fixes the table every time, so each value
 /// survives, and the slot follows it when it moves.
 #[test]

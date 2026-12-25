@@ -150,7 +150,7 @@ pub enum VectorError {
     OutOfRange,
 }
 
-/// Vector operations for one step.
+/// Vector operations for one mutation.
 #[derive(Clone, Copy)]
 pub struct Vectors<'a, 'gc> {
     mc: &'a Mutation<'gc>,

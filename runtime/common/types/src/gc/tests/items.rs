@@ -205,7 +205,7 @@ fn member_item_stores_while_marking_keep_their_targets() {
     arena.set_stress(Some(16 << 10));
     for round in 0..61 {
         arena
-            .step(|mc| {
+            .mutate_and_collect(|mc| {
                 let array = nodes(mc, 1).items(mc);
                 let mut cur = mc.root(0);
                 let mut i = round % 2;
@@ -257,7 +257,7 @@ fn bulk_member_copies_while_marking_keep_their_targets() {
     arena.set_stress(Some(256));
     for round in 0..64 {
         arena
-            .step(|mc| {
+            .mutate_and_collect(|mc| {
                 let (to, from) = if round % 2 == 0 {
                     (0, 1)
                 } else {
