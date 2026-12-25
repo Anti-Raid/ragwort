@@ -340,7 +340,7 @@ fn a_librarys_tables_keep_their_keys() {
     assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
 }
 
-/// A type test that the kinds of its argument decide is compiled away. See `types.rs` in `ragwort-common-compiler`.
+/// A type test that the kinds of its argument decide is compiled away. See `types.rs` in `ragwort-compiler`.
 #[test]
 fn a_type_test_that_the_kinds_decide_is_compiled_away() {
     let mut arena = arena();

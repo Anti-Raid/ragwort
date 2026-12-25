@@ -1,9 +1,9 @@
 //! Formals with optional parameters, as in Racket's `lambda`. A parameter `[x default]` is optional, and `x` is required. A lambda
 //! with optional parameters expands to [`Core::OptionalLambda`], which the compiler lowers to a plain lambda.
 
-use ragwort_common_expander::Expand;
-use ragwort_common_front::steps::Step;
-use ragwort_common_front::{Core, Formal, OptionalLambda, Position};
+use crate::expander::Expand;
+use ragwort_compiler::front::steps::Step;
+use ragwort_compiler::front::{Core, Formal, OptionalLambda, Position};
 
 use crate::expand::{Ex, Expander};
 use crate::scope::Scope;

@@ -8,8 +8,7 @@ ragwort-common-types = { path = "../../common/types" }
 ragwort-reader-scheme = { path = "../reader" }
 ragwort-common-core = { path = "../../common/core" }
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
-ragwort-common-front = { path = "../../common/front", default-features = false }
-ragwort-common-expander = { path = "../../common/expander", default-features = false }
+ragwort-compiler = { path = "../../compiler", default-features = false }
 
 [dev-dependencies]
 # The tests load their sources, and the libraries, inside the wasm runtime, on wasmtime, and run them there.
@@ -19,8 +18,8 @@ ragwort-wasm-wasmtime = { path = "../../../crates/wasm/wasmtime" }
 
 [features]
 default = ["arena"]
-# Keeps each compile's trees in an arena; see ragwort-common-compiler.
-arena = ["ragwort-common-front/arena", "ragwort-common-expander/arena"]
+# Keeps each compile's trees in an arena; see ragwort-compiler.
+arena = ["ragwort-compiler/arena"]
 
 [lints]
 workspace = true

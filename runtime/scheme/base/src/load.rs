@@ -11,8 +11,9 @@
 
 use ragwort_common_core::PrinterDef;
 use ragwort_common_core::objects::Module;
-use ragwort_common_front::module::{self, GRAPH_WORK, Loaded, Resolver};
-use ragwort_common_front::{BackendCompile, Callable, CompileError};
+use ragwort_compiler::front::module::{self, GRAPH_WORK, Loaded, Resolver};
+use ragwort_compiler::Compiler;
+use ragwort_compiler::front::{Callable, CompileError};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
@@ -48,7 +49,7 @@ pub struct Located {
     pub file: Option<usize>,
 }
 
-/// Builds the module that `source` describes, and expands and compiles each of its forms with `backend`, which also runs the code
+/// Builds the module that `source` describes, and expands and compiles each of its forms with `compiler`, which also runs the code
 /// of the module that runs during expansion. Names are interned in `symbols`. `resolver` finds the modules that `require` forms
 /// name. The thunks of the result run the forms in source order.
 pub fn load_with<'gc>(
@@ -56,10 +57,10 @@ pub fn load_with<'gc>(
     symbols: Symbols<'gc>,
     source: &Source<'_, 'gc>,
     resolver: &mut dyn Resolver<'gc>,
-    backend: &dyn BackendCompile,
+    compiler: &Compiler<'_>,
 ) -> Result<Loaded<'gc>, Located> {
     let mut load = Load { file: None };
-    load.run(mc, symbols, source, resolver, backend).map_err(|error| Located { error, file: load.file })
+    load.run(mc, symbols, source, resolver, compiler).map_err(|error| Located { error, file: load.file })
 }
 
 /// The state of one [`load_with`].
@@ -75,12 +76,12 @@ impl Load {
         symbols: Symbols<'gc>,
         source: &Source<'_, 'gc>,
         resolver: &mut dyn Resolver<'gc>,
-        backend: &dyn BackendCompile,
+        compiler: &Compiler<'_>,
     ) -> Result<Loaded<'gc>, Error> {
         if let Some(name) = source.callable.clash() {
             return Err(Error::Compile(CompileError::HostName(name)));
         }
-        let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, backend)?;
+        let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, compiler)?;
         expander.builder().set_callable(source.callable);
         let mut tops: Vec<(usize, Top)> = Vec::new();
         let mut declared = Vec::new();

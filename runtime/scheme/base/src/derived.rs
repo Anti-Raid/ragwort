@@ -4,10 +4,10 @@
 //! identifiers resolve to base bindings (unshadowable by macro input), and per-step scope flips
 //! keep macro temporaries hygienic.
 
-use ragwort_common_front::steps::{self, Step};
+use ragwort_compiler::front::steps::{self, Step};
 use ragwort_common_types::gc::Value;
 
-use ragwort_common_expander::forms::CoreForm;
+use crate::expander::forms::CoreForm;
 
 use crate::expand::{Aux, Binding, Expander, Keyword, Macro};
 use crate::tree::{Stx, View};
@@ -266,7 +266,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     fn receiving(&mut self, at: Stx, formals: Stx, init: Stx, body: &[Stx]) -> Result<Stx, ExpandError> {
         // A fixed list of a few names uses the core `receive`, whose body can break and continue.
         if let View::List(vars, None) = self.engine.tree.view(formals)?
-            && vars.len() <= ragwort_common_expander::forms::MAX_RECEIVED
+            && vars.len() <= crate::expander::forms::MAX_RECEIVED
         {
             return self.receive(at, formals, init, body);
         }

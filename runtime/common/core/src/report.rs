@@ -455,7 +455,7 @@ pub struct Report<'gc> {
 }
 
 impl<'gc> Report<'gc> {
-    /// Describes `raised`, a value that a program raised, such as the value in [`Outcome::Raised`](crate::Outcome::Raised). `code` describes
+    /// Describes `raised`, a value that a program raised. `code` describes
     /// the runtime's code. `trace` is the trace that the runtime recorded for a value that is no condition, or `#f`.
     pub fn of<C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, raised: Value<'gc>, trace: Value<'gc>) -> Self {
         let reports = Reports(mc, code);

@@ -706,7 +706,7 @@ pub const COMPILER_OPTIONS_OWN_INLINE_LIMIT: u32 = std::mem::offset_of!(Compiler
 pub const COMPILER_OPTIONS_ABORT_TRIALS: u32 = 1;
 /// The `own_inline_limit` that sets no limit, the default.
 pub const OWN_INLINE_NO_LIMIT: u32 = u32::MAX;
-/// The bits of the record's `passes`, by name: the `Passes` of `ragwort-common-compiler`, whose tests check them.
+/// The bits of the record's `passes`, by name: the `Passes` of `ragwort-compiler`, whose tests check them.
 pub const PASS_BITS: &[(&str, u32)] = &[
     ("cp0", 1),
     ("escapes", 1 << 1),
@@ -719,7 +719,7 @@ pub const PASS_BITS: &[(&str, u32)] = &[
     ("licm", 1 << 8),
     ("split", 1 << 9),
 ];
-/// The bits of the record's `cp0`, by name: the `Cp0Passes` of `ragwort-common-compiler`, whose tests check them.
+/// The bits of the record's `cp0`, by name: the `Cp0Passes` of `ragwort-compiler`, whose tests check them.
 pub const CP0_BITS: &[(&str, u32)] = &[
     ("inline", 1),
     ("wrappers", 1 << 1),
@@ -732,7 +732,7 @@ pub const CP0_BITS: &[(&str, u32)] = &[
     ("own", 1 << 8),
 ];
 
-/// The functions of the support module, which `ragwort-wasm-compiler` emits once for a runtime, in the order they sit in
+/// The functions of the support module, which `ragwort-compiler` emits once for a runtime, in the order they sit in
 /// the funcref table from the base that `gc_set_support` records. Each but [`Support::RunForms`] is a resume function:
 /// `(record: i32, value: i64) -> i64`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

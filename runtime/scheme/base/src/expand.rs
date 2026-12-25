@@ -7,11 +7,12 @@
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 
-use ragwort_common_front::module::{self, ModuleBuilder, Resolver, SpecError};
-use ragwort_common_front::steps::Step;
-use ragwort_common_front::structs::Declared;
-use ragwort_common_front::{BackendCompile, Core, Lambda, Place, Position, Prim, Var};
-use ragwort_common_expander::{CoreForm, Engine, Expand, Forms, Host};
+use ragwort_compiler::front::module::{self, ModuleBuilder, Resolver, SpecError};
+use ragwort_compiler::front::steps::Step;
+use ragwort_compiler::front::structs::Declared;
+use ragwort_compiler::Compiler;
+use ragwort_compiler::front::{Core, Lambda, Place, Position, Prim, Var};
+use crate::expander::{CoreForm, Engine, Expand, Forms, Host};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::{Symbol, Symbols};
@@ -23,7 +24,7 @@ use crate::scope::{Op, Scope};
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
-/// The tag of Scheme's macros. See [`ragwort_common_front::module::Export::transformer`].
+/// The tag of Scheme's macros. See [`ragwort_compiler::front::module::Export::transformer`].
 pub const LANGUAGE: u8 = 1;
 
 /// The forms that the expander handles directly.
@@ -202,7 +203,7 @@ const KEYWORDS: [(&str, Keyword); 64] = [
 ];
 
 /// What an identifier refers to, with this language's keywords.
-pub(crate) type Binding<'gc> = ragwort_common_expander::Binding<'gc, Keyword>;
+pub(crate) type Binding<'gc> = crate::expander::Binding<'gc, Keyword>;
 
 /// An item of a body: a variable definition or an expression. The items keep their source order.
 enum Item {
@@ -227,10 +228,10 @@ fn after_head(mut items: Vec<Stx>) -> Vec<Stx> {
     items
 }
 
-pub(crate) type Ex<'a, 'gc> = ragwort_common_expander::Ex<'a, 'gc, Expander<'a, 'gc>>;
+pub(crate) type Ex<'a, 'gc> = crate::expander::Ex<'a, 'gc, Expander<'a, 'gc>>;
 
 /// A call that the step driver runs for the expander.
-pub(crate) type Call<'a, 'gc> = ragwort_common_expander::Call<'a, 'gc, Expander<'a, 'gc>>;
+pub(crate) type Call<'a, 'gc> = crate::expander::Call<'a, 'gc, Expander<'a, 'gc>>;
 
 /// A form at the top level or in a body, classified by [`Expander::head`] after the macro uses at its head are expanded.
 enum Head {
@@ -338,17 +339,17 @@ impl<'a, 'gc> Host<'a, 'gc> for Expander<'a, 'gc> {
 impl<'a, 'gc> Expander<'a, 'gc> {
     /// Creates an expander for the Scheme files of the module named `name`. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
     /// module shadows the same name from an earlier one. Without implicit modules, the module starts with Scheme's forms and no procedure.
-    /// `backend` compiles the module's forms and makes the machine that runs its transformers.
+    /// `compiler` compiles the module's forms and runs its transformers.
     pub fn new(
         mc: &'a Mutation<'gc>,
         symbols: Symbols<'gc>,
         name: &str,
         printer: Option<&'static PrinterDef>,
         implicit: &[Gc<'gc, Module>],
-        backend: &'a dyn BackendCompile,
+        compiler: &'a Compiler<'a>,
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
-        let mut builder = ModuleBuilder::new(mc, symbols.intern_str(&strings, name)?, backend);
+        let mut builder = ModuleBuilder::new(mc, symbols.intern_str(&strings, name)?, compiler);
         builder.set_printer(printer);
         for &module in implicit {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;
@@ -871,8 +872,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::Define | Form::Require | Form::Provide | Form::Struct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
             (Form::Set, &[target, value]) if self.is_dot(target)? => {
-                let (object, names) = ragwort_common_expander::forms::dot_parts(self, target)?;
-                ragwort_common_expander::forms::set_dot(self, stx, object, names, value)
+                let (object, names) = crate::expander::forms::dot_parts(self, target)?;
+                crate::expander::forms::set_dot(self, stx, object, names, value)
             }
             (Form::Begin, &[_, ..]) => self.sequence(items[1..].to_vec()),
             (Form::Let, &[name, _, _, ..]) if self.is_id(name) => Ok(Step::Tail(Call::Expr(self.transform(Macro::NamedLet, stx)?))),

@@ -1,0 +1,30 @@
+[package]
+name = "ragwort-compiler"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bitflags = "2"
+ragwort-common-alloc = { path = "../common/alloc" }
+ragwort-common-types = { path = "../common/types" }
+ragwort-common-core = { path = "../common/core" }
+ragwort-common-intrinsics = { path = "../common/intrinsics" }
+ragwort-wasm-inline = { path = "../wasm/inline" }
+ragwort-wasm-layout = { path = "../wasm/layout" }
+wasm-encoder = { version = "0.264", default-features = false }
+
+# The tests run hand-assembled modules in wasmtime against the runtime asset (`assets/ragwort_wasm_gc.wasm`).
+[dev-dependencies]
+ragwort-wasm-gc = { path = "../wasm/gc" }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime"] }
+# Checks that each compiled module validates with exactly the baseline features (`docs/wasm-abi/module-and-memory.md`, section 1).
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features", "simd"] }
+
+[features]
+default = ["arena"]
+# Keeps each compile's trees in one arena, freed at once, rather than one allocation each.
+arena = ["ragwort-common-alloc/bumpalo"]
+
+[lints]
+workspace = true

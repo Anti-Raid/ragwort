@@ -229,14 +229,14 @@
 //! # How it is built
 //!
 //! The struct types are in [`ragwort_common_core::structs`]. The code a form defines is built by
-//! [`ragwort_common_front::structs`]. The form's type is
+//! [`ragwort_compiler::front::structs`]. The form's type is
 //! created once, when its module is expanded.
 
-use ragwort_common_front::module::{Field, ModuleError, StructDef};
-use ragwort_common_front::structs::{self, Declaration, Declared, Named, Supertype};
+use ragwort_compiler::front::module::{Field, ModuleError, StructDef};
+use ragwort_compiler::front::structs::{self, Declaration, Declared, Named, Supertype};
 use ragwort_common_core::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_common_expander::Expand;
-use ragwort_common_front::Core;
+use crate::expander::Expand;
+use ragwort_compiler::front::Core;
 use ragwort_common_types::gc::{OutOfMemory, Value};
 use ragwort_common_types::string::chars;
 use ragwort_common_types::syntax::SyntaxSpan;
@@ -480,7 +480,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             && self.is_id(head)
             && matches!(self.resolve(head)?, Binding::Keyword(crate::expand::Keyword::Macro(crate::expand::Macro::Or | crate::expand::Macro::And)))
         {
-            self.engine.warn(ragwort_common_front::module::WarningKind::CombinedPredicate, check);
+            self.engine.warn(ragwort_compiler::front::module::WarningKind::CombinedPredicate, check);
         }
         Ok(())
     }
@@ -613,7 +613,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             Some(meta) => {
                 let expanded = self.expand_now(meta)?;
                 let (_, kind) = self.engine.module.struct_def(declared.constructor()).expect("a declared type has its definition");
-                let set = Core::Intrinsic(ragwort_common_front::Prim::Intrinsic(ragwort_common_intrinsics::Intrinsic::SetStructMeta), vec![Core::Quote(kind), expanded], None);
+                let set = Core::Intrinsic(ragwort_compiler::front::Prim::Intrinsic(ragwort_common_intrinsics::Intrinsic::SetStructMeta), vec![Core::Quote(kind), expanded], None);
                 Some((self.engine.module.locals().fresh(), set))
             }
             None => None,

@@ -1,16 +1,16 @@
 # How Ragwort Works
 
-A concise map of Ragwort's 26-crate workspace: from source text (`.rg` Scheme) to Wasm running against a wasm runtime module with a generational GC. The bytecode VM was deleted on 2026-12-21.
+A concise map of Ragwort's 19-crate workspace: from source text (`.rg` Scheme) to Wasm running against a wasm runtime module with a generational GC. The bytecode VM was deleted on 2026-12-21.
 
 ## Pipeline Overview
 
 ```mermaid
 flowchart LR
     src["Source (.rg)"] --> read["Reader & Lexer<br/>(scheme/parser, scheme/reader)"]
-    read --> exp["Hygienic Expander<br/>(expander, scheme/base)"]
+    read --> exp["Hygienic Expander<br/>(scheme/base)"]
     exp --> core["Core AST"]
     core --> comp["Micropass Compiler (L1–L6)<br/>(compiler)"]
-    comp --> wc["Wasm code generator<br/>(wasm/compiler)"]
+    comp --> wc["Wasm code generator<br/>(compiler)"]
     wc --> rt["Wasm runtime & Segmented Stack<br/>(wasm/gc)"]
     rt --> gc["Word-Region Heap & GC<br/>(types, gc-region)"]
 ```
@@ -18,14 +18,14 @@ flowchart LR
 ## 1. Front Ends & Hygienic Macros
 
 - **Lexing & reading** (`runtime/scheme/parser`, `runtime/scheme/reader`): Reads S-expressions into syntax objects with byte spans (`SyntaxSession`), supporting `#!fold-case` and shared syntax spans. Datum labels (`#0=`) are refused, so a small text can't read as a huge value.
-- **Macro expansion** (`runtime/common/expander`, `runtime/scheme/base`):
+- **Macro expansion** (`runtime/scheme/base`, with the parts that no language is special to in `src/expander`):
   - Uses Racket-style **sets of scopes** for hygiene (`syntax-rules`, `syntax-case`, and cross-module macro hygiene).
   - Macro transformers are compiled and executed in the runtime *during* expansion under a fuel budget (`MACRO_FUEL`).
   - Scheme files (with `match`, structs, optional params) expand to the `Core` AST. A module can have several files, which make up one body (`runtime/scheme/base/src/load.rs`). Scheme's own libraries (`runtime/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr`, and a host's library calls its host functions with `rg/intr` too.
 
-## 2. The Micropass Compiler (`runtime/common/compiler`, `runtime/wasm/compiler`)
+## 2. The Micropass Compiler (`runtime/compiler`)
 
-A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifetime-branded IRs (`L1`–`L6`). Every pass after `lower` is **iterative** (explicit worklists instead of recursion) so deeply nested or inlined code cannot overflow the host stack. Passes 1–8 are shared (`runtime/common/compiler`); the wasm code generator (`runtime/wasm/compiler`) makes Wasm from `L5`. Passes 9–10 below made bytecode and were deleted with the VM.
+A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifetime-branded IRs (`L1`–`L6`). Every pass after `lower` is **iterative** (explicit worklists instead of recursion) so deeply nested or inlined code cannot overflow the host stack. Pass 1 is in `src/front`, passes 2–8 are in `src/passes`, and the code generator (`src/wasm`) makes Wasm from `L5`. Passes 9–10 below made bytecode and were deleted with the VM.
 
 1. **`lower` (`Core -> L1`)**: Validates core forms and lowers module variable references into slot primitives.
 2. **`letrec` (`L1 -> L2`)**: Waddell–Sarkar–Dybvig `letrec`/`letrec*` fixing into flat `Let` bindings and `Fix` SCCs.
@@ -38,7 +38,7 @@ A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifet
 9. **`select` (`L5 -> L6`)**: Chooses VM instructions, folds immediates (`AddImm`), numbers table and dot inline-cache hints (`TableRefHinted`, `DotRefHinted`; a dot hint place holds a table shape or a struct type and field index), and fuses test+branch (`BranchIntrinsic2`) and intrinsic+return (`TailCallIntrinsic`).
 10. **`allocate` & `emit` (`L6 -> Bytecode`)**: Assigns frame registers or spill slots, resolves parallel moves, and emits 8-byte `Op` instructions, constant pools, and line/inline-scope debug tables.
 
-Cross-module compilation (`runtime/common/front/src/module.rs`) records immutable exports and small inline templates in each module's `Interface`, allowing importing modules to inline across module boundaries.
+Cross-module compilation (`runtime/compiler/src/front/module.rs`) records immutable exports and small inline templates in each module's `Interface`, allowing importing modules to inline across module boundaries.
 
 ## 3. The Virtual Machine (deleted 2026-12-21)
 
@@ -63,9 +63,9 @@ This section describes the bytecode VM, which is gone. The wasm runtime (`runtim
 - **Numeric tower (`runtime/common/num`)**: Heap-agnostic fixnums, arbitrary-precision bigints, exact rationals, flonums, and exact/inexact complex numbers.
 - **Strings (`runtime/common/string`)**: Immutable UTF-8 strings with O(1) ASCII fast paths, Unicode case folding, and interning.
 
-## 6. Back Ends & Host Calls (`runtime/common/front`, `crates/wasm/*`)
+## 6. Compiling in the Runtime & Host Calls (`runtime/wasm/gc`, `crates/wasm/*`)
 
-- **Back end**: `BackendCompile` is what shared code calls while it compiles. The runtime compiles source itself (`gc_load_module`) with `ragwort-wasm-compiler`; the host generates no wasm.
+- **Compiling**: The runtime compiles source itself (`gc_load_module`) with the `Compiler` of `ragwort-compiler`, which asks the runtime to run macro transformers (`RuntimeAccess`). The host generates no wasm.
 - **Host calls**: The runtime and its compiler support functions of the host, which a host declares with `gc_set_hosts` (`docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9). A script calls one with `(rg/host name arg ...)`. The compiler trusts the flags `DISCARD` and `REORDER` of a declaration. In Rust, `HostFunctions::define` adds a host function, and `Runtime::start` takes the set. The function gets a `HostCall`, which reads the arguments where compiled code passed them, or pushes them and returns a `Host`. Its state arrives as an external argument, so one set serves every runtime. It can load and run code on any coroutine that is not running.
 - **Host values**: `ragwort::host` has three ways to name a value. A `GcRef` is a borrowed view that no later call can outlive, a `Slot` is a place on the runtime's stack, and a `Root` is an owned handle that keeps its value alive. `Host::push_external` gives a program an opaque external that stands for a value of the host, which lives until a full collection finds the external unreachable. Data that programs read is copied: `Host::push_shaped_table` makes a table of a `Shape`, whose keys the host makes once. Large or changing data stays on the host behind an external, and host functions read it.
 - **Async hosts**: A host call can yield to the host, which resumes the coroutine later, outside any host call. A host function does it with `Reply::HostYield` (`docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, 4.9).
@@ -78,7 +78,8 @@ Crates compiled into the runtime asset are in `runtime/`; crates that the embedd
 
 | Section | Crates |
 |---|---|
-| **Common** (`runtime/common/*`, `ragwort-common-*`) | `gc-region`, `alloc`, `derive`, `types`, `num`, `string`, `core`, `intrinsics`, `front`, `expander`, `compiler` |
-| **Wasm** (`runtime/wasm/*`, `ragwort-wasm-*`) | `compiler`, `layout`, `gc` (the runtime module), `inline` (fast paths); in `crates/wasm/*`: `engine`, `wasmtime` |
+| **Common** (`runtime/common/*`, `ragwort-common-*`) | `gc-region`, `alloc`, `derive`, `types`, `num`, `string`, `core`, `intrinsics` |
+| **Compiler** (`runtime/compiler`, `ragwort-compiler`) | one crate: `front`, `passes` and `wasm` are its modules |
+| **Wasm** (`runtime/wasm/*`, `ragwort-wasm-*`) | `layout`, `gc` (the runtime module), `inline` (fast paths); in `crates/wasm/*`: `engine`, `wasmtime` |
 | **Scheme** (`runtime/scheme/*`) | `parser`, `reader`, `base`, `printer` |
 | **Embedding** | `ragwort` (in `crates/wasm/ragwort`): the module `host`, with the sources of Scheme's libraries in `host::modules`; the embedding API is being redone on top of it |

@@ -49,7 +49,7 @@ A typed import takes no stores and no `Window` reads: the reply comes back as re
 
 For `ragwort.host_call`, compiled code
 
-stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host reads them in memory and writes the reply there, with no export call: on success it writes its reply to slot `base` and sets `Window.sp` past it. If slot `base` does not fit the segment, which only happens without arguments, the host calls `gc_stack_grow` before the call runs, while the arguments are below `sp`, since growing may collect. So compiled code reads `Window` again after the call. Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_common_front::Callable`):
+stores the arguments and raises `Window.sp` as for an intrinsic (4.8). The host reads them in memory and writes the reply there, with no export call: on success it writes its reply to slot `base` and sets `Window.sp` past it. If slot `base` does not fit the segment, which only happens without arguments, the host calls `gc_stack_grow` before the call runs, while the arguments are below `sp`, since growing may collect. So compiled code reads `Window` again after the call. Host calls are numbered across the host's libraries in order, as the compiler numbers them (`ragwort_compiler::front::Callable`):
 
 | Status | Name | The word, in slot `base` |
 | --- | --- | --- |

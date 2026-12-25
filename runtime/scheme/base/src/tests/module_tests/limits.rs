@@ -41,6 +41,15 @@ fn a_compile_stops_when_its_fuel_is_used_up() {
     assert_eq!(arena.load_with_fuel("(+ 1 2)", LOAD_FUEL), Ok(Ok("3".to_string())));
 }
 
+/// Each use of a macro takes the work of its transformer from the fuel of the load, also when every use ends.
+#[test]
+fn the_uses_of_a_macro_add_up_in_the_fuel_of_a_load() {
+    let mut arena = arena();
+    let macro_text = "(define-syntax slow (lambda (stx) (let loop ((n 20000)) (if (= n 0) #'1 (loop (- n 1)))))) ";
+    assert_eq!(arena.load_with_fuel(&format!("{macro_text}(slow)"), 1_000_000), Ok(Ok("1".to_string())));
+    assert_eq!(arena.load_with_fuel(&format!("{macro_text}{}", "(slow) ".repeat(100)), 1_000_000), Ok(Err(Fault::OutOfFuel)));
+}
+
 #[test]
 fn code_too_large_for_the_heap_does_not_compile() {
     let mut arena = arena_of(8 << 20);

@@ -29,7 +29,7 @@ fi
 #     RAGWORT_STRESS_EVERY=2 scripts/build-wasm-gc.sh --stress
 #     export RAGWORT_TEST_RUNTIME=$PWD/target/wasm-stress/ragwort_wasm_gc.stress.wasm
 #     cargo test -p ragwort-wasm-wasmtime --lib
-#     cargo test -p ragwort-wasm-compiler --lib codegen:: -- --skip allocations_make_compiled_code_pause_for_a_due_collection
+#     cargo test -p ragwort-compiler --lib codegen:: -- --skip allocations_make_compiled_code_pause_for_a_due_collection
 #
 # The compiler crate runs only its code generator tests: the hand-assembled convention tests hold values in Rust locals. The
 # skipped test checks that a step's allocations come due, which collections at every call never let happen.

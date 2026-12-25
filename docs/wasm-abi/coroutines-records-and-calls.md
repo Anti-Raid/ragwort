@@ -81,7 +81,7 @@ The runtime runs the intrinsics of `ragwort-common-intrinsics` for compiled code
 
 ### 4.15 Continuation records and the calling convention
 
-Compiled code keeps its continuation in **records** on the running segment, not on the Wasm stack. A call that may switch, capture, raise, pause or set a mark is a **continuation call**: the caller writes a record of its live values at `sp` and makes a tail call. A return is a tail call into the function that the top record names. So the Wasm stack never grows with the depth of the program, and a switch or a capture costs the same at any depth. `ragwort-wasm-compiler` emits every sequence below (`Convention`) and the support module. Every name in this section is a fact of the layout JSON (4.6).
+Compiled code keeps its continuation in **records** on the running segment, not on the Wasm stack. A call that may switch, capture, raise, pause or set a mark is a **continuation call**: the caller writes a record of its live values at `sp` and makes a tail call. A return is a tail call into the function that the top record names. So the Wasm stack never grows with the depth of the program, and a switch or a capture costs the same at any depth. `ragwort-compiler` emits every sequence below (`Convention`) and the support module. Every name in this section is a fact of the layout JSON (4.6).
 
 **Record layout.** A record starts at an 8-byte-aligned offset `R` from `base` and holds `record.header_slots` (3) header words, then its values from slot `record.header_slots`:
 

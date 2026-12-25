@@ -7,7 +7,7 @@ use ragwort_common_types::string::{self, Strings};
 use super::{OPTIONS, OptionsRecord, load_module};
 use crate::abi::{gc_collect, gc_init};
 use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERROR_SENTINEL, OK, last_error, with_arena_mut};
-use ragwort_wasm_compiler::{CompilerOptions, Cp0Passes, Passes};
+use ragwort_compiler::wasm::{CompilerOptions, Cp0Passes, Passes};
 use ragwort_wasm_layout::OWN_INLINE_NO_LIMIT;
 
 /// Makes a string of `text` in the arena.

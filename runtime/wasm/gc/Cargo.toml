@@ -13,10 +13,8 @@ ragwort-common-core = { path = "../../common/core" }
 ragwort-common-intrinsics = { path = "../../common/intrinsics" }
 # The runtime's own object types and the layout facts that the host and compiled code share.
 ragwort-wasm-layout = { path = "../layout" }
-# The code generator, which compiles the code that the runtime expands, and reads the program values it makes.
-ragwort-wasm-compiler = { path = "../compiler" }
-# The front end and the Scheme expander, which expand and compile modules inside the runtime. See `src/compile.rs`.
-ragwort-common-front = { path = "../../common/front", default-features = false, features = ["arena"] }
+# The compiler and the Scheme expander, which expand and compile modules inside the runtime. See `src/compile.rs`.
+ragwort-compiler = { path = "../../compiler", default-features = false, features = ["arena"] }
 ragwort-scheme = { path = "../../scheme/base", default-features = false, features = ["arena"] }
 # The printer of Scheme, written for compiled code: the arena's printer, and `gc_print` / `gc_render_error`. See `src/print.rs`.
 ragwort-printer-scheme = { path = "../../scheme/printer" }

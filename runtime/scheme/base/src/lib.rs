@@ -60,7 +60,7 @@
 //! [`load_with`] loads code as a module. The files of a module form one body. All top-level
 //! definitions are bound before any expression is expanded, so definitions can refer to each
 //! other in any order and across files. An [`Expander`] expands a module's Scheme files into a
-//! [`ModuleBuilder`](ragwort_common_front::module::ModuleBuilder). Other front ends can add to the
+//! [`ModuleBuilder`](ragwort_compiler::front::module::ModuleBuilder). Other front ends can add to the
 //! same builder, so a module can have files in more than one
 //! language. A name that is not a local variable, a definition or an import is an error. `(require spec ...)` and `(provide spec ...)` are allowed only at the top level.
 //!
@@ -91,6 +91,7 @@
 
 mod derived;
 mod expand;
+mod expander;
 mod formals;
 mod load;
 mod matching;
@@ -111,12 +112,12 @@ mod runtime;
 #[path = "tests/module_tests/modules.rs"]
 mod module_tests;
 
-use ragwort_common_front::CompileError;
+use ragwort_compiler::front::CompileError;
 use ragwort_reader_scheme::ReadError;
 use ragwort_common_types::gc::OutOfMemory;
 
-pub use ragwort_common_expander::{ExpandError, ExpandErrorKind};
-pub(crate) use ragwort_common_expander::{scope, tree};
+pub use crate::expander::{ExpandError, ExpandErrorKind};
+pub(crate) use crate::expander::{scope, tree};
 
 pub use crate::expand::{Expander, Top};
 pub use crate::load::{Located, Source, load_with};

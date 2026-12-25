@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::pair::Pairs;
+pub use ragwort_compiler::Called;
 
 use ragwort_wasm_layout::{
     HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
@@ -31,13 +32,6 @@ thread_local! {
 /// Returns whether an export runs compiled code through `ragwort.host_code`.
 pub(crate) fn running() -> bool {
     RUNNING.get() > 0
-}
-
-/// How a call of a procedure ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Called<'gc> {
-    Returned(Value<'gc>),
-    Raised(Value<'gc>),
 }
 
 /// How an operation of `ragwort.host_code` ended. The values are bits, as some of them outlive the mutation. A value is `VALUES`

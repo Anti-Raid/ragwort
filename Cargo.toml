@@ -2,6 +2,7 @@
 members = [
     "crates/wasm/*",
     "runtime/common/*",
+    "runtime/compiler",
     "runtime/wasm/*",
     "runtime/scheme/*",
 ]

@@ -629,18 +629,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ragwort-common-compiler"
-version = "0.1.0"
-dependencies = [
- "bitflags",
- "ragwort-common-alloc",
- "ragwort-common-core",
- "ragwort-common-front",
- "ragwort-common-intrinsics",
- "ragwort-common-types",
-]
-
-[[package]]
 name = "ragwort-common-core"
 version = "0.1.0"
 dependencies = [
@@ -655,27 +643,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "ragwort-common-expander"
-version = "0.1.0"
-dependencies = [
- "ragwort-common-core",
- "ragwort-common-front",
- "ragwort-common-intrinsics",
- "ragwort-common-types",
- "ragwort-reader-scheme",
-]
-
-[[package]]
-name = "ragwort-common-front"
-version = "0.1.0"
-dependencies = [
- "ragwort-common-alloc",
- "ragwort-common-core",
- "ragwort-common-intrinsics",
- "ragwort-common-types",
 ]
 
 [[package]]
@@ -710,6 +677,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ragwort-compiler"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "ragwort-common-alloc",
+ "ragwort-common-core",
+ "ragwort-common-intrinsics",
+ "ragwort-common-types",
+ "ragwort-wasm-gc",
+ "ragwort-wasm-inline",
+ "ragwort-wasm-layout",
+ "wasm-encoder",
+ "wasmparser",
+ "wasmtime",
+]
+
+[[package]]
 name = "ragwort-parser-scheme"
 version = "0.1.0"
 
@@ -738,31 +722,12 @@ version = "0.1.0"
 dependencies = [
  "ragwort",
  "ragwort-common-core",
- "ragwort-common-expander",
- "ragwort-common-front",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
+ "ragwort-compiler",
  "ragwort-reader-scheme",
  "ragwort-wasm-engine",
  "ragwort-wasm-wasmtime",
-]
-
-[[package]]
-name = "ragwort-wasm-compiler"
-version = "0.1.0"
-dependencies = [
- "ragwort-common-alloc",
- "ragwort-common-compiler",
- "ragwort-common-core",
- "ragwort-common-front",
- "ragwort-common-intrinsics",
- "ragwort-common-types",
- "ragwort-wasm-gc",
- "ragwort-wasm-inline",
- "ragwort-wasm-layout",
- "wasm-encoder",
- "wasmparser",
- "wasmtime",
 ]
 
 [[package]]
@@ -777,12 +742,11 @@ name = "ragwort-wasm-gc"
 version = "0.1.0"
 dependencies = [
  "ragwort-common-core",
- "ragwort-common-front",
  "ragwort-common-intrinsics",
  "ragwort-common-types",
+ "ragwort-compiler",
  "ragwort-printer-scheme",
  "ragwort-scheme",
- "ragwort-wasm-compiler",
  "ragwort-wasm-layout",
 ]
 

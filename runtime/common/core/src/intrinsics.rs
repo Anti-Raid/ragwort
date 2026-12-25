@@ -1,5 +1,5 @@
 //! The traits of an operation that the compiler may rely on. See [`Traits`]. The intrinsics themselves are in
-//! `ragwort-common-intrinsics`, and the machine operations are `MachineOp` of `ragwort-common-front`.
+//! `ragwort-common-intrinsics`, and the machine operations are `MachineOp` of `ragwort-compiler`.
 
 pub use crate::operands::{Operands, Rest};
 use crate::host::HostFlags;

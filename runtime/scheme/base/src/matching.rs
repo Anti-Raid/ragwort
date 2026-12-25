@@ -11,11 +11,11 @@
 
 use std::collections::HashMap;
 
-use ragwort_common_front::module::WarningKind;
+use ragwort_compiler::front::module::WarningKind;
 use ragwort_common_types::gc::Gc;
 use ragwort_common_core::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_common_core::structs::Structs;
-use ragwort_common_front::steps::{self, Step as Next};
+use ragwort_compiler::front::steps::{self, Step as Next};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;

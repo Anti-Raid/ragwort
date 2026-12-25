@@ -1,5 +1,5 @@
 use ragwort_common_core::{ExpectedArity, Fault};
-use ragwort_common_front::module;
+use ragwort_compiler::front::module;
 use ragwort::host::{LoadProblem, Raised, Root};
 
 use super::*;
@@ -69,7 +69,7 @@ fn load_failure(failure: &LoadProblem) -> Error {
     if let Some(kind) = arity_error(problem) {
         return Error::Expand(ExpandError { kind, start, end });
     }
-    let jump = CompileError::Jump { label: ragwort_common_front::Var(0), start, end };
+    let jump = CompileError::Jump { label: ragwort_compiler::front::Var(0), start, end };
     if jump.to_string() == problem {
         return Error::Compile(jump);
     }

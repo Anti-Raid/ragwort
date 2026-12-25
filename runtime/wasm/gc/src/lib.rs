@@ -703,7 +703,7 @@ static SUPPORT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 /// The host instantiates these bytes, so it needs no code generator of its own.
 fn support_bytes() -> &'static [u8] {
-    SUPPORT.get_or_init(ragwort_wasm_compiler::support::SupportModule::bytes)
+    SUPPORT.get_or_init(ragwort_compiler::wasm::support::SupportModule::bytes)
 }
 
 /// Returns the byte address of the support module's bytes (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15).

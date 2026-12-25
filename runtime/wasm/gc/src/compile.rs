@@ -1,18 +1,17 @@
 //! In-runtime Scheme expansion and compilation: expands and compiles modules inside the Wasm GC arena, running
 //! phase-1 compile-time code and macro transformers through [`crate::calls`] (`ragwort.host_code`).
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::Cell;
 
 use ragwort_common_core::equal::PER_FUEL;
-use ragwort_common_core::kind::Kind;
 use ragwort_common_core::module::Modules;
 use ragwort_common_core::failure::Failure;
 use ragwort_common_core::objects::{Condition, Module};
 use ragwort_common_core::host::{HostDef, HostFlags};
-use ragwort_common_core::{ExpectedArity, Fault, Outcome, Runner};
-use ragwort_common_front::module::{Import, Resolver};
-use ragwort_common_front::{BackendCompile, Callable, CompileError, Compiled, Lowered, ir, module};
+use ragwort_common_core::{ExpectedArity, Fault};
+use ragwort_compiler::front::module::{Import, Resolver};
+use ragwort_compiler::front::{Callable, CompileError};
+use ragwort_compiler::{Compiler, RuntimeAccess};
 use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Str, Strings};
@@ -21,14 +20,14 @@ use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{Vector, Vectors};
 use ragwort_scheme::{Error, Source, load_with};
-use ragwort_wasm_compiler::codegen::{Builder, ProgramValue, SharedModule, code_cell, compile_form, fill_code_cell};
-use ragwort_wasm_compiler::{CompilerOptions, Cp0Passes, Passes, Pipeline};
+use ragwort_compiler::wasm::codegen::ProgramValue;
+use ragwort_compiler::wasm::{CompilerOptions, Cp0Passes, Passes};
 
 use crate::calls::{Called, call, link, load, released};
 use crate::coroutines::records::forms_procedure;
 use crate::{
-    ERR_INVALID_ARG, ERR_NEEDS_COLLECTION, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, LOADS, SMALL, WasmCaseClosure,
-    WasmClosure, WasmContinuation, code, report_u64, room, set_last_error, with_arena_mut,
+    ERR_INVALID_ARG, ERR_NEEDS_COLLECTION, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, LOADS, SMALL,
+    code, report_u64, room, set_last_error, with_arena_mut,
 };
 
 thread_local! {
@@ -264,223 +263,52 @@ fn position_of(hosts: &[&[HostDef]], name: &str) -> u32 {
     position
 }
 
-/// The most bytes of code that the open module of a load holds outside the arena. Past them, the module is finished and the
-/// next form starts a new one, so a large load keeps a bounded part of its code outside the arena and the rest in the arena.
-const OPEN_MODULE_BYTES: usize = 256 << 10;
-
-/// A [`BackendCompile`] that compiles forms into live [`ProgramValue`]s in the runtime's own arena, and runs
-/// compile-time expressions and macro transformers through `ragwort.host_code`.
-///
-/// The forms that it compiles go into one module, the **open module**, until code must run, the module grows past 256 KiB
-/// of code or it has no room for a form's imports: then the module is finished and the next form starts a new one. So the runtime forms of a load share
-/// a few modules, while compile-time code, which runs as soon as it is compiled, finishes the module it is in. See
-/// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
-pub struct LiveBackend {
-    open: Rc<RefCell<OpenModule>>,
-    options: CompilerOptions,
-}
-
-impl LiveBackend {
-    /// Returns a back end with no open module.
-    pub fn new() -> LiveBackend {
-        Self::with_options(CompilerOptions::DEFAULT)
-    }
-
-    /// Returns a back end with no open module, which compiles with `options`.
-    pub fn with_options(options: CompilerOptions) -> LiveBackend {
-        LiveBackend { open: Rc::new(RefCell::new(OpenModule { builder: Builder::new(), cell: None, charged: 0 })), options }
-    }
-
-    /// Finishes the open module, if it has forms, so every program value that this back end made has its bytes.
-    pub fn finish<'gc>(&self, mc: &Mutation<'gc>) -> Result<(), CompileError> {
-        let Ok(mut open) = self.open.try_borrow_mut() else { return Err(CompileError::InvalidIrFound("a nested compile in a load")) };
-        open.finish(mc)
-    }
-
-    /// Refunds what the open module still has charged, for a load that ends without finishing it.
-    fn release(&self, mc: &Mutation<'_>) {
-        if let Ok(mut open) = self.open.try_borrow_mut() {
-            open.refund(mc);
-        }
-    }
-}
-
-/// Refunds the charge of a back end's open module when a load's compile ends, however it ends.
+/// Refunds the charge of a compiler's open module when a load's compile ends, however it ends.
 struct ReleaseOpen<'a, 'gc> {
-    backend: &'a LiveBackend,
+    compiler: &'a Compiler<'a>,
     mc: &'a Mutation<'gc>,
 }
 
 impl Drop for ReleaseOpen<'_, '_> {
     fn drop(&mut self) {
-        self.backend.release(self.mc);
+        self.compiler.release(self.mc);
     }
 }
 
-impl Default for LiveBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// The compiler's access to this runtime. It runs compile-time thunks (`ProgramValue` via `host_code(LOAD)`) and macro
+/// transformers (closures via `host_code(ENTER)`).
+struct Access;
 
-/// The module that the forms compiled since the last one was finished share.
-struct OpenModule {
-    builder: Builder,
-    /// The bits of the code cell that the forms' program values hold, or `None` before the first form. Raw bits are safe here
-    /// because a compile runs inside [`released`], where nothing collects, and [`load_module`] finishes the module before
-    /// that mutation ends.
-    cell: Option<u64>,
-    /// The bytes of the builder charged against the arena's outside limit, refunded once the module is written into the arena.
-    charged: usize,
-}
-
-impl OpenModule {
-    /// Charges what the builder holds beyond what is charged already.
-    fn charge(&mut self, mc: &Mutation<'_>) -> Result<(), CompileError> {
-        let held = self.builder.held_bytes();
-        if held > self.charged {
-            mc.charge_outside(held - self.charged).map_err(|_| CompileError::OutOfMemory)?;
-            self.charged = held;
-        }
-        Ok(())
-    }
-
-    /// Refunds the whole charge.
-    fn refund(&mut self, mc: &Mutation<'_>) {
-        mc.refund_outside(self.charged);
-        self.charged = 0;
-    }
-
-}
-
-impl<'gc> SharedModule<'gc> for OpenModule {
-    fn builder(&mut self) -> &mut Builder {
-        &mut self.builder
-    }
-
-    fn cell(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, CompileError> {
-        if let Some(bits) = self.cell {
-            return Ok(Value::from_bits(bits));
-        }
-        let cell = code_cell(mc)?;
-        self.cell = Some(cell.to_bits());
-        Ok(cell)
-    }
-
-    fn finish(&mut self, mc: &Mutation<'gc>) -> Result<(), CompileError> {
-        let Some(cell) = self.cell.take() else { return Ok(()) };
-        let builder = std::mem::replace(&mut self.builder, Builder::new());
-        let linked = builder.finish();
-        // The bytes move into the arena, which charges them as it allocates.
-        self.refund(mc);
-        fill_code_cell(mc, Value::from_bits(cell), &linked.bytes, linked.table_size)
-    }
-}
-
-impl BackendCompile for LiveBackend {
-    fn compile<'id, 'gc>(
-        &self,
-        mc: &Mutation<'gc>,
-        _module: Option<Gc<'gc, Module>>,
-        form: Lowered<'id, 'gc>,
-        names: &mut ir::Origins<'gc>,
-        unit: Option<&module::Unit<'_, 'gc>>,
-    ) -> Result<Compiled<'gc>, CompileError> {
-        let Ok(mut open) = self.open.try_borrow_mut() else { return Err(CompileError::InvalidIrFound("a nested compile in a load")) };
-        let pipeline = Pipeline { backend: self, options: self.options };
-        let compiled = compile_form(mc, pipeline, form, names, unit, Some(&mut *open))?;
-        open.charge(mc)?;
-        if open.builder.code_bytes() >= OPEN_MODULE_BYTES {
-            open.finish(mc)?;
-        }
-        Ok(compiled)
-    }
-
-    fn runner(&self, _segment: usize, fuel: u64) -> Box<dyn Runner> {
-        Box::new(LiveRunner { fuel, pending: None, open: Rc::clone(&self.open) })
-    }
-
-    fn is_transformer<'gc>(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-        value.downcast::<WasmClosure>(mc).is_some()
-            || value.downcast::<WasmCaseClosure>(mc).is_some()
-            || value.downcast::<WasmContinuation>(mc).is_some()
-    }
-
-    /// The constants of a template are items of the program vector of the form that made the procedure, where
-    /// [`compile_form`] put them after the form's own constants.
-    fn template_pool<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
-        crate::coroutines::records::debug::program_of(mc, procedure)
-    }
-
-
-    fn object_kinds(&self) -> &'static [Kind] {
-        &crate::KINDS
-    }
-}
-
-/// Pending call stored in [`LiveRunner`] between [`Runner::start`] and [`Runner::run`].
-///
-/// Safe to store as raw value bits because [`LiveRunner`] only runs inside [`released`], where the arena holds a
-/// nested mutation open and never collects.
-struct Pending {
-    procedure: u64,
-    args: Vec<u64>,
-}
-
-/// Runs compile-time thunks (`ProgramValue` via `host_code(LOAD)`) and macro transformers (closures via
-/// `host_code(ENTER)`) inside the Wasm runtime.
-struct LiveRunner {
-    fuel: u64,
-    pending: Option<Pending>,
-    /// The open module of the back end that made the runner, which a thunk in it finishes before it runs.
-    open: Rc<RefCell<OpenModule>>,
-}
-
-impl Runner for LiveRunner {
-    fn start<'gc>(&mut self, _mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<(), Fault> {
-        self.pending = Some(Pending {
-            procedure: procedure.to_bits(),
-            args: args.iter().map(|v| v.to_bits()).collect(),
-        });
-        Ok(())
-    }
-
-    fn run<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Outcome<'gc>, Fault> {
-        let pending = self.pending.take().ok_or(Fault::NotPending)?;
-        let procedure = Value::from_bits(pending.procedure);
-        let limit = self.fuel.saturating_mul(PER_FUEL);
-        let outer = mc.begin_work(limit);
-        let ran = if let Some(program) = ProgramValue::of(mc, procedure) {
-            if program.bytes(mc).is_none() {
-                let Ok(mut open) = self.open.try_borrow_mut() else { return Err(Fault::Malformed) };
-                open.finish(mc).map_err(|_| Fault::OutOfMemory)?;
-            }
-            let symbols = Symbols::of_arena(mc)?;
-            let name = symbols.intern_str(&Strings::new(mc), "<compile>")?;
-            let empty = Modules(mc).make(name, &[])?;
+impl Access {
+    /// Runs `procedure` with `args`. Fails with a runtime status.
+    fn call<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>]) -> Result<Called<'gc>, i32> {
+        if ProgramValue::of(mc, procedure).is_some() {
+            let symbols = Symbols::of_arena(mc).map_err(code)?;
+            let name = symbols.intern_str(&Strings::new(mc), "<compile>").map_err(code)?;
+            let empty = Modules(mc).make(name, &[]).map_err(code)?;
             load(mc, procedure, Value::object(mc, empty))
         } else {
-            let args: Vec<Value<'gc>> = pending.args.into_iter().map(Value::from_bits).collect();
-            let list = Pairs::new(mc).list(&args)?;
+            let list = Pairs::new(mc).list(args).map_err(code)?;
             call(mc, procedure, list)
-        };
-        let spent = mc.end_work(outer);
-        self.fuel = self.fuel.saturating_sub(spent.div_ceil(PER_FUEL));
-        match ran {
-            Ok(Called::Returned(value)) => Ok(Outcome::Done(value)),
-            Ok(Called::Raised(raised)) => Ok(Outcome::Raised(raised)),
-            Err(ERR_OUT_OF_WORK) => Err(Fault::OutOfFuel),
-            Err(ERR_OUT_OF_MEMORY) => Err(Fault::OutOfMemory),
-            Err(_) => Err(Fault::Malformed),
         }
     }
+}
 
-    fn fuel(&self) -> u64 {
-        self.fuel
+impl RuntimeAccess for Access {
+    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
+        let outer = mc.begin_work(fuel.saturating_mul(PER_FUEL));
+        let ran = Self::call(mc, procedure, args);
+        let spent = mc.end_work(outer);
+        *fuel = fuel.saturating_sub(spent.div_ceil(PER_FUEL));
+        ran.map_err(|status| match status {
+            ERR_OUT_OF_WORK => Fault::OutOfFuel,
+            ERR_OUT_OF_MEMORY => Fault::OutOfMemory,
+            _ => Fault::Malformed,
+        })
     }
 
-    fn set_fuel(&mut self, fuel: u64) {
-        self.fuel = fuel;
+    fn program_of<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
+        crate::coroutines::records::debug::program_of(mc, procedure)
     }
 }
 
@@ -601,9 +429,9 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         let inline_own = options.inlines_own();
         let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit, inline_own };
         let mut resolver = TableResolver(libraries);
-        let backend = LiveBackend::with_options(options);
-        let _release = ReleaseOpen { backend: &backend, mc };
-        let loaded = match load_with(mc, symbols, &src, &mut resolver, &backend) {
+        let compiler = Compiler::new(&Access, options);
+        let _release = ReleaseOpen { compiler: &compiler, mc };
+        let loaded = match load_with(mc, symbols, &src, &mut resolver, &compiler) {
             Ok(loaded) => loaded,
             Err(failed) => {
                 let status = load_error_status(&failed.error);
@@ -616,7 +444,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
             }
         };
         // The last runtime forms are still in the open module, which must be finished before they can run.
-        if let Err(error) = backend.finish(mc) {
+        if let Err(error) = compiler.finish(mc) {
             return Err(load_error_status(&Error::Compile(error)));
         }
         let mut warnings = Vec::with_capacity(loaded.warnings.len());
