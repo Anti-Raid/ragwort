@@ -207,8 +207,6 @@ exports! {
     Init = "gc_init" (I32, I32) -> I32;
     SupportModule = "gc_support_module" () -> I32;
     SupportModuleLen = "gc_support_module_len" () -> I32;
-    BeginStep = "gc_begin_step" () -> I32;
-    EndStep = "gc_end_step" () -> I32;
     Collect = "gc_collect" () -> I32;
     LastErrorAddr = "gc_last_error_addr" () -> I32;
     LayoutStamp = "gc_layout_stamp" () -> I64;
@@ -216,7 +214,7 @@ exports! {
     WorkAddr = "gc_work_addr" () -> I32;
     RootWindow = "gc_root_window" () -> I32;
     GrowRoots = "gc_grow_roots" (I32) -> I32;
-    CollectInStep = "gc_collect_in_step" () -> I32;
+    MaybeCollect = "gc_maybe_collect" () -> I32;
     StackWindow = "gc_stack_window" () -> I32;
     AllocWindow = "gc_alloc_window" () -> I32;
     MarkingAddr = "gc_marking_addr" () -> I32;

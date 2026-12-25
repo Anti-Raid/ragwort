@@ -221,23 +221,19 @@ impl Externals {
 }
 
 impl BaseHost<'_> {
-    /// Returns a new external with the number `number`, of the host's kind `kind`. The number is an index if `kind` has the bit
-    /// `EXTERNAL_INDEXED`: the caller must have made room for its bit with `gc_grow_external_marks`. May collect. The external is not
-    /// rooted: see [`BaseHost::call_value`].
-    pub fn make_external(&mut self, kind: u32, number: u32) -> Result<GcRef<'_>, Fault> {
-        if !self.has_room::<objects::External>(self.view()?, 0)? {
-            return self.call_value(Export::MakeExternal, &[u64::from(kind), u64::from(number)]);
-        }
-        if kind & EXTERNAL_INDEXED != 0 {
-            let window = self.view_record::<records::ExternalMarks>()?;
-            if number >= window.len() {
-                return Err(Fault::OutOfRange);
+    /// Pushes a new external with the number `number`, of the host's kind `kind`, and returns its slot. May collect.
+    ///
+    /// The number is an index if `kind` has the bit `EXTERNAL_INDEXED`: the caller must have made room for its bit with
+    /// `gc_grow_external_marks`.
+    pub fn push_external(&mut self, kind: u32, number: u32) -> Result<Slot, Fault> {
+        let mut stack = self.stack()?;
+        if let Some(made) = stack.push_object::<objects::External>([kind, number], &[], &[])? {
+            if kind & EXTERNAL_INDEXED != 0 {
+                stack.mark_external(number)?;
             }
-            let address = u64::from(window.base()) + u64::from(number / 8);
-            let bits = *self.view()?.from(address)?.first().ok_or(Fault::Malformed)?;
-            self.write(address as u32, &[bits | 1 << (number % 8)])?;
+            return Ok(made);
         }
-        self.allocate::<objects::External>([kind, number], &[], &[])
+        self.call_push(Export::MakeExternal, &[u64::from(kind), u64::from(number)])
     }
 }
 
@@ -282,15 +278,7 @@ impl Host<'_> {
     pub fn push_external_sized<T: Clone + 'static>(&mut self, value: T, size: Size) -> Result<Slot, Fault> {
         let list = self.state.externals();
         let index = list.reserve(&mut self.base, size)?;
-        let made = match self.base.make_external(EXTERNAL_INDEXED, index) {
-            Ok(made) => Ok(made.word()),
-            Err(fault) => Err(fault),
-        };
-        let pushed = match made {
-            Ok(word) => self.base.push_args(&[word]),
-            Err(fault) => Err(fault),
-        };
-        match pushed {
+        match self.base.push_external(EXTERNAL_INDEXED, index) {
             Ok(slot) => {
                 list.held.borrow_mut().fill(Entry { value: Box::new(value), size });
                 Ok(slot)
@@ -317,8 +305,7 @@ impl Host<'_> {
         if kind >= EXTERNAL_INDEXED {
             return Err(Fault::OutOfRange);
         }
-        let made = self.base.make_external(kind, number)?.word();
-        self.base.push_args(&[made])
+        self.base.push_external(kind, number)
     }
 
     /// Returns the kind and the number of an external that [`Host::push_external_id`] made. Fails with [`Fault::WrongType`] for any
@@ -331,7 +318,7 @@ impl Host<'_> {
         Ok((external.kind(), external.number()))
     }
 
-    /// Drops the values whose externals the runtime has collected. Each new [`Step`](crate::host::Step) does this too.
+    /// Drops the values whose externals the runtime has collected. [`Runtime::host`](crate::host::Runtime::host) does this too.
     pub fn clear_externals(&mut self) -> Result<(), Fault> {
         self.state.externals().clear(&mut self.base)
     }

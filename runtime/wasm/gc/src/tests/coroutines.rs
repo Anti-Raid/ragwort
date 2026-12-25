@@ -84,11 +84,10 @@ fn support(which: Support) -> u32 {
     SUPPORT + which as u32
 }
 
-/// Starts a step of a new arena of `limit` bytes with `roots` host roots, with the support module at [`SUPPORT`].
+/// Starts a new arena of `limit` bytes with `roots` host roots, with the support module at [`SUPPORT`].
 fn start(limit: u32, roots: u32) {
     assert_eq!(gc_init(limit, roots), OK);
     assert_eq!(gc_set_support(SUPPORT), OK);
-    assert_eq!(gc_begin_step(), OK);
 }
 
 /// Writes a record at slot `at` that returns into function `resume`: its header, then `values`.
@@ -194,9 +193,7 @@ fn a_coroutine_keeps_its_frames_across_a_collection() {
     assert_eq!(gc_coroutine_suspend(fix(6)), 0);
     assert_eq!((gc_coroutine_current(), value()), (no, fix(6)));
     assert_eq!((sp(), slot(1)), (2, fix(2)));
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(sp(), 2);
 
     assert_eq!(gc_coroutine_resume(co, fix(9)), 32);
@@ -206,7 +203,6 @@ fn a_coroutine_keeps_its_frames_across_a_collection() {
     assert_eq!(gc_coroutine_finish(fix(10)), 0);
     assert_eq!(coroutine_state(co), CORO_DEAD);
     assert_eq!((gc_coroutine_current(), sp(), value()), (no, 2, fix(10)));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -248,7 +244,6 @@ fn a_suspended_coroutine_goes_back_to_the_coroutine_that_resumed_it() {
     assert_eq!(gc_error_kind(value()), kind("not-pending"));
     assert_eq!((coroutine_state(inner), coroutine_state(outer)), (CORO_FAILED, CORO_FAILED));
     assert_eq!((gc_coroutine_current(), frame(), resume_of(0)), (no, 0, support(Support::RaiseToHost)));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -277,7 +272,6 @@ fn a_switch_goes_back_to_its_resumer_and_keeps_the_marks_and_winders_of_each() {
     assert_eq!(gc_coroutine_suspend(no), 0);
     assert_eq!(gc_coroutine_resume(outer, no), 8);
     assert_eq!((marks(), winders()), (fix(3), fix(4)));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -306,18 +300,15 @@ fn the_main_program_and_bad_frames_cannot_be_suspended() {
     set_sp(5);
     assert_eq!(gc_coroutine_suspend(fix(1)), 0);
     assert_eq!(coroutine_state(co), CORO_SUSPENDED);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn a_coroutine_needs_the_support_module() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     crate::coroutines::records::forget_support();
     assert_eq!(gc_make_coroutine(Value::FALSE.to_bits(), 0), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -338,12 +329,9 @@ fn growing_moves_the_frames_to_a_larger_segment() {
     }
     assert_eq!(slot(1), RecordKind::Start.size_word(START_RECORD_SLOTS));
     assert_eq!(gc_coroutine_suspend(fix(0)), 0);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_coroutine_resume(co, fix(0)), 0);
     assert_eq!((sp(), len(), slot(7)), (8, 16, fix(7)));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -360,7 +348,6 @@ fn growing_never_collects_inside_a_step() {
     assert_eq!(gc_car(held), fix(7));
     set_sp(0);
     stress_collections(false);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -374,12 +361,9 @@ fn a_collection_clears_the_slots_above_sp() {
     set_slot(5, gc_cons(fix(7), fix(8)));
     set_sp(5);
     assert_eq!(gc_coroutine_suspend(fix(0)), 0);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_coroutine_resume(co, fix(0)), 0);
     assert_eq!(slot(5), Value::VOID.to_bits());
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -388,26 +372,21 @@ fn a_young_value_on_an_old_segment_survives_a_minor_collection() {
     start(4 << 20, 1);
     let co = gc_make_coroutine(Value::FALSE.to_bits(), 16);
     set_root(0, co);
-    assert_eq!(gc_end_step(), OK);
     // The coroutine and its segment are old now.
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_coroutine_resume(root(0), fix(0)), 0);
     set_slot(4, 0);
     set_slot(5, gc_cons(fix(5), fix(6)));
     set_sp(6);
     assert_eq!(gc_coroutine_suspend(fix(0)), 0);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect_minor(), OK);
     // Garbage that would reuse a freed pair's words.
-    assert_eq!(gc_begin_step(), OK);
     for _ in 0..1000 {
         gc_cons(fix(0), fix(0));
     }
     assert_eq!(gc_coroutine_resume(root(0), fix(0)), 0);
     assert_eq!(gc_car(slot(5)), fix(5));
     assert_eq!(gc_cdr(slot(5)), fix(6));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -450,9 +429,7 @@ fn parent_of(at: usize) -> usize {
 }
 
 fn collect_between_steps() {
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect_evacuating(), OK);
-    assert_eq!(gc_begin_step(), OK);
 }
 
 #[test]
@@ -479,14 +456,11 @@ fn has_segment(co: u64) -> bool {
     })
 }
 
-/// Returns the bytes in use after a full collection between steps, without the pages that it freed.
+/// Returns the bytes in use after a full collection, without the pages that it freed.
 fn used_after_collection() -> usize {
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert_eq!(gc_trim(), OK);
-    let used = gc_used_bytes() as usize;
-    assert_eq!(gc_begin_step(), OK);
-    used
+    gc_used_bytes() as usize
 }
 
 #[test]
@@ -552,11 +526,10 @@ fn a_minor_collection_frees_what_an_ended_coroutine_had_on_its_stack() {
     set_frame(4 * SLOT);
     set_sp(8);
     // The collection leaves the runtime's stack on the segment, with 8 slots in use.
-    assert_eq!((gc_end_step(), gc_collect(), gc_begin_step()), (OK, OK, OK));
+    assert_eq!(gc_collect(), OK);
     assert_eq!(gc_coroutine_current(), root(0));
     set_unseen_slot(7, gc_make_external(INDEXED, 5));
     assert_eq!(gc_coroutine_finish(fix(2)), 0);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect_minor(), OK);
     assert!(!with_arena_mut(true, |rt| rt.arena.is_index_marked(5)));
 }
@@ -740,7 +713,6 @@ fn an_escape_continuation_is_refused_after_its_call_returned() {
     // A throw to what is no continuation raises.
     assert_eq!(gc_throw(fix(3), fix(4)), 0);
     assert_eq!(gc_error_kind(value()), kind("not-procedure"));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -771,7 +743,6 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
     assert_eq!(finalizers_of(co), Value::NULL.to_bits());
     // Nothing is left to unwind: the record below is a call whose parent is not below it.
     assert_eq!(gc_unwind_run(), -ERR_OUT_OF_BOUNDS);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -824,7 +795,6 @@ fn closing_a_waiting_chain_calls_the_finalizers_of_each_coroutine() {
     }
     // The close returns into the record that was on top.
     assert_eq!((at, value()), (0, Value::VOID.to_bits()));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -875,7 +845,6 @@ fn a_host_call_with_an_unknown_status_ends_the_run() {
 #[test]
 fn a_collection_inside_a_step_keeps_the_values_below_sp() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     // Compiled code stored a young pair in its frame before it called the allocator.
     let kept = gc_cons(fix(7), fix(8));
     set_slot(0, kept);
@@ -890,24 +859,19 @@ fn a_collection_inside_a_step_keeps_the_values_below_sp() {
     assert_eq!(slot(0), kept);
     assert_eq!(gc_car(kept), fix(7));
     set_sp(0);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn frames_written_since_the_last_settle_survive_a_collection_between_steps() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     // The main program unwound one frame that holds a young pair.
     set_slot(0, gc_cons(fix(7), fix(8)));
     set_sp(1);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(sp(), 1);
     assert_eq!(gc_car(slot(0)), fix(7));
     set_sp(0);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -940,7 +904,6 @@ fn a_switch_moves_its_values_and_charges_for_each() {
         }
         assert_eq!(gc_coroutine_suspend(fix(1)), 0);
         assert_eq!(sp(), main, "the resumer's stack is as it was");
-        assert_eq!(gc_end_step(), OK);
         gc_reset();
         spent
     }

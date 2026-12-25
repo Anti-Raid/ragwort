@@ -98,7 +98,7 @@ pub fn raise_site(program: u64, item: u32) -> i32 {
     })
 }
 
-/// Forgets sites that no raise took. A step's start calls this, as the entries may move between steps.
+/// Forgets sites that no raise took. The start of a run calls this, as the entries may move between runs.
 pub(crate) fn forget_raise_site() {
     RAISE_SITES.with(|sites| sites.borrow_mut().clear());
 }

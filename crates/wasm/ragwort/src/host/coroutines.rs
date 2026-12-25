@@ -33,7 +33,7 @@ pub enum Resumed {
 #[derive(Debug)]
 pub struct Raised {
     pub value: Root,
-    /// The calls that led to the raise, in the runtime's own form: see [`Host::traceback`]. `None` for an error object, which holds
+    /// The calls that led to the raise, in the runtime's own form: see [`Host::push_traceback`]. `None` for an error object, which holds
     /// its own.
     pub trace: Option<Root>,
 }
@@ -231,8 +231,7 @@ impl Host<'_> {
 
     /// Calls `export`, which runs compiled code and returns a list of how that ended and the values. Leaves the list on the stack.
     fn run(&mut self, export: Export, args: &[u64]) -> Result<Resumed, Fault> {
-        let ended = self.base.call_value(export, args)?.word();
-        let ended = self.base.push_args(&[ended])?;
+        let ended = self.base.call_push(export, args)?;
         let ended = self.base.view_cells::<objects::Pair>(ended)?.ok_or(Fault::Malformed)?;
         let how = ended.head().word().bits();
         let values = ended.tail();

@@ -51,11 +51,11 @@ Each region function reads the program vector from its root slot when it starts,
 | `0 ..< functions` | Each procedure's entry, type `calls[params]` (4.15, 4.16). A closure of procedure `f` names slot `f`. The program's body is slot `root`, a procedure of no arguments. |
 | `functions ..< table_size` | A resume function for each region, type `resume`. Its record holds the region function's parameters from slot `record.header_slots`. |
 
-**Pause points.** Each region charges its work when it starts, and a region with a loop charges at every iteration, at the loop's head. A charge that would leave less than `Window.pause_at` pauses as in 4.15: it writes a record of the region's parameters, whose resume function reloads them and goes on in the region. So a loop never runs a slice past its allowance, and its values move with the segment at a collection between steps. Running out of the whole allowance or of memory stays fatal.
+**Pause points.** Each region charges its work when it starts, and a region with a loop charges at every iteration, at the loop's head. A charge that would leave less than `Window.pause_at` pauses as in 4.15: it writes a record of the region's parameters, whose resume function reloads them and goes on in the region. So a loop never runs a slice past its allowance, and its values move with the segment at a collection between runs. Running out of the whole allowance or of memory stays fatal.
 
 **Fuel.** Each charge is one unit of fuel, `PER_FUEL` (1024) units of work, as the VM charges one for a call or a jump. A charge never fails on its own: it pauses. So a host that set `pause_at` to `0` for the allowance's last slice treats a pause there as the allowance's end, unless `Window.pause_at` is `pause_now`. It calls `gc_unwind_run` and fails the run with `OutOfFuel`.
 
-**Collections inside steps.** A collection inside a step (4.2) does not see Wasm locals. So before a call that may collect, compiled code stores the values that are live after the call at `sp` and raises `Window.sp` past them. After the call it lowers `Window.sp` by as many slots, reading it again, as the call may have moved the segment. Nothing moves inside a step, so the locals stay valid and are not read back. If the segment has no room, the code calls `gc_stack_grow` first; if that fails, it raises as a failed call would. Values that come from constants need no slot: they are immediates, or items of the program vector, which a root holds.
+**Collections during a run.** A collection during a run (4.2) does not see Wasm locals. So before a call that may collect, compiled code stores the values that are live after the call at `sp` and raises `Window.sp` past them. After the call it lowers `Window.sp` by as many slots, reading it again, as the call may have moved the segment. Nothing moves during a run, so the locals stay valid and are not read back. If the segment has no room, the code calls `gc_stack_grow` first; if that fails, it raises as a failed call would. Values that come from constants need no slot: they are immediates, or items of the program vector, which a root holds.
 
 The code stores values only where a call may collect, and only on that call's path:
 
@@ -68,7 +68,7 @@ The code stores values only where a call may collect, and only on that call's pa
 
 A call stop stores nothing more: its record already holds the values live after it, and the host keeps the arguments of a host call (4.17). Exports that never collect, such as `gc_stack_grow`, `gc_capture`, `gc_set_mark`, `gc_call_target` and the reads, need nothing.
 
-Inline allocations bump the allocation window without asking the collector, so they can use up the step's allocation allowance before any call collects. An allocating export that finds the allowance used (`step_due`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host collects at the boundary, where objects may also move. `gc_begin_step` sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
+Inline allocations bump the allocation window without asking the collector, so they can use up the allocation allowance before any call collects. An allocating export that finds the allowance used (`step_due`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host calls `gc_maybe_collect`. That sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
 
 The loader keeps what it holds between its export calls as any host does: the program vector in a root slot, and each value that it makes and still needs after a later allocating call on the current stack (4.4).
 
@@ -101,7 +101,7 @@ An export of the runtime holds the runtime while it runs, so compiled code that 
 
 The host goes on with `continue_run` after each pause (4.15). If the code returned or yielded `VALUES`, the host writes `VALUES`, leaves the values where they are, from `sp` up, and calls no export before it returns. The runtime reads them there.
 
-To call a procedure from inside its mutation, the runtime makes a coroutine of it and asks for operation `0`. It takes the first value that the procedure returned, or `#<void>` if there is none. A procedure that yields there makes the call fail with `ERR_INVALID_ARG`. The host cannot end the step at a pause, so it calls `gc_collect_in_step` there first: the collector's work that the end of a step would do (a minor collection, a slice of a major cycle, or a full collection once the budget is due), which moves nothing, keeps the stacks and the roots, and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as the `gc_run_*` exports below do; in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, so the values that the export holds stay where they are. What needs the arena alone (`gc_begin_step`, `gc_end_step`, the collections, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
+To call a procedure from inside its mutation, the runtime makes a coroutine of it and asks for operation `0`. It takes the first value that the procedure returned, or `#<void>` if there is none. A procedure that yields there makes the call fail with `ERR_INVALID_ARG`. At a pause, the host calls `gc_maybe_collect` first: the collector's work that is due (a minor collection, a slice of a major cycle, or a full collection once the budget is due). It moves nothing here, keeps the stacks and the roots, and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as the `gc_run_*` exports below do; in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, so the values that the export holds stay where they are. What needs the arena alone (`gc_collect`, `gc_collect_minor`, `gc_collect_slice`, `gc_collect_evacuating`, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
 
 `gc_call` (5.14) is such an export. It is for hosts and tests: an expander inside the runtime runs its transformers the same way.
 
@@ -165,7 +165,7 @@ It reads, expands and compiles the module into the runtime's own arena, then has
 - **Reading, expanding and compiling** run with the runtime released, as 4.19 says: the runtime is busy, and nothing collects. The
   expander runs macro transformers and `for-syntax` code as compiled code in that state.
 - **Linking the forms** happens from outside that mutation. The exports that the host calls run as at the top level,
-  so they collect when the step's room runs short (4.2). The module and the forms stay in a frame that a root of the runtime holds
+  so they collect when room runs short (4.2). The module and the forms stay in a frame that a root of the runtime holds
   until the load returns. The host keeps what it holds itself, such as the `libraries` table, on the current stack or in a root slot as at
   any export call.
 
@@ -190,8 +190,8 @@ is not a table or `#f`, or `implicit` is not a proper list of `Module`s or `#f`;
 while reading, expanding or compiling, or when the host cancels a run of compile-time code at a pause (4.3); and with `ERR_OUT_OF_MEMORY` when the arena does or a form is
 too large to compile.
 
-Running out of memory fails the step (4.1), so after `ERR_OUT_OF_MEMORY` the host ends the step and goes on in a new one. The
-collection at the step's end frees what the failed load made, and the runtime loads again as before.
+After `ERR_OUT_OF_MEMORY` the next run or load starts with a full collection (4.1). It frees what the failed load made, and the
+runtime loads again as before.
 
 **Running the forms.** `procedure` takes no arguments. It runs the forms in order, and returns what the last one returned, or `#<void>`
 if there are none. The host calls it as any procedure, on the main coroutine or on another one (4.19), where a form may yield and the

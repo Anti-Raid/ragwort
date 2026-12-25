@@ -26,8 +26,7 @@ fn counted(number: usize, dropped: &Rc<Cell<usize>>) -> Rc<Counted> {
 
 /// Pushes an external of a new value, and keeps it in a root.
 fn keep(runtime: &mut Runtime<Wasmtime>, number: usize, dropped: &Rc<Cell<usize>>) -> Root {
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     let slot = host.push_external(counted(number, dropped)).unwrap();
     host.root_slot(slot).unwrap()
 }
@@ -35,8 +34,7 @@ fn keep(runtime: &mut Runtime<Wasmtime>, number: usize, dropped: &Rc<Cell<usize>
 #[test]
 fn an_external_gives_its_value_back() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     let value = Rc::new(String::from("ada"));
     let slot = host.push_external(Rc::clone(&value)).unwrap();
     assert!(Rc::ptr_eq(&host.read_external::<Rc<String>>(slot).unwrap(), &value));
@@ -50,8 +48,7 @@ fn an_external_gives_its_value_back() {
 #[test]
 fn an_external_id_holds_a_kind_and_a_number() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     for (kind, number) in [(0, 0), (1, 0), (7, 12), ((1 << 14) - 1, u32::MAX)] {
         let slot = host.push_external_id(kind, number).unwrap();
         assert_eq!(host.read_external_id(slot), Ok((kind, number)));
@@ -70,13 +67,17 @@ fn a_collection_drops_the_values_that_nothing_names() {
     let dropped = Rc::new(Cell::new(0));
     let mut runtime = runtime(4 << 20);
     let mut roots = Vec::new();
+    let mut odd = Vec::new();
     for number in 0..200 {
         let root = keep(&mut runtime, number, &dropped);
         if number % 2 == 0 {
             roots.push(root);
+        } else {
+            odd.push(root);
         }
     }
     assert_eq!(runtime.externals(), 200);
+    drop(odd);
     runtime.collect().unwrap();
     assert_eq!((dropped.get(), runtime.externals()), (100, 100));
     // New values take the free indexes, and the old ones stay where they are.
@@ -86,8 +87,7 @@ fn a_collection_drops_the_values_that_nothing_names() {
     runtime.collect().unwrap();
     assert_eq!((dropped.get(), runtime.externals()), (100, 200));
     {
-        let mut step = runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = runtime.host().unwrap();
         for (position, root) in roots.iter().enumerate() {
             let expected = if position < 100 {
                 2 * position
@@ -103,20 +103,19 @@ fn a_collection_drops_the_values_that_nothing_names() {
     assert_eq!((dropped.get(), runtime.externals()), (300, 0));
 }
 
-/// A collection that a program causes tells the host nothing, so the host looks when a step begins.
+/// A collection that a program causes tells the host nothing, so [`Runtime::host`] looks.
 #[test]
-fn a_new_step_drops_the_values_that_a_collection_freed() {
+fn a_new_host_drops_the_values_that_a_collection_freed() {
     let dropped = Rc::new(Cell::new(0));
     let mut runtime = runtime(4 << 20);
     {
-        let mut step = runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = runtime.host().unwrap();
         let slot = host.push_external(counted(1, &dropped)).unwrap();
         host.base_mut().pop_to(slot).unwrap();
         host.base_mut().call_status(Export::Collect, &[]).unwrap();
     }
     assert_eq!((dropped.get(), runtime.externals()), (0, 1));
-    drop(runtime.step().unwrap());
+    runtime.host().unwrap();
     assert_eq!((dropped.get(), runtime.externals()), (1, 0));
 }
 
@@ -125,12 +124,12 @@ fn a_new_step_drops_the_values_that_a_collection_freed() {
 fn the_first_value_after_a_collection_stays() {
     let mut runtime = runtime(4 << 20);
     runtime.collect().unwrap();
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
-    // The external after this pair is written in linear memory: a new step may have no room there yet.
+    let mut host = runtime.host().unwrap();
+    // The external after this pair is written in linear memory: after a collection there may be no room yet.
     let void = host.push_void().unwrap();
     host.push_cons(void, void).unwrap();
-    assert!(host.base().has_room::<objects::External>(host.base().view().unwrap(), 0).unwrap());
+    let window = host.base().view_record::<records::Alloc>().unwrap();
+    assert!(window.cursor() < window.end());
     let slot = host.push_external(Rc::new(5_u8)).unwrap();
     host.clear_externals().unwrap();
     assert_eq!(*host.read_external::<Rc<u8>>(slot).unwrap(), 5);
@@ -143,22 +142,19 @@ fn forgotten_externals_are_collected_without_being_asked() {
     let mut runtime = runtime(8 << 20);
     let mut most = 0;
     for number in 0..200_000 {
-        let mut step = runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = runtime.host().unwrap();
         host.push_external(counted(number, &dropped)).unwrap();
-        drop(step);
         most = most.max(runtime.externals());
     }
     assert!(most < 20_000, "{most} externals at once");
 }
 
-/// The same within one step, where only pushes give the collector a chance.
+/// The same with one `Host`, where only pushes give the collector a chance.
 #[test]
 fn a_size_in_the_heap_is_freed_to_make_room() {
     let dropped = Rc::new(Cell::new(0));
     let mut runtime = runtime(8 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     host.set_fuel(FUEL).unwrap();
     for number in 0..100 {
         let slot = host.push_external_sized(counted(number, &dropped), Size::Heap(1 << 20)).unwrap();
@@ -186,8 +182,7 @@ fn a_size_in_the_heap_is_freed_to_make_room() {
 #[test]
 fn a_paced_size_may_pass_the_limit() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     for _ in 0..10 {
         host.push_external_sized(Rc::new(0_u8), Size::Paced(100 << 20)).unwrap();
     }
@@ -218,8 +213,7 @@ const HANDLERS: &str = "
 fn a_host_calls_a_provided_procedure_with_arguments() {
     let mut loader = Loader::scheme(16 << 20);
     let module = loader.add("handlers", HANDLERS);
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     host.set_fuel(FUEL).unwrap();
     assert_eq!(host.push_provided(&module, "missing").unwrap(), None);
     let own = host.new_coroutine().unwrap();
@@ -252,8 +246,7 @@ fn a_program_holds_an_external_of_the_host() {
     let mut loader = Loader::scheme(16 << 20);
     let module = loader.add("handlers", HANDLERS);
     {
-        let mut step = loader.runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = loader.runtime.host().unwrap();
         host.set_fuel(FUEL).unwrap();
         let main = host.main_coroutine().unwrap();
         let keep = host.push_provided(&module, "keep!").unwrap().unwrap();
@@ -267,8 +260,7 @@ fn a_program_holds_an_external_of_the_host() {
     }
     loader.runtime.collect().unwrap();
     assert_eq!(dropped.get(), 0);
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     let kept = host.push_provided(&module, "kept").unwrap().unwrap();
     assert_eq!(host.read_external::<Rc<Counted>>(kept).unwrap().number, 5);
 }
@@ -283,7 +275,7 @@ fn prepend(host: &mut Host<'_>, head: Slot, list: Slot) -> Result<(), Fault> {
 }
 
 /// Between a full collection and the end of the next one, a bit that is not set says nothing: the collector may not have come to
-/// the external yet. The stress runtime runs whole collections inside a step, so there no collection marks between two calls.
+/// the external yet. The stress runtime runs whole collections, so there no collection marks between two calls.
 #[test]
 fn a_collection_that_marks_drops_no_value() {
     if std::env::var_os("RAGWORT_TEST_RUNTIME").is_some() {
@@ -300,8 +292,7 @@ fn a_collection_that_marks_drops_no_value() {
     let dropped = Rc::new(Cell::new(0));
     let mut loader = Loader::scheme(32 << 20);
     let module = loader.add("churn", source);
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     host.set_fuel(FUEL).unwrap();
     let main = host.main_coroutine().unwrap();
     let churn = host.push_provided(&module, "churn").unwrap().unwrap();
@@ -343,7 +334,7 @@ fn tokens(functions: &mut HostFunctions) {
     functions.define("token", Arity::Exactly(1), stack(token));
 }
 
-/// Externals that die young are dropped by minor collections, both inside a step and between steps. No full collection runs: that
+/// Externals that die young are dropped by minor collections, both inside a run and between runs. No full collection runs: that
 /// would drop the old external that nothing names any more. The stress runtime runs full ones all the time.
 #[test]
 fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
@@ -361,8 +352,7 @@ fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
     loader.runtime.collect().unwrap();
     drop(root);
     {
-        let mut step = loader.runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = loader.runtime.host().unwrap();
         host.set_fuel(FUEL).unwrap();
         let main = host.main_coroutine().unwrap();
         let churn = host.push_provided(&module, "churn").unwrap().unwrap();
@@ -370,11 +360,10 @@ fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
         assert!(matches!(host.run_in_coroutine(&main, churn, &args).unwrap(), Resumed::Returned(_)));
     }
     let inside = young.get();
-    assert!(inside > 60_000, "{inside} of 100,000 values were dropped inside the step");
+    assert!(inside > 60_000, "{inside} of 100,000 values were dropped inside the run");
     let mut most = 0;
     for _ in 0..1_000 {
-        let mut step = loader.runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = loader.runtime.host().unwrap();
         for _ in 0..100 {
             let slot = host.push_external(counted(1, &young)).unwrap();
             host.base_mut().pop_to(slot).unwrap();
@@ -382,7 +371,7 @@ fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
         most = most.max(host.state.externals().live());
     }
     let between = young.get() - inside;
-    assert!(between > 60_000 && most < 40_000, "{between} of 100,000 values were dropped between steps, {most} were there at once");
+    assert!(between > 60_000 && most < 40_000, "{between} of 100,000 values were dropped between runs, {most} were there at once");
     if std::env::var_os("RAGWORT_TEST_RUNTIME").is_none() {
         assert_eq!(old.get(), 0, "a full collection ran");
     }
@@ -394,8 +383,7 @@ fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
 #[test]
 fn a_push_that_fails_takes_its_report_back() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     // The first one makes the room for the marks.
     host.push_external(Rc::new(0_u8)).unwrap();
     let void = host.push_void().unwrap();
@@ -418,8 +406,7 @@ fn an_external_made_while_a_collection_marks_keeps_its_index() {
     let dropped = Rc::new(Cell::new(0));
     let mut runtime = runtime(16 << 20);
     {
-        let mut step = runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = runtime.host().unwrap();
         // Live data, so that a cycle takes several slices.
         let mut list = host.push_void().unwrap();
         for _ in 0..100_000 {
@@ -429,22 +416,21 @@ fn an_external_made_while_a_collection_marks_keeps_its_index() {
             list = host.base_mut().push_args(&[word]).unwrap();
         }
         let root = host.root_slot(list).unwrap();
-        drop(step);
         let mut roots = vec![root];
         let mut marked = 0;
         for number in 0..400 {
-            let mut step = runtime.step().unwrap();
-            let mut host = step.host().unwrap();
+            let mut host = runtime.host().unwrap();
             marked += usize::from(host.base().marking().unwrap());
             // The size makes cycles start.
             let slot = host.push_external_sized(counted(number, &dropped), Size::Paced(1 << 20)).unwrap();
             roots.push(host.root_slot(slot).unwrap());
         }
-        assert!(marked > 10, "{marked} externals were made while a collection marked");
+        if std::env::var_os("RAGWORT_TEST_RUNTIME").is_none() {
+            assert!(marked > 10, "{marked} externals were made while a collection marked");
+        }
         runtime.collect().unwrap();
         assert_eq!((dropped.get(), runtime.externals()), (0, 400));
-        let mut step = runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = runtime.host().unwrap();
         for (number, root) in roots[1..].iter().enumerate() {
             let slot = host.push_root(root).unwrap();
             assert_eq!(host.read_external::<Rc<Counted>>(slot).unwrap().number, number);
@@ -456,16 +442,17 @@ fn an_external_made_while_a_collection_marks_keeps_its_index() {
 #[test]
 fn an_external_takes_one_word() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     let host = host.base_mut();
+    // The window may be empty after a collection.
+    host.call_push(Export::MakeExternal, &[5, 6]).unwrap();
     let before = host.view_record::<records::Alloc>().unwrap();
     let (cursor, end, young) = (before.cursor(), before.end(), before.young());
     assert!(end - cursor >= 2, "the window has no room");
-    let ours = host.make_external(5, 6).unwrap().word();
-    let theirs = host.call_value(Export::MakeExternal, &[5, 6]).unwrap().word();
+    let ours = host.push_external(5, 6).unwrap();
+    let theirs = host.call_push(Export::MakeExternal, &[5, 6]).unwrap();
     for made in [ours, theirs] {
-        let external = host.value(made).unwrap().view_cells::<objects::External>().unwrap().unwrap();
+        let external = host.view_cells::<objects::External>(made).unwrap().unwrap();
         assert_eq!((external.kind(), external.number()), (5, 6));
     }
     let after = host.view_record::<records::Alloc>().unwrap();

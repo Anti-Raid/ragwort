@@ -4,14 +4,14 @@
 use std::fmt;
 
 use ragwort_wasm_engine::layout::{
-    ALLOC_CURSOR, ALLOC_YOUNG, ERROR_SENTINEL, FIXNUM_MASK, INDEX_SHIFT, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT,
-    INLINE_STRING_TAG, LENGTH_SHIFT, PAGE, RECORD_WORDS, STARTS_OFFSET, STATUS_BUSY, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
-    STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_COUNT, WINDOW_PAUSE_AT, WINDOW_SP,
+    ERROR_SENTINEL, FIXNUM_MASK, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT, INLINE_STRING_TAG, STATUS_BUSY, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
+    STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_COUNT, WINDOW_PAUSE_AT,
 };
 use ragwort_wasm_engine::{Access, Export, Trap, TrapKind};
 
 use crate::host::Fault;
 use super::record::{FixedRecord, InlineRecord, RecordView, records};
+use super::stack::{Stack, Window};
 use super::view::{Cells, GcRef, InlineObj, MemoryView};
 
 #[cfg(test)]
@@ -46,6 +46,11 @@ impl Word {
 
     pub const fn bits(self) -> u64 {
         u64::from_le_bytes(self.0)
+    }
+
+    /// Returns the bytes of the value as linear memory holds them.
+    pub const fn bytes(self) -> [u8; 8] {
+        self.0
     }
 
     /// Returns the integer `number`. It is no object, so it needs no root.
@@ -103,7 +108,7 @@ impl Slot {
     }
 }
 
-/// Zero-based index of a root slot. The value in a root slot lives across steps, until another value replaces it.
+/// Zero-based index of a root slot. The value in a root slot lives until another value replaces it.
 ///
 /// See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.11.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -128,11 +133,11 @@ pub struct Addresses {
     pub external_marks: u32,
     pub compiler_options: u32,
     pub scratch_window: u32,
-    marking: u32,
-    page_records: u32,
+    pub marking: u32,
+    pub page_records: u32,
     work: u32,
     last_error: u32,
-    heap_base: u32,
+    pub heap_base: u32,
 }
 
 impl Addresses {
@@ -153,55 +158,16 @@ impl Addresses {
         })
     }
 
-    /// The addresses of a runtime that only allocates.
+    /// The addresses of a runtime that only allocates and pushes.
     #[cfg(test)]
-    pub(crate) fn for_tests(alloc_window: u32, marking: u32, page_records: u32, heap_base: u32) -> Self {
-        Self { stack_window: 0, alloc_window, root_window: 0, external_marks: 0, compiler_options: 0, scratch_window: 0, marking, page_records, work: 0, last_error: 0, heap_base }
+    pub(crate) fn for_tests(stack_window: u32, alloc_window: u32, marking: u32, page_records: u32, heap_base: u32) -> Self {
+        Self { stack_window, alloc_window, root_window: 0, external_marks: 0, compiler_options: 0, scratch_window: 0, marking, page_records, work: 0, last_error: 0, heap_base }
     }
 
     fn ask(access: &mut dyn Access, export: Export) -> Result<u32, Fault> {
         let mut results = [0];
         access.call(export, &[], &mut results).map_err(BaseHost::trapped)?;
         Ok(results[0] as u32)
-    }
-}
-
-/// Byte-address bounds of the active coroutine's stack segment (`base <= sp <= end`).
-#[derive(Clone, Copy, Debug)]
-struct Window {
-    base: u32,
-    end: u32,
-    sp: u32,
-}
-
-impl Window {
-    /// Reads the current stack window. Re-read on every stack operation because calls may grow or switch stacks.
-    #[inline]
-    fn read(view: MemoryView<'_>, addresses: &Addresses) -> Result<Self, Fault> {
-        let record = RecordView::<records::Window>::read(view, addresses.stack_window)?;
-        let window = Self { base: record.base(), end: record.end(), sp: record.sp() };
-        if window.base > window.sp || window.sp > window.end || !(window.sp - window.base).is_multiple_of(8) {
-            return Err(Fault::Malformed);
-        }
-        Ok(window)
-    }
-
-    /// Makes `sp` the top of the current stack.
-    #[inline]
-    fn set_sp(memory: &mut [u8], sp: u32, addresses: &Addresses) -> Result<(), Fault> {
-        BaseHost::store(memory, u64::from(addresses.stack_window) + u64::from(WINDOW_SP), &sp.to_le_bytes())
-    }
-
-    /// Number of occupied 8-byte slots below `sp`.
-    #[inline]
-    fn used(self) -> u32 {
-        (self.sp - self.base) / 8
-    }
-
-    /// Number of free 8-byte slots available above `sp`.
-    #[inline]
-    fn free(self) -> u32 {
-        (self.end - self.sp) / 8
     }
 }
 
@@ -216,7 +182,7 @@ impl Window {
 ///
 /// fn stale(host: &mut BaseHost<'_>) -> Result<(), Fault> {
 ///     let value = host.slot(Slot::new(0))?;
-///     host.call(Export::CollectInStep, &[])?;
+///     host.call(Export::MaybeCollect, &[])?;
 ///     let _bits = value.word();
 ///     Ok(())
 /// }
@@ -232,7 +198,7 @@ impl Window {
 ///     let word = host.slot(Slot::new(0))?.word();
 ///     let kept = host.stack_top()?;
 ///     host.push_args(&[word])?;
-///     host.call(Export::CollectInStep, &[])?;
+///     host.call(Export::MaybeCollect, &[])?;
 ///     let _bits = host.slot(kept)?.word();
 ///     host.pop_args(1)
 /// }
@@ -282,28 +248,25 @@ impl<'a> BaseHost<'a> {
     /// Grows the stack segment if needed (without collecting). Fails with [`Fault::OutOfMemory`] without modifying the
     /// stack if growth exceeds the arena budget.
     pub fn push_args(&mut self, words: &[Word]) -> Result<Slot, Fault> {
-        let count = u32::try_from(words.len()).map_err(|_| Fault::OutOfMemory)?;
-        if let Some(first) = self.push_in_segment(words, count)? {
+        if let Some(first) = self.stack()?.push(words)? {
             return Ok(first);
         }
+        let count = u32::try_from(words.len()).map_err(|_| Fault::OutOfMemory)?;
         self.call_status(Export::StackGrow, &[u64::from(count)])?;
-        self.push_in_segment(words, count)?.ok_or(Fault::Malformed)
+        self.stack()?.push(words)?.ok_or(Fault::Malformed)
     }
 
-    /// Pushes the `count` words of `words`, or returns `None` and changes nothing if the stack segment has no room for them.
-    fn push_in_segment(&mut self, words: &[Word], count: u32) -> Result<Option<Slot>, Fault> {
-        let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let window = Window::read(MemoryView::new(memory, self.addresses.heap_base), self.addresses)?;
-        if window.free() < count {
-            return Ok(None);
-        }
-        let start = window.sp as usize;
-        let slots = memory.get_mut(start..start + 8 * words.len()).ok_or(Fault::Malformed)?;
-        for (slot, word) in slots.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-            *slot = word.0;
-        }
-        Window::set_sp(memory, window.sp + 8 * count, self.addresses)?;
-        Ok(Some(Slot(window.used())))
+    /// Pushes copies of the values at `slots` in order, and returns the slot of the first one. Otherwise like [`BaseHost::push_args`].
+    pub fn push_slots(&mut self, slots: &[Slot]) -> Result<Slot, Fault> {
+        let mut words = vec![Word::from_u32(0); slots.len()];
+        self.read_slots(slots, &mut words)?;
+        self.push_args(&words)
+    }
+
+    /// Looks memory up once for an operation on the stack that may read several values and push a new object.
+    #[inline]
+    pub fn stack(&mut self) -> Result<Stack<'_>, Fault> {
+        Stack::new(self.access.memory_mut().map_err(Self::trapped)?, self.addresses)
     }
 
     /// Pushes the value words `args` of a call and spends `work` units of work. Returns the slot of the first one. Looks memory up once.
@@ -409,10 +372,7 @@ impl<'a> BaseHost<'a> {
     pub fn slot(&self, slot: Slot) -> Result<GcRef<'_>, Fault> {
         let view = self.view()?;
         let window = Window::read(view, self.addresses)?;
-        if slot.0 >= window.used() {
-            return Err(Fault::OutOfRange);
-        }
-        Ok(GcRef::new(Word::from_bits(view.word(u64::from(window.base) + 8 * u64::from(slot.0))?), view))
+        Ok(GcRef::new(window.word(view, slot)?, view))
     }
 
     /// Copies the values at `slots` to `words`, which must be as long. Looks memory up once, unlike a [`BaseHost::slot`] for each.
@@ -420,15 +380,7 @@ impl<'a> BaseHost<'a> {
     /// Fails with [`Fault::OutOfRange`] if one of `slots` is at or above `stack_top`.
     pub fn read_slots(&self, slots: &[Slot], words: &mut [Word]) -> Result<(), Fault> {
         let view = self.view()?;
-        let window = Window::read(view, self.addresses)?;
-        let used = window.used();
-        for (slot, word) in slots.iter().zip(words) {
-            if slot.0 >= used {
-                return Err(Fault::OutOfRange);
-            }
-            *word = Word::from_bits(view.word(u64::from(window.base) + 8 * u64::from(slot.0))?);
-        }
-        Ok(())
+        Window::read(view, self.addresses)?.words(view, slots, words)
     }
 
     /// Returns the number of root slots.
@@ -500,6 +452,13 @@ impl<'a> BaseHost<'a> {
             return Err(Self::failed(self.last_status()?));
         }
         self.value(Word::from_bits(bits))
+    }
+
+    /// Calls a value-returning `export`, as [`BaseHost::call_value`] does, and pushes the value. Returns its slot.
+    pub fn call_push(&mut self, export: Export, args: &[u64]) -> Result<Slot, Fault> {
+        let value = self.call_value(export, args)?.word();
+        // A push never collects, so the value is still there.
+        self.push_args(&[value])
     }
 
     /// Returns the coroutine that stands for the main program. May collect.
@@ -631,75 +590,9 @@ impl<'a> BaseHost<'a> {
         Ok(GcRef::new(word, self.view()?))
     }
 
-    /// Returns whether [`BaseHost::allocate`] can make a `T` with `items` items. It cannot while a major collection marks, or if the
-    /// allocation window has no room: the caller then calls the export that makes a `T`.
-    ///
-    /// `memory` must be the current [`BaseHost::view`] of this host.
-    pub fn has_room<T: InlineObj>(&self, memory: MemoryView<'_>, items: usize) -> Result<bool, Fault> {
-        Ok(Self::room::<T>(memory, self.addresses, items)?.is_some())
-    }
-
     /// Returns whether a major collection marks.
     pub fn marking(&self) -> Result<bool, Fault> {
-        Self::marks(self.view()?, self.addresses)
-    }
-
-    fn marks(memory: MemoryView<'_>, addresses: &Addresses) -> Result<bool, Fault> {
-        Ok(memory.word(u64::from(addresses.marking))? != 0)
-    }
-
-    /// Returns the allocation window, and the cursor after a new `T` with `items` items, if there is room for one.
-    fn room<'h, T: InlineObj>(
-        memory: MemoryView<'h>, addresses: &Addresses, items: usize,
-    ) -> Result<Option<(RecordView<'h, records::Alloc>, u32)>, Fault> {
-        let [ty, ..] = T::TYPES else { return Ok(None) };
-        if Self::marks(memory, addresses)? {
-            return Ok(None);
-        }
-        let window = RecordView::<records::Alloc>::read(memory, addresses.alloc_window)?;
-        let items = u32::try_from(items).map_err(|_| Fault::Malformed)?;
-        let size = items.checked_add(ty.items_offset / 8).ok_or(Fault::Malformed)?;
-        let next = window.cursor().checked_add(size).ok_or(Fault::Malformed)?;
-        if next > window.end() {
-            return Ok(None);
-        }
-        Ok(Some((window, next)))
-    }
-
-    /// Allocates a `T` with `header`, `fields` and `items` from the bump window, without calling the runtime. Fails with
-    /// [`Fault::Malformed`], and changes nothing, if [`BaseHost::has_room`] is false. The object is not rooted. See
-    /// `docs/wasm-abi/layout-barrier-and-inline-reads.md`, "Inline bump-pointer allocation".
-    ///
-    /// `T` must be one of the types that the document lists, with no more items than it allows, and `header` and `fields` must be what
-    /// the runtime would store.
-    pub fn allocate<T: InlineObj>(&mut self, header: T::Header, fields: &T::Fields, items: &[Word]) -> Result<GcRef<'_>, Fault> {
-        let [ty, ..] = T::TYPES else { return Err(Fault::Malformed) };
-        let fields = fields.as_ref().as_flattened();
-        let memory = self.access.memory_mut().map_err(Self::trapped)?;
-        let view = MemoryView::new(memory, self.addresses.heap_base);
-        let (window, next) = Self::room::<T>(view, self.addresses, items.len())?.ok_or(Fault::Malformed)?;
-        let at = window.cursor();
-        let young = window.young().wrapping_add((next - at) * 8);
-        let index = u64::from(at);
-        let starts_word = index / PAGE * RECORD_WORDS + STARTS_OFFSET + index % PAGE / 64;
-        let starts_address = u64::from(self.addresses.page_records) + 8 * starts_word;
-        let starts = view.word(starts_address)? | 1 << (index % 64);
-
-        // The object lies in free memory, and the other addresses were read above. So a write that fails leaves the heap whole.
-        let object = u64::from(self.addresses.heap_base) + 8 * index;
-        let window_address = u64::from(self.addresses.alloc_window);
-        Self::store(memory, object + 8, fields)?;
-        let mut address = object + u64::from(ty.items_offset);
-        for item in items {
-            Self::store(memory, address, &item.0)?;
-            address += 8;
-        }
-        let header = u64::from(ty.number) | (items.len() as u64) << LENGTH_SHIFT | T::header_bits(header);
-        Self::store(memory, object, &header.to_le_bytes())?;
-        Self::store(memory, starts_address, &starts.to_le_bytes())?;
-        Self::store(memory, window_address + u64::from(ALLOC_YOUNG), &young.to_le_bytes())?;
-        Self::store(memory, window_address + u64::from(ALLOC_CURSOR), &next.to_le_bytes())?;
-        Ok(GcRef::new(Word::from_bits(index << INDEX_SHIFT | ty.reference_bits()), MemoryView::new(memory, self.addresses.heap_base)))
+        Stack::marking(self.view()?, self.addresses)
     }
 
     /// Writes `bytes` to `memory` at `address`.

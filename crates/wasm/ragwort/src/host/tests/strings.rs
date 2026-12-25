@@ -23,8 +23,7 @@ fn texts() -> Vec<String> {
 #[test]
 fn a_string_of_any_length_keeps_its_text() {
     let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     for text in texts() {
         let slot = host.push_string(&text).expect("room");
@@ -53,8 +52,7 @@ fn a_string_of_any_length_keeps_its_text() {
 #[test]
 fn several_texts_become_strings_in_order() {
     let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let all = texts();
     let mut long = Vec::new();
@@ -94,8 +92,7 @@ fn several_texts_become_strings_in_order() {
 #[test]
 fn strings_that_cannot_be_made_leave_the_stack_alone() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let kept = host.push_string("a text before it").expect("room");
     let top = host.base().stack_top();
@@ -119,8 +116,7 @@ fn strings_that_cannot_be_made_leave_the_stack_alone() {
 #[test]
 fn a_number_of_texts_that_no_memory_holds_is_a_fault() {
     let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let host = host.base_mut();
     let len = u64::from(host.write_scratch_texts(&["a first text", "a second text"]).expect("room"));
@@ -134,8 +130,7 @@ fn a_number_of_texts_that_no_memory_holds_is_a_fault() {
 #[test]
 fn strings_made_together_live_through_collections() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let kept = host.push_strings(&["the first kept text", "short", "the last kept text"]).expect("room");
     // Garbage of several times the heap.
@@ -147,7 +142,7 @@ fn strings_made_together_live_through_collections() {
         assert_eq!(host.read_string(made.above(2)).as_deref(), Ok(last.as_str()));
         host.base_mut().pop_to(made).expect("the strings");
     }
-    host.base_mut().call_status(Export::CollectInStep, &[]).expect("a collection");
+    host.base_mut().call_status(Export::MaybeCollect, &[]).expect("a collection");
     for (index, text) in ["the first kept text", "short", "the last kept text"].into_iter().enumerate() {
         assert_eq!(host.read_string(kept.above(index as u32)).as_deref(), Ok(text));
     }
@@ -158,8 +153,7 @@ fn a_table_holds_the_strings_of_the_host() {
     let mut loader = Loader::bare(HEAP);
     let lib = loader.last("(rg/intr make-table)");
     {
-        let mut step = loader.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = loader.runtime.host().expect("memory");
         let table = host.push_root(&lib).expect("room");
         for text in ["name", "a longer name"] {
             let key = host.push_string(text).expect("room");
@@ -173,8 +167,7 @@ fn a_table_holds_the_strings_of_the_host() {
 #[test]
 fn short_strings_and_reads_in_place_need_no_call() {
     let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let flat = host.push_string("twelve bytes").expect("room");
     let long = host.push_string(&"long".repeat(200)).expect("room");
@@ -190,8 +183,7 @@ fn short_strings_and_reads_in_place_need_no_call() {
 #[test]
 fn a_value_that_is_no_string_has_no_text() {
     let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let table = host.push_table().expect("room");
     let number = host.base_mut().push_args(&[super::support::fixnum(5)]).expect("room");
     for slot in [table, number] {
@@ -206,8 +198,7 @@ fn a_value_that_is_no_string_has_no_text() {
 #[test]
 fn the_scratch_window_follows_the_buffer() {
     let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let host = host.base_mut();
     for len in [10, 1_000, 100, 200_000, 3] {
@@ -235,8 +226,7 @@ fn a_string_that_is_not_utf8_is_a_fault() {
 #[test]
 fn a_text_that_the_heap_has_no_room_for_is_a_fault() {
     let mut runtime = runtime(HEAP);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let start = host.base().view().expect("memory").from(0).expect("memory")[..64].to_vec();
     assert_eq!(host.push_string(&"x".repeat(200 << 20)), Err(Fault::OutOfMemory));

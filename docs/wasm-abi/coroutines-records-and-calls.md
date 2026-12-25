@@ -19,7 +19,7 @@ Coroutines run on Ragwort GC-managed `Segment`s exposed to compiled Wasm through
 | `+48` | `pause_at` | `u64` | Compiled code pauses at a charge that would leave less work than this (4.15). |
 | `+56` | `delimiter` | `u32` | Byte offset from `base` of the delimiter, the record where a capture stops (4.15). Bit `record.delimiter_linked` (2) says that a link record lies right above it. |
 
-Compiled code writes the three values with no barrier: the runtime keeps them in root slots from one step boundary to the next. A switch saves and restores `frame`, `marks`, `winders` and `delimiter` for each coroutine.
+Compiled code writes the three values with no barrier: the runtime keeps them in root slots during a collection. A switch saves and restores `frame`, `marks`, `winders` and `delimiter` for each coroutine.
 
 **Coroutine states:**
 
@@ -39,20 +39,20 @@ The state is the field `wasm_coroutine.state` of the coroutine object, and the l
 - Each slot is 8 bytes (`u64` `Value`). Check `sp + needed > end` before writing and call `gc_stack_grow(slots)` if needed. `gc_stack_grow` never collects, so values held in Wasm locals survive it.
 - Every word in `[base, sp)` **must** be either a valid Ragwort `Value` or an even `u64` (fixnum / non-pointer) so the GC can trace it safely. A record's header words are even (4.15).
 - Store record links as **byte offsets from `base`**, never raw linear-memory addresses: both `gc_stack_grow` and moving GC relocate the segment.
-- Before `gc_end_step`, every Wasm function has returned to the host (a pause, 4.15), and `Window.sp` is current.
-- Before any call that may allocate, store the live values below `sp` and write `Window.sp`: collections inside a step are always on (see 4.2).
-- Re-read `base` and `end` after `gc_begin_step`, `gc_stack_grow`, every control call (4.15), every `gc_i_<name>` and `ragwort.host_call`: the segment may have moved or switched. Offsets from `base` stay valid.
+- Before a call that may move objects (4.1), `Window.sp` is current.
+- Before any call that may allocate, store the live values below `sp` and write `Window.sp`: the call may collect (see 4.2).
+- Re-read `base` and `end` after a call that may move objects (4.1), `gc_stack_grow`, every control call (4.15), every `gc_i_<name>` and `ragwort.host_call`: the segment may have moved or switched. Offsets from `base` stay valid.
 - `gc_i_<name>` (4.8) and `ragwort.host_call` (4.9) take their arguments from the top of the segment and leave their results there.
 - Main program starts with a 2048-slot segment. New coroutines default to 32 slots (`slots == 0`, minimum 8 slots). A coroutine that has ended has no segment: its field `wasm_coroutine.segment` is `#f`.
 
-**Host values.** There is always a current stack: the running coroutine's segment, or the main stack when no coroutine runs. The window shows it. The host keeps the values that it holds inside a step on it, as Lua and Luau keep a C function's values on the current thread's stack:
+**Host values.** There is always a current stack: the running coroutine's segment, or the main stack when no coroutine runs. The window shows it. The host keeps the values that it holds on it, as Lua and Luau keep a C function's values on the current thread's stack:
 
-- To keep a value, the host writes it at `sp` and raises `sp` past it, calling `gc_stack_grow(slots)` first if it would pass `end`. A value that is not an object (its tag is not `OBJECT_TAG`) needs no slot. A collection inside the step keeps every slot below `sp` (4.2).
+- To keep a value, the host writes it at `sp` and raises `sp` past it, calling `gc_stack_grow(slots)` first if it would pass `end`. A value that is not an object (its tag is not `OBJECT_TAG`) needs no slot. Every collection keeps every slot below `sp` (4.2), and one that moves objects writes the new bits there.
 - To drop values, it lowers `sp` by as many slots, last kept first. Values are dropped in the order opposite to the one they were kept in.
 - A host call (4.9) keeps its values above the `sp` that compiled code left, and lowers `sp` back to it before it returns, so compiled code finds `sp` where it left it. One that asks for a call (`HOST_TAIL_CALL`) leaves the procedure and the arguments there, and one that yields leaves the yielded values.
 - A run that the host starts goes on above the values that the host held before it: its entry record and frames are above them, and a capture stops at the innermost entry or start record (4.15), so no continuation holds a host value. When the run ends, its frames are gone and the host's values are on top again.
 - A run that pauses keeps its frames on the stack. The host drops what it kept since the pause before it calls `continue_run`, since the run's frames would return below those values and write over them. The values that the host held before the run stay below its frames until it ends.
-- A step's values are of no use after it, so the host drops them before `gc_end_step` (those above a paused run's frames).
+- The values stay until the host drops them. `ragwort` drops what is left each time that the embedder asks for a new `Host`.
 
 **Lazy writes (optional).** Only an export call collects, so a value needs its slot only from the host's next export call on. So a host may keep the values of a host call in a list of its own and write them, and `sp`, right before each export call; a call that makes no export call then writes nothing. Outside a host call it must write each value at once, since compiled code may run next. A host may also write each value when it gets it, as `ragwort::host` does.
 
@@ -169,7 +169,7 @@ A coroutine switch that carries `VALUES` moves the slots to the other segment, w
 
 When a run returns to the host with `VALUES`, the runtime lowers `sp` to where it was before the run. The values then start **at** `sp`, first to last, with their number in `Window.count`. Nothing keeps them there: the host reads them before its next call into the runtime, and holds the ones it needs as any other value (4.4).
 
-**Step boundaries.** Objects move only between steps, and only after every Wasm function has returned to the host. Compiled code charges its work at `gc_work_addr`. A charge that would leave less than `Window.pause_at` writes a record of the live values, sets the last-error word to `STATUS_PAUSED` and returns `ERROR_SENTINEL` to the host. The host reaches a boundary, sets the next slice with `gc_set_pause(gc_work_left() - slice)`, and calls the support module's `continue_run`, which returns `#<void>` into the record. The resume functions read their values from records, so a collection between them moves every value with its segment. `gc_unwind_run()` ends a run instead: it kills the coroutines the run entered and did not leave, and lowers `sp` and `frame` below its entry record, restoring the marks and winders of the code that entered.
+**Pauses.** Compiled code charges its work at `gc_work_addr`. A charge that would leave less than `Window.pause_at` writes a record of the live values, sets the last-error word to `STATUS_PAUSED` and returns `ERROR_SENTINEL` to the host. The host calls `gc_maybe_collect`, sets the next slice with `gc_set_pause(gc_work_left() - slice)`, and calls the support module's `continue_run`, which returns `#<void>` into the record. The resume functions read their values from records, so a collection at a pause finds every value on the segment. `gc_unwind_run()` ends a run instead: it kills the coroutines the run entered and did not leave, and lowers `sp` and `frame` below its entry record, restoring the marks and winders of the code that entered.
 
 **Support functions**, at `table_base + support.<name>`:
 

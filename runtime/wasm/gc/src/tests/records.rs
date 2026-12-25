@@ -19,7 +19,6 @@ fn fix(n: i64) -> u64 {
 fn start() {
     assert_eq!(gc_init(4 << 20, 1), OK);
     assert_eq!(gc_set_support(SUPPORT), OK);
-    assert_eq!(gc_begin_step(), OK);
 }
 
 fn set_slot(index: usize, bits: u64) {
@@ -98,7 +97,6 @@ fn a_mark_set_again_in_the_same_frame_replaces_the_old_one() {
     // The record keeps the marks of the frame that it returns to, and its flag says so.
     assert_eq!(slot(5) & RECORD_MARKED, RECORD_MARKED);
     assert_eq!(slot(7), outer);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -122,6 +120,5 @@ fn a_raise_lands_in_the_nearest_guard() {
         assert_eq!((window.frame.get(), (window.sp.get() - window.base.get()) / SLOT), (88, 14));
         assert_eq!(window.value.get(), raised);
     });
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }

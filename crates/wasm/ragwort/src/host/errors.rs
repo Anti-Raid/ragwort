@@ -71,8 +71,7 @@ impl Host<'_> {
         let message = self.base.slot(message)?.word().bits();
         let irritants = self.base.slot(irritants)?.word().bits();
         let calls = self.base.slot(calls)?.word().bits();
-        let error = self.base.call_value(Export::MakeErrorObject, &[kind as u64, message, irritants, calls])?.word();
-        self.base.push_args(&[error])
+        self.base.call_push(Export::MakeErrorObject, &[kind as u64, message, irritants, calls])
     }
 
     /// Pushes `call` as the list `(name file line)`, with `#f` for each part that it does not have. Leaves the parts on the stack.

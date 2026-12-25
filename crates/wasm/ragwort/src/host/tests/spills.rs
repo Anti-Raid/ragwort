@@ -1,4 +1,4 @@
-//! Collections inside a step while compiled code runs. Compiled code holds values in Wasm locals, which no collection sees,
+//! Collections while compiled code runs. Compiled code holds values in Wasm locals, which no collection sees,
 //! so it keeps the live ones below `sp` around each call that may collect (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18). Each program holds a
 //! value across such calls, with a weak reference to it, and checks that the value was not freed.
 
@@ -68,7 +68,7 @@ fn a_call_record_keeps_no_stale_value_in_its_marks_slot() {
 
 #[test]
 fn values_live_across_allocating_intrinsics_survive_collections_inside_the_step() {
-    // One region with no charge between the calls, so nothing pauses: every collection here runs inside the step, in a
+    // One region with no charge between the calls, so nothing pauses: every collection here runs in a
     // call of an intrinsic, and only the values kept below `sp` keep `keep`, `w` and `g`.
     let mut lets = String::new();
     for index in 0..8 {
@@ -91,7 +91,7 @@ fn values_live_across_allocating_intrinsics_survive_collections_inside_the_step(
 #[test]
 fn large_vectors_made_in_one_region_are_freed_inside_the_step() {
     // A hundred vectors of 160 KB, about 16 MB, in one region of an arena of 8 MiB: the vectors that nothing holds are
-    // freed by collections inside the step, and `keep` stays.
+    // freed by collections inside the run, and `keep` stays.
     let mut lets = String::new();
     for index in 0..100 {
         lets.push_str(&format!("(v{index} (rg/intr vector-length (rg/intr make-vector 20000 0)))\n"));

@@ -34,8 +34,7 @@ fn parts(value: GcRef<'_>) -> (u32, bool, Vec<u64>) {
 #[test]
 fn a_shaped_table_is_the_one_that_the_runtime_makes() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let heap = host.base_mut().call(Export::HeapBase, &[]).expect("a running runtime");
     for count in [0, 1, 2, 15, 16, 17, 64] {
         let names = names(count);
@@ -83,8 +82,7 @@ fn shape_word(host: &Host<'_>, shape: &Shape) -> Word {
 
 /// Calls the procedure `name` of `module` with a table that has the fields `id`, `name` and `roles`, and prints the result.
 fn give_user(loader: &mut Loader, module: &Root, name: &str, frozen: bool) -> String {
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let user = host.new_shape(&["id", "name", "roles"]).expect("a shape");
     let id = host.push_integer(7).expect("room");
@@ -161,8 +159,7 @@ fn a_program_uses_a_shaped_table_like_its_own() {
 fn shaped_tables_keep_what_they_hold_through_collections() {
     let mut runtime = runtime(4 << 20);
     let (few, many, table) = {
-        let mut step = runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = runtime.host().expect("memory");
         let few = shape(&mut host, &names(3));
         let many = shape(&mut host, &names(40));
         let text = host.push_string("a text that is too long to be inline").expect("room");
@@ -174,15 +171,14 @@ fn shaped_tables_keep_what_they_hold_through_collections() {
             host.push_shaped_table(&many, &[inner; 40]).expect("room");
             host.base_mut().pop_args(2).expect("two tables");
         }
-        host.base_mut().call_status(Export::CollectInStep, &[]).expect("a collection");
+        host.base_mut().call_status(Export::MaybeCollect, &[]).expect("a collection");
         (few, many, host.root_slot(outer).expect("room"))
     };
-    // Between steps, a collection may move the shapes and the table.
+    // Between two runs, a collection may move the shapes and the table.
     for _ in 0..3 {
         runtime.collect().expect("a collection");
     }
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let table = host.push_root(&table).expect("room");
     let printed = host.print(table, PrintMode::Write).expect("the table prints");
     assert_eq!(printed.matches("a text that is too long to be inline").count(), 120, "{printed}");
@@ -197,8 +193,7 @@ fn shaped_tables_keep_what_they_hold_through_collections() {
 #[test]
 fn a_shape_can_have_keys_of_any_text() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let long = "k".repeat(2_000);
     let top = host.base().stack_top();
     let shape = host.new_shape(&["id", "", "\u{e9}t\u{e9}", &long]).expect("a shape");
@@ -223,8 +218,7 @@ fn a_shape_can_have_keys_of_any_text() {
 #[test]
 fn a_shape_lives_as_long_as_its_handles() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let first = shape(&mut host, &names(2));
     // The same keys in the same order are one shape. Another order is another one.
     let second = shape(&mut host, &names(2));
@@ -234,7 +228,7 @@ fn a_shape_lives_as_long_as_its_handles() {
     let kept = first.clone();
     drop((first, second));
     host.clear_roots().expect("a running runtime");
-    host.base_mut().call_status(Export::CollectInStep, &[]).expect("a collection");
+    host.base_mut().call_status(Export::MaybeCollect, &[]).expect("a collection");
     let number = host.push_integer(1).expect("room");
     let table = host.push_shaped_table(&kept, &[number, number]).expect("room");
     assert_eq!(host.print(table, PrintMode::Write).as_deref(), Ok("#table((key-0 . 1) (key-1 . 1))"));
@@ -244,8 +238,7 @@ fn a_shape_lives_as_long_as_its_handles() {
 fn a_collection_traces_tables_that_only_a_host_wrote() {
     // The runtime makes no table with a shape in this test, so it knows the type only if it registered it at the start.
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let shape = host.new_shape(&["boxed"]).expect("a shape");
     let bottom = host.push_integer(1).expect("room");
     for number in 0..100 {
@@ -257,7 +250,7 @@ fn a_collection_traces_tables_that_only_a_host_wrote() {
         host.base_mut().pop_to(number).expect("the slots");
         host.base_mut().push_args(&[table]).expect("room");
     }
-    host.base_mut().call_status(Export::CollectInStep, &[]).expect("a collection");
+    host.base_mut().call_status(Export::MaybeCollect, &[]).expect("a collection");
     // Garbage of several times the heap takes the memory of whatever was freed.
     for _ in 0..100_000 {
         host.push_vector(&[bottom; 16]).expect("room");
@@ -275,13 +268,11 @@ fn a_collection_traces_tables_that_only_a_host_wrote() {
 fn a_refused_shape_or_table_leaves_the_stack_alone() {
     let mut elsewhere = runtime(4 << 20);
     let foreign = {
-        let mut step = elsewhere.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = elsewhere.host().expect("memory");
         shape(&mut host, &names(1))
     };
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let number = host.push_integer(1).expect("room");
     let two = shape(&mut host, &names(2));
     let top = host.base().stack_top();
@@ -293,7 +284,6 @@ fn a_refused_shape_or_table_leaves_the_stack_alone() {
     assert_eq!(host.push_shaped_table(&two, &[number; 20]), Err(Fault::OutOfRange));
     assert_eq!(host.push_shaped_table(&two, &[number, number.above(1)]), Err(Fault::OutOfRange));
     assert_eq!(host.push_shaped_table(&foreign, &[number]), Err(Fault::WrongType));
-    assert_eq!(host.make_shaped_table(&two, &[fixnum(1)]).err(), Some(Fault::OutOfRange));
     assert_eq!(host.freeze_table(number), Err(Fault::WrongType));
     assert_eq!(host.base().stack_top(), top);
 }
@@ -301,8 +291,7 @@ fn a_refused_shape_or_table_leaves_the_stack_alone() {
 #[test]
 fn tables_that_fill_the_memory_fail_and_leave_the_runtime_whole() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let few = shape(&mut host, &names(16));
     let bottom = host.push_integer(1).expect("room");
     let mut made = 0;
@@ -315,6 +304,6 @@ fn tables_that_fill_the_memory_fail_and_leave_the_runtime_whole() {
     assert_eq!(failed, Fault::OutOfMemory);
     assert!(made > 10_000, "{made} tables of 160 bytes in 4 MB");
     host.base_mut().pop_to(bottom.above(1)).expect("the tables");
-    host.base_mut().call_status(Export::CollectInStep, &[]).expect("a collection");
+    host.base_mut().call_status(Export::MaybeCollect, &[]).expect("a collection");
     host.push_shaped_table(&few, &[bottom; 16]).expect("room again");
 }

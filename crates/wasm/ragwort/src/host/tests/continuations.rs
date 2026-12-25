@@ -295,8 +295,7 @@ fn work_left_after(loader: &mut Loader, depth: usize, count: usize) -> Result<u6
     );
     let loaded = loader.load_with("main", &[("main", &source)], &[], 1 << 40)?;
     assert!(matches!(loaded, Outcome::Ran { .. }));
-    let mut step = loader.runtime.step()?;
-    step.host()?.base().work_left()
+    loader.runtime.host()?.base().work_left()
 }
 
 #[test]

@@ -7,16 +7,16 @@
 //! # What compiled code promises
 //!
 //! - A continuation call writes a record of the caller's live values at `sp` and raises `sp` past it (see `docs/wasm-abi/coroutines-records-and-calls.md`, section
-//!   4.15). A native call writes no memory. Since collections inside steps are always on (see `docs/wasm-abi/steps-collection-and-fuel.md`, section 4.2), a frame also stores the
+//!   4.15). A native call writes no memory. Since a call that allocates may collect (see `docs/wasm-abi/collection-and-fuel.md`, section 4.2), a frame also stores the
 //!   values it still needs below `sp` before each call that may allocate.
 //! - The collector reads every slot below `sp` as a value. A word written to a segment is a value, or is even so that it
 //!   reads as a fixnum. A stale word below `sp` is safe: it was traced at the last collection or written since.
 //! - A record header stores its parent as a byte offset from `base`, never as an address, because the segment can move
-//!   between steps.
-//! - No object moves inside a step. Addresses held in Wasm locals stay valid until the step ends, as long as the objects
-//!   they point to are alive.
-//!   Before `gc_end_step`, every Wasm function has returned and `sp` is current. After
-//!   `gc_begin_step`, compiled code reads the window again.
+//!   between runs.
+//! - No object moves while compiled code runs. Addresses held in Wasm locals stay valid until it returns to the host, as long as
+//!   the objects they point to are alive.
+//!   Before `gc_maybe_collect`, every Wasm function has returned and `sp` is current. After it, compiled code reads the window
+//!   again.
 //!
 //! # Switching
 //!
@@ -744,8 +744,8 @@ pub(crate) fn depth() -> usize {
     with_arena_mut(0, |rt| rt.stacks.used().unwrap_or(usize::MAX))
 }
 
-/// Makes compiled code pause at a charge that would leave less than `at` units of work. A host sets it at each step
-/// boundary to the work left minus a slice, so compiled code reaches the next boundary in time, while the work left stays
+/// Makes compiled code pause at a charge that would leave less than `at` units of work. A host sets it at each
+/// pause to the work left minus a slice, so compiled code reaches the next pause in time, while the work left stays
 /// the whole allowance that the runtime's operations draw on. `0`, the default, pauses only when the allowance runs out.
 pub fn set_pause(at: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
@@ -756,12 +756,12 @@ pub fn set_pause(at: u64) -> i32 {
 }
 
 impl Stacks {
-    /// Makes compiled code pause at its next charge, so that a collection that is due runs at the step boundary.
+    /// Makes compiled code pause at its next charge, so that a collection that is due runs there.
     pub(crate) fn pause_now(&self) {
         self.window.pause_at.set(ragwort_wasm_layout::PAUSE_NOW);
     }
 
-    /// Drops a request of [`Stacks::pause_now`] at a new step, so that a host that sets no new pause does not pause at
+    /// Drops a request of [`Stacks::pause_now`] once the collector's work is done, so that a host that sets no new pause does not pause at
     /// every charge after it.
     pub(crate) fn forget_pause_now(&self) {
         if self.window.pause_at.get() == ragwort_wasm_layout::PAUSE_NOW {

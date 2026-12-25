@@ -40,8 +40,7 @@ impl<'r, 'c, E: Engine + 'c> Run<'r, 'c, E> {
             if let Some(ended) = ended {
                 return Ok(ended);
             }
-            // The step cannot end inside the export that started the run, so the collection runs in the step.
-            self.host().call_status(Export::CollectInStep, &[])?;
+            self.host().call_status(Export::MaybeCollect, &[])?;
             ended = self.enter("continue_run", &[])?;
         }
     }

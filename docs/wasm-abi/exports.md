@@ -35,18 +35,16 @@ The prefix `gch_` marks an export that exists only for hosts, such as `gch_vecto
 | `gc_majors` | `() -> u64` | host (optional) | Total major collections completed (`0` if uninitialized). |
 | `gc_minors` | `() -> u64` | host (optional) | Total minor collections completed (`0` if uninitialized). |
 
-### 5.2 Steps, Collection & Work Metering
+### 5.2 Collection & Work Metering
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_begin_step` | `() -> i32` | host | Marks a Wasm execution step active and publishes the active coroutine `Window`. Returns `-ERR_INVALID_ARG` if already in a step. |
-| `gc_end_step` | `() -> i32` | host | Ends the active step, records `Window.sp`, and settles coroutine stacks for collection. Returns `-ERR_INVALID_ARG` if not in a step. |
-| `gc_collect` | `() -> i32` | host | Runs a full major collection. Fails with `-ERR_INVALID_ARG` if a step is active. |
-| `gc_collect_evacuating` | `() -> i32` | host (optional) | Runs a full major collection that moves every object it can. Hosts and tests use it to find raw addresses kept across a step boundary. |
-| `gc_collect_minor` | `() -> i32` | host (optional) | Runs a minor (nursery) collection. Fails with `-ERR_INVALID_ARG` if a step is active. |
-| `gc_collect_slice` | `(work: u32) -> i32` | host (optional) | Advances incremental marking by `work` units. Returns `1` if collection finished, `0` if more slices are needed, or negative error. Fails with `-ERR_INVALID_ARG` if a step is active. |
-| `gc_trim` | `() -> i32` | host (optional) | Releases unused pages after collection. Fails with `-ERR_INVALID_ARG` if a step is active. On wasm, where memory never shrinks, the pages stay in memory, but their bytes go back to the arena's budget, as after every collection that frees whole pages. |
-| `gc_collect_in_step` | `() -> i32` | host | Does inside the held step the collector's work that the end of a step would do, without moving anything: a minor collection once the nursery is full, a slice of a major cycle as the pacing asks, and a full collection only once the budget is due. It keeps the stacks and the roots, and clears a pause that an allocation asked for. For a host that runs compiled code from inside an export and so cannot end the step at a pause (4.19). Does nothing in a nested mutation or outside a held step. |
+| `gc_collect` | `() -> i32` | host | Runs a full major collection. Fails with `-ERR_BUSY` while compiled code runs. |
+| `gc_collect_evacuating` | `() -> i32` | host (optional) | Runs a full major collection that moves every object it can. Hosts and tests use it to find raw addresses kept too long (4.1). Fails with `-ERR_BUSY` while compiled code runs. |
+| `gc_collect_minor` | `() -> i32` | host (optional) | Runs a minor (nursery) collection. Fails with `-ERR_BUSY` while compiled code runs. |
+| `gc_collect_slice` | `(work: u32) -> i32` | host (optional) | Advances incremental marking by `work` units. Returns `1` if collection finished, `0` if more slices are needed, or negative error. Fails with `-ERR_BUSY` while compiled code runs. |
+| `gc_trim` | `() -> i32` | host (optional) | Releases unused pages after collection. Fails with `-ERR_BUSY` while compiled code runs. On wasm, where memory never shrinks, the pages stay in memory, but their bytes go back to the arena's budget, as after every collection that frees whole pages. |
+| `gc_maybe_collect` | `() -> i32` | host | Does the collector's work that is due: a minor collection once the nursery is full, a slice of a major cycle as the pacing asks, or a full collection once the budget is due. Usually there is none. Objects may move, except while compiled code runs (4.1). Clears a pause that an allocation asked for (4.18). A host calls it at each pause of a run. Returns `-ERR_OUT_OF_MEMORY` if live data nearly fills the arena also after a full collection. |
 | `gc_set_work` | `(limit: u64) -> i32` | host | Sets the shared work/fuel allowance to `limit`. |
 | `gc_work_addr` | `() -> u32` | both | Fixed byte address of the `u64` work-left counter in linear memory. |
 | `gc_work_left` | `() -> u64` | host (optional) | Reads remaining work units (`0` if uninitialized). |

@@ -98,7 +98,7 @@ impl Roots {
     }
 }
 
-/// A value that a root slot keeps alive across steps and collections, until this handle and its clones are dropped.
+/// A value that a root slot keeps alive across collections, until this handle and its clones are dropped.
 ///
 /// The value can be collected once they are dropped and [`Host::clear_roots`](crate::host::Host::clear_roots) has run. A clone shares
 /// the root slot, so making one needs no [`Host`](crate::host::Host) and costs the runtime nothing.

@@ -32,8 +32,7 @@ impl Chunks {
         let mut loader = Loader::scheme(heap);
         loader.add("log", LOG);
         let co = {
-            let mut step = loader.runtime.step().expect("a step");
-            step.host().expect("memory").new_coroutine().expect("room")
+            loader.runtime.host().expect("memory").new_coroutine().expect("room")
         };
         Self { loader, co }
     }
@@ -62,8 +61,7 @@ impl Chunks {
     }
 
     fn resume(&mut self, values: &[&Root]) -> Result<Resumed, Fault> {
-        let mut step = self.loader.runtime.step()?;
-        let mut host = step.host()?;
+        let mut host = self.loader.runtime.host()?;
         host.set_fuel(FUEL)?;
         host.resume(&self.co, values)
     }
@@ -81,8 +79,7 @@ impl Chunks {
     /// Raises `error` in the coroutine, and returns how that ended as text.
     fn resumed_error(&mut self, error: &Root) -> String {
         let ended = {
-            let mut step = self.loader.runtime.step().expect("a step");
-            let mut host = step.host().expect("memory");
+            let mut host = self.loader.runtime.host().expect("memory");
             host.set_fuel(FUEL).expect("a running runtime");
             host.resume_error(&self.co, error).expect("the coroutine runs")
         };
@@ -97,8 +94,7 @@ impl Chunks {
     /// Resets the coroutine, and returns the value that an exit raised as text.
     fn reset(&mut self) -> Option<String> {
         let raised = {
-            let mut step = self.loader.runtime.step().expect("a step");
-            let mut host = step.host().expect("memory");
+            let mut host = self.loader.runtime.host().expect("memory");
             host.set_fuel(FUEL).expect("a running runtime");
             host.reset(&self.co).expect("the coroutine resets")
         };
@@ -106,8 +102,7 @@ impl Chunks {
     }
 
     fn suspended(&mut self) -> bool {
-        let mut step = self.loader.runtime.step().expect("a step");
-        let host = step.host().expect("memory");
+        let host = self.loader.runtime.host().expect("memory");
         host.is_suspended(&self.co).expect("a coroutine")
     }
 
@@ -170,8 +165,7 @@ fn a_load_that_does_not_yield_gives_the_same_on_any_coroutine() {
 fn the_values_of_a_run_are_a_list_that_the_host_can_split() {
     let mut chunks = Chunks::new(HEAP);
     let Outcome::Yielded(values) = chunks.load("(require scheme) (co/yield 1 2 3)") else { panic!("it yields") };
-    let mut step = chunks.loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = chunks.loader.runtime.host().expect("memory");
     let list = host.push_root(&values).expect("room");
     let mut items = Vec::new();
     for item in host.read_list(list).expect("a list") {
@@ -253,8 +247,7 @@ fn an_error_needs_a_coroutine_that_can_go_on() {
     assert_eq!(chunks.resumed_error(&error), "raised mine");
     assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
     // One that ended refuses it, and so does the main one.
-    let mut step = chunks.loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = chunks.loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let main = host.main_coroutine().expect("room");
     let mut refused = Vec::new();
@@ -263,7 +256,6 @@ fn an_error_needs_a_coroutine_that_can_go_on() {
         refused.push(raised);
     }
     assert_eq!(host.resume_error(&error, &error).err(), Some(Fault::WrongType));
-    drop(step);
     for raised in refused {
         assert_eq!(chunks.loader.error_kind(&raised.value), "not-pending");
     }
@@ -368,8 +360,7 @@ fn a_load_runs_no_form() {
     let libraries = chunks.loader.libraries.clone();
     let source = "(require scheme log) (define-syntax made (lambda (stx) (syntax 7))) (note! 'ran) (define kept (made)) kept";
     let procedure = {
-        let mut step = chunks.loader.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = chunks.loader.runtime.host().expect("memory");
         host.set_fuel(FUEL).expect("a running runtime");
         let libraries = host.push_root(&libraries).expect("room");
         let top = host.base().stack_top().expect("the top");
@@ -383,11 +374,10 @@ fn a_load_runs_no_form() {
         host.root_slot(chunk.procedure).expect("room")
     };
     assert_eq!(chunks.notes(), "()");
-    // The procedure can run in a later step, after a collection.
+    // The procedure can run later, after a collection.
     chunks.loader.runtime.collect().expect("a collection");
     let values = {
-        let mut step = chunks.loader.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = chunks.loader.runtime.host().expect("memory");
         host.set_fuel(FUEL).expect("a running runtime");
         let procedure = host.push_root(&procedure).expect("room");
         let Resumed::Returned(values) = host.run_in_coroutine(&chunks.co, procedure, &[]).expect("the forms run") else { panic!("they return") };
@@ -403,8 +393,7 @@ fn a_suspended_coroutine_runs_no_other_procedure() {
     let note = chunks.value("(require scheme log) (lambda () (note! 'other))");
     chunks.yielded(WOUND);
     {
-        let mut step = chunks.loader.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = chunks.loader.runtime.host().expect("memory");
         host.set_fuel(FUEL).expect("a running runtime");
         let note = host.push_root(&note).expect("room");
         let top = host.base().stack_top();
@@ -430,8 +419,7 @@ fn a_coroutine_is_suspended_only_between_a_yield_and_its_end() {
     assert_eq!(chunks.reset(), None);
     assert!(!chunks.suspended());
     let main = {
-        let mut step = chunks.loader.runtime.step().expect("a step");
-        step.host().expect("memory").main_coroutine().expect("room")
+        chunks.loader.runtime.host().expect("memory").main_coroutine().expect("room")
     };
     chunks.co = main;
     assert!(!chunks.suspended());
@@ -468,8 +456,7 @@ fn an_exit_that_runs_out_of_fuel_stops_the_reset() {
     let mut chunks = Chunks::new(HEAP);
     chunks.yielded("(require scheme) (define (spin n) (spin (+ n 1))) (dynamic-wind void (lambda () (co/yield 1)) (lambda () (spin 0)))");
     let stopped = {
-        let mut step = chunks.loader.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = chunks.loader.runtime.host().expect("memory");
         host.set_fuel(1 << 16).expect("a running runtime");
         host.reset(&chunks.co).err()
     };
@@ -482,8 +469,7 @@ fn an_exit_that_runs_out_of_fuel_stops_the_reset() {
 fn only_a_coroutine_that_does_not_run_resets() {
     let mut chunks = Chunks::new(HEAP);
     let number = chunks.value("5");
-    let mut step = chunks.loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = chunks.loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let main = host.main_coroutine().expect("room");
     assert_eq!(host.reset(&main).err(), Some(Fault::WrongType));
@@ -545,11 +531,9 @@ fn any_number_of_forms_runs_in_constant_stack() {
     let mut used = Vec::new();
     for count in [2, 500] {
         chunks.yielded(&format!("(require scheme) {} (co/yield 1)", "(void) (values 1 2)".repeat(count)));
-        let mut step = chunks.loader.runtime.step().expect("a step");
-        let host = step.host().expect("memory");
+        let host = chunks.loader.runtime.host().expect("memory");
         let co = host.read_root(&chunks.co).expect("the root");
         used.push(co.view_cells::<WasmCoroutine>().expect("memory").expect("a coroutine").top());
-        drop(step);
         assert_eq!(chunks.reset(), None);
     }
     assert_eq!(used[0], used[1]);
@@ -607,8 +591,7 @@ fn two_loads_take_turns() {
     let source = "(require scheme log) (note! 'start) (co/yield) (note! 'end)";
     assert_eq!(chunks.yielded(source), "()");
     let other = {
-        let mut step = chunks.loader.runtime.step().expect("a step");
-        step.host().expect("memory").new_coroutine().expect("room")
+        chunks.loader.runtime.host().expect("memory").new_coroutine().expect("room")
     };
     let first = std::mem::replace(&mut chunks.co, other);
     assert_eq!(chunks.yielded("(require scheme log) (note! 'other) (co/yield) (note! 'other-end)"), "()");

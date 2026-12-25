@@ -2553,6 +2553,22 @@ impl Arena {
         ended
     }
 
+    /// Returns whether ending the step and starting another one would do more than count what was made: the collector owes work,
+    /// an allocation failed, or dead values outside the pages wait to be freed. A host with many short steps goes on in the same
+    /// one until then.
+    pub fn step_end_due(&self) -> bool {
+        let meta = &self.meta;
+        let budget = &meta.budget;
+        budget.failed()
+            || budget.due()
+            || meta.starved.get()
+            || meta.stress.get().is_some()
+            || meta.made() >= meta.step_end.get()
+            || meta.refunded_dead.get()
+            || !meta.dead_hosts.borrow().is_empty()
+            || meta.frozen.has_dead()
+    }
+
     /// Does the collector's work after a step in which `allocated` bytes were made.
     fn after_step(&mut self, allocated: usize) -> Result<(), StepError> {
         if self.meta.budget.failed() {

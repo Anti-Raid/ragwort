@@ -8,8 +8,7 @@ const HEAP: u32 = 48 << 20;
 /// Loads `source`, which must yield, on a new coroutine, and returns the coroutine.
 fn waiting(loader: &mut Loader, source: &str) -> Root {
     let co = {
-        let mut step = loader.runtime.step().expect("a step");
-        step.host().expect("memory").new_coroutine().expect("room")
+        loader.runtime.host().expect("memory").new_coroutine().expect("room")
     };
     let loaded = loader.load_on("main", &[("main", source)], &[], &co, FUEL).expect("the load runs");
     assert!(matches!(loaded, Outcome::Yielded(_)));
@@ -18,8 +17,7 @@ fn waiting(loader: &mut Loader, source: &str) -> Root {
 
 /// Raises an error object about two strings, with `calls` of the host, in the coroutine `co`.
 fn time_out(loader: &mut Loader, co: &Root, message: Option<&str>, calls: &[TraceCall<'_>]) -> Resumed {
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let top = host.base().stack_top().expect("the stack");
     let name = host.push_string("the database of the tests").expect("room");
@@ -38,8 +36,7 @@ fn a_program_reads_an_error_object_of_the_host() {
 (guard (e ((error-object? e) (list (error-object-kind e) (error-object-message e) (error-object-irritants e)))) (co/yield 1))";
     let co = waiting(&mut loader, source);
     let Resumed::Returned(values) = time_out(&mut loader, &co, Some("the request timed out"), &[]) else { panic!("the guard catches it") };
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     let values = host.push_root(&values).expect("room");
     let text = host.print(values, PrintMode::Write).expect("room");
     assert_eq!(text, "((not-pending \"the request timed out\" (\"the database of the tests\" \"db\")))");
@@ -63,8 +60,7 @@ fn an_error_object_has_any_kind_that_a_guard_can_see() {
     let mut refused = Vec::new();
     for kind in ErrorKind::ALL {
         let made = {
-            let mut step = loader.runtime.step().expect("a step");
-            step.host().expect("memory").new_error(kind, None, &[], &[])
+            loader.runtime.host().expect("memory").new_error(kind, None, &[], &[])
         };
         match made {
             Ok(error) => assert_eq!(loader.error_kind(&error), kind.name()),
@@ -89,8 +85,7 @@ fn caught(loader: &mut Loader, form: &str, calls: &[TraceCall<'_>]) -> String {
     let source = format!("(require scheme)\n(define (wait) (+ 1 (co/yield 1)))\n(guard (e (#t {form})) (+ 1 (wait)))");
     let co = waiting(loader, &source);
     let Resumed::Returned(values) = time_out(loader, &co, None, calls) else { panic!("the guard catches it") };
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     let values = host.push_root(&values).expect("room");
     host.print(values, PrintMode::Write).expect("room")
 }
@@ -129,8 +124,7 @@ fn a_call_with_a_long_name_or_the_line_0_is_refused() {
     let longest = "x".repeat(4096);
     let long = "x".repeat(4097);
     let none = TraceCall::default();
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let top = host.base().stack_top().expect("the stack");
     let fits = TraceCall { procedure: Some(&longest), file: Some(&longest), line: Some(u32::MAX) };

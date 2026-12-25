@@ -1,10 +1,11 @@
 //! Host side of the Ragwort Wasm runtime (`ragwort_wasm_gc.wasm`), on any engine.
 //!
 //! - [`base`] has the primitives: the stack, export calls, and views of linear memory.
-//! - [`Runtime`] is a running instance of the runtime. A host works on it in steps ([`Step`]).
-//! - [`Host`] builds on them. It works in linear memory where it can and calls the runtime otherwise.
+//! - [`Runtime`] is a running instance of the runtime.
+//! - [`Host`] builds on them. It works in linear memory where it can and calls the runtime otherwise. What it makes goes on the stack,
+//!   which keeps it alive.
 //! - [`Fault`] says why an operation failed.
-//! - [`Root`] keeps a value alive across steps. [`Roots`] tracks which root slots of a runtime are taken.
+//! - [`Root`] keeps a value alive after its stack slot is popped. [`Roots`] tracks which root slots of a runtime are taken.
 //! - [`State`] is what the host keeps for a runtime: its [`Roots`], its [`Externals`] and how many runs of code are under way.
 //! - [`Shape`] is the keys of tables that a host makes many of.
 //! - [`Host::push_external`] gives a program a token for a value of the host. [`Externals`] holds those values for a runtime.
@@ -85,11 +86,11 @@ pub use load::{Chunk, LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
 pub use held::{EXTERNAL_COST, Externals, Held, Size};
 pub use roots::{Root, Roots};
-pub use runtime::{Runtime, Step};
+pub use runtime::Runtime;
 pub use shapes::Shape;
 pub use state::State;
 
-// `Host::cons` lists the fields of a pair in this order.
+// `Host::push_cons` lists the fields of a pair in this order.
 const _: () = assert!(PAIR_HEAD_OFFSET == 8 && PAIR_TAIL_OFFSET == 16);
 
 /// The most items of a vector, or values of a table with a shape, that a host may allocate in linear memory: `MAX_INLINE_ITEMS` of the ABI.
@@ -112,21 +113,37 @@ const MAX_INLINE_ITEMS: usize = 16;
 /// }
 /// ```
 ///
-/// A new value borrows the host, so it cannot be used after a call that may collect it:
+/// The stack keeps a value until it is popped: at the latest by the next [`Runtime::host`], or when the
+/// [host function](HostCall) that pushed it returns. A loop that pushes many values pops them itself:
 ///
-/// ```compile_fail,E0499
+/// ```
 /// use ragwort::host::{Fault, Host};
-/// use ragwort::host::base::Word;
 ///
-/// fn stale(host: &mut Host<'_>, head: Word, tail: Word) -> Result<(), Fault> {
-///     let first = host.cons(head, tail)?;
-///     host.cons(head, tail)?;
-///     let _bits = first.word();
+/// fn report(host: &mut Host<'_>, lines: &[&str]) -> Result<(), Fault> {
+///     for line in lines {
+///         let line = host.push_string(line)?;
+///         // Uses the line.
+///         host.base_mut().pop_to(line)?;
+///     }
 ///     Ok(())
 /// }
 /// ```
 ///
-/// A stack slot keeps a value until it is popped. A [`Root`] keeps it across steps, and can be stored anywhere:
+/// A value that is read in place borrows the host, so it cannot be used after a call that may collect it:
+///
+/// ```compile_fail,E0499
+/// use ragwort::host::{Fault, Host};
+/// use ragwort::host::base::Slot;
+///
+/// fn stale(host: &mut Host<'_>, error: Slot) -> Result<(), Fault> {
+///     let message = host.error_message(error)?;
+///     host.push_table()?;
+///     let _bits = message.word();
+///     Ok(())
+/// }
+/// ```
+///
+/// A [`Root`] keeps a value for as long as the host wants, and can be stored anywhere:
 ///
 /// ```
 /// use ragwort::host::base::Slot;
@@ -165,61 +182,36 @@ impl<'a> Host<'a> {
         &mut self.base
     }
 
-    /// Returns a new pair `(head . tail)`. May collect. The pair is not rooted: see [`BaseHost::call_value`].
-    ///
-    /// Calls `gc_cons` only while a major collection marks, or if the allocation window has no room.
-    pub fn cons(&mut self, head: Word, tail: Word) -> Result<GcRef<'_>, Fault> {
-        let memory = self.base.view()?;
-        let length = Self::length_with(GcRef::new(tail, memory))?;
-        if !self.base.has_room::<objects::Pair>(memory, 0)? {
-            return self.base.call_value(Export::Cons, &[head.bits(), tail.bits()]);
-        }
-        self.base.allocate::<objects::Pair>([length], &[head.bits().to_le_bytes(), tail.bits().to_le_bytes()], &[])
-    }
-
     /// Pushes a new pair of the values at `head` and `tail`, and returns its slot. May collect.
     ///
-    /// The stack keeps the pair and both values alive, so no [`Word`] of theirs can go stale. Otherwise like [`Host::cons`].
+    /// Calls `gc_cons` only while a major collection marks, or if the allocation window has no room.
     pub fn push_cons(&mut self, head: Slot, tail: Slot) -> Result<Slot, Fault> {
-        let head = self.base.slot(head)?.word();
-        let tail = self.base.slot(tail)?.word();
-        // A push never collects, so the pair is still there when it reaches the stack.
-        let pair = self.cons(head, tail)?.word();
-        self.base.push_args(&[pair])
-    }
-
-    /// Returns a new box that holds `value`. May collect. The box is not rooted: see [`BaseHost::call_value`].
-    ///
-    /// Calls `gc_make_box` only when [`Host::cons`] would call its export.
-    pub fn make_box(&mut self, value: Word) -> Result<GcRef<'_>, Fault> {
-        if !self.base.has_room::<objects::Box>(self.base.view()?, 0)? {
-            return self.base.call_value(Export::MakeBox, &[value.bits()]);
+        let mut stack = self.base.stack()?;
+        let head = stack.slot(head)?.word().bits();
+        let tail = stack.slot(tail)?;
+        let length = Self::length_with(tail)?;
+        let tail = tail.word().bits();
+        if let Some(pair) = stack.push_object::<objects::Pair>([length], &[head.to_le_bytes(), tail.to_le_bytes()], &[])? {
+            return Ok(pair);
         }
-        self.base.allocate::<objects::Box>([], &[value.bits().to_le_bytes()], &[])
+        self.base.call_push(Export::Cons, &[head, tail])
     }
 
-    /// Pushes a new box that holds the value at `value`, and returns its slot. Otherwise like [`Host::make_box`].
+    /// Pushes a new box that holds the value at `value`, and returns its slot. May collect.
+    ///
+    /// Calls `gc_make_box` only when [`Host::push_cons`] would call its export.
     pub fn push_box(&mut self, value: Slot) -> Result<Slot, Fault> {
-        let value = self.base.slot(value)?.word();
-        let made = self.make_box(value)?.word();
-        self.base.push_args(&[made])
-    }
-
-    /// Returns a new vector of `items`, which programs can change. May collect. The vector is not rooted: see
-    /// [`BaseHost::call_value`].
-    ///
-    /// Calls the runtime for more than 16 items, and when [`Host::cons`] would call its export.
-    pub fn make_vector(&mut self, items: &[Word]) -> Result<GcRef<'_>, Fault> {
-        if items.len() <= MAX_INLINE_ITEMS && self.base.has_room::<objects::Vector>(self.base.view()?, items.len())? {
-            return self.base.allocate::<objects::Vector>([], &[], items);
+        let mut stack = self.base.stack()?;
+        let value = stack.slot(value)?.word().bits();
+        if let Some(made) = stack.push_object::<objects::Box>([], &[value.to_le_bytes()], &[])? {
+            return Ok(made);
         }
-        let count = u32::try_from(items.len()).map_err(|_| Fault::OutOfMemory)?;
-        self.base.push_args(items)?;
-        // The export pops the items, also if it fails.
-        self.base.call_value(Export::Vector, &[u64::from(count)])
+        self.base.call_push(Export::MakeBox, &[value])
     }
 
-    /// Pushes a new vector of the values at `items`, and returns its slot. Otherwise like [`Host::make_vector`].
+    /// Pushes a new vector of the values at `items`, which programs can change, and returns its slot. May collect.
+    ///
+    /// Calls the runtime for more than 16 items, and when [`Host::push_cons`] would call its export.
     ///
     /// ```
     /// use ragwort::host::base::Slot;
@@ -233,10 +225,17 @@ impl<'a> Host<'a> {
     /// }
     /// ```
     pub fn push_vector(&mut self, items: &[Slot]) -> Result<Slot, Fault> {
-        let mut words = vec![Word::from_u32(0); items.len()];
-        self.base.read_slots(items, &mut words)?;
-        let vector = self.make_vector(&words)?.word();
-        self.base.push_args(&[vector])
+        let mut few = [Word::from_u32(0); MAX_INLINE_ITEMS];
+        if let Some(words) = few.get_mut(..items.len()) {
+            let mut stack = self.base.stack()?;
+            stack.read_slots(items, words)?;
+            if let Some(vector) = stack.push_object::<objects::Vector>([], &[], words)? {
+                return Ok(vector);
+            }
+        }
+        self.base.push_slots(items)?;
+        // The export pops the items, also if it fails.
+        self.base.call_push(Export::Vector, &[items.len() as u64])
     }
 
     /// Keeps the value at `slot` alive until the returned [`Root`] is dropped, also after the slot is popped.

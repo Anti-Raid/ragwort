@@ -27,7 +27,7 @@ thread_local! {
     /// The fault of the last [`call`], if it failed with one.
     static LAST_FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
     /// The intrinsic and the argument bits of the last call that failed with a fault, for the error object that compiled
-    /// code raises next. A collection inside the step keeps them ([`origin_arguments`]), and a new step forgets them.
+    /// code raises next. A collection inside the step keeps them ([`origin_arguments`]), and a new run forgets them.
     static LAST_ORIGIN: RefCell<Option<(u16, Vec<u64>)>> = const { RefCell::new(None) };
 }
 

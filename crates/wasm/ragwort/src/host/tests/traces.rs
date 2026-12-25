@@ -12,8 +12,7 @@ const RAISER: &str = "(require scheme)
 ";
 
 fn new_coroutine(loader: &mut Loader) -> Root {
-    let mut step = loader.runtime.step().expect("a step");
-    step.host().expect("memory").new_coroutine().expect("room")
+    loader.runtime.host().expect("memory").new_coroutine().expect("room")
 }
 
 /// Runs `body` after [`RAISER`] on a new coroutine, and returns what it raised.
@@ -132,10 +131,8 @@ fn the_calls_outlive_collections_and_read_as_a_list() {
     loader.runtime.collect().expect("a collection");
     assert_eq!(loader.report(&raised), before);
     let calls = {
-        let mut step = loader.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
-        let calls = host.traceback(&raised).expect("the calls").word();
-        let slot = host.base_mut().push_args(&[calls]).expect("room");
+        let mut host = loader.runtime.host().expect("memory");
+        let slot = host.push_traceback(&raised).expect("the calls");
         host.root_slot(slot).expect("room")
     };
     assert_eq!(loader.print(&calls, PrintMode::Write), "((inner \"main\" 2) (calls-first \"main\" 3) (#f \"main\" 4))");
@@ -156,8 +153,7 @@ fn an_error_that_the_host_raises_has_the_calls_it_is_raised_in() {
         assert!(matches!(loaded, Outcome::Yielded(_)));
         let stop = loader.last("'stop");
         let raised = {
-            let mut step = loader.runtime.step().expect("a step");
-            let mut host = step.host().expect("memory");
+            let mut host = loader.runtime.host().expect("memory");
             host.set_fuel(FUEL).expect("a running runtime");
             if reset {
                 host.reset(&co).expect("the coroutine resets").expect("the thunk raises")
@@ -215,8 +211,7 @@ fn work_after(loader: &mut Loader, clauses: &str, depth: usize) -> u64 {
     );
     let catch = loader.last(&source);
     let co = new_coroutine(loader);
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let procedure = host.push_root(&catch).expect("room");
     host.run_in_coroutine(&co, procedure, &[]).expect("the call runs");

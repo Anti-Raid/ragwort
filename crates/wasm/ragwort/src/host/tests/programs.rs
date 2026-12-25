@@ -169,14 +169,12 @@ fn a_call_takes_any_list_of_arguments() {
     assert_eq!(loader.error_kind(&raised), "not-procedure");
 
     let improper = loader.last("(rg/intr cons 1 2)");
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let top = host.base().stack_top();
     let (procedure, list) = (host.read_root(&gather).expect("the root").word().bits(), host.read_root(&improper).expect("the root").word().bits());
     assert!(host.base_mut().call_value(Export::Call, &[procedure, list]).is_err());
     assert_eq!(host.base().stack_top(), top);
-    drop(step);
     let (returned, _) = loader.call(&gather, &[1], FUEL).expect("the runtime still runs calls");
     assert!(returned);
 }

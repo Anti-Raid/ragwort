@@ -62,7 +62,6 @@ fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
     assert_eq!(gc_init(2 << 20, 4), OK);
     // A call makes a coroutine, which needs the support module's place in the table.
     assert_eq!(gc_set_support(0), OK);
-    assert_eq!(gc_begin_step(), OK);
     let kept = crate::calls::released(|mc| {
         // Exports run nested in the released mutation, as those that a called procedure makes do.
         let pair = gc_cons(fix(1), fix(2));
@@ -72,8 +71,6 @@ fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
         assert_eq!(gc_collect_minor(), -ERR_BUSY);
         assert_eq!(gc_collect_slice(100), -ERR_BUSY);
         assert_eq!(gc_trim(), -ERR_BUSY);
-        assert_eq!(gc_end_step(), -ERR_BUSY);
-        assert_eq!(gc_begin_step(), -ERR_BUSY);
         assert_eq!(gc_init(2 << 20, 4), -ERR_BUSY);
         gc_reset();
         assert_eq!(crate::last_error(), ERR_BUSY as u32);
@@ -83,7 +80,6 @@ fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
     });
     let Ok(pair) = kept else { panic!("the released mutation failed") };
     assert_eq!(gc_car(pair), fix(1));
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     gc_reset();
     assert_eq!(crate::calls::released(|_| Ok(())), Err(ERR_NOT_INITIALIZED));
@@ -93,7 +89,6 @@ fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
 fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
     assert_eq!(gc_init(2 << 20, 4), OK);
     assert_eq!(gc_limit_bytes(), 2 << 20);
-    assert_eq!(gc_begin_step(), OK);
 
     // Pairs
     let p = gc_cons(fix(10), fix(20));
@@ -136,7 +131,6 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
     assert_eq!(gc_car(fix(5)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_TYPE as u32);
 
-    assert_eq!(gc_end_step(), OK);
 
     // Full GC + trim preserve all rooted objects
     let majors_before = gc_majors();
@@ -165,7 +159,6 @@ fn heap_base_stack_tables_strings_and_nums() {
     assert_eq!(gc_init(4 << 20, 2), OK);
     // `gc_heap_base` returns the low half of a native address, which can be 0, so this checks the whole address.
     assert_ne!(crate::with_arena_mut(0, |rt| rt.arena.words_addr()), 0);
-    assert_eq!(gc_begin_step(), OK);
 
     // The stack: push more items than the main segment holds to exercise growth, collect, and verify survival.
     let count = crate::coroutines::MAIN_SLOTS as i64 + 80;
@@ -174,9 +167,7 @@ fn heap_base_stack_tables_strings_and_nums() {
         assert_eq!(crate::coroutines::push(p), i as i32);
     }
     assert_eq!(crate::coroutines::depth(), count as usize);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
 
     let last = crate::coroutines::slot(count as usize - 1);
     assert_eq!(gc_car(last), fix(count - 1));
@@ -228,14 +219,12 @@ fn heap_base_stack_tables_strings_and_nums() {
     assert_eq!(num_div(fix(1), fix(0)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
 
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn boxes_closures_scratch_equality_and_write_barrier() {
     assert_eq!(gc_init(4 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
 
     // Boxes
     let b = gc_make_box(fix(1));
@@ -282,7 +271,6 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
     let v2 = gc_make_vector(2, p2);
     assert_eq!(equal(v1, v2), 1);
 
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
 
     // Verify closure + boxed upvalue survived collection
@@ -297,7 +285,6 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
 #[test]
 fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gc_init(4 << 20, 6), OK);
-    assert_eq!(gc_begin_step(), OK);
 
     let f_val = Value::FALSE.to_bits();
     let null_val = Value::NULL.to_bits();
@@ -407,7 +394,6 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(num_exact(inexact), fix(5));
 
     // Collect and verify rooted struct, winder->struct, and external survive
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
 
     let holder2 = root(1);
@@ -422,7 +408,6 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
 #[test]
 fn equal_finds_cycles_and_spends_work() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let first = gc_make_vector(1, Value::NULL.to_bits());
     let second = gc_make_vector(1, Value::NULL.to_bits());
     assert_eq!(gc_vector_set(first, 0, first), OK);
@@ -441,14 +426,12 @@ fn equal_finds_cycles_and_spends_work() {
     assert_eq!(equal(long, other), -ERR_OUT_OF_WORK);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_work_left(), 0);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn a_copy_to_the_scratch_buffer_spends_work_for_each_byte() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let mut long = string_from_bv(make_bytevector(16, u32::from(b'x')), 0, 16);
     while gc_string_byte_len(long) < 2048 {
         long = string_concat(long, long);
@@ -466,14 +449,12 @@ fn a_copy_to_the_scratch_buffer_spends_work_for_each_byte() {
     assert!(with_arena_mut(false, |rt| rt.scratch.bytes.starts_with(b"a name")));
     assert_eq!(gc_work_left(), 4);
     assert_eq!(gc_symbol_to_scratch(name), -ERR_OUT_OF_WORK);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn struct_types_take_more_than_64_fields() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let no = Value::FALSE.to_bits();
     let mut names = Vec::new();
     let mut flags = Vec::new();
@@ -486,27 +467,23 @@ fn struct_types_take_more_than_64_fields() {
     assert_eq!(struct_set(instance, 68, fix(5)), -ERR_IMMUTABLE);
     assert_eq!(struct_set(instance, 69, fix(5)), OK);
     assert_eq!(gc_struct_ref(instance, 69), fix(5));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 #[test]
 fn long_operations_spend_the_shared_allowance() {
     assert_eq!(gc_init(4 << 20, 1), OK);
     assert_ne!(gc_work_addr(), 0);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_set_work(100), OK);
     assert_ne!(gc_make_vector(60, fix(0)), ERROR_SENTINEL);
     assert_eq!(gc_work_left(), 40);
     assert_eq!(gc_make_vector(60, fix(0)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn structs_compare_by_fields_unless_their_type_is_an_identity_type() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let no = Value::FALSE.to_bits();
     let one = list(&[sym("x")]);
     let plain = make_struct_type(sym("plain"), no, one, list(&[fix(0)]), fix(0));
@@ -518,7 +495,6 @@ fn structs_compare_by_fields_unless_their_type_is_an_identity_type() {
         let second = make_struct(ty, &[fix(7)]);
         assert_eq!(equal(first, second), expected);
     }
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -526,7 +502,6 @@ fn structs_compare_by_fields_unless_their_type_is_an_identity_type() {
 fn a_collection_finds_the_indexes_that_externals_name() {
     const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_make_external(INDEXED, 0), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
     assert_eq!(gc_grow_external_marks(1), OK);
@@ -542,7 +517,6 @@ fn a_collection_finds_the_indexes_that_externals_name() {
     assert_eq!(indexes(), (vec![11, 22], 0));
     assert_eq!(gc_grow_external_marks(65), OK);
     assert_eq!(indexes(), (vec![11, 22], 0));
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     let (marked, collections) = indexes();
     assert_eq!(marked, [11]);
@@ -556,7 +530,6 @@ fn a_collection_finds_the_indexes_that_externals_name() {
 fn an_external_keeps_its_index_through_a_second_try() {
     const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_grow_external_marks(128), OK);
     for number in 0..200_000 {
         let made = gc_make_external(INDEXED, number % 128);
@@ -565,7 +538,6 @@ fn an_external_keeps_its_index_through_a_second_try() {
         assert!(crate::with_arena_mut(false, |rt| rt.arena.is_index_marked(u64::from(number % 128))), "external {number}");
     }
     assert!(gc_majors() > 0, "a full collection ran");
-    assert_eq!(gc_end_step(), OK);
     crate::reset();
 }
 
@@ -573,13 +545,11 @@ fn an_external_keeps_its_index_through_a_second_try() {
 #[test]
 fn a_run_takes_its_arguments_as_a_list() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let one = Value::fixnum(1).unwrap().to_bits();
     for arguments in [one, gc_cons(one, one)] {
         assert_eq!(gc_run_procedure(one, arguments), ERROR_SENTINEL);
         assert_eq!(crate::last_error(), ERR_TYPE as u32);
     }
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -587,7 +557,6 @@ fn a_run_takes_its_arguments_as_a_list() {
 #[test]
 fn a_host_charges_for_what_its_externals_keep() {
     assert_eq!(gc_init(8 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gch_charge(5 << 20, 1), OK);
     assert_eq!(gch_charge(5 << 20, 1), -ERR_OUT_OF_MEMORY);
     assert_eq!(gch_charge(i64::MAX, 1), -ERR_OUT_OF_MEMORY);
@@ -596,7 +565,6 @@ fn a_host_charges_for_what_its_externals_keep() {
     assert_eq!(gch_charge(-(5 << 20), 1), OK);
     assert_eq!(gch_charge(5 << 20, 1), OK);
     assert_eq!(gch_charge(i64::MIN, 1), OK);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -628,7 +596,6 @@ fn indexes() -> (Vec<u64>, usize) {
 #[test]
 fn collections_inside_a_long_step_free_its_garbage_and_keep_the_arguments() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     // Nothing else reaches the pair: only each call's own arguments keep it.
     let head = gc_cons(fix(7), fix(8));
     let majors = gc_majors();
@@ -640,14 +607,12 @@ fn collections_inside_a_long_step_free_its_garbage_and_keep_the_arguments() {
     // Had the pair been freed, a newer pair would have reused its memory.
     assert_eq!(gc_car(head), fix(7));
     assert_eq!(gc_cdr(head), fix(8));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn live_data_that_fills_the_arena_runs_out_of_memory_inside_a_step() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     // Live pairs fill memory, so the collections free nothing.
     let mut list = Value::NULL.to_bits();
     loop {
@@ -660,9 +625,52 @@ fn live_data_that_fills_the_arena_runs_out_of_memory_inside_a_step() {
         set_root(0, list);
     }
     assert_eq!(gc_car(list), fix(1));
-    // The step failed an allocation, and the collection at its end freed nothing either, so no step starts.
-    assert_eq!(gc_end_step(), -ERR_OUT_OF_MEMORY);
-    assert_eq!(gc_begin_step(), -ERR_OUT_OF_MEMORY);
+    // An allocation failed, and the collection that it made due frees nothing either, so no code runs.
+    assert_eq!(gc_maybe_collect(), -ERR_OUT_OF_MEMORY);
+    assert_eq!(gc_run_procedure(fix(1), Value::NULL.to_bits()), ERROR_SENTINEL);
+    assert_eq!(crate::last_error(), ERR_OUT_OF_MEMORY as u32);
+    // Once the host lets go of the data, it does.
+    set_root(0, Value::NULL.to_bits());
+    assert_eq!(gc_maybe_collect(), OK);
+    gc_reset();
+}
+
+/// Only the start of a run keeps its arguments: they are in no root. The collections here also move every object that they can.
+#[test]
+fn the_start_of_a_run_collects_what_is_due_and_returns_its_arguments_moved() {
+    assert_eq!(gc_init(4 << 20, 1), OK);
+    let mut pairs = [0; 4];
+    for (index, pair) in pairs.iter_mut().enumerate() {
+        *pair = gc_cons(fix(index as i64), Value::NULL.to_bits());
+    }
+    let before = (gc_majors(), gc_minors());
+    if cfg!(not(feature = "stress")) {
+        assert_eq!(crate::begin_run(pairs), Ok(pairs));
+        assert_eq!((gc_majors(), gc_minors()), before, "nothing was due");
+    }
+    with_arena_mut((), |rt| {
+        if let Some(arena) = rt.alone() {
+            arena.set_evacuate_all(true);
+            // Starts a major cycle, which the runs below finish.
+            arena.collect_slice(1);
+        }
+    });
+    let mut moved = pairs;
+    let mut runs = 0;
+    while gc_majors() == before.0 {
+        with_arena_mut((), |rt| {
+            // Garbage of compiled code, which allocates inline and so never collects itself.
+            rt.arena.mutate(|mc| while !mc.step_due() && ragwort_common_types::pair::Pairs::new(mc).cons(Value::NULL, Value::NULL).is_ok() {});
+        });
+        let Ok(args) = crate::begin_run(moved) else { panic!("the run does not start") };
+        moved = args;
+        runs += 1;
+        assert!(runs < 1_000, "the cycle never ends");
+    }
+    for (index, (pair, old)) in moved.into_iter().zip(pairs).enumerate() {
+        assert_ne!(pair, old, "{index}");
+        assert_eq!((gc_car(pair), gc_cdr(pair)), (fix(index as i64), Value::NULL.to_bits()), "{index}");
+    }
     gc_reset();
 }
 
@@ -749,7 +757,6 @@ fn repeated(byte: u32, len: u32) -> u64 {
 #[test]
 fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     assert_eq!(gc_init(1 << 20, 16), OK);
-    assert_eq!(gc_begin_step(), OK);
     crate::stress_collections(true);
     let majors = gc_majors();
     let no = Value::FALSE.to_bits();
@@ -1037,23 +1044,19 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
 
     assert!(gc_majors() > majors + 100, "the calls did not collect");
     crate::stress_collections(false);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn a_weak_reference_lets_its_target_die() {
     assert_eq!(gc_init(1 << 20, 2), OK);
-    assert_eq!(gc_begin_step(), OK);
     let (held, dropped) = (gc_cons(fix(1), fix(2)), gc_cons(fix(3), fix(4)));
     set_root(0, held);
     let (strong, weak) = (make_weak(held), make_weak(dropped));
     let plain = make_weak(fix(5));
     set_root(1, list(&[strong, weak, plain]));
     assert!(is_object::<WeakRef>(weak));
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
     let weaks = root(1);
     let (strong, weak, plain) = (gc_car(weaks), gc_car(gc_cdr(weaks)), gc_car(gc_cdr(gc_cdr(weaks))));
     assert_eq!(gc_car(weak_get(strong)), fix(1));
@@ -1062,14 +1065,12 @@ fn a_weak_reference_lets_its_target_die() {
     assert_eq!(weak_get(plain), fix(5));
     assert_eq!(weak_get(fix(5)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_TYPE as u32);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn an_ephemeron_entry_lives_only_while_its_key_does() {
     assert_eq!(gc_init(1 << 20, 2), OK);
-    assert_eq!(gc_begin_step(), OK);
     let table = make_ephemeron_table();
     set_root(0, table);
     assert!(is_object::<objects::EphemeronTable>(table));
@@ -1082,9 +1083,7 @@ fn an_ephemeron_entry_lives_only_while_its_key_does() {
     assert_eq!(ephemeron_has(table, dropped), 1);
     assert_eq!(ephemeron_get(table, fix(9)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_NOT_FOUND as u32);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
-    assert_eq!(gc_begin_step(), OK);
     let (table, kept) = (root(0), root(1));
     assert_eq!(ephemeron_len(table), 1);
     assert_eq!(gc_cdr(ephemeron_get(table, kept)), fix(10));
@@ -1095,14 +1094,12 @@ fn an_ephemeron_entry_lives_only_while_its_key_does() {
     assert_eq!(ephemeron_delete(table, kept), 0);
     assert_eq!(ephemeron_has(table, kept), 0);
     assert_eq!(ephemeron_len(gc_make_table()), -ERR_TYPE);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let (accent, ex) = (Value::char('\u{e9}').to_bits(), Value::char('x').to_bits());
     let text = repeated(65, 3);
     let builder = make_string_builder(8);
@@ -1132,7 +1129,6 @@ fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
     // Adding to the buffer did not change the string made before.
     assert_eq!((gc_string_len(made), string_buffer_len(buffer)), (4, 5));
     assert_eq!(string_buffer_len(builder), -ERR_TYPE);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -1149,56 +1145,44 @@ fn values_stored_directly_in_the_root_table_survive_minors_majors_and_evacuation
     let slot = 32;
 
     // A young value, then a minor collection.
-    assert_eq!(gc_begin_step(), OK);
     let young = numbered(1);
     set_root(slot as u32, young);
     watch(&[young]);
-    assert_eq!(gc_end_step(), OK);
     let minors = gc_minors();
     assert_eq!(gc_collect_minor(), OK);
     assert!(gc_minors() > minors, "no minor collection ran");
-    assert_eq!(gc_begin_step(), OK);
     survived("minor");
     churn(Value::NULL.to_bits());
     assert!(is_numbered(root(slot as u32), 1), "minor");
-    assert_eq!(gc_end_step(), OK);
 
     // A value stored while a major collection marks, after the table was scanned once.
     let majors = gc_majors();
     assert_eq!(gc_collect_slice(64), OK);
     assert!(with_arena_mut(false, |rt| rt.arena.phase() != ragwort_common_types::gc::Phase::Idle), "no major is marking");
-    assert_eq!(gc_begin_step(), OK);
     let marked = numbered(2);
     set_root(slot as u32, marked);
     watch(&[marked]);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(gc_collect(), OK);
     assert!(gc_majors() > majors, "no major collection ran");
-    assert_eq!(gc_begin_step(), OK);
     survived("major");
     churn(Value::NULL.to_bits());
     assert!(is_numbered(root(slot as u32), 2), "major");
-    assert_eq!(gc_end_step(), OK);
 
     // An evacuation moves the value, and the slot follows it.
-    assert_eq!(gc_begin_step(), OK);
     // Garbage first, so the value lands on lines claimed since the last sweep, which an evacuation takes.
     for _ in 0..4096 {
         assert_ne!(gc_cons(fix(0), fix(0)), ERROR_SENTINEL);
     }
     let moved = numbered(3);
     set_root(slot as u32, moved);
-    assert_eq!(gc_end_step(), OK);
     let before = root(slot as u32);
     with_arena_mut(None, |rt| rt.alone().map(|arena| arena.set_evacuate_all(true)));
     assert_eq!(gc_collect(), OK);
     with_arena_mut(None, |rt| rt.alone().map(|arena| arena.set_evacuate_all(false)));
-    assert_eq!(gc_begin_step(), OK);
     churn(Value::NULL.to_bits());
     let after = root(slot as u32);
     assert_ne!(after, before, "the evacuation moved nothing");
     assert!(is_numbered(after, 3), "evacuation");
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -1255,7 +1239,6 @@ fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
     const LARGE: u32 = 7000 << 10;
     for case in ["string", "symbol", "bytevector", "shape", "strings"] {
         assert_eq!(gc_init(8 << 20, 1), OK);
-        assert_eq!(gc_begin_step(), OK);
         assert_ne!(gc_scratch_reserve(LARGE), 0);
         with_arena_mut((), |rt| rt.scratch.bytes.fill(b'a'));
         // Nothing holds what a round makes. The small text is too little garbage for a call to ask for a collection first.
@@ -1263,7 +1246,6 @@ fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
             assert_ne!(from_scratch(case, 900_000), ERROR_SENTINEL, "{case}, round {round}");
             assert_ne!(from_scratch(case, LARGE), ERROR_SENTINEL, "{case}, round {round}");
         }
-        assert_eq!(gc_end_step(), OK);
         gc_reset();
     }
 }
@@ -1271,7 +1253,6 @@ fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
 #[test]
 fn pages_full_of_garbage_make_room_for_a_large_string() {
     assert_eq!(gc_init(8 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_ne!(gc_scratch_reserve(4 << 20), 0);
     with_arena_mut((), |rt| rt.scratch.bytes.fill(b'a'));
     // The characters of a large string are kept outside the pages, so it needs the budget of the pages that are free again.
@@ -1281,6 +1262,5 @@ fn pages_full_of_garbage_make_room_for_a_large_string() {
     for round in 0..3 {
         assert_ne!(gc_string_from_scratch(4 << 20), ERROR_SENTINEL, "round {round}");
     }
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }

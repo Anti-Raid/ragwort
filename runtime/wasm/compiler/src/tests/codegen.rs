@@ -316,7 +316,6 @@ impl Loaded {
         loaded.error_word = loaded.call(Which::Runtime, "gc_last_error_addr", &[]) as usize;
         assert_eq!(loaded.call(Which::Support, "init", &[]), 1);
         loaded.window = loaded.call(Which::Runtime, "gc_stack_window", &[]) as usize;
-        assert_eq!(loaded.call(Which::Runtime, "gc_begin_step", &[]), 0);
         assert_eq!(loaded.call(Which::Runtime, "gc_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
         loaded.load(mc, compiled);
         loaded.next_slice();
@@ -329,6 +328,13 @@ impl Loaded {
         // The program vector goes to its root slot first: each value made after it is stored in it before the next call that
         // may collect, so a collection inside the step keeps it. The parts of the constants follow them there.
         let copied = Copied::of(mc, &compiled.constants);
+        // This load may move objects, so it comes before the first value that is held here.
+        for value in &copied.values {
+            if value.downcast::<WasmClauses>(mc).is_some() {
+                self.register_clauses();
+                break;
+            }
+        }
         let count = ragwort_wasm_layout::PROGRAM_CONSTANTS + copied.values.len() as u32;
         let program = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(count as i32), Val::I64(bits(Value::VOID))]);
         self.set_root(0, program);
@@ -392,10 +398,9 @@ impl Loaded {
     }
 
     /// Makes the clause table of a `case-lambda`, which only the runtime's own loader makes: a vector of as many items, whose
-    /// header and reference get the type of a clause table.
+    /// header and reference get the type of a clause table. The runtime must know that type ([`Loaded::register_clauses`]).
     fn clauses(&mut self, words: &[u64]) -> i64 {
         const _: () = assert!(WASM_CLAUSES.fields == VECTOR.fields);
-        self.register_clauses();
         let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(words.len() as i32), Val::I64(bits(Value::VOID))]);
         self.write_word(vector, 0, u64::from(WASM_CLAUSES.number) | (words.len() as u64) << LENGTH_SHIFT);
         for (index, word) in words.iter().enumerate() {
@@ -543,9 +548,7 @@ impl Loaded {
         let mut pauses = 0;
         while result == SENTINEL && self.status() == STATUS_PAUSED {
             pauses += 1;
-            assert_eq!(self.call(Which::Runtime, "gc_end_step", &[]), 0);
             assert_eq!(self.call(Which::Runtime, "gc_collect_evacuating", &[]), 0);
-            assert_eq!(self.call(Which::Runtime, "gc_begin_step", &[]), 0);
             self.next_slice();
             result = self.call(Which::Support, "continue_run", &[]);
         }

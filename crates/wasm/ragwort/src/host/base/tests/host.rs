@@ -1,6 +1,6 @@
 use ragwort_wasm_engine::layout::{
     BOX, COMPILER_OPTIONS_NO_LIMIT, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, STRUCT,
-    STRUCT_KIND_OFFSET, TYPE_MASK, TYPE_SHIFT, VALUE_NULL, VALUE_TRUE, VECTOR, WINDOW_BASE, WINDOW_END,
+    STRUCT_KIND_OFFSET, TYPE_MASK, TYPE_SHIFT, VALUE_NULL, VALUE_TRUE, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
 };
 
 use super::*;
@@ -27,8 +27,7 @@ fn items(value: GcRef<'_>) -> Vec<Word> {
 #[test]
 fn slots_are_pushed_read_and_popped_in_order() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
     assert_eq!(host.push_args(&[fixnum(1), fixnum(2)]), Ok(start));
@@ -50,8 +49,7 @@ fn slots_are_pushed_read_and_popped_in_order() {
 #[test]
 fn a_call_pushes_its_arguments_and_spends_one_unit_of_work() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
     // The last call does not fit the stack segment, and growing it costs work of its own.
@@ -82,8 +80,7 @@ fn a_call_pushes_its_arguments_and_spends_one_unit_of_work() {
 #[test]
 fn slots_in_place_are_those_in_use() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let first = host.push_args(&[1, 2, 3].map(fixnum)).expect("room");
     let (_, slots) = host.slots_in_place(first, 3).expect("the slots");
@@ -97,8 +94,7 @@ fn slots_in_place_are_those_in_use() {
 #[test]
 fn a_result_takes_the_place_of_the_slots_of_a_call() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.push_args(&[fixnum(1), fixnum(2), fixnum(3), fixnum(4)]).expect("room");
     let top = start.above(4);
@@ -125,8 +121,7 @@ fn a_result_takes_the_place_of_the_slots_of_a_call() {
 #[test]
 fn slots_are_read_in_the_order_that_the_host_lists_them() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.push_args(&[fixnum(1), fixnum(2), fixnum(3)]).expect("room");
     let mut words = [fixnum(0); 4];
@@ -140,8 +135,7 @@ fn slots_are_read_in_the_order_that_the_host_lists_them() {
 #[test]
 fn a_push_grows_the_stack_and_keeps_what_is_on_it() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
     let mut words = Vec::new();
@@ -161,8 +155,7 @@ fn a_push_grows_the_stack_and_keeps_what_is_on_it() {
 #[test]
 fn a_slot_is_pushed_again_and_stays_as_it_is() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.push_args(&[fixnum(1), fixnum(2)]).expect("room");
     assert_eq!(host.push_slot(start), Ok(start.above(2)));
@@ -182,8 +175,7 @@ fn a_slot_is_pushed_again_and_stays_as_it_is() {
 #[test]
 fn a_push_past_the_budget_fails_and_pushes_nothing() {
     let mut runtime = runtime(2 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
     assert_eq!(host.push_args(&vec![fixnum(0); 1 << 20]), Err(Fault::OutOfMemory));
@@ -195,8 +187,7 @@ fn a_push_past_the_budget_fails_and_pushes_nothing() {
 #[test]
 fn a_collection_keeps_a_pushed_object() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
     for number in 0..100 {
@@ -204,7 +195,7 @@ fn a_collection_keeps_a_pushed_object() {
         host.push_args(&[vector]).expect("room");
         // Garbage, which reuses the memory of any vector that the collection freed.
         host.call_value(Export::MakeVector, &[50, VALUE_NULL]).expect("a vector");
-        host.call_status(Export::CollectInStep, &[]).expect("a collection");
+        host.call_status(Export::MaybeCollect, &[]).expect("a collection");
     }
     for number in 0..100 {
         let vector = host.slot(start.above(number)).expect("a slot");
@@ -220,8 +211,7 @@ fn objects_are_read_in_place() {
         (rg/intr vector (rg/intr cons 1 2) (rg/intr box 3) (rg/intr vector 4 5 6) '#(7 8) (point 9 #t) (rg/intr vector)
             \"a string of the arena\" 10)";
     let last = run(&mut runtime, source);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let start = host.push_root(&last).expect("room");
     let host = host.base_mut();
     let all = host.view_cells::<Vector>(start).expect("sound memory").expect("a vector");
@@ -310,8 +300,7 @@ fn a_value_has_the_kind_that_type_of_names() {
     source.push(')');
     let last = run(&mut runtime, &source);
     let mut missing = std::collections::HashSet::from(Kind::ALL);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let start = host.push_root(&last).expect("room");
     let host = host.base_mut();
     let rows = host.view_cells::<Vector>(start).expect("sound memory").expect("a vector");
@@ -329,8 +318,7 @@ fn a_value_has_the_kind_that_type_of_names() {
 #[test]
 fn a_host_s_own_values_and_the_runtime_s_objects_have_a_kind() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     // The kind number and the handle are the host's own.
     let external = host.call_value(Export::MakeExternal, &[1, 7]).expect("room").word();
@@ -345,8 +333,7 @@ fn a_host_s_own_values_and_the_runtime_s_objects_have_a_kind() {
 fn a_list_knows_its_length_and_a_table_its_entries() {
     let mut runtime = runtime(16 << 20);
     let last = run(&mut runtime, "(rg/intr vector (rg/intr cons 1 (rg/intr cons 2 '())) {'a 1 'b 2})");
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let start = host.push_root(&last).expect("room");
     let host = host.base_mut();
     let all = host.view_cells::<Vector>(start).expect("sound memory").expect("a vector");
@@ -364,8 +351,7 @@ fn a_list_knows_its_length_and_a_table_its_entries() {
 #[test]
 fn a_failed_call_gives_the_fault_of_its_status() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     assert_eq!(host.call_value(Export::Car, &[fixnum(1).bits()]).err(), Some(Fault::WrongType));
     let vector = host.call_value(Export::MakeVector, &[2, VALUE_NULL]).expect("a vector").word().bits();
@@ -444,8 +430,7 @@ impl Access for Broken {
 #[test]
 fn the_runtime_s_records_are_read_in_place() {
     let mut runtime = runtime(16 << 20);
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
     // A pair takes three words from the bump-allocation window, or moves the window to other free space.

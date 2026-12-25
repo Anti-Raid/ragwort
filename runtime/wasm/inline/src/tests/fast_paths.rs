@@ -399,7 +399,7 @@ fn counted_table_get_hinted(mut caller: Caller<'_, ()>, table: i64, key: i64, ce
     typed.call(&mut caller, (table, key, cell)).expect("gc_table_get_hinted")
 }
 
-/// The runtime asset and the probe module, linked in one store, inside a step of a fresh arena.
+/// The runtime asset and the probe module, linked in one store, with a fresh arena.
 struct Linked {
     store: Store<()>,
     runtime: Instance,
@@ -437,10 +437,9 @@ impl Linked {
         linked
     }
 
-    /// Starts a fresh arena and a step, and loads the heap base into the probe module.
+    /// Starts a fresh arena, and loads the heap base into the probe module.
     fn start(&mut self) {
         assert_eq!(self.runtime_call::<(i32, i32), i32>("gc_init", (8 << 20, 4)), 0);
-        assert_eq!(self.runtime_call::<(), i32>("gc_begin_step", ()), 0);
         assert_eq!(self.probe_call::<(), i32>("init", ()), 1, "the stamps differ: rebuild the runtime asset");
     }
 
@@ -953,16 +952,13 @@ impl Linked {
         self.runtime_value::<(i32, i64)>("gc_make_vector", (len, Value::FALSE.to_bits() as i64)) as u64
     }
 
-    /// Ends the step, runs `collection` (`gc_collect`, `gc_collect_minor`, or `gc_collect_slice` with `work`), and
-    /// begins a new step.
+    /// Runs `collection` (`gc_collect`, `gc_collect_minor`, or `gc_collect_slice` with `work`).
     fn collect(&mut self, collection: &str, work: Option<i32>) {
-        assert_eq!(self.runtime_call::<(), i32>("gc_end_step", ()), 0);
         let status = match work {
             Some(work) => self.runtime_call::<i32, i32>(collection, work),
             None => self.runtime_call::<(), i32>(collection, ()),
         };
         assert!(status >= 0, "{collection}: {status}");
-        assert_eq!(self.runtime_call::<(), i32>("gc_begin_step", ()), 0);
     }
 
     /// Returns the address of root slot `index`.
@@ -1989,9 +1985,7 @@ fn check_moved_shape(mut linked: Linked) {
     assert!(!linked.read_calls(Probe::TableRef, kept, a, fixnum(2)));
     let mut moved = false;
     for _ in 0..4 {
-        assert_eq!(linked.runtime_call::<(), i32>("gc_end_step", ()), 0);
         assert_eq!(linked.runtime_call::<(), i32>("gc_collect", ()), 0);
-        assert_eq!(linked.runtime_call::<(), i32>("gc_begin_step", ()), 0);
         let record = linked.root(0);
         let key = linked.root(1);
         moved = linked.record_shape(record) != old_shape;
@@ -2278,12 +2272,11 @@ fn check_allocation_fallback(mut linked: Linked) {
     let bx = linked.runtime_call::<i64, i64>("gc_car", pair);
     assert_eq!(linked.runtime_call::<i64, i64>("gc_box_get", bx) as u64, fixnum(1234));
 
-    // 3. Inline allocations update `young`, so allocating past the nursery triggers minor collections across steps.
+    // 3. Inline allocations update `young`, so allocating past the nursery triggers minor collections.
     let minors_before = linked.runtime_call::<(), i64>("gc_minors", ());
     for _ in 0..40 {
-        assert_eq!(linked.runtime_call::<(), i32>("gc_end_step", ()), 0);
-        assert_eq!(linked.runtime_call::<(), i32>("gc_begin_step", ()), 0);
-        // Allocate ~16 KiB of dead pairs per step (~640 KiB total > 256 KiB nursery).
+        assert_eq!(linked.runtime_call::<(), i32>("gc_maybe_collect", ()), 0);
+        // Allocate ~16 KiB of dead pairs per round (~640 KiB total > 256 KiB nursery).
         for i in 0..512i64 {
             let _ = linked.probe_call::<(i64, i64), i64>("cons", (fixnum(i) as i64, Value::NULL.to_bits() as i64));
         }

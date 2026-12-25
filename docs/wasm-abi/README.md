@@ -11,7 +11,7 @@ The ABI is split into one file per part of the system. Each section keeps its nu
 | --- | --- | --- |
 | [Module exports and memory model](module-and-memory.md) | 1 | The exports, the Wasm baseline, and the fixed addresses in `memory`. |
 | [Values, errors and object identity](values-and-errors.md) | 2, 3 | Value encoding, return conventions, status codes, and the objects shared with the bytecode VM. |
-| [Steps, collection and fuel](steps-collection-and-fuel.md) | 4.1–4.3 | Steps, collections inside a step, and the work allowance. |
+| [Collection and fuel](collection-and-fuel.md) | 4.1–4.3 | When objects move, collections while code runs, and the work allowance. |
 | [Layout facts, the write barrier and inline reads](layout-barrier-and-inline-reads.md) | 4.6, 4.7, 4.12, 4.22 | The layout constants and stamp, the inline write barrier, and inline reads of tables and strings. |
 | [Coroutines, records and calls](coroutines-records-and-calls.md) | 4.4, 4.8, 4.15–4.17 | Segmented stacks, intrinsic calls, continuation records and the calling convention, arguments, and closing coroutines. |
 | [Host calls, externals, the scope and direct reads](host-calls-objects-scope-and-direct-reads.md) | 4.5, 4.9–4.11, 4.13, 4.14 | Externals, host calls, root slots, and host direct reads. 4.10 only says what replaces host objects, and 4.13 only points to 4.4. |
@@ -19,7 +19,7 @@ The ABI is split into one file per part of the system. Each section keeps its nu
 | [Export reference](exports.md) | 5.1–5.21 | Every export, by group. |
 | [Intrinsics](intrinsics.md) | — | The export of every intrinsic, with the arguments that it takes. |
 
-Reading order: the module and memory model, then values and errors, then steps, collection and fuel. A host that
+Reading order: the module and memory model, then values and errors, then collection and fuel. A host that
 runs no compiled code needs those, the export reference and the direct reads (4.14). Compiled code adds the layout facts, then coroutines, records and
 calls, then compiled programs and loading. A host with host calls or externals adds that file.
 
@@ -35,16 +35,16 @@ What a host must do, and what it may do for speed. Every fact comes from `assets
 - the imports: `ragwort.host_code` for the runtime (4.19); `ragwort.host_call` for compiled code (4.9); and, if a module imports `ragwort.host` / `<name>`, that import. A module decides which imports it uses, and an instance needs every one. A JavaScript host can define the typed imports generically, one function per host-call name in the import object: its `i64` parameters arrive as `BigInt`, and it returns its three results as an array, which the JS API takes for multi-value. That costs a `BigInt` per argument and an array per call. A later compile option could emit only `ragwort.host_call`, whose arguments are on the segment and read as two `u32` halves without `BigInt`; it is not built.
 - the exports that it needs (section 5), the statuses and the last-error word (section 2);
 - the stack window: arguments at `Window.sp`, and segments that move when they grow (4.4, 4.8, 4.9);
-- the root window, for values kept across steps (4.11);
-- the current stack and its rules (4.2, 4.4): there is always a current stack, and outside any coroutine it is the main stack. Collections inside a step are always on, so every object that the host holds inside a step is on the current stack below `sp`, or in a root slot, at each export call. Compiled code keeps its live values below `sp` at each call that may collect (4.18).
+- the root window, for values kept from one run to the next (4.11);
+- the current stack and its rules (4.2, 4.4): there is always a current stack, and outside any coroutine it is the main stack. Any allocating call may collect, so every object that the host holds is on the current stack below `sp`, or in a root slot, at each export call. After a call that may move objects (4.1), the host reads its values again from there. Compiled code keeps its live values below `sp` at each call that may collect (4.18).
 - entering and driving compiled code (4.15): one shared `funcref` table, imported by every module as `env.table` with its own `env.table_base`; the support module, whose bytes the runtime gives (`gc_support_module`), instantiated first and its `init` called; runs entered through its `enter_n` exports; and the loop over a run's result:
   - a value: the run returned it;
-  - `ERROR_SENTINEL` with `STATUS_PAUSED`: compiled code paused at a charge. The host reaches a step boundary (`gc_end_step`, any collection, `gc_begin_step`), sets the next slice with `gc_set_pause`, and calls `continue_run`. A host that wants the run to end instead calls `gc_unwind_run`;
+  - `ERROR_SENTINEL` with `STATUS_PAUSED`: compiled code paused at a charge. The host calls `gc_maybe_collect`, sets the next slice with `gc_set_pause`, and calls `continue_run`. A host that wants the run to end instead calls `gc_unwind_run`;
   - `ERROR_SENTINEL` with `STATUS_RAISED`: a raise found no guard. The run's records are gone, and the raised value is at `Window.value` until the next control call;
   - `ERROR_SENTINEL` with any other status: a fatal fault. The host calls `gc_unwind_run` before it enters again.
-  - an engine trap, such as a fuel or epoch limit of the engine: the trap may have stopped compiled code or the runtime part way, with its state half changed, and the host cannot tell. The host makes no more calls of that instance, not even `gc_unwind_run` or `gc_end_step`, and starts a new one. The same holds for a trap of any export call, inside a run or not. `ragwort-wasm-wasmtime` records the first trap and refuses every call after it, so a Rust host needs no check of its own.
+  - an engine trap, such as a fuel or epoch limit of the engine: the trap may have stopped compiled code or the runtime part way, with its state half changed, and the host cannot tell. The host makes no more calls of that instance, not even `gc_unwind_run`, and starts a new one. The same holds for a trap of any export call, inside a run or not. `ragwort-wasm-wasmtime` records the first trap and refuses every call after it, so a Rust host needs no check of its own.
 - loading compiled code (4.18–4.20): the host compiles nothing. It loads source through `gc_load_module` (4.20), which needs `ragwort.host_code`, and runs the procedure that it returns with `gc_run_procedure` or, on a coroutine, `gc_run_coroutine` (4.19). Such a host declares its host calls first with `gc_set_hosts` (4.9), so that the source can call them by name. Its forms share a few modules, which the host links once each and numbers with `gc_program_linked` (4.20).
-- callbacks, for a host whose host calls call procedures (4.9): running the procedure in a coroutine above the host's values, collecting at its pauses inside the step, and refusing nesting deeper than a limit of its own.
+- callbacks, for a host whose host calls call procedures (4.9): running the procedure in a coroutine above the host's values, calling `gc_maybe_collect` at its pauses, and refusing nesting deeper than a limit of its own.
 
 **Optional speedups**, each with the exports that give the same answer:
 

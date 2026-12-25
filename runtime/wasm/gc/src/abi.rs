@@ -136,13 +136,11 @@ exports! {
     fn gc_limit_bytes() -> u32 = crate::limit_bytes;
     fn gc_majors() -> u64 = crate::majors;
     fn gc_minors() -> u64 = crate::minors;
-    fn gc_begin_step() -> i32 = crate::begin_step;
-    fn gc_end_step() -> i32 = crate::end_step;
     fn gc_collect() -> i32 = crate::collect;
     fn gc_collect_evacuating() -> i32 = crate::collect_evacuating;
     fn gc_collect_minor() -> i32 = crate::collect_minor;
     fn gc_collect_slice(work: u32) -> i32 = crate::collect_slice;
-    fn gc_collect_in_step() -> i32 = crate::collect_in_step;
+    fn gc_maybe_collect() -> i32 = crate::maybe_collect;
     fn gc_set_work(limit: u64) -> i32 = crate::set_work;
     fn gc_work_left() -> u64 = crate::work_left;
     fn gc_work_addr() -> u32 = crate::work_addr;

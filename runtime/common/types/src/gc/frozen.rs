@@ -254,6 +254,10 @@ impl FrozenTable {
 
     /// Empties the slots of up to `max` dead values. It runs between steps, when nothing can
     /// borrow the values.
+    pub(crate) fn has_dead(&self) -> bool {
+        !self.dead.borrow().is_empty()
+    }
+
     pub(crate) fn free_dead(&mut self, budget: &Budget, max: usize) {
         let (free, dead) = (self.free.get_mut(), self.dead.get_mut());
         let keep = dead.len().saturating_sub(max);

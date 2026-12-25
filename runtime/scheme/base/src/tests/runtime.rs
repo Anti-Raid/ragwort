@@ -81,7 +81,7 @@ pub enum Outcome {
     Failed(Root),
 }
 
-/// An instance of the runtime. Each method runs a step of its own.
+/// An instance of the runtime. Each method uses a `Host` of its own.
 pub struct TestRuntime(Runtime<Wasmtime>);
 
 impl TestRuntime {
@@ -94,16 +94,14 @@ impl TestRuntime {
 
     /// Makes an empty table, in which `require`s look modules up by name.
     pub fn make_libraries(&mut self) -> Root {
-        let mut step = self.0.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.0.host().expect("memory");
         let table = host.push_table().expect("room");
         host.root_slot(table).expect("room")
     }
 
     /// Adds `module` to `libraries` under `name`.
     pub fn add_to_libraries(&mut self, libraries: &Root, name: &str, module: &Root) {
-        let mut step = self.0.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.0.host().expect("memory");
         let libraries = host.push_root(libraries).expect("room");
         let name = host.push_string(name).expect("room");
         let module = host.push_root(module).expect("room");
@@ -125,8 +123,7 @@ impl TestRuntime {
         fuel: u64,
         options: &CompilerOptions,
     ) -> Result<Outcome, Fault> {
-        let mut step = self.0.step().map_err(fault_of)?;
-        let mut host = step.host().map_err(fault_of)?;
+        let mut host = self.0.host().map_err(fault_of)?;
         host.set_fuel(fuel).map_err(fault_of)?;
         host.set_compiler_options(options).map_err(fault_of)?;
         let libraries = host.push_root(libraries).map_err(fault_of)?;
@@ -159,39 +156,34 @@ impl TestRuntime {
         } else {
             PrintMode::Display
         };
-        let mut step = self.0.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.0.host().expect("memory");
         let value = host.push_root(value).expect("room");
         host.print(value, mode).expect("the value prints")
     }
 
     /// Returns the report of the raised value `raised`, as a host shows it.
     pub fn report(&mut self, raised: &Raised) -> String {
-        let mut step = self.0.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.0.host().expect("memory");
         host.render_raised(raised).expect("the report")
     }
 
     /// Returns what the error of a load that failed says.
     pub fn problem(&mut self, error: &Root) -> LoadProblem {
-        let mut step = self.0.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.0.host().expect("memory");
         let error = host.push_root(error).expect("room");
         host.load_problem(error).expect("the problem")
     }
 
     /// Returns the texts of a list of strings, such as the warnings of a load.
     pub fn strings(&mut self, list: &Root) -> Vec<String> {
-        let mut step = self.0.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.0.host().expect("memory");
         let list = host.push_root(list).expect("room");
         host.read_strings(list).expect("a list of strings")
     }
 
     /// Returns the fault of the error object `raised`, by its kind.
     pub fn raised_fault(&mut self, raised: &Raised) -> Fault {
-        let mut step = self.0.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.0.host().expect("memory");
         let bits = host.read_root(&raised.value).expect("the raised value").word().bits();
         let kind = host.base_mut().call(Export::ErrorKind, &[bits]).expect("gc_error_kind") as i32;
         let index = usize::try_from(kind).unwrap_or_else(|_| panic!("raised a value that is not an error object"));

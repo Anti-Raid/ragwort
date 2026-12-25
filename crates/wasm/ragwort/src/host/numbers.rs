@@ -69,21 +69,19 @@ impl Host<'_> {
     /// Pushes the integer `number`, and returns its slot. Calls the runtime only for a number that no value word holds, and may collect
     /// then.
     pub fn push_integer(&mut self, number: i64) -> Result<Slot, Fault> {
-        let word = match Word::from_i64(number) {
-            Some(word) => word,
-            None => self.base.call_value(Export::NumFromI64, &[number as u64])?.word(),
-        };
-        self.base.push_args(&[word])
+        match Word::from_i64(number) {
+            Some(word) => self.base.push_args(&[word]),
+            None => self.base.call_push(Export::NumFromI64, &[number as u64]),
+        }
     }
 
     /// Pushes the inexact real `real`, and returns its slot. Calls the runtime only for a real that no value word holds, and may collect
     /// then.
     pub fn push_real(&mut self, real: f64) -> Result<Slot, Fault> {
-        let word = match Word::from_f64(real) {
-            Some(word) => word,
-            None => self.base.call_value(Export::Flonum, &[real.to_bits()])?.word(),
-        };
-        self.base.push_args(&[word])
+        match Word::from_f64(real) {
+            Some(word) => self.base.push_args(&[word]),
+            None => self.base.call_push(Export::Flonum, &[real.to_bits()]),
+        }
     }
 
     pub fn push_boolean(&mut self, truth: bool) -> Result<Slot, Fault> {

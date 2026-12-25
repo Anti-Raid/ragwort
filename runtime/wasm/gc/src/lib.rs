@@ -50,6 +50,10 @@ pub(crate) const SMALL: usize = 64;
 /// [`compile::load_module`].
 pub(crate) const LOADS: usize = coroutines::STACK_ROOTS;
 
+/// The most value arguments of an export that runs compiled code. The root slots after [`LOADS`] hold them while [`begin_run`]
+/// collects.
+const RUN_ARGS: usize = 4;
+
 /// Returns the most bytes that an arena may charge for memory outside its pages: a fifth of the Rust heap that the module's
 /// memory has room for past the arena (`RAGWORT_WASM_HEAP_MB`), or no limit off wasm. The rest of the heap covers what
 /// nothing charges: a compile of deeply nested code peaks at about four times the bytes of its charged syntax tree.
@@ -73,9 +77,6 @@ pub(crate) struct Runtime {
     /// Where the host finds the root slots. Boxed so that its address stays the same while the runtime moves.
     pub(crate) root_window: Box<RootWindow>,
     pub(crate) stacks: coroutines::Stacks,
-    /// True between `gc_begin_step` and `gc_end_step`, while the arena holds the step open. Every call in it then skips
-    /// the setup of a step.
-    pub(crate) in_step: bool,
     /// Reusable byte buffer for zero-unsafe string/symbol literal loading from Wasm data segments.
     pub(crate) scratch: ScratchBuffer,
 }
@@ -167,20 +168,18 @@ impl Runtime {
         Rc::get_mut(&mut self.arena)
     }
 
-    /// Fails with [`ERR_BUSY`] while an export that calls the host shares the arena.
+    /// Returns whether an export runs compiled code, or shares the arena to do so.
+    fn busy(&self) -> bool {
+        calls::running() || Rc::strong_count(&self.arena) > 1
+    }
+
+    /// Fails with [`ERR_BUSY`] while an export runs compiled code, or shares the arena to do so.
     pub(crate) fn not_busy(&self) -> Result<(), i32> {
-        if Rc::strong_count(&self.arena) > 1 {
+        if self.busy() {
             set_last_error(ERR_BUSY);
             return Err(-ERR_BUSY);
         }
         Ok(())
-    }
-
-    /// Holds the step open again after a collection that ran inside it.
-    pub(crate) fn reopen_step(&self) {
-        if self.in_step {
-            self.arena.open_step();
-        }
     }
 
     /// Points the root window at the arena's host root slots, which move when they grow.
@@ -191,8 +190,8 @@ impl Runtime {
     }
 
     /// Asks compiled code to pause at its next charge when the step is due to end. Its inline allocations are not counted
-    /// by [`room`], so a collection inside the step may not come in time for them; the pause brings them to a step
-    /// boundary instead. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
+    /// by [`room`], so a collection inside the step may not come in time for them; the pause brings them to
+    /// [`maybe_collect`] instead. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     pub(crate) fn pause_if_due(&mut self) {
         if self.arena.mutate(|mc| mc.step_due()) {
             self.stacks.pause_now();
@@ -203,6 +202,52 @@ impl Runtime {
     fn leave_step(&mut self) {
         self.arena.close_step();
         intrinsics::forget_failure();
+    }
+
+    /// Returns whether the collector has work to do between two runs. In a stress build, always.
+    fn owes_work(&self) -> bool {
+        cfg!(feature = "stress") || self.arena.step_end_due()
+    }
+
+    /// Does the collector's work that is due while no compiled code runs, so objects may move. The arena then holds a new step
+    /// open. In a stress build, every object that can move does.
+    ///
+    /// Fails with [`ERR_OUT_OF_MEMORY`] if live data nearly fills the arena.
+    fn collect_between_runs(&mut self) -> Result<(), i32> {
+        let settled = self.settle_stacks();
+        // Moving everything needs room for a second copy.
+        if cfg!(feature = "stress") && self.arena.used() < self.arena.limit() / 2 {
+            self.evacuate();
+        }
+        self.leave_step();
+        let begun = match self.alone() {
+            Some(arena) => {
+                // The call that ran out of memory has reported it. What matters now is whether the collection made room.
+                let _reported = arena.end_step();
+                arena.begin_step()
+            }
+            None => Ok(()),
+        };
+        self.arena.open_step();
+        let status = self.collected(settled, OK);
+        if begun.is_err() {
+            return Err(ERR_OUT_OF_MEMORY);
+        }
+        if status < 0 {
+            return Err(-status);
+        }
+        Ok(())
+    }
+
+    /// Runs a full collection that moves every object that it can.
+    fn evacuate(&mut self) {
+        self.leave_step();
+        if let Some(arena) = self.alone() {
+            arena.set_evacuate_all(true);
+            arena.collect();
+            arena.set_evacuate_all(false);
+        }
+        self.arena.open_step();
     }
 
     /// Collects inside the held step for an operation that [`room`] stopped, keeping the value arguments that the export
@@ -578,7 +623,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
     RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
     // The arena's own roots hold the main program's segment, the running coroutine, and the values of the stack window.
-    match Arena::try_new(limit_bytes as usize, LOADS + 1) {
+    match Arena::try_new(limit_bytes as usize, LOADS + 1 + RUN_ARGS) {
         Ok(mut arena) => {
             // Pre-register every type that compiled Wasm may allocate inline, so the collector knows its descriptor
             // even before Rust ever allocates one.
@@ -596,7 +641,9 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             }
             let made = arena.mutate(|mc| {
                 mc.grow_host_roots(roots as usize)?;
-                mc.set_root(LOADS, Value::NULL);
+                for index in LOADS..=LOADS + RUN_ARGS {
+                    mc.set_root(index, Value::NULL);
+                }
                 // `to-string` and interpolated strings write values with the arena's printer.
                 ragwort_common_core::printer::Printers(mc).set_arena(&print::PRINTER)?;
                 Ok::<_, ragwort_common_types::Error>((coroutines::Stacks::new(mc)?, ragwort_common_types::symbol::Symbols::of_arena(mc)?.seed(mc)))
@@ -614,7 +661,9 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             let root_window = Box::new(RootWindow { base: Cell::new(0), len: Cell::new(0) });
             hints::new_arena(seed);
             compile::reset_compiler_options();
-            let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, in_step: false, scratch: ScratchBuffer::new() };
+            let runtime = Runtime { arena: Rc::new(arena), root_window, stacks, scratch: ScratchBuffer::new() };
+            // The step stays open: only a collection between two runs closes it.
+            runtime.arena.open_step();
             runtime.show_roots();
             RUNTIME.with(|cell| {
                 *cell.borrow_mut() = Some(runtime);
@@ -733,57 +782,6 @@ pub fn minors() -> u64 {
     with_arena_mut(0, |rt| rt.arena.collections().1)
 }
 
-/// Begins a GC step (mirroring `Arena::begin_step`).
-pub fn begin_step() -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        if let Err(status) = rt.not_busy() {
-            return status;
-        }
-        let synced = rt.settle_stacks();
-        rt.leave_step();
-        let begun = rt.alone().map_or(Ok(()), Arena::begin_step);
-        let status = match begun {
-            Ok(()) => {
-                rt.arena.open_step();
-                rt.in_step = true;
-                rt.stacks.forget_pause_now();
-                coroutines::records::debug::forget_raise_site();
-                set_last_error(OK);
-                OK
-            }
-            Err(_) => {
-                set_last_error(ERR_OUT_OF_MEMORY);
-                -ERR_OUT_OF_MEMORY
-            }
-        };
-        rt.collected(synced, status)
-    })
-}
-
-/// Ends a GC step (mirroring `Arena::end_step`).
-pub fn end_step() -> i32 {
-    with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        if let Err(status) = rt.not_busy() {
-            return status;
-        }
-        let synced = rt.settle_stacks();
-        rt.leave_step();
-        rt.in_step = false;
-        let ended = rt.alone().map_or(Ok(()), Arena::end_step);
-        let status = match ended {
-            Ok(()) => {
-                set_last_error(OK);
-                OK
-            }
-            Err(_) => {
-                set_last_error(ERR_OUT_OF_MEMORY);
-                -ERR_OUT_OF_MEMORY
-            }
-        };
-        rt.collected(synced, status)
-    })
-}
-
 /// Runs a full major collection.
 pub fn collect() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
@@ -795,27 +793,21 @@ pub fn collect() -> i32 {
         if let Some(arena) = rt.alone() {
             arena.collect();
         }
-        rt.reopen_step();
+        rt.arena.open_step();
         set_last_error(OK);
         rt.collected(synced, OK)
     })
 }
 
 /// Runs a full major collection that evacuates every page it can, so every object that it can move moves. Hosts and
-/// tests use it to find raw addresses kept across a step boundary.
+/// tests use it to find raw addresses kept across a collection that moves objects.
 pub fn collect_evacuating() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         if let Err(status) = rt.not_busy() {
             return status;
         }
         let synced = rt.settle_stacks();
-        rt.leave_step();
-        if let Some(arena) = rt.alone() {
-            arena.set_evacuate_all(true);
-            arena.collect();
-            arena.set_evacuate_all(false);
-        }
-        rt.reopen_step();
+        rt.evacuate();
         set_last_error(OK);
         rt.collected(synced, OK)
     })
@@ -832,21 +824,64 @@ pub fn collect_minor() -> i32 {
         if let Some(arena) = rt.alone() {
             arena.collect_minor();
         }
-        rt.reopen_step();
+        rt.arena.open_step();
         set_last_error(OK);
         rt.collected(synced, OK)
     })
 }
 
-/// Does inside the held step the collector's work that the end of a step would do (a minor collection, a slice of a major
-/// cycle, or a full collection once the budget is due), without moving anything, keeping the stacks and the roots, and clears
-/// a pause that an allocation asked for. A host that runs compiled code from inside an export, through `ragwort.host_code`, cannot end the
-/// step at a pause, so it collects with this. Nothing collects in a nested mutation, or outside a held step.
-pub fn collect_in_step() -> i32 {
+/// Does the collector's work that is due: a minor collection, a slice of a major cycle, or a full collection once the budget is
+/// due. Clears a pause that an allocation asked for.
+///
+/// Objects may move, unless an export runs compiled code through `ragwort.host_code`: the export and the code hold raw values, so
+/// nothing moves then. The exports that run code do this work themselves when they start, so a host calls this
+/// only at a pause.
+pub fn maybe_collect() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
-        let collected = rt.pace_for_pause();
+        let collected = if rt.busy() {
+            rt.pace_for_pause()
+        } else if rt.owes_work() {
+            rt.collect_between_runs()
+        } else {
+            Ok(())
+        };
         rt.stacks.forget_pause_now();
         report_i32(collected.map(|()| OK))
+    })
+}
+
+/// Starts an export that runs compiled code with the value arguments `args`. If no other one is running, does the collector's work
+/// that is due, which may move objects. Returns `args`, which moved with it. The export must not collect after this, except through
+/// the exports that its code calls: nothing keeps the moved arguments for it.
+///
+/// Fails with [`ERR_OUT_OF_MEMORY`] if live data nearly fills the arena, so that the code does not run from one collection to the
+/// next.
+pub(crate) fn begin_run<const N: usize>(args: [u64; N]) -> Result<[u64; N], i32> {
+    const { assert!(N <= RUN_ARGS) };
+    with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
+        if rt.busy() {
+            return Ok(args);
+        }
+        rt.stacks.forget_pause_now();
+        coroutines::records::debug::forget_raise_site();
+        intrinsics::forget_failure();
+        if !rt.owes_work() {
+            return Ok(args);
+        }
+        rt.arena.mutate(|mc| {
+            for (index, bits) in args.into_iter().enumerate() {
+                mc.set_root(LOADS + 1 + index, Value::from_bits(bits));
+            }
+        });
+        let collected = rt.collect_between_runs();
+        let moved = rt.arena.mutate(|mc| {
+            std::array::from_fn(|index| {
+                let moved = mc.root(LOADS + 1 + index).to_bits();
+                mc.set_root(LOADS + 1 + index, Value::NULL);
+                moved
+            })
+        });
+        collected.map(|()| moved)
     })
 }
 
@@ -861,7 +896,7 @@ pub fn collect_slice(work: u32) -> i32 {
         if let Some(arena) = rt.alone() {
             arena.collect_slice(work as usize);
         }
-        rt.reopen_step();
+        rt.arena.open_step();
         set_last_error(OK);
         rt.collected(synced, OK)
     })
@@ -901,7 +936,7 @@ pub fn trim() -> i32 {
             arena.trim();
         }
         hints::saw_changes(rt.arena.hint_changes());
-        rt.reopen_step();
+        rt.arena.open_step();
         set_last_error(OK);
         OK
     })

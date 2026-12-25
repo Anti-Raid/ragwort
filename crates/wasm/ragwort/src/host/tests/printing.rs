@@ -66,8 +66,7 @@ const TWICE: &str = "(define (twice v n) (if (rg/intr = n 0) v (twice (rg/intr c
 
 /// Prints `value` with `fuel` through `Host::print`, and returns the length of the text. The stack must be as before.
 fn print_with_fuel(loader: &mut Loader, value: &Root, fuel: u64) -> Result<usize, Fault> {
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(fuel).expect("a running runtime");
     let slot = host.push_root(value).expect("room");
     let top = host.base().stack_top().expect("memory");
@@ -88,8 +87,7 @@ fn a_large_value_prints_in_full() {
     assert!(expected.len() > REPORT_LIMIT as usize);
     assert_eq!(loader.print(&numbers, PrintMode::Write), expected);
 
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let value = host.push_root(&numbers).expect("room");
     let text = host.push_print(value, PrintMode::Display).expect("the value prints");
@@ -120,8 +118,7 @@ fn the_text_of_a_failed_print_is_paid_for() {
     let mut loader = Loader::bare(HEAP);
     let source = "(let ((text (rg/intr make-string 1000000 #\\x))) (rg/loop next ((n 100) (rest '())) (if (rg/intr = n 0) (rg/break next rest) (rg/continue next (rg/intr - n 1) (rg/intr cons text rest)))))";
     let texts = loader.last(source);
-    let mut step = loader.runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let slot = host.push_root(&texts).expect("room");
     let before = host.base().work_left().expect("memory");
@@ -135,8 +132,7 @@ fn a_string_that_the_heap_has_no_room_for_does_not_break_the_runtime() {
     let mut loader = Loader::bare(64 << 20);
     {
         // The scratch buffer keeps its size, so the heap fills up before the arena reaches its limit.
-        let mut step = loader.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = loader.runtime.host().expect("memory");
         host.push_string(&"x".repeat(8 << 20)).expect("room");
     }
     let source = "(define (held n rest) (if (rg/intr = n 0) rest (held (rg/intr - n 1) (rg/intr cons (rg/intr make-string 1000000 #\\x) rest))))\n(held 100 '())";

@@ -27,7 +27,7 @@ pub struct Chunk {
     pub module: Root,
     /// A procedure without parameters that runs the forms in order and returns what the last one returns. Call it once, with
     /// [`Host::run_in_coroutine`]: a second call would run the forms again, on the same variables. Keep it with [`Host::root_slot`] to
-    /// call it in a later step.
+    /// call it later.
     pub procedure: Slot,
     /// A list of strings, each `file:line:column: warning: message`: see [`Host::read_strings`].
     pub warnings: Root,
@@ -86,8 +86,11 @@ impl Host<'_> {
     /// Does not call the runtime for a text of up to 7 bytes. A longer one needs one call: the runtime reuses a string of the
     /// arena that has this text, or makes one.
     pub fn push_string(&mut self, text: &str) -> Result<Slot, Fault> {
-        let string = self.make_string(text)?.word();
-        self.base.push_args(&[string])
+        if let Some(string) = Word::short_string(text) {
+            return self.base.push_args(&[string]);
+        }
+        self.base.write_scratch(text.as_bytes())?;
+        self.base.call_push(Export::StringFromScratch, &[text.len() as u64])
     }
 
     /// Pushes a string for each text of `texts`, in order, and returns the slot of the first one. May collect. The others follow
@@ -128,27 +131,15 @@ impl Host<'_> {
         true
     }
 
-    /// Returns a string with the text `text`. Otherwise like [`Host::push_string`]. The string is not rooted: see
-    /// [`BaseHost::call_value`](crate::host::base::BaseHost::call_value).
-    pub fn make_string(&mut self, text: &str) -> Result<GcRef<'_>, Fault> {
-        if let Some(string) = Word::short_string(text) {
-            return self.base.value(string);
-        }
-        self.base.write_scratch(text.as_bytes())?;
-        self.base.call_value(Export::StringFromScratch, &[text.len() as u64])
-    }
-
     /// Pushes the symbol `name`, and returns its slot. May collect.
     pub fn push_symbol(&mut self, name: &str) -> Result<Slot, Fault> {
         self.base.write_scratch(name.as_bytes())?;
-        let symbol = self.base.call_value(Export::InternFromScratch, &[name.len() as u64])?.word();
-        self.base.push_args(&[symbol])
+        self.base.call_push(Export::InternFromScratch, &[name.len() as u64])
     }
 
     /// Pushes a new empty table, and returns its slot. May collect.
     pub fn push_table(&mut self) -> Result<Slot, Fault> {
-        let table = self.base.call_value(Export::MakeTable, &[])?.word();
-        self.base.push_args(&[table])
+        self.base.call_push(Export::MakeTable, &[])
     }
 
     /// Stores the value at `value` under the key at `key` in the table at `table`. May collect.
@@ -178,8 +169,7 @@ impl Host<'_> {
             PrintMode::Display => PRINT_MODE_DISPLAY,
         };
         let value = self.base.slot(slot)?.word().bits();
-        let text = self.base.call_value(Export::Print, &[value, u64::from(mode)])?.word();
-        self.base.push_args(&[text])
+        self.base.call_push(Export::Print, &[value, u64::from(mode)])
     }
 
     /// Returns the value at `slot` as text. Like [`Host::push_print`], but copies the text and leaves nothing on the stack.
@@ -214,13 +204,11 @@ impl Host<'_> {
         self.text_from(Export::RenderError, &[raised, VALUE_FALSE, u64::from(REPORT_LIMIT)])
     }
 
-    /// Returns the calls that led to `raised`, innermost first, as `error-object-traceback` does: a list of `(name file line)`, with `#f`
-    /// for what is not known. The value is not rooted: see [`BaseHost::call_value`].
-    ///
-    /// [`BaseHost::call_value`]: crate::host::base::BaseHost::call_value
-    pub fn traceback(&mut self, raised: &Raised) -> Result<GcRef<'_>, Fault> {
+    /// Pushes the calls that led to `raised`, innermost first, as `error-object-traceback` does, and returns their slot: a list of
+    /// `(name file line)`, with `#f` for what is not known. May collect.
+    pub fn push_traceback(&mut self, raised: &Raised) -> Result<Slot, Fault> {
         let words = self.raised_words(raised)?;
-        self.base.call_value(Export::Traceback, &words)
+        self.base.call_push(Export::Traceback, &words)
     }
 
     /// Returns the value and the trace of `raised`, as the runtime's exports take them.
@@ -294,8 +282,7 @@ impl Host<'_> {
     /// A `require` looks a module up by its name in the table at `libraries`. The module also sees what the modules of `implicit`
     /// provide, without requiring them.
     ///
-    /// Fails with [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the load. After [`Fault::OutOfMemory`] the
-    /// host must end the step. Inside a [host function](crate::host::HostCall), it fails with [`Fault::TooDeep`] past
+    /// Fails with [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the load. Inside a [host function](crate::host::HostCall), it fails with [`Fault::TooDeep`] past
     /// [`MAX_NESTED_RUNS`](crate::host::MAX_NESTED_RUNS).
     pub fn load(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Loaded, Fault> {
         self.check_depth()?;
@@ -335,8 +322,7 @@ impl Host<'_> {
         for (arg, slot) in args.iter_mut().zip([name, sources, libraries, modules]) {
             *arg = self.base.slot(slot)?.word().bits();
         }
-        let result = self.base.call_value(Export::LoadModule, &args)?.word();
-        let result = self.base.push_args(&[result])?;
+        let result = self.base.call_push(Export::LoadModule, &args)?;
         let pair = self.base.view_cells::<objects::Pair>(result)?.ok_or(Fault::Malformed)?;
         let rest = pair.tail().word();
         if pair.head().word().bits() != VALUE_TRUE {
@@ -361,14 +347,22 @@ impl Host<'_> {
     /// `module` is the one of a [`Chunk`] whose forms ran. The value is the one that the variable has now. Fails with [`Fault::WrongType`] if
     /// `module` is no module.
     pub fn push_provided(&mut self, module: &Root, name: &str) -> Result<Option<Slot>, Fault> {
-        let name = self.make_string(name)?.word().bits();
+        let name = self.push_string(name)?;
+        let found = self.provided(module, name);
+        self.base.pop_to(name)?;
+        match found? {
+            // A pop never collects, so the value is still there.
+            Some(value) => Ok(Some(self.base.push_args(&[value])?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the value that `module` provides as the string at `name`.
+    fn provided(&mut self, module: &Root, name: Slot) -> Result<Option<Word>, Fault> {
+        let name = self.base.slot(name)?.word().bits();
         let module = self.read_root(module)?.word().bits();
         let found = self.base.call_value(Export::ModuleGet, &[module, name])?;
-        let value = match found.view_cells::<objects::Pair>()? {
-            Some(found) => found.tail().word(),
-            None => return Ok(None),
-        };
-        Ok(Some(self.base.push_args(&[value])?))
+        Ok(found.view_cells::<objects::Pair>()?.map(|found| found.tail().word()))
     }
 
     /// Calls `export`, which returns a string, and returns its text.

@@ -84,8 +84,7 @@ impl Outcome {
 
 /// Runs `source` and returns its last value.
 pub fn run(runtime: &mut Runtime<Wasmtime>, source: &str) -> Root {
-    let mut step = runtime.step().expect("a step");
-    let mut host = step.host().expect("memory");
+    let mut host = runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let libraries = host.push_table().expect("a table of libraries");
     let main = host.main_coroutine().expect("room");
@@ -117,11 +116,9 @@ pub struct Loader {
 impl Loader {
     /// Takes `runtime`, with no library.
     pub fn over(mut runtime: Runtime<Wasmtime>) -> Self {
-        let mut step = runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = runtime.host().expect("memory");
         let table = host.push_table().expect("room");
         let libraries = host.root_slot(table).expect("room");
-        drop(step);
         Self { runtime, libraries }
     }
 
@@ -148,8 +145,7 @@ impl Loader {
     pub fn add(&mut self, name: &str, source: &str) -> Root {
         let loaded = self.load(name, source);
         let (module, _) = self.ran(loaded);
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         let libraries = host.push_root(&self.libraries).expect("room");
         let name = host.push_string(name).expect("room");
         let value = host.push_root(&module).expect("room");
@@ -163,16 +159,14 @@ impl Loader {
 
     pub fn load_with(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], fuel: u64) -> Result<Outcome, Fault> {
         let main = {
-            let mut step = self.runtime.step()?;
-            step.host()?.main_coroutine()?
+            self.runtime.host()?.main_coroutine()?
         };
         self.load_on(name, files, implicit, &main, fuel)
     }
 
     /// Loads the module `name` and runs its forms on the coroutine `co`.
     pub fn load_on(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], co: &Root, fuel: u64) -> Result<Outcome, Fault> {
-        let mut step = self.runtime.step()?;
-        let mut host = step.host()?;
+        let mut host = self.runtime.host()?;
         host.set_fuel(fuel)?;
         host.set_compiler_options(&CompilerOptions::DEFAULT)?;
         let libraries = host.push_root(&self.libraries)?;
@@ -187,30 +181,26 @@ impl Loader {
 
     /// Returns the module and the last value of a load whose forms must all have run.
     pub fn ran(&mut self, loaded: Outcome) -> (Root, Root) {
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         ran(&mut host, loaded)
     }
 
     /// Returns the report of `raised`.
     pub fn report(&mut self, raised: &Raised) -> String {
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         host.render_raised(raised).expect("the report")
     }
 
     /// Returns what the error of a load that failed says.
     pub fn problem(&mut self, error: &Root) -> LoadProblem {
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         let error = host.push_root(error).expect("room");
         host.load_problem(error).expect("the problem")
     }
 
     /// Returns the texts of a list of strings.
     pub fn strings(&mut self, list: &Root) -> Vec<String> {
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         let list = host.push_root(list).expect("room");
         host.read_strings(list).expect("a list of strings")
     }
@@ -223,22 +213,19 @@ impl Loader {
 
     /// Returns the bits of the value of `root`, which are only good for a value that is no object.
     pub fn word(&mut self, root: &Root) -> Word {
-        let mut step = self.runtime.step().expect("a step");
-        let host = step.host().expect("memory");
+        let host = self.runtime.host().expect("memory");
         host.read_root(root).expect("the root").word()
     }
 
     pub fn print(&mut self, value: &Root, mode: PrintMode) -> String {
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         let value = host.push_root(value).expect("room");
         host.print(value, mode).expect("the value prints")
     }
 
     /// Returns the name of the kind of the error object `error`.
     pub fn error_kind(&mut self, error: &Root) -> &'static str {
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         let error = host.read_root(error).expect("the root").word().bits();
         let number = host.base_mut().call(Export::ErrorKind, &[error]).expect("a running runtime");
         let facts = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.layout.json"));
@@ -255,8 +242,7 @@ impl Loader {
 
     /// Compiles `source` as the module `name`, and returns the procedure that runs its forms.
     pub fn procedure(&mut self, name: &str, source: &str) -> Root {
-        let mut step = self.runtime.step().expect("a step");
-        let mut host = step.host().expect("memory");
+        let mut host = self.runtime.host().expect("memory");
         host.set_fuel(FUEL).expect("a running runtime");
         let name = host.push_string(name).expect("room");
         let source = host.push_string(source).expect("room");
@@ -275,8 +261,7 @@ impl Loader {
 
     /// Calls `procedure` with the numbers `args` through `gc_call`. Returns whether it returned, and what it returned or raised.
     pub fn call(&mut self, procedure: &Root, args: &[i64], fuel: u64) -> Result<(bool, Root), Fault> {
-        let mut step = self.runtime.step()?;
-        let mut host = step.host()?;
+        let mut host = self.runtime.host()?;
         host.set_fuel(fuel)?;
         let top = host.base().stack_top()?;
         let mut list = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;

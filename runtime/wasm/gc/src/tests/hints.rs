@@ -26,7 +26,6 @@ fn table() -> u64 {
 #[test]
 fn a_hinted_read_fills_its_cell_and_answers_as_a_plain_read() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(2);
     assert_ne!(cells, 0);
     let table = table();
@@ -51,7 +50,6 @@ fn set_hinted(table: u64, key: u64, value: u64, cell: u32) -> u64 {
 #[test]
 fn a_hinted_write_fills_its_cell_once_the_key_is_there() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(1);
     let x = sym("x");
     let table = gc_make_table();
@@ -82,7 +80,6 @@ fn a_hinted_write_fills_its_cell_once_the_key_is_there() {
 #[test]
 fn the_cell_of_a_write_follows_the_site_to_another_shape() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(1);
     let (x, y) = (sym("x"), sym("y"));
     let (one, other) = (gc_make_table(), gc_make_table());
@@ -129,7 +126,6 @@ fn every_cell_of_many_areas_is_found() {
 #[test]
 fn only_a_cell_that_the_runtime_gave_is_filled() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(2);
     let table = table();
     for wrong in [0, cells + 8, cells + 2 * HINT_CELL_BYTES, cells.wrapping_sub(HINT_CELL_BYTES)] {
@@ -178,7 +174,6 @@ fn the_budget_counts_the_cells() {
 #[test]
 fn only_a_collection_that_frees_a_shape_or_moves_changes_the_epoch() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let kept = epoch();
     // Garbage that holds no shape or symbol.
     for _ in 0..100 {
@@ -195,15 +190,12 @@ fn only_a_collection_that_frees_a_shape_or_moves_changes_the_epoch() {
     changed(&mut seen, "an init");
     // A step without a collection keeps it.
     let kept = epoch();
-    assert_eq!(gc_begin_step(), OK);
-    assert_eq!(gc_end_step(), OK);
     assert_eq!(epoch(), kept);
 }
 
 #[test]
 fn the_epoch_wraps_to_one_and_zeroes_every_cell() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(1);
     let table = table();
     set_epoch(u64::from(u32::MAX));
@@ -227,7 +219,6 @@ fn sym(name: &str) -> u64 {
 #[test]
 fn a_collection_inside_a_step_that_frees_the_shape_changes_the_epoch() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(1);
     let (a, b) = (sym("a"), sym("b"));
     let shape = shape_of(&[a, b]);
@@ -251,7 +242,6 @@ fn a_collection_inside_a_step_that_frees_the_shape_changes_the_epoch() {
 #[test]
 fn a_minor_collection_that_frees_a_shape_changes_the_epoch() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let (a, b) = (sym("a"), sym("b"));
     set_root(0, a);
     set_root(1, b);
@@ -276,7 +266,6 @@ fn hinted_position(table: u64, key: u64, cells: u32) -> u64 {
 #[test]
 fn only_a_shape_remembers_an_absent_key() {
     assert_eq!(gc_init(2 << 20, 4), OK);
-    assert_eq!(gc_begin_step(), OK);
     let cells = gc_hint_cells(1);
     let (a, b, c) = (sym("a"), sym("b"), sym("c"));
     let shape = shape_of(&[a, b]);

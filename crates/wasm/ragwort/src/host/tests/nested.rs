@@ -357,7 +357,7 @@ fn a_panic_in_a_nested_run_reaches_the_host() {
     let ran = catch_unwind(AssertUnwindSafe(|| loader.load("main", source)));
     let panic = ran.expect_err("the panic goes on");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"a bug of the host"));
-    assert!(loader.runtime.step().is_err());
+    assert!(loader.runtime.host().is_err());
 }
 
 /// Compile-time code and finalizers run on the stack of the coroutine that called the function, so a yield there would leave the

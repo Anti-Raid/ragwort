@@ -564,6 +564,10 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         Ok(options) => options,
         Err(status) => return report_u64(Err(status)),
     };
+    let [name, sources, libraries, implicit] = match crate::begin_run([name, sources, libraries, implicit]) {
+        Ok(args) => args,
+        Err(status) => return report_u64(Err(status)),
+    };
     let compiled = released(|mc| {
         let strings = Strings::new(mc);
         let name_str = strings.string(Value::from_bits(name)).ok_or(ERR_TYPE)?;

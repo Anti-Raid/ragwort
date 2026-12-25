@@ -485,8 +485,8 @@ pub const WINDOW_COUNT: u32 = std::mem::offset_of!(StackWindow, count) as u32;
 /// The value that a control export leaves for compiled code to return into the record whose offset it returns. A `u64`
 /// value.
 pub const WINDOW_VALUE: u32 = std::mem::offset_of!(StackWindow, value) as u32;
-/// Compiled code pauses at a charge that would leave less work than this. The host lowers it by a slice at each step
-/// boundary. A `u64` value.
+/// Compiled code pauses at a charge that would leave less work than this. The host lowers it by a slice at each
+/// pause. A `u64` value.
 pub const WINDOW_PAUSE_AT: u32 = std::mem::offset_of!(StackWindow, pause_at) as u32;
 /// Byte offset from `base` of the running program's delimiter: the nearest record at or below the top that is not a call.
 pub const WINDOW_DELIMITER: u32 = std::mem::offset_of!(StackWindow, delimiter) as u32;
@@ -881,8 +881,8 @@ pub const ERR_INVALID_ARG: i32 = 6;
 pub const ERR_NOT_FOUND: i32 = 7;
 /// Error: the work allowance that `gc_set_work` started is spent.
 pub const ERR_OUT_OF_WORK: i32 = 8;
-/// Error: an export that calls the host shares the arena, so what needs the arena alone (a step, a collection, `gc_init`,
-/// `gc_reset`) waits for it to return. The runtime uses 9 inside itself, and 10 to 13 are the statuses of runs.
+/// Error: an export runs compiled code, so what needs the arena alone (a collection that moves objects, `gc_init`, `gc_reset`)
+/// waits for it to return. The runtime uses 9 inside itself, and 10 to 13 are the statuses of runs.
 pub const ERR_BUSY: i32 = 14;
 
 /// Impossible `Value` bit pattern (object tag `0b0001` with word index `0`, which page 0 never

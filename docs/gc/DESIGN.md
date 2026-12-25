@@ -304,7 +304,7 @@ So moving is kept to a few safe moments.
 - **After moving, every reference the collector knows about is fixed up** (`Heap::evacuate`): roots, host roots, stacks
   (`StackRecord::fix`), handles, the root table including its weak slots, the recorded fixups, weak holders and ephemeron
   holders. A reference kept anywhere else is stale after a collection, which is why hosts must keep values in roots, handles or
-  the scope ([steps](../wasm-abi/steps-collection-and-fuel.md), section 4.1;
+  the scope ([when objects move](../wasm-abi/collection-and-fuel.md), section 4.1;
   [the host scope](../wasm-abi/host-calls-objects-scope-and-direct-reads.md), section 4.13).
 - **Caches keyed by object index must watch for moves.** `Mutation::moves` counts the collections that evacuated, and identity
   tables rehash after one (`gc/table.rs`). `Arena::hint_changes` also counts deaths of table shapes and symbols (`note_death`).

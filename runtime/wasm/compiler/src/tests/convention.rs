@@ -1051,7 +1051,7 @@ fn test_module() -> Vec<u8> {
     module.finish()
 }
 
-/// The runtime, the support module and the test module, linked in one store, inside a step.
+/// The runtime, the support module and the test module, linked in one store.
 struct Linked {
     store: Store<()>,
     runtime: Instance,
@@ -1120,7 +1120,6 @@ impl Linked {
         assert_eq!(linked.module_call(Which::Support, "init", &[]), 1, "the support module's stamp matches");
         assert_eq!(linked.module_call(Which::Tests, "init", &[]), 1, "the test module's stamp matches");
         linked.window = linked.runtime_call("gc_stack_window", &[]) as usize;
-        assert_eq!(linked.runtime_call("gc_begin_step", &[]), 0);
         assert_eq!(linked.runtime_call("gc_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
         linked.next_slice();
         linked
@@ -1178,7 +1177,7 @@ impl Linked {
         self.drive(result)
     }
 
-    /// Continues a run while it pauses: ends the step, collects, and gives a new slice. Returns the result.
+    /// Continues a run while it pauses: collects, and gives a new slice. Returns the result.
     fn drive(&mut self, result: i64) -> i64 {
         let mut result = result;
         while result == SENTINEL && self.status() == STATUS_PAUSED {
@@ -1188,12 +1187,9 @@ impl Linked {
         result
     }
 
-    /// A step boundary: ends the step, runs a major collection that moves what it can, and starts a new step with a new
-    /// slice.
+    /// Runs a major collection that moves what it can, and starts a new slice.
     fn boundary(&mut self) {
-        assert_eq!(self.runtime_call("gc_end_step", &[]), 0);
         assert_eq!(self.runtime_call("gc_collect_evacuating", &[]), 0);
-        assert_eq!(self.runtime_call("gc_begin_step", &[]), 0);
         self.next_slice();
     }
 

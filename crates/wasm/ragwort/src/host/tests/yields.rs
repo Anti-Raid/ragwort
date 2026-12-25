@@ -48,7 +48,7 @@ fn yields(functions: &mut HostFunctions) {
     functions.define("too-many", Arity::Exactly(0), stack(too_many));
 }
 
-/// A runtime with a coroutine that the host runs programs on, each call in a step of its own.
+/// A runtime with a coroutine that the host runs programs on, each call with a `Host` of its own.
 struct Waits {
     loader: Loader,
     co: Root,
@@ -59,8 +59,7 @@ impl Waits {
         let mut loader = Loader::over(start(HEAP, &[yields, nested, more]).expect("the runtime starts"));
         loader.add_scheme();
         let co = {
-            let mut step = loader.runtime.step().unwrap();
-            step.host().unwrap().new_coroutine().unwrap()
+            loader.runtime.host().unwrap().new_coroutine().unwrap()
         };
         Self { loader, co }
     }
@@ -82,8 +81,7 @@ impl Waits {
     fn resume(&mut self, values: &str) -> String {
         let list = self.loader.last(&format!("(require scheme) (call-with-values (lambda () {values}) list)"));
         let resumed = {
-            let mut step = self.loader.runtime.step().unwrap();
-            let mut host = step.host().unwrap();
+            let mut host = self.loader.runtime.host().unwrap();
             host.set_fuel(FUEL).unwrap();
             let list = host.push_root(&list).unwrap();
             let values = host.read_list(list).unwrap();
@@ -97,8 +95,7 @@ impl Waits {
     fn resume_error(&mut self, error: &str) -> String {
         let error = self.loader.last(&format!("(require scheme) {error}"));
         let resumed = {
-            let mut step = self.loader.runtime.step().unwrap();
-            let mut host = step.host().unwrap();
+            let mut host = self.loader.runtime.host().unwrap();
             host.set_fuel(FUEL).unwrap();
             host.resume_error(&self.co, &error).expect("the coroutine runs")
         };
@@ -120,8 +117,7 @@ impl Waits {
     }
 
     fn reset(&mut self) {
-        let mut step = self.loader.runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = self.loader.runtime.host().unwrap();
         host.set_fuel(FUEL).unwrap();
         assert!(host.reset(&self.co).unwrap().is_none());
     }
@@ -233,7 +229,7 @@ fn a_host_yield_stops_at_the_innermost_host() {
         (define co (make-coroutine void))
         (define a (rg/host run-in co deep)) (define b (rg/host resume co 'x)) (list a b)";
     assert_eq!(waits.loader.shows(source), "((\"host-yielded\" 1 2) (\"returned\" 3))");
-    // A later step goes on with what a host function started.
+    // A later run goes on with what a host function started.
     let source = "(provide co) (define co (make-coroutine void)) (rg/host run-in co (lambda () (list (rg/host ask 'early))))";
     assert_eq!(waits.load(source), "ran (\"host-yielded\" early)");
     let source = "(define co (make-coroutine void)) (rg/host load co \"(list0 (rg/host ask 1))\")";
@@ -260,7 +256,7 @@ fn compile_time_code_cannot_yield() {
     }
 }
 
-/// Everything moves between the steps, as each load of [`Waits::resume`] and each collection is one.
+/// Everything may move between the runs, at each load of [`Waits::resume`] and at each collection.
 #[test]
 fn what_a_waiting_coroutine_holds_lives_through_collections() {
     let mut waits = Waits::new();
@@ -367,8 +363,7 @@ fn a_limit_ends_a_chain_that_goes_on() {
     let source = "(define inner (make-coroutine (lambda () (rg/host ask 1) (let loop () (loop))))) (co/resume inner)";
     assert_eq!(waits.load(source), "asked (1)");
     {
-        let mut step = waits.loader.runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = waits.loader.runtime.host().unwrap();
         host.set_fuel(10_000).unwrap();
         assert_eq!(host.resume(&waits.co, &[]).err(), Some(Fault::OutOfFuel));
     }

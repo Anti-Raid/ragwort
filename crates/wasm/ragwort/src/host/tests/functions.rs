@@ -92,7 +92,7 @@ fn collecting(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
         let garbage = host.push_string("a string that nothing keeps")?;
         host.base_mut().pop_to(garbage)?;
     }
-    host.base_mut().call_status(Export::CollectInStep, &[])?;
+    host.base_mut().call_status(Export::MaybeCollect, &[])?;
     let rest = host.push_cons(made, end)?;
     Ok(Reply::Value(host.push_cons(args.at(0)?, rest)?))
 }
@@ -172,8 +172,7 @@ impl Loader {
     /// Runs `body` as [`Loader::shows`] does, and returns the work that is left.
     fn work_after(&mut self, body: &str) -> u64 {
         self.shows(body);
-        let mut step = self.runtime.step().unwrap();
-        let host = step.host().unwrap();
+        let host = self.runtime.host().unwrap();
         host.base().work_left().unwrap()
     }
 
@@ -378,8 +377,7 @@ fn a_call_costs_one_unit_and_leaves_nothing_on_the_stack() {
     let mut functions = HostFunctions::new();
     more(&mut functions);
     let mut loader = loader();
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     let left = host.base().work_left().unwrap();
     let void = host.push_void().unwrap();
     let top = host.base().stack_top().unwrap();
@@ -496,8 +494,7 @@ fn arguments_that_are_read_in_place_are_not_pushed() {
     let mut functions = HostFunctions::new();
     direct(&mut functions);
     let mut loader = loader();
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     let counter = Rc::new(Cell::new(0_i64));
     let external = host.push_external(Rc::clone(&counter)).unwrap();
     let external = host.base().slot(external).unwrap().word().bits();
@@ -558,8 +555,7 @@ fn what_a_function_leaves_on_the_stack_goes_with_its_call() {
     assert_eq!(loader.shows(source), "(8 3)");
     // The same from the host, whose own slots stay where they are.
     let module = loader.add("bot", "(require scheme) (provide on) (define (on i) (rg/host leave i))");
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     let co = host.new_coroutine().unwrap();
     let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
     let number = host.push_integer(5).unwrap();
@@ -578,7 +574,7 @@ fn a_panic_reaches_the_host_and_breaks_the_runtime() {
     let panic = ran.expect_err("the panic goes on");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"a bug of the host"));
     assert!(loader.load_with("main", &[("main", "1")], &[], FUEL).is_err());
-    assert!(loader.runtime.step().is_err());
+    assert!(loader.runtime.host().is_err());
     // Other runtimes are not affected.
     assert_eq!(self::loader().shows("(rg/host list1 1)"), "(1)");
 }
@@ -590,8 +586,7 @@ fn runtimes_share_a_table_and_no_state() {
     for (loader, counter) in loaders.iter_mut().zip(&counters) {
         let module = loader.add("bot", "(require scheme) (provide on) (define (on counter n) (rg/host count counter n))");
         for expected in [counter.get() + 5, counter.get() + 10] {
-            let mut step = loader.runtime.step().unwrap();
-            let mut host = step.host().unwrap();
+            let mut host = loader.runtime.host().unwrap();
             let co = host.new_coroutine().unwrap();
             let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
             let counter = host.push_external(Rc::clone(counter)).unwrap();
@@ -613,8 +608,7 @@ fn a_call_with_an_unused_result_is_dropped_only_if_the_flag_allows_it() {
     let counter = Rc::new(Cell::new(0i64));
     let source = "(require scheme) (provide on) (define (on counter) (rg/host count counter 1) (rg/host count/unused counter 10) 'done)";
     let module = loader.add("bot", source);
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     let main = host.main_coroutine().unwrap();
     let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
     let external = host.push_external(Rc::clone(&counter)).unwrap();
@@ -673,8 +667,7 @@ fn state_arrives_as_an_external() {
     let source = "(require scheme) (provide on) (define (on outbox name) (rg/host send outbox (string-append \"hi \" name)))";
     let module = loader.add("bot", source);
     let outbox = Rc::new(RefCell::new(Vec::<String>::new()));
-    let mut step = loader.runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = loader.runtime.host().unwrap();
     let main = host.main_coroutine().unwrap();
     let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
     let external = host.push_external(Rc::clone(&outbox)).unwrap();

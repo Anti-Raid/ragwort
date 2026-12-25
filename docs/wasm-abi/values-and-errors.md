@@ -35,13 +35,13 @@ In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `l
 | `ERR_TYPE` | `3` | Wrong Ragwort value type for the operation. |
 | `ERR_OUT_OF_BOUNDS` | `4` | Index or slice out of bounds, or length overflows `i32`. |
 | `ERR_IMMUTABLE` | `5` | Attempted mutation of an immutable/frozen value or field. |
-| `ERR_INVALID_ARG` | `6` | Invalid argument (e.g. invalid UTF-8, byte > 255, division by zero, invalid step/coroutine state transition, invalid struct spec). |
+| `ERR_INVALID_ARG` | `6` | Invalid argument (e.g. invalid UTF-8, byte > 255, division by zero, invalid coroutine state transition, invalid struct spec). |
 | `ERR_NOT_FOUND` | `7` | Key not present in table (`gc_table_get`). |
 | `ERR_OUT_OF_WORK` | `8` | Shared work/fuel allowance exhausted. |
 | — | `9` | Reserved. The runtime uses it internally and never returns it. |
 | `STATUS_PAUSED` | `10` | A run of compiled code paused at a charge (4.15). Only in the last-error word, with `ERROR_SENTINEL` from `enter_n` or `continue_run`. |
 | `STATUS_RAISED` | `11` | A raise in a run found no guard (4.15). Only in the last-error word, with `ERROR_SENTINEL` from `enter_n` or `continue_run`. |
-| `ERR_BUSY` | `14` | An export that runs compiled code shares the arena (4.19), so a step, a collection, `gc_init` or `gc_reset` waits for it to return. |
+| `ERR_BUSY` | `14` | Compiled code runs (4.1, 4.19), so a collection that the host asks for, `gc_trim`, `gc_init` or `gc_reset` waits for it to return. |
 
 ### Printing
 

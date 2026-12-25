@@ -853,7 +853,7 @@ impl Convention {
 
     /// Charges `amount` units of work. When that would leave less than the window's `pause_at`, writes a record that
     /// returns into function `resume` with `live`, and pauses: returns `ERROR_SENTINEL` with `STATUS_PAUSED` in the
-    /// last-error word. The host reaches a step boundary, lowers `pause_at`, and calls the support module's
+    /// last-error word. The host calls `gc_maybe_collect`, lowers `pause_at`, and calls the support module's
     /// `continue_run`, which returns `#<void>` into the record.
     ///
     /// A native function cannot pause: it takes what is left, down to `0`, so its caller's next charge pauses. Its work

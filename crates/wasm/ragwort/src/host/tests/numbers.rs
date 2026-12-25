@@ -12,8 +12,7 @@ const REALS: [f64; 14] = [
 #[test]
 fn numbers_and_booleans_come_back_as_they_went() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     for number in INTEGERS {
         let slot = host.push_integer(number).unwrap();
         assert_eq!(host.read_integer(slot), Ok(number));
@@ -38,8 +37,7 @@ fn numbers_and_booleans_come_back_as_they_went() {
 #[test]
 fn the_words_of_numbers_are_those_of_the_runtime() {
     let mut runtime = runtime(4 << 20);
-    let mut step = runtime.step().unwrap();
-    let mut host = step.host().unwrap();
+    let mut host = runtime.host().unwrap();
     for number in INTEGERS {
         let made = host.base_mut().call_value(Export::NumFromI64, &[number as u64]).unwrap().word();
         match Word::from_i64(number) {
@@ -78,8 +76,7 @@ fn a_number_of_a_program_is_read_as_what_it_is() {
         ("'()", Err(Fault::WrongType), Err(Fault::WrongType)),
     ] {
         let root = loader.last(&format!("(require scheme)\n{source}\n"));
-        let mut step = loader.runtime.step().unwrap();
-        let mut host = step.host().unwrap();
+        let mut host = loader.runtime.host().unwrap();
         let slot = host.push_root(&root).unwrap();
         assert_eq!((host.read_integer(slot), host.read_real(slot)), (integer, real), "{source}");
     }

@@ -113,11 +113,9 @@ fn a_host_makes_error_objects_of_any_kind_a_guard_can_see() {
 #[test]
 fn the_arguments_of_a_failed_call_stay_valid_until_it_is_forgotten() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     // Only the noted failure holds the vector, while garbage takes the place of every dead one.
     let vector = gc_make_vector(100, fix(77));
     assert_eq!(call("+", &[vector, fix(1)]), ERROR_SENTINEL);
-    assert_eq!(gc_collect_in_step(), OK);
     for _ in 0..20_000 {
         assert_ne!(gc_make_vector(100, fix(1)), ERROR_SENTINEL);
     }
@@ -126,16 +124,15 @@ fn the_arguments_of_a_failed_call_stay_valid_until_it_is_forgotten() {
     assert_eq!(call("+", &[vector, fix(1)]), ERROR_SENTINEL);
     assert_eq!(last_fault(), Some(kind_name(Fault::WrongType)));
     assert!(crate::intrinsics::take_origin(Fault::WrongType).is_none());
-    // Objects may move between steps.
+    // Objects may move in a collection between two runs.
     assert_eq!(call("+", &[vector, fix(1)]), ERROR_SENTINEL);
-    assert_eq!(gc_end_step(), OK);
+    assert_eq!(gc_collect(), OK);
     assert!(crate::intrinsics::take_origin(Fault::WrongType).is_none());
 }
 
 #[test]
 fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     // Fewer slots than arguments: nothing is popped.
     assert_eq!(run("car", 1), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
@@ -156,14 +153,12 @@ fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
     let pair = call("cons", &[fix(1), fix(2)]);
     assert_eq!(call("car", &[pair]), fix(1));
     assert_eq!(last_fault(), None);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn operations_spend_the_shared_allowance() {
     assert_eq!(gc_init(16 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_set_work(u64::MAX / 4), OK);
     let text = string(&"x".repeat(100_000));
     let before = gc_work_left();
@@ -179,7 +174,6 @@ fn operations_spend_the_shared_allowance() {
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(gc_work_left(), 0);
     assert_eq!(crate::coroutines::depth(), 0);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -195,7 +189,6 @@ fn list_of(numbers: &[i64]) -> u64 {
 #[test]
 fn a_spread_call_spreads_its_list_onto_the_stack_then_calls_the_intrinsic() {
     assert_eq!(gc_init(16 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_set_work(u64::MAX / 4), OK);
     // `(rg/intr/apply + 1 '(2 3 4))`: the list's items take its slot, then `+` runs on all of them.
     assert!(crate::coroutines::push(fix(1)) >= 0);
@@ -239,14 +232,12 @@ fn a_spread_call_spreads_its_list_onto_the_stack_then_calls_the_intrinsic() {
     assert!(gc_stack_spread(1) < 0);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
     assert_eq!(crate::coroutines::depth(), 0);
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn collections_between_calls_keep_the_stack() {
     assert_eq!(gc_init(1 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     crate::stress_collections(true);
     let majors = gc_majors();
     let mut list = Value::NULL.to_bits();
@@ -261,7 +252,6 @@ fn collections_between_calls_keep_the_stack() {
     crate::stress_collections(false);
     assert_eq!(call("length", &[list]), fix(200));
     assert_eq!(call("car", &[list]), fix(199));
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
@@ -269,7 +259,6 @@ fn collections_between_calls_keep_the_stack() {
 fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines() {
     assert_eq!(gc_init(4 << 20, 8), OK);
     assert_eq!(gc_set_support(0), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_set_work(u64::MAX / 4), OK);
 
     let cl = gc_make_closure(1, 0, 0);
@@ -304,14 +293,12 @@ fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines()
     assert_eq!(call("continuation?", &[cl]), f);
     assert_eq!(call("continuation?", &[co]), f);
 
-    assert_eq!(gc_end_step(), OK);
     gc_reset();
 }
 
 #[test]
 fn a_call_that_runs_out_of_memory_pays_for_the_collection_of_its_second_try() {
     assert_eq!(gc_init(8 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     // 100,000 live pairs, which each collection traces.
     let mut list = Value::NULL.to_bits();
     for item in 0..100_000 {
@@ -337,7 +324,6 @@ fn a_call_that_runs_out_of_memory_pays_for_the_collection_of_its_second_try() {
 #[test]
 fn a_shaped_table_takes_the_slots_on_the_stack() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert!(crate::coroutines::push(fix(7)) >= 0);
     let shape = shape_of(&[fix(1), fix(2), fix(3)]);
     assert_eq!(gc_set_work(1_000), OK);
@@ -364,7 +350,6 @@ fn a_shaped_table_takes_the_slots_on_the_stack() {
 #[test]
 fn one_text_in_the_scratch_buffer_is_charged_once() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let long = "x".repeat(5_000);
     for text in ["short", "a text of the arena", &long] {
         let len = text.len() as u32;
@@ -387,7 +372,6 @@ fn one_text_in_the_scratch_buffer_is_charged_once() {
 #[test]
 fn names_in_the_scratch_buffer_make_a_shape() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let names = ["id", "a much longer name", "", "\u{e9}t\u{e9}"];
     let mut keys = Vec::new();
     for name in names {
@@ -417,7 +401,6 @@ fn names_in_the_scratch_buffer_make_a_shape() {
 #[test]
 fn texts_in_the_scratch_buffer_become_strings_on_the_stack() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert!(crate::coroutines::push(fix(7)) >= 0);
     let long = "x".repeat(5_000);
     let texts = ["short", "", "a text of the arena", &long, "\u{1f600} is one character"];
@@ -448,7 +431,6 @@ fn texts_in_the_scratch_buffer_become_strings_on_the_stack() {
 #[test]
 fn texts_from_the_scratch_buffer_ask_for_a_collection_first() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let names = ["a first new name", "a second new name", "a third new name"];
     crate::stress_collections(true);
     for shape in [true, false] {
@@ -474,7 +456,6 @@ fn texts_from_the_scratch_buffer_ask_for_a_collection_first() {
 #[test]
 fn texts_that_do_not_fit_the_scratch_buffer_are_refused() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     let (count, len) = write_texts(&["first text", "second text"]);
     let capacity = with_arena_mut(0, |rt| rt.scratch.bytes.len()) as u32;
     // Fewer bytes than the texts have, no room for the lengths, a count whose lengths no memory holds, and more than the buffer.
@@ -502,7 +483,6 @@ fn texts_that_do_not_fit_the_scratch_buffer_are_refused() {
 #[test]
 fn a_vector_of_the_slots_on_the_stack_blames_nothing() {
     assert_eq!(gc_init(4 << 20, 1), OK);
-    assert_eq!(gc_begin_step(), OK);
     assert_eq!(gc_set_work(u64::MAX / 4), OK);
     assert!(crate::coroutines::push(fix(7)) >= 0);
     for number in 0..20 {

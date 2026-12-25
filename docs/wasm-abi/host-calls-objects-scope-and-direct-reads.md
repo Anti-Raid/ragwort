@@ -85,7 +85,7 @@ If a host call resumed a coroutine on the way, that host call is the host here (
 
 **Work.** The Rust host spends one unit of work for each host call, so that a loop of host calls runs out of fuel. It does so by lowering the counter at `gc_work_addr()`.
 
-A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves inside a step, and the host keeps the arguments of a typed import and every value that it makes or reads on the current stack (4.4), so they stay valid until it returns.
+A host call reads immediates from their bits, and flat strings, pairs, vectors and the other objects of 4.14 in memory by the layout constants (4.6). It makes its values with the exports below. It may spend work through the counter at `gc_work_addr()`. An allocation during the call may collect (4.2), but nothing moves while compiled code runs, and the host keeps the arguments of a typed import and every value that it makes or reads on the current stack (4.4), so they stay valid until it returns.
 
 **Host calls in source the runtime loads.** Source that the runtime compiles itself (`gc_load_module`, 4.20) names host calls like any other code, so the runtime must know them. The host gives their declarations once, with `gc_set_hosts(decls)`, after `gc_init` and before the first load: `decls` is a vector with one vector per library, in the order the host numbers them, and each library holds one vector of `host_decl.items` (5) items per host call:
 
@@ -121,7 +121,7 @@ Tables, vectors and strings whose data the host keeps are gone. A host copies th
 
 ### 4.11 Host root slots
 
-The host keeps values across steps in root slots: a table of `u64` values outside the arena that the host reads and writes in memory, with no export call. `gc_root_window()` gives the address of a `RootWindow`:
+The host keeps values from one run to the next in root slots: a table of `u64` values outside the arena that the host reads and writes in memory, with no export call. `gc_root_window()` gives the address of a `RootWindow`:
 
 | Byte offset | Field | Wasm type | Meaning |
 | --- | --- | --- | --- |
@@ -134,11 +134,11 @@ A store into a slot needs no write barrier: every collection scans every slot, m
 
 ### 4.13 Host scope
 
-The host scope, a table of slots of its own, is gone. The host keeps the values that it holds inside a step on the current stack (4.4).
+The host scope, a table of slots of its own, is gone. The host keeps the values that it holds on the current stack (4.4).
 
 ### 4.14 Host direct reads
 
-A host reads some objects in memory. Where the table names an export, the read gives the same answer without a call, and a host may use either. The other reads have no export. Inside a step nothing moves (4.1), so an address read in a step stays valid until the step ends; a value from another step may be stale, and the host must not read it. A value that a host reads this way is a value it holds, and it keeps it on the current stack as one an export returned (4.4).
+A host reads some objects in memory. Where the table names an export, the read gives the same answer without a call, and a host may use either. The other reads have no export. An address or a value that a host read stays valid until its next call that may move objects (4.1). After that it may be stale, and the host must not use it. A value that a host reads this way is a value it holds, and it keeps it on the current stack as one an export returned (4.4).
 
 Names are facts, objects and records of the layout JSON (4.6). An object reference `bits` is of the object type `L` when `bits & (tag_mask | type_mask << type_shift) == L.number << type_shift | object_tag`. Its header is the `u64` at `heap_base + ((bits >> index_shift) & index_mask) * 8`. The header holds the type number in `header & type_mask` and, if the type has items, their count in `header >> length_shift`. Some types keep fields in the header too (4.6). Field `f` is the word at `header + L.fields.f.offset`, and item `i` at `header + L.items.offset + 8 * i`.
 
