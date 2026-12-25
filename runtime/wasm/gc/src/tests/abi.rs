@@ -1,22 +1,29 @@
-//! The export reference in `docs/wasm-abi/exports.md` against the exports that `abi.rs` declares.
+//! The export references in `docs/split/host/exports.md` and `docs/split/internal/exports-and-intrinsics.md`
+//! against the exports that `abi.rs` declares.
 
 use super::*;
 
-/// Every export but those of the intrinsics has exactly one row in the tables of the reference, and every row names an export.
+/// Every export but those of the intrinsics has exactly one row across the host and internal export references,
+/// and every row names an export.
 #[test]
 fn the_export_reference_has_one_row_for_each_export() {
-    let reference = include_str!("../../../../../docs/wasm-abi/exports.md");
+    let host = include_str!("../../../../../docs/split/host/exports.md");
+    let internal = include_str!("../../../../../docs/split/internal/exports-and-intrinsics.md");
     let mut rows = Vec::new();
-    for line in reference.lines() {
-        let Some(row) = line.strip_prefix("| `") else { continue };
-        if (!row.starts_with("gc_") && !row.starts_with("gch_")) || row.starts_with("gc_i_") {
-            continue;
+    for (reference, check_need) in [(host, true), (internal, false)] {
+        for line in reference.lines() {
+            let Some(row) = line.strip_prefix("| `") else { continue };
+            if (!row.starts_with("gc_") && !row.starts_with("gch_")) || row.starts_with("gc_i_") {
+                continue;
+            }
+            let (name, cells) = row.split_once("` | ").expect("the name is a cell of its own");
+            let (_, cells) = cells.split_once("` | ").expect("the signature is a cell of its own");
+            if check_need {
+                let (need, _) = cells.split_once(" | ").expect("the need column is a cell of its own");
+                assert!(["required", "required*", "optional"].contains(&need), "{name} has need {need:?}");
+            }
+            rows.push(name.to_string());
         }
-        let (name, cells) = row.split_once("` | ").expect("the name is a cell of its own");
-        let (_, cells) = cells.split_once("` | ").expect("the signature is a cell of its own");
-        let (caller, _) = cells.split_once(" | ").expect("the caller is a cell of its own");
-        assert!(["host", "host (optional)", "compiled code", "both"].contains(&caller), "{name} is called by {caller:?}");
-        rows.push(name.to_string());
     }
     let mut exports = Vec::new();
     for group in EXPORTS {
@@ -34,7 +41,7 @@ fn the_export_reference_has_one_row_for_each_export() {
 /// The table of the intrinsics has a row for each, in the order of their declarations, with the numbers of arguments it takes.
 #[test]
 fn the_intrinsic_reference_has_one_row_for_each_intrinsic() {
-    let reference = include_str!("../../../../../docs/wasm-abi/intrinsics.md");
+    let reference = include_str!("../../../../../docs/split/internal/exports-and-intrinsics.md");
     let mut rows = Vec::new();
     for line in reference.lines() {
         if line.starts_with("| `gc_i_") {

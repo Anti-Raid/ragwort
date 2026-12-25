@@ -239,7 +239,7 @@ uses it to stay informed about changes it would otherwise miss.
   slot when the target moves.
 - **Roots and active stack frames take no barrier.** They are cheap to rescan, so instead of tracking stores into them, every
   collection scans them all: `roots`, `host_roots`, and each stack's live frames (`mark_roots`, `StackRecord::trace`). The atomic phase scans them once more (`Heap::atomic`). See also
-  [host root slots](../wasm-abi/host-calls-objects-scope-and-direct-reads.md), section 4.11.
+  [host root slots](../split/host/values-stack-and-memory.md#4-host-root-slots-long-lived-values).
 - **A stack that moves off a segment owes a barrier for its live slots.** The segment it left is "lingering", and
   `settle_stacks` pays what is owed before the collector does anything else. `minor`, `start` and `work` call it first; `drain`,
   `mark_roots`, `sweep_young`, `evacuate` and `scan_cards` check in debug builds that nothing is still lingering.
@@ -306,12 +306,12 @@ So moving is kept to a few safe moments.
   maps of the evacuated pages are rebuilt from whatever stayed. Copies may use at most half of the free room (`to_room`). Where
   memory can't be handed back to the system (wasm), new pages for copies may use at most half of the budget's room (`to_fresh`).
 - **After moving, every reference the collector knows about is fixed up** (`Heap::evacuate`): roots, host roots, stacks
-  (`StackRecord::fix`), the recorded fixups, weak holders and ephemeron holders. A reference kept anywhere else is stale after a collection, which is why hosts must keep values on the stack or in host root slots ([when objects move](../wasm-abi/collection-and-fuel.md), section 4.1; [host root slots](../wasm-abi/host-calls-objects-scope-and-direct-reads.md), section 4.11).
+  (`StackRecord::fix`), the recorded fixups, weak holders and ephemeron holders. A reference kept anywhere else is stale after a collection, which is why hosts must keep values on the stack or in host root slots ([when objects move](../split/host/setup-and-gc.md#4-garbage-collection-rules-plain-english); [host root slots](../split/host/values-stack-and-memory.md#4-host-root-slots-long-lived-values)).
 - **Caches keyed by object index must watch for moves.** `Mutation::moves` counts the collections that evacuated, and identity
   tables rehash after one (`gc/table.rs`). `Arena::hint_changes` also counts deaths of table shapes and symbols (`note_death`).
 - **A stack segment moves when the runtime grows it.** Growing allocates a bigger segment and copies the frames across
   (`wasm/gc/src/coroutines.rs`, `grow`). This happens outside the collector, so compiled code re-reads the stack window after any
-  call that may grow it ([coroutines and calls](../wasm-abi/coroutines-records-and-calls.md), section 4.4).
+  call that may grow it ([the stack window](../split/internal/calling-convention-and-control.md#1-the-stack-window)).
 
 ## Mutations, the budget and the reserve
 

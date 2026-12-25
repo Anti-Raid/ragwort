@@ -130,7 +130,8 @@ You do not have to trigger GC manually during long scripts:
 
 If your Wasm engine itself traps (for example, Wasmtime fuel exhaustion, epoch interruption, out-of-bounds memory, or native stack overflow), the runtime's internal state may be left half-updated.
 
-**Never call into a trapped instance again — not even `gc_reset()`.** Discard the instance and create a new one.
+- **Never call into a trapped instance again — not even `gc_reset()`.** Discard the instance and create a new one.
+- **Propagate traps out of host callbacks:** If a host import (`ragwort.host_link`, `ragwort.host_call`, or `ragwort.host/<name>`) calls into the runtime and gets a trap, the import itself must trap too so the enclosing Wasm code does not keep running on broken state. *(On Rust, `ragwort-wasm-wasmtime` records the first trap, refuses all later calls, and propagates traps out of host imports automatically.)*
 
 ---
 
