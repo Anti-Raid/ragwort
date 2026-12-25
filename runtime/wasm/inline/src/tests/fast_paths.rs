@@ -3,7 +3,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT,
-    EXTERNAL_INDEXED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
+    EXTERNAL_INDEXED, HOST_CODE_LINK, HOST_CODE_RETURNED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
     WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP,
 };
@@ -11,7 +11,7 @@ use wasm_encoder::{
     CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
     MemoryType, Module,
 };
-use wasmtime::{Caller, Engine, Func, Instance, Linker, Memory, Store, TypedFunc, WasmParams, WasmResults};
+use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Store, TypedFunc, Val, WasmParams, WasmResults};
 
 const ERROR_SENTINEL: u64 = 1;
 const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
@@ -380,6 +380,8 @@ thread_local! {
     static STACK_WINDOW: std::cell::Cell<Option<(Memory, usize)>> = const { std::cell::Cell::new(None) };
     /// The two words below `sp` at the last of those calls.
     static HINTED_KEPT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// The struct types that [`link_program`] found.
+    static STRUCT_TYPES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Stands for the runtime's `gc_table_get_hinted` in the probe module's imports, and counts its calls.
@@ -397,6 +399,32 @@ fn counted_table_get_hinted(mut caller: Caller<'_, ()>, table: i64, key: i64, ce
     let function = TABLE_GET_HINTED.get().expect("the runtime is linked");
     let typed = function.typed::<(i64, i64, i32), i64>(&caller).expect("the export's type");
     typed.call(&mut caller, (table, key, cell)).expect("gc_table_get_hinted")
+}
+
+/// Stands for the host function that links a compiled form, and notes the struct types among the form's constants. The form does
+/// not run, so `#f` stands for its body.
+fn link_program(mut caller: Caller<'_, ()>, operation: i32, program: i64, module: i64, exchange: i32) -> i32 {
+    assert_eq!(operation as u32, HOST_CODE_LINK, "the tests run no code");
+    let mut call = |name: &str, args: &[Val], result: Val| -> Val {
+        let function = caller.get_export(name).and_then(Extern::into_func).expect(name);
+        let mut results = [result];
+        function.call(&mut caller, args, &mut results).expect(name);
+        results[0]
+    };
+    let constants = call("gc_program", &[Val::I64(program), Val::I64(module)], Val::I64(0));
+    let count = call("gc_vector_len", &[constants], Val::I32(0)).unwrap_i32();
+    for index in 0..count {
+        let constant = call("gc_vector_ref", &[constants, Val::I32(index)], Val::I64(0)).unwrap_i64() as u64;
+        let is_type = constant & (TAG_MASK | TYPE_MASK << TYPE_SHIFT) == STRUCT_TYPE.reference_bits();
+        STRUCT_TYPES.with_borrow_mut(|types| {
+            if is_type && !types.contains(&constant) {
+                types.push(constant);
+            }
+        });
+    }
+    let memory = caller.get_export("memory").and_then(Extern::into_memory).expect("the runtime's memory");
+    memory.write(&mut caller, exchange as usize, &Value::FALSE.to_bits().to_le_bytes()).expect("the exchange word");
+    HOST_CODE_RETURNED as i32
 }
 
 /// The runtime asset and the probe module, linked in one store, with a fresh arena.
@@ -421,7 +449,7 @@ impl Linked {
         let probe_module = wasmtime::Module::new(&engine, probe_module(sharing)).expect("the probe module is valid");
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
-        linker.func_wrap("ragwort", "host_code", |_op: i32, _a: i64, _b: i64, _exchange: i32| -> i32 { -1 }).expect("the import is defined");
+        linker.func_wrap("ragwort", "host_code", link_program).expect("the import is defined");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
         let hinted = runtime.get_func(&mut store, "gc_table_get_hinted").expect("gc_table_get_hinted");
@@ -528,19 +556,21 @@ impl Linked {
         (func, arity, self.object_word(closure, 0) >> LENGTH_SHIFT)
     }
 
-    /// Returns a struct type named `name` with fields `fields`, a subtype of `parent` unless it is `#f`.
-    fn struct_type(&mut self, name: &str, parent: u64, fields: &[&str]) -> u64 {
-        let name = self.symbol(name);
-        let mut names = Vec::new();
-        let mut flags = Vec::new();
-        for field in fields {
-            names.push(self.symbol(field));
-            flags.push(fixnum(0));
-        }
-        let (names, flags) = (self.list(&names), self.list(&flags));
-        let ty = self.intrinsic("make-struct-type", &[name, parent, names, flags, fixnum(0)]);
-        assert_ne!(ty, ERROR_SENTINEL);
-        ty
+    /// Returns the types of the `struct` forms in `source`, in order, and keeps them in root 3. The load may move or free objects,
+    /// so a test makes its struct types before its other values.
+    fn struct_types<const COUNT: usize>(&mut self, source: &str) -> [u64; COUNT] {
+        STRUCT_TYPES.take();
+        // A load needs the table slot of the support functions. No code runs here, so any slot will do.
+        assert_eq!(self.runtime_call::<i32, i32>("gc_set_support", 0), 0);
+        let (name, source) = (self.string("structs"), self.string(source));
+        let none = Value::FALSE.to_bits() as i64;
+        let loaded = self.runtime_value::<(i64, i64, i64, i64)>("gc_load_module", (name as i64, source as i64, none, none));
+        assert_ne!(loaded as u64, ERROR_SENTINEL, "gc_load_module: {}", self.last_error());
+        assert_eq!(self.runtime_value::<i64>("gc_car", loaded) as u64, Value::TRUE.to_bits(), "the source loads");
+        let types = STRUCT_TYPES.take();
+        let held = self.list(&types);
+        self.set_root(3, held);
+        types.try_into().expect("a type for each form")
     }
 
     /// Returns an instance of `ty` whose `count` fields hold 10, 20, 30 and so on.
@@ -556,7 +586,7 @@ impl Linked {
 
     /// Returns a struct instance whose three fields hold 10, 20 and 30.
     fn instance(&mut self) -> u64 {
-        let ty = self.struct_type("point", Value::FALSE.to_bits(), &["x", "y", "z"]);
+        let [ty] = self.struct_types("(struct point (x y z))");
         self.instance_of(ty, 3)
     }
 
@@ -675,13 +705,18 @@ impl Linked {
 
     /// Values of many kinds, including ones that no fast path accepts.
     fn samples(&mut self) -> Vec<u64> {
+        let instance = self.instance();
+        self.samples_with(instance)
+    }
+
+    /// Returns the values of [`Linked::samples`], with `instance` as the struct.
+    fn samples_with(&mut self, instance: u64) -> Vec<u64> {
         let pair = self.cons(fixnum(1), fixnum(2));
         let vector = self.runtime_value::<(i32, i64)>("gc_make_vector", (3, fixnum(5) as i64));
         assert_eq!(self.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (vector, 1, fixnum(9) as i64)), 0);
         let frozen = self.runtime_value::<i64>("gc_vector_freeze", vector);
         let empty = self.runtime_value::<(i32, i64)>("gc_make_vector", (0, fixnum(0) as i64));
         let cell = self.runtime_value::<i64>("gc_make_box", fixnum(4) as i64);
-        let instance = self.instance();
         let symbol = self.symbol("pair?");
         // Bytevectors have the type number after immutable vectors.
         self.runtime_call::<i32, i32>("gc_scratch_reserve", 3);
@@ -765,11 +800,11 @@ fn a_new_arena_needs_the_heap_base_loaded_again() {
 #[test]
 fn a_struct_check_answers_as_the_export_does_for_types_and_subtypes() {
     let mut linked = Linked::new();
-    let parent = linked.struct_type("shape", Value::FALSE.to_bits(), &["x"]);
-    let child = linked.struct_type("circle", parent, &["r"]);
-    let other = linked.struct_type("unrelated", Value::FALSE.to_bits(), &[]);
+    let [point, parent, child, other] =
+        linked.struct_types("(struct point (x y z)) (struct shape (x)) (struct circle shape (r)) (struct unrelated ())");
+    let instance = linked.instance_of(point, 3);
+    let mut values = linked.samples_with(instance);
     let (shape, circle) = (linked.instance_of(parent, 1), linked.instance_of(child, 2));
-    let mut values = linked.samples();
     values.extend([shape, circle]);
     // A reference with a struct type's index but a pair's type number.
     let forged = child & !(TYPE_MASK << TYPE_SHIFT) | u64::from(PAIR.number) << TYPE_SHIFT;
@@ -923,10 +958,10 @@ fn kind_checks_agree_with_kind_of_on_every_tag() {
 #[test]
 fn the_common_cases_take_the_fast_path() {
     let mut linked = Linked::new();
+    let [ty] = linked.struct_types("(struct point (x))");
     let pair = linked.cons(fixnum(1), fixnum(2));
     let vector = linked.runtime_value::<(i32, i64)>("gc_make_vector", (3, fixnum(5) as i64));
     let cell = linked.runtime_value::<i64>("gc_make_box", fixnum(4) as i64);
-    let ty = linked.struct_type("point", Value::FALSE.to_bits(), &["x"]);
     let instance = linked.instance_of(ty, 1) as i64;
     let mut statuses = Vec::new();
     linked.fail();
@@ -989,6 +1024,27 @@ impl Linked {
         self.set_root(0, vector);
         self.collect("gc_collect", None);
         self.root(0)
+    }
+
+    /// Checks that a moving collection traces `held`, the one object that refers to `watched`. A weak reference tells whether
+    /// `watched` was kept: the memory of a freed object would still read as before.
+    fn assert_traces(&mut self, held: u64, watched: u64) {
+        let garbage = self.cons(fixnum(5), fixnum(6));
+        let mut weaks = Vec::new();
+        for target in [watched, garbage] {
+            weaks.push(self.intrinsic("make-weak", &[target]));
+        }
+        let weaks = self.list(&weaks);
+        self.set_root(0, held);
+        self.set_root(1, weaks);
+        self.collect("gc_collect_evacuating", None);
+        let mut at = self.root(1) as i64;
+        for (name, lives) in [("the watched object", true), ("garbage", false)] {
+            let weak = self.runtime_value::<i64>("gc_car", at) as u64;
+            let found = self.intrinsic("weak/upgrade", &[weak]);
+            assert_eq!(found != Value::NIL.to_bits(), lives, "{name}");
+            at = self.runtime_value::<i64>("gc_cdr", at);
+        }
     }
 
     /// Stores a new pair as item 1 of the vector in root 0 through the fast path, and watches it from root 1. Returns
@@ -2309,9 +2365,8 @@ fn check_allocation_fallback(mut linked: Linked) {
 #[test]
 fn inline_vectors_and_structs_survive_a_moving_collection() {
     let mut linked = Linked::new();
-    let ty = linked.struct_type("point", Value::FALSE.to_bits(), &["x", "y"]) as i64;
-    // A pair that Rust made opens a hole. No vector or struct instance exists yet, so the collector knows both types only from
-    // their registration.
+    let ty = linked.struct_types::<1>("(struct point (x y))")[0] as i64;
+    // A pair that Rust made opens a hole.
     let seed = linked.cons(fixnum(98), fixnum(99)) as i64;
     let (cursor, _, young) = read_alloc_window(&mut linked);
     linked.fail();
@@ -2346,44 +2401,28 @@ fn inline_vectors_and_structs_survive_a_moving_collection() {
 
 #[test]
 fn the_collector_traces_inline_vectors_and_structs_that_rust_never_made() {
+    // The load that makes a struct type also makes vectors, so the vector has a runtime of its own.
     let mut linked = Linked::new();
-    // Each pair is held by one inline object alone. A weak reference tells whether the collection traced it: the memory of a
-    // freed pair would still read as before.
     let in_vector = linked.cons(fixnum(1), fixnum(2)) as i64;
     let null = Value::NULL.to_bits() as i64;
     linked.fail();
     let vector = linked.probe_call::<(i64, i64, i64), i64>("make_vector", (in_vector, null, null));
     assert_ne!(linked.last_error(), 0, "the vector is made inline");
-    let ty = linked.struct_type("point", Value::FALSE.to_bits(), &["x", "y"]) as i64;
+    linked.assert_traces(vector as u64, in_vector as u64);
+
+    let mut linked = Linked::new();
+    let ty = linked.struct_types::<1>("(struct point (x y))")[0] as i64;
     let in_struct = linked.cons(fixnum(3), fixnum(4)) as i64;
     linked.fail();
     let point = linked.probe_call::<(i64, i64, i64), i64>("make_struct", (ty, in_struct, null));
     assert_ne!(linked.last_error(), 0, "the struct is made inline");
-    let garbage = linked.cons(fixnum(5), fixnum(6));
-    let mut weaks = Vec::new();
-    for watched in [in_vector as u64, in_struct as u64, garbage] {
-        weaks.push(linked.intrinsic("make-weak", &[watched]));
-    }
-    let weaks = linked.list(&weaks);
-    let held = linked.cons(vector as u64, point as u64);
-    linked.set_root(0, held);
-    linked.set_root(1, weaks);
-    linked.collect("gc_collect_evacuating", None);
-    let mut at = linked.root(1) as i64;
-    for (name, lives) in [("the vector's item", true), ("the struct's field", true), ("garbage", false)] {
-        let weak = linked.runtime_value::<i64>("gc_car", at) as u64;
-        let found = linked.intrinsic("weak/upgrade", &[weak]);
-        assert_eq!(found != Value::NIL.to_bits(), lives, "{name}");
-        at = linked.runtime_value::<i64>("gc_cdr", at);
-    }
+    linked.assert_traces(point as u64, in_struct as u64);
 }
 
 #[test]
 fn an_inline_struct_or_vector_falls_back_to_the_runtime() {
     let mut linked = Linked::new();
-    let ty = linked.struct_type("point", Value::FALSE.to_bits(), &["x", "y"]) as i64;
-    let three = linked.struct_type("solid", Value::FALSE.to_bits(), &["x", "y", "z"]) as i64;
-    let one = linked.struct_type("dot", Value::FALSE.to_bits(), &["x"]) as i64;
+    let [ty, three, one] = linked.struct_types("(struct point (x y)) (struct solid (x y z)) (struct dot (x))").map(|ty| ty as i64);
     // A vector whose words are all 2, so the word where a struct type holds its number of fields is right.
     let vector = linked.runtime_value::<(i32, i64)>("gc_make_vector", (12, 2));
     let (first, second) = (fixnum(1) as i64, fixnum(2) as i64);

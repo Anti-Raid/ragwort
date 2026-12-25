@@ -163,8 +163,8 @@ arithmetic itself runs through intrinsics such as `gc_i_+` (5.20).
 
 ### 5.13 Structs & Subtypes
 
-A program makes struct types and instances: with a `struct` form in the source that `gc_load_module` loads, or with the intrinsics
-`make-struct-type` and `make-struct`.
+A program makes struct types with a `struct` form in the source that `gc_load_module` loads. The procedures of that form make instances
+with the intrinsic `make-struct`.
 
 Backed by `ragwort_common_core::structs::Structs`.
 

@@ -330,7 +330,7 @@ impl NumericArea {
     #[inline(always)]
     pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
         match op {
-            Intrinsic::Abs | Intrinsic::Acos | Intrinsic::Angle | Intrinsic::Asin | Intrinsic::Atan | Intrinsic::Ceiling | Intrinsic::Cos | Intrinsic::Denominator | Intrinsic::Exact | Intrinsic::Exp | Intrinsic::Floor | Intrinsic::Gcd | Intrinsic::ImagPart | Intrinsic::Inexact | Intrinsic::IntegerSqrt | Intrinsic::IsEven | Intrinsic::IsExact | Intrinsic::IsFinite | Intrinsic::IsInexact | Intrinsic::IsInfinite | Intrinsic::IsNan | Intrinsic::IsNegative | Intrinsic::IsOdd | Intrinsic::IsPositive | Intrinsic::IsZero | Intrinsic::Lcm | Intrinsic::Log | Intrinsic::Magnitude | Intrinsic::MakePolar | Intrinsic::MakeRectangular | Intrinsic::Max | Intrinsic::Min | Intrinsic::Numerator | Intrinsic::RealPart | Intrinsic::Round | Intrinsic::Sin | Intrinsic::Sqrt | Intrinsic::StringToNumber | Intrinsic::Tan | Intrinsic::Truncate => Self::run_numeric(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::Abs | Intrinsic::Acos | Intrinsic::Angle | Intrinsic::Asin | Intrinsic::Atan | Intrinsic::Ceiling | Intrinsic::Cos | Intrinsic::Denominator | Intrinsic::Exact | Intrinsic::Exp | Intrinsic::Floor | Intrinsic::Gcd | Intrinsic::ImagPart | Intrinsic::Inexact | Intrinsic::IntegerSqrt | Intrinsic::IsEven | Intrinsic::IsExact | Intrinsic::IsFinite | Intrinsic::IsInexact | Intrinsic::IsInfinite | Intrinsic::IsNan | Intrinsic::IsNegative | Intrinsic::IsOdd | Intrinsic::IsPositive | Intrinsic::Lcm | Intrinsic::Log | Intrinsic::Magnitude | Intrinsic::MakePolar | Intrinsic::MakeRectangular | Intrinsic::Max | Intrinsic::Min | Intrinsic::Numerator | Intrinsic::RealPart | Intrinsic::Round | Intrinsic::Sin | Intrinsic::Sqrt | Intrinsic::StringToNumber | Intrinsic::Tan | Intrinsic::Truncate => Self::run_numeric(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::ArithmeticShift | Intrinsic::BitCount | Intrinsic::BitField | Intrinsic::BitFieldReplace | Intrinsic::BitwiseAnd | Intrinsic::BitwiseIor | Intrinsic::BitwiseNot | Intrinsic::BitwiseXor | Intrinsic::IntegerLength | Intrinsic::IsBitSet => Self::run_bits(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::Div | Intrinsic::NumberToString | Intrinsic::Quotient | Intrinsic::Remainder | Intrinsic::Modulo | Intrinsic::FloorQuotient | Intrinsic::Expt => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::Add | Intrinsic::Sub | Intrinsic::Mul | Intrinsic::NumEq | Intrinsic::Lt | Intrinsic::Gt | Intrinsic::Le | Intrinsic::Ge => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
@@ -358,12 +358,6 @@ impl NumericArea {
                     Intrinsic::IsNan => floats.iter().any(|float| float.is_nan()),
                     Intrinsic::IsInfinite => floats.iter().any(|float| float.is_infinite()),
                     _ => floats.iter().all(|float| float.is_finite()),
-                }));
-            }
-            Intrinsic::IsZero => {
-                return Ok(Value::boolean(match nums.complex_view(operands.get(0).as_number(&nums)?) {
-                    ComplexView::Real(operand) => Reals(&nums).sign(operand) == Some(Ordering::Equal),
-                    ComplexView::Complex { .. } => false,
                 }));
             }
             Intrinsic::IsPositive | Intrinsic::IsNegative => {

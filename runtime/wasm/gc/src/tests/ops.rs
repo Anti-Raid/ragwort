@@ -2,6 +2,7 @@
 //! runs its intrinsic and keeps the return convention of the export it replaces: a value or `ERROR_SENTINEL`, or an `i32`
 //! (`1`/`0` for a boolean) or a status negated.
 
+use ragwort_common_core::structs::Structs;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Object, Value};
 use ragwort_common_types::table::Tables;
@@ -265,7 +266,11 @@ pub(crate) fn make_error(message: u64, irritants: u64) -> u64 {
 
 /// Makes a struct type, as [`ragwort_common_core::structs::Structs::make_type`] does, with no owner.
 pub(crate) fn make_struct_type(name: u64, parent: u64, fields: u64, field_flags: u64, flags: u64) -> u64 {
-    intrinsic("make-struct-type", &[name, parent, fields, field_flags, flags])
+    crate::with_mutation_u64(|mc| {
+        let [name, parent, fields, field_flags, flags] = [name, parent, fields, field_flags, flags].map(Value::from_bits);
+        let made = Structs(mc).make_type(name, parent, fields, field_flags, flags, Value::FALSE).map_err(|_| crate::ERR_TYPE)?;
+        Ok(Value::object(mc, made))
+    })
 }
 
 /// Makes an instance of the struct type `kind` with a value for every field.

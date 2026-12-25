@@ -31,7 +31,7 @@ use ragwort_common_types::pair::Pairs;
 use ragwort_common_types::string::{Strings, chars};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::syntax::SyntaxSpan;
-use ragwort_common_core::structs::{BuiltinStruct, FieldFlags, Structs, TypeFlags};
+use ragwort_common_core::structs::{FieldFlags, Structs, TypeFlags};
 use ragwort_common_core::objects::Module;
 use ragwort_common_core::Fault;
 use ragwort_common_intrinsics::Intrinsic;
@@ -51,8 +51,6 @@ pub enum Member {
     Set(u32),
     /// The one instance of a variant without fields.
     Unit,
-    /// The constructor of a builtin struct that names an operation for it. See [`Builtin`].
-    Built(Intrinsic),
 }
 
 /// Returns the named bindings generated for struct `name`: type, constructor, predicate,
@@ -133,8 +131,7 @@ pub fn inline(member: Member, kind: u32, fields: &[Field]) -> Option<Inline> {
     let kind = Operand::Slot(kind);
     let fields = u32::try_from(fields.len()).ok()?;
     Some(match member {
-        // A call of this constructor is inlined from the template of its procedure.
-        Member::Type | Member::Unit | Member::Built(_) => return None,
+        Member::Type | Member::Unit => return None,
         Member::Make => Inline::of_call(Intrinsic::MakeStruct, fields, &std::iter::once(kind).chain((0..fields).map(Operand::Param)).collect::<Vec<_>>()),
         Member::Is => Inline::of_call(Intrinsic::IsStructDerivedFrom, 1, &[Operand::Param(0), kind]),
         Member::Ref(position) => Inline::of_call(Intrinsic::StructRef, 1, &[Operand::Param(0), kind, Operand::Index(position)]),
@@ -190,7 +187,6 @@ pub fn value<'gc>(member: Member, kind: Core<'gc>, unit: Option<Value<'gc>>, fie
     let (params, prim, args) = match member {
         Member::Type => return kind,
         Member::Unit => return Core::Quote(unit.expect("a variant without fields has its instance")),
-        Member::Built(operation) => return built(operation, fresh),
         Member::Make => {
             let params: Vec<Var> = (0..fields).map(|_| fresh.fresh()).collect();
             for (index, param) in params.iter().enumerate() {
@@ -222,28 +218,6 @@ pub fn value<'gc>(member: Member, kind: Core<'gc>, unit: Option<Value<'gc>>, fie
         body = Box::new(Core::Let(tests, body));
     }
     Core::Lambda(Lambda { id: fresh.lambda(), optional: 0, params, rest: None, body, name: None, at: None })
-}
-
-/// Returns the procedure that calls `operation` with its arguments, for [`Member::Built`]. An operation that takes a fixed
-/// number of arguments gets that many parameters. Any other gets its required parameters and a rest list, which the call spreads.
-fn built<'gc>(operation: Intrinsic, fresh: &mut Locals<'gc>) -> Core<'gc> {
-    let shape = ragwort_common_core::arity::Shape::of(operation.def().arity);
-    let mut params = Vec::new();
-    let mut args = Vec::new();
-    for _ in 0..shape.required {
-        let param = fresh.fresh();
-        args.push(Core::Ref(Place::Local(param)));
-        params.push(param);
-    }
-    let prim = Prim::Intrinsic(operation);
-    if shape.optional == 0 && !shape.rest {
-        let body = Box::new(Core::Intrinsic(prim, args, None));
-        return Core::Lambda(Lambda { id: fresh.lambda(), optional: 0, params, rest: None, body, name: None, at: None });
-    }
-    let rest = fresh.fresh();
-    args.push(Core::Ref(Place::Local(rest)));
-    let body = Box::new(Core::ApplyIntrinsic(prim, args, None));
-    Core::Lambda(Lambda { id: fresh.lambda(), optional: 0, params, rest: Some(rest), body, name: None, at: None })
 }
 
 /// The inline expansion of a call of a generated struct procedure.
@@ -320,8 +294,6 @@ pub struct Planned<'gc> {
     kind: Value<'gc>,
     fields: Vec<Field>,
     sealed: bool,
-    /// Whether the type's name is valid only in a `match` pattern. See [`StructDef::match_only`].
-    match_only: bool,
     /// The instance of a variant without fields.
     unit: Option<Value<'gc>>,
     /// The code that names the predicate of each inherited field of another module's type that has one, by the field's index.
@@ -340,7 +312,7 @@ impl<'gc> Planned<'gc> {
 
     fn declare_part(self, builder: &mut ModuleBuilder<'_, 'gc>, slots: Vec<u32>) -> Part {
         // The declaration is known by its main constructor or its instance. An enum's type has neither.
-        let own = self.members.iter().position(|&(_, member)| matches!(member, Member::Make | Member::Unit | Member::Built(_)));
+        let own = self.members.iter().position(|&(_, member)| matches!(member, Member::Make | Member::Unit));
         let own = own.or_else(|| self.members.iter().position(|&(_, member)| member == Member::Type)).expect("a declaration binds its type");
         let own = slots[own];
         let mut members = Vec::with_capacity(slots.len());
@@ -355,7 +327,7 @@ impl<'gc> Planned<'gc> {
         for (index, code) in self.inherited {
             builder.set_inherited_check(own, index, code);
         }
-        Part::new(builder, self.kind, self.fields, self.sealed, self.match_only, own, members)
+        Part::new(builder, self.kind, self.fields, self.sealed, own, members)
     }
 }
 
@@ -435,7 +407,7 @@ impl<'gc> Enum<'gc> {
         }
         let (base, kinds) = Structs(mc).make_enum_with(self.name.0, &listed, self.fold).map_err(module_error)?;
         let own = vec![(Named::Own, Member::Type), (Named::Derived(format!("{name}?")), Member::Is)];
-        let mut parts = vec![Planned { kind: Value::object(mc, base), fields: Vec::new(), sealed: true, match_only: false, unit: None, inherited: Vec::new(), members: own }];
+        let mut parts = vec![Planned { kind: Value::object(mc, base), fields: Vec::new(), sealed: true, unit: None, inherited: Vec::new(), members: own }];
         for ((variant, kind), name) in self.variants.iter().zip(kinds).zip(names) {
             let mut fields = Vec::with_capacity(variant.fields.len());
             for field in &variant.fields {
@@ -455,7 +427,7 @@ impl<'gc> Enum<'gc> {
                 };
                 members.push((Named::Derived(text), member));
             }
-            parts.push(Planned { kind: Value::object(mc, kind), fields, sealed: true, match_only: false, unit, inherited: Vec::new(), members });
+            parts.push(Planned { kind: Value::object(mc, kind), fields, sealed: true, unit, inherited: Vec::new(), members });
         }
         Ok(PlannedEnum { parts })
     }
@@ -504,61 +476,7 @@ impl<'gc> Form<'gc> {
                 members.extend((0..self.constructors.len()).map(|i| (Named::Constructor(i), Member::Make)));
             }
         }
-        Ok(Planned { kind, fields, sealed: self.flags.contains(TypeFlags::SEALED), match_only: false, unit: None, inherited: checks, members })
-    }
-}
-
-/// The bindings of a builtin struct, which a group of intrinsics declares. See [`ragwort_common_core::structs`].
-///
-/// A module that declares them sees the struct as it sees one of a `struct` form. The bindings are the ones that a `struct` form
-/// defines, with these differences:
-///
-/// - A private field has no accessor. Only the operations of the group read it.
-/// - A field that only the host writes has no mutator.
-/// - The struct's own name is the constructor, unless the struct is [`TypeFlags::OMIT_CONSTRUCTOR`]. Then it is valid only in a
-///   `match` pattern, as the name of a struct that a module provides without its constructor.
-/// - A struct that names an operation of its group as its constructor is the exception: its own name calls the operation. It
-///   stays sealed, and `struct-copy` refuses it, since both would store the fields past the operation.
-pub struct Builtin<'gc> {
-    /// The struct's name (a symbol).
-    pub name: Value<'gc>,
-    pub declared: &'static BuiltinStruct,
-    /// The operation that the struct names as its constructor. See [`Callable::constructor_of`](crate::Callable::constructor_of).
-    pub constructor: Option<Intrinsic>,
-}
-
-impl<'gc> Builtin<'gc> {
-    /// Plans the declaration: gets the arena's type object of the struct, and lists the bindings to define.
-    pub fn plan(&self, mc: &Mutation<'gc>) -> Result<Planned<'gc>, ModuleError> {
-        let strings = Strings::new(mc);
-        let kind = Structs(mc).builtin(self.declared).map_err(module_error)?;
-        let constructible = !self.declared.flags.contains(TypeFlags::OMIT_CONSTRUCTOR);
-        let mut fields = Vec::with_capacity(self.declared.fields.len());
-        for field in self.declared.fields {
-            let mutable = field.flags.contains(FieldFlags::MUTABLE) && !field.flags.contains(FieldFlags::HOST_WRITTEN);
-            fields.push(Field { name: field.name.into(), mutable, private: field.flags.contains(FieldFlags::PRIVATE), checked: false, holder: None });
-        }
-        let name = text(mc, &strings, self.name).ok_or(ModuleError::Struct)?;
-        let mut members = Vec::new();
-        for (text, member) in self::members(&name, &fields, 0).ok_or(ModuleError::OutOfMemory)? {
-            match member {
-                // The name stands for the type in a pattern. It comes first, so that the declaration is known by it.
-                Member::Type if !constructible && self.constructor.is_none() => {
-                    members.push((Named::Own, Member::Type));
-                    members.push((Named::Derived(text), Member::Type));
-                }
-                Member::Make => match self.constructor {
-                    Some(operation) => members.push((Named::Own, Member::Built(operation))),
-                    None if constructible => members.push((Named::Own, Member::Make)),
-                    None => {}
-                },
-                Member::Ref(position) | Member::Set(position) if fields[position as usize].private => {}
-                _ => members.push((Named::Derived(text), member)),
-            }
-        }
-        let sealed = Structs(mc).type_flags(kind).contains(TypeFlags::SEALED);
-        let match_only = !constructible && self.constructor.is_none();
-        Ok(Planned { kind: Value::object(mc, kind), fields, sealed, match_only, unit: None, inherited: Vec::new(), members })
+        Ok(Planned { kind, fields, sealed: self.flags.contains(TypeFlags::SEALED), unit: None, inherited: checks, members })
     }
 }
 
@@ -581,10 +499,9 @@ impl Part {
     /// - `kind` is the runtime type object.
     /// - `fields` includes inherited fields first.
     /// - `sealed` records whether subtyping is forbidden.
-    /// - `match_only` records whether the type's name is valid only in a pattern.
     /// - `own` is the slot of the binding named after the type.
     /// - `members` contains generated slots, starting with the type.
-    fn new<'gc>(builder: &mut ModuleBuilder<'_, 'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, match_only: bool, own: u32, members: Vec<(u32, Member)>) -> Self {
+    fn new<'gc>(builder: &mut ModuleBuilder<'_, 'gc>, kind: Value<'gc>, fields: Vec<Field>, sealed: bool, own: u32, members: Vec<(u32, Member)>) -> Self {
         let holder = members[0].0;
         let count = u32::try_from(fields.len()).expect("a type's fields are counted");
         for &(slot, member) in &members {
@@ -592,7 +509,7 @@ impl Part {
                 builder.struct_procedure(slot, inline, kind);
             }
         }
-        builder.define_struct(own, StructDef { kind: holder, fields: fields.into(), sealed, match_only }, kind, members.clone());
+        builder.define_struct(own, StructDef { kind: holder, fields: fields.into(), sealed, match_only: false }, kind, members.clone());
         Self { constructor: own, members, fields: count }
     }
 }
@@ -698,8 +615,6 @@ impl Declared {
                 let tests = match member {
                     Member::Make => checks.fields.iter().any(Option::is_some),
                     Member::Set(position) => checks.fields.get(position as usize).is_some_and(Option::is_some),
-                    // It has no inline form, so a call is inlined from its template.
-                    Member::Built(_) => true,
                     _ => false,
                 };
                 if tests {

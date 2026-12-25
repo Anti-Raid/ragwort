@@ -2,10 +2,8 @@
 //! types, and `#[derive(Named)]`, which declares enums of named built-ins. The code they
 //! generate is safe Rust.
 //!
-//! `#[derive(Intrinsics)]` declares the intrinsics of `ragwort_common_intrinsics`. `#[derive(BuiltinStruct)]` is for `ragwort_common_core`, which
-//! exports it and documents it.
+//! `#[derive(Intrinsics)]` declares the intrinsics of `ragwort_common_intrinsics`.
 
-mod builtin;
 mod intrinsics;
 mod named;
 mod objects;
@@ -67,11 +65,4 @@ pub fn named(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro_derive(Intrinsics, attributes(area, op))]
 pub fn intrinsics(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     intrinsics::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
-}
-
-/// Declares a builtin struct with the fields of a Rust struct. See the docs of `ragwort_common_core::structs::Declaration` for
-/// the syntax and the generated code.
-#[proc_macro_derive(BuiltinStruct, attributes(builtin, field, mutable, host_written, private))]
-pub fn builtin_struct(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    builtin::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }

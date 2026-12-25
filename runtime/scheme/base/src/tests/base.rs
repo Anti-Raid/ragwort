@@ -1203,7 +1203,7 @@ fn struct_parts_are_the_forms_alone() {
     assert_eq!(error(&borrowed(account, "car", "'(1 2)")).0, ExpandErrorKind::Unbound);
     assert_eq!(error(&borrowed(account, "struct-ref", "a struct:account 0")).0, ExpandErrorKind::Unbound);
     // Only the procedures that a `struct` form defines can create a struct, or read or set a field of one.
-    for name in ["make-struct-type", "make-struct", "struct-ref", "struct-field", "struct-set!"] {
+    for name in ["make-struct", "struct-ref", "struct-field", "struct-set!"] {
         assert_eq!(error(&format!("{account} ({name} struct:account 1 2 3)")), (ExpandErrorKind::Unbound, name), "{name}");
     }
     // A struct has no guard: a procedure that checks what it's given makes one.

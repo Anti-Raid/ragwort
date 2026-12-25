@@ -2274,7 +2274,7 @@ impl Arena {
             low: Cell::new(1),
             next: Cell::new(TYPES - 1),
             cache: [const { Cell::new(None) }; 64],
-            // Three more roots, after the program's roots, hold the arena's printer, its builtin struct types and its intern table.
+            // Three more roots, after the program's roots, hold the arena's printer, its idle coroutines and its intern table.
             roots: vec![Cell::new(Value::NULL.word); roots + RESERVED_ROOTS].into_boxed_slice(),
             host_roots: RefCell::new(Box::new([])),
             stacks: RefCell::new(Vec::new()),
@@ -3016,45 +3016,17 @@ impl<'gc> Mutation<'gc> {
         roots[roots.len() - RESERVED_ROOTS].set(value.word);
     }
 
-    /// Returns the value that holds the arena's builtin struct types, or `()` before the first one is made. The VM keeps one
-    /// type object for each builtin struct there.
-    ///
-    /// It is a vector that holds an id as a fixnum and then the object with that id, for each object.
-    pub fn builtin_structs(&self) -> Value<'gc> {
-        let roots = &self.heap.m.roots;
-        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 1].get())
-    }
-
-    /// Stores the value that holds the arena's builtin struct types. See [`Mutation::builtin_structs`].
-    pub fn set_builtin_structs(&self, value: Value<'gc>) {
-        let roots = &self.heap.m.roots;
-        roots[roots.len() - RESERVED_ROOTS + 1].set(value.word);
-    }
-
-    /// Returns what the last operation that broke its promise of the struct it builds returned, as a list of one value, or
-    /// `()`. The machine reads it to name the struct in the error. See `Fault::NotBuilt` in `ragwort-common-core`.
-    pub fn not_built(&self) -> Value<'gc> {
-        let roots = &self.heap.m.roots;
-        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 2].get())
-    }
-
-    /// Stores the value of [`Mutation::not_built`].
-    pub fn set_not_built(&self, value: Value<'gc>) {
-        let roots = &self.heap.m.roots;
-        roots[roots.len() - RESERVED_ROOTS + 2].set(value.word);
-    }
-
     /// Returns the arena's list of idle coroutines, or `()` before the VM makes one. The VM keeps one list for each arena, so a
     /// coroutine that one machine suspended is compacted by whichever machine runs later.
     pub fn idle_coroutines(&self) -> Value<'gc> {
         let roots = &self.heap.m.roots;
-        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 3].get())
+        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 1].get())
     }
 
     /// Stores the arena's list of idle coroutines. See [`Mutation::idle_coroutines`].
     pub fn set_idle_coroutines(&self, value: Value<'gc>) {
         let roots = &self.heap.m.roots;
-        roots[roots.len() - RESERVED_ROOTS + 3].set(value.word);
+        roots[roots.len() - RESERVED_ROOTS + 1].set(value.word);
     }
 
     /// Returns the number of major collections that have finished.
@@ -3248,9 +3220,8 @@ fn null_root() -> Cell<u64> {
     Cell::new(Value::NULL.word)
 }
 
-/// The roots after the program's roots: the arena's printer, its builtin struct types, the value of
-/// [`Mutation::not_built`], its idle coroutines, then its intern table.
-const RESERVED_ROOTS: usize = 5;
+/// The roots after the program's roots: the arena's printer, its idle coroutines, then its intern table.
+const RESERVED_ROOTS: usize = 3;
 
 /// Maps `type_id` to a `Meta::cache` slot (reads `TypeId`'s pre-hashed bits directly without extra mixing).
 #[inline]

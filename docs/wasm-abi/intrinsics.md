@@ -46,7 +46,6 @@ call one. The layout JSON has the same numbers of arguments: `intrinsic.<name>.a
 | `gc_i_nan?` | 1 |
 | `gc_i_infinite?` | 1 |
 | `gc_i_finite?` | 1 |
-| `gc_i_zero?` | 1 |
 | `gc_i_positive?` | 1 |
 | `gc_i_negative?` | 1 |
 | `gc_i_odd?` | 1 |
@@ -224,8 +223,6 @@ call one. The layout JSON has the same numbers of arguments: `intrinsic.<name>.a
 | `gc_i_struct-field-mutable?` | 2 |
 | `gc_i_struct-type` | 1 |
 | `gc_i_struct->list` | 1 |
-| `gc_i_struct-field-writable?` | 2 |
-| `gc_i_make-struct-type` | 5 |
 | `gc_i_make-struct` | 1 or more |
 | `gc_i_struct?` | 1 |
 | `gc_i_struct-type?` | 1 |

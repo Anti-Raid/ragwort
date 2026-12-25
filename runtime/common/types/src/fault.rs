@@ -50,9 +50,6 @@ pub enum Fault {
     Cancelled,
     /// `(set! p.x v)` named a field that is declared with a predicate. Only the field's mutator checks the value.
     CheckedField,
-    /// An operation declared with `builds` returned a value that is not an instance of its struct itself. The compiler relies on
-    /// `builds`, so the value is not used. See `IntrinsicOp::builds`.
-    NotBuilt,
     Num(NumError),
     Str(StrError),
     /// An argument was of the wrong type. Its kind is `wrong-type`, as for [`Fault::WrongType`], and the message names the argument.
@@ -217,7 +214,7 @@ impl fmt::Display for Described {
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 26] = [
+    pub const KINDS: [&str; 25] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -242,12 +239,11 @@ impl Fault {
         "no-coroutine",
         "cancelled",
         "checked-field",
-        "not-built",
         "improper-list",
     ];
 
     /// Short human-readable descriptions indexed by [`Fault::kind`], shown after the operation name (e.g. `car: wrong type of argument: 5`).
-    pub const MESSAGES: [&str; 26] = [
+    pub const MESSAGES: [&str; 25] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -272,7 +268,6 @@ impl Fault {
         "yield outside a coroutine",
         "the program was cancelled",
         "field has a predicate: assign it with its mutator",
-        "result is not an instance of the struct it builds",
         "argument list is not a proper list",
     ];
 
@@ -314,14 +309,13 @@ impl Fault {
             Fault::NoCoroutine => 21,
             Fault::Cancelled => 22,
             Fault::CheckedField => 23,
-            Fault::NotBuilt => 24,
-            Fault::ImproperList => 25,
+            Fault::ImproperList => 24,
         }
     }
 
     /// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], without the detail that some faults of a kind carry.
     pub fn of_kind(kind: usize) -> Option<Fault> {
-        const ALL: [Fault; 26] = [
+        const ALL: [Fault; 25] = [
             Fault::Malformed,
             Fault::OutOfMemory,
             Fault::WrongType,
@@ -346,7 +340,6 @@ impl Fault {
             Fault::NoCoroutine,
             Fault::Cancelled,
             Fault::CheckedField,
-            Fault::NotBuilt,
             Fault::ImproperList,
         ];
         ALL.get(kind).copied()

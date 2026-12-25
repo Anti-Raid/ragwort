@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0xd93e71b1844ff00a",
+  "stamp": "0xa548331e765c4f61",
   "objects": {
     "pair": {
       "number": 15,
@@ -141,10 +141,9 @@
         "variants": { "offset": 48, "type": "value" },
         "owner": { "offset": 56, "type": "value" },
         "checks": { "offset": 64, "type": "value" },
-        "meta": { "offset": 72, "type": "value" },
-        "builtin": { "offset": 80, "type": "u64" }
+        "meta": { "offset": 72, "type": "value" }
       },
-      "items": { "offset": 88, "type": "value" }
+      "items": { "offset": 80, "type": "value" }
     },
     "module": {
       "number": 41,
@@ -350,7 +349,7 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0x63ed8db7f678c599" },
+  "object_layouts": { "type": "u64", "value": "0xdd14f351f0824cec" },
   "record_layouts": { "type": "u64", "value": "0x8ae2f804f4e8bce0" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
@@ -522,15 +521,14 @@
   "fault_kind.no-coroutine": { "type": "u32", "value": 21 },
   "fault_kind.cancelled": { "type": "u32", "value": 22 },
   "fault_kind.checked-field": { "type": "u32", "value": 23 },
-  "fault_kind.not-built": { "type": "u32", "value": 24 },
-  "fault_kind.improper-list": { "type": "u32", "value": 25 },
+  "fault_kind.improper-list": { "type": "u32", "value": 24 },
   "host_status.value": { "type": "i32", "value": 0 },
   "host_status.raise": { "type": "i32", "value": 1 },
   "host_status.tail_call": { "type": "i32", "value": 2 },
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0xcd3f2fe0b25479ad" },
+  "intrinsics": { "type": "u64", "value": "0xd11846d1988b7345" },
   "kind_names": { "type": "u64", "value": "0xc3bca920758ea5cf" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -732,8 +730,6 @@
   "intrinsic.infinite?.args_max": { "type": "i32", "value": 1 },
   "intrinsic.finite?.args_min": { "type": "u64", "value": 1 },
   "intrinsic.finite?.args_max": { "type": "i32", "value": 1 },
-  "intrinsic.zero?.args_min": { "type": "u64", "value": 1 },
-  "intrinsic.zero?.args_max": { "type": "i32", "value": 1 },
   "intrinsic.positive?.args_min": { "type": "u64", "value": 1 },
   "intrinsic.positive?.args_max": { "type": "i32", "value": 1 },
   "intrinsic.negative?.args_min": { "type": "u64", "value": 1 },
@@ -1089,10 +1085,6 @@
   "intrinsic.struct-type.args_max": { "type": "i32", "value": 1 },
   "intrinsic.struct->list.args_min": { "type": "u64", "value": 1 },
   "intrinsic.struct->list.args_max": { "type": "i32", "value": 1 },
-  "intrinsic.struct-field-writable?.args_min": { "type": "u64", "value": 2 },
-  "intrinsic.struct-field-writable?.args_max": { "type": "i32", "value": 2 },
-  "intrinsic.make-struct-type.args_min": { "type": "u64", "value": 5 },
-  "intrinsic.make-struct-type.args_max": { "type": "i32", "value": 5 },
   "intrinsic.make-struct.args_min": { "type": "u64", "value": 1 },
   "intrinsic.make-struct.args_max": { "type": "i32", "value": -1 },
   "intrinsic.struct?.args_min": { "type": "u64", "value": 1 },

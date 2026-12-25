@@ -271,17 +271,6 @@ impl Callable {
         }
         None
     }
-
-    /// Returns the builtin struct named `name`. No struct is declared until host calls replace intrinsic groups.
-    pub fn builtin_struct(self, _name: &str) -> Option<&'static ragwort_common_core::structs::BuiltinStruct> {
-        None
-    }
-
-    /// Returns the operation that a program makes instances of the builtin struct `declared` with, if the struct names one.
-    /// See [`BuiltinStruct::constructor`](ragwort_common_core::structs::BuiltinStruct::constructor).
-    pub fn constructor_of(self, _declared: &ragwort_common_core::structs::BuiltinStruct) -> Option<Intrinsic> {
-        None
-    }
 }
 
 /// The operation performed by a [`Prim::Slot`]: load operations take 0 arguments, while store operations

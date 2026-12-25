@@ -524,7 +524,6 @@ pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     known_made: Logged<Var, (Intrinsic, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(make-struct 'type part ...)` where each field is a constant or unassigned variable.
     /// Immutable field reads on these variables resolve directly to the corresponding field value throughout their scope.
-    /// A variable bound to a call of an operation that builds a struct has no parts: its type is exact, its fields unknown.
     known_structs: Logged<Var, (Gc<'gc, StructType>, Vec<Node<'d, 'gc>>)>,
     /// Unassigned variables bound to `(type-of x)`, mapping to unassigned variable `x` (see [`Cp0::kind_named`]).
     known_kinds: Logged<Var, Var>,

@@ -1431,9 +1431,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         let def = self.structs.get(&constructor).ok_or(ModuleError::NotDefined)?;
         let private: Vec<bool> = def.fields.iter().map(|field| field.private).collect();
         let members = self.kinds.get(&def.kind).ok_or(ModuleError::NotDefined)?.1.clone();
-        // An operation that a builtin struct names as its constructor stores the private fields itself.
-        let built = members.iter().any(|&(_, member)| matches!(member, Member::Built(_)));
-        let constructors = constructors && (built || !private.contains(&true));
+        let constructors = constructors && !private.contains(&true);
         let strings = Strings::new(mc);
         for (slot, member) in members {
             if let Member::Ref(position) | Member::Set(position) = member
@@ -1443,7 +1441,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             }
             let symbol = Symbol::of(self.names[slot as usize]).expect("variables are named by symbols");
             let external = to_string(&strings, symbol.name(mc));
-            if constructors || !matches!(member, Member::Make | Member::Built(_)) {
+            if constructors || member != Member::Make {
                 self.provide_as(&external, Provided::Variable(slot))?;
             } else if slot == constructor {
                 self.provide_as(&external, Provided::Matching(slot))?;

@@ -28,7 +28,7 @@ fn engine() -> &'static (Wasmtime, <Wasmtime as Engine>::Module) {
 }
 
 /// The fault of each kind of [`Fault::KINDS`], in its order: what a raised error object of that kind stands for here.
-const FAULTS: [Fault; 26] = [
+const FAULTS: [Fault; 25] = [
     Fault::Malformed,
     Fault::OutOfMemory,
     Fault::WrongType,
@@ -53,7 +53,6 @@ const FAULTS: [Fault; 26] = [
     Fault::NoCoroutine,
     Fault::Cancelled,
     Fault::CheckedField,
-    Fault::NotBuilt,
     Fault::ImproperList,
 ];
 

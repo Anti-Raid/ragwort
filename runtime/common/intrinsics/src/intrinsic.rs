@@ -123,9 +123,6 @@ pub enum Intrinsic {
     /// `(finite? z)`: returns `#t` if all components of `z` are finite (neither infinite nor NaN),
     /// and `#f` otherwise.
     #[op("finite?", 1, FOLD)] IsFinite,
-    /// `(zero? z)`: returns `#t` if `z` is numerically zero (exact `0`, `0.0`, or `-0.0`), and `#f`
-    /// otherwise.
-    #[op("zero?", 1, FOLD)] IsZero,
     /// `(positive? x)`: returns `#t` if real number `x` is strictly positive (`x > 0`); returns `#f`
     /// for zero, negative numbers, or NaN.
     #[op("positive?", 1, FOLD)] IsPositive,
@@ -601,13 +598,6 @@ pub enum Intrinsic {
     /// `(struct->list s)`: returns a newly allocated list containing the field values of struct
     /// instance `s`, ordered according to `(struct-fields (struct-type s))`. Private fields are left out.
     #[op("struct->list", 1, TRUTHY)] StructToList,
-    /// `(struct-field-writable? type k)`: returns `#t` if a program can assign the field at position `k` of
-    /// `(struct-fields type)`, and `#f` otherwise. A mutable field that only the host writes is not writable.
-    #[op("struct-field-writable?", 2, FOLD | REORDER)] IsStructFieldWritable,
-    /// `(make-struct-type name parent fields field-flags flags)`: internal compiler intrinsic
-    /// constructing a new struct type descriptor; see [`ragwort_common_core::structs::Structs::make_type`]. Flagged as
-    /// [compiler-only](Intrinsic::is_compiler_only).
-    #[op("make-struct-type", 5, TRUTHY | COMPILER_ONLY)] MakeStructType,
     /// `(make-struct type v ...)`: internal compiler intrinsic allocating an instance of struct
     /// `type`, supplying field values corresponding to all declared fields. Flagged as
     /// [compiler-only](Intrinsic::is_compiler_only).

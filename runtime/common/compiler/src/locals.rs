@@ -209,7 +209,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
         let field = match (made.get(&var)?.kind, intrinsic, args.len()) {
             (Allocation::Struct(made_as), Intrinsic::StructField | Intrinsic::StructFixedField, 2) => Use::Read(self.field_index(args[1]).filter(|&position| position < made_as.fields(mc) as usize)?),
             (Allocation::Struct(made_as), Intrinsic::StructRef, 3) => Use::Read(self.typed_field(mc, made_as, args[1], args[2])?),
-            (Allocation::Struct(made_as), Intrinsic::StructSet, 4) => Use::Write(self.typed_field(mc, made_as, args[1], args[2]).filter(|&position| Structs(mc).is_assignable(made_as, position))?, args[3]),
+            (Allocation::Struct(made_as), Intrinsic::StructSet, 4) => Use::Write(self.typed_field(mc, made_as, args[1], args[2]).filter(|&position| Structs(mc).is_mutable(made_as, position))?, args[3]),
             (Allocation::Box, Intrinsic::Unbox, 1) => Use::Read(0),
             (Allocation::Box, Intrinsic::SetBox, 2) => Use::Write(0, args[1]),
             (Allocation::Table(shape, _), Intrinsic::TableRef, 3) => match self.key_position(mc, shape, args[1])? {

@@ -118,10 +118,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             };
             self.known_kinds.insert(var, named);
         }
-        if let Some(kind) = self.built(init) {
-            self.learn(Subject::Local(var), kind, true);
-            self.known_structs.insert(var, (kind, Vec::new()));
-        }
         if let Some((kind, args)) = self.out.made_struct(self.mc, init) {
             // Ensures each struct field argument is a named variable or constant so subsequent field reads resolve cleanly; complex field expressions are bound to fresh variables.
             let mut args = self.out[args].to_vec();

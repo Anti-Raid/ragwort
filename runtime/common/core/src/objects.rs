@@ -76,7 +76,6 @@ pub struct Module {
 /// - `owner`: Declaring module token, or `#f`. Code in that module passes the same token to `dot-ref` to access private fields (see [`crate::structs::Structs::field_named`]).
 /// - Trailing items store the ancestor supertypes, ordered outermost first.
 /// - `checks`: `#f`, or a vector with the predicate of each field that this type declares with one, at the field's index. See [`crate::structs::Structs::field_check`].
-/// - `builtin`: The id of the builtin struct that the type is, or is a subtype of. Zero for any other type. See [`crate::structs::BuiltinStruct`].
 #[derive(Object)]
 #[items(Value)]
 pub struct StructType {
@@ -89,7 +88,6 @@ pub struct StructType {
     owner: Value,
     checks: Value,
     meta: Value,
-    builtin: u64,
 }
 
 /// An instance of a record structure type: `kind` references its defining [`StructType`] descriptor, and trailing items store its field values.

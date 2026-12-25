@@ -845,14 +845,7 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     let parent = hold(1, make_struct_type(hold(2, sym("parent")), no, hold(3, list(&[sym("a")])), hold(4, list(&[fix(1)])), fix(0)));
     let names = hold(2, list(&[hold(3, sym("b")), hold(4, sym("c"))]));
     let (flags, name) = (hold(3, list(&[fix(1), fix(1)])), hold(4, sym("child")));
-    let_go();
-    watch(&[name, parent, names, flags]);
-    let made = make_struct_type(name, parent, names, flags, fix(0));
-    survived("make_struct_type");
-    churn(made);
-    let inst = hold(1, make_struct(made, &[fix(0), fix(1), fix(2)]));
-    assert_eq!(gc_struct_is(inst, parent), 1, "make_struct_type");
-    assert_eq!(struct_set(inst, 2, fix(9)), OK, "make_struct_type");
+    let made = hold(1, make_struct_type(name, parent, names, flags, fix(0)));
     let field = hold(2, numbered(90));
     let_go();
     watch(&[made, field]);

@@ -510,12 +510,11 @@ fn structs_are_used_across_modules() {
     let sealed = module_in(&mut arena, "sealed", &["(require bank) (struct more receipt (x))"]);
     assert!(matches!(&sealed, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::BadSyntax), "{sealed:?}");
     // Code cannot use the compiler-only intrinsics that a struct form is built from, by name or with `rg/intr`.
-    for name in ["make-struct-type", "make-struct", "struct-ref", "struct-field", "struct-set!"] {
+    for name in ["make-struct", "struct-ref", "struct-field", "struct-set!"] {
         let scheme = module_in(&mut arena, "direct", &[&format!("(require bank) ({name} struct:account 1 2)")]);
         assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{name}: {scheme:?}");
     }
     let direct = [
-        ("make-struct-type", "(rg/intr make-struct-type 'forged #f '() '() 0)"),
         ("make-struct", "(rg/intr make-struct struct:account 1 -1)"),
         ("struct-ref", "(rg/intr struct-ref (account 1 1) struct:account 0)"),
         ("struct-set!", "(rg/intr struct-set! (account 1 1) struct:account 1 -1)"),

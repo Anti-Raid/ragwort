@@ -11,7 +11,7 @@ use ragwort_common_types::vector::AnyVector;
 
 use crate::failure::{Failure, Operation};
 use crate::arity::ExpectedArity;
-use crate::objects::{Condition, ConditionFields, Struct, StructFields, StructType, StructTypeFields};
+use crate::objects::{Condition, ConditionFields, StructType, StructTypeFields};
 use crate::{Argument, Fault};
 
 /// What only a runtime knows about its procedures and code. A condition's trace holds pairs of a code value and a position
@@ -71,7 +71,7 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         self.1.procedure_name(self.0, procedure)
     }
 
-    /// Returns whether `value` is a valid target for [`Traits::FOR_FIRST`](ragwort_common_core::Traits::FOR_FIRST):
+    /// Returns whether `value` is a valid target for [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST):
     /// a procedure, a symbol, or a `(symbol . ...)` pair (allowing hosts to attach dispatch metadata in the cdr).
     pub fn runs_for(self, value: Value<'gc>) -> bool {
         let mc = self.0;
@@ -271,39 +271,6 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         }
     }
 
-    /// Returns the message and the irritants of the condition for [`Fault::NotBuilt`]. The message names the struct of the value
-    /// that the operation returned and the struct that the operation builds. A value that is not a struct is the irritant.
-    /// `irritants` are kept, with no message, if the operation or the value is unknown.
-    pub fn not_built(self, operation: Option<Operation>, irritants: Value<'gc>) -> Result<(Value<'gc>, Value<'gc>), Fault> {
-        let mc = self.0;
-        let held = mc.not_built();
-        mc.set_not_built(Value::NULL);
-        // Only an operation that declares `builds` raises it. No intrinsic does; host calls will.
-        let _ = operation;
-        let declared: Option<&crate::structs::BuiltinStruct> = None;
-        let (Some(declared), Some(cell)) = (declared, Pair::of(held)) else { return Ok((Value::VOID, irritants)) };
-        let returned = cell.head(mc);
-        let strings = Strings::new(mc);
-        let wanted = declared.name;
-        let kind = returned.downcast::<Struct>(mc).and_then(|made| made.kind(mc));
-        let Some(kind) = kind else {
-            let text = format!("returned a value that is not a struct but declared it would return an instance of struct {wanted}");
-            let irritants = Pairs::new(mc).cons(returned, Value::NULL)?.value(mc);
-            return Ok((string::from_str(&strings, &text)?.value(), irritants));
-        };
-        let mut name = String::new();
-        if let Some(symbol) = Symbol::of(kind.name(mc)) {
-            name = string::to_string(&strings, symbol.name(mc));
-        }
-        // A subtype keeps the id of the builtin struct. It can also have the struct's name.
-        let text = if kind.builtin(mc) == declared.id() {
-            format!("returned an instance of struct {name}, a subtype of {wanted}, but declared it would return an instance of struct {wanted}")
-        } else {
-            format!("returned an instance of struct {name} but declared it would return an instance of struct {wanted}")
-        };
-        Ok((string::from_str(&strings, &text)?.value(), Value::NULL))
-    }
-
     /// Returns the symbol naming the operation blamed for `condition` (or the called procedure on an
     /// arity mismatch), or `#f` if unknown.
     pub fn who(self, condition: Gc<'gc, Condition>) -> Result<Value<'gc>, Fault> {
@@ -329,7 +296,7 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
 pub enum Name<'gc> {
     /// Static name of a built-in operation.
     Operation(&'static str),
-    /// Procedure name or symbol targeted by a [`Traits::FOR_FIRST`](ragwort_common_core::Traits::FOR_FIRST) operation.
+    /// Procedure name or symbol targeted by a [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST) operation.
     Symbol(Symbol<'gc>),
 }
 

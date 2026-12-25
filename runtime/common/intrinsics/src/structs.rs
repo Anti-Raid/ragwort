@@ -20,7 +20,6 @@ impl StructsArea {
     #[inline(never)]
     pub(super) fn structs<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         Ok(match op {
-            Intrinsic::MakeStructType => fuel.made(mc, Value::object(mc, Structs(mc).make_type(operands.get(0), operands.get(1), operands.get(2), operands.get(3), operands.get(4), Value::FALSE)?)),
             Intrinsic::MakeStruct if operands.count() == 0 => return Err(Fault::Arity),
             Intrinsic::MakeStruct => {
                 let kind = Structs(mc).type_of(operands.get(0))?;
@@ -37,7 +36,7 @@ impl StructsArea {
                 if field >= kind.fields(mc) as usize {
                     return Err(Fault::OutOfRange);
                 }
-                if !Structs(mc).is_assignable(kind, field) {
+                if !Structs(mc).is_mutable(kind, field) {
                     return Err(Fault::Immutable);
                 }
                 fields.set(mc, field, operands.get(3));
@@ -107,7 +106,7 @@ impl StructsArea {
     #[inline(always)]
     pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
         match op {
-            Intrinsic::MakeStructType | Intrinsic::MakeStruct | Intrinsic::IsStruct | Intrinsic::IsStructType | Intrinsic::StructSet | Intrinsic::SetStructFieldCheck | Intrinsic::SetStructMeta | Intrinsic::StructMeta | Intrinsic::StructMetaRef | Intrinsic::StructFieldCheck => {
+            Intrinsic::MakeStruct | Intrinsic::IsStruct | Intrinsic::IsStructType | Intrinsic::StructSet | Intrinsic::SetStructFieldCheck | Intrinsic::SetStructMeta | Intrinsic::StructMeta | Intrinsic::StructMetaRef | Intrinsic::StructFieldCheck => {
                 Self::structs(op, cx.mc, operands, &mut *cx.fuel)
             }
             Intrinsic::DotRef | Intrinsic::DotSet => Self::dot(op, cx.mc, operands, &mut *cx.fuel),
@@ -141,11 +140,6 @@ impl StructsArea {
                 let kind = Structs(mc).type_of(operands.get(0))?;
                 let field = Structs(mc).public_field(kind, operands.get(1).as_index()?).ok_or(Fault::OutOfRange)?;
                 Value::boolean(Structs(mc).is_mutable(kind, field))
-            }
-            Intrinsic::IsStructFieldWritable => {
-                let kind = Structs(mc).type_of(operands.get(0))?;
-                let field = Structs(mc).public_field(kind, operands.get(1).as_index()?).ok_or(Fault::OutOfRange)?;
-                Value::boolean(Structs(mc).is_assignable(kind, field))
             }
             Intrinsic::StructType => {
                 let made_as = operands.get(0).downcast::<objects::Struct>(mc).and_then(|instance| instance.kind(mc)).ok_or(Fault::WrongType)?;

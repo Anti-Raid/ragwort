@@ -153,8 +153,6 @@
 //!   `(struct-fields (struct-type s))` names them.
 //! - `(struct-field-mutable? type k)`: whether the field at position `k` of
 //!   `(struct-fields type)` is mutable.
-//! - `(struct-field-writable? type k)`: whether a program can assign that field. A field of a builtin struct can be
-//!   mutable and not writable: only the host writes it.
 //! - `(struct-meta v)`: the meta table of `v`, a struct type or an instance, or `#f`.
 //! - `(struct-meta-ref v key)`: the entry for `key` in the meta table of `v`, or `#f` if there is none. With a constant key, each
 //!   place that calls it remembers the entries of the last few types it saw, so a repeated lookup costs about a field read.
@@ -227,24 +225,6 @@
 //! variable whose name starts with a capital letter. `(var Name)` binds one on purpose.
 //!
 //! `(provide (enum-out Shape))` exports everything the form defines.
-//!
-//! # Builtin structs
-//!
-//! A group of intrinsics can declare struct types in Rust. See [`ragwort_common_core::structs`]. `(rg/builtin-struct name)` is a
-//! top-level form that defines the bindings of such a struct, for a module that names the group:
-//!
-//! ```scheme
-//! (rg/builtin-struct span)         ; the group declares `span` with the fields low, high and secret
-//! (provide (struct-out span))
-//! ```
-//!
-//! The bindings are the ones `struct` defines, and they work the same way: in `match`, `struct-copy`, `struct-out` and dot
-//! access. They differ where the declaration says so:
-//!
-//! - A private field has no accessor. Only the group's operations read it.
-//! - A field that only the host writes has an accessor and no mutator.
-//! - `name` is the constructor, and a program can declare subtypes. A struct that is declared `OMIT_CONSTRUCTOR` has none:
-//!   `name` is then valid only in a `match` pattern, as with `(struct-out name #:omit-constructor)`, and the struct is sealed.
 //!
 //! # How it is built
 //!
@@ -473,31 +453,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok((planned.declare(&mut self.engine.module, slots), predicates))
     }
 
-    /// Declares the bindings of `form`, an `(rg/builtin-struct name)` form that is the module's top-level form `index`. `name` is
-    /// a builtin struct of an intrinsic group that the module's code names. See [`structs::Builtin`].
-    ///
-    /// Each binding is an identifier with the scopes of `name`, as for a `struct` form.
-    pub(crate) fn declare_builtin_struct(&mut self, form: Stx, index: u32) -> Result<Declared, ExpandError> {
-        let &[_, name] = &self.proper(form)?[..] else { return Err(self.error(ExpandErrorKind::BadSyntax, form)) };
-        if !self.is_id(name) {
-            return Err(self.error(ExpandErrorKind::BadSyntax, name));
-        }
-        let (symbol, _) = self.symbol_and_span(name);
-        let text: String = chars(&self.engine.strings, self.engine.tree.symbol(name).expect("an identifier").name(self.engine.mc)).collect();
-        let Some(declared) = self.engine.module.callable().builtin_struct(&text) else { return Err(self.error(ExpandErrorKind::BadSyntax, name)) };
-        let constructor = self.engine.module.callable().constructor_of(declared);
-        let planned = structs::Builtin { name: symbol, declared, constructor }.plan(self.engine.mc).map_err(|error| self.module_error(error, form))?;
-        let mut slots = Vec::with_capacity(planned.members.len());
-        for (named, _) in &planned.members {
-            let id = match named {
-                Named::Derived(derived) => self.named_after(name, derived)?,
-                Named::Own | Named::Constructor(_) => name,
-            };
-            slots.push(self.define_top(id, index)?);
-        }
-        Ok(planned.declare(&mut self.engine.module, slots))
-    }
-
     /// Returns the predicate expressions of the fields of `form`, an `enum` form, in the order of the form.
     pub(crate) fn enum_predicates(&mut self, form: Stx) -> Result<Vec<Stx>, ExpandError> {
         let mut found = Vec::new();
@@ -714,10 +669,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         // An enum has no constructor, and a variant without fields has nothing to copy.
         let mc = self.engine.mc;
         let kind = info.kind.downcast::<StructType>(mc);
-        // The name of a builtin struct can call an operation of its group. That operation does not take the fields.
-        if kind.is_some_and(|kind| Structs(mc).type_flags(kind).contains(TypeFlags::OMIT_CONSTRUCTOR)) {
-            return Err(self.error(ExpandErrorKind::NoConstructor, name));
-        }
         if kind.is_some_and(|kind| !Structs(mc).variants(kind).is_empty() || Structs(mc).variant_of(kind).is_some() && kind.fields(mc) == 0) {
             return Err(self.error(BAD, name));
         }
