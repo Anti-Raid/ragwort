@@ -52,7 +52,7 @@ A record begins at an 8-byte-aligned byte offset `R` from `Window.base`. It has 
 
 Both `record.link` and `record.size` always have bit 0 = `0` (even), so the GC treats them as fixnums while tracing the saved values from slot 3 onward. `Window.frame` is the offset of the top record; walking `parent` reaches every live record below it.
 
-**Tail-call marker (`record.tail`, bit 4):** Before any tail call (procedure call, host call, `apply`, `with-mark`, or continuation request), compiled code sets `record.tail` on the current top record (`Window.frame`). Newly pushed records start with it cleared. Tracebacks and `debug-info` display `(...tail calls...)` wherever this bit is set.
+**Tail-call marker (`record.tail`, bit 2, value `4`):** Before any tail call (procedure call, host call, `apply`, `with-mark`, or continuation request), compiled code sets `record.tail` on the current top record (`Window.frame`). Newly pushed records start with it cleared. Tracebacks and `debug-info` display `(...tail calls...)` wherever this bit is set.
 
 ### Shared Function Signatures & Table
 

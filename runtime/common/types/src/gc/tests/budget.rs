@@ -460,6 +460,9 @@ fn nothing_past_the_high_water_page_is_written() {
     assert!(high > 1);
     assert!(arena.memory.words()[high * PAGE..].iter().all(|word| word.get() == 0), "a word past page {high} was written");
     assert!(arena.records.words()[high * PAGE_WORDS..].iter().all(|word| word.get() == 0), "a record past page {high} was written");
+    let words = arena.words_addr() + high * PAGE * 8..arena.words_addr() + arena.memory.words().len() * 8;
+    let records = arena.records_addr() + high * PAGE_WORDS * 8..arena.records_addr() + arena.records.words().len() * 8;
+    assert_eq!(arena.never_written(), [words, records]);
 }
 
 #[test]

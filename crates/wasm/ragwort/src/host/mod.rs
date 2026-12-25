@@ -6,7 +6,8 @@
 //!   which keeps it alive.
 //! - [`Fault`] says why an operation failed.
 //! - [`Root`] keeps a value alive after its stack slot is popped. [`Roots`] tracks which root slots of a runtime are taken.
-//! - [`State`] is what the host keeps for a runtime: its [`Roots`], its [`Externals`] and how many runs of code are under way.
+//! - [`State`] is what the host keeps for a runtime: its [`Roots`], its [`Externals`], its [`LinkedModules`] and how many runs of code are
+//!   under way.
 //! - [`Shape`] is the keys of tables that a host makes many of.
 //! - [`Host::push_external`] gives a program a token for a value of the host. [`Externals`] holds those values for a runtime.
 //! - [`HostFunctions`] are the Rust functions that programs call. [`HostCall`] is one call.
@@ -28,6 +29,7 @@ pub mod modules;
 mod numbers;
 mod options;
 mod held;
+mod linked;
 mod roots;
 mod runtime;
 mod shapes;
@@ -85,6 +87,7 @@ pub use errors::{ErrorKind, TraceCall};
 pub use fault::Fault;
 pub use functions::{Args, Arity, Defined, Failure, HostFlags, HostFunctions, Reply};
 pub use immediate::Immediate;
+pub use linked::{DeadCode, LinkedForm, LinkedModule, LinkedModules};
 pub use load::{Chunk, LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
 pub use held::{EXTERNAL_COST, Externals, Held, Size};
@@ -183,6 +186,14 @@ impl<'a> Host<'a> {
     /// Returns the primitive operations.
     pub fn base_mut(&mut self) -> &mut BaseHost<'a> {
         &mut self.base
+    }
+
+    /// Returns how much compiled code of scripts that nothing can run any more the engine still holds, as of the last full collection. The
+    /// runtime frees everything else of such a script by itself. [`Runtime::compact`] frees the code.
+    ///
+    /// Reads one word for each top-level form that is loaded, and does not call the runtime.
+    pub fn dead_code(&self) -> Result<DeadCode, Fault> {
+        self.state.linked().dead(&self.base, self.state.roots())
     }
 
     /// Pushes a new pair of the values at `head` and `tail`, and returns its slot. May collect.

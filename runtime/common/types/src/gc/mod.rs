@@ -2437,6 +2437,17 @@ impl Arena {
         self.records.words().as_ptr() as usize
     }
 
+    /// Returns the addresses of the words and of the page records that were never written, so they are all 0. A copy of the
+    /// memory can leave them out.
+    pub fn never_written(&self) -> [Range<usize>; 2] {
+        let pages = self.meta.high_water.get();
+        let (words, records) = (self.words_addr(), self.records_addr());
+        [
+            words + pages * PAGE * 8..words + self.memory.words().len() * 8,
+            records + pages * PAGE_WORDS * 8..records + self.records.words().len() * 8,
+        ]
+    }
+
     /// Returns the address of a `u64` that is 1 while a major collection marks and 0 otherwise. Compiled code reads it to
     /// skip the write barrier when the card is already dirty. The address stays the same for the arena's life.
     pub fn marking_addr(&self) -> usize {

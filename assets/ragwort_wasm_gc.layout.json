@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x90c1bb4c177eacb0",
+  "stamp": "0xc00bf25082d41c53",
   "objects": {
     "pair": {
       "number": 15,
@@ -272,6 +272,15 @@
         "len": { "offset": 4, "type": "u32" }
       }
     },
+    "unused_memory": {
+      "bytes": 16,
+      "fields": {
+        "heap": { "offset": 0, "type": "u32" },
+        "heap_end": { "offset": 4, "type": "u32" },
+        "records": { "offset": 8, "type": "u32" },
+        "records_end": { "offset": 12, "type": "u32" }
+      }
+    },
     "record": {
       "bytes": 24,
       "fields": {
@@ -350,7 +359,7 @@
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
   "object_layouts": { "type": "u64", "value": "0xdd14f351f0824cec" },
-  "record_layouts": { "type": "u64", "value": "0x8ae2f804f4e8bce0" },
+  "record_layouts": { "type": "u64", "value": "0x73cfd62b16efb376" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
   "flat_string.hash_shift": { "type": "u32", "value": 32 },

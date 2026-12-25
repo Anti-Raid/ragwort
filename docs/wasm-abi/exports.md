@@ -21,6 +21,7 @@ The prefix `gch_` marks an export that exists only for hosts, such as `gch_vecto
 | `gc_init` | `(limit_bytes: u32, roots: u32) -> i32` | host | Initializes (or re-initializes, dropping the old arena first) the arena with `limit_bytes` memory budget and `roots` host root slots, which grow (4.11). Disables collection requests. Returns `OK`, `-ERR_INVALID_ARG`, or `-ERR_OUT_OF_MEMORY`. |
 | `gc_heap_base` | `() -> u32` | both | Returns byte address of arena word `0` in `memory` (`0` if uninitialized). |
 | `gc_records_base` | `() -> u32` | both | Returns the byte address of the page records in `memory` (`0` if uninitialized). |
+| `gch_unused_memory` | `() -> u32` | host (optional) | Writes the record `unused_memory` and returns its byte address (`0` if uninitialized): which parts of the arena were never written, so that a host that copies `memory` can leave them out (4.23). |
 | `gc_marking_addr` | `() -> u32` | both | Returns the byte address of the marking flag (`0` if uninitialized). |
 | `gc_alloc_window` | `() -> u32` | both | Returns the byte address of the 12-byte bump-allocation window (`cursor`, `end`, `young`; `0` if uninitialized). |
 | `gc_layout_stamp` | `() -> u64` | both | Returns the stamp of the layout constants (Section 4.6). Works even if uninitialized. |

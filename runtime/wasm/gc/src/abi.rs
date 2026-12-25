@@ -123,6 +123,7 @@ exports! {
     fn gc_init(limit_bytes: u32, roots: u32) -> i32 = crate::init;
     fn gc_heap_base() -> u32 = crate::heap_base;
     fn gc_records_base() -> u32 = crate::records_base;
+    fn gch_unused_memory() -> u32 = crate::unused_memory;
     fn gc_marking_addr() -> u32 = crate::marking_addr;
     fn gc_alloc_window() -> u32 = crate::alloc_window;
     fn gc_layout_stamp() -> u64 = crate::layout_stamp;

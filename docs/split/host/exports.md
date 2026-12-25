@@ -29,12 +29,13 @@ This page lists every import your host provides and every export of `ragwort_was
 | --- | --- | --- | --- |
 | `gc_layout_stamp` | `() -> u64` | required | Returns the FNV-1a stamp of all layout constants. Callable before `gc_init`. |
 | `gc_init` | `(limit_bytes: u32, roots: u32) -> i32` | required | Initializes (or re-initializes) the arena with `limit_bytes` budget and `roots` host root slots. Fails with `-ERR_BUSY` during a run. |
-| `gc_reset` | `()` | optional | Drops the arena, clears scratch buffer, and resets error flags. Callable before `gc_init`; fails/unavailable during a run. |
+| `gc_reset` | `()` | optional | Drops the arena, clears scratch buffer, and resets error flags. Callable before `gc_init`. During a run it does nothing and sets the last-error word to `ERR_BUSY` (`14`). |
 | `gc_last_error_addr` | `() -> u32` | required | Fixed byte address of the `i32` last-error status word. Callable before `gc_init`. |
 | `gc_support_module` | `() -> u32` | required | Byte address of the embedded support Wasm module. Callable before `gc_init`. |
 | `gc_support_module_len` | `() -> u32` | required | Byte length of the embedded support Wasm module. Callable before `gc_init`. |
 | `gc_heap_base` | `() -> u32` | optional | Byte address of arena word `0` (`0` if uninitialized). Needed for direct memory reads/inline allocation. |
 | `gc_records_base` | `() -> u32` | optional | Byte address of GC page records (`0` if uninitialized). Needed for inline bump allocation. |
+| `gch_unused_memory` | `() -> u32` | optional | Fills in the 16-byte `unused_memory` record and returns its byte address (`0` if uninitialized): the parts of the heap that were never written. See [Skipping Unused Memory](loading-and-coroutines.md#skipping-unused-memory-gch_unused_memory). |
 | `gc_marking_addr` | `() -> u32` | required* | Byte address of the `u64` marking flag (`1` while major GC marks, `0` otherwise). Required if sweeping `external_marks` or using inline allocation. |
 | `gc_alloc_window` | `() -> u32` | optional | Byte address of the 12-byte inline bump-allocation window (`cursor`, `end`, `young`). |
 | `gc_hint_epoch_addr` | `() -> u32` | optional | Fixed byte address of the 16-byte `table_reads` record (`epoch`, `seed`) for host-side hinted table reads. Callable before `gc_init`. |
@@ -143,6 +144,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gc_render_error` | `(raised: u64, trace: u64, limit: u32) -> u64` | required | Renders an uncaught raised value and its traceback as a string (capped at `limit` bytes). |
 | `gc_make_error_object` | `(kind: u32, msg: u64, irritants: u64, calls: u64) -> u64` | optional | Creates an error object of `fault_kind.<name>` without raising it. |
 | `gch_host_fault` | `(host: u32, kind: u32) -> u64` | required* | Creates an error object blaming host function `host` for fault `kind` (for `HOST_RAISE`). |
+| `gc_last_fault` | `() -> i32` | optional | Returns the `fault_kind.*` index of the last failed `gc_i_<name>` call (`-1` if it did not fail with a Scheme fault), and forgets that failure. See [Section 8](#8-calling-scheme-intrinsics-from-the-host-gc_i_name). |
 | `gc_error_kind` | `(err: u64) -> i32` | optional | Returns the `fault_kind.*` index of an error object. |
 | `gc_error_message` | `(err: u64) -> u64` | optional | Returns the message string of an error object. |
 | `gc_error_irritants` | `(err: u64) -> u64` | optional | Returns the irritants list of an error object. |

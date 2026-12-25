@@ -28,6 +28,7 @@ fn unused_modules_go_by_their_last_load() {
     for name in *b"abcda" {
         Memo::module(&memo, &engine, &named(name), &mut held).expect("a module");
     }
+    assert_eq!(held.len(), 4, "the second load of `a` adds no claim");
     // Holds `c`, whose load was the third.
     let used = held.swap_remove(2);
     held.clear();

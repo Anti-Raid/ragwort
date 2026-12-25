@@ -15,6 +15,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,9 @@ use wasmtime::{
     Memory, Module, Mutability, PoolingAllocationConfig, Ref, RefType, Store, StoreContextMut, Table, TableType, TypedFunc, Val, ValType,
 };
 
+#[cfg(test)]
+#[path = "tests/copy.rs"]
+mod copy;
 #[cfg(test)]
 #[path = "tests/imports.rs"]
 mod imports;
@@ -96,6 +100,9 @@ impl Default for EngineOptions {
 /// about 3 MB. Wasmtime's own tables for a module are not counted, and take about as much again.
 const UNUSED_BYTES: usize = 32 << 20;
 
+/// The bytes that [`copy_range`] copies at once: a page of memory on most systems.
+const COPIED_CHUNK: usize = 4 << 10;
+
 /// The modules that compiled code of an engine's runtimes loaded, by their bytes. A runtime that loads the same source as
 /// another, such as the prebuilt modules that every new runtime loads, gets the module that is already compiled. Nothing is
 /// written to disk.
@@ -113,7 +120,7 @@ struct Memo {
 /// A module of a [`Memo`].
 struct Compiled {
     module: Module,
-    /// One for the memo and one for each load by an instance that is still there.
+    /// One for the memo and one for each instance that loaded it and is still there.
     users: Arc<()>,
     /// The bytes of the module's wasm and of its machine code.
     bytes: usize,
@@ -130,7 +137,7 @@ impl Compiled {
 impl Memo {
     /// Returns the module of `bytes`, compiling it with `engine` the first time. `held` gets the claim that keeps the module in the
     /// memo.
-    fn module(memo: &Mutex<Memo>, engine: &wasmtime::Engine, bytes: &[u8], held: &mut Vec<Arc<()>>) -> Result<Module, EngineError> {
+    fn module(memo: &Mutex<Memo>, engine: &wasmtime::Engine, bytes: &[u8], held: &mut Vec<Claim>) -> Result<Module, EngineError> {
         if let Ok(mut kept) = memo.lock() {
             if let Some(module) = kept.preloaded.get(bytes) {
                 return Ok(module.clone());
@@ -153,12 +160,14 @@ impl Memo {
         Ok(module)
     }
 
-    /// Returns the module of `bytes` if a load compiled it, and adds a claim on it to `held`.
-    fn claim(&mut self, bytes: &[u8], held: &mut Vec<Arc<()>>) -> Option<Module> {
+    /// Returns the module of `bytes` if a load compiled it, and adds a claim on it to `held` if there is none.
+    fn claim(&mut self, bytes: &[u8], held: &mut Vec<Claim>) -> Option<Module> {
         let compiled = self.modules.get_mut(bytes)?;
         self.loads += 1;
         compiled.loaded = self.loads;
-        held.push(Arc::clone(&compiled.users));
+        if !held.iter().any(|claim| Module::same(&claim.module, &compiled.module)) {
+            held.push(Claim { module: compiled.module.clone(), _users: Arc::clone(&compiled.users) });
+        }
         Some(compiled.module.clone())
     }
 
@@ -188,10 +197,17 @@ impl Memo {
     }
 }
 
+/// Keeps a module in the [`Memo`] while an instance uses it.
+#[derive(Clone)]
+struct Claim {
+    module: Module,
+    _users: Arc<()>,
+}
+
 /// The modules of an engine's [`Memo`] that one instance uses.
 struct Claims {
     memo: Arc<Mutex<Memo>>,
-    held: Vec<Arc<()>>,
+    held: Vec<Claim>,
 }
 
 impl Drop for Claims {
@@ -324,6 +340,7 @@ pub struct Data {
 }
 
 struct Runtime {
+    module: Module,
     memory: Memory,
     funcs: Vec<Exported>,
 }
@@ -538,9 +555,32 @@ impl Engine for Wasmtime {
             funcs.push(Exported::of(&store, *export, func)?);
         }
         drop(linker);
-        store.data_mut().runtime = Some(Rc::new(Runtime { memory, funcs }));
+        store.data_mut().runtime = Some(Rc::new(Runtime { module: runtime.clone(), memory, funcs }));
         store.data_mut().table = Some(table);
         Ok(WasmtimeInstance { store, linker: shared, table })
+    }
+
+    fn copy(instance: &WasmtimeInstance, modules: &[&Module], unused: &[Range<u32>]) -> Result<WasmtimeInstance, EngineError> {
+        refuse_after_trap(&instance.store)?;
+        let data = instance.store.data();
+        let runtime = data.runtime.as_ref().ok_or_else(not_instantiated)?;
+        let engine = Wasmtime { engine: instance.store.engine().clone(), memo: Arc::clone(&data.claims.memo) };
+        let mut copy = engine.instantiate(&runtime.module, Rc::clone(&data.callbacks))?;
+        // Only an engine with fuel metering has fuel to pass on.
+        if let Ok(fuel) = instance.store.get_fuel() {
+            copy.set_fuel(fuel)?;
+        }
+        copy.copy_memory(runtime.memory.data(&instance.store), unused)?;
+        for claim in &data.claims.held {
+            if modules.iter().any(|module| Module::same(module, &claim.module)) {
+                copy.store.data_mut().claims.held.push(claim.clone());
+            }
+        }
+        Ok(copy)
+    }
+
+    fn code_size(module: &Module) -> usize {
+        module.text().len()
     }
 
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Module, EngineError> {
@@ -731,6 +771,25 @@ fn record_trap(mut store: impl AsContextMut<Data = Data>, trap: Trap) -> Trap {
 }
 
 impl WasmtimeInstance {
+    /// Makes the memory of this instance, which has run no code yet, equal to `source`. `unused` are the parts of `source` that nothing has
+    /// written, in ascending order.
+    fn copy_memory(&mut self, source: &[u8], unused: &[Range<u32>]) -> Result<(), EngineError> {
+        let memory = memory_of(&self.store)?;
+        let first = memory.data_size(&self.store);
+        let missing = source.len().saturating_sub(first) as u64 / memory.page_size(&self.store);
+        memory.grow(&mut self.store, missing).map_err(module_refused)?;
+        let target = memory.data_mut(&mut self.store);
+        if target.len() != source.len() {
+            return Err(EngineError::Module("the memory of the copy has another size".to_string()));
+        }
+        let mut start = 0;
+        for range in unused {
+            copy_range(target, source, start..range.start as usize, first)?;
+            start = range.end as usize;
+        }
+        copy_range(target, source, start..source.len(), first)
+    }
+
     /// Instantiates `module`, compiled code, with the runtime as `gc` and the host's imports.
     pub fn link(&mut self, module: &Module) -> Result<wasmtime::Instance, EngineError> {
         link(&mut self.store, &self.linker.borrow(), module, None)
@@ -757,6 +816,22 @@ impl WasmtimeInstance {
     pub fn clear_epoch_deadline(&mut self) {
         self.store.set_epoch_deadline(UNLIMITED_EPOCH);
     }
+}
+
+/// Copies the bytes at `range` from `source` to `target`, the memory of a new instance that started with `first` bytes.
+fn copy_range(target: &mut [u8], source: &[u8], range: Range<usize>, first: usize) -> Result<(), EngineError> {
+    let start = range.start;
+    let (Some(to), Some(from)) = (target.get_mut(range.clone()), source.get(range)) else {
+        return Err(EngineError::Module("the unused parts of the memory are out of order or out of range".to_string()));
+    };
+    // A chunk that is all zero already is not written, so that it takes no real memory. Only the memory that a new instance starts with has
+    // other bytes.
+    for (number, (to, from)) in to.chunks_mut(COPIED_CHUNK).zip(from.chunks(COPIED_CHUNK)).enumerate() {
+        if start + number * COPIED_CHUNK < first || from.iter().any(|byte| *byte != 0) {
+            to.copy_from_slice(from);
+        }
+    }
+    Ok(())
 }
 
 /// Returns whether `found` is a function with as many parameters as `import` asks for.

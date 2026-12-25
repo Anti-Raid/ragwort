@@ -1,109 +1,37 @@
 //! Linking the modules that the runtime makes. See `docs/wasm-abi/compiled-programs-and-loading.md`, sections 4.18 and 4.20.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 
-use ragwort_wasm_engine::Engine;
 use ragwort_wasm_engine::layout::{
     PROGRAM_CODE_BYTES, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE,
     SUPPORT_COUNT,
 };
+use ragwort_wasm_engine::{Engine, EngineError};
 
-use crate::host::base::{Addresses, BaseHost, Export, records};
-use crate::host::{Fault, Host, Root, State};
+use crate::host::base::{Addresses, BaseHost, Export, RootSlot};
+use crate::host::linked::{LinkedForm, LinkedModule};
+use crate::host::{Fault, Host, State};
 
-/// The modules that a runtime made, linked into it.
+/// Links the modules that a runtime makes into it. [`State::linked`] lists them.
 pub struct Linker<E: Engine> {
     /// The support module, which every run enters through.
     support: RefCell<Option<Rc<E::Code>>>,
-    /// The slots of the shared function table that no module has.
-    slots: RefCell<FreeSlots>,
-    /// The linked modules that something can still run, by link number. No number is given out twice.
-    modules: RefCell<BTreeMap<u32, Linked<E>>>,
-    next_link: Cell<u32>,
-    /// What the runtime's count of collections was when [`Linker::free_dead`] last looked for dead modules.
-    collections: Cell<u32>,
+    /// The code of the linked modules, by link number.
+    code: RefCell<BTreeMap<u32, LinkedCode<E>>>,
 }
 
-/// A linked module.
-pub struct Linked<E: Engine> {
-    pub code: Rc<E::Code>,
-    /// Its first slot of the shared function table.
-    pub base: u32,
-    /// How many slots it has.
-    pub size: u32,
-    /// The program vector of each of its forms that is linked. The form's closures read it by its root slot, which the runtime sets to 0
-    /// once nothing can run the form.
-    pub programs: Vec<Root>,
-}
-
-/// The slots of a function table that no module has.
-pub struct FreeSlots {
-    /// The first slot that no module ever had.
-    next: u32,
-    /// The slots below `next` that dead modules had, as a first slot and a count. In order, and no range touches the next one.
-    ranges: Vec<(u32, u32)>,
-}
-
-impl FreeSlots {
-    /// Creates a table whose slots from `next` on are free.
-    pub fn new(next: u32) -> Self {
-        Self { next, ranges: Vec::new() }
-    }
-
-    /// Takes `size` slots that follow each other, and returns the first one.
-    pub fn take(&mut self, size: u32) -> Result<u32, Fault> {
-        if let Some(index) = self.ranges.iter().position(|&(_, free)| free >= size) {
-            let (base, free) = self.ranges[index];
-            if free == size {
-                self.ranges.remove(index);
-            } else {
-                self.ranges[index] = (base + size, free - size);
-            }
-            return Ok(base);
-        }
-        let base = self.next;
-        self.next = base.checked_add(size).ok_or(Fault::OutOfMemory)?;
-        Ok(base)
-    }
-
-    /// Gives back the `size` slots from `base` on, which [`FreeSlots::take`] returned.
-    pub fn give_back(&mut self, base: u32, size: u32) {
-        let index = self.ranges.partition_point(|&(other, _)| other < base);
-        self.ranges.insert(index, (base, size));
-        self.join(index);
-        if index > 0 {
-            self.join(index - 1);
-        }
-    }
-
-    /// Joins the range at `index` with the one after it if they touch.
-    fn join(&mut self, index: usize) {
-        if let Some(&(next, more)) = self.ranges.get(index + 1)
-            && self.ranges[index].0 + self.ranges[index].1 == next
-        {
-            self.ranges[index].1 += more;
-            self.ranges.remove(index + 1);
-        }
-    }
+struct LinkedCode<E: Engine> {
+    module: E::Module,
+    instance: Rc<E::Code>,
 }
 
 impl<E: Engine> Linker<E> {
     /// Creates a linker that has linked no code.
     pub fn new() -> Self {
-        Self {
-            support: RefCell::new(None),
-            slots: RefCell::new(FreeSlots::new(SUPPORT_COUNT)),
-            modules: RefCell::new(BTreeMap::new()),
-            next_link: Cell::new(0),
-            collections: Cell::new(0),
-        }
-    }
-
-    /// Returns how many modules are linked, without those that were found dead.
-    pub fn modules(&self) -> usize {
-        self.modules.borrow().len()
+        Self { support: RefCell::new(None), code: RefCell::new(BTreeMap::new()) }
     }
 
     /// Returns the support module, and links it first if no code has run yet.
@@ -115,7 +43,7 @@ impl<E: Engine> Linker<E> {
         let start = host.call(Export::SupportModule, &[])? as u32;
         let len = host.call(Export::SupportModuleLen, &[])? as u32;
         let bytes = host.view()?.from(u64::from(start))?.get(..len as usize).ok_or(Fault::Malformed)?.to_vec();
-        let support = Self::instantiate(runtime, &bytes, 0, SUPPORT_COUNT)?;
+        let support = Self::instantiate(runtime, &bytes, 0, SUPPORT_COUNT)?.instance;
         if E::call_code(runtime, &support, "init", &[]).map_err(BaseHost::trapped)? as i64 != 1 {
             return Err(Fault::Malformed);
         }
@@ -139,21 +67,25 @@ impl<E: Engine> Linker<E> {
 
         let slot = state.roots().slot(&vector)?;
         let link = self.module(runtime, addresses, state, program, &header, &bytes)?;
-        let (code, base) = match self.modules.borrow().get(&link) {
-            Some(linked) => (Rc::clone(&linked.code), linked.base),
-            None => return Err(Fault::Malformed),
-        };
-        match E::call_code(runtime, &code, &header.init_name(), &[u64::from(slot.index())]).map_err(BaseHost::trapped)? {
-            1 => {}
+        let code = self.instance(link)?;
+        Self::init(runtime, &code, header.init, slot)?;
+        state.linked().add_form(link, LinkedForm { init: header.init, program: vector });
+        state.linked().base(link)?.checked_add(header.root).ok_or(Fault::Malformed)
+    }
+
+    /// Calls the `init` of form number `form` of `code`, whose program vector is in the root slot `program`.
+    fn init(runtime: &mut E::Cx<'_>, code: &E::Code, form: u32, program: RootSlot) -> Result<(), Fault> {
+        match E::call_code(runtime, code, &Header::init_name(form), &[u64::from(program.index())]).map_err(BaseHost::trapped)? {
+            1 => Ok(()),
             // The runtime had no memory for the form or for the caches of its table reads. It does not know the form then, so nothing else
             // reads the root slot.
-            2 => return Err(Fault::OutOfMemory),
-            _ => return Err(Fault::Malformed),
+            2 => Err(Fault::OutOfMemory),
+            _ => Err(Fault::Malformed),
         }
-        if let Some(linked) = self.modules.borrow_mut().get_mut(&link) {
-            linked.programs.push(vector);
-        }
-        base.checked_add(header.root).ok_or(Fault::Malformed)
+    }
+
+    fn instance(&self, link: u32) -> Result<Rc<E::Code>, Fault> {
+        self.code.borrow().get(&link).map(|code| Rc::clone(&code.instance)).ok_or(Fault::Malformed)
     }
 
     /// Returns the link number of the module of `program`. The forms of one module share its code, so only the first of them compiles
@@ -164,17 +96,16 @@ impl<E: Engine> Linker<E> {
         }
         self.free_dead(&BaseHost::new(runtime, &addresses), state)?;
         let size = header.table_size;
-        let base = self.slots.borrow_mut().take(size)?;
+        let base = state.linked().take_slots(size)?;
         let code = match Self::instantiate(runtime, bytes, base, size) {
             Ok(code) => code,
             Err(fault) => {
-                self.slots.borrow_mut().give_back(base, size);
+                state.linked().give_back(base, size);
                 return Err(fault);
             }
         };
-        let link = self.next_link.get();
-        self.next_link.set(link.checked_add(1).ok_or(Fault::OutOfMemory)?);
-        self.modules.borrow_mut().insert(link, Linked { code, base, size, programs: Vec::new() });
+        let link = state.linked().add(LinkedModule { base, size, bytes: E::code_size(&code.module), forms: Vec::new() })?;
+        self.code.borrow_mut().insert(link, code);
         // A module without form numbers has one form, so no other form looks for it.
         if header.init != PROGRAM_CODE_NONE {
             BaseHost::new(runtime, &addresses).call_status(Export::ProgramLinked, &[program, u64::from(link)])?;
@@ -182,43 +113,56 @@ impl<E: Engine> Linker<E> {
         Ok(link)
     }
 
-    /// Forgets the modules that nothing can run any more, so that other modules get their table slots. Does nothing if the runtime has not
-    /// collected since the last time.
+    /// Forgets the modules that nothing can run any more: see [`LinkedModules::free_dead`](crate::host::linked::LinkedModules::free_dead).
     ///
-    /// The engine's instance of a dead module stays in memory as long as the runtime.
-    fn free_dead(&self, host: &BaseHost<'_>, state: &State) -> Result<(), Fault> {
-        let collections = host.view_record::<records::ExternalMarks>()?.cycles();
-        if self.collections.replace(collections) == collections {
-            return Ok(());
+    /// The engine's instance of a dead module stays in memory until the runtime is [compacted](crate::host::Runtime::compact).
+    pub fn free_dead(&self, host: &BaseHost<'_>, state: &State) -> Result<(), Fault> {
+        for link in state.linked().free_dead(host, state.roots())? {
+            self.code.borrow_mut().remove(&link);
         }
-        let mut dead = Vec::new();
-        for (&link, linked) in &*self.modules.borrow() {
-            if !Self::is_live(host, state, linked)? {
-                dead.push(link);
+        Ok(())
+    }
+
+    /// Makes a copy of `instance`, the runtime that this linker's modules are linked into. The copy keeps those modules, but has not linked them.
+    /// `unused` is what [`BaseHost::unused_memory`] returned.
+    pub fn copy(&self, instance: &E::Instance, unused: &[Range<u32>]) -> Result<E::Instance, EngineError> {
+        let code = self.code.borrow();
+        let modules: Vec<&E::Module> = code.values().map(|code| &code.module).collect();
+        E::copy(instance, &modules, unused)
+    }
+
+    /// Links everything again into `runtime`, which [`Linker::copy`] made: the support module, and each module that something can still run, at
+    /// the table slots that it has. If that fails, this linker goes on with the runtime that it had.
+    pub fn relink(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, state: &State) -> Result<(), Fault> {
+        let copy = Self::new();
+        copy.support(runtime, addresses)?;
+        let mut instances = Vec::new();
+        for link in state.linked().numbers() {
+            let module = state.linked().get(link)?;
+            let instance = match self.code.borrow().get(&link) {
+                Some(code) => Rc::new(E::link_code(runtime, &code.module, module.base, module.size).map_err(|_| Fault::OutOfMemory)?),
+                None => return Err(Fault::Malformed),
+            };
+            // `init` stores addresses in globals of the instance. The runtime replaces what it knew of the form, and frees its old hint cells.
+            for (form, program) in module.live(&BaseHost::new(runtime, &addresses), state.roots())? {
+                Self::init(runtime, &instance, form, program)?;
             }
+            instances.push((link, instance));
         }
-        for link in dead {
-            if let Some(linked) = self.modules.borrow_mut().remove(&link) {
-                self.slots.borrow_mut().give_back(linked.base, linked.size);
+        *self.support.borrow_mut() = copy.support.take();
+        for (link, instance) in instances {
+            if let Some(code) = self.code.borrow_mut().get_mut(&link) {
+                code.instance = instance;
             }
         }
         Ok(())
     }
 
-    /// Returns whether something can still run a form of `linked`.
-    fn is_live(host: &BaseHost<'_>, state: &State, linked: &Linked<E>) -> Result<bool, Fault> {
-        for program in &linked.programs {
-            if host.read_root(state.roots().slot(program)?)?.word().bits() != 0 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Compiles the module `bytes` and links it to the `size` table slots from `base`.
-    fn instantiate(runtime: &mut E::Cx<'_>, bytes: &[u8], base: u32, size: u32) -> Result<Rc<E::Code>, Fault> {
+    fn instantiate(runtime: &mut E::Cx<'_>, bytes: &[u8], base: u32, size: u32) -> Result<LinkedCode<E>, Fault> {
         let module = E::load_code(runtime, bytes).map_err(|_| Fault::Malformed)?;
-        Ok(Rc::new(E::link_code(runtime, &module, base, size).map_err(|_| Fault::Malformed)?))
+        let instance = Rc::new(E::link_code(runtime, &module, base, size).map_err(|_| Fault::Malformed)?);
+        Ok(LinkedCode { module, instance })
     }
 }
 
@@ -248,12 +192,12 @@ impl Header {
         Ok(u32::from_le_bytes(*bytes))
     }
 
-    /// Returns the name of the export that prepares the form.
-    fn init_name(&self) -> String {
-        if self.init == PROGRAM_CODE_NONE {
+    /// Returns the name of the export that prepares form number `form` of its module.
+    fn init_name(form: u32) -> String {
+        if form == PROGRAM_CODE_NONE {
             "init".to_string()
         } else {
-            format!("init{}", self.init)
+            format!("init{form}")
         }
     }
 }

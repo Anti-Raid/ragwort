@@ -7,7 +7,7 @@ use ragwort_wasm_engine::{Access, Engine, EngineError};
 
 use crate::host::base::{Addresses, BaseHost, Export, Slot};
 use crate::host::code::Code;
-use crate::host::{Fault, Host, HostFunctions};
+use crate::host::{DeadCode, Fault, Host, HostFunctions};
 
 /// The number of root slots that a runtime starts with. The table grows when they are all taken.
 const ROOTS: u32 = 64;
@@ -130,6 +130,47 @@ impl<E: Engine> Runtime<E> {
 
     /// Returns how many modules are linked that loads made. A module that nothing can run any more is left out from the next load that links one.
     pub fn modules(&self) -> usize {
-        self.code.modules()
+        self.code.state().linked().count()
+    }
+
+    /// Frees the compiled code of scripts that nothing can run any more, and returns what it freed. [`Host::dead_code`] tells how much there is.
+    ///
+    /// An engine such as wasmtime frees no code of an instance before the instance itself. So this collects, copies the runtime's memory to a new
+    /// instance, and links the code that is still in use again. Everything else stays valid: [`Root`](crate::host::Root)s, externals,
+    /// paused coroutines. If nothing is dead, it only collects. The engine itself may keep some of the code for the next load of the same
+    /// source.
+    ///
+    /// Memory for both instances is needed until the old one is dropped. If there is not enough, or the call fails for another reason, the
+    /// runtime goes on as it was. The new instance has no limits of the old one but its fuel, so an epoch deadline must be set again.
+    ///
+    /// No code can be running, which the borrow checks: a [`HostCall`](crate::host::HostCall) never gives out a `Runtime`.
+    ///
+    /// ```
+    /// use ragwort::host::{Fault, Runtime};
+    /// use ragwort_wasm_engine::Engine;
+    ///
+    /// /// Call this between two events, for example after a script was loaded again.
+    /// fn tidy<E: Engine>(runtime: &mut Runtime<E>) -> Result<(), Fault> {
+    ///     if runtime.host()?.dead_code()?.bytes > 8 << 20 {
+    ///         runtime.compact()?;
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn compact(&mut self) -> Result<DeadCode, Fault> {
+        self.collect()?;
+        let code = Rc::clone(&self.code);
+        let linker = code.linker();
+        let mut host = BaseHost::new(&mut self.instance, &self.addresses);
+        linker.free_dead(&host, code.state())?;
+        if code.state().linked().dead(&host, code.state().roots())?.modules == 0 {
+            return Ok(DeadCode::default());
+        }
+        let unused = host.unused_memory()?;
+        let mut copy = linker.copy(&self.instance, &unused).map_err(|_| Fault::OutOfMemory)?;
+        code.functions().link::<E>(&mut copy).map_err(|_| Fault::OutOfMemory)?;
+        linker.relink(&mut E::cx(&mut copy), self.addresses, code.state())?;
+        self.instance = copy;
+        Ok(code.state().linked().take_dead())
     }
 }

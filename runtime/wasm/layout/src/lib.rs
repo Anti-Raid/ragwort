@@ -380,6 +380,15 @@ records! {
         pub len: u32,
     }
 
+    /// The record at `gch_unused_memory()`: the addresses where the arena's words and page records that were never written start and end.
+    /// See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.23.
+    pub struct UnusedMemory as "unused_memory" {
+        pub heap: u32,
+        pub heap_end: u32,
+        pub records: u32,
+        pub records_end: u32,
+    }
+
     /// The header of a continuation record: the first slots of every record on a segment. `link` and `size` are even, so
     /// the collector reads them as fixnums. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
     pub struct RecordHeader as "record" {

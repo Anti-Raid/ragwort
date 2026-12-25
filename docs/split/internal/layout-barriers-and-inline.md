@@ -28,9 +28,9 @@ Top-level keys: `format`, `stamp`, `objects`, `records`, and one key per scalar 
   - `header` *(optional)*: bitfields packed into unused bits of the 64-bit object header (`(header >> shift) & ((1 << bits) - 1)`):
     - Bits `0–15`: type number.
     - Bit `16`: GC forwarding bit (`0` whenever host or compiled code runs).
-    - Bits `17–31`: small header field (e.g., `external.kind`, `bytevector.unused`, `table.frozen`, `table_record.live`), or `0`.
+    - Bits `17–31`: small header field (e.g., `external.kind`, `table.frozen`, `table_record.live`), or `0`.
     - Bits `32–63`: item count for variable-length types, otherwise a header field (e.g., `pair.length`, `external.number`, `table.live`), or `0`.
-- **`records`:** Non-heap C-layout structs in linear memory (`window`, `alloc`, `roots`, `external_marks`, `scratch`, `record`, `hint_cell`, `program_code`, `compiler_options`, `table_reads`), with total `bytes` and field `offset`/`type` (here `u32` = 4 bytes, `u64`/`value` = 8 bytes, little-endian).
+- **`records`:** Non-heap C-layout structs in linear memory (`window`, `alloc`, `roots`, `external_marks`, `scratch`, `unused_memory`, `record`, `hint_cell`, `program_code`, `compiler_options`, `table_reads`), with total `bytes` and field `offset`/`type` (here `u32` = 4 bytes, `u64`/`value` = 8 bytes, little-endian).
 - **Facts:** `{ "type": "u64" | "i32" | ..., "value": <number or hex string> }`. Large `u64` values and `stamp` use hex strings for JavaScript `BigInt(fact.value)`. Intrinsic arities (`intrinsic.<name>.args_min`, `args_max`, `args_even`) appear at the end.
 
 ---

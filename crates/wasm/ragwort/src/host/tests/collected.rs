@@ -1,8 +1,11 @@
 //! Scripts that nothing can run any more: the runtime frees them, and the host reuses their function numbers.
 
-use super::support::{FUEL, Loader, Outcome};
-use crate::host::code::link::FreeSlots;
-use crate::host::{PrintMode, Resumed};
+use ragwort_wasm_engine::{Access, Engine};
+use ragwort_wasm_wasmtime::{EngineOptions, Pooling, Wasmtime};
+
+use super::support::{self, FUEL, Loader, Outcome};
+use crate::host::linked::FreeSlots;
+use crate::host::{Arity, DeadCode, Fault, HostFunctions, Immediate, PrintMode, Reply, Resumed, Runtime};
 
 const HEAP: u32 = 48 << 20;
 /// The heap of the tests that fill it.
@@ -25,7 +28,11 @@ struct Scripts {
 
 impl Scripts {
     fn new(heap: u32) -> Self {
-        let mut loader = Loader::scheme(heap);
+        Self::over(Loader::scheme(heap))
+    }
+
+    /// Adds `handlers` to `loader`, which has the Scheme libraries.
+    fn over(mut loader: Loader) -> Self {
         loader.add("handlers", HANDLERS);
         let mut scripts = Self { loader, before: 0 };
         scripts.before = scripts.left();
@@ -44,6 +51,18 @@ impl Scripts {
         // The host looks for dead modules when it links the next one, which it counts.
         self.run("0");
         self.loader.runtime.modules() - 1 - self.before
+    }
+
+    /// Returns the report of the error that `body` raises.
+    fn report(&mut self, body: &str) -> String {
+        match self.loader.load("main", &format!("(require scheme handlers)\n{body}")) {
+            Outcome::Raised(raised) => self.loader.report(&raised),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn dead_code(&mut self) -> DeadCode {
+        self.loader.runtime.host().expect("memory").dead_code().expect("the root slots")
     }
 
     /// Collects, and returns how many bytes of the heap are in use and how many slots the function table has.
@@ -315,3 +334,187 @@ fn free_slots_are_joined_and_taken_first() {
     assert_eq!(slots.take(1), Ok(37));
 }
 
+/// A script of `reads` table reads, so that its code has some size. `round` makes each one another module.
+fn sized(round: usize, reads: usize) -> String {
+    let reads: Vec<String> = (0..reads).map(|field| format!("(table-ref t 'field{field} 0)")).collect();
+    format!("(define (total t) (+ {round} {})) (handle! total)", reads.join(" "))
+}
+
+#[test]
+fn compacting_frees_the_code_of_dead_scripts() {
+    let mut scripts = Scripts::new(HEAP);
+    scripts.left();
+    let none = scripts.loader.runtime.compact().expect("room for a copy");
+    // The scripts of `left` itself.
+    assert!(none.modules > 0, "{none:?}");
+    assert_eq!(scripts.loader.runtime.compact(), Ok(DeadCode::default()));
+    let before = scripts.dead_code();
+    assert_eq!(before, DeadCode::default());
+    for round in 0..5 {
+        scripts.run(&sized(round, 50));
+    }
+    scripts.loader.runtime.collect().expect("a collection");
+    let dead = scripts.dead_code();
+    assert_eq!(dead.modules, 4);
+    assert!(dead.bytes > 4 * 50 * 20, "{dead:?}");
+    assert_eq!(scripts.loader.runtime.compact(), Ok(dead));
+    assert_eq!(scripts.dead_code(), DeadCode::default());
+    assert_eq!(scripts.run("((handler) {'field3 30})"), "34");
+}
+
+/// Returns the memory of `runtime` in bytes, and how many of them it says that it never used. Those are all 0.
+fn unused(runtime: &mut Runtime<Wasmtime>) -> (usize, usize) {
+    let mut host = runtime.host().expect("a host");
+    let parts = host.base_mut().unused_memory().expect("the record");
+    let instance = runtime.instance();
+    let memory = instance.memory().expect("the memory");
+    let mut bytes = 0;
+    for part in &parts {
+        let part = &memory[part.start as usize..part.end as usize];
+        assert!(part.iter().all(|byte| *byte == 0));
+        bytes += part.len();
+    }
+    assert!(parts[0].end <= parts[1].start, "{parts:?}");
+    (memory.len(), bytes)
+}
+
+#[test]
+fn a_compaction_leaves_out_the_memory_that_was_never_used() {
+    let mut scripts = Scripts::new(HEAP);
+    let (memory, before) = unused(&mut scripts.loader.runtime);
+    // The libraries take a few MB of the 128 that the arena reserves.
+    assert!(memory - before < 8 << 20, "{before} of {memory} bytes unused");
+    scripts.run("(define kept (vector->list (make-vector 200000 1))) (handle! (lambda () (length kept)))");
+    let (memory, after) = unused(&mut scripts.loader.runtime);
+    assert!(after + (4 << 20) < before, "{after} of {memory} bytes unused, {before} before");
+    scripts.left();
+    let left = unused(&mut scripts.loader.runtime);
+    assert!(scripts.loader.runtime.compact().expect("room for a copy").modules > 0);
+    // The copy goes on with the same record, and takes new pages from where the runtime was.
+    let copied = unused(&mut scripts.loader.runtime);
+    assert!(copied.0 == left.0 && copied.1 <= left.1, "{left:?} before, {copied:?} after");
+    assert_eq!(scripts.run("((handler))"), "200000");
+    scripts.run("(churn 400000)");
+    unused(&mut scripts.loader.runtime);
+}
+
+#[test]
+fn everything_goes_on_after_a_compaction() {
+    let mut scripts = Scripts::new(HEAP);
+    let paused = "(define (inner x) (let ((got (co/yield x))) (list 'inner got x)))
+         (define kept (make-table))
+         (table-set! kept 'case (case-lambda ((a) (list 'one a)) ((a b) (list 'two b a))))
+         (table-set! kept 'guarded (lambda (t) (guard (e (#t (list e (table-ref t 'field)))) (raise 'found))))
+         (table-set! kept 'broken (lambda (x) (+ 1 (car x))))
+         (table-set! kept 'again (call/cc (lambda (k) k)))
+         (let ((co (make-coroutine (lambda () (let ((got (inner 1))) (cons 'body got))))))
+           (co/resume co)
+           (table-set! kept 'co co))
+         (handle! kept)";
+    scripts.run(paused);
+    let report = scripts.report("((table-ref (handler) 'broken) 5)");
+    let (string, external) = {
+        let mut host = scripts.loader.runtime.host().expect("memory");
+        let string = host.push_string("a string that the host keeps").expect("room");
+        let external = host.push_external(17u32).expect("room");
+        (host.root_slot(string).expect("room"), host.root_slot(external).expect("room"))
+    };
+    for _ in 0..3 {
+        scripts.run("(define (gone x) (list x x)) (gone 1)");
+        assert!(scripts.loader.runtime.compact().expect("room for a copy").modules > 0);
+        assert_eq!(scripts.run("((table-ref (handler) 'case) 1 2)"), "(two 2 1)");
+        assert_eq!(scripts.run("((table-ref (handler) 'guarded) {'field 8})"), "(found 8)");
+        assert_eq!(scripts.report("((table-ref (handler) 'broken) 5)"), report);
+        assert_eq!(scripts.loader.print(&string, PrintMode::Display), "a string that the host keeps");
+        let mut host = scripts.loader.runtime.host().expect("memory");
+        let slot = host.push_root(&external).expect("room");
+        assert_eq!(host.read_external::<u32>(slot), Ok(17));
+    }
+    assert_eq!(scripts.run("(co/resume (table-ref (handler) 'co) 'back)"), "(body inner back 1)");
+    // The throw runs the rest of a form of a script that was linked again three times.
+    scripts.run("((table-ref (handler) 'again) 'thrown)");
+    assert_eq!(scripts.run("(table-ref (handler) 'again)"), "thrown");
+}
+
+#[test]
+fn a_loaded_module_and_its_macros_work_after_a_compaction() {
+    let mut scripts = Scripts::new(HEAP);
+    scripts.loader.add("shapes", "(require scheme)
+(provide area swap count!)
+ (define (area w h) (* w h)) (define count 0) (define (count!) (set! count (+ count 1)) count)
+ (define-syntax swap (syntax-rules () ((_ a b) (list b a))))");
+    let source = "(require scheme shapes) (swap (area 2 3) (count!))";
+    let last = scripts.loader.last(source);
+    assert_eq!(scripts.loader.print(&last, PrintMode::Write), "(1 6)");
+    scripts.loader.runtime.compact().expect("room for a copy");
+    let last = scripts.loader.last(source);
+    assert_eq!(scripts.loader.print(&last, PrintMode::Write), "(2 6)");
+}
+
+#[test]
+fn a_chunk_that_has_not_run_can_run_after_a_compaction() {
+    let mut scripts = Scripts::new(HEAP);
+    scripts.run("(define (gone x) (list x x)) (gone 1)");
+    let procedure = scripts.loader.procedure("later", "(require scheme) (define (f x) (* x 2)) (define y (f 21)) y");
+    assert!(scripts.loader.runtime.compact().expect("room for a copy").modules > 0);
+    let (returned, value) = scripts.loader.call(&procedure, &[], FUEL).expect("the call");
+    assert!(returned);
+    assert_eq!(scripts.loader.word(&value).as_fixnum(), Some(42));
+}
+
+#[test]
+fn host_functions_can_be_called_after_a_compaction() {
+    let mut functions = HostFunctions::new();
+    functions.define("double", Arity::Exactly(1), |mut call| {
+        let number = call.values()?.at(0)?.word().as_fixnum().ok_or(Fault::WrongType)?;
+        Ok(Reply::Immediate(Immediate::integer(number * 2).ok_or(Fault::OutOfRange)?))
+    });
+    let engine = Wasmtime::new().expect("an engine");
+    let module = engine.load(&support::asset()).expect("the asset");
+    let runtime = Runtime::start(&engine, &module, HEAP, &functions).expect("the runtime");
+    let mut loader = Loader::over(runtime);
+    loader.add_scheme();
+    let mut scripts = Scripts::over(loader);
+    scripts.run("(handle! (lambda (x) (rg/host double x)))");
+    scripts.run("0");
+    assert!(scripts.loader.runtime.compact().expect("room for a copy").modules > 0);
+    // One call from code that was linked again, and one from new code.
+    assert_eq!(scripts.run("(list ((handler) 4) (rg/host double 21))"), "(8 42)");
+}
+
+#[test]
+fn compacting_gives_back_hint_cells_and_table_slots() {
+    let mut scripts = Scripts::new(HEAP);
+    scripts.run(&sized(0, 200));
+    let mut sizes = Vec::new();
+    for _ in 0..6 {
+        scripts.run("0");
+        scripts.loader.runtime.compact().expect("room for a copy");
+        sizes.push(scripts.size());
+    }
+    // The cells of the script that stays take 4,800 bytes each time that it is linked.
+    assert!(sizes[5].0 - sizes[1].0 < 9_600, "{sizes:?}");
+    assert_eq!(sizes[5].1, sizes[1].1, "{sizes:?}");
+}
+
+#[test]
+fn a_compaction_that_fails_leaves_the_runtime_as_it_was() {
+    // The pool has room for one runtime, so there is none for a copy.
+    let pooling = Some(Pooling { runtimes: 1 });
+    let engine = Wasmtime::with_options(EngineOptions { pooling, ..EngineOptions::DEFAULT }).expect("an engine");
+    let module = engine.load(&support::asset()).expect("the asset");
+    let mut runtime = Runtime::start(&engine, &module, HEAP, &HostFunctions::new()).expect("the runtime");
+    // Nothing is dead yet, so no copy is made.
+    assert_eq!(runtime.compact(), Ok(DeadCode::default()));
+    let mut loader = Loader::over(runtime);
+    loader.add_scheme();
+    let mut scripts = Scripts::over(loader);
+    scripts.run("(handle! (lambda (x) (list 'kept x)))");
+    scripts.run("0");
+    scripts.loader.runtime.collect().expect("a collection");
+    let dead = scripts.dead_code();
+    assert!(dead.modules > 0);
+    assert_eq!(scripts.loader.runtime.compact(), Err(Fault::OutOfMemory));
+    assert_eq!(scripts.dead_code(), dead);
+    assert_eq!(scripts.run("((handler) 1)"), "(kept 1)");
+}

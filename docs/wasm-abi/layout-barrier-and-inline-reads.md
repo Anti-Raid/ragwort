@@ -61,7 +61,7 @@ A header field is the plain number `(header >> shift) & ((1 << bits) - 1)`. This
 | 17–31 | A header field, such as `external.kind`, or 0 |
 | 32–63 | The item count of a type with items. Otherwise a header field, such as `pair.length` or `external.number`, or 0 |
 
-**Records.** `records` describes the areas outside the heap that a host or compiled code reads or writes in place: the stack window `window` (4.4), the bump window `alloc` (4.7), the root window `roots` (4.11), the marks of the host's externals `external_marks` (4.5), the scratch buffer's window `scratch` (5.4), the header of a continuation record `record` (4.15), an inline table read's cell `hint_cell` (4.12), the header before a program's code `program_code` (4.20), and `compiler_options` (4.20).
+**Records.** `records` describes the areas outside the heap that a host or compiled code reads or writes in place: the stack window `window` (4.4), the bump window `alloc` (4.7), the root window `roots` (4.11), the marks of the host's externals `external_marks` (4.5), the scratch buffer's window `scratch` (5.4), the parts of the arena that were never written `unused_memory` (4.23), the header of a continuation record `record` (4.15), an inline table read's cell `hint_cell` (4.12), the header before a program's code `program_code` (4.20), and `compiler_options` (4.20).
 
 ```json
 "roots": {

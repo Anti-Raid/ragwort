@@ -2,6 +2,7 @@
 //! code it also links modules to the runtime and calls their exports.
 
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::imports::HostCallbacks;
@@ -82,6 +83,20 @@ pub trait Engine: Sized + 'static {
 
     /// Instantiates the runtime module with the host's `callbacks`. Modules that are linked to it later get the same ones.
     fn instantiate(&self, runtime: &Self::Module, callbacks: Rc<dyn HostCallbacks<Self>>) -> Result<Self::Instance, EngineError>;
+
+    /// Makes another instance of the runtime with the same callbacks and a copy of the memory of `instance`, in which no code may be running.
+    /// The function table of the copy is empty and it has no host imports, so the caller calls [`Engine::define`] and links its modules
+    /// again. The copy keeps `modules`, the ones that are linked to it again, as `instance` does.
+    ///
+    /// `unused` are the parts of the memory that nothing has written since `instance` was made, in ascending order. The engine does not read
+    /// them, because reading memory that was never used can already take real memory.
+    ///
+    /// An engine that never frees the code of a linked module while the instance lives can let go of the rest in this way. Fails
+    /// after a trap, since the memory may be broken.
+    fn copy(instance: &Self::Instance, modules: &[&Self::Module], unused: &[Range<u32>]) -> Result<Self::Instance, EngineError>;
+
+    /// Returns how many bytes of machine code `module` has.
+    fn code_size(module: &Self::Module) -> usize;
 
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
@@ -221,6 +236,7 @@ exports! {
     RecordsBase = "gc_records_base" () -> I32;
     StackGrow = "gc_stack_grow" (I32) -> I32;
     HeapBase = "gc_heap_base" () -> I32;
+    UnusedMemory = "gch_unused_memory" () -> I32;
     ScratchReserve = "gc_scratch_reserve" (I32) -> I32;
     ScratchWindow = "gc_scratch_window" () -> I32;
     StringFromScratch = "gc_string_from_scratch" (I32) -> I64;

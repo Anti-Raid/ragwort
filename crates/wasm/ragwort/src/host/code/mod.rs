@@ -67,9 +67,9 @@ impl<E: Engine> Code<E> {
         Some(Caller::new(BaseHost::new(runtime, addresses), &self.state))
     }
 
-    /// Returns how many modules are linked, without those that were found dead.
-    pub fn modules(&self) -> usize {
-        self.linker.modules()
+    /// Returns what links the modules of the runtime.
+    pub fn linker(&self) -> &Linker<E> {
+        &self.linker
     }
 
     /// Runs operation `op` of `ragwort.host_code`, and returns how the code ended.

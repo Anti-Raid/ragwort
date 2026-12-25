@@ -134,6 +134,23 @@ impl ScratchBuffer {
     }
 }
 
+/// The record that [`unused_memory`] fills.
+#[repr(C)]
+struct UnusedMemory {
+    heap: Cell<u32>,
+    heap_end: Cell<u32>,
+    records: Cell<u32>,
+    records_end: Cell<u32>,
+}
+
+const _: () = {
+    use ragwort_wasm_layout::UnusedMemory as Described;
+    assert!(std::mem::offset_of!(UnusedMemory, heap) == std::mem::offset_of!(Described, heap));
+    assert!(std::mem::offset_of!(UnusedMemory, heap_end) == std::mem::offset_of!(Described, heap_end));
+    assert!(std::mem::offset_of!(UnusedMemory, records) == std::mem::offset_of!(Described, records));
+    assert!(std::mem::offset_of!(UnusedMemory, records_end) == std::mem::offset_of!(Described, records_end));
+};
+
 /// Where the host finds the root slots: in wasm32 two `u32`s, `base` at 0 and `len` at 4. Slot `index` is the value at
 /// `base + index * 8`. The host reads and writes the slots in place, with no call and no write barrier: every collection
 /// scans them all and fixes them when objects move. Only [`grow_roots`], `gc_init` and `gc_reset` move them.
@@ -335,6 +352,8 @@ thread_local! {
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
     /// The last-error word, which the host and compiled code read at [`last_error_addr`].
     static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
+    static UNUSED_MEMORY: UnusedMemory =
+        const { UnusedMemory { heap: Cell::new(0), heap_end: Cell::new(0), records: Cell::new(0), records_end: Cell::new(0) } };
     /// The value arguments of the running export, which a collection inside it keeps. See [`hold_argument`].
     static HELD: [Cell<u64>; HELD_MAX] = const { [const { Cell::new(0) }; HELD_MAX] };
     /// How many entries of `HELD` the running export recorded.
@@ -675,6 +694,21 @@ pub fn heap_base() -> u32 {
 /// mark bits there to skip the write barrier for young objects. It moves only with `gc_init` and `gc_reset`.
 pub fn records_base() -> u32 {
     with_arena_mut(0, |rt| rt.arena.records_addr() as u32)
+}
+
+/// Writes the record `unused_memory` and returns its address (`0` if uninitialized): the parts of the arena that were never written, which
+/// a host that copies the linear memory leaves out. The next allocation may use them.
+pub fn unused_memory() -> u32 {
+    with_arena_mut(0, |rt| {
+        let [heap, records] = rt.arena.never_written();
+        UNUSED_MEMORY.with(|record| {
+            record.heap.set(heap.start as u32);
+            record.heap_end.set(heap.end as u32);
+            record.records.set(records.start as u32);
+            record.records_end.set(records.end as u32);
+            record.heap.as_ptr() as usize as u32
+        })
+    })
 }
 
 /// Returns the byte address of a `u64` that is 1 while a major collection marks, else 0 (`0` if uninitialized).

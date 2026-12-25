@@ -224,8 +224,42 @@ Over time — for instance, if users reload scripts repeatedly — old compiled 
 - Your host can periodically scan the root slots of its linked modules:
   - Once **all** forms belonging to a linked Wasm module have `0` in their root slots, that entire Wasm module is dead.
   - You can reclaim its root slots, return its `env.table` slot range to your free list, and drop the Wasm module instance.
+  - Whether dropping the instance frees its machine code depends on your engine. In Wasmtime, an instance lives as long as its store, so the code is only freed when the whole store is dropped. See [Freeing Machine Code on Wasmtime](#freeing-machine-code-on-wasmtime).
 
 Reclaiming dead modules is completely optional — if you never scan for `0`, everything still works; you simply keep the old table slots and root slots allocated.
+
+### Freeing Machine Code on Wasmtime
+
+If your engine only frees code together with its whole store, you can move the runtime to a **new instance** and leave the dead modules behind. This works because everything the runtime knows lives in its linear memory: copy the memory, and you have copied the runtime.
+
+*(Using the Rust `ragwort` crate? It does all of this for you: `Host::dead_code()` tells you how much code is dead, and `Runtime::compact()` frees it.)*
+
+Do this only while no Scheme code is running:
+
+1. **Find out what you can skip** by calling `gch_unused_memory()` (see below).
+2. **Create the new instance** from the same `ragwort_wasm_gc.wasm`. Grow its memory to the size of the old one and copy the bytes over. Do **not** call `gc_init` — that would start over with an empty heap!
+3. **Give it a new, empty `env.table`** and your host imports, then link the support module at the **same** table slots as before.
+4. **Link every module that is still alive** at the **same** table slots as before. Call `init` again for each form whose root slot is not `0`, passing that same root slot.
+5. **Switch over** to the new instance and drop the old one.
+
+All your root slots, `Value`s, and cached addresses stay valid in the new instance. If any step fails, just drop the new instance and keep using the old one — nothing in it has changed.
+
+#### Skipping Unused Memory (`gch_unused_memory`)
+
+```text
+gch_unused_memory() -> u32
+```
+
+At startup, the runtime reserves about 130 MB for its heap, but a small program only ever touches a few MB of it. Copying the rest is a waste: on some systems (such as macOS), merely *reading* untouched memory makes it take up real RAM.
+
+This export returns the address of the 16-byte `unused_memory` record, which describes two byte ranges that have never been written:
+
+| Range | What it is |
+| --- | --- |
+| `heap` up to `heap_end` | The part of the heap that was never used |
+| `records` up to `records_end` | The GC's bookkeeping for that part |
+
+Both ranges contain only zeros, and so does the new instance's memory, so you can leave them out of the copy. The answer is only valid until the next call that allocates, so ask right before you copy.
 
 ---
 

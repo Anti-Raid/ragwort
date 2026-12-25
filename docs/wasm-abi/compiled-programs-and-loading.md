@@ -358,4 +358,22 @@ way. For each form that it drops, the runtime
 read `0`. The host can then give its table slots to another module, and drop the module's instance if the engine can free it. The runtime
 does not need the host to do any of this: a host that never looks loses only the table slots and the root slots.
 
+**Moving to a new instance.** Some engines free the code of an instance only together with everything that it is linked to. Wasmtime is one: an instance lives
+as long as its store. A host on such an engine can move the runtime to a new instance and leave the dead modules behind. All of the runtime's state is in its linear memory.
+While no compiled code runs and no export is under way, the host
+
+1. instantiates the same runtime module again, grows the memory of the new instance to the size of the old one and copies all of it. It does not
+   call `gc_init`, which would start over. It can leave out what `gch_unused_memory()` names, as described below;
+2. gives the new instance an empty function table and the host's imports, and links the support module at the slots that it had, as at the start (4.15);
+3. links each module that is not dead at the table slots that it had, and calls the `init` of each form whose root slot is not `0`, with that root slot. The
+   runtime replaces what it knew of the form, and frees the form's old hint cells;
+4. uses the new instance from here on, and drops the old one.
+
+The old instance is not changed, so a host that fails on the way goes on with it. Root slots, value words and addresses are the same in the new instance.
+
 A host that calls `init` itself makes a closure of the form's body before its next call that may move objects. Until then nothing keeps the form.
+
+**Memory that was never used.** The runtime reserves about 130 MB for the arena at the start and writes only a few of them in a small program. The rest is all 0, but on
+some systems just reading it takes real memory. `gch_unused_memory()` returns the address of the record `unused_memory`, four `u32`s: the bytes from `heap` up to
+`heap_end`, and from `records` up to `records_end`, were never written. The new instance has zeros there already, so the host copies everything else. The record
+holds until the next call that allocates, so the host asks right before it copies.

@@ -112,7 +112,7 @@ While compiled Scheme code is running — for example, **inside a host function 
 
 - Allocating exports may still run a **non-moving** full collection to free dead memory, so **Rule 1 still applies** (unrooted objects will be freed!).
 - However, surviving objects stay at their exact addresses, so raw `Value` bit patterns you already rooted stay unchanged until the run finishes.
-- Calling `gc_collect`, `gc_collect_minor`, `gc_collect_slice`, `gc_collect_evacuating`, `gc_trim`, `gc_init`, or `gc_reset` while compiled code is running fails with `-ERR_BUSY`.
+- Calling `gc_collect`, `gc_collect_minor`, `gc_collect_slice`, `gc_collect_evacuating`, `gc_trim`, or `gc_init` while compiled code is running fails with `-ERR_BUSY`. `gc_reset` returns nothing, so it does nothing and sets the last-error word to `ERR_BUSY` (`14`) instead.
 - Calling `gc_maybe_collect()` inside a run (for example at a pause point) performs any due collection work **without moving objects** (unless inside a nested runtime mutation, where it is a no-op).
 
 **Summary checklist for hosts:**

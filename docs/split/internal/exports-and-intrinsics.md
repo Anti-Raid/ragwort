@@ -29,7 +29,7 @@ This page lists:
 | Export | Signature | Description |
 | --- | --- | --- |
 | `gc_set_support` | `(base: u32) -> i32` | Records the support module's `env.table` base index (persists across `gc_init`). |
-| `gc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | Registers an exception guard (`resume` -> `handler`; bit 31 = `#:no-traceback`, bit 30 = save trace for `gc_caught_trace`). Persists across `gc_init`. |
+| `gc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | Registers an exception guard (`resume` -> `handler`; bit 31 = `#:no-traceback`, bit 30 = save trace for `gc_caught_trace`). Forgotten together with its form (when the form is freed, or on `gc_init` / `gc_reset`). |
 | `gc_capture` | `(kind: u32) -> u64` | Captures a `full` (`call/cc`) or `escape` (`call/ec`) continuation above `Window.delimiter`. Never triggers GC. |
 | `gc_throw` | `(k: u64, val: u64) -> i32` | Throws `val` (or `VALUES`) to continuation `k`, running winders; returns landing record offset (or negative fatal status). |
 | `gc_raise` | `(val: u64) -> i32` | Raises `val` to the nearest enclosing guard, running winders; returns landing record offset. |

@@ -59,7 +59,7 @@ When instantiating compiled Scheme modules (in `host_code.link`), provide two ki
 
 ### Step 3: Reply Status Codes
 
-Both `ragwort.host/<name>` and `ragwort.host_call` return one of six status codes (`host_call.*` in `layout.json`):
+Both `ragwort.host/<name>` and `ragwort.host_call` return one of six status codes (`host_status.*` in `layout.json`):
 
 | Status | Constant | Reply word (slot `base` or 2nd return value) | Behavior |
 | --- | --- | --- | --- |
