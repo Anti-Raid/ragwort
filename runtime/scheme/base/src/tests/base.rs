@@ -304,7 +304,22 @@ fn quasiquote_builds_what_it_unquotes() {
     assert_eq!(eval("`(1 ,@(list 2 3))"), "(1 2 3)");
     assert_eq!(eval("(let ((x 'y)) `((,x . ,x) ,(list x)))"), "((y . y) (y))");
     assert_eq!(eval("`#(1 2)"), "#(1 2)");
-    assert_eq!(error("(let ((x 1)) `#(1 ,x))"), (Unsupported, "#(1 ,x)"));
+    // Vectors, with the results that Chez gives.
+    let vectors = "(define x 5) (define xs '(1 2))
+                   (list `#(1 ,x) `#(,x) `#(0 ,@xs 3) `#(,@xs) `#(,@'()) `(a #(b ,x) c) `#(a #(b ,x) (c . ,x)) `#(unquote (+ 1 2)) `#(1 unquote x))";
+    assert_eq!(eval(vectors), "(#(1 5) #(5) #(0 1 2 3) #(1 2) #() (a #(b 5) c) #(a #(b 5) (c . 5)) #(unquote (+ 1 2)) #(1 unquote x))");
+    let nested = "(define x 5) (list `(1 `#(2 ,(3 ,x))) `(1 `#(2 ,@(3 ,x))) `#(1 `(2 ,(3 ,x))))";
+    assert_eq!(
+        eval(nested),
+        "((1 (quasiquote #(2 (unquote (3 5))))) (1 (quasiquote #(2 (unquote-splicing (3 5))))) #(1 (quasiquote (2 (unquote (3 5))))))"
+    );
+    // A vector with an unquote is a new one each time. One without is a constant.
+    assert_eq!(eval("(define (new x) `#(1 ,x)) (define (same) `#(1 2)) (list (eq? (new 1) (new 1)) (eq? (same) (same)))"), "(#f #t)");
+    let long = format!("(define x 5) (vector-length `#({}))", ",x 1 ".repeat(1_000));
+    assert_eq!(eval(&long), "2000");
+    for wrong in ["`#(1 ,@5)", "`#(1 ,@'(2 . 3))", "`#(1 ,@'(2 . 3) 4)"] {
+        assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
+    }
     assert_eq!(error("`,@x"), (BadSyntax, ",@x"));
 }
 
@@ -3881,6 +3896,21 @@ fn unfolded_loops_give_the_same_answers() {
                    (when (= (length results) 1) (k 20)))
                  results";
     assert_eq!(eval(again), "((1 20 3) (1 2 3))");
+    // The same for `vector-map` of one vector and of two. The second round goes back to a call before the last one.
+    for call in ["(vector-map (lambda (x) (call/cc (lambda (c) (set! ks (cons c ks)) x))) #(1 2 3))", "(vector-map (lambda (x y) (call/cc (lambda (c) (set! ks (cons c ks)) x))) #(1 2 3) #(a b c))"] {
+        let again = format!(
+            "(define ks '())
+             (define first '())
+             (define results '())
+             (let ([out {call}])
+               (when (null? results) (set! first ks))
+               (set! results (cons out results))
+               (when (= (length results) 1) ((cadr first) 20))
+               (when (= (length results) 2) ((car first) 30)))
+             results"
+        );
+        assert_eq!(eval(&again), "(#(1 2 30) #(1 20 3) #(1 2 3))", "{call}");
+    }
     assert_eq!(eval("(guard (e (#t 'arity)) (map (lambda (a b) a) '(1)))"), "arity");
     assert_eq!(eval("(guard (e (#t 'not-a-vector)) (vector-map (lambda (x) x) 5))"), "not-a-vector");
     assert_eq!(eval("(guard (e (#t 'not-a-char)) (string-map (lambda (c) 5) \"a\"))"), "not-a-char");
@@ -4982,6 +5012,17 @@ fn inline_arithmetic_on_flonums_agrees_with_the_runtime() {
         (list count wrong)";
     assert_eq!(eval(program), "(2500 ())");
     assert_eq!(eval("(list (+ -0.0 -0.0) (rg/intr/apply + (list -0.0 -0.0 -0.0)) (+ 0 -0.0))"), "(-0.0 -0.0 0.0)");
+    // Negation changes the sign of a zero, and a sum of one number is that number.
+    let negated = "(define (negate x) (- x))
+                   (list (- 0.0) (- -0.0) (negate 0.0) (negate -0.0) (apply - '(0.0)) (/ 1 (- 0.0)) (- 0.0+1.0i) (- 1+0.0i) (+ -0.0) (apply + '(-0.0)) (+)
+                         (- 0) (- 5) (- 1/2) (- 1.5) (- (expt 2 61)) (- (- (expt 2 61))) (- 1+2i))";
+    assert_eq!(
+        eval(negated),
+        "(-0.0 0.0 -0.0 0.0 -0.0 -inf.0 -0.0-1.0i -1.0-0.0i -0.0 -0.0 0 0 -5 -1/2 -1.5 -2305843009213693952 2305843009213693952 -1-2i)"
+    );
+    for wrong in ["(- 'a)", "(+ 'a)"] {
+        assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
+    }
 }
 
 /// Chains of random operations, so that results become operands.

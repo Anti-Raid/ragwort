@@ -24,17 +24,19 @@ enum Tag {
 /// Trampoline step for [`Expander::quasi`] (see [`steps`]).
 type Quasi<'a, 'gc> = Step<'a, Expander<'a, 'gc>, (Stx, usize), Option<Stx>, ExpandError>;
 
-/// Accumulator for building a quasiquoted list at nesting `depth`; `any` tracks whether any item is non-constant.
+/// Accumulator for building a quasiquoted list or vector at nesting `depth`; `any` tracks whether any item is non-constant.
 struct Built {
     template: Stx,
     depth: usize,
+    /// Whether the template is a vector. A vector has no tail.
+    vector: bool,
     items: Vec<Stx>,
     tail: Option<Stx>,
     built: Vec<Part>,
     any: bool,
 }
 
-/// Lowered representation of one item in a quasiquoted list.
+/// Lowered representation of one item in a quasiquoted list or vector.
 #[derive(Clone, Copy)]
 enum Part {
     /// Constant item, quoted directly.
@@ -46,7 +48,7 @@ enum Part {
 }
 
 /// Mapping from Scheme procedure names used by built-in macros to their underlying intrinsic or request names.
-const PRIMITIVES: [(&str, &str); 22] = [
+const PRIMITIVES: [(&str, &str); 24] = [
     ("eq?", "eq?"),
     ("equal?", "equal?"),
     ("eqv?", "eqv?"),
@@ -59,7 +61,9 @@ const PRIMITIVES: [(&str, &str); 22] = [
     ("append", "append"),
     ("reverse", "reverse"),
     ("member", "member"),
+    ("vector", "vector"),
     ("vector?", "vector?"),
+    ("list->vector", "list->vector"),
     ("vector-ref", "vector-ref"),
     ("vector-length", "vector-length"),
     ("struct-derived-from?", "struct-derived-from?"),
@@ -764,14 +768,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     _ => (items, tail),
                 };
                 let built = Vec::with_capacity(items.len());
-                self.quasi_items(Built { template, depth, items, tail, built, any: false })
+                self.quasi_items(Built { template, depth, vector: false, items, tail, built, any: false })
             }
-            View::Vector(items) => self.quasi_vector(template, depth, items, 0),
+            View::Vector(items) => {
+                let built = Vec::with_capacity(items.len());
+                self.quasi_items(Built { template, depth, vector: true, items, tail: None, built, any: false })
+            }
             _ => Ok(Step::Done(None)),
         }
     }
 
-    /// Builds the remaining items of a quasiquoted list, then its tail.
+    /// Builds the remaining items of a quasiquoted list or vector, then the tail of a list.
     fn quasi_items(&mut self, mut list: Built) -> Result<Quasi<'a, 'gc>, ExpandError> {
         while let Some(&item) = list.items.get(list.built.len()) {
             let spliced = match self.engine.tree.view(item)? {
@@ -800,11 +807,22 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Finishes building a quasiquoted list given `rest` (`Ok` for a runtime expression, `Err` for a constant tail).
+    /// Finishes building a quasiquoted list or vector given `rest` (`Ok` for a runtime expression, `Err` for a constant tail).
+    /// A vector with a spliced item is made from a list.
     fn quasi_list(&mut self, list: Built, rest: Result<Stx, Stx>) -> Result<Quasi<'a, 'gc>, ExpandError> {
-        let Built { template, items, built, any, .. } = list;
+        let Built { template, vector, items, built, any, .. } = list;
         if !any && rest.is_err() {
             return Ok(Step::Done(None));
+        }
+        if vector && !built.iter().any(|part| matches!(part, Part::Spliced(_))) {
+            let mut elements = Vec::with_capacity(items.len());
+            for (part, &item) in built.into_iter().zip(&items) {
+                elements.push(match part {
+                    Part::Built(built) | Part::Spliced(built) => built,
+                    Part::Constant => self.quoted(item, item)?,
+                });
+            }
+            return Ok(Step::Done(Some(self.build(template, "vector", &[&elements])?)));
         }
         let mut acc = match rest {
             Ok(built) => built,
@@ -820,24 +838,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
             };
         }
-        Ok(Step::Done(Some(acc)))
-    }
-
-    /// Verifies that no item from index `i` onward in a quasiquoted vector is unquoted (unsupported).
-    fn quasi_vector(&mut self, template: Stx, depth: usize, items: Vec<Stx>, i: usize) -> Result<Quasi<'a, 'gc>, ExpandError> {
-        let Some(&item) = items.get(i) else { return Ok(Step::Done(None)) };
-        let spliced = match self.engine.tree.view(item)? {
-            View::List(parts, None) => self.tag(&parts)?.is_some_and(|(tag, _)| tag == Tag::UnquoteSplicing),
-            _ => false,
-        };
-        if spliced {
-            return Err(self.error(ExpandErrorKind::Unsupported, template));
+        if vector {
+            acc = self.build(template, "list->vector", &[&[acc]])?;
         }
-        Ok(Step::then((item, depth), move |this: &mut Self, part: Option<Stx>| {
-            if part.is_some() {
-                return Err(this.error(ExpandErrorKind::Unsupported, template));
-            }
-            this.quasi_vector(template, depth, items, i + 1)
-        }))
+        Ok(Step::Done(Some(acc)))
     }
 }

@@ -583,25 +583,25 @@ impl NumericArea {
     #[inline(always)]
     fn run_root<'gc>(op: Intrinsic, mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
         Ok(match op {
+            Intrinsic::Add if operands.count() == 0 => Value::small_fixnum(0),
             Intrinsic::Add => {
-                // Exact 0 plus -0.0 is 0.0, so a sum of several operands starts from the first one.
-                let (first, rest) = if operands.count() > 1 {
-                    (operands.get(0), 1)
-                } else {
-                    (Value::small_fixnum(0), 0)
-                };
-                NumericArea::arith(mc, fuel, Arith::Add, first, operands.from(rest))?
+                // Exact 0 plus -0.0 is 0.0, so a sum starts from its first operand.
+                let first = operands.get(0);
+                Nums::new(mc).number(first).ok_or(Fault::WrongType)?;
+                NumericArea::arith(mc, fuel, Arith::Add, first, operands.from(1))?
             }
             Intrinsic::Mul => NumericArea::arith(mc, fuel, Arith::Mul, Value::small_fixnum(1), operands.from(0))?,
             Intrinsic::Sub if operands.count() == 0 => return Err(Fault::Arity),
-            Intrinsic::Sub => {
-                let (first, rest) = if operands.count() == 1 {
-                    (Value::small_fixnum(0), 0)
-                } else {
-                    (operands.get(0), 1)
-                };
-                NumericArea::arith(mc, fuel, Arith::Sub, first, operands.from(rest))?
+            Intrinsic::Sub if operands.count() == 1 => {
+                let operand = operands.get(0);
+                if let Some(negated) = Value::fixnum_sub(Value::small_fixnum(0), operand) {
+                    return Ok(negated);
+                }
+                let nums = Nums::new(mc);
+                let number = nums.number(operand).ok_or(Fault::WrongType)?;
+                fuel.made(mc, Complexes(&nums).neg(number)?.value())
             }
+            Intrinsic::Sub => NumericArea::arith(mc, fuel, Arith::Sub, operands.get(0), operands.from(1))?,
             Intrinsic::NumEq | Intrinsic::Lt | Intrinsic::Gt | Intrinsic::Le | Intrinsic::Ge if operands.count() == 0 => return Err(Fault::Arity),
             Intrinsic::NumEq | Intrinsic::Lt | Intrinsic::Gt | Intrinsic::Le | Intrinsic::Ge => Value::boolean(NumericArea::compare(mc, op, operands.from(0))?),
             Intrinsic::Div if operands.count() == 0 => return Err(Fault::Arity),

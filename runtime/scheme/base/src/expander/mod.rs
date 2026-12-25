@@ -83,8 +83,8 @@ pub enum ExpandErrorKind {
     NoConstructor,
     /// An identifier has two candidate bindings, and neither binding's scope set is a subset of the other's.
     Ambiguous,
-    /// The expander does not support this syntax yet. Examples are `quasisyntax` and its unquotes, a
-    /// `syntax-rules` form with a custom ellipsis, and an unquote inside a quasiquoted vector.
+    /// The expander does not support this syntax yet. Examples are a `syntax-rules` form with a
+    /// custom ellipsis and a quasiquoted `match` pattern.
     Unsupported,
     /// A macro transformer failed: it raised an error or yielded to the host. Also
     /// reported when a transformer expression does not evaluate to a procedure.

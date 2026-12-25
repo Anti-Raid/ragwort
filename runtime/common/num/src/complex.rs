@@ -208,6 +208,14 @@ impl<H: ComplexHost> Complexes<'_, H> {
         }
     }
 
+    /// Returns `-x`. The sign of an inexact zero changes too, so this is not `0 - x`.
+    pub fn neg(self, x: H::Number) -> Res<H> {
+        match self.0.complex_view(x) {
+            ComplexView::Real(real) => Ok(self.0.of_real(Reals(self.0).neg(real)?)),
+            ComplexView::Complex { re, im } => self.rectangular(Reals(self.0).neg(re)?, Reals(self.0).neg(im)?),
+        }
+    }
+
     pub fn sub(self, x: H::Number, y: H::Number) -> Res<H> {
         match (self.0.complex_view(x), self.0.complex_view(y)) {
             (ComplexView::Real(a), ComplexView::Real(b)) => Ok(self.0.of_real(Reals(self.0).sub(a, b)?)),
