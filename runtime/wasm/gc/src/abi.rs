@@ -292,6 +292,7 @@ exports! {
     fn gc_main_coroutine() -> value = crate::coroutines::main_coroutine;
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
     fn gc_stack_spread(count: u32) -> i32 = crate::coroutines::stack_spread;
+    fn gc_host_spread(host: u32, count: u32) -> i32 = crate::coroutines::host_spread;
     fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
     fn gch_host_fault(host: u32, kind: u32) -> value = crate::control::host_fault;
     fn gc_make_error_object(kind: u32, message: value, irritants: value, calls: value) -> value = crate::control::make_error_object;

@@ -68,9 +68,17 @@ thread_local! {
     static GUARDS: RefCell<HashMap<u32, Guard>> = RefCell::new(HashMap::new());
     /// The fault of the last [`call_target`] or [`apply_target`] that refused its procedure.
     static REFUSED: Cell<Option<Fault>> = const { Cell::new(None) };
-    /// The procedure and the count of arguments of the last refused call, for the irritants of its error object. Compiled
-    /// code raises right after the refusal, with no collection between, so the bits stay valid.
-    static REFUSED_CALL: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+    /// The last refused call, for the irritants of its error object. Compiled code raises right after the refusal, with no
+    /// collection between, so the bits stay valid.
+    static REFUSED_CALL: Cell<Option<RefusedCall>> = const { Cell::new(None) };
+}
+
+/// A call that cannot happen.
+enum RefusedCall {
+    /// A call of `procedure` with `count` arguments.
+    Procedure { procedure: u64, count: usize },
+    /// A call of host function `number` with the arguments `leading` and the elements of the list `rest`.
+    Host { number: u16, leading: Vec<u64>, rest: u64 },
 }
 
 /// The bit of [`add_guard`]'s `winders` argument that says the guard opts out of tracebacks (`#:no-traceback`).
@@ -580,18 +588,29 @@ fn names_operation<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
 fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value<'gc>, i32> {
     let fault = fault_of(code)?;
     if code == REFUSED_FAULT {
-        if let Some((procedure, count)) = REFUSED_CALL.take() {
-            let procedure = Value::from_bits(procedure);
-            let pairs = Pairs::new(mc);
-            let irritants = if fault == Fault::Arity {
-                let count = Value::fixnum(i64::try_from(count).unwrap_or(i64::MAX)).unwrap_or(Value::FALSE);
-                pairs.list(&[procedure, count]).map_err(crate::code)?
-            } else {
-                pairs.list(&[procedure]).map_err(crate::code)?
-            };
-            return blamed_condition(mc, fault, None, irritants);
-        }
-        return fault_condition(mc, fault);
+        let pairs = Pairs::new(mc);
+        return match REFUSED_CALL.take() {
+            Some(RefusedCall::Procedure { procedure, count }) => {
+                let procedure = Value::from_bits(procedure);
+                let irritants = if fault == Fault::Arity {
+                    let count = Value::fixnum(i64::try_from(count).unwrap_or(i64::MAX)).unwrap_or(Value::FALSE);
+                    pairs.list(&[procedure, count]).map_err(crate::code)?
+                } else {
+                    pairs.list(&[procedure]).map_err(crate::code)?
+                };
+                blamed_condition(mc, fault, None, irritants)
+            }
+            Some(RefusedCall::Host { number, leading, rest }) => {
+                let mut irritants = Value::from_bits(rest);
+                for bits in leading.into_iter().rev() {
+                    irritants = pairs.cons(Value::from_bits(bits), irritants).map_err(crate::code)?.value(mc);
+                }
+                let name = crate::control::host_name(mc, number)?;
+                let irritants = pairs.cons(name, irritants).map_err(crate::code)?.value(mc);
+                blamed_condition(mc, fault, Some(Operation::Host(number)), irritants)
+            }
+            None => fault_condition(mc, fault),
+        };
     }
     if code >= 0
         && let Some((operation, arguments)) = crate::intrinsics::take_origin(fault)
@@ -1959,13 +1978,21 @@ fn refuse(fault: Fault) -> i32 {
 /// Notes `fault` as the reason a call of `procedure` with `count` arguments cannot happen, and returns `-2`.
 fn refuse_call(fault: Fault, procedure: u64, count: usize) -> i32 {
     REFUSED.set(Some(fault));
-    REFUSED_CALL.set(Some((procedure, count)));
+    REFUSED_CALL.set(Some(RefusedCall::Procedure { procedure, count }));
     -2
 }
 
 /// Records `fault` as the last refused fault (for [`raise_fault`] with `-1`).
 pub(super) fn set_refused(fault: Fault) {
     REFUSED.set(Some(fault));
+    REFUSED_CALL.set(None);
+}
+
+/// Notes that host function `number` does not take the arguments `leading` and the elements of the list `rest`, for
+/// [`raise_fault`] with `-1`.
+pub(super) fn refuse_host_call(number: u16, leading: Vec<u64>, rest: u64) {
+    REFUSED.set(Some(Fault::Arity));
+    REFUSED_CALL.set(Some(RefusedCall::Host { number, leading, rest }));
 }
 
 /// Rewrites the resume function slot in the link word of the record at byte offset `at`.

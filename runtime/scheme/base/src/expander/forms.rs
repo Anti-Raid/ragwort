@@ -36,6 +36,8 @@ pub enum CoreForm {
     #[name("apply-intrinsic")] ApplyIntrinsic,
     /// `(rg/host name arg ...)`: calls the host function `name`.
     #[name("host")] Host,
+    /// `(rg/host/apply name arg ... list)`: as `rg/host`, with the elements of `list` as the last arguments.
+    #[name("apply-host")] ApplyHost,
     /// A table of keys and values, which the reader writes for `{key value ...}`.
     #[name("table")] Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
@@ -138,7 +140,8 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                     Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StringInterpolate), operands, this.position(stx))))
                 })
             }
-            (CoreForm::Host, &[name, ref args @ ..]) => host_call(self, stx, name, args.to_vec()),
+            (CoreForm::Host, &[name, ref args @ ..]) => host_call(self, stx, name, args.to_vec(), false),
+            (CoreForm::ApplyHost, &[name, ref args @ ..]) if !args.is_empty() => host_call(self, stx, name, args.to_vec(), true),
             (CoreForm::ApplyIntrinsic, &[name, ref args @ ..]) if !args.is_empty() => intrinsic(self, stx, name, args.to_vec(), true),
             // `(loop name ((var init) ...) body ...)` runs its body again and again. Each `var` starts bound to its `init`. `(break name)` leaves
             // the loop of that name. `(continue name value ...)` starts its next round with one value for each variable, and `(continue name)`
@@ -678,8 +681,9 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     H::exprs(args, move |this, args| Ok(Step::Done(Core::Intrinsic(prim, args, this.position(stx)))))
 }
 
-/// Expands `(rg/host name arg ...)`. The name is a fixed symbol, so the host functions that a module calls are known when it compiles.
-fn host_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+/// Expands `(rg/host name arg ...)` and `(rg/host/apply name arg ... list)`. The name is a fixed symbol, so the host functions that a
+/// module calls are known when it compiles. The number of arguments of a spread call is checked when it runs.
+fn host_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>, spread: bool) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if !this.is_id(name) {
         return Err(this.error(ExpandErrorKind::BadSyntax, name));
     }
@@ -687,6 +691,9 @@ fn host_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
         Ok(prim) => prim,
         Err(unknown) => return Err(this.error(unknown, name)),
     };
+    if spread {
+        return H::exprs(args, move |this, args| Ok(Step::Done(Core::ApplyIntrinsic(prim, args, this.position(stx)))));
+    }
     if let Some(expected) = prim.expected_arity()
         && !expected.takes(args.len())
     {

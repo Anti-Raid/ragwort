@@ -38,6 +38,8 @@ The host gives bytes back with the same `against_heap`. A host that makes many e
 
 A script calls a function of the host with `(rg/host name arg ...)`, where `name` is a fixed symbol. A name that the host did not declare is a compile error, `no host function named <name>`, and so is a number of arguments that the function does not take. Host calls have names of their own: a primitive of the same name, which `rg/intr` finds, does not get in the way. In Rust, `ragwort::host::HostFunctions::define` adds such a function.
 
+`(rg/host/apply name arg ... list)` calls it with the elements of `list` as the last arguments: `(rg/host/apply log "a" '("b" "c"))` does the same as `(rg/host log "a" "b" "c")`. How long the list is shows only when the call runs. Compiled code pushes the arguments and calls `gc_host_spread`, which puts the elements in the place of the list and checks their number against the declaration. A wrong number raises `arity`, as in `send: wrong number of arguments (expected 2, got 3)`, and a last argument that is not a proper list raises `improper-list`. So the host never gets a call with a number of arguments that it did not declare.
+
 Compiled code calls a host call through imports that the host defines:
 
 | Import | Signature | Description |

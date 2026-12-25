@@ -94,11 +94,12 @@ pub enum Control {
     CoroutineSuspend,
     CoroutineFinish,
     StackSpread,
+    HostSpread,
     WorkAddr,
 }
 
 impl Control {
-    pub const COUNT: usize = 28;
+    pub const COUNT: usize = 29;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::SetSupport,
@@ -128,6 +129,7 @@ impl Control {
         Control::CoroutineSuspend,
         Control::CoroutineFinish,
         Control::StackSpread,
+        Control::HostSpread,
         Control::WorkAddr,
     ];
 
@@ -161,6 +163,7 @@ impl Control {
             Control::CoroutineSuspend => "gc_coroutine_suspend",
             Control::CoroutineFinish => "gc_coroutine_finish",
             Control::StackSpread => "gc_stack_spread",
+            Control::HostSpread => "gc_host_spread",
             Control::WorkAddr => "gc_work_addr",
         }
     }
@@ -173,6 +176,7 @@ impl Control {
             | Control::Underflow
             | Control::StackSpread
             | Control::CoroutineHostYield => &[ValType::I32],
+            Control::HostSpread => &[ValType::I32, ValType::I32],
             Control::AddGuard => &[ValType::I32, ValType::I32, ValType::I32],
             Control::Throw
             | Control::RaiseAgain

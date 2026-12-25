@@ -16,7 +16,7 @@ The code generator (`ragwort_compiler::wasm`) turns a program of the shared comp
 
 **Compile work.** The code generator charges the compiling arena's work meter, as the bytecode compiler does: each pass over the blocks and edges of a function, liveness for each word of its sets, each byte that it emits, and each constant. A compile past the allowance fails with `CompileError::OutOfFuel`, and one whose tables do not fit in memory with `CompileError::TooLarge`.
 
-**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_root_window`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `gc_caught_trace`, `ragwort.host_call`, typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls, and `gc_i_<name>` for each intrinsic that it calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
+**Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_root_window`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_host_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `gc_caught_trace`, `ragwort.host_call`, typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls, and `gc_i_<name>` for each intrinsic that it calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
 **Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps for the lifetime of the runtime (so closures created by a form never alias a reused root slot):
 
@@ -130,7 +130,7 @@ no compiler of its own. `gc_load_module(name, sources, libraries, implicit)` tak
 - `implicit`: a list of `Module` objects whose exports the module sees without requiring them, as a language's prelude, or `()` or
   `#f` for none.
 
-Calls of host functions in the source, `(rg/host name arg ...)`, compile by the declarations that the host gave with `gc_set_hosts` (4.9); a runtime given
+Calls of host functions in the source, `(rg/host name arg ...)` and `(rg/host/apply name arg ... list)`, compile by the declarations that the host gave with `gc_set_hosts` (4.9); a runtime given
 none knows no host call.
 
 **Compiler options.** `gc_load_module` compiles with the options in the record at `gc_compiler_options_addr()`, as it is when

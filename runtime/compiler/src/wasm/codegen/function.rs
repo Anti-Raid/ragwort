@@ -746,8 +746,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             .local_set(self.index_local);
         if spread {
             // A failure pops the pushed slots and leaves its error in the last-error word: the refused fault for an improper
-            // list, or the status of a fatal error.
-            code.i32_const(args.len() as i32).call(self.convention.control[Control::StackSpread as usize]).local_tee(self.status);
+            // list or a wrong number of arguments, or the status of a fatal error.
+            code.i32_const(i32::from(index)).i32_const(args.len() as i32);
+            code.call(self.convention.control[Control::HostSpread as usize]).local_tee(self.status);
             code.i32_const(0).i32_lt_s().if_(BlockType::Empty);
             if tail {
                 self.push_guard_records(code);

@@ -232,6 +232,10 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
     fn intrinsic_arity(self, number: u16) -> Option<ExpectedArity> {
         Some(Intrinsic::from_u16(number)?.def().expected_arity())
     }
+
+    fn host_arity(self, number: u16) -> Option<ExpectedArity> {
+        Some(crate::compile::hosts().def(number)?.arity)
+    }
 }
 
 /// Returns the shape of arity word `arity`.

@@ -145,6 +145,8 @@ fn values_go_to_the_host_and_back() {
     for callee in ["ask-args", "ask-args/3"] {
         assert_eq!(waits.load(&format!("(rg/host {callee} 1 2 3)")), "asked (1 2 3)");
         assert_eq!(waits.resume("5"), "returned (5)");
+        assert_eq!(waits.load(&format!("(define kept \"kept\") (list kept (rg/host/apply {callee} 1 '(2 3)))")), "asked (1 2 3)");
+        assert_eq!(waits.resume("5"), "returned ((\"kept\" 5))");
     }
 }
 

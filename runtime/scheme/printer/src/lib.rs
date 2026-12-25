@@ -197,6 +197,10 @@ impl<'gc> CodeInfo<'gc> for NoCode {
     fn intrinsic_arity(self, _: u16) -> Option<ragwort_common_core::ExpectedArity> {
         None
     }
+
+    fn host_arity(self, _number: u16) -> Option<ragwort_common_core::ExpectedArity> {
+        None
+    }
 }
 
 /// A hasher for the bits of a value. The keys are object indexes, and one multiplication mixes them well enough.

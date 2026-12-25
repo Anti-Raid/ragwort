@@ -32,6 +32,8 @@ pub trait CodeInfo<'gc>: Copy {
     fn intrinsic_name(self, number: u16) -> Option<&'static str>;
     /// Returns the numbers of arguments that the intrinsic numbered `number` takes, or `None` if the runtime has none.
     fn intrinsic_arity(self, number: u16) -> Option<ExpectedArity>;
+    /// Returns the numbers of arguments that host function `number` takes, or `None` if the host declared none of that number.
+    fn host_arity(self, number: u16) -> Option<ExpectedArity>;
 }
 
 /// Builds and reads error reports and tracebacks for the runtime whose code `C` describes:
@@ -52,7 +54,8 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
     pub fn operation_arity(self, operation: Operation) -> Option<ExpectedArity> {
         match operation {
             Operation::Intrinsic(number) => self.1.intrinsic_arity(number),
-            Operation::Host(_) | Operation::First => None,
+            Operation::Host(number) => self.1.host_arity(number),
+            Operation::First => None,
         }
     }
 
@@ -217,12 +220,12 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         match operation {
             // The operation ran for the first value. The fault is reported as for a call of it: what it takes, and the number of the other values.
             // A host call's first irritant is its name, so it is reported the same way.
-            Some(Operation::First | Operation::Host(_)) => {
+            Some(named @ (Operation::First | Operation::Host(_))) => {
                 let given = Pair::of(operands).and_then(|cell| Pairs::new(mc).list_len(cell.tail(mc)));
                 Mismatch {
                     operation: None,
                     procedure: first,
-                    expected: first.and_then(|proc| self.procedure_expected_arity(proc)),
+                    expected: self.operation_arity(named).or_else(|| self.procedure_expected_arity(first?)),
                     given: given.and_then(|given| usize::try_from(given).ok()).unwrap_or(0),
                 }
             }

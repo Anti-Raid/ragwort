@@ -842,6 +842,16 @@ impl Runtime {
 /// before they were pushed, and returns a negative value with the failure in the last-error word: `-1`, the refused fault, with
 /// `REFUSED = Fault::ImproperList`, if the last slot is not a proper list, or the status of a fatal error.
 pub fn stack_spread(count: u32) -> i32 {
+    spread(count, None)
+}
+
+/// Unpacks the last of `count` slots as [`stack_spread`] does, for a call of host function `host`. If the function does not take
+/// that many arguments, the failure is `-1` too, with `REFUSED = Fault::Arity`.
+pub fn host_spread(host: u32, count: u32) -> i32 {
+    spread(count, Some(host))
+}
+
+fn spread(count: u32, host: Option<u32>) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| {
@@ -871,6 +881,19 @@ pub fn stack_spread(count: u32) -> i32 {
             }
             let leading = count - 1;
             let total = leading.checked_add(items.len()).ok_or(ERR_OUT_OF_BOUNDS)?;
+            if let Some(host) = host {
+                let number = u16::try_from(host).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+                let declared = crate::compile::hosts().def(number).ok_or(ERR_OUT_OF_BOUNDS)?;
+                if !declared.arity.takes(total) {
+                    let words = segment.item_slots::<slot::u64>(mc).words().get(base..base + leading).ok_or(ERR_OUT_OF_BOUNDS)?;
+                    let mut before = Vec::with_capacity(leading);
+                    for word in words {
+                        before.push(word.get());
+                    }
+                    records::refuse_host_call(number, before, tail_val.to_bits());
+                    return Err(REFUSED_SPREAD);
+                }
+            }
             let needed_end = base.checked_add(total).ok_or(ERR_OUT_OF_BOUNDS)?;
             let used = stacks.used()?;
             if needed_end > segment.len(mc) {
@@ -903,8 +926,8 @@ pub fn stack_spread(count: u32) -> i32 {
     })
 }
 
-/// The status that [`stack_spread`] gives for an improper list: the refused fault's code for `gc_raise_fault`, which raises
-/// the fault in `REFUSED`.
+/// The status that [`stack_spread`] and [`host_spread`] give for a call that cannot happen: the refused fault's code for
+/// `gc_raise_fault`, which raises the fault in `REFUSED`.
 const REFUSED_SPREAD: i32 = -1;
 
 /// Moves to coroutine `co`, which is new or suspended, and returns the byte offset of its top record, which compiled code

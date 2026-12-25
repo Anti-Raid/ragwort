@@ -179,12 +179,18 @@ pub fn host_fault(host: u32, kind: u32) -> u64 {
         let number = u16::try_from(host).map_err(|_| ERR_OUT_OF_BOUNDS)?;
         let declared = crate::compile::hosts().def(number).ok_or(ERR_OUT_OF_BOUNDS)?;
         room(mc, SMALL + declared.name.len())?;
-        let name = Symbols::of_arena(mc).map_err(code)?.intern_str(&Strings::new(mc), declared.name).map_err(code)?;
-        let irritants = Pairs::new(mc).list(&[name.value(mc)]).map_err(code)?;
+        let irritants = Pairs::new(mc).list(&[host_name(mc, number)?]).map_err(code)?;
         let failure = mc.frozen(Failure { fault, operation: Some(Operation::Host(number)) }).map_err(code)?;
         let made = Condition::new(mc, failure, Value::VOID, irritants, Value::FALSE).map_err(code)?;
         Ok(Value::object(mc, made))
     })
+}
+
+/// Returns the symbol that names host function `number`. Fails with [`ERR_OUT_OF_BOUNDS`] if `gc_set_hosts` did not declare it.
+pub(crate) fn host_name<'gc>(mc: &ragwort_common_types::gc::Mutation<'gc>, number: u16) -> Result<Value<'gc>, i32> {
+    let declared = crate::compile::hosts().def(number).ok_or(ERR_OUT_OF_BOUNDS)?;
+    let name = Symbols::of_arena(mc).map_err(code)?.intern_str(&Strings::new(mc), declared.name).map_err(code)?;
+    Ok(name.value(mc))
 }
 
 /// Returns the message of an error object, or void for a fault that the runtime raised.

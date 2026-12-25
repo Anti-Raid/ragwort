@@ -228,8 +228,10 @@ impl Host<'_> {
 ///
 /// ```scheme
 /// (provide log)
-/// (define (log text) (rg/host log text))
+/// (define (log text . more) (rg/host/apply log text more))
 /// ```
+///
+/// `rg/host/apply` takes a list as its last argument and passes its elements as the last arguments of the call.
 ///
 /// See [`HostCall`] for what a function can do.
 #[derive(Clone, Default)]
@@ -263,7 +265,7 @@ impl HostFunctions {
     }
 
     /// Adds the function `run` as `name`, which has at most 4,096 characters. A call with a number of arguments that `arity` does not allow
-    /// does not compile.
+    /// does not compile, or raises `arity` in place of the call if the number is only known when it runs (`rg/host/apply`).
     ///
     /// Compiled code passes the arguments of a function of [`Arity::Exactly`] [`MAX_FLAT_HOST`] or fewer as parameters. It pushes those of
     /// any other one, which makes the calls slower.

@@ -216,6 +216,94 @@ fn a_library_wraps_a_function() {
     assert_eq!(loader.shows("(require host/list) (list (pack 1 2 3) (map pack '(1) '(2) '(3)))"), "((1 2 3) ((1 2 3)))");
 }
 
+/// The compiler knows the elements of a `(list ...)`, and calls the function as `rg/host` does. It leaves a quoted list to the runtime.
+#[test]
+fn the_elements_of_a_list_become_arguments() {
+    let mut loader = loader();
+    let cases = [
+        ("list0", "", ""),
+        ("list1", "", "1"),
+        ("list1", "1", ""),
+        ("list3", "1", "\"two\" 3.5"),
+        ("list3", "1 \"two\" 3.5", ""),
+        ("list8", "1 2", "3 4 5 6 7 8"),
+        ("list9", "", "1 2 3 4 5 6 7 8 9"),
+        ("some", "", "1"),
+        ("some", "1", "2 3"),
+        ("car", "", ""),
+        ("car", "1 2", "3"),
+    ];
+    for (name, leading, rest) in cases {
+        let shown = format!("({})", format!("{leading} {rest}").trim());
+        for list in [format!("'({rest})"), format!("(list {rest})")] {
+            assert_eq!(loader.shows(&format!("(rg/host/apply {name} {leading} {list})")), shown, "{name} {list}");
+            // With a value that is in use after the call, and as a tail call of a procedure.
+            let source = format!("(define (f kept) (let ((got (rg/host/apply {name} {leading} {list}))) (list kept got))) (car (list (f \"kept\")))");
+            assert_eq!(loader.shows(&source), format!("(\"kept\" {shown})"), "{name} {list}");
+            let source = format!("(define (f xs) (rg/host/apply {name} {leading} xs)) (map f (list {list}))");
+            assert_eq!(loader.shows(&source), format!("({shown})"), "{name} {list}");
+        }
+    }
+    loader.add("host/pack", "(require scheme) (provide pack) (define (pack . all) (rg/host/apply some 'packed all))");
+    assert_eq!(loader.shows("(require host/pack) (list (pack) (pack 1) (apply pack '(1 2)))"), "((packed) (packed 1) (packed 1 2))");
+}
+
+#[test]
+fn a_list_of_any_length_becomes_arguments() {
+    let mut loader = loader();
+    let source = "(define (count n) (let loop ((n n) (all '())) (if (= n 0) all (loop (- n 1) (cons n all)))))
+        (define all (count 20000)) (define got (rg/host/apply car 0 all)) (list (length got) (equal? got (cons 0 all)))";
+    assert_eq!(loader.shows(source), "(20001 #t)");
+    // Each element costs work.
+    let source = |list: &str| format!("(define short '(1)) (define long (vector->list (make-vector 100000 1))) (rg/host/apply car {list}) 0");
+    let little = loader.work_after(&source("short"));
+    let much = loader.work_after(&source("long"));
+    assert!(little - much >= 100_000, "{little} {much}");
+    // It is a tail call: a long loop does not grow the stack.
+    let source = "(define (down n) (if (= n 0) 'done (rg/host/apply call/any down (rg/host car (- n 1))))) (down 200000)";
+    assert_eq!(loader.shows(source), "done");
+}
+
+/// The host function does not run, and the error names it.
+#[test]
+fn a_list_of_the_wrong_length_raises() {
+    let mut loader = loader();
+    let cases = [
+        ("list3", "", "()", "expected 3, got 0", "()"),
+        ("list3", "1", "(2)", "expected 3, got 2", "(1 2)"),
+        ("list3", "1 2 3", "(4)", "expected 3, got 4", "(1 2 3 4)"),
+        ("list0", "", "(1)", "expected 0, got 1", "(1)"),
+        ("list9", "", "(1)", "expected 9, got 1", "(1)"),
+        ("some", "", "()", "expected 1 to 3, got 0", "()"),
+        ("some", "1 2", "(3 4)", "expected 1 to 3, got 4", "(1 2 3 4)"),
+        ("bytes/any", "", "()", "expected at least 1, got 0", "()"),
+        ("panics", "", "(1)", "expected 0, got 1", "(1)"),
+    ];
+    for (name, leading, rest, numbers, irritants) in cases {
+        for list in [format!("'{rest}"), rest.replacen('(', "(list ", 1)] {
+            let call = format!("(rg/host/apply {name} {leading} {list})");
+            let report = loader.raises(&call);
+            assert!(report.starts_with(&format!("error: {name}: wrong number of arguments ({numbers})")), "{call}: {report}");
+            let seen = format!(
+                "(define (seen f) (guard (e (#t (list (error-object-kind e) (error-object-who e) (error-object-irritants e)))) (f)))
+                 (list (seen (lambda () {call})) (seen (lambda () (cons 1 {call}))) (guard (e (#t 'here)) {call}))"
+            );
+            let expected = format!("(arity {name} {irritants})");
+            assert_eq!(loader.shows(&seen), format!("({expected} {expected} here)"), "{call}");
+        }
+    }
+    for list in ["5", "'(1 . 2)", "(cons 1 2)"] {
+        for leading in ["", "0"] {
+            let source = format!("(guard (e (#t (error-object-kind e))) (rg/host/apply car {leading} {list}))");
+            assert_eq!(loader.shows(&source), "improper-list", "{source}");
+        }
+    }
+    // An error of another call does not get the name of the last refused one.
+    let source = "(define (kind f) (guard (e (#t (list (error-object-kind e) (error-object-who e)))) (f)))
+        (list (kind (lambda () (rg/host/apply list3 '(1)))) (kind (lambda () (rg/host/apply list3 5))) (kind (lambda () (rg/intr/apply + 5))))";
+    assert_eq!(loader.shows(source), "((arity list3) (improper-list #f) (improper-list #f))");
+}
+
 #[test]
 fn a_call_that_cannot_work_does_not_compile() {
     let mut loader = loader();
@@ -226,6 +314,11 @@ fn a_call_that_cannot_work_does_not_compile() {
     assert_eq!(loader.refuses("(rg/host list3 1)"), "wrong number of arguments (expected 3, got 1)");
     assert_eq!(loader.refuses("(rg/host \"list3\" 1 2 3)"), "bad syntax");
     assert_eq!(loader.refuses("(rg/host)"), "bad syntax");
+    assert_eq!(loader.refuses("(rg/host/apply sned '(1))"), "no host function named sned");
+    assert_eq!(loader.refuses("(rg/host/apply cdr '(1))"), "no host function named cdr");
+    assert_eq!(loader.refuses("(rg/host/apply \"list3\" '(1 2 3))"), "bad syntax");
+    assert_eq!(loader.refuses("(rg/host/apply list3)"), "bad syntax");
+    assert_eq!(loader.refuses("(rg/host/apply)"), "bad syntax");
     let long = loader.refuses(&format!("(rg/host {} 1)", "x".repeat(200_000)));
     assert_eq!(long, format!("no host function named {}...", "x".repeat(100)));
     let mut bare = Loader::bare(HEAP);
