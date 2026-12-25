@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use ragwort_common_types::gc::{Frame, Value};
+use ragwort_common_types::gc::Value;
 
 /// The operands of one intrinsic call. An intrinsic reads them by position. The caller can store
 /// them in a run of frame registers, in a fixed-size array of values, or in a slice.
@@ -16,26 +16,6 @@ pub trait Operands<'gc>: Copy {
     /// Returns the operands from position `start` on, in order.
     fn from(self, start: usize) -> Rest<'gc, Self> {
         Rest { operands: self, next: start, values: PhantomData }
-    }
-}
-
-/// Operands held in `count` consecutive registers of `frame`, starting at register `base`.
-#[derive(Clone, Copy)]
-pub struct Registers<'f, 'gc> {
-    pub frame: Frame<'f, 'gc>,
-    pub base: u8,
-    pub count: u8,
-}
-
-impl<'gc> Operands<'gc> for Registers<'_, 'gc> {
-    #[inline(always)]
-    fn count(self) -> usize {
-        usize::from(self.count)
-    }
-
-    #[inline(always)]
-    fn get(self, position: usize) -> Value<'gc> {
-        self.frame.get(self.base + position as u8)
     }
 }
 

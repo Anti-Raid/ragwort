@@ -132,6 +132,7 @@ pub enum Error {
 impl Error {
     /// Returns the byte range of an unbound-identifier error. For standard Scheme procedures,
     /// `modules::library_of` of `ragwort` gives the library to require.
+    #[cfg(test)]
     pub fn unbound(&self) -> Option<(u32, u32)> {
         match self {
             Error::Expand(error) if error.kind == ExpandErrorKind::Unbound => Some((error.start, error.end)),

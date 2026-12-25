@@ -20,7 +20,7 @@ use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{Vector, Vectors};
 use ragwort_scheme::{Error, Source, load_with};
-use ragwort_compiler::wasm::codegen::ProgramValue;
+use ragwort_compiler::wasm::ProgramValue;
 use ragwort_compiler::wasm::{CompilerOptions, Cp0Passes, Passes};
 
 use crate::calls::{Called, call, link, load, released};

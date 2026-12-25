@@ -155,10 +155,6 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
         })
     }
 
-    pub fn source(&self) -> SyntaxSource<'gc> {
-        self.source
-    }
-
     /// Returns the next datum, or `None` at the end of the text. After an error, every later call returns `None`.
     pub fn read<B: Build<'gc, Node = N>>(&mut self, build: &mut B) -> Result<Option<N>, ReadError> {
         let read = self.read_datum(build);
@@ -585,10 +581,6 @@ impl<'a, 'gc> Reader<'a, 'gc> {
         let reading = Reading::new(mc, symbols, session)?;
         let syntaxes = Syntaxes::new(mc).map_err(|error| ReadError::new(error, 0, 0))?;
         Ok(Self { reading, syntaxes })
-    }
-
-    pub fn source(&self) -> SyntaxSource<'gc> {
-        self.reading.source()
     }
 
     /// Returns the next datum, or `None` at the end of the text. After an error, every later call returns `None`.

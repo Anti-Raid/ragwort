@@ -511,7 +511,7 @@ impl Emitter {
                 code.i64_const(fix(0)).local_set(x0);
                 self.push(code, Fun::RingDriveAfter, &[second, third, x0]);
                 code.i32_const(0).local_set(t0);
-                convention.paths.vector_ref(code, second, t0);
+                convention.paths.vector_item(code, second, t0);
                 code.i64_const(void);
                 convention.control_call(code, Control::CoroutineResume);
             }
@@ -528,7 +528,7 @@ impl Emitter {
                 code.end();
                 self.push(code, Fun::RingDriveAfter, &[x0, x1, x2]);
                 code.local_get(x2).i64_const(1).i64_shr_u().i32_wrap_i64().local_set(t0);
-                convention.paths.vector_ref(code, x0, t0);
+                convention.paths.vector_item(code, x0, t0);
                 code.i64_const(void);
                 convention.control_call(code, Control::CoroutineResume);
             }

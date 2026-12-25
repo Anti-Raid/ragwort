@@ -3,7 +3,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT,
-    EXTERNAL_INDEXED, HOST_CODE_LINK, HOST_CODE_RETURNED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, PAIR, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
+    EXTERNAL_INDEXED, HOST_CODE_LINK, HOST_CODE_RETURNED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
     WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP,
 };
@@ -22,13 +22,9 @@ enum Probe {
     Car,
     Cdr,
     BoxGet,
-    VectorLen,
-    VectorRef,
-    StructRef,
     IsFixnum,
     IsPair,
     IsVector,
-    StructIs,
     BoxSet,
     VectorSet,
     Cons,
@@ -58,17 +54,13 @@ enum Probe {
 }
 
 impl Probe {
-    const ALL: [Probe; 32] = [
+    const ALL: [Probe; 28] = [
         Probe::Car,
         Probe::Cdr,
         Probe::BoxGet,
-        Probe::VectorLen,
-        Probe::VectorRef,
-        Probe::StructRef,
         Probe::IsFixnum,
         Probe::IsPair,
         Probe::IsVector,
-        Probe::StructIs,
         Probe::BoxSet,
         Probe::VectorSet,
         Probe::Cons,
@@ -98,13 +90,9 @@ impl Probe {
             Probe::Car => "car",
             Probe::Cdr => "cdr",
             Probe::BoxGet => "box_get",
-            Probe::VectorLen => "vector_len",
-            Probe::VectorRef => "vector_ref",
-            Probe::StructRef => "struct_ref",
             Probe::IsFixnum => "is_fixnum",
             Probe::IsPair => "is_pair",
             Probe::IsVector => "is_vector",
-            Probe::StructIs => "struct_is",
             Probe::BoxSet => "box_set",
             Probe::VectorSet => "vector_set",
             Probe::Cons => "cons",
@@ -133,9 +121,7 @@ impl Probe {
     fn params(self) -> &'static [ValType] {
         match self {
             Probe::MakeClosure | Probe::MakeClosureWide => &[ValType::I32],
-            Probe::VectorRef | Probe::StructRef => &[ValType::I64, ValType::I32],
             Probe::Cons
-            | Probe::StructIs
             | Probe::BoxSet
             | Probe::CallStringAppend
             | Probe::CallListTail
@@ -150,11 +136,9 @@ impl Probe {
 
     fn results(self) -> &'static [ValType] {
         match self {
-            Probe::VectorLen
-            | Probe::IsFixnum
+            Probe::IsFixnum
             | Probe::IsPair
             | Probe::IsVector
-            | Probe::StructIs
             | Probe::BoxSet
             | Probe::VectorSet => &[ValType::I32],
             _ => &[ValType::I64],
@@ -193,15 +177,14 @@ impl Probe {
             Probe::Car => paths.car(code, 0),
             Probe::Cdr => paths.cdr(code, 0),
             Probe::BoxGet => paths.box_get(code, 0),
-            Probe::VectorLen => paths.vector_len(code, 0),
-            Probe::VectorRef => paths.vector_ref(code, 0, 1),
-            Probe::StructRef => paths.struct_ref(code, 0, 1),
             Probe::IsFixnum => paths.is_fixnum(code, 0),
             Probe::IsPair => paths.is_pair(code, 0),
-            Probe::IsVector => paths.is_vector(code, 0),
-            Probe::StructIs => paths.struct_is(code, 0, 1),
+            Probe::IsVector => paths.is_vector_object(code, 0),
             Probe::BoxSet => paths.box_set(code, 0, 1, barrier),
-            Probe::VectorSet => paths.vector_set(code, 0, 1, 2, barrier),
+            Probe::VectorSet => {
+                paths.store_vector_item(code, 0, 1, 2, barrier);
+                code.i32_const(0);
+            }
             Probe::Cons => paths.cons(code, 0, 1, &[], cons),
             Probe::MakeBox => paths.make_box(code, 0, &[]),
             Probe::MakeWinder => paths.make_winder(code, 0, 1, Some(2), &[]),
@@ -706,11 +689,6 @@ impl Linked {
     /// Values of many kinds, including ones that no fast path accepts.
     fn samples(&mut self) -> Vec<u64> {
         let instance = self.instance();
-        self.samples_with(instance)
-    }
-
-    /// Returns the values of [`Linked::samples`], with `instance` as the struct.
-    fn samples_with(&mut self, instance: u64) -> Vec<u64> {
         let pair = self.cons(fixnum(1), fixnum(2));
         let vector = self.runtime_value::<(i32, i64)>("gc_make_vector", (3, fixnum(5) as i64));
         assert_eq!(self.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (vector, 1, fixnum(9) as i64)), 0);
@@ -753,26 +731,6 @@ fn field_reads_return_what_the_exports_return() {
                 assert_eq!(linked.last_error(), expected_error, "{probe} of {value:#x}");
             }
         }
-        let expected = linked.runtime_call::<i64, i32>("gc_vector_len", value as i64);
-        assert_eq!(linked.probe_call::<i64, i32>("vector_len", value as i64), expected, "vector_len of {value:#x}");
-    }
-}
-
-#[test]
-fn item_reads_check_the_index_as_the_exports_do() {
-    let mut linked = Linked::new();
-    for value in linked.samples() {
-        for index in [0, 1, 2, 3, i32::MAX, -1] {
-            for (probe, export) in [("vector_ref", "gc_vector_ref"), ("struct_ref", "gc_struct_ref")] {
-                let expected = linked.runtime_call::<(i64, i32), i64>(export, (value as i64, index));
-                let expected_error = linked.last_error();
-                let got = linked.probe_call::<(i64, i32), i64>(probe, (value as i64, index));
-                assert_eq!(got, expected, "{probe} of {value:#x} at {index}");
-                if expected as u64 == ERROR_SENTINEL {
-                    assert_eq!(linked.last_error(), expected_error, "{probe} of {value:#x} at {index}");
-                }
-            }
-        }
     }
 }
 
@@ -795,33 +753,6 @@ fn a_new_arena_needs_the_heap_base_loaded_again() {
     linked.start();
     let pair = linked.cons(fixnum(3), fixnum(4));
     assert_eq!(linked.probe_value::<i64>("car", pair as i64) as u64, fixnum(3));
-}
-
-#[test]
-fn a_struct_check_answers_as_the_export_does_for_types_and_subtypes() {
-    let mut linked = Linked::new();
-    let [point, parent, child, other] =
-        linked.struct_types("(struct point (x y z)) (struct shape (x)) (struct circle shape (r)) (struct unrelated ())");
-    let instance = linked.instance_of(point, 3);
-    let mut values = linked.samples_with(instance);
-    let (shape, circle) = (linked.instance_of(parent, 1), linked.instance_of(child, 2));
-    values.extend([shape, circle]);
-    // A reference with a struct type's index but a pair's type number.
-    let forged = child & !(TYPE_MASK << TYPE_SHIFT) | u64::from(PAIR.number) << TYPE_SHIFT;
-    let types = [parent, child, other, circle, forged, fixnum(3), Value::FALSE.to_bits()];
-    for value in values {
-        for ty in types {
-            let expected = linked.runtime_call::<(i64, i64), i32>("gc_struct_is", (value as i64, ty as i64));
-            let expected_error = linked.last_error();
-            let got = linked.probe_call::<(i64, i64), i32>("struct_is", (value as i64, ty as i64));
-            assert_eq!(got, expected, "struct_is {value:#x} {ty:#x}");
-            if expected < 0 {
-                assert_eq!(linked.last_error(), expected_error);
-            }
-        }
-    }
-    assert_eq!(linked.probe_call::<(i64, i64), i32>("struct_is", (circle as i64, parent as i64)), 1);
-    assert_eq!(linked.probe_call::<(i64, i64), i32>("struct_is", (shape as i64, child as i64)), 0);
 }
 
 /// Byte address where a kind module's checks store one result byte per sample.
@@ -958,25 +889,14 @@ fn kind_checks_agree_with_kind_of_on_every_tag() {
 #[test]
 fn the_common_cases_take_the_fast_path() {
     let mut linked = Linked::new();
-    let [ty] = linked.struct_types("(struct point (x))");
     let pair = linked.cons(fixnum(1), fixnum(2));
-    let vector = linked.runtime_value::<(i32, i64)>("gc_make_vector", (3, fixnum(5) as i64));
     let cell = linked.runtime_value::<i64>("gc_make_box", fixnum(4) as i64);
-    let instance = linked.instance_of(ty, 1) as i64;
     let mut statuses = Vec::new();
     linked.fail();
     linked.probe_value::<i64>("car", pair as i64);
     statuses.push(("car", linked.last_error()));
     linked.probe_value::<i64>("box_get", cell);
     statuses.push(("box_get", linked.last_error()));
-    linked.probe_call::<i64, i32>("vector_len", vector);
-    statuses.push(("vector_len", linked.last_error()));
-    linked.probe_value::<(i64, i32)>("vector_ref", (vector, 2));
-    statuses.push(("vector_ref", linked.last_error()));
-    linked.probe_value::<(i64, i32)>("struct_ref", (instance, 0));
-    statuses.push(("struct_ref", linked.last_error()));
-    assert_eq!(linked.probe_call::<(i64, i64), i32>("struct_is", (instance, ty as i64)), 1);
-    statuses.push(("struct_is", linked.last_error()));
     for (probe, status) in statuses {
         assert_ne!(status, 0, "{probe} called the runtime");
     }
@@ -1082,11 +1002,10 @@ fn check_stores(mut linked: Linked) {
             for index in [0, 2, 3, -1] {
                 let args = (value as i64, index, new as i64);
                 let expected = linked.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", args);
-                let expected_error = linked.last_error();
-                assert_eq!(linked.probe_call::<(i64, i32, i64), i32>("vector_set", args), expected, "{value:#x} {index}");
-                if expected < 0 {
-                    assert_eq!(linked.last_error(), expected_error);
-                } else {
+                // The fast path is for a mutable vector and an index inside it only.
+                if expected == 0 {
+                    linked.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (value as i64, index, fixnum(0) as i64));
+                    linked.probe_call::<(i64, i32, i64), i32>("vector_set", args);
                     assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (value as i64, index)) as u64, new);
                 }
             }
@@ -2386,8 +2305,8 @@ fn inline_vectors_and_structs_survive_a_moving_collection() {
     let point = linked.runtime_value::<i64>("gc_car", held);
     let empty = linked.runtime_value::<i64>("gc_cdr", held);
     assert_eq!(linked.runtime_call::<i64, i32>("gc_vector_len", empty), 0);
-    assert_eq!(linked.probe_call::<(i64, i32), i64>("struct_ref", (point, 1)) as u64, fixnum(5));
-    let vector = linked.probe_call::<(i64, i32), i64>("struct_ref", (point, 0));
+    assert_eq!(linked.runtime_call::<(i64, i32), i64>("gc_struct_ref", (point, 1)) as u64, fixnum(5));
+    let vector = linked.runtime_call::<(i64, i32), i64>("gc_struct_ref", (point, 0));
     assert_eq!(linked.runtime_call::<i64, i32>("gc_vector_len", vector), 3);
     assert_eq!(linked.runtime_value::<(i64, i32)>("gc_vector_ref", (vector, 1)) as u64, fixnum(2));
     let seed = linked.runtime_value::<(i64, i32)>("gc_vector_ref", (vector, 0));
@@ -2395,7 +2314,7 @@ fn inline_vectors_and_structs_survive_a_moving_collection() {
     assert_eq!(linked.runtime_value::<i64>("gc_cdr", seed) as u64, fixnum(99));
     // The struct still names its type, and the vector is mutable.
     let named = linked.intrinsic("struct-type", &[point as u64]) as i64;
-    assert_eq!(linked.probe_call::<(i64, i64), i32>("struct_is", (point, named)), 1);
+    assert_eq!(linked.runtime_call::<(i64, i64), i32>("gc_struct_is", (point, named)), 1);
     assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gc_vector_set", (vector, 1, fixnum(3) as i64)), 0);
 }
 

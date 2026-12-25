@@ -105,9 +105,9 @@ The kind and the type number of a value are read from its bits (4.14).
 | --- | --- | --- | --- |
 | `gc_make_vector` | `(len: u32, fill: u64) -> u64` | host | Allocates a mutable vector of `len` slots initialized to `fill`. Spends `len` work units. |
 | `gch_vector` | `(count: u32) -> u64` | host | Makes a mutable vector of the top `count` slots below `Window.sp`, deepest first, and lowers `sp` past them, also on a failure. Fails with `ERR_OUT_OF_BOUNDS`, and pops nothing, if fewer slots are in use. |
-| `gc_vector_len` | `(vec: u64) -> i32` | both | Returns length of a mutable or immutable vector. |
-| `gc_vector_ref` | `(vec: u64, index: u32) -> u64` | both | Reads element `index` of a mutable or immutable vector. |
-| `gc_vector_set` | `(vec: u64, index: u32, val: u64) -> i32` | both | Writes `val` at `index` of a mutable vector (`-ERR_IMMUTABLE` if frozen). |
+| `gc_vector_len` | `(vec: u64) -> i32` | host | Returns length of a mutable or immutable vector. |
+| `gc_vector_ref` | `(vec: u64, index: u32) -> u64` | host | Reads element `index` of a mutable or immutable vector. |
+| `gc_vector_set` | `(vec: u64, index: u32, val: u64) -> i32` | host | Writes `val` at `index` of a mutable vector (`-ERR_IMMUTABLE` if frozen). |
 | `gc_vector_freeze` | `(vec: u64) -> u64` | host (optional) | Returns an immutable snapshot of `vec`. Spends `len` work units. |
 
 ### 5.8 Bytevectors
@@ -170,8 +170,8 @@ Backed by `ragwort_common_core::structs::Structs`.
 
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
-| `gc_struct_is` | `(inst: u64, ty: u64) -> i32` | compiled code | Returns `1` if `inst` is an instance of `ty` or any subtype of `ty`, `0` otherwise (including when `inst` is not a struct). Fails with `-ERR_TYPE` if `ty` is not a `StructType`. |
-| `gc_struct_ref` | `(inst: u64, index: u32) -> u64` | compiled code | Reads field `index` of `inst`. |
+| `gc_struct_is` | `(inst: u64, ty: u64) -> i32` | host | Returns `1` if `inst` is an instance of `ty` or any subtype of `ty`, `0` otherwise (including when `inst` is not a struct). Fails with `-ERR_TYPE` if `ty` is not a `StructType`. |
+| `gc_struct_ref` | `(inst: u64, index: u32) -> u64` | host | Reads field `index` of `inst`. |
 
 ### 5.14 Records, Winders, Continuations & Control
 

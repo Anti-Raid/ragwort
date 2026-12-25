@@ -116,10 +116,6 @@ impl<'a, 'gc> Nums<'a, 'gc> {
 }
 
 impl<'a, 'gc> Nums<'a, 'gc, Unmetered> {
-    /// Returns the arena as a host whose work is not counted against the allowance. See [`Unmetered`].
-    pub fn unmetered(mc: &'a Mutation<'gc>) -> Self {
-        Self { mc, meter: PhantomData }
-    }
 }
 
 impl<'a, 'gc, M: Meter> Nums<'a, 'gc, M> {

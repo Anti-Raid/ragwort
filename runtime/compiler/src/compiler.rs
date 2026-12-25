@@ -28,7 +28,7 @@ pub trait RuntimeAccess {
     fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault>;
 
     /// Returns the program vector of the form that made `procedure`, or `None` if it has none. The constants of the inline
-    /// template of `procedure` are items of it, where [`compile_form`] put them after the form's own constants.
+    /// template of `procedure` are items of it, where `compile_form` put them after the form's own constants.
     fn program_of<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>>;
 }
 

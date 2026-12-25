@@ -3,17 +3,9 @@
 
 use std::fmt;
 
-use ragwort_common_types::gc::WINDOW;
-
-use crate::Fault;
-
 #[cfg(test)]
 #[path = "tests/arity.rs"]
 mod tests;
-
-/// The maximum number of arguments a call can pass directly in registers; arguments and the
-/// subsequent frame link occupy the remainder of the frame window.
-pub const MAX_ARGS: usize = WINDOW - 2;
 
 /// Describes the expected number of arguments for a procedure, intrinsic, request, or host function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,23 +115,9 @@ impl Shape {
         ExpectedArity::OneOf { counts, at_least }
     }
 
-    /// Sentinel encoded arity for a zero-clause `case-lambda` that accepts no argument count.
-    pub const NONE: i64 = i64::MIN;
-
     /// Encoded arity of an intrinsic that takes an even number of arguments. Only intrinsic tables use it. [`Shape::of`]
     /// reads it as any number of arguments, so code that does not check for it accepts more counts, never fewer.
     pub const EVEN: i64 = OPTIONAL | 1 << 32 | 1 << 33;
-
-    /// Calculates the count of required parameters and the total number of fixed register parameters
-    /// before the rest argument list.
-    #[inline]
-    pub fn counts(self) -> Result<(u8, u8), Fault> {
-        let fixed = u8::try_from(self.required + self.optional)
-            .ok()
-            .filter(|&count| usize::from(count) + usize::from(self.rest) <= MAX_ARGS)
-            .ok_or(Fault::Malformed)?;
-        Ok((self.required as u8, fixed))
-    }
 
     /// Encodes this parameter shape as an `i64` arity representation stored in compiled procedures. Without optional parameters, it follows Chez Scheme encoding: `n >= 0` for exactly `n` arguments, and `-(n + 1)` for at least `n` arguments with a rest list. With optional parameters, required and optional counts (16 bits each) and the rest flag are tagged with the high `OPTIONAL` bit, ensuring calls take the general arity-checking path. Returns `None` if counts exceed 16 bits.
     pub fn encode(self) -> Option<i64> {

@@ -139,11 +139,6 @@ impl Builder {
         self.forms.len()
     }
 
-    /// Returns whether no form was added.
-    pub fn is_empty(&self) -> bool {
-        self.forms.is_empty()
-    }
-
     /// Returns the bytes of the code of the forms added so far, which the builder holds outside the arena until it finishes.
     pub fn code_bytes(&self) -> usize {
         self.code.len()
@@ -165,6 +160,7 @@ impl Builder {
     /// Adds `program` as the next form, whose `init` is exported as `init`. Returns the form and its constants, as
     /// [`super::Compiled::constants`]. A compile that fails leaves the builder as it was. Fails with [`CompileError::TooLarge`] if
     /// the forms together call more intrinsics than a module has room for.
+    #[cfg(test)]
     pub fn add<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, init: &str) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
         self.add_with_hosts(mc, program, &Needs::of(mc, program)?, &ir::Origins::default(), init, HostImports { hosts: &[], only_used: false })
     }

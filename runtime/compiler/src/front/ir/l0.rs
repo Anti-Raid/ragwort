@@ -71,20 +71,12 @@ impl<'id, 'gc> Bodies<'id, 'gc> for Formal<'id> {
     }
 }
 
-/// A call whose callee names a module variable or an import. See the [module docs](self).
+/// A call whose callee names an import. See the [module docs](self).
 #[derive(Clone, Copy)]
 pub struct Call<'id, 'gc> {
     /// The [`Node::App`] of the call.
     pub at: Id<'id>,
-    pub callee: Callee<'gc>,
-}
-
-/// What the callee of a [`Call`] names.
-#[derive(Clone, Copy)]
-pub enum Callee<'gc> {
-    /// A variable of the module being compiled, by slot.
-    Variable(u32),
-    Import(Import<'gc>),
+    pub callee: Import<'gc>,
 }
 
 /// A lambda's function record.

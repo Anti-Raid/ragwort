@@ -27,9 +27,7 @@
 //! }
 //! ```
 
-use ragwort_common_types::gc::{Mutation, Value};
-
-use ragwort_common_core::Fuel;
+use ragwort_common_types::gc::Value;
 
 use crate::Intrinsic;
 
@@ -50,20 +48,14 @@ pub enum Known<'v, 'gc> {
 
 /// A call as a rule sees it.
 pub struct Simplify<'v, 'gc> {
-    mc: &'v Mutation<'gc>,
     callee: Intrinsic,
     args: &'v [Known<'v, 'gc>],
-    fuel: &'v mut Fuel,
 }
 
 impl<'v, 'gc> Simplify<'v, 'gc> {
-    /// Returns the view of a call of `callee` with the arguments `args`. A rule may spend `fuel` on work such as joining strings.
-    pub fn new(mc: &'v Mutation<'gc>, callee: Intrinsic, args: &'v [Known<'v, 'gc>], fuel: &'v mut Fuel) -> Self {
-        Simplify { mc, callee, args, fuel }
-    }
-
-    pub fn mc(&self) -> &'v Mutation<'gc> {
-        self.mc
+    /// Returns the view of a call of `callee` with the arguments `args`.
+    pub fn new(callee: Intrinsic, args: &'v [Known<'v, 'gc>]) -> Self {
+        Simplify { callee, args }
     }
 
     /// Returns the operation that is called.
@@ -98,11 +90,6 @@ impl<'v, 'gc> Simplify<'v, 'gc> {
     pub fn made_by(&self, index: usize, maker: Intrinsic) -> bool {
         matches!(self.arg(index), Known::Made { callee, .. } if callee == maker)
     }
-
-    /// Returns the fuel that the rule may spend.
-    pub fn fuel(&mut self) -> &mut Fuel {
-        self.fuel
-    }
 }
 
 /// One part of a [`Rewrite`].
@@ -134,13 +121,6 @@ impl<'gc> Rewrite<'gc> {
     pub fn to_constant(value: Value<'gc>) -> Self {
         let mut rewrite = Rewrite::new();
         rewrite.constant(value);
-        rewrite
-    }
-
-    /// Returns a rewrite to argument `index` of the call.
-    pub fn to_arg(index: usize) -> Self {
-        let mut rewrite = Rewrite::new();
-        rewrite.arg(index);
         rewrite
     }
 

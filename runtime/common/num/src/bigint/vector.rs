@@ -50,18 +50,6 @@ impl RWDigits<'_> {
         carry
     }
 
-    /// Computes `z -= x` in place and returns the borrow out of `z`.
-    pub fn subtract_and_return_borrow(mut self, x: Digits<'_>) -> Digit {
-        let mut borrow = 0;
-        for i in 0..self.len() {
-            if i >= x.len() && borrow == 0 {
-                break;
-            }
-            borrow = self.put(i, self.at(i).sub_borrow(x.get(i), borrow));
-        }
-        borrow
-    }
-
     /// Computes `z += digit` in place and returns the carry.
     pub fn add_digit(self, digit: Digit) -> Digit {
         self.add_and_return_carry(Digits::of_mut(&mut [digit]))
@@ -85,30 +73,6 @@ impl RWDigits<'_> {
         }
         debug_assert_eq!(borrow, 0, "subtract_one needs x >= 1");
         self.offset(x.len()).clear();
-    }
-
-    /// Computes `z = x + y` for signed operands and returns whether `z` is negative. `z` needs one more digit than the longer
-    /// of `x` and `y`.
-    pub fn add_signed(mut self, x: Digits<'_>, x_negative: bool, y: Digits<'_>, y_negative: bool) -> bool {
-        if x_negative == y_negative {
-            self.reborrow().add(x, y);
-            return x_negative && !self.read().is_zero();
-        }
-        match x.compare(y) {
-            Ordering::Less => {
-                self.reborrow().subtract(y, x);
-                y_negative
-            }
-            _ => {
-                self.reborrow().subtract(x, y);
-                x_negative && !self.read().is_zero()
-            }
-        }
-    }
-
-    /// Computes `z = x - y` for signed operands, with the conventions of [`RWDigits::add_signed`].
-    pub fn subtract_signed(self, x: Digits<'_>, x_negative: bool, y: Digits<'_>, y_negative: bool) -> bool {
-        self.add_signed(x, x_negative, y, !y_negative)
     }
 
     /// Computes `z = x << shift`. `z` needs `x.len() + shift / DIGIT_BITS + 1` digits.

@@ -161,11 +161,7 @@ impl<'gc> Order<'gc> {
     /// compile by strongly connected components of their reads, callees first, and in source order within a component.
     fn finish(&mut self, mc: &Mutation<'gc>, expander: &mut Expander<'_, 'gc>, load: &mut Load) -> Result<(), Error> {
         load.file = None;
-        let mut cores = Vec::with_capacity(self.held.len());
-        for held in &self.held {
-            cores.push(held.form.core());
-        }
-        expander.builder().settle(cores);
+        expander.builder().settle();
         let components = self.components(mc)?;
         let mut held: Vec<Option<Held<'gc>>> = std::mem::take(&mut self.held).into_iter().map(Some).collect();
         for component in components {

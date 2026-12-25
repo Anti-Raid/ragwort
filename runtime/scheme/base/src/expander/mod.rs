@@ -99,8 +99,6 @@ pub enum ExpandErrorKind {
     /// Run-time code refers to a binding that exists only during expansion: a `define-for-syntax` variable, or a name that the
     /// module requires only `for-syntax`.
     ForSyntax,
-    /// A list is where an expression goes, and it does not start with the name of a form. Reported by a language that writes a call with a form.
-    NotAForm,
     /// An `rg/intr` or a form that applies it names something that is not an intrinsic available to the code.
     UnknownIntrinsic,
     /// An `rg/host` names a function that the host does not have.
@@ -178,7 +176,6 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::MacroOutOfFuel => "macro transformer ran out of fuel",
             ExpandErrorKind::Phase => "macro transformer references runtime variable",
             ExpandErrorKind::ForSyntax => "for-syntax binding used in runtime code",
-            ExpandErrorKind::NotAForm => "list does not start with a form name",
             ExpandErrorKind::UnknownIntrinsic => "unknown intrinsic",
             ExpandErrorKind::UnknownHost { name } => return write!(formatter, "no host function named {name}"),
             ExpandErrorKind::NoSpread => "request cannot be spread: use apply",

@@ -63,8 +63,8 @@ use ragwort_common_types::vector::AnyVector;
 use crate::front::hash::{HashMap, HashSet};
 use crate::front::ir::l0::{self, Call, Clause, Id, L0, Node};
 use crate::front::ir::{Origins, Supply};
-use crate::front::module::{Binding, Import, Unit};
-use crate::front::{CaseLambda, CompileError, Core, GlobalError, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Var};
+use crate::front::module::{Import, Unit};
+use crate::front::{CaseLambda, CompileError, Core, Lambda, OptionalLambda, Place, Position, Prim, SlotOp, Var};
 
 /// The tasks that [`lower`] runs between two checks of the room for its table.
 const TASKS_PER_CHECK: usize = 1024;
@@ -130,7 +130,7 @@ pub(crate) fn lower<'id, 'gc>(
                     if let Some(import) = pass.imported(core)
                         && matches!(pass.tree[id], Node::Quote(_))
                     {
-                        pass.imported.push(Call { at: id, callee: l0::Callee::Import(import) });
+                        pass.imported.push(Call { at: id, callee: import });
                     }
                     vals.push(id);
                 }
@@ -278,10 +278,6 @@ fn jump<'gc>(label: Var, span: SyntaxSpan<'gc>) -> CompileError {
     CompileError::Jump { label, start: span.start(), end: span.end() }
 }
 
-fn global_error(kind: GlobalError, span: SyntaxSpan<'_>) -> CompileError {
-    CompileError::Global { kind, start: span.start(), end: span.end() }
-}
-
 struct Lower<'t, 'id, 'gc> {
     mc: &'t Mutation<'gc>,
     /// Root expression, scanned lazily once if lowering needs to allocate fresh IDs.
@@ -389,32 +385,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                 all(args, then);
             }
             Core::Import(import) => return self.import_node(*import).map(Some),
-            Core::Global(name, span) => {
-                let node = match self.global(*name, *span)? {
-                    Binding::Slot(slot) => {
-                        let unit = self.unit.expect("a name is bound in a module");
-                        match unit.constant(slot) {
-                            Some(value) => Node::Quote(value),
-                            None => return Ok(Some(self.read_node(unit.place(slot)))),
-                        }
-                    }
-                    Binding::Import(import) => self.import_node(import).map_err(|error| match error {
-                        CompileError::Import(unusable) => global_error(GlobalError::Import(unusable), *span),
-                        other => other,
-                    })?,
-                };
-                return Ok(Some(node));
-            }
-            Core::SetGlobal(name, value, span) => {
-                let assignable = match self.global(*name, *span)? {
-                    Binding::Slot(slot) => self.unit.is_some_and(|unit| unit.assign(slot)),
-                    Binding::Import(_) => false,
-                };
-                if !assignable {
-                    return Err(global_error(GlobalError::Immutable, *span));
-                }
-                then.push(Task::Expr(value));
-            }
             Core::OptionalLambda(lambda) => {
                 if !self.lambdas.insert(lambda.id) {
                     return Err(CompileError::SameLambda(lambda.id));
@@ -599,18 +569,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
             }
             Core::Intrinsic(prim, args, _) => Node::Intrinsic(*prim, self.tree.list(last(vals, args.len()))),
             Core::ApplyIntrinsic(prim, args, _) => Node::ApplyIntrinsic(*prim, self.tree.list(last(vals, args.len()))),
-            Core::SetGlobal(name, ..) => {
-                let (Some(unit), Some(Binding::Slot(slot))) = (self.unit, self.unit.and_then(|unit| unit.binding(*name))) else { unreachable!("an assigned name is a variable of the module") };
-                let Place::Slot { slot, checked } = unit.place(slot) else { unreachable!("a module variable has a slot") };
-                let op = if checked {
-                    SlotOp::StoreChecked
-                } else {
-                    SlotOp::Store
-                };
-                let value = last(vals, 1);
-                Node::Intrinsic(Prim::Slot(op, slot), self.tree.list(value))
-            }
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => unreachable!("leaves are lowered as they're reached"),
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) => unreachable!("leaves are lowered as they're reached"),
             Core::OptionalLambda(_) | Core::CaseLambda(_) => unreachable!("optional lambdas and case lambdas have tasks of their own"),
             Core::Loop(..) | Core::Block(..) | Core::Break(..) | Core::Continue(..) | Core::Receive(..) => unreachable!("loops, blocks, jumps and receives have tasks of their own"),
         })
@@ -853,20 +812,10 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         import_node(self.mc, self.tree, import)
     }
 
-
-    /// Resolves module-level binding `name`, returning an unbound error at `span` if missing.
-    fn global(&self, name: Value<'gc>, span: SyntaxSpan<'gc>) -> Result<Binding<'gc>, CompileError> {
-        self.unit.and_then(|unit| unit.binding(name)).ok_or_else(|| global_error(GlobalError::Unbound, span))
-    }
-
     /// Returns the import that `core` reads, if it reads one.
     fn imported(&self, core: &Core<'gc>) -> Option<Import<'gc>> {
         match core {
             Core::Import(import) => Some(*import),
-            Core::Global(name, span) => match self.global(*name, *span).ok()? {
-                Binding::Import(import) => Some(import),
-                Binding::Slot(_) => None,
-            },
             _ => None,
         }
     }
@@ -915,20 +864,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         self.tree.add(Node::Lambda(fun))
     }
 
-    fn read_node(&mut self, place: Place) -> Node<'id, 'gc> {
-        match place {
-            Place::Local(var) => Node::Ref(var),
-            Place::Slot { slot, checked } => {
-                let op = if checked {
-                    SlotOp::LoadChecked
-                } else {
-                    SlotOp::Load
-                };
-                Node::Intrinsic(Prim::Slot(op, slot), self.tree.list([]))
-            }
-        }
-    }
-
     /// Scans the whole expression once. The scan finds the highest variable number and lambda ID in use, so that fresh ones do not collide.
     fn scan(&mut self) {
         if self.scanned {
@@ -939,7 +874,7 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
         let mut todo = vec![self.root];
         while let Some(core) = todo.pop() {
             match core {
-                Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => {}
+                Core::Quote(_) | Core::Ref(_) | Core::Import(_) => {}
                 Core::Continue(_, values, _) => todo.extend(values),
                 Core::Loop(label, binds, body) => {
                     vars = vars.max(label.0.saturating_add(1));
@@ -964,7 +899,6 @@ impl<'id, 'gc> Lower<'_, 'id, 'gc> {
                     vars = vars.max(guard.var.0.saturating_add(1));
                     todo.extend([&guard.body, &guard.handler]);
                 }
-                Core::SetGlobal(_, value, _) => todo.push(value),
                 Core::If(test, then, other) => todo.extend([&**test, &**then, &**other]),
                 Core::Switch(index, arms, other) => {
                     todo.push(index);

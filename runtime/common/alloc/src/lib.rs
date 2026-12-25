@@ -1,7 +1,7 @@
-//! Boxes and vectors for data that is all freed at once, such as the trees that a compiler builds for one form.
+//! Vectors for data that is all freed at once, such as the trees that a compiler builds for one form.
 //!
 //! With the `bumpalo` feature, they are allocated in an [`Arena`], and their memory is freed when the arena is dropped.
-//! Without the feature, they are the standard box and vector, and an arena holds nothing. Code that uses them is the same either way.
+//! Without the feature, they are standard vectors, and an arena holds nothing. Code that uses them is the same either way.
 
 #[cfg(test)]
 #[path = "tests/lib.rs"]
@@ -10,9 +10,9 @@ mod tests;
 use std::fmt;
 #[cfg(not(feature = "bumpalo"))]
 use std::marker::PhantomData;
-use std::ops::{Deref, DerefMut, RangeBounds};
+use std::ops::{Deref, DerefMut};
 
-/// An arena that [`Box`]es and [`Vec`]s are allocated in.
+/// An arena that [`Vec`]s are allocated in.
 #[derive(Default)]
 pub struct Arena {
     #[cfg(feature = "bumpalo")]
@@ -22,11 +22,6 @@ pub struct Arena {
 impl Arena {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Moves `value` into a box in the arena.
-    pub fn boxed<T>(&self, value: T) -> Box<'_, T> {
-        Box::new_in(value, self)
     }
 
     /// Returns an empty vector in the arena.
@@ -65,79 +60,6 @@ impl fmt::Debug for Arena {
     }
 }
 
-/// An owned `T` that is allocated in an arena.
-pub struct Box<'a, T> {
-    #[cfg(feature = "bumpalo")]
-    inner: bumpalo::boxed::Box<'a, T>,
-    #[cfg(not(feature = "bumpalo"))]
-    inner: std::boxed::Box<T>,
-    /// Ties the box to `'a` and makes it invariant in `T`, as the `bumpalo` box is.
-    #[cfg(not(feature = "bumpalo"))]
-    arena: PhantomData<&'a mut T>,
-}
-
-impl<'a, T> Box<'a, T> {
-    pub fn new_in(value: T, arena: &'a Arena) -> Self {
-        #[cfg(feature = "bumpalo")]
-        let boxed = Box { inner: bumpalo::boxed::Box::new_in(value, &arena.bump) };
-        #[cfg(not(feature = "bumpalo"))]
-        let boxed = {
-            let _ = arena;
-            Box { inner: std::boxed::Box::new(value), arena: PhantomData }
-        };
-        boxed
-    }
-
-    /// Moves the `T` out of the box and returns it.
-    pub fn into_inner(boxed: Self) -> T {
-        #[cfg(feature = "bumpalo")]
-        let value = bumpalo::boxed::Box::into_inner(boxed.inner);
-        #[cfg(not(feature = "bumpalo"))]
-        let value = *boxed.inner;
-        value
-    }
-}
-
-impl<T> Deref for Box<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.inner
-    }
-}
-
-impl<T> DerefMut for Box<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.inner
-    }
-}
-
-impl<T> AsRef<T> for Box<'_, T> {
-    fn as_ref(&self) -> &T {
-        self
-    }
-}
-
-impl<T> AsMut<T> for Box<'_, T> {
-    fn as_mut(&mut self) -> &mut T {
-        self
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for Box<'_, T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (**self).fmt(formatter)
-    }
-}
-
-impl<T: PartialEq> PartialEq for Box<'_, T> {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl<T: Eq> Eq for Box<'_, T> {}
-
 /// A growable vector that is allocated in an arena.
 pub struct Vec<'a, T> {
     #[cfg(feature = "bumpalo")]
@@ -175,68 +97,16 @@ impl<'a, T> Vec<'a, T> {
         &self.inner
     }
 
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.inner
-    }
-
     pub fn push(&mut self, value: T) {
         self.inner.push(value);
-    }
-
-    pub fn pop(&mut self) -> Option<T> {
-        self.inner.pop()
-    }
-
-    pub fn insert(&mut self, at: usize, value: T) {
-        self.inner.insert(at, value);
     }
 
     pub fn remove(&mut self, at: usize) -> T {
         self.inner.remove(at)
     }
 
-    pub fn swap_remove(&mut self, at: usize) -> T {
-        self.inner.swap_remove(at)
-    }
-
     pub fn truncate(&mut self, len: usize) {
         self.inner.truncate(len);
-    }
-
-    pub fn clear(&mut self) {
-        self.inner.clear();
-    }
-
-    pub fn reserve(&mut self, more: usize) {
-        self.inner.reserve(more);
-    }
-
-    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
-        self.inner.retain(keep);
-    }
-
-    pub fn drain(&mut self, range: impl RangeBounds<usize>) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator + '_ {
-        self.inner.drain(range)
-    }
-
-    /// Removes the elements from index `at` onward and returns them in a new vector.
-    pub fn split_off(&mut self, at: usize) -> Self {
-        Vec {
-            inner: self.inner.split_off(at),
-            #[cfg(not(feature = "bumpalo"))]
-            arena: PhantomData,
-        }
-    }
-}
-
-impl<T: Clone> Vec<'_, T> {
-    pub fn extend_from_slice(&mut self, xs: &[T]) {
-        self.inner.extend_from_slice(xs);
-    }
-
-    /// Resizes the vector to `len` elements. If the vector grows, the new elements are copies of `value`.
-    pub fn resize(&mut self, len: usize, value: T) {
-        self.inner.resize(len, value);
     }
 }
 

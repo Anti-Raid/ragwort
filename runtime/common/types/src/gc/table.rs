@@ -495,6 +495,7 @@ impl<'gc, K: for<'a> Kind<Entry<'a> = (Value<'a>, Value<'a>)>> Table<'gc, K> {
     }
 }
 
+#[cfg(test)]
 impl<'gc, U: Object> Table<'gc, WeakObjects<U>> {
     /// Adds `object` to an identity table, unless the table already holds it.
     pub fn insert_eq(self, mc: &Mutation<'gc>, object: Gc<'gc, U>) -> Result<(), OutOfMemory> {

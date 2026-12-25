@@ -43,49 +43,13 @@ impl Intrinsic {
         self.def().rule
     }
 
-    /// See [`Def::is_pure_foldable`](crate::Def::is_pure_foldable).
-    pub fn is_pure_foldable(self) -> bool {
-        self.def().is_pure_foldable()
-    }
-
-    /// See [`Def::is_discardable`](crate::Def::is_discardable).
-    pub fn is_discardable(self) -> bool {
-        self.def().is_discardable()
-    }
-
-    /// See [`Def::is_reorderable`](crate::Def::is_reorderable).
-    pub fn is_reorderable(self) -> bool {
-        self.def().is_reorderable()
-    }
-
-    /// See [`Def::is_always_truthy`](crate::Def::is_always_truthy).
-    pub fn is_always_truthy(self) -> bool {
-        self.def().is_always_truthy()
-    }
-
     /// See [`Def::is_compiler_only`](crate::Def::is_compiler_only).
     pub fn is_compiler_only(self) -> bool {
         self.def().is_compiler_only()
     }
 
-    /// See [`Def::is_dynamic`](crate::Def::is_dynamic).
-    pub fn is_dynamic(self) -> bool {
-        self.def().is_dynamic()
-    }
-
-    /// See [`Def::is_stable`](crate::Def::is_stable).
-    pub fn is_stable(self) -> bool {
-        self.def().is_stable()
-    }
-
     /// See [`Def::is_commutative_binary`](crate::Def::is_commutative_binary).
     pub fn is_commutative_binary(self) -> bool {
         self.def().is_commutative_binary()
-    }
-
-    /// See [`Def::is_direct`](crate::Def::is_direct).
-    #[inline(always)]
-    pub fn is_direct(self) -> bool {
-        self.def().is_direct()
     }
 }

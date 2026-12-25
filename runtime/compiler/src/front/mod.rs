@@ -1,16 +1,16 @@
 //! Shared compiler front end. Language front ends construct [`Core`] forms, which this module lowers
-//! to [`L0`](ir::l0) for a [`Compiler`] to compile.
+//! to `L0` for a [`Compiler`] to compile.
 //!
 //! - [`Core`]: Surface AST produced by language front ends, prior to name resolution.
 //! - [`module`]: Incremental module construction via [`ModuleBuilder`](module::ModuleBuilder).
 //! - `lower`: Lowers [`Core`] to `L0`, resolving names, imports, and loops while leaving optional
 //!   parameters intact.
 //! - `params`: Desugars optional parameters into plain `L0`.
-//! - [`template`]: Inline templates that the compiler makes and integrates, and that interfaces store.
-//! - [`ir`]: The `L0` IR table, origin names, and source site metadata.
+//! - `template`: Inline templates that the compiler makes and integrates, and that interfaces store.
+//! - `ir`: The `L0` IR table, origin names, and source site metadata.
 
-pub mod hash;
-pub mod ir;
+pub(crate) mod hash;
+pub(crate) mod ir;
 mod lower;
 mod machine_op;
 pub mod module;
@@ -18,7 +18,7 @@ mod params;
 mod request;
 pub mod steps;
 pub mod structs;
-pub mod template;
+pub(crate) mod template;
 
 use std::fmt;
 
@@ -133,32 +133,32 @@ impl Prim {
         }
     }
 
-    /// Returns whether the result of a call can be dropped with the call. See [`Intrinsic::is_discardable`].
+    /// Returns whether the result of a call can be dropped with the call. See [`Traits::DISCARD`](ragwort_common_core::Traits::DISCARD).
     pub fn is_discardable(self) -> bool {
         self.traits().contains(Traits::DISCARD)
     }
 
-    /// Returns whether calls can run in another order. See [`Intrinsic::is_reorderable`].
+    /// Returns whether calls can run in another order. See [`Traits::is_reorderable`](ragwort_common_core::Traits::is_reorderable).
     pub fn is_reorderable(self) -> bool {
         self.traits().is_reorderable()
     }
 
-    /// Returns whether a call with constant arguments can run at compile time. See [`Intrinsic::is_pure_foldable`].
+    /// Returns whether a call with constant arguments can run at compile time. See [`Traits::FOLD`](ragwort_common_core::Traits::FOLD).
     pub fn is_pure_foldable(self) -> bool {
         self.traits().contains(Traits::FOLD)
     }
 
-    /// Returns whether a second call with the same arguments gives the same result. See [`Intrinsic::is_stable`].
+    /// Returns whether a second call with the same arguments gives the same result. See [`Traits::is_stable`](ragwort_common_core::Traits::is_stable).
     pub fn is_stable(self) -> bool {
         self.traits().is_stable()
     }
 
-    /// Returns whether a call reads or changes the state of the running task. See [`Intrinsic::is_dynamic`].
+    /// Returns whether a call reads or changes the state of the running task. See [`Traits::DYNAMIC`](ragwort_common_core::Traits::DYNAMIC).
     pub fn is_dynamic(self) -> bool {
         self.traits().contains(Traits::DYNAMIC)
     }
 
-    /// Returns whether the result is never false. See [`Intrinsic::is_always_truthy`].
+    /// Returns whether the result is never false. See [`Traits::TRUTHY`](ragwort_common_core::Traits::TRUTHY).
     pub fn is_always_truthy(self) -> bool {
         self.traits().contains(Traits::TRUTHY)
     }
@@ -205,6 +205,18 @@ impl Callable {
         Callable { hosts }
     }
 
+    /// Returns the declaration of host call `index`, numbered across the libraries in order.
+    pub fn def(self, index: u16) -> Option<&'static HostDef> {
+        let mut rest = usize::from(index);
+        for library in self.hosts {
+            if let Some(def) = library.get(rest) {
+                return Some(def);
+            }
+            rest -= library.len();
+        }
+        None
+    }
+
     /// Returns the host call named `name` as a primitive, if a library declares one. The first library that declares the name wins.
     pub fn find(self, name: &str) -> Option<Prim> {
         let mut index = 0usize;
@@ -230,44 +242,6 @@ impl Callable {
                     return Some(def.name);
                 }
             }
-        }
-        None
-    }
-
-    /// Returns the names of the host calls, numbered across the libraries in order.
-    pub fn names(self) -> Vec<&'static str> {
-        let mut names = Vec::new();
-        for library in self.hosts {
-            for def in library.iter() {
-                names.push(def.name);
-            }
-        }
-        names
-    }
-
-    /// Returns whether the host calls start with ones named `names`, in that order. Code compiled against `names` then runs here:
-    /// it numbers its host calls by position.
-    pub fn starts_with<S: AsRef<str>>(self, names: &[S]) -> bool {
-        let own = self.names();
-        if own.len() < names.len() {
-            return false;
-        }
-        for (position, name) in names.iter().enumerate() {
-            if own[position] != name.as_ref() {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Returns the declaration of host call `index`, numbered across the libraries in order.
-    pub fn def(self, index: u16) -> Option<&'static HostDef> {
-        let mut rest = usize::from(index);
-        for library in self.hosts {
-            if let Some(def) = library.get(rest) {
-                return Some(def);
-            }
-            rest -= library.len();
         }
         None
     }
@@ -414,11 +388,6 @@ pub enum Core<'gc> {
     ApplyIntrinsic(Prim, Vec<Core<'gc>>, Option<Position<'gc>>),
     /// Lambda with optional parameters, lowered to a plain lambda.
     OptionalLambda(OptionalLambda<'gc>),
-    /// Reference to a module-level variable or import by symbol, with source span for unbound errors.
-    /// Resolved during lowering so front ends only distinguish locals from globals.
-    Global(Value<'gc>, SyntaxSpan<'gc>),
-    /// Assignment to a module variable by symbol, paired with the new value and the name's source span.
-    SetGlobal(Value<'gc>, Box<Core<'gc>>, SyntaxSpan<'gc>),
     /// Structured loop that repeats its body until exited by a matching [`Core::Break`], evaluating to the break value.
     ///
     /// The `Var` is a unique label (never bound elsewhere or read via [`Core::Ref`]) targeted by [`Core::Break`]
@@ -466,7 +435,7 @@ pub enum Core<'gc> {
 impl Core<'_> {
     fn is_leaf(&self) -> bool {
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => true,
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) => true,
             Core::Continue(_, values, _) => values.is_empty(),
             _ => false,
         }
@@ -480,7 +449,7 @@ impl Core<'_> {
             }
         }
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => {}
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) => {}
             Core::Continue(_, values, _) => values.iter_mut().for_each(|value| take(value, out)),
             Core::Loop(_, binds, body) => {
                 binds.iter_mut().for_each(|(_, init)| take(init, out));
@@ -510,7 +479,6 @@ impl Core<'_> {
                 take(function, out);
                 args.iter_mut().for_each(|arg| take(arg, out));
             }
-            Core::SetGlobal(_, value, _) => take(value, out),
             Core::Lambda(lambda) => take(&mut lambda.body, out),
             Core::CaseLambda(case) => case.clauses.iter_mut().for_each(|clause| take(&mut clause.body, out)),
             Core::OptionalLambda(lambda) => {
@@ -523,10 +491,10 @@ impl Core<'_> {
 }
 
 impl<'gc> Core<'gc> {
-    /// Pushes all direct child expressions of `self` (including leaves) onto `out`. See [`Core::assigned_names`].
+    /// Pushes all direct child expressions of `self` (including leaves) onto `out`.
     pub(crate) fn parts<'c>(&'c self, out: &mut std::vec::Vec<&'c Self>) {
         match self {
-            Core::Quote(_) | Core::Ref(_) | Core::Import(_) | Core::Global(..) => {}
+            Core::Quote(_) | Core::Ref(_) | Core::Import(_) => {}
             Core::Continue(_, values, _) => out.extend(values.iter()),
             Core::Loop(_, binds, body) => {
                 out.extend(binds.iter().map(|(_, init)| init));
@@ -545,7 +513,7 @@ impl<'gc> Core<'gc> {
                 out.extend(binds.iter().map(|(_, init)| init));
                 out.push(body);
             }
-            Core::Set(_, value) | Core::SetGlobal(_, value, _) => out.push(value),
+            Core::Set(_, value) => out.push(value),
             Core::App(function, args, _) => {
                 out.push(function);
                 out.extend(args.iter());
@@ -557,17 +525,6 @@ impl<'gc> Core<'gc> {
                 out.push(&lambda.body);
             }
             Core::Intrinsic(_, args, _) | Core::ApplyIntrinsic(_, args, _) => out.extend(args.iter()),
-        }
-    }
-
-    /// Collects all module variable names assigned via [`Core::SetGlobal`] within `self`.
-    pub(crate) fn assigned_names(&self, out: &mut std::vec::Vec<Value<'gc>>) {
-        let mut todo = vec![self];
-        while let Some(core) = todo.pop() {
-            if let Core::SetGlobal(name, ..) = core {
-                out.push(*name);
-            }
-            core.parts(&mut todo);
         }
     }
 }
@@ -600,18 +557,10 @@ pub enum CompileError {
     Arity { prim: Prim, expected: ragwort_common_core::ExpectedArity, got: usize },
     /// The number of constants in the compilation unit exceeded the 2^32 indexable limit.
     TooManyConstants,
-    /// Attempted to access a variable slot not present in the target module.
-    UnknownSlot(u32),
     /// An import is referenced where it cannot be used as a value.
     Import(module::Unusable),
     /// A host call has the name of an earlier host call. See [`Callable::clash`].
     HostName(&'static str),
-    /// The back end has no compiler yet, such as wasm until its compiler exists.
-    NoCompiler,
-    /// The back end cannot compile this construct yet. The text names it.
-    NotYet(&'static str),
-    /// A module-level name is used incorrectly. The name is at bytes `start..end` of its source.
-    Global { kind: GlobalError, start: u32, end: u32 },
     /// Invalid [`Core::Break`] or [`Core::Continue`] at bytes `start..end`: missing enclosing label in the
     /// same procedure, jump in value position, or `Continue` targeting a block. See [`Core::Loop`].
     Jump { label: Var, start: u32, end: u32 },
@@ -627,27 +576,6 @@ pub enum CompileError {
     /// The compiler's tables for one form do not fit in what is left of the arena's budget. See [`Mutation::fits`]. Also used when
     /// a count of the compiled code, such as its functions or instructions, does not fit in 32 bits.
     TooLarge,
-}
-
-/// Error kind for a [`Core::Global`] or [`Core::SetGlobal`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlobalError {
-    /// Name is neither defined nor imported by the module.
-    Unbound,
-    /// Attempted assignment to an immutable binding (an import or a struct binding).
-    Immutable,
-    /// Import cannot be used as a runtime value.
-    Import(module::Unusable),
-}
-
-impl CompileError {
-    /// Returns the starting byte offset of the error in source, if available.
-    pub fn start(&self) -> Option<u32> {
-        match self {
-            CompileError::Global { start, .. } | CompileError::Jump { start, .. } | CompileError::ContinueCount { start, .. } => Some(*start),
-            _ => None,
-        }
-    }
 }
 
 impl From<OutOfMemory> for CompileError {
@@ -676,12 +604,7 @@ impl fmt::Display for CompileError {
         match self {
             Self::Import(module::Unusable::Uninitialized) => write!(formatter, "imported binding not yet initialized"),
             Self::Import(module::Unusable::MatchOnly) => write!(formatter, "struct constructor not provided by module"),
-            Self::Global { kind: GlobalError::Unbound, .. } => write!(formatter, "undefined identifier"),
-            Self::Global { kind: GlobalError::Immutable, .. } => write!(formatter, "cannot assign to immutable binding"),
-            Self::Global { kind: GlobalError::Import(unusable), .. } => Self::Import(*unusable).fmt(formatter),
             Self::HostName(name) => write!(formatter, "host call {name} has the name of another host call"),
-            Self::NoCompiler => formatter.write_str("this back end cannot compile yet"),
-            Self::NotYet(construct) => write!(formatter, "this back end cannot compile {construct} yet"),
             Self::Unbound(var) => write!(formatter, "unbound variable {}", var.0),
             Self::Rebound(var) => write!(formatter, "variable {} bound more than once", var.0),
             Self::SameLambda(id) => write!(formatter, "lambda {id} appears more than once"),
@@ -697,7 +620,6 @@ impl fmt::Display for CompileError {
             Self::Arity { prim: Prim::Taken, expected, got } => write!(formatter, "wrong number of arguments to taken ({expected}, got {got})"),
             Self::Arity { prim: Prim::Slot(_, slot), expected, got } => write!(formatter, "wrong number of arguments to module variable {slot} ({expected}, got {got})"),
             Self::TooManyConstants => write!(formatter, "too many constants (exceeds 2^32)"),
-            Self::UnknownSlot(slot) => write!(formatter, "module variable {slot} does not exist"),
             Self::Unexpanded => write!(formatter, "internal error: a back end got optional parameters that were not expanded"),
             Self::InvalidIrFound(problem) => write!(formatter, "internal error: invalid IR ({problem})"),
             Self::OutOfMemory => write!(formatter, "out of memory"),
@@ -724,8 +646,6 @@ pub struct Lowered<'id, 'gc> {
 pub struct Compiled<'gc> {
     /// Zero-argument thunk that executes the form.
     pub thunk: Value<'gc>,
-    /// Pre-built closures stored into module slots as `(slot, closure)` pairs; later entries override earlier ones.
-    pub stored: Vec<(u32, Value<'gc>)>,
     /// The templates of the procedures that the form stores in the variables of [`Unit::templates`](module::Unit::templates).
     pub templates: Vec<Made>,
 }
@@ -752,10 +672,8 @@ pub fn lower_form<'id, 'gc>(
     params::run(tree, root, &mut supply)?;
     let mut imports = hash::HashMap::default();
     for read in &imported {
-        if let ir::l0::Callee::Import(import) = read.callee
-            && let ir::l0::Node::Quote(value) = tree[read.at]
-        {
-            imports.insert(value.to_bits(), import);
+        if let ir::l0::Node::Quote(value) = tree[read.at] {
+            imports.insert(value.to_bits(), read.callee);
         }
     }
     Ok((root, supply, imports))
@@ -769,14 +687,14 @@ pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &
 /// Lowers and compiles `core` with `compiler` and optional module context `unit`.
 ///
 /// With `unit`, resolves module bindings and struct calls, and returns any inline
-/// template and pre-built closure for a defined procedure.
+/// template for a defined procedure.
 pub(crate) fn compile_in<'gc>(
     mc: &Mutation<'gc>,
     module: Option<Gc<'gc, Module>>,
     core: &Core<'gc>,
     unit: Option<&module::Unit<'_, 'gc>>,
     compiler: &Compiler<'_>,
-) -> Result<(Value<'gc>, Vec<module::Defined<'gc>>), CompileError> {
+) -> Result<(Value<'gc>, Vec<module::Defined>), CompileError> {
     let mut names = ir::Origins::default();
     let slots = module.and_then(|module| AnyVector::of(module.names(mc)));
     // Initial capacity hint for small forms.
@@ -785,8 +703,7 @@ pub(crate) fn compile_in<'gc>(
         let compiled = compiler.compile(mc, Lowered { tree, root, supply, imports }, &mut names, unit)?;
         let mut defined = Vec::with_capacity(compiled.templates.len());
         for Made { slot, inline, whole } in compiled.templates {
-            let closure = compiled.stored.iter().rev().find(|&&(stored, _)| stored == slot).map(|&(_, closure)| closure);
-            defined.push(module::Defined { slot, inline, whole, closure });
+            defined.push(module::Defined { slot, inline, whole });
         }
         Ok((compiled.thunk, defined))
     })

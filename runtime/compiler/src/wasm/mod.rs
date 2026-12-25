@@ -5,7 +5,7 @@
 //! call, and the callee returns by a tail call into the resume function that the record names. So the Wasm stack never
 //! grows with the depth of the program, and a switch, a capture or a pause is a plain return to the host or a tail call.
 //!
-//! [`Convention`] emits the parts of that protocol, and [`support`] emits the module of support functions that every
+//! [`Convention`] emits the parts of that protocol, and `support` emits the module of support functions that every
 //! runtime instantiates once.
 
 use ragwort_common_core::Fault;
@@ -21,11 +21,13 @@ use wasm_encoder::{
     RefType, TableType, TypeSection, ValType,
 };
 
-pub mod codegen;
-pub mod support;
+pub(crate) mod codegen;
+pub use codegen::ProgramValue;
+mod support;
+pub use support::SupportModule;
 
 // The settings of the passes, for the callers of `codegen::compile_form`.
-pub use crate::passes::{CompilerOptions, Cp0Passes, Passes, Pipeline};
+pub use crate::passes::{CompilerOptions, Cp0Passes, Passes};
 
 /// Reads the runtime that the tests run: the shipped asset, or the one that `RAGWORT_TEST_RUNTIME` names, such as the stress
 /// build that `scripts/build-wasm-gc.sh --stress` writes.
@@ -660,6 +662,7 @@ impl Convention {
     }
 
     /// Raises `value-count` if `value` stands for several values, where one is read.
+    #[cfg(test)]
     pub fn one_value(&self, code: &mut InstructionSink<'_>, value: u32) {
         code.local_get(value).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
         self.raise_fault(code, Fault::ValueCount);

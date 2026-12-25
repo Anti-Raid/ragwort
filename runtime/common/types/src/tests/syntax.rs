@@ -51,7 +51,7 @@ fn syntax_graph_survives_collection_and_compaction() {
         let vector = Vectors::new(mc).vector(vector_node.datum(mc)).unwrap();
         assert!(!vector.is_mutable());
         let list = Syntax::of(vector.get(mc, 0).unwrap()).unwrap();
-        let pair = Pairs::new(mc).pair(list.datum(mc)).unwrap();
+        let pair = crate::pair::Pair::of(list.datum(mc)).unwrap();
         assert_eq!(pair.list_len(mc), None);
         let a = Syntax::of(pair.head(mc)).unwrap();
         let b = Syntax::of(pair.tail(mc)).unwrap();

@@ -1,4 +1,4 @@
-//! A growable array in the arena. It is a head object that holds the length and a reference to an array of `S`.
+//! A growable array in the arena, for tests that keep many values. It is a head object that holds the length and a reference to an array of `S`.
 //! Growing replaces the array. The slots past the length hold the zero word. The zero word reads as fixnum 0, as no object, or as the word
 //! 0, so those slots keep no object alive.
 
@@ -7,10 +7,6 @@ use std::marker::PhantomData;
 use crate::gc::raw::Raw;
 use crate::gc::slot::{self, Item, Role};
 use crate::gc::{Desc, Field, Gc, Items, Mutation, Object, OutOfMemory, Slots, Value};
-
-#[cfg(test)]
-#[path = "tests/vec.rs"]
-mod tests;
 
 /// The head object of a [`GcVec`].
 pub struct VecHead<S>(PhantomData<fn() -> S>);
@@ -50,12 +46,6 @@ impl<'gc, S: Item> GcVec<'gc, S> {
         Ok(Self { head: mc.alloc::<VecHead<S>, 2>([0, 0])? })
     }
 
-    pub fn with_capacity(mc: &Mutation<'gc>, capacity: usize) -> Result<Self, OutOfMemory> {
-        let vector = Self::new(mc)?;
-        vector.reserve(mc, capacity)?;
-        Ok(vector)
-    }
-
     /// Returns the vector whose head is `head`.
     pub fn of(head: Gc<'gc, VecHead<S>>) -> Self {
         Self { head }
@@ -75,20 +65,6 @@ impl<'gc, S: Item> GcVec<'gc, S> {
 
     pub fn len(self, mc: &Mutation<'gc>) -> usize {
         self.parts(mc).map_or(0, |(_, len)| len)
-    }
-
-    pub fn is_empty(self, mc: &Mutation<'gc>) -> bool {
-        self.len(mc) == 0
-    }
-
-    pub fn capacity(self, mc: &Mutation<'gc>) -> usize {
-        self.parts(mc).map_or(0, |(slots, _)| slots.len())
-    }
-
-    /// Returns the slots up to the length, for bulk reads and writes.
-    pub fn items(self, mc: &Mutation<'gc>) -> Option<Slots<'gc, S>> {
-        let (slots, len) = self.parts(mc)?;
-        slots.slice(0..len)
     }
 
     #[inline]
@@ -121,7 +97,7 @@ impl<'gc, S: Item> GcVec<'gc, S> {
         }
         let doubled = (capacity * 2).max(4);
         let slots = if doubled > needed {
-            mc.optional(|| mc.alloc_items::<VecSlots<S>, 0>([], doubled, Value::from_bits(0))).ok()
+            mc.heap.m.budget.optional(|| mc.alloc_items::<VecSlots<S>, 0>([], doubled, Value::from_bits(0))).ok()
         } else {
             None
         };
@@ -145,14 +121,6 @@ impl<'gc, S: Item> GcVec<'gc, S> {
         Ok(())
     }
 
-    pub fn pop(self, mc: &Mutation<'gc>) -> Option<S::Out<'gc>> {
-        let (slots, len) = self.parts(mc)?;
-        let last = len.checked_sub(1)?;
-        let value = slots.get(last);
-        self.truncate(mc, last);
-        Some(value)
-    }
-
     pub fn truncate(self, mc: &Mutation<'gc>, len: usize) {
         let Some((_, old)) = self.parts(mc) else { return };
         let len = len.min(old);
@@ -161,10 +129,6 @@ impl<'gc, S: Item> GcVec<'gc, S> {
             gone.fill(mc, 0);
         }
         self.head.set(mc, VecHead::LEN, len as u64);
-    }
-
-    pub fn clear(self, mc: &Mutation<'gc>) {
-        self.truncate(mc, 0);
     }
 
     /// Returns an iterator over the items. Each item is read when the iterator reaches it.

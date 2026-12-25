@@ -1,8 +1,7 @@
 use std::fmt;
 
 use ragwort_common_types::Error;
-use ragwort_common_types::gc::{Mutation, OutOfMemory};
-use ragwort_common_types::syntax::{SyntaxLocation, SyntaxSource};
+use ragwort_common_types::gc::OutOfMemory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -78,11 +77,6 @@ pub struct ReadError {
 impl ReadError {
     pub(crate) fn new(kind: impl Into<ErrorKind>, start: usize, end: usize) -> Self {
         Self { kind: kind.into(), start: start as u32, end: end as u32 }
-    }
-
-    /// Returns the line and column in `source` where the error starts.
-    pub fn location<'gc>(&self, mc: &Mutation<'gc>, source: SyntaxSource<'gc>) -> Option<SyntaxLocation> {
-        source.location(mc, self.start)
     }
 }
 

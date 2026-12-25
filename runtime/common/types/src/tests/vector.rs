@@ -101,7 +101,6 @@ fn immutable_vectors_can_be_read_but_not_written() {
         let any = h.vector(v).unwrap();
         assert!(!any.is_mutable() && h.mutable(v).is_none(), "vector-set! can't reach it");
         assert_eq!((any.len(mc), any.get(mc, 3), any.get(mc, 4)), (4, Some(fix(3)), None));
-        assert_eq!(any.value(mc), v);
         let empty = h.vector(h.immutable_from_slice(&[]).unwrap().value(mc)).unwrap();
         assert!(empty.is_empty(mc) && empty.get(mc, 0).is_none());
     });

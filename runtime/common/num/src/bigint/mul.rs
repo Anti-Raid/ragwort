@@ -59,10 +59,3 @@ impl RWDigits<'_> {
         self.multiply_schoolbook(x, y);
     }
 }
-
-impl Digits<'_> {
-    /// Returns the cost of [`RWDigits::multiply`], in digit operations.
-    pub fn multiply_cost(self, y: Digits<'_>) -> u64 {
-        self.normalize().len() as u64 * y.normalize().len() as u64
-    }
-}

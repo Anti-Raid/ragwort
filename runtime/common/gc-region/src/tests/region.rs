@@ -25,6 +25,6 @@ fn views_share_the_words() {
 }
 
 #[test]
-fn an_empty_region_is_empty() {
-    assert!(Region::new(0).is_some_and(|region| region.is_empty()));
+fn an_empty_region_has_no_words() {
+    assert!(Region::new(0).is_some_and(|region| region.words().is_empty()));
 }

@@ -97,18 +97,6 @@ impl<'a> Packed<'a> {
         }
     }
 
-    /// Returns whether every byte is ASCII.
-    pub(crate) fn is_ascii(self) -> bool {
-        self.byte_words().fold(0, |seen, word| seen | word) & HIGH == 0
-    }
-
-    /// Returns the bytes as little-endian words of eight bytes. The last word holds the remaining bytes, zero-extended.
-    #[inline]
-    pub(crate) fn byte_words(self) -> impl Iterator<Item = u64> + Clone + 'a {
-        let n = self.len;
-        (0..n.div_ceil(8)).map(move |index| self.word_at(index, (n - 8 * index).min(8)))
-    }
-
     /// Returns eight of the bytes as a little-endian word, starting at byte `at`. All eight must be bytes of the string.
     #[inline]
     pub(crate) fn bytes_at(self, at: usize) -> u64 {
@@ -342,15 +330,6 @@ impl<'a> Units<'a> {
                 Units::Packed(Packed::new(std::slice::from_ref(cell), inline.len()))
             }
             units => units,
-        }
-    }
-
-    /// Returns whether every byte is ASCII.
-    pub fn is_ascii(self) -> bool {
-        match self {
-            Self::Slice(bytes) => bytes.is_ascii(),
-            Self::Packed(packed) => packed.is_ascii(),
-            Self::Inline(inline) => inline.word & HIGH == 0,
         }
     }
 

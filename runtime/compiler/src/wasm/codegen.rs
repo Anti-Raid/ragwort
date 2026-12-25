@@ -6,7 +6,7 @@
 //! the entries in the table.
 //!
 //! A function that makes no continuation call also gets a native variant, which a known caller runs with a plain Wasm
-//! `call` (see `known`). What this round cannot compile fails with [`CompileError::NotYet`].
+//! `call` (see `known`). Code that breaks an invariant of the compiler fails with [`CompileError::InvalidIrFound`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,7 +36,7 @@ mod known;
 mod locals;
 
 use flow::{Flow, Resume};
-pub use builder::{Builder, Linked, LinkedForm};
+pub use builder::Builder;
 
 #[cfg(test)]
 #[path = "tests/codegen.rs"]
@@ -492,12 +492,13 @@ struct HostImports {
     only_used: bool,
 }
 
-/// Compiles `program` to a module. Fails with [`CompileError::NotYet`] if it uses what this round cannot compile.
+/// Compiles `program` to a module.
+#[cfg(test)]
 pub fn compile<'gc>(mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Compiled<'gc>, CompileError> {
     compile_with_hosts(mc, program, &ir::Origins::default(), &[])
 }
 
-/// Compiles `program` as [`compile`] does, with the host functions `hosts` that it may call.
+/// Compiles `program` to a module of its own, with the host functions `hosts` that it may call.
 fn compile_with_hosts<'gc>(
     mc: &Mutation<'gc>,
     program: &l5::Program<'_, 'gc>,
@@ -572,8 +573,7 @@ impl Prefix {
 }
 
 /// Compiles `form` through the passes of `pipeline` and the code generator. Its thunk is the program value of the module ([`Compiled::to_value`]); it stores no
-/// procedures, and its templates are those of the shared passes. Fails with [`CompileError::NotYet`] if the form uses
-/// what this round cannot compile.
+/// procedures, and its templates are those of the shared passes.
 ///
 /// With `into`, the form goes into that module as its next form, and the program value holds the module's code cell in place
 /// of bytes. The value's `root` counts from that module's table base. If the module has no room for the form's imports, it is
@@ -635,7 +635,7 @@ pub fn compile_form<'id, 'gc>(
         Some(cell) => compiled.to_shared_value(mc, cell)?,
         None => compiled.to_value(mc)?,
     };
-    Ok(crate::front::Compiled { thunk, stored: Vec::new(), templates })
+    Ok(crate::front::Compiled { thunk, templates })
 }
 
 impl<'gc> Compiled<'gc> {
@@ -673,7 +673,7 @@ impl<'gc> Compiled<'gc> {
     }
 }
 
-/// The parts of a program value that [`Compiled::to_value`] made, as they are in the arena: the module's bytes and the
+/// The parts of a program value that `Compiled::to_value` made, as they are in the arena: the module's bytes and the
 /// constants' values, which the loader puts into the program vector as they are.
 #[derive(Clone, Copy)]
 pub struct ProgramValue<'gc> {
@@ -683,7 +683,7 @@ pub struct ProgramValue<'gc> {
     pub root: u32,
     pub slots: u32,
     pub cells: u32,
-    /// As [`Compiled::init`].
+    /// As `Compiled::init`.
     pub init: Option<u32>,
 }
 
@@ -794,7 +794,7 @@ pub(super) fn is_listed(function: &l5::Function<'_, '_>) -> bool {
     function.rest.is_some() || function.params.len() > PARAMS_MAX as usize
 }
 
-/// Fails with [`CompileError::NotYet`] if `function` uses what this round cannot compile.
+/// Fails with [`CompileError::InvalidIrFound`] if `function` uses an operation where it cannot stand.
 fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
     for block in function.blocks.iter() {
         for inst in block.insts.iter() {
@@ -825,7 +825,7 @@ fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
     Ok(())
 }
 
-/// Fails with [`CompileError::NotYet`] if `prim` is an operation that this round cannot compile.
+/// Fails with [`CompileError::InvalidIrFound`] if `prim` cannot stand where it is used.
 fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError> {
     match prim {
         Prim::Values => {

@@ -50,7 +50,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     pub fn run_core(&mut self, core: &Core<'gc>, expr: Stx, at: Stx) -> Result<Value<'gc>, ExpandError> {
         let thunk = ragwort_compiler::front::compile(self.mc, None, core, self.module.compiler()).map_err(|error| match error {
             // The transformer refers to a variable of the surrounding code, which does not exist yet.
-            CompileError::Unbound(_) | CompileError::UnknownSlot(_) | CompileError::Global { .. } => self.error(ExpandErrorKind::Phase, expr),
+            CompileError::Unbound(_) => self.error(ExpandErrorKind::Phase, expr),
             CompileError::OutOfMemory => self.error(OutOfMemory, at),
             _ => self.error(ExpandErrorKind::Transformer, at),
         })?;

@@ -26,10 +26,10 @@ use ragwort_common_core::structs::Structs;
 use ragwort_common_core::PrinterDef;
 use ragwort_common_intrinsics::Intrinsic;
 
-use crate::front::structs::{self, Call, Declared, Member};
+use crate::front::structs::{Call, Member};
 use crate::front::template::Inline;
 use crate::Compiler;
-use crate::front::{Callable, CompileError, Core, GlobalError, Place, Prim, Var, compile_in};
+use crate::front::{Callable, CompileError, Core, Place, Prim, Var, compile_in};
 use ragwort_common_core::printer::Printers;
 use ragwort_common_core::module::Modules;
 
@@ -144,15 +144,6 @@ pub fn interface<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, Module>) -> Option<&'g
 pub trait Resolver<'gc> {
     /// Resolves module `name` imported by `from`. The target module must have already executed so that its immutable exports are fully initialized; circular dependencies return `None`.
     fn resolve(&mut self, mc: &Mutation<'gc>, name: &str, from: Value<'gc>) -> Option<Gc<'gc, Module>>;
-}
-
-/// A dummy [`Resolver`] that resolves no modules, suitable for standalone modules with no dependencies.
-pub struct NoModules;
-
-impl<'gc> Resolver<'gc> for NoModules {
-    fn resolve(&mut self, _: &Mutation<'gc>, _: &str, _: Value<'gc>) -> Option<Gc<'gc, Module>> {
-        None
-    }
 }
 
 /// A compiled module and its sequence of top-level zero-argument initialization thunks, which must be executed in order before the module can be resolved by downstream modules.
@@ -338,18 +329,6 @@ impl<'gc> Imports<'gc> {
         Some(Self(imports))
     }
 
-    /// Filters imports to retain only those matching `names`, returning an error identifying the first unrecognized name if any are missing.
-    pub fn only(self, names: &[String]) -> Result<Self, String> {
-        self.has(names)?;
-        Ok(Self(self.0.into_iter().filter(|(name, _)| names.contains(name)).collect()))
-    }
-
-    /// Filters imports to exclude `names`, returning an error identifying the first unrecognized name if any specified name was not present.
-    pub fn except(self, names: &[String]) -> Result<Self, String> {
-        self.has(names)?;
-        Ok(Self(self.0.into_iter().filter(|(name, _)| !names.contains(name)).collect()))
-    }
-
     pub fn prefix(self, prefix: &str) -> Self {
         Self(self.0.into_iter().map(|(name, import)| (format!("{prefix}{name}"), import)).collect())
     }
@@ -366,24 +345,6 @@ impl<'gc> Imports<'gc> {
             None => (name, import),
         });
         Self(renamed.collect())
-    }
-
-    /// Renames imported bindings according to `renames`, returning an error identifying the first missing original name if any cannot be found.
-    pub fn rename(self, renames: &[(String, String)]) -> Result<Self, String> {
-        let olds: Vec<String> = renames.iter().map(|(old, _)| old.clone()).collect();
-        self.has(&olds)?;
-        let renamed = self.0.into_iter().map(|(name, import)| match renames.iter().find(|(old, _)| *old == name) {
-            Some((_, new)) => (new.clone(), import),
-            None => (name, import),
-        });
-        Ok(Self(renamed.collect()))
-    }
-
-    fn has(&self, names: &[String]) -> Result<(), String> {
-        match names.iter().find(|name| !self.0.iter().any(|(imported, _)| imported == *name)) {
-            Some(missing) => Err(missing.clone()),
-            None => Ok(()),
-        }
     }
 }
 
@@ -500,10 +461,6 @@ pub enum ModuleError {
     NotDefined,
     /// Attempted to mutate an immutable definition, such as a struct type descriptor.
     Immutable,
-    /// A required module could not be found.
-    Resolve,
-    /// Requested identifier is not exported by the required module.
-    NotProvided,
     /// Supertype in a struct declaration cannot be extended.
     Supertype,
     /// Struct type could not be created (e.g. too many fields).
@@ -593,119 +550,6 @@ impl<'gc> Form<'gc> {
     }
 }
 
-/// Top-level form referencing module bindings by name via [`Core::Global`], resolved by the compiler.
-///
-/// Build a module from items either all at once via [`Description::build`], or incrementally on a
-/// [`ModuleBuilder`] (required when mixing forms from multiple front ends):
-///
-/// ```text
-/// for each form:  builder.declare(mc, resolver, index, &item)
-/// builder.provide_items(mc)
-/// builder.start(mc)
-/// builder.settle(the expressions of all items)   // optional; enables frozen-table folding
-/// for each form:  builder.compile_item(mc, index, item)
-/// builder.finish(mc)
-/// ```
-pub enum Item<'gc> {
-    /// Variable definition `(name_symbol, name_span, value)`.
-    Define(Value<'gc>, SyntaxSpan<'gc>, Core<'gc>),
-    /// Struct type declaration defining its type descriptor, constructors, predicate, accessors, and mutators.
-    Struct(structs::Form<'gc>),
-    /// Enum declaration (see [Enums](structs#enums)).
-    Enum(structs::Enum<'gc>),
-    /// Top-level expression evaluated for its effects.
-    Expr(Core<'gc>),
-    /// Module imports.
-    Require(Vec<Require<'gc>>),
-    /// Module exports (may reference names defined by later forms).
-    Provide(Vec<Provide<'gc>>),
-}
-
-impl<'gc> Item<'gc> {
-    /// Returns the item's expression, or `None` for declarations without a `Core` body.
-    pub fn core(&self) -> Option<&Core<'gc>> {
-        match self {
-            Item::Define(_, _, core) | Item::Expr(core) => Some(core),
-            Item::Struct(_) | Item::Enum(_) | Item::Require(_) | Item::Provide(_) => None,
-        }
-    }
-}
-
-/// One entry of [`Item::Require`].
-pub struct Require<'gc> {
-    pub spec: RequireSpec<SyntaxSpan<'gc>>,
-    pub span: SyntaxSpan<'gc>,
-}
-
-/// One entry of [`Item::Provide`], each carrying its source `span`.
-#[derive(Clone)]
-pub enum Provide<'gc> {
-    /// Exports module binding `name` under public name `external`.
-    Variable { name: Value<'gc>, external: String, span: SyntaxSpan<'gc> },
-    /// Exports all non-private variables and macros defined by the module.
-    AllDefined(SyntaxSpan<'gc>),
-    /// Exports all non-private variables defined by the module (excluding macros).
-    AllVariables(SyntaxSpan<'gc>),
-    /// Re-exports all bindings imported from `module` under their local names.
-    AllFrom { module: String, span: SyntaxSpan<'gc> },
-    /// Exports all bindings of struct `name` (omitting constructors and exporting match-only if `constructors` is false).
-    Struct { name: Value<'gc>, constructors: bool, span: SyntaxSpan<'gc> },
-    /// Exports all bindings of enum `name` and its variants.
-    Enum { name: Value<'gc>, span: SyntaxSpan<'gc> },
-}
-
-/// Self-contained module description lowered from top-level [`Item`]s; see [`Description::build`].
-pub struct Description<'gc> {
-    /// Module name symbol.
-    pub name: Symbol<'gc>,
-    /// Allocator used for local variables and lambda IDs in `items`.
-    pub locals: Locals<'gc>,
-    pub items: Vec<Item<'gc>>,
-}
-
-/// An error from [`Description::build`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuildError<'gc> {
-    /// A definition, struct declaration, `require` or `provide` is invalid. The span covers the name at fault.
-    Declare(ModuleError, SyntaxSpan<'gc>),
-    Compile(CompileError),
-}
-
-impl From<CompileError> for BuildError<'_> {
-    fn from(error: CompileError) -> Self {
-        Self::Compile(error)
-    }
-}
-
-impl<'gc> From<(ModuleError, SyntaxSpan<'gc>)> for BuildError<'gc> {
-    fn from((error, span): (ModuleError, SyntaxSpan<'gc>)) -> Self {
-        Self::Declare(error, span)
-    }
-}
-
-impl<'gc> Description<'gc> {
-    /// Compiles all items into a [`Loaded`] module and ordered initialization thunks.
-    pub fn build(self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, compiler: &Compiler<'_>) -> Result<Loaded<'gc>, BuildError<'gc>> {
-        let mut builder = ModuleBuilder::new(mc, self.name, compiler);
-        builder.locals = self.locals;
-        fn index(position: usize) -> Result<u32, CompileError> {
-            u32::try_from(position).map_err(|_| CompileError::OutOfMemory)
-        }
-        for (i, item) in self.items.iter().enumerate() {
-            builder.declare(mc, resolver, index(i)?, item)?;
-        }
-        builder.provide_items(mc)?;
-        builder.start(mc).map_err(CompileError::from)?;
-        builder.settle(self.items.iter().filter_map(Item::core));
-        let mut thunks = Vec::with_capacity(self.items.len());
-        for (i, item) in self.items.into_iter().enumerate() {
-            thunks.extend(builder.compile_item(mc, index(i)?, item)?);
-        }
-        let module = builder.finish(mc).map_err(CompileError::from)?;
-        Ok(Loaded { module, thunks, warnings: Vec::new() })
-    }
-}
-
 /// Per-form compilation context used during lowering to resolve module bindings and struct procedures.
 pub struct Unit<'b, 'gc> {
     builder: &'b ModuleBuilder<'b, 'gc>,
@@ -713,8 +557,6 @@ pub struct Unit<'b, 'gc> {
     defining: Option<u32>,
     /// The variables whose procedures get templates, if the form stores a lambda in them.
     templates: Vec<u32>,
-    /// Slots assigned via [`Core::SetGlobal`] in this form, merged into the builder after compilation.
-    assigned: RefCell<Vec<u32>>,
     /// Frozen constant tables defined by this form, merged into the builder after compilation.
     frozen: RefCell<Vec<(u32, FrozenTable<'gc>)>>,
     /// The template nodes that the module's forms expanded for calls of its own procedures so far, this form's included, merged
@@ -737,11 +579,6 @@ impl<'b, 'gc> Unit<'b, 'gc> {
     /// Returns the symbol name of local variable `var`, if named.
     pub(crate) fn local_name(&self, var: Var) -> Option<Value<'gc>> {
         self.builder.locals.name(var)
-    }
-
-    /// Returns the module-level binding of `name`: a local slot or an import.
-    pub(crate) fn binding(&self, name: Value<'gc>) -> Option<Binding<'gc>> {
-        self.builder.binding(name)
     }
 
     /// Returns the compile-time constant for `slot` if initialized before this form (e.g. a struct type or unit variant).
@@ -806,24 +643,10 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         self.own_nodes.set(nodes);
     }
 
-    /// Returns the procedure that the template of variable `slot` was made from, if it was made at compile time.
-    pub fn own_procedure(&self, slot: u32) -> Option<Value<'gc>> {
-        self.builder.own_inlines.get(&slot).copied().flatten()
-    }
-
     /// Returns whether `value` is a procedure that a template of the module was made from. Only a guarded integration compares a
     /// procedure with one (see [`Own::guarded`]).
     pub fn is_own_procedure(&self, value: Value<'gc>) -> bool {
         self.builder.own_inlines.values().any(|&procedure| procedure == Some(value))
-    }
-
-    /// Records that the form assigns variable `slot`. Returns `false` if the variable is immutable.
-    pub(crate) fn assign(&self, slot: u32) -> bool {
-        let assignable = self.builder.assignable(slot);
-        if assignable {
-            self.assigned.borrow_mut().push(slot);
-        }
-        assignable
     }
 
     /// Returns the variables whose procedures get templates, if the form stores a lambda in them.
@@ -906,10 +729,6 @@ pub struct ModuleBuilder<'b, 'gc> {
     units: HashMap<u32, Value<'gc>>,
     /// Maps enum type slots to their variant slots in declaration order.
     enums: HashMap<u32, Vec<u32>>,
-    /// Declared struct/enum items keyed by form index, removed when compiled.
-    declared: HashMap<u32, Declared>,
-    /// Pending exports from declared [`Item::Provide`]s, applied by [`ModuleBuilder::provide_items`].
-    provides: Vec<Provide<'gc>>,
     /// Suppressed export names and whether each matched an export (see [`ModuleBuilder::except`]).
     excepted: Vec<(Box<str>, bool)>,
     /// Named macros keyed by symbol bits -> `(transformer_slot, language_tag)`.
@@ -960,14 +779,12 @@ pub struct Own<'u, 'gc> {
 }
 
 /// Inline metadata collected when compiling a procedure definition (see [`Unit::own_template`]).
-pub(crate) struct Defined<'gc> {
+pub(crate) struct Defined {
     /// The variable that the procedure is stored in.
     pub(crate) slot: u32,
     pub(crate) inline: Inline,
     /// True if `inline` preserves all traceback entries of the procedure body.
     pub(crate) whole: bool,
-    /// Pre-built closure stored in the variable, if constructed at compile time.
-    pub(crate) closure: Option<Value<'gc>>,
 }
 
 /// Compile-time metadata for a module variable defined as a frozen table of constant keys and values
@@ -1015,8 +832,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             procedures: HashMap::default(),
             units: HashMap::default(),
             enums: HashMap::default(),
-            declared: HashMap::default(),
-            provides: Vec::new(),
             excepted: Vec::new(),
             macros: HashMap::default(),
             private_macros: HashMap::default(),
@@ -1039,28 +854,13 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         }
     }
 
-    /// Records all [`Core::SetGlobal`] assignments in uncompiled `forms` and marks module assignments as complete.
+    /// Marks module assignments as complete: every [`ModuleBuilder::assign`] was made.
     ///
     /// Once settled, immutable [`FrozenTable`] variables can be constant-folded and same-module inlined calls
     /// need no runtime identity guard. Drivers with all forms upfront call this before compiling; streaming
     /// drivers defer the forms that read the module's own variables, or only those where [`ModuleBuilder::reads_frozen_table`] is
     /// true, then call `settle` before compiling those deferred forms.
-    pub fn settle<'c>(&mut self, forms: impl IntoIterator<Item = &'c Core<'gc>>)
-    where
-        'gc: 'c,
-    {
-        let mut names = Vec::new();
-        for core in forms {
-            core.assigned_names(&mut names);
-        }
-        for name in names {
-            // Skip immutable variables; compiling the assignment itself will report the error.
-            if let Some(Binding::Slot(slot)) = self.binding(name)
-                && self.assignable(slot)
-            {
-                self.assigned.insert(slot);
-            }
-        }
+    pub fn settle(&mut self) {
         self.settled = true;
     }
 
@@ -1073,10 +873,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             mc.spend_work(GRAPH_WORK)?;
             let slot = match core {
                 Core::Ref(Place::Slot { slot, .. }) => Some(*slot),
-                Core::Global(name, _) => match self.binding(*name) {
-                    Some(Binding::Slot(slot)) => Some(slot),
-                    _ => None,
-                },
                 _ => None,
             };
             if let Some(&defining) = slot.and_then(|slot| self.defined_by.get(slot as usize))
@@ -1101,10 +897,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             mc.spend_work(GRAPH_WORK)?;
             let slot = match core {
                 Core::Ref(Place::Slot { slot, .. }) => Some(*slot),
-                Core::Global(name, _) => match self.binding(*name) {
-                    Some(Binding::Slot(slot)) => Some(slot),
-                    _ => None,
-                },
                 _ => None,
             };
             if let Some(slot) = slot
@@ -1648,80 +1440,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         !(self.procedures.contains_key(&slot) || self.kinds.contains_key(&slot) || self.units.contains_key(&slot) || self.struct_slots.contains(&slot))
     }
 
-    /// Declares bindings, requires, structs, enums, and pending provides for top-level form `form` (must run before [`ModuleBuilder::start`]).
-    pub fn declare(&mut self, mc: &Mutation<'gc>, resolver: &mut dyn Resolver<'gc>, form: u32, item: &Item<'gc>) -> Result<(), (ModuleError, SyntaxSpan<'gc>)> {
-        match item {
-            Item::Expr(_) => {}
-            Item::Require(requires) => {
-                for require in requires {
-                    let parts = require.spec.imports(mc, resolver, self.name_value).map_err(|error| match error {
-                        SpecError::Resolve(span) => (ModuleError::Resolve, span),
-                        SpecError::NotProvided(span) => (ModuleError::NotProvided, span),
-                    })?;
-                    let symbols = Symbols::of_arena(mc).map_err(|error| (error.into(), require.span))?;
-                    for (module, imports) in parts {
-                        self.require(mc, symbols, &module, imports).map_err(|error| (error, require.span))?;
-                    }
-                }
-            }
-            // Exports are applied later, because a later form may define the provided name.
-            Item::Provide(provides) => self.provides.extend(provides.iter().cloned()),
-            Item::Struct(declaration) => {
-                let declared = Declared::of_form(mc, self, form, declaration)?;
-                self.declared.insert(form, declared);
-            }
-            Item::Enum(declaration) => {
-                let declared = Declared::of_enum(mc, self, form, declaration)?;
-                self.declared.insert(form, declared);
-            }
-            Item::Define(name, span, _) => {
-                self.define(*name, form).map_err(|error| (error, *span))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Applies the exports of all declared [`Item::Provide`]s. Call this after every form is declared. An error is returned with the span of the entry at fault.
-    pub fn provide_items(&mut self, mc: &Mutation<'gc>) -> Result<(), (ModuleError, SyntaxSpan<'gc>)> {
-        for provide in std::mem::take(&mut self.provides) {
-            match provide {
-                Provide::Variable { name, external, span } => self.provide(&external, name).map_err(|error| (error, span))?,
-                Provide::AllDefined(span) => self.provide_all(mc).map_err(|error| (error, span))?,
-                Provide::AllVariables(span) => self.provide_all_variables(mc).map_err(|error| (error, span))?,
-                Provide::AllFrom { module, span } => {
-                    let symbols = Symbols::of_arena(mc).map_err(|error| (error.into(), span))?;
-                    self.provide_all_from(mc, symbols, &module).map_err(|error| (error, span))?;
-                }
-                Provide::Struct { name, constructors, span } => {
-                    let Some(Binding::Slot(constructor)) = self.binding(name) else { return Err((ModuleError::NotDefined, span)) };
-                    self.provide_struct(mc, constructor, constructors).map_err(|error| (error, span))?;
-                }
-                Provide::Enum { name, span } => {
-                    let Some(Binding::Slot(kind)) = self.binding(name) else { return Err((ModuleError::NotDefined, span)) };
-                    self.provide_enum(mc, kind).map_err(|error| (error, span))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Compiles declared `item` for top-level form `form`, returning `None` for non-executable items (`Require`/`Provide`).
-    pub fn compile_item(&mut self, mc: &Mutation<'gc>, form: u32, item: Item<'gc>) -> Result<Option<Value<'gc>>, CompileError> {
-        let top = match item {
-            Item::Require(_) | Item::Provide(_) => return Ok(None),
-            Item::Expr(core) => Form::Expr(core),
-            Item::Struct(_) | Item::Enum(_) => {
-                let declared = self.declared.remove(&form).expect("a struct item is declared before it is compiled");
-                Form::Expr(declared.define(mc, self, Vec::new())?)
-            }
-            Item::Define(name, span, value) => match self.binding(name) {
-                Some(Binding::Slot(slot)) => Form::Define(slot, value),
-                _ => return Err(CompileError::Global { kind: GlobalError::Unbound, start: span.start(), end: span.end() }),
-            },
-        };
-        self.compile(mc, form, top).map(Some)
-    }
-
     /// Compiles top-level form `top` at index `form`, returning its initialization thunk and recording inline templates for lambda definitions.
     pub fn compile(&mut self, mc: &Mutation<'gc>, form: u32, top: Form<'gc>) -> Result<Value<'gc>, CompileError> {
         // The procedures that the form stores, such as a struct's constructors, get templates.
@@ -1747,16 +1465,15 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             }
         };
         let own_nodes = Cell::new(self.own_nodes);
-        let unit = Unit { builder: self, form, defining, templates, assigned: RefCell::default(), frozen: RefCell::default(), own_nodes };
+        let unit = Unit { builder: self, form, defining, templates, frozen: RefCell::default(), own_nodes };
         let (thunk, defined) = compile_in(mc, self.module, &core, Some(&unit), self.compiler)?;
-        let (assigned, frozen, own_nodes) = (unit.assigned.into_inner(), unit.frozen.into_inner(), unit.own_nodes.get());
+        let (frozen, own_nodes) = (unit.frozen.into_inner(), unit.own_nodes.get());
         self.own_nodes = own_nodes;
-        self.assigned.extend(assigned);
         self.frozen_tables.extend(frozen);
         for defined in defined {
             self.inlines.insert(defined.slot, Box::new(defined.inline));
             if defined.whole {
-                self.own_inlines.insert(defined.slot, defined.closure);
+                self.own_inlines.insert(defined.slot, None);
             }
         }
         if let Some((slot, (inline, closure))) = alias {
@@ -1773,7 +1490,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         let binding = match value {
             Core::Ref(Place::Slot { slot, .. }) => Binding::Slot(*slot),
             Core::Import(import) => Binding::Import(*import),
-            Core::Global(name, _) => self.binding(*name)?,
             _ => return None,
         };
         match binding {

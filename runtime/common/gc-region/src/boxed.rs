@@ -19,10 +19,6 @@ impl Backing {
         Some(Self(unsafe { Box::from_raw(Box::into_raw(zeroed) as *mut [Cell<u64>]) }))
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
     #[inline]
     pub(crate) fn words(&self) -> &[Cell<u64>] {
         &self.0

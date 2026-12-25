@@ -40,14 +40,6 @@ impl Region {
         Backing::new(len).map(Self)
     }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Returns the words. They are `Cell`s, so they can be written through a shared reference.
     /// Any number of views can be alive at once, on one thread.
     #[inline]

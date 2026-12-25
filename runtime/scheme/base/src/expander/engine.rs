@@ -452,8 +452,6 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             ModuleError::Conflict => ExpandErrorKind::Conflict,
             ModuleError::NotDefined => ExpandErrorKind::NotDefined,
             ModuleError::Immutable => ExpandErrorKind::Immutable,
-            ModuleError::Resolve => ExpandErrorKind::Resolve,
-            ModuleError::NotProvided => ExpandErrorKind::NotProvided,
             ModuleError::Supertype | ModuleError::Struct => ExpandErrorKind::BadSyntax,
             ModuleError::OutOfMemory => OutOfMemory.into(),
         };

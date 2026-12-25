@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0xa548331e765c4f61",
+  "stamp": "0x90c1bb4c177eacb0",
   "objects": {
     "pair": {
       "number": 15,
@@ -528,7 +528,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0xd11846d1988b7345" },
+  "intrinsics": { "type": "u64", "value": "0x95a707b083b9801d" },
   "kind_names": { "type": "u64", "value": "0xc3bca920758ea5cf" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },

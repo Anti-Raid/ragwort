@@ -36,7 +36,7 @@ use ragwort_common_core::objects::Module;
 use ragwort_common_core::Fault;
 use ragwort_common_intrinsics::Intrinsic;
 
-use crate::front::module::{Binding, Field, Import, Locals, ModuleBuilder, ModuleError, StructDef};
+use crate::front::module::{Field, Import, Locals, ModuleBuilder, ModuleError, StructDef};
 use crate::front::template::{Inline, Operand};
 use crate::front::{Core, Lambda, Place, Prim, Var};
 
@@ -246,7 +246,7 @@ impl<'gc> Call<'gc> {
     }
 }
 
-/// A struct declaration that refers to its supertype by name. An [`Item::Struct`](crate::front::module::Item::Struct) holds one, and the compiler resolves the names.
+/// A struct declaration that refers to its supertype by name. The compiler resolves the names.
 ///
 /// For `(struct point3 point (z) #:sealed)`, `name` is `point3`, `parent` is `point`, and `fields` holds `z`. Declaring it defines the module variables `struct:point3`, `point3`, `point3?` and `point3-z`.
 pub struct Form<'gc> {
@@ -287,9 +287,8 @@ pub enum Named {
 
 /// The result of [`Form::plan`]: the struct's type and the list of bindings to define. No module variable exists for the bindings yet.
 ///
-/// The caller creates a module variable for each entry of `members`, then calls [`Planned::declare`]:
-/// - The module builder defines each binding by name. It does this for an [`Item::Struct`](crate::front::module::Item::Struct).
-/// - A front end that resolves names itself, such as Scheme, defines each binding in its own way.
+/// The caller creates a module variable for each entry of `members`, then calls [`Planned::declare`].
+/// A front end that resolves names itself, such as Scheme, defines each binding in its own way.
 pub struct Planned<'gc> {
     kind: Value<'gc>,
     fields: Vec<Field>,
@@ -349,7 +348,7 @@ impl<'gc> PlannedEnum<'gc> {
     }
 }
 
-/// An enum declaration. An [`Item::Enum`](crate::front::module::Item::Enum) holds one. See [Enums](self#enums).
+/// An enum declaration. See [Enums](self#enums).
 ///
 /// For `(enum Option None (Some value))`, `name` is `Option`, and `variants` holds `None` without fields and `Some` with the field `value`.
 /// The variants are defined as `Option:None` and `Option:Some`.
@@ -515,48 +514,6 @@ impl Part {
 }
 
 impl Declared {
-    /// Declares `form`, which is top-level form number `top`. This looks up the supertype by name, creates the struct's type, and defines a module variable for the type and for each generated procedure.
-    ///
-    /// An error is returned with the span of the name at fault.
-    pub(crate) fn of_form<'gc>(mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'_, 'gc>, top: u32, form: &Form<'gc>) -> Result<Self, (ModuleError, SyntaxSpan<'gc>)> {
-        // The supertype must be a struct type that the module defines or requires. It is named by its constructor.
-        let parent = match form.parent {
-            None => None,
-            Some((name, span)) => {
-                let def = match builder.binding(name) {
-                    Some(Binding::Slot(slot)) => builder.struct_def(slot).map(|(def, kind)| (def.clone(), kind, None)),
-                    Some(Binding::Import(import)) => import.struct_def(mc).map(|(def, kind)| (def.clone(), kind, Some(import.module))),
-                    None => None,
-                };
-                let (def, kind, module) = def.ok_or((ModuleError::Supertype, span))?;
-                Some(Supertype { kind, module, fields: def.fields.into_vec(), sealed: def.sealed })
-            }
-        };
-        let owner = builder.owner(mc).map_err(|_| (ModuleError::OutOfMemory, form.span))?;
-        let planned = form.plan(mc, parent, owner).map_err(|error| match (error, form.parent) {
-            (ModuleError::Supertype, Some((_, span))) => (error, span),
-            _ => (error, form.span),
-        })?;
-        let slots = define_all(mc, builder, top, &planned, form.name, &form.constructors, form.span)?;
-        Ok(planned.declare(builder, slots))
-    }
-
-    /// Declares `form`, an enum that is top-level form number `top`. This creates the enum's types and defines a module variable for each of their bindings.
-    ///
-    /// An error is returned with the span of the name at fault.
-    pub(crate) fn of_enum<'gc>(mc: &Mutation<'gc>, builder: &mut ModuleBuilder<'_, 'gc>, top: u32, form: &Enum<'gc>) -> Result<Self, (ModuleError, SyntaxSpan<'gc>)> {
-        let planned = form.plan(mc).map_err(|error| (error, form.span))?;
-        let mut slots = Vec::with_capacity(planned.parts.len());
-        for (i, part) in planned.parts.iter().enumerate() {
-            let name = match i {
-                0 => form.name,
-                _ => form.variants[i - 1].name,
-            };
-            slots.push(define_all(mc, builder, top, part, name, &[], form.span)?);
-        }
-        Ok(planned.declare(builder, slots))
-    }
-
     /// Returns the slot that identifies the declaration in the module builder: the first type's constructor, or an enum's type.
     pub fn constructor(&self) -> u32 {
         self.parts[0].constructor
@@ -627,29 +584,4 @@ impl Declared {
         }
         Ok(Core::Let(binds, Box::new(Core::Quote(Value::VOID))))
     }
-}
-
-/// Defines a module variable for each member of `planned`, which is part of top-level form number `top`. `name` is the type's own name and
-/// `constructors` the extra constructor names. Returns the slots, in the order of the members.
-fn define_all<'gc>(
-    mc: &Mutation<'gc>,
-    builder: &mut ModuleBuilder<'_, 'gc>,
-    top: u32,
-    planned: &Planned<'gc>,
-    name: (Value<'gc>, SyntaxSpan<'gc>),
-    constructors: &[(Value<'gc>, SyntaxSpan<'gc>)],
-    span: SyntaxSpan<'gc>,
-) -> Result<Vec<u32>, (ModuleError, SyntaxSpan<'gc>)> {
-    let symbols = Symbols::of_arena(mc).map_err(|error| (error.into(), span))?;
-    let strings = Strings::new(mc);
-    let mut slots = Vec::with_capacity(planned.members.len());
-    for (named, _) in &planned.members {
-        let (symbol, at) = match named {
-            Named::Own => name,
-            Named::Constructor(extra) => constructors[*extra],
-            Named::Derived(text) => (symbols.intern_str(&strings, text).map_err(|_| (ModuleError::OutOfMemory, span))?.value(mc), name.1),
-        };
-        slots.push(builder.define(symbol, top).map_err(|error| (error, at))?);
-    }
-    Ok(slots)
 }

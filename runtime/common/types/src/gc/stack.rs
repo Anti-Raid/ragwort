@@ -1,15 +1,14 @@
 use std::cell::Cell;
 use std::fmt;
-use std::marker::PhantomData;
 use std::ops::Range;
 use std::rc::Rc;
 
 use super::raw::Raw;
 use super::slot::Refs;
-use super::{Brand, Desc, Gc, Heap, Items, Mutation, Object, OutOfMemory, RegionWords, Slots, Value, WINDOW, Work};
+use super::{Desc, Gc, Heap, Items, Mutation, Object, OutOfMemory, RegionWords, Value, Work};
 
 /// Flag in a segment's field word set while attached to a stack.
-/// Low 32 bits store the end of ordinary GC-traced slots (`0..base` while active, `0..top` when retired).
+/// Low 32 bits store the end of ordinary GC-traced slots (`0` while active, `top` when retired).
 const ATTACHED: u64 = 1 << 32;
 
 /// Flag in a segment's field word set while the segment is lingering: a stack has left it, and the work of
@@ -17,7 +16,7 @@ const ATTACHED: u64 = 1 << 32;
 ///
 /// Retiring a segment costs a write barrier over its live slots and the clearing of its dead ones. Two coroutines that switch to
 /// each other paid that at every switch. A stack now leaves its segment as it is, and notes in the field word what it knew of
-/// it: the low 32 bits hold the base, and the [`LIVE`] and [`DEAD`] bits count the live slots from the base and the dead slots
+/// it: the [`LIVE`] and [`DEAD`] bits count the live slots and the dead slots
 /// above them that may still hold values. The collector retires the lingering segments before it does anything else
 /// ([`Heap::settle_stacks`]). Until then no object was freed or moved, so the segment is exactly as its stack left it. A stack
 /// that comes back first takes the segment over as it is, and nothing was paid.
@@ -48,19 +47,9 @@ impl Object for Segment {
 }
 
 impl Segment {
-    /// Allocates a `len`-slot segment initialized to void. A frame requires [`WINDOW`] slots from its base.
+    /// Allocates a `len`-slot segment initialized to void.
     pub fn new<'gc>(mc: &Mutation<'gc>, len: usize) -> Result<Gc<'gc, Segment>, OutOfMemory> {
         mc.heap.alloc_segment(&Segment::DESC, &[0], len, Value::VOID.word).map(Gc::new)
-    }
-
-    /// Allocates a segment copying `frames` as ordinary GC-traced slots (e.g., for detached continuation frames).
-    ///
-    /// Unlike [`Segment::new`], all slots are immediately traced by GC without attaching a stack.
-    pub fn holding<'gc>(mc: &Mutation<'gc>, frames: Slots<'gc>) -> Result<Gc<'gc, Segment>, OutOfMemory> {
-        let ordinary = u32::try_from(frames.len()).map_err(|_| OutOfMemory)?;
-        let segment = mc.alloc_items::<Segment, 1>([u64::from(ordinary)], frames.len(), Value::VOID)?;
-        segment.slots(mc).copy_from(mc, frames);
-        Ok(segment)
     }
 }
 
@@ -72,21 +61,19 @@ pub(crate) const STACK_COST: usize = 64;
 pub(crate) struct StackRecord {
     /// Current segment index (updated on evacuation).
     segment: Cell<u32>,
-    base: Cell<u32>,
     top: Cell<u32>,
+    /// Whether the stack was dropped and its segment is already retired.
     parked: Cell<bool>,
     /// High-water mark of slots written without a write barrier.
     written: Cell<u32>,
-    /// The region word of the segment's first slot, and its slot count. [`StackRecord::set_segment`] keeps them current.
-    start: Cell<u32>,
+    /// The segment's slot count. [`StackRecord::set_segment`] keeps it current.
     len: Cell<u32>,
 }
 
 impl StackRecord {
-    /// Returns `base..top`, clamped to `len`.
+    /// Returns `0..top`, clamped to `len`.
     fn live(&self, len: usize) -> Range<usize> {
-        let base = (self.base.get() as usize).min(len);
-        base..(self.top.get() as usize).clamp(base, len)
+        0..(self.top.get() as usize).min(len)
     }
 
     /// End of the dead-slot range to reset to void (`written` clamped to `live.end..=len`).
@@ -106,7 +93,7 @@ impl StackRecord {
         }
     }
 
-    /// Marks the segment, traces `base..top` as roots, and resets dead barrierless slots above `top` to void.
+    /// Marks the segment, traces `0..top` as roots, and resets dead barrierless slots above `top` to void.
     /// When `dropped` is true, detaches the segment and promotes live slots to ordinary GC memory.
     pub(crate) fn trace(&self, heap: Heap<'_>, work: &mut Work, dropped: bool) {
         let segment = self.segment.get();
@@ -144,10 +131,9 @@ impl StackRecord {
         }
     }
 
-    /// Sets the current segment, which has `len` slots, and caches where its slots are.
+    /// Sets the current segment, which has `len` slots.
     fn set_segment(&self, segment: u32, len: usize) {
         self.segment.set(segment);
-        self.start.set(segment.saturating_add(2));
         self.len.set(len.try_into().unwrap_or(0));
     }
 
@@ -188,8 +174,7 @@ impl StackRecord {
         let len = heap.segment_slots(segment).len();
         let live = self.live(len);
         let (kept, dead) = (live.len() as u64, (self.written_end(&live, len) - live.end) as u64);
-        // A parked stack has retired its segment already.
-        if self.parked.get() || kept + dead == 0 || kept > COUNTED || dead > COUNTED {
+        if kept + dead == 0 || kept > COUNTED || dead > COUNTED {
             return self.retire_and_detach(heap, word);
         }
         if word.get() & LISTED == 0 {
@@ -200,7 +185,7 @@ impl StackRecord {
             }
             list.push(segment);
         }
-        word.set(LINGERING | LISTED | kept << LIVE | dead << DEAD | live.start as u64);
+        word.set(LINGERING | LISTED | kept << LIVE | dead << DEAD);
     }
 
     /// Retires the segment and clears its attached flag. `word` is the segment's field word.
@@ -235,10 +220,9 @@ impl<'a> Heap<'a> {
             return;
         }
         let slots = self.segment_slots(segment);
-        let base = (noted as u32 as usize).min(slots.len());
-        let end = (base + (noted >> LIVE & COUNTED) as usize).min(slots.len());
+        let end = ((noted >> LIVE & COUNTED) as usize).min(slots.len());
         let written = (end + (noted >> DEAD & COUNTED) as usize).min(slots.len());
-        self.barrier_range(segment as usize + 2 + base, &slots[base..end], segment, Refs::Values);
+        self.barrier_range(segment as usize + 2, &slots[..end], segment, Refs::Values);
         for slot in &slots[end..written] {
             slot.set(Value::VOID.word);
         }
@@ -286,35 +270,24 @@ fn retire_dropped<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, mine: bool
     assert!(live <= usize::from(mine), "segment is already in use by another stack");
 }
 
-/// Attaches `segment` to `record` from `base` upward (requires [`ensure_free`] first).
+/// Attaches `segment` to `record` (requires [`ensure_free`] first).
 /// Initializes `record.written` from the segment's previous ordinary-slot end.
-fn attach<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, record: &StackRecord, base: usize) {
-    let mut word = segment.word(mc, 0);
+fn attach<'gc>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, record: &StackRecord) {
+    let word = segment.word(mc, 0);
     if word & LINGERING != 0 {
-        let left = word as u32 as usize;
-        if base <= left {
-            // The live slots are a stack's again, and the collector has not run since they were left. So nothing is owed.
-            let written = left as u64 + (word >> LIVE & COUNTED) + (word >> DEAD & COUNTED);
-            record.written.set(written as u32);
-            segment.set_word(mc, 0, ATTACHED | LISTED | base as u64);
-            return;
-        }
-        // Some of the slots that were live stay below the new base as ordinary memory. So the segment is retired first.
-        mc.heap.settle_segment(segment.index);
-        word = segment.word(mc, 0);
+        // The live slots are a stack's again, and the collector has not run since they were left. So nothing is owed.
+        let written = (word >> LIVE & COUNTED) + (word >> DEAD & COUNTED);
+        record.written.set(written as u32);
+    } else {
+        record.written.set(word as u32);
     }
-    record.written.set(word as u32);
-    segment.set_word(mc, 0, ATTACHED | word & LISTED | base as u64);
+    segment.set_word(mc, 0, ATTACHED | word & LISTED);
 }
 
-/// Segmented VM stack (Chez Scheme style) backed by [`Segment`] objects.
+/// A stack that moves between [`Segment`] objects.
 ///
-/// Active frames in `base..top` are written without write barriers; each GC traces `base..top` as
-/// roots and resets dead slots above `top` to void.
-///
-/// Slots below `base` belong to captured continuations ([`Stack::capture`]) and are read-only to
-/// the stack. Continuations restore frames by copying ([`Stack::write`]) or in-place when uniquely
-/// held ([`Stack::reclaim`], [`Stack::resume`]).
+/// The slots in `0..top` are written without write barriers; each GC traces `0..top` as roots and resets dead slots above
+/// `top` to void.
 ///
 /// Unbranded so it can live outside the arena (e.g., in a task). Panics if used with another
 /// arena's [`Mutation`]; dropped stacks are detached on the next GC.
@@ -324,23 +297,21 @@ pub struct Stack {
 }
 
 impl<'gc> Mutation<'gc> {
-    /// Creates a [`Stack`] on `segment` (`base = 0`, `top = segment.len()`). Panics if another stack uses `segment`.
+    /// Creates a [`Stack`] on `segment` (`top = segment.len()`). Panics if another stack uses `segment`.
     pub fn stack(&self, segment: Gc<'gc, Segment>) -> Result<Stack, OutOfMemory> {
         let meta = self.heap.m;
         meta.budget.count_allocation()?;
         meta.budget.charge(STACK_COST)?;
         let record = Rc::new(StackRecord {
             segment: Cell::new(segment.index),
-            base: Cell::new(0),
             top: Cell::new(segment.len(self).try_into().unwrap_or(u32::MAX)),
             parked: Cell::new(false),
             written: Cell::new(0),
-            start: Cell::new(0),
             len: Cell::new(0),
         });
         record.set_segment(segment.index, segment.len(self));
         ensure_free(self, segment, false);
-        attach(self, segment, &record, 0);
+        attach(self, segment, &record);
         meta.stacks.borrow_mut().push(record.clone());
         Ok(Stack { arena: meta.id, record })
     }
@@ -357,21 +328,14 @@ impl Stack {
         Gc::new(self.record.segment.get())
     }
 
-    /// First writable slot index.
-    pub fn base(&self) -> usize {
-        self.record.base.get() as usize
-    }
-
     /// End of live frames; slots from `top` upward are reset to void on the next GC.
     pub fn top(&self) -> usize {
         self.record.top.get() as usize
     }
 
-    /// Sets the live-frame end to `top` and unparks the stack. Call before the mutation ends so the
-    /// next GC resets dead slots above `top` to void.
-    pub fn set_top(&self, top: usize) {
+    /// Sets the live-frame end to `top`, so the next GC resets dead slots above it to void.
+    pub(crate) fn set_top(&self, top: usize) {
         self.record.top.set(top.try_into().unwrap_or(u32::MAX));
-        self.record.parked.set(false);
     }
 
     /// Sets the live-frame end to `top` after writes that the stack did not see, such as compiled code's writes through the
@@ -382,239 +346,41 @@ impl Stack {
         self.record.written.set(self.record.len.get());
     }
 
-    /// Returns a [`Frame`] starting at `fp`, or `None` if `fp < base` or `fp + WINDOW` exceeds the segment.
-    /// Borrows the stack to prevent capture, parking, or switching while barrierless writes are active.
-    #[inline]
-    pub fn frame<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>, fp: usize) -> Option<Frame<'s, 'gc>> {
-        let slots = self.live(mc, fp, WINDOW)?.first_chunk()?;
-        #[cfg(debug_assertions)]
-        let place = Place { record: &self.record, segment: self.record.segment.get(), fp };
-        Some(Frame {
-            slots,
-            #[cfg(debug_assertions)]
-            place,
-            _brand: PhantomData,
-        })
-    }
-
-    /// Returns a [`Running`] view for the interpreter loop.
-    /// It checks the arena and unparks the stack once, so [`Running::frame`] skips both.
-    /// Panics if the stack belongs to another arena.
-    #[inline]
-    pub fn running<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>) -> Running<'s, 'gc> {
-        self.check(mc);
-        let record = &*self.record;
-        if record.parked.replace(false) {
-            record.set_ordinary(mc.heap, record.base.get() as usize, true);
-        }
-        Running { record, words: mc.heap.words(), _brand: PhantomData }
-    }
-
-    /// Unparks the stack and returns `at..at + count` for barrierless writes, or `None` if below `base` or out of bounds.
-    #[inline]
-    fn live<'gc>(&self, mc: &Mutation<'gc>, at: usize, count: usize) -> Option<&'gc [Cell<u64>]> {
-        self.check(mc);
-        let record = &*self.record;
-        if at < record.base.get() as usize {
-            return None;
-        }
-        let end = at.checked_add(count)?;
-        let slots = mc.heap.segment_slots(record.segment.get()).get(at..end)?;
-        if record.written.get() < end as u32 {
-            record.written.set(end as u32);
-        }
-        if record.parked.replace(false) {
-            record.set_ordinary(mc.heap, record.base.get() as usize, true);
-        }
-        Some(slots)
-    }
-
-    pub fn get<'gc>(&self, mc: &Mutation<'gc>, index: usize) -> Option<Value<'gc>> {
-        self.check(mc);
-        mc.heap.segment_slots(self.record.segment.get()).get(index).map(|slot| Value::from_bits(slot.get()))
-    }
-
-    /// Writes `value` to slot `index` (`>= base`). Returns `false` if out of range.
-    pub fn set<'gc>(&self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> bool {
-        let Some(slot) = self.live(mc, index, 1) else { return false };
-        slot[0].set(value.word);
-        true
-    }
-
-    /// Copies `src` (which may overlap) into slots starting at `at` (`>= base`). Returns `false` if out of range.
-    pub fn write<'gc>(&self, mc: &Mutation<'gc>, at: usize, src: Slots<'gc>) -> bool {
-        let Some(dst) = self.live(mc, at, src.len()) else { return false };
-        let dst_at = self.record.segment.get() as usize + 2 + at;
-        if dst_at > src.at {
-            dst.iter().zip(src.words).rev().for_each(|(target, source)| target.set(source.get()));
-        } else {
-            dst.iter().zip(src.words).for_each(|(target, source)| target.set(source.get()));
-        }
-        true
-    }
-
-    /// Captures `base..at` for a continuation, promoting those slots to ordinary GC memory and advancing `base` to `at`.
-    /// Returns `None` if `at` is below `base` or past the segment end.
-    pub fn capture<'gc>(&mut self, mc: &Mutation<'gc>, at: usize) -> Option<Range<usize>> {
-        self.capture_running(mc, at)
-    }
-
-    /// Shared-borrow variant of [`Stack::capture`] for interpreter loops holding active [`Frame`]s.
-    ///
-    /// Callers must not write to previously held frames below `at` (which now belong to a continuation
-    /// and require write barriers); frames at or above `at` remain writable.
-    pub fn capture_running<'gc>(&self, mc: &Mutation<'gc>, at: usize) -> Option<Range<usize>> {
-        self.check(mc);
-        let record = &*self.record;
-        let (base, segment) = (record.base.get() as usize, record.segment.get());
-        let captured = mc.heap.segment_slots(segment).get(base..at)?;
-        mc.heap.barrier_range(segment as usize + 2 + base, captured, segment, Refs::Values);
-        record.base.set(at as u32);
-        record.top.set(record.top.get().max(at as u32));
-        if !record.parked.get() {
-            record.set_ordinary(mc.heap, at, true);
-        }
-        Some(base..at)
-    }
-
-    /// Reclaims captured frames `at..base` in place by lowering `base` to `at` (for uniquely held continuations).
-    /// Returns `false` if `at > base`.
-    pub fn reclaim(&mut self, mc: &Mutation<'_>, at: usize) -> bool {
-        self.reclaim_running(mc, at)
-    }
-
-    /// Shared-borrow variant of [`Stack::reclaim`] for interpreter loops holding active [`Frame`]s.
-    /// Callers must ensure the reclaimed continuation is uniquely held.
-    pub fn reclaim_running(&self, mc: &Mutation<'_>, at: usize) -> bool {
-        self.check(mc);
-        let record = &*self.record;
-        let old_base = record.base.get();
-        if at > old_base as usize {
-            return false;
-        }
-        record.written.set(record.written.get().max(old_base));
-        record.base.set(at as u32);
-        record.parked.set(false);
-        record.set_ordinary(mc.heap, at, true);
-        true
-    }
-
-    /// Switches to `segment` starting at `base` (like [`Stack::switch`], preserving captured slots below `base`).
-    /// Use when resuming a uniquely held continuation on a previous segment. Returns `false` if `base > segment.len()`.
-    pub fn resume<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, base: usize) -> bool {
-        self.check(mc);
-        let len = segment.len(mc);
-        if base > len {
-            return false;
-        }
-        self.move_to(mc, segment, base, len);
-        true
-    }
-
-    /// Shared-borrow variant of [`Stack::resume`] for coroutine switching, returning `(frame_at_fp, segment_len)`.
-    ///
-    /// Callers must not write through [`Frame`]s held before this call (they belong to the retired
-    /// segment and require write barriers; debug builds panic on stale writes).
-    /// Returns `None` without modifying state if `base > fp` or the frame exceeds the segment.
-    pub fn resume_frame<'s, 'gc: 's>(&'s self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, base: usize, fp: usize) -> Option<(Frame<'s, 'gc>, usize)> {
-        self.check(mc);
-        let slots = mc.heap.segment_slots(segment.index);
-        let end = fp.checked_add(WINDOW)?;
-        if base > fp {
-            return None;
-        }
-        let frame = slots.get(fp..end)?.first_chunk()?;
-        self.move_to(mc, segment, base, slots.len());
-        let record = &*self.record;
-        // Record barrierless write range up to `end`, matching `Stack::frame`.
-        record.written.set(record.written.get().max(end as u32));
-        #[cfg(debug_assertions)]
-        let place = Place { record, segment: segment.index, fp };
-        let frame = Frame {
-            slots: frame,
-            #[cfg(debug_assertions)]
-            place,
-            _brand: PhantomData,
-        };
-        Some((frame, slots.len()))
-    }
-
-    /// Moves the stack to `segment` (`base = 0`, `top = segment.len()`), retiring the old segment's live frames.
+    /// Moves the stack to `segment` (`top = segment.len()`), retiring the old segment's live frames.
     /// Panics if another stack uses `segment`.
     pub fn switch<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>) {
-        self.switch_running(mc, segment);
-    }
-
-    /// Shared-borrow variant of [`Stack::switch`]. Callers must not write through frames held before the call (see [`Stack::resume_frame`]).
-    fn switch_running<'gc>(&self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>) {
         self.check(mc);
-        self.move_to(mc, segment, 0, segment.len(mc));
-    }
-
-    /// Common segment-transition path for [`Stack::switch`], [`Stack::resume`], and [`Stack::resume_frame`].
-    /// Retires the old segment's live frames and attaches `segment` with `base` and `top = len`.
-    /// Panics if another stack uses `segment`.
-    #[inline(always)]
-    fn move_to<'gc>(&self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, base: usize, len: usize) {
-        debug_assert_eq!(len, segment.len(mc), "`len` is the segment's length");
         let record = &*self.record;
-        let old = Gc::<Segment>::new(record.segment.get());
-        let mine = old == segment;
+        let mine = record.segment.get() == segment.index;
         ensure_free(mc, segment, mine);
         if mine {
             record.retire(mc.heap);
         } else {
             record.linger(mc.heap);
         }
-        attach(mc, segment, record, base);
+        attach(mc, segment, record);
+        let len = segment.len(mc);
         record.set_segment(segment.index, len);
-        record.base.set(base as u32);
         record.top.set(len.try_into().unwrap_or(u32::MAX));
-        record.parked.set(false);
     }
+}
 
-    /// Parks an idle stack (e.g., for a suspended task), promoting live frames to ordinary GC memory
-    /// so GC stops scanning them as roots until the next write.
-    pub fn park(&mut self, mc: &Mutation<'_>) {
+/// Reads and writes of single slots, for tests. Compiled code writes the slots through the segment's address.
+#[cfg(test)]
+impl Stack {
+    pub(crate) fn get<'gc>(&self, mc: &Mutation<'gc>, index: usize) -> Option<Value<'gc>> {
         self.check(mc);
-        self.record.retire(mc.heap);
-        self.record.parked.set(true);
+        mc.heap.segment_slots(self.record.segment.get()).get(index).map(|slot| Value::from_bits(slot.get()))
     }
-}
 
-/// A [`Stack`] that the interpreter loop runs on.
-///
-/// It borrows the stack, so the stack can't be parked while the view lives.
-/// It reads the stack's record on each use, so it follows segment changes and base moves.
-#[derive(Clone, Copy)]
-pub struct Running<'s, 'gc> {
-    record: &'s StackRecord,
-    words: &'gc RegionWords,
-    _brand: Brand<'gc>,
-}
-
-impl<'s, 'gc: 's> Running<'s, 'gc> {
-    /// Returns the [`Frame`] at `fp`, like [`Stack::frame`].
-    #[inline(always)]
-    pub fn frame(self, fp: usize) -> Option<Frame<'s, 'gc>> {
-        let record = self.record;
-        let end = fp.checked_add(WINDOW)?;
-        if fp < record.base.get() as usize || end > record.len.get() as usize {
-            return None;
-        }
-        let at = record.start.get() as usize + fp;
-        let slots = self.words.get(at..at + WINDOW)?.first_chunk()?;
-        if record.written.get() < end as u32 {
-            record.written.set(end as u32);
-        }
-        #[cfg(debug_assertions)]
-        let place = Place { record, segment: record.segment.get(), fp };
-        Some(Frame {
-            slots,
-            #[cfg(debug_assertions)]
-            place,
-            _brand: PhantomData,
-        })
+    /// Writes `value` to slot `index` without a write barrier. Returns `false` if out of range.
+    pub(crate) fn set<'gc>(&self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> bool {
+        self.check(mc);
+        let record = &*self.record;
+        let Some(slot) = mc.heap.segment_slots(record.segment.get()).get(index) else { return false };
+        record.written.set(record.written.get().max(index as u32 + 1));
+        slot.set(value.word);
+        true
     }
 }
 
@@ -622,79 +388,8 @@ impl fmt::Debug for Stack {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let record = &self.record;
         formatter.debug_struct("Stack")
-            .field("base", &record.base.get())
             .field("top", &record.top.get())
             .field("parked", &record.parked.get())
             .finish()
-    }
-}
-
-/// Register window of [`WINDOW`] barrierless slots starting at a frame pointer.
-///
-/// Borrows the stack so it cannot outlive `capture`, `park`, or `switch` (which promote slots to
-/// ordinary GC memory requiring write barriers):
-///
-/// ```
-/// # use ragwort_common_types::gc::*;
-/// let mut arena = Arena::new(1 << 20, 1);
-/// arena.mutate(|mc| {
-///     let mut stack = mc.stack(Segment::new(mc, 512).unwrap()).unwrap();
-///     let frame = stack.frame(mc, 0).unwrap();
-///     frame.set(0, Value::NULL);
-///     stack.capture(mc, 8);
-/// });
-/// ```
-///
-/// ```compile_fail
-/// # use ragwort_common_types::gc::*;
-/// let mut arena = Arena::new(1 << 20, 1);
-/// arena.mutate(|mc| {
-///     let mut stack = mc.stack(Segment::new(mc, 512).unwrap()).unwrap();
-///     let frame = stack.frame(mc, 0).unwrap();
-///     stack.capture(mc, 8);
-///     frame.set(0, Value::NULL);
-/// });
-/// ```
-///
-/// Debug builds also verify on [`Frame::set`] that the frame is still live on the stack
-/// (catching writes through stale frames held across [`Stack::capture_running`]).
-#[derive(Clone, Copy)]
-pub struct Frame<'s, 'gc> {
-    slots: &'s [Cell<u64>; WINDOW],
-    #[cfg(debug_assertions)]
-    place: Place<'s>,
-    _brand: Brand<'gc>,
-}
-
-/// Debug-only snapshot of a [`Frame`]'s stack location.
-#[cfg(debug_assertions)]
-#[derive(Clone, Copy)]
-struct Place<'s> {
-    record: &'s StackRecord,
-    segment: u32,
-    fp: usize,
-}
-
-impl<'gc> Frame<'_, 'gc> {
-    #[inline]
-    pub fn get(self, register: u8) -> Value<'gc> {
-        Value::from_bits(self.slots[usize::from(register) % WINDOW].get())
-    }
-
-    /// Writes `value` to `register` without a write barrier.
-    /// Debug builds panic if the stack moved to another segment or `base` advanced past the slot.
-    #[inline]
-    pub fn set(self, register: u8, value: Value<'gc>) {
-        #[cfg(debug_assertions)]
-        self.check_on_stack(register);
-        self.slots[usize::from(register) % WINDOW].set(value.word);
-    }
-
-    #[cfg(debug_assertions)]
-    fn check_on_stack(self, register: u8) {
-        let Place { record, segment, fp } = self.place;
-        let slot = fp + usize::from(register) % WINDOW;
-        assert!(record.segment.get() == segment, "a frame wrote slot {slot} of a segment that its stack has left");
-        assert!(slot >= record.base.get() as usize, "a frame wrote slot {slot}, below its stack's base {}: a continuation owns that slot", record.base.get());
     }
 }

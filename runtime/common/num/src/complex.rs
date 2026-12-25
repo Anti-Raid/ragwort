@@ -85,10 +85,6 @@ impl<H: ComplexHost> Complexes<'_, H> {
         Ok(self.parts(z)?.1)
     }
 
-    pub fn is_real(self, z: H::Number) -> bool {
-        matches!(self.0.complex_view(z), ComplexView::Real(_))
-    }
-
     pub fn is_exact(self, z: H::Number) -> bool {
         match self.0.complex_view(z) {
             ComplexView::Real(x) => Reals(self.0).is_exact(x),
@@ -198,13 +194,6 @@ impl<H: ComplexHost> Complexes<'_, H> {
         match self.0.complex_view(z) {
             ComplexView::Real(x) => Ok(self.0.of_real(Reals(self.0).exact(x)?)),
             ComplexView::Complex { re, im } => self.rectangular(Reals(self.0).exact(re)?, Reals(self.0).exact(im)?),
-        }
-    }
-
-    pub fn neg(self, z: H::Number) -> Res<H> {
-        match self.0.complex_view(z) {
-            ComplexView::Real(x) => Ok(self.0.of_real(Reals(self.0).neg(x)?)),
-            ComplexView::Complex { re, im } => self.rectangular(Reals(self.0).neg(re)?, Reals(self.0).neg(im)?),
         }
     }
 

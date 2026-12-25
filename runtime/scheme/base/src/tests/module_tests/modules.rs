@@ -107,11 +107,11 @@ impl Runtime {
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
-const EXPAND_KINDS: [ExpandErrorKind; 24] = {
+const EXPAND_KINDS: [ExpandErrorKind; 23] = {
     use ExpandErrorKind::*;
     [
         BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined, NoConstructor,
-        Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, NotAForm, UnknownIntrinsic,
+        Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, UnknownIntrinsic,
         NoSpread, Label, LabelInLambda, Language,
     ]
 };

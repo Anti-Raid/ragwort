@@ -241,17 +241,6 @@ impl<'gc> SyntaxContext<'gc> {
         Ok(Self(context))
     }
 
-    pub fn of(value: Value<'gc>) -> Option<Self> {
-        match Data::of(value) {
-            Some(Data::SyntaxContext(context)) => Some(Self(context)),
-            _ => None,
-        }
-    }
-
-    pub fn value(self, mc: &Mutation<'gc>) -> Value<'gc> {
-        Value::object(mc, self.0)
-    }
-
     pub fn scopes(self, mc: &Mutation<'gc>) -> impl ExactSizeIterator<Item = SyntaxScope<'gc>> + use<'gc> {
         let items = self.0.items(mc);
         (0..items.len()).map(move |i| SyntaxScope(items.get(i)))
@@ -265,17 +254,6 @@ pub struct SyntaxOrigin<'gc>(Gc<'gc, objects::SyntaxOrigin>);
 impl<'gc> SyntaxOrigin<'gc> {
     pub fn new(mc: &Mutation<'gc>, span: SyntaxSpan<'gc>, parent: Option<Self>) -> Result<Self, OutOfMemory> {
         Ok(Self(objects::SyntaxOrigin::new(mc, span.source_gc(), span.word(), parent.map(|origin| origin.0))?))
-    }
-
-    pub fn of(value: Value<'gc>) -> Option<Self> {
-        match Data::of(value) {
-            Some(Data::SyntaxOrigin(origin)) => Some(Self(origin)),
-            _ => None,
-        }
-    }
-
-    pub fn value(self, mc: &Mutation<'gc>) -> Value<'gc> {
-        Value::object(mc, self.0)
     }
 
     pub fn span(self, mc: &Mutation<'gc>) -> SyntaxSpan<'gc> {
@@ -385,17 +363,6 @@ impl<'gc> SyntaxMeta<'gc> {
         origin: Option<SyntaxOrigin<'gc>>,
     ) -> Result<Self, OutOfMemory> {
         Ok(Self(objects::SyntaxMeta::new(mc, kind.tag(), context.map(|inner| inner.0), origin.map(|inner| inner.0))?))
-    }
-
-    pub fn of(value: Value<'gc>) -> Option<Self> {
-        match Data::of(value) {
-            Some(Data::SyntaxMeta(meta)) => Some(Self(meta)),
-            _ => None,
-        }
-    }
-
-    pub fn value(self, mc: &Mutation<'gc>) -> Value<'gc> {
-        Value::object(mc, self.0)
     }
 
     /// Returns `None` if the stored tag is invalid.

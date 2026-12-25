@@ -74,7 +74,7 @@ fn iterator_lists_preserve_tails_and_cached_lengths() {
         assert_eq!(fixnums(&p, list), [0, 1, 2, 3, 4]);
         let mut rest = list;
         for len in (1..=5).rev() {
-            let pair = p.pair(rest).unwrap();
+            let pair = Pair::of(rest).unwrap();
             assert_eq!(pair.list_len(mc), Some(len));
             rest = pair.tail(mc);
         }
@@ -105,9 +105,9 @@ fn other_objects_are_not_pairs() {
         let p = Pairs::new(mc);
         let h = Nums::new(mc);
         let big = Ints(&h).add(Ints(&h).from_i64(Value::MAX_FIXNUM).unwrap(), Ints(&h).from_i64(1).unwrap()).unwrap();
-        assert!(p.pair(big.value()).is_none());
+        assert!(Pair::of(big.value()).is_none());
         let holder = p.cons(big.value(), Value::NULL).unwrap();
-        assert!(p.pair(holder.value(mc)).is_some());
+        assert!(Pair::of(holder.value(mc)).is_some());
         assert_eq!(p.list_len(big.value()), None);
         assert_eq!(p.elements(fix(1)).count(), 0);
     });
@@ -136,7 +136,7 @@ fn long_lists_keep_their_length_through_collections() {
         let p = Pairs::new(mc);
         let list = mc.root(0);
         assert_eq!(p.list_len(list), Some(n as u64));
-        let tail = p.pair(list).unwrap().tail(mc);
+        let tail = Pair::of(list).unwrap().tail(mc);
         assert_eq!(p.list_len(tail), Some(n as u64 - 1));
         assert!(p.elements(list).map(|x| x.as_fixnum().unwrap()).eq(0..n));
     });

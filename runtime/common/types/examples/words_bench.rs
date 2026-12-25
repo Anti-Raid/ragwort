@@ -1,4 +1,4 @@
-//! Benchmarks the collector: allocation, collections, barriers, weak references and frames. Objects are a
+//! Benchmarks the collector: allocation, collections, barriers and weak references. Objects are a
 //! header word and two fields. Run with `--release`.
 
 use std::hint::black_box;
@@ -257,61 +257,6 @@ fn main() {
             start.elapsed()
         });
     }
-
-    for (name, on_stack) in [("register moves 50M, frame", true), ("register moves 50M, locks", false)] {
-        time(name, 7, || {
-            let mut arena = Arena::new(REGION, 1);
-            let stack = arena.mutate(|mc| {
-                let p = pair(mc, Value::NULL, Value::NULL);
-                let v = Vector::new(mc, 2048, p).expect("alloc");
-                mc.set_root(0, Value::object(mc, v));
-                let segment = mc.alloc_items::<Segment, 1>([0], 2048, p).expect("alloc");
-                mc.stack(segment).expect("stack")
-            });
-            arena.collect();
-            let start = Instant::now();
-            arena.mutate(|mc| {
-                if on_stack {
-                    let f = black_box(stack.frame(mc, 0).expect("frame"));
-                    for i in 0..50_000_000u32 {
-                        f.set((i.wrapping_mul(7)) as u8, f.get((i.wrapping_mul(13)) as u8));
-                    }
-                } else {
-                    let slots = mc.root(0).downcast::<Vector>(mc).expect("vector").items(mc);
-                    let r = black_box(slots.window().expect("window"));
-                    for i in 0..50_000_000u32 {
-                        r.set(mc, (i.wrapping_mul(7)) as u8, r.get((i.wrapping_mul(13)) as u8));
-                    }
-                }
-            });
-            start.elapsed()
-        });
-    }
-
-    time("frame per call 20M", 7, || {
-        let mut arena = Arena::new(REGION, 1);
-        let stack = arena.mutate(|mc| {
-            let segment = Segment::new(mc, 4096).expect("alloc");
-            mc.stack(segment).expect("stack")
-        });
-        arena.collect();
-        let start = Instant::now();
-        arena.mutate(|mc| {
-            let (mut fp, mut acc) = (0, fixnum(0));
-            for _ in 0..20_000_000u32 {
-                let f = black_box(&stack).frame(mc, fp).expect("frame");
-                f.set(0, acc);
-                acc = f.get(1);
-                fp = if fp + 16 > 4096 - WINDOW {
-                    0
-                } else {
-                    fp + 16
-                };
-            }
-            black_box(acc);
-        });
-        start.elapsed()
-    });
 
     let slices = {
         let mut arena = Arena::new(REGION, 1);

@@ -1,18 +1,17 @@
-//! Describes runtime errors for every back end: decodes raised conditions, names the operations they blame, and turns the
+//! Describes runtime errors for every back end: names the operations that raised conditions blame, and turns the
 //! call traces recorded in them into tracebacks. A runtime supplies what only it knows about its code through [`CodeInfo`].
 
 use ragwort_common_types::gc::{Gc, Mutation, Value};
-use ragwort_common_types::num::NumError;
 use ragwort_common_types::pair::{Pair, Pairs};
-use ragwort_common_types::string::{self, StrError, Strings};
+use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::syntax::SyntaxSource;
 use ragwort_common_types::vector::AnyVector;
 
-use crate::failure::{Failure, Operation};
+use crate::failure::Operation;
 use crate::arity::ExpectedArity;
 use crate::objects::{Condition, ConditionFields, StructType, StructTypeFields};
-use crate::{Argument, Fault};
+use crate::Fault;
 
 /// What only a runtime knows about its procedures and code. A condition's trace holds pairs of a code value and a position
 /// that the runtime chose, and only the runtime can read them.
@@ -36,7 +35,7 @@ pub trait CodeInfo<'gc>: Copy {
 }
 
 /// Builds and reads error reports and tracebacks for the runtime whose code `C` describes:
-/// `Reports(mc, code).decode(raised)`.
+/// `Reports(mc, code).trace(trace)`.
 #[derive(Clone, Copy)]
 pub struct Reports<'m, 'gc, C>(pub &'m Mutation<'gc>, pub C);
 
@@ -71,14 +70,7 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         self.1.procedure_name(self.0, procedure)
     }
 
-    /// Returns whether `value` is a valid target for [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST):
-    /// a procedure, a symbol, or a `(symbol . ...)` pair (allowing hosts to attach dispatch metadata in the cdr).
-    pub fn runs_for(self, value: Value<'gc>) -> bool {
-        let mc = self.0;
-        Symbol::of(value).is_some() || Pair::of(value).is_some_and(|entry| Symbol::of(entry.head(mc)).is_some()) || self.1.is_procedure(mc, value)
-    }
-
-    /// Extracts the display symbol from a [`Reports::runs_for`] target: the symbol itself, the car of a pair, or the procedure's name.
+    /// Extracts the display symbol from a value that names a procedure: the symbol itself, the car of a pair, or the procedure's name.
     pub fn named(self, value: Value<'gc>) -> Option<Symbol<'gc>> {
         let mc = self.0;
         if let Some(symbol) = Symbol::of(value) {
@@ -218,56 +210,38 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         Ok(all)
     }
 
-    /// Decodes a raised value into a structured [`Raised`] variant without building a call trace.
-    pub fn decode(self, raised: Value<'gc>) -> Raised<'gc> {
+    /// Describes the [`Fault::Arity`] of a condition with `operation` and the irritants `operands`.
+    pub fn mismatch(self, operation: Option<Operation>, operands: Value<'gc>) -> Mismatch<'gc> {
         let mc = self.0;
-        let Some(condition) = raised.downcast::<Condition>(mc) else { return Raised::Value(raised) };
-        let Some(&Failure { fault, operation }) = condition.failure(mc) else { return Raised::Value(raised) };
-        let (message, operands) = (condition.message(mc), condition.irritants(mc));
         let first = Pair::of(operands).map(|cell| cell.head(mc));
-        match fault {
-            Fault::WrongType => Raised::WrongType { operation, operands, argument: None },
-            Fault::WrongArgument(argument) => Raised::WrongType { operation, operands, argument: Some(argument) },
-            Fault::OutOfRange => Raised::OutOfRange { operation, operands, argument: None },
-            Fault::ArgumentOutOfRange(argument) => Raised::OutOfRange { operation, operands, argument: Some(argument) },
-            Fault::Immutable => Raised::Immutable { operation, operands },
-            Fault::Num(error) => Raised::Number { error, operation, operands },
-            Fault::Str(error) => Raised::String { error, operation, operands },
+        match operation {
             // The operation ran for the first value. The fault is reported as for a call of it: what it takes, and the number of the other values.
             // A host call's first irritant is its name, so it is reported the same way.
-            Fault::Arity if matches!(operation, Some(Operation::First | Operation::Host(_))) => {
+            Some(Operation::First | Operation::Host(_)) => {
                 let given = Pair::of(operands).and_then(|cell| Pairs::new(mc).list_len(cell.tail(mc)));
-                Raised::Arity {
+                Mismatch {
                     operation: None,
                     procedure: first,
                     expected: first.and_then(|proc| self.procedure_expected_arity(proc)),
                     given: given.and_then(|given| usize::try_from(given).ok()).unwrap_or(0),
                 }
             }
-            Fault::Arity if operation.is_some() => Raised::Arity {
+            Some(named) => Mismatch {
                 operation,
                 procedure: None,
-                expected: operation.and_then(|operation| self.operation_arity(operation)),
+                expected: self.operation_arity(named),
                 given: Pair::of(operands).and_then(|cell| cell.list_len(mc)).unwrap_or(0) as usize,
             },
-            Fault::Arity => {
+            None => {
                 // A call's arity fault lists the procedure and the number of arguments it was given.
                 let given = Pair::of(operands).and_then(|cell| Pair::of(cell.tail(mc))).and_then(|cell| cell.head(mc).as_fixnum());
-                Raised::Arity {
+                Mismatch {
                     operation,
                     procedure: first,
                     expected: first.and_then(|proc| self.procedure_expected_arity(proc)),
                     given: given.and_then(|given| usize::try_from(given).ok()).unwrap_or(0),
                 }
             }
-            // For the `values` operation, the irritants are the values it was given. For a load, the only irritant is the number of values.
-            Fault::ValueCount if operation.is_some() => Raised::ValueCount { received: Pairs::new(mc).list_len(operands).and_then(|received| usize::try_from(received).ok()) },
-            Fault::ValueCount => Raised::ValueCount { received: first.and_then(Value::as_fixnum).and_then(|received| usize::try_from(received).ok()) },
-            Fault::NotProcedure => Raised::NotProcedure { value: first },
-            Fault::Unbound => Raised::Unbound { name: first.and_then(Symbol::of) },
-            Fault::Syntax => Raised::Syntax { message, irritants: operands },
-            Fault::Error => Raised::Error { message, irritants: operands },
-            fault => Raised::Other { fault, operation, operands },
         }
     }
 
@@ -298,12 +272,6 @@ pub enum Name<'gc> {
     Operation(&'static str),
     /// Procedure name or symbol targeted by a [`Traits::FOR_FIRST`](crate::Traits::FOR_FIRST) operation.
     Symbol(Symbol<'gc>),
-}
-
-/// The operation blamed for a fault, when it has a name, and the values it was given.
-pub struct Origin<'gc> {
-    pub operation: Option<Operation>,
-    pub irritants: Value<'gc>,
 }
 
 /// The maximum number of calls a trace records. A deeper call stack is recorded from its innermost call outward and marked as truncated.
@@ -412,45 +380,23 @@ impl<'gc> Entry<'gc> {
     }
 }
 
-/// Structured representation of a raised value for host matching, valid within the producing mutation.
-/// `operation` is the failing built-in or host operation (if known) and `operands` are its arguments.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Raised<'gc> {
-    /// An operation was given a value of the wrong type. `argument` names it, when the operation said which one.
-    WrongType { operation: Option<Operation>, operands: Value<'gc>, argument: Option<Argument> },
-    /// An operation was given an index or another value outside the range it accepts. `argument` names it, when the operation said
-    /// which one.
-    OutOfRange { operation: Option<Operation>, operands: Value<'gc>, argument: Option<Argument> },
-    /// An operation tried to change an immutable object.
-    Immutable { operation: Option<Operation>, operands: Value<'gc> },
-    /// A numeric operation failed. `error` gives the reason.
-    Number { error: NumError, operation: Option<Operation>, operands: Value<'gc> },
-    /// A string operation failed. `error` gives the reason.
-    String { error: StrError, operation: Option<Operation>, operands: Value<'gc> },
-    /// A procedure or operation was called with a number of arguments it does not accept. `procedure` is the procedure that was called, when the call was to a procedure and not to a built-in operation.
-    Arity { operation: Option<Operation>, procedure: Option<Value<'gc>>, expected: Option<ExpectedArity>, given: usize },
-    /// A place that takes exactly one value received `received` values.
-    ValueCount { received: Option<usize> },
-    /// A call's target was not a procedure.
-    NotProcedure { value: Option<Value<'gc>> },
-    /// A variable was read or assigned before its definition ran.
-    Unbound { name: Option<Symbol<'gc>> },
-    /// A macro reported a syntax error.
-    Syntax { message: Value<'gc>, irritants: Value<'gc> },
-    /// The program called `(error message irritant ...)`.
-    Error { message: Value<'gc>, irritants: Value<'gc> },
-    /// A fault of any other kind.
-    Other { fault: Fault, operation: Option<Operation>, operands: Value<'gc> },
-    /// The program raised a value that is not an error object.
-    Value(Value<'gc>),
+/// A call with a number of arguments that its target does not accept. See [`Reports::mismatch`].
+pub struct Mismatch<'gc> {
+    /// The operation that was called, if the call was to a built-in one.
+    pub operation: Option<Operation>,
+    /// The procedure that was called, if the call was to a procedure.
+    pub procedure: Option<Value<'gc>>,
+    pub expected: Option<ExpectedArity>,
+    pub given: usize,
 }
 
-/// A description of a raised value for a host: the raised value, the decoded error, and the calls that were in progress.
+/// A description of a raised value for a host: the raised value and the calls that were in progress.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report<'gc> {
     /// The value that was raised.
     pub value: Value<'gc>,
-    pub error: Raised<'gc>,
+    /// Whether the value is an error object.
+    pub is_error: bool,
     pub trace: Trace,
 }
 
@@ -459,7 +405,8 @@ impl<'gc> Report<'gc> {
     /// the runtime's code. `trace` is the trace that the runtime recorded for a value that is no condition, or `#f`.
     pub fn of<C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, raised: Value<'gc>, trace: Value<'gc>) -> Self {
         let reports = Reports(mc, code);
-        Report { value: raised, error: reports.decode(raised), trace: reports.trace(reports.trace_of(raised, trace)) }
+        let is_error = raised.downcast::<Condition>(mc).is_some_and(|condition| condition.failure(mc).is_some());
+        Report { value: raised, is_error, trace: reports.trace(reports.trace_of(raised, trace)) }
     }
 }
 

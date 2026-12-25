@@ -87,10 +87,6 @@ impl Backing {
         .flatten()
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
     #[inline]
     pub(crate) fn words(&self) -> &[Cell<u64>] {
         // SAFETY: `start` is a multiple of 8. A non-empty region's words lie in a block that only this backing uses: memory

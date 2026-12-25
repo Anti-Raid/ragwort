@@ -4,7 +4,7 @@
 use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::vector::Vectors;
-use ragwort_compiler::wasm::codegen::ProgramValue;
+use ragwort_compiler::wasm::ProgramValue;
 use ragwort_wasm_layout::{PROGRAM_CODE_HEADER, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE, PROGRAM_CONSTANTS};
 
 use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL, code, report_i32, room, with_arena_mut, with_mutation_i32, with_mutation_u64};

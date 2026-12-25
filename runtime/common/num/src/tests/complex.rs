@@ -87,7 +87,7 @@ fn elementary_functions() {
         for _ in 0..ROUNDS / WIDTHS.len() {
             let z = moderate(&h, &mut rng, true);
             let zs = h.show_number(z);
-            let loose = !Complexes(&h).is_real(z);
+            let loose = !matches!(h.complex_view(z), ComplexView::Real(_));
             for (name, f) in functions {
                 let loose = loose || name.starts_with('a');
                 near(&mut oracle, &[name.into(), (loose as u8).to_string(), zs.clone()], show(&h, f(&h, z)));

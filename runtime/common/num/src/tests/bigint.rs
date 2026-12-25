@@ -29,24 +29,6 @@ fn addition_subtraction_and_comparison() {
 }
 
 #[test]
-fn signed_addition_and_subtraction() {
-    let (mut rng, mut oracle) = (Rng(2), Oracle::default());
-    for _ in 0..ROUNDS {
-        let (x, y) = (rng.digits(6), rng.digits(6));
-        let (x, y) = (Digits::new(&x), Digits::new(&y));
-        let (xn, yn) = (rng.bool(), rng.bool());
-        let mut z = vec![7; x.len().max(y.len()) + 1];
-        let negative = RWDigits::new(&mut z).add_signed(x, xn, y, yn);
-        assert!(!(negative && Digits::of_mut(&mut z).is_zero()), "negative zero");
-        oracle.case("add", &[signed(x, xn), signed(y, yn)], signed(Digits::of_mut(&mut z), negative));
-        let negative = RWDigits::new(&mut z).subtract_signed(x, xn, y, yn);
-        assert!(!(negative && Digits::of_mut(&mut z).is_zero()), "negative zero");
-        oracle.case("sub", &[signed(x, xn), signed(y, yn)], signed(Digits::of_mut(&mut z), negative));
-    }
-    oracle.check();
-}
-
-#[test]
 fn multiplication() {
     let (mut rng, mut oracle) = (Rng(3), Oracle::default());
     for _ in 0..ROUNDS {

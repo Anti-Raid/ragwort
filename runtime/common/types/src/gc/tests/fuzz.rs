@@ -25,7 +25,7 @@ const SLOTS: usize = 16;
 /// The number of roots. Root 0 holds the slots. Roots 1 to 3 hold the ephemeron table, the weak-object table and the strong table. Root 4 holds the
 /// segments that the stack retired.
 const ROOTS: usize = 5;
-const SEGMENT: usize = WINDOW + 128;
+const SEGMENT: usize = 192;
 const RETIRED: usize = 3;
 const MAX_TEXT: usize = 1500;
 const MAX_STRONG: usize = 24;
@@ -443,30 +443,23 @@ fn model_fuzz() {
                                 Got::Id(old.map(|o| o.id(mc)))
                             }
                             25 | 26 => {
-                                let (base, top) = (stack.base(), stack.top().min(SEGMENT));
-                                let Some(room) = (SEGMENT - WINDOW + 1).checked_sub(base).filter(|&n| n > 0) else { return Ok(Got::Writes(Vec::new())) };
-                                let fp = base + rng.below(room);
-                                let frame = stack.frame(mc, fp).unwrap();
+                                let top = stack.top().min(SEGMENT);
                                 let mut writes = Vec::new();
                                 for _ in 0..1 + rng.below(6) {
-                                    let r = rng.below(WINDOW);
+                                    let slot = rng.below(SEGMENT);
                                     let o = items.get(rng.below(SLOTS));
-                                    frame.set(r as u8, o.map_or(Value::VOID, |o| Value::object(mc, o)));
+                                    stack.set(mc, slot, o.map_or(Value::VOID, |o| Value::object(mc, o)));
                                     // Slots from `top` up are dead, and collections reset them to void. So the model does not record writes to them.
-                                    if fp + r < top {
-                                        writes.push((fp + r, o.map(|o| o.id(mc))));
+                                    if slot < top {
+                                        writes.push((slot, o.map(|o| o.id(mc))));
                                     }
                                 }
                                 Got::Writes(writes)
                             }
                             27 => {
-                                let (base, top) = (stack.base(), stack.top().min(SEGMENT));
-                                match rng.below(5) {
-                                    0 if base < top => {
-                                        stack.capture(mc, base + 1 + rng.below(top - base)).unwrap();
-                                        Got::Done
-                                    }
-                                    1 => {
+                                let top = stack.top().min(SEGMENT);
+                                match rng.below(3) {
+                                    0 => {
                                         let new = Segment::new(mc, SEGMENT)?;
                                         let (list, old) = (retired(mc), Value::object(mc, stack.segment(mc)));
                                         let at = if list.len(mc) < RETIRED {
@@ -480,12 +473,8 @@ fn model_fuzz() {
                                         stack.switch(mc, new);
                                         Got::Retired(at)
                                     }
-                                    2 => {
-                                        stack.park(mc);
-                                        Got::Done
-                                    }
-                                    3 => {
-                                        let top = base + rng.below(top - base + 1);
+                                    1 => {
+                                        let top = rng.below(top + 1);
                                         stack.set_top(top);
                                         Got::Top(top)
                                     }

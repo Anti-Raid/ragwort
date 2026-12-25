@@ -40,7 +40,6 @@ mod print;
 mod verify;
 
 pub use flow::Flow;
-pub use print::{Args, Constant, PrimName, Spread, Vals};
 
 #[cfg(test)]
 #[path = "tests/l5.rs"]
@@ -104,14 +103,6 @@ pub struct Guard {
     pub handler: Block,
     /// Whether a value that the guard catches gets a traceback when it is raised.
     pub traced: bool,
-}
-
-impl Function<'_, '_> {
-    /// Returns the handler that catches a raise in block `block`, if the block is in the body of a guard.
-    pub fn handler_of(&self, block: usize) -> Option<Block> {
-        let guard = self.blocks[block].guard?;
-        Some(self.guards[guard as usize].handler)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -273,6 +264,7 @@ impl End<'_, '_> {
         uses
     }
 
+    #[cfg(any(debug_assertions, test))]
     pub fn each_use(&self, mut visit: impl FnMut(Val)) {
         match self {
             End::Jump(_, args) | End::ReturnValues { args, .. } | End::TailPrim { args, .. } => args.iter().for_each(|&value| visit(value)),

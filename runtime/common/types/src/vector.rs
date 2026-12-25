@@ -133,13 +133,6 @@ impl<'gc> AnyVector<'gc> {
         items.set(mc, index, value);
         Ok(())
     }
-
-    pub fn value(self, mc: &Mutation<'gc>) -> Value<'gc> {
-        match self {
-            Self::Mutable(vector) => vector.value(mc),
-            Self::Immutable(vector) => vector.value(mc),
-        }
-    }
 }
 
 /// The error of a failed write to a vector.

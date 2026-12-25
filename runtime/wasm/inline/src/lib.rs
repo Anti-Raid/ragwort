@@ -142,12 +142,7 @@ pub enum Import {
     BoxGet,
     MakeWinder,
     MakeClosure,
-    VectorLen,
-    VectorRef,
-    StructRef,
-    StructIs,
     WriteBarrier,
-    VectorSet,
     BoxSet,
     StackWindow,
     StackGrow,
@@ -158,7 +153,7 @@ pub enum Import {
 }
 
 impl Import {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 21;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
@@ -173,12 +168,7 @@ impl Import {
         Import::BoxGet,
         Import::MakeWinder,
         Import::MakeClosure,
-        Import::VectorLen,
-        Import::VectorRef,
-        Import::StructRef,
-        Import::StructIs,
         Import::WriteBarrier,
-        Import::VectorSet,
         Import::BoxSet,
         Import::StackWindow,
         Import::StackGrow,
@@ -204,12 +194,7 @@ impl Import {
             Import::BoxGet => "gc_box_get",
             Import::MakeWinder => "gc_make_winder",
             Import::MakeClosure => "gc_make_closure",
-            Import::VectorLen => "gc_vector_len",
-            Import::VectorRef => "gc_vector_ref",
-            Import::StructRef => "gc_struct_ref",
-            Import::StructIs => "gc_struct_is",
             Import::WriteBarrier => "gc_write_barrier",
-            Import::VectorSet => "gc_vector_set",
             Import::BoxSet => "gc_box_set",
             Import::StackWindow => "gc_stack_window",
             Import::StackGrow => "gc_stack_grow",
@@ -230,14 +215,13 @@ impl Import {
             | Import::LayoutStamp
             | Import::StackWindow
             | Import::HintEpochAddr => &[],
-            Import::Car | Import::Cdr | Import::MakeBox | Import::BoxGet | Import::VectorLen => &[ValType::I64],
+            Import::Car | Import::Cdr | Import::MakeBox | Import::BoxGet => &[ValType::I64],
             Import::StackGrow | Import::HintCells | Import::TableSetHinted => &[ValType::I32],
             Import::TableGetHinted => &[ValType::I64, ValType::I64, ValType::I32],
-            Import::VectorRef | Import::StructRef => &[ValType::I64, ValType::I32],
-            Import::Cons | Import::StructIs | Import::BoxSet => &[ValType::I64, ValType::I64],
+            Import::Cons | Import::BoxSet => &[ValType::I64, ValType::I64],
             Import::MakeWinder => &[ValType::I64, ValType::I64, ValType::I64],
             Import::MakeClosure => &[ValType::I32, ValType::I32, ValType::I32],
-            Import::WriteBarrier | Import::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
+            Import::WriteBarrier => &[ValType::I64, ValType::I32, ValType::I64],
         }
     }
 
@@ -248,10 +232,7 @@ impl Import {
             | Import::MarkingAddr
             | Import::AllocWindow
             | Import::LastErrorAddr
-            | Import::VectorLen
-            | Import::StructIs
             | Import::WriteBarrier
-            | Import::VectorSet
             | Import::BoxSet
             | Import::StackWindow
             | Import::StackGrow
@@ -265,8 +246,6 @@ impl Import {
             | Import::BoxGet
             | Import::MakeWinder
             | Import::MakeClosure
-            | Import::VectorRef
-            | Import::StructRef
             | Import::TableGetHinted
             | Import::TableSetHinted => &[ValType::I64],
         }
@@ -466,21 +445,6 @@ impl HintCell {
     }
 }
 
-/// The type test of an item read: one type, or either vector type.
-#[derive(Clone, Copy)]
-enum Owner {
-    One(ObjectLayout),
-    Vectors(ObjectLayout, ObjectLayout),
-}
-
-impl Owner {
-    fn layout(self) -> ObjectLayout {
-        match self {
-            Owner::One(layout) | Owner::Vectors(layout, _) => layout,
-        }
-    }
-}
-
 /// Emits the fast paths for one module. Value arguments are `i64` locals, and indexes are `i32` locals.
 #[derive(Clone, Copy)]
 pub struct FastPaths {
@@ -577,11 +541,6 @@ impl FastPaths {
         self.is_kind(code, value, Kinds::of(Kind::Pair));
     }
 
-    /// Pushes 1 if the kind of `value` is vector, mutable or not, else 0.
-    pub fn is_vector(&self, code: &mut InstructionSink<'_>, value: u32) {
-        self.is_kind(code, value, Kinds::of(Kind::Vector));
-    }
-
     /// Pushes 1 if `value` refers to an object of either type, which have the same fields, else 0.
     fn is_either(&self, code: &mut InstructionSink<'_>, value: u32, one: ObjectLayout, other: ObjectLayout) {
         let (low, high) = if one.number < other.number {
@@ -606,14 +565,6 @@ impl FastPaths {
             .i64_rotr()
             .i64_const(2)
             .i64_lt_u();
-    }
-
-    /// Pushes the test of an item read's owner type.
-    fn is_owner(&self, code: &mut InstructionSink<'_>, value: u32, owner: Owner) {
-        match owner {
-            Owner::One(layout) => self.is_object(code, value, layout),
-            Owner::Vectors(mutable, immutable) => self.is_either(code, value, mutable, immutable),
-        }
     }
 
     /// Pushes the byte address of the header of the object `value` refers to, masked as the collector masks it.
@@ -646,35 +597,9 @@ impl FastPaths {
         code.local_get(self.result);
     }
 
-    /// Reads item `index` of an object of type `owner`, or calls `fallback` with `value` and `index`.
-    fn item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, owner: Owner, fallback: Import) {
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        self.is_owner(code, value, owner);
-        code.i32_eqz().br_if(0);
-        self.header(code, value);
-        code.local_tee(self.scratch);
-        Self::item_count(code, self.memarg(0));
-        code.local_get(index).i32_le_u().br_if(0);
-        code.local_get(self.scratch)
-            .local_get(index)
-            .i32_const(3)
-            .i32_shl()
-            .i32_add()
-            .i64_load(self.memarg(owner.layout().items_offset()))
-            .local_set(self.result)
-            .br(1)
-            .end();
-        code.local_get(value).local_get(index).call(self.function(fallback)).local_set(self.result).end();
-        code.local_get(self.result);
-    }
-
     /// Replaces the header address on the stack with the object's item count. `header` reads the header word.
     fn item_count(code: &mut InstructionSink<'_>, header: MemArg) {
         code.i64_load(header).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().i32_wrap_i64();
-    }
-
-    fn vectors() -> Owner {
-        Owner::Vectors(VECTOR, IMMUTABLE_VECTOR)
     }
 
     /// `gc_car`: pushes the head of the pair `value`.
@@ -1843,26 +1768,9 @@ impl FastPaths {
         self.field(code, value, BOX, BOX_VALUE, Import::BoxGet);
     }
 
-    /// `gc_vector_len`: pushes the length of the vector `value` as an `i32`. Overwrites the scratch local.
-    pub fn vector_len(&self, code: &mut InstructionSink<'_>, value: u32) {
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        self.is_owner(code, value, Self::vectors());
-        code.i32_eqz().br_if(0);
-        self.header(code, value);
-        Self::item_count(code, self.memarg(0));
-        code.local_set(self.scratch).br(1).end();
-        code.local_get(value).call(self.function(Import::VectorLen)).local_set(self.scratch).end();
-        code.local_get(self.scratch);
-    }
-
-    /// `gc_vector_ref`: pushes item `index` of the vector `value`.
-    pub fn vector_ref(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
-        self.item(code, value, index, Self::vectors(), Import::VectorRef);
-    }
-
     /// Pushes 1 if `value` refers to a vector, mutable or not, else 0.
     pub fn is_vector_object(&self, code: &mut InstructionSink<'_>, value: u32) {
-        self.is_owner(code, value, Self::vectors());
+        self.is_either(code, value, VECTOR, IMMUTABLE_VECTOR);
     }
 
     /// Pushes the address of the header of the object `value`, as an `i32`. The caller has checked that `value` is an object,
@@ -1881,7 +1789,7 @@ impl FastPaths {
     /// and an `index` below its [`FastPaths::vector_count`].
     pub fn vector_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
         self.header(code, value);
-        code.local_get(index).i32_const(3).i32_shl().i32_add().i64_load(self.memarg(Self::vectors().layout().items_offset()));
+        code.local_get(index).i32_const(3).i32_shl().i32_add().i64_load(self.memarg(VECTOR.items_offset()));
     }
 
     /// Stores `new` as item `index`, an `i32` local, of the mutable vector `value`, and applies the write barrier. `value` must
@@ -1921,11 +1829,6 @@ impl FastPaths {
         self.write_barrier(code, value, Slot::Item(MODULE, index), new, shared);
     }
 
-    /// `gc_struct_ref`: pushes field `index` of the struct instance `value`.
-    pub fn struct_ref(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
-        self.item(code, value, index, Owner::One(STRUCT), Import::StructRef);
-    }
-
     /// Pushes 1 if `value` is `#f`, `#nil` or `#none`, which a conditional treats as false, else 0.
     pub fn is_false(&self, code: &mut InstructionSink<'_>, value: u32) {
         code.local_get(value).i64_const(!FALSE_IDS as i64).i64_and().i64_const(FALSE as i64).i64_eq();
@@ -1948,28 +1851,6 @@ impl FastPaths {
         }
     }
 
-    /// `gc_struct_is`: pushes 1 if `value` is an instance of the struct type `ty` or of a subtype. An instance of `ty`
-    /// itself needs no call. Any other case calls the runtime, which walks the parent types. Overwrites the scratch local.
-    pub fn struct_is(&self, code: &mut InstructionSink<'_>, value: u32, ty: u32) {
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        self.is_object(code, value, STRUCT);
-        code.i32_eqz().br_if(0);
-        self.is_object(code, ty, STRUCT_TYPE);
-        code.i32_eqz().br_if(0);
-        self.header(code, value);
-        // The type field holds the type's word index in its low 32 bits.
-        code.i32_load(MemArg {
-            offset: u64::from(STRUCT.field_offset(STRUCT_KIND)),
-            align: 2,
-            target: MemArgTarget::Memory(self.memory),
-            ordering: None,
-        });
-        code.local_get(ty).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u().i32_wrap_i64().i32_ne().br_if(0);
-        code.i32_const(1).local_set(self.scratch).br(1).end();
-        code.local_get(value).local_get(ty).call(self.function(Import::StructIs)).local_set(self.scratch).end();
-        code.local_get(self.scratch);
-    }
-
     /// `gc_box_set`: stores `new` in the box `value` and pushes 0, the status of a success. `shared` is that of
     /// [`FastPaths::write_barrier`].
     pub fn box_set(&self, code: &mut InstructionSink<'_>, value: u32, new: u32, shared: Option<u32>) {
@@ -1981,29 +1862,6 @@ impl FastPaths {
         self.write_barrier(code, value, Slot::Field(BOX, BOX_VALUE), new, shared);
         code.i32_const(0).local_set(self.scratch).br(1).end();
         code.local_get(value).local_get(new).call(self.function(Import::BoxSet)).local_set(self.scratch).end();
-        code.local_get(self.scratch);
-    }
-
-    /// `gc_vector_set`: stores `new` as item `index` of the mutable vector `value` and pushes 0. `shared` is that of
-    /// [`FastPaths::write_barrier`].
-    pub fn vector_set(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32, shared: Option<u32>) {
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        self.is_object(code, value, VECTOR);
-        code.i32_eqz().br_if(0);
-        self.header(code, value);
-        code.local_tee(self.scratch);
-        Self::item_count(code, self.memarg(0));
-        code.local_get(index).i32_le_u().br_if(0);
-        code.local_get(self.scratch)
-            .local_get(index)
-            .i32_const(3)
-            .i32_shl()
-            .i32_add()
-            .local_get(new)
-            .i64_store(self.memarg(VECTOR.items_offset()));
-        self.write_barrier(code, value, Slot::Item(VECTOR, index), new, shared);
-        code.i32_const(0).local_set(self.scratch).br(1).end();
-        code.local_get(value).local_get(index).local_get(new).call(self.function(Import::VectorSet)).local_set(self.scratch).end();
         code.local_get(self.scratch);
     }
 

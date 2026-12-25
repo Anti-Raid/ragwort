@@ -9,7 +9,6 @@ pub use gc::Error;
 pub use ragwort_common_derive::Named;
 
 pub mod bytevector;
-pub mod constant;
 pub mod equal;
 pub mod external;
 pub mod fault;

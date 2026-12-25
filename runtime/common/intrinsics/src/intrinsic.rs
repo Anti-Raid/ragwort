@@ -41,13 +41,13 @@ pub enum Intrinsic {
     /// (`cdr`).
     #[op("cons", 2, DISCARD | TRUTHY, makes = Pair)] Cons,
     /// `(car lst)`: returns the head (first element) of pair `lst`.
-    #[op("car", 1, FOLD | REORDER | DIRECT, rule = ListsArea::rule_car, needs_first = Kinds::of(Kind::Pair))] Car,
+    #[op("car", 1, FOLD | REORDER, rule = ListsArea::rule_car, needs_first = Kinds::of(Kind::Pair))] Car,
     /// `(cdr lst)`: returns the tail (second element) of pair `lst`.
-    #[op("cdr", 1, FOLD | REORDER | DIRECT, rule = ListsArea::rule_cdr, needs_first = Kinds::of(Kind::Pair))] Cdr,
+    #[op("cdr", 1, FOLD | REORDER, rule = ListsArea::rule_cdr, needs_first = Kinds::of(Kind::Pair))] Cdr,
     /// `(null? x)`: returns `#t` if `x` is the empty list `'()`, and `#f` otherwise.
-    #[op("null?", 1, FOLD | DISCARD | PREDICATE | DIRECT, returns = facts::BOOLEAN, test = facts::kind(Kind::Null))] IsNull,
+    #[op("null?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Null))] IsNull,
     /// `(pair? x)`: returns `#t` if `x` is a pair, and `#f` otherwise.
-    #[op("pair?", 1, FOLD | DISCARD | PREDICATE | DIRECT, returns = facts::BOOLEAN, test = facts::kind(Kind::Pair))] IsPair,
+    #[op("pair?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Pair))] IsPair,
     /// `(list? x)`: returns `#t` if `x` is a proper list (either the empty list `'()` or a chain of
     /// pairs terminating in `'()`), evaluated in $O(1)$ constant time.
     #[op("list?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::list())] IsList,
@@ -217,29 +217,29 @@ pub enum Intrinsic {
     #[op("number->string", ragwort_common_core::arity::Shape::between(1, 2), TRUTHY)] NumberToString,
     /// `+`: adds numbers, computing fixnum addition in place and delegating other numeric
     /// representations to generic addition.
-    #[op("+", -1, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] Add,
+    #[op("+", -1, FOLD | REORDER | TRUTHY | COMMUTE, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] Add,
     /// `-`: unary `(- z)` computes arithmetic negation; variadic `(- z1 z2 ...)` subtracts each
     /// subsequent number from the first.
-    #[op("-", -2, FOLD | REORDER | TRUTHY | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] Sub,
+    #[op("-", -2, FOLD | REORDER | TRUTHY, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] Sub,
     /// `*`: multiplies numbers, computing fixnum multiplication in place and delegating other
     /// numeric representations to generic multiplication.
-    #[op("*", -1, FOLD | REORDER | TRUTHY | COMMUTE | DIRECT, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] Mul,
+    #[op("*", -1, FOLD | REORDER | TRUTHY | COMMUTE, returns = Kinds::of(Kind::Number), needs_all = Kinds::of(Kind::Number))] Mul,
     /// `(= z1 z2 ...)`: returns `#t` if all numeric arguments are numerically equal, regardless of
     /// exactness, and `#f` otherwise. Any comparison involving NaN evaluates to `#f`.
-    #[op("=", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] NumEq,
+    #[op("=", -2, FOLD, returns = facts::BOOLEAN)] NumEq,
     /// `(< x1 x2 ...)`: returns `#t` if the real arguments form a strictly monotonically increasing
     /// sequence. All arguments are type-checked even if an early comparison fails; comparing against
     /// NaN yields `#f`.
-    #[op("<", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] Lt,
+    #[op("<", -2, FOLD, returns = facts::BOOLEAN)] Lt,
     /// `(> x1 x2 ...)`: returns `#t` if the real arguments form a strictly monotonically decreasing
     /// sequence, and `#f` otherwise.
-    #[op(">", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] Gt,
+    #[op(">", -2, FOLD, returns = facts::BOOLEAN)] Gt,
     /// `(<= x1 x2 ...)`: returns `#t` if the real arguments form a monotonically non-decreasing
     /// sequence, and `#f` otherwise.
-    #[op("<=", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] Le,
+    #[op("<=", -2, FOLD, returns = facts::BOOLEAN)] Le,
     /// `(>= x1 x2 ...)`: returns `#t` if the real arguments form a monotonically non-increasing
     /// sequence, and `#f` otherwise.
-    #[op(">=", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] Ge,
+    #[op(">=", -2, FOLD, returns = facts::BOOLEAN)] Ge,
     /// `number?`: returns `#t` if `x` is any number (equivalent to `complex?`), and `#f` otherwise.
     #[op("number?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Number))] IsNumber,
     /// `real?`: returns `#t` if `x` is a real number (a number whose imaginary part is zero), and `#f`
@@ -255,7 +255,7 @@ pub enum Intrinsic {
     #[op("exact-integer?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::inside(Kind::Number, Intrinsic::IsInteger))] IsExactInteger,
     #[area(FixnumArea::dispatch)]
     /// `(fixnum? x)`: returns `#t` if `x` is a fixnum.
-    #[op("fixnum?", 1, FOLD | DISCARD | PREDICATE | DIRECT, returns = facts::BOOLEAN, test = facts::inside(Kind::Number, Intrinsic::IsExactInteger))] IsFixnum,
+    #[op("fixnum?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::inside(Kind::Number, Intrinsic::IsExactInteger))] IsFixnum,
     #[area(TextArea::dispatch)]
     /// `(string-length s)`: returns the character count (Unicode scalar values) of string `s`.
     #[op("string-length", 1, FOLD | TRUTHY)] StringLength,
@@ -462,24 +462,24 @@ pub enum Intrinsic {
     /// `(string-cursor? x)`: returns `#t` if `x` is a string cursor (an O(1) position tied to a specific string's text; passing it to a different string raises an error), and `#f` otherwise.
     #[op("string-cursor?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::StringCursor))] IsStringCursor,
     /// `(string-cursor=? a b)`: returns `#t` if cursors `a` and `b` denote the same position in the same text (equivalent to `eqv?`).
-    #[op("string-cursor=?", 2, DIRECT)] StringCursorEq,
+    #[op("string-cursor=?", 2)] StringCursorEq,
     /// `(string-cursor-after cursor c)`: returns the cursor immediately following character `c` (which must be the character at `cursor`), avoiding a string read.
-    #[op("string-cursor-after", 2, FOLD | TRUTHY | DIRECT)] StringCursorAfter,
+    #[op("string-cursor-after", 2, FOLD | TRUTHY)] StringCursorAfter,
     /// `(char=? c1 c2 ...)`: returns `#t` if all character arguments have identical Unicode code
     /// points; validates character types across all arguments even if an inequality is found.
-    #[op("char=?", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] CharEq,
+    #[op("char=?", -2, FOLD, returns = facts::BOOLEAN)] CharEq,
     /// `(char<? c1 c2 ...)`: returns `#t` if the characters form a strictly increasing sequence
     /// by Unicode code point value.
-    #[op("char<?", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] CharLt,
+    #[op("char<?", -2, FOLD, returns = facts::BOOLEAN)] CharLt,
     /// `(char>? c1 c2 ...)`: returns `#t` if the characters form a strictly decreasing sequence
     /// by Unicode code point value.
-    #[op("char>?", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] CharGt,
+    #[op("char>?", -2, FOLD, returns = facts::BOOLEAN)] CharGt,
     /// `(char<=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-decreasing
     /// sequence by Unicode code point value.
-    #[op("char<=?", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] CharLe,
+    #[op("char<=?", -2, FOLD, returns = facts::BOOLEAN)] CharLe,
     /// `(char>=? c1 c2 ...)`: returns `#t` if the characters form a monotonically non-increasing
     /// sequence by Unicode code point value.
-    #[op("char>=?", -2, FOLD | DIRECT, returns = facts::BOOLEAN)] CharGe,
+    #[op("char>=?", -2, FOLD, returns = facts::BOOLEAN)] CharGe,
     #[area(BuilderArea::dispatch)]
     /// `(string-builder-add! builder length x)`: appends character or string `x` to the first `length` bytes of `builder`.
     /// Returns the builder that holds the result: `builder` itself if `length` is all it holds and it has room, or else a new one.
@@ -499,7 +499,7 @@ pub enum Intrinsic {
     /// `(string-builder? x)`: returns `#t` if `x` is a string builder, and `#f` otherwise.
     #[op("string-builder?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::StringBuilder))] IsStringBuilder,
     /// `(string-builder-length-after length x)`: returns `length` plus the UTF-8 byte length of character or string `x`.
-    #[op("string-builder-length-after", 2, FOLD | TRUTHY | DIRECT)] StringBuilderLengthAfter,
+    #[op("string-builder-length-after", 2, FOLD | TRUTHY)] StringBuilderLengthAfter,
     /// `(make-string-buffer bytes)`: allocates an empty mutable string buffer with initial capacity `bytes`.
     #[op("make-string-buffer", 1, TRUTHY, makes = StringBuffer)] MakeStringBuffer,
     /// `(string-buffer? x)`: returns `#t` if `x` is a string buffer, and `#f` otherwise.
@@ -741,10 +741,10 @@ pub enum Intrinsic {
     #[area(BaseArea::dispatch, backend)]
     /// `(eq? a b)`: returns `#t` if `a` and `b` share identical pointer or immediate value identity,
     /// and `#f` otherwise.
-    #[op("eq?", 2, FOLD | DISCARD | COMMUTE | DIRECT, rule = BaseArea::rule_same, returns = facts::BOOLEAN)] Eq,
+    #[op("eq?", 2, FOLD | DISCARD | COMMUTE, rule = BaseArea::rule_same, returns = facts::BOOLEAN)] Eq,
     /// `(eqv? a b)`: returns `#t` if `a` and `b` satisfy `eq?` or are numbers with identical numeric
     /// value and exactness, and `#f` otherwise.
-    #[op("eqv?", 2, FOLD | DISCARD | COMMUTE | DIRECT, rule = BaseArea::rule_same, returns = facts::BOOLEAN)] Eqv,
+    #[op("eqv?", 2, FOLD | DISCARD | COMMUTE, rule = BaseArea::rule_same, returns = facts::BOOLEAN)] Eqv,
     /// `(equal? a b)`: returns `#t` if `a` and `b` satisfy `eqv?` or are recursively structurally
     /// equivalent (comparing strings, pairs, vectors, boxes, or tables by content). Terminates on cyclic
     /// structures and deducts one VM fuel unit per 1,024 comparisons, raising [`Fault::OutOfFuel`](crate::Fault::OutOfFuel)
@@ -754,7 +754,7 @@ pub enum Intrinsic {
     #[op("box?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Box))] IsBox,
     /// `(not x)`: boolean negation, returning `#t` if `x` is false (`#f`, `#nil` or `#none`), and `#f`
     /// for any other value.
-    #[op("not", 1, FOLD | DISCARD | DIRECT, returns = facts::BOOLEAN)] Not,
+    #[op("not", 1, FOLD | DISCARD, returns = facts::BOOLEAN)] Not,
     /// `(nil? x)`: returns `#t` if `x` is `#nil`, and `#f` otherwise.
     #[op("nil?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Nil))] IsNil,
     /// `(none? x)`: returns `#t` if `x` is `#none`, and `#f` otherwise.

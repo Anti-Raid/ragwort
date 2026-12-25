@@ -68,11 +68,6 @@ impl<'a, 'gc> Pairs<'a, 'gc> {
     }
 
     #[inline(always)]
-    pub fn pair(&self, value: Value<'gc>) -> Option<Pair<'gc>> {
-        Pair::of(value)
-    }
-
-    #[inline(always)]
     pub fn cons(&self, head: Value<'gc>, tail: Value<'gc>) -> Result<Pair<'gc>, OutOfMemory> {
         Ok(Pair(objects::Pair::new(self.mc, head, tail, self.length_with(tail))?))
     }

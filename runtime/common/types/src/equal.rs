@@ -37,9 +37,11 @@ pub trait Content: Copy {
 }
 
 /// No objects besides this crate's own compare by content.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct NoContent;
 
+#[cfg(test)]
 impl Content for NoContent {
     fn shape<'gc>(self, _: &Mutation<'gc>, _: Value<'gc>) -> Option<(u64, usize)> {
         None

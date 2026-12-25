@@ -126,7 +126,7 @@ fn stacks_and_vectors_are_traced_and_moved() {
         vector.items(mc).set(mc, 299_999, Value::object(mc, pair));
         mc.set_root(0, Value::object(mc, vector));
         let stack = mc.stack(segment).unwrap();
-        stack.frame(mc, 512).unwrap().set(3, Value::object(mc, pair));
+        stack.set(mc, 515, Value::object(mc, pair));
         stack
     });
     arena.set_evacuate_all(true);
@@ -135,7 +135,7 @@ fn stacks_and_vectors_are_traced_and_moved() {
     arena.mutate(|mc| {
         let vector = mc.root(0).downcast::<Vector>(mc).unwrap();
         let from_vector = vector.items(mc).get(299_999).downcast::<Pair>(mc).unwrap();
-        let from_stack = stack.frame(mc, 512).unwrap().get(3).downcast::<Pair>(mc).unwrap();
+        let from_stack = stack.get(mc, 515).unwrap().downcast::<Pair>(mc).unwrap();
         assert!(from_vector == from_stack);
         assert_eq!(from_stack.car(mc).as_fixnum(), Some(5));
     });
@@ -707,7 +707,7 @@ fn dropped_stacks_are_pruned() {
     arena.mutate(|mc| {
         let segments = Vector::new(mc, 200, Value::NULL).unwrap();
         for i in 0..200 {
-            segments.items(mc).set(mc, i, Value::object(mc, Segment::new(mc, WINDOW).unwrap()));
+            segments.items(mc).set(mc, i, Value::object(mc, Segment::new(mc, 64).unwrap()));
         }
         mc.set_root(0, Value::object(mc, segments));
     });
@@ -717,7 +717,7 @@ fn dropped_stacks_are_pruned() {
         let segments = mc.root(0).downcast::<Vector>(mc).unwrap();
         for i in 0..200 {
             let stack = mc.stack(segments.items(mc).get(i).downcast::<Segment>(mc).unwrap()).unwrap();
-            stack.frame(mc, 0).unwrap().set(0, Value::TRUE);
+            stack.set(mc, 0, Value::TRUE);
         }
     });
     assert_eq!(arena.used(), used + 200 * STACK_COST);
@@ -734,8 +734,8 @@ fn many_stacks() {
     let stacks = arena.mutate(|mc| {
         (0..1000i64)
             .map(|i| {
-                let stack = mc.stack(Segment::new(mc, WINDOW).unwrap()).unwrap();
-                stack.frame(mc, 0).unwrap().set(0, Value::fixnum(i).unwrap());
+                let stack = mc.stack(Segment::new(mc, 64).unwrap()).unwrap();
+                stack.set(mc, 0, Value::fixnum(i).unwrap());
                 stack
             })
             .collect::<Vec<_>>()
@@ -744,7 +744,7 @@ fn many_stacks() {
     arena.collect();
     arena.mutate(|mc| {
         for (i, stack) in stacks.iter().enumerate() {
-            assert_eq!(stack.frame(mc, 0).unwrap().get(0).as_fixnum(), Some(i as i64));
+            assert_eq!(stack.get(mc, 0).unwrap().as_fixnum(), Some(i as i64));
         }
     });
 }

@@ -453,8 +453,8 @@ impl ErrorCode for Fault {
         match self {
             Fault::OutOfMemory => ERR_OUT_OF_MEMORY,
             Fault::OutOfFuel => ERR_OUT_OF_WORK,
-            Fault::WrongType | Fault::WrongArgument(_) => ERR_TYPE,
-            Fault::OutOfRange | Fault::ArgumentOutOfRange(_) => ERR_OUT_OF_BOUNDS,
+            Fault::WrongType => ERR_TYPE,
+            Fault::OutOfRange => ERR_OUT_OF_BOUNDS,
             Fault::Immutable => ERR_IMMUTABLE,
             _ => ERR_INVALID_ARG,
         }
@@ -703,7 +703,7 @@ static SUPPORT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 /// The host instantiates these bytes, so it needs no code generator of its own.
 fn support_bytes() -> &'static [u8] {
-    SUPPORT.get_or_init(ragwort_compiler::wasm::support::SupportModule::bytes)
+    SUPPORT.get_or_init(ragwort_compiler::wasm::SupportModule::bytes)
 }
 
 /// Returns the byte address of the support module's bytes (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15).

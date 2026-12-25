@@ -3,10 +3,14 @@ use super::*;
 #[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
 enum Kind<'gc> {
     Pair(Gc<'gc, Pair>),
+    Watch(Gc<'gc, Watch>),
 }
 
 #[derive(Object)]
 struct Pair { car: slot::Value, cdr: slot::Value }
+
+#[derive(Object)]
+struct Watch { target: slot::Weak<Pair> }
 
 fn pair<'gc>(mc: &Mutation<'gc>, car: Value<'gc>, cdr: Value<'gc>) -> Result<Value<'gc>, OutOfMemory> {
     Ok(Value::object(mc, Pair::new(mc, car, cdr)?))
@@ -76,9 +80,10 @@ fn kept_values_survive_and_unreached_ones_die() {
     arena
         .mutate_and_collect(|mc| {
             let kept = mc.keep(pair(mc, Value::fixnum(1).expect("a small number"), Value::NULL)?)?;
-            let weak = Handle::new(mc, pair(mc, Value::NULL, Value::NULL)?).expect("a handle").downgrade();
+            let watch = Watch::new(mc, Some(Pair::new(mc, Value::NULL, Value::NULL)?))?;
+            let watched = mc.keep(Value::object(mc, watch))?;
             assert!(mc.collect_nonmoving());
-            assert!(weak.upgrade().is_none(), "an unreached pair survived");
+            assert!(watched.get().downcast::<Watch>(mc).expect("the kept watch").target(mc).is_none(), "an unreached pair survived");
             let first = kept.get().downcast::<Pair>(mc).expect("the kept pair").car(mc);
             assert_eq!(first, Value::fixnum(1).expect("a small number"));
             Ok::<_, OutOfMemory>(())

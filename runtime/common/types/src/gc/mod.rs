@@ -7,7 +7,7 @@
 //! evacuation of fragmented pages through forwarding headers in the atomic phase, and lazy
 //! sweeping. Free pages beyond one nursery's worth are returned to the system through
 //! `ragwort-common-gc-region`, which holds the only unsafe code in Ragwort (at least in interpreter mode).
-//! Memory is counted against a budget with a reserve. VM stacks have segments, continuation capture and parking.
+//! Memory is counted against a budget with a reserve. Stacks move between segments.
 //!
 //! The arena has a fixed number of value roots, set when the arena is created. A [`Root`] keeps an object
 //! alive across mutations from outside the arena, such as from a task.
@@ -143,7 +143,7 @@
 //!
 //! # Containers, strings and numbers
 //!
-//! [`GcVec`] is a growable array. [`Table`] is a hash table of strong, ephemeron or weak entries.
+//! [`Table`] is a hash table of strong, ephemeron or weak entries.
 //! [`ScratchVec`] is scratch space for one mutation, stored outside the arena and counted against the arena's budget.
 //! [`crate::string`] and [`crate::num`] hold `ragwort-common-string`'s strings and `ragwort-common-num`'s numbers. A flat
 //! string's characters are packed into its own items, and a bignum's digits are its items.
@@ -224,7 +224,9 @@ mod scratch;
 pub mod host_marks;
 mod stack;
 pub mod table;
-mod vec;
+#[cfg(test)]
+#[path = "tests/gc_vec.rs"]
+mod gc_vec;
 
 use frozen::FrozenTable;
 use host_marks::{HostMarks, INDEXED, MarkWindow};
@@ -233,15 +235,15 @@ use budget::Budget;
 pub use budget::Charge;
 use raw::Raw;
 pub use ragwort_common_derive::{Object, ObjectGroup};
-use root::{ROOT_COST, RootRecord};
-use root::RootTable;
-pub use root::{ForeignRoot, Handle, Kept, Root, ValueRoot, WeakHandle};
+use root::{KeptSlots, ROOT_COST, RootRecord};
+pub use root::{ForeignRoot, Kept, Root};
 use slot::{Item, Refs, Role, Slot};
 use stack::{STACK_COST, StackRecord};
 pub use scratch::ScratchVec;
-pub use stack::{Frame, Running, Segment, Stack};
+pub use stack::{Segment, Stack};
 pub use table::{Table, eq_hash};
-pub use vec::{GcVec, VecHead};
+#[cfg(test)]
+pub(crate) use gc_vec::GcVec;
 
 #[cfg(test)]
 #[path = "tests/heap.rs"]
@@ -348,10 +350,6 @@ enum Bits {
     /// Marks live objects.
     Marks = PAGE / 64,
 }
-/// Registers visible in a [`Frame`] or [`Window`]; byte indices wrap modulo `WINDOW` to elide bounds checks.
-pub const WINDOW: usize = 64;
-const _: () = assert!(WINDOW.is_power_of_two() && WINDOW >= 32 && WINDOW <= 256);
-
 pub(crate) const TAG: u64 = 0b1111;
 pub(crate) const OBJECT: u64 = 0b0001;
 pub(crate) const CONSTANT: u64 = 0b1101;
@@ -640,22 +638,22 @@ impl Desc {
         Self { number: Some(number), ..self }
     }
 
+    #[cfg(test)]
     pub const fn values(self, values: u64) -> Self {
         Self { values, ..self }.settled()
     }
 
+    #[cfg(test)]
     pub const fn members(self, members: u64) -> Self {
         Self { members, ..self }.settled()
     }
 
+    #[cfg(test)]
     pub const fn weaks(self, weaks: u64) -> Self {
         Self { weaks, ..self }.settled()
     }
 
-    pub const fn frozen(self, frozen: u64) -> Self {
-        Self { frozen, ..self }.settled()
-    }
-
+    #[cfg(test)]
     pub const fn ephemerons(self, ephemerons: u64) -> Self {
         Self { ephemerons, ..self }.settled()
     }
@@ -1016,14 +1014,6 @@ impl<T> Clone for TypeTag<'_, T> {
 
 impl<T> Copy for TypeTag<'_, T> {}
 
-impl<T> TypeTag<'_, T> {
-    /// Returns the numeric type tag stored in object value words.
-    #[inline]
-    pub fn number(self) -> u16 {
-        self.ty
-    }
-}
-
 /// A reference to an object: the index of the object's header in the region.
 pub struct Gc<'gc, T> {
     index: u32,
@@ -1324,36 +1314,6 @@ impl<'gc, S: Item> Slots<'gc, S> {
         if S::REFS.refers(word) {
             mc.heap.barrier_range(self.at, self.words, self.owner, S::REFS);
         }
-    }
-}
-
-impl<'gc> Slots<'gc> {
-    /// Returns the first `WINDOW` items, or `None` if there are fewer. A [`Window`] is indexed by a byte modulo `WINDOW`, so no access needs a bounds
-    /// check.
-    pub fn window(self) -> Option<Window<'gc>> {
-        Some(Window { slots: self.words.first_chunk()?, at: self.at, owner: self.owner, _brand: PhantomData })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Window<'gc> {
-    slots: &'gc [Cell<u64>; WINDOW],
-    at: usize,
-    owner: u32,
-    _brand: Brand<'gc>,
-}
-
-impl<'gc> Window<'gc> {
-    #[inline]
-    pub fn get(self, register: u8) -> Value<'gc> {
-        Value::from_bits(self.slots[usize::from(register) % WINDOW].get())
-    }
-
-    #[inline]
-    pub fn set(self, mc: &Mutation<'gc>, register: u8, value: Value<'gc>) {
-        let register = usize::from(register) % WINDOW;
-        self.slots[register].set(value.word);
-        mc.heap.barrier(self.at + register, self.owner, value.word);
     }
 }
 
@@ -1729,8 +1689,7 @@ struct Meta {
     /// The segments that stacks have left since the collector ran last, for [`Heap::settle_stacks`].
     lingering: RefCell<Vec<u32>>,
     handles: RefCell<Vec<Rc<RootRecord>>>,
-    /// Root table shared with all [`Handle`] / [`WeakHandle`] instances.
-    rooted: Rc<RootTable>,
+    kept: KeptSlots,
     /// Unique arena ID checked by external handles.
     id: u64,
     frozen: FrozenTable,
@@ -1761,8 +1720,6 @@ struct Meta {
     depth: Cell<usize>,
     /// Whether a collection runs inside a mutation. Nothing may move then.
     nonmoving: Cell<bool>,
-    /// The number of collections that ran inside a mutation.
-    nonmoving_collections: Cell<u64>,
     /// Whether a collection inside a mutation refunded dead values whose memory is not freed yet. The next
     /// [`Arena::finish`] then frees all of them.
     refunded_dead: Cell<bool>,
@@ -2101,7 +2058,7 @@ impl Arena {
             stacks: RefCell::new(Vec::new()),
             lingering: RefCell::new(Vec::new()),
             handles: RefCell::new(Vec::new()),
-            rooted: Rc::new(RootTable::new(id)),
+            kept: KeptSlots::new(),
             id,
             outer_charged: Cell::new(0),
             outer_paced: Cell::new(0),
@@ -2125,7 +2082,6 @@ impl Arena {
             cramped: Cell::new(0),
             depth: Cell::new(0),
             nonmoving: Cell::new(false),
-            nonmoving_collections: Cell::new(0),
             refunded_dead: Cell::new(false),
             paced_at: Cell::new(0),
             unpaid: Cell::new(0),
@@ -2178,7 +2134,7 @@ impl Arena {
             + meta.stacks.borrow().capacity() * size_of::<Rc<StackRecord>>()
             + meta.lingering.borrow().capacity() * size_of::<u32>()
             + meta.handles.borrow().capacity() * size_of::<Rc<RootRecord>>()
-            + meta.rooted.bytes()
+            + meta.kept.bytes()
             + meta.frozen.table_bytes();
         let before = meta.tables.replace(bytes);
         if bytes > before {
@@ -2436,23 +2392,6 @@ impl Arena {
         words * 8
     }
 
-    /// Returns the number of values that [`Handle`]s keep alive in the arena's root table. A value with several handles counts once for each.
-    pub fn handles(&self) -> usize {
-        self.meta.rooted.held()
-    }
-
-    /// Returns the number of strong and of weak root-table slots in use, for tests that check which handles share one.
-    #[cfg(test)]
-    pub(crate) fn root_slots(&self) -> (usize, usize) {
-        self.meta.rooted.used()
-    }
-
-    /// Returns the bytes that the root table takes, for tests that check that it does not grow.
-    #[cfg(test)]
-    pub(crate) fn root_table_bytes(&self) -> usize {
-        self.meta.rooted.bytes()
-    }
-
     /// Returns the base address of the arena's object-word array (useful for Wasm linear-memory
     /// direct indexing at `words_addr + (word_index << 3)`).
     pub fn words_addr(&self) -> usize {
@@ -2708,12 +2647,6 @@ impl<'gc> Mutation<'gc> {
         self.heap.m.made()
     }
 
-    /// Returns the number of collections that ran inside a mutation. A cache of objects that a mutation keeps outside the roots is
-    /// stale once it changes.
-    pub fn nonmoving_collections(&self) -> u64 {
-        self.heap.m.nonmoving_collections.get()
-    }
-
     /// Returns host root slot `index`, or `None` past the last slot.
     pub fn host_root(&self, index: usize) -> Option<Value<'gc>> {
         Some(Value::from_bits(self.heap.m.host_roots.borrow().get(index)?.get()))
@@ -2816,25 +2749,6 @@ impl<'gc> Mutation<'gc> {
         roots[roots.len() - RESERVED_ROOTS].set(value.word);
     }
 
-    /// Returns the arena's list of idle coroutines, or `()` before the VM makes one. The VM keeps one list for each arena, so a
-    /// coroutine that one machine suspended is compacted by whichever machine runs later.
-    pub fn idle_coroutines(&self) -> Value<'gc> {
-        let roots = &self.heap.m.roots;
-        Value::from_bits(roots[roots.len() - RESERVED_ROOTS + 1].get())
-    }
-
-    /// Stores the arena's list of idle coroutines. See [`Mutation::idle_coroutines`].
-    pub fn set_idle_coroutines(&self, value: Value<'gc>) {
-        let roots = &self.heap.m.roots;
-        roots[roots.len() - RESERVED_ROOTS + 1].set(value.word);
-    }
-
-    /// Returns the number of major collections that have finished.
-    #[inline]
-    pub fn majors(&self) -> u64 {
-        self.heap.m.collections.get()
-    }
-
     /// Returns the root that holds the arena's intern table, once the table exists.
     pub(crate) fn interned(&self) -> &Cell<u64> {
         self.heap.m.roots.last().expect("the arena has a root for its intern table")
@@ -2856,11 +2770,6 @@ impl<'gc> Mutation<'gc> {
     pub fn frozen_owning<T: Any>(&self, value: T, bytes: usize) -> Result<FrozenRef<'gc, T>, OutOfMemory> {
         let meta = self.heap.m;
         meta.frozen.alloc(&meta.budget, false, value, bytes).map(FrozenRef::new)
-    }
-
-    /// Runs `allocate` without touching the reserve or recording a failure on OOM.
-    pub fn optional<R>(&self, allocate: impl FnOnce() -> Result<R, OutOfMemory>) -> Result<R, OutOfMemory> {
-        self.heap.m.budget.optional(allocate)
     }
 
     /// Records that an allocation failed and returns `OutOfMemory` (e.g. on size overflow).
@@ -2980,8 +2889,8 @@ fn null_root() -> Cell<u64> {
     Cell::new(Value::NULL.word)
 }
 
-/// The roots after the program's roots: the arena's printer, its idle coroutines, then its intern table.
-const RESERVED_ROOTS: usize = 3;
+/// The roots after the program's roots: the arena's printer, then its intern table.
+const RESERVED_ROOTS: usize = 2;
 
 /// Maps `type_id` to a `Meta::cache` slot (reads `TypeId`'s pre-hashed bits directly without extra mixing).
 #[inline]
@@ -3435,7 +3344,6 @@ impl<'a> Heap<'a> {
         // The code goes on after the pause. Without a new allowance, it would pause at every charge.
         meta.renew_allowance();
         if ran {
-            meta.nonmoving_collections.set(meta.nonmoving_collections.get() + 1);
             meta.refunded_dead.set(true);
         }
     }
@@ -3454,7 +3362,6 @@ impl<'a> Heap<'a> {
         self.give_back(1..meta.used.get(), 0);
         meta.drop_released_end();
         meta.budget.clear_due();
-        meta.nonmoving_collections.set(meta.nonmoving_collections.get() + 1);
         meta.refunded_dead.set(true);
     }
 
@@ -3890,10 +3797,7 @@ impl<'a> Heap<'a> {
             self.visit(&handle.word, work);
         }
         // A free slot holds 0, which refers to no object.
-        for slot in self.m.rooted.slots().iter() {
-            self.visit(slot, work);
-        }
-        for slot in self.m.rooted.kept_slots().iter() {
+        for slot in self.m.kept.words().iter() {
             self.visit(slot, work);
         }
     }
@@ -3967,13 +3871,6 @@ impl<'a> Heap<'a> {
         for &(from, to) in &work.weak_runs {
             for slot in self.words().get(from as usize..to as usize).unwrap_or(&[]) {
                 self.clear_dead(slot);
-            }
-        }
-        // A weak handle holds a value word. Its slot is emptied if the object was not marked.
-        for slot in self.m.rooted.weak_slots().iter() {
-            let word = slot.get();
-            if word & TAG == OBJECT && !self.has_bit((word >> 32) as usize, Bits::Marks) {
-                slot.set(0);
             }
         }
         for &holder in &work.ephemerons {
@@ -4197,7 +4094,7 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Returns the number of items to trace (all items, except [`Segment`] only traces below its active base/top).
+    /// Returns the number of items to trace (all items, except that a [`Segment`] traces only up to the end in its field word).
     #[inline]
     fn traced_items(self, index: usize, header: u64, desc: &'static Desc) -> usize {
         let len = (header >> 32) as usize;
@@ -4248,13 +4145,7 @@ impl<'a> Heap<'a> {
         for handle in self.m.handles.borrow().iter() {
             self.fix_value(&handle.word);
         }
-        for slot in self.m.rooted.slots().iter() {
-            self.fix_value(slot);
-        }
-        for slot in self.m.rooted.kept_slots().iter() {
-            self.fix_value(slot);
-        }
-        for slot in self.m.rooted.weak_slots().iter() {
+        for slot in self.m.kept.words().iter() {
             self.fix_value(slot);
         }
         // `at` is the slot's word offset from the header, so the slot is field or item `at - 1`. A number at or past `desc.fields` is an item.

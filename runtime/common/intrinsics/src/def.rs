@@ -267,45 +267,9 @@ impl Def {
         self.has(Traits::COMPILER_ONLY)
     }
 
-    /// Returns whether a call with constant arguments can run at compile time. See [`Traits::FOLD`].
-    pub const fn is_pure_foldable(&self) -> bool {
-        self.has(Traits::FOLD)
-    }
-
-    /// See [`Traits::DISCARD`].
-    pub const fn is_discardable(&self) -> bool {
-        self.has(Traits::DISCARD)
-    }
-
-    /// See [`Traits::is_reorderable`].
-    pub const fn is_reorderable(&self) -> bool {
-        self.traits.is_reorderable()
-    }
-
-    /// See [`Traits::TRUTHY`].
-    pub const fn is_always_truthy(&self) -> bool {
-        self.has(Traits::TRUTHY)
-    }
-
-    /// See [`Traits::DYNAMIC`].
-    pub const fn is_dynamic(&self) -> bool {
-        self.has(Traits::DYNAMIC)
-    }
-
-    /// See [`Traits::is_stable`].
-    pub const fn is_stable(&self) -> bool {
-        self.traits.is_stable()
-    }
-
     /// See [`Traits::COMMUTE`].
     pub const fn is_commutative_binary(&self) -> bool {
         self.has(Traits::COMMUTE)
-    }
-
-    /// See [`Traits::DIRECT`].
-    #[inline(always)]
-    pub const fn is_direct(&self) -> bool {
-        self.has(Traits::DIRECT)
     }
 
     /// Returns whether a call makes a new object from its arguments. See [`Traits::CONSTRUCTS`].

@@ -3,14 +3,13 @@
 //! references. See [`ragwort_common_types::external`] and [`crate::intrinsics`](mod@crate::intrinsics).
 
 use std::any::Any;
-use std::fmt;
 
-use ragwort_common_types::gc::{Frame, Gc, Mutation, OutOfMemory, Value};
+use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::Vectors;
 
 use crate::objects::{Module, ModuleFields};
-use crate::{Fault, Fuel};
+use crate::Fuel;
 
 /// Provides host functions with execution context: access to the garbage collector mutation context and VM fuel management.
 pub struct HostContext<'s, 'gc> {
@@ -22,61 +21,6 @@ impl<'s, 'gc> HostContext<'s, 'gc> {
     #[inline]
     pub fn mc(&self) -> &'s Mutation<'gc> {
         self.mc
-    }
-
-    /// Deducts `units` of execution fuel for computational work performed by the host call, returning [`Fault::OutOfFuel`] if remaining fuel is exceeded.
-    #[inline]
-    pub fn charge(&mut self, units: u64) -> Result<(), Fault> {
-        self.fuel.spend(units)
-    }
-}
-
-/// Accessor for host function arguments located directly within the caller's execution frame registers.
-#[derive(Clone, Copy)]
-pub struct HostArgs<'s, 'gc> {
-    frame: Frame<'s, 'gc>,
-    base: u8,
-    len: u8,
-}
-
-impl<'s, 'gc> HostArgs<'s, 'gc> {
-    #[inline]
-    pub fn registers(frame: Frame<'s, 'gc>, base: u8, len: u8) -> Self {
-        HostArgs { frame, base, len }
-    }
-
-    #[inline]
-    pub fn len(self) -> usize {
-        usize::from(self.len)
-    }
-
-    #[inline]
-    pub fn is_empty(self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    pub fn get(self, index: usize) -> Option<Value<'gc>> {
-        let index = u8::try_from(index).ok().filter(|&index| index < self.len)?;
-        Some(self.frame.get(self.base + index))
-    }
-
-    /// Returns the arguments after the first `count`. There are none if `count` is the number of arguments or more.
-    #[inline]
-    pub fn after(self, count: usize) -> Self {
-        let skipped = u8::try_from(count).map_or(self.len, |count| count.min(self.len));
-        HostArgs { frame: self.frame, base: self.base + skipped, len: self.len - skipped }
-    }
-
-    #[inline]
-    pub fn iter(self) -> impl ExactSizeIterator<Item = Value<'gc>> + use<'s, 'gc> {
-        (0..self.len()).map(move |i| self.get(i).expect("an argument below the count"))
-    }
-}
-
-impl fmt::Debug for HostArgs<'_, '_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_list().entries(self.iter()).finish()
     }
 }
 

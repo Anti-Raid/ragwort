@@ -41,7 +41,7 @@ use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{AnyVector, Vector};
 use ragwort_common_core::{Fault, Fuel, PrinterDef};
 use ragwort_common_core::failure::Failure;
-use ragwort_common_core::report::{CodeInfo, Name, Raised, Report, Reports};
+use ragwort_common_core::report::{CodeInfo, Mismatch, Name, Report, Reports};
 use ragwort_common_core::objects::{Condition, ConditionFields, EphemeronTable, StringBuffer, StringBuilder, WeakRef};
 use ragwort_common_core::objects::{Struct, StructFields, StructType, StructTypeFields};
 use ragwort_common_core::structs::{Structs, TypeFlags};
@@ -98,10 +98,10 @@ impl std::error::Error for PrintError {}
 ///   at bot.rg:12
 /// ```
 pub fn render_with<'gc, C: CodeInfo<'gc>>(mc: &Mutation<'gc>, code: C, report: &Report<'gc>, limit: usize) -> String {
-    let (label, mode) = if matches!(report.error, Raised::Value(_)) {
-        ("uncaught", Mode::Write)
-    } else {
+    let (label, mode) = if report.is_error {
         ("error", Mode::Display)
+    } else {
+        ("uncaught", Mode::Write)
     };
     let mut text = format!("{label}: {}", to_string_with(mc, code, report.value, mode, limit).unwrap_or_else(|_| "...".to_string()));
     for context in &report.trace.contexts {
@@ -442,7 +442,7 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
                 Work::Value(value) => self.value(value, &mut work)?,
                 Work::Text(text) => self.out.push_str(text),
                 Work::Fault(fault) => {
-                    let _ = write!(self.out, "{}", fault.describe());
+                    self.out.push_str(fault.message());
                 }
                 Work::Tail(rest) => {
                     if let Some(pair) = Pair::of(rest).filter(|_| !self.labels.contains_key(&rest.to_bits())) {
@@ -573,11 +573,8 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
         // An operation that ran for its first value is called by that value's name, and the value is not listed.
         let (name, irritants) = Reports(mc, self.code).subject(operation, condition.irritants(mc));
         let message = condition.message(mc);
-        if self.mode == Mode::Display
-            && fault == Fault::Arity
-            && message == Value::VOID
-            && let Raised::Arity { operation, procedure, expected, given } = Reports(mc, self.code).decode(Value::object(mc, condition))
-        {
+        if self.mode == Mode::Display && fault == Fault::Arity && message == Value::VOID {
+            let Mismatch { operation, procedure, expected, given } = Reports(mc, self.code).mismatch(operation, condition.irritants(mc));
             if let Some(name) = operation.and_then(|operation| Reports(mc, self.code).operation_name(operation)) {
                 self.out.push_str(name);
                 self.out.push_str(": ");

@@ -71,8 +71,8 @@ impl ControlArea {
                 let condition = operands.get(0).downcast::<Condition>(mc).ok_or(Fault::WrongType)?;
                 match condition.message(mc) {
                     Value::VOID => {
-                        let words = condition.failure(mc).ok_or(Fault::Malformed)?.fault.describe().to_string();
-                        fuel.made(mc, string::from_str(&Strings::new(mc), &words)?.value())
+                        let words = condition.failure(mc).ok_or(Fault::Malformed)?.fault.message();
+                        fuel.made(mc, string::from_str(&Strings::new(mc), words)?.value())
                     }
                     message => message,
                 }

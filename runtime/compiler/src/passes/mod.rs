@@ -26,12 +26,12 @@ use ragwort_common_alloc::Arena;
 use ragwort_common_types::gc::Mutation;
 
 // The forms and the module system of `front`, under the names the passes use.
-pub use crate::front::{CompileError, Prim, SlotOp, Var, hash, module};
+pub(crate) use crate::front::{CompileError, Prim, SlotOp, Var, hash, module};
 use crate::RuntimeAccess;
-use crate::front::{Core, Lowered};
+#[cfg(test)]
+use crate::front::Core;
+use crate::front::Lowered;
 use ragwort_wasm_layout::KINDS;
-
-pub use letrec::MAX_FIX_GROUP;
 
 /// The settings of a compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +162,7 @@ impl Pipeline<'_> {
     }
 
     /// Lowers `core` and runs the passes up to `L5`, for the tests of the passes and of the code generator.
+    #[cfg(test)]
     pub fn core_to_l5<'a, 'gc>(&self, mc: &Mutation<'gc>, arena: &'a Arena, core: &Core<'gc>, names: &mut ir::Origins<'gc>) -> Result<l5::Program<'a, 'gc>, CompileError> {
         crate::front::ir::l0::scope(|mut tree| {
             let (root, supply, imports) = crate::front::lower_form(mc, &mut tree, core, names, None, None)?;

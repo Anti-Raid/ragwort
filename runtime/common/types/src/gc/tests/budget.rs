@@ -76,7 +76,7 @@ fn optional_allocations_neither_record_a_failure_nor_use_the_reserve() {
     arena.set_reserve(1 << 20);
     arena
         .mutate_and_collect(|mc| {
-            assert_eq!(mc.optional(|| pair(mc, Value::NULL, Value::NULL)).map(drop), Err(OutOfMemory));
+            assert_eq!(mc.heap.m.budget.optional(|| pair(mc, Value::NULL, Value::NULL)).map(drop), Err(OutOfMemory));
             assert!(!mc.collection_due());
             pair(mc, Value::NULL, Value::NULL).unwrap();
             assert!(mc.collection_due());
@@ -625,9 +625,7 @@ fn only_a_mutation_that_is_not_nested_collects_and_kept_values_stay() {
             garbage = pair(mc, Value::fixnum(index).expect("a small number"), garbage).expect("room for garbage");
         }
         let kept = mc.keep(pair(mc, Value::fixnum(7).expect("a small number"), Value::NULL).expect("room")).expect("a root");
-        let before = mc.nonmoving_collections();
         assert!(mc.collect_nonmoving());
-        assert_eq!(mc.nonmoving_collections(), before + 1);
         // New pairs reuse the garbage's memory but not the kept pair's.
         for _ in 0..10_000 {
             pair(mc, Value::NULL, Value::NULL).expect("room after the collection");

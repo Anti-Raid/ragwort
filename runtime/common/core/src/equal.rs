@@ -41,18 +41,12 @@ impl Content for VmContent {
     }
 }
 
-/// The `eqv?` and `equal?` comparisons: `Equality(mc).eqv(left, right)`.
+/// The `eqv?` and `equal?` comparisons: `Equality(mc).eqv_charged(left, right)`.
 #[derive(Clone, Copy)]
 pub struct Equality<'m, 'gc>(pub &'m Mutation<'gc>);
 
 impl<'gc> Equality<'_, 'gc> {
-    /// Implements Scheme `eqv?`: returns `true` if `left` and `right` are identical values/objects, or numbers with equal value and identical exactness.
-    #[inline]
-    pub fn eqv(self, left: Value<'gc>, right: Value<'gc>) -> bool {
-        Shared(self.0).eqv(left, right)
-    }
-
-    /// Compares as [`Equality::eqv`] does, and counts the digits of bignums it reads as work. Fails with
+    /// Compares as [`eqv`](ragwort_common_types::equal::Equality::eqv) does, and counts the digits of bignums it reads as work. Fails with
     /// [`Fault::OutOfFuel`] when the work allowance is spent. See [`Mutation::spend_work`].
     #[inline]
     pub fn eqv_charged(self, left: Value<'gc>, right: Value<'gc>) -> Result<bool, Fault> {

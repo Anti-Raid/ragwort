@@ -87,9 +87,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     Source::Call(callee, _) | Source::Bound(callee, _) => simplify::Known::Made { callee: *callee, parts },
                 });
             }
-            let mut fold = Fold::begin(self.mc);
-            let rewrite = rule(&mut Simplify::new(self.mc, callee, &known, &mut fold.fuel));
-            fold.end(self.mc);
+            let rewrite = rule(&mut Simplify::new(callee, &known));
             if let Some(rewrite) = rewrite
                 && rewrite.fits(&known)
                 && !Source::remakes(&rewrite, &sources)

@@ -1,5 +1,6 @@
 use ragwort_common_types::gc::Arena;
 use ragwort_common_types::bytevector::Bytevectors;
+use ragwort_common_types::pair::Pair;
 use ragwort_common_types::syntax::SyntaxLocation;
 
 use super::*;
@@ -219,11 +220,10 @@ fn deep_nesting_reads_without_recursion() {
         .mutate(|mc| {
             let session = SyntaxSession::new(mc, &text).unwrap();
             let nodes = read_all(mc, symbols(mc), &session).unwrap();
-            let pairs = Pairs::new(mc);
             let mut node = nodes[0];
             for _ in 0..DEPTH {
                 assert_eq!(node.kind(mc), Some(SyntaxKind::List));
-                node = Syntax::of(pairs.pair(node.datum(mc)).unwrap().head(mc)).unwrap();
+                node = Syntax::of(Pair::of(node.datum(mc)).unwrap().head(mc)).unwrap();
             }
             assert_eq!(node.kind(mc), Some(SyntaxKind::Identifier));
         });
@@ -231,8 +231,7 @@ fn deep_nesting_reads_without_recursion() {
 
 /// Returns the datum of the first item of the list node `list`.
 fn first<'gc>(mc: &Mutation<'gc>, list: Syntax<'gc>) -> Value<'gc> {
-    let pairs = Pairs::new(mc);
-    Syntax::of(pairs.pair(list.datum(mc)).unwrap().head(mc)).unwrap().datum(mc)
+    Syntax::of(Pair::of(list.datum(mc)).unwrap().head(mc)).unwrap().datum(mc)
 }
 
 /// Syntax nodes keep their data alive and correct through collections that move objects.
