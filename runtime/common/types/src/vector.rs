@@ -162,11 +162,6 @@ impl<'a, 'gc> Vectors<'a, 'gc> {
         arena.register::<objects::Vector>()
     }
 
-    /// Returns the bytes that a new vector of `len` items takes from the budget.
-    pub const fn room(len: usize) -> usize {
-        crate::gc::room_for_words(len.saturating_add(1))
-    }
-
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
         Self { mc }
     }

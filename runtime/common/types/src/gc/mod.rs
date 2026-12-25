@@ -1925,14 +1925,8 @@ struct Meta {
     cramped: Cell<usize>,
     /// The number of [`Arena::mutate`] calls running, counting nested ones.
     depth: Cell<usize>,
-    /// The number of [`Collecting`] scopes open. See [`Mutation::collecting`].
-    collecting: Cell<usize>,
     /// Whether a collection runs inside a mutation. Nothing may move then.
     nonmoving: Cell<bool>,
-    /// How many instruction loops are running. See [`Mutation::enter_loop`].
-    loops: Cell<u32>,
-    /// `budget.used()` after the last collection inside a mutation, or 0 if none ran since the last [`Arena::finish`].
-    collected_at: Cell<usize>,
     /// The number of collections that ran inside a mutation.
     nonmoving_collections: Cell<u64>,
     /// Whether a collection inside a mutation refunded dead values whose memory is not freed yet. The next
@@ -2314,10 +2308,7 @@ impl Arena {
             short: Cell::new(false),
             cramped: Cell::new(0),
             depth: Cell::new(0),
-            collecting: Cell::new(0),
             nonmoving: Cell::new(false),
-            loops: Cell::new(0),
-            collected_at: Cell::new(0),
             nonmoving_collections: Cell::new(0),
             refunded_dead: Cell::new(false),
             paced_at: Cell::new(0),
@@ -2365,7 +2356,6 @@ impl Arena {
         self.charge_tables();
         let meta = &self.meta;
         meta.set_due();
-        meta.collected_at.set(0);
         meta.short.set(false);
     }
 
@@ -2431,13 +2421,7 @@ impl Arena {
     /// stack segment moves while any mutation runs.
     pub fn mutate<R>(&self, body: impl for<'gc> FnOnce(&Mutation<'gc>) -> R) -> R {
         let meta = &self.meta;
-        let depth = meta.depth.get();
-        if depth == 0 {
-            // A scope cannot outlive its mutation. One that was leaked must not let later mutations collect.
-            meta.collecting.set(0);
-            meta.loops.set(0);
-        }
-        meta.depth.set(depth + 1);
+        meta.depth.set(meta.depth.get() + 1);
         let _nested = Nested(&meta.depth);
         body(&Mutation { heap: self.heap(), _brand: PhantomData })
     }
@@ -2808,30 +2792,6 @@ impl Arena {
     }
 }
 
-/// An open scope of [`Mutation::collecting`]. Dropping it closes the scope.
-pub struct Collecting<'gc> {
-    meta: &'gc Meta,
-}
-
-impl Drop for Collecting<'_> {
-    fn drop(&mut self) {
-        self.meta.collecting.set(self.meta.collecting.get().saturating_sub(1));
-    }
-}
-
-/// A running instruction loop, from [`Mutation::enter_loop`]. Dropping it reopens the scopes that it closed.
-pub struct InLoop<'gc> {
-    meta: &'gc Meta,
-    collecting: usize,
-}
-
-impl Drop for InLoop<'_> {
-    fn drop(&mut self) {
-        self.meta.loops.set(self.meta.loops.get().saturating_sub(1));
-        self.meta.collecting.set(self.collecting);
-    }
-}
-
 pub struct Mutation<'gc> {
     heap: Heap<'gc>,
     _brand: Brand<'gc>,
@@ -2904,81 +2864,11 @@ impl<'gc> Mutation<'gc> {
         roots[..roots.len() - RESERVED_ROOTS][index].set(value.word);
     }
 
-    /// Opens a scope in which an allocation that would draw on the reserve first runs a full collection, inside the mutation.
-    ///
-    /// The collection moves nothing, but it frees every object that no root reaches. So while the scope is open, a value that
-    /// is used after an allocation must be reachable from a root: a [`Kept`], or an object that one reaches. Values in Rust
-    /// locals are not roots. Code that opens a scope vouches for all the code that runs inside it.
-    ///
-    /// Only a mutation that is not nested collects: an outer one runs code that holds values the collector does not know.
-    ///
-    /// Objects, frozen values, host values and [`Mutation::ensure`] collect. A [`Charge`] does not. The collection refunds dead
-    /// frozen values at once but frees their memory after the mutation, so memory can pass the limit until then.
-    pub fn collecting(&self) -> Collecting<'gc> {
-        let meta = self.heap.m;
-        meta.collecting.set(meta.collecting.get() + 1);
-        Collecting { meta }
-    }
-
-    /// Marks an instruction loop as running until the returned guard drops.
-    ///
-    /// The loop holds values in Rust locals, so nothing may collect while it runs: the guard closes any open [`Collecting`]
-    /// scope for that time. The loop can still run an operation again inside a scope of its own, after it stores its values
-    /// where the collector traces them (see [`Mutation::needs_collection`]). Only the outermost loop does that. A loop that
-    /// runs inside an operation of another loop leaves the other loop's values in Rust locals.
-    pub fn enter_loop(&self) -> InLoop<'gc> {
-        let meta = self.heap.m;
-        meta.loops.set(meta.loops.get().saturating_add(1));
-        InLoop { meta, collecting: meta.collecting.replace(0) }
-    }
-
-    /// Returns whether an operation that is about to allocate `bytes` should stop, so that its instruction loop can collect
-    /// with [`Mutation::collect_now`] and run it again. The operation must not have changed anything yet.
-    ///
-    /// That is the case when the bytes would draw on the reserve, the operation runs in the outermost instruction loop (see
-    /// [`Mutation::enter_loop`]) outside any scope, the mutation is not nested, and a collection may run now. Right after a
-    /// collection it is false, so the operation does not stop again when it runs again. It is also false for less than a
-    /// page: the reserve is there for small allocations, and [`Arena::maybe_collect`] follows them.
-    #[inline]
-    pub fn needs_collection(&self, bytes: usize) -> bool {
-        // Most allocations are small or fit, so these are checked first.
-        if bytes < PAGE_COST || self.heap.m.budget.fits_before_reserve(bytes) {
-            return false;
-        }
-        self.heap.needs_collection()
-    }
-
-    /// Fails with [`Fault::NeedsCollection`] when allocating `bytes` should wait for a collection inside the mutation. An operation
-    /// calls it before it changes anything or charges fuel, so that its instruction loop can collect and run it again. See
-    /// [`Mutation::needs_collection`].
-    ///
-    /// [`Fault::NeedsCollection`]: crate::fault::Fault::NeedsCollection
-    #[inline]
-    pub fn check_room(&self, bytes: usize) -> Result<(), crate::fault::Fault> {
-        if self.needs_collection(bytes) {
-            return Err(crate::fault::Fault::NeedsCollection);
-        }
-        Ok(())
-    }
-
-    /// Runs a collection inside the mutation, for an operation that [`Mutation::needs_collection`] stopped. Returns whether it ran.
-    ///
-    /// The caller vouches that every value it holds is reachable from the roots, as for [`Mutation::collecting`]. It runs
-    /// only in the outermost instruction loop, or outside any loop, and in a mutation that is not nested.
-    pub fn collect_now(&self) -> bool {
-        if self.heap.m.loops.get() > 1 || !self.heap.may_collect() {
-            return false;
-        }
-        self.heap.collect_nonmoving();
-        true
-    }
-
     /// Runs a full collection that moves nothing. Returns whether it ran.
     ///
     /// It is for a host that enters the arena through many short calls and, between them, stores every value it holds
     /// where the collector traces them. The caller vouches for that, and keeps the values of its own call with
-    /// [`Mutation::keep`]. It runs only in a mutation that is not nested, outside any instruction loop or
-    /// [`Collecting`] scope.
+    /// [`Mutation::keep`]. It runs only in a mutation that is not nested.
     pub fn collect_nonmoving(&self) -> bool {
         if !self.may_collect_nonmoving() {
             return false;
@@ -3004,14 +2894,10 @@ impl<'gc> Mutation<'gc> {
     /// Returns whether [`Mutation::collect_nonmoving`] would run a collection now. A test mode that collects as often
     /// as it can asks first, so it never stops an operation that has no way to collect.
     pub fn may_collect_nonmoving(&self) -> bool {
-        let meta = self.heap.m;
-        if meta.loops.get() != 0 || meta.collecting.get() != 0 {
-            return false;
-        }
         self.heap.may_collect()
     }
 
-    /// Keeps `value` alive through the collections inside this mutation. See [`Mutation::collecting`].
+    /// Keeps `value` alive through the collections inside this mutation. See [`Mutation::collect_nonmoving`].
     pub fn keep(&self, value: Value<'gc>) -> Result<Kept<'gc>, OutOfMemory> {
         Kept::new(self, value)
     }
@@ -3190,7 +3076,6 @@ impl<'gc> Mutation<'gc> {
 
     /// Stores `value` in the host table, charging `size_of::<T>() + HOST_COST`. Use [`HostRef::set_owned_bytes`] for out-of-line allocations.
     pub fn host<T: Any>(&self, value: T) -> Result<HostRef<'gc, T>, HostError> {
-        self.heap.collect_for(size_of::<T>() + HOST_COST);
         let meta = self.heap.m;
         let mut hosts = meta.hosts.try_borrow_mut().map_err(|_| HostError::InUse)?;
         meta.budget.count_allocation()?;
@@ -3237,7 +3122,6 @@ impl<'gc> Mutation<'gc> {
 
     /// Like [`Mutation::frozen`], charging `bytes` for heap memory owned by `value` until freed.
     pub fn frozen_owning<T: Any>(&self, value: T, bytes: usize) -> Result<FrozenRef<'gc, T>, OutOfMemory> {
-        self.heap.collect_for(size_of::<T>().saturating_add(bytes));
         let meta = self.heap.m;
         meta.frozen.alloc(&meta.budget, false, value, bytes).map(FrozenRef::new)
     }
@@ -3342,7 +3226,6 @@ impl<'gc> Mutation<'gc> {
 
     /// Checks whether `bytes` fit in the budget without charging them.
     pub fn ensure(&self, bytes: usize) -> Result<(), OutOfMemory> {
-        self.heap.collect_for(bytes);
         self.heap.m.budget.ensure(bytes)
     }
 
@@ -3586,11 +3469,7 @@ impl<'a> Heap<'a> {
         if size > PAGE - LINE {
             // A large object gets its own run of free pages. Its lines are marked used, so nothing else is allocated on them.
             let count = size.div_ceil(PAGE);
-            let mut found = self.free_run(count, false)?;
-            if found.is_none() && self.collect_for(count * PAGE_COST) {
-                found = self.free_run(count, false)?;
-            }
-            let first = match found {
+            let first = match self.free_run(count, false)? {
                 Some(first) => first,
                 None => self.fresh_pages(count)?,
             };
@@ -3602,10 +3481,6 @@ impl<'a> Heap<'a> {
             let (start, end) = match self.next_hole()? {
                 Some(hole) => hole,
                 None => {
-                    // The collection frees lines, so the search for a hole starts again.
-                    if self.collect_for(PAGE_COST) {
-                        continue;
-                    }
                     let page = self.fresh_pages(1)?;
                     self.page(page).used().set(FULL);
                     meta.scan.set((page + 1) * LINES);
@@ -3772,40 +3647,6 @@ impl<'a> Heap<'a> {
         Ok(None)
     }
 
-    /// Runs a collection inside the mutation if `bytes` more would draw on the reserve and a [`Collecting`] scope allows it. Returns
-    /// whether it collected.
-    fn collect_for(self, bytes: usize) -> bool {
-        let meta = self.m;
-        // A nested mutation runs inside code that holds values the collector does not know. A borrow of a table that the
-        // collector changes, such as a host value's `Ref`, would make the collection panic.
-        if meta.collecting.get() == 0 || !self.may_collect() {
-            return false;
-        }
-        if bytes <= meta.budget.room_past(meta.budget.used()) {
-            return false;
-        }
-        // Another collection waits until an eighth of the limit more was charged. So an operation on a heap that live
-        // data fills does not collect for every page.
-        let last = meta.collected_at.get();
-        if last != 0 && meta.budget.used() < last.saturating_add(meta.budget.limit() / 8) {
-            return false;
-        }
-        self.collect_nonmoving();
-        true
-    }
-
-    /// The rest of [`Mutation::needs_collection`], for an allocation that would draw on the reserve.
-    #[cold]
-    #[inline(never)]
-    fn needs_collection(self) -> bool {
-        let meta = self.m;
-        if meta.loops.get() != 1 || meta.collecting.get() != 0 || !self.may_collect() {
-            return false;
-        }
-        let last = meta.collected_at.get();
-        last == 0 || meta.budget.used() >= last.saturating_add(meta.budget.limit() / 8)
-    }
-
     /// Returns whether a collection may run inside the mutation now.
     fn may_collect(self) -> bool {
         let meta = self.m;
@@ -3863,7 +3704,6 @@ impl<'a> Heap<'a> {
         // The code goes on after the pause. Without a new allowance, it would pause at every charge.
         meta.renew_allowance();
         if ran {
-            meta.collected_at.set(meta.budget.used().max(1));
             meta.nonmoving_collections.set(meta.nonmoving_collections.get() + 1);
             meta.refunded_dead.set(true);
         }
@@ -3883,7 +3723,6 @@ impl<'a> Heap<'a> {
         self.give_back(1..meta.used.get(), 0);
         meta.drop_released_end();
         meta.budget.clear_due();
-        meta.collected_at.set(meta.budget.used().max(1));
         meta.nonmoving_collections.set(meta.nonmoving_collections.get() + 1);
         meta.refunded_dead.set(true);
     }

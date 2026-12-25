@@ -168,8 +168,8 @@ impl Runtime {
         if !O::INTRINSIC.def().takes(count) {
             return Err(Failed::Fault(Fault::Arity));
         }
-        // An operation in the runtime runs outside any instruction loop, so it never asks for a collection itself. The
-        // call asks first, as for a small allocation. The arguments are below `sp`, which the collection keeps.
+        // An operation never asks for a collection itself. The call asks first, as for a small allocation. The arguments are
+        // below `sp`, which the collection keeps.
         let asked = self.arena.mutate(|mc| room(mc, SMALL));
         let collected = asked == Err(ERR_NEEDS_COLLECTION);
         if collected {

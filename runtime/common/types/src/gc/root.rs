@@ -238,7 +238,7 @@ impl RootTable {
     }
 }
 
-/// A value that a mutation keeps alive through the collections that run inside it. See [`Mutation::collecting`].
+/// A value that a mutation keeps alive through the collections that run inside it. See [`Mutation::collect_nonmoving`].
 ///
 /// It is a slot of the arena's root table that is freed when the `Kept` is dropped. It cannot leave the mutation, so nothing moves
 /// its value, and [`Kept::set`] can replace the value as an operation goes on.

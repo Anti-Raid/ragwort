@@ -336,12 +336,9 @@ There are four ways to collect:
 - **A starved arena.** If less than `1 / STARVED_FREE` of the limit is free even after such a full collection,
   `Arena::maybe_collect` fails with `OutOfMemory`, and so does every later call until the host drops enough values.
 - **Collecting in the middle of a mutation needs a promise from the caller** that every value it still needs is reachable from a root
-  (`Mutation::collecting`, `Kept`, `Mutation::collect_now`, `Mutation::collect_nonmoving`). It only happens:
+  (`Kept`, `Mutation::collect_nonmoving`, `Mutation::maybe_collect_nonmoving`). It only happens:
   - in a mutation that isn't nested inside another (`may_collect`),
-  - outside any inner instruction loop (`Mutation::enter_loop`),
   - while no collector table is borrowed (`Meta::tables_free`).
-
-  After one such collection, the next waits until another eighth of the limit has been charged (`collect_for`).
 - **Rust-owned memory of dead values is freed only after the mutation ends**, so `&'gc` references stay valid for all of it.
   Dead host values wait in `dead_hosts`, dead frozen values in their table, and both are dropped in `Arena::finish` or
   `Arena::free_refunded` (`refunded_dead`).

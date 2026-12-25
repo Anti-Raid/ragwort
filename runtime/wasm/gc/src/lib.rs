@@ -451,7 +451,7 @@ impl ErrorCode for Error {
 impl ErrorCode for Fault {
     fn code(self) -> i32 {
         match self {
-            Fault::OutOfMemory | Fault::NeedsCollection => ERR_OUT_OF_MEMORY,
+            Fault::OutOfMemory => ERR_OUT_OF_MEMORY,
             Fault::OutOfFuel => ERR_OUT_OF_WORK,
             Fault::WrongType | Fault::WrongArgument(_) => ERR_TYPE,
             Fault::OutOfRange | Fault::ArgumentOutOfRange(_) => ERR_OUT_OF_BOUNDS,

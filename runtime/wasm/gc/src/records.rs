@@ -636,7 +636,7 @@ fn fault_of(code: i32) -> Result<Fault, i32> {
     if fault.is_fatal() {
         let status = if fault == Fault::OutOfFuel {
             ERR_OUT_OF_WORK
-        } else if fault == Fault::OutOfMemory || fault == Fault::NeedsCollection {
+        } else if fault == Fault::OutOfMemory {
             ERR_OUT_OF_MEMORY
         } else {
             ERR_INVALID_ARG

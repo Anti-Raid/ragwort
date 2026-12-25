@@ -162,7 +162,6 @@ impl TablesArea {
             }
             Intrinsic::TableToVector => {
                 let table = TablesArea::table_of(operands.get(0))?;
-                mc.check_room(ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(2)))?;
                 fuel.spend_work(mc, table.len(mc) as u64)?;
                 let count = table.len(mc);
                 let vector = Vectors::new(mc).make(2 * count, Value::VOID)?;
@@ -175,8 +174,6 @@ impl TablesArea {
             }
             Intrinsic::TableCopy => {
                 let table = TablesArea::table_of(operands.get(0))?;
-                // A hash table keeps about twice as many slots as entries, each with a key and a value.
-                mc.check_room(ragwort_common_types::vector::Vectors::room(table.len(mc).saturating_mul(4)))?;
                 fuel.spend_work(mc, table.len(mc) as u64)?;
                 // A table with a shape is copied without a look at its keys. Any other copy hashes every key, and hashing a string key reads all its characters.
                 if table.shape(mc).is_none() {

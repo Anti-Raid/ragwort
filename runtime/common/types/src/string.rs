@@ -168,13 +168,6 @@ pub struct Strings<'a, 'gc, M = Metered> {
 }
 
 impl<'a, 'gc> Strings<'a, 'gc> {
-    /// Returns about the bytes that a new string of `bytes` bytes of UTF-8 takes from the budget, whether its text is
-    /// stored in the arena or outside it.
-    pub const fn room(bytes: usize) -> usize {
-        // Text outside the arena costs its bytes and a little more, so the words of the text and of a few headers bound both.
-        crate::gc::room_for_words(bytes.div_ceil(8).saturating_add(8))
-    }
-
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
         Self { mc, meter: PhantomData }
     }

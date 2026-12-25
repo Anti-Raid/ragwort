@@ -60,9 +60,6 @@ pub enum Fault {
     /// An argument was outside the range that the operation takes. Its kind is `out-of-range`, as for [`Fault::OutOfRange`], and the
     /// message names the argument.
     ArgumentOutOfRange(Argument),
-    /// An operation needs room that a collection inside the mutation could free. The instruction loop runs it again inside a
-    /// `Collecting` scope, so no program sees this fault. Anywhere else it counts as [`Fault::OutOfMemory`].
-    NeedsCollection,
     /// The list of arguments of a spread call, such as the last argument of `apply`, is not a proper list.
     ImproperList,
 }
@@ -294,7 +291,7 @@ impl Fault {
     pub fn kind(self) -> usize {
         match self {
             Fault::Malformed => 0,
-            Fault::OutOfMemory | Fault::NeedsCollection => 1,
+            Fault::OutOfMemory => 1,
             Fault::WrongType | Fault::WrongArgument(_) => 2,
             Fault::OutOfRange | Fault::Str(StrError::OutOfRange) | Fault::ArgumentOutOfRange(_) => 3,
             Fault::Immutable => 4,
@@ -358,7 +355,7 @@ impl Fault {
     /// Returns `true` for fatal faults that terminate execution immediately rather than raising a catchable condition (`Malformed`, `OutOfMemory`, `Finished`, `OutOfFuel`, `Cancelled`).
     #[inline]
     pub fn is_fatal(self) -> bool {
-        matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::NeedsCollection | Fault::Finished | Fault::OutOfFuel | Fault::Cancelled)
+        matches!(self, Fault::Malformed | Fault::OutOfMemory | Fault::Finished | Fault::OutOfFuel | Fault::Cancelled)
     }
 }
 

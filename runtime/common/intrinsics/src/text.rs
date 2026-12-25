@@ -460,15 +460,12 @@ impl TextArea {
                 } else {
                     ' '
                 };
-                mc.check_room(ragwort_common_types::string::Strings::room(len.saturating_mul(fill.len_utf8())))?;
                 fuel.spend_work(mc, len as u64)?;
                 string::repeat(&strings, fill, len)?.value()
             }
             Intrinsic::ListToString => {
                 let pairs = Pairs::new(mc);
                 let len = pairs.list_len(operands.get(0)).ok_or(Fault::WrongType)?;
-                // A character takes up to four bytes, in the scratch vector and in the string.
-                mc.check_room(ragwort_common_types::string::Strings::room(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(8)))?;
                 fuel.spend_work(mc, len)?;
                 let mut chars = ScratchVec::new(mc);
                 for item in pairs.elements(operands.get(0)) {
@@ -478,7 +475,6 @@ impl TextArea {
             }
             Intrinsic::StringUpcase | Intrinsic::StringDowncase | Intrinsic::StringFoldcase => {
                 let string = operands.get(0).as_string(&strings)?;
-                mc.check_room(ragwort_common_types::string::Strings::room(string::byte_len(&strings, string)))?;
                 TextArea::spend_chars(fuel, &strings, string)?;
                 let mapped = match op {
                     Intrinsic::StringUpcase => string::upcase(&strings, string)?,
@@ -502,7 +498,6 @@ impl TextArea {
             Intrinsic::StringToVector => {
                 let string = operands.get(0).as_string(&strings)?;
                 let (start, end) = operands.range(string::len(&strings, string))?;
-                mc.check_room(ragwort_common_types::vector::Vectors::room(end - start))?;
                 let part = string::substring(&strings, string, start, end)?;
                 TextArea::spend_chars(fuel, &strings, part)?;
                 let vector = Vectors::new(mc).make(end - start, Value::VOID)?;
@@ -513,8 +508,6 @@ impl TextArea {
             Intrinsic::VectorToString => {
                 let vector = AnyVector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(vector.len(mc))?;
-                // A character takes up to four bytes, in the scratch vector and in the string.
-                mc.check_room(ragwort_common_types::string::Strings::room((end - start).saturating_mul(8)))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
                 let mut chars = ScratchVec::new(mc);
                 for i in start..end {
@@ -525,7 +518,6 @@ impl TextArea {
             Intrinsic::Utf8ToString => {
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(bytes.len(mc))?;
-                mc.check_room(ragwort_common_types::string::Strings::room(end - start))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
                 // The bytes are checked once. A large part of a long string's bytes is not copied: the string reads the same bytes.
                 strings.from_utf8_of(bytes, start, end)?.value()
@@ -766,7 +758,6 @@ impl TextArea {
                 } else {
                     // The characters are gathered in a scratch vector first.
                     let count = string::len(&strings, part);
-                    mc.check_room(ragwort_common_types::pair::Pairs::room(count).saturating_add(ragwort_common_types::vector::Vectors::room(count)))?;
                     fuel.spend_work(mc, count as u64)?;
                     let mut chars = ScratchVec::new(mc);
                     for character in string::chars(&strings, part) {

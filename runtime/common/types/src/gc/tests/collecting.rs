@@ -43,9 +43,9 @@ fn length<'gc>(mc: &Mutation<'gc>, mut list: Value<'gc>) -> usize {
 const GARBAGE: usize = 220_000;
 const KEPT: usize = 175_000;
 
-/// Without a scope, the garbage made earlier in the mutation stays until it ends, so the list does not fit.
+/// The garbage made earlier in the mutation stays until a collection, so the list does not fit.
 #[test]
-fn without_a_scope_garbage_from_the_mutation_stays() {
+fn without_a_collection_garbage_from_the_mutation_stays() {
     let mut arena = Arena::new(8 << 20, 1);
     let built = arena.mutate_and_collect(|mc| {
         garbage(mc, GARBAGE)?;
@@ -55,21 +55,18 @@ fn without_a_scope_garbage_from_the_mutation_stays() {
     assert!(!matches!(built, Ok(Ok(()))), "the list fit without a collection: {built:?}");
 }
 
-/// In a scope, an allocation that would draw on the reserve collects the garbage first. The kept list survives.
+/// A collection inside the mutation frees the garbage made earlier in it, so the list fits.
 #[test]
-fn a_scope_collects_the_garbage_of_its_mutation() {
+fn a_collection_frees_the_garbage_of_its_mutation() {
     let mut arena = Arena::new(8 << 20, 1);
     let built = arena.mutate_and_collect(|mc| {
         garbage(mc, GARBAGE)?;
-        let _scope = mc.collecting();
+        assert!(mc.collect_nonmoving());
         let head = mc.keep(Value::NULL)?;
-        let before = mc.nonmoving_collections();
         build_kept(mc, &head, KEPT)?;
-        Ok::<_, OutOfMemory>((mc.nonmoving_collections() - before, length(mc, head.get())))
+        Ok::<_, OutOfMemory>(length(mc, head.get()))
     });
-    let (collections, length) = built.expect("room after the mutation").expect("the list fits");
-    assert!(collections >= 1, "no collection ran inside the mutation");
-    assert_eq!(length, KEPT);
+    assert_eq!(built.expect("room after the mutation").expect("the list fits"), KEPT);
 }
 
 /// A collection inside a mutation frees what no root reaches and keeps what a `Kept` reaches.
@@ -78,13 +75,9 @@ fn kept_values_survive_and_unreached_ones_die() {
     let mut arena = Arena::new(8 << 20, 1);
     arena
         .mutate_and_collect(|mc| {
-            let _scope = mc.collecting();
             let kept = mc.keep(pair(mc, Value::fixnum(1).expect("a small number"), Value::NULL)?)?;
             let weak = Handle::new(mc, pair(mc, Value::NULL, Value::NULL)?).expect("a handle").downgrade();
-            let before = mc.nonmoving_collections();
-            while mc.nonmoving_collections() == before {
-                garbage(mc, 10_000)?;
-            }
+            assert!(mc.collect_nonmoving());
             assert!(weak.upgrade().is_none(), "an unreached pair survived");
             let first = kept.get().downcast::<Pair>(mc).expect("the kept pair").car(mc);
             assert_eq!(first, Value::fixnum(1).expect("a small number"));
@@ -112,11 +105,9 @@ fn a_collection_inside_a_mutation_moves_nothing() {
     let before = arena.mutate(|mc| mc.root(0).to_bits());
     arena
         .mutate_and_collect(|mc| {
-            let _scope = mc.collecting();
-            let start = mc.nonmoving_collections();
-            while mc.nonmoving_collections() == start {
-                garbage(mc, 10_000)?;
-            }
+            assert!(mc.collect_nonmoving());
+            // The new pairs would overwrite the list if its memory had been freed.
+            garbage(mc, 10_000)?;
             assert_eq!(mc.root(0).to_bits(), before, "the rooted list moved");
             assert_eq!(length(mc, mc.root(0)), 20_000);
             Ok::<_, OutOfMemory>(())
@@ -124,60 +115,6 @@ fn a_collection_inside_a_mutation_moves_nothing() {
         .expect("room after the mutation")
         .expect("the allocations fit");
     arena.set_evacuate_all(false);
-}
-
-/// A nested mutation runs inside code that holds values the collector does not know, so it never collects.
-#[test]
-fn a_nested_mutation_does_not_collect() {
-    let arena = Arena::new(4 << 20, 1);
-    arena.mutate(|_| {
-        arena.mutate(|mc| {
-            let _scope = mc.collecting();
-            let before = mc.nonmoving_collections();
-            assert!(garbage(mc, 1_000_000).is_err(), "the garbage fit under the limit");
-            assert_eq!(mc.nonmoving_collections(), before);
-        });
-    });
-}
-
-/// When live data fills the heap, collections inside the mutation are spaced out, and the allocation fails.
-#[test]
-fn a_full_heap_collects_a_few_times_and_fails() {
-    let mut arena = Arena::new(4 << 20, 1);
-    let before = arena.meta.nonmoving_collections.get();
-    // The failed allocation is recorded.
-    let failed = arena.mutate_and_collect(|mc| {
-        let _scope = mc.collecting();
-        let head = mc.keep(Value::NULL).expect("a slot");
-        assert!(build_kept(mc, &head, usize::MAX).is_err());
-    });
-    assert!(failed.is_err());
-    let collections = arena.meta.nonmoving_collections.get() - before;
-    assert!((1..=9).contains(&collections), "{collections} collections");
-}
-
-/// A scope closes when it is dropped, and the next mutation starts with none open.
-#[test]
-fn scopes_close() {
-    let mut arena = Arena::new(1 << 20, 1);
-    arena.mutate(|mc| {
-        let scope = mc.collecting();
-        drop(scope);
-        std::mem::forget(mc.collecting());
-    });
-    assert_eq!(arena.meta.collecting.get(), 1);
-    arena.mutate_and_collect(|_| ()).expect("room after the mutation");
-    assert_eq!(arena.meta.collecting.get(), 0);
-}
-
-/// The wait after a collection inside a mutation ends when the arena collects after it.
-#[test]
-fn a_collection_between_mutations_ends_the_wait() {
-    let mut arena = Arena::new(1 << 20, 1);
-    assert!(arena.mutate(|mc| mc.collect_nonmoving()));
-    assert_ne!(arena.meta.collected_at.get(), 0);
-    arena.maybe_collect().unwrap();
-    assert_eq!(arena.meta.collected_at.get(), 0);
 }
 
 /// Makes `count` frozen values of `bytes` bytes each that nothing keeps, as long strings that are dropped at once.
@@ -188,95 +125,92 @@ fn frozen_garbage(mc: &Mutation<'_>, count: usize, bytes: usize) -> Result<(), O
     Ok(())
 }
 
-/// Without a scope, dead frozen values keep their charge until the mutation ends.
+/// Dead frozen values keep their charge until a collection.
 #[test]
-fn without_a_scope_dead_frozen_values_stay_charged() {
+fn without_a_collection_dead_frozen_values_stay_charged() {
     let mut arena = Arena::new(8 << 20, 1);
     let made = arena.mutate_and_collect(|mc| frozen_garbage(mc, 16, 1 << 20));
     assert!(!matches!(made, Ok(Ok(()))), "16 MB of frozen values fit under 8 MB: {made:?}");
 }
 
-/// In a scope, a collection inside the mutation refunds dead frozen values, and all of them are freed after it.
+/// A collection inside the mutation refunds dead frozen values, and all of them are freed after it.
 #[test]
-fn a_scope_refunds_dead_frozen_values() {
+fn a_collection_refunds_dead_frozen_values() {
     let mut arena = Arena::new(8 << 20, 1);
     let made = arena.mutate_and_collect(|mc| {
-        let _scope = mc.collecting();
-        let before = mc.nonmoving_collections();
-        frozen_garbage(mc, 16, 1 << 20)?;
-        Ok::<_, OutOfMemory>(mc.nonmoving_collections() - before)
+        for _ in 0..4 {
+            frozen_garbage(mc, 4, 1 << 20)?;
+            assert!(mc.collect_nonmoving());
+        }
+        Ok::<_, OutOfMemory>(())
     });
-    let collections = made.expect("room after the mutation").expect("the values fit");
-    assert!(collections >= 1, "no collection ran inside the mutation");
+    made.expect("room after the mutation").expect("the values fit");
     assert!(arena.frozen_values() <= 8, "{} frozen values left after the mutation", arena.frozen_values());
     assert!(arena.used() <= arena.limit());
 }
 
-/// A held borrow of a host value would make the collection panic, so the scope does not collect while one is held.
+/// Collects inside the mutation: a full collection, or the work that comes due while garbage is made.
+fn collect_inside(mc: &Mutation<'_>, full: bool) {
+    if full {
+        assert!(mc.collect_nonmoving());
+        return;
+    }
+    for _ in 0..40 {
+        garbage(mc, 10_000).expect("the garbage fits");
+        assert!(mc.maybe_collect_nonmoving());
+    }
+}
+
+/// Collections inside a mutation finish a cycle that has candidates without moving an object.
+#[test]
+fn no_collection_inside_a_mutation_counts_as_a_move() {
+    for full in [true, false] {
+        let mut arena = Arena::new(8 << 20, 1);
+        arena.mutate(|mc| {
+            let head = mc.keep(Value::NULL).expect("a slot");
+            build_kept(mc, &head, 20_000).expect("the list fits");
+            mc.set_root(0, head.get());
+        });
+        arena.set_evacuate_all(true);
+        arena.collect_slice(1);
+        assert_eq!(arena.phase(), Phase::Marking);
+        let majors = arena.collections().0;
+        arena.mutate(|mc| {
+            let moves = mc.moves();
+            collect_inside(mc, full);
+            // Two moves can bring an object back to where it was, so its address alone does not show them.
+            assert_eq!(mc.moves(), moves, "full: {full}");
+            assert_eq!(length(mc, mc.root(0)), 20_000);
+        });
+        assert!(arena.collections().0 > majors, "the cycle did not finish, full: {full}");
+    }
+}
+
+/// The memory of dead values that a collection inside the mutation refunded is freed at once after it, not in batches.
+#[test]
+fn refunded_frozen_values_are_freed_at_once() {
+    for full in [true, false] {
+        let mut arena = Arena::new(8 << 20, 1);
+        arena.mutate(|mc| {
+            frozen_garbage(mc, 2 * FREE_BATCH, 1).expect("the values fit");
+            collect_inside(mc, full);
+        });
+        assert_eq!(arena.frozen_values(), 2 * FREE_BATCH);
+        arena.free_refunded();
+        assert_eq!(arena.frozen_values(), 0, "full: {full}");
+    }
+}
+
+/// A held borrow of a host value would make the collection panic, so none runs while one is held.
 #[test]
 fn a_borrowed_host_value_prevents_collection() {
-    let mut arena = Arena::new(4 << 20, 1);
-    let _ = arena.mutate_and_collect(|mc| {
-        let _scope = mc.collecting();
+    let arena = Arena::new(4 << 20, 1);
+    arena.mutate(|mc| {
         let host = mc.host(String::from("held")).expect("room");
         let held = host.get(mc).expect("a live host value");
-        let before = mc.nonmoving_collections();
-        assert!(garbage(mc, 1_000_000).is_err(), "the garbage fit under the limit");
-        assert_eq!(mc.nonmoving_collections(), before);
+        assert!(!mc.collect_nonmoving());
         assert_eq!(held.as_str(), "held");
-    });
-}
-
-/// After the garbage, a large allocation would draw on the reserve. Only the outermost instruction loop may stop for it.
-#[test]
-fn only_the_outermost_loop_runs_an_operation_again() {
-    let arena = Arena::new(8 << 20, 1);
-    arena.mutate(|mc| {
-        garbage(mc, GARBAGE).expect("the garbage fits");
-        let bytes = KEPT * 3 * size_of::<u64>();
-        assert!(!mc.needs_collection(bytes), "outside a loop");
-        let outer = mc.enter_loop();
-        assert!(mc.needs_collection(bytes), "in the outermost loop");
-        assert!(!mc.needs_collection(64), "a small allocation fits");
-        let inner = mc.enter_loop();
-        assert!(!mc.needs_collection(bytes), "in a loop inside another");
-        drop(inner);
-        let scope = mc.collecting();
-        assert!(!mc.needs_collection(bytes), "inside a scope");
-        drop(scope);
-        drop(outer);
-    });
-}
-
-/// A scope that is open when a loop starts is closed until the loop ends, and open again after it.
-#[test]
-fn a_loop_closes_the_scopes_that_are_open() {
-    let mut arena = Arena::new(8 << 20, 1);
-    let built = arena.mutate_and_collect(|mc| {
-        garbage(mc, GARBAGE)?;
-        let _scope = mc.collecting();
-        let head = mc.keep(Value::NULL)?;
-        let in_loop = mc.enter_loop();
-        // `needs_collection` is false inside a scope.
-        assert!(mc.needs_collection(KEPT * 3 * size_of::<u64>()), "the scope is open inside the loop");
-        drop(in_loop);
-        build_kept(mc, &head, KEPT)?;
-        assert!(mc.nonmoving_collections() > 0, "the scope did not open again");
-        Ok::<(), OutOfMemory>(())
-    });
-    assert!(matches!(built, Ok(Ok(()))), "{built:?}");
-}
-
-/// An allocation smaller than a page draws on the reserve instead of stopping for a collection, even when the room is short.
-#[test]
-fn an_allocation_below_a_page_does_not_stop() {
-    let arena = Arena::new(8 << 20, 1);
-    arena.mutate(|mc| {
-        while mc.heap.m.budget.fits_before_reserve(PAGE_COST) {
-            garbage(mc, 100).expect("the garbage fits");
-        }
-        let _in_loop = mc.enter_loop();
-        assert!(!mc.needs_collection(PAGE_COST - 1));
-        assert!(mc.needs_collection(PAGE_COST));
+        drop(held);
+        assert!(mc.collect_nonmoving());
     });
 }
