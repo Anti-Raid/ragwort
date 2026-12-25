@@ -39,6 +39,9 @@ mod support;
 #[path = "tests/chunks.rs"]
 mod chunks;
 #[cfg(test)]
+#[path = "tests/collected.rs"]
+mod collected_tests;
+#[cfg(test)]
 #[path = "tests/errors.rs"]
 mod error_objects;
 #[cfg(test)]

@@ -13,6 +13,7 @@ use ragwort_common_core::equal::STEP_WORK;
 use ragwort_common_core::failure::{Failure, Operation};
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::objects::Condition;
+use ragwort_common_types::gc::code::Returns;
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
@@ -24,7 +25,7 @@ use ragwort_wasm_layout::{
     RECORD_SLOTS_SHIFT, RECORD_TAIL, RecordKind, START_RECORD_SLOTS, Support,
 };
 
-use super::{DEFAULT_SLOTS, FRESH_SLOTS, LOW_HALF, SLOT, Stacks, report};
+use super::{DEFAULT_SLOTS, FRESH_SLOTS, LOW_HALF, Root, SLOT, Stacks, report};
 use crate::{
     CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG,
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
@@ -131,7 +132,7 @@ fn support(which: Support) -> Result<u32, i32> {
 /// and the raised value. `winders` is the slot of the record that holds the winders at the guard's start, or `0` if the
 /// guard did not save them. With bit 31 of `winders` set, the guard opts out of tracebacks: a value that it catches is
 /// raised with no call trace. With bit 30 set, the handler takes the call trace of a value that is no error object with
-/// `take_trace` before it does anything else. Stays through `gc_init`.
+/// `take_trace` before it does anything else. Forgotten together with its form.
 pub fn add_guard(resume: u32, handler: u32, winders: u32) -> i32 {
     let traces = if winders & QUIET_GUARD != 0 {
         Traces::None
@@ -149,6 +150,54 @@ pub fn add_guard(resume: u32, handler: u32, winders: u32) -> i32 {
     GUARDS.with(|guards| guards.borrow_mut().insert(resume, Guard { handler, winders, traces }));
     clear_error();
     OK
+}
+
+/// Returns how many guards compiled code has registered.
+#[cfg(test)]
+pub(crate) fn guards() -> usize {
+    GUARDS.with(|guards| guards.borrow().len())
+}
+
+/// Forgets the guards of the `len` functions from `start` on.
+pub(crate) fn forget_guards(start: u32, len: u32) {
+    GUARDS.with(|guards| {
+        let mut guards = guards.borrow_mut();
+        for resume in start..start.saturating_add(len) {
+            guards.remove(&resume);
+        }
+    });
+}
+
+/// Reports the functions that the records of `holder`, a coroutine or a continuation, return into. The collector calls this while no run
+/// is open. The records of an earlier capture are in a continuation of their own, so the walk does not go on into it.
+pub(crate) fn find_returns<'gc>(mc: &Mutation<'gc>, holder: Value<'gc>, found: &mut Returns<'_, 'gc>) {
+    // The main coroutine cannot be suspended, so it has no records while no run is open.
+    if holder == mc.root(Root::MainCoro as usize) {
+        return;
+    }
+    let (stretch, top, start) = if let Some(co) = holder.downcast::<WasmCoroutine>(mc) {
+        // One that ended has no segment.
+        let Some(segment) = co.segment(mc).downcast::<Segment>(mc) else { return };
+        let words = segment.item_slots::<slot::u64>(mc).words();
+        (Stretch { words, top: co.top(mc) as usize, origin: 0 }, co.frame(mc) as usize, 0)
+    } else if let Some(continuation) = holder.downcast::<WasmContinuation>(mc) {
+        // An escape continuation holds no records.
+        if continuation.items(mc).is_empty() {
+            return;
+        }
+        (Stretch::held(mc, continuation), continuation.top(mc) as usize, continuation.start(mc) as usize)
+    } else {
+        return found.lose();
+    };
+    let mut at = top;
+    loop {
+        let Ok(header) = stretch.header(at) else { return found.lose() };
+        found.add(header.resume);
+        if header.parent >= at || header.parent < start {
+            return;
+        }
+        at = header.parent;
+    }
 }
 
 /// Returns a byte offset in a segment as the `u32` that records and continuations hold.
@@ -1936,6 +1985,7 @@ impl Stacks {
                 if renew != Value::FALSE {
                     self.reset_coroutine_body(mc, co, renew)?;
                 } else {
+                    co.set_proc(mc, Value::FALSE);
                     co.set_top(mc, 0);
                     co.set_frame(mc, 0);
                     co.set_winders(mc, Value::NULL);

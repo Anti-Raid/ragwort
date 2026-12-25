@@ -24,7 +24,7 @@ mod tests;
 
 #[allow(clippy::enum_variant_names)]
 pub mod objects {
-    use ragwort_common_types::gc::slot::{Member, Value};
+    use ragwort_common_types::gc::slot::{Function, Member, Value};
     use ragwort_common_types::gc::{Gc, Object, ObjectGroup};
 
     // Numbered after the common objects. The runtime uses the common ones for boxes, structs and conditions.
@@ -48,7 +48,7 @@ pub mod objects {
     #[derive(Object)]
     #[items(Value)]
     pub struct WasmClosure {
-        func_idx: u32,
+        func_idx: Function,
         arity: u32,
     }
 
@@ -58,12 +58,12 @@ pub mod objects {
     #[items(u64)]
     pub struct WasmClauses;
 
-    /// AOT-compiled `case-lambda` closure: `table_base` is the defining module's funcref-table base,
+    /// AOT-compiled `case-lambda` closure: `table_base` is the first funcref-table slot of the defining form,
     /// `clauses` holds `(rel_func_idx, arity)` entries, and `items` holds captured upvalues.
     #[derive(Object)]
     #[items(Value)]
     pub struct WasmCaseClosure {
-        table_base: u32,
+        table_base: Function,
         clauses: Member<WasmClauses>,
     }
 
@@ -80,6 +80,7 @@ pub mod objects {
     /// capture stay in that continuation, which `next` names. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
     #[derive(Object)]
     #[items(Value)]
+    #[records]
     pub struct WasmContinuation {
         winders: Value,
         /// The continuation marks that a return into its top record restores.
@@ -117,7 +118,9 @@ pub mod objects {
 
     /// Coroutine whose frames live on its own segment. See `ragwort_wasm_gc::coroutines`.
     #[derive(Object)]
+    #[records]
     pub struct WasmCoroutine {
+        /// Its body until the first resume, `#f` after that. While a reset closes it, the new body.
         proc: Value,
         /// The coroutine's segment, replaced when it grows. `#f` once the coroutine has ended.
         segment: Value,

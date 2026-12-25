@@ -128,7 +128,7 @@ impl<E: Engine> Runtime<E> {
         self.code.state().externals().live()
     }
 
-    /// Returns how many modules are linked that loads made.
+    /// Returns how many modules are linked that loads made. A module that nothing can run any more is left out from the next load that links one.
     pub fn modules(&self) -> usize {
         self.code.modules()
     }

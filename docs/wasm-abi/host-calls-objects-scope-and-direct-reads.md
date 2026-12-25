@@ -134,6 +134,8 @@ The host keeps values from one run to the next in root slots: a table of `u64` v
 
 A store into a slot needs no write barrier: every collection scans every slot, minor collections and the atomic phase of a major one alike, and an evacuation fixes them to where their values moved. So a value stored in a slot, at any time between export calls, lives until it is overwritten, and a slot read after a collection holds the value's new bits.
 
+The root slot of a form's program vector is the exception. Once the form's `init` has registered it, the slot is weak, and a collection sets it to `0` when nothing can run the form any more (4.23).
+
 ### 4.13 Host scope
 
 The host scope, a table of slots of its own, is gone. The host keeps the values that it holds on the current stack (4.4).

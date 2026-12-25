@@ -122,3 +122,24 @@ fn a_raise_lands_in_the_nearest_guard() {
     });
     gc_reset();
 }
+
+/// Returns whether the runtime knows a form with function `function`.
+fn has_form(function: u32) -> bool {
+    with_arena_mut(false, |rt| rt.arena.mutate(|mc| mc.form_of(function).is_some()))
+}
+
+#[test]
+fn a_collection_while_a_run_is_paused_keeps_every_form() {
+    start();
+    let program = gc_make_vector(3, Value::NULL.to_bits());
+    let stored = with_arena_mut(false, |rt| rt.arena.mutate(|mc| mc.set_host_root(0, Value::from_bits(program))));
+    assert!(stored);
+    assert_eq!(gc_add_sites(10, 10, 0, 2, 0), OK);
+    // A host that enters compiled code itself may collect while the run is paused. Its records are then on the running stack.
+    push_record(4, 0, 15, RecordKind::Call, &[]);
+    assert_eq!(gc_collect(), OK);
+    assert!(has_form(15));
+    with_arena_mut((), |rt| rt.stacks.window.frame.set(0));
+    assert_eq!(gc_collect(), OK);
+    assert!(!has_form(15));
+}

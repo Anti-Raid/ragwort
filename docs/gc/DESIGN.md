@@ -147,6 +147,8 @@ ones it follows while marking.
 
 - A `Desc` says which fields hold values, members, weak references, host references, frozen values and ephemerons, and what
   kind of thing the items are. Only the first 64 fields can hold references (`Desc::layout` checks this).
+- It also says which fields hold the number of a function of compiled code, and whether the type holds call records. Both keep code
+  alive (see "Forms of compiled programs" below).
 - If a type holds no references at all, there is nothing to follow. Such an object is marked but never queued for tracing
   (`Desc::traces` is cached for this, see `Heap::mark`).
 - Types declared with a fixed number (through an object group) get exactly that number. Every other type gets a number counting down
@@ -262,6 +264,7 @@ Idle ──start──▶ Marking ──work…──▶ (nothing left to trace)
    - marks the roots again, since they have no barrier;
    - traces whatever that found;
    - settles ephemerons until nothing changes (`trace_ephemerons`);
+   - settles which forms of compiled programs stay, and drops the others (`settle_code`);
    - clears weak references to dead objects (`clear_weaks`);
    - evacuates, if this cycle chose to;
    - sweeps frozen values;
@@ -351,6 +354,12 @@ These are the special kinds of references, and each needs a little extra care.
   only once it knows the key is live (`trace_parts`, then `trace_ephemerons`, repeated until nothing changes). A key that isn't an
   object (a number, say) is always live (`key_live`). When the key dies, both words of the pair become `Value::BROKEN`.
   Ephemerons are settled before weak references are cleared, and both happen before any evacuation (`Heap::atomic`).
+- **Forms of compiled programs** (`code.rs`). The program vector of a form is in a host root slot, but that slot is weak in a major:
+  `mark_roots` skips it. Tracing a procedure marks the form that its function belongs to, and the form's slot with it
+  (`mark_function`). When everything else is marked, `settle_code` asks the runtime which functions the records of live coroutines and
+  continuations return into (`ReturnFinder`), and marks those forms too, until nothing changes. The slots of the forms that are left
+  are set to 0. While a run is open, or in a collection that moves nothing, every form stays, because code on the native stack may
+  belong to a form that nothing else names. A minor treats the slots as ordinary roots.
 - **Frozen values** live outside the region. They are freed only in `Arena::finish`, which needs `&mut Arena`, so no frozen
   value is ever freed in the middle of a mutation (`frozen.rs`).
 

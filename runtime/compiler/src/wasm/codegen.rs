@@ -134,7 +134,7 @@ impl Extra {
             Extra::RootWindow | Extra::Running | Extra::CaughtTrace => &[],
             Extra::SetWinders | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
             Extra::RaiseSite => &[ValType::I64, ValType::I32],
-            Extra::AddSites => &[ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+            Extra::AddSites => &[ValType::I32, ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             Extra::Debug => &[ValType::I32, ValType::I32, ValType::I64],
         }
     }
@@ -902,8 +902,8 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
 
 /// The module's `init(root)`: returns 0 if the runtime's layout stamp differs from the module's, else stores the
 /// runtime's addresses and the byte offset of root slot `root`, which holds the program vector, asks for the module's
-/// `cells` inline table-read cells, registers the form's guards and its sites vector, and returns 1. Returns 2 if the runtime
-/// refused the cells.
+/// `cells` inline table-read cells, registers the form's sites vector and its guards, and returns 1. Returns 2 if the runtime
+/// had no memory for the cells or the form.
 fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32, u32, u32)], sites: (u32, u32), setup: u32) -> Function {
     let convention = convention.with_scratch(1);
     // After the scratch locals, one `i64` for the program vector.
@@ -926,6 +926,15 @@ fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32
         convention.paths.hint_cells(&mut code, cells, plan.cells);
         code.global_get(plan.cells).i32_eqz().if_(wasm_encoder::BlockType::Empty).i32_const(2).return_().end();
     }
+    let (len, item) = sites;
+    convention.table_index(&mut code, plan.table);
+    code.i32_const(len as i32).local_get(0).i32_const(item as i32);
+    if cells > 0 {
+        code.global_get(plan.cells);
+    } else {
+        code.i32_const(0);
+    }
+    code.call(Extra::AddSites.index()).i32_const(0).i32_lt_s().if_(wasm_encoder::BlockType::Empty).i32_const(2).return_().end();
     for &(resume_slot, catch_slot, winders_slot) in guards {
         convention.table_index(&mut code, resume_slot);
         convention.table_index(&mut code, catch_slot);
@@ -933,9 +942,6 @@ fn init_function(convention: Convention, plan: &Plan, cells: u32, guards: &[(u32
         convention.call_runtime(&mut code, crate::wasm::Control::AddGuard);
         code.drop();
     }
-    let (len, item) = sites;
-    convention.table_index(&mut code, plan.table);
-    code.i32_const(len as i32).local_get(0).i32_const(item as i32).call(Extra::AddSites.index()).drop();
     code.i32_const(1).end();
     function
 }

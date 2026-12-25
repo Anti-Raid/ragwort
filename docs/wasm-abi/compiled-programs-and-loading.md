@@ -18,7 +18,7 @@ The code generator (`ragwort_compiler::wasm`) turns a program of the shared comp
 
 **Imports and exports.** A compiled module imports what 4.15 lists, plus `gc_make_case_closure`, `gc_closure_set`, `gc_root_window`, `gc_set_winders`, `gc_running`, `gc_make_coroutine`, `gc_error_irritants`, `gc_stack_spread`, `gc_host_spread`, `gc_raise_site`, `gc_add_sites`, `gc_debug`, `gc_error_who`, `gc_error_traceback`, `gc_caught_trace`, `ragwort.host_call`, typed `ragwort.host/<name>` imports for fixed-arity (`<= 8`) host calls, and `gc_i_<name>` for each intrinsic that it calls (plus `gc_cons`, `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_alloc_window` via `ragwort-wasm-inline`, and `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield` via `Control`). It exports one function, `init(root: i32) -> i32`, and no memory or table of its own. A linked module (below) exports one `init<k>` for each form `k` instead.
 
-**Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) keeps for the lifetime of the runtime (so closures created by a form never alias a reused root slot):
+**Program vector.** A program's constants and its module variables live in one vector, the **program vector**, which a host root slot (4.11) of the form's own holds as long as something can run the form (4.23):
 
 | Item | Contents |
 | --- | --- |
@@ -40,7 +40,7 @@ Each region function reads the program vector from its root slot when it starts,
 - `vector-ref`, `vector-set!` and `vector-length` on a vector and a fixnum index inside it. `vector-set!` takes only a mutable vector and applies the write barrier (4.5).
 - Type predicates that test only the kind (`pair?`, `vector?`, `string?`, `symbol?`, `procedure?`, `table?` and the like), and `fixnum?`. They read no memory.
 
-**Inline table reads.** A `table-ref` whose key is a constant reads through a hint cell of its own (4.12). A module asks for all of its cells in `init` with `gc_hint_cells(cells)`, where `cells` is the last item of the program value. An absent key gives the read's default; any fault raises as from an intrinsic.
+**Inline table reads.** A `table-ref` whose key is a constant reads through a hint cell of its own (4.12). A form asks for all of its cells in `init` with `gc_hint_cells(cells)`, where `cells` is the last item of the program value, and `gc_add_sites` ties them to the form (4.23). An absent key gives the read's default; any fault raises as from an intrinsic.
 
 **Library imports.** A program reads an assigned variable of a library it requires with `module-ref` on the library's module vector, a constant, so the read sees every later store to it. The host registers each library by name first, in the libraries table that it passes to `gc_load_module` (4.20). A variable that the library never assigns comes in as a constant at compile time and needs no registration. A load whose library is not registered fails.
 
@@ -76,10 +76,10 @@ The loader keeps what it holds between its export calls as any host does: the pr
 
 1. Instantiate the module against the runtime's `gc` exports, the shared table and its own `env.table_base`, with `table_size` free slots from there. Keep the support module's instance (4.15).
 2. Make the module vector, `gc_make_vector(slots, UNDEFINED)` or a shared one, and store the values of variables that are already defined. `Compiled.slots` is one more than the highest variable that the code uses.
-3. Make the program vector, `gc_make_vector(program.constants + constants, #<void>)`, store it in a root slot `r` (4.11), and store the module vector at `program.module`.
+3. Make the program vector, `gc_make_vector(program.constants + constants, #<void>)`, store it in a root slot `r` (4.11) that no other form uses, and store the module vector at `program.module`.
 4. Store constant `i` at `program.constants + i`.
-5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when `gc_hint_cells` refused the module's cells, `3` when root slot `r` holds no vector long enough for the code's items, and `1` after it has read the runtime's addresses and registered its guards and its sites (4.21). The stamp check and the reads of the runtime's addresses are in one setup function per module, which the first form writes and every form's `init` calls first.
-6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with its field `wasm_closure.func_idx` (4.14) and `enter_n`.
+5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when the runtime had no memory for the form's cells or for the form, `3` when root slot `r` holds no vector long enough for the code's items, and `1` after it has read the runtime's addresses and registered its sites (4.21) and its guards. The stamp check and the reads of the runtime's addresses are in one setup function per module, which the first form writes and every form's `init` calls first.
+6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, before any call that may move objects (4.1), since nothing else keeps the form (4.23). Enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with its field `wasm_closure.func_idx` (4.14) and `enter_n`.
 
 **One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. The builder learns which intrinsics a module calls only as the forms arrive, and Wasm numbers imports before a module's own functions. So it keeps 96 function numbers for them, or as many as the first form needs if that is more, and `finish` gives the numbers that no import took to empty functions, which nothing calls. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. Inside the runtime, the back end of a load adds each form to the builder of its open module (4.20). The module is instantiated once with `Linked.table_size` slots, then steps 2 to 5 run for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
 
@@ -235,9 +235,9 @@ The host links a form of a load for the `ragwort.host_code` operation `host_code
    little-endian `u32` words, at the offsets `program_code.table_size` (the slots of the whole module), `program_code.root` (the
    form's body, from the module's table base), `program_code.init` (the form's `k`, or `program_code.none` for `init`) and
    `program_code.link` (the module's link number, or `program_code.none` before it is linked). A linked module's code is not copied.
-2. `gc_program(program, module)` makes the form's program vector, which the host keeps in a root slot.
+2. `gc_program(program, module)` makes the form's program vector, which the host stores in a root slot that no other form uses.
 3. If the module is not linked, the host compiles the code, instantiates it at a free range of the table, gives the module a link
-   number of its own (from 0, never `program_code.none`) and records it with `gc_program_linked(program, link)`. Otherwise it takes
+   number of its own (never `program_code.none`, and never one that a dead module had) and records it with `gc_program_linked(program, link)`. Otherwise it takes
    the instance that it keeps for that number.
 4. It calls the form's `init<k>` export, or `init`, with the program vector's root slot, and makes the closure of the form's body, `gc_make_closure(base + root, 0, 0)`, where `base` is the module's table base.
 
@@ -251,7 +251,7 @@ The places follow the bytecode back end's position tables, so both give the same
 
 **Sites vector.** Each form has a sites vector, a constant with one item per funcref-table slot that the form fills: the entry of a
 function's definition at its entry slot, the entry of a call at the resume slot of the call's continuation, and `#f` at the other
-slots. The form's `init` registers it with `gc_add_sites(table_base + first_slot, slots, r, item)`, so the runtime finds the entry of
+slots. The form's `init` registers it with `gc_add_sites(table_base + first_slot, slots, r, item, cells)`, so the runtime finds the entry of
 any record from its resume index.
 
 **Raise sites.** A frame that raises has no record of its own, so before a raise compiled code gives its place with
@@ -334,3 +334,28 @@ is the request's entry, or `#f` for a tail request. It returns the value, or `VA
 the running program is the request itself (`"[native]"`, line `-1`); level 1 is the frame that made it at `site`, or a gap when a
 tail request replaced that frame. The levels go on through the call records as a trace does, and stay in the program that the request names: the running one, or a
 suspended coroutine, whose level 0 is its top record. The `f` option is refused (`out-of-range`).
+
+### 4.23 Freeing programs
+
+A program that nothing can run any more is garbage like any other value, for example the old version of a script that was loaded again.
+The unit is the **form**. The runtime knows a form from the call of `gc_add_sites` in its `init` until it drops the form.
+
+**What keeps a form.** After that call, the root slot of the form's program vector is **weak**: it keeps nothing alive. A form lives as long as one of
+these is reachable without it:
+
+- a procedure of the form, that is a `WasmClosure` whose `func_idx`, or a `WasmCaseClosure` whose `table_base`, is one of its table slots;
+- a suspended coroutine or a continuation with a record that returns into one of its functions.
+
+While the form lives, its program vector does too, with its constants and its module. Two forms that only keep each other are both garbage.
+
+**When forms are dropped.** Only a full collection that can move objects (4.1) drops forms, so none is dropped while compiled code runs or a load is under
+way. For each form that it drops, the runtime
+
+- sets the root slot to `0`. A program vector never has these bits, so a host that reads `0` there knows that the form is gone;
+- frees its hint cells (4.12) and forgets its guards and its sites.
+
+**What a host does.** It needs a root slot for each form, and keeps the slot to itself as long as it does not read `0`. A linked module is dead once the slots of all its forms
+read `0`. The host can then give its table slots to another module, and drop the module's instance if the engine can free it. The runtime
+does not need the host to do any of this: a host that never looks loses only the table slots and the root slots.
+
+A host that calls `init` itself makes a closure of the form's body before its next call that may move objects. Until then nothing keeps the form.

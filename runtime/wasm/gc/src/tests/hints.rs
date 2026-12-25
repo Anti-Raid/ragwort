@@ -282,3 +282,60 @@ fn only_a_shape_remembers_an_absent_key() {
     assert_eq!(hinted_position(table(), fix(9), cells), 0);
     assert_eq!(cell_words(cells).expect("a cell")[0], a);
 }
+
+/// Registers a form of ten functions from `start` on, with a program vector in root slot `root`, a guard and a cell. Returns the
+/// address of the cell.
+fn add_form(start: u32, root: u32) -> u32 {
+    let cells = gc_hint_cells(1);
+    assert_ne!(cells, 0);
+    set_root(root, gc_make_vector(3, Value::NULL.to_bits()));
+    assert_eq!(gc_add_sites(start, 10, root, 2, cells), OK);
+    assert_eq!(gc_add_guard(start + 3, start + 4, 0), OK);
+    cells
+}
+
+#[test]
+fn a_form_that_nothing_can_run_gives_back_its_cells_and_guards() {
+    use crate::coroutines::records::guards;
+    assert_eq!(gc_init(2 << 20, 4), OK);
+    let first = add_form(100, 0);
+    let second = add_form(200, 1);
+    assert_eq!(gc_collect(), OK);
+    let before = gc_used_bytes();
+    for _ in 0..3 {
+        let kept = add_form(100, 0);
+        set_root(2, gc_make_closure(105, 0, 0));
+        let dropped = add_form(200, 1);
+        assert_eq!(gc_collect(), OK);
+        assert_eq!((cell_words(kept).is_some(), cell_words(dropped)), (true, None));
+        assert_eq!(guards(), 1);
+        set_root(2, 0);
+        assert_eq!(gc_collect(), OK);
+        assert_eq!((cell_words(kept), guards()), (None, 0));
+        assert_eq!(gc_used_bytes(), before);
+    }
+    assert_eq!((cell_words(first), cell_words(second)), (None, None));
+}
+
+#[test]
+fn a_new_arena_forgets_the_forms_of_the_old_one() {
+    assert_eq!(gc_init(2 << 20, 4), OK);
+    let of_the_host = gc_hint_cells(1);
+    let of_a_form = add_form(100, 0);
+    assert_eq!(gc_init(2 << 20, 4), OK);
+    assert_eq!((cell_words(of_the_host), cell_words(of_a_form)), (Some([0; 3]), None));
+    assert_eq!(crate::coroutines::records::guards(), 0);
+    let again = add_form(100, 0);
+    gc_reset();
+    assert_eq!((cell_words(of_the_host), cell_words(again)), (Some([0; 3]), None));
+}
+
+#[test]
+fn a_form_that_does_not_fit_gives_back_its_cells() {
+    assert_eq!(gc_init(2 << 20, 4), OK);
+    let cells = gc_hint_cells(1);
+    set_root(0, gc_make_vector(3, Value::NULL.to_bits()));
+    // The list of the functions' forms would take 4 MB.
+    assert_eq!(gc_add_sites(1 << 20, 10, 0, 2, cells), -crate::ERR_OUT_OF_MEMORY);
+    assert_eq!(cell_words(cells), None);
+}

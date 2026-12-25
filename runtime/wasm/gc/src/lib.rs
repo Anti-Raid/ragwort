@@ -609,7 +609,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
     }
     ASK.set(usize::MAX);
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
-    RUNTIME.with(|cell| drop(cell.borrow_mut().take()));
+    drop_runtime();
     // The arena's own roots hold the main program's segment, the running coroutine, and the values of the stack window.
     match Arena::try_new(limit_bytes as usize, LOADS + 1 + RUN_ARGS) {
         Ok(mut arena) => {
@@ -634,6 +634,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 }
                 // `to-string` and interpolated strings write values with the arena's printer.
                 ragwort_common_core::printer::Printers(mc).set_arena(&print::PRINTER)?;
+                mc.set_return_finder(coroutines::records::find_returns);
                 Ok::<_, ragwort_common_types::Error>((coroutines::Stacks::new(mc)?, ragwort_common_types::symbol::Symbols::of_arena(mc)?.seed(mc)))
             });
             let Ok((stacks, seed)) = made else {
@@ -730,11 +731,18 @@ pub fn reset() {
         return;
     }
     ASK.set(usize::MAX);
-    RUNTIME.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
+    drop_runtime();
     hints::new_arena(0);
     clear_error();
+}
+
+/// Drops the runtime with its arena, if there is one, and what the module keeps for the forms of its programs.
+fn drop_runtime() {
+    let Some(runtime) = RUNTIME.with(|cell| cell.borrow_mut().take()) else { return };
+    for form in runtime.arena.all_forms() {
+        coroutines::records::forget_guards(form.start, form.len);
+        hints::free_cells(form.cells);
+    }
 }
 
 /// Returns the last error code (`0` means no error).

@@ -26,7 +26,7 @@ fn attribute<'a>(attrs: &'a [Attribute], name: &str) -> syn::Result<Option<&'a A
 
 /// Declares a `ragwort_common_types::gc` object type with the fields of a struct. See the docs of that module for the syntax
 /// and the generated code.
-#[proc_macro_derive(Object, attributes(items, header))]
+#[proc_macro_derive(Object, attributes(items, header, records))]
 pub fn object(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     objects::expand_object(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }

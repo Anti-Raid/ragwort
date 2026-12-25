@@ -1221,8 +1221,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                         self.program_item(code, PROGRAM_CONSTANTS + clauses_const);
                         code.local_set(self.wide);
                         self.convention.paths.keep(code, &kept);
-                        code.global_get(self.convention.table_base)
-                            .local_get(self.wide)
+                        self.convention.table_index(code, self.plan.table);
+                        code.local_get(self.wide)
                             .i32_const(made.captures.len() as i32)
                             .call(Extra::MakeCaseClosure.index());
                         self.convention.paths.release(code, &kept);

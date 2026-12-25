@@ -263,7 +263,7 @@ exports! {
     fn gc_caught_trace() -> value = crate::coroutines::records::take_trace;
     fn gc_raise_fault(code: i32) -> i32 = crate::coroutines::records::raise_fault;
     fn gc_raise_site(program: value, item: u32) -> i32 = crate::coroutines::records::debug::raise_site;
-    fn gc_add_sites(start: u32, len: u32, root: u32, item: u32) -> i32 = crate::coroutines::records::debug::add_sites;
+    fn gc_add_sites(start: u32, len: u32, root: u32, item: u32, cells: u32) -> i32 = crate::coroutines::records::debug::add_sites;
     fn gc_debug(kind: u32, count: u32, site: value) -> value = crate::coroutines::records::debug::debug;
     fn gc_jump(jump: value) -> i32 = crate::coroutines::records::jump;
     fn gc_escape_done(k: value) -> i32 = crate::coroutines::records::escape_done;

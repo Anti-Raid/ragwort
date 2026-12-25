@@ -84,14 +84,16 @@
 //!   an `items` method for every kind of items except ephemerons. `Gc::entry` reads ephemeron items.
 //!
 //! A field holds a `Value`, a word (`u64`, `i64`, `u32`, `f64` or `bool`), a `Member<T>`, a
-//! `Weak<T>`, a `Frozen<T>` or an `Ephemeron`. Items can be any of
-//! these except frozen values. Each write applies the write barrier that its kind needs. A member or weak read
+//! `Weak<T>`, a `Frozen<T>`, a `Function` or an `Ephemeron`. Items can be any of
+//! these except frozen values and functions. Each write applies the write barrier that its kind needs. A member or weak read
 //! checks that the target has the type declared by the field or the items.
 //!
 //! A `u32` field with the attribute `header` lives in the object's header and takes no word of its own. `#[header(bits)]` puts it in the
 //! 15 bits above the collector's bit, and `#[header(count)]` in the upper 32 bits, which hold the item count if the type has items.
 //! `#[header(index)]` is a `count` that is an index in the host's list if the field in `bits` says so. With `mutable`, the field has a setter.
 //! Header fields come last.
+//!
+//! The attribute `#[records]` says that the type's objects hold records of compiled code: see [`code`].
 //!
 //! The group's enum, `Kind` here, has a variant per type. `Kind::of(value)` reads the type
 //! number stored in the value, so it needs no memory read. Types get fixed numbers from
@@ -216,6 +218,7 @@ use ragwort_common_gc_region::Region;
 
 mod frozen;
 mod budget;
+pub mod code;
 #[doc(hidden)]
 pub mod raw;
 mod root;
@@ -228,6 +231,7 @@ pub mod table;
 #[path = "tests/gc_vec.rs"]
 mod gc_vec;
 
+use code::{Form, Forms};
 use frozen::FrozenTable;
 use host_marks::{HostMarks, INDEXED, MarkWindow};
 pub use frozen::FrozenRef;
@@ -248,6 +252,9 @@ pub(crate) use gc_vec::GcVec;
 #[cfg(test)]
 #[path = "tests/heap.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tests/code.rs"]
+mod code_tests;
 #[cfg(test)]
 #[path = "tests/stack.rs"]
 mod stack_tests;
@@ -541,8 +548,12 @@ pub struct Desc {
     /// Bitmask of ephemeron key fields (the value is in the immediately following field).
     /// Values stay alive only while their key is otherwise reachable; dead pairs become `Value::BROKEN`.
     pub ephemerons: u64,
+    /// Bitmask of fields that name a function of compiled code. See [`code`].
+    pub functions: u64,
     /// Whether the header's upper 32 bits are an index in the host's list if its lower field has the bit [`INDEXED`].
     pub indexed: bool,
+    /// Whether instances hold records of compiled code. See [`code`].
+    pub records: bool,
     pub items: Items,
     /// Optional fixed type ID (assigned by an [`ObjectGroup`](derive@ObjectGroup) for constant-time type checks; otherwise assigned dynamically per arena).
     pub number: Option<u16>,
@@ -560,7 +571,9 @@ impl Desc {
             weaks: 0,
             frozen: 0,
             ephemerons: 0,
+            functions: 0,
             indexed: false,
+            records: false,
             items: Items::None,
             number: None,
             traces: false,
@@ -585,6 +598,7 @@ impl Desc {
                 Role::Member => desc.members |= bit,
                 Role::Weak => desc.weaks |= bit,
                 Role::Frozen => desc.frozen |= bit,
+                Role::Function => desc.functions |= bit,
                 Role::Ephemeron => {
                     desc.ephemerons |= bit;
                     desc.fields += 1;
@@ -619,6 +633,8 @@ impl Desc {
             Role::Weak
         } else if self.frozen & bit != 0 {
             Role::Frozen
+        } else if self.functions & bit != 0 {
+            Role::Function
         } else if self.ephemerons & bit != 0 && field + 1 < self.fields as usize {
             Role::Ephemeron
         } else if self.ephemerons & (bit | prev) != 0 {
@@ -632,6 +648,11 @@ impl Desc {
     /// Says whether the header holds an index: see the field `indexed`.
     pub const fn with_index(self, indexed: bool) -> Self {
         Self { indexed, ..self }.settled()
+    }
+
+    /// Says whether instances hold records: see the field `records`.
+    pub const fn with_records(self, records: bool) -> Self {
+        Self { records, ..self }.settled()
     }
 
     pub const fn numbered(self, number: u16) -> Self {
@@ -667,8 +688,9 @@ impl Desc {
     }
 
     const fn find_traces(&self) -> bool {
-        self.values | self.members | self.weaks | self.frozen != 0
+        self.values | self.members | self.weaks | self.frozen | self.functions != 0
             || self.indexed
+            || self.records
             || self.has_ephemerons()
             || matches!(self.items, Items::Values | Items::Members | Items::Weaks)
     }
@@ -1584,6 +1606,8 @@ struct Work {
     weak_runs: Vec<(u32, u32)>,
     /// Traced objects containing ephemerons.
     ephemerons: Vec<u32>,
+    /// Objects with records of compiled code that a full collection traced.
+    records: Vec<u32>,
 }
 
 /// Bump-allocation window boxed inside [`Meta`] so compiled code can read and advance it at a fixed address.
@@ -1694,6 +1718,7 @@ struct Meta {
     id: u64,
     frozen: FrozenTable,
     host_marks: HostMarks,
+    code: RefCell<Forms>,
     work: RefCell<Work>,
     /// Last charged byte total for out-of-region collector tables and work lists.
     tables: Cell<usize>,
@@ -1866,6 +1891,7 @@ impl Meta {
             && self.stacks.try_borrow_mut().is_ok()
             && self.lingering.try_borrow_mut().is_ok()
             && self.emptied.try_borrow_mut().is_ok()
+            && self.code.try_borrow_mut().is_ok()
     }
 
     /// Returns whether free space is below `limit / STARVED_FREE` (indicating live data nearly fills the heap).
@@ -2068,6 +2094,7 @@ impl Arena {
             settled: Cell::new(0),
             frozen: FrozenTable::new(limit),
             host_marks: HostMarks::new(),
+            code: RefCell::new(Forms::default()),
             work: RefCell::new(Work::default()),
             tables: Cell::new(0),
             stress: Cell::new(None),
@@ -2129,7 +2156,8 @@ impl Arena {
     fn charge_tables(&self) {
         let meta = &self.meta;
         let work = meta.work.borrow();
-        let bytes = (work.gray.capacity() + work.holders.capacity() + work.ephemerons.capacity()) * size_of::<u32>()
+        let bytes = (work.gray.capacity() + work.holders.capacity() + work.ephemerons.capacity() + work.records.capacity()) * size_of::<u32>()
+            + meta.code.borrow().list_bytes()
             + (work.fixups.capacity() + work.weak_runs.capacity()) * size_of::<(u32, u32)>()
             + meta.stacks.borrow().capacity() * size_of::<Rc<StackRecord>>()
             + meta.lingering.borrow().capacity() * size_of::<u32>()
@@ -2335,6 +2363,11 @@ impl Arena {
         self.meta.budget.charge_outside(bytes)
     }
 
+    /// Gives back `bytes` that [`Arena::charge_kept`] charged.
+    pub fn refund_kept(&self, bytes: usize) {
+        self.meta.budget.refund_outside(bytes);
+    }
+
     /// Sets the most bytes that may be charged for memory outside the pages: [`Charge`]s, [`Arena::charge_kept`], and what
     /// [`Mutation::fits`] admits. A host whose heap for that memory is smaller than the budget sets it, so a large compile or
     /// buffer fails with [`OutOfMemory`] before the heap runs out. There is no limit until it is set.
@@ -2422,6 +2455,16 @@ impl Arena {
     pub fn register<T: Object>(&mut self) -> Result<(), OutOfMemory> {
         view(&self.memory, &self.records, &self.meta).type_index(&T::DESC).ok_or(OutOfMemory)?;
         Ok(())
+    }
+
+    /// Returns the forms that the arena knows, and those that [`Arena::take_dead_forms`] has not returned yet. For a runtime that ends.
+    pub fn all_forms(&self) -> Vec<Form> {
+        self.meta.code.borrow().all()
+    }
+
+    /// Returns the forms that collections have dropped since the last call. Nothing can run their code any more, and their root slots hold 0.
+    pub fn take_dead_forms(&self) -> Vec<Form> {
+        self.meta.code.borrow_mut().take_dead()
     }
 
     /// Returns the address and the number of the host root slots (see [`Mutation::grow_host_roots`]). Slot `index` is the
@@ -2537,6 +2580,11 @@ pub struct Mutation<'gc> {
 }
 
 impl<'gc> Mutation<'gc> {
+    /// Gives the runtime's code that reads objects for a collection access to them. It must not allocate.
+    fn during_collection(heap: Heap<'gc>) -> Self {
+        Self { heap, _brand: PhantomData }
+    }
+
     /// Allocates a `T` whose fields hold the words in `fields`. The constructors of `#[derive(Object)]` call it.
     #[doc(hidden)]
     #[inline]
@@ -3583,7 +3631,7 @@ impl<'a> Heap<'a> {
         }
         let mut work = std::mem::take(&mut *self.m.work.borrow_mut());
         self.m.host_marks.clear_young();
-        self.mark_roots(&mut work);
+        self.mark_roots(&mut work, true);
         self.scan_cards(&mut work);
         // A minor collection traces the young objects that survive and sweeps the young ones.
         let traced = usize::MAX - self.drain(&mut work, usize::MAX).unwrap_or(0);
@@ -3642,6 +3690,7 @@ impl<'a> Heap<'a> {
         }
         meta.frozen.clear_marks();
         meta.host_marks.clear();
+        meta.code.borrow_mut().clear_marks();
         meta.evacuating.set(evacuating);
         meta.to_cursor.set(0);
         meta.to_end.set(0);
@@ -3653,7 +3702,8 @@ impl<'a> Heap<'a> {
         work.holders.clear();
         work.weak_runs.clear();
         work.ephemerons.clear();
-        self.mark_roots(&mut work);
+        work.records.clear();
+        self.mark_roots(&mut work, false);
         *meta.work.borrow_mut() = work;
     }
 
@@ -3719,9 +3769,10 @@ impl<'a> Heap<'a> {
     /// weak refs, evacuates candidate pages, sweeps the frozen table, and enters `Phase::Sweeping`.
     fn atomic(self, work: &mut Work) {
         let meta = self.m;
-        self.mark_roots(work);
+        self.mark_roots(work, false);
         self.drain(work, usize::MAX);
         self.trace_ephemerons(work);
+        self.settle_code(work);
         self.clear_weaks(work);
         if meta.evacuating.get() {
             self.evacuate(work);
@@ -3744,6 +3795,7 @@ impl<'a> Heap<'a> {
         work.holders.clear();
         work.weak_runs.clear();
         work.ephemerons.clear();
+        work.records.clear();
     }
 
     fn finish_cycle(self) {
@@ -3773,13 +3825,17 @@ impl<'a> Heap<'a> {
         meta.collections.set(meta.collections.get() + 1);
     }
 
-    fn mark_roots(self, work: &mut Work) {
+    /// Marks what the roots refer to. The root slots of forms count only if `forms` is true: see [`code`].
+    fn mark_roots(self, work: &mut Work, forms: bool) {
         debug_assert!(self.m.lingering.borrow().is_empty(), "a lingering segment was not settled before collector work");
         for root in &self.m.roots {
             self.visit(root, work);
         }
-        for root in self.m.host_roots.borrow().iter() {
-            self.visit(root, work);
+        let code = self.m.code.borrow();
+        for (slot, root) in self.m.host_roots.borrow().iter().enumerate() {
+            if forms || !code.has_slot(slot) {
+                self.visit(root, work);
+            }
         }
         let mut stacks = self.m.stacks.borrow_mut();
         for stack in stacks.iter() {
@@ -3964,6 +4020,14 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Traces what was marked last, unless there is nothing to trace.
+    fn finish_marking(self, work: &mut Work) {
+        if !work.gray.is_empty() {
+            self.drain(work, usize::MAX);
+            self.trace_ephemerons(work);
+        }
+    }
+
     #[inline]
     fn visit(self, slot: &Cell<u64>, work: &mut Work) {
         let word = slot.get();
@@ -4058,6 +4122,19 @@ impl<'a> Heap<'a> {
         }
         if desc.indexed && slot::HeaderPart::Bits.load(header) & INDEXED != 0 {
             self.m.host_marks.mark(u64::from(slot::HeaderPart::Count.load(header)));
+        }
+        // Only a full collection asks which forms are in use.
+        if (desc.functions != 0 || desc.records) && self.m.phase.get() == Phase::Marking {
+            let mut bits = desc.functions;
+            while bits != 0 {
+                if let Some(slot) = fields.get(bits.trailing_zeros() as usize) {
+                    self.mark_function(slot.get() as u32, work);
+                }
+                bits &= bits - 1;
+            }
+            if desc.records {
+                work.records.push(index as u32);
+            }
         }
         let mut size = 1 + desc.fields as usize;
         if desc.items != Items::None {

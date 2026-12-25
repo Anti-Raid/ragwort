@@ -20,6 +20,7 @@ use ragwort_common_core::equal::STEP_WORK;
 use ragwort_common_core::objects::{Condition, ConditionFields};
 use ragwort_common_core::report::{CodeInfo, Entry, GAP, Reports, TRACE};
 use ragwort_common_intrinsics::Intrinsic;
+use ragwort_common_types::gc::code::Form;
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
@@ -45,39 +46,40 @@ const TRACEBACK: u32 = 1;
 /// The bit of [`debug`]'s `kind` that says the request is in tail position.
 const TAIL: u32 = 2;
 
-/// The funcref-table slots of one form, and where its sites vector is: item `item` of the program vector in root slot
-/// `root`.
-#[derive(Clone, Copy)]
-struct Range {
-    start: u32,
-    len: u32,
-    root: u32,
-    item: u32,
-}
-
 thread_local! {
-    /// The forms' slot ranges, by their first slot.
-    static SITES: RefCell<Vec<Range>> = const { RefCell::new(Vec::new()) };
     /// The site entries that compiled code gave for the raise it makes next, innermost first. See [`raise_site`].
     static RAISE_SITES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Records that the funcref-table slots from `start` up to `start + len` belong to one form, whose sites vector is item
-/// `item` of the program vector in root slot `root`. A form's `init` calls this. Stays through `gc_init`, as the code
-/// does; a lookup after its program vector is gone finds nothing.
-pub fn add_sites(start: u32, len: u32, root: u32, item: u32) -> i32 {
-    let range = Range { start, len, root, item };
-    SITES.with(|sites| {
-        let mut sites = sites.borrow_mut();
-        let at = sites.partition_point(|known| known.start < start);
-        if sites.get(at).is_some_and(|known| known.start == start) {
-            sites[at] = range;
-        } else {
-            sites.insert(at, range);
+/// `item` of the program vector in root slot `root`, and whose table reads use the cells at `cells`, or 0 if it has none. A form's `init`
+/// calls this. From then on the root slot is weak: once nothing can run the form, a full collection sets it to 0, and the runtime frees the cells
+/// and forgets the form's guards.
+///
+/// Frees the cells and fails with [`crate::ERR_OUT_OF_MEMORY`] if there is no memory for the form.
+pub fn add_sites(start: u32, len: u32, root: u32, item: u32, cells: u32) -> i32 {
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        // A form that a collection dropped may have had the same functions, and its guards go first.
+        rt.forget_dead_forms();
+        let form = Form { start, len, root, sites: item, cells };
+        match rt.arena.mutate(|mc| mc.add_form(form)) {
+            Ok(replaced) => {
+                for old in replaced {
+                    if old.cells != cells {
+                        rt.free_cells(old.cells);
+                    }
+                }
+                clear_error();
+                OK
+            }
+            Err(error) => {
+                rt.free_cells(cells);
+                let status = code(error);
+                set_last_error(status);
+                -status
+            }
         }
-    });
-    clear_error();
-    OK
+    })
 }
 
 /// Records item `item` of the program vector `program`, a site entry, as a place of the raise that compiled code makes next, outside those it gave before. A
@@ -105,14 +107,10 @@ pub(crate) fn forget_raise_site() {
 
 /// Returns the site entry of funcref-table slot `index`, if a form registered one.
 fn entry_of<'gc>(mc: &Mutation<'gc>, index: u32) -> Option<Value<'gc>> {
-    let range = SITES.with(|sites| {
-        let sites = sites.borrow();
-        let at = sites.partition_point(|known| known.start <= index).checked_sub(1)?;
-        sites.get(at).copied().filter(|range| index - range.start < range.len)
-    })?;
-    let program = AnyVector::of(mc.host_root(range.root as usize)?)?;
-    let sites = AnyVector::of(program.get(mc, range.item as usize)?)?;
-    let entry = sites.get(mc, (index - range.start) as usize)?;
+    let form = mc.form_of(index)?;
+    let program = AnyVector::of(mc.host_root(form.root as usize)?)?;
+    let sites = AnyVector::of(program.get(mc, form.sites as usize)?)?;
+    let entry = sites.get(mc, (index - form.start) as usize)?;
     AnyVector::of(entry).map(|_| entry)
 }
 
@@ -129,12 +127,8 @@ pub(crate) fn program_of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Opti
         }
         closure.table_base(mc).checked_add(items.get(0) as u32)?
     };
-    let range = SITES.with(|sites| {
-        let sites = sites.borrow();
-        let at = sites.partition_point(|known| known.start <= index).checked_sub(1)?;
-        sites.get(at).copied().filter(|range| index - range.start < range.len)
-    })?;
-    mc.host_root(range.root as usize)
+    let form = mc.form_of(index)?;
+    mc.host_root(form.root as usize)
 }
 
 /// Returns the site entry of the function that `procedure` runs, if it is a closure of compiled code.

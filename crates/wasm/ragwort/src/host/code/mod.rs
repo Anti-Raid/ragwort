@@ -67,7 +67,7 @@ impl<E: Engine> Code<E> {
         Some(Caller::new(BaseHost::new(runtime, addresses), &self.state))
     }
 
-    /// Returns how many modules are linked that several forms share.
+    /// Returns how many modules are linked, without those that were found dead.
     pub fn modules(&self) -> usize {
         self.linker.modules()
     }

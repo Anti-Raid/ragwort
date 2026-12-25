@@ -558,6 +558,8 @@ impl Stacks {
         }
         mc.set_root(Root::Current as usize, current);
         self.keep_registers(mc);
+        // The records of an open run are above an entry record, so its top record is never at offset 0.
+        mc.hold_code(current != Value::FALSE || self.window.frame.get() != 0);
         self.on = current.to_bits();
         self.epoch += 1;
         // The running program goes on writing its segment.
@@ -615,6 +617,19 @@ impl Runtime {
         arena.mutate(|mc| stacks.settle(mc))
     }
 
+    /// Forgets the guards of the forms that collections dropped, and frees the cells of their table reads.
+    pub(crate) fn forget_dead_forms(&mut self) {
+        for form in self.arena.take_dead_forms() {
+            records::forget_guards(form.start, form.len);
+            self.free_cells(form.cells);
+        }
+    }
+
+    /// Frees the hint cells at `address`, if there are any.
+    pub(crate) fn free_cells(&self, address: u32) {
+        self.arena.refund_kept(crate::hints::free_cells(address));
+    }
+
     /// Points the window at the segment again after a collection, which may have moved it, and returns `status`. A bad
     /// `sp` before the collection, from [`Stacks::settle`], is returned as the error.
     pub(crate) fn collected(&mut self, settled: Result<(), i32>, status: i32) -> i32 {
@@ -622,6 +637,7 @@ impl Runtime {
         arena.mutate(|mc| stacks.refresh(mc));
         crate::note_collection();
         crate::hints::saw_changes(arena.hint_changes());
+        self.forget_dead_forms();
         match settled {
             Ok(()) => status,
             Err(error) => {
@@ -1092,6 +1108,8 @@ impl Stacks {
         let (segment, top) = self.place(mc, co).ok_or(ERR_INVALID_ARG)?;
         if state == CORO_NEW {
             Self::write_body(segment.item_slots::<slot::u64>(mc).words(), made.proc(mc))?;
+            // An ended coroutine must not keep its body, and all the code that the body reaches, alive.
+            made.set_proc(mc, Value::FALSE);
         }
         let used = self.used()?;
         let resumer = Value::from_bits(self.current);

@@ -21,6 +21,10 @@ pub struct Weak<T>(PhantomData<fn() -> T>);
 /// A field that holds a frozen value: a write-once `T` stored outside the region, read as `&'gc T`.
 pub struct Frozen<T>(PhantomData<fn() -> T>);
 
+/// A field that holds the number of a function of compiled code, a `u32`. The object keeps the form alive that the function belongs to:
+/// see [`code`](super::code).
+pub struct Function;
+
 /// A field that holds a key and a value, in two words. The value is kept alive only while the key is reachable in some
 /// other way. Once the key dies, the field reads as `None`.
 pub struct Ephemeron;
@@ -74,6 +78,7 @@ pub enum Role {
     Member,
     Weak,
     Frozen,
+    Function,
     Ephemeron,
 }
 
@@ -267,6 +272,30 @@ words! {
     u32: |word| word as u32, |value| u64::from(value);
     f64: |word| f64::from_bits(word), |value| value.to_bits();
     bool: |word| word != 0, |value| u64::from(value);
+}
+
+impl sealed::Sealed for Function {}
+
+impl Slot for Function {
+    const ROLE: Role = Role::Function;
+    const TYPE: FieldType = <u32 as Slot>::TYPE;
+    type Out<'gc> = u32;
+    type In<'gc> = u32;
+
+    #[inline]
+    fn get<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize) -> u32 {
+        <u32 as Slot>::get(gc, mc, field)
+    }
+
+    #[inline]
+    fn set<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize, value: u32) {
+        <u32 as Slot>::set(gc, mc, field, value);
+    }
+
+    #[inline]
+    fn init(value: u32, words: &mut [u64]) {
+        <u32 as Slot>::init(value, words);
+    }
 }
 
 impl sealed::Sealed for Value {}

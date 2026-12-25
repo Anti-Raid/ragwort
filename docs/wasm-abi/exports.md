@@ -158,7 +158,7 @@ arithmetic itself runs through intrinsics such as `gc_i_+` (5.20).
 | `gc_box_get` | `(b: u64) -> u64` | compiled code | Reads the value inside `b`. |
 | `gc_box_set` | `(b: u64, val: u64) -> i32` | compiled code | Overwrites the value inside `b`. |
 | `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | both | Allocates a `WasmClosure` with table index `func_idx`, encoded `arity`, and `upvalues` GC-traced slots initialized to `NULL`. |
-| `gc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | compiled code | Allocates a `WasmCaseClosure` for `table_base` and `clauses` with `upvalues` GC-traced slots initialized to `NULL`. |
+| `gc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | compiled code | Allocates a `WasmCaseClosure` for `clauses`, whose functions count from the funcref-table slot `table_base`, the first one of the form, with `upvalues` GC-traced slots initialized to `NULL`. |
 | `gc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | compiled code | Writes `val` to upvalue `index` (supports both `WasmClosure` and `WasmCaseClosure`). |
 
 ### 5.13 Structs & Subtypes
@@ -180,7 +180,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | Function | Signature | Called by | Description |
 | --- | --- | --- | --- |
 | `gc_set_support` | `(base: u32) -> i32` | compiled code | Records the support module's table base. Stays through `gc_init`. |
-| `gc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | compiled code | Registers a guard: a raise that reaches a record with resume `resume` calls `handler`. Bit 31 of `winders_slot` says the guard opts out of tracebacks (`#:no-traceback`), and bit 30 that `handler` calls `gc_caught_trace` first. Stays through `gc_init`. |
+| `gc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | compiled code | Registers a guard: a raise that reaches a record with resume `resume` calls `handler`. Bit 31 of `winders_slot` says the guard opts out of tracebacks (`#:no-traceback`), and bit 30 that `handler` calls `gc_caught_trace` first. Forgotten together with its form (4.23). |
 | `gc_capture` | `(kind: u32) -> u64` | compiled code | Captures a continuation of kind `continuation_kind.full` or `continuation_kind.escape` (including an empty continuation at the delimiter). May move the records above the delimiter into it (4.15). |
 | `gc_throw` | `(k: u64, val: u64) -> i32` | compiled code | Throws `val` to `k`, running winders. Returns the record to return into. With `VALUES` it lists the values first, which may collect (4.15). |
 | `gc_raise` | `(val: u64) -> i32` | compiled code | Raises `val` to the nearest guard, running winders. |
@@ -202,7 +202,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_program_code` | `(program: u64) -> i32` | host | Copies the code of the program value `program` to the scratch buffer after a header of `program_code.bytes` bytes (table size of the module, root, `init<k>` number, link number), and returns the count of bytes written. A linked module's code is not copied. Fails with `ERR_INVALID_ARG` if the module is not finished (4.20). |
 | `gc_program_linked` | `(program: u64, link: u32) -> i32` | host | Records `link`, the number that the host gave the module of `program` when it linked it, in the module's code cell, so the other forms of the module reuse the instance. Records nothing for a module of one form. Fails with `ERR_TYPE` for no program value and `ERR_OUT_OF_BOUNDS` for `program_code.none` (4.20). |
 | `gc_raise_site` | `(program: u64, item: u32) -> i32` | compiled code | Gives the site entry at item `item` of the program vector `program`, for the raise that compiled code makes next (4.21). Fails with `ERR_TYPE` if there is no such item. |
-| `gc_add_sites` | `(start: u32, len: u32, root: u32, item: u32) -> i32` | compiled code | Registers a form's sites vector: item `item` of the program vector in root slot `root`, for the funcref-table slots `start` to `start + len` (4.21). Stays through `gc_init`. |
+| `gc_add_sites` | `(start: u32, len: u32, root: u32, item: u32, cells: u32) -> i32` | compiled code | Registers a form: the funcref-table slots `start` to `start + len`, the root slot `root` of its program vector, the item `item` of that vector that holds its sites vector (4.21), and the address `cells` of its hint cells, or `0` for none. From then on the root slot is weak (4.23). Returns `OK`, or `-ERR_OUT_OF_MEMORY` after freeing the cells. `gc_init` and `gc_reset` forget every form. |
 | `gc_debug` | `(kind: u32, count: u32, site: u64) -> u64` | compiled code | Runs `debug-info` or `debug-traceback` on the top `count` slots below `sp`, and pops them (4.21). Several results take their place, as `VALUES` (4.15). |
 | `gc_raise_fault` | `(code: i32) -> i32` | compiled code | Raises the error object of a status (`code >= 0`), of the last refused call target (`-1`), or of fault kind `-(code + 2)`. |
 | `gc_jump` | `(jump: u64) -> i32` | compiled code | Goes on with a jump after a winder's thunk returned (the `Wind` support function). |

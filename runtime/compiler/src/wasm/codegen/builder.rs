@@ -433,9 +433,9 @@ impl Builder {
             }
             let mut entries = Vec::new();
             if !function.takes_none {
-                entries.push((plan.table + index as u32, plan.arities[index]));
+                entries.push((index as u32, plan.arities[index]));
                 for &clause_idx in function.more.iter() {
-                    entries.push((plan.table + clause_idx, plan.arities[clause_idx as usize]));
+                    entries.push((clause_idx, plan.arities[clause_idx as usize]));
                 }
             }
             let const_idx = constants.add_clauses(mc, &entries)?;

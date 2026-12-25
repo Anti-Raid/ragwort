@@ -248,6 +248,13 @@ pub(crate) fn expand_object(input: TokenStream) -> syn::Result<TokenStream> {
         Some(attribute) => Some(attribute.parse_args()?),
         None => None,
     };
+    let records = match attribute(attrs, "records")? {
+        Some(attribute) => {
+            attribute.meta.require_path_only()?;
+            true
+        }
+        None => false,
+    };
     // An ephemeron takes two items, so `slot::Ephemeron` is no `slot::Item`.
     let ephemerons = matches!(&items, Some(Type::Path(path)) if path.path.segments.last().is_some_and(|last| last.ident == "Ephemeron"));
     let (fields, header) = split_fields(&data.fields, items.is_some())?;
@@ -337,7 +344,7 @@ pub(crate) fn expand_object(input: TokenStream) -> syn::Result<TokenStream> {
 
         impl #krate::Object for #name {
             const DESC: #krate::Desc =
-                #krate::Desc::layout::<#name>(&[#(#roles),*], #items_kind).with_index(#indexed).numbered(<#name as #krate::InGroup>::NUMBER);
+                #krate::Desc::layout::<#name>(&[#(#roles),*], #items_kind).with_index(#indexed).with_records(#records).numbered(<#name as #krate::InGroup>::NUMBER);
         }
 
         impl #krate::slot::Described for #name {

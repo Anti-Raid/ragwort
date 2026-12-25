@@ -112,7 +112,8 @@ fn new_epoch() {
 }
 
 /// Returns the address of `count` new zeroed cells, or 0 with the status: `ERR_INVALID_ARG` for 0 or more than
-/// `HINT_CELLS_MAX` cells, `ERR_OUT_OF_MEMORY` if they do not fit. The cells stay as long as the module.
+/// `HINT_CELLS_MAX` cells, `ERR_OUT_OF_MEMORY` if they do not fit. The cells of a form go with it (see `free_cells`), and others stay as
+/// long as the module.
 ///
 /// The arena's budget counts the cells, and `gc_init` counts all cells against the new arena's budget. All calls together
 /// give at most `HINT_CELLS_MAX` cells, so a module without an arena cannot take more.
@@ -150,6 +151,18 @@ pub fn hint_cells(count: u32) -> u32 {
         areas.insert(at, area);
     });
     address
+}
+
+/// Frees the cells that [`hint_cells`] gave at `address`, and returns their bytes, which the caller refunds. Returns 0 if there are none.
+pub(crate) fn free_cells(address: u32) -> usize {
+    AREAS.with(|areas| {
+        let mut areas = areas.borrow_mut();
+        let at = areas.partition_point(|area| (area.as_ptr() as usize as u32) < address);
+        if areas.get(at).is_none_or(|area| area.as_ptr() as usize as u32 != address) {
+            return 0;
+        }
+        areas.remove(at).len() * 8
+    })
 }
 
 /// Where a cell lies in [`AREAS`].
