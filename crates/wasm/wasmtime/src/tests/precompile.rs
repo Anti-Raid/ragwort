@@ -4,7 +4,7 @@
 use ragwort_wasm_engine::{Access, Engine, EngineError, Export};
 
 use super::support::{asset, context, instance};
-use super::{EngineOptions, MEMO_BYTES, Memo, Module, Wasmtime, read_code};
+use super::{EngineOptions, Module, Wasmtime, read_code};
 
 const OPTIONS: EngineOptions = EngineOptions { inlining: false, ..EngineOptions::DEFAULT };
 
@@ -56,8 +56,7 @@ fn load_code(engine: &Wasmtime, runtime: &Module, code: &[u8]) {
 
 #[test]
 fn precompiled_code_is_used_for_the_same_module_only() {
-    // An empty module, and one with an empty custom section.
-    const EMPTY: &[u8] = b"\0asm\x01\0\0\0";
+    // A module with an empty custom section.
     const OTHER: &[u8] = b"\0asm\x01\0\0\0\0\x02\x01x";
     let first = Wasmtime::with_options(OPTIONS).expect("an engine");
     let runtime = first.load(&asset()).expect("the runtime compiles");
@@ -78,10 +77,9 @@ fn precompiled_code_is_used_for_the_same_module_only() {
     load_code(&second, &runtime, OTHER);
     assert!(second.compiled_modules() > compiled, "another module is compiled");
 
-    // Untrusted loads that fill the memo drop what they compiled, not what was loaded ahead of time.
-    second.memo.lock().expect("the memo").bytes = MEMO_BYTES;
-    Memo::module(&second.memo, second.engine(), EMPTY).expect("an empty module");
-    assert_eq!(second.compiled_modules(), compiled + 1);
+    // What was loaded ahead of time stays without an instance that uses it.
+    second.memo.lock().expect("the memo").drop_unused(0);
+    assert_eq!(second.compiled_modules(), compiled);
 
     // Every cut is noticed before any code is read.
     assert_eq!(read_code(&bytes).map(|modules| modules.len()), Some(compiled));

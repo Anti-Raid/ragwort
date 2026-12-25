@@ -51,7 +51,6 @@ pub fn instance(engine: &Wasmtime, runtime: &Module, typed: &[(&str, u32)]) -> W
 }
 
 /// Returns the store of `instance`, as a call from the host sees it.
-#[cfg(feature = "precompile")]
 pub fn context(instance: &mut WasmtimeInstance) -> <Wasmtime as Engine>::Cx<'_> {
     super::Context(wasmtime::AsContextMut::as_context_mut(&mut instance.store))
 }

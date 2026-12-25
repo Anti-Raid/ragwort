@@ -119,12 +119,14 @@ The flags:
 Every object starts with a one-word header, followed by its fixed fields, then its items (for example a vector's elements):
 
 ```text
-word 0 (header):  [ item count: bits 32–63 | FORWARDED: bit 16 | type number: bits 0–15 ]
+word 0 (header):  [ item count or payload: bits 32–63 | bits: bits 17–31 | FORWARDED: bit 16 | type number: bits 0–15 ]
 words 1 ...    :  fixed fields, then items
 ```
 
-The `FORWARDED` bit is set only on an object that has been moved; see "What moves, and when". `Desc::size` gives an object's
-size in words (`TYPE_BITS` and `FORWARDED` are the constants for these bits).
+The `FORWARDED` bit is set only on an object that has been moved; see "What moves, and when". Types without items can store a
+32-bit `header` field (`Count` or `Index`) in bits 32–63, and any type can store a 15-bit `Bits` field in bits 17–31 (used by
+`Pair`, `External`, `Bytevector`, `Table`, and `TableRecord`). `Desc::size` gives an object's size in words (`TYPE_BITS` and
+`FORWARDED` are the constants for these bits).
 
 ### What a value looks like
 
@@ -234,8 +236,7 @@ uses it to stay informed about changes it would otherwise miss.
   (`Heap::shade_marked`). The collector already traced that slot before the store happened, so it needs this note to update the
   slot when the target moves.
 - **Roots and active stack frames take no barrier.** They are cheap to rescan, so instead of tracking stores into them, every
-  collection scans them all: `roots`, `host_roots`, handles, the root table and each stack's live frames (`mark_roots`,
-  `StackRecord::trace`). The atomic phase scans them once more (`Heap::atomic`). See also
+  collection scans them all: `roots`, `host_roots`, and each stack's live frames (`mark_roots`, `StackRecord::trace`). The atomic phase scans them once more (`Heap::atomic`). See also
   [host root slots](../wasm-abi/host-calls-objects-scope-and-direct-reads.md), section 4.11.
 - **A stack that moves off a segment owes a barrier for its live slots.** The segment it left is "lingering", and
   `settle_stacks` pays what is owed before the collector does anything else. `minor`, `start` and `work` call it first; `drain`,
@@ -302,10 +303,7 @@ So moving is kept to a few safe moments.
   maps of the evacuated pages are rebuilt from whatever stayed. Copies may use at most half of the free room (`to_room`). Where
   memory can't be handed back to the system (wasm), new pages for copies may use at most half of the budget's room (`to_fresh`).
 - **After moving, every reference the collector knows about is fixed up** (`Heap::evacuate`): roots, host roots, stacks
-  (`StackRecord::fix`), handles, the root table including its weak slots, the recorded fixups, weak holders and ephemeron
-  holders. A reference kept anywhere else is stale after a collection, which is why hosts must keep values in roots, handles or
-  the scope ([when objects move](../wasm-abi/collection-and-fuel.md), section 4.1;
-  [the host scope](../wasm-abi/host-calls-objects-scope-and-direct-reads.md), section 4.13).
+  (`StackRecord::fix`), the recorded fixups, weak holders and ephemeron holders. A reference kept anywhere else is stale after a collection, which is why hosts must keep values on the stack or in host root slots ([when objects move](../wasm-abi/collection-and-fuel.md), section 4.1; [host root slots](../wasm-abi/host-calls-objects-scope-and-direct-reads.md), section 4.11).
 - **Caches keyed by object index must watch for moves.** `Mutation::moves` counts the collections that evacuated, and identity
   tables rehash after one (`gc/table.rs`). `Arena::hint_changes` also counts deaths of table shapes and symbols (`note_death`).
 - **A stack segment moves when the runtime grows it.** Growing allocates a bigger segment and copies the frames across
@@ -353,10 +351,8 @@ These are the special kinds of references, and each needs a little extra care.
   only once it knows the key is live (`trace_parts`, then `trace_ephemerons`, repeated until nothing changes). A key that isn't an
   object (a number, say) is always live (`key_live`). When the key dies, both words of the pair become `Value::BROKEN`.
   Ephemerons are settled before weak references are cleared, and both happen before any evacuation (`Heap::atomic`).
-- **Weak handles** live in the root table's weak slots and are emptied when their object turns out unmarked.
 - **Frozen values** live outside the region. They are freed only in `Arena::finish`, which needs `&mut Arena`, so no frozen
-  value is ever freed in the middle of a mutation (`frozen.rs`). Values shared from an image template are never freed while the arena
-  lives.
+  value is ever freed in the middle of a mutation (`frozen.rs`).
 
 ## Giving memory back
 

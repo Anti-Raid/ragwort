@@ -28,6 +28,9 @@ use wasmtime::{
 #[cfg(test)]
 #[path = "tests/imports.rs"]
 mod imports;
+#[cfg(test)]
+#[path = "tests/memo.rs"]
+mod memo;
 #[cfg(all(test, feature = "precompile"))]
 #[path = "tests/precompile.rs"]
 mod precompile;
@@ -89,42 +92,114 @@ impl Default for EngineOptions {
     }
 }
 
-/// The most bytes of module code that a [`Memo`] keeps. Past them it starts again empty, so loads of untrusted source cannot
-/// grow it without bound.
-const MEMO_BYTES: usize = 32 << 20;
+/// The most bytes of wasm and machine code that a [`Memo`] keeps for modules that no instance uses. The libraries of a runtime take
+/// about 3 MB. Wasmtime's own tables for a module are not counted, and take about as much again.
+const UNUSED_BYTES: usize = 32 << 20;
 
 /// The modules that compiled code of an engine's runtimes loaded, by their bytes. A runtime that loads the same source as
-/// another, such as the prebuilt modules that every new runtime loads, gets the module that is already compiled. It lasts
-/// as long as the process holds the engine; nothing is written to disk.
+/// another, such as the prebuilt modules that every new runtime loads, gets the module that is already compiled. Nothing is
+/// written to disk.
+///
+/// A module stays while an instance uses it. The ones that none uses stay up to [`UNUSED_BYTES`], and the one loaded longest ago goes first.
 #[derive(Default)]
 struct Memo {
-    modules: HashMap<Box<[u8]>, Module>,
-    /// The bytes of the keys, which [`MEMO_BYTES`] bounds.
-    bytes: usize,
-    /// The modules that the embedder loaded ahead of time. They stay when `modules` starts again empty.
+    modules: HashMap<Box<[u8]>, Compiled>,
+    /// The number of loads so far, which tells the older of two modules.
+    loads: u64,
+    /// The modules that the embedder loaded ahead of time. They always stay.
     preloaded: HashMap<Box<[u8]>, Module>,
 }
 
+/// A module of a [`Memo`].
+struct Compiled {
+    module: Module,
+    /// One for the memo and one for each load by an instance that is still there.
+    users: Arc<()>,
+    /// The bytes of the module's wasm and of its machine code.
+    bytes: usize,
+    /// The number of its last load.
+    loaded: u64,
+}
+
+impl Compiled {
+    fn is_unused(&self) -> bool {
+        Arc::strong_count(&self.users) == 1
+    }
+}
+
 impl Memo {
-    /// Returns the module of `bytes`, compiling it with `engine` the first time.
-    fn module(memo: &Mutex<Memo>, engine: &wasmtime::Engine, bytes: &[u8]) -> Result<Module, EngineError> {
-        if let Ok(kept) = memo.lock()
-            && let Some(module) = kept.preloaded.get(bytes).or_else(|| kept.modules.get(bytes))
-        {
-            return Ok(module.clone());
+    /// Returns the module of `bytes`, compiling it with `engine` the first time. `held` gets the claim that keeps the module in the
+    /// memo.
+    fn module(memo: &Mutex<Memo>, engine: &wasmtime::Engine, bytes: &[u8], held: &mut Vec<Arc<()>>) -> Result<Module, EngineError> {
+        if let Ok(mut kept) = memo.lock() {
+            if let Some(module) = kept.preloaded.get(bytes) {
+                return Ok(module.clone());
+            }
+            if let Some(module) = kept.claim(bytes, held) {
+                return Ok(module);
+            }
         }
         let module = Module::new(engine, bytes).map_err(|error| EngineError::Module(error.to_string()))?;
-        if bytes.len() <= MEMO_BYTES
-            && let Ok(mut kept) = memo.lock()
-        {
-            if kept.bytes + bytes.len() > MEMO_BYTES {
-                kept.modules.clear();
-                kept.bytes = 0;
+        if let Ok(mut kept) = memo.lock() {
+            // Another thread may have compiled the same bytes meanwhile.
+            if let Some(module) = kept.claim(bytes, held) {
+                return Ok(module);
             }
-            kept.bytes += bytes.len();
-            kept.modules.insert(bytes.into(), module.clone());
+            let compiled = Compiled { module: module.clone(), users: Arc::new(()), bytes: bytes.len() + module.text().len(), loaded: 0 };
+            kept.modules.insert(bytes.into(), compiled);
+            kept.claim(bytes, held);
+            kept.drop_unused(UNUSED_BYTES);
         }
         Ok(module)
+    }
+
+    /// Returns the module of `bytes` if a load compiled it, and adds a claim on it to `held`.
+    fn claim(&mut self, bytes: &[u8], held: &mut Vec<Arc<()>>) -> Option<Module> {
+        let compiled = self.modules.get_mut(bytes)?;
+        self.loads += 1;
+        compiled.loaded = self.loads;
+        held.push(Arc::clone(&compiled.users));
+        Some(compiled.module.clone())
+    }
+
+    /// Drops modules that no instance uses until those left take at most `limit` bytes.
+    fn drop_unused(&mut self, limit: usize) {
+        let mut unused = Vec::new();
+        let mut bytes = 0;
+        for compiled in self.modules.values() {
+            if compiled.is_unused() {
+                unused.push((compiled.loaded, compiled.bytes));
+                bytes += compiled.bytes;
+            }
+        }
+        if bytes <= limit {
+            return;
+        }
+        unused.sort_unstable();
+        let mut newest = 0;
+        for (loaded, size) in unused {
+            if bytes <= limit {
+                break;
+            }
+            bytes -= size;
+            newest = loaded;
+        }
+        self.modules.retain(|_, compiled| !compiled.is_unused() || compiled.loaded > newest);
+    }
+}
+
+/// The modules of an engine's [`Memo`] that one instance uses.
+struct Claims {
+    memo: Arc<Mutex<Memo>>,
+    held: Vec<Arc<()>>,
+}
+
+impl Drop for Claims {
+    fn drop(&mut self) {
+        self.held.clear();
+        if let Ok(mut memo) = self.memo.lock() {
+            memo.drop_unused(UNUSED_BYTES);
+        }
     }
 }
 
@@ -245,7 +320,7 @@ pub struct Data {
     /// The message of the first trap of a call into the runtime or its compiled code. Every later call is refused.
     trapped: Option<String>,
     /// The engine's compiled modules, which loads of compiled code reuse.
-    memo: Arc<Mutex<Memo>>,
+    claims: Claims,
 }
 
 struct Runtime {
@@ -408,7 +483,10 @@ impl Engine for Wasmtime {
     #[cfg(feature = "precompile")]
     fn precompiled_code(&self) -> Result<Vec<u8>, EngineError> {
         let memo = self.memo.lock().map_err(|_| EngineError::Module("a thread panicked with the engine's modules".to_string()))?;
-        let mut modules: Vec<(&Box<[u8]>, &Module)> = memo.preloaded.iter().chain(&memo.modules).collect();
+        let mut modules: Vec<(&Box<[u8]>, &Module)> = memo.preloaded.iter().collect();
+        for (wasm, compiled) in &memo.modules {
+            modules.push((wasm, &compiled.module));
+        }
         // In a fixed order, so the same modules give the same bytes.
         modules.sort_by_key(|(wasm, _)| *wasm);
         let mut bytes = CODE_MARK.to_vec();
@@ -439,7 +517,7 @@ impl Engine for Wasmtime {
     fn instantiate(&self, runtime: &Module, callbacks: Rc<dyn HostCallbacks<Self>>) -> Result<WasmtimeInstance, EngineError> {
         let refused = |error: wasmtime::Error| EngineError::Module(error.to_string());
         let shared = Rc::new(RefCell::new(Linker::new(&self.engine)));
-        let data = Data { callbacks, runtime: None, linker: Rc::clone(&shared), table: None, trapped: None, memo: Arc::clone(&self.memo) };
+        let data = Data { callbacks, runtime: None, linker: Rc::clone(&shared), table: None, trapped: None, claims: Claims { memo: Arc::clone(&self.memo), held: Vec::new() } };
         let mut store = Store::new(&self.engine, data);
         // Start with unlimited fuel and epoch deadline so instantiation and `gc_init` succeed;
         // callers set tighter budgets per compile or run via `WasmtimeInstance`.
@@ -466,8 +544,9 @@ impl Engine for Wasmtime {
     }
 
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Module, EngineError> {
-        let memo = Arc::clone(&runtime.0.data().memo);
-        Memo::module(&memo, runtime.0.engine(), bytes)
+        let engine = runtime.0.engine().clone();
+        let claims = &mut runtime.0.data_mut().claims;
+        Memo::module(&claims.memo, &engine, bytes, &mut claims.held)
     }
 
     fn link_code(runtime: &mut Self::Cx<'_>, module: &Module, base: u32, slots: u32) -> Result<Instance, EngineError> {
