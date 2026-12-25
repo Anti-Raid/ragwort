@@ -8,6 +8,23 @@
 (define equal? (lambda (a b) (rg/intr equal? a b)))
 (define not (lambda (x) (rg/intr not x)))
 (define boolean? (lambda (x) (rg/intr boolean? x)))
+; `(boolean=? a b ...)` returns `#t` if all arguments are `#t` or all are `#f`. An argument that is no boolean is a wrong type, also
+; after two that differ.
+(define boolean=?
+  (letrec ((same (lambda (first others result)
+                   (cond ((rg/intr null? others) result)
+                         ((rg/intr not (rg/intr boolean? (rg/intr car others))) (rg/intr wrong-type 'boolean=? (rg/intr car others)))
+                         ((rg/intr eq? first (rg/intr car others)) (same first (rg/intr cdr others) result))
+                         (else (same first (rg/intr cdr others) #f))))))
+    (case-lambda
+      ((a b)
+       (cond ((rg/intr not (rg/intr boolean? a)) (rg/intr wrong-type 'boolean=? a))
+             ((rg/intr not (rg/intr boolean? b)) (rg/intr wrong-type 'boolean=? b))
+             (else (rg/intr eq? a b))))
+      ((a b . more)
+       (if (rg/intr boolean? a)
+           (same a (rg/intr cons b more) #t)
+           (rg/intr wrong-type 'boolean=? a))))))
 
 ; The three false values are #f, #nil and #none. #nil stands where there is no value at all. #none
 ; is a value that says "none".

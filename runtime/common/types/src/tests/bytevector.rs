@@ -136,3 +136,37 @@ fn every_length_survives_a_move() {
         assert_eq!(pairs.list_len(mc.root(0)), Some(54));
     });
 }
+
+#[test]
+fn any_range_is_written_at_any_offset() {
+    let mut arena = Arena::new(16 << 20, 1);
+    let bytes: Vec<u8> = (1..=27).collect();
+    for start in 0..=bytes.len() {
+        arena.mutate(|mc| {
+            let bytevectors = Bytevectors::new(mc);
+            let source = bytevectors.immutable_from_slice(&bytes).unwrap();
+            for end in start..=bytes.len() {
+                for at in 0..=28 {
+                    let target = bytevectors.make(27, 0xee).unwrap();
+                    let fits = at + end - start <= 27;
+                    let mut want = vec![0xee; 27];
+                    if fits {
+                        want[at..at + end - start].copy_from_slice(&bytes[start..end]);
+                    }
+                    assert_eq!(target.write(mc, at, source, start..end), fits, "{start}..{end} at {at}");
+                    assert_eq!(AnyBytevector::Mutable(target).to_vec(mc), want, "{start}..{end} at {at}");
+                }
+            }
+        });
+        arena.collect();
+    }
+    arena.mutate(|mc| {
+        let bytevectors = Bytevectors::new(mc);
+        let source = bytevectors.immutable_from_slice(&bytes).unwrap();
+        let target = bytevectors.make(40, 0).unwrap();
+        assert!(!target.write(mc, usize::MAX, source, 0..1));
+        assert!(!target.write(mc, 0, source, 20..28));
+        assert!(!target.write(mc, 0, source, Range { start: 2, end: 1 }));
+        assert_eq!(AnyBytevector::Mutable(target).to_vec(mc), [0; 40]);
+    });
+}

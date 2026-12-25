@@ -31,7 +31,7 @@ Ragwort's WebAssembly ABI is split into **two separate guides** depending on wha
 | [internal/calling-convention-and-control.md](internal/calling-convention-and-control.md) | Full `Window` layout, continuation records, delimiters, O(1) `call/cc` & `call/ec`, winders, guards, marks, `VALUES`, pauses, the 12 support functions, closure arities/`Apply`, coroutines, `co/finally`, and host-yield chaining. |
 | [internal/modules-and-codegen.md](internal/modules-and-codegen.md) | Program vectors & constants, CFG regions, known callees & native calls, GC spilling, multi-form batching, shared module helpers, source sites/tracebacks/blame/`debug-info`, and weak-root form GC. |
 | [internal/layout-barriers-and-inline.md](internal/layout-barriers-and-inline.md) | `layout.json` schema & stamp, inline GC write barrier, inline bump allocation (all 8 types), inline table reads/writes (hint cells & dynamic-key probing), and inline string/cursor ops. |
-| [internal/exports-and-intrinsics.md](internal/exports-and-intrinsics.md) | Compiled-code-only exports, the `gc_i_<name>` calling convention, and all 280 intrinsic exports. |
+| [internal/exports-and-intrinsics.md](internal/exports-and-intrinsics.md) | Compiled-code-only exports, the `gc_i_<name>` calling convention, and all 281 intrinsic exports. |
 
 ---
 

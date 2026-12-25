@@ -484,6 +484,19 @@ fn prelude_procedures() {
     assert_eq!(eval("(list (not #f) (not 1) (list? '(1)) (list? '(1 . 2)) (boolean? #f) (equal? '(1 (2)) '(1 (2))))"), "(#t #f #t #f #t #t)");
     assert_eq!(eval("(list (list-tail '(a b . c) 2) (list-ref '(a b . c) 1))"), "(c b)");
     assert_eq!(eval("(list (append) (append 'x) (append '(1 2) '()))"), "(() x (1 2))");
+    // The pairs of a copy are new, up to a tail that is no list.
+    let copied = "(define xs (list 1 (list 2) 3)) (define ys (list-copy xs))
+                  (list ys (eq? xs ys) (eq? (cdr xs) (cdr ys)) (eq? (cadr xs) (cadr ys)) (list-copy '()) (list-copy 'x) (list-copy '(1 2 . 3))
+                        (length (list-copy (vector->list (make-vector 100000 0)))))";
+    assert_eq!(eval(copied), "((1 (2) 3) #f #f #t () x (1 2 . 3) 100000)");
+    let booleans = "(list (boolean=? #t #t) (boolean=? #f #f) (boolean=? #t #f) (boolean=? #f #f #f) (boolean=? #t #t #f) (boolean=? #f #t #t)
+                          (apply boolean=? '(#t #t #t #t)) (map boolean=? '(#t #f) '(#t #t)))";
+    assert_eq!(eval(booleans), "(#t #t #f #t #f #f #t (#t #f))");
+    // `#nil` and `#none` are false but no booleans.
+    for wrong in ["(boolean=? #f #nil)", "(boolean=? #none #f)", "(boolean=? 1 #t #t)", "(boolean=? #t #f 1)", "(apply boolean=? '(#t 1))"] {
+        assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
+    }
+    assert_eq!(eval_in(&mut arena(), "(boolean=? #t)"), Ok(Err(Fault::Arity)));
     // `list*` with each clause, a long rest list, and calls that do not know the procedure.
     assert_eq!(eval("(list (list* 1) (list* 1 2) (list* 1 2 '(3)) (list* 1 2 3 '(4)) (list* 1 2 3 4 5 '(6 7)))"), "(1 (1 . 2) (1 2 3) (1 2 3 4) (1 2 3 4 5 6 7))");
     assert_eq!(eval("(list (apply list* 1 2 3 4 5 6 '(7)) (apply list* '((a))) (map list* '(1 2) '(()  (x))))"), "((1 2 3 4 5 6 . 7) (a) ((1) (2 x)))");
@@ -1396,6 +1409,30 @@ fn strings_past_the_basics() {
     }
     assert_eq!(eval_in(&mut arena(), "(bytevector-copy #u8(1 2 3) 2 1)"), Ok(Err(Fault::OutOfRange)));
     assert_eq!(eval_in(&mut arena(), "(bytevector-copy \"abc\")"), Ok(Err(Fault::WrongType)));
+    // Joined parts start and end at any byte of a word. The result is new and can be written.
+    let joined = "(define (counted n) (let ((bv (make-bytevector n))) (let loop ((i 0)) (if (= i n) bv (begin (bytevector-u8-set! bv i (+ i 1)) (loop (+ i 1)))))))
+                  (define one (bytevector-append #u8(1 2 3))) (bytevector-u8-set! one 0 9)
+                  (list (bytevector-append) (bytevector-append #u8() #u8()) one (bytevector-append (string->utf8 \"aé\") #u8() #u8(1))
+                        (bytevector-append (counted 5) (counted 11) (counted 8) (counted 1))
+                        (equal? (bytevector-append (string->utf8 (make-string 700 #\\x)) #u8(120)) (make-bytevector 701 120))
+                        (bytevector-length (apply bytevector-append (vector->list (make-vector 1000 (counted 3))))))";
+    assert_eq!(
+        eval(joined),
+        "(#u8() #u8() #u8(9 2 3) #u8(97 195 169 1) #u8(1 2 3 4 5 1 2 3 4 5 6 7 8 9 10 11 1 2 3 4 5 6 7 8 1) #t 3000)"
+    );
+    // Copies that start inside a word, from a bytevector of the program and from the bytes of a long string.
+    let ranges = "(define (counted n) (let ((bv (make-bytevector n))) (let loop ((i 0)) (if (= i n) bv (begin (bytevector-u8-set! bv i i) (loop (+ i 1)))))))
+                  (define text (string->utf8 (string-append (make-string 700 #\\x) \"abcdefghijklmnopqrstuvwxyz\")))
+                  (list (bytevector-copy (counted 30) 3 22) (bytevector-copy (counted 30) 16) (bytevector-copy (counted 9) 9)
+                        (utf8->string (bytevector-copy text 698 721)) (bytevector-mutable? text) (bytevector-mutable? (bytevector-copy text 1))
+                        (utf8->string (bytevector-append #u8(33) (bytevector-copy text 712) #u8(33))) (equal? (bytevector-append text) text))";
+    assert_eq!(
+        eval(ranges),
+        "(#u8(3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21) #u8(16 17 18 19 20 21 22 23 24 25 26 27 28 29) #u8() \"xxabcdefghijklmnopqrstu\" #f #t \"!mnopqrstuvwxyz!\" #t)"
+    );
+    for wrong in ["(bytevector-append #u8(1) \"abc\")", "(bytevector-append 1)", "(apply bytevector-append (list #u8(1) #u8(2) 'x))"] {
+        assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
+    }
     let mutable = "(list (bytevector-mutable? (make-bytevector 3)) (bytevector-mutable? #u8(1 2 3)) (bytevector-mutable? (string->utf8 \"aé\"))
                          (bytevector-mutable? (string->utf8 (make-string 700 #\\x))) (bytevector-mutable? (bytevector-copy (string->utf8 \"aé\"))) (bytevector-mutable? (bytevector-copy #u8())))";
     assert_eq!(eval(mutable), "(#t #f #f #f #t #t)");
@@ -4295,6 +4332,9 @@ fn long_operations_stop_for_fuel() {
     let doubled = "(string-length (let loop ((s \"\u{e9}\") (i 0)) (if (= i 20) s (loop (string-append s s) (+ i 1)))))";
     assert_eq!(last_with_fuel("", doubled, 1_000), Err(Fault::OutOfFuel));
     assert_eq!(last_with_fuel("", doubled, 10_000_000), Ok("1048576".to_string()));
+    let bytes = "(bytevector-length (let loop ((bv #u8(1)) (i 0)) (if (= i 20) bv (loop (bytevector-append bv bv) (+ i 1)))))";
+    assert_eq!(last_with_fuel("", bytes, 1_000), Err(Fault::OutOfFuel));
+    assert_eq!(last_with_fuel("", bytes, 10_000_000), Ok("1048576".to_string()));
     let nested = "(define held #f) (define stale (call/ec (lambda (k) k)))
                   (define (spin k thunk) (if (= k 0) 0 (begin (thunk) (spin (- k 1) thunk))))
                   (define (nest n thunk) (if (= n 0) (thunk) (call/ec (lambda (k) (set! held k) (nest (- n 1) thunk)))))

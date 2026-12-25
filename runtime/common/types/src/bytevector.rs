@@ -5,6 +5,8 @@
 //! - [`ExternalBytevector`]: read-only view of the bytes of a long string, which are outside the arena.
 
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::ops::Range;
 
 use crate::gc::{FrozenRef, Gc, Mutation, OutOfMemory, Slots, Value, slot};
 use crate::store::{Store, range_of, range_word};
@@ -63,6 +65,62 @@ impl<'gc> Bytevector<'gc> {
             items.set(mc, at + 1, items.get(at + 1) & !(mask >> rest) | value >> rest);
         }
         true
+    }
+
+    /// Copies the bytes `range` of `source` to `index`. Returns `false` if the range is out of bounds or the bytes do not fit, and
+    /// then writes nothing. If `source` is this bytevector, the two ranges must not overlap.
+    pub fn write(self, mc: &Mutation<'gc>, index: usize, source: AnyBytevector<'gc>, range: Range<usize>) -> bool {
+        if range.start > range.end || range.end > source.len(mc) {
+            return false;
+        }
+        let len = range.len();
+        if index.checked_add(len).is_none_or(|end| end > used(self.0.len(mc), self.0.unused(mc))) {
+            return false;
+        }
+        let whole = len / 8;
+        if let Some((_, words)) = source.inside(mc) {
+            let words = &words.words()[range.start / 8..];
+            let shift = range.start % 8 * 8;
+            if shift == 0 {
+                self.write_words(mc, index, words[..whole].iter().map(Cell::get));
+            } else {
+                self.write_words(mc, index, words.windows(2).take(whole).map(|pair| pair[0].get() >> shift | pair[1].get() << (64 - shift)));
+            }
+        } else if let AnyBytevector::External(external) = source {
+            let (chunks, _) = external.bytes(mc)[range.clone()].as_chunks();
+            self.write_words(mc, index, chunks.iter().map(|chunk| u64::from_le_bytes(*chunk)));
+        }
+        let rest = len % 8;
+        if rest == 0 {
+            return true;
+        }
+        let Some(last) = source.get_uint(mc, range.start + whole * 8, rest) else { return false };
+        self.set_uint(mc, index + whole * 8, rest, last)
+    }
+
+    /// Writes the words of `source` as bytes from `index` on. They must fit.
+    #[inline(always)]
+    fn write_words(self, mc: &Mutation<'gc>, index: usize, source: impl ExactSizeIterator<Item = u64>) {
+        let count = source.len();
+        if count == 0 {
+            return;
+        }
+        let shift = index % 8 * 8;
+        let words = &self.0.items(mc).words()[index / 8..];
+        if shift == 0 {
+            for (target, word) in words[..count].iter().zip(source) {
+                target.set(word);
+            }
+            return;
+        }
+        // Each word of `source` is split over two words here. `carry` holds the bytes that the next one starts with.
+        let kept = low_bytes(index % 8);
+        let mut carry = words[0].get() & kept;
+        for (target, word) in words[..count].iter().zip(source) {
+            target.set(carry | word << shift);
+            carry = word >> (64 - shift);
+        }
+        words[count].set(words[count].get() & !kept | carry);
     }
 }
 

@@ -513,6 +513,8 @@ pub enum Intrinsic {
     /// `(bytevector-copy bv [start [end]])`: returns a new mutable bytevector with the bytes of `bv` in range `[start, end)`.
     /// It is the way to get bytes that can be written from a read-only bytevector, such as the result of `string->utf8`.
     #[op("bytevector-copy", ragwort_common_core::arity::Shape::between(1, 3), TRUTHY)] BytevectorCopy,
+    /// `(bytevector-append bv ...)`: returns a new mutable bytevector with the bytes of each argument, in order.
+    #[op("bytevector-append", -1, TRUTHY)] BytevectorAppend,
     /// `(bytevector-mutable? bv)`: returns `#t` if the bytes of bytevector `bv` can be written, and `#f` if `bv` is read-only:
     /// a literal or the result of `string->utf8`.
     #[op("bytevector-mutable?", 1, FOLD)] IsBytevectorMutable,

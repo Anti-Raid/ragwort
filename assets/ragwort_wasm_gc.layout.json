@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0xadbf160d2ca25376",
+  "stamp": "0x04c47b621936412f",
   "objects": {
     "pair": {
       "number": 15,
@@ -533,7 +533,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0x95a707b083b9801d" },
+  "intrinsics": { "type": "u64", "value": "0x32531f652cd7454a" },
   "kind_names": { "type": "u64", "value": "0xc3bca920758ea5cf" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -1025,6 +1025,8 @@
   "intrinsic.bytevector-length.args_max": { "type": "i32", "value": 1 },
   "intrinsic.bytevector-copy.args_min": { "type": "u64", "value": 1 },
   "intrinsic.bytevector-copy.args_max": { "type": "i32", "value": 3 },
+  "intrinsic.bytevector-append.args_min": { "type": "u64", "value": 0 },
+  "intrinsic.bytevector-append.args_max": { "type": "i32", "value": -1 },
   "intrinsic.bytevector-mutable?.args_min": { "type": "u64", "value": 1 },
   "intrinsic.bytevector-mutable?.args_max": { "type": "i32", "value": 1 },
   "intrinsic.bytevector-int-ref.args_min": { "type": "u64", "value": 4 },

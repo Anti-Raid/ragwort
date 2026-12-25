@@ -173,4 +173,4 @@ To call one from your host:
 2. Call `gc_i_<name>(count)`. It pops all `count` arguments whether it succeeds or fails, and returns the result (or `ERROR_SENTINEL`).
 3. **Important:** If the call fails with `ERROR_SENTINEL`, call **`gc_last_fault() -> i32`** before running any compiled code again. This returns the `fault_kind.*` index (or `-1` if not a Scheme fault) and clears the stored blame so the next unrelated Scheme error isn't misattributed to your host call.
 
-See the [full list of all 280 `gc_i_<name>` exports](../internal/exports-and-intrinsics.md#3-complete-list-of-intrinsics-gc_i_name).
+See the [full list of all 281 `gc_i_<name>` exports](../internal/exports-and-intrinsics.md#3-complete-list-of-intrinsics-gc_i_name).

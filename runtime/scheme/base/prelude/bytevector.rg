@@ -14,6 +14,9 @@
     ((bv) (rg/intr bytevector-copy bv))
     ((bv start) (rg/intr bytevector-copy bv start))
     ((bv start end) (rg/intr bytevector-copy bv start end))))
+; `(bytevector-append bv ...)` returns a new bytevector with the bytes of each argument, in order. It can be written, also if the
+; arguments are read-only.
+(define bytevector-append (lambda bvs (rg/intr/apply bytevector-append bvs)))
 (define bytevector-mutable? (lambda (bv) (rg/intr bytevector-mutable? bv)))
 
 ; Each procedure below reads or writes an integer at byte index k. The last two arguments of the intrinsic

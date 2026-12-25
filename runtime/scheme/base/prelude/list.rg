@@ -70,6 +70,19 @@
                                 (each (rg/intr cdr ys) (rg/intr cons (rg/intr car ys) acc))))))
            (each xs '()))
          (rg/intr wrong-type 'reverse xs))))
+; Returns a list of new pairs with the elements of `xs`, as in R7RS: a tail that is not a list stays as it is, and so does an `xs` that
+; is no pair. For example, `(list-copy '(1 2 . 3))` is `(1 2 . 3)`. It walks a reversed copy, so a long list needs no deep recursion.
+(define list-copy
+  (lambda (xs)
+    (letrec ((onto (lambda (backwards acc)
+                      (if (rg/intr null? backwards)
+                           acc
+                           (onto (rg/intr cdr backwards) (rg/intr cons (rg/intr car backwards) acc)))))
+             (each (lambda (ys backwards)
+                      (if (rg/pair? ys)
+                           (each (rg/intr cdr ys) (rg/intr cons (rg/intr car ys) backwards))
+                           (onto backwards ys)))))
+      (each xs '()))))
 (define append (lambda lists (rg/intr/apply append lists)))
 (define list-tail (lambda (xs k) (rg/intr list-tail xs k)))
 (define list-ref (lambda (xs k) (rg/intr list-ref xs k)))

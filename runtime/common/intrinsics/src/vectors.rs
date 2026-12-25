@@ -52,7 +52,7 @@ impl VectorsArea {
     #[inline(always)]
     pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
         match op {
-            Intrinsic::BytevectorCopy | Intrinsic::BytevectorLength | Intrinsic::BytevectorRef | Intrinsic::BytevectorSet | Intrinsic::IsBytevectorMutable | Intrinsic::MakeBytevector => Self::run_bytevector(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::BytevectorAppend | Intrinsic::BytevectorCopy | Intrinsic::BytevectorLength | Intrinsic::BytevectorRef | Intrinsic::BytevectorSet | Intrinsic::IsBytevectorMutable | Intrinsic::MakeBytevector => Self::run_bytevector(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::ListToVector | Intrinsic::MakeVector | Intrinsic::MakeVectorOf | Intrinsic::VectorToList => Self::run_vector(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::VectorLength | Intrinsic::VectorSet | Intrinsic::IsBytevector | Intrinsic::IsVector | Intrinsic::VectorRef => Self::run_root(op, cx.mc, operands),
             _ => Err(Fault::Malformed),
@@ -123,7 +123,31 @@ impl VectorsArea {
                 let bytes = AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?;
                 let (start, end) = operands.range(bytes.len(mc))?;
                 fuel.spend_work(mc, (end - start) as u64)?;
-                fuel.made(mc, Bytevectors::new(mc).from_slice(&bytes.bytes(mc, start, end))?.value(mc))
+                let copy = Bytevectors::new(mc).make(end - start, 0)?;
+                if !copy.write(mc, 0, bytes, start..end) {
+                    return Err(Fault::Malformed);
+                }
+                fuel.made(mc, copy.value(mc))
+            }
+            Intrinsic::BytevectorAppend => {
+                fuel.spend_work(mc, operands.count() as u64)?;
+                let mut len = 0_usize;
+                for value in operands.from(0) {
+                    let bytes = AnyBytevector::of(value).ok_or(Fault::WrongType)?;
+                    len = len.checked_add(bytes.len(mc)).ok_or(Fault::OutOfMemory)?;
+                }
+                fuel.spend_work(mc, len as u64)?;
+                let joined = Bytevectors::new(mc).make(len, 0)?;
+                let mut end = 0;
+                for value in operands.from(0) {
+                    let bytes = AnyBytevector::of(value).ok_or(Fault::WrongType)?;
+                    let part = bytes.len(mc);
+                    if !joined.write(mc, end, bytes, 0..part) {
+                        return Err(Fault::Malformed);
+                    }
+                    end += part;
+                }
+                fuel.made(mc, joined.value(mc))
             }
             Intrinsic::IsBytevectorMutable => Value::boolean(AnyBytevector::of(operands.get(0)).ok_or(Fault::WrongType)?.is_mutable()),
             Intrinsic::BytevectorLength => {
