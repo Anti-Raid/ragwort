@@ -30,8 +30,8 @@ If you have ever embedded Lua, Luau, or Python, Ragwort will feel familiar, with
 
    If you keep a value in either place, the GC will neither free it nor leave you with a stale pointer — just re-read the 64-bit word from that slot after any call that might move objects.
 
-5. **The runtime compiles Scheme for you, and asks your host to link and run the resulting Wasm.**
-   `gc_load_module` parses, macro-expands, and compiles Scheme source into WebAssembly bytes right inside `ragwort_wasm_gc.wasm`. Because a Wasm module cannot instantiate other Wasm modules by itself, `ragwort_wasm_gc.wasm` imports a single host function — `ragwort.host_code` — to ask your host to instantiate compiled modules and invoke them.
+5. **The runtime compiles Scheme for you, and asks your host to link the resulting Wasm.**
+   `gc_load_module` parses, macro-expands, and compiles Scheme source into WebAssembly bytes right inside `ragwort_wasm_gc.wasm`. Because a Wasm module cannot instantiate other Wasm modules by itself, `ragwort_wasm_gc.wasm` imports a single host function — `ragwort.host_link` — to ask your host to instantiate them. Running them is the runtime's job.
 
 ---
 
@@ -39,14 +39,14 @@ If you have ever embedded Lua, Luau, or Python, Ragwort will feel familiar, with
 
 A typical embedding session looks like this:
 
-1. **Instantiate** `ragwort_wasm_gc.wasm`, providing the single required import `ragwort.host_code`.
+1. **Instantiate** `ragwort_wasm_gc.wasm`, providing the single required import `ragwort.host_link`.
 2. **Verify compatibility** by comparing `gc_layout_stamp()` against the stamp in `assets/ragwort_wasm_gc.layout.json` that your host was built with.
 3. **Initialize** the heap with `gc_init(limit_bytes, initial_root_slots)`.
-4. **Instantiate the support module** (tiny helper Wasm bytes embedded inside the runtime at `gc_support_module()`) into a shared Wasm `funcref` table, and call its `init` function.
+4. **Instantiate the support module** (tiny helper Wasm bytes embedded inside the runtime at `gc_support_module()`) into the function table that the runtime exports, and call its `init` function.
 5. **Declare host functions** (optional) once with `gc_set_hosts(decls)` if scripts will call back into your host via `(rg/host ...)`.
-6. **Set a work (fuel) budget** with `gc_set_work(limit)` and a slice size with `gc_set_pause(...)`.
+6. **Set a work (fuel) budget** with `gc_set_work(limit)`.
 7. **Load Scheme code** with `gc_load_module(...)`, which returns a module and a zero-argument startup procedure.
-8. **Run code** with `gc_run_procedure(...)` or `gc_run_coroutine(...)`, handling pauses in `ragwort.host_code` with `gc_maybe_collect()` and `continue_run`.
+8. **Run code** with `gc_run_procedure(...)` or `gc_run_coroutine(...)`, and read the outcome from the list they return.
 
 ---
 
@@ -56,7 +56,7 @@ A typical embedding session looks like this:
 | --- | --- |
 | [Setup, Memory & Garbage Collection](setup-and-gc.md) | Wasm engine requirements, memory growth (including JS `ArrayBuffer` detachment), initialization, exact GC & rooting rules, traps, and work/fuel budgets. |
 | [Values, Stack, Roots & Scratch Buffer](values-stack-and-memory.md) | 64-bit value format, error checking & status codes, using the stack for temporary values, using root slots for long-lived values, and passing text/bytes via the scratch buffer. |
-| [Loading, Running & Coroutines](loading-and-coroutines.md) | Compiling modules (`gc_load_module`), compiler options, running procedures and coroutines, implementing `ragwort.host_code`, freeing dead modules, printing values, and formatting error tracebacks. |
+| [Loading, Running & Coroutines](loading-and-coroutines.md) | Compiling modules (`gc_load_module`), compiler options, running procedures and coroutines, implementing `ragwort.host_link`, freeing dead modules, printing values, and formatting error tracebacks. |
 | [Host Functions & Externals](host-functions-and-externals.md) | Exposing host functions to Scheme (`(rg/host ...)`), tail-calling or yielding from host functions, calling back into Scheme from a host call, and managing GC-tracked opaque `External` handles. |
 | [Optional Direct-Memory Fast Paths](optional-fast-paths.md) | *Optional* shortcuts for reading/allocating values directly in linear memory using `layout.json` instead of calling runtime exports. |
 | [Host Export & Import Reference](exports.md) | Complete table of host-facing exports and imports (clearly split into required vs. optional), plus calling Scheme intrinsics via `gc_i_<name>`. |

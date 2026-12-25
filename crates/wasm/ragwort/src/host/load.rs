@@ -322,7 +322,7 @@ impl Host<'_> {
         for (arg, slot) in args.iter_mut().zip([name, sources, libraries, modules]) {
             *arg = self.base.slot(slot)?.word().bits();
         }
-        let result = self.base.call_push(Export::LoadModule, &args)?;
+        let result = self.call_running(Export::LoadModule, &args)?;
         let pair = self.base.view_cells::<objects::Pair>(result)?.ok_or(Fault::Malformed)?;
         let rest = pair.tail().word();
         if pair.head().word().bits() != VALUE_TRUE {

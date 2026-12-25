@@ -78,7 +78,7 @@ and `Window.count` is `2`. A closure of exactly that many parameters, up to `par
 | --- | --- | --- |
 | Gets the values | whoever resumed the coroutine, a script or the host | the host that resumed the outermost coroutine |
 | Waits | the coroutine | the coroutine, and each one that waits for it, up to the one that the host resumed |
-| The host reads | `host_code.yielded`, if it resumed the coroutine | `host_code.host_yielded` |
+| How the run ended | `#nil`, if the host resumed the coroutine | `#none` |
 | Goes on with | `co/resume`, or a resume by the host | a resume of the outermost coroutine by the host |
 
 If a host call resumed a coroutine on the way, that host call is the host here (below). Both raise `no-coroutine` on the main coroutine, and `not-pending` if a coroutine that would wait is closing.
@@ -104,7 +104,7 @@ The runtime keeps the declarations for the life of the instance and refuses a se
 
 1. It keeps the values that it still needs on the current stack (4.4) or in root slots.
 2. It resumes a coroutine with `gc_run_coroutine(co, values)`. For a procedure, it makes one with `gc_make_coroutine(procedure, 0)`, or resets one with `gc_run_close(co, procedure)`. The run's entry record goes above the host's values, and the frames go on the segment of `co`. A capture stops at the start record of `co` (4.15), so no continuation holds the host call or its values.
-3. The export asks for the run through `ragwort.host_code`, inside the run that called the host. The inner run sets a pause point of its own, so the host reads `Window.pause_at` before it and writes the same number back after it. Both runs share one allowance (4.3).
+3. The export runs the code inside the run that called the host. Both runs share one allowance (4.3).
 4. The export returns how the run ended, and the host call goes on. A coroutine that yielded with `co/yield` stays suspended, and any later host call or script can resume it. One that a host yield left waiting can be resumed by any later host call, or by the host outside a run.
 
 For example, the host call gets `(#t 3)` if the code returned `3`, `(#nil 1 2)` if it yielded `1` and `2`, `(#none 7)` if a host call in it yielded `7` to the host, and `(#f x)` if it raised `x`.
@@ -113,7 +113,7 @@ The rules:
 
 - The coroutine that called the host is running, and so is every coroutine that waits for that one, the main one included. The host refuses to run anything on them. `HOST_TAIL_CALL` calls a procedure on the running coroutine.
 - Some code runs on the stack of the coroutine that called the host, below the host call: compile-time code of a load, and the finalizers of a coroutine that the host call closes. A yield there raises `no-coroutine`, since the host call could not wait with the coroutine.
-- A run that ends for its allowance or for memory ends inside the host call. The host unwinds it (`gc_unwind_run` ends the innermost run only), and its host call then returns `HOST_FAULT`, which ends the outer run too.
+- A run that ends for its allowance or for memory ends inside the host call. The export fails with the status, and the host call then returns `HOST_FAULT`, which ends the outer run too.
 - Each level holds a native frame of the host and of the engine, and an overflow of the native stack is a trap, so a host needs a limit on how deep these runs nest. `ragwort::host` allows 16 and fails with `out-of-range` past that.
 - The host calls of an inner run use the same host state as the host call that waits for it, so a host must be able to lend that state while a call runs.
 

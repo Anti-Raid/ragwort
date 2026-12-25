@@ -15,8 +15,8 @@ This page lists every import your host provides and every export of `ragwort_was
 
 | Module & Name | Wasm Signature | Required by | Purpose |
 | --- | --- | --- | --- |
-| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | `ragwort_wasm_gc.wasm` | Links compiled forms and drives compiled Scheme code (`resume`, `call`, `link`, `close`, `resume_error`). Always required to instantiate the runtime. |
-| `env.table` | `Table(funcref)` | Support & compiled modules | Shared function table for closures, continuations, and support functions. |
+| `ragwort.host_link` | `(program: i64, module: i64) -> i32` | `ragwort_wasm_gc.wasm` | Links a compiled form and returns the table slot of its main function. Always required to instantiate the runtime. |
+| `env.table` | `Table(funcref)` | Support & compiled modules | The function table that the runtime exports as `__indirect_function_table`. |
 | `env.table_base` | `Global(i32, immutable)` | Support & compiled modules | Starting slot index in `env.table` for that module's functions. |
 | `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Compiled modules | General stack-based host function call handler. |
 | `ragwort.host` / `<name>` | `(a1: i64, ..., an: i64) -> (i32, i64)` | Compiled modules | Fast typed import for a declared host function of fixed arity `n <= 8`. |
@@ -51,7 +51,7 @@ This page lists every import your host provides and every export of `ragwort_was
 
 | Export | Signature | Need | Description |
 | --- | --- | --- | --- |
-| `gc_maybe_collect` | `() -> i32` | required | Performs any GC work currently due (minor, incremental major slice, or full) and clears a runtime-requested pause. Call at every pause point. Moves objects only when no compiled code is running. |
+| `gc_maybe_collect` | `() -> i32` | required | Performs any GC work currently due (minor, incremental major slice, or full) and clears a runtime-requested pause. Call it between two runs, for example before you handle the next event. Moves objects only when no compiled code is running. |
 | `gc_collect` | `() -> i32` | required | Runs a full major collection. Fails with `-ERR_BUSY` during a run. |
 | `gc_collect_evacuating` | `() -> i32` | optional | Runs a full GC that moves every movable object (great for catching rooting bugs in tests). Fails with `-ERR_BUSY` during a run. |
 | `gc_collect_minor` | `() -> i32` | optional | Runs a minor (nursery) collection. Fails with `-ERR_BUSY` during a run. |
@@ -60,7 +60,6 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gc_set_work` | `(limit: u64) -> i32` | required | Sets the shared work/fuel budget to `limit`. |
 | `gc_work_addr` | `() -> u32` | required | Fixed byte address of the shared `u64` work-left counter. Callable before `gc_init`. |
 | `gc_work_left` | `() -> u64` | optional | Reads remaining work units (`0` if uninitialized). |
-| `gc_set_pause` | `(at: u64) -> i32` | required | Sets `Window.pause_at` so compiled code pauses before dropping below `at` work units. |
 
 ---
 
@@ -91,17 +90,15 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gc_set_hosts` | `(decls: u64) -> i32` | required* | Declares host functions once before the first load. Required if scripts use `(rg/host ...)`. |
 | `gc_host_clash` | `() -> i32` | optional | Returns the flat index of the duplicate host function name rejected by the last `gc_set_hosts` (or `-ERR_NOT_FOUND`). |
 | `gc_load_module` | `(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64` | required | Compiles and links a Scheme module without running its forms; returns `(#t . #(module proc warnings))` or `(#nil . error)`. |
-| `gc_program_code` | `(program: u64) -> i32` | required | Writes the `program_code` header (and Wasm bytes if unlinked) to `scratch` for `host_code.link`; returns byte count. |
-| `gc_program` | `(program: u64, module: u64) -> u64` | required | Builds a form's program vector for `host_code.link`. |
+| `gc_program_code` | `(program: u64) -> i32` | required | Writes the `program_code` header (and Wasm bytes if unlinked) to `scratch` for `ragwort.host_link`; returns byte count. |
+| `gc_program` | `(program: u64, module: u64) -> u64` | required | Builds a form's program vector for `ragwort.host_link`. |
 | `gc_program_linked` | `(program: u64, link: u32) -> i32` | required | Records your host's link ID for a newly instantiated multi-form module. |
-| `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | required | Allocates a `WasmClosure` (used in `host_code.link` to wrap a form's entry point). |
 | `gc_module_get` | `(module: u64, name: u64) -> u64` | required | Reads an exported variable from `module` by string `name`: `(#t . val)` or `#f`. |
 | `gc_run_procedure` | `(proc: u64, args: u64) -> u64` | required | Calls `proc` with list `args` on the active stack (non-yielding). Returns `(#t ...)` or `(#f raised trace)`. |
 | `gc_run_coroutine` | `(co: u64, vals: u64) -> u64` | required | Starts or resumes coroutine `co` with list `vals`. Returns `(#t ...)`, `(#nil ...)`, `(#none ...)`, or `(#f raised trace)`. |
 | `gc_run_coroutine_error` | `(co: u64, err: u64) -> u64` | required | Resumes `co` by raising `err` inside it. Same outcome list format as `gc_run_coroutine`. |
 | `gc_run_close` | `(co: u64, renew: u64) -> u64` | required | Closes `co` (`renew == #f`) or resets it to procedure `renew`, running winders & finalizers. |
-| `gc_call` | `(proc: u64, args: u64) -> u64` | optional | Calls `proc` inside a temporary coroutine via `host_code.resume`; returns `(#t . val)` or `(#f . raised)`. |
-| `gc_unwind_run` | `() -> i32` | required | Unwinds the innermost paused/failed run after a fatal status or cancellation. |
+| `gc_call` | `(proc: u64, args: u64) -> u64` | optional | Calls `proc` inside a temporary coroutine; returns `(#t . val)` or `(#f . raised)`. |
 | `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | required | Creates a new `CORO_NEW` coroutine with body `entry` (`slots == 0` uses default 32; min 8). |
 | `gc_main_coroutine` | `() -> u64` | required | Returns the persistent coroutine handle representing the main stack. |
 | `gc_coroutine_current` | `() -> u64` | optional | Returns the currently running coroutine, or `#f` when on the main stack. |

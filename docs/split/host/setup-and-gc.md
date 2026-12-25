@@ -53,9 +53,9 @@ Any call into a runtime export may grow `memory`. In JavaScript, growing a `WebA
 
 `ragwort_wasm_gc.wasm` has **one** import:
 
-- `ragwort.host_code(op: i32, a: i64, b: i64, exchange: i32) -> i32`
+- `ragwort.host_link(program: i64, module: i64) -> i32`
 
-You must supply this import when instantiating the module, even if you never intend to run compiled Scheme code (otherwise instantiation will fail). See [Loading, Running & Coroutines](loading-and-coroutines.md#3-implementing-ragworthost_code) for how to implement it.
+You must supply this import when instantiating the module, even if you never intend to run compiled Scheme code (otherwise instantiation will fail). See [Loading, Running & Coroutines](loading-and-coroutines.md#3-implementing-ragworthost_link) for how to implement it.
 
 ### Startup Sequence
 
@@ -74,7 +74,7 @@ You must supply this import when instantiating the module, even if you never int
      `gc_heap_base()`, `gc_records_base()`, `gc_marking_addr()`, `gc_alloc_window()`, `gc_root_window()`, `gc_external_marks()`, `gc_scratch_window()`.
    - Also callable before `gc_init`: `gc_layout_stamp()`, `gc_reset()`, `gc_hint_cells()`.
 4. **Instantiate the support module** (if running compiled Scheme code):
-   Read the `gc_support_module_len()` bytes starting at `gc_support_module()`, instantiate them into your shared Wasm `funcref` table, and call the support module's `init` export. See [Loading, Running & Coroutines](loading-and-coroutines.md#3-implementing-ragworthost_code).
+   Read the `gc_support_module_len()` bytes starting at `gc_support_module()`, instantiate them into the runtime's function table, and call the support module's `init` export. See [Loading, Running & Coroutines](loading-and-coroutines.md#3-implementing-ragworthost_link).
 
 To tear down the arena without discarding the Wasm instance, call `gc_reset()` (only allowed when no compiled code is running).
 
@@ -113,7 +113,7 @@ While compiled Scheme code is running — for example, **inside a host function 
 - Allocating exports may still run a **non-moving** full collection to free dead memory, so **Rule 1 still applies** (unrooted objects will be freed!).
 - However, surviving objects stay at their exact addresses, so raw `Value` bit patterns you already rooted stay unchanged until the run finishes.
 - Calling `gc_collect`, `gc_collect_minor`, `gc_collect_slice`, `gc_collect_evacuating`, `gc_trim`, or `gc_init` while compiled code is running fails with `-ERR_BUSY`. `gc_reset` returns nothing, so it does nothing and sets the last-error word to `ERR_BUSY` (`14`) instead.
-- Calling `gc_maybe_collect()` inside a run (for example at a pause point) performs any due collection work **without moving objects** (unless inside a nested runtime mutation, where it is a no-op).
+- Calling `gc_maybe_collect()` inside a run (for example from a host function) performs any due collection work **without moving objects** (unless inside a nested runtime mutation, where it is a no-op).
 
 **Summary checklist for hosts:**
 - After any call that may move objects, discard any cached raw `Value` bits or heap pointers and **re-read them** from the stack or from your root slots.
@@ -130,11 +130,11 @@ You do not have to trigger GC manually during long scripts:
 
 If your Wasm engine itself traps (for example, Wasmtime fuel exhaustion, epoch interruption, out-of-bounds memory, or native stack overflow), the runtime's internal state may be left half-updated.
 
-**Never call into a trapped instance again — not even `gc_unwind_run()` or `gc_reset()`.** Discard the instance and create a new one.
+**Never call into a trapped instance again — not even `gc_reset()`.** Discard the instance and create a new one.
 
 ---
 
-## 5. Work (Fuel) Budgets and Cancellation
+## 5. Work (Fuel) Budgets and Stopping a Run
 
 Ragwort has a built-in, deterministic execution meter called **work** so untrusted scripts cannot hang your host.
 
@@ -149,19 +149,11 @@ Ragwort has a built-in, deterministic execution meter called **work** so untrust
   - Host functions can deduct work directly from the `u64` at `gc_work_addr()` (the Rust host charges 1 unit per host call so infinite loops of host calls still run out of budget).
 - When a runtime export runs out of work, it leaves the counter at `0` and fails with `ERR_OUT_OF_WORK`.
 
-### Slices, Pauses, and Cancelling a Run
+### Pauses, and Stopping a Run Early
 
-Instead of running the counter straight to `0` and failing, compiled Scheme code **pauses** when a work charge would drop the counter below `Window.pause_at` (set via `gc_set_pause(at)`).
+While a script runs, the runtime **pauses** it from time to time, so the GC can do its work at a safe point, and then goes on. All of this happens inside the runtime: your host only sees the final result. When the work budget is spent, the run ends and the export you called fails with `ERR_OUT_OF_WORK`.
 
-This lets you keep the full budget in the work counter while periodically getting control back at safe checkpoints:
+If you want to stop a run early, you have two options:
 
-1. Suppose you give a run a total budget of `1,000,000` work units and want to check in every `50,000` units (one slice).
-2. Set `gc_set_work(1_000_000)` and `gc_set_pause(950_000)`.
-3. When compiled code reaches `950,000` (or earlier if the runtime itself requests a GC pause by setting `Window.pause_at` to `pause_now`), it saves its state cleanly on the stack and returns `STATUS_PAUSED` to your `ragwort.host_code` loop.
-4. At the pause, your host:
-   - Calls `gc_maybe_collect()` so the GC can keep up (this also clears any `pause_now` request).
-   - Checks whether the run should be **cancelled** (for example, an atomic flag set by another thread or a wall-clock timeout).
-   - If cancelling: calls `gc_unwind_run()` instead of resuming, which cleanly cleans up the paused run and marks its coroutines dead. (Inside a `gc_load_module` or callback, cancelling reports `ERR_OUT_OF_WORK` to the enclosing export; check your own cancel flag to tell cancellation apart from real fuel exhaustion.)
-   - If continuing: checks if work is exhausted (`pause_at` was `0` and wasn't `pause_now` -> call `gc_unwind_run()` and return `-ERR_OUT_OF_WORK`). Otherwise, sets the next slice with `gc_set_pause(work_left.saturating_sub(slice))` and calls the support module's `continue_run()`.
-
-> **Pause responsiveness:** Compiled code pauses at least once per slice you configure via `gc_set_pause`, so your slice size determines the worst-case delay before a cancel request takes effect.
+- **From a host function:** return `HOST_FAULT`. The script that called it ends right there, and the runtime stays usable.
+- **From the outside** (for example a wall-clock timeout): use your engine's own limit, such as Wasmtime's epoch deadline. This is a trap, so you must throw the instance away afterwards. For most hosts, a sensible `gc_set_work` budget is the better tool.

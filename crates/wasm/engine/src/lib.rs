@@ -12,5 +12,5 @@ mod engine;
 mod imports;
 pub mod layout;
 
-pub use engine::{Access, Engine, EngineError, Export, RUNTIME_MODULE, TABLE_MODULE, Trap, TrapKind, Ty};
+pub use engine::{Access, Engine, EngineError, Export, RUNTIME_MODULE, RUNTIME_TABLE, TABLE_MODULE, Trap, TrapKind, Ty};
 pub use imports::{HOST_MODULE, HostCallbacks, MAX_FLAT_HOST};

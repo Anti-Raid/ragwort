@@ -56,6 +56,9 @@ mod tests;
 #[path = "tests/continuations.rs"]
 mod continuations;
 #[cfg(test)]
+#[path = "tests/linking.rs"]
+mod linking;
+#[cfg(test)]
 #[path = "tests/loading.rs"]
 mod loading;
 #[cfg(test)]

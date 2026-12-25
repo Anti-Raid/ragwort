@@ -39,8 +39,8 @@ In the tables below, every `u64` parameter is a value, except `gc_set_work`'s `l
 | `ERR_NOT_FOUND` | `7` | Key not present in table (`gc_table_get`). |
 | `ERR_OUT_OF_WORK` | `8` | Shared work/fuel allowance exhausted. |
 | — | `9` | Reserved. The runtime uses it internally and never returns it. |
-| `STATUS_PAUSED` | `10` | A run of compiled code paused at a charge (4.15). Only in the last-error word, with `ERROR_SENTINEL` from `enter_n` or `continue_run`. |
-| `STATUS_RAISED` | `11` | A raise in a run found no guard (4.15). Only in the last-error word, with `ERROR_SENTINEL` from `enter_n` or `continue_run`. |
+| `STATUS_PAUSED` | `10` | A run of compiled code paused at a charge (4.15). Only inside the runtime, which goes on with the run. |
+| `STATUS_RAISED` | `11` | A raise in a run found no guard (4.15). Only inside the runtime: a host gets the outcome as a list (4.19). |
 | `ERR_BUSY` | `14` | Compiled code runs (4.1, 4.19), so a collection that the host asks for, `gc_trim`, `gc_init` or `gc_reset` waits for it to return. |
 
 ### Printing

@@ -9,7 +9,7 @@ Part of the [`ragwort_wasm_gc` Wasm ABI](README.md). Section numbers are those o
 | `memory` | `Memory` | Shared linear memory containing the GC arena, scratch buffer, work counter, and coroutine stack `Window`. Its maximum is twice the region size (`RAGWORT_REGION_MB`, 64 by default) plus 5% for page records, plus `RAGWORT_WASM_HEAP_MB` (64 by default) of Rust heap: 199 MiB by default. A Rust allocation past it traps; an arena that does not fit fails with `ERR_OUT_OF_MEMORY`. |
 | `gc_*` | `Func` | Runtime ABI functions documented in [Section 5](exports.md#5-exported-function-reference). |
 
-- **Imports:** The runtime module imports one function, `ragwort.host_code` (4.19). A host must define it even if it runs no compiled code from inside the runtime, or the module does not instantiate. Compiled code imports `ragwort.host_call` and one `ragwort.host` function per host call of fixed arity (4.9).
+- **Imports:** The runtime module imports one function, `ragwort.host_link` (4.19). A host must define it even if it loads no code, or the module does not instantiate. Compiled code imports `ragwort.host_call` and one `ragwort.host` function per host call of fixed arity (4.9).
 - **Wasm baseline:**
   - Compiled code and hosts may rely on multi-value and tail calls (`return_call`, `return_call_indirect`) in every engine. Tail calls are required: there is no trampoline fallback. On wasmtime 51.0.1, Cranelift and Winch both pass a check of 10M mutual tail calls plus multi-value returns, on arm64 and x86-64.
   - Engines must support fixed-width SIMD (`simd128`).

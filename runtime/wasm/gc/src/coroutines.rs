@@ -760,15 +760,38 @@ pub(crate) fn depth() -> usize {
     with_arena_mut(0, |rt| rt.stacks.used().unwrap_or(usize::MAX))
 }
 
-/// Makes compiled code pause at a charge that would leave less than `at` units of work. A host sets it at each
-/// pause to the work left minus a slice, so compiled code reaches the next pause in time, while the work left stays
-/// the whole allowance that the runtime's operations draw on. `0`, the default, pauses only when the allowance runs out.
-pub fn set_pause(at: u64) -> i32 {
-    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
-        rt.stacks.window.pause_at.set(at);
-        set_last_error(OK);
-        OK
+/// The most units of work that compiled code does between two pauses. The collector can only do its work at a pause.
+const SLICE: u64 = 1 << 26;
+
+/// Makes compiled code pause after at most [`SLICE`] more units of work.
+pub(crate) fn start_slice() -> Result<(), i32> {
+    let left = crate::work_left();
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        rt.stacks.window.pause_at.set(left.saturating_sub(SLICE));
+        Ok(())
     })
+}
+
+/// Does the collector's work that is due while compiled code is paused, and starts its next slice. Fails with
+/// [`ERR_OUT_OF_WORK`](crate::ERR_OUT_OF_WORK) if the code paused because its work is spent.
+pub(crate) fn end_pause() -> Result<(), i32> {
+    // Without a later pause point, only a request of `Stacks::pause_now` pauses code that has work left. The window has the pause point of the
+    // innermost run, and all runs share the work, so a run may go on with one that a run inside it set.
+    if with_arena_mut(0, |rt| rt.stacks.window.pause_at.get()) == 0 {
+        return Err(crate::ERR_OUT_OF_WORK);
+    }
+    // The last export that the code called recorded arguments that no longer matter.
+    crate::start_call();
+    let status = crate::maybe_collect();
+    if status < 0 {
+        return Err(-status);
+    }
+    start_slice()
+}
+
+/// Returns the value that a run raised or yielded.
+pub(crate) fn window_value() -> u64 {
+    with_arena_mut(crate::ERROR_SENTINEL, |rt| rt.stacks.window.value.get())
 }
 
 impl Stacks {

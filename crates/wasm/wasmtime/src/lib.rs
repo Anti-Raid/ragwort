@@ -5,11 +5,11 @@
 //! runtime later import it as `gc`. Cranelift inlines across modules, so compiled code
 //! inlines the runtime's small exports.
 //!
-//! Each instance of the runtime has one shared funcref table, which compiled code and the support module import as
+//! Compiled code and the support module go into the function table that the runtime exports, which they import as
 //! `env.table`. [`Engine::link_code`] grows it and defines each module's own `env.table_base`.
 //!
-//! The runtime also imports `ragwort.host_code`, through which an export of the runtime runs compiled code. The linker and the
-//! table are in the store's data, so compiled code links and runs from inside an import as from the host.
+//! The runtime also imports `ragwort.host_link`, through which an export of the runtime links compiled code. The linker and the
+//! table are in the store's data, so compiled code links from inside an import as from the host.
 
 #![cfg_attr(not(feature = "precompile"), forbid(unsafe_code))]
 
@@ -20,10 +20,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use ragwort_wasm_engine::{Access, Engine, EngineError, Export, HOST_MODULE, HostCallbacks, RUNTIME_MODULE, TABLE_MODULE, Trap, Ty};
+use ragwort_wasm_engine::{Access, Engine, EngineError, Export, HOST_MODULE, HostCallbacks, RUNTIME_MODULE, RUNTIME_TABLE, TABLE_MODULE, Trap, Ty};
 use wasmtime::{
     AsContext, AsContextMut, Caller, Config, Extern, ExternType, Func, Global, GlobalType, ImportType, Inlining, Instance, InstanceAllocationStrategy, Linker,
-    Memory, Module, Mutability, PoolingAllocationConfig, Ref, RefType, Store, StoreContextMut, Table, TableType, TypedFunc, Val, ValType,
+    Memory, Module, Mutability, PoolingAllocationConfig, Ref, Store, StoreContextMut, Table, TypedFunc, Val, ValType,
 };
 
 #[cfg(test)]
@@ -331,7 +331,7 @@ pub struct Data {
     runtime: Option<Rc<Runtime>>,
     /// The linker that links compiled code to the runtime.
     linker: Rc<RefCell<Linker<Data>>>,
-    /// The funcref table that compiled code shares. Set once the runtime is instantiated.
+    /// The runtime's function table, which compiled code goes into. Set once the runtime is instantiated.
     table: Option<Table>,
     /// The message of the first trap of a call into the runtime or its compiled code. Every later call is refused.
     trapped: Option<String>,
@@ -542,11 +542,10 @@ impl Engine for Wasmtime {
         store.set_epoch_deadline(UNLIMITED_EPOCH);
         let mut linker = shared.borrow_mut();
         linker.func_wrap("ragwort", "host_call", host_call).map_err(refused)?;
-        linker.func_wrap("ragwort", "host_code", host_code).map_err(refused)?;
+        linker.func_wrap("ragwort", "host_link", host_link).map_err(refused)?;
         let instance = linker.instantiate(&mut store, runtime).map_err(refused)?;
         linker.instance(&mut store, RUNTIME_MODULE, instance).map_err(refused)?;
-        let table_type = TableType::new(RefType::FUNCREF, 0, None).map_err(refused)?;
-        let table = Table::new(&mut store, table_type, Ref::Func(None)).map_err(refused)?;
+        let table = instance.get_table(&mut store, RUNTIME_TABLE).ok_or(EngineError::Missing(RUNTIME_TABLE))?;
         linker.define(&store, TABLE_MODULE, "table", table).map_err(refused)?;
         let memory = instance.get_memory(&mut store, "memory").ok_or(EngineError::Missing("memory"))?;
         let mut funcs = Vec::with_capacity(Export::ALL.len());
@@ -589,9 +588,14 @@ impl Engine for Wasmtime {
         Memo::module(&claims.memo, &engine, bytes, &mut claims.held)
     }
 
+    fn table_size(runtime: &Self::Cx<'_>) -> Result<u32, EngineError> {
+        let table = runtime.0.data().table.ok_or(EngineError::Missing(RUNTIME_TABLE))?;
+        u32::try_from(table.size(&runtime.0)).map_err(|_| EngineError::Module("the function table is too large".to_string()))
+    }
+
     fn link_code(runtime: &mut Self::Cx<'_>, module: &Module, base: u32, slots: u32) -> Result<Instance, EngineError> {
         let store = &mut runtime.0;
-        let table = store.data().table.ok_or(EngineError::Missing("table"))?;
+        let table = store.data().table.ok_or(EngineError::Missing(RUNTIME_TABLE))?;
         let wanted = u64::from(base) + u64::from(slots);
         let size = table.size(&*store);
         if size < wanted {
@@ -642,18 +646,24 @@ fn module_refused(error: wasmtime::Error) -> EngineError {
 }
 
 /// The import `ragwort.host_call(index, base, count) -> status`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
-fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) -> i32 {
+fn host_call(mut caller: Caller<'_, Data>, index: i32, base: i32, count: i32) -> Result<i32, wasmtime::Error> {
     let callbacks = Rc::clone(&caller.data().callbacks);
     let ran = catch_unwind(AssertUnwindSafe(|| callbacks.host_call(&mut Context(caller.as_context_mut()), index, base, count)));
     pass_on(&mut caller, ran)
 }
 
-/// Returns the result of a host function, or passes its panic on. The panic leaves the runtime inside a run, so later calls are refused
+/// Returns the result of a host function. Traps if a call into the runtime trapped meanwhile, since the code that called the function must not go
+/// on then.
+///
+/// Passes a panic of the function on. The panic leaves the runtime inside a run, so later calls are refused
 /// as after a trap. That is also why the state that the function leaves behind needs no check for unwind safety.
 #[inline]
-fn pass_on<T>(caller: &mut Caller<'_, Data>, ran: std::thread::Result<T>) -> T {
+fn pass_on<T>(caller: &mut Caller<'_, Data>, ran: std::thread::Result<T>) -> Result<T, wasmtime::Error> {
     match ran {
-        Ok(result) => result,
+        Ok(result) => match &caller.data().trapped {
+            Some(message) => Err(wasmtime::Error::msg(message.clone())),
+            None => Ok(result),
+        },
         Err(panic) => {
             let _recorded = record_trap(&mut *caller, Trap::other("a host function panicked"));
             resume_unwind(panic)
@@ -665,7 +675,7 @@ fn pass_on<T>(caller: &mut Caller<'_, Data>, ran: std::thread::Result<T>) -> T {
 fn define(linker: &mut Linker<Data>, name: &str, arity: u32, number: u32) -> Result<(), wasmtime::Error> {
     macro_rules! define_with {
         ($($arg:ident),*) => {
-            linker.func_wrap(HOST_MODULE, name, move |mut caller: Caller<'_, Data>, $($arg: i64),*| -> (i32, i64) {
+            linker.func_wrap(HOST_MODULE, name, move |mut caller: Caller<'_, Data>, $($arg: i64),*| -> Result<(i32, i64), wasmtime::Error> {
                 host_import(&mut caller, number, &[$($arg as u64),*])
             })
         };
@@ -687,16 +697,17 @@ fn define(linker: &mut Linker<Data>, name: &str, arity: u32, number: u32) -> Res
 
 /// Runs the import of number `number` on `args`.
 #[inline]
-fn host_import(caller: &mut Caller<'_, Data>, number: u32, args: &[u64]) -> (i32, i64) {
+fn host_import(caller: &mut Caller<'_, Data>, number: u32, args: &[u64]) -> Result<(i32, i64), wasmtime::Error> {
     let callbacks = Rc::clone(&caller.data().callbacks);
     let ran = catch_unwind(AssertUnwindSafe(|| callbacks.host_import(&mut Context(caller.as_context_mut()), number, args)));
     pass_on(caller, ran)
 }
 
-/// The import `ragwort.host_code(op, a, b, exchange) -> status`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
-fn host_code(mut caller: Caller<'_, Data>, op: i32, a: i64, b: i64, exchange: i32) -> i32 {
+/// The import `ragwort.host_link(program, module) -> slot`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
+fn host_link(mut caller: Caller<'_, Data>, program: i64, module: i64) -> Result<i32, wasmtime::Error> {
     let callbacks = Rc::clone(&caller.data().callbacks);
-    callbacks.host_code(&mut Context(caller.as_context_mut()), op as u32, a as u64, b as u64, exchange as u32)
+    let linked = callbacks.host_link(&mut Context(caller.as_context_mut()), program as u64, module as u64);
+    pass_on(&mut caller, Ok(linked))
 }
 
 /// The runtime of a store or of a call into the host.

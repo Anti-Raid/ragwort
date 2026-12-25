@@ -2,7 +2,7 @@
 
 Part of the [Ragwort Host ABI](README.md).
 
-This page explains how to compile Scheme source into runnable modules, run procedures and coroutines, implement the `ragwort.host_code` import that drives compiled code, reclaim dead modules, and format values and error tracebacks.
+This page explains how to compile Scheme source into runnable modules, run procedures and coroutines, implement the `ragwort.host_link` import that links compiled code, reclaim dead modules, and format values and error tracebacks.
 
 ---
 
@@ -40,7 +40,7 @@ Like Lua's `load`, **`gc_load_module` compiles and links the module, but does NO
 - **Runtime error (`ERROR_SENTINEL`):**
   - `ERR_TYPE`: invalid argument types.
   - `ERR_INVALID_ARG`: an unknown bit is set in the compiler options record.
-  - `ERR_OUT_OF_WORK`: work budget ran out during compilation (or compile-time macro code was cancelled).
+  - `ERR_OUT_OF_WORK`: work budget ran out during compilation.
   - `ERR_OUT_OF_MEMORY`: arena limit reached or source/form too large to compile. *(After an `ERR_OUT_OF_MEMORY`, the next load or run automatically begins with a full collection to reclaim what the failed load allocated.)*
 
 ### Running the Loaded Module & Reading Its Exports
@@ -115,75 +115,36 @@ You can read a coroutine's state directly from its `wasm_coroutine.state` field 
 
 ---
 
-## 3. Implementing `ragwort.host_code`
+## 3. Implementing `ragwort.host_link`
 
-Because a Wasm module cannot compile or instantiate other Wasm modules on its own, `ragwort_wasm_gc.wasm` imports one function from your host:
+A Wasm module cannot compile or instantiate other Wasm modules on its own. So `ragwort_wasm_gc.wasm` imports one function from your host:
 
 ```text
-ragwort.host_code(op: i32, a: i64, b: i64, exchange: i32) -> i32
+ragwort.host_link(program: i64, module: i64) -> i32
 ```
 
-When you call `gc_load_module`, `gc_run_*`, or `gc_call`, the runtime temporarily releases its internal lock and invokes `ragwort.host_code` to link new Wasm modules or execute compiled Scheme code.
+While `gc_load_module` compiles your script, it calls this import once for each top-level form. You instantiate the Wasm code (if you have not done so yet) and return **the table slot of the form's main function**. If something goes wrong, return a negative status, such as `-ERR_OUT_OF_MEMORY`.
 
-### Setting Up the Shared Function Table & Support Module
+That is all your host has to do. **The runtime runs the code itself**: it calls compiled functions through a shared function table, pauses them now and then so the GC can keep up, and gives you the finished result from `gc_run_*`.
 
-Before running any compiled code, your host creates **one shared WebAssembly `funcref` table** (growable, passed as `env.table` to the support module and every compiled Scheme module).
+### Setting Up the Function Table & Support Module
 
-1. Read the support module's Wasm bytes from `memory[gc_support_module() .. + gc_support_module_len()]`.
-2. Reserve `support.count` slots in `env.table` (starting at some `table_base`, usually `0`).
-3. Instantiate the support module with:
-   - `env.table` (the shared `funcref` table),
-   - `env.table_base` (an immutable `i32` global equal to `table_base`), and
+A Wasm **function table** is a numbered list of functions that modules can share. The runtime exports its own table as `__indirect_function_table`. Compiled Scheme code goes into that same table, so the runtime can find and call it.
+
+Do this once, before you load any code:
+
+1. Read how many slots the table has right now. The runtime's own functions sit there, so **everything you add goes above them**.
+2. Read the support module's Wasm bytes from `memory[gc_support_module() .. + gc_support_module_len()]`.
+3. Grow the table by `support.count` slots.
+4. Instantiate the support module with:
+   - `env.table` (the runtime's `__indirect_function_table`),
+   - `env.table_base` (an immutable `i32` global: the first of the new slots), and
    - `ragwort_wasm_gc.wasm`'s `memory` and `gc_*` exports.
-4. Call the support module's `init()` export once. It registers its table base with the runtime.
-5. Keep handles to these five exports of the support module:
-   - `enter_resume(co: i64, val: i64, values_list: i64) -> i64`
-   - `enter_apply(proc: i64, args_list: i64) -> i64`
-   - `enter_close(co: i64, renew: i64) -> i64`
-   - `enter_raise_in(co: i64, err: i64) -> i64`
-   - `continue_run() -> i64`
+5. Call the support module's `init()` export once. It tells the runtime where its functions are. You don't need the instance after that.
 
-### Handling Each `op` in `ragwort.host_code`
+### Linking a Form
 
-Your `ragwort.host_code` function switches on `op` (constants `host_code.*` in `layout.json`), writes the resulting `u64` value to linear memory at byte address `exchange`, and returns a status code:
-
-| `op` | Value | What your host does |
-| --- | --- | --- |
-| `host_code.resume` | `0` | Drive `enter_resume(a, VALUE_VALUES, b)` through the pause loop below. |
-| `host_code.call` | `1` | Drive `enter_apply(a, b)` through the pause loop below. |
-| `host_code.link` | `2` | Link compiled form `a` against module `b` (see [Linking a Form](#linking-a-form-host_codelink)) and write the resulting body closure to `exchange`. Do **not** run the form. Return `host_code.returned` (`0`). |
-| `host_code.close` | `3` | Drive `enter_close(a, b)` through the pause loop below. |
-| `host_code.resume_error` | `4` | Drive `enter_raise_in(a, b)` through the pause loop below. |
-
-Return codes from `ragwort.host_code`:
-- `host_code.returned` (`0`) — code returned normally (result written to `exchange`).
-- `host_code.raised` (`1`) — code raised an uncaught value (value written to `exchange`).
-- `host_code.yielded` (`2`) — coroutine yielded via `co/yield` (value written to `exchange`).
-- `host_code.host_yielded` (`3`) — host call yielded via `HOST_YIELD` (value written to `exchange`).
-- **Negative status** (`-ERR_OUT_OF_WORK`, `-ERR_OUT_OF_MEMORY`, `-ERR_INVALID_ARG`, etc.) — fatal failure.
-
-### The Pause Loop (For Ops `0`, `1`, `3`, `4`)
-
-1. Set the first pause threshold: `gc_set_pause(work_left.saturating_sub(slice))`.
-2. Call the appropriate `enter_*` export on the support module.
-3. Loop while the result is `ERROR_SENTINEL` (`1`) and the last-error word is `STATUS_PAUSED` (`10`):
-   - Remember whether `Window.pause_at` was `pause_now` or `0`.
-   - Call `gc_maybe_collect()`. If it returns a negative error (e.g., `-ERR_OUT_OF_MEMORY`), call `gc_unwind_run()` and return that negative error.
-   - Check your host's cancellation flag (if any). If cancelled, call `gc_unwind_run()` and return `-ERR_OUT_OF_WORK`.
-   - If the previous `pause_at` was `0` (not `pause_now`), the work budget is spent: call `gc_unwind_run()` and return `-ERR_OUT_OF_WORK`.
-   - Set the next slice: `gc_set_pause(work_left.saturating_sub(slice))`.
-   - Call `continue_run()`.
-4. Once the loop exits, check the result:
-   - **Normal return** (result != `ERROR_SENTINEL`): write the returned `u64` to `exchange` and return `host_code.returned` (`0`).
-   - **Uncaught raise** (`STATUS_RAISED`): read `Window.value`, write it to `exchange`, and return `host_code.raised` (`1`).
-   - **Yield** (`STATUS_YIELDED` or `STATUS_HOST_YIELDED`): read `Window.value`, write it to `exchange`, and return `host_code.yielded` (`2`) or `host_code.host_yielded` (`3`).
-   - **Any other error:** call `gc_unwind_run()` and return `-status`.
-
-> **Critical rule for multiple return values (`VALUE_VALUES`):** If the returned or yielded value is `VALUE_VALUES`, the actual values are sitting right at `Window.sp` (with their count in `Window.count`). Write `VALUE_VALUES` to `exchange` and **return immediately without calling any other runtime export** — the runtime will read them directly from the stack.
-
-### Linking a Form (`host_code.link`)
-
-To reduce Wasm compilation overhead, `gc_load_module` batches multiple top-level forms into a single Wasm module (up to 256 KiB of code or 96 intrinsics per module). When `host_code.link` arrives with `(program, module)`:
+To reduce Wasm compilation overhead, `gc_load_module` batches multiple top-level forms into a single Wasm module (up to 256 KiB of code or 96 intrinsics per module). When `ragwort.host_link` is called with `(program, module)`:
 
 1. **Fetch metadata (and Wasm bytes, if not yet linked):**
    Call `gc_program_code(program) -> i32`, which writes a header of `program_code.bytes` (16 bytes: four little-endian `u32`s) into the scratch buffer, followed by the Wasm module bytes (only if the module has not been linked yet):
@@ -202,16 +163,14 @@ To reduce Wasm compilation overhead, `gc_load_module` batches multiple top-level
      - `ragwort.host_call` and any typed `ragwort.host/<name>` imports for your declared host functions.
    - Assign a fresh numeric `link_id` (never `program_code.none`, never reused from a dead module), store `(instance, table_base, table_size)` under `link_id`, and tell the runtime via `gc_program_linked(program, link_id)`.
    - *(If `link != program_code.none`, look up the existing `(instance, table_base)` for that `link` ID instead.)*
-4. **Initialize the form and create its body closure:**
+4. **Initialize the form and return its slot:**
    - Call the instance's `init(r)` (or `init<k>(r)`) export.
      - `1` = success;
      - `0` = layout stamp mismatch;
      - `2` = out of memory (for hint cells or form registration);
      - `3` = invalid program vector in root slot `r`.
-   - **Immediately** (before any call that might move objects!) create the form's body closure:
-     `closure = gc_make_closure(table_base + root, 0, 0)`.
-     *(Once `init` finishes, root slot `r` becomes weak, so this closure is what keeps the form alive until it runs.)*
-   - Write `closure` to `exchange` and return `host_code.returned` (`0`).
+   - **Right after that**, return `table_base + root`. Don't call any other runtime export in between!
+     *(Once `init` finishes, root slot `r` becomes weak, so nothing keeps the form alive until the runtime gets your answer.)*
 
 ---
 
@@ -238,7 +197,7 @@ Do this only while no Scheme code is running:
 
 1. **Find out what you can skip** by calling `gch_unused_memory()` (see below).
 2. **Create the new instance** from the same `ragwort_wasm_gc.wasm`. Grow its memory to the size of the old one and copy the bytes over. Do **not** call `gc_init` — that would start over with an empty heap!
-3. **Give it a new, empty `env.table`** and your host imports, then link the support module at the **same** table slots as before.
+3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it. Link the support module at the **same** table slots as before.
 4. **Link every module that is still alive** at the **same** table slots as before. Call `init` again for each form whose root slot is not `0`, passing that same root slot.
 5. **Switch over** to the new instance and drop the old one.
 

@@ -229,9 +229,19 @@ impl Host<'_> {
         }
     }
 
+    /// Calls `export`, which may run compiled code, and pushes the value that it returns. The host functions that the code calls can tell from
+    /// [`State::runs`](crate::host::State::runs) that it runs.
+    pub fn call_running(&mut self, export: Export, args: &[u64]) -> Result<Slot, Fault> {
+        let outer = self.state.runs();
+        self.state.set_runs(outer + 1);
+        let result = self.base.call_push(export, args);
+        self.state.set_runs(outer);
+        result
+    }
+
     /// Calls `export`, which runs compiled code and returns a list of how that ended and the values. Leaves the list on the stack.
     fn run(&mut self, export: Export, args: &[u64]) -> Result<Resumed, Fault> {
-        let ended = self.base.call_push(export, args)?;
+        let ended = self.call_running(export, args)?;
         let ended = self.base.view_cells::<objects::Pair>(ended)?.ok_or(Fault::Malformed)?;
         let how = ended.head().word().bits();
         let values = ended.tail();

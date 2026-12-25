@@ -2,11 +2,13 @@
 //! section 4.19.
 //!
 //! An export holds the runtime while it runs, so compiled code that it ran could not call the runtime's exports. An export
-//! that calls procedures runs [`released`] instead: it keeps only the arena, in a mutation that it holds open, and the host
-//! runs each procedure through the import `ragwort.host_code`. The exports that the host and the procedure call meanwhile
-//! run nested in that mutation. A nested mutation never collects, so the values of the export stay where they are, and what
-//! needs the arena alone (a collection, `gc_init`, `gc_reset`) fails with [`ERR_BUSY`](crate::ERR_BUSY) until it
-//! returns.
+//! that calls procedures runs [`released`] instead: it keeps only the arena, in a mutation that it holds open. The exports that the
+//! procedure and the host functions in it call meanwhile run nested in that mutation. A nested mutation never collects, so the values of
+//! the export stay where they are, and what needs the arena alone (a collection, `gc_init`, `gc_reset`) fails with
+//! [`ERR_BUSY`](crate::ERR_BUSY) until it returns.
+//!
+//! Compiled code is in the runtime's own function table. The runtime enters it through the functions of the support module, and goes on with it after
+//! each pause (`run_code`). It needs the host only to link a form (`link`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -15,26 +17,25 @@ use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::pair::Pairs;
 pub use ragwort_compiler::Called;
 
-use ragwort_wasm_layout::{
-    HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
-    HOST_CODE_HOST_YIELDED, HOST_CODE_RETURNED, HOST_CODE_YIELDED,
+use ragwort_wasm_layout::{STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, Support};
+
+use crate::coroutines::records;
+use crate::{
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, RUNTIME, code, coroutines, last_error, report_u64,
+    set_last_error,
 };
 
-use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERROR_SENTINEL, RUNTIME, code, coroutines, last_error, report_u64, set_last_error};
-
 thread_local! {
-    /// Where the host writes the value that a call returned or raised.
-    static EXCHANGE: Cell<u64> = const { Cell::new(0) };
-    /// How many operations of `ragwort.host_code` are under way.
+    /// How many runs of compiled code and links of forms are under way.
     static RUNNING: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Returns whether an export runs compiled code through `ragwort.host_code`.
+/// Returns whether an export runs compiled code, or has the host link some.
 pub(crate) fn running() -> bool {
     RUNNING.get() > 0
 }
 
-/// How an operation of `ragwort.host_code` ended. The values are bits, as some of them outlive the mutation. A value is `VALUES`
+/// How a run of compiled code ended. The values are bits, as some of them outlive the mutation. A value is `VALUES`
 /// if there is not exactly one: then they lie above `sp`, and the next call into the runtime may overwrite them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
@@ -60,7 +61,7 @@ pub fn call<'gc>(_mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -
     if coroutine == ERROR_SENTINEL {
         return Err(last_error() as i32);
     }
-    called(host_code(HOST_CODE_RESUME, coroutine, args.to_bits())?)
+    called(run_code(Support::EnterResume, coroutine, args.to_bits())?)
 }
 
 /// Returns what a call that wants one value makes of `ended`: the first of several values, or `#<void>` if there is none. A
@@ -81,51 +82,108 @@ fn called<'gc>(ended: Ended) -> Result<Called<'gc>, i32> {
 /// Only code inside [`released`] may call it.
 pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -> Result<Called<'gc>, i32> {
     let body = link(program.to_bits(), module.to_bits())?;
-    called(host_code(HOST_CODE_CALL, body, Value::NULL.to_bits())?)
+    called(run_code(Support::EnterApply, body, Value::NULL.to_bits())?)
 }
 
 /// Links `program` with `module` and returns the closure of its body, which takes no arguments. From outside [`released`] this may
 /// collect, so the caller keeps what it needs in a root.
 pub(crate) fn link(program: u64, module: u64) -> Result<u64, i32> {
-    match host_code(HOST_CODE_LINK, program, module)? {
-        Ended::Returned(closure) => Ok(closure),
-        _ => Err(ERR_INVALID_ARG),
-    }
-}
-
-/// Runs operation `op` of `ragwort.host_code` with `(a, b)` and reads its value from `EXCHANGE`.
-fn host_code(op: u32, a: u64, b: u64) -> Result<Ended, i32> {
-    let exchange = EXCHANGE.with(|cell| cell.as_ptr() as usize as u32);
     RUNNING.set(RUNNING.get() + 1);
-    // These two run code on the running stack, so a yield there would leave this call. The others run code on another coroutine, or none.
-    let status = if matches!(op, HOST_CODE_CALL | HOST_CODE_CLOSE) {
-        let outer = coroutines::pin_running();
-        let status = crate::abi::host_code(op, a, b, exchange);
-        coroutines::pin(outer);
-        status
+    let body = crate::abi::host_link(program, module);
+    let closure = if body < 0 {
+        Err(body.saturating_neg())
     } else {
-        crate::abi::host_code(op, a, b, exchange)
+        body_closure(body as u32)
     };
     RUNNING.set(RUNNING.get() - 1);
-    let value = EXCHANGE.get();
-    if status < 0 {
-        return Err(-status);
+    closure
+}
+
+/// Returns a closure of the form body in slot `body` of the function table. Nothing else keeps the form alive, so this comes before
+/// any other call that may collect.
+fn body_closure(body: u32) -> Result<u64, i32> {
+    // The host's last export call recorded arguments that no longer matter.
+    crate::start_call();
+    let closure = crate::control::make_closure(body, 0, 0);
+    if closure == ERROR_SENTINEL {
+        return Err(last_error() as i32);
     }
-    match status as u32 {
-        HOST_CODE_RETURNED => Ok(Ended::Returned(value)),
-        HOST_CODE_RAISED => Ok(Ended::Raised(value)),
-        HOST_CODE_YIELDED => Ok(Ended::Yielded(value)),
-        HOST_CODE_HOST_YIELDED => Ok(Ended::HostYielded(value)),
-        _ => Err(ERR_INVALID_ARG),
+    Ok(closure)
+}
+
+/// Enters compiled code through the function `entry` of the support module with `(a, b)`, and runs it until it ends or yields. The code runs
+/// above the code that is already running, if any, and shares its work. Fails with [`ERR_OUT_OF_WORK`], [`ERR_OUT_OF_MEMORY`], or
+/// [`ERR_INVALID_ARG`] for any other fatal error.
+fn run_code(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
+    RUNNING.set(RUNNING.get() + 1);
+    // These two run code on the running stack, so a yield there would leave this call. The others run code on another coroutine.
+    let ended = if matches!(entry, Support::EnterApply | Support::EnterClose) {
+        let outer = coroutines::pin_running();
+        let ended = drive(entry, a, b);
+        coroutines::pin(outer);
+        ended
+    } else {
+        drive(entry, a, b)
+    };
+    RUNNING.set(RUNNING.get() - 1);
+    ended
+}
+
+/// Does the work of [`run_code`]: enters the code, and goes on with it after each pause.
+fn drive(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
+    let entry = records::support(entry)?;
+    let go_on = records::support(Support::ContinueRun)?;
+    coroutines::start_slice()?;
+    let mut result = enter(entry, a, b);
+    loop {
+        if result != ERROR_SENTINEL {
+            return Ok(Ended::Returned(result));
+        }
+        let fatal = match last_error() as i32 {
+            STATUS_RAISED => return Ok(Ended::Raised(coroutines::window_value())),
+            STATUS_YIELDED => return Ok(Ended::Yielded(coroutines::window_value())),
+            STATUS_HOST_YIELDED => return Ok(Ended::HostYielded(coroutines::window_value())),
+            STATUS_PAUSED => match coroutines::end_pause() {
+                Ok(()) => {
+                    result = enter(go_on, 0, 0);
+                    continue;
+                }
+                Err(status) => status,
+            },
+            status => status,
+        };
+        // The run stopped part way. What it left on the stack goes, and the coroutines that it entered are dead.
+        records::unwind_run();
+        return Err(match fatal {
+            ERR_OUT_OF_WORK | ERR_OUT_OF_MEMORY => fatal,
+            _ => ERR_INVALID_ARG,
+        });
     }
 }
 
-/// Runs operation `op` of `ragwort.host_code` from outside [`released`], so that the run may collect. Returns a
+/// Calls the function `(a: i64, b: i64) -> i64` in slot `slot` of the function table.
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+fn enter(slot: u32, a: u64, b: u64) -> u64 {
+    // SAFETY: a function pointer is a slot of the function table on wasm32. `slot` is not 0, as it is above the first slot of the support module. The engine
+    // checks at the call that the slot holds a function of this type, and traps otherwise.
+    let entry = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64) -> u64>(slot as usize) };
+    entry(a, b)
+}
+
+/// A native build has no compiled code.
+#[cfg(not(target_arch = "wasm32"))]
+fn enter(_slot: u32, _a: u64, _b: u64) -> u64 {
+    set_last_error(ERR_NOT_INITIALIZED);
+    ERROR_SENTINEL
+}
+
+/// Does the work of [`run_code`] from outside [`released`], so that the run may collect. Returns a
 /// list whose first item says how the run ended, and whose others are its values: `#t` if it returned them, `#nil` if it yielded
 /// them, `#none` if a host call in it yielded them to the host, and `#f` if it raised the first one. The second one is then the
 /// trace of the raise, or `#f` for an error object, which holds its own.
-fn run(op: u32, a: u64, b: u64) -> Result<u64, i32> {
-    let (how, value) = match host_code(op, a, b)? {
+fn run(entry: Support, a: u64, b: u64) -> Result<u64, i32> {
+    let (how, value) = match run_code(entry, a, b)? {
         Ended::Returned(value) => (Value::TRUE, value),
         Ended::Raised(raised) => return coroutines::records::listed_raise(raised),
         Ended::Yielded(value) => (Value::NIL, value),
@@ -134,7 +192,7 @@ fn run(op: u32, a: u64, b: u64) -> Result<u64, i32> {
     coroutines::records::listed_run(how, value)
 }
 
-/// Reports the result of an export that calls the host.
+/// Reports the result of an export that runs compiled code.
 fn report_run(made: Result<u64, i32>) -> u64 {
     if let Err(status) = made {
         set_last_error(status);
@@ -148,7 +206,7 @@ fn report_run(made: Result<u64, i32>) -> u64 {
 pub fn run_procedure(procedure: u64, arguments: u64) -> u64 {
     let ran = crate::begin_run([procedure, arguments]).and_then(|[procedure, arguments]| {
         coroutines::check_list(arguments)?;
-        run(HOST_CODE_CALL, procedure, arguments)
+        run(Support::EnterApply, procedure, arguments)
     });
     report_run(ran)
 }
@@ -159,7 +217,7 @@ pub fn run_procedure(procedure: u64, arguments: u64) -> u64 {
 pub fn run_coroutine(co: u64, values: u64) -> u64 {
     let ran = crate::begin_run([co, values]).and_then(|[co, values]| {
         coroutines::check_resume(co, values)?;
-        run(HOST_CODE_RESUME, co, values)
+        run(Support::EnterResume, co, values)
     });
     report_run(ran)
 }
@@ -170,7 +228,7 @@ pub fn run_coroutine(co: u64, values: u64) -> u64 {
 pub fn run_coroutine_error(co: u64, error: u64) -> u64 {
     let ran = crate::begin_run([co, error]).and_then(|[co, error]| {
         coroutines::check_coroutine(co)?;
-        run(HOST_CODE_RESUME_ERROR, co, error)
+        run(Support::EnterRaiseIn, co, error)
     });
     report_run(ran)
 }
@@ -181,7 +239,7 @@ pub fn run_coroutine_error(co: u64, error: u64) -> u64 {
 pub fn run_close(co: u64, renew: u64) -> u64 {
     let ran = crate::begin_run([co, renew]).and_then(|[co, renew]| {
         coroutines::check_close(co, renew)?;
-        run(HOST_CODE_CLOSE, co, renew)
+        run(Support::EnterClose, co, renew)
     });
     report_run(ran)
 }

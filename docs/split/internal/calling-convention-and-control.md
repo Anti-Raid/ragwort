@@ -79,7 +79,7 @@ Every function invoked via a closure or record lives in the shared `env.table` (
 4. **Control calls:**
    Runtime control exports (`gc_coroutine_resume`, `gc_coroutine_suspend`, `gc_coroutine_finish`, `gc_throw`, `gc_raise`, `gc_raise_again`, `gc_raise_fault`, `gc_jump`, `gc_coroutine_resume_error`, `gc_coroutine_close`, `gc_coroutine_finally`, `gc_coroutine_host_resume`, `gc_coroutine_host_resume_error`, `gc_coroutine_host_yield`, `gc_apply`) return either:
    - a non-negative record offset `R` (having updated `Window.frame` and placed the value to deliver in `Window.value`), which compiled code immediately returns into; or
-   - a negative fatal status, in which case compiled code returns `ERROR_SENTINEL` to the host (which then calls `gc_unwind_run`).
+   - a negative fatal status, in which case compiled code returns `ERROR_SENTINEL` to the runtime, which ends the run.
    *(Recoverable Scheme errors inside a control call — such as resuming a dead coroutine — are automatically converted into a raise, so the returned record is a guard handler.)*
 
 ### Delimiters
@@ -196,15 +196,15 @@ When a jump (a throw, raise, or coroutine close) moves from winder chain `A` to 
 Compiled code decrements the `u64` counter at `gc_work_addr()` by `work_per_fuel` (**1,024**) on each region entry and loop back-edge. If subtracting would drop below `Window.pause_at`:
 1. Compiled code writes a record holding its live region parameters,
 2. stores `STATUS_PAUSED` (`10`) in the last-error word, and
-3. returns `ERROR_SENTINEL` straight to the host.
+3. returns `ERROR_SENTINEL` straight to the runtime function that entered the code (`drive` in `calls.rs`).
 
-*(Allocating exports that notice the GC threshold has been reached also force a prompt pause by setting `Window.pause_at = pause_now`, i.e., `u64::MAX >> 1`. Calling `gc_maybe_collect()` clears `pause_now` back to `0`.)*
+*(Allocating exports that notice the GC threshold has been reached also force a prompt pause by setting `Window.pause_at = pause_now`, i.e., `u64::MAX >> 1`. The GC work at the pause clears `pause_now` back to `0`.)*
 
-To resume, the host calls the support module's `continue_run()`, which delivers `#<void>` into the paused record. To abort instead, the host calls `gc_unwind_run()`, which kills any coroutines entered during the run, pops everything down to the innermost `entry` record, and restores the outer `marks` and `winders`.
+The runtime then does the GC work that is due, sets the next pause point, and calls `ContinueRun`, which delivers `#<void>` into the paused record. If the budget is spent (`pause_at` was `0`) or another fatal status comes up, it ends the run instead: `unwind_run` kills any coroutines entered during the run, pops everything down to the innermost `entry` record, and restores the outer `marks` and `winders`.
 
-### The 12 Support Functions
+### The 17 Support Functions
 
-The support module fills slots `table_base + 0 .. table_base + 11` in `env.table` and calls `gc_set_support(table_base)` in its `init`:
+The support module fills slots `table_base + 0 .. table_base + 16` in `env.table` and calls `gc_set_support(table_base)` in its `init`:
 
 | Index (`support.<name>`) | Name | Role |
 | --- | --- | --- |
@@ -220,14 +220,13 @@ The support module fills slots `table_base + 0 .. table_base + 11` in `env.table
 | `9` | `NextForm` | Resume of a `form` record (`record.form_slots`): discards non-final form results, runs the next form in `record.form_rest`, or restores winders/delimiter and returns the final form's result. |
 | `10` | `Underflow` | Resume of a `link` record: calls `gc_underflow(record)` to copy back saved continuation records and delivers `val` into the restored top record. |
 | `11` | `RunForms` | Procedure `(this: i64) -> i64` used as the body of `gc_load_module`'s startup closure (1 upvalue: list of form closures); pushes a `form` record before each form. |
+| `12` | `EnterResume` | `(co, values_list)`: pushes a `HostEntry` record, spreads the list and calls `gc_coroutine_host_resume`. |
+| `13` | `EnterRaiseIn` | `(co, err)`: pushes a `HostEntry` record and calls `gc_coroutine_host_resume_error`. |
+| `14` | `EnterClose` | `(co, renew)`: pushes an `entry` record and calls `gc_coroutine_close`. |
+| `15` | `EnterApply` | `(proc, args_list)`: pushes an `entry` record + `apply` record. |
+| `16` | `ContinueRun` | Goes on after `STATUS_PAUSED`: returns `#<void>` into the paused record. |
 
-The support module also exports host-facing entry functions:
-- `enter_0` .. `enter_6(func_idx, this, args...) -> i64`: pushes an `entry` record (saving winders & delimiter, resetting marks & winders to `()`) and tail-calls `func_idx`.
-- `enter_apply(proc, args_list) -> i64`: pushes an `entry` record + `apply` record.
-- `enter_resume(co, val, values_list) -> i64`: pushes a `HostEntry` record and calls `gc_coroutine_host_resume` (unpacking `values_list` when `val == VALUES`).
-- `enter_raise_in(co, err) -> i64`: pushes a `HostEntry` record and calls `gc_coroutine_host_resume_error`.
-- `enter_close(co, renew) -> i64`: pushes an `entry` record and calls `gc_coroutine_close`.
-- `continue_run() -> i64`: resumes from a `STATUS_PAUSED` checkpoint.
+The last five are the ones the runtime itself calls, all as `(i64, i64) -> i64`. The entry record saves the winders and the delimiter, and resets marks and winders to `()`. The module's only export is `init`.
 
 ---
 
@@ -276,7 +275,7 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
   | Uncaught raise `v` | `'error`, `v` | Raises `v` |
   | `co/close` or `co/reset` | `'cancelled` | Returns `#<void>` or `co` (new body installed *before* finalizers run) |
 
-  If a finalizer raises, it replaces the outcome and skips remaining finalizers; a finalizer may yield if the caller's coroutine may. Closing a `CORO_WAITING` chain runs inner coroutines' `'cancelled` finalizers innermost-first. Finalizers do **not** run when a coroutine is garbage-collected or after `gc_unwind_run`.
+  If a finalizer raises, it replaces the outcome and skips remaining finalizers; a finalizer may yield if the caller's coroutine may. Closing a `CORO_WAITING` chain runs inner coroutines' `'cancelled` finalizers innermost-first. Finalizers do **not** run when a coroutine is garbage-collected or after a fatal status.
 - **Host-yield chaining (`HOST_YIELD` -> `CORO_WAITING`):**
   When a host function replies `HOST_YIELD`, compiled code calls `gc_coroutine_host_yield(HOST_YIELD)`. The runtime walks up the active resumer chain until it hits the first coroutine whose top record is a `HostEntry`, marks every coroutine along the way as `CORO_WAITING` (`6`, linked through `WasmCoroutine.waiting`), and rewrites that `HostEntry` record's resume to `HostYieldToHost`.
   - Scheme `co/resume` refuses `CORO_WAITING` (`not-pending`); `coroutine-state` reports `5` (`waiting`).

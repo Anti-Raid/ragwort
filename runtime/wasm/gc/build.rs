@@ -1,5 +1,5 @@
 //! Declares the most memory the wasm module may grow to, so that a runaway allocation traps inside the instance instead
-//! of growing toward the 4 GiB that wasm32 allows.
+//! of growing toward the 4 GiB that wasm32 allows. Exports the function table too, and lets it grow.
 
 use std::env;
 
@@ -25,6 +25,9 @@ fn main() {
     let most = (arena + heap).min(WASM32_MB);
     // Whole mebibytes are whole wasm pages, as the linker requires.
     println!("cargo:rustc-link-arg-cdylib=--max-memory={}", most << 20);
+    // Compiled code goes into the runtime's own table, so that the runtime can call it.
+    println!("cargo:rustc-link-arg-cdylib=--export-table");
+    println!("cargo:rustc-link-arg-cdylib=--growable-table");
     // The runtime limits what an arena charges for memory outside its pages by the heap that holds that memory.
     println!("cargo:rustc-env=RAGWORT_WASM_HEAP_BYTES={}", heap << 20);
 }

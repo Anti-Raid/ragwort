@@ -28,7 +28,7 @@ impl HostCallbacks<Wasmtime> for Echo {
         100 * index + 10 * base + count
     }
 
-    fn host_code(&self, _runtime: &mut <Wasmtime as Engine>::Cx<'_>, _op: u32, _a: u64, _b: u64, _exchange: u32) -> i32 {
+    fn host_link(&self, _runtime: &mut <Wasmtime as Engine>::Cx<'_>, _program: u64, _module: u64) -> i32 {
         -1
     }
 }
@@ -44,10 +44,15 @@ pub fn asset() -> Vec<u8> {
 /// Instantiates `runtime` with a host that has a typed import for each name and number of arguments of `typed`.
 pub fn instance(engine: &Wasmtime, runtime: &Module, typed: &[(&str, u32)]) -> WasmtimeInstance {
     let mut instance = engine.instantiate(runtime, Rc::new(Echo)).expect("the runtime is instantiated");
-    for (number, (name, arity)) in (0..).zip(typed) {
-        Wasmtime::define(&mut instance, name, *arity, number).expect("a new name");
-    }
+    define(&mut instance, typed);
     instance
+}
+
+/// Gives `instance` a typed import for each name and number of arguments of `typed`.
+pub fn define(instance: &mut WasmtimeInstance, typed: &[(&str, u32)]) {
+    for (number, (name, arity)) in (0..).zip(typed) {
+        Wasmtime::define(instance, name, *arity, number).expect("a new name");
+    }
 }
 
 /// Returns the store of `instance`, as a call from the host sees it.

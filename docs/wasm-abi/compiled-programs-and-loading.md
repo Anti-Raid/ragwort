@@ -53,7 +53,7 @@ Each region function reads the program vector from its root slot when it starts,
 
 **Pause points.** Each region charges its work when it starts, and a region with a loop charges at every iteration, at the loop's head. A charge that would leave less than `Window.pause_at` pauses as in 4.15: it writes a record of the region's parameters, whose resume function reloads them and goes on in the region. So a loop never runs a slice past its allowance, and its values move with the segment at a collection between runs. Running out of the whole allowance or of memory stays fatal.
 
-**Fuel.** Each charge is one unit of fuel, `PER_FUEL` (1024) units of work, as the VM charges one for a call or a jump. A charge never fails on its own: it pauses. So a host that set `pause_at` to `0` for the allowance's last slice treats a pause there as the allowance's end, unless `Window.pause_at` is `pause_now`. It calls `gc_unwind_run` and fails the run with `OutOfFuel`.
+**Fuel.** Each charge is one unit of fuel, `PER_FUEL` (1024) units of work, as the VM charges one for a call or a jump. A charge never fails on its own: it pauses. The runtime sets `pause_at` to `0` for the allowance's last slice, so a pause with a `pause_at` of `0` is the allowance's end, and the run fails with `ERR_OUT_OF_WORK`.
 
 **Collections during a run.** A collection during a run (4.2) does not see Wasm locals. So before a call that may collect, compiled code stores the values that are live after the call at `sp` and raises `Window.sp` past them. After the call it lowers `Window.sp` by as many slots, reading it again, as the call may have moved the segment. Nothing moves during a run, so the locals stay valid and are not read back. If the segment has no room, the code calls `gc_stack_grow` first; if that fails, it raises as a failed call would. Values that come from constants need no slot: they are immediates, or items of the program vector, which a root holds.
 
@@ -68,44 +68,36 @@ The code stores values only where a call may collect, and only on that call's pa
 
 A call stop stores nothing more: its record already holds the values live after it, and the host keeps the arguments of a host call (4.17). Exports that never collect, such as `gc_stack_grow`, `gc_capture`, `gc_set_mark`, `gc_call_target` and the reads, need nothing.
 
-Inline allocations bump the allocation window without asking the collector, so they can use up the allocation allowance before any call collects. An allocating export that finds the allowance used (`should_collect`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the host calls `gc_maybe_collect`. That sets a `pause_at` of `pause_now` back to `0`, and the host sets the next slice with `gc_set_pause`, as after every pause.
+Inline allocations bump the allocation window without asking the collector, so they can use up the allocation allowance before any call collects. An allocating export that finds the allowance used (`should_collect`) therefore sets `Window.pause_at` to `pause_now` (`u64::MAX >> 1`). The next charge then pauses, and the runtime collects and sets the next slice, as after every pause.
 
 The loader keeps what it holds between its export calls as any host does: the program vector in a root slot, and each value that it makes and still needs after a later allocating call on the current stack (4.4).
 
-**Loading** (`Loaded` in `ragwort-compiler`'s tests does each step with wasmtime; inside the runtime, `gc_load_module` (4.20) does them with the host's `ragwort.host_code` import):
+**Loading** (`Loaded` in `ragwort-compiler`'s tests does each step with wasmtime; inside the runtime, `gc_load_module` (4.20) does them with the host's `ragwort.host_link` import):
 
-1. Instantiate the module against the runtime's `gc` exports, the shared table and its own `env.table_base`, with `table_size` free slots from there. Keep the support module's instance (4.15).
+1. Instantiate the module against the runtime's `gc` exports, the shared table and its own `env.table_base`, with `table_size` free slots from there. The support module is there already (4.15).
 2. Make the module vector, `gc_make_vector(slots, UNDEFINED)` or a shared one, and store the values of variables that are already defined. `Compiled.slots` is one more than the highest variable that the code uses.
 3. Make the program vector, `gc_make_vector(program.constants + constants, #<void>)`, store it in a root slot `r` (4.11) that no other form uses, and store the module vector at `program.module`.
 4. Store constant `i` at `program.constants + i`.
 5. Call the module's `init(r)`. It returns `0` when the runtime's layout stamp differs from the one the module was compiled against, `2` when the runtime had no memory for the form's cells or for the form, `3` when root slot `r` holds no vector long enough for the code's items, and `1` after it has read the runtime's addresses and registered its sites (4.21) and its guards. The stamp check and the reads of the runtime's addresses are in one setup function per module, which the first form writes and every form's `init` calls first.
-6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, before any call that may move objects (4.1), since nothing else keeps the form (4.23). Enter it with `enter_0(table_base + root, closure)`, and drive the run as 4.15 says. A closure that the run returns is entered with its field `wasm_closure.func_idx` (4.14) and `enter_n`.
+6. Make a closure of the body, `gc_make_closure(table_base + root, 0, 0)`, before any call that may move objects (4.1), since nothing else keeps the form (4.23). A host runs it with `gc_run_procedure` (4.19), as any other procedure.
 
 **One module per file.** The forms of a file can share one module, so the engine compiles a file once, not once per form. A `codegen::Builder` takes the forms in order and writes each with its final indices: its functions, region types, globals and table slots come after those of the forms before it, and the imports are written once. The builder learns which intrinsics a module calls only as the forms arrive, and Wasm numbers imports before a module's own functions. So it keeps 96 function numbers for them, or as many as the first form needs if that is more, and `finish` gives the numbers that no import took to empty functions, which nothing calls. Nothing is linked afterwards and no Wasm is read back. Each form keeps its own functions, globals, program vector and cells. For form `k`, `Linked.forms[k]` gives its `slots`, `cells`, `table_size`, `root`, counted from the module's table base, and its `init<k>` export. Inside the runtime, the back end of a load adds each form to the builder of its open module (4.20). The module is instantiated once with `Linked.table_size` slots, then steps 2 to 5 run for each form with its own `init<k>`. The forms still compile one at a time through the shared passes and the code generator, and each still gets its own program vector and `init` call at load. A single form compiled alone is a builder with one form, exported as `init`.
 
 ### 4.19 Compiled code inside an export
 
-An export of the runtime holds the runtime while it runs, so compiled code that it ran could not call the runtime's exports. An export that runs compiled procedures, such as an expander that runs macro transformers, releases the runtime first: it keeps only the arena, in a mutation that it holds open, and asks the host to run each procedure through an import:
+An export of the runtime holds the runtime while it runs, so compiled code that it ran could not call the runtime's exports. An export that runs compiled procedures, such as an expander that runs macro transformers, releases the runtime first: it keeps only the arena, in a mutation that it holds open. Then it enters the code through the support module's functions in the table (4.15), and goes on with it after each pause until it ends or yields. The host takes no part in that. A run can be inside another one, when a host call starts it (4.9).
+
+A Wasm module cannot instantiate another one, so the runtime asks the host for that through its one import:
 
 | Import | Signature | Description |
 | --- | --- | --- |
-| `ragwort.host_code` | `(op: i32, a: i64, b: i64, exchange: i32) -> i32` | Does operation `op` (below) with `a` and `b`. Code that it runs, it runs until the code ends or yields. The host writes the value that the code returned, raised or yielded to the little-endian `u64` at address `exchange`, and returns `host_code.returned` (`0`), `host_code.raised` (`1`), `host_code.yielded` (`2`), or `host_code.host_yielded` (`3`) if a host call in it yielded to the host (4.9). A run can be inside another one, when a host call starts it (4.9). A failure returns a status negated: `ERR_OUT_OF_WORK` once the allowance is spent, and `ERR_INVALID_ARG` if `op` is unknown. |
+| `ragwort.host_link` | `(program: i64, module: i64) -> i32` | Links the form `program` of a load with the module `module` (4.20), and returns the table slot of the form's body. Runs no code of the form. A failure returns a status negated, such as `-ERR_OUT_OF_MEMORY`. |
 
-| `op` | What the host does |
-| --- | --- |
-| `host_code.resume` (0) | Resumes the coroutine `a`, new or suspended, with the items of the list `b`: `enter_resume(a, VALUES, b)`. |
-| `host_code.call` (1) | Calls the procedure `a` with the items of the list `b` on the running stack: `enter_apply(a, b)`. |
-| `host_code.link` (2) | Links the form `a` of a load with the module `b` (4.20), and gives the closure of the form's body as the returned value. Runs no code of the form. |
-| `host_code.close` (3) | Closes the coroutine `a`, or resets it to the procedure `b` unless that is `#f`: `enter_close(a, b)`. |
-| `host_code.resume_error` (4) | Resumes the coroutine `a` by raising `b` inside it: `enter_raise_in(a, b)`. |
-
-The host goes on with `continue_run` after each pause (4.15). If the code returned or yielded `VALUES`, the host writes `VALUES`, leaves the values where they are, from `sp` up, and calls no export before it returns. The runtime reads them there.
-
-To call a procedure from inside its mutation, the runtime makes a coroutine of it and asks for operation `0`. It takes the first value that the procedure returned, or `#<void>` if there is none. A procedure that yields there makes the call fail with `ERR_INVALID_ARG`. At a pause, the host calls `gc_maybe_collect` first: the collector's work that is due (a minor collection, a slice of a major cycle, or a full collection once the budget is due). It moves nothing here, keeps the stacks and the roots, and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as the `gc_run_*` exports below do; in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, so the values that the export holds stay where they are. What needs the arena alone (`gc_collect`, `gc_collect_minor`, `gc_collect_slice`, `gc_collect_evacuating`, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, the import gets the store from its caller, and links and calls code through it as the host does outside.
+To call a procedure from inside its mutation, the runtime makes a coroutine of it and resumes that. It takes the first value that the procedure returned, or `#<void>` if there is none. A procedure that yields there makes the call fail with `ERR_INVALID_ARG`. At a pause, the runtime does the collector's work that is due (a minor collection, a slice of a major cycle, or a full collection once the budget is due). It moves nothing here, keeps the stacks and the roots, and clears a pause that an allocation asked for. It collects only when the export runs the code from outside its mutation, as the `gc_run_*` exports below do; in a nested mutation it does nothing. The exports that the host calls meanwhile, and those that the procedure calls, run nested in the export's mutation. A nested mutation never collects, so the values that the export holds stay where they are. What needs the arena alone (`gc_collect`, `gc_collect_minor`, `gc_collect_slice`, `gc_collect_evacuating`, `gc_trim`, `gc_init`, `gc_reset`) fails with `ERR_BUSY` until the export returns. The host must not hold anything across the call that the nested exports could need: on wasmtime, an import gets the store from its caller, and links code through it as the host does outside.
 
 `gc_call` (5.14) is such an export. It is for hosts and tests: an expander inside the runtime runs its transformers the same way.
 
-**Running code from the host.** Four exports run code through operations `1`, `0`, `4` and `3`, for a host that calls no compiled code itself:
+**Running code from the host.** Four exports run code:
 
 - `gc_run_procedure(procedure, arguments)` calls `procedure` with the items of the list `arguments` on the running stack, the main one if no compiled code runs. Such code cannot yield. A value that is no procedure, or one that does not take that many arguments, raises.
 - `gc_run_coroutine(co, values)` resumes `co` with the items of the list `values`, or starts a new one with them as its arguments. It runs `co` until it yields or ends. A coroutine that cannot be resumed raises, as in `co/resume`. So does one that waits for the host inside another one that waits: the host resumes the outermost.
@@ -159,7 +151,7 @@ same way. A bit that names no option makes the load fail with `ERR_INVALID_ARG`.
 the layout stamp (4.6) covers them.
 
 It reads, expands and compiles the module into the runtime's own arena, then has the host link its top-level forms through
-`ragwort.host_code` (4.19). So the host must define that import. It runs no form: it returns a procedure that does (below), as Lua's
+`ragwort.host_link` (4.19). So the host must define that import. It runs no form: it returns a procedure that does (below), as Lua's
 `load` returns a chunk. The two parts follow different rules:
 
 - **Reading, expanding and compiling** run with the runtime released, as 4.19 says: the runtime is busy, and nothing collects. The
@@ -187,7 +179,7 @@ It returns:
 
 It fails with `ERR_TYPE` if `name` is not a string, `sources` is neither a string nor a proper list of pairs of strings, `libraries`
 is not a table or `#f`, or `implicit` is not a proper list of `Module`s or `#f`; with `ERR_OUT_OF_WORK` when the allowance runs out
-while reading, expanding or compiling, or when the host cancels a run of compile-time code at a pause (4.3); and with `ERR_OUT_OF_MEMORY` when the arena does or a form is
+while reading, expanding or compiling; and with `ERR_OUT_OF_MEMORY` when the arena does or a form is
 too large to compile.
 
 After `ERR_OUT_OF_MEMORY` the next run or load starts with a full collection (4.1). It frees what the failed load made, and the
@@ -229,7 +221,7 @@ vector `[bytes, table_size, link]`, the same for every form of the module. `byte
 `table_size` is the funcref-table slots of the whole module. `link` is `#f` until the host links the module, then the number that
 the host gave it. The runtime and the host keep these values as they are; nothing else reads them.
 
-The host links a form of a load for the `ragwort.host_code` operation `host_code.link` (4.19) in these steps:
+The host links a form of a load for `ragwort.host_link` (4.19) in these steps:
 
 1. `gc_program_code(program)` copies the form's code to the scratch buffer after a header of `program_code.bytes` bytes: four
    little-endian `u32` words, at the offsets `program_code.table_size` (the slots of the whole module), `program_code.root` (the
@@ -239,7 +231,7 @@ The host links a form of a load for the `ragwort.host_code` operation `host_code
 3. If the module is not linked, the host compiles the code, instantiates it at a free range of the table, gives the module a link
    number of its own (never `program_code.none`, and never one that a dead module had) and records it with `gc_program_linked(program, link)`. Otherwise it takes
    the instance that it keeps for that number.
-4. It calls the form's `init<k>` export, or `init`, with the program vector's root slot, and makes the closure of the form's body, `gc_make_closure(base + root, 0, 0)`, where `base` is the module's table base.
+4. It calls the form's `init<k>` export, or `init`, with the program vector's root slot, and returns the table slot of the form's body, `base + root`, where `base` is the module's table base. It calls no export in between: the runtime makes the closure of the body, and until then nothing keeps the form.
 
 ### 4.21 Source places: tracebacks, blame and `debug-info`
 

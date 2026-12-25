@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use ragwort_wasm_engine::layout::{
     ERROR_SENTINEL, FIXNUM_MASK, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT, INLINE_STRING_TAG, STATUS_BUSY, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
-    STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_COUNT, WINDOW_PAUSE_AT,
+    STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_COUNT,
 };
 use ragwort_wasm_engine::{Access, Export, Trap, TrapKind};
 
@@ -570,11 +570,6 @@ impl<'a> BaseHost<'a> {
     /// Sets the number of values that compiled code finds on top of the stack.
     pub fn set_value_count(&mut self, count: u32) -> Result<(), Fault> {
         self.write(self.addresses.stack_window + WINDOW_COUNT, &u64::from(count).to_le_bytes())
-    }
-
-    /// Sets the units of work left at which compiled code pauses. Unlike `gc_set_pause`, this keeps the last status.
-    pub fn set_pause_at(&mut self, work: u64) -> Result<(), Fault> {
-        self.write(self.addresses.stack_window + WINDOW_PAUSE_AT, &work.to_le_bytes())
     }
 
     /// Returns the parts of linear memory that the runtime reserved and never wrote, in ascending order. They are all zero, until the next

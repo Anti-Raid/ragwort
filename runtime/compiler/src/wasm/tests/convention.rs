@@ -1,18 +1,18 @@
 //! Runs hand-assembled modules that use the convention in wasmtime, against the runtime asset and the support module.
 
-use super::support::{SUPPORT_FUNCTIONS, SupportModule, enter_name};
+use super::support::{SUPPORT_FUNCTIONS, SupportModule};
 use super::*;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_layout::{
-    ARITY_REST, ContinuationKind, ERR_OUT_OF_WORK, INDEX_MASK, INDEX_SHIFT, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED,
-    WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_BASE, WINDOW_FRAME, WINDOW_SP, WINDOW_WINDERS,
+    ARITY_REST, ContinuationKind, ERR_OUT_OF_WORK, INDEX_MASK, INDEX_SHIFT, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support,
+    WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_BASE, WINDOW_FRAME, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_WINDERS,
 };
 use wasm_encoder::{CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module};
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
 
 
 /// The table base of the test module. The support module's functions sit below it.
-const TESTS_BASE: u32 = 16;
+const TESTS_BASE: u32 = 32;
 
 /// The key of the continuation marks that the tests set.
 const KEY: i64 = 2 * 31;
@@ -1057,6 +1057,7 @@ struct Linked {
     runtime: Instance,
     support: Instance,
     tests: Instance,
+    table: Table,
     memory: Memory,
     error_word: usize,
     window: usize,
@@ -1099,7 +1100,7 @@ impl Linked {
         let mut linker = Linker::new(&engine);
         linker.allow_shadowing(true);
         // These tests run no compiled code from inside the runtime.
-        linker.func_wrap("ragwort", "host_code", |_op: i32, _a: i64, _b: i64, _exchange: i32| -> i32 { -1 }).expect("the import");
+        linker.func_wrap("ragwort", "host_link", |_program: i64, _module: i64| -> i32 { -1 }).expect("the import");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, RUNTIME_MODULE, runtime).expect("the runtime links");
         let table_type = wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 128, None).expect("a table type");
@@ -1113,7 +1114,7 @@ impl Linked {
         linker.define(&store, TABLE_MODULE, "table_base", tests_base).expect("the base");
         let tests = linker.instantiate(&mut store, &test_module).expect("the test module links");
         let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
-        let mut linked = Linked { store, runtime, support, tests, memory, error_word: 0, window: 0 };
+        let mut linked = Linked { store, runtime, support, tests, table, memory, error_word: 0, window: 0 };
         const { assert!(SUPPORT_FUNCTIONS <= TESTS_BASE) };
         assert_eq!(linked.runtime_call("gc_init", &[Val::I32(256 << 20), Val::I32(8)]), 0);
         linked.error_word = linked.runtime_call("gc_last_error_addr", &[]) as usize;
@@ -1128,7 +1129,36 @@ impl Linked {
     /// Lets compiled code run one more slice before it pauses.
     fn next_slice(&mut self) {
         let left = self.runtime_call("gc_work_left", &[]) as u64;
-        assert_eq!(self.runtime_call("gc_set_pause", &[Val::I64(left.saturating_sub(SLICE) as i64)]), 0);
+        self.set_pause(left.saturating_sub(SLICE));
+    }
+
+    /// Makes compiled code pause at a charge that would leave less than `at` units of work.
+    fn set_pause(&mut self, at: u64) {
+        self.memory.write(&mut self.store, self.window + WINDOW_PAUSE_AT as usize, &at.to_le_bytes()).expect("the window");
+    }
+
+    /// Calls the function of the support module in slot `which` of the table with two values, as the runtime does.
+    fn support_call(&mut self, which: Support, a: i64, b: i64) -> i64 {
+        let slot = self.table.get(&mut self.store, which as u64).expect("a slot");
+        let entry = slot.unwrap_func().expect("a function").typed::<(i64, i64), i64>(&self.store).expect("an entry");
+        entry.call(&mut self.store, (a, b)).unwrap_or_else(|error| panic!("{which:?}: {error:?}"))
+    }
+
+    /// Enters `fun` with `arguments`, and returns how it ended or paused.
+    fn enter(&mut self, fun: Fun, arguments: &[i64]) -> i64 {
+        let index = Val::I32(fun.table_index() as i32);
+        let procedure = self.runtime_call("gc_make_closure", &[index, Val::I32(arguments.len() as i32), Val::I32(0)]);
+        // Making the list may collect, and only the stack keeps the values.
+        let sp = self.window_u32(WINDOW_SP);
+        let mut top = sp;
+        for value in [&[procedure], arguments].concat() {
+            self.memory.write(&mut self.store, top as usize, &value.to_le_bytes()).expect("the segment");
+            top += 8;
+        }
+        self.memory.write(&mut self.store, self.window + WINDOW_SP as usize, &top.to_le_bytes()).expect("the window");
+        let list = self.make_list(arguments);
+        self.memory.write(&mut self.store, self.window + WINDOW_SP as usize, &sp.to_le_bytes()).expect("the window");
+        self.support_call(Support::EnterApply, procedure, list)
     }
 
     fn instance(&self, which: Which) -> Instance {
@@ -1167,13 +1197,9 @@ impl Linked {
         self.memory.write(&mut self.store, address, &value.to_le_bytes()).expect("the root slot");
     }
 
-    /// Enters `fun` with `this` `#f` and `arguments`, and drives the run through its pauses. Returns the result.
+    /// Enters `fun` with `arguments`, and drives the run through its pauses. Returns the result.
     fn run(&mut self, fun: Fun, arguments: &[i64]) -> i64 {
-        let mut params = vec![Val::I32(fun.table_index() as i32), Val::I64(bits(Value::FALSE))];
-        for argument in arguments {
-            params.push(Val::I64(*argument));
-        }
-        let result = self.module_call(Which::Support, &enter_name(arguments.len()), &params);
+        let result = self.enter(fun, arguments);
         self.drive(result)
     }
 
@@ -1182,7 +1208,7 @@ impl Linked {
         let mut result = result;
         while result == SENTINEL && self.status() == STATUS_PAUSED {
             self.boundary();
-            result = self.module_call(Which::Support, "continue_run", &[]);
+            result = self.support_call(Support::ContinueRun, 0, 0);
         }
         result
     }
@@ -1327,11 +1353,7 @@ fn a_million_deep_continuation_calls_leave_the_wasm_stack_flat() {
 fn records_keep_their_values_through_a_collection_that_moves_them() {
     let mut linked = Linked::new();
     let depth = 200;
-    let result = linked.module_call(
-        Which::Support,
-        &enter_name(1),
-        &[Val::I32(Fun::Hold.table_index() as i32), Val::I64(bits(Value::FALSE)), Val::I64(fix(depth))],
-    );
+    let result = linked.enter(Fun::Hold, &[fix(depth)]);
     assert_eq!((result, linked.status()), (SENTINEL, STATUS_PAUSED));
     // The pause record is on top; below it, the deepest record holds a pair made in this step.
     let base = linked.window_u32(WINDOW_BASE) as usize;
@@ -1342,7 +1364,7 @@ fn records_keep_their_values_through_a_collection_that_moves_them() {
     let base = linked.window_u32(WINDOW_BASE) as usize;
     let after = linked.read_u64(base + parent + 8 * RECORD_HEADER_SLOTS as usize);
     assert_ne!(before, after, "the collection moved the pair");
-    let result = linked.module_call(Which::Support, "continue_run", &[]);
+    let result = linked.support_call(Support::ContinueRun, 0, 0);
     assert_eq!(linked.drive(result), fix(depth));
 }
 
@@ -1511,13 +1533,10 @@ fn a_continuation_from_another_coroutine_replaces_the_running_stack_up_to_its_ba
 }
 
 #[test]
-fn a_fatal_fault_ends_the_run_and_unwinding_lowers_the_stack() {
+fn a_fatal_fault_ends_the_run() {
     let mut linked = Linked::new();
-    let start = linked.sp();
     let result = linked.run(Fun::Fatal, &[]);
     assert_eq!((result, linked.status()), (SENTINEL, ERR_OUT_OF_WORK));
-    assert_eq!(linked.runtime_call("gc_unwind_run", &[]), 0);
-    assert_eq!(linked.sp(), start);
 }
 
 /// Runs `CONVENTION_BENCH="<case> <rounds>"` once, for instruction counts by two-run difference. Cases: `gen` (a generator
@@ -1534,7 +1553,7 @@ fn convention_bench() {
     let rounds: i64 = words.next().expect("a round count").parse().expect("a number");
     let mut linked = Linked::unmetered();
     // Pause only when the allowance runs out.
-    assert_eq!(linked.runtime_call("gc_set_pause", &[Val::I64(0)]), 0);
+    linked.set_pause(0);
     let started = std::time::Instant::now();
     if case == "gen" {
         let co = linked.coroutine(Fun::GenBody);

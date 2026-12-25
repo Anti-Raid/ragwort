@@ -2,7 +2,6 @@
 
 use ragwort_wasm_engine::layout::VALUE_VOID;
 
-use crate::host::base::records;
 use crate::host::support::Outcome;
 use crate::host::{MAX_NESTED_RUNS, Root};
 
@@ -102,12 +101,11 @@ fn load(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     }
 }
 
-/// `(pause-kept? f)`: whether the pause point of the run is the same after a run of `f`.
-fn pause_kept(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-    let before = host.base().view_record::<records::Window>()?.pause_at();
-    run_new(host, args)?;
-    let after = host.base().view_record::<records::Window>()?.pause_at();
-    Ok(Reply::Value(host.push_boolean(before == after)?))
+/// `(refuel fuel)`: sets the fuel that is left.
+fn refuel(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    let fuel = host.read_integer(args.at(0)?)?;
+    host.set_fuel(fuel as u64)?;
+    Ok(Reply::Value(host.push_void()?))
 }
 
 /// `(swallow f)`: runs `f` and hides every failure.
@@ -126,7 +124,7 @@ pub fn nested(functions: &mut HostFunctions) {
     functions.define("resume-error", Arity::Exactly(2), stack(resume_error));
     functions.define("reset", Arity::Exactly(1), stack(reset));
     functions.define("load", Arity::Exactly(2), stack(load));
-    functions.define("pause-kept?", Arity::Exactly(1), stack(pause_kept));
+    functions.define("refuel", Arity::Exactly(1), stack(refuel));
     functions.define("swallow", Arity::Exactly(1), stack(swallow));
 }
 
@@ -315,10 +313,28 @@ fn both_runs_collect() {
 }
 
 #[test]
-fn a_run_keeps_the_pause_point_of_the_outer_one() {
+fn a_run_goes_on_after_the_pauses_of_a_run_inside_it() {
     let mut loader = loader();
-    let source = "(define (count n) (if (= n 0) 'done (count (- n 1)))) (rg/host pause-kept? (lambda () (count 100000)))";
-    assert_eq!(loader.shows(source), "#t");
+    let count = "(define (count n) (if (= n 0) 'done (count (- n 1))))";
+    // Each run takes more than one slice of work, before and after the other one.
+    let source = format!(
+        "{count} (define (both n) (let* ((kept (list n)) (before (count 100000)) (ran (rg/host run-new count 100000)) (after (count 100000)))
+            (list kept before ran after)))
+        (rg/host run-new both 7)"
+    );
+    assert_eq!(loader.shows(&source), "(\"returned\" ((7) done (\"returned\" done) done))");
+}
+
+/// All runs spend the same fuel, so what a host function sets counts for the runs around it too.
+#[test]
+fn a_run_goes_on_with_the_fuel_that_a_function_sets() {
+    let mut loader = loader();
+    let count = "(define (count n) (if (= n 0) 'done (count (- n 1))))";
+    let again = "(define (again n) (if (= n 0) 'done (begin (rg/host refuel 150000) (count 100000) (again (- n 1)))))";
+    // Ten rounds take ten times the fuel that is ever there at once.
+    assert_eq!(loader.shows(&format!("{count} {again} (list (again 10) (rg/host run-new again 10))")), "(done (\"returned\" done))");
+    let source = format!("(require scheme) {count} (rg/host run-new (lambda () (rg/host refuel 50000))) (count 100000)");
+    assert_eq!(loader.load_with("main", &[("main", &source)], &[], 1 << 28).err(), Some(Fault::OutOfFuel));
 }
 
 /// The outer run ends too, whatever guards there are.
@@ -338,6 +354,17 @@ fn runs_share_the_limits() {
     let little = loader.work_after("(define (count n) (if (= n 0) 'done (count (- n 1)))) (rg/host run-new count 1)");
     let much = loader.work_after("(define (count n) (if (= n 0) 'done (count (- n 1)))) (rg/host run-new count 1000001)");
     assert!(little - much >= 1_000_000, "{little} {much}");
+}
+
+/// The run inside stops with thousands of calls under way. The outer one gets its stack back as it was, and the memory.
+#[test]
+fn a_run_goes_on_after_one_inside_it_ran_out_of_memory() {
+    let mut loader = loader();
+    let source = "(define (count n) (if (= n 0) 'done (count (- n 1))))
+        (define (deep n) (cons (make-vector 100 n) (deep (+ n 1))))
+        (define (outer n) (let ((kept (list n))) (rg/host swallow (lambda () (deep 0))) (list kept (count 100000))))
+        (list (outer 1) (outer 2))";
+    assert_eq!(loader.shows(source), "(((1) done) ((2) done))");
 }
 
 /// Runs of other coroutines leave nothing on the stack of the caller.

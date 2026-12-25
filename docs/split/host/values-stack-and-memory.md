@@ -15,7 +15,7 @@ Every Ragwort value — whether a number, boolean, string, list, table, closure,
 - **Other immediates:** Booleans (`#t`, `#f`), `()`, `#<void>`, `#nil`, `#none`, characters, inline flonums, and short inline strings (up to 7 UTF-8 bytes) also fit directly in 64 bits with distinct tags. Their exact bit constants live in `assets/ragwort_wasm_gc.layout.json` (see [Optional Direct-Memory Fast Paths](optional-fast-paths.md)).
 - **`ERROR_SENTINEL = 1` (`0x0000_0000_0000_0001`):** An impossible `Value` (object tag with word index `0`). Functions returning `-> u64` return `1` to signal an error.
 
-Every `u64` parameter in the ABI is a Ragwort `Value` *except* `gc_set_work(limit)` and `gc_set_pause(at)`, which take plain `u64` counts.
+Every `u64` parameter in the ABI is a Ragwort `Value` *except* `gc_set_work(limit)`, which takes a plain `u64` count.
 
 ---
 
@@ -51,7 +51,7 @@ Every runtime export resets the little-endian `i32` at `gc_last_error_addr()` to
 | `ERR_NOT_FOUND` | `7` | Key not found (e.g., `gc_table_get`, `gc_host_clash`). |
 | `ERR_OUT_OF_WORK` | `8` | Shared work/fuel allowance ran out. |
 | *(reserved)* | `9` | Internal use only; never returned by the ABI. |
-| `STATUS_PAUSED` | `10` | Compiled code paused at a work checkpoint (seen in last-error word with `ERROR_SENTINEL` from `enter_*` / `continue_run`). |
+| `STATUS_PAUSED` | `10` | Compiled code paused at a work checkpoint. The runtime handles this itself, so your host never sees it. |
 | `STATUS_RAISED` | `11` | Compiled code raised an uncaught exception (value is in `Window.value`). |
 | `STATUS_YIELDED` | `12` | A coroutine yielded to the host via `co/yield` (value or `VALUES` in `Window.value`). |
 | `STATUS_HOST_YIELDED` | `13` | A host call yielded to the host via `HOST_YIELD` (value or `VALUES` in `Window.value`). |
@@ -72,7 +72,7 @@ As a host, these are the fields of `Window` you interact with (all little-endian
 | `+8` | `sp` | `u32` | Current stack-top byte address (`base <= sp <= end`, always a multiple of 8). Everything in `[base, sp)` is rooted by the GC. |
 | `+32` | `count` | `u64` | Number of values on the stack for multiple return values (`VALUES`), `HOST_TAIL_CALL`, or `HOST_YIELD` / `HOST_CO_YIELD`. |
 | `+40` | `value` | `u64` | Value delivered on uncaught raise (`STATUS_RAISED`) or yield (`STATUS_YIELDED` / `STATUS_HOST_YIELDED`). |
-| `+48` | `pause_at` | `u64` | Work threshold at which compiled code pauses (also writable via `gc_set_pause`). |
+| `+48` | `pause_at` | `u64` | Work threshold at which compiled code pauses (managed by the runtime). |
 
 *(Other fields — `frame`, `marks`, `winders`, `delimiter` — belong to compiled code; see the [Internal ABI](../internal/calling-convention-and-control.md#1-the-stack-window).)*
 
@@ -90,19 +90,17 @@ Just like Lua's C API stack, the host holds temporary heap objects right on top 
 3. **To drop values:**
    - Lower `Window.sp` by `8 * n` bytes (last-in, first-out).
 
-### Rules Around Runs, Host Calls, and Pauses
+### Rules Around Runs and Host Calls
 
 - **Inside a host call (`ragwort.host_call` / `ragwort.host/<name>`):**
   Keep your temporary values above the `sp` that compiled code left, and lower `sp` back before returning — except when returning `HOST_TAIL_CALL`, `HOST_YIELD`, or `HOST_CO_YIELD`, which intentionally leave their arguments/yielded values on the stack (see [Host Functions & Externals](host-functions-and-externals.md)).
 - **Across a run (`gc_run_*`):**
   A new run pushes its own frames *above* whatever values your host already had on the stack. Continuations (`call/cc`) stop at the run's entry record, so Scheme code can never capture or overwrite your host values. When the run finishes, its frames are gone and your host values are right back on top.
-- **At a pause (`STATUS_PAUSED`):**
-  A paused run still has its live frames sitting on the stack. If your host pushes any temporary values while handling a pause, **drop them before calling `continue_run()`**, or the resumed run will overwrite them. (Values you held *before* the run started are safely underneath the run's frames and stay untouched.)
 
 ### Optional Stack Optimizations
 
 - **Lazy writes (inside host calls only):** Since GC only runs during export calls, a host call can buffer its temporary values in host memory and flush them to `[sp, ...)` right before calling an export. If a host call never calls any runtime export, it writes nothing to the stack. *(Outside a host call, write values to the stack immediately so compiled code sees the updated `sp`.)*
-- **Lazy drops:** Leaving dead values below `sp` for a short time is harmless (they just stay alive a little longer). A host can track pending drops with a counter and only lower `Window.sp` right before reusing those slots, returning from a host call, starting a run, or returning from `ragwort.host_code`.
+- **Lazy drops:** Leaving dead values below `sp` for a short time is harmless (they just stay alive a little longer). A host can track pending drops with a counter and only lower `Window.sp` right before reusing those slots, returning from a host call, starting a run, or returning from `ragwort.host_link`.
 
 ---
 

@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-use ragwort_wasm_engine::layout::SUPPORT_COUNT;
 
 use crate::host::base::{BaseHost, RootSlot, records};
 use crate::host::{Fault, Root, Roots};
@@ -124,10 +123,10 @@ pub struct LinkedModules {
 }
 
 impl Default for LinkedModules {
-    /// Creates the list of a runtime that has linked its support module only.
+    /// Creates the list of a runtime that has linked nothing.
     fn default() -> Self {
         Self {
-            slots: RefCell::new(FreeSlots::new(SUPPORT_COUNT)),
+            slots: RefCell::new(FreeSlots::new(0)),
             known: RefCell::new(BTreeMap::new()),
             next_link: Cell::new(0),
             collections: Cell::new(0),
@@ -155,6 +154,11 @@ impl LinkedModules {
     /// Returns the first table slot of module `link`.
     pub fn base(&self, link: u32) -> Result<u32, Fault> {
         self.known.borrow().get(&link).map(|module| module.base).ok_or(Fault::Malformed)
+    }
+
+    /// Leaves the table slots below `first` to the runtime's own functions. Must be called before any slot is taken.
+    pub fn start_at(&self, first: u32) {
+        *self.slots.borrow_mut() = FreeSlots::new(first);
     }
 
     /// Takes `size` table slots that follow each other for a module, and returns the first one.

@@ -22,15 +22,20 @@ pub fn runtime(heap: u32) -> Runtime<Wasmtime> {
     start(heap, &[]).expect("the runtime starts")
 }
 
-/// As [`runtime`], with the host functions that `tables` define.
-pub fn start(heap: u32, tables: &[fn(&mut HostFunctions)]) -> Result<Runtime<Wasmtime>, EngineError> {
+/// Returns the engine that the tests share, and the runtime that it compiled.
+pub fn shared() -> &'static (Wasmtime, Module) {
     static SHARED: OnceLock<(Wasmtime, Module)> = OnceLock::new();
-    let (engine, module) = SHARED.get_or_init(|| {
+    SHARED.get_or_init(|| {
         let bytes = asset();
         let engine = Wasmtime::new().expect("the engine starts");
         let module = engine.load(&bytes).expect("the runtime compiles");
         (engine, module)
-    });
+    })
+}
+
+/// As [`runtime`], with the host functions that `tables` define.
+pub fn start(heap: u32, tables: &[fn(&mut HostFunctions)]) -> Result<Runtime<Wasmtime>, EngineError> {
+    let (engine, module) = shared();
     let mut functions = HostFunctions::new();
     for define in tables {
         define(&mut functions);

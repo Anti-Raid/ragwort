@@ -74,8 +74,8 @@ fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
         assert_eq!(gc_init(2 << 20, 4), -ERR_BUSY);
         gc_reset();
         assert_eq!(crate::last_error(), ERR_BUSY as u32);
-        // A native build has no host to run a procedure.
-        assert_eq!(crate::calls::call(mc, Value::fixnum(0).expect("a fixnum"), Value::NULL), Err(ERR_NOT_INITIALIZED));
+        // A native build has no compiled code, so the run fails.
+        assert_eq!(crate::calls::call(mc, Value::fixnum(0).expect("a fixnum"), Value::NULL), Err(ERR_INVALID_ARG));
         Ok(pair)
     });
     let Ok(pair) = kept else { panic!("the released mutation failed") };

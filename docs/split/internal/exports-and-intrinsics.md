@@ -21,6 +21,7 @@ This page lists:
 | `gc_table_set_hinted` | `(cell: u32) -> u64` | Pops `(table, key, value)` from the stack, performs `table-set!`, updates hint cell `cell`, and returns `#<void>` (`ERR_INVALID_ARG` without popping if `cell` is invalid). |
 | `gc_box_get` | `(b: u64) -> u64` | Reads the value inside mutable box `b`. |
 | `gc_box_set` | `(b: u64, val: u64) -> i32` | Overwrites the value inside mutable box `b`. |
+| `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | Allocates a `WasmClosure` for table index `func_idx` with encoded `arity` and `upvalues` `NULL`-initialized slots. |
 | `gc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | Allocates a `WasmCaseClosure` for `clauses` rooted at form `table_base` with `upvalues` `NULL`-initialized slots. |
 | `gc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | Stores `val` into upvalue `index` of a `WasmClosure` or `WasmCaseClosure`. |
 
@@ -57,8 +58,8 @@ This page lists:
 | `gc_coroutine_resume_error` | `(co: u64, err: u64) -> i32` | Switches onto pending coroutine `co` and raises `err` inside it. |
 | `gc_coroutine_close` | `(co: u64, renew: u64) -> i32` | Closes `co` (`renew == #f`) or resets it to procedure `renew`, unwinding `after` winders and running finalizers. |
 | `gc_coroutine_finally` | `(co: u64, finalizer: u64) -> i32` | Registers a `co/finally` procedure on `co`. |
-| `gc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | Support `enter_resume` helper: enters `CORO_NEW`, `CORO_SUSPENDED`, or an outermost `CORO_WAITING` chain. |
-| `gc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | Support `enter_raise_in` helper: enters `co` (including `CORO_WAITING`) and raises `err`. |
+| `gc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | Support `EnterResume` helper: enters `CORO_NEW`, `CORO_SUSPENDED`, or an outermost `CORO_WAITING` chain. |
+| `gc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | Support `EnterRaiseIn` helper: enters `co` (including `CORO_WAITING`) and raises `err`. |
 | `gc_coroutine_host_yield` | `(status: i32) -> i32` | Handles `HOST_YIELD` (parks chain in `CORO_WAITING` via `HostYieldToHost`) and `HOST_CO_YIELD` (suspends like `co/yield`). |
 | `gc_coroutine_suspend` | `(val: u64) -> i32` | Suspends the running coroutine and delivers `val` to its resumer (rewriting `HostEntry` to `YieldToHost`). |
 | `gc_coroutine_finish` | `(val: u64) -> i32` | Marks the running coroutine `CORO_DEAD`, runs finalizers, and delivers `val` to its resumer. |

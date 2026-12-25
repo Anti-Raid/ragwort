@@ -859,9 +859,8 @@ pub fn collect_minor() -> i32 {
 /// Does the collector's work that is due: a minor collection, a slice of a major cycle, or a full collection once the budget is
 /// due. Clears a pause that an allocation asked for.
 ///
-/// Objects may move, unless an export runs compiled code through `ragwort.host_code`: the export and the code hold raw values, so
-/// nothing moves then. The exports that run code do this work themselves when they start, so a host calls this
-/// only at a pause.
+/// Objects may move, unless an export runs compiled code: the export and the code hold raw values, so
+/// nothing moves then. The exports that run code do this work themselves when they start and at each pause.
 pub fn maybe_collect() -> i32 {
     with_arena_mut(-ERR_NOT_INITIALIZED, |rt| {
         let collected = if rt.busy() {

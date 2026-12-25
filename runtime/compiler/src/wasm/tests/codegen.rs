@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
-use crate::wasm::support::{SUPPORT_FUNCTIONS, SupportModule, enter_name};
+use crate::wasm::support::{SUPPORT_FUNCTIONS, SupportModule};
 use crate::wasm::{RUNTIME_MODULE, TABLE_MODULE};
 use crate::passes::CompilerOptions;
 use crate::compiler::NoRuntime;
@@ -18,8 +18,8 @@ use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbol;
 use ragwort_wasm_layout::{
-    INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, VECTOR, WASM_CLAUSES, WASM_CLOSURE,
-    WASM_CLOSURE_FUNC, WINDOW_SP, WINDOW_VALUE,
+    INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support, VECTOR, WASM_CLAUSES,
+    WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE,
 };
 use ragwort_common_types::syntax::SyntaxSpan;
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
@@ -142,6 +142,7 @@ struct Loaded {
     runtime: Instance,
     support: Instance,
     compiled: Instance,
+    table: Table,
     memory: Memory,
     error_word: usize,
     window: usize,
@@ -256,7 +257,7 @@ impl Loaded {
         let mut linker = Linker::new(engine);
         linker.allow_shadowing(true);
         // These tests run no compiled code from inside the runtime.
-        linker.func_wrap("ragwort", "host_code", |_op: i32, _a: i64, _b: i64, _exchange: i32| -> i32 { -1 }).expect("the import");
+        linker.func_wrap("ragwort", "host_link", |_program: i64, _module: i64| -> i32 { -1 }).expect("the import");
         linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import");
         let runtime = linker.instantiate(&mut store, &shared.runtime).expect("the runtime instantiates");
         linker.instance(&mut store, RUNTIME_MODULE, runtime).expect("the runtime links");
@@ -305,6 +306,7 @@ impl Loaded {
             runtime,
             support,
             compiled: compiled_instance,
+            table,
             memory,
             error_word: 0,
             window: 0,
@@ -362,17 +364,19 @@ impl Loaded {
         result
     }
 
-    /// Pushes `args` on the running segment, which must have room for them.
-    fn push(&mut self, args: &[i64]) {
+    /// Pushes `args` on the running segment, which must have room for them. Returns the `sp` from before.
+    fn push(&mut self, args: &[i64]) -> u32 {
         let sp_address = self.window + WINDOW_SP as usize;
         let mut word = [0; 4];
         self.memory.read(&self.store, sp_address, &mut word).expect("the window");
-        let mut sp = u32::from_le_bytes(word);
+        let before = u32::from_le_bytes(word);
+        let mut sp = before;
         for arg in args {
             self.memory.write(&mut self.store, sp as usize, &arg.to_le_bytes()).expect("the segment");
             sp += 8;
         }
         self.memory.write(&mut self.store, sp_address, &sp.to_le_bytes()).expect("the window");
+        before
     }
 
     /// Returns the address of the word `offset` bytes past the header of `object`.
@@ -512,7 +516,8 @@ impl Loaded {
 
     fn next_slice(&mut self) {
         let left = self.call(Which::Runtime, "gc_work_left", &[]) as u64;
-        assert_eq!(self.call(Which::Runtime, "gc_set_pause", &[Val::I64(left.saturating_sub(self.slice) as i64)]), 0);
+        let at = left.saturating_sub(self.slice);
+        self.memory.write(&mut self.store, self.window + WINDOW_PAUSE_AT as usize, &at.to_le_bytes()).expect("the window");
     }
 
     fn status(&self) -> i32 {
@@ -525,22 +530,28 @@ impl Loaded {
     fn run_root(&mut self) -> (i64, u32) {
         let index = self.table_base + self.root;
         let this = self.call(Which::Runtime, "gc_make_closure", &[Val::I32(index as i32), Val::I32(0), Val::I32(0)]);
-        let result = self.call(Which::Support, &enter_name(0), &[Val::I32(index as i32), Val::I64(this)]);
-        self.drive(result)
+        self.run_closure(this, &[])
     }
 
     /// Runs the closure `procedure` of the compiled module with `args`, through its pauses.
     fn run_closure(&mut self, procedure: i64, args: &[i64]) -> (i64, u32) {
-        let address = self.word_address(procedure, WASM_CLOSURE.field_offset(WASM_CLOSURE_FUNC));
-        let mut word = [0; 8];
-        self.memory.read(&self.store, address, &mut word).expect("the closure");
-        let index = u64::from_le_bytes(word);
-        let mut params = vec![Val::I32(index as i32), Val::I64(procedure)];
-        for arg in args {
-            params.push(Val::I64(*arg));
+        // Making the list may collect, and only the stack keeps the values.
+        let sp = self.push(&[procedure]);
+        self.push(args);
+        let mut list = bits(Value::NULL);
+        for arg in args.iter().rev() {
+            list = self.call(Which::Runtime, "gc_cons", &[Val::I64(*arg), Val::I64(list)]);
         }
-        let result = self.call(Which::Support, &enter_name(args.len()), &params);
+        self.memory.write(&mut self.store, self.window + WINDOW_SP as usize, &sp.to_le_bytes()).expect("the window");
+        let result = self.support_call(Support::EnterApply, procedure, list);
         self.drive(result)
+    }
+
+    /// Calls the function of the support module in slot `which` of the table with two values, as the runtime does.
+    fn support_call(&mut self, which: Support, a: i64, b: i64) -> i64 {
+        let slot = self.table.get(&mut self.store, which as u64).expect("a slot");
+        let entry = slot.unwrap_func().expect("a function").typed::<(i64, i64), i64>(&self.store).expect("an entry");
+        entry.call(&mut self.store, (a, b)).unwrap_or_else(|error| panic!("{which:?}: {error:?}"))
     }
 
     fn drive(&mut self, result: i64) -> (i64, u32) {
@@ -550,7 +561,7 @@ impl Loaded {
             pauses += 1;
             assert_eq!(self.call(Which::Runtime, "gc_collect_evacuating", &[]), 0);
             self.next_slice();
-            result = self.call(Which::Support, "continue_run", &[]);
+            result = self.support_call(Support::ContinueRun, 0, 0);
         }
         (result, pauses)
     }

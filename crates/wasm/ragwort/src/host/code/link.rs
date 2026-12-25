@@ -1,13 +1,12 @@
 //! Linking the modules that the runtime makes. See `docs/wasm-abi/compiled-programs-and-loading.md`, sections 4.18 and 4.20.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
 use ragwort_wasm_engine::layout::{
-    PROGRAM_CODE_BYTES, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE,
-    SUPPORT_COUNT,
+    PROGRAM_CODE_BYTES, PROGRAM_CODE_INIT, PROGRAM_CODE_LINK, PROGRAM_CODE_NONE, PROGRAM_CODE_ROOT, PROGRAM_CODE_TABLE_SIZE, SUPPORT_COUNT,
 };
 use ragwort_wasm_engine::{Engine, EngineError};
 
@@ -17,8 +16,8 @@ use crate::host::{Fault, Host, State};
 
 /// Links the modules that a runtime makes into it. [`State::linked`] lists them.
 pub struct Linker<E: Engine> {
-    /// The support module, which every run enters through.
-    support: RefCell<Option<Rc<E::Code>>>,
+    /// The first table slot of the support module.
+    support: Cell<u32>,
     /// The code of the linked modules, by link number.
     code: RefCell<BTreeMap<u32, LinkedCode<E>>>,
 }
@@ -31,24 +30,21 @@ struct LinkedCode<E: Engine> {
 impl<E: Engine> Linker<E> {
     /// Creates a linker that has linked no code.
     pub fn new() -> Self {
-        Self { support: RefCell::new(None), code: RefCell::new(BTreeMap::new()) }
+        Self { support: Cell::new(0), code: RefCell::new(BTreeMap::new()) }
     }
 
-    /// Returns the support module, and links it first if no code has run yet.
-    pub fn support(&self, runtime: &mut E::Cx<'_>, addresses: Addresses) -> Result<Rc<E::Code>, Fault> {
-        if let Some(support) = &*self.support.borrow() {
-            return Ok(Rc::clone(support));
-        }
+    /// Links the support module, which the runtime runs code through, to the [`SUPPORT_COUNT`] table slots from `base`.
+    pub fn support(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, base: u32) -> Result<(), Fault> {
         let mut host = BaseHost::new(runtime, &addresses);
         let start = host.call(Export::SupportModule, &[])? as u32;
         let len = host.call(Export::SupportModuleLen, &[])? as u32;
         let bytes = host.view()?.from(u64::from(start))?.get(..len as usize).ok_or(Fault::Malformed)?.to_vec();
-        let support = Self::instantiate(runtime, &bytes, 0, SUPPORT_COUNT)?.instance;
+        let support = Self::instantiate(runtime, &bytes, base, SUPPORT_COUNT)?.instance;
         if E::call_code(runtime, &support, "init", &[]).map_err(BaseHost::trapped)? as i64 != 1 {
             return Err(Fault::Malformed);
         }
-        *self.support.borrow_mut() = Some(Rc::clone(&support));
-        Ok(support)
+        self.support.set(base);
+        Ok(())
     }
 
     /// Links `program` with the module `module`, and returns the table slot of its body. `state` must be the one of `runtime`.
@@ -135,7 +131,7 @@ impl<E: Engine> Linker<E> {
     /// the table slots that it has. If that fails, this linker goes on with the runtime that it had.
     pub fn relink(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, state: &State) -> Result<(), Fault> {
         let copy = Self::new();
-        copy.support(runtime, addresses)?;
+        copy.support(runtime, addresses, self.support.get())?;
         let mut instances = Vec::new();
         for link in state.linked().numbers() {
             let module = state.linked().get(link)?;
@@ -149,7 +145,6 @@ impl<E: Engine> Linker<E> {
             }
             instances.push((link, instance));
         }
-        *self.support.borrow_mut() = copy.support.take();
         for (link, instance) in instances {
             if let Some(code) = self.code.borrow_mut().get_mut(&link) {
                 code.instance = instance;

@@ -1,5 +1,5 @@
 //! In-runtime Scheme expansion and compilation: expands and compiles modules inside the Wasm GC arena, running
-//! phase-1 compile-time code and macro transformers through [`crate::calls`] (`ragwort.host_code`).
+//! phase-1 compile-time code and macro transformers through [`crate::calls`].
 
 use std::cell::Cell;
 
@@ -275,8 +275,8 @@ impl Drop for ReleaseOpen<'_, '_> {
     }
 }
 
-/// The compiler's access to this runtime. It runs compile-time thunks (`ProgramValue` via `host_code(LOAD)`) and macro
-/// transformers (closures via `host_code(ENTER)`).
+/// The compiler's access to this runtime. It runs compile-time thunks (`ProgramValue` via `load`) and macro
+/// transformers (closures via `call`).
 struct Access;
 
 impl Access {

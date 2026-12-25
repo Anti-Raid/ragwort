@@ -1,31 +1,25 @@
-//! The functions that a runtime imports from its host, so that code inside the runtime can run compiled code. See
-//! `docs/wasm-abi/compiled-programs-and-loading.md`, sections 4.18 to 4.20.
+//! The functions that a runtime imports from its host. See `docs/wasm-abi/compiled-programs-and-loading.md`, sections 4.18 to 4.20.
 //!
-//! The host compiles no ragwort code itself. Every module that it links comes from the runtime.
+//! The host compiles no ragwort code itself. Every module that it links comes from the runtime, which also runs them.
 //!
 //! - [`Linker`] links the modules that the runtime makes.
-//! - [`Run`] runs linked code until it ends or yields.
 //! - [`Caller`] runs a host function that linked code calls.
 
 use std::cell::OnceCell;
 
 use ragwort_wasm_engine::layout::{
-    HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
-    HOST_CODE_HOST_YIELDED, HOST_CODE_RETURNED, HOST_CODE_YIELDED, HOST_STATUS_FAULT, STATUS_INVALID_ARG, STATUS_NOT_INITIALIZED,
-    STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK, VALUE_VALUES,
+    HOST_STATUS_FAULT, STATUS_INVALID_ARG, STATUS_NOT_INITIALIZED, STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK, SUPPORT_COUNT,
 };
-use ragwort_wasm_engine::{Access, Engine, HostCallbacks};
+use ragwort_wasm_engine::{Engine, HostCallbacks};
 
-use crate::host::base::{Addresses, BaseHost, Export, RootSlot, Slot, records};
+use crate::host::base::{Addresses, BaseHost, RootSlot, Slot};
 use crate::host::{Args, Fault, HostFunctions, State};
 
 pub mod call;
 pub mod link;
-pub mod run;
 
 use call::Caller;
 use link::Linker;
-use run::{Ended, Run};
 
 /// The compiled code of one runtime, and the functions that the runtime imports from the host.
 pub struct Code<E: Engine> {
@@ -45,7 +39,10 @@ impl<E: Engine> Code<E> {
     /// Sets the addresses of the runtime, and links its support module. Must be called after `gc_init`, before the runtime loads
     /// anything.
     pub fn start(&self, runtime: &mut E::Cx<'_>, addresses: Addresses) -> Result<(), Fault> {
-        self.linker.support(runtime, addresses)?;
+        let own = E::table_size(runtime).map_err(|_| Fault::Malformed)?;
+        self.state.linked().start_at(own);
+        let base = self.state.linked().take_slots(SUPPORT_COUNT)?;
+        self.linker.support(runtime, addresses, base)?;
         let _ = self.addresses.set(addresses);
         Ok(())
     }
@@ -72,20 +69,6 @@ impl<E: Engine> Code<E> {
         &self.linker
     }
 
-    /// Runs operation `op` of `ragwort.host_code`, and returns how the code ended.
-    fn operate(&self, runtime: &mut E::Cx<'_>, op: u32, a: u64, b: u64) -> Result<Ended, i32> {
-        let addresses = *self.addresses.get().ok_or(STATUS_NOT_INITIALIZED)?;
-        let ended = match op {
-            HOST_CODE_RESUME => self.run(runtime, addresses, "enter_resume", &[a, VALUE_VALUES, b]),
-            HOST_CODE_CALL => self.run(runtime, addresses, "enter_apply", &[a, b]),
-            HOST_CODE_LINK => self.link(runtime, addresses, a, b),
-            HOST_CODE_RESUME_ERROR => self.run(runtime, addresses, "enter_raise_in", &[a, b]),
-            HOST_CODE_CLOSE => self.run(runtime, addresses, "enter_close", &[a, b]),
-            _ => Err(Fault::Malformed),
-        };
-        ended.map_err(Self::status)
-    }
-
     /// Returns the runtime's status for `fault`.
     fn status(fault: Fault) -> i32 {
         match fault {
@@ -95,30 +78,11 @@ impl<E: Engine> Code<E> {
         }
     }
 
-    /// Calls the function `entry` of the support module with `args`, and runs until the code ends or yields. The code runs above the
-    /// code that is already running, if any, and shares its allowance.
-    fn run(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, entry: &str, args: &[u64]) -> Result<Ended, Fault> {
-        let support = self.linker.support(runtime, addresses)?;
-        let outer = self.state.runs();
-        let pause_at = BaseHost::new(runtime, &addresses).view_record::<records::Window>()?.pause_at();
-        self.state.set_runs(outer + 1);
-        let ended = Run::<E>::new(runtime, addresses, &support).finish(entry, args);
-        self.state.set_runs(outer);
-        if outer == 0 {
-            return ended;
-        }
-        // Each run sets its own pause point, and the outer run goes on with the one that it had.
-        let restored = BaseHost::new(runtime, &addresses).set_pause_at(pause_at);
-        let ended = ended?;
-        restored?;
-        Ok(ended)
-    }
-
-    /// Links `program`, which a compile in the runtime made, with the module `module`, and returns the closure of its body.
-    fn link(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, program: u64, module: u64) -> Result<Ended, Fault> {
-        let body = u64::from(self.linker.link(runtime, addresses, &self.state, program, module)?);
-        let closure = BaseHost::new(runtime, &addresses).call_value(Export::MakeClosure, &[body, 0, 0])?.word();
-        Ok(Ended::Returned(closure))
+    /// Links `program`, which a compile in the runtime made, with the module `module`, and returns the table slot of its body.
+    fn link(&self, runtime: &mut E::Cx<'_>, program: u64, module: u64) -> Result<i32, i32> {
+        let addresses = *self.addresses.get().ok_or(STATUS_NOT_INITIALIZED)?;
+        let body = self.linker.link(runtime, addresses, &self.state, program, module).map_err(Self::status)?;
+        i32::try_from(body).map_err(|_| STATUS_OUT_OF_MEMORY)
     }
 }
 
@@ -140,17 +104,7 @@ impl<E: Engine> HostCallbacks<E> for Code<E> {
         }
     }
 
-    fn host_code(&self, runtime: &mut E::Cx<'_>, op: u32, a: u64, b: u64, exchange: u32) -> i32 {
-        let (status, value) = match self.operate(runtime, op, a, b) {
-            Ok(Ended::Returned(value)) => (HOST_CODE_RETURNED, value),
-            Ok(Ended::Raised(raised)) => (HOST_CODE_RAISED, raised),
-            Ok(Ended::Yielded(value)) => (HOST_CODE_YIELDED, value),
-            Ok(Ended::HostYielded(value)) => (HOST_CODE_HOST_YIELDED, value),
-            Err(status) => return -status,
-        };
-        match runtime.write(exchange, &value.bits().to_le_bytes()) {
-            Ok(()) => status as i32,
-            Err(_) => -STATUS_INVALID_ARG,
-        }
+    fn host_link(&self, runtime: &mut E::Cx<'_>, program: u64, module: u64) -> i32 {
+        self.link(runtime, program, module).unwrap_or_else(|status| -status)
     }
 }

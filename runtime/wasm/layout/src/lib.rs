@@ -545,11 +545,11 @@ pub const RECORD_KIND_SHIFT: u32 = 32;
 pub enum RecordKind {
     /// Written by a continuation call: the rest of the caller.
     Call = 0,
-    /// Written by an entry stub (`enter_n` / `enter_close`): a return into it ends the run and returns to the host.
+    /// Written by [`Support::EnterApply`] and [`Support::EnterClose`]: a return into it ends the run and returns to the runtime.
     Entry = 1,
     /// The bottom record of a coroutine's segment: a return into it finishes the coroutine.
     Start = 2,
-    /// Written by `enter_resume` / `enter_raise_in`: a host-entered coroutine run, so `co/yield` and
+    /// Written by [`Support::EnterResume`] and [`Support::EnterRaiseIn`]: a host-entered coroutine run, so `co/yield` and
     /// [`HOST_YIELD`] end the run in the host.
     HostEntry = 3,
     /// Written before each form of a load: a return into it runs the next form. A raise and a traceback go on below it.
@@ -667,25 +667,6 @@ pub const PROGRAM_CODE_NONE: u32 = u32::MAX;
 pub const PRINT_WRITE: u32 = 0;
 /// The mode of `gc_print` that writes a value as `display` does.
 pub const PRINT_DISPLAY: u32 = 1;
-/// The operation of `ragwort.host_code` that resumes a coroutine with the items of a list. See
-/// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
-pub const HOST_CODE_RESUME: u32 = 0;
-/// The operation of `ragwort.host_code` that calls a closure with no arguments, on the running stack.
-pub const HOST_CODE_CALL: u32 = 1;
-/// The operation of `ragwort.host_code` that links a program with its module, and gives the closure of its body.
-pub const HOST_CODE_LINK: u32 = 2;
-/// The operation of `ragwort.host_code` that closes a coroutine, or resets it to a procedure.
-pub const HOST_CODE_CLOSE: u32 = 3;
-/// The operation of `ragwort.host_code` that resumes a coroutine by raising a value inside it.
-pub const HOST_CODE_RESUME_ERROR: u32 = 4;
-/// What `ragwort.host_code` returns when the code returned a value.
-pub const HOST_CODE_RETURNED: u32 = 0;
-/// What `ragwort.host_code` returns when the code raised.
-pub const HOST_CODE_RAISED: u32 = 1;
-/// What `ragwort.host_code` returns when the coroutine yielded.
-pub const HOST_CODE_YIELDED: u32 = 2;
-/// What `ragwort.host_code` returns when a host call in the coroutine yielded to the host.
-pub const HOST_CODE_HOST_YIELDED: u32 = 3;
 /// The items of one host call's entry in the declarations that `gc_set_hosts` takes: its name, how its arity is given, the two
 /// numbers of that arity, and its flags. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 pub const HOST_DECL_ITEMS: u32 = 5;
@@ -745,7 +726,7 @@ pub const CP0_BITS: &[(&str, u32)] = &[
 ];
 
 /// The functions of the support module, which `ragwort-compiler` emits once for a runtime, in the order they sit in
-/// the funcref table from the base that `gc_set_support` records. Each but [`Support::RunForms`] is a resume function:
+/// the funcref table from the base that `gc_set_support` records. Those before [`Support::RunForms`] are resume functions:
 /// `(record: i32, value: i64) -> i64`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Support {
@@ -776,10 +757,25 @@ pub enum Support {
     /// The function of the closure that runs the forms of a load, whose one upvalue is the list of them. It takes no arguments:
     /// `(this: i64) -> i64`.
     RunForms = 11,
+    /// Resumes a coroutine from the runtime with the items of a list. See [`Support::ENTRIES`].
+    EnterResume = 12,
+    /// Resumes a coroutine from the runtime by raising a value inside it.
+    EnterRaiseIn = 13,
+    /// Closes a coroutine from the runtime, or resets it to a procedure.
+    EnterClose = 14,
+    /// Calls a procedure from the runtime with the items of a list, on the running stack.
+    EnterApply = 15,
+    /// Goes on with paused code. Ignores its arguments.
+    ContinueRun = 16,
 }
 
 impl Support {
-    pub const ALL: [Support; 12] = [
+    /// The functions that the runtime enters compiled code through: `(i64, i64) -> i64`. They return what the code returned, or
+    /// `ERROR_SENTINEL` with a status.
+    pub const ENTRIES: [Support; 5] =
+        [Support::EnterResume, Support::EnterRaiseIn, Support::EnterClose, Support::EnterApply, Support::ContinueRun];
+
+    pub const ALL: [Support; 17] = [
         Support::ReturnToHost,
         Support::RaiseToHost,
         Support::Start,
@@ -792,6 +788,11 @@ impl Support {
         Support::NextForm,
         Support::Underflow,
         Support::RunForms,
+        Support::EnterResume,
+        Support::EnterRaiseIn,
+        Support::EnterClose,
+        Support::EnterApply,
+        Support::ContinueRun,
     ];
 }
 
@@ -822,7 +823,7 @@ pub enum JumpKind {
 }
 
 /// The status that a run returns with `ERROR_SENTINEL` when compiled code ran out of work and paused: its records stay,
-/// and the host continues it with the support module's `continue_run`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+/// and the runtime goes on with it through [`Support::ContinueRun`]. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub const STATUS_PAUSED: i32 = 10;
 /// The status that a run returns with `ERROR_SENTINEL` when a raise found no guard: the run's records are gone, and the
 /// raised value is at [`WINDOW_VALUE`].
@@ -1085,15 +1086,6 @@ pub fn facts() -> Vec<Fact> {
     facts.add("program_code.none", PROGRAM_CODE_NONE);
     facts.add("print_mode.write", PRINT_WRITE);
     facts.add("print_mode.display", PRINT_DISPLAY);
-    facts.add("host_code.resume", HOST_CODE_RESUME);
-    facts.add("host_code.call", HOST_CODE_CALL);
-    facts.add("host_code.link", HOST_CODE_LINK);
-    facts.add("host_code.close", HOST_CODE_CLOSE);
-    facts.add("host_code.resume_error", HOST_CODE_RESUME_ERROR);
-    facts.add("host_code.returned", HOST_CODE_RETURNED);
-    facts.add("host_code.raised", HOST_CODE_RAISED);
-    facts.add("host_code.yielded", HOST_CODE_YIELDED);
-    facts.add("host_code.host_yielded", HOST_CODE_HOST_YIELDED);
     facts.add("external.indexed", EXTERNAL_INDEXED);
     facts.add("host_decl.items", HOST_DECL_ITEMS);
     facts.add("host_arity.exactly", HOST_ARITY_EXACTLY);

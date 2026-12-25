@@ -44,7 +44,7 @@ gc_set_hosts(decls: u64) -> i32
 
 ### Step 2: Provide the Host-Call Imports to Compiled Modules
 
-When instantiating compiled Scheme modules (in `host_code.link`), provide two kinds of imports:
+When instantiating compiled Scheme modules (in `ragwort.host_link`), provide two kinds of imports:
 
 | Import | Wasm Signature | When compiled code uses it |
 | --- | --- | --- |
@@ -116,12 +116,11 @@ Both raise `no-coroutine` if called on the main stack, and `not-pending` if any 
 A host function can load modules (`gc_load_module`) or run Scheme code on any **non-running** coroutine (`gc_run_coroutine`, `gc_make_coroutine`, `gc_run_close`), much like a Lua C function resuming another thread:
 
 1. Root any values you still need on the active stack (below `Window.sp`) or in host root slots.
-2. **Save `Window.pause_at` before the nested call and restore it afterwards**, because the inner run manages its own pause slice. Both runs share the same work counter.
-3. Call `gc_run_coroutine(co, args)` (or create/reset a coroutine to run a procedure). The result comes back as the standard outcome list: `(#t ...)`, `(#nil ...)`, `(#none ...)`, or `(#f raised trace)`.
-4. **Watch out for these rules:**
+2. Call `gc_run_coroutine(co, args)` (or create/reset a coroutine to run a procedure). The result comes back as the standard outcome list: `(#t ...)`, `(#nil ...)`, `(#none ...)`, or `(#f raised trace)`.
+3. **Watch out for these rules** (and note that both runs share the same work counter):
    - You cannot run code on the currently running coroutine or any coroutine waiting on it (including the main stack). Use `HOST_TAIL_CALL` to run a procedure on the current coroutine instead.
    - Compile-time code inside `gc_load_module` and `co/finally` finalizers during `gc_run_close` execute on the caller's stack and cannot yield (`no-coroutine`).
-   - If the inner run hits a fatal error (out of memory / out of work), unwind the inner run with `gc_unwind_run()` (which unwinds only the innermost run) and return `HOST_FAULT` from your host function so the outer run also stops cleanly.
+   - If the inner run hits a fatal error (out of memory / out of work), the export you called fails with that status. Return `HOST_FAULT` from your host function so the outer run also stops cleanly.
    - **Enforce a recursion depth limit** (the Rust host caps nesting at 16 and raises `out-of-range` beyond that), because each nested call consumes native host + Wasm engine stack frames.
    - Make sure your host state is re-entrant / borrowable across nested host calls.
 

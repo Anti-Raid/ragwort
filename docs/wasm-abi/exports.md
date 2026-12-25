@@ -45,11 +45,10 @@ The prefix `gch_` marks an export that exists only for hosts, such as `gch_vecto
 | `gc_collect_minor` | `() -> i32` | host (optional) | Runs a minor (nursery) collection. Fails with `-ERR_BUSY` while compiled code runs. |
 | `gc_collect_slice` | `(work: u32) -> i32` | host (optional) | Advances incremental marking by `work` units. Returns `1` if collection finished, `0` if more slices are needed, or negative error. Fails with `-ERR_BUSY` while compiled code runs. |
 | `gc_trim` | `() -> i32` | host (optional) | Releases unused pages after collection. Fails with `-ERR_BUSY` while compiled code runs. On wasm, where memory never shrinks, the pages stay in memory, but their bytes go back to the arena's budget, as after every collection that frees whole pages. |
-| `gc_maybe_collect` | `() -> i32` | host | Does the collector's work that is due: a minor collection once the nursery is full, a slice of a major cycle as the pacing asks, or a full collection once the budget is due. Usually there is none. Objects may move, except while compiled code runs (4.1). Clears a pause that an allocation asked for (4.18). A host calls it at each pause of a run. Returns `-ERR_OUT_OF_MEMORY` if live data nearly fills the arena also after a full collection. |
+| `gc_maybe_collect` | `() -> i32` | host | Does the collector's work that is due: a minor collection once the nursery is full, a slice of a major cycle as the pacing asks, or a full collection once the budget is due. Usually there is none. Objects may move, except while compiled code runs (4.1). Clears a pause that an allocation asked for (4.18). A host calls it between runs, such as before it handles an event; the runtime does the same work at each pause of a run. Returns `-ERR_OUT_OF_MEMORY` if live data nearly fills the arena also after a full collection. |
 | `gc_set_work` | `(limit: u64) -> i32` | host | Sets the shared work/fuel allowance to `limit`. |
 | `gc_work_addr` | `() -> u32` | both | Fixed byte address of the `u64` work-left counter in linear memory. |
 | `gc_work_left` | `() -> u64` | host (optional) | Reads remaining work units (`0` if uninitialized). |
-| `gc_set_pause` | `(at: u64) -> i32` | host | Sets `Window.pause_at`: compiled code pauses at a charge that would leave less than `at` units (4.15). |
 
 ### 5.3 Roots
 
@@ -158,7 +157,7 @@ arithmetic itself runs through intrinsics such as `gc_i_+` (5.20).
 | `gc_make_box` | `(val: u64) -> u64` | both | Allocates a mutable 1-slot box (`objects::Box`) initialized to `val`. |
 | `gc_box_get` | `(b: u64) -> u64` | compiled code | Reads the value inside `b`. |
 | `gc_box_set` | `(b: u64, val: u64) -> i32` | compiled code | Overwrites the value inside `b`. |
-| `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | both | Allocates a `WasmClosure` with table index `func_idx`, encoded `arity`, and `upvalues` GC-traced slots initialized to `NULL`. |
+| `gc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | compiled code | Allocates a `WasmClosure` with table index `func_idx`, encoded `arity`, and `upvalues` GC-traced slots initialized to `NULL`. |
 | `gc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | compiled code | Allocates a `WasmCaseClosure` for `clauses`, whose functions count from the funcref-table slot `table_base`, the first one of the form, with `upvalues` GC-traced slots initialized to `NULL`. |
 | `gc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | compiled code | Writes `val` to upvalue `index` (supports both `WasmClosure` and `WasmCaseClosure`). |
 
@@ -187,7 +186,7 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_raise` | `(val: u64) -> i32` | compiled code | Raises `val` to the nearest guard, running winders. |
 | `gc_raise_again` | `(val: u64, trace: u64) -> i32` | compiled code | Raises `val` as `gc_raise` does, with the calls that `gc_caught_trace` gave when a guard caught it (4.18). |
 | `gc_caught_trace` | `() -> u64` | compiled code | Returns the calls that led to the raise that a guard with bit 30 has just caught, for `gc_raise_again`, and forgets them. `#f` for an error object, which holds its own. |
-| `gc_call` | `(procedure: u64, args: u64) -> u64` | host (optional) | Calls `procedure` with the items of the list `args` from inside the runtime, through `ragwort.host_code` (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
+| `gc_call` | `(procedure: u64, args: u64) -> u64` | host (optional) | Calls `procedure` with the items of the list `args` from inside the runtime (4.19), and returns `(#t . value)` if it returned `value` or `(#f . raised)` if it raised `raised`. Fails with the status of the call, such as `ERR_OUT_OF_WORK`. |
 | `gc_run_procedure` | `(procedure: u64, arguments: u64) -> u64` | host | Calls `procedure` with the items of the list `arguments` on the running stack, where it cannot yield. Returns `(#t value ...)` or `(#f raised trace)` (4.19). Fails with `ERR_TYPE` if `arguments` is no proper list, or with the status of the run. |
 | `gc_run_coroutine` | `(co: u64, values: u64) -> u64` | host | Resumes or starts `co` with the items of the list `values`, and runs it until it yields or ends. Returns `(#t value ...)`, `(#nil value ...)` if it yielded, `(#none value ...)` if a host call yielded to the host, or `(#f raised trace)` (4.19). Fails with `ERR_TYPE` or the status of the run. |
 | `gc_run_coroutine_error` | `(co: u64, error: u64) -> u64` | host | Resumes `co` by raising `error` inside it, and runs it until it yields or ends. Returns the same lists as `gc_run_coroutine` (4.19). Fails with `ERR_TYPE` or the status of the run. |
@@ -209,7 +208,6 @@ See [Section 4.15](coroutines-records-and-calls.md#415-continuation-records-and-
 | `gc_jump` | `(jump: u64) -> i32` | compiled code | Goes on with a jump after a winder's thunk returned (the `Wind` support function). |
 | `gc_escape_done` | `(k: u64) -> i32` | compiled code | Marks the escape continuation `k` used, since its `call/ec` returned (the `EscapeExit` support function). |
 | `gc_underflow` | `(record: u32) -> i32` | compiled code | Copies records back from the continuation that the link record at `record` names, and returns the offset of the top one (the `Underflow` support function, 4.15). The values that go with a `VALUES` stay on top of the stack. |
-| `gc_unwind_run` | `() -> i32` | host | Ends the innermost run after a fatal status (4.15). `-ERR_OUT_OF_BOUNDS` without an entry record. |
 | `gc_set_mark` | `(key: u64, val: u64) -> i32` | compiled code | Sets mark `key` of the running frame. |
 | `gc_set_winders` | `(winders: u64) -> i32` | compiled code | Validates that `winders` is a proper winder chain (`WasmWinder` or `(WasmWinder . parent)` pairs) and sets `Window.winders`. |
 | `gc_mark_value` | `(key: u64, default: u64) -> u64` | compiled code | Returns the nearest mark for `key`, or `default`. |

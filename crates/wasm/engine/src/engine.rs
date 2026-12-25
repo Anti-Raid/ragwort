@@ -11,7 +11,11 @@ use crate::imports::HostCallbacks;
 /// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub const RUNTIME_MODULE: &str = "gc";
 
-/// The module that compiled code and the support module import the shared funcref table and their own table base from.
+/// The export of the runtime that is its function table. The runtime calls compiled code through it, so the support module and compiled code go
+/// into it. The name is the one that Rust's linker gives.
+pub const RUNTIME_TABLE: &str = "__indirect_function_table";
+
+/// The module that compiled code and the support module import that table and their own table base from.
 pub const TABLE_MODULE: &str = "env";
 
 /// A wasm engine that runs the runtime module (`ragwort_wasm_gc.wasm`).
@@ -21,7 +25,7 @@ pub trait Engine: Sized + 'static {
     /// An instance of compiled code or of the support module, linked to an instance of the runtime.
     type Code;
     /// An instance of the runtime as compiled code is linked and called through: from the host, by [`Engine::cx`], or from
-    /// inside an export of the runtime, in the import `ragwort.host_code`.
+    /// inside an export of the runtime, in the import `ragwort.host_link`.
     type Cx<'a>: Access;
 
     /// Returns `instance` as compiled code is linked and called through.
@@ -85,7 +89,7 @@ pub trait Engine: Sized + 'static {
     fn instantiate(&self, runtime: &Self::Module, callbacks: Rc<dyn HostCallbacks<Self>>) -> Result<Self::Instance, EngineError>;
 
     /// Makes another instance of the runtime with the same callbacks and a copy of the memory of `instance`, in which no code may be running.
-    /// The function table of the copy is empty and it has no host imports, so the caller calls [`Engine::define`] and links its modules
+    /// The function table of the copy has only the runtime's own functions and it has no host imports, so the caller calls [`Engine::define`] and links its modules
     /// again. The copy keeps `modules`, the ones that are linked to it again, as `instance` does.
     ///
     /// `unused` are the parts of the memory that nothing has written since `instance` was made, in ascending order. The engine does not read
@@ -101,8 +105,12 @@ pub trait Engine: Sized + 'static {
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
+    /// Returns how many slots the function table of `runtime` has. The runtime's own functions take the first ones, so compiled code goes above
+    /// the size that a new instance has.
+    fn table_size(runtime: &Self::Cx<'_>) -> Result<u32, EngineError>;
+
     /// Instantiates `module`, compiled code or the support module, against `runtime`: its exports as `gc`, the runtime's
-    /// shared funcref table as `env.table`, and `base` as `env.table_base`. The table grows to hold `slots` slots from
+    /// function table as `env.table`, and `base` as `env.table_base`. The table grows to hold `slots` slots from
     /// `base`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15, and `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     fn link_code(runtime: &mut Self::Cx<'_>, module: &Self::Module, base: u32, slots: u32) -> Result<Self::Code, EngineError>;
 
@@ -279,9 +287,6 @@ exports! {
     SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
     StringLen = "gc_string_len" (I64) -> I32;
     StringByteLen = "gc_string_byte_len" (I64) -> I32;
-    MakeClosure = "gc_make_closure" (I32, I32, I32) -> I64;
-    SetPause = "gc_set_pause" (I64) -> I32;
-    UnwindRun = "gc_unwind_run" () -> I32;
     HostFault = "gch_host_fault" (I32, I32) -> I64;
     MakeErrorObject = "gc_make_error_object" (I32, I64, I64, I64) -> I64;
     ErrorKind = "gc_error_kind" (I64) -> I32;

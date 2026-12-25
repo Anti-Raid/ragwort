@@ -103,14 +103,14 @@ macro_rules! hold {
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "ragwort")]
 unsafe extern "C" {
-    /// Runs operation `op` of compiled code with `a` and `b`, writing its value to the `u64` at `exchange`. See `docs/wasm-abi/compiled-programs-and-loading.md`,
-    /// section 4.19, and [`crate::calls`].
-    pub(crate) safe fn host_code(op: u32, a: u64, b: u64, exchange: u32) -> i32;
+    /// Links the form `program` with the module `module`, and returns the table slot of the form's body, or a status negated. See
+    /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19, and [`crate::calls`].
+    pub(crate) safe fn host_link(program: u64, module: u64) -> i32;
 }
 
-/// A native build has no host to run compiled code.
+/// A native build has no host to link compiled code.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn host_code(_op: u32, _a: u64, _b: u64, _exchange: u32) -> i32 {
+pub(crate) fn host_link(_program: u64, _module: u64) -> i32 {
     -crate::ERR_NOT_INITIALIZED
 }
 
@@ -269,7 +269,6 @@ exports! {
     fn gc_jump(jump: value) -> i32 = crate::coroutines::records::jump;
     fn gc_escape_done(k: value) -> i32 = crate::coroutines::records::escape_done;
     fn gc_underflow(record: u32) -> i32 = crate::coroutines::records::underflow;
-    fn gc_unwind_run() -> i32 = crate::coroutines::records::unwind_run;
     fn gc_set_mark(key: value, val: value) -> i32 = crate::coroutines::records::set_mark;
     fn gc_set_winders(winders: value) -> i32 = crate::coroutines::records::set_winders;
     fn gc_mark_value(key: value, default: value) -> value = crate::coroutines::records::mark_value;
@@ -294,7 +293,6 @@ exports! {
     fn gc_stack_grow(slots: u32) -> i32 = crate::coroutines::grow;
     fn gc_stack_spread(count: u32) -> i32 = crate::coroutines::stack_spread;
     fn gc_host_spread(host: u32, count: u32) -> i32 = crate::coroutines::host_spread;
-    fn gc_set_pause(at: u64) -> i32 = crate::coroutines::set_pause;
     fn gch_host_fault(host: u32, kind: u32) -> value = crate::control::host_fault;
     fn gc_make_error_object(kind: u32, message: value, irritants: value, calls: value) -> value = crate::control::make_error_object;
     fn gc_error_kind(err: value) -> i32 = crate::control::error_kind;

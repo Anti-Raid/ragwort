@@ -123,7 +123,7 @@ pub(crate) fn forget_support() {
 }
 
 /// Returns the funcref-table index of support function `which`. Fails with [`ERR_INVALID_ARG`] before [`set_support`].
-fn support(which: Support) -> Result<u32, i32> {
+pub(crate) fn support(which: Support) -> Result<u32, i32> {
     let base = SUPPORT.get().ok_or(ERR_INVALID_ARG)?;
     base.checked_add(which as u32).ok_or(ERR_OUT_OF_BOUNDS)
 }

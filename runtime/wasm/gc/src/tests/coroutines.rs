@@ -734,7 +734,7 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
     write_record(4, 0, 2, RecordKind::Call, &[]);
     set_frame(32);
     set_sp(7);
-    assert_eq!(gc_unwind_run(), OK);
+    assert_eq!(crate::coroutines::records::unwind_run(), OK);
     assert_eq!(coroutine_state(co), CORO_DEAD);
     assert_eq!((gc_coroutine_current(), sp(), frame()), (no, 3, 0));
     // The code that entered gets its marks and winders back.
@@ -742,7 +742,7 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
     // Its finalizers did not run and are gone.
     assert_eq!(finalizers_of(co), Value::NULL.to_bits());
     // Nothing is left to unwind: the record below is a call whose parent is not below it.
-    assert_eq!(gc_unwind_run(), -ERR_OUT_OF_BOUNDS);
+    assert_eq!(crate::coroutines::records::unwind_run(), -ERR_OUT_OF_BOUNDS);
     gc_reset();
 }
 

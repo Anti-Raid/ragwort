@@ -16,6 +16,9 @@ pub const MAX_FLAT_HOST: u32 = 8;
 ///
 /// A host function that panics leaves the runtime inside a run. So an engine passes the panic on to the host's outermost call, and
 /// afterwards refuses every call into the runtime, as after a trap ([`Access::trapped`](crate::Access::trapped)).
+///
+/// A function here can also call into the runtime and get a trap from that. The engine then ends the host's outermost call with a trap,
+/// whatever the function returns, so no code goes on in a runtime that stopped part way.
 pub trait HostCallbacks<E: Engine> {
     /// Runs the import that [`Engine::define`] defined with `number` on its arguments, and returns the status and the word that compiled code
     /// gets. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
@@ -24,6 +27,6 @@ pub trait HostCallbacks<E: Engine> {
     /// Runs `ragwort.host_call(index, base, count) -> status`. See the same section.
     fn host_call(&self, runtime: &mut E::Cx<'_>, index: i32, base: i32, count: i32) -> i32;
 
-    /// Runs `ragwort.host_code(op, a, b, exchange) -> status`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
-    fn host_code(&self, runtime: &mut E::Cx<'_>, op: u32, a: u64, b: u64, exchange: u32) -> i32;
+    /// Runs `ragwort.host_link(program, module) -> slot`. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
+    fn host_link(&self, runtime: &mut E::Cx<'_>, program: u64, module: u64) -> i32;
 }

@@ -3,7 +3,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_wasm_layout::{
     ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, ARITY_REST, HINT_CELL_BYTES, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_EPOCH_SHIFT,
-    EXTERNAL_INDEXED, HOST_CODE_LINK, HOST_CODE_RETURNED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
+    EXTERNAL_INDEXED, INDEX_MASK, KINDS, LENGTH_SHIFT, MARKS_OFFSET, PAGE, RECORD_WORDS, ROOTS_BASE, ROOTS_LEN, TABLE, TABLE_RECORD,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER,
     WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_SP,
 };
@@ -385,9 +385,8 @@ fn counted_table_get_hinted(mut caller: Caller<'_, ()>, table: i64, key: i64, ce
 }
 
 /// Stands for the host function that links a compiled form, and notes the struct types among the form's constants. The form does
-/// not run, so `#f` stands for its body.
-fn link_program(mut caller: Caller<'_, ()>, operation: i32, program: i64, module: i64, exchange: i32) -> i32 {
-    assert_eq!(operation as u32, HOST_CODE_LINK, "the tests run no code");
+/// not run, so any table slot does for its body.
+fn link_program(mut caller: Caller<'_, ()>, program: i64, module: i64) -> i32 {
     let mut call = |name: &str, args: &[Val], result: Val| -> Val {
         let function = caller.get_export(name).and_then(Extern::into_func).expect(name);
         let mut results = [result];
@@ -405,9 +404,7 @@ fn link_program(mut caller: Caller<'_, ()>, operation: i32, program: i64, module
             }
         });
     }
-    let memory = caller.get_export("memory").and_then(Extern::into_memory).expect("the runtime's memory");
-    memory.write(&mut caller, exchange as usize, &Value::FALSE.to_bits().to_le_bytes()).expect("the exchange word");
-    HOST_CODE_RETURNED as i32
+    0
 }
 
 /// The runtime asset and the probe module, linked in one store, with a fresh arena.
@@ -432,7 +429,7 @@ impl Linked {
         let probe_module = wasmtime::Module::new(&engine, probe_module(sharing)).expect("the probe module is valid");
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
-        linker.func_wrap("ragwort", "host_code", link_program).expect("the import is defined");
+        linker.func_wrap("ragwort", "host_link", link_program).expect("the import is defined");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
         let hinted = runtime.get_func(&mut store, "gc_table_get_hinted").expect("gc_table_get_hinted");

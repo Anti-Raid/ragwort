@@ -11,7 +11,7 @@ pub struct State {
     roots: Roots,
     externals: Externals,
     linked: LinkedModules,
-    /// How many runs of code are under way, each one inside a host function or an export that the one before it called.
+    /// How many calls that run code are under way, each one inside a host function that the one before it called.
     runs: Cell<u32>,
 }
 
@@ -39,13 +39,13 @@ impl State {
         &self.linked
     }
 
-    /// Returns how many runs of code are under way.
+    /// Returns how many calls that run code are under way.
     #[inline]
     pub fn runs(&self) -> u32 {
         self.runs.get()
     }
 
-    /// Sets how many runs of code are under way. Whoever starts a run adds it, and takes it away once it has ended.
+    /// Sets how many calls that run code are under way. Whoever makes one adds it, and takes it away once it has returned.
     pub fn set_runs(&self, runs: u32) {
         self.runs.set(runs);
     }
