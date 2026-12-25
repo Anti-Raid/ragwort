@@ -3,15 +3,11 @@ use super::*;
 #[derive(ObjectGroup, Clone, Copy, PartialEq, Debug)]
 enum Kind<'gc> {
     Pair(Gc<'gc, Pair>),
-    Owner(Gc<'gc, Owner>),
     Bytes(Gc<'gc, Bytes>),
 }
 
 #[derive(Object)]
 struct Pair { car: slot::Value, cdr: slot::Value }
-
-#[derive(Object)]
-struct Owner { text: slot::Host<String> }
 
 #[derive(Object)]
 struct Bytes { data: slot::Frozen<Box<[u8]>> }
@@ -112,70 +108,6 @@ fn charges_count_until_dropped() {
     arena.mutate_and_collect(|mc| mc.charge().grow(100).map(drop)).unwrap().unwrap();
     let result = arena.mutate_and_collect(|mc| mc.charge().grow(2 << 20));
     assert_eq!(result, Err(OutOfMemory));
-}
-
-#[test]
-fn hosts_are_charged_until_freed() {
-    let mut arena = Arena::new(1 << 20, 1);
-    // Allocate one host value first, so that the tables are already sized when `used` is read.
-    arena.mutate(|mc| {
-        mc.host(0u64).unwrap();
-    });
-    arena.collect();
-    let used = arena.used();
-    arena.mutate(|mc| {
-        mc.host([0u8; 1000]).unwrap();
-    });
-    assert_eq!(arena.used(), used + 1000 + HOST_COST);
-    arena.collect();
-    assert_eq!(arena.used(), used);
-}
-
-/// The bytes that a host value owns outside the arena are charged until the value is freed, at the count that was last
-/// set.
-#[test]
-fn hosts_count_the_bytes_they_own() {
-    let mut arena = Arena::new(1 << 20, 1);
-    arena.mutate(|mc| {
-        mc.host(0u64).unwrap();
-    });
-    arena.collect();
-    let used = arena.used();
-    let base = size_of::<String>() + HOST_COST;
-    arena.mutate(|mc| {
-        let text = mc.host(String::from("hi")).unwrap();
-        text.set_owned_bytes(mc, 1000).unwrap();
-        assert_eq!(mc.used(), used + base + 1000);
-        text.erase().set_owned_bytes(mc, 300).unwrap();
-        assert_eq!(mc.used(), used + base + 300);
-        let held = text.get(mc).unwrap();
-        assert_eq!(text.set_owned_bytes(mc, 0), Err(HostError::InUse));
-        drop(held);
-        assert_eq!(text.set_owned_bytes(mc, 2 << 20), Err(HostError::OutOfMemory));
-        assert_eq!(mc.used(), used + base + 300, "a failed claim counts nothing");
-    });
-    // No object holds the value, so a collection frees it and refunds its whole charge.
-    assert_eq!(arena.used(), used + base + 300);
-    arena.collect();
-    assert_eq!(arena.used(), used);
-}
-
-#[test]
-fn freed_hosts_ignore_owned_bytes() {
-    let mut arena = Arena::new(1 << 20, 1);
-    let stale = arena.mutate(|mc| mc.host(String::new()).unwrap().to_word());
-    arena.collect();
-    let used = arena.used();
-    arena.mutate(|mc| {
-        let fresh = mc.host(String::new()).unwrap();
-        assert_eq!(fresh.to_word() & 0xffff_ffff, stale & 0xffff_ffff, "the slot should be reused");
-        let used = mc.used();
-        let stale = HostRef::<String> { id: fresh.id, generation: fresh.generation - 1, _marker: PhantomData };
-        stale.set_owned_bytes(mc, 5000).unwrap();
-        assert_eq!(mc.used(), used);
-    });
-    arena.collect();
-    assert_eq!(arena.used(), used);
 }
 
 #[test]
@@ -304,26 +236,11 @@ fn arena_with_live_pages(limit: usize) -> Arena {
     arena
 }
 
-/// Host values and old frozen values count toward the start of a major cycle, as pages do. So the dead ones
+/// Old frozen values count toward the start of a major cycle, as pages do. So the dead ones
 /// are freed long before the arena nears its limit.
 #[test]
-fn dead_hosts_and_frozen_values_pace_major_cycles() {
+fn dead_frozen_values_pace_major_cycles() {
     let limit = 32 << 20;
-    let mut arena = arena_with_live_pages(limit);
-    for _ in 0..2000 {
-        arena
-            .mutate_and_collect(|mc| {
-                for _ in 0..100 {
-                    let text = mc.host(String::new()).unwrap();
-                    text.set_owned_bytes(mc, 200).unwrap();
-                    Owner::new(mc, Some(text)).unwrap();
-                }
-            })
-            .unwrap();
-    }
-    assert!(arena.collections().0 > 0);
-    assert!(arena.peak() < limit / 2, "hosts: peak {} of {limit}", arena.peak());
-
     let mut arena = arena_with_live_pages(limit);
     for _ in 0..3000 {
         // Each value stays alive past the end of its mutation, so a minor collection can make it old before it dies.
@@ -385,64 +302,6 @@ fn young_frozen_values_pace_minor_collections() {
     }
     assert!(arena.collections().1 > 0);
     assert!(arena.peak() < limit / 4, "peak {} of {limit}", arena.peak());
-}
-
-/// Once host values die, the host table removes the free slots at its end and shrinks its capacity.
-/// New values take the lowest free ids.
-#[test]
-fn host_tables_shrink_after_their_values_die() {
-    let mut arena = Arena::new(64 << 20, 1);
-    fn tables(arena: &Arena) -> (usize, usize) {
-        (arena.meta.hosts.borrow().capacity(), arena.meta.free_hosts.borrow().capacity())
-    }
-    arena.mutate(|mc| {
-        for i in 0..100_000 {
-            let owner = Owner::new(mc, Some(mc.host(String::new()).unwrap())).unwrap();
-            if i == 500 {
-                mc.set_root(0, Value::object(mc, owner));
-            }
-        }
-    });
-    arena.collect();
-    assert_eq!(arena.hosts(), 501, "the live value at 500 keeps the slots before it");
-    assert!(tables(&arena).0 < 2000 && tables(&arena).1 < 2000, "{:?}", tables(&arena));
-    arena.mutate(|mc| assert_eq!(mc.host(0u8).unwrap().id, 0, "the lowest free id first"));
-    arena.mutate(|mc| mc.set_root(0, Value::NULL));
-    arena.collect();
-    assert_eq!(arena.hosts(), 0);
-    assert!(tables(&arena).0 <= 64 && tables(&arena).1 <= 64, "{:?}", tables(&arena));
-}
-
-/// A slot that is removed from the table and later created again starts at a generation past the ones it had. So a stale
-/// reference to the slot reads nothing.
-#[test]
-fn dropped_host_slots_never_reuse_a_generation() {
-    let mut arena = Arena::new(1 << 20, 1);
-    let stale = arena.mutate(|mc| {
-        let host = mc.host(String::from("old")).unwrap();
-        (host.id, host.generation)
-    });
-    arena.collect();
-    assert_eq!(arena.hosts(), 0);
-    arena.mutate(|mc| {
-        let fresh = mc.host(String::from("new")).unwrap();
-        assert_eq!(fresh.id, stale.0);
-        assert!(fresh.generation > stale.1);
-        let stale = HostRef::<String> { id: stale.0, generation: stale.1, _marker: PhantomData };
-        assert!(stale.get(mc).is_none());
-    });
-}
-
-/// The host table is charged as it grows, so growing it cannot take the arena past its limit.
-/// The limits tried here cover both cases: the table's last growth fits under the limit, and it does not fit.
-#[test]
-fn host_tables_grow_within_the_limit() {
-    for limit in (512..1024).step_by(32).map(|k| k << 10) {
-        let arena = Arena::new(limit, 1);
-        let made = arena.mutate(|mc| (0..).take_while(|_| mc.host(()).is_ok()).count());
-        assert!(made > 1000);
-        assert!(arena.peak() <= limit, "peak {} of {limit}", arena.peak());
-    }
 }
 
 #[test]

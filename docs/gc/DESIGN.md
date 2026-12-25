@@ -185,8 +185,7 @@ The first half showed the bump allocator. These are the rules that keep it safe.
 - **`young_pages` lists every page allocated into since the allocator was last reset.** Those are the only pages that can hold
   young objects, which is why a minor only needs to sweep them (`next_hole`, `next_segment_hole`, `free_run`, `fresh_pages`).
 
-- **While a major collection is marking, new objects are born marked** (`Heap::alloc` → `color_marked`, and `Mutation::host` for
-  host values). Otherwise an object made halfway through marking would look dead. Compiled code checks the `marking` word and,
+- **While a major collection is marking, new objects are born marked** (`Heap::alloc` → `color_marked`). Otherwise an object made halfway through marking would look dead. Compiled code checks the `marking` word and,
   while it is set, calls the runtime instead of allocating inline (`FastPaths::alloc_object`).
 
 ## Old and young: sticky mark bits
@@ -201,8 +200,8 @@ The "Generations" section above gave the idea. Here are the exact rules.
   write barrier's job (next section).
 - **A minor only frees unmarked objects on young pages** (`sweep_young` → `sweep_page`, which keeps exactly the objects that are
   both started and marked). Old garbage waits for the next major.
-- **Host values and old frozen values are only reclaimed by majors.** A minor sweeps only young frozen values
-  (`frozen.sweep_young`); host values are swept in the atomic phase (`sweep_hosts`). Because minors can't free them, the pacing
+- **Old frozen values are only reclaimed by majors.** A minor sweeps only young frozen values
+  (`frozen.sweep_young`). Because minors can't free the old ones, the pacing
   counts them separately (`Meta::paced_bytes`).
 - **Indexes of externals are freed by both.** The bits in `HostMarks` are sticky too: a minor first puts back the bits that the last
   collection left, and then marks the indexes of the young externals that it reaches.
@@ -254,7 +253,7 @@ Idle ──start──▶ Marking ──work…──▶ (nothing left to trace)
 ```
 
 1. **Start (`Heap::start`).** Settle the stacks, pick the pages to evacuate, clear the marks, line maps, live counts and cards,
-   unmark host and frozen values, mark the roots, and switch to `Marking`.
+   unmark frozen values, mark the roots, and switch to `Marking`.
 2. **Mark in slices (`Heap::work(budget)`).** Each slice traces roughly `budget` bytes' worth of objects from the gray list (the
    objects that are marked but whose fields haven't been followed yet). When the gray list is empty, the slice runs the atomic
    phase, then spends the rest of its budget sweeping pages (`SWEEP_COST` per page).
@@ -264,7 +263,7 @@ Idle ──start──▶ Marking ──work…──▶ (nothing left to trace)
    - settles ephemerons until nothing changes (`trace_ephemerons`);
    - clears weak references to dead objects (`clear_weaks`);
    - evacuates, if this cycle chose to;
-   - sweeps frozen and host values;
+   - sweeps frozen values;
    - clears every card, empties `young_pages`, resets the allocator, and switches to `Sweeping`.
 4. **Sweep lazily.** Pages are swept in later slices, or just before the allocator wants one (`sweep_before_use`).
 5. **Finish (`finish_cycle`).** Recount the occupied pages, set the threshold for the next cycle and the nursery size, switch back
@@ -328,8 +327,8 @@ There are four ways to collect:
 - **Work is due** once the allowance is used up: the bytes that may be allocated before the next minor, major cycle or slice
   (`Meta::allowance`). Each collection sets a new one. `should_collect` tells whether work is due.
 
-- **The budget counts everything the arena keeps:** committed pages together with their records (`PAGE_COST`), roots, stacks, host
-  values, frozen values, the collector's own tables and work lists (`charge_tables`), and explicit `Charge`s (`budget.rs`).
+- **The budget counts everything the arena keeps:** committed pages together with their records (`PAGE_COST`), roots, stacks,
+  frozen values, the collector's own tables and work lists (`charge_tables`), and explicit `Charge`s (`budget.rs`).
 - **The last sixteenth of the limit is a reserve** (`limit / 16` at start, `Budget::new`). Think of it as a safety margin: an
   allocation that dips into the reserve still succeeds, but it makes a full collection due. An allocation
   that would go past the whole limit fails, and makes one due too (see the `budget.rs` doc comment).
@@ -340,10 +339,10 @@ There are four ways to collect:
   - in a mutation that isn't nested inside another (`may_collect`),
   - while no collector table is borrowed (`Meta::tables_free`).
 - **Rust-owned memory of dead values is freed only after the mutation ends**, so `&'gc` references stay valid for all of it.
-  Dead host values wait in `dead_hosts`, dead frozen values in their table, and both are dropped in `Arena::finish` or
+  Dead frozen values wait in their table and are dropped in `Arena::finish` or
   `Arena::free_refunded` (`refunded_dead`).
 
-## Weak references, ephemerons, host values and frozen values
+## Weak references, ephemerons and frozen values
 
 These are the special kinds of references, and each needs a little extra care.
 
@@ -355,11 +354,7 @@ These are the special kinds of references, and each needs a little extra care.
   object (a number, say) is always live (`key_live`). When the key dies, both words of the pair become `Value::BROKEN`.
   Ephemerons are settled before weak references are cleared, and both happen before any evacuation (`Heap::atomic`).
 - **Weak handles** live in the root table's weak slots and are emptied when their object turns out unmarked.
-- **Host values** are Rust objects that ragwort values can refer to. They live in a slot table outside the region. A `HostRef`
-  word is `(id + 1) | generation << 32`. When a slot is freed its generation goes up, and `host_floor` stops a truncated slot from
-  being reused with an old generation, so a stale reference can never accidentally point at a new value (`sweep_hosts`). Dead host
-  values are dropped in batches of `FREE_BATCH` (`Arena::finish`).
-- **Frozen values** also live outside the region. They are freed only in `Arena::finish`, which needs `&mut Arena`, so no frozen
+- **Frozen values** live outside the region. They are freed only in `Arena::finish`, which needs `&mut Arena`, so no frozen
   value is ever freed in the middle of a mutation (`frozen.rs`). Values shared from an image template are never freed while the arena
   lives.
 
@@ -387,7 +382,7 @@ These numbers were picked, not derived, and the reasoning behind each one hasn't
 | `STARVED_FREE` | 8 | The arena counts as starved when less than 1/8 of the limit is free after a full collection. |
 | `CRAMPED_CYCLES` | 8 | How many cycles in a row may end short of room before a full collection is forced (`Arena::pace`). |
 | reserve | `limit / 16` | The safety margin at the top of the budget (`Budget::new`). |
-| `FREE_BATCH` | 1024 | How many dead host and frozen values one `Arena::maybe_collect` drops. |
+| `FREE_BATCH` | 1024 | How many dead frozen values one `Arena::maybe_collect` drops. |
 | evacuation rule | live words ≤ half a page, within half the free room | Which pages `Heap::start` picks to evacuate. |
 
 ## Sharp edges

@@ -8,12 +8,10 @@ enum Kind<'gc> {
     Node(Gc<'gc, Node>),
     Words(Gc<'gc, Words>),
     Holder(Gc<'gc, Holder>),
-    Labelled(Gc<'gc, Labelled>),
     Cached(Gc<'gc, Cached>),
     Vector(Gc<'gc, Vector>),
     Bytes(Gc<'gc, Bytes>),
     Table(Gc<'gc, Table>),
-    Anything(Gc<'gc, Anything>),
     Counted(Gc<'gc, Counted>),
     Listed(Gc<'gc, Listed>),
 }
@@ -32,9 +30,6 @@ struct Words { a: u64, b: u32, c: f64, d: bool, e: i64 }
 struct Holder { target: slot::Weak<Node>, keep: slot::Member<Node> }
 
 #[derive(Object)]
-struct Labelled { label: slot::Host<String> }
-
-#[derive(Object)]
 struct Cached { n: slot::Value, cache: slot::Ephemeron, after: u64 }
 
 #[derive(Object)]
@@ -48,9 +43,6 @@ struct Bytes { tag: u64 }
 #[derive(Object)]
 #[items(slot::Ephemeron)]
 struct Table;
-
-#[derive(Object)]
-struct Anything { what: slot::AnyHost }
 
 #[derive(Object)]
 struct Counted {
@@ -84,15 +76,13 @@ fn fixnum<'gc>(n: i64) -> Value<'gc> {
 #[test]
 fn layouts_match_hand_written_descriptions() {
     fn same(a: &Desc, b: &Desc) -> bool {
-        (a.fields, a.values, a.members, a.hosts, a.weaks, a.ephemerons, a.items)
-            == (b.fields, b.values, b.members, b.hosts, b.weaks, b.ephemerons, b.items)
+        (a.fields, a.values, a.members, a.weaks, a.ephemerons, a.items)
+            == (b.fields, b.values, b.members, b.weaks, b.ephemerons, b.items)
     }
     assert!(same(&Pair::DESC, &Desc::of::<Pair>(2).values(0b11)));
     assert!(same(&Node::DESC, &Desc::of::<Node>(2).members(0b10)));
     assert!(same(&Words::DESC, &Desc::of::<Words>(5)));
     assert!(same(&Holder::DESC, &Desc::of::<Holder>(2).weaks(0b01).members(0b10)));
-    assert!(same(&Labelled::DESC, &Desc::of::<Labelled>(1).hosts(1)));
-    assert!(same(&Anything::DESC, &Desc::of::<Anything>(1).hosts(1)));
     assert!(same(&Cached::DESC, &Desc::of::<Cached>(4).values(1).ephemerons(0b10)));
     assert!(same(&Vector::DESC, &Desc::of::<Vector>(0).items(Items::Values)));
     assert!(same(&Bytes::DESC, &Desc::of::<Bytes>(1).items(Items::Words)));
@@ -120,12 +110,6 @@ fn fields_read_back_what_was_written() {
         assert_eq!(tail.next(mc), None);
         head.set_next(mc, None);
         assert_eq!(head.next(mc), None);
-
-        let label = mc.host(String::from("hi")).unwrap();
-        let l = Labelled::new(mc, Some(label)).unwrap();
-        assert_eq!(l.label(mc).unwrap().get(mc).as_deref().map(String::as_str), Some("hi"));
-        l.set_label(mc, None);
-        assert!(l.label(mc).is_none());
 
         let c = Cached::new(mc, fixnum(1), (Value::NULL, fixnum(2)), 3).unwrap();
         assert_eq!(c.cache(mc), Some((Value::NULL, fixnum(2))));
@@ -272,7 +256,7 @@ fn kinds_tell_the_group_types_apart() {
         let v = Kind::Node(n).value(mc);
         assert_eq!(v.downcast::<Node>(mc), Some(n));
     });
-    assert_eq!((Kind::BASE, Kind::END, Later::BASE, Later::END), (FIRST_TYPE, FIRST_TYPE + 12, FIRST_TYPE + 12, FIRST_TYPE + 13));
+    assert_eq!((Kind::BASE, Kind::END, Later::BASE, Later::END), (FIRST_TYPE, FIRST_TYPE + 10, FIRST_TYPE + 10, FIRST_TYPE + 11));
 }
 
 /// The arena numbers the types without a fixed number downwards from the top, so they never take a number that belongs to a group.
@@ -330,44 +314,6 @@ fn member_reads_check_the_target_type() {
         node.set_word(mc, 1, pair.to_word());
         node.next(mc);
     });
-}
-
-/// Returns the number of live host values in the arena's table.
-fn live_hosts(arena: &Arena) -> usize {
-    arena.meta.hosts.borrow().iter().filter(|s| s.value.is_some()).count()
-}
-
-/// An `AnyHost` field holds a host value of any type and keeps it alive. Each read checks
-/// the type.
-#[test]
-fn any_host_fields_hold_any_type() {
-    let mut arena = Arena::new(1 << 20, 2);
-    arena.mutate(|mc| {
-        let text = Anything::new(mc, Some(mc.host(String::from("hi")).unwrap().erase())).unwrap();
-        let number = Anything::new(mc, Some(mc.host(7i32).unwrap().into())).unwrap();
-        mc.set_root(0, Value::object(mc, text));
-        mc.set_root(1, Value::object(mc, number));
-        Anything::new(mc, Some(mc.host(String::from("gone")).unwrap().erase())).unwrap();
-    });
-    arena.set_evacuate_all(true);
-    arena.collect();
-    assert_eq!(live_hosts(&arena), 2);
-    arena.mutate(|mc| {
-        fn read<'gc>(mc: &Mutation<'gc>, i: usize) -> AnyHostRef<'gc> {
-            mc.root(i).downcast::<Anything>(mc).unwrap().what(mc).unwrap()
-        }
-        let (text, number) = (read(mc, 0), read(mc, 1));
-        assert!(text.is::<String>(mc) && !text.is::<i32>(mc));
-        assert_eq!(text.downcast_ref::<String>(mc).as_deref().map(String::as_str), Some("hi"));
-        assert!(text.downcast_ref::<i32>(mc).is_none());
-        assert_eq!(number.downcast::<i32>(mc).map(|h| *h.get(mc).unwrap()), Some(7));
-        assert!(number.downcast::<String>(mc).is_none());
-        assert!(number.assume::<String>().get(mc).is_none(), "a typed read checks the type too");
-        assert_eq!(text.downcast::<String>(mc).map(HostRef::erase), Some(text));
-        mc.root(0).downcast::<Anything>(mc).unwrap().set_what(mc, None);
-    });
-    arena.collect();
-    assert_eq!(live_hosts(&arena), 1);
 }
 
 /// A header field that is written changes nothing else in the header, and moves with its object.

@@ -3,7 +3,7 @@ use std::cell::Cell;
 use super::{Mutation, OutOfMemory};
 
 /// The bytes that an arena has charged against its limit: committed pages with their bookkeeping, roots,
-/// stacks, host values, frozen values, the collector's work lists, and the bytes that [`Charge`]s hold.
+/// stacks, frozen values, the collector's work lists, and the bytes that [`Charge`]s hold.
 ///
 /// The last bytes under the limit are a reserve. An allocation that needs the reserve succeeds, but
 /// makes a full collection due. So a heap full of garbage does not fail an allocation. One that would

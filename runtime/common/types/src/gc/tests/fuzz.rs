@@ -15,7 +15,7 @@ enum Kind<'gc> {
 /// is detected.
 #[derive(Object)]
 #[items(u64)]
-struct Obj { id: i64, next: slot::Member<Obj>, owned: slot::Host<u64>, cache: slot::Weak<Obj>, data: slot::Frozen<Box<[u64]>>, text: slot::Value }
+struct Obj { id: i64, next: slot::Member<Obj>, cache: slot::Weak<Obj>, data: slot::Frozen<Box<[u64]>>, text: slot::Value }
 
 #[derive(Object)]
 #[items(slot::Member<Obj>)]
@@ -51,7 +51,6 @@ struct Model {
     next: Option<i64>,
     len: usize,
     data: usize,
-    host: bool,
     weak: Option<i64>,
     text: Option<String>,
 }
@@ -132,13 +131,6 @@ fn verify_obj<'gc>(
         assert!((0..m.len).step_by(stride).all(|i| items.get(i) == id as u64 + i as u64), "obj {id} payload");
         let data = o.data(mc).map_or(&[][..], |d| d);
         assert!(data.iter().copied().eq((0..m.data as u64).map(|i| 5 * id as u64 + i)), "obj {id} data");
-        let host = o.owned(mc).map(|h| *h.get(mc).unwrap());
-        let expected = if m.host {
-            Some(id as u64 * 3)
-        } else {
-            None
-        };
-        assert_eq!(host, expected, "obj {id} host");
         check_weak(o.cache(mc).map(|w| w.id(mc)), m.weak, live);
         cur = o.next(mc);
         want = m.next;
@@ -227,8 +219,8 @@ fn random_text(rng: &mut Rng, max: usize) -> String {
     (0..rng.below(max + 1)).map(|_| set[rng.below(set.len())]).collect()
 }
 
-/// Runs random steps and collections, and checks the arena against a model. The model covers objects with payloads, frozen data, host
-/// values, weak references and strings; ephemeron, weak-object and strong tables; and a VM
+/// Runs random steps and collections, and checks the arena against a model. The model covers objects with payloads, frozen data,
+/// weak references and strings; ephemeron, weak-object and strong tables; and a VM
 /// stack that is written without a barrier. Environment variables select longer runs: `RAGWORT_FUZZ_SEEDS` seeds starting from
 /// `RAGWORT_FUZZ_FIRST`, with `RAGWORT_FUZZ_OPS` operations each, or the single seed
 /// `RAGWORT_FUZZ_SEED`. The seeds cycle through one roomy limit and two tight limits.
@@ -272,7 +264,6 @@ fn model_fuzz() {
                 1..=5 => 8 + rng.below(1000),
                 _ => rng.below(8),
             };
-            let host = rng.chance(3);
             let data = if rng.chance(4) {
                 rng.below(600)
             } else {
@@ -346,14 +337,10 @@ fn model_fuzz() {
                             0..=3 => {
                                 let words: Box<[u64]> = (5 * id as u64..).take(data).collect();
                                 let words = mc.frozen_owning(words, data * 8)?;
-                                let o = Obj::new(mc, id, items.get(b), None, None, words, Value::FALSE, len, 0)?;
+                                let o = Obj::new(mc, id, items.get(b), None, words, Value::FALSE, len, 0)?;
                                 let payload = o.items(mc);
                                 for i in 0..len {
                                     payload.set(mc, i, id as u64 + i as u64);
-                                }
-                                if host {
-                                    let h = mc.host(id as u64 * 3).map_err(|_| mc.out_of_memory())?;
-                                    o.set_owned(mc, Some(h));
                                 }
                                 items.set(mc, a, Some(o));
                                 Got::Done
@@ -530,7 +517,7 @@ fn model_fuzz() {
                     let w = &mut world;
                     match (op, got) {
                         (0..=3, _) => {
-                            w.objs.insert(id, Model { next: w.slots[b], len, data, host, weak: None, text: None });
+                            w.objs.insert(id, Model { next: w.slots[b], len, data, weak: None, text: None });
                             w.slots[a] = Some(id);
                             next_id += 1;
                         }
@@ -661,11 +648,9 @@ fn model_fuzz() {
         arena.collect();
         arena.collect();
         let live = world.live();
-        let hosts = live.iter().filter(|x| world.objs[x].host).count();
-        let live_hosts = arena.meta.hosts.borrow().iter().filter(|s| s.value.is_some()).count();
         // The strings are gone. The tables that held them as interned strings stay.
         let interning = arena.mutate(crate::symbol::objects_of);
-        assert_eq!((arena.objects(), live_hosts, arena.frozen_values()), (1 + live.len() + interning, hosts, live.len()));
+        assert_eq!((arena.objects(), arena.frozen_values()), (1 + live.len() + interning, live.len()));
         let (majors, minors) = arena.collections();
         assert!(majors > 0 && minors > 0);
         eprintln!("seed {seed}: {ooms} ooms, {majors} + {minors} minor collections, {} objects", arena.objects());

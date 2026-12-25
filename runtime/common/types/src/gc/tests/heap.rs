@@ -7,8 +7,6 @@ enum Kind<'gc> {
     Pair(Gc<'gc, Pair>),
     Node(Gc<'gc, Node>),
     Vector(Gc<'gc, Vector>),
-    Boxed(Gc<'gc, Boxed>),
-    Counter(Gc<'gc, Counter>),
     Holder(Gc<'gc, Holder>),
     Table(Gc<'gc, Table>),
     Cached(Gc<'gc, Cached>),
@@ -23,12 +21,6 @@ struct Node { n: u64, next: slot::Member<Node> }
 #[derive(Object)]
 #[items(slot::Value)]
 struct Vector;
-
-#[derive(Object)]
-struct Boxed { data: slot::Host<String> }
-
-#[derive(Object)]
-struct Counter { count: slot::Host<i32> }
 
 /// Holds a weak reference to a node, and a link to the next holder.
 #[derive(Object)]
@@ -147,23 +139,6 @@ fn stacks_and_vectors_are_traced_and_moved() {
         assert!(from_vector == from_stack);
         assert_eq!(from_stack.car(mc).as_fixnum(), Some(5));
     });
-}
-
-#[test]
-fn hosts_live_while_referenced() {
-    let mut arena = Arena::new(1 << 20, 1);
-    arena.mutate(|mc| {
-        let host = mc.host(String::from("kept")).unwrap();
-        let boxed = Boxed::new(mc, Some(host)).unwrap();
-        mc.set_root(0, Value::object(mc, boxed));
-        mc.host(String::from("dropped")).unwrap();
-    });
-    arena.collect();
-    arena.mutate(|mc| {
-        let boxed = mc.root(0).downcast::<Boxed>(mc).unwrap();
-        assert_eq!(*boxed.data(mc).unwrap().get(mc).unwrap(), "kept");
-    });
-    assert_eq!(arena.hosts(), 1, "the dead value's slot is dropped");
 }
 
 /// A forged reference reads as some other object or as no object. It never reads out of bounds.
@@ -365,24 +340,6 @@ fn third_full_pages_are_compacted() {
     assert!(compacted * 2 < spread, "{spread} -> {compacted}");
     let expected: i64 = (0..100_000).filter(|&i| kept(i)).sum();
     assert_eq!(sum(&mut arena), (expected, 35_000));
-}
-
-#[test]
-fn host_slots_are_reused() {
-    let mut arena = Arena::new(1 << 20, 1);
-    for i in 0..100 {
-        arena.mutate(|mc| {
-            let host = mc.host(i).unwrap();
-            let boxed = Counter::new(mc, Some(host)).unwrap();
-            mc.set_root(0, Value::object(mc, boxed));
-        });
-        arena.collect();
-    }
-    assert!(arena.hosts() <= 2, "{} host slots", arena.hosts());
-    arena.mutate(|mc| {
-        let boxed = mc.root(0).downcast::<Counter>(mc).unwrap();
-        assert_eq!(*boxed.count(mc).unwrap().get(mc).unwrap(), 99);
-    });
 }
 
 /// Objects allocated while the lazy sweep is still running are not freed by the sweep.
@@ -705,36 +662,6 @@ fn immediate_keys_keep_their_values() {
     });
 }
 
-/// Holds a host word in a field that its descriptor does not declare as a host field. The module docs allow this kind of wrong descriptor.
-struct Forgetful;
-impl Object for Forgetful {
-    const DESC: Desc = Desc::of::<Forgetful>(1);
-}
-
-/// Host references are capabilities. A stale reference must never read the value that reused its
-/// slot.
-#[test]
-fn stale_host_refs_never_read_the_next_value() {
-    let mut arena = Arena::new(1 << 20, 1);
-    arena.mutate(|mc| {
-        let user = mc.host(String::from("user")).unwrap();
-        let forgetful = mc.alloc::<Forgetful, 1>([user.to_word()]).unwrap();
-        mc.set_root(0, Value::object(mc, forgetful));
-    });
-    // No descriptor declares the host field, so the host value is not marked and dies.
-    arena.collect();
-    arena.mutate(|mc| {
-        let admin = mc.host(String::from("admin")).unwrap();
-        let forgetful = mc.root(0).downcast::<Forgetful>(mc).unwrap();
-        let stale = HostRef::<String> { id: 0, generation: 0, _marker: PhantomData };
-        assert_eq!(stale.to_word(), forgetful.word(mc, 0));
-        assert_eq!(admin.id, stale.id, "the slot should have been reused");
-        assert!(stale.get(mc).is_none());
-        assert!(!stale.erase().is::<String>(mc) && stale.erase().downcast_ref::<String>(mc).is_none());
-        assert_eq!(*admin.get(mc).unwrap(), "admin");
-    });
-}
-
 /// Index 0 means no object, so no object may be allocated there, not even a large first object.
 #[test]
 fn large_first_allocation_is_not_none() {
@@ -769,7 +696,7 @@ struct Flag(Rc<Cell<bool>>, bool);
 impl Drop for Flag {
     fn drop(&mut self) {
         self.0.set(true);
-        assert!(!self.1, "host destructor panicked");
+        assert!(!self.1, "destructor panicked");
     }
 }
 
@@ -822,15 +749,15 @@ fn many_stacks() {
     });
 }
 
-/// A panic in the destructor of a host value happens after the collection has finished, so the arena is
+/// A panic in the destructor of a frozen value happens after the collection has finished, so the arena is
 /// still usable.
 #[test]
-fn host_destructors_run_after_the_collector() {
+fn frozen_destructors_run_after_the_collector() {
     let mut arena = Arena::new(1 << 20, 1);
     let dropped = Rc::new(Cell::new(false));
     build(&mut arena, 1000);
     arena.mutate(|mc| {
-        mc.host(Flag(dropped.clone(), true)).unwrap();
+        mc.frozen(Flag(dropped.clone(), true)).unwrap();
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arena.collect()));
     assert!(result.is_err() && dropped.get());

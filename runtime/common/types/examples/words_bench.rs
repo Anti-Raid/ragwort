@@ -13,7 +13,6 @@ enum Kind<'gc> {
     Vector(Gc<'gc, Vector>),
     Holder(Gc<'gc, Holder>),
     Table(Gc<'gc, Table>),
-    HostBox(Gc<'gc, HostBox>),
     Nodes(Gc<'gc, Nodes>),
     Weaks(Gc<'gc, Weaks>),
 }
@@ -34,9 +33,6 @@ struct Holder { target: slot::Weak<Node>, next: slot::Member<Holder> }
 #[derive(Object)]
 #[items(slot::Ephemeron)]
 struct Table;
-
-#[derive(Object)]
-struct HostBox { data: slot::Host<u64> }
 
 #[derive(Object)]
 #[items(slot::Member<Node>)]
@@ -157,25 +153,6 @@ fn main() {
         arena.set_evacuate_all(true);
         let start = Instant::now();
         arena.collect();
-        start.elapsed()
-    });
-
-    time("host get 50M", 7, || {
-        let arena = Arena::new(1 << 20, 1);
-        arena.mutate(|mc| {
-            let host = mc.host(7u64).expect("host");
-            let object = HostBox::new(mc, Some(host)).expect("alloc");
-            mc.set_root(0, Value::object(mc, object));
-        });
-        let start = Instant::now();
-        arena.mutate(|mc| {
-            let host = mc.root(0).downcast::<HostBox>(mc).and_then(|h| h.data(mc)).expect("host");
-            let mut sum = 0;
-            for _ in 0..50_000_000 {
-                sum += *black_box(host).get(mc).expect("host");
-            }
-            black_box(sum);
-        });
         start.elapsed()
     });
 

@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use super::{AnyHostRef, Bits, Fields, Gc, Item, Mutation, Object, Phase, Slots, Value, WORDS, field_slot, host_parts, items_start, mask};
+use super::{Fields, Gc, Item, Mutation, Object, Slots, Value, WORDS, field_slot, items_start, mask};
 
 pub trait Raw<'gc>: Copy {
     /// Returns the word that a field declared in `Desc::members` holds for this object: the object's index.
@@ -27,10 +27,6 @@ pub trait Raw<'gc>: Copy {
 
     /// Sets weak field `field` to `target`. Marks the card dirty, so that a minor collection can clear the field, but does not shade the target.
     fn set_weak<U: Object>(self, mc: &Mutation<'gc>, field: usize, target: Option<Gc<'gc, U>>);
-
-    fn host(self, mc: &Mutation<'gc>, field: usize) -> Option<AnyHostRef<'gc>>;
-
-    fn set_host(self, mc: &Mutation<'gc>, field: usize, host: AnyHostRef<'gc>);
 
     /// Returns the object's first `N` fields. An `N` larger than the number of declared fields does not compile.
     fn fields<const N: usize>(self, mc: &Mutation<'gc>) -> Option<Fields<'gc, N>>;
@@ -112,19 +108,6 @@ impl<'gc, T: Object> Raw<'gc> for Gc<'gc, T> {
         let slot = field_slot(self, field);
         mc.heap.words()[slot].set(u64::from(target.map_or(0, |target| target.index)));
         mc.heap.dirty(slot);
-    }
-
-    #[inline]
-    fn host(self, mc: &Mutation<'gc>, field: usize) -> Option<AnyHostRef<'gc>> {
-        let (id, generation) = host_parts(self.word(mc, field))?;
-        Some(AnyHostRef { id, generation, _brand: PhantomData })
-    }
-
-    fn set_host(self, mc: &Mutation<'gc>, field: usize, host: AnyHostRef<'gc>) {
-        mc.heap.words()[field_slot(self, field)].set(host.to_word());
-        if mc.heap.m.phase.get() == Phase::Marking && mc.heap.has_bit(self.index as usize, Bits::Marks) {
-            mc.heap.mark_host(host.to_word());
-        }
     }
 
     #[inline]

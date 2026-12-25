@@ -5,7 +5,7 @@
 use std::any::Any;
 use std::marker::PhantomData;
 
-use super::{AnyHostRef, FrozenRef, Gc, HostRef, Items, Mutation, OBJECT, Object, Raw, RegionWords, TAG};
+use super::{FrozenRef, Gc, Items, Mutation, OBJECT, Object, Raw, RegionWords, TAG};
 
 pub use core::primitive::{bool, f64, i64, u32, u64};
 
@@ -17,12 +17,6 @@ pub struct Member<T>(PhantomData<fn() -> T>);
 
 /// Like [`Member`], but does not keep the target alive. The field reads as `None` once the target dies.
 pub struct Weak<T>(PhantomData<fn() -> T>);
-
-/// A field that holds a host value of type `T`, or no host value.
-pub struct Host<T>(PhantomData<fn() -> T>);
-
-/// A field that holds a host value of any type, or no host value.
-pub struct AnyHost;
 
 /// A field that holds a frozen value: a write-once `T` stored outside the region, read as `&'gc T`.
 pub struct Frozen<T>(PhantomData<fn() -> T>);
@@ -79,7 +73,6 @@ pub enum Role {
     Value,
     Member,
     Weak,
-    Host,
     Frozen,
     Ephemeron,
 }
@@ -440,57 +433,6 @@ impl Item for Tagged {
     fn store((object, tag): Self::In<'_>) -> u64 {
         let index = object.and_then(super::Value::object_parts).map_or(0, |(_, index)| index);
         u64::from(tag) << 32 | u64::from(index)
-    }
-}
-
-impl<U: Any> sealed::Sealed for Host<U> {}
-
-impl<U: Any> Slot for Host<U> {
-    const ROLE: Role = Role::Host;
-    const TYPE: FieldType = FieldType::Private;
-    type Out<'gc> = Option<HostRef<'gc, U>>;
-    type In<'gc> = Option<HostRef<'gc, U>>;
-
-    #[inline]
-    fn get<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize) -> Option<HostRef<'gc, U>> {
-        gc.host(mc, field).map(AnyHostRef::assume)
-    }
-
-    #[inline]
-    fn set<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize, value: Option<HostRef<'gc, U>>) {
-        AnyHost::set(gc, mc, field, value.map(HostRef::erase));
-    }
-
-    #[inline]
-    fn init(value: Option<HostRef<'_, U>>, words: &mut [u64]) {
-        words[0] = value.map_or(0, HostRef::to_word);
-    }
-}
-
-impl sealed::Sealed for AnyHost {}
-
-impl Slot for AnyHost {
-    const ROLE: Role = Role::Host;
-    const TYPE: FieldType = FieldType::Private;
-    type Out<'gc> = Option<AnyHostRef<'gc>>;
-    type In<'gc> = Option<AnyHostRef<'gc>>;
-
-    #[inline]
-    fn get<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize) -> Option<AnyHostRef<'gc>> {
-        gc.host(mc, field)
-    }
-
-    #[inline]
-    fn set<'gc, T: Object>(gc: Gc<'gc, T>, mc: &Mutation<'gc>, field: usize, value: Option<AnyHostRef<'gc>>) {
-        match value {
-            Some(host) => gc.set_host(mc, field, host),
-            None => gc.set_word(mc, field, 0),
-        }
-    }
-
-    #[inline]
-    fn init(value: Option<AnyHostRef<'_>>, words: &mut [u64]) {
-        words[0] = value.map_or(0, AnyHostRef::to_word);
     }
 }
 

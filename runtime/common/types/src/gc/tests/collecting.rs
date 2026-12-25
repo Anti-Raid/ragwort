@@ -200,17 +200,3 @@ fn refunded_frozen_values_are_freed_at_once() {
         assert_eq!(arena.frozen_values(), 0, "full: {full}");
     }
 }
-
-/// A held borrow of a host value would make the collection panic, so none runs while one is held.
-#[test]
-fn a_borrowed_host_value_prevents_collection() {
-    let arena = Arena::new(4 << 20, 1);
-    arena.mutate(|mc| {
-        let host = mc.host(String::from("held")).expect("room");
-        let held = host.get(mc).expect("a live host value");
-        assert!(!mc.collect_nonmoving());
-        assert_eq!(held.as_str(), "held");
-        drop(held);
-        assert!(mc.collect_nonmoving());
-    });
-}

@@ -44,7 +44,7 @@
 //!
 //! #[derive(Object)]
 //! pub struct Labelled {
-//!     label: slot::Host<String>,
+//!     label: slot::Frozen<String>,
 //!     #[header(bits, mutable)]
 //!     flags: u32,
 //! }
@@ -84,9 +84,8 @@
 //!   an `items` method for every kind of items except ephemerons. `Gc::entry` reads ephemeron items.
 //!
 //! A field holds a `Value`, a word (`u64`, `i64`, `u32`, `f64` or `bool`), a `Member<T>`, a
-//! `Weak<T>`, a `Host<T>`, an `AnyHost`, a `Frozen<T>` or an `Ephemeron`. Items can be any of
-//! these except hosts and frozen values. A `Host<T>` holds a [`HostRef`]. An `AnyHost` holds
-//! an [`AnyHostRef`], which refers to a host value of any type and checks the type on each read. Each write applies the write barrier that its kind needs. A member or weak read
+//! `Weak<T>`, a `Frozen<T>` or an `Ephemeron`. Items can be any of
+//! these except frozen values. Each write applies the write barrier that its kind needs. A member or weak read
 //! checks that the target has the type declared by the field or the items.
 //!
 //! A `u32` field with the attribute `header` lives in the object's header and takes no word of its own. `#[header(bits)]` puts it in the
@@ -205,7 +204,7 @@
 //! ```
 
 use std::any::{Any, TypeId};
-use std::cell::{Cell, OnceCell, Ref, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -537,8 +536,6 @@ pub struct Desc {
     pub values: u64,
     /// Bitmask of strong object-index fields (`0` = null).
     pub members: u64,
-    /// Bitmask of host-reference fields ([`HostRef::to_word`]; `0` = null).
-    pub hosts: u64,
     /// Bitmask of weak object-index fields (`0` = null).
     pub weaks: u64,
     /// Bitmask of frozen-value fields (`id + 1`; `0` = null).
@@ -562,7 +559,6 @@ impl Desc {
             fields,
             values: 0,
             members: 0,
-            hosts: 0,
             weaks: 0,
             frozen: 0,
             ephemerons: 0,
@@ -590,7 +586,6 @@ impl Desc {
                 Role::Value => desc.values |= bit,
                 Role::Member => desc.members |= bit,
                 Role::Weak => desc.weaks |= bit,
-                Role::Host => desc.hosts |= bit,
                 Role::Frozen => desc.frozen |= bit,
                 Role::Ephemeron => {
                     desc.ephemerons |= bit;
@@ -624,8 +619,6 @@ impl Desc {
             Role::Member
         } else if self.weaks & bit != 0 {
             Role::Weak
-        } else if self.hosts & bit != 0 {
-            Role::Host
         } else if self.frozen & bit != 0 {
             Role::Frozen
         } else if self.ephemerons & bit != 0 && field + 1 < self.fields as usize {
@@ -655,10 +648,6 @@ impl Desc {
         Self { members, ..self }.settled()
     }
 
-    pub const fn hosts(self, hosts: u64) -> Self {
-        Self { hosts, ..self }.settled()
-    }
-
     pub const fn weaks(self, weaks: u64) -> Self {
         Self { weaks, ..self }.settled()
     }
@@ -680,7 +669,7 @@ impl Desc {
     }
 
     const fn find_traces(&self) -> bool {
-        self.values | self.members | self.hosts | self.weaks | self.frozen != 0
+        self.values | self.members | self.weaks | self.frozen != 0
             || self.indexed
             || self.has_ephemerons()
             || matches!(self.items, Items::Values | Items::Members | Items::Weaks)
@@ -1368,157 +1357,6 @@ impl<'gc> Window<'gc> {
     }
 }
 
-/// A reference to a host value of type `T`. Host values are stored outside the region.
-pub struct HostRef<'gc, T> {
-    id: u32,
-    generation: u32,
-    _marker: PhantomData<(Brand<'gc>, fn() -> T)>,
-}
-
-impl<T> Clone for HostRef<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for HostRef<'_, T> {}
-
-impl<'gc, T: Any> HostRef<'gc, T> {
-    /// Borrows the host value, or returns `None` if freed. While held, [`Mutation::host`] returns [`HostError::InUse`].
-    #[inline]
-    pub fn get(self, mc: &Mutation<'gc>) -> Option<Ref<'gc, T>> {
-        self.erase().downcast_ref(mc)
-    }
-
-    /// Erases the type parameter; subsequent reads check the type dynamically.
-    pub fn erase(self) -> AnyHostRef<'gc> {
-        AnyHostRef { id: self.id, generation: self.generation, _brand: PhantomData }
-    }
-
-    /// See [`AnyHostRef::set_owned_bytes`].
-    pub fn set_owned_bytes(self, mc: &Mutation<'gc>, bytes: usize) -> Result<(), HostError> {
-        self.erase().set_owned_bytes(mc, bytes)
-    }
-
-    /// Encodes as `(generation << 32) | (id + 1)` for `Desc::hosts` fields (`0` = null).
-    pub fn to_word(self) -> u64 {
-        self.erase().to_word()
-    }
-}
-
-impl<T> fmt::Debug for HostRef<'_, T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("HostRef").field("id", &self.id).field("generation", &self.generation).finish()
-    }
-}
-
-impl<'gc, T: Any> From<HostRef<'gc, T>> for AnyHostRef<'gc> {
-    fn from(host: HostRef<'gc, T>) -> Self {
-        host.erase()
-    }
-}
-
-/// Type-erased host-value reference; reads verify both generation and dynamic type.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AnyHostRef<'gc> {
-    id: u32,
-    generation: u32,
-    _brand: Brand<'gc>,
-}
-
-impl<'gc> AnyHostRef<'gc> {
-    /// Returns the value, or `None` once the value has been freed.
-    #[inline]
-    fn value(self, mc: &Mutation<'gc>) -> Option<Ref<'gc, dyn Any>> {
-        let hosts = mc.heap.m.hosts.try_borrow().ok()?;
-        Ref::filter_map(hosts, |hosts| {
-            let slot = hosts.get(self.id as usize).filter(|slot| slot.generation == self.generation)?;
-            slot.value.as_deref()
-        })
-        .ok()
-    }
-
-    /// Returns whether the value is alive and is a `T`.
-    pub fn is<T: Any>(self, mc: &Mutation<'gc>) -> bool {
-        self.value(mc).is_some_and(|value| (*value).is::<T>())
-    }
-
-    /// Returns the value if it is alive and is a `T`. While the `Ref` is held, `Mutation::host` fails with
-    /// `HostError::InUse`.
-    #[inline]
-    pub fn downcast_ref<T: Any>(self, mc: &Mutation<'gc>) -> Option<Ref<'gc, T>> {
-        Ref::filter_map(self.value(mc)?, |value| value.downcast_ref::<T>()).ok()
-    }
-
-    /// Updates the out-of-arena byte count charged for this host value (refunding on shrink, failing
-    /// on OOM when growing). No-op if already freed; returns `HostError::InUse` while borrowed.
-    pub fn set_owned_bytes(self, mc: &Mutation<'gc>, bytes: usize) -> Result<(), HostError> {
-        let meta = mc.heap.m;
-        let mut hosts = meta.hosts.try_borrow_mut().map_err(|_| HostError::InUse)?;
-        let Some(slot) = hosts.get_mut(self.id as usize).filter(|slot| slot.generation == self.generation && slot.value.is_some()) else {
-            return Ok(());
-        };
-        if bytes > slot.owned {
-            meta.budget.charge(bytes - slot.owned)?;
-        } else {
-            meta.budget.refund(slot.owned - bytes);
-        }
-        meta.host_bytes.set(meta.host_bytes.get() - slot.owned + bytes);
-        slot.cost = slot.cost - slot.owned + bytes;
-        slot.owned = bytes;
-        Ok(())
-    }
-
-    /// Returns a typed reference if the value is alive and is a `T`.
-    pub fn downcast<T: Any>(self, mc: &Mutation<'gc>) -> Option<HostRef<'gc, T>> {
-        if self.is::<T>(mc) {
-            Some(self.assume())
-        } else {
-            None
-        }
-    }
-
-    /// Returns a typed reference without checking the type. `HostRef::get` checks the type on every read.
-    fn assume<T>(self) -> HostRef<'gc, T> {
-        HostRef { id: self.id, generation: self.generation, _marker: PhantomData }
-    }
-
-    /// Returns the word that a host field holds. See [`HostRef::to_word`].
-    pub fn to_word(self) -> u64 {
-        u64::from(self.generation) << 32 | (u64::from(self.id) + 1)
-    }
-}
-
-fn host_parts(word: u64) -> Option<(u32, u32)> {
-    Some(((word as u32).checked_sub(1)?, (word >> 32) as u32))
-}
-
-struct HostSlot {
-    generation: u32,
-    marked: bool,
-    /// Total bytes charged for this slot (`size_of::<T>() + HOST_COST + owned`), refunded on collection.
-    cost: usize,
-    /// Out-of-arena bytes reported via [`AnyHostRef::set_owned_bytes`].
-    owned: usize,
-    value: Option<Box<dyn Any>>,
-}
-
-/// Fixed overhead charged per host slot (slot + `Box` header).
-const HOST_COST: usize = 32;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum HostError {
-    /// A `Ref` from `HostRef::get` is still held.
-    InUse,
-    OutOfMemory,
-}
-
-impl From<OutOfMemory> for HostError {
-    fn from(_: OutOfMemory) -> Self {
-        Self::OutOfMemory
-    }
-}
-
 /// Lazily chunked table of `C * N` entries (first `C` allocated up front; remaining chunks on demand).
 /// `u16` indexing elides bounds checks when `C * N == 65536`.
 struct Chunked<T, const C: usize, const N: usize> {
@@ -1895,10 +1733,6 @@ struct Meta {
     rooted: Rc<RootTable>,
     /// Unique arena ID checked by external handles.
     id: u64,
-    hosts: RefCell<Vec<HostSlot>>,
-    free_hosts: RefCell<Vec<u32>>,
-    /// Dead host values queued for deferred dropping outside the collector.
-    dead_hosts: RefCell<Vec<Box<dyn Any>>>,
     frozen: FrozenTable,
     host_marks: HostMarks,
     work: RefCell<Work>,
@@ -1948,8 +1782,6 @@ struct Meta {
     evacuations: Cell<u64>,
     /// Count of weak references cleared because their target, a table shape or a symbol, died. See [`Arena::hint_changes`].
     hint_deaths: Cell<u64>,
-    /// Bytes charged for live host values.
-    host_bytes: Cell<usize>,
     /// Bytes that the host reported with [`Mutation::charge_outer`], against the budget and only for pacing.
     outer_charged: Cell<usize>,
     outer_paced: Cell<usize>,
@@ -1962,8 +1794,6 @@ struct Meta {
     minor_last: Cell<bool>,
     /// `paced_bytes()` when the last major cycle ended, less the outer bytes given back since. It sets the threshold.
     settled: Cell<usize>,
-    /// Minimum starting generation for newly appended host slots (exceeds all truncated slots so stale refs never alias).
-    host_floor: Cell<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -1989,7 +1819,7 @@ impl Meta {
         self.marking.set(u64::from(phase == Phase::Marking));
     }
 
-    /// Returns the heap size tracked for GC pacing: occupied pages plus live host, old frozen and old outer bytes
+    /// Returns the heap size tracked for GC pacing: occupied pages plus old frozen and old outer bytes
     /// (since only major collections reclaim them).
     fn paced_bytes(&self) -> usize {
         self.inner_bytes() + self.outer_bytes() - self.outer_young.get()
@@ -1997,7 +1827,7 @@ impl Meta {
 
     /// Returns the part of [`Meta::paced_bytes`] that the arena itself holds.
     fn inner_bytes(&self) -> usize {
-        self.occupied.get() * PAGE * 8 + self.host_bytes.get() + self.frozen.live()
+        self.occupied.get() * PAGE * 8 + self.frozen.live()
     }
 
     /// Returns the bytes that the host reported for what its externals keep alive.
@@ -2075,9 +1905,6 @@ impl Meta {
     /// Returns whether no table that a collection changes is borrowed.
     fn tables_free(&self) -> bool {
         self.work.try_borrow_mut().is_ok()
-            && self.hosts.try_borrow_mut().is_ok()
-            && self.free_hosts.try_borrow_mut().is_ok()
-            && self.dead_hosts.try_borrow_mut().is_ok()
             && self.handles.try_borrow_mut().is_ok()
             && self.stacks.try_borrow_mut().is_ok()
             && self.lingering.try_borrow_mut().is_ok()
@@ -2094,9 +1921,9 @@ impl Meta {
         self.room() <= self.cycle_work() / MAX_PACE + MIN_SLICE
     }
 
-    /// Returns total bytes allocated in young objects/frozen values plus live host values and outer bytes.
+    /// Returns total bytes allocated in young objects/frozen values plus outer bytes.
     fn made(&self) -> usize {
-        self.young_bytes() + self.host_bytes.get() + self.outer_bytes()
+        self.young_bytes() + self.outer_bytes()
     }
 
     /// Returns young bytes (objects + young frozen values) reclaimable by a minor collection.
@@ -2138,12 +1965,6 @@ impl Meta {
     }
 }
 
-/// Shrinks the capacity of `table` if most of it is unused. Some spare capacity is kept, so the table does not regrow at once.
-fn shrink<T>(table: &mut Vec<T>) {
-    if table.capacity() > 4 * table.len() + 64 {
-        table.shrink_to(2 * table.len() + 16);
-    }
-}
 /// The most outer bytes that are only paced. The limit keeps sums of sizes in range on wasm32.
 const MAX_PACED: usize = usize::MAX / 4;
 /// The bytes charged for a committed page: its words and its `Page` record.
@@ -2183,7 +2004,7 @@ const MAX_ITEMS: usize = if usize::BITS > 32 {
 } else {
     usize::MAX / 16
 };
-/// The most dead host values, and the most dead frozen values, that one [`Arena::maybe_collect`] frees.
+/// The most dead frozen values that one [`Arena::maybe_collect`] frees.
 const FREE_BATCH: usize = 1024;
 
 /// Counts a running [`Arena::mutate`] until it returns or unwinds.
@@ -2221,7 +2042,7 @@ impl Drop for Arena {
 
 impl Arena {
     /// Creates an arena with a `limit`-byte budget and `roots` value roots.
-    /// Region objects are capped at [`REGION`] bytes; host and frozen values may use the remainder.
+    /// Region objects are capped at [`REGION`] bytes; frozen values may use the remainder.
     ///
     /// # Panics
     ///
@@ -2282,17 +2103,12 @@ impl Arena {
             handles: RefCell::new(Vec::new()),
             rooted: Rc::new(RootTable::new(id)),
             id,
-            hosts: RefCell::new(Vec::new()),
-            free_hosts: RefCell::new(Vec::new()),
-            dead_hosts: RefCell::new(Vec::new()),
-            host_bytes: Cell::new(0),
             outer_charged: Cell::new(0),
             outer_paced: Cell::new(0),
             outer_young: Cell::new(0),
             outer_new: Cell::new(0),
             minor_last: Cell::new(false),
             settled: Cell::new(0),
-            host_floor: Cell::new(0),
             frozen: FrozenTable::new(limit),
             host_marks: HostMarks::new(),
             work: RefCell::new(Work::default()),
@@ -2335,7 +2151,7 @@ impl Arena {
         view(&self.memory, &self.records, &self.meta)
     }
 
-    /// Finalizes a collection: releases excess free pages, drops up to `free` dead host and frozen
+    /// Finalizes a collection: releases excess free pages, drops up to `free` dead frozen
     /// values (bounding drop pauses), and reconciles collector-table budget charges.
     fn finish(&mut self, free: usize) {
         // Dead values that a collection inside a mutation refunded are freed at once, so memory does not stay over the limit.
@@ -2345,12 +2161,6 @@ impl Arena {
             free
         };
         self.settle();
-        let dead = {
-            let mut dead = self.meta.dead_hosts.borrow_mut();
-            let keep = dead.len().saturating_sub(free);
-            dead.split_off(keep)
-        };
-        drop(dead);
         let meta = &mut self.meta;
         meta.frozen.free_dead(&meta.budget, free);
         self.charge_tables();
@@ -2365,9 +2175,6 @@ impl Arena {
         let work = meta.work.borrow();
         let bytes = (work.gray.capacity() + work.holders.capacity() + work.ephemerons.capacity()) * size_of::<u32>()
             + (work.fixups.capacity() + work.weak_runs.capacity()) * size_of::<(u32, u32)>()
-            + meta.hosts.borrow().capacity() * size_of::<HostSlot>()
-            + meta.free_hosts.borrow().capacity() * size_of::<u32>()
-            + meta.dead_hosts.borrow().capacity() * size_of::<Box<dyn Any>>()
             + meta.stacks.borrow().capacity() * size_of::<Rc<StackRecord>>()
             + meta.lingering.borrow().capacity() * size_of::<u32>()
             + meta.handles.borrow().capacity() * size_of::<Rc<RootRecord>>()
@@ -2433,14 +2240,12 @@ impl Arena {
         if !self.meta.refunded_dead.replace(false) {
             return;
         }
-        let dead = std::mem::take(&mut *self.meta.dead_hosts.borrow_mut());
-        drop(dead);
         let meta = &mut self.meta;
         meta.frozen.free_dead(&meta.budget, usize::MAX);
     }
 
     /// Does the collector's work that is due: a minor collection once the nursery is full, the start or a slice of a major cycle
-    /// as the pacing asks, and one batch of dead host and frozen values. Runs a full collection instead if an allocation failed or
+    /// as the pacing asks, and one batch of dead frozen values. Runs a full collection instead if an allocation failed or
     /// drew on the reserve since the last call. Objects may move.
     ///
     /// Fails if a full collection leaves less than an eighth of the limit free. The arena is then starved: each further call runs
@@ -2473,7 +2278,6 @@ impl Arena {
             || meta.stress.get().is_some()
             || meta.made() >= meta.due_at.get()
             || meta.refunded_dead.get()
-            || !meta.dead_hosts.borrow().is_empty()
             || meta.frozen.has_dead()
     }
 
@@ -2544,7 +2348,7 @@ impl Arena {
         self.finish(usize::MAX);
     }
 
-    /// Starts a major cycle if idle, performs ~`work` bytes of GC work, and drops one batch of dead host/frozen values.
+    /// Starts a major cycle if idle, performs ~`work` bytes of GC work, and drops one batch of dead frozen values.
     pub fn collect_slice(&mut self, work: usize) {
         self.heap().start();
         self.heap().work(work);
@@ -2632,10 +2436,6 @@ impl Arena {
         words * 8
     }
 
-    pub fn hosts(&self) -> usize {
-        self.meta.hosts.borrow().len()
-    }
-
     /// Returns the number of values that [`Handle`]s keep alive in the arena's root table. A value with several handles counts once for each.
     pub fn handles(&self) -> usize {
         self.meta.rooted.held()
@@ -2714,7 +2514,7 @@ impl Arena {
         self.meta.frozen.count()
     }
 
-    /// Returns the bytes charged against the limit: committed pages, roots, stacks, host values, frozen values, the
+    /// Returns the bytes charged against the limit: committed pages, roots, stacks, frozen values, the
     /// collector's tables, and `Charge`s.
     pub fn used(&self) -> usize {
         self.meta.budget.used()
@@ -3044,46 +2844,6 @@ impl<'gc> Mutation<'gc> {
     /// while this number is unchanged.
     pub(crate) fn moves(&self) -> u64 {
         self.heap.m.evacuations.get()
-    }
-
-    /// Stores `value` in the host table, charging `size_of::<T>() + HOST_COST`. Use [`HostRef::set_owned_bytes`] for out-of-line allocations.
-    pub fn host<T: Any>(&self, value: T) -> Result<HostRef<'gc, T>, HostError> {
-        let meta = self.heap.m;
-        let mut hosts = meta.hosts.try_borrow_mut().map_err(|_| HostError::InUse)?;
-        meta.budget.count_allocation()?;
-        let cost = size_of::<T>() + HOST_COST;
-        meta.budget.ensure(cost)?;
-        // Allocate black during marking so the new host value survives the active cycle.
-        let marked = meta.phase.get() == Phase::Marking;
-        let value: Box<dyn Any> = Box::new(value);
-        let id = match meta.free_hosts.borrow_mut().pop() {
-            Some(id) => id,
-            None => {
-                let Some(id) = u32::try_from(hosts.len()).ok().filter(|&id| id < u32::MAX) else {
-                    return Err(meta.budget.fail().into());
-                };
-                if hosts.len() == hosts.capacity() {
-                    // Charge table growth up front so it respects the arena budget.
-                    let more = hosts.capacity().max(16);
-                    meta.budget.ensure(cost + more * size_of::<HostSlot>())?;
-                    let before = hosts.capacity();
-                    hosts.reserve_exact(more);
-                    let grown = (hosts.capacity() - before) * size_of::<HostSlot>();
-                    meta.budget.force(grown);
-                    meta.tables.set(meta.tables.get() + grown);
-                }
-                hosts.push(HostSlot { generation: meta.host_floor.get(), marked: false, cost: 0, owned: 0, value: None });
-                id
-            }
-        };
-        meta.budget.force(cost);
-        let slot = &mut hosts[id as usize];
-        slot.value = Some(value);
-        slot.marked = marked;
-        slot.cost = cost;
-        slot.owned = 0;
-        meta.host_bytes.set(meta.host_bytes.get() + cost);
-        Ok(HostRef { id, generation: slot.generation, _marker: PhantomData })
     }
 
     /// Stores an immutable `value` outside the region as a `Frozen<T>` (read as `&'gc T`).
@@ -3823,14 +3583,6 @@ impl<'a> Heap<'a> {
         }
     }
 
-    /// Marks the host value that `word` refers to, if the generation of its slot still matches.
-    fn mark_host(self, word: u64) {
-        let Some((id, generation)) = host_parts(word) else { return };
-        if let Some(host) = self.m.hosts.borrow_mut().get_mut(id as usize).filter(|host| host.generation == generation) {
-            host.marked = true;
-        }
-    }
-
     #[inline]
     fn ephemeron_at(self, slot: usize) -> Option<(Value<'a>, Value<'a>)> {
         let key = Value::from_bits(self.words()[slot].get());
@@ -3981,7 +3733,6 @@ impl<'a> Heap<'a> {
         if !evacuating {
             pages.for_each(|page| page.evacuating().set(false));
         }
-        meta.hosts.borrow_mut().iter_mut().for_each(|host| host.marked = false);
         meta.frozen.clear_marks();
         meta.host_marks.clear();
         meta.evacuating.set(evacuating);
@@ -4058,7 +3809,7 @@ impl<'a> Heap<'a> {
     }
 
     /// Finishes marking atomically: rescans roots (no root write barriers), processes ephemerons and
-    /// weak refs, evacuates candidate pages, sweeps hosts/frozen tables, and enters `Phase::Sweeping`.
+    /// weak refs, evacuates candidate pages, sweeps the frozen table, and enters `Phase::Sweeping`.
     fn atomic(self, work: &mut Work) {
         let meta = self.m;
         self.mark_roots(work);
@@ -4071,7 +3822,6 @@ impl<'a> Heap<'a> {
         }
         meta.frozen.sweep_all(&meta.budget, meta.nonmoving.get());
         meta.host_marks.finish();
-        self.sweep_hosts();
         for (index, page) in self.pages(0..meta.used.get()).enumerate() {
             self.clear_cards(index);
             page.evacuating().set(false);
@@ -4087,36 +3837,6 @@ impl<'a> Heap<'a> {
         work.holders.clear();
         work.weak_runs.clear();
         work.ephemerons.clear();
-    }
-
-    /// Frees unmarked host values, trims trailing free slots, and rebuilds `free_hosts` lowest-ID-first
-    /// so live slots compact toward the front.
-    fn sweep_hosts(self) {
-        #[inline(always)]
-        fn free(host: &HostSlot) -> bool {
-            host.value.is_none() && host.generation < u32::MAX
-        }
-        let meta = self.m;
-        let mut hosts = meta.hosts.borrow_mut();
-        let mut dead = meta.dead_hosts.borrow_mut();
-        for host in hosts.iter_mut() {
-            if !host.marked && let Some(value) = host.value.take() {
-                dead.push(value);
-                meta.budget.refund(host.cost);
-                meta.host_bytes.set(meta.host_bytes.get() - std::mem::take(&mut host.cost));
-                // A slot whose generation reaches `u32::MAX` is retired and is never reused.
-                host.generation = host.generation.saturating_add(1);
-            }
-        }
-        let len = hosts.iter().rposition(|host| !free(host)).map_or(0, |index| index + 1);
-        let floor = hosts[len..].iter().map(|host| host.generation).max().unwrap_or(0);
-        meta.host_floor.set(meta.host_floor.get().max(floor));
-        hosts.truncate(len);
-        shrink(&mut hosts);
-        let mut ids = meta.free_hosts.borrow_mut();
-        ids.clear();
-        ids.extend((0..len as u32).rev().filter(|&id| free(&hosts[id as usize])));
-        shrink(&mut ids);
     }
 
     fn finish_cycle(self) {
@@ -4431,13 +4151,6 @@ impl<'a> Heap<'a> {
                 }
                 bits &= bits - 1;
             }
-        }
-        let mut bits = desc.hosts;
-        while bits != 0 {
-            if let Some(slot) = fields.get(bits.trailing_zeros() as usize) {
-                self.mark_host(slot.get());
-            }
-            bits &= bits - 1;
         }
         let mut bits = desc.frozen;
         while bits != 0 {
