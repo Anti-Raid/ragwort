@@ -19,7 +19,7 @@ fn a_procedure_is_inlined_wherever_it_is_defined() {
     // Across files too.
     let files = [("one", "(define (outer x)\n  (+ 1 (helper x)))"), ("two", "(define (helper y)\n  (car y))\n((vector-ref (vector outer) 0) 5)")];
     let mut repl = arena();
-    let Loaded::Raised(raised) = repl.load("main", &files, LOAD_FUEL).expect("a load") else { panic!("it raises") };
+    let Outcome::Raised(raised) = repl.load("main", &files, LOAD_FUEL).expect("a load") else { panic!("it raises") };
     assert_eq!(repl.runtime.report(&raised), "error: car: wrong type of argument: 5\n  in helper [inlined] (two:2)\n  in outer (one:2)");
 }
 
@@ -88,7 +88,7 @@ fn an_assigned_procedure_is_called_wherever_it_is_defined() {
     // An assignment in a later file counts too.
     let files = [("one", "(define (f y) (sq y)) (define (sq x) (* x x)) (define before (f 5))"), ("two", "(set! sq (lambda (x) (+ x 1))) (list before (f 5))")];
     let mut repl = arena();
-    let Loaded::Ran { last, .. } = repl.load("main", &files, LOAD_FUEL).expect("a load") else { panic!("it runs") };
+    let Outcome::Ran { last, .. } = repl.load("main", &files, LOAD_FUEL).expect("a load") else { panic!("it runs") };
     assert_eq!(repl.runtime.print(&last, true), "(25 6)");
 }
 
@@ -134,7 +134,7 @@ const fn capped(limit: u32) -> CompilerOptions {
 }
 
 /// Loads `text` as `main` with `own`, seeing the libraries.
-fn load_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> Loaded {
+fn load_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> Outcome {
     let implicit: Vec<&Root> = repl.prelude.iter().collect();
     repl.runtime.load_source_with("main", &[("main", text)], &repl.libraries, &implicit, LOAD_FUEL, &own).expect("a load")
 }
@@ -142,20 +142,18 @@ fn load_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> Loaded {
 /// Returns the report of what `text` raises, loaded with `own`.
 fn reported_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> String {
     match load_own(repl, text, own) {
-        Loaded::Raised(raised) => repl.runtime.report(&raised),
-        Loaded::Ran { .. } => panic!("{text} raised nothing"),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
+        Outcome::Raised(raised) => repl.runtime.report(&raised),
+        Outcome::Ran { .. } => panic!("{text} raised nothing"),
+        Outcome::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
     }
 }
 
 /// Returns the written value of the last form of `text`, loaded with `own`.
 fn eval_own(repl: &mut Repl, text: &str, own: CompilerOptions) -> String {
     match load_own(repl, text, own) {
-        Loaded::Ran { last, .. } => repl.runtime.print(&last, true),
-        Loaded::Raised(raised) => panic!("{text} raised: {}", repl.runtime.report(&raised)),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
+        Outcome::Ran { last, .. } => repl.runtime.print(&last, true),
+        Outcome::Raised(raised) => panic!("{text} raised: {}", repl.runtime.report(&raised)),
+        Outcome::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
     }
 }
 
@@ -174,7 +172,7 @@ fn with_own_inlining_off_no_own_call_is_inlined() {
     let without = CompilerOptions { cp0: Cp0Passes::all() - Cp0Passes::OWN, ..ON };
     assert_eq!(reported_own(&mut repl, after, without), "error: car: wrong type of argument: 5\n  in helper (main:4)\n  in outer (main:2)");
     // A later load with the default inlines again: the setting is the load's.
-    let Loaded::Raised(raised) = repl.load("main", &[("main", after)], LOAD_FUEL).expect("a load") else { panic!("it raises") };
+    let Outcome::Raised(raised) = repl.load("main", &[("main", after)], LOAD_FUEL).expect("a load") else { panic!("it raises") };
     assert_eq!(repl.runtime.report(&raised), "error: car: wrong type of argument: 5\n  in helper [inlined] (main:4)\n  in outer (main:2)");
 }
 

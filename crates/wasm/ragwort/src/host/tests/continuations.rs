@@ -1,8 +1,8 @@
 //! `call/cc` over stacks of every size. The runtime copies a few records, moves more into the continuation, and takes over the
 //! whole segment of a deep stack, so each program runs at depths that reach each of the three.
 
-use super::support::{Loader, runtime};
-use crate::host::{Fault, Loaded, PrintMode};
+use super::support::{Loader, Outcome, runtime};
+use crate::host::{Fault, PrintMode};
 
 /// The heap of the runtimes of these tests.
 const HEAP: u32 = 32 << 20;
@@ -30,8 +30,8 @@ const PLAIN: &str = "(require scheme)
 fn printed(loader: &mut Loader, source: &str) -> String {
     let loaded = loader.load("main", source);
     match loaded {
-        Loaded::Raised(raised) => panic!("{source} raised {}", loader.report(&raised)),
-        Loaded::Failed(error) => panic!("{source} does not load: {}", loader.problem(&error)),
+        Outcome::Raised(raised) => panic!("{source} raised {}", loader.report(&raised)),
+        Outcome::Failed(error) => panic!("{source} does not load: {}", loader.problem(&error)),
         ran => {
             let (_, last) = loader.ran(ran);
             loader.print(&last, PrintMode::Write)
@@ -294,7 +294,7 @@ fn work_left_after(loader: &mut Loader, depth: usize, count: usize) -> Result<u6
          (deep {depth} (lambda () (many {count})))"
     );
     let loaded = loader.load_with("main", &[("main", &source)], &[], 1 << 40)?;
-    assert!(matches!(loaded, Loaded::Ran { .. }));
+    assert!(matches!(loaded, Outcome::Ran { .. }));
     let mut step = loader.runtime.step()?;
     step.host()?.base().work_left()
 }

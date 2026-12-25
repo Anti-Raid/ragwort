@@ -1,7 +1,7 @@
 //! Error objects made by the host.
 
-use super::support::{FUEL, Loader};
-use crate::host::{ErrorKind, Fault, Loaded, PrintMode, Resumed, Root, TraceCall};
+use super::support::{FUEL, Loader, Outcome};
+use crate::host::{ErrorKind, Fault, PrintMode, Resumed, Root, TraceCall};
 
 const HEAP: u32 = 48 << 20;
 
@@ -12,7 +12,7 @@ fn waiting(loader: &mut Loader, source: &str) -> Root {
         step.host().expect("memory").new_coroutine().expect("room")
     };
     let loaded = loader.load_on("main", &[("main", source)], &[], &co, FUEL).expect("the load runs");
-    assert!(matches!(loaded, Loaded::Yielded { .. }));
+    assert!(matches!(loaded, Outcome::Yielded(_)));
     co
 }
 

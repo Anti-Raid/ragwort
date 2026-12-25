@@ -1,9 +1,9 @@
 //! How values and errors are written: with `gc_print`, and in the message of a load that raised. Each text is checked against the
 //! VM's.
 
-use super::support::{FUEL, Loader};
+use super::support::{FUEL, Loader, Outcome};
 use super::vm_recorded::vm_recorded_text;
-use crate::host::{Fault, Loaded, PrintMode, REPORT_LIMIT, Root};
+use crate::host::{Fault, PrintMode, REPORT_LIMIT, Root};
 
 /// The heap of the runtimes of these tests.
 const HEAP: u32 = 16 << 20;
@@ -18,10 +18,10 @@ fn printed_on_vm(source: &str, mode: PrintMode) -> String {
 fn printed(source: &str, mode: PrintMode) -> String {
     let mut loader = Loader::bare(HEAP);
     match loader.load("main", source) {
-        Loaded::Ran { last, .. } => loader.print(&last, mode),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Raised(raised) => loader.report(&raised),
-        Loaded::Failed(error) => panic!("the source does not load: {}", loader.problem(&error)),
+        Outcome::Ran { last, .. } => loader.print(&last, mode),
+        Outcome::Yielded(_) | Outcome::HostYielded(_) => panic!("a form yielded"),
+        Outcome::Raised(raised) => loader.report(&raised),
+        Outcome::Failed(error) => panic!("the source does not load: {}", loader.problem(&error)),
     }
 }
 

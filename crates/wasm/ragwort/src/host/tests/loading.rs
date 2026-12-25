@@ -4,8 +4,8 @@
 use ragwort_wasm_engine::Engine;
 use ragwort_wasm_wasmtime::{EngineOptions, Pooling, Wasmtime};
 
-use super::support::{FUEL, Loader, asset};
-use crate::host::{HostFunctions, Fault, Loaded, Runtime};
+use super::support::{FUEL, Loader, Outcome, asset};
+use crate::host::{HostFunctions, Fault, Runtime};
 
 /// The heap of the runtimes of these tests.
 const HEAP: u32 = 48 << 20;
@@ -177,7 +177,7 @@ fn load_errors_say_what_and_where() {
     ];
     let mut loader = Loader::scheme(HEAP);
     for (source, problem, wrong) in cases {
-        let Loaded::Failed(error) = loader.load("main", source) else { panic!("{source} loads") };
+        let Outcome::Failed(error) = loader.load("main", source) else { panic!("{source} loads") };
         let found = loader.problem(&error);
         assert_eq!(found.to_string(), problem, "{source}");
         let place = found.place.expect("a place");
@@ -247,7 +247,7 @@ fn a_raise_part_way_keeps_what_the_forms_before_it_did() {
     loader.add("counter", COUNTER);
     // The forms run in order: the first counts, the second raises, and the third never runs.
     let loaded = loader.load("main", "(require scheme counter) (bump!) (raise 7) (bump!)");
-    let Loaded::Raised(raised) = loaded else { panic!("{loaded:?}") };
+    let Outcome::Raised(raised) = loaded else { panic!("{loaded:?}") };
     assert_eq!(loader.word(&raised.value).as_fixnum(), Some(7));
     assert_eq!(loader.number("(require scheme counter) (seen)"), 1);
 }
@@ -314,7 +314,7 @@ fn a_module_of_several_files_loads_in_order() {
     // An error in the second file is placed in that file.
     let files = [("a.rg", "(define x 40)"), ("c.rg", "(rg/intr + x\n  nowhere)")];
     let loaded = loader.load_with("bad", &files, &[], FUEL).expect("the load runs");
-    let Loaded::Failed(error) = loaded else { panic!("{loaded:?}") };
+    let Outcome::Failed(error) = loaded else { panic!("{loaded:?}") };
     assert_eq!(loader.problem(&error).to_string(), "c.rg:2:3: undefined identifier");
 }
 
@@ -325,7 +325,7 @@ fn an_error_of_a_form_compiled_late_is_placed_in_its_own_file() {
     let late = [("a.rg", "(define (g) 1)"), ("b.rg", "(define (f) (rg/loop l () (rg/intr + (g) (rg/break l 2))))"), ("c.rg", "(define (h) 2)")];
     let loaded = loader.load_with("late", &late, &[], FUEL).expect("the load runs");
     // A compile error has no position.
-    let Loaded::Failed(error) = loaded else { panic!("{loaded:?}") };
+    let Outcome::Failed(error) = loaded else { panic!("{loaded:?}") };
     let problem = loader.problem(&error);
     assert_eq!((problem.file.as_str(), problem.place), ("b.rg", None), "{problem}");
     assert_eq!(problem.to_string(), format!("b.rg: {}", problem.message));
@@ -341,14 +341,14 @@ fn a_module_sees_its_implicit_modules() {
     let (_, last) = loader.ran(loaded);
     assert_eq!(loader.word(&last).as_fixnum(), Some(42));
     // Without it, the name is unknown.
-    assert!(matches!(loader.load("alone", "(helper 21)"), Loaded::Failed(_)));
+    assert!(matches!(loader.load("alone", "(helper 21)"), Outcome::Failed(_)));
 }
 
 #[test]
 fn a_load_returns_the_warnings_of_its_compile() {
     let mut loader = Loader::scheme(HEAP);
     let loaded = loader.load("main", "(require scheme)\n(define (f x) (case (type-of x) [(strng) 1] [else 2]))\n(f 1)");
-    let Loaded::Ran { last, warnings, .. } = loaded else { panic!("{loaded:?}") };
+    let Outcome::Ran { last, warnings, .. } = loaded else { panic!("{loaded:?}") };
     assert_eq!(loader.word(&last).as_fixnum(), Some(2));
     assert_eq!(loader.strings(&warnings), ["main:2:35: warning: unknown type-of kind: this datum will never match"]);
 }

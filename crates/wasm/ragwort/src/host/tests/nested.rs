@@ -3,6 +3,7 @@
 use ragwort_wasm_engine::layout::VALUE_VOID;
 
 use crate::host::base::records;
+use crate::host::support::Outcome;
 use crate::host::{MAX_NESTED_RUNS, Root};
 
 use super::*;
@@ -41,14 +42,14 @@ fn rest(args: Args, first: u32) -> Result<Vec<Slot>, Fault> {
 /// `(run-new f arg ...)`: calls `f` on a new coroutine.
 fn run_new(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.new_coroutine()?;
-    let ran = host.run_on(&co, args.at(0)?, &rest(args, 1)?);
+    let ran = host.run_in_coroutine(&co, args.at(0)?, &rest(args, 1)?);
     told(host, ran)
 }
 
 /// `(run-in co f arg ...)`: calls `f` on the coroutine `co`.
 fn run_in(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.root_slot(args.at(0)?)?;
-    let ran = host.run_on(&co, args.at(1)?, &rest(args, 2)?);
+    let ran = host.run_in_coroutine(&co, args.at(1)?, &rest(args, 2)?);
     told(host, ran)
 }
 
@@ -87,12 +88,12 @@ fn load(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.root_slot(args.at(0)?)?;
     let text = host.read_string(args.at(1)?)?;
     let libraries = host.push_table()?;
-    match host.load("inner", &[("inner", &text)], libraries, &[], &co) {
-        Ok(Loaded::Ran { last, .. }) => Ok(Reply::Value(host.push_root(&last)?)),
-        Ok(Loaded::Yielded { values, .. }) => told(host, Ok(Resumed::Yielded(values))),
-        Ok(Loaded::HostYielded { values, .. }) => told(host, Ok(Resumed::HostYielded(values))),
-        Ok(Loaded::Raised(raised)) => told(host, Ok(Resumed::Raised(raised))),
-        Ok(Loaded::Failed(error)) => {
+    match Outcome::of(host, "inner", &[("inner", &text)], libraries, &[], &co) {
+        Ok(Outcome::Ran { last, .. }) => Ok(Reply::Value(host.push_root(&last)?)),
+        Ok(Outcome::Yielded(values)) => told(host, Ok(Resumed::Yielded(values))),
+        Ok(Outcome::HostYielded(values)) => told(host, Ok(Resumed::HostYielded(values))),
+        Ok(Outcome::Raised(raised)) => told(host, Ok(Resumed::Raised(raised))),
+        Ok(Outcome::Failed(error)) => {
             let error = host.push_root(&error)?;
             let problem = host.load_problem(error)?.message;
             Ok(Reply::Value(host.push_string(&problem)?))
@@ -112,7 +113,7 @@ fn pause_kept(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
 /// `(swallow f)`: runs `f` and hides every failure.
 fn swallow(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.new_coroutine()?;
-    let _ran = host.run_on(&co, args.at(0)?, &[]);
+    let _ran = host.run_in_coroutine(&co, args.at(0)?, &[]);
     Ok(Reply::Value(host.base_mut().push_args(&[Word::from_bits(VALUE_VOID)])?))
 }
 
@@ -192,9 +193,8 @@ fn the_calling_coroutine_goes_on() {
 #[test]
 fn a_running_coroutine_is_refused() {
     let mut loader = loader();
-    // The source does not even compile: the load is refused before that.
     let calls = "(define (tries co) (list (rg/host run-in co (lambda () 1)) (rg/host resume co) (rg/host resume-error co 1) (rg/host reset co)
-            (rg/host load co \"(\")))
+            (rg/host load co \"1\")))
         (define refused '((\"the coroutine is running\") (\"the coroutine is running\") (\"the coroutine is running\")
                           (\"the coroutine is running\") (\"the coroutine is running\")))";
     // The main one, from itself and from another one.
@@ -241,6 +241,17 @@ fn the_deepest_run_can_load() {
         MAX_NESTED_RUNS - 1
     );
     assert_eq!(loader.shows(&source), "((1 2) #t)");
+}
+
+#[test]
+fn a_function_that_can_run_no_code_can_load_none() {
+    let mut loader = loader();
+    let source = format!(
+        "(define (deep n) (cadr (rg/host run-new (lambda () (if (= n 0) (list (rg/host load (make-coroutine void) \"(nowhere)\")) (deep (- n 1)))))))
+         (deep {})",
+        MAX_NESTED_RUNS - 1
+    );
+    assert_eq!(loader.shows(&source), "((\"too many host functions run code inside each other\"))");
 }
 
 #[test]

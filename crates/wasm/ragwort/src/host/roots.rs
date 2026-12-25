@@ -10,7 +10,7 @@ use crate::host::base::RootSlot;
 
 /// The root slots of one runtime that [`Host::root_slot`](crate::host::Host::root_slot) gives out.
 ///
-/// Make one after `gc_init`, and pass it to every [`Host`](crate::host::Host) of that runtime.
+/// It is part of the runtime's [`State`](crate::host::State).
 #[derive(Debug)]
 pub struct Roots {
     runtime: u64,

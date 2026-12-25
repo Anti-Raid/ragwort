@@ -58,9 +58,8 @@ fn a_pair_is_the_one_that_the_runtime_makes() {
     }
     let addresses = Addresses::read(step.instance()).expect("the addresses");
     let mut watched = Watched { access: step.instance(), calls: Vec::new() };
-    let roots = Roots::new(RootSlot::new(0));
-    let externals = Externals::default();
-    let mut host = Host::new(BaseHost::new(&mut watched, &addresses), &roots, &externals).expect("memory");
+    let state = State::new(RootSlot::new(0));
+    let mut host = Host::new(BaseHost::new(&mut watched, &addresses), &state).expect("memory");
     for (index, tail) in tails.into_iter().enumerate() {
         let theirs = host.base_mut().call_value(Export::Cons, &[fixnum(7).bits(), tail.bits()]).expect("room").word();
         assert!(free_words(host.base()) >= 3, "the window has no room for the next pair");
@@ -86,9 +85,8 @@ fn pairs_live_through_collections_and_garbage_is_freed() {
     let mut step = runtime.step().expect("a step");
     let addresses = Addresses::read(step.instance()).expect("the addresses");
     let mut watched = Watched { access: step.instance(), calls: Vec::new() };
-    let roots = Roots::new(RootSlot::new(0));
-    let externals = Externals::default();
-    let mut host = Host::new(BaseHost::new(&mut watched, &addresses), &roots, &externals).expect("memory");
+    let state = State::new(RootSlot::new(0));
+    let mut host = Host::new(BaseHost::new(&mut watched, &addresses), &state).expect("memory");
     let list = host.base().stack_top().expect("the top");
     host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)]).expect("room");
     for number in 0..KEPT {
@@ -181,7 +179,7 @@ fn a_root_keeps_its_value_across_steps_until_it_is_cleared() {
     let word = host.read_root(&root).expect("the root").word();
     assert_eq!(host.base().slot(pushed.expect("room")).expect("the pair").word(), word);
     host.base_mut().pop_args(1).expect("the pair");
-    let slot = host.roots.slot(&root).expect("its slot");
+    let slot = host.state.roots().slot(&root).expect("its slot");
     drop(root);
     assert_eq!(root_bits(&host, slot), word.bits(), "a drop alone does not reach the runtime");
     host.clear_roots().expect("memory");
@@ -196,7 +194,7 @@ fn a_new_host_clears_the_dropped_roots_and_no_others() {
     let number = host.base_mut().push_args(&[fixnum(1)]).expect("room");
     let (first, kept, last) = (host.root_slot(number), host.root_slot(number), host.root_slot(number));
     let kept = kept.expect("room");
-    let dropped = [first, last].map(|root| host.roots.slot(&root.expect("room")).expect("its slot"));
+    let dropped = [first, last].map(|root| host.state.roots().slot(&root.expect("room")).expect("its slot"));
     assert_eq!(dropped.map(|slot| root_bits(&host, slot)), [fixnum(1).bits(); 2]);
     let host = step.host().expect("memory");
     assert_eq!(dropped.map(|slot| root_bits(&host, slot)), [VALUE_NULL; 2]);
@@ -212,24 +210,24 @@ fn clones_of_a_root_share_its_slot_until_the_last_is_dropped() {
     // The second round takes the slot again, whose count starts anew.
     for _ in 0..2 {
         let root = host.root_slot(number).expect("room");
-        let slot = host.roots.slot(&root).expect("its slot");
+        let slot = host.state.roots().slot(&root).expect("its slot");
         let clones = [root.clone(), root.clone()];
         let [first, second] = clones;
-        assert_eq!(host.roots.slot(&first), Ok(slot));
+        assert_eq!(host.state.roots().slot(&first), Ok(slot));
         // The one that was made first may go first.
         for dropped in [root, second] {
             drop(dropped);
             host.clear_roots().expect("memory");
             assert_eq!(host.read_root(&first).expect("the root").word(), fixnum(1));
             let other = host.root_slot(number.above(1)).expect("room");
-            assert_ne!(host.roots.slot(&other), Ok(slot));
+            assert_ne!(host.state.roots().slot(&other), Ok(slot));
         }
         drop(first);
         host.clear_roots().expect("memory");
         assert_eq!(root_bits(&host, slot), VALUE_NULL);
         // Two new roots take the two free slots, each once.
         let again = [host.root_slot(number).expect("room"), host.root_slot(number).expect("room")];
-        let again = again.each_ref().map(|root| host.roots.slot(root).expect("its slot"));
+        let again = again.each_ref().map(|root| host.state.roots().slot(root).expect("its slot"));
         assert_ne!(again[0], again[1]);
         assert!(again.contains(&slot));
     }
@@ -242,10 +240,10 @@ fn root_slots_are_reused_and_their_table_grows() {
     let mut host = step.host().expect("memory");
     let number = host.base_mut().push_args(&[fixnum(0)]).expect("room");
     assert_eq!(host.root_slot(number.above(1)).err(), Some(Fault::OutOfRange));
-    let first = host.roots.slot(&host.root_slot(number).expect("room"));
+    let first = host.state.roots().slot(&host.root_slot(number).expect("room"));
     for round in 0..10_000 {
         let root = host.root_slot(number).expect("room");
-        assert_eq!(host.roots.slot(&root), first);
+        assert_eq!(host.state.roots().slot(&root), first);
         drop(root);
         // Reuse works with and without a clear in between.
         if round % 2 == 0 {
@@ -280,7 +278,7 @@ fn a_root_past_the_budget_fails_and_takes_no_slot() {
     };
     assert_eq!(fault, Fault::OutOfMemory);
     let count = host.base().root_count().expect("the table");
-    assert_eq!(host.roots.wanted(), Ok(count + 1));
+    assert_eq!(host.state.roots().wanted(), Ok(count + 1));
     held.pop();
     held.push(host.root_slot(number).expect("the slot of the dropped root"));
     assert_eq!(host.base().read_root(RootSlot::new(count)).err(), Some(Fault::OutOfRange));
@@ -290,14 +288,13 @@ fn a_root_past_the_budget_fails_and_takes_no_slot() {
 #[test]
 fn a_root_of_another_runtime_is_refused() {
     let mut runtime = runtime(4 << 20);
-    let theirs = Roots::new(RootSlot::new(0));
-    let externals = Externals::default();
+    let theirs = State::new(RootSlot::new(0));
     let mut step = runtime.step().expect("a step");
     let mut host = step.host().expect("memory");
     let number = host.base_mut().push_args(&[fixnum(3)]).expect("room");
     let ours = host.root_slot(number).expect("room");
     let addresses = Addresses::read(step.instance()).expect("the addresses");
-    let mut host = Host::new(BaseHost::new(step.instance(), &addresses), &theirs, &externals).expect("memory");
+    let mut host = Host::new(BaseHost::new(step.instance(), &addresses), &theirs).expect("memory");
     assert_eq!(host.read_root(&ours).err(), Some(Fault::WrongType));
     assert_eq!(host.push_root(&ours), Err(Fault::WrongType));
 }
@@ -326,7 +323,7 @@ impl Plain {
 
     fn cons(&mut self) -> Result<Word, Fault> {
         let addresses = Addresses::for_tests(Self::WINDOW, Self::MARKING, Self::RECORDS, Self::HEAP);
-        Host::new(BaseHost::new(self, &addresses), &Roots::new(RootSlot::new(0)), &Externals::default())?.cons(fixnum(1), fixnum(2)).map(GcRef::word)
+        Host::new(BaseHost::new(self, &addresses), &State::new(RootSlot::new(0)))?.cons(fixnum(1), fixnum(2)).map(GcRef::word)
     }
 
     fn word(&self, address: u32) -> u64 {
@@ -364,13 +361,12 @@ fn a_root_that_could_not_be_cleared_is_cleared_later() {
     let mut plain = Plain::new(0, 0);
     plain.write(0, &TABLE.to_le_bytes()).expect("memory");
     plain.write(TABLE, &fixnum(1).bits().to_le_bytes()).expect("memory");
-    let roots = Roots::new(RootSlot::new(0));
-    let externals = Externals::default();
-    drop(roots.take(1).expect("a slot"));
+    let state = State::new(RootSlot::new(0));
+    drop(state.roots().take(1).expect("a slot"));
     // The table is empty, so there is no slot to clear.
-    assert_eq!(Host::new(BaseHost::new(&mut plain, &addresses), &roots, &externals).err(), Some(Fault::OutOfRange));
+    assert_eq!(Host::new(BaseHost::new(&mut plain, &addresses), &state).err(), Some(Fault::OutOfRange));
     plain.write(4, &1u32.to_le_bytes()).expect("memory");
-    assert!(Host::new(BaseHost::new(&mut plain, &addresses), &roots, &externals).is_ok());
+    assert!(Host::new(BaseHost::new(&mut plain, &addresses), &state).is_ok());
     assert_eq!(plain.word(TABLE), VALUE_NULL);
 }
 
@@ -458,9 +454,8 @@ fn boxes_and_vectors_are_the_ones_that_the_runtime_makes() {
     let mut step = runtime.step().expect("a step");
     let addresses = Addresses::read(step.instance()).expect("the addresses");
     let mut watched = Watched { access: step.instance(), calls: Vec::new() };
-    let roots = Roots::new(RootSlot::new(0));
-    let externals = Externals::default();
-    let mut host = Host::new(BaseHost::new(&mut watched, &addresses), &roots, &externals).expect("memory");
+    let state = State::new(RootSlot::new(0));
+    let mut host = Host::new(BaseHost::new(&mut watched, &addresses), &state).expect("memory");
     let top = host.base().stack_top();
     let heap = host.base_mut().call(Export::HeapBase, &[]).expect("a running runtime");
     let words: Vec<Word> = (0..1_000).map(fixnum).collect();

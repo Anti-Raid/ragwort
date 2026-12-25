@@ -7,17 +7,16 @@ use super::*;
 
 impl Runtime {
     /// Loads `text` as the module `main`, compiled with `options`.
-    fn load(&mut self, text: &str, fuel: u64, options: &CompilerOptions) -> Result<Loaded, Fault> {
+    fn load(&mut self, text: &str, fuel: u64, options: &CompilerOptions) -> Result<Outcome, Fault> {
         self.runtime.load_source_with("main", &[("main", text)], &self.libraries, &[&self.scheme], fuel, options)
     }
 
     /// Returns the report of what `text` raises.
     fn report(&mut self, text: &str, options: &CompilerOptions) -> String {
         match self.load(text, LOAD_FUEL, options).expect("a load") {
-            Loaded::Raised(raised) => self.runtime.report(&raised),
-            Loaded::Ran { .. } => panic!("{text} raised nothing"),
-            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-            Loaded::Failed(error) => panic!("{text} did not load: {}", self.runtime.problem(&error)),
+            Outcome::Raised(raised) => self.runtime.report(&raised),
+            Outcome::Ran { .. } => panic!("{text} raised nothing"),
+            Outcome::Failed(error) => panic!("{text} did not load: {}", self.runtime.problem(&error)),
         }
     }
 }
@@ -49,13 +48,12 @@ fn code_too_large_for_the_heap_does_not_compile() {
     let text = format!("(define (f x) (vector {}))", "(or x 1) ".repeat(3_000));
     match arena.load(&text, LOAD_FUEL, &CompilerOptions::DEFAULT) {
         Err(Fault::OutOfMemory) => {}
-        Ok(Loaded::Yielded { .. } | Loaded::HostYielded { .. }) => panic!("a form yielded"),
-        Ok(Loaded::Failed(error)) => {
+        Ok(Outcome::Failed(error)) => {
             let problem = arena.runtime.problem(&error);
             assert!(problem.message.contains("code too large"), "{problem}");
         }
-        Ok(Loaded::Raised(raised)) => panic!("a form raised: {}", arena.runtime.report(&raised)),
-        Ok(Loaded::Ran { .. }) => panic!("the code fits"),
+        Ok(Outcome::Raised(raised)) => panic!("a form raised: {}", arena.runtime.report(&raised)),
+        Ok(Outcome::Ran { .. }) => panic!("the code fits"),
         Err(fault) => panic!("{fault:?}"),
     }
     assert_eq!(arena.load_with_fuel("(+ 1 2)", LOAD_FUEL), Ok(Ok("3".to_string())));

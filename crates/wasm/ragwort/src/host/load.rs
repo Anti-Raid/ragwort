@@ -3,30 +3,34 @@
 
 use std::fmt;
 
-use ragwort_wasm_engine::layout::{PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID, WORK_PER_FUEL};
+use ragwort_wasm_engine::layout::{PRINT_MODE_DISPLAY, PRINT_MODE_WRITE, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, WORK_PER_FUEL};
 
 use crate::host::base::{Export, GcRef, Slot, Word, objects};
 use crate::host::options::CompilerOptions;
-use crate::host::{Fault, Host, MAX_INLINE_ITEMS, Raised, Resumed, Root};
+use crate::host::{Fault, Host, MAX_INLINE_ITEMS, Raised, Root};
 
 /// The longest text that [`Host::render_error`] gives for a value, in bytes, so that a large value does not hide the traceback.
 pub const REPORT_LIMIT: u32 = 1 << 16;
 
-/// What [`Host::load`] did. The values are the runtime's own, and no text is made from them until the host asks for it.
+/// What [`Host::load`] did.
 #[derive(Debug)]
 pub enum Loaded {
-    /// Every top-level form ran. `last` is the value of the last one. `warnings` is a list of strings, each
-    /// `file:line:column: warning: message`: see [`Host::read_strings`].
-    Ran { module: Root, last: Root, warnings: Root },
-    /// A top-level form yielded `values`, a list: see [`Host::read_list`]. [`Host::resume`] goes on with the forms, and returns the
-    /// value of the last one in the end. Until then `module` is only half loaded, so no other module may require it.
-    Yielded { module: Root, values: Root, warnings: Root },
-    /// As `Yielded`, but a host function yielded `values` to the host: see [`Reply::HostYield`](crate::host::Reply::HostYield).
-    HostYielded { module: Root, values: Root, warnings: Root },
-    /// A top-level form raised a value, and nothing caught it. The forms before it ran.
-    Raised(Raised),
-    /// The source did not read, expand or compile, and no form ran. The value is an error object: see [`Host::load_problem`].
+    Compiled(Chunk),
+    /// The source did not read, expand or compile. The value is an error object: see [`Host::load_problem`].
     Failed(Root),
+}
+
+/// A module that compiled, and whose top-level forms have not run.
+#[derive(Debug)]
+pub struct Chunk {
+    /// The module. Its variables have no values until its forms have run, so no other module may require it before that.
+    pub module: Root,
+    /// A procedure without parameters that runs the forms in order and returns what the last one returns. Call it once, with
+    /// [`Host::run_in_coroutine`]: a second call would run the forms again, on the same variables. Keep it with [`Host::root_slot`] to
+    /// call it in a later step.
+    pub procedure: Slot,
+    /// A list of strings, each `file:line:column: warning: message`: see [`Host::read_strings`].
+    pub warnings: Root,
 }
 
 /// Why a source did not load. Displayed as `file:line:column: message`, or as `file: message` if the problem has no place.
@@ -282,32 +286,37 @@ impl Host<'_> {
         Ok(LoadProblem { file, message, place })
     }
 
-    /// Loads the module `name` from `files`, each a file name and its text, and runs its forms on the coroutine `co`. May collect.
+    /// Compiles the module `name` from `files`, each a file name and its text. Runs none of its top-level forms, but the macros that it
+    /// uses run. May collect.
     ///
-    /// Forms that run on the main coroutine ([`Host::main_coroutine`]) cannot yield. Any other coroutine may be new, dead or reset. One
-    /// that is suspended fails the load with [`Fault::Suspended`] and stays as it is: end what it was doing with [`Host::reset`] first.
+    /// Leaves one value on the stack: the [`Chunk::procedure`] that runs the forms, unless the load failed.
     ///
     /// A `require` looks a module up by its name in the table at `libraries`. The module also sees what the modules of `implicit`
     /// provide, without requiring them.
     ///
     /// Fails with [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the load. After [`Fault::OutOfMemory`] the
-    /// host must end the step. Fails with [`Fault::WrongType`] if `co` is no coroutine. Inside a
-    /// [host function](crate::host::HostCall), it fails as [`Host::resume`] does.
-    pub fn load(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root], co: &Root) -> Result<Loaded, Fault> {
-        self.check_free(co)?;
-        if self.is_suspended(co)? {
-            return Err(Fault::Suspended);
-        }
+    /// host must end the step. Inside a [host function](crate::host::HostCall), it fails with [`Fault::TooDeep`] past
+    /// [`MAX_NESTED_RUNS`](crate::host::MAX_NESTED_RUNS).
+    pub fn load(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Loaded, Fault> {
+        self.check_depth()?;
         let top = self.base.stack_top()?;
-        let loaded = self.load_above(name, files, libraries, implicit, co);
-        let popped = self.base.pop_to(top);
-        let loaded = loaded?;
-        popped?;
-        Ok(loaded)
+        match self.load_above(name, files, libraries, implicit) {
+            Ok(Loaded::Compiled(chunk)) => {
+                // The procedure is on top.
+                self.base.move_down(top, 1)?;
+                Ok(Loaded::Compiled(Chunk { procedure: top, ..chunk }))
+            }
+            failed => {
+                let popped = self.base.pop_to(top);
+                let failed = failed?;
+                popped?;
+                Ok(failed)
+            }
+        }
     }
 
     /// Does the work of [`Host::load`], and leaves what it pushed on the stack.
-    fn load_above(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root], co: &Root) -> Result<Loaded, Fault> {
+    fn load_above(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Loaded, Fault> {
         let name = self.push_string(name)?;
         let empty = self.base.push_args(&[Word::from_bits(VALUE_NULL)])?;
         let mut sources = empty;
@@ -333,13 +342,23 @@ impl Host<'_> {
         if pair.head().word().bits() != VALUE_TRUE {
             return Ok(Loaded::Failed(self.root_word(rest)?));
         }
-        self.run_forms(rest, co)
+        // The list on the stack keeps the vector `#(module procedure warnings)` alive.
+        let vector = self.base.value(rest)?.view_cells::<objects::Vector>()?.ok_or(Fault::Malformed)?;
+        let mut parts = [rest; 3];
+        for (part, index) in parts.iter_mut().zip(0..) {
+            *part = vector.item(index).ok_or(Fault::Malformed)?.word();
+        }
+        let [module, procedure, warnings] = parts;
+        let module = self.root_word(module)?;
+        let warnings = self.root_word(warnings)?;
+        let procedure = self.base.push_args(&[procedure])?;
+        Ok(Loaded::Compiled(Chunk { module, procedure, warnings }))
     }
 
     /// Pushes the value that `module` provides as `name`, and returns its slot, or `None` if it provides no value of that name. May
     /// collect.
     ///
-    /// `module` is the one of [`Loaded::Ran`]. The value is the one that the variable has now. Fails with [`Fault::WrongType`] if
+    /// `module` is the one of a [`Chunk`] whose forms ran. The value is the one that the variable has now. Fails with [`Fault::WrongType`] if
     /// `module` is no module.
     pub fn push_provided(&mut self, module: &Root, name: &str) -> Result<Option<Slot>, Fault> {
         let name = self.make_string(name)?.word().bits();
@@ -350,33 +369,6 @@ impl Host<'_> {
             None => return Ok(None),
         };
         Ok(Some(self.base.push_args(&[value])?))
-    }
-
-    /// Runs the forms of a load on the coroutine `co`. `result` is the vector `#(module procedure warnings)`, which the stack must
-    /// keep alive.
-    fn run_forms(&mut self, result: Word, co: &Root) -> Result<Loaded, Fault> {
-        let vector = self.base.value(result)?.view_cells::<objects::Vector>()?.ok_or(Fault::Malformed)?;
-        let mut items = [result; 3];
-        for (item, index) in items.iter_mut().zip(0..) {
-            *item = vector.item(index).ok_or(Fault::Malformed)?.word();
-        }
-        let [module, procedure, warnings] = items;
-        let module = self.root_word(module)?;
-        let warnings = self.root_word(warnings)?;
-        let procedure = self.base.push_args(&[procedure])?;
-        match self.run_on(co, procedure, &[])? {
-            Resumed::Returned(values) => {
-                let values = self.read_root(&values)?;
-                let last = match values.view_cells::<objects::Pair>()? {
-                    Some(values) => values.head().word(),
-                    None => Word::from_bits(VALUE_VOID),
-                };
-                Ok(Loaded::Ran { module, last: self.root_word(last)?, warnings })
-            }
-            Resumed::Yielded(values) => Ok(Loaded::Yielded { module, values, warnings }),
-            Resumed::HostYielded(values) => Ok(Loaded::HostYielded { module, values, warnings }),
-            Resumed::Raised(raised) => Ok(Loaded::Raised(raised)),
-        }
     }
 
     /// Calls `export`, which returns a string, and returns its text.

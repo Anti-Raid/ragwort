@@ -14,13 +14,12 @@ fn module_of_files(arena: &mut Repl, name: &str, files: &[(&str, &str)]) -> Resu
         Err(fault) => return Ok(Err(fault)),
     };
     match loaded {
-        Loaded::Ran { module, last, .. } => {
+        Outcome::Ran { module, last, .. } => {
             arena.runtime.add_to_libraries(&arena.libraries, name, &module);
             Ok(Ok(arena.runtime.print(&last, true)))
         }
-        Loaded::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
+        Outcome::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
+        Outcome::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
     }
 }
 

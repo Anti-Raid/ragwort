@@ -5,6 +5,7 @@
 //! - [`Host`] builds on them. It works in linear memory where it can and calls the runtime otherwise.
 //! - [`Fault`] says why an operation failed.
 //! - [`Root`] keeps a value alive across steps. [`Roots`] tracks which root slots of a runtime are taken.
+//! - [`State`] is what the host keeps for a runtime: its [`Roots`], its [`Externals`] and how many runs of code are under way.
 //! - [`Shape`] is the keys of tables that a host makes many of.
 //! - [`Host::push_external`] gives a program a token for a value of the host. [`Externals`] holds those values for a runtime.
 //! - [`HostFunctions`] are the Rust functions that programs call. [`HostCall`] is one call.
@@ -29,6 +30,7 @@ mod held;
 mod roots;
 mod runtime;
 mod shapes;
+mod state;
 #[cfg(test)]
 #[path = "tests/support.rs"]
 mod support;
@@ -79,12 +81,13 @@ pub use errors::{ErrorKind, TraceCall};
 pub use fault::Fault;
 pub use functions::{Args, Arity, Defined, Failure, HostFlags, HostFunctions, Reply};
 pub use immediate::Immediate;
-pub use load::{LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
+pub use load::{Chunk, LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes};
 pub use held::{EXTERNAL_COST, Externals, Held, Size};
 pub use roots::{Root, Roots};
 pub use runtime::{Runtime, Step};
 pub use shapes::Shape;
+pub use state::State;
 
 // `Host::cons` lists the fields of a pair in this order.
 const _: () = assert!(PAIR_HEAD_OFFSET == 8 && PAIR_TAIL_OFFSET == 16);
@@ -139,26 +142,17 @@ const MAX_INLINE_ITEMS: usize = 16;
 /// ```
 pub struct Host<'a> {
     base: BaseHost<'a>,
-    roots: &'a Roots,
-    externals: &'a Externals,
-    /// How many runs of code are under way around this host.
-    runs: u32,
+    state: &'a State,
 }
 
 impl<'a> Host<'a> {
-    /// Creates a `Host` over `base`, and clears the dropped roots: see [`Host::clear_roots`]. `roots` and `externals` must be the
-    /// ones of the runtime of `base`.
+    /// Creates a `Host` over `base`, and clears the dropped roots: see [`Host::clear_roots`]. `state` must be the one of the runtime
+    /// of `base`.
     #[inline]
-    pub fn new(base: BaseHost<'a>, roots: &'a Roots, externals: &'a Externals) -> Result<Self, Fault> {
-        let mut host = Self { base, roots, externals, runs: 0 };
+    pub fn new(base: BaseHost<'a>, state: &'a State) -> Result<Self, Fault> {
+        let mut host = Self { base, state };
         host.clear_roots()?;
         Ok(host)
-    }
-
-    /// Returns this host for a host function that code calls, with `runs` runs of code under way.
-    #[inline]
-    pub fn inside(self, runs: u32) -> Self {
-        Self { runs, ..self }
     }
 
     /// Returns the primitive operations that only read.
@@ -250,21 +244,22 @@ impl<'a> Host<'a> {
     /// Grows the table of root slots if all are taken. Fails with [`Fault::OutOfMemory`], and keeps nothing, if the table does
     /// not fit the arena budget.
     pub fn root_slot(&mut self, slot: Slot) -> Result<Root, Fault> {
-        let root = match self.roots.take(self.base.root_count()?) {
+        let roots = self.state.roots();
+        let root = match roots.take(self.base.root_count()?) {
             Some(root) => root,
             None => {
-                self.base.grow_roots(self.roots.wanted()?)?;
-                self.roots.take(self.base.root_count()?).ok_or(Fault::Malformed)?
+                self.base.grow_roots(roots.wanted()?)?;
+                roots.take(self.base.root_count()?).ok_or(Fault::Malformed)?
             }
         };
         let word = self.base.slot(slot)?.word();
-        self.base.set_root(self.roots.slot(&root)?, word)?;
+        self.base.set_root(roots.slot(&root)?, word)?;
         Ok(root)
     }
 
     /// Returns a borrowed view of the value of `root`, or [`Fault::WrongType`] if `root` belongs to another runtime.
     pub fn read_root(&self, root: &Root) -> Result<GcRef<'_>, Fault> {
-        self.base.read_root(self.roots.slot(root)?)
+        self.base.read_root(self.state.roots().slot(root)?)
     }
 
     /// Pushes the value of `root` and returns its slot. Fails as [`Host::read_root`] and [`BaseHost::push_args`] do.
@@ -276,9 +271,10 @@ impl<'a> Host<'a> {
     /// Clears the root slots of all dropped [`Root`]s, so that the next collection can free their values.
     #[inline]
     pub fn clear_roots(&mut self) -> Result<(), Fault> {
-        while let Some(slot) = self.roots.dropped() {
+        let roots = self.state.roots();
+        while let Some(slot) = roots.dropped() {
             self.base.set_root(slot, Word::from_bits(VALUE_NULL))?;
-            self.roots.cleared();
+            roots.cleared();
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ragwort::host::base::Export;
-use ragwort::host::{CompilerOptions, LoadProblem, Loaded, PrintMode, Raised, Root, Runtime};
+use ragwort::host::{CompilerOptions, LoadProblem, Loaded, PrintMode, Raised, Resumed, Root, Runtime};
 use ragwort_common_core::Fault;
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
@@ -70,6 +70,17 @@ fn fault_of(fault: ragwort::host::Fault) -> Fault {
     }
 }
 
+/// How a load and the run of its forms ended.
+#[derive(Debug)]
+pub enum Outcome {
+    /// Every form ran. `last` is the first value of the last one.
+    Ran { module: Root, last: Root, warnings: Root },
+    /// A form raised a value that nothing caught.
+    Raised(Raised),
+    /// The source did not compile.
+    Failed(Root),
+}
+
 /// An instance of the runtime. Each method runs a step of its own.
 pub struct TestRuntime(Runtime<Wasmtime>);
 
@@ -99,8 +110,8 @@ impl TestRuntime {
         host.table_set(libraries, name, module).expect("room for the module");
     }
 
-    /// Loads a module as [`ragwort::host::Host::load`] does, with `fuel` units of fuel.
-    pub fn load_source(&mut self, name: &str, files: &[(&str, &str)], libraries: &Root, implicit: &[&Root], fuel: u64) -> Result<Loaded, Fault> {
+    /// Loads a module and runs its forms in the main coroutine, with `fuel` units of fuel.
+    pub fn load_source(&mut self, name: &str, files: &[(&str, &str)], libraries: &Root, implicit: &[&Root], fuel: u64) -> Result<Outcome, Fault> {
         self.load_source_with(name, files, libraries, implicit, fuel, &CompilerOptions::DEFAULT)
     }
 
@@ -113,14 +124,32 @@ impl TestRuntime {
         implicit: &[&Root],
         fuel: u64,
         options: &CompilerOptions,
-    ) -> Result<Loaded, Fault> {
+    ) -> Result<Outcome, Fault> {
         let mut step = self.0.step().map_err(fault_of)?;
         let mut host = step.host().map_err(fault_of)?;
         host.set_fuel(fuel).map_err(fault_of)?;
         host.set_compiler_options(options).map_err(fault_of)?;
         let libraries = host.push_root(libraries).map_err(fault_of)?;
+        let chunk = match host.load(name, files, libraries, implicit).map_err(fault_of)? {
+            Loaded::Compiled(chunk) => chunk,
+            Loaded::Failed(error) => return Ok(Outcome::Failed(error)),
+        };
         let main = host.main_coroutine().map_err(fault_of)?;
-        host.load(name, files, libraries, implicit, &main).map_err(fault_of)
+        match host.run_in_coroutine(&main, chunk.procedure, &[]).map_err(fault_of)? {
+            Resumed::Returned(values) => {
+                let values = host.push_root(&values).map_err(fault_of)?;
+                let last = match host.read_list(values).map_err(fault_of)?.first() {
+                    Some(last) => last.clone(),
+                    None => {
+                        let void = host.push_void().map_err(fault_of)?;
+                        host.root_slot(void).map_err(fault_of)?
+                    }
+                };
+                Ok(Outcome::Ran { module: chunk.module, last, warnings: chunk.warnings })
+            }
+            Resumed::Raised(raised) => Ok(Outcome::Raised(raised)),
+            Resumed::Yielded(_) | Resumed::HostYielded(_) => panic!("a form of the main coroutine yielded"),
+        }
     }
 
     /// Returns `value` as text: written if `write` is true, displayed if not.

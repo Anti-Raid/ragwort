@@ -1,6 +1,6 @@
 //! Loads on coroutines: forms that yield, and resuming and resetting the coroutine that they run on.
 
-use super::support::{FUEL, Loader};
+use super::support::{FUEL, Loader, Outcome};
 use crate::host::base::objects::WasmCoroutine;
 use crate::host::{Fault, Loaded, PrintMode, Resumed, Root};
 
@@ -39,25 +39,25 @@ impl Chunks {
     }
 
     /// Loads `source` as the module `main` on the coroutine.
-    fn load(&mut self, source: &str) -> Loaded {
+    fn load(&mut self, source: &str) -> Outcome {
         self.try_load(source, FUEL).expect("the load runs")
     }
 
-    fn try_load(&mut self, source: &str, fuel: u64) -> Result<Loaded, Fault> {
+    fn try_load(&mut self, source: &str, fuel: u64) -> Result<Outcome, Fault> {
         self.loader.load_on("main", &[("main", source)], &[], &self.co, fuel)
     }
 
     /// Loads `source`, which must yield, and returns what it yielded as text.
     fn yielded(&mut self, source: &str) -> String {
         let loaded = self.load(source);
-        let Loaded::Yielded { values, .. } = loaded else { panic!("{}", self.ended(&loaded)) };
+        let Outcome::Yielded(values) = loaded else { panic!("{}", self.ended(&loaded)) };
         self.text(&values)
     }
 
     /// Loads `source`, whose forms must all run, and returns the last value as text.
     fn last(&mut self, source: &str) -> String {
         let loaded = self.load(source);
-        let Loaded::Ran { last, .. } = loaded else { panic!("{}", self.ended(&loaded)) };
+        let Outcome::Ran { last, .. } = loaded else { panic!("{}", self.ended(&loaded)) };
         self.text(&last)
     }
 
@@ -126,13 +126,13 @@ impl Chunks {
         self.loader.print(value, PrintMode::Write)
     }
 
-    fn ended(&mut self, loaded: &Loaded) -> String {
+    fn ended(&mut self, loaded: &Outcome) -> String {
         match loaded {
-            Loaded::Ran { last, .. } => format!("ran: {}", self.text(last)),
-            Loaded::Yielded { values, .. } => format!("yielded: {}", self.text(values)),
-            Loaded::HostYielded { values, .. } => format!("host-yielded: {}", self.text(values)),
-            Loaded::Raised(raised) => format!("raised: {}", self.loader.report(raised)),
-            Loaded::Failed(error) => format!("failed: {}", self.loader.problem(error)),
+            Outcome::Ran { last, .. } => format!("ran: {}", self.text(last)),
+            Outcome::Yielded(values) => format!("yielded: {}", self.text(values)),
+            Outcome::HostYielded(values) => format!("host-yielded: {}", self.text(values)),
+            Outcome::Raised(raised) => format!("raised: {}", self.loader.report(raised)),
+            Outcome::Failed(error) => format!("failed: {}", self.loader.problem(error)),
         }
     }
 }
@@ -169,7 +169,7 @@ fn a_load_that_does_not_yield_gives_the_same_on_any_coroutine() {
 #[test]
 fn the_values_of_a_run_are_a_list_that_the_host_can_split() {
     let mut chunks = Chunks::new(HEAP);
-    let Loaded::Yielded { values, .. } = chunks.load("(require scheme) (co/yield 1 2 3)") else { panic!("it yields") };
+    let Outcome::Yielded(values) = chunks.load("(require scheme) (co/yield 1 2 3)") else { panic!("it yields") };
     let mut step = chunks.loader.runtime.step().expect("a step");
     let mut host = step.host().expect("memory");
     let list = host.push_root(&values).expect("room");
@@ -186,7 +186,7 @@ fn a_run_ends_with_thousands_of_values() {
     // More than the first stack of a coroutine holds.
     assert_eq!(chunks.last("(require scheme) (define (build n l) (if (= n 0) l (build (- n 1) (cons n l)))) (apply values (build 9000 '()))"), "1");
     let source = "(require scheme) (define (build n l) (if (= n 0) l (build (- n 1) (cons n l)))) (length (call-with-values (lambda () (apply co/yield (build 9000 '()))) list))";
-    let Loaded::Yielded { values, .. } = chunks.load(source) else { panic!("it yields") };
+    let Outcome::Yielded(values) = chunks.load(source) else { panic!("it yields") };
     assert!(chunks.text(&values).ends_with(" 8999 9000)"));
     let one = chunks.value("1");
     assert_eq!(chunks.resumed(&vec![&one; 5000]), "returned (5000)");
@@ -196,7 +196,7 @@ fn a_run_ends_with_thousands_of_values() {
 fn forms_on_the_main_coroutine_cannot_yield() {
     let mut chunks = Chunks::new(HEAP);
     let loaded = chunks.loader.load("main", "(require scheme) (co/yield 1)");
-    let Loaded::Raised(raised) = loaded else { panic!("{}", chunks.ended(&loaded)) };
+    let Outcome::Raised(raised) = loaded else { panic!("{}", chunks.ended(&loaded)) };
     assert_eq!(chunks.loader.error_kind(&raised.value), "no-coroutine");
 }
 
@@ -282,7 +282,7 @@ fn a_reset_makes_a_coroutine_ready_for_the_next_load() {
     assert!(chunks.resumed(&[]).starts_with("raised "), "a reset coroutine has nothing to go on with");
     assert_eq!(chunks.last("(require scheme) (+ 1 2)"), "3");
     let loaded = chunks.load("(require scheme) (vector-ref (vector 1) 5)");
-    assert!(matches!(loaded, Loaded::Raised(_)), "{}", chunks.ended(&loaded));
+    assert!(matches!(loaded, Outcome::Raised(_)), "{}", chunks.ended(&loaded));
     // A load takes a coroutine that ended as it is.
     assert_eq!(chunks.last("(require scheme) (+ 1 3)"), "4");
 }
@@ -350,9 +350,8 @@ fn no_finalizer_runs_after_the_fuel_ran_out() {
 fn a_load_leaves_a_suspended_coroutine_as_it_is() {
     let mut chunks = Chunks::new(HEAP);
     chunks.yielded(WOUND);
-    for source in ["(require scheme log) (note! 'ran)", "(require scheme) (nowhere)"] {
-        assert_eq!(chunks.try_load(source, FUEL).err(), Some(Fault::Suspended));
-    }
+    assert_eq!(chunks.try_load("(require scheme log) (note! 'ran)", FUEL).err(), Some(Fault::Suspended));
+    assert!(matches!(chunks.load("(require scheme) (nowhere)"), Outcome::Failed(_)));
     assert_eq!(chunks.notes(), "(in)");
     assert!(chunks.resumed(&[]).starts_with("returned"));
     assert_eq!(chunks.notes(), "(in resumed inner out)");
@@ -361,6 +360,60 @@ fn a_load_leaves_a_suspended_coroutine_as_it_is() {
     chunks.yielded(WOUND);
     assert_eq!(chunks.reset(), None);
     assert_eq!(chunks.last("(require scheme log) (length (notes))"), "7");
+}
+
+#[test]
+fn a_load_runs_no_form() {
+    let mut chunks = Chunks::new(HEAP);
+    let libraries = chunks.loader.libraries.clone();
+    let source = "(require scheme log) (define-syntax made (lambda (stx) (syntax 7))) (note! 'ran) (define kept (made)) kept";
+    let procedure = {
+        let mut step = chunks.loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        host.set_fuel(FUEL).expect("a running runtime");
+        let libraries = host.push_root(&libraries).expect("room");
+        let top = host.base().stack_top().expect("the top");
+        // A load that fails leaves nothing on the stack, and one that does not leaves the procedure.
+        let failed = host.load("main", &[("main", "(require scheme) (nowhere)")], libraries, &[]).expect("the load runs");
+        assert!(matches!(failed, Loaded::Failed(_)));
+        assert_eq!(host.base().stack_top(), Ok(top));
+        let loaded = host.load("main", &[("main", source)], libraries, &[]).expect("the load runs");
+        let Loaded::Compiled(chunk) = loaded else { panic!("{loaded:?}") };
+        assert_eq!((chunk.procedure, host.base().stack_top()), (top, Ok(top.above(1))));
+        host.root_slot(chunk.procedure).expect("room")
+    };
+    assert_eq!(chunks.notes(), "()");
+    // The procedure can run in a later step, after a collection.
+    chunks.loader.runtime.collect().expect("a collection");
+    let values = {
+        let mut step = chunks.loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        host.set_fuel(FUEL).expect("a running runtime");
+        let procedure = host.push_root(&procedure).expect("room");
+        let Resumed::Returned(values) = host.run_in_coroutine(&chunks.co, procedure, &[]).expect("the forms run") else { panic!("they return") };
+        values
+    };
+    assert_eq!(chunks.text(&values), "(7)");
+    assert_eq!(chunks.notes(), "(ran)");
+}
+
+#[test]
+fn a_suspended_coroutine_runs_no_other_procedure() {
+    let mut chunks = Chunks::new(HEAP);
+    let note = chunks.value("(require scheme log) (lambda () (note! 'other))");
+    chunks.yielded(WOUND);
+    {
+        let mut step = chunks.loader.runtime.step().expect("a step");
+        let mut host = step.host().expect("memory");
+        host.set_fuel(FUEL).expect("a running runtime");
+        let note = host.push_root(&note).expect("room");
+        let top = host.base().stack_top();
+        assert_eq!(host.run_in_coroutine(&chunks.co, note, &[]).err(), Some(Fault::Suspended));
+        assert_eq!(host.base().stack_top(), top);
+    }
+    assert_eq!(chunks.notes(), "(in)");
+    assert!(chunks.resumed(&[]).starts_with("returned"));
+    assert_eq!(chunks.notes(), "(in resumed inner out)");
 }
 
 #[test]
@@ -438,7 +491,7 @@ fn only_a_coroutine_that_does_not_run_resets() {
     assert_eq!(host.resume(&number, &[]).err(), Some(Fault::WrongType));
     assert!(matches!(host.resume(&main, &[]), Ok(Resumed::Raised(_))));
     let libraries = host.push_table().expect("room");
-    assert_eq!(host.load("main", &[("main", "1")], libraries, &[], &number).err(), Some(Fault::WrongType));
+    assert_eq!(host.run_in_coroutine(&number, libraries, &[]).err(), Some(Fault::WrongType));
     // The main coroutine is the same object each time.
     let again = host.main_coroutine().expect("room");
     assert_eq!(host.read_root(&main).expect("the root").word(), host.read_root(&again).expect("the root").word());
@@ -528,9 +581,9 @@ fn a_raise_on_a_coroutine_has_the_traceback_that_it_has_on_the_main_one() {
 (outer (vector 1))
 (define later 2)";
     let mut chunks = Chunks::new(HEAP);
-    let Loaded::Raised(on_main) = chunks.loader.load("main", source) else { panic!("it raises") };
+    let Outcome::Raised(on_main) = chunks.loader.load("main", source) else { panic!("it raises") };
     let on_main = chunks.loader.report(&on_main);
-    let Loaded::Raised(raised) = chunks.load(source) else { panic!("it raises") };
+    let Outcome::Raised(raised) = chunks.load(source) else { panic!("it raises") };
     assert_eq!(chunks.loader.report(&raised), on_main);
     assert!(on_main.contains("main:3") && on_main.contains("main:5"), "{on_main}");
 }

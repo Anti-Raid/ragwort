@@ -308,10 +308,9 @@ fn bare(arena: &mut Runtime, name: &str, text: &str) -> Result<Result<String, Fa
         Err(fault) => return Ok(Err(fault)),
     };
     match loaded {
-        Loaded::Ran { last, .. } => Ok(Ok(arena.runtime.print(&last, true))),
-        Loaded::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
+        Outcome::Ran { last, .. } => Ok(Ok(arena.runtime.print(&last, true))),
+        Outcome::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
+        Outcome::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
     }
 }
 

@@ -7,7 +7,7 @@
 //! - [`Run`] runs linked code until it ends or yields.
 //! - [`Caller`] runs a host function that linked code calls.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 
 use ragwort_wasm_engine::layout::{
     HOST_CODE_CALL, HOST_CODE_CLOSE, HOST_CODE_LINK, HOST_CODE_RAISED, HOST_CODE_RESUME, HOST_CODE_RESUME_ERROR,
@@ -16,8 +16,8 @@ use ragwort_wasm_engine::layout::{
 };
 use ragwort_wasm_engine::{Access, Engine, HostCallbacks};
 
-use crate::host::base::{Addresses, BaseHost, Export, Slot, records};
-use crate::host::{Args, Externals, Fault, HostFunctions, Roots};
+use crate::host::base::{Addresses, BaseHost, Export, RootSlot, Slot, records};
+use crate::host::{Args, Fault, HostFunctions, State};
 
 pub mod call;
 pub mod link;
@@ -32,17 +32,14 @@ pub struct Code<E: Engine> {
     /// Set once the runtime has started. The runtime runs no code before that.
     addresses: OnceCell<Addresses>,
     linker: Linker<E>,
-    externals: Externals,
+    state: State,
     functions: HostFunctions,
-    /// How many runs of code are under way, each one inside a host function or an export that the one before it called.
-    runs: Cell<u32>,
 }
 
 impl<E: Engine> Code<E> {
-    /// Creates the state of a runtime that has linked no code, and whose code can call `functions`. `roots` must be the one of that
-    /// runtime.
-    pub fn new(roots: Roots, functions: HostFunctions) -> Self {
-        Self { addresses: OnceCell::new(), linker: Linker::new(roots), externals: Externals::default(), functions, runs: Cell::new(0) }
+    /// Creates the code of a runtime that has linked none, and whose code can call `functions`.
+    pub fn new(functions: HostFunctions) -> Self {
+        Self { addresses: OnceCell::new(), linker: Linker::new(), state: State::new(RootSlot::new(0)), functions }
     }
 
     /// Sets the addresses of the runtime, and links its support module. Must be called after `gc_init`, before the runtime loads
@@ -53,14 +50,9 @@ impl<E: Engine> Code<E> {
         Ok(())
     }
 
-    /// Returns the root slots of the runtime.
-    pub fn roots(&self) -> &Roots {
-        self.linker.roots()
-    }
-
-    /// Returns the values that the externals of the runtime stand for.
-    pub fn externals(&self) -> &Externals {
-        &self.externals
+    /// Returns what the host keeps for the runtime.
+    pub fn state(&self) -> &State {
+        &self.state
     }
 
     /// Returns the host functions that the code of the runtime can call.
@@ -72,7 +64,7 @@ impl<E: Engine> Code<E> {
     #[inline]
     fn caller<'a>(&'a self, runtime: &'a mut E::Cx<'_>) -> Option<Caller<'a>> {
         let addresses = self.addresses.get()?;
-        Some(Caller::new(BaseHost::new(runtime, addresses), self.roots(), &self.externals, self.runs.get()))
+        Some(Caller::new(BaseHost::new(runtime, addresses), &self.state))
     }
 
     /// Returns how many modules are linked that several forms share.
@@ -107,11 +99,11 @@ impl<E: Engine> Code<E> {
     /// code that is already running, if any, and shares its allowance.
     fn run(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, entry: &str, args: &[u64]) -> Result<Ended, Fault> {
         let support = self.linker.support(runtime, addresses)?;
-        let outer = self.runs.get();
+        let outer = self.state.runs();
         let pause_at = BaseHost::new(runtime, &addresses).view_record::<records::Window>()?.pause_at();
-        self.runs.set(outer + 1);
+        self.state.set_runs(outer + 1);
         let ended = Run::<E>::new(runtime, addresses, &support).finish(entry, args);
-        self.runs.set(outer);
+        self.state.set_runs(outer);
         if outer == 0 {
             return ended;
         }
@@ -124,7 +116,7 @@ impl<E: Engine> Code<E> {
 
     /// Links `program`, which a compile in the runtime made, with the module `module`, and returns the closure of its body.
     fn link(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, program: u64, module: u64) -> Result<Ended, Fault> {
-        let body = u64::from(self.linker.link(runtime, addresses, &self.externals, program, module)?);
+        let body = u64::from(self.linker.link(runtime, addresses, &self.state, program, module)?);
         let closure = BaseHost::new(runtime, &addresses).call_value(Export::MakeClosure, &[body, 0, 0])?.word();
         Ok(Ended::Returned(closure))
     }

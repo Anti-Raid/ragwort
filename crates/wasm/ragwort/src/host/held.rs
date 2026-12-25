@@ -108,7 +108,7 @@ impl Held {
     }
 }
 
-/// The [`Held`] of a runtime. Pass it to every [`Host`] of that runtime.
+/// The [`Held`] of a runtime.
 #[derive(Default)]
 pub struct Externals {
     held: RefCell<Held>,
@@ -280,7 +280,7 @@ impl Host<'_> {
     ///
     /// Fails with [`Fault::OutOfMemory`] if a [`Size::Heap`] does not fit the memory limit, after a collection.
     pub fn push_external_sized<T: Clone + 'static>(&mut self, value: T, size: Size) -> Result<Slot, Fault> {
-        let list = self.externals;
+        let list = self.state.externals();
         let index = list.reserve(&mut self.base, size)?;
         let made = match self.base.make_external(EXTERNAL_INDEXED, index) {
             Ok(made) => Ok(made.word()),
@@ -306,7 +306,7 @@ impl Host<'_> {
     ///
     /// Fails with [`Fault::WrongType`] if there is another value at `slot`, or if the external stands for something else than a `T`.
     pub fn read_external<T: Clone + 'static>(&self, slot: Slot) -> Result<T, Fault> {
-        self.externals.find(self.base.slot(slot)?)
+        self.state.externals().find(self.base.slot(slot)?)
     }
 
     /// Pushes an external that holds only the number `number` of the host's kind `kind`, and returns its slot. May collect.
@@ -333,6 +333,6 @@ impl Host<'_> {
 
     /// Drops the values whose externals the runtime has collected. Each new [`Step`](crate::host::Step) does this too.
     pub fn clear_externals(&mut self) -> Result<(), Fault> {
-        self.externals.clear(&mut self.base)
+        self.state.externals().clear(&mut self.base)
     }
 }

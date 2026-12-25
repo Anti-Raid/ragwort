@@ -1,9 +1,9 @@
 use ragwort_common_core::{ExpectedArity, Fault};
 use ragwort_common_front::module;
-use ragwort::host::{LoadProblem, Loaded, Raised, Root};
+use ragwort::host::{LoadProblem, Raised, Root};
 
 use super::*;
-use crate::runtime::TestRuntime;
+use crate::runtime::{Outcome, TestRuntime};
 use crate::ExpandErrorKind::*;
 
 /// The fuel of each load: enough for any test, so that only a test that loops forever runs out.
@@ -32,14 +32,13 @@ fn arena_of(bytes: usize) -> Repl {
     let mut prelude = Vec::new();
     for (name, source) in ragwort::host::modules::MODULES {
         match runtime.load_source(name, &[(name, source)], &libraries, &[], LOAD_FUEL).expect("the library loads") {
-            Loaded::Ran { module, warnings, .. } => {
+            Outcome::Ran { module, warnings, .. } => {
                 assert_eq!(runtime.strings(&warnings), Vec::<String>::new(), "{name}");
                 runtime.add_to_libraries(&libraries, name, &module);
                 prelude.push(module);
             }
-            Loaded::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
-            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-            Loaded::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
+            Outcome::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
+            Outcome::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
         }
     }
     Repl { runtime, libraries, prelude, loaded: Vec::new() }
@@ -119,14 +118,13 @@ fn eval_with_fuel(repl: &mut Repl, text: &str, fuel: u64) -> Result<Result<Strin
         Err(fault) => return Ok(Err(fault)),
     };
     match loaded {
-        Loaded::Ran { module, last, .. } => {
+        Outcome::Ran { module, last, .. } => {
             let written = repl.runtime.print(&last, true);
             repl.loaded.push(module);
             Ok(Ok(written))
         }
-        Loaded::Raised(raised) => Ok(Err(repl.runtime.raised_fault(&raised))),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Failed(error) => Err(load_failure(&repl.runtime.problem(&error))),
+        Outcome::Raised(raised) => Ok(Err(repl.runtime.raised_fault(&raised))),
+        Outcome::Failed(error) => Err(load_failure(&repl.runtime.problem(&error))),
     }
 }
 
@@ -155,7 +153,7 @@ fn displayed(text: &str) -> String {
 impl Repl {
     /// Loads the module `name` from `files` with `fuel`. It sees every library and every module that [`eval_in`] loaded before
     /// it, as the input of a REPL does.
-    fn load(&mut self, name: &str, files: &[(&str, &str)], fuel: u64) -> Result<Loaded, Fault> {
+    fn load(&mut self, name: &str, files: &[(&str, &str)], fuel: u64) -> Result<Outcome, Fault> {
         let mut implicit: Vec<&Root> = self.prelude.iter().collect();
         implicit.extend(self.loaded.iter());
         self.runtime.load_source(name, files, &self.libraries, &implicit, fuel)
@@ -183,10 +181,9 @@ impl Repl {
     /// Runs the forms of `text` until one raises a value that nothing catches, and returns that value.
     fn raised(&mut self, text: &str) -> Raised {
         match self.load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
-            Loaded::Raised(raised) => raised,
-            Loaded::Ran { .. } => panic!("{text} raised nothing"),
-            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-            Loaded::Failed(error) => panic!("{text} did not load: {}", self.runtime.problem(&error)),
+            Outcome::Raised(raised) => raised,
+            Outcome::Ran { .. } => panic!("{text} raised nothing"),
+            Outcome::Failed(error) => panic!("{text} did not load: {}", self.runtime.problem(&error)),
         }
     }
 }
@@ -2153,7 +2150,7 @@ fn let_forms_bind_a_continuation_around_a_body() {
     assert_eq!(error("(let/ec k)"), (BadSyntax, "(let/ec k)"));
     // The forms work in a module that requires no library.
     let mut repl = arena();
-    let Loaded::Ran { last, .. } = repl.runtime.load_source("bare", &[("bare", "(let/ec k (k 4))")], &repl.libraries, &[], LOAD_FUEL).expect("a load") else {
+    let Outcome::Ran { last, .. } = repl.runtime.load_source("bare", &[("bare", "(let/ec k (k 4))")], &repl.libraries, &[], LOAD_FUEL).expect("a load") else {
         panic!("the bare module runs")
     };
     assert_eq!(repl.runtime.print(&last, true), "4");
@@ -4405,10 +4402,9 @@ fn ephemeron_tables_keep_entries_while_their_keys_live() {
 fn warnings_of(text: &str) -> Vec<(module::WarningKind, String)> {
     let mut repl = arena();
     let warnings = match repl.load("main", &[("main", text)], LOAD_FUEL).expect("a load") {
-        Loaded::Ran { warnings, .. } => repl.runtime.strings(&warnings),
-        Loaded::Raised(raised) => panic!("{text}: {}", repl.runtime.report(&raised)),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Failed(error) => panic!("{text}: {}", repl.runtime.problem(&error)),
+        Outcome::Ran { warnings, .. } => repl.runtime.strings(&warnings),
+        Outcome::Raised(raised) => panic!("{text}: {}", repl.runtime.report(&raised)),
+        Outcome::Failed(error) => panic!("{text}: {}", repl.runtime.problem(&error)),
     };
     let mut found = Vec::new();
     for warning in warnings {

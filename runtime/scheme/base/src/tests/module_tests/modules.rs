@@ -1,10 +1,10 @@
 use ragwort_common_core::{ExpectedArity, Fault};
 use crate::{ExpandError, ExpandErrorKind};
-use ragwort::host::{LoadProblem, Loaded, Root};
+use ragwort::host::{LoadProblem, Root};
 use ragwort::host::modules::library_of;
 
 use super::*;
-use crate::runtime::TestRuntime;
+use crate::runtime::{Outcome, TestRuntime};
 
 #[path = "macros.rs"]
 mod macros;
@@ -35,13 +35,12 @@ fn arena_of(bytes: usize) -> Runtime {
     let mut scheme = None;
     for (name, source) in ragwort::host::modules::MODULES.iter().chain([&ragwort::host::modules::SCHEME]) {
         match runtime.load_source(name, &[(name, source)], &libraries, &[], LOAD_FUEL).expect("the library loads") {
-            Loaded::Ran { module, .. } => {
+            Outcome::Ran { module, .. } => {
                 runtime.add_to_libraries(&libraries, name, &module);
                 scheme = Some(module);
             }
-            Loaded::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
-            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-            Loaded::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
+            Outcome::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
+            Outcome::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
         }
     }
     let scheme = scheme.expect("the scheme module");
@@ -64,13 +63,12 @@ fn module_in(arena: &mut Runtime, name: &str, files: &[&str]) -> Result<Result<S
         Err(fault) => return Ok(Err(fault)),
     };
     match loaded {
-        Loaded::Ran { module, last, .. } => {
+        Outcome::Ran { module, last, .. } => {
             arena.runtime.add_to_libraries(&arena.libraries, name, &module);
             Ok(Ok(arena.runtime.print(&last, true)))
         }
-        Loaded::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
+        Outcome::Raised(raised) => Ok(Err(arena.runtime.raised_fault(&raised))),
+        Outcome::Failed(error) => Err(load_failure(&arena.runtime.problem(&error))),
     }
 }
 
@@ -83,10 +81,9 @@ impl Runtime {
             Err(fault) => return Ok(Err(fault)),
         };
         match loaded {
-            Loaded::Ran { last, .. } => Ok(Ok(self.runtime.print(&last, true))),
-            Loaded::Raised(raised) => Ok(Err(self.runtime.raised_fault(&raised))),
-            Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-            Loaded::Failed(error) => Err(load_failure(&self.runtime.problem(&error))),
+            Outcome::Ran { last, .. } => Ok(Ok(self.runtime.print(&last, true))),
+            Outcome::Raised(raised) => Ok(Err(self.runtime.raised_fault(&raised))),
+            Outcome::Failed(error) => Err(load_failure(&self.runtime.problem(&error))),
         }
     }
 

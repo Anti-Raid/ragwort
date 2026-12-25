@@ -3,10 +3,10 @@
 
 use ragwort_wasm_engine::layout::{VALUE_FALSE, VALUE_TRUE};
 
-use super::support::Loader;
+use super::support::{Loader, Outcome};
 use super::vm_recorded;
 use crate::host::base::{Export, Word};
-use crate::host::{Fault, Loaded, PrintMode, Root};
+use crate::host::{Fault, PrintMode, Root};
 use crate::host::modules::MODULES;
 
 /// The heap of the runtimes of these tests.
@@ -46,10 +46,10 @@ fn on_vm(source: &str) -> &'static str {
 fn on_wasm(source: &str) -> Seen {
     let mut loader = Loader::bare(HEAP);
     match loader.load("main", source) {
-        Loaded::Ran { last, .. } => seen(loader.word(&last)),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Raised(raised) => Seen::Raised(loader.error_kind(&raised.value)),
-        Loaded::Failed(error) => panic!("the source does not load: {}", loader.problem(&error)),
+        Outcome::Ran { last, .. } => seen(loader.word(&last)),
+        Outcome::Yielded(_) | Outcome::HostYielded(_) => panic!("a form yielded"),
+        Outcome::Raised(raised) => Seen::Raised(loader.error_kind(&raised.value)),
+        Outcome::Failed(error) => panic!("the source does not load: {}", loader.problem(&error)),
     }
 }
 
@@ -199,7 +199,7 @@ fn a_mutable_import_sees_the_library_s_later_stores() {
     assert_eq!(call(&mut loader, &read, &[], FUEL), Ok((true, Seen::Fixnum(3))));
     // A program that requires a library the runtime does not know does not load.
     let loaded = Loader::bare(HEAP).load("main", main);
-    assert!(matches!(loaded, Loaded::Failed(_)), "a program with an unknown library loaded");
+    assert!(matches!(loaded, Outcome::Failed(_)), "a program with an unknown library loaded");
 }
 
 #[test]
@@ -698,7 +698,7 @@ fn wasm_inlines_cross_module_prelude_calls() {
     let mut loader = with_libraries(LIBS);
     assert_eq!(loader.number(direct_src), 385);
     assert_eq!(loader.number(first_class_src), 55);
-    let Loaded::Raised(raised) = loader.load("fault", fault_src) else { panic!("the fault does not raise") };
+    let Outcome::Raised(raised) = loader.load("fault", fault_src) else { panic!("the fault does not raise") };
     let rendered = loader.report(&raised);
     assert!(rendered.starts_with("error: cadr: wrong type of argument: 5"), "the fault names cadr: {rendered}");
     assert!(rendered.contains("in cadr [inlined] (scheme/list:"), "cadr is inlined from scheme/list: {rendered}");

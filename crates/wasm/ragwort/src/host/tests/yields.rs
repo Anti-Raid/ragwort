@@ -1,6 +1,7 @@
 //! Host functions that yield, to whoever resumed the coroutine or to the host.
 
 use crate::host::Root;
+use crate::host::support::Outcome;
 
 use super::nested::nested;
 use super::*;
@@ -68,11 +69,11 @@ impl Waits {
     fn load(&mut self, body: &str) -> String {
         let source = format!("(require scheme) {body}");
         let ended = match self.loader.load_on("main", &[("main", &source)], &[], &self.co, FUEL).expect("the load runs") {
-            Loaded::Ran { last, .. } => ("ran", last),
-            Loaded::Yielded { values, .. } => ("yielded", values),
-            Loaded::HostYielded { values, .. } => ("asked", values),
-            Loaded::Raised(raised) => ("raised", raised.value),
-            Loaded::Failed(error) => panic!("{}", self.loader.problem(&error)),
+            Outcome::Ran { last, .. } => ("ran", last),
+            Outcome::Yielded(values) => ("yielded", values),
+            Outcome::HostYielded(values) => ("asked", values),
+            Outcome::Raised(raised) => ("raised", raised.value),
+            Outcome::Failed(error) => panic!("{}", self.loader.problem(&error)),
         };
         self.told(ended)
     }
@@ -250,7 +251,7 @@ fn compile_time_code_cannot_yield() {
         for source in [transformer, body] {
             let source = format!("(require scheme) {source}");
             let loaded = waits.loader.load_on("main", &[("main", &source)], &[], &waits.co, FUEL).expect("the load runs");
-            let Loaded::Failed(error) = loaded else { panic!("{source}") };
+            let Outcome::Failed(error) = loaded else { panic!("{source}") };
             assert!(waits.loader.problem(&error).message.contains("macro transformer failed"), "{source}");
         }
         // It can run code that does.
@@ -336,10 +337,10 @@ fn a_coroutine_inside_the_chain_is_not_free() {
          (define (shape ran) (list (car ran) (error-object-kind (cadr ran))))
          (list (kind (lambda () (co/resume inner 5))) (kind (lambda () (co/resume-error inner 5))) (kind (lambda () (co/close inner)))
                (kind (lambda () (co/reset inner void))) (shape (rg/host resume inner 5)) (shape (rg/host resume-error inner 5)) (shape (rg/host reset inner))
-               (shape (rg/host run-in inner void)))"
+               (rg/host run-in inner void))"
     );
     let raised = "(\"raised\" not-pending)";
-    let shown = format!("(not-pending not-pending not-pending not-pending {raised} {raised} {raised} {raised})");
+    let shown = format!("(not-pending not-pending not-pending not-pending {raised} {raised} {raised} (\"the coroutine is suspended: resume or reset it\"))");
     assert_eq!(waits.loader.shows(&tries), shown);
     assert_eq!(waits.resume("'late"), "returned ((outer (\"own\" late)))");
 }

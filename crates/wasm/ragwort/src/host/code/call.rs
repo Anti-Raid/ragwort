@@ -8,7 +8,7 @@ use ragwort_wasm_engine::layout::{
 
 use crate::host::base::{BaseHost, Export, GcRef, MemoryView, Slot, Word};
 use crate::host::functions::{Args, Failure, Reply, Run};
-use crate::host::{Externals, Fault, Host, Roots};
+use crate::host::{Externals, Fault, Host, State};
 
 /// What compiled code gets from a call of a host function: a status, and a word that depends on it.
 ///
@@ -66,9 +66,9 @@ enum Outcome {
 ///
 /// A call spends one unit of work: when the function first asks for its arguments or the host, or when it returns.
 ///
-/// The function can load and run code on another coroutine with [`Host::load`], [`Host::run_on`] and [`Host::resume`]. That code shares the
-/// fuel of the run that called the function. If it yields, the function gets the values, and can resume it later. On the coroutine that
-/// called the function, these fail with [`Fault::Busy`]: [`Reply::TailCall`] calls a script's procedure there, in the function's place,
+/// The function can load code with [`Host::load`], and run code on another coroutine with [`Host::run_in_coroutine`] and
+/// [`Host::resume`]. That code shares the fuel of the run that called the function. If it yields, the function gets the values, and can resume it later. On the coroutine that
+/// called the function, the last two fail with [`Fault::Busy`]: [`Reply::TailCall`] calls a script's procedure there, in the function's place,
 /// and [`Reply::Yield`] and [`Reply::HostYield`] suspend it.
 ///
 /// ```
@@ -78,7 +78,7 @@ enum Outcome {
 /// fn try_handler(call: HostCall<'_>) -> Result<Reply, Failure> {
 ///     let (mut host, args) = call.push_args()?;
 ///     let co = host.new_coroutine()?;
-///     match host.run_on(&co, args.at(0)?, &[args.at(1)?])? {
+///     match host.run_in_coroutine(&co, args.at(0)?, &[args.at(1)?])? {
 ///         Resumed::Returned(values) => {
 ///             let values = host.push_root(&values)?;
 ///             match host.read_list(values)?.first() {
@@ -103,10 +103,7 @@ enum Outcome {
 /// A panic of the function goes on to whoever started the run. The runtime then refuses all later work.
 pub struct HostCall<'c> {
     base: BaseHost<'c>,
-    roots: &'c Roots,
-    externals: &'c Externals,
-    /// How many runs of code are under way.
-    runs: u32,
+    state: &'c State,
     args: Passed<'c>,
     progress: &'c mut Progress,
 }
@@ -189,7 +186,7 @@ impl<'c> HostCall<'c> {
     /// Returns the values that the externals of the runtime stand for.
     #[inline]
     pub fn externals(&self) -> &'c Externals {
-        self.externals
+        self.state.externals()
     }
 
     /// Returns the host. It takes the call, since nothing keeps the arguments alive after that.
@@ -221,29 +218,25 @@ impl<'c> HostCall<'c> {
 
     #[inline]
     fn into_host(self) -> Result<Host<'c>, Fault> {
-        Ok(Host::new(self.base, self.roots, self.externals)?.inside(self.runs))
+        Host::new(self.base, self.state)
     }
 }
 
 /// Runs a host function for the compiled code that calls it.
 pub struct Caller<'c> {
     base: BaseHost<'c>,
-    roots: &'c Roots,
-    externals: &'c Externals,
-    /// How many runs of code are under way.
-    runs: u32,
+    state: &'c State,
 }
 
 impl<'c> Caller<'c> {
     #[inline]
-    pub fn new(base: BaseHost<'c>, roots: &'c Roots, externals: &'c Externals, runs: u32) -> Self {
-        Self { base, roots, externals, runs }
+    pub fn new(base: BaseHost<'c>, state: &'c State) -> Self {
+        Self { base, state }
     }
 
     #[inline]
     fn call(&mut self, run: &Run, args: Passed<'_>, progress: &mut Progress) -> Result<Reply, Failure> {
-        let Self { base, roots, externals, runs } = self;
-        run(HostCall { base: base.reborrow(), roots, externals, runs: *runs, args, progress })
+        run(HostCall { base: self.base.reborrow(), state: self.state, args, progress })
     }
 
     /// Runs `run`, the function of number `number`, on the arguments `words` of an import, and returns the import's results.

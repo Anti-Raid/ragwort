@@ -10,11 +10,10 @@ use ragwort_wasm_engine::layout::{
 };
 
 use crate::host::base::{Addresses, BaseHost, Export};
-use crate::host::{Externals, Fault, Host, Root, Roots};
+use crate::host::{Fault, Host, Root, State};
 
 /// The modules that a runtime made, linked into it.
 pub struct Linker<E: Engine> {
-    roots: Roots,
     /// The support module, which every run enters through.
     support: RefCell<Option<Rc<E::Code>>>,
     /// The first slot of the shared function table that no module has.
@@ -33,20 +32,14 @@ pub struct Linked<E: Engine> {
 }
 
 impl<E: Engine> Linker<E> {
-    /// Creates a linker that has linked no code. `roots` must be the one of the runtime.
-    pub fn new(roots: Roots) -> Self {
+    /// Creates a linker that has linked no code.
+    pub fn new() -> Self {
         Self {
-            roots,
             support: RefCell::new(None),
             next_base: Cell::new(SUPPORT_COUNT),
             modules: RefCell::new(Vec::new()),
             programs: RefCell::new(Vec::new()),
         }
-    }
-
-    /// Returns the root slots of the runtime.
-    pub fn roots(&self) -> &Roots {
-        &self.roots
     }
 
     /// Returns how many modules are linked that several forms share.
@@ -71,10 +64,8 @@ impl<E: Engine> Linker<E> {
         Ok(support)
     }
 
-    /// Links `program` with the module `module`, and returns the table slot of its body.
-    pub fn link(
-        &self, runtime: &mut E::Cx<'_>, addresses: Addresses, externals: &Externals, program: u64, module: u64,
-    ) -> Result<u32, Fault> {
+    /// Links `program` with the module `module`, and returns the table slot of its body. `state` must be the one of `runtime`.
+    pub fn link(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, state: &State, program: u64, module: u64) -> Result<u32, Fault> {
         let mut host = BaseHost::new(runtime, &addresses);
         // The next call that uses the scratch buffer overwrites the code, so it is copied before that.
         let len = host.call_status(Export::ProgramCode, &[program])?;
@@ -82,13 +73,13 @@ impl<E: Engine> Linker<E> {
         let header = Header::read(copied)?;
         let bytes = copied.get(PROGRAM_CODE_BYTES as usize..).ok_or(Fault::Malformed)?.to_vec();
         let vector = host.call_value(Export::Program, &[program, module])?.word();
-        let mut host = Host::new(host, &self.roots, externals)?;
+        let mut host = Host::new(host, state)?;
         let slot = host.base_mut().push_args(&[vector])?;
         let vector = host.root_slot(slot)?;
         host.base_mut().pop_args(1)?;
 
         let linked = self.module(runtime, addresses, program, &header, &bytes)?;
-        let slot = self.roots.slot(&vector)?;
+        let slot = state.roots().slot(&vector)?;
         self.programs.borrow_mut().push(vector);
         match E::call_code(runtime, &linked.code, &header.init_name(), &[u64::from(slot.index())]).map_err(BaseHost::trapped)? {
             1 => linked.base.checked_add(header.root).ok_or(Fault::Malformed),

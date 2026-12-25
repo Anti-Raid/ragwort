@@ -96,7 +96,7 @@ fn give_user(loader: &mut Loader, module: &Root, name: &str, frozen: bool) -> St
     }
     let procedure = host.push_provided(module, name).expect("the module").expect("the procedure");
     let main = host.main_coroutine().expect("room");
-    let value = match host.run_on(&main, procedure, &[table]).expect("the call runs") {
+    let value = match host.run_in_coroutine(&main, procedure, &[table]).expect("the call runs") {
         Resumed::Returned(values) => {
             let values = host.push_root(&values).expect("room");
             host.read_list(values).expect("the values").remove(0)

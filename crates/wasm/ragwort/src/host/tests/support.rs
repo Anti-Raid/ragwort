@@ -3,12 +3,12 @@
 use std::sync::OnceLock;
 
 use ragwort_wasm_engine::{Engine, EngineError};
-use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_NULL, VALUE_TRUE};
+use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID};
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::host::base::objects::{Pair, Vector};
-use crate::host::base::{Export, Word};
-use crate::host::{CompilerOptions, Fault, Host, HostFunctions, LoadProblem, Loaded, PrintMode, Raised, Root, Runtime};
+use crate::host::base::{Export, Slot, Word};
+use crate::host::{CompilerOptions, Fault, Host, HostFunctions, LoadProblem, Loaded, PrintMode, Raised, Resumed, Root, Runtime};
 use crate::host::{Args, Failure, HostCall, Reply};
 use crate::host::modules::{MODULES, SCHEME};
 
@@ -45,6 +45,43 @@ pub fn asset() -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|error| panic!("the runtime asset {path:?}: {error}"))
 }
 
+/// How a load and the run of its forms ended.
+#[derive(Debug)]
+pub enum Outcome {
+    /// Every form ran. `last` is the first value of the last one.
+    Ran { module: Root, last: Root, warnings: Root },
+    /// A form yielded this list of values.
+    Yielded(Root),
+    HostYielded(Root),
+    /// A form raised a value that nothing caught.
+    Raised(Raised),
+    /// The source did not compile.
+    Failed(Root),
+}
+
+impl Outcome {
+    /// Loads the module `name`, and runs its forms in the coroutine `co`.
+    pub fn of(host: &mut Host<'_>, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root], co: &Root) -> Result<Self, Fault> {
+        let chunk = match host.load(name, files, libraries, implicit)? {
+            Loaded::Compiled(chunk) => chunk,
+            Loaded::Failed(error) => return Ok(Outcome::Failed(error)),
+        };
+        match host.run_in_coroutine(co, chunk.procedure, &[])? {
+            Resumed::Returned(values) => {
+                let values = host.read_root(&values)?;
+                let last = match values.view_cells::<Pair>()? {
+                    Some(values) => values.head().word(),
+                    None => Word::from_bits(VALUE_VOID),
+                };
+                Ok(Outcome::Ran { module: chunk.module, last: host.root_word(last)?, warnings: chunk.warnings })
+            }
+            Resumed::Yielded(values) => Ok(Outcome::Yielded(values)),
+            Resumed::HostYielded(values) => Ok(Outcome::HostYielded(values)),
+            Resumed::Raised(raised) => Ok(Outcome::Raised(raised)),
+        }
+    }
+}
+
 /// Runs `source` and returns its last value.
 pub fn run(runtime: &mut Runtime<Wasmtime>, source: &str) -> Root {
     let mut step = runtime.step().expect("a step");
@@ -52,19 +89,19 @@ pub fn run(runtime: &mut Runtime<Wasmtime>, source: &str) -> Root {
     host.set_fuel(FUEL).expect("a running runtime");
     let libraries = host.push_table().expect("a table of libraries");
     let main = host.main_coroutine().expect("room");
-    let loaded = host.load("main", &[("main", source)], libraries, &[], &main).expect("the load runs");
+    let loaded = Outcome::of(&mut host, "main", &[("main", source)], libraries, &[], &main).expect("the load runs");
     ran(&mut host, loaded).1
 }
 
 /// Returns the module and the last value of a load whose forms must all have run.
-fn ran(host: &mut Host<'_>, loaded: Loaded) -> (Root, Root) {
+fn ran(host: &mut Host<'_>, loaded: Outcome) -> (Root, Root) {
     match loaded {
-        Loaded::Ran { module, last, .. } => (module, last),
-        Loaded::Yielded { .. } | Loaded::HostYielded { .. } => panic!("a form yielded"),
-        Loaded::Raised(raised) => {
+        Outcome::Ran { module, last, .. } => (module, last),
+        Outcome::Yielded(_) | Outcome::HostYielded(_) => panic!("a form yielded"),
+        Outcome::Raised(raised) => {
             panic!("a form raised: {}", host.render_raised(&raised).expect("the report"));
         }
-        Loaded::Failed(error) => {
+        Outcome::Failed(error) => {
             let error = host.push_root(&error).expect("room");
             panic!("the source does not load: {}", host.load_problem(error).expect("the problem"));
         }
@@ -74,7 +111,7 @@ fn ran(host: &mut Host<'_>, loaded: Loaded) -> (Root, Root) {
 /// A runtime with a table of the modules that a source can require.
 pub struct Loader {
     pub runtime: Runtime<Wasmtime>,
-    libraries: Root,
+    pub libraries: Root,
 }
 
 impl Loader {
@@ -120,11 +157,11 @@ impl Loader {
         module
     }
 
-    pub fn load(&mut self, name: &str, source: &str) -> Loaded {
+    pub fn load(&mut self, name: &str, source: &str) -> Outcome {
         self.load_with(name, &[(name, source)], &[], FUEL).expect("the load runs")
     }
 
-    pub fn load_with(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], fuel: u64) -> Result<Loaded, Fault> {
+    pub fn load_with(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], fuel: u64) -> Result<Outcome, Fault> {
         let main = {
             let mut step = self.runtime.step()?;
             step.host()?.main_coroutine()?
@@ -133,13 +170,13 @@ impl Loader {
     }
 
     /// Loads the module `name` and runs its forms on the coroutine `co`.
-    pub fn load_on(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], co: &Root, fuel: u64) -> Result<Loaded, Fault> {
+    pub fn load_on(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], co: &Root, fuel: u64) -> Result<Outcome, Fault> {
         let mut step = self.runtime.step()?;
         let mut host = step.host()?;
         host.set_fuel(fuel)?;
         host.set_compiler_options(&CompilerOptions::DEFAULT)?;
         let libraries = host.push_root(&self.libraries)?;
-        host.load(name, files, libraries, implicit, co)
+        Outcome::of(&mut host, name, files, libraries, implicit, co)
     }
 
     /// Runs `source` as the module `main` and returns its last value.
@@ -149,7 +186,7 @@ impl Loader {
     }
 
     /// Returns the module and the last value of a load whose forms must all have run.
-    pub fn ran(&mut self, loaded: Loaded) -> (Root, Root) {
+    pub fn ran(&mut self, loaded: Outcome) -> (Root, Root) {
         let mut step = self.runtime.step().expect("a step");
         let mut host = step.host().expect("memory");
         ran(&mut host, loaded)

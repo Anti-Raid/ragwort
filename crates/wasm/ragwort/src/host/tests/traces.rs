@@ -1,7 +1,7 @@
 //! The calls that a run gives for a raised value that nothing caught.
 
-use super::support::{FUEL, Loader};
-use crate::host::{Loaded, PrintMode, Raised, Resumed, Root};
+use super::support::{FUEL, Loader, Outcome};
+use crate::host::{PrintMode, Raised, Resumed, Root};
 
 const HEAP: u32 = 48 << 20;
 
@@ -20,7 +20,7 @@ fn new_coroutine(loader: &mut Loader) -> Root {
 fn raised(loader: &mut Loader, body: &str) -> Raised {
     let co = new_coroutine(loader);
     match loader.load_on("main", &[("main", &format!("{RAISER}{body}"))], &[], &co, FUEL).expect("the load runs") {
-        Loaded::Raised(raised) => raised,
+        Outcome::Raised(raised) => raised,
         other => panic!("{body} raises nothing: {other:?}"),
     }
 }
@@ -153,7 +153,7 @@ fn an_error_that_the_host_raises_has_the_calls_it_is_raised_in() {
             source
         };
         let loaded = loader.load_on("main", &[("main", source)], &[], &co, FUEL).expect("the load runs");
-        assert!(matches!(loaded, Loaded::Yielded { .. }));
+        assert!(matches!(loaded, Outcome::Yielded(_)));
         let stop = loader.last("'stop");
         let raised = {
             let mut step = loader.runtime.step().expect("a step");
@@ -219,7 +219,7 @@ fn work_after(loader: &mut Loader, clauses: &str, depth: usize) -> u64 {
     let mut host = step.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let procedure = host.push_root(&catch).expect("room");
-    host.run_on(&co, procedure, &[]).expect("the call runs");
+    host.run_in_coroutine(&co, procedure, &[]).expect("the call runs");
     host.base().work_left().expect("the work left")
 }
 

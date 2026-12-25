@@ -21,7 +21,8 @@ pub enum Fault {
     OutOfRange,
     /// The object cannot be changed.
     Immutable,
-    /// The coroutine yielded and can still go on, so it is not free for a load. See [`Host::load`](crate::host::Host::load).
+    /// The coroutine yielded and can still go on, so it is not free for other code. See
+    /// [`Host::run_in_coroutine`](crate::host::Host::run_in_coroutine).
     Suspended,
     /// The coroutine is running: a [host function](crate::host::HostCall) can run code on any coroutine but the one that called it
     /// and those that wait for that one. Also the failure of an export that needs the runtime to itself, such as a collection.

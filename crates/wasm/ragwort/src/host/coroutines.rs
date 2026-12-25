@@ -47,7 +47,7 @@ impl Host<'_> {
         self.root_word(main)
     }
 
-    /// Returns a new coroutine with nothing to run, for [`Host::load`]. May collect.
+    /// Returns a new coroutine with nothing to run, for [`Host::run_in_coroutine`]. May collect.
     pub fn new_coroutine(&mut self) -> Result<Root, Fault> {
         let co = self.base.call_value(Export::MakeCoroutine, &[VALUE_VOID, 0])?.word();
         self.root_word(co)
@@ -57,14 +57,19 @@ impl Host<'_> {
     /// it runs already, and so do those that wait for that one.
     pub fn check_free(&self, co: &Root) -> Result<(), Fault> {
         let state = self.read_root(co)?.view_cells::<objects::WasmCoroutine>()?.ok_or(Fault::WrongType)?.state();
-        if self.runs == 0 {
+        if self.state.runs() == 0 {
             return Ok(());
         }
         // The main coroutine is always marked as running.
         if matches!(state, COROUTINE_STATE_RUNNING | COROUTINE_STATE_CLOSING) {
             return Err(Fault::Busy);
         }
-        if self.runs > MAX_NESTED_RUNS {
+        self.check_depth()
+    }
+
+    /// Checks that one more [host function](crate::host::HostCall) may run code inside those that do.
+    pub fn check_depth(&self) -> Result<(), Fault> {
+        if self.state.runs() > MAX_NESTED_RUNS {
             return Err(Fault::TooDeep);
         }
         Ok(())
@@ -116,7 +121,7 @@ impl Host<'_> {
         Ok(resumed)
     }
 
-    /// Ends what the coroutine `co` was doing, so that it is ready for the next [`Host::load`]. It keeps its stack. May collect.
+    /// Ends what the coroutine `co` was doing, so that it is ready for [`Host::run_in_coroutine`]. It keeps its stack. May collect.
     ///
     /// If `co` had yielded, the `after` thunks of its `dynamic-wind`s run first, so a reset can use fuel and run any code of the
     /// program. Returns the value that such a thunk raised, if one did. The coroutine is reset all the same.
@@ -143,10 +148,13 @@ impl Host<'_> {
         Ok(roots)
     }
 
-    /// Calls the procedure at `procedure` with the values at `args` on the coroutine `co`. A coroutine other than the main one is reset
-    /// first: see [`Host::reset`]. May collect.
+    /// Calls the procedure at `procedure` with the values at `args` in the coroutine `co`: one of a program, or the
+    /// [`Chunk::procedure`](crate::host::Chunk::procedure) of a load. May collect.
     ///
-    /// Code on the main coroutine cannot yield. A procedure that does not take that many arguments gives [`Resumed::Raised`]. Fails with
+    /// Code in the main coroutine ([`Host::main_coroutine`]) cannot yield. Any other coroutine may be new, dead or reset. One that is
+    /// suspended fails the call with [`Fault::Suspended`] and stays as it is: end what it was doing with [`Host::reset`] first.
+    ///
+    /// A procedure that does not take that many arguments gives [`Resumed::Raised`]. Fails with
     /// [`Fault::WrongType`], and leaves `co` as it is, if there is no procedure at `procedure`. The other failures are those of
     /// [`Host::resume`].
     ///
@@ -157,11 +165,14 @@ impl Host<'_> {
     /// fn on_message(host: &mut Host<'_>, module: &Root, co: &Root, text: &str) -> Result<Option<Resumed>, Fault> {
     ///     let Some(handler) = host.push_provided(module, "on-message")? else { return Ok(None) };
     ///     let text = host.push_string(text)?;
-    ///     Ok(Some(host.run_on(co, handler, &[text])?))
+    ///     Ok(Some(host.run_in_coroutine(co, handler, &[text])?))
     /// }
     /// ```
-    pub fn run_on(&mut self, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Resumed, Fault> {
+    pub fn run_in_coroutine(&mut self, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Resumed, Fault> {
         self.check_free(co)?;
+        if self.is_suspended(co)? {
+            return Err(Fault::Suspended);
+        }
         let top = self.base.stack_top()?;
         let resumed = self.run_above(co, procedure, args);
         let popped = self.base.pop_to(top);
@@ -170,7 +181,7 @@ impl Host<'_> {
         Ok(resumed)
     }
 
-    /// Does the work of [`Host::run_on`], and leaves what it pushed on the stack.
+    /// Does the work of [`Host::run_in_coroutine`], and leaves what it pushed on the stack.
     fn run_above(&mut self, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Resumed, Fault> {
         if self.base.slot(procedure)?.kind() != Kind::Procedure {
             return Err(Fault::WrongType);
