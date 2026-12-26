@@ -323,6 +323,128 @@ fn quasiquote_builds_what_it_unquotes() {
     assert_eq!(error("`,@x"), (BadSyntax, ",@x"));
 }
 
+/// `make-parameter` and `parameterize`, with the results that Chez gives. The value of a parameter follows the continuation.
+#[test]
+fn parameters_have_the_value_of_the_nearest_parameterize() {
+    let define = "(define p (make-parameter 1)) (define q (make-parameter 2)) (define (read) (p))";
+    for (text, want) in [
+        ("(list (p) (parameterize ((p 5)) (read)) (p) (procedure? p))", "(1 5 1 #t)"),
+        // The values are computed and converted before any of them is in effect.
+        ("(parameterize ((p (q)) (q (p))) (list (p) (q)))", "(2 1)"),
+        ("(parameterize ((p 3)) (list (parameterize ((q 4)) (list (p) (q))) (parameterize ((p 6)) (list (p) (q))) (p) (q)))", "((3 4) (6 2) 3 2)"),
+        ("(parameterize () (define x 5) (+ x (p)))", "6"),
+        ("(parameterize ((p 3)) (define x 5) (+ x (p)))", "8"),
+        ("(parameterize ((p 3)) (call-with-values (lambda () (values 1 (p))) list))", "(1 3)"),
+        // Escapes, a body that is entered again, errors and winders.
+        ("(list (call/cc (lambda (k) (parameterize ((p 3)) (k (p))))) (p))", "(3 1)"),
+        (
+            "(define k #f) (define seen '())
+             (let ((x (parameterize ((p 3)) (let ((y (call/cc (lambda (c) (set! k c) 0)))) (list y (p))))))
+               (set! seen (cons (list x (p)) seen))
+               (if (< (length seen) 3) (k (length seen)) (reverse seen)))",
+            "(((0 3) 1) ((1 3) 1) ((2 3) 1))",
+        ),
+        ("(list (guard (e (#t (list e (p)))) (parameterize ((p 3)) (raise (p)))) (p))", "((3 1) 1)"),
+        (
+            "(define seen '()) (define (see) (set! seen (cons (p) seen)))
+             (parameterize ((p 3)) (dynamic-wind see (lambda () (parameterize ((p 4)) (see))) see)) (reverse seen)",
+            "(3 4 3)",
+        ),
+        // A loop through `parameterize` in tail position keeps neither a frame nor a binding for each round.
+        ("(define (loop n) (if (= n 0) (list (p) (q)) (parameterize ((p n) (q (- n))) (loop (- n 1))))) (list (loop 200000) (p))", "((1 -1) 1)"),
+    ] {
+        assert_eq!(eval(&format!("{define} {text}")), want, "{text}");
+    }
+    // The converter is applied to each new value, and not when an earlier value is back in effect.
+    let doubled = "(define calls 0) (define p (make-parameter 10 (lambda (x) (set! calls (+ calls 1)) (* x 2))))
+                   (list (p) (parameterize ((p 3)) (list (p) (parameterize ((p 4)) (p)) (p))) (p) calls)";
+    assert_eq!(eval(doubled), "(20 (6 8 6) 20 3)");
+    for wrong in ["(parameterize ((cons 5)) 1)", "(define p (make-parameter 1)) (p 5 6)"] {
+        assert_eq!(eval_in(&mut arena(), wrong), Ok(Err(Fault::WrongType)), "{wrong}");
+    }
+    assert_eq!(eval_in(&mut arena(), "(parameterize ((car 5)) 1)"), Ok(Err(Fault::Arity)));
+    assert_eq!(eval_in(&mut arena(), "(parameterize ((7 5)) 1)"), Ok(Err(Fault::NotProcedure)));
+    assert_eq!(error("(define p (make-parameter 1)) (parameterize ((p 1 2)) 1)").0, BadSyntax);
+}
+
+/// A new coroutine starts with the marks for inherited keys that are in effect where it is made or reset, and with no others.
+#[test]
+fn a_coroutine_starts_with_the_inherited_marks_of_its_creation() {
+    let define = "(define key (make-inherited-mark-key 'key)) (define other (make-inherited-mark-key 'key))
+                  (define (seen) (list (mark-value key 'none) (mark-value other 'none) (mark-value 'plain 'none)))
+                  (define (gen) (make-coroutine (lambda () (co/yield (seen)) (seen))))
+                  (define (raw) (rg/intr make-coroutine (lambda () (co/yield (seen)) (seen))))";
+    for (text, want) in [
+        ("(define co (with-continuation-mark key 1 (with-continuation-mark 'plain 2 (gen)))) (list (co/resume co) (with-continuation-mark key 3 (car (list (co/resume co)))))", "((1 none none) (1 none none))"),
+        ("(define co (gen)) (with-continuation-mark key 1 (car (list (co/resume co))))", "(none none none)"),
+        ("(co/resume (with-continuation-mark key 1 (raw)))", "(1 none none)"),
+        // The nearest value counts, below any number of other marks.
+        (
+            "(define (deep n) (if (= n 0) (gen) (with-continuation-mark 'plain n (car (list (deep (- n 1)))))))
+             (co/resume (with-continuation-mark key 1 (car (list (with-continuation-mark other 2 (car (list (with-continuation-mark key 3 (car (list (deep 500)))))))))))",
+            "(3 2 none)",
+        ),
+        // The coroutine sets the key again, for itself and for one that it makes.
+        (
+            "(define co (with-continuation-mark key 1 (make-coroutine (lambda ()
+               (let* ((before (seen)) (inner (with-continuation-mark key 2 (co/resume (gen))))) (list before inner (seen)))))))
+             (list (co/resume co) (seen))",
+            "(((1 none none) (2 none none) (1 none none)) (none none none))",
+        ),
+        ("(co/resume (with-continuation-mark key 1 (make-coroutine (lambda () (with-continuation-mark key 2 (with-continuation-mark 'plain 3 (seen)))))))", "(2 none 3)"),
+        // A continuation that is entered again has the marks of its capture.
+        (
+            "(define k #f) (define log '())
+             (define (make) (with-continuation-mark key 1 (car (list (begin (call/cc (lambda (c) (set! k c))) (gen))))))
+             (let ((got (co/resume (make)))) (set! log (cons got log)) (if (< (length log) 3) (with-continuation-mark key 9 (car (list (k 0)))) log))",
+            "((1 none none) (1 none none) (1 none none))",
+        ),
+        // A reset takes the marks of the code that resets, also for a coroutine that is suspended inside a `dynamic-wind`.
+        (
+            "(define log '())
+             (define co (with-continuation-mark key 1 (make-coroutine (lambda () (dynamic-wind void (lambda () (co/yield (seen))) (lambda () (set! log (seen))))))))
+             (define first (co/resume co))
+             (with-continuation-mark key 2 (with-continuation-mark 'plain 3 (car (list (co/reset co seen)))))
+             (list first log (co/resume co))",
+            "((1 none none) (1 none none) (2 none none))",
+        ),
+        (
+            "(define co (with-continuation-mark key 1 (make-coroutine (lambda () (dynamic-wind void (lambda () (co/yield 0)) (lambda () (raise 'late)))))))
+             (co/resume co)
+             (define caught (guard (e (#t e)) (with-continuation-mark key 2 (car (list (co/reset co seen))))))
+             (list caught (co/resume co))",
+            "(late (2 none none))",
+        ),
+        ("(define co (make-coroutine (lambda () 0))) (co/resume co) (with-continuation-mark key 2 (car (list (co/reset co seen)))) (co/resume co)", "(2 none none)"),
+        // A loop that sets marks in tail position keeps one for each key.
+        ("(define (loop n) (if (= n 0) (seen) (with-continuation-mark 'plain n (with-continuation-mark key (- n) (loop (- n 1)))))) (loop 200000)", "(-1 none 1)"),
+        ("(list key (symbol? key) (eq? key other) (eq? key 'key))", "(key #t #f #f)"),
+    ] {
+        assert_eq!(eval(&format!("{define} {text}")), want, "{text}");
+    }
+    assert_eq!(eval_in(&mut arena(), "(make-inherited-mark-key \"key\")"), Ok(Err(Fault::WrongType)));
+}
+
+/// A coroutine keeps the parameters in effect where it was made, whoever resumes it.
+#[test]
+fn a_coroutine_keeps_the_parameters_of_its_creation() {
+    let define = "(define p (make-parameter 1)) (define (read) (p)) (define (gen) (make-coroutine (lambda (x) (list (co/yield (list x (p))) (p)))))";
+    for (text, want) in [
+        ("(define co (parameterize ((p 2)) (gen))) (list (co/resume co 'a) (parameterize ((p 3)) (co/resume co 'b)))", "((a 2) (b 2))"),
+        ("(define co (gen)) (list (parameterize ((p 3)) (co/resume co 'a)) (co/resume co 'b))", "((a 1) (b 1))"),
+        ("(define co (make-coroutine (lambda () (parameterize ((p 4)) (co/yield (p)) (p))))) (list (co/resume co) (p) (co/resume co))", "(4 1 4)"),
+        // One made inside another, and one with a new body.
+        ("(co/resume (parameterize ((p 2)) (make-coroutine (lambda () (co/resume (gen) 'inner)))))", "(inner 2)"),
+        ("(define co (parameterize ((p 2)) (gen))) (co/resume co 'a) (parameterize ((p 5)) (co/reset co read)) (co/resume co)", "5"),
+        ("(define co (parameterize ((p 2)) (gen))) (co/reset co read) (co/resume co)", "1"),
+        ("(call-with-values (lambda () (co/resume (parameterize ((p 2)) (make-coroutine (lambda () (values 1 (p))))))) list)", "(1 2)"),
+    ] {
+        assert_eq!(eval(&format!("{define} {text}")), want, "{text}");
+    }
+    let wrong = "(define p (make-parameter 1)) (parameterize ((p 2)) (make-coroutine 5))";
+    assert_eq!(eval_in(&mut arena(), wrong), eval_in(&mut arena(), "(make-coroutine 5)"));
+}
+
 #[test]
 fn comparisons_with_small_constants_agree_with_the_general_ones() {
     // A comparison with a small integer constant is one instruction. A value that is not a fixnum goes to the general comparison.

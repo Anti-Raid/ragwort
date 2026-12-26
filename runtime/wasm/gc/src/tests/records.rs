@@ -2,6 +2,7 @@
 
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::gc::raw::Raw;
+use ragwort_wasm_layout::objects::{WasmMark, WasmMarkFields};
 use ragwort_wasm_layout::{RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIFT, RecordKind, Support};
 
 use crate::abi::*;
@@ -61,15 +62,19 @@ fn marks() -> u64 {
     with_arena_mut(0, |rt| rt.stacks.window.marks.get())
 }
 
-/// Returns the length of list `list`.
-fn length(list: u64) -> usize {
-    let mut count = 0;
-    let mut at = list;
-    while at != Value::NULL.to_bits() {
-        count += 1;
-        at = gc_cdr(at);
-    }
-    count
+/// Returns the number of marks in the chain `marks`.
+fn length(marks: u64) -> usize {
+    with_arena_mut(0, |rt| {
+        rt.arena.mutate(|mc| {
+            let mut count = 0;
+            let mut at = Value::from_bits(marks);
+            while let Some(mark) = at.downcast::<WasmMark>(mc) {
+                count += 1;
+                at = mark.next(mc);
+            }
+            count
+        })
+    })
 }
 
 #[test]

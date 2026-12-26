@@ -3,6 +3,8 @@
 
 (provide (all-var-defined-out))
 
+; Returns a coroutine that calls `f` with the arguments of the first resume. It starts with the inherited marks in effect here: see
+; `make-inherited-mark-key` of `scheme/cont`.
 (define make-coroutine (lambda (f) (rg/intr make-coroutine f)))
 (define coroutine? (lambda (x) (rg/intr coroutine? x)))
 (define co/resume (lambda (co . args) (rg/intr/apply co/resume co args)))
@@ -24,6 +26,7 @@
   (lambda (co) (rg/intr vector-ref #(pending running dead error running waiting) (rg/intr coroutine-state co))))
 (define co/resume-error (lambda (co obj) (rg/intr co/resume-error co obj)))
 (define co/close (lambda (co) (rg/intr co/close co)))
+; Gives `co` the new body `thunk`, which starts with the inherited marks in effect here, as in `make-coroutine`.
 (define co/reset (lambda (co thunk) (rg/intr co/reset co thunk)))
 
 ; Adds `f` to the finalizers of `co`. Once `co` has ended, whoever resumed or closed it calls them, the last one added first, before

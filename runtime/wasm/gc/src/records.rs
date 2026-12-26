@@ -9,7 +9,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use ragwort_common_core::Fault;
-use ragwort_common_core::equal::STEP_WORK;
 use ragwort_common_core::failure::{Failure, Operation};
 use ragwort_common_core::kind::Kind;
 use ragwort_common_core::objects::Condition;
@@ -26,6 +25,7 @@ use ragwort_wasm_layout::{
 };
 
 use super::{DEFAULT_SLOTS, FRESH_SLOTS, LOW_HALF, Root, SLOT, Stacks, report};
+use crate::marks::Marks;
 use crate::{
     CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG,
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
@@ -1369,61 +1369,24 @@ impl Stacks {
         let frame = self.window.frame.get();
         let header = Header::read(words, top, frame)?;
         let returns = matches!(header.kind, RecordKind::Call | RecordKind::Link);
-        let marks = Value::from_bits(self.window.marks.get());
+        let marks = Marks::from_bits(self.window.marks.get());
         // A record without saved marks has seen no mark change while on top: the frame has none of its own yet. Code
         // above an entry or start record starts with no marks, so all of them are its own. A form counts the marks of the
         // code that called it as its own too: a return into its record restores them.
         let under = if returns {
-            header.marks.map_or(marks, Value::from_bits)
+            header.marks.map_or(marks, Marks::from_bits)
         } else {
-            Value::NULL
+            Marks::NONE
         };
-        let mut own = Vec::new();
-        let mut at = marks;
-        while at != under {
-            let cell = Pair::of(at).ok_or(ERR_TYPE)?;
-            own.push(Pair::of(cell.head(mc)).ok_or(ERR_TYPE)?);
-            mc.spend_work(1).map_err(code)?;
-            at = cell.tail(mc);
-        }
-        let pairs = Pairs::new(mc);
-        let mut replaced = false;
-        for mark in &own {
-            if mark.head(mc) == key {
-                replaced = true;
-            }
-        }
-        let made = if replaced {
-            note_allocated(own.len() * 2 * MADE);
-            let mut list = under;
-            for mark in own.iter().rev() {
-                let kept = if mark.head(mc) == key {
-                    value
-                } else {
-                    mark.tail(mc)
-                };
-                let pair = pairs.cons(mark.head(mc), kept).map_err(code)?.value(mc);
-                list = pairs.cons(pair, list).map_err(code)?.value(mc);
-            }
-            list
-        } else {
-            note_allocated(2 * MADE);
-            let pair = pairs.cons(key, value).map_err(code)?.value(mc);
-            pairs.cons(pair, marks).map_err(code)?.value(mc)
-        };
+        let made = marks.set(mc, under, key, value)?;
         if returns && header.marks.is_none() {
-            word(words, frame / SLOT + RECORD_MARKS as usize / SLOT)?.set(marks.to_bits());
+            word(words, frame / SLOT + RECORD_MARKS as usize / SLOT)?.set(marks.value().to_bits());
             let link = word(words, frame / SLOT + RECORD_LINK as usize / SLOT)?;
             link.set(link.get() | RECORD_MARKED);
         }
-        self.window.marks.set(made.to_bits());
+        self.window.marks.set(made.value().to_bits());
         Ok(OK)
     }
-}
-
-/// Returns `pair` as a mark, a pair of key and value.
-fn mark_of(pair: Value<'_>) -> Result<Pair<'_>, i32> {
-    Pair::of(pair).ok_or(ERR_TYPE)
 }
 
 /// How a control call starts a jump.
@@ -1642,17 +1605,8 @@ pub fn mark_value(key: u64, default: u64) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| {
-            let key = Value::from_bits(key);
-            let mut at = Value::from_bits(stacks.window.marks.get());
-            while let Some(cell) = Pair::of(at) {
-                let mark = mark_of(cell.head(mc))?;
-                if mark.head(mc) == key {
-                    return Ok(mark.tail(mc).to_bits());
-                }
-                mc.spend_work(STEP_WORK).map_err(code)?;
-                at = cell.tail(mc);
-            }
-            Ok(default)
+            let found = Marks::from_bits(stacks.window.marks.get()).get(mc, Value::from_bits(key))?;
+            Ok(found.map_or(default, Value::to_bits))
         });
         report_value(result)
     })
@@ -1918,16 +1872,18 @@ pub(crate) fn listed_run(how: Value<'_>, value: u64) -> Result<u64, i32> {
 }
 
 impl Stacks {
-    /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on a new segment.
+    /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on a new segment. It starts with the inherited marks of
+    /// the running program, which is the one that resets it.
     fn reset_coroutine_body<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<(), i32> {
         let segment = Self::start_segment(mc, DEFAULT_SLOTS)?;
         crate::note_allocated(DEFAULT_SLOTS as usize * SLOT);
+        let marks = Marks::from_bits(self.window.marks.get()).inherited(mc)?;
         self.drop_segment(mc, co);
         co.set_segment(mc, Value::object(mc, segment));
         co.set_proc(mc, renew);
         co.set_resumer(mc, Value::FALSE);
         co.set_winders(mc, Value::NULL);
-        co.set_marks(mc, Value::NULL);
+        co.set_marks(mc, marks.value());
         co.set_top(mc, START_RECORD_SLOTS);
         co.set_frame(mc, 0);
         co.set_state(mc, CORO_NEW);

@@ -40,6 +40,7 @@ use ragwort_common_core::Fault;
 use ragwort_common_core::kind::Kind;
 use ragwort_wasm_layout::{KINDS, START_RECORD_SLOTS};
 
+use crate::marks::Marks;
 use crate::{
     CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERR_TYPE, OK, Runtime, SMALL,
     WasmCoroutine, WasmCoroutineFields, code, room, set_last_error, with_arena_mut, with_mutation_u64,
@@ -87,7 +88,7 @@ pub struct Window {
     /// Byte offset from `base` of the top continuation record. Compiled code moves it at every continuation call and
     /// return, and a switch saves and restores it.
     frame: Cell<usize>,
-    /// The running program's continuation marks: a list of `(key . value)` pairs, innermost first.
+    /// The running program's continuation marks: a chain of `WasmMark`s, innermost first, or the empty list.
     marks: Cell<u64>,
     /// The running program's winders: a chain of `WasmWinder`s, innermost first, or the empty list.
     winders: Cell<u64>,
@@ -815,13 +816,21 @@ pub fn stack_window() -> u32 {
     with_arena_mut(0, |rt| rt.stacks.window.base.as_ptr() as usize as u32)
 }
 
-/// Makes a new coroutine whose body is `entry`, on a segment of `slots` slots (a default when `0`).
+/// Makes a new coroutine whose body is `entry`, on a segment of `slots` slots (a default when `0`). It starts with the inherited marks
+/// of the running program.
 ///
 /// The segment starts with a start record that returns into the support module's start function: the first return into
 /// the coroutine calls it with the resume value, and it calls the body. Fails with `ERR_INVALID_ARG` before
 /// `gc_set_support`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
+    let marks = with_arena_mut(Value::NULL.to_bits(), |rt| rt.stacks.window.marks.get());
+    new_coroutine(entry, slots, marks)
+}
+
+/// Does the work of [`make_coroutine`]. The coroutine starts with those of `marks` that are inherited.
+pub(crate) fn new_coroutine(entry: u64, slots: u32, marks: u64) -> u64 {
     with_mutation_u64(|mc| {
+        let marks = Marks::from_bits(marks).inherited(mc)?;
         let slots = if slots == 0 {
             DEFAULT_SLOTS
         } else {
@@ -839,7 +848,7 @@ pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
             0,
             CORO_NEW,
             0,
-            Value::NULL,
+            marks.value(),
             0,
             Value::FALSE,
             Value::NULL,

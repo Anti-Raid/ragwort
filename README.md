@@ -6,7 +6,7 @@ A (fairly) simple GC'd scheme-like language for defining Discord bots etc. in An
 
 A source file ends in ``.rg``.
 
-A Scheme file starts with the forms of the language (``define``, ``lambda``, ``if``, ``match``, ``guard``, ...) and with no procedure. It requires the libraries that it uses: ``(require scheme/number)`` for arithmetic, ``scheme/list``, ``scheme/string``, ``scheme/vector``, ``scheme/bytevector``, ``scheme/table``, ``scheme/error``, ``scheme/cont`` (continuations and marks), ``scheme/dynamic-wind``, ``scheme/coro`` (coroutines), ``scheme/syntax``, and ``scheme/core`` (``equal?``, ``not``, ``values``, symbols, ...). ``(require scheme)`` gives them all, and ``(require [scheme/number scheme/list])`` requires a group.
+A Scheme file starts with the forms of the language (``define``, ``lambda``, ``if``, ``match``, ``guard``, ...) and with no procedure. It requires the libraries that it uses: ``(require scheme/number)`` for arithmetic, ``scheme/list``, ``scheme/string``, ``scheme/vector``, ``scheme/bytevector``, ``scheme/table``, ``scheme/error``, ``scheme/cont`` (continuations and marks), ``scheme/dynamic-wind``, ``scheme/coro`` (coroutines), ``scheme/parameter`` (``make-parameter``, ``parameterize``), ``scheme/syntax``, and ``scheme/core`` (``equal?``, ``not``, ``values``, symbols, ...). ``(require scheme)`` gives them all, and ``(require [scheme/number scheme/list])`` requires a group.
 
 ## Memory Safety
 

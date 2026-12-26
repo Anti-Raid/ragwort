@@ -80,6 +80,24 @@ fn symbols_survive_moving_collections() {
     });
 }
 
+/// Only the symbols of `inherited_key` are keys of inherited marks. The flag shares its bit with the hash of an interned symbol.
+#[test]
+fn only_inherited_keys_are_inherited() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let (symbols, _) = roots(mc);
+        let h = Strings::new(mc);
+        for n in &names(200) {
+            assert!(!symbols.intern_str(&h, n).unwrap().is_inherited(mc), "{n}");
+            assert!(!symbols.unique_str(&h, n).unwrap().is_inherited(mc), "{n}");
+            let name = string::from_str(&h, n).unwrap();
+            let (key, other) = (symbols.inherited_key(&h, name).unwrap(), symbols.inherited_key(&h, name).unwrap());
+            assert!(key.is_inherited(mc) && !key.is_interned(mc) && key != other, "{n}");
+            assert_eq!(display(&h, key.name(mc)).to_string(), *n);
+        }
+    });
+}
+
 /// The intern table does not keep symbols alive. A symbol that is still reachable stays unique,
 /// however many of its neighbors in the table were collected. The name of a collected symbol gets a new symbol.
 #[test]

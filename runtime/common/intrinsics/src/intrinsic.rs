@@ -440,6 +440,9 @@ pub enum Intrinsic {
     #[op("gensym", ragwort_common_core::arity::Shape::between(0, 1), TRUTHY)] Gensym,
     /// `(string->uninterned-symbol s)`: returns a new symbol named `s` that is not interned.
     #[op("string->uninterned-symbol", 1, TRUTHY)] StringToUninternedSymbol,
+    /// `(make-inherited-mark-key name)`: returns a new key for continuation marks that new coroutines inherit. It is an uninterned
+    /// symbol with the name of the symbol `name`.
+    #[op("make-inherited-mark-key", 1, TRUTHY)] MakeInheritedMarkKey,
     /// `(symbol-interned? symbol)`: whether `symbol` is the interned symbol of its name.
     #[op("symbol-interned?", 1, FOLD)] IsSymbolInterned,
     /// `(keyword->string k)`: returns the string name of keyword `k`, excluding its leading `#:`. 

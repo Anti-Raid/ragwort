@@ -5,7 +5,7 @@ Part of the [Ragwort Internal / Compiled-Code ABI](README.md).
 This page lists:
 1. All exports of `ragwort_wasm_gc.wasm` called **exclusively by compiled Scheme modules and the support module** (hosts simply pass these through when instantiating compiled modules).
 2. The `gc_i_<name>` stack calling convention for Scheme intrinsics.
-3. The complete list of all **281** `gc_i_<name>` intrinsic exports.
+3. The complete list of all **282** `gc_i_<name>` intrinsic exports.
 
 *(For exports called by the host — including exports shared by both host and compiled code such as `gc_cons`, `gc_stack_grow`, `gc_make_coroutine`, `gc_table_get_hinted`, etc. — see the [Host Export Reference](../host/exports.md).)*
 
@@ -252,6 +252,7 @@ where `<name>` is its exact Scheme name (e.g., `gc_i_+`, `gc_i_string-append`, `
 | `gc_i_string->symbol` | 1 |
 | `gc_i_gensym` | 0 to 1 |
 | `gc_i_string->uninterned-symbol` | 1 |
+| `gc_i_make-inherited-mark-key` | 1 |
 | `gc_i_symbol-interned?` | 1 |
 | `gc_i_keyword->string` | 1 |
 | `gc_i_string->keyword` | 1 |

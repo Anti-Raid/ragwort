@@ -10,6 +10,9 @@
 ; value of the nearest mark for `key`, or `default` if there is none.
 (define call-with-mark (lambda (key value thunk) (rg/intr with-mark key value thunk)))
 (define mark-value (lambda (key default) (rg/intr mark-value key default)))
+; Returns a new key whose marks are inherited: a new coroutine starts with the values in effect where it is made, whoever resumes it.
+; `name` is a symbol, for printing. A coroutine does not see the marks for any other key that are in effect where it is made.
+(define make-inherited-mark-key (lambda (name) (rg/intr make-inherited-mark-key name)))
 (define call/cc (lambda (f) (rg/intr call/cc f)))
 (define call-with-current-continuation (lambda (f) (rg/intr call/cc f)))
 ; `call/ec` gives an escape continuation, which works only until `call/ec` returns, as in Racket.

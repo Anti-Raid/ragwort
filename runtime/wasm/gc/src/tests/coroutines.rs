@@ -726,9 +726,10 @@ fn unwinding_a_run_kills_the_coroutines_it_entered_and_lowers_sp_below_its_entry
     write_record(8, 24, 2, RecordKind::Call, &[]);
     set_frame(64);
     set_sp(11);
-    set_registers(fix(13), fix(14));
+    // The numbers stand for marks and winders, so the coroutine, which would inherit from the marks, is made before them.
     let co = gc_make_coroutine(no, 16);
     set_root(0, co);
+    set_registers(fix(13), fix(14));
     assert!(gc_coroutine_finally(co, gc_make_closure(1, 1, 0)) >= 0);
     assert_eq!(gc_coroutine_resume(co, no), 0);
     write_record(4, 0, 2, RecordKind::Call, &[]);

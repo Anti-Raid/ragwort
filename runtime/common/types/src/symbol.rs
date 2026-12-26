@@ -54,6 +54,12 @@ impl<'gc> Symbol<'gc> {
     pub fn is_interned(self, mc: &Mutation<'gc>) -> bool {
         self.0.hash(mc) & UNIQUE == 0
     }
+
+    /// Returns whether the symbol was made by [`Symbols::inherited_key`].
+    #[inline]
+    pub fn is_inherited(self, mc: &Mutation<'gc>) -> bool {
+        self.0.hash(mc) & (UNIQUE | INHERITED) == UNIQUE | INHERITED
+    }
 }
 
 /// A keyword. Keywords are interned, so two keywords are equal exactly when they are the same object.
@@ -190,12 +196,22 @@ impl<'gc> Symbols<'gc> {
 
     /// Creates an uninterned symbol named `name`, distinct from all other symbols. See the [module docs](self).
     pub fn unique(self, strings: &Strings<'_, 'gc>, name: Str<'gc>) -> Result<Symbol<'gc>, Error> {
+        self.uninterned(strings, name, UNIQUE)
+    }
+
+    /// Creates an uninterned symbol named `name` that is a key of inherited continuation marks: a new coroutine starts with the
+    /// marks for such keys that are in effect where it is made.
+    pub fn inherited_key(self, strings: &Strings<'_, 'gc>, name: Str<'gc>) -> Result<Symbol<'gc>, Error> {
+        self.uninterned(strings, name, UNIQUE | INHERITED)
+    }
+
+    fn uninterned(self, strings: &Strings<'_, 'gc>, name: Str<'gc>, flags: u64) -> Result<Symbol<'gc>, Error> {
         let mc = strings.mutation();
         let name = string::Host::known(strings, name).unwrap_or(name);
         let number = self.next_unique(mc);
         self.0.set_uniques(mc, number);
         // Uninterned symbols are never looked up by name, so store their unique ID in the hash slot.
-        Ok(Symbol(objects::Sym::new(mc, name.value(), UNIQUE | number)?))
+        Ok(Symbol(objects::Sym::new(mc, name.value(), flags | number)?))
     }
 
     /// Like [`Symbols::unique`], taking a `&str` name.
@@ -247,6 +263,8 @@ pub(crate) fn objects_of(mc: &Mutation<'_>) -> usize {
 
 /// High bit in `Sym::hash` marking an uninterned symbol; the remaining bits hold its unique ID.
 const UNIQUE: u64 = 1 << 63;
+/// Bit in `Sym::hash` of an uninterned symbol that is a key of inherited marks. In an interned symbol it is part of the name hash.
+const INHERITED: u64 = 1 << 62;
 
 /// Private [`Table`] adapter so only interning can mutate the symbol table.
 struct Interner<'a, 'gc> {

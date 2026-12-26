@@ -134,6 +134,18 @@ fn loader() -> Loader {
     loader
 }
 
+/// Code that a host function runs starts without marks, also without the inherited ones of the script that called the function.
+#[test]
+fn code_that_a_function_runs_starts_without_marks() {
+    let mut loader = loader();
+    let source = "(define key (make-inherited-mark-key 'key))
+        (define (seen) (mark-value key 'none))
+        (define (inner) (with-continuation-mark key 2 (co/resume (make-coroutine seen))))
+        (with-continuation-mark key 1
+          (car (list (list (seen) (rg/host run-new seen) (rg/host run-in (make-coroutine void) seen) (rg/host run-new inner) (seen)))))";
+    assert_eq!(loader.shows(source), "(1 (\"returned\" none) (\"returned\" none) (\"returned\" 2) 1)");
+}
+
 #[test]
 fn a_function_gets_how_a_run_ended() {
     let mut loader = loader();

@@ -388,7 +388,7 @@ impl TextArea {
     pub(crate) fn dispatch<'gc>(op: Intrinsic, cx: &mut HostContext<'_, 'gc>, operands: impl Operands<'gc>) -> Result<Value<'gc>, Fault> {
         match op {
             Intrinsic::CharCiEq | Intrinsic::CharCiGe | Intrinsic::CharCiGt | Intrinsic::CharCiLe | Intrinsic::CharCiLt | Intrinsic::CharDowncase | Intrinsic::CharFoldcase | Intrinsic::CharUpcase | Intrinsic::DigitValue | Intrinsic::IsCharAlphabetic | Intrinsic::IsCharLowerCase | Intrinsic::IsCharNumeric | Intrinsic::IsCharUpperCase | Intrinsic::IsCharWhitespace | Intrinsic::IsStringContains | Intrinsic::IsStringPrefix | Intrinsic::IsStringSuffix | Intrinsic::ListToString | Intrinsic::MakeString | Intrinsic::StringByteLength | Intrinsic::StringByteRef | Intrinsic::StringCiEq | Intrinsic::StringCiGe | Intrinsic::StringCiGt | Intrinsic::StringCiLe | Intrinsic::StringCiLt | Intrinsic::StringCursorLt | Intrinsic::StringCursorOffset | Intrinsic::StringCursorPrev | Intrinsic::StringCursorToIndex | Intrinsic::StringDowncase | Intrinsic::StringFind | Intrinsic::StringFindCursor | Intrinsic::StringFindLast | Intrinsic::StringFindLastCursor | Intrinsic::StringFoldcase | Intrinsic::StringIndexToCursor | Intrinsic::StringOffsetToCursor | Intrinsic::StringReplace | Intrinsic::StringSplit | Intrinsic::StringToUtf8 | Intrinsic::StringToVector | Intrinsic::StringTrim | Intrinsic::StringUpcase | Intrinsic::Utf8ToString | Intrinsic::VectorToString => Self::run_text(op, cx.mc, operands, &mut *cx.fuel),
-            Intrinsic::ExternalKind | Intrinsic::KeywordToString | Intrinsic::StringToKeyword | Intrinsic::StringToSymbol | Intrinsic::SymbolToString | Intrinsic::Gensym | Intrinsic::StringToUninternedSymbol | Intrinsic::IsSymbolInterned => Self::run_names(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::ExternalKind | Intrinsic::KeywordToString | Intrinsic::StringToKeyword | Intrinsic::StringToSymbol | Intrinsic::SymbolToString | Intrinsic::Gensym | Intrinsic::StringToUninternedSymbol | Intrinsic::MakeInheritedMarkKey | Intrinsic::IsSymbolInterned => Self::run_names(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::StringCursorEnd | Intrinsic::StringCursorNext | Intrinsic::StringCursorStart | Intrinsic::StringRef => Self::run_cursors(op, cx.mc, operands),
             Intrinsic::StringLength | Intrinsic::StringAppend | Intrinsic::Substring | Intrinsic::StringToList | Intrinsic::StringEq | Intrinsic::StringLt | Intrinsic::StringGt | Intrinsic::StringLe | Intrinsic::StringGe | Intrinsic::StringJoin | Intrinsic::CharToInteger | Intrinsic::IntegerToChar => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
             Intrinsic::IsKeyword | Intrinsic::IsSymbol | Intrinsic::IsString | Intrinsic::StringInterpolate | Intrinsic::IsChar | Intrinsic::IsStringCursor | Intrinsic::CharEq | Intrinsic::CharLt | Intrinsic::CharGt | Intrinsic::CharLe | Intrinsic::CharGe => Self::run_root(op, cx.mc, operands, &mut *cx.fuel),
@@ -663,6 +663,10 @@ impl TextArea {
                 let strings = Strings::new(mc);
                 let name = strings.string(operands.get(0)).ok_or(Fault::WrongType)?;
                 fuel.made(mc, Symbols::of_arena(mc)?.unique(&strings, name)?.value(mc))
+            }
+            Intrinsic::MakeInheritedMarkKey => {
+                let name = Symbol::of(operands.get(0)).ok_or(Fault::WrongType)?.name(mc);
+                fuel.made(mc, Symbols::of_arena(mc)?.inherited_key(&Strings::new(mc), name)?.value(mc))
             }
             Intrinsic::Gensym => {
                 let strings = Strings::new(mc);

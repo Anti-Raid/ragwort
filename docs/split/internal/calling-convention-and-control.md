@@ -18,7 +18,7 @@ Every coroutine (and the main program) executes on a GC-managed `Segment` — a 
 | `+4` | `end` | `u32` | Byte address one past the last slot (`base + capacity * 8`). |
 | `+8` | `sp` | `u32` | Current stack-top byte address (`base <= sp <= end`, 8-byte aligned). |
 | `+12` | `frame` | `u32` | Byte offset from `base` of the top continuation record. |
-| `+16` | `marks` | `u64` value | Active continuation marks: a list of `(key . value)` pairs, innermost first. |
+| `+16` | `marks` | `u64` value | Active continuation marks: a chain of `WasmMark`s, innermost first, or `()`. Compiled code only saves and restores it. |
 | `+24` | `winders` | `u64` value | Active `dynamic-wind` chain: linked `WasmWinder`s (or `(WasmWinder . parent)` pairs), innermost first, or `()`. |
 | `+32` | `count` | `u64` | Number of values on the stack accompanying a `VALUES` return, `HOST_TAIL_CALL`, or host yield. |
 | `+40` | `value` | `u64` value | Payload value left by a control call (`gc_raise`, `gc_throw`, `gc_coroutine_resume`, etc.) for compiled code to deliver to the returned record. |
@@ -173,6 +173,8 @@ When a jump (a throw, raise, or coroutine close) moves from winder chain `A` to 
 - `Window.marks` holds the active mark list. A frame's own marks sit ahead of the marks saved in its top call record (or ahead of `()` for `entry`, `start`, or `form` records).
 - `gc_set_mark(key, val)` updates an existing mark for `key` (by `eq?`) in the current frame or prepends one — so setting a mark in tail position runs in O(1) space. The first mark set in a frame saves the previous `Window.marks` into `record.marks` and sets `record.marked` so returning restores them automatically.
 - `gc_mark_value(key, default)` returns the nearest mark for `key` or `default`.
+- **Inherited marks:** a key made by `(make-inherited-mark-key name)` is an uninterned symbol that the runtime recognizes. A new coroutine starts with the marks for such keys that are in effect where `gc_make_coroutine` makes it, or where `gc_coroutine_close` resets it. Marks for all other keys stay behind.
+- Each `WasmMark` holds its `key`, its `value`, the `next` mark outward, and `inherited`: the inherited marks in effect at that point, one for each key, as a chain of their own (`#f` if they are this mark and the ones below it). So making a coroutine copies one field, however many marks are active, and reading an inherited key skips all other marks.
 
 ### Multiple Return Values (`VALUES`)
 
@@ -262,7 +264,7 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
 
 ## 7. Coroutine Internals, `co/finally` & Host Yields
 
-- **Creation & Start:** `gc_make_coroutine(body, slots)` creates a `CORO_NEW` coroutine with a `start` record (`record.start_slots`, resume = `Start`) at offset `0`. On first resume, the runtime copies `proc` into `record.start_body` (in case a GC moved it before first resume), switches segments, and returns the initial value(s) into `Start`.
+- **Creation & Start:** `gc_make_coroutine(body, slots)` creates a `CORO_NEW` coroutine with a `start` record (`record.start_slots`, resume = `Start`) at offset `0` and the [inherited marks](#continuation-marks) of the caller. On first resume, the runtime copies `proc` into `record.start_body` (in case a GC moved it before first resume), switches segments, and returns the initial value(s) into `Start`.
 - **Closing & Resetting (`gc_coroutine_close(co, renew)`):**
   - For `co/close` (`renew == #f`): if `co` is `CORO_SUSPENDED` (or `CORO_NEW`) with active winders, transitions to `CORO_CLOSING` (`5`), cuts its suspended body frames down to its `start` record, runs a `JumpKind::Close` jump to unwind all `after` winders innermost-first (raising `not-pending` if any thunk tries `co/yield`), marks `co` `CORO_DEAD`, and returns `#<void>`.
   - For `co/reset` (`renew` is a procedure): validates `renew` first, runs the same close sequence, then reinitializes `co` as `CORO_NEW` with `renew` on a fresh default-size segment and returns `co` (even if an `after` thunk raised an uncaught exception, which still propagates).

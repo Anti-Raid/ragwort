@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x04c47b621936412f",
+  "stamp": "0x693d21b835909870",
   "objects": {
     "pair": {
       "number": 15,
@@ -224,6 +224,15 @@
         "list": { "offset": 32, "type": "value" },
         "trace": { "offset": 40, "type": "value" }
       }
+    },
+    "wasm_mark": {
+      "number": 55,
+      "fields": {
+        "key": { "offset": 8, "type": "value" },
+        "value": { "offset": 16, "type": "value" },
+        "next": { "offset": 24, "type": "value" },
+        "inherited": { "offset": 32, "type": "value" }
+      }
     }
   },
   "records": {
@@ -358,7 +367,7 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0xdd14f351f0824cec" },
+  "object_layouts": { "type": "u64", "value": "0x233fe99e4d75e5dc" },
   "record_layouts": { "type": "u64", "value": "0x73cfd62b16efb376" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
@@ -533,7 +542,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0x32531f652cd7454a" },
+  "intrinsics": { "type": "u64", "value": "0x97aa2dde8fe07993" },
   "kind_names": { "type": "u64", "value": "0xc3bca920758ea5cf" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -568,7 +577,7 @@
   "kind_of_class.char": { "type": "u8", "value": 10 },
   "kind_of_class.inline_string": { "type": "u8", "value": 1 },
   "kind_of_class.cursor": { "type": "u8", "value": 21 },
-  "kind_types": { "type": "u16", "value": 55 },
+  "kind_types": { "type": "u16", "value": 56 },
   "kind_of_type.0": { "type": "u8", "value": 0 },
   "kind_of_type.1": { "type": "u8", "value": 27 },
   "kind_of_type.2": { "type": "u8", "value": 27 },
@@ -625,6 +634,7 @@
   "kind_of_type.53": { "type": "u8", "value": 27 },
   "kind_of_type.54": { "type": "u8", "value": 18 },
   "kind_of_type.55": { "type": "u8", "value": 27 },
+  "kind_of_type.56": { "type": "u8", "value": 27 },
   "kind_constants": { "type": "u32", "value": 32 },
   "kind_of_constant.0": { "type": "u8", "value": 5 },
   "kind_of_constant.1": { "type": "u8", "value": 5 },
@@ -965,6 +975,8 @@
   "intrinsic.gensym.args_max": { "type": "i32", "value": 1 },
   "intrinsic.string->uninterned-symbol.args_min": { "type": "u64", "value": 1 },
   "intrinsic.string->uninterned-symbol.args_max": { "type": "i32", "value": 1 },
+  "intrinsic.make-inherited-mark-key.args_min": { "type": "u64", "value": 1 },
+  "intrinsic.make-inherited-mark-key.args_max": { "type": "i32", "value": 1 },
   "intrinsic.symbol-interned?.args_min": { "type": "u64", "value": 1 },
   "intrinsic.symbol-interned?.args_max": { "type": "i32", "value": 1 },
   "intrinsic.keyword->string.args_min": { "type": "u64", "value": 1 },

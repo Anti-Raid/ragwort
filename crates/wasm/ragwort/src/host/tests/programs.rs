@@ -592,13 +592,14 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         "scheme/cont",
         "scheme/dynamic-wind",
         "scheme/coro",
+        "scheme/parameter",
         "scheme/weak",
     ];
 
     let program_src = r#"
         (require "scheme/core" "scheme/list" "scheme/number"
                  "scheme/string" "scheme/vector" "scheme/bytevector" "scheme/table"
-                 "scheme/error" "scheme/cont" "scheme/dynamic-wind" "scheme/coro" "scheme/weak")
+                 "scheme/error" "scheme/cont" "scheme/dynamic-wind" "scheme/coro" "scheme/parameter" "scheme/weak")
 
         ;; Higher-order list ops, foldl, map, filter
         (define xs (map (lambda (x) (* x x)) '(1 2 3 4 5)))

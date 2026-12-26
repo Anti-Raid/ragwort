@@ -3,6 +3,8 @@
 use super::support::{SUPPORT_FUNCTIONS, SupportModule};
 use super::*;
 use ragwort_common_types::gc::Value;
+use ragwort_common_types::layout::ObjectLayout;
+use ragwort_wasm_layout::objects::WasmMark;
 use ragwort_wasm_layout::{
     ARITY_REST, ContinuationKind, ERR_OUT_OF_WORK, INDEX_MASK, INDEX_SHIFT, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support,
     WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_BASE, WINDOW_FRAME, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_WINDERS,
@@ -1248,9 +1250,26 @@ impl Linked {
 
     /// Returns the state of a coroutine, from the word of its state field.
     fn coroutine_state(&mut self, coroutine: i64) -> i64 {
+        self.field(coroutine, WASM_COROUTINE, WASM_COROUTINE_STATE)
+    }
+
+    /// Returns field `field` of `object`, which has the layout `layout`.
+    fn field(&mut self, object: i64, layout: ObjectLayout, field: usize) -> i64 {
         let base = self.runtime_call("gc_heap_base", &[]) as u32 as usize;
-        let header = base + ((coroutine as u64 >> INDEX_SHIFT & INDEX_MASK) * 8) as usize;
-        self.read_u64(header + WASM_COROUTINE.field_offset(WASM_COROUTINE_STATE) as usize) as i64
+        let header = base + ((object as u64 >> INDEX_SHIFT & INDEX_MASK) * 8) as usize;
+        self.read_u64(header + layout.field_offset(field) as usize) as i64
+    }
+
+    /// Returns the keys and values of the chain `marks`, innermost first.
+    fn marks(&mut self, marks: i64) -> Vec<(i64, i64)> {
+        let layout = ObjectLayout::of::<WasmMark>();
+        let mut found = Vec::new();
+        let mut at = marks;
+        while at != bits(Value::NULL) {
+            found.push((self.field(at, layout, WasmMark::KEY.index()), self.field(at, layout, WasmMark::VALUE.index())));
+            at = self.field(at, layout, WasmMark::NEXT.index());
+        }
+        found
     }
 
     fn car(&mut self, pair: i64) -> i64 {
@@ -1428,11 +1447,9 @@ fn a_tail_loop_of_marks_runs_in_constant_space_and_its_marks_end_with_the_call()
     let pair = linked.run(Fun::MarkOuter, &[fix(count)]);
     assert_ne!(pair, SENTINEL, "status {}", linked.status());
     let inner = linked.car(pair);
-    let marks = linked.list(inner);
+    let marks = linked.marks(inner);
     // One mark of the loop's frame, one of its caller's.
-    assert_eq!(marks.len(), 2);
-    assert_eq!((linked.car(marks[0]), linked.cdr(marks[0])), (KEY, fix(0)));
-    assert_eq!((linked.car(marks[1]), linked.cdr(marks[1])), (KEY, fix(99)));
+    assert_eq!(marks, [(KEY, fix(0)), (KEY, fix(99))]);
     // After the call returned, its mark is gone.
     assert_eq!(linked.cdr(pair), fix(99));
     assert_eq!(linked.sp(), start);

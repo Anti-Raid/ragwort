@@ -38,6 +38,7 @@ pub mod objects {
         WasmContinuation(Gc<'gc, WasmContinuation>),
         WasmJump(Gc<'gc, WasmJump>),
         WasmCoroutine(Gc<'gc, WasmCoroutine>),
+        WasmMark(Gc<'gc, WasmMark>),
     }
 
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
@@ -73,6 +74,17 @@ pub mod objects {
         before: Value,
         after: Value,
         parent: Value,
+    }
+
+    /// Continuation mark. See `ragwort_wasm_gc::marks`.
+    #[derive(Object)]
+    pub struct WasmMark {
+        key: Value,
+        value: Value,
+        /// The next mark outward, or the empty list.
+        next: Value,
+        /// The inherited marks in effect here: a chain of marks, or the empty list. `#f` if they are this mark and the ones below it.
+        inherited: Value,
     }
 
     /// Captured continuation (`call/cc`, `call/ec`). It holds the records that were on the stack above its delimiter, or for an
@@ -450,6 +462,7 @@ pub const WASM_OBJECTS: &[ObjectDescription] = &[
     ObjectDescription::of::<objects::WasmContinuation>("wasm_continuation"),
     ObjectDescription::of::<objects::WasmCoroutine>("wasm_coroutine"),
     ObjectDescription::of::<objects::WasmJump>("wasm_jump"),
+    ObjectDescription::of::<objects::WasmMark>("wasm_mark"),
 ];
 
 /// Every group of object types that the layout JSON describes.

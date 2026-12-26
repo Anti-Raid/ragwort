@@ -20,6 +20,7 @@ pub use ragwort_compiler::Called;
 use ragwort_wasm_layout::{STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, Support};
 
 use crate::coroutines::records;
+use crate::marks::Marks;
 use crate::{
     ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, RUNTIME, code, coroutines, last_error, report_u64,
     set_last_error,
@@ -57,7 +58,7 @@ pub fn released<R>(body: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<R, i32>)
 /// [`released`] may call it: otherwise the procedure's calls of the runtime fail. Fails with the status of a fault of the run,
 /// such as running out of work.
 pub fn call<'gc>(_mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -> Result<Called<'gc>, i32> {
-    let coroutine = coroutines::make_coroutine(procedure.to_bits(), 0);
+    let coroutine = coroutines::new_coroutine(procedure.to_bits(), 0, Marks::NONE.value().to_bits());
     if coroutine == ERROR_SENTINEL {
         return Err(last_error() as i32);
     }
