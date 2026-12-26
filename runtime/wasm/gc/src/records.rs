@@ -1892,6 +1892,21 @@ impl Stacks {
         Ok(())
     }
 
+    /// Makes the paused coroutine `co` the running one, to be closed or to be reset to `renew`. Drops the frames of its body, and keeps
+    /// its winders. Returns the jump that runs the `after` thunks and ends it.
+    fn enter_closing<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<Gc<'gc, WasmJump>, i32> {
+        if co.state(mc) == CORO_WAITING {
+            co.set_state(mc, CORO_SUSPENDED);
+        }
+        let co_val = Value::object(mc, co);
+        self.enter_coroutine(mc, co_val, CORO_CLOSING)?;
+        self.window.delimiter.set(0);
+        self.cut_to(0, START_RECORD_SLOTS as usize);
+        // An `after` thunk that raises still leaves the coroutine with its new body.
+        co.set_proc(mc, renew);
+        make_jump(mc, JumpKind::Close, co_val, renew, Value::NULL)
+    }
+
     /// Closes coroutine `co_val` (`renew == #f`) or resets it to procedure `renew`.
     fn close_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co_val: Value<'gc>, renew: Value<'gc>) -> Result<i32, i32> {
         if renew != Value::FALSE && Kind::of_in(renew, &KINDS) != Kind::Procedure {
@@ -1905,36 +1920,26 @@ impl Stacks {
         if Self::waits_inside(mc, co) {
             return self.raise_fault(mc, Fault::NotPending);
         }
-        let returned = if renew != Value::FALSE { co_val } else { Value::VOID };
+        let (mut co, mut renew) = (co, renew);
+        // A coroutine that waits for another one ends after it. The innermost one ends first, and returns to or raises in the next one.
+        while let Some(inner) = co.waiting(mc).downcast::<WasmCoroutine>(mc) {
+            mc.spend_work(1).map_err(code)?;
+            inner.set_resumer(mc, Value::FALSE);
+            co.set_waiting(mc, Value::FALSE);
+            let jump = self.enter_closing(mc, co, renew)?;
+            let winders = Value::from_bits(self.window.winders.get());
+            self.push_record(mc, support(Support::Wind)?, RecordKind::Call, false, &[Value::object(mc, jump), winders])?;
+            (co, renew) = (inner, Value::FALSE);
+        }
+        let returned = if renew != Value::FALSE {
+            Value::object(mc, co)
+        } else {
+            Value::VOID
+        };
         match co.state(mc) {
             CORO_NEW | CORO_SUSPENDED | CORO_WAITING => {
-                // If `co` is the outer coroutine of a nested waiting chain, clear and kill inner waiting coroutines first.
-                let mut child = co.waiting(mc);
-                co.set_waiting(mc, Value::FALSE);
-                while let Some(inner) = child.downcast::<WasmCoroutine>(mc) {
-                    mc.spend_work(1).map_err(code)?;
-                    child = inner.waiting(mc);
-                    Self::adopt_finalizers(mc, co, inner)?;
-                    inner.set_waiting(mc, Value::FALSE);
-                    inner.set_resumer(mc, Value::FALSE);
-                    inner.set_top(mc, 0);
-                    inner.set_frame(mc, 0);
-                    inner.set_winders(mc, Value::NULL);
-                    inner.set_marks(mc, Value::NULL);
-                    inner.set_state(mc, CORO_DEAD);
-                    self.drop_segment(mc, inner);
-                }
                 if co.winders(mc) != Value::NULL {
-                    // Switch onto `co` in `CORO_CLOSING`, drop its suspended body frames (keeping its winders/marks),
-                    // save `renew` on `co.proc` in case an `after` thunk fails, and run a `JumpKind::Close` jump.
-                    if co.state(mc) == CORO_WAITING {
-                        co.set_state(mc, CORO_SUSPENDED);
-                    }
-                    self.enter_coroutine(mc, co_val, CORO_CLOSING)?;
-                    self.window.delimiter.set(0);
-                    self.cut_to(0, START_RECORD_SLOTS as usize);
-                    co.set_proc(mc, renew);
-                    let jump = make_jump(mc, JumpKind::Close, co_val, renew, Value::NULL)?;
+                    let jump = self.enter_closing(mc, co, renew)?;
                     return self.jump(mc, jump);
                 }
                 let finalize = Self::take_finalizers(mc, co, Ended::Cancelled { returned })?;

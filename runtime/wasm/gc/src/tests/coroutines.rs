@@ -14,7 +14,7 @@ use ragwort_wasm_layout::{
     START_RECORD_SLOTS, Support,
 };
 
-use crate::{CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, WasmCoroutine, WasmCoroutineFields, stress_collections, with_arena_mut};
+use crate::{CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, WasmCoroutine, WasmCoroutineFields, stress_collections, with_arena_mut};
 
 use super::{DEFAULT_SLOTS, MAIN_SLOTS, SLOT, push};
 
@@ -753,12 +753,16 @@ fn finalizer_call(at: i32) -> (u64, u64, i32) {
     let at = usize::try_from(at).expect("a record") / SLOT;
     assert_eq!(resume_of(at * SLOT), support(Support::Apply));
     let (procedure, arguments) = (slot(at + 3), slot(at + 4));
-    let wind = (slot(at) & 0xffff_ffff) as usize;
+    (procedure, gc_car(arguments), wind_on((slot(at) & 0xffff_ffff) as usize))
+}
+
+/// Returns into the wind record at byte offset `wind` as the support module does. Returns the offset of the record that comes next.
+fn wind_on(wind: usize) -> i32 {
     assert_eq!(resume_of(wind), support(Support::Wind));
     let jump = slot(wind / SLOT + 3);
     set_frame((slot(wind / SLOT) & 0xffff_ffff) as usize);
     set_sp(wind / SLOT);
-    (procedure, gc_car(arguments), gc_jump(jump))
+    gc_jump(jump)
 }
 
 /// A host call yields inside a coroutine that another one resumed, and the outer one is closed. Both end, the inner one first.
@@ -786,13 +790,20 @@ fn closing_a_waiting_chain_calls_the_finalizers_of_each_coroutine() {
     assert_eq!(gc_coroutine_host_yield(HOST_YIELD), 0);
     assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_WAITING, CORO_WAITING));
     let mut at = gc_coroutine_close(outer, no);
-    assert_eq!((coroutine_state(outer), coroutine_state(inner)), (CORO_DEAD, CORO_DEAD));
-    assert!(!has_segment(outer) && !has_segment(inner));
-    for finalizer in finalizers.iter().rev() {
-        let (procedure, how, next) = finalizer_call(at);
-        assert_eq!(procedure, *finalizer);
-        assert_eq!(how, symbol("cancelled"));
-        at = next;
+    for (ended, finalizers) in [(inner, &finalizers[2..]), (outer, &finalizers[..2])] {
+        assert_eq!(coroutine_state(ended), CORO_DEAD);
+        assert!(!has_segment(ended));
+        for finalizer in finalizers.iter().rev() {
+            let (procedure, how, next) = finalizer_call(at);
+            assert_eq!(procedure, *finalizer);
+            assert_eq!(how, symbol("cancelled"));
+            at = next;
+        }
+        if ended == inner {
+            // The finalizers ran in the outer one, which ends next.
+            assert_eq!((coroutine_state(outer), gc_coroutine_current()), (CORO_CLOSING, outer));
+            at = wind_on(at as usize);
+        }
     }
     // The close returns into the record that was on top.
     assert_eq!((at, value()), (0, Value::VOID.to_bits()));

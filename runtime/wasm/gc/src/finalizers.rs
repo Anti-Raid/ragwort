@@ -113,36 +113,6 @@ impl Stacks {
         Ok(Some(jump))
     }
 
-    /// Puts the finalizers of `inner`, which `co` resumed and which ends with it, before those of `co`. They get `'cancelled`,
-    /// however `co` ends.
-    pub(super) fn adopt_finalizers<'gc>(
-        mc: &Mutation<'gc>,
-        co: Gc<'gc, WasmCoroutine>,
-        inner: Gc<'gc, WasmCoroutine>,
-    ) -> Result<(), i32> {
-        let finalizers = inner.finalizers(mc);
-        if finalizers == Value::NULL {
-            return Ok(());
-        }
-        let pairs = Pairs::new(mc);
-        let arguments = pairs.list(&[Self::name(mc, "cancelled")?]).map_err(code)?;
-        let mut items = ScratchVec::new(mc);
-        for finalizer in pairs.elements(finalizers) {
-            mc.spend_work(1).map_err(code)?;
-            // `inner` was being closed itself, and adopted this one.
-            let mut item = finalizer;
-            if Pair::of(finalizer).is_none() {
-                item = pairs.cons(finalizer, arguments).map_err(code)?.value(mc);
-            }
-            items.push(item).map_err(code)?;
-        }
-        note_allocated(items.len() * 2 * MADE);
-        let adopted = pairs.list_with_tail(items.iter().copied(), co.finalizers(mc)).map_err(code)?;
-        co.set_finalizers(mc, adopted);
-        inner.set_finalizers(mc, Value::NULL);
-        Ok(())
-    }
-
     fn name<'gc>(mc: &Mutation<'gc>, name: &str) -> Result<Value<'gc>, i32> {
         let symbols = Symbols::of_arena(mc).map_err(code)?;
         Ok(symbols.intern_str(&Strings::new(mc), name).map_err(code)?.value(mc))
@@ -161,14 +131,9 @@ impl Stacks {
             };
             let next = make_jump(mc, kind, finalizers.tail(mc), delivered, jump.list(mc))?;
             next.set_trace(mc, jump.trace(mc));
-            let mut thunk = finalizers.head(mc);
-            let mut arguments = jump.list(mc);
-            if let Some(adopted) = Pair::of(thunk) {
-                thunk = adopted.head(mc);
-                arguments = adopted.tail(mc);
-            }
             let winders = Value::from_bits(self.window.winders.get());
-            let at = self.run_thunk(mc, next, Step { thunk, arguments, during: winders, after: winders })?;
+            let step = Step { thunk: finalizers.head(mc), arguments: jump.list(mc), during: winders, after: winders };
+            let at = self.run_thunk(mc, next, step)?;
             return Ok(Finalizing::At(at));
         }
         if raises {

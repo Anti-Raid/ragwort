@@ -117,9 +117,14 @@ impl Waits {
     }
 
     fn reset(&mut self) {
+        assert!(!self.reset_raises());
+    }
+
+    /// Resets the coroutine, and returns whether something that ran because of it raised.
+    fn reset_raises(&mut self) -> bool {
         let mut host = self.loader.runtime.host().unwrap();
         host.set_fuel(FUEL).unwrap();
-        assert!(host.reset(&self.co).unwrap().is_none());
+        host.reset(&self.co).unwrap().is_some()
     }
 }
 
@@ -320,8 +325,70 @@ fn a_reset_ends_the_whole_chain() {
         (dynamic-wind void (lambda () (co/resume inner)) (lambda () (note! 'exit)))";
     assert_eq!(waits.load(source), "asked (1)");
     waits.reset();
-    assert_eq!(waits.loader.shows("(require log) (seen)"), "(exit (inner cancelled))");
+    assert_eq!(waits.loader.shows("(require log) (seen)"), "((inner cancelled) exit)");
     assert_eq!(waits.load("'free"), "ran free");
+}
+
+/// `(chain outer middle inner)` runs three coroutines, one inside the other, and the innermost asks the host. Each has a finalizer and an
+/// `after`, which calls the procedure given for it. `states` has their states at the end.
+const CHAIN: &str = "(require scheme) (provide note! seen kind chain states made)
+    (define all '()) (define (note! x) (set! all (cons x all))) (define (seen) (reverse all))
+    (define (kind thunk) (guard (e (#t (if (error-object? e) (error-object-kind e) (list 'raised e)))) (thunk)))
+    (define made '())
+    (define (part name after body)
+      (define co (make-coroutine (lambda ()
+        (guard (e (#t (note! (list 'caught name)))) (dynamic-wind (lambda () (note! (list 'in name))) body (lambda () (note! (list 'out name)) (after)))))))
+      (co/finally co (lambda how (note! (cons name how)))) (set! made (cons co made)) co)
+    (define (chain outer middle inner)
+      (define third (part 'c inner (lambda () (rg/host ask 1))))
+      (define second (part 'b middle (lambda () (co/resume third) (note! 'not-reached))))
+      (define first (part 'a outer (lambda () (co/resume second) (note! 'not-reached))))
+      (co/resume first))
+    (define (states) (map co/status made))";
+
+/// Asks the host inside three coroutines, and resets the one that the host runs. Returns whether that raised, and what the coroutines
+/// did after they started.
+fn unwound(mut waits: Waits, afters: &str) -> (bool, String) {
+    waits.loader.add("chained", CHAIN);
+    assert_eq!(waits.load(&format!("(require chained) (chain {afters})")), "asked (1)");
+    let raised = waits.reset_raises();
+    (raised, waits.loader.shows("(require chained) (list (list-tail (seen) 3) (states))"))
+}
+
+#[test]
+fn a_reset_unwinds_the_chain_from_the_inside() {
+    // The `after`s of each coroutine run before its finalizers, and all of that before the next one out ends.
+    let all = "(((out c) (c cancelled) (out b) (b cancelled) (out a) (a cancelled)) (dead dead dead))";
+    assert_eq!(unwound(Waits::new(), "void void void"), (false, all.to_string()));
+    // An `after` that raises fails its coroutine, and the raise ends the ones around it.
+    let failed = "(((out c) (c error x) (out b) (b error x) (out a) (a error x)) (error error error))";
+    assert_eq!(unwound(Waits::new(), "void void (lambda () (raise 'x))"), (true, failed.to_string()));
+    let later = "(((out c) (c cancelled) (out b) (b error y) (out a) (a error y)) (error error dead))";
+    assert_eq!(unwound(Waits::new(), "void (lambda () (raise 'y)) void"), (true, later.to_string()));
+    // Nothing on the way can wait or yield.
+    let refused = "(((out c) (kind not-pending) (kind not-pending) (c cancelled) (out b) (kind not-pending) (b cancelled) (out a) (a cancelled)) (dead dead dead))";
+    let afters = "void (lambda () (note! (list 'kind (kind (lambda () (rg/host ask 1)))))) (lambda () (note! (list 'kind (kind co/yield))) (note! (list 'kind (kind (lambda () (rg/host ask 1))))))";
+    assert_eq!(unwound(Waits::new(), afters), (false, refused.to_string()));
+}
+
+/// A program can close a chain that waits too, and gets what an `after` raised.
+#[test]
+fn a_program_closes_a_chain() {
+    let mut waits = Waits::new();
+    waits.loader.add("chained", CHAIN);
+    let source = "(require chained) (define co (make-coroutine void)) (rg/host run-in co (lambda () (chain void void (lambda () (raise 'x)))))
+        (list (kind (lambda () (co/close co))) (co/status co) (states) (length (rg/intr winders)))";
+    assert_eq!(waits.loader.shows(source), "((raised x) error (error error error) 0)");
+    // A reset gives only the outer coroutine its new body, also when it raises.
+    for (inner, raised) in [("void", "#t"), ("(lambda () (raise 'x))", "(raised x)")] {
+        waits.loader.add("chained", CHAIN);
+        let source = format!(
+            "(require chained) (define co (make-coroutine void)) (rg/host run-in co (lambda () (chain void void {inner})))
+            (define reset (kind (lambda () (eq? co (co/reset co (lambda () 'new))))))
+            (list reset (co/status co) (co/resume co) (map (lambda (state) (eq? state 'pending)) (states)))"
+        );
+        assert_eq!(waits.loader.shows(&source), format!("({raised} pending new (#f #f #f))"));
+    }
 }
 
 /// Only the coroutine that the host resumed goes on. One inside it cannot be taken out of the chain.
