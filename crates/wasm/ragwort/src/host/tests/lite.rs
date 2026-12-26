@@ -10,8 +10,46 @@ const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::D
 
 const KIND: &str = "(define (kind thunk) (guard (e (#t (if (error-object? e) (list (error-object-kind e) (error-object-message e) (error-object-irritants e)) (list 'raised e)))) (thunk)))";
 
+/// `(churn count)`: makes and drops `count` strings of 100 KB, whose text is outside the arena. Returns the number of bytes.
+fn churn(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    let count = host.read_integer(args.at(0)?)?;
+    let text = "x".repeat(100_000);
+    for _ in 0..count {
+        let made = host.push_string(&text)?;
+        host.base_mut().pop_to(made)?;
+    }
+    Ok(Reply::Value(host.push_integer(count * text.len() as i64)?))
+}
+
+/// `(work-left)`: returns the units of work that the program has left.
+fn work_left(host: &mut Host<'_>, _args: Args) -> Result<Reply, Failure> {
+    let left = host.base().work_left()?;
+    Ok(Reply::Value(host.push_integer(left as i64)?))
+}
+
+/// `(collect kept)`: asks for a full collection, which is refused while a program runs, and makes garbage until one that moves nothing has
+/// run. Returns whether `kept` is still at the same address.
+fn collect(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    let address = host.base_mut().slot(args.at(0)?)?.word();
+    assert!(host.base_mut().call_status(Export::Collect, &[]).is_err());
+    let nothing = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;
+    for _ in 0..200_000 {
+        let garbage = host.push_cons(nothing, nothing)?;
+        host.base_mut().pop_to(garbage)?;
+    }
+    host.base_mut().call_status(Export::MaybeCollect, &[])?;
+    let same = host.base_mut().slot(args.at(0)?)?.word() == address;
+    Ok(Reply::Immediate(same.into()))
+}
+
+fn own(functions: &mut HostFunctions) {
+    functions.define("collect", Arity::Exactly(1), stack(collect));
+    functions.define("churn", Arity::Exactly(1), stack(churn));
+    functions.define("work-left", Arity::Exactly(0), stack(work_left));
+}
+
 fn lite(heap: u32) -> Loader {
-    let mut loader = Loader::over(start(heap, &[all, more, nested]).expect("the runtime starts"));
+    let mut loader = Loader::over(start(heap, &[all, more, nested, own]).expect("the runtime starts"));
     loader.options = LITE;
     loader.add_scheme();
     loader
@@ -46,6 +84,64 @@ fn a_call_gives_the_same_on_both_tiers() {
         "(define (deep n) (if (= n 0) (rg/host messy '(end)) (cons n (deep (- n 1))))) (length (deep 300))",
         "(define (f kept) (list kept (rg/host collecting kept) (rg/host collecting/any kept 1))) (f (list 1 \"kept\"))",
     ]);
+}
+
+/// Each program calls functions from a loop, and needs what it had before the call.
+#[test]
+fn a_loop_goes_on_after_each_call() {
+    agree(&[
+        "(define (go n sum) (if (= n 0) sum (go (- n 1) (+ sum (car (rg/host list1 n)))))) (go 3000 0)",
+        "(define (go n kept) (if (= n 0) (length kept) (begin (rg/host list1 n) (go (- n 1) (cons (rg/host list3 n kept 1) '()))))) (go 1000 '())",
+        // The function makes the segment grow while the frames of `go` wait, and the next calls run on the new one.
+        "(define (go n) (if (= n 0) (list (rg/host messy 'deep)) (let ((x (rg/host messy n))) (append (go (- n 1)) (rg/host list1 x))))) (go 100)",
+        "(define (go n) (if (= n 0) '() (cons (rg/host collecting n) (go (- n 1))))) (go 20)",
+        // The function runs code that needs a larger segment, and code that calls the function again.
+        "(define (deep n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (define (go n) (if (= n 0) '() (cons (list n (rg/host run-new deep 5000)) (go (- n 1))))) (go 10)",
+        "(define (again n) (if (= n 0) 'end (list n (rg/host run-new again (- n 1)) n))) (again 6)",
+        // The value of the call is one of several, all that there is, or not used.
+        "(define (f x) (rg/host list1 x)) (call-with-values (lambda () (f 1)) list)",
+        "(list (kind (lambda () (rg/host refuse 1))) (rg/host list1 2) (kind (lambda () (rg/host throw 3))) (rg/host list1 4))",
+    ]);
+}
+
+/// Returns how many bytes of memory the runtime has.
+fn memory(loader: &mut Loader) -> usize {
+    let instance = loader.runtime.instance();
+    let memory = instance.linker.borrow().get(&mut instance.store, "gc", "memory").expect("the export");
+    memory.into_memory().expect("a memory").data_size(&instance.store)
+}
+
+/// 400 MB of text dies during one call each. A collection has to run then, and to free the text at once.
+#[test]
+fn what_dies_during_a_call_is_freed_during_it() {
+    let mut loader = lite(HEAP);
+    assert_eq!(loader.shows("(rg/host churn 100)"), "10000000");
+    let before = memory(&mut loader);
+    assert_eq!(loader.shows("(rg/host churn 4000)"), "400000000");
+    let churn = "(let loop ((i 0)) (if (< i 4000) (begin (string-append big \"y\") (loop (+ i 1))) 'done))";
+    assert_eq!(loader.shows(&format!("(define big (make-string 100000 #\\x)) (rg/host run-new (lambda () {churn}))")), "(\"returned\" done)");
+    let grown = memory(&mut loader) - before;
+    assert!(grown < 64 << 20, "{grown}");
+}
+
+/// The function neither runs code nor makes the segment grow. The loop goes on with its frame, its procedure and its variables.
+#[test]
+fn a_collection_during_a_call_moves_nothing() {
+    let mut loader = lite(4 << 20);
+    let program = "(define (make tag) (let ((kept (list tag \"text\")))
+          (lambda (n) (let loop ((n n) (all '())) (if (= n 0) (list kept all) (loop (- n 1) (cons (rg/host collect kept) all)))))))
+        ((make 'a) 6)";
+    assert_eq!(loader.shows(program), "((a \"text\") (#t #t #t #t #t #t))");
+}
+
+#[test]
+fn a_function_sees_the_work_that_the_program_did() {
+    let mut loader = lite(HEAP);
+    let program = "(define (rounds n) (if (= n 0) 0 (rounds (- n 1))))
+        (define before (rg/host work-left)) (rounds 100) (define after (rg/host work-left)) (- before after)";
+    let spent: i64 = loader.shows(program).parse().expect("a number");
+    // One call or loop round costs 1,024 units.
+    assert!((100 << 10..110 << 10).contains(&spent), "{spent}");
 }
 
 #[test]

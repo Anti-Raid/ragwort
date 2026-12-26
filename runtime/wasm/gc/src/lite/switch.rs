@@ -611,6 +611,15 @@ impl<'gc> Machine<'_, 'gc> {
             return Err(Exit::Fatal(ERR_INVALID_ARG));
         };
         let first = frame.slot(base) + 2;
+        if status == HOST_VALUE {
+            let to = first - 2;
+            self.slots[to].set(self.slots.get(first).ok_or(Exit::Fatal(ERR_INVALID_ARG))?.get());
+            self.open_end = 0;
+            if matches!(want, WANT_ALL | WANT_TAIL) {
+                self.open_end = to + 1;
+            }
+            return Ok(Next::Run(frame, state.pc));
+        }
         match self.replied(&frame, first, want, status, fault) {
             Ok(next) => Ok(next),
             Err(Stop::Raise(raised)) => Ok(Next::Raise(Raise::new(first, None, raised))),
@@ -619,7 +628,7 @@ impl<'gc> Machine<'_, 'gc> {
         }
     }
 
-    /// Does the work of [`Machine::reply`] for a call that has its arguments from slot `first` up.
+    /// Does the work of [`Machine::reply`] for a call that has its arguments from slot `first` up, and a reply other than one value.
     fn replied(&mut self, frame: &Frame<'gc>, first: usize, want: u8, status: i32, fault: i32) -> Run<'gc, Next<'gc>> {
         let malformed = Stop::malformed();
         let count = usize::try_from(self.stacks.window.count.get()).unwrap_or(usize::MAX);
@@ -627,10 +636,6 @@ impl<'gc> Machine<'_, 'gc> {
         // The values of the last three are below `sp`.
         let counted = used.checked_sub(first).is_some_and(|room| count <= room);
         match status {
-            HOST_VALUE => {
-                let value = self.slots.get(first).ok_or(malformed)?.get();
-                self.deliver(first, 1, std::iter::once(value), Gives::Returned)
-            }
             HOST_RAISE => Err(Stop::Raise(Value::from_bits(self.slots.get(first).ok_or(malformed)?.get()))),
             HOST_TAIL_CALL if counted => {
                 // In tail position the call takes the place of the frame, whose link it keeps.

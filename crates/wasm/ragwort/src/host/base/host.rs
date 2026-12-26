@@ -355,6 +355,24 @@ impl<'a> BaseHost<'a> {
         Window::set_sp(memory, window.base + 8 * (slot.0 + 1), self.addresses)
     }
 
+    /// Pops every slot above `slot`, and stores the value that was at `value` in `slot`. Returns the value. Looks memory up once, unlike
+    /// [`BaseHost::slot`] and [`BaseHost::set_top`] together.
+    ///
+    /// Fails with [`Fault::OutOfRange`], and changes nothing, if `value` is at or above `stack_top`, or `slot` is above `value`.
+    #[inline]
+    pub fn move_to_top(&mut self, slot: Slot, value: Slot) -> Result<Word, Fault> {
+        let memory = self.access.memory_mut().map_err(Self::trapped)?;
+        let view = MemoryView::new(memory, self.addresses.heap_base);
+        let window = Window::read(view, self.addresses)?;
+        if slot.0 > value.0 {
+            return Err(Fault::OutOfRange);
+        }
+        let word = window.word(view, value)?;
+        Self::store(memory, u64::from(window.base) + 8 * u64::from(slot.0), &word.0)?;
+        Window::set_sp(memory, window.base + 8 * (slot.0 + 1), self.addresses)?;
+        Ok(word)
+    }
+
     /// Returns the memory, and the bytes of the `count` slots from `first` in it. Looks memory up once.
     ///
     /// Fails with [`Fault::OutOfRange`] if the last slot is at or above `stack_top`.

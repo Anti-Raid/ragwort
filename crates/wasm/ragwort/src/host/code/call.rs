@@ -295,22 +295,16 @@ impl<'c> Caller<'c> {
         }
         self.base.spend_work(1)?;
         let reply = self.call(run, Passed::Stack(args), &mut Progress { first: Some(args.first()) });
-        let ran = match self.outcome(number, args.first(), reply) {
-            Ok(Outcome::Slot(status, value)) => self.base.slot(value).map(|value| (status, value.word())),
-            Ok(Outcome::Word(status, word)) => Ok((status, word)),
+        let answer = match self.outcome(number, args.first(), reply) {
+            Ok(Outcome::Slot(status, value)) => self.base.move_to_top(args.first(), value).map(|word| Answer { status, word }),
+            Ok(Outcome::Word(status, word)) => self.base.set_top(args.first(), word).map(|()| Answer { status, word }),
             Ok(Outcome::Stack(answer)) => return Ok(answer),
             Err(fault) => Err(fault),
         };
-        match ran {
-            Ok((status, word)) => {
-                self.base.set_top(args.first(), word)?;
-                Ok(Answer { status, word })
-            }
-            Err(fault) => {
-                self.base.pop_to(args.first().above(args.len()))?;
-                Err(fault)
-            }
+        if answer.is_err() {
+            self.base.pop_to(args.first().above(args.len()))?;
         }
+        answer
     }
 
     /// Returns what `reply` leaves for the compiled code. The arguments of the call start at `first`, if they are on the stack.

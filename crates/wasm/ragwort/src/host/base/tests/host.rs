@@ -101,11 +101,15 @@ fn a_result_takes_the_place_of_the_slots_of_a_call() {
     assert_eq!(host.pop_result(start, top), Err(Fault::OutOfRange));
     assert_eq!(host.pop_result(top.above(1), start), Err(Fault::OutOfRange));
     assert_eq!(host.set_top(top.above(1), fixnum(9)), Err(Fault::OutOfRange));
+    assert_eq!(host.move_to_top(start, top), Err(Fault::OutOfRange));
+    assert_eq!(host.move_to_top(start.above(2), start), Err(Fault::OutOfRange));
     assert_eq!(host.stack_top(), Ok(top));
     // A result may be below the popped slots, and an empty call pops none.
     assert_eq!((host.pop_result(top, start), host.stack_top()), (Ok(fixnum(1)), Ok(top)));
     assert_eq!((host.pop_result(start.above(2), start.above(3)), host.stack_top()), (Ok(fixnum(4)), Ok(start.above(2))));
     assert_eq!((host.set_top(start.above(2), fixnum(5)), host.stack_top()), (Ok(()), Ok(start.above(3))));
+    assert_eq!((host.move_to_top(start.above(1), start.above(2)), host.stack_top()), (Ok(fixnum(5)), Ok(start.above(2))));
+    assert_eq!(host.slot(start.above(1)).expect("a slot").word(), fixnum(5));
     assert_eq!((host.set_top(start, fixnum(6)), host.stack_top()), (Ok(()), Ok(start.above(1))));
     assert_eq!(host.slot(start).expect("a slot").word(), fixnum(6));
     // Fills the segment: there is no room above its last slot.
