@@ -4,7 +4,7 @@
 //! The expander handles `quote`, `if`, `lambda`, `case-lambda`, `define`, `set!`, `begin`, `let`, `letrec` and
 //! `letrec*` directly. Named `let`, `let*`, `and`, `or`, `when`, `unless`, `cond`, `case`, `do`,
 //! `quasiquote`, `guard`, `match`, `struct-copy`, `with-continuation-mark`, `let/cc`, `let/ec`, `rg/block`,
-//! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `rg/switch`, `syntax-rules` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
+//! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `rg/switch`, `cond-expand`, `syntax-rules` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
 //! in the same way as the macros that a program defines.
 //!
 //! `case-lambda` makes a procedure with several clauses, as in R7RS: `(case-lambda [(a) ...] [(a b . more) ...])`. A call runs the first
@@ -38,6 +38,8 @@
 //!   ['pop]       ; 2
 //!   [else 'bad])
 //! ```
+//!
+//! `cond-expand` picks code by feature when a module is expanded, as in R7RS. The `cond_expand` module's documentation describes it.
 //!
 //! A program defines macros with `define-syntax`, `let-syntax` and `letrec-syntax`, as in R6RS.
 //! A transformer is a procedure that takes the syntax object of a macro use and returns syntax.
@@ -90,6 +92,7 @@
 //! The forms need no library. `guard` and `with-continuation-mark`, for example, work in a module that requires nothing. An embedder can make a module
 //! require libraries implicitly. A module can define a name that an implicitly required library also exports. The module's definition then shadows it.
 
+mod cond_expand;
 mod derived;
 mod expand;
 mod expander;

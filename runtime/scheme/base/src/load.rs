@@ -81,7 +81,7 @@ impl Load {
         if let Some(name) = source.callable.clash() {
             return Err(Error::Compile(CompileError::HostName(name)));
         }
-        let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, compiler)?;
+        let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, resolver, compiler)?;
         expander.builder().set_callable(source.callable);
         let mut tops: Vec<(usize, Top)> = Vec::new();
         let mut declared = Vec::new();
@@ -90,7 +90,7 @@ impl Load {
             let mut reading = Reading::new(mc, symbols, session)?;
             while let Some(node) = reading.read(&mut expander.tree)? {
                 let first = u32::try_from(tops.len()).map_err(|_| OutOfMemory)?;
-                expander.declare(node, first, &mut declared, resolver)?;
+                expander.declare(node, first, &mut declared)?;
                 for top in declared.drain(..) {
                     tops.push((file_index, top));
                 }

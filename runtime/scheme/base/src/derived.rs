@@ -194,6 +194,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Some(built) => Ok(built),
                 None => self.quoted(template, stx),
             },
+            (Macro::CondExpand, clauses) => self.cond_expand(stx, clauses),
+            (Macro::Features, []) => self.features(stx),
             (Macro::Match, &[expr, ref clauses @ ..]) => self.match_form(stx, expr, clauses),
             (Macro::StructCopy, &[name, expr, ref updates @ ..]) => self.struct_copy(stx, name, expr, updates),
             (Macro::NamedLet, &[name, binds, ref body @ ..]) => {

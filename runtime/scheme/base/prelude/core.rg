@@ -33,6 +33,8 @@
 (define procedure? (lambda (x) (rg/intr procedure? x)))
 (define void (lambda args (rg/intr void)))
 (define void? (lambda (x) (rg/intr void? x)))
+; `(features)` returns the list of the features that `cond-expand` finds.
+(define features (lambda () (rg/features)))
 ; `(type-of x)` returns the kind of `x` as a symbol, such as `pair`, `string` or `procedure`. Every value has exactly one kind.
 (define type-of (lambda (x) (rg/intr type-of x)))
 (define box (lambda (x) (rg/intr box x)))

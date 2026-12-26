@@ -82,6 +82,9 @@ pub enum Macro {
     Unless,
     Cond,
     Case,
+    /// `cond-expand` and `rg/features`. See [`crate::cond_expand`].
+    CondExpand,
+    Features,
     Do,
     Quasiquote,
     Guard,
@@ -135,7 +138,7 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 65] = [
+const KEYWORDS: [(&str, Keyword); 67] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -182,6 +185,8 @@ const KEYWORDS: [(&str, Keyword); 65] = [
     ("unless", Keyword::Macro(Macro::Unless)),
     ("cond", Keyword::Macro(Macro::Cond)),
     ("case", Keyword::Macro(Macro::Case)),
+    ("cond-expand", Keyword::Macro(Macro::CondExpand)),
+    ("rg/features", Keyword::Macro(Macro::Features)),
     ("do", Keyword::Macro(Macro::Do)),
     ("quasiquote", Keyword::Macro(Macro::Quasiquote)),
     ("guard", Keyword::Macro(Macro::Guard)),
@@ -278,6 +283,8 @@ pub struct Expander<'a, 'gc> {
     for_syntax: HashSet<u64>,
     /// The names that [`Expander::check_kind_names`] looks for.
     kind_names: KindNames,
+    /// Finds the modules that `require` and the `library` requirement of `cond-expand` name.
+    resolver: &'a mut dyn Resolver<'gc>,
 }
 
 /// The names of the prelude that a comparison with the name of a kind is written with.
@@ -340,13 +347,14 @@ impl<'a, 'gc> Host<'a, 'gc> for Expander<'a, 'gc> {
 impl<'a, 'gc> Expander<'a, 'gc> {
     /// Creates an expander for the Scheme files of the module named `name`. `printer` writes the values in the module's interpolated strings. The module implicitly requires each module of `implicit` in order, which must have run. An export of a later
     /// module shadows the same name from an earlier one. Without implicit modules, the module starts with Scheme's forms and no procedure.
-    /// `compiler` compiles the module's forms and runs its transformers.
+    /// `resolver` finds the modules that the files require. `compiler` compiles the module's forms and runs its transformers.
     pub fn new(
         mc: &'a Mutation<'gc>,
         symbols: Symbols<'gc>,
         name: &str,
         printer: Option<&'static PrinterDef>,
         implicit: &[Gc<'gc, Module>],
+        resolver: &'a mut dyn Resolver<'gc>,
         compiler: &'a Compiler<'a>,
     ) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
@@ -364,7 +372,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             compares: [Named::new(mc, symbols, "eq?"), Named::new(mc, symbols, "eqv?"), Named::new(mc, symbols, "equal?")],
             members: [Named::new(mc, symbols, "memq"), Named::new(mc, symbols, "memv"), Named::new(mc, symbols, "member")],
         };
-        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), for_syntax: HashSet::new(), kind_names })
+        Ok(Self { engine, provides: Vec::new(), form: 0, defining: None, kinds: HashSet::new(), for_syntax: HashSet::new(), kind_names, resolver })
     }
 
     /// Gives no template to the procedures that only their own definitions name. See [`ModuleBuilder::skip_unnamed_templates`]. Call
@@ -379,9 +387,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         &mut self.engine.module
     }
 
-    /// Declares `node`, a form from the reader. Binds its definitions, resolves its `require`s through `resolver`, and records its `provide`s.
+    /// Declares `node`, a form from the reader. Binds its definitions, resolves its `require`s, and records its `provide`s.
     /// Appends the definitions and expressions it holds to `out`. `first` is the index, among the module's top-level forms, of the form at `out[0]`.
-    pub fn declare(&mut self, node: Stx, first: u32, out: &mut Vec<Top>, resolver: &mut dyn Resolver<'gc>) -> Result<(), ExpandError> {
+    pub fn declare(&mut self, node: Stx, first: u32, out: &mut Vec<Top>) -> Result<(), ExpandError> {
         let mut queue = vec![self.top(node)?];
         while let Some(form) = queue.pop() {
             match self.head(form)? {
@@ -409,10 +417,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         match self.for_syntax_specs(spec)? {
                             Some(specs) => {
                                 for spec in specs {
-                                    self.require(spec, true, resolver)?;
+                                    self.require(spec, true)?;
                                 }
                             }
-                            None => self.require(spec, false, resolver)?,
+                            None => self.require(spec, false)?,
                         }
                     }
                 }
@@ -507,9 +515,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Requires what `spec` names. A module is loaded once, and code of every phase sees it. So `for_syntax` only restricts the
     /// names: run-time code that uses one is an error, unless the module also requires the name without `for-syntax`.
-    fn require(&mut self, spec: Stx, for_syntax: bool, resolver: &mut dyn Resolver<'gc>) -> Result<(), ExpandError> {
+    fn require(&mut self, spec: Stx, for_syntax: bool) -> Result<(), ExpandError> {
         let parsed = self.require_spec(spec)?;
-        let parts = parsed.imports(self.engine.mc, resolver, self.engine.module.name()).map_err(|error| match error {
+        let parts = parsed.imports(self.engine.mc, self.resolver, self.engine.module.name()).map_err(|error| match error {
             SpecError::Resolve(at) => self.error(ExpandErrorKind::Resolve, at),
             SpecError::NotProvided(at) => self.error(ExpandErrorKind::NotProvided, at),
         })?;
@@ -535,6 +543,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             self.engine.module.require(self.engine.mc, self.engine.symbols, &module, imports).map_err(|error| self.module_error(error, spec))?;
         }
         Ok(())
+    }
+
+    /// Returns whether [`Expander::require`] would find the module `name`.
+    pub(crate) fn finds_module(&mut self, name: &str) -> bool {
+        self.resolver.resolve(self.engine.mc, name, self.engine.module.name()).is_some()
     }
 
     /// Fails with `ForSyntax` if `id` names an import that the module requires only `for-syntax`, and the code runs at run time.

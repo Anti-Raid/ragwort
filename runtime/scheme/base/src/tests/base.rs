@@ -3792,6 +3792,9 @@ mod arity;
 #[path = "dot.rs"]
 mod dot;
 
+#[path = "cond_expand.rs"]
+mod cond_expand;
+
 #[path = "prims.rs"]
 mod prims;
 
