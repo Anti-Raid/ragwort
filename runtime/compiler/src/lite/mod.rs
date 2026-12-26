@@ -25,7 +25,7 @@ use sites::SiteTable;
 /// Compiles forms into [`LiteClosure`]s, which need no linking.
 pub struct LiteCompiler<'r> {
     runtime: &'r dyn RuntimeAccess,
-    options: CompilerOptions,
+    pub(crate) options: CompilerOptions,
 }
 
 impl<'r> LiteCompiler<'r> {

@@ -42,6 +42,14 @@ pub enum Compiler<'r> {
 }
 
 impl Compiler<'_> {
+    /// Returns the options that the load compiles with.
+    pub(crate) fn options(&self) -> CompilerOptions {
+        match self {
+            Compiler::Wasm(compiler) => compiler.options,
+            Compiler::Lite(compiler) => compiler.options,
+        }
+    }
+
     /// Compiles `form` with lowering metadata `names` and optional module context `unit`.
     pub(crate) fn compile<'id, 'gc>(
         &self,

@@ -306,6 +306,54 @@ fn every_compiler_option_gives_the_same_results() {
     assert_eq!(eval_own(&mut repl, text, none), expected);
 }
 
+/// Returns the reports of `programs`, each of which calls a procedure of the module `lib` with a wrong argument. `lib` is loaded with
+/// `options`, and the programs with the default options.
+fn reported_through(options: CompilerOptions, programs: &[&str]) -> Vec<String> {
+    let lib = "(provide helper own-call twice point point-x set-point-y!)
+        (define (helper x)
+          (+ 1 (car x)))
+        (define (own-call x)
+          (+ 1 (helper x)))
+        (define-syntax twice (syntax-rules () ((_ x) (list (hidden x) 1))))
+        (define (hidden x)
+          (list (cdr x)))
+        (struct point (x (y integer? #:mutable)))";
+    let mut repl = arena();
+    let implicit: Vec<&Root> = repl.prelude.iter().collect();
+    let Outcome::Ran { module, .. } = repl.runtime.load_source_with("lib", &[("lib", lib)], &repl.libraries, &implicit, LOAD_FUEL, &options).expect("a load") else {
+        panic!("lib does not run")
+    };
+    repl.runtime.add_to_libraries(&repl.libraries, "lib", &module);
+    let mut reports = Vec::new();
+    for program in programs {
+        reports.push(reported_own(&mut repl, &format!("(require lib)\n{program}"), ON));
+    }
+    reports
+}
+
+#[test]
+fn without_exported_templates_only_struct_procedures_are_inlined_in_other_modules() {
+    let without = CompilerOptions { cp0: Cp0Passes::all() - Cp0Passes::EXPORT, ..ON };
+    let calls = ["(list (helper 5))", "(list (own-call 5))", "(twice 5)"];
+    let with = [
+        "error: car: wrong type of argument: 5\n  in helper [inlined] (lib:3)\n  at main:2",
+        "error: car: wrong type of argument: 5\n  in helper [inlined] (lib:3)\n  in own-call [inlined] (lib:5)\n  at main:2",
+        "error: cdr: wrong type of argument: 5\n  in hidden [inlined] (lib:8)\n  at main:2",
+    ];
+    assert_eq!(reported_through(ON, &calls), with);
+    // `own-call` still has `helper` inlined, since they are in one module.
+    let called = [
+        "error: car: wrong type of argument: 5\n  in helper (lib:3)\n  at main:2",
+        "error: car: wrong type of argument: 5\n  in helper [inlined] (lib:3)\n  in own-call (lib:5)\n  at main:2",
+        "error: cdr: wrong type of argument: 5\n  in hidden (lib:8)\n  at main:2",
+    ];
+    assert_eq!(reported_through(without, &calls), called);
+    let structs = ["(list (point-x 5))", "(list (point 1 'a))", "(list (set-point-y! (point 1 2) 'a))"];
+    let reports = reported_through(ON, &structs);
+    assert!(reports[1].contains("in point [inlined]"), "{reports:?}");
+    assert_eq!(reported_through(without, &structs), reports);
+}
+
 #[test]
 fn a_bit_that_names_no_option_fails_the_load() {
     let mut repl = arena();

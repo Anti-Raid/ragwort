@@ -120,6 +120,9 @@ bitflags::bitflags! {
         /// Lets [`Cp0Passes::INLINE`] inline calls of the module's own procedures. Without it, a loader need not wait for a
         /// form's callees before compiling it, which saves compile time on large modules.
         const OWN = 1 << 8;
+        /// Keeps the templates of the exported procedures, so that modules that import them can inline their calls. A template takes
+        /// memory for as long as its module lives. Without it, calls inside the module and the procedures of structs are still inlined.
+        const EXPORT = 1 << 9;
     }
 }
 

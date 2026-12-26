@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0xf21b24d27b880c12",
+  "stamp": "0x1a4162b37e909387",
   "objects": {
     "pair": {
       "number": 15,
@@ -458,6 +458,7 @@
   "cp0.rewrite": { "type": "u32", "value": 64 },
   "cp0.facts": { "type": "u32", "value": 128 },
   "cp0.own": { "type": "u32", "value": 256 },
+  "cp0.export": { "type": "u32", "value": 512 },
   "support.return_to_host": { "type": "u8", "value": 0 },
   "support.raise_to_host": { "type": "u8", "value": 1 },
   "support.start": { "type": "u8", "value": 2 },

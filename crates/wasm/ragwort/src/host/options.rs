@@ -3,7 +3,7 @@
 
 use ragwort_wasm_engine::layout::{
     COMPILER_OPTIONS_ABORT_TRIALS, COMPILER_OPTIONS_BYTES, COMPILER_OPTIONS_CP0, COMPILER_OPTIONS_FLAGS, COMPILER_OPTIONS_LITE, COMPILER_OPTIONS_NO_LIMIT,
-    COMPILER_OPTIONS_OWN_INLINE_LIMIT, COMPILER_OPTIONS_PASSES, CP0_BETA, CP0_BRANCHES, CP0_FACTS, CP0_FOLD, CP0_INLINE, CP0_OWN, CP0_PROPAGATE,
+    COMPILER_OPTIONS_OWN_INLINE_LIMIT, COMPILER_OPTIONS_PASSES, CP0_BETA, CP0_BRANCHES, CP0_EXPORT, CP0_FACTS, CP0_FOLD, CP0_INLINE, CP0_OWN, CP0_PROPAGATE,
     CP0_REWRITE, CP0_WRAPPERS, PASSES_CASES, PASSES_CONTIFY, PASSES_CP0, PASSES_ESCAPES, PASSES_LICM, PASSES_LOCALS, PASSES_MERGE,
     PASSES_PRUNE, PASSES_SPLIT, PASSES_TYPES,
 };
@@ -124,5 +124,8 @@ bitflags::bitflags! {
         /// Lets [`Cp0Passes::INLINE`] inline calls of the module's own procedures. Without it, a loader need not wait for a
         /// form's callees before compiling it, which saves compile time on large modules.
         const OWN = CP0_OWN;
+        /// Keeps the templates of the exported procedures, so that modules that import them can inline their calls. A template takes
+        /// memory for as long as its module lives. Without it, calls inside the module and the procedures of structs are still inlined.
+        const EXPORT = CP0_EXPORT;
     }
 }

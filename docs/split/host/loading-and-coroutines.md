@@ -61,7 +61,7 @@ Before calling `gc_load_module`, you can tune compile-time vs. run-time speed by
 | Offset | Field | Default | Meaning |
 | --- | --- | --- | --- |
 | `+0` | `passes` | all bits set | Bitmask of optional compiler passes (`passes.cp0`, `passes.escapes`, ..., `passes.split`). |
-| `+4` | `cp0` | all bits set | Bitmask of optimizer/inliner sub-features (`cp0.inline`, ..., `cp0.facts`, `cp0.own`). `cp0.own` enables inlining functions defined inside the same module. |
+| `+4` | `cp0` | all bits set | Bitmask of optimizer/inliner sub-features (`cp0.inline`, ..., `cp0.facts`, `cp0.own`). `cp0.own` enables inlining functions defined inside the same module. `cp0.export` lets other modules inline the functions that a module exports. It costs some memory for each exported function. Clear it to save that memory: calls from other modules then become real calls, while struct constructors and accessors are still inlined. Load the Scheme libraries with it set, or every `+` and `car` in a script becomes a real call. |
 | `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). `compiler_options.lite` makes loads compile for `ragwort-lite`, the *experimental* small bytecode VM inside the runtime. It starts faster and runs slower. Note that `call/cc`, `call/ec`, `parameterize` and continuation marks are intentionally unsupported in `ragwort-lite`. Every load of a runtime must use the same setting. |
 | `+12` | `own_inline_limit` | `0xFFFF_FFFF` (`no_limit`) | Budget (roughly 1 unit per AST operation/variable/constant) for inlining a module's own procedures. Set to `0` (or clear `cp0.own`) for faster single-pass compilation of large modules without waiting for all forms to be read first. |
 

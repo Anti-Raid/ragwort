@@ -30,6 +30,7 @@ use crate::front::structs::{Call, Member};
 use crate::front::template::Inline;
 use crate::Compiler;
 use crate::front::{Callable, CompileError, Core, Place, Prim, Var, compile_in};
+use crate::passes::Cp0Passes;
 use ragwort_common_core::printer::Printers;
 use ragwort_common_core::module::Modules;
 
@@ -1601,7 +1602,8 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     fn export(&self, slot: u32) -> Export {
         let mutable = self.assigned.contains(&slot);
         // Do not inline procedures that read mutated module slots; otherwise callers would observe stale values captured at import time.
-        let inline = if mutable {
+        let kept = self.compiler.options().cp0.contains(Cp0Passes::EXPORT) || self.struct_slots.contains(&slot);
+        let inline = if mutable || !kept {
             None
         } else {
             self.procedures.get(&slot).map(|(inline, _)| inline).or(self.inlines.get(&slot).map(|inline| &**inline)).filter(|inline| inline.slots().all(|read| !self.assigned.contains(&read))).cloned()

@@ -761,6 +761,7 @@ pub const CP0_BITS: &[(&str, u32)] = &[
     ("rewrite", 1 << 6),
     ("facts", 1 << 7),
     ("own", 1 << 8),
+    ("export", 1 << 9),
 ];
 
 /// The functions of the support module, which `ragwort-compiler` emits once for a runtime, in the order they sit in
