@@ -8,6 +8,8 @@
 //! exists) and record a status code readable via [`last_error`].
 
 mod abi;
+#[cfg(any(target_arch = "wasm32", test))]
+mod allocator;
 pub mod calls;
 pub mod collections;
 pub mod compile;

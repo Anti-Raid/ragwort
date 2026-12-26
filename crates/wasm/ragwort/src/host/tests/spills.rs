@@ -274,6 +274,19 @@ fn every_value_live_across_a_slow_path_survives_it_whatever_their_number() {
     }
 }
 
+/// Strings of over 512 bytes are outside the arena. Memory that strings of one size used serves those of the next size.
+#[test]
+fn a_program_can_use_strings_of_one_size_after_another() {
+    let source = "(require scheme)
+        (define (fill size count)
+          (let loop ((i 0) (all '()))
+            (if (< i count) (loop (+ i 1) (cons (string-append (make-string size #\\a) \"b\") all)) (length all))))
+        (define (go size rounds)
+          (if (< size 1100) (begin (fill size (quotient 9000000 size)) (go (+ size 48) (+ rounds 1))) rounds))
+        (go 515 0)";
+    assert_eq!(Loader::scheme(48 << 20).number(source), 13);
+}
+
 #[test]
 fn garbage_never_makes_a_large_string_run_out_of_memory() {
     // Small garbage goes unnoticed by the check before a call, so the large string is what finds the arena full.

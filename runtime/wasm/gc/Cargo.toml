@@ -19,6 +19,10 @@ ragwort-scheme = { path = "../../scheme/base", default-features = false, feature
 # The printer of Scheme, written for compiled code: the arena's printer, and `gc_print` / `gc_render_error`. See `src/print.rs`.
 ragwort-printer-scheme = { path = "../../scheme/printer" }
 
+# Gives the global allocator its chunks and the larger blocks. See `src/allocator.rs`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+talc = "5.2"
+
 [features]
 # For tests only: collects inside the step at every Nth call that asks for room (`RAGWORT_STRESS_EVERY` when the runtime is built,
 # 1 without it), so a test finds a value that its caller does not keep. `scripts/build-wasm-gc.sh --stress` builds it into
@@ -26,8 +30,8 @@ ragwort-printer-scheme = { path = "../../scheme/printer" }
 # every line a sweep frees is overwritten and a value read after its object died fails at once.
 stress = ["ragwort-common-types/poison"]
 
-# Like `ragwort-common-gc-region`, unsafe code is denied everywhere except `src/abi.rs`, which only uses
-# edition-2024 `#[unsafe(no_mangle)]` attributes on the exported `extern "C"` shims (no `unsafe` blocks).
+# Like `ragwort-common-gc-region`, unsafe code is denied everywhere except `src/allocator.rs`, `enter` in `src/calls.rs`, and
+# `src/abi.rs`, which only uses edition-2024 `#[unsafe(no_mangle)]` attributes on the exported `extern "C"` shims (no `unsafe` blocks).
 # It also declares the host's import in an `unsafe extern "C"` block whose functions are `safe fn`.
 [lints.rust]
 unsafe_code = "deny"
@@ -35,9 +39,10 @@ unsafe_code = "deny"
 [lints.clippy]
 unwrap_used = "forbid"
 undocumented_unsafe_blocks = "warn"
-disallowed_methods = "forbid"
-disallowed_macros = "forbid"
-disallowed_types = "forbid"
+# `clippy.toml` disallows `std::ptr`. This crate only runs inside the wasm sandbox and may use it, as the global allocator does.
+disallowed_methods = "allow"
+disallowed_macros = "allow"
+disallowed_types = "allow"
 ref_as_ptr = "forbid"
 borrow_as_ptr = "forbid"
 fn_to_numeric_cast_any = "forbid"
