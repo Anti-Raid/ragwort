@@ -3,10 +3,16 @@
 use super::*;
 
 impl<'gc> Machine<'_, 'gc> {
+    /// Reads the value of variable `slot` of the module of `code`.
+    #[inline(always)]
+    fn load(&self, code: Gc<'gc, LiteCode>, slot: u16) -> Run<'gc, Value<'gc>> {
+        let module = code.module(self.mc).ok_or(Stop::malformed())?;
+        Ok(ragwort_common_core::objects::ModuleFields::items(module, self.mc).get(slot as usize))
+    }
+
     /// Reads the value of variable `slot` of the module of `code`, or raises if it has none.
     fn checked(&self, code: Gc<'gc, LiteCode>, slot: u16) -> Run<'gc, Value<'gc>> {
-        let module = code.module(self.mc).ok_or(Stop::malformed())?;
-        let value = ragwort_common_core::objects::ModuleFields::items(module, self.mc).get(slot as usize);
+        let value = self.load(code, slot)?;
         if value == Value::UNDEFINED {
             return Err(self.fault(Fault::Unbound));
         }
@@ -41,7 +47,8 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::Small { to, value } => frame.set(to, small(value)),
                 Op::Upvalue { to, index } => frame.set(to, frame.closure.items(mc).get(index as usize)),
                 Op::SelfClosure { to } => frame.set(to, Value::object(mc, frame.closure)),
-                Op::Load { to, slot } | Op::LoadChecked { to, slot } => frame.set(to, self.checked(frame.code, slot)?),
+                Op::Load { to, slot } => frame.set(to, self.load(frame.code, slot)?),
+                Op::LoadChecked { to, slot } => frame.set(to, self.checked(frame.code, slot)?),
                 Op::Store { from, slot } => self.store(frame.code, slot, frame.get(from))?,
                 Op::StoreChecked { from, slot } => {
                     self.checked(frame.code, slot)?;
@@ -88,8 +95,8 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::FindEqv { at, keys } => frame.set(at, self.find(frame.get(at), frame.code.items(mc).get(keys as usize), false)?),
                 Op::FindEqual { at, keys } => frame.set(at, self.find(frame.get(at), frame.code.items(mc).get(keys as usize), true)?),
                 Op::KindIndex { to, from } => {
-                    let value = frame.get(from);
-                    frame.set(to, self.intrinsic(Intrinsic::KindIndex, &[value])?);
+                    let kind = Kind::of_in(frame.get(from), &KINDS);
+                    frame.set(to, small(kind.number().into()));
                 }
 
                 Op::Closure { to, index } => {
@@ -192,12 +199,10 @@ impl<'gc> Machine<'_, 'gc> {
                     (frame, pc) = self.go_on(next)?;
                     stopped.base = frame.base;
                 }
-                Op::Finally { base } => {
-                    let (co, finalizer) = (frame.get(base), Value::from_bits(self.slots[frame.slot(base) + 1].get()));
-                    if let Some(fault) = self.stacks.attach_finalizer(mc, co, finalizer).map_err(Stop::status)? {
+                Op::Finally { co, finalizer } => {
+                    if let Some(fault) = self.stacks.attach_finalizer(mc, frame.get(co), frame.get(finalizer)).map_err(Stop::status)? {
                         return Err(self.fault(fault));
                     }
-                    frame.set(base, Value::VOID);
                 }
                 Op::HostCall { base, count, .. } => {
                     self.tick()?;
@@ -318,8 +323,23 @@ impl<'gc> Machine<'_, 'gc> {
                     frame.set(to, item);
                 }
                 Op::VectorSet { vector, index, from } => {
-                    let args = [frame.get(vector), frame.get(index), frame.get(from)];
-                    self.intrinsic(Intrinsic::VectorSet, &args)?;
+                    let (vector, index, value) = (frame.get(vector), frame.get(index), frame.get(from));
+                    let place = index.as_fixnum().and_then(|index| usize::try_from(index).ok());
+                    let written = match (AnyVector::of(vector), place) {
+                        (Some(found), Some(place)) => found.set(mc, place, value).is_ok(),
+                        _ => false,
+                    };
+                    if !written {
+                        self.intrinsic(Intrinsic::VectorSet, &[vector, index, value])?;
+                    }
+                }
+                Op::VectorLength { to, from } => {
+                    let vector = frame.get(from);
+                    let length = match AnyVector::of(vector).and_then(|found| Value::fixnum(found.len(mc) as i64)) {
+                        Some(length) => length,
+                        None => self.intrinsic(Intrinsic::VectorLength, &[vector])?,
+                    };
+                    frame.set(to, length);
                 }
                 Op::TableRef { to, table, default } => {
                     let (table, default) = (frame.get(table), frame.get(default));
@@ -331,19 +351,19 @@ impl<'gc> Machine<'_, 'gc> {
                     frame.set(to, value);
                     pc += 1;
                 }
-                Op::DotRef { base } => {
-                    let subject = frame.get(base);
+                Op::DotRef { to, subject } => {
+                    let subject = frame.get(subject);
                     let cell = frame.cell(pc)?;
                     let value = match self.remembered(frame.code, cell, subject, Value::NIL) {
                         Some(value) => value,
                         None => {
-                            let at = frame.slot(base);
-                            let owner = Value::from_bits(self.slots[at + 2].get());
+                            let Some(Op::Number { number }) = Op::unpack(frame.ops[pc + 1]) else { return Err(Stop::malformed()) };
+                            let owner = frame.code.items(mc).get(number as usize);
                             self.table_ref(frame.code, cell, Intrinsic::DotRef, &[subject, self.key(frame.code, cell), owner])?
                         }
                     };
-                    frame.set(base, value);
-                    pc += 1;
+                    frame.set(to, value);
+                    pc += 2;
                 }
                 Op::TableSet { table, from } => {
                     self.table_set(frame.code, frame.cell(pc)?, frame.get(table), frame.get(from))?;

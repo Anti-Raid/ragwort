@@ -27,9 +27,8 @@
 //!
 //! A coroutine that waits for another one closes that one first, as if it had called `co/close` itself, so the innermost one ends first.
 
-use ragwort_common_core::kind::Kind;
 use ragwort_common_types::gc::Segment;
-use ragwort_wasm_layout::{HOST_CO_YIELD, HOST_RAISE, HOST_TAIL_CALL, HOST_VALUE, HOST_YIELD, JumpKind, KINDS, START_BODY};
+use ragwort_wasm_layout::{HOST_CO_YIELD, HOST_RAISE, HOST_TAIL_CALL, HOST_VALUE, HOST_YIELD, JumpKind, START_BODY};
 
 use super::*;
 use crate::coroutines::records::finalizers::Ended;

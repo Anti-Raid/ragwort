@@ -16,6 +16,7 @@ use std::cell::Cell;
 use std::convert::Infallible;
 
 use ragwort_common_core::equal::{Equality, PER_FUEL};
+use ragwort_common_core::kind::Kind;
 use ragwort_common_core::objects::{self, BoxFields, Condition};
 use ragwort_common_core::packed::Packed;
 use ragwort_common_core::report::Reports;
@@ -28,6 +29,7 @@ use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::AnyVector;
 use ragwort_compiler::front::MachineOp;
 use ragwort_compiler::lite::op::{Op, WANT_ALL, WANT_TAIL, takes};
+use ragwort_wasm_layout::KINDS;
 use ragwort_wasm_layout::lite::{LiteBody, LiteCell, LiteClause};
 
 use super::records::debug::WasmCode;

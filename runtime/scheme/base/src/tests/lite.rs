@@ -596,3 +596,104 @@ fn a_body_can_have_any_number_of_statements() {
     ]);
     assert_eq!(results, ["1000", "#t"]);
 }
+
+/// An index or a value that the operation does not handle itself fails as on the full tier.
+#[test]
+fn a_vector_is_written_and_measured_as_on_the_full_tier() {
+    let results = each_on_both(&[
+        "(define v (vector 1 2 3)) (define (put! i x) (vector-set! v i x)) (put! 0 'a) (put! 2 v) (list (vector-ref v 0) (eq? (vector-ref v 2) v) (put! 1 5) (vector-ref v 1))",
+        "(define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+         (define (put v i) (kind (lambda () (vector-set! v i 'x))))
+         (list (put (vector 1) 1) (put (vector 1) -1) (put (vector 1) 0.0) (put '#(1 2) 0) (put '(1) 0) (put (vector) 0))",
+        "(define (size v) (guard (e (#t (error-object-kind e))) (vector-length v))) (map size (list (vector) (vector 1 2) '#(1 2 3) '(1) \"ab\" 5))",
+        "(define (f v) (vector-set! v 1 2)) (f (vector 1))",
+        "(define (f v) (vector-length v)) (f '(1))",
+    ]);
+    assert_eq!(results[1], "(out-of-range out-of-range wrong-type immutable wrong-type out-of-range)");
+    assert_eq!(results[2], "(0 2 3 wrong-type wrong-type wrong-type)");
+}
+
+/// The vector is old and its items are new, so only the write barrier keeps them.
+#[test]
+fn a_new_item_of_an_old_vector_survives_collections() {
+    let program = "
+        (define v (make-vector 50 0))
+        (define (garbage n) (if (> n 0) (begin (make-vector 100 n) (garbage (- n 1)))))
+        (define (fill! i round) (if (< i 50) (begin (vector-set! v i (list i round)) (garbage 20) (fill! (+ i 1) round))))
+        (define (right? i round) (or (= i 50) (and (equal? (vector-ref v i) (list i round)) (right? (+ i 1) round))))
+        (define (go round) (cond ((= round 60) 'kept) (else (fill! 0 round) (garbage 500) (if (right? 0 round) (go (+ round 1)) (list 'lost round)))))
+        (garbage 5000)
+        (go 0)";
+    assert_eq!(written(&mut lite_arena(1 << 23), "main", program, &LITE), "kept");
+}
+
+#[test]
+fn a_chain_of_type_tests_takes_the_branch_of_the_kind() {
+    let program = "
+        (struct point (x))
+        (define (name x)
+          (cond ((string? x) 'string) ((symbol? x) 'symbol) ((pair? x) 'pair) ((vector? x) 'vector) ((char? x) 'char) ((null? x) 'null)
+                ((table? x) 'table) ((procedure? x) 'procedure) ((number? x) 'number) ((boolean? x) 'boolean) (else 'other)))
+        (map (lambda (x) (list (name x) (type-of x)))
+             (list \"a\" \"a longer text\" 'a '(1) (vector) '#(1) #\\a '() {'a 1} car name (lambda () 1) 1 1.5 1/3 100000000000000000000 #t #f #nil #none (void)
+                   (point 1) (box 1) (make-bytevector 1) (make-coroutine car)))";
+    assert!(on_both(program).starts_with("((string "));
+}
+
+/// The operands are variables, constants and other reads, in any mix, and the read needs no register for its name.
+#[test]
+fn a_dot_reads_any_operand_into_any_place() {
+    let results = each_on_both(&[
+        "(define (sum t) (+ t.a t.b.c (rg/dot (table-ref t 'b) c))) (define (last t) t.b.c) (define t {'a 1 'b {'c 20}}) (list (sum t) (sum t) (last t))",
+        "(define (swap t) (let loop ((n 3) (seen '()) (at t)) (if (= n 0) seen (loop (- n 1) (cons at.name seen) at.next))))
+         (define t {'name 'one}) (table-set! t 'next {'name 'two 'next t}) (list (swap t) (swap t))",
+        "(define t {'a 1}) (define (f) t.a) (define (g x) (set! x t) x.a) (list (f) (g 0) (begin (set! t {'b 2}) (f)) (g 0))",
+    ]);
+    assert_eq!(results, ["(41 41 20)", "((one two one) (one two one))", "(1 1 #nil #nil)"]);
+}
+
+/// The owner that a dot gives is a constant of the function, and only a read without a hint uses it.
+#[test]
+fn a_dot_reads_a_private_field_in_its_module_only() {
+    let library = "(provide make-user token-of) (struct user (name (token #:private))) (define (make-user) (user \"ann\" \"secret\")) (define (token-of u) u.token)";
+    let program = "
+        (require lib)
+        (define (outside u) (guard (e (#t (error-object-kind e))) u.token))
+        (define ann (make-user))
+        (list (token-of ann) (outside ann) (token-of ann) (outside ann) ann.name)";
+    let mut results = Vec::new();
+    for (mut repl, options) in [(lite_arena(1 << 24), LITE), (arena(), CompilerOptions::DEFAULT)] {
+        written(&mut repl, "lib", library, &options);
+        results.push(written(&mut repl, "main", program, &options));
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], "(\"secret\" no-field \"secret\" no-field \"ann\")");
+}
+
+/// Only a read or a write that can run before the definition is checked.
+#[test]
+fn a_variable_that_has_no_value_yet_is_refused() {
+    let results = each_on_both(&[
+        "(define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+         (define (read) later) (define (write!) (set! later 5))
+         (define early (list (kind read) (kind write!)))
+         (define later 1)
+         (define now (read)) (write!) (list early now (read) later)",
+        "(define (f) (g 1)) (define early (guard (e (#t 'too-early)) (f))) (define (g x) (+ x 1)) (list early (f))",
+        "(define (f) later) (f) (define later 1)",
+    ]);
+    assert_eq!(results[..2], ["((unbound unbound) 1 5 5)", "(too-early 2)"]);
+}
+
+#[test]
+fn a_finalizer_can_be_added_from_any_expression() {
+    let results = each_on_both(&[
+        "(define log '()) (define (note! x) (set! log (cons x log)))
+         (define (watch co name) (co/finally co (lambda got (note! (cons name got)))))
+         (define co (make-coroutine (lambda () (co/yield 1) 2)))
+         (define added (list (watch co 'a) (co/finally (begin (note! 'first) co) (let ((name 'b)) (lambda got (note! (cons name got)))))))
+         (co/resume co) (co/resume co) (list added (reverse log))",
+        "(define co (make-coroutine (lambda () 1))) (co/resume co) (guard (e (#t (error-object-kind e))) (co/finally co car))",
+    ]);
+    assert!(results[0].contains("(b finished 2) (a finished 2)"), "{results:?}");
+}

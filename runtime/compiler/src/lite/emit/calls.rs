@@ -163,12 +163,10 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 self.push_switch_result(first, dest)
             }
             Request::Finally => {
-                let first = Self::row(dest, free);
-                let base = self.register(first)?;
-                self.push_row(args, first);
-                self.todo.push(Task::Op(Op::Finally { base }));
-                self.todo.push(Task::Finish { from: first, dest });
-                Ok(())
+                let registers = self.operands(args, Dest::Drop, free)?;
+                let [co, finalizer] = registers[..] else { return Err(CompileError::InvalidIrFound("a finalizer with other operands")) };
+                self.todo.push(Task::Op(Op::Finally { co, finalizer }));
+                self.push_quote(Value::VOID, dest, free)
             }
             _ => Err(CompileError::InvalidIrFound("a request that the lite tier does not have")),
         }

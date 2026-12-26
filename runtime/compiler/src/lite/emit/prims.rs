@@ -81,6 +81,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             (Intrinsic::Not, &[from]) => Op::Not { to, from },
             (Intrinsic::Unbox, &[from]) => Op::Unbox { to, from },
             (Intrinsic::KindIndex, &[from]) => Op::KindIndex { to, from },
+            (Intrinsic::VectorLength, &[from]) => Op::VectorLength { to, from },
             (Intrinsic::Cons, &[head, tail]) => Op::Cons { to, head, tail },
             (Intrinsic::Eq, &[left, right]) => Op::Eq { to, left, right },
             (Intrinsic::Add, &[left, right]) => Op::Add { to, left, right },
@@ -174,17 +175,21 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             self.todo.push(Task::Finish { from: number, dest });
             return Ok(());
         }
-        let first = Self::row(dest, free);
-        let base = self.register(first)?;
-        if let (Intrinsic::DotRef, &[_, name, _]) = (intrinsic, args)
+        if let (Intrinsic::DotRef, &[subject, name, owner]) = (intrinsic, args)
+            && let Node::Quote(owner) = l4[owner]
             && let Some(cell) = self.cell(name)?
         {
-            self.push_row(args, first);
-            self.todo.push(Task::Op(Op::DotRef { base }));
+            let number = self.constant(owner)?;
+            let registers = self.operands(&[subject], dest, free)?;
+            let (to, from) = self.target(dest, free)?;
+            self.todo.push(Task::Op(Op::DotRef { to, subject: registers[0] }));
             self.todo.push(Task::Op(Op::Site { cell }));
-            self.todo.push(Task::Finish { from: first, dest });
+            self.todo.push(Task::Op(Op::Number { number }));
+            self.todo.push(Task::Finish { from, dest });
             return Ok(());
         }
+        let first = Self::row(dest, free);
+        let base = self.register(first)?;
         let number = intrinsic.to_u16();
         self.push_row(args, first);
         match args.len() {

@@ -123,8 +123,8 @@ pub enum Op {
     ResumeError { base: u8, want: u8 },
     /// Closes the coroutine in `base`, or resets it to the procedure in `base + 2` unless that is `#f`.
     Close { base: u8, want: u8 },
-    /// Adds the finalizer in `base + 1` to the coroutine in `base`. The result goes into `base`.
-    Finally { base: u8 },
+    /// Adds a finalizer to a coroutine.
+    Finally { co: u8, finalizer: u8 },
     /// Calls the host function that the next operation names. Register `base` is not used.
     HostCall { base: u8, count: u8, want: u8 },
     HostCallTop { base: u8, want: u8 },
@@ -165,6 +165,7 @@ pub enum Op {
     GreaterEq { to: u8, left: u8, right: u8 },
     VectorRef { to: u8, vector: u8, index: u8 },
     VectorSet { vector: u8, index: u8, from: u8 },
+    VectorLength { to: u8, from: u8 },
     Unbox { to: u8, from: u8 },
     SetBox { target: u8, from: u8 },
 
@@ -172,15 +173,15 @@ pub enum Op {
     /// Reads the value of the key, or `default` if the table does not have it.
     TableRef { to: u8, table: u8, default: u8 },
     TableSet { table: u8, from: u8 },
-    /// `value.name`. The value and the constants of `dot-ref` after it are in the registers from `base` up.
-    DotRef { base: u8 },
+    /// Reads `subject.name`. After the `Site`, a `Number` gives the constant that is the owner, which only a read without a hint needs.
+    DotRef { to: u8, subject: u8 },
 
     // Data. These belong to an operation before them, which reads them. The loop never runs one.
     /// A capture of a `Fill`: the value of a register, of an upvalue of the running closure, or that closure.
     CaptureLocal { from: u8 },
     CaptureUpvalue { index: u16 },
     CaptureSelf,
-    /// The number of the intrinsic or the host function of the operation before it.
+    /// The number of the intrinsic, the host function or the constant of the operation before it.
     Number { number: u16 },
     /// The cell of the table operation before it.
     Site { cell: u16 },
