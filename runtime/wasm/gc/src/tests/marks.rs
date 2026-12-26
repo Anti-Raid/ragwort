@@ -9,6 +9,17 @@ use crate::{OK, with_arena_mut};
 const KEYS: usize = 7;
 const INHERITED: usize = 3;
 
+/// Numbers that are the same in every run.
+struct Random(u64);
+
+impl Random {
+    /// Returns a number below `limit`.
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % limit
+    }
+}
+
 /// The marks of each frame, the outermost first, as `(key, value)`.
 type Model = Vec<Vec<(usize, i64)>>;
 
@@ -54,11 +65,7 @@ fn check<'gc>(mc: &Mutation<'gc>, marks: Marks<'gc>, model: &Model, keys: &[u64]
 #[test]
 fn marks_agree_with_a_simple_model_of_frames() {
     assert_eq!(crate::abi::gc_init(8 << 20, 1), OK);
-    let mut seed = 1u64;
-    let mut random = move |below: u64| {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 33) % below
-    };
+    let mut random = Random(1);
     with_arena_mut((), |rt| {
         rt.arena.mutate(|mc| {
             let strings = Strings::new(mc);
@@ -79,9 +86,9 @@ fn marks_agree_with_a_simple_model_of_frames() {
                 let mut unders = vec![Marks::NONE];
                 let mut marks = Marks::NONE;
                 for step in 0..60 {
-                    match random(10) {
+                    match random.below(10) {
                         0..=5 => {
-                            let key = random(KEYS as u64) as usize;
+                            let key = random.below(KEYS as u64) as usize;
                             let frame = model.last_mut().expect("a frame");
                             frame.retain(|(at, _)| *at != key);
                             frame.push((key, step));
