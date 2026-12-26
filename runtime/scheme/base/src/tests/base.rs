@@ -5102,6 +5102,9 @@ mod order;
 #[path = "large.rs"]
 mod large;
 
+#[path = "lite.rs"]
+mod lite;
+
 /// Every pair of these numbers gives the same result inline and through the runtime, which `rg/intr/apply` always calls.
 #[test]
 fn inline_arithmetic_on_flonums_agrees_with_the_runtime() {

@@ -22,9 +22,11 @@ use ragwort_common_types::gc::Value;
 #[path = "tests/layout.rs"]
 mod tests;
 
+pub mod lite;
+
 #[allow(clippy::enum_variant_names)]
 pub mod objects {
-    use ragwort_common_types::gc::slot::{Function, Member, Value};
+    use ragwort_common_types::gc::slot::{Frozen, Function, Member, Value};
     use ragwort_common_types::gc::{Gc, Object, ObjectGroup};
 
     // Numbered after the common objects. The runtime uses the common ones for boxes, structs and conditions.
@@ -39,6 +41,8 @@ pub mod objects {
         WasmJump(Gc<'gc, WasmJump>),
         WasmCoroutine(Gc<'gc, WasmCoroutine>),
         WasmMark(Gc<'gc, WasmMark>),
+        LiteCode(Gc<'gc, LiteCode>),
+        LiteClosure(Gc<'gc, LiteClosure>),
     }
 
     /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
@@ -156,6 +160,24 @@ pub mod objects {
         /// item is a pair of the procedure and the list of its arguments.
         finalizers: Value,
     }
+
+    /// The code of a function of the lite tier. Its items are the function's constants.
+    #[derive(Object)]
+    #[items(Value)]
+    pub struct LiteCode {
+        /// The module whose variables the function uses.
+        module: Member<ragwort_common_core::objects::Module>,
+        /// A vector of the constants of the form's inline templates, or `#f` if they have none.
+        templates: Value,
+        body: Frozen<crate::lite::LiteBody>,
+    }
+
+    /// A procedure of the lite tier. Its items are the captured upvalues.
+    #[derive(Object)]
+    #[items(Value)]
+    pub struct LiteClosure {
+        code: Member<LiteCode>,
+    }
 }
 
 /// The kinds of the runtime's object types, from [`Common::BASE`] up.
@@ -167,6 +189,7 @@ const fn wasm_kinds<const N: usize>() -> [Kind; N] {
     table = Kind::set_object::<objects::WasmCaseClosure, N>(table, Kind::Procedure);
     table = Kind::set_object::<objects::WasmContinuation, N>(table, Kind::Procedure);
     table = Kind::set_object::<objects::WasmCoroutine, N>(table, Kind::Coroutine);
+    table = Kind::set_object::<objects::LiteClosure, N>(table, Kind::Procedure);
     table
 }
 
@@ -710,6 +733,8 @@ pub const COMPILER_OPTIONS_OWN_INLINE_LIMIT: u32 = std::mem::offset_of!(Compiler
 /// The bit of the record's `flags` that aborts every inlining trial, a check of the compiler: the code must be the same as
 /// without the `inline` and `wrappers` parts of cp0.
 pub const COMPILER_OPTIONS_ABORT_TRIALS: u32 = 1;
+/// The flag that makes a load compile for the lite tier.
+pub const COMPILER_OPTIONS_LITE: u32 = 2;
 /// The `own_inline_limit` that sets no limit, the default.
 pub const OWN_INLINE_NO_LIMIT: u32 = u32::MAX;
 /// The bits of the record's `passes`, by name: the `Passes` of `ragwort-compiler`, whose tests check them.
@@ -1109,6 +1134,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_flag.discard", HOST_FLAG_DISCARD);
     facts.add("host_flag.reorder", HOST_FLAG_REORDER);
     facts.add("compiler_options.abort_trials", COMPILER_OPTIONS_ABORT_TRIALS);
+    facts.add("compiler_options.lite", COMPILER_OPTIONS_LITE);
     facts.add("compiler_options.no_limit", OWN_INLINE_NO_LIMIT);
     for &(name, bit) in PASS_BITS {
         facts.add(&format!("passes.{name}"), bit);

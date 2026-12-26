@@ -302,7 +302,7 @@ fn every_compiler_option_gives_the_same_results() {
         assert_eq!(eval_own(&mut repl, text, options), expected, "without the cp0 part {name}");
     }
     assert_eq!(eval_own(&mut repl, text, CompilerOptions { abort_trials: true, ..ON }), expected);
-    let none = CompilerOptions { passes: Passes::empty(), cp0: Cp0Passes::empty(), abort_trials: false, own_inline_limit: Some(0) };
+    let none = CompilerOptions { passes: Passes::empty(), cp0: Cp0Passes::empty(), abort_trials: false, own_inline_limit: Some(0), ..CompilerOptions::DEFAULT };
     assert_eq!(eval_own(&mut repl, text, none), expected);
 }
 

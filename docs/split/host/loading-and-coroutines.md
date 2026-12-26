@@ -62,7 +62,7 @@ Before calling `gc_load_module`, you can tune compile-time vs. run-time speed by
 | --- | --- | --- | --- |
 | `+0` | `passes` | all bits set | Bitmask of optional compiler passes (`passes.cp0`, `passes.escapes`, ..., `passes.split`). |
 | `+4` | `cp0` | all bits set | Bitmask of optimizer/inliner sub-features (`cp0.inline`, ..., `cp0.facts`, `cp0.own`). `cp0.own` enables inlining functions defined inside the same module. |
-| `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). |
+| `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). `compiler_options.lite` makes loads compile for `ragwort-lite`, the *experimental* small bytecode VM inside the runtime. It starts faster and runs slower. Note that `call/cc`, `call/ec`, `parameterize` and continuation marks raise an error, `debug/*` is currently unsupported and errors currently have no traceback. Every load of a runtime must use the same setting. |
 | `+12` | `own_inline_limit` | `0xFFFF_FFFF` (`no_limit`) | Budget (roughly 1 unit per AST operation/variable/constant) for inlining a module's own procedures. Set to `0` (or clear `cp0.own`) for faster single-pass compilation of large modules without waiting for all forms to be read first. |
 
 Setting any unrecognized bit makes `gc_load_module` fail with `ERR_INVALID_ARG`.

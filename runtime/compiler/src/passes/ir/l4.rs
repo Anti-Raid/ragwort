@@ -153,6 +153,14 @@ impl<'id, 'gc> L4<'id, 'gc> {
             _ => None,
         }
     }
+
+    /// Returns the local variables that `fun` captures.
+    pub fn captured(&self, fun: Fun<'id>) -> impl Iterator<Item = Var> + '_ {
+        self[self[fun].captures].iter().filter_map(|source| match *source {
+            UpvalSource::Local(var) => Some(var),
+            _ => None,
+        })
+    }
 }
 
 impl<'id, 'gc> L4<'id, 'gc> {

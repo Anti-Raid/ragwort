@@ -19,10 +19,11 @@ pub use ragwort_compiler::Called;
 
 use ragwort_wasm_layout::{STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, Support};
 
+use crate::coroutines::lite::{self, Finished, Start};
 use crate::coroutines::records;
 use crate::marks::Marks;
 use crate::{
-    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, RUNTIME, code, coroutines, last_error, report_u64,
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, LiteClosure, RUNTIME, code, coroutines, last_error, report_u64,
     set_last_error,
 };
 
@@ -57,7 +58,10 @@ pub fn released<R>(body: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<R, i32>)
 /// Calls `procedure` with the items of the list `args`, in a coroutine of its own, and runs it to completion. Only code inside
 /// [`released`] may call it: otherwise the procedure's calls of the runtime fail. Fails with the status of a fault of the run,
 /// such as running out of work.
-pub fn call<'gc>(_mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -> Result<Called<'gc>, i32> {
+pub fn call<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -> Result<Called<'gc>, i32> {
+    if procedure.downcast::<LiteClosure>(mc).is_some() {
+        return called(run_lite(Start::Call, procedure.to_bits(), args.to_bits())?);
+    }
     let coroutine = coroutines::new_coroutine(procedure.to_bits(), 0, Marks::NONE.value().to_bits());
     if coroutine == ERROR_SENTINEL {
         return Err(last_error() as i32);
@@ -130,6 +134,19 @@ fn run_code(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
     ended
 }
 
+/// Does the work of [`run_code`] in the lite tier. See [`lite::run`].
+fn run_lite(start: Start, first: u64, rest: u64) -> Result<Ended, i32> {
+    RUNNING.set(RUNNING.get() + 1);
+    let ended = lite::run(start, first, rest);
+    RUNNING.set(RUNNING.get() - 1);
+    Ok(match ended? {
+        Finished::Returned(value) => Ended::Returned(value),
+        Finished::Raised(raised) => Ended::Raised(raised),
+        Finished::Yielded(value) => Ended::Yielded(value),
+        Finished::HostYielded(value) => Ended::HostYielded(value),
+    })
+}
+
 /// Does the work of [`run_code`]: enters the code, and goes on with it after each pause.
 fn drive(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
     let entry = records::support(entry)?;
@@ -184,7 +201,12 @@ fn enter(_slot: u32, _a: u64, _b: u64) -> u64 {
 /// them, `#none` if a host call in it yielded them to the host, and `#f` if it raised the first one. The second one is then the
 /// trace of the raise, or `#f` for an error object, which holds its own.
 fn run(entry: Support, a: u64, b: u64) -> Result<u64, i32> {
-    let (how, value) = match run_code(entry, a, b)? {
+    listed(run_code(entry, a, b)?)
+}
+
+/// Returns the list of [`run`] for a run that ended as `ended`.
+fn listed(ended: Ended) -> Result<u64, i32> {
+    let (how, value) = match ended {
         Ended::Returned(value) => (Value::TRUE, value),
         Ended::Raised(raised) => return coroutines::records::listed_raise(raised),
         Ended::Yielded(value) => (Value::NIL, value),
@@ -207,6 +229,9 @@ fn report_run(made: Result<u64, i32>) -> u64 {
 pub fn run_procedure(procedure: u64, arguments: u64) -> u64 {
     let ran = crate::begin_run([procedure, arguments]).and_then(|[procedure, arguments]| {
         coroutines::check_list(arguments)?;
+        if lite::is_procedure(procedure) {
+            return listed(run_lite(Start::Call, procedure, arguments)?);
+        }
         run(Support::EnterApply, procedure, arguments)
     });
     report_run(ran)
@@ -218,6 +243,9 @@ pub fn run_procedure(procedure: u64, arguments: u64) -> u64 {
 pub fn run_coroutine(co: u64, values: u64) -> u64 {
     let ran = crate::begin_run([co, values]).and_then(|[co, values]| {
         coroutines::check_resume(co, values)?;
+        if lite::is_coroutine(co, Value::FALSE.to_bits()) {
+            return listed(run_lite(Start::Resume, co, values)?);
+        }
         run(Support::EnterResume, co, values)
     });
     report_run(ran)
@@ -229,6 +257,9 @@ pub fn run_coroutine(co: u64, values: u64) -> u64 {
 pub fn run_coroutine_error(co: u64, error: u64) -> u64 {
     let ran = crate::begin_run([co, error]).and_then(|[co, error]| {
         coroutines::check_coroutine(co)?;
+        if lite::is_coroutine(co, Value::FALSE.to_bits()) {
+            return listed(run_lite(Start::ResumeError, co, error)?);
+        }
         run(Support::EnterRaiseIn, co, error)
     });
     report_run(ran)
@@ -240,6 +271,9 @@ pub fn run_coroutine_error(co: u64, error: u64) -> u64 {
 pub fn run_close(co: u64, renew: u64) -> u64 {
     let ran = crate::begin_run([co, renew]).and_then(|[co, renew]| {
         coroutines::check_close(co, renew)?;
+        if lite::is_coroutine(co, renew) {
+            return listed(run_lite(Start::Close, co, renew)?);
+        }
         run(Support::EnterClose, co, renew)
     });
     report_run(ran)

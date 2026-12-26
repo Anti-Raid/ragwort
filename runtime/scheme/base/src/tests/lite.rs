@@ -1,0 +1,598 @@
+//! Programs on the lite tier, compared with the full tier.
+
+use ragwort::host::{CompilerOptions, Cp0Passes, Passes};
+
+use super::*;
+
+const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+
+/// Creates a runtime with a heap of `bytes` bytes whose libraries are loaded on the lite tier.
+fn lite_arena(bytes: usize) -> Repl {
+    let mut runtime = TestRuntime::new(bytes);
+    let libraries = runtime.make_libraries();
+    let mut prelude = Vec::new();
+    for (name, source) in ragwort::host::modules::MODULES {
+        match runtime.load_source_with(name, &[(name, source)], &libraries, &[], LOAD_FUEL, &LITE).expect("the library loads") {
+            Outcome::Ran { module, .. } => {
+                runtime.add_to_libraries(&libraries, name, &module);
+                prelude.push(module);
+            }
+            Outcome::Raised(raised) => panic!("{name}: {}", runtime.report(&raised)),
+            Outcome::Failed(error) => panic!("{name}: {}", runtime.problem(&error)),
+        }
+    }
+    Repl { runtime, libraries, prelude, loaded: Vec::new() }
+}
+
+/// Loads `text` as the module `name` with `options`, and returns the written value of its last form, or the first line of the report of
+/// what it raised.
+fn written(repl: &mut Repl, name: &str, text: &str, options: &CompilerOptions) -> String {
+    let implicit: Vec<&Root> = repl.prelude.iter().collect();
+    match repl.runtime.load_source_with(name, &[(name, text)], &repl.libraries, &implicit, LOAD_FUEL, options).expect("a load") {
+        Outcome::Ran { module, last, .. } => {
+            repl.runtime.add_to_libraries(&repl.libraries, name, &module);
+            repl.loaded.push(module);
+            repl.runtime.print(&last, true)
+        }
+        Outcome::Raised(raised) => repl.runtime.report(&raised).lines().next().unwrap_or_default().to_string(),
+        Outcome::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
+    }
+}
+
+/// Runs `text` on both tiers, which must agree, and returns what they wrote.
+fn on_both(text: &str) -> String {
+    let lite = written(&mut lite_arena(1 << 24), "main", text, &LITE);
+    let full = written(&mut arena(), "main", text, &CompilerOptions::DEFAULT);
+    assert_eq!(lite, full, "{text}");
+    lite
+}
+
+/// The operands are variables that the program assigns, so the optimizer cannot decide a comparison.
+#[test]
+fn a_comparison_takes_the_branch_that_the_full_tier_takes() {
+    let program = "
+        (define a 0) (define b 0)
+        (define (branches)
+          (list (if (= a b) 1 0) (if (< a b) 1 0) (if (<= a b) 1 0) (if (> a b) 1 0) (if (>= a b) 1 0) (if (eq? a b) 1 0)
+                (if (= a 2) 1 0) (if (< a 2) 1 0) (if (<= a 2) 1 0) (if (> a 2) 1 0) (if (>= a 2) 1 0) (if (eq? a 2) 1 0)
+                (if (not (< a b)) 1 0) (if (< a -32768) 1 0) (if (< a 32767) 1 0) (if (< a 32768) 1 0) (< a b) (>= a 2)))
+        (define numbers (list 0 1 2 3 -5 2.0 2.5 -0.0 +nan.0 +inf.0 1/2 32767 32768 -32768 -32769 100000000000000000000))
+        (map (lambda (x) (map (lambda (y) (set! a x) (set! b y) (branches)) numbers)) numbers)";
+    assert!(on_both(program).contains("(1 0 1 0 1 1 "));
+}
+
+#[test]
+fn a_test_of_a_pair_or_the_empty_list_takes_the_right_branch() {
+    let program = "
+        (define v 0)
+        (define (kinds) (list (if (null? v) 'null 'other) (if (pair? v) 'pair 'other) (if (not (pair? v)) 'other 'pair)))
+        (map (lambda (x) (set! v x) (kinds)) (list '() '(1) 0 #f #nil \"text\" (vector)))";
+    let expected = "((null other other) (other pair pair) (other other other) (other other other) (other other other) (other other other) \
+                    (other other other))";
+    assert_eq!(on_both(program), expected);
+}
+
+#[test]
+fn a_failed_test_can_go_on_with_the_next_round_of_a_loop() {
+    let program = "
+        (define limit 0) (set! limit 1000)
+        (define (count n sum) (if (>= n limit) sum (count (+ n 1) (+ sum n))))
+        (define (search n) (if (> (* n n) limit) n (search (+ n 1))))
+        (list (count 0 0) (search 0))";
+    assert_eq!(on_both(program), "(499500 32)");
+}
+
+#[test]
+fn a_comparison_of_something_else_names_the_procedure_that_failed() {
+    for (test, blamed) in [("(< a 1)", "<"), ("(>= 1 a)", ">="), ("(= a 1)", "="), ("(> a b)", ">"), ("(<= b a)", "<=")] {
+        let report = on_both(&format!("(define a 'x) (define b 5) (set! a 'y) (set! b 6) (if {test} 1 2)"));
+        assert!(report.starts_with(&format!("error: {blamed}: wrong type of argument")), "{report}");
+    }
+}
+
+/// Each site remembers where the last table had its key.
+#[test]
+fn a_field_site_follows_the_table_that_it_meets() {
+    let program = "
+        (define (name-of t) (table-ref t 'name 'none))
+        (define (rename! t name) (table-set! t 'name name))
+        (define first {'name 1 'id 2})
+        (define second {'id 3 'kind 4 'name 5})
+        (define bare {'id 6})
+        (define numbered (make-table))
+        (table-set! numbered 10 'ten) (table-set! numbered 'name 7)
+        (define all (list first second bare numbered))
+        (define (names) (map name-of all))
+        (define before (list (names) (names) (map (lambda (t) (list (name-of t) (name-of t) (name-of t))) all)))
+        (for-each (lambda (t) (rename! t 'a) (rename! t 'b)) all)
+        (define renamed (names))
+        (for-each (lambda (t) (table-delete! t 'name)) all)
+        (define deleted (names))
+        (for-each (lambda (t) (rename! t 'c)) all)
+        (list before renamed deleted (names) (map table-length all))";
+    let expected = "(((1 5 none 7) (1 5 none 7) ((1 1 1) (5 5 5) (none none none) (7 7 7))) (b b b b) (none none none none) (c c c c) (2 3 2 2))";
+    assert_eq!(on_both(program), expected);
+}
+
+#[test]
+fn a_frozen_table_refuses_a_write_at_a_site_that_knows_its_shape() {
+    let program = "
+        (define (rename! t name) (table-set! t 'name name))
+        (define open {'name 1})
+        (define frozen (table-freeze! {'name 2}))
+        (rename! open 3) (rename! open 4)
+        (define refused (guard (e (#t (error-object-kind e))) (rename! frozen 5) 'written))
+        (list refused (table-ref open 'name) (table-ref frozen 'name))";
+    assert_eq!(on_both(program), "(immutable 4 2)");
+}
+
+#[test]
+fn a_dot_reads_tables_and_structs_at_one_site() {
+    let program = "
+        (struct point (x y))
+        (define (x-of v) v.x)
+        (define all (list {'x 1} (point 2 3) {'y 4} {'x 5 'y 6} (point 7 8)))
+        (list (map x-of all) (map x-of all))";
+    assert_eq!(on_both(program), "((1 2 #nil 5 7) (1 2 #nil 5 7))");
+    assert_eq!(on_both("(define (x-of v) v.x) (x-of {'x 1}) (x-of 5)"), "error: dot-ref: wrong type of argument: 5 x #(#f)");
+}
+
+/// Every site first remembers that a table has no `value`. That table dies with its shape, and the shape of the site's next table, which
+/// has one, can get the same address.
+#[test]
+fn sites_that_remember_an_absent_key_forget_dead_shapes() {
+    let sites = "(lambda (t) (table-ref t 'value 'none)) ".repeat(100);
+    let program = format!("
+        (define sites (list {sites}))
+        (define next 0)
+        (define (fresh!) (set! next (+ next 1)) (string->symbol (number->string next)))
+        (define (table-without) (let ((t (make-table))) (table-set! t (fresh!) 1) (table-set! t (fresh!) 1) t))
+        (define (table-with) (let ((t (make-table))) (table-set! t (fresh!) 1) (table-set! t 'value 'found) t))
+        (define (garbage n) (if (> n 0) (begin (make-vector 100 n) (garbage (- n 1)))))
+        (define (count-wrong make expected)
+          (let loop ((left sites) (wrong 0))
+            (if (null? left) wrong (loop (cdr left) (if (eq? ((car left) (make)) expected) wrong (+ wrong 1))))))
+        (define (go n wrong)
+          (if (= n 0)
+              wrong
+              (let ((absent (count-wrong table-without 'none)))
+                (garbage 3000)
+                (let ((present (count-wrong table-with 'found)))
+                  (garbage 3000)
+                  (go (- n 1) (+ wrong absent present))))))
+        (go 20 0)");
+    assert_eq!(written(&mut lite_arena(1 << 23), "main", &program, &LITE), "0");
+}
+
+/// The tables die with their shapes, and the garbage between the rounds makes room for new shapes at the same addresses.
+#[test]
+fn a_site_forgets_a_shape_that_a_collection_freed() {
+    let program = "
+        (define (value-of t) (table-ref t 'value 'none))
+        (define (garbage n) (if (> n 0) (begin (make-vector 100 n) (garbage (- n 1)))))
+        (define (round n)
+          (let ((t (make-table)))
+            (table-set! t (string->symbol (number->string n)) 'wrong)
+            (if (even? n) (table-set! t 'value n))
+            (value-of t)
+            (value-of t)))
+        (define (go n wrong)
+          (if (= n 600)
+              wrong
+              (let ((found (round n)))
+                (garbage 200)
+                (go (+ n 1) (if (eqv? found (if (even? n) n 'none)) wrong (+ wrong 1))))))
+        (go 0 0)";
+    assert_eq!(written(&mut lite_arena(1 << 23), "main", program, &LITE), "0");
+}
+
+#[test]
+fn an_import_that_its_module_assigns_is_read_anew() {
+    let mut repl = lite_arena(1 << 24);
+    written(&mut repl, "counter", "(provide other count bump!) (define other 'other) (define count 0) (define (bump!) (set! count (+ count 1)) (set! other 'changed))", &LITE);
+    let program = "(require counter) (define before (list other count)) (bump!) (bump!) (list before other count)";
+    assert_eq!(written(&mut repl, "main", program, &LITE), "((other 0) changed 2)");
+}
+
+/// The stack grows many times and collections run while the calls are open.
+#[test]
+fn deep_calls_survive_collections_and_a_growing_stack() {
+    let program = "
+        (define (build n) (if (= n 0) '() (let ((item (vector n (number->string n)))) (cons item (build (- n 1))))))
+        (define (check items n)
+          (cond ((null? items) n)
+                ((equal? (vector-ref (car items) 1) (number->string (vector-ref (car items) 0))) (check (cdr items) (+ n 1)))
+                (else 'broken)))
+        (list (check (build 20000) 0) (check (build 20000) 0) (check (build 20000) 0))";
+    assert_eq!(written(&mut lite_arena(1 << 23), "main", program, &LITE), "(20000 20000 20000)");
+}
+
+#[test]
+fn calls_with_every_kind_of_parameters_agree() {
+    let program = "
+        (define (fixed a b) (list a b))
+        (define (rest a . more) (list a more))
+        (define clauses (case-lambda ((a) (list 'one a)) ((a b) (list 'two a b)) ((a . more) (list 'many a more))))
+        (define (attempt f . args) (guard (e (#t (error-object-kind e))) (apply f args)))
+        (list (attempt fixed 1 2) (attempt fixed 1) (attempt fixed 1 2 3) (attempt rest 1) (attempt rest 1 2 3) (attempt rest)
+              (attempt clauses 1) (attempt clauses 1 2) (attempt clauses 1 2 3) (attempt clauses) (attempt 5 1))";
+    let expected = "((1 2) arity arity (1 ()) (1 (2 3)) arity (one 1) (two 1 2) (many 1 (2 3)) arity not-procedure)";
+    assert_eq!(on_both(program), expected);
+}
+
+#[test]
+fn an_endless_loop_runs_out_of_fuel() {
+    let mut repl = lite_arena(1 << 24);
+    let implicit: Vec<&Root> = repl.prelude.iter().collect();
+    for text in ["(let loop () (loop))", "(define (f n) (f (+ n 1))) (f 0)", "(define (f n) (if (< n 0) n (f (+ n 1)))) (f 0)"] {
+        match repl.runtime.load_source_with("main", &[("main", text)], &repl.libraries, &implicit, 3_000_000, &LITE) {
+            Err(fault) => assert_eq!(fault, Fault::OutOfFuel, "{text}"),
+            Ok(_) => panic!("{text} ended"),
+        }
+    }
+}
+
+#[test]
+fn an_operation_that_lite_does_not_have_raises_when_it_runs() {
+    let mut repl = lite_arena(1 << 24);
+    assert_eq!(written(&mut repl, "one", "(define (escape) (call/cc (lambda (k) (k 1)))) 'loaded", &LITE), "loaded");
+    let caught = "(guard (e (#t (error-object-message e))) (call/cc (lambda (k) (k 1))))";
+    assert_eq!(written(&mut repl, "two", caught, &LITE), "\"call/cc is not supported by ragwort-lite\"");
+}
+
+/// Runs each of `programs` as a module of its own on both tiers, which must agree, and returns what they wrote.
+fn each_on_both(programs: &[&str]) -> Vec<String> {
+    let (mut on_lite, mut on_full) = (lite_arena(1 << 24), arena());
+    let mut results = Vec::new();
+    for (index, text) in programs.iter().enumerate() {
+        let name = format!("main{index}");
+        let lite = written(&mut on_lite, &name, text, &LITE);
+        let full = written(&mut on_full, &name, text, &CompilerOptions::DEFAULT);
+        assert_eq!(lite, full, "{text}");
+        results.push(lite);
+    }
+    results
+}
+
+#[test]
+fn coroutines_pass_any_number_of_values_both_ways() {
+    let results = each_on_both(&[
+        "(define co (make-coroutine (lambda (a b) (list a b (co/yield (+ a b)) (co/yield 'second)))))
+         (let* ((x (co/resume co 1 2)) (y (co/resume co 'to-first)) (z (co/resume co 'to-second))) (list x y z (co/status co)))",
+        "(define (iota n) (let loop ((n (- n 1)) (all '())) (if (< n 0) all (loop (- n 1) (cons n all)))))
+         (define (gives n) (apply values (iota n)))
+         (define co (make-coroutine (lambda all
+           (let loop ((got all)) (loop (call-with-values (lambda () (call-with-values (lambda () (gives (length got))) co/yield)) list))))))
+         (map (lambda (n) (call-with-values (lambda () (apply co/resume co (iota n))) list)) '(0 1 2 3 40 300 0 1))",
+        "(define (iota n) (let loop ((n (- n 1)) (all '())) (if (< n 0) all (loop (- n 1) (cons n all)))))
+         (define co (make-coroutine (lambda () (apply values (iota 100)))))
+         (call-with-values (lambda () (co/resume co)) +)",
+        "(define co (make-coroutine (lambda (x) (co/yield 1 2) (co/yield 1) 5)))
+         (list (guard (e (#t (error-object-kind e))) (+ 1 (co/resume co 0))) (co/status co)
+               (guard (e (#t (error-object-kind e))) (let-values (((a b) (co/resume co))) a)) (co/status co) (co/resume co) (co/status co))",
+        "(define co (make-coroutine (lambda () (guard (e (#t (list 'inside (error-object-kind e)))) (+ 1 (co/yield 1))))))
+         (co/resume co) (co/resume co 1 2)",
+        "(define co (make-coroutine (lambda () (values 1 2)))) (guard (e (#t (list (error-object-kind e) (co/status co)))) (+ 1 (co/resume co)))",
+        "(define co (make-coroutine (lambda () (begin (co/yield 1 2 3) (co/yield) 'end)))) (begin (co/resume co) (co/resume co 7 8 9) (co/resume co))",
+    ]);
+    assert_eq!(results[0], "(3 second (1 2 to-first to-second) dead)");
+    assert_eq!(results[3], "(value-count pending arity pending 5 dead)");
+    assert_eq!(results[4], "(inside value-count)");
+}
+
+#[test]
+fn a_coroutine_that_cannot_go_on_raises_in_its_resumer() {
+    let results = each_on_both(&[
+        "(define (kind thunk) (guard (e (#t (if (error-object? e) (error-object-kind e) e))) (thunk)))
+         (define dead (make-coroutine (lambda () 1))) (co/resume dead)
+         (define failed (make-coroutine (lambda () (raise 'boom))))
+         (define own #f) (set! own (make-coroutine (lambda () (co/resume own))))
+         (define outer #f) (define inner (make-coroutine (lambda () (co/resume outer))))
+         (set! outer (make-coroutine (lambda () (co/resume inner))))
+         (list (kind (lambda () (co/resume dead))) (kind (lambda () (co/resume failed))) (kind (lambda () (co/resume failed)))
+               (kind (lambda () (co/resume own))) (kind (lambda () (co/resume outer))) (kind (lambda () (co/resume 5)))
+               (kind (lambda () (co/yield 1))) (kind (lambda () (co/resume (co/running)))) (map co/status (list dead failed own outer inner))
+               (kind (lambda () (co/status 5))) (kind (lambda () (co/resume (make-coroutine 5) 1 2))) (kind (lambda () (co/resume (make-coroutine car)))))",
+        "(co/resume (make-coroutine (lambda () (car 5))))",
+        "(define (f n) (if (= n 0) (raise 'deep) (+ 1 (f (- n 1)))))
+         (define (nest n) (if (= n 0) (f 50) (+ 1 (co/resume (make-coroutine (lambda () (nest (- n 1))))))))
+         (guard (e (#t (list 'caught e))) (nest 200))",
+        "(define (nest n) (if (= n 0) (raise 'deep) (co/resume (make-coroutine (lambda () (guard (e ((number? e) 'no)) (nest (- n 1))))))))
+         (list (call-with-values (lambda () (co/try-resume (make-coroutine (lambda () (nest 20))))) list)
+               (call-with-values (lambda () (co/try-resume (make-coroutine (lambda (x) (values x 2 3))) 1)) list))",
+    ]);
+    assert_eq!(
+        results[0],
+        "(not-pending boom not-pending not-pending not-pending wrong-type no-coroutine not-pending (dead error error error error) wrong-type \
+         wrong-type arity)"
+    );
+    assert_eq!(results[2], "(caught deep)");
+}
+
+#[test]
+fn a_raise_enters_a_coroutine_where_it_yielded() {
+    let results = each_on_both(&[
+        "(define co (make-coroutine (lambda () (let loop ((n 0)) (loop (guard (e (#t (co/yield (list 'caught e n)) (+ n 1))) (co/yield n) n))))))
+         (list (co/resume co) (co/resume-error co 'a) (co/resume co) (co/resume co) (co/resume-error co 'b))",
+        "(define co (make-coroutine (lambda () (co/yield 1) 2))) (co/resume co)
+         (list (guard (e (#t (list 'out e))) (co/resume-error co 'x)) (co/status co))",
+        "(define ran #f) (define co (make-coroutine (lambda () (set! ran #t))))
+         (list (guard (e (#t (list 'out e))) (co/resume-error co 'x)) (co/status co) ran)",
+        "(define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+         (define co (make-coroutine (lambda () 1))) (co/resume co)
+         (list (kind (lambda () (co/resume-error co 1))) (kind (lambda () (co/resume-error 'no 1))))",
+    ]);
+    assert_eq!(results[0], "(0 (caught a 0) 1 1 (caught b 1))");
+    assert_eq!(results[1], "((out x) error)");
+    assert_eq!(results[2], "((out x) error #f)");
+}
+
+#[test]
+fn coroutines_close_and_start_again() {
+    each_on_both(&[
+        "(define (body) (co/yield 1) (co/yield 2) 3) (define co (make-coroutine body)) (co/resume co)
+         (let* ((closed (co/close co)) (status (co/status co)) (same (eq? co (co/reset co (lambda (x) (co/yield (* x 2)) 'again)))))
+           (list closed status same (co/status co) (co/resume co 21) (co/resume co) (co/status co) (co/close co)))",
+        "(define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+         (define co (make-coroutine (lambda () (kind (lambda () (co/close (co/running)))))))
+         (list (co/resume co) (kind (lambda () (co/close 5))) (kind (lambda () (co/reset co 5))) (kind (lambda () (co/close (co/running))))
+               (co/status (co/running)))",
+        "(define co (make-coroutine (lambda () 1)))
+         (let loop ((n 0) (sum 0)) (if (= n 5000) sum (begin (co/reset co (lambda (x) (co/yield x) 'never)) (loop (+ n 1) (+ sum (co/resume co n))))))",
+    ]);
+}
+
+#[test]
+fn finalizers_run_when_their_coroutine_ends() {
+    let results = each_on_both(&[
+        "(define log '()) (define (note name) (lambda args (set! log (cons (cons name args) log))))
+         (define (ended body . first) (let ((co (make-coroutine body))) (co/finally co (note 'a)) (co/finally co (note 'b)) co))
+         (define one (ended (lambda () 1))) (define many (ended (lambda () (values 1 2 3)))) (define none (ended (lambda () (values))))
+         (define failed (ended (lambda () (raise 'boom)))) (define closed (ended (lambda () 1))) (define reset (ended (lambda () (co/yield 5))))
+         (co/resume reset)
+         (let* ((one (co/resume one)) (many (call-with-values (lambda () (co/resume many)) list)) (none (call-with-values (lambda () (co/resume none)) list))
+                (failed (guard (e (#t (list 'raised e))) (co/resume failed))) (closed (co/close closed)) (same (eq? reset (co/reset reset (lambda () 'new)))))
+           (list one many none failed closed same (co/resume reset) (reverse log)))",
+        "(define log '()) (define co (make-coroutine (lambda () 'done)))
+         (co/finally co (lambda args (set! log (cons 'first log)))) (co/finally co (lambda args (raise 'finalizer)))
+         (list (guard (e (#t (list 'raised e))) (co/resume co)) log (co/status co))",
+        "(define co (make-coroutine (lambda () (values 1 2)))) (co/finally co (lambda args (apply co/yield args)))
+         (define outer (make-coroutine (lambda () (call-with-values (lambda () (co/resume co)) list))))
+         (let ((yielded (call-with-values (lambda () (co/resume outer)) list))) (list yielded (co/resume outer 'back) (co/status outer)))",
+        "(define co (make-coroutine (lambda () (raise 'body)))) (co/finally co (lambda () 'no-parameters))
+         (guard (e (#t (if (error-object? e) (error-object-kind e) e))) (co/resume co))",
+        "(define co (make-coroutine (lambda () (values 1 2)))) (co/finally co (lambda args 0))
+         (guard (e (#t (error-object-kind e))) (+ 1 (co/resume co)))",
+        "(define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk))) (define co (make-coroutine (lambda () 1)))
+         (list (kind (lambda () (co/finally co 5))) (kind (lambda () (co/finally 5 car))) (kind (lambda () (co/finally (co/running) car)))
+               (begin (co/resume co) (kind (lambda () (co/finally co car)))))",
+        "(define (iota n) (let loop ((n (- n 1)) (all '())) (if (< n 0) all (loop (- n 1) (cons n all)))))
+         (define count 0) (define co (make-coroutine (lambda () (apply values (iota 50)))))
+         (let loop ((n 0)) (if (< n 300) (begin (co/finally co (lambda all (set! count (+ count (length all))))) (loop (+ n 1)))))
+         (list (call-with-values (lambda () (co/resume co)) +) count)",
+        "(define order '()) (define (make n) (let ((co (make-coroutine (lambda () n)))) (co/finally co (lambda args (set! order (cons n order)))) co))
+         (define a (make 1)) (define b (make 2)) (co/finally a (lambda args (co/resume b))) (list (co/resume a) order)",
+    ]);
+    assert!(results[0].starts_with("(1 (1 2 3) () (raised boom) "), "{}", results[0]);
+    assert_eq!(results[1], "((raised finalizer) () dead)");
+    assert_eq!(results[2], "((finished 1 2) (1 2) dead)");
+    assert_eq!(results[7], "(1 (1 2))");
+}
+
+/// Coroutines wait with values on their stacks while others fill the heap, and some have grown stacks.
+#[test]
+fn coroutines_keep_their_values_through_collections() {
+    let program = "
+        (define (iota n) (let loop ((n (- n 1)) (all '())) (if (< n 0) all (loop (- n 1) (cons n all)))))
+        (define (walk n) (if (= n 0) (co/yield 'bottom) (let ((kept (list n (number->string n)))) (walk (- n 1)) (co/yield (car (cdr kept))))))
+        (define cos (map (lambda (n) (make-coroutine (lambda () (walk (+ n 1)) 'end))) (iota 60)))
+        (define (fill n) (if (> n 0) (begin (make-vector 200 n) (fill (- n 1)))))
+        (define (round) (map (lambda (co) (if (eq? (co/status co) 'dead) '- (co/resume co))) cos))
+        (let loop ((n 0) (all '())) (if (= n 70) all (begin (fill 2000) (loop (+ n 1) (cons (round) all)))))";
+    let result = on_both(program);
+    assert!(result.contains("bottom bottom bottom") && result.contains("\"59\""), "{result}");
+}
+
+#[test]
+fn an_endless_exchange_with_a_coroutine_runs_out_of_fuel() {
+    for body in ["(let loop () (co/yield 1) (loop))", "(let loop () (co/resume (make-coroutine (lambda () 1))) (loop))"] {
+        let mut repl = lite_arena(1 << 24);
+        let text = format!("(define co (make-coroutine (lambda () {body}))) (let loop () (co/resume co) (loop))");
+        let implicit: Vec<&Root> = repl.prelude.iter().collect();
+        let ended = repl.runtime.load_source_with("main", &[("main", &text)], &repl.libraries, &implicit, 3_000_000, &LITE);
+        assert!(matches!(ended, Err(Fault::OutOfFuel)), "{body}");
+        // The coroutines that ran are dead, and the runtime goes on.
+        assert_eq!(written(&mut repl, "after", "(co/resume (make-coroutine (lambda () (co/yield 5))))", &LITE), "5");
+    }
+}
+
+#[test]
+fn a_program_can_tell_that_it_runs_on_the_lite_tier() {
+    let text = "(list (cond-expand (ragwort-lite 'lite) (else 'full)) (if (memq 'ragwort-lite (features)) #t #f) (cond-expand (ragwort 'both)))";
+    assert_eq!(written(&mut lite_arena(1 << 24), "main", text, &LITE), "(lite #t both)");
+    assert_eq!(written(&mut arena(), "main", text, &CompilerOptions::DEFAULT), "(full #f both)");
+}
+
+/// The lite tier has no continuation marks, so the value of a parameter never changes there.
+#[test]
+fn parameterize_is_an_error_on_the_lite_tier() {
+    let mut repl = lite_arena(1 << 24);
+    let define = "(define p (make-parameter 5 (lambda (x) (* x 2))))";
+    assert_eq!(written(&mut repl, "read", &format!("{define} (p)"), &LITE), "10");
+    let used = written(&mut repl, "used", &format!("{define} (define ran #f) (guard (e (#t (list (error-object-message e) ran))) (parameterize ((p 1)) (set! ran #t)))"), &LITE);
+    assert_eq!(used, "(\"parameterize is not supported by ragwort-lite\" #f)");
+}
+
+#[test]
+fn dynamic_wind_runs_its_thunks_in_order() {
+    let results = each_on_both(&[
+        "(define log '()) (define (note x) (set! log (cons x log)))
+         (let ((got (call-with-values (lambda () (dynamic-wind (lambda () (note 'in)) (lambda () (note 'body) (values 1 2)) (lambda () (note 'out)))) list)))
+           (list got (reverse log)))",
+        "(define log '()) (define (note x) (set! log (cons x log)))
+         (let ((got (guard (e (#t (note 'guard) e)) (dynamic-wind (lambda () (note 'in)) (lambda () (raise 'x)) (lambda () (note 'out))))))
+           (list got (reverse log)))",
+        "(define log '()) (define (note x) (set! log (cons x log)))
+         (guard (e (#t (list e (reverse log)))) (dynamic-wind (lambda () (note 'in)) (lambda () (raise 'x)) (lambda () (note 'out) (raise 'y))))",
+        "(define log '()) (define (note x) (set! log (cons x log)))
+         (define co (make-coroutine (lambda () (dynamic-wind (lambda () (note 'in)) (lambda () (co/yield 1) (note 'on) 2) (lambda () (note 'out))))))
+         (let* ((a (co/resume co)) (b (co/resume co))) (list a b (reverse log)))",
+    ]);
+    assert_eq!(results[0], "((1 2) (in body out))");
+    assert_eq!(results[1], "(x (in out guard))");
+    assert_eq!(results[3], "(1 2 (in on out))");
+}
+
+/// A pause does not leave the thunk of a `dynamic-wind`. A close or a reset does, and the coroutine itself runs each `after`.
+#[test]
+fn a_closed_coroutine_runs_the_afters_that_it_waits_in() {
+    const LOG: &str = "(define log '()) (define (note x) (set! log (cons x log))) (define (noted) (reverse log))
+        (define (kind thunk) (guard (e (#t (if (error-object? e) (error-object-kind e) (list 'raised e)))) (thunk)))
+        (define (wound name thunk) (dynamic-wind (lambda () (note (list 'in name))) thunk (lambda () (note (list 'out name)))))";
+    let programs = [
+        // A yield and a resume run neither thunk. A close runs the inner `after` first, and the finalizers last.
+        "(define co (make-coroutine (lambda () (wound 'a (lambda () (wound 'b (lambda () (co/yield 1) (co/yield 2))))))))
+         (co/finally co (lambda how (note how)))
+         (let* ((one (co/resume co)) (two (co/resume co)) (before (noted)) (closed (co/close co))) (list one two before closed (noted) (co/status co)))",
+        // One that has left the thunk, or never got to it, has nothing to run.
+        "(define left (make-coroutine (lambda () (wound 'a (lambda () 1)) (co/yield 2)))) (define new (make-coroutine (lambda () (wound 'b void))))
+         (define ended (make-coroutine (lambda () (wound 'c (lambda () 3)))))
+         (co/resume left) (co/resume ended) (co/close left) (co/close new) (co/close ended) (co/close left) (noted)",
+        // The coroutine runs them, and cannot yield, close itself or get finalizers meanwhile.
+        "(define co #f)
+         (set! co (make-coroutine (lambda () (dynamic-wind void (lambda () (co/yield 1)) (lambda ()
+           (note (list (eq? co (co/running)) (co/status co) (kind (lambda () (co/yield 5))) (kind (lambda () (co/resume co))) (kind (lambda () (co/close co)))
+                       (kind (lambda () (co/finally co car))))))))))
+         (co/resume co) (co/close co) (noted)",
+        // An `after` that raises replaces the outcome, and the outer ones still run.
+        "(define co (make-coroutine (lambda () (dynamic-wind void (lambda () (dynamic-wind void (lambda () (wound 'in co/yield)) (lambda () (raise 'first))))
+           (lambda () (note 'outer) (raise 'second))))))
+         (co/finally co (lambda how (note how))) (co/resume co)
+         (let ((closed (kind (lambda () (co/close co))))) (list closed (noted) (co/status co)))",
+        "(define co (make-coroutine (lambda () (dynamic-wind void co/yield (lambda (needs one) 1))))) (co/resume co)
+         (let ((closed (kind (lambda () (co/close co))))) (list closed (co/status co)))",
+        // A guard in the body is not there any more.
+        "(define co (make-coroutine (lambda () (guard (e (#t (note 'caught))) (dynamic-wind void co/yield (lambda () (raise 'x))))))) (co/resume co)
+         (list (kind (lambda () (co/close co))) (noted))",
+        // A reset does the same, also when it raises.
+        "(define (body) (wound 'a (lambda () (co/yield 1)))) (define co (make-coroutine body)) (co/resume co)
+         (let* ((same (eq? co (co/reset co (lambda (x) (wound 'new (lambda () (co/yield x))) 'end)))) (got (co/resume co 7))) (list same got (co/resume co) (noted)))",
+        "(define co (make-coroutine (lambda () (dynamic-wind void co/yield (lambda () (raise 'x)))))) (co/finally co (lambda how (note how))) (co/resume co)
+         (let ((reset (kind (lambda () (co/reset co (lambda () 'fresh)))))) (list reset (co/status co) (co/resume co) (noted)))",
+        // An `after` can use other coroutines, close them too, and return any number of values.
+        "(define (make name) (let ((co (make-coroutine (lambda () (wound name (lambda () (co/yield 1))))))) (co/finally co (lambda how (note (cons name how)))) (co/resume co) co))
+         (define one (make 1)) (define two (make 2))
+         (define co (make-coroutine (lambda () (dynamic-wind void co/yield (lambda () (co/close one) (note (co/status one)) (co/close two) (values 1 2 3))))))
+         (co/resume co) (co/close co) (noted)",
+        // A coroutine that another one resumed is paused, not left. Nothing runs in it until it is closed itself.
+        "(define inner (make-coroutine (lambda () (wound 'inner (lambda () (co/yield 1))))))
+         (define outer (make-coroutine (lambda () (wound 'outer (lambda () (co/resume inner) (co/yield 2))))))
+         (co/resume outer) (co/close outer) (let ((so-far (noted))) (co/close inner) (list so-far (noted)))",
+        // A raise from outside enters the thunk, so it leaves it as any raise does, once.
+        "(define co (make-coroutine (lambda () (wound 'a (lambda () (co/yield 1)))))) (co/resume co)
+         (let ((raised (kind (lambda () (co/resume-error co 'late))))) (co/close co) (list raised (noted)))",
+        // Many of them, with collections and stacks that grow on both sides.
+        "(define count 0) (define (deep n) (if (= n 0) (co/yield 'deep) (dynamic-wind void (lambda () (deep (- n 1))) (lambda () (set! count (+ count (length (vector->list (make-vector 50 n)))))))))
+         (define (closes n) (if (= n 0) 0 (let ((co (make-coroutine (lambda () (deep 200))))) (co/resume co) (co/close co) (+ 1 (closes (- n 1))))))
+         (list (closes 60) count)",
+        // What an `after` raises is kept while the coroutine gets its new body.
+        "(define (fresh n) (list n (list n) (number->string n))) (define co (make-coroutine (lambda () (dynamic-wind void co/yield (lambda () (raise (fresh 0)))))))
+         (co/resume co)
+         (let loop ((n 1) (right 0))
+           (if (= n 2000) right
+             (let ((raised (guard (e (#t e)) (co/reset co (lambda () (dynamic-wind void co/yield (lambda () (raise (fresh n)))))))))
+               (co/resume co)
+               (loop (+ n 1) (if (equal? raised (fresh (- n 1))) (+ right 1) right)))))",
+    ];
+    let programs: Vec<String> = programs.iter().map(|program| format!("{LOG} {program}")).collect();
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    let results = each_on_both(&programs);
+    assert_eq!(results[0], "(1 2 ((in a) (in b)) #<void> ((in a) (in b) (out b) (out a) (cancelled)) dead)");
+    assert_eq!(results[2], "((#t running not-pending not-pending not-pending not-pending))");
+    assert_eq!(results[3], "((raised second) ((in in) (out in) outer (error second)) error)");
+    assert_eq!(results[11], "(60 600000)");
+    assert_eq!(results[12], "1999");
+}
+
+/// `winders` and the operations around it are the same on both tiers, but only `dynamic-wind` makes a raise run them in lite.
+#[test]
+fn winders_are_checked_and_belong_to_their_coroutine() {
+    let results = each_on_both(&[
+        "(define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+         (define winder (rg/intr make-winder void void))
+         (list (kind (lambda () (rg/intr set-winders! 5))) (kind (lambda () (rg/intr set-winders! (list 1)))) (kind (lambda () (rg/intr set-winders! (cons winder 5)))) (rg/intr winders))",
+        "(define (depth) (length (rg/intr winders))) (define co (make-coroutine (lambda () (dynamic-wind void (lambda () (co/yield (depth))) void) (depth))))
+         (dynamic-wind void (lambda () (let* ((first (co/resume co)) (outside (depth)) (last (co/resume co))) (list first outside last))) void)",
+        // A raise leaves the thunk before `after` runs.
+        "(define (depth) (length (rg/intr winders))) (define during #f)
+         (guard (e (#t 'caught)) (dynamic-wind void (lambda () (raise 'x)) (lambda () (set! during (depth))))) (list during (depth))",
+    ]);
+    assert_eq!(results, ["(wrong-type wrong-type wrong-type ())", "(1 1 0)", "(0 0)"]);
+}
+
+/// A statement and a binding that nothing reads take any number of values.
+#[test]
+fn values_that_nothing_reads_are_dropped() {
+    let results = each_on_both(&[
+        "(define (none) (values)) (define (two) (values 1 2)) (define later #f) (set! later (lambda () (values 1 2 3)))
+         (define (f) (none) (two) (later) (values) (values 1 2) (apply later '()) (let ((unused (two))) (begin (later) 5))) (f)",
+        "(define (two) (values 1 2)) (define (f) (let ((x (two))) (lambda () x))) (guard (e (#t (error-object-kind e))) (f))",
+        "(define two #f) (set! two (lambda () (values 1 2))) (guard (e (#t (error-object-kind e))) (let-values (((a) (two))) a))",
+    ]);
+    assert_eq!(results, ["5", "value-count", "arity"]);
+}
+
+/// A coroutine starts with a small segment. Here it is the resumer that gets more values than that has room for.
+#[test]
+fn a_coroutine_can_get_many_values_from_another_one() {
+    let results = each_on_both(&["
+        (define many (let loop ((i 0) (all '())) (if (= i 400) all (loop (+ i 1) (cons (cons i 'x) all)))))
+        (define (gets kept)
+          (define inner (make-coroutine (lambda () (apply co/yield many) (apply values many))))
+          (let* ((yielded (call-with-values (lambda () (co/resume inner)) list)) (returned (call-with-values (lambda () (co/resume inner)) list)))
+            (list kept (equal? yielded many) (equal? returned many))))
+        (co/resume (make-coroutine gets) \"kept\")"]);
+    assert_eq!(results, ["(\"kept\" #t #t)"]);
+}
+
+/// The optimizer removes some forms that the emitter must still know.
+#[test]
+fn programs_run_the_same_without_the_optimizer() {
+    let plain = CompilerOptions { passes: Passes::empty(), cp0: Cp0Passes::empty(), ..LITE };
+    let mut repl = lite_arena(1 << 24);
+    for (index, (program, expected)) in [
+        ("(define (f) (let ((x 1)) (set! x 2) 3)) (f)", "3"),
+        ("(define (f y) (let ((x 1) (z y)) (set! x (list z y)) (set! z 5) y)) (f 'a)", "a"),
+        ("(define (f) (let ((n 0)) (lambda () (set! n (+ n 1)) n))) (define g (f)) (g) (list (g) ((f)))", "(2 1)"),
+        ("(define (two) (values 1 2)) (define (f) (two) (let-values (((a b) (two)) (all (two))) (list a b all))) (f)", "(1 2 (1 2))"),
+        ("(define (f n) (let loop ((i 0) (all '())) (if (= i n) all (loop (+ i 1) (cons (lambda () i) all))))) (map (lambda (g) (g)) (f 4))", "(3 2 1 0)"),
+        ("(define (f x) (case x ((1 2) 'low) ((a) 'letter) (else (guard (e (#t (list 'caught e))) (raise x))))) (map f '(1 a z))", "(low letter (caught z))"),
+        ("(define (even n) (if (= n 0) #t (odd (- n 1)))) (define (odd n) (if (= n 0) #f (even (- n 1)))) (even 50001)", "#f"),
+        ("(define co (make-coroutine (lambda (a) (let ((b (co/yield a))) (co/yield (+ a b)) 'end)))) (list (co/resume co 1) (co/resume co 5) (co/resume co))", "(1 6 end)"),
+    ].into_iter().enumerate() {
+        assert_eq!(written(&mut repl, &format!("plain{index}"), program, &plain), expected, "{program}");
+    }
+}
+
+/// Sums and differences with a small constant have operations of their own.
+#[test]
+fn small_constants_are_added_and_subtracted_as_written() {
+    let results = each_on_both(&[
+        "(define (each x) (list (+ x 0) (- x 0) (- 0 x) (- x 1) (+ -1 x) (+ x 127) (- x 128) (- x -128) (- x -129)))
+         (define all #f) (set! all (list 5 -0.0 0.0 1.5 4611686018427387903 -4611686018427387904 1/3)) (map each all)",
+        "(define (f x) (guard (e (#t (list (error-object-message e) (error-object-irritants e)))) (- x 1))) (list (f 5) (f 'a))",
+    ]);
+    assert!(results[1].contains("(a 1)"), "{results:?}");
+}
+
+/// A frame has 256 registers. Statements need none of their own, and what one leaves behind is not kept.
+#[test]
+fn a_body_can_have_any_number_of_statements() {
+    let calls = "(note 1) ".repeat(1000);
+    let sums = "(set! sum (+ big 1)) ".repeat(60);
+    let results = each_on_both(&[
+        &format!("(define all 0) (define (note n) (set! all (+ all n))) (define (f) {calls} all) (f)"),
+        &format!("(define big (expt 2 4194304)) (define sum 0) (define (f) {sums} (> sum big)) (f)"),
+    ]);
+    assert_eq!(results, ["1000", "#t"]);
+}

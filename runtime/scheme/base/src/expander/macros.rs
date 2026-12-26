@@ -10,7 +10,7 @@
 use std::fmt;
 
 use ragwort_compiler::front::{CompileError, Core};
-use ragwort_compiler::{Called, Compiler};
+use ragwort_compiler::Called;
 use ragwort_common_types::gc::{OutOfMemory, Value};
 use ragwort_common_types::pair::Pair;
 use ragwort_common_types::syntax::{Syntax, SyntaxSpan};
@@ -36,7 +36,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// defines. Stores the resulting transformer in `macros` and returns its index.
     pub fn made_transformer(&mut self, core: &Core<'gc>, expr: Stx, at: Stx) -> Result<u32, ExpandError> {
         let transformer = self.run_core(core, expr, at)?;
-        if !Compiler::is_transformer(self.mc, transformer) {
+        if !self.module.compiler().is_transformer(self.mc, transformer) {
             return Err(self.error(ExpandErrorKind::Transformer, at));
         }
         let macro_index = u32::try_from(self.macros.len()).map_err(|_| self.error(ExpandErrorKind::Transformer, at))?;

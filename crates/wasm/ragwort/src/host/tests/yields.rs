@@ -1,6 +1,6 @@
 //! Host functions that yield, to whoever resumed the coroutine or to the host.
 
-use crate::host::Root;
+use crate::host::{CompilerOptions, Root};
 use crate::host::support::Outcome;
 
 use super::nested::nested;
@@ -49,14 +49,20 @@ fn yields(functions: &mut HostFunctions) {
 }
 
 /// A runtime with a coroutine that the host runs programs on, each call with a `Host` of its own.
-struct Waits {
-    loader: Loader,
+pub struct Waits {
+    pub loader: Loader,
     co: Root,
 }
 
 impl Waits {
     fn new() -> Self {
+        Self::with(CompilerOptions::DEFAULT)
+    }
+
+    /// Returns a runtime whose libraries and programs are compiled with `options`.
+    pub fn with(options: CompilerOptions) -> Self {
         let mut loader = Loader::over(start(HEAP, &[yields, nested, more]).expect("the runtime starts"));
+        loader.options = options;
         loader.add_scheme();
         let co = {
             loader.runtime.host().unwrap().new_coroutine().unwrap()
@@ -65,7 +71,7 @@ impl Waits {
     }
 
     /// Loads `body` with Scheme's libraries on the coroutine, and returns how that ended.
-    fn load(&mut self, body: &str) -> String {
+    pub fn load(&mut self, body: &str) -> String {
         let source = format!("(require scheme) {body}");
         let ended = match self.loader.load_on("main", &[("main", &source)], &[], &self.co, FUEL).expect("the load runs") {
             Outcome::Ran { last, .. } => ("ran", last),
@@ -78,7 +84,7 @@ impl Waits {
     }
 
     /// Goes on with the coroutine, whose call returns the values that `values` returns.
-    fn resume(&mut self, values: &str) -> String {
+    pub fn resume(&mut self, values: &str) -> String {
         let list = self.loader.last(&format!("(require scheme) (call-with-values (lambda () {values}) list)"));
         let resumed = {
             let mut host = self.loader.runtime.host().unwrap();
@@ -92,7 +98,7 @@ impl Waits {
     }
 
     /// Goes on with the coroutine by raising the value of `error`.
-    fn resume_error(&mut self, error: &str) -> String {
+    pub fn resume_error(&mut self, error: &str) -> String {
         let error = self.loader.last(&format!("(require scheme) {error}"));
         let resumed = {
             let mut host = self.loader.runtime.host().unwrap();
@@ -116,7 +122,7 @@ impl Waits {
         format!("{how} {}", self.loader.print(&value, PrintMode::Write))
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         assert!(!self.reset_raises());
     }
 
@@ -331,7 +337,7 @@ fn a_reset_ends_the_whole_chain() {
 
 /// `(chain outer middle inner)` runs three coroutines, one inside the other, and the innermost asks the host. Each has a finalizer and an
 /// `after`, which calls the procedure given for it. `states` has their states at the end.
-const CHAIN: &str = "(require scheme) (provide note! seen kind chain states made)
+pub const CHAIN: &str = "(require scheme) (provide note! seen kind chain states made)
     (define all '()) (define (note! x) (set! all (cons x all))) (define (seen) (reverse all))
     (define (kind thunk) (guard (e (#t (if (error-object? e) (error-object-kind e) (list 'raised e)))) (thunk)))
     (define made '())
@@ -348,7 +354,7 @@ const CHAIN: &str = "(require scheme) (provide note! seen kind chain states made
 
 /// Asks the host inside three coroutines, and resets the one that the host runs. Returns whether that raised, and what the coroutines
 /// did after they started.
-fn unwound(mut waits: Waits, afters: &str) -> (bool, String) {
+pub fn unwound(mut waits: Waits, afters: &str) -> (bool, String) {
     waits.loader.add("chained", CHAIN);
     assert_eq!(waits.load(&format!("(require chained) (chain {afters})")), "asked (1)");
     let raised = waits.reset_raises();

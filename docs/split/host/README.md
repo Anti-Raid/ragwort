@@ -31,7 +31,7 @@ If you have ever embedded Lua, Luau, or Python, Ragwort will feel familiar, with
    If you keep a value in either place, the GC will neither free it nor leave you with a stale pointer — just re-read the 64-bit word from that slot after any call that might move objects.
 
 5. **The runtime compiles Scheme for you, and asks your host to link the resulting Wasm.**
-   `gc_load_module` parses, macro-expands, and compiles Scheme source into WebAssembly bytes right inside `ragwort_wasm_gc.wasm`. Because a Wasm module cannot instantiate other Wasm modules by itself, `ragwort_wasm_gc.wasm` imports a single host function — `ragwort.host_link` — to ask your host to instantiate them. Running them is the runtime's job.
+   `gc_load_module` parses, macro-expands, and compiles Scheme source into WebAssembly bytes right inside `ragwort_wasm_gc.wasm`. Because a Wasm module cannot instantiate other Wasm modules by itself, `ragwort_wasm_gc.wasm` imports a host function — `ragwort.host_link` — to ask your host to instantiate them. Running them is the runtime's job.
 
 ---
 
@@ -39,7 +39,7 @@ If you have ever embedded Lua, Luau, or Python, Ragwort will feel familiar, with
 
 A typical embedding session looks like this:
 
-1. **Instantiate** `ragwort_wasm_gc.wasm`, providing the single required import `ragwort.host_link`.
+1. **Instantiate** `ragwort_wasm_gc.wasm`, providing the two required imports `ragwort.host_link` and `ragwort.host_call`.
 2. **Verify compatibility** by comparing `gc_layout_stamp()` against the stamp in `assets/ragwort_wasm_gc.layout.json` that your host was built with.
 3. **Initialize** the heap with `gc_init(limit_bytes, initial_root_slots)`.
 4. **Instantiate the support module** (tiny helper Wasm bytes embedded inside the runtime at `gc_support_module()`) into the function table that the runtime exports, and call its `init` function.

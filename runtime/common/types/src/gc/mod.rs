@@ -1796,6 +1796,10 @@ const MIN_THRESHOLD: usize = 64 << 10;
 const MIN_NURSERY: usize = 256 << 10;
 
 impl Meta {
+    fn hint_changes(&self) -> u64 {
+        self.evacuations.get().wrapping_add(self.hint_deaths.get())
+    }
+
     fn set_phase(&self, phase: Phase) {
         self.phase.set(phase);
         self.marking.set(u64::from(phase == Phase::Marking));
@@ -2354,7 +2358,7 @@ impl Arena {
     /// and every interned symbol by the intern table. So a collection that frees such an object clears at least one of those
     /// weak references, which this counts.
     pub fn hint_changes(&self) -> u64 {
-        self.meta.evacuations.get().wrapping_add(self.meta.hint_deaths.get())
+        self.meta.hint_changes()
     }
 
     /// Charges `bytes` kept outside the arena for as long as the arena lives, such as the cells of compiled code. Fails as an
@@ -2829,6 +2833,12 @@ impl<'gc> Mutation<'gc> {
     pub fn frozen_owning<T: Any>(&self, value: T, bytes: usize) -> Result<FrozenRef<'gc, T>, OutOfMemory> {
         let meta = self.heap.m;
         meta.frozen.alloc(&meta.budget, false, value, bytes).map(FrozenRef::new)
+    }
+
+    /// Returns [`Arena::hint_changes`].
+    #[inline]
+    pub fn hint_changes(&self) -> u64 {
+        self.heap.m.hint_changes()
     }
 
     /// Records that an allocation failed and returns `OutOfMemory` (e.g. on size overflow).

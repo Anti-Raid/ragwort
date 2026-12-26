@@ -430,6 +430,7 @@ impl Linked {
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
         linker.func_wrap("ragwort", "host_link", link_program).expect("the import is defined");
+        linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import is defined");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
         let hinted = runtime.get_func(&mut store, "gc_table_get_hinted").expect("gc_table_get_hinted");

@@ -11,6 +11,8 @@ use crate::host::{PrintMode, Resumed};
 
 use super::*;
 
+#[path = "lite.rs"]
+mod lite;
 #[path = "nested.rs"]
 mod nested;
 #[path = "yields.rs"]

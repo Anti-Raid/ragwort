@@ -7,6 +7,7 @@
 mod intrinsics;
 mod named;
 mod objects;
+mod packed;
 
 use syn::{Attribute, Error};
 
@@ -58,6 +59,12 @@ pub fn object_group(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro_derive(Named, attributes(name, data))]
 pub fn named(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     named::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Implements `ragwort_common_core::packed::Packed` for an enum, which stores it in 32 bits. See the docs of that module.
+#[proc_macro_derive(Packed)]
+pub fn packed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    packed::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 /// Implements `ragwort_common_core::Group` for an enum of operations. See the docs of that trait for the syntax and the

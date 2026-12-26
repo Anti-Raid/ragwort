@@ -18,7 +18,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | `ragwort.host_link` | `(program: i64, module: i64) -> i32` | `ragwort_wasm_gc.wasm` | Links a compiled form and returns the table slot of its main function. Always required to instantiate the runtime. |
 | `env.table` | `Table(funcref)` | Support & compiled modules | The function table that the runtime exports as `__indirect_function_table`. |
 | `env.table_base` | `Global(i32, immutable)` | Support & compiled modules | Starting slot index in `env.table` for that module's functions. |
-| `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | Compiled modules | General stack-based host function call handler. |
+| `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | `ragwort_wasm_gc.wasm` & compiled modules | General stack-based host function call handler. Always required to instantiate the runtime, which calls it for `ragwort-lite`. |
 | `ragwort.host` / `<name>` | `(a1: i64, ..., an: i64) -> (i32, i64)` | Compiled modules | Fast typed import for a declared host function of fixed arity `n <= 8`. |
 
 ---

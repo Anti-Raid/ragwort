@@ -7,7 +7,8 @@ use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_wasm_layout::objects::{WasmCaseClosure, WasmClosure, WasmContinuation};
 
 use crate::front::{CompileError, Compiled, Lowered, ir, module};
-use crate::passes::{CompilerOptions, Pipeline};
+use crate::lite::LiteCompiler;
+use crate::passes::{CompilerOptions, Pipeline, Prim};
 use crate::wasm::codegen::{Builder, ProgramValue, code_cell, compile_form, fill_code_cell};
 
 /// The most bytes of code that the open module of a load holds outside the arena. Past them, the module is finished and the
@@ -32,6 +33,77 @@ pub trait RuntimeAccess {
     fn program_of<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>>;
 }
 
+/// The compiler of a load, with the back end that makes and runs its code.
+// A load makes one, so the size of the larger variant does not matter.
+#[allow(clippy::large_enum_variant)]
+pub enum Compiler<'r> {
+    Wasm(WasmCompiler<'r>),
+    Lite(LiteCompiler<'r>),
+}
+
+impl Compiler<'_> {
+    /// Compiles `form` with lowering metadata `names` and optional module context `unit`.
+    pub(crate) fn compile<'id, 'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        form: Lowered<'id, 'gc>,
+        names: &mut ir::Origins<'gc>,
+        unit: Option<&module::Unit<'_, 'gc>>,
+    ) -> Result<Compiled<'gc>, CompileError> {
+        match self {
+            Compiler::Wasm(compiler) => compiler.compile(mc, form, names, unit),
+            Compiler::Lite(compiler) => compiler.compile(mc, form, names, unit),
+        }
+    }
+
+    /// Runs `procedure` with `args` to completion: a macro transformer, or the thunk of a form that this compiler compiled. Takes
+    /// what it used from `fuel`.
+    pub fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
+        match self {
+            Compiler::Wasm(compiler) => compiler.run(mc, procedure, args, fuel),
+            Compiler::Lite(compiler) => compiler.run(mc, procedure, args, fuel),
+        }
+    }
+
+    /// Returns whether `value` is a procedure that the expander may call as a macro transformer. A procedure of another back end is
+    /// not, since no back end runs the code of another.
+    pub fn is_transformer<'gc>(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
+        match self {
+            Compiler::Wasm(_) => WasmCompiler::is_transformer(mc, value),
+            Compiler::Lite(_) => LiteCompiler::is_transformer(mc, value),
+        }
+    }
+
+    /// Returns whether the back end has the primitive `prim`. The expander makes a call of another one raise an error.
+    pub fn supports(&self, prim: Prim) -> bool {
+        match self {
+            Compiler::Wasm(_) => true,
+            Compiler::Lite(_) => LiteCompiler::supports(prim),
+        }
+    }
+
+    /// Returns whether this is the lite tier.
+    pub fn is_lite(&self) -> bool {
+        matches!(self, Compiler::Lite(_))
+    }
+
+    /// Makes the code of every form that this compiler compiled ready to run.
+    pub fn finish(&self, mc: &Mutation<'_>) -> Result<(), CompileError> {
+        match self {
+            Compiler::Wasm(compiler) => compiler.finish(mc),
+            Compiler::Lite(_) => Ok(()),
+        }
+    }
+
+    /// Refunds what the compiler still has charged, for a load that ends without finishing.
+    pub fn release(&self, mc: &Mutation<'_>) {
+        match self {
+            Compiler::Wasm(compiler) => compiler.release(mc),
+            Compiler::Lite(_) => {}
+        }
+    }
+}
+
 /// Compiles forms into live [`ProgramValue`]s in the runtime's own arena, and runs compile-time expressions and macro
 /// transformers through the runtime.
 ///
@@ -39,20 +111,20 @@ pub trait RuntimeAccess {
 /// of code or it has no room for a form's imports: then the module is finished and the next form starts a new one. So the runtime forms of a load share
 /// a few modules, while compile-time code, which runs as soon as it is compiled, finishes the module it is in. See
 /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
-pub struct Compiler<'r> {
+pub struct WasmCompiler<'r> {
     runtime: &'r dyn RuntimeAccess,
     open: RefCell<OpenModule>,
     options: CompilerOptions,
 }
 
-impl<'r> Compiler<'r> {
+impl<'r> WasmCompiler<'r> {
     /// Returns a compiler with no open module, which compiles with `options`.
     pub fn new(runtime: &'r dyn RuntimeAccess, options: CompilerOptions) -> Self {
-        Compiler { runtime, open: RefCell::new(OpenModule { builder: Builder::new(), cell: None, charged: 0 }), options }
+        WasmCompiler { runtime, open: RefCell::new(OpenModule { builder: Builder::new(), cell: None, charged: 0 }), options }
     }
 
     /// Compiles `form` with lowering metadata `names` and optional module context `unit`, as the next form of the open module.
-    pub(crate) fn compile<'id, 'gc>(
+    fn compile<'id, 'gc>(
         &self,
         mc: &Mutation<'gc>,
         form: Lowered<'id, 'gc>,
@@ -71,7 +143,7 @@ impl<'r> Compiler<'r> {
 
     /// Runs `procedure` with `args` to completion: a macro transformer, or the thunk of a form that this compiler compiled, whose
     /// module it finishes first. Takes what it used from `fuel`.
-    pub fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
+    fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
         if ProgramValue::of(mc, procedure).is_some_and(|program| program.bytes(mc).is_none()) {
             self.finish(mc).map_err(|_| Fault::OutOfMemory)?;
         }
@@ -79,19 +151,19 @@ impl<'r> Compiler<'r> {
     }
 
     /// Returns whether `value` is a procedure that the expander may call as a macro transformer.
-    pub fn is_transformer<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
+    fn is_transformer<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
         value.downcast::<WasmClosure>(mc).is_some()
             || value.downcast::<WasmCaseClosure>(mc).is_some()
             || value.downcast::<WasmContinuation>(mc).is_some()
     }
 
     /// Finishes the open module, if it has forms, so every program value that this compiler made has its bytes.
-    pub fn finish(&self, mc: &Mutation<'_>) -> Result<(), CompileError> {
+    fn finish(&self, mc: &Mutation<'_>) -> Result<(), CompileError> {
         self.open.borrow_mut().finish(mc)
     }
 
     /// Refunds what the open module still has charged, for a load that ends without finishing it.
-    pub fn release(&self, mc: &Mutation<'_>) {
+    fn release(&self, mc: &Mutation<'_>) {
         self.open.borrow_mut().refund(mc);
     }
 }

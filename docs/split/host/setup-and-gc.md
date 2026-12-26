@@ -49,13 +49,14 @@ Any call into a runtime export may grow `memory`. In JavaScript, growing a `WebA
 
 ## 3. Initialization and the Layout Stamp
 
-### Required Import
+### Required Imports
 
-`ragwort_wasm_gc.wasm` has **one** import:
+`ragwort_wasm_gc.wasm` has **two** imports:
 
 - `ragwort.host_link(program: i64, module: i64) -> i32`
+- `ragwort.host_call(index: i32, base: i32, count: i32) -> i32`
 
-You must supply this import when instantiating the module, even if you never intend to run compiled Scheme code (otherwise instantiation will fail). See [Loading, Running & Coroutines](loading-and-coroutines.md#3-implementing-ragworthost_link) for how to implement it.
+You must supply both when instantiating the module, even if you never intend to run Scheme code (otherwise instantiation will fail). See [Loading, Running & Coroutines](loading-and-coroutines.md#3-implementing-ragworthost_link) for how to implement `host_link`. `host_call` is the same function that you give to compiled modules; see [Host Functions & Externals](host-functions-and-externals.md).
 
 ### Startup Sequence
 

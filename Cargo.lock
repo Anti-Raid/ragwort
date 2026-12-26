@@ -648,6 +648,7 @@ name = "ragwort-common-core"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "ragwort-common-derive",
  "ragwort-common-types",
 ]
 

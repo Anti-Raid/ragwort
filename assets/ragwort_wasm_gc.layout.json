@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x693d21b835909870",
+  "stamp": "0xf21b24d27b880c12",
   "objects": {
     "pair": {
       "number": 15,
@@ -437,6 +437,7 @@
   "host_flag.discard": { "type": "u32", "value": 1 },
   "host_flag.reorder": { "type": "u32", "value": 2 },
   "compiler_options.abort_trials": { "type": "u32", "value": 1 },
+  "compiler_options.lite": { "type": "u32", "value": 2 },
   "compiler_options.no_limit": { "type": "u32", "value": 4294967295 },
   "passes.cp0": { "type": "u32", "value": 1 },
   "passes.escapes": { "type": "u32", "value": 2 },
@@ -577,7 +578,7 @@
   "kind_of_class.char": { "type": "u8", "value": 10 },
   "kind_of_class.inline_string": { "type": "u8", "value": 1 },
   "kind_of_class.cursor": { "type": "u8", "value": 21 },
-  "kind_types": { "type": "u16", "value": 56 },
+  "kind_types": { "type": "u16", "value": 58 },
   "kind_of_type.0": { "type": "u8", "value": 0 },
   "kind_of_type.1": { "type": "u8", "value": 27 },
   "kind_of_type.2": { "type": "u8", "value": 27 },
@@ -635,6 +636,8 @@
   "kind_of_type.54": { "type": "u8", "value": 18 },
   "kind_of_type.55": { "type": "u8", "value": 27 },
   "kind_of_type.56": { "type": "u8", "value": 27 },
+  "kind_of_type.57": { "type": "u8", "value": 8 },
+  "kind_of_type.58": { "type": "u8", "value": 27 },
   "kind_constants": { "type": "u32", "value": 32 },
   "kind_of_constant.0": { "type": "u8", "value": 5 },
   "kind_of_constant.1": { "type": "u8", "value": 5 },

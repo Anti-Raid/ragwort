@@ -57,7 +57,7 @@ const COPIED: usize = 32;
 const MAX_RUN: usize = 2048;
 
 /// What [`raise_fault`] raises for code `-1`: the fault of the last [`call_target`] or [`apply_target`] that refused.
-const REFUSED_FAULT: i32 = -1;
+pub(super) const REFUSED_FAULT: i32 = -1;
 
 /// What [`call_target`] returns for a call that goes through the support module's `Apply`, with its arguments in a list.
 const THROUGH_APPLY: i32 = -3;
@@ -585,15 +585,15 @@ impl<'gc> Landing<'gc> {
 
 /// One element of a winder chain: either a [`WasmWinder`] or a Scheme pair `(winder . parent)` built by `dynamic-wind`.
 #[derive(Clone, Copy)]
-struct WinderNode<'gc> {
+pub(super) struct WinderNode<'gc> {
     node: Value<'gc>,
     before: Value<'gc>,
-    after: Value<'gc>,
-    parent: Value<'gc>,
+    pub(super) after: Value<'gc>,
+    pub(super) parent: Value<'gc>,
 }
 
 /// Decodes `at` as a winder chain element: either a [`WasmWinder`] or a Scheme pair `(WasmWinder . parent)` built by `dynamic-wind`.
-fn winder_node<'gc>(mc: &Mutation<'gc>, at: Value<'gc>) -> Option<WinderNode<'gc>> {
+pub(super) fn winder_node<'gc>(mc: &Mutation<'gc>, at: Value<'gc>) -> Option<WinderNode<'gc>> {
     if let Some(w) = at.downcast::<WasmWinder>(mc) {
         return Some(WinderNode { node: at, before: w.before(mc), after: w.after(mc), parent: w.parent(mc) });
     }
@@ -617,7 +617,7 @@ fn fault_condition<'gc>(mc: &Mutation<'gc>, fault: Fault) -> Result<Value<'gc>, 
 }
 
 /// Makes an error object for `fault` that blames `operation`, given `irritants`.
-fn blamed_condition<'gc>(mc: &Mutation<'gc>, fault: Fault, operation: Option<Operation>, irritants: Value<'gc>) -> Result<Value<'gc>, i32> {
+pub(crate) fn blamed_condition<'gc>(mc: &Mutation<'gc>, fault: Fault, operation: Option<Operation>, irritants: Value<'gc>) -> Result<Value<'gc>, i32> {
     note_allocated(MADE);
     let failure = mc.frozen(Failure { fault, operation }).map_err(code)?;
     let made = Condition::new(mc, failure, Value::VOID, irritants, Value::FALSE).map_err(code)?;
@@ -634,7 +634,7 @@ fn names_operation<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
 
 /// Makes the error object that [`raise_fault`] raises for `code`, with the operation and the values that the fault came
 /// from when the runtime knows them: an intrinsic's own arguments, or the procedure and the count of a refused call.
-fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value<'gc>, i32> {
+pub(crate) fn code_condition<'gc>(mc: &Mutation<'gc>, code: i32) -> Result<Value<'gc>, i32> {
     let fault = fault_of(code)?;
     if code == REFUSED_FAULT {
         let pairs = Pairs::new(mc);
@@ -1192,7 +1192,7 @@ impl Stacks {
 
     /// Validates that `winders` is a proper winder chain (accepting both `WasmWinder` and Scheme lists of `Winder`s) and
     /// installs it as the running program's winders.
-    fn set_winders<'gc>(&self, mc: &Mutation<'gc>, winders: Value<'gc>) -> Result<i32, i32> {
+    pub(super) fn set_winders<'gc>(&self, mc: &Mutation<'gc>, winders: Value<'gc>) -> Result<i32, i32> {
         let current = Value::from_bits(self.window.winders.get());
         if winders == Value::NULL || winders == current {
             self.window.winders.set(winders.to_bits());
@@ -1874,7 +1874,7 @@ pub(crate) fn listed_run(how: Value<'_>, value: u64) -> Result<u64, i32> {
 impl Stacks {
     /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on a new segment. It starts with the inherited marks of
     /// the running program, which is the one that resets it.
-    fn reset_coroutine_body<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<(), i32> {
+    pub(super) fn reset_coroutine_body<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<(), i32> {
         let segment = Self::start_segment(mc, DEFAULT_SLOTS)?;
         crate::note_allocated(DEFAULT_SLOTS as usize * SLOT);
         let marks = Marks::from_bits(self.window.marks.get()).inherited(mc)?;
@@ -1947,12 +1947,7 @@ impl Stacks {
                     self.reset_coroutine_body(mc, co, renew)?;
                 } else {
                     co.set_proc(mc, Value::FALSE);
-                    co.set_top(mc, 0);
-                    co.set_frame(mc, 0);
-                    co.set_winders(mc, Value::NULL);
-                    co.set_marks(mc, Value::NULL);
-                    co.set_state(mc, CORO_DEAD);
-                    self.drop_segment(mc, co);
+                    self.kill(mc, co);
                 }
                 if let Some(finalize) = finalize {
                     return self.jump(mc, finalize);
@@ -1970,6 +1965,16 @@ impl Stacks {
         }
         self.window.value.set(returned.to_bits());
         i32::try_from(self.window.frame.get()).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+
+    /// Makes `co`, which does not run, dead.
+    pub(super) fn kill<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) {
+        co.set_top(mc, 0);
+        co.set_frame(mc, 0);
+        co.set_winders(mc, Value::NULL);
+        co.set_marks(mc, Value::NULL);
+        co.set_state(mc, CORO_DEAD);
+        self.drop_segment(mc, co);
     }
 }
 
@@ -2118,13 +2123,13 @@ impl Stacks {
     }
 
     /// Returns whether the waiting coroutine `co` is inside another one that waits, which goes on or ends only as a whole.
-    fn waits_inside<'gc>(mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) -> bool {
+    pub(super) fn waits_inside<'gc>(mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) -> bool {
         co.state(mc) == CORO_WAITING && co.resumer(mc) != Value::FALSE
     }
 
     /// Enters coroutine `co` from the host, accepting `CORO_NEW`, `CORO_SUSPENDED`, or `CORO_WAITING` (rejoining a
     /// waiting coroutine chain down to the innermost waiting coroutine).
-    fn host_enter<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
+    pub(super) fn host_enter<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
         let made = co.downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
         if made.state(mc) != CORO_WAITING {
             return self.enter_coroutine(mc, co, CORO_RUNNING);
@@ -2178,7 +2183,7 @@ impl Stacks {
             return self.raise_fault(mc, Fault::NoCoroutine);
         };
         let mut outermost = curr;
-        let (owner, segment, top, resumed) = loop {
+        let (owner, segment, resumed) = loop {
             mc.spend_work(1).map_err(code)?;
             if let Some(fault) = self.refuses_yield(mc, outermost) {
                 return self.raise_fault(mc, fault);
@@ -2187,14 +2192,26 @@ impl Stacks {
             let (segment, top) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
             let resumed = self.frame_of(mc, owner);
             if Header::read(segment.item_slots::<slot::u64>(mc).words(), top, resumed)?.kind == RecordKind::HostEntry {
-                break (owner, segment, top, resumed);
+                break (owner, segment, resumed);
             }
             let Some(parent) = owner.downcast::<WasmCoroutine>(mc) else {
                 return self.raise_fault(mc, Fault::NoCoroutine);
             };
             outermost = parent;
         };
-        // Save current coroutine state and mark the chain `CORO_WAITING`.
+        self.park(mc, curr, outermost)?;
+        // Switch back to the host's entry record with `HostYieldToHost`.
+        self.back_to(mc, owner)?;
+        rewrite_resume(segment.item_slots::<slot::u64>(mc).words(), resumed, support(Support::HostYieldToHost)?)?;
+        let at = i32::try_from(resumed).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        self.put_taken(mc, taken, Ok(at))?;
+        self.window.value.set(value.to_bits());
+        Ok(at)
+    }
+
+    /// Marks the running coroutine `curr`, and every one that waits for it up to `outermost`, as `CORO_WAITING`. The caller then goes
+    /// [back to](Stacks::back_to) the program that resumed `outermost`.
+    pub(super) fn park<'gc>(&mut self, mc: &Mutation<'gc>, curr: Gc<'gc, WasmCoroutine>, outermost: Gc<'gc, WasmCoroutine>) -> Result<(), i32> {
         let used = self.used()?;
         let frame = self.window.frame.get();
         if !frame.is_multiple_of(SLOT) || frame >= used * SLOT {
@@ -2213,18 +2230,18 @@ impl Stacks {
             child = parent;
         }
         outermost.set_resumer(mc, Value::FALSE);
-        // Switch back to the host's entry record with `HostYieldToHost`.
-        let resumer_registers = self.registers_of(mc, owner);
+        Ok(())
+    }
+
+    /// Makes `owner`, a coroutine or `#f` for the main program, the running program again. What ran before has been saved.
+    pub(super) fn back_to<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>) -> Result<(), i32> {
+        let (segment, top) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
         self.current = owner.to_bits();
         self.enter(mc, owner);
         self.show(mc, segment, top);
-        self.window.frame.set(resumed);
-        self.show_registers(resumer_registers);
-        rewrite_resume(segment.item_slots::<slot::u64>(mc).words(), resumed, support(Support::HostYieldToHost)?)?;
-        let at = i32::try_from(resumed).map_err(|_| ERR_OUT_OF_BOUNDS)?;
-        self.put_taken(mc, taken, Ok(at))?;
-        self.window.value.set(value.to_bits());
-        Ok(at)
+        self.window.frame.set(self.frame_of(mc, owner));
+        self.show_registers(self.registers_of(mc, owner));
+        Ok(())
     }
 
     /// Writes a coroutine's start record at the bottom of `words`: a return into it calls the support module's start

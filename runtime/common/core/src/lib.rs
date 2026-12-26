@@ -12,6 +12,7 @@ pub mod fuel;
 pub mod host;
 pub mod kind;
 pub mod operands;
+pub mod packed;
 pub mod layout;
 pub mod report;
 pub mod module;

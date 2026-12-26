@@ -11,7 +11,8 @@ use ragwort_common_core::host::{HostDef, HostFlags};
 use ragwort_common_core::{ExpectedArity, Fault};
 use ragwort_compiler::front::module::{Import, Resolver};
 use ragwort_compiler::front::{Callable, CompileError};
-use ragwort_compiler::{Compiler, RuntimeAccess};
+use ragwort_compiler::lite::LiteCompiler;
+use ragwort_compiler::{Compiler, RuntimeAccess, WasmCompiler};
 use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Str, Strings};
@@ -85,7 +86,7 @@ impl OptionsRecord {
         let passes = u16::try_from(self.passes.get()).ok().and_then(Passes::from_bits).ok_or(ERR_INVALID_ARG)?;
         let cp0 = u16::try_from(self.cp0.get()).ok().and_then(Cp0Passes::from_bits).ok_or(ERR_INVALID_ARG)?;
         let flags = self.flags.get();
-        if flags & !ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS != 0 {
+        if flags & !(ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS | ragwort_wasm_layout::COMPILER_OPTIONS_LITE) != 0 {
             return Err(ERR_INVALID_ARG);
         }
         let abort_trials = flags & ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS != 0;
@@ -97,6 +98,11 @@ impl OptionsRecord {
         };
         Ok(CompilerOptions { passes, cp0, abort_trials, own_inline_limit })
     }
+}
+
+/// Returns whether the compiler options record asks for the lite tier.
+fn wants_lite() -> bool {
+    OPTIONS.with(|record| record.flags.get() & ragwort_wasm_layout::COMPILER_OPTIONS_LITE != 0)
 }
 
 /// Returns the byte address of the compiler options record, which `gc_init` fills with the defaults and the host may write
@@ -308,7 +314,7 @@ impl RuntimeAccess for Access {
     }
 
     fn program_of<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
-        crate::coroutines::records::debug::program_of(mc, procedure)
+        LiteCompiler::templates_of(mc, procedure).or_else(|| crate::coroutines::records::debug::program_of(mc, procedure))
     }
 }
 
@@ -392,6 +398,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         Ok(options) => options,
         Err(status) => return report_u64(Err(status)),
     };
+    let lite = wants_lite();
     let [name, sources, libraries, implicit] = match crate::begin_run([name, sources, libraries, implicit]) {
         Ok(args) => args,
         Err(status) => return report_u64(Err(status)),
@@ -429,7 +436,11 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         let inline_own = options.inlines_own();
         let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit, inline_own };
         let mut resolver = TableResolver(libraries);
-        let compiler = Compiler::new(&Access, options);
+        let compiler = if lite {
+            Compiler::Lite(LiteCompiler::new(&Access, options))
+        } else {
+            Compiler::Wasm(WasmCompiler::new(&Access, options))
+        };
         let _release = ReleaseOpen { compiler: &compiler, mc };
         let loaded = match load_with(mc, symbols, &src, &mut resolver, &compiler) {
             Ok(loaded) => loaded,
@@ -465,7 +476,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
     });
     let made = match compiled {
         Ok(None) => {
-            let linked = link_forms();
+            let linked = link_forms(lite);
             pop_frame();
             linked
         }
@@ -546,7 +557,11 @@ const FRAME_WARNINGS: usize = 1;
 const FRAME_FORMS: usize = 2;
 
 /// Links the forms of the newest load's frame in order, and returns what [`load_module`] returns for them.
-fn link_forms() -> Result<u64, i32> {
+/// The forms of the lite tier need no linking.
+fn link_forms(lite: bool) -> Result<u64, i32> {
+    if lite {
+        return load_result(lite);
+    }
     let count = with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| rt.arena.mutate(|mc| frame(mc).map(|frame| frame.items(mc).len())))?;
     for index in FRAME_FORMS..count {
         let (program, module) = with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
@@ -564,7 +579,7 @@ fn link_forms() -> Result<u64, i32> {
             })
         })?;
     }
-    load_result()
+    load_result(lite)
 }
 
 /// Returns the frame of the newest load.
@@ -586,20 +601,20 @@ fn pop_frame() {
 
 /// Makes `(#t . #(module procedure warnings))` from the newest load's frame, whose forms are linked. It collects first if a
 /// collection is due, keeping the frame, which a root holds.
-fn load_result() -> Result<u64, i32> {
+fn load_result(lite: bool) -> Result<u64, i32> {
     // The exports that linked the forms recorded their own arguments, which a collection here must not keep.
     crate::start_call();
     with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
-        let mut made = rt.arena.mutate(result_pair);
+        let mut made = rt.arena.mutate(|mc| result_pair(mc, lite));
         if made == Err(ERR_NEEDS_COLLECTION) {
-            made = rt.collect_for_call().and_then(|()| rt.arena.mutate(result_pair));
+            made = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| result_pair(mc, lite)));
         }
         made
     })
 }
 
 /// Makes the pair of [`load_result`] in one mutation.
-fn result_pair(mc: &Mutation<'_>) -> Result<u64, i32> {
+fn result_pair(mc: &Mutation<'_>, lite: bool) -> Result<u64, i32> {
     let items = frame(mc)?.items(mc);
     let count = items.len() - FRAME_FORMS;
     room(mc, 3 * SMALL + Pairs::room(count))?;
@@ -610,7 +625,12 @@ fn result_pair(mc: &Mutation<'_>) -> Result<u64, i32> {
     }
     let pairs = Pairs::new(mc);
     let forms = pairs.list(&forms).map_err(code)?;
-    let procedure = forms_procedure(mc, forms)?;
+    let procedure = if lite {
+        let module = items.get(FRAME_MODULE).downcast::<Module>(mc).ok_or(ERR_INVALID_ARG)?;
+        LiteCompiler::forms_procedure(mc, module, forms).map_err(code)?
+    } else {
+        forms_procedure(mc, forms)?
+    };
     let result = Vectors::new(mc).from_slice(&[items.get(FRAME_MODULE), procedure, items.get(FRAME_WARNINGS)]).map_err(code)?;
     let pair = pairs.cons(Value::TRUE, result.value(mc)).map_err(code)?;
     Ok(pair.value(mc).to_bits())

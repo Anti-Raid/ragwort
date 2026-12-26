@@ -570,6 +570,11 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         self.builder.callable.hosts
     }
 
+    /// Returns the module that the form belongs to, once it exists.
+    pub fn module(&self) -> Option<Gc<'gc, Module>> {
+        self.builder.module
+    }
+
     /// Returns the name of module variable `slot`, if the module records one.
     pub fn slot_name(&self, mc: &Mutation<'gc>, slot: u32) -> Option<Value<'gc>> {
         let names = AnyVector::of(self.builder.module?.names(mc))?;

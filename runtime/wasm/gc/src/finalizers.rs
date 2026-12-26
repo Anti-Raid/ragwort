@@ -12,7 +12,7 @@ use super::*;
 
 /// How a coroutine ended.
 #[derive(Clone, Copy)]
-pub(super) enum Ended<'gc> {
+pub(in crate::coroutines) enum Ended<'gc> {
     /// Its body returned `value`: one value, or `VALUES` with the values in the list `list`.
     Finished { value: Value<'gc>, list: Value<'gc> },
     /// Nothing in it caught this raised value.
@@ -71,26 +71,30 @@ impl Runtime {
 
 impl Stacks {
     fn add_finalizer<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, finalizer: Value<'gc>) -> Result<i32, i32> {
-        let made = co.downcast::<WasmCoroutine>(mc).filter(|_| Kind::of_in(finalizer, &KINDS) == Kind::Procedure);
-        let Some(made) = made else {
-            let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
-            return self.jump(mc, jump);
-        };
-        let ended = matches!(made.state(mc), CORO_CLOSING | CORO_DEAD | CORO_FAILED);
-        if ended || co.to_bits() == self.main_coro {
-            let jump = make_raise(mc, fault_condition(mc, Fault::NotPending)?)?;
-            return self.jump(mc, jump);
+        if let Some(fault) = self.attach_finalizer(mc, co, finalizer)? {
+            return self.raise_fault(mc, fault);
         }
-        note_allocated(MADE);
-        let finalizers = Pairs::new(mc).cons(finalizer, made.finalizers(mc)).map_err(code)?;
-        made.set_finalizers(mc, finalizers.value(mc));
         self.window.value.set(Value::VOID.to_bits());
         i32::try_from(self.window.frame.get()).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
+    /// Adds `finalizer` to those of `co`, or returns the fault of a call that cannot do so.
+    pub(in crate::coroutines) fn attach_finalizer<'gc>(&self, mc: &Mutation<'gc>, co: Value<'gc>, finalizer: Value<'gc>) -> Result<Option<Fault>, i32> {
+        let made = co.downcast::<WasmCoroutine>(mc).filter(|_| Kind::of_in(finalizer, &KINDS) == Kind::Procedure);
+        let Some(made) = made else { return Ok(Some(Fault::WrongType)) };
+        let ended = matches!(made.state(mc), CORO_CLOSING | CORO_DEAD | CORO_FAILED);
+        if ended || co.to_bits() == self.main_coro {
+            return Ok(Some(Fault::NotPending));
+        }
+        note_allocated(MADE);
+        let finalizers = Pairs::new(mc).cons(finalizer, made.finalizers(mc)).map_err(code)?;
+        made.set_finalizers(mc, finalizers.value(mc));
+        Ok(None)
+    }
+
     /// Takes the finalizers of `co`, which ends as `ended` says, and returns the jump that calls them. Returns `None` if it has
     /// none.
-    pub(super) fn take_finalizers<'gc>(
+    pub(in crate::coroutines) fn take_finalizers<'gc>(
         mc: &Mutation<'gc>,
         co: Gc<'gc, WasmCoroutine>,
         ended: Ended<'gc>,

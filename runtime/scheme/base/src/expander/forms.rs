@@ -10,6 +10,7 @@ use ragwort_compiler::front::steps::Step;
 use ragwort_compiler::front::{CaseLambda, Core, Formal, Guard, Lambda, OptionalLambda, Prim, Var};
 use ragwort_common_types::Named;
 use ragwort_common_types::gc::Value;
+use ragwort_common_types::string::{self, Strings};
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::expander::engine::Binding;
@@ -670,15 +671,33 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     {
         return Err(this.error(ExpandErrorKind::NoSpread, name));
     }
-    if spread {
+    let supported = this.module.compiler().supports(prim);
+    if spread && supported {
         return H::exprs(args, move |this, args| Ok(Step::Done(Core::ApplyIntrinsic(prim, args, this.position(stx)))));
     }
-    if let Some(expected) = prim.expected_arity()
+    if !spread && let Some(expected) = prim.expected_arity()
         && !expected.takes(args.len())
     {
         return Err(this.error(ExpandErrorKind::Arity { expected, got: args.len() as u32 }, stx));
     }
+    if !supported {
+        return unsupported(this, stx, name, args);
+    }
     H::exprs(args, move |this, args| Ok(Step::Done(Core::Intrinsic(prim, args, this.position(stx)))))
+}
+
+/// Expands a call of the primitive `name`, which the back end does not have. It evaluates its arguments and raises an error, so code
+/// that never makes the call still runs, and a guard can catch the error.
+fn unsupported<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
+    let text = format!("{} is not supported by ragwort-lite", this.text(name).unwrap_or_default());
+    let message = string::from_str(&Strings::new(this.mc), &text)?.value();
+    H::exprs(args, move |this, args| {
+        let position = this.position(stx);
+        let mut parts = vec![Core::Quote(message)];
+        parts.extend(args);
+        let error = Core::Intrinsic(Prim::Intrinsic(Intrinsic::MakeError), parts, position);
+        Ok(Step::Done(Core::Intrinsic(Prim::Request(ragwort_compiler::front::Request::Raise), vec![error], position)))
+    })
 }
 
 /// Expands `(rg/host name arg ...)` and `(rg/host/apply name arg ... list)`. The name is a fixed symbol, so the host functions that a
@@ -691,6 +710,9 @@ fn host_call<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
         Ok(prim) => prim,
         Err(unknown) => return Err(this.error(unknown, name)),
     };
+    if !this.module.compiler().supports(prim) {
+        return unsupported(this, stx, name, args);
+    }
     if spread {
         return H::exprs(args, move |this, args| Ok(Step::Done(Core::ApplyIntrinsic(prim, args, this.position(stx)))));
     }

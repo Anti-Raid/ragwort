@@ -1083,7 +1083,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
 impl<'id> L4<'id, '_> {
     /// Returns an evaluation order for the arguments `args` of a jump to a join with parameters `params`, or `None` if the arguments keep their written order.
     /// Where possible, the order evaluates an argument only after the other arguments that read its parameter. The argument can then be computed directly into the parameter's register, without overwriting a value that a later argument still needs.
-    fn jump_order<'a>(&self, arena: &'a Arena, args: &[Id<'id>], params: &[Var]) -> Option<Vec<'a, usize>> {
+    pub fn jump_order<'a>(&self, arena: &'a Arena, args: &[Id<'id>], params: &[Var]) -> Option<Vec<'a, usize>> {
         let count = args.len();
         if !(2..=16).contains(&count) || count != params.len() || !args.iter().all(|&arg| self.is_reorderable(arg)) {
             return None;
@@ -1129,7 +1129,7 @@ impl<'id> L4<'id, '_> {
     }
 
     /// Determines whether `expr` references local variable `target` via read, mutation (`set!`), or closure capture.
-    fn reads_local(&self, expr: Id<'id>, target: Var) -> bool {
+    pub fn reads_local(&self, expr: Id<'id>, target: Var) -> bool {
         self.frame(expr).any(|id| match self[id] {
             Node::Ref(VarRef::Local(var)) | Node::Set(var, _) => var == target,
             Node::Lambda(fun) => self.captures_local(fun, target),

@@ -220,7 +220,7 @@ impl Place {
 }
 
 /// Returns `true` one time in eight. A plain count could stay in step with a loop, and then pick the same site each time.
-fn one_in_eight() -> bool {
+pub(crate) fn one_in_eight() -> bool {
     let next = MISSES.get().wrapping_mul(MULTIPLIER).wrapping_add(1);
     MISSES.set(next);
     next >> 29 == 0

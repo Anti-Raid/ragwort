@@ -53,6 +53,9 @@ mod tests;
 #[path = "records.rs"]
 pub mod records;
 
+#[path = "lite/mod.rs"]
+pub(crate) mod lite;
+
 /// Slots of the main program's segment.
 pub(crate) const MAIN_SLOTS: usize = 2048;
 
@@ -215,6 +218,9 @@ pub(crate) struct Stacks {
     raise_trace: u64,
     /// The coroutine that cannot yield, because the host runs code on its stack from inside a call, or `#f`. See [`pin_running`].
     pinned: u64,
+    /// True while the lite tier waits for a host function. Nothing may move then, and unlike compiled code it leaves no record that
+    /// shows this.
+    in_host_call: bool,
 }
 
 /// The values that [`Stacks::take_values`] took: `count` slots of `segment` from slot `first`.
@@ -252,6 +258,7 @@ impl Stacks {
             main_coro: Value::FALSE.to_bits(),
             raise_trace: Value::FALSE.to_bits(),
             pinned: Value::FALSE.to_bits(),
+            in_host_call: false,
         };
         stacks.show(mc, segment, 0);
         stacks.keep_registers(mc);
@@ -560,7 +567,7 @@ impl Stacks {
         mc.set_root(Root::Current as usize, current);
         self.keep_registers(mc);
         // The records of an open run are above an entry record, so its top record is never at offset 0.
-        mc.hold_code(current != Value::FALSE || self.window.frame.get() != 0);
+        mc.hold_code(current != Value::FALSE || self.window.frame.get() != 0 || self.in_host_call);
         self.on = current.to_bits();
         self.epoch += 1;
         // The running program goes on writing its segment.
@@ -837,24 +844,7 @@ pub(crate) fn new_coroutine(entry: u64, slots: u32, marks: u64) -> u64 {
             slots.max(MIN_SLOTS)
         };
         room(mc, slots as usize * SLOT + SMALL)?;
-        let segment = Stacks::start_segment(mc, slots)?;
-        let made = WasmCoroutine::new(
-            mc,
-            Value::from_bits(entry),
-            Value::object(mc, segment),
-            Value::FALSE,
-            Value::NULL,
-            START_RECORD_SLOTS,
-            0,
-            CORO_NEW,
-            0,
-            marks.value(),
-            0,
-            Value::FALSE,
-            Value::NULL,
-        )
-        .map_err(code)?;
-        Ok(Value::object(mc, made))
+        Stacks::coroutine(mc, Value::from_bits(entry), slots, marks)
     })
 }
 
@@ -1089,28 +1079,7 @@ impl Runtime {
             return crate::ERROR_SENTINEL;
         }
         let Runtime { arena, stacks, .. } = self;
-        let result = arena.mutate(|mc| {
-            let made = WasmCoroutine::new(
-                mc,
-                Value::FALSE,
-                Value::from_bits(stacks.main),
-                Value::FALSE,
-                Value::NULL,
-                0,
-                0,
-                CORO_RUNNING,
-                0,
-                Value::NULL,
-                0,
-                Value::FALSE,
-                Value::NULL,
-            )
-            .map_err(code)?;
-            let value = Value::object(mc, made);
-            stacks.main_coro = value.to_bits();
-            mc.set_root(Root::MainCoro as usize, value);
-            Ok::<u64, i32>(value.to_bits())
-        });
+        let result = arena.mutate(|mc| stacks.make_main_coroutine(mc).map(Value::to_bits));
         crate::note_allocated(SMALL);
         self.pause_if_due();
         match result {
@@ -1127,6 +1096,52 @@ impl Runtime {
 }
 
 impl Stacks {
+    /// Makes a new coroutine whose body is `entry`, on a segment of `slots` slots, with the marks `marks`.
+    fn coroutine<'gc>(mc: &Mutation<'gc>, entry: Value<'gc>, slots: u32, marks: Marks<'gc>) -> Result<Value<'gc>, i32> {
+        let segment = Self::start_segment(mc, slots)?;
+        let made = WasmCoroutine::new(
+            mc,
+            entry,
+            Value::object(mc, segment),
+            Value::FALSE,
+            Value::NULL,
+            START_RECORD_SLOTS,
+            0,
+            CORO_NEW,
+            0,
+            marks.value(),
+            0,
+            Value::FALSE,
+            Value::NULL,
+        )
+        .map_err(code)?;
+        Ok(Value::object(mc, made))
+    }
+
+    /// Makes the coroutine that stands for the main program, and keeps it.
+    fn make_main_coroutine<'gc>(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, i32> {
+        let made = WasmCoroutine::new(
+            mc,
+            Value::FALSE,
+            Value::from_bits(self.main),
+            Value::FALSE,
+            Value::NULL,
+            0,
+            0,
+            CORO_RUNNING,
+            0,
+            Value::NULL,
+            0,
+            Value::FALSE,
+            Value::NULL,
+        )
+        .map_err(code)?;
+        let value = Value::object(mc, made);
+        self.main_coro = value.to_bits();
+        mc.set_root(Root::MainCoro as usize, value);
+        Ok(value)
+    }
+
     fn resume<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
         self.enter_coroutine(mc, co, CORO_RUNNING)
     }
@@ -1282,7 +1297,12 @@ impl Stacks {
 
     /// Makes `segment` the running program's segment, with its first `top` slots in use.
     fn go_on_in<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, top: usize) {
-        let owner = Value::from_bits(self.current);
+        self.give_segment(mc, Value::from_bits(self.current), segment, top);
+        self.show(mc, segment, top);
+    }
+
+    /// Makes `segment` the segment of `owner`, a coroutine or `#f` for the main program, with its first `top` slots in use.
+    fn give_segment<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>, segment: Gc<'gc, Segment>, top: usize) {
         let made = Value::object(mc, segment);
         match owner.downcast::<WasmCoroutine>(mc) {
             Some(co) => co.set_segment(mc, made),
@@ -1292,7 +1312,6 @@ impl Stacks {
             }
         }
         self.save_top(mc, owner, top);
-        self.show(mc, segment, top);
     }
 
     /// Leaves the running segment, whose first `used` slots hold records, to a continuation. The program goes on in a new segment

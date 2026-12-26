@@ -116,6 +116,8 @@ fn ran(host: &mut Host<'_>, loaded: Outcome) -> (Root, Root) {
 pub struct Loader {
     pub runtime: Runtime<Wasmtime>,
     pub libraries: Root,
+    /// What the loads are compiled with.
+    pub options: CompilerOptions,
 }
 
 impl Loader {
@@ -124,7 +126,7 @@ impl Loader {
         let mut host = runtime.host().expect("memory");
         let table = host.push_table().expect("room");
         let libraries = host.root_slot(table).expect("room");
-        Self { runtime, libraries }
+        Self { runtime, libraries, options: CompilerOptions::DEFAULT }
     }
 
     /// Starts a runtime with no library.
@@ -173,7 +175,7 @@ impl Loader {
     pub fn load_on(&mut self, name: &str, files: &[(&str, &str)], implicit: &[&Root], co: &Root, fuel: u64) -> Result<Outcome, Fault> {
         let mut host = self.runtime.host()?;
         host.set_fuel(fuel)?;
-        host.set_compiler_options(&CompilerOptions::DEFAULT)?;
+        host.set_compiler_options(&self.options)?;
         let libraries = host.push_root(&self.libraries)?;
         Outcome::of(&mut host, name, files, libraries, implicit, co)
     }

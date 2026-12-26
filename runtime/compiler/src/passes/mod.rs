@@ -136,6 +136,26 @@ pub struct Pipeline<'b> {
     pub options: CompilerOptions,
 }
 
+/// What a back end makes of the closure-converted code of a form, where the passes that all back ends share end.
+pub trait FromL4<'gc> {
+    type Output;
+
+    fn lower<'id>(self, mc: &Mutation<'gc>, l4: &ir::l4::L4<'id, 'gc>, root: ir::l4::Id<'id>) -> Result<Self::Output, CompileError>;
+}
+
+/// Makes the SSA program of the wasm code generator, in `arena`.
+struct ToL5<'a> {
+    arena: &'a Arena,
+}
+
+impl<'a, 'gc: 'a> FromL4<'gc> for ToL5<'a> {
+    type Output = l5::Program<'a, 'gc>;
+
+    fn lower<'id>(self, mc: &Mutation<'gc>, l4: &ir::l4::L4<'id, 'gc>, root: ir::l4::Id<'id>) -> Result<Self::Output, CompileError> {
+        l5::Program::lower(self.arena, mc, l4, root)
+    }
+}
+
 impl Pipeline<'_> {
     /// Applies the limits of a compile to a table of `sizes` that takes `bytes`, before the next passes read it. The passes
     /// themselves cannot fail, so the limits are applied between them.
@@ -181,6 +201,18 @@ impl Pipeline<'_> {
         names: &mut ir::Origins<'gc>,
         unit: Option<&module::Unit<'_, 'gc>>,
     ) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
+        self.lower(mc, ToL5 { arena }, form, names, unit)
+    }
+
+    /// Runs the passes up to `L4` on `form` and gives the result to `back`. Also returns the templates, as [`Pipeline::lower_to_l5`] does.
+    pub fn lower<'gc, B: FromL4<'gc>>(
+        &self,
+        mc: &Mutation<'gc>,
+        back: B,
+        form: Lowered<'_, 'gc>,
+        names: &mut ir::Origins<'gc>,
+        unit: Option<&module::Unit<'_, 'gc>>,
+    ) -> Result<(B::Output, Vec<template::Snapshot<'gc>>), CompileError> {
         let Lowered { tree, root, supply, mut imports } = form;
         Self::admit(mc, tree.bytes(), tree.sizes())?;
         // Each intermediate IR table is deallocated as soon as the subsequent pass completes.
@@ -197,29 +229,29 @@ impl Pipeline<'_> {
                 src.check(root);
                 Self::admit(mc, src.bytes(), src.sizes())?;
                 if !self.options.passes.contains(Passes::CP0) {
-                    return self.after_cp0(mc, arena, src, root, supply, names, unit);
+                    return self.after_cp0(mc, back, src, root, supply, names, unit);
                 }
                 ir::l2::scope_sized(src.sizes(), move |mut l2| {
                     let (root, supply) = cp0::Cp0::optimize(mc, self.runtime, &mut src, root, &mut l2, supply, names, unit, &mut imports, self.options);
                     drop(src);
-                    self.after_cp0(mc, arena, l2, root, supply, names, unit)
+                    self.after_cp0(mc, back, l2, root, supply, names, unit)
                 })
             })
         })
     }
 
-    /// Runs the passes of [`Pipeline::lower_to_l5`] that come after cp0 on `l2`.
+    /// Runs the passes of [`Pipeline::lower`] that come after cp0 on `l2`.
     #[allow(clippy::too_many_arguments)]
-    fn after_cp0<'a, 'id, 'gc>(
+    fn after_cp0<'id, 'gc, B: FromL4<'gc>>(
         &self,
         mc: &Mutation<'gc>,
-        arena: &'a Arena,
+        back: B,
         mut l2: ir::l2::L2<'id, 'gc>,
         root: ir::l2::Id<'id>,
         mut supply: ir::Supply,
         names: &mut ir::Origins<'gc>,
         unit: Option<&module::Unit<'_, 'gc>>,
-    ) -> Result<(l5::Program<'a, 'gc>, Vec<template::Snapshot<'gc>>), CompileError> {
+    ) -> Result<(B::Output, Vec<template::Snapshot<'gc>>), CompileError> {
         let passes = self.options.passes;
         Self::admit(mc, l2.bytes(), l2.sizes())?;
         if passes.contains(Passes::ESCAPES) {
@@ -271,7 +303,7 @@ impl Pipeline<'_> {
                 }
                 #[cfg(debug_assertions)]
                 l4.check(root);
-                Ok((l5::Program::lower(arena, mc, &l4, root)?, snapshots))
+                Ok((back.lower(mc, &l4, root)?, snapshots))
             })
         })
     }

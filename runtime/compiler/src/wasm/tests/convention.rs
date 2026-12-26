@@ -1103,6 +1103,7 @@ impl Linked {
         linker.allow_shadowing(true);
         // These tests run no compiled code from inside the runtime.
         linker.func_wrap("ragwort", "host_link", |_program: i64, _module: i64| -> i32 { -1 }).expect("the import");
+        linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, RUNTIME_MODULE, runtime).expect("the runtime links");
         let table_type = wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 128, None).expect("a table type");

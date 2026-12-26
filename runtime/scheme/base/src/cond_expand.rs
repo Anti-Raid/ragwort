@@ -23,6 +23,9 @@ use crate::{ExpandError, ExpandErrorKind};
 /// R7RS, which defines what each one promises. `r7rs` is not among them, because parts of that standard are missing.
 pub(crate) const FEATURES: [&str; 6] = ["ragwort", "exact-closed", "exact-complex", "ieee-float", "full-unicode", "ratios"];
 
+/// The feature that only the lite tier has, after the others.
+pub(crate) const LITE: &str = "ragwort-lite";
+
 /// The next step of deciding whether a requirement holds.
 type Holds<'a, 'gc> = Step<'a, Expander<'a, 'gc>, Stx, bool, ExpandError>;
 
@@ -47,7 +50,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     fn requirement(&mut self, requirement: Stx) -> Result<Holds<'a, 'gc>, ExpandError> {
         if self.is_id(requirement) {
             let name = self.text(requirement);
-            return Ok(Step::Done(name.is_some_and(|name| FEATURES.contains(&name.as_str()))));
+            return Ok(Step::Done(name.is_some_and(|name| self.has_feature(&name))));
         }
         let mut parts = self.proper(requirement)?;
         let word = match parts.first() {
@@ -63,6 +66,10 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
+    fn has_feature(&self, name: &str) -> bool {
+        FEATURES.contains(&name) || (name == LITE && self.module.compiler().is_lite())
+    }
+
     /// Returns whether `require` would find the module `name`. A list, such as `(srfi 1)`, is a name in R7RS but never the name of
     /// a Ragwort module, so code written for several Schemes can ask for one.
     fn has_library(&mut self, name: Stx) -> Result<bool, ExpandError> {
@@ -75,11 +82,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
     }
 
-    /// Expands `(rg/features)` to the quoted list of [`FEATURES`].
+    /// Expands `(rg/features)` to the quoted list of the features.
     pub(crate) fn features(&mut self, stx: Stx) -> Result<Stx, ExpandError> {
-        let mut names = Vec::with_capacity(FEATURES.len());
-        for name in FEATURES {
-            names.push(self.introduce(name, stx)?);
+        let mut names = Vec::with_capacity(FEATURES.len() + 1);
+        for name in FEATURES.into_iter().chain([LITE]) {
+            if self.has_feature(name) {
+                names.push(self.introduce(name, stx)?);
+            }
         }
         let names = self.list(&names, stx)?;
         self.quoted(names, stx)

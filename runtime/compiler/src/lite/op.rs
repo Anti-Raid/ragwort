@@ -1,0 +1,191 @@
+//! The operations of the lite tier. A function runs in a frame of up to 256 registers. An operation takes 32 bits.
+//!
+//! # Calls
+//!
+//! A call has its procedure in register `base`. Register `base + 1` stays free for the link of the call, and the arguments start at
+//! `base + 2`. They are the first registers of the called function's frame, so nothing is copied. The results start at `base`.
+//!
+//! # Open values
+//!
+//! Some operations leave a number of values that is known only when they run: a call with [`WANT_ALL`], and [`Op::Spread`]. These
+//! **open values** end at a slot that the loop remembers. The next operation takes them. Its name ends in `Top`, or it is
+//! [`Op::List`] or [`Op::Expect`].
+//!
+//! # Coroutines and host functions
+//!
+//! An operation that resumes a coroutine, yields or calls a host function has its registers as a call has them. What the program gets
+//! back are the results.
+
+use ragwort_common_core::packed::{I24, Packed};
+
+/// A `want` that takes any number of results and drops them.
+pub const WANT_NONE: u8 = 254;
+/// A `want` that takes every result as an open value.
+pub const WANT_ALL: u8 = 255;
+/// Like [`WANT_ALL`], for a call of a host function in tail position. A procedure that the function has the program call takes the place
+/// of the running one.
+pub const WANT_TAIL: u8 = 253;
+/// A `want` that takes one result, as 1 does, for a variable of `let-values`. There another number of results is an arity error.
+pub const WANT_BOUND: u8 = 252;
+/// The most results that a call can ask for by their number.
+pub const MAX_WANT: usize = 250;
+
+/// Returns whether an operation with `want` takes `count` results.
+pub fn takes(want: u8, count: usize) -> bool {
+    match want {
+        WANT_NONE | WANT_ALL | WANT_TAIL => true,
+        WANT_BOUND => count == 1,
+        number => number as usize == count,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Packed)]
+pub enum Op {
+    Move { to: u8, from: u8 },
+    /// Loads item `index` of the form's constants.
+    Constant { to: u8, index: u16 },
+    /// Loads a fixnum.
+    Small { to: u8, value: i16 },
+    Upvalue { to: u8, index: u16 },
+    SelfClosure { to: u8 },
+
+    /// Reads module variable `slot`. The `Checked` forms fail if it is not defined yet.
+    Load { to: u8, slot: u16 },
+    LoadChecked { to: u8, slot: u16 },
+    Store { from: u8, slot: u16 },
+    StoreChecked { from: u8, slot: u16 },
+    /// Reads a variable of another module that some code assigns. Constant `index` is the module, and the next one is the number of the
+    /// variable. Other variables of other modules are constants.
+    Import { to: u8, index: u16 },
+
+    /// The offsets of jumps count from the next operation.
+    Jump { offset: I24 },
+    /// A backward jump. It charges fuel, and the collector can run there.
+    Loop { offset: I24 },
+    JumpIfFalse { test: u8, offset: i16 },
+    JumpIfTrue { test: u8, offset: i16 },
+
+    // Tests. The next operation is a jump. A test that holds skips it, and one that fails takes it.
+    TestNull { from: u8 },
+    TestPair { from: u8 },
+    TestEq { left: u8, right: u8 },
+    TestEqSmall { left: u8, right: i16 },
+    TestNumEq { left: u8, right: u8 },
+    TestLess { left: u8, right: u8 },
+    TestLessEq { left: u8, right: u8 },
+    TestGreater { left: u8, right: u8 },
+    TestGreaterEq { left: u8, right: u8 },
+    TestNumEqSmall { left: u8, right: i16 },
+    TestLessSmall { left: u8, right: i16 },
+    TestLessEqSmall { left: u8, right: i16 },
+    TestGreaterSmall { left: u8, right: i16 },
+    TestGreaterEqSmall { left: u8, right: i16 },
+
+    /// Runs one of the `count` operations that follow, which are jumps: the one that register `index` selects. If it holds no
+    /// such number, runs the operation after them.
+    Switch { index: u8, count: u16 },
+    /// Replaces the value in `at` with its position in the vector that is constant `keys`, compared by `eqv?`, or with the length
+    /// of the vector if it is not there.
+    FindEqv { at: u8, keys: u16 },
+    /// Like `FindEqv`, but compares by `equal?`.
+    FindEqual { at: u8, keys: u16 },
+    KindIndex { to: u8, from: u8 },
+
+    /// Makes a closure of the code in constant `index`, with empty upvalues.
+    Closure { to: u8, index: u16 },
+    /// Fills the upvalues of `closure` from the `count` operations that follow, which are captures.
+    Fill { closure: u8, count: u16 },
+
+    /// Calls the procedure in `base` with `count` arguments. `want` is the number of results, [`WANT_NONE`] or [`WANT_ALL`].
+    Call { base: u8, count: u8, want: u8 },
+    TailCall { base: u8, count: u8 },
+    /// Like `Call`, but the arguments go on up to the end of the open values.
+    CallTop { base: u8, want: u8 },
+    TailCallTop { base: u8 },
+    Return { from: u8 },
+    ReturnValues { base: u8, count: u8 },
+    /// Returns the values from `base` up to the end of the open values.
+    ReturnTop { base: u8 },
+    /// Puts the items of the list in `at` there as open values.
+    Spread { at: u8 },
+    /// Makes a list of the open values from `base` up, in `base`.
+    List { base: u8 },
+    /// Fails if there is not exactly one open value from `base` up.
+    Expect { base: u8 },
+
+    /// Resumes the coroutine in `base` with `count` values.
+    Resume { base: u8, count: u8, want: u8 },
+    ResumeTop { base: u8, want: u8 },
+    /// Yields `count` values. Register `base` is not used.
+    Yield { base: u8, count: u8, want: u8 },
+    YieldTop { base: u8, want: u8 },
+    /// Resumes the coroutine in `base` by raising the value in `base + 2` there.
+    ResumeError { base: u8, want: u8 },
+    /// Closes the coroutine in `base`, or resets it to the procedure in `base + 2` unless that is `#f`.
+    Close { base: u8, want: u8 },
+    /// Adds the finalizer in `base + 1` to the coroutine in `base`. The result goes into `base`.
+    Finally { base: u8 },
+    /// Calls the host function that the next operation names. Register `base` is not used.
+    HostCall { base: u8, count: u8, want: u8 },
+    HostCallTop { base: u8, want: u8 },
+
+    Raise { from: u8 },
+    /// Raises an error object for the fault of kind `kind`.
+    Fault { kind: u16 },
+
+    /// Runs intrinsic `number` on the registers from `base` up. The result goes into `base`.
+    Intrinsic0 { base: u8, number: u16 },
+    Intrinsic1 { base: u8, number: u16 },
+    Intrinsic2 { base: u8, number: u16 },
+    Intrinsic3 { base: u8, number: u16 },
+    /// Runs the intrinsic that the next operation names, on `count` registers from `base` up.
+    IntrinsicMany { base: u8, count: u8 },
+    /// Runs intrinsic `number` on the values from `base` up to the end of the open values.
+    IntrinsicTop { base: u8, number: u16 },
+    /// Runs a machine operation on the values from `at` up, as many as it takes, and puts the result in `at`.
+    Machine { at: u8, number: u16 },
+
+    // Intrinsics that the loop runs itself. They run the intrinsic only for the cases that they do not handle.
+    Cons { to: u8, head: u8, tail: u8 },
+    Car { to: u8, from: u8 },
+    Cdr { to: u8, from: u8 },
+    IsNull { to: u8, from: u8 },
+    IsPair { to: u8, from: u8 },
+    Not { to: u8, from: u8 },
+    Eq { to: u8, left: u8, right: u8 },
+    Add { to: u8, left: u8, right: u8 },
+    AddSmall { to: u8, left: u8, right: i8 },
+    Sub { to: u8, left: u8, right: u8 },
+    SubSmall { to: u8, left: u8, right: i8 },
+    Mul { to: u8, left: u8, right: u8 },
+    NumEq { to: u8, left: u8, right: u8 },
+    Less { to: u8, left: u8, right: u8 },
+    LessEq { to: u8, left: u8, right: u8 },
+    Greater { to: u8, left: u8, right: u8 },
+    GreaterEq { to: u8, left: u8, right: u8 },
+    VectorRef { to: u8, vector: u8, index: u8 },
+    VectorSet { vector: u8, index: u8, from: u8 },
+    Unbox { to: u8, from: u8 },
+    SetBox { target: u8, from: u8 },
+
+    // Table operations with a constant key. The next operation is the `Site` that names their cell.
+    /// Reads the value of the key, or `default` if the table does not have it.
+    TableRef { to: u8, table: u8, default: u8 },
+    TableSet { table: u8, from: u8 },
+    /// `value.name`. The value and the constants of `dot-ref` after it are in the registers from `base` up.
+    DotRef { base: u8 },
+
+    // Data. These belong to an operation before them, which reads them. The loop never runs one.
+    /// A capture of a `Fill`: the value of a register, of an upvalue of the running closure, or that closure.
+    CaptureLocal { from: u8 },
+    CaptureUpvalue { index: u16 },
+    CaptureSelf,
+    /// The number of the intrinsic or the host function of the operation before it.
+    Number { number: u16 },
+    /// The cell of the table operation before it.
+    Site { cell: u16 },
+}
+
+#[cfg(test)]
+#[path = "tests/op.rs"]
+mod tests;

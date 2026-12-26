@@ -106,12 +106,21 @@ unsafe extern "C" {
     /// Links the form `program` with the module `module`, and returns the table slot of the form's body, or a status negated. See
     /// `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19, and [`crate::calls`].
     pub(crate) safe fn host_link(program: u64, module: u64) -> i32;
+    /// Runs host function `index` on the `count` arguments from slot `base` up, and returns how it replied. Compiled code imports the
+    /// same function. The lite tier calls it through the runtime. See `docs/split/host/host-functions-and-externals.md`.
+    pub(crate) safe fn host_call(index: i32, base: i32, count: i32) -> i32;
 }
 
 /// A native build has no host to link compiled code.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn host_link(_program: u64, _module: u64) -> i32 {
     -crate::ERR_NOT_INITIALIZED
+}
+
+/// A native build has no host functions.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_call(_index: i32, _base: i32, _count: i32) -> i32 {
+    ragwort_wasm_layout::HOST_FAULT
 }
 
 // ---------------------------------------------------------------------------
