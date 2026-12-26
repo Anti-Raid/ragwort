@@ -9,6 +9,9 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     }
 
     pub(super) fn emit(&mut self, op: Op) -> Result<(), CompileError> {
+        if op.needs_site() && self.sites.last().map_or(0, |&(_, site)| site) != self.site {
+            self.sites.push((self.at()?, self.site));
+        }
         self.ops.push(op.pack());
         Ok(())
     }

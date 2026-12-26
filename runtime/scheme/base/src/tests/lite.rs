@@ -27,14 +27,23 @@ fn lite_arena(bytes: usize) -> Repl {
 /// Loads `text` as the module `name` with `options`, and returns the written value of its last form, or the first line of the report of
 /// what it raised.
 fn written(repl: &mut Repl, name: &str, text: &str, options: &CompilerOptions) -> String {
+    let (raised, text) = ended(repl, name, text, options);
+    if raised {
+        return text.lines().next().unwrap_or_default().to_string();
+    }
+    text
+}
+
+/// Loads `text` as [`written`] does. Returns whether it raised, and the written value of its last form or the whole report.
+fn ended(repl: &mut Repl, name: &str, text: &str, options: &CompilerOptions) -> (bool, String) {
     let implicit: Vec<&Root> = repl.prelude.iter().collect();
     match repl.runtime.load_source_with(name, &[(name, text)], &repl.libraries, &implicit, LOAD_FUEL, options).expect("a load") {
         Outcome::Ran { module, last, .. } => {
             repl.runtime.add_to_libraries(&repl.libraries, name, &module);
             repl.loaded.push(module);
-            repl.runtime.print(&last, true)
+            (false, repl.runtime.print(&last, true))
         }
-        Outcome::Raised(raised) => repl.runtime.report(&raised).lines().next().unwrap_or_default().to_string(),
+        Outcome::Raised(raised) => (true, repl.runtime.report(&raised)),
         Outcome::Failed(error) => panic!("{text} did not load: {}", repl.runtime.problem(&error)),
     }
 }
@@ -696,4 +705,212 @@ fn a_finalizer_can_be_added_from_any_expression() {
         "(define co (make-coroutine (lambda () 1))) (co/resume co) (guard (e (#t (error-object-kind e))) (co/finally co car))",
     ]);
     assert!(results[0].contains("(b finished 2) (a finished 2)"), "{results:?}");
+}
+
+/// Runs each of `programs` as [`each_on_both`] does, and returns what they wrote or the whole reports, which must agree too.
+fn reports_on_both(programs: &[&str]) -> Vec<String> {
+    let (mut on_lite, mut on_full) = (lite_arena(1 << 24), arena());
+    let mut results = Vec::new();
+    for (index, text) in programs.iter().enumerate() {
+        let name = format!("main{index}");
+        let lite = ended(&mut on_lite, &name, text, &LITE);
+        let full = ended(&mut on_full, &name, text, &CompilerOptions::DEFAULT);
+        assert_eq!(lite, full, "{text}");
+        results.push(lite.1);
+    }
+    results
+}
+
+/// The procedures are assigned variables, so the optimizer does not inline them. Those that `define` binds are inlined, and a report
+/// shows them too.
+#[test]
+fn a_report_has_the_calls_that_led_to_the_error() {
+    let results = reports_on_both(&[
+        "(define f #f) (define g #f)
+         (set! f (lambda (x) (+ 1 (car x))))
+         (set! g (lambda (x)
+           (+ 1 (f x))))
+         (+ 1 (g 5))",
+        "(define (f x) (+ 1 (car x))) (define (g x)
+           (+ 1 (f x)))
+         (+ 1 (g 5))",
+        "(define (inner x) (car x)) (define call #f)
+         (set! call (lambda (f . a) (guard (e ((eq? e call) #f)) (apply f a))))
+         (define (middle f x) (f x))
+         (define (top) (let ((r (call middle inner 5))) r))
+         (+ 1 (top))",
+        "(define f #f) (set! f (lambda (a b) a)) (+ 1 (f 1))",
+        "(define f #f) (set! f (case-lambda ((a) a) ((a b c) b))) (define (g) (+ 1 (f 1 2))) (g)",
+        "(define f #f) (set! f (lambda (x) (+ 1 (raise (list x 2))))) (define g #f) (set! g (lambda () (+ 1 (f 1)))) (g)",
+        "(define f #f) (set! f (lambda (n) (if (= n 0) (car 'deep) (+ 1 (f (- n 1)))))) (f 100)",
+        "(define (g) later) (define h #f) (set! h (lambda () (+ 1 (g)))) (h) (define later 1)",
+        "(define f #f) (set! f (lambda (x) (let loop ((i 0)) (if (< i 10) (loop (+ i 1)) (+ 1 (vector-ref x i)))))) (f (vector 1))",
+        "(define f #f) (set! f (lambda (xs) (for-each (lambda (x) (vector-ref x 3)) xs) 1)) (f (list (vector 1)))",
+        "(list car (lambda (x) x))",
+        "(define f #f)
+         (set! f (lambda (x)
+           (car x)
+           (list later)))
+         (list (f '(1)))
+         (define later 1)",
+    ]);
+    assert_eq!(results[0], "error: car: wrong type of argument: 5\n  in f (main0:2)\n  in g (main0:4)\n  at main0:5");
+    assert_eq!(results[1], "error: car: wrong type of argument: 5\n  in f [inlined] (main1:1)\n  in g [inlined] (main1:2)\n  at main1:3");
+    assert_eq!(
+        results[2],
+        "error: car: wrong type of argument: 5\n  in inner (main2:1)\n  (...tail calls...)\n  in call (main2:2)\n  in top [inlined] (main2:4)\n  at main2:5"
+    );
+    assert!(results[3].starts_with("error: f: wrong number of arguments (expected 2, got 1)"), "{results:?}");
+    assert_eq!(results[6].matches("in f").count(), 64);
+    assert_eq!(results[11], "error: undefined variable\n  in f (main11:4)\n  at main11:5");
+}
+
+/// A guard that does not take a value raises it again, and the report has the calls of the first raise. The calls of an error object are
+/// recorded at its first raise, unless the guard asks for none.
+#[test]
+fn a_value_that_is_raised_again_keeps_its_calls() {
+    let f = "(define f #f) (define g #f)
+         (set! f (lambda (x) (+ 1 (raise x))))
+         (set! g (lambda (x) (+ 1 (guard (e ((string? e) 1)) (+ 2 (f x))))))";
+    let results = reports_on_both(&[
+        &format!("{f} (g 'boom)"),
+        &format!("{f} (set! f (lambda (x) (+ 1 (car x)))) (g 'boom)"),
+        "(define f #f) (define g #f)
+         (set! f (lambda (x) (+ 1 (car x))))
+         (set! g (lambda () (+ 1 (guard (e #:no-traceback ((string? e) 1)) (+ 2 (f 'boom))))))
+         (g)",
+        "(call-with-exception-handler (lambda (e) 1) (lambda () (+ 1 (raise 'again))))",
+        "(define f #f) (set! f (lambda () (guard (e (#t (car e))) (raise 'x)))) (+ 1 (f))",
+        "(define f #f) (set! f (lambda (x) (+ 1 (car x))))
+         (guard (e (#t (list (error-object-who e) (error-object-traceback e)))) (+ 1 (f 5)))",
+        "(define f #f) (set! f (lambda (x) x)) (guard (e (#t (list (error-object-who e) (length (error-object-irritants e))))) (f))",
+    ]);
+    assert_eq!(results[0], "uncaught: boom\n  in f (main0:2)\n  in g (main0:3)");
+    assert!(results[1].contains("in f"), "{results:?}");
+    assert!(!results[2].contains("in f"), "{results:?}");
+    assert_eq!(results[5], "(car ((f \"main5\" 1) (#f \"main5\" 2)))");
+}
+
+#[test]
+fn a_report_goes_on_in_the_program_that_resumed_a_coroutine() {
+    let f = "(define f #f) (define g #f)
+         (set! f (lambda (x) (+ 1 (raise x))))
+         (define co (make-coroutine (lambda (x) (+ 1 (f x)))))
+         (set! g (lambda () (+ 1 (co/resume co 5))))";
+    let results = reports_on_both(&[
+        &format!("{f} (g)"),
+        &format!("{f} (set! f (lambda (x) (+ 1 (car x)))) (g)"),
+        &format!("{f} (co/finally co (lambda args 1)) (g)"),
+        "(define f #f) (define g #f)
+         (set! f (lambda (x) (+ 1 (co/yield x))))
+         (define co (make-coroutine (lambda (x) (+ 1 (f x))))) (co/resume co 5)
+         (set! g (lambda () (+ 1 (co/resume-error co 'bad))))
+         (g)",
+        "(define last #f) (define g #f)
+         (set! last (lambda args (+ 1 (raise 'from-finalizer))))
+         (define co (make-coroutine (lambda (x) x))) (co/finally co last)
+         (set! g (lambda () (+ 1 (co/resume co 5))))
+         (g)",
+        "(define after #f) (define g #f)
+         (set! after (lambda () (+ 1 (raise 'from-after))))
+         (define co (make-coroutine (lambda (x) (dynamic-wind void (lambda () (co/yield 1)) after)))) (co/resume co 1)
+         (set! g (lambda () (+ 1 (co/close co))))
+         (g)",
+        "(define after #f) (define g #f)
+         (set! after (lambda () (+ 1 (raise 'from-after))))
+         (define co (make-coroutine (lambda (x) (dynamic-wind void (lambda () (co/yield 1)) after)))) (co/resume co 1)
+         (co/finally co (lambda args 1))
+         (set! g (lambda () (+ 1 (co/reset co void))))
+         (g)",
+    ]);
+    assert_eq!(results[0], "uncaught: 5\n  in f (main0:2)\n  in (anonymous) (main0:3)\n  in g (main0:4)");
+    for (result, procedure) in results.iter().zip(["f", "f", "f", "f", "last", "after", "after"]) {
+        assert!(result.contains(&format!("in {procedure} ")) && result.contains("in g "), "{result}");
+    }
+}
+
+/// The full tier leaves the function out here, since a raise in tail position takes the place of its frame.
+#[test]
+fn a_report_has_the_function_that_raises_in_tail_position() {
+    let program = "(define f #f) (define g #f)
+         (set! f (lambda (x) (raise x)))
+         (set! g (lambda () (+ 1 (f 'here))))
+         (g)";
+    assert_eq!(ended(&mut lite_arena(1 << 24), "main", program, &LITE).1, "uncaught: here\n  in f (main:2)\n  in g (main:3)");
+}
+
+#[test]
+fn the_debug_library_sees_what_it_sees_on_the_full_tier() {
+    let results = reports_on_both(&[
+        "(define f #f) (define g #f) (define h #f)
+         (set! f (lambda (k) (let ((r (debug/info k \"n\"))) r)))
+         (set! g (lambda (k) (let ((r (f k))) r)))
+         (set! h (lambda (k) (g k)))
+         (map (lambda (k) (h k)) '(0 1 2 3 4 5 6 7 8 9 10))",
+        "(define f #f) (define g #f)
+         (set! f (lambda (k) (rg/intr debug-info k \"n\")))
+         (set! g (lambda (k) (let ((r (f k))) r)))
+         (list (g 0) (g 1) (g 2) (g 3) (g 4))",
+        "(define f #f) (set! f (lambda (a b . c) (let ((r (call-with-values (lambda () (debug/info 2 \"slna\")) list))) r))) (list (f 1 2))",
+        "(define c #f)
+         (set! c (case-lambda ((x) (let ((r (call-with-values (lambda () (rg/intr debug-info 2 \"na\")) list))) r))
+                              ((x y . z) (let ((r (call-with-values (lambda () (rg/intr debug-info 2 \"na\")) list))) r))))
+         (list (c 1) (c 1 2))",
+        "(define (named a b . c) a)
+         (define either (case-lambda ((x) x) ((x y) y)))
+         (map (lambda (p) (call-with-values (lambda () (debug/info p \"slna\")) list)) (list named either (lambda () 1)))",
+        "(define f #f) (define g #f)
+         (set! f (lambda () (let ((r (debug/traceback \"message\"))) r)))
+         (set! g (lambda () (let ((r (f))) r)))
+         (g)",
+        "(define f #f) (define g #f)
+         (set! f (lambda () (debug/traceback)))
+         (set! g (lambda () (let ((r (f))) r)))
+         (g)",
+        "(define f #f) (set! f (lambda (x) (+ 1 (co/yield x))))
+         (define co (make-coroutine (lambda (x) (+ 1 (f x)))))
+         (define before (list (debug/traceback co) (debug/info co 0 \"n\")))
+         (co/resume co 1)
+         (list before (debug/traceback co) (debug/info co 0 \"n\") (debug/info co 1 \"l\") (debug/info co 9 \"n\"))",
+        "(define f #f)
+         (define co (make-coroutine (lambda () (list (f)))))
+         (define main (co/running))
+         (set! f (lambda () (debug/traceback main)))
+         (define g #f) (set! g (lambda () (let ((r (co/resume co))) r)))
+         (list (g))",
+        "(debug/info 1 \"f\")",
+        "(debug/info 'x \"s\")",
+        "(debug/traceback 5)",
+        "(define f #f) (set! f (lambda () (let ((r (debug/info 1 \"sl\"))) r))) (f)",
+        "(begin (debug/info 1 \"slna\") 5)",
+    ]);
+    assert_eq!(results[1], "(\"info\" #nil \"g\" #nil #nil)");
+    assert_eq!(results[3], "((\"c\" 1 #f) (\"c\" 2 #t))");
+    assert!(results[4].starts_with("((\"main4\" 1 \"named\" 2 #t) (\"main4\" 2 \"either\" 1 #f) "), "{results:?}");
+}
+
+/// Compiled code reported such a coroutine as malformed code before.
+#[test]
+fn a_coroutine_that_has_ended_has_no_calls() {
+    let results = reports_on_both(&["(define co (make-coroutine (lambda (x) x))) (co/resume co 1) (list (debug/traceback co) (debug/info co 0 \"n\"))"]);
+    assert_eq!(results, ["(\"\" #nil)"]);
+}
+
+/// A stress build collects at the start of each raise.
+#[test]
+fn a_raise_goes_on_after_a_collection() {
+    let program = "
+        (define f #f) (define g #f)
+        (set! f (lambda (n x) (if (= n 0) (+ 1 (raise x)) (+ 1 (f (- n 1) x)))))
+        (define (inside x)
+          (define co (make-coroutine (lambda () (+ 1 (f 3 x)))))
+          (co/finally co (lambda args 1))
+          (guard (e ((string? e) 1)) (co/resume co)))
+        (let loop ((i 0)) (if (< i 300) (begin (guard (e ((equal? e (list i)) 1)) (inside (list i))) (loop (+ i 1))) 1))
+        (set! g (lambda (x) (+ 1 (inside x))))
+        (g 'last)";
+    let report = ended(&mut lite_arena(1 << 21), "main", program, &LITE);
+    assert_eq!(report, ended(&mut arena(), "main", program, &CompilerOptions::DEFAULT));
+    assert_eq!(report.1.matches("in f (main:3)").count(), 4);
+    assert!(report.1.starts_with("uncaught: last\n  in f") && report.1.contains("in g (main:9)"), "{report:?}");
 }

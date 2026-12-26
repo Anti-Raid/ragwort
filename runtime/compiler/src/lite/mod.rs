@@ -3,6 +3,7 @@
 
 mod emit;
 pub mod op;
+mod sites;
 
 use ragwort_common_core::module::Modules;
 use ragwort_common_core::objects::{Module, ModuleFields};
@@ -18,7 +19,8 @@ use crate::compiler::{Called, RuntimeAccess};
 use crate::front::{CompileError, Compiled, Lowered, Made, MachineOp, Request, ir, module};
 use crate::passes::{CompilerOptions, Pipeline, Prim};
 use emit::{Constant, Function, ToLite};
-use op::{Op, WANT_NONE};
+use op::{Op, WANT_ALL, WANT_NONE};
+use sites::SiteTable;
 
 /// Compiles forms into [`LiteClosure`]s, which need no linking.
 pub struct LiteCompiler<'r> {
@@ -48,6 +50,8 @@ impl<'r> LiteCompiler<'r> {
                     | Request::Close
                     | Request::Reset
                     | Request::Finally
+                    | Request::DebugInfo
+                    | Request::DebugTraceback
             ),
             Prim::Machine(op) => matches!(
                 op,
@@ -98,7 +102,7 @@ impl<'r> LiteCompiler<'r> {
             }
             templates.push(Made { slot: snapshot.slot, inline, whole: snapshot.whole });
         }
-        let thunk = Self::link(mc, module, &constants, emitted.functions)?;
+        let thunk = Self::link(mc, module, &constants, emitted.functions, names)?;
         Ok(Compiled { thunk, templates })
     }
 
@@ -109,7 +113,13 @@ impl<'r> LiteCompiler<'r> {
     }
 
     /// Puts the functions of a form into the arena, and returns a closure of the first one.
-    fn link<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, Module>, templates: &[Value<'gc>], functions: Vec<Function<'gc>>) -> Result<Value<'gc>, CompileError> {
+    fn link<'gc>(
+        mc: &Mutation<'gc>,
+        module: Gc<'gc, Module>,
+        templates: &[Value<'gc>],
+        functions: Vec<Function<'gc>>,
+        origins: &ir::Origins<'gc>,
+    ) -> Result<Value<'gc>, CompileError> {
         let vectors = Vectors::new(mc);
         let templates = if templates.is_empty() {
             Value::FALSE
@@ -119,7 +129,12 @@ impl<'r> LiteCompiler<'r> {
         let mut codes: Vec<Option<Value<'gc>>> = vec![None; functions.len()];
         let mut first = None;
         // A function comes before the ones inside it, whose code it refers to, so the last one is made first.
-        for (number, function) in functions.into_iter().enumerate().rev() {
+        for (number, mut function) in functions.into_iter().enumerate().rev() {
+            let mut sites = SiteTable::new(origins, function.lambda);
+            function.body.sites = Some(sites.finish(mc, function.constants.len(), &function.sites)?);
+            for value in sites.values {
+                function.constants.push(Constant::Value(value));
+            }
             let bytes = function.body.bytes();
             Pipeline::admit_bytes(mc, bytes, bytes)?;
             let body = mc.frozen_owning(function.body, bytes).map_err(|_| CompileError::OutOfMemory)?;
@@ -165,13 +180,15 @@ impl<'r> LiteCompiler<'r> {
                 Op::Move { to: 0, from: 1 },
                 Op::Loop { offset: back },
                 Op::Car { to: 2, from: 0 },
-                Op::TailCall { base: 2, count: 0 },
+                // Not a tail call, which a traceback would show.
+                Op::Call { base: 2, count: 0, want: WANT_ALL },
+                Op::ReturnTop { base: 2 },
             ] {
                 ops.push(op.pack());
             }
         }
         let clause = LiteClause { required: 0, optional: 0, rest: false, entry: 0 };
-        let body = LiteBody { ops: ops.into(), clauses: [clause].into(), guards: [].into(), registers: 4, upvalues: 0, exact: 0, cells: [].into() };
+        let body = LiteBody { ops: ops.into(), clauses: [clause].into(), guards: [].into(), registers: 4, upvalues: 0, exact: 0, cells: [].into(), sites: None };
         let bytes = body.bytes();
         let code = LiteCode::new(mc, Some(module), Value::FALSE, mc.frozen_owning(body, bytes)?, 2, Value::VOID)?;
         code.items(mc).set(mc, 0, forms);

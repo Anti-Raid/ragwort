@@ -23,8 +23,13 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 self.finish(from, dest)
             }
             Prim::Slot(op, slot) => self.slot(op, slot, args, dest, free),
-            Prim::Machine(MachineOp::CaughtTrace) => self.quote(Value::FALSE, dest, free),
             Prim::Machine(op) if args.len() <= 2 => {
+                if op == MachineOp::CaughtTrace {
+                    // A handler takes the calls before it does anything else.
+                    for guard in &mut self.guards[self.handled..] {
+                        guard.takes_trace = true;
+                    }
+                }
                 let first = Self::row(dest, free);
                 let at = self.register(first)?;
                 self.push_row(args, first);

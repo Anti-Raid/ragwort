@@ -191,7 +191,9 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::Yield { base, .. }
                 | Op::YieldTop { base, .. }
                 | Op::ResumeError { base, .. }
-                | Op::Close { base, .. } => {
+                | Op::Close { base, .. }
+                | Op::DebugInfo { base, .. }
+                | Op::DebugTraceback { base, .. } => {
                     self.tick()?;
                     let at = frame.slot(base);
                     self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
@@ -225,6 +227,7 @@ impl<'gc> Machine<'_, 'gc> {
                 }
 
                 Op::Raise { from } => return Err(Stop::Raise(frame.get(from))),
+                Op::RaiseAgain { from } => return Err(self.raise_again(frame.base, pc - 1, frame.slot(from))),
                 Op::Fault { kind } => return Err(self.fault(Fault::of_kind(kind as usize).unwrap_or(Fault::Malformed))),
 
                 Op::Intrinsic0 { base, number } => self.intrinsic_at(number, frame.slot(base), 0)?,

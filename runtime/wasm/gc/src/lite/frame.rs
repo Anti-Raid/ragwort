@@ -58,6 +58,8 @@ impl<'gc> Frame<'gc> {
             | Op::YieldTop { want, .. }
             | Op::ResumeError { want, .. }
             | Op::Close { want, .. }
+            | Op::DebugInfo { want, .. }
+            | Op::DebugTraceback { want, .. }
             | Op::HostCall { want, .. }
             | Op::HostCallTop { want, .. } => Some(want),
             _ => None,
@@ -89,14 +91,22 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Returns the link for a call from the frame at `caller`, which goes on with operation `pc`, to a frame at `base`.
     pub(super) fn link(caller: usize, pc: usize, base: usize) -> u64 {
-        ((base - caller) as u64) << 32 | (pc as u64) << 1
+        ((base - caller) as u64) << 33 | (pc as u64) << 1
+    }
+
+    /// The bit of a link that says that a tail call replaced the frame that was called with it. Tracebacks show this.
+    const TAIL: u64 = 1 << 32;
+
+    /// Returns whether `link` has [`Machine::TAIL`].
+    pub(super) fn is_tail(link: u64) -> bool {
+        link & Self::TAIL != 0
     }
 
     /// Returns the operation in `link` that the caller goes on with, and the distance to its registers. No operation is 0, as a call is
     /// always before the one that the caller goes on with.
     #[inline(always)]
     pub(super) fn split(link: u64) -> (usize, usize) {
-        ((link as u32 >> 1) as usize, (link >> 32) as usize)
+        ((link as u32 >> 1) as usize, (link >> 33) as usize)
     }
 
     /// Makes sure that the segment has `count` slots after the first `used` ones.
@@ -175,6 +185,8 @@ impl<'gc> Machine<'_, 'gc> {
         let callee = self.callee(at, count)?;
         let to = base - 2;
         self.slots[to].set(self.slots[at].get());
+        let link = &self.slots[to + 1];
+        link.set(link.get() | Self::TAIL);
         let kept = count.min(callee.clause.required as usize + callee.clause.optional as usize);
         for index in 0..kept {
             self.slots[to + 2 + index].set(self.slots[at + 2 + index].get());
@@ -237,7 +249,7 @@ impl<'gc> Machine<'_, 'gc> {
         } else if !takes(want, count) {
             // The error belongs to the call. Until it is made, the return can run again.
             return Err(match self.wrong_count(want) {
-                Stop::Raise(raised) => self.go_to(Next::Raise { base: caller.base, at: Some(next - 1), raised }),
+                Stop::Raise(raised) => self.go_to(Next::Raise(Raise::new(caller.base, Some(next - 1), raised))),
                 stop => stop,
             });
         }

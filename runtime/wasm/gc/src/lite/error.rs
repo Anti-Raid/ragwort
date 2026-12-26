@@ -15,15 +15,26 @@ impl<'gc> Machine<'_, 'gc> {
     }
 
     /// Raises `raised` as [`Next::Raise`] says. Goes on in the handler of the nearest guard, also in a program that waits for this one.
+    ///
+    /// If memory runs out, `raise` is where the raise goes on after a collection.
     #[cold]
     #[inline(never)]
-    pub(super) fn catch(&mut self, mut base: usize, mut at: Option<usize>, raised: Value<'gc>) -> Run<'gc, Next<'gc>> {
+    pub(super) fn catch(&mut self, raise: &mut Raise<'gc>) -> Run<'gc, Next<'gc>> {
         self.open_end = 0;
+        let raised = raise.raised;
+        let (mut base, mut at) = (raise.base, raise.at);
         loop {
             if let Some(at) = at {
                 let frame = self.frame(base).map_err(Stop::status)?;
                 for guard in &frame.body.guards {
                     if (guard.start as usize..guard.end as usize).contains(&at) {
+                        let is_error = raised.downcast::<Condition>(self.mc).is_some();
+                        if guard.traced && (is_error || guard.takes_trace) {
+                            raise.trace = self.record(raise.base, raise.at, raised, raise.trace)?;
+                        }
+                        if guard.takes_trace {
+                            self.stacks.raise_trace = raise.trace.to_bits();
+                        }
                         frame.set(guard.caught, raised);
                         return Ok(Next::Run(frame, guard.handler as usize));
                     }
@@ -32,18 +43,41 @@ impl<'gc> Machine<'_, 'gc> {
             let (next, distance) = Self::split(self.slots[base - 1].get());
             if next != 0 {
                 (base, at) = (base - distance, Some(next - 1));
-            } else if distance != 0 {
+                continue;
+            }
+            // The frames up to here are left, so the calls are recorded now.
+            raise.trace = self.record(raise.base, raise.at, raised, raise.trace)?;
+            if distance != 0 {
                 // A finalizer raised this. It takes the place of the outcome, and the other finalizers do not run.
                 (base, at) = (base - distance, None);
             } else if self.stacks.current == self.home {
+                self.stacks.raise_trace = raise.trace.to_bits();
                 return Ok(Next::Finished(Finished::Raised(raised.to_bits())));
             } else {
-                match self.failed_coroutine(raised)? {
-                    Next::Raise { base: waiting, .. } => (base, at) = (waiting, None),
+                match self.failed_coroutine(raised, raise.trace)? {
+                    Next::Raise(next) => (base, at) = (next.base, None),
                     next => return Ok(next),
                 }
             }
+            (raise.base, raise.at) = (base, at);
         }
+    }
+
+    /// Does [`Machine::catch`]. A stress build collects before each raise, except for one that goes on after a collection, which `goes_on`
+    /// says and which this clears.
+    pub(super) fn catch_or_stress(&mut self, raise: &mut Raise<'gc>, goes_on: &mut bool) -> Run<'gc, Next<'gc>> {
+        if cfg!(feature = "stress") && !std::mem::take(goes_on) {
+            return Err(Stop::Exit(Exit::Due));
+        }
+        self.catch(raise)
+    }
+
+    /// Returns the stop for operation `at` of the frame at `base`, which raises the value in slot `from` again. Its trace is in the next slot.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn raise_again(&mut self, base: usize, at: usize, from: usize) -> Stop<'gc> {
+        let (raised, trace) = (Value::from_bits(self.slots[from].get()), Value::from_bits(self.slots[from + 1].get()));
+        self.go_to(Next::Raise(Raise { base, at: Some(at), raised, trace }))
     }
 
     /// Returns the raise of an error object made with `made`.

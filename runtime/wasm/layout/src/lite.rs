@@ -16,6 +16,59 @@ pub struct LiteBody {
     pub exact: u32,
     /// One for each table operation with a constant key.
     pub cells: Box<[LiteCell]>,
+    /// `None` for code that no source describes. Its calls are in no traceback.
+    pub sites: Option<LiteSites>,
+}
+
+/// Where a function and its operations are in the source. Only error reports and the debug library read it.
+///
+/// The names and sources are values, so they are among the items of the code, after the constants. The fields here give their positions
+/// from item `values` on. The first one is the name of the function: a symbol, `#f` for none, or void for a top-level form. The second one
+/// is the source of its definition.
+pub struct LiteSites {
+    pub values: u32,
+    /// The byte offset of the definition in its source.
+    pub offset: u32,
+    /// In the order of the operations. Operations that cannot raise may be missing.
+    pub rows: Box<[LiteSite]>,
+    pub inlined: Box<[LiteInlined]>,
+}
+
+/// The source site of the operations from `start` up to that of the next row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiteSite {
+    pub start: u32,
+    pub offset: u32,
+    pub source: u16,
+    /// The inlined call that the operations are part of, as its position in [`LiteSites::inlined`] plus 1, or 0 for none.
+    pub inlined: u16,
+}
+
+/// A call that the compiler replaced with the body of the called procedure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiteInlined {
+    /// The offset of the call in its source.
+    pub offset: u32,
+    pub name: u16,
+    pub source: u16,
+    /// The inlined call around this one, as in [`LiteSite::inlined`]. It has a lower number.
+    pub outer: u16,
+}
+
+impl LiteSites {
+    /// The position of the name of the function among the values.
+    pub const NAME: u16 = 0;
+    /// The position of the source of the definition among the values.
+    pub const SOURCE: u16 = 1;
+
+    /// Returns the row of operation `at`, or that of the definition if it has none.
+    pub fn row(&self, at: u32) -> LiteSite {
+        let after = self.rows.partition_point(|row| row.start <= at);
+        match after.checked_sub(1).and_then(|index| self.rows.get(index)) {
+            Some(row) => *row,
+            None => LiteSite { start: 0, offset: self.offset, source: Self::SOURCE, inlined: 0 },
+        }
+    }
 }
 
 /// What a table operation remembers about the last table that it met, so that it finds the value there without a search.
@@ -63,6 +116,10 @@ pub struct LiteGuard {
     pub handler: u32,
     /// The register that gets the raised value.
     pub caught: u8,
+    /// Whether an error object that it catches gets the calls that led to the raise.
+    pub traced: bool,
+    /// Whether the handler takes these calls for any other value.
+    pub takes_trace: bool,
 }
 
 impl LiteBody {
@@ -76,6 +133,10 @@ impl LiteBody {
 
     /// Returns the bytes that the body holds outside itself.
     pub fn bytes(&self) -> usize {
-        size_of_val(&*self.ops) + size_of_val(&*self.clauses) + size_of_val(&*self.guards) + size_of_val(&*self.cells)
+        let mut bytes = size_of_val(&*self.ops) + size_of_val(&*self.clauses) + size_of_val(&*self.guards) + size_of_val(&*self.cells);
+        if let Some(sites) = &self.sites {
+            bytes += size_of_val(&*sites.rows) + size_of_val(&*sites.inlined);
+        }
+        bytes
     }
 }

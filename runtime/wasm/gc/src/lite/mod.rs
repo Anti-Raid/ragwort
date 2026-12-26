@@ -3,8 +3,8 @@
 //! # Frames
 //!
 //! A call's frame is on the running segment: the procedure, the **link**, then the registers. The link holds the operation to go on with
-//! in the caller, and how many slots below this frame's registers the caller's are. It is even, so the collector reads it as a fixnum.
-//! The first frame of a run or of a coroutine has the link 0.
+//! in the caller, how many slots below this frame's registers the caller's are, and whether a tail call replaced the frame that was called
+//! with it. It is even, so the collector reads it as a fixnum. The first frame of a run or of a coroutine is called with the link 0.
 //!
 //! # Collections
 //!
@@ -17,7 +17,7 @@ use std::convert::Infallible;
 
 use ragwort_common_core::equal::{Equality, PER_FUEL};
 use ragwort_common_core::kind::Kind;
-use ragwort_common_core::objects::{self, BoxFields, Condition};
+use ragwort_common_core::objects::{self, BoxFields, Condition, ConditionFields};
 use ragwort_common_core::packed::Packed;
 use ragwort_common_core::report::Reports;
 use ragwort_common_core::{Fault, Fuel};
@@ -33,7 +33,7 @@ use ragwort_wasm_layout::KINDS;
 use ragwort_wasm_layout::lite::{LiteBody, LiteCell, LiteClause};
 
 use super::records::debug::WasmCode;
-use switch::{FIRST_BASE, HostCall};
+use switch::HostCall;
 use super::{SLOT, Stacks};
 use crate::intrinsics::WasmBackend;
 use crate::{
@@ -47,6 +47,7 @@ mod error;
 mod frame;
 mod prims;
 mod switch;
+pub(crate) mod trace;
 pub(crate) use switch::is_coroutine;
 
 /// The calls and loop rounds between two looks at the collector and the allowance of work.
@@ -99,8 +100,9 @@ enum Pending {
     Closed,
     /// Calls the next finalizer of a coroutine, or goes on as the coroutine ended.
     Finalize,
-    /// Ends the running coroutine with the raise of the value in slot `State::base`.
-    Fail,
+    /// Goes on with a raise from slot `State::base` and `at`, as [`Raise`] has them. The value is in `Window::value`, and its trace in
+    /// `Stacks::raise_trace`.
+    Raise { at: Option<usize> },
     /// Goes on after a host function that replied with `status`. `fault` is the last-error word after the call.
     Reply { status: i32, fault: i32 },
 }
@@ -316,9 +318,25 @@ enum Next<'gc> {
     Run(Frame<'gc>, usize),
     /// Does this first. The number is `State::base`.
     Pending(usize, Pending),
-    /// Raises `raised` in operation `at` of the frame at `base`, or with no `at` in the call whose link is before slot `base`.
-    Raise { base: usize, at: Option<usize>, raised: Value<'gc> },
+    Raise(Raise<'gc>),
     Finished(Finished),
+}
+
+/// The raise of `raised` in operation `at` of the frame at `base`, or with no `at` in the call whose link is before slot `base`.
+struct Raise<'gc> {
+    base: usize,
+    at: Option<usize>,
+    raised: Value<'gc>,
+    /// The calls that led to the first raise of a value that is no error object, or `#f` until they are recorded. An error object has its
+    /// own.
+    trace: Value<'gc>,
+}
+
+impl<'gc> Raise<'gc> {
+    /// Returns a raise whose calls are not recorded yet.
+    fn new(base: usize, at: Option<usize>, raised: Value<'gc>) -> Self {
+        Raise { base, at, raised, trace: Value::FALSE }
+    }
 }
 
 /// Where [`Machine::operations`] stopped.
@@ -373,6 +391,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
 
     /// Runs the loop. On an exit that a run can go on from, `state` is where.
     fn go(&mut self, state: &mut State) -> Exit {
+        let mut goes_on = matches!(state.pending, Some(Pending::Raise { .. }));
         let mut next = match state.pending.take() {
             Some(Pending::Reply { status, fault }) => {
                 self.stacks.in_host_call = state.in_host_call;
@@ -397,7 +416,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
                     let mut stopped = Stopped { base: frame.base, pc };
                     let Err(stop) = self.operations(frame, pc, &mut stopped);
                     match stop {
-                        Stop::Raise(raised) => Next::Raise { base: stopped.base, at: Some(stopped.pc - 1), raised },
+                        Stop::Raise(raised) => Next::Raise(Raise::new(stopped.base, Some(stopped.pc - 1), raised)),
                         Stop::Next => match self.next.take() {
                             Some(next) => next,
                             None => return Exit::Fatal(ERR_INVALID_ARG),
@@ -423,27 +442,35 @@ impl<'m, 'gc> Machine<'m, 'gc> {
                 }
                 Next::Pending(base, pending) => match self.begin(base, pending) {
                     Ok(next) => next,
-                    Err(Stop::Raise(raised)) => Next::Raise { base, at: None, raised },
+                    Err(Stop::Raise(raised)) => Next::Raise(Raise::new(base, None, raised)),
                     Err(Stop::Next) => return Exit::Fatal(ERR_INVALID_ARG),
                     Err(Stop::Exit(exit)) => {
                         (state.base, state.pending) = (base, Some(pending));
                         let count = match pending {
                             Pending::Call(count) | Pending::Resume(count) => count,
-                            Pending::Finalize | Pending::Closed => 2,
+                            Pending::Closed => 3,
+                            Pending::Finalize | Pending::Exits => 2,
                             _ => 1,
                         };
                         self.stacks.set_used(base + count);
                         return exit;
                     }
                 },
-                Next::Raise { base, at, raised } => match self.catch(base, at, raised) {
+                Next::Raise(mut raise) => match self.catch_or_stress(&mut raise, &mut goes_on) {
                     Ok(next) => next,
-                    Err(Stop::Exit(Exit::Full)) => {
-                        // The raise got to the end of a coroutine, which needs its slots no more.
-                        self.slots[FIRST_BASE].set(raised.to_bits());
-                        (state.base, state.pending) = (FIRST_BASE, Some(Pending::Fail));
-                        self.stacks.set_used(FIRST_BASE + 1);
-                        return Exit::Full;
+                    Err(Stop::Exit(exit @ (Exit::Full | Exit::Due))) => {
+                        let mut end = raise.base;
+                        if raise.at.is_some() {
+                            match self.frame(raise.base) {
+                                Ok(frame) => end += frame.body.registers as usize,
+                                Err(status) => return Exit::Fatal(status),
+                            }
+                        }
+                        self.stacks.window.value.set(raise.raised.to_bits());
+                        self.stacks.raise_trace = raise.trace.to_bits();
+                        (state.base, state.pending) = (raise.base, Some(Pending::Raise { at: raise.at }));
+                        self.stacks.set_used(end);
+                        return exit;
                     }
                     Err(Stop::Exit(exit)) => return exit,
                     Err(_) => return Exit::Fatal(ERR_INVALID_ARG),
@@ -466,7 +493,10 @@ impl<'m, 'gc> Machine<'m, 'gc> {
             Pending::Exits => self.exit(base),
             Pending::Closed => self.closed(base),
             Pending::Finalize => self.finalize(base),
-            Pending::Fail => self.failed_coroutine(Value::from_bits(self.slots[base].get())),
+            Pending::Raise { at } => {
+                let (raised, trace) = (self.stacks.window.value.get(), self.stacks.raise_trace);
+                Ok(Next::Raise(Raise { base, at, raised: Value::from_bits(raised), trace: Value::from_bits(trace) }))
+            }
             Pending::Reply { .. } => Err(Stop::malformed()),
         }
     }

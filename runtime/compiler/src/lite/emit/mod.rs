@@ -41,8 +41,13 @@ pub enum Constant<'gc> {
 
 /// The code of one function, before it is put into the arena.
 pub struct Function<'gc> {
+    /// Without its table of sites.
     pub body: LiteBody,
     pub constants: Vec<Constant<'gc>>,
+    /// The number of its lambda, or `None` for the form's thunk.
+    pub lambda: Option<u32>,
+    /// The source sites of its operations: the first operation of each range, and the number of the site.
+    pub sites: Vec<(u32, u32)>,
 }
 
 /// The functions of a form. The first one is the form's thunk. A function comes before the ones inside it.
@@ -148,6 +153,7 @@ struct Guard {
     start: u32,
     /// The ranges of its body that it does not cover.
     holes: Vec<(u32, u32)>,
+    traced: bool,
     /// Where its value goes.
     dest: Dest,
 }
@@ -177,6 +183,12 @@ struct Code<'e, 't, 'id, 'gc> {
     form: &'e mut Emitter<'t, 'id, 'gc>,
     /// The tasks that are left, the next one last.
     todo: Vec<Task<'id>>,
+    /// The source site of each task in `todo`: that of the expression that pushed it.
+    todo_sites: Vec<u32>,
+    /// The source site of the operations that are emitted now, or 0 for none.
+    site: u32,
+    /// See [`Function::sites`].
+    sites: Vec<(u32, u32)>,
     ops: Vec<u32>,
     constants: Vec<Constant<'gc>>,
     numbers: HashMap<u64, u16>,
@@ -190,6 +202,8 @@ struct Code<'e, 't, 'id, 'gc> {
     joins: HashMap<Var, Join<'id>>,
     entered: Vec<Guard>,
     guards: Vec<LiteGuard>,
+    /// The first of `guards` whose handler is the one that was started last.
+    handled: usize,
     /// The most registers that a clause uses.
     used: u32,
     /// Whether conditional jumps are written as a skipped far jump, since the function is too long for theirs.
@@ -218,6 +232,9 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
         let mut code = Code {
             form: self,
             todo: Vec::new(),
+            todo_sites: Vec::new(),
+            site: 0,
+            sites: Vec::new(),
             ops: Vec::new(),
             constants: Vec::new(),
             numbers: HashMap::default(),
@@ -229,11 +246,13 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
             joins: HashMap::default(),
             entered: Vec::new(),
             guards: Vec::new(),
+            handled: 0,
             used: 0,
             far,
         };
         let mut clauses = Vec::new();
         let mut upvalues = 0;
+        let mut lambda = None;
         match body {
             Body::Form(root) => {
                 code.body(root, 0)?;
@@ -241,6 +260,7 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
             }
             Body::Closure(fun) => {
                 upvalues = field(l4[l4[fun].captures].len())?;
+                lambda = Some(l4[fun].id);
                 for &clause in &l4[l4[fun].clauses] {
                     let entry = code.at()?;
                     code.pinned = entry;
@@ -274,8 +294,9 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
             registers: field(code.used as usize)?,
             upvalues,
             cells: code.cells.into(),
+            sites: None,
         };
-        Ok(Some(Function { body, constants: code.constants }))
+        Ok(Some(Function { body, constants: code.constants, lambda, sites: code.sites }))
     }
 }
 
@@ -283,10 +304,15 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     /// Emits a function's body, whose parameters are in the registers below `free`.
     fn body(&mut self, id: Id<'id>, free: u32) -> Result<(), CompileError> {
         self.todo.push(Task::Expr { id, dest: Dest::Tail, free });
-        while let Some(task) = self.todo.pop() {
+        self.todo_sites.push(0);
+        while let (Some(task), Some(site)) = (self.todo.pop(), self.todo_sites.pop()) {
             let left = self.todo.len();
+            self.site = site;
             match task {
-                Task::Expr { id, dest, free } => self.expr(id, dest, free)?,
+                Task::Expr { id, dest, free } => {
+                    self.site = self.form.l4.site(id);
+                    self.expr(id, dest, free)?;
+                }
                 Task::Op(op) => self.emit(op)?,
                 Task::OutsideOp(op, guards) => self.emit_outside(op, guards)?,
                 Task::Finish { from, dest } => self.finish(from, dest)?,
@@ -298,6 +324,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 Task::EndGuard { label, caught } => self.end_guard(label, caught)?,
             }
             self.todo[left..].reverse();
+            self.todo_sites.resize(self.todo.len(), self.site);
         }
         Ok(())
     }
@@ -335,7 +362,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 self.todo.push(Task::Expr { id: first, dest: Dest::Drop, free });
                 self.todo.push(Task::Expr { id: second, dest, free });
             }
-            Node::Guard(var, _, body, handler) => self.guard(var, body, handler, dest, free)?,
+            Node::Guard(var, traced, body, handler) => self.guard(var, traced, body, handler, dest, free)?,
             Node::Outside(guards, call) => match l4[call] {
                 Node::App(callee, args) => {
                     let index = self.entered.len().checked_sub(guards as usize).ok_or(CompileError::InvalidIrFound("a call outside more guards than there are"))?;

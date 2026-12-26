@@ -176,6 +176,10 @@ impl<'gc> Machine<'_, 'gc> {
                     Err(status) => Err(Stop::status(status)),
                 };
             }
+            MachineOp::CaughtTrace => {
+                let trace = std::mem::replace(&mut self.stacks.raise_trace, Value::FALSE.to_bits());
+                return Ok(Value::from_bits(trace));
+            }
             MachineOp::MakeWinder => {
                 let after = Value::from_bits(self.slots[at + 1].get());
                 return Ok(Value::object(self.mc, WasmWinder::new(self.mc, value, after, Value::NULL)?));
@@ -187,7 +191,7 @@ impl<'gc> Machine<'_, 'gc> {
         let made = match op {
             MachineOp::ErrorObjectWho => reports.who(condition),
             MachineOp::ErrorObjectIrritants => Ok(reports.irritants(condition)),
-            MachineOp::ErrorObjectTraceback => Ok(Value::NULL),
+            MachineOp::ErrorObjectTraceback => reports.traceback(condition.trace(self.mc)),
             _ => return Err(Stop::malformed()),
         };
         made.map_err(|fault| Stop::status(code(fault)))

@@ -157,12 +157,13 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     }
 
     /// Emits a guard. `body` runs with the guard, and `handler` without it.
-    pub(super) fn guard(&mut self, var: Var, body: Id<'id>, handler: Id<'id>, dest: Dest, free: u32) -> Result<(), CompileError> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>, dest: Dest, free: u32) -> Result<(), CompileError> {
         self.register(free)?;
         self.form.registers.insert(var, free);
         let start = self.at()?;
         self.pinned = start;
-        self.entered.push(Guard { start, holes: Vec::new(), dest });
+        self.entered.push(Guard { start, holes: Vec::new(), traced, dest });
         let inside = if dest == Dest::Tail {
             Dest::Returned
         } else {
@@ -186,10 +187,11 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         let handler = self.at()?;
         self.pinned = handler;
         let caught = self.register(caught)?;
+        self.handled = self.guards.len();
         let mut start = guard.start;
         for (from, to) in guard.holes.into_iter().chain([(end, end)]) {
             if start < from {
-                self.guards.push(LiteGuard { start, end: from, handler, caught });
+                self.guards.push(LiteGuard { start, end: from, handler, caught, traced: guard.traced, takes_trace: false });
             }
             start = to;
         }

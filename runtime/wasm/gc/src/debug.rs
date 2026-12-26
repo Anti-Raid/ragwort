@@ -27,11 +27,13 @@ use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
+use ragwort_wasm_layout::lite::LiteSites;
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RecordKind};
 
 use super::{Frames, Landing, Stacks, Traces, status_fault};
+use crate::coroutines::lite::trace::{Calls, Step};
 use crate::{
-    ERROR_SENTINEL, ErrorCode, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields,
+    ERROR_SENTINEL, ErrorCode, LiteClosure, LiteClosureFields, LiteCode, LiteCodeFields, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields,
     WasmContinuation, WasmCoroutine, WasmCoroutineFields, WasmJump, WasmJumpFields, clear_error, code, set_last_error, with_arena_mut, with_mutation_i32,
 };
 
@@ -167,15 +169,45 @@ fn levels_of<'gc>(mc: &Mutation<'gc>, entry: Value<'gc>, levels: &mut Vec<Level<
     }
 }
 
+/// Appends the levels of operation `at` of `code`, innermost first. Adds none if no source describes the code.
+fn levels_of_lite<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, LiteCode>, at: usize, levels: &mut Vec<Level<'gc>>) {
+    let Some(body) = code.body(mc) else { return };
+    let Some(sites) = &body.sites else { return };
+    let items = code.items(mc);
+    let value = |number: u16| items.get(sites.values as usize + number as usize);
+    let row = sites.row(u32::try_from(at).unwrap_or(u32::MAX));
+    let (mut source, mut offset, mut inlined) = (row.source, row.offset, row.inlined);
+    while let Some(call) = (inlined as usize).checked_sub(1).and_then(|index| sites.inlined.get(index)) {
+        levels.push(Level { name: value(call.name), source: value(source), offset, arity: INLINED });
+        (source, offset, inlined) = (call.source, call.offset, call.outer);
+    }
+    // The clauses are in the order of their operations.
+    let clause = body.clauses.iter().rfind(|clause| clause.entry as usize <= at);
+    let arity = clause.map_or(0, |clause| (i64::from(clause.required) + i64::from(clause.optional)) << 1 | i64::from(clause.rest));
+    levels.push(Level { name: value(LiteSites::NAME), source: value(source), offset, arity });
+}
+
+/// Returns the level of the definition of `procedure`, if a source describes its code.
+fn definition<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Level<'gc>> {
+    let mut levels = Vec::new();
+    if let Some(closure) = procedure.downcast::<LiteClosure>(mc) {
+        let code = closure.code(mc)?;
+        levels_of_lite(mc, code, 0, &mut levels);
+        let sites = code.body(mc)?.sites.as_ref()?;
+        let source = code.items(mc).get(sites.values as usize + LiteSites::SOURCE as usize);
+        return Some(Level { source, offset: sites.offset, ..levels.pop()? });
+    }
+    levels_of(mc, function_entry(mc, procedure)?, &mut levels);
+    levels.pop()
+}
+
 /// What the runtime knows about compiled code, for [`Reports`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WasmCode;
 
 impl<'gc> CodeInfo<'gc> for WasmCode {
     fn procedure_name(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Symbol<'gc>> {
-        let mut levels = Vec::new();
-        levels_of(mc, function_entry(mc, procedure)?, &mut levels);
-        Symbol::of(levels.last()?.name)
+        Symbol::of(definition(mc, procedure)?.name)
     }
 
     fn procedure_arity(self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<ExpectedArity> {
@@ -183,11 +215,17 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
             return Some(expected_of(closure.arity(mc)));
         }
         // A `case-lambda` takes what any of its clauses takes
-        let closure = procedure.downcast::<WasmCaseClosure>(mc)?;
-        let items = closure.clauses(mc)?.items(mc);
-        let mut shapes = Vec::with_capacity(items.len());
-        for index in 0..items.len() {
-            shapes.push(shape_of((items.get(index) >> 32) as u32));
+        let mut shapes = Vec::new();
+        if let Some(closure) = procedure.downcast::<LiteClosure>(mc) {
+            for clause in &closure.code(mc)?.body(mc)?.clauses {
+                shapes.push(Shape { required: clause.required.into(), optional: clause.optional.into(), rest: clause.rest });
+            }
+        } else {
+            let closure = procedure.downcast::<WasmCaseClosure>(mc)?;
+            let items = closure.clauses(mc)?.items(mc);
+            for index in 0..items.len() {
+                shapes.push(shape_of((items.get(index) >> 32) as u32));
+            }
         }
         if let [only] = shapes[..] {
             return Some(ExpectedArity::from(only));
@@ -196,11 +234,14 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
     }
 
     fn is_procedure(self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-        value.downcast::<WasmClosure>(mc).is_some() || value.downcast::<WasmCaseClosure>(mc).is_some() || value.downcast::<WasmContinuation>(mc).is_some()
+        value.downcast::<WasmClosure>(mc).is_some()
+            || value.downcast::<WasmCaseClosure>(mc).is_some()
+            || value.downcast::<WasmContinuation>(mc).is_some()
+            || value.downcast::<LiteClosure>(mc).is_some()
     }
 
     fn object_name(self, mc: &Mutation<'gc>, value: Value<'gc>) -> Option<&'static str> {
-        if value.downcast::<WasmClosure>(mc).is_some() || value.downcast::<WasmCaseClosure>(mc).is_some() {
+        if value.downcast::<WasmClosure>(mc).is_some() || value.downcast::<WasmCaseClosure>(mc).is_some() || value.downcast::<LiteClosure>(mc).is_some() {
             Some("procedure")
         } else if value.downcast::<WasmContinuation>(mc).is_some() {
             Some("continuation")
@@ -211,9 +252,12 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
         }
     }
 
-    fn locate(self, mc: &Mutation<'gc>, code: Value<'gc>, _at: usize, entries: &mut Vec<Entry<'gc>>) {
+    fn locate(self, mc: &Mutation<'gc>, code: Value<'gc>, at: usize, entries: &mut Vec<Entry<'gc>>) {
         let mut levels = Vec::new();
-        levels_of(mc, code, &mut levels);
+        match code.downcast::<LiteCode>(mc) {
+            Some(code) => levels_of_lite(mc, code, at, &mut levels),
+            None => levels_of(mc, code, &mut levels),
+        }
         for level in levels {
             entries.push(Entry { name: level.name, source: level.source, offset: level.offset, inlined: level.arity == INLINED, gap: false });
         }
@@ -254,26 +298,45 @@ fn expected_of(arity: u32) -> ExpectedArity {
     }
 }
 
-/// The call trace that a raise records, as `(code, at)` pairs of [`Reports`]: a site entry and `0` for each call, `#t #t`
-/// for a gap, and a trailing `#f` when the trace was cut at [`TRACE`] calls.
-struct Trace<'gc> {
+/// The call trace that a raise records, as `(code, at)` pairs of [`Reports`]: a site entry and `0` for each call, or the code and the
+/// operation in the lite tier, `#t #t` for a gap, and a trailing `#f` when the trace was cut at [`TRACE`] calls.
+pub(in crate::coroutines) struct Trace<'gc> {
     values: Vec<Value<'gc>>,
     calls: usize,
 }
 
 impl<'gc> Trace<'gc> {
-    /// Adds a call at `entry`. Returns `false` when the trace is full.
-    fn call(&mut self, entry: Value<'gc>) -> bool {
+    pub(in crate::coroutines) fn new() -> Self {
+        Trace { values: Vec::new(), calls: 0 }
+    }
+
+    /// Returns whether `held`, what an error object or a raise has as its trace, is a recorded one. Calls that wait for the first raise
+    /// are a list, and `#f` stands for none.
+    pub(in crate::coroutines) fn is_recorded(held: Value<'gc>) -> bool {
+        held != Value::FALSE && Pair::of(held).is_none()
+    }
+
+    /// Returns the trace as a vector. With `complete` false, it says that calls are missing at its end.
+    pub(in crate::coroutines) fn finish(mut self, mc: &Mutation<'gc>, complete: bool) -> Result<Value<'gc>, i32> {
+        if !complete {
+            self.values.push(Value::FALSE);
+        }
+        Ok(Vectors::new(mc).immutable_from_slice(&self.values).map_err(code)?.value(mc))
+    }
+
+    /// Adds a call at `entry`, a site entry, or operation `at` of `entry`, code of the lite tier. Returns `false` when the trace is
+    /// full.
+    pub(in crate::coroutines) fn call(&mut self, entry: Value<'gc>, at: usize) -> bool {
         if self.calls >= TRACE {
             return false;
         }
-        self.values.extend([entry, Value::fixnum(0).unwrap_or(Value::FALSE)]);
+        self.values.extend([entry, Value::fixnum(at as i64).unwrap_or(Value::FALSE)]);
         self.calls += 1;
         true
     }
 
     /// Adds `calls`, the list that an error object was made with. Returns `false` if it has more calls than a trace holds.
-    fn given(&mut self, mc: &Mutation<'gc>, calls: Value<'gc>) -> Result<bool, i32> {
+    pub(in crate::coroutines) fn given(&mut self, mc: &Mutation<'gc>, calls: Value<'gc>) -> Result<bool, i32> {
         let not_inlined = Value::fixnum(0).unwrap_or(Value::FALSE);
         for call in Entry::of_calls(mc, calls).map_err(|fault| fault.code())? {
             if call.gap {
@@ -282,13 +345,13 @@ impl<'gc> Trace<'gc> {
             }
             let line = Value::fixnum(i64::from(call.offset)).unwrap_or(Value::FALSE);
             let entry = Vectors::new(mc).immutable_from_slice(&[call.name, call.source, line, not_inlined]).map_err(code)?;
-            self.call(entry.value(mc));
+            self.call(entry.value(mc), 0);
         }
         Ok(Pairs::new(mc).list_len(calls).is_some_and(|length| length <= TRACE as u64))
     }
 
     /// Adds a gap, unless one is last. Returns `false` when the trace is full.
-    fn gap(&mut self) -> bool {
+    pub(in crate::coroutines) fn gap(&mut self) -> bool {
         if self.values.len() >= 2 && self.values[self.values.len() - 2] == Value::TRUE {
             return true;
         }
@@ -339,8 +402,7 @@ impl Stacks {
             Some(condition) => condition.trace(mc),
             None => jump.trace(mc),
         };
-        // A recorded trace is a vector; calls that wait for the first raise are a list.
-        if given != Value::FALSE && Pair::of(given).is_none() {
+        if Trace::is_recorded(given) {
             return Ok(());
         }
         if let Landing::Guard { traces, .. } = landing {
@@ -353,7 +415,7 @@ impl Stacks {
                 return Ok(());
             }
         }
-        let mut trace = Trace { values: Vec::new(), calls: 0 };
+        let mut trace = Trace::new();
         let mut complete = true;
         if given != Value::FALSE {
             complete = trace.given(mc, given)?;
@@ -361,19 +423,16 @@ impl Stacks {
         for site in sites {
             let site = Value::from_bits(site);
             if complete && AnyVector::of(site).is_some() {
-                complete = trace.call(site);
+                complete = trace.call(site, 0);
             }
         }
         if complete {
             complete = self.trace_programs(mc, &mut trace)?;
         }
-        if !complete {
-            trace.values.push(Value::FALSE);
-        }
-        let made = Vectors::new(mc).immutable_from_slice(&trace.values).map_err(code)?;
+        let made = trace.finish(mc, complete)?;
         match condition {
-            Some(condition) => condition.set_trace(mc, made.value(mc)),
-            None => jump.set_trace(mc, made.value(mc)),
+            Some(condition) => condition.set_trace(mc, made),
+            None => jump.set_trace(mc, made),
         }
         Ok(())
     }
@@ -401,7 +460,7 @@ impl Stacks {
                     return Ok(false);
                 }
                 if let Some(entry) = entry_of(mc, header.resume)
-                    && !trace.call(entry)
+                    && !trace.call(entry, 0)
                 {
                     return Ok(false);
                 }
@@ -420,6 +479,10 @@ impl Stacks {
     fn levels<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>, request: &Request<'gc>, skip: usize, keep: usize) -> Result<Vec<Found<'gc>>, i32> {
         let running = owner.to_bits() == self.current;
         let mut walk = Walk { found: Vec::new(), skip, keep, seen: 0, gap: false };
+        // A coroutine that has ended has no stack.
+        if owner.downcast::<WasmCoroutine>(mc).is_some_and(|co| co.segment(mc) == Value::FALSE) {
+            return Ok(walk.found);
+        }
         let program = if running {
             if !walk.add(Found::Request(request.name)) {
                 return Ok(walk.found);
@@ -437,9 +500,20 @@ impl Stacks {
                     }
                 }
             }
+            if let Some(calls) = request.calls {
+                return walk.lite(mc, calls);
+            }
             self.running_program(mc)?
         } else {
-            self.away_program(mc, owner)?
+            let away = self.away_program(mc, owner)?;
+            if request.calls.is_some() {
+                // A new coroutine has made no call.
+                if owner.downcast::<WasmCoroutine>(mc).is_some_and(|co| co.state(mc) == crate::CORO_NEW) {
+                    return Ok(walk.found);
+                }
+                return walk.lite(mc, Calls::waiting(away.words, away.top));
+            }
+            away
         };
         let mut frames = Frames::new(program.words, program.top, program.frame);
         loop {
@@ -471,11 +545,14 @@ impl Stacks {
 }
 
 /// A request that inspects the stack: its name for level 0, where compiled code made it, and how.
-struct Request<'gc> {
-    name: &'static str,
-    /// The site entry of the request, for a request that is not in tail position.
-    site: Value<'gc>,
-    tail: bool,
+pub(in crate::coroutines) struct Request<'gc> {
+    pub(in crate::coroutines) name: &'static str,
+    /// The site entry of the request, for a request of compiled code that is not in tail position.
+    pub(in crate::coroutines) site: Value<'gc>,
+    pub(in crate::coroutines) tail: bool,
+    /// The calls of the running program, for a request of the lite tier. The first one is that of the request, unless it is in tail
+    /// position.
+    pub(in crate::coroutines) calls: Option<Calls<'gc>>,
 }
 
 /// One level of a stack, as `debug-info` and `debug-traceback` see it.
@@ -512,6 +589,28 @@ impl<'gc> Walk<'gc> {
         self.seen += 1;
         self.found.len() < self.keep
     }
+
+    /// Adds the levels of `calls`, and returns what was found.
+    fn lite(mut self, mc: &Mutation<'gc>, mut calls: Calls<'gc>) -> Result<Vec<Found<'gc>>, i32> {
+        while let Some(step) = calls.next(mc) {
+            mc.spend_work(STEP_WORK).map_err(code)?;
+            let mut levels = Vec::new();
+            match step {
+                Step::Gap => {
+                    if !self.add(Found::Gap) {
+                        return Ok(self.found);
+                    }
+                }
+                Step::Call(code, at) => levels_of_lite(mc, code, at, &mut levels),
+            }
+            for level in levels {
+                if !self.add(Found::Code(level)) {
+                    return Ok(self.found);
+                }
+            }
+        }
+        Ok(self.found)
+    }
 }
 
 /// Runs `debug-info` (`kind` without `TRACEBACK`) or `debug-traceback` on the top `count` slots below `sp`, deepest
@@ -536,7 +635,7 @@ pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
             } else {
                 "info"
             };
-            let request = Request { name, site: Value::from_bits(site), tail: kind & TAIL != 0 };
+            let request = Request { name, site: Value::from_bits(site), tail: kind & TAIL != 0, calls: None };
             let inspect = Inspect { mc, stacks, request };
             let values = if kind & TRACEBACK != 0 {
                 vec![inspect.traceback(&args)?]
@@ -568,15 +667,15 @@ pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
 }
 
 /// A `debug-info` or `debug-traceback` request of the running program.
-struct Inspect<'m, 'gc> {
-    mc: &'m Mutation<'gc>,
-    stacks: &'m Stacks,
-    request: Request<'gc>,
+pub(in crate::coroutines) struct Inspect<'m, 'gc> {
+    pub(in crate::coroutines) mc: &'m Mutation<'gc>,
+    pub(in crate::coroutines) stacks: &'m Stacks,
+    pub(in crate::coroutines) request: Request<'gc>,
 }
 
 impl<'gc> Inspect<'_, 'gc> {
     /// Runs `(debug-info [co] level options)` or `(debug-info procedure options)`.
-    fn info(&self, args: &[Value<'gc>]) -> Result<Vec<Value<'gc>>, Fault> {
+    pub(in crate::coroutines) fn info(&self, args: &[Value<'gc>]) -> Result<Vec<Value<'gc>>, Fault> {
         let mc = self.mc;
         let (Some(&first), Some(&last)) = (args.first(), args.last()) else { return Err(Fault::Arity) };
         if args.len() < 2 || args.len() > 3 {
@@ -600,7 +699,7 @@ impl<'gc> Inspect<'_, 'gc> {
     }
 
     /// Runs `(debug-traceback [co] [message [level]])`.
-    fn traceback(&self, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
+    pub(in crate::coroutines) fn traceback(&self, args: &[Value<'gc>]) -> Result<Value<'gc>, Fault> {
         let mc = self.mc;
         let strings = Strings::new(mc);
         let running = Value::from_bits(self.stacks.current);
@@ -739,11 +838,7 @@ fn procedure<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, options: &[u8], val
         return Err(Fault::WrongType);
     }
     let strings = Strings::new(mc);
-    let mut levels = Vec::new();
-    if let Some(entry) = function_entry(mc, procedure) {
-        levels_of(mc, entry, &mut levels);
-    }
-    let own = levels.last().copied();
+    let own = definition(mc, procedure);
     for &option in options {
         match (own, option) {
             (Some(level), b's') => values.push(file(mc, Reports(mc, WasmCode).place(level.source, level.offset).0)?),

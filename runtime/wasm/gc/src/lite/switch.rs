@@ -48,7 +48,7 @@ const FINALIZER_DISTANCE: usize = 4;
 /// From the first register of the first frame of a coroutine that is being closed to that of an `after`, or to the slot at which it
 /// closes the coroutine that it waited for. It differs from
 /// [`FINALIZER_DISTANCE`], which tells the two apart.
-const EXIT_DISTANCE: usize = 3;
+const EXIT_DISTANCE: usize = 5;
 
 /// A call of a host function. Its arguments are the `count` slots from `first` up.
 #[derive(Clone, Copy)]
@@ -69,7 +69,7 @@ impl HostCall {
 
 /// How a run ends if the host waits for the values that a program gets.
 #[derive(Clone, Copy)]
-enum Gives {
+pub(super) enum Gives {
     Returned,
     Yielded,
     HostYielded,
@@ -141,12 +141,13 @@ impl<'gc> Machine<'_, 'gc> {
             Op::YieldTop { .. } => self.yield_values(at + 2, self.open_end - at - 2),
             Op::ResumeError { .. } => self.resume_error(at),
             Op::Close { .. } => self.close(at),
+            Op::DebugInfo { .. } | Op::DebugTraceback { .. } => self.inspect(op, at),
             _ => Err(Stop::malformed()),
         }
     }
 
     /// Returns the slots of `owner`, which does not run now, and its first free slot.
-    fn away(&self, owner: Value<'gc>) -> Run<'gc, (&'gc [Cell<u64>], usize)> {
+    pub(super) fn away(&self, owner: Value<'gc>) -> Run<'gc, (&'gc [Cell<u64>], usize)> {
         let (segment, top) = self.stacks.place(self.mc, owner).ok_or(Stop::malformed())?;
         Ok((segment.item_slots::<slot::u64>(self.mc).words(), top))
     }
@@ -162,7 +163,7 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Returns the value that a program raises when it goes on at slot `base` of `slots` with `count` values, if it wants another number of
     /// them.
-    fn misfit(&self, slots: &'gc [Cell<u64>], base: usize, count: usize) -> Run<'gc, Option<Value<'gc>>> {
+    pub(super) fn misfit(&self, slots: &'gc [Cell<u64>], base: usize, count: usize) -> Run<'gc, Option<Value<'gc>>> {
         let (next, distance) = Self::split(slots[base - 1].get());
         if next == 0 {
             return Ok(None);
@@ -180,7 +181,7 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Gives `count` values to the running program, which goes on at slot `base`. [`Machine::misfit`] has checked them, and the slots
     /// from `base` up have room.
-    fn deliver(&mut self, base: usize, count: usize, values: impl Iterator<Item = u64>, gives: Gives) -> Run<'gc, Next<'gc>> {
+    pub(super) fn deliver(&mut self, base: usize, count: usize, values: impl Iterator<Item = u64>, gives: Gives) -> Run<'gc, Next<'gc>> {
         let to = base - 2;
         let (next, distance) = Self::split(self.slots[base - 1].get());
         for (slot, value) in self.slots[to..to + count].iter().zip(values) {
@@ -214,7 +215,7 @@ impl<'gc> Machine<'_, 'gc> {
         self.show()?;
         let base = self.stacks.used().map_err(Stop::status)?;
         if let Some(raised) = refused {
-            return Ok(Next::Raise { base, at: None, raised });
+            return Ok(Next::Raise(Raise::new(base, None, raised)));
         }
         self.deliver(base, values.len(), values.iter().map(Cell::get), gives)
     }
@@ -293,7 +294,7 @@ impl<'gc> Machine<'_, 'gc> {
             base = FIRST_BASE;
             self.slots[base - 1].set(0);
         }
-        Ok(Next::Raise { base, at: None, raised })
+        Ok(Next::Raise(Raise::new(base, None, raised)))
     }
 
     /// Yields the `count` values from slot `first` up to the program that resumed this one, which then waits at the link before them.
@@ -375,28 +376,30 @@ impl<'gc> Machine<'_, 'gc> {
             let list = Pairs::new(mc).list_with_tail(values.iter().map(|value| Value::from_bits(value.get())), Value::NULL)?;
             Ended::Finished { value: Value::VALUES, list }
         };
-        self.end_finalized(co, ended, CORO_DEAD)
+        self.end_finalized(co, ended, Value::FALSE, CORO_DEAD)
     }
 
-    /// Ends the running coroutine, which did not catch `raised`. [`Next::Raise`] says where the program that resumed it raises the value,
+    /// Ends the running coroutine, which did not catch `raised`, whose recorded calls are `trace`. [`Next::Raise`] says where the program that resumed it raises the value,
     /// unless finalizers run first.
-    pub(super) fn failed_coroutine(&mut self, raised: Value<'gc>) -> Run<'gc, Next<'gc>> {
+    pub(super) fn failed_coroutine(&mut self, raised: Value<'gc>, trace: Value<'gc>) -> Run<'gc, Next<'gc>> {
         let mc = self.mc;
         let co = Value::from_bits(self.stacks.current).downcast::<WasmCoroutine>(mc).ok_or(Stop::malformed())?;
         if co.state(mc) == CORO_CLOSING {
             // An `after` raised this. The other ones still run.
             self.slots[FIRST_BASE].set(raised.to_bits());
+            self.slots[FIRST_BASE + 1].set(trace.to_bits());
             return Ok(Next::Pending(FIRST_BASE, Pending::Exits));
         }
         if co.finalizers(mc) != Value::NULL {
-            return self.end_finalized(co, Ended::Error(raised), CORO_FAILED);
+            return self.end_finalized(co, Ended::Error(raised), trace, CORO_FAILED);
         }
         self.stacks.leave(mc, CORO_FAILED).map_err(Stop::status)?;
         self.arrive(Some(raised), &[], Gives::Returned)
     }
 
-    /// Leaves the running coroutine `co`, which has finalizers, in `state`, and has the program that resumed it call them.
-    fn end_finalized(&mut self, co: Gc<'gc, WasmCoroutine>, ended: Ended<'gc>, state: u32) -> Run<'gc, Next<'gc>> {
+    /// Leaves the running coroutine `co`, which has finalizers, in `state`, and has the program that resumed it call them. If it raised,
+    /// `trace` has the recorded calls.
+    fn end_finalized(&mut self, co: Gc<'gc, WasmCoroutine>, ended: Ended<'gc>, trace: Value<'gc>, state: u32) -> Run<'gc, Next<'gc>> {
         let mc = self.mc;
         self.stacks.make_room(mc, co.resumer(mc), 2).map_err(Stop::status)?;
         let finalize = Stacks::take_finalizers(mc, co, ended).map_err(Stop::status)?;
@@ -404,6 +407,7 @@ impl<'gc> Machine<'_, 'gc> {
         self.show()?;
         let base = self.stacks.used().map_err(Stop::status)?;
         let finalize = finalize.ok_or(Stop::malformed())?;
+        finalize.set_trace(mc, trace);
         Ok(self.start_finalizers(base, finalize))
     }
 
@@ -431,7 +435,7 @@ impl<'gc> Machine<'_, 'gc> {
         let called = base + FINALIZER_DISTANCE;
         self.reserve(base + 2, 2 + count)?;
         self.slots[called - 2].set(finalizer.to_bits());
-        self.slots[called - 1].set((FINALIZER_DISTANCE as u64) << 32);
+        self.slots[called - 1].set(Self::link(base, 0, called));
         for (slot, argument) in self.slots[called..called + count].iter().zip(pairs.elements(arguments)) {
             slot.set(argument.to_bits());
         }
@@ -445,7 +449,7 @@ impl<'gc> Machine<'_, 'gc> {
         let mc = self.mc;
         let delivered = jump.delivered(mc);
         if jump.kind(mc) == JumpKind::FinalizeRaise as u32 {
-            return Ok(Next::Raise { base, at: None, raised: delivered });
+            return Ok(Next::Raise(Raise { base, at: None, raised: delivered, trace: jump.trace(mc) }));
         }
         if delivered != Value::VALUES {
             return self.deliver(base, 1, std::iter::once(delivered.to_bits()), Gives::Returned);
@@ -458,7 +462,7 @@ impl<'gc> Machine<'_, 'gc> {
         let Some(count) = pairs.list_len(values).and_then(|count| usize::try_from(count).ok()) else { return Err(malformed) };
         mc.spend_work(count as u64)?;
         if let Some(raised) = self.misfit(self.slots, base, count)? {
-            return Ok(Next::Raise { base, at: None, raised });
+            return Ok(Next::Raise(Raise::new(base, None, raised)));
         }
         self.reserve(base + 2, count)?;
         self.deliver(base, count, pairs.elements(values).map(Value::to_bits), Gives::Returned)
@@ -478,12 +482,13 @@ impl<'gc> Machine<'_, 'gc> {
         if !matches!(state, CORO_NEW | CORO_SUSPENDED | CORO_WAITING | CORO_DEAD | CORO_FAILED) || Stacks::waits_inside(mc, made) {
             return Err(self.fault(Fault::NotPending));
         }
-        self.reserve(base + 1, 1)?;
+        self.reserve(base + 1, 2)?;
         let not_ended = matches!(state, CORO_NEW | CORO_SUSPENDED | CORO_WAITING);
         if not_ended && (made.winders(mc) != Value::NULL || made.waiting(mc) != Value::FALSE) {
             return self.start_exits(base, made);
         }
         self.slots[base + 1].set(Value::VALUES.to_bits());
+        self.slots[base + 2].set(Value::FALSE.to_bits());
         self.closed(base)
     }
 
@@ -499,33 +504,38 @@ impl<'gc> Machine<'_, 'gc> {
         self.open_end = 0;
         self.slots[FIRST_BASE - 1].set(0);
         self.slots[FIRST_BASE].set(Value::VALUES.to_bits());
+        self.slots[FIRST_BASE + 1].set(Value::FALSE.to_bits());
         Ok(Next::Pending(FIRST_BASE, Pending::Exits))
     }
 
     /// Closes the coroutine that the running one waited for, or calls the innermost `after` that is left in the running one, whose first
-    /// frame is at slot `base`. If there is neither, the program that closes the coroutine goes on.
+    /// frame is at slot `base`. If there is neither, the program that closes the coroutine goes on. The two slots from `base` up hold what an
+    /// `after` raised, or `VALUES`, and its trace.
     pub(super) fn exit(&mut self, base: usize) -> Run<'gc, Next<'gc>> {
         let mc = self.mc;
         let running = Value::from_bits(self.stacks.current).downcast::<WasmCoroutine>(mc).ok_or(Stop::malformed())?;
         if let Some(inner) = running.waiting(mc).downcast::<WasmCoroutine>(mc) {
             mc.spend_work(1)?;
             let closes = base + EXIT_DISTANCE;
-            self.reserve(base + 1, EXIT_DISTANCE)?;
+            self.reserve(base + 2, EXIT_DISTANCE - 1)?;
+            // No value of an earlier frame may stay in the slot between.
+            self.slots[base + 2].set(Value::FALSE.to_bits());
             self.slots[closes - 2].set(running.waiting(mc).to_bits());
-            self.slots[closes - 1].set((EXIT_DISTANCE as u64) << 32);
+            self.slots[closes - 1].set(Self::link(base, 0, closes));
             self.slots[closes].set(Value::FALSE.to_bits());
             inner.set_resumer(mc, Value::FALSE);
             running.set_waiting(mc, Value::FALSE);
             return Ok(Next::Pending(closes, Pending::Close));
         }
         let Some(winder) = records::winder_node(mc, Value::from_bits(self.stacks.window.winders.get())) else {
-            return self.end_exits(self.slots[base].get());
+            return self.end_exits(self.slots[base].get(), self.slots[base + 1].get());
         };
         mc.spend_work(1)?;
         let called = base + EXIT_DISTANCE;
-        self.reserve(base + 1, 2)?;
+        self.reserve(base + 2, EXIT_DISTANCE - 2)?;
+        self.slots[base + 2].set(Value::FALSE.to_bits());
         self.slots[called - 2].set(winder.after.to_bits());
-        self.slots[called - 1].set((EXIT_DISTANCE as u64) << 32);
+        self.slots[called - 1].set(Self::link(base, 0, called));
         let entered = self.enter(called - 2, 0);
         if !matches!(entered, Err(Stop::Exit(_))) {
             // It is called only once, also if the call itself raises.
@@ -535,22 +545,23 @@ impl<'gc> Machine<'_, 'gc> {
         Ok(Next::Run(frame, entry))
     }
 
-    /// Leaves the running coroutine, whose `after`s have all run, and gives `outcome` to the program that closes it.
-    fn end_exits(&mut self, outcome: u64) -> Run<'gc, Next<'gc>> {
+    /// Leaves the running coroutine, whose `after`s have all run, and gives `outcome` and its trace to the program that closes it.
+    fn end_exits(&mut self, outcome: u64, trace: u64) -> Run<'gc, Next<'gc>> {
         self.stacks.leave(self.mc, CORO_SUSPENDED).map_err(Stop::status)?;
         self.show()?;
-        // `close` made room for this slot.
+        // `close` made room for these slots.
         let used = self.stacks.used().map_err(Stop::status)?;
         self.slots[used].set(outcome);
+        self.slots[used + 1].set(trace);
         Ok(Next::Pending(used - 1, Pending::Closed))
     }
 
-    /// Ends the coroutine that the program at slot `base` closes, or resets it. The slot after `base` holds what an `after` raised, or
-    /// `VALUES`.
+    /// Ends the coroutine that the program at slot `base` closes, or resets it. The slots after `base` hold what an `after` raised, or
+    /// `VALUES`, and its trace.
     pub(super) fn closed(&mut self, base: usize) -> Run<'gc, Next<'gc>> {
         let mc = self.mc;
         let (co, renew) = (Value::from_bits(self.slots[base - 2].get()), Value::from_bits(self.slots[base].get()));
-        let outcome = Value::from_bits(self.slots[base + 1].get());
+        let (outcome, trace) = (Value::from_bits(self.slots[base + 1].get()), Value::from_bits(self.slots[base + 2].get()));
         let made = co.downcast::<WasmCoroutine>(mc).ok_or(Stop::malformed())?;
         let renews = renew != Value::FALSE;
         let failed = outcome != Value::VALUES;
@@ -581,8 +592,11 @@ impl<'gc> Machine<'_, 'gc> {
             }
         }
         match finalize {
-            Some(finalize) => Ok(self.start_finalizers(base, finalize)),
-            None if failed => Ok(Next::Raise { base, at: None, raised: outcome }),
+            Some(finalize) => {
+                finalize.set_trace(mc, trace);
+                Ok(self.start_finalizers(base, finalize))
+            }
+            None if failed => Ok(Next::Raise(Raise { base, at: None, raised: outcome, trace })),
             None => self.deliver(base, 1, std::iter::once(returned.to_bits()), Gives::Returned),
         }
     }
@@ -599,7 +613,7 @@ impl<'gc> Machine<'_, 'gc> {
         let first = frame.slot(base) + 2;
         match self.replied(&frame, first, want, status, fault) {
             Ok(next) => Ok(next),
-            Err(Stop::Raise(raised)) => Ok(Next::Raise { base: first, at: None, raised }),
+            Err(Stop::Raise(raised)) => Ok(Next::Raise(Raise::new(first, None, raised))),
             Err(Stop::Next) => Err(Exit::Fatal(ERR_INVALID_ARG)),
             Err(Stop::Exit(exit)) => Err(exit),
         }

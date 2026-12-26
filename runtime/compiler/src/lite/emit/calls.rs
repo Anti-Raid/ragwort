@@ -47,7 +47,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         Ok(())
     }
 
-    /// Returns the `want` of a call of a host function that would have `want` as another operation.
+    /// Returns the `want` of a call of a host function, or of a debug request, that would have `want` as another operation.
     pub(super) fn host_want(dest: Dest, want: u8) -> u8 {
         if dest == Dest::Tail {
             return WANT_TAIL;
@@ -92,11 +92,30 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     /// Emits a request that the lite tier has.
     pub(super) fn request(&mut self, request: Request, args: &[Id<'id>], dest: Dest, free: u32) -> Result<(), CompileError> {
         match request {
-            Request::Raise | Request::RaiseAgain => {
+            Request::Raise => {
                 let from = self.register(free)?;
-                self.push_row(&args[..1], free);
+                self.push_row(args, free);
                 self.todo.push(Task::Op(Op::Raise { from }));
                 Ok(())
+            }
+            Request::RaiseAgain => {
+                let from = self.register(free)?;
+                self.register(free + 1)?;
+                self.push_row(args, free);
+                self.todo.push(Task::Op(Op::RaiseAgain { from }));
+                Ok(())
+            }
+            Request::DebugInfo | Request::DebugTraceback => {
+                let (first, base, want) = self.switch_row(dest, free)?;
+                self.push_row(args, first + 2);
+                let (count, want) = (field(args.len())?, Self::host_want(dest, want));
+                let op = if request == Request::DebugInfo {
+                    Op::DebugInfo { base, count, want }
+                } else {
+                    Op::DebugTraceback { base, count, want }
+                };
+                self.todo.push(Task::Op(op));
+                self.push_switch_result(first, dest)
             }
             Request::Apply => {
                 let first = Self::row(dest, free);

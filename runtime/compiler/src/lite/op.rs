@@ -125,11 +125,17 @@ pub enum Op {
     Close { base: u8, want: u8 },
     /// Adds a finalizer to a coroutine.
     Finally { co: u8, finalizer: u8 },
+    /// Runs `debug-info` or `debug-traceback` with `count` arguments. Register `base` is not used. With [`WANT_TAIL`] the request is in tail
+    /// position.
+    DebugInfo { base: u8, count: u8, want: u8 },
+    DebugTraceback { base: u8, count: u8, want: u8 },
     /// Calls the host function that the next operation names. Register `base` is not used.
     HostCall { base: u8, count: u8, want: u8 },
     HostCallTop { base: u8, want: u8 },
 
     Raise { from: u8 },
+    /// Raises the value in `from` again. The next register has the calls that led to its first raise.
+    RaiseAgain { from: u8 },
     /// Raises an error object for the fault of kind `kind`.
     Fault { kind: u16 },
 
@@ -185,6 +191,48 @@ pub enum Op {
     Number { number: u16 },
     /// The cell of the table operation before it.
     Site { cell: u16 },
+}
+
+impl Op {
+    /// Returns whether the operation can raise or be in progress during a call, so that an error report can ask for its source site.
+    pub fn needs_site(self) -> bool {
+        !matches!(
+            self,
+            Op::Move { .. }
+                | Op::Constant { .. }
+                | Op::Small { .. }
+                | Op::Upvalue { .. }
+                | Op::SelfClosure { .. }
+                | Op::Load { .. }
+                | Op::Store { .. }
+                | Op::Jump { .. }
+                | Op::Loop { .. }
+                | Op::JumpIfFalse { .. }
+                | Op::JumpIfTrue { .. }
+                | Op::TestNull { .. }
+                | Op::TestPair { .. }
+                | Op::TestEq { .. }
+                | Op::TestEqSmall { .. }
+                | Op::Switch { .. }
+                | Op::KindIndex { .. }
+                | Op::Closure { .. }
+                | Op::Fill { .. }
+                | Op::Return { .. }
+                | Op::ReturnValues { .. }
+                | Op::ReturnTop { .. }
+                | Op::List { .. }
+                | Op::Cons { .. }
+                | Op::IsNull { .. }
+                | Op::IsPair { .. }
+                | Op::Not { .. }
+                | Op::Eq { .. }
+                | Op::CaptureLocal { .. }
+                | Op::CaptureUpvalue { .. }
+                | Op::CaptureSelf
+                | Op::Number { .. }
+                | Op::Site { .. }
+        )
+    }
 }
 
 #[cfg(test)]
