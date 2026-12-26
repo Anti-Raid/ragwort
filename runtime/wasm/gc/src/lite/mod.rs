@@ -42,6 +42,7 @@ use crate::{
 };
 
 mod cache;
+mod direct;
 mod dispatch;
 mod error;
 mod frame;
@@ -347,6 +348,9 @@ struct Stopped {
     pc: usize,
 }
 
+/// A function and its body.
+type Known<'gc> = (Gc<'gc, LiteCode>, &'gc LiteBody);
+
 /// One visit of the loop to a mutation.
 struct Machine<'m, 'gc> {
     mc: &'m Mutation<'gc>,
@@ -359,6 +363,8 @@ struct Machine<'m, 'gc> {
     next: Option<Next<'gc>>,
     closures: TypeTag<'gc, LiteClosure>,
     boxes: TypeTag<'gc, objects::Box>,
+    /// Functions that ran lately, with their bodies. See [`Machine::body`].
+    recent: [Cell<Option<Known<'gc>>>; 8],
     open_end: usize,
     /// The calls and loop rounds until the next look at the collector, that one included.
     ticks: u32,
@@ -376,7 +382,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
             Ok((segment, _)) => segment.item_slots::<slot::u64>(mc).words(),
             Err(status) => return Exit::Fatal(status),
         };
-        let mut machine = Machine { mc, stacks, home, slots, next: None, closures, boxes, open_end: state.open_end, ticks: TICKS, round: TICKS };
+        let mut machine = Machine { mc, stacks, home, slots, next: None, closures, boxes, recent: [const { Cell::new(None) }; 8], open_end: state.open_end, ticks: TICKS, round: TICKS };
         let exit = machine.go(state);
         state.open_end = machine.open_end;
         let ticks = u64::from(machine.round - machine.ticks);

@@ -83,6 +83,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             (Intrinsic::Cdr, &[from]) => Op::Cdr { to, from },
             (Intrinsic::IsNull, &[from]) => Op::IsNull { to, from },
             (Intrinsic::IsPair, &[from]) => Op::IsPair { to, from },
+            (Intrinsic::IsFixnum, &[from]) => Op::IsFixnum { to, from },
             (Intrinsic::Not, &[from]) => Op::Not { to, from },
             (Intrinsic::Unbox, &[from]) => Op::Unbox { to, from },
             (Intrinsic::KindIndex, &[from]) => Op::KindIndex { to, from },
@@ -92,12 +93,14 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             (Intrinsic::Add, &[left, right]) => Op::Add { to, left, right },
             (Intrinsic::Sub, &[left, right]) => Op::Sub { to, left, right },
             (Intrinsic::Mul, &[left, right]) => Op::Mul { to, left, right },
+            (Intrinsic::BitwiseAnd, &[left, right]) => Op::BitAnd { to, left, right },
             (Intrinsic::NumEq, &[left, right]) => Op::NumEq { to, left, right },
             (Intrinsic::Lt, &[left, right]) => Op::Less { to, left, right },
             (Intrinsic::Le, &[left, right]) => Op::LessEq { to, left, right },
             (Intrinsic::Gt, &[left, right]) => Op::Greater { to, left, right },
             (Intrinsic::Ge, &[left, right]) => Op::GreaterEq { to, left, right },
             (Intrinsic::VectorRef, &[vector, index]) => Op::VectorRef { to, vector, index },
+            (_, &[from]) => Op::IsKind { to, from, kind: intrinsic.tested_by()?.single()?.number() },
             _ => return None,
         })
     }

@@ -93,17 +93,13 @@ impl<'gc> Machine<'_, 'gc> {
     #[inline(never)]
     pub(super) fn intrinsic(&mut self, intrinsic: Intrinsic, args: &[Value<'gc>]) -> Run<'gc, Value<'gc>> {
         let mc = self.mc;
-        let left = mc.work_left();
-        let units = left / PER_FUEL;
+        let units = mc.work_left() / PER_FUEL;
         let mut fuel = Fuel { run: units, rest: 0 };
         let mut fault = Fault::WrongType;
         let before = mc.made();
-        let outer = mc.begin_work(left);
         let value = intrinsic.entry::<WasmBackend>()(mc, &mut fuel, &mut fault, args);
-        let worked = mc.end_work(outer);
         crate::note_allocated(mc.made().saturating_sub(before));
-        let spent = (units - fuel.left()).saturating_mul(PER_FUEL).saturating_add(worked);
-        mc.spend_work(spent)?;
+        mc.spend_work((units - fuel.left()).saturating_mul(PER_FUEL))?;
         if mc.should_collect() {
             self.look_soon();
         }
@@ -116,24 +112,32 @@ impl<'gc> Machine<'_, 'gc> {
     /// Runs intrinsic `number` on the values of the `count` slots from `at` up, and puts the result into slot `at`.
     pub(super) fn intrinsic_at(&mut self, number: u16, at: usize, count: usize) -> Run<'gc, ()> {
         let intrinsic = Intrinsic::from_u16(number).ok_or(Stop::malformed())?;
-        let slots = self.slots;
-        let mut few = [Value::NULL; ON_STACK];
-        let mut many = ScratchVec::new(self.mc);
-        let args = if count <= ON_STACK {
-            for (arg, slot) in few.iter_mut().zip(&slots[at..at + count]) {
+        let slots = &self.slots[at..];
+        let value = if count <= ON_STACK {
+            let mut args = [Value::NULL; ON_STACK];
+            for (arg, slot) in args.iter_mut().zip(&slots[..count]) {
                 *arg = Value::from_bits(slot.get());
             }
-            &few[..count]
-        } else {
-            many.reserve(count)?;
-            for slot in &slots[at..at + count] {
-                many.push(Value::from_bits(slot.get()))?;
+            match self.direct(intrinsic, &args[..count]) {
+                Some(value) => value,
+                None => self.intrinsic(intrinsic, &args[..count])?,
             }
-            &many[..]
+        } else {
+            self.intrinsic_of_many(intrinsic, &slots[..count])?
         };
-        let value = self.intrinsic(intrinsic, args)?;
-        slots[at].set(value.to_bits());
+        slots[0].set(value.to_bits());
         Ok(())
+    }
+
+    /// Runs `intrinsic` on the values of `slots`, which are too many for the Rust stack.
+    #[inline(never)]
+    fn intrinsic_of_many(&mut self, intrinsic: Intrinsic, slots: &[Cell<u64>]) -> Run<'gc, Value<'gc>> {
+        let mut args = ScratchVec::new(self.mc);
+        args.reserve(slots.len())?;
+        for slot in slots {
+            args.push(Value::from_bits(slot.get()))?;
+        }
+        self.intrinsic(intrinsic, &args)
     }
 
     /// Returns the position of `value` in the vector `keys`, or the number of keys if it is not there.
@@ -145,7 +149,9 @@ impl<'gc> Machine<'_, 'gc> {
         let mut found = count;
         for index in 0..count {
             let key = keys.get(mc, index).unwrap_or(Value::VOID);
-            let same = if deep {
+            let same = if let Some(same) = Self::same(value, key) {
+                same
+            } else if deep {
                 let (same, compared) = Equality(mc).equal(value, key, mc.work_left()).map_err(|fault| Stop::status(code(fault)))?;
                 mc.spend_work(compared)?;
                 same

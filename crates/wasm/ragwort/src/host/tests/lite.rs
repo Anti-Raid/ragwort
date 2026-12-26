@@ -144,6 +144,20 @@ fn a_function_sees_the_work_that_the_program_did() {
     assert!((100 << 10..110 << 10).contains(&spent), "{spent}");
 }
 
+/// Each operation reads or makes 100,000 characters or items, and pays at least a unit of work for each.
+#[test]
+fn an_intrinsic_pays_for_the_text_and_the_items_that_it_reads() {
+    let mut lite = lite(HEAP);
+    for operation in ["(string=? long same)", "(table-ref {'a 1} long #f)", "(vector->list many)", "(list->vector items)", "(append items items)", "(string-append long same)", "(string<? long same)"] {
+        let program = format!(
+            "(define long (make-string 100000 #\\x)) (define same (string-append (make-string 99999 #\\x) \"x\"))
+             (define many (make-vector 100000 1)) (define items (vector->list many)) (define before (rg/host work-left)) (define result {operation}) (- before (rg/host work-left))"
+        );
+        let spent: i64 = lite.shows(&program).parse().expect("a number");
+        assert!((95_000..1_000_000).contains(&spent), "{operation}: {spent}");
+    }
+}
+
 #[test]
 fn failures_of_a_function_are_raised_at_its_call() {
     agree(&[

@@ -76,6 +76,20 @@ impl<'gc> Frame<'gc> {
 }
 
 impl<'gc> Machine<'_, 'gc> {
+    /// Returns the body of `code`. Every call and every return needs one, so the last ones are remembered.
+    #[inline(always)]
+    fn body(&self, code: Gc<'gc, LiteCode>) -> Option<&'gc LiteBody> {
+        let place = &self.recent[(Value::object(self.mc, code).to_bits() >> 35) as usize % 8];
+        if let Some((known, body)) = place.get()
+            && known == code
+        {
+            return Some(body);
+        }
+        let body = code.body(self.mc)?;
+        place.set(Some((code, body)));
+        Some(body)
+    }
+
     /// Returns the frame whose first register is slot `base`.
     pub(super) fn frame(&self, base: usize) -> Result<Frame<'gc>, i32> {
         self.frame_in(self.slots, base)
@@ -85,7 +99,7 @@ impl<'gc> Machine<'_, 'gc> {
     pub(super) fn frame_in(&self, slots: &'gc [Cell<u64>], base: usize) -> Result<Frame<'gc>, i32> {
         let closure = Value::from_bits(slots[base - 2].get()).downcast_tag(self.closures).ok_or(ERR_INVALID_ARG)?;
         let code = closure.code(self.mc).ok_or(ERR_INVALID_ARG)?;
-        let body = code.body(self.mc).ok_or(ERR_INVALID_ARG)?;
+        let body = self.body(code).ok_or(ERR_INVALID_ARG)?;
         Ok(Frame { base, registers: &slots[base..], ops: &body.ops, body, code, closure })
     }
 
@@ -134,7 +148,7 @@ impl<'gc> Machine<'_, 'gc> {
         let Some(closure) = procedure.downcast_tag(self.closures) else {
             return Err(self.refused(Fault::NotProcedure, procedure, count));
         };
-        let body = closure.code(mc).and_then(|code| code.body(mc)).ok_or(Stop::malformed())?;
+        let body = closure.code(mc).and_then(|code| self.body(code)).ok_or(Stop::malformed())?;
         let mut found = None;
         for clause in &body.clauses {
             let most = clause.required as usize + clause.optional as usize;
@@ -209,7 +223,7 @@ impl<'gc> Machine<'_, 'gc> {
     fn quick_frame(&self, base: usize) -> Option<Frame<'gc>> {
         let closure = Value::from_bits(self.slots[base - 2].get()).downcast_tag(self.closures)?;
         let code = closure.code(self.mc)?;
-        let body = code.body(self.mc)?;
+        let body = self.body(code)?;
         Some(Frame { base, registers: &self.slots[base..], ops: &body.ops, body, code, closure })
     }
 

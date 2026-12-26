@@ -914,3 +914,87 @@ fn a_raise_goes_on_after_a_collection() {
     assert_eq!(report.1.matches("in f (main:3)").count(), 4);
     assert!(report.1.starts_with("uncaught: last\n  in f") && report.1.contains("in g (main:9)"), "{report:?}");
 }
+
+/// `every` is a list of values of every kind, `try` returns the result of a procedure or what it raised, and `each` and `pairs` list the
+/// results for every value and for every two values.
+const EVERY_VALUE: &str = "(define (try f) (guard (e (#t (list 'raised (error-object-kind e) (error-object-message e) (length (error-object-irritants e))))) (f)))
+    (struct point (x y)) (struct place point (z))
+    (define every (list 0 1 -1 3 7 -7 255 (expt 2 40) (- (expt 2 60) 1) (- (expt 2 60)) (expt 2 100) (- (expt 2 100)) 1/2 1.0 0.5 0.0 -0.0 (/ 0.0 0.0) 1e300
+        #\\a #\\b #\\é \"\" \"a\" \"abcdefg\" \"abcdefgh\" (string-append \"abcd\" \"efgh\") \"héllo wörld, longer\" (make-string 600 #\\x) 'a 'b '#:a '#:b
+        '() '(1 2 3) '(1 2 3) '(1 . 2) (list 'a (list \"b\")) #t #f #nil #none (void) (vector) (vector 1 \"a\") (vector 1 \"a\") {'a 1 'b 2} {\"a\" 1 7 'seven #\\a 'char 1.0 'one}
+        (point 1 2) (place 1 2 3) (box 1) car (lambda (x) x) (make-coroutine void) (string->utf8 \"abc\")))
+    (define (each f) (map (lambda (value) (try (lambda () (f value)))) every))
+    (define (pairs f) (map (lambda (left) (map (lambda (right) (try (lambda () (f left right)))) every)) every))";
+
+/// Checks that each of `results` is the same on both tiers after [`EVERY_VALUE`].
+fn agree_on_every_value(results: &[&str]) {
+    let programs: Vec<String> = results.iter().map(|result| format!("{EVERY_VALUE} {result}")).collect();
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    for (written, result) in each_on_both(&programs).iter().zip(results) {
+        assert!(written.starts_with('('), "{result}: {written}");
+    }
+}
+
+#[test]
+fn a_type_test_gives_the_same_as_a_value_and_as_a_branch() {
+    let tests = ["string?", "symbol?", "number?", "char?", "vector?", "table?", "procedure?", "boolean?", "keyword?", "struct?", "bytevector?", "integer?", "coroutine?"];
+    let mut results = vec!["(each (lambda (x) (list (rg/intr fixnum? x) (if (rg/intr fixnum? x) 'yes 'no) (zero? x))))".to_string()];
+    for test in tests {
+        results.push(format!("(each (lambda (x) (list ({test} x) (if ({test} x) 'yes 'no) (if (not ({test} x)) 'no 'yes))))"));
+    }
+    let results: Vec<&str> = results.iter().map(String::as_str).collect();
+    agree_on_every_value(&results);
+}
+
+#[test]
+fn a_short_intrinsic_agrees_on_every_kind_of_argument() {
+    agree_on_every_value(&[
+        "(each (lambda (x) (list (try (lambda () (length x))) (try (lambda () (string-length x))) (try (lambda () (table-length x))) (try (lambda () (char->integer x))))))",
+        "(each (lambda (x) (list (point? x) (place? x) (try (lambda () (point-x x))) (try (lambda () (place-z x))))))",
+        "(each (lambda (x) (list (vector-ref (vector x 1 x) 2) (unbox (box x)) (point-y (point 1 x)) (try (lambda () (vector x x x x x x x x x x))))))",
+        "(pairs (lambda (x y) (quotient x y)))",
+        "(pairs (lambda (x y) (remainder x y)))",
+        "(pairs (lambda (x y) (bitwise-and x y)))",
+        "(pairs (lambda (x y) (char=? x y)))",
+        "(pairs (lambda (x y) (string-ref x y)))",
+    ]);
+}
+
+#[test]
+fn equality_agrees_on_every_two_values() {
+    agree_on_every_value(&[
+        "(pairs (lambda (x y) (string=? x y)))",
+        "(pairs (lambda (x y) (list (eqv? x y) (equal? x y))))",
+        // `case` compares with `eqv?`, or with `equal?` for a key such as a string.
+        "(each (lambda (x) (case x ((0 1.0) 'number) ((a #\\a) 'a) ((#f ()) 'nothing) ((1267650600228229401496703205376) 'large) (else 'other))))",
+        "(each (lambda (x) (list (member x every) (memv x every))))",
+    ]);
+}
+
+#[test]
+fn a_table_agrees_on_every_key() {
+    agree_on_every_value(&[
+        "(pairs (lambda (table key) (list (table-ref table key 'none) (table-has? table key))))",
+        "(each (lambda (key) (let ((t {'a 1})) (table-set! t key 'new) (table-set! t key 'newer) (list (table-length t) (table-ref t key 'none) (table-ref t 'a)))))",
+        "(each (lambda (table) (table-set! table 'a 1) (table-length table)))",
+        "(let ((t {'a 1 \"b\" 2})) (table-freeze! t) (each (lambda (key) (table-set! t key 1))))",
+        // Collections move the keys that a table is indexed by.
+        "(define t (make-table)) (define keys (map (lambda (n) (list n)) '(1 2 3 4 5 6 7 8 9)))
+         (define (fill n) (for-each (lambda (key) (table-set! t key n)) keys) (map (lambda (key) (table-ref t key 'lost)) keys))
+         (define (go n) (if (= n 0) (list (fill 1)) (begin (make-vector 1000 n) (go (- n 1))))) (append (go 5000) (go 5000))",
+    ]);
+}
+
+/// More functions than the loop remembers the code of, which call each other in turn.
+#[test]
+fn many_functions_call_each_other() {
+    let mut program = String::from("(define calls '()) ");
+    for number in 0..40 {
+        let (next, far) = ((number + 1) % 40, (number * 7 + 3) % 40);
+        program.push_str(&format!(
+            "(define (f{number} n) (if (< n 1) {number} (let ((a (f{next} (- n 1))) (b (f{far} (- n 3)))) (set! calls (+ 1 0)) (remainder (+ (* a 31) b {number}) 1000003)))) "
+        ));
+    }
+    program.push_str("(define (go n all) (if (= n 0) all (go (- n 1) (cons (f0 n) (cons (f17 n) all))))) (go 16 '())");
+    assert!(on_both(&program).starts_with('('));
+}

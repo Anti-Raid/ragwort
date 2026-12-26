@@ -68,6 +68,9 @@ pub enum Op {
     // Tests. The next operation is a jump. A test that holds skips it, and one that fails takes it.
     TestNull { from: u8 },
     TestPair { from: u8 },
+    TestFixnum { from: u8 },
+    /// Tests for a value of the kind with number `kind`.
+    TestKind { from: u8, kind: u8 },
     TestEq { left: u8, right: u8 },
     TestEqSmall { left: u8, right: i16 },
     TestNumEq { left: u8, right: u8 },
@@ -157,6 +160,8 @@ pub enum Op {
     Cdr { to: u8, from: u8 },
     IsNull { to: u8, from: u8 },
     IsPair { to: u8, from: u8 },
+    IsFixnum { to: u8, from: u8 },
+    IsKind { to: u8, from: u8, kind: u8 },
     Not { to: u8, from: u8 },
     Eq { to: u8, left: u8, right: u8 },
     Add { to: u8, left: u8, right: u8 },
@@ -164,6 +169,7 @@ pub enum Op {
     Sub { to: u8, left: u8, right: u8 },
     SubSmall { to: u8, left: u8, right: i8 },
     Mul { to: u8, left: u8, right: u8 },
+    BitAnd { to: u8, left: u8, right: u8 },
     NumEq { to: u8, left: u8, right: u8 },
     Less { to: u8, left: u8, right: u8 },
     LessEq { to: u8, left: u8, right: u8 },
@@ -211,6 +217,8 @@ impl Op {
                 | Op::JumpIfTrue { .. }
                 | Op::TestNull { .. }
                 | Op::TestPair { .. }
+                | Op::TestFixnum { .. }
+                | Op::TestKind { .. }
                 | Op::TestEq { .. }
                 | Op::TestEqSmall { .. }
                 | Op::Switch { .. }
@@ -224,6 +232,8 @@ impl Op {
                 | Op::Cons { .. }
                 | Op::IsNull { .. }
                 | Op::IsPair { .. }
+                | Op::IsFixnum { .. }
+                | Op::IsKind { .. }
                 | Op::Not { .. }
                 | Op::Eq { .. }
                 | Op::CaptureLocal { .. }

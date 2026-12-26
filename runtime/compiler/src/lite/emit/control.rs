@@ -57,12 +57,14 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         Some(match (intrinsic, registers) {
             (Intrinsic::IsNull, &[from]) => Op::TestNull { from },
             (Intrinsic::IsPair, &[from]) => Op::TestPair { from },
+            (Intrinsic::IsFixnum, &[from]) => Op::TestFixnum { from },
             (Intrinsic::Eq, &[left, right]) => Op::TestEq { left, right },
             (Intrinsic::NumEq, &[left, right]) => Op::TestNumEq { left, right },
             (Intrinsic::Lt, &[left, right]) => Op::TestLess { left, right },
             (Intrinsic::Le, &[left, right]) => Op::TestLessEq { left, right },
             (Intrinsic::Gt, &[left, right]) => Op::TestGreater { left, right },
             (Intrinsic::Ge, &[left, right]) => Op::TestGreaterEq { left, right },
+            (_, &[from]) => Op::TestKind { from, kind: intrinsic.tested_by()?.single()?.number() },
             _ => return None,
         })
     }

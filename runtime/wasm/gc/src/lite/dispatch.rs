@@ -26,6 +26,12 @@ impl<'gc> Machine<'_, 'gc> {
         Ok(())
     }
 
+    /// Returns whether `value` is of the kind with number `kind`. This is not inlined, so that the loop stays small.
+    #[inline(never)]
+    fn is_kind(value: Value<'gc>, kind: u8) -> bool {
+        Kind::of_in(value, &KINDS).number() == kind
+    }
+
     /// Runs operations from `pc` of `first` on, until one stops. `stopped` then says where.
     ///
     /// No helper takes a reference to `frame`, `pc` or `stopped` unless it is always inlined, so that the compiler can keep them in
@@ -76,6 +82,8 @@ impl<'gc> Machine<'_, 'gc> {
                 }
                 Op::TestNull { from } => pc = frame.after_test(pc, frame.get(from) == Value::NULL),
                 Op::TestPair { from } => pc = frame.after_test(pc, Pair::of(frame.get(from)).is_some()),
+                Op::TestFixnum { from } => pc = frame.after_test(pc, frame.get(from).is_fixnum()),
+                Op::TestKind { from, kind } => pc = frame.after_test(pc, Self::is_kind(frame.get(from), kind)),
                 Op::TestEq { left, right } => pc = frame.after_test(pc, frame.get(left) == frame.get(right)),
                 Op::TestEqSmall { left, right } => pc = frame.after_test(pc, frame.get(left) == small(right)),
                 Op::TestNumEq { left, right } => pc = frame.after_test(pc, self.compare(Intrinsic::NumEq, frame.get(left), frame.get(right))?),
@@ -265,6 +273,8 @@ impl<'gc> Machine<'_, 'gc> {
                 }
                 Op::IsNull { to, from } => frame.set(to, Value::boolean(frame.get(from) == Value::NULL)),
                 Op::IsPair { to, from } => frame.set(to, Value::boolean(Pair::of(frame.get(from)).is_some())),
+                Op::IsFixnum { to, from } => frame.set(to, Value::boolean(frame.get(from).is_fixnum())),
+                Op::IsKind { to, from, kind } => frame.set(to, Value::boolean(Self::is_kind(frame.get(from), kind))),
                 Op::Not { to, from } => frame.set(to, Value::boolean(!frame.get(from).is_true())),
                 Op::Eq { to, left, right } => frame.set(to, Value::boolean(frame.get(left) == frame.get(right))),
                 Op::Add { to, left, right } => {
@@ -306,6 +316,18 @@ impl<'gc> Machine<'_, 'gc> {
                         None => self.arithmetic(Intrinsic::Mul, left, right)?,
                     };
                     frame.set(to, product);
+                }
+                Op::BitAnd { to, left, right } => {
+                    let (left, right) = (frame.get(left), frame.get(right));
+                    let both = match (left.as_fixnum(), right.as_fixnum()) {
+                        (Some(left), Some(right)) => Value::fixnum(left & right),
+                        _ => None,
+                    };
+                    let both = match both {
+                        Some(both) => both,
+                        None => self.intrinsic(Intrinsic::BitwiseAnd, &[left, right])?,
+                    };
+                    frame.set(to, both);
                 }
                 Op::NumEq { to, left, right } => frame.set(to, Value::boolean(self.compare(Intrinsic::NumEq, frame.get(left), frame.get(right))?)),
                 Op::Less { to, left, right } => frame.set(to, Value::boolean(self.compare(Intrinsic::Lt, frame.get(left), frame.get(right))?)),
