@@ -13,6 +13,7 @@ use ragwort_common_core::failure::{Failure, Operation};
 use ragwort_common_core::objects::{self, BoxFields, Condition, ConditionFields};
 use ragwort_common_core::report::Entry;
 use ragwort_common_core::structs::Structs;
+use ragwort_common_intrinsics::Intrinsic;
 
 use crate::{
     ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, OK, WasmCaseClosure, WasmCaseClosureFields,
@@ -33,18 +34,25 @@ pub fn make_box(val: u64) -> u64 {
     })
 }
 
-/// Reads the current value inside a box.
+/// Reads the current value inside a box. A value that is no box fails with `ERR_TYPE`, and the error names `unbox`, since compiled code
+/// calls this as the slow path of its inline `unbox`.
 pub fn box_get(b: u64) -> u64 {
     with_mutation_u64(|mc| {
-        let cell = Value::from_bits(b).downcast::<objects::Box>(mc).ok_or(ERR_TYPE)?;
+        let Some(cell) = Value::from_bits(b).downcast::<objects::Box>(mc) else {
+            crate::intrinsics::note_inline_failure(Intrinsic::Unbox, Fault::WrongType, &[b]);
+            return Err(ERR_TYPE);
+        };
         Ok(cell.value(mc))
     })
 }
 
-/// Overwrites the value inside a box.
+/// Overwrites the value inside a box. A value that is no box fails with `ERR_TYPE`, and the error names `set-box!`. See [`box_get`].
 pub fn box_set(b: u64, val: u64) -> i32 {
     with_mutation_i32(|mc| {
-        let cell = Value::from_bits(b).downcast::<objects::Box>(mc).ok_or(ERR_TYPE)?;
+        let Some(cell) = Value::from_bits(b).downcast::<objects::Box>(mc) else {
+            crate::intrinsics::note_inline_failure(Intrinsic::SetBox, Fault::WrongType, &[b, val]);
+            return Err(ERR_TYPE);
+        };
         cell.set_value(mc, Value::from_bits(val));
         Ok(OK)
     })

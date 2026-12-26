@@ -3911,6 +3911,27 @@ fn reported(text: &str) -> String {
     repl.runtime.report(&raised)
 }
 
+/// Compiled code runs these inline, and calls the runtime when the object has another type.
+#[test]
+fn an_inline_read_or_write_that_fails_names_its_operation() {
+    let programs = [
+        ("(f 5)", "(unbox x)", "unbox: wrong type of argument: 5"),
+        ("(f '(1))", "(set-box! x 'new)", "set-box!: wrong type of argument: (1) new"),
+        ("(f 5)", "(table-ref x 'a)", "table-ref: wrong type of argument: 5 a"),
+        ("(f \"t\")", "(table-ref x 'a 'none)", "table-ref: wrong type of argument: \"t\" a"),
+    ];
+    for (call, body, expected) in programs {
+        // `f` is assigned, so it is not inlined.
+        let text = format!("(define f #f)\n(set! f (lambda (x) (list {body})))\n{call}");
+        let report = reported(&text);
+        assert_eq!(report.lines().next(), Some(format!("error: {expected}").as_str()), "{report}");
+        assert!(report.ends_with("\n  in f (main:2)"), "{report}");
+    }
+    // An error that a guard caught leaves nothing behind for the next one.
+    let text = "(define f #f)\n(set! f (lambda (x) (list (unbox x))))\n(guard (e (#t 1)) (f 5))\n(car 'b)";
+    assert_eq!(reported(text), "error: car: wrong type of argument: b\n  at main:4");
+}
+
 #[test]
 fn traces_mark_the_frames_that_tail_calls_replaced() {
     // `call` is assigned, so it is not inlined. `middle` calls `inner` in tail position, so its frame is gone.

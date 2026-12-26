@@ -227,14 +227,18 @@ pub(crate) fn one_in_eight() -> bool {
 }
 
 /// Returns the value of `key` in `table`, as `gc_table_get` does, and fills the cell at byte address `cell` with where the
-/// inline read finds it, when it can. The slow path of `FastPaths::table_ref_hinted`.
+/// inline read finds it, when it can. The slow path of `FastPaths::table_ref_hinted`. If `table` is no table, the error names
+/// `table-ref`. It does not show the default value, which is not passed here.
 pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
     let Some(place) = Place::of(cell) else {
         set_error(ERR_INVALID_ARG);
         return ERROR_SENTINEL;
     };
     with_mutation_u64(|mc| {
-        let table = Table::of(Value::from_bits(table)).ok_or(ERR_TYPE)?;
+        let Some(table) = Table::of(Value::from_bits(table)) else {
+            crate::intrinsics::note_inline_failure(Intrinsic::TableRef, Fault::WrongType, &[table, key]);
+            return Err(ERR_TYPE);
+        };
         let key = Value::from_bits(key);
         match table.find(mc, key).map_err(code)? {
             Some((found, value)) => {
