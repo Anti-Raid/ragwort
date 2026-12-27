@@ -736,6 +736,22 @@ fn a_continuation_reentered_in_a_loop_sees_its_own_spilled_values() {
     assert_eq!(eval(&text), "1770");
 }
 
+/// The calls before and between are where the function saves its live values. The procedures of the group are used more than once, so they
+/// stay closures.
+#[test]
+fn procedures_that_call_each_other_can_be_made_after_a_call() {
+    let start = "(define step #f) (set! step (lambda (n) (+ n 1)))";
+    let pair = "(letrec ((even (lambda (n) (if (= n 0) (list 'even x) (odd (- n 1))))) (odd (lambda (n) (if (= n 0) (list 'odd x) (even (- n 1))))))";
+    for (body, result) in [
+        (format!("(let ((x (step a))) {pair} (list (even 5) (step 1) (even 6) x)))"), "((odd 2) 2 (even 2) 2)"),
+        (format!("(let* ((x (step a)) (r {pair} (list (even 5) (odd 5))))) (step 1) (list r x))"), "(((odd 2) (even 2)) 2)"),
+        (format!("(let ((x (step a))) (step 1) (car {pair} (list even (odd 1) (even 1)))))"), "#<procedure even>"),
+        (format!("(let loop ((n 2) (all '())) (if (= n 0) all (let ((x (step n))) (loop (- n 1) (cons {pair} (list (even n) (odd n))) all)))))"), "(((odd 2) (even 2)) ((even 3) (odd 3)))"),
+    ] {
+        assert_eq!(eval(&format!("{start} (define (f a) {body}) (f 1)")), result, "{body}");
+    }
+}
+
 #[test]
 fn assigned_variables_mean_the_same_kept_in_registers_or_boxes() {
     let text = "(list (let ((total 0)) (let loop ((i 0)) (when (< i 10) (set! total (+ total i)) (loop (+ i 1)))) total)

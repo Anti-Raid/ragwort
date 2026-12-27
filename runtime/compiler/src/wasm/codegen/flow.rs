@@ -556,15 +556,16 @@ impl Flow {
                 set(&mut uses[base..base + words], *winders);
             }
             for inst in &block.insts[info.start..info.end] {
+                // The closures of a group can capture each other, so an instruction can read what it defines.
+                for value in inst.defs() {
+                    set(&mut defs[base..base + words], *value);
+                }
                 uses_seen.clear();
                 inst_uses(inst, function.this, &mut uses_seen);
                 for value in &uses_seen {
                     if !has(&defs[base..base + words], *value) {
                         set(&mut uses[base..base + words], *value);
                     }
-                }
-                for value in inst.defs() {
-                    set(&mut defs[base..base + words], *value);
                 }
             }
             uses_seen.clear();
@@ -681,13 +682,14 @@ impl Flow {
         for at in (info.start..info.end).rev() {
             let inst = &block.insts[at];
             after[at - info.start] = values_of(&live);
-            for value in inst.defs() {
-                clear(&mut live, *value);
-            }
             seen.clear();
             inst_uses(inst, function.this, &mut seen);
             for value in &seen {
                 set(&mut live, *value);
+            }
+            // This comes last, since the closures of a group can capture each other.
+            for value in inst.defs() {
+                clear(&mut live, *value);
             }
         }
         Ok((after, out))
