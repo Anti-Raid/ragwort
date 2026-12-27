@@ -18,7 +18,7 @@ use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
 use ragwort_common_types::table::Shape;
 use ragwort_wasm_inline::{FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
-    ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
+    ContinuationKind, ERR_NO_FIELD, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
     ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
     WINDOW_BASE, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
     objects::{WasmContinuation, WasmWinder},
@@ -1609,12 +1609,16 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 _ => {}
             }
         }
-        if let [table, key, default] = locals[..]
+        if let [table, key, default @ ..] = &locals[..]
             && intrinsic == Intrinsic::TableRef
-            && self.values.constant_of.contains_key(&args[1].0)
-            && self.first_cell + self.cells < HINT_CELLS_MAX
         {
-            return self.table_ref(code, table, key, default, into);
+            let default = default.first().copied();
+            if !self.values.constant_of.contains_key(&args[1].0) {
+                return self.keyed_read(code, *table, *key, default, into);
+            }
+            if self.first_cell + self.cells < HINT_CELLS_MAX {
+                return self.table_ref(code, *table, *key, default, into);
+            }
         }
         if let [table, key, new] = locals[..]
             && intrinsic == Intrinsic::TableSet
@@ -1638,12 +1642,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             // Only mutators and assignments that were checked at compile time write a field this way, so the field is mutable.
             return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StructSet, &locals, into);
         }
-        if locals.len() == 3 && !self.values.constant_of.contains_key(&args[1].0) {
-            match intrinsic {
-                Intrinsic::TableRef => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::KeyedRead, &locals, into),
-                Intrinsic::TableSet => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::KeyedWrite, &locals, into),
-                _ => {}
-            }
+        if intrinsic == Intrinsic::TableSet && !self.values.constant_of.contains_key(&args[1].0) {
+            return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::KeyedWrite, &locals, into);
         }
         if let [vector, index, new] = locals[..]
             && intrinsic == Intrinsic::VectorSet
@@ -1790,6 +1790,23 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.raise_on_error(code, into);
     }
 
+    /// Reads the value of a key that is no constant, or `default` if the table has no such key. Without a default that is `#f`, or an error if the
+    /// table is strict: the helper leaves strict tables to the runtime.
+    fn keyed_read(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: Option<u32>, into: u32) {
+        if let Some(default) = default {
+            return self.through_helper(code, Intrinsic::TableRef, ragwort_wasm_inline::Helper::KeyedRead, &[table, key, default], into);
+        }
+        code.block(BlockType::Empty);
+        if let Some(function) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::KeyedRead)) {
+            code.local_get(table).local_get(key).i64_const(Value::FALSE.to_bits() as i64).call(function).local_tee(self.wide);
+            code.i64_const(ragwort_wasm_layout::BROKEN as i64).i64_ne().if_(BlockType::Empty);
+            code.local_get(self.wide).local_set(into).br(1).end();
+        }
+        self.slow_call(code, Intrinsic::TableRef, &[table, key]);
+        code.local_set(into).end();
+        self.raise_on_error(code, into);
+    }
+
     /// Tells whether a table has a key, through the helper that reads its value. No table holds the default that it passes.
     fn table_has(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, table: u32, key: u32, into: u32) {
         code.block(BlockType::Empty);
@@ -1890,8 +1907,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Reads the value of the constant key in `key` from `table` through an inline cache cell of this site, or `default` if
-    /// the table has no such key. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
-    fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: u32, into: u32) {
+    /// the table has no such key. Without a default that is `#f`, or an error if the table is strict. See
+    /// `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
+    fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: Option<u32>, into: u32) {
         let cell = self.next_cell();
         let mut shared = None;
         if let Some(get) = self.helper(Helper::kept(Import::TableGetHinted, self.keep.len()))
@@ -1903,8 +1921,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_set(into);
         code.local_get(into).i64_const(ragwort_wasm_layout::ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         self.convention.paths.last_error(code);
-        code.i32_const(ERR_NOT_FOUND).i32_eq().if_(BlockType::Empty);
-        code.local_get(default).local_set(into);
+        code.i32_const(ERR_NOT_FOUND).i32_eq();
+        if let Some(default) = default {
+            self.convention.paths.last_error(code);
+            code.i32_const(ERR_NO_FIELD).i32_eq().i32_or().if_(BlockType::Empty);
+            code.local_get(default).local_set(into);
+        } else {
+            code.if_(BlockType::Empty);
+            code.i64_const(Value::FALSE.to_bits() as i64).local_set(into);
+        }
         code.end().end();
         self.raise_on_error(code, into);
     }

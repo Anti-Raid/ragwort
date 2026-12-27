@@ -184,6 +184,8 @@ pub enum Op {
     // Table operations with a constant key. The next operation is the `Site` that names their cell.
     /// Reads the value of the key, or `default` if the table does not have it.
     TableRef { to: u8, table: u8, default: u8 },
+    /// Reads the value of the key. If the table does not have it, that is `#f`, or an error if the table is strict.
+    TableGet { to: u8, table: u8 },
     TableSet { table: u8, from: u8 },
     /// Reads `subject.name`. After the `Site`, a `Number` gives the constant that is the owner, which only a read without a hint needs.
     DotRef { to: u8, subject: u8 },

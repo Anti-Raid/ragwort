@@ -21,7 +21,7 @@ use ragwort_wasm_layout::{
     FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
     HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT,
     INLINE_STRING_TAG, KINDS, KIND_CONSTANTS, LENGTH_SHIFT, MARKS_OFFSET, MODULE, OBJECT_TAG, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL,
-    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_THAWED, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE,
+    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE,
     STRUCT_TYPE_FIELDS, STRUCT_TYPE_NUMBER, SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
     TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
@@ -71,7 +71,8 @@ struct Search {
     count: u32,
     /// `i64`: the word index of the shape, or 0.
     shape: u32,
-    /// `i64`: for a write, the word offset of item 0 from the header of the object that holds the values.
+    /// `i64`: for a write, the word offset of item 0 from the header of the object that holds the values. For a read, the header of a table
+    /// that is not compact.
     first: u32,
 }
 
@@ -946,6 +947,7 @@ impl FastPaths {
         self.find_keyed(code, search, wide, None);
         code.i64_load(self.memarg(0)).local_tee(wide).i64_const(BROKEN as i64).i64_eq().br_if(0);
         code.local_get(wide).return_().end();
+        self.leave_if_strict(code, search, 0);
         if absent == ERROR_SENTINEL {
             code.global_get(self.last_error).i32_const(ERR_NOT_FOUND).i32_store(self.memarg32(0));
         }
@@ -1003,7 +1005,9 @@ impl FastPaths {
         self.find_keyed(code, search, wide, None);
         code.i64_load(self.memarg(0)).local_tee(wide).i64_const(BROKEN as i64).i64_eq().br_if(0);
         code.local_get(wide).return_();
-        code.end().local_get(default).return_();
+        code.end();
+        self.leave_if_strict(code, search, 0);
+        code.local_get(default).return_();
         code.end().i64_const(BROKEN as i64);
     }
 
@@ -1064,6 +1068,8 @@ impl FastPaths {
         if owner.is_some() {
             code.local_get(holder).i64_load(self.memarg(0)).i64_const((HEADER_BITS_MASK << HEADER_BITS_SHIFT) as i64).i64_and();
             code.i64_const(0).i64_ne().br_if(2);
+        } else {
+            code.local_get(holder).i64_load(self.memarg(0)).local_set(search.first);
         }
         code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_set(search.shape);
         code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_INDEX_ARRAY))).local_set(search.word);
@@ -1125,6 +1131,16 @@ impl FastPaths {
         code.local_get(search.word).local_get(search.shape).i64_eqz().select().local_tee(search.word);
         code.local_get(search.count).i64_ge_u().br_if(0);
         code.local_get(search.values).local_get(search.word).i32_wrap_i64().i32_const(3).i32_shl().i32_add();
+    }
+
+    /// Branches to `slow` if the table that [`FastPaths::find_keyed`] has just searched for a read is strict, since the runtime raises the error of
+    /// an absent key.
+    fn leave_if_strict(&self, code: &mut InstructionSink<'_>, search: Search, slow: u32) {
+        code.local_get(search.shape).i64_eqz().if_(BlockType::Result(ValType::I64));
+        code.local_get(search.first).else_();
+        self.member_header(code, search.shape);
+        code.i64_load(self.memarg(0)).end();
+        code.i64_const(TABLE_STRICT as i64).i64_and().i64_const(0).i64_ne().br_if(slow);
     }
 
     /// Sets `search.tag` to the upper half of the hash that the runtime gives a fixnum, a string or a symbol as a table key. It branches to 1 for

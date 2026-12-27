@@ -5,7 +5,7 @@ use std::fmt;
 use std::ops::Range;
 
 use ragwort_wasm_engine::layout::{
-    ERROR_SENTINEL, FIXNUM_MASK, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT, INLINE_STRING_TAG, STATUS_BUSY, STATUS_IMMUTABLE, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
+    ERROR_SENTINEL, FIXNUM_MASK, INLINE_STRING_BYTES_SHIFT, INLINE_STRING_LEN_SHIFT, INLINE_STRING_TAG, STATUS_BUSY, STATUS_IMMUTABLE, STATUS_NO_FIELD, STATUS_OUT_OF_BOUNDS, STATUS_OUT_OF_MEMORY,
     STATUS_OUT_OF_WORK, STATUS_TYPE, TAG_MASK, WINDOW_COUNT,
 };
 use ragwort_wasm_engine::{Access, Export, Trap, TrapKind};
@@ -678,6 +678,7 @@ impl<'a> BaseHost<'a> {
             STATUS_TYPE => Fault::WrongType,
             STATUS_OUT_OF_BOUNDS => Fault::OutOfRange,
             STATUS_IMMUTABLE => Fault::Immutable,
+            STATUS_NO_FIELD => Fault::NoField,
             STATUS_OUT_OF_WORK => Fault::OutOfFuel,
             STATUS_BUSY => Fault::Busy,
             _ => Fault::Malformed,

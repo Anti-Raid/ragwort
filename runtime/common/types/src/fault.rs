@@ -217,6 +217,7 @@ impl From<TableError> for Fault {
     fn from(error: TableError) -> Self {
         match error {
             TableError::Immutable => Self::Immutable,
+            TableError::Absent => Self::NoField,
             TableError::Arena(error) => error.into(),
         }
     }

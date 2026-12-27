@@ -218,8 +218,15 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 Some(position) => Use::ReadAfter(position, args[2]),
                 None => Use::Node(args[2]),
             },
+            (Allocation::Table(shape, _), Intrinsic::TableRef, 2) => match self.key_position(mc, shape, args[1])? {
+                Some(position) => Use::Read(position),
+                // The read raises an error, so the table stays.
+                None if shape.is_strict(mc) => return None,
+                None => Use::Constant(Value::FALSE),
+            },
             (Allocation::Table(shape, _), Intrinsic::DotRef, 3) => match self.key_position(mc, shape, args[1])? {
                 Some(position) => Use::Read(position),
+                None if shape.is_strict(mc) => return None,
                 None => Use::Constant(Value::NIL),
             },
             (Allocation::Table(shape, _), Intrinsic::TableHas, 2) => Use::Constant(Value::boolean(self.key_position(mc, shape, args[1])?.is_some())),

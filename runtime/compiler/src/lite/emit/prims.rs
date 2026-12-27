@@ -183,6 +183,16 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             self.todo.push(Task::Finish { from: number, dest });
             return Ok(());
         }
+        if let (Intrinsic::TableRef, &[table, key]) = (intrinsic, args)
+            && let Some(cell) = self.cell(key)?
+        {
+            let registers = self.operands(&[table], dest, free)?;
+            let (to, number) = self.target(dest, free)?;
+            self.todo.push(Task::Op(Op::TableGet { to, table: registers[0] }));
+            self.todo.push(Task::Op(Op::Site { cell }));
+            self.todo.push(Task::Finish { from: number, dest });
+            return Ok(());
+        }
         if let (Intrinsic::DotRef, &[subject, name, owner]) = (intrinsic, args)
             && let Node::Quote(owner) = l4[owner]
             && let Some(cell) = self.cell(name)?

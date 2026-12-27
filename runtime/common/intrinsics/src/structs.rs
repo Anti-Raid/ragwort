@@ -78,7 +78,11 @@ impl StructsArea {
         if let Some(table) = Table::of(value) {
             crate::TablesArea::charge(mc, table, name, fuel)?;
             let result = if op == Intrinsic::DotRef {
-                table.get(mc, name)?.unwrap_or(Value::NIL)
+                match table.get(mc, name)? {
+                    Some(value) => value,
+                    None if table.is_strict(mc) => return Err(Fault::NoField),
+                    None => Value::NIL,
+                }
             } else {
                 table.set(mc, name, operands.get(3))?;
                 Value::VOID

@@ -47,6 +47,25 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         Some(made)
     }
 
+    /// Returns the arguments of the `make-shaped-table` that makes the table of `(table-seal! table)` or `(table-strict! table)`, if `intrinsic` is one
+    /// of these and `table` is a new table of a constant shape.
+    pub(super) fn ruled_literal(&mut self, intrinsic: Intrinsic, args: &[Id<'d>]) -> Option<Vec<Id<'d>>> {
+        if !matches!(intrinsic, Intrinsic::TableSeal | Intrinsic::TableStrict) {
+            return None;
+        }
+        let (false, made) = self.out.made_table(self.mc, *args.first()?)? else { return None };
+        let mut made = self.out[made].to_vec();
+        let Node::Quote(shape) = self.out[*made.first()?] else { return None };
+        let shape = Shape::of(shape)?;
+        let shape = if intrinsic == Intrinsic::TableSeal {
+            shape.sealed(self.mc)
+        } else {
+            shape.strict(self.mc)
+        };
+        *made.first_mut()? = self.quote(shape.ok()?.value(self.mc));
+        Some(made)
+    }
+
     /// Registers a constant frozen table stored in module `slot` for folding in subsequent forms (see [`Unit::defines_frozen_table`]).
     pub(super) fn stored(&mut self, slot: u32, stored: Id<'d>) {
         let Some(unit) = self.unit else { return };
@@ -124,6 +143,22 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         Some(self.seq(default, value))
                     }
                     None => Some(default),
+                }
+            }
+            (Intrinsic::TableRef, &[_, key]) => {
+                let Node::Quote(key) = self.out[key] else { return None };
+                match self.entry(&known, key)? {
+                    Some(value) => Some(self.out.add(value)),
+                    None => {
+                        let strict = match known {
+                            Frozen::Table(table) => table.is_strict(self.mc),
+                            Frozen::Made(shape, _) => Shape::of(shape)?.is_strict(self.mc),
+                        };
+                        if strict {
+                            return None;
+                        }
+                        Some(self.quote(Value::FALSE))
+                    }
                 }
             }
             _ => None,

@@ -1270,3 +1270,19 @@ fn a_shape_is_made_with_read_only_keys() {
     assert_eq!((gch_shape_freeze_keys(shape, 0b100), crate::last_error()), (ERROR_SENTINEL, ERR_OUT_OF_BOUNDS as u32));
     assert_eq!((gch_shape_freeze_keys(fix(1), 1), crate::last_error()), (ERROR_SENTINEL, ERR_TYPE as u32));
 }
+
+/// A host learns that a sealed table lacks the key that it set. A strict table answers it as any other does.
+#[test]
+fn a_host_writes_to_a_sealed_table() {
+    assert_eq!(gch_init(4 << 20, 2), OK);
+    let table = shaped_table(shape_of(&[fix(1), fix(2)]), &[fix(5); 2]);
+    crate::with_mutation_i32(|mc| {
+        let value = ragwort_common_types::table::Table::of(Value::from_bits(table)).unwrap();
+        value.seal(mc).unwrap();
+        value.make_strict(mc).unwrap();
+        Ok(OK)
+    });
+    assert_eq!((gch_table_set(table, fix(1), fix(6)), gch_table_set(table, fix(3), fix(6))), (OK, -crate::ERR_NO_FIELD));
+    assert_eq!((gch_table_delete(table, fix(1)), gch_table_get(table, fix(1))), (-ERR_IMMUTABLE, fix(6)));
+    assert_eq!((gch_table_get(table, fix(3)), crate::last_error()), (ERROR_SENTINEL, ERR_NOT_FOUND as u32));
+}

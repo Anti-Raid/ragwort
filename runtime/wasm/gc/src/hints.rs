@@ -29,7 +29,7 @@ use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Table;
 use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT, TABLE_READS_SEED, TableReads};
 
-use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, RUNTIME, code, set_error, with_mutation_u64};
+use crate::{ERR_INVALID_ARG, ERR_NO_FIELD, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, RUNTIME, code, set_error, with_mutation_u64};
 
 /// Words of one cell.
 const CELL_WORDS: usize = (HINT_CELL_BYTES / 8) as usize;
@@ -279,7 +279,7 @@ pub(crate) fn one_in_eight() -> bool {
     next >> 29 == 0
 }
 
-/// Returns the value of `key` in `table`, as `gch_table_get` does, and fills the cell at byte address `cell` with where the
+/// Returns the value of `key` in `table`, as `gch_table_get` does, but fails with `ERR_NO_FIELD` if a strict table lacks the key, and fills the cell at byte address `cell` with where the
 /// inline read finds it, when it can. The slow path of `FastPaths::table_ref_hinted`. If `table` is no table, the error names
 /// `table-ref`. It does not show the default value, which is not passed here.
 pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
@@ -299,6 +299,10 @@ pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
                     place.fill(key.to_bits(), epoch_word() | u64::from(shape), position);
                 }
                 Ok(value)
+            }
+            None if table.is_strict(mc) => {
+                crate::intrinsics::note_inline_failure(Intrinsic::TableRef, Fault::NoField, &[table.value(mc).to_bits(), key.to_bits()]);
+                Err(ERR_NO_FIELD)
             }
             None => {
                 if let Some(shape) = table.inline_absent(mc, key).map_err(code)? {

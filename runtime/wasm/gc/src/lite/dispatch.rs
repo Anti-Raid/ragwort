@@ -376,6 +376,16 @@ impl<'gc> Machine<'_, 'gc> {
                     frame.set(to, value);
                     pc += 1;
                 }
+                Op::TableGet { to, table } => {
+                    let table = frame.get(table);
+                    let cell = frame.cell(pc)?;
+                    let value = match self.remembered(frame.code, cell, table, Value::FALSE) {
+                        Some(value) => value,
+                        None => self.table_ref(frame.code, cell, Intrinsic::TableRef, &[table, self.key(frame.code, cell)])?,
+                    };
+                    frame.set(to, value);
+                    pc += 1;
+                }
                 Op::DotRef { to, subject } => {
                     let subject = frame.get(subject);
                     let cell = frame.cell(pc)?;

@@ -215,8 +215,8 @@ pub(crate) struct TableRecord {
 ///
 /// `frozen` points to an internal frozen twin sharing the same arrays; the twin points back via `thawed` and has no children.
 ///
-/// A twin is a shape of tables with read-only keys, or of records with the meta table `meta`. It shares the arrays of `plain`, which lists it weakly in
-/// `twins`. Bit `n` of `locked` says that the key at position `n` is read-only.
+/// A twin is a shape of tables with read-only keys, of sealed or strict tables, or of records with the meta table `meta`. It shares the arrays of `plain`, which lists it weakly in
+/// `twins`. Bit `n` of `locked` says that the key at position `n` is read-only, and `props` says whether tables of the shape are sealed or strict.
 #[derive(Object)]
 pub(crate) struct TableShape {
     index: Member<TableIndex>,
@@ -233,6 +233,8 @@ pub(crate) struct TableShape {
     plain: Member<TableShape>,
     twins: Member<ShapeChildren>,
     locked: u64,
+    #[header(bits)]
+    props: u32,
 }
 
 /// Weak child-shape list; dead slots remain empty until compacted on resize.

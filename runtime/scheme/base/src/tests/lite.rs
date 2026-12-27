@@ -1258,3 +1258,56 @@ fn a_literal_with_read_only_keys_refuses_to_change_them() {
     let expected = "(#table((id . 1) (name . \"x\")) 22 immutable immutable immutable #table((id . 2) (name . \"y\")) #t #f no-field)";
     assert_eq!(on_both(program), expected);
 }
+
+/// Sealed and strict tables behave the same in every form a table can have, at sites that run once or often, and with keys that are constants or
+/// computed.
+#[test]
+fn sealed_and_strict_tables_catch_wrong_keys() {
+    let program = "
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+        (define (fill! t keys) (for-each (lambda (key) (table-set! t key 1)) keys) t)
+        (define many (let loop ((n 0) (keys '())) (if (= n 80) keys (loop (+ n 1) (cons n keys)))))
+        (define (tables) (list {'x 1 'y 1} (fill! (make-table) '(x y)) (fill! (make-table 8) '(x y)) (fill! (fill! (make-table) '(y x)) many)))
+        (define (reads t key)
+          (list t.x (table-ref t 'x) (table-ref t 'x 5) (kind-of (lambda () t.z)) (kind-of (lambda () (table-ref t 'z))) (table-ref t 'z 5)
+                (kind-of (lambda () (table-ref t key))) (table-ref t key 5) (table-has? t key) (table-has? t 'z)))
+        (define (often t n) (let ((last (reads t 'nope))) (if (= n 0) last (often t (- n 1)))))
+        (define (writes t) (list (kind-of (lambda () (set! t.z 5))) (kind-of (lambda () (table-set! t 'z 5))) (kind-of (lambda () (table-delete! t 'x)))
+                                 (kind-of (lambda () (table-clear! t))) (begin (set! t.x (+ t.x 1)) (table-set! t 'x (+ t.x 1)) t.x)))
+        (define plain (tables))
+        (define strict (map table-strict! (tables)))
+        (define sealed (map table-seal! (tables)))
+        (for-each (lambda (t) (often t 80)) plain)
+        (list (map (lambda (t) (often t 80)) plain) (map (lambda (t) (often t 80)) strict) (map (lambda (t) (often t 80)) plain)
+              (map writes sealed) (map (lambda (t) (list (table-strict? t) (table-sealed? t) (table-strict? (table-copy t)) (table-sealed? (table-copy t)))) (append strict sealed))
+              (map (lambda (t) (table-set! t 'z 3) (list t.z (table-strict? t))) strict)
+              (kind-of (lambda () (let/tbl (nope) (car strict) nope))) (let/tbl (nope (other 'nope 7)) (car plain) (list nope other)) (let/tbl ((other 'nope 7)) (car strict) other))";
+    let plain = "(1 1 1 #nil #f 5 #f 5 #f #f)";
+    let strict = "(1 1 1 no-field no-field 5 no-field 5 #f #f)";
+    let written = "(no-field no-field immutable immutable 3)";
+    let expected = format!(
+        "(({plain} {plain} {plain} {plain}) ({strict} {strict} {strict} {strict}) ({plain} {plain} {plain} {plain}) ({written} {written} {written} {written}) \
+         ((#t #f #t #f) (#t #f #t #f) (#t #f #t #f) (#t #f #t #f) (#f #t #f #f) (#f #t #f #f) (#f #t #f #f) (#f #t #f #f)) ((3 #t) (3 #t) (3 #t) (3 #t)) no-field (#f 7) 7)"
+    );
+    assert_eq!(on_both(program), expected);
+}
+
+/// The compiler makes sealed and strict literals with their shape, and replaces those that stay local by variables. Neither loses an error.
+#[test]
+fn sealed_and_strict_literals_catch_wrong_keys() {
+    let program = "
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+        (define (made n) (table-seal! (table-strict! {'x n 'y 2})))
+        (define (sum n) (let ((t (table-seal! (table-strict! {'x n 'y 2})))) (set! t.x (+ t.x 1)) (+ t.x (table-ref t 'y) (table-ref t 'z 100))))
+        (define (dot n) (let ((t (table-strict! {'x n}))) t.nope))
+        (define (get n) (let ((t (table-strict! {'x n}))) (table-ref t 'nope)))
+        (define (add n) (let ((t (table-seal! {'x n}))) (set! t.nope 1) t.x))
+        (define fixed (table-freeze! (table-strict! {'x 1})))
+        (define a (made 1)) (define b (made 5))
+        (set! a.x 9)
+        (list a b (table-sealed? b) (table-strict? b) (sum 1) (kind-of (lambda () (dot 1))) (kind-of (lambda () (get 1))) (kind-of (lambda () (add 1)))
+              fixed.x (kind-of (lambda () fixed.y)) (kind-of (lambda () (table-ref fixed 'y))) (table-ref fixed 'y 3)
+              (guard (e (#t (error-object-message e))) a.nope) (guard (e (#t (error-object-message e))) (table-ref a 'nope)))";
+    let expected = "(#table((x . 9) (y . 2)) #table((x . 5) (y . 2)) #t #t 104 no-field no-field no-field 1 no-field no-field 3 \"no such field\" \"no such field\")";
+    assert_eq!(on_both(program), expected);
+}

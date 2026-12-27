@@ -955,6 +955,8 @@ pub const ERR_OUT_OF_WORK: i32 = 8;
 /// Error: an export runs compiled code, so what needs the arena alone (a collection that moves objects, `gch_init`, `gch_reset`)
 /// waits for it to return. The runtime uses 9 inside itself, and 10 to 13 are the statuses of runs.
 pub const ERR_BUSY: i32 = 14;
+/// Error: a strict table lacks the key that was read, or a sealed one the key that was set, or a struct has no such field.
+pub const ERR_NO_FIELD: i32 = 15;
 
 /// Impossible `Value` bit pattern (object tag `0b0001` with word index `0`, which page 0 never
 /// allocates) returned by `u64`-returning ABI functions on error.
@@ -1204,6 +1206,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("status.not_found", ERR_NOT_FOUND);
     facts.add("status.out_of_work", ERR_OUT_OF_WORK);
     facts.add("status.busy", ERR_BUSY);
+    facts.add("status.no_field", ERR_NO_FIELD);
     facts.add("status.paused", STATUS_PAUSED);
     facts.add("status.raised", STATUS_RAISED);
     facts.add("status.yielded", STATUS_YIELDED);

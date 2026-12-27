@@ -2751,3 +2751,28 @@ fn a_searched_write_takes_no_table_with_a_read_only_key() {
         }
     }
 }
+
+/// The inline code finds the keys of strict tables, and leaves an absent key to the runtime, which raises the error.
+#[test]
+fn an_absent_key_of_a_strict_table_is_left_to_the_runtime() {
+    let mut mixed = Mixed::new();
+    let lacking = mixed.lacking;
+    assert_eq!(mixed.read("dot_read", lacking), Value::NIL.to_bits());
+    let mut tables = mixed.tables.clone();
+    let numbers = mixed.linked.table(&[(fixnum(7), fixnum(0)), (fixnum(9), fixnum(0))]);
+    assert_eq!(mixed.read("dot_read", numbers), Value::NIL.to_bits());
+    tables.extend([lacking, numbers]);
+    for table in tables {
+        assert_ne!(mixed.linked.intrinsic("table-strict!", &[table]), ERROR_SENTINEL);
+    }
+    for (index, table) in mixed.tables.clone().into_iter().enumerate() {
+        for helper in ["table_read", "dot_read"] {
+            assert_eq!(mixed.read(helper, table), fixnum(index as i64 + 1), "{helper} of table {index}");
+        }
+    }
+    for table in [lacking, numbers] {
+        for helper in ["table_read", "dot_read"] {
+            assert_eq!(mixed.read(helper, table), BROKEN, "{helper}");
+        }
+    }
+}

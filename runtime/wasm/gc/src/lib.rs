@@ -36,7 +36,7 @@ use ragwort_common_types::string::{self, Str, Strings};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 
 pub use ragwort_wasm_layout::{
-    ERR_BUSY, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK,
+    ERR_BUSY, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NO_FIELD, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK,
     ERR_TYPE, ERROR_SENTINEL, OK,
 };
 
@@ -479,6 +479,7 @@ impl ErrorCode for Fault {
             Fault::WrongType => ERR_TYPE,
             Fault::OutOfRange => ERR_OUT_OF_BOUNDS,
             Fault::Immutable => ERR_IMMUTABLE,
+            Fault::NoField => ERR_NO_FIELD,
             _ => ERR_INVALID_ARG,
         }
     }
@@ -488,6 +489,7 @@ impl ErrorCode for TableError {
     fn code(self) -> i32 {
         match self {
             TableError::Immutable => ERR_IMMUTABLE,
+            TableError::Absent => ERR_NO_FIELD,
             TableError::Arena(error) => error.code(),
         }
     }

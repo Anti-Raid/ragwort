@@ -37,6 +37,11 @@ impl<'gc> Machine<'_, 'gc> {
             (Intrinsic::Length, &[list]) => Value::fixnum(i64::try_from(Pairs::new(mc).list_len(list)?).ok()?)?,
             (Intrinsic::TableLength, &[table]) => Value::fixnum(Table::of(table)?.len(mc) as i64)?,
             (Intrinsic::TableRef, &[table, key, default]) => self.searched(table, key)?.unwrap_or(default),
+            (Intrinsic::TableRef, &[table, key]) => match self.searched(table, key)? {
+                Some(value) => value,
+                None if Table::of(table)?.is_strict(mc) => return None,
+                None => Value::FALSE,
+            },
             (Intrinsic::TableHas, &[table, key]) => Value::boolean(self.searched(table, key)?.is_some()),
             (Intrinsic::TableSet, &[table, key, value]) => {
                 let table = self.searchable(table, key)?;

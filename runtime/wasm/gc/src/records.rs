@@ -707,6 +707,8 @@ fn status_fault(status: i32) -> Fault {
         Fault::OutOfRange
     } else if status == crate::ERR_IMMUTABLE {
         Fault::Immutable
+    } else if status == crate::ERR_NO_FIELD {
+        Fault::NoField
     } else if status == ERR_OUT_OF_MEMORY {
         Fault::OutOfMemory
     } else if status == ERR_OUT_OF_WORK {

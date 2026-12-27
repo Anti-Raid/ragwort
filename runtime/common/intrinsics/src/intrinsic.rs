@@ -578,9 +578,9 @@ pub enum Intrinsic {
     #[op("table", ragwort_common_core::arity::Shape::EVEN, TRUTHY)] MakeTableOf,
     /// `(make-shaped-table shape value ...)`: allocates a table with the keys of `shape` and corresponding `value ...` in key order. Compiler-emitted for `table` calls with constant keys; see `ragwort_common_types::table::Shape`.
     #[op("make-shaped-table", -2, TRUTHY | COMPILER_ONLY)] MakeShapedTable,
-    /// `(table-ref t key default)`: returns the value of `key` in table `t`, or `default` if `t` has
-    /// no such key.
-    #[op("table-ref", 3, REORDER)] TableRef,
+    /// `(table-ref t key [default])`: returns the value of `key` in table `t`, or `default` if `t` has
+    /// no such key. Without `default` it returns `#f` then, or raises `no-field` if `t` is strict.
+    #[op("table-ref", ragwort_common_core::arity::Shape::between(2, 3), REORDER)] TableRef,
     /// `(table-set! t key value)`: sets `key` to `value` in table `t` (appending new keys at the end), returning `#<void>`.
     #[op("table-set!", 3, TRUTHY)] TableSet,
     /// `(table-has? t key)`: returns `#t` if table `t` has an entry for `key`, and `#f` otherwise.
@@ -596,6 +596,15 @@ pub enum Intrinsic {
     #[op("table-freeze-keys!", -3, TRUTHY)] TableFreezeKeys,
     /// `(table-key-frozen? t key)`: returns `#t` if table `t` has `key` and its value cannot change, and `#f` otherwise.
     #[op("table-key-frozen?", 2, REORDER)] IsTableKeyFrozen,
+    /// `(table-seal! t)`: seals table `t` for good and returns it. No key can be added to it or deleted from it.
+    #[op("table-seal!", 1, TRUTHY)] TableSeal,
+    /// `(table-sealed? t)`: returns `#t` if table `t` is sealed, and `#f` otherwise.
+    #[op("table-sealed?", 1, REORDER)] IsTableSealed,
+    /// `(table-strict! t)`: makes table `t` strict for good and returns it. Reading a key that it lacks raises `no-field`, unless the read
+    /// gives a default.
+    #[op("table-strict!", 1, TRUTHY)] TableStrict,
+    /// `(table-strict? t)`: returns `#t` if table `t` is strict, and `#f` otherwise.
+    #[op("table-strict?", 1, REORDER)] IsTableStrict,
     #[area(StructsArea::dispatch)]
     /// `(struct-fields type)`: returns a list of symbols representing field names declared by
     /// `type`, ordering inherited supertype fields before subtype fields. Private fields are left out.

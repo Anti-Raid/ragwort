@@ -5,14 +5,17 @@
 
 ; Tables: maps that keep their entries in the order they were added. A string, a number, a symbol,
 ; a character or a boolean is a key by its value. Anything else is a key by identity. For a key
-; the table does not have, `table-ref` gives its third argument, or #f without one.
+; the table does not have, `table-ref` gives its third argument, or #f without one. Without one, it is an error if the table is strict.
 (define table? (lambda (x) (rg/intr table? x)))
 (define make-table
   (case-lambda
     (() (rg/intr make-table))
     ((room) (rg/intr make-table room))))
 (define table (lambda entries (rg/intr/apply table entries)))
-(define table-ref (lambda (t key [default #f]) (rg/intr table-ref t key default)))
+(define table-ref
+  (case-lambda
+    ((t key) (rg/intr table-ref t key))
+    ((t key default) (rg/intr table-ref t key default))))
 (define table-set! (lambda (t key value) (rg/intr table-set! t key value)))
 (define table-delete! (lambda (t key) (rg/intr table-delete! t key)))
 (define table-has? (lambda (t key) (rg/intr table-has? t key)))
@@ -29,6 +32,11 @@
   (case-lambda
     ((t) (rg/intr table-frozen? t))
     ((t key) (rg/intr table-key-frozen? t key))))
+; No key can be added to a sealed table or deleted from it. Reading a key that a strict table lacks is an error, also with a dot.
+(define table-seal! (lambda (t) (rg/intr table-seal! t)))
+(define table-sealed? (lambda (t) (rg/intr table-sealed? t)))
+(define table-strict! (lambda (t) (rg/intr table-strict! t)))
+(define table-strict? (lambda (t) (rg/intr table-strict? t)))
 (define table->vector (lambda (t) (rg/intr table->vector t)))
 (define table-copy (lambda (t) (rg/intr table-copy t)))
 (define table-meta (lambda (t) (rg/intr table-meta t)))
@@ -87,19 +95,19 @@
 ; from it, all at once as `let` binds them. A binding is `name`, which reads the key `'name`, `(name key)`, which reads `key`, or
 ; `(name key default)`. A key that the table lacks gives `default`, or #f without one, as `table-ref` does.
 
-; Returns each of `bindings` as `(name key default)`.
+; Returns each of `bindings` as `(name key)` or `(name key default)`.
 (define-for-syntax (table-bindings bindings)
   (syntax-case bindings ()
     (() '())
     (((name key default) . rest) (rg/intr cons #'(name key default) (table-bindings #'rest)))
-    (((name key) . rest) (rg/intr cons #'(name key #f) (table-bindings #'rest)))
-    ((name . rest) (rg/intr identifier? #'name) (rg/intr cons #'(name 'name #f) (table-bindings #'rest)))))
+    (((name key) . rest) (rg/intr cons #'(name key) (table-bindings #'rest)))
+    ((name . rest) (rg/intr identifier? #'name) (rg/intr cons #'(name 'name) (table-bindings #'rest)))))
 
 (define-syntax let/tbl
   (lambda (stx)
     (syntax-case stx ()
       ((_ (binding ...) table body0 body ...)
        (syntax-case (table-bindings #'(binding ...)) ()
-         (((name key default) ...)
+         (((name key default ...) ...)
           #'(let ((t table))
-              (let ((name (table-ref t key default)) ...) body0 body ...))))))))
+              (let ((name (table-ref t key default ...)) ...) body0 body ...))))))))

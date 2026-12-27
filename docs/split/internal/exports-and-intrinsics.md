@@ -309,7 +309,7 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_table?` | 1 |
 | `gci_table` | an even number |
 | `gci_make-shaped-table` | 1 or more |
-| `gci_table-ref` | 3 |
+| `gci_table-ref` | 2 to 3 |
 | `gci_table-set!` | 3 |
 | `gci_table-has?` | 2 |
 | `gci_table-length` | 1 |
@@ -317,6 +317,10 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_table-frozen?` | 1 |
 | `gci_table-freeze-keys!` | 2 or more |
 | `gci_table-key-frozen?` | 2 |
+| `gci_table-seal!` | 1 |
+| `gci_table-sealed?` | 1 |
+| `gci_table-strict!` | 1 |
+| `gci_table-strict?` | 1 |
 | `gci_struct-fields` | 1 |
 | `gci_struct-field-mutable?` | 2 |
 | `gci_struct-type` | 1 |

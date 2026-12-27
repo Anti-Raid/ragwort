@@ -62,7 +62,12 @@ impl TablesArea {
                 }
                 TablesArea::charge(mc, table, key, fuel)?;
                 let result = match op {
-                    Intrinsic::TableRef => table.get(mc, key)?.unwrap_or(operands.get(2)),
+                    Intrinsic::TableRef => match table.get(mc, key)? {
+                        Some(value) => value,
+                        None if operands.count() == 3 => operands.get(2),
+                        None if table.is_strict(mc) => return Err(Fault::NoField),
+                        None => Value::FALSE,
+                    },
                     _ => Value::boolean(table.has(mc, key)?),
                 };
                 // Each of these operations can allocate: a table rebuilds a stale index.
@@ -178,6 +183,16 @@ impl TablesArea {
                 TablesArea::charge(mc, table, key, fuel)?;
                 fuel.made(mc, Value::boolean(table.is_key_frozen(mc, key)?))
             }
+            Intrinsic::TableSeal => {
+                TablesArea::table_of(operands.get(0))?.seal(mc)?;
+                fuel.made(mc, operands.get(0))
+            }
+            Intrinsic::IsTableSealed => Value::boolean(TablesArea::table_of(operands.get(0))?.is_sealed(mc)),
+            Intrinsic::TableStrict => {
+                TablesArea::table_of(operands.get(0))?.make_strict(mc)?;
+                fuel.made(mc, operands.get(0))
+            }
+            Intrinsic::IsTableStrict => Value::boolean(TablesArea::table_of(operands.get(0))?.is_strict(mc)),
             Intrinsic::TableClear => {
                 TablesArea::table_of(operands.get(0))?.clear(mc)?;
                 Value::VOID

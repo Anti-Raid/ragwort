@@ -286,6 +286,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         {
             return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
         }
+        // Rule 10: Make the new table of `(table-seal! (make-shaped-table shape val ...))` with the shape of sealed tables, and of `table-strict!` too.
+        if rewrites
+            && let Some(shaped) = self.ruled_literal(intrinsic, &args)
+        {
+            return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
+        }
         self.make(prim, args)
     }
 }

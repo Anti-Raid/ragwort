@@ -117,11 +117,11 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_make_table` | `() -> u64` | required | Allocates an empty mutable hash table. |
 | `gch_table_len` | `(table: u64) -> i32` | optional | Number of entries in `table`. |
 | `gch_table_get` | `(table: u64, key: u64) -> u64` | required | Looks up `key` (`ERROR_SENTINEL` + `ERR_NOT_FOUND` if absent). |
-| `gc_table_get_hinted` | `(table: u64, key: u64, cell: u32) -> u64` | optional | Same as `gch_table_get`, and populates a host hint cell at `cell`. |
+| `gc_table_get_hinted` | `(table: u64, key: u64, cell: u32) -> u64` | optional | Same as `gch_table_get`, but fails with `ERR_NO_FIELD` if a strict table lacks `key`, and populates a host hint cell at `cell`. |
 | `gch_table_has` | `(table: u64, key: u64) -> i32` | optional | Returns `1` if `key` is in `table`, `0` if absent, or negative error. |
-| `gch_table_set` | `(table: u64, key: u64, val: u64) -> i32` | required | Inserts or updates `(key, val)` (`-ERR_IMMUTABLE` if the table is frozen or `key` is read-only). |
+| `gch_table_set` | `(table: u64, key: u64, val: u64) -> i32` | required | Inserts or updates `(key, val)` (`-ERR_IMMUTABLE` if the table is frozen or `key` is read-only, `-ERR_NO_FIELD` if it is sealed and lacks `key`). |
 | `gc_table_set_hinted` | `(cell: u32) -> u64` | optional | Pops `(table, key, value)` from the stack, performs `table-set!`, updates hint cell `cell`, and returns `#<void>` (`ERR_INVALID_ARG` without popping if `cell` is invalid). |
-| `gch_table_delete` | `(table: u64, key: u64) -> i32` | optional | Removes `key` (`1` if removed, `0` if absent, `-ERR_IMMUTABLE` if the table is frozen or `key` is read-only). |
+| `gch_table_delete` | `(table: u64, key: u64) -> i32` | optional | Removes `key` (`1` if removed, `0` if absent, `-ERR_IMMUTABLE` if the table is frozen or sealed, or `key` is read-only). |
 | `gch_table_keys` | `(table: u64) -> u64` | optional | Returns a new vector of all keys in insertion order. |
 | `gch_table_freeze` | `(table: u64) -> i32` | optional | Permanently freezes `table` (read-only). |
 | `gch_shape_from_scratch` | `(count: u32, len: u32) -> u64` | optional | Creates a reusable table `Shape` from `count` packed symbol names in `scratch[..len]` (max 64). |

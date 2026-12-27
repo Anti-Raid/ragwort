@@ -1527,3 +1527,110 @@ fn tables_with_read_only_keys_match_a_model() {
         });
     }
 }
+
+/// A number key, and a deleted key that comes back, move a compact table straight to one without a shape.
+#[test]
+fn a_compact_table_that_leaves_its_shape_keeps_its_read_only_keys() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let (first, id, name) = (symbol(mc, "first"), symbol(mc, "id"), symbol(mc, "name"));
+        for added in [fix(7), first] {
+            let table = shaped(mc, tables.shape(&[first, id, name]).unwrap(), &[Some(1), Some(2), Some(3)]);
+            table.freeze_keys(mc, &[id]).unwrap();
+            assert_eq!(table.delete(mc, first), Ok(true));
+            table.set(mc, added, fix(4)).unwrap();
+            assert_eq!(table.shape(mc), None);
+            assert_eq!((table.is_key_frozen(mc, id), table.is_key_frozen(mc, name), table.is_key_frozen(mc, added)), (Ok(true), Ok(false), Ok(false)));
+            assert_eq!((table.set(mc, id, fix(9)), table.delete(mc, id)), (Err(TableError::Immutable), Err(TableError::Immutable)));
+            assert_eq!(entries(mc, table), [(id, fix(2)), (name, fix(3)), (added, fix(4))]);
+        }
+    });
+}
+
+/// A sealed table takes new values and no new keys. A strict one only says so, and a table can be both, frozen as well, and keep read-only keys.
+#[test]
+fn a_table_is_sealed_and_strict() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let (id, name, other) = (symbol(mc, "id"), symbol(mc, "name"), symbol(mc, "other"));
+        let record = shaped(mc, tables.shape(&[id, name]).unwrap(), &[Some(1), Some(2)]);
+        let grown = tables.make().unwrap();
+        let grown_record = shaped(mc, tables.shape(&[id]).unwrap(), &[Some(1)]);
+        let map = tables.with_room(4).unwrap();
+        for table in [grown, map] {
+            table.set(mc, id, fix(1)).unwrap();
+        }
+        for table in [grown, grown_record, map] {
+            table.set(mc, name, fix(2)).unwrap();
+        }
+        for table in [record, grown, grown_record, map] {
+            table.freeze_keys(mc, &[id]).unwrap();
+            table.make_strict(mc).unwrap();
+            assert_eq!((table.is_strict(mc), table.is_sealed(mc), table.is_frozen(mc)), (true, false, false));
+            table.seal(mc).unwrap();
+            table.seal(mc).unwrap();
+            assert_eq!((table.is_strict(mc), table.is_sealed(mc), table.is_frozen(mc)), (true, true, false));
+            assert_eq!(table.set(mc, name, fix(3)), Ok(()));
+            assert_eq!((table.set(mc, id, fix(3)), table.set(mc, other, fix(3)), table.set_field(mc, fix(9), fix(3)).map(drop)), (Err(TableError::Immutable), Err(TableError::Absent), Err(TableError::Absent)));
+            assert_eq!((table.delete(mc, name), table.clear(mc)), (Err(TableError::Immutable), Err(TableError::Immutable)));
+            assert_eq!(table.inline_absent(mc, other), Ok(None));
+            let copy = table.copy(mc).unwrap();
+            assert_eq!((copy.is_strict(mc), copy.is_sealed(mc), copy.is_key_frozen(mc, id)), (true, false, Ok(true)));
+            copy.set(mc, other, fix(4)).unwrap();
+            assert!(copy.is_strict(mc));
+            table.freeze(mc).unwrap();
+            assert_eq!((table.is_strict(mc), table.is_sealed(mc), table.is_frozen(mc)), (true, true, true));
+            assert_eq!(entries(mc, table), [(id, fix(1)), (name, fix(3))]);
+        }
+    });
+}
+
+/// A frozen table can still be sealed and made strict, and stays frozen.
+#[test]
+fn a_frozen_table_becomes_strict() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let id = symbol(mc, "id");
+        let shape = tables.shape(&[id]).unwrap();
+        let (record, with_meta) = (shaped(mc, shape, &[Some(1)]), shaped(mc, shape, &[Some(1)]));
+        let meta = tables.make().unwrap();
+        with_meta.set_meta(mc, Some(meta)).unwrap();
+        for table in [record, with_meta] {
+            table.freeze(mc).unwrap();
+            table.make_strict(mc).unwrap();
+            assert_eq!((table.is_strict(mc), table.is_frozen(mc), table.set(mc, id, fix(2))), (true, true, Err(TableError::Immutable)));
+        }
+        assert_eq!((record.meta(mc), with_meta.meta(mc)), (Value::FALSE, meta.value(mc)));
+    });
+}
+
+/// Whatever moves a strict table to another form keeps it strict: a new key, a number key, a deleted key that comes back, and `clear`.
+#[test]
+fn a_strict_table_stays_strict() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let (id, name, other) = (symbol(mc, "id"), symbol(mc, "name"), symbol(mc, "other"));
+        for grows in [false, true] {
+            for change in 0..5 {
+                let table = shaped(mc, tables.shape(&[id, name]).unwrap(), &[Some(1), Some(2)]);
+                if grows {
+                    table.set(mc, other, fix(3)).unwrap();
+                }
+                table.make_strict(mc).unwrap();
+                match change {
+                    0 => table.set(mc, symbol(mc, "new"), fix(4)).unwrap(),
+                    1 => table.set(mc, fix(7), fix(4)).unwrap(),
+                    2 => {
+                        table.delete(mc, id).unwrap();
+                        table.set(mc, id, fix(4)).unwrap();
+                    }
+                    3 => table.clear(mc).unwrap(),
+                    _ => table.set_meta(mc, Some(tables.make().unwrap())).unwrap(),
+                }
+                assert!(table.is_strict(mc), "change {change} of a table that has grown: {grows}");
+                table.set(mc, name, fix(5)).unwrap();
+                assert_eq!((table.get(mc, name), table.is_strict(mc)), (Ok(Some(fix(5))), true));
+            }
+        }
+    });
+}
