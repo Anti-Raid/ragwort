@@ -3,7 +3,7 @@
 //! calls its `init`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 //!
 //! Its functions sit in the shared funcref table from its table base, in [`Support`] order. `init` tells the runtime that
-//! base with `gc_set_support`.
+//! base with `gcc_set_support`.
 
 use std::borrow::Cow;
 
@@ -31,10 +31,10 @@ pub const SUPPORT_FUNCTIONS: u32 = Support::ALL.len() as u32;
 /// Locals of a support function after its two parameters and the scratch locals.
 const LOCALS: [(u32, ValType); 2] = [(3, ValType::I64), (2, ValType::I32)];
 
-/// The bit of a result of `gc_apply_target` that says the callee's last parameter takes the other arguments as a list.
+/// The bit of a result of `gcc_apply_target` that says the callee's last parameter takes the other arguments as a list.
 const APPLY_LISTED: i64 = 1 << 40;
 
-/// Shift of the count of arguments that a callee takes as parameters, in a result of `gc_apply_target`.
+/// Shift of the count of arguments that a callee takes as parameters, in a result of `gcc_apply_target`.
 const APPLY_POSITIONAL_SHIFT: i64 = 32;
 
 /// A support function's own locals.
@@ -46,7 +46,7 @@ struct Own {
     value: u32,
     first: u32,
     second: u32,
-    /// A result of `gc_apply_target`.
+    /// A result of `gcc_apply_target`.
     packed: u32,
     target: u32,
     count: u32,

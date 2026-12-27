@@ -1,4 +1,4 @@
-//! The compiler options record that `gc_load_module` reads at `gc_compiler_options_addr()`. See
+//! The compiler options record that `gch_load_module` reads at `gch_compiler_options_addr()`. See
 //! `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20. Every bit and offset is a fact of the layout JSON.
 
 use ragwort_wasm_engine::layout::{
@@ -32,7 +32,7 @@ pub struct CompilerOptions {
 impl CompilerOptions {
     pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false, own_inline_limit: None, lite: false };
 
-    /// Returns the record of these options, as `gc_load_module` reads it.
+    /// Returns the record of these options, as `gch_load_module` reads it.
     pub fn record(&self) -> [u8; COMPILER_OPTIONS_BYTES as usize] {
         let mut flags = 0;
         if self.abort_trials {

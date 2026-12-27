@@ -48,7 +48,7 @@ impl Runtime {
         })
     }
 
-    /// Ends the running coroutine, whose body returned `value`, as `gc_coroutine_finish` does, and calls its finalizers.
+    /// Ends the running coroutine, whose body returned `value`, as `gcc_coroutine_finish` does, and calls its finalizers.
     pub(crate) fn finish_finalized(&mut self, value: u64) -> i32 {
         let mut list = Value::NULL.to_bits();
         if value == Value::VALUES.to_bits() {

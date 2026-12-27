@@ -1,4 +1,4 @@
-//! How values and errors are written: with `gc_print`, and in the message of a load that raised. Each text is checked against the
+//! How values and errors are written: with `gch_print`, and in the message of a load that raised. Each text is checked against the
 //! VM's.
 
 use super::support::{FUEL, Loader, Outcome};

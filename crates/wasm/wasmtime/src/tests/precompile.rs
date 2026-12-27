@@ -24,12 +24,10 @@ fn a_precompiled_runtime_runs_in_another_engine() {
         let (engine, module) = load(&bytes, EngineOptions { parallel_compilation, ..OPTIONS }).expect("the bytes load");
         let mut instance = instance(&engine, &module, &[]);
         let mut result = [0];
-        for (export, args) in [(Export::Init, &[16 << 20, 64][..]), (Export::Cons, &[2, 4])] {
+        for (export, args) in [(Export::Init, &[16 << 20, 64][..]), (Export::Cons, &[2, 4]), (Export::NumFromI64, &[21])] {
             instance.call(export, args, &mut result).expect("the export returns");
         }
-        let pair = result[0];
-        instance.call(Export::Cdr, &[pair], &mut result).expect("gc_cdr");
-        assert_eq!(result[0], 4);
+        assert_eq!(result[0], 42);
     }
     // Code with fuel checks is other code.
     let refused = load(&bytes, EngineOptions { hard_fuel: true, ..OPTIONS });
@@ -40,9 +38,9 @@ fn a_precompiled_runtime_runs_in_another_engine() {
 fn support_module(engine: &Wasmtime, runtime: &Module) -> Vec<u8> {
     let mut instance = instance(engine, runtime, &[]);
     let (mut start, mut len) = ([0], [0]);
-    instance.call(Export::Init, &[16 << 20, 64], &mut [0]).expect("gc_init");
-    instance.call(Export::SupportModule, &[], &mut start).expect("gc_support_module");
-    instance.call(Export::SupportModuleLen, &[], &mut len).expect("gc_support_module_len");
+    instance.call(Export::Init, &[16 << 20, 64], &mut [0]).expect("gch_init");
+    instance.call(Export::SupportModule, &[], &mut start).expect("gch_support_module");
+    instance.call(Export::SupportModuleLen, &[], &mut len).expect("gch_support_module_len");
     let mut bytes = vec![0; len[0] as usize];
     instance.read(start[0] as u32, &mut bytes).expect("the support module");
     bytes

@@ -15,7 +15,7 @@
 //!   between runs.
 //! - No object moves while compiled code runs. Addresses held in Wasm locals stay valid until it returns to the host, as long as
 //!   the objects they point to are alive.
-//!   Before `gc_maybe_collect`, every Wasm function has returned and `sp` is current. After it, compiled code reads the window
+//!   Before `gch_maybe_collect`, every Wasm function has returned and `sp` is current. After it, compiled code reads the window
 //!   again.
 //!
 //! # Switching
@@ -157,7 +157,7 @@ enum Root {
     MainWinders,
     /// The window's `value`.
     Value,
-    /// The main program's coroutine handle returned by `gc_running`, `#f` until requested.
+    /// The main program's coroutine handle returned by `gcc_running`, `#f` until requested.
     MainCoro,
     /// The calls that led to the last raise. See [`records::take_trace`].
     RaiseTrace,
@@ -817,7 +817,7 @@ impl Stacks {
     }
 }
 
-/// Returns the address of the [`Window`] (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`.
+/// Returns the address of the [`Window`] (`0` if uninitialized). It stays the same until `gch_init` or `gch_reset`.
 pub fn stack_window() -> u32 {
     // `base` is the window's first field, so its address is the window's.
     with_arena_mut(0, |rt| rt.stacks.window.base.as_ptr() as usize as u32)
@@ -828,7 +828,7 @@ pub fn stack_window() -> u32 {
 ///
 /// The segment starts with a start record that returns into the support module's start function: the first return into
 /// the coroutine calls it with the resume value, and it calls the body. Fails with `ERR_INVALID_ARG` before
-/// `gc_set_support`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+/// `gcc_set_support`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
     let marks = with_arena_mut(Value::NULL.to_bits(), |rt| rt.stacks.window.marks.get());
     new_coroutine(entry, slots, marks)
@@ -965,7 +965,7 @@ fn spread(count: u32, host: Option<u32>) -> i32 {
 }
 
 /// The status that [`stack_spread`] and [`host_spread`] give for a call that cannot happen: the refused fault's code for
-/// `gc_raise_fault`, which raises the fault in `REFUSED`.
+/// `gcc_raise_fault`, which raises the fault in `REFUSED`.
 const REFUSED_SPREAD: i32 = -1;
 
 /// Moves to coroutine `co`, which is new or suspended, and returns the byte offset of its top record, which compiled code
@@ -1022,14 +1022,6 @@ pub fn grow(slots: u32) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let result = rt.grow_stack(slots as usize);
         report(result)
-    })
-}
-
-/// Returns the running coroutine, or `#f` while the main program runs.
-pub fn current() -> u64 {
-    with_arena_mut(crate::ERROR_SENTINEL, |rt| {
-        set_last_error(OK);
-        rt.stacks.current
     })
 }
 

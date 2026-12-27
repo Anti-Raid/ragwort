@@ -12,7 +12,6 @@ use ragwort_common_core::Fault;
 use ragwort_common_core::failure::{Failure, Operation};
 use ragwort_common_core::objects::{self, BoxFields, Condition, ConditionFields};
 use ragwort_common_core::report::Entry;
-use ragwort_common_core::structs::Structs;
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::{
@@ -107,19 +106,6 @@ pub fn closure_set(cl: u64, index: u32, val: u64) -> i32 {
 // Structs & subtypes
 // ---------------------------------------------------------------------------
 
-/// Returns `1` if `inst` is a struct of `ty` (or a subtype of `ty`), `0` otherwise.
-pub fn struct_is(inst: u64, ty: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let kind = Structs(mc).type_of(Value::from_bits(ty)).map_err(code)?;
-        Ok(i32::from(Structs(mc).of(Value::from_bits(inst), kind).is_some()))
-    })
-}
-
-/// Reads field `index` of a struct instance.
-pub fn struct_ref(inst: u64, index: u32) -> u64 {
-    with_mutation_u64(|mc| Structs(mc).field(Value::from_bits(inst), index as usize).map_err(code))
-}
-
 // ---------------------------------------------------------------------------
 // Control objects: Winders, Continuations, Coroutines, Errors
 // ---------------------------------------------------------------------------
@@ -177,7 +163,7 @@ pub fn make_error_object(kind: u32, message: u64, irritants: u64, calls: u64) ->
 
 /// Makes the error object of a fault of kind `kind`, an index into [`Fault::KINDS`], that host call `host` failed with, without
 /// raising it. The report names the host call, as it names a built-in procedure. Fails with [`ERR_OUT_OF_BOUNDS`] for a kind that ends the
-/// program, and for a host call that `gc_set_hosts` did not declare.
+/// program, and for a host call that `gch_set_hosts` did not declare.
 pub fn host_fault(host: u32, kind: u32) -> u64 {
     with_mutation_u64(|mc| {
         let fault = Fault::of_kind(kind as usize).ok_or(ERR_OUT_OF_BOUNDS)?;
@@ -194,7 +180,7 @@ pub fn host_fault(host: u32, kind: u32) -> u64 {
     })
 }
 
-/// Returns the symbol that names host function `number`. Fails with [`ERR_OUT_OF_BOUNDS`] if `gc_set_hosts` did not declare it.
+/// Returns the symbol that names host function `number`. Fails with [`ERR_OUT_OF_BOUNDS`] if `gch_set_hosts` did not declare it.
 pub(crate) fn host_name<'gc>(mc: &ragwort_common_types::gc::Mutation<'gc>, number: u16) -> Result<Value<'gc>, i32> {
     let declared = crate::compile::hosts().def(number).ok_or(ERR_OUT_OF_BOUNDS)?;
     let name = Symbols::of_arena(mc).map_err(code)?.intern_str(&Strings::new(mc), declared.name).map_err(code)?;
@@ -246,8 +232,8 @@ pub fn charge(bytes: i64, against_heap: u32) -> i32 {
     status
 }
 
-/// Returns the address of the window of the bits of the host's indexes (`0` if uninitialized). It stays the same until `gc_init` or
-/// `gc_reset`.
+/// Returns the address of the window of the bits of the host's indexes (`0` if uninitialized). It stays the same until `gch_init` or
+/// `gch_reset`.
 pub fn external_marks() -> u32 {
     // `base` is the window's first field, so its address is the window's.
     crate::with_arena_mut(0, |rt| rt.arena.mark_window().base.as_ptr() as usize as u32)

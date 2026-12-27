@@ -1,6 +1,6 @@
 //! The printer of the runtime: the Scheme printer of `ragwort-printer-scheme`, written for compiled code
 //! ([`WasmCode`]). It is the arena's printer, so `to-string` and interpolated strings write values with it, and hosts print
-//! values and render raised errors with `gc_print` and `gc_render_error`. See
+//! values and render raised errors with `gch_print` and `gch_render_error`. See
 //! `docs/wasm-abi/values-and-errors.md`, section 2.
 
 use ragwort_common_core::PrinterDef;

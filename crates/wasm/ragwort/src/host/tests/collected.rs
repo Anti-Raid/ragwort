@@ -70,7 +70,7 @@ impl Scripts {
         self.left();
         self.loader.runtime.collect().expect("a collection");
         let instance = self.loader.runtime.instance();
-        let used = instance.linker.borrow().get(&mut instance.store, "gc", "gc_used_bytes").expect("the export");
+        let used = instance.linker.borrow().get(&mut instance.store, "gc", "gch_used_bytes").expect("the export");
         let used = used.into_func().expect("a function").typed::<(), i32>(&instance.store).expect("its type");
         (used.call(&mut instance.store, ()).expect("the call"), instance.table.size(&instance.store))
     }

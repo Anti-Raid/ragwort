@@ -8,7 +8,7 @@
 //!
 //! The module that uses the fast paths imports the runtime's memory and the exports in [`Import`], keeps the addresses
 //! that [`FastPaths::load_bases`] loads in globals, and checks [`FastPaths::stamp_matches`] before its first read.
-//! `gc_init` and `gc_reset` move the heap, so the module loads the globals again after either.
+//! `gch_init` and `gch_reset` move the heap, so the module loads the globals again after either.
 
 use std::sync::OnceLock;
 
@@ -98,7 +98,7 @@ impl Search {
 
 /// The empty list `()`.
 const NULL: i64 = Value::NULL.to_bits() as i64;
-/// Maximum closure upvalue count allocated inline before falling back directly to `gc_make_closure`.
+/// Maximum closure upvalue count allocated inline before falling back directly to `gcc_make_closure`.
 pub const MAX_INLINE_UPVALUES: u32 = 8;
 /// The most items of a vector, or fields of a struct, that compiled code allocates inline.
 pub const MAX_INLINE_ITEMS: usize = 16;
@@ -188,14 +188,14 @@ impl Import {
             Import::LastErrorAddr => "gc_last_error_addr",
             Import::LayoutStamp => "gc_layout_stamp",
             Import::Cons => "gc_cons",
-            Import::Car => "gc_car",
-            Import::Cdr => "gc_cdr",
+            Import::Car => "gcc_car",
+            Import::Cdr => "gcc_cdr",
             Import::MakeBox => "gc_make_box",
-            Import::BoxGet => "gc_box_get",
-            Import::MakeWinder => "gc_make_winder",
-            Import::MakeClosure => "gc_make_closure",
-            Import::WriteBarrier => "gc_write_barrier",
-            Import::BoxSet => "gc_box_set",
+            Import::BoxGet => "gcc_box_get",
+            Import::MakeWinder => "gcc_make_winder",
+            Import::MakeClosure => "gcc_make_closure",
+            Import::WriteBarrier => "gcc_write_barrier",
+            Import::BoxSet => "gcc_box_set",
             Import::StackWindow => "gc_stack_window",
             Import::StackGrow => "gc_stack_grow",
             Import::HintEpochAddr => "gc_hint_epoch_addr",
@@ -495,8 +495,8 @@ impl FastPaths {
     }
 
     /// Stores the address of `count` new cells for [`FastPaths::table_ref_hinted`] in global `cells`. The address is 0 if
-    /// the runtime refused them; a module must not run its table reads then. The cells stay through `gc_init` and
-    /// `gc_reset`, so a module asks for them once.
+    /// the runtime refused them; a module must not run its table reads then. The cells stay through `gch_init` and
+    /// `gch_reset`, so a module asks for them once.
     pub fn hint_cells(&self, code: &mut InstructionSink<'_>, count: u32, cells: u32) {
         code.i32_const(count as i32).call(self.function(Import::HintCells)).global_set(cells);
     }
@@ -602,18 +602,18 @@ impl FastPaths {
         code.i64_load(header).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().i32_wrap_i64();
     }
 
-    /// `gc_car`: pushes the head of the pair `value`.
+    /// `gcc_car`: pushes the head of the pair `value`.
     pub fn car(&self, code: &mut InstructionSink<'_>, value: u32) {
         self.field(code, value, PAIR, PAIR_HEAD, Import::Car);
     }
 
-    /// `gc_cdr`: pushes the tail of the pair `value`.
+    /// `gcc_cdr`: pushes the tail of the pair `value`.
     pub fn cdr(&self, code: &mut InstructionSink<'_>, value: u32) {
         self.field(code, value, PAIR, PAIR_TAIL, Import::Cdr);
     }
 
     /// Pushes the result of an intrinsic on the values in locals `args`, or the error sentinel. `function` is the module's import of
-    /// the intrinsic's export, `gc_i_<name>`.
+    /// the intrinsic's export, `gci_<name>`.
     ///
     /// The arguments go at `sp` of the running segment, which keeps them through a collection in the call, and `sp` rises
     /// past them, with no call. The call lowers `sp` again. If the segment has no room, `gc_stack_grow` moves it first; if
@@ -1271,10 +1271,10 @@ impl FastPaths {
     /// of its shape, or a table that holds them in its entries array. The read compares `key` with the cell's key, and
     /// the table's shape word, or 0 without a shape, joined with the epoch, with the cell's shape word. On a match it
     /// reads the value at the cell's position; without a shape it also compares the entry's key word with `key`. Anything else, an absent value included, calls
-    /// `gc_table_get_hinted`, which reads the value as `gc_table_get` does and fills the cell. A collection that moves objects
+    /// `gc_table_get_hinted`, which reads the value as `gch_table_get` does and fills the cell. A collection that moves objects
     /// or frees a shape or a symbol changes the epoch, so no cell outlives the shape it names. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     ///
-    /// A cell whose position is `HINT_ABSENT` remembers that the shape lacks `key`. The read then answers as `gc_table_get`
+    /// A cell whose position is `HINT_ABSENT` remembers that the shape lacks `key`. The read then answers as `gch_table_get`
     /// does for an absent key, the error sentinel with `ERR_NOT_FOUND` in the last-error word.
     ///
     /// The slow path keeps the values in locals `kept` through a collection in the call. See [`FastPaths::keep`].
@@ -1530,7 +1530,7 @@ impl FastPaths {
         );
     }
 
-    /// `gc_make_winder`: allocates a `WasmWinder` inline via bump allocation, or calls `gc_make_winder`.
+    /// `gcc_make_winder`: allocates a `WasmWinder` inline via bump allocation, or calls `gcc_make_winder`.
     /// When `parent` is `None`, stores `()` (`Value::NULL`) as the parent. Overwrites `self.scratch`. The call keeps the
     /// values in locals `kept`.
     pub fn make_winder(&self, code: &mut InstructionSink<'_>, before: u32, after: u32, parent: Option<u32>, kept: &[u32]) {
@@ -1569,8 +1569,8 @@ impl FastPaths {
         );
     }
 
-    /// `gc_make_closure`: allocates a `WasmClosure` with `upvalues` slots initialized to `()` inline when
-    /// `upvalues <= MAX_INLINE_UPVALUES`, or calls `gc_make_closure`. `emit_func_idx` must push the `i32` funcref
+    /// `gcc_make_closure`: allocates a `WasmClosure` with `upvalues` slots initialized to `()` inline when
+    /// `upvalues <= MAX_INLINE_UPVALUES`, or calls `gcc_make_closure`. `emit_func_idx` must push the `i32` funcref
     /// table index without modifying `self.scratch`. Overwrites `self.scratch`. The call keeps the values in locals `kept`.
     /// `shared` is the module's [`Helper::Kept`] of [`Import::MakeClosure`], which makes the call after an inline allocation that
     /// found no room.
@@ -1763,7 +1763,7 @@ impl FastPaths {
         code.i32_const(3).i32_shl().global_get(self.records_base).i32_add();
     }
 
-    /// `gc_box_get`: pushes the value in the box `value`.
+    /// `gcc_box_get`: pushes the value in the box `value`.
     pub fn box_get(&self, code: &mut InstructionSink<'_>, value: u32) {
         self.field(code, value, BOX, BOX_VALUE, Import::BoxGet);
     }
@@ -1851,7 +1851,7 @@ impl FastPaths {
         }
     }
 
-    /// `gc_box_set`: stores `new` in the box `value` and pushes 0, the status of a success. `shared` is that of
+    /// `gcc_box_set`: stores `new` in the box `value` and pushes 0, the status of a success. `shared` is that of
     /// [`FastPaths::write_barrier`].
     pub fn box_set(&self, code: &mut InstructionSink<'_>, value: u32, new: u32, shared: Option<u32>) {
         code.block(BlockType::Empty).block(BlockType::Empty);
@@ -1868,7 +1868,7 @@ impl FastPaths {
     /// Applies the write barrier after a store of `value` into `slot` of `owner`. Overwrites the scratch local.
     ///
     /// Only a store of an object into a marked owner needs the collector. An unmarked owner is young, and a collection
-    /// traces it anyway. For a marked owner, `gc_write_barrier` marks the slot's card dirty and, while a major
+    /// traces it anyway. For a marked owner, `gcc_write_barrier` marks the slot's card dirty and, while a major
     /// collection marks, marks the stored object. So the call is skipped too when no major collection marks and the
     /// card is already dirty.
     ///

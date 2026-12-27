@@ -43,7 +43,7 @@ pub use ragwort_wasm_layout::{
 /// and runs it again, so no export returns it.
 pub(crate) const ERR_NEEDS_COLLECTION: i32 = 9;
 
-/// The most value arguments that an export takes. `gc_load_module` takes four.
+/// The most value arguments that an export takes. `gch_load_module` takes four.
 const HELD_MAX: usize = 8;
 
 /// Bytes assumed for an allocation of a small object.
@@ -156,7 +156,7 @@ const _: () = {
 
 /// Where the host finds the root slots: in wasm32 two `u32`s, `base` at 0 and `len` at 4. Slot `index` is the value at
 /// `base + index * 8`. The host reads and writes the slots in place, with no call and no write barrier: every collection
-/// scans them all and fixes them when objects move. Only [`grow_roots`], `gc_init` and `gc_reset` move them.
+/// scans them all and fixes them when objects move. Only [`grow_roots`], `gch_init` and `gch_reset` move them.
 #[repr(C)]
 pub(crate) struct RootWindow {
     base: Cell<usize>,
@@ -349,7 +349,7 @@ enum Work {
 }
 
 thread_local! {
-    /// The bytes allocated since the last collection, by the estimates passed to [`room`]. `usize::MAX` after `gc_init`,
+    /// The bytes allocated since the last collection, by the estimates passed to [`room`]. `usize::MAX` after `gch_init`,
     /// when nothing is known of what a collection would free, so the first allocation into the reserve asks.
     static ASK: Cell<usize> = const { Cell::new(usize::MAX) };
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
@@ -665,7 +665,7 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 return -ERR_OUT_OF_MEMORY;
             };
             arena.set_outside_limit(outside_limit());
-            // The cells of compiled code stay through `gc_init`, so each arena counts them.
+            // The cells of compiled code stay through `gch_init`, so each arena counts them.
             if arena.charge_kept(hints::cell_bytes()).is_err() {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;
@@ -695,7 +695,7 @@ pub fn heap_base() -> u32 {
 }
 
 /// Returns the byte offset of the arena's page records in linear memory (`0` if uninitialized). Compiled code reads the
-/// mark bits there to skip the write barrier for young objects. It moves only with `gc_init` and `gc_reset`.
+/// mark bits there to skip the write barrier for young objects. It moves only with `gch_init` and `gch_reset`.
 pub fn records_base() -> u32 {
     with_arena_mut(0, |rt| rt.arena.records_addr() as u32)
 }
@@ -716,14 +716,14 @@ pub fn unused_memory() -> u32 {
 }
 
 /// Returns the byte address of a `u64` that is 1 while a major collection marks, else 0 (`0` if uninitialized).
-/// Compiled code skips `gc_write_barrier` when it is 0 and the card is already dirty. Stable until `gc_init` or `gc_reset`.
+/// Compiled code skips `gcc_write_barrier` when it is 0 and the card is already dirty. Stable until `gch_init` or `gch_reset`.
 pub fn marking_addr() -> u32 {
     with_arena_mut(0, |rt| rt.arena.marking_addr() as u32)
 }
 
 /// Returns the byte address of the bump-allocation window (`cursor`, `end`, `young`, three `u32`s on wasm32; `0` if
 /// uninitialized). Compiled code bumps `cursor` up to `end` and adds `size * 8` to `young` to allocate fixed-size
-/// objects inline. Stable until `gc_init` or `gc_reset`.
+/// objects inline. Stable until `gch_init` or `gch_reset`.
 pub fn alloc_window() -> u32 {
     with_arena_mut(0, |rt| rt.arena.alloc_window() as u32)
 }
@@ -746,7 +746,7 @@ fn support_bytes() -> &'static [u8] {
 }
 
 /// Returns the byte address of the support module's bytes (`docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15).
-/// Works before `gc_init`.
+/// Works before `gch_init`.
 pub fn support_module() -> u32 {
     support_bytes().as_ptr() as usize as u32
 }
@@ -789,7 +789,7 @@ pub fn last_error() -> u32 {
 }
 
 /// Returns the byte address of the last-error word: the `i32` status of the last export, `0` after a success. Every
-/// export clears it when it starts. It is a static, so its address never changes and works before `gc_init`.
+/// export clears it when it starts. It is a static, so its address never changes and works before `gch_init`.
 pub fn last_error_addr() -> u32 {
     LAST_ERROR.with(|cell| cell.as_ptr() as usize as u32)
 }
@@ -942,8 +942,8 @@ pub fn set_work(limit: u64) -> i32 {
 }
 
 /// Returns the address of the `u64` that holds the work left (`0` if uninitialized). Compiled code counts its own work
-/// down there, so it shares one allowance with the runtime's operations. The address is fixed until `gc_init` or
-/// `gc_reset`.
+/// down there, so it shares one allowance with the runtime's operations. The address is fixed until `gch_init` or
+/// `gch_reset`.
 pub fn work_addr() -> u32 {
     with_arena_mut(0, |rt| rt.arena.work_addr() as u32)
 }
@@ -969,7 +969,7 @@ pub fn trim() -> i32 {
     })
 }
 
-/// Returns the address of the `RootWindow` (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`; the
+/// Returns the address of the `RootWindow` (`0` if uninitialized). It stays the same until `gch_init` or `gch_reset`; the
 /// slots it shows move when they grow.
 pub fn root_window() -> u32 {
     // `base` is the window's first field, so its address is the window's.
@@ -1005,7 +1005,7 @@ pub fn scratch_reserve(len: u32) -> u32 {
     })
 }
 
-/// Returns the address of the `ScratchWindow` (`0` if uninitialized). It stays the same until `gc_init` or `gc_reset`; the
+/// Returns the address of the `ScratchWindow` (`0` if uninitialized). It stays the same until `gch_init` or `gch_reset`; the
 /// buffer it shows moves when it grows.
 pub fn scratch_window() -> u32 {
     // `base` is the window's first field, so its address is the window's.

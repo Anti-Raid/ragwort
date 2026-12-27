@@ -297,7 +297,7 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
             }
         };
         entries.push(operation.entry());
-        exports.push(LitStr::new(&format!("gc_i_{}", operation.written.name.value()), operation.written.name.span()));
+        exports.push(LitStr::new(&format!("gci_{}", operation.written.name.value()), operation.written.name.span()));
         directs.push(operation.direct(name, number as u16, area));
         entry_points.push(operation.entry_point(name, area));
     }
@@ -358,7 +358,7 @@ pub(crate) fn expand(input: TokenStream) -> Result<TokenStream, Error> {
                 self.def().name
             }
 
-            /// Returns the name of the runtime export that runs this operation: `gc_i_` and its Scheme name.
+            /// Returns the name of the runtime export that runs this operation: `gci_` and its Scheme name.
             pub const fn export(self) -> &'static str {
                 match self {
                     #(#name::#variants => #exports,)*

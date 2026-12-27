@@ -1119,19 +1119,19 @@ impl Linked {
         let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
         let mut linked = Linked { store, runtime, support, tests, table, memory, error_word: 0, window: 0 };
         const { assert!(SUPPORT_FUNCTIONS <= TESTS_BASE) };
-        assert_eq!(linked.runtime_call("gc_init", &[Val::I32(256 << 20), Val::I32(8)]), 0);
+        assert_eq!(linked.runtime_call("gch_init", &[Val::I32(256 << 20), Val::I32(8)]), 0);
         linked.error_word = linked.runtime_call("gc_last_error_addr", &[]) as usize;
         assert_eq!(linked.module_call(Which::Support, "init", &[]), 1, "the support module's stamp matches");
         assert_eq!(linked.module_call(Which::Tests, "init", &[]), 1, "the test module's stamp matches");
         linked.window = linked.runtime_call("gc_stack_window", &[]) as usize;
-        assert_eq!(linked.runtime_call("gc_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
+        assert_eq!(linked.runtime_call("gch_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
         linked.next_slice();
         linked
     }
 
     /// Lets compiled code run one more slice before it pauses.
     fn next_slice(&mut self) {
-        let left = self.runtime_call("gc_work_left", &[]) as u64;
+        let left = self.runtime_call("gch_work_left", &[]) as u64;
         self.set_pause(left.saturating_sub(SLICE));
     }
 
@@ -1150,7 +1150,7 @@ impl Linked {
     /// Enters `fun` with `arguments`, and returns how it ended or paused.
     fn enter(&mut self, fun: Fun, arguments: &[i64]) -> i64 {
         let index = Val::I32(fun.table_index() as i32);
-        let procedure = self.runtime_call("gc_make_closure", &[index, Val::I32(arguments.len() as i32), Val::I32(0)]);
+        let procedure = self.runtime_call("gcc_make_closure", &[index, Val::I32(arguments.len() as i32), Val::I32(0)]);
         // Making the list may collect, and only the stack keeps the values.
         let sp = self.window_u32(WINDOW_SP);
         let mut top = sp;
@@ -1188,6 +1188,17 @@ impl Linked {
         }
     }
 
+    /// Makes a vector of `len` times `#f`.
+    fn empty_vector(&mut self, len: i64) -> i64 {
+        let sp_address = self.runtime_call("gc_stack_window", &[]) as usize + WINDOW_SP as usize;
+        let sp = self.read_u32(sp_address);
+        for (address, word) in (sp as usize..).step_by(8).zip([fix(len), bits(Value::FALSE)]) {
+            self.memory.write(&mut self.store, address, &word.to_le_bytes()).expect("the segment");
+        }
+        self.memory.write(&mut self.store, sp_address, &(sp + 16).to_le_bytes()).expect("the window");
+        self.runtime_call("gci_make-vector", &[Val::I32(2)])
+    }
+
     fn runtime_call(&mut self, name: &str, params: &[Val]) -> i64 {
         self.module_call(Which::Runtime, name, params)
     }
@@ -1218,7 +1229,7 @@ impl Linked {
 
     /// Runs a major collection that moves what it can, and starts a new slice.
     fn boundary(&mut self) {
-        assert_eq!(self.runtime_call("gc_collect_evacuating", &[]), 0);
+        assert_eq!(self.runtime_call("gch_collect_evacuating", &[]), 0);
         self.next_slice();
     }
 
@@ -1274,11 +1285,11 @@ impl Linked {
     }
 
     fn car(&mut self, pair: i64) -> i64 {
-        self.runtime_call("gc_car", &[Val::I64(pair)])
+        self.runtime_call("gcc_car", &[Val::I64(pair)])
     }
 
     fn cdr(&mut self, pair: i64) -> i64 {
-        self.runtime_call("gc_cdr", &[Val::I64(pair)])
+        self.runtime_call("gcc_cdr", &[Val::I64(pair)])
     }
 
     /// Returns the items of list `list`.
@@ -1294,7 +1305,7 @@ impl Linked {
 
     /// Returns the kind of error object `error`, as its name in `Fault::KINDS`.
     fn error_kind(&mut self, error: i64) -> &'static str {
-        let kind = self.runtime_call("gc_error_kind", &[Val::I64(error)]);
+        let kind = self.runtime_call("gch_error_kind", &[Val::I64(error)]);
         ragwort_common_core::Fault::KINDS[kind as usize]
     }
 
@@ -1307,7 +1318,7 @@ impl Linked {
 
     /// Makes a closure of the test module's function `fun`, of `arity` arguments.
     fn closure(&mut self, fun: Fun, arity: u32) -> i64 {
-        self.runtime_call("gc_make_closure", &[Val::I32(fun.table_index() as i32), Val::I32(arity as i32), Val::I32(0)])
+        self.runtime_call("gcc_make_closure", &[Val::I32(fun.table_index() as i32), Val::I32(arity as i32), Val::I32(0)])
     }
 
     /// Makes a coroutine whose body is the test module's function `fun`.
@@ -1340,7 +1351,7 @@ impl Linked {
     }
 
     fn work_left(&mut self) -> u64 {
-        self.runtime_call("gc_work_left", &[]) as u64
+        self.runtime_call("gch_work_left", &[]) as u64
     }
 }
 
@@ -1404,11 +1415,11 @@ fn ring_fuel(depth: i64, rounds: i64) -> u64 {
     let mut linked = Linked::new();
     let global = linked.global("depth");
     global.set(&mut linked.store, Val::I64(fix(depth))).expect("the depth");
-    let vector = linked.runtime_call("gc_make_vector", &[Val::I32(64), Val::I64(bits(Value::FALSE))]);
+    let vector = linked.empty_vector(64);
     linked.set_root(0, vector);
     for index in 0..64 {
         let co = linked.coroutine(Fun::RingBody);
-        assert_eq!(linked.runtime_call("gc_vector_set", &[Val::I64(vector), Val::I32(index), Val::I64(co)]), 0);
+        assert_eq!(linked.runtime_call("gch_vector_set", &[Val::I64(vector), Val::I32(index), Val::I64(co)]), 0);
     }
     assert_eq!(linked.run(Fun::RingDrive, &[vector, fix(1)]), bits(Value::VOID));
     let before = linked.store.get_fuel().expect("fuel");
@@ -1490,9 +1501,9 @@ fn a_raise_lands_in_the_nearest_guard_across_continuation_calls() {
 /// Makes the two winders of the tests: `outer` with thunks 1 and 4, and `inner` inside it with thunks 2 and 3.
 fn winders(linked: &mut Linked) -> i64 {
     let (before1, after1) = (linked.closure(Fun::Before1, 0), linked.closure(Fun::After1, 0));
-    let outer = linked.runtime_call("gc_make_winder", &[Val::I64(before1), Val::I64(after1), Val::I64(bits(Value::NULL))]);
+    let outer = linked.runtime_call("gcc_make_winder", &[Val::I64(before1), Val::I64(after1), Val::I64(bits(Value::NULL))]);
     let (before2, after2) = (linked.closure(Fun::Before2, 0), linked.closure(Fun::After2, 0));
-    let inner = linked.runtime_call("gc_make_winder", &[Val::I64(before2), Val::I64(after2), Val::I64(outer)]);
+    let inner = linked.runtime_call("gcc_make_winder", &[Val::I64(before2), Val::I64(after2), Val::I64(outer)]);
     linked.set_root(1, inner);
     inner
 }
@@ -1587,11 +1598,11 @@ fn convention_bench() {
         };
         let global = linked.global("depth");
         global.set(&mut linked.store, Val::I64(fix(depth))).expect("the depth");
-        let vector = linked.runtime_call("gc_make_vector", &[Val::I32(64), Val::I64(bits(Value::FALSE))]);
+        let vector = linked.empty_vector(64);
         linked.set_root(0, vector);
         for index in 0..64 {
             let co = linked.coroutine(Fun::RingBody);
-            assert_eq!(linked.runtime_call("gc_vector_set", &[Val::I64(vector), Val::I32(index), Val::I64(co)]), 0);
+            assert_eq!(linked.runtime_call("gch_vector_set", &[Val::I64(vector), Val::I32(index), Val::I64(co)]), 0);
         }
         linked.run(Fun::RingDrive, &[vector, fix(rounds / 64)]);
     }

@@ -7,6 +7,10 @@ use std::rc::Rc;
 
 use crate::imports::HostCallbacks;
 
+#[cfg(test)]
+#[path = "tests/engine.rs"]
+mod tests;
+
 /// The module that compiled code and the support module import the runtime's exports and memory from. See
 /// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub const RUNTIME_MODULE: &str = "gc";
@@ -227,17 +231,17 @@ macro_rules! exports {
 }
 
 exports! {
-    Init = "gc_init" (I32, I32) -> I32;
-    SupportModule = "gc_support_module" () -> I32;
-    SupportModuleLen = "gc_support_module_len" () -> I32;
-    Collect = "gc_collect" () -> I32;
+    Init = "gch_init" (I32, I32) -> I32;
+    SupportModule = "gch_support_module" () -> I32;
+    SupportModuleLen = "gch_support_module_len" () -> I32;
+    Collect = "gch_collect" () -> I32;
     LastErrorAddr = "gc_last_error_addr" () -> I32;
     LayoutStamp = "gc_layout_stamp" () -> I64;
-    SetWork = "gc_set_work" (I64) -> I32;
+    SetWork = "gch_set_work" (I64) -> I32;
     WorkAddr = "gc_work_addr" () -> I32;
     RootWindow = "gc_root_window" () -> I32;
-    GrowRoots = "gc_grow_roots" (I32) -> I32;
-    MaybeCollect = "gc_maybe_collect" () -> I32;
+    GrowRoots = "gch_grow_roots" (I32) -> I32;
+    MaybeCollect = "gch_maybe_collect" () -> I32;
     StackWindow = "gc_stack_window" () -> I32;
     AllocWindow = "gc_alloc_window" () -> I32;
     MarkingAddr = "gc_marking_addr" () -> I32;
@@ -245,69 +249,61 @@ exports! {
     StackGrow = "gc_stack_grow" (I32) -> I32;
     HeapBase = "gc_heap_base" () -> I32;
     UnusedMemory = "gch_unused_memory" () -> I32;
-    ScratchReserve = "gc_scratch_reserve" (I32) -> I32;
-    ScratchWindow = "gc_scratch_window" () -> I32;
-    StringFromScratch = "gc_string_from_scratch" (I32) -> I64;
+    ScratchReserve = "gch_scratch_reserve" (I32) -> I32;
+    ScratchWindow = "gch_scratch_window" () -> I32;
+    StringFromScratch = "gch_string_from_scratch" (I32) -> I64;
     StringsFromScratch = "gch_strings_from_scratch" (I32, I32) -> I32;
-    StringToScratch = "gc_string_to_scratch" (I64) -> I32;
+    StringToScratch = "gch_string_to_scratch" (I64) -> I32;
     Cons = "gc_cons" (I64, I64) -> I64;
-    Car = "gc_car" (I64) -> I64;
-    Cdr = "gc_cdr" (I64) -> I64;
     MakeBox = "gc_make_box" (I64) -> I64;
-    MakeVector = "gc_make_vector" (I32, I64) -> I64;
     Vector = "gch_vector" (I32) -> I64;
-    VectorLen = "gc_vector_len" (I64) -> I32;
-    VectorRef = "gc_vector_ref" (I64, I32) -> I64;
-    VectorSet = "gc_vector_set" (I64, I32, I64) -> I32;
-    Flonum = "gc_flonum" (F64) -> I64;
-    AsFlonum = "gc_as_flonum" (I64) -> F64;
-    NumFromI64 = "gc_num_from_i64" (I64) -> I64;
-    MakeExternal = "gc_make_external" (I32, I32) -> I64;
+    VectorSet = "gch_vector_set" (I64, I32, I64) -> I32;
+    Flonum = "gch_flonum" (F64) -> I64;
+    NumFromI64 = "gch_num_from_i64" (I64) -> I64;
+    MakeExternal = "gch_make_external" (I32, I32) -> I64;
     Charge = "gch_charge" (I64, I32) -> I32;
-    ExternalMarks = "gc_external_marks" () -> I32;
-    GrowExternalMarks = "gc_grow_external_marks" (I32) -> I32;
+    ExternalMarks = "gch_external_marks" () -> I32;
+    GrowExternalMarks = "gch_grow_external_marks" (I32) -> I32;
     MakeCoroutine = "gc_make_coroutine" (I64, I32) -> I64;
-    CoroutineCurrent = "gc_coroutine_current" () -> I64;
-    MainCoroutine = "gc_main_coroutine" () -> I64;
-    MakeTable = "gc_make_table" () -> I64;
-    TableLen = "gc_table_len" (I64) -> I32;
-    TableGet = "gc_table_get" (I64, I64) -> I64;
+    MainCoroutine = "gch_main_coroutine" () -> I64;
+    MakeTable = "gch_make_table" () -> I64;
+    TableLen = "gch_table_len" (I64) -> I32;
+    TableGet = "gch_table_get" (I64, I64) -> I64;
     TableGetHinted = "gc_table_get_hinted" (I64, I64, I32) -> I64;
     TableSetHinted = "gc_table_set_hinted" (I32) -> I64;
     HintCells = "gc_hint_cells" (I32) -> I32;
     HintEpochAddr = "gc_hint_epoch_addr" () -> I32;
-    TableHas = "gc_table_has" (I64, I64) -> I32;
-    TableSet = "gc_table_set" (I64, I64, I64) -> I32;
-    TableDelete = "gc_table_delete" (I64, I64) -> I32;
-    TableKeys = "gc_table_keys" (I64) -> I64;
+    TableHas = "gch_table_has" (I64, I64) -> I32;
+    TableSet = "gch_table_set" (I64, I64, I64) -> I32;
+    TableDelete = "gch_table_delete" (I64, I64) -> I32;
+    TableKeys = "gch_table_keys" (I64) -> I64;
     TableFreeze = "gch_table_freeze" (I64) -> I32;
     ShapeFromScratch = "gch_shape_from_scratch" (I32, I32) -> I64;
     ShapedTable = "gch_shaped_table" (I64, I32) -> I64;
-    InternFromScratch = "gc_intern_from_scratch" (I32) -> I64;
-    SymbolToScratch = "gc_symbol_to_scratch" (I64) -> I32;
-    StringLen = "gc_string_len" (I64) -> I32;
-    StringByteLen = "gc_string_byte_len" (I64) -> I32;
+    InternFromScratch = "gch_intern_from_scratch" (I32) -> I64;
+    SymbolToScratch = "gch_symbol_to_scratch" (I64) -> I32;
+    StringLen = "gch_string_len" (I64) -> I32;
+    StringByteLen = "gch_string_byte_len" (I64) -> I32;
     HostFault = "gch_host_fault" (I32, I32) -> I64;
-    MakeErrorObject = "gc_make_error_object" (I32, I64, I64, I64) -> I64;
-    ErrorKind = "gc_error_kind" (I64) -> I32;
-    ErrorMessage = "gc_error_message" (I64) -> I64;
+    MakeErrorObject = "gch_make_error_object" (I32, I64, I64, I64) -> I64;
+    ErrorKind = "gch_error_kind" (I64) -> I32;
+    ErrorMessage = "gch_error_message" (I64) -> I64;
     ErrorIrritants = "gc_error_irritants" (I64) -> I64;
-    Call = "gc_call" (I64, I64) -> I64;
-    RunProcedure = "gc_run_procedure" (I64, I64) -> I64;
-    RunCoroutine = "gc_run_coroutine" (I64, I64) -> I64;
-    RunCoroutineError = "gc_run_coroutine_error" (I64, I64) -> I64;
-    RunClose = "gc_run_close" (I64, I64) -> I64;
-    LoadModule = "gc_load_module" (I64, I64, I64, I64) -> I64;
-    SetHosts = "gc_set_hosts" (I64) -> I32;
-    HostClash = "gc_host_clash" () -> I32;
-    CompilerOptionsAddr = "gc_compiler_options_addr" () -> I32;
-    ModuleGet = "gc_module_get" (I64, I64) -> I64;
-    Print = "gc_print" (I64, I32) -> I64;
-    RenderError = "gc_render_error" (I64, I64, I32) -> I64;
+    RunProcedure = "gch_run_procedure" (I64, I64) -> I64;
+    RunCoroutine = "gch_run_coroutine" (I64, I64) -> I64;
+    RunCoroutineError = "gch_run_coroutine_error" (I64, I64) -> I64;
+    RunClose = "gch_run_close" (I64, I64) -> I64;
+    LoadModule = "gch_load_module" (I64, I64, I64, I64) -> I64;
+    SetHosts = "gch_set_hosts" (I64) -> I32;
+    HostClash = "gch_host_clash" () -> I32;
+    CompilerOptionsAddr = "gch_compiler_options_addr" () -> I32;
+    ModuleGet = "gch_module_get" (I64, I64) -> I64;
+    Print = "gch_print" (I64, I32) -> I64;
+    RenderError = "gch_render_error" (I64, I64, I32) -> I64;
     Traceback = "gch_traceback" (I64, I64) -> I64;
-    Program = "gc_program" (I64, I64) -> I64;
-    ProgramCode = "gc_program_code" (I64) -> I32;
-    ProgramLinked = "gc_program_linked" (I64, I32) -> I32;
+    Program = "gch_program" (I64, I64) -> I64;
+    ProgramCode = "gch_program_code" (I64) -> I32;
+    ProgramLinked = "gch_program_linked" (I64, I32) -> I32;
 }
 
 /// An engine could not load or instantiate a module.

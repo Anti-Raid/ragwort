@@ -4,7 +4,7 @@
 //! An export holds the runtime while it runs, so compiled code that it ran could not call the runtime's exports. An export
 //! that calls procedures runs [`released`] instead: it keeps only the arena, in a mutation that it holds open. The exports that the
 //! procedure and the host functions in it call meanwhile run nested in that mutation. A nested mutation never collects, so the values of
-//! the export stay where they are, and what needs the arena alone (a collection, `gc_init`, `gc_reset`) fails with
+//! the export stay where they are, and what needs the arena alone (a collection, `gch_init`, `gch_reset`) fails with
 //! [`ERR_BUSY`](crate::ERR_BUSY) until it returns.
 //!
 //! Compiled code is in the runtime's own function table. The runtime enters it through the functions of the support module, and goes on with it after
@@ -14,7 +14,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_common_types::pair::Pairs;
 pub use ragwort_compiler::Called;
 
 use ragwort_wasm_layout::{STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, Support};
@@ -23,7 +22,7 @@ use crate::coroutines::lite::{self, Finished, Start};
 use crate::coroutines::records;
 use crate::marks::Marks;
 use crate::{
-    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, LiteClosure, RUNTIME, code, coroutines, last_error, report_u64,
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, LiteClosure, RUNTIME, coroutines, last_error, report_u64,
     set_last_error,
 };
 
@@ -48,7 +47,7 @@ enum Ended {
 }
 
 /// Runs `body` in a mutation of the arena with the runtime released, so that the procedures that it [`call`]s can call the
-/// runtime's exports. Fails with [`ERR_NOT_INITIALIZED`] before `gc_init`.
+/// runtime's exports. Fails with [`ERR_NOT_INITIALIZED`] before `gch_init`.
 pub fn released<R>(body: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<R, i32>) -> Result<R, i32> {
     let arena = RUNTIME.with(|cell| cell.borrow().as_ref().map(|rt| Rc::clone(&rt.arena)));
     let Some(arena) = arena else { return Err(ERR_NOT_INITIALIZED) };
@@ -277,18 +276,4 @@ pub fn run_close(co: u64, renew: u64) -> u64 {
         run(Support::EnterClose, co, renew)
     });
     report_run(ran)
-}
-
-/// Calls `procedure` with the items of the list `args`, as [`call`] does, and returns `(#t . value)` if it returned `value`
-/// or `(#f . raised)` if it raised `raised`.
-pub fn call_procedure(procedure: u64, args: u64) -> u64 {
-    let made = crate::begin_run([procedure, args]).and_then(|[procedure, args]| released(|mc| {
-        let (returned, value) = match call(mc, Value::from_bits(procedure), Value::from_bits(args))? {
-            Called::Returned(value) => (Value::TRUE, value),
-            Called::Raised(raised) => (Value::FALSE, raised),
-        };
-        let pair = Pairs::new(mc).cons(returned, value).map_err(code)?;
-        Ok(pair.value(mc).to_bits())
-    }));
-    report_run(made)
 }

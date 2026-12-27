@@ -70,7 +70,7 @@ enum Failed {
 }
 
 impl Failed {
-    /// Records the failure for the last-error word and `gc_last_fault`.
+    /// Records the failure for the last-error word and `gch_last_fault`.
     #[cold]
     #[inline(never)]
     fn report(self) {

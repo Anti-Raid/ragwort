@@ -380,7 +380,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Pushes the self-catch record for the current node's innermost guard before a direct raise or fault inside a guard
-    /// body, so `gc_raise` / `gc_raise_fault` lands in the guard without leaving orphaned records on the stack.
+    /// body, so `gcc_raise` / `gcc_raise_fault` lands in the guard without leaving orphaned records on the stack.
     fn push_guard_records(&self, code: &mut InstructionSink<'_>) {
         let Some(guard) = self.current_guard else { return };
         if let Some(slot) = self.plan.guard_self[self.index][guard as usize] {
@@ -451,7 +451,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             code.end();
             return;
         }
-        // The status is read first: every export call, `gc_raise_site` too, clears the last-error word.
+        // The status is read first: every export call, `gcc_raise_site` too, clears the last-error word.
         self.convention.paths.last_error(code);
         code.local_set(self.status);
         self.note_site(code);
@@ -567,7 +567,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let marked = matches!(inst, Inst::Prim { prim: Prim::Request(Request::WithMark), .. });
         let record = Record { marked, ..Record::call(resume) };
         self.convention.push_record(code, record, &live);
-        // `record` is now on the stack and registered with `gc_add_guard` if guarded, so subsequent faults/raises land on it.
+        // `record` is now on the stack and registered with `gcc_add_guard` if guarded, so subsequent faults/raises land on it.
         let saved_guard = self.current_guard.take();
         let result = match inst {
             Inst::Call { f, args, .. } | Inst::Take { f, args, .. } => {
@@ -949,7 +949,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         Ok(())
     }
 
-    /// Emits `debug-info` or `debug-traceback` through `gc_debug`, with its arguments below `sp` as an intrinsic takes
+    /// Emits `debug-info` or `debug-traceback` through `gcc_debug`, with its arguments below `sp` as an intrinsic takes
     /// them, into local `into`. A request in tail position replaced the frame that made it, so it gives the runtime no site.
     fn debug_request(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], tail: bool, into: u32) {
         let mut kind = 0;
@@ -1268,7 +1268,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Emits a spread intrinsic call `(rg/intr/apply op args...)`: pushes the arguments, spreads the list in the last of them
-    /// onto the stack with `gc_stack_spread`, then calls the intrinsic's export on all of them, as for any intrinsic call.
+    /// onto the stack with `gcc_stack_spread`, then calls the intrinsic's export on all of them, as for any intrinsic call.
     fn intrinsic_apply(&self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, into: u32, args: &[Val]) {
         self.convention.paths.keep(code, &self.keep);
         let result = self.convention.paths.result;
@@ -1425,7 +1425,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     }
 
     /// Emits `set-winders!` with an inline O(1) fast path for the common `dynamic-wind` transitions
-    /// (empty, unchanged, push `(WasmWinder . current)`, pop `cdr(current)`), falling back to `gc_set_winders`
+    /// (empty, unchanged, push `(WasmWinder . current)`, pop `cdr(current)`), falling back to `gcc_set_winders`
     /// for full validation of arbitrary chains.
     fn set_winders(&self, code: &mut InstructionSink<'_>, arg: u32, into: u32) {
         let paths = &self.convention.paths;
@@ -1457,7 +1457,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.local_get(arg).i64_eq().br_if(1);
         code.end();
 
-        // Slow path: arbitrary chain validated with fuel in `gc_set_winders`.
+        // Slow path: arbitrary chain validated with fuel in `gcc_set_winders`.
         code.local_get(arg).call(Extra::SetWinders.index()).local_set(self.status);
         self.raise_on_negative(code, self.status);
         code.br(1);

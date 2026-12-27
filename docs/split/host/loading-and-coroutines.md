@@ -6,12 +6,12 @@ This page explains how to compile Scheme source into runnable modules, run proce
 
 ---
 
-## 1. Loading Scheme Source (`gc_load_module`)
+## 1. Loading Scheme Source (`gch_load_module`)
 
 The runtime embeds Ragwort's entire parser, macro expander, and Wasm code generator, so your host does not need a separate compiler.
 
 ```text
-gc_load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64
+gch_load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64
 ```
 
 ### Arguments
@@ -23,11 +23,11 @@ gc_load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64
 - **`libraries`**: A Ragwort table mapping library name strings to loaded `Module` objects (used to resolve `(require ...)`), or `#f` for none. Requiring an unregistered name fails the load.
 - **`implicit`**: A proper list of `Module` objects whose exports are automatically visible without `require` (such as a standard prelude), or `()` / `#f` for none.
 
-*(If the source uses `(rg/host ...)` calls, register your host functions once beforehand with `gc_set_hosts`; see [Host Functions & Externals](host-functions-and-externals.md).)*
+*(If the source uses `(rg/host ...)` calls, register your host functions once beforehand with `gch_set_hosts`; see [Host Functions & Externals](host-functions-and-externals.md).)*
 
 ### Return Value
 
-Like Lua's `load`, **`gc_load_module` compiles and links the module, but does NOT execute its top-level expressions yet.** Instead, it returns:
+Like Lua's `load`, **`gch_load_module` compiles and links the module, but does NOT execute its top-level expressions yet.** Instead, it returns:
 
 - **Success:** `(#t . #(module procedure warnings))`
   - `module`: the new `Module` object.
@@ -45,18 +45,18 @@ Like Lua's `load`, **`gc_load_module` compiles and links the module, but does NO
 
 ### Running the Loaded Module & Reading Its Exports
 
-1. Call `procedure` **once** (via `gc_run_procedure` or on a coroutine via `gc_run_coroutine`). Calling it a second time would re-run the module's top-level forms against the same module variables.
+1. Call `procedure` **once** (via `gch_run_procedure` or on a coroutine via `gch_run_coroutine`). Calling it a second time would re-run the module's top-level forms against the same module variables.
 2. Wait until `procedure` returns normally before inserting `module` into your `libraries` table for future loads (especially if you ran it on a coroutine that might yield partway through).
 3. To read an exported variable from a loaded module, call:
    ```text
-   gc_module_get(module: u64, name: u64) -> u64
+   gch_module_get(module: u64, name: u64) -> u64
    ```
    - `name` is a Ragwort string.
    - Returns `(#t . current-value)` (reflecting any `set!` mutations since load), or `#f` if no runtime value is exported under that name (for example, macros, compile-time bindings, match-only struct names, or not-yet-defined variables). Charges 1 work unit per byte of `name`.
 
 ### Compiler Options
 
-Before calling `gc_load_module`, you can tune compile-time vs. run-time speed by writing directly to the 16-byte `compiler_options` record at `gc_compiler_options_addr()` (four little-endian `u32` words; offsets and bitmasks are in `layout.json`). Settings persist until overwritten or reset by `gc_init`.
+Before calling `gch_load_module`, you can tune compile-time vs. run-time speed by writing directly to the 16-byte `compiler_options` record at `gch_compiler_options_addr()` (four little-endian `u32` words; offsets and bitmasks are in `layout.json`). Settings persist until overwritten or reset by `gch_init`.
 
 | Offset | Field | Default | Meaning |
 | --- | --- | --- | --- |
@@ -65,7 +65,7 @@ Before calling `gc_load_module`, you can tune compile-time vs. run-time speed by
 | `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). `compiler_options.lite` makes loads compile for `ragwort-lite`, the *experimental* small bytecode VM inside the runtime. It starts faster and runs slower. Note that `call/cc`, `call/ec`, `parameterize` and continuation marks are intentionally unsupported in `ragwort-lite`. Every load of a runtime must use the same setting. |
 | `+12` | `own_inline_limit` | `0xFFFF_FFFF` (`no_limit`) | Budget (roughly 1 unit per AST operation/variable/constant) for inlining a module's own procedures. Set to `0` (or clear `cp0.own`) for faster single-pass compilation of large modules without waiting for all forms to be read first. |
 
-Setting any unrecognized bit makes `gc_load_module` fail with `ERR_INVALID_ARG`.
+Setting any unrecognized bit makes `gch_load_module` fail with `ERR_INVALID_ARG`.
 
 ---
 
@@ -75,27 +75,27 @@ Four high-level exports let your host run compiled Scheme code without manually 
 
 | Export | What it does |
 | --- | --- |
-| `gc_run_procedure(proc, args_list) -> u64` | Calls `proc` with the elements of proper list `args_list` on the current stack (main stack when idle). Code run this way **cannot yield**. |
-| `gc_run_coroutine(co, values_list) -> u64` | Starts a new coroutine (`CORO_NEW`) or resumes a suspended/waiting one (`CORO_SUSPENDED` / `CORO_WAITING`) with the elements of `values_list`, running until it yields, finishes, or raises. |
-| `gc_run_coroutine_error(co, err) -> u64` | Resumes `co` by raising `err` at the point where it yielded (so its exception guards can catch it). An unstarted coroutine fails immediately without running its body. |
-| `gc_run_close(co, renew) -> u64` | Closes `co` (`renew == #f`) or resets it to a new entry procedure (`renew` is a procedure), running any `dynamic-wind` `after` thunks and `co/finally` finalizers first. Fails with `ERR_TYPE` on the main coroutine or a currently running coroutine. |
+| `gch_run_procedure(proc, args_list) -> u64` | Calls `proc` with the elements of proper list `args_list` on the current stack (main stack when idle). Code run this way **cannot yield**. |
+| `gch_run_coroutine(co, values_list) -> u64` | Starts a new coroutine (`CORO_NEW`) or resumes a suspended/waiting one (`CORO_SUSPENDED` / `CORO_WAITING`) with the elements of `values_list`, running until it yields, finishes, or raises. |
+| `gch_run_coroutine_error(co, err) -> u64` | Resumes `co` by raising `err` at the point where it yielded (so its exception guards can catch it). An unstarted coroutine fails immediately without running its body. |
+| `gch_run_close(co, renew) -> u64` | Closes `co` (`renew == #f`) or resets it to a new entry procedure (`renew` is a procedure), running any `dynamic-wind` `after` thunks and `co/finally` finalizers first. Fails with `ERR_TYPE` on the main coroutine or a currently running coroutine. |
 
 To create a coroutine from the host, call `gc_make_coroutine(entry_proc, initial_slots) -> u64` (`0` uses the default 32 slots; minimum is 8).
 
 ### Outcome Lists
 
-All four `gc_run_*` exports return a Scheme list tagged with how the run ended (or `ERROR_SENTINEL` on a fatal error like `ERR_TYPE`, `ERR_OUT_OF_WORK`, or `ERR_OUT_OF_MEMORY`):
+All four `gch_run_*` exports return a Scheme list tagged with how the run ended (or `ERROR_SENTINEL` on a fatal error like `ERR_TYPE`, `ERR_OUT_OF_WORK`, or `ERR_OUT_OF_MEMORY`):
 
 | Returned list | Meaning |
 | --- | --- |
 | `(#t val1 val2 ...)` | Returned normally with 0 or more values. |
 | `(#nil val1 val2 ...)` | The coroutine yielded via Scheme's `co/yield` (or a host call replied `HOST_CO_YIELD`). |
 | `(#none val1 val2 ...)` | A host call inside the coroutine (or a nested coroutine) yielded directly to the host via `HOST_YIELD`. |
-| `(#f raised trace)` | An uncaught value `raised` escaped the run. Pass `(raised, trace)` to `gc_render_error` or `gch_traceback` to inspect the stack trace (`trace` is `#f` if `raised` is already an error object carrying its own trace). |
+| `(#f raised trace)` | An uncaught value `raised` escaped the run. Pass `(raised, trace)` to `gch_render_error` or `gch_traceback` to inspect the stack trace (`trace` is `#f` if `raised` is already an error object carrying its own trace). |
 
-After a fatal failure (such as `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`), the coroutine is marked dead (`CORO_DEAD`), and can be recycled with `gc_run_close(co, new_proc)`.
+After a fatal failure (such as `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`), the coroutine is marked dead (`CORO_DEAD`), and can be recycled with `gch_run_close(co, new_proc)`.
 
-### Coroutine States & `gc_main_coroutine()`
+### Coroutine States & `gch_main_coroutine()`
 
 You can read a coroutine's state directly from its `wasm_coroutine.state` field (see [Optional Direct-Memory Fast Paths](optional-fast-paths.md#2-direct-memory-reads)) using the `coroutine_state.*` constants from `layout.json`:
 
@@ -109,9 +109,9 @@ You can read a coroutine's state directly from its `wasm_coroutine.state` field 
 | `CORO_CLOSING` | `5` | Currently running `dynamic-wind` `after` thunks during close/reset. |
 | `CORO_WAITING` | `6` | Parked waiting for the host after a `HOST_YIELD`. Only the **outermost** waiting coroutine can be resumed (by the host, not by Scheme's `co/resume`). |
 
-`gc_main_coroutine()` returns a persistent handle representing the main stack (even while another coroutine is running). If your host API takes a "target coroutine" parameter, compare it against `gc_main_coroutine()`:
-- If it is the main coroutine, call `gc_run_procedure(proc, args)`.
-- Otherwise, check whether its state is `CORO_SUSPENDED` or `CORO_WAITING` (if you want to preserve suspended work) or reset and run it with `gc_run_close(co, proc)` followed by `gc_run_coroutine(co, args)`.
+`gch_main_coroutine()` returns a persistent handle representing the main stack (even while another coroutine is running). If your host API takes a "target coroutine" parameter, compare it against `gch_main_coroutine()`:
+- If it is the main coroutine, call `gch_run_procedure(proc, args)`.
+- Otherwise, check whether its state is `CORO_SUSPENDED` or `CORO_WAITING` (if you want to preserve suspended work) or reset and run it with `gch_run_close(co, proc)` followed by `gch_run_coroutine(co, args)`.
 
 ---
 
@@ -123,9 +123,9 @@ A Wasm module cannot compile or instantiate other Wasm modules on its own. So `r
 ragwort.host_link(program: i64, module: i64) -> i32
 ```
 
-While `gc_load_module` compiles your script, it calls this import once for each top-level form. You instantiate the Wasm code (if you have not done so yet) and return **the table slot of the form's main function**. If something goes wrong, return a negative status, such as `-ERR_OUT_OF_MEMORY`.
+While `gch_load_module` compiles your script, it calls this import once for each top-level form. You instantiate the Wasm code (if you have not done so yet) and return **the table slot of the form's main function**. If something goes wrong, return a negative status, such as `-ERR_OUT_OF_MEMORY`.
 
-That is all your host has to do. **The runtime runs the code itself**: it calls compiled functions through a shared function table, pauses them now and then so the GC can keep up, and gives you the finished result from `gc_run_*`.
+That is all your host has to do. **The runtime runs the code itself**: it calls compiled functions through a shared function table, pauses them now and then so the GC can keep up, and gives you the finished result from `gch_run_*`.
 
 ### Setting Up the Function Table & Support Module
 
@@ -134,34 +134,34 @@ A Wasm **function table** is a numbered list of functions that modules can share
 Do this once, before you load any code:
 
 1. Read how many slots the table has right now. The runtime's own functions sit there, so **everything you add goes above them**.
-2. Read the support module's Wasm bytes from `memory[gc_support_module() .. + gc_support_module_len()]`.
+2. Read the support module's Wasm bytes from `memory[gch_support_module() .. + gch_support_module_len()]`.
 3. Grow the table by `support.count` slots.
 4. Instantiate the support module with:
    - `env.table` (the runtime's `__indirect_function_table`),
    - `env.table_base` (an immutable `i32` global: the first of the new slots), and
-   - `ragwort_wasm_gc.wasm`'s `memory` and `gc_*` exports.
+   - `ragwort_wasm_gc.wasm`'s `memory` and `gc_*` / `gcc_*` exports.
 5. Call the support module's `init()` export once. It tells the runtime where its functions are. You don't need the instance after that.
 
 ### Linking a Form
 
-To reduce Wasm compilation overhead, `gc_load_module` batches multiple top-level forms into a single Wasm module (up to 256 KiB of code or 96 intrinsics per module). When `ragwort.host_link` is called with `(program, module)`:
+To reduce Wasm compilation overhead, `gch_load_module` batches multiple top-level forms into a single Wasm module (up to 256 KiB of code or 96 intrinsics per module). When `ragwort.host_link` is called with `(program, module)`:
 
 1. **Fetch metadata (and Wasm bytes, if not yet linked):**
-   Call `gc_program_code(program) -> i32`, which writes a header of `program_code.bytes` (16 bytes: four little-endian `u32`s) into the scratch buffer, followed by the Wasm module bytes (only if the module has not been linked yet):
+   Call `gch_program_code(program) -> i32`, which writes a header of `program_code.bytes` (16 bytes: four little-endian `u32`s) into the scratch buffer, followed by the Wasm module bytes (only if the module has not been linked yet):
    - `program_code.table_size`: number of `env.table` slots the whole module needs.
    - `program_code.root`: offset (from the module's `table_base`) of this form's entry function.
    - `program_code.init`: `k` for `init<k>`, or `program_code.none` (`0xFFFF_FFFF`) if the export is simply named `init`.
    - `program_code.link`: your host's link ID if this shared module was already instantiated for an earlier form, or `program_code.none` if this is the first form in the module.
 2. **Create and root the form's program vector:**
-   Call `gc_program(program, module) -> u64` and store the returned vector in a fresh, dedicated host root slot `r` (grow root slots first if needed).
+   Call `gch_program(program, module) -> u64` and store the returned vector in a fresh, dedicated host root slot `r` (grow root slots first if needed).
 3. **Instantiate the Wasm module (if `link == program_code.none`):**
    - Compile the Wasm bytes from `scratch[program_code.bytes .. total_len]`.
    - Allocate `table_size` free slots in `env.table` at some `table_base`.
    - Instantiate the module, providing:
      - `env.table` and `env.table_base`,
-     - `ragwort_wasm_gc.wasm`'s `memory` and whatever `gc_*` / `gc_i_*` exports the module imports (you can simply pass all runtime exports through by name),
+     - `ragwort_wasm_gc.wasm`'s `memory` and whatever `gc_*` / `gcc_*` / `gci_*` exports the module imports (you can simply pass all runtime exports through by name),
      - `ragwort.host_call` and any typed `ragwort.host/<name>` imports for your declared host functions.
-   - Assign a fresh numeric `link_id` (never `program_code.none`, never reused from a dead module), store `(instance, table_base, table_size)` under `link_id`, and tell the runtime via `gc_program_linked(program, link_id)`.
+   - Assign a fresh numeric `link_id` (never `program_code.none`, never reused from a dead module), store `(instance, table_base, table_size)` under `link_id`, and tell the runtime via `gch_program_linked(program, link_id)`.
    - *(If `link != program_code.none`, look up the existing `(instance, table_base)` for that `link` ID instead.)*
 4. **Initialize the form and return its slot:**
    - Call the instance's `init(r)` (or `init<k>(r)`) export.
@@ -196,7 +196,7 @@ If your engine only frees code together with its whole store, you can move the r
 Do this only while no Scheme code is running:
 
 1. **Find out what you can skip** by calling `gch_unused_memory()` (see below).
-2. **Create the new instance** from the same `ragwort_wasm_gc.wasm`. Grow its memory to the size of the old one and copy the bytes over. Do **not** call `gc_init` — that would start over with an empty heap!
+2. **Create the new instance** from the same `ragwort_wasm_gc.wasm`. Grow its memory to the size of the old one and copy the bytes over. Do **not** call `gch_init` — that would start over with an empty heap!
 3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it. Link the support module at the **same** table slots as before.
 4. **Link every module that is still alive** at the **same** table slots as before. Call `init` again for each form whose root slot is not `0`, passing that same root slot.
 5. **Switch over** to the new instance and drop the old one.
@@ -224,10 +224,10 @@ Both ranges contain only zeros, and so does the new instance's memory, so you ca
 
 ## 5. Printing Values and Formatting Errors
 
-### Printing Values (`gc_print`)
+### Printing Values (`gch_print`)
 
 ```text
-gc_print(value: u64, mode: u32) -> u64
+gch_print(value: u64, mode: u32) -> u64
 ```
 
 Formats any Ragwort value into a newly allocated Ragwort string:
@@ -236,23 +236,23 @@ Formats any Ragwort value into a newly allocated Ragwort string:
 
 Non-readable objects format as `#table((k . v) ...)`, structs, `#<procedure name>`, `#<procedure>`, `#<continuation>`, or `#<coroutine>`. Charges 1 work unit per output byte and caps memory so huge shared DAGs fail cleanly with `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`.
 
-### Rendering Uncaught Errors (`gc_render_error` & `gch_traceback`)
+### Rendering Uncaught Errors (`gch_render_error` & `gch_traceback`)
 
-When a `gc_run_*` call ends with `(#f raised trace)`:
+When a `gch_run_*` call ends with `(#f raised trace)`:
 
-- **`gc_render_error(raised, trace, max_bytes) -> u64`** returns a formatted Ragwort string ready to show to a user:
+- **`gch_render_error(raised, trace, max_bytes) -> u64`** returns a formatted Ragwort string ready to show to a user:
   - `error: <displayed error>` (for error objects) or `uncaught: <written value>` (for any other raised value), truncated to `max_bytes`,
   - followed by the traceback, innermost call first: `  in name (file:line)` (with `[inlined]` for inlined procedures), `  at file:line` for top-level forms, and `  (...tail calls...)` where tail calls replaced stack frames.
   - Charges 1 work unit per output byte.
 - **`gch_traceback(raised, trace) -> u64`** returns the structured call trace as a Scheme list of `(name file line)` triples (at most 64 entries), with `(#f "(...tail calls...)" #f)` for tail-call gaps.
 
-### Constructing Error Objects from the Host (`gc_make_error_object`)
+### Constructing Error Objects from the Host (`gch_make_error_object`)
 
 ```text
-gc_make_error_object(kind: u32, message: u64, irritants: u64, calls: u64) -> u64
+gch_make_error_object(kind: u32, message: u64, irritants: u64, calls: u64) -> u64
 ```
 
-Creates a Ragwort error object without raising it (useful when translating a host error to pass to `HOST_RAISE` or `gc_run_coroutine_error`):
+Creates a Ragwort error object without raising it (useful when translating a host error to pass to `HOST_RAISE` or `gch_run_coroutine_error`):
 
 - `kind`: a `fault_kind.<name>` integer from `layout.json` (e.g., `fault_kind.error`). Fatal engine kinds (`malformed`, `out-of-memory`, `finished`, `out-of-fuel`, `cancelled`) are rejected with `ERR_OUT_OF_BOUNDS`.
 - `message`: a Ragwort string, or `#<void>` to use the fault kind's default message.

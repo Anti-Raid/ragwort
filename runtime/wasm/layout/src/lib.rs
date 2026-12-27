@@ -401,7 +401,7 @@ records! {
         pub len: u32,
     }
 
-    /// The record at `gc_external_marks()`: the address of the bits of the host's indexes, the number of indexes that have one, and the count of
+    /// The record at `gch_external_marks()`: the address of the bits of the host's indexes, the number of indexes that have one, and the count of
     /// collections that have marked. The constants from [`EXTERNAL_MARKS_BASE`] on document its fields.
     pub struct ExternalMarksWindow as "external_marks" {
         pub base: u32,
@@ -409,7 +409,7 @@ records! {
         pub cycles: u32,
     }
 
-    /// The record at `gc_scratch_window()`: the address of the scratch buffer and its length in bytes.
+    /// The record at `gch_scratch_window()`: the address of the scratch buffer and its length in bytes.
     pub struct ScratchWindow as "scratch" {
         pub base: u32,
         pub len: u32,
@@ -452,7 +452,7 @@ records! {
         pub seed: u64,
     }
 
-    /// The bytes before the module's code after `gc_program_code`. The constants from [`PROGRAM_CODE_HEADER`] on document its
+    /// The bytes before the module's code after `gch_program_code`. The constants from [`PROGRAM_CODE_HEADER`] on document its
     /// fields.
     pub struct ProgramCodeHeader as "program_code" {
         pub table_size: u32,
@@ -461,8 +461,8 @@ records! {
         pub link: u32,
     }
 
-    /// The record at `gc_compiler_options_addr()`: the options with which `gc_load_module` compiles, which the host writes in place.
-    /// `gc_init` writes the defaults. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
+    /// The record at `gch_compiler_options_addr()`: the options with which `gch_load_module` compiles, which the host writes in place.
+    /// `gch_init` writes the defaults. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
     pub struct CompilerOptionsRecord as "compiler_options" {
         /// The optional passes that run: a set of [`PASS_BITS`].
         pub passes: u32,
@@ -685,7 +685,7 @@ pub const PROGRAM_CONSTANTS: u32 = 1;
 /// The `pause_at` that the runtime writes into the window when a collection is due, so the next charge of compiled code
 /// pauses. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
 pub const PAUSE_NOW: u64 = u64::MAX >> 1;
-/// The bytes before the module's code in the scratch buffer after `gc_program_code`: four little-endian `u32` words, at the
+/// The bytes before the module's code in the scratch buffer after `gch_program_code`: four little-endian `u32` words, at the
 /// offsets below. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.20.
 pub const PROGRAM_CODE_HEADER: u32 = size_of::<ProgramCodeHeader>() as u32;
 /// Offset in the header of the funcref-table slots that the program's module fills from its table base.
@@ -694,16 +694,16 @@ pub const PROGRAM_CODE_TABLE_SIZE: u32 = std::mem::offset_of!(ProgramCodeHeader,
 pub const PROGRAM_CODE_ROOT: u32 = std::mem::offset_of!(ProgramCodeHeader, root) as u32;
 /// Offset in the header of the program's `init` export: `k` names `init<k>`, and [`PROGRAM_CODE_NONE`] names `init`.
 pub const PROGRAM_CODE_INIT: u32 = std::mem::offset_of!(ProgramCodeHeader, init) as u32;
-/// Offset in the header of the link number that `gc_program_linked` recorded for the program's module, or
+/// Offset in the header of the link number that `gch_program_linked` recorded for the program's module, or
 /// [`PROGRAM_CODE_NONE`] if the module is not linked yet. A linked module's code is not copied.
 pub const PROGRAM_CODE_LINK: u32 = std::mem::offset_of!(ProgramCodeHeader, link) as u32;
 /// A header word that says "none": the `init` export of a module of one form, or a module that is not linked yet.
 pub const PROGRAM_CODE_NONE: u32 = u32::MAX;
-/// The mode of `gc_print` that writes a value as `write` does. See `docs/wasm-abi/values-and-errors.md`, section 2.
+/// The mode of `gch_print` that writes a value as `write` does. See `docs/wasm-abi/values-and-errors.md`, section 2.
 pub const PRINT_WRITE: u32 = 0;
-/// The mode of `gc_print` that writes a value as `display` does.
+/// The mode of `gch_print` that writes a value as `display` does.
 pub const PRINT_DISPLAY: u32 = 1;
-/// The items of one host call's entry in the declarations that `gc_set_hosts` takes: its name, how its arity is given, the two
+/// The items of one host call's entry in the declarations that `gch_set_hosts` takes: its name, how its arity is given, the two
 /// numbers of that arity, and its flags. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.9.
 pub const HOST_DECL_ITEMS: u32 = 5;
 /// The arity kind of a host call that takes exactly `a` arguments.
@@ -765,7 +765,7 @@ pub const CP0_BITS: &[(&str, u32)] = &[
 ];
 
 /// The functions of the support module, which `ragwort-compiler` emits once for a runtime, in the order they sit in
-/// the funcref table from the base that `gc_set_support` records. Those before [`Support::RunForms`] are resume functions:
+/// the funcref table from the base that `gcc_set_support` records. Those before [`Support::RunForms`] are resume functions:
 /// `(record: i32, value: i64) -> i64`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Support {
@@ -842,7 +842,7 @@ pub enum ContinuationKind {
     Full = 0,
     /// `call/ec`: holds no records, and is usable until `call/ec` returns.
     Escape = 1,
-    /// Made by `call/cc` over many records: its only item is the segment that holds them where they were. `gc_capture` does not take it.
+    /// Made by `call/cc` over many records: its only item is the segment that holds them where they were. `gcc_capture` does not take it.
     Segment = 2,
 }
 
@@ -879,7 +879,7 @@ pub const STATUS_HOST_YIELDED: i32 = 13;
 pub const ROOTS_BASE: u32 = std::mem::offset_of!(RootsWindow, base) as u32;
 pub const ROOTS_LEN: u32 = std::mem::offset_of!(RootsWindow, len) as u32;
 
-/// Byte offsets in the record `external_marks`, the three `u32`s at `gc_external_marks()`. See
+/// Byte offsets in the record `external_marks`, the three `u32`s at `gch_external_marks()`. See
 /// `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.5. The runtime asserts them against its `MarkWindow` when
 /// it is built for wasm32.
 pub const EXTERNAL_MARKS_BASE: u32 = std::mem::offset_of!(ExternalMarksWindow, base) as u32;
@@ -888,7 +888,7 @@ pub const EXTERNAL_MARKS_CYCLES: u32 = std::mem::offset_of!(ExternalMarksWindow,
 /// The bit of an external's kind which says that its number is an index.
 pub const EXTERNAL_INDEXED: u32 = ragwort_common_types::external::ExternalRef::INDEXED;
 
-/// Byte offsets in the scratch window, the two `u32`s at `gc_scratch_window()`. See `docs/wasm-abi/exports.md`, section 5.4. The
+/// Byte offsets in the scratch window, the two `u32`s at `gch_scratch_window()`. See `docs/wasm-abi/exports.md`, section 5.4. The
 /// runtime asserts them against its `ScratchWindow` when it is built for wasm32.
 pub const SCRATCH_BASE: u32 = std::mem::offset_of!(ScratchWindow, base) as u32;
 pub const SCRATCH_LEN: u32 = std::mem::offset_of!(ScratchWindow, len) as u32;
@@ -917,7 +917,7 @@ pub const HINT_CELLS_MAX: u32 = 1 << 20;
 
 /// Success status code returned by `i32`-returning ABI functions.
 pub const OK: i32 = 0;
-/// Error: `gc_init` has not been called yet.
+/// Error: `gch_init` has not been called yet.
 pub const ERR_NOT_INITIALIZED: i32 = 1;
 /// Error: allocation or step failed with out-of-memory.
 pub const ERR_OUT_OF_MEMORY: i32 = 2;
@@ -931,9 +931,9 @@ pub const ERR_IMMUTABLE: i32 = 5;
 pub const ERR_INVALID_ARG: i32 = 6;
 /// Error: key not found in table.
 pub const ERR_NOT_FOUND: i32 = 7;
-/// Error: the work allowance that `gc_set_work` started is spent.
+/// Error: the work allowance that `gch_set_work` started is spent.
 pub const ERR_OUT_OF_WORK: i32 = 8;
-/// Error: an export runs compiled code, so what needs the arena alone (a collection that moves objects, `gc_init`, `gc_reset`)
+/// Error: an export runs compiled code, so what needs the arena alone (a collection that moves objects, `gch_init`, `gch_reset`)
 /// waits for it to return. The runtime uses 9 inside itself, and 10 to 13 are the statuses of runs.
 pub const ERR_BUSY: i32 = 14;
 
@@ -1147,7 +1147,7 @@ pub fn facts() -> Vec<Fact> {
         facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
     }
     facts.add("support.count", Support::ALL.len() as u32);
-    // The units of work in a unit of fuel, by which a host turns fuel into a work allowance (`gc_set_work`).
+    // The units of work in a unit of fuel, by which a host turns fuel into a work allowance (`gch_set_work`).
     facts.add("work_per_fuel", ragwort_common_core::equal::PER_FUEL);
     // The states of a coroutine, in the field `wasm_coroutine.state`.
     facts.add("coroutine_state.new", CORO_NEW);
@@ -1219,7 +1219,7 @@ pub fn facts() -> Vec<Fact> {
     facts.0
 }
 
-/// Returns the numbers of arguments that each intrinsic takes. Its export is `gc_i_<name>`. [`layout_json`] writes these facts after those of [`facts`]. The stamp covers them through the hash in
+/// Returns the numbers of arguments that each intrinsic takes. Its export is `gci_<name>`. [`layout_json`] writes these facts after those of [`facts`]. The stamp covers them through the hash in
 /// the fact `intrinsics`.
 ///
 /// `args_max` is -1 if there is no maximum. `args_even` is 1, and present, only if the count must be even.

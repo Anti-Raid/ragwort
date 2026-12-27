@@ -19,12 +19,12 @@ Scheme code invokes a host function with a fixed name:
 
 Host functions live in their own namespace separate from Scheme primitives (`rg/intr`). Calling an undeclared host function name or passing a statically invalid argument count is a compile-time error; for `rg/host/apply`, the runtime checks the unpacked count before calling your host, so **your host function will never receive an argument count it did not declare.**
 
-### Step 1: Declare Host Functions Once (`gc_set_hosts`)
+### Step 1: Declare Host Functions Once (`gch_set_hosts`)
 
-After `gc_init` and before your first `gc_load_module`, declare all host functions once using:
+After `gch_init` and before your first `gch_load_module`, declare all host functions once using:
 
 ```text
-gc_set_hosts(decls: u64) -> i32
+gch_set_hosts(decls: u64) -> i32
 ```
 
 `decls` is a vector of **libraries** (each library is a vector of declarations), ordered the same way your host assigns integer indices `0, 1, 2, ...` across all libraries combined. Each declaration is a vector of `host_decl.items` (**5**) elements:
@@ -37,9 +37,9 @@ gc_set_hosts(decls: u64) -> i32
 | `4` | Fixnum | Optimizer flags (bitwise OR): `host_flag.discard` (compiler may omit the call if its result is unused) and `host_flag.reorder` (compiler may reorder calls that both have this flag). |
 
 **Rules & errors:**
-- `gc_set_hosts` can only be called **once** per instance (a second call fails with `-ERR_INVALID_ARG`).
+- `gch_set_hosts` can only be called **once** per instance (a second call fails with `-ERR_INVALID_ARG`).
 - Maximum 65,536 host functions total.
-- Duplicate names fail with `-ERR_INVALID_ARG`; call `gc_host_clash() -> i32` right after to get the flat index of the offending entry so you can report a clear error message.
+- Duplicate names fail with `-ERR_INVALID_ARG`; call `gch_host_clash() -> i32` right after to get the flat index of the offending entry so you can report a clear error message.
 - Malformed vector structure fails with `-ERR_TYPE`.
 
 ### Step 2: Provide the Host-Call Imports to Compiled Modules
@@ -73,7 +73,7 @@ Both `ragwort.host/<name>` and `ragwort.host_call` return one of six status code
 #### Returning Errors Safely (`HOST_RAISE` vs. `HOST_FAULT`)
 
 - For **normal recoverable errors** (wrong argument type, index out of range, I/O error):
-  Call `gch_host_fault(index, fault_kind)` to build a proper error object that blames your host function by name (e.g., `send: wrong type of argument`), or build a custom error object with `gc_make_error_object`, and reply with **`HOST_RAISE`**.
+  Call `gch_host_fault(index, fault_kind)` to build a proper error object that blames your host function by name (e.g., `send: wrong type of argument`), or build a custom error object with `gch_make_error_object`, and reply with **`HOST_RAISE`**.
 - Reserve **`HOST_FAULT`** for **uncatchable fatal conditions** (`out-of-memory`, `out-of-fuel`, `malformed`) that must immediately abort the entire run. Write `-(kind + 2)` into the `i32` at `gc_last_error_addr()` and return `-1` without modifying `sp`.
 
 #### Tail-Calling a Scheme Procedure (`HOST_TAIL_CALL`)
@@ -98,7 +98,7 @@ A host function can suspend the running coroutine — for example, to perform as
 
 1. Write `0` or more yielded values into slots `base .. base + n` on the stack, set `Window.sp` right past them, and write `n` into `Window.count`.
 2. Return `HOST_YIELD` (`3`) or `HOST_CO_YIELD` (`4`).
-3. Later, whatever values the coroutine is resumed with become the return value of `(rg/host ...)`; resuming with an error (`gc_run_coroutine_error`) raises that error at the `(rg/host ...)` site.
+3. Later, whatever values the coroutine is resumed with become the return value of `(rg/host ...)`; resuming with an error (`gch_run_coroutine_error`) raises that error at the `(rg/host ...)` site.
 
 How the two yield modes differ:
 
@@ -106,20 +106,20 @@ How the two yield modes differ:
 | --- | --- | --- |
 | **Who receives the values** | Whoever resumed this coroutine (a Scheme caller or the host). | The host that resumed the **outermost** coroutine — bypasses intermediate Scheme `co/resume` callers! |
 | **Which coroutines pause** | Just the current coroutine (`CORO_SUSPENDED`). | The current coroutine *and* every parent coroutine waiting on it up to the host entry (`CORO_WAITING`). |
-| **Outcome from `gc_run_coroutine`** | `(#nil val ...)` | `(#none val ...)` |
-| **How to resume** | Scheme `co/resume` or host `gc_run_coroutine`. | Host `gc_run_coroutine` on the **outermost** coroutine in the chain. |
+| **Outcome from `gch_run_coroutine`** | `(#nil val ...)` | `(#none val ...)` |
+| **How to resume** | Scheme `co/resume` or host `gch_run_coroutine`. | Host `gch_run_coroutine` on the **outermost** coroutine in the chain. |
 
 Both raise `no-coroutine` if called on the main stack, and `not-pending` if any coroutine that would pause is currently closing (`CORO_CLOSING`).
 
 ### Calling Back Into Scheme from Inside a Host Call
 
-A host function can load modules (`gc_load_module`) or run Scheme code on any **non-running** coroutine (`gc_run_coroutine`, `gc_make_coroutine`, `gc_run_close`), much like a Lua C function resuming another thread:
+A host function can load modules (`gch_load_module`) or run Scheme code on any **non-running** coroutine (`gch_run_coroutine`, `gc_make_coroutine`, `gch_run_close`), much like a Lua C function resuming another thread:
 
 1. Root any values you still need on the active stack (below `Window.sp`) or in host root slots.
-2. Call `gc_run_coroutine(co, args)` (or create/reset a coroutine to run a procedure). The result comes back as the standard outcome list: `(#t ...)`, `(#nil ...)`, `(#none ...)`, or `(#f raised trace)`.
+2. Call `gch_run_coroutine(co, args)` (or create/reset a coroutine to run a procedure). The result comes back as the standard outcome list: `(#t ...)`, `(#nil ...)`, `(#none ...)`, or `(#f raised trace)`.
 3. **Watch out for these rules** (and note that both runs share the same work counter):
    - You cannot run code on the currently running coroutine or any coroutine waiting on it (including the main stack). Use `HOST_TAIL_CALL` to run a procedure on the current coroutine instead.
-   - Compile-time code inside `gc_load_module` and `co/finally` finalizers during `gc_run_close` execute on the caller's stack and cannot yield (`no-coroutine`).
+   - Compile-time code inside `gch_load_module` and `co/finally` finalizers during `gch_run_close` execute on the caller's stack and cannot yield (`no-coroutine`).
    - If the inner run hits a fatal error (out of memory / out of work), the export you called fails with that status. Return `HOST_FAULT` from your host function so the outer run also stops cleanly.
    - **Enforce a recursion depth limit** (the Rust host caps nesting at 16 and raises `out-of-range` beyond that), because each nested call consumes native host + Wasm engine stack frames.
    - Make sure your host state is re-entrant / borrowable across nested host calls.
@@ -137,7 +137,7 @@ Two externals with the exact same `(kind, number)` are `equal?` and hash to the 
 Create one with:
 
 ```text
-gc_make_external(kind: u32, number: u32) -> u64
+gch_make_external(kind: u32, number: u32) -> u64
 ```
 
 *(Fails with `ERR_OUT_OF_BOUNDS` if `kind` exceeds 15 bits, or if it is an indexed external whose index exceeds the mark bitset capacity.)*
@@ -153,7 +153,7 @@ Bit 14 of `kind` (`external.indexed` in `layout.json`, i.e., `1 << 14 = 16384`) 
 
 ### Sweeping Dead Indexed Externals (`external_marks`)
 
-Call `gc_external_marks()` to get the fixed address of the 12-byte `external_marks` record:
+Call `gch_external_marks()` to get the fixed address of the 12-byte `external_marks` record:
 
 | Byte offset | Field | Type | Meaning |
 | --- | --- | --- | --- |
@@ -162,8 +162,8 @@ Call `gc_external_marks()` to get the fixed address of the 12-byte `external_mar
 | `+8` | `cycles` | `u32` | Wrapping counter incremented after every collection (both minor and full) that updated the bitset. |
 
 **Setup & growth:**
-- A fresh arena starts with `len == 0`. Before creating indexed externals, call `gc_grow_external_marks(min_len) -> i32` to grow the bitset to at least `min_len` (and at least double its old size). Re-read `base` and `len` afterwards. *(The bitset counts twice against the arena budget because the runtime keeps a shadow copy for minor collections.)*
-- `gc_make_external` automatically sets bit `number` to `1`.
+- A fresh arena starts with `len == 0`. Before creating indexed externals, call `gch_grow_external_marks(min_len) -> i32` to grow the bitset to at least `min_len` (and at least double its old size). Re-read `base` and `len` afterwards. *(The bitset counts twice against the arena budget because the runtime keeps a shadow copy for minor collections.)*
+- `gch_make_external` automatically sets bit `number` to `1`.
 
 **How minor and full collections update the bits:**
 - A **full collection** clears all bits when marking begins and sets the bit for every live indexed external.
@@ -187,7 +187,7 @@ Pass a **positive** `bytes` when allocating host resources, and the matching **n
 - **`against_heap = 0` (GC pacing only):**
   Tells the collector to trigger minor and full collections sooner so dead externals get swept promptly. Never fails with out-of-memory.
 - **`against_heap = 1` (hard arena budget):**
-  Also counts `bytes` directly against `gc_init`'s arena limit. If it doesn't fit, the runtime runs a full collection and returns `-ERR_OUT_OF_MEMORY` — your host should then sweep any newly freed externals, refund their bytes with a negative `gch_charge`, and retry.
+  Also counts `bytes` directly against `gch_init`'s arena limit. If it doesn't fit, the runtime runs a full collection and returns `-ERR_OUT_OF_MEMORY` — your host should then sweep any newly freed externals, refund their bytes with a negative `gch_charge`, and retry.
 
 > **Tip:** Even if your host objects are small, charge a nominal amount per external (for instance, the Rust host charges 128 bytes per external, batched in 8 KiB chunks). Otherwise a script allocating millions of externals in a loop won't trigger GC often enough to keep your host slot table from growing unboundedly.
 

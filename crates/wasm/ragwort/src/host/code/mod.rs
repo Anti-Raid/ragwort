@@ -36,7 +36,7 @@ impl<E: Engine> Code<E> {
         Self { addresses: OnceCell::new(), linker: Linker::new(), state: State::new(RootSlot::new(0)), functions }
     }
 
-    /// Sets the addresses of the runtime, and links its support module. Must be called after `gc_init`, before the runtime loads
+    /// Sets the addresses of the runtime, and links its support module. Must be called after `gch_init`, before the runtime loads
     /// anything.
     pub fn start(&self, runtime: &mut E::Cx<'_>, addresses: Addresses) -> Result<(), Fault> {
         let own = E::table_size(runtime).map_err(|_| Fault::Malformed)?;

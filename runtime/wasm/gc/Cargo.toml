@@ -16,7 +16,7 @@ ragwort-wasm-layout = { path = "../layout" }
 # The compiler and the Scheme expander, which expand and compile modules inside the runtime. See `src/compile.rs`.
 ragwort-compiler = { path = "../../compiler", default-features = false, features = ["arena"] }
 ragwort-scheme = { path = "../../scheme/base", default-features = false, features = ["arena"] }
-# The printer of Scheme, written for compiled code: the arena's printer, and `gc_print` / `gc_render_error`. See `src/print.rs`.
+# The printer of Scheme, written for compiled code: the arena's printer, and `gch_print` / `gch_render_error`. See `src/print.rs`.
 ragwort-printer-scheme = { path = "../../scheme/printer" }
 
 # Gives the global allocator its chunks and the larger blocks. See `src/allocator.rs`.

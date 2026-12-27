@@ -188,6 +188,14 @@ fn a_push_past_the_budget_fails_and_pushes_nothing() {
     host.pop_args(1).expect("one slot");
 }
 
+/// Pushes a vector of `count` times `item`.
+fn vector_of(host: &mut BaseHost<'_>, count: u32, item: Word) -> Slot {
+    let first = host.push_args(&vec![item; count as usize]).expect("room");
+    let vector = host.call_value(Export::Vector, &[u64::from(count)]).expect("a vector").word();
+    host.pop_to(first).expect("the items are on the stack");
+    host.push_args(&[vector]).expect("room")
+}
+
 #[test]
 fn a_collection_keeps_a_pushed_object() {
     let mut runtime = runtime(16 << 20);
@@ -195,10 +203,10 @@ fn a_collection_keeps_a_pushed_object() {
     let host = host.base_mut();
     let start = host.stack_top().expect("the top");
     for number in 0..100 {
-        let vector = host.call_value(Export::MakeVector, &[50, fixnum(number).bits()]).expect("a vector").word();
-        host.push_args(&[vector]).expect("room");
+        vector_of(host, 50, fixnum(number));
         // Garbage, which reuses the memory of any vector that the collection freed.
-        host.call_value(Export::MakeVector, &[50, VALUE_NULL]).expect("a vector");
+        vector_of(host, 50, Word::from_bits(VALUE_NULL));
+        host.pop_args(1).expect("one slot");
         host.call_status(Export::MaybeCollect, &[]).expect("a collection");
     }
     for number in 0..100 {
@@ -357,9 +365,9 @@ fn a_failed_call_gives_the_fault_of_its_status() {
     let mut runtime = runtime(16 << 20);
     let mut host = runtime.host().expect("memory");
     let host = host.base_mut();
-    assert_eq!(host.call_value(Export::Car, &[fixnum(1).bits()]).err(), Some(Fault::WrongType));
-    let vector = host.call_value(Export::MakeVector, &[2, VALUE_NULL]).expect("a vector").word().bits();
-    assert_eq!(host.call_value(Export::VectorRef, &[vector, 2]).err(), Some(Fault::OutOfRange));
+    assert_eq!(host.call_value(Export::TableKeys, &[fixnum(1).bits()]).err(), Some(Fault::WrongType));
+    let vector = vector_of(host, 2, Word::from_bits(VALUE_NULL));
+    let vector = host.slot(vector).expect("a slot").word().bits();
     assert_eq!(host.call_status(Export::VectorSet, &[vector, 2, VALUE_NULL]), Err(Fault::OutOfRange));
     assert_eq!(host.call_status(Export::VectorSet, &[vector, 1, VALUE_NULL]), Ok(0));
 }
@@ -545,6 +553,6 @@ fn a_growth_that_gives_no_room_and_a_trap_are_faults() {
     let mut host = BaseHost::new(&mut broken, &ADDRESSES);
     assert_eq!(host.push_args(&[fixnum(1), fixnum(2)]), Err(Fault::Malformed));
     assert_eq!(host.stack_top(), Ok(Slot::new(1)));
-    assert_eq!(host.call(Export::Car, &[0]), Err(Fault::Malformed));
+    assert_eq!(host.call(Export::TableKeys, &[0]), Err(Fault::Malformed));
     assert_eq!(host.call(Export::Collect, &[]), Err(Fault::OutOfFuel));
 }

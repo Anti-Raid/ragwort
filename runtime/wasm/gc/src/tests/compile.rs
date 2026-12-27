@@ -5,7 +5,7 @@ use ragwort_common_types::gc::Value;
 use ragwort_common_types::string::{self, Strings};
 
 use super::{OPTIONS, OptionsRecord, load_module};
-use crate::abi::{gc_collect, gc_init};
+use crate::abi::{gch_collect, gch_init};
 use crate::{ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERROR_SENTINEL, OK, last_error, with_arena_mut};
 use ragwort_compiler::wasm::{CompilerOptions, Cp0Passes, Passes};
 use ragwort_wasm_layout::OWN_INLINE_NO_LIMIT;
@@ -30,7 +30,7 @@ fn wide_source(functions: usize) -> String {
 
 /// Starts a runtime whose outside limit is `outside`.
 fn start(outside: usize) {
-    assert_eq!(gc_init(64 << 20, 4), OK);
+    assert_eq!(gch_init(64 << 20, 4), OK);
     with_arena_mut((), |rt| rt.arena.set_outside_limit(outside));
 }
 
@@ -73,7 +73,7 @@ fn a_load_that_fails_to_compile_refunds_its_open_module() {
         // `u32::MAX`: the load returned its error object, not a status, so its compile ran to the bad form every time.
         assert_eq!(load(&source), u32::MAX);
         // The load's garbage goes, so only a charge left behind could add up.
-        assert_eq!(gc_collect(), OK);
+        assert_eq!(gch_collect(), OK);
     }
 }
 
@@ -94,7 +94,7 @@ fn write_record(passes: u32, cp0: u32, flags: u32, own_inline_limit: u32) {
 
 #[test]
 fn the_compiler_options_record_holds_what_loads_compile_with() {
-    assert_eq!(gc_init(1 << 24, 16), OK);
+    assert_eq!(gch_init(1 << 24, 16), OK);
     assert_eq!(options(), Ok(CompilerOptions::DEFAULT));
     let all_passes = u32::from(Passes::all().bits());
     let all_cp0 = u32::from(Cp0Passes::all().bits());
@@ -118,8 +118,8 @@ fn the_compiler_options_record_holds_what_loads_compile_with() {
         assert_eq!(load_module(name, Value::NULL.to_bits(), Value::NULL.to_bits(), Value::NULL.to_bits()), ERROR_SENTINEL);
         assert_eq!(last_error(), ERR_INVALID_ARG as u32);
     }
-    // `gc_init` writes the defaults again.
-    assert_eq!(gc_init(1 << 24, 16), OK);
+    // `gch_init` writes the defaults again.
+    assert_eq!(gch_init(1 << 24, 16), OK);
     assert_eq!(options(), Ok(CompilerOptions::DEFAULT));
 }
 

@@ -7,7 +7,7 @@ use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Object, Value};
 use ragwort_common_types::table::Tables;
 
-use crate::abi::{gc_car, gc_cdr, gch_shaped_table};
+use crate::abi::{gcc_car, gcc_cdr, gch_shaped_table};
 use crate::{
     ERR_NOT_FOUND, ERROR_SENTINEL, OK, WasmClosure, WasmClosureFields, WasmContinuation, WasmContinuationFields, WasmCoroutine,
     WasmCoroutineFields, WasmWinder, WasmWinderFields, last_error, set_last_error, with_arena_mut,
@@ -258,8 +258,8 @@ pub(crate) fn make_error(message: u64, irritants: u64) -> u64 {
     let mut args = vec![message];
     let mut rest = irritants;
     while rest != Value::NULL.to_bits() {
-        args.push(gc_car(rest));
-        rest = gc_cdr(rest);
+        args.push(gcc_car(rest));
+        rest = gcc_cdr(rest);
     }
     intrinsic("make-error", &args)
 }
@@ -278,6 +278,32 @@ pub(crate) fn make_struct(kind: u64, fields: &[u64]) -> u64 {
     let mut args = vec![kind];
     args.extend(fields);
     intrinsic("make-struct", &args)
+}
+
+/// Returns whether `instance` is an instance of the struct type `kind`, or of a type that derives from it.
+pub(crate) fn struct_is(instance: u64, kind: u64) -> bool {
+    small(intrinsic("struct-derived-from?", &[instance, kind])) == 1
+}
+
+pub(crate) fn struct_ref(instance: u64, index: u32) -> u64 {
+    intrinsic("struct-field", &[instance, fix(index)])
+}
+
+pub(crate) fn make_vector(length: u32, fill: u64) -> u64 {
+    intrinsic("make-vector", &[fix(length), fill])
+}
+
+pub(crate) fn vector_len(vector: u64) -> i32 {
+    small(intrinsic("vector-length", &[vector]))
+}
+
+pub(crate) fn vector_ref(vector: u64, index: u32) -> u64 {
+    intrinsic("vector-ref", &[vector, fix(index)])
+}
+
+/// Returns the float that `bits` is, or `None` if it is no flonum.
+pub(crate) fn as_flonum(bits: u64) -> Option<f64> {
+    with_arena_mut(None, |rt| rt.arena.mutate(|mc| Value::from_bits(bits).as_flonum(mc)))
 }
 
 pub(crate) fn struct_set(instance: u64, index: u32, val: u64) -> i32 {

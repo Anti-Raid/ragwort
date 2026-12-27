@@ -184,7 +184,7 @@ impl TestRuntime {
     pub fn raised_fault(&mut self, raised: &Raised) -> Fault {
         let mut host = self.0.host().expect("memory");
         let bits = host.read_root(&raised.value).expect("the raised value").word().bits();
-        let kind = host.base_mut().call(Export::ErrorKind, &[bits]).expect("gc_error_kind") as i32;
+        let kind = host.base_mut().call(Export::ErrorKind, &[bits]).expect("gch_error_kind") as i32;
         let index = usize::try_from(kind).unwrap_or_else(|_| panic!("raised a value that is not an error object"));
         FAULTS[index]
     }

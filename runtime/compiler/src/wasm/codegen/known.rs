@@ -1,6 +1,6 @@
 //! The callees that a call site knows: values that can only be the closure that the code makes for one function of the
 //! program. A call of such a value runs the first of the function's clauses that takes the count of arguments, as
-//! `gc_call_target` would, so the clause is picked at compile time. If the clause takes them as parameters, the call goes
+//! `gcc_call_target` would, so the clause is picked at compile time. If the clause takes them as parameters, the call goes
 //! to its entry directly, and a call of a **native** clause is a plain Wasm `call` (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18).
 //!
 //! A value is known when it is made by `Inst::Closures`, when it is the closure `this` of a function or of one of its

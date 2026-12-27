@@ -13,7 +13,7 @@
 //! object or is an interned symbol, which the intern table holds weakly ([`Table::inline_absent`]).
 //!
 //! The cells live outside the arena, in areas that `gc_hint_cells` makes and that stay for the life of the module, so a
-//! module keeps their address through `gc_init` and `gc_reset`. Each arena's budget counts them.
+//! module keeps their address through `gch_init` and `gch_reset`. Each arena's budget counts them.
 
 use std::cell::{Cell, RefCell};
 
@@ -89,7 +89,7 @@ pub(crate) fn cell_bytes() -> usize {
 }
 
 /// Returns the byte address of the record [`TableReads`], whose first word holds the epoch shifted by `HINT_EPOCH_SHIFT`. It is a static,
-/// so its address never changes and works before `gc_init`.
+/// so its address never changes and works before `gch_init`.
 pub fn hint_epoch_addr() -> u32 {
     READS.with(|reads| reads.epoch.as_ptr() as usize as u32)
 }
@@ -115,7 +115,7 @@ fn new_epoch() {
 /// `HINT_CELLS_MAX` cells, `ERR_OUT_OF_MEMORY` if they do not fit. The cells of a form go with it (see `free_cells`), and others stay as
 /// long as the module.
 ///
-/// The arena's budget counts the cells, and `gc_init` counts all cells against the new arena's budget. All calls together
+/// The arena's budget counts the cells, and `gch_init` counts all cells against the new arena's budget. All calls together
 /// give at most `HINT_CELLS_MAX` cells, so a module without an arena cannot take more.
 pub fn hint_cells(count: u32) -> u32 {
     if count == 0 || count > HINT_CELLS_MAX {
@@ -226,7 +226,7 @@ pub(crate) fn one_in_eight() -> bool {
     next >> 29 == 0
 }
 
-/// Returns the value of `key` in `table`, as `gc_table_get` does, and fills the cell at byte address `cell` with where the
+/// Returns the value of `key` in `table`, as `gch_table_get` does, and fills the cell at byte address `cell` with where the
 /// inline read finds it, when it can. The slow path of `FastPaths::table_ref_hinted`. If `table` is no table, the error names
 /// `table-ref`. It does not show the default value, which is not passed here.
 pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
@@ -257,7 +257,7 @@ pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
     })
 }
 
-/// Runs `table-set!` on the top three slots below `sp`, the table, the key and the value, as `gc_i_table-set!` does, and fills the cell at
+/// Runs `table-set!` on the top three slots below `sp`, the table, the key and the value, as `gci_table-set!` does, and fills the cell at
 /// byte address `cell` with where the inline write finds the value, when it can. The slow path of `Helper::TableWrite`.
 ///
 /// A write that adds the key gives the table another shape, so it does not fill the cell: the next table that comes to the same

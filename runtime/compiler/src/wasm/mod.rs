@@ -55,7 +55,7 @@ const SLOT: u32 = 8;
 pub const CALLS: usize = PARAMS_MAX as usize + 1;
 
 /// The last-error word of a native function that returns `ERROR_SENTINEL` to raise the value at the window's `value`. Any
-/// other word is a status that its caller passes to `gc_raise_fault`. No runtime status is `i32::MAX`.
+/// other word is a status that its caller passes to `gcc_raise_fault`. No runtime status is `i32::MAX`.
 pub const NATIVE_RAISE: i32 = i32::MAX;
 
 /// The module that compiled code imports the runtime's exports and memory from.
@@ -136,34 +136,34 @@ impl Control {
     /// Returns the name of the runtime export.
     pub fn name(self) -> &'static str {
         match self {
-            Control::SetSupport => "gc_set_support",
-            Control::AddGuard => "gc_add_guard",
-            Control::Capture => "gc_capture",
-            Control::Throw => "gc_throw",
-            Control::Raise => "gc_raise",
-            Control::RaiseAgain => "gc_raise_again",
-            Control::RaiseFault => "gc_raise_fault",
-            Control::Jump => "gc_jump",
-            Control::EscapeDone => "gc_escape_done",
-            Control::Underflow => "gc_underflow",
-            Control::SetMark => "gc_set_mark",
-            Control::MarkValue => "gc_mark_value",
-            Control::ValuesList => "gc_values_list",
-            Control::CallTarget => "gc_call_target",
-            Control::ApplyTarget => "gc_apply_target",
-            Control::Apply => "gc_apply",
+            Control::SetSupport => "gcc_set_support",
+            Control::AddGuard => "gcc_add_guard",
+            Control::Capture => "gcc_capture",
+            Control::Throw => "gcc_throw",
+            Control::Raise => "gcc_raise",
+            Control::RaiseAgain => "gcc_raise_again",
+            Control::RaiseFault => "gcc_raise_fault",
+            Control::Jump => "gcc_jump",
+            Control::EscapeDone => "gcc_escape_done",
+            Control::Underflow => "gcc_underflow",
+            Control::SetMark => "gcc_set_mark",
+            Control::MarkValue => "gcc_mark_value",
+            Control::ValuesList => "gcc_values_list",
+            Control::CallTarget => "gcc_call_target",
+            Control::ApplyTarget => "gcc_apply_target",
+            Control::Apply => "gcc_apply",
             Control::Cons => "gc_cons",
-            Control::CoroutineResume => "gc_coroutine_resume",
-            Control::CoroutineResumeError => "gc_coroutine_resume_error",
-            Control::CoroutineClose => "gc_coroutine_close",
-            Control::CoroutineFinally => "gc_coroutine_finally",
-            Control::CoroutineHostResume => "gc_coroutine_host_resume",
-            Control::CoroutineHostResumeError => "gc_coroutine_host_resume_error",
-            Control::CoroutineHostYield => "gc_coroutine_host_yield",
-            Control::CoroutineSuspend => "gc_coroutine_suspend",
-            Control::CoroutineFinish => "gc_coroutine_finish",
-            Control::StackSpread => "gc_stack_spread",
-            Control::HostSpread => "gc_host_spread",
+            Control::CoroutineResume => "gcc_coroutine_resume",
+            Control::CoroutineResumeError => "gcc_coroutine_resume_error",
+            Control::CoroutineClose => "gcc_coroutine_close",
+            Control::CoroutineFinally => "gcc_coroutine_finally",
+            Control::CoroutineHostResume => "gcc_coroutine_host_resume",
+            Control::CoroutineHostResumeError => "gcc_coroutine_host_resume_error",
+            Control::CoroutineHostYield => "gcc_coroutine_host_yield",
+            Control::CoroutineSuspend => "gcc_coroutine_suspend",
+            Control::CoroutineFinish => "gcc_coroutine_finish",
+            Control::StackSpread => "gcc_stack_spread",
+            Control::HostSpread => "gcc_host_spread",
             Control::WorkAddr => "gc_work_addr",
         }
     }
@@ -384,7 +384,7 @@ impl Convention {
         MemArg { offset: u64::from(offset), align, target: MemArgTarget::Memory(self.paths.memory), ordering: None }
     }
 
-    /// Stores the runtime's addresses in the module's globals. A module runs it after `gc_init` and `gc_reset`, before
+    /// Stores the runtime's addresses in the module's globals. A module runs it after `gch_init` and `gch_reset`, before
     /// its first call.
     pub fn load(&self, code: &mut InstructionSink<'_>) {
         self.paths.load_bases(code);
@@ -563,7 +563,7 @@ impl Convention {
         let count = arguments.len();
         if count <= PARAMS_MAX as usize {
             // A closure whose arity word is `count` takes exactly `count` arguments as parameters, so it is called with no
-            // call into the runtime. Any other procedure asks `gc_call_target`.
+            // call into the runtime. Any other procedure asks `gcc_call_target`.
             self.paths.is_object(code, procedure, WASM_CLOSURE);
             code.if_(BlockType::Empty);
             self.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_ARITY);

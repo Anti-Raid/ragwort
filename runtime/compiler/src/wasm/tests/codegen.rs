@@ -18,7 +18,7 @@ use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbol;
 use ragwort_wasm_layout::{
-    INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support, VECTOR, WASM_CLAUSES,
+    FLONUM_MASK, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support, VECTOR, WASM_CLAUSES,
     WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE,
 };
 use ragwort_common_types::syntax::SyntaxSpan;
@@ -157,7 +157,7 @@ thread_local! {
     static HINTED_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_table_set_hinted` by compiled code.
     static WRITE_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// The calls of `gc_call_target` from compiled code on this thread: the calls that took no inline or direct path.
+    /// The calls of `gcc_call_target` from compiled code on this thread: the calls that took no inline or direct path.
     static CALL_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_cons` from compiled code on this thread: the conses that took no inline path.
     static RUNTIME_CONSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -285,9 +285,9 @@ impl Loaded {
                 written.call(&mut caller, cell)
             })
             .expect("the counted import");
-        let target = runtime.get_typed_func::<(i64, i32), i32>(&mut store, "gc_call_target").expect("the export");
+        let target = runtime.get_typed_func::<(i64, i32), i32>(&mut store, "gcc_call_target").expect("the export");
         linker
-            .func_wrap(RUNTIME_MODULE, "gc_call_target", move |mut caller: wasmtime::Caller<'_, ()>, procedure: i64, count: i32| {
+            .func_wrap(RUNTIME_MODULE, "gcc_call_target", move |mut caller: wasmtime::Caller<'_, ()>, procedure: i64, count: i32| {
                 CALL_TARGETS.with(|calls| calls.set(calls.get() + 1));
                 target.call(&mut caller, (procedure, count))
             })
@@ -314,11 +314,11 @@ impl Loaded {
             root: compiled.root,
             slice,
         };
-        assert_eq!(loaded.call(Which::Runtime, "gc_init", &[Val::I32(heap), Val::I32(8)]), 0);
+        assert_eq!(loaded.call(Which::Runtime, "gch_init", &[Val::I32(heap), Val::I32(8)]), 0);
         loaded.error_word = loaded.call(Which::Runtime, "gc_last_error_addr", &[]) as usize;
         assert_eq!(loaded.call(Which::Support, "init", &[]), 1);
         loaded.window = loaded.call(Which::Runtime, "gc_stack_window", &[]) as usize;
-        assert_eq!(loaded.call(Which::Runtime, "gc_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
+        assert_eq!(loaded.call(Which::Runtime, "gch_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
         loaded.load(mc, compiled);
         loaded.next_slice();
         loaded
@@ -338,13 +338,13 @@ impl Loaded {
             }
         }
         let count = ragwort_wasm_layout::PROGRAM_CONSTANTS + copied.values.len() as u32;
-        let program = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(count as i32), Val::I64(bits(Value::VOID))]);
+        let program = self.make_vector(count as usize, bits(Value::VOID));
         self.set_root(0, program);
         let slots = compiled.slots.max(initial().len() as u32);
         let undefined = bits(Value::UNDEFINED);
         // Only the runtime makes modules, when it loads one. The code reads variable `i` at the offset of item `i` of a module, so a
         // vector with as many items before the first variable as a module has fields stands for one.
-        let module = self.call(Which::Runtime, "gc_make_vector", &[Val::I32((MODULE.fields + slots) as i32), Val::I64(undefined)]);
+        let module = self.make_vector((MODULE.fields + slots) as usize, undefined);
         for (index, value) in (MODULE.fields..).zip(initial()) {
             self.vector_set(module, index, bits(value));
         }
@@ -359,7 +359,7 @@ impl Loaded {
     /// Runs the intrinsic `name` on `args`, which it stores at `sp` of the running segment as compiled code does.
     fn intrinsic(&mut self, name: &str, args: &[i64]) -> i64 {
         self.push(args);
-        let result = self.call(Which::Runtime, &format!("gc_i_{name}"), &[Val::I32(args.len() as i32)]);
+        let result = self.call(Which::Runtime, &format!("gci_{name}"), &[Val::I32(args.len() as i32)]);
         assert_ne!(result, SENTINEL, "{name} failed with status {}", self.status());
         result
     }
@@ -405,7 +405,7 @@ impl Loaded {
     /// header and reference get the type of a clause table. The runtime must know that type ([`Loaded::register_clauses`]).
     fn clauses(&mut self, words: &[u64]) -> i64 {
         const _: () = assert!(WASM_CLAUSES.fields == VECTOR.fields);
-        let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(words.len() as i32), Val::I64(bits(Value::VOID))]);
+        let vector = self.make_vector(words.len(), bits(Value::VOID));
         self.write_word(vector, 0, u64::from(WASM_CLAUSES.number) | (words.len() as u64) << LENGTH_SHIFT);
         for (index, word) in words.iter().enumerate() {
             self.write_word(vector, WASM_CLAUSES.items_offset() + 8 * index as u32, *word);
@@ -421,15 +421,41 @@ impl Loaded {
         self.set_root(1, name);
         let source = self.text("(define pick (case-lambda ((one) one) ((one two) two)))");
         let none = Val::I64(bits(Value::FALSE));
-        let loaded = self.call(Which::Runtime, "gc_load_module", &[Val::I64(name), Val::I64(source), none, none]);
+        let loaded = self.call(Which::Runtime, "gch_load_module", &[Val::I64(name), Val::I64(source), none, none]);
         assert_eq!(loaded, SENTINEL, "the load fails when the host links its form");
+    }
+
+    fn make_vector(&mut self, len: usize, fill: i64) -> i64 {
+        self.intrinsic("make-vector", &[(len as i64) << 1, fill])
+    }
+
+    fn vector_ref(&mut self, vector: i64, index: usize) -> i64 {
+        self.read_word(vector, VECTOR.items_offset() + 8 * index as u32) as i64
+    }
+
+    /// Returns the float that `value`, a number but no fixnum, is.
+    fn flonum(&mut self, value: i64) -> f64 {
+        let word = value as u64;
+        if word & FLONUM_MASK == FLONUM_MASK {
+            // The word holds the float itself, so any arena can read it.
+            return Arena::new(1 << 20, 0).mutate(|mc| Value::from_bits(word).as_flonum(mc)).expect("a flonum");
+        }
+        f64::from_bits(self.read_word(value, 8))
+    }
+
+    /// Returns the word `offset` bytes from the header of `object`. It calls nothing that may collect.
+    fn read_word(&mut self, object: i64, offset: u32) -> u64 {
+        let address = self.word_address(object, offset);
+        let mut word = [0; 8];
+        self.memory.read(&self.store, address, &mut word).expect("the object");
+        u64::from_le_bytes(word)
     }
 
     /// Makes a string of `text`.
     fn text(&mut self, text: &str) -> i64 {
-        let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
+        let address = self.call(Which::Runtime, "gch_scratch_reserve", &[Val::I32(text.len() as i32)]) as usize;
         self.memory.write(&mut self.store, address, text.as_bytes()).expect("the scratch buffer");
-        self.call(Which::Runtime, "gc_string_from_scratch", &[Val::I32(text.len() as i32)])
+        self.call(Which::Runtime, "gch_string_from_scratch", &[Val::I32(text.len() as i32)])
     }
 
     /// Returns `value` in the runtime: a value that needs no object as it is, and any other from the program vector, where
@@ -438,7 +464,7 @@ impl Loaded {
         match copied.position_of.get(&value.to_bits()) {
             Some(&position) => {
                 let at = ragwort_wasm_layout::PROGRAM_CONSTANTS + position as u32;
-                self.call(Which::Runtime, "gc_vector_ref", &[Val::I64(program), Val::I32(at as i32)])
+                self.vector_ref(program, at as usize)
             }
             None => bits(value),
         }
@@ -474,12 +500,12 @@ impl Loaded {
             }
             self.clauses(&words)
         } else if AnyVector::of(value).is_some() {
-            let vector = self.call(Which::Runtime, "gc_make_vector", &[Val::I32(parts.len() as i32), Val::I64(bits(Value::VOID))]);
+            let vector = self.make_vector(parts.len(), bits(Value::VOID));
             for (index, part) in (0..).zip(&parts) {
                 let item = self.copied(program, copied, *part);
                 self.vector_set(vector, index, item);
             }
-            self.call(Which::Runtime, "gc_vector_freeze", &[Val::I64(vector)])
+            self.call(Which::Runtime, "gch_vector_freeze", &[Val::I64(vector)])
         } else {
             panic!("these tests copy no constant of this kind")
         };
@@ -488,7 +514,7 @@ impl Loaded {
     }
 
     fn vector_set(&mut self, vector: i64, index: u32, value: i64) {
-        assert_eq!(self.call(Which::Runtime, "gc_vector_set", &[Val::I64(vector), Val::I32(index as i32), Val::I64(value)]), 0);
+        assert_eq!(self.call(Which::Runtime, "gch_vector_set", &[Val::I64(vector), Val::I32(index as i32), Val::I64(value)]), 0);
     }
 
     fn instance(&self, which: Which) -> Instance {
@@ -515,7 +541,7 @@ impl Loaded {
     }
 
     fn next_slice(&mut self) {
-        let left = self.call(Which::Runtime, "gc_work_left", &[]) as u64;
+        let left = self.call(Which::Runtime, "gch_work_left", &[]) as u64;
         let at = left.saturating_sub(self.slice);
         self.memory.write(&mut self.store, self.window + WINDOW_PAUSE_AT as usize, &at.to_le_bytes()).expect("the window");
     }
@@ -529,7 +555,7 @@ impl Loaded {
     /// Runs the program's body, through its pauses. Returns the result and the count of pauses.
     fn run_root(&mut self) -> (i64, u32) {
         let index = self.table_base + self.root;
-        let this = self.call(Which::Runtime, "gc_make_closure", &[Val::I32(index as i32), Val::I32(0), Val::I32(0)]);
+        let this = self.call(Which::Runtime, "gcc_make_closure", &[Val::I32(index as i32), Val::I32(0), Val::I32(0)]);
         self.run_closure(this, &[])
     }
 
@@ -559,7 +585,7 @@ impl Loaded {
         let mut pauses = 0;
         while result == SENTINEL && self.status() == STATUS_PAUSED {
             pauses += 1;
-            assert_eq!(self.call(Which::Runtime, "gc_collect_evacuating", &[]), 0);
+            assert_eq!(self.call(Which::Runtime, "gch_collect_evacuating", &[]), 0);
             self.next_slice();
             result = self.support_call(Support::ContinueRun, 0, 0);
         }
@@ -572,7 +598,7 @@ impl Loaded {
             let mut word = [0; 8];
             self.memory.read(&self.store, self.window + WINDOW_VALUE as usize, &mut word).expect("the window");
             let raised = i64::from_le_bytes(word);
-            let kind = self.call(Which::Runtime, "gc_error_kind", &[Val::I64(raised)]);
+            let kind = self.call(Which::Runtime, "gch_error_kind", &[Val::I64(raised)]);
             return Seen::Raised(ragwort_common_core::Fault::KINDS[kind as usize]);
         }
         assert_ne!(result, SENTINEL, "the run failed with status {}", self.status());
@@ -592,19 +618,16 @@ impl Loaded {
         let kind = Kind::of_in(Value::from_bits(word), &ragwort_wasm_layout::KINDS);
         match kind {
             Kind::Number => {
-                let function = self.runtime.get_func(&mut self.store, "gc_as_flonum").expect("gc_as_flonum");
-                let mut results = [Val::F64(0)];
-                function.call(&mut self.store, &[Val::I64(value)], &mut results).expect("a flonum");
-                Seen::Flonum(f64::from_bits(results[0].unwrap_f64().to_bits()))
+                Seen::Flonum(self.flonum(value))
             }
             Kind::String | Kind::Symbol => {
                 let name = if kind == Kind::String {
-                    "gc_string_to_scratch"
+                    "gch_string_to_scratch"
                 } else {
-                    "gc_symbol_to_scratch"
+                    "gch_symbol_to_scratch"
                 };
                 let len = self.call(Which::Runtime, name, &[Val::I64(value)]) as usize;
-                let address = self.call(Which::Runtime, "gc_scratch_reserve", &[Val::I32(0)]) as usize;
+                let address = self.call(Which::Runtime, "gch_scratch_reserve", &[Val::I32(0)]) as usize;
                 let mut bytes = vec![0; len];
                 self.memory.read(&self.store, address, &mut bytes).expect("the scratch buffer");
                 let text = String::from_utf8(bytes).expect("UTF-8");
@@ -615,15 +638,15 @@ impl Loaded {
                 }
             }
             Kind::Pair => {
-                let head = self.call(Which::Runtime, "gc_car", &[Val::I64(value)]);
-                let tail = self.call(Which::Runtime, "gc_cdr", &[Val::I64(value)]);
+                let head = self.call(Which::Runtime, "gcc_car", &[Val::I64(value)]);
+                let tail = self.call(Which::Runtime, "gcc_cdr", &[Val::I64(value)]);
                 Seen::Pair(Box::new(self.read(head)), Box::new(self.read(tail)))
             }
             Kind::Vector => {
-                let len = self.call(Which::Runtime, "gc_vector_len", &[Val::I64(value)]);
+                let len = self.read_word(value, 0) >> LENGTH_SHIFT;
                 let mut items = Vec::new();
                 for index in 0..len {
-                    let item = self.call(Which::Runtime, "gc_vector_ref", &[Val::I64(value), Val::I32(index as i32)]);
+                    let item = self.vector_ref(value, index as usize);
                     items.push(self.read(item));
                 }
                 Seen::Vector(items)
@@ -668,7 +691,7 @@ struct Agreed {
     pauses: u32,
     /// The region heads of the compiled module: each has a resume function in the table, past one entry per function.
     heads: u32,
-    /// The calls of `gc_call_target` in the wasm run.
+    /// The calls of `gcc_call_target` in the wasm run.
     call_targets: u32,
     /// The calls of `gc_cons` in the wasm run.
     runtime_conses: u32,
@@ -1138,9 +1161,9 @@ fn upvalues_reach_loops_and_inner_closures() {
         assert_ne!(made, SENTINEL);
         let (result, pauses) = loaded.run_closure(made, &[bits(fix(5_000))]);
         assert!(pauses > 0);
-        let pair = loaded.call(Which::Runtime, "gc_car", &[Val::I64(result)]);
+        let pair = loaded.call(Which::Runtime, "gcc_car", &[Val::I64(result)]);
         assert_eq!(loaded.read(pair), Seen::Fixnum(205_000));
-        let inner = loaded.call(Which::Runtime, "gc_cdr", &[Val::I64(result)]);
+        let inner = loaded.call(Which::Runtime, "gcc_cdr", &[Val::I64(result)]);
         let (captured, _) = loaded.run_closure(inner, &[]);
         assert_eq!(loaded.seen(captured), Seen::Fixnum(41));
     });
@@ -1491,7 +1514,7 @@ fn leaf<'gc>() -> Core<'gc> {
 
 #[test]
 fn calls_of_closures_of_exact_arity_skip_the_runtime() {
-    // A closure through a module variable is unknown, but its arity word matches, so no call asks `gc_call_target`.
+    // A closure through a module variable is unknown, but its arity word matches, so no call asks `gcc_call_target`.
     let exact = agree(|_| let_(vec![(1, set_slot(0, lambda(&[2], prim(Intrinsic::Add, vec![var(2), q(1)]))))], app(slot(0, false), vec![q(41)])));
     assert_eq!(exact.call_targets, 0);
     // A closure with a rest list, or called with the wrong count, still asks.
@@ -2076,6 +2099,34 @@ fn a_builder_writes_each_form_with_its_own_items() {
     });
 }
 
+/// The prefix of an export says who calls it: compiled code calls every `gc_` and `gcc_` export of the references, and no other.
+#[test]
+fn compiled_code_imports_the_exports_with_its_prefixes() {
+    let host = include_str!("../../../../../docs/split/host/exports.md");
+    let internal = include_str!("../../../../../docs/split/internal/exports-and-intrinsics.md");
+    let mut documented = Vec::new();
+    for line in host.lines().chain(internal.lines()) {
+        let Some((name, _)) = line.strip_prefix("| `").and_then(|row| row.split_once('`')) else { continue };
+        if name.starts_with("gcc_") || name.starts_with("gc_") {
+            documented.push(name);
+        }
+    }
+    let mut imported = Vec::new();
+    for import in Import::ALL {
+        imported.push(import.name());
+    }
+    for control in crate::wasm::Control::ALL {
+        imported.push(control.name());
+    }
+    for extra in Extra::ALL {
+        imported.push(extra.name());
+    }
+    documented.sort_unstable();
+    imported.sort_unstable();
+    imported.dedup();
+    assert_eq!(imported, documented);
+}
+
 /// Returns the names of the runtime functions that the module `bytes` imports for intrinsics, and of those that its functions call,
 /// in the order of the calls.
 fn intrinsics_of(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
@@ -2088,7 +2139,7 @@ fn intrinsics_of(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
                     if !matches!(import.ty, wasmparser::TypeRef::Func(_)) {
                         continue;
                     }
-                    if import.name.starts_with("gc_i_") {
+                    if import.name.starts_with("gci_") {
                         imported.push(import.name.to_string());
                     }
                     functions.push(import.name.to_string());
@@ -2098,7 +2149,7 @@ fn intrinsics_of(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
                 for operator in body.get_operators_reader().expect("a body") {
                     let wasmparser::Operator::Call { function_index } = operator.expect("an operator") else { continue };
                     let Some(name) = functions.get(function_index as usize) else { continue };
-                    if name.starts_with("gc_i_") {
+                    if name.starts_with("gci_") {
                         called.push(name.clone());
                     }
                 }
@@ -2130,9 +2181,9 @@ fn a_module_imports_the_intrinsics_that_its_forms_call_and_no_others() {
         let linked = builder.finish();
         validate_baseline(&linked.bytes);
         let (imported, called) = intrinsics_of(&linked.bytes);
-        assert_eq!(imported, ["gc_i_quotient", "gc_i_gcd", "gc_i_expt"], "each once, in the order of the first calls");
+        assert_eq!(imported, ["gci_quotient", "gci_gcd", "gci_expt"], "each once, in the order of the first calls");
         // Later forms add imports, but the calls of the earlier ones still reach the same functions.
-        assert_eq!(called, ["gc_i_quotient", "gc_i_gcd", "gc_i_quotient", "gc_i_expt"]);
+        assert_eq!(called, ["gci_quotient", "gci_gcd", "gci_quotient", "gci_expt"]);
 
         let mut none = Builder::new();
         let mut program = pipeline.core_to_l5(mc, &trees, &q(1), &mut ir::Origins::default()).expect("L5");

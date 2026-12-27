@@ -54,7 +54,7 @@ pub(super) enum Resume {
     ReturnAll,
     /// Continuation of `Inst::Take`, expecting `count` return values.
     Take { count: usize },
-    /// Continuation of non-tail `Request::Collect`, turning returned values into a list via `gc_values_list`.
+    /// Continuation of non-tail `Request::Collect`, turning returned values into a list via `gcc_values_list`.
     Collect,
     /// Entry node of a guard handler (starts with `Inst::Caught`), entered via a guard catch shim.
     Caught,
@@ -549,7 +549,7 @@ impl Flow {
                 set(&mut defs[base..base + words], param);
             }
             // A guard handler's leading `Inst::Caught` is skipped by `start = 1`, but its saved `winders` value is read by
-            // `gc_add_guard` from every guarded record and must stay live into the handler.
+            // `gcc_add_guard` from every guarded record and must stay live into the handler.
             if matches!(info.resume, Resume::Caught)
                 && let Some(Inst::Caught { winders: Some(winders), .. }) = block.insts.first()
             {

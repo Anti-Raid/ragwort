@@ -1,4 +1,4 @@
-//! Programs from source. Each source loads inside the runtime (`gc_load_module`), runs on wasmtime, and must give the result that
+//! Programs from source. Each source loads inside the runtime (`gch_load_module`), runs on wasmtime, and must give the result that
 //! the VM gave. The VM's results are recorded in [`super::vm_recorded`], since the VM was deleted.
 
 use ragwort_wasm_engine::layout::{VALUE_FALSE, VALUE_TRUE};
@@ -164,16 +164,14 @@ fn a_call_takes_any_list_of_arguments() {
     assert_eq!(call(&mut loader, &several, &[], FUEL), Ok((true, Seen::Fixnum(7))));
 
     let number = loader.last("5");
-    let (returned, raised) = loader.call(&number, &[1], FUEL).expect("the call ends");
-    assert!(!returned);
-    assert_eq!(loader.error_kind(&raised), "not-procedure");
+    assert_eq!(loader.call(&number, &[1], FUEL).err(), Some(Fault::WrongType));
 
     let improper = loader.last("(rg/intr cons 1 2)");
     let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let top = host.base().stack_top();
     let (procedure, list) = (host.read_root(&gather).expect("the root").word().bits(), host.read_root(&improper).expect("the root").word().bits());
-    assert!(host.base_mut().call_value(Export::Call, &[procedure, list]).is_err());
+    assert!(host.base_mut().call_value(Export::RunProcedure, &[procedure, list]).is_err());
     assert_eq!(host.base().stack_top(), top);
     let (returned, _) = loader.call(&gather, &[1], FUEL).expect("the runtime still runs calls");
     assert!(returned);
@@ -655,7 +653,7 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
 /// Proves that `cp0` inlines cross-module calls to
 /// Wasm-compiled prelude libraries (such as `+`, `-`, `*`, `<`, `car`, `cdr`, `cons`, `null?`, `map`), while still supporting
 /// first-class use of those same imports. The libraries and programs compile inside the runtime
-/// (`gc_load_module`), because `scheme/list` defines a procedural macro, which only the runtime runs. An inlined `cadr` shows as
+/// (`gch_load_module`), because `scheme/list` defines a procedural macro, which only the runtime runs. An inlined `cadr` shows as
 /// an `[inlined]` frame of `scheme/list` in the traceback of its fault.
 #[test]
 fn wasm_inlines_cross_module_prelude_calls() {

@@ -161,7 +161,7 @@ impl<E: Engine> Linker<E> {
     }
 }
 
-/// The header that `gc_program_code` writes before a program's code.
+/// The header that `gch_program_code` writes before a program's code.
 struct Header {
     table_size: u32,
     /// The table slot of the form's body, from the module's first one.

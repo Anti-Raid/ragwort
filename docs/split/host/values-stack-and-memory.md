@@ -15,7 +15,7 @@ Every Ragwort value — whether a number, boolean, string, list, table, closure,
 - **Other immediates:** Booleans (`#t`, `#f`), `()`, `#<void>`, `#nil`, `#none`, characters, inline flonums, and short inline strings (up to 7 UTF-8 bytes) also fit directly in 64 bits with distinct tags. Their exact bit constants live in `assets/ragwort_wasm_gc.layout.json` (see [Optional Direct-Memory Fast Paths](optional-fast-paths.md)).
 - **`ERROR_SENTINEL = 1` (`0x0000_0000_0000_0001`):** An impossible `Value` (object tag with word index `0`). Functions returning `-> u64` return `1` to signal an error.
 
-Every `u64` parameter in the ABI is a Ragwort `Value` *except* `gc_set_work(limit)`, which takes a plain `u64` count.
+Every `u64` parameter in the ABI is a Ragwort `Value` *except* `gch_set_work(limit)`, which takes a plain `u64` count.
 
 ---
 
@@ -26,15 +26,14 @@ Every `u64` parameter in the ABI is a Ragwort `Value` *except* `gc_set_work(limi
 | Export return type | On success | On failure |
 | --- | --- | --- |
 | `-> i32` | `0` (`OK`), a non-negative integer/length, or boolean (`0` / `1`) | Negative status code (`-code`); last-error word is set to `code`. |
-| `-> u64` | Valid `Value` bits (or count) | `ERROR_SENTINEL` (`1`); last-error word is set to `code`. *(Exception: `gc_majors`, `gc_minors`, and `gc_work_left` return `0` when uninitialized.)* |
+| `-> u64` | Valid `Value` bits (or count) | `ERROR_SENTINEL` (`1`); last-error word is set to `code`. *(Exception: `gch_majors`, `gch_minors`, and `gch_work_left` return `0` when uninitialized.)* |
 | `-> u32` | Byte address or count | `0` if uninitialized or failed (check the last-error word). |
-| `-> f64` | Decoded IEEE-754 float (`gc_as_flonum`) | `NaN` with a **nonzero** last-error word (`ERR_TYPE` or `ERR_NOT_INITIALIZED`). *(A valid Scheme `NaN` flonum returns `NaN` with the last-error word set to `0`.)* |
 
 ### The Last-Error Word
 
 Every runtime export resets the little-endian `i32` at `gc_last_error_addr()` to `0` (`OK`) on entry, and writes the status code there if it fails.
 
-- **Fast check:** Only read the last-error word when a return value looks like an error (`1` for `-> u64`, negative for `-> i32`, `0` for `-> u32`, or `NaN` for `-> f64`). On success you never need to touch it.
+- **Fast check:** Only read the last-error word when a return value looks like an error (`1` for `-> u64`, negative for `-> i32`, or `0` for `-> u32`). On success you never need to touch it.
 - **Cache the address once** at startup. Do *not* call `gc_last_error_addr()` after a failed call — calling *any* export clears the last-error word back to `0`!
 
 ### Status Codes
@@ -42,20 +41,20 @@ Every runtime export resets the little-endian `i32` at `gc_last_error_addr()` to
 | Name | Code | Meaning |
 | --- | --- | --- |
 | `OK` | `0` | Success. |
-| `ERR_NOT_INITIALIZED` | `1` | `gc_init` has not been called yet (or `gc_reset` was called). |
+| `ERR_NOT_INITIALIZED` | `1` | `gch_init` has not been called yet (or `gch_reset` was called). |
 | `ERR_OUT_OF_MEMORY` | `2` | Arena memory limit reached. |
 | `ERR_TYPE` | `3` | Wrong Ragwort value type for the operation. |
 | `ERR_OUT_OF_BOUNDS` | `4` | Index/slice out of bounds, capacity exceeded, or length overflows `i32`. |
 | `ERR_IMMUTABLE` | `5` | Attempted to mutate an immutable or frozen object. |
 | `ERR_INVALID_ARG` | `6` | Invalid argument (e.g., invalid UTF-8, duplicate key/host name, invalid coroutine state transition, unknown compiler option bit). |
-| `ERR_NOT_FOUND` | `7` | Key not found (e.g., `gc_table_get`, `gc_host_clash`). |
+| `ERR_NOT_FOUND` | `7` | Key not found (e.g., `gch_table_get`, `gch_host_clash`). |
 | `ERR_OUT_OF_WORK` | `8` | Shared work/fuel allowance ran out. |
 | *(reserved)* | `9` | Internal use only; never returned by the ABI. |
 | `STATUS_PAUSED` | `10` | Compiled code paused at a work checkpoint. The runtime handles this itself, so your host never sees it. |
 | `STATUS_RAISED` | `11` | Compiled code raised an uncaught exception (value is in `Window.value`). |
 | `STATUS_YIELDED` | `12` | A coroutine yielded to the host via `co/yield` (value or `VALUES` in `Window.value`). |
 | `STATUS_HOST_YIELDED` | `13` | A host call yielded to the host via `HOST_YIELD` (value or `VALUES` in `Window.value`). |
-| `ERR_BUSY` | `14` | Compiled code is currently running, so `gc_collect*`, `gc_trim`, `gc_init`, or `gc_reset` cannot run yet. |
+| `ERR_BUSY` | `14` | Compiled code is currently running, so `gch_collect*`, `gch_trim`, `gch_init`, or `gch_reset` cannot run yet. |
 
 ---
 
@@ -94,7 +93,7 @@ Just like Lua's C API stack, the host holds temporary heap objects right on top 
 
 - **Inside a host call (`ragwort.host_call` / `ragwort.host/<name>`):**
   Keep your temporary values above the `sp` that compiled code left, and lower `sp` back before returning — except when returning `HOST_TAIL_CALL`, `HOST_YIELD`, or `HOST_CO_YIELD`, which intentionally leave their arguments/yielded values on the stack (see [Host Functions & Externals](host-functions-and-externals.md)).
-- **Across a run (`gc_run_*`):**
+- **Across a run (`gch_run_*`):**
   A new run pushes its own frames *above* whatever values your host already had on the stack. Continuations (`call/cc`) stop at the run's entry record, so Scheme code can never capture or overwrite your host values. When the run finishes, its frames are gone and your host values are right back on top.
 
 ### Optional Stack Optimizations
@@ -117,11 +116,11 @@ Root slots are a flat array of `u64` words stored outside the GC arena. Call `gc
 
 ### How to Use Root Slots
 
-- `gc_init(limit_bytes, initial_roots)` allocates `initial_roots` slots, all initialized to `()` (empty list).
+- `gch_init(limit_bytes, initial_roots)` allocates `initial_roots` slots, all initialized to `()` (empty list).
 - You read and write slots directly in linear memory — **no export call and no write barrier are needed**.
 - Every GC cycle (minor and major) scans every root slot, keeps its value alive, and automatically updates the slot if the object moves.
 - To release a rooted value, overwrite its slot with `()` (or another non-object constant).
-- Need more slots? Call `gc_grow_roots(min_len) -> i32`. It expands the array to at least `min_len` and at least `2 * old_len`, initializes new slots to `()`, and updates `RootWindow`. Because the backing array moves when it grows, **re-read `base` and `len` from `RootWindow`** afterwards. Growing costs 8 bytes per slot against the arena budget and 1 work unit per old slot.
+- Need more slots? Call `gch_grow_roots(min_len) -> i32`. It expands the array to at least `min_len` and at least `2 * old_len`, initializes new slots to `()`, and updates `RootWindow`. Because the backing array moves when it grows, **re-read `base` and `len` from `RootWindow`** afterwards. Growing costs 8 bytes per slot against the arena budget and 1 work unit per old slot.
 
 > **Special case — program vector root slots:** When your host links a compiled Scheme form and calls its `init(root_slot)` function, the runtime converts that specific root slot into a **weak** slot so unused code can be garbage-collected later. Never overwrite a form's root slot while it is live, and wait until the GC zeroes it (`0`) before reusing it. See [Freeing Dead Modules](loading-and-coroutines.md#4-freeing-dead-modules).
 
@@ -131,7 +130,7 @@ Root slots are a flat array of `u64` words stored outside the GC arena. Call `gc
 
 Because WebAssembly functions only accept numbers (not variable-length byte arrays), text and binary payloads move between the host and the runtime through a single reusable byte buffer called the **scratch buffer**.
 
-Call `gc_scratch_window()` to get the fixed address of the 8-byte `scratch` record (read-only for the host):
+Call `gch_scratch_window()` to get the fixed address of the 8-byte `scratch` record (read-only for the host):
 
 | Byte offset | Field | Type | Meaning |
 | --- | --- | --- | --- |
@@ -140,20 +139,20 @@ Call `gc_scratch_window()` to get the fixed address of the 8-byte `scratch` reco
 
 ### Sending Text or Bytes *To* the Runtime
 
-1. If your payload is larger than `scratch.len`, call `gc_scratch_reserve(needed_len) -> u32`.
-   - **Always check for `0`!** If the heap is out of memory, `gc_scratch_reserve` returns `0` (with `ERR_OUT_OF_MEMORY` in the last-error word). Writing to address `0` would corrupt the runtime's own memory.
+1. If your payload is larger than `scratch.len`, call `gch_scratch_reserve(needed_len) -> u32`.
+   - **Always check for `0`!** If the heap is out of memory, `gch_scratch_reserve` returns `0` (with `ERR_OUT_OF_MEMORY` in the last-error word). Writing to address `0` would corrupt the runtime's own memory.
    - Growing the scratch buffer may relocate it, so use the returned address (or re-read `scratch.base`).
 2. Copy your UTF-8 bytes into `memory[base .. base + byte_len]`.
 3. Call one of:
-   - `gc_string_from_scratch(len) -> u64` — creates a Ragwort string (validates UTF-8; spends `len` work units).
-   - `gc_intern_from_scratch(len) -> u64` — interns a Ragwort symbol (spends `len` work units).
-   - `gc_bytevector_from_scratch(len, immutable) -> u64` — creates a bytevector (immutable if `immutable != 0`).
+   - `gch_string_from_scratch(len) -> u64` — creates a Ragwort string (validates UTF-8; spends `len` work units).
+   - `gch_intern_from_scratch(len) -> u64` — interns a Ragwort symbol (spends `len` work units).
+   - `gch_bytevector_from_scratch(len, immutable) -> u64` — creates a bytevector (immutable if `immutable != 0`).
 
 *(Tip: Strings up to 7 UTF-8 bytes can be packed directly into a 64-bit inline string without touching the scratch buffer at all — see [Optional Direct-Memory Fast Paths](optional-fast-paths.md#3-creating-inline-values-without-calls).)*
 
 ### Reading Text *From* the Runtime
 
-1. Call `gc_string_to_scratch(s) -> i32` (for strings) or `gc_symbol_to_scratch(sym) -> i32` (for symbols).
+1. Call `gch_string_to_scratch(s) -> i32` (for strings) or `gch_symbol_to_scratch(sym) -> i32` (for symbols).
 2. If the return value `len` is non-negative, re-read `scratch.base` (the buffer may have grown) and copy `memory[base .. base + len]`. Both calls spend `len` work units.
 
 ### Batch Packing: Multiple Strings or Table Shapes in One Call

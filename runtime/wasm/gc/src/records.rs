@@ -109,7 +109,7 @@ struct Guard {
 }
 
 /// Records `base` as the funcref-table index of the support module's first function. The runtime writes records that
-/// return into the support functions, in the order of [`Support`]. Stays through `gc_init`.
+/// return into the support functions, in the order of [`Support`]. Stays through `gch_init`.
 pub fn set_support(base: u32) -> i32 {
     SUPPORT.set(Some(base));
     clear_error();
@@ -1656,7 +1656,7 @@ pub fn call_target(procedure: u64, count: u32) -> i32 {
 ///
 /// Negative results:
 /// - `-1`: continuation throw (`procedure` with `arguments`)
-/// - `-2`: refused fault (raise via `gc_raise_fault(-1)`)
+/// - `-2`: refused fault (raise via `gcc_raise_fault(-1)`)
 pub fn apply_target(procedure: u64, arguments: u64) -> i64 {
     with_arena_mut(-i64::from(crate::ERR_NOT_INITIALIZED), |rt| {
         rt.arena.mutate(|mc| {

@@ -27,7 +27,7 @@ use super::{
 };
 use crate::wasm::{Convention, RUNTIME_MODULE};
 
-/// The bit of a guard's `winders` word for `gc_add_guard` that opts out of tracebacks. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+/// The bit of a guard's `winders` word for `gcc_add_guard` that opts out of tracebacks. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 const QUIET_GUARD: u32 = 1 << 31;
 /// The bit that asks for the calls that led to a raise which the guard catches, whatever the raised value is.
 const TRACE_GUARD: u32 = 1 << 30;
@@ -664,7 +664,7 @@ fn guard_winders(function: &l5::Function<'_, '_>, guard: u32) -> Option<l5::Val>
     }
 }
 
-/// Returns the bits of a guard's `winders` word for `gc_add_guard` that say which calls to record. The handler asks for those of
+/// Returns the bits of a guard's `winders` word for `gcc_add_guard` that say which calls to record. The handler asks for those of
 /// every raised value with [`MachineOp::CaughtTrace`], which is gone if the handler cannot raise the value again.
 fn trace_bits(function: &l5::Function<'_, '_>, guard: &l5::Guard) -> u32 {
     let handler = &function.blocks[guard.handler.0 as usize];

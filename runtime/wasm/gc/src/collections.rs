@@ -55,32 +55,6 @@ pub fn cdr(pair: u64) -> u64 {
 // Vectors
 // ---------------------------------------------------------------------------
 
-pub fn make_vector(len: u32, fill: u64) -> u64 {
-    with_mutation_u64(|mc| {
-        room(mc, (len as usize).saturating_mul(8) + SMALL)?;
-        mc.spend_work(u64::from(len)).map_err(code)?;
-        let vec = Vectors::new(mc)
-            .make(len as usize, Value::from_bits(fill))
-            .map_err(code)?;
-        Ok(vec.value(mc))
-    })
-}
-
-pub fn vector_len(vec: u64) -> i32 {
-    with_mutation_i32(|mc| {
-        let vec = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
-        i32::try_from(vec.len(mc)).map_err(|_| ERR_OUT_OF_BOUNDS)
-    })
-}
-
-/// Returns item `index` of `vec`.
-pub fn vector_ref(vec: u64, index: u32) -> u64 {
-    with_mutation_u64(|mc| {
-        let vec = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;
-        vec.get(mc, index as usize).ok_or(ERR_OUT_OF_BOUNDS)
-    })
-}
-
 pub fn vector_set(vec: u64, index: u32, val: u64) -> i32 {
     with_mutation_i32(|mc| {
         let vec = AnyVector::of(Value::from_bits(vec)).ok_or(ERR_TYPE)?;

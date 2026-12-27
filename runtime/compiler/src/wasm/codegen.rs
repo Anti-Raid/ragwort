@@ -110,19 +110,19 @@ impl Extra {
 
     fn name(self) -> &'static str {
         match self {
-            Extra::MakeCaseClosure => "gc_make_case_closure",
-            Extra::ClosureSet => "gc_closure_set",
+            Extra::MakeCaseClosure => "gcc_make_case_closure",
+            Extra::ClosureSet => "gcc_closure_set",
             Extra::RootWindow => "gc_root_window",
-            Extra::SetWinders => "gc_set_winders",
-            Extra::Running => "gc_running",
+            Extra::SetWinders => "gcc_set_winders",
+            Extra::Running => "gcc_running",
             Extra::MakeCoroutine => "gc_make_coroutine",
             Extra::ErrorIrritants => "gc_error_irritants",
-            Extra::RaiseSite => "gc_raise_site",
-            Extra::AddSites => "gc_add_sites",
-            Extra::Debug => "gc_debug",
-            Extra::ErrorWho => "gc_error_who",
-            Extra::ErrorTraceback => "gc_error_traceback",
-            Extra::CaughtTrace => "gc_caught_trace",
+            Extra::RaiseSite => "gcc_raise_site",
+            Extra::AddSites => "gcc_add_sites",
+            Extra::Debug => "gcc_debug",
+            Extra::ErrorWho => "gcc_error_who",
+            Extra::ErrorTraceback => "gcc_error_traceback",
+            Extra::CaughtTrace => "gcc_caught_trace",
         }
     }
 
@@ -973,7 +973,7 @@ pub(super) fn raise_function(convention: Convention) -> Function {
     let convention = convention.with_scratch(4);
     let mut function = Function::new([(1, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]]);
     let mut code = function.instructions();
-    // The status is read first: every export call, `gc_raise_site` too, clears the last-error word.
+    // The status is read first: every export call, `gcc_raise_site` too, clears the last-error word.
     code.local_get(2).i64_const(READ_LAST_ERROR).i64_eq().if_(BlockType::Result(ValType::I32));
     convention.paths.last_error(&mut code);
     code.else_().local_get(2).i32_wrap_i64().end().local_set(status);
@@ -987,7 +987,7 @@ pub(super) fn raise_function(convention: Convention) -> Function {
 }
 
 /// Emits a raise of `fault` from a resume function, restoring `record` as `Window.frame` first if the continuation node
-/// is inside a guard so `gc_raise_fault` lands in that guard instead of skipping it.
+/// is inside a guard so `gcc_raise_fault` lands in that guard instead of skipping it.
 fn resume_raise(convention: Convention, code: &mut wasm_encoder::InstructionSink<'_>, guarded: bool, fault: Fault) {
     if guarded {
         let frame_memarg = MemArg {
@@ -1141,7 +1141,7 @@ fn receive_resume_function(convention: Convention) -> Function {
 }
 
 /// Shared continuation shim for tail `Request::Collect`: converts the producer's return value(s) to a list via
-/// `gc_values_list`, lowers `sp`, and returns that list to the caller's record.
+/// `gcc_values_list`, lowers `sp`, and returns that list to the caller's record.
 fn collect_tail_resume_function(convention: Convention) -> Function {
     let convention = convention.with_scratch(2);
     let list = 2 + Scratch::COUNT;

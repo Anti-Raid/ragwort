@@ -25,7 +25,7 @@ pub enum Arity {
 }
 
 impl Arity {
-    /// Returns the kind of this arity and its two numbers, as `gc_set_hosts` takes them.
+    /// Returns the kind of this arity and its two numbers, as `gch_set_hosts` takes them.
     fn parts(self) -> (u32, u32, u32) {
         match self {
             Arity::Exactly(count) => (HOST_ARITY_EXACTLY, count, 0),
@@ -317,7 +317,7 @@ impl HostFunctions {
         }
     }
 
-    /// Pushes the vector that `gc_set_hosts` takes, with all functions as one library.
+    /// Pushes the vector that `gch_set_hosts` takes, with all functions as one library.
     fn push_declarations(&self, host: &mut Host<'_>) -> Result<Slot, Fault> {
         let mut entries = Vec::with_capacity(self.all.len());
         for function in &self.all {

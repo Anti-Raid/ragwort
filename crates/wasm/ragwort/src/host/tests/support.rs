@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ragwort_wasm_engine::{Engine, EngineError};
-use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_NULL, VALUE_TRUE, VALUE_VOID};
+use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_TRUE, VALUE_VOID};
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::host::base::objects::{Pair, Vector};
@@ -266,26 +266,29 @@ impl Loader {
         host.root_word(procedure).expect("room")
     }
 
-    /// Calls `procedure` with the numbers `args` through `gc_call`. Returns whether it returned, and what it returned or raised.
+    /// Calls `procedure` with the numbers `args` in a coroutine of its own. Returns whether it returned, and its first result or what it raised.
     pub fn call(&mut self, procedure: &Root, args: &[i64], fuel: u64) -> Result<(bool, Root), Fault> {
         let mut host = self.runtime.host()?;
         host.set_fuel(fuel)?;
         let top = host.base().stack_top()?;
-        let mut list = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;
-        for arg in args.iter().rev() {
-            let arg = host.base_mut().push_args(&[fixnum(*arg)])?;
-            list = host.push_cons(arg, list)?;
+        let co = host.new_coroutine()?;
+        let procedure = host.push_root(procedure)?;
+        let mut slots = Vec::new();
+        for arg in args {
+            slots.push(host.base_mut().push_args(&[fixnum(*arg)])?);
         }
-        let procedure = host.read_root(procedure)?.word().bits();
-        let list = host.base().slot(list)?.word().bits();
+        let called = host.run_in_coroutine(&co, procedure, &slots)?;
+        // The call leaves nothing above the arguments on the stack.
+        assert_eq!(host.base().stack_top()?, procedure.above(args.len() as u32 + 1));
         host.base_mut().pop_to(top)?;
-        let pair = host.base_mut().call_value(Export::Call, &[procedure, list])?;
-        let pair = pair.view_cells::<Pair>()?.ok_or(Fault::Malformed)?;
-        let (returned, value) = (pair.head().word().bits() == VALUE_TRUE, pair.tail().word());
-        // The call leaves nothing on the stack.
-        assert_eq!(host.base().stack_top()?, top);
-        let value = host.base_mut().push_args(&[value])?;
-        Ok((returned, host.root_slot(value)?))
+        match called {
+            Resumed::Returned(values) => {
+                let values = host.push_root(&values)?;
+                Ok((true, host.read_list(values)?.swap_remove(0)))
+            }
+            Resumed::Raised(raised) => Ok((false, raised.value)),
+            Resumed::Yielded(_) | Resumed::HostYielded(_) => Err(Fault::Suspended),
+        }
     }
 }
 

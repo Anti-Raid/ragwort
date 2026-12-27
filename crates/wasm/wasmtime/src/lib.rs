@@ -266,7 +266,7 @@ impl Wasmtime {
     }
 
     /// Makes the engine with optional wasmtime fuel metering and epoch-based interruption. Both bound every call into Wasm,
-    /// including in-runtime compilation (`gc_load_module`).
+    /// including in-runtime compilation (`gch_load_module`).
     ///
     /// A wasmtime fuel or epoch trap aborts the active Wasm frame without unwinding runtime state, so an instance that traps
     /// inside an export should be discarded and replaced by a new one.
@@ -536,7 +536,7 @@ impl Engine for Wasmtime {
         let shared = Rc::new(RefCell::new(Linker::new(&self.engine)));
         let data = Data { callbacks, runtime: None, linker: Rc::clone(&shared), table: None, trapped: None, claims: Claims { memo: Arc::clone(&self.memo), held: Vec::new() } };
         let mut store = Store::new(&self.engine, data);
-        // Start with unlimited fuel and epoch deadline so instantiation and `gc_init` succeed;
+        // Start with unlimited fuel and epoch deadline so instantiation and `gch_init` succeed;
         // callers set tighter budgets per compile or run via `WasmtimeInstance`.
         let _ = store.set_fuel(u64::MAX);
         store.set_epoch_deadline(UNLIMITED_EPOCH);

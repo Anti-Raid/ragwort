@@ -38,7 +38,7 @@ Given a 64-bit value `bits` and an object description `L` from `layout.objects`:
 
 ## 2. Direct Memory Reads
 
-Where an export exists, reading memory directly returns the exact same answer without crossing the Wasm boundary. Some reads (like value kind, external fields, coroutine state, and list length) have no export and are always done this way.
+Where an export exists, reading memory directly returns the exact same answer without crossing the Wasm boundary. Most reads (like value kind, pairs, vector items, floats, external fields, and coroutine state) have no export and are always done this way.
 
 | What to read | How to read it from `bits` / linear `memory` | Equivalent export (if any) |
 | --- | --- | --- |
@@ -48,15 +48,15 @@ Where an export exists, reading memory directly returns the exact same answer wi
 | **External `kind` & `number`** | Header fields `external.kind` and `external.number` on an `external` object. | None |
 | **Coroutine state** | Field `wasm_coroutine.state` on a `wasm_coroutine` object (`coroutine_state.*`). | None |
 | **Closure details** | Fields `wasm_closure.func_idx` and `wasm_closure.arity`; upvalues are its variable items `0..count`. (`wasm_case_closure` stores upvalues the same way.) | None |
-| **Inline flonum (`f64`)** | Decode directly from `bits` using `flonum.*` constants (formula below). | `gc_as_flonum` |
-| **Boxed flonum (`f64`)** | Field `boxed_flonum.value` holds the raw IEEE-754 `f64` bits. | `gc_as_flonum` |
-| **Pair (`car` / `cdr`)** | Fields `pair.head` and `pair.tail`. | `gc_car`, `gc_cdr` |
+| **Inline flonum (`f64`)** | Decode directly from `bits` using `flonum.*` constants (formula below). | None |
+| **Boxed flonum (`f64`)** | Field `boxed_flonum.value` holds the raw IEEE-754 `f64` bits. | None |
+| **Pair (`car` / `cdr`)** | Fields `pair.head` and `pair.tail`. | None |
 | **Proper list length** | Header field `pair.length` of the first pair (`0` if the list is improper / doesn't end in `()`). | None |
-| **Vector length & item** | On `vector` or `immutable_vector`: header item count is the length; item `i` is element `i`. | `gc_vector_len`, `gc_vector_ref` |
-| **Inline string (<= 7 B)** | Tag is `inline_string_tag`; byte length is `(bits >> inline_string.len_shift) & 0xF`; UTF-8 bytes start at `inline_string.bytes_shift` (little-endian). | `gc_string_len`, `gc_string_byte_len`, `gc_string_to_scratch` |
+| **Vector length & item** | On `vector` or `immutable_vector`: header item count is the length; item `i` is element `i`. | None |
+| **Inline string (<= 7 B)** | Tag is `inline_string_tag`; byte length is `(bits >> inline_string.len_shift) & 0xF`; UTF-8 bytes start at `inline_string.bytes_shift` (little-endian). | `gch_string_len`, `gch_string_byte_len`, `gch_string_to_scratch` |
 | **Flat string (<= 512 B)** | Field `flat_string.chars`: low `flat_string.chars_bits` bits = Unicode char count; 3 bits at `flat_string.unused_shift` = trailing unused bytes in the last 64-bit item. UTF-8 bytes are the first `8 * item_count - unused` bytes of its items array. | Same as above |
-| **Counted string view** | On `extern_string`: if low `extern_string.counted_bits` of `extern_string.hash` are non-zero, char count is `(that value - 1)`. Field `extern_string.range` is `(start << 32) \| byte_len`. *(Its backing text lives outside the arena; use `gc_string_to_scratch` to copy bytes.)* | `gc_string_len`, `gc_string_byte_len` |
-| **Table lookup (hinted)** | Use a 24-byte hint cell from `gc_hint_cells(count)` and check `table_reads` at `gc_hint_epoch_addr()` (same algorithm as compiled code; fall back to `gc_table_get_hinted` on miss). See [Inline Table Reads](../internal/layout-barriers-and-inline.md#4-inline-table-reads-and-writes). | `gc_table_get` |
+| **Counted string view** | On `extern_string`: if low `extern_string.counted_bits` of `extern_string.hash` are non-zero, char count is `(that value - 1)`. Field `extern_string.range` is `(start << 32) \| byte_len`. *(Its backing text lives outside the arena; use `gch_string_to_scratch` to copy bytes.)* | `gch_string_len`, `gch_string_byte_len` |
+| **Table lookup (hinted)** | Use a 24-byte hint cell from `gc_hint_cells(count)` and check `table_reads` at `gc_hint_epoch_addr()` (same algorithm as compiled code; fall back to `gc_table_get_hinted` on miss). See [Inline Table Reads](../internal/layout-barriers-and-inline.md#4-inline-table-reads-and-writes). | `gch_table_get` |
 
 ### Decoding a Value's Kind (6 Steps)
 
@@ -83,7 +83,7 @@ bits = inline_string_tag
      | (utf8_bytes_as_little_endian_u64 << inline_string.bytes_shift)
 ```
 
-Leave all unused high bytes as `0`. For strings longer than 7 bytes, use `gc_string_from_scratch` or `gch_strings_from_scratch` (the runtime deduplicates strings up to 512 bytes in the arena and stores longer strings outside the arena).
+Leave all unused high bytes as `0`. For strings longer than 7 bytes, use `gch_string_from_scratch` or `gch_strings_from_scratch` (the runtime deduplicates strings up to 512 bytes in the arena and stores longer strings outside the arena).
 
 ### Inline Flonums (`f64`)
 
@@ -95,13 +95,13 @@ Most `f64` values fit directly inside a 64-bit `Value` without allocating a `box
 - **Encoding** an `f64` with raw bits `d`:
   - If `d` matches a special double `flonum.special.<n>`: result is `base + n * step`.
   - Else if `((d >> (64 - r)) & 3) == 2 - ((d >> (63 - r)) & 1)`: let `w = rotl(d, r) | flonum_mask`. If `(w - base) > last`, `w` is the inline flonum!
-  - In all other cases (out-of-range exponents or collision with special slots): call `gc_flonum(f)`.
+  - In all other cases (out-of-range exponents or collision with special slots): call `gch_flonum(f)`.
 
 ---
 
 ## 4. Inline Bump-Pointer Allocation (Advanced)
 
-Instead of calling `gc_cons`, `gc_make_box`, `gch_vector`, `gc_make_external`, or `gch_shaped_table`, a host can allocate five small object types directly inside the nursery bump window:
+Instead of calling `gc_cons`, `gc_make_box`, `gch_vector`, `gch_make_external`, or `gch_shaped_table`, a host can allocate five small object types directly inside the nursery bump window:
 
 - `Pair`
 - `Box`
@@ -116,7 +116,7 @@ You may allocate inline **only** when both conditions hold:
 2. In the 12-byte `alloc` window at `gc_alloc_window()` (three little-endian `u32`s: `cursor`, `end`, `young`):
    `cursor + size <= end`, where `size = 1 + num_fields + num_items` (in 64-bit words).
 
-If either check fails, simply fall back to the normal runtime export (`gc_cons`, `gc_make_box`, `gch_vector`, `gc_make_external`, or `gch_shaped_table`).
+If either check fails, simply fall back to the normal runtime export (`gc_cons`, `gc_make_box`, `gch_vector`, `gch_make_external`, or `gch_shaped_table`).
 
 ### Steps
 
@@ -135,4 +135,4 @@ If either check fails, simply fall back to the normal runtime export (`gc_cons`,
      - Variable items `0..count` = the values, in the shape's exact key order.
 5. Return the tagged reference: `(at << INDEX_SHIFT) | (type_num << TYPE_SHIFT) | OBJECT_TAG`.
 
-*(Note: `gc_init` pre-registers the type descriptors for all inline-allocatable types, so the GC can trace them even before the runtime has ever allocated one itself.)*
+*(Note: `gch_init` pre-registers the type descriptors for all inline-allocatable types, so the GC can trace them even before the runtime has ever allocated one itself.)*

@@ -117,7 +117,7 @@ fn entry_of<'gc>(mc: &Mutation<'gc>, index: u32) -> Option<Value<'gc>> {
 }
 
 /// Returns the program vector of the form whose code `procedure` runs, if it is a closure of compiled code that a form
-/// registered (`gc_add_sites`). The in-runtime compile finds the constants of an imported procedure's inline template there.
+/// registered (`gcc_add_sites`). The in-runtime compile finds the constants of an imported procedure's inline template there.
 pub(crate) fn program_of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
     let index = if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
         closure.func_idx(mc)

@@ -105,14 +105,14 @@ fn wants_lite() -> bool {
     OPTIONS.with(|record| record.flags.get() & ragwort_wasm_layout::COMPILER_OPTIONS_LITE != 0)
 }
 
-/// Returns the byte address of the compiler options record, which `gc_init` fills with the defaults and the host may write
+/// Returns the byte address of the compiler options record, which `gch_init` fills with the defaults and the host may write
 /// before each load. It is a static, so its address never changes. See `docs/wasm-abi/compiled-programs-and-loading.md`, section
 /// 4.20.
 pub fn compiler_options_addr() -> u32 {
     OPTIONS.with(|record| record.passes.as_ptr() as usize as u32)
 }
 
-/// Writes the default compiler options into the record, for `gc_init`.
+/// Writes the default compiler options into the record, for `gch_init`.
 pub(crate) fn reset_compiler_options() {
     OPTIONS.with(OptionsRecord::reset);
 }

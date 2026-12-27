@@ -224,7 +224,7 @@ impl BaseHost<'_> {
     /// Pushes a new external with the number `number`, of the host's kind `kind`, and returns its slot. May collect.
     ///
     /// The number is an index if `kind` has the bit `EXTERNAL_INDEXED`: the caller must have made room for its bit with
-    /// `gc_grow_external_marks`.
+    /// `gch_grow_external_marks`.
     pub fn push_external(&mut self, kind: u32, number: u32) -> Result<Slot, Fault> {
         let mut stack = self.stack()?;
         if let Some(made) = stack.push_object::<objects::External>([kind, number], &[], &[])? {

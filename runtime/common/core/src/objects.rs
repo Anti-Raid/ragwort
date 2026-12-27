@@ -47,7 +47,7 @@ pub struct Printer {
     printer: Frozen<&'static crate::printer::PrinterDef>,
 }
 
-/// An exception condition object: `failure` classifies the error type and names the operation that raised it, while `message` and `irritants` hold the error message and detail values passed to `error`. For a fault raised by the VM, `message` is void and `irritants` holds the values the failed operation was given. `trace` is `#f` until the condition is first raised, and then holds the call trace recorded by the back end. `gc_make_error_object` can give a condition calls of its own: until the first raise, `trace` is then their list (see [`Entry::of_calls`](crate::report::Entry::of_calls)).
+/// An exception condition object: `failure` classifies the error type and names the operation that raised it, while `message` and `irritants` hold the error message and detail values passed to `error`. For a fault raised by the VM, `message` is void and `irritants` holds the values the failed operation was given. `trace` is `#f` until the condition is first raised, and then holds the call trace recorded by the back end. `gch_make_error_object` can give a condition calls of its own: until the first raise, `trace` is then their list (see [`Entry::of_calls`](crate::report::Entry::of_calls)).
 #[derive(Object)]
 pub struct Condition {
     failure: Frozen<crate::failure::Failure>,

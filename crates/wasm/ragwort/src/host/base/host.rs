@@ -125,7 +125,7 @@ impl RootSlot {
     }
 }
 
-/// Fixed linear-memory addresses cached once per runtime instance after `gc_init`.
+/// Fixed linear-memory addresses cached once per runtime instance after `gch_init`.
 #[derive(Clone, Copy, Debug)]
 pub struct Addresses {
     pub stack_window: u32,
@@ -142,7 +142,7 @@ pub struct Addresses {
 }
 
 impl Addresses {
-    /// Queries the runtime for its fixed linear-memory addresses. Must be called after `gc_init`.
+    /// Queries the runtime for its fixed linear-memory addresses. Must be called after `gch_init`.
     pub fn read(access: &mut dyn Access) -> Result<Self, Fault> {
         Ok(Self {
             stack_window: Self::ask(access, Export::StackWindow)?,

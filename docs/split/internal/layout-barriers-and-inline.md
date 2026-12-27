@@ -45,7 +45,7 @@ Whenever compiled code **mutates a field or slot** inside an existing heap objec
 1. **Old-to-young pointer:** If an old object is modified to point to a brand-new young object, a minor GC (which only scans the nursery) wouldn't know about that pointer unless the modified region ("card") is flagged dirty.
 2. **Incremental marking:** If a major GC is currently in the middle of marking (`marking_flag == 1`), storing an unmarked object into an already-marked object could cause the GC to miss it and free it prematurely!
 
-The **write barrier** handles both cases. After storing `value` into word `owner_index + slot_offset` of `owner`, compiled code either calls `gc_write_barrier(owner, slot_offset, value)` or proves it is safe to skip.
+The **write barrier** handles both cases. After storing `value` into word `owner_index + slot_offset` of `owner`, compiled code either calls `gcc_write_barrier(owner, slot_offset, value)` or proves it is safe to skip.
 
 ### Exact Fast-Path Rules
 
@@ -58,12 +58,12 @@ Using constants from `ragwort_wasm_layout` (`PAGE`, `RECORD_WORDS`, `MARKS_OFFSE
 - **Slot's card bit:** bit `(slot % PAGE) >> CARD_SHIFT` of `u64` word `CARDS_OFFSET` in page `slot / PAGE`.
 - **Marking flag:** `u64` at `gc_marking_addr()` (`1` while major GC is marking, `0` otherwise).
 
-**Compiled code may skip calling `gc_write_barrier` if ANY of these hold:**
+**Compiled code may skip calling `gcc_write_barrier` if ANY of these hold:**
 1. `value` is not a heap object (`(value & TAG_MASK) != OBJECT_TAG`).
 2. `owner`'s mark bit is **`0`** (the owner is young/unmarked, so the collector will trace it anyway).
 3. `marking_flag == 0` **and** `slot`'s card bit is already **`1`**.
 
-Otherwise, it calls `gc_write_barrier(owner, slot_offset, value)`, which sets the card bit and (if marking) marks `value`.
+Otherwise, it calls `gcc_write_barrier(owner, slot_offset, value)`, which sets the card bit and (if marking) marks `value`.
 
 ---
 
@@ -89,12 +89,12 @@ Allowed only when:
 
 **Type-specific requirements & fallbacks:**
 - **`Pair`:** Compute header field `pair.length` (`1` if `tail == ()`, `tail.length + 1` if `tail` is a pair with `length != 0`, else `0`). Fallback: `gc_cons`.
-- **`Struct`:** Inline only if the type argument is a `StructType` whose `struct_type.fields` matches the provided field count; store `(type_bits >> INDEX_SHIFT) & INDEX_MASK` in `struct.kind`. Fallback: `gc_i_make-struct` (which also handles error raising).
+- **`Struct`:** Inline only if the type argument is a `StructType` whose `struct_type.fields` matches the provided field count; store `(type_bits >> INDEX_SHIFT) & INDEX_MASK` in `struct.kind`. Fallback: `gci_make-struct` (which also handles error raising).
 - **`TableRecord`:** `table_record.shape` = shape word index, `table_record.own = 0`, header `table_record.live` = key count, items = values in key order. Fallback: `gch_shaped_table`.
-- **`External`:** Also set its bit in `external_marks` if `kind & external.indexed != 0`. Fallback: `gc_make_external`.
-- Other fallbacks: `gc_make_box`, `gc_make_winder`, `gc_make_closure`, `gc_i_vector` (or `gch_vector` for hosts).
+- **`External`:** Also set its bit in `external_marks` if `kind & external.indexed != 0`. Fallback: `gch_make_external`.
+- Other fallbacks: `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector` (or `gch_vector` for hosts).
 
-*(Because inline bump allocations bypass the runtime, an allocating export that later discovers the GC pacing threshold was crossed sets `Window.pause_at = pause_now` so the next fuel check pauses for `gc_maybe_collect`.)*
+*(Because inline bump allocations bypass the runtime, an allocating export that later discovers the GC pacing threshold was crossed sets `Window.pause_at = pause_now` so the next fuel check pauses for `gch_maybe_collect`.)*
 
 ---
 
@@ -113,7 +113,7 @@ Each constant-key `table-ref` site gets its own 24-byte **hint cell** allocated 
 | `+16` | `HINT_CELL_POSITION` | `u32` | Slot index of value, or `HINT_ABSENT` (`u32::MAX`) if absent from that shape. |
 
 Because hint cells live outside the arena, the GC does not trace them. Instead, the runtime maintains a 16-byte `table_reads` record at `gc_hint_epoch_addr()` holding `(epoch << HINT_EPOCH_SHIFT)` and the arena's `seed`:
-- `epoch` starts at `1` (so freshly zeroed cells never match) and increments whenever a collection moves objects or frees a `Shape` or `Symbol` (and on `gc_init`/`gc_reset`). On `u32::MAX` wraparound, all cells are zeroed and `epoch` resets to `1`.
+- `epoch` starts at `1` (so freshly zeroed cells never match) and increments whenever a collection moves objects or frees a `Shape` or `Symbol` (and on `gch_init`/`gch_reset`). On `u32::MAX` wraparound, all cells are zeroed and `epoch` resets to `1`.
 - The runtime only caches keys that are immediates or interned symbols (never ephemeral heap objects).
 
 **Inline read check:**
@@ -184,7 +184,7 @@ Strings longer than 512 bytes live outside the arena (only their cached length i
 
 ### Other Inline Operations
 
-Beyond `+`, `-`, comparisons, `eq?`, `car`, `cdr`, `not`, and `null?`, compiled code also handles these inline (falling back to `gc_i_<name>` on slow cases):
+Beyond `+`, `-`, comparisons, `eq?`, `car`, `cdr`, `not`, and `null?`, compiled code also handles these inline (falling back to `gci_<name>` on slow cases):
 - **`*`** on two fixnums that each fit in 32 bits with a fixnum product;
 - **Flonum arithmetic/comparisons** via shared flonum helpers (handling inline flonums and mixed fixnum+flonum operands);
 - **`vector-ref`, `vector-set!`, `vector-length`** on vectors with in-bounds fixnum indices (`vector-set!` checks mutability and runs the write barrier);
