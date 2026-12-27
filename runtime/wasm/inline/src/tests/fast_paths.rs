@@ -1791,10 +1791,9 @@ fn check_filled_cell(mut linked: Linked, sharing: bool) {
     assert_eq!(linked.read_calls(Probe::TableRef, tables[0], a, 1 << 1), !sharing);
     linked.check_read(Probe::TableRef, tables[2], b);
     assert!(linked.read_calls(Probe::TableRef, tables[2], b, ERROR_SENTINEL));
-    // A miss leaves the cell as it was.
-    let before = linked.cell_shape(Probe::TableRef);
+    // An absent key fills the cell with the shape that lacks it.
     linked.check_read(Probe::TableRef, tables[0], d);
-    assert_eq!(linked.cell_shape(Probe::TableRef), before);
+    assert_eq!(linked.cell_shape(Probe::TableRef) as u32 as u64, linked.shape_word_of(tables[0]));
 }
 
 #[test]
