@@ -217,6 +217,8 @@ exports! {
     fn gch_table_get(table: value, key: value) -> value = crate::collections::table_get;
     fn gc_table_get_hinted(table: value, key: value, cell: u32) -> value = crate::hints::table_get_hinted;
     fn gc_table_set_hinted(cell: u32) -> value = crate::hints::table_set_hinted;
+    fn gcc_dot_ref_hinted(cell: u32) -> value = crate::hints::dot_ref_hinted;
+    fn gcc_dot_set_hinted(cell: u32) -> value = crate::hints::dot_set_hinted;
     fn gch_table_has(table: value, key: value) -> i32 = crate::collections::table_has;
     fn gch_table_set(table: value, key: value, val: value) -> i32 = crate::collections::table_set;
     fn gch_table_delete(table: value, key: value) -> i32 = crate::collections::table_delete;

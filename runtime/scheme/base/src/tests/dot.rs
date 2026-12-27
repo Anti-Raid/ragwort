@@ -41,13 +41,11 @@ fn a_dot_takes_identifiers_as_names() {
 fn private_fields_are_read_only_in_their_module() {
     assert_eq!(eval("(struct user (name (token #:private))) (rg/dot (user \"ann\" \"secret\") token)"), "\"secret\"");
     let mut arena = arena();
-    let lib = "(provide (struct-out user) (struct-out admin) (struct-out robot) make-user make-admin make-robot peek)
+    let lib = "(provide (struct-out user) (struct-out admin) make-user make-admin peek)
                (struct user (name (token #:private #:mutable)))
                (struct admin user ((level #:private)))
-               (struct robot user (token))
                (define (make-user name) (user name \"secret\"))
                (define (make-admin name) (admin name \"secret\" 9))
-               (define (make-robot name) (robot name \"secret\" \"public\"))
                (define (peek u) (list (rg/dot u token)))";
     module_in(&mut arena, "lib", lib).unwrap().unwrap();
     let mut eval = |text: &str| module_in(&mut arena, "main", text).unwrap();
@@ -57,8 +55,18 @@ fn private_fields_are_read_only_in_their_module() {
     // The module's own procedures still read the field.
     assert_eq!(eval("(require lib) (peek (make-user \"ann\"))"), Ok("(\"secret\")".into()));
     assert_eq!(eval("(require lib) (rg/dot (make-admin \"ann\") level)"), Err(Fault::NoField));
-    // A field of a subtype with the name of a private field of its supertype is found instead of it.
-    assert_eq!(eval("(require lib) (rg/dot (make-robot \"ann\") token)"), Ok("\"public\"".into()));
+}
+
+#[test]
+fn a_subtype_cannot_declare_a_field_of_its_supertypes() {
+    assert_eq!(error("(struct a (x)) (struct b a (y x))"), (ExpandErrorKind::InheritedField, "x"));
+    assert_eq!(error("(struct a (x)) (struct b a (y)) (struct c b (z (x #:mutable)))"), (ExpandErrorKind::InheritedField, "x"));
+    assert_eq!(error("(struct a ((x #:private))) (struct b a (x))"), (ExpandErrorKind::InheritedField, "x"));
+    assert_eq!(eval("(struct a (x)) (struct b a (y)) (struct c a (y)) (list (rg/dot (b 1 2) y) (rg/dot (c 1 3) y))"), "(2 3)");
+    let mut arena = arena();
+    module_in(&mut arena, "lib", "(provide (struct-out a)) (struct a (x y))").unwrap().unwrap();
+    let refused = module_in(&mut arena, "main", "(require lib) (struct b a (y))");
+    assert!(matches!(refused, Err(Error::Expand(ExpandError { kind: ExpandErrorKind::InheritedField, .. }))), "{refused:?}");
 }
 
 #[test]
@@ -145,8 +153,8 @@ fn patterns_outside_the_module_skip_private_fields() {
 
 #[test]
 fn a_dot_on_a_known_type_reads_the_same_field() {
-    // A test for a type that can have subtypes does not fix the field: a subtype's own `x` is read.
-    assert_eq!(eval("(struct a (x)) (struct b a (x)) (define (f v) (if (a? v) v.x 0)) (list (f (a 1)) (f (b 1 2)))"), "(1 2)");
+    // A test for a type that can have subtypes does not fix the type.
+    assert_eq!(eval("(struct a (x)) (struct b a (y)) (define (f v) (if (a? v) v.x 0)) (list (f (a 1)) (f (b 1 2)))"), "(1 1)");
     assert_eq!(eval("(struct s (x) #:sealed) (define (f v) (if (s? v) v.x 0)) (list (f (s 3)) (f 4))"), "(3 0)");
     assert_eq!(eval("(struct p (x (y #:mutable))) (define (f a b) (let ((v (p a b))) (set! v.y (+ v.x v.y)) v.y)) (f 1 2)"), "3");
     let mut arena = arena();

@@ -111,6 +111,7 @@ Each constant-key `table-ref` site gets its own 24-byte **hint cell** allocated 
 | `+0` | `HINT_CELL_KEY` | `u64` | Cached key bits. |
 | `+8` | `HINT_CELL_SHAPE` | `u64` | `(epoch << HINT_EPOCH_SHIFT) \| shape_word_index` (`0` for unshaped tables). |
 | `+16` | `HINT_CELL_POSITION` | `u32` | Slot index of value, or `HINT_ABSENT` (`u32::MAX`) if absent from that shape. |
+| `+20` | `HINT_CELL_DEPTH` | `u32` | Only for a field of a struct: how many ancestors the type that declares the field has. |
 
 Because hint cells live outside the arena, the GC does not trace them. Instead, the runtime maintains a 16-byte `table_reads` record at `gc_hint_epoch_addr()` holding `(epoch << HINT_EPOCH_SHIFT)` and the arena's `seed`:
 - `epoch` starts at `1` (so freshly zeroed cells never match) and increments whenever a collection moves objects or frees a `Shape` or `Symbol` (and on `gch_init`/`gch_reset`). On `u32::MAX` wraparound, all cells are zeroed and `epoch` resets to `1`.
@@ -139,7 +140,12 @@ Constant-key `table-set!` sites also get a hint cell, populated **only** by `gc_
 
 Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. Inserting a new key leaves the cell unchanged, and existing cells for another shape are only overwritten occasionally to avoid thrashing.
 
-**Dots:** `t.x` and `(set! t.x v)` use the same checks and a cell of their own when the object is a table. An absent key reads as `#nil`. Structs, and any access that fails, go to `gci_dot-ref` / `gci_dot-set!`.
+**Dots:** `v.x` and `(set! v.x new)` have a cell of their own, which works for tables and for structs:
+
+- **Table:** the same checks as above. An absent key reads as `#nil`.
+- **Struct:** `cell.key == name`, and `cell.shape` is the `struct_type.number` of the type that declares the field. That can be the struct's own type, or its ancestor at `items[cell.depth]` of its type. The field is then item `position` of the struct: a field has the same position in every subtype, and a subtype can't declare the name again. Every struct type has its own number, which is never used again, so these cells stay valid through collections. Numbers are below `2^32` and an epoch is never `0`, so a type can't be mistaken for a table shape.
+
+Anything else goes to `gcc_dot_ref_hinted(cell)` / `gcc_dot_set_hinted(cell)`. They find the field, check that this module may use it, and fill the cell. A private field that the module can't see never gets into a cell, and neither does a write to an immutable field or one with a predicate.
 
 ### C. Computed / Dynamic Keys
 
@@ -183,6 +189,15 @@ Strings longer than 512 bytes live outside the arena (only their cached length i
 - **`string-cursor-after`:** Advances the cursor's byte offset by the UTF-8 character width without decoding.
 
 **Cursor bit layout:** `cursor_tag` in low bits, byte offset in `cursor.offset_shift .. cursor.text_shift`, and 32-bit text hash above `cursor.text_shift`. A `flat_string` caches its text hash at `flat_string.hash_shift` inside `flat_string.chars` (`0` if unhashed). Cursor fast paths verify matching hashes and in-bounds offsets; anything else falls back to the intrinsic.
+
+### Struct Fields
+
+- **`struct-ref` (accessors such as `point-x`):** The struct's type must be the accessor's type, or list it as an ancestor. A type's items are its ancestors, outermost first, so only one item has to be compared: the one at the position `item_count(accessor_type)`. The field is then item `field_index` of the struct.
+- **`struct-field` / `struct-fixed-field`:** The compiler already knows the type here, for example in a `match`. The code only checks that the value is a `Struct` with that many fields.
+
+- **`struct-set!` (mutators such as `set-point-x!`):** The same type check as `struct-ref`, then a store and the write barrier. It doesn't check that the field is mutable: only the compiler makes this operation, and only for mutable fields.
+
+Anything else goes to the intrinsic, which raises the error.
 
 ### Other Inline Operations
 

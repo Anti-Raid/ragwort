@@ -312,7 +312,7 @@ fn probe_module(sharing: bool) -> Vec<u8> {
     if sharing {
         others.extend(PROBE_HELPERS);
     }
-    others.extend([Helper::TableWrite, Helper::TableSet(4)]);
+    others.extend([Helper::TableWrite, Helper::Hinted(Import::TableSetHinted, 4)]);
     others.extend(EXPORTED_HELPERS.iter().map(|(helper, _)| *helper));
     for (position, helper) in (1 + (Probe::ALL.len() + SHARED.len()) as u32..).zip(others) {
         types.ty().function(vec![ValType::I64; helper.params()], [ValType::I64]);
@@ -324,7 +324,7 @@ fn probe_module(sharing: bool) -> Vec<u8> {
         if helper == Helper::TableWrite {
             exports.export("table_write", ExportKind::Func, first_function + position);
         }
-        if helper == Helper::TableSet(4) {
+        if helper == Helper::Hinted(Import::TableSetHinted, 4) {
             exports.export("table_set_keeping_one", ExportKind::Func, first_function + position);
         }
         for (exported, name) in EXPORTED_HELPERS {
@@ -340,7 +340,12 @@ fn probe_module(sharing: bool) -> Vec<u8> {
 }
 
 /// The helpers that the test module exports, whose parameters are all values.
-const EXPORTED_HELPERS: [(Helper, &str); 6] = [
+const EXPORTED_HELPERS: [(Helper, &str); 11] = [
+    (Helper::DotRead, "dot_read"),
+    (Helper::DotWrite, "dot_write"),
+    (Helper::StructRef, "struct_ref"),
+    (Helper::StructField, "struct_field"),
+    (Helper::StructSet, "struct_set"),
     (Helper::KeyedRead, "keyed_read"),
     (Helper::KeyedWrite, "keyed_write"),
     (Helper::TableLength, "table_length"),
@@ -2398,4 +2403,146 @@ fn inline_vectors_cross_holes() {
         at = linked.vector_ref(at, 1);
     }
     assert_eq!(at as u64, Value::NULL.to_bits());
+}
+
+/// The fields of each struct hold 10, 20, 30 and so on.
+#[test]
+fn a_struct_field_is_read_for_the_type_and_its_ancestors() {
+    let mut linked = Linked::new();
+    // Three types in a line, and one of its own with as many fields as the last of them.
+    let kinds: [u64; 4] = linked.struct_types("(struct a (x)) (struct b a (y)) (struct c b (z)) (struct d (x y z))");
+    let counts = [1, 2, 3, 3];
+    let mut structs = Vec::new();
+    for (kind, count) in kinds.iter().zip(counts) {
+        structs.push(linked.instance_of(*kind, count));
+    }
+    for (own, made) in structs.iter().enumerate() {
+        for (from, kind) in kinds.iter().enumerate() {
+            let read = linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (*made as i64, *kind as i64, fixnum(0) as i64)) as u64;
+            let derives = own == from || (own < 3 && from < own);
+            let expected = if derives {
+                fixnum(10)
+            } else {
+                BROKEN
+            };
+            assert_eq!(read, expected, "a struct of type {own} for type {from}");
+        }
+        for field in 0..i64::from(counts[own]) {
+            let (index, held) = (fixnum(field) as i64, fixnum(10 * (field + 1)));
+            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (*made as i64, kinds[own] as i64, index)) as u64, held);
+            assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (*made as i64, index)) as u64, held);
+        }
+        for index in [fixnum(i64::from(counts[own])), fixnum(-1), Value::TRUE.to_bits()] {
+            assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (*made as i64, index as i64)) as u64, BROKEN);
+        }
+    }
+    let vector = linked.make_vector(3, fixnum(5) as i64);
+    for other in [fixnum(1), Value::NULL.to_bits(), vector as u64, kinds[0]] {
+        assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (other as i64, kinds[0] as i64, 0)) as u64, BROKEN);
+        assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (other as i64, 0)) as u64, BROKEN);
+    }
+    for other in [fixnum(1), Value::NULL.to_bits(), vector as u64, structs[0]] {
+        assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (structs[0] as i64, other as i64, 0)) as u64, BROKEN);
+    }
+}
+
+/// Each write goes to an old struct, so only the write barrier keeps the new pair alive in a minor collection.
+#[test]
+fn a_struct_field_is_written_for_the_type_and_its_ancestors() {
+    let mut linked = Linked::new();
+    let kinds: [u64; 3] = linked.struct_types("(struct a ((x #:mutable))) (struct b a ((y #:mutable))) (struct d ((x #:mutable) (y #:mutable)))");
+    let made = linked.instance_of(kinds[1], 2);
+    linked.set_root(0, made);
+    linked.collect("gch_collect", None);
+    let held = linked.root(3);
+    // The collection may have moved the types.
+    let (mut types, mut rest) = (Vec::new(), held);
+    while rest != Value::NULL.to_bits() {
+        types.push(linked.intrinsic("car", &[rest]));
+        rest = linked.runtime_value::<i64>("gcc_cdr", rest as i64) as u64;
+    }
+    for (kind, field) in [(types[1], 0), (types[1], 1), (types[0], 0)] {
+        let pair = linked.cons(fixnum(field), fixnum(8));
+        let watch = linked.intrinsic("make-weak", &[pair]);
+        linked.set_root(1, watch);
+        let made = linked.root(0) as i64;
+        let written = linked.probe_call::<(i64, i64, i64, i64), i64>("struct_set", (made, kind as i64, fixnum(field) as i64, pair as i64));
+        assert_eq!(written as u64, Value::VOID.to_bits());
+        linked.collect("gch_collect_minor", None);
+        let watch = linked.root(1);
+        assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair, "field {field}: the stored pair was collected");
+        assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (made, fixnum(field) as i64)) as u64, pair);
+    }
+    let made = linked.root(0) as i64;
+    let before = linked.probe_call::<(i64, i64), i64>("struct_field", (made, 0));
+    for (object, kind, field) in [(made, types[2], 0), (made, types[1], 2), (fixnum(1) as i64, types[1], 0), (made, fixnum(1), 0)] {
+        let refused = linked.probe_call::<(i64, i64, i64, i64), i64>("struct_set", (object, kind as i64, fixnum(field) as i64, 2));
+        assert_eq!(refused as u64, BROKEN);
+    }
+    assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (made, 0)), before);
+}
+
+/// The cells are filled here, not by the runtime, so a read that misses its cell shows as `BROKEN`.
+#[test]
+fn one_cell_of_a_dot_serves_a_type_and_its_subtypes() {
+    let mut linked = Linked::new();
+    let kinds: [u64; 5] = linked.struct_types("(struct a (x)) (struct b a (y)) (struct c b (z)) (struct d (x)) (struct e d (y))");
+    let counts = [1, 2, 3, 1, 2];
+    let mut structs = Vec::new();
+    for (kind, count) in kinds.iter().zip(counts) {
+        structs.push(linked.instance_of(*kind, count));
+    }
+    let cell = linked.cells();
+    // The type that declares the field, the field's position, and the types whose instances have it.
+    for (field, declaring, depth, having) in [("x", 0, 0u32, vec![0, 1, 2]), ("y", 1, 1, vec![1, 2]), ("z", 2, 2, vec![2]), ("x", 3, 0, vec![3, 4]), ("y", 4, 1, vec![4])] {
+        let name = linked.symbol(field);
+        let number = linked.object_word(kinds[declaring], STRUCT_TYPE.field_offset(STRUCT_TYPE_NUMBER));
+        let place = u64::from(depth) | u64::from(depth) << 32;
+        for (offset, word) in [(HINT_CELL_KEY, name), (HINT_CELL_SHAPE, number), (HINT_CELL_POSITION, place)] {
+            linked.memory.write(&mut linked.store, cell + offset as usize, &word.to_le_bytes()).expect("the cell");
+        }
+        for (own, made) in structs.iter().enumerate() {
+            let held = fixnum(10 * (i64::from(depth) + 1));
+            let (read_before, written, changed) = if having.contains(&own) {
+                (held, Value::VOID.to_bits(), fixnum(7))
+            } else {
+                (BROKEN, BROKEN, BROKEN)
+            };
+            let (object, name, cell) = (*made as i64, name as i64, cell as i64);
+            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("dot_read", (object, name, cell)) as u64, read_before, "{field} of {declaring} in {own}");
+            assert_eq!(linked.probe_call::<(i64, i64, i64, i64), i64>("dot_write", (object, name, fixnum(7) as i64, cell)) as u64, written);
+            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("dot_read", (object, name, cell)) as u64, changed);
+            if having.contains(&own) {
+                linked.probe_call::<(i64, i64, i64, i64), i64>("dot_write", (object, name, held as i64, cell));
+            }
+        }
+    }
+}
+
+/// The struct is old when it gets a young pair, so only the write barrier keeps the pair alive in a minor collection.
+#[test]
+fn a_dot_that_writes_a_field_applies_the_barrier() {
+    let mut linked = Linked::new();
+    let [kind] = linked.struct_types("(struct a ((x #:mutable)))");
+    let made = linked.instance_of(kind, 1);
+    linked.set_root(0, made);
+    linked.collect("gch_collect", None);
+    let made = linked.root(0);
+    // The collection may have moved the type.
+    let held = linked.root(3);
+    let kind = linked.intrinsic("car", &[held]);
+    let name = linked.symbol("x");
+    let number = linked.object_word(kind, STRUCT_TYPE.field_offset(STRUCT_TYPE_NUMBER));
+    let cell = linked.cells();
+    for (offset, word) in [(HINT_CELL_KEY, name), (HINT_CELL_SHAPE, number), (HINT_CELL_POSITION, 0)] {
+        linked.memory.write(&mut linked.store, cell + offset as usize, &word.to_le_bytes()).expect("the cell");
+    }
+    let pair = linked.cons(fixnum(1), fixnum(2));
+    let watch = linked.intrinsic("make-weak", &[pair]);
+    linked.set_root(1, watch);
+    let written = linked.probe_call::<(i64, i64, i64, i64), i64>("dot_write", (made as i64, name as i64, pair as i64, cell as i64));
+    assert_eq!(written as u64, Value::VOID.to_bits());
+    linked.collect("gch_collect_minor", None);
+    let watch = linked.root(1);
+    assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair);
 }

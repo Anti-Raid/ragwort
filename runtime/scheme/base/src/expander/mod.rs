@@ -59,6 +59,8 @@ pub enum ExpandErrorKind {
     BadSyntax,
     /// One binding form or body binds the same identifier twice. Also reported when one form gives the same keyword or struct field twice.
     Duplicate,
+    /// A `struct` form declares a field whose name a field of its supertype has.
+    InheritedField,
     /// A definition appears where only an expression is allowed, or a `struct`, `require` or
     /// `provide` form is not at the top level.
     Definition,
@@ -160,6 +162,7 @@ impl fmt::Display for ExpandErrorKind {
         formatter.write_str(match self {
             ExpandErrorKind::BadSyntax => "bad syntax",
             ExpandErrorKind::Duplicate => "duplicate identifier",
+            ExpandErrorKind::InheritedField => "the supertype already has this field",
             ExpandErrorKind::Definition => "definition not allowed in expression context",
             ExpandErrorKind::NoExpression => "body must end with an expression",
             ExpandErrorKind::Immutable => "cannot assign to imported binding",

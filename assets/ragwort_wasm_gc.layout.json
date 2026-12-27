@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0xcd59e6d399b18e88",
+  "stamp": "0x31231caa0185e5a6",
   "objects": {
     "pair": {
       "number": 15,
@@ -141,9 +141,10 @@
         "variants": { "offset": 48, "type": "value" },
         "owner": { "offset": 56, "type": "value" },
         "checks": { "offset": 64, "type": "value" },
-        "meta": { "offset": 72, "type": "value" }
+        "meta": { "offset": 72, "type": "value" },
+        "number": { "offset": 80, "type": "u64" }
       },
-      "items": { "offset": 80, "type": "value" }
+      "items": { "offset": 88, "type": "value" }
     },
     "module": {
       "number": 41,
@@ -303,7 +304,8 @@
       "fields": {
         "key": { "offset": 0, "type": "value" },
         "shape": { "offset": 8, "type": "u64" },
-        "position": { "offset": 16, "type": "u32" }
+        "position": { "offset": 16, "type": "u32" },
+        "depth": { "offset": 20, "type": "u32" }
       }
     },
     "table_reads": {
@@ -367,8 +369,8 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0x233fe99e4d75e5dc" },
-  "record_layouts": { "type": "u64", "value": "0x73cfd62b16efb376" },
+  "object_layouts": { "type": "u64", "value": "0xc0e2f9b7d20028df" },
+  "record_layouts": { "type": "u64", "value": "0x37b3ccb4e7916852" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
   "flat_string.hash_shift": { "type": "u32", "value": 32 },

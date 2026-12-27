@@ -155,6 +155,8 @@ thread_local! {
     static HINTED_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_table_set_hinted` by compiled code.
     static WRITE_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The calls of `gcc_dot_ref_hinted` and of `gcc_dot_set_hinted` by compiled code.
+    static DOT_MISSES: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
     /// The calls of `gcc_call_target` from compiled code on this thread: the calls that took no inline or direct path.
     static CALL_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_cons` from compiled code on this thread: the conses that took no inline path.
@@ -278,6 +280,17 @@ impl Loaded {
                 written.call(&mut caller, cell)
             })
             .expect("the counted import");
+        for (index, name) in ["gcc_dot_ref_hinted", "gcc_dot_set_hinted"].into_iter().enumerate() {
+            let dot = runtime.get_typed_func::<i32, i64>(&mut store, name).expect("the export");
+            linker
+                .func_wrap(RUNTIME_MODULE, name, move |mut caller: wasmtime::Caller<'_, ()>, cell: i32| {
+                    let mut misses = DOT_MISSES.get();
+                    misses[index] += 1;
+                    DOT_MISSES.set(misses);
+                    dot.call(&mut caller, cell)
+                })
+                .expect("the counted import");
+        }
         let target = runtime.get_typed_func::<(i64, i32), i32>(&mut store, "gcc_call_target").expect("the export");
         linker
             .func_wrap(RUNTIME_MODULE, "gcc_call_target", move |mut caller: wasmtime::Caller<'_, ()>, procedure: i64, count: i32| {
@@ -2329,15 +2342,13 @@ fn a_dot_on_a_table_calls_the_runtime_only_to_fill_its_cell() {
             let core = with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), let_(added, turns));
             let (_, compiled) = both(mc, &core);
             let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
-            HINTED_MISSES.with(|misses| misses.set(0));
-            WRITE_MISSES.with(|misses| misses.set(0));
+            DOT_MISSES.set([0; 2]);
             let (result, _) = loaded.run_root();
             assert_eq!(loaded.seen(result), Seen::Fixnum(49));
             // Each site fills its cell once, and again if a collection changed the epoch.
-            let reads = HINTED_MISSES.with(std::cell::Cell::get);
+            let [reads, writes] = DOT_MISSES.get();
             assert!((1..=6).contains(&reads), "{keys} keys: {reads} reads by the runtime");
-            let writes = WRITE_MISSES.with(std::cell::Cell::get);
-            assert!((keys + 1..=keys + 2).contains(&writes), "{keys} keys: {writes} writes by the runtime");
+            assert!((1..=2).contains(&writes), "{keys} keys: {writes} writes by the runtime");
         });
     }
 }

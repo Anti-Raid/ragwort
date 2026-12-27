@@ -22,6 +22,8 @@ This page lists:
 | `gcc_cdr` | `(pair: u64) -> u64` | Reads `tail` of `pair`. |
 | `gcc_box_get` | `(b: u64) -> u64` | Reads the value inside mutable box `b`. |
 | `gcc_box_set` | `(b: u64, val: u64) -> i32` | Overwrites the value inside mutable box `b`. |
+| `gcc_dot_ref_hinted` | `(cell: u32) -> u64` | Pops `(object, name, owner)` from the stack, does what `gci_dot-ref` does, and fills hint cell `cell`. |
+| `gcc_dot_set_hinted` | `(cell: u32) -> u64` | Pops `(object, name, owner, value)` from the stack, does what `gci_dot-set!` does, and fills hint cell `cell`. |
 | `gcc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | Allocates a `WasmClosure` for table index `func_idx` with encoded `arity` and `upvalues` `NULL`-initialized slots. |
 | `gcc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | Allocates a `WasmCaseClosure` for `clauses` rooted at form `table_base` with `upvalues` `NULL`-initialized slots. |
 | `gcc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | Stores `val` into upvalue `index` of a `WasmClosure` or `WasmCaseClosure`. |

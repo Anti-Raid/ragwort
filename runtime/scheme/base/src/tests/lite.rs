@@ -1050,3 +1050,106 @@ fn a_dot_keeps_many_values_through_the_runtime() {
     );
     assert!(on_both(&program).starts_with("((1 1) (2 1) ((5 1) #nil v0 v1 "));
 }
+
+/// One site meets several struct types, whose field has another position in each, so its cell is filled for one type and met by others.
+#[test]
+fn a_dot_in_a_loop_reads_and_writes_the_fields_of_each_type() {
+    let types = "(struct a ((x #:mutable))) (struct b (y (x #:mutable))) (struct sub a (z)) (struct c (w v (x #:mutable)))";
+    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define (bump! o) (set! o.x (+ o.x 1)))";
+    let program = format!(
+        "{types} {walk}
+        (define (times n f) (if (> n 0) (begin (f n) (times (- n 1) f)) (void)))
+        (define one (a 0)) (define all (list (a 1) (b 0 2) (sub 3 0) (c 0 0 4) {{'x 5}} {{'y 6}}))
+        (times 1000 (lambda (n) (bump! one)))
+        (define first (map (lambda (n) (map get all)) '(1 2 3)))
+        (times 50 (lambda (n) (for-each (lambda (o) (put! o (list n o.x))) all)))
+        (define churn (let loop ((i 0) (l '())) (if (< i 60000) (loop (+ i 1) (if (= (remainder i 100) 0) '() (cons (a i) l))) (map get l))))
+        (list one.x first (map (lambda (o) (car (get o))) all) (length churn) (car churn) (map (lambda (o) (bump! (begin (put! o 1) o)) (get o)) all))"
+    );
+    assert_eq!(on_both(&program), "(1000 ((1 2 3 4 5 #nil) (1 2 3 4 5 #nil) (1 2 3 4 5 #nil)) (1 1 1 1 1 1) 99 59999 (2 2 2 2 2 2))");
+}
+
+/// The cells of both sites know a type before they meet one that refuses the access.
+#[test]
+fn a_dot_that_worked_on_one_type_still_checks_the_next() {
+    let types = "(struct free ((x #:mutable))) (struct fixed (x)) (struct checked ((x number? #:mutable))) (struct none (y))";
+    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define f (free 1)) (put! f 2) (put! f 3) (get f) (get f)";
+    let kind = "(define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk) 'worked))";
+    let program = format!(
+        "{types} {walk} {kind}
+        (define (tries) (list (kind-of (lambda () (put! (fixed 1) 2))) (kind-of (lambda () (put! (checked 1) 'no))) (kind-of (lambda () (get (none 1)))) (kind-of (lambda () (put! f 4))) (kind-of (lambda () (get 5)))))
+        (list (tries) (tries) (get f))"
+    );
+    let written = on_both(&program);
+    let once = "(immutable checked-field no-field worked wrong-type)";
+    assert_eq!(written, format!("({once} {once} 4)"));
+    assert!(on_both(&format!("{types} {walk} (get (none 1))")).starts_with("error: dot-ref: "));
+    assert!(on_both(&format!("{types} {walk} (put! (fixed 1) 2)")).starts_with("error: dot-set!: "));
+}
+
+/// The module of the type and another one read the same objects, each at a site of its own.
+#[test]
+fn a_private_field_stays_private_however_often_it_is_read() {
+    let library = "(provide make inside) (struct user (name (token #:private))) (define (make) (user \"ann\" 7)) (define (inside u) u.token)";
+    let program = "(require lib) (define (outside u) (guard (e (#t (error-object-kind e))) u.token)) (define u (make))
+        (map (lambda (n) (list (inside u) (outside u) u.name)) '(1 2 3))";
+    for options in [&LITE, &CompilerOptions::DEFAULT] {
+        let mut arena = arena();
+        written(&mut arena, "lib", library, options);
+        let row = "(7 no-field \"ann\")";
+        assert_eq!(written(&mut arena, "main", program, options), format!("({row} {row} {row})"));
+    }
+}
+
+#[test]
+fn an_accessor_reads_its_type_and_the_types_below_it() {
+    let types = "(struct a (x)) (struct b a (y)) (struct c b (z)) (struct other (x)) (enum shape (circle r) (square w h))";
+    let program = format!(
+        "{types}
+        (define all (list (a 1) (b 2 20) (c 3 30 300)))
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+        (define (area s) (match s ((shape:circle r) (* r r)) ((shape:square w h) (* w h))))
+        (define (sum n total) (if (= n 0) total (sum (- n 1) (+ total (apply + (map a-x all))))))
+        (list (sum 1000 0) (map b-y (cdr all)) (c-z (caddr all)) (map area (list (shape:circle 3) (shape:square 4 5)))
+              (map (lambda (o) (kind-of (lambda () (b-y o)))) (list (a 1) (other 1) 5 '() (vector 1 2 3) struct:b)))"
+    );
+    assert_eq!(on_both(&program), "(6000 (20 30) 300 (9 20) (wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type))");
+    let refused = on_both(&format!("{types} (define (get o) (b-y o)) (get (b 1 2)) (get (a 1))"));
+    assert!(refused.starts_with("error: struct-ref: wrong type of argument: #(struct:a 1)"), "{refused}");
+}
+
+#[test]
+fn a_mutator_writes_its_type_and_the_types_below_it() {
+    let types = "(struct a ((x #:mutable))) (struct b a ((y #:mutable) (n number? #:mutable))) (struct other ((x #:mutable)))";
+    let program = format!(
+        "{types}
+        (define one (a 0)) (define two (b 0 0 0))
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk) 'worked))
+        (define (fill n) (if (> n 0) (begin (for-each (lambda (o) (set-a-x! o (list n (a-x o)))) (list one two)) (set-b-y! two (list n)) (set-b-n! two n) (if (= 0 (remainder n 10)) (begin (set-a-x! one 0) (set-a-x! two 0)) (void)) (fill (- n 1))) (void)))
+        (fill 3000)
+        (list (car (a-x one)) (car (a-x two)) (b-y two) (b-n two)
+              (map (lambda (o) (kind-of (lambda () (set-b-y! o 1)))) (list two one (other 1) 5 '()))
+              (kind-of (lambda () (set-b-n! two 'no))) (b-n two))"
+    );
+    let written = on_both(&program);
+    assert!(written.starts_with("(1 1 (1) 1 (worked wrong-type wrong-type wrong-type wrong-type) "), "{written}");
+    assert!(written.ends_with(" 1)"), "{written}");
+}
+
+#[test]
+fn a_dot_reads_and_writes_inherited_fields_in_a_loop() {
+    let types = "(struct a ((x #:mutable))) (struct b a ((y #:mutable))) (struct c b (z)) (struct fixed (x)) (struct under fixed ((y #:mutable))) (struct other (w (x #:mutable)))";
+    let program = format!(
+        "{types}
+        (define (get-x o) o.x) (define (get-y o) o.y) (define (put-x! o v) (set! o.x v))
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk) 'worked))
+        (define all (list (a 1) (b 2 20) (c 3 30 300) (other 0 4)))
+        (define (times n f) (if (> n 0) (begin (f n) (times (- n 1) f)) (void)))
+        (times 2000 (lambda (n) (for-each (lambda (o) (put-x! o (list n (get-x o))) (if (= 0 (remainder n 10)) (put-x! o 0) (void))) all)))
+        (list (map (lambda (o) (car (get-x o))) all)
+              (map (lambda (o) (kind-of (lambda () (get-y o)))) all)
+              (map (lambda (o) (kind-of (lambda () (put-x! o 1)))) (list (c 1 2 3) (under 1 2) (fixed 1) (a 1)))
+              (map get-x all) (map get-y (list (b 1 5) (c 1 6 7) (under 1 8))))"
+    );
+    assert_eq!(on_both(&program), "((1 1 1 1) (no-field worked worked no-field) (worked immutable immutable worked) ((1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0)))))))))) (5 6 8))");
+}

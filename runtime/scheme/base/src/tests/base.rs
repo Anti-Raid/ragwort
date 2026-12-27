@@ -45,10 +45,10 @@ fn arena_of(bytes: usize) -> Repl {
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
-const EXPAND_KINDS: [ExpandErrorKind; 23] = [
+const EXPAND_KINDS: [ExpandErrorKind; 24] = [
     BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined, NoConstructor,
     Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, UnknownIntrinsic,
-    NoSpread, Label, LabelInLambda, Language,
+    NoSpread, Label, LabelInLambda, Language, InheritedField,
 ];
 
 /// Returns the error of a source that did not load, from what the load said.

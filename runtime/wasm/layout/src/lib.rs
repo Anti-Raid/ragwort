@@ -237,6 +237,7 @@ const _: () = {
     assert!(WASM_COROUTINE_STATE < WASM_COROUTINE.fields as usize);
     assert!(STRUCT_KIND < STRUCT.fields as usize && STRUCT.items);
     assert!(STRUCT_TYPE_FIELDS < STRUCT_TYPE.fields as usize);
+    assert!(STRUCT_TYPE_NUMBER < STRUCT_TYPE.fields as usize);
     assert!(VECTOR.items && IMMUTABLE_VECTOR.items && VECTOR.fields == IMMUTABLE_VECTOR.fields);
     assert!(FLAT_STRING_CHARS < FLAT_STRING.fields as usize && FLAT_STRING.items);
     assert!(FLAT_CHARS_BITS < 64 && FLAT_UNUSED_SHIFT < 61);
@@ -254,7 +255,7 @@ const _: () = {
     assert!(INDEX_MASK < 1 << HINT_EPOCH_SHIFT);
     assert!(HINT_CELL_KEY + 8 <= HINT_CELL_SHAPE);
     assert!(HINT_CELL_SHAPE + 8 <= HINT_CELL_POSITION);
-    assert!(HINT_CELL_POSITION + 4 <= HINT_CELL_BYTES);
+    assert!(HINT_CELL_POSITION + 4 <= HINT_CELL_DEPTH && HINT_CELL_DEPTH + 4 <= HINT_CELL_BYTES);
     assert!(HINT_CELL_BYTES.is_multiple_of(8));
 };
 
@@ -443,6 +444,7 @@ records! {
         pub key: ValueWord,
         pub shape: u64,
         pub position: u32,
+        pub depth: u32,
     }
 
     /// The record at `gc_hint_epoch_addr()`, which the inline table reads and writes use: the epoch of the cells, shifted by
@@ -918,6 +920,8 @@ pub const HINT_CELL_KEY: u32 = std::mem::offset_of!(HintCell, key) as u32;
 pub const HINT_CELL_SHAPE: u32 = std::mem::offset_of!(HintCell, shape) as u32;
 /// Byte offset of a cell's position: the value's item in a shaped object, or the entry in one without a shape.
 pub const HINT_CELL_POSITION: u32 = std::mem::offset_of!(HintCell, position) as u32;
+/// Byte offset of a cell's depth, a `u32`: the number of ancestors of the struct type that the cell knows.
+pub const HINT_CELL_DEPTH: u32 = std::mem::offset_of!(HintCell, depth) as u32;
 /// Shift of the epoch in a cell's shape word, and in the `u64` at `gc_hint_epoch_addr()`. A collection that moves objects or
 /// frees a shape or a symbol changes the epoch.
 pub const HINT_EPOCH_SHIFT: u32 = 32;

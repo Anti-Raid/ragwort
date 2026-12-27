@@ -102,7 +102,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Returns the exact concrete struct type of `expr` (from a constructor call, bound constructor,
-    /// or sealed variantless type). Other type facts allow subtypes that could shadow field names.
+    /// or sealed variantless type). Other type facts allow subtypes.
     pub(super) fn exact_type(&self, expr: Id<'d>) -> Option<Gc<'gc, StructType>> {
         let mc = self.mc;
         let subject = self.subject(expr);

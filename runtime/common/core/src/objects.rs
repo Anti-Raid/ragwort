@@ -74,6 +74,8 @@ pub struct Module {
 /// - `flags`: Encoded [`TypeFlags`](crate::structs::TypeFlags) bitfield.
 /// - `variants`: For an enum type, an immutable vector of variant types in declaration order; for a variant type, its fixnum index in that vector; `#f` otherwise.
 /// - `owner`: Declaring module token, or `#f`. Code in that module passes the same token to `dot-ref` to access private fields (see [`crate::structs::Structs::field_named`]).
+/// - `number`: A number below 2^32 that no other type has had, or 0 once they have run out. Compiled code remembers types by it, since a
+///   collection can give a type's address to another type.
 /// - Trailing items store the ancestor supertypes, ordered outermost first.
 /// - `checks`: `#f`, or a vector with the predicate of each field that this type declares with one, at the field's index. See [`crate::structs::Structs::field_check`].
 #[derive(Object)]
@@ -88,6 +90,7 @@ pub struct StructType {
     owner: Value,
     checks: Value,
     meta: Value,
+    number: u64,
 }
 
 /// An instance of a record structure type: `kind` references its defining [`StructType`] descriptor, and trailing items store its field values.

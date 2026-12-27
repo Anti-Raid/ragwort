@@ -59,6 +59,8 @@ use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::table::Table;
 use ragwort_common_types::vector::{AnyVector, Vector, Vectors};
 
+use std::cell::Cell;
+
 use crate::Fault;
 use crate::objects::{Struct, StructFields, StructType, StructTypeFields};
 
@@ -86,6 +88,11 @@ bitflags::bitflags! {
         /// The field is declared with a predicate. Its constructor and its mutator call the predicate before they write the field.
         const CHECKED = 1 << 2;
     }
+}
+
+thread_local! {
+    /// The number of the next struct type. It goes on from one arena to the next, as compiled code keeps the numbers that it knows.
+    static NEXT_NUMBER: Cell<u32> = const { Cell::new(1) };
 }
 
 /// Operations on struct types and their instances: `Structs(mc).type_of(value)`.
@@ -145,7 +152,7 @@ impl<'gc> Structs<'_, 'gc> {
     /// # Arguments
     /// - `name`: A symbol representing the type name.
     /// - `parent`: An unsealed struct type descriptor to inherit from, or `#f` for a base type.
-    /// - `fields`: A list of symbols specifying direct field names added by this type.
+    /// - `fields`: A list of symbols specifying direct field names added by this type. None may be the name of a field of `parent`.
     /// - `field_flags`: A list of fixnum bitmasks representing the [`FieldFlags`] for each direct field.
     /// - `flags`: Fixnum bitmask of [`TypeFlags`]. Inherits `IDENTITY` from `parent`. Rejects [`TypeFlags::FOLD_CONST`] if the type is `IDENTITY` or has any direct or inherited mutable field.
     /// - `owner`: Declaring module token, or `#f`. See [`Structs::field_named`].
@@ -239,6 +246,15 @@ impl<'gc> Structs<'_, 'gc> {
         (0..listed.len(mc)).filter_map(|i| listed.get(mc, i)?.downcast::<StructType>(mc)).collect()
     }
 
+    /// Returns the number of a new type, or 0 if no number is left.
+    fn next_number() -> u64 {
+        let number = NEXT_NUMBER.get();
+        if number != 0 {
+            NEXT_NUMBER.set(number.wrapping_add(1));
+        }
+        u64::from(number)
+    }
+
     /// Shared implementation of [`Structs::make_type`] and [`Structs::make_enum`] without rejecting [`TypeFlags::VARIANT`].
     fn type_with(self, name: Value<'gc>, parent: Value<'gc>, fields: Value<'gc>, field_flags: Value<'gc>, mut flags: TypeFlags, owner: Value<'gc>) -> Result<Gc<'gc, StructType>, Fault> {
         let mc = self.0;
@@ -254,11 +270,12 @@ impl<'gc> Structs<'_, 'gc> {
         }
         flags |= above & TypeFlags::IDENTITY;
         let (names, field_flags, count) = self.fields_of(parent, fields, field_flags)?;
+        let number = Self::next_number();
         let kind = match parent {
-            None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, 0, Value::VOID)?,
+            None => StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, number, 0, Value::VOID)?,
             Some(parent) => {
                 let above = parent.items(mc);
-                let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, above.len() + 1, Value::object(mc, parent))?;
+                let kind = StructType::new(mc, name, names, field_flags, count, flags.bits(), Value::FALSE, owner, Value::FALSE, Value::FALSE, number, above.len() + 1, Value::object(mc, parent))?;
                 let supertypes = kind.items(mc);
                 (0..above.len()).for_each(|i| supertypes.set(mc, i, above.get(i)));
                 kind

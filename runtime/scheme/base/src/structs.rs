@@ -89,8 +89,8 @@
 //!
 //! The field is found by name when the code runs, so one `p.x` works on any struct with an `x`
 //! field. It works on tables too: `t.x` reads the key `'x`, and is `#nil` if the table has no
-//! such key. An instance of a subtype with a field of the same name as its supertype's has the
-//! subtype's field read. A struct without the field is a `no-field` error.
+//! such key. A struct without the field is a `no-field` error. A subtype cannot declare a field
+//! that a supertype has, private or not, so a name means one field in a type and in its subtypes.
 //!
 //! Each `p.x` remembers the types it has seen, so a read of the same type again costs about as
 //! much as an accessor.
@@ -231,6 +231,8 @@
 //! The struct types are in [`ragwort_common_core::structs`]. The code a form defines is built by
 //! [`ragwort_compiler::front::structs`]. The form's type is
 //! created once, when its module is expanded.
+
+use std::collections::HashSet;
 
 use ragwort_compiler::front::module::{Field, ModuleError, StructDef};
 use ragwort_compiler::front::structs::{self, Declaration, Declared, Named, Supertype};
@@ -428,6 +430,16 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 None => return Err(self.error(ExpandErrorKind::BadSyntax, id)),
             },
         };
+        let mut above: HashSet<&str> = HashSet::new();
+        for field in parent.iter().flat_map(|parent| &parent.fields) {
+            above.insert(&*field.name);
+        }
+        for field in &parts.fields {
+            // The cell of a dot serves the subtypes of the type that it knows, so a name must not mean another field in one of them.
+            if self.text(field.id).is_some_and(|name| above.contains(&*name)) {
+                return Err(self.error(ExpandErrorKind::InheritedField, field.id));
+            }
+        }
         let inherited = parent.as_ref().map_or(0, |parent| parent.fields.len());
         let mut predicates = Vec::new();
         for (position, field) in parts.fields.iter().enumerate() {
@@ -685,7 +697,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             } else {
                 None
             };
-            // If several types in the supertype chain have a field of this name, the name refers to the field of the most derived type.
             // A private field of another module's type cannot be given. The copy still gets its value.
             let Some(index) = named.and_then(|named| visible.iter().rev().copied().find(|&index| *info.fields[index].name == *named)) else { return Err(self.error(BAD, field)) };
             if given[index].is_some() {
