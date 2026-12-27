@@ -101,31 +101,38 @@ pub enum Ended {
 impl Ended {
     /// Calls the procedure at `procedure` with the values at `args` in the coroutine `co`, and leaves the stack as it was.
     pub fn call(host: &mut Host<'_>, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Self, Fault> {
+        let top = host.base().stack_top()?;
         host.base_mut().push_slot(procedure)?;
         for arg in args {
             host.base_mut().push_slot(*arg)?;
         }
-        let ended = host.run_in_coroutine(co, args.len() as u32)?;
-        Self::of(host, ended)
+        let ended = host.run_in_coroutine(co, args.len() as u32);
+        Self::of(host, top, ended)
     }
 
     /// Resumes the coroutine `co` with `values`, and leaves the stack as it was.
     pub fn resume(host: &mut Host<'_>, co: &Root, values: &[&Root]) -> Result<Self, Fault> {
+        let top = host.base().stack_top()?;
         for value in values {
             host.push_root(value)?;
         }
-        let ended = host.resume(co, values.len() as u32)?;
-        Self::of(host, ended)
+        let ended = host.resume(co, values.len() as u32);
+        Self::of(host, top, ended)
     }
 
     /// Resumes the coroutine `co` by raising `error` in it, and leaves the stack as it was.
     pub fn raise(host: &mut Host<'_>, co: &Root, error: &Root) -> Result<Self, Fault> {
-        let ended = host.resume_error(co, error)?;
-        Self::of(host, ended)
+        let top = host.base().stack_top()?;
+        let ended = host.resume_error(co, error);
+        Self::of(host, top, ended)
     }
 
-    fn of(host: &mut Host<'_>, ended: RunResult) -> Result<Self, Fault> {
-        Ok(match ended {
+    /// Takes what a run left above `top`, where the stack ended before anything was pushed for it. A run that was refused leaves nothing.
+    fn of(host: &mut Host<'_>, top: Slot, ended: Result<RunResult, Fault>) -> Result<Self, Fault> {
+        if ended.is_err() {
+            assert_eq!(host.base().stack_top(), Ok(top), "{ended:?}");
+        }
+        Ok(match ended? {
             RunResult::Returned(values) => Self::Returned(Self::list(host, values)?),
             RunResult::Yielded(values) => Self::Yielded(Self::list(host, values)?),
             RunResult::HostYielded(values) => Self::HostYielded(Self::list(host, values)?),

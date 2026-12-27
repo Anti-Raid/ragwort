@@ -203,7 +203,7 @@ fn the_calling_coroutine_goes_on() {
 #[test]
 fn a_running_coroutine_is_refused() {
     let mut loader = loader();
-    let calls = "(define (tries co) (list (rg/host run-in co (lambda () 1)) (rg/host resume co) (rg/host resume-error co 1) (rg/host reset co)
+    let calls = "(define (tries co) (list (rg/host run-in co (lambda () 1) 2) (rg/host resume co 1 2) (rg/host resume-error co 1) (rg/host reset co)
             (rg/host load co \"1\")))
         (define refused '((\"the coroutine is running\") (\"the coroutine is running\") (\"the coroutine is running\")
                           (\"the coroutine is running\") (\"the coroutine is running\")))";
@@ -397,6 +397,21 @@ fn a_panic_in_a_nested_run_reaches_the_host() {
     let panic = ran.expect_err("the panic goes on");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"a bug of the host"));
     assert!(loader.runtime.host().is_err());
+}
+
+/// Compile-time code of a load runs on the stack of the script that called the function, but it is no part of that script.
+#[test]
+fn compile_time_code_sees_no_marks_and_winders_of_the_script_outside() {
+    let mut loader = loader();
+    let source = "(define co (make-coroutine void))
+        (define inner \"(define-syntax seen
+          (let ((marked (rg/intr mark-value 'key 'none)) (wound (rg/intr null? (rg/intr winders))))
+            (lambda (stx) (if (rg/intr eq? marked 'none) (if wound (syntax 'nothing) (syntax 'winders)) (syntax 'marks)))))
+          (seen)\")
+        (call-with-mark 'key 'outer (lambda ()
+          (let ((loaded (dynamic-wind void (lambda () (rg/host load co inner)) void)))
+            (list loaded (mark-value 'key 'none)))))";
+    assert_eq!(loader.shows(source), "(nothing outer)");
 }
 
 /// Compile-time code and finalizers run on the stack of the coroutine that called the function, so a yield there would leave the

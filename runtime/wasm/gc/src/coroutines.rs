@@ -733,20 +733,6 @@ pub(crate) fn cut_to_slot(first: usize) {
     });
 }
 
-/// Pushes `bits`, a value that code may move. Returns its slot, for [`kept`].
-pub(crate) fn keep(bits: u64) -> Result<usize, i32> {
-    let slot = with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| rt.push_words(&[bits]))?;
-    usize::try_from(slot).map_err(|_| ERR_OUT_OF_BOUNDS)
-}
-
-/// Returns the value in slot `slot` of the running stack.
-pub(crate) fn kept(slot: usize) -> Result<u64, i32> {
-    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
-        let Runtime { arena, stacks, .. } = rt;
-        arena.mutate(|mc| stacks.word_at(mc, slot))
-    })
-}
-
 /// Pushes `procedure` and the items of the list `args`. Returns the slot of the procedure. Fails with `ERR_TYPE` if `args` is no proper
 /// list.
 pub(crate) fn push_call(procedure: u64, args: u64) -> Result<usize, i32> {

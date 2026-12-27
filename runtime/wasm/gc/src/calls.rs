@@ -232,9 +232,9 @@ fn close(co: u64, renew: u64) -> Result<RunEnd, i32> {
     run_code(Support::EnterClose, top, top, co, Some(renew))
 }
 
-/// Calls the procedure below the top `count` slots with them as its arguments, in coroutine `co`, and runs it until it yields or ends. See
-/// [`leave_run`](records::leave_run) for the results. The main coroutine runs it on the main stack, where it cannot yield. Any other one is
-/// reset to it first, and runs its finalizers then, if it has some. Fails with `ERR_TYPE` if `co` is no coroutine or there is no procedure,
+/// Calls the procedure below the top `count` slots with them as its arguments, in coroutine `co`, and runs it until it yields or ends.
+/// Returns how it ended, with the results on the stack. The main coroutine runs it on the main stack, where it cannot yield. Any other one
+/// is reset to it first, and runs its finalizers then, if it has some. Fails with `ERR_TYPE` if `co` is no coroutine or there is no procedure,
 /// and with `ERR_BUSY` if `co` runs or is suspended. A procedure that does not take that many arguments raises.
 pub fn run_in_coroutine(co: u64, count: u32) -> i32 {
     match coroutines::first_of((count as usize).saturating_add(1)) {
@@ -251,23 +251,19 @@ fn run_renewed(first: usize, co: u64) -> Result<RunEnd, i32> {
         Renewed::Main => return call_from(first, procedure),
         Renewed::Ready => {}
         Renewed::Closes => {
-            // A finalizer can pause, and a collection then may move the coroutine.
-            let kept = coroutines::keep(co)?;
+            // Nothing moves during a run, so `co` is still valid after it.
             let closed = close(co, procedure)?;
             if matches!(closed, RunEnd::Raised(_)) {
                 coroutines::cut_to_slot(first);
                 return Ok(closed);
             }
-            let co = coroutines::kept(kept)?;
-            coroutines::cut_to_slot(kept);
-            return resume_from(first, first + 1, co);
         }
     }
     resume_from(first, first + 1, co)
 }
 
-/// Resumes coroutine `co` with the top `count` slots, the arguments of its procedure if it is new, and runs it until it yields or ends. See
-/// [`leave_run`](records::leave_run) for the results. A coroutine that cannot be resumed raises, as in `co/resume`. Fails with `ERR_TYPE` if
+/// Resumes coroutine `co` with the top `count` slots, the arguments of its procedure if it is new, and runs it until it yields or ends.
+/// Returns how it ended, with the results on the stack. A coroutine that cannot be resumed raises, as in `co/resume`. Fails with `ERR_TYPE` if
 /// `co` is no coroutine.
 pub fn resume_coroutine(co: u64, count: u32) -> i32 {
     match coroutines::first_of(count as usize) {
@@ -283,8 +279,8 @@ fn resume_checked(first: usize, co: u64) -> Result<RunEnd, i32> {
     resume_from(first, first, co)
 }
 
-/// Resumes coroutine `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends. See
-/// [`leave_run`](records::leave_run) for the results. A new coroutine fails with `error` and runs none of its code. One that cannot be
+/// Resumes coroutine `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends.
+/// Returns how it ended, with the results on the stack. A new coroutine fails with `error` and runs none of its code. One that cannot be
 /// resumed raises, as in `co/resume-error`. Fails with `ERR_TYPE` if `co` is no coroutine.
 pub fn resume_coroutine_error(co: u64, error: u64) -> i32 {
     match coroutines::first_of(0) {
@@ -303,8 +299,8 @@ fn raise_checked(first: usize, co: u64, error: u64) -> Result<RunEnd, i32> {
     run_code(Support::EnterRaiseIn, first, first, co, Some(error))
 }
 
-/// Closes coroutine `co`, or resets it to `renew` unless that is `#f`. The `after` thunks of its `dynamic-wind`s run first. See
-/// [`leave_run`](records::leave_run) for the results: a thunk may raise, and the coroutine is closed or reset all the same. Fails with
+/// Closes coroutine `co`, or resets it to `renew` unless that is `#f`. The `after` thunks of its `dynamic-wind`s run first.
+/// Returns how that ended, with the results on the stack: a thunk may raise, and the coroutine is closed or reset all the same. Fails with
 /// `ERR_TYPE` if `co` is no coroutine, the main one, or one that runs, or if `renew` is neither `#f` nor a procedure.
 pub fn run_close(co: u64, renew: u64) -> i32 {
     match coroutines::first_of(0) {
