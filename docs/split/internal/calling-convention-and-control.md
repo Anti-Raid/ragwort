@@ -4,7 +4,7 @@ Part of the [Ragwort Internal / Compiled-Code ABI](README.md).
 
 This page explains how compiled Scheme code manages its heap stack, calls and returns from functions, handles multiple return values, implements O(1) `call/cc`, `call/ec`, `dynamic-wind`, exception guards, continuation marks, fuel pauses, variable-arity calls, and coroutines.
 
-Every constant name like `record.link` or `support.count` comes from `ragwort_wasm_layout` / `assets/ragwort_wasm_gc.layout.json`.
+Every constant name like `record.link_at` or `record.link_run` comes from `ragwort_wasm_layout` / `assets/ragwort_wasm_gc.layout.json`.
 
 ---
 
@@ -191,7 +191,7 @@ When a jump (a throw, raise, or coroutine close) moves from winder chain `A` to 
 
 ---
 
-## 5. Pauses & the Support Module
+## 5. Pauses & the Support Functions
 
 ### Fuel Charges & Pausing
 
@@ -206,9 +206,9 @@ The runtime then does the GC work that is due, sets the next pause point, and ca
 
 ### The 17 Support Functions
 
-The support module fills slots `table_base + 0 .. table_base + 16` in `env.table` and calls `gcc_set_support(table_base)` in its `init`:
+These functions are generated and merged into the runtime when it is built. Each has a slot in the runtime's function table, which the linker picks, and `gcc_support_slot(number)` returns it:
 
-| Index (`support.<name>`) | Name | Role |
+| Number | Name | Role |
 | --- | --- | --- |
 | `0` | `ReturnToHost` | Resume of an `entry` / `host_entry` record: restores saved winders & delimiter, lowers `sp`, returns value to host. |
 | `1` | `RaiseToHost` | Resume of an `entry` / `host_entry` record hit by an uncaught raise: restores winders & delimiter, returns `ERROR_SENTINEL` with `STATUS_RAISED` and `Window.value`. |
@@ -222,13 +222,13 @@ The support module fills slots `table_base + 0 .. table_base + 16` in `env.table
 | `9` | `NextForm` | Resume of a `form` record (`record.form_slots`): discards non-final form results, runs the next form in `record.form_rest`, or restores winders/delimiter and returns the final form's result. |
 | `10` | `Underflow` | Resume of a `link` record: calls `gcc_underflow(record)` to copy back saved continuation records and delivers `val` into the restored top record. |
 | `11` | `RunForms` | Procedure `(this: i64) -> i64` used as the body of `gch_load_module`'s startup closure (1 upvalue: list of form closures); pushes a `form` record before each form. |
-| `12` | `EnterResume` | `(co, values_list)`: pushes a `HostEntry` record, spreads the list and calls `gcc_coroutine_host_resume`. |
-| `13` | `EnterRaiseIn` | `(co, err)`: pushes a `HostEntry` record and calls `gcc_coroutine_host_resume_error`. |
-| `14` | `EnterClose` | `(co, renew)`: pushes an `entry` record and calls `gcc_coroutine_close`. |
-| `15` | `EnterApply` | `(proc, args_list)`: pushes an `entry` record + `apply` record. |
+| `12` | `EnterResume` | `(co, value)`: calls `gcc_coroutine_host_resume`. With `VALUES`, the values are on top of the stack. |
+| `13` | `EnterRaiseIn` | `(co, err)`: calls `gcc_coroutine_host_resume_error`. |
+| `14` | `EnterClose` | `(co, renew)`: calls `gcc_coroutine_close`. |
+| `15` | `EnterCall` | `(proc, VALUES)`: calls `proc` with the `Window.count` values on top of the stack. `proc` is also in the slot below them. A closure with exactly that many parameters is called directly, and any other procedure through `Apply`. |
 | `16` | `ContinueRun` | Goes on after `STATUS_PAUSED`: returns `#<void>` into the paused record. |
 
-The last five are the ones the runtime itself calls, all as `(i64, i64) -> i64`. The entry record saves the winders and the delimiter, and resets marks and winders to `()`. The module's only export is `init`.
+The last five are the ones the runtime itself calls, all as `(i64, i64) -> i64`. Before it calls one of the first four, the runtime writes an entry record below the values of the run: a `HostEntry` record for `EnterResume` and `EnterRaiseIn`, and an `entry` record for the others. The record saves the winders and the delimiter, and the runtime then resets marks and winders to `()`. Each of these five first reads the runtime's addresses, such as `gc_stack_window()`, into globals that all support functions use. So there is nothing to initialize, and a copy of the runtime's memory works in a new instance.
 
 ---
 

@@ -7,12 +7,10 @@ use ragwort_wasm_layout::{RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_RESUME_SHIF
 
 use crate::abi::*;
 use crate::test_ops::make_vector;
+use crate::support::support;
 use crate::{OK, with_arena_mut};
 
 use super::super::SLOT;
-
-/// The funcref-table index that the tests give the support module's first function.
-const SUPPORT: u32 = 100;
 
 fn fix(n: i64) -> u64 {
     Value::fixnum(n).expect("fixnum").to_bits()
@@ -20,7 +18,6 @@ fn fix(n: i64) -> u64 {
 
 fn start() {
     assert_eq!(gch_init(4 << 20, 1), OK);
-    assert_eq!(gcc_set_support(SUPPORT), OK);
 }
 
 fn set_slot(index: usize, bits: u64) {
@@ -84,7 +81,7 @@ fn a_mark_set_again_in_the_same_frame_replaces_the_old_one() {
     let (key, other) = (gc_cons(fix(1), fix(1)), gc_cons(fix(2), fix(2)));
     let missing = Value::FALSE.to_bits();
     // A run's entry record is the top record: the code that the host entered has no own marks yet.
-    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits(), 0]);
+    push_record(0, 0, support(Support::ReturnToHost), RecordKind::Entry, &[Value::NULL.to_bits(), 0]);
     set_slot(0, slot(0) | RECORD_MARKED);
     assert_eq!(gcc_set_mark(key, fix(0)), OK);
     assert_eq!(gcc_mark_value(key, missing), fix(0));
@@ -111,7 +108,7 @@ fn a_raise_lands_in_the_nearest_guard() {
     start();
     assert_eq!(gcc_add_guard(10, 20, 0), OK);
     assert_eq!(gcc_add_guard(11, 21, 0), OK);
-    push_record(0, 0, SUPPORT + Support::ReturnToHost as u32, RecordKind::Entry, &[Value::NULL.to_bits(), 0]);
+    push_record(0, 0, support(Support::ReturnToHost), RecordKind::Entry, &[Value::NULL.to_bits(), 0]);
     set_slot(0, slot(0) | RECORD_MARKED);
     push_record(5, 0, 10, RecordKind::Call, &[]);
     push_record(8, 40, 50, RecordKind::Call, &[]);

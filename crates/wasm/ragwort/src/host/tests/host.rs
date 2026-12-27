@@ -7,7 +7,7 @@ use ragwort_wasm_engine::layout::{
 use super::*;
 use crate::host::base::objects::Pair;
 use crate::host::base::{Access, Addresses, RootSlot, records};
-use crate::host::support::{fixnum, run, runtime};
+use crate::host::support::{Ended, fixnum, run, runtime};
 
 /// Passes everything on to a runtime, and records the exports that are called.
 struct Watched<'a> {
@@ -603,7 +603,7 @@ fn runs_collect_and_the_stack_and_the_roots_follow() {
     let root = host.root_slot(kept).expect("room");
     let churn = host.push_root(&churn).expect("room");
     for _ in 0..5_000 {
-        let Ok(Resumed::Returned(values)) = host.run_in_coroutine(&main, churn, &[kept]) else { panic!("it returns") };
+        let Ok(Ended::Returned(values)) = Ended::call(&mut host, &main, churn, &[kept]) else { panic!("it returns") };
         let argument = host.read_root(&values).expect("the values").view_cells::<Pair>().expect("sound memory").expect("a list").head();
         assert_eq!(argument.word(), host.base().slot(kept).expect("the pair").word());
         assert_eq!(host.read_root(&root).expect("the root").word(), argument.word());
@@ -631,8 +631,8 @@ fn a_run_after_the_heap_was_full_finds_room_again() {
     };
     assert_eq!(full, Fault::OutOfMemory);
     // Nothing can run while the data is alive.
-    assert_eq!(host.run_in_coroutine(&main, answer, &[]).err(), Some(Fault::OutOfMemory));
+    assert_eq!(Ended::call(&mut host, &main, answer, &[]).err(), Some(Fault::OutOfMemory));
     host.base_mut().pop_to(first).expect("the pairs");
-    let ended = host.run_in_coroutine(&main, answer, &[]);
-    assert!(matches!(ended, Ok(Resumed::Returned(_))), "{ended:?}");
+    let ended = Ended::call(&mut host, &main, answer, &[]);
+    assert!(matches!(ended, Ok(Ended::Returned(_))), "{ended:?}");
 }

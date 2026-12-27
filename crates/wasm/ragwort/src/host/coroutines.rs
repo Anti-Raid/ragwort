@@ -1,12 +1,12 @@
 //! Running code on coroutines from the host. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
 
 use ragwort_wasm_engine::layout::{
-    COROUTINE_STATE_CLOSING, COROUTINE_STATE_RUNNING, COROUTINE_STATE_SUSPENDED, COROUTINE_STATE_WAITING, VALUE_FALSE, VALUE_NIL,
-    VALUE_NONE, VALUE_NULL, VALUE_TRUE, VALUE_VOID,
+    COROUTINE_STATE_CLOSING, COROUTINE_STATE_RUNNING, COROUTINE_STATE_SUSPENDED, COROUTINE_STATE_WAITING, RUN_STATUS_HOST_YIELDED,
+    RUN_STATUS_RAISED, RUN_STATUS_RETURNED, RUN_STATUS_YIELDED, VALUE_FALSE, VALUE_VOID,
 };
 
-use crate::host::base::{Export, Kind, Slot, Word, objects};
-use crate::host::{Fault, Host, Root};
+use crate::host::base::{Export, Slot, objects};
+use crate::host::{Args, Fault, Host, Root};
 
 /// How deep [host function](crate::host::HostCall)s can run code inside each other. Every level uses native stack, and a runtime whose
 /// native stack overflows is broken.
@@ -14,17 +14,18 @@ pub const MAX_NESTED_RUNS: u32 = 16;
 
 /// How a run of a coroutine ended.
 ///
-/// The values of a run are a list, as the program chooses how many there are: see [`Host::read_list`].
+/// The values of a run are on top of the stack, as many as the program chose. They stay there until the host pops them, or its [`Host`] is
+/// made anew: keep one with [`Host::root_slot`].
 #[derive(Debug)]
-pub enum Resumed {
+pub enum RunResult {
     /// The coroutine's procedure returned these values, so the coroutine is dead.
-    Returned(Root),
+    Returned(Args),
     /// The coroutine yielded these values, with `co/yield` or [`Reply::Yield`](crate::host::Reply::Yield). [`Host::resume`] goes on
     /// with it.
-    Yielded(Root),
+    Yielded(Args),
     /// A host function yielded these values to the host with [`Reply::HostYield`](crate::host::Reply::HostYield), in the coroutine or in
     /// one that it resumed. [`Host::resume`] goes on with it, and gives that function's call its result.
-    HostYielded(Root),
+    HostYielded(Args),
     /// The code raised a value, and nothing caught it.
     Raised(Raised),
 }
@@ -56,10 +57,10 @@ impl Host<'_> {
     /// Checks that code can run on the coroutine `co` now. Inside a [host function](crate::host::HostCall), the coroutine that called
     /// it runs already, and so do those that wait for that one.
     pub fn check_free(&self, co: &Root) -> Result<(), Fault> {
-        let state = self.read_root(co)?.view_cells::<objects::WasmCoroutine>()?.ok_or(Fault::WrongType)?.state();
         if self.state.runs() == 0 {
             return Ok(());
         }
+        let state = self.read_root(co)?.view_cells::<objects::WasmCoroutine>()?.ok_or(Fault::WrongType)?.state();
         // The main coroutine is always marked as running.
         if matches!(state, COROUTINE_STATE_RUNNING | COROUTINE_STATE_CLOSING) {
             return Err(Fault::Busy);
@@ -83,42 +84,36 @@ impl Host<'_> {
         Ok(matches!(state, COROUTINE_STATE_SUSPENDED | COROUTINE_STATE_WAITING))
     }
 
-    /// Goes on with the coroutine `co`, where its `co/yield` or its call of a host function returns `values`, until it yields again or
-    /// ends. May collect.
+    /// Goes on with the coroutine `co`, where its `co/yield` or its call of a host function returns the top `nargs` slots, until it yields
+    /// again or ends. Takes those slots off the stack, also if it fails. May collect.
     ///
-    /// A coroutine that has nothing to go on with, such as a dead one or the main one, gives [`Resumed::Raised`], as `co/resume` raises
+    /// A coroutine that has nothing to go on with, such as a dead one or the main one, gives [`RunResult::Raised`], as `co/resume` raises
     /// in a program. So does one that waits for the host inside another one: resume the outer one. Fails with
     /// [`Fault::OutOfFuel`] or [`Fault::OutOfMemory`] if a limit stops the code. The coroutine is dead then.
     ///
     /// Inside a [host function](crate::host::HostCall), fails with [`Fault::Busy`] if `co` is running, and with [`Fault::TooDeep`] past
     /// [`MAX_NESTED_RUNS`].
-    pub fn resume(&mut self, co: &Root, values: &[&Root]) -> Result<Resumed, Fault> {
-        self.check_free(co)?;
-        let top = self.base.stack_top()?;
-        let resumed = self.resume_above(co, values);
-        let popped = self.base.pop_to(top);
-        let resumed = resumed?;
-        popped?;
-        Ok(resumed)
+    pub fn resume(&mut self, co: &Root, nargs: u32) -> Result<RunResult, Fault> {
+        if let Err(fault) = self.check_free(co) {
+            self.base.pop_args(nargs)?;
+            return Err(fault);
+        }
+        let co = self.read_root(co)?.word().bits();
+        self.run(Export::ResumeCoroutine, &[co, u64::from(nargs)])
     }
 
     /// Goes on with the coroutine `co` by raising `error` where it yielded, so the guards of the program can catch it. Runs it
     /// until it yields again or ends, as `co/resume-error` does in a program. May collect.
     ///
-    /// [`Resumed::Raised`] holds `error` itself if nothing caught it. Otherwise the results and the failures are those of
+    /// [`RunResult::Raised`] holds `error` itself if nothing caught it. Otherwise the results and the failures are those of
     /// [`Host::resume`]. A new coroutine runs none of its code: it fails with `error`.
     ///
     /// `error` can be any value. [`Host::new_error`] makes an error object.
-    pub fn resume_error(&mut self, co: &Root, error: &Root) -> Result<Resumed, Fault> {
+    pub fn resume_error(&mut self, co: &Root, error: &Root) -> Result<RunResult, Fault> {
         self.check_free(co)?;
-        let top = self.base.stack_top()?;
         let co = self.read_root(co)?.word().bits();
         let error = self.read_root(error)?.word().bits();
-        let resumed = self.run(Export::RunCoroutineError, &[co, error]);
-        let popped = self.base.pop_to(top);
-        let resumed = resumed?;
-        popped?;
-        Ok(resumed)
+        self.run(Export::ResumeCoroutineError, &[co, error])
     }
 
     /// Ends what the coroutine `co` was doing, so that it is ready for [`Host::run_in_coroutine`]. It keeps its stack. May collect.
@@ -130,12 +125,14 @@ impl Host<'_> {
     /// fails as [`Host::resume`] does.
     pub fn reset(&mut self, co: &Root) -> Result<Option<Raised>, Fault> {
         self.check_free(co)?;
-        let top = self.base.stack_top()?;
-        let raised = self.close(co, Word::from_bits(VALUE_FALSE));
-        let popped = self.base.pop_to(top);
-        let raised = raised?;
-        popped?;
-        Ok(raised)
+        let co = self.read_root(co)?.word().bits();
+        match self.run(Export::RunClose, &[co, VALUE_FALSE])? {
+            RunResult::Raised(raised) => Ok(Some(raised)),
+            RunResult::Returned(values) | RunResult::Yielded(values) | RunResult::HostYielded(values) => {
+                self.base.pop_to(values.first())?;
+                Ok(None)
+            }
+        }
     }
 
     /// Returns the items of the proper list at `slot`.
@@ -148,84 +145,39 @@ impl Host<'_> {
         Ok(roots)
     }
 
-    /// Calls the procedure at `procedure` with the values at `args` in the coroutine `co`: one of a program, or the
-    /// [`Chunk::procedure`](crate::host::Chunk::procedure) of a load. May collect.
+    /// Calls the procedure below the top `nargs` slots with them as its arguments, in the coroutine `co`: a procedure of a program, or the
+    /// [`Chunk::procedure`](crate::host::Chunk::procedure) of a load. Takes the procedure and the arguments off the stack, also if it fails.
+    /// May collect.
     ///
     /// Code in the main coroutine ([`Host::main_coroutine`]) cannot yield. Any other coroutine may be new, dead or reset. One that is
     /// suspended fails the call with [`Fault::Suspended`] and stays as it is: end what it was doing with [`Host::reset`] first.
     ///
-    /// A procedure that does not take that many arguments gives [`Resumed::Raised`]. Fails with
-    /// [`Fault::WrongType`], and leaves `co` as it is, if there is no procedure at `procedure`. The other failures are those of
+    /// A procedure that does not take that many arguments gives [`RunResult::Raised`]. Fails with
+    /// [`Fault::WrongType`], and leaves `co` as it is, if there is no procedure below the arguments. The other failures are those of
     /// [`Host::resume`].
     ///
     /// ```
-    /// use ragwort::host::{Fault, Host, Resumed, Root};
+    /// use ragwort::host::{Fault, Host, Root, RunResult};
     ///
     /// /// Calls `on-message`, which `module` provides, with `text`.
-    /// fn on_message(host: &mut Host<'_>, module: &Root, co: &Root, text: &str) -> Result<Option<Resumed>, Fault> {
-    ///     let Some(handler) = host.push_provided(module, "on-message")? else { return Ok(None) };
-    ///     let text = host.push_string(text)?;
-    ///     Ok(Some(host.run_in_coroutine(co, handler, &[text])?))
+    /// fn on_message(host: &mut Host<'_>, module: &Root, co: &Root, text: &str) -> Result<Option<RunResult>, Fault> {
+    ///     if host.push_provided(module, "on-message")?.is_none() {
+    ///         return Ok(None);
+    ///     }
+    ///     host.push_string(text)?;
+    ///     Ok(Some(host.run_in_coroutine(co, 1)?))
     /// }
     /// ```
-    pub fn run_in_coroutine(&mut self, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Resumed, Fault> {
-        self.check_free(co)?;
-        if self.is_suspended(co)? {
-            return Err(Fault::Suspended);
+    pub fn run_in_coroutine(&mut self, co: &Root, nargs: u32) -> Result<RunResult, Fault> {
+        if let Err(fault) = self.check_depth() {
+            self.base.pop_args(nargs.saturating_add(1))?;
+            return Err(fault);
         }
-        let top = self.base.stack_top()?;
-        let resumed = self.run_above(co, procedure, args);
-        let popped = self.base.pop_to(top);
-        let resumed = resumed?;
-        popped?;
-        Ok(resumed)
-    }
-
-    /// Does the work of [`Host::run_in_coroutine`], and leaves what it pushed on the stack.
-    fn run_above(&mut self, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Resumed, Fault> {
-        if self.base.slot(procedure)?.kind() != Kind::Procedure {
-            return Err(Fault::WrongType);
-        }
-        let mut list = self.base.push_args(&[Word::from_bits(VALUE_NULL)])?;
-        for arg in args.iter().rev() {
-            list = self.push_cons(*arg, list)?;
-        }
-        let main = self.base.main_coroutine()?.word();
-        let procedure = self.base.slot(procedure)?.word();
-        if self.read_root(co)?.word() == main {
-            let list = self.base.slot(list)?.word().bits();
-            return self.run(Export::RunProcedure, &[procedure.bits(), list]);
-        }
-        if let Some(raised) = self.close(co, procedure)? {
-            return Ok(Resumed::Raised(raised));
-        }
-        self.resume_with(co, list)
-    }
-
-    /// Does the work of [`Host::resume`], and leaves what it pushed on the stack.
-    fn resume_above(&mut self, co: &Root, values: &[&Root]) -> Result<Resumed, Fault> {
-        let mut list = self.base.push_args(&[Word::from_bits(VALUE_NULL)])?;
-        for value in values.iter().rev() {
-            let value = self.push_root(value)?;
-            list = self.push_cons(value, list)?;
-        }
-        self.resume_with(co, list)
-    }
-
-    /// Resumes the coroutine `co` with the items of the list at `list`.
-    fn resume_with(&mut self, co: &Root, list: Slot) -> Result<Resumed, Fault> {
-        let list = self.base.slot(list)?.word().bits();
-        let co = self.read_root(co)?.word().bits();
-        self.run(Export::RunCoroutine, &[co, list])
-    }
-
-    /// Closes the coroutine `co`, or resets it to the procedure `renew` unless that is `#f`. Returns the value that an `after` thunk
-    /// raised. Leaves what it pushed on the stack.
-    fn close(&mut self, co: &Root, renew: Word) -> Result<Option<Raised>, Fault> {
-        let co = self.read_root(co)?.word().bits();
-        match self.run(Export::RunClose, &[co, renew.bits()])? {
-            Resumed::Raised(raised) => Ok(Some(raised)),
-            _ => Ok(None),
+        let word = self.read_root(co)?.word().bits();
+        match self.run(Export::RunInCoroutine, &[word, u64::from(nargs)]) {
+            // The runtime refuses a coroutine that runs and one that is suspended in the same way.
+            Err(Fault::Busy) if self.is_suspended(co)? => Err(Fault::Suspended),
+            ended => ended,
         }
     }
 
@@ -239,32 +191,37 @@ impl Host<'_> {
         result
     }
 
-    /// Calls `export`, which runs compiled code and returns a list of how that ended and the values. Leaves the list on the stack.
-    fn run(&mut self, export: Export, args: &[u64]) -> Result<Resumed, Fault> {
-        let ended = self.call_running(export, args)?;
-        let ended = self.base.view_cells::<objects::Pair>(ended)?.ok_or(Fault::Malformed)?;
-        let how = ended.head().word().bits();
-        let values = ended.tail();
-        if how == VALUE_FALSE {
-            let raised = values.view_cells::<objects::Pair>()?.ok_or(Fault::Malformed)?;
-            let value = raised.head().word();
-            let trace = raised.tail().view_cells::<objects::Pair>()?.ok_or(Fault::Malformed)?.head().word();
-            // The list on the stack keeps the trace alive.
-            let value = self.root_word(value)?;
-            let trace = if trace.bits() == VALUE_FALSE {
-                None
-            } else {
-                Some(self.root_word(trace)?)
-            };
-            return Ok(Resumed::Raised(Raised { value, trace }));
-        }
-        let values = values.word();
-        let values = self.root_word(values)?;
+    /// Calls `export`, which runs compiled code and returns how that ended. Leaves its values on the stack.
+    fn run(&mut self, export: Export, args: &[u64]) -> Result<RunResult, Fault> {
+        let outer = self.state.runs();
+        self.state.set_runs(outer + 1);
+        let how = self.base.call_status(export, args);
+        self.state.set_runs(outer);
+        let how = how? as i32;
+        let (first, count) = self.base.results()?;
+        let values = Args::new(first, count);
         match how {
-            VALUE_TRUE => Ok(Resumed::Returned(values)),
-            VALUE_NIL => Ok(Resumed::Yielded(values)),
-            VALUE_NONE => Ok(Resumed::HostYielded(values)),
+            RUN_STATUS_RETURNED => Ok(RunResult::Returned(values)),
+            RUN_STATUS_YIELDED => Ok(RunResult::Yielded(values)),
+            RUN_STATUS_HOST_YIELDED => Ok(RunResult::HostYielded(values)),
+            RUN_STATUS_RAISED => {
+                let raised = self.raised(values);
+                self.base.pop_to(first)?;
+                Ok(RunResult::Raised(raised?))
+            }
             _ => Err(Fault::Malformed),
         }
+    }
+
+    /// Returns what a run raised, which left the value and its trace in `values`.
+    fn raised(&mut self, values: Args) -> Result<Raised, Fault> {
+        let value = self.root_slot(values.at(0)?)?;
+        let trace = values.at(1)?;
+        let trace = if self.base.slot(trace)?.word().bits() == VALUE_FALSE {
+            None
+        } else {
+            Some(self.root_slot(trace)?)
+        };
+        Ok(Raised { value, trace })
     }
 }

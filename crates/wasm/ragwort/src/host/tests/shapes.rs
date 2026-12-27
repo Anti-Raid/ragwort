@@ -2,8 +2,8 @@ use ragwort_wasm_engine::layout::INDEX_SHIFT;
 
 use crate::host::base::objects::{Box, TableRecord};
 use crate::host::base::{Export, GcRef, Kind, Word, records};
-use crate::host::support::{FUEL, Loader, fixnum, runtime};
-use crate::host::{Fault, Host, PrintMode, Resumed, Root, Shape};
+use crate::host::support::{Ended, FUEL, Loader, fixnum, runtime};
+use crate::host::{Fault, Host, PrintMode, Root, Shape};
 
 /// Returns `count` names of keys.
 fn names(count: usize) -> Vec<String> {
@@ -94,12 +94,12 @@ fn give_user(loader: &mut Loader, module: &Root, name: &str, frozen: bool) -> St
     }
     let procedure = host.push_provided(module, name).expect("the module").expect("the procedure");
     let main = host.main_coroutine().expect("room");
-    let value = match host.run_in_coroutine(&main, procedure, &[table]).expect("the call runs") {
-        Resumed::Returned(values) => {
+    let value = match Ended::call(&mut host, &main, procedure, &[table]).expect("the call runs") {
+        Ended::Returned(values) => {
             let values = host.push_root(&values).expect("room");
             host.read_list(values).expect("the values").remove(0)
         }
-        Resumed::Raised(raised) => {
+        Ended::Raised(raised) => {
             return host.render_raised(&raised).expect("the report").lines().next().unwrap_or_default().to_string();
         }
         _ => panic!("the call neither returned nor raised"),

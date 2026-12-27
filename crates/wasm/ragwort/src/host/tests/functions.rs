@@ -6,8 +6,8 @@ use ragwort_wasm_engine::layout::{HOST_STATUS_FAULT, HOST_STATUS_RAISE, HOST_STA
 
 use crate::host::base::{Kind, objects};
 use crate::host::code::call::Caller;
-use crate::host::support::{FUEL, Loader, Outcome, stack, start};
-use crate::host::{PrintMode, Resumed};
+use crate::host::support::{Ended, FUEL, Loader, Outcome, stack, start};
+use crate::host::{PrintMode};
 
 use super::*;
 
@@ -656,7 +656,7 @@ fn what_a_function_leaves_on_the_stack_goes_with_its_call() {
     let number = host.push_integer(5).unwrap();
     let top = host.base().stack_top().unwrap();
     for _ in 0..3 {
-        assert!(matches!(host.run_in_coroutine(&co, on, &[number]).unwrap(), Resumed::Returned(_)));
+        assert!(matches!(Ended::call(&mut host, &co, on, &[number]).unwrap(), Ended::Returned(_)));
         assert_eq!(host.base().stack_top().unwrap(), top);
     }
     assert_eq!(host.read_integer(number), Ok(5));
@@ -686,7 +686,7 @@ fn runtimes_share_a_table_and_no_state() {
             let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
             let counter = host.push_external(Rc::clone(counter)).unwrap();
             let number = host.push_integer(5).unwrap();
-            let Resumed::Returned(values) = host.run_in_coroutine(&co, on, &[counter, number]).unwrap() else { panic!("it returns") };
+            let Ended::Returned(values) = Ended::call(&mut host, &co, on, &[counter, number]).unwrap() else { panic!("it returns") };
             let values = host.push_root(&values).unwrap();
             let values = host.read_list(values).unwrap();
             let total = host.push_root(&values[0]).unwrap();
@@ -707,8 +707,8 @@ fn a_call_with_an_unused_result_is_dropped_only_if_the_flag_allows_it() {
     let main = host.main_coroutine().unwrap();
     let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
     let external = host.push_external(Rc::clone(&counter)).unwrap();
-    let ran = host.run_in_coroutine(&main, on, &[external]).unwrap();
-    assert!(matches!(ran, Resumed::Returned(_)));
+    let ran = Ended::call(&mut host, &main, on, &[external]).unwrap();
+    assert!(matches!(ran, Ended::Returned(_)));
     assert_eq!(counter.get(), 1);
 }
 
@@ -767,9 +767,9 @@ fn state_arrives_as_an_external() {
     let on = host.push_provided(&module, "on").unwrap().expect("a provided name");
     let external = host.push_external(Rc::clone(&outbox)).unwrap();
     let name = host.push_string("ada").unwrap();
-    let ran = host.run_in_coroutine(&main, on, &[external, name]).unwrap();
-    assert!(matches!(ran, Resumed::Returned(_)));
-    let ran = host.run_in_coroutine(&main, on, &[name, name]).unwrap();
-    assert!(matches!(ran, Resumed::Raised(_)));
+    let ran = Ended::call(&mut host, &main, on, &[external, name]).unwrap();
+    assert!(matches!(ran, Ended::Returned(_)));
+    let ran = Ended::call(&mut host, &main, on, &[name, name]).unwrap();
+    assert!(matches!(ran, Ended::Raised(_)));
     assert_eq!(*outbox.borrow(), ["hi ada"]);
 }

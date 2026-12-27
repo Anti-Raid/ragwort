@@ -1,7 +1,7 @@
 //! The calls that a run gives for a raised value that nothing caught.
 
-use super::support::{FUEL, Loader, Outcome};
-use crate::host::{PrintMode, Raised, Resumed, Root};
+use super::support::{Ended, FUEL, Loader, Outcome};
+use crate::host::{PrintMode, Raised, Root};
 
 const HEAP: u32 = 48 << 20;
 
@@ -158,7 +158,7 @@ fn an_error_that_the_host_raises_has_the_calls_it_is_raised_in() {
             if reset {
                 host.reset(&co).expect("the coroutine resets").expect("the thunk raises")
             } else {
-                let Resumed::Raised(raised) = host.resume_error(&co, &stop).expect("the coroutine runs") else { panic!("nothing catches it") };
+                let Ended::Raised(raised) = Ended::raise(&mut host, &co, &stop).expect("the coroutine runs") else { panic!("nothing catches it") };
                 raised
             }
         };
@@ -214,7 +214,7 @@ fn work_after(loader: &mut Loader, clauses: &str, depth: usize) -> u64 {
     let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
     let procedure = host.push_root(&catch).expect("room");
-    host.run_in_coroutine(&co, procedure, &[]).expect("the call runs");
+    Ended::call(&mut host, &co, procedure, &[]).expect("the call runs");
     host.base().work_left().expect("the work left")
 }
 

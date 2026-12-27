@@ -70,12 +70,10 @@ You must supply both when instantiating the module, even if you never intend to 
 3. **Cache fixed addresses:**
    Once `gch_init` succeeds, you can query and cache the fixed linear-memory addresses you need:
    - Stable for the entire life of the Wasm instance (even before `gch_init`):
-     `gc_last_error_addr()`, `gc_work_addr()`, `gc_stack_window()`, `gch_compiler_options_addr()`, `gc_hint_epoch_addr()`, `gch_support_module()`, `gch_support_module_len()`.
+     `gc_last_error_addr()`, `gc_work_addr()`, `gc_stack_window()`, `gch_compiler_options_addr()`, `gc_hint_epoch_addr()`.
    - Stable until the next `gch_init` or `gch_reset`:
      `gc_heap_base()`, `gc_records_base()`, `gc_marking_addr()`, `gc_alloc_window()`, `gc_root_window()`, `gch_external_marks()`, `gch_scratch_window()`.
    - Also callable before `gch_init`: `gc_layout_stamp()`, `gch_reset()`, `gc_hint_cells()`.
-4. **Instantiate the support module** (if running compiled Scheme code):
-   Read the `gch_support_module_len()` bytes starting at `gch_support_module()`, instantiate them into the runtime's function table, and call the support module's `init` export. See [Loading, Running & Coroutines](loading-and-coroutines.md#3-implementing-ragworthost_link).
 
 To tear down the arena without discarding the Wasm instance, call `gch_reset()` (only allowed when no compiled code is running).
 
@@ -105,7 +103,7 @@ To defragment memory, the GC sometimes **moves** live objects to new addresses i
 **When can objects move?**
 Only when **no compiled Scheme code is currently running** — specifically, during these calls:
 
-- Running or loading code from the top level: `gch_run_procedure`, `gch_run_coroutine`, `gch_run_coroutine_error`, `gch_run_close`, `gch_load_module` (each does any due GC work right when it starts; if an argument moves, the runtime automatically hands the moved object to the code it runs).
+- Running or loading code from the top level: `gch_run_in_coroutine`, `gch_resume_coroutine`, `gch_resume_coroutine_error`, `gch_run_close`, `gch_load_module` (each does any due GC work right when it starts; if an argument moves, the runtime automatically hands the moved object to the code it runs).
 - Explicit GC maintenance: `gch_maybe_collect`, `gch_collect`, `gch_collect_minor`, `gch_collect_slice`, `gch_collect_evacuating`, `gch_trim`.
 
 **When do objects NOT move?**

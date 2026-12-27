@@ -8,12 +8,12 @@ use crate::host::{MAX_NESTED_RUNS, Root};
 use super::*;
 
 /// Returns a list of how a run ended and its values. A fault that does not end the outer run gives a list of its message.
-fn told(host: &mut Host<'_>, ran: Result<Resumed, Fault>) -> Result<Reply, Failure> {
+fn told(host: &mut Host<'_>, ran: Result<Ended, Fault>) -> Result<Reply, Failure> {
     let (how, values) = match ran {
-        Ok(Resumed::Returned(values)) => ("returned", host.push_root(&values)?),
-        Ok(Resumed::Yielded(values)) => ("yielded", host.push_root(&values)?),
-        Ok(Resumed::HostYielded(values)) => ("host-yielded", host.push_root(&values)?),
-        Ok(Resumed::Raised(raised)) => {
+        Ok(Ended::Returned(values)) => ("returned", host.push_root(&values)?),
+        Ok(Ended::Yielded(values)) => ("yielded", host.push_root(&values)?),
+        Ok(Ended::HostYielded(values)) => ("host-yielded", host.push_root(&values)?),
+        Ok(Ended::Raised(raised)) => {
             let raised = host.push_root(&raised.value)?;
             let end = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;
             ("raised", host.push_cons(raised, end)?)
@@ -41,14 +41,14 @@ fn rest(args: Args, first: u32) -> Result<Vec<Slot>, Fault> {
 /// `(run-new f arg ...)`: calls `f` on a new coroutine.
 fn run_new(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.new_coroutine()?;
-    let ran = host.run_in_coroutine(&co, args.at(0)?, &rest(args, 1)?);
+    let ran = Ended::call(host, &co, args.at(0)?, &rest(args, 1)?);
     told(host, ran)
 }
 
 /// `(run-in co f arg ...)`: calls `f` on the coroutine `co`.
 fn run_in(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.root_slot(args.at(0)?)?;
-    let ran = host.run_in_coroutine(&co, args.at(1)?, &rest(args, 2)?);
+    let ran = Ended::call(host, &co, args.at(1)?, &rest(args, 2)?);
     told(host, ran)
 }
 
@@ -60,7 +60,7 @@ fn resume(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
         values.push(host.root_slot(slot)?);
     }
     let values: Vec<&Root> = values.iter().collect();
-    let ran = host.resume(&co, &values);
+    let ran = Ended::resume(host, &co, &values);
     told(host, ran)
 }
 
@@ -68,7 +68,7 @@ fn resume(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
 fn resume_error(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.root_slot(args.at(0)?)?;
     let error = host.root_slot(args.at(1)?)?;
-    let ran = host.resume_error(&co, &error);
+    let ran = Ended::raise(host, &co, &error);
     told(host, ran)
 }
 
@@ -77,7 +77,7 @@ fn reset(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.root_slot(args.at(0)?)?;
     match host.reset(&co) {
         Ok(None) => Ok(Reply::Value(host.push_void()?)),
-        Ok(Some(raised)) => told(host, Ok(Resumed::Raised(raised))),
+        Ok(Some(raised)) => told(host, Ok(Ended::Raised(raised))),
         Err(fault) => told(host, Err(fault)),
     }
 }
@@ -89,9 +89,9 @@ fn load(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let libraries = host.push_table()?;
     match Outcome::of(host, "inner", &[("inner", &text)], libraries, &[], &co) {
         Ok(Outcome::Ran { last, .. }) => Ok(Reply::Value(host.push_root(&last)?)),
-        Ok(Outcome::Yielded(values)) => told(host, Ok(Resumed::Yielded(values))),
-        Ok(Outcome::HostYielded(values)) => told(host, Ok(Resumed::HostYielded(values))),
-        Ok(Outcome::Raised(raised)) => told(host, Ok(Resumed::Raised(raised))),
+        Ok(Outcome::Yielded(values)) => told(host, Ok(Ended::Yielded(values))),
+        Ok(Outcome::HostYielded(values)) => told(host, Ok(Ended::HostYielded(values))),
+        Ok(Outcome::Raised(raised)) => told(host, Ok(Ended::Raised(raised))),
         Ok(Outcome::Failed(error)) => {
             let error = host.push_root(&error)?;
             let problem = host.load_problem(error)?.message;
@@ -111,7 +111,7 @@ fn refuel(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
 /// `(swallow f)`: runs `f` and hides every failure.
 fn swallow(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.new_coroutine()?;
-    let _ran = host.run_in_coroutine(&co, args.at(0)?, &[]);
+    let _ran = Ended::call(host, &co, args.at(0)?, &[]);
     Ok(Reply::Value(host.base_mut().push_args(&[Word::from_bits(VALUE_VOID)])?))
 }
 

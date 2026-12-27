@@ -546,8 +546,6 @@ impl Linked {
     /// so a test makes its struct types before its other values.
     fn struct_types<const COUNT: usize>(&mut self, source: &str) -> [u64; COUNT] {
         STRUCT_TYPES.take();
-        // A load needs the table slot of the support functions. No code runs here, so any slot will do.
-        assert_eq!(self.runtime_call::<i32, i32>("gcc_set_support", 0), 0);
         let (name, source) = (self.string("structs"), self.string(source));
         let none = Value::FALSE.to_bits() as i64;
         let loaded = self.runtime_value::<(i64, i64, i64, i64)>("gch_load_module", (name as i64, source as i64, none, none));

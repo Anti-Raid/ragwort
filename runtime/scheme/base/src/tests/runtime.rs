@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ragwort::host::base::Export;
-use ragwort::host::{CompilerOptions, LoadProblem, Loaded, PrintMode, Raised, Resumed, Root, Runtime};
+use ragwort::host::{CompilerOptions, LoadProblem, Loaded, PrintMode, Raised, Root, RunResult, Runtime};
 use ragwort_common_core::Fault;
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
@@ -131,20 +131,18 @@ impl TestRuntime {
             Loaded::Failed(error) => return Ok(Outcome::Failed(error)),
         };
         let main = host.main_coroutine().map_err(fault_of)?;
-        match host.run_in_coroutine(&main, chunk.procedure, &[]).map_err(fault_of)? {
-            Resumed::Returned(values) => {
-                let values = host.push_root(&values).map_err(fault_of)?;
-                let last = match host.read_list(values).map_err(fault_of)?.first() {
-                    Some(last) => last.clone(),
-                    None => {
-                        let void = host.push_void().map_err(fault_of)?;
-                        host.root_slot(void).map_err(fault_of)?
-                    }
+        match host.run_in_coroutine(&main, 0).map_err(fault_of)? {
+            RunResult::Returned(values) => {
+                let last = if values.is_empty() {
+                    host.push_void()
+                } else {
+                    values.at(0)
                 };
+                let last = host.root_slot(last.map_err(fault_of)?).map_err(fault_of)?;
                 Ok(Outcome::Ran { module: chunk.module, last, warnings: chunk.warnings })
             }
-            Resumed::Raised(raised) => Ok(Outcome::Raised(raised)),
-            Resumed::Yielded(_) | Resumed::HostYielded(_) => panic!("a form of the main coroutine yielded"),
+            RunResult::Raised(raised) => Ok(Outcome::Raised(raised)),
+            RunResult::Yielded(_) | RunResult::HostYielded(_) => panic!("a form of the main coroutine yielded"),
         }
     }
 

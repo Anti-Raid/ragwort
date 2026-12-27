@@ -258,7 +258,6 @@ fn collections_between_calls_keep_the_stack() {
 #[test]
 fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines() {
     assert_eq!(gch_init(4 << 20, 8), OK);
-    assert_eq!(gcc_set_support(0), OK);
     assert_eq!(gch_set_work(u64::MAX / 4), OK);
 
     let cl = gcc_make_closure(1, 0, 0);

@@ -34,18 +34,6 @@ fn a_precompiled_runtime_runs_in_another_engine() {
     assert!(matches!(refused, Err(EngineError::Module(_))));
 }
 
-/// Returns the support module, as every load of source links it first.
-fn support_module(engine: &Wasmtime, runtime: &Module) -> Vec<u8> {
-    let mut instance = instance(engine, runtime, &[]);
-    let (mut start, mut len) = ([0], [0]);
-    instance.call(Export::Init, &[16 << 20, 64], &mut [0]).expect("gch_init");
-    instance.call(Export::SupportModule, &[], &mut start).expect("gch_support_module");
-    instance.call(Export::SupportModuleLen, &[], &mut len).expect("gch_support_module_len");
-    let mut bytes = vec![0; len[0] as usize];
-    instance.read(start[0] as u32, &mut bytes).expect("the support module");
-    bytes
-}
-
 /// Loads `code` in a new runtime of `engine`.
 fn load_code(engine: &Wasmtime, runtime: &Module, code: &[u8]) {
     let mut instance = instance(engine, runtime, &[]);
@@ -54,12 +42,13 @@ fn load_code(engine: &Wasmtime, runtime: &Module, code: &[u8]) {
 
 #[test]
 fn precompiled_code_is_used_for_the_same_module_only() {
+    // A module with one function that does nothing.
+    const MODULE: &[u8] = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0a\x04\x01\x02\0\x0b";
     // A module with an empty custom section.
     const OTHER: &[u8] = b"\0asm\x01\0\0\0\0\x02\x01x";
     let first = Wasmtime::with_options(OPTIONS).expect("an engine");
     let runtime = first.load(&asset()).expect("the runtime compiles");
-    let support = support_module(&first, &runtime);
-    load_code(&first, &runtime, &support);
+    load_code(&first, &runtime, MODULE);
     let bytes = first.precompiled_code().expect("the code");
     let compiled = first.compiled_modules();
     assert!(compiled > 0);
@@ -69,7 +58,7 @@ fn precompiled_code_is_used_for_the_same_module_only() {
     // SAFETY: the unchanged output of `precompiled_code`.
     unsafe { second.load_precompiled_code(&bytes) }.expect("the code loads");
     assert_eq!(second.compiled_modules(), compiled);
-    load_code(&second, &runtime, &support);
+    load_code(&second, &runtime, MODULE);
     assert_eq!(second.compiled_modules(), compiled, "nothing was compiled again");
     assert_eq!(second.precompiled_code().expect("the code"), bytes);
     load_code(&second, &runtime, OTHER);

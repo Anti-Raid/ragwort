@@ -74,9 +74,9 @@ pub(crate) enum Finished {
 /// What a run starts with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Start {
-    /// Calls the procedure with the items of a list.
+    /// Calls the procedure with the values on the stack.
     Call,
-    /// Resumes the coroutine with the items of a list.
+    /// Resumes the coroutine with the values on the stack.
     Resume,
     /// Resumes the coroutine by raising a value in it.
     ResumeError,
@@ -178,12 +178,12 @@ pub(crate) fn is_procedure(procedure: u64) -> bool {
     with_arena_mut(false, |rt| rt.arena.mutate(|mc| Value::from_bits(procedure).downcast::<LiteClosure>(mc).is_some()))
 }
 
-/// Starts with `first`, a procedure or a coroutine, and `rest` on the running segment, and runs until that ends. `rest` is the list or
-/// the value that `start` needs.
-pub(crate) fn run(start: Start, first: u64, rest: u64) -> Result<Finished, i32> {
+/// Starts with `lead`, a procedure or a coroutine, and runs until that ends. It gets the values from slot `from` of the running stack on,
+/// or `rest` if `start` needs one value of its own. The stack is cut to slot `first`.
+pub(crate) fn run(start: Start, first: usize, from: usize, lead: u64, rest: Option<u64>) -> Result<Finished, i32> {
     let (origin, mut state) = with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
         let Runtime { arena, stacks, .. } = rt;
-        arena.mutate(|mc| stacks.start_lite(mc, start, Value::from_bits(first), Value::from_bits(rest)))
+        arena.mutate(|mc| stacks.start_lite(mc, start, first, from, Value::from_bits(lead), rest.map(Value::from_bits)))
     })?;
     let mut collected = None;
     loop {
@@ -272,32 +272,34 @@ impl Stacks {
         }
     }
 
-    /// Puts what a run starts with onto the running segment. Returns where the run starts, and its state.
-    fn start_lite<'gc>(&mut self, mc: &Mutation<'gc>, start: Start, first: Value<'gc>, rest: Value<'gc>) -> Result<(Origin, State), i32> {
-        let entry = self.used()?;
-        let leading = [first, Value::from_bits(0)];
+    /// Puts what a run starts with onto the running segment: see [`run`]. Returns where the run starts, and its state.
+    fn start_lite<'gc>(
+        &mut self,
+        mc: &Mutation<'gc>,
+        start: Start,
+        first: usize,
+        from: usize,
+        lead: Value<'gc>,
+        rest: Option<Value<'gc>>,
+    ) -> Result<(Origin, State), i32> {
+        // The first link of a run is 0.
+        let leading = [lead.to_bits(), 0];
+        let count = self.make_head(mc, first, from, leading.len())?;
+        let (segment, _) = self.arguments(mc, 0)?;
+        for (slot, word) in segment.item_slots::<slot::u64>(mc).words().iter().skip(first).zip(leading) {
+            slot.set(word);
+        }
+        if let Some(rest) = rest {
+            self.put(mc, 1, std::iter::once(rest))?;
+        }
         let pending = match start {
-            Start::Call | Start::Resume => {
-                let pairs = Pairs::new(mc);
-                let count = pairs.list_len(rest).and_then(|count| usize::try_from(count).ok()).ok_or(crate::ERR_TYPE)?;
-                self.put(mc, leading.len() + count, leading.into_iter().chain(pairs.elements(rest)))?;
-                if start == Start::Call {
-                    Pending::Call(count)
-                } else {
-                    Pending::Resume(count)
-                }
-            }
-            Start::ResumeError | Start::Close => {
-                self.put(mc, leading.len() + 1, leading.into_iter().chain([rest]))?;
-                if start == Start::Close {
-                    Pending::Close
-                } else {
-                    Pending::ResumeError
-                }
-            }
+            Start::Call => Pending::Call(count),
+            Start::Resume => Pending::Resume(count),
+            Start::ResumeError => Pending::ResumeError,
+            Start::Close => Pending::Close,
         };
-        let origin = Origin { home: self.current, entry, winders: self.winders(mc) };
-        Ok((origin, State { base: entry + 2, pc: 0, open_end: 0, pending: Some(pending), in_host_call: false }))
+        let origin = Origin { home: self.current, entry: first, winders: self.winders(mc) };
+        Ok((origin, State { base: first + 2, pc: 0, open_end: 0, pending: Some(pending), in_host_call: false }))
     }
 }
 

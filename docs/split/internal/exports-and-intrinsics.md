@@ -3,7 +3,7 @@
 Part of the [Ragwort Internal / Compiled-Code ABI](README.md).
 
 This page lists:
-1. The `gcc_` exports of `ragwort_wasm_gc.wasm`, called **exclusively by compiled Scheme modules and the support module** (hosts simply pass these through when instantiating compiled modules).
+1. The `gcc_` exports of `ragwort_wasm_gc.wasm`, called **exclusively by compiled Scheme modules and the support functions** (hosts simply pass these through when instantiating compiled modules).
 2. The `gci_<name>` stack calling convention for Scheme intrinsics.
 3. The complete list of all **282** `gci_<name>` intrinsic exports.
 
@@ -30,7 +30,7 @@ This page lists:
 
 | Export | Signature | Description |
 | --- | --- | --- |
-| `gcc_set_support` | `(base: u32) -> i32` | Records the support module's `env.table` base index (persists across `gch_init`). |
+| `gcc_support_slot` | `(which: u32) -> u32` | Table slot of [support function](calling-convention-and-control.md#the-17-support-functions) number `which`, or `0` if there is none. Only the support functions call it, for the records that they write. |
 | `gcc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | Registers an exception guard (`resume` -> `handler`; bit 31 = `#:no-traceback`, bit 30 = save trace for `gcc_caught_trace`). Forgotten together with its form (when the form is freed, or on `gch_init` / `gch_reset`). |
 | `gcc_capture` | `(kind: u32) -> u64` | Captures a `full` (`call/cc`) or `escape` (`call/ec`) continuation above `Window.delimiter`. Never triggers GC. |
 | `gcc_throw` | `(k: u64, val: u64) -> i32` | Throws `val` (or `VALUES`) to continuation `k`, running winders; returns landing record offset (or negative fatal status). |

@@ -131,8 +131,6 @@ exports! {
     fn gc_marking_addr() -> u32 = crate::marking_addr;
     fn gc_alloc_window() -> u32 = crate::alloc_window;
     fn gc_layout_stamp() -> u64 = crate::layout_stamp;
-    fn gch_support_module() -> u32 = crate::support_module;
-    fn gch_support_module_len() -> u32 = crate::support_module_len;
     fn gch_reset() = crate::reset;
     fn gc_last_error_addr() -> u32 = crate::last_error_addr;
     fn gc_hint_epoch_addr() -> u32 = crate::hints::hint_epoch_addr;
@@ -253,7 +251,7 @@ exports! {
     fn gcc_make_case_closure(table_base: u32, clauses: value, upvalues: u32) -> value = crate::control::make_case_closure;
     fn gcc_closure_set(cl: value, index: u32, val: value) -> i32 = crate::control::closure_set;
     fn gcc_make_winder(before: value, after: value, parent: value) -> value = crate::control::make_winder;
-    fn gcc_set_support(base: u32) -> i32 = crate::coroutines::records::set_support;
+    fn gcc_support_slot(which: u32) -> u32 = crate::support::support_slot;
     fn gcc_add_guard(resume: u32, handler: u32, winders: u32) -> i32 = crate::coroutines::records::add_guard;
     fn gcc_capture(kind: u32) -> value = crate::coroutines::records::capture;
     fn gcc_throw(k: value, val: value) -> i32 = crate::coroutines::records::throw;
@@ -302,10 +300,10 @@ exports! {
     fn gch_charge(bytes: i64, against_heap: u32) -> i32 = crate::control::charge;
     fn gch_external_marks() -> u32 = crate::control::external_marks;
     fn gch_grow_external_marks(len: u32) -> i32 = crate::control::grow_external_marks;
-    fn gch_run_procedure(procedure: value, arguments: value) -> value = crate::calls::run_procedure;
-    fn gch_run_coroutine(co: value, values: value) -> value = crate::calls::run_coroutine;
-    fn gch_run_coroutine_error(co: value, error: value) -> value = crate::calls::run_coroutine_error;
-    fn gch_run_close(co: value, renew: value) -> value = crate::calls::run_close;
+    fn gch_run_in_coroutine(co: value, count: u32) -> i32 = crate::calls::run_in_coroutine;
+    fn gch_resume_coroutine(co: value, count: u32) -> i32 = crate::calls::resume_coroutine;
+    fn gch_resume_coroutine_error(co: value, error: value) -> i32 = crate::calls::resume_coroutine_error;
+    fn gch_run_close(co: value, renew: value) -> i32 = crate::calls::run_close;
     fn gch_load_module(name: value, sources: value, libraries: value, implicit: value) -> value = crate::compile::load_module;
     fn gch_set_hosts(decls: value) -> i32 = crate::compile::set_hosts;
     fn gch_host_clash() -> i32 = crate::compile::host_clash;

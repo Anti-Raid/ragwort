@@ -46,8 +46,8 @@ bitflags::bitflags! {
     }
 }
 
-/// The arguments of a call of a host function. They stay on the stack while the function runs, so whatever it calls, they stay
-/// valid.
+/// Values next to each other on the stack: the arguments of a call of a host function, or what a [run](crate::host::RunResult) left. The
+/// arguments of a host function stay on the stack while it runs, so whatever it calls, they stay valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Args {
     first: Slot,
@@ -118,7 +118,7 @@ pub enum Reply {
     /// ```
     TailCall { nargs: u32 },
     /// The coroutine that called the function yields the top `nargs` slots, the last value on top, as `co/yield` does. They go to
-    /// whoever resumed it: a script, or the host as [`Resumed::Yielded`](crate::host::Resumed::Yielded). What it is resumed with is the
+    /// whoever resumed it: a script, or the host as [`RunResult::Yielded`](crate::host::RunResult::Yielded). What it is resumed with is the
     /// result of the call.
     ///
     /// ```
@@ -140,7 +140,7 @@ pub enum Reply {
     ///
     /// Raises `no-coroutine` on the main coroutine, and `not-pending` on one that is closing.
     Yield { nargs: u32 },
-    /// The top `nargs` slots go to the host as [`Resumed::HostYielded`](crate::host::Resumed::HostYielded), past every script that
+    /// The top `nargs` slots go to the host as [`RunResult::HostYielded`](crate::host::RunResult::HostYielded), past every script that
     /// resumed a coroutine on the way: the coroutine that the host resumed waits, with all those that it resumed. The host resumes that
     /// one with [`Host::resume`], and the values are the result of the call. [`Host::resume_error`] raises an error there instead.
     ///

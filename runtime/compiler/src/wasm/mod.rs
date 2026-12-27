@@ -41,6 +41,26 @@ pub(crate) fn runtime_asset() -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|error| panic!("the runtime asset {}: {error}", path.display()))
 }
 
+/// What the window holds before a run: the values that an entry record keeps.
+#[cfg(test)]
+pub(crate) struct Entered {
+    pub frame: u32,
+    pub marks: u64,
+    pub winders: u64,
+    pub delimiter: u32,
+}
+
+#[cfg(test)]
+impl Entered {
+    /// Returns the entry record that the runtime writes below a procedure and its arguments. A return into it calls the function in slot
+    /// `resume`.
+    pub(crate) fn record(&self, resume: u32) -> [u64; ragwort_wasm_layout::ENTRY_RECORD_SLOTS as usize] {
+        let link = u64::from(self.frame) | RECORD_MARKED | u64::from(resume) << RECORD_RESUME_SHIFT;
+        let size = RecordKind::Entry.size_word(ragwort_wasm_layout::ENTRY_RECORD_SLOTS);
+        [link, size, self.marks, self.winders, u64::from(self.delimiter)]
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/convention.rs"]
 mod tests;
@@ -64,10 +84,12 @@ pub const RUNTIME_MODULE: &str = "gc";
 /// The module that compiled code imports the shared funcref table and its own table base from.
 pub const TABLE_MODULE: &str = "env";
 
+/// The runtime's export of its function table, which compiled code goes into.
+pub const RUNTIME_TABLE: &str = "__indirect_function_table";
+
 /// A runtime export that the convention calls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
-    SetSupport,
     AddGuard,
     Capture,
     Throw,
@@ -99,10 +121,9 @@ pub enum Control {
 }
 
 impl Control {
-    pub const COUNT: usize = 29;
+    pub const COUNT: usize = 28;
 
     pub const ALL: [Control; Control::COUNT] = [
-        Control::SetSupport,
         Control::AddGuard,
         Control::Capture,
         Control::Throw,
@@ -136,7 +157,6 @@ impl Control {
     /// Returns the name of the runtime export.
     pub fn name(self) -> &'static str {
         match self {
-            Control::SetSupport => "gcc_set_support",
             Control::AddGuard => "gcc_add_guard",
             Control::Capture => "gcc_capture",
             Control::Throw => "gcc_throw",
@@ -170,8 +190,7 @@ impl Control {
 
     fn params(self) -> &'static [ValType] {
         match self {
-            Control::SetSupport
-            | Control::Capture
+            Control::Capture
             | Control::RaiseFault
             | Control::Underflow
             | Control::StackSpread
@@ -340,13 +359,25 @@ impl Convention {
     /// sections: the runtime's memory and exports from [`RUNTIME_MODULE`], and the shared table and the module's table
     /// base from [`TABLE_MODULE`]. The scratch locals start at local `0` until [`Convention::with_scratch`].
     pub fn declare(types: &mut TypeSection, imports: &mut ImportSection, globals: &mut GlobalSection) -> Convention {
+        imports.import(TABLE_MODULE, "table", Convention::TABLE);
+        imports.import(TABLE_MODULE, "table_base", Convention::TABLE_BASE);
+        Convention::declare_runtime(types, imports, globals)
+    }
+
+    /// Declares the same for the support functions, which become a part of the runtime. The table is the runtime's own, and the table base
+    /// is 0, so an index from the base is a slot.
+    pub fn declare_merged(types: &mut TypeSection, imports: &mut ImportSection, globals: &mut GlobalSection) -> Convention {
+        imports.import(RUNTIME_MODULE, RUNTIME_TABLE, Convention::TABLE);
+        globals.global(Convention::TABLE_BASE, &ConstExpr::i32_const(0));
+        Convention::declare_runtime(types, imports, globals)
+    }
+
+    const TABLE: TableType = TableType { element_type: RefType::FUNCREF, table64: false, minimum: 0, maximum: None, shared: false };
+    const TABLE_BASE: GlobalType = GlobalType { val_type: ValType::I32, mutable: false, shared: false };
+
+    /// Declares what both kinds of module take from the runtime.
+    fn declare_runtime(types: &mut TypeSection, imports: &mut ImportSection, globals: &mut GlobalSection) -> Convention {
         imports.import(RUNTIME_MODULE, "memory", MemoryType { minimum: 0, maximum: None, memory64: false, shared: false, page_size_log2: None });
-        imports.import(
-            TABLE_MODULE,
-            "table",
-            TableType { element_type: RefType::FUNCREF, table64: false, minimum: 0, maximum: None, shared: false },
-        );
-        imports.import(TABLE_MODULE, "table_base", GlobalType { val_type: ValType::I32, mutable: false, shared: false });
         let functions = Import::declare(types, imports, RUNTIME_MODULE, 0, 0);
         let control = Control::declare(types, imports, RUNTIME_MODULE, Import::COUNT as u32, Import::COUNT as u32);
         let convention_types = Types::declare(types, Convention::IMPORTED_FUNCTIONS);

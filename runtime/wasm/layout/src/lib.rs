@@ -581,7 +581,7 @@ pub const RECORD_KIND_SHIFT: u32 = 32;
 pub enum RecordKind {
     /// Written by a continuation call: the rest of the caller.
     Call = 0,
-    /// Written by [`Support::EnterApply`] and [`Support::EnterClose`]: a return into it ends the run and returns to the runtime.
+    /// Written by [`Support::EnterCall`] and [`Support::EnterClose`]: a return into it ends the run and returns to the runtime.
     Entry = 1,
     /// The bottom record of a coroutine's segment: a return into it finishes the coroutine.
     Start = 2,
@@ -764,9 +764,9 @@ pub const CP0_BITS: &[(&str, u32)] = &[
     ("export", 1 << 9),
 ];
 
-/// The functions of the support module, which `ragwort-compiler` emits once for a runtime, in the order they sit in
-/// the funcref table from the base that `gcc_set_support` records. Those before [`Support::RunForms`] are resume functions:
-/// `(record: i32, value: i64) -> i64`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+/// The support functions, which `ragwort-compiler` generates and `scripts/build-wasm-gc.sh` merges into the runtime. Those before
+/// [`Support::RunForms`] are resume functions: `(record: i32, value: i64) -> i64`. `gcc_support_slot` returns the slot of each in the
+/// function table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Support {
     /// Resume of an entry record: pops it and returns the value to the host.
@@ -796,23 +796,28 @@ pub enum Support {
     /// The function of the closure that runs the forms of a load, whose one upvalue is the list of them. It takes no arguments:
     /// `(this: i64) -> i64`.
     RunForms = 11,
-    /// Resumes a coroutine from the runtime with the items of a list. See [`Support::ENTRIES`].
+    /// Resumes a coroutine from the runtime with values. See [`Support::ENTRIES`].
     EnterResume = 12,
     /// Resumes a coroutine from the runtime by raising a value inside it.
     EnterRaiseIn = 13,
     /// Closes a coroutine from the runtime, or resets it to a procedure.
     EnterClose = 14,
-    /// Calls a procedure from the runtime with the items of a list, on the running stack.
-    EnterApply = 15,
+    /// Calls a procedure from the runtime with the values on top of the running stack.
+    EnterCall = 15,
     /// Goes on with paused code. Ignores its arguments.
     ContinueRun = 16,
 }
 
 impl Support {
+    /// Returns the name that the generated function has while it is merged into the runtime.
+    pub fn name(self) -> String {
+        format!("support_{}", snake_case(&format!("{self:?}")))
+    }
+
     /// The functions that the runtime enters compiled code through: `(i64, i64) -> i64`. They return what the code returned, or
     /// `ERROR_SENTINEL` with a status.
     pub const ENTRIES: [Support; 5] =
-        [Support::EnterResume, Support::EnterRaiseIn, Support::EnterClose, Support::EnterApply, Support::ContinueRun];
+        [Support::EnterResume, Support::EnterRaiseIn, Support::EnterClose, Support::EnterCall, Support::ContinueRun];
 
     pub const ALL: [Support; 17] = [
         Support::ReturnToHost,
@@ -830,7 +835,7 @@ impl Support {
         Support::EnterResume,
         Support::EnterRaiseIn,
         Support::EnterClose,
-        Support::EnterApply,
+        Support::EnterCall,
         Support::ContinueRun,
     ];
 }
@@ -860,6 +865,15 @@ pub enum JumpKind {
     /// Calls the finalizers as [`JumpKind::Finalize`] does, then raises the value.
     FinalizeRaise = 4,
 }
+
+/// What a `gch_run_*` / `gch_resume_*` export returns when the code returned. Its values are on the stack, and `Window.count` says how many.
+pub const RUN_RETURNED: i32 = 0;
+/// What a `gch_run_*` / `gch_resume_*` export returns when a raise found no guard. The raised value and its trace are on the stack.
+pub const RUN_RAISED: i32 = 1;
+/// What a `gch_run_*` / `gch_resume_*` export returns when the coroutine yielded with `co/yield`. The values are on the stack.
+pub const RUN_YIELDED: i32 = 2;
+/// What a `gch_run_*` / `gch_resume_*` export returns when a host function yielded to the host. The values are on the stack.
+pub const RUN_HOST_YIELDED: i32 = 3;
 
 /// The status that a run returns with `ERROR_SENTINEL` when compiled code ran out of work and paused: its records stay,
 /// and the runtime goes on with it through [`Support::ContinueRun`]. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
@@ -1143,12 +1157,13 @@ pub fn facts() -> Vec<Fact> {
     for &(name, bit) in CP0_BITS {
         facts.add(&format!("cp0.{name}"), bit);
     }
-    for support in Support::ALL {
-        facts.add(&format!("support.{}", snake_case(&format!("{support:?}"))), support as u8);
-    }
-    facts.add("support.count", Support::ALL.len() as u32);
     // The units of work in a unit of fuel, by which a host turns fuel into a work allowance (`gch_set_work`).
     facts.add("work_per_fuel", ragwort_common_core::equal::PER_FUEL);
+    // How a run ended, as the `gch_run_*` / `gch_resume_*` exports return it.
+    facts.add("run_status.returned", RUN_RETURNED);
+    facts.add("run_status.raised", RUN_RAISED);
+    facts.add("run_status.yielded", RUN_YIELDED);
+    facts.add("run_status.host_yielded", RUN_HOST_YIELDED);
     // The states of a coroutine, in the field `wasm_coroutine.state`.
     facts.add("coroutine_state.new", CORO_NEW);
     facts.add("coroutine_state.running", CORO_RUNNING);

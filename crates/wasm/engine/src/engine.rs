@@ -232,8 +232,6 @@ macro_rules! exports {
 
 exports! {
     Init = "gch_init" (I32, I32) -> I32;
-    SupportModule = "gch_support_module" () -> I32;
-    SupportModuleLen = "gch_support_module_len" () -> I32;
     Collect = "gch_collect" () -> I32;
     LastErrorAddr = "gc_last_error_addr" () -> I32;
     LayoutStamp = "gc_layout_stamp" () -> I64;
@@ -289,10 +287,10 @@ exports! {
     ErrorKind = "gch_error_kind" (I64) -> I32;
     ErrorMessage = "gch_error_message" (I64) -> I64;
     ErrorIrritants = "gc_error_irritants" (I64) -> I64;
-    RunProcedure = "gch_run_procedure" (I64, I64) -> I64;
-    RunCoroutine = "gch_run_coroutine" (I64, I64) -> I64;
-    RunCoroutineError = "gch_run_coroutine_error" (I64, I64) -> I64;
-    RunClose = "gch_run_close" (I64, I64) -> I64;
+    RunInCoroutine = "gch_run_in_coroutine" (I64, I32) -> I32;
+    ResumeCoroutine = "gch_resume_coroutine" (I64, I32) -> I32;
+    ResumeCoroutineError = "gch_resume_coroutine_error" (I64, I64) -> I32;
+    RunClose = "gch_run_close" (I64, I64) -> I32;
     LoadModule = "gch_load_module" (I64, I64, I64, I64) -> I64;
     SetHosts = "gch_set_hosts" (I64) -> I32;
     HostClash = "gch_host_clash" () -> I32;

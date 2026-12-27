@@ -5,7 +5,7 @@ use ragwort_wasm_engine::layout::{VALUE_FALSE, VALUE_TRUE};
 
 use super::support::{Loader, Outcome};
 use super::vm_recorded;
-use crate::host::base::{Export, Word};
+use crate::host::base::Word;
 use crate::host::{Fault, PrintMode, Root};
 use crate::host::modules::MODULES;
 
@@ -166,13 +166,12 @@ fn a_call_takes_any_list_of_arguments() {
     let number = loader.last("5");
     assert_eq!(loader.call(&number, &[1], FUEL).err(), Some(Fault::WrongType));
 
-    let improper = loader.last("(rg/intr cons 1 2)");
     let mut host = loader.runtime.host().expect("memory");
     host.set_fuel(FUEL).expect("a running runtime");
-    let top = host.base().stack_top();
-    let (procedure, list) = (host.read_root(&gather).expect("the root").word().bits(), host.read_root(&improper).expect("the root").word().bits());
-    assert!(host.base_mut().call_value(Export::RunProcedure, &[procedure, list]).is_err());
-    assert_eq!(host.base().stack_top(), top);
+    let main = host.main_coroutine().expect("room");
+    let top = host.base().stack_top().expect("the top");
+    assert_eq!(host.run_in_coroutine(&main, top.index()).err(), Some(Fault::OutOfRange), "there is no room for a procedure");
+    assert_eq!(host.base().stack_top(), Ok(top));
     let (returned, _) = loader.call(&gather, &[1], FUEL).expect("the runtime still runs calls");
     assert!(returned);
 }

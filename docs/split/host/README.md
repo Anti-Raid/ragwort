@@ -21,7 +21,7 @@ If you have ever embedded Lua, Luau, or Python, Ragwort will feel familiar, with
 3. **The garbage collector moves objects — but only between runs.**
    To keep memory fast and compact, Ragwort's garbage collector (GC) periodically copies live objects to new locations in memory. Whenever an object moves, its 64-bit reference changes.
    - **While Scheme code is running** (including inside your host callbacks), collections can still happen to free dead memory, **but nothing moves**.
-   - **Between runs** (when you call `gch_run_*`, `gch_load_module`, `gch_maybe_collect`, or `gch_collect*`), objects *can* move.
+   - **Between runs** (when you call `gch_run_*` / `gch_resume_*`, `gch_load_module`, `gch_maybe_collect`, or `gch_collect*`), objects *can* move.
 
 4. **How you keep values alive ("rooting").**
    Because the GC cannot see variables sitting inside your Rust stack or JavaScript variables, you must place any heap object you want to keep in one of two places that the GC *does* know about (and automatically updates if objects move):
@@ -42,11 +42,10 @@ A typical embedding session looks like this:
 1. **Instantiate** `ragwort_wasm_gc.wasm`, providing the two required imports `ragwort.host_link` and `ragwort.host_call`.
 2. **Verify compatibility** by comparing `gc_layout_stamp()` against the stamp in `assets/ragwort_wasm_gc.layout.json` that your host was built with.
 3. **Initialize** the heap with `gch_init(limit_bytes, initial_root_slots)`.
-4. **Instantiate the support module** (tiny helper Wasm bytes embedded inside the runtime at `gch_support_module()`) into the function table that the runtime exports, and call its `init` function.
-5. **Declare host functions** (optional) once with `gch_set_hosts(decls)` if scripts will call back into your host via `(rg/host ...)`.
-6. **Set a work (fuel) budget** with `gch_set_work(limit)`.
-7. **Load Scheme code** with `gch_load_module(...)`, which returns a module and a zero-argument startup procedure.
-8. **Run code** with `gch_run_procedure(...)` or `gch_run_coroutine(...)`, and read the outcome from the list they return.
+4. **Declare host functions** (optional) once with `gch_set_hosts(decls)` if scripts will call back into your host via `(rg/host ...)`.
+5. **Set a work (fuel) budget** with `gch_set_work(limit)`.
+6. **Load Scheme code** with `gch_load_module(...)`, which returns a module and a zero-argument startup procedure.
+7. **Run code**: push a procedure and its arguments, call `gch_run_in_coroutine(...)`, and read the results from the stack.
 
 ---
 

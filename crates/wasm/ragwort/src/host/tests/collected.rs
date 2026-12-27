@@ -3,9 +3,9 @@
 use ragwort_wasm_engine::{Access, Engine};
 use ragwort_wasm_wasmtime::{EngineOptions, Pooling, Wasmtime};
 
-use super::support::{self, FUEL, Loader, Outcome};
+use super::support::{self, Ended, FUEL, Loader, Outcome};
 use crate::host::linked::FreeSlots;
-use crate::host::{Arity, DeadCode, Fault, HostFunctions, Immediate, PrintMode, Reply, Resumed, Runtime};
+use crate::host::{Arity, DeadCode, Fault, HostFunctions, Immediate, PrintMode, Reply, Runtime};
 
 const HEAP: u32 = 48 << 20;
 /// The heap of the tests that fill it.
@@ -189,11 +189,11 @@ fn a_coroutine_that_the_host_holds_keeps_its_script() {
             };
             let slot = host.push_integer(given).expect("room");
             let given = host.root_slot(slot).expect("room");
-            host.resume(&co, &[&given]).expect("the coroutine runs")
+            Ended::resume(&mut host, &co, &[&given]).expect("the coroutine runs")
         };
         let (how, values) = match resumed {
-            Resumed::Returned(values) => ("returned", values),
-            Resumed::Yielded(values) => ("yielded", values),
+            Ended::Returned(values) => ("returned", values),
+            Ended::Yielded(values) => ("yielded", values),
             _ => panic!("the script goes on"),
         };
         assert_eq!(format!("{how} {}", scripts.loader.print(&values, PrintMode::Write)), expected);

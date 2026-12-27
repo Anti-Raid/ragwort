@@ -20,8 +20,8 @@ This page lists every import your host provides and every export of `ragwort_was
 | Module & Name | Wasm Signature | Required by | Purpose |
 | --- | --- | --- | --- |
 | `ragwort.host_link` | `(program: i64, module: i64) -> i32` | `ragwort_wasm_gc.wasm` | Links a compiled form and returns the table slot of its main function. Always required to instantiate the runtime. |
-| `env.table` | `Table(funcref)` | Support & compiled modules | The function table that the runtime exports as `__indirect_function_table`. |
-| `env.table_base` | `Global(i32, immutable)` | Support & compiled modules | Starting slot index in `env.table` for that module's functions. |
+| `env.table` | `Table(funcref)` | Compiled modules | The function table that the runtime exports as `__indirect_function_table`. |
+| `env.table_base` | `Global(i32, immutable)` | Compiled modules | Starting slot index in `env.table` for that module's functions. |
 | `ragwort.host_call` | `(index: i32, base: i32, count: i32) -> i32` | `ragwort_wasm_gc.wasm` & compiled modules | General stack-based host function call handler. Always required to instantiate the runtime, which calls it for `ragwort-lite`. |
 | `ragwort.host` / `<name>` | `(a1: i64, ..., an: i64) -> (i32, i64)` | Compiled modules | Fast typed import for a declared host function of fixed arity `n <= 8`. |
 
@@ -35,8 +35,6 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_init` | `(limit_bytes: u32, roots: u32) -> i32` | required | Initializes (or re-initializes) the arena with `limit_bytes` budget and `roots` host root slots. Fails with `-ERR_BUSY` during a run. |
 | `gch_reset` | `()` | optional | Drops the arena, clears scratch buffer, and resets error flags. Callable before `gch_init`. During a run it does nothing and sets the last-error word to `ERR_BUSY` (`14`). |
 | `gc_last_error_addr` | `() -> u32` | required | Fixed byte address of the `i32` last-error status word. Callable before `gch_init`. |
-| `gch_support_module` | `() -> u32` | required | Byte address of the embedded support Wasm module. Callable before `gch_init`. |
-| `gch_support_module_len` | `() -> u32` | required | Byte length of the embedded support Wasm module. Callable before `gch_init`. |
 | `gc_heap_base` | `() -> u32` | optional | Byte address of arena word `0` (`0` if uninitialized). Needed for direct memory reads/inline allocation. |
 | `gc_records_base` | `() -> u32` | optional | Byte address of GC page records (`0` if uninitialized). Needed for inline bump allocation. |
 | `gch_unused_memory` | `() -> u32` | optional | Fills in the 16-byte `unused_memory` record and returns its byte address (`0` if uninitialized): the parts of the heap that were never written. See [Skipping Unused Memory](loading-and-coroutines.md#skipping-unused-memory-gch_unused_memory). |
@@ -98,10 +96,10 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_program` | `(program: u64, module: u64) -> u64` | required | Builds a form's program vector for `ragwort.host_link`. |
 | `gch_program_linked` | `(program: u64, link: u32) -> i32` | required | Records your host's link ID for a newly instantiated multi-form module. |
 | `gch_module_get` | `(module: u64, name: u64) -> u64` | required | Reads an exported variable from `module` by string `name`: `(#t . val)` or `#f`. |
-| `gch_run_procedure` | `(proc: u64, args: u64) -> u64` | required | Calls `proc` with list `args` on the active stack (non-yielding). Returns `(#t ...)` or `(#f raised trace)`. |
-| `gch_run_coroutine` | `(co: u64, vals: u64) -> u64` | required | Starts or resumes coroutine `co` with list `vals`. Returns `(#t ...)`, `(#nil ...)`, `(#none ...)`, or `(#f raised trace)`. |
-| `gch_run_coroutine_error` | `(co: u64, err: u64) -> u64` | required | Resumes `co` by raising `err` inside it. Same outcome list format as `gch_run_coroutine`. |
-| `gch_run_close` | `(co: u64, renew: u64) -> u64` | required | Closes `co` (`renew == #f`) or resets it to procedure `renew`, running winders & finalizers. |
+| `gch_run_in_coroutine` | `(co: u64, count: u32) -> i32` | required | Calls the procedure below the top `count` stack slots with them as its arguments, in `co`. Returns a `run_status`, with the results on the stack. |
+| `gch_resume_coroutine` | `(co: u64, count: u32) -> i32` | required | Starts or resumes coroutine `co` with the top `count` stack slots. Returns a `run_status`, with the results on the stack. |
+| `gch_resume_coroutine_error` | `(co: u64, err: u64) -> i32` | required | Resumes `co` by raising `err` inside it. Returns a `run_status`, with the results on the stack. |
+| `gch_run_close` | `(co: u64, renew: u64) -> i32` | required | Closes `co` (`renew == #f`) or resets it to procedure `renew`, running winders & finalizers. Returns a `run_status`, with the results on the stack. |
 | `gc_make_coroutine` | `(entry: u64, slots: u32) -> u64` | required | Creates a new `CORO_NEW` coroutine with body `entry` (`slots == 0` uses default 32; min 8). |
 | `gch_main_coroutine` | `() -> u64` | required | Returns the persistent coroutine handle representing the main stack. |
 

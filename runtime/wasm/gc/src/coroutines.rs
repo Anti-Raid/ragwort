@@ -381,35 +381,44 @@ impl Stacks {
         Ok(())
     }
 
+    /// Lowers `sp` to slot `first` and leaves room for `head` slots there. The values from slot `from` up to the old `sp` go after them.
+    /// Returns how many those are. The caller fills the room before anything else can run. Grows the segment if it is full, and charges a
+    /// unit of work for each value.
+    pub(crate) fn make_head(&mut self, mc: &Mutation<'_>, first: usize, from: usize, head: usize) -> Result<usize, i32> {
+        let used = self.used()?;
+        let count = used.checked_sub(from).ok_or(ERR_OUT_OF_BOUNDS)?;
+        mc.spend_work(count as u64).map_err(code)?;
+        let end = first + head + count;
+        let (segment, _) = self.arguments(mc, 0)?;
+        if end > segment.len(mc) {
+            self.grow(mc, end - used)?;
+        }
+        let (segment, _) = self.arguments(mc, 0)?;
+        let words = segment.item_slots::<slot::u64>(mc).words();
+        let to = words.get(first + head..end).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let values = words.get(from..used).ok_or(ERR_OUT_OF_BOUNDS)?;
+        // The values move up, so the last one goes first.
+        for (to, value) in to.iter().zip(values).rev() {
+            to.set(value.get());
+        }
+        self.window.sp.set(self.window.base.get() + end * SLOT);
+        self.window.count.set(count as u64);
+        Ok(count)
+    }
+
+    /// Returns the word of slot `index` of the running stack.
+    pub(crate) fn word_at(&self, mc: &Mutation<'_>, index: usize) -> Result<u64, i32> {
+        let (segment, used) = self.arguments(mc, 0)?;
+        let words = segment.item_slots::<slot::u64>(mc).words().get(..used).ok_or(ERR_OUT_OF_BOUNDS)?;
+        words.get(index).map(Cell::get).ok_or(ERR_OUT_OF_BOUNDS)
+    }
+
     /// Returns the slots above `sp` that hold the values of a run that ended with `VALUES`.
     fn left_values<'gc>(&self, mc: &Mutation<'gc>) -> Result<&'gc [Cell<u64>], i32> {
         let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
         let (segment, first) = self.arguments(mc, 0)?;
         let end = first.checked_add(count).ok_or(ERR_OUT_OF_BOUNDS)?;
         segment.item_slots::<slot::u64>(mc).words().get(first..end).ok_or(ERR_OUT_OF_BOUNDS)
-    }
-
-    /// Pushes `how`, then the values that a run left as `value`, as the values that go with a returned `VALUES`.
-    fn put_run<'gc>(&mut self, mc: &Mutation<'gc>, how: Value<'gc>, value: Value<'gc>) -> Result<(), i32> {
-        if value != Value::VALUES {
-            return self.put(mc, 2, [how, value].into_iter());
-        }
-        let count = self.left_values(mc)?.len();
-        // The values get below `sp` first, so that growing the segment keeps them.
-        self.window.sp.set(self.window.sp.get() + count * SLOT);
-        if let Err(error) = self.put(mc, 1, std::iter::once(how)) {
-            self.pop(count);
-            return Err(error);
-        }
-        let (segment, first) = self.arguments(mc, count + 1)?;
-        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..=first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
-        mc.spend_work(count as u64).map_err(code)?;
-        let mut moved = how.to_bits();
-        for slot in slots {
-            moved = slot.replace(moved);
-        }
-        self.window.count.set(count as u64 + 1);
-        Ok(())
     }
 
     /// Returns the values that go with a returned `VALUES` as a list, and leaves them on the stack. Charges a unit of work for each.
@@ -710,31 +719,98 @@ pub(crate) fn first_returned(value: u64) -> Result<u64, i32> {
     })
 }
 
-/// Checks the arguments of [`crate::calls::run_coroutine`].
-pub(crate) fn check_resume(co: u64, values: u64) -> Result<(), i32> {
+/// Returns the first of the top `count` slots of the running stack.
+pub(crate) fn first_of(count: usize) -> Result<usize, i32> {
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| rt.stacks.used()?.checked_sub(count).ok_or(ERR_OUT_OF_BOUNDS))
+}
+
+/// Cuts the running stack to slot `first`, if it is longer.
+pub(crate) fn cut_to_slot(first: usize) {
+    with_arena_mut((), |rt| {
+        if rt.stacks.used().is_ok_and(|used| used > first) {
+            rt.stacks.window.sp.set(rt.stacks.window.base.get() + first * SLOT);
+        }
+    });
+}
+
+/// Pushes `bits`, a value that code may move. Returns its slot, for [`kept`].
+pub(crate) fn keep(bits: u64) -> Result<usize, i32> {
+    let slot = with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| rt.push_words(&[bits]))?;
+    usize::try_from(slot).map_err(|_| ERR_OUT_OF_BOUNDS)
+}
+
+/// Returns the value in slot `slot` of the running stack.
+pub(crate) fn kept(slot: usize) -> Result<u64, i32> {
     with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
-        rt.arena.mutate(|mc| {
-            if Value::from_bits(co).downcast::<WasmCoroutine>(mc).is_none() || !Pairs::new(mc).is_list(Value::from_bits(values)) {
-                return Err(ERR_TYPE);
-            }
-            Ok(())
+        let Runtime { arena, stacks, .. } = rt;
+        arena.mutate(|mc| stacks.word_at(mc, slot))
+    })
+}
+
+/// Pushes `procedure` and the items of the list `args`. Returns the slot of the procedure. Fails with `ERR_TYPE` if `args` is no proper
+/// list.
+pub(crate) fn push_call(procedure: u64, args: u64) -> Result<usize, i32> {
+    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+        let Runtime { arena, stacks, .. } = rt;
+        arena.mutate(|mc| {
+            let first = stacks.used()?;
+            let (pairs, args) = (Pairs::new(mc), Value::from_bits(args));
+            let count = pairs.list_len(args).and_then(|count| usize::try_from(count).ok()).ok_or(ERR_TYPE)?;
+            stacks.put(mc, count + 1, std::iter::once(Value::from_bits(procedure)).chain(pairs.elements(args)))?;
+            Ok(first)
         })
     })
 }
 
-/// Checks the arguments that [`crate::calls::run_procedure`] gets.
-pub(crate) fn check_list(list: u64) -> Result<(), i32> {
+/// What [`crate::calls::run_in_coroutine`] does with its coroutine.
+pub(crate) enum Renewed {
+    /// It is the main one, so the procedure runs on the running stack.
+    Main,
+    /// It is new, with the procedure as its body.
+    Ready,
+    /// Its finalizers run first: see [`crate::calls::run_close`].
+    Closes,
+}
+
+/// Makes `co` ready to run the procedure in slot `first`. Returns the procedure too. Fails with `ERR_TYPE` if one of them is of another
+/// type, and with [`ERR_BUSY`](crate::ERR_BUSY) if `co` runs or is suspended.
+pub(crate) fn renew(co: u64, first: usize) -> Result<(Renewed, u64), i32> {
     with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
-        rt.arena.mutate(|mc| {
-            if !Pairs::new(mc).is_list(Value::from_bits(list)) {
+        let Runtime { arena, stacks, .. } = rt;
+        arena.mutate(|mc| {
+            let procedure = Value::from_bits(stacks.word_at(mc, first)?);
+            let made = Value::from_bits(co).downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
+            if Kind::of_in(procedure, &KINDS) != Kind::Procedure {
                 return Err(ERR_TYPE);
             }
-            Ok(())
+            let renewed = if co == stacks.main_coro {
+                if crate::calls::running() {
+                    return Err(crate::ERR_BUSY);
+                }
+                Renewed::Main
+            } else {
+                let state = made.state(mc);
+                if !matches!(state, CORO_NEW | CORO_DEAD | CORO_FAILED) {
+                    return Err(crate::ERR_BUSY);
+                }
+                if made.finalizers(mc) != Value::NULL {
+                    Renewed::Closes
+                } else if state == CORO_NEW {
+                    // Its body is written to its segment when it first runs.
+                    made.set_proc(mc, procedure);
+                    made.set_marks(mc, Marks::NONE.value());
+                    Renewed::Ready
+                } else {
+                    stacks.reset_coroutine_body(mc, made, procedure, Marks::NONE)?;
+                    Renewed::Ready
+                }
+            };
+            Ok((renewed, procedure.to_bits()))
         })
     })
 }
 
-/// Checks the coroutine that [`crate::calls::run_coroutine_error`] gets.
+/// Checks the coroutine that [`crate::calls::resume_coroutine_error`] gets.
 pub(crate) fn check_coroutine(co: u64) -> Result<(), i32> {
     with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
         rt.arena.mutate(|mc| Value::from_bits(co).downcast::<WasmCoroutine>(mc).map(|_| ()).ok_or(ERR_TYPE))
@@ -827,8 +903,8 @@ pub fn stack_window() -> u32 {
 /// of the running program.
 ///
 /// The segment starts with a start record that returns into the support module's start function: the first return into
-/// the coroutine calls it with the resume value, and it calls the body. Fails with `ERR_INVALID_ARG` before
-/// `gcc_set_support`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+/// the coroutine calls it with the resume value, and it calls the body. See
+/// `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
     let marks = with_arena_mut(Value::NULL.to_bits(), |rt| rt.stacks.window.marks.get());
     new_coroutine(entry, slots, marks)

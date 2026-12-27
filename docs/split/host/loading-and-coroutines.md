@@ -45,7 +45,7 @@ Like Lua's `load`, **`gch_load_module` compiles and links the module, but does N
 
 ### Running the Loaded Module & Reading Its Exports
 
-1. Call `procedure` **once** (via `gch_run_procedure` or on a coroutine via `gch_run_coroutine`). Calling it a second time would re-run the module's top-level forms against the same module variables.
+1. Call `procedure` **once** with `gch_run_in_coroutine`. Calling it a second time would re-run the module's top-level forms against the same module variables.
 2. Wait until `procedure` returns normally before inserting `module` into your `libraries` table for future loads (especially if you ran it on a coroutine that might yield partway through).
 3. To read an exported variable from a loaded module, call:
    ```text
@@ -75,25 +75,42 @@ Four high-level exports let your host run compiled Scheme code without manually 
 
 | Export | What it does |
 | --- | --- |
-| `gch_run_procedure(proc, args_list) -> u64` | Calls `proc` with the elements of proper list `args_list` on the current stack (main stack when idle). Code run this way **cannot yield**. |
-| `gch_run_coroutine(co, values_list) -> u64` | Starts a new coroutine (`CORO_NEW`) or resumes a suspended/waiting one (`CORO_SUSPENDED` / `CORO_WAITING`) with the elements of `values_list`, running until it yields, finishes, or raises. |
-| `gch_run_coroutine_error(co, err) -> u64` | Resumes `co` by raising `err` at the point where it yielded (so its exception guards can catch it). An unstarted coroutine fails immediately without running its body. |
-| `gch_run_close(co, renew) -> u64` | Closes `co` (`renew == #f`) or resets it to a new entry procedure (`renew` is a procedure), running any `dynamic-wind` `after` thunks and `co/finally` finalizers first. Fails with `ERR_TYPE` on the main coroutine or a currently running coroutine. |
+| `gch_run_in_coroutine(co, count) -> i32` | Calls a procedure in the coroutine `co`. The top `count` stack slots are its arguments, and the slot below them holds the procedure. `co` is either the main coroutine, where code **cannot yield**, or one that is new, ended or reset. |
+| `gch_resume_coroutine(co, count) -> i32` | Resumes the suspended or waiting coroutine `co` (`CORO_SUSPENDED` / `CORO_WAITING`) with the top `count` stack slots, or starts a new one (`CORO_NEW`) with them as its arguments. Runs it until it yields, finishes, or raises. |
+| `gch_resume_coroutine_error(co, err) -> i32` | Resumes `co` by raising `err` at the point where it yielded (so its exception guards can catch it). An unstarted coroutine fails immediately without running its body. |
+| `gch_run_close(co, renew) -> i32` | Closes `co` (`renew == #f`) or resets it to a new entry procedure (`renew` is a procedure), running any `dynamic-wind` `after` thunks and `co/finally` finalizers first. Fails with `ERR_TYPE` on the main coroutine or a currently running coroutine. |
 
 To create a coroutine from the host, call `gc_make_coroutine(entry_proc, initial_slots) -> u64` (`0` uses the default 32 slots; minimum is 8).
 
-### Outcome Lists
+### Arguments and Results Are on the Stack
 
-All four `gch_run_*` exports return a Scheme list tagged with how the run ended (or `ERROR_SENTINEL` on a fatal error like `ERR_TYPE`, `ERR_OUT_OF_WORK`, or `ERR_OUT_OF_MEMORY`):
+This works like Lua's `lua_pcall`: push what goes in, call, and read what comes out in the same place. To call `(handler "hello" 3)`:
 
-| Returned list | Meaning |
-| --- | --- |
-| `(#t val1 val2 ...)` | Returned normally with 0 or more values. |
-| `(#nil val1 val2 ...)` | The coroutine yielded via Scheme's `co/yield` (or a host call replied `HOST_CO_YIELD`). |
-| `(#none val1 val2 ...)` | A host call inside the coroutine (or a nested coroutine) yielded directly to the host via `HOST_YIELD`. |
-| `(#f raised trace)` | An uncaught value `raised` escaped the run. Pass `(raised, trace)` to `gch_render_error` or `gch_traceback` to inspect the stack trace (`trace` is `#f` if `raised` is already an error object carrying its own trace). |
+```text
+before the call          after gch_run_in_coroutine(co, 2)
+  ...                      ...
+  handler                  first result      <- same slot as `handler`
+  "hello"                  second result
+  3                      sp
+sp
+```
 
-After a fatal failure (such as `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`), the coroutine is marked dead (`CORO_DEAD`), and can be recycled with `gch_run_close(co, new_proc)`.
+1. Push the procedure and then its arguments onto the [current stack](values-stack-and-memory.md#3-the-current-stack-temporary-host-values).
+2. Call the export. It always takes them off the stack, also if it fails.
+3. The returned `i32` says how the run ended (`run_status.*` in `layout.json`). The results are the top slots of the stack, and `Window.count` is their number.
+4. Read the results you need, and pop them by lowering `Window.sp`.
+
+| Returned status | Value | What is on the stack |
+| --- | --- | --- |
+| `run_status.returned` | `0` | The code returned normally with these 0 or more values. |
+| `run_status.raised` | `1` | Two slots: a value `raised` that nothing caught, then its `trace`. Pass both to `gch_render_error` or `gch_traceback` to show the calls that led to it (`trace` is `#f` if `raised` is an error object, which carries its own trace). |
+| `run_status.yielded` | `2` | The values that the coroutine yielded with Scheme's `co/yield` (or a host call that replied `HOST_CO_YIELD`). |
+| `run_status.host_yielded` | `3` | The values that a host call yielded directly to the host with `HOST_YIELD`, in this coroutine or in one that it resumed. |
+| negative | `-ERR_*` | Nothing. The run failed: `ERR_TYPE` (no coroutine, or no procedure), `ERR_BUSY` (`gch_run_in_coroutine` on a coroutine that is running or suspended), `ERR_OUT_OF_BOUNDS` (fewer values on the stack than `count` says), `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`. |
+
+`gch_resume_coroutine_error` and `gch_run_close` take nothing from the stack, but they leave their results there in the same way.
+
+After a fatal failure (such as `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`), the coroutine is marked dead (`CORO_DEAD`), and `gch_run_in_coroutine` can use it again.
 
 ### Coroutine States & `gch_main_coroutine()`
 
@@ -109,9 +126,9 @@ You can read a coroutine's state directly from its `wasm_coroutine.state` field 
 | `CORO_CLOSING` | `5` | Currently running `dynamic-wind` `after` thunks during close/reset. |
 | `CORO_WAITING` | `6` | Parked waiting for the host after a `HOST_YIELD`. Only the **outermost** waiting coroutine can be resumed (by the host, not by Scheme's `co/resume`). |
 
-`gch_main_coroutine()` returns a persistent handle representing the main stack (even while another coroutine is running). If your host API takes a "target coroutine" parameter, compare it against `gch_main_coroutine()`:
-- If it is the main coroutine, call `gch_run_procedure(proc, args)`.
-- Otherwise, check whether its state is `CORO_SUSPENDED` or `CORO_WAITING` (if you want to preserve suspended work) or reset and run it with `gch_run_close(co, proc)` followed by `gch_run_coroutine(co, args)`.
+`gch_main_coroutine()` returns a persistent handle representing the main stack (even while another coroutine is running). It is the same object every time, so you can keep it in a root slot.
+
+`gch_run_in_coroutine` takes any coroutine, so a host API with a "target coroutine" parameter can pass it on as it is. If the coroutine is suspended, the call fails with `ERR_BUSY` and the suspended work stays as it was. To give that work up, call `gch_run_close(co, #f)` first.
 
 ---
 
@@ -125,22 +142,13 @@ ragwort.host_link(program: i64, module: i64) -> i32
 
 While `gch_load_module` compiles your script, it calls this import once for each top-level form. You instantiate the Wasm code (if you have not done so yet) and return **the table slot of the form's main function**. If something goes wrong, return a negative status, such as `-ERR_OUT_OF_MEMORY`.
 
-That is all your host has to do. **The runtime runs the code itself**: it calls compiled functions through a shared function table, pauses them now and then so the GC can keep up, and gives you the finished result from `gch_run_*`.
+That is all your host has to do. **The runtime runs the code itself**: it calls compiled functions through a shared function table, pauses them now and then so the GC can keep up, and gives you the finished result from `gch_run_*` / `gch_resume_*`.
 
-### Setting Up the Function Table & Support Module
+### The Function Table
 
 A Wasm **function table** is a numbered list of functions that modules can share. The runtime exports its own table as `__indirect_function_table`. Compiled Scheme code goes into that same table, so the runtime can find and call it.
 
-Do this once, before you load any code:
-
-1. Read how many slots the table has right now. The runtime's own functions sit there, so **everything you add goes above them**.
-2. Read the support module's Wasm bytes from `memory[gch_support_module() .. + gch_support_module_len()]`.
-3. Grow the table by `support.count` slots.
-4. Instantiate the support module with:
-   - `env.table` (the runtime's `__indirect_function_table`),
-   - `env.table_base` (an immutable `i32` global: the first of the new slots), and
-   - `ragwort_wasm_gc.wasm`'s `memory` and `gc_*` / `gcc_*` exports.
-5. Call the support module's `init()` export once. It tells the runtime where its functions are. You don't need the instance after that.
+Read how many slots the table has before you load any code. The runtime's own functions sit there, so **everything you add goes above them**. There is nothing else to set up.
 
 ### Linking a Form
 
@@ -197,7 +205,7 @@ Do this only while no Scheme code is running:
 
 1. **Find out what you can skip** by calling `gch_unused_memory()` (see below).
 2. **Create the new instance** from the same `ragwort_wasm_gc.wasm`. Grow its memory to the size of the old one and copy the bytes over. Do **not** call `gch_init` — that would start over with an empty heap!
-3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it. Link the support module at the **same** table slots as before.
+3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it.
 4. **Link every module that is still alive** at the **same** table slots as before. Call `init` again for each form whose root slot is not `0`, passing that same root slot.
 5. **Switch over** to the new instance and drop the old one.
 
@@ -238,7 +246,7 @@ Non-readable objects format as `#table((k . v) ...)`, structs, `#<procedure name
 
 ### Rendering Uncaught Errors (`gch_render_error` & `gch_traceback`)
 
-When a `gch_run_*` call ends with `(#f raised trace)`:
+When a `gch_run_*` / `gch_resume_*` call returns `run_status.raised`, with `raised` and `trace` on the stack:
 
 - **`gch_render_error(raised, trace, max_bytes) -> u64`** returns a formatted Ragwort string ready to show to a user:
   - `error: <displayed error>` (for error objects) or `uncaught: <written value>` (for any other raised value), truncated to `max_bytes`,
@@ -252,7 +260,7 @@ When a `gch_run_*` call ends with `(#f raised trace)`:
 gch_make_error_object(kind: u32, message: u64, irritants: u64, calls: u64) -> u64
 ```
 
-Creates a Ragwort error object without raising it (useful when translating a host error to pass to `HOST_RAISE` or `gch_run_coroutine_error`):
+Creates a Ragwort error object without raising it (useful when translating a host error to pass to `HOST_RAISE` or `gch_resume_coroutine_error`):
 
 - `kind`: a `fault_kind.<name>` integer from `layout.json` (e.g., `fault_kind.error`). Fatal engine kinds (`malformed`, `out-of-memory`, `finished`, `out-of-fuel`, `cancelled`) are rejected with `ERR_OUT_OF_BOUNDS`.
 - `message`: a Ragwort string, or `#<void>` to use the fault kind's default message.

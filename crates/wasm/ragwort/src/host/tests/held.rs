@@ -1,8 +1,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::host::support::{FUEL, Loader, runtime, stack, start};
-use crate::host::{Args, Arity, Failure, HostFunctions, Reply, Resumed, Root, Runtime};
+use crate::host::support::{Ended, FUEL, Loader, runtime, stack, start};
+use crate::host::{Args, Arity, Failure, HostFunctions, Reply, Root, Runtime};
 
 use ragwort_wasm_wasmtime::Wasmtime;
 
@@ -222,21 +222,21 @@ fn a_host_calls_a_provided_procedure_with_arguments() {
         let top = host.base().stack_top().unwrap();
         let sum = host.push_provided(&module, "sum").unwrap().unwrap();
         let args = [host.push_integer(1).unwrap(), host.push_integer(2).unwrap(), host.push_integer(3).unwrap()];
-        let Resumed::Returned(values) = host.run_in_coroutine(co, sum, &args).unwrap() else { panic!("sum returns") };
+        let Ended::Returned(values) = Ended::call(&mut host, co, sum, &args).unwrap() else { panic!("sum returns") };
         assert_eq!(first(&mut host, &values), "321");
         let none = host.push_provided(&module, "none").unwrap().unwrap();
-        let Resumed::Returned(values) = host.run_in_coroutine(co, none, &[]).unwrap() else { panic!("none returns") };
+        let Ended::Returned(values) = Ended::call(&mut host, co, none, &[]).unwrap() else { panic!("none returns") };
         assert_eq!(first(&mut host, &values), "5");
-        assert!(matches!(host.run_in_coroutine(co, sum, &args[..1]).unwrap(), Resumed::Raised(_)));
-        assert_eq!(host.run_in_coroutine(co, args[0], &[]).err(), Some(Fault::WrongType));
+        assert!(matches!(Ended::call(&mut host, co, sum, &args[..1]).unwrap(), Ended::Raised(_)));
+        assert_eq!(Ended::call(&mut host, co, args[0], &[]).err(), Some(Fault::WrongType));
         host.base_mut().pop_to(top).unwrap();
     }
     let twice = host.push_provided(&module, "twice").unwrap().unwrap();
     let four = host.push_integer(4).unwrap();
-    assert!(matches!(host.run_in_coroutine(&main, twice, &[four]).unwrap(), Resumed::Raised(_)), "the main coroutine cannot yield");
-    let Resumed::Yielded(values) = host.run_in_coroutine(&own, twice, &[four]).unwrap() else { panic!("twice yields") };
+    assert!(matches!(Ended::call(&mut host, &main, twice, &[four]).unwrap(), Ended::Raised(_)), "the main coroutine cannot yield");
+    let Ended::Yielded(values) = Ended::call(&mut host, &own, twice, &[four]).unwrap() else { panic!("twice yields") };
     assert_eq!(first(&mut host, &values), "4");
-    assert!(matches!(host.resume(&own, &[]).unwrap(), Resumed::Returned(_)));
+    assert!(matches!(Ended::resume(&mut host, &own, &[]).unwrap(), Ended::Returned(_)));
 }
 
 /// A program keeps an external, compares it, and gives it back.
@@ -251,11 +251,11 @@ fn a_program_holds_an_external_of_the_host() {
         let main = host.main_coroutine().unwrap();
         let keep = host.push_provided(&module, "keep!").unwrap().unwrap();
         let client = host.push_external(counted(5, &dropped)).unwrap();
-        let Resumed::Returned(values) = host.run_in_coroutine(&main, keep, &[client]).unwrap() else { panic!("keep! returns") };
+        let Ended::Returned(values) = Ended::call(&mut host, &main, keep, &[client]).unwrap() else { panic!("keep! returns") };
         assert_eq!(first(&mut host, &values), "#t");
         let same = host.push_provided(&module, "same?").unwrap().unwrap();
         let (ann, again) = (host.push_external_id(3, 0).unwrap(), host.push_external_id(3, 0).unwrap());
-        let Resumed::Returned(values) = host.run_in_coroutine(&main, same, &[ann, again]).unwrap() else { panic!("same? returns") };
+        let Ended::Returned(values) = Ended::call(&mut host, &main, same, &[ann, again]).unwrap() else { panic!("same? returns") };
         assert_eq!(first(&mut host, &values), "(#f #t 3)");
     }
     loader.runtime.collect().unwrap();
@@ -299,7 +299,7 @@ fn a_collection_that_marks_drops_no_value() {
     // The external is at the end of a long list, so the collector finds it late.
     let bury = host.push_provided(&module, "bury").unwrap().unwrap();
     let args = [host.push_external(counted(5, &dropped)).unwrap(), host.push_integer(200_000).unwrap()];
-    assert!(matches!(host.run_in_coroutine(&main, bury, &args).unwrap(), Resumed::Returned(_)));
+    assert!(matches!(Ended::call(&mut host, &main, bury, &args).unwrap(), Ended::Returned(_)));
     host.base_mut().pop_to(bury).unwrap();
     let mut checked = 0;
     let mut cycles = 0;
@@ -307,7 +307,7 @@ fn a_collection_that_marks_drops_no_value() {
         // The list of the last round is garbage that has survived for a while, which only a full collection frees.
         let count = host.push_integer(20_000 + 500 * round).unwrap();
         let void = host.push_void().unwrap();
-        assert!(matches!(host.run_in_coroutine(&main, churn, &[count, void]).unwrap(), Resumed::Returned(_)));
+        assert!(matches!(Ended::call(&mut host, &main, churn, &[count, void]).unwrap(), Ended::Returned(_)));
         host.base_mut().pop_to(count).unwrap();
         // The host looks only when a collection has ended since the last time and the next one marks.
         let ended = host.base().view_record::<records::ExternalMarks>().unwrap().cycles();
@@ -357,7 +357,7 @@ fn values_of_externals_that_die_young_are_dropped_without_a_full_collection() {
         let main = host.main_coroutine().unwrap();
         let churn = host.push_provided(&module, "churn").unwrap().unwrap();
         let args = [host.push_root(&counter).unwrap(), host.push_integer(100_000).unwrap()];
-        assert!(matches!(host.run_in_coroutine(&main, churn, &args).unwrap(), Resumed::Returned(_)));
+        assert!(matches!(Ended::call(&mut host, &main, churn, &args).unwrap(), Ended::Returned(_)));
     }
     let inside = young.get();
     assert!(inside > 60_000, "{inside} of 100,000 values were dropped inside the run");

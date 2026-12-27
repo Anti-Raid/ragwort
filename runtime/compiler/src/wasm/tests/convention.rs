@@ -1,20 +1,19 @@
-//! Runs hand-assembled modules that use the convention in wasmtime, against the runtime asset and the support module.
+//! Runs hand-assembled modules that use the convention in wasmtime, against the runtime asset.
 
-use super::support::{SUPPORT_FUNCTIONS, SupportModule};
 use super::*;
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::layout::ObjectLayout;
 use ragwort_wasm_layout::objects::WasmMark;
 use ragwort_wasm_layout::{
     ARITY_REST, ContinuationKind, ERR_OUT_OF_WORK, INDEX_MASK, INDEX_SHIFT, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support,
-    WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_BASE, WINDOW_FRAME, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_WINDERS,
+    WASM_COROUTINE, WASM_COROUTINE_STATE, WINDOW_BASE, WINDOW_COUNT, WINDOW_DELIMITER, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_WINDERS,
 };
 use wasm_encoder::{CodeSection, ExportKind, ExportSection, Function, FunctionSection, Module};
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
 
 
-/// The table base of the test module. The support module's functions sit below it.
-const TESTS_BASE: u32 = 32;
+/// The table base of the test module. The runtime's own functions sit below it.
+const TESTS_BASE: u32 = 4096;
 
 /// The key of the continuation marks that the tests set.
 const KEY: i64 = 2 * 31;
@@ -1053,11 +1052,10 @@ fn test_module() -> Vec<u8> {
     module.finish()
 }
 
-/// The runtime, the support module and the test module, linked in one store.
+/// The runtime and the test module, linked in one store.
 struct Linked {
     store: Store<()>,
     runtime: Instance,
-    support: Instance,
     tests: Instance,
     table: Table,
     memory: Memory,
@@ -1093,7 +1091,6 @@ impl Linked {
         config.consume_fuel(fuel.is_some());
         let engine = Engine::new(&config).expect("an engine");
         let runtime_module = wasmtime::Module::new(&engine, crate::wasm::runtime_asset()).expect("the runtime compiles");
-        let support_module = wasmtime::Module::new(&engine, SupportModule::bytes()).expect("the support module is valid");
         let test_module = wasmtime::Module::new(&engine, test_module()).expect("the test module is valid");
         let mut store = Store::new(&engine, ());
         if let Some(fuel) = fuel {
@@ -1106,22 +1103,19 @@ impl Linked {
         linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, RUNTIME_MODULE, runtime).expect("the runtime links");
-        let table_type = wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 128, None).expect("a table type");
-        let table = Table::new(&mut store, table_type, Ref::Func(None)).expect("a table");
+        let table = runtime.get_table(&mut store, RUNTIME_TABLE).expect("the runtime's table");
+        let own = table.size(&store);
+        assert!(own <= u64::from(TESTS_BASE));
+        table.grow(&mut store, u64::from(TESTS_BASE) + 128 - own, Ref::Func(None)).expect("the table grows");
         linker.define(&store, TABLE_MODULE, "table", table).expect("the table");
         let base_type = wasmtime::GlobalType::new(wasmtime::ValType::I32, Mutability::Const);
-        let support_base = Global::new(&mut store, base_type.clone(), Val::I32(0)).expect("a global");
-        linker.define(&store, TABLE_MODULE, "table_base", support_base).expect("the base");
-        let support = linker.instantiate(&mut store, &support_module).expect("the support module links");
         let tests_base = Global::new(&mut store, base_type, Val::I32(TESTS_BASE as i32)).expect("a global");
         linker.define(&store, TABLE_MODULE, "table_base", tests_base).expect("the base");
         let tests = linker.instantiate(&mut store, &test_module).expect("the test module links");
         let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
-        let mut linked = Linked { store, runtime, support, tests, table, memory, error_word: 0, window: 0 };
-        const { assert!(SUPPORT_FUNCTIONS <= TESTS_BASE) };
+        let mut linked = Linked { store, runtime, tests, table, memory, error_word: 0, window: 0 };
         assert_eq!(linked.runtime_call("gch_init", &[Val::I32(256 << 20), Val::I32(8)]), 0);
         linked.error_word = linked.runtime_call("gc_last_error_addr", &[]) as usize;
-        assert_eq!(linked.module_call(Which::Support, "init", &[]), 1, "the support module's stamp matches");
         assert_eq!(linked.module_call(Which::Tests, "init", &[]), 1, "the test module's stamp matches");
         linked.window = linked.runtime_call("gc_stack_window", &[]) as usize;
         assert_eq!(linked.runtime_call("gch_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
@@ -1140,9 +1134,10 @@ impl Linked {
         self.memory.write(&mut self.store, self.window + WINDOW_PAUSE_AT as usize, &at.to_le_bytes()).expect("the window");
     }
 
-    /// Calls the function of the support module in slot `which` of the table with two values, as the runtime does.
+    /// Calls the support function `which` with two values, as the runtime does.
     fn support_call(&mut self, which: Support, a: i64, b: i64) -> i64 {
-        let slot = self.table.get(&mut self.store, which as u64).expect("a slot");
+        let slot = self.runtime_call("gcc_support_slot", &[Val::I32(which as i32)]) as u64;
+        let slot = self.table.get(&mut self.store, slot).expect("a slot");
         let entry = slot.unwrap_func().expect("a function").typed::<(i64, i64), i64>(&self.store).expect("an entry");
         entry.call(&mut self.store, (a, b)).unwrap_or_else(|error| panic!("{which:?}: {error:?}"))
     }
@@ -1151,23 +1146,36 @@ impl Linked {
     fn enter(&mut self, fun: Fun, arguments: &[i64]) -> i64 {
         let index = Val::I32(fun.table_index() as i32);
         let procedure = self.runtime_call("gcc_make_closure", &[index, Val::I32(arguments.len() as i32), Val::I32(0)]);
-        // Making the list may collect, and only the stack keeps the values.
-        let sp = self.window_u32(WINDOW_SP);
-        let mut top = sp;
-        for value in [&[procedure], arguments].concat() {
-            self.memory.write(&mut self.store, top as usize, &value.to_le_bytes()).expect("the segment");
+        let resume = self.runtime_call("gcc_support_slot", &[Val::I32(Support::ReturnToHost as i32)]) as u32;
+        let before = Entered {
+            frame: self.window_u32(WINDOW_FRAME),
+            marks: self.window_u64(WINDOW_MARKS) as u64,
+            winders: self.window_u64(WINDOW_WINDERS) as u64,
+            delimiter: self.window_u32(WINDOW_DELIMITER),
+        };
+        let mut top = self.window_u32(WINDOW_SP);
+        let at = top - self.window_u32(WINDOW_BASE);
+        let mut words = before.record(resume).to_vec();
+        words.push(procedure as u64);
+        for argument in arguments {
+            words.push(*argument as u64);
+        }
+        for word in words {
+            self.memory.write(&mut self.store, top as usize, &word.to_le_bytes()).expect("the segment");
             top += 8;
         }
-        self.memory.write(&mut self.store, self.window + WINDOW_SP as usize, &top.to_le_bytes()).expect("the window");
-        let list = self.make_list(arguments);
-        self.memory.write(&mut self.store, self.window + WINDOW_SP as usize, &sp.to_le_bytes()).expect("the window");
-        self.support_call(Support::EnterApply, procedure, list)
+        for (offset, value) in [(WINDOW_SP, top), (WINDOW_FRAME, at), (WINDOW_DELIMITER, at)] {
+            self.memory.write(&mut self.store, self.window + offset as usize, &value.to_le_bytes()).expect("the window");
+        }
+        for (offset, value) in [(WINDOW_MARKS, bits(Value::NULL)), (WINDOW_WINDERS, bits(Value::NULL)), (WINDOW_COUNT, arguments.len() as i64)] {
+            self.memory.write(&mut self.store, self.window + offset as usize, &value.to_le_bytes()).expect("the window");
+        }
+        self.support_call(Support::EnterCall, procedure, bits(Value::VALUES))
     }
 
     fn instance(&self, which: Which) -> Instance {
         match which {
             Which::Runtime => self.runtime,
-            Which::Support => self.support,
             Which::Tests => self.tests,
         }
     }
@@ -1359,7 +1367,6 @@ impl Linked {
 #[derive(Clone, Copy)]
 enum Which {
     Runtime,
-    Support,
     Tests,
 }
 

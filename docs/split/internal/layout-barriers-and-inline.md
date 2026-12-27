@@ -12,7 +12,7 @@ The runtime (`ragwort-wasm-gc`), inline emitter (`ragwort-wasm-inline`), and hos
 
 ### The Layout Stamp
 
-`ragwort_wasm_layout::stamp()` computes an FNV-1a 64-bit hash over every fact in `facts()` (each fact's name, a `0` byte, and its value as a little-endian `i128`): value tags, constants, kind tables, object/record layout hashes, page-record geometry, status codes, host-call codes, hint-cell limits, compiler option bits, support function indices, `work_per_fuel`, and all intrinsic names/arities.
+`ragwort_wasm_layout::stamp()` computes an FNV-1a 64-bit hash over every fact in `facts()` (each fact's name, a `0` byte, and its value as a little-endian `i128`): value tags, constants, kind tables, object/record layout hashes, page-record geometry, status codes, host-call codes, hint-cell limits, compiler option bits, `work_per_fuel`, and all intrinsic names/arities.
 
 - **No versioning:** Any change to any layout detail changes `gc_layout_stamp()`.
 - Both hosts (on runtime load) and compiled modules (in `init`) reject a mismatched stamp.

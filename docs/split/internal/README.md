@@ -1,6 +1,6 @@
 # Ragwort Internal / Compiled-Code ABI
 
-This guide documents the contract between **compiled Scheme WebAssembly modules**, the **support module**, and the **`ragwort_wasm_gc.wasm` runtime**.
+This guide documents the contract between **compiled Scheme WebAssembly modules** and the **`ragwort_wasm_gc.wasm` runtime**.
 
 You only need these documents if you are working on Ragwort's compiler (`ragwort-compiler`), inline Wasm code generator (`ragwort-wasm-inline`), or Wasm runtime (`ragwort-wasm-gc`), or if you are building a custom Wasm compiler targeting Ragwort.
 
@@ -10,13 +10,12 @@ You only need these documents if you are working on Ragwort's compiler (`ragwort
 
 ## How the Pieces Fit Together
 
-When Ragwort runs Scheme code, three WebAssembly modules cooperate through a single shared linear `memory` and a single shared `funcref` table (`env.table`):
+When Ragwort runs Scheme code, two kinds of WebAssembly module cooperate through a single shared linear `memory` and a single shared `funcref` table (`env.table`):
 
 1. **`ragwort_wasm_gc.wasm` (the runtime):**
    Owns the garbage-collected heap (**arena**), coroutine stack segments, global runtime windows (`Window`, `RootWindow`, `alloc`, `table_reads`), and all runtime exports: `gch_*` for hosts, `gcc_*` for compiled code, `gc_*` for both, and `gci_*` for the intrinsics.
-2. **The Support Module (embedded inside `ragwort_wasm_gc.wasm`):**
-   A tiny Wasm module whose bytes live at `gch_support_module()`. It fills `support.count` (17) slots of `env.table`, right above the runtime's own functions, with shared runtime trampolines (`ReturnToHost`, `RaiseToHost`, `Start`, `Finish`, `EscapeExit`, `Wind`, `Apply`, `YieldToHost`, `HostYieldToHost`, `NextForm`, `Underflow`, `RunForms`) and the entries that the runtime calls to run compiled code (`EnterResume`, `EnterRaiseIn`, `EnterClose`, `EnterApply`, `ContinueRun`).
-3. **Compiled Scheme Modules (emitted by `ragwort-compiler`):**
+   It also contains the 17 **support functions**: shared trampolines that records return into (such as `ReturnToHost` and `Finish`), and the entries that the runtime calls to run compiled code (such as `EnterCall`). Rust cannot write their tail calls, so `ragwort-compiler` generates them and `scripts/build-wasm-gc.sh` merges them into the runtime with `wasm-merge`. See [The 17 Support Functions](calling-convention-and-control.md#the-17-support-functions).
+2. **Compiled Scheme Modules (emitted by `ragwort-compiler`):**
    Each loaded file (or batch of forms) compiles to a Wasm module with **no memory or table of its own**. It imports `memory`, `env.table`, `env.table_base`, whichever `gc_*` / `gcc_*` / `gci_*` exports it calls, and host-function imports (`ragwort.host_call` / `ragwort.host/<name>`). It registers its functions into `env.table` starting at `env.table_base`, and exports `init(root)` (or `init<k>(root)` for multi-form modules).
 
 ### Why Compiled Scheme Doesn't Use the Wasm Call Stack

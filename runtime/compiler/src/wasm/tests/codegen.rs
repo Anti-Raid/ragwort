@@ -6,8 +6,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
-use crate::wasm::support::{SUPPORT_FUNCTIONS, SupportModule};
-use crate::wasm::{RUNTIME_MODULE, TABLE_MODULE};
+use crate::wasm::{Entered, RUNTIME_MODULE, RUNTIME_TABLE, TABLE_MODULE};
 use crate::passes::CompilerOptions;
 use crate::compiler::NoRuntime;
 use crate::passes::{Pipeline, Var, ir};
@@ -19,7 +18,7 @@ use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbol;
 use ragwort_wasm_layout::{
     FLONUM_MASK, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support, VECTOR, WASM_CLAUSES,
-    WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE,
+    WINDOW_BASE, WINDOW_COUNT, WINDOW_DELIMITER, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
 };
 use ragwort_common_types::syntax::SyntaxSpan;
 use wasmtime::{Config, Engine, Global, Instance, Linker, Memory, Mutability, Ref, Store, Table, Val};
@@ -136,11 +135,10 @@ thread_local! {
     static AGREE_INDEX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The wasm side: the runtime, the support module and one compiled module, linked in one store.
+/// The wasm side: the runtime and one compiled module, linked in one store.
 struct Loaded {
     store: Store<()>,
     runtime: Instance,
-    support: Instance,
     compiled: Instance,
     table: Table,
     memory: Memory,
@@ -163,11 +161,10 @@ thread_local! {
     static RUNTIME_CONSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The engine, the runtime and the support module, compiled once for all the tests.
+/// The engine and the runtime, compiled once for all the tests.
 struct Shared {
     engine: Engine,
     runtime: wasmtime::Module,
-    support: wasmtime::Module,
 }
 
 fn shared() -> &'static Shared {
@@ -178,8 +175,7 @@ fn shared() -> &'static Shared {
         config.consume_fuel(true);
         let engine = Engine::new(&config).expect("an engine");
         let runtime = wasmtime::Module::new(&engine, crate::wasm::runtime_asset()).expect("the runtime");
-        let support = wasmtime::Module::new(&engine, SupportModule::bytes()).expect("the support module");
-        Shared { engine, runtime, support }
+        Shared { engine, runtime }
     })
 }
 
@@ -261,14 +257,11 @@ impl Loaded {
         linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import");
         let runtime = linker.instantiate(&mut store, &shared.runtime).expect("the runtime instantiates");
         linker.instance(&mut store, RUNTIME_MODULE, runtime).expect("the runtime links");
-        let size = SUPPORT_FUNCTIONS + compiled.table_size;
-        let table = Table::new(&mut store, wasmtime::TableType::new(wasmtime::RefType::FUNCREF, size, None).expect("a table type"), Ref::Func(None)).expect("a table");
+        let table = runtime.get_table(&mut store, RUNTIME_TABLE).expect("the runtime's table");
+        let table_base = table.grow(&mut store, u64::from(compiled.table_size), Ref::Func(None)).expect("the table grows") as u32;
         linker.define(&store, TABLE_MODULE, "table", table).expect("the table");
         let base_type = wasmtime::GlobalType::new(wasmtime::ValType::I32, Mutability::Const);
-        let support_base = Global::new(&mut store, base_type.clone(), Val::I32(0)).expect("a global");
-        linker.define(&store, TABLE_MODULE, "table_base", support_base).expect("the base");
-        let support = linker.instantiate(&mut store, &shared.support).expect("the support module links");
-        let compiled_base = Global::new(&mut store, base_type, Val::I32(SUPPORT_FUNCTIONS as i32)).expect("a global");
+        let compiled_base = Global::new(&mut store, base_type, Val::I32(table_base as i32)).expect("a global");
         linker.define(&store, TABLE_MODULE, "table_base", compiled_base).expect("the base");
         // The compiled module's slow table reads go through a counter, so a test sees how often its cells missed.
         let hinted = runtime.get_typed_func::<(i64, i64, i32), i64>(&mut store, "gc_table_get_hinted").expect("the export");
@@ -304,19 +297,17 @@ impl Loaded {
         let mut loaded = Loaded {
             store,
             runtime,
-            support,
             compiled: compiled_instance,
             table,
             memory,
             error_word: 0,
             window: 0,
-            table_base: SUPPORT_FUNCTIONS,
+            table_base,
             root: compiled.root,
             slice,
         };
         assert_eq!(loaded.call(Which::Runtime, "gch_init", &[Val::I32(heap), Val::I32(8)]), 0);
         loaded.error_word = loaded.call(Which::Runtime, "gc_last_error_addr", &[]) as usize;
-        assert_eq!(loaded.call(Which::Support, "init", &[]), 1);
         loaded.window = loaded.call(Which::Runtime, "gc_stack_window", &[]) as usize;
         assert_eq!(loaded.call(Which::Runtime, "gch_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);
         loaded.load(mc, compiled);
@@ -520,7 +511,6 @@ impl Loaded {
     fn instance(&self, which: Which) -> Instance {
         match which {
             Which::Runtime => self.runtime,
-            Which::Support => self.support,
             Which::Compiled => self.compiled,
         }
     }
@@ -561,21 +551,38 @@ impl Loaded {
 
     /// Runs the closure `procedure` of the compiled module with `args`, through its pauses.
     fn run_closure(&mut self, procedure: i64, args: &[i64]) -> (i64, u32) {
-        // Making the list may collect, and only the stack keeps the values.
-        let sp = self.push(&[procedure]);
+        let resume = self.call(Which::Runtime, "gcc_support_slot", &[Val::I32(Support::ReturnToHost as i32)]) as u32;
+        let before = Entered {
+            frame: self.window_word(WINDOW_FRAME) as u32,
+            marks: self.window_word(WINDOW_MARKS),
+            winders: self.window_word(WINDOW_WINDERS),
+            delimiter: self.window_word(WINDOW_DELIMITER) as u32,
+        };
+        let at = self.window_word(WINDOW_SP) as u32 - self.window_word(WINDOW_BASE) as u32;
+        self.push(&before.record(resume).map(|word| word as i64));
+        self.push(&[procedure]);
         self.push(args);
-        let mut list = bits(Value::NULL);
-        for arg in args.iter().rev() {
-            list = self.call(Which::Runtime, "gc_cons", &[Val::I64(*arg), Val::I64(list)]);
+        for offset in [WINDOW_FRAME, WINDOW_DELIMITER] {
+            self.memory.write(&mut self.store, self.window + offset as usize, &at.to_le_bytes()).expect("the window");
         }
-        self.memory.write(&mut self.store, self.window + WINDOW_SP as usize, &sp.to_le_bytes()).expect("the window");
-        let result = self.support_call(Support::EnterApply, procedure, list);
+        for (offset, value) in [(WINDOW_MARKS, bits(Value::NULL)), (WINDOW_WINDERS, bits(Value::NULL)), (WINDOW_COUNT, args.len() as i64)] {
+            self.memory.write(&mut self.store, self.window + offset as usize, &value.to_le_bytes()).expect("the window");
+        }
+        let result = self.support_call(Support::EnterCall, procedure, bits(Value::VALUES));
         self.drive(result)
     }
 
-    /// Calls the function of the support module in slot `which` of the table with two values, as the runtime does.
+    /// Returns the word at `offset` of the window. A `u32` field is its low half.
+    fn window_word(&self, offset: u32) -> u64 {
+        let mut word = [0; 8];
+        self.memory.read(&self.store, self.window + offset as usize, &mut word).expect("the window");
+        u64::from_le_bytes(word)
+    }
+
+    /// Calls the support function `which` with two values, as the runtime does.
     fn support_call(&mut self, which: Support, a: i64, b: i64) -> i64 {
-        let slot = self.table.get(&mut self.store, which as u64).expect("a slot");
+        let slot = self.call(Which::Runtime, "gcc_support_slot", &[Val::I32(which as i32)]) as u64;
+        let slot = self.table.get(&mut self.store, slot).expect("a slot");
         let entry = slot.unwrap_func().expect("a function").typed::<(i64, i64), i64>(&self.store).expect("an entry");
         entry.call(&mut self.store, (a, b)).unwrap_or_else(|error| panic!("{which:?}: {error:?}"))
     }
@@ -659,7 +666,6 @@ impl Loaded {
 #[derive(Clone, Copy)]
 enum Which {
     Runtime,
-    Support,
     Compiled,
 }
 
@@ -2099,6 +2105,19 @@ fn a_builder_writes_each_form_with_its_own_items() {
     });
 }
 
+/// Merging and optimizing the runtime must not bring in a feature that a host's engine may lack.
+#[test]
+fn the_runtime_needs_no_feature_beyond_the_baseline() {
+    validate_baseline(&crate::wasm::runtime_asset());
+}
+
+#[test]
+fn the_runtime_keeps_the_support_functions_to_itself() {
+    for export in shared().runtime.exports() {
+        assert!(!export.name().starts_with("support_"), "{}", export.name());
+    }
+}
+
 /// The prefix of an export says who calls it: compiled code calls every `gc_` and `gcc_` export of the references, and no other.
 #[test]
 fn compiled_code_imports_the_exports_with_its_prefixes() {
@@ -2121,6 +2140,8 @@ fn compiled_code_imports_the_exports_with_its_prefixes() {
     for extra in Extra::ALL {
         imported.push(extra.name());
     }
+    // The support functions, which are generated too, call it.
+    imported.push("gcc_support_slot");
     documented.sort_unstable();
     imported.sort_unstable();
     imported.dedup();

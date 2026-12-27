@@ -1,8 +1,8 @@
 //! Loads on coroutines: forms that yield, and resuming and resetting the coroutine that they run on.
 
-use super::support::{FUEL, Loader, Outcome};
-use crate::host::base::objects::WasmCoroutine;
-use crate::host::{Fault, Loaded, PrintMode, Resumed, Root};
+use super::support::{Ended, FUEL, Loader, Outcome};
+use crate::host::base::objects::{Pair, WasmCoroutine};
+use crate::host::{Fault, Loaded, PrintMode, Root, RunResult};
 
 const HEAP: u32 = 48 << 20;
 /// The heap of the tests that fill it.
@@ -60,19 +60,19 @@ impl Chunks {
         self.text(&last)
     }
 
-    fn resume(&mut self, values: &[&Root]) -> Result<Resumed, Fault> {
+    fn resume(&mut self, values: &[&Root]) -> Result<Ended, Fault> {
         let mut host = self.loader.runtime.host()?;
         host.set_fuel(FUEL)?;
-        host.resume(&self.co, values)
+        Ended::resume(&mut host, &self.co, values)
     }
 
     /// Resumes the coroutine with `values`, and returns how that ended as text.
     fn resumed(&mut self, values: &[&Root]) -> String {
         match self.resume(values).expect("the coroutine runs") {
-            Resumed::Returned(values) => format!("returned {}", self.text(&values)),
-            Resumed::Yielded(values) => format!("yielded {}", self.text(&values)),
-            Resumed::HostYielded(values) => format!("host-yielded {}", self.text(&values)),
-            Resumed::Raised(raised) => format!("raised {}", self.loader.report(&raised)),
+            Ended::Returned(values) => format!("returned {}", self.text(&values)),
+            Ended::Yielded(values) => format!("yielded {}", self.text(&values)),
+            Ended::HostYielded(values) => format!("host-yielded {}", self.text(&values)),
+            Ended::Raised(raised) => format!("raised {}", self.loader.report(&raised)),
         }
     }
 
@@ -81,13 +81,13 @@ impl Chunks {
         let ended = {
             let mut host = self.loader.runtime.host().expect("memory");
             host.set_fuel(FUEL).expect("a running runtime");
-            host.resume_error(&self.co, error).expect("the coroutine runs")
+            Ended::raise(&mut host, &self.co, error).expect("the coroutine runs")
         };
         match ended {
-            Resumed::Returned(values) => format!("returned {}", self.text(&values)),
-            Resumed::Yielded(values) => format!("yielded {}", self.text(&values)),
-            Resumed::HostYielded(values) => format!("host-yielded {}", self.text(&values)),
-            Resumed::Raised(raised) => format!("raised {}", self.text(&raised.value)),
+            Ended::Returned(values) => format!("returned {}", self.text(&values)),
+            Ended::Yielded(values) => format!("yielded {}", self.text(&values)),
+            Ended::HostYielded(values) => format!("host-yielded {}", self.text(&values)),
+            Ended::Raised(raised) => format!("raised {}", self.text(&raised.value)),
         }
     }
 
@@ -252,10 +252,10 @@ fn an_error_needs_a_coroutine_that_can_go_on() {
     let main = host.main_coroutine().expect("room");
     let mut refused = Vec::new();
     for co in [&chunks.co, &main] {
-        let Ok(Resumed::Raised(raised)) = host.resume_error(co, &error) else { panic!("it is refused") };
+        let Ok(Ended::Raised(raised)) = Ended::raise(&mut host, co, &error) else { panic!("it is refused") };
         refused.push(raised);
     }
-    assert_eq!(host.resume_error(&error, &error).err(), Some(Fault::WrongType));
+    assert_eq!(Ended::raise(&mut host, &error, &error).err(), Some(Fault::WrongType));
     for raised in refused {
         assert_eq!(chunks.loader.error_kind(&raised.value), "not-pending");
     }
@@ -301,7 +301,7 @@ fn finalizers_run_before_the_host_gets_the_outcome() {
     assert_eq!(chunks.notes(), "()");
     assert_eq!(chunks.resumed(&[]), "returned ()");
     assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 2) (raise 'boom)")), "(2)");
-    let Resumed::Raised(raised) = chunks.resume(&[]).expect("the coroutine runs") else { panic!("nothing was raised") };
+    let Ended::Raised(raised) = chunks.resume(&[]).expect("the coroutine runs") else { panic!("nothing was raised") };
     assert_eq!(chunks.text(&raised.value), "boom");
     assert_eq!(chunks.yielded(&format!("{WATCHED} (co/yield 3)")), "(3)");
     let error = chunks.value("'stop");
@@ -312,6 +312,67 @@ fn finalizers_run_before_the_host_gets_the_outcome() {
     // The next program on the coroutine does not see them.
     assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
     assert_eq!(chunks.notes(), "((finished) (error boom) (error stop) (cancelled))");
+}
+
+/// The finalizer allocates enough to pause and collect, and the coroutine runs the new procedure after that, with its arguments.
+#[test]
+fn a_call_in_a_coroutine_with_finalizers_runs_them_first() {
+    let mut chunks = Chunks::new(SMALL_HEAP);
+    let pair = chunks.value("(require scheme log)
+(define (churn n) (if (= n 0) 'churned (begin (make-vector 1000 n) (churn (- n 1)))))
+(define co (make-coroutine void))
+(co/finally co (lambda how (note! (list how (churn 20000)))))
+(cons co (lambda (a b) (note! 'called) (co/yield b) a))");
+    let failing = chunks.value("(require scheme) (define co (make-coroutine void)) (co/finally co (lambda how (raise 'refused))) (cons co (lambda () 1))");
+    let mut runs = Vec::new();
+    for (pair, args) in [(&pair, 2), (&failing, 0)] {
+        let mut host = chunks.loader.runtime.host().expect("memory");
+        host.set_fuel(FUEL).expect("a running runtime");
+        let kept = host.push_string("a text that the run leaves alone").expect("room");
+        let slot = host.push_root(pair).expect("room");
+        let (co, procedure) = {
+            let pair = host.base().view_cells::<Pair>(slot).expect("memory").expect("a pair");
+            (pair.head().word(), pair.tail().word())
+        };
+        let co = host.root_word(co).expect("room");
+        host.base_mut().pop_to(slot).expect("the top");
+        host.base_mut().push_args(&[procedure]).expect("room");
+        for number in 0..args {
+            host.push_string(&format!("argument {number} of the call")).expect("room");
+        }
+        let ended = host.run_in_coroutine(&co, args).expect("the call runs");
+        if let RunResult::Yielded(values) = &ended {
+            assert_eq!((values.first(), values.len()), (slot, 1));
+            assert_eq!(host.read_string(slot).expect("the value"), "argument 1 of the call");
+            host.base_mut().pop_to(slot).expect("the top");
+            let RunResult::Returned(values) = host.resume(&co, 0).expect("the coroutine runs") else { panic!("it returns") };
+            assert_eq!(host.read_string(values.at(0).expect("a value")).expect("the value"), "argument 0 of the call");
+            host.base_mut().pop_to(slot).expect("the top");
+        }
+        assert_eq!(host.base().stack_top(), Ok(slot), "nothing else is left");
+        assert_eq!(host.read_string(kept).expect("the text"), "a text that the run leaves alone");
+        runs.push(ended);
+    }
+    let RunResult::Raised(raised) = runs.pop().expect("two runs") else { panic!("the finalizer raises") };
+    assert_eq!(chunks.text(&raised.value), "refused");
+    assert_eq!(chunks.notes(), "(((cancelled) churned) called)");
+}
+
+/// The runs that the host refuses itself take their values off the stack too.
+#[test]
+fn a_refused_run_leaves_nothing_on_the_stack() {
+    let mut chunks = Chunks::new(HEAP);
+    let note = chunks.value("(require scheme log) (lambda args (note! 'other))");
+    chunks.yielded(WOUND);
+    let mut host = chunks.loader.runtime.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let top = host.push_root(&note).expect("room");
+    host.push_root(&note).expect("room");
+    assert_eq!(host.run_in_coroutine(&chunks.co, 1).err(), Some(Fault::Suspended));
+    assert_eq!(host.base().stack_top(), Ok(top));
+    host.push_root(&note).expect("room");
+    assert_eq!(host.resume(&note, 1).err(), Some(Fault::WrongType));
+    assert_eq!(host.base().stack_top(), Ok(top));
 }
 
 #[test]
@@ -380,7 +441,7 @@ fn a_load_runs_no_form() {
         let mut host = chunks.loader.runtime.host().expect("memory");
         host.set_fuel(FUEL).expect("a running runtime");
         let procedure = host.push_root(&procedure).expect("room");
-        let Resumed::Returned(values) = host.run_in_coroutine(&chunks.co, procedure, &[]).expect("the forms run") else { panic!("they return") };
+        let Ended::Returned(values) = Ended::call(&mut host, &chunks.co, procedure, &[]).expect("the forms run") else { panic!("they return") };
         values
     };
     assert_eq!(chunks.text(&values), "(7)");
@@ -397,7 +458,7 @@ fn a_suspended_coroutine_runs_no_other_procedure() {
         host.set_fuel(FUEL).expect("a running runtime");
         let note = host.push_root(&note).expect("room");
         let top = host.base().stack_top();
-        assert_eq!(host.run_in_coroutine(&chunks.co, note, &[]).err(), Some(Fault::Suspended));
+        assert_eq!(Ended::call(&mut host, &chunks.co, note, &[]).err(), Some(Fault::Suspended));
         assert_eq!(host.base().stack_top(), top);
     }
     assert_eq!(chunks.notes(), "(in)");
@@ -474,10 +535,10 @@ fn only_a_coroutine_that_does_not_run_resets() {
     let main = host.main_coroutine().expect("room");
     assert_eq!(host.reset(&main).err(), Some(Fault::WrongType));
     assert_eq!(host.reset(&number).err(), Some(Fault::WrongType));
-    assert_eq!(host.resume(&number, &[]).err(), Some(Fault::WrongType));
-    assert!(matches!(host.resume(&main, &[]), Ok(Resumed::Raised(_))));
+    assert_eq!(Ended::resume(&mut host, &number, &[]).err(), Some(Fault::WrongType));
+    assert!(matches!(Ended::resume(&mut host, &main, &[]), Ok(Ended::Raised(_))));
     let libraries = host.push_table().expect("room");
-    assert_eq!(host.run_in_coroutine(&number, libraries, &[]).err(), Some(Fault::WrongType));
+    assert_eq!(Ended::call(&mut host, &number, libraries, &[]).err(), Some(Fault::WrongType));
     // The main coroutine is the same object each time.
     let again = host.main_coroutine().expect("room");
     assert_eq!(host.read_root(&main).expect("the root").word(), host.read_root(&again).expect("the root").word());

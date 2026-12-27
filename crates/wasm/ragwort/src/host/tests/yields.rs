@@ -92,7 +92,7 @@ impl Waits {
             let list = host.push_root(&list).unwrap();
             let values = host.read_list(list).unwrap();
             let values: Vec<&Root> = values.iter().collect();
-            host.resume(&self.co, &values).expect("the coroutine runs")
+            Ended::resume(&mut host, &self.co, &values).expect("the coroutine runs")
         };
         self.resumed(resumed)
     }
@@ -103,17 +103,17 @@ impl Waits {
         let resumed = {
             let mut host = self.loader.runtime.host().unwrap();
             host.set_fuel(FUEL).unwrap();
-            host.resume_error(&self.co, &error).expect("the coroutine runs")
+            Ended::raise(&mut host, &self.co, &error).expect("the coroutine runs")
         };
         self.resumed(resumed)
     }
 
-    fn resumed(&mut self, resumed: Resumed) -> String {
+    fn resumed(&mut self, resumed: Ended) -> String {
         let ended = match resumed {
-            Resumed::Returned(values) => ("returned", values),
-            Resumed::Yielded(values) => ("yielded", values),
-            Resumed::HostYielded(values) => ("asked", values),
-            Resumed::Raised(raised) => ("raised", raised.value),
+            Ended::Returned(values) => ("returned", values),
+            Ended::Yielded(values) => ("yielded", values),
+            Ended::HostYielded(values) => ("asked", values),
+            Ended::Raised(raised) => ("raised", raised.value),
         };
         self.told(ended)
     }
@@ -440,7 +440,7 @@ fn a_limit_ends_a_chain_that_goes_on() {
     {
         let mut host = waits.loader.runtime.host().unwrap();
         host.set_fuel(10_000).unwrap();
-        assert_eq!(host.resume(&waits.co, &[]).err(), Some(Fault::OutOfFuel));
+        assert_eq!(Ended::resume(&mut host, &waits.co, &[]).err(), Some(Fault::OutOfFuel));
     }
     assert_eq!(waits.load("(rg/host ask 'again)"), "asked (again)");
     assert_eq!(waits.resume("7"), "returned (7)");

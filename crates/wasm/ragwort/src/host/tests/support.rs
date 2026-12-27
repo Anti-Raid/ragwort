@@ -3,12 +3,12 @@
 use std::sync::OnceLock;
 
 use ragwort_wasm_engine::{Engine, EngineError};
-use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_TRUE, VALUE_VOID};
+use ragwort_wasm_engine::layout::{FIXNUM_MASK, VALUE_FALSE, VALUE_NULL, VALUE_TRUE};
 use ragwort_wasm_wasmtime::Wasmtime;
 
 use crate::host::base::objects::{Pair, Vector};
 use crate::host::base::{Export, Slot, Word};
-use crate::host::{CompilerOptions, Fault, Host, HostFunctions, LoadProblem, Loaded, PrintMode, Raised, Resumed, Root, Runtime};
+use crate::host::{CompilerOptions, Fault, Host, HostFunctions, LoadProblem, Loaded, PrintMode, Raised, Root, RunResult, Runtime};
 use crate::host::{Args, Failure, HostCall, Reply};
 use crate::host::modules::{MODULES, SCHEME};
 
@@ -71,19 +71,80 @@ impl Outcome {
             Loaded::Compiled(chunk) => chunk,
             Loaded::Failed(error) => return Ok(Outcome::Failed(error)),
         };
-        match host.run_in_coroutine(co, chunk.procedure, &[])? {
-            Resumed::Returned(values) => {
-                let values = host.read_root(&values)?;
-                let last = match values.view_cells::<Pair>()? {
-                    Some(values) => values.head().word(),
-                    None => Word::from_bits(VALUE_VOID),
+        match host.run_in_coroutine(co, 0)? {
+            RunResult::Returned(values) => {
+                let last = if values.is_empty() {
+                    host.push_void()?
+                } else {
+                    values.at(0)?
                 };
-                Ok(Outcome::Ran { module: chunk.module, last: host.root_word(last)?, warnings: chunk.warnings })
+                let last = host.root_slot(last)?;
+                host.base_mut().pop_to(values.first())?;
+                Ok(Outcome::Ran { module: chunk.module, last, warnings: chunk.warnings })
             }
-            Resumed::Yielded(values) => Ok(Outcome::Yielded(values)),
-            Resumed::HostYielded(values) => Ok(Outcome::HostYielded(values)),
-            Resumed::Raised(raised) => Ok(Outcome::Raised(raised)),
+            RunResult::Yielded(values) => Ok(Outcome::Yielded(Ended::list(host, values)?)),
+            RunResult::HostYielded(values) => Ok(Outcome::HostYielded(Ended::list(host, values)?)),
+            RunResult::Raised(raised) => Ok(Outcome::Raised(raised)),
         }
+    }
+}
+
+/// How a run ended, with its values as a list off the stack.
+#[derive(Debug)]
+pub enum Ended {
+    Returned(Root),
+    Yielded(Root),
+    HostYielded(Root),
+    Raised(Raised),
+}
+
+impl Ended {
+    /// Calls the procedure at `procedure` with the values at `args` in the coroutine `co`, and leaves the stack as it was.
+    pub fn call(host: &mut Host<'_>, co: &Root, procedure: Slot, args: &[Slot]) -> Result<Self, Fault> {
+        host.base_mut().push_slot(procedure)?;
+        for arg in args {
+            host.base_mut().push_slot(*arg)?;
+        }
+        let ended = host.run_in_coroutine(co, args.len() as u32)?;
+        Self::of(host, ended)
+    }
+
+    /// Resumes the coroutine `co` with `values`, and leaves the stack as it was.
+    pub fn resume(host: &mut Host<'_>, co: &Root, values: &[&Root]) -> Result<Self, Fault> {
+        for value in values {
+            host.push_root(value)?;
+        }
+        let ended = host.resume(co, values.len() as u32)?;
+        Self::of(host, ended)
+    }
+
+    /// Resumes the coroutine `co` by raising `error` in it, and leaves the stack as it was.
+    pub fn raise(host: &mut Host<'_>, co: &Root, error: &Root) -> Result<Self, Fault> {
+        let ended = host.resume_error(co, error)?;
+        Self::of(host, ended)
+    }
+
+    fn of(host: &mut Host<'_>, ended: RunResult) -> Result<Self, Fault> {
+        Ok(match ended {
+            RunResult::Returned(values) => Self::Returned(Self::list(host, values)?),
+            RunResult::Yielded(values) => Self::Yielded(Self::list(host, values)?),
+            RunResult::HostYielded(values) => Self::HostYielded(Self::list(host, values)?),
+            RunResult::Raised(raised) => Self::Raised(raised),
+        })
+    }
+
+    /// Pops `values`, and returns them as a list.
+    pub fn list(host: &mut Host<'_>, values: Args) -> Result<Root, Fault> {
+        let mut list = host.base_mut().push_args(&[Word::from_bits(VALUE_NULL)])?;
+        let end = list;
+        for index in (0..values.len()).rev() {
+            let longer = host.push_cons(values.at(index)?, list)?;
+            host.base_mut().move_to_top(end, longer)?;
+            list = end;
+        }
+        let list = host.root_slot(list)?;
+        host.base_mut().pop_to(values.first())?;
+        Ok(list)
     }
 }
 
@@ -273,22 +334,24 @@ impl Loader {
         let top = host.base().stack_top()?;
         let co = host.new_coroutine()?;
         let procedure = host.push_root(procedure)?;
-        let mut slots = Vec::new();
         for arg in args {
-            slots.push(host.base_mut().push_args(&[fixnum(*arg)])?);
+            host.base_mut().push_args(&[fixnum(*arg)])?;
         }
-        let called = host.run_in_coroutine(&co, procedure, &slots)?;
-        // The call leaves nothing above the arguments on the stack.
-        assert_eq!(host.base().stack_top()?, procedure.above(args.len() as u32 + 1));
-        host.base_mut().pop_to(top)?;
-        match called {
-            Resumed::Returned(values) => {
-                let values = host.push_root(&values)?;
-                Ok((true, host.read_list(values)?.swap_remove(0)))
+        let called = host.run_in_coroutine(&co, args.len() as u32)?;
+        let called = match called {
+            // The results are where the procedure was.
+            RunResult::Returned(values) => {
+                assert_eq!((values.first(), host.base().stack_top()?), (procedure, procedure.above(values.len())));
+                Ok((true, host.root_slot(values.at(0)?)?))
             }
-            Resumed::Raised(raised) => Ok((false, raised.value)),
-            Resumed::Yielded(_) | Resumed::HostYielded(_) => Err(Fault::Suspended),
-        }
+            RunResult::Raised(raised) => {
+                assert_eq!(host.base().stack_top()?, procedure);
+                Ok((false, raised.value))
+            }
+            RunResult::Yielded(_) | RunResult::HostYielded(_) => Err(Fault::Suspended),
+        };
+        host.base_mut().pop_to(top)?;
+        called
     }
 }
 

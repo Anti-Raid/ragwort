@@ -85,7 +85,7 @@ mod vm_recorded;
 
 pub use code::Code;
 pub use code::call::{HostCall, Values};
-pub use coroutines::{MAX_NESTED_RUNS, Raised, Resumed};
+pub use coroutines::{MAX_NESTED_RUNS, Raised, RunResult};
 pub use errors::{ErrorKind, TraceCall};
 pub use fault::Fault;
 pub use functions::{Args, Arity, Defined, Failure, HostFlags, HostFunctions, Reply};

@@ -72,31 +72,27 @@ enum Outcome {
 /// and [`Reply::Yield`] and [`Reply::HostYield`] suspend it.
 ///
 /// ```
-/// use ragwort::host::{Failure, HostCall, Immediate, Reply, Resumed};
+/// use ragwort::host::{Failure, HostCall, Immediate, Reply, RunResult};
 ///
 /// /// `(rg/host try handler event)` returns what `(handler event)` returns, or the report of its error.
 /// fn try_handler(call: HostCall<'_>) -> Result<Reply, Failure> {
 ///     let (mut host, args) = call.push_args()?;
 ///     let co = host.new_coroutine()?;
-///     match host.run_in_coroutine(&co, args.at(0)?, &[args.at(1)?])? {
-///         Resumed::Returned(values) => {
-///             let values = host.push_root(&values)?;
-///             match host.read_list(values)?.first() {
-///                 Some(value) => Ok(Reply::Value(host.push_root(value)?)),
-///                 None => Ok(Reply::Immediate(Immediate::VOID)),
-///             }
-///         }
-///         Resumed::Raised(raised) => {
+///     // The handler and the event are on top of the stack.
+///     match host.run_in_coroutine(&co, args.len() - 1)? {
+///         RunResult::Returned(values) if values.is_empty() => Ok(Reply::Immediate(Immediate::VOID)),
+///         RunResult::Returned(values) => Ok(Reply::Value(values.at(0)?)),
+///         RunResult::Raised(raised) => {
 ///             let message = host.render_raised(&raised)?;
 ///             Ok(Reply::Value(host.push_string(&message)?))
 ///         }
-///         Resumed::Yielded(_) | Resumed::HostYielded(_) => Err(host.failure("the handler yielded", &[])?),
+///         RunResult::Yielded(_) | RunResult::HostYielded(_) => Err(host.failure("the handler yielded", &[])?),
 ///     }
 /// }
 /// ```
 ///
 /// The function cannot wait with that code, as a Rust function cannot be suspended. So if a function that the code calls replies with
-/// [`Reply::HostYield`], the values stop here, as [`Resumed::HostYielded`](crate::host::Resumed::HostYielded), and do not reach the host
+/// [`Reply::HostYield`], the values stop here, as [`RunResult::HostYielded`](crate::host::RunResult::HostYielded), and do not reach the host
 /// that runs the outer script. To let them pass, leave the call of the procedure to the script: in `(rg/host finish (handler event))`,
 /// the handler can wait, and `finish` gets its result.
 ///

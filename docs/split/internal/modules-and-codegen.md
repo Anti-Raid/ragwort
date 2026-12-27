@@ -61,7 +61,7 @@ In `env.table`, a form populates `table_size` contiguous slots starting at its `
 
 ### Pause Points
 
-Every region charges `work_per_fuel` (**1,024** work units) at its entry, and every looping region also charges at its loop header. If the remaining work would drop below `Window.pause_at`, it saves the region's parameters in a continuation record, sets `STATUS_PAUSED`, and returns `ERROR_SENTINEL` to the host. (See [Calling Convention §5](calling-convention-and-control.md#5-pauses--the-support-module).)
+Every region charges `work_per_fuel` (**1,024** work units) at its entry, and every looping region also charges at its loop header. If the remaining work would drop below `Window.pause_at`, it saves the region's parameters in a continuation record, sets `STATUS_PAUSED`, and returns `ERROR_SENTINEL` to the host. (See [Calling Convention §5](calling-convention-and-control.md#5-pauses--the-support-functions).)
 
 ### Known Callees & Native Leaf Calls
 

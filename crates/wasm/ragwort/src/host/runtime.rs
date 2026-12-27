@@ -15,30 +15,26 @@ const ROOTS: u32 = 64;
 /// An instance of the runtime on the engine `E`.
 ///
 /// ```
-/// use ragwort::host::{Fault, Loaded, PrintMode, Resumed, Runtime};
+/// use ragwort::host::{Fault, Loaded, PrintMode, RunResult, Runtime};
 /// use ragwort_wasm_engine::Engine;
 ///
-/// /// Runs `source`, and returns the list of values of its last form as text, or the report of its error.
+/// /// Runs `source`, and returns the first value of its last form as text, or the report of its error.
 /// fn run<E: Engine>(runtime: &mut Runtime<E>, source: &str) -> Result<String, Fault> {
 ///     let mut host = runtime.host()?;
 ///     host.set_fuel(1_000_000)?;
 ///     let libraries = host.push_table()?;
-///     let chunk = match host.load("main", &[("main", source)], libraries, &[])? {
-///         Loaded::Compiled(chunk) => chunk,
-///         Loaded::Failed(error) => {
-///             let error = host.push_root(&error)?;
-///             return Ok(host.load_problem(error)?.to_string());
-///         }
-///     };
+///     if let Loaded::Failed(error) = host.load("main", &[("main", source)], libraries, &[])? {
+///         let error = host.push_root(&error)?;
+///         return Ok(host.load_problem(error)?.to_string());
+///     }
+///     // The load left the procedure that runs the forms on top of the stack.
 ///     let main = host.main_coroutine()?;
-///     match host.run_in_coroutine(&main, chunk.procedure, &[])? {
-///         Resumed::Returned(values) => {
-///             let values = host.push_root(&values)?;
-///             host.print(values, PrintMode::Write)
-///         }
-///         Resumed::Raised(raised) => host.render_raised(&raised),
+///     match host.run_in_coroutine(&main, 0)? {
+///         RunResult::Returned(values) if values.is_empty() => Ok(String::new()),
+///         RunResult::Returned(values) => host.print(values.at(0)?, PrintMode::Write),
+///         RunResult::Raised(raised) => host.render_raised(&raised),
 ///         // Only code on another coroutine than the main one can yield.
-///         Resumed::Yielded(_) | Resumed::HostYielded(_) => Err(Fault::Malformed),
+///         RunResult::Yielded(_) | RunResult::HostYielded(_) => Err(Fault::Malformed),
 ///     }
 /// }
 /// ```

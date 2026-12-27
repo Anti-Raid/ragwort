@@ -21,11 +21,13 @@ use ragwort_wasm_layout::{
     DELIMITER_LINKED, ENTRY_DELIMITER, ENTRY_WINDERS, ESCAPE_CONTINUATION, FORM_DELIMITER, HOST_CO_YIELD, HOST_YIELD, JumpKind,
     KINDS, LINK_AT, LINK_CONTINUATION, LINK_RECORD_SLOTS, LINK_RUN, PARAMS_MAX, RECORD_HEADER_SLOTS,
     RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
-    RECORD_SLOTS_SHIFT, RECORD_TAIL, RecordKind, START_RECORD_SLOTS, Support,
+    ENTRY_RECORD_SLOTS, RECORD_SLOTS_SHIFT, RECORD_TAIL, RUN_HOST_YIELDED, RUN_RAISED, RUN_RETURNED, RUN_YIELDED, RecordKind, START_RECORD_SLOTS, Support,
 };
 
 use super::{DEFAULT_SLOTS, FRESH_SLOTS, LOW_HALF, Root, SLOT, Stacks, report};
 use crate::marks::Marks;
+use crate::calls::RunEnd;
+use crate::support::support;
 use crate::{
     CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG,
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
@@ -63,8 +65,6 @@ pub(super) const REFUSED_FAULT: i32 = -1;
 const THROUGH_APPLY: i32 = -3;
 
 thread_local! {
-    /// The funcref-table index of the support module's first function. See [`set_support`].
-    static SUPPORT: Cell<Option<u32>> = const { Cell::new(None) };
     /// The guards of compiled code, by the resume function of the records they cover. See [`add_guard`].
     static GUARDS: RefCell<HashMap<u32, Guard>> = RefCell::new(HashMap::new());
     /// The fault of the last [`call_target`] or [`apply_target`] that refused its procedure.
@@ -106,26 +106,6 @@ struct Guard {
     /// The slot of the record that holds the winders at the guard's start, if the guard saved them.
     winders: Option<u32>,
     traces: Traces,
-}
-
-/// Records `base` as the funcref-table index of the support module's first function. The runtime writes records that
-/// return into the support functions, in the order of [`Support`]. Stays through `gch_init`.
-pub fn set_support(base: u32) -> i32 {
-    SUPPORT.set(Some(base));
-    clear_error();
-    OK
-}
-
-/// Forgets the support module, as a thread that never called [`set_support`].
-#[cfg(test)]
-pub(crate) fn forget_support() {
-    SUPPORT.set(None);
-}
-
-/// Returns the funcref-table index of support function `which`. Fails with [`ERR_INVALID_ARG`] before [`set_support`].
-pub(crate) fn support(which: Support) -> Result<u32, i32> {
-    let base = SUPPORT.get().ok_or(ERR_INVALID_ARG)?;
-    base.checked_add(which as u32).ok_or(ERR_OUT_OF_BOUNDS)
 }
 
 /// Records that a raise reaching a record whose resume function is `resume` calls `handler` in its place, with the record
@@ -805,7 +785,7 @@ impl Stacks {
             let made = WasmContinuation::new(mc, winders, marks, Value::FALSE, Value::FALSE, 0, 0, 0, kind as u32, false, 0, Value::VOID)
                 .map_err(code)?;
             let k = Value::object(mc, made);
-            self.push_record(mc, support(Support::EscapeExit)?, RecordKind::Call, true, &[k])?;
+            self.push_record(mc, support(Support::EscapeExit), RecordKind::Call, true, &[k])?;
             return Ok(k);
         }
         let (words, top) = self.running(mc)?;
@@ -906,7 +886,7 @@ impl Stacks {
     fn write_link<'gc>(&self, mc: &Mutation<'gc>, words: &[Cell<u64>], delimiter: &Delimiter, record: Held<'gc>, run: usize) -> Result<(), i32> {
         let first = delimiter.end() / SLOT;
         let slots = words.get(first..first + LINK_RECORD_SLOTS as usize).ok_or(ERR_OUT_OF_BOUNDS)?;
-        let mut link = delimiter.at as u64 | u64::from(support(Support::Underflow)?) << RECORD_RESUME_SHIFT;
+        let mut link = delimiter.at as u64 | u64::from(support(Support::Underflow)) << RECORD_RESUME_SHIFT;
         if record.marks.is_some() {
             link |= RECORD_MARKED;
         }
@@ -1088,7 +1068,7 @@ impl Stacks {
             return Ok(Landing::Reinstate { delimiter, k });
         }
         // While the call of `call/ec` has not returned, its escape record is among those of this run. A capture may have moved it.
-        let escape = support(Support::EscapeExit)?;
+        let escape = support(Support::EscapeExit);
         let wanted = Value::object(mc, k).to_bits();
         let mut frames = Frames::new(words, top, self.window.frame.get());
         loop {
@@ -1217,9 +1197,9 @@ impl Stacks {
     /// Calls `step`'s thunk on top of the stack: a wind record that goes on with `jump` when the thunk returns, and an
     /// apply record above it that calls the thunk. Returns the apply record.
     fn run_thunk<'gc>(&mut self, mc: &Mutation<'gc>, jump: Gc<'gc, WasmJump>, step: Step<'gc>) -> Result<i32, i32> {
-        self.push_record(mc, support(Support::Wind)?, RecordKind::Call, false, &[Value::object(mc, jump), step.after])?;
+        self.push_record(mc, support(Support::Wind), RecordKind::Call, false, &[Value::object(mc, jump), step.after])?;
         self.window.winders.set(step.during.to_bits());
-        let at = self.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &[step.thunk, step.arguments])?;
+        let at = self.push_record(mc, support(Support::Apply), RecordKind::Call, false, &[step.thunk, step.arguments])?;
         self.window.value.set(Value::VOID.to_bits());
         i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
@@ -1265,7 +1245,7 @@ impl Stacks {
             Landing::Uncaught { at } => {
                 let header = Header::read(words, top, at)?;
                 let link = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
-                let resume = support(Support::RaiseToHost)?;
+                let resume = support(Support::RaiseToHost);
                 link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(resume) << RECORD_RESUME_SHIFT);
                 self.cut_to(at, header.slots);
                 self.raise_trace = jump.trace(mc).to_bits();
@@ -1286,7 +1266,7 @@ impl Stacks {
                 if let Some(co) = co
                     && renew != Value::FALSE
                 {
-                    self.reset_coroutine_body(mc, co, renew)?;
+                    self.reset_coroutine_body(mc, co, renew, self.running_marks())?;
                 }
                 return Ok(Landed::GoesOn(next));
             }
@@ -1301,7 +1281,7 @@ impl Stacks {
                 let finalize = Self::take_finalizers(mc, co, Ended::Cancelled { returned })?;
                 let resumer_frame = self.leave(mc, CORO_DEAD)? as usize;
                 if renew != Value::FALSE {
-                    self.reset_coroutine_body(mc, co, renew)?;
+                    self.reset_coroutine_body(mc, co, renew, self.running_marks())?;
                 }
                 if let Some(finalize) = finalize {
                     return Ok(Landed::GoesOn(finalize));
@@ -1549,7 +1529,7 @@ pub fn apply(procedure: u64, arguments: u64) -> i32 {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| {
             let values = [Value::from_bits(procedure), Value::from_bits(arguments)];
-            let at = stacks.push_record(mc, support(Support::Apply)?, RecordKind::Call, false, &values)?;
+            let at = stacks.push_record(mc, support(Support::Apply), RecordKind::Call, false, &values)?;
             stacks.window.value.set(Value::VOID.to_bits());
             i32::try_from(at).map_err(|_| ERR_OUT_OF_BOUNDS)
         });
@@ -1839,7 +1819,7 @@ pub fn coroutine_host_yield(status: i32) -> i32 {
 
 /// Returns the procedure that runs `forms`, a list of closures that take no arguments. See [`Support::RunForms`].
 pub(crate) fn forms_procedure<'gc>(mc: &Mutation<'gc>, forms: Value<'gc>) -> Result<Value<'gc>, i32> {
-    let made = WasmClosure::new(mc, support(Support::RunForms)?, 0, 1, forms).map_err(code)?;
+    let made = WasmClosure::new(mc, support(Support::RunForms), 0, 1, forms).map_err(code)?;
     Ok(Value::object(mc, made))
 }
 
@@ -1850,34 +1830,103 @@ pub(crate) fn take_trace() -> u64 {
     with_arena_mut(none, |rt| std::mem::replace(&mut rt.stacks.raise_trace, none))
 }
 
-/// Returns the list `(#f raised trace)` for a run that ended with the raise of `raised`: see [`take_trace`] for the trace.
-pub(crate) fn listed_raise(raised: u64) -> Result<u64, i32> {
-    let trace = take_trace();
+/// Writes the entry record of a run that starts with `entry` at slot `first`, and puts the values from slot `from` on above it. The run has
+/// no marks and no winders. Returns what the entry takes as its second parameter to stand for the values.
+pub(crate) fn open_run(entry: Support, first: usize, from: usize) -> Result<u64, i32> {
     with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
         let Runtime { arena, stacks, .. } = rt;
-        let items = [Value::FALSE.to_bits(), raised, trace];
-        arena.mutate(|mc| stacks.put(mc, items.len(), items.into_iter().map(Value::from_bits)))?;
-        rt.listed_values()
+        arena.mutate(|mc| {
+            let count = stacks.make_head(mc, first, from, ENTRY_RECORD_SLOTS as usize)?;
+            let end = stacks.window.sp.replace(stacks.window.base.get() + first * SLOT);
+            let kind = if matches!(entry, Support::EnterResume | Support::EnterRaiseIn) {
+                RecordKind::HostEntry
+            } else {
+                RecordKind::Entry
+            };
+            let held = [stacks.window.winders.get(), stacks.window.delimiter.get() as u64].map(Value::from_bits);
+            let at = stacks.push_record(mc, support(Support::ReturnToHost), kind, true, &held)?;
+            stacks.window.sp.set(end);
+            stacks.window.delimiter.set(at);
+            stacks.window.marks.set(Value::NULL.to_bits());
+            stacks.window.winders.set(Value::NULL.to_bits());
+            if entry == Support::EnterCall {
+                // The procedure is below its arguments and is none of them.
+                stacks.window.count.set(count.saturating_sub(1) as u64);
+            }
+            if entry == Support::EnterResume && count == 1 {
+                // One value goes along as itself.
+                let value = stacks.word_at(mc, end_slot(first))?;
+                stacks.pop(1);
+                return Ok(value);
+            }
+            Ok(Value::VALUES.to_bits())
+        })
     })
 }
 
-/// Returns the list of `how` and the values that a run left as `value`: with `VALUES`, the window's `count` slots above `sp`.
-pub(crate) fn listed_run(how: Value<'_>, value: u64) -> Result<u64, i32> {
-    let how = how.to_bits();
-    with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
+/// Returns the first slot after an entry record at slot `first`.
+fn end_slot(first: usize) -> usize {
+    first + ENTRY_RECORD_SLOTS as usize
+}
+
+/// Puts the results of a run that ended on the stack from slot `first` on, where the values that it took were, with their number at the
+/// window's `count`. Returns how it ended, for the host.
+pub(crate) fn leave_run(first: usize, ended: Result<RunEnd, i32>) -> i32 {
+    let trace = match ended {
+        Ok(RunEnd::Raised(_)) => take_trace(),
+        _ => Value::FALSE.to_bits(),
+    };
+    with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
-        arena.mutate(|mc| stacks.put_run(mc, Value::from_bits(how), Value::from_bits(value)))?;
-        rt.listed_values()
+        let result = ended.and_then(|ended| arena.mutate(|mc| stacks.put_results(mc, ended, trace)));
+        if result.is_err() && stacks.used().is_ok_and(|used| used > first) {
+            stacks.window.sp.set(stacks.window.base.get() + first * SLOT);
+        }
+        report(result)
     })
 }
 
 impl Stacks {
-    /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on a new segment. It starts with the inherited marks of
-    /// the running program, which is the one that resets it.
-    pub(super) fn reset_coroutine_body<'gc>(&mut self, mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>, renew: Value<'gc>) -> Result<(), i32> {
+    /// Does the work of [`leave_run`] for a run that did not fail.
+    fn put_results(&mut self, mc: &Mutation<'_>, ended: RunEnd, trace: u64) -> Result<i32, i32> {
+        let (how, value) = match ended {
+            RunEnd::Returned(value) => (RUN_RETURNED, value),
+            RunEnd::Yielded(value) => (RUN_YIELDED, value),
+            RunEnd::HostYielded(value) => (RUN_HOST_YIELDED, value),
+            RunEnd::Raised(raised) => {
+                self.put(mc, 2, [raised, trace].map(Value::from_bits).into_iter())?;
+                return Ok(RUN_RAISED);
+            }
+        };
+        if value == Value::VALUES.to_bits() {
+            // They are above `sp`, one after the other.
+            let count = self.left_values(mc)?.len();
+            self.window.sp.set(self.window.sp.get() + count * SLOT);
+        } else {
+            self.put(mc, 1, std::iter::once(Value::from_bits(value)))?;
+        }
+        Ok(how)
+    }
+}
+
+impl Stacks {
+    /// Returns the marks of the running program.
+    pub(super) fn running_marks<'gc>(&self) -> Marks<'gc> {
+        Marks::from_bits(self.window.marks.get())
+    }
+
+    /// Re-initializes `co` as a fresh `CORO_NEW` coroutine with body `renew` on a new segment. It starts with those of `marks` that are
+    /// inherited.
+    pub(super) fn reset_coroutine_body<'gc>(
+        &mut self,
+        mc: &Mutation<'gc>,
+        co: Gc<'gc, WasmCoroutine>,
+        renew: Value<'gc>,
+        marks: Marks<'gc>,
+    ) -> Result<(), i32> {
         let segment = Self::start_segment(mc, DEFAULT_SLOTS)?;
         crate::note_allocated(DEFAULT_SLOTS as usize * SLOT);
-        let marks = Marks::from_bits(self.window.marks.get()).inherited(mc)?;
+        let marks = marks.inherited(mc)?;
         self.drop_segment(mc, co);
         co.set_segment(mc, Value::object(mc, segment));
         co.set_proc(mc, renew);
@@ -1928,7 +1977,7 @@ impl Stacks {
             co.set_waiting(mc, Value::FALSE);
             let jump = self.enter_closing(mc, co, renew)?;
             let winders = Value::from_bits(self.window.winders.get());
-            self.push_record(mc, support(Support::Wind)?, RecordKind::Call, false, &[Value::object(mc, jump), winders])?;
+            self.push_record(mc, support(Support::Wind), RecordKind::Call, false, &[Value::object(mc, jump), winders])?;
             (co, renew) = (inner, Value::FALSE);
         }
         let returned = if renew != Value::FALSE {
@@ -1944,7 +1993,7 @@ impl Stacks {
                 }
                 let finalize = Self::take_finalizers(mc, co, Ended::Cancelled { returned })?;
                 if renew != Value::FALSE {
-                    self.reset_coroutine_body(mc, co, renew)?;
+                    self.reset_coroutine_body(mc, co, renew, self.running_marks())?;
                 } else {
                     co.set_proc(mc, Value::FALSE);
                     self.kill(mc, co);
@@ -1955,7 +2004,7 @@ impl Stacks {
             }
             CORO_DEAD | CORO_FAILED => {
                 if renew != Value::FALSE {
-                    self.reset_coroutine_body(mc, co, renew)?;
+                    self.reset_coroutine_body(mc, co, renew, self.running_marks())?;
                 }
             }
             _ => {
@@ -2116,7 +2165,7 @@ impl Stacks {
             if let Ok(header) = Header::read(words, top, at as usize)
                 && header.kind == RecordKind::HostEntry
             {
-                rewrite_resume(words, at as usize, support(Support::YieldToHost)?)?;
+                rewrite_resume(words, at as usize, support(Support::YieldToHost))?;
             }
         }
         self.switched(mc, result, value, refused)
@@ -2202,7 +2251,7 @@ impl Stacks {
         self.park(mc, curr, outermost)?;
         // Switch back to the host's entry record with `HostYieldToHost`.
         self.back_to(mc, owner)?;
-        rewrite_resume(segment.item_slots::<slot::u64>(mc).words(), resumed, support(Support::HostYieldToHost)?)?;
+        rewrite_resume(segment.item_slots::<slot::u64>(mc).words(), resumed, support(Support::HostYieldToHost))?;
         let at = i32::try_from(resumed).map_err(|_| ERR_OUT_OF_BOUNDS)?;
         self.put_taken(mc, taken, Ok(at))?;
         self.window.value.set(value.to_bits());
@@ -2247,7 +2296,7 @@ impl Stacks {
     /// Writes a coroutine's start record at the bottom of `words`: a return into it calls the support module's start
     /// function, which calls the body that [`Stacks::write_body`] wrote.
     pub(super) fn write_start(words: &[Cell<u64>]) -> Result<(), i32> {
-        let start = support(Support::Start)?;
+        let start = support(Support::Start);
         word(words, RECORD_LINK as usize / SLOT)?.set(u64::from(start) << RECORD_RESUME_SHIFT);
         word(words, RECORD_SIZE as usize / SLOT)?.set(RecordKind::Start.size_word(ragwort_wasm_layout::START_RECORD_SLOTS));
         word(words, RECORD_MARKS as usize / SLOT)?.set(Value::NULL.to_bits());

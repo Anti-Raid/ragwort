@@ -579,7 +579,7 @@ impl<'gc> Machine<'_, 'gc> {
         let ends = matches!(made.state(mc), CORO_NEW | CORO_SUSPENDED | CORO_WAITING);
         if renews {
             // If the finalizers cannot be taken after this, the second run finds a new coroutine that still has them.
-            self.stacks.reset_coroutine_body(mc, made, renew).map_err(Stop::status)?;
+            self.stacks.reset_coroutine_body(mc, made, renew, self.stacks.running_marks()).map_err(Stop::status)?;
         }
         if ends {
             finalize = Stacks::take_finalizers(mc, made, ended).map_err(Stop::status)?;

@@ -5,6 +5,7 @@ use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::slot;
 
 use crate::abi::*;
+use crate::support::support;
 use crate::test_ops::{continuation_winders, coroutine_state, root, set_root};
 use ragwort_common_core::Fault;
 use ragwort_common_types::string::Strings;
@@ -14,7 +15,7 @@ use ragwort_wasm_layout::{
     START_RECORD_SLOTS, Support,
 };
 
-use crate::{CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, CORO_WAITING, ERR_INVALID_ARG, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, WasmCoroutine, WasmCoroutineFields, stress_collections, with_arena_mut};
+use crate::{CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_SUSPENDED, CORO_WAITING, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, OK, WasmCoroutine, WasmCoroutineFields, stress_collections, with_arena_mut};
 
 use super::{DEFAULT_SLOTS, MAIN_SLOTS, SLOT, push};
 
@@ -81,18 +82,9 @@ fn set_frame(offset: usize) {
     with_arena_mut((), |rt| rt.stacks.window.frame.set(offset));
 }
 
-/// The funcref-table index that the tests give the support module's first function.
-const SUPPORT: u32 = 100;
-
-/// Returns the funcref-table index of support function `which`.
-fn support(which: Support) -> u32 {
-    SUPPORT + which as u32
-}
-
-/// Starts a new arena of `limit` bytes with `roots` host roots, with the support module at [`SUPPORT`].
+/// Starts a new arena of `limit` bytes with `roots` host roots.
 fn start(limit: u32, roots: u32) {
     assert_eq!(gch_init(limit, roots), OK);
-    assert_eq!(gcc_set_support(SUPPORT), OK);
 }
 
 /// Writes a record at slot `at` that returns into function `resume`: its header, then `values`.
@@ -305,15 +297,6 @@ fn the_main_program_and_bad_frames_cannot_be_suspended() {
     set_sp(5);
     assert_eq!(gcc_coroutine_suspend(fix(1)), 0);
     assert_eq!(coroutine_state(co), CORO_SUSPENDED);
-    gch_reset();
-}
-
-#[test]
-fn a_coroutine_needs_the_support_module() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
-    crate::coroutines::records::forget_support();
-    assert_eq!(gc_make_coroutine(Value::FALSE.to_bits(), 0), ERROR_SENTINEL);
-    assert_eq!(crate::last_error(), ERR_INVALID_ARG as u32);
     gch_reset();
 }
 

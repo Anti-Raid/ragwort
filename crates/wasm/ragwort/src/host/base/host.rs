@@ -480,6 +480,15 @@ impl<'a> BaseHost<'a> {
         self.push_args(&[value])
     }
 
+    /// Returns the first and the number of the values that the last run left on top of the stack.
+    pub fn results(&self) -> Result<(Slot, u32), Fault> {
+        let view = self.view()?;
+        let window = Window::read(view, self.addresses)?;
+        let count = RecordView::<records::Window>::read(view, self.addresses.stack_window)?.count();
+        let first = u32::try_from(count).ok().and_then(|count| window.used().checked_sub(count)).ok_or(Fault::Malformed)?;
+        Ok((Slot(first), window.used() - first))
+    }
+
     /// Returns the coroutine that stands for the main program. May collect.
     ///
     /// Code that runs on it cannot yield, and it cannot be resumed or reset.

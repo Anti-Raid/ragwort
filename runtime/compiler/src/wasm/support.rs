@@ -1,35 +1,31 @@
-//! The support module: the resume functions that the runtime writes into records, and the functions that the runtime enters
-//! compiled code through. A host instantiates it once for each runtime, before any compiled module, and
-//! calls its `init`. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
+//! The support functions: the resume functions that the runtime writes into records, and the functions that the runtime enters
+//! compiled code through. They are generated because Rust cannot write their tail calls. `scripts/build-wasm-gc.sh` merges the
+//! module of them into the runtime.
 //!
-//! Its functions sit in the shared funcref table from its table base, in [`Support`] order. `init` tells the runtime that
-//! base with `gcc_set_support`.
-
-use std::borrow::Cow;
+//! A record holds the table slot of its resume function. The runtime takes the addresses of these functions, so its linker gives each
+//! of them a slot, and `gcc_support_slot` tells it to the functions here that write records.
 
 use ragwort_common_types::gc::Value;
+use ragwort_wasm_inline::Import;
 use ragwort_wasm_layout::{
     APPLY_ARGUMENTS, APPLY_PROCEDURE, ENTRY_DELIMITER, ENTRY_WINDERS, ERROR_SENTINEL, ESCAPE_CONTINUATION, FORM_DELIMITER, FORM_REST,
     FORM_WINDERS, RECORD_LINK,
     RECORD_RESUME_SHIFT, RecordKind,
-    START_BODY, STATUS_HOST_YIELDED, STATUS_RAISED, STATUS_YIELDED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_DELIMITER, WINDOW_FRAME, WINDOW_MARKS, WINDOW_VALUE,
+    START_BODY, STATUS_HOST_YIELDED, STATUS_RAISED, STATUS_YIELDED, Support, WIND_JUMP, WIND_WINDERS, WINDOW_DELIMITER, WINDOW_FRAME, WINDOW_VALUE,
     WINDOW_WINDERS,
 };
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
-    ImportSection, InstructionSink, MemArg, MemArgTarget, Module, TypeSection, ValType,
+    BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, ImportSection, InstructionSink,
+    MemArg, MemArgTarget, Module, TypeSection, ValType,
 };
 
-use crate::wasm::{CALLS, Control, Convention, Record, ResumeIndex, Scratch};
+use crate::wasm::{CALLS, Control, Convention, RUNTIME_MODULE, Record, ResumeIndex, Scratch};
 
 /// The result of a call that failed.
 const SENTINEL: i64 = ERROR_SENTINEL as i64;
 
-/// The funcref-table slots that the support module fills from its table base.
-pub const SUPPORT_FUNCTIONS: u32 = Support::ALL.len() as u32;
-
 /// Locals of a support function after its two parameters and the scratch locals.
-const LOCALS: [(u32, ValType); 2] = [(3, ValType::I64), (2, ValType::I32)];
+const LOCALS: [(u32, ValType); 2] = [(4, ValType::I64), (2, ValType::I32)];
 
 /// The bit of a result of `gcc_apply_target` that says the callee's last parameter takes the other arguments as a list.
 const APPLY_LISTED: i64 = 1 << 40;
@@ -48,6 +44,8 @@ struct Own {
     second: u32,
     /// A result of `gcc_apply_target`.
     packed: u32,
+    /// The table slot of a resume function, for a record.
+    slot: u32,
     target: u32,
     count: u32,
 }
@@ -58,34 +56,35 @@ impl Own {
 
     fn new() -> Own {
         let after = Own::SCRATCH + Scratch::COUNT;
-        Own { record: 0, value: 1, first: after, second: after + 1, packed: after + 2, target: after + 3, count: after + 4 }
+        Own { record: 0, value: 1, first: after, second: after + 1, packed: after + 2, slot: after + 3, target: after + 4, count: after + 5 }
     }
 }
 
-/// Emits the support module.
+/// Emits the module of the support functions.
 pub struct SupportModule {
     convention: Convention,
 }
 
 impl SupportModule {
-    /// Returns the bytes of the support module.
+    /// The function index of `gcc_support_slot`, which only this module imports.
+    const SLOT_OF: u32 = Convention::IMPORTED_FUNCTIONS;
+
+    /// Returns the bytes of the module. It exports each function under [`Support::name`].
     pub fn bytes() -> Vec<u8> {
         let mut types = TypeSection::new();
         let mut imports = ImportSection::new();
         let mut globals = GlobalSection::new();
-        let convention = Convention::declare(&mut types, &mut imports, &mut globals);
+        let convention = Convention::declare_merged(&mut types, &mut imports, &mut globals);
         let support = SupportModule { convention: convention.with_scratch(Own::SCRATCH) };
-        let first_type = Convention::DECLARED_TYPES;
-        let first_function = Convention::IMPORTED_FUNCTIONS;
-        types.ty().function([], [ValType::I32]);
-        // The entries that the runtime calls through the table.
-        let entry_type = first_type + 1;
+        let slot_type = Convention::DECLARED_TYPES;
+        types.ty().function([ValType::I32], [ValType::I32]);
+        imports.import(RUNTIME_MODULE, "gcc_support_slot", EntityType::Function(slot_type));
+        let entry_type = slot_type + 1;
         types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
 
         let mut declared = FunctionSection::new();
         let mut code = CodeSection::new();
         let mut exports = ExportSection::new();
-        let mut table = Vec::new();
         for (position, which) in (0..).zip(Support::ALL) {
             let mut locals = Scratch::LOCALS.to_vec();
             locals.extend(LOCALS);
@@ -96,6 +95,7 @@ impl SupportModule {
             } else {
                 if Support::ENTRIES.contains(&which) {
                     declared.function(entry_type);
+                    support.load(&mut function.instructions());
                 } else {
                     declared.function(convention.types.resume);
                 }
@@ -103,22 +103,29 @@ impl SupportModule {
             }
             function.instructions().end();
             code.function(&function);
-            table.push(first_function + position);
+            exports.export(&which.name(), ExportKind::Func, Self::SLOT_OF + 1 + position);
         }
-        let after = first_function + SUPPORT_FUNCTIONS;
 
-        declared.function(first_type);
-        let mut init = Function::new(Scratch::LOCALS);
-        support.init(&mut init.instructions());
-        init.instructions().end();
-        code.function(&init);
-        exports.export("init", ExportKind::Func, after);
-
-        let mut elements = ElementSection::new();
-        elements.active(Some(convention.table), &ConstExpr::global_get(convention.table_base), Elements::Functions(Cow::Owned(table)));
         let mut module = Module::new();
-        module.section(&types).section(&imports).section(&declared).section(&globals).section(&exports).section(&elements).section(&code);
+        module.section(&types).section(&imports).section(&declared).section(&globals).section(&exports).section(&code);
         module.finish()
+    }
+
+    /// Stores the addresses that the support functions use in their globals.
+    ///
+    /// Code runs only below an entry, so this is before every use of an address. `gch_init` may have moved the heap since the last entry,
+    /// and an instance that got its memory from another one has no addresses yet. An entry runs it each time, so it leaves out the
+    /// addresses of [`Convention::load`] that no support function uses.
+    fn load(&self, code: &mut InstructionSink<'_>) {
+        let paths = &self.convention.paths;
+        for (import, global) in [(Import::HeapBase, paths.heap_base), (Import::StackWindow, paths.window), (Import::LastErrorAddr, paths.last_error)] {
+            code.call(paths.imports[import as usize]).global_set(global);
+        }
+    }
+
+    /// Stores the table slot of `which` in the `i64` local `slot`.
+    fn slot_of(&self, code: &mut InstructionSink<'_>, which: Support, slot: u32) {
+        code.i32_const(which as i32).call(Self::SLOT_OF).i64_extend_i32_u().local_set(slot);
     }
 
     fn memarg(&self, offset: u32) -> MemArg {
@@ -175,29 +182,21 @@ impl SupportModule {
         let convention = &self.convention;
         let own = Own::new();
         match which {
-            // The parameters of an entry are its two values.
+            // The parameters of an entry are its two values. The runtime has written the entry record.
             Support::EnterResume => {
-                self.push_entry(code, *convention, RecordKind::HostEntry);
-                convention.spread_values(code, &[1], 1);
-                code.local_get(1).i64_const(SENTINEL).i64_eq().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
                 code.local_get(0).local_get(1);
                 convention.control_call(code, Control::CoroutineHostResume);
             }
             Support::EnterRaiseIn => {
-                self.push_entry(code, *convention, RecordKind::HostEntry);
                 code.local_get(0).local_get(1);
                 convention.control_call(code, Control::CoroutineHostResumeError);
             }
             Support::EnterClose => {
-                self.push_entry(code, *convention, RecordKind::Entry);
                 code.local_get(0).local_get(1);
                 convention.control_call(code, Control::CoroutineClose);
             }
-            Support::EnterApply => {
-                self.push_entry(code, *convention, RecordKind::Entry);
-                code.local_get(0).local_get(1);
-                convention.control_call(code, Control::Apply);
-            }
+            // The procedure is below its arguments on the stack too, which keeps it until the call.
+            Support::EnterCall => convention.call_with_pushed(code, 0, 1),
             Support::ContinueRun => convention.return_window_value(code),
             Support::ReturnToHost => {
                 self.restore_entry(code, own.record);
@@ -222,8 +221,8 @@ impl SupportModule {
                 code.i32_load(MemArg { align: 2, ..self.memarg(ragwort_wasm_layout::WINDOW_BASE) });
                 code.local_get(own.record).i32_add().local_tee(address);
                 code.local_get(address).i64_load(self.memarg(RECORD_LINK)).i64_const(i64::from(u32::MAX)).i64_and();
-                convention.table_index(code, Support::Finish as u32);
-                code.i64_extend_i32_u().i64_const(i64::from(RECORD_RESUME_SHIFT)).i64_shl().i64_or();
+                self.slot_of(code, Support::Finish, own.slot);
+                code.local_get(own.slot).i64_const(i64::from(RECORD_RESUME_SHIFT)).i64_shl().i64_or();
                 code.i64_store(self.memarg(RECORD_LINK));
                 self.window(code);
                 code.local_get(own.record).i32_store(MemArg { align: 2, ..self.memarg(WINDOW_FRAME) });
@@ -291,11 +290,12 @@ impl SupportModule {
         let convention = self.convention.with_scratch(1);
         let forms = 1 + Scratch::COUNT;
         let winders = forms + 1;
+        let slot = winders + 1;
         convention.paths.closure_item(code, 0, 0);
         code.local_set(forms);
         self.window(code);
         code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
-        self.push_form(code, convention, forms, winders);
+        self.push_form(code, convention, [forms, winders], slot);
         // The value of a load with no forms.
         code.i64_const(Value::VOID.to_bits() as i64).local_set(forms);
         convention.return_value(code, forms);
@@ -321,14 +321,15 @@ impl SupportModule {
         convention.paths.cdr(code, forms);
         code.local_set(forms);
         convention.lower_sp(code, own.record);
-        self.push_form(code, *convention, forms, winders);
+        self.push_form(code, *convention, [forms, winders], own.slot);
         convention.call_procedure(code, form, &[], None);
     }
 
-    /// Writes a form record that holds the locals `forms`, the forms still to run, and `winders`.
-    fn push_form(&self, code: &mut InstructionSink<'_>, convention: Convention, forms: u32, winders: u32) {
-        let record = Record { resume: ResumeIndex::Known(Support::NextForm as u32), kind: RecordKind::Form, marked: true };
-        self.push_delimiter(code, convention, record, &[forms, winders]);
+    /// Writes a form record that holds the locals `held`: the forms still to run, and the winders. Uses the `i64` local `slot`.
+    fn push_form(&self, code: &mut InstructionSink<'_>, convention: Convention, held: [u32; 2], slot: u32) {
+        self.slot_of(code, Support::NextForm, slot);
+        let record = Record { resume: ResumeIndex::Local(slot), kind: RecordKind::Form, marked: true };
+        self.push_delimiter(code, convention, record, &held);
     }
 
     /// Calls the procedure of an apply record with its list of arguments: a closure with as many as it takes as
@@ -395,29 +396,5 @@ impl SupportModule {
             }
             code.local_get(own.target).return_call_indirect(convention.table, convention.types.calls[count]);
         }
-    }
-
-    /// Loads the runtime's addresses, tells the runtime the table base, and returns whether the layout stamps match.
-    fn init(&self, code: &mut InstructionSink<'_>) {
-        let convention = self.convention.with_scratch(0);
-        convention.load(code);
-        code.global_get(convention.table_base);
-        convention.call_runtime(code, Control::SetSupport);
-        code.drop();
-        convention.paths.stamp_matches(code);
-    }
-
-    /// Pushes an entry record saving the current winders and clears marks and winders for a host-entered run.
-    fn push_entry(&self, code: &mut InstructionSink<'_>, convention: Convention, kind: RecordKind) {
-        let winders = convention.scratch.value;
-        self.window(code);
-        code.i64_load(self.memarg(WINDOW_WINDERS)).local_set(winders);
-        let record = Record { resume: ResumeIndex::Known(Support::ReturnToHost as u32), kind, marked: true };
-        self.push_delimiter(code, convention, record, &[winders]);
-        let empty = Value::NULL.to_bits() as i64;
-        self.window(code);
-        code.i64_const(empty).i64_store(self.memarg(WINDOW_MARKS));
-        self.window(code);
-        code.i64_const(empty).i64_store(self.memarg(WINDOW_WINDERS));
     }
 }

@@ -69,7 +69,7 @@ As a host, these are the fields of `Window` you interact with (all little-endian
 | `+0` | `base` | `u32` | Linear-memory byte address of slot `0` of the active stack segment. |
 | `+4` | `end` | `u32` | Byte address one past the end of the segment (`base + capacity * 8`). |
 | `+8` | `sp` | `u32` | Current stack-top byte address (`base <= sp <= end`, always a multiple of 8). Everything in `[base, sp)` is rooted by the GC. |
-| `+32` | `count` | `u64` | Number of values on the stack for multiple return values (`VALUES`), `HOST_TAIL_CALL`, or `HOST_YIELD` / `HOST_CO_YIELD`. |
+| `+32` | `count` | `u64` | Number of values on top of the stack: the results of a run (`gch_run_*` / `gch_resume_*`), multiple return values (`VALUES`), `HOST_TAIL_CALL`, or `HOST_YIELD` / `HOST_CO_YIELD`. |
 | `+40` | `value` | `u64` | Value delivered on uncaught raise (`STATUS_RAISED`) or yield (`STATUS_YIELDED` / `STATUS_HOST_YIELDED`). |
 | `+48` | `pause_at` | `u64` | Work threshold at which compiled code pauses (managed by the runtime). |
 
@@ -93,8 +93,8 @@ Just like Lua's C API stack, the host holds temporary heap objects right on top 
 
 - **Inside a host call (`ragwort.host_call` / `ragwort.host/<name>`):**
   Keep your temporary values above the `sp` that compiled code left, and lower `sp` back before returning — except when returning `HOST_TAIL_CALL`, `HOST_YIELD`, or `HOST_CO_YIELD`, which intentionally leave their arguments/yielded values on the stack (see [Host Functions & Externals](host-functions-and-externals.md)).
-- **Across a run (`gch_run_*`):**
-  A new run pushes its own frames *above* whatever values your host already had on the stack. Continuations (`call/cc`) stop at the run's entry record, so Scheme code can never capture or overwrite your host values. When the run finishes, its frames are gone and your host values are right back on top.
+- **Across a run (`gch_run_*` / `gch_resume_*`):**
+  A new run pushes its own frames *above* whatever values your host already had on the stack. Continuations (`call/cc`) stop at the run's entry record, so Scheme code can never capture or overwrite your host values. When the run finishes, its frames are gone, and its results are on top of your host values. The procedure and the arguments that you pushed for the run are gone too.
 
 ### Optional Stack Optimizations
 

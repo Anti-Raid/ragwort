@@ -60,8 +60,6 @@ fn uninitialized_calls_report_not_initialized() {
 #[test]
 fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
     assert_eq!(gch_init(2 << 20, 4), OK);
-    // A call makes a coroutine, which needs the support module's place in the table.
-    assert_eq!(gcc_set_support(0), OK);
     let kept = crate::calls::released(|mc| {
         // Exports run nested in the released mutation, as those that a called procedure makes do.
         let pair = gc_cons(fix(1), fix(2));
@@ -321,7 +319,6 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(winder_parts(winder), (fix(1), fix(2), f_val));
     let holder = gcc_make_winder(inst, fix(2), f_val);
 
-    assert_eq!(gcc_set_support(0), OK);
     let cl = gcc_make_closure(9, 0, 0);
     let co = gc_make_coroutine(cl, 0);
     assert_eq!(coroutine_state(co), CORO_NEW);
@@ -541,15 +538,21 @@ fn an_external_keeps_its_index_through_a_second_try() {
     crate::reset();
 }
 
-/// The arguments of a run are a proper list, or nothing runs.
+/// A run needs a procedure below its arguments, and takes both off the stack when it fails.
 #[test]
-fn a_run_takes_its_arguments_as_a_list() {
+fn a_run_needs_a_procedure_and_its_arguments() {
     assert_eq!(gch_init(4 << 20, 1), OK);
+    let main = gch_main_coroutine();
     let one = Value::fixnum(1).unwrap().to_bits();
-    for arguments in [one, gc_cons(one, one)] {
-        assert_eq!(gch_run_procedure(one, arguments), ERROR_SENTINEL);
-        assert_eq!(crate::last_error(), ERR_TYPE as u32);
-    }
+    let depth = crate::coroutines::depth();
+    assert_eq!(gch_run_in_coroutine(main, depth as u32), -ERR_OUT_OF_BOUNDS);
+    crate::coroutines::push(one);
+    crate::coroutines::push(one);
+    assert_eq!(gch_run_in_coroutine(main, 1), -ERR_TYPE);
+    assert_eq!(crate::coroutines::depth(), depth);
+    crate::coroutines::push(one);
+    assert_eq!(gch_resume_coroutine(one, 1), -ERR_TYPE);
+    assert_eq!(crate::coroutines::depth(), depth);
     gch_reset();
 }
 
@@ -627,8 +630,8 @@ fn live_data_that_fills_the_arena_runs_out_of_memory() {
     assert_eq!(gcc_car(list), fix(1));
     // An allocation failed, and the collection that it made due frees nothing either, so no code runs.
     assert_eq!(gch_maybe_collect(), -ERR_OUT_OF_MEMORY);
-    assert_eq!(gch_run_procedure(fix(1), Value::NULL.to_bits()), ERROR_SENTINEL);
-    assert_eq!(crate::last_error(), ERR_OUT_OF_MEMORY as u32);
+    crate::coroutines::push(fix(1));
+    assert_eq!(gch_run_in_coroutine(fix(1), 0), -ERR_OUT_OF_MEMORY);
     // Once the host lets go of the data, it does.
     set_root(0, Value::NULL.to_bits());
     assert_eq!(gch_maybe_collect(), OK);
@@ -943,7 +946,6 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     churn(made);
     assert_eq!(string_char_at(made, 19), 71, "string_buffer_to_string");
 
-    assert_eq!(gcc_set_support(0), OK);
     let entry = hold(1, gcc_make_closure(9, 0, 0));
     let_go();
     watch(&[entry]);

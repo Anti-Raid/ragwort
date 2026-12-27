@@ -32,10 +32,10 @@ impl Host<'_> {
     /// - One of the first 64 `calls` has a name of more than 4,096 bytes, or the line 0.
     ///
     /// ```
-    /// use ragwort::host::{ErrorKind, Fault, Host, Resumed, Root, TraceCall};
+    /// use ragwort::host::{ErrorKind, Fault, Host, Root, RunResult, TraceCall};
     ///
     /// /// Raises an error where the program on `co` waits for the answer from `url`.
-    /// fn time_out(host: &mut Host<'_>, co: &Root, url: &str) -> Result<Resumed, Fault> {
+    /// fn time_out(host: &mut Host<'_>, co: &Root, url: &str) -> Result<RunResult, Fault> {
     ///     let url = host.push_string(url)?;
     ///     let calls = [TraceCall { procedure: Some("fetch"), file: Some(file!()), line: Some(line!()) }];
     ///     let error = host.new_error(ErrorKind::Error, Some("the request timed out"), &[url], &calls)?;

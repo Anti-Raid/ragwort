@@ -19,10 +19,11 @@ pub use ragwort_compiler::Called;
 use ragwort_wasm_layout::{STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, Support};
 
 use crate::coroutines::lite::{self, Finished, Start};
-use crate::coroutines::records;
+use crate::support::support;
+use crate::coroutines::{Renewed, records};
 use crate::marks::Marks;
 use crate::{
-    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, LiteClosure, RUNTIME, coroutines, last_error, report_u64,
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, LiteClosure, RUNTIME, coroutines, last_error,
     set_last_error,
 };
 
@@ -39,7 +40,7 @@ pub(crate) fn running() -> bool {
 /// How a run of compiled code ended. The values are bits, as some of them outlive the mutation. A value is `VALUES`
 /// if there is not exactly one: then they lie above `sp`, and the next call into the runtime may overwrite them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ended {
+pub(crate) enum RunEnd {
     Returned(u64),
     Raised(u64),
     Yielded(u64),
@@ -58,27 +59,34 @@ pub fn released<R>(body: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<R, i32>)
 /// [`released`] may call it: otherwise the procedure's calls of the runtime fail. Fails with the status of a fault of the run,
 /// such as running out of work.
 pub fn call<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -> Result<Called<'gc>, i32> {
-    if procedure.downcast::<LiteClosure>(mc).is_some() {
-        return called(run_lite(Start::Call, procedure.to_bits(), args.to_bits())?);
+    let first = coroutines::push_call(procedure.to_bits(), args.to_bits())?;
+    let ended = if procedure.downcast::<LiteClosure>(mc).is_some() {
+        call_from(first, procedure.to_bits())
+    } else {
+        let coroutine = coroutines::new_coroutine(procedure.to_bits(), 0, Marks::NONE.value().to_bits());
+        if coroutine == ERROR_SENTINEL {
+            Err(last_error() as i32)
+        } else {
+            resume_from(first, first + 1, coroutine)
+        }
+    };
+    if ended.is_err() {
+        coroutines::cut_to_slot(first);
     }
-    let coroutine = coroutines::new_coroutine(procedure.to_bits(), 0, Marks::NONE.value().to_bits());
-    if coroutine == ERROR_SENTINEL {
-        return Err(last_error() as i32);
-    }
-    called(run_code(Support::EnterResume, coroutine, args.to_bits())?)
+    called(ended?)
 }
 
 /// Returns what a call that wants one value makes of `ended`: the first of several values, or `#<void>` if there is none. A
 /// procedure that yielded did not end, so the call fails.
-fn called<'gc>(ended: Ended) -> Result<Called<'gc>, i32> {
+fn called<'gc>(ended: RunEnd) -> Result<Called<'gc>, i32> {
     match ended {
-        Ended::Returned(value) => Ok(Called::Returned(Value::from_bits(coroutines::first_returned(value)?))),
-        Ended::Raised(raised) => {
+        RunEnd::Returned(value) => Ok(Called::Returned(Value::from_bits(coroutines::first_returned(value)?))),
+        RunEnd::Raised(raised) => {
             // The caller reports an error of its own, so the calls are not needed.
             coroutines::records::take_trace();
             Ok(Called::Raised(Value::from_bits(raised)))
         }
-        Ended::Yielded(_) | Ended::HostYielded(_) => Err(ERR_INVALID_ARG),
+        RunEnd::Yielded(_) | RunEnd::HostYielded(_) => Err(ERR_INVALID_ARG),
     }
 }
 
@@ -86,7 +94,8 @@ fn called<'gc>(ended: Ended) -> Result<Called<'gc>, i32> {
 /// Only code inside [`released`] may call it.
 pub fn load<'gc>(_mc: &Mutation<'gc>, program: Value<'gc>, module: Value<'gc>) -> Result<Called<'gc>, i32> {
     let body = link(program.to_bits(), module.to_bits())?;
-    called(run_code(Support::EnterApply, body, Value::NULL.to_bits())?)
+    let first = coroutines::push_call(body, Value::NULL.to_bits())?;
+    called(call_from(first, body)?)
 }
 
 /// Links `program` with `module` and returns the closure of its body, which takes no arguments. From outside [`released`] this may
@@ -115,13 +124,16 @@ fn body_closure(body: u32) -> Result<u64, i32> {
     Ok(closure)
 }
 
-/// Enters compiled code through the function `entry` of the support module with `(a, b)`, and runs it until it ends or yields. The code runs
-/// above the code that is already running, if any, and shares its work. Fails with [`ERR_OUT_OF_WORK`], [`ERR_OUT_OF_MEMORY`], or
-/// [`ERR_INVALID_ARG`] for any other fatal error.
-fn run_code(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
+/// Enters compiled code through the support function `entry` with `a`, and runs it until it ends or yields. The values from slot `from` of
+/// the running stack go along, and the stack is cut to slot `first`: `b` stands for them, or is the second value of an entry that takes
+/// none. The code runs above the code that is already running, if any, and shares its work. Fails with [`ERR_OUT_OF_WORK`],
+/// [`ERR_OUT_OF_MEMORY`], or [`ERR_INVALID_ARG`] for any other fatal error.
+fn run_code(entry: Support, first: usize, from: usize, a: u64, b: Option<u64>) -> Result<RunEnd, i32> {
+    let values = records::open_run(entry, first, from)?;
+    let b = b.unwrap_or(values);
     RUNNING.set(RUNNING.get() + 1);
     // These two run code on the running stack, so a yield there would leave this call. The others run code on another coroutine.
-    let ended = if matches!(entry, Support::EnterApply | Support::EnterClose) {
+    let ended = if matches!(entry, Support::EnterCall | Support::EnterClose) {
         let outer = coroutines::pin_running();
         let ended = drive(entry, a, b);
         coroutines::pin(outer);
@@ -134,32 +146,32 @@ fn run_code(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
 }
 
 /// Does the work of [`run_code`] in the lite tier. See [`lite::run`].
-fn run_lite(start: Start, first: u64, rest: u64) -> Result<Ended, i32> {
+fn run_lite(start: Start, first: usize, from: usize, lead: u64, rest: Option<u64>) -> Result<RunEnd, i32> {
     RUNNING.set(RUNNING.get() + 1);
-    let ended = lite::run(start, first, rest);
+    let ended = lite::run(start, first, from, lead, rest);
     RUNNING.set(RUNNING.get() - 1);
     Ok(match ended? {
-        Finished::Returned(value) => Ended::Returned(value),
-        Finished::Raised(raised) => Ended::Raised(raised),
-        Finished::Yielded(value) => Ended::Yielded(value),
-        Finished::HostYielded(value) => Ended::HostYielded(value),
+        Finished::Returned(value) => RunEnd::Returned(value),
+        Finished::Raised(raised) => RunEnd::Raised(raised),
+        Finished::Yielded(value) => RunEnd::Yielded(value),
+        Finished::HostYielded(value) => RunEnd::HostYielded(value),
     })
 }
 
 /// Does the work of [`run_code`]: enters the code, and goes on with it after each pause.
-fn drive(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
-    let entry = records::support(entry)?;
-    let go_on = records::support(Support::ContinueRun)?;
+fn drive(entry: Support, a: u64, b: u64) -> Result<RunEnd, i32> {
+    let entry = support(entry);
+    let go_on = support(Support::ContinueRun);
     coroutines::start_slice()?;
     let mut result = enter(entry, a, b);
     loop {
         if result != ERROR_SENTINEL {
-            return Ok(Ended::Returned(result));
+            return Ok(RunEnd::Returned(result));
         }
         let fatal = match last_error() as i32 {
-            STATUS_RAISED => return Ok(Ended::Raised(coroutines::window_value())),
-            STATUS_YIELDED => return Ok(Ended::Yielded(coroutines::window_value())),
-            STATUS_HOST_YIELDED => return Ok(Ended::HostYielded(coroutines::window_value())),
+            STATUS_RAISED => return Ok(RunEnd::Raised(coroutines::window_value())),
+            STATUS_YIELDED => return Ok(RunEnd::Yielded(coroutines::window_value())),
+            STATUS_HOST_YIELDED => return Ok(RunEnd::HostYielded(coroutines::window_value())),
             STATUS_PAUSED => match coroutines::end_pause() {
                 Ok(()) => {
                     result = enter(go_on, 0, 0);
@@ -182,7 +194,7 @@ fn drive(entry: Support, a: u64, b: u64) -> Result<Ended, i32> {
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
 fn enter(slot: u32, a: u64, b: u64) -> u64 {
-    // SAFETY: a function pointer is a slot of the function table on wasm32. `slot` is not 0, as it is above the first slot of the support module. The engine
+    // SAFETY: a function pointer is a slot of the function table on wasm32. `slot` is not 0, as it is the address of a function. The engine
     // checks at the call that the slot holds a function of this type, and traps otherwise.
     let entry = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64) -> u64>(slot as usize) };
     entry(a, b)
@@ -195,85 +207,121 @@ fn enter(_slot: u32, _a: u64, _b: u64) -> u64 {
     ERROR_SENTINEL
 }
 
-/// Does the work of [`run_code`] from outside [`released`], so that the run may collect. Returns a
-/// list whose first item says how the run ended, and whose others are its values: `#t` if it returned them, `#nil` if it yielded
-/// them, `#none` if a host call in it yielded them to the host, and `#f` if it raised the first one. The second one is then the
-/// trace of the raise, or `#f` for an error object, which holds its own.
-fn run(entry: Support, a: u64, b: u64) -> Result<u64, i32> {
-    listed(run_code(entry, a, b)?)
-}
-
-/// Returns the list of [`run`] for a run that ended as `ended`.
-fn listed(ended: Ended) -> Result<u64, i32> {
-    let (how, value) = match ended {
-        Ended::Returned(value) => (Value::TRUE, value),
-        Ended::Raised(raised) => return coroutines::records::listed_raise(raised),
-        Ended::Yielded(value) => (Value::NIL, value),
-        Ended::HostYielded(value) => (Value::NONE, value),
-    };
-    coroutines::records::listed_run(how, value)
-}
-
-/// Reports the result of an export that runs compiled code.
-fn report_run(made: Result<u64, i32>) -> u64 {
-    if let Err(status) = made {
-        set_last_error(status);
+/// Calls the procedure in slot `first` of the running stack with the values above it, on that stack.
+fn call_from(first: usize, procedure: u64) -> Result<RunEnd, i32> {
+    if lite::is_procedure(procedure) {
+        return run_lite(Start::Call, first, first + 1, procedure, None);
     }
-    report_u64(made)
+    run_code(Support::EnterCall, first, first, procedure, None)
 }
 
-/// Calls `procedure` with the items of the list `arguments` on the running stack, the main one if no compiled code runs, and returns
-/// how that ended as `run` does. The code cannot yield there. A value that is no procedure, or one that does not take that many
-/// arguments, raises. Fails with `ERR_TYPE` if `arguments` is no proper list.
-pub fn run_procedure(procedure: u64, arguments: u64) -> u64 {
-    let ran = crate::begin_run([procedure, arguments]).and_then(|[procedure, arguments]| {
-        coroutines::check_list(arguments)?;
-        if lite::is_procedure(procedure) {
-            return listed(run_lite(Start::Call, procedure, arguments)?);
-        }
-        run(Support::EnterApply, procedure, arguments)
-    });
-    report_run(ran)
+/// Resumes `co` with the values from slot `from` of the running stack on, and cuts the stack to slot `first`.
+fn resume_from(first: usize, from: usize, co: u64) -> Result<RunEnd, i32> {
+    if lite::is_coroutine(co, Value::FALSE.to_bits()) {
+        return run_lite(Start::Resume, first, from, co, None);
+    }
+    run_code(Support::EnterResume, first, from, co, None)
 }
 
-/// Resumes coroutine `co` with the items of the list `values`, the arguments of its procedure if it is new, and runs it until it
-/// yields or ends. Returns how that ended as `run` does. A coroutine that cannot be resumed raises, as in `co/resume`. Fails with
-/// `ERR_TYPE` if `co` is no coroutine or `values` no proper list.
-pub fn run_coroutine(co: u64, values: u64) -> u64 {
-    let ran = crate::begin_run([co, values]).and_then(|[co, values]| {
-        coroutines::check_resume(co, values)?;
-        if lite::is_coroutine(co, Value::FALSE.to_bits()) {
-            return listed(run_lite(Start::Resume, co, values)?);
-        }
-        run(Support::EnterResume, co, values)
-    });
-    report_run(ran)
+/// Closes `co`, or resets it to `renew` unless that is `#f`, above what is on the running stack.
+fn close(co: u64, renew: u64) -> Result<RunEnd, i32> {
+    let top = coroutines::first_of(0)?;
+    if lite::is_coroutine(co, renew) {
+        return run_lite(Start::Close, top, top, co, Some(renew));
+    }
+    run_code(Support::EnterClose, top, top, co, Some(renew))
 }
 
-/// Resumes coroutine `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends. Returns how
-/// that ended as `run` does. A new coroutine fails with `error` and runs none of its code. One that cannot be resumed raises, as in
-/// `co/resume-error`. Fails with `ERR_TYPE` if `co` is no coroutine.
-pub fn run_coroutine_error(co: u64, error: u64) -> u64 {
-    let ran = crate::begin_run([co, error]).and_then(|[co, error]| {
-        coroutines::check_coroutine(co)?;
-        if lite::is_coroutine(co, Value::FALSE.to_bits()) {
-            return listed(run_lite(Start::ResumeError, co, error)?);
-        }
-        run(Support::EnterRaiseIn, co, error)
-    });
-    report_run(ran)
+/// Calls the procedure below the top `count` slots with them as its arguments, in coroutine `co`, and runs it until it yields or ends. See
+/// [`leave_run`](records::leave_run) for the results. The main coroutine runs it on the main stack, where it cannot yield. Any other one is
+/// reset to it first, and runs its finalizers then, if it has some. Fails with `ERR_TYPE` if `co` is no coroutine or there is no procedure,
+/// and with `ERR_BUSY` if `co` runs or is suspended. A procedure that does not take that many arguments raises.
+pub fn run_in_coroutine(co: u64, count: u32) -> i32 {
+    match coroutines::first_of((count as usize).saturating_add(1)) {
+        Ok(first) => records::leave_run(first, run_renewed(first, co)),
+        Err(status) => fail(status),
+    }
 }
 
-/// Closes coroutine `co`, or resets it to `renew` unless that is `#f`. The `after` thunks of its `dynamic-wind`s run first. Returns
-/// how that ended as `run` does: a thunk may raise, and the coroutine is closed or reset all the same. Fails with `ERR_TYPE` if
-/// `co` is no coroutine, the main one, or one that runs, or if `renew` is neither `#f` nor a procedure.
-pub fn run_close(co: u64, renew: u64) -> u64 {
-    let ran = crate::begin_run([co, renew]).and_then(|[co, renew]| {
-        coroutines::check_close(co, renew)?;
-        if lite::is_coroutine(co, renew) {
-            return listed(run_lite(Start::Close, co, renew)?);
+/// Does the work of [`run_in_coroutine`] for the procedure in slot `first`.
+fn run_renewed(first: usize, co: u64) -> Result<RunEnd, i32> {
+    let [co] = crate::begin_run([co])?;
+    let (renewed, procedure) = coroutines::renew(co, first)?;
+    match renewed {
+        Renewed::Main => return call_from(first, procedure),
+        Renewed::Ready => {}
+        Renewed::Closes => {
+            // A finalizer can pause, and a collection then may move the coroutine.
+            let kept = coroutines::keep(co)?;
+            let closed = close(co, procedure)?;
+            if matches!(closed, RunEnd::Raised(_)) {
+                coroutines::cut_to_slot(first);
+                return Ok(closed);
+            }
+            let co = coroutines::kept(kept)?;
+            coroutines::cut_to_slot(kept);
+            return resume_from(first, first + 1, co);
         }
-        run(Support::EnterClose, co, renew)
-    });
-    report_run(ran)
+    }
+    resume_from(first, first + 1, co)
+}
+
+/// Resumes coroutine `co` with the top `count` slots, the arguments of its procedure if it is new, and runs it until it yields or ends. See
+/// [`leave_run`](records::leave_run) for the results. A coroutine that cannot be resumed raises, as in `co/resume`. Fails with `ERR_TYPE` if
+/// `co` is no coroutine.
+pub fn resume_coroutine(co: u64, count: u32) -> i32 {
+    match coroutines::first_of(count as usize) {
+        Ok(first) => records::leave_run(first, resume_checked(first, co)),
+        Err(status) => fail(status),
+    }
+}
+
+/// Does the work of [`resume_coroutine`] for the values from slot `first` on.
+fn resume_checked(first: usize, co: u64) -> Result<RunEnd, i32> {
+    let [co] = crate::begin_run([co])?;
+    coroutines::check_coroutine(co)?;
+    resume_from(first, first, co)
+}
+
+/// Resumes coroutine `co` by raising `error` where it yielded, so its guards see it, and runs it until it yields or ends. See
+/// [`leave_run`](records::leave_run) for the results. A new coroutine fails with `error` and runs none of its code. One that cannot be
+/// resumed raises, as in `co/resume-error`. Fails with `ERR_TYPE` if `co` is no coroutine.
+pub fn resume_coroutine_error(co: u64, error: u64) -> i32 {
+    match coroutines::first_of(0) {
+        Ok(first) => records::leave_run(first, raise_checked(first, co, error)),
+        Err(status) => fail(status),
+    }
+}
+
+/// Does the work of [`resume_coroutine_error`] above slot `first`.
+fn raise_checked(first: usize, co: u64, error: u64) -> Result<RunEnd, i32> {
+    let [co, error] = crate::begin_run([co, error])?;
+    coroutines::check_coroutine(co)?;
+    if lite::is_coroutine(co, Value::FALSE.to_bits()) {
+        return run_lite(Start::ResumeError, first, first, co, Some(error));
+    }
+    run_code(Support::EnterRaiseIn, first, first, co, Some(error))
+}
+
+/// Closes coroutine `co`, or resets it to `renew` unless that is `#f`. The `after` thunks of its `dynamic-wind`s run first. See
+/// [`leave_run`](records::leave_run) for the results: a thunk may raise, and the coroutine is closed or reset all the same. Fails with
+/// `ERR_TYPE` if `co` is no coroutine, the main one, or one that runs, or if `renew` is neither `#f` nor a procedure.
+pub fn run_close(co: u64, renew: u64) -> i32 {
+    match coroutines::first_of(0) {
+        Ok(first) => records::leave_run(first, close_checked(co, renew)),
+        Err(status) => fail(status),
+    }
+}
+
+/// Does the work of [`run_close`].
+fn close_checked(co: u64, renew: u64) -> Result<RunEnd, i32> {
+    let [co, renew] = crate::begin_run([co, renew])?;
+    coroutines::check_close(co, renew)?;
+    close(co, renew)
+}
+
+/// Records `status` as the last error and returns it as a failure.
+fn fail(status: i32) -> i32 {
+    set_last_error(status);
+    -status
 }

@@ -25,8 +25,8 @@ pub enum Loaded {
 pub struct Chunk {
     /// The module. Its variables have no values until its forms have run, so no other module may require it before that.
     pub module: Root,
-    /// A procedure without parameters that runs the forms in order and returns what the last one returns. Call it once, with
-    /// [`Host::run_in_coroutine`]: a second call would run the forms again, on the same variables. Keep it with [`Host::root_slot`] to
+    /// A procedure without parameters that runs the forms in order and returns what the last one returns. It is on top of the stack after
+    /// the load. Call it once, with [`Host::run_in_coroutine`]: a second call would run the forms again, on the same variables. Keep it with [`Host::root_slot`] to
     /// call it later.
     pub procedure: Slot,
     /// A list of strings, each `file:line:column: warning: message`: see [`Host::read_strings`].

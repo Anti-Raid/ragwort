@@ -98,7 +98,7 @@ A host function can suspend the running coroutine — for example, to perform as
 
 1. Write `0` or more yielded values into slots `base .. base + n` on the stack, set `Window.sp` right past them, and write `n` into `Window.count`.
 2. Return `HOST_YIELD` (`3`) or `HOST_CO_YIELD` (`4`).
-3. Later, whatever values the coroutine is resumed with become the return value of `(rg/host ...)`; resuming with an error (`gch_run_coroutine_error`) raises that error at the `(rg/host ...)` site.
+3. Later, whatever values the coroutine is resumed with become the return value of `(rg/host ...)`; resuming with an error (`gch_resume_coroutine_error`) raises that error at the `(rg/host ...)` site.
 
 How the two yield modes differ:
 
@@ -106,17 +106,17 @@ How the two yield modes differ:
 | --- | --- | --- |
 | **Who receives the values** | Whoever resumed this coroutine (a Scheme caller or the host). | The host that resumed the **outermost** coroutine — bypasses intermediate Scheme `co/resume` callers! |
 | **Which coroutines pause** | Just the current coroutine (`CORO_SUSPENDED`). | The current coroutine *and* every parent coroutine waiting on it up to the host entry (`CORO_WAITING`). |
-| **Outcome from `gch_run_coroutine`** | `(#nil val ...)` | `(#none val ...)` |
-| **How to resume** | Scheme `co/resume` or host `gch_run_coroutine`. | Host `gch_run_coroutine` on the **outermost** coroutine in the chain. |
+| **What `gch_resume_coroutine` returns** | `run_status.yielded` | `run_status.host_yielded` |
+| **How to resume** | Scheme `co/resume` or host `gch_resume_coroutine`. | Host `gch_resume_coroutine` on the **outermost** coroutine in the chain. |
 
 Both raise `no-coroutine` if called on the main stack, and `not-pending` if any coroutine that would pause is currently closing (`CORO_CLOSING`).
 
 ### Calling Back Into Scheme from Inside a Host Call
 
-A host function can load modules (`gch_load_module`) or run Scheme code on any **non-running** coroutine (`gch_run_coroutine`, `gc_make_coroutine`, `gch_run_close`), much like a Lua C function resuming another thread:
+A host function can load modules (`gch_load_module`) or run Scheme code on any **non-running** coroutine (`gc_make_coroutine`, `gch_run_in_coroutine`, `gch_resume_coroutine`, `gch_run_close`), much like a Lua C function resuming another thread:
 
 1. Root any values you still need on the active stack (below `Window.sp`) or in host root slots.
-2. Call `gch_run_coroutine(co, args)` (or create/reset a coroutine to run a procedure). The result comes back as the standard outcome list: `(#t ...)`, `(#nil ...)`, `(#none ...)`, or `(#f raised trace)`.
+2. Push the procedure and its arguments, and call `gch_run_in_coroutine(co, count)`. The results are on top of the stack, as for [any other run](loading-and-coroutines.md#arguments-and-results-are-on-the-stack).
 3. **Watch out for these rules** (and note that both runs share the same work counter):
    - You cannot run code on the currently running coroutine or any coroutine waiting on it (including the main stack). Use `HOST_TAIL_CALL` to run a procedure on the current coroutine instead.
    - Compile-time code inside `gch_load_module` and `co/finally` finalizers during `gch_run_close` execute on the caller's stack and cannot yield (`no-coroutine`).
