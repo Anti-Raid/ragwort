@@ -2,8 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use ragwort_common_types::gc::raw::Raw;
-use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
+use ragwort_common_types::gc::{Mutation, ScratchVec, Value};
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::{Fault, Fuel};
 use ragwort_common_intrinsics::{Direct, Intrinsic, IntrinsicBackend, Operation};
@@ -195,10 +194,10 @@ impl Runtime {
         let (result, allocated) = arena.mutate(|mc| {
             let before = mc.made();
             let result = match stacks.arguments(mc, count) {
-                Ok((segment, first)) => {
-                    let result = Runtime::call_value::<O>(mc, segment, first, count);
+                Ok((words, first)) => {
+                    let result = Runtime::call_value::<O>(mc, words, first, count);
                     if result.is_err()
-                        && let Some(arguments) = segment.item_slots::<slot::u64>(mc).words().get(first..first + count)
+                        && let Some(arguments) = words.get(first..first + count)
                     {
                         note_origin(O::INTRINSIC, arguments);
                     }
@@ -213,9 +212,8 @@ impl Runtime {
         result
     }
 
-    /// Calls the intrinsic of `O` on the `count` slots of `segment` from `first` up.
-    fn call_value<'gc, O: Direct>(mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, first: usize, count: usize) -> Result<u64, Fault> {
-        let words = segment.item_slots::<slot::u64>(mc).words();
+    /// Calls the intrinsic of `O` on the `count` slots of `words` from `first` up.
+    fn call_value<'gc, O: Direct>(mc: &Mutation<'gc>, words: &[Cell<u64>], first: usize, count: usize) -> Result<u64, Fault> {
         let slots = words.get(first..first + count).ok_or(Fault::Malformed)?;
         let mut few = [Value::NULL; ON_STACK];
         let mut many = ScratchVec::new(mc);

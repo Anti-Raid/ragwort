@@ -298,7 +298,22 @@ impl<'a> BaseHost<'a> {
     ///
     /// Fails with [`Fault::OutOfRange`] if `slot` is at or above `stack_top`, and otherwise as [`BaseHost::push_args`] does.
     pub fn push_slot(&mut self, slot: Slot) -> Result<Slot, Fault> {
-        let word = self.slot(slot)?.word();
+        let mut stack = self.stack()?;
+        let word = stack.slot(slot)?.word();
+        if let Some(copy) = stack.push(&[word])? {
+            return Ok(copy);
+        }
+        self.push_args(&[word])
+    }
+
+    /// Pushes the value in root slot `root` and returns its slot. Looks memory up once, unlike [`BaseHost::read_root`] and
+    /// [`BaseHost::push_args`] together, and fails as they do.
+    pub fn push_root(&mut self, root: RootSlot) -> Result<Slot, Fault> {
+        let mut stack = self.stack()?;
+        let word = stack.root(root)?;
+        if let Some(slot) = stack.push(&[word])? {
+            return Ok(slot);
+        }
         self.push_args(&[word])
     }
 
@@ -418,7 +433,7 @@ impl<'a> BaseHost<'a> {
     /// Returns a borrowed view of the value in root slot `root`, or [`Fault::OutOfRange`] if there is no such slot.
     pub fn read_root(&self, root: RootSlot) -> Result<GcRef<'_>, Fault> {
         let view = self.view()?;
-        Ok(GcRef::new(Word::from_bits(view.word(Self::root_address(view, self.addresses, root)?)?), view))
+        Ok(GcRef::new(Self::root_word(view, self.addresses, root)?, view))
     }
 
     /// Stores `word` in root slot `root`, or fails with [`Fault::OutOfRange`] if there is no such slot.
@@ -427,6 +442,12 @@ impl<'a> BaseHost<'a> {
         let address = Self::root_address(MemoryView::new(memory, self.addresses.heap_base), self.addresses, root)?;
         // Every collection scans every root slot, so the store needs no write barrier.
         Self::store(memory, address, &word.0)
+    }
+
+    /// Returns the value in root slot `root`.
+    #[inline]
+    pub fn root_word(view: MemoryView<'_>, addresses: &Addresses, root: RootSlot) -> Result<Word, Fault> {
+        Ok(Word::from_bits(view.word(Self::root_address(view, addresses, root)?)?))
     }
 
     fn root_address(view: MemoryView<'_>, addresses: &Addresses, root: RootSlot) -> Result<u64, Fault> {

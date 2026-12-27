@@ -376,6 +376,35 @@ fn a_refused_run_leaves_nothing_on_the_stack() {
 }
 
 #[test]
+fn a_call_pushes_the_procedure_and_its_arguments() {
+    let mut chunks = Chunks::new(HEAP);
+    let listed = chunks.value("(require scheme) (lambda args (cons (length args) (if (< (length args) 9) args '())))");
+    let one = chunks.value("1");
+    let two = chunks.value("(require scheme) (string-append \"tw\" \"o\")");
+    let foreign = Chunks::new(HEAP).value("3");
+    let mut host = chunks.loader.runtime.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let co = host.new_coroutine().expect("room");
+    let main = host.main_coroutine().expect("room");
+    let top = host.base().stack_top().expect("a stack");
+    // The main segment has 2,048 slots, so the last call makes it grow.
+    let many = vec![&one; 3_000];
+    for (args, shown) in [(&[][..], "(0)"), (&[&one, &two], "(2 1 two)"), (&many, "(3000)")] {
+        for co in [&main, &co] {
+            let RunResult::Returned(values) = host.call(co, &listed, args).expect("a run") else { panic!("it returns") };
+            assert_eq!((values.first(), values.len()), (top, 1));
+            assert_eq!(host.print(values.first(), PrintMode::Display).as_deref(), Ok(shown));
+            host.base_mut().pop_to(top).expect("the values");
+        }
+    }
+    // A call that is refused leaves nothing on the stack.
+    assert_eq!(host.call(&co, &listed, &[&one, &foreign]).err(), Some(Fault::WrongType));
+    assert_eq!(host.call(&co, &one, &[&one]).err(), Some(Fault::WrongType));
+    assert_eq!(host.call(&one, &listed, &[&one]).err(), Some(Fault::WrongType));
+    assert_eq!(host.base().stack_top(), Ok(top));
+}
+
+#[test]
 fn a_finalizer_that_the_host_waits_for_cannot_yield() {
     let mut chunks = Chunks::new(HEAP);
     let source = "(require scheme log) (co/finally (co/running) (lambda got (co/yield 'late))) (co/yield 1)";

@@ -1,11 +1,13 @@
 //! Running code on coroutines from the host. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.19.
 
+use std::iter;
+
 use ragwort_wasm_engine::layout::{
     COROUTINE_STATE_CLOSING, COROUTINE_STATE_RUNNING, COROUTINE_STATE_SUSPENDED, COROUTINE_STATE_WAITING, RUN_STATUS_HOST_YIELDED,
     RUN_STATUS_RAISED, RUN_STATUS_RETURNED, RUN_STATUS_YIELDED, VALUE_FALSE, VALUE_VOID,
 };
 
-use crate::host::base::{Export, Slot, objects};
+use crate::host::base::{Export, Slot, Word, objects};
 use crate::host::{Args, Fault, Host, Root};
 
 /// How deep [host function](crate::host::HostCall)s can run code inside each other. Every level uses native stack, and a runtime whose
@@ -173,8 +175,45 @@ impl Host<'_> {
             self.base.pop_args(nargs.saturating_add(1))?;
             return Err(fault);
         }
-        let word = self.read_root(co)?.word().bits();
-        match self.run(Export::RunInCoroutine, &[word, u64::from(nargs)]) {
+        let word = self.read_root(co)?.word();
+        self.run_word(co, word, nargs)
+    }
+
+    /// Calls `procedure` with `args` in the coroutine `co`. Does the same as pushing them with [`Host::push_root`] and then calling
+    /// [`Host::run_in_coroutine`], but looks memory up only once for all of them. May collect.
+    ///
+    /// ```
+    /// use ragwort::host::{Fault, Host, Root, RunResult};
+    ///
+    /// /// Returns what `procedure` makes of `event`, unless it raises or yields.
+    /// fn handled(host: &mut Host<'_>, co: &Root, procedure: &Root, event: &Root) -> Result<Option<Root>, Fault> {
+    ///     let RunResult::Returned(values) = host.call(co, procedure, &[event])? else { return Ok(None) };
+    ///     let first = host.root_slot(values.at(0)?)?;
+    ///     host.base_mut().pop_to(values.first())?;
+    ///     Ok(Some(first))
+    /// }
+    /// ```
+    pub fn call(&mut self, co: &Root, procedure: &Root, args: &[&Root]) -> Result<RunResult, Fault> {
+        self.check_depth()?;
+        let nargs = u32::try_from(args.len()).map_err(|_| Fault::OutOfMemory)?;
+        let roots = self.state.roots();
+        let mut stack = self.base.stack()?;
+        // A push never collects, so the coroutine is still there after it.
+        let word = stack.root(roots.slot(co)?)?;
+        let pushed = iter::once(procedure).chain(args.iter().copied());
+        if stack.push_roots(args.len() + 1, pushed.map(|root| roots.slot(root)))?.is_none() {
+            let mut words = Vec::with_capacity(args.len() + 1);
+            for root in iter::once(procedure).chain(args.iter().copied()) {
+                words.push(self.read_root(root)?.word());
+            }
+            self.base.push_args(&words)?;
+        }
+        self.run_word(co, word, nargs)
+    }
+
+    /// Does the work of [`Host::run_in_coroutine`] for the coroutine `word`, the value of `co`.
+    fn run_word(&mut self, co: &Root, word: Word, nargs: u32) -> Result<RunResult, Fault> {
+        match self.run(Export::RunInCoroutine, &[word.bits(), u64::from(nargs)]) {
             // The runtime refuses a coroutine that runs and one that is suspended in the same way.
             Err(Fault::Busy) if self.is_suspended(co)? => Err(Fault::Suspended),
             ended => ended,

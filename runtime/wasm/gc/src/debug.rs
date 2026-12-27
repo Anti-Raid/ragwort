@@ -623,8 +623,7 @@ pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
         let count = count as usize;
         let mut popped = false;
         let result = arena.mutate(|mc| {
-            let (segment, first) = stacks.arguments(mc, count).map_err(|_| Fault::Malformed)?;
-            let words = segment.item_slots::<slot::u64>(mc).words();
+            let (words, first) = stacks.arguments(mc, count).map_err(|_| Fault::Malformed)?;
             let slots = words.get(first..first + count).ok_or(Fault::Malformed)?;
             let mut args = Vec::with_capacity(count);
             for word in slots {

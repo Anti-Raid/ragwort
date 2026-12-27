@@ -135,8 +135,7 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Reads the slots of the running segment again, after it was replaced or another program became the running one.
     pub(super) fn show(&mut self) -> Run<'gc, ()> {
-        let (segment, _) = self.stacks.arguments(self.mc, 0).map_err(Stop::status)?;
-        self.slots = segment.item_slots::<slot::u64>(self.mc).words();
+        (self.slots, _) = self.stacks.arguments(self.mc, 0).map_err(Stop::status)?;
         Ok(())
     }
 

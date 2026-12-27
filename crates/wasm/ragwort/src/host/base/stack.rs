@@ -5,7 +5,7 @@ use ragwort_wasm_engine::layout::{
 };
 
 use crate::host::Fault;
-use super::host::{Addresses, BaseHost, Slot, Word};
+use super::host::{Addresses, BaseHost, RootSlot, Slot, Word};
 use super::record::{RecordView, records};
 use super::view::{GcRef, InlineObj, MemoryView};
 
@@ -110,6 +110,12 @@ impl<'h> Stack<'h> {
         Ok(GcRef::new(self.window.word(self.view(), slot)?, self.view()))
     }
 
+    /// Returns the value in root slot `root`, or [`Fault::OutOfRange`] if there is no such slot.
+    #[inline]
+    pub fn root(&self, root: RootSlot) -> Result<Word, Fault> {
+        BaseHost::root_word(self.view(), self.addresses, root)
+    }
+
     /// Copies the values at `slots` to `words`, which must be as long.
     #[inline]
     pub fn read_slots(&self, slots: &[Slot], words: &mut [Word]) -> Result<(), Fault> {
@@ -131,6 +137,25 @@ impl<'h> Stack<'h> {
         let first = Slot::new(self.window.used());
         self.window.sp += 8 * words.len() as u32;
         Window::set_sp(self.memory, self.window.sp, self.addresses)?;
+        Ok(Some(first))
+    }
+
+    /// Pushes the values of the `count` root slots that `roots` gives, and returns the slot of the first one. Returns `None` if the
+    /// segment has no room for them. Changes nothing then, or if it fails.
+    #[inline]
+    pub fn push_roots(&mut self, count: usize, roots: impl Iterator<Item = Result<RootSlot, Fault>>) -> Result<Option<Slot>, Fault> {
+        if (self.window.free() as usize) < count {
+            return Ok(None);
+        }
+        let mut sp = self.window.sp;
+        for root in roots.take(count) {
+            let word = self.root(root?)?;
+            BaseHost::store(self.memory, u64::from(sp), &word.bytes())?;
+            sp += 8;
+        }
+        let first = Slot::new(self.window.used());
+        self.window.sp = sp;
+        Window::set_sp(self.memory, sp, self.addresses)?;
         Ok(Some(first))
     }
 

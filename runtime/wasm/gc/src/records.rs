@@ -736,8 +736,17 @@ impl Stacks {
     /// Returns the running segment's words, the slots in use, and the running coroutine.
     fn running<'gc>(&self, mc: &Mutation<'gc>) -> Result<(&'gc [Cell<u64>], usize), i32> {
         let top = self.used()?;
-        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
-        Ok((segment.item_slots::<slot::u64>(mc).words(), top))
+        Ok((self.words(mc), top))
+    }
+
+    /// Returns the words of the running segment, which has at least `end` of them. Grows it if it is shorter.
+    pub(super) fn words_up_to<'gc>(&mut self, mc: &Mutation<'gc>, end: usize) -> Result<&'gc [Cell<u64>], i32> {
+        let (words, used) = self.running(mc)?;
+        if end <= words.len() {
+            return Ok(words);
+        }
+        self.grow(mc, end - used)?;
+        Ok(self.words(mc))
     }
 
     /// Writes a record of `kind` at `sp` that returns into function `resume`, holding `values` after its header, and makes
@@ -745,11 +754,17 @@ impl Stacks {
     /// Returns the record's offset.
     fn push_record<'gc>(&mut self, mc: &Mutation<'gc>, resume: u32, kind: RecordKind, marked: bool, values: &[Value<'gc>]) -> Result<usize, i32> {
         let slots = RECORD_HEADER_SLOTS as usize + values.len();
-        let (words, top) = self.running(mc)?;
-        if top + slots > words.len() {
-            self.grow(mc, slots)?;
-        }
-        let (words, top) = self.running(mc)?;
+        let top = self.used()?;
+        let words = self.words_up_to(mc, top + slots)?;
+        let at = self.write_record(words, top, resume, kind, marked, values)?;
+        self.window.sp.set(self.window.sp.get() + slots * SLOT);
+        Ok(at)
+    }
+
+    /// Writes a record as [`Stacks::push_record`] does, at slot `top` of the running segment's `words`, and makes it the top record. The
+    /// caller sets `sp`.
+    fn write_record(&self, words: &[Cell<u64>], top: usize, resume: u32, kind: RecordKind, marked: bool, values: &[Value<'_>]) -> Result<usize, i32> {
+        let slots = RECORD_HEADER_SLOTS as usize + values.len();
         let flag = if marked {
             RECORD_MARKED
         } else {
@@ -764,7 +779,6 @@ impl Stacks {
         }
         let at = top * SLOT;
         self.window.frame.set(at);
-        self.window.sp.set(self.window.sp.get() + slots * SLOT);
         Ok(at)
     }
 
@@ -875,8 +889,7 @@ impl Stacks {
     /// record in their place.
     #[inline(never)]
     fn leave_link<'gc>(&mut self, mc: &Mutation<'gc>, delimiter: &Delimiter, record: Held<'gc>) -> Result<(), i32> {
-        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
-        self.write_link(mc, segment.item_slots::<slot::u64>(mc).words(), delimiter, record, 0)?;
+        self.write_link(mc, self.words(mc), delimiter, record, 0)?;
         self.cut_to(delimiter.end(), LINK_RECORD_SLOTS as usize);
         Ok(())
     }
@@ -1836,16 +1849,14 @@ pub(crate) fn open_run(entry: Support, first: usize, from: usize) -> Result<u64,
     with_arena_mut(Err(crate::ERR_NOT_INITIALIZED), |rt| {
         let Runtime { arena, stacks, .. } = rt;
         arena.mutate(|mc| {
-            let count = stacks.make_head(mc, first, from, ENTRY_RECORD_SLOTS as usize)?;
-            let end = stacks.window.sp.replace(stacks.window.base.get() + first * SLOT);
+            let (words, count) = stacks.make_head(mc, first, from, ENTRY_RECORD_SLOTS as usize)?;
             let kind = if matches!(entry, Support::EnterResume | Support::EnterRaiseIn) {
                 RecordKind::HostEntry
             } else {
                 RecordKind::Entry
             };
             let held = [stacks.window.winders.get(), stacks.window.delimiter.get() as u64].map(Value::from_bits);
-            let at = stacks.push_record(mc, support(Support::ReturnToHost), kind, true, &held)?;
-            stacks.window.sp.set(end);
+            let at = stacks.write_record(words, first, support(Support::ReturnToHost), kind, true, &held)?;
             stacks.window.delimiter.set(at);
             stacks.window.marks.set(Value::NULL.to_bits());
             stacks.window.winders.set(Value::NULL.to_bits());
@@ -1855,7 +1866,7 @@ pub(crate) fn open_run(entry: Support, first: usize, from: usize) -> Result<u64,
             }
             if entry == Support::EnterResume && count == 1 {
                 // One value goes along as itself.
-                let value = stacks.word_at(mc, end_slot(first))?;
+                let value = word(words, end_slot(first))?.get();
                 stacks.pop(1);
                 return Ok(value);
             }

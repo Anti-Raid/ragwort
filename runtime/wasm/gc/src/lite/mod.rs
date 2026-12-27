@@ -284,9 +284,8 @@ impl Stacks {
     ) -> Result<(Origin, State), i32> {
         // The first link of a run is 0.
         let leading = [lead.to_bits(), 0];
-        let count = self.make_head(mc, first, from, leading.len())?;
-        let (segment, _) = self.arguments(mc, 0)?;
-        for (slot, word) in segment.item_slots::<slot::u64>(mc).words().iter().skip(first).zip(leading) {
+        let (words, count) = self.make_head(mc, first, from, leading.len())?;
+        for (slot, word) in words.iter().skip(first).zip(leading) {
             slot.set(word);
         }
         if let Some(rest) = rest {
@@ -381,7 +380,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
             return Exit::Fatal(ERR_INVALID_ARG);
         };
         let slots = match stacks.arguments(mc, 0) {
-            Ok((segment, _)) => segment.item_slots::<slot::u64>(mc).words(),
+            Ok((slots, _)) => slots,
             Err(status) => return Exit::Fatal(status),
         };
         let mut machine = Machine { mc, stacks, home, slots, next: None, closures, boxes, recent: [const { Cell::new(None) }; 8], open_end: state.open_end, ticks: TICKS, round: TICKS };

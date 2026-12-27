@@ -280,8 +280,7 @@ impl<'a> Host<'a> {
 
     /// Pushes the value of `root` and returns its slot. Fails as [`Host::read_root`] and [`BaseHost::push_args`] do.
     pub fn push_root(&mut self, root: &Root) -> Result<Slot, Fault> {
-        let word = self.read_root(root)?.word();
-        self.base.push_args(&[word])
+        self.base.push_root(self.state.roots().slot(root)?)
     }
 
     /// Clears the root slots of all dropped [`Root`]s, so that the next collection can free their values.

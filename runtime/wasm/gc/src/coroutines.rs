@@ -223,9 +223,9 @@ pub(crate) struct Stacks {
     in_host_call: bool,
 }
 
-/// The values that [`Stacks::take_values`] took: `count` slots of `segment` from slot `first`.
+/// The values that [`Stacks::take_values`] took: `count` slots of the segment with the slots `words`, from slot `first`.
 struct Taken<'gc> {
-    segment: Gc<'gc, Segment>,
+    words: &'gc [Cell<u64>],
     first: usize,
     count: usize,
 }
@@ -275,12 +275,28 @@ impl Stacks {
         Ok(used / SLOT)
     }
 
-    /// Returns the running segment and the first of its top `count` slots below `sp`, which hold the arguments of a call.
+    /// Returns the slots of the running segment, also those above `sp`.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) fn words<'gc>(&self, mc: &Mutation<'gc>) -> &'gc [Cell<u64>] {
+        let base = self.window.base.get();
+        let len = (self.window.end.get() - base) / SLOT;
+        debug_assert!(
+            self.place(mc, Value::from_bits(self.current))
+                .is_some_and(|(segment, _)| std::ptr::eq(segment.item_slots::<slot::u64>(mc).words(), std::ptr::slice_from_raw_parts(base as *const Cell<u64>, len))),
+            "the window shows another segment than the running one"
+        );
+        // SAFETY: only `show` sets `base` and `end`, to the first slot of the running segment and past its last one. The slots are in
+        // the arena's memory, which stays for `'gc`, and no segment moves during a mutation. Any bits are a `u64`, and `Cell` allows the
+        // other references to them.
+        unsafe { std::slice::from_raw_parts(base as *const Cell<u64>, len) }
+    }
+
+    /// Returns the slots of the running segment and the first of its top `count` slots below `sp`, which hold the arguments of a call.
     /// Fails with [`ERR_OUT_OF_BOUNDS`] if fewer slots are in use.
-    pub(crate) fn arguments<'gc>(&self, mc: &Mutation<'gc>, count: usize) -> Result<(Gc<'gc, Segment>, usize), i32> {
+    pub(crate) fn arguments<'gc>(&self, mc: &Mutation<'gc>, count: usize) -> Result<(&'gc [Cell<u64>], usize), i32> {
         let first = self.used()?.checked_sub(count).ok_or(ERR_OUT_OF_BOUNDS)?;
-        let (segment, _) = self.place(mc, Value::from_bits(self.current)).ok_or(ERR_INVALID_ARG)?;
-        Ok((segment, first))
+        Ok((self.words(mc), first))
     }
 
     /// Copies the top `count` slots below `sp` to `words`, and returns the copies, or `None` if `words` is too short for them. Fails
@@ -291,8 +307,8 @@ impl Stacks {
         }
         let Some(words) = words.get_mut(..count) else { return Ok(None) };
         arena.mutate(|mc| {
-            let (segment, first) = self.arguments(mc, count)?;
-            let slots = segment.item_slots::<slot::u64>(mc).words().get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+            let (running, first) = self.arguments(mc, count)?;
+            let slots = running.get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
             for (word, slot) in words.iter_mut().zip(slots) {
                 *word = slot.get();
             }
@@ -304,12 +320,7 @@ impl Stacks {
     fn push_words(&mut self, mc: &Mutation<'_>, words: &[u64]) -> Result<i32, i32> {
         let first = self.used()?;
         let end = first.checked_add(words.len()).ok_or(ERR_OUT_OF_BOUNDS)?;
-        let (segment, _) = self.arguments(mc, 0)?;
-        if end > segment.len(mc) {
-            self.grow(mc, words.len())?;
-        }
-        let (segment, _) = self.arguments(mc, 0)?;
-        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..end).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let slots = self.words_up_to(mc, end)?.get(first..end).ok_or(ERR_OUT_OF_BOUNDS)?;
         for (slot, word) in slots.iter().zip(words) {
             slot.set(*word);
         }
@@ -331,9 +342,9 @@ impl Stacks {
             return Ok(None);
         }
         let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
-        let (segment, first) = self.arguments(mc, count)?;
+        let (words, first) = self.arguments(mc, count)?;
         self.pop(count);
-        Ok(Some(Taken { segment, first, count }))
+        Ok(Some(Taken { words, first, count }))
     }
 
     /// Pushes the values that `taken` took onto the running stack, the one that the switch `moved` to. See [`Stacks::put`]. If the
@@ -342,16 +353,16 @@ impl Stacks {
         if let Some(taken) = taken
             && moved.is_ok()
         {
-            return self.copy_taken(mc, taken.segment, taken.first, taken.count);
+            return self.copy_taken(mc, taken.words, taken.first, taken.count);
         }
         Ok(())
     }
 
-    /// Pushes `count` slots of `segment` from slot `first` onto the running stack. It is out of line so that a switch with one
+    /// Pushes `count` slots of `words` from slot `first` onto the running stack. It is out of line so that a switch with one
     /// value, the common one, stays small.
     #[inline(never)]
-    fn copy_taken<'gc>(&mut self, mc: &Mutation<'gc>, segment: Gc<'gc, Segment>, first: usize, count: usize) -> Result<(), i32> {
-        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+    fn copy_taken<'gc>(&mut self, mc: &Mutation<'gc>, words: &'gc [Cell<u64>], first: usize, count: usize) -> Result<(), i32> {
+        let slots = words.get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
         self.put(mc, count, slots.iter().map(|slot| Value::from_bits(slot.get())))
     }
 
@@ -367,12 +378,7 @@ impl Stacks {
         mc.spend_work(count as u64).map_err(code)?;
         let used = self.used()?;
         let end = used.checked_add(count).ok_or(ERR_OUT_OF_BOUNDS)?;
-        let (segment, _) = self.arguments(mc, 0)?;
-        if end > segment.len(mc) {
-            self.grow(mc, count)?;
-        }
-        let (segment, _) = self.arguments(mc, 0)?;
-        let slots = segment.item_slots::<slot::u64>(mc).words().get(used..end).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let slots = self.words_up_to(mc, end)?.get(used..end).ok_or(ERR_OUT_OF_BOUNDS)?;
         for (slot, value) in slots.iter().zip(values) {
             slot.set(value.to_bits());
         }
@@ -382,19 +388,14 @@ impl Stacks {
     }
 
     /// Lowers `sp` to slot `first` and leaves room for `head` slots there. The values from slot `from` up to the old `sp` go after them.
-    /// Returns how many those are. The caller fills the room before anything else can run. Grows the segment if it is full, and charges a
+    /// Returns the segment's words and how many values those are. The caller fills the room before anything else can run. Grows the segment if it is full, and charges a
     /// unit of work for each value.
-    pub(crate) fn make_head(&mut self, mc: &Mutation<'_>, first: usize, from: usize, head: usize) -> Result<usize, i32> {
+    pub(crate) fn make_head<'gc>(&mut self, mc: &Mutation<'gc>, first: usize, from: usize, head: usize) -> Result<(&'gc [Cell<u64>], usize), i32> {
         let used = self.used()?;
         let count = used.checked_sub(from).ok_or(ERR_OUT_OF_BOUNDS)?;
         mc.spend_work(count as u64).map_err(code)?;
         let end = first + head + count;
-        let (segment, _) = self.arguments(mc, 0)?;
-        if end > segment.len(mc) {
-            self.grow(mc, end - used)?;
-        }
-        let (segment, _) = self.arguments(mc, 0)?;
-        let words = segment.item_slots::<slot::u64>(mc).words();
+        let words = self.words_up_to(mc, end)?;
         let to = words.get(first + head..end).ok_or(ERR_OUT_OF_BOUNDS)?;
         let values = words.get(from..used).ok_or(ERR_OUT_OF_BOUNDS)?;
         // The values move up, so the last one goes first.
@@ -403,30 +404,30 @@ impl Stacks {
         }
         self.window.sp.set(self.window.base.get() + end * SLOT);
         self.window.count.set(count as u64);
-        Ok(count)
+        Ok((words, count))
     }
 
     /// Returns the word of slot `index` of the running stack.
     pub(crate) fn word_at(&self, mc: &Mutation<'_>, index: usize) -> Result<u64, i32> {
-        let (segment, used) = self.arguments(mc, 0)?;
-        let words = segment.item_slots::<slot::u64>(mc).words().get(..used).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let (words, used) = self.arguments(mc, 0)?;
+        let words = words.get(..used).ok_or(ERR_OUT_OF_BOUNDS)?;
         words.get(index).map(Cell::get).ok_or(ERR_OUT_OF_BOUNDS)
     }
 
     /// Returns the slots above `sp` that hold the values of a run that ended with `VALUES`.
     fn left_values<'gc>(&self, mc: &Mutation<'gc>) -> Result<&'gc [Cell<u64>], i32> {
         let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
-        let (segment, first) = self.arguments(mc, 0)?;
+        let (words, first) = self.arguments(mc, 0)?;
         let end = first.checked_add(count).ok_or(ERR_OUT_OF_BOUNDS)?;
-        segment.item_slots::<slot::u64>(mc).words().get(first..end).ok_or(ERR_OUT_OF_BOUNDS)
+        words.get(first..end).ok_or(ERR_OUT_OF_BOUNDS)
     }
 
     /// Returns the values that go with a returned `VALUES` as a list, and leaves them on the stack. Charges a unit of work for each.
     fn listed_values<'gc>(&self, mc: &Mutation<'gc>) -> Result<Value<'gc>, i32> {
         let count = usize::try_from(self.window.count.get()).map_err(|_| ERR_OUT_OF_BOUNDS)?;
-        let (segment, first) = self.arguments(mc, count)?;
+        let (words, first) = self.arguments(mc, count)?;
         mc.spend_work(count as u64).map_err(code)?;
-        let slots = segment.item_slots::<slot::u64>(mc).words().get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let slots = words.get(first..first + count).ok_or(ERR_OUT_OF_BOUNDS)?;
         Pairs::new(mc).list_with_tail(slots.iter().map(|slot| Value::from_bits(slot.get())), Value::NULL).map_err(code)
     }
 
@@ -683,8 +684,7 @@ pub(crate) fn push(bits: u64) -> i32 {
         let Runtime { arena, stacks, .. } = rt;
         let Ok(top) = stacks.used() else { return -ERR_OUT_OF_BOUNDS };
         let stored = arena.mutate(|mc| {
-            let (segment, _) = stacks.arguments(mc, 0)?;
-            segment.item_slots::<slot::u64>(mc).words().get(top).ok_or(ERR_OUT_OF_BOUNDS)?.set(bits);
+            stacks.words(mc).get(top).ok_or(ERR_OUT_OF_BOUNDS)?.set(bits);
             Ok::<(), i32>(())
         });
         if let Err(status) = stored {
@@ -701,8 +701,7 @@ pub(crate) fn slot(index: usize) -> u64 {
     with_arena_mut(crate::ERROR_SENTINEL, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         arena.mutate(|mc| {
-            let Ok((segment, _)) = stacks.arguments(mc, 0) else { return crate::ERROR_SENTINEL };
-            segment.item_slots::<slot::u64>(mc).words().get(index).map_or(crate::ERROR_SENTINEL, Cell::get)
+            stacks.words(mc).get(index).map_or(crate::ERROR_SENTINEL, Cell::get)
         })
     })
 }
@@ -959,11 +958,9 @@ fn spread(count: u32, host: Option<u32>) -> i32 {
             if count == 0 {
                 return Err(ERR_OUT_OF_BOUNDS);
             }
-            let (segment, base) = stacks.arguments(mc, count)?;
+            let (words, base) = stacks.arguments(mc, count)?;
             let tail_val = Value::from_bits(
-                segment
-                    .item_slots::<slot::u64>(mc)
-                    .words()
+                words
                     .get(base + count - 1)
                     .ok_or(ERR_OUT_OF_BOUNDS)?
                     .get(),
@@ -985,7 +982,7 @@ fn spread(count: u32, host: Option<u32>) -> i32 {
                 let number = u16::try_from(host).map_err(|_| ERR_OUT_OF_BOUNDS)?;
                 let declared = crate::compile::hosts().def(number).ok_or(ERR_OUT_OF_BOUNDS)?;
                 if !declared.arity.takes(total) {
-                    let words = segment.item_slots::<slot::u64>(mc).words().get(base..base + leading).ok_or(ERR_OUT_OF_BOUNDS)?;
+                    let words = words.get(base..base + leading).ok_or(ERR_OUT_OF_BOUNDS)?;
                     let mut before = Vec::with_capacity(leading);
                     for word in words {
                         before.push(word.get());
@@ -996,12 +993,11 @@ fn spread(count: u32, host: Option<u32>) -> i32 {
             }
             let needed_end = base.checked_add(total).ok_or(ERR_OUT_OF_BOUNDS)?;
             let used = stacks.used()?;
-            if needed_end > segment.len(mc) {
+            if needed_end > words.len() {
                 let extra = needed_end.saturating_sub(used);
                 stacks.grow(mc, extra)?;
             }
-            let (segment, _) = stacks.arguments(mc, 0)?;
-            let words = segment.item_slots::<slot::u64>(mc).words();
+            let words = stacks.words(mc);
             for (offset, item) in items.iter().enumerate() {
                 words.get(base + leading + offset).ok_or(ERR_OUT_OF_BOUNDS)?.set(item.to_bits());
             }
@@ -1261,8 +1257,8 @@ impl Stacks {
         if self.window.count.get() != 1 {
             return Ok(Value::VALUES);
         }
-        let (segment, first) = self.arguments(mc, 1)?;
-        let only = segment.item_slots::<slot::u64>(mc).words().get(first).ok_or(ERR_OUT_OF_BOUNDS)?.get();
+        let (words, first) = self.arguments(mc, 1)?;
+        let only = words.get(first).ok_or(ERR_OUT_OF_BOUNDS)?.get();
         self.pop(1);
         Ok(Value::from_bits(only))
     }
