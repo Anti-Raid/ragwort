@@ -111,7 +111,7 @@ Each constant-key `table-ref` site gets its own 24-byte **hint cell** allocated 
 | `+0` | `HINT_CELL_KEY` | `u64` | Cached key bits. |
 | `+8` | `HINT_CELL_SHAPE` | `u64` | `(epoch << HINT_EPOCH_SHIFT) \| shape_word_index` (`0` for unshaped tables). |
 | `+16` | `HINT_CELL_POSITION` | `u32` | Slot index of value, or `HINT_ABSENT` (`u32::MAX`) if absent from that shape. |
-| `+20` | `HINT_CELL_DEPTH` | `u32` | Only for a field of a struct: how many ancestors the type that declares the field has. |
+| `+20` | `HINT_CELL_DEPTH` | `u32` | For a field of a struct: how many ancestors the type that declares the field has. For a table: how often the site met a table that the cell doesn't match. |
 
 Because hint cells live outside the arena, the GC does not trace them. Instead, the runtime maintains a 16-byte `table_reads` record at `gc_hint_epoch_addr()` holding `(epoch << HINT_EPOCH_SHIFT)` and the arena's `seed`:
 - `epoch` starts at `1` (so freshly zeroed cells never match) and increments whenever a collection moves objects or frees a `Shape` or `Symbol` (and on `gch_init`/`gch_reset`). On `u32::MAX` wraparound, all cells are zeroed and `epoch` resets to `1`.
@@ -127,7 +127,8 @@ Because hint cells live outside the arena, the GC does not trace them. Instead, 
    - Unshaped `TABLE`: verify `entries[2 * position] == key`, read `entries[2 * position + 1]`.
 5. Value `BROKEN` means absent.
 6. For a shaped table/record, `position == HINT_ABSENT` means absent (returns the read's default; or for a host direct read, sets `ERR_NOT_FOUND` and returns `ERROR_SENTINEL`).
-7. On any mismatch, fall back to `gc_table_get_hinted(table, key, cell)` (which populates the cell).
+7. If the cell knows this key for another shape of the current epoch, search the table's index inline, as for a [computed key](#c-computed--dynamic-keys). So a site that sees several shapes, such as events with optional fields, seldom calls the runtime. Each such miss is counted in the cell. Every 64th empties the cell and goes on to step 8, so a site that has moved on to another shape gets a cell for it.
+8. Otherwise, fall back to `gc_table_get_hinted(table, key, cell)` (which populates the cell).
 
 ### B. Constant-Key Writes (Hint Cells)
 
@@ -137,6 +138,7 @@ Constant-key `table-set!` sites also get a hint cell, populated **only** by `gc_
 1. Steps 1–3 of the inline read pass, and `shape != 0`.
 2. `position < item_count`, and the existing slot is **not** `BROKEN` (inserting a new key changes shape/count -> runtime fallback).
 3. Store the new value and run the [write barrier](#2-inline-gc-write-barrier) against the `TABLE_RECORD` or `TABLE_ENTRIES` owner.
+4. If the cell knows this key for another shape, search the index inline, as in step 7 of the read. Only an existing key is written this way.
 
 Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. Inserting a new key leaves the cell unchanged, and existing cells for another shape are only overwritten occasionally to avoid thrashing.
 

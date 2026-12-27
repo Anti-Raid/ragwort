@@ -313,7 +313,11 @@ fn probe_module(sharing: bool) -> Vec<u8> {
         others.extend(PROBE_HELPERS);
     }
     others.extend([Helper::TableWrite, Helper::Hinted(Import::TableSetHinted, 4)]);
-    others.extend(EXPORTED_HELPERS.iter().map(|(helper, _)| *helper));
+    for (helper, _) in EXPORTED_HELPERS {
+        if !others.contains(&helper) {
+            others.push(helper);
+        }
+    }
     for (position, helper) in (1 + (Probe::ALL.len() + SHARED.len()) as u32..).zip(others) {
         types.ty().function(vec![ValType::I64; helper.params()], [ValType::I64]);
         declared.function(first_type + position);
@@ -340,7 +344,8 @@ fn probe_module(sharing: bool) -> Vec<u8> {
 }
 
 /// The helpers that the test module exports, whose parameters are all values.
-const EXPORTED_HELPERS: [(Helper, &str); 11] = [
+const EXPORTED_HELPERS: [(Helper, &str); 12] = [
+    (Helper::TableRead, "table_read"),
     (Helper::DotRead, "dot_read"),
     (Helper::DotWrite, "dot_write"),
     (Helper::StructRef, "struct_ref"),
@@ -1763,11 +1768,11 @@ fn a_cursor_never_moves_past_the_largest_offset() {
 #[test]
 fn a_filled_cell_reads_without_calling_the_runtime() {
     for sharing in [false, true] {
-        check_filled_cell(Linked::with(sharing));
+        check_filled_cell(Linked::with(sharing), sharing);
     }
 }
 
-fn check_filled_cell(mut linked: Linked) {
+fn check_filled_cell(mut linked: Linked, sharing: bool) {
     let (tables, keys) = read_samples(&mut linked);
     let (a, e) = (keys[0], keys[4]);
     // Tables with and without a shape, frozen and compact.
@@ -1778,12 +1783,12 @@ fn check_filled_cell(mut linked: Linked) {
         assert_ne!(linked.cell_shape(Probe::TableRef) >> HINT_EPOCH_SHIFT, 0);
         assert!(!linked.read_calls(Probe::TableRef, table, key, value), "a filled cell for {table:#x} called the runtime");
     }
-    // A cell of another key, of another table's shape, or of an absent value calls the runtime.
+    // A cell of another key calls the runtime. With a cell of another table's shape, only the shared helper searches the table itself.
     let (b, d) = (keys[1], keys[3]);
     linked.check_read(Probe::TableRef, tables[0], a);
     assert!(linked.read_calls(Probe::TableRef, tables[0], b, 2 << 1));
     linked.check_read(Probe::TableRef, tables[1], a);
-    assert!(linked.read_calls(Probe::TableRef, tables[0], a, 1 << 1));
+    assert_eq!(linked.read_calls(Probe::TableRef, tables[0], a, 1 << 1), !sharing);
     linked.check_read(Probe::TableRef, tables[2], b);
     assert!(linked.read_calls(Probe::TableRef, tables[2], b, ERROR_SENTINEL));
     // A miss leaves the cell as it was.
@@ -1808,7 +1813,7 @@ fn a_filled_cell_finds_no_value_in_a_table_of_the_same_shape_that_lacks_it() {
 
 /// Only `HINT_ABSENT` means an absent key. The runtime writes no other position past the items, so this test does.
 #[test]
-fn a_position_past_the_items_calls_the_runtime() {
+fn a_position_past_the_items_is_not_read() {
     for sharing in [false, true] {
         let mut linked = Linked::with(sharing);
         let (tables, keys) = read_samples(&mut linked);
@@ -1817,7 +1822,8 @@ fn a_position_past_the_items_calls_the_runtime() {
             assert_ne!(linked.check_read(Probe::TableRef, table, keys[0]), ERROR_SENTINEL);
             let position = linked.cells() + HINT_CELL_POSITION as usize;
             linked.memory.write(&mut linked.store, position, &1_000_u32.to_le_bytes()).expect("the cell");
-            assert!(linked.slow_read(Probe::TableRef, table, keys[0]), "{table:#x} was read without the runtime");
+            // The shared helper searches the table instead. `slow_read` checks the value.
+            assert_eq!(linked.slow_read(Probe::TableRef, table, keys[0]), !sharing, "{table:#x}");
         }
     }
 }
@@ -1878,16 +1884,16 @@ fn check_freed_shape(mut linked: Linked) {
     }
 }
 
-/// A cell of a shape that lacks the key answers as `gch_table_get` does, with no call. A table without a shape
-/// calls the runtime for an absent key every time.
+/// A cell of a shape that lacks the key answers as `gch_table_get` does, with no call. The cell never remembers
+/// an absent key of a table without a shape: only a search or the runtime can answer.
 #[test]
 fn an_absent_key_of_a_shape_reads_without_calling_the_runtime() {
     for sharing in [false, true] {
-        check_absent_key(Linked::with(sharing));
+        check_absent_key(Linked::with(sharing), sharing);
     }
 }
 
-fn check_absent_key(mut linked: Linked) {
+fn check_absent_key(mut linked: Linked, sharing: bool) {
     let (tables, keys) = read_samples(&mut linked);
     let d = keys[3];
     // The grown table, the frozen table, and the compact records.
@@ -1906,8 +1912,10 @@ fn check_absent_key(mut linked: Linked) {
     for table in [tables[4], tables[5]] {
         for key in [d, fixnum(150)] {
             linked.slow_read(Probe::TableRef, tables[7], key);
-            assert!(linked.slow_read(Probe::TableRef, table, key), "a key of {table:#x} was answered from another table's cell");
-            assert!(linked.slow_read(Probe::TableRef, table, key), "an absent key of {table:#x} was remembered");
+            for _ in 0..2 {
+                assert_eq!(linked.slow_read(Probe::TableRef, table, key), !sharing, "a key of {table:#x}");
+                assert_ne!(linked.cell_shape(Probe::TableRef) as u32 as u64, linked.shape_word_of(table), "an absent key of {table:#x} was remembered");
+            }
         }
     }
 }
@@ -2545,4 +2553,187 @@ fn a_dot_that_writes_a_field_applies_the_barrier() {
     linked.collect("gch_collect_minor", None);
     let watch = linked.root(1);
     assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair);
+}
+
+/// The tables of a site that meets several shapes: each has another shape than the first, whose shape the site's cell knows.
+struct Mixed {
+    linked: Linked,
+    key: u64,
+    /// Tables that hold the key, with the value 1 for the first, 2 for the second and so on.
+    tables: Vec<u64>,
+    /// A table without the key.
+    lacking: u64,
+    cell: u32,
+}
+
+impl Mixed {
+    fn new() -> Mixed {
+        let mut linked = Linked::new();
+        let key = linked.symbol("id");
+        let names: Vec<u64> = (0..20).map(|name| linked.symbol(&format!("other{name}"))).collect();
+        let mut tables = Vec::new();
+        for shape in [vec![key, names[0]], vec![names[1], key], vec![names[2], names[0], key]] {
+            let mut values = vec![fixnum(0); shape.len()];
+            let at = shape.iter().position(|name| *name == key).expect("the shape has the key");
+            values[at] = fixnum(tables.len() as i64 + 1);
+            let shape = linked.shape(&shape);
+            tables.push(linked.record(shape, &values));
+        }
+        // A table past the size of a record, one with number keys, which has no shape, and a record that grew one.
+        let mut entries: Vec<(u64, u64)> = names.iter().map(|name| (*name, fixnum(0))).collect();
+        entries.push((key, fixnum(4)));
+        tables.push(linked.table(&entries));
+        tables.push(linked.table(&[(fixnum(7), fixnum(0)), (key, fixnum(5))]));
+        let shape = linked.shape(&[names[3], key]);
+        let grown = linked.record(shape, &[fixnum(0), fixnum(6)]);
+        assert_eq!(linked.runtime_call::<(i64, i64, i64), i32>("gch_table_set", (grown as i64, fixnum(3) as i64, 0)), 0);
+        tables.push(grown);
+        let lacking = linked.shape(&names[4..6]);
+        let lacking = linked.record(lacking, &[fixnum(0), fixnum(0)]);
+        let cell = linked.cells() as u32;
+        let mut mixed = Mixed { linked, key, tables, lacking, cell };
+        mixed.fill();
+        mixed
+    }
+
+    /// Lets the runtime fill the empty cell with the shape of the first table.
+    fn fill(&mut self) {
+        let read = self.linked.runtime_value::<(i64, i64, i32)>("gc_table_get_hinted", (self.tables[0] as i64, self.key as i64, self.cell as i32));
+        assert_eq!(read as u64, fixnum(1));
+        assert_eq!(self.word(HINT_CELL_KEY), self.key);
+    }
+
+    fn word(&self, offset: u32) -> u64 {
+        let mut word = [0; 8];
+        self.linked.memory.read(&self.linked.store, (self.cell + offset) as usize, &mut word).expect("the cell");
+        u64::from_le_bytes(word)
+    }
+
+    fn set_word(&mut self, offset: u32, word: u64) {
+        self.linked.memory.write(&mut self.linked.store, (self.cell + offset) as usize, &word.to_le_bytes()).expect("the cell");
+    }
+
+    fn read(&mut self, helper: &str, table: u64) -> u64 {
+        self.linked.probe_call::<(i64, i64, i64), i64>(helper, (table as i64, self.key as i64, i64::from(self.cell))) as u64
+    }
+
+    fn write(&mut self, helper: &str, table: u64, value: u64) -> u64 {
+        self.linked.probe_call::<(i64, i64, i64, i64), i64>(helper, (table as i64, self.key as i64, value as i64, i64::from(self.cell))) as u64
+    }
+}
+
+#[test]
+fn a_site_reads_and_writes_tables_of_other_shapes_without_the_runtime() {
+    let mut mixed = Mixed::new();
+    let shape = mixed.word(HINT_CELL_SHAPE);
+    for (index, table) in mixed.tables.clone().into_iter().enumerate() {
+        for helper in ["table_read", "dot_read"] {
+            assert_eq!(mixed.read(helper, table), fixnum(index as i64 + 1), "{helper} of table {index}");
+        }
+        for helper in ["table_write", "dot_write"] {
+            assert_eq!(mixed.write(helper, table, fixnum(50)), Value::VOID.to_bits(), "{helper} of table {index}");
+            assert_eq!(mixed.linked.runtime_call::<(i64, i64), i64>("gch_table_get", (table as i64, mixed.key as i64)) as u64, fixnum(50));
+            assert_eq!(mixed.write(helper, table, fixnum(index as i64 + 1)), Value::VOID.to_bits());
+        }
+    }
+    // An absent key is answered too, but only the runtime adds it.
+    let lacking = mixed.lacking;
+    assert_eq!((mixed.read("table_read", lacking), mixed.linked.last_error()), (ERROR_SENTINEL, ragwort_wasm_layout::ERR_NOT_FOUND));
+    assert_eq!(mixed.read("dot_read", lacking), Value::NIL.to_bits());
+    let frozen = mixed.tables[1];
+    assert_ne!(mixed.linked.intrinsic("table-freeze!", &[frozen]), ERROR_SENTINEL);
+    for helper in ["table_write", "dot_write"] {
+        assert_eq!(mixed.write(helper, lacking, fixnum(1)), BROKEN);
+        assert_eq!(mixed.write(helper, frozen, fixnum(1)), BROKEN);
+    }
+    assert_eq!(mixed.read("table_read", frozen), fixnum(2));
+    for other in [fixnum(1), mixed.key, Value::NULL.to_bits()] {
+        assert_eq!(mixed.read("table_read", other), BROKEN);
+        assert_eq!(mixed.read("dot_read", other), BROKEN);
+        assert_eq!(mixed.write("table_write", other, fixnum(1)), BROKEN);
+    }
+    assert_eq!(mixed.word(HINT_CELL_SHAPE), shape);
+}
+
+/// A cell that the runtime has to fill is one that knows nothing, another key, or a shape of an older epoch.
+#[test]
+fn a_site_searches_only_while_its_cell_knows_a_shape() {
+    let mut mixed = Mixed::new();
+    let (other, shape) = (mixed.tables[1], mixed.word(HINT_CELL_SHAPE));
+    for helper in ["table_read", "dot_read"] {
+        for stale in [0, shape + (1 << HINT_EPOCH_SHIFT), shape & 0xFFFF_FFFF] {
+            mixed.set_word(HINT_CELL_SHAPE, stale);
+            assert_eq!(mixed.read(helper, other), BROKEN, "{helper}, {stale:#x}");
+        }
+        mixed.set_word(HINT_CELL_SHAPE, shape);
+        mixed.set_word(HINT_CELL_KEY, fixnum(3));
+        assert_eq!(mixed.read(helper, other), BROKEN);
+        mixed.set_word(HINT_CELL_KEY, mixed.key);
+        assert_eq!(mixed.read(helper, other), fixnum(2));
+    }
+}
+
+#[test]
+fn a_site_that_goes_on_with_another_shape_gets_a_cell_for_it() {
+    let mut mixed = Mixed::new();
+    let (first, other) = (mixed.tables[0], mixed.tables[1]);
+    let mut searched = 0;
+    while mixed.read("table_read", other) == fixnum(2) {
+        searched += 1;
+        assert!(searched < 1000, "the site never asked the runtime");
+        assert_eq!(mixed.read("table_read", first), fixnum(1));
+    }
+    assert_eq!(searched, 63);
+    // The next access of any kind finds the cell empty, so the runtime fills it.
+    assert_eq!(mixed.read("table_read", first), BROKEN);
+    let filled = mixed.linked.runtime_value::<(i64, i64, i32)>("gc_table_get_hinted", (other as i64, mixed.key as i64, mixed.cell as i32));
+    assert_eq!(filled as u64, fixnum(2));
+    let misses = mixed.word(HINT_CELL_POSITION) >> 32;
+    assert_eq!((misses, mixed.read("table_read", other)), (0, fixnum(2)));
+    assert_eq!(mixed.word(HINT_CELL_POSITION) >> 32, 0, "a hit counts as a miss");
+    assert_eq!(mixed.read("table_read", first), fixnum(1));
+}
+
+/// Each table is old when it gets a young pair, so only the write barrier keeps the pair alive in a minor collection.
+#[test]
+fn a_write_to_a_table_of_another_shape_applies_the_barrier() {
+    for index in 1..6 {
+        let mut mixed = Mixed::new();
+        let table = mixed.tables[index];
+        mixed.linked.set_root(0, table);
+        let first = mixed.tables[0];
+        mixed.linked.set_root(2, first);
+        mixed.linked.collect("gch_collect", None);
+        // The collection may have moved everything and changed the epoch.
+        (mixed.tables[0], mixed.key) = (mixed.linked.root(2), mixed.linked.symbol("id"));
+        mixed.fill();
+        let table = mixed.linked.root(0);
+        let pair = mixed.linked.cons(fixnum(1), fixnum(8));
+        let watch = mixed.linked.intrinsic("make-weak", &[pair]);
+        mixed.linked.set_root(1, watch);
+        assert_eq!(mixed.write("table_write", table, pair), Value::VOID.to_bits(), "table {index}");
+        mixed.linked.collect("gch_collect_minor", None);
+        let watch = mixed.linked.root(1);
+        assert_eq!(mixed.linked.intrinsic("weak/upgrade", &[watch]), pair, "table {index}: the stored pair was collected");
+    }
+}
+
+/// The depth in the cell leads to a word outside the type that holds the type that the cell knows. Without a look at how many ancestors
+/// the type has, the struct would pass as one of its subtypes.
+#[test]
+fn a_type_is_not_searched_past_its_ancestors() {
+    let mut linked = Linked::new();
+    let [declaring, other] = linked.struct_types("(struct a (x)) (struct d (x))");
+    let made = linked.instance_of(other, 1);
+    let pair = linked.cons(declaring, fixnum(0));
+    let head = (pair >> INDEX_SHIFT & INDEX_MASK) + u64::from(PAIR.field_offset(PAIR_HEAD)) / 8;
+    let ancestors = (other >> INDEX_SHIFT & INDEX_MASK) + u64::from(STRUCT_TYPE.items_offset()) / 8;
+    let depth = head.wrapping_sub(ancestors) as u32;
+    let name = linked.symbol("x");
+    let number = linked.object_word(declaring, STRUCT_TYPE.field_offset(STRUCT_TYPE_NUMBER));
+    let cell = linked.cells();
+    for (offset, word) in [(HINT_CELL_KEY, name), (HINT_CELL_SHAPE, number), (HINT_CELL_POSITION, u64::from(depth) << 32)] {
+        linked.memory.write(&mut linked.store, cell + offset as usize, &word.to_le_bytes()).expect("the cell");
+    }
+    assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("dot_read", (made as i64, name as i64, cell as i64)) as u64, BROKEN);
 }

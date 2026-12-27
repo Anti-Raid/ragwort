@@ -7,7 +7,8 @@
 //!
 //! A table literal with constant keys, `(make-shaped-table shape v ...)`, holds every key of its shape, so it is a struct whose
 //! fields are its keys. `table-ref`, `table-has?` and `table-set!` with a constant key, and `table-length`, `table-frozen?` and
-//! `table?`, become reads, writes and constants. A key that the shape lacks reads the default, as the table would.
+//! `table?`, become reads, writes and constants. A key that the shape lacks reads the default, as the table would. `t.x` and
+//! `(set! t.x v)` are the same as `table-ref` with the default `#nil` and `table-set!`.
 //!
 //! One other use, such as the call that cp0 keeps beside a procedure it inlined in case the procedure changes, does not keep the
 //! allocation: it moves there, made from the fields as they are then. That is the same object to the program only if the use runs
@@ -217,9 +218,14 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 Some(position) => Use::ReadAfter(position, args[2]),
                 None => Use::Node(args[2]),
             },
+            (Allocation::Table(shape, _), Intrinsic::DotRef, 3) => match self.key_position(mc, shape, args[1])? {
+                Some(position) => Use::Read(position),
+                None => Use::Constant(Value::NIL),
+            },
             (Allocation::Table(shape, _), Intrinsic::TableHas, 2) => Use::Constant(Value::boolean(self.key_position(mc, shape, args[1])?.is_some())),
             // A frozen table refuses the write, so it stays.
             (Allocation::Table(shape, false), Intrinsic::TableSet, 3) => Use::Write(self.key_position(mc, shape, args[1])??, args[2]),
+            (Allocation::Table(shape, false), Intrinsic::DotSet, 4) => Use::Write(self.key_position(mc, shape, args[1])??, args[3]),
             (Allocation::Table(shape, _), Intrinsic::TableLength, 1) => Use::Constant(Value::fixnum(i64::try_from(shape.len(mc)).ok()?)?),
             (Allocation::Table(_, frozen), Intrinsic::IsTableFrozen, 1) => Use::Constant(Value::boolean(frozen)),
             (Allocation::Table(..), Intrinsic::IsTable, 1) => Use::Constant(Value::TRUE),

@@ -2352,3 +2352,22 @@ fn a_dot_on_a_table_calls_the_runtime_only_to_fill_its_cell() {
         });
     }
 }
+
+/// Returns the read `t.name` of the table in variable 90.
+fn local_dot<'gc>(mc: &Mutation<'gc>, name: &str) -> Core<'gc> {
+    prim(Intrinsic::DotRef, vec![var(90), Core::Quote(symbol(mc, name)), Core::Quote(Value::FALSE)])
+}
+
+/// A table that only dots use is never made, so the code calls no intrinsic but the one that takes the values.
+#[test]
+fn a_local_table_that_only_dots_use_is_not_made() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let made = prim(Intrinsic::MakeTableOf, vec![Core::Quote(symbol(mc, "x")), slot(0, false), Core::Quote(symbol(mc, "y")), q(2)]);
+        let written = prim(Intrinsic::DotSet, vec![var(90), Core::Quote(symbol(mc, "y")), Core::Quote(Value::FALSE), slot(1, false)]);
+        let read = prim(Intrinsic::Gcd, vec![local_dot(mc, "x"), local_dot(mc, "y"), local_dot(mc, "absent")]);
+        let (_, compiled) = both(mc, &let_(vec![(90, made)], let_(vec![(91, written)], read)));
+        let compiled = compiled.expect("it compiles");
+        assert_eq!(intrinsics_of(&compiled.bytes), (vec!["gci_gcd".to_string()], vec!["gci_gcd".to_string()]));
+    });
+}

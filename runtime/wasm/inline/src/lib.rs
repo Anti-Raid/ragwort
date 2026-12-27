@@ -18,7 +18,7 @@ use ragwort_wasm_layout::{
     Class, ObjectLayout, ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT,
     CONSTANT_TAG, CURSOR_OFFSET_SHIFT, CURSOR_TAG, CURSOR_TEXT_SHIFT, ERR_NOT_FOUND, EXTERN_COUNTED_BITS, EXTERN_STRING, EXTERN_STRING_HASH,
     FALSE, FALSE_IDS, FIXNUM_MASK, FLAT_CHARS_BITS, FLAT_HASH_SHIFT, FLAT_INTERNED, FLAT_STRING, FLAT_STRING_CHARS, FLAT_UNUSED_SHIFT,
-    FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT,
+    FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
     HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT,
     INLINE_STRING_TAG, KINDS, KIND_CONSTANTS, LENGTH_SHIFT, MARKS_OFFSET, MODULE, OBJECT_TAG, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL,
     RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_PAIRS, SHAPE_THAWED, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE,
@@ -40,6 +40,8 @@ const TRUE: i64 = Value::TRUE.to_bits() as i64;
 const LAST_SPECIAL: i64 = (FLONUM_SPECIAL_STEP * (FLONUM_SPECIALS.len() as u64 - 1)) as i64;
 /// Every integer from the negative of this one up to it is an `f64`.
 const EXACT_INTEGERS: i64 = 1 << f64::MANTISSA_DIGITS;
+/// How many reads and writes of tables with other shapes a site does itself before the runtime fills its cell anew. A power of two.
+const MISSES_KEPT: i32 = 64;
 /// The character U+0000. The code point of a character is in the bits from [`CONSTANT_SHIFT`] up, below [`CHAR_BIT`].
 const CHAR: u64 = CHAR_BIT | CONSTANT_TAG;
 /// The top bits of an inline string's bytes, which are clear in a text of ASCII characters.
@@ -683,7 +685,7 @@ impl FastPaths {
         let (cell, wide) = (params + 1, params + 3);
         let paths = FastPaths { scratch: params, result: params + 2, ..*self };
         let mut locals = vec![(2, ValType::I32), (2, ValType::I64)];
-        if matches!(helper, Helper::KeyedRead | Helper::KeyedWrite) {
+        if matches!(helper, Helper::KeyedRead | Helper::KeyedWrite | Helper::TableRead | Helper::TableWrite | Helper::DotRead | Helper::DotWrite) {
             locals.extend(Search::LOCALS);
         }
         let mut function = Function::new(locals);
@@ -715,19 +717,20 @@ impl FastPaths {
                 code.local_get(2).i32_wrap_i64().local_set(cell);
                 code.block(BlockType::Empty);
                 paths.read_any_table(&mut code, 0, 1, HintCell::Local(cell), wide);
+                paths.read_by_search(&mut code, HintCell::Local(cell), Search::after(params), wide, ERROR_SENTINEL);
                 code.i64_const(BROKEN as i64).return_().end().local_get(paths.result);
             }
             Helper::TableWrite => {
                 code.local_get(3).i32_wrap_i64().local_set(cell);
-                paths.write_shaped_table(&mut code, HintCell::Local(cell), wide);
+                paths.write_shaped_table(&mut code, HintCell::Local(cell), Search::after(params), wide);
             }
             Helper::DotRead => {
                 code.local_get(2).i32_wrap_i64().local_set(cell);
-                paths.read_dot(&mut code, HintCell::Local(cell), wide);
+                paths.read_dot(&mut code, HintCell::Local(cell), Search::after(params), wide);
             }
             Helper::DotWrite => {
                 code.local_get(3).i32_wrap_i64().local_set(cell);
-                paths.write_dot(&mut code, HintCell::Local(cell), wide);
+                paths.write_dot(&mut code, HintCell::Local(cell), Search::after(params), wide);
             }
             Helper::Hinted(import, values) => {
                 let locals: Vec<u32> = (0..values as u32).collect();
@@ -812,7 +815,7 @@ impl FastPaths {
     }
 
     /// Emits the body of [`Helper::DotRead`].
-    fn read_dot(&self, code: &mut InstructionSink<'_>, cell: HintCell, wide: u32) {
+    fn read_dot(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32) {
         let (object, name) = (0, 1);
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.is_object(code, object, STRUCT);
@@ -821,6 +824,7 @@ impl FastPaths {
         self.shaped_value(code, STRUCT, cell, wide, 1);
         code.end().block(BlockType::Empty);
         self.read_any_table(code, object, name, cell, wide);
+        self.read_by_search(code, cell, search, wide, Value::NIL.to_bits() as i64);
         code.br(1).end();
         // Here a branch to 1 ends with the value in `result`. An absent key reads as `#nil`.
         code.local_get(self.result).i64_const(ERROR_SENTINEL).i64_ne().br_if(1);
@@ -829,7 +833,7 @@ impl FastPaths {
     }
 
     /// Emits the body of [`Helper::DotWrite`].
-    fn write_dot(&self, code: &mut InstructionSink<'_>, cell: HintCell, wide: u32) {
+    fn write_dot(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32) {
         let (object, name) = (0, 1);
         code.block(BlockType::Empty);
         self.is_object(code, object, STRUCT);
@@ -837,7 +841,7 @@ impl FastPaths {
         self.leave_unless_type_matches(code, object, name, cell, wide, 0);
         self.write_shaped_value(code, STRUCT, object, cell, wide, 0);
         code.end();
-        self.write_shaped_table(code, cell, wide);
+        self.write_shaped_table(code, cell, search, wide);
     }
 
     /// Branches to `slow` unless the cell knows `name` in the type of the struct `object` or in an ancestor of it. Afterwards the address of the struct's header is
@@ -880,7 +884,7 @@ impl FastPaths {
 
     /// Emits the body of [`Helper::TableWrite`]. It writes to a compact table or a table with a shape that has the key. A key that is
     /// absent changes the table's shape or count, so the runtime adds it.
-    fn write_shaped_table(&self, code: &mut InstructionSink<'_>, cell: HintCell, wide: u32) {
+    fn write_shaped_table(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32) {
         let (table, key) = (0, 1);
         let holder = self.scratch;
         code.block(BlockType::Empty);
@@ -907,7 +911,63 @@ impl FastPaths {
         // The write barrier takes the entries array, which holds the slot, as a reference.
         code.local_get(wide).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(TABLE_ENTRIES.reference_bits() as i64).i64_or().local_set(table);
         self.write_shaped_value(code, TABLE_ENTRIES, table, cell, wide, 0);
-        code.end().i64_const(BROKEN as i64);
+        code.end();
+        self.write_by_search(code, Some(cell), search, wide);
+        code.i64_const(BROKEN as i64);
+    }
+
+    /// Branches to `slow` unless the cell knows the key in local 1 for some shape of this epoch, so that a search may answer in its place.
+    /// It also branches at one miss in [`MISSES_KEPT`], with the cell emptied: the runtime then fills it, and a site that goes on with
+    /// another shape gets a cell for that one.
+    fn leave_unless_searched(&self, code: &mut InstructionSink<'_>, cell: HintCell, slow: u32) {
+        let key = 1;
+        self.cell_key(code, cell);
+        code.local_get(key).i64_ne().br_if(slow);
+        let at = cell.push(code);
+        code.i64_load(self.memarg(at + HINT_CELL_SHAPE)).global_get(self.hint_epoch).i64_load(self.memarg(0)).i64_xor();
+        code.i64_const(i64::from(HINT_EPOCH_SHIFT)).i64_shr_u().i64_const(0).i64_ne().br_if(slow);
+        // The cell of a table has no depth, so the misses are counted there.
+        let at = cell.push(code);
+        cell.push(code);
+        code.i32_load(self.memarg32(at + HINT_CELL_DEPTH)).i32_const(1).i32_add().local_tee(self.scratch);
+        code.i32_store(self.memarg32(at + HINT_CELL_DEPTH));
+        code.local_get(self.scratch).i32_const(MISSES_KEPT - 1).i32_and().i32_eqz().if_(BlockType::Empty);
+        let at = cell.push(code);
+        code.i64_const(BROKEN as i64).i64_store(self.memarg(at + HINT_CELL_KEY));
+        code.br(slow + 1).end();
+    }
+
+    /// Searches the table in local 0 for the key in local 1, if the cell knows another shape, and returns the value, or `absent` if there is
+    /// none. It goes on after its own code if only the runtime can answer. With the error sentinel as `absent` it also sets the last-error
+    /// word.
+    fn read_by_search(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32, absent: i64) {
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.leave_unless_searched(code, cell, 1);
+        self.find_keyed(code, search, wide, None);
+        code.i64_load(self.memarg(0)).local_tee(wide).i64_const(BROKEN as i64).i64_eq().br_if(0);
+        code.local_get(wide).return_().end();
+        if absent == ERROR_SENTINEL {
+            code.global_get(self.last_error).i32_const(ERR_NOT_FOUND).i32_store(self.memarg32(0));
+        }
+        code.i64_const(absent).return_().end();
+    }
+
+    /// Searches the table in local 0 for the key in local 1, writes local 2 as its value and returns `Value::VOID`. It goes on after its own
+    /// code if the key is absent, since the runtime adds it, or if only the runtime can search. With `cell` it searches only if that
+    /// knows another shape.
+    fn write_by_search(&self, code: &mut InstructionSink<'_>, cell: Option<HintCell>, search: Search, wide: u32) {
+        let (table, value) = (0, 2);
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        if let Some(cell) = cell {
+            self.leave_unless_searched(code, cell, 1);
+        }
+        self.find_keyed(code, search, wide, Some(table));
+        code.local_tee(self.scratch).i64_load(self.memarg(0)).i64_const(BROKEN as i64).i64_eq().br_if(0);
+        code.local_get(self.scratch).local_get(value).i64_store(self.memarg(0));
+        code.local_get(search.word).local_get(search.first).i64_add().local_set(wide);
+        self.write_barrier(code, table, Slot::Offset(wide), value, None);
+        code.i64_const(VOID).return_();
+        code.end().end();
     }
 
     /// Stores local 2 as the item at the cell's position of the object `owner` of `layout`, whose header is at `scratch`, applies
@@ -964,15 +1024,8 @@ impl FastPaths {
         code.local_get(wide).i64_const(2 + TABLE_ENTRIES.fields as i64).i64_add().local_set(wide);
         self.write_barrier(code, table, Slot::Offset(wide), value, None);
         code.i64_const(VOID).return_().end();
-        // The runtime adds a key that is absent, so both branches lead to it.
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        self.find_keyed(code, search, wide, Some(table));
-        code.local_tee(self.scratch).i64_load(self.memarg(0)).i64_const(BROKEN as i64).i64_eq().br_if(0);
-        code.local_get(self.scratch).local_get(value).i64_store(self.memarg(0));
-        code.local_get(search.word).local_get(search.first).i64_add().local_set(wide);
-        self.write_barrier(code, table, Slot::Offset(wide), value, None);
-        code.i64_const(VOID).return_();
-        code.end().end().i64_const(BROKEN as i64);
+        self.write_by_search(code, None, search, wide);
+        code.i64_const(BROKEN as i64);
     }
 
     /// Sets the local `into` to a reference to the entries array at word index `array`: the write barrier takes the object that holds the slot.

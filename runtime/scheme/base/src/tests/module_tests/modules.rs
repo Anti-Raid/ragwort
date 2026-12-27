@@ -658,6 +658,23 @@ fn local_table_literals_are_replaced_by_their_keys() {
     assert_eq!(module_in(&mut arena, "run", &[&run]), Ok(Ok("(8 6 (6 #t #f 2 #t #f) 17 7 6)".into())));
 }
 
+/// Dots on a local table literal give the values that dots on a table would give.
+#[test]
+fn dots_on_local_table_literals_agree_with_tables() {
+    let text = "(define pass #f) (set! pass (lambda (t) t)) (define n 0) (define (next) (set! n (+ n 1)) n)
+                (define (refused thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+                (define (reads t) (list t.a t.b t.none))
+                (define (writes i) (let ((o {'a i 'b (next)})) (set! o.a (+ o.a o.b)) (set! o.b (next)) (list o.a o.b o.none (table-ref o 'a) (table-length o))))
+                (define (added) (let ((o {'a 1})) (set! o.b 2) (list o.a o.b (table-length o))))
+                (define (looped) (let ((o {'sum 0})) (let loop ((i 0)) (if (< i 10) (begin (set! o.sum (+ o.sum i)) (loop (+ i 1))) o.sum))))
+                (define (captured) (let ((o {'k 1})) (define (bump) (set! o.k (+ o.k 1)) o.k) (bump) (bump) o.k))
+                (define (frozen) (let ((o (table-freeze! {'a 1}))) (list o.a (refused (lambda () (set! o.a 2))) o.a)))
+                (define (after) (let ((o {'a 1})) (set! o.a 5) (table-ref (pass o) 'a)))
+                (list (let ((t {'a 1 'b 2})) (reads t)) (reads (pass {'a 1 'b 2})) (writes 10) (added) (looped) (captured) (frozen) (after))";
+    let expected = "((1 2 #nil) (1 2 #nil) (11 2 #nil 11 2) (1 2 2) 45 3 (1 immutable 1) 5)";
+    assert_eq!(module_in(&mut arena(), "dots", &[text]), Ok(Ok(expected.into())));
+}
+
 /// A table literal that is passed on before a read, or whose read passes it on, stays a table, so the read sees what the callee
 /// did to it. A frozen literal refuses writes.
 #[test]

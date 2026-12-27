@@ -920,7 +920,8 @@ pub const HINT_CELL_KEY: u32 = std::mem::offset_of!(HintCell, key) as u32;
 pub const HINT_CELL_SHAPE: u32 = std::mem::offset_of!(HintCell, shape) as u32;
 /// Byte offset of a cell's position: the value's item in a shaped object, or the entry in one without a shape.
 pub const HINT_CELL_POSITION: u32 = std::mem::offset_of!(HintCell, position) as u32;
-/// Byte offset of a cell's depth, a `u32`: the number of ancestors of the struct type that the cell knows.
+/// Byte offset of a cell's depth, a `u32`: the number of ancestors of the struct type that the cell knows. In a cell that knows a shape,
+/// compiled code counts there how often the site met another one.
 pub const HINT_CELL_DEPTH: u32 = std::mem::offset_of!(HintCell, depth) as u32;
 /// Shift of the epoch in a cell's shape word, and in the `u64` at `gc_hint_epoch_addr()`. A collection that moves objects or
 /// frees a shape or a symbol changes the epoch.

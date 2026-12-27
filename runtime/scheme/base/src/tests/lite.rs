@@ -1153,3 +1153,27 @@ fn a_dot_reads_and_writes_inherited_fields_in_a_loop() {
     );
     assert_eq!(on_both(&program), "((1 1 1 1) (no-field worked worked no-field) (worked immutable immutable worked) ((1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0)))))))))) (5 6 8))");
 }
+
+/// Events with optional fields: every site meets several shapes, tables that lack the field, and tables that change while it runs.
+#[test]
+fn sites_that_meet_many_shapes_read_and_write_every_table() {
+    let program = "
+        (define (event i)
+          (let ((kind (remainder i 5)))
+            (cond ((= kind 0) {'id i 'text \"a\"})
+                  ((= kind 1) {'text \"a\" 'id i 'reply 1})
+                  ((= kind 2) {'id i 'reply 2 'seen 0})
+                  ((= kind 3) {'author 'ann 'pinned #t 'id i})
+                  (else (let ((t (make-table))) (table-set! t i 'number) (table-set! t 'id i) t)))))
+        (define (reply e) e.reply) (define (seen! e) (set! e.seen (+ 1 (table-ref e 'seen 0))))
+        (define (walk i total replies none)
+          (if (= i 4000)
+              (list total replies none)
+              (let ((e (event i)))
+                (seen! e) (seen! e)
+                (table-set! e 'id (+ (table-ref e 'id) 1))
+                (walk (+ i 1) (+ total (table-ref e 'id) e.seen) (if (nil? (reply e)) replies (+ replies (reply e))) (if (table-ref e 'reply #f) none (+ none 1))))))
+        (walk 0 0 0 0)";
+    // The ids 0 to 3999 plus one each, and two for each event that was seen twice.
+    assert_eq!(on_both(program), format!("({} 2400 2400)", 3999 * 4000 / 2 + 4000 + 8000));
+}
