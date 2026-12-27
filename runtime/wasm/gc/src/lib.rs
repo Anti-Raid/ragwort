@@ -862,8 +862,8 @@ pub fn maybe_collect() -> i32 {
     })
 }
 
-/// Starts an export that runs compiled code with the value arguments `args`. If no other one is running, does the collector's work
-/// that is due, which may move objects. Returns `args`, which moved with it. The export must not collect after this, except through
+/// Starts an export that runs compiled code with the value arguments `args`. Does the collector's work that is due. If no other export
+/// runs code, that may move objects. Returns `args`, which moved with it. The export must not collect after this, except through
 /// the exports that its code calls: nothing keeps the moved arguments for it.
 ///
 /// Fails with [`ERR_OUT_OF_MEMORY`] if live data nearly fills the arena, so that the code does not run from one collection to the
@@ -872,6 +872,10 @@ pub(crate) fn begin_run<const N: usize>(args: [u64; N]) -> Result<[u64; N], i32>
     const { assert!(N <= RUN_ARGS) };
     with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
         if rt.busy() {
+            // A host function may start any number of runs before other code collects.
+            if rt.owes_work() {
+                rt.pace_for_pause()?;
+            }
             return Ok(args);
         }
         rt.stacks.forget_pause_now();

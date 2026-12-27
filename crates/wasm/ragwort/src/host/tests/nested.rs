@@ -52,6 +52,18 @@ fn run_in(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     told(host, ran)
 }
 
+/// `(run-often co f count)`: calls `f` on the coroutine `co` `count` times.
+fn run_often(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
+    let co = host.root_slot(args.at(0)?)?;
+    let count = host.read_integer(args.at(2)?)?;
+    for _ in 0..count {
+        let procedure = host.base_mut().push_slot(args.at(1)?)?;
+        host.run_in_coroutine(&co, 0)?;
+        host.base_mut().pop_to(procedure)?;
+    }
+    Ok(Reply::Value(args.at(2)?))
+}
+
 /// `(resume co value ...)`
 fn resume(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
     let co = host.root_slot(args.at(0)?)?;
@@ -120,6 +132,7 @@ pub fn nested(functions: &mut HostFunctions) {
     // The same through a typed import.
     functions.define("run-new/0", Arity::Exactly(1), stack(run_new));
     functions.define("run-in", Arity::AtLeast(2), stack(run_in));
+    functions.define("run-often", Arity::Exactly(3), stack(run_often));
     functions.define("resume", Arity::AtLeast(1), stack(resume));
     functions.define("resume-error", Arity::Exactly(2), stack(resume_error));
     functions.define("reset", Arity::Exactly(1), stack(reset));
@@ -224,6 +237,13 @@ fn a_running_coroutine_is_refused() {
         (set! co (make-coroutine (lambda () (dynamic-wind void co/yield (lambda () (set! seen (tries co)))))))
         (co/resume co) (co/close co) (equal? seen refused)";
     assert_eq!(loader.shows(&format!("{calls} {source}")), "#t");
+}
+
+/// Each run gives the coroutine new stack memory. Nothing else in the loop allocates, so the runs themselves must bring the collections.
+#[test]
+fn a_function_can_use_one_coroutine_for_any_number_of_runs() {
+    let mut loader = Loader::over(start(2 << 20, &[nested, more]).expect("the runtime starts"));
+    assert_eq!(loader.number("(rg/host run-often (rg/intr make-coroutine (lambda () 1)) (lambda () 2) 20000)"), 20_000);
 }
 
 #[test]
