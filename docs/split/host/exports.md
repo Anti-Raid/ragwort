@@ -119,13 +119,14 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_table_get` | `(table: u64, key: u64) -> u64` | required | Looks up `key` (`ERROR_SENTINEL` + `ERR_NOT_FOUND` if absent). |
 | `gc_table_get_hinted` | `(table: u64, key: u64, cell: u32) -> u64` | optional | Same as `gch_table_get`, and populates a host hint cell at `cell`. |
 | `gch_table_has` | `(table: u64, key: u64) -> i32` | optional | Returns `1` if `key` is in `table`, `0` if absent, or negative error. |
-| `gch_table_set` | `(table: u64, key: u64, val: u64) -> i32` | required | Inserts or updates `(key, val)` (`-ERR_IMMUTABLE` if frozen). |
+| `gch_table_set` | `(table: u64, key: u64, val: u64) -> i32` | required | Inserts or updates `(key, val)` (`-ERR_IMMUTABLE` if the table is frozen or `key` is read-only). |
 | `gc_table_set_hinted` | `(cell: u32) -> u64` | optional | Pops `(table, key, value)` from the stack, performs `table-set!`, updates hint cell `cell`, and returns `#<void>` (`ERR_INVALID_ARG` without popping if `cell` is invalid). |
-| `gch_table_delete` | `(table: u64, key: u64) -> i32` | optional | Removes `key` (`1` if removed, `0` if absent, `-ERR_IMMUTABLE` if frozen). |
+| `gch_table_delete` | `(table: u64, key: u64) -> i32` | optional | Removes `key` (`1` if removed, `0` if absent, `-ERR_IMMUTABLE` if the table is frozen or `key` is read-only). |
 | `gch_table_keys` | `(table: u64) -> u64` | optional | Returns a new vector of all keys in insertion order. |
 | `gch_table_freeze` | `(table: u64) -> i32` | optional | Permanently freezes `table` (read-only). |
 | `gch_shape_from_scratch` | `(count: u32, len: u32) -> u64` | optional | Creates a reusable table `Shape` from `count` packed symbol names in `scratch[..len]` (max 64). |
 | `gch_shaped_table` | `(shape: u64, count: u32) -> u64` | optional | Pops top `count` stack values into a new table of `shape` (deepest first, matching key order). |
+| `gch_shape_freeze_keys` | `(shape: u64, keys: u64) -> u64` | optional | Returns the shape with the same keys in which key `n` is read-only for each bit `n` of `keys` (`ERR_OUT_OF_BOUNDS` for a bit past the last key). Read-only keys of `shape` stay read-only. |
 | `gch_string_len` | `(s: u64) -> i32` | optional | Character (Unicode scalar value) count of string `s`. |
 | `gch_string_byte_len` | `(s: u64) -> i32` | optional | UTF-8 byte length of string `s`. |
 | `gch_flonum` | `(val: f64) -> u64` | required | Encodes an `f64` as a Ragwort flonum (inline or boxed). |

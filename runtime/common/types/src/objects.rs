@@ -180,7 +180,8 @@ pub(crate) struct External {
 ///
 /// In shape mode (`shape != None`): `index` is unused and `pairs` stores one value per shape slot (`Value::BROKEN` if absent).
 ///
-/// `meta` is the table's meta table, or `#f`. `frozen` is 1 for a frozen table without a shape. A frozen table with one has the shape's frozen twin.
+/// `meta` is the table's meta table, or `#f`. A table without a shape has its properties in `props`, and in `locks` one bit for each entry whose key
+/// is read-only. A table with a shape has both in the shape: see [`TableShape`].
 #[derive(Object)]
 pub(crate) struct Table {
     index: Member<TableIndex>,
@@ -189,10 +190,11 @@ pub(crate) struct Table {
     epoch: u64,
     shape: Member<TableShape>,
     meta: Value,
+    locks: Member<TableIndex>,
     #[header(count, mutable)]
     live: u32,
     #[header(bits, mutable)]
-    frozen: u32,
+    props: u32,
 }
 
 /// Compact shaped table storing values inline in `shape` key order (`Value::BROKEN` for absent keys; `live` counts present keys).
@@ -213,7 +215,8 @@ pub(crate) struct TableRecord {
 ///
 /// `frozen` points to an internal frozen twin sharing the same arrays; the twin points back via `thawed` and has no children.
 ///
-/// A meta twin is a shape of records with the meta table `meta`. It shares the arrays of `plain`, which lists it weakly in `metas`.
+/// A twin is a shape of tables with read-only keys, or of records with the meta table `meta`. It shares the arrays of `plain`, which lists it weakly in
+/// `twins`. Bit `n` of `locked` says that the key at position `n` is read-only.
 #[derive(Object)]
 pub(crate) struct TableShape {
     index: Member<TableIndex>,
@@ -228,7 +231,8 @@ pub(crate) struct TableShape {
     thawed: Member<TableShape>,
     meta: Value,
     plain: Member<TableShape>,
-    metas: Member<ShapeChildren>,
+    twins: Member<ShapeChildren>,
+    locked: u64,
 }
 
 /// Weak child-shape list; dead slots remain empty until compacted on resize.

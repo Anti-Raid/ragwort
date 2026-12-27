@@ -226,6 +226,7 @@ exports! {
     fn gch_table_freeze(table: value) -> i32 = crate::collections::table_freeze;
     fn gch_shape_from_scratch(count: u32, len: u32) -> value = crate::collections::shape_from_scratch;
     fn gch_shaped_table(shape: value, count: u32) -> value = crate::collections::shaped_table;
+    fn gch_shape_freeze_keys(shape: value, keys: value) -> value = crate::collections::shape_freeze_keys;
     fn gch_string_len(s: value) -> i32 = crate::collections::string_len;
     fn gch_string_byte_len(s: value) -> i32 = crate::collections::string_byte_len;
 }

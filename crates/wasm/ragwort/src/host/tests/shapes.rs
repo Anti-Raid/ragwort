@@ -307,3 +307,56 @@ fn tables_that_fill_the_memory_fail_and_leave_the_runtime_whole() {
     host.base_mut().call_status(Export::MaybeCollect, &[]).expect("a collection");
     host.push_shaped_table(&few, &[bottom; 16]).expect("room again");
 }
+
+/// Programs read the fields of a table whose host made some of them read-only, and change the others.
+#[test]
+fn a_host_makes_tables_with_read_only_keys() {
+    let mut loader = Loader::scheme(32 << 20);
+    let module = loader.add(
+        "locked",
+        "(require scheme)
+         (provide seen)
+         (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+         (define (seen user)
+           (set! user.name \"grace\")
+           (list user.id user.name (table-frozen? user 'id) (table-frozen? user 'name) (table-frozen? user)
+                 (kind-of (lambda () (set! user.id 8))) (kind-of (lambda () (table-delete! user 'id)))))",
+    );
+    // A table that is made in linear memory, and one that the runtime makes.
+    for count in [2, 20] {
+        let mut host = loader.runtime.host().expect("memory");
+        host.set_fuel(FUEL).expect("a running runtime");
+        let mut keys = vec!["id".to_string(), "name".to_string()];
+        keys.extend(names(count - 2));
+        let plain = shape(&mut host, &keys);
+        let locked = host.freeze_shape_keys(&plain, &[0]).expect("a shape");
+        let again = shape(&mut host, &keys);
+        assert_eq!(shape_word(&host, &plain).bits(), shape_word(&host, &again).bits());
+        assert_ne!(shape_word(&host, &plain).bits(), shape_word(&host, &locked).bits());
+        let value = host.push_integer(7).expect("room");
+        let table = host.push_shaped_table(&locked, &vec![value; count]).expect("room");
+        let procedure = host.push_provided(&module, "seen").expect("the module").expect("the procedure");
+        let main = host.main_coroutine().expect("room");
+        let Ended::Returned(values) = Ended::call(&mut host, &main, procedure, &[table]).expect("the call runs") else { panic!("the call returns") };
+        let values = host.push_root(&values).expect("room");
+        assert_eq!(host.print(values, PrintMode::Write).expect("the value prints"), "((7 \"grace\" #t #f #f immutable immutable))");
+    }
+}
+
+#[test]
+fn read_only_keys_of_a_shape_add_up() {
+    let mut runtime = runtime(4 << 20);
+    let mut host = runtime.host().expect("memory");
+    let plain = shape(&mut host, &names(64));
+    let first = host.freeze_shape_keys(&plain, &[0]).expect("a shape");
+    let both = host.freeze_shape_keys(&first, &[63]).expect("a shape");
+    let same = host.freeze_shape_keys(&plain, &[63, 0, 63]).expect("a shape");
+    assert_eq!(shape_word(&host, &both).bits(), shape_word(&host, &same).bits());
+    let none = host.freeze_shape_keys(&plain, &[]).expect("a shape");
+    assert_eq!(shape_word(&host, &none).bits(), shape_word(&host, &plain).bits());
+    let top = host.base().stack_top();
+    assert_eq!(host.freeze_shape_keys(&plain, &[64]).err(), Some(Fault::OutOfRange));
+    let few = shape(&mut host, &names(2));
+    assert_eq!(host.freeze_shape_keys(&few, &[1, 2]).err(), Some(Fault::OutOfRange));
+    assert_eq!(host.base().stack_top(), top);
+}

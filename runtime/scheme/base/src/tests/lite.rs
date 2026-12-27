@@ -1177,3 +1177,84 @@ fn sites_that_meet_many_shapes_read_and_write_every_table() {
     // The ids 0 to 3999 plus one each, and two for each event that was seen twice.
     assert_eq!(on_both(program), format!("({} 2400 2400)", 3999 * 4000 / 2 + 4000 + 8000));
 }
+
+/// Compiled code allocates a table of up to 16 keys itself, also one that is frozen from the start.
+#[test]
+fn a_table_literal_is_a_whole_table() {
+    let mut fields = String::new();
+    for key in 0..16 {
+        fields.push_str(&format!("'k{key} (list n {key}) "));
+    }
+    let program = format!(
+        "(define (three n) {{'a n 'b (list n) 'c \"x\"}})
+        (define (fixed n) (table-freeze! {{'a n 'b (list n)}}))
+        (define (sixteen n) {{{fields}}}) (define (seventeen n) {{{fields} 'k16 (list n 16)}})
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+        (define (fill n acc) (if (= n 0) acc (fill (- n 1) (cons (list (three n) (fixed n) (sixteen n)) (if (= 0 (remainder n 200)) '() acc)))))
+        (define kept (fill 3000 '()))
+        (define (sum-of row) (+ (table-ref (car row) 'a) (car (table-ref (cadr row) 'b)) (cadr (table-ref (caddr row) 'k15))))
+        (define t (three 1)) (define f (fixed 2))
+        (table-set! t 'd 4) (table-set! t 'a 9) (table-delete! t 'b)
+        (list t f (table-frozen? f) (table-frozen? t) (table-length f) (length kept) (apply + (map sum-of kept))
+              (kind-of (lambda () (table-set! f 'a 1))) (kind-of (lambda () (table-set! f 'z 1))) (kind-of (lambda () (table-delete! f 'a)))
+              (kind-of (lambda () (set! f.a 1))) (table-frozen? (table-copy f)) (equal? f (fixed 2)) (equal? f {{'b (list 2) 'a 2}})
+              (table-length (sixteen 1)) (table-length (seventeen 1)) (table-ref (seventeen 5) 'k16)
+              (let ((c (table-copy f))) (table-set! c 'a 7) (list c.a f.a)))"
+    );
+    let expected = "(#table((a . 9) (c . \"x\") (d . 4)) #table((a . 2) (b . (2))) #t #f 2 200 43200 immutable immutable immutable immutable #f #t #t 16 17 (5 16) (7 2))";
+    assert_eq!(on_both(&program), expected);
+}
+
+/// Every way to write refuses a read-only key and takes the others, whatever kind of table it is and however often a site runs.
+#[test]
+fn read_only_keys_cannot_be_written() {
+    let program = "
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+        (define (fill! t keys) (for-each (lambda (key) (table-set! t key 1)) keys) t)
+        (define (put! t v) (table-set! t 'id v)) (define (dot! t v) (set! t.id v)) (define (any! t key v) (table-set! t key v))
+        (define (other! t v) (table-set! t 'name v) (set! t.name (+ t.name 1)) (any! t 'name (+ (table-ref t 'name) 1)))
+        (define many (let loop ((n 0) (keys '())) (if (= n 80) keys (loop (+ n 1) (cons n keys)))))
+        (define tables (list {'id 1 'name 1} (fill! (make-table) '(id name)) (fill! (make-table 8) '(id name)) (fill! (fill! (make-table) '(name id)) many)
+                             (table-freeze! {'id 1 'name 1} 'id)))
+        (define free (map table-copy tables))
+        (define (writes t n)
+          (let loop ((n n) (refused 0))
+            (if (= n 0) (list refused (table-ref t 'id) t.name)
+              (begin (other! t n)
+                     (loop (- n 1) (+ refused (length (filter (lambda (kind) (eq? kind 'immutable))
+                       (list (kind-of (lambda () (put! t n))) (kind-of (lambda () (dot! t n))) (kind-of (lambda () (any! t 'id n)))
+                             (kind-of (lambda () (table-delete! t 'id))) (kind-of (lambda () (table-clear! t))))))))))))
+        (for-each (lambda (t) (put! t 5) (dot! t 5) (any! t 'id 1)) (cdr (reverse free)))
+        (for-each (lambda (t) (table-freeze! t 'id)) tables)
+        (list (map (lambda (t) (writes t 100)) tables)
+              (map (lambda (t) (list (table-frozen? t) (table-frozen? t 'id) (table-frozen? t 'name) (table-frozen? t 'absent))) tables)
+              (map (lambda (t) (let ((c (table-copy t))) (table-set! c 'new 1) (list (kind-of (lambda () (put! c 2))) (table-frozen? c 'id) c.new))) tables)
+              (kind-of (lambda () (table-freeze! {'a 1} 'b))) (kind-of (lambda () (table-freeze! 5 'b)))
+              (let ((t {'a 1 'b 2 'c 3 'd 4 'e 5})) (table-freeze! t 'a 'b 'c 'd) (map (lambda (key) (table-frozen? t key)) '(a b c d e)))
+              (let ((t (table-freeze! {'a 1 'b 2} 'a))) (table-freeze! t) (list (table-frozen? t) (table-frozen? t 'b) (kind-of (lambda () (table-set! t 'b 1))))))";
+    let written = "(500 1 3)";
+    let state = "(#f #t #f #f)";
+    let copied = "(immutable #t 1)";
+    let expected = format!(
+        "(({written} {written} {written} {written} {written}) ({state} {state} {state} {state} {state}) ({copied} {copied} {copied} {copied} {copied}) \
+         no-field wrong-type (#t #t #t #t #f) (#t #t immutable))"
+    );
+    assert_eq!(on_both(program), expected);
+}
+
+/// The compiler gives a literal its shape with the read-only keys, and replaces a table that stays local by variables. Neither may lose a refusal.
+#[test]
+fn a_literal_with_read_only_keys_refuses_to_change_them() {
+    let program = "
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+        (define (made n) (table-freeze! {'id n 'name \"x\"} 'id))
+        (define (inside n) (let ((t (table-freeze! {'id n 'name 1} 'id))) (table-set! t 'name (+ n 1)) (set! t.name (+ t.name 1)) (+ t.id t.name)))
+        (define (wrong n) (let ((t (table-freeze! {'id n 'name 1} 'id))) (table-set! t 'id 5) t.id))
+        (define (dotted n) (let ((t (table-freeze! {'id n 'name 1} 'id))) (set! t.id 5) t.id))
+        (define a (made 1)) (define b (made 2))
+        (list a (inside 10) (kind-of (lambda () (wrong 1))) (kind-of (lambda () (dotted 1))) (kind-of (lambda () (set! a.id 3)))
+              (begin (set! b.name \"y\") b) (table-frozen? a 'id) (table-frozen? a 'name)
+              (kind-of (lambda () (table-freeze! {'id 1} 'nmae))))";
+    let expected = "(#table((id . 1) (name . \"x\")) 22 immutable immutable immutable #table((id . 2) (name . \"y\")) #t #f no-field)";
+    assert_eq!(on_both(program), expected);
+}

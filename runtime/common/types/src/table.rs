@@ -43,10 +43,18 @@
 //!
 //! A table can have a meta table ([`Table::set_meta`]). A frozen table keeps the one it has, and a copy gets it too.
 //!
-//! - A compact record keeps it in a meta twin of its shape, so records stay small. The twin shares the shape's arrays, and every
+//! - A compact record keeps it in a twin of its shape, so records stay small. The twin shares the shape's arrays, and every
 //!   record of the shape with that meta table shares the twin.
 //! - A shape shares a few twins. A record with a meta table that has no twin moves to a table of its shape with a word for it.
 //! - Any other table has a word for it.
+//!
+//! # Read-only keys
+//!
+//! [`Table::freeze_keys`] makes single keys read-only: their values cannot change, and they cannot be deleted. A copy has the same read-only keys.
+//!
+//! - A table with a shape gets a twin of the shape that knows the read-only keys. An inline cache of a write only remembers a key that a write
+//!   has changed, so it needs no check.
+//! - A table without a shape has a bitmap with a bit for each entry.
 //!
 //! Shape keys must compare by value (strings, symbols, numbers, characters, booleans, or
 //! value-compared external refs); identity-hashed keys cannot be shaped because GC evacuation
@@ -81,8 +89,12 @@ pub const SHAPE_KEYS: usize = 64;
 const CHILDREN: usize = 2;
 /// Maximum child-list length scanned linearly before adding a hash index.
 const CHILD_SCAN: usize = 8;
-/// The number of meta twins a plain shape lists, and so shares.
-const META_TWINS: usize = 4;
+/// The number of twins a plain shape lists, and so shares.
+const TWINS: usize = 8;
+/// Property of a table without a shape: nothing can change.
+const FROZEN: u32 = 1;
+/// Property of a table without a shape: at least one key is read-only.
+const LOCKED: u32 = 1 << 1;
 /// Minimum value-array capacity for a shaped table.
 const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
@@ -103,7 +115,7 @@ pub(crate) const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Error returned by a failed table operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TableError {
-    /// The table is frozen.
+    /// The table is frozen, or the key is read-only.
     Immutable,
     Arena(Error),
 }
@@ -221,8 +233,8 @@ impl<'gc> Shape<'gc> {
 
     /// Returns whether this shape is an internal frozen twin (see [`Table::freeze`]).
     ///
-    /// Twins are never exposed outside this module (public accessors unwrap via `thawed`),
-    /// so inline-cached writes comparing against an exposed shape always miss on frozen tables.
+    /// The accessors of [`Table`] unwrap twins via `thawed`, so inline-cached writes comparing against an exposed shape always miss on
+    /// frozen tables. Only the compiler gets a twin, from [`Shape::frozen`], to make tables that are frozen from the start.
     fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
         self.0.thawed(mc).is_some()
     }
@@ -232,14 +244,14 @@ impl<'gc> Shape<'gc> {
         self.0.thawed(mc).map_or(self, Self)
     }
 
-    /// Returns the shape without a frozen twin or a meta twin: the one that has children.
+    /// Returns the shape that `self` is a twin of, or `self`: the one that has children.
     fn plain(self, mc: &Mutation<'gc>) -> Self {
         let thawed = self.thawed(mc);
         thawed.0.plain(mc).map_or(thawed, Self)
     }
 
     /// Returns whether a weak reference that a collection counts in [`crate::gc::Arena::hint_changes`] holds `self` or a
-    /// shape that keeps `self` alive: a frozen twin through its shape, a meta twin through its plain shape's list, and a plain
+    /// shape that keeps `self` alive: a frozen twin through its shape, any other twin through its plain shape's list, and a plain
     /// shape through its parent's list of children, up to the arena's root shape. A shape that its parent does not list is
     /// not held.
     fn is_held(self, mc: &Mutation<'gc>) -> Result<bool, Error> {
@@ -251,8 +263,8 @@ impl<'gc> Shape<'gc> {
             shape = Self(thawed);
         }
         if let Some(plain) = shape.0.plain(mc) {
-            let Some(metas) = plain.metas(mc) else { return Ok(false) };
-            let slots = metas.items(mc);
+            let Some(twins) = plain.twins(mc) else { return Ok(false) };
+            let slots = twins.items(mc);
             let mut listed = false;
             for slot in 0..slots.len() {
                 if slots.get(slot) == Some(shape.0) {
@@ -282,28 +294,54 @@ impl<'gc> Shape<'gc> {
         self.thawed(mc).0.meta(mc)
     }
 
-    /// Returns the meta twin of the plain shape of `self` for `meta`, or the plain shape if `meta` is `#f`. The plain shape lists
-    /// its twins weakly in [`META_TWINS`] slots. Returns `None` if they all hold twins for other meta tables, so a meta table made
+    /// Returns the bits of the read-only keys: bit `n` is for the key at position `n`.
+    #[inline]
+    pub fn locked(self, mc: &Mutation<'gc>) -> u64 {
+        self.0.locked(mc)
+    }
+
+    /// Returns whether the key at `position` is read-only.
+    pub fn is_locked(self, mc: &Mutation<'gc>, position: usize) -> bool {
+        position < SHAPE_KEYS && self.locked(mc) >> position & 1 != 0
+    }
+
+    /// Returns whether a table of this shape refuses some writes to keys that it has.
+    #[inline]
+    fn is_guarded(self, mc: &Mutation<'gc>) -> bool {
+        self.is_frozen(mc) || self.locked(mc) != 0
+    }
+
+    /// Returns the shape of tables without a meta table of their own whose read-only keys are those of `locked`. If the plain shape lists other
+    /// twins only, it makes one that is not shared.
+    pub fn with_locked(self, mc: &Mutation<'gc>, locked: u64) -> Result<Self, OutOfMemory> {
+        match self.with_twin(mc, Value::FALSE, locked)? {
+            Some(twin) => Ok(twin),
+            None => self.plain(mc).new_twin(mc, Value::FALSE, locked),
+        }
+    }
+
+    /// Returns the twin of the plain shape of `self` for `meta` and `locked`, or the plain shape if `meta` is `#f` and no key is
+    /// read-only. The plain shape lists its twins weakly in [`TWINS`] slots. Returns `None` if they all hold other twins, so a meta table made
     /// for each record never makes a shape for each record.
-    fn with_meta(self, mc: &Mutation<'gc>, meta: Value<'gc>) -> Result<Option<Self>, OutOfMemory> {
+    fn with_twin(self, mc: &Mutation<'gc>, meta: Value<'gc>, locked: u64) -> Result<Option<Self>, OutOfMemory> {
         let plain = self.plain(mc);
-        if meta == Value::FALSE {
+        if meta == Value::FALSE && locked == 0 {
             return Ok(Some(plain));
         }
         let shape = plain.0;
-        let metas = match shape.metas(mc) {
-            Some(metas) => metas,
+        let twins = match shape.twins(mc) {
+            Some(twins) => twins,
             None => {
-                let metas = objects::ShapeChildren::new(mc, META_TWINS, None)?;
-                shape.set_metas(mc, Some(metas));
-                metas
+                let twins = objects::ShapeChildren::new(mc, TWINS, None)?;
+                shape.set_twins(mc, Some(twins));
+                twins
             }
         };
-        let slots = metas.items(mc);
+        let slots = twins.items(mc);
         let mut free = None;
         for slot in 0..slots.len() {
             match slots.get(slot) {
-                Some(twin) if twin.meta(mc) == meta => return Ok(Some(Self(twin))),
+                Some(twin) if twin.meta(mc) == meta && twin.locked(mc) == locked => return Ok(Some(Self(twin))),
                 Some(_) => {}
                 None => {
                     if free.is_none() {
@@ -313,9 +351,15 @@ impl<'gc> Shape<'gc> {
             }
         }
         let Some(slot) = free else { return Ok(None) };
-        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, None, meta, Some(shape), None)?;
-        slots.set(mc, slot, Some(twin));
-        Ok(Some(Self(twin)))
+        let twin = plain.new_twin(mc, meta, locked)?;
+        slots.set(mc, slot, Some(twin.0));
+        Ok(Some(twin))
+    }
+
+    /// Makes a twin of the plain shape `self`, which does not list it.
+    fn new_twin(self, mc: &Mutation<'gc>, meta: Value<'gc>, locked: u64) -> Result<Self, OutOfMemory> {
+        let shape = self.0;
+        Ok(Self(objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, None, meta, Some(shape), None, locked)?))
     }
 
     /// Returns whether `self` is the frozen twin of `shape` (out-of-line slow path for frozen reads).
@@ -325,7 +369,7 @@ impl<'gc> Shape<'gc> {
     }
 
     /// Returns (or lazily creates) the frozen twin of `self`, sharing its key and index arrays.
-    fn frozen(self, mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
+    pub fn frozen(self, mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
         if self.is_frozen(mc) {
             return Ok(self);
         }
@@ -333,7 +377,7 @@ impl<'gc> Shape<'gc> {
             return Ok(Self(twin));
         }
         let shape = self.0;
-        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape), Value::FALSE, None, None)?;
+        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape), Value::FALSE, None, None, shape.locked(mc))?;
         shape.set_frozen(mc, Some(twin));
         Ok(Self(twin))
     }
@@ -466,7 +510,7 @@ impl<'gc> Shape<'gc> {
     fn extended(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Self, Error> {
         let count = self.len(mc);
         let (index, pairs) = self.arrays_with(mc, key, hash_of_key)?;
-        Ok(Self(objects::TableShape::new(mc, index, pairs, count as u64 + 1, Some(self.0), key, None, None, 0, None, None, Value::FALSE, None, None)?))
+        Ok(Self(objects::TableShape::new(mc, index, pairs, count as u64 + 1, Some(self.0), key, None, None, 0, None, None, Value::FALSE, None, None, 0)?))
     }
 
     /// Returns shared or freshly copied `(index, pairs)` arrays containing `self`'s keys plus `key`.
@@ -706,6 +750,55 @@ impl<'gc> Table<'gc> {
         }
     }
 
+    /// Makes each of `keys` read-only for good. Returns `false`, and changes nothing, if the table lacks one of them.
+    pub fn freeze_keys(self, mc: &Mutation<'gc>, keys: &[Value<'gc>]) -> Result<bool, Error> {
+        for &key in keys {
+            if !self.has(mc, key)? {
+                return Ok(false);
+            }
+        }
+        if self.is_frozen(mc) {
+            return Ok(true);
+        }
+        let (table, shape) = match self.0 {
+            Kept::Inside(table) => (Some(table), table.0.shape(mc)),
+            Kept::Record(record) => (record.own(mc), record.shape(mc).map(|shape| shape.0)),
+        };
+        if let Some(shape) = shape.map(Shape) {
+            let mut locked = shape.locked(mc);
+            for &key in keys {
+                if let Some(position) = shape.position(mc, key)? {
+                    locked |= 1 << position;
+                }
+            }
+            match (self.0, table) {
+                (_, Some(table)) => table.0.set_shape(mc, Some(shape.with_locked(mc, locked)?.0)),
+                (Kept::Record(record), None) => record.lock(mc, shape, locked)?,
+                (Kept::Inside(_), None) => {}
+            }
+        } else if let Some(table) = table {
+            for &key in keys {
+                if let Some((place, _)) = table.find(mc, key)? {
+                    table.lock_entry(mc, place.position)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns whether `key` is in the table and its value cannot change: the table is frozen, or the key is read-only.
+    pub fn is_key_frozen(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, Error> {
+        let Some((place, _)) = self.find(mc, key)? else { return Ok(false) };
+        if self.is_frozen(mc) {
+            return Ok(true);
+        }
+        Ok(match (place.shape, self.0) {
+            (Some(shape), _) => shape.is_locked(mc, place.position),
+            (None, Kept::Inside(table)) => table.is_entry_locked(mc, place.position),
+            (None, Kept::Record(record)) => record.own(mc).is_some_and(|own| own.is_entry_locked(mc, place.position)),
+        })
+    }
+
     /// Returns the table's meta table, or `#f` if it has none.
     pub fn meta(self, mc: &Mutation<'gc>) -> Value<'gc> {
         match self.0 {
@@ -734,16 +827,22 @@ impl<'gc> Table<'gc> {
         Ok(())
     }
 
-    /// Returns [`TableError::Immutable`] if this table is frozen.
-    fn thawed(self, mc: &Mutation<'gc>) -> Result<(), TableError> {
-        let frozen = match self.0 {
-            Kept::Inside(table) => table.is_frozen(mc),
-            Kept::Record(table) => table.is_frozen(mc),
-        };
-        if frozen {
+    /// Returns [`TableError::Immutable`] if the table is frozen, or if `key` is read-only in it. A table without either costs no search.
+    #[inline(always)]
+    fn check_writable(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<(), TableError> {
+        if self.is_guarded(mc) && (self.is_frozen(mc) || self.is_key_frozen(mc, key)?) {
             Err(TableError::Immutable)
         } else {
             Ok(())
+        }
+    }
+
+    /// Returns whether the table is frozen or has a read-only key.
+    #[inline(always)]
+    fn is_guarded(self, mc: &Mutation<'gc>) -> bool {
+        match self.0 {
+            Kept::Inside(table) => table.is_guarded(mc),
+            Kept::Record(table) => table.is_guarded(mc),
         }
     }
 
@@ -768,7 +867,7 @@ impl<'gc> Table<'gc> {
     /// Like [`Table::set`], returning the entry's [`Place`].
     #[inline(always)]
     pub fn set_finding(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, TableError> {
-        self.thawed(mc)?;
+        self.check_writable(mc, key)?;
         let key = stored(mc, key)?;
         match self.0 {
             Kept::Inside(table) => Ok(table.set(mc, key, value)?),
@@ -780,7 +879,7 @@ impl<'gc> Table<'gc> {
     /// name so shaped tables keep their shape. Falls back to unshaped mode on [`ShapeError`].
     /// See [`Shape::child`].
     pub fn set_field(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, TableError> {
-        self.thawed(mc)?;
+        self.check_writable(mc, key)?;
         let key = stored(mc, key)?;
         match self.0 {
             Kept::Inside(table) => Ok(table.set_field(mc, key, value)?),
@@ -790,15 +889,18 @@ impl<'gc> Table<'gc> {
 
     /// Removes the entry of `key`. Returns whether the table had one.
     pub fn delete(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, TableError> {
-        self.thawed(mc)?;
+        self.check_writable(mc, key)?;
         match self.0 {
             Kept::Inside(table) => Ok(table.delete(mc, key)?),
             Kept::Record(table) => Ok(table.delete(mc, key)?),
         }
     }
 
+    /// Removes every entry. A table with a read-only key refuses, as a frozen one does.
     pub fn clear(self, mc: &Mutation<'gc>) -> Result<(), TableError> {
-        self.thawed(mc)?;
+        if self.is_guarded(mc) {
+            return Err(TableError::Immutable);
+        }
         match self.0 {
             Kept::Inside(table) => {
                 table.clear(mc);
@@ -808,7 +910,7 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns a shallow mutable arena copy of this table preserving entry order, shape and meta table.
+    /// Returns a shallow arena copy of this table that is not frozen, with the same entry order, shape, read-only keys and meta table.
     ///
     /// A shaped copy uses a compact record (like [`Tables::shaped`]).
     pub fn copy(self, mc: &Mutation<'gc>) -> Result<Self, Error> {
@@ -825,9 +927,22 @@ impl<'gc> Table<'gc> {
         }
         let copy = tables.inside(self.len(mc))?;
         for (key, value) in self.entries(mc) {
-            copy.set(mc, key, value)?;
+            let place = copy.set(mc, key, value)?;
+            if self.is_guarded(mc) && self.is_entry_locked(mc, key)? {
+                copy.lock_entry(mc, place.position)?;
+            }
         }
         Ok(Self(Kept::Inside(copy)))
+    }
+
+    /// Returns whether `key` is read-only in this table without a shape, whether the table is frozen or not.
+    fn is_entry_locked(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<bool, Error> {
+        let table = match self.0 {
+            Kept::Inside(table) => Some(table),
+            Kept::Record(record) => record.own(mc),
+        };
+        let Some(table) = table else { return Ok(false) };
+        Ok(table.find(mc, key)?.is_some_and(|(place, _)| table.is_entry_locked(mc, place.position)))
     }
 
     /// Returns an iterator over entries in insertion order.
@@ -868,7 +983,61 @@ impl<'gc> Inside<'gc> {
     fn is_frozen(self, mc: &Mutation<'gc>) -> bool {
         match self.0.shape(mc) {
             Some(shape) => Shape(shape).is_frozen(mc),
-            None => self.0.frozen(mc) != 0,
+            None => self.0.props(mc) & FROZEN != 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_guarded(self, mc: &Mutation<'gc>) -> bool {
+        match self.0.shape(mc) {
+            Some(shape) => Shape(shape).is_guarded(mc),
+            None => self.0.props(mc) != 0,
+        }
+    }
+
+    /// Returns whether the key of entry `entry` is read-only in this table without a shape.
+    fn is_entry_locked(self, mc: &Mutation<'gc>, entry: usize) -> bool {
+        let Some(bits) = self.0.locks(mc).map(|locks| locks.items(mc)) else { return false };
+        entry / 64 < bits.len() && bits.get(entry / 64) >> (entry % 64) & 1 != 0
+    }
+
+    /// Makes the key of entry `entry` read-only in this table without a shape.
+    fn lock_entry(self, mc: &Mutation<'gc>, entry: usize) -> Result<(), Error> {
+        let old = self.0.locks(mc).map(|locks| locks.items(mc));
+        let bits = match old {
+            Some(bits) if entry / 64 < bits.len() => bits,
+            _ => {
+                let held = old.map_or(0, |bits| bits.len());
+                let grown = objects::TableIndex::new(mc, (entry / 64 + 1).max(2 * held), 0)?;
+                let bits = grown.items(mc);
+                if let Some(old) = old {
+                    for word in 0..held {
+                        bits.set(mc, word, old.get(word));
+                    }
+                }
+                self.0.set_locks(mc, Some(grown));
+                bits
+            }
+        };
+        bits.set(mc, entry / 64, bits.get(entry / 64) | 1 << (entry % 64));
+        self.0.set_props(mc, self.0.props(mc) | LOCKED);
+        Ok(())
+    }
+
+    /// Gives the bits of the read-only keys the numbers that the first `used` entries of `entries` get when the removed ones among them are dropped.
+    /// A read-only key is never removed, so a bit only moves down.
+    fn renumber_locks(self, mc: &Mutation<'gc>, entries: Slots<'gc>, used: usize) {
+        let Some(bits) = self.0.locks(mc).map(|locks| locks.items(mc)) else { return };
+        let mut kept = 0;
+        for entry in 0..used.min(64 * bits.len()) {
+            if entries.get(2 * entry) == Value::BROKEN {
+                continue;
+            }
+            if self.is_entry_locked(mc, entry) {
+                bits.set(mc, entry / 64, bits.get(entry / 64) & !(1 << (entry % 64)));
+                bits.set(mc, kept / 64, bits.get(kept / 64) | 1 << (kept % 64));
+            }
+            kept += 1;
         }
     }
 
@@ -885,7 +1054,7 @@ impl<'gc> Inside<'gc> {
     fn freeze(self, mc: &Mutation<'gc>) -> Result<(), OutOfMemory> {
         match self.0.shape(mc) {
             Some(shape) => self.0.set_shape(mc, Some(Shape(shape).frozen(mc)?.0)),
-            None => self.0.set_frozen(mc, 1),
+            None => self.0.set_props(mc, self.0.props(mc) | FROZEN),
         }
         Ok(())
     }
@@ -1000,12 +1169,12 @@ impl<'gc> Inside<'gc> {
     fn set_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, value: Value<'gc>) -> bool {
         if let Some(shape) = self.0.shape(mc) {
             let shape = Shape(shape);
-            return shape.key(mc, position) == Some(key) && !shape.is_frozen(mc) && self.replace(mc, position, value);
+            return shape.key(mc, position) == Some(key) && !shape.is_guarded(mc) && self.replace(mc, position, value);
         }
         let Some(entries) = self.0.pairs(mc).map(|pairs| pairs.items(mc)) else { return false };
         let Some(place) = position.checked_mul(2).filter(|&place| place < entries.len() && entries.get(place) == key) else { return false };
-        // Check frozen flag only after confirming a key match to keep misses cheap.
-        if self.0.frozen(mc) != 0 {
+        // Check the properties only after confirming a key match to keep misses cheap.
+        if self.0.props(mc) != 0 {
             return false;
         }
         entries.set(mc, place + 1, value);
@@ -1027,11 +1196,11 @@ impl<'gc> Inside<'gc> {
     #[inline(never)]
     fn set_extending(self, mc: &Mutation<'gc>, own: Shape<'gc>, key: Value<'gc>, position: usize, shape: Value<'gc>, value: Value<'gc>) -> bool {
         // Frozen twins never match a caller's remembered shape, so frozen tables always land here.
-        if own.is_frozen(mc) {
+        if own.is_guarded(mc) {
             return false;
         }
         // If `shape` is `own`'s child for `key`, transition directly; OOM falls back to the caller's slow path.
-        // A meta twin is a shape of records only, so a table never moves to one.
+        // A twin is for records only, or has read-only keys, which the table lacks, so the table never moves to one here.
         if let Some(hinted) = Shape::of(shape)
             && hinted.0.plain(mc).is_none()
             && hinted.parent(mc) == Some(own)
@@ -1150,8 +1319,9 @@ impl<'gc> Inside<'gc> {
         if !field && Symbol::of(key).is_none() {
             return Ok(None);
         }
-        let child = match shape.child_absent(mc, key, &hashed) {
-            Ok(child) => child,
+        let child = match shape.plain(mc).child_absent(mc, key, &hashed) {
+            Ok(child) if shape.locked(mc) == 0 => child,
+            Ok(child) => child.with_locked(mc, shape.locked(mc))?,
             Err(ShapeError::Arena(error)) => return Err(error),
             Err(ShapeError::Duplicate(_) | ShapeError::Identity(_) | ShapeError::TooMany(_)) => return Ok(None),
         };
@@ -1188,6 +1358,20 @@ impl<'gc> Inside<'gc> {
     #[inline(never)]
     fn leave_shape(self, mc: &Mutation<'gc>) -> Result<(), Error> {
         let fresh = arrays(mc, self.0.live(mc) as usize + 1)?;
+        if let Some(shape) = self.0.shape(mc).map(Shape)
+            && shape.locked(mc) != 0
+        {
+            // A read-only key is never removed. The keys before it can be, so its entry gets a lower number than its position.
+            let mut kept = 0;
+            for position in 0..shape.len(mc) {
+                if shape.is_locked(mc, position) {
+                    self.lock_entry(mc, kept)?;
+                }
+                if self.value_at(mc, position).is_some() {
+                    kept += 1;
+                }
+            }
+        }
         let mut kept = 0;
         for (key, value) in self.entries(mc) {
             fresh.parts.entries.set(mc, 2 * kept, key);
@@ -1355,6 +1539,9 @@ impl<'gc> Inside<'gc> {
                 kept += 1;
             }
         }
+        if let Some(old) = self.parts(mc) {
+            self.renumber_locks(mc, old.entries, used);
+        }
         self.0.set_index(mc, Some(fresh.index));
         self.0.set_pairs(mc, Some(fresh.entries));
         self.0.set_used(mc, kept as u64);
@@ -1367,6 +1554,7 @@ impl<'gc> Inside<'gc> {
     /// Moves the entries of `parts` to its front and relinks them, without allocation. See [`Inside::rebuild`].
     fn compact(self, mc: &Mutation<'gc>, parts: Parts<'gc>) -> Result<Parts<'gc>, Error> {
         let used = self.0.used(mc) as usize;
+        self.renumber_locks(mc, parts.entries, used);
         let mut kept = 0;
         for entry in 0..used {
             let key = parts.entries.get(2 * entry);
@@ -1520,6 +1708,26 @@ impl<'gc> Record<'gc> {
         self.own(mc).is_some_and(|own| own.is_frozen(mc))
     }
 
+    #[inline(always)]
+    fn is_guarded(self, mc: &Mutation<'gc>) -> bool {
+        match self.0.shape(mc) {
+            Some(shape) => Shape(shape).is_guarded(mc),
+            None => self.own(mc).is_some_and(|own| own.is_guarded(mc)),
+        }
+    }
+
+    /// Makes the keys of `locked` read-only in this record of `shape`, which has not grown.
+    fn lock(self, mc: &Mutation<'gc>, shape: Shape<'gc>, locked: u64) -> Result<(), Error> {
+        match shape.with_twin(mc, shape.meta(mc), locked)? {
+            Some(twin) => self.0.set_shape(mc, Some(twin.0)),
+            None => {
+                let table = self.keep_shape(mc, shape)?;
+                table.0.set_shape(mc, Some(shape.with_locked(mc, locked)?.0));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the meta table: the one of the shape, or of the table the record grew into.
     fn meta(self, mc: &Mutation<'gc>) -> Value<'gc> {
         match (self.0.shape(mc), self.own(mc)) {
@@ -1529,11 +1737,11 @@ impl<'gc> Record<'gc> {
         }
     }
 
-    /// Sets the meta table by moving the record to a meta twin of its shape. Without a free twin, the record moves to a table
-    /// of the plain shape, which keeps the meta table in a word of its own.
+    /// Sets the meta table by moving the record to a twin of its shape. Without a free twin, the record moves to a table that keeps the meta table
+    /// in a word of its own.
     fn set_meta(self, mc: &Mutation<'gc>, meta: Value<'gc>) -> Result<(), Error> {
         match (self.0.shape(mc), self.own(mc)) {
-            (Some(shape), _) => match Shape(shape).with_meta(mc, meta)? {
+            (Some(shape), _) => match Shape(shape).with_twin(mc, meta, Shape(shape).locked(mc))? {
                 Some(twin) => self.0.set_shape(mc, Some(twin.0)),
                 None => self.keep_shape(mc, Shape(shape))?.0.set_meta(mc, meta),
             },
@@ -1648,7 +1856,7 @@ impl<'gc> Record<'gc> {
         self.grow(mc)?.set(mc, key, value)
     }
 
-    /// Moves the record to an [`Inside`] table of the plain shape of `shape`, the record's shape, with room for one more key.
+    /// Moves the record to an [`Inside`] table with the keys and the read-only keys of `shape`, the record's shape, and with room for one more key.
     fn keep_shape(self, mc: &Mutation<'gc>, shape: Shape<'gc>) -> Result<Inside<'gc>, Error> {
         let table = Tables::new(mc).inside(0)?;
         let count = shape.len(mc);
@@ -1658,7 +1866,7 @@ impl<'gc> Record<'gc> {
             values.set(mc, position, held.get(position));
         }
         // The meta table moves to the table's own word in `move_to`.
-        table.0.set_shape(mc, Some(shape.plain(mc).0));
+        table.0.set_shape(mc, Some(shape.with_locked(mc, shape.locked(mc))?.0));
         table.0.set_live(mc, self.0.live(mc));
         self.move_to(mc, table);
         Ok(table)
@@ -1667,7 +1875,7 @@ impl<'gc> Record<'gc> {
     #[inline(never)]
     fn set_at(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize, value: Value<'gc>) -> bool {
         match self.0.shape(mc) {
-            Some(shape) if Shape(shape).key(mc, position) == Some(key) => !Shape(shape).is_frozen(mc) && self.replace(mc, position, value),
+            Some(shape) if Shape(shape).key(mc, position) == Some(key) => !Shape(shape).is_guarded(mc) && self.replace(mc, position, value),
             Some(_) => false,
             None => self.own(mc).is_some_and(|own| own.set_at(mc, key, position, value)),
         }
@@ -1750,8 +1958,16 @@ impl<'gc> Record<'gc> {
     #[inline(never)]
     fn grow(self, mc: &Mutation<'gc>) -> Result<Inside<'gc>, Error> {
         let table = Tables::new(mc).inside(self.0.live(mc) as usize + 1)?;
-        for (key, value) in self.entries(mc) {
-            table.set(mc, key, value)?;
+        let shape = self.0.shape(mc).map(Shape);
+        for position in 0..self.0.items(mc).len() {
+            if let (Some(shape), Some(value)) = (shape, self.value_at(mc, position))
+                && let Some(key) = shape.key(mc, position)
+            {
+                let place = table.set(mc, key, value)?;
+                if shape.is_locked(mc, position) {
+                    table.lock_entry(mc, place.position)?;
+                }
+            }
         }
         self.move_to(mc, table);
         Ok(table)
@@ -1822,7 +2038,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         if let Some(root) = symbols.shapes(mc) {
             return Ok(Shape(root));
         }
-        let root = objects::TableShape::new(mc, None, None, 0, None, Value::BROKEN, None, None, 0, None, None, Value::FALSE, None, None)?;
+        let root = objects::TableShape::new(mc, None, None, 0, None, Value::BROKEN, None, None, 0, None, None, Value::FALSE, None, None, 0)?;
         symbols.set_shapes(mc, root);
         Ok(Shape(root))
     }
@@ -1852,7 +2068,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     /// Returns an empty table without a shape, with room for `entries` entries.
     fn inside(&self, entries: usize) -> Result<Inside<'gc>, Error> {
         let mc = self.mc;
-        let table = objects::Table::new(mc, None, None, 0, STILL, None, Value::FALSE, 0, 0)?;
+        let table = objects::Table::new(mc, None, None, 0, STILL, None, Value::FALSE, None, 0, 0)?;
         if entries > 0 {
             let fresh = arrays(mc, entries)?;
             table.set_index(mc, Some(fresh.index));

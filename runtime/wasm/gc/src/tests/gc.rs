@@ -1256,3 +1256,17 @@ fn pages_full_of_garbage_make_room_for_a_large_string() {
     }
     gch_reset();
 }
+
+/// The export for hosts takes one bit for each key, and refuses a bit without a key.
+#[test]
+fn a_shape_is_made_with_read_only_keys() {
+    assert_eq!(gch_init(4 << 20, 2), OK);
+    let shape = shape_of(&[fix(1), fix(2)]);
+    let locked = gch_shape_freeze_keys(shape, 0b10);
+    assert_ne!((locked, locked), (ERROR_SENTINEL, shape));
+    let table = shaped_table(locked, &[fix(5); 2]);
+    assert_eq!((gch_table_set(table, fix(1), fix(6)), gch_table_set(table, fix(2), fix(6))), (OK, -ERR_IMMUTABLE));
+    assert_eq!((gch_table_delete(table, fix(2)), gch_table_get(table, fix(2))), (-ERR_IMMUTABLE, fix(5)));
+    assert_eq!((gch_shape_freeze_keys(shape, 0b100), crate::last_error()), (ERROR_SENTINEL, ERR_OUT_OF_BOUNDS as u32));
+    assert_eq!((gch_shape_freeze_keys(fix(1), 1), crate::last_error()), (ERROR_SENTINEL, ERR_TYPE as u32));
+}

@@ -283,7 +283,7 @@ impl Pipeline<'_> {
         }
         Self::admit(mc, l2.bytes(), l2.sizes())?;
         ir::l3::scope_sized(l2.sizes(), move |mut l3| {
-            let (root, assigned) = l3.lower(&l2, root);
+            let (root, assigned) = l3.lower(mc, &l2, root);
             drop(l2);
             #[cfg(debug_assertions)]
             l3.check(root);

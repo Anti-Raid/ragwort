@@ -779,7 +779,7 @@ fn a_copy_keeps_the_entries_and_the_shape() {
 }
 
 /// A table of a shape with a meta table has a meta twin of the shape, which every table of the shape with that meta table shares.
-/// Only [`META_TWINS`] twins are shared; past them, a table keeps its shape and the meta table in a word of its own.
+/// Only [`TWINS`] twins are shared; past them, a table keeps its shape and the meta table in a word of its own.
 #[test]
 fn tables_of_a_shape_with_one_meta_table_share_a_shape() {
     arena().mutate(|mc| {
@@ -815,14 +815,14 @@ fn tables_of_a_shape_with_one_meta_table_share_a_shape() {
         assert_ne!(grown.shape(mc), Some(twin));
         // Past the shared twins, each table keeps the plain shape.
         let mut made = Vec::new();
-        for number in 0..META_TWINS + 2 {
+        for number in 0..TWINS + 2 {
             let table = shaped(mc, shape, &[Some(number as i64), None]);
             let meta = tables.make().unwrap();
             table.set_meta(mc, Some(meta)).unwrap();
             made.push((table, meta));
         }
-        let (last, last_meta) = made[META_TWINS + 1];
-        assert_eq!((last.shape(mc), last.meta(mc), last.get_hinted(mc, x, 0, shape.value(mc))), (Some(shape), last_meta.value(mc), Some(fix((META_TWINS + 1) as i64))));
+        let (last, last_meta) = made[TWINS + 1];
+        assert_eq!((last.shape(mc), last.meta(mc), last.get_hinted(mc, x, 0, shape.value(mc))), (Some(shape), last_meta.value(mc), Some(fix((TWINS + 1) as i64))));
     });
 }
 
@@ -1187,8 +1187,8 @@ fn an_absent_key_is_remembered_only_for_a_shape() {
 #[test]
 fn the_counts_of_a_table_are_in_its_header() {
     use crate::layout::ObjectLayout;
-    // With the header, 56 bytes for a table and 24 for a record without its items.
-    assert_eq!((ObjectLayout::of::<objects::Table>().fields, ObjectLayout::of::<objects::TableRecord>().fields), (6, 2));
+    // With the header, 64 bytes for a table and 24 for a record without its items.
+    assert_eq!((ObjectLayout::of::<objects::Table>().fields, ObjectLayout::of::<objects::TableRecord>().fields), (7, 2));
     let mut arena = arena();
     arena.mutate(|mc| {
         let names: Vec<String> = (0..SHAPE_KEYS).map(|number| format!("key{number}")).collect();
@@ -1381,4 +1381,149 @@ fn a_long_search_costs_work() {
         assert!(table.get(mc, keys[79]).is_err());
         mc.end_work(outer);
     });
+}
+
+/// Every kind of table refuses to change a read-only key, and changes the others.
+#[test]
+fn a_read_only_key_cannot_change() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let (id, name, other) = (symbol(mc, "id"), symbol(mc, "name"), symbol(mc, "other"));
+        let record = shaped(mc, tables.shape(&[id, name]).unwrap(), &[Some(1), Some(2)]);
+        let grown = tables.make().unwrap();
+        let grown_record = shaped(mc, tables.shape(&[id]).unwrap(), &[Some(1)]);
+        let map = tables.with_room(4).unwrap();
+        for table in [grown, map] {
+            table.set(mc, id, fix(1)).unwrap();
+        }
+        for table in [grown, grown_record, map] {
+            table.set(mc, name, fix(2)).unwrap();
+        }
+        for table in [record, grown, grown_record, map] {
+            assert_eq!(table.freeze_keys(mc, &[id, other]), Ok(false), "a key that the table lacks");
+            assert_eq!(table.is_key_frozen(mc, id), Ok(false));
+            assert_eq!(table.freeze_keys(mc, &[id]), Ok(true));
+            assert_eq!((table.is_key_frozen(mc, id), table.is_key_frozen(mc, name), table.is_key_frozen(mc, other)), (Ok(true), Ok(false), Ok(false)));
+            assert_eq!(table.set(mc, id, fix(5)), Err(TableError::Immutable));
+            assert_eq!(table.set_field(mc, id, fix(5)), Err(TableError::Immutable));
+            assert_eq!(table.delete(mc, id), Err(TableError::Immutable));
+            assert_eq!(table.clear(mc), Err(TableError::Immutable));
+            assert!(!table.set_at(mc, id, 0, fix(5)));
+            assert!(!table.is_frozen(mc));
+            table.set(mc, name, fix(3)).unwrap();
+            table.set(mc, other, fix(4)).unwrap();
+            assert_eq!(table.delete(mc, name), Ok(true));
+            assert_eq!(table.is_key_frozen(mc, id), Ok(true));
+            table.set(mc, name, fix(6)).unwrap();
+            assert_eq!(table.set(mc, id, fix(5)), Err(TableError::Immutable));
+            assert_eq!((table.get(mc, id), table.get(mc, name), table.get(mc, other)), (Ok(Some(fix(1))), Ok(Some(fix(6))), Ok(Some(fix(4)))));
+            table.freeze(mc).unwrap();
+            assert_eq!((table.is_key_frozen(mc, name), table.set(mc, name, fix(7))), (Ok(true), Err(TableError::Immutable)));
+            let copy = table.copy(mc).unwrap();
+            assert_eq!((copy.is_frozen(mc), copy.is_key_frozen(mc, id), copy.is_key_frozen(mc, name)), (false, Ok(true), Ok(false)));
+        }
+    });
+}
+
+/// Tables with the same keys and the same read-only ones share a shape, whatever led to it, so one inline cache serves them all.
+#[test]
+fn tables_with_the_same_read_only_keys_share_a_shape() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let (id, name, other) = (symbol(mc, "id"), symbol(mc, "name"), symbol(mc, "other"));
+        let plain = tables.shape(&[id, name]).unwrap();
+        let (first, second) = (shaped(mc, plain, &[Some(1), Some(2)]), shaped(mc, plain, &[Some(3), Some(4)]));
+        first.freeze_keys(mc, &[id]).unwrap();
+        second.freeze_keys(mc, &[id]).unwrap();
+        let locked = first.shape(mc).unwrap();
+        assert_eq!((second.shape(mc), plain.with_locked(mc, 1)), (Some(locked), Ok(locked)));
+        assert_ne!(locked, plain);
+        // A remembered place of the plain shape never writes the read-only key, and one of the locked shape writes the other key.
+        assert!(!first.set_hinted(mc, id, 0, plain.value(mc), fix(9)));
+        assert!(first.set_hinted(mc, name, 1, locked.value(mc), fix(9)));
+        assert_eq!((first.get(mc, id), first.get(mc, name)), (Ok(Some(fix(1))), Ok(Some(fix(9)))));
+        // A new key keeps the read-only ones, and leads to one shape too.
+        first.set(mc, other, fix(5)).unwrap();
+        second.set(mc, other, fix(5)).unwrap();
+        assert_eq!(first.shape(mc), second.shape(mc));
+        assert_eq!(first.shape(mc).map(|shape| (shape.len(mc), shape.is_locked(mc, 0), shape.is_locked(mc, 2))), Some((3, true, false)));
+        // A meta table and read-only keys go together.
+        let third = shaped(mc, plain, &[Some(1), Some(2)]);
+        let meta = tables.make().unwrap();
+        third.set_meta(mc, Some(meta)).unwrap();
+        third.freeze_keys(mc, &[name]).unwrap();
+        assert_eq!((third.meta(mc), third.is_key_frozen(mc, name)), (meta.value(mc), Ok(true)));
+        third.set_meta(mc, None).unwrap();
+        assert_eq!((third.meta(mc), third.shape(mc)), (Value::FALSE, plain.with_locked(mc, 2).ok()));
+    });
+}
+
+/// Runs the same operations, picked at random, on a table and on a plain list of entries, and compares the two after each one.
+#[test]
+fn tables_with_read_only_keys_match_a_model() {
+    for seed in 0..60_u64 {
+        arena().mutate(|mc| {
+            let tables = Tables::new(mc);
+            let mut state = seed.wrapping_mul(MULTIPLIER) | 1;
+            let mut keys = Vec::new();
+            for number in 0..90 {
+                if number % 3 == 0 && seed % 2 == 0 {
+                    keys.push(fix(number));
+                } else {
+                    keys.push(symbol(mc, &format!("k{number}")));
+                }
+            }
+            // Few keys for half of the runs, so that their tables stay compact or keep their shape.
+            let range = if seed % 4 < 2 { 6 } else { 90 };
+            let first = tables.shape(&keys[1..3]).unwrap();
+            let mut table = if seed % 3 == 0 { shaped(mc, first, &[Some(1), Some(2)]) } else { tables.make().unwrap() };
+            let mut model: Vec<(Value<'_>, Value<'_>, bool)> = table.entries(mc).map(|(key, value)| (key, value, false)).collect();
+            for step in 0..400 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let key = keys[(state >> 20) as usize % range];
+                let at = model.iter().position(|entry| entry.0 == key);
+                let locked = at.is_some_and(|at| model[at].2);
+                match state >> 40 & 31 {
+                    0 | 1 => {
+                        assert_eq!(table.freeze_keys(mc, &[key]), Ok(at.is_some()));
+                        if let Some(at) = at {
+                            model[at].2 = true;
+                        }
+                    }
+                    2 => table = table.copy(mc).unwrap(),
+                    3 => {
+                        let meta = tables.make().unwrap();
+                        table.set_meta(mc, Some(meta)).unwrap();
+                        assert_eq!(table.meta(mc), meta.value(mc));
+                    }
+                    4 => {
+                        if model.iter().any(|entry| entry.2) {
+                            assert_eq!(table.clear(mc), Err(TableError::Immutable));
+                        }
+                    }
+                    5..=15 => {
+                        let expected = if locked { Err(TableError::Immutable) } else { Ok(at.is_some()) };
+                        assert_eq!(table.delete(mc, key), expected, "seed {seed}, step {step}");
+                        if let (Some(at), false) = (at, locked) {
+                            model.remove(at);
+                        }
+                    }
+                    _ => {
+                        let expected = if locked { Err(TableError::Immutable) } else { Ok(()) };
+                        assert_eq!(table.set(mc, key, fix(step)), expected, "seed {seed}, step {step}");
+                        match at {
+                            Some(at) if !locked => model[at].1 = fix(step),
+                            Some(_) => {}
+                            None => model.push((key, fix(step), false)),
+                        }
+                    }
+                }
+                let held: Vec<(Value<'_>, Value<'_>, bool)> = table.entries(mc).map(|(key, value)| (key, value, table.is_key_frozen(mc, key).unwrap())).collect();
+                assert_eq!(held, model, "seed {seed}, step {step}");
+                assert_eq!(table.len(mc), model.len());
+            }
+        });
+    }
 }

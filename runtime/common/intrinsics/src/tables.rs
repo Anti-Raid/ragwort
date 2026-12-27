@@ -156,6 +156,28 @@ impl TablesArea {
                 // Deleting can allocate: a table rebuilds a stale index.
                 fuel.made(mc, Value::boolean(table.delete(mc, key)?))
             }
+            Intrinsic::TableFreezeKeys => {
+                let table = TablesArea::table_of(operands.get(0))?;
+                let mut keys = Vec::with_capacity(operands.count());
+                for position in 1..operands.count() {
+                    let key = operands.get(position);
+                    // Each key is searched for twice.
+                    TablesArea::charge(mc, table, key, fuel)?;
+                    TablesArea::charge(mc, table, key, fuel)?;
+                    fuel.spend_work(mc, 1)?;
+                    keys.push(key);
+                }
+                if !table.freeze_keys(mc, &keys)? {
+                    return Err(Fault::NoField);
+                }
+                fuel.made(mc, operands.get(0))
+            }
+            Intrinsic::IsTableKeyFrozen => {
+                let table = TablesArea::table_of(operands.get(0))?;
+                let key = operands.get(1);
+                TablesArea::charge(mc, table, key, fuel)?;
+                fuel.made(mc, Value::boolean(table.is_key_frozen(mc, key)?))
+            }
             Intrinsic::TableClear => {
                 TablesArea::table_of(operands.get(0))?.clear(mc)?;
                 Value::VOID

@@ -15,6 +15,8 @@
 use crate::passes::hash::{HashMap, HashSet};
 
 use ragwort_common_intrinsics::Intrinsic;
+use ragwort_common_types::gc::Mutation;
+use ragwort_common_types::table::Shape;
 
 use crate::passes::ir::l2::{self, L2};
 use crate::passes::ir::l3::{self, Fun, Id, JoinCode, Node, Span};
@@ -24,7 +26,7 @@ use crate::passes::{Prim, Var};
 impl<'id, 'gc> l3::L3<'id, 'gc> {
     /// Lowers the L2 AST rooted at `root` in `from` into an L3 AST in this table, preserving
     /// assignment nodes (`Set`) and collecting the set of all assigned variables.
-    pub(crate) fn lower<'s>(&mut self, from: &L2<'s, 'gc>, root: l2::Id<'s>) -> (Id<'id>, HashSet<Var>) {
+    pub(crate) fn lower<'s>(&mut self, mc: &Mutation<'gc>, from: &L2<'s, 'gc>, root: l2::Id<'s>) -> (Id<'id>, HashSet<Var>) {
         /// A task in the lowering worklist: either an L2 expression to traverse, or an action
         /// to assemble lowered child expressions into an L3 node.
         enum Task<'s> {
@@ -73,6 +75,19 @@ impl<'id, 'gc> l3::L3<'id, 'gc> {
                         l2::Node::App(_, args) => {
                             let args = self.list(vals.drain(vals.len() - from[args].len()..));
                             Node::App(vals.pop().expect("a lowered callee"), args)
+                        }
+                        // A new table that is frozen at once is made with the frozen twin of its shape. Without memory for the twin, the
+                        // table is frozen when the program runs, as any other.
+                        l2::Node::Intrinsic(Prim::Intrinsic(Intrinsic::TableFreeze), _)
+                            if let Some((true, args)) = from.made_table(mc, id)
+                                && let l2::Node::Quote(shape) = from[from[args][0]]
+                                && let Some(twin) = Shape::of(shape).and_then(|shape| shape.frozen(mc).ok()) =>
+                        {
+                            let made = vals.pop().expect("a lowered child");
+                            let Node::Intrinsic(prim, lowered) = self[made] else { unreachable!("the table is made by an intrinsic") };
+                            let mut lowered = self[lowered].to_vec();
+                            lowered[0] = self.add(Node::Quote(twin.value(mc)));
+                            Node::Intrinsic(prim, self.list(lowered))
                         }
                         l2::Node::Intrinsic(prim, args) => Node::Intrinsic(prim, self.list(vals.drain(vals.len() - from[args].len()..))),
                         l2::Node::ApplyIntrinsic(prim, args) => Node::ApplyIntrinsic(prim, self.list(vals.drain(vals.len() - from[args].len()..))),

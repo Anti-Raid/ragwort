@@ -21,7 +21,7 @@ use ragwort_wasm_layout::{
     FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
     HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT,
     INLINE_STRING_TAG, KINDS, KIND_CONSTANTS, LENGTH_SHIFT, MARKS_OFFSET, MODULE, OBJECT_TAG, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL,
-    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_PAIRS, SHAPE_THAWED, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE,
+    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_THAWED, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE,
     STRUCT_TYPE_FIELDS, STRUCT_TYPE_NUMBER, SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
     TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
@@ -1035,7 +1035,7 @@ impl FastPaths {
 
     /// Searches the table in local 0 for the key in local 1, and pushes the address of the value, which may be `Value::BROKEN`. It branches to
     /// 0 if the key is absent, and to 1 if the runtime has to search. For a write, `owner` is a local that gets the object that holds the
-    /// value, `search.word` gets the item of the value and `search.first` the word offset of item 0, and a frozen table branches to 1.
+    /// value, `search.word` gets the item of the value and `search.first` the word offset of item 0, and a frozen table or one with a read-only key branches to 1.
     fn find_keyed(&self, code: &mut InstructionSink<'_>, search: Search, wide: u32, owner: Option<u32>) {
         let (table, key) = (0, 1);
         let holder = self.scratch;
@@ -1084,7 +1084,8 @@ impl FastPaths {
         self.member_header(code, search.shape);
         code.local_set(holder);
         if owner.is_some() {
-            code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_THAWED))).i64_const(0).i64_ne().br_if(2);
+            code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_THAWED)));
+            code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_LOCKED))).i64_or().i64_const(0).i64_ne().br_if(2);
         }
         code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_INDEX))).local_set(search.word);
         code.local_get(holder).i64_load(self.memarg(SHAPE.field_offset(SHAPE_COUNT))).local_set(search.limit);
@@ -1897,6 +1898,30 @@ impl FastPaths {
         code.local_set(self.result).end().local_get(self.result);
     }
 
+    /// Allocates a compact table of the shape in the first of the locals `args`, with the values in the others in the order of its keys.
+    /// The caller has checked that the first is a shape with that many keys. Calls `function`, the import of the intrinsic that does the
+    /// same, for more than [`MAX_INLINE_ITEMS`] keys and when there is no room. Overwrites `self.scratch`. `kept` and `shared` are those of
+    /// [`FastPaths::make_struct`].
+    pub fn make_shaped_table(&self, code: &mut InstructionSink<'_>, function: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
+        let (shape, values) = match args {
+            [shape, values @ ..] if values.len() <= MAX_INLINE_ITEMS => (*shape, values),
+            _ => {
+                self.intrinsic_call(code, function, args, kept, shared);
+                return;
+            }
+        };
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        // The header bits hold the number of keys that are present: all of them.
+        self.bump_with(code, TABLE_RECORD, values.len() as u32, values.len() as u64);
+        code.local_get(self.scratch).local_get(shape).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u();
+        code.i64_store(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE)));
+        code.local_get(self.scratch).i64_const(0).i64_store(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_OWN)));
+        self.fill_items(code, TABLE_RECORD, values);
+        code.local_set(self.result).br(1).end();
+        self.intrinsic_call(code, function, args, kept, shared);
+        code.local_set(self.result).end().local_get(self.result);
+    }
+
     /// Stores the values in locals `items` as the items of the new object of `layout` whose header is at `self.scratch`. The
     /// object is young and no collection marks, so the stores need no barrier.
     fn fill_items(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, items: &[u32]) {
@@ -1932,9 +1957,14 @@ impl FastPaths {
     /// header in `self.scratch` and the tagged object value on the operand stack. The caller must write every field and item
     /// before any call.
     fn bump(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, items: u32) {
+        self.bump_with(code, layout, items, 0);
+    }
+
+    /// Does the same as [`FastPaths::bump`], with `bits` in the header's bits.
+    fn bump_with(&self, code: &mut InstructionSink<'_>, layout: ObjectLayout, items: u32, bits: u64) {
         let size = 1 + layout.fields + items;
         let bytes = (size * 8) as i32;
-        let header = u64::from(layout.number) | (u64::from(items) << LENGTH_SHIFT);
+        let header = u64::from(layout.number) | (bits << HEADER_BITS_SHIFT) | (u64::from(items) << LENGTH_SHIFT);
 
         // Allocations during `Phase::Marking` must be colored marked; fall back to the runtime export.
         code.global_get(self.marking).i32_load(self.window_field(0)).br_if(0);

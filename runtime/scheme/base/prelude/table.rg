@@ -18,8 +18,17 @@
 (define table-has? (lambda (t key) (rg/intr table-has? t key)))
 (define table-length (lambda (t) (rg/intr table-length t)))
 (define table-clear! (lambda (t) (rg/intr table-clear! t)))
-(define table-freeze! (lambda (t) (rg/intr table-freeze! t)))
-(define table-frozen? (lambda (t) (rg/intr table-frozen? t)))
+; `(table-freeze! t)` makes the whole table read-only, and `(table-freeze! t key ...)` only these keys.
+(define table-freeze!
+  (case-lambda
+    ((t) (rg/intr table-freeze! t))
+    ((t key) (rg/intr table-freeze-keys! t key))
+    ((t first second) (rg/intr table-freeze-keys! t first second))
+    ((t . keys) (rg/intr/apply table-freeze-keys! t keys))))
+(define table-frozen?
+  (case-lambda
+    ((t) (rg/intr table-frozen? t))
+    ((t key) (rg/intr table-key-frozen? t key))))
 (define table->vector (lambda (t) (rg/intr table->vector t)))
 (define table-copy (lambda (t) (rg/intr table-copy t)))
 (define table-meta (lambda (t) (rg/intr table-meta t)))

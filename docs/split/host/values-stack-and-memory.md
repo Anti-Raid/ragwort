@@ -160,7 +160,7 @@ Call `gch_scratch_window()` to get the fixed address of the 8-byte `scratch` rec
 To avoid making many Wasm calls when transferring multiple strings or defining a table shape, two exports accept a packed list of strings in the scratch buffer:
 
 - `gch_strings_from_scratch(count, total_len) -> i32` — creates `count` strings, pushes them onto the active stack in order (growing the stack if needed), and returns the slot index (from `Window.base`) of the first string.
-- `gch_shape_from_scratch(count, total_len) -> u64` — creates a reusable table `Shape` whose keys are the `count` symbol names in that exact order (max 64 keys, no duplicates). Combine this with `gch_shaped_table(shape, count)` to build structured objects/records quickly.
+- `gch_shape_from_scratch(count, total_len) -> u64` — creates a reusable table `Shape` whose keys are the `count` symbol names in that exact order (max 64 keys, no duplicates). Combine this with `gch_shaped_table(shape, count)` to build structured objects/records quickly. If programs must not change some of the fields, pass the shape through `gch_shape_freeze_keys(shape, keys)` once and use the shape it returns.
 
 **Packed wire format:** First write `count` little-endian `u32` byte lengths, immediately followed by the raw UTF-8 bytes of each string concatenated back-to-back. `total_len` is `4 * count + sum(lengths)`.
 

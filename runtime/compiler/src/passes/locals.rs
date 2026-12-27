@@ -223,9 +223,9 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 None => Use::Constant(Value::NIL),
             },
             (Allocation::Table(shape, _), Intrinsic::TableHas, 2) => Use::Constant(Value::boolean(self.key_position(mc, shape, args[1])?.is_some())),
-            // A frozen table refuses the write, so it stays.
-            (Allocation::Table(shape, false), Intrinsic::TableSet, 3) => Use::Write(self.key_position(mc, shape, args[1])??, args[2]),
-            (Allocation::Table(shape, false), Intrinsic::DotSet, 4) => Use::Write(self.key_position(mc, shape, args[1])??, args[3]),
+            // A frozen table and a read-only key refuse the write, so the table stays.
+            (Allocation::Table(shape, false), Intrinsic::TableSet, 3) => Use::Write(self.written_position(mc, shape, args[1])?, args[2]),
+            (Allocation::Table(shape, false), Intrinsic::DotSet, 4) => Use::Write(self.written_position(mc, shape, args[1])?, args[3]),
             (Allocation::Table(shape, _), Intrinsic::TableLength, 1) => Use::Constant(Value::fixnum(i64::try_from(shape.len(mc)).ok()?)?),
             (Allocation::Table(_, frozen), Intrinsic::IsTableFrozen, 1) => Use::Constant(Value::boolean(frozen)),
             (Allocation::Table(..), Intrinsic::IsTable, 1) => Use::Constant(Value::TRUE),
@@ -238,6 +238,11 @@ impl<'id, 'gc> L2<'id, 'gc> {
     /// constant.
     fn key_position(&self, mc: &Mutation<'gc>, shape: Shape<'gc>, id: Id<'id>) -> Option<Option<usize>> {
         shape.position(mc, self[id].quoted()?).ok()
+    }
+
+    /// Returns the position of the constant key at `id` if tables of `shape` have it and it is not read-only.
+    fn written_position(&self, mc: &Mutation<'gc>, shape: Shape<'gc>, id: Id<'id>) -> Option<usize> {
+        self.key_position(mc, shape, id)?.filter(|&position| !shape.is_locked(mc, position))
     }
 
     /// Returns the field index that the constant at `id` gives, if it is one.

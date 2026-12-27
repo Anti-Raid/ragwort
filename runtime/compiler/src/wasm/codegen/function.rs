@@ -15,6 +15,7 @@ use crate::front::{MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
+use ragwort_common_types::table::Shape;
 use ragwort_wasm_inline::{FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
     ContinuationKind, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
@@ -1542,6 +1543,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             } else {
                 self.convention.paths.make_struct(code, self.import(intrinsic), &locals, &self.keep, shared);
             }
+            code.local_set(into);
+            self.raise_on_error(code, into);
+            return;
+        }
+        // The inline code checks neither the shape nor the number of values, so both are checked here. The runtime reports a wrong call.
+        if intrinsic == Intrinsic::MakeShapedTable
+            && let Some(shape) = args.first().and_then(|shape| self.values.constant_of.get(&shape.0))
+            && Shape::of(*shape).is_some_and(|shape| shape.len(self.mc) + 1 == args.len())
+        {
+            let shared = if locals.len() <= MAX_INLINE_ITEMS + 1 { self.shared_call(intrinsic, locals.len()) } else { None };
+            self.convention.paths.make_shaped_table(code, self.import(intrinsic), &locals, &self.keep, shared);
             code.local_set(into);
             self.raise_on_error(code, into);
             return;

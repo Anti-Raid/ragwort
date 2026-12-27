@@ -278,6 +278,7 @@ exports! {
     TableFreeze = "gch_table_freeze" (I64) -> I32;
     ShapeFromScratch = "gch_shape_from_scratch" (I32, I32) -> I64;
     ShapedTable = "gch_shaped_table" (I64, I32) -> I64;
+    ShapeFreezeKeys = "gch_shape_freeze_keys" (I64, I64) -> I64;
     InternFromScratch = "gch_intern_from_scratch" (I32) -> I64;
     SymbolToScratch = "gch_symbol_to_scratch" (I64) -> I32;
     StringLen = "gch_string_len" (I64) -> I32;

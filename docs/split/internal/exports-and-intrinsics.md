@@ -315,6 +315,8 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_table-length` | 1 |
 | `gci_table-freeze!` | 1 |
 | `gci_table-frozen?` | 1 |
+| `gci_table-freeze-keys!` | 2 or more |
+| `gci_table-key-frozen?` | 2 |
 | `gci_struct-fields` | 1 |
 | `gci_struct-field-mutable?` | 2 |
 | `gci_struct-type` | 1 |

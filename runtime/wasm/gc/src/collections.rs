@@ -169,6 +169,20 @@ pub fn table_freeze(table: u64) -> i32 {
     })
 }
 
+/// Returns the shape with the keys of `shape` in which the read-only keys of `shape` and those of `keys` are read-only. Bit `n` of `keys` is for the
+/// key at position `n`.
+pub fn shape_freeze_keys(shape: u64, keys: u64) -> u64 {
+    with_mutation_u64(|mc| {
+        let shape = Shape::of(Value::from_bits(shape)).ok_or(ERR_TYPE)?;
+        if u64::BITS - keys.leading_zeros() > shape.len(mc) as u32 {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        // A shape, and the list of the shapes made from the plain one.
+        room(mc, 4 * SMALL)?;
+        Ok(shape.with_locked(mc, shape.locked(mc) | keys).map_err(|_| ERR_OUT_OF_MEMORY)?.value(mc))
+    })
+}
+
 /// Returns the shape of the tables whose keys are the symbols named by the `count` texts in the first `len` bytes of the scratch
 /// buffer. See `Texts` in the crate root.
 pub fn shape_from_scratch(count: u32, len: u32) -> u64 {

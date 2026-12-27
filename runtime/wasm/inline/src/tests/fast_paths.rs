@@ -2736,3 +2736,18 @@ fn a_type_is_not_searched_past_its_ancestors() {
     }
     assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("dot_read", (made as i64, name as i64, cell as i64)) as u64, BROKEN);
 }
+
+/// The inline code leaves every write to a table with a read-only key to the runtime, whatever kind of table it is.
+#[test]
+fn a_searched_write_takes_no_table_with_a_read_only_key() {
+    let mut mixed = Mixed::new();
+    for (index, table) in mixed.tables.clone().into_iter().enumerate() {
+        assert_ne!(mixed.linked.intrinsic("table-freeze-keys!", &[table, mixed.key]), ERROR_SENTINEL);
+        for helper in ["table_write", "dot_write"] {
+            assert_eq!(mixed.write(helper, table, fixnum(50)), BROKEN, "{helper} of table {index}");
+        }
+        for helper in ["table_read", "dot_read"] {
+            assert_eq!(mixed.read(helper, table), fixnum(index as i64 + 1), "{helper} of table {index}");
+        }
+    }
+}

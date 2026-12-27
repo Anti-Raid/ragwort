@@ -31,6 +31,33 @@ impl Host<'_> {
         Ok(Shape { root: self.root_word(shape)?, keys: keys.len() })
     }
 
+    /// Returns the shape with the keys of `shape` in which those at `positions` are read-only: programs can read them, but not change or delete
+    /// them. May collect. Making a table of it costs the same as one of `shape`.
+    ///
+    /// Fails with [`Fault::OutOfRange`] if `shape` has no key at one of the positions.
+    ///
+    /// ```
+    /// use ragwort::host::{Fault, Host, Shape};
+    ///
+    /// /// Returns the shape of a user whose `id` programs cannot change.
+    /// fn user_shape(host: &mut Host<'_>) -> Result<Shape, Fault> {
+    ///     let user = host.new_shape(&["id", "name"])?;
+    ///     host.freeze_shape_keys(&user, &[0])
+    /// }
+    /// ```
+    pub fn freeze_shape_keys(&mut self, shape: &Shape, positions: &[usize]) -> Result<Shape, Fault> {
+        let mut keys = 0;
+        for &position in positions {
+            if position >= shape.keys {
+                return Err(Fault::OutOfRange);
+            }
+            keys |= 1_u64 << position;
+        }
+        let plain = self.read_root(&shape.root)?.word().bits();
+        let made = self.base.call_value(Export::ShapeFreezeKeys, &[plain, keys])?.word();
+        Ok(Shape { root: self.root_word(made)?, keys: shape.keys })
+    }
+
     /// Pushes a new table with the keys of `shape` and the values at `values`, in the order of the keys. Returns its slot. May
     /// collect.
     ///

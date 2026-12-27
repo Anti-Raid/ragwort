@@ -591,6 +591,11 @@ pub enum Intrinsic {
     #[op("table-freeze!", 1, TRUTHY)] TableFreeze,
     /// `(table-frozen? t)`: returns `#t` if table `t` is frozen, and `#f` otherwise.
     #[op("table-frozen?", 1, REORDER)] IsTableFrozen,
+    /// `(table-freeze-keys! t key ...)`: makes each `key` of table `t` read-only for good and returns `t`. Changes nothing if `t` lacks one of them,
+    /// which is an error.
+    #[op("table-freeze-keys!", -3, TRUTHY)] TableFreezeKeys,
+    /// `(table-key-frozen? t key)`: returns `#t` if table `t` has `key` and its value cannot change, and `#f` otherwise.
+    #[op("table-key-frozen?", 2, REORDER)] IsTableKeyFrozen,
     #[area(StructsArea::dispatch)]
     /// `(struct-fields type)`: returns a list of symbols representing field names declared by
     /// `type`, ordering inherited supertype fields before subtype fields. Private fields are left out.

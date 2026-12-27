@@ -28,7 +28,7 @@ Top-level keys: `format`, `stamp`, `objects`, `records`, and one key per scalar 
   - `header` *(optional)*: bitfields packed into unused bits of the 64-bit object header (`(header >> shift) & ((1 << bits) - 1)`):
     - Bits `0–15`: type number.
     - Bit `16`: GC forwarding bit (`0` whenever host or compiled code runs).
-    - Bits `17–31`: small header field (e.g., `external.kind`, `table.frozen`, `table_record.live`), or `0`.
+    - Bits `17–31`: small header field (e.g., `external.kind`, `table.props`, `table_record.live`), or `0`.
     - Bits `32–63`: item count for variable-length types, otherwise a header field (e.g., `pair.length`, `external.number`, `table.live`), or `0`.
 - **`records`:** Non-heap C-layout structs in linear memory (`window`, `alloc`, `roots`, `external_marks`, `scratch`, `unused_memory`, `record`, `hint_cell`, `program_code`, `compiler_options`, `table_reads`), with total `bytes` and field `offset`/`type` (here `u32` = 4 bytes, `u64`/`value` = 8 bytes, little-endian).
 - **Facts:** `{ "type": "u64" | "i32" | ..., "value": <number or hex string> }`. Large `u64` values and `stamp` use hex strings for JavaScript `BigInt(fact.value)`. Intrinsic arities (`intrinsic.<name>.args_min`, `args_max`, `args_even`) appear at the end.
@@ -90,7 +90,7 @@ Allowed only when:
 **Type-specific requirements & fallbacks:**
 - **`Pair`:** Compute header field `pair.length` (`1` if `tail == ()`, `tail.length + 1` if `tail` is a pair with `length != 0`, else `0`). Fallback: `gc_cons`.
 - **`Struct`:** Inline only if the type argument is a `StructType` whose `struct_type.fields` matches the provided field count; store `(type_bits >> INDEX_SHIFT) & INDEX_MASK` in `struct.kind`. Fallback: `gci_make-struct` (which also handles error raising).
-- **`TableRecord`:** `table_record.shape` = shape word index, `table_record.own = 0`, header `table_record.live` = key count, items = values in key order. Fallback: `gch_shaped_table`.
+- **`TableRecord`:** `table_record.shape` = shape word index, `table_record.own = 0`, header `table_record.live` = key count, items = values in key order. Fallback: `gch_shaped_table` for hosts, `gci_make-shaped-table` for compiled code.
 - **`External`:** Also set its bit in `external_marks` if `kind & external.indexed != 0`. Fallback: `gch_make_external`.
 - Other fallbacks: `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector` (or `gch_vector` for hosts).
 
@@ -140,7 +140,7 @@ Constant-key `table-set!` sites also get a hint cell, populated **only** by `gc_
 3. Store the new value and run the [write barrier](#2-inline-gc-write-barrier) against the `TABLE_RECORD` or `TABLE_ENTRIES` owner.
 4. If the cell knows this key for another shape, search the index inline, as in step 7 of the read. Only an existing key is written this way.
 
-Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. Inserting a new key leaves the cell unchanged, and existing cells for another shape are only overwritten occasionally to avoid thrashing.
+Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. A shape with read-only keys is a shape of its own too (`table_shape.locked` has bit `n` set for the key at position `n`), and the runtime never fills a write cell for such a key. Inserting a new key leaves the cell unchanged, and existing cells for another shape are only overwritten occasionally to avoid thrashing.
 
 **Dots:** `v.x` and `(set! v.x new)` have a cell of their own, which works for tables and for structs:
 
@@ -170,7 +170,7 @@ For non-constant fixnum, string, or symbol keys, compiled code performs `table-r
        - equals `BROKEN` -> tombstone, keep probing.
        - anything else -> value-equality hash collision, fall back to runtime.
    - After 8 probes, fall back to the runtime (which charges work for long probes).
-   - For `table-set!`, verify the table is not frozen (`table.frozen == 0` and shape's `thawed == 0`), slot is not `BROKEN`, write value, and apply the write barrier.
+   - For `table-set!`, verify the table is not frozen and has no read-only key (`table.props == 0`, and the shape's `thawed == 0` and `locked == 0`), slot is not `BROKEN`, write value, and apply the write barrier.
 
 ### D. Table Length
 

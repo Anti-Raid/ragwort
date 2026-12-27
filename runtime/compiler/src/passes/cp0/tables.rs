@@ -30,6 +30,23 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         Some((shape, values.to_vec()))
     }
 
+    /// Returns the arguments of the `make-shaped-table` that makes the table of `(table-freeze-keys! table key ...)`, if `table` is a new table of a
+    /// constant shape and the keys are constants that it has.
+    pub(super) fn locked_literal(&mut self, args: &[Id<'d>]) -> Option<Vec<Id<'d>>> {
+        let (&table, keys) = args.split_first()?;
+        let (false, made) = self.out.made_table(self.mc, table)? else { return None };
+        let mut made = self.out[made].to_vec();
+        let Node::Quote(shape) = self.out[*made.first()?] else { return None };
+        let shape = Shape::of(shape)?;
+        let mut locked = shape.locked(self.mc);
+        for &key in keys {
+            let Node::Quote(key) = self.out[key] else { return None };
+            locked |= 1 << shape.position(self.mc, key).ok()??;
+        }
+        *made.first_mut()? = self.quote(shape.with_locked(self.mc, locked).ok()?.value(self.mc));
+        Some(made)
+    }
+
     /// Registers a constant frozen table stored in module `slot` for folding in subsequent forms (see [`Unit::defines_frozen_table`]).
     pub(super) fn stored(&mut self, slot: u32, stored: Id<'d>) {
         let Some(unit) = self.unit else { return };

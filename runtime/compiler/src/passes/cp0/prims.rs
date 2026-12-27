@@ -279,6 +279,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             shaped.extend(args.iter().skip(1).step_by(2));
             return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
         }
+        // Rule 9: Make the new table of `(table-freeze-keys! (make-shaped-table shape val ...) 'key ...)` with a shape that has the read-only keys.
+        if rewrites
+            && intrinsic == Intrinsic::TableFreezeKeys
+            && let Some(shaped) = self.locked_literal(&args)
+        {
+            return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
+        }
         self.make(prim, args)
     }
 }

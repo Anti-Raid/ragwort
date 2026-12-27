@@ -87,7 +87,7 @@ Because a non-moving GC can run during any allocating runtime call — and the G
 
 **Where spills happen (only on paths that can actually collect):**
 - `gci_<name>` (and spread intrinsics `gcc_stack_spread` + `gci_<name>`): live values go right below the arguments with one combined space check.
-- Slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector`, `gci_make-struct`) and inline table ops (`gc_table_get_hinted`, `gc_table_set_hinted`, `gcc_dot_ref_hinted`, `gcc_dot_set_hinted`). Fast paths spill nothing.
+- Slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector`, `gci_make-struct`, `gci_make-shaped-table`) and inline table ops (`gc_table_get_hinted`, `gc_table_set_hinted`, `gcc_dot_ref_hinted`, `gcc_dot_set_hinted`). Fast paths spill nothing.
 - `gcc_make_case_closure`, `gcc_running`, `gc_make_coroutine`, `gc_error_irritants`.
 - Native leaf calls (whose bodies may call allocating exports).
 - Loops building argument lists with `gc_cons`.
