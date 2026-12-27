@@ -139,6 +139,8 @@ Constant-key `table-set!` sites also get a hint cell, populated **only** by `gc_
 
 Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. Inserting a new key leaves the cell unchanged, and existing cells for another shape are only overwritten occasionally to avoid thrashing.
 
+**Dots:** `t.x` and `(set! t.x v)` use the same checks and a cell of their own when the object is a table. An absent key reads as `#nil`. Structs, and any access that fails, go to `gci_dot-ref` / `gci_dot-set!`.
+
 ### C. Computed / Dynamic Keys
 
 For non-constant fixnum, string, or symbol keys, compiled code performs `table-ref`, `table-has?`, and in-place `table-set!` inline without hint cells:

@@ -1768,6 +1768,13 @@ impl FastPaths {
         self.field(code, value, BOX, BOX_VALUE, Import::BoxGet);
     }
 
+    /// Pushes 1 if `value` refers to a table of either form, else 0.
+    pub fn is_table_object(&self, code: &mut InstructionSink<'_>, value: u32) {
+        self.is_object(code, value, TABLE_RECORD);
+        self.is_object(code, value, TABLE);
+        code.i32_or();
+    }
+
     /// Pushes 1 if `value` refers to a vector, mutable or not, else 0.
     pub fn is_vector_object(&self, code: &mut InstructionSink<'_>, value: u32) {
         self.is_either(code, value, VECTOR, IMMUTABLE_VECTOR);

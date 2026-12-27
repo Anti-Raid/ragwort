@@ -138,6 +138,15 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     failed: Cell<Option<CompileError>>,
 }
 
+/// The functions of a module that a write to a constant key of a table calls.
+#[derive(Clone, Copy)]
+struct WriteHelpers {
+    /// [`ragwort_wasm_inline::Helper::TableWrite`].
+    write: u32,
+    /// [`ragwort_wasm_inline::Helper::TableSet`], for the values that the site keeps.
+    set: u32,
+}
+
 impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -1600,6 +1609,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         {
             return;
         }
+        if matches!(intrinsic, Intrinsic::DotRef | Intrinsic::DotSet)
+            && self.values.constant_of.contains_key(&args[1].0)
+            && self.first_cell + self.cells < HINT_CELLS_MAX
+        {
+            return self.dot(code, intrinsic, &locals, into);
+        }
         if locals.len() == 3 && !self.values.constant_of.contains_key(&args[1].0) {
             match intrinsic {
                 Intrinsic::TableRef => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::KeyedRead, &locals, into),
@@ -1854,15 +1869,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// Reads the value of the constant key in `key` from `table` through an inline cache cell of this site, or `default` if
     /// the table has no such key. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     fn table_ref(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, default: u32, into: u32) {
-        let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
-        self.cells += 1;
-        let mut shared = None;
-        if let Some(get) = self.helper(Helper::kept(Import::TableGetHinted, self.keep.len()))
-            && let Some(read) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableRead))
-        {
-            shared = Some(TableHelpers { read, get });
-        }
-        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide, &self.keep, shared);
+        self.hinted_read(code, table, key);
         code.local_set(into);
         code.local_get(into).i64_const(ragwort_wasm_layout::ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
         self.convention.paths.last_error(code);
@@ -1872,26 +1879,81 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.raise_on_error(code, into);
     }
 
+    /// Pushes the value of the constant key in `key` of `table`, read through a new cell of this site. An absent key gives the error
+    /// sentinel, with `ERR_NOT_FOUND` in the last-error word.
+    fn hinted_read(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32) {
+        let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
+        self.cells += 1;
+        let mut shared = None;
+        if let Some(get) = self.helper(Helper::kept(Import::TableGetHinted, self.keep.len()))
+            && let Some(read) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableRead))
+        {
+            shared = Some(TableHelpers { read, get });
+        }
+        self.convention.paths.table_ref_hinted(code, table, key, self.plan.cells, cell, self.wide, &self.keep, shared);
+    }
+
+    /// Reads or writes the field `args[1]` of `args[0]`. A table is accessed through an inline cache cell of this site. Any other
+    /// object, and any access that fails there, goes to the runtime's `op`, so that errors name the dot.
+    fn dot(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, args: &[u32], into: u32) {
+        let (object, name) = (args[0], args[1]);
+        let sentinel = ragwort_wasm_layout::ERROR_SENTINEL as i64;
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        // `into` may be the local of an operand, which the runtime call still needs, so it is set last.
+        if op == Intrinsic::DotRef {
+            self.convention.paths.is_table_object(code, object);
+            code.i32_eqz().br_if(0);
+            self.hinted_read(code, object, name);
+            code.local_tee(self.wide).i64_const(sentinel).i64_eq().if_(BlockType::Empty);
+            self.convention.paths.last_error(code);
+            code.i32_const(ERR_NOT_FOUND).i32_ne().br_if(1);
+            code.i64_const(Value::NIL.to_bits() as i64).local_set(self.wide).end();
+            code.local_get(self.wide).local_set(into).br(1);
+        } else if let Some(helpers) = self.write_helpers() {
+            self.convention.paths.is_table_object(code, object);
+            code.i32_eqz().br_if(0);
+            self.hinted_write(code, helpers, object, name, args[3]);
+            code.local_get(self.wide).i64_const(sentinel).i64_eq().br_if(0);
+            code.local_get(self.wide).local_set(into).br(1);
+        }
+        code.end();
+        self.slow_call(code, op, args);
+        code.local_set(into).end();
+        self.raise_on_error(code, into);
+    }
+
     /// Writes `new` to the constant key in `key` of `table` through an inline cache cell of this site. Emits nothing and returns `false`
     /// if the site keeps too many values for a helper. See `docs/wasm-abi/layout-barrier-and-inline-reads.md`, section 4.12.
     fn table_set(&mut self, code: &mut InstructionSink<'_>, table: u32, key: u32, new: u32, into: u32) -> bool {
-        let Some(set) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableSet(self.keep.len() + 3))) else { return false };
-        let Some(write) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableWrite)) else { return false };
+        let Some(helpers) = self.write_helpers() else { return false };
+        self.hinted_write(code, helpers, table, key, new);
+        code.local_get(self.wide).local_set(into);
+        self.raise_on_error(code, into);
+        true
+    }
+
+    /// Returns the helpers of [`Emitter::hinted_write`], or `None` if the site keeps too many values for them.
+    fn write_helpers(&self) -> Option<WriteHelpers> {
+        let set = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableSet(self.keep.len() + 3)))?;
+        let write = self.helper(Helper::Path(ragwort_wasm_inline::Helper::TableWrite))?;
+        Some(WriteHelpers { write, set })
+    }
+
+    /// Writes `new` to the constant key in `key` of `table` through a new cell of this site. The result, or the error sentinel, is in
+    /// `wide` afterwards.
+    fn hinted_write(&mut self, code: &mut InstructionSink<'_>, helpers: WriteHelpers, table: u32, key: u32, new: u32) {
         let cell = (self.first_cell + self.cells) * HINT_CELL_BYTES;
         self.cells += 1;
         code.block(BlockType::Empty);
         code.local_get(table).local_get(key).local_get(new);
         code.global_get(self.plan.cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
-        code.call(write).local_tee(self.wide).i64_const(ragwort_wasm_layout::BROKEN as i64).i64_ne().br_if(0);
+        code.call(helpers.write).local_tee(self.wide).i64_const(ragwort_wasm_layout::BROKEN as i64).i64_ne().br_if(0);
         for local in &self.keep {
             code.local_get(*local);
         }
         code.local_get(table).local_get(key).local_get(new);
         code.global_get(self.plan.cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
-        code.call(set).local_set(self.wide).end();
-        code.local_get(self.wide).local_set(into);
-        self.raise_on_error(code, into);
-        true
+        code.call(helpers.set).local_set(self.wide).end();
     }
 
     /// Ands two fixnums inline, or calls intrinsic `op` when either is no fixnum. The tag bit of a fixnum is 0, so the and of

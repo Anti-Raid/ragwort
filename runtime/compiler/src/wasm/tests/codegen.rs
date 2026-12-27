@@ -2304,3 +2304,40 @@ fn the_forms_of_a_module_share_their_slow_paths() {
         assert_eq!(failing.finish(), one);
     });
 }
+
+/// Dots on a record, and on a table past the size of a record, call the runtime only to fill the cells of their sites.
+#[test]
+fn a_dot_on_a_table_calls_the_runtime_only_to_fill_its_cell() {
+    for keys in [1, 20] {
+        let arena = Arena::new(1 << 26, 0);
+        arena.mutate(|mc| {
+            let span = SyntaxSpan::default();
+            let owner = || Core::Quote(Value::FALSE);
+            let read = |name: &str| prim(Intrinsic::DotRef, vec![slot(0, false), Core::Quote(symbol(mc, name)), owner()]);
+            let written = prim(Intrinsic::DotSet, vec![slot(0, false), Core::Quote(symbol(mc, "k0")), owner(), var(91)]);
+            let next = Core::Continue(Var(90), vec![prim(Intrinsic::Add, vec![read("k0"), q(1)])], span);
+            let turns = Core::Loop(
+                Var(90),
+                vec![(Var(91), q(0))],
+                Box::new(when(
+                    prim(Intrinsic::NumEq, vec![var(91), q(50)]),
+                    Core::Break(Var(90), Box::new(read("k0")), span),
+                    let_(vec![(93, written), (94, read("absent"))], next),
+                )),
+            );
+            let added = (0..keys).map(|key| (100 + key, set_key(mc, &format!("k{key}"), q(0)))).collect();
+            let core = with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), let_(added, turns));
+            let (_, compiled) = both(mc, &core);
+            let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
+            HINTED_MISSES.with(|misses| misses.set(0));
+            WRITE_MISSES.with(|misses| misses.set(0));
+            let (result, _) = loaded.run_root();
+            assert_eq!(loaded.seen(result), Seen::Fixnum(49));
+            // Each site fills its cell once, and again if a collection changed the epoch.
+            let reads = HINTED_MISSES.with(std::cell::Cell::get);
+            assert!((1..=6).contains(&reads), "{keys} keys: {reads} reads by the runtime");
+            let writes = WRITE_MISSES.with(std::cell::Cell::get);
+            assert!((keys + 1..=keys + 2).contains(&writes), "{keys} keys: {writes} writes by the runtime");
+        });
+    }
+}

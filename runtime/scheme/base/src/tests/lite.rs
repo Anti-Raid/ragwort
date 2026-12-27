@@ -998,3 +998,55 @@ fn many_functions_call_each_other() {
     program.push_str("(define (go n all) (if (= n 0) all (go (- n 1) (cons (f0 n) (cons (f17 n) all))))) (go 16 '())");
     assert!(on_both(&program).starts_with('('));
 }
+
+/// One site meets tables of every form and structs, again and again, so its cell is filled, hit and passed by.
+#[test]
+fn dots_in_a_loop_read_and_write_what_single_ones_do() {
+    let big = "(define (big) (let ((t (make-table))) (let loop ((i 0)) (if (< i 100) (begin (table-set! t i i) (loop (+ i 1))))) (table-set! t 'x 'big) t))";
+    let types = "(struct p ((x #:mutable))) (struct q (y (x #:mutable)))";
+    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define (deep o) o.in.x)";
+    let program = format!(
+        "{big} {types} {walk}
+        (define all (list {{'x 1}} {{'y 2 'x 3}} (big) {{'y 4}} (p 5) {{}} (q 6 7) {{'x #none}} {{'x #f}}))
+        (define first (map (lambda (n) (map get all)) '(1 2 3)))
+        (define churn (let loop ((i 0) (l '())) (if (< i 60000) (loop (+ i 1) (if (= (remainder i 100) 0) '() (cons {{'x i}} l))) (length l))))
+        (define second (map get all))
+        (for-each (lambda (n) (for-each (lambda (o) (put! o (list n))) all)) '(1 2 3))
+        (define third (map get all))
+        (for-each (lambda (o) (if (table? o) (table-delete! o 'x))) all)
+        (define gone (map get all))
+        (for-each (lambda (o) (put! o 'back)) all)
+        (list first second third gone (map get all) (map deep (map (lambda (o) {{'in o}}) all)) (deep {{'in {{'z 1}}}}))"
+    );
+    assert!(on_both(&program).ends_with("#nil)"));
+}
+
+/// The cells of both sites are filled before the access that fails.
+#[test]
+fn a_dot_that_fails_after_others_worked_is_named_in_the_error() {
+    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define t {'x 1}) (put! t 2) (put! t 3) (get t) (get t)";
+    let frozen = on_both(&format!("{walk} (table-freeze! t) (put! t 4)"));
+    assert!(frozen.starts_with("error: dot-set!: "), "{frozen}");
+    assert_eq!(on_both(&format!("{walk} (get 5)")), "error: dot-ref: wrong type of argument: 5 x #(#f)");
+    assert!(on_both(&format!("{walk} (put! 'a 1)")).starts_with("error: dot-set!: wrong type of argument: a x "));
+    assert!(on_both(&format!("{walk} (struct s (x)) (put! (s 1) 1)")).starts_with("error: dot-set!: "));
+    assert!(on_both(&format!("{walk} (struct s (y)) (get (s 1))")).starts_with("error: dot-ref: "));
+    // The table stays as it was, and the sites go on.
+    let caught = on_both(&format!("{walk} (table-freeze! t) (define r (guard (e (#t (error-object-kind e))) (put! t 4))) (define u {{'x 7}}) (put! u 8) (list (symbol? r) (get t) (get u))"));
+    assert_eq!(caught, "(#t 3 8)");
+}
+
+/// With more values kept than a helper takes, a site does its slow path itself.
+#[test]
+fn a_dot_keeps_many_values_through_the_runtime() {
+    let names: Vec<String> = (0..40).map(|index| format!("v{index}")).collect();
+    let bound: Vec<String> = names.iter().map(|name| format!("({name} (list o '{name}))")).collect();
+    let used: Vec<String> = names.iter().map(|name| format!("(cadr {name})")).collect();
+    let program = format!(
+        "(struct s ((x #:mutable))) (define (f o) (let* ({}) (set! o.x (list o.x 1)) (list o.x o.absent? {}))) (define (g o) (set! o.absent? 0) (car (f o)))
+        (list (g {{'x 1}}) (g {{'x 2 'y 3}}) (f {{'x 5}}))",
+        bound.join(" "),
+        used.join(" ")
+    );
+    assert!(on_both(&program).starts_with("((1 1) (2 1) ((5 1) #nil v0 v1 "));
+}
