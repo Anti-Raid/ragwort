@@ -1677,7 +1677,9 @@ struct Meta {
     /// Pages with dirty cards.
     dirty_pages: PageSet,
     /// Pages emptied by minor GC, pending OS release in `Arena::settle`.
-    emptied: RefCell<Vec<u32>>,
+    emptied: PageSet,
+    /// Whether `emptied` has pages.
+    has_emptied: Cell<bool>,
     /// Count of handed-out, unreleased pages currently charged to the budget.
     committed: Cell<usize>,
     /// Lazy-sweep cursor: all pages below this index have been swept.
@@ -1894,7 +1896,6 @@ impl Meta {
             && self.handles.try_borrow_mut().is_ok()
             && self.stacks.try_borrow_mut().is_ok()
             && self.lingering.try_borrow_mut().is_ok()
-            && self.emptied.try_borrow_mut().is_ok()
             && self.code.try_borrow_mut().is_ok()
     }
 
@@ -2067,7 +2068,8 @@ impl Arena {
             occupied: Cell::new(0),
             young_pages: PageSet::new(count),
             dirty_pages: PageSet::new(count),
-            emptied: RefCell::new(Vec::new()),
+            emptied: PageSet::new(count),
+            has_emptied: Cell::new(false),
             committed: Cell::new(0),
             sweep_cursor: Cell::new(0),
             settle: Cell::new(false),
@@ -2183,14 +2185,15 @@ impl Arena {
         if meta.phase.get() != Phase::Idle {
             return;
         }
-        let emptied = std::mem::take(&mut *meta.emptied.borrow_mut());
+        let has_emptied = meta.has_emptied.replace(false);
         // Free pages are kept for the objects of one nursery. Pacing counts them as room, but frozen values and other charges
         // outside the pages cannot use them, so only as many are kept as the objects of the last nursery filled.
         let warm = meta.nursery.get().min(meta.last_young.get()) / (PAGE * 8);
         if meta.settle.replace(false) {
+            meta.emptied.clear();
             heap.give_back(1..meta.used.get(), warm);
-        } else if !emptied.is_empty() {
-            heap.give_back(emptied.into_iter().map(|page| page as usize), warm);
+        } else if has_emptied {
+            heap.give_back(meta.emptied.iter(true), warm);
         } else {
             return;
         }
@@ -3886,7 +3889,7 @@ impl<'a> Heap<'a> {
         for page in meta.dirty_pages.iter(true) {
             self.clear_cards(page);
         }
-        let (mut first, mut emptied) = (None, meta.emptied.borrow_mut());
+        let mut first = None;
         for page in meta.young_pages.iter(true) {
             self.sweep_page(page);
             let used = self.page(page).used().get();
@@ -3894,7 +3897,8 @@ impl<'a> Heap<'a> {
                 first = first.or(Some(page));
             }
             if used == 0 {
-                emptied.push(page as u32);
+                meta.emptied.insert(page);
+                meta.has_emptied.set(true);
             }
         }
         self.reset_allocator(first.map_or(meta.scan.get(), |page| meta.scan.get().min(page * LINES)));

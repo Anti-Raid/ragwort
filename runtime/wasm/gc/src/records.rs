@@ -1332,7 +1332,8 @@ impl Stacks {
             let (words, top) = self.running(mc)?;
             let found = Delimiter::read(words, top, self.window.delimiter.get())?;
             if found.header.kind == RecordKind::Form {
-                self.window.delimiter.set(self.delimiter_below(mc, found.header.parent)?);
+                // The run may have no work left, so this charges none.
+                self.window.delimiter.set(found.below(words)?);
                 continue;
             }
             if found.header.kind.is_entry() {

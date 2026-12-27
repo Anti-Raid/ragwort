@@ -691,3 +691,13 @@ fn two_loads_take_turns() {
     assert!(chunks.resumed(&[]).starts_with("returned"));
     assert_eq!(chunks.notes(), "(start other end other-end)");
 }
+
+/// A built-in operation spends the last of the fuel, so nothing is left to unwind the run with.
+#[test]
+fn a_run_that_ends_inside_a_built_in_operation_leaves_its_coroutine_usable() {
+    let mut chunks = Chunks::new(HEAP);
+    let list = "(vector->list (make-vector 5000 0))";
+    let compares = format!("(require scheme) (define a {list}) (define b {list}) (define (spin) (equal? a b) (spin)) (spin)");
+    assert_eq!(chunks.try_load(&compares, 1 << 20).err(), Some(Fault::OutOfFuel));
+    assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2");
+}
