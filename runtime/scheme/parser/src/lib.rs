@@ -93,7 +93,7 @@ pub enum Token<'a> {
     Char(char),
     String(Cow<'a, str>),
     Identifier(Cow<'a, str>),
-    /// Dotted identifier such as `a.b.c`, read as `(rg/dot a b c)`. See [`is_dotted`].
+    /// Dotted identifier such as `a.b`, read as `(rg/intr table-ref a 'b)`. See [`is_dotted`].
     Dotted(Cow<'a, str>),
     /// `#:name` keyword.
     Keyword(Cow<'a, str>),

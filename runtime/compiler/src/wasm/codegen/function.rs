@@ -1582,8 +1582,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::BitwiseAnd => return self.bit_and(code, intrinsic, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, intrinsic, first, second, into),
                 Intrinsic::TableHas => return self.table_has(code, intrinsic, first, second, into),
-                Intrinsic::IsTableOfType => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableOfType, &locals, into),
-                // The helper does not check the enum.
+                // The helpers do not check that the second argument is a type or an enum.
+                Intrinsic::IsTableOfType if self.values.constant_of.get(&args[1].0).is_some_and(|kind| Shape::of_type(self.mc, *kind).is_some()) => {
+                    return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableOfType, &locals, into);
+                }
                 Intrinsic::VariantIndex if self.values.constant_of.get(&args[1].0).is_some_and(|kind| Shape::of_enum(self.mc, *kind).is_some()) => {
                     return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::VariantIndex, &locals, into);
                 }

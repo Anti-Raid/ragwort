@@ -94,7 +94,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let items = self.proper(form)?;
         let &[_, name, list, ref options @ ..] = items.as_slice() else { return Err(self.error(BAD, form)) };
         if !self.is_id(name) {
-            return Err(self.error(BAD, name));
+            return Err(self.not_a_name(name));
         }
         let specs = match self.engine.tree.view(list)? {
             View::List(specs, None) => specs,
@@ -108,7 +108,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             } else {
                 match *self.proper(spec)?.as_slice() {
                     [id, option] if self.is_id(id) && self.keyword_name(option).as_deref() == Some("mutable") => (id, true),
-                    _ => return Err(self.error(BAD, spec)),
+                    _ => return Err(self.not_a_name(spec)),
                 }
             };
             fields.push((id, mutable));
@@ -168,7 +168,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let items = self.proper(form)?;
         let &[_, name, ref rest @ ..] = items.as_slice() else { return Err(self.error(BAD, form)) };
         if !self.is_id(name) {
-            return Err(self.error(BAD, name));
+            return Err(self.not_a_name(name));
         }
         let (mut variants, mut names) = (Vec::with_capacity(rest.len()), Vec::with_capacity(rest.len()));
         let mut rest = rest.iter().copied().peekable();
@@ -176,13 +176,14 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             let (id, fields) = if self.is_id(variant) {
                 (variant, Vec::new())
             } else {
+                self.check_not_dotted(variant)?;
                 let mut parts = self.proper(variant)?;
                 if parts.is_empty() {
                     return Err(self.error(BAD, variant));
                 }
                 for &part in &parts {
                     if !self.is_id(part) {
-                        return Err(self.error(BAD, part));
+                        return Err(self.not_a_name(part));
                     }
                 }
                 let fields = parts.split_off(1);

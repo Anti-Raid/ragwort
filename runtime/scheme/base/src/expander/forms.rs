@@ -43,9 +43,6 @@ pub enum CoreForm {
     #[name("table")] Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
     #[name("interpolate")] Interpolate,
-    /// `(rg/dot object name ...)`: reads a key of a table, and then a field of that, and so on. The reader writes it
-    /// for `object.name`. See [`dot`].
-    #[name("dot")] Dot,
     #[name("loop")] Loop,
     #[name("block")] Block,
     #[name("break")] Break,
@@ -101,15 +98,11 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
             (CoreForm::Let | CoreForm::Letrec, &[binds, ref body @ ..]) => binding(self, form == CoreForm::Letrec, stx, binds, body.to_vec()),
             (CoreForm::LetStar, &[binds, ref body @ ..]) => sequential(self, stx, binds, body.to_vec()),
             (CoreForm::Set, &[name, value]) => {
-                if let Some((object, names)) = dot_target(self, name)? {
-                    return set_dot(self, stx, object, names, value);
-                }
                 if !self.is_id(name) {
                     return Err(self.error(ExpandErrorKind::BadSyntax, name));
                 }
                 self.assign(name, value)
             }
-            (CoreForm::Dot, &[object, ref names @ ..]) => dot(self, stx, object, names.to_vec()),
             (CoreForm::Define | CoreForm::DefineSyntax | CoreForm::TableType | CoreForm::Require | CoreForm::Provide, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (CoreForm::Lambda, &[formals, ref body @ ..]) => lambda(self, stx, formals, body.to_vec()),
             // As in Racket, a keyword such as `#:k` is not an expression, and there are no keyword arguments.
@@ -581,63 +574,6 @@ fn defaults<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, mut optional: Optional<
 
 /// Expands an `intrinsic`, or an `apply-intrinsic` if `spread` is true. The argument count of
 /// an `apply-intrinsic` is known only at run time, so it is not checked here.
-/// Returns the object and the names of `target`, if it is a use of `dot`: the target of `(set! (dot object name ...) value)`.
-fn dot_target<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, target: Stx) -> Result<Option<(Stx, Vec<Stx>)>, ExpandError> {
-    let Some(head) = this.tree.first(target)? else { return Ok(None) };
-    if !this.is_id(head) || this.resolve(head)? != Binding::Core(CoreForm::Dot) {
-        return Ok(None);
-    }
-    dot_parts(this, target).map(Some)
-}
-
-/// Returns the object and the names of `target`, a use of `dot` or of a name for it.
-pub fn dot_parts<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, target: Stx) -> Result<(Stx, Vec<Stx>), ExpandError> {
-    let parts = this.proper(target)?;
-    let Some((&object, names)) = parts[1..].split_first() else { return Err(this.error(ExpandErrorKind::BadSyntax, target)) };
-    Ok((object, names.to_vec()))
-}
-
-/// Returns the field names of a use of `dot`, as symbols. Each must be an identifier, and there must be at least one.
-fn field_names<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, names: &[Stx]) -> Result<Vec<Value<'gc>>, ExpandError> {
-    if names.is_empty() {
-        return Err(this.error(ExpandErrorKind::BadSyntax, stx));
-    }
-    let mut symbols = Vec::with_capacity(names.len());
-    for &name in names {
-        let Some(symbol) = this.tree.symbol(name).filter(|_| this.is_id(name)) else { return Err(this.error(ExpandErrorKind::BadSyntax, name)) };
-        symbols.push(symbol.value(this.mc));
-    }
-    Ok(symbols)
-}
-
-/// Returns the reads of `fields` one after another, starting from `object`.
-fn reads<'gc>(object: Core<'gc>, fields: &[Value<'gc>], position: Option<ragwort_compiler::front::Position<'gc>>) -> Core<'gc> {
-    let mut read = object;
-    for &field in fields {
-        read = Core::Intrinsic(Prim::Intrinsic(Intrinsic::TableRef), vec![read, Core::Quote(field)], position);
-    }
-    read
-}
-
-/// Expands `(dot object name ...)`, a use `stx` of the form, to reads with `table-ref`. The names are symbol keys, not variables: `(dot user profile name)`
-/// reads `'profile` of `user`, and then `'name` of that.
-pub fn dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
-    let fields = field_names(this, stx, &names)?;
-    H::expr(object, move |this, object| Ok(Step::Done(reads(object, &fields, this.position(stx)))))
-}
-
-/// Expands `(set! (dot object name ...) value)`, the use `stx`, to a `table-set!` of the last name.
-pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>, value: Stx) -> Result<Ex<'a, 'gc, H>, ExpandError> {
-    let mut fields = field_names(this, stx, &names)?;
-    let last = fields.pop().expect("a dot has a name");
-    H::exprs(vec![object, value], move |this, parts| {
-        let [object, value] = <[Core<'gc>; 2]>::try_from(parts).expect("two parts");
-        let position = this.position(stx);
-        let target = reads(object, &fields, position);
-        Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::TableSet), vec![target, Core::Quote(last), value], position)))
-    })
-}
-
 /// Expands a call of the primitive `name`, for `rg/intr` and the form that applies it.
 fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, args: Vec<Stx>, spread: bool) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     if !this.is_id(name) {

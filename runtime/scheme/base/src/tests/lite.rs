@@ -629,7 +629,7 @@ fn a_new_item_of_an_old_vector_survives_collections() {
 #[test]
 fn a_dot_reads_any_operand_into_any_place() {
     let results = each_on_both(&[
-        "(define (sum t) (+ t.a t.b.c (rg/dot (table-ref t 'b) c))) (define (last t) t.b.c) (define t {'a 1 'b {'c 20}}) (list (sum t) (sum t) (last t))",
+        "(define (sum t) (+ t.a t.b.c (table-ref (table-ref t 'b) 'c))) (define (last t) t.b.c) (define t {'a 1 'b {'c 20}}) (list (sum t) (sum t) (last t))",
         "(define (swap t) (let loop ((n 3) (seen '()) (at t)) (if (= n 0) seen (loop (- n 1) (cons at.name seen) at.next))))
          (define t {'name 'one}) (table-set! t 'next {'name 'two 'next t}) (list (swap t) (swap t))",
         "(define t {'a 1}) (define (f) t.a) (define (g x) (set! x t) x.a) (list (f) (g 0) (begin (set! t {'b 2}) (f)) (g 0))",
@@ -898,7 +898,7 @@ fn a_short_intrinsic_agrees_on_every_kind_of_argument() {
     agree_on_every_value(&[
         "(each (lambda (x) (list (try (lambda () (length x))) (try (lambda () (string-length x))) (try (lambda () (table-length x))) (try (lambda () (char->integer x))))))",
         "(each (lambda (x) (list (point? x) (place? x) (try (lambda () x.x)) (try (lambda () (table-ref x 'z))))))",
-        "(each (lambda (x) (list (vector-ref (vector x 1 x) 2) (unbox (box x)) (rg/dot (point 1 x) y) (try (lambda () (vector x x x x x x x x x x))))))",
+        "(each (lambda (x) (list (vector-ref (vector x 1 x) 2) (unbox (box x)) (table-ref (point 1 x) 'y) (try (lambda () (vector x x x x x x x x x x))))))",
         "(pairs (lambda (x y) (quotient x y)))",
         "(pairs (lambda (x y) (remainder x y)))",
         "(pairs (lambda (x y) (bitwise-and x y)))",

@@ -38,9 +38,6 @@ pub enum Form {
     Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
     Interpolate,
-    /// `(rg/dot object name ...)`: reads a key of a table, as the core form `dot` does. The reader writes it for
-    /// `object.name`.
-    Dot,
     /// `rg/intr`, `rg/host` and their `/apply` forms: the core forms that call primitives and host functions. See
     /// [`CoreForm::Intrinsic`] and the forms after it.
     Primitive(CoreForm),
@@ -139,7 +136,7 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 69] = [
+const KEYWORDS: [(&str, Keyword); 68] = [
     ("define-table-type", Keyword::Form(Form::TableType)),
     ("struct", Keyword::Form(Form::TableType)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -149,7 +146,6 @@ const KEYWORDS: [(&str, Keyword); 69] = [
     ("lambda", Keyword::Form(Form::Lambda)),
     ("case-lambda", Keyword::Form(Form::CaseLambda)),
     ("rg/table", Keyword::Form(Form::Table)),
-    ("rg/dot", Keyword::Form(Form::Dot)),
     ("rg/intr", Keyword::Form(Form::Primitive(CoreForm::Intrinsic))),
     ("rg/intr/apply", Keyword::Form(Form::Primitive(CoreForm::ApplyIntrinsic))),
     ("rg/host", Keyword::Form(Form::Primitive(CoreForm::Host))),
@@ -741,6 +737,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             [_, mut target, ref body @ ..] if !body.is_empty() && !self.is_id(target) => {
                 let mut body = body.to_vec();
                 loop {
+                    self.check_not_dotted(target)?;
                     let View::List(parts, tail) = self.engine.tree.view(target)? else { return Err(self.error(ExpandErrorKind::BadSyntax, target)) };
                     let Some((&name, params)) = parts.split_first() else { return Err(self.error(ExpandErrorKind::BadSyntax, target)) };
                     let formals = match (params, tail) {
@@ -842,7 +839,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }),
             (Form::Lambda, &[formals, ref body @ ..]) => self.lambda(stx, formals, body.to_vec()),
             (Form::Table, _) => self.core_form(CoreForm::Table, stx, items, None),
-            (Form::Dot, _) => self.core_form(CoreForm::Dot, stx, items, None),
             (Form::Primitive(form), _) => self.core_form(form, stx, items, None),
             (Form::Interpolate, _) => self.core_form(CoreForm::Interpolate, stx, items, None),
             (Form::CaseLambda, clauses) => {
@@ -851,10 +847,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             }
             (Form::Define | Form::Require | Form::Provide | Form::TableType | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
-            (Form::Set, &[target, value]) if self.is_dot(target)? => {
-                let (object, names) = crate::expander::forms::dot_parts(self, target)?;
-                crate::expander::forms::set_dot(self, stx, object, names, value)
-            }
+            (Form::Set, &[target, value]) if let Some((table, key)) = self.read_of_table(target)? => Self::exprs(vec![table, key, value], move |this, parts| {
+                Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::TableSet), parts, this.position(stx))))
+            }),
             (Form::Begin, &[_, ..]) => self.sequence(items[1..].to_vec()),
             (Form::Let, &[name, _, _, ..]) if self.is_id(name) => Ok(Step::Tail(Call::Expr(self.transform(Macro::NamedLet, stx)?))),
             (Form::Let | Form::Letrec, &[binds, ref body @ ..]) => self.binding(stx, binds, body.to_vec(), form == Form::Letrec),
@@ -978,13 +973,34 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(Step::Done(Core::Ref(place)))
     }
 
-    /// Returns whether `stx` is a use of `rg/dot` or of the core form `dot`, which `set!` takes as its target.
-    fn is_dot(&mut self, stx: Stx) -> Result<bool, ExpandError> {
-        let Some(head) = self.engine.tree.first(stx)? else { return Ok(false) };
-        if !self.is_id(head) {
-            return Ok(false);
+    /// Returns the table and the key of `stx` if it is `(rg/intr table-ref table key)`, which `set!` takes as its target. The reader writes it for `table.key`.
+    fn read_of_table(&mut self, stx: Stx) -> Result<Option<(Stx, Stx)>, ExpandError> {
+        let View::List(items, None) = self.engine.tree.view(stx)? else { return Ok(None) };
+        let &[head, name, table, key] = items.as_slice() else { return Ok(None) };
+        if !self.is_id(head) || !self.is_id(name) || self.engine.primitive(name)? != Some(Prim::Intrinsic(Intrinsic::TableRef)) {
+            return Ok(None);
         }
-        Ok(matches!(self.resolve(head)?, Binding::Keyword(Keyword::Form(Form::Dot)) | Binding::Core(CoreForm::Dot)))
+        if self.resolve(head)? != Binding::Keyword(Keyword::Form(Form::Primitive(CoreForm::Intrinsic))) {
+            return Ok(None);
+        }
+        Ok(Some((table, key)))
+    }
+
+    /// Fails if `stx`, which stands where a form binds names, is a dotted name such as `a.b`. The form would take the list that the reader
+    /// makes of it for a list of names.
+    pub(crate) fn check_not_dotted(&mut self, stx: Stx) -> Result<(), ExpandError> {
+        if self.read_of_table(stx)?.is_some() {
+            return Err(self.error(ExpandErrorKind::DottedName, stx));
+        }
+        Ok(())
+    }
+
+    /// Returns the error for `stx`, which stands where a name must and is not one.
+    pub(crate) fn not_a_name(&mut self, stx: Stx) -> ExpandError {
+        match self.check_not_dotted(stx) {
+            Ok(()) => self.error(ExpandErrorKind::BadSyntax, stx),
+            Err(error) => error,
+        }
     }
 
     fn set(&mut self, id: Stx, value: Stx) -> Result<Ex<'a, 'gc>, ExpandError> {

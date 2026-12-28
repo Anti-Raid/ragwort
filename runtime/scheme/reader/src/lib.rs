@@ -13,7 +13,7 @@
 //! - literals: booleans, `#nil`, `#none`, numbers (including complex numbers), strings, characters,
 //!   bytevectors written `#u8(1 2)`, and keywords written `#:name`
 //! - tables written `{key value ...}`, which stand for `(rg/table (key value ...))`
-//! - dotted names such as `a.b.c`, which stand for `(rg/dot a b c)`. Every part must be non-empty, and a token that may be a
+//! - dotted names such as `a.b`, which stand for `(rg/intr table-ref a 'b)`. Every part must be non-empty, and a token that may be a
 //!   number, such as `1.5` or `+inf.0`, is not split. `|a.b|` is a single identifier.
 //! - interpolated strings written `#~"text {datum} text"`. Each `{}` holds one datum. The string stands for
 //!   `(rg/interpolate ("text " datum " text"))`. In the text, `{{` and `}}` stand for one brace each. Without a `{}`, it is a plain string.
@@ -40,8 +40,8 @@ pub use error::{ErrorKind, ReadError};
 
 use ragwort_parser_scheme::{Bracket, LexError, Lexer, PieceEnd, Prefix, Token};
 
-/// The name of the form that the reader writes for a dotted name: `a.b.c` reads as `(rg/dot a b c)`.
-pub const DOT: &str = "rg/dot";
+/// The form and the primitive that the reader writes for a dotted name: `a.b` reads as `(rg/intr table-ref a 'b)`.
+const DOT: [&str; 2] = ["rg/intr", "table-ref"];
 
 use ragwort_common_types::bytevector::Bytevectors;
 use ragwort_common_types::gc::{Mutation, OutOfMemory, ScratchVec, Value};
@@ -331,21 +331,34 @@ impl<'a, 'gc, N: Copy> Reading<'a, 'gc, N> {
         build.identifier(symbol, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))
     }
 
-    /// Reads `name`, a name with dots inside it that starts at `start`, as `(rg/dot part ...)`. Each part is an identifier with a span of
-    /// its own. The head `rg/dot` spans the whole name.
+    /// Reads `name`, a name with dots inside it that starts at `start`: `a.b.c` as `(rg/intr table-ref (rg/intr table-ref a 'b) 'c)`. Each
+    /// part is an identifier with a span of its own. Each read spans the name up to the end of its key.
     fn dotted<B: Build<'gc, Node = N>>(&self, build: &mut B, name: &str, start: usize) -> Result<N, ReadError> {
-        let head = self.symbols.intern_str(&self.strings, DOT).map_err(|error| ReadError::new(error, start, self.at))?;
-        let mut items = vec![build.identifier(head, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))?];
+        let mut read = None;
         let mut from = start;
         for part in name.split('.') {
             // A folded name can differ in length from the text. The spans then stay inside the token.
             let to = (from + part.len()).min(self.at);
             let symbol = self.symbols.intern_str(&self.strings, part).map_err(|error| ReadError::new(error, start, self.at))?;
             let span = SyntaxSpan::new(self.mc, self.source, from.min(to) as u32, to as u32).expect("spans lie in the text");
-            items.push(build.identifier(symbol, span).map_err(|error| ReadError::new(error, start, self.at))?);
+            let part = build.identifier(symbol, span).map_err(|error| ReadError::new(error, start, self.at))?;
+            read = Some(match read {
+                None => part,
+                Some(table) => {
+                    let whole = SyntaxSpan::new(self.mc, self.source, start as u32, to as u32).expect("spans lie in the text");
+                    let mut items = Vec::with_capacity(4);
+                    for name in DOT {
+                        let symbol = self.symbols.intern_str(&self.strings, name).map_err(|error| ReadError::new(error, start, self.at))?;
+                        items.push(build.identifier(symbol, whole).map_err(|error| ReadError::new(error, start, self.at))?);
+                    }
+                    items.push(table);
+                    items.push(build.abbreviation(Abbreviation::Quote, part, span).map_err(|error| ReadError::new(error, start, self.at))?);
+                    build.list(&items, None, whole).map_err(|error| ReadError::new(error, start, self.at))?
+                }
+            });
             from = to + 1;
         }
-        build.list(&items, None, self.span(start)).map_err(|error| ReadError::new(error, start, self.at))
+        Ok(read.expect("a name has a part"))
     }
 
     fn dot(&mut self, at: usize) -> Result<(), ReadError> {

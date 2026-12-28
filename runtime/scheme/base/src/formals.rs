@@ -34,13 +34,14 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Parses `formals` that have optional parameters.
     pub(crate) fn formals(&mut self, formals: Stx) -> Result<Formals, ExpandError> {
+        self.check_not_dotted(formals)?;
         let View::List(items, rest) = self.engine.tree.view(formals)? else { return Err(self.error(ExpandErrorKind::BadSyntax, formals)) };
         let mut params: Vec<Param> = Vec::new();
         for at in items {
             let (id, default) = match self.engine.tree.view(at)? {
                 View::Id => (at, None),
                 View::List(parts, None) if matches!(*parts, [id, _] if self.is_id(id)) => (parts[0], Some(parts[1])),
-                _ => return Err(self.error(ExpandErrorKind::BadSyntax, at)),
+                _ => return Err(self.not_a_name(at)),
             };
             // As in Racket, a required parameter can't follow an optional one.
             if default.is_none() && params.iter().any(|param| param.default.is_some()) {

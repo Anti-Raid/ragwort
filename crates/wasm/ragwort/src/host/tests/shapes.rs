@@ -452,6 +452,37 @@ fn programs_match_an_enum_that_the_host_made() {
     }
 }
 
+/// A shape of `new_shape` and a twin of a type are no types, so both tiers refuse them.
+#[test]
+fn a_shape_that_is_no_type_has_no_tables() {
+    for options in [CompilerOptions::DEFAULT, LITE] {
+        let mut loader = Loader::scheme(32 << 20);
+        loader.options = options;
+        let module = loader.add("handler", "(require scheme)
+            (provide test)
+            (define (test value kind) (guard (c (#t (error-object-kind c))) (table-of-type? value kind)))");
+        let (value, kinds) = {
+            let mut host = loader.runtime.host().expect("memory");
+            let user = host.new_table_type("user", &["name"], &[0], None).expect("a type");
+            let twin = host.freeze_shape_keys(&user, &[0]).expect("a twin");
+            let plain = host.new_shape(&["name"]).expect("a shape");
+            let name = host.push_string("ann").expect("room");
+            let value = host.push_shaped_table(&user, &[name]).expect("room");
+            let value = host.root_slot(value).expect("room");
+            let mut kinds = Vec::new();
+            for kind in [&user, &twin, &plain] {
+                let slot = host.push_table_type(kind).expect("room");
+                kinds.push(host.root_slot(slot).expect("room"));
+            }
+            (value, kinds)
+        };
+        for (kind, expected) in kinds.iter().zip(["#t", "wrong-type", "wrong-type"]) {
+            let tested = call_with(&mut loader, &module, "test", &[&value, kind]);
+            assert_eq!(printed(&mut loader, &tested), expected);
+        }
+    }
+}
+
 /// The host makes the events, and programs only read and match them.
 #[test]
 fn a_module_of_types_can_leave_out_the_constructors() {
