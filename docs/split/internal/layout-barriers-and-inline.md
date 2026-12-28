@@ -192,9 +192,12 @@ Strings longer than 512 bytes live outside the arena (only their cached length i
 
 - the type itself,
 - the shape's `shape.thawed`, for a frozen table,
-- the `shape.plain` of either, for a table with keys that were made read-only later.
+- the `shape.plain` of either, for a table with keys that were made read-only later,
+- the `shape.parent` of the type found this way, if `type` is an enum. The types of its variants have it as their parent.
 
 A value without a shape is of no type. If `type` is not a type, the intrinsic raises the error.
+
+`(variant-index v enum)` gives the position of `v`'s type among the variants of an enum, or `#f`. `match` jumps to a clause by it. Every shape of a variant's tables, also a frozen one, has `shape.parent` and `shape.variant` of the type, so one comparison of the parent and one read answer it. The inline form needs a constant `enum`. Any other call goes to the intrinsic, which raises the error if `enum` is no enum.
 
 ### Other Inline Operations
 

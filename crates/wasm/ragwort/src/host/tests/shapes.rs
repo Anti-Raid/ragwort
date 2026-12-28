@@ -3,7 +3,7 @@ use ragwort_wasm_engine::layout::{INDEX_SHIFT, VALUE_TRUE};
 use crate::host::base::objects::{Box, TableRecord};
 use crate::host::base::{Export, GcRef, Kind, Word, records};
 use crate::host::support::{Ended, FUEL, Loader, fixnum, runtime};
-use crate::host::{CompilerOptions, Fault, Host, PrintMode, Root, Shape};
+use crate::host::{CompilerOptions, Constructors, Fault, Host, Loaded, PrintMode, Root, Shape};
 
 /// Returns `count` names of keys.
 fn names(count: usize) -> Vec<String> {
@@ -323,7 +323,9 @@ fn a_host_and_a_program_agree_on_the_type_of_a_value() {
         "(require scheme)
          (provide kinds all answers)
          (define names '(a b c d e f g h i j k l m n o p q r))
-         (define kinds (list (make-table-type 'two '(x y) '(x y)) (make-table-type 'two '(x y) '(x y)) (make-table-type 'many names names) (make-table-type 'none '() '())))
+         (enum Shape (Circle radius) Empty)
+         (define made (list (make-table-type 'two '(x y) '(x y)) (make-table-type 'two '(x y) '(x y)) (make-table-type 'many names names) (make-table-type 'none '() '())))
+         (define kinds (append made (list Shape Shape:Circle-type)))
          (define (make kind)
            (cond ((eq? kind (list-ref kinds 2)) (apply make-typed-table kind names)) ((eq? kind (list-ref kinds 3)) (make-typed-table kind)) (else (make-typed-table kind 1 2))))
          (define (forms kind)
@@ -333,8 +335,8 @@ fn a_host_and_a_program_agree_on_the_type_of_a_value() {
          (define grown (table 'x 1 'y 2))
          (table-set! grown 'z 3)
          (table-delete! grown 'x)
-         (define all (append (apply append (map forms kinds)) kinds
-           (list {'x 1 'y 2} (table-freeze! {'x 1 'y 2}) grown (table 1 2) (make-table) 1 \"text\" 'x '() (list 1) (vector 1) car)))
+         (define all (append (apply append (map forms made)) kinds
+           (list (Shape:Circle 1) (table-freeze! (Shape:Circle 1)) Shape:Empty {'x 1 'y 2} (table-freeze! {'x 1 'y 2}) grown (table 1 2) (make-table) 1 \"text\" 'x '() (list 1) (vector 1) car)))
          (define answers (map (lambda (value) (map (lambda (kind) (table-of-type? value kind)) kinds)) all))",
     );
     let mut host = loader.runtime.host().expect("memory");
@@ -357,7 +359,7 @@ fn a_host_and_a_program_agree_on_the_type_of_a_value() {
             yes += usize::from(expected);
         }
     }
-    assert_eq!((yes, lists[1].len()), (20, 36));
+    assert_eq!((yes, lists[1].len()), (25, 41));
     // A shape is no type, so no table is one of it.
     let shape = host.new_shape(&["x", "y"]).expect("a shape");
     let one = host.push_integer(1).expect("room");
@@ -368,6 +370,172 @@ fn a_host_and_a_program_agree_on_the_type_of_a_value() {
 }
 
 const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+
+/// Makes the module `bot/events` of `types` and adds it to the libraries of `loader`.
+fn add_types(loader: &mut Loader, types: &[&Shape], constructors: Constructors) -> Root {
+    let mut host = loader.runtime.host().expect("memory");
+    host.set_compiler_options(&loader.options).expect("the options");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let events = host.new_type_module("bot/events", types, constructors).expect("the module");
+    let libraries = host.push_root(&loader.libraries).expect("room");
+    let name = host.push_string("bot/events").expect("room");
+    let module = host.push_root(&events).expect("room");
+    host.table_set(libraries, name, module).expect("room");
+    events
+}
+
+/// Returns an enum with a meta table that has the key `source`.
+fn new_event(host: &mut Host<'_>) -> Shape {
+    let meta = host.new_shape(&["source"]).expect("a shape");
+    let source = host.push_string("host").expect("room");
+    let meta = host.push_shaped_table(&meta, &[source]).expect("room");
+    let top = host.base().stack_top();
+    let event = host.new_enum("Event", &[("Message", &["id", "content"]), ("Ready", &[]), ("Left", &["id"])], Some(meta)).expect("an enum");
+    assert_eq!(host.base().stack_top(), top);
+    event
+}
+
+/// Each tier makes the module of the enum, and each uses it. The module also has a type before the enum and one after it.
+#[test]
+fn programs_match_an_enum_that_the_host_made() {
+    for (types, program) in [(CompilerOptions::DEFAULT, CompilerOptions::DEFAULT), (LITE, LITE), (CompilerOptions::DEFAULT, LITE), (LITE, CompilerOptions::DEFAULT)] {
+        let mut loader = Loader::scheme(32 << 20);
+        loader.options = types;
+        let (event, user, channel) = {
+            let mut host = loader.runtime.host().expect("memory");
+            (new_event(&mut host), host.new_table_type("user", &["name"], &[], None).expect("a type"), host.new_table_type("channel", &["name"], &[], None).expect("a type"))
+        };
+        let events_module = add_types(&mut loader, &[&user, &event, &channel], Constructors::Provide);
+        loader.options = program;
+        let module = loader.add("handler", "(require scheme bot/events)
+            (provide handle make)
+            (define (handle event)
+              (list (Event? event) (variant-index event Event)
+                    (if (Event? event)
+                        (match event
+                          [(Event:Left id) (list 'left id (table-ref (table-meta event) 'source))]
+                          [Event:Ready 'ready]
+                          [(Event:Message id content) (list 'message id content (Event:Message? event))])
+                        (match event [(user name) (list 'user name)] [(channel name) (list 'channel name)] [_ 'other]))))
+            (define (make id) (list (Event:Message id \"made\") Event:Ready (table-of-type? (Event:Left id) Event:Left-type)))");
+        let values = {
+            let mut host = loader.runtime.host().expect("memory");
+            let id = host.push_integer(7).expect("room");
+            let text = host.push_string("hello").expect("room");
+            let [message, ready, left] = event.variants() else { panic!("three variants") };
+            let made = [(message, &[id, text][..]), (ready, &[]), (left, &[id]), (&user, &[text]), (&channel, &[text])];
+            let mut values = Vec::new();
+            for (kind, fields) in made {
+                let slot = host.push_shaped_table(kind, fields).expect("room");
+                assert_eq!(host.is_of_type(slot, &event), Ok(values.len() < 3));
+                assert_eq!(host.is_of_type(slot, kind), Ok(true));
+                values.push(host.root_slot(slot).expect("room"));
+            }
+            values.push(host.root_slot(id).expect("room"));
+            values
+        };
+        let expected = ["(#t 0 (message 7 \"hello\" #t))", "(#t 1 ready)", "(#t 2 (left 7 \"host\"))", "(#f #f (user \"hello\"))", "(#f #f (channel \"hello\"))", "(#f #f other)"];
+        for (value, expected) in values.iter().zip(expected) {
+            let handled = call_with(&mut loader, &module, "handle", &[value]);
+            assert_eq!(printed(&mut loader, &handled), expected);
+        }
+        let made = call_with(&mut loader, &module, "make", &[&values[5]]);
+        assert_eq!(printed(&mut loader, &made), "((Event:Message 7 \"made\") Event:Ready #t)");
+        // The host finds the enum and the types of the variants in the module too.
+        let mut host = loader.runtime.host().expect("memory");
+        let ready = host.push_root(&values[1]).expect("room");
+        for (name, expected) in [("Event", true), ("Event:Ready-type", true), ("Event:Message-type", false)] {
+            let slot = host.push_provided(&events_module, name).expect("the module").expect("the type");
+            let kind = host.table_type(slot).expect("sound memory").expect("a type");
+            assert_eq!((host.is_of_type(ready, &kind), kind.variants().len()), (Ok(expected), 0), "{name}");
+        }
+    }
+}
+
+/// The host makes the events, and programs only read and match them.
+#[test]
+fn a_module_of_types_can_leave_out_the_constructors() {
+    for (types, program) in [(CompilerOptions::DEFAULT, CompilerOptions::DEFAULT), (LITE, LITE), (CompilerOptions::DEFAULT, LITE), (LITE, CompilerOptions::DEFAULT)] {
+        let mut loader = Loader::scheme(32 << 20);
+        loader.options = types;
+        let (event, user) = {
+            let mut host = loader.runtime.host().expect("memory");
+            (new_event(&mut host), host.new_table_type("user", &["name"], &[], None).expect("a type"))
+        };
+        add_types(&mut loader, &[&event, &user], Constructors::Omit);
+        loader.options = program;
+        let module = loader.add("handler", "(require scheme bot/events)
+            (provide handle make)
+            (define (handle value)
+              (if (Event? value)
+                  (match value [(Event:Message id content) (list id content)] [Event:Ready 'ready] [(Event:Left id) id])
+                  (match value [(user name) name])))
+            (define (kind-of thunk) (guard (c (#t (error-object-kind c))) (thunk)))
+            (define (make value)
+              (list (kind-of (lambda () (user \"ann\"))) (kind-of (lambda () (Event:Message 1 2))) (map table-type? (list user Event:Message Event:Left)) (eq? user user-type) Event:Ready))");
+        let values = {
+            let mut host = loader.runtime.host().expect("memory");
+            let text = host.push_string("hello").expect("room");
+            let [message, ready, _] = event.variants() else { panic!("three variants") };
+            let mut values = Vec::new();
+            for (kind, fields) in [(message, &[text, text][..]), (ready, &[]), (&user, &[text])] {
+                let slot = host.push_shaped_table(kind, fields).expect("room");
+                values.push(host.root_slot(slot).expect("room"));
+            }
+            values
+        };
+        for (value, expected) in values.iter().zip(["(\"hello\" \"hello\")", "ready", "\"hello\""]) {
+            let handled = call_with(&mut loader, &module, "handle", &[value]);
+            assert_eq!(printed(&mut loader, &handled), expected);
+        }
+        let made = call_with(&mut loader, &module, "make", &[&values[0]]);
+        assert_eq!(printed(&mut loader, &made), "(not-procedure not-procedure (#t #t #t) #t Event:Ready)");
+    }
+}
+
+/// The reason why a program that forgets a variant of the host's enum does not load.
+#[test]
+fn a_match_must_cover_an_enum_that_the_host_made() {
+    let mut loader = Loader::scheme(32 << 20);
+    let event = new_event(&mut loader.runtime.host().expect("memory"));
+    add_types(&mut loader, &[&event], Constructors::Omit);
+    let text = "(require scheme bot/events) (define (f event) (match event [(Event:Message id content) id] [Event:Ready 0]))";
+    let mut host = loader.runtime.host().expect("memory");
+    let libraries = host.push_root(&loader.libraries).expect("room");
+    let Loaded::Failed(error) = host.load("handler", &[("handler", text)], libraries, &[]).expect("a load") else { panic!("a missing variant loaded") };
+    let error = host.push_root(&error).expect("room");
+    let problem = host.load_problem(error).expect("the problem").to_string();
+    assert!(problem.contains("match has no clause for `Event:Left`"), "{problem}");
+}
+
+#[test]
+fn a_refused_enum_leaves_the_stack_alone() {
+    let mut loader = Loader::scheme(32 << 20);
+    let mut host = loader.runtime.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let number = host.push_integer(1).expect("room");
+    let (event, other) = (new_event(&mut host), new_event(&mut host));
+    let top = host.base().stack_top();
+    assert_eq!(host.new_enum("Event", &[("Twice", &["a", "a"])], None).err(), Some(Fault::Duplicate));
+    assert_eq!(host.new_enum("Event", &[("Wide", &["a"; 65])], None).err(), Some(Fault::OutOfRange));
+    assert_eq!(host.new_enum("Event", &[("Message", &["id"])], Some(number)).err(), Some(Fault::WrongType));
+    // A variant cannot be given to programs without its enum, since `match` could not tell which ones are missing.
+    let [message, ready, left] = event.variants() else { panic!("three variants") };
+    assert_eq!(host.new_type_module("types", &[message], Constructors::Provide).err(), Some(Fault::WrongType));
+    assert_eq!(host.new_type_module("types", &[&event, message], Constructors::Provide).err(), Some(Fault::WrongType));
+    assert_eq!(host.new_type_module("types", &[&event, &event], Constructors::Provide).err(), Some(Fault::Duplicate));
+    // `match` jumps by the position of a variant, so a host that pushes them in another order, or those of another enum, is refused.
+    for variants in [[ready, message, left], [message, ready, ready], [message, ready, &other.variants()[2]]] {
+        let mixed = Shape { variants: variants.map(Shape::clone).into(), ..event.clone() };
+        assert_eq!(host.new_type_module("types", &[&mixed], Constructors::Provide).err(), Some(Fault::WrongType));
+    }
+    let same = host.new_enum("Event", &[("Message", &["id"]), ("Message", &["id"])], None).expect("an enum");
+    assert_eq!(host.new_type_module("types", &[&same], Constructors::Provide).err(), Some(Fault::Duplicate));
+    assert_eq!(host.base().stack_top(), top);
+    let empty = host.new_enum("Nothing", &[], None).expect("an enum");
+    assert!(empty.variants().is_empty() && host.new_type_module("types", &[&empty, &event], Constructors::Provide).is_ok());
+    assert_eq!(host.base().stack_top(), top);
+}
 
 /// Makes the module `bot/events` of two types and adds it to the libraries of `loader`. Returns the types `message` and `ready`, and the module.
 fn add_events(loader: &mut Loader) -> ([Shape; 2], Root) {
@@ -380,7 +548,7 @@ fn add_events(loader: &mut Loader) -> ([Shape; 2], Root) {
     let message = host.new_table_type("message", &["id", "content"], &[1], Some(meta)).expect("a type");
     let ready = host.new_table_type("ready", &[], &[], None).expect("a type");
     let top = host.base().stack_top();
-    let events = host.new_type_module("bot/events", &[&message, &ready]).expect("the module");
+    let events = host.new_type_module("bot/events", &[&message, &ready], Constructors::Provide).expect("the module");
     assert_eq!(host.base().stack_top(), top);
     let libraries = host.push_root(&loader.libraries).expect("room");
     let name = host.push_string("bot/events").expect("room");
@@ -466,14 +634,14 @@ fn a_refused_module_of_types_leaves_the_stack_alone() {
     let first = host.new_table_type("same", &["a"], &[], None).expect("a type");
     let second = host.new_table_type("same", &["b"], &[], None).expect("a type");
     let top = host.base().stack_top();
-    assert_eq!(host.new_type_module("types", &[&plain]).err(), Some(Fault::WrongType));
-    assert_eq!(host.new_type_module("types", &[&first, &second]).err(), Some(Fault::Duplicate));
+    assert_eq!(host.new_type_module("types", &[&plain], Constructors::Provide).err(), Some(Fault::WrongType));
+    assert_eq!(host.new_type_module("types", &[&first, &second], Constructors::Provide).err(), Some(Fault::Duplicate));
     // The type `a?` has the name of the predicate of `a`.
     let clashing = ["a", "a?"].map(|name| host.new_table_type(name, &[], &[], None).expect("a type"));
-    assert_eq!(host.new_type_module("types", &[&clashing[0], &clashing[1]]).err(), Some(Fault::Duplicate));
+    assert_eq!(host.new_type_module("types", &[&clashing[0], &clashing[1]], Constructors::Provide).err(), Some(Fault::Duplicate));
     assert_eq!(host.base().stack_top(), top);
-    assert!(host.new_type_module("types", &[&second]).is_ok());
-    assert!(host.new_type_module("none", &[]).is_ok());
+    assert!(host.new_type_module("types", &[&second], Constructors::Provide).is_ok());
+    assert!(host.new_type_module("none", &[], Constructors::Provide).is_ok());
     assert_eq!(host.base().stack_top(), top);
 }
 

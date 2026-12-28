@@ -12,7 +12,8 @@
 //! that no clause takes is an arity error that lists the numbers the procedure takes.
 //!
 //! `define-table-type` defines a type of tables with fixed keys: `(define-table-type point (x y))` defines the constructor `point`, the predicate `point?` and the
-//! type `point-type`. `match` destructures such a table. The `table_types` module's documentation describes the form in full.
+//! type `point-type`. `match` destructures such a table. `struct` is a short name for the form. `(enum Shape (Circle radius) Empty)` defines a type with
+//! variants, and `match` checks that its clauses cover them. The `table_types` module's documentation describes the forms in full.
 //!
 //!
 //! `case` compares its key with the data of each clause by `equal?`, as Racket does. So a string matches a datum with the same
@@ -75,6 +76,8 @@
 //! - `scheme/cont`: `call/cc` and continuation marks, which coroutines inherit for a key of `make-inherited-mark-key`
 //! - `scheme/dynamic-wind`, `scheme/coro` (coroutines), `scheme/syntax` (syntax objects)
 //! - `scheme/parameter`: `make-parameter` and `parameterize`. A coroutine keeps the parameters in effect where it was made
+//! - `scheme/datatype`: `define-datatype` and `cases`, as in "Essentials of Programming Languages". They are `syntax-case` macros
+//!   over `enum` and `match`
 //! - `scheme/weak`: weak references (`make-weak`, `weak?`, `weak/upgrade`) and ephemeron tables (`make-ephemeron-table` and the
 //!   `ephemeron-table-` procedures), which do not keep what they refer to alive
 //! - `scheme/debug`: `debug/info` and `debug/traceback`, which read the running code level by level as Luau's `debug` library does

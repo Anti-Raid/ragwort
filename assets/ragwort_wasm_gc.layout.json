@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x799ed08edb8039b2",
+  "stamp": "0xc43b9a9cb95e8077",
   "objects": {
     "pair": {
       "number": 15,
@@ -114,7 +114,8 @@
         "locked": { "offset": 112, "type": "u64" }
       },
       "header": {
-        "props": { "shift": 17, "bits": 15 }
+        "props": { "shift": 17, "bits": 15 },
+        "variant": { "shift": 32, "bits": 32 }
       }
     },
     "shape_children": {
@@ -351,7 +352,7 @@
   "value.none": { "type": "u64", "value": 68719476749 },
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
-  "object_layouts": { "type": "u64", "value": "0x9257bc851a86cb90" },
+  "object_layouts": { "type": "u64", "value": "0x23aff7735f6ec6ff" },
   "record_layouts": { "type": "u64", "value": "0x37b3ccb4e7916852" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
@@ -517,7 +518,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0xa83f9a4a3cb2059b" },
+  "intrinsics": { "type": "u64", "value": "0x0d5f2fbe00d7aeaf" },
   "kind_names": { "type": "u64", "value": "0x397f06e79e2d5c1f" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -1090,6 +1091,8 @@
   "intrinsic.table-type?.args_max": { "type": "i32", "value": 1 },
   "intrinsic.table-of-type?.args_min": { "type": "u64", "value": 2 },
   "intrinsic.table-of-type?.args_max": { "type": "i32", "value": 2 },
+  "intrinsic.variant-index.args_min": { "type": "u64", "value": 2 },
+  "intrinsic.variant-index.args_max": { "type": "i32", "value": 2 },
   "intrinsic.make-error.args_min": { "type": "u64", "value": 1 },
   "intrinsic.make-error.args_max": { "type": "i32", "value": -1 },
   "intrinsic.wrong-type.args_min": { "type": "u64", "value": 1 },

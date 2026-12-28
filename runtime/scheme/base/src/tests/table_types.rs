@@ -65,6 +65,45 @@ fn tables_of_one_type_are_equal_by_their_fields() {
     assert_eq!(point(text), "(#t #f #f #f #f #t #f)");
 }
 
+/// The name is the type then, so that a module can give its own constructor another name. Patterns use the name as before.
+#[test]
+fn a_type_can_be_without_a_constructor() {
+    let mut arena = arena();
+    let users = "(provide (table-type-out user) new-user) (define-table-type user (name (age #:mutable)) #:no-constructor)
+        (define (new-user name) (if (string? name) (make-typed-table user name 0) (error \"new-user: no name\")))";
+    module_in(&mut arena, "users", users).unwrap().unwrap();
+    let text = "(require users) (define-syntax kind-of (syntax-rules () ((_ e) (guard (c (#t (error-object-kind c))) e))))
+        (define u (new-user \"ann\")) (set! u.age 7)
+        (list u (user? u) (match u [(user name age) (list name age)]) (eq? user user-type) (struct-copy user u (age 9)) (kind-of (user \"bob\" 1)) (kind-of (new-user 5)))";
+    assert_eq!(module_in(&mut arena, "main", text).unwrap().unwrap(), "(#(struct:user \"ann\" 7) #t (\"ann\" 7) #t #(struct:user \"ann\" 9) not-procedure error)");
+}
+
+/// The compiler knows what the constructor and the predicate do, but a call that runs too early still fails.
+#[test]
+fn a_type_is_not_used_before_its_definition() {
+    let define = "(define-table-type early (x y))";
+    for used in ["(early 1 2)", "(early? 5)", "((lambda () (early 1 2)))"] {
+        assert_eq!(on_both(&format!("(define made {used}) {define} made")), "error: undefined variable", "{used}");
+        assert_eq!(on_both(&format!("(define (make) {used}) (define made (make)) {define} made")), "error: undefined variable", "{used}");
+    }
+    assert_eq!(on_both(&format!("(define (make) (early 1 2)) {define} (make)")), "#(struct:early 1 2)");
+    // The call fails before its arguments run, as the call of an ordinary procedure does.
+    for define in [define, "(define (early x y) x)"] {
+        let text = format!("(define noted 'nothing) (define (note v) (set! noted v) v) (define caught (guard (c (#t #t)) (early (note 1) 2) #f)) {define} (list caught noted)");
+        assert_eq!(on_both(&text), "(#t nothing)", "{define}");
+    }
+}
+
+/// A value that has to be compared by its parts does not end the comparison of the fields after it.
+#[test]
+fn fields_after_a_nested_value_are_compared() {
+    let text = "(define (all . values) (map (lambda (other) (equal? (point (list 1 2) 3) other)) values))
+        (define (plain . values) (map (lambda (other) (equal? {'x (list 1 2) 'y 3} other)) values))
+        (list (all (point (list 1 2) 3) (point (list 1 2) 4) (point (list 1 3) 3)) (plain {'x (list 1 2) 'y 3} {'x (list 1 2) 'y 4} {'x (list 1 3) 'y 3})
+              (equal? (point (point (list 1) 2) 3) (point (point (list 1) 2) 4)) (equal? (point (point (list 1) 2) 3) (point (point (list 1) 4) 3)))";
+    assert_eq!(point(text), "((#t #f #f) (#t #f #f) #f #f)");
+}
+
 /// Tables of one shape are compared by position and others by key. Both must give what a comparison written in Scheme gives.
 #[test]
 fn equal_tables_have_the_same_type_and_entries_whatever_their_form() {
@@ -134,6 +173,7 @@ fn a_malformed_type_is_refused() {
         ("(define-table-type point ((x #:private)))", "(x #:private)"),
         ("(define-table-type point (x) #:sealed)", "#:sealed"),
         ("(define-table-type point (x) #:meta)", "#:meta"),
+        ("(define-table-type point (x) #:no-constructor #:no-constructor)", "#:no-constructor"),
     ] {
         assert_eq!(error(text), (ExpandErrorKind::BadSyntax, place), "{text}");
     }

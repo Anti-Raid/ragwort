@@ -470,10 +470,11 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
 }
 
 /// Makes the module named `name` (a string) of the table types in the top `count` slots below `sp`, deepest first, and pops them. The module defines and provides each
-/// type as a `define-table-type` form does, so programs that require it use the types in calls and in patterns. Its code has run when this returns the module.
+/// type as a `define-table-type` form does, so programs that require it use the types in calls and in patterns. For an enum, which all its variants must follow in order, it
+/// does what an `enum` form does. If `constructors` is 0, the forms are those with `#:no-constructor`. Its code has run when this returns the module.
 ///
-/// Fails with `ERR_TYPE` if a slot holds no type, and with `ERR_DUPLICATE` if two of the types have the same name.
-pub fn type_module(name: u64, count: u32) -> u64 {
+/// Fails with `ERR_TYPE` if a slot holds no type, or if an enum and its variants are not together, and with `ERR_DUPLICATE` if two of the types have the same name.
+pub fn type_module(name: u64, count: u32, constructors: u32) -> u64 {
     let options = match OPTIONS.with(OptionsRecord::options) {
         Ok(options) => options,
         Err(status) => return report_u64(Err(status)),
@@ -499,9 +500,10 @@ pub fn type_module(name: u64, count: u32) -> u64 {
         }
         let compiler = compiler_with(options, lite);
         let _release = ReleaseOpen { compiler: &compiler, mc };
-        let loaded = Loaded::of_types(mc, symbols, name, &kinds, &compiler).map_err(|error| match error {
+        let loaded = Loaded::of_types(mc, symbols, name, &kinds, constructors != 0, &compiler).map_err(|error| match error {
             TypesError::Module(ModuleError::OutOfMemory) => ERR_OUT_OF_MEMORY,
             TypesError::Module(ModuleError::Duplicate) => ERR_DUPLICATE,
+            TypesError::Module(ModuleError::Type) => ERR_TYPE,
             TypesError::Module(_) => ERR_INVALID_ARG,
             TypesError::Compile(error) => load_error_status(&Error::Compile(error)),
         })?;

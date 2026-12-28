@@ -13,6 +13,8 @@
 //! Mutable exports are accessed dynamically at runtime via `module-ref`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::front::hash::{HashMap, HashSet};
 
@@ -25,7 +27,7 @@ use ragwort_common_core::objects::{Module, ModuleFields};
 use ragwort_common_core::PrinterDef;
 use ragwort_common_intrinsics::Intrinsic;
 
-use crate::front::table_types::{Call, Member};
+use crate::front::table_types::Call;
 use crate::front::template::Inline;
 use crate::Compiler;
 use crate::front::{Callable, CompileError, Core, Place, Prim, Var, compile_in};
@@ -99,7 +101,7 @@ pub struct Export {
     pub mutable: bool,
     /// Optional inlining template used when calls to this export can be inlined directly at call sites.
     pub inline: Option<Inline>,
-    /// The table type whose constructor this export is.
+    /// The table type whose constructor this export is, or the enum that it names.
     pub table_type: Option<Box<TypeDef>>,
     /// Language tag if this export is a macro; `slot` then holds its transformer closure (not a runtime value).
     /// Only modules with a matching language tag can expand the macro.
@@ -109,13 +111,15 @@ pub struct Export {
     pub for_syntax: bool,
 }
 
-/// A table type that a `define-table-type` form defines, as the code of a module knows it.
+/// A table type that a `define-table-type` or `enum` form defines, as the code of a module knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeDef {
     /// The module variable that holds the type.
     pub kind: u32,
     /// The names of its fields, in order.
     pub fields: Box<[Box<str>]>,
+    /// The module variables that hold the variants' types, for an enum and for each of its variants.
+    pub variants: Rc<[u32]>,
 }
 
 /// Retrieves the compiled [`Interface`] of `module`, if compilation has completed.
@@ -150,6 +154,10 @@ pub struct Warning<'gc> {
 pub enum WarningKind {
     /// A `match` clause is shadowed by an earlier catch-all clause.
     UnreachableClause,
+    /// A capitalized pattern variable is not a unit variant in scope and matches all values.
+    CapitalizedVariable,
+    /// An enum `match` mixes non-variant clauses and cannot be exhaustiveness-checked.
+    UncheckedMatch,
     /// A `case` on `(type-of x)` contains a datum that is not a valid `Kind` name.
     UnknownKind,
 }
@@ -158,6 +166,8 @@ impl std::fmt::Display for WarningKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             WarningKind::UnreachableClause => "unreachable match clause: an earlier clause already matches all values",
+            WarningKind::CapitalizedVariable => "capitalized pattern variable matches all values (no unit variant of this name is in scope); use (var Name) to silence",
+            WarningKind::UncheckedMatch => "enum match is not exhaustiveness-checked because it mixes non-variant clauses; add a `_` clause or match only variants",
             WarningKind::UnknownKind => "unknown type-of kind: this datum will never match",
         })
     }
@@ -256,7 +266,7 @@ impl<'gc> Import<'gc> {
         }
     }
 
-    /// Returns the table type whose constructor this import is, and the type itself.
+    /// Returns the table type whose constructor this import is, or the enum that it names, and the type itself.
     pub fn type_def(self, mc: &Mutation<'gc>) -> Option<(&'gc TypeDef, Value<'gc>)> {
         let def = self.export.table_type.as_deref()?;
         Some((def, self.variable(mc, def.kind)?))
@@ -681,11 +691,11 @@ pub struct ModuleBuilder<'b, 'gc> {
     assigned: HashSet<u32>,
     /// Boxed, since a module may hold thousands and an `Inline` is large.
     inlines: HashMap<u32, Box<Inline>>,
-    /// The table types of the module, by the variable that holds each.
+    /// The table types of the module and the tables of enum variants without fields, by the variable that holds each.
     kinds: HashMap<u32, Value<'gc>>,
-    /// The definitions of the table types, by the variable of the constructor.
+    /// The definitions of the table types, by the variable of the constructor or of the enum's name.
     types: HashMap<u32, TypeDef>,
-    /// The variables that `define-table-type` forms define. A program cannot assign them.
+    /// The variables that `define-table-type` and `enum` forms define. A program cannot assign them.
     type_slots: HashSet<u32>,
     /// The constructors and predicates of table types: the inline template and the type, by variable.
     procedures: HashMap<u32, (Inline, Value<'gc>)>,
@@ -1144,16 +1154,31 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         std::mem::take(&mut self.excepted).iter().position(|&(_, used)| !used)
     }
 
-    /// Exports the type, the constructor and the predicate of the table type with the constructor in `constructor`.
+    /// Exports the type, the constructor and the predicate of the table type with the constructor in `constructor`. For the variable of an enum, exports
+    /// the enum with its predicate and all its variants.
     pub fn provide_type(&mut self, mc: &Mutation<'gc>, constructor: u32) -> Result<(), ModuleError> {
-        let kind = self.kinds.get(&self.types.get(&constructor).ok_or(ModuleError::NotDefined)?.kind).copied();
-        let mut members = vec![constructor];
-        for (&slot, &(_, made)) in &self.procedures {
-            if Some(made) == kind && slot != constructor {
-                members.push(slot);
+        let def = self.types.get(&constructor).ok_or(ModuleError::NotDefined)?;
+        let mut holders = HashSet::default();
+        holders.insert(def.kind);
+        if !def.variants.contains(&def.kind) {
+            holders.extend(def.variants.iter().copied());
+        }
+        let mut kinds = HashSet::default();
+        for holder in &holders {
+            kinds.extend(self.kinds.get(holder).map(|kind| kind.to_bits()));
+        }
+        let mut members: BTreeSet<u32> = BTreeSet::new();
+        for (&slot, (_, made)) in &self.procedures {
+            if kinds.contains(&made.to_bits()) {
+                members.insert(slot);
             }
         }
-        members.extend(self.types.get(&constructor).map(|def| def.kind));
+        for (&slot, def) in &self.types {
+            if holders.contains(&def.kind) {
+                members.insert(slot);
+            }
+        }
+        members.extend(holders);
         let strings = Strings::new(mc);
         for slot in members {
             let symbol = Symbol::of(self.names[slot as usize]).expect("variables are named by symbols");
@@ -1226,14 +1251,16 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Place::Slot { slot, checked: !defined }
     }
 
-    /// Registers the table type `kind`, whose constructor is in `constructor`, and the variables that its form defines.
-    pub fn define_type(&mut self, def: TypeDef, kind: Value<'gc>, members: &[(u32, Member)]) {
-        self.kinds.insert(def.kind, kind);
-        for &(slot, member) in members {
-            self.type_slots.insert(slot);
-            if member == Member::Make {
-                self.types.insert(slot, def.clone());
-            }
+    /// Registers `value` as the constant value of variable `slot`: a table type, or the table of an enum's variant without fields.
+    pub(crate) fn hold_type(&mut self, slot: u32, value: Value<'gc>) {
+        self.kinds.insert(slot, value);
+    }
+
+    /// Registers variable `slot` of a type declaration, which a program cannot assign. `def` is the type if the variable is its constructor or names an enum.
+    pub(crate) fn define_member(&mut self, slot: u32, def: Option<TypeDef>) {
+        self.type_slots.insert(slot);
+        if let Some(def) = def {
+            self.types.insert(slot, def);
         }
     }
 
@@ -1247,10 +1274,15 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         self.procedures.insert(slot, (inline, kind));
     }
 
-    /// Returns the table type whose constructor is in `slot`.
+    /// Returns the table type whose constructor is in `slot`, or the enum that `slot` names.
     pub fn type_def(&self, slot: u32) -> Option<(&TypeDef, Value<'gc>)> {
         let def = self.types.get(&slot)?;
         Some((def, *self.kinds.get(&def.kind)?))
+    }
+
+    /// Returns the table type in variable `slot`, or the table of an enum's variant without fields.
+    pub fn held_type(&self, slot: u32) -> Option<Value<'gc>> {
+        self.kinds.get(&slot).copied()
     }
 
     /// Returns the expansion of a call of `slot` in form `form`. The expansion reads the variable first if the form that defines it may not have run.
@@ -1265,7 +1297,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Some(Call::new(inline.clone(), *kind, check))
     }
 
-    /// Returns the table type in variable `slot`, if a form before `form` defines it.
+    /// Returns the table type in variable `slot`, or the table of an enum's variant without fields, if a form before `form` defines it.
     pub fn constant(&self, slot: u32, form: u32) -> Option<Value<'gc>> {
         let &kind = self.kinds.get(&slot)?;
         if self.defined_by.get(slot as usize).is_some_and(|&by| by < form) {
@@ -1275,7 +1307,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         }
     }
 
-    /// Marks variable `slot` as mutated. Returns an error if the variable is immutable: a binding of a `define-table-type` form.
+    /// Marks variable `slot` as mutated. Returns an error if the variable is immutable: a binding of a `define-table-type` or `enum` form.
     pub fn assign(&mut self, slot: u32) -> Result<(), ModuleError> {
         if !self.assignable(slot) {
             return Err(ModuleError::Immutable);

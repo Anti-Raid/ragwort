@@ -92,7 +92,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_set_hosts` | `(decls: u64) -> i32` | required* | Declares host functions once before the first load. Required if scripts use `(rg/host ...)`. |
 | `gch_host_clash` | `() -> i32` | optional | Returns the flat index of the duplicate host function name rejected by the last `gch_set_hosts` (or `-ERR_NOT_FOUND`). |
 | `gch_load_module` | `(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64` | required | Compiles and links a Scheme module without running its forms; returns `(#t . #(module proc warnings))` or `(#nil . error)`. |
-| `gch_type_module` | `(name: u64, count: u32) -> u64` | optional | Makes a module that defines and provides the table types in the top `count` stack slots, and pops them. Returns the module, ready for use. |
+| `gch_type_module` | `(name: u64, count: u32, constructors: u32) -> u64` | optional | Makes a module that defines and provides the table types and enums in the top `count` stack slots, and pops them. With `constructors = 0`, scripts get no constructors. Returns the module, ready for use. |
 | `gch_program_code` | `(program: u64) -> i32` | required | Writes the `program_code` header (and Wasm bytes if unlinked) to `scratch` for `ragwort.host_link`; returns byte count. |
 | `gch_program` | `(program: u64, module: u64) -> u64` | required | Builds a form's program vector for `ragwort.host_link`. |
 | `gch_program_linked` | `(program: u64, link: u32) -> i32` | required | Records your host's link ID for a newly instantiated multi-form module. |
@@ -128,6 +128,8 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_shape_from_scratch` | `(count: u32, len: u32) -> u64` | optional | Creates a reusable table `Shape` from `count` packed symbol names in `scratch[..len]` (max 64). |
 | `gch_shaped_table` | `(shape: u64, count: u32) -> u64` | optional | Pops top `count` stack values into a new table of `shape` (deepest first, matching key order). |
 | `gch_shape_freeze_keys` | `(shape: u64, keys: u64) -> u64` | optional | Returns the shape with the same keys in which key `n` is read-only for each bit `n` of `keys` (`ERR_OUT_OF_BOUNDS` for a bit past the last key). Read-only keys of `shape` stay read-only. |
+| `gch_enum_type` | `(name: u64, meta: u64) -> u64` | optional | Creates an enum without variants. `name` is a string, and `meta` is the meta table of all its variants' tables, or `#f`. |
+| `gch_variant_type` | `(enum: u64, count: u32, len: u32) -> u64` | optional | Adds a variant to an enum and returns its table type. `scratch[..len]` holds `count` packed names: the full name of the variant, then its keys (max 64), which are all read-only. |
 | `gch_table_type` | `(count: u32, len: u32, mutable: u64, meta: u64) -> u64` | optional | Creates a table type from `count` packed names in `scratch[..len]`: the name of the type, then its keys (max 64). Key `n` can change if bit `n` of `mutable` is set. `meta` is the meta table of its tables, or `#f`. |
 | `gch_string_len` | `(s: u64) -> i32` | optional | Character (Unicode scalar value) count of string `s`. |
 | `gch_string_byte_len` | `(s: u64) -> i32` | optional | UTF-8 byte length of string `s`. |

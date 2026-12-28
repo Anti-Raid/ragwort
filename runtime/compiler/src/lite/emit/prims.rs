@@ -101,6 +101,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             (Intrinsic::Ge, &[left, right]) => Op::GreaterEq { to, left, right },
             (Intrinsic::VectorRef, &[vector, index]) => Op::VectorRef { to, vector, index },
             (Intrinsic::IsTableOfType, &[from, kind]) => Op::IsOfType { to, from, kind },
+            (Intrinsic::VariantIndex, &[from, kind]) => Op::VariantIndex { to, from, kind },
             (_, &[from]) => Op::IsKind { to, from, kind: intrinsic.tested_by()?.single()?.number() },
             _ => return None,
         })

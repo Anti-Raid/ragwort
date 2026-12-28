@@ -6,8 +6,8 @@
 //! read.
 //!
 //! A table literal with constant keys and a table of a type, `(make-typed-table shape v ...)`, hold every key of their shape, so their
-//! fields are the keys. `table-ref`, `table-has?` and `table-set!` with a constant key, and `table-length`, `table-frozen?` and
-//! `table?`, become reads, writes and constants. A key that the shape lacks reads the default, as the table would.
+//! fields are the keys. `table-ref`, `table-has?` and `table-set!` with a constant key, a test for a constant type, and `table-length`,
+//! `table-frozen?` and `table?`, become reads, writes and constants. A key that the shape lacks reads the default, as the table would.
 //!
 //! One other use, such as the call that cp0 keeps beside a procedure it inlined in case the procedure changes, does not keep the
 //! allocation: it moves there, made from the fields as they are then. That is the same object to the program only if the use runs
@@ -220,6 +220,11 @@ impl<'id, 'gc> L2<'id, 'gc> {
             (Allocation::Table(shape, _), Intrinsic::TableLength, 1) => Use::Constant(Value::fixnum(i64::try_from(shape.len(mc)).ok()?)?),
             (Allocation::Table(_, frozen), Intrinsic::IsTableFrozen, 1) => Use::Constant(Value::boolean(frozen)),
             (Allocation::Table(..), Intrinsic::IsTable, 1) => Use::Constant(Value::TRUE),
+            (Allocation::Table(shape, _), Intrinsic::IsTableOfType, 2) => Use::Constant(Value::boolean(shape.is_of(mc, Shape::of_type(mc, self[args[1]].quoted()?)?))),
+            (Allocation::Table(shape, _), Intrinsic::VariantIndex, 2) => Use::Constant(match shape.variant_in(mc, Shape::of_enum(mc, self[args[1]].quoted()?)?) {
+                Some(variant) => Value::fixnum(i64::from(variant))?,
+                None => Value::FALSE,
+            }),
             _ => return None,
         };
         Some((var, field))

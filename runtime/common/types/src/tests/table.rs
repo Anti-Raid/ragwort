@@ -1656,6 +1656,9 @@ fn a_typed_table_keeps_its_type() {
         half.freeze_keys(mc, &[y]).unwrap();
         let frozen = shaped(mc, point, &[Some(1), Some(2)]);
         frozen.freeze(mc).unwrap();
+        // The shape of a table with read-only keys is a twin of the type, and no type itself.
+        let twin = half.shape(mc).unwrap();
+        assert_eq!((twin == point, twin.type_of(mc), Shape::of_type(mc, twin.value(mc))), (false, Some(point), None));
         // Each single key, frozen or not, takes a twin, and twins that find no free slot are not shared.
         for table in [made, half, frozen] {
             assert_eq!((table.is_of(mc, point), table.is_of(mc, lookalike), table.type_of(mc)), (true, false, Some(point)));
@@ -1664,11 +1667,47 @@ fn a_typed_table_keeps_its_type() {
             assert_eq!(table.set_meta(mc, None), Err(TableError::Immutable));
             let copy = table.copy(mc).unwrap();
             assert_eq!((copy.type_of(mc), copy.is_frozen(mc), copy.meta(mc)), (Some(point), false, meta.value(mc)));
+            assert_eq!((copy.is_sealed(mc), copy.is_strict(mc), copy.set(mc, other, fix(5))), (true, true, Err(TableError::Absent)));
             assert_eq!(entries(mc, table), [(x, fix(1)), (y, fix(2))]);
         }
         assert_eq!((made.set(mc, y, fix(5)), made.set(mc, other, fix(5))), (Ok(()), Err(TableError::Absent)));
         assert_eq!((half.set(mc, y, fix(5)), frozen.set(mc, y, fix(5))), (Err(TableError::Immutable), Err(TableError::Immutable)));
         assert_eq!((plain.set(mc, other, fix(5)), plain.type_of(mc)), (Ok(()), None));
+    });
+}
+
+#[test]
+fn a_table_of_a_variant_is_of_its_enum() {
+    arena().mutate(|mc| {
+        let (tables, strings) = (Tables::new(mc), Strings::new(mc));
+        let (x, y) = (symbol(mc, "x"), symbol(mc, "y"));
+        let (first, second) = (tables.make_enum(from_str(&strings, "first").unwrap(), None).unwrap(), tables.make_enum(from_str(&strings, "second").unwrap(), None).unwrap());
+        let some = tables.make_variant(first, from_str(&strings, "first:some").unwrap(), &[x, y]).unwrap();
+        let none = tables.make_variant(first, from_str(&strings, "first:none").unwrap(), &[]).unwrap();
+        let other = make_type(mc, "point", &[x, y], 0, None);
+        assert_eq!((first.is_enum(mc), some.is_enum(mc), other.is_enum(mc)), (true, false, false));
+        assert_eq!((some.enum_of(mc), none.enum_of(mc), first.enum_of(mc), other.enum_of(mc)), (Some(first), Some(first), None, None));
+        assert_eq!((first.takes(mc, 0), none.takes(mc, 0), some.takes(mc, 2), some.takes(mc, 1)), (false, true, true, false));
+        assert_eq!((Shape::of_type(mc, first.value(mc)), Shape::of_type(mc, some.value(mc))), (Some(first), Some(some)));
+        let made = shaped(mc, some, &[Some(1), Some(2)]);
+        let frozen = shaped(mc, some, &[Some(1), Some(2)]);
+        frozen.freeze(mc).unwrap();
+        for table in [made, frozen, made.copy(mc).unwrap()] {
+            assert_eq!((table.type_of(mc), table.is_of(mc, some), table.is_of(mc, first)), (Some(some), true, true));
+            assert_eq!((table.is_of(mc, none), table.is_of(mc, second), table.is_of(mc, other)), (false, false, false));
+            assert_eq!([first, second, other].map(|kind| kind.variant_index(mc, table.value(mc))), [fix(0), Value::FALSE, Value::FALSE]);
+            assert_eq!(table.set(mc, x, fix(5)), Err(TableError::Immutable));
+        }
+        assert_eq!(first.variant_index(mc, shaped(mc, none, &[]).value(mc)), fix(1));
+        assert_eq!((first.variant_count(mc), second.variant_count(mc)), (2, 0));
+        // The variants have the meta table of the enum.
+        let meta = tables.make().unwrap();
+        let marked = tables.make_enum(from_str(&strings, "marked").unwrap(), Some(meta)).unwrap();
+        let only = tables.make_variant(marked, from_str(&strings, "marked:only").unwrap(), &[x]).unwrap();
+        assert_eq!((shaped(mc, only, &[Some(1)]).meta(mc), shaped(mc, none, &[]).meta(mc)), (meta.value(mc), Value::FALSE));
+        let plain = shaped(mc, tables.shape(&[x, y]).unwrap(), &[Some(1), Some(2)]);
+        assert_eq!([plain.value(mc), fix(5), some.value(mc)].map(|value| first.variant_index(mc, value)), [Value::FALSE; 3]);
+        assert_eq!((plain.is_of(mc, first), shaped(mc, other, &[Some(1), Some(2)]).is_of(mc, first)), (false, false));
     });
 }
 

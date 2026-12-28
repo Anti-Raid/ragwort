@@ -110,6 +110,9 @@ pub enum ExpandErrorKind {
     LabelInLambda,
     /// The code uses a macro of another language. The macro's output is not made of core forms, so only its own language can expand it.
     Language,
+    /// A `match` over the variants of an enum has no clause for some variants, and no clause that matches every value. `missing` names
+    /// those variants, as in `` `Shape:Circle`, `Shape:Rect` ``.
+    MissingVariant { missing: Box<str> },
     /// An arena operation that expansion needed failed, for example because the arena ran out of memory.
     Arena(ragwort_common_types::Error),
 }
@@ -176,6 +179,7 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Label => "break or continue outside enclosing loop",
             ExpandErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",
             ExpandErrorKind::Language => "macro from incompatible language",
+            ExpandErrorKind::MissingVariant { missing } => return write!(formatter, "match has no clause for {missing}: add one, or a `_` clause"),
             ExpandErrorKind::Arena(ragwort_common_types::Error::OutOfMemory) => "out of memory",
             ExpandErrorKind::Arena(other) => ragwort_common_core::Fault::from(*other).message(),
         })

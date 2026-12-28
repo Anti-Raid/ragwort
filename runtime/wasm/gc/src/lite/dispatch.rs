@@ -390,6 +390,14 @@ impl<'gc> Machine<'_, 'gc> {
                     self.table_set(frame.code, frame.cell(pc)?, frame.get(table), frame.get(from))?;
                     pc += 1;
                 }
+                Op::VariantIndex { to, from, kind } => {
+                    let (value, kind) = (frame.get(from), frame.get(kind));
+                    let answer = match Shape::of_enum(mc, kind) {
+                        Some(kind) => kind.variant_index(mc, value),
+                        None => self.intrinsic(Intrinsic::VariantIndex, &[value, kind])?,
+                    };
+                    frame.set(to, answer);
+                }
                 Op::IsOfType { to, from, kind } => {
                     let (value, kind) = (frame.get(from), frame.get(kind));
                     let answer = match Shape::of_type(mc, kind) {

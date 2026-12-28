@@ -280,6 +280,8 @@ exports! {
     ShapedTable = "gch_shaped_table" (I64, I32) -> I64;
     ShapeFreezeKeys = "gch_shape_freeze_keys" (I64, I64) -> I64;
     TableType = "gch_table_type" (I32, I32, I64, I64) -> I64;
+    EnumType = "gch_enum_type" (I64, I64) -> I64;
+    VariantType = "gch_variant_type" (I64, I32, I32) -> I64;
     InternFromScratch = "gch_intern_from_scratch" (I32) -> I64;
     SymbolToScratch = "gch_symbol_to_scratch" (I64) -> I32;
     StringLen = "gch_string_len" (I64) -> I32;
@@ -294,7 +296,7 @@ exports! {
     ResumeCoroutineError = "gch_resume_coroutine_error" (I64, I64) -> I32;
     RunClose = "gch_run_close" (I64, I64) -> I32;
     LoadModule = "gch_load_module" (I64, I64, I64, I64) -> I64;
-    TypeModule = "gch_type_module" (I64, I32) -> I64;
+    TypeModule = "gch_type_module" (I64, I32, I32) -> I64;
     SetHosts = "gch_set_hosts" (I64) -> I32;
     HostClash = "gch_host_clash" () -> I32;
     CompilerOptionsAddr = "gch_compiler_options_addr" () -> I32;

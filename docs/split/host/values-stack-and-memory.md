@@ -183,6 +183,13 @@ Scripts make types with `define-table-type`. A host has two ways to get one:
 1. **Take the type of a module.** A library has `(define-table-type message (id (content #:mutable)))` and provides `message-type`. Read it once with `gch_module_get`. Scripts can then use the fields in `match`.
 2. **Make the type** with `gch_table_type`, and give it to scripts in a module: see [A Module of Table Types](loading-and-coroutines.md#a-module-of-table-types-gch_type_module). Scripts can then do everything that they can do with a type of a library. You can also pass the type as a plain value. Then scripts can only read fields and test for it with `(table-of-type? v type)`, because `match` needs to know the fields when the script is compiled.
 
+If a value can be one of several types, use an enum. Then a `match` that forgets one of them is an error when the script is loaded, and `match` jumps to the right clause. Scripts write `(enum Event (Message id content) Ready)`. A host has the same two ways:
+
+1. **Take the types from a module.** Read the type of each variant, such as `Event:Message-type`.
+2. **Make the enum** with `gch_enum_type(name, meta)`. Then add each variant with `gch_variant_type(enum, count, total_len)`, in the order that you want. The packed names are the full name of the variant, `Event:Message`, and its keys. Add all variants before you give the enum to scripts in a module.
+
+No table is made of the enum itself. Make tables of the types of its variants.
+
 Then make tables with `gch_shaped_table(type, count)`, or write them [in linear memory](optional-fast-paths.md) as for any shape. Each call of `gch_table_type` gives a new type, also for the same names, so make it once and keep it in a root slot.
 
-To find out if a table has a type, read its shape: `table_record.shape`, or `table.shape` of the table at `table_record.own` if that isn't `0`. Follow `shape.thawed` if it isn't `0`, then `shape.plain` if it isn't `0`. The table has the type if you arrive at the type itself. A shape is a type if `shape.props` has the bit `shape.typed`.
+To find out if a table has a type, read its shape: `table_record.shape`, or `table.shape` of the table at `table_record.own` if that isn't `0`. Follow `shape.thawed` if it isn't `0`, then `shape.plain` if it isn't `0`. The table has the type if you arrive at the type itself. A table of a variant also is of the enum that its type's `shape.parent` is. A shape is a type if `shape.props` has the bit `shape.typed`.

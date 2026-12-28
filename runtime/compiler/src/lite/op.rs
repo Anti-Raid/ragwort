@@ -180,6 +180,8 @@ pub enum Op {
     VectorLength { to: u8, from: u8 },
     /// Tests whether the value in `from` is a table of the type in `kind`.
     IsOfType { to: u8, from: u8, kind: u8 },
+    /// Finds the position of the type of the value in `from` among the variants of the enum in `kind`. It is `#f` for any other value.
+    VariantIndex { to: u8, from: u8, kind: u8 },
     Unbox { to: u8, from: u8 },
     SetBox { target: u8, from: u8 },
 

@@ -48,7 +48,7 @@ enum Part {
 }
 
 /// Mapping from Scheme procedure names used by built-in macros to their underlying intrinsic or request names.
-const PRIMITIVES: [(&str, &str); 24] = [
+const PRIMITIVES: [(&str, &str); 27] = [
     ("eq?", "eq?"),
     ("equal?", "equal?"),
     ("eqv?", "eqv?"),
@@ -67,7 +67,10 @@ const PRIMITIVES: [(&str, &str); 24] = [
     ("vector-ref", "vector-ref"),
     ("vector-length", "vector-length"),
     ("table-of-type?", "table-of-type?"),
+    ("variant-index", "variant-index"),
     ("table-ref", "table-ref"),
+    ("make-typed-table", "make-typed-table"),
+    ("wrong-type", "wrong-type"),
     ("void", "void"),
     ("raise", "raise"),
     ("call-with-mark", "with-mark"),
@@ -208,6 +211,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Macro::CondExpand, clauses) => self.cond_expand(stx, clauses),
             (Macro::Features, []) => self.features(stx),
             (Macro::Match, &[expr, ref clauses @ ..]) => self.match_form(stx, expr, clauses),
+            (Macro::StructCopy, &[name, expr, ref updates @ ..]) => self.struct_copy(stx, name, expr, updates),
             (Macro::NamedLet, &[name, binds, ref body @ ..]) => {
                 let (vars, inits) = self.bindings_of(binds)?;
                 let formals = self.list(&vars, stx)?;

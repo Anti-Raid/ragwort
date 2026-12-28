@@ -63,6 +63,9 @@ fn load_failure(failure: &LoadProblem) -> Error {
             return Error::Expand(ExpandError { kind, start, end });
         }
     }
+    if let Some(missing) = problem.strip_prefix("match has no clause for ").and_then(|rest| rest.strip_suffix(": add one, or a `_` clause")) {
+        return Error::Expand(ExpandError { kind: MissingVariant { missing: missing.into() }, start, end });
+    }
     if let Some(kind) = arity_error(problem) {
         return Error::Expand(ExpandError { kind, start, end });
     }
@@ -4278,8 +4281,10 @@ fn warnings_of(text: &str) -> Vec<(module::WarningKind, String)> {
 }
 
 /// The kinds of warning that a load can give, found again by their messages.
-const WARNING_KINDS: [module::WarningKind; 2] = [
+const WARNING_KINDS: [module::WarningKind; 4] = [
     module::WarningKind::UnreachableClause,
+    module::WarningKind::CapitalizedVariable,
+    module::WarningKind::UncheckedMatch,
     module::WarningKind::UnknownKind,
 ];
 
@@ -4531,6 +4536,8 @@ mod large;
 
 #[path = "lite.rs"]
 mod lite;
+#[path = "enums.rs"]
+mod enums;
 #[path = "table_types.rs"]
 mod table_types;
 

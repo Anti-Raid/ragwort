@@ -134,6 +134,7 @@ Cold or bulky code paths are factored into shared Wasm helper functions emitted 
 | **Flonum op** | Arithmetic/comparison (`+`, `-`, `*`, `/`, `=`, `<`, `>`, `<=`, `>=`) on inline flonums / mixed fixnum+flonum | two operands (returns `BROKEN` for boxed/NaN/Inf/edge cases -> intrinsic) |
 | **Keyed read / write** | Dynamic-key `table-ref` / `table-has?` / `table-set!` | `table`, `key`, and `default` or `value` (returns `BROKEN` -> intrinsic) |
 | **Type test** | `table-of-type?` | `table`, `type` (returns `BROKEN` -> intrinsic) |
+| **Variant number** | `variant-index` with a constant enum | `table`, `enum` (returns `BROKEN` -> intrinsic) |
 | **Table / string length** | `table-length` or `string-length` | `table` or `string` (returns `BROKEN` -> intrinsic) |
 | **Character** | `string-ref` (by index or cursor) | `string`, `index_or_cursor` (returns `BROKEN` -> intrinsic) |
 | **Cursor after** | `string-cursor-after` | `cursor`, `char` (returns `BROKEN` -> intrinsic) |

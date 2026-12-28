@@ -21,7 +21,7 @@ use ragwort_wasm_layout::{
     FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
     HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT,
     INLINE_STRING_TAG, KINDS, KIND_CONSTANTS, LENGTH_SHIFT, MARKS_OFFSET, MODULE, OBJECT_TAG, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL,
-    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_PLAIN, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET,
+    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_PARENT, SHAPE_PLAIN, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET,
     SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
     TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
@@ -367,6 +367,9 @@ pub enum Helper {
     /// Tests whether a value is a table of a type. Its parameters are the value and the type. It returns a boolean, or `Value::BROKEN` if the
     /// second is no type, and for a compact table that grew past its shape.
     TableOfType,
+    /// Returns the number of a table's type among the variants of an enum, or `#f`. Its parameters are the value and the enum, which
+    /// it does not check. It returns `Value::BROKEN` for a compact table that grew past its shape.
+    VariantIndex,
     /// Returns the number of entries of a table, or `Value::BROKEN` for any other value and for a compact table that grew past its shape.
     TableLength,
     /// Returns the number of characters of a string, or `Value::BROKEN` for any other value and if they have to be counted.
@@ -409,7 +412,7 @@ impl Helper {
             Helper::WriteBarrier | Helper::TableRead => 3,
             Helper::TableWrite => 4,
             Helper::Hinted(_, values) => values,
-            Helper::Float(_) | Helper::TableOfType | Helper::StringRef | Helper::CursorAfter => 2,
+            Helper::Float(_) | Helper::TableOfType | Helper::VariantIndex | Helper::StringRef | Helper::CursorAfter => 2,
             Helper::KeyedRead | Helper::KeyedWrite => 3,
             Helper::TableLength | Helper::StringLength => 1,
         }
@@ -715,6 +718,7 @@ impl FastPaths {
             Helper::KeyedRead => paths.read_keyed(&mut code, Search::after(params), wide),
             Helper::KeyedWrite => paths.write_keyed(&mut code, Search::after(params), wide),
             Helper::TableOfType => paths.table_of_type(&mut code, wide),
+            Helper::VariantIndex => paths.variant_index(&mut code, wide),
             Helper::TableLength => paths.table_length(&mut code),
             Helper::StringLength => paths.string_length(&mut code),
             Helper::StringRef => paths.string_ref(&mut code, cell, wide),
@@ -730,14 +734,7 @@ impl FastPaths {
         code.block(BlockType::Empty);
         self.is_object(code, kind, SHAPE);
         code.i32_eqz().br_if(0);
-        self.is_object(code, table, TABLE_RECORD);
-        code.if_(BlockType::Empty);
-        self.object_field(code, table, TABLE_RECORD, TABLE_RECORD_SHAPE);
-        code.local_tee(wide).i64_eqz().br_if(1).else_();
-        self.is_object(code, table, TABLE);
-        code.i32_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end();
-        self.object_field(code, table, TABLE, TABLE_SHAPE);
-        code.local_tee(wide).i64_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end().end();
+        self.shape_of_table(code, table, wide);
         // The shape of an instance is the type. With read-only keys it is a twin of the type, and for a frozen table a twin of either.
         self.return_if_shape_is(code, wide, kind);
         self.member_header(code, wide);
@@ -746,15 +743,55 @@ impl FastPaths {
         self.return_if_shape_is(code, wide, kind);
         code.end();
         self.member_header(code, wide);
-        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_PLAIN))).local_set(wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_PLAIN))).local_tee(self.result).i64_const(0).i64_ne().if_(BlockType::Empty);
+        code.local_get(self.result).local_set(wide);
+        self.return_if_shape_is(code, wide, kind);
+        code.end();
+        // The parent of a variant's type is its enum. The parent of any other shape is no type.
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_PARENT))).local_set(wide);
         self.return_if_shape_is(code, wide, kind);
         code.i64_const(FALSE as i64).return_().end().i64_const(BROKEN as i64);
     }
 
+    /// Emits the body of [`Helper::VariantIndex`].
+    fn variant_index(&self, code: &mut InstructionSink<'_>, wide: u32) {
+        let (table, kind) = (0, 1);
+        code.block(BlockType::Empty);
+        self.shape_of_table(code, table, wide);
+        // A twin of a variant's type has the parent and the number of the type.
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_PARENT))).local_set(self.result);
+        self.shape_is(code, self.result, kind);
+        code.i32_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end();
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(0)).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().i64_const(1).i64_shl().return_();
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Sets local `shape` to the shape word of the table in local `table`. The helper returns `#f` for a value that is no table and a table without a
+    /// shape, and the code branches out of the innermost block for a compact table that grew past its shape.
+    fn shape_of_table(&self, code: &mut InstructionSink<'_>, table: u32, shape: u32) {
+        self.is_object(code, table, TABLE_RECORD);
+        code.if_(BlockType::Empty);
+        self.object_field(code, table, TABLE_RECORD, TABLE_RECORD_SHAPE);
+        code.local_tee(shape).i64_eqz().br_if(1).else_();
+        self.is_object(code, table, TABLE);
+        code.i32_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end();
+        self.object_field(code, table, TABLE, TABLE_SHAPE);
+        code.local_tee(shape).i64_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end().end();
+    }
+
+    /// Pushes whether the shape word in local `shape` names the shape in local `kind`.
+    fn shape_is(&self, code: &mut InstructionSink<'_>, shape: u32, kind: u32) {
+        code.local_get(shape).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(SHAPE.reference_bits() as i64).i64_or();
+        code.local_get(kind).i64_eq();
+    }
+
     /// Returns `#t` from the helper if the shape word in local `shape` names the type in local `kind`.
     fn return_if_shape_is(&self, code: &mut InstructionSink<'_>, shape: u32, kind: u32) {
-        code.local_get(shape).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(SHAPE.reference_bits() as i64).i64_or();
-        code.local_get(kind).i64_eq().if_(BlockType::Empty).i64_const(TRUE).return_().end();
+        self.shape_is(code, shape, kind);
+        code.if_(BlockType::Empty).i64_const(TRUE).return_().end();
     }
 
     /// Emits the body of [`Helper::TableWrite`]. It writes to a compact table or a table with a shape that has the key. A key that is

@@ -46,6 +46,8 @@
 (define table-type? (lambda (v) (rg/intr table-type? v)))
 (define make-typed-table (lambda (type . values) (rg/intr/apply make-typed-table type values)))
 (define table-of-type? (lambda (v type) (rg/intr table-of-type? v type)))
+; Returns the position of the variant of `v` in the enum `type`, counted from 0 in the order of the `enum` form, or `#f` if `v` is not of that enum.
+(define variant-index (lambda (v type) (rg/intr variant-index v type)))
 (define table->vector (lambda (t) (rg/intr table->vector t)))
 (define table-copy (lambda (t) (rg/intr table-copy t)))
 (define table-meta (lambda (t) (rg/intr table-meta t)))

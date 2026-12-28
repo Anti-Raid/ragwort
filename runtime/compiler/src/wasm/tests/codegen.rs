@@ -14,8 +14,9 @@ use ragwort_common_core::kind::Kind;
 use crate::front::{Core, Lambda, Place};
 use ragwort_common_types::gc::Arena;
 use ragwort_common_types::pair::Pair;
-use ragwort_common_types::string::Strings;
+use ragwort_common_types::string::{Strings, from_str};
 use ragwort_common_types::symbol::Symbol;
+use ragwort_common_types::table::Tables;
 use ragwort_wasm_layout::{
     FLONUM_MASK, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support, VECTOR, WASM_CLAUSES,
     WINDOW_BASE, WINDOW_COUNT, WINDOW_DELIMITER, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
@@ -2344,6 +2345,26 @@ fn a_read_or_write_of_a_table_calls_the_runtime_only_to_fill_its_cell() {
 /// Returns the read of the key `name` of the table in variable 90.
 fn local_read<'gc>(mc: &Mutation<'gc>, name: &str) -> Core<'gc> {
     prim(Intrinsic::TableRef, vec![var(90), Core::Quote(symbol(mc, name))])
+}
+
+/// A test for a type does not keep a table that is otherwise only read, so the code makes no table.
+#[test]
+fn a_local_table_whose_type_is_tested_is_not_made() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let (tables, strings, x) = (Tables::new(mc), Strings::new(mc), symbol(mc, "x"));
+        let whole = tables.make_enum(from_str(&strings, "whole").unwrap(), None).unwrap();
+        let kind = tables.make_variant(whole, from_str(&strings, "whole:one").unwrap(), &[x]).unwrap();
+        let other = tables.make_variant(whole, from_str(&strings, "whole:two").unwrap(), &[x]).unwrap();
+        let tests = [(Intrinsic::IsTableOfType, kind), (Intrinsic::IsTableOfType, whole), (Intrinsic::IsTableOfType, other), (Intrinsic::VariantIndex, whole)];
+        for (test, tested) in tests {
+            let made = prim(Intrinsic::MakeShapedTable, vec![Core::Quote(kind.value(mc)), slot(0, false)]);
+            let call = prim(test, vec![var(90), Core::Quote(tested.value(mc))]);
+            let (_, compiled) = both(mc, &let_(vec![(90, made)], prim(Intrinsic::Gcd, vec![call, local_read(mc, "x")])));
+            let compiled = compiled.expect("it compiles");
+            assert_eq!(intrinsics_of(&compiled.bytes), (vec!["gci_gcd".to_string()], vec!["gci_gcd".to_string()]), "{test:?}");
+        }
+    });
 }
 
 /// A table that only reads and writes of its keys use is never made, so the code calls no intrinsic but the one that takes the values.

@@ -2,10 +2,10 @@
 
 use ragwort_common_core::Fault;
 use ragwort_common_intrinsics::Intrinsic;
-use ragwort_common_types::gc::Value;
+use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
-use ragwort_common_types::symbol::Symbols;
+use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::table::{SHAPE_KEYS, Shape, ShapeError, Table, Tables};
 use ragwort_common_types::vector::{AnyVector, VectorError, Vectors};
 
@@ -222,31 +222,72 @@ pub fn table_type(count: u32, len: u32, mutable: u64, meta: u64) -> u64 {
         if keys as usize > SHAPE_KEYS || u64::BITS - mutable.leading_zeros() > keys {
             return Err(ERR_OUT_OF_BOUNDS);
         }
-        let meta = Value::from_bits(meta);
-        let meta = if meta == Value::FALSE {
-            None
-        } else {
-            Some(Table::of(meta).ok_or(ERR_TYPE)?)
-        };
-        // A new name makes a string, a symbol and a shape, and so does the type.
-        let mut names = scratch.texts(mc, count, 3 * SMALL)?;
-        let strings = Strings::new(mc);
-        let symbols = Symbols::of_arena(mc).map_err(code)?;
-        let name = symbols.intern_str(&strings, names.next().ok_or(ERR_INVALID_ARG)??).map_err(code)?;
-        let mut fields = Vec::with_capacity(keys as usize);
-        for key in names {
-            fields.push(symbols.intern_str(&strings, key?).map_err(code)?.value(mc));
-        }
-        match Tables::new(mc).make_type(name.name(mc), &fields, mutable, meta) {
-            Ok(kind) => Ok(kind.value(mc)),
-            Err(ShapeError::Duplicate(_)) => Err(ERR_DUPLICATE),
-            Err(ShapeError::Identity(_)) => Err(ERR_INVALID_ARG),
-            Err(ShapeError::TooMany(_)) => Err(ERR_OUT_OF_BOUNDS),
-            Err(ShapeError::Arena(error)) => Err(code(error)),
-        }
+        let meta = type_meta(meta)?;
+        let (name, fields) = type_names(mc, &scratch, count)?;
+        Ok(Tables::new(mc).make_type(name.name(mc), &fields, mutable, meta).map_err(type_status)?.value(mc))
     });
     scratch.give_back();
     made
+}
+
+/// Returns a new enum with the name `name`, a string. It has no variants yet: see [`variant_type`]. The tables of all its variants have the meta table `meta`, or none if it
+/// is `#f`.
+pub fn enum_type(name: u64, meta: u64) -> u64 {
+    with_mutation_u64(|mc| {
+        let name = Strings::new(mc).string(Value::from_bits(name)).ok_or(ERR_TYPE)?;
+        let meta = type_meta(meta)?;
+        room(mc, 3 * SMALL)?;
+        Ok(Tables::new(mc).make_enum(name, meta).map_err(type_status)?.value(mc))
+    })
+}
+
+/// Adds a variant to the enum `whole`, after those that it has, and returns the variant's type. The first `len` bytes of the scratch buffer hold `count` texts: the name of
+/// the type, then its keys, which are all read-only.
+pub fn variant_type(whole: u64, count: u32, len: u32) -> u64 {
+    let Some(scratch) = Scratch::take(len) else { return ERROR_SENTINEL };
+    let made = with_mutation_u64(|mc| {
+        let whole = Shape::of_enum(mc, Value::from_bits(whole)).ok_or(ERR_TYPE)?;
+        if count as usize > 1 + SHAPE_KEYS {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let (name, fields) = type_names(mc, &scratch, count)?;
+        Ok(Tables::new(mc).make_variant(whole, name.name(mc), &fields).map_err(type_status)?.value(mc))
+    });
+    scratch.give_back();
+    made
+}
+
+/// Returns the meta table `meta` of a new type, or `None` if it is `#f`.
+fn type_meta<'gc>(meta: u64) -> Result<Option<Table<'gc>>, i32> {
+    let meta = Value::from_bits(meta);
+    if meta == Value::FALSE {
+        return Ok(None);
+    }
+    Ok(Some(Table::of(meta).ok_or(ERR_TYPE)?))
+}
+
+/// Returns the name of a new type and its keys, which are the `count` texts in `scratch`.
+fn type_names<'gc>(mc: &Mutation<'gc>, scratch: &Scratch, count: u32) -> Result<(Symbol<'gc>, Vec<Value<'gc>>), i32> {
+    // A new name makes a string, a symbol and a shape, and so does the type.
+    let mut names = scratch.texts(mc, count, 3 * SMALL)?;
+    let strings = Strings::new(mc);
+    let symbols = Symbols::of_arena(mc).map_err(code)?;
+    let name = symbols.intern_str(&strings, names.next().ok_or(ERR_INVALID_ARG)??).map_err(code)?;
+    let mut fields = Vec::with_capacity(count as usize);
+    for key in names {
+        fields.push(symbols.intern_str(&strings, key?).map_err(code)?.value(mc));
+    }
+    Ok((name, fields))
+}
+
+/// Returns the status for a type that could not be made.
+fn type_status(error: ShapeError) -> i32 {
+    match error {
+        ShapeError::Duplicate(_) => ERR_DUPLICATE,
+        ShapeError::Identity(_) => ERR_INVALID_ARG,
+        ShapeError::TooMany(_) => ERR_OUT_OF_BOUNDS,
+        ShapeError::Arena(error) => code(error),
+    }
 }
 
 /// Returns a table of `shape` whose values are the top `count` slots below `sp`, deepest first, and pops them. Keys

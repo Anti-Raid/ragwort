@@ -117,6 +117,8 @@ const SEALED: u32 = 1 << 2;
 pub(crate) const STRICT: u32 = 1 << 3;
 /// Property of a shape: it is a type or a twin of one.
 pub(crate) const TYPED: u32 = 1 << 4;
+/// Property of a type: it is an enum, whose tables are those of its variants. A variant is a type with the enum as its parent.
+const ENUM: u32 = 1 << 5;
 /// Minimum value-array capacity for a shaped table.
 const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
@@ -372,6 +374,56 @@ impl<'gc> Shape<'gc> {
         shape.type_of(mc).filter(|&plain| plain == shape)
     }
 
+    /// Returns the enum that `value` is, or `None` for any other value.
+    pub fn of_enum(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Self> {
+        Self::of_type(mc, value).filter(|kind| kind.is_enum(mc))
+    }
+
+    /// Returns whether `self` is an enum. No table is made of the enum itself.
+    pub fn is_enum(self, mc: &Mutation<'gc>) -> bool {
+        self.0.props(mc) & ENUM != 0
+    }
+
+    /// Returns how many variants the enum `self` has.
+    pub fn variant_count(self, mc: &Mutation<'gc>) -> usize {
+        self.0.variant(mc) as usize
+    }
+
+    /// Returns the enum that the type `self` is a variant of.
+    pub fn enum_of(self, mc: &Mutation<'gc>) -> Option<Self> {
+        self.type_of(mc)?.parent(mc).filter(|parent| parent.is_enum(mc))
+    }
+
+    /// Returns whether tables of this shape are of the type `kind`, or of a variant of the enum `kind`.
+    pub fn is_of(self, mc: &Mutation<'gc>, kind: Self) -> bool {
+        self == kind || self.type_of(mc).is_some_and(|own| own == kind || own.0.parent(mc) == Some(kind.0))
+    }
+
+    /// Returns the position among the variants of the enum `kind` of the one that tables of this shape are of, if they are of one.
+    #[inline]
+    pub fn variant_in(self, mc: &Mutation<'gc>, kind: Self) -> Option<u32> {
+        // A twin has the parent and the number of the type.
+        if kind.is_enum(mc) && self.0.parent(mc) == Some(kind.0) {
+            Some(self.0.variant(mc))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the position of the type of `value` among the variants of the enum `self`, as a fixnum, or `#f` if it is not of one.
+    #[inline]
+    pub fn variant_index(self, mc: &Mutation<'gc>, value: Value<'gc>) -> Value<'gc> {
+        match Table::of(value).and_then(|table| table.holders(mc).0?.variant_in(mc, self)) {
+            Some(variant) => Value::fixnum(i64::from(variant)).unwrap_or(Value::FALSE),
+            None => Value::FALSE,
+        }
+    }
+
+    /// Returns whether a table of this shape can be made from `count` values.
+    pub fn takes(self, mc: &Mutation<'gc>, count: usize) -> bool {
+        self.len(mc) == count && !self.is_enum(mc)
+    }
+
     /// Returns the name of the type `self`, as an uninterned symbol.
     pub fn name(self, mc: &Mutation<'gc>) -> Option<Symbol<'gc>> {
         Symbol::of(self.type_of(mc)?.0.key(mc))
@@ -455,7 +507,7 @@ impl<'gc> Shape<'gc> {
     /// Makes a twin of the plain shape `self`, which does not list it.
     fn new_twin(self, mc: &Mutation<'gc>, meta: Value<'gc>, rules: Rules) -> Result<Self, OutOfMemory> {
         let shape = self.0;
-        Ok(Self(objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, None, meta, Some(shape), None, rules.locked, rules.props)?))
+        Ok(Self(objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, None, meta, Some(shape), None, rules.locked, rules.props, shape.variant(mc))?))
     }
 
     /// Returns whether `self` is the frozen twin of `shape` (out-of-line slow path for frozen reads).
@@ -473,7 +525,7 @@ impl<'gc> Shape<'gc> {
             return Ok(Self(twin));
         }
         let shape = self.0;
-        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape), Value::FALSE, None, None, shape.locked(mc), shape.props(mc))?;
+        let twin = objects::TableShape::new(mc, shape.index(mc), shape.pairs(mc), shape.count(mc), shape.parent(mc), shape.key(mc), None, None, 0, None, Some(shape), Value::FALSE, None, None, shape.locked(mc), shape.props(mc), shape.variant(mc))?;
         shape.set_frozen(mc, Some(twin));
         Ok(Self(twin))
     }
@@ -606,7 +658,7 @@ impl<'gc> Shape<'gc> {
     fn extended(self, mc: &Mutation<'gc>, key: Value<'gc>, hash_of_key: u64) -> Result<Self, Error> {
         let count = self.len(mc);
         let (index, pairs) = self.arrays_with(mc, key, hash_of_key)?;
-        Ok(Self(objects::TableShape::new(mc, index, pairs, count as u64 + 1, Some(self.0), key, None, None, 0, None, None, Value::FALSE, None, None, 0, 0)?))
+        Ok(Self(objects::TableShape::new(mc, index, pairs, count as u64 + 1, Some(self.0), key, None, None, 0, None, None, Value::FALSE, None, None, 0, 0, 0)?))
     }
 
     /// Returns shared or freshly copied `(index, pairs)` arrays containing `self`'s keys plus `key`.
@@ -904,11 +956,11 @@ impl<'gc> Table<'gc> {
         self.holders(mc).0?.type_of(mc)
     }
 
-    /// Returns whether the table was made as one of the type `kind`.
+    /// Returns whether the table was made as one of the type `kind`, or of a variant of the enum `kind`.
     #[inline]
     pub fn is_of(self, mc: &Mutation<'gc>, kind: Shape<'gc>) -> bool {
         match self.holders(mc).0 {
-            Some(shape) => shape == kind || shape.type_of(mc) == Some(kind),
+            Some(shape) => shape.is_of(mc, kind),
             None => false,
         }
     }
@@ -2302,8 +2354,26 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     /// Makes a type named `name` whose tables have the keys `keys`. Those at the bits of `mutable` can change. All its tables have the meta table `meta`,
     /// if it has one. Every call makes a new type.
     pub fn make_type(&self, name: string::Str<'gc>, keys: &[Value<'gc>], mutable: u64, meta: Option<Table<'gc>>) -> Result<Shape<'gc>, ShapeError> {
+        self.new_type(self.root()?, name, keys, mutable, meta, 0, 0)
+    }
+
+    /// Makes an enum named `name`, which has no variants yet. The tables of all its variants have the meta table `meta`, if there is one.
+    pub fn make_enum(&self, name: string::Str<'gc>, meta: Option<Table<'gc>>) -> Result<Shape<'gc>, ShapeError> {
+        self.new_type(self.root()?, name, &[], 0, meta, ENUM, 0)
+    }
+
+    /// Makes the next variant of the enum `of`: a type named `name` whose tables have the keys `keys`, all read-only.
+    pub fn make_variant(&self, of: Shape<'gc>, name: string::Str<'gc>, keys: &[Value<'gc>]) -> Result<Shape<'gc>, ShapeError> {
+        let variant = of.0.variant(self.mc);
+        let kind = self.new_type(of, name, keys, 0, Table::of(of.0.meta(self.mc)), 0, variant)?;
+        of.0.set_variant(self.mc, variant + 1);
+        Ok(kind)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_type(&self, parent: Shape<'gc>, name: string::Str<'gc>, keys: &[Value<'gc>], mutable: u64, meta: Option<Table<'gc>>, props: u32, variant: u32) -> Result<Shape<'gc>, ShapeError> {
         let mc = self.mc;
-        let (root, plain) = (self.root()?, self.shape(keys)?.0);
+        let plain = self.shape(keys)?.0;
         let key = Symbols::of_arena(mc)?.unique(&Strings::new(mc), name)?.value(mc);
         let mut locked = 0;
         for position in 0..keys.len() {
@@ -2313,8 +2383,8 @@ impl<'a, 'gc> Tables<'a, 'gc> {
             Some(meta) => meta.value(mc),
             None => Value::FALSE,
         };
-        let kind = Shape(objects::TableShape::new(mc, plain.index(mc), plain.pairs(mc), plain.count(mc), Some(root.0), key, None, None, 0, None, None, meta, None, None, locked & !mutable, SEALED | STRICT | TYPED)?);
-        root.adopt(mc, kind, hash(mc, key)?.hash)?;
+        let kind = Shape(objects::TableShape::new(mc, plain.index(mc), plain.pairs(mc), plain.count(mc), Some(parent.0), key, None, None, 0, None, None, meta, None, None, locked & !mutable, SEALED | STRICT | TYPED | props, variant)?);
+        parent.adopt(mc, kind, hash(mc, key)?.hash)?;
         Ok(kind)
     }
 
@@ -2325,7 +2395,7 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         if let Some(root) = symbols.shapes(mc) {
             return Ok(Shape(root));
         }
-        let root = objects::TableShape::new(mc, None, None, 0, None, Value::BROKEN, None, None, 0, None, None, Value::FALSE, None, None, 0, 0)?;
+        let root = objects::TableShape::new(mc, None, None, 0, None, Value::BROKEN, None, None, 0, None, None, Value::FALSE, None, None, 0, 0, 0)?;
         symbols.set_shapes(mc, root);
         Ok(Shape(root))
     }

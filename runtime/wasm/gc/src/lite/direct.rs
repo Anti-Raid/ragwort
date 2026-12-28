@@ -57,7 +57,7 @@ impl<'gc> Machine<'_, 'gc> {
             }
             (Intrinsic::MakeBox, &[value]) => Value::object(mc, objects::Box::new(mc, value).ok()?),
             (Intrinsic::MakeShapedTable, [kind, values @ ..]) => {
-                let shape = Shape::of(*kind).filter(|shape| shape.len(mc) == values.len())?;
+                let shape = Shape::of(*kind).filter(|shape| shape.takes(mc, values.len()))?;
                 Tables::new(mc).shaped(shape, values.iter().map(|value| Some(*value))).ok()?.value(mc)
             }
             _ => return None,

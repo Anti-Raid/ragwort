@@ -1,4 +1,4 @@
-//! The form `define-table-type`, which defines a type of tables with fixed keys.
+//! The forms that define types of tables with fixed keys: `define-table-type`, with the short name `struct`, and `enum`.
 //!
 //! ```text
 //! (define-table-type point (x (y #:mutable)))
@@ -15,9 +15,31 @@
 //!
 //! - `#:mutable`: every field can change.
 //! - `#:meta table`: every table of the type has this meta table.
+//! - `#:no-constructor`: the form defines no constructor, and `point` is the type itself. It still is the name in a pattern. `(make-typed-table point-type 1 2)` makes a
+//!   table, so a module can define a constructor of its own, for example one that checks its arguments.
 //!
 //! An instance is an ordinary table, with the rules of [`ragwort_common_types::table`]: its keys are fixed, and only a mutable field can be set. The compiler makes
 //! the type (see [`ragwort_compiler::front::table_types`]). `match` takes the constructor's name as a pattern with one pattern for each field.
+//!
+//! `(struct point (x (y #:mutable)))` is the same form. `(struct-copy point p (y 9))` makes a new table with the fields of `p`, except for those given.
+//!
+//! # Enums
+//!
+//! ```text
+//! (enum Shape (Circle radius) (Rect width height) Empty)
+//!
+//! (define (area s)
+//!   (match s
+//!     [(Shape:Circle r) (* 3 r r)]
+//!     [(Shape:Rect w h) (* w h)]
+//!     [Shape:Empty 0]))
+//! ```
+//!
+//! Each variant is a type of its own, with the bindings `Shape:Circle`, `Shape:Circle?` and `Shape:Circle-type`. Its fields cannot change. A variant without
+//! fields has one table, which `Shape:Empty` is. `Shape?` is true for a table of any variant, and `Shape` is the enum as a table type. The option
+//! `#:meta table` after the variants gives every table the same meta table, and `#:no-constructor` leaves out the constructors of all variants with fields.
+//!
+//! A `match` whose patterns are all variants of one enum must cover every variant (see `matching`).
 
 use ragwort_common_types::gc::{OutOfMemory, Value};
 use ragwort_common_types::string::chars;
@@ -30,6 +52,17 @@ use crate::expander::Expand;
 use crate::tree::{Stx, View};
 use crate::{ExpandError, ExpandErrorKind};
 
+/// The parsed parts of an `enum` form.
+struct EnumForm {
+    name: Stx,
+    /// The name of each variant, and the names of its fields.
+    variants: Vec<(Stx, Vec<Stx>)>,
+    /// The expression of `#:meta`, if the form has one.
+    meta: Option<Stx>,
+    /// `false` with `#:no-constructor`.
+    constructor: bool,
+}
+
 /// The parsed parts of a `define-table-type` form.
 struct Form {
     name: Stx,
@@ -37,6 +70,8 @@ struct Form {
     fields: Vec<(Stx, bool)>,
     /// The expression of `#:meta`, if the form has one.
     meta: Option<Stx>,
+    /// `false` with `#:no-constructor`.
+    constructor: bool,
 }
 
 impl<'a, 'gc> Expander<'a, 'gc> {
@@ -80,7 +115,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             ids.push(id);
         }
         self.distinct(&ids)?;
-        let mut meta = None;
+        let (mut meta, mut constructor) = (None, true);
         let mut options = options.iter().copied();
         while let Some(option) = options.next() {
             match self.keyword_name(option).as_deref() {
@@ -89,6 +124,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         field.1 = true;
                     }
                 }
+                Some("no-constructor") if constructor => constructor = false,
                 Some("meta") if meta.is_none() => {
                     let Some(expr) = options.next() else { return Err(self.error(BAD, option)) };
                     meta = Some(expr);
@@ -96,7 +132,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 _ => return Err(self.error(BAD, option)),
             }
         }
-        Ok(Form { name, fields, meta })
+        Ok(Form { name, fields, meta, constructor })
     }
 
     /// Declares the bindings of `form`, a `define-table-type` form that is the module's top-level form `index`, and makes the type. Returns the expression of
@@ -112,16 +148,89 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             fields.push(Declaration { name, mutable });
         }
         let name = self.engine.tree.symbol(parts.name).expect("an identifier").value(mc);
-        let planned = Planned::new(mc, name, &fields).map_err(|error| self.module_error(error, form))?;
-        let mut slots = Vec::with_capacity(planned.members.len());
-        for (name, _) in &planned.members {
-            let id = self.named_after(parts.name, name)?;
-            slots.push(self.define_top(id, index)?);
-        }
-        Ok((planned.declare(&mut self.engine.module, slots), parts.meta))
+        let planned = Planned::new(mc, name, &fields, parts.constructor).map_err(|error| self.module_error(error, form))?;
+        Ok((self.define_members(planned, &[parts.name], index)?, parts.meta))
     }
 
-    /// Returns the code of a declared `define-table-type` form, which defines each of its variables.
+    /// Defines the bindings of `planned` in the top-level form `index`. `names` holds the name of each type as the form writes it.
+    fn define_members(&mut self, planned: Planned<'gc>, names: &[Stx], index: u32) -> Result<Declared<'gc>, ExpandError> {
+        let mut slots = Vec::with_capacity(planned.members.len());
+        for (name, number, _) in &planned.members {
+            let id = self.named_after(names[*number], name)?;
+            slots.push(self.define_top(id, index)?);
+        }
+        Ok(planned.declare(&mut self.engine.module, slots))
+    }
+
+    /// Parses `form`, an `enum` form.
+    fn enum_parts(&mut self, form: Stx) -> Result<EnumForm, ExpandError> {
+        const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
+        let items = self.proper(form)?;
+        let &[_, name, ref rest @ ..] = items.as_slice() else { return Err(self.error(BAD, form)) };
+        if !self.is_id(name) {
+            return Err(self.error(BAD, name));
+        }
+        let (mut variants, mut names) = (Vec::with_capacity(rest.len()), Vec::with_capacity(rest.len()));
+        let mut rest = rest.iter().copied().peekable();
+        while let Some(variant) = rest.next_if(|&item| self.engine.tree.keyword(item).is_none()) {
+            let (id, fields) = if self.is_id(variant) {
+                (variant, Vec::new())
+            } else {
+                let mut parts = self.proper(variant)?;
+                if parts.is_empty() {
+                    return Err(self.error(BAD, variant));
+                }
+                for &part in &parts {
+                    if !self.is_id(part) {
+                        return Err(self.error(BAD, part));
+                    }
+                }
+                let fields = parts.split_off(1);
+                self.distinct(&fields)?;
+                (parts[0], fields)
+            };
+            names.push(id);
+            variants.push((id, fields));
+        }
+        if variants.is_empty() {
+            return Err(self.error(BAD, form));
+        }
+        self.distinct(&names)?;
+        let (mut meta, mut constructor) = (None, true);
+        while let Some(option) = rest.next() {
+            match self.keyword_name(option).as_deref() {
+                Some("no-constructor") if constructor => constructor = false,
+                Some("meta") if meta.is_none() => {
+                    let Some(expr) = rest.next() else { return Err(self.error(BAD, option)) };
+                    meta = Some(expr);
+                }
+                _ => return Err(self.error(BAD, option)),
+            }
+        }
+        Ok(EnumForm { name, variants, meta, constructor })
+    }
+
+    /// Declares the bindings of `form`, an `enum` form, as [`Expander::declare_type`] does. The bindings of a variant have the scopes of the variant's name.
+    pub(crate) fn declare_enum(&mut self, form: Stx, index: u32) -> Result<(Declared<'gc>, Option<Stx>), ExpandError> {
+        let parts = self.enum_parts(form)?;
+        let mc = self.engine.mc;
+        let prefix = self.text(parts.name).expect("an identifier");
+        let (mut names, mut variants) = (vec![parts.name], Vec::with_capacity(parts.variants.len()));
+        for (id, fields) in parts.variants {
+            let text = self.text(id).expect("an identifier");
+            let mut symbols = Vec::with_capacity(fields.len());
+            for field in fields {
+                symbols.push(self.engine.tree.symbol(field).expect("an identifier").value(mc));
+            }
+            variants.push((self.symbol(&format!("{prefix}:{text}"))?.value(mc), symbols));
+            names.push(id);
+        }
+        let name = self.engine.tree.symbol(parts.name).expect("an identifier").value(mc);
+        let planned = Planned::enumeration(mc, name, &variants, parts.constructor).map_err(|error| self.module_error(error, form))?;
+        Ok((self.define_members(planned, &names, index)?, parts.meta))
+    }
+
+    /// Returns the code of a declared `define-table-type` or `enum` form, which defines each of its variables.
     pub(crate) fn lower_type(&mut self, declared: Declared<'gc>, meta: Option<Stx>) -> Result<Core<'gc>, ExpandError> {
         let meta = match meta {
             Some(meta) => Some(self.expand_now(meta)?),
@@ -130,7 +239,83 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         Ok(declared.define(&mut self.engine.module, meta))
     }
 
-    /// Returns the table type whose constructor `id` names, if it names one.
+    /// Returns the type of a variant without fields whose table `id` names, if it names one. Such a name is a pattern that matches the variant.
+    pub(crate) fn unit_variant(&mut self, id: Stx) -> Result<Option<Shape<'gc>>, ExpandError> {
+        let mc = self.engine.mc;
+        Ok(self.table_type(id)?.filter(|kind| kind.is_empty(mc) && kind.enum_of(mc).is_some()))
+    }
+
+    /// Returns the types of all variants of an enum, in order. `id` names the enum or one of its variants.
+    pub(crate) fn variants_of(&mut self, id: Stx) -> Result<Vec<Shape<'gc>>, ExpandError> {
+        let mc = self.engine.mc;
+        let mut variants = Vec::new();
+        match self.resolve(id)? {
+            Binding::Slot(slot) => {
+                let module = &self.engine.module;
+                for &holder in module.type_def(slot).iter().flat_map(|(def, _)| def.variants.iter()) {
+                    variants.extend(module.held_type(holder).and_then(|kind| Shape::of_type(mc, kind)));
+                }
+            }
+            Binding::Import(import) => {
+                for &holder in import.type_def(mc).iter().flat_map(|(def, _)| def.variants.iter()) {
+                    variants.extend(import.variable(mc, holder).and_then(|kind| Shape::of_type(mc, kind)));
+                }
+            }
+            _ => {}
+        }
+        Ok(variants)
+    }
+
+    /// Expands `(struct-copy name expr (field value) ...)` to `(let ((t expr)) (let ((v value)) ... (if (table-of-type? t type) (make-typed-table type part ...)
+    /// (wrong-type 'struct-copy t))))`. Each part is the `v` given for the field, or a read of the field from `t`.
+    pub(crate) fn struct_copy(&mut self, stx: Stx, name: Stx, expr: Stx, updates: &[Stx]) -> Result<Stx, ExpandError> {
+        const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
+        let mc = self.engine.mc;
+        // An enum has no fields of its own, and a variant without fields has nothing to copy.
+        let copied = self.table_type(name)?.filter(|kind| !kind.is_enum(mc) && (kind.enum_of(mc).is_none() || !kind.is_empty(mc)));
+        let Some(kind) = copied else { return Err(self.error(BAD, name)) };
+        let source = self.introduce("t", stx)?;
+        let mut given: Vec<Option<Stx>> = vec![None; kind.len(mc)];
+        let mut binds = Vec::with_capacity(updates.len());
+        for (number, &update) in updates.iter().enumerate() {
+            let &[field, value] = self.proper(update)?.as_slice() else { return Err(self.error(BAD, update)) };
+            let key = self.engine.tree.symbol(field).filter(|_| self.is_id(field));
+            let position = match key {
+                Some(key) => kind.position(mc, key.value(mc)).map_err(|error| self.error(ExpandErrorKind::Arena(error), field))?,
+                None => None,
+            };
+            let Some(position) = position else { return Err(self.error(BAD, field)) };
+            if given[position].is_some() {
+                return Err(self.error(ExpandErrorKind::Duplicate, field));
+            }
+            let temp = self.introduce(&format!("v{number}"), stx)?;
+            given[position] = Some(temp);
+            binds.push((temp, value));
+        }
+        let quoted = self.quoted_value(kind.value(mc), stx)?;
+        let mut parts = vec![quoted];
+        for (position, given) in given.into_iter().enumerate() {
+            let part = match given {
+                Some(temp) => temp,
+                None => {
+                    let key = self.quoted_value(kind.key(mc, position).unwrap_or(Value::BROKEN), stx)?;
+                    self.build(stx, "table-ref", &[&[source, key]])?
+                }
+            };
+            parts.push(part);
+        }
+        let (test, made) = (self.build(stx, "table-of-type?", &[&[source, quoted]])?, self.build(stx, "make-typed-table", &[&parts])?);
+        let who = self.symbol("struct-copy")?.value(mc);
+        let who = self.quoted_value(who, stx)?;
+        let refused = self.build(stx, "wrong-type", &[&[who, source]])?;
+        let mut body = self.build(stx, "if", &[&[test, made, refused]])?;
+        for (temp, value) in binds.into_iter().rev() {
+            body = self.with_temp(stx, temp, value, body)?;
+        }
+        self.with_temp(stx, source, expr, body)
+    }
+
+    /// Returns the table type whose constructor `id` names, or the enum that it names, if it names one.
     pub(crate) fn table_type(&mut self, id: Stx) -> Result<Option<Shape<'gc>>, ExpandError> {
         if !self.is_id(id) {
             return Ok(None);

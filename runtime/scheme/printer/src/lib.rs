@@ -4,7 +4,7 @@
 //!   read syntax: tables, and procedures and other objects that are written as `#<...>`.
 //! - A symbol that would not read back as itself is written between `|`s, in the form that the parser reads.
 //! - A table is written as `#table((key . value) ...)`, with its entries in the order in which they were added. One with a type is written as
-//!   `#(struct:name value ...)`.
+//!   `#(struct:name value ...)`, and one of an enum's variant as it is made: `(Shape:Circle 1)`, or `Shape:Empty` without fields.
 //!   That form does not read back.
 //!
 //! Cycles, shared data and the output limit:
@@ -507,8 +507,16 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
         } else if let Some(table) = Table::of(value)
             && let Some(kind) = table.type_of(mc)
         {
-            self.out.push_str("#(struct:");
-            self.type_name(kind.name(mc).map(|name| name.value(mc)));
+            let name = kind.name(mc).map(|name| name.value(mc));
+            if kind.enum_of(mc).is_none() {
+                self.out.push_str("#(struct:");
+            } else if kind.is_empty(mc) {
+                self.type_name(name);
+                return Ok(());
+            } else {
+                self.out.push('(');
+            }
+            self.type_name(name);
             work.extend([Work::Text(")"), Work::Fields(table, 0)]);
         } else if let Some(kind) = Shape::of_type(mc, value) {
             self.out.push_str("#<table-type:");

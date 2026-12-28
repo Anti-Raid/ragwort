@@ -57,10 +57,10 @@ Like Lua's `load`, **`gch_load_module` compiles and links the module, but does N
 ### A Module of Table Types (`gch_type_module`)
 
 ```text
-gch_type_module(name: u64, count: u32) -> u64
+gch_type_module(name: u64, count: u32, constructors: u32) -> u64
 ```
 
-Makes a module of [table types](values-stack-and-memory.md#table-types) that your host made with `gch_table_type`. Push the types, then call it with the module's name (a string) and the number of types. It pops the types and returns the module.
+Makes a module of [table types](values-stack-and-memory.md#table-types) that your host made with `gch_table_type` or `gch_enum_type`. Push the types, then call it with the module's name (a string), the number of types, and `1` if scripts should get constructors. It pops the types and returns the module.
 
 For a type called `message` with the fields `id` and `content`, the module provides what `(define-table-type message (id content))` would define: the constructor `message`, the test `message?` and the type `message-type`. Scripts can also use it in `match`:
 
@@ -71,10 +71,12 @@ For a type called `message` with the fields `id` and `content`, the module provi
   [(message id content) (display content)])
 ```
 
+- After an enum, push all its variants in the order in which you added them. The module then provides what an `enum` form would define: for `Event` with the variants `Event:Message` and `Event:Ready`, the enum `Event`, the test `Event?`, and the bindings of each variant.
+- With `constructors = 0`, scripts can read and match tables of the types, but there is no `(message 7 "hello")`: `message` is the type itself. Use it for data that only your host makes, such as events. This prevents mistakes, not misuse, since a script can still call `make-typed-table` with the type.
 - The module is ready for use: there is no procedure to run. Put it into your `libraries` table under the name that scripts should `require`, or into the `implicit` list.
 - `name` only appears in reports. The key in `libraries` decides what scripts write.
 - Make the module once and use it for every load.
-- **Errors:** `ERR_TYPE` if a slot holds no table type, `ERR_DUPLICATE` if two types have the same name, and the limits of a load (`ERR_OUT_OF_WORK`, `ERR_OUT_OF_MEMORY`).
+- **Errors:** `ERR_TYPE` if a slot holds no table type or an enum and its variants aren't together, `ERR_DUPLICATE` if two types have the same name, and the limits of a load (`ERR_OUT_OF_WORK`, `ERR_OUT_OF_MEMORY`).
 
 ### Compiler Options
 

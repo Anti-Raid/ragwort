@@ -344,9 +344,10 @@ fn probe_module(sharing: bool) -> Vec<u8> {
 }
 
 /// The helpers that the test module exports, whose parameters are all values.
-const EXPORTED_HELPERS: [(Helper, &str); 8] = [
+const EXPORTED_HELPERS: [(Helper, &str); 9] = [
     (Helper::TableRead, "table_read"),
     (Helper::TableOfType, "table_of_type"),
+    (Helper::VariantIndex, "variant_index"),
     (Helper::KeyedRead, "keyed_read"),
     (Helper::KeyedWrite, "keyed_write"),
     (Helper::TableLength, "table_length"),

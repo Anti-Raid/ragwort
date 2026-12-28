@@ -62,8 +62,10 @@ pub enum Form {
     Syntax,
     /// `(quote-syntax datum)`: returns `datum` as a syntax object, unchanged. A pattern variable in `datum` is not replaced by its match.
     QuoteSyntax,
-    /// `define-table-type`: see [`crate::table_types`].
+    /// `define-table-type` and `struct`: see [`crate::table_types`].
     TableType,
+    /// `enum`: see [`crate::table_types`].
+    Enum,
 }
 
 /// The built-in macros, which are written in Rust.
@@ -108,6 +110,7 @@ pub enum Macro {
     /// `(quasisyntax template)`, which the reader writes for `` #`template ``. See `Expander::quasisyntax`.
     Quasisyntax,
     Match,
+    StructCopy,
     /// A named `let`. No keyword is bound to this macro. The `let` form expands to it when its first argument is an identifier.
     NamedLet,
 }
@@ -136,8 +139,11 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 66] = [
+const KEYWORDS: [(&str, Keyword); 69] = [
     ("define-table-type", Keyword::Form(Form::TableType)),
+    ("struct", Keyword::Form(Form::TableType)),
+    ("enum", Keyword::Form(Form::Enum)),
+    ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("quote", Keyword::Form(Form::Quote)),
     ("if", Keyword::Form(Form::If)),
     ("lambda", Keyword::Form(Form::Lambda)),
@@ -246,6 +252,7 @@ enum Head {
     Provide(Stx),
     Begin(Vec<Stx>),
     TableType(Stx),
+    Enum(Stx),
     Expr(Stx),
 }
 
@@ -255,7 +262,7 @@ pub struct Top<'gc>(TopForm<'gc>);
 enum TopForm<'gc> {
     /// A definition: the slot of the module variable, and the expression for its value.
     Define(u32, Stx),
-    /// A `define-table-type` form and its `#:meta` expression. See [`Expander::lower_type`].
+    /// A `define-table-type` or `enum` form and its `#:meta` expression. See [`Expander::lower_type`].
     TableType(Declared<'gc>, Option<Stx>),
     Expr(Stx),
 }
@@ -426,6 +433,11 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     let (declared, meta) = self.declare_type(form, index)?;
                     out.push(Top(TopForm::TableType(declared, meta)));
                 }
+                Head::Enum(form) => {
+                    let index = self.next_index(out.len(), first, form)?;
+                    let (declared, meta) = self.declare_enum(form, index)?;
+                    out.push(Top(TopForm::TableType(declared, meta)));
+                }
                 Head::Expr(expr) => out.push(Top(TopForm::Expr(expr))),
             }
         }
@@ -456,7 +468,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 Head::Begin(forms) | Head::BeginForSyntax(forms) => queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => items.push((None, expr, expr)),
-                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::TableType(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
             }
         }
         for (variable, expr, form) in items {
@@ -708,6 +720,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Keyword(Keyword::Form(Form::Provide)) => return Ok(Head::Provide(form)),
                 Binding::Keyword(Keyword::Form(Form::Begin)) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
                 Binding::Keyword(Keyword::Form(Form::TableType)) => return Ok(Head::TableType(form)),
+                Binding::Keyword(Keyword::Form(Form::Enum)) => return Ok(Head::Enum(form)),
                 Binding::Core(CoreForm::Define) => return Ok(Head::Define(form)),
                 Binding::Core(CoreForm::DefineSyntax) => return Ok(Head::DefineSyntax(form)),
                 Binding::Core(CoreForm::Require) => return Ok(Head::Require(form)),
@@ -836,7 +849,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)
             }
-            (Form::Define | Form::Require | Form::Provide | Form::TableType, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (Form::Define | Form::Require | Form::Provide | Form::TableType | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
             (Form::Set, &[target, value]) if self.is_dot(target)? => {
                 let (object, names) = crate::expander::forms::dot_parts(self, target)?;
@@ -1127,7 +1140,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         this.scan(scan)
                     });
                 }
-                Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::BeginForSyntax(_) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::Begin(forms) => scan.queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => scan.items.push(Item::Expr(expr)),

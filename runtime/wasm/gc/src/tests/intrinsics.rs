@@ -441,6 +441,36 @@ fn names_in_the_scratch_buffer_make_a_table_type() {
     assert_ne!(gch_table_type(count, len, u64::MAX, no), ERROR_SENTINEL);
 }
 
+#[test]
+fn a_host_adds_variants_to_an_enum() {
+    assert_eq!(gch_init(4 << 20, 1), OK);
+    let (no, meta) = (Value::FALSE.to_bits(), gch_make_table());
+    let whole = gch_enum_type(string("Event"), meta);
+    let (count, len) = write_texts(&["Event:Message", "id", "content"]);
+    let message = gch_variant_type(whole, count, len);
+    let (count, len) = write_texts(&["Event:Ready"]);
+    let ready = gch_variant_type(whole, count, len);
+    let (first, second) = (shaped_table(message, &[fix(1), fix(2)]), shaped_table(ready, &[]));
+    assert_eq!([is_of_type(first, message), is_of_type(first, whole), is_of_type(first, ready), is_of_type(second, whole)], [true, true, false, true]);
+    assert_eq!([first, second, fix(1)].map(|value| intrinsic("variant-index", &[value, whole])), [fix(0), fix(1), no]);
+    assert_eq!((intrinsic("table-meta", &[first]), gch_table_set(first, sym("id"), fix(5))), (meta, -ERR_IMMUTABLE));
+
+    // A refused variant takes no number.
+    let many: Vec<String> = (0..66).map(|number| format!("key-{number}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let refused = [(whole, &["Event:Twice", "a", "a"][..], ERR_DUPLICATE), (whole, &many[..], ERR_OUT_OF_BOUNDS), (whole, &[], ERR_INVALID_ARG), (message, &["Event:Late"], ERR_TYPE), (fix(1), &["Event:Late"], ERR_TYPE)];
+    for (kind, names, status) in refused {
+        let (count, len) = write_texts(names);
+        assert_eq!((gch_variant_type(kind, count, len), crate::last_error()), (ERROR_SENTINEL, status as u32), "{names:?}");
+    }
+    let (count, len) = write_texts(&many[..65]);
+    let widest = shaped_table(gch_variant_type(whole, count, len), &[fix(1); 64]);
+    assert_eq!(intrinsic("variant-index", &[widest, whole]), fix(2));
+    for (name, meta) in [(fix(1), no), (string("Event"), fix(1))] {
+        assert_eq!((gch_enum_type(name, meta), crate::last_error()), (ERROR_SENTINEL, ERR_TYPE as u32));
+    }
+}
+
 /// The bits that say which keys can change look like a reference here, which a collection must not follow.
 #[test]
 fn a_collection_does_not_take_the_bits_of_keys_for_a_value() {

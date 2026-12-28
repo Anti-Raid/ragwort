@@ -217,6 +217,9 @@ pub(crate) struct TableRecord {
 ///
 /// A twin is a shape of tables with read-only keys, of sealed or strict tables, or of records with the meta table `meta`. It shares the arrays of `plain`, which lists it weakly in
 /// `twins`. Bit `n` of `locked` says that the key at position `n` is read-only, and `props` says whether tables of the shape are sealed or strict.
+///
+/// `variant` is the position of the type of an enum's variant, or of a twin of it, among the variants. For an enum it is the number of variants made so far, and for
+/// any other shape it is 0.
 #[derive(Object)]
 pub(crate) struct TableShape {
     index: Member<TableIndex>,
@@ -235,6 +238,8 @@ pub(crate) struct TableShape {
     locked: u64,
     #[header(bits)]
     props: u32,
+    #[header(count, mutable)]
+    variant: u32,
 }
 
 /// Weak child-shape list; dead slots remain empty until compacted on resize.

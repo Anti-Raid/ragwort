@@ -159,7 +159,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
         let Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeShapedTable), args) = self[made] else { return None };
         let (&shape, values) = self[args].split_first()?;
         let Node::Quote(shape) = self[shape] else { return None };
-        if Shape::of(shape)?.len(mc) != values.len() {
+        if !Shape::of(shape)?.takes(mc, values.len()) {
             return None;
         }
         Some((frozen, args))

@@ -615,6 +615,9 @@ pub enum Intrinsic {
     #[op("table-type?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::TableType))] IsTableType,
     /// `(table-of-type? v type)`: returns `#t` if `v` is a table that was made as one of `type`, and `#f` otherwise.
     #[op("table-of-type?", 2, FOLD | REORDER)] IsTableOfType,
+    /// `(variant-index v enum)`: returns the position of `v`'s type among the variants of `enum`, or `#f` if `v` is not of one. `match` switches on it.
+    /// It fails if `enum` is no enum.
+    #[op("variant-index", 2, FOLD | REORDER)] VariantIndex,
     #[area(ControlArea::dispatch, backend)]
     /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
     /// containing `message` and optional `irritants`, raised by standard `error`.

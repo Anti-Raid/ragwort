@@ -308,6 +308,8 @@ pub const SHAPE_PAIRS: usize = objects::TableShape::PAIRS.index();
 pub const SHAPE_COUNT: usize = objects::TableShape::COUNT.index();
 /// The field of a shape that is not 0 if the shape is one of frozen tables.
 pub const SHAPE_THAWED: usize = objects::TableShape::THAWED.index();
+/// The field of a shape that holds the word index of its parent, or 0. The parent of the type of an enum's variant is the enum.
+pub const SHAPE_PARENT: usize = objects::TableShape::PARENT.index();
 /// The field of a shape that holds the word index of the shape that it is a twin of, or 0.
 pub const SHAPE_PLAIN: usize = objects::TableShape::PLAIN.index();
 /// The bit of `props` in a shape that is a table type, or a twin of one.

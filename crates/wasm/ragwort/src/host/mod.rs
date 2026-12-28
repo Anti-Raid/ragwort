@@ -96,7 +96,7 @@ pub use options::{CompilerOptions, Cp0Passes, Passes};
 pub use held::{EXTERNAL_COST, Externals, Held, Size};
 pub use roots::{Root, Roots};
 pub use runtime::Runtime;
-pub use shapes::Shape;
+pub use shapes::{Constructors, Shape};
 pub use state::State;
 
 // `Host::push_cons` lists the fields of a pair in this order.

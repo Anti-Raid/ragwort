@@ -45,7 +45,7 @@ impl TablesArea {
                 if count == 0 {
                     return Err(Fault::Arity);
                 }
-                let shape = Shape::of(operands.get(0)).ok_or(Fault::WrongType)?;
+                let shape = Shape::of(operands.get(0)).filter(|shape| !shape.is_enum(mc)).ok_or(Fault::WrongType)?;
                 if shape.len(mc) != count - 1 {
                     return Err(Fault::Arity);
                 }
@@ -268,6 +268,7 @@ impl TablesArea {
                 let kind = Shape::of_type(mc, operands.get(1)).ok_or(Fault::WrongType)?;
                 Value::boolean(Table::of(operands.get(0)).is_some_and(|table| table.is_of(mc, kind)))
             }
+            Intrinsic::VariantIndex => Shape::of_enum(mc, operands.get(1)).ok_or(Fault::WrongType)?.variant_index(mc, operands.get(0)),
             Intrinsic::TableMeta => TablesArea::table_of(operands.get(0))?.meta(mc),
             Intrinsic::SetTableMeta => {
                 let table = TablesArea::table_of(operands.get(0))?;

@@ -1545,7 +1545,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // The inline code checks neither the shape nor the number of values, so both are checked here. The runtime reports a wrong call.
         if intrinsic == Intrinsic::MakeShapedTable
             && let Some(shape) = args.first().and_then(|shape| self.values.constant_of.get(&shape.0))
-            && Shape::of(*shape).is_some_and(|shape| shape.len(self.mc) + 1 == args.len())
+            && Shape::of(*shape).is_some_and(|shape| shape.takes(self.mc, args.len() - 1))
         {
             let shared = if locals.len() <= MAX_INLINE_ITEMS + 1 { self.shared_call(intrinsic, locals.len()) } else { None };
             self.convention.paths.make_shaped_table(code, self.import(intrinsic), &locals, &self.keep, shared);
@@ -1583,6 +1583,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::VectorRef => return self.vector_ref(code, intrinsic, first, second, into),
                 Intrinsic::TableHas => return self.table_has(code, intrinsic, first, second, into),
                 Intrinsic::IsTableOfType => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableOfType, &locals, into),
+                // The helper does not check the enum.
+                Intrinsic::VariantIndex if self.values.constant_of.get(&args[1].0).is_some_and(|kind| Shape::of_enum(self.mc, *kind).is_some()) => {
+                    return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::VariantIndex, &locals, into);
+                }
                 Intrinsic::StringRef => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StringRef, &locals, into),
                 Intrinsic::StringCursorAfter => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::CursorAfter, &locals, into),
                 Intrinsic::StringCursorEq => return self.cursor_eq(code, intrinsic, first, second, into),
