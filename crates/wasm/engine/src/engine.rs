@@ -231,7 +231,7 @@ macro_rules! exports {
 }
 
 exports! {
-    Init = "gch_init" (I32, I32) -> I32;
+    Init = "gch_init" (I32, I32, I64) -> I32;
     Collect = "gch_collect" () -> I32;
     LastErrorAddr = "gc_last_error_addr" () -> I32;
     LayoutStamp = "gc_layout_stamp" () -> I64;

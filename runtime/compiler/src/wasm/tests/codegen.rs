@@ -307,7 +307,7 @@ impl Loaded {
             root: compiled.root,
             slice,
         };
-        assert_eq!(loaded.call(Which::Runtime, "gch_init", &[Val::I32(heap), Val::I32(8)]), 0);
+        assert_eq!(loaded.call(Which::Runtime, "gch_init", &[Val::I32(heap), Val::I32(8), Val::I64(1)]), 0);
         loaded.error_word = loaded.call(Which::Runtime, "gc_last_error_addr", &[]) as usize;
         loaded.window = loaded.call(Which::Runtime, "gc_stack_window", &[]) as usize;
         assert_eq!(loaded.call(Which::Runtime, "gch_set_work", &[Val::I64(ALLOWANCE as i64)]), 0);

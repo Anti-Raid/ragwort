@@ -30,7 +30,7 @@ fn wide_source(functions: usize) -> String {
 
 /// Starts a runtime whose outside limit is `outside`.
 fn start(outside: usize) {
-    assert_eq!(gch_init(64 << 20, 4), OK);
+    assert_eq!(gch_init(64 << 20, 4, 1), OK);
     with_arena_mut((), |rt| rt.arena.set_outside_limit(outside));
 }
 
@@ -94,7 +94,7 @@ fn write_record(passes: u32, cp0: u32, flags: u32, own_inline_limit: u32) {
 
 #[test]
 fn the_compiler_options_record_holds_what_loads_compile_with() {
-    assert_eq!(gch_init(1 << 24, 16), OK);
+    assert_eq!(gch_init(1 << 24, 16, 1), OK);
     assert_eq!(options(), Ok(CompilerOptions::DEFAULT));
     let all_passes = u32::from(Passes::all().bits());
     let all_cp0 = u32::from(Cp0Passes::all().bits());
@@ -119,7 +119,7 @@ fn the_compiler_options_record_holds_what_loads_compile_with() {
         assert_eq!(last_error(), ERR_INVALID_ARG as u32);
     }
     // `gch_init` writes the defaults again.
-    assert_eq!(gch_init(1 << 24, 16), OK);
+    assert_eq!(gch_init(1 << 24, 16, 1), OK);
     assert_eq!(options(), Ok(CompilerOptions::DEFAULT));
 }
 

@@ -2,9 +2,14 @@
 //! such operations pending until it is taken apart, so a macro step does not copy its input.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 use ragwort_common_types::gc::{Charge, Mutation, OutOfMemory, ScratchVec};
+use ragwort_common_types::symbol::Symbols;
+
+#[cfg(test)]
+#[path = "../tests/scope.rs"]
+mod tests;
 
 pub type Scope = u32;
 
@@ -116,14 +121,15 @@ impl Op {
 pub type Map<K, V> = HashMap<K, V, Seeded>;
 
 /// A hasher builder that uses a folded multiply. The multiply mixes every bit of a word into the whole word. It is far
-/// cheaper than the standard library's default hasher on the long scope sets of deeply nested code. Each table gets
-/// a random seed, so the program being expanded cannot choose keys that collide.
+/// cheaper than the standard library's default hasher on the long scope sets of deeply nested code. The seed is that of
+/// the arena, so the program being expanded cannot choose keys that collide.
 #[derive(Clone, Copy)]
 pub struct Seeded(u64);
 
-impl Default for Seeded {
-    fn default() -> Self {
-        Seeded(RandomState::new().hash_one(0_u64))
+impl Seeded {
+    /// Returns the hasher builder for the tables of an expansion in this arena.
+    pub fn of(mc: &Mutation<'_>) -> Result<Self, OutOfMemory> {
+        Ok(Self(Symbols::of_arena(mc)?.seed(mc)))
     }
 }
 
@@ -196,8 +202,8 @@ const RESULT: usize = 32;
 
 impl<'gc, T: Eq + Hash + Copy> Interned<'gc, T> {
     /// Creates an interner that holds the empty slice, with id 0.
-    fn new(mc: &Mutation<'gc>, charge: &mut Charge<'gc>) -> Result<Self, OutOfMemory> {
-        let mut interned = Self { items: ScratchVec::new(mc), ends: ScratchVec::new(mc), by_hash: Map::default(), same: ScratchVec::new(mc), hasher: Seeded::default() };
+    fn new(mc: &Mutation<'gc>, charge: &mut Charge<'gc>, hasher: Seeded) -> Result<Self, OutOfMemory> {
+        let mut interned = Self { items: ScratchVec::new(mc), ends: ScratchVec::new(mc), by_hash: Map::with_hasher(hasher), same: ScratchVec::new(mc), hasher };
         interned.ends.push(0)?;
         let hash = interned.hasher.hash_one(&[] as &[T]);
         interned.add(charge, &[], hash, NO_MORE)?;
@@ -278,11 +284,11 @@ fn ops_of<'s>(interned: &'s Interned<'_, (Scope, Op)>, ops: Ops, one: &'s mut [(
 }
 
 impl<'gc> Scopes<'gc> {
-    pub fn new(mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
+    pub fn new(mc: &Mutation<'gc>, hasher: Seeded) -> Result<Self, OutOfMemory> {
         let mut charge = mc.charge();
-        let sets = Interned::new(mc, &mut charge)?;
-        let ops = Interned::new(mc, &mut charge)?;
-        Ok(Self { charge, sets, ops, applied: Map::default(), composed: Map::default(), next: CORE + 1, scratch_set: Vec::new(), scratch_ops: Vec::new() })
+        let sets = Interned::new(mc, &mut charge, hasher)?;
+        let ops = Interned::new(mc, &mut charge, hasher)?;
+        Ok(Self { charge, sets, ops, applied: Map::with_hasher(hasher), composed: Map::with_hasher(hasher), next: CORE + 1, scratch_set: Vec::new(), scratch_ops: Vec::new() })
     }
 
     /// Returns a mark of the sets and operations interned so far, and of the next fresh scope.

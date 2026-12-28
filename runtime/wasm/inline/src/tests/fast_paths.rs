@@ -397,6 +397,8 @@ struct Linked {
     memory: Memory,
     /// The address of the last-error word, read once: `gc_last_error_addr` is an export call too, and clears the word.
     error_word: usize,
+    /// The seed of the arena's hashes.
+    seed: u64,
 }
 
 impl Linked {
@@ -421,16 +423,17 @@ impl Linked {
         linker.func_wrap("gc", "gc_table_get_hinted", counted_table_get_hinted).expect("the import is defined");
         let probes = linker.instantiate(&mut store, &probe_module).expect("the probes link to the runtime");
         let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
-        let mut linked = Self { store, runtime, probes, memory, error_word: 0 };
+        let mut linked = Self { store, runtime, probes, memory, error_word: 0, seed: 0 };
         linked.error_word = linked.runtime_call::<(), i32>("gc_last_error_addr", ()) as usize;
         linked.start();
         STACK_WINDOW.set(Some((memory, linked.runtime_call::<(), i32>("gc_stack_window", ()) as usize)));
         linked
     }
 
-    /// Starts a fresh arena, and loads the heap base into the probe module.
+    /// Starts a fresh arena with another seed, and loads the heap base into the probe module.
     fn start(&mut self) {
-        assert_eq!(self.runtime_call::<(i32, i32), i32>("gch_init", (8 << 20, 4)), 0);
+        self.seed = self.seed.wrapping_add(0x5851_F42D_4C95_7F2D);
+        assert_eq!(self.runtime_call::<(i32, i32, i64), i32>("gch_init", (8 << 20, 4, self.seed as i64)), 0);
         assert_eq!(self.probe_call::<(), i32>("init", ()), 1, "the stamps differ: rebuild the runtime asset");
     }
 

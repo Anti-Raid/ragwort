@@ -24,7 +24,7 @@ fn a_precompiled_runtime_runs_in_another_engine() {
         let (engine, module) = load(&bytes, EngineOptions { parallel_compilation, ..OPTIONS }).expect("the bytes load");
         let mut instance = instance(&engine, &module, &[]);
         let mut result = [0];
-        for (export, args) in [(Export::Init, &[16 << 20, 64][..]), (Export::Cons, &[2, 4]), (Export::NumFromI64, &[21])] {
+        for (export, args) in [(Export::Init, &[16 << 20, 64, 1][..]), (Export::Cons, &[2, 4]), (Export::NumFromI64, &[21])] {
             instance.call(export, args, &mut result).expect("the export returns");
         }
         assert_eq!(result[0], 42);

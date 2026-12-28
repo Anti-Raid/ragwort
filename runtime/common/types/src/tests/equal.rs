@@ -60,3 +60,19 @@ fn equal_tables_count_every_value_that_they_hold() {
         assert!(compared >= 60, "{compared}");
     });
 }
+
+/// Returns the first random numbers of a comparison in a new arena whose seed is `seed`.
+fn numbers(seed: u64) -> [u64; 3] {
+    Arena::new(4 << 20, 1).mutate(|mc| {
+        Symbols::with_seed(mc, seed).expect("room");
+        let mut phases = Phases::new(mc);
+        [(); 3].map(|()| phases.next_random(mc).expect("room"))
+    })
+}
+
+#[test]
+fn the_seed_of_the_arena_decides_when_a_comparison_looks_for_cycles() {
+    assert_eq!(numbers(1 << 40), numbers(1 << 40));
+    assert_ne!(numbers(1 << 40), numbers(1 << 41));
+    assert_ne!(numbers(0)[0], numbers(0)[1]);
+}

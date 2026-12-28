@@ -1,5 +1,6 @@
 //! A running instance of the runtime ([`Runtime`]).
 
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 
 use ragwort_wasm_engine::layout::STAMP;
@@ -61,7 +62,9 @@ impl<E: Engine> Runtime<E> {
         if results[0] != STAMP {
             return Err(EngineError::Stamp { runtime: results[0], host: STAMP });
         }
-        instance.call(Export::Init, &[u64::from(heap), u64::from(ROOTS)], &mut results)?;
+        // The keys of a `RandomState` are random, and so is what it hashes to.
+        let seed = RandomState::new().hash_one(0u8);
+        instance.call(Export::Init, &[u64::from(heap), u64::from(ROOTS), seed], &mut results)?;
         let status = results[0] as i32;
         if status != 0 {
             return Err(EngineError::Start(status));

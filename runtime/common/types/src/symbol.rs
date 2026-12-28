@@ -91,7 +91,8 @@ impl<'gc> Keyword<'gc> {
 pub struct Symbols<'gc>(Gc<'gc, objects::Interned>);
 
 impl<'gc> Symbols<'gc> {
-    /// Returns the arena's intern table, creating it with a random hash seed if not yet initialized.
+    /// Returns the arena's intern table, creating it with a hash seed of its own if not yet initialized. The seed is random only on
+    /// targets where [`RandomState`] is, so the Wasm runtime calls [`Symbols::with_seed`] first.
     #[inline]
     pub fn of_arena(mc: &Mutation<'gc>) -> Result<Self, OutOfMemory> {
         // Avoid constructing `RandomState` on the hot path when the table already exists.

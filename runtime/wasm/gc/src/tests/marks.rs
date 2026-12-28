@@ -64,7 +64,7 @@ fn check<'gc>(mc: &Mutation<'gc>, marks: Marks<'gc>, model: &Model, keys: &[u64]
 
 #[test]
 fn marks_agree_with_a_simple_model_of_frames() {
-    assert_eq!(crate::abi::gch_init(8 << 20, 1), OK);
+    assert_eq!(crate::abi::gch_init(8 << 20, 1, 1), OK);
     let mut random = Random(1);
     with_arena_mut((), |rt| {
         rt.arena.mutate(|mc| {

@@ -41,7 +41,7 @@ A typical embedding session looks like this:
 
 1. **Instantiate** `ragwort_wasm_gc.wasm`, providing the two required imports `ragwort.host_link` and `ragwort.host_call`.
 2. **Verify compatibility** by comparing `gc_layout_stamp()` against the stamp in `assets/ragwort_wasm_gc.layout.json` that your host was built with.
-3. **Initialize** the heap with `gch_init(limit_bytes, initial_root_slots)`.
+3. **Initialize** the heap with `gch_init(limit_bytes, initial_root_slots, seed)`.
 4. **Declare host functions** (optional) once with `gch_set_hosts(decls)` if scripts will call back into your host via `(rg/host ...)`.
 5. **Set a work (fuel) budget** with `gch_set_work(limit)`.
 6. **Load Scheme code** with `gch_load_module(...)`, which returns a module and a zero-argument startup procedure.

@@ -59,7 +59,7 @@ fn uninitialized_calls_report_not_initialized() {
 
 #[test]
 fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let kept = crate::calls::released(|mc| {
         // Exports run nested in the released mutation, as those that a called procedure makes do.
         let pair = gc_cons(fix(1), fix(2));
@@ -69,7 +69,7 @@ fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
         assert_eq!(gch_collect_minor(), -ERR_BUSY);
         assert_eq!(gch_collect_slice(100), -ERR_BUSY);
         assert_eq!(gch_trim(), -ERR_BUSY);
-        assert_eq!(gch_init(2 << 20, 4), -ERR_BUSY);
+        assert_eq!(gch_init(2 << 20, 4, 1), -ERR_BUSY);
         gch_reset();
         assert_eq!(crate::last_error(), ERR_BUSY as u32);
         // A native build has no compiled code, so the run fails.
@@ -85,7 +85,7 @@ fn an_export_that_calls_the_host_shares_the_arena_until_it_returns() {
 
 #[test]
 fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     assert_eq!(gch_limit_bytes(), 2 << 20);
 
     // Pairs
@@ -154,7 +154,7 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
 
 #[test]
 fn heap_base_stack_tables_strings_and_nums() {
-    assert_eq!(gch_init(4 << 20, 2), OK);
+    assert_eq!(gch_init(4 << 20, 2, 1), OK);
     // `gc_heap_base` returns the low half of a native address, which can be 0, so this checks the whole address.
     assert_ne!(crate::with_arena_mut(0, |rt| rt.arena.words_addr()), 0);
 
@@ -222,7 +222,7 @@ fn heap_base_stack_tables_strings_and_nums() {
 
 #[test]
 fn boxes_closures_scratch_equality_and_write_barrier() {
-    assert_eq!(gch_init(4 << 20, 4), OK);
+    assert_eq!(gch_init(4 << 20, 4, 1), OK);
 
     // Boxes
     let b = gc_make_box(fix(1));
@@ -282,7 +282,7 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
 
 #[test]
 fn typed_tables_control_objects_externals_tags_and_extended_ops() {
-    assert_eq!(gch_init(4 << 20, 6), OK);
+    assert_eq!(gch_init(4 << 20, 6, 1), OK);
 
     let f_val = Value::FALSE.to_bits();
     let null_val = Value::NULL.to_bits();
@@ -391,7 +391,7 @@ fn typed_tables_control_objects_externals_tags_and_extended_ops() {
 
 #[test]
 fn equal_finds_cycles_and_spends_work() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let first = make_vector(1, Value::NULL.to_bits());
     let second = make_vector(1, Value::NULL.to_bits());
     assert_eq!(gch_vector_set(first, 0, first), OK);
@@ -415,7 +415,7 @@ fn equal_finds_cycles_and_spends_work() {
 
 #[test]
 fn a_copy_to_the_scratch_buffer_spends_work_for_each_byte() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let mut long = string_from_bv(make_bytevector(16, u32::from(b'x')), 0, 16);
     while gch_string_byte_len(long) < 2048 {
         long = string_concat(long, long);
@@ -438,7 +438,7 @@ fn a_copy_to_the_scratch_buffer_spends_work_for_each_byte() {
 
 #[test]
 fn long_operations_spend_the_shared_allowance() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     assert_ne!(gc_work_addr(), 0);
     assert_eq!(gch_set_work(100), OK);
     assert_ne!(make_vector(60, fix(0)), ERROR_SENTINEL);
@@ -451,7 +451,7 @@ fn long_operations_spend_the_shared_allowance() {
 #[test]
 fn a_collection_finds_the_indexes_that_externals_name() {
     const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     assert_eq!(gch_make_external(INDEXED, 0), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
     assert_eq!(gch_grow_external_marks(1), OK);
@@ -479,7 +479,7 @@ fn a_collection_finds_the_indexes_that_externals_name() {
 #[test]
 fn an_external_keeps_its_index_through_a_second_try() {
     const INDEXED: u32 = ragwort_wasm_layout::EXTERNAL_INDEXED;
-    assert_eq!(gch_init(1 << 20, 1), OK);
+    assert_eq!(gch_init(1 << 20, 1, 1), OK);
     assert_eq!(gch_grow_external_marks(128), OK);
     for number in 0..200_000 {
         let made = gch_make_external(INDEXED, number % 128);
@@ -494,7 +494,7 @@ fn an_external_keeps_its_index_through_a_second_try() {
 /// A run needs a procedure below its arguments, and takes both off the stack when it fails.
 #[test]
 fn a_run_needs_a_procedure_and_its_arguments() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let main = gch_main_coroutine();
     let one = Value::fixnum(1).unwrap().to_bits();
     let depth = crate::coroutines::depth();
@@ -512,7 +512,7 @@ fn a_run_needs_a_procedure_and_its_arguments() {
 /// Bytes against the heap fail once they pass its limit, and fit again when the host gives some back. Others never fail.
 #[test]
 fn a_host_charges_for_what_its_externals_keep() {
-    assert_eq!(gch_init(8 << 20, 1), OK);
+    assert_eq!(gch_init(8 << 20, 1, 1), OK);
     assert_eq!(gch_charge(5 << 20, 1), OK);
     assert_eq!(gch_charge(5 << 20, 1), -ERR_OUT_OF_MEMORY);
     assert_eq!(gch_charge(i64::MAX, 1), -ERR_OUT_OF_MEMORY);
@@ -551,7 +551,7 @@ fn indexes() -> (Vec<u64>, usize) {
 
 #[test]
 fn collections_for_calls_free_garbage_and_keep_the_arguments() {
-    assert_eq!(gch_init(1 << 20, 1), OK);
+    assert_eq!(gch_init(1 << 20, 1, 1), OK);
     // Nothing else reaches the pair: only each call's own arguments keep it.
     let head = gc_cons(fix(7), fix(8));
     let majors = gch_majors();
@@ -568,7 +568,7 @@ fn collections_for_calls_free_garbage_and_keep_the_arguments() {
 
 #[test]
 fn live_data_that_fills_the_arena_runs_out_of_memory() {
-    assert_eq!(gch_init(1 << 20, 1), OK);
+    assert_eq!(gch_init(1 << 20, 1, 1), OK);
     // Live pairs fill memory, so the collections free nothing.
     let mut list = Value::NULL.to_bits();
     loop {
@@ -594,7 +594,7 @@ fn live_data_that_fills_the_arena_runs_out_of_memory() {
 /// Only the start of a run keeps its arguments: they are in no root. The collections here also move every object that they can.
 #[test]
 fn the_start_of_a_run_collects_what_is_due_and_returns_its_arguments_moved() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let mut pairs = [0; 4];
     for (index, pair) in pairs.iter_mut().enumerate() {
         *pair = gc_cons(fix(index as i64), Value::NULL.to_bits());
@@ -712,7 +712,7 @@ fn repeated(byte: u32, len: u32) -> u64 {
 /// them frees it: its weak reference is cleared, and the garbage made after the call may reuse its memory.
 #[test]
 fn every_allocating_call_keeps_its_arguments_through_a_collection() {
-    assert_eq!(gch_init(1 << 20, 16), OK);
+    assert_eq!(gch_init(1 << 20, 16, 1), OK);
     crate::stress_collections(true);
     let majors = gch_majors();
     let no = Value::FALSE.to_bits();
@@ -995,7 +995,7 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
 
 #[test]
 fn a_weak_reference_lets_its_target_die() {
-    assert_eq!(gch_init(1 << 20, 2), OK);
+    assert_eq!(gch_init(1 << 20, 2, 1), OK);
     let (held, dropped) = (gc_cons(fix(1), fix(2)), gc_cons(fix(3), fix(4)));
     set_root(0, held);
     let (strong, weak) = (make_weak(held), make_weak(dropped));
@@ -1016,7 +1016,7 @@ fn a_weak_reference_lets_its_target_die() {
 
 #[test]
 fn an_ephemeron_entry_lives_only_while_its_key_does() {
-    assert_eq!(gch_init(1 << 20, 2), OK);
+    assert_eq!(gch_init(1 << 20, 2, 1), OK);
     let table = make_ephemeron_table();
     set_root(0, table);
     assert!(is_object::<objects::EphemeronTable>(table));
@@ -1045,7 +1045,7 @@ fn an_ephemeron_entry_lives_only_while_its_key_does() {
 
 #[test]
 fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
-    assert_eq!(gch_init(1 << 20, 1), OK);
+    assert_eq!(gch_init(1 << 20, 1, 1), OK);
     let (accent, ex) = (Value::char('\u{e9}').to_bits(), Value::char('x').to_bits());
     let text = repeated(65, 3);
     let builder = make_string_builder(8);
@@ -1084,7 +1084,7 @@ fn string_builders_keep_their_first_bytes_and_buffers_append_in_place() {
 #[test]
 fn values_stored_directly_in_the_root_table_survive_minors_majors_and_evacuation() {
     // Room for a copy of every page, which evacuating them all needs.
-    assert_eq!(gch_init(8 << 20, 2), OK);
+    assert_eq!(gch_init(8 << 20, 2, 1), OK);
     assert_eq!(gch_grow_roots(40), OK);
     // The table is now older than anything made below.
     assert_eq!(gch_collect(), OK);
@@ -1135,7 +1135,7 @@ fn values_stored_directly_in_the_root_table_survive_minors_majors_and_evacuation
 #[test]
 fn every_export_clears_the_last_error_word_and_a_failure_sets_it() {
     let address = gc_last_error_addr();
-    assert_eq!(gch_init(1 << 20, 4), OK);
+    assert_eq!(gch_init(1 << 20, 4, 1), OK);
     assert_eq!(gc_last_error_addr(), address, "the word stays where it is");
     let pair = gc_cons(fix(1), fix(2));
     // A failure, then a call that returns a value.
@@ -1181,7 +1181,7 @@ fn from_scratch(case: &str, len: u32) -> u64 {
 fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
     const LARGE: u32 = 7000 << 10;
     for case in ["string", "symbol", "bytevector", "shape", "strings"] {
-        assert_eq!(gch_init(8 << 20, 1), OK);
+        assert_eq!(gch_init(8 << 20, 1, 1), OK);
         assert_ne!(gch_scratch_reserve(LARGE), 0);
         with_arena_mut((), |rt| rt.scratch.bytes.fill(b'a'));
         // Nothing holds what a round makes. The small text is too little garbage for a call to ask for a collection first.
@@ -1195,7 +1195,7 @@ fn large_texts_from_the_scratch_buffer_fit_once_garbage_is_freed() {
 
 #[test]
 fn pages_full_of_garbage_make_room_for_a_large_string() {
-    assert_eq!(gch_init(8 << 20, 1), OK);
+    assert_eq!(gch_init(8 << 20, 1, 1), OK);
     assert_ne!(gch_scratch_reserve(4 << 20), 0);
     with_arena_mut((), |rt| rt.scratch.bytes.fill(b'a'));
     // The characters of a large string are kept outside the pages, so it needs the budget of the pages that are free again.
@@ -1211,7 +1211,7 @@ fn pages_full_of_garbage_make_room_for_a_large_string() {
 /// The export for hosts takes one bit for each key, and refuses a bit without a key.
 #[test]
 fn a_shape_is_made_with_read_only_keys() {
-    assert_eq!(gch_init(4 << 20, 2), OK);
+    assert_eq!(gch_init(4 << 20, 2, 1), OK);
     let shape = shape_of(&[fix(1), fix(2)]);
     let locked = gch_shape_freeze_keys(shape, 0b10);
     assert_ne!((locked, locked), (ERROR_SENTINEL, shape));
@@ -1225,7 +1225,7 @@ fn a_shape_is_made_with_read_only_keys() {
 /// A host learns that a sealed table lacks the key that it set. A strict table answers it as any other does.
 #[test]
 fn a_host_writes_to_a_sealed_table() {
-    assert_eq!(gch_init(4 << 20, 2), OK);
+    assert_eq!(gch_init(4 << 20, 2, 1), OK);
     let table = shaped_table(shape_of(&[fix(1), fix(2)]), &[fix(5); 2]);
     crate::with_mutation_i32(|mc| {
         let value = ragwort_common_types::table::Table::of(Value::from_bits(table)).unwrap();

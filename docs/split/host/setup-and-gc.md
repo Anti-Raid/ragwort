@@ -63,9 +63,10 @@ You must supply both when instantiating the module, even if you never intend to 
 1. **Check the layout stamp** (callable before `gch_init`):
    Call `gc_layout_stamp() -> u64` and compare it to the `stamp` field in `assets/ragwort_wasm_gc.layout.json` that your host was built against. If they differ, refuse to run — the runtime binary and your host disagree on memory offsets or constants.
 2. **Initialize the arena:**
-   Call `gch_init(limit_bytes, initial_roots) -> i32`.
+   Call `gch_init(limit_bytes, initial_roots, seed) -> i32`.
    - `limit_bytes`: memory budget for the GC arena (in bytes).
    - `initial_roots`: initial number of long-lived [host root slots](values-stack-and-memory.md#4-host-root-slots-long-lived-values) (they grow on demand later via `gch_grow_roots`).
+   - `seed`: a random `u64` for the arena's hash tables. Pick a new one for every arena. Wasm has no source of randomness of its own, and with a seed that others can guess, untrusted input can use keys that all land in the same slots, which makes table lookups slow. In JavaScript: `crypto.getRandomValues(new BigInt64Array(1))[0]`.
    - Calling `gch_init` again drops the old arena and starts fresh. It fails with `-ERR_BUSY` if compiled code is currently running, `-ERR_INVALID_ARG` on invalid arguments, or `-ERR_OUT_OF_MEMORY` if the budget cannot fit.
 3. **Cache fixed addresses:**
    Once `gch_init` succeeds, you can query and cache the fixed linear-memory addresses you need:

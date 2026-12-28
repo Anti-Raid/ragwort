@@ -32,7 +32,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | Export | Signature | Need | Description |
 | --- | --- | --- | --- |
 | `gc_layout_stamp` | `() -> u64` | required | Returns the FNV-1a stamp of all layout constants. Callable before `gch_init`. |
-| `gch_init` | `(limit_bytes: u32, roots: u32) -> i32` | required | Initializes (or re-initializes) the arena with `limit_bytes` budget and `roots` host root slots. Fails with `-ERR_BUSY` during a run. |
+| `gch_init` | `(limit_bytes: u32, roots: u32, seed: u64) -> i32` | required | Initializes (or re-initializes) the arena with `limit_bytes` budget, `roots` host root slots, and `seed`, a random number for its hash tables. Fails with `-ERR_BUSY` during a run. |
 | `gch_reset` | `()` | optional | Drops the arena, clears scratch buffer, and resets error flags. Callable before `gch_init`. During a run it does nothing and sets the last-error word to `ERR_BUSY` (`14`). |
 | `gc_last_error_addr` | `() -> u32` | required | Fixed byte address of the `i32` last-error status word. Callable before `gch_init`. |
 | `gc_heap_base` | `() -> u32` | optional | Byte address of arena word `0` (`0` if uninitialized). Needed for direct memory reads/inline allocation. |

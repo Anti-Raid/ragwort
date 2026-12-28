@@ -84,7 +84,7 @@ fn set_frame(offset: usize) {
 
 /// Starts a new arena of `limit` bytes with `roots` host roots.
 fn start(limit: u32, roots: u32) {
-    assert_eq!(gch_init(limit, roots), OK);
+    assert_eq!(gch_init(limit, roots, 1), OK);
 }
 
 /// Writes a record at slot `at` that returns into function `resume`: its header, then `values`.
@@ -844,7 +844,7 @@ fn a_host_call_with_an_unknown_status_ends_the_run() {
 
 #[test]
 fn a_collection_for_a_call_keeps_the_values_below_sp() {
-    assert_eq!(gch_init(1 << 20, 1), OK);
+    assert_eq!(gch_init(1 << 20, 1, 1), OK);
     // Compiled code stored a young pair in its frame before it called the allocator.
     let kept = gc_cons(fix(7), fix(8));
     set_slot(0, kept);
@@ -864,7 +864,7 @@ fn a_collection_for_a_call_keeps_the_values_below_sp() {
 
 #[test]
 fn frames_written_since_the_last_settle_survive_a_collection_between_runs() {
-    assert_eq!(gch_init(1 << 20, 1), OK);
+    assert_eq!(gch_init(1 << 20, 1, 1), OK);
     // The main program unwound one frame that holds a young pair.
     set_slot(0, gc_cons(fix(7), fix(8)));
     set_sp(1);

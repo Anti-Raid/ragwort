@@ -72,7 +72,7 @@ fn refused(kind: u32, irritants: u64, calls: u64) -> i32 {
 
 #[test]
 fn a_host_makes_error_objects_of_any_kind_a_guard_can_see() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let (no, void, empty) = (Value::FALSE.to_bits(), Value::VOID.to_bits(), list(&[]));
     let (procedure, file) = (symbol("f"), string("a.rg"));
     let gap = list(&[no, string("(...tail calls...)"), no]);
@@ -118,7 +118,7 @@ fn a_host_makes_error_objects_of_any_kind_a_guard_can_see() {
 /// for a later failure.
 #[test]
 fn the_arguments_of_a_failed_call_stay_valid_until_it_is_forgotten() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     // Only the noted failure holds the vector, while garbage takes the place of every dead one.
     let vector = make_vector(100, fix(77));
     assert_eq!(call("+", &[vector, fix(1)]), ERROR_SENTINEL);
@@ -138,7 +138,7 @@ fn the_arguments_of_a_failed_call_stay_valid_until_it_is_forgotten() {
 
 #[test]
 fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     // Fewer slots than arguments: nothing is popped.
     assert_eq!(run("car", 1), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
@@ -164,7 +164,7 @@ fn calls_that_cannot_run_are_refused_and_pop_their_arguments() {
 
 #[test]
 fn operations_spend_the_shared_allowance() {
-    assert_eq!(gch_init(16 << 20, 1), OK);
+    assert_eq!(gch_init(16 << 20, 1, 1), OK);
     assert_eq!(gch_set_work(u64::MAX / 4), OK);
     let text = string(&"x".repeat(100_000));
     let before = gch_work_left();
@@ -194,7 +194,7 @@ fn list_of(numbers: &[i64]) -> u64 {
 
 #[test]
 fn a_spread_call_spreads_its_list_onto_the_stack_then_calls_the_intrinsic() {
-    assert_eq!(gch_init(16 << 20, 1), OK);
+    assert_eq!(gch_init(16 << 20, 1, 1), OK);
     assert_eq!(gch_set_work(u64::MAX / 4), OK);
     // `(rg/intr/apply + 1 '(2 3 4))`: the list's items take its slot, then `+` runs on all of them.
     assert!(crate::coroutines::push(fix(1)) >= 0);
@@ -243,7 +243,7 @@ fn a_spread_call_spreads_its_list_onto_the_stack_then_calls_the_intrinsic() {
 
 #[test]
 fn collections_between_calls_keep_the_stack() {
-    assert_eq!(gch_init(1 << 20, 1), OK);
+    assert_eq!(gch_init(1 << 20, 1, 1), OK);
     crate::stress_collections(true);
     let majors = gch_majors();
     let mut list = Value::NULL.to_bits();
@@ -263,7 +263,7 @@ fn collections_between_calls_keep_the_stack() {
 
 #[test]
 fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines() {
-    assert_eq!(gch_init(4 << 20, 8), OK);
+    assert_eq!(gch_init(4 << 20, 8, 1), OK);
     assert_eq!(gch_set_work(u64::MAX / 4), OK);
 
     let cl = gcc_make_closure(1, 0, 0);
@@ -303,7 +303,7 @@ fn wasm_backend_intrinsics_classify_wasm_closures_continuations_and_coroutines()
 
 #[test]
 fn a_call_that_runs_out_of_memory_pays_for_the_collection_of_its_second_try() {
-    assert_eq!(gch_init(8 << 20, 1), OK);
+    assert_eq!(gch_init(8 << 20, 1, 1), OK);
     // 100,000 live pairs, which each collection traces.
     let mut list = Value::NULL.to_bits();
     for item in 0..100_000 {
@@ -328,7 +328,7 @@ fn a_call_that_runs_out_of_memory_pays_for_the_collection_of_its_second_try() {
 
 #[test]
 fn a_shaped_table_takes_the_slots_on_the_stack() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     assert!(crate::coroutines::push(fix(7)) >= 0);
     let shape = shape_of(&[fix(1), fix(2), fix(3)]);
     assert_eq!(gch_set_work(1_000), OK);
@@ -354,7 +354,7 @@ fn a_shaped_table_takes_the_slots_on_the_stack() {
 
 #[test]
 fn one_text_in_the_scratch_buffer_is_charged_once() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let long = "x".repeat(5_000);
     for text in ["short", "a text of the arena", &long] {
         let len = text.len() as u32;
@@ -376,7 +376,7 @@ fn one_text_in_the_scratch_buffer_is_charged_once() {
 
 #[test]
 fn names_in_the_scratch_buffer_make_a_shape() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let names = ["id", "a much longer name", "", "\u{e9}t\u{e9}"];
     let mut keys = Vec::new();
     for name in names {
@@ -405,7 +405,7 @@ fn names_in_the_scratch_buffer_make_a_shape() {
 
 #[test]
 fn names_in_the_scratch_buffer_make_a_table_type() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let no = Value::FALSE.to_bits();
     let (first, second) = (sym("id"), sym("a much longer name"));
     let (count, len) = write_texts(&["kind", "id", "a much longer name"]);
@@ -443,7 +443,7 @@ fn names_in_the_scratch_buffer_make_a_table_type() {
 
 #[test]
 fn a_host_adds_variants_to_an_enum() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let (no, meta) = (Value::FALSE.to_bits(), gch_make_table());
     let whole = gch_enum_type(string("Event"), meta);
     let (count, len) = write_texts(&["Event:Message", "id", "content"]);
@@ -474,7 +474,7 @@ fn a_host_adds_variants_to_an_enum() {
 /// The bits that say which keys can change look like a reference here, which a collection must not follow.
 #[test]
 fn a_collection_does_not_take_the_bits_of_keys_for_a_value() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let names: Vec<String> = (0..64).map(|number| format!("key-{number}")).collect();
     let mut texts: Vec<&str> = names.iter().map(String::as_str).collect();
     let bits = ragwort_wasm_layout::PAIR.reference_bits() | (ragwort_wasm_layout::INDEX_MASK - 8) << ragwort_wasm_layout::INDEX_SHIFT;
@@ -495,7 +495,7 @@ fn a_collection_does_not_take_the_bits_of_keys_for_a_value() {
 
 #[test]
 fn texts_in_the_scratch_buffer_become_strings_on_the_stack() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     assert!(crate::coroutines::push(fix(7)) >= 0);
     let long = "x".repeat(5_000);
     let texts = ["short", "", "a text of the arena", &long, "\u{1f600} is one character"];
@@ -525,7 +525,7 @@ fn texts_in_the_scratch_buffer_become_strings_on_the_stack() {
 /// A collection that is due runs before the first string or symbol is made, since only the stack keeps them.
 #[test]
 fn texts_from_the_scratch_buffer_ask_for_a_collection_first() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let names = ["a first new name", "a second new name", "a third new name"];
     crate::stress_collections(true);
     for shape in [true, false] {
@@ -550,7 +550,7 @@ fn texts_from_the_scratch_buffer_ask_for_a_collection_first() {
 /// Each failure makes nothing and leaves the stack and the buffer as they were.
 #[test]
 fn texts_that_do_not_fit_the_scratch_buffer_are_refused() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     let (count, len) = write_texts(&["first text", "second text"]);
     let capacity = with_arena_mut(0, |rt| rt.scratch.bytes.len()) as u32;
     // Fewer bytes than the texts have, no room for the lengths, a count whose lengths no memory holds, and more than the buffer.
@@ -577,7 +577,7 @@ fn texts_that_do_not_fit_the_scratch_buffer_are_refused() {
 
 #[test]
 fn a_vector_of_the_slots_on_the_stack_blames_nothing() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
     assert_eq!(gch_set_work(u64::MAX / 4), OK);
     assert!(crate::coroutines::push(fix(7)) >= 0);
     for number in 0..20 {

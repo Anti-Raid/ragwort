@@ -12,7 +12,7 @@ use ragwort_common_types::symbol::{Keyword, Symbol};
 use ragwort_common_types::syntax::{Abbreviation, SyntaxSpan};
 use ragwort_common_types::vector::Vectors;
 
-use crate::expander::scope::{self, Map, Op, Ops, Scope, Scopes, Set};
+use crate::expander::scope::{self, Map, Op, Ops, Scope, Scopes, Seeded, Set};
 
 /// A piece of syntax: the index of a node, and the scope operations pending on the node and its children.
 #[derive(Clone, Copy, Debug)]
@@ -75,8 +75,8 @@ pub struct Tree<'a, 'gc> {
 }
 
 impl<'a, 'gc> Tree<'a, 'gc> {
-    pub fn new(mc: &'a Mutation<'gc>, abbreviations: Vec<Symbol<'gc>>) -> Result<Self, OutOfMemory> {
-        Ok(Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc)?, abbreviations, origins: Map::default() })
+    pub fn new(mc: &'a Mutation<'gc>, abbreviations: Vec<Symbol<'gc>>, hasher: Seeded) -> Result<Self, OutOfMemory> {
+        Ok(Self { mc, nodes: ScratchVec::new(mc), kids: ScratchVec::new(mc), scopes: Scopes::new(mc, hasher)?, abbreviations, origins: Map::with_hasher(hasher) })
     }
 
     /// Returns a mark of the nodes and scopes so far.

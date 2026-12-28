@@ -14,7 +14,7 @@ use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_core::objects::{Module, ModuleFields};
 
 use crate::expander::forms::CoreForm;
-use crate::expander::scope::{self, BASE, CORE, INTERNAL, Map, Op, Scope, Set, TOP};
+use crate::expander::scope::{self, BASE, CORE, INTERNAL, Map, Op, Scope, Seeded, Set, TOP};
 use crate::expander::table::{Ambiguous, Table};
 use crate::expander::tree::{self, Stx, Tree, View};
 use crate::expander::{ExpandError, ExpandErrorKind};
@@ -209,19 +209,23 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(mc: &'a Mutation<'gc>, symbols: Symbols<'gc>, module: ModuleBuilder<'a, 'gc>, keywords: &[(&str, K)], ellipsis: Option<K>, underscore: Option<K>, base: Option<Gc<'gc, Module>>, language: u8) -> Result<Self, ExpandError> {
         let strings = Strings::new(mc);
-        let mut core_names = Map::default();
+        let hasher = Seeded::of(mc)?;
+        let mut core_names = Map::with_hasher(hasher);
         for &form in CoreForm::ALL {
             core_names.insert(key(symbols.intern_str(&strings, form.name())?, mc), form);
         }
-        let keywords = keywords.iter().map(|&(name, keyword)| Ok((key(symbols.intern_str(&strings, name)?, mc), keyword))).collect::<Result<_, ragwort_common_types::Error>>()?;
+        let mut keyword_names = Map::with_hasher(hasher);
+        for &(name, keyword) in keywords {
+            keyword_names.insert(key(symbols.intern_str(&strings, name)?, mc), keyword);
+        }
         let abbreviations = Abbreviation::ALL.iter().map(|abbreviation| symbols.intern_str(&strings, abbreviation.name())).collect::<Result<_, _>>()?;
-        let mut tree = Tree::new(mc, abbreviations)?;
+        let mut tree = Tree::new(mc, abbreviations, hasher)?;
         let top = tree.scopes.set(vec![TOP])?;
         let base_set = tree.scopes.set(vec![BASE])?;
         let internal = tree.scopes.set(vec![BASE, INTERNAL])?;
         let core = tree.scopes.set(vec![CORE])?;
-        let mut base_cells = Map::default();
-        let (mut scope_objects, mut scope_numbers) = (Map::default(), Map::default());
+        let mut base_cells = Map::with_hasher(hasher);
+        let (mut scope_objects, mut scope_numbers) = (Map::with_hasher(hasher), Map::with_hasher(hasher));
         if let Some(base) = base {
             for (name, import) in Imports::all(mc, base).unwrap_or_default().0 {
                 base_cells.insert(key(symbols.intern_str(&strings, &name)?, mc), import);
@@ -234,20 +238,20 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             strings,
             symbols,
             tree,
-            keywords,
+            keywords: keyword_names,
             ellipsis,
             underscore,
             core_names,
-            prims: Map::default(),
-            labels: Table::default(),
-            lambda_scopes: Map::default(),
-            binding_scopes: Map::default(),
+            prims: Map::with_hasher(hasher),
+            labels: Table::new(hasher),
+            lambda_scopes: Map::with_hasher(hasher),
+            binding_scopes: Map::with_hasher(hasher),
             local_from: None,
             pruning: false,
             warnings: Vec::new(),
             module,
             base_cells,
-            bindings: Table::default(),
+            bindings: Table::new(hasher),
             top,
             base: base_set,
             internal,
@@ -256,21 +260,21 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             macros: Vec::new(),
             macro_names: Vec::new(),
             macro_refs: Vec::new(),
-            imported: Map::default(),
-            shared: Map::default(),
+            imported: Map::with_hasher(hasher),
+            shared: Map::with_hasher(hasher),
             quoting: false,
             quoted: Vec::new(),
             in_transformer: false,
             compile_time: false,
             compile_vars: Vec::new(),
             compile_imported: Vec::new(),
-            shared_vars: Map::default(),
-            imported_vars: Map::default(),
+            shared_vars: Map::with_hasher(hasher),
+            imported_vars: Map::with_hasher(hasher),
             fuel: MACRO_FUEL,
-            unwrapped: Map::default(),
-            metas: Map::default(),
-            binding_values: Map::default(),
-            contexts: Map::default(),
+            unwrapped: Map::with_hasher(hasher),
+            metas: Map::with_hasher(hasher),
+            binding_values: Map::with_hasher(hasher),
+            contexts: Map::with_hasher(hasher),
             scope_objects,
             scope_numbers,
         })

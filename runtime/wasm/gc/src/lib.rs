@@ -628,7 +628,10 @@ pub(crate) fn report_i32(res: Result<i32, i32>) -> i32 {
 
 /// Initializes (or re-initializes) the Wasm GC arena with a `limit_bytes` budget and `roots` root slots to start with. The
 /// root slots grow on demand with [`grow_roots`]. Returns [`OK`] on success or a negative error code on failure.
-pub fn init(limit_bytes: u32, roots: u32) -> i32 {
+///
+/// Every hash of the arena depends on `seed`. The host must choose it at random, since bare Wasm has no source of randomness: with a
+/// known seed, a script or its input could pick keys that all hash to the same slots.
+pub fn init(limit_bytes: u32, roots: u32, seed: u64) -> i32 {
     if let Err(status) = with_arena_mut(Ok(()), |rt| rt.not_busy()) {
         return status;
     }
@@ -653,6 +656,8 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 return -ERR_OUT_OF_MEMORY;
             }
             let made = arena.mutate(|mc| {
+                // This comes first, since the first use of the symbols fixes the seed.
+                ragwort_common_types::symbol::Symbols::with_seed(mc, seed)?;
                 mc.grow_host_roots(roots as usize)?;
                 for index in LOADS..=LOADS + RUN_ARGS {
                     mc.set_root(index, Value::NULL);
@@ -660,9 +665,9 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
                 // `to-string` and interpolated strings write values with the arena's printer.
                 ragwort_common_core::printer::Printers(mc).set_arena(&print::PRINTER)?;
                 mc.set_return_finder(coroutines::records::find_returns);
-                Ok::<_, ragwort_common_types::Error>((coroutines::Stacks::new(mc)?, ragwort_common_types::symbol::Symbols::of_arena(mc)?.seed(mc)))
+                Ok::<_, ragwort_common_types::Error>(coroutines::Stacks::new(mc)?)
             });
-            let Ok((stacks, seed)) = made else {
+            let Ok(stacks) = made else {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;
             };

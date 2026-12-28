@@ -25,7 +25,7 @@ fn table() -> u64 {
 
 #[test]
 fn a_hinted_read_fills_its_cell_and_answers_as_a_plain_read() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(2);
     assert_ne!(cells, 0);
     let table = table();
@@ -49,7 +49,7 @@ fn set_hinted(table: u64, key: u64, value: u64, cell: u32) -> u64 {
 
 #[test]
 fn a_hinted_write_fills_its_cell_once_the_key_is_there() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(1);
     let x = sym("x");
     let table = gch_make_table();
@@ -79,7 +79,7 @@ fn a_hinted_write_fills_its_cell_once_the_key_is_there() {
 /// A site that meets other shapes, or only adds keys, still fills its cell again once it writes to one shape.
 #[test]
 fn the_cell_of_a_write_follows_the_site_to_another_shape() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(1);
     let (x, y) = (sym("x"), sym("y"));
     let (one, other) = (gch_make_table(), gch_make_table());
@@ -125,7 +125,7 @@ fn every_cell_of_many_areas_is_found() {
 
 #[test]
 fn only_a_cell_that_the_runtime_gave_is_filled() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(2);
     let table = table();
     for wrong in [0, cells + 8, cells + 2 * HINT_CELL_BYTES, cells.wrapping_sub(HINT_CELL_BYTES)] {
@@ -155,7 +155,7 @@ fn changed(seen: &mut u64, what: &str) {
 /// The budget counts the cells, and a new arena counts the cells that are there already.
 #[test]
 fn the_budget_counts_the_cells() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let used = gch_used_bytes();
     assert_ne!(gc_hint_cells(1000), 0);
     assert_eq!(gch_used_bytes(), used + 1000 * HINT_CELL_BYTES);
@@ -163,17 +163,17 @@ fn the_budget_counts_the_cells() {
     assert_eq!(gc_hint_cells(100_000), 0);
     assert_eq!(last_error(), crate::ERR_OUT_OF_MEMORY as u32);
     assert_eq!(gch_used_bytes(), used + 1000 * HINT_CELL_BYTES);
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     assert_eq!(gch_used_bytes(), used + 1000 * HINT_CELL_BYTES);
     // An arena whose budget cannot hold the cells is not made.
-    assert_eq!(gch_init(16 << 10, 4), -crate::ERR_OUT_OF_MEMORY);
+    assert_eq!(gch_init(16 << 10, 4, 1), -crate::ERR_OUT_OF_MEMORY);
 }
 
 /// A collection that moves nothing and frees no shape or symbol keeps the epoch, so a cell stays filled. A new arena changes
 /// it.
 #[test]
 fn only_a_collection_that_frees_a_shape_or_moves_changes_the_epoch() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let kept = epoch();
     // Garbage that holds no shape or symbol.
     for _ in 0..100 {
@@ -186,7 +186,7 @@ fn only_a_collection_that_frees_a_shape_or_moves_changes_the_epoch() {
     let mut seen = epoch();
     gch_reset();
     changed(&mut seen, "a reset");
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     changed(&mut seen, "an init");
     // A run without a collection keeps it.
     let kept = epoch();
@@ -195,7 +195,7 @@ fn only_a_collection_that_frees_a_shape_or_moves_changes_the_epoch() {
 
 #[test]
 fn the_epoch_wraps_to_one_and_zeroes_every_cell() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(1);
     let table = table();
     set_epoch(u64::from(u32::MAX));
@@ -218,7 +218,7 @@ fn sym(name: &str) -> u64 {
 /// Makes a vector of `items`.
 #[test]
 fn a_collection_for_a_call_that_frees_the_shape_changes_the_epoch() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(1);
     let (a, b) = (sym("a"), sym("b"));
     let shape = shape_of(&[a, b]);
@@ -241,7 +241,7 @@ fn a_collection_for_a_call_that_frees_the_shape_changes_the_epoch() {
 /// A minor collection that frees a shape changes the epoch, even when its keys live on.
 #[test]
 fn a_minor_collection_that_frees_a_shape_changes_the_epoch() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let (a, b) = (sym("a"), sym("b"));
     set_root(0, a);
     set_root(1, b);
@@ -265,7 +265,7 @@ fn hinted_position(table: u64, key: u64, cells: u32) -> u64 {
 /// A record remembers an absent key that is no object, or an interned symbol. A table without a shape never does.
 #[test]
 fn only_a_shape_remembers_an_absent_key() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(1);
     let (a, b, c) = (sym("a"), sym("b"), sym("c"));
     let shape = shape_of(&[a, b]);
@@ -297,7 +297,7 @@ fn add_form(start: u32, root: u32) -> u32 {
 #[test]
 fn a_form_that_nothing_can_run_gives_back_its_cells_and_guards() {
     use crate::coroutines::records::guards;
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let first = add_form(100, 0);
     let second = add_form(200, 1);
     assert_eq!(gch_collect(), OK);
@@ -319,10 +319,10 @@ fn a_form_that_nothing_can_run_gives_back_its_cells_and_guards() {
 
 #[test]
 fn a_new_arena_forgets_the_forms_of_the_old_one() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let of_the_host = gc_hint_cells(1);
     let of_a_form = add_form(100, 0);
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     assert_eq!((cell_words(of_the_host), cell_words(of_a_form)), (Some([0; 3]), None));
     assert_eq!(crate::coroutines::records::guards(), 0);
     let again = add_form(100, 0);
@@ -332,10 +332,19 @@ fn a_new_arena_forgets_the_forms_of_the_old_one() {
 
 #[test]
 fn a_form_that_does_not_fit_gives_back_its_cells() {
-    assert_eq!(gch_init(2 << 20, 4), OK);
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(1);
     set_root(0, make_vector(3, Value::NULL.to_bits()));
     // The list of the functions' forms would take 4 MB.
     assert_eq!(gcc_add_sites(1 << 20, 10, 0, 2, cells), -crate::ERR_OUT_OF_MEMORY);
     assert_eq!(cell_words(cells), None);
+}
+
+#[test]
+fn an_arena_hashes_with_the_seed_of_the_host() {
+    for seed in [7, u64::MAX, 0] {
+        assert_eq!(gch_init(2 << 20, 4, seed), OK);
+        assert_eq!(super::READS.with(|reads| reads.seed.get()), seed);
+        assert_eq!(with_arena_mut(0, |rt| rt.arena.mutate(|mc| ragwort_common_types::symbol::Symbols::of_arena(mc).expect("the symbols").seed(mc))), seed);
+    }
 }

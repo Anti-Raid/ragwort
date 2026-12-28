@@ -2,7 +2,7 @@
 
 use ragwort_common_types::gc::OutOfMemory;
 
-use crate::expander::scope::{Map, Scope, Scopes, Set, TOP};
+use crate::expander::scope::{Map, Scope, Scopes, Seeded, Set, TOP};
 
 /// The error for an identifier with two candidate bindings, where neither binding's scope set is a subset of the other's.
 #[derive(Debug)]
@@ -53,13 +53,11 @@ impl<B: Copy> Iterator for Chain<'_, B> {
     }
 }
 
-impl<B> Default for Table<B> {
-    fn default() -> Self {
-        Self { bindings: Map::default(), entries: Vec::new(), bound_in: Map::default() }
-    }
-}
-
 impl<B: Copy> Table<B> {
+    pub fn new(hasher: Seeded) -> Self {
+        Self { bindings: Map::with_hasher(hasher), entries: Vec::new(), bound_in: Map::with_hasher(hasher) }
+    }
+
     /// Binds the name with the word `name_key` to `binding`, for an identifier with the scope set `set`.
     pub fn bind(&mut self, scopes: &mut Scopes<'_>, name_key: u64, set: Set, binding: B) -> Result<(), OutOfMemory> {
         scopes.charge(size_of::<Entry<B>>())?;

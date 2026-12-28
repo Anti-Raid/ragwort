@@ -1114,7 +1114,7 @@ impl Linked {
         let tests = linker.instantiate(&mut store, &test_module).expect("the test module links");
         let memory = runtime.get_memory(&mut store, "memory").expect("the runtime's memory");
         let mut linked = Linked { store, runtime, tests, table, memory, error_word: 0, window: 0 };
-        assert_eq!(linked.runtime_call("gch_init", &[Val::I32(256 << 20), Val::I32(8)]), 0);
+        assert_eq!(linked.runtime_call("gch_init", &[Val::I32(256 << 20), Val::I32(8), Val::I64(1)]), 0);
         linked.error_word = linked.runtime_call("gc_last_error_addr", &[]) as usize;
         assert_eq!(linked.module_call(Which::Tests, "init", &[]), 1, "the test module's stamp matches");
         linked.window = linked.runtime_call("gc_stack_window", &[]) as usize;

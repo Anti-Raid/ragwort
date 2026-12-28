@@ -17,7 +17,7 @@ fn fix(n: i64) -> u64 {
 }
 
 fn start() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
+    assert_eq!(gch_init(4 << 20, 1, 1), OK);
 }
 
 fn set_slot(index: usize, bits: u64) {

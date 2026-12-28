@@ -118,7 +118,7 @@ Root slots are a flat array of `u64` words stored outside the GC arena. Call `gc
 
 ### How to Use Root Slots
 
-- `gch_init(limit_bytes, initial_roots)` allocates `initial_roots` slots, all initialized to `()` (empty list).
+- `gch_init(limit_bytes, initial_roots, seed)` allocates `initial_roots` slots, all initialized to `()` (empty list).
 - You read and write slots directly in linear memory — **no export call and no write barrier are needed**.
 - Every GC cycle (minor and major) scans every root slot, keeps its value alive, and automatically updates the slot if the object moves.
 - To release a rooted value, overwrite its slot with `()` (or another non-object constant).

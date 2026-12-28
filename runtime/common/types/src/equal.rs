@@ -1,7 +1,7 @@
 //! The `eqv?` and `equal?` comparisons, shared by every runtime that uses the arena.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::bytevector::AnyBytevector;
 use crate::external::ExternalRef;
@@ -9,6 +9,7 @@ use crate::gc::{Charge, Error, Mutation, OutOfMemory, ScratchVec, Value};
 use crate::num::{Complexes, Nums};
 use crate::pair::Pair;
 use crate::string::{self, Strings};
+use crate::symbol::Symbols;
 use crate::table::{Columns, Entries, Table};
 use crate::vector::AnyVector;
 
@@ -214,7 +215,7 @@ impl<'gc> Equality<'_, 'gc> {
             if !same_shape {
                 return Ok((false, compared));
             }
-            if phases.seen(left, right)? {
+            if phases.seen(mc, left, right)? {
                 continue;
             }
             match (first, second) {
@@ -304,9 +305,9 @@ impl<'gc> Phases<'gc> {
 
     /// Checks whether compound values `left` and `right` have already been unified into the same equivalence class
     /// during cycle detection, returning `true` to avoid re-comparing cycles.
-    fn seen(&mut self, left: Value<'_>, right: Value<'_>) -> Result<bool, OutOfMemory> {
+    fn seen(&mut self, mc: &Mutation<'gc>, left: Value<'_>, right: Value<'_>) -> Result<bool, OutOfMemory> {
         if self.k == -(SLOW as i64) {
-            self.k = (self.next_random() % (2 * PRECHECK)) as i64;
+            self.k = (self.next_random(mc)? % (2 * PRECHECK)) as i64;
         }
         self.k -= 1;
         if self.k >= 0 {
@@ -319,18 +320,19 @@ impl<'gc> Phases<'gc> {
         Ok(false)
     }
 
-    /// A 64-bit xorshift pseudo-random number generator, initialized with process-randomized hash keys
+    /// A 64-bit xorshift pseudo-random number generator, initialized with the arena's hash seed
     /// on first access to randomize phase transitions and prevent adversarial inputs from triggering worst-case hashing behavior.
-    fn next_random(&mut self) -> u64 {
+    fn next_random(&mut self, mc: &Mutation<'gc>) -> Result<u64, OutOfMemory> {
         if self.random == 0 {
-            self.random = RandomState::new().hash_one(self.classes.parent.len()) | 1;
+            // The generator needs a state other than 0.
+            self.random = Symbols::of_arena(mc)?.seed(mc) | 1;
         }
         let mut state = self.random;
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         self.random = state;
-        state
+        Ok(state)
     }
 }
 

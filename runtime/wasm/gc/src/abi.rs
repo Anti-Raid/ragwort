@@ -124,7 +124,7 @@ pub(crate) fn host_call(_index: i32, _base: i32, _count: i32) -> i32 {
 
 exports! {
     LIFECYCLE;
-    fn gch_init(limit_bytes: u32, roots: u32) -> i32 = crate::init;
+    fn gch_init(limit_bytes: u32, roots: u32, seed: number) -> i32 = crate::init;
     fn gc_heap_base() -> u32 = crate::heap_base;
     fn gc_records_base() -> u32 = crate::records_base;
     fn gch_unused_memory() -> u32 = crate::unused_memory;
