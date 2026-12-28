@@ -135,7 +135,7 @@ impl<'gc> Machine<'_, 'gc> {
                         stopped.shift = 0;
                         continue;
                     }
-                    (frame, pc) = self.call(frame.base, pc, at, count as usize)?;
+                    (frame, pc) = self.call(frame.base, pc, at, count as usize, want == 1)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
@@ -145,10 +145,10 @@ impl<'gc> Machine<'_, 'gc> {
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
-                Op::CallTop { base, want: _ } => {
+                Op::CallTop { base, want } => {
                     self.tick()?;
                     let at = frame.slot(base);
-                    (frame, pc) = self.call(frame.base, pc, at, self.open_end - at - HEAD)?;
+                    (frame, pc) = self.call(frame.base, pc, at, self.open_end - at - HEAD, want == 1)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }

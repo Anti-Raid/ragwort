@@ -43,7 +43,7 @@ use super::{LOW_HALF, SLOT, Stacks};
 use crate::intrinsics::WasmBackend;
 use crate::support::support;
 use crate::{
-    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, LiteCode, LiteCodeFields, OK, Runtime,
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, LiteCode, LiteCodeFields, OK, RUNTIME, Runtime,
     WasmCaseClosure, WasmCaseClosureFields, WasmClosure, WasmClosureFields, WasmWinder, code, set_last_error, with_arena_mut,
 };
 
@@ -70,14 +70,19 @@ const ON_STACK: usize = 8;
 const SIZE: usize = 1;
 const MARKS: usize = 2;
 
+/// The copies of [`visit`]: for a return into a frame, for a call, and for the visits after the first one.
+const ENTRY_RETURN: u8 = 0;
+const ENTRY_CALL: u8 = 1;
+const ENTRY_AGAIN: u8 = 2;
+
 /// What the loop does before the first operation of a visit.
 #[derive(Clone, Copy)]
-enum Go {
+enum Go<'a> {
     /// Returns the window's `value` into the top record, which is a frame.
     Return,
     /// Calls `closure`, a closure of a bytecode function, with the first `params` of `args`. With `rest`, the last of them is a list of more
     /// arguments.
-    Call { closure: u64, params: usize, rest: bool, args: [u64; PARAMS_MAX as usize] },
+    Call { closure: u64, params: usize, rest: bool, args: &'a [u64; PARAMS_MAX as usize] },
     /// Calls the procedure below the top `count` slots with them. Its frame starts [`HEAD`] slots below them, and it returns into the top
     /// record.
     CallAbove { count: usize },
@@ -89,7 +94,7 @@ enum Go {
     Reply { status: i32, fault: i32 },
 }
 
-impl Go {
+impl Go<'_> {
     /// Records the values that nothing else holds, so that a collection keeps them.
     fn hold(&self) {
         if let Go::Call { closure, params, args, .. } = self {
@@ -103,8 +108,8 @@ impl Go {
 
 /// Why the loop left its mutation.
 enum Exit {
-    /// The window's `value` is to be returned into the top record, one of compiled code.
-    Return,
+    /// The window's `value` is to be returned into the top record, one of compiled code at this byte offset.
+    Return(u32),
     /// The compiled procedure at the window's `value` is to be called. See [`INTERPRET_CALLS`].
     Call,
     /// The collector has work to do.
@@ -177,29 +182,54 @@ pub fn interpret(record: u32, value: u64) -> i32 {
         rt.stacks.window.frame.set(record as usize);
         rt.stacks.window.value.set(value);
     });
-    drive(Go::Return)
+    drive::<ENTRY_RETURN>(Go::Return)
 }
 
 /// Calls `closure`, a closure of a bytecode function, with the first `params` of the six arguments. With `rest`, the last of them is a
 /// list of more arguments. The functions of [`Support::call`] call it. Its results are those of [`INTERPRET_CALLS`].
 #[allow(clippy::too_many_arguments)]
 pub fn call(closure: u64, params: u32, rest: u32, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
-    drive(Go::Call { closure, params: params as usize, rest: rest != 0, args: [a, b, c, d, e, f] })
+    drive::<ENTRY_CALL>(Go::Call { closure, params: params as usize, rest: rest != 0, args: &[a, b, c, d, e, f] })
 }
 
-/// Runs the loop until generated code has to go on.
-fn drive(mut go: Go) -> i32 {
+/// Runs the loop until generated code has to go on. This is inlined into the two entries, so that each has only the code that it needs for
+/// a visit which ends with a call or a return.
+#[inline(always)]
+fn drive<const ENTRY: u8>(mut go: Go<'_>) -> i32 {
+    match visit::<ENTRY>(&mut go, false) {
+        Exit::Return(record) => record as i32,
+        Exit::Call => INTERPRET_CALLS,
+        exit => go_on(exit, go),
+    }
+}
+
+/// Makes one visit to a mutation. See [`Machine::visit`]. Each `ENTRY` has a copy of the code, so that the compiler can fit it to what `go` is
+/// there.
+#[inline(always)]
+fn visit<const ENTRY: u8>(go: &mut Go<'_>, collected: bool) -> Exit {
+    RUNTIME.with(
+        #[inline(always)]
+        |cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(Runtime { arena, stacks, .. }) = guard.as_mut() else { return Exit::Fatal(ERR_NOT_INITIALIZED) };
+            arena.mutate(
+                #[inline(always)]
+                |mc| Machine::visit(mc, stacks, go, collected),
+            )
+        },
+    )
+}
+
+/// Does what the loop left its mutation for with `exit`, and runs it on from `go` until generated code has to go on.
+#[inline(never)]
+fn go_on(mut exit: Exit, mut go: Go<'_>) -> i32 {
     // Whether the last exit was one for a collection because memory ran out.
     let mut collected = false;
     loop {
-        let exit = with_arena_mut(Exit::Fatal(ERR_NOT_INITIALIZED), |rt| {
-            let Runtime { arena, stacks, .. } = rt;
-            arena.mutate(|mc| Machine::visit(mc, stacks, &mut go, collected))
-        });
         let mut status = OK;
         let again = std::mem::take(&mut collected);
         match exit {
-            Exit::Return => return with_arena_mut(-ERR_NOT_INITIALIZED, |rt| rt.stacks.window.frame.get() as i32),
+            Exit::Return(record) => return record as i32,
             Exit::Call => return INTERPRET_CALLS,
             Exit::Host { number, first, count } => {
                 // No mutation is open here, since the function can call every export of the runtime.
@@ -229,6 +259,7 @@ fn drive(mut go: Go) -> i32 {
             set_last_error(status);
             return -status;
         }
+        exit = visit::<ENTRY_AGAIN>(&mut go, collected);
     }
 }
 
@@ -277,13 +308,14 @@ struct Machine<'m, 'gc> {
     /// Whether the last visit ended for a collection because memory ran out.
     collected: bool,
     /// What the next visit does, if that is not the operation that stopped.
-    later: Option<Go>,
+    later: Option<Go<'static>>,
 }
 
 impl<'m, 'gc> Machine<'m, 'gc> {
     /// Does `go` and runs the loop until it must leave the mutation. Then `go` is what comes next, unless the exit says so. `collected` says
     /// that the last visit ended for a collection.
-    fn visit(mc: &'m Mutation<'gc>, stacks: &'m mut Stacks, go: &mut Go, collected: bool) -> Exit {
+    #[inline(always)]
+    fn visit(mc: &'m Mutation<'gc>, stacks: &'m mut Stacks, go: &mut Go<'_>, collected: bool) -> Exit {
         let (Some(closures), Some(boxes)) = (mc.type_tag::<WasmClosure>(), mc.type_tag::<objects::Box>()) else {
             return Exit::Fatal(ERR_INVALID_ARG);
         };
@@ -302,7 +334,8 @@ impl<'m, 'gc> Machine<'m, 'gc> {
         exit
     }
 
-    fn go(&mut self, go: &mut Go) -> Exit {
+    #[inline(always)]
+    fn go(&mut self, go: &mut Go<'_>) -> Exit {
         let mut next = match self.begin(go) {
             Ok(next) => next,
             Err(stop) => return self.leave(stop, go, None, true),
@@ -313,6 +346,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
             let mut stopped = Stopped { base: frame.base, shift: frame.window - frame.base, pc };
             let Err(stop) = self.operations(frame, pc, &mut stopped);
             let raised = match stop {
+                Stop::Exit(exit @ (Exit::Return(_) | Exit::Call)) => return exit,
                 Stop::Raise(raised) => self.raise(&stopped, raised, false),
                 Stop::RaiseAgain(raised) => self.raise(&stopped, raised, true),
                 stop => Err(stop),
@@ -340,7 +374,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
 
     /// Returns the exit for `stop`, and sets `go` to what comes after it. `stopped` is where the operation is that did not finish, if there
     /// is one. `first` is that of [`Exit::Full`].
-    fn leave(&mut self, stop: Stop<'gc>, go: &mut Go, stopped: Option<Stopped>, first: bool) -> Exit {
+    fn leave(&mut self, stop: Stop<'gc>, go: &mut Go<'_>, stopped: Option<Stopped>, first: bool) -> Exit {
         let exit = match stop {
             Stop::Exit(Exit::Due) => Exit::Due,
             Stop::Exit(Exit::Full { .. }) => Exit::Full { first },
@@ -368,11 +402,19 @@ impl<'m, 'gc> Machine<'m, 'gc> {
     }
 
     /// Does `go`. If that runs out of memory, it can be done again.
-    fn begin(&mut self, go: &mut Go) -> Run<'gc, Next<'gc>> {
+    #[inline(always)]
+    fn begin(&mut self, go: &mut Go<'_>) -> Run<'gc, Next<'gc>> {
         match *go {
-            Go::Return => self.arrive(),
+            Go::Return => match self.arrive_one() {
+                Some(next) => Ok(next),
+                None => self.arrive(),
+            },
             Go::Call { closure, params, rest, args } => {
-                let next = self.called(Value::from_bits(closure), &args[..params], rest)?;
+                let closure = Value::from_bits(closure);
+                let next = match self.called_exactly(closure, params, rest, args) {
+                    Some(next) => next,
+                    None => self.called(closure, &args[..params], rest)?,
+                };
                 if let Err(stop) = self.tick() {
                     let (frame, pc) = next;
                     self.top(frame.base, pc, frame.base + frame.body.registers as usize);
@@ -399,7 +441,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
     }
 
     /// Returns `stop`. If memory ran out, the next visit does `go`, unless [`Machine::later`] has something already.
-    fn full_then(&mut self, stop: Stop<'gc>, go: Go) -> Stop<'gc> {
+    fn full_then(&mut self, stop: Stop<'gc>, go: Go<'static>) -> Stop<'gc> {
         if matches!(stop, Stop::Exit(Exit::Full { .. })) && self.later.is_none() {
             self.later = Some(go);
         }

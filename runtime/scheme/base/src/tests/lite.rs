@@ -1659,3 +1659,43 @@ fn a_call_from_compiled_code_collects_to_make_room_on_the_stack() {
     );
     assert_eq!(written(&mut repl, "main", &program, &LITE), "300");
 }
+
+/// Each function needs another number of registers, and a new coroutine starts with a small stack, so that some call finds room for the
+/// arguments but not for all registers.
+#[test]
+fn a_call_from_compiled_code_makes_room_for_all_registers() {
+    let mut repl = arena();
+    // An assigned variable keeps the compiler from inlining `call`.
+    let library = "(provide call) (define call #f) (set! call (lambda (f n) (let ((result (f n))) (+ result 1))))";
+    written(&mut repl, "library", library, &CompilerOptions::DEFAULT);
+    for count in 1..40 {
+        let (bindings, names) = (wide_bindings(count), wide_names(count));
+        let program = format!(
+            "(require library) (define step #f) (set! step (lambda (n) (+ n 1)))
+             (define (wide n) (let ({bindings}) (if (= n 0) 0 (+ (call wide (- n 1)) (- (+ {names}) {})))))
+             (co/resume (make-coroutine wide) 100)",
+            count * (count + 1) / 2
+        );
+        assert_eq!(written(&mut repl, &format!("main{count}"), &program, &LITE), "100", "{count} variables");
+    }
+}
+
+/// What a called function did with the marks, or that it made a tail call, is over once it has returned.
+#[test]
+fn a_return_across_the_tiers_leaves_nothing_behind() {
+    let library = "(provide p marked two none same fails)
+        (define p (make-parameter 0)) (define marked #f) (define two #f) (define none #f) (define same #f) (define fails #f) (define id #f)
+        (set! id (lambda (x) x)) (set! marked (lambda (x) (parameterize ((p x)) (id (p))))) (set! same (lambda (x) (id x)))
+        (set! two (lambda () (values 1 2))) (set! none (lambda () (values))) (set! fails (lambda () (+ 1 (car 5))))";
+    let programs = [
+        "(define (f) (let* ((before (marked 1)) (inside (parameterize ((p 2)) (let* ((x (marked 3)) (y (p))) (list x y (marked 4) (p)))))) (list before inside (p)))) (f)",
+        "(define (f) (let ((before (marked 1))) (parameterize ((p 2)) (let* ((x (marked 3)) (y (p))) (list before x y))))) (list (f) (p))",
+        "(define (kind f) (guard (e (#t (error-object-kind e))) (+ 1 (f)))) (list (kind two) (kind none))",
+        "(define (f) (let ((x (two))) x)) (guard (e (#t (error-object-kind e))) (f))",
+        "(call-with-values two list)",
+    ];
+    let results = on_every_mix(library, &programs, false);
+    assert_eq!(results, ["(1 (3 2 4 2) 0)", "((1 3 2) 0)", "(value-count value-count)", "value-count", "(1 2)"]);
+    let reports = on_every_mix(library, &["(define (f)\n  (+ (same 1) (fails)))\n(+ 1 (f))"], true);
+    assert!(!reports[0].contains("tail"), "{}", reports[0]);
+}

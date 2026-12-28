@@ -274,11 +274,12 @@ impl<'gc> Machine<'_, 'gc> {
     }
 
     /// Calls the procedure of the record at slot `at` with `count` arguments from the frame at `base`, which then goes on with operation `pc`.
+    /// `one` says that it wants exactly one value.
     #[inline]
-    pub(super) fn call(&mut self, base: usize, pc: usize, at: usize, count: usize) -> Run<'gc, Next<'gc>> {
+    pub(super) fn call(&mut self, base: usize, pc: usize, at: usize, count: usize, one: bool) -> Run<'gc, Next<'gc>> {
         let callee = self.callee(at, count)?;
         self.open_end = 0;
-        self.connect(base, pc, at, false);
+        self.connect(base, pc, at, one);
         let Some(callee) = callee else {
             self.stacks.window.frame.set((base - HEAD) * SLOT);
             return Err(self.call_compiled(at, count));
@@ -413,6 +414,13 @@ impl<'gc> Machine<'_, 'gc> {
     #[inline]
     pub(super) fn returned(&mut self, base: usize, from: usize, count: usize) -> Run<'gc, Next<'gc>> {
         let parent = self.parent(base);
+        if count == 1 && self.header(parent / SLOT, 0).get() >> RECORD_RESUME_SHIFT != self.link >> RECORD_RESUME_SHIFT {
+            // Compiled code takes the value.
+            self.stacks.window.value.set(self.slots[from].get());
+            self.stacks.window.frame.set(parent);
+            self.stacks.set_used(base - HEAD);
+            return Err(Stop::Exit(Exit::Return(parent as u32)));
+        }
         let value = self.lower(from, count, base - HEAD)?;
         self.stacks.window.frame.set(parent);
         self.stacks.window.value.set(value.to_bits());
@@ -448,6 +456,47 @@ impl<'gc> Machine<'_, 'gc> {
         self.arrive()
     }
 
+    /// Does the work of [`Machine::arrive`] for one value and a call that wants one, into a frame that has room and no marks to restore, and
+    /// above which no tail call was made. Returns `None` for other returns.
+    #[inline(always)]
+    pub(super) fn arrive_one(&mut self) -> Option<Next<'gc>> {
+        let record = self.stacks.window.frame.get() / SLOT;
+        let value = self.stacks.window.value.get();
+        let size = self.header(record, SIZE).get();
+        if self.header(record, 0).get() & !RECORD_PARENT_MASK != self.link
+            || size & (FRAME_WANTS_ONE | FRAME_GOES_ON) != FRAME_WANTS_ONE
+            || value == Value::VALUES.to_bits()
+        {
+            return None;
+        }
+        let frame = self.frame_at(record + HEAD)?;
+        if frame.base + frame.body.registers as usize > self.slots.len() {
+            return None;
+        }
+        self.slots[record + Self::length(size)].set(value);
+        Some((frame, (size >> FRAME_PC_SHIFT) as usize))
+    }
+
+    /// Does the work of [`Machine::called`] for a function that takes exactly `params` arguments and has room. Returns `None` for other calls.
+    #[inline(always)]
+    pub(super) fn called_exactly(&mut self, closure: Value<'gc>, params: usize, rest: bool, args: &[u64; PARAMS_MAX as usize]) -> Option<Next<'gc>> {
+        let (body, code) = self.known(closure)?;
+        let at = self.stacks.used().ok()?;
+        let base = at + HEAD;
+        if rest || body.exact as usize != params || base + (body.registers as usize).max(args.len()) > self.slots.len() {
+            return None;
+        }
+        let entry = body.clauses.first()?.entry as usize;
+        self.header(at, 0).set(self.link | self.stacks.window.frame.get() as u64);
+        self.header(at, HEAD - 1).set(closure.to_bits());
+        let registers = &self.slots[base..];
+        // All of them: a fixed number needs no loop, and nothing reads a register before the function writes it.
+        for (slot, arg) in registers.iter().zip(args) {
+            slot.set(*arg);
+        }
+        Some((Frame { base, window: base, registers, ops: &body.ops, body, code }, entry))
+    }
+
     /// Returns the window's `value` into the top record.
     pub(super) fn arrive(&mut self) -> Run<'gc, Next<'gc>> {
         self.slots = self.stacks.words(self.mc);
@@ -455,7 +504,7 @@ impl<'gc> Machine<'_, 'gc> {
         let record = window.frame.get() / SLOT;
         let link = &self.slots[record];
         if link.get() >> RECORD_RESUME_SHIFT != self.link >> RECORD_RESUME_SHIFT {
-            return Err(Stop::Exit(Exit::Return));
+            return Err(Stop::Exit(Exit::Return((record * SLOT) as u32)));
         }
         let mut frame = self.frame(record + HEAD).map_err(Stop::fatal)?;
         let used = self.stacks.used().map_err(Stop::fatal)?;
