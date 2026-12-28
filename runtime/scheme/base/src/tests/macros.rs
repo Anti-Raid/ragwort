@@ -196,6 +196,27 @@ fn macro_mistakes_point_at_themselves() {
 }
 
 #[test]
+fn define_syntax_rule_defines_a_macro_with_one_rule() {
+    let swap = "(define-syntax-rule (swap! a b) (let ((tmp a)) (set! a b) (set! b tmp))) (define tmp 1) (define y 2) (swap! tmp y) (list tmp y)";
+    assert_eq!(eval(swap), "(2 1)");
+    let parts = "(define-syntax-rule (unless* test body ...) (if test #f (begin body ...))) (define-syntax-rule (rest a . r) 'r) (define-syntax-rule (five) 5)
+                 (list (unless* #f 1 2) (rest 1 2 3) (five))";
+    assert_eq!(eval(parts), "(2 (2 3) 5)");
+    // It can stand in a body, in the output of a macro and in another module, and its macro can use itself.
+    let nested = "(define (f x) (define-syntax-rule (twice e) (+ e e)) (twice x))
+                  (define-syntax-rule (define-constant name value) (define-syntax-rule (name) value)) (define-constant seven 7)
+                  (list (f 4) (seven))";
+    assert_eq!(eval(nested), "(8 7)");
+    let mut arena = arena();
+    modules::module_in(&mut arena, "lib", "(provide double) (define (add a b) (+ a b)) (define-syntax-rule (double e) (add e e))").unwrap().unwrap();
+    assert_eq!(modules::module_in(&mut arena, "main", "(require lib) (double 4)").unwrap().unwrap(), "8");
+    assert_eq!(error("(define-syntax-rule (two a b) a) (two 1)"), (BadSyntax, "(two 1)"));
+    assert_eq!(error("(define-syntax-rule two 1)"), (BadSyntax, "two"));
+    assert_eq!(error("(define-syntax-rule (1 a) a)"), (BadSyntax, "(1 a)"));
+    assert_eq!(error("(define-syntax-rule (two a))"), (BadSyntax, "(define-syntax-rule (two a))"));
+}
+
+#[test]
 fn compile_time_definitions_are_for_transformers() {
     // A `define-for-syntax` procedure is one that transformers call. Several macros can share it.
     let shared = "(define-for-syntax (twice items) (map (lambda (item) (* 2 item)) items))

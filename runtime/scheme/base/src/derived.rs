@@ -129,6 +129,17 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Macro::SyntaxRules, &[literals, ref rules @ ..]) if !self.is_id(literals) => self.syntax_rules(stx, literals, rules),
             // Custom ellipsis before the literals list is not yet supported.
             (Macro::SyntaxRules, &[ellipsis, ..]) => Err(self.error(ExpandErrorKind::Unsupported, ellipsis)),
+            // Expands to `(define-syntax name (syntax-rules () ((name part ...) template)))`. The name in the rule is not matched.
+            (Macro::DefineSyntaxRule, &[pattern, template]) => {
+                let name = match self.engine.tree.view(pattern)? {
+                    View::List(items, _) => items.first().copied().filter(|&name| self.is_id(name)),
+                    _ => None,
+                };
+                let Some(name) = name else { return Err(self.error(ExpandErrorKind::BadSyntax, pattern)) };
+                let (literals, rule) = (self.list(&[], stx)?, self.list(&[pattern, template], stx)?);
+                let rules = self.build(stx, "syntax-rules", &[&[literals, rule]])?;
+                self.build(stx, "define-syntax", &[&[name, rules]])
+            }
             // Expands to `(syntax-case (list e ...) () ((pattern ...) (let () body ...)))`.
             (Macro::WithSyntax, &[binds, ref body @ ..]) if !body.is_empty() => {
                 let (mut patterns, mut exprs) = (Vec::new(), Vec::new());

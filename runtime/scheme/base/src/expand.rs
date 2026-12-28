@@ -105,6 +105,8 @@ pub enum Macro {
     /// `rg/switch`, which is the core form `switch`. See [`crate::derived`].
     RgSwitch,
     SyntaxRules,
+    /// `(define-syntax-rule (name part ...) template)`: defines a macro with one rule.
+    DefineSyntaxRule,
     WithSyntax,
     /// `(quasisyntax template)`, which the reader writes for `` #`template ``. See `Expander::quasisyntax`.
     Quasisyntax,
@@ -138,7 +140,7 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 67] = [
+const KEYWORDS: [(&str, Keyword); 68] = [
     ("struct-copy", Keyword::Macro(Macro::StructCopy)),
     ("struct", Keyword::Form(Form::Struct)),
     ("enum", Keyword::Form(Form::Enum)),
@@ -173,6 +175,7 @@ const KEYWORDS: [(&str, Keyword); 67] = [
     ("unsyntax", Keyword::Aux(Aux::Unsyntax)),
     ("unsyntax-splicing", Keyword::Aux(Aux::UnsyntaxSplicing)),
     ("syntax-rules", Keyword::Macro(Macro::SyntaxRules)),
+    ("define-syntax-rule", Keyword::Macro(Macro::DefineSyntaxRule)),
     ("match", Keyword::Macro(Macro::Match)),
     ("with-syntax", Keyword::Macro(Macro::WithSyntax)),
     ("let*", Keyword::Macro(Macro::LetStar)),
