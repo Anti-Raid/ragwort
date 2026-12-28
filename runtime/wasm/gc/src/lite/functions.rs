@@ -56,7 +56,7 @@ impl Functions {
     pub(crate) fn body<'gc>(&self, slot: u32) -> Option<&'gc LiteBody> {
         // SAFETY: the closure holds the code of the function, which owns the body. So the body is alive, and it has an allocation of its own
         // that never moves. A slot gets another function only once the body that had it is dropped, and `publish` runs for that one before
-        // it has a closure.
+        // it has a closure. Compiled code never gets a slot that a bytecode function had, so a compiled closure finds no dropped body here.
         self.bodies.get(slot as usize)?.map(|body| unsafe { body.as_ref() })
     }
 

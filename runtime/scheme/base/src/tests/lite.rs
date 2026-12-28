@@ -1628,3 +1628,34 @@ fn a_raise_pays_for_the_guards_that_it_looks_at() {
     }
     assert!(left[0] - left[1] >= 199 * depth, "{left:?}");
 }
+
+/// Only the call has the arguments that compiled code passes to a bytecode function. They stay alive if the call has to make room on the
+/// stack first, for which a stress build collects.
+#[test]
+fn a_call_from_compiled_code_that_grows_the_stack_keeps_its_arguments() {
+    let mut repl = arena();
+    // An assigned variable keeps the compiler from inlining `call`.
+    let library = "(provide call) (define call #f) (set! call (lambda (f n) (let ((result (f (list n) (vector n 'b) (list n 'c)))) (+ result 1))))";
+    written(&mut repl, "library", library, &CompilerOptions::DEFAULT);
+    let program = "(require library)
+        (define (deep a b . c) (let ((n (car a))) (if (= n 0) 0 (let ((below (call deep (- n 1)))) (if (equal? (list a b c) (list (list n) (vector n 'b) (list (list n 'c)))) below 'lost)))))
+        (call deep 5000)";
+    assert_eq!(written(&mut repl, "main", program, &LITE), "5001");
+}
+
+/// The larger stack fits only once the garbage is gone, so the call has to collect first.
+#[test]
+fn a_call_from_compiled_code_collects_to_make_room_on_the_stack() {
+    let mut repl = lite_arena(12 << 20);
+    let library = "(provide call) (define call #f) (set! call (lambda (f n) (let ((result (f n))) (+ result 1))))";
+    written(&mut repl, "library", library, &CompilerOptions::DEFAULT);
+    let count = 900;
+    let (bindings, names) = (wide_bindings(count), wide_names(count));
+    let program = format!(
+        "(require library) (define step #f) (set! step (lambda (n) (+ n 1))) (define kept (make-vector 600000 0))
+         (define (wide n) (let ({bindings}) (make-vector 1000 0) (if (= n 0) 0 (+ (call wide (- n 1)) (- (+ {names}) {})))))
+         (wide 300)",
+        count * (count + 1) / 2
+    );
+    assert_eq!(written(&mut repl, "main", &program, &LITE), "300");
+}

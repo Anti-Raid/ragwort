@@ -89,6 +89,18 @@ enum Go {
     Reply { status: i32, fault: i32 },
 }
 
+impl Go {
+    /// Records the values that nothing else holds, so that a collection keeps them.
+    fn hold(&self) {
+        if let Go::Call { closure, params, args, .. } = self {
+            crate::hold_argument(*closure);
+            for arg in &args[..*params] {
+                crate::hold_argument(*arg);
+            }
+        }
+    }
+}
+
 /// Why the loop left its mutation.
 enum Exit {
     /// The window's `value` is to be returned into the top record, one of compiled code.
@@ -203,6 +215,7 @@ fn drive(mut go: Go) -> i32 {
             Exit::Full { first: true } if again => status = ERR_OUT_OF_MEMORY,
             Exit::Full { .. } => {
                 crate::start_call();
+                go.hold();
                 collected = true;
                 status = match with_arena_mut(Err(ERR_NOT_INITIALIZED), Runtime::collect_for_retry) {
                     Ok(true) => OK,
@@ -261,6 +274,8 @@ struct Machine<'m, 'gc> {
     round: u32,
     /// Whether this visit has looked at the collector.
     looked: bool,
+    /// Whether the last visit ended for a collection because memory ran out.
+    collected: bool,
     /// What the next visit does, if that is not the operation that stopped.
     later: Option<Go>,
 }
@@ -274,7 +289,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
         };
         let slots = stacks.words(mc);
         let link = u64::from(support(Support::Interpret)) << RECORD_RESUME_SHIFT;
-        let mut machine = Machine { mc, stacks, slots, closures, boxes, link, open_end: 0, ticks: TICKS, round: TICKS, looked: false, later: None };
+        let mut machine = Machine { mc, stacks, slots, closures, boxes, link, open_end: 0, ticks: TICKS, round: TICKS, looked: false, collected, later: None };
         // Compiled code that only calls short bytecode functions makes no visit long enough for a look.
         if !collected && !matches!(go, Go::Again { .. }) && mc.should_collect() {
             machine.look_soon();

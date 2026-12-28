@@ -206,6 +206,17 @@ impl<'gc> Machine<'_, 'gc> {
         Ok(())
     }
 
+    /// Grows the segment by `count` slots for a call or a return that has changed nothing yet, so it can run again after a collection. A stress
+    /// build collects first.
+    fn grow_again(&mut self, count: usize) -> Run<'gc, ()> {
+        if cfg!(feature = "stress") && !self.collected && self.mc.may_collect_nonmoving() {
+            return Err(Stop::full());
+        }
+        self.stacks.grow(self.mc, count).map_err(Stop::status)?;
+        self.slots = self.stacks.words(self.mc);
+        Ok(())
+    }
+
     /// Finds the function for a call of the procedure of the record at slot `at` with `count` arguments, and makes sure that its frame has room
     /// there. Returns `None` for a procedure of compiled code. Changes nothing that the call needs to run again.
     pub(super) fn callee(&mut self, at: usize, count: usize) -> Run<'gc, Option<Callee<'gc>>> {
@@ -346,8 +357,7 @@ impl<'gc> Machine<'_, 'gc> {
         let base = at + HEAD;
         let end = base + (body.registers as usize).max(most + 1);
         if end > self.slots.len() {
-            self.stacks.grow(mc, end - at).map_err(Stop::fatal)?;
-            self.slots = self.stacks.words(mc);
+            self.grow_again(end - at)?;
         }
         self.slots[at].set(self.link | self.stacks.window.frame.get() as u64);
         self.slots[base - 1].set(closure.to_bits());
@@ -447,20 +457,22 @@ impl<'gc> Machine<'_, 'gc> {
         if link.get() >> RECORD_RESUME_SHIFT != self.link >> RECORD_RESUME_SHIFT {
             return Err(Stop::Exit(Exit::Return));
         }
-        if link.get() & RECORD_MARKED != 0 {
-            window.marks.set(self.slots[record + MARKS].get());
-        }
-        link.set(link.get() & !(RECORD_MARKED | RECORD_TAIL));
-        let size = self.slots[record + SIZE].get();
-        let pc = (size >> FRAME_PC_SHIFT) as usize;
         let mut frame = self.frame(record + HEAD).map_err(Stop::fatal)?;
         let used = self.stacks.used().map_err(Stop::fatal)?;
         let end = frame.base + frame.body.registers as usize;
         if end > self.slots.len() {
-            self.stacks.grow(self.mc, end.saturating_sub(used)).map_err(Stop::fatal)?;
-            self.slots = self.stacks.words(self.mc);
+            if let Err(stop) = self.grow_again(end.saturating_sub(used)) {
+                return Err(self.full_then(stop, Go::Return));
+            }
             frame = self.frame(record + HEAD).map_err(Stop::fatal)?;
         }
+        let link = &self.slots[record];
+        if link.get() & RECORD_MARKED != 0 {
+            self.stacks.window.marks.set(self.slots[record + MARKS].get());
+        }
+        link.set(link.get() & !(RECORD_MARKED | RECORD_TAIL));
+        let size = self.slots[record + SIZE].get();
+        let pc = (size >> FRAME_PC_SHIFT) as usize;
         self.open_end = 0;
         if size & FRAME_GOES_ON != 0 {
             return Ok((frame, pc));
