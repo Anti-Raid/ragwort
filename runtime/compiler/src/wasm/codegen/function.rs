@@ -18,6 +18,7 @@ use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
 use ragwort_common_types::table::Shape;
 use ragwort_wasm_inline::{FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
+    KINDS,
     ContinuationKind, ERR_NO_FIELD, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
     ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
     WINDOW_BASE, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
@@ -1092,6 +1093,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                         continue;
                     }
                     self.constant(code, *key, self.wide)?;
+                    let by_word = match Kind::of_in(*key, &KINDS) {
+                        // These have no other object that equals them.
+                        Kind::Symbol | Kind::Keyword => true,
+                        // `eqv?` looks into numbers only.
+                        Kind::Number => false,
+                        _ => !*equal,
+                    };
+                    if by_word {
+                        code.local_get(value).local_get(self.wide).i64_eq().br_if(depth);
+                        continue;
+                    }
                     let op = if *equal {
                         Intrinsic::Equal
                     } else {

@@ -1699,3 +1699,12 @@ fn a_return_across_the_tiers_leaves_nothing_behind() {
     let reports = on_every_mix(library, &["(define (f)\n  (+ (same 1) (fails)))\n(+ 1 (f))"], true);
     assert!(!reports[0].contains("tail"), "{}", reports[0]);
 }
+
+#[test]
+fn a_case_compares_its_keys_as_eqv_does() {
+    let results = each_on_both(&[
+        "(define (pick x) (case x ((100000000000000000000) 'big) ((1/3) 'third) ((1.5) 'flonum) ((one) 'symbol) ((#:one) 'keyword) (else 'none)))
+         (map pick (list (expt 10 20) (+ 1 (expt 10 20)) (/ 2 6) (/ 3.0 2) 1 (string->symbol \"one\") 'two '#:one '#:two \"one\" #f))",
+    ]);
+    assert_eq!(results, ["(big none third flonum none symbol none keyword none none none)"]);
+}
