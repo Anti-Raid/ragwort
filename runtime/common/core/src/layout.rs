@@ -14,23 +14,12 @@ use crate::objects;
 /// A mutable cell that holds one value.
 pub const BOX: ObjectLayout = ObjectLayout::of::<objects::Box>();
 pub const BOX_VALUE: usize = objects::Box::VALUE.index();
-/// A struct instance: its type in field 0, then its field values as items.
-pub const STRUCT: ObjectLayout = ObjectLayout::of::<objects::Struct>();
-/// The field of a struct instance that holds the word index of its type.
-pub const STRUCT_KIND: usize = objects::Struct::KIND.index();
-pub const STRUCT_TYPE: ObjectLayout = ObjectLayout::of::<objects::StructType>();
-/// The field of a struct type that holds the number of fields of its instances.
-pub const STRUCT_TYPE_FIELDS: usize = objects::StructType::FIELDS.index();
-/// The field of a struct type that holds its number, which no other type has had.
-pub const STRUCT_TYPE_NUMBER: usize = objects::StructType::NUMBER.index();
 /// A module: its variables are its items.
 pub const MODULE: ObjectLayout = ObjectLayout::of::<objects::Module>();
 
 /// The object types of this crate that the layout JSON describes. See [`DATA_OBJECTS`].
 pub const COMMON_OBJECTS: &[ObjectDescription] = &[
     ObjectDescription::of::<objects::Box>("box"),
-    ObjectDescription::of::<objects::Struct>("struct"),
-    ObjectDescription::of::<objects::StructType>("struct_type"),
     ObjectDescription::of::<objects::Module>("module"),
 ];
 

@@ -10,7 +10,7 @@ use ragwort_common_types::table::{SHAPE_KEYS, Shape, ShapeError, Table, Tables};
 use ragwort_common_types::vector::{AnyVector, VectorError, Vectors};
 
 use crate::{
-    ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, OK, SMALL, Scratch,
+    ERR_DUPLICATE, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, OK, SMALL, Scratch,
     code, room, set_last_error, with_mutation_i32, with_mutation_u64, with_slots,
 };
 
@@ -201,12 +201,49 @@ pub fn shape_from_scratch(count: u32, len: u32) -> u64 {
             let key = symbols.intern_str(&strings, name?).map_err(code)?;
             shape = match shape.child(mc, key.value(mc)) {
                 Ok(shape) => shape,
-                Err(ShapeError::Duplicate(_) | ShapeError::Identity(_)) => return Err(ERR_INVALID_ARG),
+                Err(ShapeError::Duplicate(_)) => return Err(ERR_DUPLICATE),
+                Err(ShapeError::Identity(_)) => return Err(ERR_INVALID_ARG),
                 Err(ShapeError::TooMany(_)) => return Err(ERR_OUT_OF_BOUNDS),
                 Err(ShapeError::Arena(error)) => return Err(code(error)),
             };
         }
         Ok(shape.value(mc))
+    });
+    scratch.give_back();
+    made
+}
+
+/// Returns a new type of tables. The first `len` bytes of the scratch buffer hold `count` texts: the name of the type, then its keys. The key at
+/// position `n` can change if bit `n` of `mutable` is set. The tables of the type have the meta table `meta`, or none if it is `#f`.
+pub fn table_type(count: u32, len: u32, mutable: u64, meta: u64) -> u64 {
+    let Some(scratch) = Scratch::take(len) else { return ERROR_SENTINEL };
+    let made = with_mutation_u64(|mc| {
+        let keys = count.checked_sub(1).ok_or(ERR_INVALID_ARG)?;
+        if keys as usize > SHAPE_KEYS || u64::BITS - mutable.leading_zeros() > keys {
+            return Err(ERR_OUT_OF_BOUNDS);
+        }
+        let meta = Value::from_bits(meta);
+        let meta = if meta == Value::FALSE {
+            None
+        } else {
+            Some(Table::of(meta).ok_or(ERR_TYPE)?)
+        };
+        // A new name makes a string, a symbol and a shape, and so does the type.
+        let mut names = scratch.texts(mc, count, 3 * SMALL)?;
+        let strings = Strings::new(mc);
+        let symbols = Symbols::of_arena(mc).map_err(code)?;
+        let name = symbols.intern_str(&strings, names.next().ok_or(ERR_INVALID_ARG)??).map_err(code)?;
+        let mut fields = Vec::with_capacity(keys as usize);
+        for key in names {
+            fields.push(symbols.intern_str(&strings, key?).map_err(code)?.value(mc));
+        }
+        match Tables::new(mc).make_type(name.name(mc), &fields, mutable, meta) {
+            Ok(kind) => Ok(kind.value(mc)),
+            Err(ShapeError::Duplicate(_)) => Err(ERR_DUPLICATE),
+            Err(ShapeError::Identity(_)) => Err(ERR_INVALID_ARG),
+            Err(ShapeError::TooMany(_)) => Err(ERR_OUT_OF_BOUNDS),
+            Err(ShapeError::Arena(error)) => Err(code(error)),
+        }
     });
     scratch.give_back();
     made

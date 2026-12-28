@@ -52,7 +52,29 @@ Like Lua's `load`, **`gch_load_module` compiles and links the module, but does N
    gch_module_get(module: u64, name: u64) -> u64
    ```
    - `name` is a Ragwort string.
-   - Returns `(#t . current-value)` (reflecting any `set!` mutations since load), or `#f` if no runtime value is exported under that name (for example, macros, compile-time bindings, match-only struct names, or not-yet-defined variables). Charges 1 work unit per byte of `name`.
+   - Returns `(#t . current-value)` (reflecting any `set!` mutations since load), or `#f` if no runtime value is exported under that name (for example, macros, compile-time bindings, or not-yet-defined variables). Charges 1 work unit per byte of `name`.
+
+### A Module of Table Types (`gch_type_module`)
+
+```text
+gch_type_module(name: u64, count: u32) -> u64
+```
+
+Makes a module of [table types](values-stack-and-memory.md#table-types) that your host made with `gch_table_type`. Push the types, then call it with the module's name (a string) and the number of types. It pops the types and returns the module.
+
+For a type called `message` with the fields `id` and `content`, the module provides what `(define-table-type message (id content))` would define: the constructor `message`, the test `message?` and the type `message-type`. Scripts can also use it in `match`:
+
+```scheme
+(require bot/events)
+
+(match event
+  [(message id content) (display content)])
+```
+
+- The module is ready for use: there is no procedure to run. Put it into your `libraries` table under the name that scripts should `require`, or into the `implicit` list.
+- `name` only appears in reports. The key in `libraries` decides what scripts write.
+- Make the module once and use it for every load.
+- **Errors:** `ERR_TYPE` if a slot holds no table type, `ERR_DUPLICATE` if two types have the same name, and the limits of a load (`ERR_OUT_OF_WORK`, `ERR_OUT_OF_MEMORY`).
 
 ### Compiler Options
 
@@ -242,7 +264,7 @@ Formats any Ragwort value into a newly allocated Ragwort string:
 - `print_mode.write` (`0`): machine-readable Scheme `write` syntax (strings quoted, cycles labeled with `#0=` / `#0#`).
 - `print_mode.display` (`1`): human-readable Scheme `display` syntax.
 
-Non-readable objects format as `#table((k . v) ...)`, structs, `#<procedure name>`, `#<procedure>`, `#<continuation>`, or `#<coroutine>`. Charges 1 work unit per output byte and caps memory so huge shared DAGs fail cleanly with `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`.
+Non-readable objects format as `#table((k . v) ...)`, `#(struct:name value ...)` for a table of a type, `#<procedure name>`, `#<procedure>`, `#<continuation>`, or `#<coroutine>`. Charges 1 work unit per output byte and caps memory so huge shared DAGs fail cleanly with `ERR_OUT_OF_WORK` or `ERR_OUT_OF_MEMORY`.
 
 ### Rendering Uncaught Errors (`gch_render_error` & `gch_traceback`)
 

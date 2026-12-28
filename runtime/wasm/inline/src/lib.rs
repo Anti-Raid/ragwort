@@ -21,8 +21,8 @@ use ragwort_wasm_layout::{
     FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
     HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT,
     INLINE_STRING_TAG, KINDS, KIND_CONSTANTS, LENGTH_SHIFT, MARKS_OFFSET, MODULE, OBJECT_TAG, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL,
-    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET, STRUCT, STRUCT_KIND, STRUCT_TYPE,
-    STRUCT_TYPE_FIELDS, STRUCT_TYPE_NUMBER, SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
+    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_PLAIN, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET,
+    SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
     TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
     WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_END, WINDOW_SP,
@@ -103,7 +103,7 @@ impl Search {
 const NULL: i64 = Value::NULL.to_bits() as i64;
 /// Maximum closure upvalue count allocated inline before falling back directly to `gcc_make_closure`.
 pub const MAX_INLINE_UPVALUES: u32 = 8;
-/// The most items of a vector, or fields of a struct, that compiled code allocates inline.
+/// The most items of a vector, or keys of a table, that compiled code allocates inline.
 pub const MAX_INLINE_ITEMS: usize = 16;
 /// The most values, kept values and arguments together, that a site passes to a [`Helper`]. A site with more does the work itself,
 /// so a module holds only a few of these functions.
@@ -116,7 +116,6 @@ const _: () = {
     assert!(WASM_WINDER.fields == 3 && !WASM_WINDER.items);
     assert!(WASM_CLOSURE.fields == 2 && WASM_CLOSURE.items);
     assert!(VECTOR.fields == 0 && VECTOR.items);
-    assert!(STRUCT.fields == 1 && STRUCT.items);
     // The flonum helpers compute the words of 0.0 and -0.0.
     // A cursor and a flat string keep the hash of their text in the same bits, and an offset that overflows runs into them.
     assert!(CURSOR_TEXT_SHIFT == 32 && FLAT_HASH_SHIFT == 32);
@@ -153,12 +152,10 @@ pub enum Import {
     HintCells,
     TableGetHinted,
     TableSetHinted,
-    DotRefHinted,
-    DotSetHinted,
 }
 
 impl Import {
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 21;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
@@ -181,8 +178,6 @@ impl Import {
         Import::HintCells,
         Import::TableGetHinted,
         Import::TableSetHinted,
-        Import::DotRefHinted,
-        Import::DotSetHinted,
     ];
 
     /// The export's name in the runtime module.
@@ -209,8 +204,6 @@ impl Import {
             Import::HintCells => "gc_hint_cells",
             Import::TableGetHinted => "gc_table_get_hinted",
             Import::TableSetHinted => "gc_table_set_hinted",
-            Import::DotRefHinted => "gcc_dot_ref_hinted",
-            Import::DotSetHinted => "gcc_dot_set_hinted",
         }
     }
 
@@ -225,7 +218,7 @@ impl Import {
             | Import::StackWindow
             | Import::HintEpochAddr => &[],
             Import::Car | Import::Cdr | Import::MakeBox | Import::BoxGet => &[ValType::I64],
-            Import::StackGrow | Import::HintCells | Import::TableSetHinted | Import::DotRefHinted | Import::DotSetHinted => &[ValType::I32],
+            Import::StackGrow | Import::HintCells | Import::TableSetHinted => &[ValType::I32],
             Import::TableGetHinted => &[ValType::I64, ValType::I64, ValType::I32],
             Import::Cons | Import::BoxSet => &[ValType::I64, ValType::I64],
             Import::MakeWinder => &[ValType::I64, ValType::I64, ValType::I64],
@@ -256,17 +249,14 @@ impl Import {
             | Import::MakeWinder
             | Import::MakeClosure
             | Import::TableGetHinted
-            | Import::TableSetHinted
-            | Import::DotRefHinted
-            | Import::DotSetHinted => &[ValType::I64],
+            | Import::TableSetHinted => &[ValType::I64],
         }
     }
 
     /// The number of arguments that the import takes off the stack.
     const fn on_stack(self) -> usize {
         match self {
-            Import::TableSetHinted | Import::DotRefHinted => 3,
-            Import::DotSetHinted => 4,
+            Import::TableSetHinted => 3,
             _ => 0,
         }
     }
@@ -365,22 +355,6 @@ pub enum Helper {
     /// Calls import `.0`, which takes its arguments off the stack and the address of a hint cell as its parameter. The helper's
     /// parameters are `.1` values, which are the kept values and then the arguments, and then the cell's address.
     Hinted(Import, usize),
-    /// Reads a field of a table of any kind or of a struct through a hint cell. Its parameters are the object, the field's name and
-    /// the cell's address. It returns `Value::BROKEN` if only `gcc_dot_ref_hinted` can answer.
-    DotRead,
-    /// Writes a field of a table or a struct through a hint cell. Its parameters are the object, the field's name, the value and the
-    /// cell's address. It returns `Value::VOID`, or `Value::BROKEN` if it wrote nothing and only `gcc_dot_set_hinted` can write.
-    DotWrite,
-    /// Reads a field of a struct whose type is a given one or derives from it. Its parameters are the struct, the type and the field's
-    /// index, which the type must have. It returns `Value::BROKEN` for any other value.
-    StructRef,
-    /// Reads a field of a struct of any type. Its parameters are the struct and the field's index. It returns `Value::BROKEN` if the
-    /// value is no struct or has no such field.
-    StructField,
-    /// Writes a field of a struct whose type is a given one or derives from it. Its parameters are the struct, the type, the field's index
-    /// and the value. The type must have the field, and the field must be mutable. It returns `Value::VOID`, or `Value::BROKEN` if it
-    /// wrote nothing.
-    StructSet,
     /// Computes with two numbers of which at least one is a flonum. Its parameters are the numbers. It returns `Value::BROKEN` for
     /// any other operands, and when the operands or the result need the runtime.
     Float(FloatOp),
@@ -390,6 +364,9 @@ pub enum Helper {
     /// Writes the value of a key that [`Helper::KeyedRead`] finds. Its parameters are the table, the key and the value. It returns
     /// `Value::VOID`, or `Value::BROKEN` if it wrote nothing.
     KeyedWrite,
+    /// Tests whether a value is a table of a type. Its parameters are the value and the type. It returns a boolean, or `Value::BROKEN` if the
+    /// second is no type, and for a compact table that grew past its shape.
+    TableOfType,
     /// Returns the number of entries of a table, or `Value::BROKEN` for any other value and for a compact table that grew past its shape.
     TableLength,
     /// Returns the number of characters of a string, or `Value::BROKEN` for any other value and if they have to be counted.
@@ -429,11 +406,11 @@ impl Helper {
         match self {
             Helper::Intrinsic { args, kept, .. } => kept + args,
             Helper::Kept(import, kept) => kept + import.params().len(),
-            Helper::WriteBarrier | Helper::TableRead | Helper::DotRead => 3,
-            Helper::TableWrite | Helper::DotWrite | Helper::StructSet => 4,
+            Helper::WriteBarrier | Helper::TableRead => 3,
+            Helper::TableWrite => 4,
             Helper::Hinted(_, values) => values,
-            Helper::Float(_) | Helper::StringRef | Helper::CursorAfter | Helper::StructField => 2,
-            Helper::KeyedRead | Helper::KeyedWrite | Helper::StructRef => 3,
+            Helper::Float(_) | Helper::TableOfType | Helper::StringRef | Helper::CursorAfter => 2,
+            Helper::KeyedRead | Helper::KeyedWrite => 3,
             Helper::TableLength | Helper::StringLength => 1,
         }
     }
@@ -686,7 +663,7 @@ impl FastPaths {
         let (cell, wide) = (params + 1, params + 3);
         let paths = FastPaths { scratch: params, result: params + 2, ..*self };
         let mut locals = vec![(2, ValType::I32), (2, ValType::I64)];
-        if matches!(helper, Helper::KeyedRead | Helper::KeyedWrite | Helper::TableRead | Helper::TableWrite | Helper::DotRead | Helper::DotWrite) {
+        if matches!(helper, Helper::KeyedRead | Helper::KeyedWrite | Helper::TableRead | Helper::TableWrite) {
             locals.extend(Search::LOCALS);
         }
         let mut function = Function::new(locals);
@@ -725,14 +702,6 @@ impl FastPaths {
                 code.local_get(3).i32_wrap_i64().local_set(cell);
                 paths.write_shaped_table(&mut code, HintCell::Local(cell), Search::after(params), wide);
             }
-            Helper::DotRead => {
-                code.local_get(2).i32_wrap_i64().local_set(cell);
-                paths.read_dot(&mut code, HintCell::Local(cell), Search::after(params), wide);
-            }
-            Helper::DotWrite => {
-                code.local_get(3).i32_wrap_i64().local_set(cell);
-                paths.write_dot(&mut code, HintCell::Local(cell), Search::after(params), wide);
-            }
             Helper::Hinted(import, values) => {
                 let locals: Vec<u32> = (0..values as u32).collect();
                 code.block(BlockType::Empty);
@@ -745,142 +714,47 @@ impl FastPaths {
             Helper::Float(op) => paths.float_operation(&mut code, op),
             Helper::KeyedRead => paths.read_keyed(&mut code, Search::after(params), wide),
             Helper::KeyedWrite => paths.write_keyed(&mut code, Search::after(params), wide),
+            Helper::TableOfType => paths.table_of_type(&mut code, wide),
             Helper::TableLength => paths.table_length(&mut code),
             Helper::StringLength => paths.string_length(&mut code),
             Helper::StringRef => paths.string_ref(&mut code, cell, wide),
-            Helper::StructRef => {
-                code.block(BlockType::Empty);
-                paths.leave_unless_derived(&mut code, cell, wide);
-                paths.struct_item(&mut code, 2);
-                code.i64_load(paths.memarg(STRUCT.items_offset())).return_();
-                code.end().i64_const(BROKEN as i64);
-            }
-            Helper::StructField => {
-                code.block(BlockType::Empty);
-                paths.is_object(&mut code, 0, STRUCT);
-                code.i32_eqz().br_if(0);
-                paths.struct_item(&mut code, 1);
-                code.i64_load(paths.memarg(STRUCT.items_offset())).return_();
-                code.end().i64_const(BROKEN as i64);
-            }
-            Helper::StructSet => {
-                code.block(BlockType::Empty);
-                paths.leave_unless_derived(&mut code, cell, wide);
-                paths.struct_item(&mut code, 2);
-                code.local_get(3).i64_store(paths.memarg(STRUCT.items_offset()));
-                code.local_get(paths.result).i64_const(1 + STRUCT.fields as i64).i64_add().local_set(wide);
-                paths.write_barrier(&mut code, 0, Slot::Offset(wide), 3, None);
-                code.i64_const(VOID).return_();
-                code.end().i64_const(BROKEN as i64);
-            }
             Helper::CursorAfter => paths.cursor_after(&mut code, wide),
         }
         code.end();
         function
     }
 
-    /// Branches to 0 unless local 0 holds a struct whose type is the one in local 1 or derives from it.
-    fn leave_unless_derived(&self, code: &mut InstructionSink<'_>, depth: u32, wide: u32) {
-        let (object, kind) = (0, 1);
-        self.is_object(code, object, STRUCT);
-        code.i32_eqz().br_if(0);
-        self.header(code, object);
-        code.i64_load(self.memarg(STRUCT.field_offset(STRUCT_KIND))).local_tee(wide);
-        code.i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(STRUCT_TYPE.reference_bits() as i64).i64_or().local_get(kind).i64_ne();
-        code.if_(BlockType::Empty);
-        // A type lists its ancestors, the outermost first. So `kind` can only be at the position that is the number of its own ancestors.
-        self.is_object(code, kind, STRUCT_TYPE);
-        code.i32_eqz().br_if(1);
-        self.header(code, kind);
-        Self::item_count(code, self.memarg(0));
-        code.local_set(depth);
-        self.member_header(code, wide);
-        code.local_set(self.scratch).local_get(depth).local_get(self.scratch);
-        Self::item_count(code, self.memarg(0));
-        code.i32_ge_u().br_if(1);
-        code.local_get(self.scratch).local_get(depth).i32_const(3).i32_shl().i32_add().i64_load(self.memarg(STRUCT_TYPE.items_offset()));
-        code.local_get(kind).i64_ne().br_if(1);
-        code.end();
-    }
-
-    /// Pushes the address of the header of the struct in local 0 plus 8 bytes for each field before the one whose index is in local
-    /// `index`. Leaves the index in `result`. It branches to 0 if there is no such field.
-    fn struct_item(&self, code: &mut InstructionSink<'_>, index: u32) {
-        let object = 0;
-        code.local_get(index).i64_const(FIXNUM_MASK as i64).i64_and().i32_wrap_i64().br_if(0);
-        self.header(code, object);
-        code.local_set(self.scratch).local_get(index).i64_const(1).i64_shr_u().local_tee(self.result).local_get(self.scratch);
-        Self::item_count(code, self.memarg(0));
-        code.i64_extend_i32_u().i64_ge_u().br_if(0);
-        code.local_get(self.scratch).local_get(self.result).i32_wrap_i64().i32_const(3).i32_shl().i32_add();
-    }
-
-    /// Emits the body of [`Helper::DotRead`].
-    fn read_dot(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32) {
-        let (object, name) = (0, 1);
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        self.is_object(code, object, STRUCT);
-        code.if_(BlockType::Empty);
-        self.leave_unless_type_matches(code, object, name, cell, wide, 1);
-        self.shaped_value(code, STRUCT, cell, wide, 1);
-        code.end().block(BlockType::Empty);
-        self.read_any_table(code, object, name, cell, wide);
-        self.read_by_search(code, cell, search, wide, Value::NIL.to_bits() as i64);
-        code.br(1).end();
-        // Here a branch to 1 ends with the value in `result`. An absent key reads as `#nil`.
-        code.local_get(self.result).i64_const(ERROR_SENTINEL).i64_ne().br_if(1);
-        code.i64_const(Value::NIL.to_bits() as i64).return_().end();
-        code.i64_const(BROKEN as i64).return_().end().local_get(self.result);
-    }
-
-    /// Emits the body of [`Helper::DotWrite`].
-    fn write_dot(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32) {
-        let (object, name) = (0, 1);
+    /// Emits the body of [`Helper::TableOfType`].
+    fn table_of_type(&self, code: &mut InstructionSink<'_>, wide: u32) {
+        let (table, kind) = (0, 1);
         code.block(BlockType::Empty);
-        self.is_object(code, object, STRUCT);
+        self.is_object(code, kind, SHAPE);
         code.i32_eqz().br_if(0);
-        self.leave_unless_type_matches(code, object, name, cell, wide, 0);
-        self.write_shaped_value(code, STRUCT, object, cell, wide, 0);
+        self.is_object(code, table, TABLE_RECORD);
+        code.if_(BlockType::Empty);
+        self.object_field(code, table, TABLE_RECORD, TABLE_RECORD_SHAPE);
+        code.local_tee(wide).i64_eqz().br_if(1).else_();
+        self.is_object(code, table, TABLE);
+        code.i32_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end();
+        self.object_field(code, table, TABLE, TABLE_SHAPE);
+        code.local_tee(wide).i64_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end().end();
+        // The shape of an instance is the type. With read-only keys it is a twin of the type, and for a frozen table a twin of either.
+        self.return_if_shape_is(code, wide, kind);
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_THAWED))).local_tee(self.result).i64_const(0).i64_ne().if_(BlockType::Empty);
+        code.local_get(self.result).local_set(wide);
+        self.return_if_shape_is(code, wide, kind);
         code.end();
-        self.write_shaped_table(code, cell, search, wide);
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_PLAIN))).local_set(wide);
+        self.return_if_shape_is(code, wide, kind);
+        code.i64_const(FALSE as i64).return_().end().i64_const(BROKEN as i64);
     }
 
-    /// Branches to `slow` unless the cell knows `name` in the type of the struct `object` or in an ancestor of it. Afterwards the address of the struct's header is
-    /// in `scratch`.
-    fn leave_unless_type_matches(&self, code: &mut InstructionSink<'_>, object: u32, name: u32, cell: HintCell, wide: u32, slow: u32) {
-        self.cell_key(code, cell);
-        code.local_get(name).i64_ne().br_if(slow);
-        self.header(code, object);
-        code.local_tee(self.scratch).i64_load(self.memarg(STRUCT.field_offset(STRUCT_KIND))).local_set(wide);
-        code.block(BlockType::Empty);
-        self.member_header(code, wide);
-        self.has_number_of_cell(code, cell);
-        code.br_if(0);
-        // The field of a type has the same position in its subtypes. A type lists its ancestors, the outermost first, so the type that the
-        // cell knows can only be at the position that is the number of its own ancestors.
-        self.member_header(code, wide);
-        code.local_set(self.scratch);
-        let at = cell.push(code);
-        code.i32_load(self.memarg32(at + HINT_CELL_DEPTH)).local_get(self.scratch);
-        Self::item_count(code, self.memarg(0));
-        code.i32_ge_u().br_if(slow + 1);
-        code.local_get(self.scratch);
-        let at = cell.push(code);
-        code.i32_load(self.memarg32(at + HINT_CELL_DEPTH)).i32_const(3).i32_shl().i32_add();
-        code.i64_load(self.memarg(STRUCT_TYPE.items_offset())).local_set(wide);
-        self.header(code, wide);
-        self.has_number_of_cell(code, cell);
-        code.i32_eqz().br_if(slow + 1);
-        self.header(code, object);
-        code.local_set(self.scratch).end();
-    }
-
-    /// Replaces the address of the header of a struct type on the stack with 1 if the cell knows the type, else 0.
-    fn has_number_of_cell(&self, code: &mut InstructionSink<'_>, cell: HintCell) {
-        // The number of a type is below 2^32, and the shape word of a table is not, as no epoch is 0.
-        code.i64_load(self.memarg(STRUCT_TYPE.field_offset(STRUCT_TYPE_NUMBER)));
-        let at = cell.push(code);
-        code.i64_load(self.memarg(at + HINT_CELL_SHAPE)).i64_eq();
+    /// Returns `#t` from the helper if the shape word in local `shape` names the type in local `kind`.
+    fn return_if_shape_is(&self, code: &mut InstructionSink<'_>, shape: u32, kind: u32) {
+        code.local_get(shape).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(SHAPE.reference_bits() as i64).i64_or();
+        code.local_get(kind).i64_eq().if_(BlockType::Empty).i64_const(TRUE).return_().end();
     }
 
     /// Emits the body of [`Helper::TableWrite`]. It writes to a compact table or a table with a shape that has the key. A key that is
@@ -1550,17 +1424,6 @@ impl FastPaths {
         code.local_set(self.result).end().local_get(self.result);
     }
 
-    /// Reads the field `name` of `object` through the cell at `cell` bytes past the address in global `cells`, and pushes the value. It is
-    /// `Value::BROKEN` if only `gcc_dot_ref_hinted` can answer. The site itself reads a compact table or a table with a shape that has the
-    /// key, and `read`, the module's [`Helper::DotRead`], anything else.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dot_ref_hinted(&self, code: &mut InstructionSink<'_>, object: u32, name: u32, cells: u32, cell: u32, wide: u32, read: u32) {
-        code.block(BlockType::Empty);
-        self.read_shaped_table(code, object, name, HintCell::Global { cells, offset: cell }, wide);
-        code.local_get(object).local_get(name).global_get(cells).i32_const(cell as i32).i32_add().i64_extend_i32_u();
-        code.call(read).local_set(self.result).end().local_get(self.result);
-    }
-
     /// The part of [`FastPaths::table_ref_hinted`] that a site always does itself: reads the value of a key that is present in a
     /// compact table or in a table with a shape. It is emitted directly inside a block. With the value in `result` it leaves
     /// that block, and otherwise it goes on after its own code.
@@ -1887,37 +1750,10 @@ impl FastPaths {
         );
     }
 
-    /// Allocates an instance of the struct type in the first of the locals `args`, with the values in the others as its fields.
-    /// Calls `function`, the import of the intrinsic that does the same or fails, for more than [`MAX_INLINE_ITEMS`] fields, for a first argument that is
-    /// no struct type, and for a type with another number of fields. Overwrites `self.scratch`. The call keeps the values in
-    /// locals `kept`. `shared` is that of [`FastPaths::intrinsic_call`].
-    pub fn make_struct(&self, code: &mut InstructionSink<'_>, function: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
-        let (kind, fields) = match args {
-            [kind, fields @ ..] if fields.len() <= MAX_INLINE_ITEMS => (*kind, fields),
-            _ => {
-                self.intrinsic_call(code, function, args, kept, shared);
-                return;
-            }
-        };
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        self.is_object(code, kind, STRUCT_TYPE);
-        code.i32_eqz().br_if(0);
-        self.object_field(code, kind, STRUCT_TYPE, STRUCT_TYPE_FIELDS);
-        code.i64_const(fields.len() as i64).i64_ne().br_if(0);
-        self.bump(code, STRUCT, fields.len() as u32);
-        // The type field holds the type's word index.
-        code.local_get(self.scratch).local_get(kind).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u();
-        code.i64_store(self.memarg(STRUCT.field_offset(STRUCT_KIND)));
-        self.fill_items(code, STRUCT, fields);
-        code.local_set(self.result).br(1).end();
-        self.intrinsic_call(code, function, args, kept, shared);
-        code.local_set(self.result).end().local_get(self.result);
-    }
-
     /// Allocates a compact table of the shape in the first of the locals `args`, with the values in the others in the order of its keys.
     /// The caller has checked that the first is a shape with that many keys. Calls `function`, the import of the intrinsic that does the
     /// same, for more than [`MAX_INLINE_ITEMS`] keys and when there is no room. Overwrites `self.scratch`. `kept` and `shared` are those of
-    /// [`FastPaths::make_struct`].
+    /// [`FastPaths::make_vector`].
     pub fn make_shaped_table(&self, code: &mut InstructionSink<'_>, function: u32, args: &[u32], kept: &[u32], shared: Option<u32>) {
         let (shape, values) = match args {
             [shape, values @ ..] if values.len() <= MAX_INLINE_ITEMS => (*shape, values),

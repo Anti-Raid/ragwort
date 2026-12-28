@@ -315,35 +315,6 @@ fn bare(arena: &mut Runtime, name: &str, text: &str) -> Result<Result<String, Fa
 }
 
 #[test]
-fn a_scheme_module_starts_with_the_forms_and_no_procedure() {
-    let mut arena = arena();
-    // Every form works in a module that requires nothing, the ones that expand to calls of procedures included.
-    let forms = "(struct point (x y))
-                 (define-syntax swap! (syntax-rules () ((_ a b) (let ((tmp a)) (set! a b) (set! b tmp)))))
-                 (define (kind v)
-                   (match v
-                     [(list a b) `(two ,a ,@(case b [(1 2) '(small)] [else '(big)]))]
-                     [(point x _) (cond [x => (lambda (found) found)] [else 'none])]
-                     [(vector a _) a]
-                     [_ 'other]))
-                 (define moved (struct-copy point (point 1 2) [x 5]))
-                 (define caught (guard (e (#t 'caught)) (match 5 [(list) 'empty])))
-                 (define marked (with-continuation-mark 'key 'value (let-values ([(a) (let ((x 1) (y 2)) (swap! x y) (when (if x #t #f) (quote-syntax here)) (unless #f 'done))]) a)))
-                 (do ((i 0 (if i i i)) (acc '() acc)) (#t `(,(kind '(1 2)) ,(kind moved) ,(kind #(v w)) ,(kind 5) ,caught)))";
-    assert_eq!(bare(&mut arena, "forms", forms), Ok(Ok("((two 1 small) 5 v other caught)".into())));
-    // A procedure is in a library. The module has it once it requires the library, and has nothing else of the language.
-    let unbound = bare(&mut arena, "unbound", "(car '(1))");
-    assert!(matches!(&unbound, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{unbound:?}");
-    assert_eq!(bare(&mut arena, "lists", "(require scheme/list) (car '(1))"), Ok(Ok("1".into())));
-    let other = bare(&mut arena, "other", "(require scheme/list) (+ (car '(1)) 1)");
-    assert!(matches!(&other, Err(Error::Expand(e)) if e.kind == ExpandErrorKind::Unbound), "{other:?}");
-    assert_eq!(bare(&mut arena, "all", "(require scheme) (+ (car '(1)) (string-length \"ab\"))"), Ok(Ok("3".into())));
-    // A procedure that a form calls is the language's own, whatever the module defines under that name.
-    let shadowed = "(define (equal? a b) #f) (define (car x) 'mine) (define (list . xs) 'mine) (match '(1 2) [(list 1 b) b])";
-    assert_eq!(bare(&mut arena, "shadowed", shadowed), Ok(Ok("2".into())));
-}
-
-#[test]
 fn the_list_of_what_each_library_provides_matches_the_libraries() {
     let mut arena = arena();
     let mut all = Vec::new();

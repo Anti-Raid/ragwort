@@ -1,13 +1,10 @@
 //! Optional pass (`L5 -> L5`, before `select`): common subexpression and redundant load elimination (read reuse).
 //!
-//! Immutable field reads can reuse a dominating read of the same field on the same struct. For
-//! example, `(* (point-x p) (point-x p))` needs only one field read.
-//!
 //! Module-variable loads can reuse an earlier value only when every incoming path provides that
 //! value and no intervening operation could assign the variable. A loop's header knows no value,
 //! so each round loads the variable again: a jump can pause the run, and another task can assign
 //! the variable during the pause. Calls, requests, and
-//! stores invalidate the relevant facts. For example, the branch in `(if (point? origin) (point-x
+//! stores invalidate the relevant facts. For example, the branch in `(if (pair? origin) (car
 //! origin) 0)` can reuse the test's load of `origin`.
 //!
 //! A call of an intrinsic whose result depends only on its arguments can reuse a dominating call
@@ -17,21 +14,19 @@
 //! `vector-ref`, can reuse an earlier call in the same block when nothing between them can write.
 //! See [`Intrinsic::is_stable`].
 //!
-//! Repeated loads of a captured variable identify the same captured value, allowing field-read
-//! reuse across those loads. The upvalue loads themselves are not merged: loading costs as much as
+//! Repeated loads of a captured variable identify the same captured value, allowing calls
+//! on it to be reused across those loads. The upvalue loads themselves are not merged: loading costs as much as
 //! moving the reused value, and unused loads are omitted during emission.
 //!
 //! Cached results remain live until their last use, so each cache is limited to [`MOST`] entries to
 //! control register pressure.
 
-use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_common_core::objects::{StructType, StructTypeFields};
+use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::passes::hash::HashMap;
 use crate::passes::l5::{End, Flow, Function, Inst, Val};
 use crate::passes::{Prim, SlotOp};
-use ragwort_common_core::structs::Structs;
 
 /// Maximum number of cached reads per category.
 const MOST: usize = 32;
@@ -41,8 +36,6 @@ const MOST: usize = 32;
 enum Fixed {
     /// A captured upvalue.
     Upvalue(u32),
-    /// An immutable struct field.
-    Field(Val, usize),
     /// A call of a [`FOLD`](Intrinsic::is_pure_foldable) intrinsic with up to three arguments.
     Op(Intrinsic, [Option<Arg>; 3]),
 }
@@ -70,11 +63,6 @@ impl Val {
     /// Returns the value that replaces this one in `same`, or this one if none does.
     fn replaced(self, same: &[Option<Val>]) -> Val {
         same[self.0 as usize].unwrap_or(self)
-    }
-
-    /// Returns the fixnum that this value is in `constants`, if it is a constant one.
-    fn constant_index(self, constants: &[Option<Value<'_>>]) -> Option<usize> {
-        constants[self.0 as usize].and_then(|constant| constant.as_fixnum()).and_then(|number| usize::try_from(number).ok())
     }
 }
 
@@ -153,7 +141,7 @@ impl<'gc> Function<'_, 'gc> {
     }
 
     /// Reuses eligible reads in `function`, whose control flow is `flow`.
-    pub(crate) fn merge(&mut self, mc: &Mutation<'gc>, flow: &Flow) {
+    pub(crate) fn merge(&mut self, flow: &Flow) {
         let mut constants: Vec<Option<Value<'gc>>> = vec![None; self.values as usize];
         for block in &self.blocks {
             for inst in &block.insts {
@@ -190,24 +178,8 @@ impl<'gc> Function<'_, 'gc> {
             let Some(mut slots) = slots_into[block].take() else { continue };
             changing.clear();
             for (i, inst) in self.blocks[block].insts.iter().enumerate() {
-                let (dst, read, checks) = match inst {
-                    Inst::Upvalue(dst, index) => (*dst, Fixed::Upvalue(*index), false),
-                    Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::StructFixedField), args, spread: false } => {
-                        let &[object, field] = args.as_slice() else { continue };
-                        let Some(field) = field.constant_index(&constants) else { continue };
-                        (*dst, Fixed::Field(object.replaced(&same).replaced(&loaded), field), false)
-                    }
-                    // A successful typed read identifies the field, but the instruction must remain to perform its type
-                    // check.
-                    Inst::Prim { dst, prim: Prim::Intrinsic(Intrinsic::StructRef), args, spread: false } => {
-                        let &[object, kind, field] = args.as_slice() else { continue };
-                        let kind = constants[kind.0 as usize].and_then(|kind| kind.downcast::<StructType>(mc));
-                        let Some((kind, field)) = kind.zip(field.constant_index(&constants)) else { continue };
-                        if field >= StructTypeFields::fields(kind, mc) as usize || Structs(mc).is_mutable(kind, field) {
-                            continue;
-                        }
-                        (*dst, Fixed::Field(object.replaced(&same).replaced(&loaded), field), true)
-                    }
+                let (dst, read) = match inst {
+                    Inst::Upvalue(dst, index) => (*dst, Fixed::Upvalue(*index)),
                     Inst::Prim { dst, prim: prim @ Prim::Intrinsic(_), args, spread: false } if prim.is_pure_foldable() && args.len() <= 3 => {
                         let mut keyed = [None; 3];
                         for (slot, &arg) in keyed.iter_mut().zip(args.iter()) {
@@ -226,7 +198,7 @@ impl<'gc> Function<'_, 'gc> {
                         }
                         let read = Fixed::Op(operation, keyed);
                         if prim.is_stable() {
-                            (*dst, read, false)
+                            (*dst, read)
                         } else {
                             match changing.get(&read) {
                                 Some(&earlier) => {
@@ -259,7 +231,7 @@ impl<'gc> Function<'_, 'gc> {
                 };
                 if let Fixed::Upvalue(_) = read {
                     loaded[dst.0 as usize] = Some(earlier);
-                } else if !checks {
+                } else {
                     same[dst.0 as usize] = Some(earlier);
                     merged.push((block, i));
                 }

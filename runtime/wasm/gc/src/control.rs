@@ -1,6 +1,6 @@
-//! Boxes, closures, structs/subtypes, control objects, errors, and host external handles.
+//! Boxes, closures, control objects, errors, and host external handles.
 //!
-//! Boxes, structs and errors are the VM's objects ([`ragwort_common_core::objects`]), so the printer, `equal?` and the
+//! Boxes and errors are the VM's objects ([`ragwort_common_core::objects`]), so the printer, `equal?` and the
 //! intrinsics treat them the same way in both runtimes.
 
 use ragwort_common_types::external::{ExternalRef, ExternalRefs};
@@ -101,10 +101,6 @@ pub fn closure_set(cl: u64, index: u32, val: u64) -> i32 {
         Ok(OK)
     })
 }
-
-// ---------------------------------------------------------------------------
-// Structs & subtypes
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Control objects: Winders, Continuations, Coroutines, Errors

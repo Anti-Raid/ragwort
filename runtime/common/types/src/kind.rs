@@ -30,6 +30,8 @@ pub enum Basic {
     Bytevector,
     /// A table of the arena or of a host.
     Table,
+    /// A table type. The other shapes of tables, which no program gets, count as types too.
+    TableType,
     /// An external reference.
     External,
     Syntax,
@@ -118,6 +120,7 @@ const fn objects() -> [Basic; TYPES] {
     table = set::<objects::ExternBytevector>(table, Basic::Bytevector);
     table = set::<objects::Table>(table, Basic::Table);
     table = set::<objects::TableRecord>(table, Basic::Table);
+    table = set::<objects::TableShape>(table, Basic::TableType);
     table = set::<objects::External>(table, Basic::External);
     table = set::<objects::Syntax>(table, Basic::Syntax);
     table

@@ -64,8 +64,6 @@ kinds! {
     Void = "void",
     Nil = "nil",
     None = "none",
-    /// An instance of any struct type. `struct-type` gives the type.
-    Struct = "struct",
     Bytevector = "bytevector",
     /// An external reference. `external-kind` gives its kind.
     External = "external",
@@ -73,7 +71,7 @@ kinds! {
     Error = "error",
     Coroutine = "coroutine",
     Box = "box",
-    StructType = "struct-type",
+    TableType = "table-type",
     StringCursor = "string-cursor",
     StringBuilder = "string-builder",
     StringBuffer = "string-buffer",
@@ -186,6 +184,7 @@ impl Kind {
             Basic::Vector => Kind::Vector,
             Basic::Bytevector => Kind::Bytevector,
             Basic::Table => Kind::Table,
+            Basic::TableType => Kind::TableType,
             Basic::External => Kind::External,
             Basic::Syntax => Kind::Syntax,
             Basic::StringCursor => Kind::StringCursor,
@@ -243,8 +242,6 @@ impl Kind {
     /// has kind [`Kind::Object`].
     pub const fn object_table<const N: usize>() -> [Kind; N] {
         let mut table = [Kind::Object; N];
-        table = Self::set_object::<objects::Struct, N>(table, Kind::Struct);
-        table = Self::set_object::<objects::StructType, N>(table, Kind::StructType);
         table = Self::set_object::<objects::Box, N>(table, Kind::Box);
         table = Self::set_object::<objects::Condition, N>(table, Kind::Error);
         table = Self::set_object::<objects::StringBuilder, N>(table, Kind::StringBuilder);

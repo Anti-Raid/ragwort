@@ -5,7 +5,7 @@
 
 ; Tables: maps that keep their entries in the order they were added. A string, a number, a symbol,
 ; a character or a boolean is a key by its value. Anything else is a key by identity. For a key
-; the table does not have, `table-ref` gives its third argument, or #f without one. Without one, it is an error if the table is strict.
+; the table does not have, `table-ref` gives its third argument, or #nil without one. Without one, it is an error if the table is strict.
 (define table? (lambda (x) (rg/intr table? x)))
 (define make-table
   (case-lambda
@@ -37,6 +37,15 @@
 (define table-sealed? (lambda (t) (rg/intr table-sealed? t)))
 (define table-strict! (lambda (t) (rg/intr table-strict! t)))
 (define table-strict? (lambda (t) (rg/intr table-strict? t)))
+; Table types. `define-table-type` is the usual way to make one. `(make-table-type name fields mutable [meta])` makes one at run time: `fields` and
+; `mutable` are lists of symbols, and `mutable` holds the fields that can change. `(make-typed-table type value ...)` takes a value for each field.
+(define make-table-type
+  (case-lambda
+    ((name fields mutable) (rg/intr make-table-type name fields mutable))
+    ((name fields mutable meta) (rg/intr make-table-type name fields mutable meta))))
+(define table-type? (lambda (v) (rg/intr table-type? v)))
+(define make-typed-table (lambda (type . values) (rg/intr/apply make-typed-table type values)))
+(define table-of-type? (lambda (v type) (rg/intr table-of-type? v type)))
 (define table->vector (lambda (t) (rg/intr table->vector t)))
 (define table-copy (lambda (t) (rg/intr table-copy t)))
 (define table-meta (lambda (t) (rg/intr table-meta t)))
@@ -93,7 +102,7 @@
 
 ; `(let/tbl [binding ...] table body ...)` evaluates `table` once, then runs the body with each binding bound to a value read
 ; from it, all at once as `let` binds them. A binding is `name`, which reads the key `'name`, `(name key)`, which reads `key`, or
-; `(name key default)`. A key that the table lacks gives `default`, or #f without one, as `table-ref` does.
+; `(name key default)`. A key that the table lacks gives `default`, or #nil without one, as `table-ref` does.
 
 ; Returns each of `bindings` as `(name key)` or `(name key default)`.
 (define-for-syntax (table-bindings bindings)

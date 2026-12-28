@@ -68,7 +68,7 @@ fn throw(_host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
 }
 
 fn end_run(host: &mut Host<'_>, args: Args) -> Result<Reply, Failure> {
-    let faults = [Fault::OutOfMemory, Fault::OutOfFuel, Fault::Malformed, Fault::Immutable, Fault::Suspended];
+    let faults = [Fault::OutOfMemory, Fault::OutOfFuel, Fault::Malformed, Fault::Immutable, Fault::Suspended, Fault::Duplicate];
     Err(faults[host.read_integer(args.at(0)?)? as usize].into())
 }
 
@@ -345,8 +345,8 @@ fn a_fault_names_the_function() {
     assert!(report.starts_with("error: past-the-end: "), "{report}");
     let caught = "(define (kind f) (guard (e (#t (list (error-object-kind e) (error-object-irritants e)))) (f) 'fine))
         (list (kind (lambda () (rg/host bytes 5))) (kind (lambda () (+ 1 (rg/host bytes/any 5)))) (kind (lambda () (rg/host past-the-end)))
-              (kind (lambda () (rg/host end-run 3))) (kind (lambda () (rg/host end-run/any 4))) (kind (lambda () (rg/host bytes \"\"))))";
-    let expected = "((wrong-type ()) (wrong-type ()) (out-of-range ()) (immutable ()) (not-pending ()) fine)";
+              (kind (lambda () (rg/host end-run 3))) (kind (lambda () (rg/host end-run/any 4))) (kind (lambda () (rg/host end-run 5))) (kind (lambda () (rg/host bytes \"\"))))";
+    let expected = "((wrong-type ()) (wrong-type ()) (out-of-range ()) (immutable ()) (not-pending ()) (out-of-range ()) fine)";
     assert_eq!(loader.shows(caught), expected);
 }
 

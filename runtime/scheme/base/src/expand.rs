@@ -9,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 
 use ragwort_compiler::front::module::{self, ModuleBuilder, Resolver, SpecError};
 use ragwort_compiler::front::steps::Step;
-use ragwort_compiler::front::structs::Declared;
+use ragwort_compiler::front::table_types::Declared;
 use ragwort_compiler::Compiler;
 use ragwort_compiler::front::{Core, Lambda, Place, Position, Prim, Var};
 use crate::expander::{CoreForm, Engine, Expand, Forms, Host};
@@ -38,7 +38,7 @@ pub enum Form {
     Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
     Interpolate,
-    /// `(rg/dot object name ...)`: reads a field of a table or a struct, as the core form `dot` does. The reader writes it for
+    /// `(rg/dot object name ...)`: reads a key of a table, as the core form `dot` does. The reader writes it for
     /// `object.name`.
     Dot,
     /// `rg/intr`, `rg/host` and their `/apply` forms: the core forms that call primitives and host functions. See
@@ -62,11 +62,8 @@ pub enum Form {
     Syntax,
     /// `(quote-syntax datum)`: returns `datum` as a syntax object, unchanged. A pattern variable in `datum` is not replaced by its match.
     QuoteSyntax,
-    Struct,
-    Enum,
-    /// `(struct-ref s type k)`: reads field `k` of `s`, an instance of `type`. Only the expander
-    /// generates this form, for `match` and `struct-copy`. See [`Expander::internal`].
-    StructRef,
+    /// `define-table-type`: see [`crate::table_types`].
+    TableType,
 }
 
 /// The built-in macros, which are written in Rust.
@@ -111,7 +108,6 @@ pub enum Macro {
     /// `(quasisyntax template)`, which the reader writes for `` #`template ``. See `Expander::quasisyntax`.
     Quasisyntax,
     Match,
-    StructCopy,
     /// A named `let`. No keyword is bound to this macro. The `let` form expands to it when its first argument is an identifier.
     NamedLet,
 }
@@ -140,10 +136,8 @@ pub enum Keyword {
 /// The units of work that binding one required name counts as. See [`Mutation::spend_work`].
 const NAME_WORK: u64 = 4096;
 
-const KEYWORDS: [(&str, Keyword); 68] = [
-    ("struct-copy", Keyword::Macro(Macro::StructCopy)),
-    ("struct", Keyword::Form(Form::Struct)),
-    ("enum", Keyword::Form(Form::Enum)),
+const KEYWORDS: [(&str, Keyword); 66] = [
+    ("define-table-type", Keyword::Form(Form::TableType)),
     ("quote", Keyword::Form(Form::Quote)),
     ("if", Keyword::Form(Form::If)),
     ("lambda", Keyword::Form(Form::Lambda)),
@@ -251,19 +245,18 @@ enum Head {
     Require(Stx),
     Provide(Stx),
     Begin(Vec<Stx>),
-    Struct(Stx),
-    Enum(Stx),
+    TableType(Stx),
     Expr(Stx),
 }
 
 /// A declared top-level form of a module's Scheme source. Its definitions are already bound. Pass it to [`Expander::lower`].
-pub struct Top(TopForm);
+pub struct Top<'gc>(TopForm<'gc>);
 
-enum TopForm {
+enum TopForm<'gc> {
     /// A definition: the slot of the module variable, and the expression for its value.
     Define(u32, Stx),
-    /// A `struct` or `enum` form, its field predicates, and its `#:meta` expression. See [`Expander::lower_struct`].
-    Struct(Declared, crate::structs::Predicates, Option<Stx>),
+    /// A `define-table-type` form and its `#:meta` expression. See [`Expander::lower_type`].
+    TableType(Declared<'gc>, Option<Stx>),
     Expr(Stx),
 }
 
@@ -367,8 +360,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             builder.require_implicitly(mc, symbols, module).map_err(|_| OutOfMemory)?;
         }
         let (ellipsis, underscore) = (Keyword::Aux(Aux::Ellipsis), Keyword::Aux(Aux::Underscore));
-        let mut engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE)?;
-        engine.bind_internal("struct-ref", Keyword::Form(Form::StructRef))?;
+        let engine = Engine::new(mc, symbols, builder, &KEYWORDS, Some(ellipsis), Some(underscore), None, LANGUAGE)?;
         let kind_names = KindNames {
             modules: [Named::new(mc, symbols, "scheme/core"), Named::new(mc, symbols, "scheme/list")],
             type_of: Named::new(mc, symbols, "type-of"),
@@ -392,7 +384,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Declares `node`, a form from the reader. Binds its definitions, resolves its `require`s, and records its `provide`s.
     /// Appends the definitions and expressions it holds to `out`. `first` is the index, among the module's top-level forms, of the form at `out[0]`.
-    pub fn declare(&mut self, node: Stx, first: u32, out: &mut Vec<Top>) -> Result<(), ExpandError> {
+    pub fn declare(&mut self, node: Stx, first: u32, out: &mut Vec<Top<'gc>>) -> Result<(), ExpandError> {
         let mut queue = vec![self.top(node)?];
         while let Some(form) = queue.pop() {
             match self.head(form)? {
@@ -429,46 +421,15 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 Head::Provide(form) => self.provides.push(form),
                 Head::Begin(forms) => queue.extend(forms.into_iter().rev()),
-                Head::Struct(form) => {
-                    let mut parts = self.struct_form(form)?;
-                    let meta = parts.meta.take();
-                    for field in &mut parts.fields {
-                        if let Some(check) = field.check {
-                            field.check = Some(self.hidden_predicate(check, first, out)?);
-                        }
-                    }
-                    let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
-                    let (declared, predicates) = self.declare_struct(parts, form, index)?;
-                    out.push(Top(TopForm::Struct(declared, predicates, meta)));
-                }
-                Head::Enum(form) => {
-                    let mut checks = self.enum_predicates(form)?;
-                    for check in &mut checks {
-                        *check = self.hidden_predicate(*check, first, out)?;
-                    }
-                    let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, form))?;
-                    let (declared, predicates, meta) = self.declare_enum(form, index, &checks)?;
-                    out.push(Top(TopForm::Struct(declared, predicates, meta)));
+                Head::TableType(form) => {
+                    let index = self.next_index(out.len(), first, form)?;
+                    let (declared, meta) = self.declare_type(form, index)?;
+                    out.push(Top(TopForm::TableType(declared, meta)));
                 }
                 Head::Expr(expr) => out.push(Top(TopForm::Expr(expr))),
             }
         }
         Ok(())
-    }
-
-    /// Returns the name to use for the field predicate `check`. The predicate becomes a definition of its own before the struct's
-    /// form, and its name is returned. So the expression runs once, and the predicate gets a template as any procedure that a
-    /// definition defines. The constructor calls it through the name, which no program can assign.
-    fn hidden_predicate(&mut self, check: Stx, first: u32, out: &mut Vec<Top>) -> Result<Stx, ExpandError> {
-        let index = u32::try_from(out.len()).ok().and_then(|count| first.checked_add(count)).ok_or_else(|| self.error(OutOfMemory, check))?;
-        // A scope of its own keeps the name apart from every other one.
-        let scope = self.engine.tree.scopes.fresh()?;
-        let name = self.introduce("%field-predicate", check)?;
-        let name = self.engine.tree.with(name, scope, Op::Add)?;
-        let slot = self.define_top(name, index)?;
-        self.engine.module.fix(slot);
-        out.push(Top(TopForm::Define(slot, check)));
-        Ok(name)
     }
 
     /// Runs `forms` during expansion: the forms of a `begin-for-syntax`, or one `define-for-syntax` form. A definition among them
@@ -495,7 +456,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 }
                 Head::Begin(forms) | Head::BeginForSyntax(forms) => queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => items.push((None, expr, expr)),
-                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::DefineSyntax(form) | Head::Require(form) | Head::Provide(form) | Head::TableType(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
             }
         }
         for (variable, expr, form) in items {
@@ -656,18 +617,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                     self.engine.module.provide_all_from(self.engine.mc, self.engine.symbols, &name).map_err(|error| self.module_error(error, module))?;
                 }
             }
-            (Some("struct-out"), &[name, ref options @ ..]) if self.is_id(name) => {
-                let constructors = match options {
-                    [] => true,
-                    &[option] if self.keyword_name(option).as_deref() == Some("omit-constructor") => false,
-                    _ => return Err(self.error(ExpandErrorKind::BadSyntax, spec)),
-                };
+            (Some("table-type-out"), &[name]) if self.is_id(name) => {
                 let Binding::Slot(constructor) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
-                self.engine.module.provide_struct(self.engine.mc, constructor, constructors).map_err(|error| self.module_error(error, name))?;
-            }
-            (Some("enum-out"), &[name]) if self.is_id(name) => {
-                let Binding::Slot(kind) = self.resolve(name)? else { return Err(self.error(ExpandErrorKind::NotDefined, name)) };
-                self.engine.module.provide_enum(self.engine.mc, kind).map_err(|error| self.module_error(error, name))?;
+                self.engine.module.provide_type(self.engine.mc, constructor).map_err(|error| self.module_error(error, name))?;
             }
             (Some("rename-out"), renames) => {
                 for &rename in renames {
@@ -691,7 +643,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
     }
 
     /// Expands `top`, the module's top-level form with index `form`. The module must have been started.
-    pub fn lower(&mut self, top: Top, form: u32) -> Result<module::Form<'gc>, ExpandError> {
+    pub fn lower(&mut self, top: Top<'gc>, form: u32) -> Result<module::Form<'gc>, ExpandError> {
         self.form = form;
         let mark = self.engine.mark();
         let lowered = self.lower_top(top);
@@ -699,7 +651,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         lowered
     }
 
-    fn lower_top(&mut self, top: Top) -> Result<module::Form<'gc>, ExpandError> {
+    fn lower_top(&mut self, top: Top<'gc>) -> Result<module::Form<'gc>, ExpandError> {
         match top.0 {
             TopForm::Define(slot, value) => {
                 let head = self.engine.tree.first(value)?;
@@ -713,7 +665,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 self.defining = None;
                 Ok(module::Form::Define(slot, value?))
             }
-            TopForm::Struct(declared, predicates, meta) => Ok(module::Form::Expr(self.lower_struct(declared, predicates, meta)?)),
+            TopForm::TableType(declared, meta) => Ok(module::Form::Expr(self.lower_type(declared, meta)?)),
             TopForm::Expr(expr) => self.expand_now(expr).map(module::Form::Expr),
         }
     }
@@ -728,7 +680,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         self.engine.finish()
     }
 
-    /// Classifies `form`: a definition of a variable or a macro, a `require`, a `provide`, a `begin`, a `struct`, or
+    /// Classifies `form`: a definition of a variable or a macro, a `require`, a `provide`, a `begin`, a `define-table-type`, or
     /// an expression. Macro uses at the head of `form` are expanded first.
     fn head(&mut self, form: Stx) -> Result<Head, ExpandError> {
         self.head_of(form).map_err(|error| self.placed(error, form))
@@ -755,15 +707,13 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 Binding::Keyword(Keyword::Form(Form::Require)) => return Ok(Head::Require(form)),
                 Binding::Keyword(Keyword::Form(Form::Provide)) => return Ok(Head::Provide(form)),
                 Binding::Keyword(Keyword::Form(Form::Begin)) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
-                Binding::Keyword(Keyword::Form(Form::Struct)) => return Ok(Head::Struct(form)),
-                Binding::Keyword(Keyword::Form(Form::Enum)) => return Ok(Head::Enum(form)),
+                Binding::Keyword(Keyword::Form(Form::TableType)) => return Ok(Head::TableType(form)),
                 Binding::Core(CoreForm::Define) => return Ok(Head::Define(form)),
                 Binding::Core(CoreForm::DefineSyntax) => return Ok(Head::DefineSyntax(form)),
                 Binding::Core(CoreForm::Require) => return Ok(Head::Require(form)),
                 Binding::Core(CoreForm::Provide) => return Ok(Head::Provide(form)),
                 Binding::Core(CoreForm::Begin) => return Ok(Head::Begin(self.proper(form)?[1..].to_vec())),
-                Binding::Core(CoreForm::Struct) => return Ok(Head::Struct(form)),
-                Binding::Core(CoreForm::Enum) => return Ok(Head::Enum(form)),
+                Binding::Core(CoreForm::TableType) => return Ok(Head::TableType(form)),
                 _ => return Ok(Head::Expr(form)),
             };
         }
@@ -886,7 +836,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                 let lambda = self.introduce("lambda", stx)?;
                 self.case_lambda(stx, clauses.to_vec(), lambda)
             }
-            (Form::Define | Form::Require | Form::Provide | Form::Struct | Form::Enum, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (Form::Define | Form::Require | Form::Provide | Form::TableType, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (Form::Set, &[id, value]) if self.is_id(id) => self.set(id, value),
             (Form::Set, &[target, value]) if self.is_dot(target)? => {
                 let (object, names) = crate::expander::forms::dot_parts(self, target)?;
@@ -900,7 +850,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Form::SyntaxCase, &[input, literals, ref clauses @ ..]) => self.syntax_case(input, literals, clauses.to_vec()),
             (Form::Syntax, &[template]) => Ok(Step::Done(self.syntax(template)?)),
             (Form::QuoteSyntax, &[datum]) => Ok(Step::Done(Core::Quote(self.engine.quote_pruned(datum)?))),
-            (Form::StructRef, &[instance, kind, index]) => Self::exprs(vec![instance, kind, index], move |this, parts| Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::StructRef), parts, this.position(stx))))),
             _ => Err(self.error(ExpandErrorKind::BadSyntax, stx)),
         }
     }
@@ -1178,7 +1127,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
                         this.scan(scan)
                     });
                 }
-                Head::Require(form) | Head::Provide(form) | Head::Struct(form) | Head::Enum(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
+                Head::Require(form) | Head::Provide(form) | Head::TableType(form) | Head::DefineForSyntax(form) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::BeginForSyntax(_) => return Err(self.error(ExpandErrorKind::Definition, form)),
                 Head::Begin(forms) => scan.queue.extend(forms.into_iter().rev()),
                 Head::Expr(expr) => scan.items.push(Item::Expr(expr)),

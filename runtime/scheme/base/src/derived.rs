@@ -66,8 +66,8 @@ const PRIMITIVES: [(&str, &str); 24] = [
     ("list->vector", "list->vector"),
     ("vector-ref", "vector-ref"),
     ("vector-length", "vector-length"),
-    ("struct-derived-from?", "struct-derived-from?"),
-    ("variant-index", "variant-index"),
+    ("table-of-type?", "table-of-type?"),
+    ("table-ref", "table-ref"),
     ("void", "void"),
     ("raise", "raise"),
     ("call-with-mark", "with-mark"),
@@ -208,7 +208,6 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             (Macro::CondExpand, clauses) => self.cond_expand(stx, clauses),
             (Macro::Features, []) => self.features(stx),
             (Macro::Match, &[expr, ref clauses @ ..]) => self.match_form(stx, expr, clauses),
-            (Macro::StructCopy, &[name, expr, ref updates @ ..]) => self.struct_copy(stx, name, expr, updates),
             (Macro::NamedLet, &[name, binds, ref body @ ..]) => {
                 let (vars, inits) = self.bindings_of(binds)?;
                 let formals = self.list(&vars, stx)?;

@@ -57,11 +57,9 @@ pub use crate::expander::forms::{CoreForm, Forms};
 pub enum ExpandErrorKind {
     /// A form does not have the parts that its syntax requires, or a syntactic keyword such as `if` is used as a variable.
     BadSyntax,
-    /// One binding form or body binds the same identifier twice. Also reported when one form gives the same keyword or struct field twice.
+    /// One binding form or body binds the same identifier twice. Also reported when one form gives the same keyword or field twice.
     Duplicate,
-    /// A `struct` form declares a field whose name a field of its supertype has.
-    InheritedField,
-    /// A definition appears where only an expression is allowed, or a `struct`, `require` or
+    /// A definition appears where only an expression is allowed, or a `define-table-type`, `require` or
     /// `provide` form is not at the top level.
     Definition,
     /// A body does not end with an expression.
@@ -80,9 +78,6 @@ pub enum ExpandErrorKind {
     NotProvided,
     /// A `provide` names something that the module does not define.
     NotDefined,
-    /// A struct name is called, used as a value or used in `struct-copy`, but its module provides
-    /// the struct without its constructor. Such a name is valid only in a `match` pattern.
-    NoConstructor,
     /// An identifier has two candidate bindings, and neither binding's scope set is a subset of the other's.
     Ambiguous,
     /// The expander does not support this syntax yet. Examples are a `syntax-rules` form with a
@@ -115,9 +110,6 @@ pub enum ExpandErrorKind {
     LabelInLambda,
     /// The code uses a macro of another language. The macro's output is not made of core forms, so only its own language can expand it.
     Language,
-    /// A `match` over the variants of an enum has no clause for some variants, and no clause that matches every value. `missing` names
-    /// those variants, as in `` `Shape:Circle`, `Shape:Rect` ``.
-    MissingVariant { missing: Box<str> },
     /// An arena operation that expansion needed failed, for example because the arena ran out of memory.
     Arena(ragwort_common_types::Error),
 }
@@ -162,7 +154,6 @@ impl fmt::Display for ExpandErrorKind {
         formatter.write_str(match self {
             ExpandErrorKind::BadSyntax => "bad syntax",
             ExpandErrorKind::Duplicate => "duplicate identifier",
-            ExpandErrorKind::InheritedField => "the supertype already has this field",
             ExpandErrorKind::Definition => "definition not allowed in expression context",
             ExpandErrorKind::NoExpression => "body must end with an expression",
             ExpandErrorKind::Immutable => "cannot assign to imported binding",
@@ -171,7 +162,6 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Resolve => "module not found",
             ExpandErrorKind::NotProvided => "identifier not provided by module",
             ExpandErrorKind::NotDefined => "cannot provide undefined identifier",
-            ExpandErrorKind::NoConstructor => "struct constructor not provided by module",
             ExpandErrorKind::Ambiguous => "ambiguous identifier binding",
             ExpandErrorKind::Unsupported => "unsupported syntax",
             ExpandErrorKind::Transformer => "macro transformer failed",
@@ -186,7 +176,6 @@ impl fmt::Display for ExpandErrorKind {
             ExpandErrorKind::Label => "break or continue outside enclosing loop",
             ExpandErrorKind::LabelInLambda => "break or continue inside a lambda within its loop",
             ExpandErrorKind::Language => "macro from incompatible language",
-            ExpandErrorKind::MissingVariant { missing } => return write!(formatter, "match has no clause for {missing}: add one, or a `_` clause"),
             ExpandErrorKind::Arena(ragwort_common_types::Error::OutOfMemory) => "out of memory",
             ExpandErrorKind::Arena(other) => ragwort_common_core::Fault::from(*other).message(),
         })

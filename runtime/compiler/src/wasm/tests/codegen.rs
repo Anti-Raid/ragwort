@@ -155,8 +155,6 @@ thread_local! {
     static HINTED_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_table_set_hinted` by compiled code.
     static WRITE_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// The calls of `gcc_dot_ref_hinted` and of `gcc_dot_set_hinted` by compiled code.
-    static DOT_MISSES: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
     /// The calls of `gcc_call_target` from compiled code on this thread: the calls that took no inline or direct path.
     static CALL_TARGETS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The calls of `gc_cons` from compiled code on this thread: the conses that took no inline path.
@@ -280,17 +278,6 @@ impl Loaded {
                 written.call(&mut caller, cell)
             })
             .expect("the counted import");
-        for (index, name) in ["gcc_dot_ref_hinted", "gcc_dot_set_hinted"].into_iter().enumerate() {
-            let dot = runtime.get_typed_func::<i32, i64>(&mut store, name).expect("the export");
-            linker
-                .func_wrap(RUNTIME_MODULE, name, move |mut caller: wasmtime::Caller<'_, ()>, cell: i32| {
-                    let mut misses = DOT_MISSES.get();
-                    misses[index] += 1;
-                    DOT_MISSES.set(misses);
-                    dot.call(&mut caller, cell)
-                })
-                .expect("the counted import");
-        }
         let target = runtime.get_typed_func::<(i64, i32), i32>(&mut store, "gcc_call_target").expect("the export");
         linker
             .func_wrap(RUNTIME_MODULE, "gcc_call_target", move |mut caller: wasmtime::Caller<'_, ()>, procedure: i64, count: i32| {
@@ -696,7 +683,7 @@ fn both_with<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, options: CompilerOption
     let trees = ragwort_common_alloc::Arena::new();
     let pipeline = Pipeline { runtime: &NoRuntime, options };
     let compiled = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).and_then(|mut program| {
-        pipeline.optimize_l5(mc, &mut program);
+        pipeline.optimize_l5(&mut program);
         compile(mc, &program)
     });
     (Value::VOID, compiled)
@@ -1977,7 +1964,7 @@ fn codegen_under<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, allowance: Option<u
     let trees = ragwort_common_alloc::Arena::new();
     let pipeline = Pipeline { runtime: &NoRuntime, options: CompilerOptions::DEFAULT };
     let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("the shared passes lower it");
-    pipeline.optimize_l5(mc, &mut program);
+    pipeline.optimize_l5(&mut program);
     let outer = mc.begin_work(allowance.unwrap_or(u64::MAX));
     let compiled = compile(mc, &program);
     let spent = mc.end_work(outer);
@@ -2040,7 +2027,7 @@ fn a_program_value_keeps_the_compiled_module() {
         let trees = ragwort_common_alloc::Arena::new();
         let pipeline = Pipeline { runtime: &NoRuntime, options: CompilerOptions::DEFAULT };
         let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
-        pipeline.optimize_l5(mc, &mut program);
+        pipeline.optimize_l5(&mut program);
         let compiled = compile(mc, &program).expect("it compiles");
         assert!(compiled.constants.contains(&vector), "the constant is the quoted value itself");
         let value = compiled.to_value(mc).expect("a program value");
@@ -2076,7 +2063,7 @@ fn a_builder_writes_each_form_with_its_own_items() {
             let trees = ragwort_common_alloc::Arena::new();
             let pipeline = Pipeline { runtime: &NoRuntime, options: CompilerOptions::DEFAULT };
             let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("L5");
-            pipeline.optimize_l5(mc, &mut program);
+            pipeline.optimize_l5(&mut program);
             let (form, constants) = builder.add(mc, &program, &format!("init{index}")).expect("the form compiles");
             forms.push((alone, form, constants));
         }
@@ -2105,13 +2092,13 @@ fn a_builder_writes_each_form_with_its_own_items() {
         let trees = ragwort_common_alloc::Arena::new();
         let pipeline = Pipeline { runtime: &NoRuntime, options: CompilerOptions::DEFAULT };
         let mut program = pipeline.core_to_l5(mc, &trees, &builds[0], &mut ir::Origins::default()).expect("L5");
-        pipeline.optimize_l5(mc, &mut program);
+        pipeline.optimize_l5(&mut program);
         builder.add(mc, &program, "init").expect("the form compiles");
         let mut failing = Builder::new();
         failing.add(mc, &program, "init").expect("the form compiles");
         let refused = live_together(1100);
         let mut program = pipeline.core_to_l5(mc, &trees, &refused, &mut ir::Origins::default()).expect("L5");
-        pipeline.optimize_l5(mc, &mut program);
+        pipeline.optimize_l5(&mut program);
         assert_eq!(failing.add(mc, &program, "init1").err(), Some(CompileError::TooLarge));
         assert_eq!(failing.len(), 1);
         assert_eq!(failing.finish(), builder.finish(), "the failed form left nothing behind");
@@ -2209,7 +2196,7 @@ fn a_module_imports_the_intrinsics_that_its_forms_call_and_no_others() {
         let mut builder = Builder::new();
         for (index, build) in builds.iter().enumerate() {
             let mut program = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).expect("L5");
-            pipeline.optimize_l5(mc, &mut program);
+            pipeline.optimize_l5(&mut program);
             builder.add(mc, &program, &format!("init{index}")).expect("the form compiles");
         }
         let linked = builder.finish();
@@ -2221,7 +2208,7 @@ fn a_module_imports_the_intrinsics_that_its_forms_call_and_no_others() {
 
         let mut none = Builder::new();
         let mut program = pipeline.core_to_l5(mc, &trees, &q(1), &mut ir::Origins::default()).expect("L5");
-        pipeline.optimize_l5(mc, &mut program);
+        pipeline.optimize_l5(&mut program);
         none.add(mc, &program, "init").expect("the form compiles");
         assert_eq!(intrinsics_of(&none.finish().bytes), (Vec::new(), Vec::new()));
     });
@@ -2253,7 +2240,7 @@ fn a_module_has_room_for_a_fixed_number_of_intrinsics_or_for_its_first_form() {
         let mut programs = Vec::new();
         for build in [calls_of(0, 60), calls_of(40, 60), calls_of(0, 20), calls_of(0, 118)] {
             let mut program = pipeline.core_to_l5(mc, &trees, &build, &mut ir::Origins::default()).expect("L5");
-            pipeline.optimize_l5(mc, &mut program);
+            pipeline.optimize_l5(&mut program);
             programs.push(program);
         }
         let mut builder = Builder::new();
@@ -2293,7 +2280,7 @@ fn the_forms_of_a_module_share_their_slow_paths() {
         let pipeline = Pipeline { runtime: &NoRuntime, options: CompilerOptions::DEFAULT };
         let added = prim(Intrinsic::Add, vec![slot(0, false), slot(1, false)]);
         let mut program = pipeline.core_to_l5(mc, &trees, &added, &mut ir::Origins::default()).expect("L5");
-        pipeline.optimize_l5(mc, &mut program);
+        pipeline.optimize_l5(&mut program);
 
         let mut one = Builder::new();
         one.add(mc, &program, "init0").expect("the form compiles");
@@ -2310,7 +2297,7 @@ fn the_forms_of_a_module_share_their_slow_paths() {
         // A first form that fails leaves no helper behind for the next one to call.
         let refused = prim(Intrinsic::Add, vec![prim(Intrinsic::Add, vec![slot(0, false), slot(1, false)]), live_together(1100)]);
         let mut refused = pipeline.core_to_l5(mc, &trees, &refused, &mut ir::Origins::default()).expect("L5");
-        pipeline.optimize_l5(mc, &mut refused);
+        pipeline.optimize_l5(&mut refused);
         let mut failing = Builder::new();
         assert!(failing.add(mc, &refused, "init0").is_err());
         failing.add(mc, &program, "init0").expect("the form compiles");
@@ -2318,16 +2305,15 @@ fn the_forms_of_a_module_share_their_slow_paths() {
     });
 }
 
-/// Dots on a record, and on a table past the size of a record, call the runtime only to fill the cells of their sites.
+/// Reads and writes of a record, and of a table past the size of a record, call the runtime only to fill the cells of their sites.
 #[test]
-fn a_dot_on_a_table_calls_the_runtime_only_to_fill_its_cell() {
+fn a_read_or_write_of_a_table_calls_the_runtime_only_to_fill_its_cell() {
     for keys in [1, 20] {
         let arena = Arena::new(1 << 26, 0);
         arena.mutate(|mc| {
             let span = SyntaxSpan::default();
-            let owner = || Core::Quote(Value::FALSE);
-            let read = |name: &str| prim(Intrinsic::DotRef, vec![slot(0, false), Core::Quote(symbol(mc, name)), owner()]);
-            let written = prim(Intrinsic::DotSet, vec![slot(0, false), Core::Quote(symbol(mc, "k0")), owner(), var(91)]);
+            let read = |name: &str| prim(Intrinsic::TableRef, vec![slot(0, false), Core::Quote(symbol(mc, name))]);
+            let written = prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, "k0")), var(91)]);
             let next = Core::Continue(Var(90), vec![prim(Intrinsic::Add, vec![read("k0"), q(1)])], span);
             let turns = Core::Loop(
                 Var(90),
@@ -2342,30 +2328,32 @@ fn a_dot_on_a_table_calls_the_runtime_only_to_fill_its_cell() {
             let core = with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), let_(added, turns));
             let (_, compiled) = both(mc, &core);
             let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
-            DOT_MISSES.set([0; 2]);
+            HINTED_MISSES.set(0);
+            WRITE_MISSES.set(0);
             let (result, _) = loaded.run_root();
             assert_eq!(loaded.seen(result), Seen::Fixnum(49));
             // Each site fills its cell once, and again if a collection changed the epoch.
-            let [reads, writes] = DOT_MISSES.get();
+            let (reads, writes) = (HINTED_MISSES.get(), WRITE_MISSES.get());
             assert!((1..=6).contains(&reads), "{keys} keys: {reads} reads by the runtime");
-            assert!((1..=2).contains(&writes), "{keys} keys: {writes} writes by the runtime");
+            // Each key that the table is made with is a write by the runtime too.
+            assert!((keys + 1..=keys + 2).contains(&writes), "{keys} keys: {writes} writes by the runtime");
         });
     }
 }
 
-/// Returns the read `t.name` of the table in variable 90.
-fn local_dot<'gc>(mc: &Mutation<'gc>, name: &str) -> Core<'gc> {
-    prim(Intrinsic::DotRef, vec![var(90), Core::Quote(symbol(mc, name)), Core::Quote(Value::FALSE)])
+/// Returns the read of the key `name` of the table in variable 90.
+fn local_read<'gc>(mc: &Mutation<'gc>, name: &str) -> Core<'gc> {
+    prim(Intrinsic::TableRef, vec![var(90), Core::Quote(symbol(mc, name))])
 }
 
-/// A table that only dots use is never made, so the code calls no intrinsic but the one that takes the values.
+/// A table that only reads and writes of its keys use is never made, so the code calls no intrinsic but the one that takes the values.
 #[test]
-fn a_local_table_that_only_dots_use_is_not_made() {
+fn a_local_table_that_only_reads_and_writes_use_is_not_made() {
     let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let made = prim(Intrinsic::MakeTableOf, vec![Core::Quote(symbol(mc, "x")), slot(0, false), Core::Quote(symbol(mc, "y")), q(2)]);
-        let written = prim(Intrinsic::DotSet, vec![var(90), Core::Quote(symbol(mc, "y")), Core::Quote(Value::FALSE), slot(1, false)]);
-        let read = prim(Intrinsic::Gcd, vec![local_dot(mc, "x"), local_dot(mc, "y"), local_dot(mc, "absent")]);
+        let written = prim(Intrinsic::TableSet, vec![var(90), Core::Quote(symbol(mc, "y")), slot(1, false)]);
+        let read = prim(Intrinsic::Gcd, vec![local_read(mc, "x"), local_read(mc, "y"), local_read(mc, "absent")]);
         let (_, compiled) = both(mc, &let_(vec![(90, made)], let_(vec![(91, written)], read)));
         let compiled = compiled.expect("it compiles");
         assert_eq!(intrinsics_of(&compiled.bytes), (vec!["gci_gcd".to_string()], vec!["gci_gcd".to_string()]));

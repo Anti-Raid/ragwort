@@ -118,22 +118,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             };
             self.known_kinds.insert(var, named);
         }
-        if let Some((kind, args)) = self.out.made_struct(self.mc, init) {
-            // Ensures each struct field argument is a named variable or constant so subsequent field reads resolve cleanly; complex field expressions are bound to fresh variables.
-            let mut args = self.out[args].to_vec();
-            for arg in &mut args[1..] {
-                if !self.copyable(*arg) {
-                    let part = self.supply.fresh_var();
-                    self.frame().kept.push(Bind::Val(part, *arg));
-                    *arg = self.out.add(Node::Ref(part));
-                }
-            }
-            let parts = args[1..].iter().map(|&arg| self.out[arg]).collect();
-            self.known_structs.insert(var, (kind, parts));
-            init = self.make(Prim::Intrinsic(Intrinsic::MakeStruct), args);
-        }
         if let Some((shape, values)) = self.frozen_literal(init) {
-            // Bind non-copyable table values to fresh variables (as for structs) so reads can copy them.
+            // Bind non-copyable table values to fresh variables so reads can copy them.
             let mut parts = Vec::with_capacity(values.len() + 1);
             parts.push(self.quote(shape));
             for value in values {

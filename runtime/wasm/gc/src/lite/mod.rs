@@ -25,7 +25,7 @@ use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, OutOfWork, ScratchVec, TypeTag, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
-use ragwort_common_types::table::Table;
+use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::AnyVector;
 use ragwort_compiler::front::MachineOp;
 use ragwort_compiler::lite::op::{Op, WANT_ALL, WANT_TAIL, takes};

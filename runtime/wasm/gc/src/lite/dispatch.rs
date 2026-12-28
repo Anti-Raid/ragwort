@@ -379,30 +379,24 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::TableGet { to, table } => {
                     let table = frame.get(table);
                     let cell = frame.cell(pc)?;
-                    let value = match self.remembered(frame.code, cell, table, Value::FALSE) {
+                    let value = match self.remembered(frame.code, cell, table, Value::NIL) {
                         Some(value) => value,
                         None => self.table_ref(frame.code, cell, Intrinsic::TableRef, &[table, self.key(frame.code, cell)])?,
                     };
                     frame.set(to, value);
                     pc += 1;
                 }
-                Op::DotRef { to, subject } => {
-                    let subject = frame.get(subject);
-                    let cell = frame.cell(pc)?;
-                    let value = match self.remembered(frame.code, cell, subject, Value::NIL) {
-                        Some(value) => value,
-                        None => {
-                            let Some(Op::Number { number }) = Op::unpack(frame.ops[pc + 1]) else { return Err(Stop::malformed()) };
-                            let owner = frame.code.items(mc).get(number as usize);
-                            self.table_ref(frame.code, cell, Intrinsic::DotRef, &[subject, self.key(frame.code, cell), owner])?
-                        }
-                    };
-                    frame.set(to, value);
-                    pc += 2;
-                }
                 Op::TableSet { table, from } => {
                     self.table_set(frame.code, frame.cell(pc)?, frame.get(table), frame.get(from))?;
                     pc += 1;
+                }
+                Op::IsOfType { to, from, kind } => {
+                    let (value, kind) = (frame.get(from), frame.get(kind));
+                    let answer = match Shape::of_type(mc, kind) {
+                        Some(kind) => Value::boolean(Table::of(value).is_some_and(|table| table.is_of(mc, kind))),
+                        None => self.intrinsic(Intrinsic::IsTableOfType, &[value, kind])?,
+                    };
+                    frame.set(to, answer);
                 }
                 Op::Unbox { to, from } => {
                     let value = frame.get(from);

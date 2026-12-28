@@ -9,7 +9,7 @@ use crate::gc::{Charge, Error, Mutation, OutOfMemory, ScratchVec, Value};
 use crate::num::{Complexes, Nums};
 use crate::pair::Pair;
 use crate::string::{self, Strings};
-use crate::table::{Entries, Table};
+use crate::table::{Columns, Entries, Table};
 use crate::vector::AnyVector;
 
 #[cfg(test)]
@@ -26,7 +26,7 @@ const SLOW: u64 = 20;
 /// Memory allocation cost (in bytes) debited from the GC arena budget for each tracked compound value in [`Classes`].
 const CLASS_COST: usize = size_of::<(u64, usize, usize, u32)>() + 16;
 
-/// Objects of a runtime above this crate that `equal?` compares by content, such as boxes and structs.
+/// Objects of a runtime above this crate that `equal?` compares by content, such as boxes.
 pub trait Content: Copy {
     /// Returns a shape key and the number of items if `equal?` compares `value` by content, or `None` if it compares
     /// `value` by identity. Two objects of the same type with the same shape and count compare item by item.
@@ -104,7 +104,7 @@ impl<'gc> Equality<'_, 'gc> {
     /// - Bytevectors with identical byte sequences;
     /// - Pairs or vectors whose contents are recursively `equal?` (ignoring vector mutability, per Racket semantics);
     /// - Objects that `content` compares by content, with the same type and shape, whose items are pairwise `equal?`;
-    /// - Tables with the same keys, in any order, whose values are pairwise `equal?`. Keys are compared as a table lookup compares them.
+    /// - Tables of the same type, or without one, with the same keys, in any order, whose values are pairwise `equal?`. Keys are compared as a table lookup compares them.
     /// - External references of the same kind and number. See [`crate::external`].
     ///
     /// Counts comparisons (counting strings/bytevectors as 1 plus 1 per 8 characters or bytes)
@@ -130,6 +130,13 @@ impl<'gc> Equality<'_, 'gc> {
                         todo.push(Work::Fields(first, second, index + 1, count))?;
                     }
                     (content.item(mc, first, index), content.item(mc, second, index))
+                }
+                Some(Work::Columns(mut columns)) => {
+                    let (passed, different) = columns.next_different();
+                    compared += passed as u64;
+                    let Some(different) = different else { continue };
+                    todo.push(Work::Columns(columns))?;
+                    different
                 }
                 Some(Work::Entries(mut entries, second)) => {
                     let Some((key, value)) = entries.next() else { continue };
@@ -191,11 +198,17 @@ impl<'gc> Equality<'_, 'gc> {
                 continue;
             }
             let (Some(first), Some(second)) = (Compound::of(mc, content, left), Compound::of(mc, content, right)) else { return Ok((false, compared)) };
+            let columns = match (first, second) {
+                (Compound::Table(first), Compound::Table(second)) => first.columns(mc, second),
+                _ => None,
+            };
             let same_shape = match (first, second) {
+                // Tables with the keys of one shape are of one type, or of none.
+                (Compound::Table(_), Compound::Table(_)) if columns.is_some() => true,
                 (Compound::Vector(first), Compound::Vector(second)) => first.len(mc) == second.len(mc),
                 (Compound::Pair(_), Compound::Pair(_)) => true,
                 (Compound::Object(first), Compound::Object(second)) => first == second,
-                (Compound::Table(first), Compound::Table(second)) => first.len(mc) == second.len(mc),
+                (Compound::Table(first), Compound::Table(second)) => first.len(mc) == second.len(mc) && first.type_of(mc) == second.type_of(mc),
                 _ => false,
             };
             if !same_shape {
@@ -212,7 +225,10 @@ impl<'gc> Equality<'_, 'gc> {
                 (Compound::Vector(first), Compound::Vector(second)) if !first.is_empty(mc) => todo.push(Work::Items(first, second, 0))?,
                 (Compound::Object(shape), Compound::Object(_)) if shape.count > 0 => todo.push(Work::Fields(left, right, 0, shape.count))?,
                 (Compound::Table(first), Compound::Table(second)) if !first.is_empty(mc) => {
-                    todo.push(Work::Entries(first.entries(mc), second))?;
+                    match columns {
+                        Some(columns) => todo.push(Work::Columns(columns))?,
+                        None => todo.push(Work::Entries(first.entries(mc), second))?,
+                    }
                 }
                 _ => {}
             }
@@ -222,11 +238,13 @@ impl<'gc> Equality<'_, 'gc> {
 
 /// Pending comparison tasks on the traversal stack: either a pair of arbitrary values,
 /// or corresponding elements of two vectors or [`Content`] objects starting from a given index offset,
+/// or the values of two tables with the same keys,
 /// or the entries of a table that are still to be looked up in another table.
 enum Work<'gc> {
     Values(Value<'gc>, Value<'gc>),
     Items(AnyVector<'gc>, AnyVector<'gc>, usize),
     Fields(Value<'gc>, Value<'gc>, usize, usize),
+    Columns(Columns<'gc>),
     Entries(Entries<'gc>, Table<'gc>),
 }
 

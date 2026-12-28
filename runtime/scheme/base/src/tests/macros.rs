@@ -345,38 +345,3 @@ fn macro_3d_syntax_is_rejected() {
               (ok)";
     assert_eq!(eval(ok), "(42 3.5 1/2 \"hi\" #\\a #t #u8(1 2))");
 }
-
-#[test]
-fn define_datatype_is_an_enum_with_checked_fields() {
-    let expression = "(define-datatype expression expression?
-                        (var-exp (id symbol?))
-                        (lambda-exp (id symbol?) (body expression?))
-                        (app-exp (rator expression?) (rand expression?))
-                        (empty-exp))
-                      (define (show e)
-                        (cases expression e
-                          (var-exp (id) id)
-                          (lambda-exp (id body) (list 'lambda id (show body)))
-                          (app-exp (rator rand) (list (show rator) (show rand)))
-                          (empty-exp () 'empty)))
-                      (define (count-vars e)
-                        (cases expression e
-                          (var-exp (id) 1)
-                          (lambda-exp (id body) (count-vars body))
-                          (else 0)))
-                      (define e (app-exp (lambda-exp 'x (var-exp 'x)) (empty-exp)))
-                      (define (try thunk) (guard (err (#t (error-object-message err))) (thunk)))";
-    // The constructors have the variants' own names, and a variant without fields is made by a call. A field of the type itself
-    // names the type's predicate.
-    assert_eq!(eval(&format!("{expression} (list (show e) (count-vars e) (count-vars (lambda-exp 'y (var-exp 'y))))")), "(((lambda x x) empty) 0 1)");
-    assert_eq!(eval(&format!("{expression} (list (expression? e) (expression? 5) (map expression? (list (var-exp 'a) 'a)))")), "(#t #f (#t #f))");
-    // Each field is checked, and the type is the enum: its variants have the enum's names too.
-    let checked = format!("{expression} (list (try (lambda () (var-exp 5))) (try (lambda () (lambda-exp 'x 'no))) (expression:var-exp? (var-exp 'a)) (expression:var-exp-id (var-exp 'a)))");
-    assert_eq!(eval(&checked), "(\"expression:var-exp.id: value rejected by field predicate\" \"expression:lambda-exp.body: value rejected by field predicate\" #t a)");
-    // The predicate can have a name of its own.
-    assert_eq!(eval("(define-datatype tree is-tree (leaf (v number?)) (node (l is-tree) (r is-tree))) (list (is-tree (node (leaf 1) (leaf 2))) (is-tree 5) (tree? (leaf 1)))"), "(#t #f #t)");
-    // A `cases` without a clause for a variant is reported where it is written, as a `match` is.
-    let missing = "(define-datatype shape shape? (circle (r number?)) (dot)) (define (f s) (cases shape s (circle (r) r)))";
-    assert_eq!(error(missing), (missing_variants("`shape:dot`"), "(cases shape s (circle (r) r))"));
-    assert_eq!(error("(define-datatype shape shape? (circle (r number?))) (cases shape 1 (circle r 1))").0, BadSyntax);
-}

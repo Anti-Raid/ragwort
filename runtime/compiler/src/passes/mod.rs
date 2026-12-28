@@ -73,7 +73,7 @@ bitflags::bitflags! {
         const CP0 = 1;
         /// `escapes`: turns escape-only continuations into local jumps.
         const ESCAPES = 1 << 1;
-        /// `locals`: replaces local structs, boxes and table literals with their fields.
+        /// `locals`: replaces local boxes and tables with their fields.
         const LOCALS = 1 << 2;
         /// `prune`: removes bindings that nothing uses.
         const PRUNE = 1 << 3;
@@ -114,14 +114,14 @@ bitflags::bitflags! {
         /// Rewrites an intrinsic call by the shapes of its arguments, such as `(car (cons a b))` to `a` and `(pair? (cons a b))`
         /// to `#t`, by the rules of the intrinsics.
         const REWRITE = 1 << 6;
-        /// Learns what variables hold, such as the parts of a pair or struct built in place, and uses it and the facts of tests
-        /// in intrinsic calls, such as a field read of a known struct.
+        /// Learns what variables hold, such as the parts of a pair or table built in place, and uses it and the facts of tests
+        /// in intrinsic calls, such as a read of a known table.
         const FACTS = 1 << 7;
         /// Lets [`Cp0Passes::INLINE`] inline calls of the module's own procedures. Without it, a loader need not wait for a
         /// form's callees before compiling it, which saves compile time on large modules.
         const OWN = 1 << 8;
         /// Keeps the templates of the exported procedures, so that modules that import them can inline their calls. A template takes
-        /// memory for as long as its module lives. Without it, calls inside the module and the procedures of structs are still inlined.
+        /// memory for as long as its module lives. Without it, calls inside the module and the procedures of table types are still inlined.
         const EXPORT = 1 << 9;
     }
 }
@@ -261,7 +261,7 @@ impl Pipeline<'_> {
             l2.convert_escapes(root, &mut supply);
         }
         if passes.contains(Passes::LOCALS) {
-            l2.replace_structs(mc, root, &mut supply);
+            l2.replace_locals(mc, root, &mut supply);
         }
         if passes.contains(Passes::PRUNE) {
             l2.prune(mc, root);
@@ -272,14 +272,12 @@ impl Pipeline<'_> {
         #[cfg(debug_assertions)]
         l2.check(root);
         let mut snapshots = Vec::new();
-        if let Some(unit) = unit {
-            for &slot in unit.templates() {
-                if let Some(fun) = l2.stored(root, slot)
-                    && let Some(snapshot) = template::Snapshot::make(mc, &l2, fun, slot, names, unit)
-                {
-                    snapshots.push(snapshot);
-                }
-            }
+        if let Some(unit) = unit
+            && let Some(slot) = unit.template()
+            && let Some(fun) = l2.stored(root, slot)
+            && let Some(snapshot) = template::Snapshot::make(mc, &l2, fun, slot, names, unit)
+        {
+            snapshots.push(snapshot);
         }
         Self::admit(mc, l2.bytes(), l2.sizes())?;
         ir::l3::scope_sized(l2.sizes(), move |mut l3| {
@@ -312,14 +310,14 @@ impl Pipeline<'_> {
     }
 
     /// Runs the optional passes on `L5`, `merge` and then `licm`, on every function of `l5`.
-    pub fn optimize_l5<'gc>(&self, mc: &Mutation<'gc>, l5: &mut l5::Program<'_, 'gc>) {
+    pub fn optimize_l5(&self, l5: &mut l5::Program<'_, '_>) {
         // Neither pass changes the jumps of a function, so they share its flow.
         let passes = self.options.passes;
         if passes.intersects(Passes::MERGE | Passes::LICM) {
             for function in &mut l5.functions {
                 if let Some(flow) = l5::Flow::of(function) {
                     if passes.contains(Passes::MERGE) {
-                        function.merge(mc, &flow);
+                        function.merge(&flow);
                     }
                     if passes.contains(Passes::LICM) {
                         function.hoist(&flow);

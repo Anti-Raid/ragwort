@@ -217,18 +217,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     let newly = self.truthy_vars.insert(var);
                     then.extend([Task::Arm(consequent), Task::VarElse { v: var, newly, other, test }]);
                 }
-                // Records struct type test outcomes: in `then`, the subject is an instance of the struct type; in `other`, it is not.
-                Node::Intrinsic(..) if let Some((subject, kind)) = self.struct_test(test) => {
-                    let truthy = match subject {
-                        Subject::Local(var) => if self.truthy_vars.insert(var) {
-                            Some(var)
-                        } else {
-                            None
-                        },
-                        Subject::Slot(_) => None,
-                    };
-                    then.extend([Task::ArmOf(consequent, subject, kind, true), Task::DerivedElse { truthy, subject, kind, other, test }]);
-                }
                 // Records dominating type-predicate outcomes: in `then`, `(pred, v)` holds true; in `other`, it holds false.
                 Node::Intrinsic(Prim::Intrinsic(pred), args)
                     if self.out[args].len() == 1
@@ -300,18 +288,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
 
     /// Checks whether expression `expr` satisfies type predicate `pred`, based on currently known type facts.
     pub(super) fn of_kind(&self, pred: Intrinsic, expr: Id<'d>) -> Option<bool> {
-        // A struct instance satisfies `struct?` and disproves all other disjoint primitive type predicates.
-        if let Some(subject) = self.subject(expr)
-            && self.known(subject).is_some_and(|known| !known.is.is_empty())
-        {
-            return Some(pred == Intrinsic::IsStruct);
-        }
         let Node::Ref(var) = self.out[expr] else { return None };
         if let Some(&known) = self.pred_facts.get(&(pred, var)) {
             return Some(known);
-        }
-        if self.known_structs.contains_key(&var) {
-            return Some(pred == Intrinsic::IsStruct);
         }
         // Deduces predicate outcome from known predicate facts using implications:
         // if `P` implies `Q` and `P` holds, `Q` is true; if `Q` implies `P` and `P` is false, `Q` is false; if `P` and `Q` are disjoint and `P` holds, `Q` is false.
@@ -330,7 +309,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Node::Quote(value) => Some(value.is_true()),
             Node::Ref(var) if self.truthy_vars.contains(&var) => Some(true),
             Node::Ref(var) if self.falsy_vars.contains(&var) => Some(false),
-            Node::Intrinsic(..) if let Some((subject, kind)) = self.struct_test(test) => self.derives(subject, kind),
             Node::Intrinsic(Prim::Intrinsic(pred), args) if pred.is_type_predicate() && let [tested] = self.out[args] => self.of_kind(pred, tested),
             _ => None,
         }

@@ -2,8 +2,7 @@
 //!
 //! `(match e clause ...)` evaluates `e` and runs the first matching clause body (supporting
 //! `[pattern body ...+]`, `[pattern #:when test body ...+]`, and `[pattern (=> id) body ...+]`),
-//! raising an error if none match. Unreachable clauses and capitalized non-variant pattern
-//! variables trigger warnings; enum matches must be exhaustive (see `structs`).
+//! raising an error if none match. An unreachable clause triggers a warning.
 //!
 //! Patterns compile to a sequence of [`Step`]s, which [`Matching::emit`] lowers to `if`/`let`
 //! forms with failure thunks (contified into jumps by the compiler). Adjacent clauses sharing a
@@ -12,12 +11,10 @@
 use std::collections::HashMap;
 
 use ragwort_compiler::front::module::WarningKind;
-use ragwort_common_types::gc::Gc;
-use ragwort_common_core::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_common_core::structs::Structs;
 use ragwort_compiler::front::steps::{self, Step as Next};
 use ragwort_common_types::gc::Value;
 use ragwort_common_types::string::{self, Strings};
+use ragwort_common_types::table::Shape as TableShape;
 use ragwort_common_types::symbol::Symbol;
 
 use crate::expand::{Aux, Expander};
@@ -40,13 +37,11 @@ enum Shape {
     List,
     Vector,
     Length(usize),
-    /// Struct type at this index in `Matcher::structs`.
-    Struct(usize),
-    /// Unit variant instance at this index in `Matcher::units`.
-    Unit(usize),
+    /// A table of the type at this index in `Matcher::types`.
+    Table(usize),
 }
 
-/// Extracted component of a value; `Field(of, index)` is field `index` of `Matcher::structs[of]`.
+/// Extracted component of a value; `Field(of, index)` is field `index` of a table of the type `Matcher::types[of]`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
     Car,
@@ -55,18 +50,12 @@ enum Part {
     Field(usize, usize),
 }
 
-/// Sub-pattern of a struct pattern with its target field indices (multiple if followed by `...`).
+/// Sub-pattern of a table type's pattern with its target field indices (multiple if followed by `...`).
 #[derive(Clone)]
 struct FieldPat {
     pat: Stx,
     fields: Vec<usize>,
     repeats: bool,
-}
-
-/// Struct type referenced by a pattern: syntax expression and GC type descriptor.
-struct Named<'gc> {
-    kind: Stx,
-    key: Value<'gc>,
 }
 
 /// Single step in a compiled pattern, executed in order.
@@ -111,14 +100,13 @@ struct Body {
 /// Hygienic pattern variable key: `(symbol, scope_set)`.
 type Key<'gc> = (Symbol<'gc>, Set);
 
-/// Per-`match` expansion state: temporary counter, memoized part reads, current pattern bindings, and referenced struct/unit types.
+/// Per-`match` expansion state: temporary counter, memoized part reads, current pattern bindings, and the table types that patterns name.
 struct Matcher<'gc> {
     at: Stx,
     temps: u32,
     parts: HashMap<(u32, Part), Temp>,
     seen: Vec<Seen<'gc>>,
-    structs: Vec<Named<'gc>>,
-    units: Vec<Value<'gc>>,
+    types: Vec<TableShape<'gc>>,
     /// The number of the temporary that holds the subject, if the subject is the name of a kind. See `Expander::names_kind`.
     kind_subject: Option<u32>,
 }
@@ -207,88 +195,6 @@ struct Alternatives<'s> {
     fail: Stx,
 }
 
-/// Coverage summary for a clause pattern, used for enum exhaustiveness checking.
-enum Cover<'gc> {
-    /// Matches every value.
-    All,
-    /// Matches `(variant_index, irrefutable)` pairs of the given enum.
-    Variants(Gc<'gc, StructType>, Vec<(usize, bool)>),
-    /// Non-variant pattern; disables strict exhaustiveness checking.
-    Other,
-}
-
-/// Result of classifying one pattern for [`Matching::cover`].
-enum Covering<'gc> {
-    Done(Cover<'gc>),
-    /// Nested `and` (`true`) or `or` (`false`) sub-patterns.
-    Nested(bool, Vec<Stx>),
-}
-
-/// Stack frame for iteratively combining `and`/`or` coverage in [`Matching::cover`].
-struct Combine<'gc> {
-    and: bool,
-    /// Remaining sub-patterns in reverse order.
-    rest: Vec<Stx>,
-    /// Accumulated coverage so far (`None` before the first sub-pattern).
-    found: Option<Cover<'gc>>,
-    /// Number of bound variables before this pattern (restored between `or` branches).
-    seen: usize,
-    /// Whether an `and` contains a refutable sub-pattern that narrows variant coverage.
-    refined: bool,
-}
-
-impl<'gc> Combine<'gc> {
-    /// Incorporates the next sub-pattern's coverage, returning early if the combined result is already determined.
-    fn add(&mut self, cover: Cover<'gc>) -> Option<Cover<'gc>> {
-        let found = self.found.take();
-        match (self.and, cover, found) {
-            (true, Cover::Other, found) => {
-                self.refined = true;
-                self.found = found;
-                None
-            }
-            (false, Cover::Other, _) => Some(Cover::Other),
-            (true, Cover::All, found) => {
-                self.found = found;
-                None
-            }
-            (true, Cover::Variants(kind, variants), None | Some(Cover::All)) => {
-                self.found = Some(Cover::Variants(kind, variants));
-                None
-            }
-            (true, Cover::Variants(..), Some(_)) => Some(Cover::Other),
-            (false, Cover::All, _) => Some(Cover::All),
-            (false, Cover::Variants(kind, variants), None) => {
-                self.found = Some(Cover::Variants(kind, variants));
-                None
-            }
-            (false, Cover::Variants(kind, variants), Some(Cover::Variants(base, mut all))) => {
-                if base != kind {
-                    return Some(Cover::Other);
-                }
-                all.extend(variants);
-                self.found = Some(Cover::Variants(base, all));
-                None
-            }
-            (false, Cover::Variants(..), Some(_)) => Some(Cover::Other),
-        }
-    }
-
-    /// Finalizes the combined coverage (empty `and` matches everything; empty `or` matches nothing).
-    fn finish(self) -> Cover<'gc> {
-        match (self.and, self.found) {
-            (true, Some(Cover::Variants(kind, variants))) if self.refined => Cover::Variants(kind, variants.into_iter().map(|(position, _)| (position, false)).collect()),
-            (_, Some(found)) => found,
-            (true, None) if self.refined => Cover::Other,
-            (true, None) => Cover::All,
-            (false, None) => Cover::Other,
-        }
-    }
-}
-
-/// Minimum distinct enum variants in leading clauses before [`Matching::dispatch`] emits a jump-table `switch`.
-const MIN_VARIANTS: usize = 3;
-
 /// Returns `true` if the clause matches every value unconditionally (making all following clauses unreachable).
 fn matches_all(steps: &[Step], body: &Body) -> bool {
     body.guard.is_none() && body.escape.is_none() && steps.iter().all(|step| matches!(step, Step::Var(..)))
@@ -298,7 +204,7 @@ impl<'gc> Expander<'_, 'gc> {
     /// Expands `match` to `(let ((x expr)) (let ((none (lambda () (error ...)))) clauses))`.
     /// [`Matching::tries`] generates the code of the clauses.
     pub(crate) fn match_form(&mut self, stx: Stx, expr: Stx, clauses: &[Stx]) -> Result<Stx, ExpandError> {
-        let matcher = Matcher { at: stx, temps: 0, parts: HashMap::new(), seen: Vec::new(), structs: Vec::new(), units: Vec::new(), kind_subject: None };
+        let matcher = Matcher { at: stx, temps: 0, parts: HashMap::new(), seen: Vec::new(), types: Vec::new(), kind_subject: None };
         Matching { ex: self, m: matcher, out: Vec::new() }.form(stx, expr, clauses)
     }
 }
@@ -321,239 +227,13 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             covered |= matches_all(&steps, &body);
             parsed.push((steps, body));
         }
-        self.check_variants(stx, &parsed)?;
-        let code = match self.dispatch(target, &parsed, none)? {
-            Some(code) => code,
-            None => {
-                let parsed: Vec<_> = parsed.iter().map(|(steps, body)| (steps.as_slice(), body)).collect();
-                steps::run(self, Code::Tries(parsed, none), Self::code)?
-            }
-        };
+        let parsed: Vec<_> = parsed.iter().map(|(steps, body)| (steps.as_slice(), body)).collect();
+        let code = steps::run(self, Code::Tries(parsed, none), Self::code)?;
         let message = string::from_str(&Strings::new(self.ex.engine.mc), "match: no matching clause for")?.value();
         let message = self.ex.value(message, stx)?;
         let error = self.ex.build(stx, "error", &[&[message, target.stx]])?;
         let code = self.let_thunk(stx, none, error, code)?;
         self.ex.with_temp(stx, target.stx, expr, code)
-    }
-
-    /// Emits a jump-table `(switch (variant-index target 'enum) ... #:else (rest))` when at least
-    /// [`MIN_VARIANTS`] distinct variants of a single enum lead `parsed`, grouping clauses by variant.
-    /// Intervening clauses for other variants are safely skipped because variant tests are pure.
-    fn dispatch(&mut self, target: Temp, parsed: &[(Vec<Step>, Body)], none: Stx) -> Result<Option<Stx>, ExpandError> {
-        let at = self.m.at;
-        let mut base = None;
-        let mut groups: Vec<(usize, Vec<Clause<'_>>)> = Vec::new();
-        let mut grouped = 0;
-        for (steps, body) in parsed {
-            let Some((kind, position)) = self.variant(steps, target) else { break };
-            if base.is_some_and(|base| base != kind) {
-                break;
-            }
-            base = Some(kind);
-            // Variant check is already performed by the switch.
-            let clause = (&steps[1..], body);
-            match groups.iter_mut().find(|(seen, _)| *seen == position) {
-                Some((_, clauses)) => clauses.push(clause),
-                None => groups.push((position, vec![clause])),
-            }
-            grouped += 1;
-        }
-        let Some(base) = base else { return Ok(None) };
-        if groups.len() < MIN_VARIANTS {
-            return Ok(None);
-        }
-        let mut rest = Vec::new();
-        for (steps, body) in &parsed[grouped..] {
-            rest.push((steps.as_slice(), body));
-        }
-        let fail = if rest.is_empty() {
-            none
-        } else {
-            self.temp()?.stx
-        };
-        let failed = self.ex.list(&[fail], at)?;
-        let count = groups.iter().map(|&(position, _)| position + 1).max().unwrap_or(0);
-        let mut arms = vec![failed; count];
-        for (position, clauses) in groups {
-            arms[position] = steps::run(self, Code::Tries(clauses, fail), Self::code)?;
-        }
-        let kind = self.ex.value(Value::object(self.ex.engine.mc, base), at)?;
-        let kind = self.ex.quoted(kind, at)?;
-        let index = self.ex.build(at, "variant-index", &[&[target.stx, kind]])?;
-        let mut code = self.ex.switch(at, index, &arms, Some(failed))?;
-        if !rest.is_empty() {
-            let rest = steps::run(self, Code::Tries(rest, none), Self::code)?;
-            code = self.let_thunk(at, fail, rest, code)?;
-        }
-        Ok(Some(code))
-    }
-
-    /// Returns `(enum_type, variant_index)` if `steps` begins with a variant check on `target`.
-    fn variant(&self, steps: &[Step], target: Temp) -> Option<(Gc<'gc, StructType>, usize)> {
-        let mc = self.ex.engine.mc;
-        let kind = match *steps.first()? {
-            Step::Is(Shape::Struct(of), temp) if temp.n == target.n => self.m.structs[of].key.downcast::<StructType>(mc)?,
-            Step::Is(Shape::Unit(of), temp) if temp.n == target.n => self.m.units[of].downcast::<Struct>(mc)?.kind(mc)?,
-            _ => return None,
-        };
-        Structs(mc).variant_of(kind)
-    }
-
-    /// Checks enum exhaustiveness for `match` form `stx`, failing with [`ExpandErrorKind::MissingVariant`]
-    /// when a pure single-enum match omits any variant (guarded/escaped clauses and refutable sub-patterns
-    /// do not count as covering a variant). Mixed or multi-enum matches emit [`WarningKind::UncheckedMatch`] instead.
-    fn check_variants(&mut self, stx: Stx, parsed: &[(Vec<Step>, Body)]) -> Result<(), ExpandError> {
-        let mut enums: Vec<(Gc<'gc, StructType>, Vec<usize>)> = Vec::new();
-        let mut unchecked = false;
-        for (_, body) in parsed {
-            let pattern = self.ex.proper(body.clause)?[0];
-            let guarded = body.guard.is_some() || body.escape.is_some();
-            let (kind, variants) = match self.cover(pattern)? {
-                Cover::All if guarded => continue,
-                Cover::All => return Ok(()),
-                Cover::Other => {
-                    unchecked = true;
-                    continue;
-                }
-                Cover::Variants(kind, variants) => (kind, variants),
-            };
-            let at = match enums.iter().position(|&(seen, _)| seen == kind) {
-                Some(at) => at,
-                None => {
-                    enums.push((kind, Vec::new()));
-                    enums.len() - 1
-                }
-            };
-            if enums.len() > 1 {
-                unchecked = true;
-            }
-            for (position, whole) in variants {
-                if whole && !guarded {
-                    enums[at].1.push(position);
-                }
-            }
-        }
-        let mc = self.ex.engine.mc;
-        let mut missing = Vec::new();
-        for (base, covered) in &enums {
-            for (position, variant) in Structs(mc).variants(*base).into_iter().enumerate() {
-                if !covered.contains(&position) {
-                    let name = Symbol::of(variant.name(mc)).map(|name| string::to_string(&Strings::new(mc), name.name(mc)));
-                    missing.push(format!("`{}`", name.unwrap_or_default()));
-                }
-            }
-        }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        if unchecked {
-            self.ex.engine.warn(WarningKind::UncheckedMatch, stx);
-            return Ok(());
-        }
-        Err(self.ex.error(ExpandErrorKind::MissingVariant { missing: missing.join(", ").into() }, stx))
-    }
-
-    /// Computes coverage of `pattern` iteratively via [`Combine`] frames (see [`Matching::check_variants`]).
-    fn cover(&mut self, pattern: Stx) -> Result<Cover<'gc>, ExpandError> {
-        let mut frames: Vec<Combine<'gc>> = Vec::new();
-        let mut seen = Vec::new();
-        let mut next = pattern;
-        loop {
-            let mut found = match self.cover_one(next, &mut seen)? {
-                Covering::Done(cover) => cover,
-                Covering::Nested(and, mut patterns) => {
-                    patterns.reverse();
-                    let first = patterns.pop();
-                    let frame = Combine { and, rest: patterns, found: None, seen: seen.len(), refined: false };
-                    match first {
-                        Some(first) => {
-                            frames.push(frame);
-                            next = first;
-                            continue;
-                        }
-                        None => frame.finish(),
-                    }
-                }
-            };
-            loop {
-                let Some(frame) = frames.last_mut() else { return Ok(found) };
-                if let Some(done) = frame.add(found) {
-                    frames.pop();
-                    found = done;
-                    continue;
-                }
-                if let Some(pattern) = frame.rest.pop() {
-                    if !frame.and {
-                        seen.truncate(frame.seen);
-                    }
-                    next = pattern;
-                    break;
-                }
-                found = frames.pop().expect("a frame").finish();
-            }
-        }
-    }
-
-    /// Classifies a single `pattern` node for [`Matching::cover`], tracking bound variables in `seen`.
-    fn cover_one(&mut self, pattern: Stx, seen: &mut Vec<Key<'gc>>) -> Result<Covering<'gc>, ExpandError> {
-        let mc = self.ex.engine.mc;
-        let items = match self.ex.engine.tree.view(pattern)? {
-            View::Id if self.ex.is_aux(pattern, Aux::Underscore)? => return Ok(Covering::Done(Cover::All)),
-            View::Id => {
-                let Some(unit) = self.ex.unit_variant(pattern)? else {
-                    let fresh = self.irrefutable(pattern, seen)?;
-                    return Ok(Covering::Done(if fresh { Cover::All } else { Cover::Other }));
-                };
-                let kind = unit.downcast::<Struct>(mc).and_then(|made| made.kind(mc));
-                let Some((base, position)) = kind.and_then(|kind| Structs(mc).variant_of(kind)) else { return Ok(Covering::Done(Cover::Other)) };
-                return Ok(Covering::Done(Cover::Variants(base, vec![(position, true)])));
-            }
-            View::List(items, None) if !items.is_empty() => items,
-            _ => return Ok(Covering::Done(Cover::Other)),
-        };
-        let args = &items[1..];
-        match self.ex.text(items[0]).as_deref() {
-            Some("var") => {
-                let fresh = self.irrefutable(pattern, seen)?;
-                return Ok(Covering::Done(if fresh { Cover::All } else { Cover::Other }));
-            }
-            Some("and") => return Ok(Covering::Nested(true, args.to_vec())),
-            Some("or") => return Ok(Covering::Nested(false, args.to_vec())),
-            _ => {}
-        }
-        let Some(info) = self.ex.struct_info(items[0])? else { return Ok(Covering::Done(Cover::Other)) };
-        let Some(kind) = info.kind.downcast::<StructType>(mc) else { return Ok(Covering::Done(Cover::Other)) };
-        // `(Shape)` names the enum itself, and matches each of its variants.
-        let count = Structs(mc).variants(kind).len();
-        if count > 0 {
-            return Ok(Covering::Done(Cover::Variants(kind, (0..count).map(|position| (position, true)).collect())));
-        }
-        let Some((base, position)) = Structs(mc).variant_of(kind) else { return Ok(Covering::Done(Cover::Other)) };
-        let mut whole = true;
-        for &arg in args {
-            whole &= self.irrefutable(arg, seen)?;
-        }
-        Ok(Covering::Done(Cover::Variants(base, vec![(position, whole)])))
-    }
-
-    /// Returns `true` if `pattern` matches every value (`_`, `...`, or a fresh variable / `(var id)`), recording new variables in `seen`.
-    fn irrefutable(&mut self, pattern: Stx, seen: &mut Vec<Key<'gc>>) -> Result<bool, ExpandError> {
-        let id = match self.ex.engine.tree.view(pattern)? {
-            View::Id if self.ex.is_aux(pattern, Aux::Underscore)? || self.ex.is_aux(pattern, Aux::Ellipsis)? => return Ok(true),
-            View::Id if self.ex.unit_variant(pattern)?.is_some() => return Ok(false),
-            View::Id => pattern,
-            View::List(items, None) => match *items {
-                [head, id] if self.ex.text(head).as_deref() == Some("var") && self.ex.is_id(id) => id,
-                _ => return Ok(false),
-            },
-            _ => return Ok(false),
-        };
-        let key = (self.ex.engine.tree.symbol(id).expect("an identifier"), self.ex.engine.tree.scopes_of(id)?);
-        if seen.contains(&key) {
-            return Ok(false);
-        }
-        seen.push(key);
-        Ok(true)
     }
 
     /// Builds `(let ((name (lambda () body))) code)`.
@@ -656,14 +336,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                 let len = self.ex.build(at, "vector-length", &[&[target.stx]])?;
                 self.ex.build(at, "eqv?", &[&[len, count]])?
             }
-            Shape::Struct(of) => {
-                let kind = self.m.structs[of].kind;
-                self.ex.build(at, "struct-derived-from?", &[&[target.stx, kind]])?
-            }
-            Shape::Unit(of) => {
-                let unit = self.ex.value(self.m.units[of], at)?;
-                let quoted = self.ex.quoted(unit, at)?;
-                self.ex.build(at, "eq?", &[&[target.stx, quoted]])?
+            Shape::Table(of) => {
+                let kind = self.ex.quoted_value(self.m.types[of].value(self.ex.engine.mc), at)?;
+                self.ex.build(at, "table-of-type?", &[&[target.stx, kind]])?
             }
         })
     }
@@ -763,18 +438,6 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             View::Id if self.ex.is_aux(pattern, Aux::Underscore)? => return Ok(Next::Done(())),
             View::Id if self.ex.is_aux(pattern, Aux::Ellipsis)? => return Err(self.ex.error(ExpandErrorKind::BadSyntax, pattern)),
             View::Id => {
-                if let Some(unit) = self.ex.unit_variant(pattern)? {
-                    let known = self.m.units.iter().position(|&seen| seen == unit);
-                    let of = match known {
-                        Some(of) => of,
-                        None => {
-                            self.m.units.push(unit);
-                            self.m.units.len() - 1
-                        }
-                    };
-                    self.push(Step::Is(Shape::Unit(of), target));
-                    return Ok(Next::Done(()));
-                }
                 self.named(target, pattern)?;
                 return Ok(Next::Done(()));
             }
@@ -850,21 +513,17 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             ("==", &[expected]) => Step::Test(self.ex.build(pattern, "equal?", &[&[expected, target.stx]])?),
             ("==", &[expected, same]) => Step::Test(self.ex.list(&[same, expected, target.stx], pattern)?),
             _ => {
-                let Some(info) = self.ex.struct_info(items[0])? else { return Err(self.ex.error(ExpandErrorKind::BadSyntax, pattern)) };
-                // The sub-patterns stand for the fields that the module sees. Private fields of other modules' types are skipped.
-                let visible = self.ex.visible_fields(&info)?;
-                let pats = self.field_pats(pattern, args, &visible)?;
-                let key = info.kind;
-                let known = self.m.structs.iter().position(|named| named.key == key);
+                let Some(kind) = self.ex.table_type(items[0])? else { return Err(self.ex.error(ExpandErrorKind::BadSyntax, pattern)) };
+                let pats = self.field_pats(pattern, args, kind.len(self.ex.engine.mc))?;
+                let known = self.m.types.iter().position(|&named| named == kind);
                 let of = match known {
                     Some(of) => of,
                     None => {
-                        let kind = self.ex.struct_type(&info, pattern)?;
-                        self.m.structs.push(Named { kind, key });
-                        self.m.structs.len() - 1
+                        self.m.types.push(kind);
+                        self.m.types.len() - 1
                     }
                 };
-                self.push(Step::Is(Shape::Struct(of), target));
+                self.push(Step::Is(Shape::Table(of), target));
                 return self.field_pattern(target, of, pats, 0);
             }
         };
@@ -878,8 +537,8 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         Ok(Next::then((target, pat), move |this: &mut Self, ()| this.each_pattern(target, pats, i + 1)))
     }
 
-    /// Assigns visible `fields` to struct sub-patterns `pats` (at most one may be followed by `...`).
-    fn field_pats(&mut self, pattern: Stx, pats: &[Stx], fields: &[usize]) -> Result<Vec<FieldPat>, ExpandError> {
+    /// Assigns the fields of a type with `count` fields to the sub-patterns `pats` (at most one may be followed by `...`).
+    fn field_pats(&mut self, pattern: Stx, pats: &[Stx], fields: usize) -> Result<Vec<FieldPat>, ExpandError> {
         const BAD: ExpandErrorKind = ExpandErrorKind::BadSyntax;
         let mut dots = None;
         for (i, &pat) in pats.iter().enumerate() {
@@ -895,7 +554,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         } else {
             0
         };
-        let spare = match fields.len().checked_sub(single) {
+        let spare = match fields.checked_sub(single) {
             Some(spare) if spare == 0 || dots.is_some() => spare,
             _ => return Err(self.ex.error(BAD, pattern)),
         };
@@ -911,20 +570,20 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
             } else {
                 1
             };
-            out.push(FieldPat { pat, fields: fields[first..first + count].to_vec(), repeats });
+            out.push(FieldPat { pat, fields: (first..first + count).collect(), repeats });
             first += count;
         }
         Ok(out)
     }
 
-    /// Emits a read of field `index` of struct `target` (`m.structs[of]`) and returns its temporary.
+    /// Emits a read of field `index` of the table `target`, of type `m.types[of]`, and returns its temporary.
     fn field(&mut self, target: Temp, of: usize, index: usize) -> Result<Temp, ExpandError> {
         let field = self.part(target, Part::Field(of, index))?;
         self.push(Step::Get(field, Part::Field(of, index), target));
         Ok(field)
     }
 
-    /// Matches struct `target` (`m.structs[of]`) against `pats[i..]`; `_ ...` skips field reads.
+    /// Matches the table `target`, of type `m.types[of]`, against `pats[i..]`; `_ ...` skips field reads.
     fn field_pattern(&mut self, target: Temp, of: usize, pats: Vec<FieldPat>, i: usize) -> Result<Pat<'e, 'a, 'gc>, ExpandError> {
         let Some(FieldPat { pat, fields, repeats }) = pats.get(i).cloned() else { return Ok(Next::Done(())) };
         if !repeats {
@@ -941,7 +600,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         let all = self.temp()?;
         let list = self.ex.build(pat, "list", &[&values])?;
         self.push(Step::Bind(all, list));
-        if self.ex.is_id(pat) && self.ex.unit_variant(pat)?.is_none() {
+        if self.ex.is_id(pat) {
             self.not_bound(pat)?;
             self.named(all, pat)?;
             return self.field_pattern(target, of, pats, i + 1);
@@ -1028,12 +687,9 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
         })
     }
 
-    /// Binds pattern variable `id` (or tests `equal?` if already bound), warning on fresh capitalized names that may be misspelled unit variants.
+    /// Binds pattern variable `id`, or tests `equal?` if it is already bound.
     fn named(&mut self, target: Temp, id: Stx) -> Result<(), ExpandError> {
-        let fresh = self.variable(target, id)?;
-        if fresh && self.ex.text(id).is_some_and(|name| name.starts_with(char::is_uppercase)) {
-            self.ex.engine.warn(WarningKind::CapitalizedVariable, id);
-        }
+        self.variable(target, id)?;
         Ok(())
     }
 
@@ -1076,7 +732,7 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                 return Err(self.ex.error(ExpandErrorKind::Unsupported, next));
             }
             // An identifier followed by `...` matches each element of any list. So the identifier is bound to the list itself.
-            if self.ex.is_id(item) && self.ex.unit_variant(item)?.is_none() {
+            if self.ex.is_id(item) {
                 self.push(Step::Is(Shape::List, at));
                 if !self.ex.is_aux(item, Aux::Underscore)? {
                     self.not_bound(item)?;
@@ -1112,10 +768,10 @@ impl<'e, 'a, 'gc> Matching<'e, 'a, 'gc> {
                         self.ex.build(at, "vector-ref", &[&[target.stx, index]])?
                     }
                     Part::Field(of, index) => {
-                        let kind = self.m.structs[of].kind;
-                        let index = self.ex.value(Value::fixnum(index as i64).ok_or_else(|| self.ex.error(ExpandErrorKind::BadSyntax, at))?, at)?;
-                        let get = self.ex.internal("struct-ref", at)?;
-                        self.ex.list(&[get, target.stx, kind, index], at)?
+                        let mc = self.ex.engine.mc;
+                        let key = self.m.types[of].key(mc, index).unwrap_or(Value::BROKEN);
+                        let key = self.ex.quoted_value(key, at)?;
+                        self.ex.build(at, "table-ref", &[&[target.stx, key]])?
                     }
                 };
                 Next::then(rest, move |this: &mut Self, rest| Ok(Next::Done(this.ex.with_temp(at, temp.stx, value, rest)?)))

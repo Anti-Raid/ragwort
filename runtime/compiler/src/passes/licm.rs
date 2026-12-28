@@ -10,8 +10,7 @@
 //! - a constant, or a load of a captured variable;
 //! - a call of a [stable](Intrinsic::is_stable) intrinsic that cannot fault, such as `null?`.
 //!
-//! A stable intrinsic that can fault, such as `vector-length`, moves only from the header. So does a read of an immutable struct
-//! field: it does not check the type, and a test in the loop may be what made it safe. The header runs in every round, including the
+//! A stable intrinsic that can fault, such as `vector-length`, moves only from the header. The header runs in every round, including the
 //! first. Such an instruction moves only if nothing that stays before it in the header can fault or write. So if it faults before the
 //! loop, it would have faulted at the same point of the first round.
 //!
@@ -19,8 +18,6 @@
 //! variable during the pause.
 //!
 //! A value that moves is kept in a register for the whole loop. So at most [`MOST`] instructions leave one loop.
-
-use ragwort_common_intrinsics::Intrinsic;
 
 use crate::passes::l5::{End, Flow, Function, Inst};
 use crate::passes::Prim;
@@ -155,7 +152,6 @@ impl Inst<'_, '_> {
     fn is_movable(&self, first: bool) -> bool {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => true,
-            Inst::Prim { prim: Prim::Intrinsic(Intrinsic::StructFixedField), spread: false, .. } => first,
             // An internal intrinsic can rely on a test that the compiler made before it, so it runs only where it was.
             Inst::Prim { prim: prim @ (Prim::Intrinsic(_) | Prim::Machine(_)), spread: false, .. } if prim.is_stable() => (prim.is_discardable() && !prim.is_compiler_only()) || first,
             _ => false,

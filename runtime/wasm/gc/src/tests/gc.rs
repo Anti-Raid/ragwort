@@ -281,37 +281,24 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
 }
 
 #[test]
-fn structs_control_objects_externals_tags_and_extended_ops() {
+fn typed_tables_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(gch_init(4 << 20, 6), OK);
 
     let f_val = Value::FALSE.to_bits();
     let null_val = Value::NULL.to_bits();
 
-    // Structs & subtypes: the VM's struct types. Field flag 1 is mutable; type flag 2 is sealed.
-    let parent_ty = make_struct_type(sym("parent"), f_val, list(&[sym("a"), sym("b")]), list(&[fix(0), fix(1)]), fix(0));
-    assert_ne!(parent_ty, ERROR_SENTINEL);
-    let meta = gch_make_table();
-    assert_eq!(struct_set_meta(parent_ty, meta), OK);
-
-    let child_ty = make_struct_type(sym("child"), parent_ty, list(&[sym("c")]), list(&[fix(1)]), fix(2));
-    assert_ne!(child_ty, ERROR_SENTINEL);
-    assert_eq!(struct_meta(child_ty), meta);
-    // Cannot subtype a sealed struct
-    assert_eq!(make_struct_type(sym("grandchild"), child_ty, null_val, null_val, fix(0)), ERROR_SENTINEL);
-    assert_eq!(crate::last_error(), ERR_TYPE as u32);
-
-    let inst = make_struct(child_ty, &[fix(10), fix(20), fix(30)]);
+    // Table types
+    let (first, second) = (sym("a"), sym("b"));
+    let kind = make_table_type(sym("kind"), list(&[first, second]), list(&[second]));
+    let other = make_table_type(sym("kind"), list(&[first, second]), list(&[second]));
+    let inst = make_typed_table(kind, &[fix(10), fix(20)]);
     assert_ne!(inst, ERROR_SENTINEL);
-    assert!(struct_is(inst, child_ty));
-    assert!(struct_is(inst, parent_ty));
-    assert_eq!(struct_type(inst), child_ty);
-    assert_eq!(struct_ref(inst, 0), fix(10));
-    assert_eq!(struct_set(inst, 0, fix(99)), -ERR_IMMUTABLE);
-    assert_eq!(struct_set(inst, 1, fix(21)), OK);
-    assert_eq!(struct_set(inst, 2, fix(31)), OK);
-    assert_eq!(struct_ref(inst, 1), fix(21));
-    assert_eq!(struct_ref(inst, 2), fix(31));
-    assert!(is_object::<objects::Struct>(inst));
+    assert!(is_of_type(inst, kind));
+    assert!(!is_of_type(inst, other));
+    assert_eq!(gch_table_get(inst, first), fix(10));
+    assert_eq!(gch_table_set(inst, first, fix(99)), -ERR_IMMUTABLE);
+    assert_eq!(gch_table_set(inst, second, fix(21)), OK);
+    assert_eq!(gch_table_get(inst, second), fix(21));
     set_root(0, inst);
 
     // Control objects: Winder, Coroutine, Error
@@ -390,12 +377,12 @@ fn structs_control_objects_externals_tags_and_extended_ops() {
     assert_eq!(as_flonum(inexact), Some(5.0));
     assert_eq!(num_exact(inexact), fix(5));
 
-    // Collect and verify rooted struct, winder->struct, and external survive
+    // Collect and verify rooted table, winder->table, and external survive
     assert_eq!(gch_collect(), OK);
 
     let holder2 = root(1);
     let (inst2, _, _) = winder_parts(holder2);
-    assert_eq!(struct_ref(inst2, 1), fix(21));
+    assert_eq!(gch_table_get(inst2, sym("b")), fix(21));
     let ext2 = root(2);
     assert_eq!(external_parts(ext2), (42, 0x9abc_def0));
 
@@ -450,23 +437,6 @@ fn a_copy_to_the_scratch_buffer_spends_work_for_each_byte() {
 }
 
 #[test]
-fn struct_types_take_more_than_64_fields() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
-    let no = Value::FALSE.to_bits();
-    let mut names = Vec::new();
-    let mut flags = Vec::new();
-    for index in 0..70 {
-        names.push(sym(&format!("f{index}")));
-        flags.push(fix(i64::from(index == 69)));
-    }
-    let ty = make_struct_type(sym("wide"), no, list(&names), list(&flags), fix(0));
-    let instance = make_struct(ty, &[no; 70]);
-    assert_eq!(struct_set(instance, 68, fix(5)), -ERR_IMMUTABLE);
-    assert_eq!(struct_set(instance, 69, fix(5)), OK);
-    assert_eq!(struct_ref(instance, 69), fix(5));
-    gch_reset();
-}
-#[test]
 fn long_operations_spend_the_shared_allowance() {
     assert_eq!(gch_init(4 << 20, 1), OK);
     assert_ne!(gc_work_addr(), 0);
@@ -475,23 +445,6 @@ fn long_operations_spend_the_shared_allowance() {
     assert_eq!(gch_work_left(), 40);
     assert_eq!(make_vector(60, fix(0)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_OUT_OF_WORK as u32);
-    gch_reset();
-}
-
-#[test]
-fn structs_compare_by_fields_unless_their_type_is_an_identity_type() {
-    assert_eq!(gch_init(4 << 20, 1), OK);
-    let no = Value::FALSE.to_bits();
-    let one = list(&[sym("x")]);
-    let plain = make_struct_type(sym("plain"), no, one, list(&[fix(0)]), fix(0));
-    // Type flag 1 is identity.
-    let identity = make_struct_type(sym("identity"), no, one, list(&[fix(0)]), fix(1));
-    let below_identity = make_struct_type(sym("below"), identity, Value::NULL.to_bits(), Value::NULL.to_bits(), fix(0));
-    for (ty, expected) in [(plain, 1), (identity, 0), (below_identity, 0)] {
-        let first = make_struct(ty, &[fix(7)]);
-        let second = make_struct(ty, &[fix(7)]);
-        assert_eq!(equal(first, second), expected);
-    }
     gch_reset();
 }
 
@@ -845,17 +798,15 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
     churn(made);
     assert!(is_numbered(gcc_box_get(made), 80), "make_box");
 
-    let parent = hold(1, make_struct_type(hold(2, sym("parent")), no, hold(3, list(&[sym("a")])), hold(4, list(&[fix(1)])), fix(0)));
     let names = hold(2, list(&[hold(3, sym("b")), hold(4, sym("c"))]));
-    let (flags, name) = (hold(3, list(&[fix(1), fix(1)])), hold(4, sym("child")));
-    let made = hold(1, make_struct_type(name, parent, names, flags, fix(0)));
+    let made = hold(1, make_table_type(hold(3, sym("kind")), names, names));
     let field = hold(2, numbered(90));
     let_go();
     watch(&[made, field]);
-    let made = make_struct(made, &[fix(3), fix(4), field]);
-    survived("make_struct");
+    let made = make_typed_table(made, &[fix(4), field]);
+    survived("make_typed_table");
     churn(made);
-    assert!(is_numbered(struct_ref(made, 2), 90), "make_struct");
+    assert!(is_numbered(gch_table_get(made, sym("c")), 90), "make_typed_table");
 
     let (before, after, parent) = (hold(1, numbered(100)), hold(2, numbered(110)), hold(3, gcc_make_winder(fix(1), fix(2), no)));
     let_go();

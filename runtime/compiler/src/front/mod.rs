@@ -17,7 +17,7 @@ pub mod module;
 mod params;
 mod request;
 pub mod steps;
-pub mod structs;
+pub mod table_types;
 pub(crate) mod template;
 
 use std::fmt;
@@ -603,7 +603,6 @@ impl fmt::Display for CompileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Import(module::Unusable::Uninitialized) => write!(formatter, "imported binding not yet initialized"),
-            Self::Import(module::Unusable::MatchOnly) => write!(formatter, "struct constructor not provided by module"),
             Self::HostName(name) => write!(formatter, "host call {name} has the name of another host call"),
             Self::Unbound(var) => write!(formatter, "unbound variable {}", var.0),
             Self::Rebound(var) => write!(formatter, "variable {} bound more than once", var.0),
@@ -646,7 +645,7 @@ pub struct Lowered<'id, 'gc> {
 pub struct Compiled<'gc> {
     /// Zero-argument thunk that executes the form.
     pub thunk: Value<'gc>,
-    /// The templates of the procedures that the form stores in the variables of [`Unit::templates`](module::Unit::templates).
+    /// The template of the procedure that the form stores in the variable [`Unit::template`](module::Unit::template), if it has one.
     pub templates: Vec<Made>,
 }
 
@@ -686,7 +685,7 @@ pub fn compile<'gc>(mc: &Mutation<'gc>, module: Option<Gc<'gc, Module>>, core: &
 
 /// Lowers and compiles `core` with `compiler` and optional module context `unit`.
 ///
-/// With `unit`, resolves module bindings and struct calls, and returns any inline
+/// With `unit`, resolves module bindings and calls of the procedures of table types, and returns any inline
 /// template for a defined procedure.
 pub(crate) fn compile_in<'gc>(
     mc: &Mutation<'gc>,

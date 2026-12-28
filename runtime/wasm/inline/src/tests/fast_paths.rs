@@ -11,7 +11,7 @@ use wasm_encoder::{
     CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, MemorySection,
     MemoryType, Module,
 };
-use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Store, TypedFunc, Val, WasmParams, WasmResults};
+use wasmtime::{Caller, Engine, Func, Instance, Linker, Memory, Store, TypedFunc, WasmParams, WasmResults};
 
 const ERROR_SENTINEL: u64 = 1;
 const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/ragwort_wasm_gc.wasm");
@@ -35,8 +35,8 @@ enum Probe {
     MakeVector,
     MakeVectorEmpty,
     MakeVectorWide,
-    /// Makes a struct of two fields.
-    MakeStruct,
+    /// Makes a table of a type with two keys.
+    MakeTyped,
     /// Reads of the first and third upvalue of a closure.
     ClosureFirst,
     ClosureThird,
@@ -71,7 +71,7 @@ impl Probe {
         Probe::MakeVector,
         Probe::MakeVectorEmpty,
         Probe::MakeVectorWide,
-        Probe::MakeStruct,
+        Probe::MakeTyped,
         Probe::ClosureFirst,
         Probe::ClosureThird,
         Probe::CallCar,
@@ -103,7 +103,7 @@ impl Probe {
             Probe::MakeVector => "make_vector",
             Probe::MakeVectorEmpty => "make_vector_empty",
             Probe::MakeVectorWide => "make_vector_wide",
-            Probe::MakeStruct => "make_struct",
+            Probe::MakeTyped => "make_typed",
             Probe::ClosureFirst => "closure_first",
             Probe::ClosureThird => "closure_third",
             Probe::CallCar => "call_car",
@@ -128,7 +128,7 @@ impl Probe {
             | Probe::CallQuotient
             | Probe::TableRef
             | Probe::TableRefOther => &[ValType::I64, ValType::I64],
-            Probe::MakeWinder | Probe::CallVectorSet | Probe::MakeVector | Probe::MakeStruct => &[ValType::I64, ValType::I64, ValType::I64],
+            Probe::MakeWinder | Probe::CallVectorSet | Probe::MakeVector | Probe::MakeTyped => &[ValType::I64, ValType::I64, ValType::I64],
             Probe::VectorSet => &[ValType::I64, ValType::I32, ValType::I64],
             _ => &[ValType::I64],
         }
@@ -193,7 +193,7 @@ impl Probe {
             Probe::MakeVector => paths.make_vector(code, import_of("vector"), &[0, 1, 2], &[], None),
             Probe::MakeVectorEmpty => paths.make_vector(code, import_of("vector"), &[], &[], None),
             Probe::MakeVectorWide => paths.make_vector(code, import_of("vector"), &[0; MAX_INLINE_ITEMS + 1], &[], None),
-            Probe::MakeStruct => paths.make_struct(code, import_of("make-struct"), &[0, 1, 2], &[], None),
+            Probe::MakeTyped => paths.make_shaped_table(code, import_of("make-typed-table"), &[0, 1, 2], &[], None),
             Probe::ClosureFirst => paths.closure_item(code, 0, 0),
             Probe::ClosureThird => paths.closure_item(code, 0, 2),
             Probe::TableRef => paths.table_ref_hinted(code, 0, 1, CELLS, 0, 3, &[], tables),
@@ -204,7 +204,7 @@ impl Probe {
 }
 
 /// The intrinsics that the probe module imports, after the imports of [`Import`].
-const PROBE_INTRINSICS: [&str; 9] = ["car", "string-append", "list-tail", "vector-set!", "quotient", "length", "list?", "vector", "make-struct"];
+const PROBE_INTRINSICS: [&str; 9] = ["car", "string-append", "list-tail", "vector-set!", "quotient", "length", "list?", "vector", "make-typed-table"];
 
 /// Returns the function of the probe module's import of the intrinsic `name`.
 fn import_of(name: &str) -> u32 {
@@ -344,13 +344,9 @@ fn probe_module(sharing: bool) -> Vec<u8> {
 }
 
 /// The helpers that the test module exports, whose parameters are all values.
-const EXPORTED_HELPERS: [(Helper, &str); 12] = [
+const EXPORTED_HELPERS: [(Helper, &str); 8] = [
     (Helper::TableRead, "table_read"),
-    (Helper::DotRead, "dot_read"),
-    (Helper::DotWrite, "dot_write"),
-    (Helper::StructRef, "struct_ref"),
-    (Helper::StructField, "struct_field"),
-    (Helper::StructSet, "struct_set"),
+    (Helper::TableOfType, "table_of_type"),
     (Helper::KeyedRead, "keyed_read"),
     (Helper::KeyedWrite, "keyed_write"),
     (Helper::TableLength, "table_length"),
@@ -373,8 +369,6 @@ thread_local! {
     static STACK_WINDOW: std::cell::Cell<Option<(Memory, usize)>> = const { std::cell::Cell::new(None) };
     /// The two words below `sp` at the last of those calls.
     static HINTED_KEPT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
-    /// The struct types that [`link_program`] found.
-    static STRUCT_TYPES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Stands for the runtime's `gc_table_get_hinted` in the probe module's imports, and counts its calls.
@@ -392,34 +386,6 @@ fn counted_table_get_hinted(mut caller: Caller<'_, ()>, table: i64, key: i64, ce
     let function = TABLE_GET_HINTED.get().expect("the runtime is linked");
     let typed = function.typed::<(i64, i64, i32), i64>(&caller).expect("the export's type");
     typed.call(&mut caller, (table, key, cell)).expect("gc_table_get_hinted")
-}
-
-/// Stands for the host function that links a compiled form, and notes the struct types among the form's constants. The form does
-/// not run, so any table slot does for its body.
-fn link_program(mut caller: Caller<'_, ()>, program: i64, module: i64) -> i32 {
-    let mut call = |name: &str, args: &[Val], result: Val| -> Val {
-        let function = caller.get_export(name).and_then(Extern::into_func).expect(name);
-        let mut results = [result];
-        function.call(&mut caller, args, &mut results).expect(name);
-        results[0]
-    };
-    let constants = call("gch_program", &[Val::I64(program), Val::I64(module)], Val::I64(0));
-    let heap = call("gc_heap_base", &[], Val::I32(0)).unwrap_i32() as u64;
-    let memory = caller.get_export("memory").and_then(Extern::into_memory).expect("the memory");
-    let vector = (heap + 8 * (constants.unwrap_i64() as u64 >> INDEX_SHIFT & INDEX_MASK)) as usize;
-    let mut word = [0; 8];
-    memory.read(&caller, vector, &mut word).expect("the header");
-    for index in 0..(u64::from_le_bytes(word) >> LENGTH_SHIFT) as usize {
-        memory.read(&caller, vector + VECTOR.items_offset() as usize + 8 * index, &mut word).expect("the item");
-        let constant = u64::from_le_bytes(word);
-        let is_type = constant & (TAG_MASK | TYPE_MASK << TYPE_SHIFT) == STRUCT_TYPE.reference_bits();
-        STRUCT_TYPES.with_borrow_mut(|types| {
-            if is_type && !types.contains(&constant) {
-                types.push(constant);
-            }
-        });
-    }
-    0
 }
 
 /// The runtime asset and the probe module, linked in one store, with a fresh arena.
@@ -444,7 +410,7 @@ impl Linked {
         let probe_module = wasmtime::Module::new(&engine, probe_module(sharing)).expect("the probe module is valid");
         let mut store = Store::new(&engine, ());
         let mut linker = Linker::new(&engine);
-        linker.func_wrap("ragwort", "host_link", link_program).expect("the import is defined");
+        linker.func_wrap("ragwort", "host_link", |_program: i64, _module: i64| -> i32 { 0 }).expect("the import is defined");
         linker.func_wrap("ragwort", "host_call", |_index: i32, _base: i32, _count: i32| -> i32 { -1 }).expect("the import is defined");
         let runtime = linker.instantiate(&mut store, &runtime_module).expect("the runtime instantiates");
         linker.instance(&mut store, "gc", runtime).expect("the runtime links");
@@ -552,36 +518,37 @@ impl Linked {
         (func, arity, self.object_word(closure, 0) >> LENGTH_SHIFT)
     }
 
-    /// Returns the types of the `struct` forms in `source`, in order, and keeps them in root 3. The load may move or free objects,
-    /// so a test makes its struct types before its other values.
-    fn struct_types<const COUNT: usize>(&mut self, source: &str) -> [u64; COUNT] {
-        STRUCT_TYPES.take();
-        let (name, source) = (self.string("structs"), self.string(source));
-        let none = Value::FALSE.to_bits() as i64;
-        let loaded = self.runtime_value::<(i64, i64, i64, i64)>("gch_load_module", (name as i64, source as i64, none, none));
-        assert_ne!(loaded as u64, ERROR_SENTINEL, "gch_load_module: {}", self.last_error());
-        assert_eq!(self.runtime_value::<i64>("gcc_car", loaded) as u64, Value::TRUE.to_bits(), "the source loads");
-        let types = STRUCT_TYPES.take();
-        let held = self.list(&types);
-        self.set_root(3, held);
-        types.try_into().expect("a type for each form")
+    /// Returns a new type of tables with the keys `fields`, of which `mutable` can change.
+    fn table_type(&mut self, fields: &[&str], mutable: &[&str]) -> u64 {
+        let mut lists = Vec::new();
+        for names in [fields, mutable] {
+            let mut symbols = Vec::new();
+            for name in names {
+                symbols.push(self.symbol(name));
+            }
+            lists.push(self.list(&symbols));
+        }
+        let name = self.symbol("kind");
+        let kind = self.intrinsic("make-table-type", &[name, lists[0], lists[1]]);
+        assert_ne!(kind, ERROR_SENTINEL);
+        kind
     }
 
-    /// Returns an instance of `ty` whose `count` fields hold 10, 20, 30 and so on.
-    fn instance_of(&mut self, ty: u64, count: i32) -> u64 {
-        let mut args = vec![ty];
+    /// Returns a table of the type `kind` whose `count` values are 10, 20, 30 and so on.
+    fn instance_of(&mut self, kind: u64, count: i64) -> u64 {
+        let mut args = vec![kind];
         for field in 0..count {
-            args.push(fixnum(10 * (i64::from(field) + 1)));
+            args.push(fixnum(10 * (field + 1)));
         }
-        let instance = self.intrinsic("make-struct", &args);
+        let instance = self.intrinsic("make-typed-table", &args);
         assert_ne!(instance, ERROR_SENTINEL);
         instance
     }
 
-    /// Returns a struct instance whose three fields hold 10, 20 and 30.
-    fn instance(&mut self) -> u64 {
-        let [ty] = self.struct_types("(struct point (x y z))");
-        self.instance_of(ty, 3)
+    /// Returns the value of the key `name` of `table`.
+    fn field(&mut self, table: u64, name: &str) -> u64 {
+        let name = self.symbol(name);
+        self.runtime_value::<(i64, i64)>("gch_table_get", (table as i64, name as i64)) as u64
     }
 
     /// Returns the address of the probe module's cells.
@@ -699,7 +666,8 @@ impl Linked {
 
     /// Values of many kinds, including ones that no fast path accepts.
     fn samples(&mut self) -> Vec<u64> {
-        let instance = self.instance();
+        let kind = self.table_type(&["x", "y", "z"], &[]);
+        let instance = self.instance_of(kind, 3);
         let pair = self.cons(fixnum(1), fixnum(2));
         let vector = self.make_vector(3, fixnum(5) as i64);
         assert_eq!(self.runtime_call::<(i64, i32, i64), i32>("gch_vector_set", (vector, 1, fixnum(9) as i64)), 0);
@@ -893,7 +861,7 @@ fn kind_checks_agree_with_kind_of_on_every_tag() {
     sets.push(Kinds::ALL);
     sets.push(Kinds::of(Kind::Number).or(Kinds::of(Kind::String)));
     sets.push(Kinds::of(Kind::Boolean).or(Kinds::of(Kind::Null)).or(Kinds::of(Kind::Void)));
-    sets.push(Kinds::of(Kind::Procedure).or(Kinds::of(Kind::Struct)).or(Kinds::of(Kind::Char)));
+    sets.push(Kinds::of(Kind::Procedure).or(Kinds::of(Kind::TableType)).or(Kinds::of(Kind::Char)));
     check_kinds(&sets, kind_of_word, false_word);
 }
 
@@ -928,10 +896,6 @@ impl Linked {
 
     fn vector_ref(&mut self, vector: i64, index: i32) -> i64 {
         self.object_word(vector as u64, VECTOR.items_offset() + 8 * index as u32) as i64
-    }
-
-    fn struct_ref(&mut self, instance: i64, index: i32) -> i64 {
-        self.object_word(instance as u64, STRUCT.items_offset() + 8 * index as u32) as i64
     }
 
     /// Runs `collection` (`gch_collect`, `gch_collect_minor`, or `gch_collect_slice` with `work`).
@@ -2305,92 +2269,140 @@ fn check_allocation_fallback(mut linked: Linked) {
 }
 
 #[test]
-fn inline_vectors_and_structs_survive_a_moving_collection() {
+fn inline_vectors_and_typed_tables_survive_a_moving_collection() {
     let mut linked = Linked::new();
-    let ty = linked.struct_types::<1>("(struct point (x y))")[0] as i64;
+    let kind = linked.table_type(&["x", "y"], &[]);
     // A pair that Rust made opens a hole.
     let seed = linked.cons(fixnum(98), fixnum(99)) as i64;
     let (cursor, _, young) = read_alloc_window(&mut linked);
     linked.fail();
     let vector = linked.probe_call::<(i64, i64, i64), i64>("make_vector", (seed, fixnum(2) as i64, seed));
-    let point = linked.probe_call::<(i64, i64, i64), i64>("make_struct", (ty, vector, fixnum(5) as i64));
+    let point = linked.probe_call::<(i64, i64, i64), i64>("make_typed", (kind as i64, vector, fixnum(5) as i64));
     let empty = linked.probe_call::<i64, i64>("make_vector_empty", 0);
-    assert_ne!(linked.last_error(), 0, "the vectors and the struct are made inline");
+    assert_ne!(linked.last_error(), 0, "the vectors and the table are made inline");
     let (after, _, after_young) = read_alloc_window(&mut linked);
-    // A header and three items, a header, the type and two fields, and a header alone.
-    assert_eq!(after - cursor, 4 + 4 + 1);
-    assert_eq!(after_young - young, (4 + 4 + 1) * 8);
+    // A header and three items, a header, two words of the table's own and two values, and a header alone.
+    assert_eq!(after - cursor, 4 + 5 + 1);
+    assert_eq!(after_young - young, (4 + 5 + 1) * 8);
 
-    let held = linked.cons(point as u64, empty as u64);
+    let held = linked.list(&[point as u64, empty as u64, kind]);
     linked.set_root(0, held);
     linked.collect("gch_collect_evacuating", None);
-    let held = linked.root(0) as i64;
-    let point = linked.runtime_value::<i64>("gcc_car", held);
-    let empty = linked.runtime_value::<i64>("gcc_cdr", held);
+    let mut parts = Vec::new();
+    let mut held = linked.root(0) as i64;
+    while held as u64 != Value::NULL.to_bits() {
+        parts.push(linked.runtime_value::<i64>("gcc_car", held));
+        held = linked.runtime_value::<i64>("gcc_cdr", held);
+    }
+    let [point, empty, kind] = parts.try_into().expect("three parts");
     assert_eq!(linked.vector_len(empty), 0);
-    assert_eq!(linked.struct_ref(point, 1) as u64, fixnum(5));
-    let vector = linked.struct_ref(point, 0);
+    assert_eq!(linked.field(point as u64, "y"), fixnum(5));
+    let vector = linked.field(point as u64, "x") as i64;
     assert_eq!(linked.vector_len(vector), 3);
     assert_eq!(linked.vector_ref(vector, 1) as u64, fixnum(2));
     let seed = linked.vector_ref(vector, 0);
     assert_eq!(linked.vector_ref(vector, 2), seed);
     assert_eq!(linked.runtime_value::<i64>("gcc_cdr", seed) as u64, fixnum(99));
-    // The struct still names its type, and the vector is mutable.
-    let named = linked.intrinsic("struct-type", &[point as u64]) as i64;
-    assert_eq!(linked.intrinsic("struct-derived-from?", &[point as u64, named as u64]), Value::TRUE.to_bits());
+    // The table still names its type, and the vector is mutable.
+    assert_eq!(linked.intrinsic("table-of-type?", &[point as u64, kind as u64]), Value::TRUE.to_bits());
     assert_eq!(linked.runtime_call::<(i64, i32, i64), i32>("gch_vector_set", (vector, 1, fixnum(3) as i64)), 0);
 }
 
 #[test]
-fn the_collector_traces_inline_vectors_and_structs_that_rust_never_made() {
-    // The load that makes a struct type also makes vectors, so the vector has a runtime of its own.
+fn the_collector_traces_inline_vectors_and_typed_tables_that_rust_never_made() {
     let mut linked = Linked::new();
-    let in_vector = linked.cons(fixnum(1), fixnum(2)) as i64;
+    let held = linked.cons(fixnum(1), fixnum(2)) as i64;
     let null = Value::NULL.to_bits() as i64;
     linked.fail();
-    let vector = linked.probe_call::<(i64, i64, i64), i64>("make_vector", (in_vector, null, null));
+    let vector = linked.probe_call::<(i64, i64, i64), i64>("make_vector", (held, null, null));
     assert_ne!(linked.last_error(), 0, "the vector is made inline");
-    linked.assert_traces(vector as u64, in_vector as u64);
+    linked.assert_traces(vector as u64, held as u64);
 
     let mut linked = Linked::new();
-    let ty = linked.struct_types::<1>("(struct point (x y))")[0] as i64;
-    let in_struct = linked.cons(fixnum(3), fixnum(4)) as i64;
+    let kind = linked.table_type(&["x", "y"], &[]) as i64;
+    let held = linked.cons(fixnum(3), fixnum(4)) as i64;
     linked.fail();
-    let point = linked.probe_call::<(i64, i64, i64), i64>("make_struct", (ty, in_struct, null));
-    assert_ne!(linked.last_error(), 0, "the struct is made inline");
-    linked.assert_traces(point as u64, in_struct as u64);
+    let point = linked.probe_call::<(i64, i64, i64), i64>("make_typed", (kind, held, null));
+    assert_ne!(linked.last_error(), 0, "the table is made inline");
+    linked.assert_traces(point as u64, held as u64);
 }
 
 #[test]
-fn an_inline_struct_or_vector_falls_back_to_the_runtime() {
+fn an_inline_typed_table_or_vector_falls_back_to_the_runtime() {
     let mut linked = Linked::new();
-    let [ty, three, one] = linked.struct_types("(struct point (x y)) (struct solid (x y z)) (struct dot (x))").map(|ty| ty as i64);
-    // A vector whose words are all 2, so the word where a struct type holds its number of fields is right.
-    let vector = linked.make_vector(12, 2);
+    let kind = linked.table_type(&["x", "y"], &[]);
     let (first, second) = (fixnum(1) as i64, fixnum(2) as i64);
-    // Every value that names no struct type of two fields fails as the runtime's own call does.
-    for kind in [three, one, vector, first, Value::FALSE.to_bits() as i64] {
-        let expected = linked.intrinsic("make-struct", &[kind as u64, first as u64, second as u64]);
-        let error = linked.last_error();
-        assert_eq!(expected, ERROR_SENTINEL, "{kind:#x}");
-        assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("make_struct", (kind, first, second)) as u64, ERROR_SENTINEL, "{kind:#x}");
-        assert_eq!(linked.last_error(), error, "{kind:#x}");
-    }
     linked.fail();
     let wide = linked.probe_call::<i64, i64>("make_vector_wide", first);
     assert_eq!(linked.last_error(), 0, "a wide vector is made by the runtime");
     assert_eq!(linked.vector_len(wide), MAX_INLINE_ITEMS as i64 + 1);
 
     // While a major collection marks, the runtime makes both.
-    linked.set_root(0, ty as u64);
+    linked.set_root(0, kind);
     linked.collect("gch_collect_slice", Some(1));
-    let ty = linked.root(0) as i64;
+    let kind = linked.root(0) as i64;
     let _ = linked.cons(fixnum(0), fixnum(0));
-    for name in ["make_vector", "make_struct"] {
+    for name in ["make_vector", "make_typed"] {
         linked.fail();
-        let made = linked.probe_call::<(i64, i64, i64), i64>(name, (ty, first, second));
+        let made = linked.probe_call::<(i64, i64, i64), i64>(name, (kind, first, second));
         assert_ne!(made as u64, ERROR_SENTINEL);
         assert_eq!(linked.last_error(), 0, "{name} while marking");
+    }
+}
+
+/// The helper answers for every value and every type as the runtime does, and leaves only what is no type to the runtime.
+#[test]
+fn a_type_test_agrees_with_the_runtime() {
+    let mut linked = Linked::new();
+    let wide = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r"];
+    let kinds = [linked.table_type(&["x", "y"], &["x", "y"]), linked.table_type(&["x", "y"], &["y"]), linked.table_type(&wide, &wide), linked.table_type(&[], &[])];
+    let mut values = linked.samples();
+    let mut expected_yes = 0;
+    for (kind, count) in kinds.into_iter().zip([2, 2, 18, 0]) {
+        let key = if count == 18 {
+            linked.symbol("b")
+        } else {
+            linked.symbol("y")
+        };
+        // As it is made, frozen, with a read-only key, and both; then a copy.
+        for changes in [&[][..], &["table-freeze!"], &["table-freeze-keys!"], &["table-freeze-keys!", "table-freeze!"]] {
+            if count == 0 && changes.contains(&"table-freeze-keys!") {
+                continue;
+            }
+            let made = linked.instance_of(kind, count);
+            for change in changes {
+                let changed = if *change == "table-freeze!" {
+                    linked.intrinsic(change, &[made])
+                } else {
+                    linked.intrinsic(change, &[made, key])
+                };
+                assert_ne!(changed, ERROR_SENTINEL, "{change}");
+            }
+            let copy = linked.intrinsic("table-copy", &[made]);
+            values.extend([made, copy]);
+            expected_yes += 2;
+        }
+    }
+    let (x, y) = (linked.symbol("x"), linked.symbol("y"));
+    let shape = linked.shape(&[x, y]);
+    let record = linked.record(shape, &[fixnum(1), fixnum(2)]);
+    let hashed = linked.intrinsic("make-table", &[]);
+    linked.intrinsic("table-set!", &[hashed, fixnum(1), fixnum(2)]);
+    values.extend([record, hashed]);
+    values.extend(kinds);
+    let mut yes = 0;
+    for &value in &values {
+        for kind in kinds {
+            let expected = linked.intrinsic("table-of-type?", &[value, kind]);
+            let answer = linked.probe_call::<(i64, i64), i64>("table_of_type", (value as i64, kind as i64)) as u64;
+            assert_eq!(answer, expected, "{value:#x} of {kind:#x}");
+            yes += usize::from(answer == Value::TRUE.to_bits());
+        }
+    }
+    assert_eq!(yes, expected_yes);
+    let instance = linked.instance_of(kinds[0], 2);
+    for other in [fixnum(1), Value::NULL.to_bits(), record, instance] {
+        assert_eq!(linked.probe_call::<(i64, i64), i64>("table_of_type", (instance as i64, other as i64)) as u64, BROKEN);
     }
 }
 
@@ -2410,148 +2422,6 @@ fn inline_vectors_cross_holes() {
         at = linked.vector_ref(at, 1);
     }
     assert_eq!(at as u64, Value::NULL.to_bits());
-}
-
-/// The fields of each struct hold 10, 20, 30 and so on.
-#[test]
-fn a_struct_field_is_read_for_the_type_and_its_ancestors() {
-    let mut linked = Linked::new();
-    // Three types in a line, and one of its own with as many fields as the last of them.
-    let kinds: [u64; 4] = linked.struct_types("(struct a (x)) (struct b a (y)) (struct c b (z)) (struct d (x y z))");
-    let counts = [1, 2, 3, 3];
-    let mut structs = Vec::new();
-    for (kind, count) in kinds.iter().zip(counts) {
-        structs.push(linked.instance_of(*kind, count));
-    }
-    for (own, made) in structs.iter().enumerate() {
-        for (from, kind) in kinds.iter().enumerate() {
-            let read = linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (*made as i64, *kind as i64, fixnum(0) as i64)) as u64;
-            let derives = own == from || (own < 3 && from < own);
-            let expected = if derives {
-                fixnum(10)
-            } else {
-                BROKEN
-            };
-            assert_eq!(read, expected, "a struct of type {own} for type {from}");
-        }
-        for field in 0..i64::from(counts[own]) {
-            let (index, held) = (fixnum(field) as i64, fixnum(10 * (field + 1)));
-            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (*made as i64, kinds[own] as i64, index)) as u64, held);
-            assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (*made as i64, index)) as u64, held);
-        }
-        for index in [fixnum(i64::from(counts[own])), fixnum(-1), Value::TRUE.to_bits()] {
-            assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (*made as i64, index as i64)) as u64, BROKEN);
-        }
-    }
-    let vector = linked.make_vector(3, fixnum(5) as i64);
-    for other in [fixnum(1), Value::NULL.to_bits(), vector as u64, kinds[0]] {
-        assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (other as i64, kinds[0] as i64, 0)) as u64, BROKEN);
-        assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (other as i64, 0)) as u64, BROKEN);
-    }
-    for other in [fixnum(1), Value::NULL.to_bits(), vector as u64, structs[0]] {
-        assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("struct_ref", (structs[0] as i64, other as i64, 0)) as u64, BROKEN);
-    }
-}
-
-/// Each write goes to an old struct, so only the write barrier keeps the new pair alive in a minor collection.
-#[test]
-fn a_struct_field_is_written_for_the_type_and_its_ancestors() {
-    let mut linked = Linked::new();
-    let kinds: [u64; 3] = linked.struct_types("(struct a ((x #:mutable))) (struct b a ((y #:mutable))) (struct d ((x #:mutable) (y #:mutable)))");
-    let made = linked.instance_of(kinds[1], 2);
-    linked.set_root(0, made);
-    linked.collect("gch_collect", None);
-    let held = linked.root(3);
-    // The collection may have moved the types.
-    let (mut types, mut rest) = (Vec::new(), held);
-    while rest != Value::NULL.to_bits() {
-        types.push(linked.intrinsic("car", &[rest]));
-        rest = linked.runtime_value::<i64>("gcc_cdr", rest as i64) as u64;
-    }
-    for (kind, field) in [(types[1], 0), (types[1], 1), (types[0], 0)] {
-        let pair = linked.cons(fixnum(field), fixnum(8));
-        let watch = linked.intrinsic("make-weak", &[pair]);
-        linked.set_root(1, watch);
-        let made = linked.root(0) as i64;
-        let written = linked.probe_call::<(i64, i64, i64, i64), i64>("struct_set", (made, kind as i64, fixnum(field) as i64, pair as i64));
-        assert_eq!(written as u64, Value::VOID.to_bits());
-        linked.collect("gch_collect_minor", None);
-        let watch = linked.root(1);
-        assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair, "field {field}: the stored pair was collected");
-        assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (made, fixnum(field) as i64)) as u64, pair);
-    }
-    let made = linked.root(0) as i64;
-    let before = linked.probe_call::<(i64, i64), i64>("struct_field", (made, 0));
-    for (object, kind, field) in [(made, types[2], 0), (made, types[1], 2), (fixnum(1) as i64, types[1], 0), (made, fixnum(1), 0)] {
-        let refused = linked.probe_call::<(i64, i64, i64, i64), i64>("struct_set", (object, kind as i64, fixnum(field) as i64, 2));
-        assert_eq!(refused as u64, BROKEN);
-    }
-    assert_eq!(linked.probe_call::<(i64, i64), i64>("struct_field", (made, 0)), before);
-}
-
-/// The cells are filled here, not by the runtime, so a read that misses its cell shows as `BROKEN`.
-#[test]
-fn one_cell_of_a_dot_serves_a_type_and_its_subtypes() {
-    let mut linked = Linked::new();
-    let kinds: [u64; 5] = linked.struct_types("(struct a (x)) (struct b a (y)) (struct c b (z)) (struct d (x)) (struct e d (y))");
-    let counts = [1, 2, 3, 1, 2];
-    let mut structs = Vec::new();
-    for (kind, count) in kinds.iter().zip(counts) {
-        structs.push(linked.instance_of(*kind, count));
-    }
-    let cell = linked.cells();
-    // The type that declares the field, the field's position, and the types whose instances have it.
-    for (field, declaring, depth, having) in [("x", 0, 0u32, vec![0, 1, 2]), ("y", 1, 1, vec![1, 2]), ("z", 2, 2, vec![2]), ("x", 3, 0, vec![3, 4]), ("y", 4, 1, vec![4])] {
-        let name = linked.symbol(field);
-        let number = linked.object_word(kinds[declaring], STRUCT_TYPE.field_offset(STRUCT_TYPE_NUMBER));
-        let place = u64::from(depth) | u64::from(depth) << 32;
-        for (offset, word) in [(HINT_CELL_KEY, name), (HINT_CELL_SHAPE, number), (HINT_CELL_POSITION, place)] {
-            linked.memory.write(&mut linked.store, cell + offset as usize, &word.to_le_bytes()).expect("the cell");
-        }
-        for (own, made) in structs.iter().enumerate() {
-            let held = fixnum(10 * (i64::from(depth) + 1));
-            let (read_before, written, changed) = if having.contains(&own) {
-                (held, Value::VOID.to_bits(), fixnum(7))
-            } else {
-                (BROKEN, BROKEN, BROKEN)
-            };
-            let (object, name, cell) = (*made as i64, name as i64, cell as i64);
-            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("dot_read", (object, name, cell)) as u64, read_before, "{field} of {declaring} in {own}");
-            assert_eq!(linked.probe_call::<(i64, i64, i64, i64), i64>("dot_write", (object, name, fixnum(7) as i64, cell)) as u64, written);
-            assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("dot_read", (object, name, cell)) as u64, changed);
-            if having.contains(&own) {
-                linked.probe_call::<(i64, i64, i64, i64), i64>("dot_write", (object, name, held as i64, cell));
-            }
-        }
-    }
-}
-
-/// The struct is old when it gets a young pair, so only the write barrier keeps the pair alive in a minor collection.
-#[test]
-fn a_dot_that_writes_a_field_applies_the_barrier() {
-    let mut linked = Linked::new();
-    let [kind] = linked.struct_types("(struct a ((x #:mutable)))");
-    let made = linked.instance_of(kind, 1);
-    linked.set_root(0, made);
-    linked.collect("gch_collect", None);
-    let made = linked.root(0);
-    // The collection may have moved the type.
-    let held = linked.root(3);
-    let kind = linked.intrinsic("car", &[held]);
-    let name = linked.symbol("x");
-    let number = linked.object_word(kind, STRUCT_TYPE.field_offset(STRUCT_TYPE_NUMBER));
-    let cell = linked.cells();
-    for (offset, word) in [(HINT_CELL_KEY, name), (HINT_CELL_SHAPE, number), (HINT_CELL_POSITION, 0)] {
-        linked.memory.write(&mut linked.store, cell + offset as usize, &word.to_le_bytes()).expect("the cell");
-    }
-    let pair = linked.cons(fixnum(1), fixnum(2));
-    let watch = linked.intrinsic("make-weak", &[pair]);
-    linked.set_root(1, watch);
-    let written = linked.probe_call::<(i64, i64, i64, i64), i64>("dot_write", (made as i64, name as i64, pair as i64, cell as i64));
-    assert_eq!(written as u64, Value::VOID.to_bits());
-    linked.collect("gch_collect_minor", None);
-    let watch = linked.root(1);
-    assert_eq!(linked.intrinsic("weak/upgrade", &[watch]), pair);
 }
 
 /// The tables of a site that meets several shapes: each has another shape than the first, whose shape the site's cell knows.
@@ -2626,29 +2496,21 @@ fn a_site_reads_and_writes_tables_of_other_shapes_without_the_runtime() {
     let mut mixed = Mixed::new();
     let shape = mixed.word(HINT_CELL_SHAPE);
     for (index, table) in mixed.tables.clone().into_iter().enumerate() {
-        for helper in ["table_read", "dot_read"] {
-            assert_eq!(mixed.read(helper, table), fixnum(index as i64 + 1), "{helper} of table {index}");
-        }
-        for helper in ["table_write", "dot_write"] {
-            assert_eq!(mixed.write(helper, table, fixnum(50)), Value::VOID.to_bits(), "{helper} of table {index}");
-            assert_eq!(mixed.linked.runtime_call::<(i64, i64), i64>("gch_table_get", (table as i64, mixed.key as i64)) as u64, fixnum(50));
-            assert_eq!(mixed.write(helper, table, fixnum(index as i64 + 1)), Value::VOID.to_bits());
-        }
+        assert_eq!(mixed.read("table_read", table), fixnum(index as i64 + 1), "table {index}");
+        assert_eq!(mixed.write("table_write", table, fixnum(50)), Value::VOID.to_bits(), "table {index}");
+        assert_eq!(mixed.linked.runtime_call::<(i64, i64), i64>("gch_table_get", (table as i64, mixed.key as i64)) as u64, fixnum(50));
+        assert_eq!(mixed.write("table_write", table, fixnum(index as i64 + 1)), Value::VOID.to_bits());
     }
     // An absent key is answered too, but only the runtime adds it.
     let lacking = mixed.lacking;
     assert_eq!((mixed.read("table_read", lacking), mixed.linked.last_error()), (ERROR_SENTINEL, ragwort_wasm_layout::ERR_NOT_FOUND));
-    assert_eq!(mixed.read("dot_read", lacking), Value::NIL.to_bits());
     let frozen = mixed.tables[1];
     assert_ne!(mixed.linked.intrinsic("table-freeze!", &[frozen]), ERROR_SENTINEL);
-    for helper in ["table_write", "dot_write"] {
-        assert_eq!(mixed.write(helper, lacking, fixnum(1)), BROKEN);
-        assert_eq!(mixed.write(helper, frozen, fixnum(1)), BROKEN);
-    }
+    assert_eq!(mixed.write("table_write", lacking, fixnum(1)), BROKEN);
+    assert_eq!(mixed.write("table_write", frozen, fixnum(1)), BROKEN);
     assert_eq!(mixed.read("table_read", frozen), fixnum(2));
     for other in [fixnum(1), mixed.key, Value::NULL.to_bits()] {
         assert_eq!(mixed.read("table_read", other), BROKEN);
-        assert_eq!(mixed.read("dot_read", other), BROKEN);
         assert_eq!(mixed.write("table_write", other, fixnum(1)), BROKEN);
     }
     assert_eq!(mixed.word(HINT_CELL_SHAPE), shape);
@@ -2659,17 +2521,15 @@ fn a_site_reads_and_writes_tables_of_other_shapes_without_the_runtime() {
 fn a_site_searches_only_while_its_cell_knows_a_shape() {
     let mut mixed = Mixed::new();
     let (other, shape) = (mixed.tables[1], mixed.word(HINT_CELL_SHAPE));
-    for helper in ["table_read", "dot_read"] {
-        for stale in [0, shape + (1 << HINT_EPOCH_SHIFT), shape & 0xFFFF_FFFF] {
-            mixed.set_word(HINT_CELL_SHAPE, stale);
-            assert_eq!(mixed.read(helper, other), BROKEN, "{helper}, {stale:#x}");
-        }
-        mixed.set_word(HINT_CELL_SHAPE, shape);
-        mixed.set_word(HINT_CELL_KEY, fixnum(3));
-        assert_eq!(mixed.read(helper, other), BROKEN);
-        mixed.set_word(HINT_CELL_KEY, mixed.key);
-        assert_eq!(mixed.read(helper, other), fixnum(2));
+    for stale in [0, shape + (1 << HINT_EPOCH_SHIFT), shape & 0xFFFF_FFFF] {
+        mixed.set_word(HINT_CELL_SHAPE, stale);
+        assert_eq!(mixed.read("table_read", other), BROKEN, "{stale:#x}");
     }
+    mixed.set_word(HINT_CELL_SHAPE, shape);
+    mixed.set_word(HINT_CELL_KEY, fixnum(3));
+    assert_eq!(mixed.read("table_read", other), BROKEN);
+    mixed.set_word(HINT_CELL_KEY, mixed.key);
+    assert_eq!(mixed.read("table_read", other), fixnum(2));
 }
 
 #[test]
@@ -2717,38 +2577,14 @@ fn a_write_to_a_table_of_another_shape_applies_the_barrier() {
     }
 }
 
-/// The depth in the cell leads to a word outside the type that holds the type that the cell knows. Without a look at how many ancestors
-/// the type has, the struct would pass as one of its subtypes.
-#[test]
-fn a_type_is_not_searched_past_its_ancestors() {
-    let mut linked = Linked::new();
-    let [declaring, other] = linked.struct_types("(struct a (x)) (struct d (x))");
-    let made = linked.instance_of(other, 1);
-    let pair = linked.cons(declaring, fixnum(0));
-    let head = (pair >> INDEX_SHIFT & INDEX_MASK) + u64::from(PAIR.field_offset(PAIR_HEAD)) / 8;
-    let ancestors = (other >> INDEX_SHIFT & INDEX_MASK) + u64::from(STRUCT_TYPE.items_offset()) / 8;
-    let depth = head.wrapping_sub(ancestors) as u32;
-    let name = linked.symbol("x");
-    let number = linked.object_word(declaring, STRUCT_TYPE.field_offset(STRUCT_TYPE_NUMBER));
-    let cell = linked.cells();
-    for (offset, word) in [(HINT_CELL_KEY, name), (HINT_CELL_SHAPE, number), (HINT_CELL_POSITION, u64::from(depth) << 32)] {
-        linked.memory.write(&mut linked.store, cell + offset as usize, &word.to_le_bytes()).expect("the cell");
-    }
-    assert_eq!(linked.probe_call::<(i64, i64, i64), i64>("dot_read", (made as i64, name as i64, cell as i64)) as u64, BROKEN);
-}
-
 /// The inline code leaves every write to a table with a read-only key to the runtime, whatever kind of table it is.
 #[test]
 fn a_searched_write_takes_no_table_with_a_read_only_key() {
     let mut mixed = Mixed::new();
     for (index, table) in mixed.tables.clone().into_iter().enumerate() {
         assert_ne!(mixed.linked.intrinsic("table-freeze-keys!", &[table, mixed.key]), ERROR_SENTINEL);
-        for helper in ["table_write", "dot_write"] {
-            assert_eq!(mixed.write(helper, table, fixnum(50)), BROKEN, "{helper} of table {index}");
-        }
-        for helper in ["table_read", "dot_read"] {
-            assert_eq!(mixed.read(helper, table), fixnum(index as i64 + 1), "{helper} of table {index}");
-        }
+        assert_eq!(mixed.write("table_write", table, fixnum(50)), BROKEN, "table {index}");
+        assert_eq!(mixed.read("table_read", table), fixnum(index as i64 + 1), "table {index}");
     }
 }
 
@@ -2757,22 +2593,16 @@ fn a_searched_write_takes_no_table_with_a_read_only_key() {
 fn an_absent_key_of_a_strict_table_is_left_to_the_runtime() {
     let mut mixed = Mixed::new();
     let lacking = mixed.lacking;
-    assert_eq!(mixed.read("dot_read", lacking), Value::NIL.to_bits());
     let mut tables = mixed.tables.clone();
     let numbers = mixed.linked.table(&[(fixnum(7), fixnum(0)), (fixnum(9), fixnum(0))]);
-    assert_eq!(mixed.read("dot_read", numbers), Value::NIL.to_bits());
     tables.extend([lacking, numbers]);
     for table in tables {
         assert_ne!(mixed.linked.intrinsic("table-strict!", &[table]), ERROR_SENTINEL);
     }
     for (index, table) in mixed.tables.clone().into_iter().enumerate() {
-        for helper in ["table_read", "dot_read"] {
-            assert_eq!(mixed.read(helper, table), fixnum(index as i64 + 1), "{helper} of table {index}");
-        }
+        assert_eq!(mixed.read("table_read", table), fixnum(index as i64 + 1), "table {index}");
     }
     for table in [lacking, numbers] {
-        for helper in ["table_read", "dot_read"] {
-            assert_eq!(mixed.read(helper, table), BROKEN, "{helper}");
-        }
+        assert_eq!(mixed.read("table_read", table), BROKEN);
     }
 }

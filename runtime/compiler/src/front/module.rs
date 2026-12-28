@@ -22,11 +22,10 @@ use ragwort_common_types::symbol::{Symbol, Symbols};
 use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_types::vector::AnyVector;
 use ragwort_common_core::objects::{Module, ModuleFields};
-use ragwort_common_core::structs::Structs;
 use ragwort_common_core::PrinterDef;
 use ragwort_common_intrinsics::Intrinsic;
 
-use crate::front::structs::{Call, Member};
+use crate::front::table_types::{Call, Member};
 use crate::front::template::Inline;
 use crate::Compiler;
 use crate::front::{Callable, CompileError, Core, Place, Prim, Var, compile_in};
@@ -100,8 +99,8 @@ pub struct Export {
     pub mutable: bool,
     /// Optional inlining template used when calls to this export can be inlined directly at call sites.
     pub inline: Option<Inline>,
-    /// Type definition metadata associated with this export when it represents a struct constructor or type name.
-    pub structure: Option<Box<StructDef>>,
+    /// The table type whose constructor this export is.
+    pub table_type: Option<Box<TypeDef>>,
     /// Language tag if this export is a macro; `slot` then holds its transformer closure (not a runtime value).
     /// Only modules with a matching language tag can expand the macro.
     pub transformer: Option<u8>,
@@ -110,30 +109,13 @@ pub struct Export {
     pub for_syntax: bool,
 }
 
-/// Field descriptor of an exported struct type. Private fields are accessible via `p.x` only within the defining module.
+/// A table type that a `define-table-type` form defines, as the code of a module knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Field {
-    pub name: Box<str>,
-    pub mutable: bool,
-    pub private: bool,
-    /// Whether the field is declared with a predicate. A constructor of the type or of a subtype calls it before the field is written.
-    pub checked: bool,
-    /// The variable of this module that holds the field's predicate, if this module knows one. A constructor of a subtype calls the
-    /// predicate through it, so the compiler can inline the predicate. It is known once the struct's form is compiled.
-    pub holder: Option<u32>,
-}
-
-/// The structural definition and capabilities of an exported struct type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StructDef {
-    /// The module slot index holding the struct type descriptor object.
+pub struct TypeDef {
+    /// The module variable that holds the type.
     pub kind: u32,
-    /// The struct's fields, ordered with supertype fields preceding subtype fields.
-    pub fields: Box<[Field]>,
-    /// Whether the struct type is sealed against further subtyping.
-    pub sealed: bool,
-    /// Indicates that the struct identifier is imported exclusively for pattern matching (e.g. when exported without its constructor); the name cannot be evaluated as a runtime value and the type is sealed.
-    pub match_only: bool,
+    /// The names of its fields, in order.
+    pub fields: Box<[Box<str>]>,
 }
 
 /// Retrieves the compiled [`Interface`] of `module`, if compilation has completed.
@@ -168,25 +150,15 @@ pub struct Warning<'gc> {
 pub enum WarningKind {
     /// A `match` clause is shadowed by an earlier catch-all clause.
     UnreachableClause,
-    /// A capitalized pattern variable is not a unit variant in scope and matches all values.
-    CapitalizedVariable,
-    /// An enum `match` mixes non-variant clauses and cannot be exhaustiveness-checked.
-    UncheckedMatch,
     /// A `case` on `(type-of x)` contains a datum that is not a valid `Kind` name.
     UnknownKind,
-    /// A field predicate is written with `or` or `and`, as in `[nick (or string? none?)]`. That is one of the predicates, since a
-    /// procedure is a true value. `or/c` and `and/c` combine predicates.
-    CombinedPredicate,
 }
 
 impl std::fmt::Display for WarningKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             WarningKind::UnreachableClause => "unreachable match clause: an earlier clause already matches all values",
-            WarningKind::CapitalizedVariable => "capitalized pattern variable matches all values (no unit variant of this name is in scope); use (var Name) to silence",
-            WarningKind::CombinedPredicate => "or/and of predicates is just one of them: use or/c or and/c",
             WarningKind::UnknownKind => "unknown type-of kind: this datum will never match",
-            WarningKind::UncheckedMatch => "enum match is not exhaustiveness-checked because it mixes non-variant clauses; add a `_` clause or match only variants",
         })
     }
 }
@@ -217,8 +189,6 @@ pub struct Import<'gc> {
 pub enum Unusable {
     /// The imported identifier is an immutable export that was never initialized by its defining module.
     Uninitialized,
-    /// The imported identifier is a struct name exported without a constructor, usable only within `match` patterns.
-    MatchOnly,
 }
 
 impl<'gc> Import<'gc> {
@@ -234,26 +204,22 @@ impl<'gc> Import<'gc> {
         Some(Import { module: origin, export, name })
     }
 
-    /// Returns the value of the exported variable as it is now. Returns `None` for a macro, a compile-time variable, a struct
-    /// name that is exported for `match` only, and a variable that is not defined yet.
+    /// Returns the value of the exported variable as it is now. Returns `None` for a macro, a compile-time variable, and a variable that is not defined yet.
     pub fn value(self, mc: &Mutation<'gc>) -> Option<Value<'gc>> {
         let export = self.export;
-        if export.transformer.is_some() || export.for_syntax || export.structure.as_deref().is_some_and(|def| def.match_only) {
+        if export.transformer.is_some() || export.for_syntax {
             return None;
         }
         self.variable(mc, export.slot)
     }
 
     fn same(self, other: Self) -> bool {
-        self.module == other.module && self.export.slot == other.export.slot && self.export.structure == other.export.structure
+        self.module == other.module && self.export.slot == other.export.slot && self.export.table_type == other.export.table_type
     }
 
     /// Emits a reference to the imported binding: either an inlined constant quote for immutable arena-resident slots,
     /// or a dynamic `module-ref` intrinsic for mutable slots.
     pub fn reference(self, mc: &Mutation<'gc>) -> Result<Core<'gc>, Unusable> {
-        if self.export.structure.as_deref().is_some_and(|def| def.match_only) {
-            return Err(Unusable::MatchOnly);
-        }
         let slot = self.export.slot;
         if self.export.mutable {
             let index = Value::fixnum(i64::from(slot)).expect("slots are fixnums");
@@ -290,9 +256,9 @@ impl<'gc> Import<'gc> {
         }
     }
 
-    /// Returns the struct definition metadata and runtime type descriptor if this import represents a struct constructor or type name.
-    pub fn struct_def(self, mc: &Mutation<'gc>) -> Option<(&'gc StructDef, Value<'gc>)> {
-        let def = self.export.structure.as_deref()?;
+    /// Returns the table type whose constructor this import is, and the type itself.
+    pub fn type_def(self, mc: &Mutation<'gc>) -> Option<(&'gc TypeDef, Value<'gc>)> {
+        let def = self.export.table_type.as_deref()?;
         Some((def, self.variable(mc, def.kind)?))
     }
 
@@ -460,12 +426,10 @@ pub enum ModuleError {
     Conflict,
     /// Attempted to export an identifier that is not defined in the module.
     NotDefined,
-    /// Attempted to mutate an immutable definition, such as a struct type descriptor.
+    /// Attempted to mutate an immutable definition, such as a table type.
     Immutable,
-    /// Supertype in a struct declaration cannot be extended.
-    Supertype,
-    /// Struct type could not be created (e.g. too many fields).
-    Struct,
+    /// A table type could not be made (e.g. too many fields).
+    Type,
     OutOfMemory,
 }
 
@@ -488,8 +452,6 @@ pub enum Binding<'gc> {
 enum Provided<'gc> {
     /// Exports a module variable slot.
     Variable(u32),
-    /// Exports the struct type descriptor for pattern matching only, omitting its constructor.
-    Matching(u32),
     /// Exports macro transformer `(slot, language_tag)`.
     Macro(u32, u8),
     /// Exports the compile-time variable whose box is in the slot.
@@ -551,13 +513,13 @@ impl<'gc> Form<'gc> {
     }
 }
 
-/// Per-form compilation context used during lowering to resolve module bindings and struct procedures.
+/// Per-form compilation context used during lowering to resolve module bindings and the procedures of table types.
 pub struct Unit<'b, 'gc> {
     builder: &'b ModuleBuilder<'b, 'gc>,
     form: u32,
     defining: Option<u32>,
-    /// The variables whose procedures get templates, if the form stores a lambda in them.
-    templates: Vec<u32>,
+    /// The variable whose procedure gets a template, if the form stores a lambda in it.
+    template: Option<u32>,
     /// Frozen constant tables defined by this form, merged into the builder after compilation.
     frozen: RefCell<Vec<(u32, FrozenTable<'gc>)>>,
     /// The template nodes that the module's forms expanded for calls of its own procedures so far, this form's included, merged
@@ -587,7 +549,7 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         self.builder.locals.name(var)
     }
 
-    /// Returns the compile-time constant for `slot` if initialized before this form (e.g. a struct type or unit variant).
+    /// Returns the compile-time constant for `slot` if initialized before this form (a table type).
     pub fn constant(&self, slot: u32) -> Option<Value<'gc>> {
         self.builder.constant(slot, self.form)
     }
@@ -628,7 +590,7 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         let &procedure = builder.own_inlines.get(&slot)?;
         let inline = builder.inlines.get(&slot).filter(|inline| inline.takes(args))?;
         // A variable that no program can assign holds the procedure that the template was made from.
-        let guarded = !builder.settled && !builder.struct_slots.contains(&slot);
+        let guarded = !builder.settled && !builder.type_slots.contains(&slot);
         if guarded && procedure.is_none() {
             return None;
         }
@@ -655,14 +617,14 @@ impl<'b, 'gc> Unit<'b, 'gc> {
         self.builder.own_inlines.values().any(|&procedure| procedure == Some(value))
     }
 
-    /// Returns the variables whose procedures get templates, if the form stores a lambda in them.
-    pub fn templates(&self) -> &[u32] {
-        &self.templates
+    /// Returns the variable whose procedure gets a template, if the form stores a lambda in it.
+    pub fn template(&self) -> Option<u32> {
+        self.template
     }
 
-    /// Returns the inline expansion for struct procedure `slot` if it accepts `args` arguments.
-    pub fn struct_call(&self, slot: u32, args: usize) -> Option<Call<'gc>> {
-        self.builder.struct_call(slot, self.form).filter(|call| call.takes(args))
+    /// Returns the inline expansion of a call with `args` arguments of `slot`, if it holds a constructor or a predicate of a table type.
+    pub fn type_call(&self, slot: u32, args: usize) -> Option<Call<'gc>> {
+        self.builder.type_call(slot, self.form).filter(|call| call.takes(args))
     }
 }
 
@@ -705,8 +667,6 @@ pub struct ModuleBuilder<'b, 'gc> {
     printer: Option<&'static PrinterDef>,
     /// Lazily allocated [`Printer`](ragwort_common_core::objects::Printer) shared by this module's interpolated strings.
     printer_object: Option<Value<'gc>>,
-    /// Lazily allocated module ownership token (see [`ModuleBuilder::owner`]).
-    owner: Option<Value<'gc>>,
     /// Names of module variables and the index of the top-level form that defines each.
     names: Vec<Value<'gc>>,
     defined_by: Vec<u32>,
@@ -721,20 +681,14 @@ pub struct ModuleBuilder<'b, 'gc> {
     assigned: HashSet<u32>,
     /// Boxed, since a module may hold thousands and an `Inline` is large.
     inlines: HashMap<u32, Box<Inline>>,
-    /// Maps struct type descriptor slots to their type object and member slots, and maps constructor slots to their struct definitions.
-    kinds: HashMap<u32, (Value<'gc>, Vec<(u32, Member)>)>,
-    structs: HashMap<u32, StructDef>,
-    /// The slots of the bindings that struct and enum forms define. A program cannot assign them.
-    struct_slots: HashSet<u32>,
-    /// The code that names the predicate of an inherited field of another module's type, by the slot of the subtype's constructor
-    /// and the field's index. See [`ModuleBuilder::set_inherited_check`].
-    field_codes: HashMap<(u32, usize), Core<'gc>>,
-    /// Maps struct procedure slots to their inline templates and associated struct type objects.
+    /// The table types of the module, by the variable that holds each.
+    kinds: HashMap<u32, Value<'gc>>,
+    /// The definitions of the table types, by the variable of the constructor.
+    types: HashMap<u32, TypeDef>,
+    /// The variables that `define-table-type` forms define. A program cannot assign them.
+    type_slots: HashSet<u32>,
+    /// The constructors and predicates of table types: the inline template and the type, by variable.
     procedures: HashMap<u32, (Inline, Value<'gc>)>,
-    /// Maps unit variant slots to their singleton instances.
-    units: HashMap<u32, Value<'gc>>,
-    /// Maps enum type slots to their variant slots in declaration order.
-    enums: HashMap<u32, Vec<u32>>,
     /// Suppressed export names and whether each matched an export (see [`ModuleBuilder::except`]).
     excepted: Vec<(Box<str>, bool)>,
     /// Named macros keyed by symbol bits -> `(transformer_slot, language_tag)`.
@@ -766,9 +720,6 @@ pub struct ModuleBuilder<'b, 'gc> {
     own_inlines: HashMap<u32, Option<Value<'gc>>>,
     /// The template nodes that its compiled forms expanded for calls of its own procedures (see [`Unit::own_nodes`]).
     own_nodes: u32,
-    /// The variables whose procedures the next form compiled with [`ModuleBuilder::compile`] gives templates, besides the one that
-    /// a definition defines. See [`ModuleBuilder::template_for`].
-    pending_templates: Vec<u32>,
     /// The variables whose procedures get no template. See [`ModuleBuilder::skip_unnamed_templates`].
     unnamed: HashSet<u32>,
 }
@@ -832,12 +783,9 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             assigned: HashSet::default(),
             inlines: HashMap::default(),
             kinds: HashMap::default(),
-            structs: HashMap::default(),
-            struct_slots: HashSet::default(),
-            field_codes: HashMap::default(),
+            types: HashMap::default(),
+            type_slots: HashSet::default(),
             procedures: HashMap::default(),
-            units: HashMap::default(),
-            enums: HashMap::default(),
             excepted: Vec::new(),
             macros: HashMap::default(),
             private_macros: HashMap::default(),
@@ -850,12 +798,10 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             compile_refs: Vec::new(),
             locals: Locals::default(),
             module: None,
-            owner: None,
             settled: false,
             frozen_tables: HashMap::default(),
             own_inlines: HashMap::default(),
             own_nodes: 0,
-            pending_templates: Vec::new(),
             unnamed: HashSet::default(),
         }
     }
@@ -915,18 +861,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Ok(false)
     }
 
-    /// Takes the variables that [`ModuleBuilder::template_for`] named for the next form, for a driver that compiles that form later.
-    /// Give them back with [`ModuleBuilder::restore_templates`] just before it compiles the form.
-    pub fn take_templates(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.pending_templates)
-    }
-
-    /// Makes the next form compiled with [`ModuleBuilder::compile`] give templates to the procedures it stores in `templates`, which
-    /// [`ModuleBuilder::take_templates`] took.
-    pub fn restore_templates(&mut self, templates: Vec<u32>) {
-        self.pending_templates = templates;
-    }
-
     pub fn name(&self) -> Value<'gc> {
         self.name_value
     }
@@ -957,17 +891,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Ok(object)
     }
 
-    /// Returns this module's unique ownership token (lazily allocated), used by struct types and `dot-ref`
-    /// to restrict private field access to the defining module.
-    pub fn owner(&mut self, mc: &Mutation<'gc>) -> Result<Value<'gc>, OutOfMemory> {
-        if let Some(owner) = self.owner {
-            return Ok(owner);
-        }
-        let owner = ragwort_common_types::vector::Vectors::new(mc).make(1, Value::FALSE)?.value(mc);
-        self.owner = Some(owner);
-        Ok(owner)
-    }
-
     /// Returns the allocator of local variables and lambda IDs for this module.
     pub fn locals(&mut self) -> &mut Locals<'gc> {
         &mut self.locals
@@ -986,7 +909,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         }
         let mut exported = HashSet::default();
         for (_, provided) in &self.exports {
-            if let Provided::Variable(slot) | Provided::Matching(slot) = *provided {
+            if let Provided::Variable(slot) = *provided {
                 exported.insert(slot);
             }
         }
@@ -1221,30 +1144,20 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         std::mem::take(&mut self.excepted).iter().position(|&(_, used)| !used)
     }
 
-    /// Exports all identifiers of the struct associated with `constructor`.
-    ///
-    /// When `constructors` is false (or the struct has any private field), constructors are omitted
-    /// and the struct name is exported match-only ([`StructDef::match_only`]). Private field accessors
-    /// and mutators are omitted (though they may still be exported explicitly by name).
-    pub fn provide_struct(&mut self, mc: &Mutation<'gc>, constructor: u32, constructors: bool) -> Result<(), ModuleError> {
-        let def = self.structs.get(&constructor).ok_or(ModuleError::NotDefined)?;
-        let private: Vec<bool> = def.fields.iter().map(|field| field.private).collect();
-        let members = self.kinds.get(&def.kind).ok_or(ModuleError::NotDefined)?.1.clone();
-        let constructors = constructors && !private.contains(&true);
+    /// Exports the type, the constructor and the predicate of the table type with the constructor in `constructor`.
+    pub fn provide_type(&mut self, mc: &Mutation<'gc>, constructor: u32) -> Result<(), ModuleError> {
+        let kind = self.kinds.get(&self.types.get(&constructor).ok_or(ModuleError::NotDefined)?.kind).copied();
+        let mut members = vec![constructor];
+        for (&slot, &(_, made)) in &self.procedures {
+            if Some(made) == kind && slot != constructor {
+                members.push(slot);
+            }
+        }
+        members.extend(self.types.get(&constructor).map(|def| def.kind));
         let strings = Strings::new(mc);
-        for (slot, member) in members {
-            if let Member::Ref(position) | Member::Set(position) = member
-                && private.get(position as usize).copied().unwrap_or(false)
-            {
-                continue;
-            }
+        for slot in members {
             let symbol = Symbol::of(self.names[slot as usize]).expect("variables are named by symbols");
-            let external = to_string(&strings, symbol.name(mc));
-            if constructors || member != Member::Make {
-                self.provide_as(&external, Provided::Variable(slot))?;
-            } else if slot == constructor {
-                self.provide_as(&external, Provided::Matching(slot))?;
-            }
+            self.provide_as(&to_string(&strings, symbol.name(mc)), Provided::Variable(slot))?;
         }
         Ok(())
     }
@@ -1308,56 +1221,20 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
 
     /// Returns the [`Place`] for accessing variable `slot` within top-level form `form`, optionally within the initializing lambda `defining`.
     /// Emits an unchecked access if the slot is guaranteed to have already been defined.
-    /// Makes the next form compiled with [`ModuleBuilder::compile`] give the procedure that it stores in `slot` a template, as a
-    /// definition gives its procedure one. A struct form calls it for its procedures.
-    pub fn template_for(&mut self, slot: u32) {
-        self.pending_templates.push(slot);
-    }
-
     pub fn place(&self, slot: u32, form: u32, defining: Option<u32>) -> Place {
         let defined = self.defined_by.get(slot as usize).is_some_and(|&by| by < form) || defining == Some(slot);
         Place::Slot { slot, checked: !defined }
     }
 
-    /// Registers struct type metadata: associates type descriptor slot `def.kind` with runtime object `kind` and member slots `members`, and associates constructor slot `constructor` with `def`.
-    pub fn define_struct(&mut self, constructor: u32, def: StructDef, kind: Value<'gc>, members: Vec<(u32, Member)>) {
-        self.struct_slots.extend(members.iter().map(|&(slot, _)| slot));
-        self.kinds.insert(def.kind, (kind, members));
-        self.structs.insert(constructor, def);
-    }
-
-    /// Records that variable `holder` holds the predicate of field `index` of the struct with the constructor in `constructor`. See
-    /// [`Field::holder`].
-    pub fn set_field_holder(&mut self, constructor: u32, index: usize, holder: u32) {
-        if let Some(field) = self.structs.get_mut(&constructor).and_then(|def| def.fields.get_mut(index)) {
-            field.holder = Some(holder);
+    /// Registers the table type `kind`, whose constructor is in `constructor`, and the variables that its form defines.
+    pub fn define_type(&mut self, def: TypeDef, kind: Value<'gc>, members: &[(u32, Member)]) {
+        self.kinds.insert(def.kind, kind);
+        for &(slot, member) in members {
+            self.type_slots.insert(slot);
+            if member == Member::Make {
+                self.types.insert(slot, def.clone());
+            }
         }
-    }
-
-    /// Returns the variable that holds the predicate of field `index` of the struct type `kind`, if a type of this module declares
-    /// the field and its form is compiled.
-    pub fn field_holder(&self, mc: &Mutation<'gc>, kind: Value<'gc>, index: usize) -> Option<u32> {
-        let declaring = Value::object(mc, Structs(mc).declaring(Structs(mc).type_of(kind).ok()?, index));
-        let slot = self.constant_slot(declaring)?;
-        let def = self.structs.values().find(|def| def.kind == slot)?;
-        def.fields.get(index)?.holder
-    }
-
-    /// Records `code`, which names the predicate of field `index` of the struct with the constructor in `constructor`, a field that
-    /// the struct inherits from another module's type.
-    pub fn set_inherited_check(&mut self, constructor: u32, index: usize, code: Core<'gc>) {
-        self.field_codes.insert((constructor, index), code);
-    }
-
-    /// Returns the code recorded by [`ModuleBuilder::set_inherited_check`].
-    pub fn inherited_check(&self, constructor: u32, index: usize) -> Option<Core<'gc>> {
-        self.field_codes.get(&(constructor, index)).cloned()
-    }
-
-    /// Makes variable `slot` one that no program can assign, as the variables of a struct form are. A call of a procedure in it is
-    /// then inlined without checking that the variable still holds it.
-    pub fn fix(&mut self, slot: u32) {
-        self.struct_slots.insert(slot);
     }
 
     /// Returns the template of the procedure that an earlier form defined in `slot`, if it has one and nothing assigns the slot.
@@ -1365,50 +1242,19 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         self.inlines.get(&slot).map(|inline| &**inline).filter(|_| !self.assigned.contains(&slot))
     }
 
-    /// Registers `slot` as an accessor or constructor for struct type `kind` with inlining template `inline`.
-    pub fn struct_procedure(&mut self, slot: u32, inline: Inline, kind: Value<'gc>) {
+    /// Registers `slot` as the constructor or the predicate of the table type `kind`, with the template `inline`.
+    pub fn type_procedure(&mut self, slot: u32, inline: Inline, kind: Value<'gc>) {
         self.procedures.insert(slot, (inline, kind));
     }
 
-    /// Registers `unit` as the singleton instance of a unit variant in `slot`.
-    pub fn define_unit(&mut self, slot: u32, unit: Value<'gc>) {
-        self.units.insert(slot, unit);
+    /// Returns the table type whose constructor is in `slot`.
+    pub fn type_def(&self, slot: u32) -> Option<(&TypeDef, Value<'gc>)> {
+        let def = self.types.get(&slot)?;
+        Some((def, *self.kinds.get(&def.kind)?))
     }
 
-    /// Returns the immutable slot holding `value` if it is a struct type descriptor or unit variant of this module.
-    pub(crate) fn constant_slot(&self, value: Value<'gc>) -> Option<u32> {
-        let kind = self.kinds.iter().find(|&(_, &(kind, _))| kind == value).map(|(&slot, _)| slot);
-        kind.or_else(|| self.units.iter().find(|&(_, &unit)| unit == value).map(|(&slot, _)| slot))
-    }
-
-    /// Returns the unit variant singleton stored in `slot`, if any.
-    pub fn unit(&self, slot: u32) -> Option<Value<'gc>> {
-        self.units.get(&slot).copied()
-    }
-
-    /// Associates enum type slot `kind` with its variant slots.
-    pub fn define_enum(&mut self, kind: u32, variants: Vec<u32>) {
-        self.enums.insert(kind, variants);
-    }
-
-    /// Exports all bindings of enum `kind` and its variants.
-    pub fn provide_enum(&mut self, mc: &Mutation<'gc>, kind: u32) -> Result<(), ModuleError> {
-        let variants = self.enums.get(&kind).ok_or(ModuleError::NotDefined)?.clone();
-        self.provide_struct(mc, kind, true)?;
-        for variant in variants {
-            self.provide_struct(mc, variant, true)?;
-        }
-        Ok(())
-    }
-
-    /// Retrieves the struct definition and runtime type object associated with constructor slot `slot`.
-    pub fn struct_def(&self, slot: u32) -> Option<(&StructDef, Value<'gc>)> {
-        let def = self.structs.get(&slot)?;
-        Some((def, self.kinds.get(&def.kind)?.0))
-    }
-
-    /// Generates a struct procedure call for `slot` within form `form`, checking for slot initialization if the defining form has not yet executed.
-    fn struct_call(&self, slot: u32, form: u32) -> Option<Call<'gc>> {
+    /// Returns the expansion of a call of `slot` in form `form`. The expansion reads the variable first if the form that defines it may not have run.
+    fn type_call(&self, slot: u32, form: u32) -> Option<Call<'gc>> {
         let (inline, kind) = self.procedures.get(&slot)?;
         let defined = self.defined_by.get(slot as usize).is_some_and(|&by| by < form);
         let check = if !defined {
@@ -1419,20 +1265,17 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Some(Call::new(inline.clone(), *kind, check))
     }
 
-    /// Returns the constant value of variable `slot` in form `form` if it has already been initialized (such as a struct type descriptor defined in an earlier form).
+    /// Returns the table type in variable `slot`, if a form before `form` defines it.
     pub fn constant(&self, slot: u32, form: u32) -> Option<Value<'gc>> {
-        let value = match self.kinds.get(&slot) {
-            Some(&(kind, _)) => kind,
-            None => *self.units.get(&slot)?,
-        };
+        let &kind = self.kinds.get(&slot)?;
         if self.defined_by.get(slot as usize).is_some_and(|&by| by < form) {
-            Some(value)
+            Some(kind)
         } else {
             None
         }
     }
 
-    /// Marks variable `slot` as mutated. Returns an error if the variable is immutable: a binding of a struct declaration.
+    /// Marks variable `slot` as mutated. Returns an error if the variable is immutable: a binding of a `define-table-type` form.
     pub fn assign(&mut self, slot: u32) -> Result<(), ModuleError> {
         if !self.assignable(slot) {
             return Err(ModuleError::Immutable);
@@ -1441,15 +1284,14 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         Ok(())
     }
 
-    /// Returns `true` if `slot` is mutable (not a struct binding).
+    /// Returns whether a program can assign `slot`.
     fn assignable(&self, slot: u32) -> bool {
-        !(self.procedures.contains_key(&slot) || self.kinds.contains_key(&slot) || self.units.contains_key(&slot) || self.struct_slots.contains(&slot))
+        !self.type_slots.contains(&slot)
     }
 
     /// Compiles top-level form `top` at index `form`, returning its initialization thunk and recording inline templates for lambda definitions.
     pub fn compile(&mut self, mc: &Mutation<'gc>, form: u32, top: Form<'gc>) -> Result<Value<'gc>, CompileError> {
-        // The procedures that the form stores, such as a struct's constructors, get templates.
-        let mut templates = std::mem::take(&mut self.pending_templates);
+        let mut template = None;
         let alias = match &top {
             Form::Define(slot, value) => self.alias(mc, value).map(|alias| (*slot, alias)),
             Form::Expr(_) => None,
@@ -1460,7 +1302,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
                 let procedure = matches!(value, Core::Lambda(_) | Core::OptionalLambda(_) | Core::CaseLambda(_));
                 // A value that is a lambda only once calls in it are inlined, such as `(or/c string? number?)`, gets a template too.
                 if !self.unnamed.contains(&slot) {
-                    templates.push(slot);
+                    template = Some(slot);
                 }
                 let defining = if procedure {
                     Some(slot)
@@ -1471,7 +1313,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
             }
         };
         let own_nodes = Cell::new(self.own_nodes);
-        let unit = Unit { builder: self, form, defining, templates, frozen: RefCell::default(), own_nodes };
+        let unit = Unit { builder: self, form, defining, template, frozen: RefCell::default(), own_nodes };
         let (thunk, defined) = compile_in(mc, self.module, &core, Some(&unit), self.compiler)?;
         let (frozen, own_nodes) = (unit.frozen.into_inner(), unit.own_nodes.get());
         self.own_nodes = own_nodes;
@@ -1572,11 +1414,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         for export in exports.values().chain(hidden.values().map(|(_, export)| export)) {
             todo.extend(export.inline.iter().flat_map(Inline::slots));
         }
-        // A subtype in another module calls the field predicates of its supertype. The constructor's template may not read them,
-        // since the calls in it are inlined.
-        for def in self.structs.values() {
-            todo.extend(def.fields.iter().filter_map(|field| field.holder));
-        }
         let mut named = HashMap::default();
         let mut seen = HashSet::default();
         while let Some(slot) = todo.pop() {
@@ -1602,23 +1439,23 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
     fn export(&self, slot: u32) -> Export {
         let mutable = self.assigned.contains(&slot);
         // Do not inline procedures that read mutated module slots; otherwise callers would observe stale values captured at import time.
-        let kept = self.compiler.options().cp0.contains(Cp0Passes::EXPORT) || self.struct_slots.contains(&slot);
+        let kept = self.compiler.options().cp0.contains(Cp0Passes::EXPORT) || self.type_slots.contains(&slot);
         let inline = if mutable || !kept {
             None
         } else {
             self.procedures.get(&slot).map(|(inline, _)| inline).or(self.inlines.get(&slot).map(|inline| &**inline)).filter(|inline| inline.slots().all(|read| !self.assigned.contains(&read))).cloned()
         };
-        Export { slot, mutable, inline, structure: self.structs.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false }
+        Export { slot, mutable, inline, table_type: self.types.get(&slot).cloned().map(Box::new), transformer: None, for_syntax: false }
     }
 
     /// Builds a macro [`Export`] for transformer `slot` and `language` tag.
     fn transformer(slot: u32, language: u8) -> Export {
-        Export { slot, mutable: false, inline: None, structure: None, transformer: Some(language), for_syntax: false }
+        Export { slot, mutable: false, inline: None, table_type: None, transformer: Some(language), for_syntax: false }
     }
 
     /// Builds the [`Export`] of the compile-time variable whose box is in `slot`.
     fn compile_time(slot: u32) -> Export {
-        Export { slot, mutable: false, inline: None, structure: None, transformer: None, for_syntax: true }
+        Export { slot, mutable: false, inline: None, table_type: None, transformer: None, for_syntax: true }
     }
 
     /// Returns the name of variable `slot` as text.
@@ -1661,13 +1498,6 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
                     forwards.insert(name.clone(), Forward { holder, name: import.name.into() });
                     continue;
                 }
-                // Bind the export to the struct type descriptor slot rather than the constructor, restricting use to pattern matching.
-                Provided::Matching(constructor) => {
-                    let def = self.structs.get(&constructor).expect("a struct's constructor").clone();
-                    let mut out = self.export(def.kind);
-                    out.structure = Some(Box::new(StructDef { sealed: true, match_only: true, ..def }));
-                    out
-                }
             };
             exports.insert(name.clone(), out);
         }
@@ -1675,7 +1505,7 @@ impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
         for &(ref external, provided) in &self.exports {
             let slot = match provided {
                 Provided::Variable(slot) | Provided::Macro(slot, _) | Provided::CompileTime(slot) => slot,
-                Provided::Matching(_) | Provided::Forward(..) => continue,
+                Provided::Forward(..) => continue,
             };
             let internal = self.text(mc, slot);
             if internal != **external {

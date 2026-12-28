@@ -217,8 +217,6 @@ exports! {
     fn gch_table_get(table: value, key: value) -> value = crate::collections::table_get;
     fn gc_table_get_hinted(table: value, key: value, cell: u32) -> value = crate::hints::table_get_hinted;
     fn gc_table_set_hinted(cell: u32) -> value = crate::hints::table_set_hinted;
-    fn gcc_dot_ref_hinted(cell: u32) -> value = crate::hints::dot_ref_hinted;
-    fn gcc_dot_set_hinted(cell: u32) -> value = crate::hints::dot_set_hinted;
     fn gch_table_has(table: value, key: value) -> i32 = crate::collections::table_has;
     fn gch_table_set(table: value, key: value, val: value) -> i32 = crate::collections::table_set;
     fn gch_table_delete(table: value, key: value) -> i32 = crate::collections::table_delete;
@@ -226,7 +224,8 @@ exports! {
     fn gch_table_freeze(table: value) -> i32 = crate::collections::table_freeze;
     fn gch_shape_from_scratch(count: u32, len: u32) -> value = crate::collections::shape_from_scratch;
     fn gch_shaped_table(shape: value, count: u32) -> value = crate::collections::shaped_table;
-    fn gch_shape_freeze_keys(shape: value, keys: value) -> value = crate::collections::shape_freeze_keys;
+    fn gch_shape_freeze_keys(shape: value, keys: u64) -> value = crate::collections::shape_freeze_keys;
+    fn gch_table_type(count: u32, len: u32, mutable: u64, meta: value) -> value = crate::collections::table_type;
     fn gch_string_len(s: value) -> i32 = crate::collections::string_len;
     fn gch_string_byte_len(s: value) -> i32 = crate::collections::string_byte_len;
 }
@@ -242,7 +241,7 @@ exports! {
 }
 
 // ---------------------------------------------------------------------------
-// Boxes, closures, structs/subtypes, control objects, externals
+// Boxes, closures, control objects, externals
 // ---------------------------------------------------------------------------
 
 exports! {
@@ -308,6 +307,7 @@ exports! {
     fn gch_resume_coroutine_error(co: value, error: value) -> i32 = crate::calls::resume_coroutine_error;
     fn gch_run_close(co: value, renew: value) -> i32 = crate::calls::run_close;
     fn gch_load_module(name: value, sources: value, libraries: value, implicit: value) -> value = crate::compile::load_module;
+    fn gch_type_module(name: value, count: u32) -> value = crate::compile::type_module;
     fn gch_set_hosts(decls: value) -> i32 = crate::compile::set_hosts;
     fn gch_host_clash() -> i32 = crate::compile::host_clash;
     fn gch_compiler_options_addr() -> u32 = crate::compile::compiler_options_addr;

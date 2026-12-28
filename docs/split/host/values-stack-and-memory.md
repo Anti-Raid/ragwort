@@ -46,7 +46,7 @@ Every runtime export resets the little-endian `i32` at `gc_last_error_addr()` to
 | `ERR_TYPE` | `3` | Wrong Ragwort value type for the operation. |
 | `ERR_OUT_OF_BOUNDS` | `4` | Index/slice out of bounds, capacity exceeded, or length overflows `i32`. |
 | `ERR_IMMUTABLE` | `5` | Attempted to mutate an immutable or frozen object. |
-| `ERR_INVALID_ARG` | `6` | Invalid argument (e.g., invalid UTF-8, duplicate key/host name, invalid coroutine state transition, unknown compiler option bit). |
+| `ERR_INVALID_ARG` | `6` | Invalid argument (e.g., invalid UTF-8, duplicate host name, invalid coroutine state transition, unknown compiler option bit). |
 | `ERR_NOT_FOUND` | `7` | Key not found (e.g., `gch_table_get`, `gch_host_clash`). |
 | `ERR_OUT_OF_WORK` | `8` | Shared work/fuel allowance ran out. |
 | *(reserved)* | `9` | Internal use only; never returned by the ABI. |
@@ -56,6 +56,7 @@ Every runtime export resets the little-endian `i32` at `gc_last_error_addr()` to
 | `STATUS_HOST_YIELDED` | `13` | A host call yielded to the host via `HOST_YIELD` (value or `VALUES` in `Window.value`). |
 | `ERR_BUSY` | `14` | Compiled code is currently running, so `gch_collect*`, `gch_trim`, `gch_init`, or `gch_reset` cannot run yet. |
 | `ERR_NO_FIELD` | `15` | A sealed table lacks the key that you tried to set. Compiled code also gets it when it reads an absent key of a strict table. |
+| `ERR_DUPLICATE` | `16` | Two names that must differ are the same: two keys of a shape or a table type, or two types in one module of types. |
 
 ---
 
@@ -158,10 +159,11 @@ Call `gch_scratch_window()` to get the fixed address of the 8-byte `scratch` rec
 
 ### Batch Packing: Multiple Strings or Table Shapes in One Call
 
-To avoid making many Wasm calls when transferring multiple strings or defining a table shape, two exports accept a packed list of strings in the scratch buffer:
+To avoid making many Wasm calls when transferring multiple strings or defining a table shape, three exports accept a packed list of strings in the scratch buffer:
 
 - `gch_strings_from_scratch(count, total_len) -> i32` — creates `count` strings, pushes them onto the active stack in order (growing the stack if needed), and returns the slot index (from `Window.base`) of the first string.
 - `gch_shape_from_scratch(count, total_len) -> u64` — creates a reusable table `Shape` whose keys are the `count` symbol names in that exact order (max 64 keys, no duplicates). Combine this with `gch_shaped_table(shape, count)` to build structured objects/records quickly. If programs must not change some of the fields, pass the shape through `gch_shape_freeze_keys(shape, keys)` once and use the shape it returns.
+- `gch_table_type(count, total_len, mutable, meta) -> u64` — creates a table type. The first name is the name of the type, and the others are its keys. See [Table Types](#table-types).
 
 **Packed wire format:** First write `count` little-endian `u32` byte lengths, immediately followed by the raw UTF-8 bytes of each string concatenated back-to-back. `total_len` is `4 * count + sum(lengths)`.
 
@@ -171,3 +173,16 @@ Example for `"id"` (2 bytes) and `"name"` (4 bytes) — `count = 2`, `total_len 
 02 00 00 00   04 00 00 00   69 64   6e 61 6d 65
 [len = 2]     [len = 4]     "id"    "name"
 ```
+
+### Table Types
+
+A table type is a shape whose tables have exactly its keys. Programs can't add or delete a key, reading a key that the type lacks is an error, and only the keys that you name as mutable can change. Use one for data with fixed fields, such as a message or an event, so that a misspelled field is an error.
+
+Scripts make types with `define-table-type`. A host has two ways to get one:
+
+1. **Take the type of a module.** A library has `(define-table-type message (id (content #:mutable)))` and provides `message-type`. Read it once with `gch_module_get`. Scripts can then use the fields in `match`.
+2. **Make the type** with `gch_table_type`, and give it to scripts in a module: see [A Module of Table Types](loading-and-coroutines.md#a-module-of-table-types-gch_type_module). Scripts can then do everything that they can do with a type of a library. You can also pass the type as a plain value. Then scripts can only read fields and test for it with `(table-of-type? v type)`, because `match` needs to know the fields when the script is compiled.
+
+Then make tables with `gch_shaped_table(type, count)`, or write them [in linear memory](optional-fast-paths.md) as for any shape. Each call of `gch_table_type` gives a new type, also for the same names, so make it once and keep it in a root slot.
+
+To find out if a table has a type, read its shape: `table_record.shape`, or `table.shape` of the table at `table_record.own` if that isn't `0`. Follow `shape.thawed` if it isn't `0`, then `shape.plain` if it isn't `0`. The table has the type if you arrive at the type itself. A shape is a type if `shape.props` has the bit `shape.typed`.

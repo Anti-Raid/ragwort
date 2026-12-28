@@ -1,15 +1,16 @@
 //! Writes values as Scheme text, as R7RS's `write` and `display` do.
 //!
 //! - The output of `write` reads back as the value that was written. The exceptions are values with no
-//!   read syntax: tables, structs, and procedures and other objects that are written as `#<...>`.
+//!   read syntax: tables, and procedures and other objects that are written as `#<...>`.
 //! - A symbol that would not read back as itself is written between `|`s, in the form that the parser reads.
-//! - A table is written as `#table((key . value) ...)`, with its entries in the order in which they were added.
+//! - A table is written as `#table((key . value) ...)`, with its entries in the order in which they were added. One with a type is written as
+//!   `#(struct:name value ...)`.
 //!   That form does not read back.
 //!
 //! Cycles, shared data and the output limit:
 //!
 //! - Pairs and immutable vectors cannot change after they are created. So every cycle goes through
-//!   a mutable vector, a struct or a table.
+//!   a mutable vector or a table.
 //! - `write` and `display` label each of those containers that a cycle leads back to. The first
 //!   occurrence is written as `#n=` and the datum, and each later occurrence as `#n#`. So printing always terminates.
 //! - Labels are the only output that the reader does not read back. A cyclic value has no other written form.
@@ -37,14 +38,12 @@ use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{self, StrError, Strings};
 use ragwort_common_types::symbol::{Keyword, Symbol};
 use ragwort_common_types::syntax::{Abbreviation, Syntax, SyntaxKind};
-use ragwort_common_types::table::Table;
+use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::{AnyVector, Vector};
 use ragwort_common_core::{Fault, Fuel, PrinterDef};
 use ragwort_common_core::failure::Failure;
 use ragwort_common_core::report::{CodeInfo, Mismatch, Name, Report, Reports};
 use ragwort_common_core::objects::{Condition, ConditionFields, EphemeronTable, StringBuffer, StringBuilder, WeakRef};
-use ragwort_common_core::objects::{Struct, StructFields, StructType, StructTypeFields};
-use ragwort_common_core::structs::{Structs, TypeFlags};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -240,7 +239,6 @@ fn is_container<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
         || Table::of(value).is_some()
         || Syntax::of(value).is_some()
         || value.downcast::<Condition>(mc).is_some()
-        || value.downcast::<Struct>(mc).is_some()
 }
 
 /// Returns the `i`th of the values held by `value` that the printer writes, or `None` if there are no more.
@@ -262,38 +260,25 @@ fn child<'gc>(mc: &Mutation<'gc>, value: Value<'gc>, i: usize) -> Option<Value<'
             None
         };
     }
-    // Private fields are left out, as `struct->list` leaves them out.
-    if let Some(made) = value.downcast::<Struct>(mc) {
-        let fields = made.items(mc);
-        let index = match made.kind(mc) {
-            Some(kind) => Structs(mc).public_field(kind, i)?,
-            None => i,
-        };
-        return if index < fields.len() {
-            Some(fields.get(index))
-        } else {
-            None
-        };
-    }
     let condition = value.downcast::<Condition>(mc)?;
     [condition.message(mc), condition.irritants(mc)].get(i).copied()
 }
 
-/// Returns the labels for the mutable vectors, structs and tables in `root` that a cycle leads back to. Each container that the walk visits adds at least
+/// Returns the labels for the mutable vectors and tables in `root` that a cycle leads back to. Each container that the walk visits adds at least
 /// one byte to the output, so the walk fails once it has visited more than `limit` containers. Syntax objects are not counted, because nested syntax is written as its datum alone.
 fn cycles<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map<Label>, PrintError> {
     let (mut on_path, mut labels) = (Map::default(), Map::default());
     let growth = Growth(mc);
-    fn mutable<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-        Vector::of(value).is_some() || Table::of(value).is_some() || value.downcast::<Struct>(mc).is_some()
+    fn mutable(value: Value<'_>) -> bool {
+        Vector::of(value).is_some() || Table::of(value).is_some()
     }
-    if mutable(mc, root) {
+    if mutable(root) {
         on_path.insert(root.to_bits(), ());
     }
     let (mut path, mut walked) = (vec![(root, 0)], 0usize);
     while let Some((parent, index)) = path.last_mut() {
         let Some(item) = child(mc, *parent, *index) else {
-            if mutable(mc, *parent) {
+            if mutable(*parent) {
                 on_path.remove(&parent.to_bits());
             }
             path.pop();
@@ -307,7 +292,7 @@ fn cycles<'gc>(mc: &Mutation<'gc>, root: Value<'gc>, limit: usize) -> Result<Map
         if !is_container(mc, item) {
             continue;
         }
-        if mutable(mc, item) {
+        if mutable(item) {
             // A labelled container is written in full once and as its label after that, so it is not walked again.
             if on_path.contains_key(&item.to_bits()) || labels.contains_key(&item.to_bits()) {
                 growth.map(&labels)?;
@@ -409,8 +394,10 @@ enum Work<'gc> {
     Fault(Fault),
     /// The rest of a list, after an item.
     Tail(Value<'gc>),
-    /// The items of a vector or the fields of a struct, from index `at` on.
+    /// The items of a vector, from index `at` on.
     Items(Value<'gc>, usize),
+    /// The values of a table with a type, from field number `at` on.
+    Fields(Table<'gc>, usize),
     /// The entries of a table from entry number `at` on. The flag is true if an entry was already written, so the next entry needs a space before it.
     Entries(Table<'gc>, usize, bool),
     /// Marks the end of the datum of the outermost syntax object.
@@ -465,6 +452,12 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
                         work.extend([Work::Items(of, at + 1), Work::Value(item)]);
                     }
                 }
+                Work::Fields(table, at) => {
+                    if let Some(value) = table.held(self.mc, 2 * at + 1) {
+                        self.out.push(' ');
+                        work.extend([Work::Fields(table, at + 1), Work::Value(value)]);
+                    }
+                }
                 Work::Entries(table, mut at, written) => {
                     // Both slots of a removed entry hold `Value::BROKEN`. Such an entry is skipped.
                     while table.held(self.mc, 2 * at) == Some(Value::BROKEN) {
@@ -511,6 +504,16 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
         } else if AnyVector::of(value).is_some() {
             self.out.push_str("#(");
             work.extend([Work::Text(")"), Work::Items(value, 0)]);
+        } else if let Some(table) = Table::of(value)
+            && let Some(kind) = table.type_of(mc)
+        {
+            self.out.push_str("#(struct:");
+            self.type_name(kind.name(mc).map(|name| name.value(mc)));
+            work.extend([Work::Text(")"), Work::Fields(table, 0)]);
+        } else if let Some(kind) = Shape::of_type(mc, value) {
+            self.out.push_str("#<table-type:");
+            self.type_name(kind.name(mc).map(|name| name.value(mc)));
+            self.out.push('>');
         } else if let Some(table) = Table::of(value) {
             self.out.push_str("#table(");
             work.extend([Work::Text(")"), Work::Entries(table, 0, false)]);
@@ -518,37 +521,13 @@ impl<'gc, C: CodeInfo<'gc>> Printer<'_, 'gc, C> {
             self.syntax(syntax, work);
         } else if let Some(condition) = value.downcast::<Condition>(mc) {
             self.condition(condition, work)?;
-        } else if let Some(made) = value.downcast::<Struct>(mc)
-            && let Some(kind) = made.kind(mc)
-            && Structs(mc).type_flags(kind).contains(TypeFlags::VARIANT)
-        {
-            // A variant is written as it is made: `(Some 1)`, or `None` without fields.
-            if made.items(mc).is_empty() {
-                self.type_name(Some(kind.name(mc)));
-            } else {
-                self.out.push('(');
-                self.type_name(Some(kind.name(mc)));
-                self.out.push(' ');
-                work.extend([Work::Text(")"), Work::Items(value, 0)]);
-            }
-        } else if let Some(made) = value.downcast::<Struct>(mc) {
-            self.out.push_str("#(struct:");
-            self.type_name(made.kind(mc).map(|kind| kind.name(mc)));
-            if child(mc, value, 0).is_some() {
-                self.out.push(' ');
-            }
-            work.extend([Work::Text(")"), Work::Items(value, 0)]);
-        } else if let Some(kind) = value.downcast::<StructType>(mc) {
-            self.out.push_str("#<struct-type:");
-            self.type_name(Some(kind.name(mc)));
-            self.out.push('>');
         } else {
             self.atom(value)?;
         }
         Ok(())
     }
 
-    /// Writes the name of a struct type as plain text, never between `|`s.
+    /// Writes the name of a table type as plain text, never between `|`s.
     fn type_name(&mut self, name: Option<Value<'gc>>) {
         if let Some(name) = name.and_then(Symbol::of) {
             let _ = write!(self.out, "{}", string::display(&self.strings, name.name(self.mc)));

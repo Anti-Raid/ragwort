@@ -64,11 +64,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         then.extend([Task::At(site), Task::Call(count)]);
     }
 
-    /// Schedules worklist tasks to optimize the body of `fun`: stashes module-slot facts before entry, evaluates the body, and rolls back local facts learned within it upon exit.
+    /// Schedules worklist tasks to optimize the body of `fun`: evaluates the body of each clause.
     pub(super) fn body_tasks(&self, fun: Fun<'s>) -> Vec<Task<'s, 'd, 'gc>> {
-        let mut tasks = Vec::with_capacity(4 * self.src[self.src[fun].clauses].len());
+        let mut tasks = Vec::with_capacity(self.src[self.src[fun].clauses].len());
         for &clause in &self.src[self.src[fun].clauses] {
-            tasks.extend([Task::Hide, Task::Expr(clause.body), Task::Forget(self.learned.len()), Task::Show]);
+            tasks.push(Task::Expr(clause.body));
         }
         tasks
     }
@@ -158,8 +158,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 let params = self.out[func.params].to_vec();
                 self.inlined_out(self.out[fun].id, func.body, self.out.current());
                 let binds = self.bind_done(params, func.rest, args).into_iter().map(|(var, expr)| Bind::Val(var, expr)).collect();
-                // The pre-optimized lambda body may contain arbitrary calls with side effects; clear module-slot facts.
-                self.slot_derived.clear();
                 self.finish_let(binds, func.body)
             }
             // A call of a local procedure is integrated under a trial. The wrappers apply to what the trial builds.
@@ -182,7 +180,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     self.uncount(2);
                 }
                 let args = self.out.list(args);
-                self.slot_derived.clear();
                 self.out.add(Node::App(function, args))
             }
         };

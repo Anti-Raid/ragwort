@@ -308,6 +308,10 @@ pub const SHAPE_PAIRS: usize = objects::TableShape::PAIRS.index();
 pub const SHAPE_COUNT: usize = objects::TableShape::COUNT.index();
 /// The field of a shape that is not 0 if the shape is one of frozen tables.
 pub const SHAPE_THAWED: usize = objects::TableShape::THAWED.index();
+/// The field of a shape that holds the word index of the shape that it is a twin of, or 0.
+pub const SHAPE_PLAIN: usize = objects::TableShape::PLAIN.index();
+/// The bit of `props` in a shape that is a table type, or a twin of one.
+pub const SHAPE_TYPED: u32 = crate::table::TYPED;
 /// The bit of the header of a table without a shape, or of a shape, that says that reading an absent key is an error.
 pub const TABLE_STRICT: u64 = (crate::table::STRICT as u64) << HEADER_BITS_SHIFT;
 /// The field of a shape with one bit for each read-only key: bit `n` is for the key at position `n`.

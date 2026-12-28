@@ -33,7 +33,7 @@ pub(super) const MAX_SCORE: usize = 48;
 /// The most tasks that a trial may run.
 pub(super) const MAX_EFFORT: u64 = 1000;
 
-impl Trial<'_, '_, '_> {
+impl Trial<'_, '_> {
     /// Returns the number of trials that a form of `nodes` nodes may start.
     pub(super) fn budget(nodes: usize) -> usize {
         16 + nodes / 2
@@ -228,15 +228,6 @@ impl<K: Copy + Eq + Hash, V: Clone> Logged<K, V> {
         old
     }
 
-    pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if self.logging
-            && let Some(value) = self.map.get(key)
-        {
-            self.log.push((*key, Some(value.clone())));
-        }
-        self.map.get_mut(key)
-    }
-
     /// Returns the length of the log, for [`Logged::rewind`].
     pub(super) fn mark(&self) -> usize {
         self.log.len()
@@ -343,8 +334,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let source = match self.out[function] {
             Node::Quote(value) => Source::Import(*self.imports.get(&value.to_bits())?),
             Node::Intrinsic(Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), _) => {
-                if self.unit?.struct_call(slot, count).is_some() {
-                    return Some((Source::Struct(slot), 0));
+                if self.unit?.type_call(slot, count).is_some() {
+                    return Some((Source::Type(slot), 0));
                 }
                 Source::Own(slot)
             }
@@ -359,7 +350,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 }
                 (own.inline.clause(count)?.params.len as usize, own.guarded)
             }
-            Source::Struct(_) => return None,
+            Source::Type(_) => return None,
         };
         // Each element of a rest list is a `cons`.
         if count.saturating_sub(fixed) > MAX_REST_INLINE {
@@ -398,7 +389,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let unit = self.unit;
         let mut check = false;
         let (inline, procedure, origin, guarded, who, name) = match source {
-            Source::Struct(slot) => return self.integrate_struct(slot, function, operands, site, then),
+            Source::Type(slot) => return self.integrate_type_call(slot, function, operands, site, then),
             Source::Import(import) => {
                 let Some((inline, procedure)) = import.template(self.mc, count) else { return self.residual(function, operands, site, then) };
                 // An expansion of a wrapper records no inlined call, so it needs no name.
@@ -616,11 +607,11 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         then.extend([Task::At(site), Task::App(count)]);
     }
 
-    /// Integrates the template of struct procedure `slot`. It is one operation, so no trial is needed.
-    fn integrate_struct(&mut self, slot: u32, function: Id<'d>, operands: Vec<Arg<'s, 'd>>, site: u32, then: &mut Vec<Task<'s, 'd, 'gc>>) {
+    /// Integrates the template of the procedure `slot` of a table type. It is one operation, so no trial is needed.
+    fn integrate_type_call(&mut self, slot: u32, function: Id<'d>, operands: Vec<Arg<'s, 'd>>, site: u32, then: &mut Vec<Task<'s, 'd, 'gc>>) {
         let count = operands.len();
         let Some(unit) = self.unit else { return self.residual(function, operands, site, then) };
-        let Some(call) = unit.struct_call(slot, count) else { return self.residual(function, operands, site, then) };
+        let Some(call) = unit.type_call(slot, count) else { return self.residual(function, operands, site, then) };
         let (inline, _, _) = call.parts();
         let Some(clause) = self.expand(&inline, &operands, Origin::Own(unit), None, None, false, site) else { return self.residual(function, operands, site, then) };
         let mut binds = Vec::with_capacity(count + 1);
@@ -863,8 +854,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             vals: self.vals.len(),
             arms: self.arms.len(),
             lets: self.lets.len(),
-            learned: self.learned.len(),
-            hidden: self.hidden.len(),
             operands: self.operands.len(),
             logs: self.log_marks(),
             kept: self.kept_log.len(),
@@ -872,7 +861,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             out_sites: self.out_sites.len(),
             sites: self.names.sites.mark(),
             next_var: self.supply.next_var,
-            slot_derived: self.slot_derived.clone(),
             rule_depth: self.rule_depth,
             rule_budget: self.rule_budget,
             out: self.out.nodes().len(),
@@ -938,13 +926,10 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.vals.truncate(trial.vals);
         self.arms.truncate(trial.arms);
         self.lets.truncate(trial.lets);
-        self.learned.truncate(trial.learned);
-        self.hidden.truncate(trial.hidden);
         self.operands.truncate(trial.operands);
         self.names.sites.rewind(trial.sites);
         // Lambda IDs are not reused: the descriptions of the lambdas that the trial made stay, unused.
         self.supply.next_var = trial.next_var;
-        self.slot_derived = trial.slot_derived;
         self.rule_depth = trial.rule_depth;
         self.rule_budget = trial.rule_budget;
         let built = self.out.nodes().len();
@@ -980,10 +965,8 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.lone_funcs.log(on);
         self.known_pairs.log(on);
         self.known_made.log(on);
-        self.known_structs.log(on);
         self.known_kinds.log(on);
         self.known_tables.log(on);
-        self.derived.log(on);
         if !on {
             self.kept_log.clear();
             self.src_sites.clear();
@@ -992,7 +975,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     }
 
     /// Returns the lengths of the logs, in the order [`Cp0::rewind_logs`] reads them.
-    fn log_marks(&self) -> [usize; 16] {
+    fn log_marks(&self) -> [usize; 14] {
         [
             self.uses.mark(),
             self.used.mark(),
@@ -1006,15 +989,13 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             self.lone_funcs.mark(),
             self.known_pairs.mark(),
             self.known_made.mark(),
-            self.known_structs.mark(),
             self.known_kinds.mark(),
             self.known_tables.mark(),
-            self.derived.mark(),
         ]
     }
 
-    fn rewind_logs(&mut self, marks: &[usize; 16]) {
-        let &[uses, used, assigned, subst, truthy, falsy, pred, single, local, lone, pairs, made, structs, kinds, tables, derived] = marks;
+    fn rewind_logs(&mut self, marks: &[usize; 14]) {
+        let &[uses, used, assigned, subst, truthy, falsy, pred, single, local, lone, pairs, made, kinds, tables] = marks;
         self.uses.rewind(uses);
         self.used.rewind(used);
         self.assigned.rewind(assigned);
@@ -1027,9 +1008,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         self.lone_funcs.rewind(lone);
         self.known_pairs.rewind(pairs);
         self.known_made.rewind(made);
-        self.known_structs.rewind(structs);
         self.known_kinds.rewind(kinds);
         self.known_tables.rewind(tables);
-        self.derived.rewind(derived);
     }
 }

@@ -1,5 +1,5 @@
 //! Standalone WebAssembly GC/runtime module (`ragwort_wasm_gc.wasm`) exposing Ragwort's
-//! collector, core data structures, structs/subtypes, Direct+Resume control objects, and host
+//! collector, core data structures, Direct+Resume control objects, and host
 //! external handles to AOT-compiled Wasm modules over a flat `extern "C"` ABI.
 //!
 //! All `Value` arguments and return values cross the ABI as raw `u64` bit patterns
@@ -36,7 +36,7 @@ use ragwort_common_types::string::{self, Str, Strings};
 use ragwort_common_types::symbol::{Symbol, Symbols};
 
 pub use ragwort_wasm_layout::{
-    ERR_BUSY, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NO_FIELD, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK,
+    ERR_BUSY, ERR_DUPLICATE, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NO_FIELD, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK,
     ERR_TYPE, ERROR_SENTINEL, OK,
 };
 
@@ -642,7 +642,6 @@ pub fn init(limit_bytes: u32, roots: u32) -> i32 {
             // even before Rust ever allocates one.
             let registered = ragwort_common_types::pair::Pairs::register(&mut arena)
                 .and_then(|()| ragwort_common_types::vector::Vectors::register(&mut arena))
-                .and_then(|()| arena.register::<ragwort_common_core::objects::Struct>())
                 .and_then(|()| arena.register::<ragwort_common_core::objects::Box>())
                 .and_then(|()| ragwort_common_types::external::ExternalRefs::register(&mut arena))
                 .and_then(|()| ragwort_common_types::table::Tables::register(&mut arena))

@@ -18,7 +18,6 @@ pub mod report;
 pub mod module;
 pub mod objects;
 pub mod printer;
-pub mod structs;
 pub mod syntax;
 pub mod syntax_case;
 

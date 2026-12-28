@@ -23,6 +23,8 @@ pub enum Fault {
     Immutable,
     /// A sealed table lacks the key that was to be set.
     NoField,
+    /// Two names that must differ are the same, such as two keys of a shape or two types of a module.
+    Duplicate,
     /// The coroutine yielded and can still go on, so it is not free for other code. See
     /// [`Host::run_in_coroutine`](crate::host::Host::run_in_coroutine).
     Suspended,
@@ -42,7 +44,7 @@ impl Fault {
             Fault::OutOfMemory => ErrorKind::OutOfMemory,
             Fault::OutOfFuel => ErrorKind::OutOfFuel,
             Fault::WrongType => ErrorKind::WrongType,
-            Fault::OutOfRange | Fault::TooDeep => ErrorKind::OutOfRange,
+            Fault::OutOfRange | Fault::Duplicate | Fault::TooDeep => ErrorKind::OutOfRange,
             Fault::Immutable => ErrorKind::Immutable,
             Fault::NoField => ErrorKind::NoField,
             Fault::Suspended | Fault::Busy => ErrorKind::NotPending,
@@ -65,6 +67,7 @@ impl fmt::Display for Fault {
             Fault::OutOfRange => "out of range",
             Fault::Immutable => "immutable object",
             Fault::NoField => "no such field",
+            Fault::Duplicate => "duplicate name",
             Fault::Suspended => "the coroutine is suspended: resume or reset it",
             Fault::Busy => "the coroutine is running",
             Fault::TooDeep => "too many host functions run code inside each other",

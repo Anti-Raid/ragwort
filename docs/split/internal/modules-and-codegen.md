@@ -38,7 +38,7 @@ Each compiled form owns one **program vector** stored in its dedicated host root
 - Each region function reloads the program vector from root slot `r` on entry (so it always finds it even after moving GCs), then reads module variables and constants via plain unchecked memory loads at fixed offsets (safe because `init` validated the vector length once — **a host must never overwrite root slot `r` while the form is live**).
 - Constants that fit directly in a 64-bit `Value` (immediates) are embedded as Wasm `i64.const` instructions and don't take a program-vector slot.
 - Because `gch_load_module` compiles inside the same arena where the code runs, heap constants are stored **directly as live object references** by `gch_program` (no serialization/deserialization):
-  - Shared objects across forms (struct types, uninterned symbols, syntax scopes) preserve `eq?` identity.
+  - Shared objects across forms (table types, uninterned symbols, syntax scopes) preserve `eq?` identity.
   - Mutable quoted constants are shared across runs.
   - Two compiler-generated constants also live here: `WasmClauses` tables for `case-lambda`, and the form's **sites vector** for tracebacks.
 - **Cross-library variables:** If a required library's exported variable is never mutated with `set!`, its value is captured directly as a constant at compile time. If it *can* be mutated, the required library's module vector is stored as a constant and read via `module-ref` so mutations remain visible.
@@ -87,7 +87,7 @@ Because a non-moving GC can run during any allocating runtime call — and the G
 
 **Where spills happen (only on paths that can actually collect):**
 - `gci_<name>` (and spread intrinsics `gcc_stack_spread` + `gci_<name>`): live values go right below the arguments with one combined space check.
-- Slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector`, `gci_make-struct`, `gci_make-shaped-table`) and inline table ops (`gc_table_get_hinted`, `gc_table_set_hinted`, `gcc_dot_ref_hinted`, `gcc_dot_set_hinted`). Fast paths spill nothing.
+- Slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector`, `gci_make-typed-table`) and inline table ops (`gc_table_get_hinted`, `gc_table_set_hinted`). Fast paths spill nothing.
 - `gcc_make_case_closure`, `gcc_running`, `gc_make_coroutine`, `gc_error_irritants`.
 - Native leaf calls (whose bodies may call allocating exports).
 - Loops building argument lists with `gc_cons`.
@@ -133,8 +133,7 @@ Cold or bulky code paths are factored into shared Wasm helper functions emitted 
 | **Table write call** | Table write helper returned `BROKEN` | live values to spill, `table`, `key`, `value`, `cell_addr` |
 | **Flonum op** | Arithmetic/comparison (`+`, `-`, `*`, `/`, `=`, `<`, `>`, `<=`, `>=`) on inline flonums / mixed fixnum+flonum | two operands (returns `BROKEN` for boxed/NaN/Inf/edge cases -> intrinsic) |
 | **Keyed read / write** | Dynamic-key `table-ref` / `table-has?` / `table-set!` | `table`, `key`, and `default` or `value` (returns `BROKEN` -> intrinsic) |
-| **Struct field** | Struct accessors, and field reads where the type is already known | `struct`, `struct_type`, `field_index`; or `struct`, `field_index` (returns `BROKEN` -> intrinsic) |
-| **Struct field write** | Struct mutators, and `(set! p.x v)` where the type is already known | `struct`, `struct_type`, `field_index`, `value` (returns `BROKEN` -> intrinsic) |
+| **Type test** | `table-of-type?` | `table`, `type` (returns `BROKEN` -> intrinsic) |
 | **Table / string length** | `table-length` or `string-length` | `table` or `string` (returns `BROKEN` -> intrinsic) |
 | **Character** | `string-ref` (by index or cursor) | `string`, `index_or_cursor` (returns `BROKEN` -> intrinsic) |
 | **Cursor after** | `string-cursor-after` | `cursor`, `char` (returns `BROKEN` -> intrinsic) |

@@ -1,4 +1,4 @@
-; scheme/core: equality, booleans, symbols, keywords, boxes, multiple values, and what a program can ask about procedures, structs and external references. Most procedures wrap an intrinsic of the VM. A helper procedure is bound with
+; scheme/core: equality, booleans, symbols, keywords, boxes, multiple values, and what a program can ask about procedures and external references. Most procedures wrap an intrinsic of the VM. A helper procedure is bound with
 ; letrec around the procedure that uses it, so it is created once and the library does not export it.
 
 (provide (all-var-defined-out))
@@ -110,18 +110,9 @@
 (define symbol-interned? (lambda (s) (rg/intr symbol-interned? s)))
 (define external? (lambda (x) (rg/intr external? x)))
 (define external-kind (lambda (x) (rg/intr external-kind x)))
-(define struct? (lambda (v) (rg/intr struct? v)))
-(define struct-type? (lambda (v) (rg/intr struct-type? v)))
-(define struct-derived-from? (lambda (v type) (rg/intr struct-derived-from? v type)))
-(define struct-type (lambda (s) (rg/intr struct-type s)))
-(define struct->list (lambda (s) (rg/intr struct->list s)))
-(define struct-meta (lambda (v) (rg/intr struct-meta v)))
-(define struct-meta-ref (lambda (v key) (rg/intr struct-meta-ref v key)))
-(define struct-fields (lambda (type) (rg/intr struct-fields type)))
-(define struct-field-mutable? (lambda (type k) (rg/intr struct-field-mutable? type k)))
 
 ; `(or/c pred ...)` returns a predicate that is true for a value if one of the predicates is. `(and/c pred ...)` is true if all are,
-; and `(not/c pred)` if `pred` is not. They are for the predicate of a struct field, such as `[nick (or/c string? none?)]`.
+; and `(not/c pred)` if `pred` is not.
 (define or/c
   (case-lambda
     ((p) p)

@@ -62,6 +62,16 @@
 //! ([`Table::make_strict`]) lacks is an error of the program. The table only knows that it is strict: [`Table::find`] finds nothing, and the
 //! operation that reads raises the error. Shapes have twins for both, as for read-only keys. A copy is strict if the table is, and never sealed.
 //!
+//! # Table types
+//!
+//! A type ([`Tables::make_type`]) is a named shape that only its own tables have. Its tables are sealed and strict, their keys are read-only unless the type says
+//! otherwise, and they stay tables of the type for good ([`Table::is_of`]).
+//!
+//! - It shares the arrays of the ordinary shape with the same keys, as a twin does.
+//! - In the shape tree it is a child of the root, under an uninterned symbol with the name of the type. So no table reaches it by its keys, and a
+//!   collection that frees it is noticed as for any other shape.
+//! - A frozen table of the type has a twin of the type, and [`Shape::type_of`] leads back.
+//!
 //! Shape keys must compare by value (strings, symbols, numbers, characters, booleans, or
 //! value-compared external refs); identity-hashed keys cannot be shaped because GC evacuation
 //! changes their hashes.
@@ -105,6 +115,8 @@ const LOCKED: u32 = 1 << 1;
 const SEALED: u32 = 1 << 2;
 /// Property of a table without a shape, or of a shape: reading an absent key is an error.
 pub(crate) const STRICT: u32 = 1 << 3;
+/// Property of a shape: it is a type or a twin of one.
+pub(crate) const TYPED: u32 = 1 << 4;
 /// Minimum value-array capacity for a shaped table.
 const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
@@ -346,6 +358,35 @@ impl<'gc> Shape<'gc> {
         self.0.props(mc) & STRICT != 0
     }
 
+    /// Returns the type that `self` is or is a twin of.
+    pub fn type_of(self, mc: &Mutation<'gc>) -> Option<Self> {
+        if self.0.props(mc) & TYPED == 0 {
+            return None;
+        }
+        Some(self.plain(mc))
+    }
+
+    /// Returns the type `value`, or `None` if it is anything else.
+    pub fn of_type(mc: &Mutation<'gc>, value: Value<'gc>) -> Option<Self> {
+        let shape = Self::of(value)?;
+        shape.type_of(mc).filter(|&plain| plain == shape)
+    }
+
+    /// Returns the name of the type `self`, as an uninterned symbol.
+    pub fn name(self, mc: &Mutation<'gc>) -> Option<Symbol<'gc>> {
+        Symbol::of(self.type_of(mc)?.0.key(mc))
+    }
+
+    /// Gives the type `self` the meta table `meta`. Call it before the first table of the type is made, since a twin copies the meta table.
+    pub fn set_type_meta(self, mc: &Mutation<'gc>, meta: Table<'gc>) {
+        self.0.set_meta(mc, meta.value(mc));
+    }
+
+    /// Returns the meta table of the plain shape: `#f`, or the one of the type.
+    fn plain_meta(self, mc: &Mutation<'gc>) -> Value<'gc> {
+        self.plain(mc).0.meta(mc)
+    }
+
     #[inline]
     fn rules(self, mc: &Mutation<'gc>) -> Rules {
         Rules { locked: self.0.locked(mc), props: self.0.props(mc) }
@@ -369,18 +410,18 @@ impl<'gc> Shape<'gc> {
     /// Returns the shape of tables without a meta table of their own that have `rules`. If the plain shape lists other twins only, it makes one
     /// that is not shared.
     fn with_rules(self, mc: &Mutation<'gc>, rules: Rules) -> Result<Self, OutOfMemory> {
-        match self.with_twin(mc, Value::FALSE, rules)? {
+        let meta = self.plain_meta(mc);
+        match self.with_twin(mc, meta, rules)? {
             Some(twin) => Ok(twin),
-            None => self.plain(mc).new_twin(mc, Value::FALSE, rules),
+            None => self.plain(mc).new_twin(mc, meta, rules),
         }
     }
 
-    /// Returns the twin of the plain shape of `self` for `meta` and `rules`, or the plain shape if `meta` is `#f` and there are no
-    /// rules. The plain shape lists its twins weakly in [`TWINS`] slots. Returns `None` if they all hold other twins, so a meta table made
+    /// Returns the twin of the plain shape of `self` for `meta` and `rules`, or the plain shape if it has both itself. The plain shape lists its twins weakly in [`TWINS`] slots. Returns `None` if they all hold other twins, so a meta table made
     /// for each record never makes a shape for each record.
     fn with_twin(self, mc: &Mutation<'gc>, meta: Value<'gc>, rules: Rules) -> Result<Option<Self>, OutOfMemory> {
         let plain = self.plain(mc);
-        if meta == Value::FALSE && rules == Rules::default() {
+        if meta == plain.0.meta(mc) && rules == plain.rules(mc) {
             return Ok(Some(plain));
         }
         let shape = plain.0;
@@ -858,6 +899,20 @@ impl<'gc> Table<'gc> {
         self.has_prop(mc, STRICT)
     }
 
+    /// Returns the type of the table, or `None` for a table without one.
+    pub fn type_of(self, mc: &Mutation<'gc>) -> Option<Shape<'gc>> {
+        self.holders(mc).0?.type_of(mc)
+    }
+
+    /// Returns whether the table was made as one of the type `kind`.
+    #[inline]
+    pub fn is_of(self, mc: &Mutation<'gc>, kind: Shape<'gc>) -> bool {
+        match self.holders(mc).0 {
+            Some(shape) => shape == kind || shape.type_of(mc) == Some(kind),
+            None => false,
+        }
+    }
+
     /// Returns the shape of the table, a twin or not, and the table that a record has grown into or a growable table is.
     fn holders(self, mc: &Mutation<'gc>) -> (Option<Shape<'gc>>, Option<Inside<'gc>>) {
         match self.0 {
@@ -879,7 +934,7 @@ impl<'gc> Table<'gc> {
 
     fn put_prop(self, mc: &Mutation<'gc>, prop: u32) -> Result<(), Error> {
         match self.holders(mc) {
-            (Some(shape), _) if shape.0.props(mc) & prop != 0 => Ok(()),
+            (Some(shape), _) if shape.0.props(mc) & (prop | TYPED) != 0 => Ok(()),
             (Some(shape), _) => self.put_rules(mc, shape, shape.rules(mc).with(prop)),
             (None, Some(table)) => {
                 table.0.set_props(mc, table.0.props(mc) | prop);
@@ -936,13 +991,13 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Sets the table's meta table, or clears it with `None`. A frozen table keeps the one it has.
+    /// Sets the table's meta table, or clears it with `None`. A frozen table keeps the one it has, and a table with a type the one of the type.
     pub fn set_meta(self, mc: &Mutation<'gc>, meta: Option<Self>) -> Result<(), TableError> {
         let meta = match meta {
             Some(meta) => meta.value(mc),
             None => Value::FALSE,
         };
-        if self.is_frozen(mc) {
+        if self.is_frozen(mc) || self.type_of(mc).is_some() {
             return Err(TableError::Immutable);
         }
         Ok(self.put_meta(mc, meta)?)
@@ -1056,7 +1111,8 @@ impl<'gc> Table<'gc> {
         }
     }
 
-    /// Returns a shallow arena copy of this table that is not frozen, with the same entry order, shape, read-only keys and meta table.
+    /// Returns a shallow arena copy of this table that is not frozen, with the same entry order, shape, read-only keys and meta table. It is sealed only
+    /// if the table has a type, which the copy has too.
     ///
     /// A shaped copy uses a compact record (like [`Tables::shaped`]).
     pub fn copy(self, mc: &Mutation<'gc>) -> Result<Self, Error> {
@@ -1069,7 +1125,7 @@ impl<'gc> Table<'gc> {
         let tables = Tables::new(mc);
         // Copies are mutable; `shape()` unwraps any frozen twin.
         if let Some(mut shape) = self.shape(mc) {
-            if shape.is_sealed(mc) {
+            if shape.is_sealed(mc) && shape.type_of(mc).is_none() {
                 let rules = shape.rules(mc);
                 shape = shape.with_rules(mc, Rules { props: rules.props & !SEALED, ..rules })?;
             }
@@ -1096,6 +1152,37 @@ impl<'gc> Table<'gc> {
         };
         let Some(table) = table else { return Ok(false) };
         Ok(table.find(mc, key)?.is_some_and(|(place, _)| table.is_entry_locked(mc, place.position)))
+    }
+
+    /// Returns the values of both tables, key by key, if they have a value for each key of one shape.
+    pub fn columns(self, mc: &Mutation<'gc>, other: Self) -> Option<Columns<'gc>> {
+        let (first, left) = self.column(mc)?;
+        let (second, right) = other.column(mc)?;
+        if first != second && first.plain(mc) != second.plain(mc) {
+            return None;
+        }
+        let end = first.len(mc);
+        if left.len() < end || right.len() < end {
+            return None;
+        }
+        Some(Columns { left, right, at: 0, end })
+    }
+
+    /// Returns the shape of the table and its values in the order of the keys, if it has a value for each of them.
+    fn column(self, mc: &Mutation<'gc>) -> Option<(Shape<'gc>, Slots<'gc>)> {
+        let (shape, live, values) = match self.holders(mc) {
+            (Some(shape), Some(table)) => (shape, table.len(mc), table.0.pairs(mc)?.items(mc)),
+            (Some(shape), None) => {
+                let Kept::Record(record) = self.0 else { return None };
+                (shape, record.0.live(mc) as usize, record.0.items(mc))
+            }
+            (None, _) => return None,
+        };
+        if live == shape.len(mc) {
+            Some((shape, values))
+        } else {
+            None
+        }
     }
 
     /// Returns an iterator over entries in insertion order.
@@ -1749,6 +1836,31 @@ impl<'gc> Inside<'gc> {
     }
 }
 
+/// The values of two tables with the same keys, from [`Table::columns`].
+#[derive(Clone, Copy)]
+pub struct Columns<'gc> {
+    left: Slots<'gc>,
+    right: Slots<'gc>,
+    at: usize,
+    end: usize,
+}
+
+impl<'gc> Columns<'gc> {
+    /// Returns the next two values that are not the same word, and the number of values passed before them, or `None` for the values if the
+    /// rest are the same.
+    pub fn next_different(&mut self) -> (usize, Option<(Value<'gc>, Value<'gc>)>) {
+        let start = self.at;
+        while self.at < self.end {
+            let (left, right) = (self.left.get(self.at), self.right.get(self.at));
+            self.at += 1;
+            if left != right {
+                return (self.at - 1 - start, Some((left, right)));
+            }
+        }
+        (self.end - start, None)
+    }
+}
+
 /// Iterator over live `(key, value)` entries returned by [`Table::entries`].
 /// Concurrent mutations during iteration may or may not be observed.
 #[derive(Clone, Copy)]
@@ -2185,6 +2297,25 @@ impl<'a, 'gc> Tables<'a, 'gc> {
             shape = shape.child(self.mc, key)?;
         }
         Ok(shape)
+    }
+
+    /// Makes a type named `name` whose tables have the keys `keys`. Those at the bits of `mutable` can change. All its tables have the meta table `meta`,
+    /// if it has one. Every call makes a new type.
+    pub fn make_type(&self, name: string::Str<'gc>, keys: &[Value<'gc>], mutable: u64, meta: Option<Table<'gc>>) -> Result<Shape<'gc>, ShapeError> {
+        let mc = self.mc;
+        let (root, plain) = (self.root()?, self.shape(keys)?.0);
+        let key = Symbols::of_arena(mc)?.unique(&Strings::new(mc), name)?.value(mc);
+        let mut locked = 0;
+        for position in 0..keys.len() {
+            locked |= 1 << position;
+        }
+        let meta = match meta {
+            Some(meta) => meta.value(mc),
+            None => Value::FALSE,
+        };
+        let kind = Shape(objects::TableShape::new(mc, plain.index(mc), plain.pairs(mc), plain.count(mc), Some(root.0), key, None, None, 0, None, None, meta, None, None, locked & !mutable, SEALED | STRICT | TYPED)?);
+        root.adopt(mc, kind, hash(mc, key)?.hash)?;
+        Ok(kind)
     }
 
     /// Returns the empty root [`Shape`] for this arena (lazily created and stored on the intern table).

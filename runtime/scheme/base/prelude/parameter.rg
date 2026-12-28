@@ -11,7 +11,7 @@
 
 ; `parameterize` calls a parameter with `%request` and a value. The parameter returns its key and the converted value.
 (define %request (rg/intr string->uninterned-symbol "parameterize"))
-(struct %setting (key value))
+(define-table-type %setting (key value))
 
 (define make-parameter
   (letrec ((make (lambda (value convert)
@@ -61,4 +61,4 @@
   (syntax-rules ()
     ((_ () body ...) (let () body ...))
     ((_ (setting rest ...) body ...)
-     (with-continuation-mark (%setting-key setting) (%setting-value setting) (%set (rest ...) body ...)))))
+     (with-continuation-mark setting.key setting.value (%set (rest ...) body ...)))))

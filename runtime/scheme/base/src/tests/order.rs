@@ -309,15 +309,14 @@ fn every_compiler_option_gives_the_same_results() {
 /// Returns the reports of `programs`, each of which calls a procedure of the module `lib` with a wrong argument. `lib` is loaded with
 /// `options`, and the programs with the default options.
 fn reported_through(options: CompilerOptions, programs: &[&str]) -> Vec<String> {
-    let lib = "(provide helper own-call twice point point-x set-point-y!)
+    let lib = "(provide helper own-call twice)
         (define (helper x)
           (+ 1 (car x)))
         (define (own-call x)
           (+ 1 (helper x)))
         (define-syntax twice (syntax-rules () ((_ x) (list (hidden x) 1))))
         (define (hidden x)
-          (list (cdr x)))
-        (struct point (x (y integer? #:mutable)))";
+          (list (cdr x)))";
     let mut repl = arena();
     let implicit: Vec<&Root> = repl.prelude.iter().collect();
     let Outcome::Ran { module, .. } = repl.runtime.load_source_with("lib", &[("lib", lib)], &repl.libraries, &implicit, LOAD_FUEL, &options).expect("a load") else {
@@ -332,7 +331,7 @@ fn reported_through(options: CompilerOptions, programs: &[&str]) -> Vec<String> 
 }
 
 #[test]
-fn without_exported_templates_only_struct_procedures_are_inlined_in_other_modules() {
+fn without_exported_templates_nothing_is_inlined_in_other_modules() {
     let without = CompilerOptions { cp0: Cp0Passes::all() - Cp0Passes::EXPORT, ..ON };
     let calls = ["(list (helper 5))", "(list (own-call 5))", "(twice 5)"];
     let with = [
@@ -348,10 +347,6 @@ fn without_exported_templates_only_struct_procedures_are_inlined_in_other_module
         "error: cdr: wrong type of argument: 5\n  in hidden (lib:8)\n  at main:2",
     ];
     assert_eq!(reported_through(without, &calls), called);
-    let structs = ["(list (point-x 5))", "(list (point 1 'a))", "(list (set-point-y! (point 1 2) 'a))"];
-    let reports = reported_through(ON, &structs);
-    assert!(reports[1].contains("in point [inlined]"), "{reports:?}");
-    assert_eq!(reported_through(without, &structs), reports);
 }
 
 #[test]

@@ -76,7 +76,7 @@ bitflags::bitflags! {
         const CP0 = PASSES_CP0;
         /// `escapes`: turns escape-only continuations into local jumps.
         const ESCAPES = PASSES_ESCAPES;
-        /// `locals`: replaces local structs, boxes and table literals with their fields.
+        /// `locals`: replaces local boxes and tables with their fields.
         const LOCALS = PASSES_LOCALS;
         /// `prune`: removes bindings that nothing uses.
         const PRUNE = PASSES_PRUNE;
@@ -118,14 +118,14 @@ bitflags::bitflags! {
         /// Rewrites an intrinsic call by the shapes of its arguments, such as `(car (cons a b))` to `a` and `(pair? (cons a b))`
         /// to `#t`, by the rules of the intrinsics.
         const REWRITE = CP0_REWRITE;
-        /// Learns what variables hold, such as the parts of a pair or struct built in place, and uses it and the facts of tests
-        /// in intrinsic calls, such as a field read of a known struct.
+        /// Learns what variables hold, such as the parts of a pair or table built in place, and uses it and the facts of tests
+        /// in intrinsic calls, such as a read of a known table.
         const FACTS = CP0_FACTS;
         /// Lets [`Cp0Passes::INLINE`] inline calls of the module's own procedures. Without it, a loader need not wait for a
         /// form's callees before compiling it, which saves compile time on large modules.
         const OWN = CP0_OWN;
         /// Keeps the templates of the exported procedures, so that modules that import them can inline their calls. A template takes
-        /// memory for as long as its module lives. Without it, calls inside the module and the procedures of structs are still inlined.
+        /// memory for as long as its module lives. Without it, calls inside the module and the procedures of table types are still inlined.
         const EXPORT = CP0_EXPORT;
     }
 }

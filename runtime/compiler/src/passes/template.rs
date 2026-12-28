@@ -31,7 +31,7 @@ pub struct Snapshot<'gc> {
 
 impl<'id> L2<'id, '_> {
     /// Returns the lambda that the code at `root` stores in module variable `slot`, if it stores one. The store is `root` or in the
-    /// `let`s and sequences that `root` starts with, as a struct form stores its procedures.
+    /// `let`s and sequences that `root` starts with, as a `define-table-type` form stores its procedures.
     pub(crate) fn stored(&self, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {
         let mut todo = vec![root];
         let mut fixed = HashMap::default();
@@ -643,7 +643,7 @@ impl<'s, 'gc> Copy<'_, 's, 'gc> {
                 Some(Node::Quote(value))
             }
             Origin::Own(unit) => {
-                // A struct type or a variant without fields is a constant.
+                // A table type is a constant.
                 if let Some(value) = unit.constant(slot) {
                     return Some(Node::Quote(value));
                 }

@@ -45,10 +45,10 @@ fn arena_of(bytes: usize) -> Repl {
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
-const EXPAND_KINDS: [ExpandErrorKind; 24] = [
-    BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined, NoConstructor,
+const EXPAND_KINDS: [ExpandErrorKind; 22] = [
+    BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined,
     Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, UnknownIntrinsic,
-    NoSpread, Label, LabelInLambda, Language, InheritedField,
+    NoSpread, Label, LabelInLambda, Language,
 ];
 
 /// Returns the error of a source that did not load, from what the load said.
@@ -62,9 +62,6 @@ fn load_failure(failure: &LoadProblem) -> Error {
         if kind.to_string() == problem {
             return Error::Expand(ExpandError { kind, start, end });
         }
-    }
-    if let Some(missing) = problem.strip_prefix("match has no clause for ").and_then(|rest| rest.strip_suffix(": add one, or a `_` clause")) {
-        return Error::Expand(ExpandError { kind: MissingVariant { missing: missing.into() }, start, end });
     }
     if let Some(kind) = arity_error(problem) {
         return Error::Expand(ExpandError { kind, start, end });
@@ -1134,103 +1131,6 @@ fn numbers_past_arithmetic() {
 }
 
 #[test]
-fn structs() {
-    let point = "(struct point (x y))";
-    let made = format!("{point} (define p (point 1 2)) (list (point? p) (point? 5) (point-x p) (point-y p) p struct:point)");
-    assert_eq!(eval(&made), "(#t #f 1 2 #(struct:point 1 2) #<struct-type:point>)");
-    assert_eq!(eval(&format!("{point} (list (equal? (point 1 '(2)) (point 1 '(2))) (eq? (point 1 2) (point 1 2)) (equal? (point 1 2) (point 1 3)))")), "(#t #f #f)");
-    // The procedures of a struct are also values. A call with the wrong number of arguments still calls the procedure, which reports the arity error.
-    assert_eq!(eval(&format!("{point} (list (map point-x (list (point 1 2) (point 3 4))) (apply point '(5 6)) (procedure? point?))")), "((1 3) #(struct:point 5 6) #t)");
-    assert_eq!(eval_in(&mut arena(), &format!("{point} (point 1)")), Ok(Err(Fault::Arity)));
-    assert_eq!(eval_in(&mut arena(), &format!("{point} (point-x 1 2)")), Ok(Err(Fault::Arity)));
-    assert_eq!(eval_in(&mut arena(), &format!("{point} (point-x 5)")), Ok(Err(Fault::WrongType)));
-    assert_eq!(eval_in(&mut arena(), &format!("{point} (point-x (vector 1 2))")), Ok(Err(Fault::WrongType)));
-    // Code before the `struct` form can call the form's procedures after the form has run. A use before the form has run
-    // faults as an unbound variable.
-    assert_eq!(eval(&format!("(define (norm p) (+ (point-x p) (point-y p))) {point} (norm (point 3 4))")), "7");
-    for early in ["(point 1 2)", "(point-x 5)", "(point? 5)", "point", "struct:point"] {
-        assert_eq!(eval_in(&mut arena(), &format!("(define (f) {early}) (define early (f)) {point}")), Ok(Err(Fault::Unbound)), "{early}");
-    }
-    assert_eq!(eval_in(&mut arena(), &format!("(point 1 2) {point}")), Ok(Err(Fault::Unbound)));
-    assert_eq!(eval_in(&mut arena(), "(define (f) (set-cell-v! 1 2)) (define early (f)) (struct cell ([v #:mutable]))"), Ok(Err(Fault::Unbound)));
-    assert_eq!(eval("(struct unit ()) (list (unit) (unit? (unit)) (equal? (unit) (unit)))"), "(#(struct:unit) #t #t)");
-
-    let mutable = "(struct counter (n) #:mutable) (define c (counter 0)) (set-counter-n! c 5) (list (counter-n c) c)";
-    assert_eq!(eval(mutable), "(5 #(struct:counter 5))");
-    let one = "(struct account (id [balance #:mutable]) #:transparent) (define a (account 1 10)) (set-account-balance! a 20) (account-balance a)";
-    assert_eq!(eval(one), "20");
-    assert_eq!(error("(struct account (id [balance #:mutable])) (set-account-id! 1 2)"), (ExpandErrorKind::Unbound, "set-account-id!"));
-    let named = "(struct pt (x) #:constructor-name make-pt #:extra-constructor-name new-pt) (list (pt-x (make-pt 1)) (new-pt 2) (pt 3))";
-    assert_eq!(eval(named), "(1 #(struct:pt 2) #(struct:pt 3))");
-
-    let sub = format!("{point} (struct point3 point (z)) (struct point4 point3 ([w #:mutable])) (define q (point4 1 2 3 4)) (set-point4-w! q 40)
-                       (list q (point-x q) (point3-z q) (point4-w q) (point? q) (point3? q) (point4? (point3 1 2 3)) (point3? (point 1 2)) (equal? (point3 1 2 3) (point3 1 2 3)))");
-    assert_eq!(eval(&sub), "(#(struct:point4 1 2 3 40) 1 3 40 #t #t #f #f #t)");
-    assert_eq!(eval_in(&mut arena(), &format!("{point} (struct point3 point (z)) (point3-z (point 1 2))")), Ok(Err(Fault::WrongType)));
-
-    for (bad, at) in [
-        ("(struct point)", "(struct point)"),
-        ("(struct (point) (x))", "(struct (point) (x))"),
-        ("(struct point (x 1))", "1"),
-        ("(struct point ([x #:auto]))", "[x #:auto]"),
-        ("(struct point (x) #:prefab)", "#:prefab"),
-        ("(struct point (x) #:constructor-name)", "#:constructor-name"),
-        ("(struct point nope (x))", "nope"),
-        ("(define car2 car) (struct point car2 (x))", "car2"),
-        ("(struct point (x) #:identity-eq? #t)", "#t"),
-    ] {
-        assert_eq!(error(bad), (ExpandErrorKind::BadSyntax, at), "{bad}");
-    }
-    assert_eq!(error("(struct point (x x))"), (ExpandErrorKind::Duplicate, "x"));
-    assert_eq!(error("(struct point (x)) (define point? 1)").0, ExpandErrorKind::Duplicate);
-    assert_eq!(error("(struct point (x)) (set! point-x car)"), (ExpandErrorKind::Immutable, "point-x"));
-    assert_eq!(error("(struct point (x)) (set! struct:point 1)"), (ExpandErrorKind::Immutable, "struct:point"));
-}
-
-#[test]
-fn structs_equal_only_to_themselves() {
-    let session = "(struct session (token [uses #:mutable]) #:identity-eq?)";
-    let made = format!("{session} (define s (session \"tok\" 0)) (set-session-uses! s 3)
-                        (list s (session? s) (session-token s) (session-uses s) (equal? s s) (equal? s (session \"tok\" 3)) (eqv? s s)
-                              (equal? (list s) (list s)) (equal? (list s) (list (session \"tok\" 3))))");
-    assert_eq!(eval(&made), r#"(#(struct:session "tok" 3) #t "tok" 3 #t #f #t #t #f)"#);
-    // A subtype of an `#:identity-eq?` type is also `#:identity-eq?`. A subtype of an ordinary type can be declared `#:identity-eq?`.
-    let sub = format!("{session} (struct admin session (level)) (struct point (x)) (struct pinned point (y) #:identity-eq?)
-                       (list (equal? (admin 1 2 3) (admin 1 2 3)) (equal? (point 1) (point 1)) (equal? (pinned 1 2) (pinned 1 2))
-                             (let ((p (pinned 1 2))) (equal? p p)) (member (point 1) (list (point 2) (point 1))) (member (session 1 2) (list (session 1 2))))");
-    assert_eq!(eval(&sub), "(#f #t #f #t (#(struct:point 1)) #f)");
-    assert_eq!(eval("(struct cell (v) #:identity-eq?) (define (f) (define c (cell 7)) (list c (cell-v c) (equal? c (cell 7)) (equal? c c))) (f)"), "(#(struct:cell 7) 7 #f #t)");
-    // An `#:identity-eq?` struct is matched and copied like any other struct.
-    assert_eq!(eval(&format!("{session} (match (session 1 2) [(session t u) (list t u)])")), "(1 2)");
-    assert_eq!(eval(&format!("{session} (define s (session 1 2)) (list (struct-copy session s [uses 9]) (equal? s (struct-copy session s)))")), "(#(struct:session 1 9) #f)");
-}
-
-#[test]
-fn type_of_names_the_kind_of_a_value() {
-    let plain = "(map type-of (list #t #f '() #nil #none (void) 1 1.5 (expt 2 100) 1/2 #\\a \"s\" \"a string that is too long for a value word\" 'a (gensym) '#:k))";
-    assert_eq!(eval(plain), "(boolean boolean null nil none void number number number number char string string symbol symbol keyword)");
-    let held = "(struct point (x))
-                (map type-of (list '(1) (vector 1) (make-bytevector 1 0) (make-table) (box 1) car (lambda (x) x) (call/cc (lambda (k) k)) (make-coroutine car)
-                                   (point 1) struct:point (string-cursor-start \"abc\") (guard (e (#t e)) (car 5))))";
-    assert_eq!(eval(held), "(pair vector bytevector table box procedure procedure procedure coroutine struct struct-type string-cursor error)");
-    // The name is a symbol, so a `case` chooses by it. A call with a constant argument is a constant.
-    assert_eq!(eval("(define (f x) (case (type-of x) [(pair null) 'list] [(number) 'number] [else 'other])) (list (f '(1)) (f '()) (f 5) (f \"s\") (eq? (type-of 1) 'number))"), "(list list number other #t)");
-}
-
-#[test]
-fn a_case_on_type_of_warns_about_a_name_of_no_kind() {
-    use module::WarningKind::UnknownKind;
-    // `type-of` returns one of a fixed set of names. A datum that is none of them never matches.
-    let typos = "(define (f x) (case (type-of x) [(pair null) 'list] [(strng function) 'text] [(number 5) 'number] [else 'other]))";
-    assert_eq!(warnings_of(typos), [(UnknownKind, "strng".to_string()), (UnknownKind, "function".to_string()), (UnknownKind, "5".to_string())]);
-    // Every name of a kind is fine, and so is a `case` on anything else.
-    assert_eq!(warnings_of("(define (f x) (case (type-of x) [(pair null string number) 1] [(struct struct-type object) 2] [else 3]))"), []);
-    assert_eq!(warnings_of("(define (f x) (case x [(strng function) 1] [else 3]))"), []);
-    // A procedure of the program's own that is named `type-of` returns what it likes.
-    assert_eq!(warnings_of("(define (g type-of x) (case (type-of x) [(strng) 1] [else 3]))"), []);
-}
-
-#[test]
 fn every_comparison_with_type_of_warns_about_a_name_of_no_kind() {
     use module::WarningKind::UnknownKind;
     let warned = [(UnknownKind, "strng".to_string())];
@@ -1311,214 +1211,9 @@ fn gensym_makes_a_symbol_that_is_equal_only_to_itself() {
                       (list u (eq? u 'id) (eq? u (string->uninterned-symbol \"id\")) (symbol->string u) (eq? (string->symbol (symbol->string u)) 'id))
                       (list (symbol-interned? a) (symbol-interned? u) (symbol-interned? 'id) (symbol-interned? (string->symbol \"made\")))
                       (list (table-ref t u) (table-ref t 'id) (table-ref t (string->uninterned-symbol \"id\"))))";
-    assert_eq!(eval(text), "((#t #t #f #f #f) (#t #t #t #f) (id #f #f \"id\" #t) (#f #f #t #t) (1 2 #f))");
+    assert_eq!(eval(text), "((#t #t #f #f #f) (#t #t #t #f) (id #f #f \"id\" #t) (#f #f #t #t) (1 2 #nil))");
     assert_eq!(eval("(guard (e (#t (list (error-object-kind e) (error-object-who e)))) (gensym 5))"), "(wrong-type gensym)");
     assert_eq!(eval("(guard (e (#t (error-object-kind e))) (symbol-interned? \"id\"))"), "wrong-type");
-}
-
-#[test]
-fn a_fold_const_struct_with_constant_fields_is_one_constant() {
-    // Each run of a constructor call gives a new instance, unless the type gives up identity and the arguments are constants. The
-    // procedures are assigned, so that no call of them is inlined: an inlined call is a constructor call of its own, with a
-    // constant of its own.
-    let assigned = "(define origin #f) (set! origin (lambda () (point 0 0))) (define at #f) (set! at (lambda (x) (point x 0)))";
-    let plain = format!("(struct point (x y)) {assigned} (list (eq? (origin) (origin)) (equal? (origin) (origin)))");
-    assert_eq!(eval(&plain), "(#f #t)");
-    let folded = format!(
-        "(struct point (x y) #:fold-const) {assigned}
-         (list (eq? (origin) (origin)) (origin) (point-y (origin)) (eq? (at 1) (at 1)) (equal? (at 1) (at 1)) (point? (origin)))"
-    );
-    assert_eq!(eval(&folded), "(#t #(struct:point 0 0) 0 #f #t #t)");
-    // A subtype does not inherit the option. It can declare it too.
-    let subtypes = "(struct point (x y) #:fold-const)
-                    (struct point3 point (z))
-                    (struct pixel point (colour) #:fold-const)
-                    (define deep #f) (set! deep (lambda () (point3 0 0 0)))
-                    (define red #f) (set! red (lambda () (pixel 0 0 'red)))
-                    (list (eq? (deep) (deep)) (eq? (red) (red)) (pixel-colour (red)) (point-x (red)))";
-    assert_eq!(eval(subtypes), "(#f #t red 0)");
-    // The variants of an enum with fields.
-    let variants = "(enum Option None (Some value) #:fold-const)
-                    (enum Fresh (Box value))
-                    (define one #f) (set! one (lambda () (Option:Some 1)))
-                    (define boxed #f) (set! boxed (lambda () (Fresh:Box 1)))
-                    (list (eq? (one) (one)) (Option:Some-value (one)) (eq? (boxed) (boxed)) (eq? Option:None Option:None))";
-    assert_eq!(eval(variants), "(#t 1 #f #t)");
-    // An instance that can change, or that is equal only to itself, has an identity.
-    assert_eq!(error("(struct cell (v) #:mutable #:fold-const)"), (BadSyntax, "#:fold-const"));
-    assert_eq!(error("(struct cell ((v #:mutable)) #:fold-const)"), (BadSyntax, "#:fold-const"));
-    assert_eq!(error("(struct token (v) #:fold-const #:identity-eq?)"), (BadSyntax, "#:fold-const"));
-    let inherited = "(struct cell (v) #:mutable) (struct named cell (name) #:fold-const)";
-    assert!(matches!(eval_in(&mut arena(), inherited), Err(Error::Expand(_))), "a mutable field is inherited");
-    let pinned = "(struct token (v) #:identity-eq?) (struct named token (name) #:fold-const)";
-    assert!(matches!(eval_in(&mut arena(), pinned), Err(Error::Expand(_))), "`#:identity-eq?` is inherited");
-    assert_eq!(error("(enum Option #:fold-const)"), (BadSyntax, "(enum Option #:fold-const)"));
-}
-
-#[test]
-fn struct_parts_are_the_forms_alone() {
-    let account = "(struct account (id [balance #:mutable] owner))";
-    // A macro cannot name `struct-ref`, the field read that `match` and `struct-copy` expand to. That holds even for an identifier with the scopes
-    // of syntax that a built-in macro introduced. Such an identifier refers to a form such as `quote`, and to no procedure.
-    fn borrowed(account: &str, name: &str, args: &str) -> String {
-        format!("{account} (define a (account 1 2 \"al\"))
-                 (define-syntax borrow (lambda (stx) (syntax-case stx () [(_ t) (with-syntax ([f (datum->syntax #'t '{name})]) #'(f {args}))])))
-                 (cond [1 => borrow])")
-    }
-    assert_eq!(eval(&borrowed(account, "quote", "(1 2)")), "(1 2)");
-    assert_eq!(error(&borrowed(account, "car", "'(1 2)")).0, ExpandErrorKind::Unbound);
-    assert_eq!(error(&borrowed(account, "struct-ref", "a struct:account 0")).0, ExpandErrorKind::Unbound);
-    // Only the procedures that a `struct` form defines can create a struct, or read or set a field of one.
-    for name in ["make-struct", "struct-ref", "struct-field", "struct-set!"] {
-        assert_eq!(error(&format!("{account} ({name} struct:account 1 2 3)")), (ExpandErrorKind::Unbound, name), "{name}");
-    }
-    // A struct has no guard: a procedure that checks what it's given makes one.
-    let checked = format!("{account} (define (make-account id balance owner) (if (>= balance 0) (account id balance owner) (error \"negative balance:\" balance)))
-                           (list (make-account 1 5 \"al\") (guard (e (#t (error-object-irritants e))) (make-account 1 -5 \"al\")))");
-    assert_eq!(eval(&checked), r#"(#(struct:account 1 5 "al") (-5))"#);
-    for (bad, at) in [
-        ("(struct p (x) #:guard number?)", "#:guard"),
-        ("(struct p ([x #:guard number?]))", "[x #:guard number?]"),
-        ("(struct p ([x #:nope]))", "[x #:nope]"),
-    ] {
-        assert_eq!(error(bad), (ExpandErrorKind::BadSyntax, at), "{bad}");
-    }
-    // The variables that a `struct` form defines cannot be assigned.
-    assert_eq!(error("(struct p (x)) (set! p car)"), (ExpandErrorKind::Immutable, "p"));
-    assert_eq!(error("(struct p ([x #:mutable])) (define (f) (set! set-p-x! car) 1)"), (ExpandErrorKind::Immutable, "set-p-x!"));
-}
-
-#[test]
-fn sealed_structs_have_no_subtypes() {
-    let sealed = "(struct leaf (v) #:sealed) (struct node (l r)) (struct last node (x) #:sealed) (list (leaf 1) (last 1 2 3) (node? (last 1 2 3)))";
-    assert_eq!(eval(sealed), "(#(struct:leaf 1) #(struct:last 1 2 3) #t)");
-    assert_eq!(error("(struct leaf (v) #:sealed) (struct more leaf (w))"), (ExpandErrorKind::BadSyntax, "leaf"));
-    assert_eq!(error("(begin (struct leaf (v) #:sealed) (struct more leaf (w)))"), (ExpandErrorKind::BadSyntax, "leaf"));
-    assert_eq!(error("(struct leaf (v) #:sealed #:what)"), (ExpandErrorKind::BadSyntax, "#:what"));
-}
-
-#[test]
-fn structs_go_at_the_top_level() {
-    assert_eq!(eval("(begin (struct point (x y)) (define p (point 1 2))) (point-y p)"), "2");
-    assert_eq!(eval("(define-syntax pair-struct (syntax-rules () [(_ name) (struct name (a b))])) (pair-struct two) (two-b (two 1 2))"), "2");
-    for body in ["(define (f) (struct p (x)) 1)", "(let () (struct p (x)) 1)", "(lambda () (struct p (x)) (p 1))", "(define (f) (begin (struct p (x))) 1)"] {
-        assert_eq!(error(body), (ExpandErrorKind::Definition, "(struct p (x))"), "{body}");
-    }
-    assert_eq!(error("(if 1 (struct point (x)) 2)"), (ExpandErrorKind::Definition, "(struct point (x))"));
-}
-
-#[test]
-fn structs_are_matched_and_copied() {
-    let shapes = "(struct point (x y)) (struct point3 point (z)) (struct circle (center r)) (struct secret (v) #:identity-eq?)";
-    let area = format!("{shapes}
-        (define (describe v)
-          (match v
-            [(point3 x y z) (list 'point3 x y z)]
-            [(point 0 0) 'origin]
-            [(point x y) (list 'point x y)]
-            [(circle (point x _) r) (list 'circle x r)]
-            [(secret v) (list 'secret v)]
-            [_ 'other]))
-        (map describe (list (point 0 0) (point 1 2) (point3 1 2 3) (circle (point 5 6) 7) (secret 8) (circle 1 2) 9))");
-    assert_eq!(eval(&area), "(origin (point 1 2) (point3 1 2 3) (circle 5 7) (secret 8) other other)");
-    // A subtype's struct matches its supertype's pattern, by the supertype's fields.
-    assert_eq!(eval(&format!("{shapes} (match (point3 1 2 3) [(point x y) (list x y)])")), "(1 2)");
-    assert_eq!(error(&format!("{shapes} (match 1 [(point x) x])")), (ExpandErrorKind::BadSyntax, "(point x)"));
-    assert_eq!(error("(match 1 [(nope x) x])"), (ExpandErrorKind::BadSyntax, "(nope x)"));
-
-    // A pattern followed by `...` is matched against each field the others leave.
-    let row = "(struct row (a b c d e)) (define r (row 1 2 3 4 5))";
-    let rest = [
-        ("(match r [(row a _ ...) a])", "1"),
-        ("(match r [(row a rest ...) (list a rest)])", "(1 (2 3 4 5))"),
-        ("(match r [(row a mid ... e) (list a mid e)])", "(1 (2 3 4) 5)"),
-        ("(match r [(row all ...) all])", "(1 2 3 4 5)"),
-        ("(match r [(row a b c d e none ...) (list a none)])", "(1 ())"),
-        ("(match r [(row _ ... d e) (list d e)])", "(4 5)"),
-        ("(match r [(row (? string? x) ... e) 'strings] [(row (? number? x) ... e) (list x e)])", "((1 2 3 4) 5)"),
-        ("(match (row 1 '(2 a) '(3 b) '(4 c) 5) [(row _ (list n tag) ... last) (list n tag last)])", "((2 3 4) (a b c) 5)"),
-        ("(match (point3 1 2 3) [(point x ...) x])", "(1 2)"),
-        ("(match (circle (point 1 2) 3) [(circle (point c ...) _ ...) c])", "(1 2)"),
-        ("(match 5 [(row a _ ...) a] [_ 'not-a-row])", "not-a-row"),
-        ("(match (point 1 2) [(point x y z ...) (list x y z)])", "(1 2 ())"),
-    ];
-    for (text, expected) in rest {
-        assert_eq!(eval_in(&mut arena(), &format!("{shapes} {row} {text}")).map_err(|_| text), Ok(Ok(expected.to_string())), "{text}");
-    }
-    for (wrong, kind, at) in [
-        ("(point ... x)", ExpandErrorKind::BadSyntax, "..."),
-        ("(point x ... y ...)", ExpandErrorKind::BadSyntax, "..."),
-        ("(point x y z w ...)", ExpandErrorKind::BadSyntax, "(point x y z w ...)"),
-        ("(point x x ...)", ExpandErrorKind::Duplicate, "x"),
-    ] {
-        assert_eq!(error(&format!("{shapes} (match (point 1 2) [{wrong} 1])")), (kind, at), "{wrong}");
-    }
-
-    let copied = format!("{shapes} (define p (point3 1 2 3))
-        (list (struct-copy point3 p [z 30]) (struct-copy point3 p [x 10] [z 30] [y 20]) (struct-copy point p [y 5]) (struct-copy point3 p) p
-              (secret-v (struct-copy secret (secret 1) [v 2])))");
-    assert_eq!(eval(&copied), "(#(struct:point3 1 2 30) #(struct:point3 10 20 30) #(struct:point 1 5) #(struct:point3 1 2 3) #(struct:point3 1 2 3) 2)");
-    // The struct expression is evaluated first. The field values are then evaluated in the order they are written.
-    let order = "(struct p (a b)) (define log '()) (define (note x) (set! log (cons x log)) x)
-                 (struct-copy p (note (p 1 2)) [b (note 'b)] [a (note 'a)]) (reverse log)";
-    assert_eq!(eval(order), "(#(struct:p 1 2) b a)");
-    for wrong in ["(struct-copy point (point3 1 2 3) [x 1] [y 2])", "(struct-copy point3 (point 1 2) [z 1])", "(struct-copy point 5 [x 1] [y 2])", "(struct-copy point 5)"] {
-        let expected = if wrong.contains("(point3 1 2 3)") {
-            Ok(Ok("#(struct:point 1 2)".to_string()))
-        } else {
-            Ok(Err(Fault::WrongType))
-        };
-        assert_eq!(eval_in(&mut arena(), &format!("{shapes} {wrong}")), expected, "{wrong}");
-    }
-    assert_eq!(error(&format!("{shapes} (struct-copy point (point 1 2) [z 1])")), (ExpandErrorKind::BadSyntax, "z"));
-    assert_eq!(error(&format!("{shapes} (struct-copy point (point 1 2) [x 1] [x 2])")).0, ExpandErrorKind::Duplicate);
-    assert_eq!(error(&format!("{shapes} (struct-copy car (point 1 2))")), (ExpandErrorKind::BadSyntax, "car"));
-}
-
-#[test]
-fn structs_as_wholes() {
-    let shapes = "(struct point (x y)) (struct point3 point (z)) (struct session (token user) #:identity-eq?)";
-    let fields = format!("{shapes} (list (struct-fields struct:point) (struct-fields struct:point3) (struct-fields struct:session))");
-    assert_eq!(eval(&fields), "((x y) (x y z) (token user))");
-    let derived = format!("{shapes} (define q (point3 1 2 3)) (define s (session 'tok 'al))
-        (list (struct-derived-from? q struct:point) (struct-derived-from? (point 1 2) struct:point3) (struct-derived-from? s struct:session) (struct-derived-from? q struct:session))");
-    assert_eq!(eval(&derived), "(#t #f #t #f)");
-    let any = format!("{shapes} (list (struct? (point 1 2)) (struct? (point3 1 2 3)) (struct? (session 1 2)) (struct? struct:point) (struct? 5) (struct? (vector 1)) (struct? point)
-                                  (map struct? (list (point 1 2) 'a)))");
-    assert_eq!(eval(&any), "(#t #t #t #f #f #f #f (#t #f))");
-    let types = format!("{shapes} (list (struct-type? struct:point) (struct-type? struct:point3) (struct-type? (point 1 2)) (struct-type? point) (struct-type? 'point))");
-    assert_eq!(eval(&types), "(#t #t #f #f #f)");
-    // `struct-type` returns the type that an instance was created as. `struct->list` returns the values of its fields, in the order
-    // of `struct-fields` for that type.
-    let whole = format!("{shapes} (struct unit ()) (define q (point3 1 2 3))
-        (list (eq? (struct-type q) struct:point3) (eq? (struct-type q) struct:point) (struct-type (point 1 2)) (struct->list q) (struct->list (session 'tok 'al))
-              (struct-fields (struct-type q)) (struct->list (unit)) (map struct->list (list (point 1 2))))");
-    assert_eq!(eval(&whole), "(#t #f #<struct-type:point> (1 2 3) (tok al) (x y z) () ((1 2)))");
-    // Each call of `struct->list` returns a new list, with the values that the fields have at the time of the call.
-    let cells = "(struct cell (label [value #:mutable])) (struct cell3 cell (extra) #:mutable)";
-    let listed = format!("{cells} (define c (cell 'a 1)) (define before (struct->list c)) (set-cell-value! c 2) (list before (struct->list c) (eq? (struct->list c) (struct->list c)))");
-    assert_eq!(eval(&listed), "((a 1) (a 2) #f)");
-    let mutable = format!("{cells} (list (struct-field-mutable? struct:cell 0) (struct-field-mutable? struct:cell 1) (struct-field-mutable? struct:cell3 0)
-                                      (struct-field-mutable? struct:cell3 1) (struct-field-mutable? struct:cell3 2))");
-    assert_eq!(eval(&mutable), "(#f #t #f #t #t)");
-    // Code that does not know the type of a struct can still list its fields by name.
-    let by_name = format!("{shapes}
-        (define (struct->alist s) (map cons (struct-fields (struct-type s)) (struct->list s)))
-        (list (struct->alist (point3 1 2 3)) (struct->alist (session 'tok 'al)))");
-    assert_eq!(eval(&by_name), "(((x . 1) (y . 2) (z . 3)) ((token . tok) (user . al)))");
-    assert_eq!(eval("(struct cell (a b)) (define (f) (list (struct-fields struct:cell) (struct->list (cell 1 2)) (eq? (struct-type (cell 1 2)) struct:cell))) (f)"), "((a b) (1 2) #t)");
-    for (wrong, fault) in [
-        ("(struct-fields 5)", Fault::WrongType),
-        ("(struct-field-mutable? struct:point 2)", Fault::OutOfRange),
-        ("(struct-field-mutable? (point 1 2) 0)", Fault::WrongType),
-        ("(struct-type 5)", Fault::WrongType),
-        ("(struct-type struct:point)", Fault::WrongType),
-        ("(struct->list 5)", Fault::WrongType),
-        ("(struct->list struct:point)", Fault::WrongType),
-        ("(struct-derived-from? 1 2)", Fault::WrongType),
-    ] {
-        assert_eq!(eval_in(&mut arena(), &format!("{shapes} {wrong}")), Ok(Err(fault)), "{wrong}");
-    }
 }
 
 #[test]
@@ -2448,53 +2143,6 @@ fn tables_have_meta_tables() {
     }
 }
 
-/// `#:meta` gives a struct type a frozen meta table, which a subtype without one shares.
-#[test]
-fn structs_have_meta_tables() {
-    let shapes = "(define (point-iter p) (list 'iter (point-x p)))
-                  (struct point (x y) #:meta {'iter point-iter 'n 1}) (struct point3 point (z)) (struct point2 point (w) #:meta {'n 2}) (struct plain (a))";
-    let read = format!("{shapes} (list (table-ref (struct-meta (point 1 2)) 'n) (table-ref (struct-meta struct:point3) 'n) (table-ref (struct-meta (point2 1 2 3)) 'n)
-                                      (struct-meta (plain 1)) (table-frozen? (struct-meta struct:point)) ((table-ref (struct-meta (point3 7 8 9)) 'iter) (point 5 6)))");
-    assert_eq!(eval(&read), "(1 1 2 #f #t (iter 5))");
-    // The expression runs once, when the form runs.
-    assert_eq!(eval("(define n 0) (struct p (x) #:meta (begin (set! n (+ n 1)) {})) (p 1) (p 2) n"), "1");
-    assert_eq!(eval_in(&mut arena(), "(struct p (x) #:meta 5)"), Ok(Err(Fault::WrongType)));
-    assert_eq!(eval_in(&mut arena(), "(struct-meta 5)"), Ok(Err(Fault::WrongType)));
-    // `#:meta #f` gives a subtype no meta table, and its own subtypes inherit that.
-    let none = "(struct point (x) #:meta {'n 1}) (struct bare point (y) #:meta #f) (struct under bare (z))
-                (list (struct-meta (bare 1 2)) (struct-meta struct:under) (table-ref (struct-meta struct:point) 'n))";
-    assert_eq!(eval(none), "(#f #f 1)");
-    // An enum's variants have the enum's meta table, a variant without fields too. The options go in any order.
-    for options in ["#:meta {'show 'shape} #:fold-const", "#:fold-const #:meta {'show 'shape}"] {
-        let shapes = format!("(enum Shape (Circle r) Empty {options})
-                              (list (table-ref (struct-meta (Shape:Circle 1)) 'show) (table-ref (struct-meta Shape:Empty) 'show) (eq? (struct-meta Shape) (struct-meta struct:Shape:Circle)))");
-        assert_eq!(eval(&shapes), "(shape shape #t)", "{options}");
-    }
-    assert_eq!(eval("(enum Shape (Circle r)) (struct-meta (Shape:Circle 1))"), "#f");
-    for wrong in ["(struct p (x) #:meta)", "(struct p (x) #:meta {} #:meta {})", "(enum E A #:meta)", "(enum E A #:meta {} #:meta {})", "(enum E A #:fold-const #:fold-const)", "(enum E #:meta {})", "(enum E A #:other)"] {
-        assert_eq!(error(wrong).0, ExpandErrorKind::BadSyntax, "{wrong}");
-    }
-}
-
-/// `struct-meta-ref` gives an entry of a meta table, or `#f`. A place with a constant key remembers the last few types it saw, so
-/// more types than it remembers still get their own entries.
-#[test]
-fn struct_meta_entries_are_looked_up() {
-    let types = "(define (point-iter p) 'iter)
-                 (struct point (x y) #:meta {'iter point-iter 'n 1}) (struct point3 point (z)) (struct bare point (w) #:meta #f)
-                 (struct other (a) #:meta {'n 2}) (struct plain (a)) (enum Shape (Circle r) Empty #:meta {'n 3})
-                 (define (n v) (struct-meta-ref v 'n))
-                 (define (by v key) (struct-meta-ref v key))
-                 (define all (list (point 1 2) (point3 1 2 3) (bare 1 2 3) (other 1) (plain 1) (Shape:Circle 1) Shape:Empty struct:point))";
-    let looped = format!("{types} (let loop ([i 0] [seen '()]) (if (= i 3) seen (loop (+ i 1) (map n all))))");
-    assert_eq!(eval(&looped), "(1 1 #f 2 #f 3 3 1)");
-    let other = format!("{types} (list ((struct-meta-ref (point3 1 2 3) 'iter) 0) (n (point 1 2)) (by (point 1 2) 'n) (by (point 1 2) \"missing\") (by struct:other 'n) (by (plain 1) 'n))");
-    assert_eq!(eval(&other), "(iter 1 1 #f 2 #f)");
-    for wrong in ["(n 5)", "(by 5 'n)", "(n {'n 1})"] {
-        assert_eq!(eval_in(&mut arena(), &format!("{types} {wrong}")), Ok(Err(Fault::WrongType)), "{wrong}");
-    }
-}
-
 /// Each level makes one call of every kind the VM builds itself, and then recurses without a tail call. The stack segments are the smallest size, so over the levels each kind of call starts at every distance from the end of a segment, including the ones that need a new segment.
 #[test]
 fn calls_the_vm_builds_work_at_any_stack_depth() {
@@ -3008,7 +2656,7 @@ fn braces_make_a_table_of_keys_and_values() {
 #[test]
 fn let_tbl_binds_names_to_values_of_a_table() {
     // A name reads its own key, `(name key)` reads `key`, and `(name key default)` gives `default` for a missing key.
-    assert_eq!(eval("(let/tbl [a (b 'size) (c \"c\") (d 'missing 9) e] {'a 1 'size 2 \"c\" 3} (list a b c d e))"), "(1 2 3 9 #f)");
+    assert_eq!(eval("(let/tbl [a (b 'size) (c \"c\") (d 'missing 9) e] {'a 1 'size 2 \"c\" 3} (list a b c d e))"), "(1 2 3 9 #nil)");
     // The table is evaluated once, before the bindings, and the bindings are made all at once, as `let` makes them.
     assert_eq!(eval("(define n 0) (define (opts) (set! n (+ n 1)) {'x 1 'y 2}) (let/tbl [x y] (opts) (list x y n))"), "(1 2 1)");
     assert_eq!(eval("(define x 10) (let/tbl [x (y 'z x)] {'x 1} (list x y))"), "(1 10)");
@@ -3109,7 +2757,7 @@ fn a_frozen_table_cannot_be_changed() {
 
 #[test]
 fn tables_map_keys_to_values_in_the_order_they_were_added() {
-    assert_eq!(eval("(define t (make-table)) (list (table? t) (table? '()) (table? (vector)) (table-length t) (table-ref t 'a) (table-ref t 'a 'none) (table-has? t 'a) (table-delete! t 'a))"), "(#t #f #f 0 #f none #f #f)");
+    assert_eq!(eval("(define t (make-table)) (list (table? t) (table? '()) (table? (vector)) (table-length t) (table-ref t 'a) (table-ref t 'a 'none) (table-has? t 'a) (table-delete! t 'a))"), "(#t #f #f 0 #nil none #f #f)");
     let filled = "(define t (make-table)) (table-set! t 'b 2) (table-set! t 'a 1) (table-set! t 'c 3)";
     assert_eq!(eval(&format!("{filled} (list t (table-length t) (table-ref t 'a) (table-has? t 'c) (table-has? t 'd))")), "(#table((b . 2) (a . 1) (c . 3)) 3 1 #t #f)");
     // Setting a key again keeps its place. Removing it and setting it again puts it last.
@@ -3136,21 +2784,21 @@ fn table_keys_are_the_same_by_value_or_by_identity() {
     // Strings by their characters, however they were made.
     let strings = "(define t (table \"id\" 1 \"a key that is too long to fit in a word\" 2))
                    (list (table-ref t (string-append \"i\" \"d\")) (table-ref t (string-append \"a key that is too long\" \" to fit in a word\")) (table-ref t \"ID\") (table-ref t 'id))";
-    assert_eq!(eval(strings), "(1 2 #f #f)");
+    assert_eq!(eval(strings), "(1 2 #nil #nil)");
     // Numbers as `eqv?` has them: by value and exactness.
     let numbers = "(define t (table 1 'one 1.0 'one-inexact 1/2 'half (expt 2 100) 'big -0.0 'minus-zero))
                    (list (table-ref t 1) (table-ref t 1.0) (table-ref t (/ 2 4)) (table-ref t 0.5) (table-ref t (* (expt 2 50) (expt 2 50))) (table-ref t 0.0) (table-ref t (* -1.0 0.0)) (table-length t))";
-    assert_eq!(eval(numbers), "(one one-inexact half #f big #f minus-zero 5)");
+    assert_eq!(eval(numbers), "(one one-inexact half #nil big #nil minus-zero 5)");
     // Symbols, characters, booleans and the empty list by what they are.
     let constants = "(define t (table 'a 1 #\\a 2 #t 3 #f 4 '() 5 (string->symbol \"b\") 6))
                      (list (table-ref t (string->symbol \"a\")) (table-ref t #\\a) (table-ref t #t) (table-ref t #f) (table-ref t '()) (table-ref t 'b) (table-ref t \"a\") (table-ref t #\\b))";
-    assert_eq!(eval(constants), "(1 2 3 4 5 6 #f #f)");
+    assert_eq!(eval(constants), "(1 2 3 4 5 6 #nil #nil)");
     // Anything else by identity: a list, a vector, a procedure or a table is the key it is, whatever it holds.
     let identity = "(define p (list 1 2)) (define v (vector 1 2)) (define f (lambda (x) x)) (define inner (table 'k 1))
                     (define t (table p 'pair v 'vector f 'procedure inner 'table))
                     (set-car! p 9) (vector-set! v 0 9) (table-set! inner 'k 2)
                     (list (table-ref t p) (table-ref t v) (table-ref t f) (table-ref t inner) (table-ref t (list 9 2)) (table-ref t (vector 9 2)) (table-ref t (table 'k 2)) (table-ref t (lambda (x) x)))";
-    assert_eq!(eval(&identity.replace("(set-car! p 9) ", "")), "(pair vector procedure table #f #f #f #f)");
+    assert_eq!(eval(&identity.replace("(set-car! p 9) ", "")), "(pair vector procedure table #nil #nil #nil #nil)");
 }
 
 #[test]
@@ -3279,8 +2927,8 @@ fn the_compiler_keeps_false_values_apart() {
 
 #[test]
 fn tables_hold_false_values_like_any_other() {
-    // A missing key reads as `#f`, or as the default it is given. A stored `#nil`, `#none` or `#f` is an entry.
-    assert_eq!(eval("(define t (table 'a #nil 'b #none 'c #f)) (list t (table-length t) (table-ref t 'a 0) (table-ref t 'b 0) (table-ref t 'c 0) (table-ref t 'd) (table-ref t 'd #nil) (map (lambda (k) (table-has? t k)) '(a b c d)))"), "(#table((a . #nil) (b . #none) (c . #f)) 3 #nil #none #f #f #nil (#t #t #t #f))");
+    // A missing key reads as `#nil`, or as the default it is given. A stored `#nil`, `#none` or `#f` is an entry.
+    assert_eq!(eval("(define t (table 'a #nil 'b #none 'c #f)) (list t (table-length t) (table-ref t 'a 0) (table-ref t 'b 0) (table-ref t 'c 0) (table-ref t 'd) (table-ref t 'd #f) (map (lambda (k) (table-has? t k)) '(a b c d)))"), "(#table((a . #nil) (b . #none) (c . #f)) 3 #nil #none #f #nil #f (#t #t #t #f))");
     assert_eq!(eval("(define t (table 'a 1)) (table-set! t 'a #nil) (table-set! t 'b #none) (list (table-has? t 'a) (table-ref t 'a 0) (table-keys t) (or (table-ref t 'limit) 50) (or (table-ref t 'b) 'none-is-false))"), "(#t #nil (a b) 50 none-is-false)");
     // They are keys by what they are, each its own.
     assert_eq!(eval("(define t (table #nil 1 #none 2 #f 3 '() 4)) (list (table-ref t #nil) (table-ref t #none) (table-ref t #f) (table-ref t '()) (table-length t))"), "(1 2 3 4 4)");
@@ -3835,22 +3483,6 @@ fn faults_name_the_operation_and_what_it_was_given() {
 }
 
 #[test]
-fn procedures_are_named_for_what_they_are_bound_to() {
-    assert_eq!(eval("(let () (define (greet x) x) greet)"), "#<procedure greet>");
-    assert_eq!(eval("(let ([f (lambda (x) x)]) f)"), "#<procedure f>");
-    assert_eq!(eval("(letrec ([even? (lambda (n) (if (= n 0) #t (odd? (- n 1))))] [odd? (lambda (n) (if (= n 0) #f (even? (- n 1))))]) even?)"), "#<procedure even?>");
-    assert_eq!(eval("(let loop ([i 0]) (if (< i 1) loop 0))"), "#<procedure loop>");
-    assert_eq!(eval("(let () (define (opt a [k 1]) a) opt)"), "#<procedure opt>");
-    assert_eq!(eval("(lambda (x) x)"), "#<procedure>");
-    assert_eq!(eval("(list car string-length)"), "(#<procedure car> #<procedure string-length>)");
-    let top = "(define (greet a) a) (define (opt a [k 1]) a) (struct point (x y)) (list greet opt point-x point (greet 1))";
-    assert_eq!(eval_in(&mut arena(), top), Ok(Ok("(#<procedure greet> #<procedure opt> #<procedure point-x> #<procedure point> 1)".into())));
-    // An arity error names the procedure that was called.
-    assert_eq!(uncaught("(let () (define (greet a) a) (greet 1 2))"), "#<error wrong number of arguments #<procedure greet> 2>");
-    assert_eq!(uncaught("((lambda (x) x))"), "#<error wrong number of arguments #<procedure> 0>");
-}
-
-#[test]
 fn errors_record_the_calls_in_progress() {
     let names = "(guard (e (#t (map car (error-object-traceback e))))";
     fn traced(text: String) -> Result<Result<String, Fault>, Error> {
@@ -4242,7 +3874,7 @@ fn tables_built_in_different_ways_share_a_shape() {
 #[test]
 fn a_table_filled_field_by_field_is_an_ordinary_table() {
     // More fields than a shape holds, added by one loop and read back.
-    assert_eq!(eval("(define t (make-table)) (define names (let loop ((i 0) (acc '())) (if (eqv? i 100) (reverse acc) (loop (+ i 1) (cons (string->symbol (string-append \"f\" (number->string i))) acc))))) (for-each (lambda (name) (table-set! t name name)) names) (list (table-length t) (equal? (table-keys t) names) (table-ref t 'f0) (table-ref t 'f63) (table-ref t 'f64) (table-ref t 'f99) (table-ref t 'f100))"), "(100 #t f0 f63 f64 f99 #f)");
+    assert_eq!(eval("(define t (make-table)) (define names (let loop ((i 0) (acc '())) (if (eqv? i 100) (reverse acc) (loop (+ i 1) (cons (string->symbol (string-append \"f\" (number->string i))) acc))))) (for-each (lambda (name) (table-set! t name name)) names) (list (table-length t) (equal? (table-keys t) names) (table-ref t 'f0) (table-ref t 'f63) (table-ref t 'f64) (table-ref t 'f99) (table-ref t 'f100))"), "(100 #t f0 f63 f64 f99 #nil)");
     // A removed field that is set again becomes the last entry. Fields and map keys mix in one table.
     assert_eq!(eval("(define t (make-table)) (table-set! t 'a 1) (table-set! t 'b 2) (table-set! t 'c 3) (table-delete! t 'a) (define before (table->list t)) (table-set! t 'a 4) (table-set! t \"s\" 5) (table-set! t 'd 6) (table-delete! t 'b) (list before (table->list t) (table-length t) (table-has? t 'b))"), "(((b . 2) (c . 3)) ((c . 3) (a . 4) (\"s\" . 5) (d . 6)) 4 #f)");
     // Two tables built by the same code are equal and separate, and one write site serves tables at every stage of being filled.
@@ -4646,12 +4278,9 @@ fn warnings_of(text: &str) -> Vec<(module::WarningKind, String)> {
 }
 
 /// The kinds of warning that a load can give, found again by their messages.
-const WARNING_KINDS: [module::WarningKind; 5] = [
+const WARNING_KINDS: [module::WarningKind; 2] = [
     module::WarningKind::UnreachableClause,
-    module::WarningKind::CapitalizedVariable,
-    module::WarningKind::UncheckedMatch,
     module::WarningKind::UnknownKind,
-    module::WarningKind::CombinedPredicate,
 ];
 
 /// Returns the kind of `warning`, written as `main:line:column: warning: message`, and the datum of `text` at its place.
@@ -4716,153 +4345,6 @@ fn clauses_after_a_clause_that_matches_everything_are_reported() {
     assert_eq!(warnings_of("(define (f x) (match x [(list a) 1] [_ 2]))"), []);
     // The code still compiles and runs.
     assert_eq!(eval("(match 5 [y 1] [_ 2])"), "1");
-}
-
-const SHAPES: &str = "(enum Shape (Circle radius) (Rect width height) Empty)";
-
-#[test]
-fn enums_make_variants_that_match_by_name() {
-    let area = "(define (area s) (match s [(Shape:Circle r) (* 3 r r)] [(Shape:Rect w h) (* w h)] [Shape:Empty 0]))";
-    assert_eq!(eval(&format!("{SHAPES} {area} (list (area (Shape:Circle 2)) (area (Shape:Rect 2 5)) (area Shape:Empty))")), "(12 10 0)");
-    assert_eq!(eval(&format!("{SHAPES} (list (Shape:Circle 1) Shape:Empty (Shape:Rect \"a\" #\\b))")), "((Shape:Circle 1) Shape:Empty (Shape:Rect \"a\" #\\b))");
-    let checks = "(list (Shape? Shape:Empty) (Shape? 5) (Shape:Circle? (Shape:Circle 1)) (Shape:Circle-radius (Shape:Circle 7)) (eq? Shape:Empty Shape:Empty) (equal? (Shape:Circle 1) (Shape:Circle 1)) (Shape:Empty? Shape:Empty))";
-    assert_eq!(eval(&format!("{SHAPES} {checks}")), "(#t #f #t 7 #t #t #t)");
-    // `(Shape:Empty)` matches the variant too, and `(var Name)` binds a variable.
-    assert_eq!(eval(&format!("{SHAPES} (list (match Shape:Empty [(Shape:Empty) 1] [_ 2]) (match 5 [(var Thing) Thing]))")), "(1 5)");
-    // An `or` of variants covers them all.
-    assert_eq!(eval(&format!("{SHAPES} (match (Shape:Rect 1 2) [(or (Shape:Circle _) (Shape:Rect _ _)) 'round-or-flat] [Shape:Empty 'none])")), "round-or-flat");
-    // A variant's fields are immutable, and its name is bound for good.
-    assert_eq!(error(&format!("{SHAPES} (set! Shape:Empty 1)")), (Immutable, "Shape:Empty"));
-    assert_eq!(error(&format!("{SHAPES} (set-Shape:Circle-radius! (Shape:Circle 1) 2)")), (Unbound, "set-Shape:Circle-radius!"));
-    // Only the names with the enum's prefix are defined.
-    assert_eq!(error(&format!("{SHAPES} (Circle 1)")), (Unbound, "Circle"));
-    assert_eq!(error(&format!("{SHAPES} Empty")), (Unbound, "Empty"));
-}
-
-#[test]
-fn matches_over_enums_pick_clauses_by_variant() {
-    // Clauses of one variant are tried in order. When they all fail, the clauses after the variants are tried.
-    let describe = "(define (describe s) (match s
-        [(Shape:Circle 0) 'dot]
-        [(Shape:Rect w h) #:when (= w h) 'square]
-        [(Shape:Circle r) (=> next) (if (> r 9) (next) 'circle)]
-        [(Shape:Rect _ _) 'rect]
-        [Shape:Empty 'empty]
-        [(Shape:Circle _) 'big]
-        [5 'five]
-        [_ 'other]))";
-    let shapes = "(list (Shape:Circle 0) (Shape:Circle 3) (Shape:Circle 10) (Shape:Rect 2 2) (Shape:Rect 2 3) Shape:Empty 5 'x (vector 1))";
-    assert_eq!(eval(&format!("{SHAPES} {describe} (map describe {shapes})")), "(dot circle big square rect empty five other other)");
-    // A variant's clause after another clause is not grouped with the variants before it, so the clauses keep their order.
-    let late = "(define (late s) (match s [(Shape:Circle _) 'circle] [(Shape:Rect _ _) 'rect] [Shape:Empty 'empty] [5 'five] [(Shape:Circle 1) 'late] [_ 'other]))";
-    assert_eq!(eval(&format!("{SHAPES} {late} (map late (list (Shape:Circle 1) Shape:Empty 5 #f))")), "(circle empty five other)");
-    // A value that is not of the enum, and no clause after the variants, is a match error.
-    let failed = eval(&format!("{SHAPES} (rg/guard e (match 5 [(Shape:Circle _) 1] [(Shape:Rect _ _) 2] [Shape:Empty 3]) e)"));
-    assert_eq!(failed, r#"#<error "match: no matching clause for" 5>"#);
-    // A variant known while the code is compiled picks its clauses. An arm knows the variant, so a match inside it does too.
-    let known = "(list (match (Shape:Circle 3) [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0])
-                       (match (Shape:Rect 2 5) [(Shape:Circle r) r] [(Shape:Rect w h) #:when (> w h) w] [Shape:Empty 0] [_ 'other])
-                       (let ([s (Shape:Rect 4 1)]) (match s [(Shape:Circle r) r] [(Shape:Rect w h) (match s [(Shape:Rect _ h) h] [_ 'no])] [Shape:Empty 0])))";
-    assert_eq!(eval(&format!("{SHAPES} {known}")), "(3 other 1)");
-}
-
-#[test]
-fn enums_work_across_modules() {
-    let mut arena = arena();
-    eval_in(&mut arena, SHAPES).unwrap().unwrap();
-    let area = "(define (area s) (match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0])) (list (area (Shape:Circle 4)) (area Shape:Empty))";
-    assert_eq!(eval_in(&mut arena, area).unwrap().unwrap(), "(4 0)");
-    let Err(Error::Expand(missing)) = eval_in(&mut arena, "(define (f s) (match s [(Shape:Circle r) r] [Shape:Empty 0]))") else { panic!("a missing variant compiled") };
-    assert_eq!(missing.kind, MissingVariant { missing: "`Shape:Rect`".into() });
-}
-
-/// The error kind of a `match` that has no clause for `names`.
-fn missing_variants(names: &str) -> ExpandErrorKind {
-    MissingVariant { missing: names.into() }
-}
-
-#[test]
-fn a_match_over_an_enum_must_cover_every_variant() {
-    let missing = "(match s [(Shape:Circle r) r] [Shape:Empty 0])";
-    assert_eq!(error(&format!("{SHAPES} (define (f s) {missing})")), (missing_variants("`Shape:Rect`"), missing));
-    let only = "(match s [Shape:Empty 0])";
-    assert_eq!(error(&format!("{SHAPES} (define (f s) {only})")), (missing_variants("`Shape:Circle`, `Shape:Rect`"), only));
-    // A clause whose sub-patterns can fail, or that has a guard, does not cover its variant.
-    let refined = "(match s [(Shape:Circle 0) 0] [(Shape:Rect w h) w] [Shape:Empty 0])";
-    assert_eq!(error(&format!("{SHAPES} (define (f s) {refined})")), (missing_variants("`Shape:Circle`"), refined));
-    // A variable that appears twice is a test of equality.
-    let twice = "(match s [(Shape:Circle r) r] [(Shape:Rect x x) x] [Shape:Empty 0])";
-    assert_eq!(error(&format!("{SHAPES} (define (f s) {twice})")), (missing_variants("`Shape:Rect`"), twice));
-    let guarded = "(match s [(Shape:Circle r) #:when (> r 0) r] [(Shape:Rect w h) w] [Shape:Empty 0])";
-    assert_eq!(error(&format!("{SHAPES} (define (f s) {guarded})")), (missing_variants("`Shape:Circle`"), guarded));
-    // `(and p ...)` covers what its one pattern of variants covers, and `(Shape)` covers every variant.
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(and c (Shape:Circle r)) c] [(Shape:Rect w h) w] [Shape:Empty 0])) (f (Shape:Circle 2))")), "(Shape:Circle 2)");
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [(Shape) 0])) (f Shape:Empty)")), "0");
-    // Each alternative of an `or` binds its variables afresh.
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(or (Shape:Circle r) (Shape:Rect r _)) r] [Shape:Empty 0])) (f (Shape:Rect 4 5))")), "4");
-    // A refined `and` covers its variant only partly, as `(Shape:Circle 0)` does.
-    for partly in ["(match s [(and (Shape:Circle r) (? positive?)) r] [(Shape:Rect w h) w] [Shape:Empty 0])", "(match s [(and (Shape:Circle x) x) x] [(Shape:Rect w h) w] [Shape:Empty 0])"] {
-        assert_eq!(error(&format!("{SHAPES} (define (f s) {partly})")), (missing_variants("`Shape:Circle`"), partly), "{partly}");
-    }
-    let refined = "(match s [(and (Shape:Circle r) (app Shape:Circle-radius (? positive?))) r] [(Shape:Circle _) 0] [(Shape:Rect w h) w] [Shape:Empty 0])";
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) {refined}) (list (f (Shape:Circle 2)) (f (Shape:Circle -2)))")), "(2 0)");
-    // A match that names variants but has other clauses is not checked. It gets a warning if it may miss a variant.
-    use module::WarningKind::UncheckedMatch;
-    let literal = "(match s [(Shape:Circle r) r] [5 5] [Shape:Empty 0])";
-    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) {literal})")), [(UncheckedMatch, literal.to_string())]);
-    let other = "(enum Light Red Green)";
-    let mixed = "(match s [(Shape:Circle r) r] [Light:Red 0])";
-    assert_eq!(warnings_of(&format!("{SHAPES} {other} (define (f s) {mixed})")), [(UncheckedMatch, mixed.to_string())]);
-    // A match over every variant of one enum and some of another misses the others.
-    let two = "(match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0] [Light:Red 1])";
-    assert_eq!(warnings_of(&format!("{SHAPES} {other} (define (f s) {two})")), [(UncheckedMatch, two.to_string())]);
-    let both = "(match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0] [Light:Red 1] [Light:Green 2])";
-    assert_eq!(warnings_of(&format!("{SHAPES} {other} (define (f s) {both})")), []);
-    // No warning when the variant clauses handle every variant, or a clause matches every value.
-    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [5 5] [(Shape:Rect w h) w] [Shape:Empty 0]))")), []);
-    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [5 5] [_ 0]))")), []);
-    // A clause that matches every value covers the rest. A match that is not over one enum is not checked.
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle 0) 0] [_ 1])) (f Shape:Empty)")), "1");
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [5 5] [Shape:Empty 0])) (f 5)")), "5");
-    assert_eq!(eval(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0] [x x])) (f 5)")), "5");
-}
-
-#[test]
-fn enum_declarations_are_checked() {
-    assert_eq!(error("(enum Nothing)"), (BadSyntax, "(enum Nothing)"));
-    assert_eq!(error("(enum Twice A (A x))").0, Duplicate);
-    assert_eq!(error("(enum Pair (P x x))").0, Duplicate);
-    assert_eq!(error("(define (f) (enum Inner A) 1)").0, Definition);
-    // No struct can extend an enum or a variant.
-    assert_eq!(error(&format!("{SHAPES} (struct more Shape ())")), (BadSyntax, "Shape"));
-    assert_eq!(error(&format!("{SHAPES} (struct more Shape:Circle ())")), (BadSyntax, "Shape:Circle"));
-}
-
-#[test]
-fn capitalized_pattern_variables_are_reported() {
-    use module::WarningKind::{CapitalizedVariable, UnreachableClause};
-    // A misspelled variant binds a variable, which matches everything.
-    let text = format!("{SHAPES} (define (f s) (match s [Shape:Emty 0] [(Shape:Circle r) r]))");
-    assert_eq!(warnings_of(&text), [(CapitalizedVariable, "Shape:Emty".to_string()), (UnreachableClause, "[(Shape:Circle r) r]".to_string())]);
-    assert_eq!(warnings_of(&format!("{SHAPES} (define (f s) (match s [(Shape:Circle r) r] [(Shape:Rect w h) w] [Shape:Empty 0]))")), []);
-    assert_eq!(warnings_of("(define (f s) (match s [(var Name) Name]))"), []);
-    assert_eq!(warnings_of("(define (f s) (match s [(list X X) X] [_ 0]))"), [(CapitalizedVariable, "X".to_string())]);
-}
-
-#[test]
-fn unit_variants_work_in_repeated_patterns() {
-    // `Shape:Empty ...` matches each element, not the whole list.
-    assert_eq!(eval(&format!("{SHAPES} (list (match (list Shape:Empty Shape:Empty) [(list Shape:Empty ...) 'all-empty] [_ 'other]) (match (list Shape:Empty 1) [(list Shape:Empty ...) 'all-empty] [_ 'other]))")), "(all-empty other)");
-    let pair = "(enum Pair (Two first second))";
-    assert_eq!(eval(&format!("{SHAPES} {pair} (list (match (Pair:Two Shape:Empty Shape:Empty) [(Pair:Two Shape:Empty ...) 'both] [_ 'no]) (match (Pair:Two Shape:Empty 1) [(Pair:Two Shape:Empty ...) 'both] [_ 'no]))")), "(both no)");
-    assert_eq!(warnings_of(&format!("{SHAPES} {pair} (define (f p) (match p [(Pair:Two X ...) X]))")), [(module::WarningKind::CapitalizedVariable, "X".to_string())]);
-}
-
-#[test]
-fn struct_copy_refuses_an_enum_and_a_variant_without_fields() {
-    assert_eq!(error(&format!("{SHAPES} (struct-copy Shape (Shape:Circle 1))")), (BadSyntax, "Shape"));
-    assert_eq!(error(&format!("{SHAPES} (struct-copy Shape:Empty Shape:Empty)")), (BadSyntax, "Shape:Empty"));
-    assert_eq!(eval(&format!("{SHAPES} (struct-copy Shape:Rect (Shape:Rect 1 2) [height 5])")), "(Shape:Rect 1 5)");
 }
 
 #[test]
@@ -5027,98 +4509,6 @@ fn syntax_kept_by_a_transformer_does_not_bind_in_a_later_form() {
 }
 
 #[test]
-fn a_field_predicate_checks_every_value_of_its_field() {
-    let caught = "(define (try thunk) (guard (e (#t (if (error-object? e) (list (error-object-message e) (error-object-irritants e)) e))) (thunk)))";
-    let user = "(struct user ([name string?] [age integer?] [nick (or/c string? none?) #:mutable] [tags (lambda (v) (list? v))] plain))";
-    // A value that its predicate accepts is stored. A field without a predicate takes any value.
-    assert_eq!(eval(&format!("{user} (struct->list (user \"ann\" 30 #none '(a) 'anything))")), "(\"ann\" 30 #none (a) anything)");
-    // The constructor, the mutator and `struct-copy` all refuse a value that the predicate refuses. The error names the type and the field.
-    let refused = format!("{caught} {user} (define u (user \"ann\" 30 #none '() 1))
-        (list (try (lambda () (user 5 30 #none '() 1)))
-              (try (lambda () (user \"bo\" 3.5 #none '() 1)))
-              (try (lambda () (user \"bo\" 3 #none 'x 1)))
-              (try (lambda () (set-user-nick! u 7)))
-              (try (lambda () (struct-copy user u [age \"old\"])))
-              (begin (set-user-nick! u \"annie\") (user-nick (struct-copy user u [age 31]))))");
-    let rejected = |field: &str, value: &str| format!("(\"user.{field}: value rejected by field predicate\" ({value}))");
-    assert_eq!(eval(&refused), format!("({} {} {} {} {} \"annie\")", rejected("name", "5"), rejected("age", "3.5"), rejected("tags", "x"), rejected("nick", "7"), rejected("age", "\"old\"")));
-    // A predicate is any procedure. It runs once per value, and an error that it raises is the error of the call.
-    let counted = format!("{caught} (define calls 0) (struct box1 ([v (lambda (v) (set! calls (+ calls 1)) (if (eq? v 'boom) (error \"mine\") (symbol? v)))]))
-        (list (box1-v (box1 'a)) (try (lambda () (box1 'boom))) (try (lambda () (box1 5))) calls)");
-    assert_eq!(eval(&counted), "(a (\"mine\" ()) (\"box1.v: value rejected by field predicate\" (5)) 3)");
-    // The predicate's expression runs once, when the struct is defined.
-    assert_eq!(eval("(define made 0) (define (make-check) (set! made (+ made 1)) integer?) (struct n ([v (make-check)])) (n 1) (n 2) made"), "1");
-    // A subtype's constructor checks the fields that it inherits, with the predicates of the supertype.
-    let derived = format!("{caught} (struct point ([x integer?] [y (lambda (v) (and (integer? v) (> v 0))) #:mutable])) (struct point3 point ([z number?]))
-        (define p (point3 1 2 3.5))
-        (list (struct->list p) (try (lambda () (point3 1 -2 3))) (try (lambda () (point3 'a 2 3))) (try (lambda () (point3 1 2 \"z\"))) (try (lambda () (set-point-y! p 0))))");
-    assert_eq!(eval(&derived), "((1 2 3.5) (\"point3.y: value rejected by field predicate\" (-2)) (\"point3.x: value rejected by field predicate\" (a)) (\"point3.z: value rejected by field predicate\" (\"z\")) (\"point.y: value rejected by field predicate\" (0)))");
-    // A variant's field takes a predicate too.
-    let shapes = format!("{caught} (enum Shape (Circle [r number?]) (Label [text string?] size) Empty)
-        (list (Shape:Circle-r (Shape:Circle 2)) (try (lambda () (Shape:Circle \"big\"))) (try (lambda () (Shape:Label 5 1))) (Shape:Label-size (Shape:Label \"hi\" 'any)))");
-    assert_eq!(eval(&shapes), "(2 (\"Shape:Circle.r: value rejected by field predicate\" (\"big\")) (\"Shape:Label.text: value rejected by field predicate\" (5)) any)");
-}
-
-#[test]
-fn a_field_with_a_predicate_is_assigned_by_its_mutator() {
-    // `(set! p.y v)` would skip the predicate, so it is refused, whether the compiler knows the struct's type or not. The mutator
-    // tests the value. A field without a predicate and a table are assigned as before.
-    let text = "(struct point (x [y integer? #:mutable] [z #:mutable]))
-                (define p (point 1 2 3))
-                (define t (make-table))
-                (define (assign q v) (set! q.y v) q.y)
-                (define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))
-                (set! p.z 30)
-                (set-point-y! p 20)
-                (list (kind (lambda () (assign p 9))) (kind (lambda () (set! p.y 9))) (assign t 'any) p.y p.z)";
-    assert_eq!(eval(text), "(checked-field checked-field any 20 30)");
-    // The option that folds constructor calls runs no predicate, so the two don't go together.
-    assert_eq!(error("(struct point ([x integer?]) #:fold-const)").0, BadSyntax);
-    assert_eq!(error("(struct point ([x integer? integer?]))"), (BadSyntax, "[x integer? integer?]"));
-    assert_eq!(error("(enum Shape (Circle [r number? #:mutable]))"), (BadSyntax, "[r number? #:mutable]"));
-}
-
-#[test]
-fn field_predicates_of_every_shape_test_alike() {
-    let caught = "(define (try thunk) (guard (e (#t (error-object-message e))) (thunk)))";
-    // Combinators inside combinators, a `lambda` with a variable of its own, a negation, and a subtype that inherits them.
-    let text = format!("{caught}
-        (struct item ([id (or/c string? (and/c integer? positive?))]
-                      [size (lambda (v) (let ((limit 100)) (and (integer? v) (< v limit))))]
-                      [tag (not/c (or/c string? null?))]))
-        (struct special item ([extra symbol?]))
-        (list (item-id (item \"a\" 5 'x)) (item-id (item 7 5 'x))
-              (try (lambda () (item -7 5 'x))) (try (lambda () (item 'sym 5 'x))) (try (lambda () (item 1 500 'x)))
-              (try (lambda () (item 1 5 \"s\"))) (try (lambda () (item 1 5 '())))
-              (special-extra (special 3 5 'x 'e))
-              (try (lambda () (special -3 5 'x 'e))) (try (lambda () (special 3 5000 'x 'e))) (try (lambda () (special 3 5 'x \"e\"))))");
-    let rejected = |field: &str| format!("\"{field}: value rejected by field predicate\"");
-    let expected = format!("(\"a\" 7 {} {} {} {} {} e {} {} {})", rejected("item.id"), rejected("item.id"), rejected("item.size"), rejected("item.tag"), rejected("item.tag"), rejected("special.id"), rejected("special.size"), rejected("special.extra"));
-    assert_eq!(eval(&text), expected);
-    // An argument that is a call runs once, when the struct is defined, and the combinator is then called as any procedure is.
-    let once = "(define made 0) (define (make-check) (set! made (+ made 1)) integer?) (struct n ([v (or/c (make-check) string?)])) (list (n-v (n 1)) (n-v (n \"s\")) made)";
-    assert_eq!(eval(once), "(1 \"s\" 1)");
-    // The constructor of a struct with much to test is one procedure that every call calls. Its name is still no variable to assign.
-    let large = "(struct item ([a (or/c string? (and/c integer? positive?))] [b (not/c (or/c string? null?))] [c (or/c symbol? keyword? char?)] [d (and/c integer? positive? even?)]))";
-    assert_eq!(eval(&format!("{large} (struct->list (item 5 'x #\\c 4))")), "(5 x #\\c 4)");
-    assert_eq!(error(&format!("{large} (set! item 5)")).0, Immutable);
-    assert_eq!(error("(struct point ([x integer?])) (set! point 5)").0, Immutable);
-}
-
-#[test]
-fn predicates_are_combined_with_procedures() {
-    assert_eq!(eval("(map (or/c string? symbol?) (list \"a\" 'b 5))"), "(#t #t #f)");
-    assert_eq!(eval("(map (or/c string? symbol? null? char?) (list \"a\" 'b '() #\\c 5))"), "(#t #t #t #t #f)");
-    assert_eq!(eval("(map (and/c integer? positive?) (list 5 -5 'a))"), "(#t #f #f)");
-    assert_eq!(eval("(map (and/c number? integer? positive? even?) (list 4 5 -4 2.5))"), "(#t #f #f #f)");
-    assert_eq!(eval("(map (not/c string?) (list \"a\" 5))"), "(#f #t)");
-    assert_eq!(eval("(list ((or/c string?) \"a\") ((and/c string?) 5))"), "(#t #f)");
-    // `or` of two predicates is the first one. A field predicate written that way gets a warning.
-    use module::WarningKind::CombinedPredicate;
-    assert_eq!(warnings_of("(struct user ([nick (or string? none?)] [age (and integer? positive?)] [name (or/c string? none?)]))"), [(CombinedPredicate, "(or string? none?)".to_string()), (CombinedPredicate, "(and integer? positive?)".to_string())]);
-}
-
-#[test]
 fn the_else_of_an_and_test_runs_once_and_only_when_taken() {
     // cp0 moves an `else` that is not a constant or a variable into a join that both tests of the `and` jump to. The join runs it
     // only when a test fails, and once.
@@ -5141,6 +4531,8 @@ mod large;
 
 #[path = "lite.rs"]
 mod lite;
+#[path = "table_types.rs"]
+mod table_types;
 
 /// Every pair of these numbers gives the same result inline and through the runtime, which `rg/intr/apply` always calls.
 #[test]

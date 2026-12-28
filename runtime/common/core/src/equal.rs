@@ -2,8 +2,7 @@ use ragwort_common_types::equal::{Content, Equality as Shared};
 use ragwort_common_types::gc::{Mutation, Value};
 
 use crate::Fault;
-use crate::objects::{self, BoxFields, StructFields};
-use crate::structs::{Structs, TypeFlags};
+use crate::objects::{self, BoxFields};
 
 /// The number of value comparisons performed by `equal?` per unit of VM fuel consumed.
 pub const PER_FUEL: u64 = 1024;
@@ -12,28 +11,17 @@ pub const PER_FUEL: u64 = 1024;
 /// long those lists are, so eight steps cost one unit of fuel. See [`Mutation::spend_work`].
 pub const STEP_WORK: u64 = PER_FUEL / 8;
 
-/// The VM's objects that `equal?` compares by content: boxes, and structs whose type is not an identity type.
+/// The VM's objects that `equal?` compares by content: boxes.
 #[derive(Clone, Copy)]
 pub struct VmContent;
 
 impl Content for VmContent {
     fn shape<'gc>(self, mc: &Mutation<'gc>, value: Value<'gc>) -> Option<(u64, usize)> {
-        // Struct instances belonging to an identity type compare `equal?` strictly by pointer identity (`eq?`).
-        if let Some(made) = value.downcast::<objects::Struct>(mc) {
-            let kind = made.kind(mc)?;
-            if Structs(mc).type_flags(kind).contains(TypeFlags::IDENTITY) {
-                return None;
-            }
-            return Some((Value::object(mc, kind).to_bits(), made.items(mc).len()));
-        }
         value.downcast::<objects::Box>(mc)?;
         Some((0, 1))
     }
 
-    fn item<'gc>(self, mc: &Mutation<'gc>, value: Value<'gc>, index: usize) -> Value<'gc> {
-        if let Some(made) = value.downcast::<objects::Struct>(mc) {
-            return made.items(mc).get(index);
-        }
+    fn item<'gc>(self, mc: &Mutation<'gc>, value: Value<'gc>, _index: usize) -> Value<'gc> {
         match value.downcast::<objects::Box>(mc) {
             Some(cell) => cell.value(mc),
             None => value,
@@ -54,7 +42,7 @@ impl<'gc> Equality<'_, 'gc> {
     }
 
     /// Implements Scheme `equal?` with cycle detection and bounded fuel consumption. See
-    /// [`ragwort_common_types::equal::Equality::equal`]; boxes and non-identity structs compare by content.
+    /// [`ragwort_common_types::equal::Equality::equal`]; boxes compare by content.
     ///
     /// Raises [`Fault::OutOfFuel`] if comparison steps exceed `most`.
     pub fn equal(self, left: Value<'gc>, right: Value<'gc>, most: u64) -> Result<(bool, u64), Fault> {

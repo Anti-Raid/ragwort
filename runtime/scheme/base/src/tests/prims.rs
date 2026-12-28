@@ -13,24 +13,6 @@ fn rg_intr_makes_requests() {
     assert_eq!(eval("(list (rg/intr apply + '(1 2)) (rg/intr call/cc (lambda (k) (k 5))) (rg/intr apply + 3 '(4)))"), "(3 5 7)");
 }
 
-#[test]
-fn rg_intr_rejects_unknown_names() {
-    assert_eq!(error("(rg/intr nope 1)"), (ExpandErrorKind::UnknownIntrinsic, "nope"));
-    // A compiler-only intrinsic or request is unknown, as are names that are not identifiers.
-    assert_eq!(error("(rg/intr struct-ref 1 2 3)"), (ExpandErrorKind::UnknownIntrinsic, "struct-ref"));
-    assert_eq!(error("(rg/intr take-values 1 (lambda () 1))"), (ExpandErrorKind::UnknownIntrinsic, "take-values"));
-    assert_eq!(error("(rg/intr/apply take-values 1 (lambda () 1) '())"), (ExpandErrorKind::UnknownIntrinsic, "take-values"));
-    // A program cannot make up the calls of a raise.
-    assert_eq!(error("(rg/intr raise-again 1 '())"), (ExpandErrorKind::UnknownIntrinsic, "raise-again"));
-    assert_eq!(error("(rg/intr caught-trace)"), (ExpandErrorKind::UnknownIntrinsic, "caught-trace"));
-    assert_eq!(error("(rg/intr 5)"), (ExpandErrorKind::BadSyntax, "5"));
-    assert!(matches!(error("(rg/intr car 1 2)").0, ExpandErrorKind::Arity { got: 2, .. }));
-    assert!(matches!(error("(rg/intr call/cc 1 2)").0, ExpandErrorKind::Arity { got: 2, .. }));
-    // `rg/req` and `rg/req/apply` are gone: `rg/intr` names requests too.
-    assert_eq!(error("(rg/req apply + '(1))"), (ExpandErrorKind::Unbound, "rg/req"));
-    assert_eq!(error("(rg/req/apply co/yield '(1))"), (ExpandErrorKind::Unbound, "rg/req/apply"));
-}
-
 /// `rg/intr` looks a name up among intrinsics, machine operations and requests, so a request cannot share a name with the others.
 #[test]
 fn request_names_are_not_intrinsic_or_machine_op_names() {

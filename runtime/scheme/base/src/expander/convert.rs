@@ -350,7 +350,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
 
 /// Returns whether `value` is a plain 2D syntax datum allowed in macro output.
 ///
-/// Live runtime and VM control objects (procedures, continuations, coroutines, boxes, tables, structs,
+/// Live runtime and VM control objects (procedures, continuations, coroutines, boxes, tables,
 /// externals, etc.) are 3D syntax and rejected here so they cannot appear as L5 constants.
 fn is_syntax_datum(value: Value<'_>) -> bool {
     matches!(

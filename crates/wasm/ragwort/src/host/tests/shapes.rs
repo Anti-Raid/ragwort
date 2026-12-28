@@ -1,9 +1,9 @@
-use ragwort_wasm_engine::layout::INDEX_SHIFT;
+use ragwort_wasm_engine::layout::{INDEX_SHIFT, VALUE_TRUE};
 
 use crate::host::base::objects::{Box, TableRecord};
 use crate::host::base::{Export, GcRef, Kind, Word, records};
 use crate::host::support::{Ended, FUEL, Loader, fixnum, runtime};
-use crate::host::{Fault, Host, PrintMode, Root, Shape};
+use crate::host::{CompilerOptions, Fault, Host, PrintMode, Root, Shape};
 
 /// Returns `count` names of keys.
 fn names(count: usize) -> Vec<String> {
@@ -213,6 +213,310 @@ fn a_shape_can_have_keys_of_any_text() {
     // A key that is listed twice breaks the contract of `new_shape`, and must not break the runtime.
     assert!(host.new_shape(&["id", "name", "id"]).is_err());
     assert!(host.new_shape(&["id", "name"]).is_ok());
+}
+
+/// Returns the first result of the procedure `name` of `module` with `args`.
+fn call_with(loader: &mut Loader, module: &Root, name: &str, args: &[&Root]) -> Root {
+    let mut host = loader.runtime.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let procedure = host.push_provided(module, name).expect("the module").expect("the procedure");
+    let mut slots = Vec::new();
+    for arg in args {
+        slots.push(host.push_root(arg).expect("room"));
+    }
+    let main = host.main_coroutine().expect("room");
+    match Ended::call(&mut host, &main, procedure, &slots).expect("the call runs") {
+        Ended::Returned(values) => {
+            let values = host.push_root(&values).expect("room");
+            host.read_list(values).expect("the values").remove(0)
+        }
+        Ended::Raised(raised) => panic!("{}", host.render_raised(&raised).expect("the report")),
+        _ => panic!("the call neither returned nor raised"),
+    }
+}
+
+fn printed(loader: &mut Loader, value: &Root) -> String {
+    let mut host = loader.runtime.host().expect("memory");
+    let value = host.push_root(value).expect("room");
+    host.print(value, PrintMode::Write).expect("the value prints")
+}
+
+#[test]
+fn a_program_and_a_host_share_a_table_type() {
+    share_a_table_type(CompilerOptions::DEFAULT);
+    share_a_table_type(CompilerOptions { lite: true, ..CompilerOptions::DEFAULT });
+}
+
+fn share_a_table_type(options: CompilerOptions) {
+    let mut loader = Loader::scheme(32 << 20);
+    loader.options = options;
+    let module = loader.add(
+        "messages",
+        "(require scheme)
+         (provide message-type make describe edit)
+         (define-table-type message (id (content #:mutable)))
+         (define (make id content) (message id content))
+         (define (describe m) (list (message? m) (match m [(message id content) (list id content)]) (equal? m (message m.id m.content))))
+         (define (edit m) (set! m.content \"edited\") (guard (e [#t (list m.content (error-object-kind e))]) (set! m.id 1)))",
+    );
+    let (kind, ours) = {
+        let mut host = loader.runtime.host().expect("memory");
+        let provided = host.push_provided(&module, "message-type").expect("the module").expect("the type");
+        let kind = host.table_type(provided).expect("sound memory").expect("a type");
+        let id = host.push_integer(7).expect("room");
+        let content = host.push_string("a message of the host").expect("room");
+        assert_eq!(host.push_shaped_table(&kind, &[id]), Err(Fault::OutOfRange));
+        let ours = host.push_shaped_table(&kind, &[id, content]).expect("room");
+        assert_eq!(host.is_of_type(ours, &kind), Ok(true));
+        assert_eq!(host.table_type(ours).expect("sound memory").map(|_| ()), None);
+        (kind, host.root_slot(ours).expect("room"))
+    };
+    let described = call_with(&mut loader, &module, "describe", &[&ours]);
+    assert_eq!(printed(&mut loader, &described), "(#t (7 \"a message of the host\") #t)");
+    let edited = call_with(&mut loader, &module, "edit", &[&ours]);
+    assert_eq!(printed(&mut loader, &edited), "(\"edited\" immutable)");
+    let theirs = call_with(&mut loader, &module, "make", &[&ours, &ours]);
+    let mut host = loader.runtime.host().expect("memory");
+    let theirs = host.push_root(&theirs).expect("room");
+    assert_eq!(host.is_of_type(theirs, &kind), Ok(true));
+}
+
+#[test]
+fn a_program_tests_for_a_type_that_the_host_made() {
+    test_for_a_type_of_the_host(CompilerOptions::DEFAULT);
+    test_for_a_type_of_the_host(CompilerOptions { lite: true, ..CompilerOptions::DEFAULT });
+}
+
+fn test_for_a_type_of_the_host(options: CompilerOptions) {
+    let mut loader = Loader::scheme(32 << 20);
+    loader.options = options;
+    let module = loader.add(
+        "events",
+        "(require scheme)
+         (provide describe)
+         (define (describe event kind) (list (table-type? kind) (table-of-type? event kind) (table-of-type? (table 'id 1 'name 2) kind) event.id (table-ref (table-meta event) 'host)
+           (guard (e [#t (error-object-kind e)]) event.nam) (guard (e [#t (error-object-kind e)]) (set! event.id 2)) (begin (set! event.name \"new\") event.name)))",
+    );
+    let (event, kind) = {
+        let mut host = loader.runtime.host().expect("memory");
+        let meta = host.new_shape(&["host"]).expect("a shape");
+        let yes = host.push_boolean(true).expect("room");
+        let meta = host.push_shaped_table(&meta, &[yes]).expect("room");
+        let kind = host.new_table_type("event", &["id", "name"], &[1], Some(meta)).expect("a type");
+        let id = host.push_integer(5).expect("room");
+        let event = host.push_shaped_table(&kind, &[id, yes]).expect("room");
+        assert_eq!(host.print(event, PrintMode::Write).as_deref(), Ok("#(struct:event 5 #t)"));
+        let pushed = host.push_table_type(&kind).expect("room");
+        assert_eq!(host.print(pushed, PrintMode::Write).as_deref(), Ok("#<table-type:event>"));
+        (host.root_slot(event).expect("room"), host.root_slot(pushed).expect("room"))
+    };
+    let described = call_with(&mut loader, &module, "describe", &[&event, &kind]);
+    assert_eq!(printed(&mut loader, &described), "(#t #t #f 5 #t no-field immutable \"new\")");
+}
+
+/// The host reads memory where a program calls `table-of-type?`, so both must agree on every form that a table can have.
+#[test]
+fn a_host_and_a_program_agree_on_the_type_of_a_value() {
+    let mut loader = Loader::scheme(32 << 20);
+    let module = loader.add(
+        "values",
+        "(require scheme)
+         (provide kinds all answers)
+         (define names '(a b c d e f g h i j k l m n o p q r))
+         (define kinds (list (make-table-type 'two '(x y) '(x y)) (make-table-type 'two '(x y) '(x y)) (make-table-type 'many names names) (make-table-type 'none '() '())))
+         (define (make kind)
+           (cond ((eq? kind (list-ref kinds 2)) (apply make-typed-table kind names)) ((eq? kind (list-ref kinds 3)) (make-typed-table kind)) (else (make-typed-table kind 1 2))))
+         (define (forms kind)
+           (define key (if (eq? kind (list-ref kinds 2)) 'c 'x))
+           (define keyed (if (eq? kind (list-ref kinds 3)) (make kind) (table-freeze! (make kind) key)))
+           (list (make kind) (table-freeze! (make kind)) keyed (table-freeze! (table-copy keyed)) (table-copy (make kind))))
+         (define grown (table 'x 1 'y 2))
+         (table-set! grown 'z 3)
+         (table-delete! grown 'x)
+         (define all (append (apply append (map forms kinds)) kinds
+           (list {'x 1 'y 2} (table-freeze! {'x 1 'y 2}) grown (table 1 2) (make-table) 1 \"text\" 'x '() (list 1) (vector 1) car)))
+         (define answers (map (lambda (value) (map (lambda (kind) (table-of-type? value kind)) kinds)) all))",
+    );
+    let mut host = loader.runtime.host().expect("memory");
+    let mut lists = Vec::new();
+    for name in ["kinds", "all", "answers"] {
+        let list = host.push_provided(&module, name).expect("the module").expect("the list");
+        lists.push(host.read_list(list).expect("a list"));
+    }
+    let mut kinds = Vec::new();
+    for kind in &lists[0] {
+        let slot = host.push_root(kind).expect("room");
+        kinds.push(host.table_type(slot).expect("sound memory").expect("a type"));
+    }
+    let mut yes = 0;
+    for (value, row) in lists[1].iter().zip(&lists[2]) {
+        let (value, row) = (host.push_root(value).expect("room"), host.push_root(row).expect("room"));
+        for (kind, answer) in kinds.iter().zip(host.read_list(row).expect("a list")) {
+            let expected = host.read_root(&answer).expect("the answer").word().bits() == VALUE_TRUE;
+            assert_eq!(host.is_of_type(value, kind), Ok(expected), "{}", host.print(value, PrintMode::Write).expect("the value prints"));
+            yes += usize::from(expected);
+        }
+    }
+    assert_eq!((yes, lists[1].len()), (20, 36));
+    // A shape is no type, so no table is one of it.
+    let shape = host.new_shape(&["x", "y"]).expect("a shape");
+    let one = host.push_integer(1).expect("room");
+    let plain = host.push_shaped_table(&shape, &[one, one]).expect("room");
+    assert_eq!(host.is_of_type(plain, &shape), Ok(false));
+    let pushed = host.push_table_type(&shape).expect("room");
+    assert!(host.table_type(pushed).expect("sound memory").is_none());
+}
+
+const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+
+/// Makes the module `bot/events` of two types and adds it to the libraries of `loader`. Returns the types `message` and `ready`, and the module.
+fn add_events(loader: &mut Loader) -> ([Shape; 2], Root) {
+    let mut host = loader.runtime.host().expect("memory");
+    host.set_compiler_options(&loader.options).expect("the options");
+    host.set_fuel(FUEL).expect("a running runtime");
+    let meta = host.new_shape(&["source"]).expect("a shape");
+    let source = host.push_string("host").expect("room");
+    let meta = host.push_shaped_table(&meta, &[source]).expect("room");
+    let message = host.new_table_type("message", &["id", "content"], &[1], Some(meta)).expect("a type");
+    let ready = host.new_table_type("ready", &[], &[], None).expect("a type");
+    let top = host.base().stack_top();
+    let events = host.new_type_module("bot/events", &[&message, &ready]).expect("the module");
+    assert_eq!(host.base().stack_top(), top);
+    let libraries = host.push_root(&loader.libraries).expect("room");
+    let name = host.push_string("bot/events").expect("room");
+    let module = host.push_root(&events).expect("room");
+    host.table_set(libraries, name, module).expect("room");
+    ([message, ready], events)
+}
+
+const HANDLER: &str = "(provide handle make)
+    (define (handle event)
+      (match event
+        [(message id content) (list 'message id content (message? event) (table-ref (table-meta event) 'source))]
+        [(ready) 'ready]
+        [_ 'other]))
+    (define (make id) (define made (message id \"made\")) (set! made.content \"changed\") made)";
+
+/// Each tier makes the module of types, and each uses it.
+#[test]
+fn programs_match_types_that_the_host_made() {
+    for (types, program) in [(CompilerOptions::DEFAULT, CompilerOptions::DEFAULT), (LITE, LITE), (CompilerOptions::DEFAULT, LITE), (LITE, CompilerOptions::DEFAULT)] {
+        let mut loader = Loader::scheme(32 << 20);
+        loader.options = types;
+        let ([message, ready], events_module) = add_events(&mut loader);
+        loader.options = program;
+        let module = loader.add("handler", &format!("(require scheme bot/events) {HANDLER}"));
+        let events = {
+            let mut host = loader.runtime.host().expect("memory");
+            let id = host.push_integer(7).expect("room");
+            let text = host.push_string("hello").expect("room");
+            let first = host.push_shaped_table(&message, &[id, text]).expect("room");
+            let second = host.push_shaped_table(&ready, &[]).expect("room");
+            [first, second, id].map(|slot| host.root_slot(slot).expect("room"))
+        };
+        for (event, expected) in events.iter().zip(["(message 7 \"hello\" #t \"host\")", "ready", "other"]) {
+            let handled = call_with(&mut loader, &module, "handle", &[event]);
+            assert_eq!(printed(&mut loader, &handled), expected);
+        }
+        let made = call_with(&mut loader, &module, "make", &[&events[2]]);
+        assert_eq!(printed(&mut loader, &made), "#(struct:message 7 \"changed\")");
+        let mut host = loader.runtime.host().expect("memory");
+        let made = host.push_root(&made).expect("room");
+        assert_eq!(host.is_of_type(made, &message), Ok(true));
+        assert_eq!(host.is_of_type(made, &ready), Ok(false));
+        let provided = host.push_provided(&events_module, "message-type").expect("the module").expect("the type");
+        assert!(host.table_type(provided).expect("sound memory").is_some());
+    }
+}
+
+/// The module lives on in the table of libraries, and a later load still knows its types.
+#[test]
+fn a_module_of_types_survives_collections() {
+    let mut loader = Loader::scheme(32 << 20);
+    drop(add_events(&mut loader));
+    for round in 0..20 {
+        loader.runtime.collect().expect("a collection");
+        let last = loader.last(&format!("(require scheme bot/events) (match (message {round} 'x) [(message id _) id])"));
+        assert_eq!(printed(&mut loader, &last), round.to_string());
+    }
+}
+
+/// A module that is made again and again leaves nothing behind.
+#[test]
+fn modules_of_types_that_nothing_uses_are_freed() {
+    let mut loader = Loader::scheme(32 << 20);
+    loader.options = LITE;
+    let mut sizes = Vec::new();
+    for round in 0..400 {
+        drop(add_events(&mut loader));
+        if round % 100 == 99 {
+            loader.runtime.collect().expect("a collection");
+            loader.runtime.collect().expect("a collection");
+            sizes.push(loader.used());
+        }
+    }
+    assert!(sizes[3] < sizes[1] + (32 << 10), "{sizes:?}");
+}
+
+#[test]
+fn a_refused_module_of_types_leaves_the_stack_alone() {
+    let mut runtime = runtime(8 << 20);
+    let mut host = runtime.host().expect("memory");
+    let plain = host.new_shape(&["a"]).expect("a shape");
+    let first = host.new_table_type("same", &["a"], &[], None).expect("a type");
+    let second = host.new_table_type("same", &["b"], &[], None).expect("a type");
+    let top = host.base().stack_top();
+    assert_eq!(host.new_type_module("types", &[&plain]).err(), Some(Fault::WrongType));
+    assert_eq!(host.new_type_module("types", &[&first, &second]).err(), Some(Fault::Duplicate));
+    // The type `a?` has the name of the predicate of `a`.
+    let clashing = ["a", "a?"].map(|name| host.new_table_type(name, &[], &[], None).expect("a type"));
+    assert_eq!(host.new_type_module("types", &[&clashing[0], &clashing[1]]).err(), Some(Fault::Duplicate));
+    assert_eq!(host.base().stack_top(), top);
+    assert!(host.new_type_module("types", &[&second]).is_ok());
+    assert!(host.new_type_module("none", &[]).is_ok());
+    assert_eq!(host.base().stack_top(), top);
+}
+
+#[test]
+fn a_refused_table_type_leaves_the_stack_alone() {
+    let mut runtime = runtime(4 << 20);
+    let mut host = runtime.host().expect("memory");
+    let number = host.push_integer(1).expect("room");
+    let top = host.base().stack_top();
+    let many = names(65);
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(host.new_table_type("kind", &many, &[], None).err(), Some(Fault::OutOfRange));
+    assert_eq!(host.new_table_type("kind", &["a"], &[1], None).err(), Some(Fault::OutOfRange));
+    assert_eq!(host.new_table_type("kind", &["a"], &[0], Some(number)).err(), Some(Fault::WrongType));
+    assert_eq!(host.new_table_type("kind", &["a", "a"], &[], None).err(), Some(Fault::Duplicate));
+    assert_eq!(host.new_shape(&["a", "b", "a"]).err(), Some(Fault::Duplicate));
+    let all: Vec<usize> = (0..64).collect();
+    let widest = host.new_table_type("kind", &many[..64], &all, None).expect("a type");
+    assert_eq!(host.base().stack_top(), top);
+    let table = host.push_shaped_table(&widest, &[number; 64]).expect("room");
+    assert_eq!(host.is_of_type(table, &widest), Ok(true));
+    assert_eq!(host.is_of_type(number, &widest), Ok(false));
+}
+
+#[test]
+fn a_table_type_lives_as_long_as_its_handles() {
+    let mut runtime = runtime(4 << 20);
+    let mut host = runtime.host().expect("memory");
+    let kind = host.new_table_type("kind", &["a"], &[], None).expect("a type");
+    let kept = kind.clone();
+    drop(kind);
+    for _ in 0..50 {
+        // Types that nothing holds, whose memory a collection takes back.
+        for _ in 0..200 {
+            host.new_table_type("other", &["a"], &[], None).expect("room");
+        }
+        host.clear_roots().expect("a running runtime");
+        host.base_mut().call_status(Export::Collect, &[]).expect("a collection");
+    }
+    let number = host.push_integer(1).expect("room");
+    let table = host.push_shaped_table(&kept, &[number]).expect("room");
+    assert_eq!(host.is_of_type(table, &kept), Ok(true));
+    assert_eq!(host.print(table, PrintMode::Write).as_deref(), Ok("#(struct:kind 1)"));
 }
 
 #[test]

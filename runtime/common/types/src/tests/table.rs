@@ -1634,3 +1634,81 @@ fn a_strict_table_stays_strict() {
         }
     });
 }
+
+/// Makes a type `name` with `keys`, of which those at the bits of `mutable` can change.
+fn make_type<'gc>(mc: &Mutation<'gc>, name: &str, keys: &[Value<'gc>], mutable: u64, meta: Option<Table<'gc>>) -> Shape<'gc> {
+    Tables::new(mc).make_type(from_str(&Strings::new(mc), name).unwrap(), keys, mutable, meta).unwrap()
+}
+
+#[test]
+fn a_typed_table_keeps_its_type() {
+    arena().mutate(|mc| {
+        let tables = Tables::new(mc);
+        let (x, y, other) = (symbol(mc, "x"), symbol(mc, "y"), symbol(mc, "other"));
+        let meta = tables.make().unwrap();
+        let (point, lookalike) = (make_type(mc, "point", &[x, y], 0b10, Some(meta)), make_type(mc, "point", &[x, y], 0b10, Some(meta)));
+        assert!(point != lookalike);
+        assert_eq!((point.type_of(mc), Shape::of_type(mc, point.value(mc)), point.len(mc)), (Some(point), Some(point), 2));
+        let plain = shaped(mc, tables.shape(&[x, y]).unwrap(), &[Some(1), Some(2)]);
+        assert_eq!((plain.type_of(mc), plain.is_of(mc, point), Shape::of_type(mc, plain.shape(mc).unwrap().value(mc))), (None, false, None));
+        let made = shaped(mc, point, &[Some(1), Some(2)]);
+        let half = shaped(mc, point, &[Some(1), Some(2)]);
+        half.freeze_keys(mc, &[y]).unwrap();
+        let frozen = shaped(mc, point, &[Some(1), Some(2)]);
+        frozen.freeze(mc).unwrap();
+        // Each single key, frozen or not, takes a twin, and twins that find no free slot are not shared.
+        for table in [made, half, frozen] {
+            assert_eq!((table.is_of(mc, point), table.is_of(mc, lookalike), table.type_of(mc)), (true, false, Some(point)));
+            assert_eq!((table.is_sealed(mc), table.is_strict(mc), table.meta(mc)), (true, true, meta.value(mc)));
+            assert_eq!((table.set(mc, x, fix(5)), table.delete(mc, y), table.clear(mc)), (Err(TableError::Immutable), Err(TableError::Immutable), Err(TableError::Immutable)));
+            assert_eq!(table.set_meta(mc, None), Err(TableError::Immutable));
+            let copy = table.copy(mc).unwrap();
+            assert_eq!((copy.type_of(mc), copy.is_frozen(mc), copy.meta(mc)), (Some(point), false, meta.value(mc)));
+            assert_eq!(entries(mc, table), [(x, fix(1)), (y, fix(2))]);
+        }
+        assert_eq!((made.set(mc, y, fix(5)), made.set(mc, other, fix(5))), (Ok(()), Err(TableError::Absent)));
+        assert_eq!((half.set(mc, y, fix(5)), frozen.set(mc, y, fix(5))), (Err(TableError::Immutable), Err(TableError::Immutable)));
+        assert_eq!((plain.set(mc, other, fix(5)), plain.type_of(mc)), (Ok(()), None));
+    });
+}
+
+#[test]
+fn a_typed_table_keeps_its_type_when_its_type_has_no_room_for_a_twin() {
+    arena().mutate(|mc| {
+        let mut keys = Vec::new();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+            keys.push(symbol(mc, name));
+        }
+        let kind = make_type(mc, "wide", &keys, u64::MAX, None);
+        let mut held = Vec::new();
+        for &key in &keys {
+            let table = shaped(mc, kind, &[Some(7); 12]);
+            table.freeze_keys(mc, &[key]).unwrap();
+            assert_eq!((table.type_of(mc), table.is_sealed(mc), table.set(mc, key, fix(1))), (Some(kind), true, Err(TableError::Immutable)));
+            assert_eq!(table.copy(mc).unwrap().type_of(mc), Some(kind));
+            held.push(table);
+        }
+        assert!(held.iter().all(|table| table.is_of(mc, kind)));
+    });
+}
+
+#[test]
+fn a_type_that_dies_makes_the_cells_stale() {
+    let mut arena = arena();
+    let word = arena.mutate(|mc| {
+        let x = symbol(mc, "x");
+        let made = shaped(mc, make_type(mc, "point", &[x], 0, None), &[Some(1)]);
+        mc.set_root(1, made.value(mc));
+        let place = made.find(mc, x).unwrap().unwrap().0;
+        // The cells may remember the type, so its death must count.
+        made.inline_place(mc, x, place.position).unwrap().unwrap().0
+    });
+    assert!(word != 0);
+    let before = arena.hint_changes();
+    arena.collect();
+    arena.mutate(|mc| assert!(Table::of(mc.root(1)).unwrap().type_of(mc).is_some()));
+    let kept = arena.hint_changes();
+    arena.mutate(|mc| mc.set_root(1, Value::VOID));
+    arena.collect();
+    assert!(arena.hint_changes() != kept, "{before} {kept}");
+}

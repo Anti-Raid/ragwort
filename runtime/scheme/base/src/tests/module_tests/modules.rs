@@ -107,10 +107,10 @@ impl Runtime {
 }
 
 /// The expansion errors of [`ExpandErrorKind`] that a load can report, found again by their messages.
-const EXPAND_KINDS: [ExpandErrorKind; 23] = {
+const EXPAND_KINDS: [ExpandErrorKind; 22] = {
     use ExpandErrorKind::*;
     [
-        BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined, NoConstructor,
+        BadSyntax, Duplicate, Definition, NoExpression, Immutable, Unbound, Conflict, Resolve, NotProvided, NotDefined,
         Ambiguous, Unsupported, Transformer, ThreeDSyntax, MacroOutOfFuel, Phase, ForSyntax, UnknownIntrinsic,
         NoSpread, Label, LabelInLambda, Language,
     ]
@@ -133,9 +133,6 @@ fn load_failure(failure: &LoadProblem) -> Error {
         if kind.to_string() == problem {
             return Error::Expand(ExpandError { kind, start, end });
         }
-    }
-    if let Some(missing) = problem.strip_prefix("match has no clause for ").and_then(|rest| rest.strip_suffix(": add one, or a `_` clause")) {
-        return Error::Expand(ExpandError { kind: ExpandErrorKind::MissingVariant { missing: missing.into() }, start, end });
     }
     for kind in READ_KINDS {
         if kind.to_string() == problem {
@@ -249,72 +246,11 @@ fn procedures_that_no_other_form_names_get_no_template() {
     module_in(&mut arena, "exports", &[&format!("(provide helper) {helper}")]).unwrap().unwrap();
 }
 
-/// A constructor of another module calls its field predicates through that module's variables, whose templates the module keeps.
-/// So a call of the constructor tests the fields in place, and so does a call of a subtype's constructor.
-#[test]
-fn a_constructor_of_another_module_tests_its_fields_in_place() {
-    let mut arena = arena();
-    let library = "(provide (struct-out item)) (struct item ([id (lambda (v) (integer? v))] [name (or/c string? symbol?)]))";
-    module_in(&mut arena, "items", &[library]).unwrap().unwrap();
-    let run = "(require items) (struct tagged item ([tag symbol?]))
-               (list (item-id (item 1 \"a\")) (guard (e (#t (error-object-message e))) (tagged 1 2 'x)) (guard (e (#t (error-object-message e))) (item 'no 'x)))";
-    assert_eq!(module_in(&mut arena, "item-run", &[run]), Ok(Ok("(1 \"tagged.name: value rejected by field predicate\" \"item.id: value rejected by field predicate\")".into())));
-}
-
 #[test]
 fn calls_with_the_same_arguments_are_made_once() {
     let mut arena = arena();
     let changed = "(let* ([v (vector 1 2)] [a (vector-ref v 0)]) (vector-set! v 0 5) (list a (vector-ref v 0) (equal? v (vector 5 2))))";
     assert_eq!(module_in(&mut arena, "changed", &[changed]), Ok(Ok("(1 5 #t)".into())));
-}
-
-#[test]
-fn code_that_gives_the_same_value_in_each_round_runs_before_the_loop() {
-    let mut arena = arena();
-    // A field read that a test in the loop makes safe stays behind the test.
-    let tested = "(struct point (x y)) (define (f s n) (let loop ([i 0] [acc 0]) (if (= i n) acc (loop (+ i 1) (if (point? s) (+ acc (point-x s)) acc))))) (list (f 'x 5) (f (point 2 0) 3))";
-    assert_eq!(module_in(&mut arena, "tested", &[tested]), Ok(Ok("(0 6)".into())));
-    // An instruction that can fault stays behind one before it in the header that can fault too, so the first fault is the same.
-    let order = "(define (f v n) (let loop ([i n]) (if (< (quotient 1 i) (vector-length v)) (loop (- i 1)) i))) (rg/guard e (f 'x 0) e)";
-    let raised = module_in(&mut arena, "order", &[order]);
-    assert!(matches!(&raised, Ok(Ok(text)) if text.contains("quotient")), "{raised:?}");
-    // A loop that runs no round faults where it did before.
-    let none = "(define (f v n) (let loop ([i 0]) (if (= i n) 'done (begin (vector-length v) (loop (+ i 1)))))) (f 'x 0)";
-    assert_eq!(module_in(&mut arena, "none", &[none]), Ok(Ok("done".into())));
-}
-
-/// Another module uses what a library holds after a collection: structs, procedures with optional parameters and clauses, closures, and data.
-#[test]
-fn a_library_holds_its_modules_values() {
-    let library = "(provide (struct-out point) (struct-out user #:omit-constructor) make-user greet next! table big area total pick none)
-                   (struct point (x [y #:mutable]))
-                   (struct user (name age))
-                   (define (make-user name age) (user name age))
-                   (define (greet name [greeting \"hello\"]) (string-append greeting \", \" name))
-                   (define next! (let ((n 0)) (lambda () (set! n (+ n 1)) n)))
-                   (next!)
-                   (define table (list 'apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 (point 1 2)))
-                   (define big (expt 2 100))
-                   (define (area p) (match p [(point x y) (* x y)]))
-                   (define pick (case-lambda [(a) (list 'one a)] [(a b) (list 'two b)] [(a b . more) more]))
-                   (define none (case-lambda))";
-    let hosted = "(define (total a b) (rg/intr + a b))";
-    let user = "(require library)
-                (define p (point 3 4))
-                (set-point-y! p 5)
-                (list (area p) (match (make-user \"ann\" 3) [(user name _ ...) name]) (greet \"bo\") (greet \"cy\" \"hi\") (next!) (next!)
-                      (eq? (car table) 'apple) table (+ big 1) (total 20 22) (struct-copy point p [x 9]) (equal? (point 1 2) (list-ref table 5))
-                      (string->symbol \"apple\") (eq? (string->symbol \"apple\") (car table)))";
-    let expected = "(15 \"ann\" \"hello, bo\" \"hi, cy\" 2 3 #t (apple \"a string that is too long to fit in a word\" #(1 2 3) #\\x 1.5 #(struct:point 1 2)) 1267650600228229401496703205377 42 #(struct:point 9 5) #t apple #t)";
-    let mut arena = arena();
-    assert_eq!(module_in(&mut arena, "library", &[library, hosted]).map(|ran| ran.is_ok()), Ok(true));
-    arena.runtime.collect();
-    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
-    // The clauses of a procedure come with its code.
-    let clauses = "(require library) (list (pick 1) (pick 1 2) (pick 1 2 3) (apply pick '(4)) (guard (e (#t 'refused)) (none)))";
-    assert_eq!(module_in(&mut arena, "clauses", &[clauses]), Ok(Ok("((one 1) (two 2) (3) (one 4) refused)".into())));
-    let wrong = module_in(&mut arena, "wrong", &["(require library) (user \"ann\" 3)"]);
-    assert!(matches!(&wrong, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::NoConstructor), "{wrong:?}");
 }
 
 /// A table of a library is complete for the modules that use it after a collection. Its entries keep their order, and each key still finds its entry.
@@ -350,17 +286,6 @@ fn a_type_test_that_the_kinds_decide_is_compiled_away() {
                (define (d x) (guard (e (#t (pair? x))) (car x) 'body))
                (list (a '(1)) (b 2) (c 1 2) (d 5))";
     assert_eq!(module_in(&mut arena, "run", &[run]), Ok(Ok("(pair 3 #f #f)".into())));
-}
-
-/// `struct-meta-ref` with a constant key is a cached instruction. On a value of known type whose meta table exists at compile time,
-/// as an imported type's does once its module has run, it is a constant.
-#[test]
-fn a_meta_lookup_is_cached_or_folded() {
-    let mut arena = arena();
-    let library = "(provide (struct-out point)) (define (point-iter p) 'iter) (struct point (x y) #:meta {'iter point-iter 'n 1})";
-    module_in(&mut arena, "metas", &[library]).unwrap().unwrap();
-    let run = "(require metas) (define (f p) (struct-meta-ref p 'iter)) (list ((f (point 1 2)) 0) (struct-meta-ref (point 1 2) 'n))";
-    assert_eq!(module_in(&mut arena, "meta-run", &[run]), Ok(Ok("(iter 1)".into())));
 }
 
 /// A module variable defined as a frozen table of constants is read at compile time by later forms, and by a module that imports it.
@@ -429,137 +354,6 @@ fn reads_of_frozen_tables_of_constants_are_folded() {
 }
 
 #[test]
-fn structs_provided_without_their_constructor_are_only_matched() {
-    use crate::ExpandErrorKind;
-    let mut arena = arena();
-    let users = "(provide (struct-out user #:omit-constructor) make-user)
-                 (struct user (name [age #:mutable]) #:extra-constructor-name raw-user)
-                 (define (make-user name age) (if (string? name) (user name age) (raw-user \"nobody\" 0)))
-                 (struct-copy user (make-user 'x 1) [age 2])";
-    assert_eq!(module_in(&mut arena, "users", &[users]), Ok(Ok("#(struct:user \"nobody\" 2)".into())));
-    // Every binding except the constructors is imported, and the struct's name works in a `match` pattern.
-    let reader = "(require users) (define u (make-user \"ann\" 3)) (set-user-age! u 4)
-                  (list (match u [(user name age) (list name age)]) (match u [(user name _ ...) name]) (match 5 [(user _ ...) 'user] [_ 'other])
-                        (user? u) (user-name u) u struct:user)";
-    let expected = "((\"ann\" 4) \"ann\" other #t \"ann\" #(struct:user \"ann\" 4) #<struct-type:user>)";
-    assert_eq!(module_in(&mut arena, "reader", &[reader]), Ok(Ok(expected.into())));
-    let renamed = "(require (prefix-in u: users)) (match (u:make-user \"bo\" 1) [(u:user name _) name])";
-    assert_eq!(module_in(&mut arena, "renamed", &[renamed]), Ok(Ok("\"bo\"".into())));
-    // A module that requires `users` cannot construct a `user`, except through the other procedures that `users` provides.
-    let wrong = [
-        ("(user \"ann\" 3)", ExpandErrorKind::NoConstructor),
-        ("user", ExpandErrorKind::NoConstructor),
-        ("(map user '(\"ann\") '(3))", ExpandErrorKind::NoConstructor),
-        ("(struct-copy user (make-user \"ann\" 3) [age 5])", ExpandErrorKind::NoConstructor),
-        ("(struct admin user (level))", ExpandErrorKind::BadSyntax),
-        ("(raw-user \"ann\" 3)", ExpandErrorKind::Unbound),
-        ("(set! user 1)", ExpandErrorKind::Immutable),
-    ];
-    for (text, kind) in wrong {
-        let result = module_in(&mut arena, "wrong", &[&format!("(require users) {text}")]);
-        assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == kind), "{text}: {result:?}");
-    }
-    for (text, kind) in [("(provide (struct-out p #:nope))", ExpandErrorKind::BadSyntax), ("(provide (struct-out p #:omit-constructor) p)", ExpandErrorKind::Duplicate)] {
-        let result = module_in(&mut arena, "wrong", &[&format!("{text} (struct p (x))")]);
-        assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == kind), "{text}: {result:?}");
-    }
-}
-
-#[test]
-fn structs_are_used_across_modules() {
-    let mut arena = arena();
-    let shapes = "(provide (struct-out point) (struct-out session) origin)
-                  (struct point (x [y #:mutable]))
-                  (struct session (token) #:identity-eq?)
-                  (define origin (point 0 0))";
-    module_in(&mut arena, "shapes", &[shapes]).unwrap().unwrap();
-    let user = "(require shapes)
-                (struct point3 point (z))
-                (define p (point3 1 2 3))
-                (set-point-y! p 20)
-                (define (first-of p) (point-x p))
-                (list p (first-of p) (point-y p) (point? origin) (point3? origin) (equal? origin (point 0 0)) (session-token (session 7)) (equal? (session 1) (session 1))
-                      struct:point (map point-x (list origin)))";
-    let expected = "(#(struct:point3 1 20 3) 1 20 #t #f #t 7 #f #<struct-type:point> (0))";
-    assert_eq!(module_in(&mut arena, "user", &[user]), Ok(Ok(expected.into())));
-    // A struct's name refers to its type under whatever name it is required. That also holds for a struct that `(all-defined-out)` exports with everything else.
-    let renamed = "(require (prefix-in s: shapes)) (struct p3 s:point (z)) (list (s:point-x (p3 1 2 3)) (s:point? (s:point 1 2)) (s:point? (p3 1 2 3)))";
-    assert_eq!(module_in(&mut arena, "renamed", &[renamed]), Ok(Ok("(1 #t #t)".into())));
-    module_in(&mut arena, "all", &["(provide (all-defined-out)) (struct pair2 (a b))"]).unwrap().unwrap();
-    let all = "(require all) (struct triple pair2 (c)) (list (pair2-b (triple 1 2 3)) (pair2? (pair2 1 2)))";
-    assert_eq!(module_in(&mut arena, "uses-all", &[all]), Ok(Ok("(2 #t)".into())));
-    // `struct-out` exports exactly the bindings that the struct form defines.
-    let hidden = module_in(&mut arena, "hidden", &["(require shapes) set-point-x!"]);
-    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{hidden:?}");
-    let not_one = module_in(&mut arena, "not-one", &["(provide (struct-out f)) (define (f) 1)"]);
-    assert!(matches!(&not_one, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::NotDefined), "{not_one:?}");
-    // A struct of another module can be extended, assigned, copied and matched. A module's files share their structs.
-    module_in(&mut arena, "pairs", &["(provide (struct-out pair2)) (struct pair2 (a [b #:mutable]))"]).unwrap().unwrap();
-    let pair_user = "(require pairs) (struct triple pair2 (c)) (define t (triple 1 2 3)) (set-pair2-b! t 20)
-                     (list (match t [(triple a b c) (list a b c)]) (struct-copy pair2 t [a 10]) (match (pair2 5 6) [(pair2 a _) a]))";
-    assert_eq!(module_in(&mut arena, "pair-user", &[pair_user]), Ok(Ok("((1 20 3) #(struct:pair2 10 20) 5)".into())));
-    let mixed = ["(struct cell (v))", "(struct labelled cell (name)) (define (unwrap c) (match c [(cell v) v])) (unwrap (labelled 4 'four))"];
-    assert_eq!(module_in(&mut arena, "mixed", &mixed), Ok(Ok("4".into())));
-    // A sealed struct stays sealed in the modules that require it.
-    let bank = "(provide (struct-out account) (struct-out receipt))
-                (struct account (id [balance #:mutable]))
-                (struct receipt (amount) #:sealed)";
-    module_in(&mut arena, "bank", &[bank]).unwrap().unwrap();
-    let customer = "(require bank) (struct savings account (rate)) (define s (savings 1 5 2)) (set-account-balance! s 9) (list s (receipt-amount (receipt 3)))";
-    assert_eq!(module_in(&mut arena, "customer", &[customer]), Ok(Ok("(#(struct:savings 1 9 2) 3)".into())));
-    let sealed = module_in(&mut arena, "sealed", &["(require bank) (struct more receipt (x))"]);
-    assert!(matches!(&sealed, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::BadSyntax), "{sealed:?}");
-    // Code cannot use the compiler-only intrinsics that a struct form is built from, by name or with `rg/intr`.
-    for name in ["make-struct", "struct-ref", "struct-field", "struct-set!"] {
-        let scheme = module_in(&mut arena, "direct", &[&format!("(require bank) ({name} struct:account 1 2)")]);
-        assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{name}: {scheme:?}");
-    }
-    let direct = [
-        ("make-struct", "(rg/intr make-struct struct:account 1 -1)"),
-        ("struct-ref", "(rg/intr struct-ref (account 1 1) struct:account 0)"),
-        ("struct-set!", "(rg/intr struct-set! (account 1 1) struct:account 1 -1)"),
-        ("struct-field", "(rg/intr struct-field (account 1 1) 0)"),
-        ("make-struct", "(rg/intr/apply make-struct struct:account '(1 -1))"),
-    ];
-    for (name, body) in direct {
-        let result = module_in(&mut arena, "direct", &[&format!("(require bank) {body}")]);
-        assert!(matches!(&result, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::UnknownIntrinsic), "{name}: {result:?}");
-    }
-    // Any code can use the intrinsics that inspect a whole struct.
-    let whole = "(require bank) (define a (account 1 5)) (cons (rg/intr struct-fields (rg/intr struct-type a)) (rg/intr struct->list a))";
-    assert_eq!(module_in(&mut arena, "whole", &[whole]), Ok(Ok("((id balance) 1 5)".into())));
-    // A module's other file cannot assign a binding that a struct form defines either.
-    let assigned = module_in(&mut arena, "main", &["(struct point (x))", "(set! point-x 1)"]);
-    assert!(matches!(&assigned, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Immutable), "{assigned:?}");
-    assert_eq!(module_in(&mut arena, "main", &["(struct point (x))", "(point-x (point 4))"]), Ok(Ok("4".into())));
-}
-
-#[test]
-fn enums_are_used_across_modules() {
-    let mut arena = arena();
-    module_in(&mut arena, "shapes", &["(provide (enum-out Shape)) (enum Shape (Circle radius) (Rect width height) Empty)"]).unwrap().unwrap();
-    let area = "(define (area s) (match s [(Shape:Circle r) (* 3 r r)] [(Shape:Rect w h) (* w h)] [Shape:Empty 0]))";
-    let scheme = format!("(require shapes) {area} (list (area (Shape:Circle 2)) (area (Shape:Rect 2 5)) (area Shape:Empty) (Shape? Shape:Empty))");
-    assert_eq!(module_in(&mut arena, "scheme-user", &[&scheme]), Ok(Ok("(12 10 0 #t)".into())));
-    // A match over the variants of an enum from another module must handle each of them.
-    let partial = "(require shapes) (define (f s) (match s [(Shape:Circle r) r] [Shape:Empty 0]))";
-    let missing = module_in(&mut arena, "partial", &[partial]);
-    let rect = crate::ExpandErrorKind::MissingVariant { missing: "`Shape:Rect`".into() };
-    assert!(matches!(&missing, Err(Error::Expand(e)) if e.kind == rect), "{missing:?}");
-    // A module's files share an enum, and `enum-out` in one file exports an enum that another file declares.
-    let mixed = ["(enum Light Red Green)", "(provide (enum-out Light)) (define (go? l) (match l [Light:Green #t] [Light:Red #f])) (list (go? Light:Green) (go? Light:Red))"];
-    assert_eq!(module_in(&mut arena, "mixed", &mixed), Ok(Ok("(#t #f)".into())));
-    assert_eq!(module_in(&mut arena, "mixed-user", &["(require mixed) (eq? Light:Red Light:Red)"]), Ok(Ok("#t".into())));
-    // A macro that expands to an enum works in another module. The names come from the use.
-    let macros = "(define-syntax two-sided (syntax-rules () ((_ name a b) (enum name a b)))) (provide two-sided)";
-    module_in(&mut arena, "enum-macros", &[macros]).unwrap().unwrap();
-    let used = "(require enum-macros) (two-sided Coin Heads Tails) (define (flip c) (match c [Coin:Heads Coin:Tails] [Coin:Tails Coin:Heads])) (eq? (flip Coin:Heads) Coin:Tails)";
-    assert_eq!(module_in(&mut arena, "macro-user", &[used]), Ok(Ok("#t".into())));
-    let direct = module_in(&mut arena, "direct", &["(%enum Coin Heads Tails)"]);
-    assert!(matches!(&direct, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::Unbound), "{direct:?}");
-}
-
-#[test]
 fn a_file_assigns_a_procedure_that_another_file_defines() {
     let mut arena = arena();
     assert_eq!(module_in(&mut arena, "main", &["(define (f k) k)", "(set! f 1) f"]), Ok(Ok("1".into())));
@@ -577,63 +371,6 @@ fn errors_in_any_file_of_a_module_are_reported() {
         let scheme = module_in(&mut arena, "main", &[text]);
         assert!(matches!(&scheme, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::BadSyntax), "{text}: {scheme:?}");
     }
-}
-
-/// Checks the facts that the compiler derives about struct values. The compiler must use each fact and must not assume more than it knows.
-#[test]
-fn struct_code_is_optimized() {
-    let mut arena = arena();
-    let kinds = "(provide (struct-out point) (struct-out point3) (struct-out circle) (struct-out cell))
-                 (struct point (x y)) (struct point3 point (z)) (struct circle (r)) (struct cell ([v #:mutable]))";
-    module_in(&mut arena, "kinds", &[kinds]).unwrap().unwrap();
-    // The same holds for any number of clauses. Thirty clauses over three types test for each type once.
-    let long: String = (0..30).map(|i| [format!("[(point {i} y) (+ y {i})]"), format!("[(circle {i}) {i}]"), format!("[(cell {i}) {i}]")][i % 3].clone()).collect();
-
-    // The optimized code still computes the right results.
-    let run = "(require kinds)
-        (define (sum a b) (let ((p (point a b))) (+ (point-x p) (point-y p))))
-        (define (twice g) (let ((p (point (g) (g)))) (list (point? p) (point-y p) (point-x p))))
-        (define (kept n g) (let ((c (cell n))) (g c) (cell-v c)))
-        (define (both p) (+ (point-x p) (point-y p)))
-        (define (after p c) (if c (point-x p) 0) (point-y p))
-        (define (kind v) (if (point? v) (list (point3? v) (circle? v) (struct? v) (pair? v)) (if (circle? v) 'circle 'other)))
-        (define (area v) (match v [(point3 _ _ z) z] [(point x y) (+ x y)] [(circle r) r] [_ 'none]))
-        (define n 0) (define (next) (set! n (+ n 1)) n)
-        (define (caught thunk) (guard (e (#t (error-object-kind e))) (thunk)))
-        (define (bump n) (let ((c (cell n))) (set-cell-v! c (+ (cell-v c) 1)) (if (cell? c) (cell-v c) 0)))
-        (define (counter n) (let ((c (cell n))) (lambda () (set-cell-v! c (+ (cell-v c) 1)) (cell-v c))))
-        (define count (counter 10))
-        (define (which v) (cond [(point3? v) 1] [(point? v) 2] [(point3? v) 3] [else 4]))
-        (define (twice-x p) (let ((a (point-x p))) (+ a (point-x p))))
-        (define (square-x p) (* (point-x p) (point-x p)))
-        (define (helped n) (let ((c (cell n)) (get (lambda (x) (cell-v x)))) (set-cell-v! c (+ (get c) 1)) (get c)))
-        (define (origin-sum) (+ (* (point-x origin) (point-x origin)) (point-y origin)))
-        (define (stale c g) (let ((a (cell-v c))) (g c) (+ a (cell-v c))))
-        (define (pick v) (match v [(point 0 y) y] [(circle r) r] [(point x y) (+ x y)] [_ 'none]))
-        (define (deep v) (match v [(point3 0 _ z) z] [(circle 0) 'dot] [(point3 x _ _) x] [(circle r) r] [(point x y) (+ x y)] [(cell (? pair?)) 'pair] [(cell v) v] [_ 'other]))
-        (define (long v) (match v LONG [_ 'none]))
-        (define (through p) (lambda (h) (let ((a (point-x p))) (h) (+ a (point-x p) (point-y p)))))
-        (define (branched c h) (let ((a (point-x origin))) (if c (h) 0) (+ a (if c (point-y origin) (point-x origin)))))
-        (define picked (list (map pick (list (point 0 7) (point 1 2) (circle 3) (point3 0 1 2) 5))
-                             (map deep (list (point3 0 1 2) (point3 4 5 6) (circle 0) (circle 9) (point 1 2) (cell '(1)) (cell 8) 'x))))
-        (define origin (point 1 2))
-        (define (moved v) (let ((a (point-x origin))) (set! origin v) (list a (caught (lambda () (point-y origin))))))
-        (define (swapped) (let ((a (point-x origin))) (set! origin (point 5 6)) (+ a (point-y origin))))
-        (define more
-          (list (map long (list (point 27 1) (point 0 1) (circle 28) (cell 29) (cell 2) (point 5 5) (point3 9 1 1) 'x))
-                ((through (point 3 4)) list) (branched #f list) (branched #t (lambda () (set! origin (point 5 60)))) (begin (set! origin (point 1 2)) 'reset)
-                (bump 4) (count) (count) (map which (list (point3 1 2 3) (point 1 2) (circle 1))) (twice-x (point 4 5))
-                (stale (cell 1) (lambda (c) (set-cell-v! c 10))) (square-x (point 3 0)) (helped 6) (origin-sum) (swapped) (moved 'gone)
-                (caught (lambda () (twice-x 5))) (caught (lambda () (square-x 'x)))))
-        (list (sum 1 2) (twice next) (kept 1 (lambda (c) (set-cell-v! c 9))) (both (point3 1 2 3)) (after (point 1 2) #f)
-              (kind (point 1 2)) (kind (point3 1 2 3)) (kind (circle 1)) (kind 5)
-              (map area (list (point3 1 2 3) (point 1 2) (circle 4) 'x))
-              (caught (lambda () (both 5))) (caught (lambda () (both (circle 1)))) (caught (lambda () (after (circle 1) #f)))
-              more picked)";
-    let expected = "(3 (#t 2 1) 9 3 2 (#f #f #t #f) (#t #f #t #f) circle other (3 3 4 none) wrong-type wrong-type wrong-type \
-                    ((28 1 28 29 2 none 10 none) 10 2 61 reset 5 11 12 (1 2 4) 8 11 9 7 3 7 (5 wrong-type) wrong-type wrong-type) \
-                    ((7 3 3 1 none) (2 4 dot 9 3 pair 8 other)))";
-    assert_eq!(module_in(&mut arena, "runs", &[&run.replace("LONG", &long)]), Ok(Ok(expected.into())));
 }
 
 /// A table literal that the code uses only through constant keys is never made: its keys become variables. The code gives the

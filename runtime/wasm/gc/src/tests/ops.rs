@@ -2,7 +2,6 @@
 //! runs its intrinsic and keeps the return convention of the export it replaces: a value or `ERROR_SENTINEL`, or an `i32`
 //! (`1`/`0` for a boolean) or a status negated.
 
-use ragwort_common_core::structs::Structs;
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Object, Value};
 use ragwort_common_types::table::Tables;
@@ -249,10 +248,6 @@ pub(crate) fn equal(left: u64, right: u64) -> i32 {
     small(intrinsic("equal?", &[left, right]))
 }
 
-pub(crate) fn struct_type(instance: u64) -> u64 {
-    intrinsic("struct-type", &[instance])
-}
-
 /// Makes an error object of `message` and the items of the list `irritants`.
 pub(crate) fn make_error(message: u64, irritants: u64) -> u64 {
     let mut args = vec![message];
@@ -262,31 +257,6 @@ pub(crate) fn make_error(message: u64, irritants: u64) -> u64 {
         rest = gcc_cdr(rest);
     }
     intrinsic("make-error", &args)
-}
-
-/// Makes a struct type, as [`ragwort_common_core::structs::Structs::make_type`] does, with no owner.
-pub(crate) fn make_struct_type(name: u64, parent: u64, fields: u64, field_flags: u64, flags: u64) -> u64 {
-    crate::with_mutation_u64(|mc| {
-        let [name, parent, fields, field_flags, flags] = [name, parent, fields, field_flags, flags].map(Value::from_bits);
-        let made = Structs(mc).make_type(name, parent, fields, field_flags, flags, Value::FALSE).map_err(|_| crate::ERR_TYPE)?;
-        Ok(Value::object(mc, made))
-    })
-}
-
-/// Makes an instance of the struct type `kind` with a value for every field.
-pub(crate) fn make_struct(kind: u64, fields: &[u64]) -> u64 {
-    let mut args = vec![kind];
-    args.extend(fields);
-    intrinsic("make-struct", &args)
-}
-
-/// Returns whether `instance` is an instance of the struct type `kind`, or of a type that derives from it.
-pub(crate) fn struct_is(instance: u64, kind: u64) -> bool {
-    small(intrinsic("struct-derived-from?", &[instance, kind])) == 1
-}
-
-pub(crate) fn struct_ref(instance: u64, index: u32) -> u64 {
-    intrinsic("struct-field", &[instance, fix(index)])
 }
 
 pub(crate) fn make_vector(length: u32, fill: u64) -> u64 {
@@ -306,16 +276,20 @@ pub(crate) fn as_flonum(bits: u64) -> Option<f64> {
     with_arena_mut(None, |rt| rt.arena.mutate(|mc| Value::from_bits(bits).as_flonum(mc)))
 }
 
-pub(crate) fn struct_set(instance: u64, index: u32, val: u64) -> i32 {
-    status(intrinsic("struct-set!", &[instance, struct_type(instance), fix(index), val]))
+/// Makes a type of tables with the keys of the list `fields`, of which those of the list `mutable` can change.
+pub(crate) fn make_table_type(name: u64, fields: u64, mutable: u64) -> u64 {
+    intrinsic("make-table-type", &[name, fields, mutable])
 }
 
-pub(crate) fn struct_set_meta(kind: u64, meta: u64) -> i32 {
-    status(intrinsic("set-struct-meta!", &[kind, meta]))
+/// Makes a table of the type `kind` with a value for every key.
+pub(crate) fn make_typed_table(kind: u64, values: &[u64]) -> u64 {
+    let mut args = vec![kind];
+    args.extend(values);
+    intrinsic("make-typed-table", &args)
 }
 
-pub(crate) fn struct_meta(kind: u64) -> u64 {
-    intrinsic("struct-meta", &[kind])
+pub(crate) fn is_of_type(table: u64, kind: u64) -> bool {
+    small(intrinsic("table-of-type?", &[table, kind])) == 1
 }
 
 pub(crate) fn table_freeze(table: u64) -> i32 {

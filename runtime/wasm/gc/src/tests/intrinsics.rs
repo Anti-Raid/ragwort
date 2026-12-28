@@ -5,10 +5,16 @@ use ragwort_common_core::Fault;
 
 use crate::test_ops::*;
 use crate::abi::*;
-use crate::{ERR_INVALID_ARG, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};
+use crate::{ERR_DUPLICATE, ERR_IMMUTABLE, ERR_INVALID_ARG, ERR_NO_FIELD, ERR_NOT_FOUND, ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, OK, with_arena_mut};
 
 fn fix(n: i64) -> u64 {
     Value::fixnum(n).expect("fixnum").to_bits()
+}
+
+/// Returns the symbol `name`.
+fn sym(name: &str) -> u64 {
+    write_text(name);
+    gch_intern_from_scratch(name.len() as u32)
 }
 
 /// Makes a string of `text` through a bytevector.
@@ -389,12 +395,72 @@ fn names_in_the_scratch_buffer_make_a_shape() {
 
     let many: Vec<String> = (0..65).map(|number| format!("key-{number}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
-    for (names, status) in [(&["a", "b", "a"][..], ERR_INVALID_ARG), (&many[..], ERR_OUT_OF_BOUNDS)] {
+    for (names, status) in [(&["a", "b", "a"][..], ERR_DUPLICATE), (&many[..], ERR_OUT_OF_BOUNDS)] {
         let (count, len) = write_texts(names);
         assert_eq!((gch_shape_from_scratch(count, len), crate::last_error()), (ERROR_SENTINEL, status as u32));
     }
     let (count, len) = write_texts(&many[..64]);
     assert_ne!(gch_shape_from_scratch(count, len), ERROR_SENTINEL);
+}
+
+#[test]
+fn names_in_the_scratch_buffer_make_a_table_type() {
+    assert_eq!(gch_init(4 << 20, 1), OK);
+    let no = Value::FALSE.to_bits();
+    let (first, second) = (sym("id"), sym("a much longer name"));
+    let (count, len) = write_texts(&["kind", "id", "a much longer name"]);
+    let kind = gch_table_type(count, len, 0b10, no);
+    let made = shaped_table(kind, &[fix(1), fix(2)]);
+    assert!(is_of_type(made, kind));
+    assert_eq!((gch_table_set(made, first, fix(5)), gch_table_set(made, second, fix(5))), (-ERR_IMMUTABLE, OK));
+    assert_eq!((gch_table_get(made, first), gch_table_get(made, second)), (fix(1), fix(5)));
+    assert_eq!(gch_table_set(made, sym("other"), fix(5)), -ERR_NO_FIELD);
+    // Each call makes a type of its own, unlike a shape.
+    let (count, len) = write_texts(&["kind", "id", "a much longer name"]);
+    assert!(!is_of_type(made, gch_table_type(count, len, 0b10, no)));
+    let meta = gch_make_table();
+    let (count, len) = write_texts(&["empty"]);
+    let empty = shaped_table(gch_table_type(count, len, 0, meta), &[]);
+    assert_eq!(intrinsic("table-meta", &[empty]), meta);
+
+    let many: Vec<String> = (0..66).map(|number| format!("key-{number}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let refused = [
+        (&["kind", "a", "a"][..], 0, no, ERR_DUPLICATE),
+        (&["kind", "a"], 0b10, no, ERR_OUT_OF_BOUNDS),
+        (&["kind"], 1, no, ERR_OUT_OF_BOUNDS),
+        (&["kind", "a"], 0, fix(1), ERR_TYPE),
+        (&[], 0, no, ERR_INVALID_ARG),
+        (&many[..], 0, no, ERR_OUT_OF_BOUNDS),
+    ];
+    for (names, mutable, meta, status) in refused {
+        let (count, len) = write_texts(names);
+        assert_eq!((gch_table_type(count, len, mutable, meta), crate::last_error()), (ERROR_SENTINEL, status as u32), "{names:?}");
+    }
+    let (count, len) = write_texts(&many[..65]);
+    assert_ne!(gch_table_type(count, len, u64::MAX, no), ERROR_SENTINEL);
+}
+
+/// The bits that say which keys can change look like a reference here, which a collection must not follow.
+#[test]
+fn a_collection_does_not_take_the_bits_of_keys_for_a_value() {
+    assert_eq!(gch_init(4 << 20, 1), OK);
+    let names: Vec<String> = (0..64).map(|number| format!("key-{number}")).collect();
+    let mut texts: Vec<&str> = names.iter().map(String::as_str).collect();
+    let bits = ragwort_wasm_layout::PAIR.reference_bits() | (ragwort_wasm_layout::INDEX_MASK - 8) << ragwort_wasm_layout::INDEX_SHIFT;
+    let (count, len) = write_texts(&texts);
+    let shape = gch_shape_from_scratch(count, len);
+    set_root(0, shape);
+    texts.insert(0, "kind");
+    let (count, len) = write_texts(&texts);
+    crate::stress_collections(true);
+    // The collection comes only after something was allocated.
+    assert_ne!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
+    let locked = gch_shape_freeze_keys(root(0), bits);
+    assert_ne!(gc_cons(fix(1), fix(2)), ERROR_SENTINEL);
+    let kind = gch_table_type(count, len, bits, Value::FALSE.to_bits());
+    crate::stress_collections(false);
+    assert_ne!((locked, kind), (ERROR_SENTINEL, ERROR_SENTINEL));
 }
 
 #[test]

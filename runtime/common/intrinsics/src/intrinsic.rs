@@ -3,7 +3,7 @@
 use ragwort_common_core::kind::{Kind, Kinds};
 
 use crate::facts;
-use crate::{BaseArea, BuilderArea, ControlArea, FixnumArea, ListsArea, NumericArea, StructsArea, SyntaxArea, TablesArea, TextArea};
+use crate::{BaseArea, BuilderArea, ControlArea, FixnumArea, ListsArea, NumericArea, SyntaxArea, TablesArea, TextArea};
 use crate::{VectorsArea, WeakArea};
 
 /// An intrinsic: an operation that runs within one mutation, without calling procedures. An instruction holds its number. See
@@ -576,10 +576,11 @@ pub enum Intrinsic {
     /// `(table key value ...)`: allocates a table with an entry for each `key` and `value`, in that
     /// order. A key given twice keeps its first position and takes its last value.
     #[op("table", ragwort_common_core::arity::Shape::EVEN, TRUTHY)] MakeTableOf,
-    /// `(make-shaped-table shape value ...)`: allocates a table with the keys of `shape` and corresponding `value ...` in key order. Compiler-emitted for `table` calls with constant keys; see `ragwort_common_types::table::Shape`.
-    #[op("make-shaped-table", -2, TRUTHY | COMPILER_ONLY)] MakeShapedTable,
+    /// `(make-typed-table type value ...)`: allocates a table of `type` with a value for each of its keys, in order. The compiler also emits it for `table` calls
+    /// with constant keys, with a plain shape in place of `type`; see `ragwort_common_types::table::Shape`.
+    #[op("make-typed-table", -2, TRUTHY)] MakeShapedTable,
     /// `(table-ref t key [default])`: returns the value of `key` in table `t`, or `default` if `t` has
-    /// no such key. Without `default` it returns `#f` then, or raises `no-field` if `t` is strict.
+    /// no such key. Without `default` it returns `#nil` then, or raises `no-field` if `t` is strict.
     #[op("table-ref", ragwort_common_core::arity::Shape::between(2, 3), REORDER)] TableRef,
     /// `(table-set! t key value)`: sets `key` to `value` in table `t` (appending new keys at the end), returning `#<void>`.
     #[op("table-set!", 3, TRUTHY)] TableSet,
@@ -605,67 +606,15 @@ pub enum Intrinsic {
     #[op("table-strict!", 1, TRUTHY)] TableStrict,
     /// `(table-strict? t)`: returns `#t` if table `t` is strict, and `#f` otherwise.
     #[op("table-strict?", 1, REORDER)] IsTableStrict,
-    #[area(StructsArea::dispatch)]
-    /// `(struct-fields type)`: returns a list of symbols representing field names declared by
-    /// `type`, ordering inherited supertype fields before subtype fields. Private fields are left out.
-    #[op("struct-fields", 1, TRUTHY)] StructFields,
-    /// `(struct-field-mutable? type k)`: returns `#t` if the field at position `k` of
-    /// `(struct-fields type)` is declared mutable, and `#f` otherwise.
-    #[op("struct-field-mutable?", 2, FOLD | REORDER)] IsStructFieldMutable,
-    /// `(struct-type s)`: returns the struct type descriptor associated with struct instance `s`.
-    #[op("struct-type", 1, FOLD | REORDER | TRUTHY)] StructType,
-    /// `(struct->list s)`: returns a newly allocated list containing the field values of struct
-    /// instance `s`, ordered according to `(struct-fields (struct-type s))`. Private fields are left out.
-    #[op("struct->list", 1, TRUTHY)] StructToList,
-    /// `(make-struct type v ...)`: internal compiler intrinsic allocating an instance of struct
-    /// `type`, supplying field values corresponding to all declared fields. Flagged as
-    /// [compiler-only](Intrinsic::is_compiler_only).
-    #[op("make-struct", -2, TRUTHY | COMPILER_ONLY)] MakeStruct,
-    /// `(struct? v)`: returns `#t` if `v` is an instance of any struct type, and `#f` otherwise.
-    #[op("struct?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::Struct))] IsStruct,
-    /// `(struct-type? v)`: returns `#t` if `v` is a struct type descriptor (e.g. `struct:name`),
-    /// and `#f` otherwise.
-    #[op("struct-type?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::StructType))] IsStructType,
-    /// `(struct-derived-from? v type)`: returns `#t` if `v` is an instance of `type` or any
-    /// descendant subtype in its inheritance hierarchy, and `#f` otherwise.
-    #[op("struct-derived-from?", 2, FOLD | REORDER)] IsStructDerivedFrom,
-    /// `(variant-index v type)`: returns `v`'s 0-based variant index within enum `type`, or `#f` if `v` is not an instance of `type`. See [`ragwort_common_core::structs::Structs::variant_index`].
-    #[op("variant-index", 2, FOLD | REORDER)] VariantIndex,
-    /// `(struct-ref s type k)`: internal compiler intrinsic reading field index `k` of struct
-    /// instance `s`, validating that `s` instantiates `type`. Flagged as
-    /// [compiler-only](Intrinsic::is_compiler_only).
-    #[op("struct-ref", 3, REORDER | COMPILER_ONLY)] StructRef,
-    /// `(struct-field s k)`: unchecked field accessor emitted by the compiler when the instance
-    /// type and field offset `k` have been statically verified. Flagged as
-    /// [compiler-only](Intrinsic::is_compiler_only).
-    #[op("struct-field", 2, DISCARD | COMPILER_ONLY)] StructField,
-    /// `(struct-fixed-field s k)`: unchecked immutable field accessor emitted by the compiler
-    /// for statically verified struct types and immutable fields, enabling common subexpression
-    /// elimination. Flagged as [compiler-only](Intrinsic::is_compiler_only).
-    #[op("struct-fixed-field", 2, DISCARD | COMPILER_ONLY)] StructFixedField,
-    /// `(struct-set! s type k v)`: internal compiler intrinsic mutating field index `k` of struct
-    /// instance `s` to `v`, validating `type` conformance and raising [`Fault::Immutable`](crate::Fault::Immutable) if the
-    /// field is not mutable. Flagged as [compiler-only](Intrinsic::is_compiler_only).
-    #[op("struct-set!", 4, COMPILER_ONLY)] StructSet,
-    /// `(set-struct-field-check! type k predicate)`: sets the predicate of field `k`, which `type` declares with one. The code
-    /// of a `struct` form calls it once for each such field.
-    #[op("set-struct-field-check!", 3, COMPILER_ONLY)] SetStructFieldCheck,
-    /// `(set-struct-meta! type meta)`: sets the meta table of `type` to the table `meta`, and freezes `meta`. With `#f`, `type`
-    /// has none. The code of a `struct` or `enum` form with `#:meta` calls it once.
-    #[op("set-struct-meta!", 2, COMPILER_ONLY)] SetStructMeta,
-    /// `(struct-meta v)`: returns the meta table of `v`, a struct type or an instance of one, or `#f` if it has none. A type
-    /// without `#:meta` has the meta table of its nearest supertype with `#:meta`. The compiler folds it on a value of known type.
-    #[op("struct-meta", 1)] StructMeta,
-    /// `(struct-meta-ref v key)`: returns the entry for `key` in the meta table of `v`, a struct type or an instance of one, or `#f`
-    /// if it has no meta table or the table has no such key. With a constant key it is emitted as `Op::StructMetaRefHinted`.
-    #[op("struct-meta-ref", 2)] StructMetaRef,
-    /// `(struct-field-check type k)`: returns the predicate of field `k` of `type`, or `#f`. A constructor of a subtype gets the
-    /// predicates of the fields that it inherits this way.
-    #[op("struct-field-check", 2, REORDER | COMPILER_ONLY)] StructFieldCheck,
-    /// `(dot-ref v name owner)`: evaluates `v.name`. For tables, returns the entry for `name` or `#nil` if absent. For structs, returns field `name` (using module token `owner` to permit private field access; see [`ragwort_common_core::structs::Structs::field_named`]), failing with [`Fault::NoField`](crate::Fault::NoField) if absent. Flagged as [compiler-only](Intrinsic::is_compiler_only).
-    #[op("dot-ref", 3, REORDER | COMPILER_ONLY)] DotRef,
-    /// `(dot-set! v name owner value)`: sets `v.name` to `value` using the same lookup rules as `dot-ref`, inserting missing keys into tables and requiring mutable fields on structs. Flagged as [compiler-only](Intrinsic::is_compiler_only).
-    #[op("dot-set!", 4, TRUTHY | COMPILER_ONLY)] DotSet,
+    /// `(make-table-type name fields mutable [meta])`: makes a type of tables with the keys of the list `fields`. Those that the list `mutable` names too
+    /// can change. Its tables have the meta table `meta`, if there is one. Each call makes a new type.
+    #[op("make-table-type", ragwort_common_core::arity::Shape::between(3, 4), TRUTHY)] MakeTableType,
+    /// `(set-table-type-meta! type meta)`: gives `type` the meta table `meta`. The code of `define-table-type` does it before it defines the constructor.
+    #[op("set-table-type-meta!", 2, COMPILER_ONLY)] SetTypeMeta,
+    /// `(table-type? v)`: returns `#t` if `v` is a table type, and `#f` otherwise.
+    #[op("table-type?", 1, FOLD | DISCARD | PREDICATE, returns = facts::BOOLEAN, test = facts::kind(Kind::TableType))] IsTableType,
+    /// `(table-of-type? v type)`: returns `#t` if `v` is a table that was made as one of `type`, and `#f` otherwise.
+    #[op("table-of-type?", 2, FOLD | REORDER)] IsTableOfType,
     #[area(ControlArea::dispatch, backend)]
     /// `(make-error message irritant ...)`: constructs a [`Condition`](crate::objects::Condition) of kind [`Fault::Error`](crate::Fault::Error)
     /// containing `message` and optional `irritants`, raised by standard `error`.

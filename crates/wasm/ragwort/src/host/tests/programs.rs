@@ -619,12 +619,12 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         (define y2 (co/resume co))
         (define st2 (if (eq? (co/status co) 'dead) 1 0))
 
-        ;; Structs & enums with match
-        (struct point (x y))
-        (enum Opt None (Some v))
+        ;; Table types with match
+        (define-table-type point (x y))
+        (define-table-type some (v))
         (define p (point 12 30))
-        (define o (Opt:Some (+ (point-x p) (point-y p))))
-        (define matched (match o [(Opt:None) 0] [(Opt:Some n) n]))
+        (define o (some (+ p.x p.y)))
+        (define matched (match o [(point x y) 0] [(some n) n]))
 
         ;; Optional parameters & case-lambda
         (define (opt-fn a [s 2] [off 0]) (+ (* a s) off))

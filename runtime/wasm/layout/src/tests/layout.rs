@@ -86,18 +86,13 @@ fn the_json_gives_the_fields_of_objects_and_records_as_they_are_declared() {
         PAIR.number
     );
     assert!(json.contains(&pair));
-    let instance = format!(
-        "    \"struct\": {{
+    let record = format!(
+        "    \"table_record\": {{
       \"number\": {},
-      \"fields\": {{
-        \"kind\": {{ \"offset\": 8, \"type\": \"ref\", \"to\": \"struct_type\" }}
-      }},
-      \"items\": {{ \"offset\": 16, \"type\": \"value\" }}
-    }},
 ",
-        STRUCT.number
+        TABLE_RECORD.number
     );
-    assert!(json.contains(&instance));
+    assert!(json.contains(&record));
     let area = "    \"scratch\": {
       \"bytes\": 8,
       \"fields\": {

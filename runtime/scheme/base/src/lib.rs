@@ -3,7 +3,7 @@
 //!
 //! The expander handles `quote`, `if`, `lambda`, `case-lambda`, `define`, `set!`, `begin`, `let`, `letrec` and
 //! `letrec*` directly. Named `let`, `let*`, `and`, `or`, `when`, `unless`, `cond`, `case`, `do`,
-//! `quasiquote`, `guard`, `match`, `struct-copy`, `with-continuation-mark`, `let/cc`, `let/ec`, `rg/block`,
+//! `quasiquote`, `guard`, `match`, `with-continuation-mark`, `let/cc`, `let/ec`, `rg/block`,
 //! `rg/loop`, `rg/break`, `rg/continue`, `rg/guard`, `rg/switch`, `cond-expand`, `syntax-rules`, `define-syntax-rule` and `with-syntax` are built-in macros written in Rust. They expand hygienically with sets of scopes,
 //! in the same way as the macros that a program defines.
 //!
@@ -11,22 +11,15 @@
 //! clause that takes its number of arguments. A clause takes plain parameters and a rest parameter, and no default. A call
 //! that no clause takes is an arity error that lists the numbers the procedure takes.
 //!
-//! `struct` defines a struct type, as Racket's `struct` does: `(struct point (x y))` defines the
-//! constructor `point`, the predicate `point?` and the accessors `point-x` and `point-y`. A
-//! struct is printed with its fields. Two instances of one type are `equal?` when their fields
-//! are `equal?`, unless the type is declared `#:identity-eq?`. A struct type can have subtypes.
-//! `match` destructures a struct, and `struct-copy` copies one with some fields changed. The
-//! `structs` module's documentation describes the form in full.
+//! `define-table-type` defines a type of tables with fixed keys: `(define-table-type point (x y))` defines the constructor `point`, the predicate `point?` and the
+//! type `point-type`. `match` destructures such a table. The `table_types` module's documentation describes the form in full.
 //!
-//! `enum` defines a sum type, as Rust's `enum` does: `(enum Option None (Some value))`. A value of
-//! the type is one of its variants, `Option:None` or `(Option:Some 1)`. A `match` over the variants
-//! must handle each of them. The `structs` module's documentation describes it too.
 //!
 //! `case` compares its key with the data of each clause by `equal?`, as Racket does. So a string matches a datum with the same
 //! characters, however the string was made.
 //!
 //! `(rg/switch index [body ...] ... [else body ...])` runs the clause at position `index`, or the `else` clause if `index` is not
-//! the position of a clause. Compiled code always jumps to the clause by a table. `match` over three or more variants of an enum does too.
+//! the position of a clause. Compiled code always jumps to the clause by a table.
 //! So does `case` with three or more keys, when the compiler finds the keys. Fixnum keys that fill at least half of a range pick
 //! the clause by position. Other keys are fixnums, characters, symbols, keywords and strings. One instruction compares the key
 //! with up to eight of them, and looks it up in a table when there are more:
@@ -72,7 +65,7 @@
 //! a module requires. `modules::MODULES` of `ragwort` lists them. Each is a file of this crate's `prelude` folder, written in Scheme. The build script of that crate finds
 //! the files, so a new file there is a new library:
 //!
-//! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures, structs and external references
+//! - `scheme/core`: `eq?`, `eqv?`, `equal?`, `not`, booleans, `void`, `values`, `apply`, symbols, keywords, boxes, and what a program can ask about procedures and external references
 //! - `scheme/number`: arithmetic, comparison, bitwise operations, `number->string` and `string->number`
 //! - `scheme/list`: pairs and lists
 //! - `scheme/string`: strings, characters and string cursors
@@ -85,8 +78,6 @@
 //! - `scheme/weak`: weak references (`make-weak`, `weak?`, `weak/upgrade`) and ephemeron tables (`make-ephemeron-table` and the
 //!   `ephemeron-table-` procedures), which do not keep what they refer to alive
 //! - `scheme/debug`: `debug/info` and `debug/traceback`, which read the running code level by level as Luau's `debug` library does
-//! - `scheme/datatype`: `define-datatype` and `cases`, as in "Essentials of Programming Languages". They are `syntax-case` macros
-//!   over `enum` and `match`, and the library's source shows how such a macro is written
 //! - `scheme`: all of the above. See `modules::SCHEME` of `ragwort`.
 //!
 //! The forms need no library. `guard` and `with-continuation-mark`, for example, work in a module that requires nothing. An embedder can make a module
@@ -99,7 +90,7 @@ mod expander;
 mod formals;
 mod load;
 mod matching;
-mod structs;
+mod table_types;
 mod transformer;
 
 // The tests load their sources inside the wasm runtime and run them there.

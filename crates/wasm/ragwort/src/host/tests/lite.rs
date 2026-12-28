@@ -369,7 +369,9 @@ fn scripts_that_nothing_uses_are_freed() {
             sizes.push(loader.used());
         }
     }
-    assert!(sizes[5] < sizes[0] + (64 << 10), "{sizes:?}");
+    // The memory grows to a level that the first readings need not have reached. One script takes about 4 KB, so a leak adds megabytes.
+    let level = sizes[..3].iter().max().expect("three readings");
+    assert!(sizes[5] < level + (64 << 10), "{sizes:?}");
     assert_eq!(loader.shows("(require handlers) ((handler) {'field3 2 'field4 5})"), "67");
 }
 
@@ -389,7 +391,7 @@ fn a_compaction_changes_nothing() {
 
 impl Loader {
     /// Returns how many bytes of the heap are in use.
-    fn used(&mut self) -> i32 {
+    pub fn used(&mut self) -> i32 {
         let instance = self.runtime.instance();
         let used = instance.linker.borrow().get(&mut instance.store, "gc", "gch_used_bytes").expect("the export");
         let used = used.into_func().expect("a function").typed::<(), i32>(&instance.store).expect("its type");

@@ -43,7 +43,7 @@ pub enum CoreForm {
     #[name("table")] Table,
     /// A string joined from parts, which the reader writes for `#~"text {part}"`.
     #[name("interpolate")] Interpolate,
-    /// `(rg/dot object name ...)`: reads a field of a table or a struct, and then a field of that, and so on. The reader writes it
+    /// `(rg/dot object name ...)`: reads a key of a table, and then a field of that, and so on. The reader writes it
     /// for `object.name`. See [`dot`].
     #[name("dot")] Dot,
     #[name("loop")] Loop,
@@ -65,8 +65,7 @@ pub enum CoreForm {
     #[name("case-lambda")] CaseLambda,
     #[name("define")] Define,
     #[name("define-syntax")] DefineSyntax,
-    #[name("struct")] Struct,
-    #[name("enum")] Enum,
+    #[name("define-table-type")] TableType,
     #[name("require")] Require,
     #[name("provide")] Provide,
     #[name("syntax-case")] SyntaxCase,
@@ -111,7 +110,7 @@ pub trait Forms<'a, 'gc: 'a>: Host<'a, 'gc> {
                 self.assign(name, value)
             }
             (CoreForm::Dot, &[object, ref names @ ..]) => dot(self, stx, object, names.to_vec()),
-            (CoreForm::Define | CoreForm::DefineSyntax | CoreForm::Struct | CoreForm::Enum | CoreForm::Require | CoreForm::Provide, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
+            (CoreForm::Define | CoreForm::DefineSyntax | CoreForm::TableType | CoreForm::Require | CoreForm::Provide, _) => Err(self.error(ExpandErrorKind::Definition, stx)),
             (CoreForm::Lambda, &[formals, ref body @ ..]) => lambda(self, stx, formals, body.to_vec()),
             // As in Racket, a keyword such as `#:k` is not an expression, and there are no keyword arguments.
             (CoreForm::App, &[_, ref args @ ..]) if let Some(&keyword) = args.iter().find(|&&arg| self.tree.keyword(arg).is_some()) => {
@@ -611,41 +610,31 @@ fn field_names<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, names: &[S
     Ok(symbols)
 }
 
-/// Returns the reads of `fields` one after another, starting from `object`. Each read passes the module's `owner` token.
-fn reads<'gc>(object: Core<'gc>, fields: &[Value<'gc>], owner: Value<'gc>, position: Option<ragwort_compiler::front::Position<'gc>>) -> Core<'gc> {
+/// Returns the reads of `fields` one after another, starting from `object`.
+fn reads<'gc>(object: Core<'gc>, fields: &[Value<'gc>], position: Option<ragwort_compiler::front::Position<'gc>>) -> Core<'gc> {
     let mut read = object;
     for &field in fields {
-        read = Core::Intrinsic(Prim::Intrinsic(Intrinsic::DotRef), vec![read, Core::Quote(field), Core::Quote(owner)], position);
+        read = Core::Intrinsic(Prim::Intrinsic(Intrinsic::TableRef), vec![read, Core::Quote(field)], position);
     }
     read
 }
 
-/// Expands `(dot object name ...)`, a use `stx` of the form. The names are field names, not variables:
-///
-/// - On a table, a name is a symbol key. A key that the table does not have reads as `#nil`.
-/// - On a struct, a name is a field. A private field is read only in the module that declares it. A struct without the field raises
-///   a `no-field` error.
-///
-/// `(dot user profile name)` reads `profile` of `user`, and then `name` of that.
+/// Expands `(dot object name ...)`, a use `stx` of the form, to reads with `table-ref`. The names are symbol keys, not variables: `(dot user profile name)`
+/// reads `'profile` of `user`, and then `'name` of that.
 pub fn dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     let fields = field_names(this, stx, &names)?;
-    let mc = this.mc;
-    let owner = this.module.owner(mc)?;
-    H::expr(object, move |this, object| Ok(Step::Done(reads(object, &fields, owner, this.position(stx)))))
+    H::expr(object, move |this, object| Ok(Step::Done(reads(object, &fields, this.position(stx)))))
 }
 
-/// Expands `(set! (dot object name ...) value)`, the use `stx`: sets the last field to `value`. A table gets the key if it has none.
-/// A struct's field must be mutable.
+/// Expands `(set! (dot object name ...) value)`, the use `stx`, to a `table-set!` of the last name.
 pub fn set_dot<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, object: Stx, names: Vec<Stx>, value: Stx) -> Result<Ex<'a, 'gc, H>, ExpandError> {
     let mut fields = field_names(this, stx, &names)?;
     let last = fields.pop().expect("a dot has a name");
-    let mc = this.mc;
-    let owner = this.module.owner(mc)?;
     H::exprs(vec![object, value], move |this, parts| {
         let [object, value] = <[Core<'gc>; 2]>::try_from(parts).expect("two parts");
         let position = this.position(stx);
-        let target = reads(object, &fields, owner, position);
-        Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::DotSet), vec![target, Core::Quote(last), Core::Quote(owner), value], position)))
+        let target = reads(object, &fields, position);
+        Ok(Step::Done(Core::Intrinsic(Prim::Intrinsic(Intrinsic::TableSet), vec![target, Core::Quote(last), value], position)))
     })
 }
 

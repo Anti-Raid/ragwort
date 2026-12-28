@@ -150,7 +150,7 @@ pub struct Inline {
     pub wrapper: bool,
 }
 
-/// An operand of a struct procedure's operation: a parameter, the module variable that holds the struct type, or a field index.
+/// An operand of the operation of a table type's procedure: a parameter, or the module variable that holds the type.
 #[derive(Clone, Copy, Debug)]
 pub enum Operand {
     Param(u32),
@@ -159,7 +159,7 @@ pub enum Operand {
 }
 
 impl Inline {
-    /// Returns the template of a procedure of `params` parameters that does `intrinsic` with `operands`, such as a struct accessor.
+    /// Returns the template of a procedure of `params` parameters that does `intrinsic` with `operands`, such as the test of a table type.
     pub fn of_call(intrinsic: Intrinsic, params: u32, operands: &[Operand]) -> Self {
         // The operation is the body, node 0. Its operands follow it, as in every template.
         let count = operands.len() as u32;

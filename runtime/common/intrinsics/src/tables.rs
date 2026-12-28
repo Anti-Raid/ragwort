@@ -3,7 +3,8 @@
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
-use ragwort_common_types::table::{Place, Shape, Table, Tables};
+use ragwort_common_types::pair::Pairs;
+use ragwort_common_types::table::{Place, SHAPE_KEYS, Shape, ShapeError, Table, Tables};
 use ragwort_common_types::vector::Vectors;
 use ragwort_common_core::HostContext;
 
@@ -45,7 +46,6 @@ impl TablesArea {
                     return Err(Fault::Arity);
                 }
                 let shape = Shape::of(operands.get(0)).ok_or(Fault::WrongType)?;
-                // The compiler passes exactly one value for each key of the shape.
                 if shape.len(mc) != count - 1 {
                     return Err(Fault::Arity);
                 }
@@ -66,7 +66,7 @@ impl TablesArea {
                         Some(value) => value,
                         None if operands.count() == 3 => operands.get(2),
                         None if table.is_strict(mc) => return Err(Fault::NoField),
-                        None => Value::FALSE,
+                        None => Value::NIL,
                     },
                     _ => Value::boolean(table.has(mc, key)?),
                 };
@@ -91,6 +91,40 @@ impl TablesArea {
     #[inline(never)]
     pub(super) fn length<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> Result<Value<'gc>, Fault> {
         Ok(Value::fixnum(TablesArea::table_of(value)?.len(mc) as i64).expect("lengths are fixnums"))
+    }
+
+    /// Makes a type, for `make-table-type`. Each field that can change is searched for among all fields, which are at most [`SHAPE_KEYS`].
+    #[inline(never)]
+    fn make_type<'gc>(mc: &Mutation<'gc>, operands: impl Operands<'gc>, fuel: &mut Fuel) -> Result<Value<'gc>, Fault> {
+        let name = Symbol::of(operands.get(0)).ok_or(Fault::WrongType)?;
+        let (pairs, mut fields) = (Pairs::new(mc), Vec::new());
+        let count = pairs.list_len(operands.get(1)).ok_or(Fault::WrongType)?;
+        if count > SHAPE_KEYS as u64 {
+            return Err(Fault::OutOfRange);
+        }
+        fuel.spend_work(mc, count)?;
+        for field in pairs.elements(operands.get(1)) {
+            Symbol::of(field).ok_or(Fault::WrongType)?;
+            fields.push(field);
+        }
+        let mut mutable = 0;
+        let changing = pairs.list_len(operands.get(2)).ok_or(Fault::WrongType)?;
+        fuel.spend_work(mc, changing)?;
+        for field in pairs.elements(operands.get(2)) {
+            let position = fields.iter().position(|&other| other == field).ok_or(Fault::NoField)?;
+            mutable |= 1 << position;
+        }
+        let meta = if operands.count() == 4 && operands.get(3) != Value::FALSE {
+            Some(TablesArea::table_of(operands.get(3))?)
+        } else {
+            None
+        };
+        let kind = match Tables::new(mc).make_type(name.name(mc), &fields, mutable, meta) {
+            Ok(kind) => kind,
+            Err(ShapeError::Arena(error)) => return Err(error.into()),
+            Err(ShapeError::Duplicate(_) | ShapeError::Identity(_) | ShapeError::TooMany(_)) => return Err(Fault::OutOfRange),
+        };
+        Ok(fuel.made(mc, kind.value(mc)))
     }
 
     /// Returns whether the table `value` is frozen, for `table-frozen?`.
@@ -222,6 +256,17 @@ impl TablesArea {
                     }
                 }
                 fuel.made(mc, table.copy(mc)?.value(mc))
+            }
+            Intrinsic::MakeTableType => Self::make_type(mc, operands, fuel)?,
+            Intrinsic::SetTypeMeta => {
+                let kind = Shape::of_type(mc, operands.get(0)).ok_or(Fault::WrongType)?;
+                kind.set_type_meta(mc, TablesArea::table_of(operands.get(1))?);
+                Value::VOID
+            }
+            Intrinsic::IsTableType => Value::boolean(Shape::of_type(mc, operands.get(0)).is_some()),
+            Intrinsic::IsTableOfType => {
+                let kind = Shape::of_type(mc, operands.get(1)).ok_or(Fault::WrongType)?;
+                Value::boolean(Table::of(operands.get(0)).is_some_and(|table| table.is_of(mc, kind)))
             }
             Intrinsic::TableMeta => TablesArea::table_of(operands.get(0))?.meta(mc),
             Intrinsic::SetTableMeta => {

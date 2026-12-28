@@ -9,7 +9,8 @@ use ragwort_common_core::failure::Failure;
 use ragwort_common_core::objects::{Condition, Module};
 use ragwort_common_core::host::{HostDef, HostFlags};
 use ragwort_common_core::{ExpectedArity, Fault};
-use ragwort_compiler::front::module::{Import, Resolver};
+use ragwort_compiler::front::module::{Import, Loaded, ModuleError, Resolver};
+use ragwort_compiler::front::table_types::TypesError;
 use ragwort_compiler::front::{Callable, CompileError};
 use ragwort_compiler::lite::LiteCompiler;
 use ragwort_compiler::{Compiler, RuntimeAccess, WasmCompiler};
@@ -18,7 +19,7 @@ use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Str, Strings};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
-use ragwort_common_types::table::Table;
+use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::{Vector, Vectors};
 use ragwort_scheme::{Error, Source, load_with};
 use ragwort_compiler::wasm::ProgramValue;
@@ -27,7 +28,7 @@ use ragwort_compiler::wasm::{CompilerOptions, Cp0Passes, Passes};
 use crate::calls::{Called, call, link, load, released};
 use crate::coroutines::records::forms_procedure;
 use crate::{
-    ERR_INVALID_ARG, ERR_NEEDS_COLLECTION, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, LOADS, SMALL,
+    ERR_DUPLICATE, ERR_INVALID_ARG, ERR_NEEDS_COLLECTION, ERR_NOT_FOUND, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, LOADS, SMALL,
     code, report_u64, room, set_last_error, with_arena_mut,
 };
 
@@ -436,11 +437,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         let inline_own = options.inlines_own();
         let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit, inline_own };
         let mut resolver = TableResolver(libraries);
-        let compiler = if lite {
-            Compiler::Lite(LiteCompiler::new(&Access, options))
-        } else {
-            Compiler::Wasm(WasmCompiler::new(&Access, options))
-        };
+        let compiler = compiler_with(options, lite);
         let _release = ReleaseOpen { compiler: &compiler, mc };
         let loaded = match load_with(mc, symbols, &src, &mut resolver, &compiler) {
             Ok(loaded) => loaded,
@@ -454,24 +451,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
                 return load_error(mc, &failed.error, file_name, session).map(Some);
             }
         };
-        // The last runtime forms are still in the open module, which must be finished before they can run.
-        if let Err(error) = compiler.finish(mc) {
-            return Err(load_error_status(&Error::Compile(error)));
-        }
-        let mut warnings = Vec::with_capacity(loaded.warnings.len());
-        for warning in &loaded.warnings {
-            let text = warning.describe(mc);
-            mc.spend_work(text.len() as u64).map_err(|_| ERR_OUT_OF_WORK)?;
-            warnings.push(string::from_str(&strings, &text).map_err(code)?.value());
-        }
-        let warnings = Pairs::new(mc).list(&warnings).map_err(code)?;
-        let mut items = Vec::with_capacity(FRAME_FORMS + loaded.thunks.len());
-        items.push(Value::object(mc, loaded.module));
-        items.push(warnings);
-        items.extend(loaded.thunks);
-        let frame = Vectors::new(mc).from_slice(&items).map_err(code)?;
-        let frames = Pairs::new(mc).cons(frame.value(mc), mc.root(LOADS)).map_err(code)?;
-        mc.set_root(LOADS, frames.value(mc));
+        push_frame(mc, &compiler, loaded)?;
         Ok(None)
     });
     let made = match compiled {
@@ -487,6 +467,101 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         set_last_error(status);
     }
     report_u64(made)
+}
+
+/// Makes the module named `name` (a string) of the table types in the top `count` slots below `sp`, deepest first, and pops them. The module defines and provides each
+/// type as a `define-table-type` form does, so programs that require it use the types in calls and in patterns. Its code has run when this returns the module.
+///
+/// Fails with `ERR_TYPE` if a slot holds no type, and with `ERR_DUPLICATE` if two of the types have the same name.
+pub fn type_module(name: u64, count: u32) -> u64 {
+    let options = match OPTIONS.with(OptionsRecord::options) {
+        Ok(options) => options,
+        Err(status) => return report_u64(Err(status)),
+    };
+    let lite = wants_lite();
+    let types = crate::intrinsics::vector(count);
+    if types == crate::ERROR_SENTINEL {
+        return crate::ERROR_SENTINEL;
+    }
+    let [name, types] = match crate::begin_run([name, types]) {
+        Ok(args) => args,
+        Err(status) => return report_u64(Err(status)),
+    };
+    let compiled = released(|mc| {
+        let strings = Strings::new(mc);
+        let name = string::to_string(&strings, strings.string(Value::from_bits(name)).ok_or(ERR_TYPE)?);
+        let symbols = Symbols::of_arena(mc).map_err(code)?;
+        let name = symbols.intern_str(&strings, &name).map_err(code)?;
+        let items = Vector::of(Value::from_bits(types)).ok_or(ERR_TYPE)?.items(mc);
+        let mut kinds = Vec::with_capacity(items.len());
+        for index in 0..items.len() {
+            kinds.push(Shape::of_type(mc, items.get(index)).ok_or(ERR_TYPE)?);
+        }
+        let compiler = compiler_with(options, lite);
+        let _release = ReleaseOpen { compiler: &compiler, mc };
+        let loaded = Loaded::of_types(mc, symbols, name, &kinds, &compiler).map_err(|error| match error {
+            TypesError::Module(ModuleError::OutOfMemory) => ERR_OUT_OF_MEMORY,
+            TypesError::Module(ModuleError::Duplicate) => ERR_DUPLICATE,
+            TypesError::Module(_) => ERR_INVALID_ARG,
+            TypesError::Compile(error) => load_error_status(&Error::Compile(error)),
+        })?;
+        push_frame(mc, &compiler, loaded)
+    });
+    let made = compiled.and_then(|()| {
+        // The frame keeps the module while its code runs.
+        let ran = link_forms(lite).and_then(run_forms);
+        pop_frame();
+        ran
+    });
+    if let Err(status) = made {
+        set_last_error(status);
+    }
+    report_u64(made)
+}
+
+/// Runs the forms of a module whose load returned `loaded`, as [`load_module`] does, and returns the module. The forms are those of [`type_module`], which only
+/// define variables.
+fn run_forms(loaded: u64) -> Result<u64, i32> {
+    released(|mc| {
+        let parts = Pair::of(Value::from_bits(loaded)).and_then(|pair| Vector::of(pair.tail(mc))).ok_or(ERR_INVALID_ARG)?.items(mc);
+        let (module, procedure) = (parts.get(0), parts.get(1));
+        match call(mc, procedure, Value::NULL)? {
+            Called::Returned(_) => Ok(module.to_bits()),
+            _ => Err(ERR_INVALID_ARG),
+        }
+    })
+}
+
+/// Returns the compiler of a load.
+fn compiler_with(options: CompilerOptions, lite: bool) -> Compiler<'static> {
+    if lite {
+        Compiler::Lite(LiteCompiler::new(&Access, options))
+    } else {
+        Compiler::Wasm(WasmCompiler::new(&Access, options))
+    }
+}
+
+/// Finishes the compile of `loaded` and keeps the module, its warnings and its forms in a new frame of the root `LOADS`, for [`link_forms`].
+fn push_frame<'gc>(mc: &Mutation<'gc>, compiler: &Compiler<'_>, loaded: Loaded<'gc>) -> Result<(), i32> {
+    // The last runtime forms are still in the open module, which must be finished before they can run.
+    if let Err(error) = compiler.finish(mc) {
+        return Err(load_error_status(&Error::Compile(error)));
+    }
+    let mut warnings = Vec::with_capacity(loaded.warnings.len());
+    for warning in &loaded.warnings {
+        let text = warning.describe(mc);
+        mc.spend_work(text.len() as u64).map_err(|_| ERR_OUT_OF_WORK)?;
+        warnings.push(string::from_str(&Strings::new(mc), &text).map_err(code)?.value());
+    }
+    let warnings = Pairs::new(mc).list(&warnings).map_err(code)?;
+    let mut items = Vec::with_capacity(FRAME_FORMS + loaded.thunks.len());
+    items.push(Value::object(mc, loaded.module));
+    items.push(warnings);
+    items.extend(loaded.thunks);
+    let frame = Vectors::new(mc).from_slice(&items).map_err(code)?;
+    let frames = Pairs::new(mc).cons(frame.value(mc), mc.root(LOADS)).map_err(code)?;
+    mc.set_root(LOADS, frames.value(mc));
+    Ok(())
 }
 
 /// Returns the files of a load's `sources`, each as its name and its text: one file named `name` for a string, or the
@@ -531,7 +606,7 @@ fn implicit_modules<'gc>(mc: &Mutation<'gc>, implicit: Value<'gc>) -> Result<Vec
 }
 
 /// Reads the variable that `module`, a `Module`, provides as `name`, a string, as it is now. Returns `(#t . value)`, or `#f` if
-/// the module provides no value of that name: no export, a macro, a compile-time variable, a struct name for `match` only, or
+/// the module provides no value of that name: no export, a macro, a compile-time variable, a table type's name for `match` only, or
 /// a variable not defined yet. An export the module passes on reads the variable of the module that defines it. Fails with
 /// `ERR_TYPE` if `module` is not a `Module` or `name` not a string. See `docs/wasm-abi/compiled-programs-and-loading.md`,
 /// section 4.20.

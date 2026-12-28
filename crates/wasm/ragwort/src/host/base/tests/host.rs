@@ -1,11 +1,12 @@
 use ragwort_wasm_engine::layout::{
-    BOX, COMPILER_OPTIONS_NO_LIMIT, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, STRUCT,
-    STRUCT_KIND_OFFSET, TYPE_MASK, TYPE_SHIFT, VALUE_NULL, VALUE_TRUE, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
+    BOX, COMPILER_OPTIONS_NO_LIMIT, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, PAIR, TABLE_RECORD,
+    TABLE_RECORD_SHAPE_OFFSET, TYPE_MASK, TYPE_SHIFT, VALUE_NULL, VALUE_TRUE, VECTOR, WINDOW_BASE, WINDOW_END, WINDOW_SP,
 };
 
 use super::*;
+use crate::host::Loaded;
 use crate::host::base::Kind;
-use crate::host::base::objects::{self, Pair, Struct, Vector};
+use crate::host::base::objects::{self, Pair, TableRecord, Vector};
 use crate::host::support::{fixnum, run, runtime};
 
 /// Reads `value`, which must be a `T`.
@@ -219,7 +220,7 @@ fn a_collection_keeps_a_pushed_object() {
 #[test]
 fn objects_are_read_in_place() {
     let mut runtime = runtime(16 << 20);
-    let source = "(struct point (x y))
+    let source = "(define-table-type point (x y))
         (rg/intr vector (rg/intr cons 1 2) (rg/intr box 3) (rg/intr vector 4 5 6) '#(7 8) (point 9 #t) (rg/intr vector)
             \"a string of the arena\" 10)";
     let last = run(&mut runtime, source);
@@ -237,15 +238,14 @@ fn objects_are_read_in_place() {
     assert_eq!(object::<objects::Box>(values[1]).value().word(), fixnum(3));
     assert_eq!(items(values[2]), [fixnum(4), fixnum(5), fixnum(6)]);
     assert_eq!(items(values[3]), [fixnum(7), fixnum(8)]);
-    let point = object::<Struct>(values[4]);
+    let point = object::<TableRecord>(values[4]);
     assert_eq!((point.len(), point.is_empty()), (2, false));
-    assert_eq!(point.item(0).expect("a field").word(), fixnum(9));
-    assert_eq!(point.item(1).expect("a field").word(), Word::from_bits(VALUE_TRUE));
+    assert_eq!(point.item(0).expect("a value").word(), fixnum(9));
+    assert_eq!(point.item(1).expect("a value").word(), Word::from_bits(VALUE_TRUE));
     assert!(point.item(2).is_none());
-    // The struct's type is a reference of the runtime's own, and holds the number of fields as plain data.
-    let kind = point.kind().expect("sound memory").expect("a struct has a type");
-    assert_eq!((kind.fields(), kind.len()), (2, 0));
-    assert_eq!(items(kind.names()).len(), 2);
+    // The table's shape is a reference of the runtime's own, and holds the number of keys as plain data.
+    let shape = point.shape().expect("sound memory").expect("a table of a type has a shape");
+    assert_eq!(shape.count(), 2);
     assert!(values[5].view_cells::<Vector>().expect("sound memory").expect("a vector").is_empty());
     for other in [values[0], values[1], values[4], values[6], values[7]] {
         assert!(other.view_cells::<Vector>().expect("sound memory").is_none(), "{other:?} is no vector");
@@ -253,7 +253,7 @@ fn objects_are_read_in_place() {
     for other in [values[1], values[2], values[3], values[4], values[6], values[7]] {
         assert!(other.view_cells::<Pair>().expect("sound memory").is_none(), "{other:?} is no pair");
     }
-    assert!(host.view_cells::<Struct>(start).expect("sound memory").is_none());
+    assert!(host.view_cells::<TableRecord>(start).expect("sound memory").is_none());
     host.pop_args(1).expect("one slot");
 }
 
@@ -286,12 +286,12 @@ const KINDS: [(&str, Kind); 39] = [
     ("(rg/intr void)", Kind::Void),
     ("#nil", Kind::Nil),
     ("#none", Kind::None),
-    ("(point 1)", Kind::Struct),
+    ("(point 1)", Kind::Table),
     ("(rg/intr make-bytevector 1 0)", Kind::Bytevector),
     ("(rg/intr make-error \"message\")", Kind::Error),
     ("(rg/intr make-coroutine (lambda (x) x))", Kind::Coroutine),
     ("(rg/intr box 1)", Kind::Box),
-    ("struct:point", Kind::StructType),
+    ("point-type", Kind::TableType),
     ("(rg/intr string-cursor-start \"abc\")", Kind::StringCursor),
     ("(rg/intr make-string-builder 0)", Kind::StringBuilder),
     ("(rg/intr make-string-buffer 0)", Kind::StringBuffer),
@@ -304,7 +304,7 @@ const KINDS: [(&str, Kind); 39] = [
 fn a_value_has_the_kind_that_type_of_names() {
     let mut runtime = runtime(16 << 20);
     // A vector for each source: the value, and whether `type-of` gives the expected name.
-    let mut source = "(struct point (x))\n(define (same? value name) (rg/intr eq? (rg/intr type-of value) name))\n".to_string();
+    let mut source = "(define-table-type point (x))\n(define (same? value name) (rg/intr eq? (rg/intr type-of value) name))\n".to_string();
     source.push_str("(define (row value name) (rg/intr vector value (same? value name)))\n(rg/intr vector");
     for (value, kind) in KINDS {
         source.push_str(&format!("\n  (row {value} '{})", kind.name()));
@@ -331,13 +331,17 @@ fn a_value_has_the_kind_that_type_of_names() {
 fn a_host_s_own_values_and_the_runtime_s_objects_have_a_kind() {
     let mut runtime = runtime(16 << 20);
     let mut host = runtime.host().expect("memory");
+    let libraries = host.push_table().expect("room");
+    let Loaded::Compiled(chunk) = host.load("module", &[("module", "1")], libraries, &[]).expect("the load runs") else { panic!("the source compiles") };
+    // No program gets a module.
+    assert_eq!(host.read_root(&chunk.module).expect("the module").kind(), Kind::Object);
     let host = host.base_mut();
     // The kind number and the handle are the host's own.
     let external = host.call_value(Export::MakeExternal, &[1, 7]).expect("room").word();
     let shape = host.call_value(Export::ShapeFromScratch, &[0, 0]).expect("room").word();
     let start = host.push_args(&[external, shape]).expect("room");
     assert_eq!(host.slot(start).expect("a slot").kind(), Kind::External);
-    assert_eq!(host.slot(start.above(1)).expect("a slot").kind(), Kind::Object);
+    assert_eq!(host.slot(start.above(1)).expect("a slot").kind(), Kind::TableType);
     host.pop_args(2).expect("two slots");
 }
 
@@ -503,10 +507,10 @@ fn an_object_that_breaks_its_layout_is_a_fault() {
     assert_eq!(Broken::new(PAIR, u64::from(u32::MAX)).is_a::<Pair>(), Ok(true));
     assert_eq!(Broken::new(BOX, 0).is_a::<objects::Box>(), Ok(true));
     // The header is of another type than the reference says.
-    for layout in [PAIR, STRUCT, VECTOR, IMMUTABLE_VECTOR] {
+    for layout in [PAIR, TABLE_RECORD, VECTOR, IMMUTABLE_VECTOR] {
         let mut broken = Broken::new(layout, 1);
         broken.word(ADDRESSES.heap_base, 1 << LENGTH_SHIFT | u64::from(layout.number ^ 1) & TYPE_MASK);
-        assert_eq!(broken.is_a::<Pair>().and(broken.is_a::<Struct>()).and(broken.is_a::<Vector>()), Err(Fault::Malformed));
+        assert_eq!(broken.is_a::<Pair>().and(broken.is_a::<TableRecord>()).and(broken.is_a::<Vector>()), Err(Fault::Malformed));
     }
     // The object is past the end of memory.
     let mut broken = Broken::new(VECTOR, 0);
@@ -516,15 +520,15 @@ fn an_object_that_breaks_its_layout_is_a_fault() {
 
 #[test]
 fn a_reference_of_the_runtime_to_an_object_of_another_type_is_a_fault() {
-    let mut broken = Broken::new(STRUCT, 0);
+    let mut broken = Broken::new(TABLE_RECORD, 0);
     let host = BaseHost::new(&mut broken, &ADDRESSES);
-    let object = host.view_cells::<Struct>(Slot::new(0)).expect("sound memory").expect("a struct");
-    assert!(object.kind().expect("no reference").is_none());
+    let object = host.view_cells::<TableRecord>(Slot::new(0)).expect("sound memory").expect("a table");
+    assert!(object.shape().expect("no reference").is_none());
     // Word 4 of the heap is a header of type 0, a boxed flonum.
-    broken.word(ADDRESSES.heap_base + STRUCT_KIND_OFFSET, 4);
+    broken.word(ADDRESSES.heap_base + TABLE_RECORD_SHAPE_OFFSET, 4);
     let host = BaseHost::new(&mut broken, &ADDRESSES);
-    let object = host.view_cells::<Struct>(Slot::new(0)).expect("sound memory").expect("a struct");
-    assert_eq!(object.kind().err(), Some(Fault::Malformed));
+    let object = host.view_cells::<TableRecord>(Slot::new(0)).expect("sound memory").expect("a table");
+    assert_eq!(object.shape().err(), Some(Fault::Malformed));
 }
 
 #[test]

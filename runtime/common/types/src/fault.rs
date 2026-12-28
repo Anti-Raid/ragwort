@@ -40,7 +40,7 @@ pub enum Fault {
     ValueCount,
     /// Invoked an expired continuation (`call/ec` already exited).
     ContinuationUsed,
-    /// Struct field lookup (`p.x`) named a missing field or a field private to another module.
+    /// A strict table lacks the key that was read, or a sealed one the key that was set.
     NoField,
     /// Host function yielded outside a coroutine.
     NoCoroutine,

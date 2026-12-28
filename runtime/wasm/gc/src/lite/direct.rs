@@ -1,8 +1,8 @@
 //! Short intrinsics that run without the accounting of [`Machine::intrinsic`].
 
-use ragwort_common_core::structs::Structs;
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
+use ragwort_common_types::table::Tables;
 use ragwort_common_types::vector::Vectors;
 
 use super::*;
@@ -40,7 +40,7 @@ impl<'gc> Machine<'_, 'gc> {
             (Intrinsic::TableRef, &[table, key]) => match self.searched(table, key)? {
                 Some(value) => value,
                 None if Table::of(table)?.is_strict(mc) => return None,
-                None => Value::FALSE,
+                None => Value::NIL,
             },
             (Intrinsic::TableHas, &[table, key]) => Value::boolean(self.searched(table, key)?.is_some()),
             (Intrinsic::TableSet, &[table, key, value]) => {
@@ -56,19 +56,9 @@ impl<'gc> Machine<'_, 'gc> {
                 vector.value(mc)
             }
             (Intrinsic::MakeBox, &[value]) => Value::object(mc, objects::Box::new(mc, value).ok()?),
-            (Intrinsic::MakeStruct, [kind, fields @ ..]) => {
-                let structs = Structs(mc);
-                Value::object(mc, structs.make(structs.type_of(*kind).ok()?, fields.iter().copied()).ok()?)
-            }
-            (Intrinsic::IsStructDerivedFrom, &[value, kind]) => {
-                let structs = Structs(mc);
-                Value::boolean(structs.of(value, structs.type_of(kind).ok()?).is_some())
-            }
-            (Intrinsic::StructRef, &[value, kind, index]) => {
-                Structs(mc).field_of(value, kind, usize::try_from(index.as_fixnum()?).ok()?).ok()?
-            }
-            (Intrinsic::StructField | Intrinsic::StructFixedField, &[value, index]) => {
-                Structs(mc).field(value, usize::try_from(index.as_fixnum()?).ok()?).ok()?
+            (Intrinsic::MakeShapedTable, [kind, values @ ..]) => {
+                let shape = Shape::of(*kind).filter(|shape| shape.len(mc) == values.len())?;
+                Tables::new(mc).shaped(shape, values.iter().map(|value| Some(*value))).ok()?.value(mc)
             }
             _ => return None,
         })

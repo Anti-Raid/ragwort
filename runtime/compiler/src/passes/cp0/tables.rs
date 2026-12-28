@@ -157,7 +157,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         if strict {
                             return None;
                         }
-                        Some(self.quote(Value::FALSE))
+                        Some(self.quote(Value::NIL))
                     }
                 }
             }

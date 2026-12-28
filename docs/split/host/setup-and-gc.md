@@ -103,7 +103,7 @@ To defragment memory, the GC sometimes **moves** live objects to new addresses i
 **When can objects move?**
 Only when **no compiled Scheme code is currently running** — specifically, during these calls:
 
-- Running or loading code from the top level: `gch_run_in_coroutine`, `gch_resume_coroutine`, `gch_resume_coroutine_error`, `gch_run_close`, `gch_load_module` (each does any due GC work right when it starts; if an argument moves, the runtime automatically hands the moved object to the code it runs).
+- Running or loading code from the top level: `gch_run_in_coroutine`, `gch_resume_coroutine`, `gch_resume_coroutine_error`, `gch_run_close`, `gch_load_module`, `gch_type_module` (each does any due GC work right when it starts; if an argument moves, the runtime automatically hands the moved object to the code it runs).
 - Explicit GC maintenance: `gch_maybe_collect`, `gch_collect`, `gch_collect_minor`, `gch_collect_slice`, `gch_collect_evacuating`, `gch_trim`.
 
 **When do objects NOT move?**

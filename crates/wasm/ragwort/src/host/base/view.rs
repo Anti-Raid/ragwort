@@ -77,7 +77,7 @@ impl<'h> GcRef<'h> {
     /// Returns the value's [`Kind`] (matching Scheme's `type-of`) without reading linear memory.
     ///
     /// Multiple internal object representations may share a kind: for example, host-backed vectors also report
-    /// [`Kind::Vector`], and all struct instances report [`Kind::Struct`].
+    /// [`Kind::Vector`], and a table of a type reports [`Kind::Table`].
     pub fn kind(self) -> Kind {
         Kind::of(self.word.bits())
     }

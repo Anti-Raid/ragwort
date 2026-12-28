@@ -36,7 +36,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         };
         let Some((consumer, producer, mut body)) = direct.filter(|_| known) else {
             let args = self.out.list(args);
-            self.ran(prim);
             return self.out.add(Node::Intrinsic(prim, args));
         };
         self.taken(producer);
@@ -55,7 +54,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                 all.extend_from_slice(&self.out[values]);
                 let all = self.out.list(all);
                 let apply = Prim::Request(Request::Apply);
-                self.ran(apply);
                 self.out.add(Node::Intrinsic(apply, all))
             }
             Node::App(function, passed) => match self.take(consumer, function, passed) {
@@ -64,7 +62,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                     let mut all = vec![consumer, function];
                     all.extend_from_slice(&self.out[passed]);
                     let all = self.out.list(all);
-                    self.ran(prim);
                     self.out.add(Node::Intrinsic(prim, all))
                 }
             },
@@ -156,14 +153,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             Some(Node::App(function, passed)) => {
                 let mut call = vec![self.quote(quoted), function];
                 call.extend_from_slice(&self.out[passed]);
-                self.ran(request);
                 let take = self.make(request, call);
                 self.open_let(vec![BindIn::Val(held, Init::Done(take))], body, then);
             }
             _ => {
                 wraps.clear();
                 let count = self.quote(quoted);
-                self.ran(request);
                 let take = self.make(request, vec![count, thunk]);
                 self.open_let(vec![BindIn::Val(held, Init::Done(take))], body, then);
             }
@@ -212,7 +207,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
                         let quoted = self.quote(Value::fixnum(count as i64).expect("a small count is a fixnum"));
                         let mut call = vec![quoted, function];
                         call.extend_from_slice(&self.out[passed]);
-                        self.ran(request);
                         let take = self.make(request, call);
                         let held = self.supply.fresh_var();
                         let mut values = Vec::with_capacity(count);
@@ -270,7 +264,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         let mut call = vec![self.quote(count), function];
         call.extend_from_slice(&self.out[passed]);
         let request = Prim::Request(Request::Take);
-        self.ran(request);
         let temp = self.supply.fresh_var();
         let mut binds = vec![Bind::Val(temp, self.make(request, call))];
         for (index, param) in params.into_iter().enumerate() {
@@ -329,7 +322,6 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
         }
         let values = self.out.list(values);
-        self.slot_derived.clear();
         self.out.add(Node::App(consumer, values))
     }
 

@@ -21,7 +21,7 @@ flowchart LR
 - **Macro expansion** (`runtime/scheme/base`, with the parts that no language is special to in `src/expander`):
   - Uses Racket-style **sets of scopes** for hygiene (`syntax-rules`, `syntax-case`, and cross-module macro hygiene).
   - Macro transformers are compiled and executed in the runtime *during* expansion under a fuel budget (`MACRO_FUEL`).
-  - Scheme files (with `match`, structs, optional params) expand to the `Core` AST. A module can have several files, which make up one body (`runtime/scheme/base/src/load.rs`). Scheme's own libraries (`runtime/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr`, and a host's library calls its host functions with `rg/intr` too.
+  - Scheme files (with `match`, table types, optional params) expand to the `Core` AST. A module can have several files, which make up one body (`runtime/scheme/base/src/load.rs`). Scheme's own libraries (`runtime/scheme/base/prelude/*.rg`) are Scheme too: they call primitives with `rg/intr`, and a host's library calls its host functions with `rg/intr` too.
 
 ## 2. The Micropass Compiler (`runtime/compiler`)
 
@@ -29,8 +29,8 @@ A Chez-style 10-pass optimizing compiler operating over 6 arena-allocated, lifet
 
 1. **`lower` (`Core -> L1`)**: Validates core forms and lowers module variable references into slot primitives.
 2. **`letrec` (`L1 -> L2`)**: Waddell–Sarkar–Dybvig `letrec`/`letrec*` fixing into flat `Let` bindings and `Fix` SCCs.
-3. **`cp0` (`L2 -> L2`)**: Source optimizer — copy/constant propagation, pure intrinsic constant folding, beta-reduction, small/single-use inlining, branch simplification, dead-binding elimination, and struct-type/field propagation.
-4. **`locals` & `letrec::prune` (`L2 -> L2`)**: Unboxes local structs into their fields and prunes unused bindings.
+3. **`cp0` (`L2 -> L2`)**: Source optimizer — copy/constant propagation, pure intrinsic constant folding, beta-reduction, small/single-use inlining, branch simplification, and dead-binding elimination.
+4. **`locals` & `letrec::prune` (`L2 -> L2`)**: Unboxes local boxes and tables into variables and prunes unused bindings.
 5. **`assign` (`L2 -> L3`)**: Two-phase assignment conversion — only variables captured by a closure are heap-boxed (`MakeBox`/`Unbox`/`SetBox`); other mutated locals stay in registers.
 6. **`contify` (`L3 -> L3`)**: Turns local functions whose calls all return to the same point (including self-recursive loops) into in-frame control-flow joins (`Join`/`Jump`).
 7. **`closure` (`L3 -> L4`)**: Computes upvalue capture lists and splits references into `Local` vs. `Upvalue`.

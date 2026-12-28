@@ -136,7 +136,7 @@ fn a_long_allocating_loop_keeps_the_values_it_carries() {
 }
 
 #[test]
-fn values_live_across_inline_vectors_and_structs_survive_their_slow_paths() {
+fn values_live_across_inline_vectors_and_typed_tables_survive_their_slow_paths() {
     // One region with no charge, so nothing pauses. The objects use up the room for inline allocation several times, and the
     // runtime then makes one of them. In a stress build that call collects, and only the values kept below `sp` keep `keep`, `w`
     // and `g`. The strings at the end make every build collect.
@@ -147,7 +147,7 @@ fn values_live_across_inline_vectors_and_structs_survive_their_slow_paths() {
             lets.push_str(&format!("(s{index} (rg/intr string-length (rg/intr make-string 2000000 #\\a)))\n"));
         }
         let source = format!(
-            "(struct point (a b c d e f g h i j k l m n o p))
+            "(define-table-type point (a b c d e f g h i j k l m n o p))
              (define seed 0)
              (set! seed 1)
              (define sink #f)

@@ -10,7 +10,7 @@ use ragwort_common_types::vector::AnyVector;
 
 use crate::failure::Operation;
 use crate::arity::ExpectedArity;
-use crate::objects::{Condition, ConditionFields, StructType, StructTypeFields};
+use crate::objects::{Condition, ConditionFields};
 use crate::Fault;
 
 /// What only a runtime knows about its procedures and code. A condition's trace holds pairs of a code value and a position
@@ -59,13 +59,9 @@ impl<'gc, C: CodeInfo<'gc>> Reports<'_, 'gc, C> {
         }
     }
 
-    /// Returns the expected arity of `procedure`, when it is a closure or a struct type constructor.
+    /// Returns the expected arity of `procedure`, when it is a closure.
     pub fn procedure_expected_arity(self, procedure: Value<'gc>) -> Option<ExpectedArity> {
-        let mc = self.0;
-        if let Some(kind) = procedure.downcast::<StructType>(mc) {
-            return Some(ExpectedArity::Exactly(StructTypeFields::fields(kind, mc)));
-        }
-        self.1.procedure_arity(mc, procedure)
+        self.1.procedure_arity(self.0, procedure)
     }
 
     /// Returns the name bound to `procedure`, or `None` for anonymous procedures and non-procedures.

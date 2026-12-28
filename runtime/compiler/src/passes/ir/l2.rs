@@ -2,9 +2,8 @@
 //! [`L3`](super::l3), but without joins; assignment lowering converts it to L3.
 
 use crate::front::ir::language;
-use ragwort_common_types::gc::{Gc, Mutation, Value};
+use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Shape;
-use ragwort_common_core::objects::{StructType, StructTypeFields};
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::passes::{Prim, SlotOp, Var};
@@ -145,20 +144,6 @@ impl<'id, 'gc> L2<'id, 'gc> {
         self[clause.params].iter().copied().chain(clause.rest)
     }
 
-    /// Recognizes `(make-struct 'type v ...)` with a constant struct type and the correct field count.
-    /// Returns the type and arguments, including the type argument, when the call cannot fault.
-    pub(crate) fn made_struct(&self, mc: &Mutation<'gc>, id: Id<'id>) -> Option<(Gc<'gc, StructType>, Span<'id, Id<'id>>)> {
-        let Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeStruct), args) = self[id] else { return None };
-        let (&kind, values) = self[args].split_first()?;
-        let Node::Quote(kind) = self[kind] else { return None };
-        let kind = kind.downcast::<StructType>(mc)?;
-        if kind.fields(mc) as usize == values.len() {
-            Some((kind, args))
-        } else {
-            None
-        }
-    }
-
     /// Returns whether `id` makes a new table from a shape, and the arguments that make it: `(make-shaped-table shape value ...)` with a
     /// constant shape and one value for each of its keys. The first argument is the shape. The table can also be frozen at once, as
     /// `(table-freeze! (make-shaped-table ...))`; the flag says so. Making such a table cannot fault, and freezing a table that nothing
@@ -212,7 +197,6 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 // `values` gives one value only with one argument. With any other number it fails where one value is read.
                 Node::Intrinsic(Prim::Values, args) if self[args].len() != 1 => return false,
                 Node::Intrinsic(prim @ (Prim::Intrinsic(_) | Prim::Machine(_) | Prim::Values | Prim::Taken | Prim::Host { .. }), args) if prim.is_discardable() => args,
-                Node::Intrinsic(_, args) if self.made_struct(mc, id).is_some() => args,
                 // A new table from a shape, frozen or not. Its values are the arguments that remain to check.
                 Node::Intrinsic(..) if let Some((_, args)) = self.made_table(mc, id) => args,
                 Node::Set(..) | Node::App(..) | Node::Outside(..) | Node::Intrinsic(..) | Node::ApplyIntrinsic(..) => return false,

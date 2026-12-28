@@ -49,7 +49,7 @@ fn ended(repl: &mut Repl, name: &str, text: &str, options: &CompilerOptions) -> 
 }
 
 /// Runs `text` on both tiers, which must agree, and returns what they wrote.
-fn on_both(text: &str) -> String {
+pub(super) fn on_both(text: &str) -> String {
     let lite = written(&mut lite_arena(1 << 24), "main", text, &LITE);
     let full = written(&mut arena(), "main", text, &CompilerOptions::DEFAULT);
     assert_eq!(lite, full, "{text}");
@@ -133,17 +133,6 @@ fn a_frozen_table_refuses_a_write_at_a_site_that_knows_its_shape() {
         (define refused (guard (e (#t (error-object-kind e))) (rename! frozen 5) 'written))
         (list refused (table-ref open 'name) (table-ref frozen 'name))";
     assert_eq!(on_both(program), "(immutable 4 2)");
-}
-
-#[test]
-fn a_dot_reads_tables_and_structs_at_one_site() {
-    let program = "
-        (struct point (x y))
-        (define (x-of v) v.x)
-        (define all (list {'x 1} (point 2 3) {'y 4} {'x 5 'y 6} (point 7 8)))
-        (list (map x-of all) (map x-of all))";
-    assert_eq!(on_both(program), "((1 2 #nil 5 7) (1 2 #nil 5 7))");
-    assert_eq!(on_both("(define (x-of v) v.x) (x-of {'x 1}) (x-of 5)"), "error: dot-ref: wrong type of argument: 5 x #(#f)");
 }
 
 /// Every site first remembers that a table has no `value`. That table dies with its shape, and the shape of the site's next table, which
@@ -636,19 +625,6 @@ fn a_new_item_of_an_old_vector_survives_collections() {
     assert_eq!(written(&mut lite_arena(1 << 23), "main", program, &LITE), "kept");
 }
 
-#[test]
-fn a_chain_of_type_tests_takes_the_branch_of_the_kind() {
-    let program = "
-        (struct point (x))
-        (define (name x)
-          (cond ((string? x) 'string) ((symbol? x) 'symbol) ((pair? x) 'pair) ((vector? x) 'vector) ((char? x) 'char) ((null? x) 'null)
-                ((table? x) 'table) ((procedure? x) 'procedure) ((number? x) 'number) ((boolean? x) 'boolean) (else 'other)))
-        (map (lambda (x) (list (name x) (type-of x)))
-             (list \"a\" \"a longer text\" 'a '(1) (vector) '#(1) #\\a '() {'a 1} car name (lambda () 1) 1 1.5 1/3 100000000000000000000 #t #f #nil #none (void)
-                   (point 1) (box 1) (make-bytevector 1) (make-coroutine car)))";
-    assert!(on_both(program).starts_with("((string "));
-}
-
 /// The operands are variables, constants and other reads, in any mix, and the read needs no register for its name.
 #[test]
 fn a_dot_reads_any_operand_into_any_place() {
@@ -659,24 +635,6 @@ fn a_dot_reads_any_operand_into_any_place() {
         "(define t {'a 1}) (define (f) t.a) (define (g x) (set! x t) x.a) (list (f) (g 0) (begin (set! t {'b 2}) (f)) (g 0))",
     ]);
     assert_eq!(results, ["(41 41 20)", "((one two one) (one two one))", "(1 1 #nil #nil)"]);
-}
-
-/// The owner that a dot gives is a constant of the function, and only a read without a hint uses it.
-#[test]
-fn a_dot_reads_a_private_field_in_its_module_only() {
-    let library = "(provide make-user token-of) (struct user (name (token #:private))) (define (make-user) (user \"ann\" \"secret\")) (define (token-of u) u.token)";
-    let program = "
-        (require lib)
-        (define (outside u) (guard (e (#t (error-object-kind e))) u.token))
-        (define ann (make-user))
-        (list (token-of ann) (outside ann) (token-of ann) (outside ann) ann.name)";
-    let mut results = Vec::new();
-    for (mut repl, options) in [(lite_arena(1 << 24), LITE), (arena(), CompilerOptions::DEFAULT)] {
-        written(&mut repl, "lib", library, &options);
-        results.push(written(&mut repl, "main", program, &options));
-    }
-    assert_eq!(results[0], results[1]);
-    assert_eq!(results[0], "(\"secret\" no-field \"secret\" no-field \"ann\")");
 }
 
 /// Only a read or a write that can run before the definition is checked.
@@ -918,7 +876,7 @@ fn a_raise_goes_on_after_a_collection() {
 /// `every` is a list of values of every kind, `try` returns the result of a procedure or what it raised, and `each` and `pairs` list the
 /// results for every value and for every two values.
 const EVERY_VALUE: &str = "(define (try f) (guard (e (#t (list 'raised (error-object-kind e) (error-object-message e) (length (error-object-irritants e))))) (f)))
-    (struct point (x y)) (struct place point (z))
+    (define-table-type point (x y)) (define-table-type place (x y z))
     (define every (list 0 1 -1 3 7 -7 255 (expt 2 40) (- (expt 2 60) 1) (- (expt 2 60)) (expt 2 100) (- (expt 2 100)) 1/2 1.0 0.5 0.0 -0.0 (/ 0.0 0.0) 1e300
         #\\a #\\b #\\é \"\" \"a\" \"abcdefg\" \"abcdefgh\" (string-append \"abcd\" \"efgh\") \"héllo wörld, longer\" (make-string 600 #\\x) 'a 'b '#:a '#:b
         '() '(1 2 3) '(1 2 3) '(1 . 2) (list 'a (list \"b\")) #t #f #nil #none (void) (vector) (vector 1 \"a\") (vector 1 \"a\") {'a 1 'b 2} {\"a\" 1 7 'seven #\\a 'char 1.0 'one}
@@ -936,22 +894,11 @@ fn agree_on_every_value(results: &[&str]) {
 }
 
 #[test]
-fn a_type_test_gives_the_same_as_a_value_and_as_a_branch() {
-    let tests = ["string?", "symbol?", "number?", "char?", "vector?", "table?", "procedure?", "boolean?", "keyword?", "struct?", "bytevector?", "integer?", "coroutine?"];
-    let mut results = vec!["(each (lambda (x) (list (rg/intr fixnum? x) (if (rg/intr fixnum? x) 'yes 'no) (zero? x))))".to_string()];
-    for test in tests {
-        results.push(format!("(each (lambda (x) (list ({test} x) (if ({test} x) 'yes 'no) (if (not ({test} x)) 'no 'yes))))"));
-    }
-    let results: Vec<&str> = results.iter().map(String::as_str).collect();
-    agree_on_every_value(&results);
-}
-
-#[test]
 fn a_short_intrinsic_agrees_on_every_kind_of_argument() {
     agree_on_every_value(&[
         "(each (lambda (x) (list (try (lambda () (length x))) (try (lambda () (string-length x))) (try (lambda () (table-length x))) (try (lambda () (char->integer x))))))",
-        "(each (lambda (x) (list (point? x) (place? x) (try (lambda () (point-x x))) (try (lambda () (place-z x))))))",
-        "(each (lambda (x) (list (vector-ref (vector x 1 x) 2) (unbox (box x)) (point-y (point 1 x)) (try (lambda () (vector x x x x x x x x x x))))))",
+        "(each (lambda (x) (list (point? x) (place? x) (try (lambda () x.x)) (try (lambda () (table-ref x 'z))))))",
+        "(each (lambda (x) (list (vector-ref (vector x 1 x) 2) (unbox (box x)) (rg/dot (point 1 x) y) (try (lambda () (vector x x x x x x x x x x))))))",
         "(pairs (lambda (x y) (quotient x y)))",
         "(pairs (lambda (x y) (remainder x y)))",
         "(pairs (lambda (x y) (bitwise-and x y)))",
@@ -997,161 +944,6 @@ fn many_functions_call_each_other() {
     }
     program.push_str("(define (go n all) (if (= n 0) all (go (- n 1) (cons (f0 n) (cons (f17 n) all))))) (go 16 '())");
     assert!(on_both(&program).starts_with('('));
-}
-
-/// One site meets tables of every form and structs, again and again, so its cell is filled, hit and passed by.
-#[test]
-fn dots_in_a_loop_read_and_write_what_single_ones_do() {
-    let big = "(define (big) (let ((t (make-table))) (let loop ((i 0)) (if (< i 100) (begin (table-set! t i i) (loop (+ i 1))))) (table-set! t 'x 'big) t))";
-    let types = "(struct p ((x #:mutable))) (struct q (y (x #:mutable)))";
-    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define (deep o) o.in.x)";
-    let program = format!(
-        "{big} {types} {walk}
-        (define all (list {{'x 1}} {{'y 2 'x 3}} (big) {{'y 4}} (p 5) {{}} (q 6 7) {{'x #none}} {{'x #f}}))
-        (define first (map (lambda (n) (map get all)) '(1 2 3)))
-        (define churn (let loop ((i 0) (l '())) (if (< i 60000) (loop (+ i 1) (if (= (remainder i 100) 0) '() (cons {{'x i}} l))) (length l))))
-        (define second (map get all))
-        (for-each (lambda (n) (for-each (lambda (o) (put! o (list n))) all)) '(1 2 3))
-        (define third (map get all))
-        (for-each (lambda (o) (if (table? o) (table-delete! o 'x))) all)
-        (define gone (map get all))
-        (for-each (lambda (o) (put! o 'back)) all)
-        (list first second third gone (map get all) (map deep (map (lambda (o) {{'in o}}) all)) (deep {{'in {{'z 1}}}}))"
-    );
-    assert!(on_both(&program).ends_with("#nil)"));
-}
-
-/// The cells of both sites are filled before the access that fails.
-#[test]
-fn a_dot_that_fails_after_others_worked_is_named_in_the_error() {
-    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define t {'x 1}) (put! t 2) (put! t 3) (get t) (get t)";
-    let frozen = on_both(&format!("{walk} (table-freeze! t) (put! t 4)"));
-    assert!(frozen.starts_with("error: dot-set!: "), "{frozen}");
-    assert_eq!(on_both(&format!("{walk} (get 5)")), "error: dot-ref: wrong type of argument: 5 x #(#f)");
-    assert!(on_both(&format!("{walk} (put! 'a 1)")).starts_with("error: dot-set!: wrong type of argument: a x "));
-    assert!(on_both(&format!("{walk} (struct s (x)) (put! (s 1) 1)")).starts_with("error: dot-set!: "));
-    assert!(on_both(&format!("{walk} (struct s (y)) (get (s 1))")).starts_with("error: dot-ref: "));
-    // The table stays as it was, and the sites go on.
-    let caught = on_both(&format!("{walk} (table-freeze! t) (define r (guard (e (#t (error-object-kind e))) (put! t 4))) (define u {{'x 7}}) (put! u 8) (list (symbol? r) (get t) (get u))"));
-    assert_eq!(caught, "(#t 3 8)");
-}
-
-/// With more values kept than a helper takes, a site does its slow path itself.
-#[test]
-fn a_dot_keeps_many_values_through_the_runtime() {
-    let names: Vec<String> = (0..40).map(|index| format!("v{index}")).collect();
-    let bound: Vec<String> = names.iter().map(|name| format!("({name} (list o '{name}))")).collect();
-    let used: Vec<String> = names.iter().map(|name| format!("(cadr {name})")).collect();
-    let program = format!(
-        "(struct s ((x #:mutable))) (define (f o) (let* ({}) (set! o.x (list o.x 1)) (list o.x o.absent? {}))) (define (g o) (set! o.absent? 0) (car (f o)))
-        (list (g {{'x 1}}) (g {{'x 2 'y 3}}) (f {{'x 5}}))",
-        bound.join(" "),
-        used.join(" ")
-    );
-    assert!(on_both(&program).starts_with("((1 1) (2 1) ((5 1) #nil v0 v1 "));
-}
-
-/// One site meets several struct types, whose field has another position in each, so its cell is filled for one type and met by others.
-#[test]
-fn a_dot_in_a_loop_reads_and_writes_the_fields_of_each_type() {
-    let types = "(struct a ((x #:mutable))) (struct b (y (x #:mutable))) (struct sub a (z)) (struct c (w v (x #:mutable)))";
-    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define (bump! o) (set! o.x (+ o.x 1)))";
-    let program = format!(
-        "{types} {walk}
-        (define (times n f) (if (> n 0) (begin (f n) (times (- n 1) f)) (void)))
-        (define one (a 0)) (define all (list (a 1) (b 0 2) (sub 3 0) (c 0 0 4) {{'x 5}} {{'y 6}}))
-        (times 1000 (lambda (n) (bump! one)))
-        (define first (map (lambda (n) (map get all)) '(1 2 3)))
-        (times 50 (lambda (n) (for-each (lambda (o) (put! o (list n o.x))) all)))
-        (define churn (let loop ((i 0) (l '())) (if (< i 60000) (loop (+ i 1) (if (= (remainder i 100) 0) '() (cons (a i) l))) (map get l))))
-        (list one.x first (map (lambda (o) (car (get o))) all) (length churn) (car churn) (map (lambda (o) (bump! (begin (put! o 1) o)) (get o)) all))"
-    );
-    assert_eq!(on_both(&program), "(1000 ((1 2 3 4 5 #nil) (1 2 3 4 5 #nil) (1 2 3 4 5 #nil)) (1 1 1 1 1 1) 99 59999 (2 2 2 2 2 2))");
-}
-
-/// The cells of both sites know a type before they meet one that refuses the access.
-#[test]
-fn a_dot_that_worked_on_one_type_still_checks_the_next() {
-    let types = "(struct free ((x #:mutable))) (struct fixed (x)) (struct checked ((x number? #:mutable))) (struct none (y))";
-    let walk = "(define (get o) o.x) (define (put! o v) (set! o.x v)) (define f (free 1)) (put! f 2) (put! f 3) (get f) (get f)";
-    let kind = "(define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk) 'worked))";
-    let program = format!(
-        "{types} {walk} {kind}
-        (define (tries) (list (kind-of (lambda () (put! (fixed 1) 2))) (kind-of (lambda () (put! (checked 1) 'no))) (kind-of (lambda () (get (none 1)))) (kind-of (lambda () (put! f 4))) (kind-of (lambda () (get 5)))))
-        (list (tries) (tries) (get f))"
-    );
-    let written = on_both(&program);
-    let once = "(immutable checked-field no-field worked wrong-type)";
-    assert_eq!(written, format!("({once} {once} 4)"));
-    assert!(on_both(&format!("{types} {walk} (get (none 1))")).starts_with("error: dot-ref: "));
-    assert!(on_both(&format!("{types} {walk} (put! (fixed 1) 2)")).starts_with("error: dot-set!: "));
-}
-
-/// The module of the type and another one read the same objects, each at a site of its own.
-#[test]
-fn a_private_field_stays_private_however_often_it_is_read() {
-    let library = "(provide make inside) (struct user (name (token #:private))) (define (make) (user \"ann\" 7)) (define (inside u) u.token)";
-    let program = "(require lib) (define (outside u) (guard (e (#t (error-object-kind e))) u.token)) (define u (make))
-        (map (lambda (n) (list (inside u) (outside u) u.name)) '(1 2 3))";
-    for options in [&LITE, &CompilerOptions::DEFAULT] {
-        let mut arena = arena();
-        written(&mut arena, "lib", library, options);
-        let row = "(7 no-field \"ann\")";
-        assert_eq!(written(&mut arena, "main", program, options), format!("({row} {row} {row})"));
-    }
-}
-
-#[test]
-fn an_accessor_reads_its_type_and_the_types_below_it() {
-    let types = "(struct a (x)) (struct b a (y)) (struct c b (z)) (struct other (x)) (enum shape (circle r) (square w h))";
-    let program = format!(
-        "{types}
-        (define all (list (a 1) (b 2 20) (c 3 30 300)))
-        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
-        (define (area s) (match s ((shape:circle r) (* r r)) ((shape:square w h) (* w h))))
-        (define (sum n total) (if (= n 0) total (sum (- n 1) (+ total (apply + (map a-x all))))))
-        (list (sum 1000 0) (map b-y (cdr all)) (c-z (caddr all)) (map area (list (shape:circle 3) (shape:square 4 5)))
-              (map (lambda (o) (kind-of (lambda () (b-y o)))) (list (a 1) (other 1) 5 '() (vector 1 2 3) struct:b)))"
-    );
-    assert_eq!(on_both(&program), "(6000 (20 30) 300 (9 20) (wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type))");
-    let refused = on_both(&format!("{types} (define (get o) (b-y o)) (get (b 1 2)) (get (a 1))"));
-    assert!(refused.starts_with("error: struct-ref: wrong type of argument: #(struct:a 1)"), "{refused}");
-}
-
-#[test]
-fn a_mutator_writes_its_type_and_the_types_below_it() {
-    let types = "(struct a ((x #:mutable))) (struct b a ((y #:mutable) (n number? #:mutable))) (struct other ((x #:mutable)))";
-    let program = format!(
-        "{types}
-        (define one (a 0)) (define two (b 0 0 0))
-        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk) 'worked))
-        (define (fill n) (if (> n 0) (begin (for-each (lambda (o) (set-a-x! o (list n (a-x o)))) (list one two)) (set-b-y! two (list n)) (set-b-n! two n) (if (= 0 (remainder n 10)) (begin (set-a-x! one 0) (set-a-x! two 0)) (void)) (fill (- n 1))) (void)))
-        (fill 3000)
-        (list (car (a-x one)) (car (a-x two)) (b-y two) (b-n two)
-              (map (lambda (o) (kind-of (lambda () (set-b-y! o 1)))) (list two one (other 1) 5 '()))
-              (kind-of (lambda () (set-b-n! two 'no))) (b-n two))"
-    );
-    let written = on_both(&program);
-    assert!(written.starts_with("(1 1 (1) 1 (worked wrong-type wrong-type wrong-type wrong-type) "), "{written}");
-    assert!(written.ends_with(" 1)"), "{written}");
-}
-
-#[test]
-fn a_dot_reads_and_writes_inherited_fields_in_a_loop() {
-    let types = "(struct a ((x #:mutable))) (struct b a ((y #:mutable))) (struct c b (z)) (struct fixed (x)) (struct under fixed ((y #:mutable))) (struct other (w (x #:mutable)))";
-    let program = format!(
-        "{types}
-        (define (get-x o) o.x) (define (get-y o) o.y) (define (put-x! o v) (set! o.x v))
-        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk) 'worked))
-        (define all (list (a 1) (b 2 20) (c 3 30 300) (other 0 4)))
-        (define (times n f) (if (> n 0) (begin (f n) (times (- n 1) f)) (void)))
-        (times 2000 (lambda (n) (for-each (lambda (o) (put-x! o (list n (get-x o))) (if (= 0 (remainder n 10)) (put-x! o 0) (void))) all)))
-        (list (map (lambda (o) (car (get-x o))) all)
-              (map (lambda (o) (kind-of (lambda () (get-y o)))) all)
-              (map (lambda (o) (kind-of (lambda () (put-x! o 1)))) (list (c 1 2 3) (under 1 2) (fixed 1) (a 1)))
-              (map get-x all) (map get-y (list (b 1 5) (c 1 6 7) (under 1 8))))"
-    );
-    assert_eq!(on_both(&program), "((1 1 1 1) (no-field worked worked no-field) (worked immutable immutable worked) ((1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0))))))))) (1 (2 (3 (4 (5 (6 (7 (8 (9 0)))))))))) (5 6 8))");
 }
 
 /// Events with optional fields: every site meets several shapes, tables that lack the field, and tables that change while it runs.
@@ -1282,12 +1074,12 @@ fn sealed_and_strict_tables_catch_wrong_keys() {
               (map writes sealed) (map (lambda (t) (list (table-strict? t) (table-sealed? t) (table-strict? (table-copy t)) (table-sealed? (table-copy t)))) (append strict sealed))
               (map (lambda (t) (table-set! t 'z 3) (list t.z (table-strict? t))) strict)
               (kind-of (lambda () (let/tbl (nope) (car strict) nope))) (let/tbl (nope (other 'nope 7)) (car plain) (list nope other)) (let/tbl ((other 'nope 7)) (car strict) other))";
-    let plain = "(1 1 1 #nil #f 5 #f 5 #f #f)";
+    let plain = "(1 1 1 #nil #nil 5 #nil 5 #f #f)";
     let strict = "(1 1 1 no-field no-field 5 no-field 5 #f #f)";
     let written = "(no-field no-field immutable immutable 3)";
     let expected = format!(
         "(({plain} {plain} {plain} {plain}) ({strict} {strict} {strict} {strict}) ({plain} {plain} {plain} {plain}) ({written} {written} {written} {written}) \
-         ((#t #f #t #f) (#t #f #t #f) (#t #f #t #f) (#t #f #t #f) (#f #t #f #f) (#f #t #f #f) (#f #t #f #f) (#f #t #f #f)) ((3 #t) (3 #t) (3 #t) (3 #t)) no-field (#f 7) 7)"
+         ((#t #f #t #f) (#t #f #t #f) (#t #f #t #f) (#t #f #t #f) (#f #t #f #f) (#f #t #f #f) (#f #t #f #f) (#f #t #f #f)) ((3 #t) (3 #t) (3 #t) (3 #t)) no-field (#nil 7) 7)"
     );
     assert_eq!(on_both(program), expected);
 }

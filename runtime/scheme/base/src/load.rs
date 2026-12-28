@@ -107,8 +107,7 @@ impl Load {
             let form = expander.lower(top, index)?;
             if !source.inline_own {
                 if expander.builder().reads_frozen_table(mc, form.core())? {
-                    let templates = expander.builder().take_templates();
-                    order.held.push(Held { index, form, templates, file: file_index, reads: Vec::new() });
+                    order.held.push(Held { index, form, file: file_index, reads: Vec::new() });
                 } else {
                     order.compiled[position] = Some(expander.builder().compile(mc, index, form)?);
                 }
@@ -119,8 +118,7 @@ impl Load {
             if reads.is_empty() {
                 order.compiled[position] = Some(expander.builder().compile(mc, index, form)?);
             } else {
-                let templates = expander.builder().take_templates();
-                order.held.push(Held { index, form, templates, file: file_index, reads });
+                order.held.push(Held { index, form, file: file_index, reads });
             }
         }
         order.finish(mc, &mut expander, self)?;
@@ -136,8 +134,6 @@ impl Load {
 struct Held<'gc> {
     index: u32,
     form: module::Form<'gc>,
-    /// What [`ModuleBuilder::take_templates`](module::ModuleBuilder::take_templates) took after the form was lowered.
-    templates: Vec<u32>,
     /// The index of its file.
     file: usize,
     /// The other forms that define the module variables it reads.
@@ -168,7 +164,6 @@ impl<'gc> Order<'gc> {
             for position in component {
                 let Some(form) = held[position].take() else { continue };
                 load.file = Some(form.file);
-                expander.builder().restore_templates(form.templates);
                 self.compiled[form.index as usize] = Some(expander.builder().compile(mc, form.index, form.form)?);
             }
         }

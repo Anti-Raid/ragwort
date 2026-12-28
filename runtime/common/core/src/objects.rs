@@ -13,8 +13,6 @@ pub enum Common<'gc> {
     Printer(Gc<'gc, Printer>),
     Condition(Gc<'gc, Condition>),
     Module(Gc<'gc, Module>),
-    StructType(Gc<'gc, StructType>),
-    Struct(Gc<'gc, Struct>),
     WeakRef(Gc<'gc, WeakRef>),
     EphemeronTable(Gc<'gc, EphemeronTable>),
     StringBuilder(Gc<'gc, StringBuilder>),
@@ -63,41 +61,6 @@ pub struct Module {
     name: Value,
     names: Value,
     interface: Frozen<std::boxed::Box<dyn std::any::Any>>,
-}
-
-/// Descriptor for a record structure type (see [`crate::structs`]):
-///
-/// - `name`: The structure type name (symbol).
-/// - `names`: An immutable vector of field name symbols, ordered supertype fields first.
-/// - `field_flags`: An immutable bytevector containing per-field [`FieldFlags`](crate::structs::FieldFlags) bits.
-/// - `fields`: Total number of fields across this type and its ancestors.
-/// - `flags`: Encoded [`TypeFlags`](crate::structs::TypeFlags) bitfield.
-/// - `variants`: For an enum type, an immutable vector of variant types in declaration order; for a variant type, its fixnum index in that vector; `#f` otherwise.
-/// - `owner`: Declaring module token, or `#f`. Code in that module passes the same token to `dot-ref` to access private fields (see [`crate::structs::Structs::field_named`]).
-/// - `number`: A number below 2^32 that no other type has had, or 0 once they have run out. Compiled code remembers types by it, since a
-///   collection can give a type's address to another type.
-/// - Trailing items store the ancestor supertypes, ordered outermost first.
-/// - `checks`: `#f`, or a vector with the predicate of each field that this type declares with one, at the field's index. See [`crate::structs::Structs::field_check`].
-#[derive(Object)]
-#[items(Value)]
-pub struct StructType {
-    name: Value,
-    names: Value,
-    field_flags: Value,
-    fields: u32,
-    flags: u32,
-    variants: Value,
-    owner: Value,
-    checks: Value,
-    meta: Value,
-    number: u64,
-}
-
-/// An instance of a record structure type: `kind` references its defining [`StructType`] descriptor, and trailing items store its field values.
-#[derive(Object)]
-#[items(Value)]
-pub struct Struct {
-    kind: Member<StructType>,
 }
 
 /// Weak reference (see `make-weak`). Heap objects are stored weakly in `target` with tag [`HELD`]; immediate values cannot die and are stored directly in `value` with an empty `target`.

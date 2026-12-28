@@ -589,7 +589,7 @@ pub fn compile_form<'id, 'gc>(
     let trees = ragwort_common_alloc::Arena::new();
     let (mut program, snapshots) = pipeline.lower_to_l5(mc, &trees, form, names, unit)?;
     Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
-    pipeline.optimize_l5(mc, &mut program);
+    pipeline.optimize_l5(&mut program);
     let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
     let mut cell = None;
     let mut compiled = if let Some(module) = into {

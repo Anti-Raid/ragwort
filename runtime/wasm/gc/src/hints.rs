@@ -12,22 +12,16 @@
 //! the read compares the entry's own key word. A cell that remembers an absent key names a shape and a key that is not an
 //! object or is an interned symbol, which the intern table holds weakly ([`Table::inline_absent`]).
 //!
-//! The cell of a dot can also remember a field of a struct. It then has the number of the type that declares the field in
-//! place of the shape word ([`ragwort_common_core::objects::StructType`]), and serves that type and its subtypes. No two types have the same number, so no collection makes such a cell stale. A shape word
-//! is never a type's number: the numbers are below 2^32, and the epoch, which is in the upper half, is not 0.
-//!
 //! The cells live outside the arena, in areas that `gc_hint_cells` makes and that stay for the life of the module, so a
 //! module keeps their address through `gch_init` and `gch_reset`. Each arena's budget counts them.
 
 use std::cell::{Cell, RefCell};
 
-use ragwort_common_core::objects::{Struct, StructFields, StructTypeFields};
-use ragwort_common_core::structs::Structs;
 use ragwort_common_core::{Fault, Fuel};
-use ragwort_common_intrinsics::{Direct, Entry, Intrinsic, IntrinsicBackend, Operation};
+use ragwort_common_intrinsics::{Direct, Entry, Intrinsic, IntrinsicBackend};
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Table;
-use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT, TABLE_READS_SEED, TableReads};
+use ragwort_wasm_layout::{HINT_ABSENT, HINT_CELL_BYTES, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, HINT_CELLS_MAX, HINT_EPOCH_SHIFT, TABLE_READS_SEED, TableReads};
 
 use crate::{ERR_INVALID_ARG, ERR_NO_FIELD, ERR_NOT_FOUND, ERR_OUT_OF_MEMORY, ERR_TYPE, ERROR_SENTINEL, RUNTIME, code, set_error, with_mutation_u64};
 
@@ -209,66 +203,19 @@ impl Place {
     }
 
     fn fill(self, key: u64, shape: u64, position: u32) {
-        self.write(key, shape, u64::from(position));
-    }
-
-    /// Fills the cell with the field `position` of the struct type `number`, which has `depth` ancestors.
-    fn fill_field(self, key: u64, number: u64, position: u32, depth: u32) {
-        self.write(key, number, u64::from(position) | u64::from(depth) << (8 * (HINT_CELL_DEPTH - HINT_CELL_POSITION)));
-    }
-
-    fn write(self, key: u64, shape: u64, position: u64) {
         AREAS.with(|areas| {
             if let Some(area) = areas.borrow().get(self.area) {
                 area[self.first + (HINT_CELL_KEY / 8) as usize].set(key);
                 area[self.first + (HINT_CELL_SHAPE / 8) as usize].set(shape);
-                area[self.first + (HINT_CELL_POSITION / 8) as usize].set(position);
+                area[self.first + (HINT_CELL_POSITION / 8) as usize].set(u64::from(position));
             }
         });
     }
 
-    /// Fills the cell with where a dot with the arguments `args`, which has just succeeded, found the field. `absent` says whether the cell may
-    /// remember that a table lacks it.
-    ///
-    /// This is another search, so a cell that names another type or shape is filled at one access in eight.
-    fn fill_for_dot<'gc>(self, mc: &Mutation<'gc>, args: &[Value<'gc>], absent: bool) {
-        let [object, name, owner, ..] = *args else { return };
-        if self.is_filled(name.to_bits()) && !one_in_eight() {
-            return;
-        }
-        if let Some(instance) = object.downcast::<Struct>(mc) {
-            let Some(kind) = instance.kind(mc) else { return };
-            // A field that this access may read or write may be read or written in each type below the one that declares it.
-            if let Some(field) = Structs(mc).field_named(kind, name, owner) {
-                let known = Structs(mc).declaring(kind, field);
-                if known.number(mc) != 0 {
-                    self.fill_field(name.to_bits(), known.number(mc), field as u32, known.items(mc).len() as u32);
-                }
-            }
-            return;
-        }
-        // The access is done, so a failure here only leaves the cell as it was.
-        let Some(table) = Table::of(object) else { return };
-        match table.find(mc, name) {
-            Ok(Some((found, _))) => {
-                if let Ok(Some((shape, position))) = table.inline_place(mc, name, found.position) {
-                    self.fill(name.to_bits(), epoch_word() | u64::from(shape), position);
-                }
-            }
-            Ok(None) if absent => {
-                if let Ok(Some(shape)) = table.inline_absent(mc, name) {
-                    self.fill(name.to_bits(), epoch_word() | u64::from(shape), HINT_ABSENT);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Returns whether the cell names a shape of this epoch or a struct type for `key`.
+    /// Returns whether the cell names a shape of this epoch for `key`.
     fn is_filled(self, key: u64) -> bool {
         let [known, shape, _] = self.read();
-        let epoch = shape >> HINT_EPOCH_SHIFT;
-        known == key && shape != 0 && (epoch == 0 || epoch == epoch_word() >> HINT_EPOCH_SHIFT)
+        known == key && shape != 0 && shape >> HINT_EPOCH_SHIFT == epoch_word() >> HINT_EPOCH_SHIFT
     }
 }
 
@@ -323,18 +270,6 @@ pub fn table_set_hinted(cell: u32) -> u64 {
     run_hinted::<HintedSet>(cell, 3)
 }
 
-/// Runs `dot-ref` on the top three slots below `sp`, as `gci_dot-ref` does, and fills the cell at byte address `cell` with where the inline
-/// read finds the field, when it can. The slow path of `Helper::DotRead`.
-pub fn dot_ref_hinted(cell: u32) -> u64 {
-    run_hinted::<HintedDotRef>(cell, 3)
-}
-
-/// Runs `dot-set!` on the top four slots below `sp`, as `gci_dot-set!` does, and fills the cell at byte address `cell` with where the inline
-/// write finds the field, when it can. The slow path of `Helper::DotWrite`.
-pub fn dot_set_hinted(cell: u32) -> u64 {
-    run_hinted::<HintedDotSet>(cell, 4)
-}
-
 /// Runs `O` on the top `count` slots below `sp`, for the cell at byte address `cell`.
 fn run_hinted<O: Direct>(cell: u32, count: u32) -> u64 {
     let Some(place) = Place::of(cell) else {
@@ -353,40 +288,6 @@ impl Direct for HintedSet {
 
     fn run<'gc, B: IntrinsicBackend>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc> {
         Entry::returned(set_filling(mc, fuel, args), fault)
-    }
-}
-
-/// The entry point of `dot-ref` for [`dot_ref_hinted`].
-struct HintedDotRef;
-
-impl Direct for HintedDotRef {
-    const INTRINSIC: Intrinsic = Intrinsic::DotRef;
-
-    fn run<'gc, B: IntrinsicBackend>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc> {
-        let value = Operation::<{ Intrinsic::DotRef.to_u16() }>::run::<B>(mc, fuel, fault, args);
-        if value != Value::VALUES {
-            RUNNING.get().fill_for_dot(mc, args, true);
-        }
-        value
-    }
-}
-
-/// The entry point of `dot-set!` for [`dot_set_hinted`].
-struct HintedDotSet;
-
-impl Direct for HintedDotSet {
-    const INTRINSIC: Intrinsic = Intrinsic::DotSet;
-
-    fn run<'gc, B: IntrinsicBackend>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc> {
-        let table = args.first().copied().and_then(Table::of);
-        let before = table.and_then(|table| table.shape(mc));
-        let value = Operation::<{ Intrinsic::DotSet.to_u16() }>::run::<B>(mc, fuel, fault, args);
-        // As with `table-set!`, a write that gave the table another shape does not fill the cell.
-        let same = table.is_none_or(|table| before.is_some() && table.shape(mc) == before);
-        if value != Value::VALUES && same {
-            RUNNING.get().fill_for_dot(mc, args, false);
-        }
-        value
     }
 }
 

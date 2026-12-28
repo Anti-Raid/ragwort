@@ -441,7 +441,6 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     pub fn import_error(&self, error: Unusable, stx: Stx) -> ExpandError {
         let kind = match error {
             Unusable::Uninitialized => ExpandErrorKind::Unbound,
-            Unusable::MatchOnly => ExpandErrorKind::NoConstructor,
         };
         self.error(kind, stx)
     }
@@ -452,7 +451,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             ModuleError::Conflict => ExpandErrorKind::Conflict,
             ModuleError::NotDefined => ExpandErrorKind::NotDefined,
             ModuleError::Immutable => ExpandErrorKind::Immutable,
-            ModuleError::Supertype | ModuleError::Struct => ExpandErrorKind::BadSyntax,
+            ModuleError::Type => ExpandErrorKind::BadSyntax,
             ModuleError::OutOfMemory => OutOfMemory.into(),
         };
         self.error(kind, stx)

@@ -22,8 +22,6 @@ This page lists:
 | `gcc_cdr` | `(pair: u64) -> u64` | Reads `tail` of `pair`. |
 | `gcc_box_get` | `(b: u64) -> u64` | Reads the value inside mutable box `b`. |
 | `gcc_box_set` | `(b: u64, val: u64) -> i32` | Overwrites the value inside mutable box `b`. |
-| `gcc_dot_ref_hinted` | `(cell: u32) -> u64` | Pops `(object, name, owner)` from the stack, does what `gci_dot-ref` does, and fills hint cell `cell`. |
-| `gcc_dot_set_hinted` | `(cell: u32) -> u64` | Pops `(object, name, owner, value)` from the stack, does what `gci_dot-set!` does, and fills hint cell `cell`. |
 | `gcc_make_closure` | `(func_idx: u32, arity: u32, upvalues: u32) -> u64` | Allocates a `WasmClosure` for table index `func_idx` with encoded `arity` and `upvalues` `NULL`-initialized slots. |
 | `gcc_make_case_closure` | `(table_base: u32, clauses: u64, upvalues: u32) -> u64` | Allocates a `WasmCaseClosure` for `clauses` rooted at form `table_base` with `upvalues` `NULL`-initialized slots. |
 | `gcc_closure_set` | `(cl: u64, index: u32, val: u64) -> i32` | Stores `val` into upvalue `index` of a `WasmClosure` or `WasmCaseClosure`. |
@@ -308,7 +306,7 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_table-set-meta!` | 2 |
 | `gci_table?` | 1 |
 | `gci_table` | an even number |
-| `gci_make-shaped-table` | 1 or more |
+| `gci_make-typed-table` | 1 or more |
 | `gci_table-ref` | 2 to 3 |
 | `gci_table-set!` | 3 |
 | `gci_table-has?` | 2 |
@@ -321,26 +319,10 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_table-sealed?` | 1 |
 | `gci_table-strict!` | 1 |
 | `gci_table-strict?` | 1 |
-| `gci_struct-fields` | 1 |
-| `gci_struct-field-mutable?` | 2 |
-| `gci_struct-type` | 1 |
-| `gci_struct->list` | 1 |
-| `gci_make-struct` | 1 or more |
-| `gci_struct?` | 1 |
-| `gci_struct-type?` | 1 |
-| `gci_struct-derived-from?` | 2 |
-| `gci_variant-index` | 2 |
-| `gci_struct-ref` | 3 |
-| `gci_struct-field` | 2 |
-| `gci_struct-fixed-field` | 2 |
-| `gci_struct-set!` | 4 |
-| `gci_set-struct-field-check!` | 3 |
-| `gci_set-struct-meta!` | 2 |
-| `gci_struct-meta` | 1 |
-| `gci_struct-meta-ref` | 2 |
-| `gci_struct-field-check` | 2 |
-| `gci_dot-ref` | 3 |
-| `gci_dot-set!` | 4 |
+| `gci_make-table-type` | 3 to 4 |
+| `gci_set-table-type-meta!` | 2 |
+| `gci_table-type?` | 1 |
+| `gci_table-of-type?` | 2 |
 | `gci_make-error` | 1 or more |
 | `gci_wrong-type` | 1 or more |
 | `gci_out-of-range` | 1 or more |

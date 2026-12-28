@@ -100,6 +100,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             (Intrinsic::Gt, &[left, right]) => Op::Greater { to, left, right },
             (Intrinsic::Ge, &[left, right]) => Op::GreaterEq { to, left, right },
             (Intrinsic::VectorRef, &[vector, index]) => Op::VectorRef { to, vector, index },
+            (Intrinsic::IsTableOfType, &[from, kind]) => Op::IsOfType { to, from, kind },
             (_, &[from]) => Op::IsKind { to, from, kind: intrinsic.tested_by()?.single()?.number() },
             _ => return None,
         })
@@ -191,19 +192,6 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             self.todo.push(Task::Op(Op::TableGet { to, table: registers[0] }));
             self.todo.push(Task::Op(Op::Site { cell }));
             self.todo.push(Task::Finish { from: number, dest });
-            return Ok(());
-        }
-        if let (Intrinsic::DotRef, &[subject, name, owner]) = (intrinsic, args)
-            && let Node::Quote(owner) = l4[owner]
-            && let Some(cell) = self.cell(name)?
-        {
-            let number = self.constant(owner)?;
-            let registers = self.operands(&[subject], dest, free)?;
-            let (to, from) = self.target(dest, free)?;
-            self.todo.push(Task::Op(Op::DotRef { to, subject: registers[0] }));
-            self.todo.push(Task::Op(Op::Site { cell }));
-            self.todo.push(Task::Op(Op::Number { number }));
-            self.todo.push(Task::Finish { from, dest });
             return Ok(());
         }
         let first = Self::row(dest, free);

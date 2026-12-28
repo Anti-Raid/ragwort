@@ -178,17 +178,17 @@ pub enum Op {
     VectorRef { to: u8, vector: u8, index: u8 },
     VectorSet { vector: u8, index: u8, from: u8 },
     VectorLength { to: u8, from: u8 },
+    /// Tests whether the value in `from` is a table of the type in `kind`.
+    IsOfType { to: u8, from: u8, kind: u8 },
     Unbox { to: u8, from: u8 },
     SetBox { target: u8, from: u8 },
 
     // Table operations with a constant key. The next operation is the `Site` that names their cell.
     /// Reads the value of the key, or `default` if the table does not have it.
     TableRef { to: u8, table: u8, default: u8 },
-    /// Reads the value of the key. If the table does not have it, that is `#f`, or an error if the table is strict.
+    /// Reads the value of the key. If the table does not have it, that is `#nil`, or an error if the table is strict.
     TableGet { to: u8, table: u8 },
     TableSet { table: u8, from: u8 },
-    /// Reads `subject.name`. After the `Site`, a `Number` gives the constant that is the owner, which only a read without a hint needs.
-    DotRef { to: u8, subject: u8 },
 
     // Data. These belong to an operation before them, which reads them. The loop never runs one.
     /// A capture of a `Fill`: the value of a register, of an upvalue of the running closure, or that closure.

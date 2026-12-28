@@ -42,3 +42,21 @@ fn values_of_different_shapes_are_not_equal() {
         assert!(matches!(Equality(mc).equal(NoContent, vector, pair, u64::MAX), Ok((false, _))));
     });
 }
+
+/// The values that are the same word are skipped in one go, and still count as work.
+#[test]
+fn equal_tables_count_every_value_that_they_hold() {
+    Arena::new(4 << 20, 1).mutate(|mc| {
+        let tables = crate::table::Tables::new(mc);
+        let mut keys = Vec::new();
+        for number in 0..60 {
+            keys.push(Value::fixnum(number).expect("fixnum"));
+        }
+        let shape = tables.shape(&keys).expect("a shape");
+        let first = tables.shaped(shape, keys.iter().map(|&key| Some(key))).expect("room").value(mc);
+        let second = tables.shaped(shape, keys.iter().map(|&key| Some(key))).expect("room").value(mc);
+        let (same, compared) = Equality(mc).equal(NoContent, first, second, 1000).expect("enough work");
+        assert!(same);
+        assert!(compared >= 60, "{compared}");
+    });
+}
