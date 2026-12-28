@@ -63,7 +63,9 @@ fn fault_of(fault: ragwort::host::Fault) -> Fault {
         ragwort::host::Fault::OutOfMemory => Fault::OutOfMemory,
         ragwort::host::Fault::OutOfFuel => Fault::OutOfFuel,
         ragwort::host::Fault::WrongType => Fault::WrongType,
-        ragwort::host::Fault::OutOfRange | ragwort::host::Fault::Duplicate | ragwort::host::Fault::TooDeep => Fault::OutOfRange,
+        ragwort::host::Fault::OutOfRange | ragwort::host::Fault::Duplicate | ragwort::host::Fault::NoVariants | ragwort::host::Fault::TooDeep => {
+            Fault::OutOfRange
+        }
         ragwort::host::Fault::Immutable => Fault::Immutable,
         ragwort::host::Fault::NoField => Fault::NoField,
         ragwort::host::Fault::Suspended | ragwort::host::Fault::Busy => Fault::NotPending,

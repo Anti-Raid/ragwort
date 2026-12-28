@@ -186,7 +186,7 @@ Scripts make types with `define-table-type`. A host has two ways to get one:
 If a value can be one of several types, use an enum. Then a `match` that forgets one of them is an error when the script is loaded, and `match` jumps to the right clause. Scripts write `(enum Event (Message id content) Ready)`. A host has the same two ways:
 
 1. **Take the types from a module.** Read the type of each variant, such as `Event:Message-type`.
-2. **Make the enum** with `gch_enum_type(name, meta)`. Then add each variant with `gch_variant_type(enum, count, total_len)`, in the order that you want. The packed names are the full name of the variant, `Event:Message`, and its keys. Add all variants before you give the enum to scripts in a module.
+2. **Make the enum** with `gch_enum_type(name, meta)`. Then add each variant with `gch_variant_type(enum, count, total_len)`, in the order that you want. The packed names are the full name of the variant, `Event:Message`, and its keys. Add all variants, at least one, before you give the enum to scripts in a module.
 
 No table is made of the enum itself. Make tables of the types of its variants.
 

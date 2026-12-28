@@ -563,8 +563,8 @@ fn a_refused_enum_leaves_the_stack_alone() {
     let same = host.new_enum("Event", &[("Message", &["id"]), ("Message", &["id"])], None).expect("an enum");
     assert_eq!(host.new_type_module("types", &[&same], Constructors::Provide).err(), Some(Fault::Duplicate));
     assert_eq!(host.base().stack_top(), top);
-    let empty = host.new_enum("Nothing", &[], None).expect("an enum");
-    assert!(empty.variants().is_empty() && host.new_type_module("types", &[&empty, &event], Constructors::Provide).is_ok());
+    assert_eq!(host.new_enum("Nothing", &[], None).err(), Some(Fault::NoVariants));
+    assert!(host.new_type_module("types", &[&event], Constructors::Provide).is_ok());
     assert_eq!(host.base().stack_top(), top);
 }
 

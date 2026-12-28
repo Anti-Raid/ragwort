@@ -120,8 +120,8 @@ impl Host<'_> {
     /// [`Host::is_of_type`] tells whether a table is of one of its variants. Give the enum to programs with [`Host::new_type_module`]: a `match` that forgets a variant is
     /// then an error when the program is loaded. As with [`Host::new_table_type`], make it once for each runtime.
     ///
-    /// Fails with [`Fault::OutOfRange`] for a variant with more than 64 fields, with [`Fault::Duplicate`] if two fields of one variant are the same, and with
-    /// [`Fault::WrongType`] if `meta` is no table.
+    /// Fails with [`Fault::NoVariants`] if `variants` is empty, with [`Fault::OutOfRange`] for a variant with more than 64 fields, with [`Fault::Duplicate`] if two fields
+    /// of one variant are the same, and with [`Fault::WrongType`] if `meta` is no table.
     ///
     /// ```
     /// use ragwort::host::{Constructors, Fault, Host, Shape};
@@ -137,6 +137,9 @@ impl Host<'_> {
     /// }
     /// ```
     pub fn new_enum(&mut self, name: &str, variants: &[(&str, &[&str])], meta: Option<Slot>) -> Result<Shape, Fault> {
+        if variants.is_empty() {
+            return Err(Fault::NoVariants);
+        }
         let top = self.base.stack_top()?;
         let made = self.enum_above(name, meta);
         let popped = self.base.pop_to(top);
