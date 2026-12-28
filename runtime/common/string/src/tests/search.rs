@@ -211,3 +211,39 @@ fn whitespace_splits_and_trims_like_str() {
     let s = from_str(&h, "word").unwrap();
     assert_eq!(trim(&h, s), Ok(s), "nothing to trim gives the same string");
 }
+
+/// In these texts the first and the last byte of the pattern occur together nearly everywhere, but the pattern does not.
+#[test]
+fn a_search_among_many_near_matches_ends_at_the_right_one() {
+    let h = TestHost::new();
+    for len in [3, 9, 40, 200] {
+        let pattern = format!("{}b{}", "a".repeat(len / 2), "a".repeat(len - len / 2 - 1));
+        for before in [0, 7, 100, 3000] {
+            let nearly = "a".repeat(before);
+            let text = format!("{nearly}{pattern}aa");
+            let (p, s) = (from_str(&h, &pattern).unwrap(), from_str(&h, &text).unwrap());
+            assert_eq!(find(&h, s, p, 0), Ok(text.find(&pattern)), "{len} after {before}");
+            assert_eq!(find(&h, from_str(&h, &nearly).unwrap(), p, 0), Ok(None), "{len} in {before}");
+        }
+    }
+}
+
+#[test]
+fn one_byte_is_found_at_every_offset() {
+    let h = TestHost::new();
+    let dot = from_str(&h, ".").unwrap();
+    for len in 1..50 {
+        for at in 0..len {
+            let mut text = vec!['/'; len];
+            for index in (at..len).step_by(9) {
+                text[index] = '.';
+            }
+            for s in shapes(&h, &text) {
+                for from in 0..=len {
+                    assert_eq!(find(&h, s, dot, from), Ok(naive(&text, &['.'], from)), "{text:?} from {from}");
+                    assert_eq!(rfind(&h, s, dot, from), Ok(naive_last(&text, &['.'], from)), "{text:?} to {from}");
+                }
+            }
+        }
+    }
+}

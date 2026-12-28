@@ -10,9 +10,10 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::parts::sub;
+use crate::parts::{sub, sub_units};
+use crate::scan::{Byte, MaybeSpace};
 use crate::word::{HIGH, ONES, low_bytes};
-use crate::{Host, Packed, Res, StrError, StrView, Units, byte_len, offset, units};
+use crate::{Host, Res, StrError, StrView, Units, offset, units};
 
 #[cfg(test)]
 #[path = "tests/search.rs"]
@@ -124,7 +125,8 @@ fn search<const BACK: bool>(text: Units<'_>, pattern: Units<'_>) -> Option<usize
             };
             return Some(found)
         }
-        1 => return find_byte::<BACK>(text, pattern.byte(0)),
+        1 if BACK => return find_last_byte(text, pattern.byte(0)),
+        1 => return Some(text.scan(0, Byte(pattern.byte(0)))).filter(|&found| found < n),
         2..=COPIED_PATTERN => {
             let mut buf = [0; COPIED_PATTERN];
             buf.iter_mut().zip(0..pattern_len).for_each(|(slot, i)| {
@@ -157,44 +159,24 @@ fn search<const BACK: bool>(text: Units<'_>, pattern: Units<'_>) -> Option<usize
     })
 }
 
-/// Returns the offset of the first byte of `text` equal to `byte`, or of the last such byte if `BACK`.
-fn find_byte<const BACK: bool>(text: Units<'_>, byte: u8) -> Option<usize> {
-    match text {
-        Units::Slice(bytes) if BACK => bytes.iter().rposition(|&other| other == byte),
-        Units::Slice(bytes) => bytes.iter().position(|&other| other == byte),
-        Units::Packed(packed) => {
-            #[inline(always)]
-            fn zeros<const BACK: bool>(packed: Packed<'_>, n: usize, pattern: u64, index: usize) -> u64 {
-                let bytes = (n - 8 * index).min(8);
-                let x = packed.word_at(index, bytes) ^ pattern;
-                // A zero byte of `x` is a match. The forward test subtracts one from each byte. The borrow reaches the
-                // high bit of the lowest zero byte first, so the lowest marked byte is exact. A backward search needs every
-                // mark to be exact. So it adds 0x7F to the low seven bits of each byte, which marks each byte that is not zero.
-                let mut zero = if BACK {
-                    !(((x & !HIGH) + !HIGH) | x) & HIGH
-                } else {
-                    x.wrapping_sub(ONES) & !x & HIGH
-                };
-                if bytes < 8 {
-                    zero &= low_bytes(bytes);
-                }
-                zero
-            }
-            #[inline(always)]
-            fn hit<const BACK: bool>(packed: Packed<'_>, n: usize, pattern: u64, index: usize) -> Option<(usize, u64)> {
-                Some((index, zeros::<BACK>(packed, n, pattern, index))).filter(|&(_, z)| z != 0)
-            }
-            let (n, pattern) = (packed.len(), ONES * u64::from(byte));
-            let words = 0..n.div_ceil(8);
-            if BACK {
-                words.rev().find_map(|index| hit::<BACK>(packed, n, pattern, index)).map(|(index, z)| 8 * index + (63 - z.leading_zeros() as usize) / 8)
-            } else {
-                words.clone().find_map(|index| hit::<BACK>(packed, n, pattern, index)).map(|(index, z)| 8 * index + z.trailing_zeros() as usize / 8)
-            }
+/// Returns the offset of the last byte of `text` equal to `byte`.
+fn find_last_byte(text: Units<'_>, byte: u8) -> Option<usize> {
+    let pattern = ONES * u64::from(byte);
+    for index in (0..text.len().div_ceil(8)).rev() {
+        let count = (text.len() - 8 * index).min(8);
+        let marks = zeros(text.byte_chunk(index) ^ pattern) & low_bytes(count);
+        if marks != 0 {
+            return Some(8 * index + (63 - marks.leading_zeros() as usize) / 8);
         }
-        _ if BACK => (0..text.len()).rev().find(|&i| text.byte(i) == byte),
-        _ => (0..text.len()).find(|&i| text.byte(i) == byte),
     }
+    None
+}
+
+/// Returns `word` with the high bit of each zero byte set, and every other bit clear.
+#[inline(always)]
+fn zeros(word: u64) -> u64 {
+    // The sum has no carry between bytes. It sets the high bit of each byte whose low seven bits are not all zero.
+    !(((word & !HIGH) + !HIGH) | word) & HIGH
 }
 
 /// The maximum length of a pattern that is copied into a local buffer for the search.
@@ -304,11 +286,6 @@ fn units_at<H: Host>(h: &H, units: Units<'_>, at: usize, part: Units<'_>) -> Res
     Ok(run.equal(part))
 }
 
-/// Returns the number of bytes of the character that starts at byte `at` of `string`.
-fn char_size_at<H: Host>(h: &H, string: H::Str, at: usize) -> usize {
-    units(h, string).char_at(at).1
-}
-
 /// Returns an iterator over the pieces of `string` between occurrences of `separator`, in order. There is one more piece than there are
 /// separators, so some pieces can be empty. An empty separator splits between characters, so
 /// each character is a piece. An empty `string` gives one empty piece.
@@ -318,13 +295,14 @@ pub fn split<H: Host>(h: &H, string: H::Str, separator: H::Str) -> Split<'_, H> 
 
 /// Like [`split`], but returns at most `limit` pieces. The last piece holds the rest of `string`, including any separators.
 pub fn splitn<H: Host>(h: &H, string: H::Str, separator: H::Str, limit: usize) -> Split<'_, H> {
-    Split { h, s: string, separator, at: Some(0), limit }
+    Split { h, string, view: h.view(string), separator: units(h, separator), at: Some(0), limit }
 }
 
 pub struct Split<'h, H: Host> {
     h: &'h H,
-    s: H::Str,
-    separator: H::Str,
+    string: H::Str,
+    view: StrView<'h>,
+    separator: Units<'h>,
     /// The byte offset where the next piece starts, or `None` once the last piece has been returned.
     at: Option<usize>,
     /// The maximum number of pieces still to return.
@@ -337,32 +315,34 @@ impl<H: Host> Iterator for Split<'_, H> {
     fn next(&mut self) -> Option<Res<H>> {
         let (h, at) = (self.h, self.at?);
         self.limit = self.limit.checked_sub(1)?;
-        let (n, separator_len) = (byte_len(h, self.s), byte_len(h, self.separator));
-        let end = match separator_len {
-            _ if self.limit == 0 => None,
-            0 if at < n => Some(at + char_size_at(h, self.s, at)).filter(|&next| next < n),
-            0 => None,
-            _ => match find_bytes(h, self.s, self.separator, at) {
-                Ok(end) => end,
-                Err(error) => {
-                    self.at = None;
-                    return Some(Err(error));
-                }
-            },
-        };
+        let text = self.view.units;
+        let (n, separator_len) = (text.len(), self.separator.len());
+        let mut end = None;
+        if self.limit > 0 && separator_len == 0 {
+            if at < n {
+                end = Some(at + text.char_at(at).1).filter(|&next| next < n);
+            }
+        } else if self.limit > 0 {
+            end = search::<false>(text.slice(at..n), self.separator).map(|found| at + found);
+            if let Err(error) = h.charge(end.map_or(n, |end| end + separator_len) as u64 - at as u64) {
+                self.at = None;
+                return Some(Err(error));
+            }
+        }
         self.at = end.map(|end| end + separator_len);
-        Some(sub(h, self.s, at, end.unwrap_or(n), None))
+        Some(sub_units(h, self.string, self.view, at, end.unwrap_or(n), None))
     }
 }
 
 /// Returns an iterator over the runs of non-whitespace characters in `string`. No run is empty.
 pub fn split_whitespace<H: Host>(h: &H, string: H::Str) -> SplitWhitespace<'_, H> {
-    SplitWhitespace { h, s: string, at: Some(0) }
+    SplitWhitespace { h, string, view: h.view(string), at: Some(0) }
 }
 
 pub struct SplitWhitespace<'h, H: Host> {
     h: &'h H,
-    s: H::Str,
+    string: H::Str,
+    view: StrView<'h>,
     /// The byte offset from which to look for the next run, or `None` once there are no more runs.
     at: Option<usize>,
 }
@@ -372,23 +352,23 @@ impl<H: Host> Iterator for SplitWhitespace<'_, H> {
 
     fn next(&mut self) -> Option<Res<H>> {
         let (h, from) = (self.h, self.at?);
-        let units = units(h, self.s);
+        let units = self.view.units;
         let n = units.len();
         let start = spaces_end(units, from);
         if start == n {
             self.at = None;
             return None;
         }
-        let mut end = start;
+        let mut end = units.scan(start, MaybeSpace);
         while end < n {
             let (character, size) = units.char_at(end);
             if character.is_whitespace() {
                 break;
             }
-            end += size;
+            end = units.scan(end + size, MaybeSpace);
         }
         self.at = Some(end);
-        Some(h.charge((end - from) as u64).and_then(|()| sub(h, self.s, start, end, None)))
+        Some(h.charge((end - from) as u64).and_then(|()| sub_units(h, self.string, self.view, start, end, None)))
     }
 }
 

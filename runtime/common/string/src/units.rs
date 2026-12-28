@@ -43,6 +43,15 @@ pub struct Inline {
     len: u8,
 }
 
+/// A piece of a text, for work that is cheap for ASCII.
+#[derive(Clone, Copy)]
+pub(crate) enum Run {
+    /// One to eight ASCII bytes.
+    Ascii(Inline),
+    /// A character that is not ASCII, and the number of its bytes.
+    Other(char, usize),
+}
+
 /// The writable bytes of a new flat string, in the layout that [`Packed`] reads. The host has
 /// zeroed the words.
 #[derive(Debug)]
@@ -65,6 +74,12 @@ impl<'a> Packed<'a> {
 
     pub fn is_empty(self) -> bool {
         self.len == 0
+    }
+
+    /// Returns the words that hold the bytes, and the number of bytes to skip in the first word.
+    #[inline]
+    pub(crate) fn words(self) -> (&'a [Cell<u64>], usize) {
+        (self.words, self.skip as usize)
     }
 
     #[inline]
@@ -278,8 +293,39 @@ impl<'a> Units<'a> {
         match self {
             Units::Inline(inline) => inline.word,
             Units::Packed(packed) => packed.word_at(index, n),
-            Units::Slice(bytes) => pack(&bytes[8 * index..8 * index + n]),
+            Units::Slice(bytes) => match bytes[8 * index..].first_chunk::<8>() {
+                Some(chunk) => u64::from_le_bytes(*chunk),
+                None => pack(&bytes[8 * index..]),
+            },
         }
+    }
+
+    /// Returns up to eight bytes as a little-endian word, starting at byte `at`, and their number. Bytes past the end are zero.
+    /// `at` must be less than the number of bytes.
+    #[inline]
+    pub(crate) fn word_from(self, at: usize) -> (u64, usize) {
+        let n = (self.len() - at).min(8);
+        let word = match self {
+            Units::Inline(inline) => inline.word >> (8 * at),
+            Units::Packed(packed) => read_bytes(packed.words, packed.skip as usize + at, n),
+            Units::Slice(bytes) => match bytes[at..].first_chunk::<8>() {
+                Some(chunk) => u64::from_le_bytes(*chunk),
+                None => pack(&bytes[at..]),
+            },
+        };
+        (word, n)
+    }
+
+    /// Returns what starts at byte `at`, which must be less than the number of bytes: the ASCII bytes there, up to eight, or one other character.
+    #[inline]
+    pub(crate) fn run_at(self, at: usize) -> Run {
+        let (word, n) = self.word_from(at);
+        let ascii = ((word & HIGH).trailing_zeros() as usize / 8).min(n);
+        if ascii == 0 {
+            let (character, size) = self.char_at(at);
+            return Run::Other(character, size);
+        }
+        Run::Ascii(Inline::new(word, ascii))
     }
 
     /// Returns the number of bytes.

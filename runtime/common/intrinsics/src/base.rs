@@ -40,6 +40,9 @@ impl BaseArea {
             Intrinsic::Eq => Value::boolean(operands.get(0) == operands.get(1)),
             Intrinsic::Eqv => Value::boolean(Equality(mc).eqv_charged(operands.get(0), operands.get(1))?),
             Intrinsic::Equal => {
+                if let Some(same) = Equality(mc).by_word(operands.get(0), operands.get(1)) {
+                    return Ok(Value::boolean(same));
+                }
                 // `most` is the largest number of comparisons that the remaining fuel pays for. The cost is `compared / PER_FUEL` units, rounded down. So `fuel.left()` units pay for up to `(fuel.left() + 1) * PER_FUEL - 1` comparisons.
                 let most = fuel.left().saturating_add(1).saturating_mul(equal::PER_FUEL) - 1;
                 let (same, compared) = Equality(mc).equal(operands.get(0), operands.get(1), most)?;

@@ -1,7 +1,7 @@
 //! Strings made of parts of others: concatenation, which copies, and substrings, which copy or share the host's bytes.
 
 use crate::units::RunWriter;
-use crate::{Host, MAX_LEN, Res, StrError, StrView, Units, info};
+use crate::{Host, Inline, MAX_LEN, Res, StrError, StrView, Units, info};
 
 /// Returns `a` followed by `b`.
 pub fn concat<H: Host>(h: &H, a: H::Str, b: H::Str) -> Res<H> {
@@ -77,9 +77,20 @@ pub fn substring_bytes<H: Host>(h: &H, string: H::Str, start: usize, end: usize)
 /// Returns the bytes of `string` from byte `start` up to, but not including, byte `end`, as a string. Both offsets are between characters.
 /// `chars` is the number of characters in the range, if the caller knows it.
 pub(crate) fn sub<H: Host>(h: &H, string: H::Str, start: usize, end: usize, chars: Option<usize>) -> Res<H> {
-    let StrView { units, chars: all } = h.view(string);
+    sub_units(h, string, h.view(string), start, end, chars)
+}
+
+/// As [`sub`], for a caller that has the text of `string` already.
+pub(crate) fn sub_units<H: Host>(h: &H, string: H::Str, view: StrView<'_>, start: usize, end: usize, chars: Option<usize>) -> Res<H> {
+    let StrView { units, chars: all } = view;
     if start == 0 && end == units.len() {
         return Ok(string);
+    }
+    // A short part is one word, which no host shares.
+    if start < end && end - start <= 8 {
+        let part = Inline::new(units.word_from(start).0, end - start);
+        h.charge(part.len() as u64)?;
+        return h.flat(part.len(), part.chars(), |mut out| out.write_words(std::iter::once(part.word())));
     }
     // In an ASCII string every byte is a character.
     let ascii = if all == units.len() {

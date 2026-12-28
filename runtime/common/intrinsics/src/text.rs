@@ -203,14 +203,16 @@ impl TextArea {
                 if trim && string::len(&strings, string) == 0 {
                     return Ok(Value::NULL);
                 }
-                let all = string::split(&strings, string, sep).collect::<Result<Vec<_>, _>>()?;
-                let last = all.len().saturating_sub(1);
+                let mut all = string::split(&strings, string, sep).peekable();
+                let mut first = true;
                 // Consecutive delimiter occurrences are treated as a single boundary when
                 // collapsing is enabled, suppressing intermediate empty strings.
-                for (i, piece) in all.into_iter().enumerate() {
-                    if !repeat || i == 0 || i == last || string::len(&strings, piece) > 0 {
+                while let Some(piece) = all.next() {
+                    let piece = piece?;
+                    if !repeat || first || all.peek().is_none() || string::len(&strings, piece) > 0 {
                         pieces.push(piece.value())?;
                     }
+                    first = false;
                 }
             }
         }

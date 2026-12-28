@@ -8,7 +8,7 @@ use crate::external::ExternalRef;
 use crate::gc::{Charge, Error, Mutation, OutOfMemory, ScratchVec, Value};
 use crate::num::{Complexes, Nums};
 use crate::pair::Pair;
-use crate::string::{self, Strings};
+use crate::string::{self, Host, Strings};
 use crate::symbol::Symbols;
 use crate::table::{Columns, Entries, Table};
 use crate::vector::AnyVector;
@@ -95,6 +95,21 @@ impl<'gc> Equality<'_, 'gc> {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Returns whether `left` and `right` are `equal?` if the value words decide that: the same value, two numbers in one word each, or two interned
+    /// strings.
+    #[inline]
+    pub fn by_word(self, left: Value<'gc>, right: Value<'gc>) -> Option<bool> {
+        if left == right {
+            return Some(true);
+        }
+        if left.as_fixnum().is_some() && right.as_fixnum().is_some() {
+            return Some(false);
+        }
+        let strings = Strings::new(self.0);
+        let (first, second) = (strings.string(left)?, strings.string(right)?);
+        strings.known(first).and(strings.known(second)).map(|_| false)
     }
 
     /// Implements Scheme `equal?` structural comparison with cycle detection and a bound on the comparisons.

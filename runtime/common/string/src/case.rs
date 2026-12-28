@@ -8,8 +8,9 @@ use std::cmp::Ordering;
 use std::char::{ToLowercase, ToUppercase};
 use std::iter::FlatMap;
 
+use crate::units::Run;
 use crate::word::{HIGH, ONES};
-use crate::{Host, Res, StrView, byte_len, chars, from_chars};
+use crate::{Host, Inline, MAX_LEN, Res, StrError, StrView, Units, byte_len};
 
 #[cfg(test)]
 #[path = "tests/case.rs"]
@@ -71,7 +72,24 @@ pub fn compare_ci<H: Host>(h: &H, a: H::Str, b: H::Str) -> Result<Ordering, H::E
         }
         return Ok(units_a.len().cmp(&units_b.len()));
     }
-    Ok(chars(h, a).flat_map(|character| Case::Fold.map(character)).cmp(chars(h, b).flat_map(|character| Case::Fold.map(character))))
+    let (a, b) = (view_a.units, view_b.units);
+    let at = same_start(a, b);
+    let (rest_a, rest_b) = (a.slice(at..a.len()), b.slice(at..b.len()));
+    Ok(rest_a.chars().flat_map(|character| Case::Fold.map(character)).cmp(rest_b.chars().flat_map(|character| Case::Fold.map(character))))
+}
+
+/// Returns an offset between characters up to which `a` and `b` are the same apart from the case of ASCII letters.
+fn same_start(a: Units<'_>, b: Units<'_>) -> usize {
+    let mut at = 0;
+    while at < a.len() && at < b.len() {
+        let size = match (a.run_at(at), b.run_at(at)) {
+            (Run::Ascii(x), Run::Ascii(y)) if x.len() == y.len() && Case::Fold.ascii(x.word()) == Case::Fold.ascii(y.word()) => x.len(),
+            (Run::Other(x, size), Run::Other(y, _)) if x == y => size,
+            _ => break,
+        };
+        at += size;
+    }
+    at
 }
 
 #[derive(Clone, Copy)]
@@ -142,8 +160,46 @@ fn map_case<H: Host>(h: &H, string: H::Str, case: Case) -> Res<H> {
         }
         return h.flat(n, n, |mut out| out.write_words(words.map(|word| case.ascii(word))));
     }
-    if chars(h, string).all(|character| case.map(character).eq([character])) {
+    let (mut bytes, mut chars, mut changed) = (0, 0, false);
+    let mut at = 0;
+    while at < units.len() {
+        match units.run_at(at) {
+            Run::Ascii(run) => {
+                changed |= case.ascii(run.word()) != run.word();
+                (bytes, chars, at) = (bytes + run.len(), chars + run.len(), at + run.len());
+            }
+            Run::Other(character, size) => {
+                let mapped = case.map(character);
+                changed |= !mapped.clone().eq([character]);
+                for character in mapped {
+                    (bytes, chars) = (bytes + character.len_utf8(), chars + 1);
+                }
+                at += size;
+            }
+        }
+    }
+    if !changed {
         return Ok(string);
     }
-    from_chars(h, chars(h, string).flat_map(move |character| case.map(character)))
+    if bytes > MAX_LEN {
+        return Err(StrError::TooLong.into());
+    }
+    h.charge(bytes as u64)?;
+    h.flat(bytes, chars, |mut out| {
+        let (mut at, mut to) = (0, 0);
+        while at < units.len() {
+            match units.run_at(at) {
+                Run::Ascii(run) => {
+                    out.write(to, Units::Inline(Inline::new(case.ascii(run.word()), run.len())));
+                    (at, to) = (at + run.len(), to + run.len());
+                }
+                Run::Other(character, size) => {
+                    for character in case.map(character) {
+                        to += out.encode(to, character);
+                    }
+                    at += size;
+                }
+            }
+        }
+    })
 }

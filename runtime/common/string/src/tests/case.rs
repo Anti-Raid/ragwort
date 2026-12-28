@@ -100,3 +100,31 @@ fn caseless_comparison_orders_by_the_folds() {
     assert_eq!(compare_ci(&h, a, b), Ok(Ordering::Less));
     assert_eq!(compare_ci(&h, from_str(&h, "B").unwrap(), from_str(&h, "a").unwrap()), Ok(Ordering::Greater));
 }
+
+#[test]
+fn comparing_without_case_is_comparing_the_folded_texts() {
+    let h = TestHost::with_capacity(1 << 20);
+    let mut rng = Rng(31);
+    let pool = ['a', 'A', 'b', 'B', 'z', 'Z', '[', ' ', 'ß', 'ẞ', 'é', 'É', 'ı', 'I', 'i', '😀', 'ﬁ'];
+    for _ in 0..3000 {
+        let start: Vec<char> = (0..rng.below(20)).map(|_| pool[rng.below(pool.len())]).collect();
+        let mut texts = [start.clone(), start];
+        for text in &mut texts {
+            for character in text.iter_mut() {
+                // The same letter in the other case, at some places.
+                if character.is_ascii_alphabetic() && rng.below(2) == 0 {
+                    *character = char::from(*character as u8 ^ 0x20);
+                }
+            }
+            for _ in 0..rng.below(4) {
+                text.push(pool[rng.below(pool.len())]);
+            }
+        }
+        for a in shapes(&h, &texts[0]) {
+            for b in shapes(&h, &texts[1]) {
+                let folded = (text_of(&h, foldcase(&h, a).unwrap()), text_of(&h, foldcase(&h, b).unwrap()));
+                assert_eq!(compare_ci(&h, a, b), Ok(folded.0.cmp(&folded.1)), "{texts:?}");
+            }
+        }
+    }
+}

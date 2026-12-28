@@ -136,6 +136,8 @@ Cold or bulky code paths are factored into shared Wasm helper functions emitted 
 | **Type test** | `table-of-type?` | `table`, `type` (returns `BROKEN` -> intrinsic) |
 | **Variant number** | `variant-index` with a constant enum | `table`, `enum` (returns `BROKEN` -> intrinsic) |
 | **Table / string length** | `table-length` or `string-length` | `table` or `string` (returns `BROKEN` -> intrinsic) |
+| **Same value** | `equal?` or `eqv?` | two values (returns `BROKEN` -> intrinsic) |
+| **Same string** | `string=?` | two strings (returns `BROKEN` -> intrinsic) |
 | **Character** | `string-ref` (by index or cursor) | `string`, `index_or_cursor` (returns `BROKEN` -> intrinsic) |
 | **Cursor after** | `string-cursor-after` | `cursor`, `char` (returns `BROKEN` -> intrinsic) |
 

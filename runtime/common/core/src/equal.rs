@@ -41,6 +41,12 @@ impl<'gc> Equality<'_, 'gc> {
         Ok(Shared(self.0).eqv_charged(left, right)?)
     }
 
+    /// See [`ragwort_common_types::equal::Equality::by_word`].
+    #[inline]
+    pub fn by_word(self, left: Value<'gc>, right: Value<'gc>) -> Option<bool> {
+        Shared(self.0).by_word(left, right)
+    }
+
     /// Implements Scheme `equal?` with cycle detection and bounded fuel consumption. See
     /// [`ragwort_common_types::equal::Equality::equal`]; boxes compare by content.
     ///

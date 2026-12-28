@@ -19,6 +19,7 @@ mod hash;
 mod intern;
 mod iter;
 mod parts;
+mod scan;
 mod search;
 mod units;
 mod word;

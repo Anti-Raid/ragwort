@@ -380,6 +380,12 @@ pub enum Helper {
     /// Moves a cursor past a character. Its parameters are the cursor and the character. It returns `Value::BROKEN` for other values and
     /// when the offset would overflow.
     CursorAfter,
+    /// Compares two values as `eqv?` and `equal?` do, which agree wherever this helper answers. Its parameters are the values. It returns a boolean,
+    /// or `Value::BROKEN` if the runtime has to look into the objects.
+    Same,
+    /// Compares two strings. Its parameters are the strings. It returns a boolean, or `Value::BROKEN` for other values and for a long string that
+    /// is not interned.
+    SameString,
 }
 
 /// An operation of [`Helper::Float`].
@@ -412,7 +418,7 @@ impl Helper {
             Helper::WriteBarrier | Helper::TableRead => 3,
             Helper::TableWrite => 4,
             Helper::Hinted(_, values) => values,
-            Helper::Float(_) | Helper::TableOfType | Helper::VariantIndex | Helper::StringRef | Helper::CursorAfter => 2,
+            Helper::Float(_) | Helper::TableOfType | Helper::VariantIndex | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
             Helper::KeyedRead | Helper::KeyedWrite => 3,
             Helper::TableLength | Helper::StringLength => 1,
         }
@@ -723,6 +729,8 @@ impl FastPaths {
             Helper::StringLength => paths.string_length(&mut code),
             Helper::StringRef => paths.string_ref(&mut code, cell, wide),
             Helper::CursorAfter => paths.cursor_after(&mut code, wide),
+            Helper::Same => paths.same(&mut code),
+            Helper::SameString => paths.same_string(&mut code),
         }
         code.end();
         function
@@ -1137,6 +1145,38 @@ impl FastPaths {
         code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).i64_eqz().br_if(0);
         code.local_get(holder).i64_load(self.memarg(0)).i64_const(i64::from(HEADER_BITS_SHIFT)).i64_shr_u();
         code.i64_const(HEADER_BITS_MASK as i64).i64_and().i64_const(1).i64_shl().return_();
+        code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Emits the body of [`Helper::Same`].
+    fn same(&self, code: &mut InstructionSink<'_>) {
+        let (first, second) = (0, 1);
+        code.local_get(first).local_get(second).i64_eq().if_(BlockType::Empty).i64_const(TRUE).return_().end();
+        // A value that is neither an object nor a flonum equals only itself. So does a symbol. All NaNs are equal, in several words.
+        for value in [first, second] {
+            code.local_get(value).i64_const(TAG_MASK as i64).i64_and().i64_const(OBJECT_TAG as i64).i64_ne();
+            code.local_get(value).i64_const(FLONUM_MASK as i64).i64_and().i64_const(FLONUM_MASK as i64).i64_ne().i32_and();
+            self.is_object(code, value, SYMBOL);
+            code.i32_or().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end();
+        }
+        // Strings of this type are interned, so two of them have different characters.
+        self.is_object(code, first, FLAT_STRING);
+        self.is_object(code, second, FLAT_STRING);
+        code.i32_and().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end();
+        code.i64_const(BROKEN as i64);
+    }
+
+    /// Emits the body of [`Helper::SameString`].
+    fn same_string(&self, code: &mut InstructionSink<'_>) {
+        let (first, second) = (0, 1);
+        code.block(BlockType::Empty);
+        for value in [first, second] {
+            self.is_object(code, value, FLAT_STRING);
+            code.local_get(value).i64_const(TAG_MASK as i64).i64_and().i64_const(INLINE_STRING_TAG as i64).i64_eq();
+            code.i32_or().i32_eqz().br_if(0);
+        }
+        // Strings of both forms are interned, so the same characters are the same word.
+        code.i64_const(TRUE).i64_const(FALSE as i64).local_get(first).local_get(second).i64_eq().select().return_();
         code.end().i64_const(BROKEN as i64);
     }
 

@@ -1708,3 +1708,36 @@ fn a_case_compares_its_keys_as_eqv_does() {
     ]);
     assert_eq!(results, ["(big none third flonum none symbol none keyword none none none)"]);
 }
+
+/// Compiled code answers most comparisons without the runtime. Each value is compared with each other one, and what is the same is known from
+/// how the values are grouped.
+#[test]
+fn values_compare_alike_with_and_without_the_runtime() {
+    // The values of a group are `equal?`, and no value of another group is.
+    let groups = "(define big (expt 10 30)) (define long (make-string 600 #\\a)) (define zero (- 1.0 1.0))
+         (define groups (list
+           (list 5 (+ 2 3)) (list -5) (list 5.0 (/ 10.0 2)) (list big (* big 1)) (list (/ 1 3) (/ 2 6)) (list 0.0) (list -0.0)
+           (list (/ zero zero) (- (/ zero zero)) (string->number \"+nan.0\") (sqrt (/ zero zero)))
+           (list #t) (list #f) (list #nil) (list #none) (list '()) (list #\\a) (list 'one (string->symbol \"one\")) (list 'two) (list '#:one)
+           (list \"\" (string-append)) (list \"short\" (string-append \"sh\" \"ort\")) (list \"one\") (list \"a longer text\" (string-append \"a longer\" \" text\"))
+           (list \"a longer tex_\") (list \"été\" (string-append \"ét\" \"é\"))
+           (list long  (string-append long \"\") (make-string 600 #\\a) (string-append (make-string 599 #\\a) \"a\")) (list (string-append (make-string 599 #\\a) \"b\"))
+           (list (make-string 500 #\\a) (substring long 0 500) (substring (string-append \"b\" long) 1 501)) (list (make-string 100 #\\a) (substring (make-string 150 #\\a) 7 107))
+           (list (list 1 \"two\")  (list 1 (string-append \"t\" \"wo\"))) (list (vector 1 2)  (vector 1 2)) (list (make-table)) (list car)))";
+    let results = each_on_both(&[
+        &format!("{groups}
+         (define wrong '())
+         (define (check first second same)
+           (if (eq? (equal? first second) same) #t (set! wrong (cons (list 'equal? first second) wrong)))
+           (if (and (eqv? first second) (not same)) (set! wrong (cons (list 'eqv? first second) wrong)) #t)
+           (if (and same (number? first) (not (eqv? first second))) (set! wrong (cons (list 'eqv? first second) wrong)) #t)
+           (if (and (string? first) (string? second) (not (eq? (string=? first second) same))) (set! wrong (cons (list 'string=? first second) wrong)) #t))
+         (for-each (lambda (group) (for-each (lambda (other)
+             (for-each (lambda (first) (for-each (lambda (second) (check first second (eq? group other))) other)) group)) groups)) groups)
+         wrong"),
+        "(define (kind name) (case name ((\"ban\" \"unban\") 1) ((\"a longer command name\") 2) ((\"kick\") 3) (else 4)))
+         (map kind (list \"ban\" (string-append \"un\" \"ban\") (string-append \"a longer \" \"command name\") \"kick\" \"kicks\" 'ban 5 (make-string 600 #\\k)))",
+        "(define (same a b) (string=? a b)) (list (guard (e (#t (error-object-kind e))) (same 'a \"a\")) (guard (e (#t (error-object-kind e))) (same \"a\" 1)) (guard (e (#t (error-object-kind e))) (same 1 1)))",
+    ]);
+    assert_eq!(results, ["()", "(1 1 2 3 4 4 4 4)", "(wrong-type wrong-type wrong-type)"]);
+}

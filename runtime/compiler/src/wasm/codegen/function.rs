@@ -14,7 +14,6 @@ use ragwort_common_core::Fault;
 use crate::front::{MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_common_types::layout::{INLINE_STRING_TAG, TAG_MASK};
 use ragwort_common_types::table::Shape;
 use ragwort_wasm_inline::{FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
@@ -1088,7 +1087,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 for (key, target) in values.iter().zip(targets) {
                     let depth = position(&distinct, self.flow.entry_node[target.0 as usize]);
                     let bits = key.to_bits();
-                    if !is_object(bits) && bits & TAG_MASK != INLINE_STRING_TAG {
+                    // Such a value equals only itself, short strings included.
+                    if !is_object(bits) {
                         code.local_get(value).i64_const(bits as i64).i64_eq().br_if(depth);
                         continue;
                     }
@@ -1109,8 +1109,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     } else {
                         Intrinsic::Eqv
                     };
-                    self.intrinsic_call(code, op, &[value, self.wide]);
-                    code.local_set(self.wide);
+                    if Kind::of_in(*key, &KINDS) == Kind::String {
+                        code.local_get(value).local_get(self.wide).i64_eq().br_if(depth);
+                        // Another string of the arena has other characters. Only a string outside of it is left to compare.
+                        self.convention.paths.is_object(code, value, ragwort_wasm_layout::EXTERN_STRING);
+                        code.if_(BlockType::Empty);
+                        self.slow_call(code, op, &[value, self.wide]);
+                        code.local_set(self.wide).else_().i64_const(Value::FALSE.to_bits() as i64).local_set(self.wide).end();
+                    } else {
+                        self.intrinsic_call(code, op, &[value, self.wide]);
+                        code.local_set(self.wide);
+                    }
                     self.raise_on_error(code, self.wide);
                     code.local_get(self.wide).i64_const(Value::FALSE.to_bits() as i64).i64_ne().br_if(depth);
                 }
@@ -1604,6 +1613,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::StringRef => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StringRef, &locals, into),
                 Intrinsic::StringCursorAfter => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::CursorAfter, &locals, into),
                 Intrinsic::StringCursorEq => return self.cursor_eq(code, intrinsic, first, second, into),
+                Intrinsic::Equal | Intrinsic::Eqv => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::Same, &locals, into),
+                Intrinsic::StringEq => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::SameString, &locals, into),
                 Intrinsic::Cons => {
                     self.convention.paths.cons(code, first, second, &self.keep, self.helper(Helper::kept(Import::Cons, self.keep.len())));
                     code.local_set(into);
