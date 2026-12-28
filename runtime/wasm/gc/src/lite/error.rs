@@ -35,7 +35,7 @@ impl<'gc> Machine<'_, 'gc> {
                         if guard.takes_trace {
                             self.stacks.raise_trace = raise.trace.to_bits();
                         }
-                        frame.set(guard.caught, raised);
+                        self.slots[base + guard.caught as usize].set(raised.to_bits());
                         return Ok(Next::Run(frame, guard.handler as usize));
                     }
                 }

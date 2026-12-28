@@ -113,6 +113,8 @@ enum Pending {
 struct State {
     /// The first register of the running frame.
     base: usize,
+    /// How far the window is above it.
+    shift: usize,
     /// The next operation.
     pc: usize,
     /// The slot after the open values, or 0 if there are none.
@@ -298,7 +300,7 @@ impl Stacks {
             Start::Close => Pending::Close,
         };
         let origin = Origin { home: self.current, entry: first, winders: self.winders(mc) };
-        Ok((origin, State { base: first + 2, pc: 0, open_end: 0, pending: Some(pending), in_host_call: false }))
+        Ok((origin, State { base: first + 2, shift: 0, pc: 0, open_end: 0, pending: Some(pending), in_host_call: false }))
     }
 }
 
@@ -307,7 +309,9 @@ impl Stacks {
 struct Frame<'gc> {
     /// The slot of its first register.
     base: usize,
-    /// The segment from its first register on.
+    /// The slot of the first register of the window.
+    window: usize,
+    /// The segment from the first register of the window on.
     registers: &'gc [Cell<u64>],
     ops: &'gc [u32],
     body: &'gc LiteBody,
@@ -345,6 +349,8 @@ impl<'gc> Raise<'gc> {
 struct Stopped {
     /// The first register of the running frame.
     base: usize,
+    /// How far the window is above it.
+    shift: usize,
     /// The operation after the one that stopped.
     pc: usize,
 }
@@ -413,14 +419,14 @@ impl<'m, 'gc> Machine<'m, 'gc> {
             }
             Some(pending) => Next::Pending(state.base, pending),
             None => match self.frame(state.base) {
-                Ok(frame) => Next::Run(frame, state.pc),
+                Ok(frame) => Next::Run(self.shifted(frame, state.shift), state.pc),
                 Err(status) => return Exit::Fatal(status),
             },
         };
         loop {
             next = match next {
                 Next::Run(frame, pc) => {
-                    let mut stopped = Stopped { base: frame.base, pc };
+                    let mut stopped = Stopped { base: frame.base, shift: frame.window - frame.base, pc };
                     let Err(stop) = self.operations(frame, pc, &mut stopped);
                     match stop {
                         Stop::Raise(raised) => Next::Raise(Raise::new(stopped.base, Some(stopped.pc - 1), raised)),
@@ -433,7 +439,7 @@ impl<'m, 'gc> Machine<'m, 'gc> {
                             if matches!(exit, Exit::Full | Exit::Due) {
                                 stopped.pc -= 1;
                             }
-                            (state.base, state.pc) = (stopped.base, stopped.pc);
+                            (state.base, state.shift, state.pc) = (stopped.base, stopped.shift, stopped.pc);
                             if let Exit::Host(call) = exit {
                                 self.stacks.set_used(call.first + call.count);
                                 return exit;

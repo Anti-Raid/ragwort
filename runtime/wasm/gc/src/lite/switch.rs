@@ -610,7 +610,7 @@ impl<'gc> Machine<'_, 'gc> {
         let (Some(Op::HostCall { base, want, .. }) | Some(Op::HostCallTop { base, want })) = Op::unpack(frame.ops[state.pc - 2]) else {
             return Err(Exit::Fatal(ERR_INVALID_ARG));
         };
-        let first = frame.slot(base) + 2;
+        let first = self.shifted(frame, state.shift).slot(base) + 2;
         if status == HOST_VALUE {
             let to = first - 2;
             self.slots[to].set(self.slots.get(first).ok_or(Exit::Fatal(ERR_INVALID_ARG))?.get());

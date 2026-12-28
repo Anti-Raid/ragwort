@@ -49,6 +49,12 @@ impl<'gc> Machine<'_, 'gc> {
             stopped.pc = pc;
             match op {
                 Op::Move { to, from } => frame.set(to, frame.get(from)),
+                Op::Shift { first } => {
+                    stopped.shift = first as usize;
+                    frame = self.shifted(frame, stopped.shift);
+                }
+                Op::LoadFar { to, from } => frame.set(to, Value::from_bits(self.slots[frame.base + from as usize].get())),
+                Op::StoreFar { from, to } => self.slots[frame.base + to as usize].set(frame.get(from).to_bits()),
                 Op::Constant { to, index } => frame.set(to, frame.code.items(mc).get(index as usize)),
                 Op::Small { to, value } => frame.set(to, small(value)),
                 Op::Upvalue { to, index } => frame.set(to, frame.closure.items(mc).get(index as usize)),
@@ -127,17 +133,20 @@ impl<'gc> Machine<'_, 'gc> {
                         self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
                         (frame, pc) = (called, entry);
                         stopped.base = frame.base;
+                        stopped.shift = 0;
                         continue;
                     }
                     let entered = self.enter(at, count as usize)?;
                     self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
                     (frame, pc) = entered;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::TailCall { base, count } => {
                     self.tick()?;
                     (frame, pc) = self.enter_tail(frame.base, frame.slot(base), count as usize)?;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::CallTop { base, want: _ } => {
                     self.tick()?;
@@ -147,6 +156,7 @@ impl<'gc> Machine<'_, 'gc> {
                     self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
                     (frame, pc) = entered;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::TailCallTop { base } => {
                     self.tick()?;
@@ -155,30 +165,37 @@ impl<'gc> Machine<'_, 'gc> {
                     self.open_end = 0;
                     (frame, pc) = entered;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::Return { from } => {
                     if let Some((caller, next)) = self.return_one(&frame, from) {
                         (frame, pc) = (caller, next);
                         stopped.base = frame.base;
+                        stopped.shift = 0;
                         continue;
                     }
                     (frame, pc) = self.returned(frame.base, frame.slot(from), 1)?;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::ReturnValues { base, count } => {
                     (frame, pc) = self.returned(frame.base, frame.slot(base), count as usize)?;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::ReturnTop { base } => {
                     let from = frame.slot(base);
                     (frame, pc) = self.returned(frame.base, from, self.open_end - from)?;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::Spread { at } => {
                     self.spread(frame.slot(at))?;
                     // The segment may be a new one.
                     frame = self.frame(frame.base).map_err(Stop::status)?;
+                    stopped.shift = 0;
                 }
+                Op::Open { end } => self.open_end = frame.base + end as usize,
                 Op::List { base } => {
                     let open = &self.slots[frame.slot(base)..self.open_end];
                     mc.spend_work(open.len() as u64)?;
@@ -208,6 +225,7 @@ impl<'gc> Machine<'_, 'gc> {
                     let next = self.switch(op, at)?;
                     (frame, pc) = self.go_on(next)?;
                     stopped.base = frame.base;
+                    stopped.shift = 0;
                 }
                 Op::Finally { co, finalizer } => {
                     if let Some(fault) = self.stacks.attach_finalizer(mc, frame.get(co), frame.get(finalizer)).map_err(Stop::status)? {
@@ -435,7 +453,7 @@ impl<'gc> Machine<'_, 'gc> {
         let items = made.items(mc);
         for (index, &word) in frame.ops[pc..pc + count].iter().enumerate() {
             let value = match Op::unpack(word) {
-                Some(Op::CaptureLocal { from }) => frame.get(from),
+                Some(Op::CaptureLocal { from }) => Value::from_bits(self.slots[frame.base + from as usize].get()),
                 Some(Op::CaptureUpvalue { index }) => frame.closure.items(mc).get(index as usize),
                 Some(Op::CaptureSelf) => Value::object(mc, frame.closure),
                 _ => return Err(malformed),

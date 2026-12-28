@@ -188,7 +188,8 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         }
         let handler = self.at()?;
         self.pinned = handler;
-        let caught = self.register(caught)?;
+        self.shown = 0;
+        let caught = self.count(caught)?;
         self.handled = self.guards.len();
         let mut start = guard.start;
         for (from, to) in guard.holes.into_iter().chain([(end, end)]) {
@@ -206,7 +207,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         let mut labels = Vec::with_capacity(l4[codes].len());
         for code in &l4[codes] {
             for &param in &l4[code.params] {
-                self.register(next)?;
+                self.count(next)?;
                 self.form.registers.insert(param, next);
                 next += 1;
             }

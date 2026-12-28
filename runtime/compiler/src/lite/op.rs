@@ -1,4 +1,11 @@
-//! The operations of the lite tier. A function runs in a frame of up to 256 registers. An operation takes 32 bits.
+//! The operations of the lite tier. A function runs in a frame of registers. An operation takes 32 bits.
+//!
+//! # Registers
+//!
+//! An operation names a register with 8 bits. The number counts from the first register of the **window**, which is the first one of the
+//! frame when a function starts. [`Op::Shift`] moves the window. An operation that another function can run in, such as a call, leaves
+//! it at the first register of the frame again, and so does a jump to the handler of a guard. A field of 16 bits that names a register
+//! counts from the first one of the frame, wherever the window is.
 //!
 //! # Calls
 //!
@@ -9,7 +16,8 @@
 //!
 //! Some operations leave a number of values that is known only when they run: a call with [`WANT_ALL`], and [`Op::Spread`]. These
 //! **open values** end at a slot that the loop remembers. The next operation takes them. Its name ends in `Top`, or it is
-//! [`Op::List`] or [`Op::Expect`].
+//! [`Op::List`] or [`Op::Expect`]. Only a [`Op::Shift`] can come between. [`Op::Open`] makes open values of registers, for an operation
+//! that takes more values than 8 bits can count.
 //!
 //! # Coroutines and host functions
 //!
@@ -42,6 +50,12 @@ pub fn takes(want: u8, count: usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Packed)]
 pub enum Op {
     Move { to: u8, from: u8 },
+    /// Moves the window: the registers that the next operations name count from register `first` of the frame.
+    Shift { first: u16 },
+    /// Moves a value from any register of the frame.
+    LoadFar { to: u8, from: u16 },
+    /// Moves a value to any register of the frame.
+    StoreFar { from: u8, to: u16 },
     /// Loads item `index` of the form's constants.
     Constant { to: u8, index: u16 },
     /// Loads a fixnum.
@@ -111,6 +125,8 @@ pub enum Op {
     ReturnTop { base: u8 },
     /// Puts the items of the list in `at` there as open values.
     Spread { at: u8 },
+    /// Makes the values before register `end` of the frame open values.
+    Open { end: u16 },
     /// Makes a list of the open values from `base` up, in `base`.
     List { base: u8 },
     /// Fails if there is not exactly one open value from `base` up.
@@ -194,7 +210,7 @@ pub enum Op {
 
     // Data. These belong to an operation before them, which reads them. The loop never runs one.
     /// A capture of a `Fill`: the value of a register, of an upvalue of the running closure, or that closure.
-    CaptureLocal { from: u8 },
+    CaptureLocal { from: u16 },
     CaptureUpvalue { index: u16 },
     CaptureSelf,
     /// The number of the intrinsic, the host function or the constant of the operation before it.
@@ -204,11 +220,52 @@ pub enum Op {
 }
 
 impl Op {
+    /// Returns whether the operation names a register that counts from the window.
+    pub fn uses_window(self) -> bool {
+        !matches!(
+            self,
+            Op::Shift { .. }
+                | Op::Open { .. }
+                | Op::Jump { .. }
+                | Op::Loop { .. }
+                | Op::Fault { .. }
+                | Op::CaptureLocal { .. }
+                | Op::CaptureUpvalue { .. }
+                | Op::CaptureSelf
+                | Op::Number { .. }
+                | Op::Site { .. }
+        )
+    }
+
+    /// Returns whether the window is at the first register of the frame after the operation.
+    pub fn resets_window(self) -> bool {
+        matches!(
+            self,
+            Op::Call { .. }
+                | Op::CallTop { .. }
+                | Op::Spread { .. }
+                | Op::Resume { .. }
+                | Op::ResumeTop { .. }
+                | Op::Yield { .. }
+                | Op::YieldTop { .. }
+                | Op::ResumeError { .. }
+                | Op::Close { .. }
+                | Op::DebugInfo { .. }
+                | Op::DebugTraceback { .. }
+                | Op::HostCall { .. }
+                | Op::HostCallTop { .. }
+        )
+    }
+
     /// Returns whether the operation can raise or be in progress during a call, so that an error report can ask for its source site.
     pub fn needs_site(self) -> bool {
         !matches!(
             self,
             Op::Move { .. }
+                | Op::Shift { .. }
+                | Op::LoadFar { .. }
+                | Op::StoreFar { .. }
+                | Op::Open { .. }
                 | Op::Constant { .. }
                 | Op::Small { .. }
                 | Op::Upvalue { .. }

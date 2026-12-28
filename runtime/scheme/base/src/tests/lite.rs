@@ -583,7 +583,7 @@ fn small_constants_are_added_and_subtracted_as_written() {
     assert!(results[1].contains("(a 1)"), "{results:?}");
 }
 
-/// A frame has 256 registers. Statements need none of their own, and what one leaves behind is not kept.
+/// Statements need no registers of their own, and what one leaves behind is not kept.
 #[test]
 fn a_body_can_have_any_number_of_statements() {
     let calls = "(note 1) ".repeat(1000);
@@ -593,6 +593,263 @@ fn a_body_can_have_any_number_of_statements() {
         &format!("(define big (expt 2 4194304)) (define sum 0) (define (f) {sums} (> sum big)) (f)"),
     ]);
     assert_eq!(results, ["1000", "#t"]);
+}
+
+/// Returns the bindings `(v0 (step 0)) (v1 (step 1)) ...` of a `let`, `count` of them.
+fn wide_bindings(count: usize) -> String {
+    let mut bindings = String::new();
+    for index in 0..count {
+        bindings.push_str(&format!("(v{index} (step {index})) "));
+    }
+    bindings
+}
+
+/// Returns `v0 v1 ...`, `count` names.
+fn wide_names(count: usize) -> String {
+    let mut names = String::new();
+    for index in 0..count {
+        names.push_str(&format!("v{index} "));
+    }
+    names
+}
+
+/// Returns the program that runs `body` in a function that has `count` variables, and gives its value with the sum of all variables. `step`
+/// is a procedure that the compiler knows nothing about.
+fn wide_program(count: usize, body: &str) -> String {
+    let (bindings, names) = (wide_bindings(count), wide_names(count));
+    format!(
+        "(define step #f) (set! step (lambda (n) (+ n 1)))
+         (define (wide a b) (let ({bindings}) (let ((result {body})) (list result a b (+ {names})))))
+         (wide 'first 'second)"
+    )
+}
+
+/// Checks that each of `bodies` gives in a function of `count` variables what it gives on the full tier in one of 10, and returns that. A body
+/// uses only the first six and the last four variables, which it calls `w6` to `w9`.
+fn in_a_wide_function(count: usize, bodies: &[&str]) -> Vec<String> {
+    let mut on_lite = lite_arena(1 << 25);
+    let mut results = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        let mut wide = body.to_string();
+        let mut few = body.to_string();
+        for last in 6..10 {
+            wide = wide.replace(&format!("w{last}"), &format!("v{}", count - 10 + last));
+            few = few.replace(&format!("w{last}"), &format!("v{last}"));
+        }
+        // The numbers of the variables differ, so each body gives them back relative to the last one.
+        let near = written(&mut on_lite, &format!("few{index}"), &wide_program(10, &few), &LITE);
+        let far = written(&mut on_lite, &format!("wide{index}"), &wide_program(count, &wide), &LITE);
+        let (near, far) = (near.strip_suffix(" first second 55)"), far.strip_suffix(&format!(" first second {})", count * (count + 1) / 2)));
+        assert!(near.is_some() && far.is_some(), "{body}: {near:?} {far:?}");
+        assert_eq!(near, far, "{body}");
+        results.push(far.unwrap_or_default().to_string());
+    }
+    results
+}
+
+/// The variables are on both sides of each place where the window has to move.
+#[test]
+fn a_function_can_have_any_number_of_variables() {
+    for count in [230, 235, 238, 239, 240, 241, 245, 250, 255, 256, 257, 260, 320, 600, 2000] {
+        let results = in_a_wide_function(count, &[
+            "(list v0 (- w9 w8) (< v0 w9) (if (eq? v0 w9) 'same v1))",
+            "(let loop ((n 0) (sum v0)) (if (= n v5) sum (loop (+ n 1) (+ sum (- w9 w7)))))",
+        ]);
+        assert_eq!(results, ["((1 1 #t 2)", "(13"], "{count}");
+    }
+}
+
+#[test]
+fn everything_works_past_the_first_registers() {
+    let bodies = [
+        // Closures capture variables that are far apart, one of them assigned.
+        "(let ((get (lambda () (list v0 v5 (- w9 w8) a))) (put (lambda (x) (set! v3 x)))) (put 5) (let ((got (list (get) v3))) (put 4) got))",
+        "(letrec ((even (lambda (n) (if (= n 0) v0 (odd (- n 1))))) (odd (lambda (n) (if (= n 0) (- w9 w7) (even (- n 1)))))) (list (even 5) (even 6)))",
+        // Variables on either side are assigned, in a loop too.
+        "(let ((before v1) (last w9)) (set! v1 (step last)) (set! w9 (step v1)) (let ((got (list (- v1 last) (- w9 last)))) (set! v1 before) (set! w9 last) got))",
+        "(let loop ((a v0) (b w9) (n 0)) (if (< n 5) (loop b a (+ n 1)) (list (- a w9) b n)))",
+        // A raise goes to a handler in the frame, from the function and from one that it calls.
+        "(guard (e (#t (list e v0 (- w9 w6)))) (raise (list v1 (- w8 w9))))",
+        "(let ((fail (lambda (x) (car x)))) (guard (e ((error-object? e) (list (error-object-kind e) v2 (- w9 w7)))) (+ 1 (fail v5))))",
+        "(guard (e ((symbol? e) (list 'outer e v4))) (guard (e ((string? e) 'inner)) (raise 'other)))",
+        "(list (guard (e (#t (- e w9))) (- (step w9) w9)) (guard (e (#t (- e w9))) (raise w8)))",
+        // Several values, and a coroutine.
+        "(let-values (((x y) (values v0 (- w9 w8))) ((z) (step v5)) (rest (values v1 v2 v3))) (list x y z rest))",
+        "(call-with-values (lambda () (values v0 (- w9 w8) (step 1))) list)",
+        "(let ((co (make-coroutine (lambda (x) (let ((y (co/yield (+ x (- w9 w8))))) (co/yield v0 y) v5)))))
+           (let* ((x (co/resume co 1)) (y (call-with-values (lambda () (co/resume co 2)) list))) (list x y (co/resume co) (co/status co))))",
+        // Branches of each kind.
+        "(map (lambda (x) (case x ((1 2 3) v0) ((a b) (- w9 w8)) ((\"s\") 's) (else v5))) (list 1 'b 9 2))",
+        "(let ((x (step v0))) (case x ((1) 'one) ((2) (if (> w9 v0) (list (- w9 w8) x) v0)) (else 'none)))",
+        "(let ((x (or (and (null? v0) v1) (and (pair? v2) v3) (- w9 w8))) (y (cond ((assv v0 '((1 . one))) => cdr) (else v0)))) (list x y))",
+        // The result of a branch stays where its call left it, so only the jump moves the window back.
+        "(list v0 (if (> w9 v0) (step v1) (step v2)) (if (null? v0) (step v3) (step v4)) (- w9 w8) (if (pair? v0) 1 (step v5)))",
+        // Data.
+        "(let ((v (vector v0 (- w9 w8) 3)) (t {'x v5})) (vector-set! v 2 (- w8 w6)) (table-set! t 'y v4)
+           (list v t.x (table-ref t 'y #f) (table-ref t 'z v0) (vector-ref v 1) (vector-length v)))",
+        "(apply step (list v4))",
+        "(list (apply + v0 (- w9 w8) (list v1 v2)) (apply values (list v3)))",
+        "(let ((get (lambda all all))) (list (get) (get v5) (apply get v0 (get v1 v3))))",
+        "(string-append (number->string v5) \"-\" (number->string (- w9 w8)))",
+        "(begin (step w9) (vector-for-each step (vector w9)) (list (debug/info 0 \"n\") v0))",
+    ];
+    for count in [250, 400] {
+        let results = in_a_wide_function(count, &bodies);
+        assert_eq!(results[0], "(((1 6 1 first) 5)");
+        assert_eq!(results[4], "(((2 -1) 1 3)");
+    }
+    for body in bodies {
+        let mut body = body.to_string();
+        for last in 6..10 {
+            body = body.replace(&format!("w{last}"), &format!("v{last}"));
+        }
+        each_on_both(&[&wide_program(10, &body)]);
+    }
+}
+
+/// The tables come after the other variables, so the tests of their types read far registers, and so does a `match` that jumps by the variant.
+#[test]
+fn types_of_tables_work_past_the_first_registers() {
+    let body = "(let ((p (keep (point v0 v1))) (c (keep (Shape:Rect v1 v2))) (d (keep Shape:Empty)) (kind (keep Shape:Rect-type)))
+        (set! p.y v5)
+        (list (point? p) (point? c) (Shape? c) (Shape? p) (variant-index c Shape) (table-of-type? c kind) (table-of-type? d kind) p.x p.y (name c) (name d)
+              (match c [(Shape:Circle r) r] [(Shape:Rect w h) (list w h)] [(Shape:Dot a) a] [Shape:Empty 'empty])
+              (match d [(Shape:Circle r) r] [(Shape:Rect w h) (list w h)] [(Shape:Dot a) a] [Shape:Empty 'empty])
+              (- p.y v0)))";
+    for count in [10, 250, 257, 400] {
+        let text = format!(
+            "(struct point (x (y #:mutable))) (enum Shape (Circle r) (Rect w h) (Dot a) Empty)
+             (define keep #f) (set! keep (lambda (x) x))
+             (define (name s) (match s [(Shape:Circle _) 'circle] [(Shape:Rect _ _) 'rect] [(Shape:Dot _) 'dot] [Shape:Empty 'none]))
+             {}", wide_program(count, body)
+        );
+        let sum = count * (count + 1) / 2;
+        assert_eq!(each_on_both(&[&text]), [format!("((#t #f #t #f 1 #t #f 1 6 rect none (2 3) empty 5) first second {sum})")], "{count}");
+    }
+}
+
+/// The loop's own variables come before those of its body, so they are far away when the next round sets them.
+#[test]
+fn the_body_of_a_loop_can_have_any_number_of_variables() {
+    let mut repl = lite_arena(1 << 25);
+    for count in [10, 250, 257, 400, 2000] {
+        let (mut bindings, names) = (String::new(), wide_names(count));
+        for index in 0..count {
+            bindings.push_str(&format!("(v{index} (step (+ n {index}))) "));
+        }
+        let program = format!(
+            "(define step #f) (set! step (lambda (n) (+ n 1)))
+             (define (rounds end)
+               (let loop ((n 0) (sum 0) (before 'none))
+                 (if (= n end) (list n sum before) (let ({bindings}) (loop (+ n 1) (+ sum n {names}) n)))))
+             (rounds 3)"
+        );
+        // Variable `v` of round `n` is `n + v + 1`.
+        let sum = 6 * count + 3 * count * (count - 1) / 2 + 3;
+        assert_eq!(written(&mut repl, &format!("main{count}"), &program, &LITE), format!("(3 {sum} 2)"), "{count}");
+    }
+}
+
+/// A call counts its arguments with 8 bits. Any more of them are open values.
+#[test]
+fn a_call_can_have_any_number_of_arguments() {
+    for count in [249, 250, 251, 255, 256, 257, 400, 2000] {
+        let (names, last) = (wide_names(count), count - 1);
+        let mut numbers = String::new();
+        for index in 0..count {
+            numbers.push_str(&format!("(step {index}) "));
+        }
+        let programs = [
+            &format!("(all {numbers})"),
+            &format!("(define (tail x) (all {numbers})) (list (tail 1) 'end)"),
+            &format!("(define (f) (guard (e (#t e)) (all {numbers}))) (f)"),
+            &format!("(let ((v (vector {numbers}))) (list (vector-length v) (vector-ref v 0) (vector-ref v {last})))"),
+            &format!("(let ((xs (list {numbers}))) (list (length xs) (car xs)))"),
+            &format!("(call-with-values (lambda () (values {numbers})) all)"),
+            &format!("(apply all {numbers} (list (step 0) (step 1)))"),
+            &format!("(define (many {names}) (list v0 v{last} (+ {names}))) (many {numbers})"),
+            &format!("(define (many {names} . more) (list v0 v{last} more)) (many {numbers} 'a 'b)"),
+            &format!("(define (many {names}) v0) (guard (e (#t (error-object-kind e))) (many {numbers} 1))"),
+            &format!("(define co (make-coroutine all)) (list (co/resume co {numbers}) (co/status co))"),
+            &format!("(define co (make-coroutine (lambda () (co/yield {numbers}) 'end))) (list (call-with-values (lambda () (co/resume co)) all) (co/resume co))"),
+            &format!("(string-length (string-append {}))", "(number->string (step 5)) ".repeat(count)),
+        ];
+        let sum = count * (count + 1) / 2;
+        let mut repl = lite_arena(1 << 25);
+        let mut results = Vec::new();
+        for (index, program) in programs.iter().enumerate() {
+            let text = format!(
+                "(define step #f) (set! step (lambda (n) (+ n 1)))
+                 (define all #f) (set! all (lambda xs (list (length xs) (car xs) (apply + xs))))
+                 {program}"
+            );
+            results.push(written(&mut repl, &format!("main{index}"), &text, &LITE));
+        }
+        let all = format!("({count} 1 {sum})");
+        let expected = [
+            all.clone(),
+            format!("({all} end)"),
+            all.clone(),
+            format!("({count} 1 {count})"),
+            format!("({count} 1)"),
+            all.clone(),
+            format!("({} 1 {})", count + 2, sum + 3),
+            format!("(1 {count} {sum})"),
+            format!("(1 {count} (a b))"),
+            "arity".to_string(),
+            format!("({all} dead)"),
+            format!("({all} end)"),
+            count.to_string(),
+        ];
+        assert_eq!(results, expected);
+    }
+}
+
+/// Each clause starts with the window at its first register, wherever the one before it ended.
+#[test]
+fn each_clause_can_have_any_number_of_variables() {
+    let (bindings, names) = (wide_bindings(300), wide_names(300));
+    let wide = format!("(let ({bindings}) (list a (+ {names}) (step a)))");
+    let results = each_on_both(&[&format!(
+        "(define step #f) (set! step (lambda (n) (+ n 1)))
+         (define f #f) (set! f (case-lambda ((a) {wide}) ((a b) (step b)) ((a b . more) {wide})))
+         (list (f 1) (f 1 2) (f 3 4 5))"
+    ), &format!(
+        // Both clauses have so many parameters that their first operation needs the same window.
+        "(define f #f) (set! f (case-lambda (({names}) (- v299 v0)) (({names} last) (- last v0))))
+         (define (numbers n) (let loop ((n n) (all '())) (if (= n 0) all (loop (- n 1) (cons n all)))))
+         (list (apply f (numbers 300)) (apply f (numbers 301)))"
+    )]);
+    assert_eq!(results, ["((1 45150 2) 3 (3 45150 4))", "(299 300)"]);
+}
+
+/// The window is part of where a run goes on after a collection.
+#[test]
+fn a_wide_function_survives_collections() {
+    let (bindings, names) = (wide_bindings(500), wide_names(500));
+    let text = format!(
+        "(define step #f) (set! step (lambda (n) (list n)))
+         (define (wide n) (let ({bindings}) (let loop ((i 0) (kept '()))
+           (if (< i n) (loop (+ i 1) (list i v0 (vector i v499) (cons v250 v499))) (list kept (length (append {names})))))))
+         (wide 200000)"
+    );
+    let mut repl = lite_arena(8 << 20);
+    assert_eq!(written(&mut repl, "main", &text, &LITE), "((199999 (0) #(199999 (499)) ((250) 499)) 500)");
+}
+
+/// A register number has 16 bits at most. The runtime reports a form that is too large as it reports one that needs too much memory.
+#[test]
+fn a_function_with_too_many_registers_is_refused() {
+    let mut repl = lite_arena(1 << 25);
+    let implicit: Vec<&Root> = repl.prelude.iter().collect();
+    for (count, fits) in [(60_000, true), (70_000, false), (60_000, true)] {
+        let text = format!("(define (f x) (list {})) (length (f 1))", "x ".repeat(count));
+        match repl.runtime.load_source_with("main", &[("main", &text)], &repl.libraries, &implicit, LOAD_FUEL, &LITE) {
+            Ok(Outcome::Ran { last, .. }) => assert_eq!((fits, repl.runtime.print(&last, true)), (true, count.to_string())),
+            Ok(_) => panic!("{count}: neither a value nor a fault"),
+            Err(fault) => assert_eq!((fits, fault), (false, Fault::OutOfMemory), "{count}"),
+        }
+    }
 }
 
 /// An index or a value that the operation does not handle itself fails as on the full tier.

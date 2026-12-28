@@ -27,8 +27,12 @@ use crate::passes::ir::l4::{Bind, Case, Fun, Id, JoinCode, L4, Match, Node, Span
 use crate::passes::ir::{UpvalSource, VarRef};
 use crate::passes::{FromL4, Pipeline, Prim, Var};
 
-/// Registers of a frame. An operation names one with 8 bits.
-const REGISTERS: u32 = 256;
+/// Registers that an operation can name with 8 bits: those of the window.
+const WINDOW: u32 = 256;
+/// The registers above its first free one that a task can name.
+const AHEAD: u32 = 16;
+/// The fewest registers before the first free one that a new window has. The values that were made last are there.
+const BEHIND: u32 = 64;
 
 /// A constant of a function.
 pub enum Constant<'gc> {
@@ -130,11 +134,23 @@ impl Dest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Label(usize);
 
+/// Where a label is.
+struct Place {
+    /// The operation after the label, or `None` as long as it has no place.
+    at: Option<u32>,
+    /// The first register of the window there. Every jump to the label moves the window first.
+    window: u32,
+}
+
 enum Task<'id> {
     Expr { id: Id<'id>, dest: Dest, free: u32 },
     Op(Op),
     /// Emits a call that is made outside the innermost guards, as many as the number says.
     OutsideOp(Op, usize),
+    /// Spreads the list in register `at`, which can be far above the first free one.
+    Spread { at: u32 },
+    /// Makes the values before register `end` open values.
+    Open { end: u32 },
     /// Moves the value in a register to where it goes.
     Finish { from: u32, dest: Dest },
     Jump(Label),
@@ -185,6 +201,13 @@ struct Code<'e, 't, 'id, 'gc> {
     todo: Vec<Task<'id>>,
     /// The source site of each task in `todo`: that of the expression that pushed it.
     todo_sites: Vec<u32>,
+    /// The first register of the window of each task in `todo`: that of the task that pushed it. The operations of a task name their
+    /// registers when it is pushed.
+    todo_windows: Vec<u32>,
+    /// The first register of the window of the operations that are emitted now.
+    window: u32,
+    /// The first register of the window that the operations before this place leave.
+    shown: u32,
     /// The source site of the operations that are emitted now, or 0 for none.
     site: u32,
     /// See [`Function::sites`].
@@ -195,7 +218,7 @@ struct Code<'e, 't, 'id, 'gc> {
     /// The first constant of each import, by the bits of its module and slot.
     imports: HashMap<(u64, u64), u16>,
     cells: Vec<LiteCell>,
-    labels: Vec<Option<u32>>,
+    labels: Vec<Place>,
     fixups: Vec<(u32, Label)>,
     /// No jump may be removed at or before this operation, because something refers to the place after it.
     pinned: u32,
@@ -233,6 +256,9 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
             form: self,
             todo: Vec::new(),
             todo_sites: Vec::new(),
+            todo_windows: Vec::new(),
+            window: 0,
+            shown: 0,
             site: 0,
             sites: Vec::new(),
             ops: Vec::new(),
@@ -267,15 +293,14 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
                     let params = &l4[clause.params];
                     let mut free = 0;
                     for &param in params.iter().chain(&clause.rest) {
-                        code.register(free)?;
+                        code.count(free)?;
                         code.form.registers.insert(param, free);
                         free += 1;
                     }
                     code.body(clause.body, free)?;
-                    let optional: u8 = field(clause.optional as usize)?;
                     clauses.push(LiteClause {
                         required: field(params.len() - clause.optional as usize)?,
-                        optional,
+                        optional: field(clause.optional as usize)?,
                         rest: clause.rest.is_some(),
                         entry,
                     });
@@ -305,26 +330,43 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     fn body(&mut self, id: Id<'id>, free: u32) -> Result<(), CompileError> {
         self.todo.push(Task::Expr { id, dest: Dest::Tail, free });
         self.todo_sites.push(0);
-        while let (Some(task), Some(site)) = (self.todo.pop(), self.todo_sites.pop()) {
+        self.todo_windows.push(0);
+        self.shown = 0;
+        while let (Some(task), Some(site), Some(window)) = (self.todo.pop(), self.todo_sites.pop(), self.todo_windows.pop()) {
             let left = self.todo.len();
             self.site = site;
+            self.window = window;
             match task {
                 Task::Expr { id, dest, free } => {
                     self.site = self.form.l4.site(id);
+                    self.look_at(free);
                     self.expr(id, dest, free)?;
                 }
                 Task::Op(op) => self.emit(op)?,
                 Task::OutsideOp(op, guards) => self.emit_outside(op, guards)?,
+                Task::Spread { at } => {
+                    self.look_at(at);
+                    let at = self.register(at)?;
+                    self.emit(Op::Spread { at })?;
+                }
+                Task::Open { end } => {
+                    let end = field(end as usize)?;
+                    self.emit(Op::Open { end })?;
+                }
                 Task::Finish { from, dest } => self.finish(from, dest)?,
                 Task::Jump(label) => self.jump_to(label)?,
                 Task::JumpIf { test, wanted, to } => self.jump_if(test, wanted, to)?,
                 Task::Test { op, to } => self.test(op, to)?,
                 Task::Bind(label) => self.bind(label)?,
-                Task::Let { binds, at, body, dest, free } => self.bindings(binds, at, body, dest, free)?,
+                Task::Let { binds, at, body, dest, free } => {
+                    self.look_at(free);
+                    self.bindings(binds, at, body, dest, free)?;
+                }
                 Task::EndGuard { label, caught } => self.end_guard(label, caught)?,
             }
             self.todo[left..].reverse();
             self.todo_sites.resize(self.todo.len(), self.site);
+            self.todo_windows.resize(self.todo.len(), self.window);
         }
         Ok(())
     }

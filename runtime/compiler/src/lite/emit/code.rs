@@ -9,17 +9,48 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     }
 
     pub(super) fn emit(&mut self, op: Op) -> Result<(), CompileError> {
+        if op.uses_window() {
+            self.shift(self.window)?;
+        }
         if op.needs_site() && self.sites.last().map_or(0, |&(_, site)| site) != self.site {
             self.sites.push((self.at()?, self.site));
         }
         self.ops.push(op.pack());
+        if op.resets_window() {
+            self.shown = 0;
+        }
         Ok(())
+    }
+
+    /// Makes the window start at register `first`.
+    fn shift(&mut self, first: u32) -> Result<(), CompileError> {
+        if self.shown != first {
+            // The frame must reach that far, even if no operation names a register there.
+            let register = self.count(first)?;
+            self.ops.push(Op::Shift { first: register }.pack());
+            self.shown = first;
+        }
+        Ok(())
+    }
+
+    /// Chooses the window for a task whose first free register is `free`. Afterwards the window has the registers from `free - 1` up to
+    /// `free + AHEAD`.
+    pub(super) fn look_at(&mut self, free: u32) {
+        if free + AHEAD >= self.window + WINDOW || self.window != 0 && free < self.window + BEHIND {
+            // Few different windows mean few shifts.
+            self.window = free.saturating_sub(BEHIND) / BEHIND * BEHIND;
+        }
+    }
+
+    /// Returns whether an operation that is emitted now can name register `number`.
+    pub(super) fn is_near(&self, number: u32) -> bool {
+        (self.window..self.window + WINDOW).contains(&number)
     }
 
     /// Emits `op` where the innermost `guards` guards do not cover it.
     pub(super) fn emit_outside(&mut self, op: Op, guards: usize) -> Result<(), CompileError> {
-        let at = self.at()?;
         self.emit(op)?;
+        let at = self.at()? - 1;
         let inside = self.entered.len() - guards;
         for guard in &mut self.entered[inside..] {
             guard.holes.push((at, at + 1));
@@ -27,13 +58,17 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         Ok(())
     }
 
-    /// Returns the name of register `number`, and counts it as used.
-    pub(super) fn register(&mut self, number: u32) -> Result<u8, CompileError> {
+    /// Counts register `number` as used, and returns its name in a field of 16 bits.
+    pub(super) fn count(&mut self, number: u32) -> Result<u16, CompileError> {
         self.used = self.used.max(number + 1);
-        if number >= REGISTERS {
-            return Err(CompileError::TooLarge);
-        }
-        Ok(number as u8)
+        field(number as usize)
+    }
+
+    /// Returns the name of register `number`, which the window must have, and counts it as used.
+    pub(super) fn register(&mut self, number: u32) -> Result<u8, CompileError> {
+        self.count(number)?;
+        let index = number.checked_sub(self.window).ok_or(CompileError::InvalidIrFound("a register before the window"))?;
+        u8::try_from(index).map_err(|_| CompileError::InvalidIrFound("a register after the window"))
     }
 
     /// Returns the number of the constant `value`.
@@ -53,7 +88,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     }
 
     pub(super) fn label(&mut self) -> Label {
-        self.labels.push(None);
+        self.labels.push(Place { at: None, window: self.window });
         Label(self.labels.len() - 1)
     }
 
@@ -64,8 +99,9 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             self.ops.pop();
             self.fixups.pop();
         }
+        self.shift(self.labels[label.0].window)?;
         let at = self.at()?;
-        self.labels[label.0] = Some(at);
+        self.labels[label.0].at = Some(at);
         self.pinned = at;
         Ok(())
     }
@@ -73,7 +109,8 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     /// Emits a jump to `label`. If the label has its place already, the jump goes back, which is a loop.
     pub(super) fn jump_to(&mut self, label: Label) -> Result<(), CompileError> {
         let offset = I24::new(0).ok_or(CompileError::TooLarge)?;
-        let op = if self.labels[label.0].is_some() {
+        self.shift(self.labels[label.0].window)?;
+        let op = if self.labels[label.0].at.is_some() {
             Op::Loop { offset }
         } else {
             Op::Jump { offset }
@@ -82,8 +119,17 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         self.emit(op)
     }
 
+    /// Fails if the window at `label` is not the present one. A conditional jump cannot move it.
+    fn check_window(&self, label: Label) -> Result<(), CompileError> {
+        if self.labels[label.0].window != self.window {
+            return Err(CompileError::InvalidIrFound("a conditional jump to another window"));
+        }
+        Ok(())
+    }
+
     /// Emits a jump to `label` that is taken if register `test` is true, or with `wanted` false, if it is false.
     pub(super) fn jump_if(&mut self, test: u32, wanted: bool, label: Label) -> Result<(), CompileError> {
+        self.check_window(label)?;
         let test = self.register(test)?;
         if self.far {
             // The opposite test skips the far jump.
@@ -97,17 +143,19 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             self.pinned = self.at()?;
             return Ok(());
         }
-        self.fixups.push((self.at()?, label));
         let op = if wanted {
             Op::JumpIfTrue { test, offset: 0 }
         } else {
             Op::JumpIfFalse { test, offset: 0 }
         };
-        self.emit(op)
+        self.emit(op)?;
+        self.fixups.push((self.at()? - 1, label));
+        Ok(())
     }
 
     /// Emits the test `op` and the jump to `label` that it takes if it fails.
     pub(super) fn test(&mut self, op: Op, label: Label) -> Result<(), CompileError> {
+        self.check_window(label)?;
         self.emit(op)?;
         self.jump_to(label)?;
         self.pinned = self.at()?;
@@ -117,7 +165,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     /// Writes the offsets of the jumps. Returns `false` if a conditional one does not reach its target.
     pub(super) fn patch(&mut self) -> Result<bool, CompileError> {
         for &(at, label) in &self.fixups {
-            let target = self.labels[label.0].ok_or(CompileError::InvalidIrFound("a jump to a label without a place"))?;
+            let target = self.labels[label.0].at.ok_or(CompileError::InvalidIrFound("a jump to a label without a place"))?;
             let distance = i32::try_from(i64::from(target) - i64::from(at) - 1).map_err(|_| CompileError::TooLarge)?;
             let op = match Op::unpack(self.ops[at as usize]) {
                 Some(Op::Jump { .. }) => Op::Jump { offset: I24::new(distance).ok_or(CompileError::TooLarge)? },
@@ -137,11 +185,12 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         Ok(true)
     }
 
-    /// Returns the register for the value of an operation that goes to `dest`, given the first free one.
+    /// Returns the register for the value of an operation that goes to `dest`, given the first free one. [`Code::finish`] then moves
+    /// the value if `dest` is another register.
     pub(super) fn target(&mut self, dest: Dest, free: u32) -> Result<(u8, u32), CompileError> {
         let number = match dest {
-            Dest::Fresh(register) | Dest::Variable(register) => register,
-            Dest::Drop | Dest::Tail | Dest::Returned => free,
+            Dest::Fresh(register) | Dest::Variable(register) if self.is_near(register) => register,
+            _ => free,
         };
         Ok((self.register(number)?, number))
     }
@@ -155,15 +204,41 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     }
 
     pub(super) fn finish(&mut self, from: u32, dest: Dest) -> Result<(), CompileError> {
-        let source = self.register(from)?;
+        self.count(from)?;
+        let window = self.window;
         match dest {
-            Dest::Fresh(to) | Dest::Variable(to) if to != from => {
-                let to = self.register(to)?;
-                self.emit(Op::Move { to, from: source })
+            Dest::Fresh(to) | Dest::Variable(to) if to != from => self.copy(to, from)?,
+            Dest::Fresh(_) | Dest::Variable(_) | Dest::Drop => {}
+            Dest::Tail | Dest::Returned => {
+                if !self.is_near(from) {
+                    self.look_at(from);
+                }
+                let from = self.register(from)?;
+                self.emit(Op::Return { from })?;
             }
-            Dest::Fresh(_) | Dest::Variable(_) | Dest::Drop => Ok(()),
-            Dest::Tail | Dest::Returned => self.emit(Op::Return { from: source }),
         }
+        // The tasks that the caller has pushed belong to its window.
+        self.window = window;
+        Ok(())
+    }
+
+    /// Copies register `from` to register `to`. This may change the window.
+    fn copy(&mut self, to: u32, from: u32) -> Result<(), CompileError> {
+        if self.is_near(to) {
+            let near = self.register(to)?;
+            if self.is_near(from) {
+                let from = self.register(from)?;
+                return self.emit(Op::Move { to: near, from });
+            }
+            let from = self.count(from)?;
+            return self.emit(Op::LoadFar { to: near, from });
+        }
+        if !self.is_near(from) {
+            self.look_at(from);
+        }
+        let from = self.register(from)?;
+        let to = self.count(to)?;
+        self.emit(Op::StoreFar { from, to })
     }
 
     /// Puts the constant `value` where `dest` says.
@@ -188,21 +263,26 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         }
     }
 
-    /// Returns the register of `id` if it is a variable that keeps its value while `later` are evaluated.
+    /// Returns the register of `id` if it is a variable in the window that keeps its value while `later` are evaluated.
     pub(super) fn in_place(&self, id: Id<'id>, later: &[Id<'id>]) -> Result<Option<u32>, CompileError> {
         let l4 = self.form.l4;
         let Node::Ref(VarRef::Local(var)) = l4[id] else { return Ok(None) };
         if self.form.assigned.contains(&var) && !later.iter().all(|&later| matches!(l4[later], Node::Quote(_) | Node::Ref(_))) {
             return Ok(None);
         }
-        self.variable(var).map(Some)
+        let register = self.variable(var)?;
+        if !self.is_near(register) {
+            return Ok(None);
+        }
+        Ok(Some(register))
     }
 
     pub(super) fn variable(&self, var: Var) -> Result<u32, CompileError> {
         self.form.registers.get(&var).copied().ok_or(CompileError::Unbound(var))
     }
 
-    /// Returns the registers that hold the values of `args`, and pushes the tasks that put them there. Variables stay where they are.
+    /// Returns the registers that hold the values of `args`, and pushes the tasks that put them there. Variables in the window stay where
+    /// they are.
     pub(super) fn operands(&mut self, args: &[Id<'id>], dest: Dest, free: u32) -> Result<Vec<u8>, CompileError> {
         let mut next = Self::row(dest, free);
         let mut registers = Vec::with_capacity(args.len());

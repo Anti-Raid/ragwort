@@ -104,6 +104,27 @@ fn a_loop_goes_on_after_each_call() {
     ]);
 }
 
+/// The function has more registers than an operation can name, so a call and its result are in a window that has moved.
+#[test]
+fn a_function_with_many_variables_calls_the_host() {
+    let (mut bindings, mut names, mut numbers) = (String::new(), String::new(), String::new());
+    for index in 0..300 {
+        bindings.push_str(&format!("(v{index} (step {index})) "));
+        names.push_str(&format!("v{index} "));
+        numbers.push_str(&format!("(step {index}) "));
+    }
+    let start = "(define step #f) (set! step (lambda (n) (+ n 1)))";
+    for body in [
+        "(list (rg/host list1 v299) (rg/host list1 v0) (kind (lambda () (rg/host throw v298))))",
+        "(let loop ((n 0) (kept '())) (if (< n 5) (loop (+ n 1) (rg/host list3 n kept v299)) kept))",
+        "(list (rg/host run-new step v299) (rg/host collecting v299) (rg/host list1 v299))",
+    ] {
+        agree(&[&format!("{start} (define (f) (let ({bindings}) (let ((result {body})) (list result (+ {names}))))) (f)")]);
+    }
+    // More arguments than an operation can count.
+    agree(&[&format!("{start} (define (f) (let ((all (rg/host car {numbers}))) (list all (step 1)))) (f)"), &format!("{start} (define (f) (rg/host car {numbers})) (f)")]);
+}
+
 /// Returns how many bytes of memory the runtime has.
 fn memory(loader: &mut Loader) -> usize {
     let instance = loader.runtime.instance();

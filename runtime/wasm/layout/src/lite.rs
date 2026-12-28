@@ -99,8 +99,8 @@ impl LiteCell {
 /// A clause of a function. A call runs the first one that takes its number of arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiteClause {
-    pub required: u8,
-    pub optional: u8,
+    pub required: u16,
+    pub optional: u16,
     /// Whether the register after the parameters gets the other arguments as a list.
     pub rest: bool,
     /// Its first operation.
@@ -115,7 +115,7 @@ pub struct LiteGuard {
     /// The first operation of the handler.
     pub handler: u32,
     /// The register that gets the raised value.
-    pub caught: u8,
+    pub caught: u16,
     /// Whether an error object that it catches gets the calls that led to the raise.
     pub traced: bool,
     /// Whether the handler takes these calls for any other value.

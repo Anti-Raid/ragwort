@@ -40,10 +40,12 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 }
                 // Each closure can capture every other one, so all of them exist before the first is filled.
                 for (register, &(_, fun)) in (free..).zip(&l4[group]) {
+                    self.look_at(register);
                     let to = self.register(register)?;
                     self.closure(to, fun)?;
                 }
                 for (register, &(_, fun)) in (free..).zip(&l4[group]) {
+                    self.look_at(register);
                     let to = self.register(register)?;
                     self.captures(to, fun)?;
                 }
@@ -63,17 +65,16 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             return Err(CompileError::TooLarge);
         }
         for register in 0..count as u32 {
-            self.register(base + register)?;
+            self.count(base + register)?;
         }
         self.push_call_row(&args[1..], base);
-        let arguments = field(args.len() - 2)?;
-        let base = self.register(base)?;
         let want = if count == 1 {
             WANT_BOUND
         } else {
             field(count)?
         };
-        self.todo.push(Task::Op(Op::Call { base, count: arguments, want }));
+        let op = self.push_open(base, args.len() - 2, want)?;
+        self.todo.push(Task::Op(op));
         Ok(count as u32)
     }
 
@@ -97,7 +98,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             let op = match capture {
                 UpvalSource::Local(var) => {
                     let from = self.variable(var)?;
-                    Op::CaptureLocal { from: self.register(from)? }
+                    Op::CaptureLocal { from: self.count(from)? }
                 }
                 UpvalSource::Upvalue(index) => Op::CaptureUpvalue { index: field(index as usize)? },
                 UpvalSource::SelfClosure => Op::CaptureSelf,

@@ -41,7 +41,12 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             Prim::Host { index, .. } => {
                 let (first, base, want) = self.switch_row(dest, free)?;
                 self.push_row(args, first + 2);
-                self.todo.push(Task::Op(Op::HostCall { base, count: field(args.len())?, want: Self::host_want(dest, want) }));
+                let want = Self::host_want(dest, want);
+                let op = match self.counted(args.len(), first + 2) {
+                    Some(count) => Op::HostCall { base, count, want },
+                    None => Op::HostCallTop { base, want },
+                };
+                self.todo.push(Task::Op(op));
                 self.todo.push(Task::Op(Op::Number { number: index }));
                 self.push_switch_result(first, dest)
             }
@@ -204,10 +209,13 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             1 => self.todo.push(Task::Op(Op::Intrinsic1 { base, number })),
             2 => self.todo.push(Task::Op(Op::Intrinsic2 { base, number })),
             3 => self.todo.push(Task::Op(Op::Intrinsic3 { base, number })),
-            count => {
-                self.todo.push(Task::Op(Op::IntrinsicMany { base, count: field(count)? }));
-                self.todo.push(Task::Op(Op::Number { number }));
-            }
+            count => match self.counted(count, first) {
+                Some(count) => {
+                    self.todo.push(Task::Op(Op::IntrinsicMany { base, count }));
+                    self.todo.push(Task::Op(Op::Number { number }));
+                }
+                None => self.todo.push(Task::Op(Op::IntrinsicTop { base, number })),
+            },
         }
         self.todo.push(Task::Finish { from: first, dest });
         Ok(())

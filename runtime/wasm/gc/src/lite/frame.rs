@@ -26,7 +26,7 @@ impl<'gc> Frame<'gc> {
 
     #[inline(always)]
     pub(super) fn slot(&self, register: u8) -> usize {
-        self.base + register as usize
+        self.window + register as usize
     }
 
     /// Returns the operation to go on with after a test whose jump is operation `pc`: the one after the jump if the test `holds`, or else
@@ -90,6 +90,12 @@ impl<'gc> Machine<'_, 'gc> {
         Some(body)
     }
 
+    /// Returns `frame` with its window at register `shift`.
+    pub(super) fn shifted(&self, frame: Frame<'gc>, shift: usize) -> Frame<'gc> {
+        let window = frame.base + shift;
+        Frame { window, registers: &self.slots[window..], ..frame }
+    }
+
     /// Returns the frame whose first register is slot `base`.
     pub(super) fn frame(&self, base: usize) -> Result<Frame<'gc>, i32> {
         self.frame_in(self.slots, base)
@@ -100,7 +106,7 @@ impl<'gc> Machine<'_, 'gc> {
         let closure = Value::from_bits(slots[base - 2].get()).downcast_tag(self.closures).ok_or(ERR_INVALID_ARG)?;
         let code = closure.code(self.mc).ok_or(ERR_INVALID_ARG)?;
         let body = self.body(code).ok_or(ERR_INVALID_ARG)?;
-        Ok(Frame { base, registers: &slots[base..], ops: &body.ops, body, code, closure })
+        Ok(Frame { base, window: base, registers: &slots[base..], ops: &body.ops, body, code, closure })
     }
 
     /// Returns the link for a call from the frame at `caller`, which goes on with operation `pc`, to a frame at `base`.
@@ -223,7 +229,7 @@ impl<'gc> Machine<'_, 'gc> {
         let closure = Value::from_bits(self.slots[base - 2].get()).downcast_tag(self.closures)?;
         let code = closure.code(self.mc)?;
         let body = self.body(code)?;
-        Some(Frame { base, registers: &self.slots[base..], ops: &body.ops, body, code, closure })
+        Some(Frame { base, window: base, registers: &self.slots[base..], ops: &body.ops, body, code, closure })
     }
 
     /// Returns one value to a call that wants one. Returns the frame of the call and the operation after it, or `None` for other returns.
