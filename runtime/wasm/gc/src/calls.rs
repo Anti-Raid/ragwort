@@ -15,15 +15,15 @@ use std::rc::Rc;
 
 use ragwort_common_types::gc::{Mutation, Value};
 pub use ragwort_compiler::Called;
+use ragwort_compiler::lite::LiteCompiler;
 
 use ragwort_wasm_layout::{STATUS_HOST_YIELDED, STATUS_PAUSED, STATUS_RAISED, STATUS_YIELDED, Support};
 
-use crate::coroutines::lite::{self, Finished, Start};
 use crate::support::support;
 use crate::coroutines::{Renewed, records};
 use crate::marks::Marks;
 use crate::{
-    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, LiteClosure, RUNTIME, coroutines, last_error,
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERROR_SENTINEL, RUNTIME, coroutines, last_error,
     set_last_error,
 };
 
@@ -60,7 +60,7 @@ pub fn released<R>(body: impl for<'gc> FnOnce(&Mutation<'gc>) -> Result<R, i32>)
 /// such as running out of work.
 pub fn call<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>, args: Value<'gc>) -> Result<Called<'gc>, i32> {
     let first = coroutines::push_call(procedure.to_bits(), args.to_bits())?;
-    let ended = if procedure.downcast::<LiteClosure>(mc).is_some() {
+    let ended = if LiteCompiler::code_of(mc, procedure).is_some() {
         call_from(first, procedure.to_bits())
     } else {
         let coroutine = coroutines::new_coroutine(procedure.to_bits(), 0, Marks::NONE.value().to_bits());
@@ -145,19 +145,6 @@ fn run_code(entry: Support, first: usize, from: usize, a: u64, b: Option<u64>) -
     ended
 }
 
-/// Does the work of [`run_code`] in the lite tier. See [`lite::run`].
-fn run_lite(start: Start, first: usize, from: usize, lead: u64, rest: Option<u64>) -> Result<RunEnd, i32> {
-    RUNNING.set(RUNNING.get() + 1);
-    let ended = lite::run(start, first, from, lead, rest);
-    RUNNING.set(RUNNING.get() - 1);
-    Ok(match ended? {
-        Finished::Returned(value) => RunEnd::Returned(value),
-        Finished::Raised(raised) => RunEnd::Raised(raised),
-        Finished::Yielded(value) => RunEnd::Yielded(value),
-        Finished::HostYielded(value) => RunEnd::HostYielded(value),
-    })
-}
-
 /// Does the work of [`run_code`]: enters the code, and goes on with it after each pause.
 fn drive(entry: Support, a: u64, b: u64) -> Result<RunEnd, i32> {
     let entry = support(entry);
@@ -209,26 +196,17 @@ fn enter(_slot: u32, _a: u64, _b: u64) -> u64 {
 
 /// Calls the procedure in slot `first` of the running stack with the values above it, on that stack.
 fn call_from(first: usize, procedure: u64) -> Result<RunEnd, i32> {
-    if lite::is_procedure(procedure) {
-        return run_lite(Start::Call, first, first + 1, procedure, None);
-    }
     run_code(Support::EnterCall, first, first, procedure, None)
 }
 
 /// Resumes `co` with the values from slot `from` of the running stack on, and cuts the stack to slot `first`.
 fn resume_from(first: usize, from: usize, co: u64) -> Result<RunEnd, i32> {
-    if lite::is_coroutine(co, Value::FALSE.to_bits()) {
-        return run_lite(Start::Resume, first, from, co, None);
-    }
     run_code(Support::EnterResume, first, from, co, None)
 }
 
 /// Closes `co`, or resets it to `renew` unless that is `#f`, above what is on the running stack.
 fn close(co: u64, renew: u64) -> Result<RunEnd, i32> {
     let top = coroutines::first_of(0)?;
-    if lite::is_coroutine(co, renew) {
-        return run_lite(Start::Close, top, top, co, Some(renew));
-    }
     run_code(Support::EnterClose, top, top, co, Some(renew))
 }
 
@@ -293,9 +271,6 @@ pub fn resume_coroutine_error(co: u64, error: u64) -> i32 {
 fn raise_checked(first: usize, co: u64, error: u64) -> Result<RunEnd, i32> {
     let [co, error] = crate::begin_run([co, error])?;
     coroutines::check_coroutine(co)?;
-    if lite::is_coroutine(co, Value::FALSE.to_bits()) {
-        return run_lite(Start::ResumeError, first, first, co, Some(error));
-    }
     run_code(Support::EnterRaiseIn, first, first, co, Some(error))
 }
 

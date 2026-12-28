@@ -99,6 +99,11 @@ impl TestRuntime {
         host.root_slot(table).expect("room")
     }
 
+    /// Returns the work that is left of the last load's fuel.
+    pub fn work_left(&mut self) -> u64 {
+        self.0.host().expect("a host").base().work_left().expect("the work left")
+    }
+
     /// Adds `module` to `libraries` under `name`.
     pub fn add_to_libraries(&mut self, libraries: &Root, name: &str, module: &Root) {
         let mut host = self.0.host().expect("memory");

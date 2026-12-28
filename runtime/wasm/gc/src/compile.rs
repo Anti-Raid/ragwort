@@ -13,6 +13,9 @@ use ragwort_compiler::front::module::{Import, Loaded, ModuleError, Resolver};
 use ragwort_compiler::front::table_types::TypesError;
 use ragwort_compiler::front::{Callable, CompileError};
 use ragwort_compiler::lite::LiteCompiler;
+use ragwort_wasm_layout::lite::{LiteBody, LiteSlots};
+
+use crate::coroutines::lite::Functions;
 use ragwort_compiler::{Compiler, RuntimeAccess, WasmCompiler};
 use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
@@ -316,6 +319,14 @@ impl RuntimeAccess for Access {
 
     fn program_of<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
         LiteCompiler::templates_of(mc, procedure).or_else(|| crate::coroutines::records::debug::program_of(mc, procedure))
+    }
+
+    fn take_slots(&self, count: u32) -> Option<LiteSlots> {
+        Functions::take(count)
+    }
+
+    fn publish(&self, body: &LiteBody) {
+        with_arena_mut((), |rt| rt.stacks.functions().publish(body));
     }
 }
 
@@ -637,7 +648,7 @@ const FRAME_FORMS: usize = 2;
 /// The forms of the lite tier need no linking.
 fn link_forms(lite: bool) -> Result<u64, i32> {
     if lite {
-        return load_result(lite);
+        return load_result();
     }
     let count = with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| rt.arena.mutate(|mc| frame(mc).map(|frame| frame.items(mc).len())))?;
     for index in FRAME_FORMS..count {
@@ -656,7 +667,7 @@ fn link_forms(lite: bool) -> Result<u64, i32> {
             })
         })?;
     }
-    load_result(lite)
+    load_result()
 }
 
 /// Returns the frame of the newest load.
@@ -678,20 +689,20 @@ fn pop_frame() {
 
 /// Makes `(#t . #(module procedure warnings))` from the newest load's frame, whose forms are linked. It collects first if a
 /// collection is due, keeping the frame, which a root holds.
-fn load_result(lite: bool) -> Result<u64, i32> {
+fn load_result() -> Result<u64, i32> {
     // The exports that linked the forms recorded their own arguments, which a collection here must not keep.
     crate::start_call();
     with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
-        let mut made = rt.arena.mutate(|mc| result_pair(mc, lite));
+        let mut made = rt.arena.mutate(result_pair);
         if made == Err(ERR_NEEDS_COLLECTION) {
-            made = rt.collect_for_call().and_then(|()| rt.arena.mutate(|mc| result_pair(mc, lite)));
+            made = rt.collect_for_call().and_then(|()| rt.arena.mutate(result_pair));
         }
         made
     })
 }
 
 /// Makes the pair of [`load_result`] in one mutation.
-fn result_pair(mc: &Mutation<'_>, lite: bool) -> Result<u64, i32> {
+fn result_pair(mc: &Mutation<'_>) -> Result<u64, i32> {
     let items = frame(mc)?.items(mc);
     let count = items.len() - FRAME_FORMS;
     room(mc, 3 * SMALL + Pairs::room(count))?;
@@ -702,12 +713,7 @@ fn result_pair(mc: &Mutation<'_>, lite: bool) -> Result<u64, i32> {
     }
     let pairs = Pairs::new(mc);
     let forms = pairs.list(&forms).map_err(code)?;
-    let procedure = if lite {
-        let module = items.get(FRAME_MODULE).downcast::<Module>(mc).ok_or(ERR_INVALID_ARG)?;
-        LiteCompiler::forms_procedure(mc, module, forms).map_err(code)?
-    } else {
-        forms_procedure(mc, forms)?
-    };
+    let procedure = forms_procedure(mc, forms)?;
     let result = Vectors::new(mc).from_slice(&[items.get(FRAME_MODULE), procedure, items.get(FRAME_WARNINGS)]).map_err(code)?;
     let pair = pairs.cons(Value::TRUE, result.value(mc)).map_err(code)?;
     Ok(pair.value(mc).to_bits())

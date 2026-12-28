@@ -531,7 +531,9 @@ fn a_coroutine_that_a_limit_stopped_can_be_reset() {
     let mut chunks = Chunks::new(SMALL_HEAP);
     let spin = "(require scheme) (define (spin n) (spin (+ n 1))) (spin 0)";
     let fill = "(require scheme) (define (build n l) (if (= n 0) l (build (- n 1) (cons n l)))) (length (build 100000000 '()))";
-    for (source, fuel, fault) in [(spin, 1 << 20, Fault::OutOfFuel), (fill, FUEL, Fault::OutOfMemory)] {
+    let cases = [(spin, 1 << 20, Fault::OutOfFuel), (fill, FUEL, Fault::OutOfMemory)];
+    for (index, (source, fuel, fault)) in cases.into_iter().cycle().take(4).enumerate() {
+        chunks.loader.options.lite = index >= 2;
         assert_eq!(chunks.try_load(source, fuel).err(), Some(fault));
         assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2", "{source}");
         assert_eq!(chunks.try_load(source, fuel).err(), Some(fault));

@@ -27,13 +27,13 @@ use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Strings};
 use ragwort_common_types::symbol::Symbol;
 use ragwort_common_types::vector::{AnyVector, Vectors};
+use ragwort_compiler::lite::LiteCompiler;
 use ragwort_wasm_layout::lite::LiteSites;
 use ragwort_wasm_layout::{ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, RecordKind};
 
 use super::{Frames, Landing, Stacks, Traces, status_fault};
-use crate::coroutines::lite::trace::{Calls, Step};
 use crate::{
-    ERROR_SENTINEL, ErrorCode, LiteClosure, LiteClosureFields, LiteCode, LiteCodeFields, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields,
+    ERROR_SENTINEL, ErrorCode, LiteCode, LiteCodeFields, OK, Runtime, WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields,
     WasmContinuation, WasmCoroutine, WasmCoroutineFields, WasmJump, WasmJumpFields, clear_error, code, set_last_error, with_arena_mut, with_mutation_i32,
 };
 
@@ -190,8 +190,7 @@ fn levels_of_lite<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, LiteCode>, at: usize, l
 /// Returns the level of the definition of `procedure`, if a source describes its code.
 fn definition<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Level<'gc>> {
     let mut levels = Vec::new();
-    if let Some(closure) = procedure.downcast::<LiteClosure>(mc) {
-        let code = closure.code(mc)?;
+    if let Some(code) = LiteCompiler::code_of(mc, procedure) {
         levels_of_lite(mc, code, 0, &mut levels);
         let sites = code.body(mc)?.sites.as_ref()?;
         let source = code.items(mc).get(sites.values as usize + LiteSites::SOURCE as usize);
@@ -216,16 +215,10 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
         }
         // A `case-lambda` takes what any of its clauses takes
         let mut shapes = Vec::new();
-        if let Some(closure) = procedure.downcast::<LiteClosure>(mc) {
-            for clause in &closure.code(mc)?.body(mc)?.clauses {
-                shapes.push(Shape { required: clause.required.into(), optional: clause.optional.into(), rest: clause.rest });
-            }
-        } else {
-            let closure = procedure.downcast::<WasmCaseClosure>(mc)?;
-            let items = closure.clauses(mc)?.items(mc);
-            for index in 0..items.len() {
-                shapes.push(shape_of((items.get(index) >> 32) as u32));
-            }
+        let closure = procedure.downcast::<WasmCaseClosure>(mc)?;
+        let items = closure.clauses(mc)?.items(mc);
+        for index in 0..items.len() {
+            shapes.push(shape_of((items.get(index) >> 32) as u32));
         }
         if let [only] = shapes[..] {
             return Some(ExpectedArity::from(only));
@@ -237,11 +230,10 @@ impl<'gc> CodeInfo<'gc> for WasmCode {
         value.downcast::<WasmClosure>(mc).is_some()
             || value.downcast::<WasmCaseClosure>(mc).is_some()
             || value.downcast::<WasmContinuation>(mc).is_some()
-            || value.downcast::<LiteClosure>(mc).is_some()
     }
 
     fn object_name(self, mc: &Mutation<'gc>, value: Value<'gc>) -> Option<&'static str> {
-        if value.downcast::<WasmClosure>(mc).is_some() || value.downcast::<WasmCaseClosure>(mc).is_some() || value.downcast::<LiteClosure>(mc).is_some() {
+        if value.downcast::<WasmClosure>(mc).is_some() || value.downcast::<WasmCaseClosure>(mc).is_some() {
             Some("procedure")
         } else if value.downcast::<WasmContinuation>(mc).is_some() {
             Some("continuation")
@@ -447,6 +439,7 @@ impl Stacks {
                 // A trace is a report: a stack it cannot read ends it, and the raise goes on.
                 let Ok(found) = frames.read(mc) else { return Ok(true) };
                 let header = found.header;
+                let bytecode = frames.bytecode(mc, &header);
                 frames.down(mc, &found);
                 mc.spend_work(1).map_err(code)?;
                 if header.kind.is_bottom() {
@@ -457,6 +450,13 @@ impl Stacks {
                     continue;
                 }
                 if header.tail && !trace.gap() {
+                    return Ok(false);
+                }
+                // Code that no source describes stands for no call.
+                if let Some((code, at)) = bytecode
+                    && code.body(mc).is_some_and(|body| body.sites.is_some())
+                    && !trace.call(Value::object(mc, code), at)
+                {
                     return Ok(false);
                 }
                 if let Some(entry) = entry_of(mc, header.resume)
@@ -500,25 +500,15 @@ impl Stacks {
                     }
                 }
             }
-            if let Some(calls) = request.calls {
-                return walk.lite(mc, calls);
-            }
             self.running_program(mc)?
         } else {
-            let away = self.away_program(mc, owner)?;
-            if request.calls.is_some() {
-                // A new coroutine has made no call.
-                if owner.downcast::<WasmCoroutine>(mc).is_some_and(|co| co.state(mc) == crate::CORO_NEW) {
-                    return Ok(walk.found);
-                }
-                return walk.lite(mc, Calls::waiting(away.words, away.top));
-            }
-            away
+            self.away_program(mc, owner)?
         };
         let mut frames = Frames::new(program.words, program.top, program.frame);
         loop {
             let found = frames.read(mc)?;
             let header = found.header;
+            let bytecode = frames.bytecode(mc, &header);
             frames.down(mc, &found);
             mc.spend_work(STEP_WORK).map_err(code)?;
             if header.kind.is_bottom() {
@@ -531,13 +521,15 @@ impl Stacks {
             if header.tail && !walk.add(Found::Gap) {
                 return Ok(walk.found);
             }
-            if let Some(entry) = entry_of(mc, header.resume) {
-                let mut levels = Vec::new();
+            let mut levels = Vec::new();
+            if let Some((code, at)) = bytecode {
+                levels_of_lite(mc, code, at, &mut levels);
+            } else if let Some(entry) = entry_of(mc, header.resume) {
                 levels_of(mc, entry, &mut levels);
-                for level in levels {
-                    if !walk.add(Found::Code(level)) {
-                        return Ok(walk.found);
-                    }
+            }
+            for level in levels {
+                if !walk.add(Found::Code(level)) {
+                    return Ok(walk.found);
                 }
             }
         }
@@ -547,12 +539,10 @@ impl Stacks {
 /// A request that inspects the stack: its name for level 0, where compiled code made it, and how.
 pub(in crate::coroutines) struct Request<'gc> {
     pub(in crate::coroutines) name: &'static str,
-    /// The site entry of the request, for a request of compiled code that is not in tail position.
+    /// The site entry of the request, for a request of compiled code that is not in tail position. A bytecode function has made its frame the top
+    /// record, so the walk finds the place there.
     pub(in crate::coroutines) site: Value<'gc>,
     pub(in crate::coroutines) tail: bool,
-    /// The calls of the running program, for a request of the lite tier. The first one is that of the request, unless it is in tail
-    /// position.
-    pub(in crate::coroutines) calls: Option<Calls<'gc>>,
 }
 
 /// One level of a stack, as `debug-info` and `debug-traceback` see it.
@@ -589,28 +579,6 @@ impl<'gc> Walk<'gc> {
         self.seen += 1;
         self.found.len() < self.keep
     }
-
-    /// Adds the levels of `calls`, and returns what was found.
-    fn lite(mut self, mc: &Mutation<'gc>, mut calls: Calls<'gc>) -> Result<Vec<Found<'gc>>, i32> {
-        while let Some(step) = calls.next(mc) {
-            mc.spend_work(STEP_WORK).map_err(code)?;
-            let mut levels = Vec::new();
-            match step {
-                Step::Gap => {
-                    if !self.add(Found::Gap) {
-                        return Ok(self.found);
-                    }
-                }
-                Step::Call(code, at) => levels_of_lite(mc, code, at, &mut levels),
-            }
-            for level in levels {
-                if !self.add(Found::Code(level)) {
-                    return Ok(self.found);
-                }
-            }
-        }
-        Ok(self.found)
-    }
 }
 
 /// Runs `debug-info` (`kind` without `TRACEBACK`) or `debug-traceback` on the top `count` slots below `sp`, deepest
@@ -634,7 +602,7 @@ pub fn debug(kind: u32, count: u32, site: u64) -> u64 {
             } else {
                 "info"
             };
-            let request = Request { name, site: Value::from_bits(site), tail: kind & TAIL != 0, calls: None };
+            let request = Request { name, site: Value::from_bits(site), tail: kind & TAIL != 0 };
             let inspect = Inspect { mc, stacks, request };
             let values = if kind & TRACEBACK != 0 {
                 vec![inspect.traceback(&args)?]

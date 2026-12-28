@@ -161,8 +161,16 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     /// Emits a guard. `body` runs with the guard, and `handler` without it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn guard(&mut self, var: Var, traced: bool, body: Id<'id>, handler: Id<'id>, dest: Dest, free: u32) -> Result<(), CompileError> {
-        self.register(free)?;
-        self.form.registers.insert(var, free);
+        let first = self.register(free)?;
+        let (mut caught, mut winders) = (free, None);
+        if self.form.l4.makes_calls(body) {
+            // Only a call can change the winders.
+            self.emit(Op::Machine { at: first, number: MachineOp::Winders as u16 })?;
+            winders = Some(free);
+            caught = free + 1;
+        }
+        self.count(caught)?;
+        self.form.registers.insert(var, caught);
         let start = self.at()?;
         self.pinned = start;
         self.entered.push(Guard { start, holes: Vec::new(), traced, dest });
@@ -172,15 +180,15 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             dest
         };
         let end = self.label();
-        self.todo.push(Task::Expr { id: body, dest: inside, free });
-        self.todo.push(Task::EndGuard { label: end, caught: free });
-        self.todo.push(Task::Expr { id: handler, dest, free: free + 1 });
+        self.todo.push(Task::Expr { id: body, dest: inside, free: caught });
+        self.todo.push(Task::EndGuard { label: end, caught, winders });
+        self.todo.push(Task::Expr { id: handler, dest, free: caught + 1 });
         self.todo.push(Task::Bind(end));
         Ok(())
     }
 
     /// Ends the body of the innermost guard and starts its handler.
-    pub(super) fn end_guard(&mut self, label: Label, caught: u32) -> Result<(), CompileError> {
+    pub(super) fn end_guard(&mut self, label: Label, caught: u32, winders: Option<u32>) -> Result<(), CompileError> {
         let guard = self.entered.pop().ok_or(CompileError::InvalidIrFound("the end of no guard"))?;
         let end = self.at()?;
         if !guard.dest.returns() {
@@ -190,11 +198,12 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         self.pinned = handler;
         self.shown = 0;
         let caught = self.count(caught)?;
+        let winders = winders.map(|register| self.count(register)).transpose()?;
         self.handled = self.guards.len();
         let mut start = guard.start;
         for (from, to) in guard.holes.into_iter().chain([(end, end)]) {
             if start < from {
-                self.guards.push(LiteGuard { start, end: from, handler, caught, traced: guard.traced, takes_trace: false });
+                self.guards.push(LiteGuard { start, end: from, handler, caught, winders, traced: guard.traced, takes_trace: false });
             }
             start = to;
         }

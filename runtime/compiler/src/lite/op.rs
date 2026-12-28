@@ -9,8 +9,9 @@
 //!
 //! # Calls
 //!
-//! A call has its procedure in register `base`. Register `base + 1` stays free for the link of the call, and the arguments start at
-//! `base + 2`. They are the first registers of the called function's frame, so nothing is copied. The results start at `base`.
+//! A call has room for the header of a continuation record in the registers from `base` up. The procedure comes after it, and then the
+//! arguments, [`HEAD`] registers above `base`. They are the first registers of the called function's frame, so nothing is copied. The results
+//! start at `base`.
 //!
 //! # Open values
 //!
@@ -25,6 +26,10 @@
 //! back are the results.
 
 use ragwort_common_core::packed::{I24, Packed};
+use ragwort_wasm_layout::RECORD_HEADER_SLOTS;
+
+/// The slots of a frame before its first register: the header of a continuation record, and the closure.
+pub const HEAD: usize = RECORD_HEADER_SLOTS as usize + 1;
 
 /// A `want` that takes any number of results and drops them.
 pub const WANT_NONE: u8 = 254;
@@ -119,6 +124,12 @@ pub enum Op {
     /// Like `Call`, but the arguments go on up to the end of the open values.
     CallTop { base: u8, want: u8 },
     TailCallTop { base: u8 },
+    /// Sets a continuation mark for the call that comes next, whose first register is `base`: the key is in `base`, and the value in
+    /// `base + 1`. `tail` is 1 if that is a tail call.
+    SetMark { base: u8, tail: u8 },
+    /// Calls the procedure of the call at `base` with the current continuation. `escape` is 1 for an escape continuation. With
+    /// [`WANT_TAIL`] this is a tail call.
+    Capture { base: u8, escape: u8, want: u8 },
     Return { from: u8 },
     ReturnValues { base: u8, count: u8 },
     /// Returns the values from `base` up to the end of the open values.
@@ -132,23 +143,22 @@ pub enum Op {
     /// Fails if there is not exactly one open value from `base` up.
     Expect { base: u8 },
 
-    /// Resumes the coroutine in `base` with `count` values.
+    /// Resumes the coroutine that is where a call has its procedure, with `count` values.
     Resume { base: u8, count: u8, want: u8 },
     ResumeTop { base: u8, want: u8 },
-    /// Yields `count` values. Register `base` is not used.
+    /// Yields `count` values.
     Yield { base: u8, count: u8, want: u8 },
     YieldTop { base: u8, want: u8 },
-    /// Resumes the coroutine in `base` by raising the value in `base + 2` there.
+    /// Resumes the coroutine by raising the first argument there.
     ResumeError { base: u8, want: u8 },
-    /// Closes the coroutine in `base`, or resets it to the procedure in `base + 2` unless that is `#f`.
+    /// Closes the coroutine, or resets it to the procedure that is the first argument unless that is `#f`.
     Close { base: u8, want: u8 },
     /// Adds a finalizer to a coroutine.
     Finally { co: u8, finalizer: u8 },
-    /// Runs `debug-info` or `debug-traceback` with `count` arguments. Register `base` is not used. With [`WANT_TAIL`] the request is in tail
-    /// position.
+    /// Runs `debug-info` or `debug-traceback` with `count` arguments. With [`WANT_TAIL`] the request is in tail position.
     DebugInfo { base: u8, count: u8, want: u8 },
     DebugTraceback { base: u8, count: u8, want: u8 },
-    /// Calls the host function that the next operation names. Register `base` is not used.
+    /// Calls the host function that the next operation names.
     HostCall { base: u8, count: u8, want: u8 },
     HostCallTop { base: u8, want: u8 },
 
@@ -243,7 +253,31 @@ impl Op {
             self,
             Op::Call { .. }
                 | Op::CallTop { .. }
+                | Op::Capture { .. }
                 | Op::Spread { .. }
+                | Op::Resume { .. }
+                | Op::ResumeTop { .. }
+                | Op::Yield { .. }
+                | Op::YieldTop { .. }
+                | Op::ResumeError { .. }
+                | Op::Close { .. }
+                | Op::DebugInfo { .. }
+                | Op::DebugTraceback { .. }
+                | Op::HostCall { .. }
+                | Op::HostCallTop { .. }
+        )
+    }
+
+    /// Returns whether the operation counts as a call or as a round of a loop.
+    pub fn is_counted(self) -> bool {
+        matches!(
+            self,
+            Op::Loop { .. }
+                | Op::Call { .. }
+                | Op::TailCall { .. }
+                | Op::CallTop { .. }
+                | Op::TailCallTop { .. }
+                | Op::Capture { .. }
                 | Op::Resume { .. }
                 | Op::ResumeTop { .. }
                 | Op::Yield { .. }

@@ -218,9 +218,8 @@ pub(crate) struct Stacks {
     raise_trace: u64,
     /// The coroutine that cannot yield, because the host runs code on its stack from inside a call, or `#f`. See [`pin_running`].
     pinned: u64,
-    /// True while the lite tier waits for a host function. Nothing may move then, and unlike compiled code it leaves no record that
-    /// shows this.
-    in_host_call: bool,
+    /// The bytecode functions, by their slots of the function table.
+    functions: lite::Functions,
 }
 
 /// The values that [`Stacks::take_values`] took: `count` slots of the segment with the slots `words`, from slot `first`.
@@ -258,7 +257,7 @@ impl Stacks {
             main_coro: Value::FALSE.to_bits(),
             raise_trace: Value::FALSE.to_bits(),
             pinned: Value::FALSE.to_bits(),
-            in_host_call: false,
+            functions: lite::Functions::default(),
         };
         stacks.show(mc, segment, 0);
         stacks.keep_registers(mc);
@@ -326,6 +325,15 @@ impl Stacks {
         }
         self.window.sp.set(self.window.base.get() + end * SLOT);
         i32::try_from(first).map_err(|_| ERR_OUT_OF_BOUNDS)
+    }
+
+    pub(crate) fn functions(&mut self) -> &mut lite::Functions {
+        &mut self.functions
+    }
+
+    /// Puts the first `used` slots of the running segment in use.
+    fn set_used(&self, used: usize) {
+        self.window.sp.set(self.window.base.get() + used * SLOT);
     }
 
     /// Lowers `sp` by `count` slots, which the caller checked are in use. The collector voids the slots above `sp`.
@@ -577,7 +585,7 @@ impl Stacks {
         mc.set_root(Root::Current as usize, current);
         self.keep_registers(mc);
         // The records of an open run are above an entry record, so its top record is never at offset 0.
-        mc.hold_code(current != Value::FALSE || self.window.frame.get() != 0 || self.in_host_call);
+        mc.hold_code(current != Value::FALSE || self.window.frame.get() != 0);
         self.on = current.to_bits();
         self.epoch += 1;
         // The running program goes on writing its segment.
@@ -923,16 +931,22 @@ impl Runtime {
     fn switch(&mut self, switch: Switch, value: u64) -> i32 {
         let Runtime { arena, stacks, .. } = self;
         let result = arena.mutate(|mc| {
-            let value = Value::from_bits(value);
-            let taken = stacks.take_values(mc, value)?;
-            let (moved, refused) = match switch {
-                Switch::Resume(co) => (stacks.resume(mc, Value::from_bits(co)), Fault::NotPending),
-                Switch::Finish => (stacks.leave(mc, CORO_DEAD), Fault::NoCoroutine),
-            };
-            stacks.put_taken(mc, taken, moved)?;
-            stacks.switched(mc, moved, value, refused)
+            stacks.switch(mc, switch, Value::from_bits(value))
         });
         report(result)
+    }
+}
+
+impl Stacks {
+    /// Makes `switch`, delivering `value`. Returns the record to return into.
+    fn switch<'gc>(&mut self, mc: &Mutation<'gc>, switch: Switch, value: Value<'gc>) -> Result<i32, i32> {
+        let taken = self.take_values(mc, value)?;
+        let (moved, refused) = match switch {
+            Switch::Resume(co) => (self.resume(mc, Value::from_bits(co)), Fault::NotPending),
+            Switch::Finish => (self.leave(mc, CORO_DEAD), Fault::NoCoroutine),
+        };
+        self.put_taken(mc, taken, moved)?;
+        self.switched(mc, moved, value, refused)
     }
 }
 

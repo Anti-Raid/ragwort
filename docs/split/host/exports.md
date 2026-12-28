@@ -37,6 +37,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gc_last_error_addr` | `() -> u32` | required | Fixed byte address of the `i32` last-error status word. Callable before `gch_init`. |
 | `gc_heap_base` | `() -> u32` | optional | Byte address of arena word `0` (`0` if uninitialized). Needed for direct memory reads/inline allocation. |
 | `gc_records_base` | `() -> u32` | optional | Byte address of GC page records (`0` if uninitialized). Needed for inline bump allocation. |
+| `gch_fill_table` | `() -> i32` | optional | Puts the runtime's bytecode functions back into their slots of the function table. Needed only after you copied the runtime's memory to a new instance. See [Freeing Machine Code on Wasmtime](loading-and-coroutines.md#freeing-machine-code-on-wasmtime). |
 | `gch_unused_memory` | `() -> u32` | optional | Fills in the 16-byte `unused_memory` record and returns its byte address (`0` if uninitialized): the parts of the heap that were never written. See [Skipping Unused Memory](loading-and-coroutines.md#skipping-unused-memory-gch_unused_memory). |
 | `gc_marking_addr` | `() -> u32` | required* | Byte address of the `u64` marking flag (`1` while major GC marks, `0` otherwise). Required if sweeping `external_marks` or using inline allocation. |
 | `gc_alloc_window` | `() -> u32` | optional | Byte address of the 12-byte inline bump-allocation window (`cursor`, `end`, `young`). |

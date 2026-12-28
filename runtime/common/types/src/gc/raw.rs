@@ -44,6 +44,9 @@ pub trait Raw<'gc>: Copy {
 
     /// Returns the items as slots of kind `S`.
     fn item_slots<S: Item>(self, mc: &Mutation<'gc>) -> Slots<'gc, S>;
+
+    /// Returns item `index` as a slot of kind `S`, or `None` past the last item.
+    fn load_item<S: Item>(self, mc: &Mutation<'gc>, index: usize) -> Option<S::Out<'gc>>;
 }
 
 impl<'gc, T: Object> Raw<'gc> for Gc<'gc, T> {
@@ -142,5 +145,14 @@ impl<'gc, T: Object> Raw<'gc> for Gc<'gc, T> {
         let heap = mc.heap;
         let words = heap.words().get(at..at + self.len(mc)).unwrap_or(&[]);
         Slots { words, region: heap.words(), at, owner: self.index, _marker: PhantomData }
+    }
+
+    #[inline(always)]
+    fn load_item<S: Item>(self, mc: &Mutation<'gc>, index: usize) -> Option<S::Out<'gc>> {
+        if index >= self.len(mc) {
+            return None;
+        }
+        let words = mc.heap.words();
+        Some(S::load(words, words[mask(items_start(self) + index)].get()))
     }
 }

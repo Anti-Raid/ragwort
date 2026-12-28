@@ -1102,7 +1102,7 @@ impl<'id> L4<'id, '_> {
     /// Returns whether `expr` can change the `dynamic-wind` state in its own frame: it calls a procedure, or a primitive that can call
     /// one, or a primitive that changes the state of the task itself, as `set-winders!` does. See [`Prim::calls`] and
     /// [`Prim::is_dynamic`].
-    fn makes_calls(&self, expr: Id<'id>) -> bool {
+    pub(crate) fn makes_calls(&self, expr: Id<'id>) -> bool {
         self.frame(expr).any(|id| match self[id] {
             Node::App(..) => true,
             Node::Intrinsic(Prim::Machine(crate::front::MachineOp::Winders), _) => false,

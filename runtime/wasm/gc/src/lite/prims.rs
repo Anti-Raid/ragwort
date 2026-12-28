@@ -174,6 +174,7 @@ impl<'gc> Machine<'_, 'gc> {
             MachineOp::Running => return self.running(),
             MachineOp::MakeCoroutine => return self.make_coroutine(value),
             MachineOp::CoroutineState => return self.coroutine_state(value),
+            MachineOp::MarkValue => return self.mark_value(value, Value::from_bits(self.slots[at + 1].get())),
             MachineOp::Winders => return Ok(Value::from_bits(self.stacks.window.winders.get())),
             MachineOp::SetWinders => {
                 return match self.stacks.set_winders(self.mc, value) {

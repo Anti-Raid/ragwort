@@ -15,7 +15,7 @@ use ragwort_wasm_layout::{
     WINDOW_WINDERS,
 };
 use wasm_encoder::{
-    BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, ImportSection, InstructionSink,
+    BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, HeapType, ImportSection, InstructionSink,
     MemArg, MemArgTarget, Module, TypeSection, ValType,
 };
 
@@ -23,6 +23,10 @@ use crate::wasm::{CALLS, Control, Convention, RUNTIME_MODULE, Record, ResumeInde
 
 /// The result of a call that failed.
 const SENTINEL: i64 = ERROR_SENTINEL as i64;
+
+/// The names of the two functions that change the function table, which have no slot in it.
+const TABLE_GROW: &str = "support_table_grow";
+const TABLE_COPY: &str = "support_table_copy";
 
 /// Locals of a support function after its two parameters and the scratch locals.
 const LOCALS: [(u32, ValType); 2] = [(4, ValType::I64), (2, ValType::I32)];
@@ -86,6 +90,12 @@ impl SupportModule {
         let mut code = CodeSection::new();
         let mut exports = ExportSection::new();
         for (position, which) in (0..).zip(Support::ALL) {
+            if let Some((params, rest)) = which.shape() {
+                declared.function(convention.types.calls[params as usize]);
+                code.function(&Self::call_bytecode(convention, params, rest));
+                exports.export(&which.name(), ExportKind::Func, Self::SLOT_OF + 1 + position);
+                continue;
+            }
             let mut locals = Scratch::LOCALS.to_vec();
             locals.extend(LOCALS);
             let mut function = Function::new(locals);
@@ -106,9 +116,55 @@ impl SupportModule {
             exports.export(&which.name(), ExportKind::Func, Self::SLOT_OF + 1 + position);
         }
 
+        let first = Self::SLOT_OF + 1 + Support::ALL.len() as u32;
+        types.ty().function([ValType::I32], [ValType::I32]);
+        declared.function(entry_type + 1);
+        code.function(&Self::table_grow(convention.table));
+        exports.export(TABLE_GROW, ExportKind::Func, first);
+        types.ty().function([ValType::I32, ValType::I32], []);
+        declared.function(entry_type + 2);
+        code.function(&Self::table_copy(convention.table));
+        exports.export(TABLE_COPY, ExportKind::Func, first + 1);
+
         let mut module = Module::new();
         module.section(&types).section(&imports).section(&declared).section(&globals).section(&exports).section(&code);
         module.finish()
+    }
+
+    /// Returns the function that grows the function table by its parameter. It returns the size before, or -1 if the table cannot grow.
+    fn table_grow(table: u32) -> Function {
+        let mut function = Function::new([]);
+        function.instructions().ref_null(HeapType::FUNC).local_get(0).table_grow(table).end();
+        function
+    }
+
+    /// Returns the function that puts the function of the slot in its second parameter into the slot in its first one too.
+    fn table_copy(table: u32) -> Function {
+        let mut function = Function::new([]);
+        function.instructions().local_get(0).local_get(1).table_get(table).table_set(table).end();
+        function
+    }
+
+    /// Returns the function for [`Support::call`] with `params` and `rest`. Compiled code calls it through the table slot of a bytecode function.
+    fn call_bytecode(convention: Convention, params: u32, rest: bool) -> Function {
+        let convention = convention.with_scratch(1 + params);
+        let procedure = 1 + params + Scratch::COUNT;
+        let mut locals = Scratch::LOCALS.to_vec();
+        locals.push((1, ValType::I64));
+        let mut function = Function::new(locals);
+        let mut code = function.instructions();
+        code.local_get(0).i32_const(params as i32).i32_const(i32::from(rest));
+        for param in 1..CALLS as u32 {
+            if param <= params {
+                code.local_get(param);
+            } else {
+                code.i64_const(0);
+            }
+        }
+        convention.call_runtime(&mut code, Control::CallBytecode);
+        convention.interpreted(&mut code, procedure);
+        code.end();
+        function
     }
 
     /// Stores the addresses that the support functions use in their globals.
@@ -278,8 +334,13 @@ impl SupportModule {
                 code.i32_const(0).i32_lt_s().if_(BlockType::Empty).i64_const(SENTINEL).return_().end();
                 convention.return_value(code, own.value);
             }
-            // `SupportModule::bytes` emits it with `run_forms`, as it is no resume function.
-            Support::RunForms => {
+            Support::Interpret => {
+                code.local_get(own.record).local_get(own.value);
+                convention.call_runtime(code, Control::Interpret);
+                convention.interpreted(code, own.first);
+            }
+            // `SupportModule::bytes` emits the others with functions of their own, since they are no resume functions.
+            _ => {
                 code.unreachable();
             }
         }

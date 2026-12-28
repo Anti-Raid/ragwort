@@ -204,7 +204,7 @@ Compiled code decrements the `u64` counter at `gc_work_addr()` by `work_per_fuel
 
 The runtime then does the GC work that is due, sets the next pause point, and calls `ContinueRun`, which delivers `#<void>` into the paused record. If the budget is spent (`pause_at` was `0`) or another fatal status comes up, it ends the run instead: `unwind_run` kills any coroutines entered during the run, pops everything down to the innermost `entry` record, and restores the outer `marks` and `winders`.
 
-### The 17 Support Functions
+### The 31 Support Functions
 
 These functions are generated and merged into the runtime when it is built. Each has a slot in the runtime's function table, which the linker picks, and `gcc_support_slot(number)` returns it:
 
@@ -227,8 +227,11 @@ These functions are generated and merged into the runtime when it is built. Each
 | `14` | `EnterClose` | `(co, renew)`: calls `gcc_coroutine_close`. |
 | `15` | `EnterCall` | `(proc, VALUES)`: calls `proc` with the `Window.count` values on top of the stack. `proc` is also in the slot below them. A closure with exactly that many parameters is called directly, and any other procedure through `Apply`. |
 | `16` | `ContinueRun` | Goes on after `STATUS_PAUSED`: returns `#<void>` into the paused record. |
+| `17` | `Interpret` | Resume of the record of a [bytecode function](#8-bytecode-functions): calls `gcc_interpret(record, val)`. |
+| `18`–`24` | `Call0`..`Call6` | The function in the slot of a bytecode function with that many parameters: calls `gcc_call_bytecode`. |
+| `25`–`30` | `CallRest1`..`CallRest6` | The same for a listed closure, whose last parameter is a list. |
 
-The last five are the ones the runtime itself calls, all as `(i64, i64) -> i64`. Before it calls one of the first four, the runtime writes an entry record below the values of the run: a `HostEntry` record for `EnterResume` and `EnterRaiseIn`, and an `entry` record for the others. The record saves the winders and the delimiter, and the runtime then resets marks and winders to `()`. Each of these five first reads the runtime's addresses, such as `gc_stack_window()`, into globals that all support functions use. So there is nothing to initialize, and a copy of the runtime's memory works in a new instance.
+`EnterResume` to `ContinueRun` are the five that the runtime itself calls, all as `(i64, i64) -> i64`. Before it calls one of the first four, the runtime writes an entry record below the values of the run: a `HostEntry` record for `EnterResume` and `EnterRaiseIn`, and an `entry` record for the others. The record saves the winders and the delimiter, and the runtime then resets marks and winders to `()`. Each of these five first reads the runtime's addresses, such as `gc_stack_window()`, into globals that all support functions use. So there is nothing to initialize, and a copy of the runtime's memory works in a new instance.
 
 ---
 
@@ -283,3 +286,39 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
   - Scheme `co/resume` refuses `CORO_WAITING` (`not-pending`); `coroutine-state` reports `5` (`waiting`).
   - Host `gcc_coroutine_host_resume` / `gcc_coroutine_host_resume_error` accept the **outermost** `CORO_WAITING` coroutine, restore the whole chain back to `CORO_RUNNING`, and resume execution in the **innermost** coroutine.
   - `co/close` / `co/reset` accept the outermost `CORO_WAITING` coroutine (closing the entire chain) and refuse inner ones with `not-pending`.
+
+---
+
+## 8. Bytecode Functions
+
+A load with `compiler_options.lite` compiles to bytecode, which a loop inside the runtime runs (`runtime/wasm/gc/src/lite/`). Bytecode functions follow the same convention as compiled ones, so the two call each other without knowing it, and `call/cc`, marks, guards, winders and coroutines work across both.
+
+**Closures.** A bytecode function has a slot in the function table for each of its clauses, one after the other. Its closure is an ordinary `WasmClosure` or `WasmCaseClosure` with that slot. It has one more item than it has upvalues: the last one is the function's `LiteCode`, which owns the bytecode. The slot holds the support function `Call<n>` or `CallRest<n>` that fits the parameters. When the code is freed, its slots are used for other functions.
+
+**Records.** The frame of a bytecode function is a `call` record whose resume function is `Interpret`:
+
+| Slot | Contents |
+| --- | --- |
+| `0`–`2` | The record header. |
+| `3` | The closure. It keeps the code alive. |
+| `4`... | The registers. |
+
+The size word has three things more, above the kind:
+
+| Bits | Contents |
+| --- | --- |
+| `35` | The call in progress wants exactly one value. |
+| `36` | The record goes on without the returned value. The runtime sets this for a pause and for the handler of a guard. |
+| `37`–`63` | The operation to go on with. |
+
+The size of the record is written when the function calls another one. It then ends where the record of the called function starts, which is also where the results go.
+
+**Leaving the loop.** Calls between bytecode functions stay inside the loop. Everything else goes back to the support function that entered it:
+
+- A return into a record of compiled code: the result is that record's offset, with the value in `Window.value`.
+- A call of a compiled procedure: the result is `1`. The procedure is in `Window.value`, and its arguments are on top of the stack, with their number in `Window.count`. Four free slots are below them, so that the call can write a record there.
+- A pause or a fatal status: the result is that status, negated.
+
+Host calls and collections don't leave the support function. The loop closes the heap, does the work, and starts again.
+
+**Guards.** The guards of a bytecode function are in a table beside its operations, by ranges of operations, and not in `gcc_add_guard`'s map. To land in one, the runtime writes the handler's operation into the size word and the raised value into the handler's register. A guard whose body makes calls first saves the winders in a register, so a raise can skip a guard inside a winder that it leaves, as in compiled code. The search costs one unit of work for each record and one for each guard in the table of a bytecode function.

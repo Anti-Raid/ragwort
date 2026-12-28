@@ -7,22 +7,22 @@ mod sites;
 
 use ragwort_common_core::module::Modules;
 use ragwort_common_core::objects::{Module, ModuleFields};
-use ragwort_common_core::packed::{I24, Packed};
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::vector::Vectors;
-use ragwort_wasm_layout::lite::{LiteBody, LiteClause};
-use ragwort_wasm_layout::objects::{LiteClosure, LiteClosureFields, LiteCode, LiteCodeFields};
+use ragwort_wasm_layout::lite::LiteBody;
+use ragwort_wasm_layout::objects::{
+    LiteCode, LiteCodeFields, WasmCaseClosure, WasmCaseClosureFields, WasmClauses, WasmClausesFields, WasmClosure, WasmClosureFields,
+};
 
 use crate::compiler::{Called, RuntimeAccess};
-use crate::front::{CompileError, Compiled, Lowered, Made, MachineOp, Request, ir, module};
-use crate::passes::{CompilerOptions, Pipeline, Prim};
+use crate::front::{CompileError, Compiled, Lowered, Made, ir, module};
+use crate::passes::{CompilerOptions, Pipeline};
 use emit::{Constant, Function, ToLite};
-use op::{Op, WANT_ALL, WANT_NONE};
 use sites::SiteTable;
 
-/// Compiles forms into [`LiteClosure`]s, which need no linking.
+/// Compiles forms into closures of bytecode functions, which need no linking by the host.
 pub struct LiteCompiler<'r> {
     runtime: &'r dyn RuntimeAccess,
     pub(crate) options: CompilerOptions,
@@ -31,43 +31,6 @@ pub struct LiteCompiler<'r> {
 impl<'r> LiteCompiler<'r> {
     pub fn new(runtime: &'r dyn RuntimeAccess, options: CompilerOptions) -> Self {
         LiteCompiler { runtime, options }
-    }
-
-    /// Returns whether the tier has the primitive `prim`. A call of another one raises an error.
-    pub(crate) fn supports(prim: Prim) -> bool {
-        match prim {
-            Prim::Request(request) => matches!(
-                request,
-                Request::Raise
-                    | Request::RaiseAgain
-                    | Request::Apply
-                    | Request::Collect
-                    | Request::Receive
-                    | Request::Take
-                    | Request::Resume
-                    | Request::ResumeError
-                    | Request::Yield
-                    | Request::Close
-                    | Request::Reset
-                    | Request::Finally
-                    | Request::DebugInfo
-                    | Request::DebugTraceback
-            ),
-            Prim::Machine(op) => matches!(
-                op,
-                MachineOp::CaughtTrace
-                    | MachineOp::ErrorObjectIrritants
-                    | MachineOp::ErrorObjectTraceback
-                    | MachineOp::ErrorObjectWho
-                    | MachineOp::MakeCoroutine
-                    | MachineOp::CoroutineState
-                    | MachineOp::Running
-                    | MachineOp::Winders
-                    | MachineOp::SetWinders
-                    | MachineOp::MakeWinder
-            ),
-            Prim::Host { .. } | Prim::Intrinsic(_) | Prim::Slot(..) | Prim::Values | Prim::Taken => true,
-        }
     }
 
     pub(crate) fn compile<'id, 'gc>(
@@ -102,7 +65,7 @@ impl<'r> LiteCompiler<'r> {
             }
             templates.push(Made { slot: snapshot.slot, inline, whole: snapshot.whole });
         }
-        let thunk = Self::link(mc, module, &constants, emitted.functions, names)?;
+        let thunk = self.link(mc, module, &constants, emitted.functions, names)?;
         Ok(Compiled { thunk, templates })
     }
 
@@ -114,10 +77,11 @@ impl<'r> LiteCompiler<'r> {
 
     /// Puts the functions of a form into the arena, and returns a closure of the first one.
     fn link<'gc>(
+        &self,
         mc: &Mutation<'gc>,
         module: Gc<'gc, Module>,
         templates: &[Value<'gc>],
-        functions: Vec<Function<'gc>>,
+        mut functions: Vec<Function<'gc>>,
         origins: &ir::Origins<'gc>,
     ) -> Result<Value<'gc>, CompileError> {
         let vectors = Vectors::new(mc);
@@ -126,6 +90,16 @@ impl<'r> LiteCompiler<'r> {
         } else {
             vectors.immutable_from_slice(templates).map_err(|_| CompileError::OutOfMemory)?.value(mc)
         };
+        let mut clauses = 0;
+        for function in &functions {
+            // A function without clauses still has a slot, by which its closures are known.
+            clauses += function.body.clauses.len().max(1);
+        }
+        // Those of the functions of one form follow each other.
+        let mut slots = self.runtime.take_slots(u32::try_from(clauses).map_err(|_| CompileError::TooLarge)?).ok_or(CompileError::OutOfMemory)?;
+        for function in &mut functions {
+            function.body.slots = slots.split(function.body.clauses.len().max(1) as u32);
+        }
         let mut codes: Vec<Option<Value<'gc>>> = vec![None; functions.len()];
         let mut first = None;
         // A function comes before the ones inside it, whose code it refers to, so the last one is made first.
@@ -137,8 +111,13 @@ impl<'r> LiteCompiler<'r> {
             }
             let bytes = function.body.bytes();
             Pipeline::admit_bytes(mc, bytes, bytes)?;
+            let clauses = Self::clauses(mc, &function.body)?;
             let body = mc.frozen_owning(function.body, bytes).map_err(|_| CompileError::OutOfMemory)?;
-            let code = LiteCode::new(mc, Some(module), templates, body, function.constants.len(), Value::NULL).map_err(|_| CompileError::OutOfMemory)?;
+            let code =
+                LiteCode::new(mc, Some(module), templates, clauses, body, function.constants.len(), Value::NULL).map_err(|_| CompileError::OutOfMemory)?;
+            if let Some(body) = code.body(mc) {
+                self.runtime.publish(body);
+            }
             for (index, constant) in function.constants.into_iter().enumerate() {
                 let value = match constant {
                     Constant::Value(value) => value,
@@ -151,52 +130,51 @@ impl<'r> LiteCompiler<'r> {
             first = Some(code);
         }
         let code = first.ok_or(CompileError::InvalidIrFound("a form without a function"))?;
-        let closure = LiteClosure::new(mc, Some(code), 0, Value::NULL).map_err(|_| CompileError::OutOfMemory)?;
-        Ok(Value::object(mc, closure))
+        Self::closure(mc, code).map_err(|_| CompileError::OutOfMemory)
+    }
+
+    /// Returns the clause table for the closures of a function with more than one clause.
+    fn clauses<'gc>(mc: &Mutation<'gc>, body: &LiteBody) -> Result<Option<Gc<'gc, WasmClauses>>, CompileError> {
+        if body.clauses.len() == 1 {
+            return Ok(None);
+        }
+        let made = WasmClauses::new(mc, body.clauses.len(), 0).map_err(|_| CompileError::OutOfMemory)?;
+        for (index, clause) in body.clauses.iter().enumerate() {
+            made.items(mc).set(mc, index, index as u64 | u64::from(clause.arity()) << 32);
+        }
+        Ok(Some(made))
+    }
+
+    /// Makes a closure of the function `code`. Its upvalues are to be set before anything reads them.
+    pub fn closure<'gc>(mc: &Mutation<'gc>, code: Gc<'gc, LiteCode>) -> Result<Value<'gc>, OutOfMemory> {
+        let body = code.body(mc).ok_or_else(|| mc.out_of_memory())?;
+        let upvalues = usize::from(body.upvalues);
+        let (first, held) = (body.slots.first(), Value::object(mc, code));
+        if let (None, [clause]) = (code.clauses(mc), &*body.clauses) {
+            return Ok(Value::object(mc, WasmClosure::new(mc, first, clause.arity(), upvalues + 1, held)?));
+        }
+        Ok(Value::object(mc, WasmCaseClosure::new(mc, first, code.clauses(mc), upvalues + 1, held)?))
+    }
+
+    /// Returns the code of `procedure` if it is a closure of a bytecode function.
+    pub fn code_of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Gc<'gc, LiteCode>> {
+        let last = if let Some(closure) = procedure.downcast::<WasmClosure>(mc) {
+            let items = closure.items(mc);
+            items.get(items.len().checked_sub(1)?)
+        } else {
+            let items = procedure.downcast::<WasmCaseClosure>(mc)?.items(mc);
+            items.get(items.len().checked_sub(1)?)
+        };
+        // No program sees such a value, so it is no captured variable of compiled code.
+        last.downcast::<LiteCode>(mc)
     }
 
     pub(crate) fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, ragwort_common_core::Fault> {
         self.runtime.run(mc, procedure, args, fuel)
     }
 
-    pub(crate) fn is_transformer<'gc>(mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-        value.downcast::<LiteClosure>(mc).is_some()
-    }
-
-    /// Returns the procedure that calls each of `forms`, a list of procedures without parameters, and returns what the last one does.
-    pub fn forms_procedure<'gc>(mc: &Mutation<'gc>, module: Gc<'gc, Module>, forms: Value<'gc>) -> Result<Value<'gc>, OutOfMemory> {
-        // Register 0 holds the forms that are left, 1 the ones after the first of them, and 2 the called one. Register 3 is for its link.
-        let mut ops = vec![Op::Constant { to: 0, index: 0 }.pack()];
-        if forms == Value::NULL {
-            ops = vec![Op::Constant { to: 0, index: 1 }.pack(), Op::Return { from: 0 }.pack()];
-        } else {
-            let back = I24::new(-7).ok_or_else(|| mc.out_of_memory())?;
-            for op in [
-                Op::Cdr { to: 1, from: 0 },
-                Op::IsNull { to: 2, from: 1 },
-                Op::JumpIfTrue { test: 2, offset: 4 },
-                Op::Car { to: 2, from: 0 },
-                Op::Call { base: 2, count: 0, want: WANT_NONE },
-                Op::Move { to: 0, from: 1 },
-                Op::Loop { offset: back },
-                Op::Car { to: 2, from: 0 },
-                // Not a tail call, which a traceback would show.
-                Op::Call { base: 2, count: 0, want: WANT_ALL },
-                Op::ReturnTop { base: 2 },
-            ] {
-                ops.push(op.pack());
-            }
-        }
-        let clause = LiteClause { required: 0, optional: 0, rest: false, entry: 0 };
-        let body = LiteBody { ops: ops.into(), clauses: [clause].into(), guards: [].into(), registers: 4, upvalues: 0, exact: 0, cells: [].into(), sites: None };
-        let bytes = body.bytes();
-        let code = LiteCode::new(mc, Some(module), Value::FALSE, mc.frozen_owning(body, bytes)?, 2, Value::VOID)?;
-        code.items(mc).set(mc, 0, forms);
-        Ok(Value::object(mc, LiteClosure::new(mc, Some(code), 0, Value::NULL)?))
-    }
-
     /// Returns the constants of the inline templates of the form that made `procedure`, if it is of this tier.
     pub fn templates_of<'gc>(mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>> {
-        Some(procedure.downcast::<LiteClosure>(mc)?.code(mc)?.templates(mc))
+        Some(Self::code_of(mc, procedure)?.templates(mc))
     }
 }

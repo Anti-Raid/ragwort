@@ -573,6 +573,10 @@ impl Engine for Wasmtime {
             copy.set_fuel(fuel)?;
         }
         copy.copy_memory(runtime.memory.data(&instance.store), unused)?;
+        let (slots, made) = (instance.table.size(&instance.store), copy.table.size(&copy.store));
+        if made < slots {
+            copy.table.grow(&mut copy.store, slots - made, Ref::Func(None)).map_err(module_refused)?;
+        }
         for claim in &data.claims.held {
             if modules.iter().any(|module| Module::same(module, &claim.module)) {
                 copy.store.data_mut().claims.held.push(claim.clone());

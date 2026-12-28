@@ -650,7 +650,8 @@ pub fn init(limit_bytes: u32, roots: u32, seed: u64) -> i32 {
                 .and_then(|()| ragwort_common_types::table::Tables::register(&mut arena))
                 .and_then(|()| arena.register::<WasmWinder>())
                 .and_then(|()| arena.register::<WasmClosure>())
-                .and_then(|()| arena.register::<LiteClosure>());
+                .and_then(|()| arena.register::<WasmCaseClosure>())
+                .and_then(|()| arena.register::<LiteCode>());
             if registered.is_err() {
                 set_error(ERR_OUT_OF_MEMORY);
                 return -ERR_OUT_OF_MEMORY;

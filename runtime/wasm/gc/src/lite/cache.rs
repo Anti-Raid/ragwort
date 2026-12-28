@@ -30,6 +30,10 @@ impl<'gc> Machine<'_, 'gc> {
     /// Runs `intrinsic`, a read of the key of `cell`, on `args`, and fills the cell.
     #[inline(never)]
     pub(super) fn table_ref(&mut self, code: Gc<'gc, LiteCode>, cell: &LiteCell, intrinsic: Intrinsic, args: &[Value<'gc>]) -> Run<'gc, Value<'gc>> {
+        if intrinsic == Intrinsic::TableRef && Table::of(args[0]).is_none() {
+            // As on the full tier, the error does not name the default.
+            return Err(self.failed(intrinsic, Fault::WrongType, &args[..2]));
+        }
         let value = self.intrinsic(intrinsic, args)?;
         self.fill_cell(code, cell, args[0]);
         Ok(value)

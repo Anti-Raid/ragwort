@@ -18,7 +18,7 @@ use ragwort_common_core::Fault;
 use ragwort_common_core::packed::{I24, Packed};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_wasm_layout::lite::{LiteBody, LiteCell, LiteClause, LiteGuard};
+use ragwort_wasm_layout::lite::{LiteBody, LiteCell, LiteClause, LiteGuard, LiteSlots};
 
 use crate::front::{CompileError, MachineOp, Request, SlotOp};
 use crate::lite::op::{MAX_WANT, Op, WANT_ALL, WANT_BOUND, WANT_NONE, WANT_TAIL};
@@ -160,8 +160,8 @@ enum Task<'id> {
     Bind(Label),
     /// Binds the binding at `at`, then the ones after it, and goes on with the body.
     Let { binds: Span<'id, Bind<'id>>, at: usize, body: Id<'id>, dest: Dest, free: u32 },
-    /// Ends the body of the innermost guard.
-    EndGuard { label: Label, caught: u32 },
+    /// Ends the body of the innermost guard. The winders of its start are in register `winders`, if it saved them.
+    EndGuard { label: Label, caught: u32, winders: Option<u32> },
 }
 
 /// A guard whose body is being emitted.
@@ -320,6 +320,7 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
             upvalues,
             cells: code.cells.into(),
             sites: None,
+            slots: LiteSlots::NONE,
         };
         Ok(Some(Function { body, constants: code.constants, lambda, sites: code.sites }))
     }
@@ -362,7 +363,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                     self.look_at(free);
                     self.bindings(binds, at, body, dest, free)?;
                 }
-                Task::EndGuard { label, caught } => self.end_guard(label, caught)?,
+                Task::EndGuard { label, caught, winders } => self.end_guard(label, caught, winders)?,
             }
             self.todo[left..].reverse();
             self.todo_sites.resize(self.todo.len(), self.site);

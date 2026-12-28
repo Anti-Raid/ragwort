@@ -40,9 +40,9 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             Prim::Request(request) => self.request(request, args, dest, free),
             Prim::Host { index, .. } => {
                 let (first, base, want) = self.switch_row(dest, free)?;
-                self.push_row(args, first + 2);
+                self.push_row(args, first + super::calls::HEAD);
                 let want = Self::host_want(dest, want);
-                let op = match self.counted(args.len(), first + 2) {
+                let op = match self.counted(args.len(), first + super::calls::HEAD) {
                     Some(count) => Op::HostCall { base, count, want },
                     None => Op::HostCallTop { base, want },
                 };

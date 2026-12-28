@@ -38,11 +38,8 @@ impl<E: Engine> Code<E> {
 
     /// Sets the addresses of the runtime. Must be called after `gch_init`, before the runtime loads
     /// anything.
-    pub fn start(&self, runtime: &mut E::Cx<'_>, addresses: Addresses) -> Result<(), Fault> {
-        let own = E::table_size(runtime).map_err(|_| Fault::Malformed)?;
-        self.state.linked().start_at(own);
+    pub fn start(&self, addresses: Addresses) {
         let _ = self.addresses.set(addresses);
-        Ok(())
     }
 
     /// Returns what the host keeps for the runtime.

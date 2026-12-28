@@ -58,22 +58,17 @@ impl LinkedModule {
     }
 }
 
-/// The slots of a function table that no module has.
+/// The slots of a function table that modules had and that are free again.
+#[derive(Default)]
 pub struct FreeSlots {
-    /// The first slot that no module ever had.
-    next: u32,
-    /// The slots below `next` that dead modules had, as a first slot and a count. In order, and no range touches the next one.
+    /// Each range is a first slot and a count. They are in order, and no range touches the next one.
     ranges: Vec<(u32, u32)>,
 }
 
 impl FreeSlots {
-    /// Creates a table whose slots from `next` on are free.
-    pub fn new(next: u32) -> Self {
-        Self { next, ranges: Vec::new() }
-    }
-
-    /// Takes `size` slots that follow each other, and returns the first one.
-    pub fn take(&mut self, size: u32) -> Result<u32, Fault> {
+    /// Takes `size` slots that follow each other, and returns the first one. `end` is the current size of the table: without a free range
+    /// that is long enough, the slots start there, and the caller grows the table.
+    pub fn take(&mut self, size: u32, end: u32) -> Result<u32, Fault> {
         if let Some(index) = self.ranges.iter().position(|&(_, free)| free >= size) {
             let (base, free) = self.ranges[index];
             if free == size {
@@ -83,13 +78,15 @@ impl FreeSlots {
             }
             return Ok(base);
         }
-        let base = self.next;
-        self.next = base.checked_add(size).ok_or(Fault::OutOfMemory)?;
-        Ok(base)
+        end.checked_add(size).ok_or(Fault::OutOfMemory)?;
+        Ok(end)
     }
 
-    /// Gives back the `size` slots from `base` on, which [`FreeSlots::take`] returned.
+    /// Gives back the `size` slots from `base` on, which [`FreeSlots::take`] returned. The table must have all of them.
     pub fn give_back(&mut self, base: u32, size: u32) {
+        if size == 0 {
+            return;
+        }
         let index = self.ranges.partition_point(|&(other, _)| other < base);
         self.ranges.insert(index, (base, size));
         self.join(index);
@@ -111,7 +108,7 @@ impl FreeSlots {
 
 /// The modules that a runtime has linked. It is part of the runtime's [`State`](crate::host::State).
 pub struct LinkedModules {
-    /// The slots of the shared function table that no module has.
+    /// The slots of the shared function table that dead modules had.
     slots: RefCell<FreeSlots>,
     /// The linked modules that something can still run, by link number. No number is given out twice.
     known: RefCell<BTreeMap<u32, LinkedModule>>,
@@ -126,7 +123,7 @@ impl Default for LinkedModules {
     /// Creates the list of a runtime that has linked nothing.
     fn default() -> Self {
         Self {
-            slots: RefCell::new(FreeSlots::new(0)),
+            slots: RefCell::new(FreeSlots::default()),
             known: RefCell::new(BTreeMap::new()),
             next_link: Cell::new(0),
             collections: Cell::new(0),
@@ -156,17 +153,15 @@ impl LinkedModules {
         self.known.borrow().get(&link).map(|module| module.base).ok_or(Fault::Malformed)
     }
 
-    /// Leaves the table slots below `first` to the runtime's own functions. Must be called before any slot is taken.
-    pub fn start_at(&self, first: u32) {
-        *self.slots.borrow_mut() = FreeSlots::new(first);
+    /// Takes `size` table slots that follow each other for a module, and returns the first one. `end` is the current size of the table.
+    ///
+    /// The runtime grows the table for functions of its own, so the size must be read right before this. The caller then links the module
+    /// before anything else runs.
+    pub fn take_slots(&self, size: u32, end: u32) -> Result<u32, Fault> {
+        self.slots.borrow_mut().take(size, end)
     }
 
-    /// Takes `size` table slots that follow each other for a module, and returns the first one.
-    pub fn take_slots(&self, size: u32) -> Result<u32, Fault> {
-        self.slots.borrow_mut().take(size)
-    }
-
-    /// Gives back slots of [`LinkedModules::take_slots`] whose module was not linked.
+    /// Gives back slots of [`LinkedModules::take_slots`] whose module was not linked. The table must have all of them.
     pub fn give_back(&self, base: u32, size: u32) {
         self.slots.borrow_mut().give_back(base, size);
     }

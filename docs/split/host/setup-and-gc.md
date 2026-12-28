@@ -15,7 +15,7 @@ To run Ragwort (both the runtime and the Scheme modules it compiles), your WebAs
 - **Tail calls** (`return_call`, `return_call_indirect`) — required by compiled Scheme code so deep recursion and continuations never overflow the Wasm call stack. There is no trampoline fallback.
 - **Multi-value returns** — used by compiled code and typed host-function imports.
 - **Fixed-width SIMD** (`simd128`).
-- **Standard post-MVP features** used by the runtime itself: bulk memory operations, sign-extension ops, and non-trapping float-to-int conversions. (The runtime module itself does *not* use reference types, tail calls, multi-value, SIMD, or mutable-global imports.)
+- **Standard post-MVP features** used by the runtime itself: bulk memory operations, sign-extension ops, non-trapping float-to-int conversions, and the table instructions of the reference types proposal (`table.grow`, `table.get`, `table.set`), with which it adds functions to its own table.
 
 Engines without all of these features are not supported. Note also that the ABI is **not stable across builds** — always pair `ragwort_wasm_gc.wasm` with its matching `assets/ragwort_wasm_gc.layout.json` (see [Layout Stamp Check](#3-initialization-and-the-layout-stamp)).
 

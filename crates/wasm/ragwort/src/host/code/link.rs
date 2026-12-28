@@ -76,11 +76,13 @@ impl<E: Engine> Linker<E> {
         }
         self.free_dead(&BaseHost::new(runtime, &addresses), state)?;
         let size = header.table_size;
-        let base = state.linked().take_slots(size)?;
+        let base = state.linked().take_slots(size, Self::table_size(runtime)?)?;
         let code = match Self::instantiate(runtime, bytes, base, size) {
             Ok(code) => code,
             Err(fault) => {
-                state.linked().give_back(base, size);
+                // The table may not have grown yet. Slots that it does not have could become the runtime's.
+                let made = Self::table_size(runtime)?.saturating_sub(base).min(size);
+                state.linked().give_back(base, made);
                 return Err(fault);
             }
         };
@@ -91,6 +93,11 @@ impl<E: Engine> Linker<E> {
             BaseHost::new(runtime, &addresses).call_status(Export::ProgramLinked, &[program, u64::from(link)])?;
         }
         Ok(link)
+    }
+
+    /// Returns how many slots the function table has.
+    fn table_size(runtime: &E::Cx<'_>) -> Result<u32, Fault> {
+        E::table_size(runtime).map_err(|_| Fault::Malformed)
     }
 
     /// Forgets the modules that nothing can run any more: see [`LinkedModules::free_dead`](crate::host::linked::LinkedModules::free_dead).
@@ -114,6 +121,7 @@ impl<E: Engine> Linker<E> {
     /// Links each module that something can still run into `runtime`, which [`Linker::copy`] made, at the table slots
     /// that it has. If that fails, this linker goes on with the runtime that it had.
     pub fn relink(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, state: &State) -> Result<(), Fault> {
+        BaseHost::new(runtime, &addresses).fill_table()?;
         let mut instances = Vec::new();
         for link in state.linked().numbers() {
             let module = state.linked().get(link)?;

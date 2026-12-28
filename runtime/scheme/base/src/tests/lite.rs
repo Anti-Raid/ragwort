@@ -230,14 +230,6 @@ fn an_endless_loop_runs_out_of_fuel() {
     }
 }
 
-#[test]
-fn an_operation_that_lite_does_not_have_raises_when_it_runs() {
-    let mut repl = lite_arena(1 << 24);
-    assert_eq!(written(&mut repl, "one", "(define (escape) (call/cc (lambda (k) (k 1)))) 'loaded", &LITE), "loaded");
-    let caught = "(guard (e (#t (error-object-message e))) (call/cc (lambda (k) (k 1))))";
-    assert_eq!(written(&mut repl, "two", caught, &LITE), "\"call/cc is not supported by ragwort-lite\"");
-}
-
 /// Runs each of `programs` as a module of its own on both tiers, which must agree, and returns what they wrote.
 fn each_on_both(programs: &[&str]) -> Vec<String> {
     let (mut on_lite, mut on_full) = (lite_arena(1 << 24), arena());
@@ -411,16 +403,6 @@ fn a_program_can_tell_that_it_runs_on_the_lite_tier() {
     assert_eq!(written(&mut arena(), "main", text, &CompilerOptions::DEFAULT), "(full #f both)");
 }
 
-/// The lite tier has no continuation marks, so the value of a parameter never changes there.
-#[test]
-fn parameterize_is_an_error_on_the_lite_tier() {
-    let mut repl = lite_arena(1 << 24);
-    let define = "(define p (make-parameter 5 (lambda (x) (* x 2))))";
-    assert_eq!(written(&mut repl, "read", &format!("{define} (p)"), &LITE), "10");
-    let used = written(&mut repl, "used", &format!("{define} (define ran #f) (guard (e (#t (list (error-object-message e) ran))) (parameterize ((p 1)) (set! ran #t)))"), &LITE);
-    assert_eq!(used, "(\"parameterize is not supported by ragwort-lite\" #f)");
-}
-
 #[test]
 fn dynamic_wind_runs_its_thunks_in_order() {
     let results = each_on_both(&[
@@ -512,7 +494,93 @@ fn a_closed_coroutine_runs_the_afters_that_it_waits_in() {
     assert_eq!(results[12], "1999");
 }
 
-/// `winders` and the operations around it are the same on both tiers, but only `dynamic-wind` makes a raise run them in lite.
+/// A raise runs the winders between it and its guard, also those that a program sets without `dynamic-wind`.
+#[test]
+fn a_raise_runs_winders() {
+    let start = "(define log '()) (define (note x) (set! log (cons x log)))
+        (define (wind name thunk)
+          (let ((outside (rg/intr winders)))
+            (rg/intr set-winders! (rg/intr cons (rg/intr make-winder void (lambda () (note name))) outside))
+            (let ((result (thunk))) (rg/intr set-winders! outside) result)))
+        (define (depth) (length (rg/intr winders)))
+        (define call #f) (set! call (lambda (f) (f)))";
+    let programs = [
+        "(let ((got (guard (e (#t (note 'handler) (list e (depth)))) (wind 'outer (lambda () (wind 'inner (lambda () (raise 'x)))))))) (list got (reverse log)))",
+        // The guard is inside one winder and outside the other one.
+        "(let ((got (wind 'outer (lambda () (guard (e (#t (note 'handler) (list e (depth)))) (wind 'inner (lambda () (raise 'x)))))))) (list got (reverse log) (depth)))",
+        // No clause holds, so the value goes on to the next guard.
+        "(let ((got (guard (e (#t (list 'last e))) (wind 'outer (lambda () (guard (e ((eq? e 'y) 'wrong)) (wind 'inner (lambda () (raise 'x))))))))) (list got (reverse log)))",
+        // A fault, in a function of its own and in the one with the guard.
+        "(let ((got (guard (e (#t (error-object-kind e))) (wind 'a (lambda () (car (call (lambda () 5)))))))) (list got (reverse log)))",
+        "(define (f x) (guard (e (#t (list (error-object-kind e) (depth)))) (car x))) (list (wind 'a (lambda () (f 5))) (reverse log))",
+        // The function changes the winders itself.
+        "(define (f) (guard (e (#t (list e (depth)))) (rg/intr set-winders! (list (rg/intr make-winder void (lambda () (note 'own))))) (call (lambda () (raise 'x)))))
+         (list (f) (reverse log))",
+        // The thunk of a winder raises: that value replaces the first one.
+        "(let ((got (guard (e (#t e)) (rg/intr set-winders! (list (rg/intr make-winder void (lambda () (raise 'second))))) (raise 'first)))) (list got (depth)))",
+        // The handler is entered again with the winders of its guard.
+        "(define again #f) (define count 0)
+         (define (f) (guard (e (#t (set! count (+ count 1)) (list e count (depth)))) (wind 'a (lambda () (raise (call/cc (lambda (k) (set! again k) 0)))))))
+         (define (run) (let ((got (f))) (if (< count 3) (again count) (list got (reverse log)))))
+         (run)",
+        "(define co (make-coroutine (lambda () (guard (e (#t (list e (depth)))) (wind 'co (lambda () (co/yield (depth)) (raise 'x)))))))
+         (wind 'main (lambda () (let* ((first (co/resume co)) (second (co/resume co))) (list first second (depth) log))))",
+        "(define (loop n) (if (= n 0) 'done (begin (guard (e (#t e)) (wind 'a (lambda () (raise (make-vector 20 n))))) (set! log '()) (loop (- n 1))))) (list (loop 20000) (depth))",
+    ];
+    let programs: Vec<String> = programs.iter().map(|program| format!("{start} {program}")).collect();
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    let results = each_on_both(&programs);
+    assert_eq!(results[0], "((x 0) (inner outer handler))");
+    assert_eq!(results[1], "((x 1) (inner handler) 0)");
+    assert_eq!(results[2], "((last x) (inner outer))");
+    assert_eq!(results[5], "((x 0) (own))");
+    assert_eq!(results[6], "(second 0)");
+    assert_eq!(results[8], "(1 (x 0) 1 (co))");
+}
+
+/// A jump leaves the inner guard of a function before the thunk of a winder raises, so the outer guard of the function catches the value.
+#[test]
+fn an_outer_guard_catches_what_a_jump_out_of_the_inner_one_raises() {
+    let program = "(define (f k) (guard (e (#t (list 'outer e (length (rg/intr winders)))))
+           (rg/intr set-winders! (list (rg/intr make-winder void (lambda () (raise 'late)))))
+           (guard (e (#t (list 'inner e))) (k 1) 'back)))
+         (call/ec (lambda (k) (f k)))";
+    assert_eq!(written(&mut lite_arena(1 << 24), "main", program, &LITE), "(outer late 0)");
+}
+
+/// A continuation leaves the thunk of a `dynamic-wind`, and `after` raises. The nearest guard around the `dynamic-wind` catches that, also when
+/// all of it is in one function.
+#[test]
+fn guards_catch_what_an_after_thunk_raises() {
+    let late = "(lambda () (raise 'late))";
+    let results = each_on_both(&[
+        &format!("(define (f k) (guard (e (#t (list 'outer e))) (dynamic-wind void (lambda () (k 1) 2) {late}))) (call/ec (lambda (k) (f k)))"),
+        &format!("(define (f k) (guard (e (#t (list 'outer e))) (dynamic-wind void (lambda () (k 1) 2) {late}))) (call/cc (lambda (k) (f k)))"),
+        &format!("(define (f k) (guard (e (#t (list 'outer e))) (dynamic-wind void (lambda () (guard (e (#t (list 'inner e))) (k 1) 2)) {late}))) (call/ec (lambda (k) (f k)))"),
+        &format!("(define (f k) (guard (e (#t (list 'outer e))) (guard (e ((eq? e 'no) 'wrong)) (dynamic-wind void (lambda () (k 1) 2) {late})))) (call/ec (lambda (k) (f k)))"),
+        &format!("(define (f) (guard (e (#t (list 'outer e))) (dynamic-wind void (lambda () (guard (e ((eq? e 'no) 'wrong)) (raise 'x))) {late}))) (f)"),
+    ]);
+    assert_eq!(results, ["(outer late)"; 5]);
+}
+
+/// The capture takes the segment over, and the records come back into a new one, which has no room yet for all registers of `wide`. A value
+/// that is written past the end is lost once the memory there is used for something else.
+#[test]
+fn a_return_after_a_capture_makes_room_for_the_caller() {
+    for count in [10, 600, 900] {
+        let (bindings, names) = (wide_bindings(count), wide_names(count));
+        let program = format!(
+            "(define step #f) (set! step (lambda (n) (make-vector 50 n) (list (+ n 1)))) (define saved #f) (define entered 0)
+             (define (narrow n) (if (= n 0) (call/cc (lambda (k) (set! saved k) 0)) (+ 1 (narrow (- n 1)))))
+             (define (wide) (let ((x (narrow 300))) (let ({bindings}) (list x (apply + (append {names}))))))
+             (define (run) (let ((got (wide))) (set! entered (+ entered 1)) (if (< entered 3) (saved (* entered 1000)) (list got entered))))
+             (run)"
+        );
+        assert_eq!(each_on_both(&[&program]), [format!("((2300 {}) 3)", count * (count + 1) / 2)], "{count}");
+    }
+}
+
+/// `winders` and the operations around it are the same on both tiers.
 #[test]
 fn winders_are_checked_and_belong_to_their_coroutine() {
     let results = each_on_both(&[
@@ -1359,4 +1427,204 @@ fn sealed_and_strict_literals_catch_wrong_keys() {
               (guard (e (#t (error-object-message e))) a.nope) (guard (e (#t (error-object-message e))) (table-ref a 'nope)))";
     let expected = "(#table((x . 9) (y . 2)) #table((x . 5) (y . 2)) #t #t 104 no-field no-field no-field 1 no-field no-field 3 \"no such field\" \"no such field\")";
     assert_eq!(on_both(program), expected);
+}
+
+#[test]
+fn continuations_agree_on_both_tiers() {
+    let written = each_on_both(&[
+        "(+ 1 (call/cc (lambda (k) (k 1) 5)))",
+        "(+ 1 (call/cc (lambda (k) 5)))",
+        "(call-with-values (lambda () (call/cc (lambda (k) (k 1 2 3)))) list)",
+        // A continuation that is entered three times.
+        "(define saved #f) (define count 0)
+         (define (run) (let ((x (call/cc (lambda (k) (set! saved k) 0)))) (set! count (+ count 1)) (if (< x 3) (saved (+ x 1)) (list x count))))
+         (run)",
+        // Each part of the recursion goes on once more with its old variables.
+        "(define saved #f) (define again #t)
+         (define (sum n) (if (= n 0) (call/cc (lambda (k) (set! saved k) 0)) (+ n (sum (- n 1)))))
+         (define (run) (let ((total (sum 50))) (if again (begin (set! again #f) (saved 1000)) total)))
+         (run)",
+        "(define (find wanted items) (call/ec (lambda (return) (for-each (lambda (item) (if (eq? item wanted) (return 'found) #f)) items) 'missing)))
+         (list (find 'b '(a b c)) (find 'd '(a b c)))",
+        "(define late #f) (call/ec (lambda (k) (set! late k))) (guard (e (#t (error-object-message e))) (late 1))",
+        "(define trail '()) (define (note x) (set! trail (cons x trail)))
+         (define saved #f)
+         (define (run) (let ((x (dynamic-wind (lambda () (note 'in)) (lambda () (call/cc (lambda (k) (set! saved k) 1))) (lambda () (note 'out))))) (if (< x 3) (saved (+ x 1)) (reverse trail))))
+         (run)",
+        // A tail call of `call/cc` leaves no record behind.
+        "(define (loop n) (if (= n 0) 'done (call/cc (lambda (k) (loop (- n 1)))))) (loop 100000)",
+        "(define (loop n) (if (= n 0) 'done (begin (call/cc (lambda (k) (k n))) (loop (- n 1))))) (loop 20000)",
+        "(guard (e (#t (list 'caught e))) (call/cc (lambda (k) (raise 'inside))))",
+        "(guard (e (#t (error-object-message e))) (call/cc 5))",
+        "(guard (e (#t (error-object-message e))) (call/cc (lambda () 1)))",
+        "(define co (make-coroutine (lambda () (+ 1 (call/cc (lambda (k) (co/yield 'paused) (k 41))))))) (list (co/resume co) (co/resume co))",
+    ]);
+    assert_eq!(written[4], "2275");
+}
+
+#[test]
+fn marks_and_parameters_agree_on_both_tiers() {
+    each_on_both(&[
+        "(define p (make-parameter 5 (lambda (x) (* x 2)))) (list (p) (parameterize ((p 1)) (p)) (p))",
+        "(define p (make-parameter 1)) (define q (make-parameter 2))
+         (define (both) (list (p) (q)))
+         (list (both) (parameterize ((p 10) (q 20)) (list (both) (parameterize ((q 30)) (both)) (both))) (both))",
+        "(define p (make-parameter 1)) (guard (e (#t (list e (p)))) (parameterize ((p 2)) (raise (p))))",
+        "(define p (make-parameter 1)) (define saved #f) (define again #t)
+         (define (run) (let ((x (parameterize ((p 2)) (call/cc (lambda (k) (set! saved k) 0)) (p)))) (if again (begin (set! again #f) (saved 0)) (list x (p)))))
+         (run)",
+        "(define p (make-parameter 1))
+         (define co (parameterize ((p 2)) (make-coroutine (lambda () (co/yield (p)) (parameterize ((p 3)) (co/yield (p))) (p)))))
+         (list (co/resume co) (p) (co/resume co) (co/resume co) (p))",
+        // The mark of a tail call takes the place of the one before it.
+        "(define p (make-parameter 0)) (define (loop n) (if (= n 0) (p) (parameterize ((p n)) (loop (- n 1))))) (loop 50000)",
+        "(define p (make-parameter 0)) (define (f) (values (p) 2)) (call-with-values (lambda () (parameterize ((p 1)) (f))) list)",
+        "(define p (make-parameter 0)) (guard (e (#t (list (error-object-message e) (p)))) (parameterize ((p 1)) (5)))",
+    ]);
+}
+
+/// Loads `library` as the module `lib` and then each of `programs`, on every pair of tiers and with the libraries of both tiers. A program
+/// must write the same each time, and with `reports` also raise with the same report. Returns what they wrote.
+fn on_every_mix(library: &str, programs: &[&str], reports: bool) -> Vec<String> {
+    let tiers = [CompilerOptions::DEFAULT, LITE];
+    let mut expected: Vec<String> = Vec::new();
+    for setup in 0..8 {
+        let mut repl = if setup & 1 == 0 {
+            arena()
+        } else {
+            lite_arena(1 << 24)
+        };
+        let (first, second) = (&tiers[setup >> 1 & 1], &tiers[setup >> 2]);
+        written(&mut repl, "lib", library, first);
+        for (index, program) in programs.iter().enumerate() {
+            let (raised, mut result) = ended(&mut repl, &format!("main{index}"), &format!("(require lib)\n{program}"), second);
+            if raised && !reports {
+                result.truncate(result.find('\n').unwrap_or(result.len()));
+            }
+            if setup == 0 {
+                expected.push(result);
+            } else {
+                assert_eq!(result, expected[index], "lite libraries: {}, lite library: {}, lite program: {}\n{program}", setup & 1, setup >> 1 & 1, setup >> 2);
+            }
+        }
+    }
+    expected
+}
+
+#[test]
+fn the_tiers_call_each_other_with_any_arguments() {
+    let library = "(provide none one three six seven many optional either apply-it)
+        (define (none) 'none) (define (one a) (list a)) (define (three a b c) (list c b a))
+        (define (six a b c d e f) (list a b c d e f)) (define (seven a b c d e f g) (list g f e d c b a))
+        (define (many a . rest) (list a rest)) (define (optional a (b 'b) (c (list a b)) . rest) (list a b c rest))
+        (define either (case-lambda (() 0) ((a) (list 1 a)) ((a b . rest) (list 2 a b rest))))
+        (define (apply-it f . args) (apply f args))";
+    let program = "(define (gather . all) all) (define (two a b) (cons a b)) (define (last a b c d e f g h) h)
+        (list (none) (one 1) (three 1 2 3) (six 1 2 3 4 5 6) (seven 1 2 3 4 5 6 7) (many 1) (many 1 2) (many 1 2 3 4 5 6 7 8 9)
+              (optional 1) (optional 1 2) (optional 1 2 3) (optional 1 2 3 4 5 6 7 8) (either) (either 1) (either 1 2) (either 1 2 3 4 5 6 7 8)
+              (apply-it gather) (apply-it gather 1 2 3 4 5 6 7 8) (apply-it two 1 2) (apply-it last 1 2 3 4 5 6 7 8)
+              (apply seven '(1 2 3 4 5 6 7)) (map one '(1 2 3)) (map (lambda (x) (apply-it one x)) '(1 2)))";
+    let mut programs = vec![program.to_string()];
+    for wrong in ["(none 1)", "(three 1 2)", "(seven 1)", "(many)", "(optional)", "(apply-it (lambda (a b) a) 1)", "(apply-it 5 1)", "(5)"] {
+        programs.push(format!("(guard (e (#t (error-object-message e))) {wrong})"));
+    }
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    on_every_mix(library, &programs, false);
+}
+
+#[test]
+fn control_crosses_the_tiers() {
+    let library = "(provide call pass count-down twice in-order raises guarded co-of resume-it param with-param)
+        (define (call f . args) (let ((result (apply f args))) result))
+        (define (pass f . args) (apply f args))
+        (define (count-down f n) (if (= n 0) 'done (f count-down (- n 1))))
+        (define (twice f) (+ (f 1) (f 2)))
+        (define (in-order before f after) (dynamic-wind before f after))
+        (define (raises x) (raise x))
+        (define (guarded f) (guard (e (#t (list 'library e))) (f)))
+        (define (co-of f) (make-coroutine (lambda (x) (let ((y (f x))) (co/yield y) (f y)))))
+        (define (resume-it co . args) (let ((result (apply co/resume co args))) result))
+        (define param (make-parameter 'first))
+        (define (with-param x f) (parameterize ((param x)) (f)))";
+    let programs = [
+        // Tail calls between the tiers use no stack.
+        "(count-down (lambda (f n) (f (lambda (g m) (count-down (lambda (h k) 'end) m)) n)) 5)",
+        "(define (bounce f n) (count-down bounce n)) (count-down bounce 200000)",
+        "(define (deep n) (if (= n 0) 0 (+ 1 (call deep (- n 1))))) (deep 20000)",
+        "(define (deep n) (if (= n 0) (raise 'bottom) (+ 1 (call deep (- n 1))))) (guard (e (#t (list 'main e))) (deep 2000))",
+        "(call-with-values (lambda () (pass (lambda () (values 1 2 3)))) list)",
+        "(guard (e (#t (list 'main e))) (raises 'a))",
+        "(guarded (lambda () (raises 'b)))",
+        "(guarded (lambda () (guard (e ((eq? e 'other) 'wrong)) (raise 'c))))",
+        "(+ 1 (call/cc (lambda (k) (twice (lambda (x) (k x))))))",
+        "(define saved #f) (define count 0)
+         (define (run) (let ((x (twice (lambda (n) (call/cc (lambda (k) (if (= n 1) (set! saved k) #f) n)))))) (set! count (+ count 1)) (if (< count 3) (saved (* 10 count)) (list x count))))
+         (run)",
+        "(define trail '()) (define (note x) (lambda () (set! trail (cons x trail))))
+         (call/ec (lambda (k) (in-order (note 'in) (lambda () (k 1)) (note 'out)))) (guard (e (#t #f)) (in-order (note 'in) (lambda () (raise 1)) (note 'out))) (reverse trail)",
+        "(define co (co-of (lambda (x) (co/yield (list 'inner x)) (list 'end x)))) (list (resume-it co 1) (resume-it co 2) (resume-it co 3) (resume-it co))",
+        "(define co (make-coroutine (lambda () (twice (lambda (x) (co/yield x)))))) (list (resume-it co) (resume-it co 5) (resume-it co 6))",
+        "(define co (co-of (lambda (x) (raise (list 'failed x))))) (guard (e (#t e)) (resume-it co 1))",
+        "(define seen '()) (define co (co-of (lambda (x) (in-order void (lambda () (co/yield x)) (lambda () (set! seen 'closed)))))) (resume-it co 1) (co/close co) seen",
+        "(list (param) (with-param 'second (lambda () (list (param) (call param)))) (parameterize ((param 'third)) (call (lambda () (param)))) (param))",
+        "(guard (e (#t (list e (param)))) (with-param 'second (lambda () (raise (param)))))",
+        "(let loop ((n 0) (kept '())) (if (< n 3000) (loop (+ n 1) (call cons (make-vector 20 n) (if (= 0 (remainder n 50)) '() kept))) (length kept)))",
+    ];
+    on_every_mix(library, &programs, false);
+}
+
+#[test]
+fn reports_cross_the_tiers() {
+    let library = "(provide middle)\n(define (middle f)\n  (+ 1 (f 5)))";
+    let reports = on_every_mix(library, &["(define (inner x)\n  (+ 1 (car x)))\n(define (outer)\n  (+ 1 (middle inner)))\n(+ 1 (outer))"], true);
+    for name in ["inner", "middle", "outer"] {
+        assert!(reports[0].contains(name), "{}", reports[0]);
+    }
+}
+
+#[test]
+fn a_macro_of_one_tier_is_used_on_the_other() {
+    let library = "(provide twice swap)
+        (define-syntax twice (syntax-rules () ((_ x) (let ((y x)) (list y y)))))
+        (define-syntax swap (lambda (stx) (syntax-case stx () ((_ a b) (syntax (list b a))))))";
+    assert_eq!(on_every_mix(library, &["(list (twice (+ 1 2)) (swap 1 2))"], false), ["((3 3) (2 1))"]);
+}
+
+#[test]
+fn slots_of_functions_that_are_gone_are_used_again() {
+    let mut repl = lite_arena(1 << 24);
+    // Each module has the name of the one before it, so nothing uses that one any more.
+    for round in 0..300 {
+        let text = format!("(define kept (map (lambda (x) (lambda () (+ x {round}))) '(1 2 3))) (define (f) ((car kept))) (f)");
+        repl.loaded.clear();
+        assert_eq!(written(&mut repl, "again", &text, &LITE), (round + 1).to_string());
+    }
+}
+
+#[test]
+fn a_procedure_without_clauses_refuses_every_call_on_both_tiers() {
+    let written = each_on_both(&[
+        "(define none (case-lambda)) (list (procedure? none) (guard (e (#t (error-object-message e))) (none)) (guard (e (#t (error-object-message e))) (none 1 2)))",
+    ]);
+    assert_eq!(written, ["(#t \"wrong number of arguments\" \"wrong number of arguments\")"]);
+}
+
+/// A raise looks at all guards of each function that it passes, so it pays for them.
+#[test]
+fn a_raise_pays_for_the_guards_that_it_looks_at() {
+    let depth = 1000;
+    let mut left = Vec::new();
+    for count in [1, 200] {
+        let mut repl = lite_arena(1 << 24);
+        let guards = "(guard (e (#t 0)) (f)) ".repeat(count);
+        let deep = format!(
+            "(provide deep) (define f #f) (set! f (lambda () 1))
+             (define (deep n) (cond ((= n 0) (raise 1)) ((< n 0) (list {guards})) (else (+ 1 (deep (- n 1))))))"
+        );
+        written(&mut repl, "deep", &deep, &LITE);
+        let program = format!("(require deep) (guard (e (#t e)) (deep {depth}))");
+        assert_eq!(written(&mut repl, "main", &program, &LITE), "1");
+        left.push(repl.runtime.work_left());
+    }
+    assert!(left[0] - left[1] >= 199 * depth, "{left:?}");
 }

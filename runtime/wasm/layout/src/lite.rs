@@ -1,6 +1,22 @@
 //! The code of a function of the lite tier, which [`LiteCode`](crate::objects::LiteCode) holds outside the arena.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
+use crate::{ARITY_OPTIONAL_SHIFT, ARITY_REST, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_KIND_SHIFT, Support};
+
+/// The slot of the record of a bytecode function that holds its closure. The registers come after it.
+pub const FRAME_CLOSURE: u32 = RECORD_HEADER_SLOTS;
+
+/// Shift of the operation that a bytecode function goes on with in the size word of its record, above the kind.
+pub const FRAME_PC_SHIFT: u32 = RECORD_KIND_SHIFT + 5;
+
+/// The bit of the size word of such a record which says that a return into it runs that operation and drops the value. A raise sets it, for the
+/// handler of a guard.
+pub const FRAME_GOES_ON: u64 = 1 << (FRAME_PC_SHIFT - 1);
+
+/// The bit of the size word which says that the call in progress wants exactly one value. Without it, the operation of the call says how many.
+pub const FRAME_WANTS_ONE: u64 = 1 << (FRAME_PC_SHIFT - 2);
 
 /// A function's operations, packed (`ragwort_compiler::lite::Op`), and the tables that go with them. Only the cells change.
 pub struct LiteBody {
@@ -18,6 +34,84 @@ pub struct LiteBody {
     pub cells: Box<[LiteCell]>,
     /// `None` for code that no source describes. Its calls are in no traceback.
     pub sites: Option<LiteSites>,
+    /// The slots of the function table of its clauses, in order.
+    pub slots: LiteSlots,
+}
+
+thread_local! {
+    /// The slots of the function table that belong to the runtime and that no function has: ranges by their first slot, with their lengths.
+    /// No range touches the next one. It outlives the arena, as the function table does.
+    static FREE: RefCell<BTreeMap<u32, u32>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Slots of the function table that follow each other and belong to one owner. Dropping it frees them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiteSlots {
+    first: u32,
+    count: u32,
+}
+
+impl LiteSlots {
+    /// Owns no slot.
+    pub const NONE: LiteSlots = LiteSlots { first: 0, count: 0 };
+
+    /// Takes over `count` slots from `first` on, which the runtime got by growing the table.
+    pub fn grown(first: u32, count: u32) -> Self {
+        LiteSlots { first, count }
+    }
+
+    /// Takes `count` free slots, or returns `None` if there are not as many that follow each other.
+    pub fn take(count: u32) -> Option<Self> {
+        FREE.with(|free| {
+            let mut free = free.borrow_mut();
+            let (&first, &length) = free.iter().find(|&(_, &length)| length >= count)?;
+            free.remove(&first);
+            if length > count {
+                free.insert(first + count, length - count);
+            }
+            Some(LiteSlots { first, count })
+        })
+    }
+
+    /// Splits off the first `count` slots, or all if there are fewer.
+    pub fn split(&mut self, count: u32) -> LiteSlots {
+        let count = count.min(self.count);
+        let taken = LiteSlots { first: self.first, count };
+        self.first += count;
+        self.count -= count;
+        taken
+    }
+
+    pub fn first(&self) -> u32 {
+        self.first
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
+impl Drop for LiteSlots {
+    fn drop(&mut self) {
+        let (mut first, mut count) = (self.first, self.count);
+        if count == 0 {
+            return;
+        }
+        // While the thread ends, the list may be gone. Nobody takes a slot then.
+        let _ = FREE.try_with(|free| {
+            let mut free = free.borrow_mut();
+            if let Some(after) = free.remove(&(first + count)) {
+                count += after;
+            }
+            if let Some((&before, &length)) = free.range(..first).next_back()
+                && before + length == first
+            {
+                first = before;
+                count += length;
+            }
+            free.insert(first, count);
+        });
+    }
 }
 
 /// Where a function and its operations are in the source. Only error reports and the debug library read it.
@@ -116,13 +210,41 @@ pub struct LiteGuard {
     pub handler: u32,
     /// The register that gets the raised value.
     pub caught: u16,
+    /// The register that holds the winders at the guard's start. A guard whose body makes no calls does not save them.
+    pub winders: Option<u16>,
     /// Whether an error object that it catches gets the calls that led to the raise.
     pub traced: bool,
     /// Whether the handler takes these calls for any other value.
     pub takes_trace: bool,
 }
 
+impl LiteClause {
+    /// Returns the arity word of a closure or of a [`WasmClauses`](crate::objects::WasmClauses) entry.
+    pub fn arity(self) -> u32 {
+        let mut arity = u32::from(self.required) | u32::from(self.optional) << ARITY_OPTIONAL_SHIFT;
+        if self.rest {
+            arity |= ARITY_REST;
+        }
+        arity
+    }
+
+    /// Returns the function that goes into its slot of the function table.
+    pub fn entered_through(self) -> Support {
+        let positional = u32::from(self.required) + u32::from(self.optional);
+        let (params, rest) = if positional >= PARAMS_MAX && (self.rest || positional > PARAMS_MAX) {
+            (PARAMS_MAX, true)
+        } else {
+            (positional + u32::from(self.rest), self.rest)
+        };
+        // Every shape within the limits has its function.
+        Support::call(params, rest).unwrap_or(Support::Call0)
+    }
+}
+
 impl LiteBody {
+    /// The bytes that count for a slot of the function table, which the host pays for, and for what the runtime keeps about it.
+    const SLOT: usize = 16;
+
     /// Returns the value of `exact` for `clauses`.
     pub fn exact_of(clauses: &[LiteClause]) -> u32 {
         match clauses.first() {
@@ -134,6 +256,7 @@ impl LiteBody {
     /// Returns the bytes that the body holds outside itself.
     pub fn bytes(&self) -> usize {
         let mut bytes = size_of_val(&*self.ops) + size_of_val(&*self.clauses) + size_of_val(&*self.guards) + size_of_val(&*self.cells);
+        bytes += self.clauses.len() * Self::SLOT;
         if let Some(sites) = &self.sites {
             bytes += size_of_val(&*sites.rows) + size_of_val(&*sites.inlined);
         }

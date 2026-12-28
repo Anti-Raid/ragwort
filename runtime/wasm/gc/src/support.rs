@@ -27,6 +27,60 @@ unsafe extern "C" {
     safe fn support_enter_close(a: u64, b: u64) -> u64;
     safe fn support_enter_call(a: u64, b: u64) -> u64;
     safe fn support_continue_run(a: u64, b: u64) -> u64;
+    safe fn support_interpret(record: u32, value: u64) -> u64;
+    safe fn support_call0(this: u64) -> u64;
+    safe fn support_call1(this: u64, a: u64) -> u64;
+    safe fn support_call2(this: u64, a: u64, b: u64) -> u64;
+    safe fn support_call3(this: u64, a: u64, b: u64, c: u64) -> u64;
+    safe fn support_call4(this: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+    safe fn support_call5(this: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    safe fn support_call6(this: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64;
+    safe fn support_call_rest1(this: u64, a: u64) -> u64;
+    safe fn support_call_rest2(this: u64, a: u64, b: u64) -> u64;
+    safe fn support_call_rest3(this: u64, a: u64, b: u64, c: u64) -> u64;
+    safe fn support_call_rest4(this: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+    safe fn support_call_rest5(this: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    safe fn support_call_rest6(this: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64;
+    /// Grows the function table by `count` slots. Returns its size before, or -1.
+    safe fn support_table_grow(count: u32) -> i32;
+    /// Puts the function of slot `from` into slot `to` too.
+    safe fn support_table_copy(to: u32, from: u32);
+}
+
+/// Grows the function table by `count` slots. Returns its size before, or -1.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn table_grow(count: u32) -> i32 {
+    support_table_grow(count)
+}
+
+/// Puts the function of slot `from` into slot `to` too.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn table_copy(to: u32, from: u32) {
+    support_table_copy(to, from);
+}
+
+/// A native build has no function table, only numbers for slots.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn table_grow(count: u32) -> i32 {
+    thread_local! {
+        static SIZE: std::cell::Cell<u32> = const { std::cell::Cell::new(1000) };
+    }
+    let size = SIZE.get();
+    SIZE.set(size + count);
+    size as i32
+}
+
+/// See [`table_grow`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn table_copy(_to: u32, _from: u32) {}
+
+/// Fills the slots of the function table that the runtime took for bytecode functions, after the host copied the runtime's memory to an
+/// instance with a new table.
+pub fn fill_table() -> i32 {
+    crate::with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
+        rt.stacks.functions().fill();
+        crate::OK
+    })
 }
 
 /// Returns the slot of `which` in the function table.
@@ -50,6 +104,20 @@ pub(crate) fn support(which: Support) -> u32 {
         Support::EnterClose => support_enter_close as *const (),
         Support::EnterCall => support_enter_call as *const (),
         Support::ContinueRun => support_continue_run as *const (),
+        Support::Interpret => support_interpret as *const (),
+        Support::Call0 => support_call0 as *const (),
+        Support::Call1 => support_call1 as *const (),
+        Support::Call2 => support_call2 as *const (),
+        Support::Call3 => support_call3 as *const (),
+        Support::Call4 => support_call4 as *const (),
+        Support::Call5 => support_call5 as *const (),
+        Support::Call6 => support_call6 as *const (),
+        Support::CallRest1 => support_call_rest1 as *const (),
+        Support::CallRest2 => support_call_rest2 as *const (),
+        Support::CallRest3 => support_call_rest3 as *const (),
+        Support::CallRest4 => support_call_rest4 as *const (),
+        Support::CallRest5 => support_call_rest5 as *const (),
+        Support::CallRest6 => support_call_rest6 as *const (),
     };
     function.addr() as u32
 }

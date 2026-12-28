@@ -16,11 +16,13 @@ use ragwort_common_types::gc::code::Returns;
 use ragwort_common_types::gc::raw::Raw;
 use ragwort_common_types::gc::{Gc, Mutation, ScratchVec, Segment, Value, slot};
 use ragwort_common_types::pair::{Pair, Pairs};
+use ragwort_compiler::lite::LiteCompiler;
+use ragwort_wasm_layout::lite::{FRAME_CLOSURE, FRAME_GOES_ON, FRAME_PC_SHIFT, LiteGuard};
 use ragwort_wasm_layout::{
     APPLY_RECORD_SLOTS, ARITY_OPTIONAL_MASK, ARITY_OPTIONAL_SHIFT, ARITY_REQUIRED_MASK, ARITY_REST, ContinuationKind,
     DELIMITER_LINKED, ENTRY_DELIMITER, ENTRY_WINDERS, ESCAPE_CONTINUATION, FORM_DELIMITER, HOST_CO_YIELD, HOST_YIELD, JumpKind,
     KINDS, LINK_AT, LINK_CONTINUATION, LINK_RECORD_SLOTS, LINK_RUN, PARAMS_MAX, RECORD_HEADER_SLOTS,
-    RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
+    RECORD_KIND_MASK, RECORD_KIND_SHIFT, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SIZE,
     ENTRY_RECORD_SLOTS, RECORD_SLOTS_SHIFT, RECORD_TAIL, RUN_HOST_YIELDED, RUN_RAISED, RUN_RETURNED, RUN_YIELDED, RecordKind, START_RECORD_SLOTS, Support,
 };
 
@@ -33,7 +35,7 @@ use crate::{
     ERR_OUT_OF_BOUNDS, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, ERR_TYPE, ERROR_SENTINEL, ErrorCode, OK, Runtime,
     WasmCaseClosure, WasmCaseClosureFields, WasmClausesFields, WasmClosure, WasmClosureFields, WasmContinuation,
     WasmContinuationFields, WasmCoroutine, WasmCoroutineFields, WasmJump, WasmJumpFields, WasmWinder, WasmWinderFields,
-    ERR_NEEDS_COLLECTION, clear_error, code, note_allocated, room, set_last_error, with_arena_mut,
+    ERR_NEEDS_COLLECTION, LiteCode, LiteCodeFields, clear_error, code, note_allocated, room, set_last_error, with_arena_mut,
 };
 
 #[cfg(test)]
@@ -204,6 +206,8 @@ struct Header {
     marks: Option<u64>,
     /// Whether tail calls replaced frames above the record ([`RECORD_TAIL`]).
     tail: bool,
+    /// The operation that a bytecode function goes on with, or 0 in a record of compiled code.
+    next: usize,
 }
 
 impl Header {
@@ -257,7 +261,7 @@ impl<'gc> Stretch<'gc> {
         let link = word(words, slot + RECORD_LINK as usize / SLOT)?.get();
         let size = word(words, slot + RECORD_SIZE as usize / SLOT)?.get();
         let slots = ((size & LOW_HALF) >> RECORD_SLOTS_SHIFT) as usize;
-        let kind = RecordKind::from_number(size >> RECORD_KIND_SHIFT).ok_or(ERR_OUT_OF_BOUNDS)?;
+        let kind = RecordKind::from_number(size >> RECORD_KIND_SHIFT & RECORD_KIND_MASK).ok_or(ERR_OUT_OF_BOUNDS)?;
         let parent = (link & RECORD_PARENT_MASK) as usize;
         if slots < RECORD_HEADER_SLOTS as usize || slot + slots > self.top {
             return Err(ERR_OUT_OF_BOUNDS);
@@ -270,7 +274,8 @@ impl<'gc> Stretch<'gc> {
         } else {
             None
         };
-        Ok(Header { parent, resume: (link >> RECORD_RESUME_SHIFT) as u32, slots, kind, marks, tail: link & RECORD_TAIL != 0 })
+        let (resume, next) = ((link >> RECORD_RESUME_SHIFT) as u32, (size >> FRAME_PC_SHIFT) as usize);
+        Ok(Header { parent, resume, slots, kind, marks, tail: link & RECORD_TAIL != 0, next })
     }
 }
 
@@ -431,6 +436,16 @@ impl<'gc> Frames<'gc> {
         Ok(Frame { header, at: self.at, held: self.held, delimiter: self.delimiter, marks: self.marks })
     }
 
+    /// Returns the code of the bytecode function that the record of the walk belongs to, and its operation that is in progress. `header` is that of
+    /// the record. Returns `None` for a record of compiled code.
+    fn bytecode(&self, mc: &Mutation<'gc>, header: &Header) -> Option<(Gc<'gc, LiteCode>, usize)> {
+        if header.resume != support(Support::Interpret) {
+            return None;
+        }
+        let closure = Value::from_bits(self.slot(FRAME_CLOSURE).ok()?);
+        Some((LiteCompiler::code_of(mc, closure)?, header.next.checked_sub(1)?))
+    }
+
     /// Returns slot `slot` of the record that the walk is at.
     fn slot(&self, slot: u32) -> Result<u64, i32> {
         self.now.slot(self.at, slot)
@@ -524,11 +539,20 @@ impl<'gc> Captured<'gc> {
     }
 }
 
+/// What a guard that catches a raise runs.
+#[derive(Clone, Copy)]
+enum Handler {
+    /// The resume function that takes the place of the record's own.
+    Compiled(u32),
+    /// The handler of `guard`, in a bytecode function with this many registers.
+    Bytecode { guard: LiteGuard, registers: usize },
+}
+
 /// Where a jump lands once its winders have run.
 enum Landing<'gc> {
     /// The record `found`, which a guard covers. A raise returns into it through `handler`, after the window shows
     /// `marks`, the marks of the frame that the record returns to, when they differ from the window's.
-    Guard { found: Frame<'gc>, handler: u32, winders: Value<'gc>, marks: Option<u64>, traces: Traces },
+    Guard { found: Frame<'gc>, handler: Handler, winders: Value<'gc>, marks: Option<u64>, traces: Traces },
     /// The entry record at `at`, which a raise with no guard reaches.
     Uncaught { at: usize },
     /// The start record of the running coroutine, which a raise with no guard reaches.
@@ -793,7 +817,7 @@ impl Stacks {
     /// Captures a continuation. A full one takes the records above the delimiter, or above the link record that an earlier capture
     /// left there. A few are copied. More move into the continuation, and a link record that stands for them takes their place,
     /// so that no capture copies them again.
-    fn capture<'gc>(&mut self, mc: &Mutation<'gc>, kind: ContinuationKind) -> Result<Value<'gc>, i32> {
+    pub(super) fn capture<'gc>(&mut self, mc: &Mutation<'gc>, kind: ContinuationKind) -> Result<Value<'gc>, i32> {
         note_allocated(MADE);
         let winders = Value::from_bits(self.window.winders.get());
         let marks = Value::from_bits(self.window.marks.get());
@@ -1117,6 +1141,33 @@ impl Stacks {
             if found.marks.is_some() {
                 marks = found.marks;
             }
+            if let Some((code, at)) = frames.bytecode(mc, &found.header)
+                && let Some(body) = code.body(mc)
+            {
+                mc.spend_work(body.guards.len() as u64).map_err(crate::code)?;
+                // An inner guard comes before those around it.
+                for guard in &body.guards {
+                    if !(guard.start as usize..guard.end as usize).contains(&at) {
+                        continue;
+                    }
+                    let saved = match guard.winders {
+                        Some(register) => Value::from_bits(frames.slot(FRAME_CLOSURE + 1 + u32::from(register))?),
+                        None => winders,
+                    };
+                    if !Self::is_tail(mc, saved, winders)? {
+                        continue;
+                    }
+                    let traces = if guard.takes_trace {
+                        Traces::All
+                    } else if guard.traced {
+                        Traces::Errors
+                    } else {
+                        Traces::None
+                    };
+                    let handler = Handler::Bytecode { guard: *guard, registers: body.registers as usize };
+                    return Ok(Landing::Guard { found, handler, winders: saved, marks, traces });
+                }
+            }
             let guard = GUARDS.with(|guards| guards.borrow().get(&found.header.resume).copied());
             if let Some(guard) = guard {
                 let saved = match guard.winders {
@@ -1125,7 +1176,7 @@ impl Stacks {
                 };
                 // A guard inside a winder that the raise leaves is passed over, as in the VM.
                 if Self::is_tail(mc, saved, winders)? {
-                    return Ok(Landing::Guard { found, handler: guard.handler, winders: saved, marks, traces: guard.traces });
+                    return Ok(Landing::Guard { found, handler: Handler::Compiled(guard.handler), winders: saved, marks, traces: guard.traces });
                 }
             }
             if found.header.marks.is_some() {
@@ -1249,9 +1300,10 @@ impl Stacks {
                 if traces == Traces::All {
                     self.raise_trace = jump.trace(mc).to_bits();
                 }
-                let (words, _) = self.running(mc)?;
-                let link = word(words, at / SLOT + RECORD_LINK as usize / SLOT)?;
-                link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(handler) << RECORD_RESUME_SHIFT);
+                match handler {
+                    Handler::Compiled(handler) => rewrite_resume(self.words(mc), at, handler)?,
+                    Handler::Bytecode { guard, registers } => self.enter_handler(mc, at, &guard, registers, jump.delivered(mc))?,
+                }
                 if let Some(marks) = marks {
                     self.window.marks.set(marks);
                 }
@@ -1318,6 +1370,23 @@ impl Stacks {
         Ok(Landed::At(at))
     }
 
+    /// Has the bytecode function whose record is the top one, at byte offset `at`, go on in the handler of `guard`, which caught `raised`.
+    fn enter_handler<'gc>(&mut self, mc: &Mutation<'gc>, at: usize, guard: &LiteGuard, registers: usize, raised: Value<'gc>) -> Result<(), i32> {
+        let (record, end) = (at / SLOT, self.used()?);
+        let first = record + FRAME_CLOSURE as usize + 1;
+        let words = self.words_up_to(mc, first + registers)?;
+        // The registers above the call that was in progress are not in use.
+        for slot in words.get(end..first + registers).unwrap_or(&[]) {
+            slot.set(Value::VOID.to_bits());
+        }
+        word(words, first + guard.caught as usize)?.set(raised.to_bits());
+        let slots = first + registers - record;
+        let size = RecordKind::Call.size_word(slots as u32) | FRAME_GOES_ON | u64::from(guard.handler) << FRAME_PC_SHIFT;
+        word(words, record + RECORD_SIZE as usize / SLOT)?.set(size);
+        self.cut_to(at, slots);
+        Ok(())
+    }
+
     /// Replaces the records above `delimiter` with those of continuation `k`, which come back as returns reach them, and shows its
     /// marks. Returns its top record.
     fn install<'gc>(&mut self, mc: &Mutation<'gc>, delimiter: &Delimiter, k: Gc<'gc, WasmContinuation>) -> Result<usize, i32> {
@@ -1360,7 +1429,7 @@ impl Stacks {
 
     /// Sets mark `key` to `value` for the running frame, whose own marks lie above those of its top record. Replaces the
     /// frame's own mark for `key` if it has one, so a loop that sets a mark in tail position runs in constant space.
-    fn set_mark<'gc>(&mut self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<i32, i32> {
+    pub(super) fn set_mark<'gc>(&mut self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<i32, i32> {
         let (words, top) = self.running(mc)?;
         let frame = self.window.frame.get();
         let header = Header::read(words, top, frame)?;
@@ -1387,7 +1456,7 @@ impl Stacks {
 
 /// How a control call starts a jump.
 #[derive(Clone, Copy)]
-enum Begin {
+pub(super) enum Begin {
     /// Throws value `value` to continuation `k`. With `VALUES`, `list` holds the values.
     Throw { k: u64, value: u64, list: u64 },
     /// Raises `value`.
@@ -1449,10 +1518,7 @@ impl Runtime {
     /// Makes the jump that `begin` describes and runs it, and reports the record to return into.
     fn run_jump(&mut self, begin: Begin) -> i32 {
         let Runtime { arena, stacks, .. } = self;
-        let result = arena.mutate(|mc| {
-            let jump = begin.jump(mc)?;
-            stacks.jump(mc, jump)
-        });
+        let result = arena.mutate(|mc| stacks.begin_jump(mc, begin));
         self.pause_if_due();
         report(result)
     }
@@ -1739,22 +1805,7 @@ pub fn coroutine_resume_error(co: u64, err: u64) -> i32 {
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         let Runtime { arena, stacks, .. } = rt;
         let result = arena.mutate(|mc| {
-            let co_val = Value::from_bits(co);
-            match stacks.resume(mc, co_val) {
-                Ok(_) => {
-                    let jump = make_raise(mc, Value::from_bits(err))?;
-                    stacks.jump(mc, jump)
-                }
-                Err(ERR_TYPE) => {
-                    let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
-                    stacks.jump(mc, jump)
-                }
-                Err(ERR_INVALID_ARG) => {
-                    let jump = make_raise(mc, fault_condition(mc, Fault::NotPending)?)?;
-                    stacks.jump(mc, jump)
-                }
-                Err(other) => Err(other),
-            }
+            stacks.resume_error(mc, Value::from_bits(co), Value::from_bits(err))
         });
         report(result)
     })
@@ -1971,7 +2022,7 @@ impl Stacks {
     }
 
     /// Closes coroutine `co_val` (`renew == #f`) or resets it to procedure `renew`.
-    fn close_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co_val: Value<'gc>, renew: Value<'gc>) -> Result<i32, i32> {
+    pub(super) fn close_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co_val: Value<'gc>, renew: Value<'gc>) -> Result<i32, i32> {
         if renew != Value::FALSE && Kind::of_in(renew, &KINDS) != Kind::Procedure {
             let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
             return self.jump(mc, jump);
@@ -2235,12 +2286,32 @@ impl Stacks {
         self.jump(mc, jump)
     }
 
+    /// Resumes pending coroutine `co` by raising `err` inside it. Returns the record to return into.
+    pub(super) fn resume_error<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, err: Value<'gc>) -> Result<i32, i32> {
+        let refused = match self.resume(mc, co) {
+            Ok(_) => {
+                let jump = make_raise(mc, err)?;
+                return self.jump(mc, jump);
+            }
+            Err(ERR_TYPE) => Fault::WrongType,
+            Err(ERR_INVALID_ARG) => Fault::NotPending,
+            Err(status) => return Err(status),
+        };
+        self.raise_fault(mc, refused)
+    }
+
+    /// Makes the jump that `begin` describes and runs it. Returns the record to return into.
+    pub(super) fn begin_jump<'gc>(&mut self, mc: &Mutation<'gc>, begin: Begin) -> Result<i32, i32> {
+        let jump = begin.jump(mc)?;
+        self.jump(mc, jump)
+    }
+
     /// Parks the running coroutine, and every one that waits for it up to the one that the host resumed, in `CORO_WAITING`. Returns
     /// `value` to the host through `HostYieldToHost`.
     ///
     /// The host resumed a coroutine if the top record of its resumer is a [`RecordKind::HostEntry`]. The resumer is the main program, or
     /// a coroutine whose host call runs code of its own.
-    fn host_yield<'gc>(&mut self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<i32, i32> {
+    pub(super) fn host_yield<'gc>(&mut self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<i32, i32> {
         let taken = self.take_values(mc, value)?;
         let Some(curr) = Value::from_bits(self.current).downcast::<WasmCoroutine>(mc) else {
             return self.raise_fault(mc, Fault::NoCoroutine);

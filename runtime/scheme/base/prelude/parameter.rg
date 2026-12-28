@@ -4,8 +4,6 @@
 ;
 ; Each parameter has an inherited mark key of its own, and `parameterize` sets a mark for it. So the values follow the
 ; continuation, also if one is captured and used again, and a coroutine keeps the values in effect where it was made.
-;
-; ragwort-lite has no marks. There `parameterize` raises an error, so a parameter always has its first value.
 
 (provide make-parameter parameterize)
 
@@ -17,10 +15,7 @@
   (letrec ((make (lambda (value convert)
                     (let ((key (rg/intr make-inherited-mark-key 'parameter)))
                       (case-lambda
-                        (()
-                         (cond-expand
-                           (ragwort-lite value)
-                           (else (rg/intr mark-value key value))))
+                        (() (rg/intr mark-value key value))
                         ((request x)
                          (if (rg/intr eq? request %request)
                               (%setting key (convert x))
@@ -37,17 +32,10 @@
            (rg/intr wrong-type 'parameterize parameter)))))
 
 ; Converts all values before any of them is in effect.
-(cond-expand
-  (ragwort-lite
-    (define-syntax parameterize
-      (syntax-rules ()
-        ((_ ((parameter value) ...) body0 body ...)
-         (rg/intr raise (rg/intr make-error "parameterize is not supported by ragwort-lite"))))))
-  (else
-    (define-syntax parameterize
-      (syntax-rules ()
-        ((_ ((parameter value) ...) body0 body ...)
-         (%convert ((parameter value) ...) () body0 body ...))))))
+(define-syntax parameterize
+  (syntax-rules ()
+    ((_ ((parameter value) ...) body0 body ...)
+     (%convert ((parameter value) ...) () body0 body ...))))
 
 (define-syntax %convert
   (syntax-rules ()

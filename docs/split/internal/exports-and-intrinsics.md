@@ -30,7 +30,9 @@ This page lists:
 
 | Export | Signature | Description |
 | --- | --- | --- |
-| `gcc_support_slot` | `(which: u32) -> u32` | Table slot of [support function](calling-convention-and-control.md#the-17-support-functions) number `which`, or `0` if there is none. Only the support functions call it, for the records that they write. |
+| `gcc_support_slot` | `(which: u32) -> u32` | Table slot of [support function](calling-convention-and-control.md#the-31-support-functions) number `which`, or `0` if there is none. Only the support functions call it, for the records that they write. |
+| `gcc_interpret` | `(record: u32, val: u64) -> i32` | Returns `val` into the record of a [bytecode function](calling-convention-and-control.md#8-bytecode-functions) and runs it. Only `Interpret` calls it. Returns a landing record offset, a negative status, or `1` (`INTERPRET_CALLS`) to have a compiled procedure called. |
+| `gcc_call_bytecode` | `(this: u64, params: u32, rest: u32, a..f: u64) -> i32` | Calls bytecode closure `this` with the first `params` of the six arguments. If `rest` is not 0, the last of them is a list of more arguments. Only `Call0`..`CallRest6` call it. Returns what `gcc_interpret` returns. |
 | `gcc_add_guard` | `(resume: u32, handler: u32, winders_slot: u32) -> i32` | Registers an exception guard (`resume` -> `handler`; bit 31 = `#:no-traceback`, bit 30 = save trace for `gcc_caught_trace`). Forgotten together with its form (when the form is freed, or on `gch_init` / `gch_reset`). |
 | `gcc_capture` | `(kind: u32) -> u64` | Captures a `full` (`call/cc`) or `escape` (`call/ec`) continuation above `Window.delimiter`. Never triggers GC. |
 | `gcc_throw` | `(k: u64, val: u64) -> i32` | Throws `val` (or `VALUES`) to continuation `k`, running winders; returns landing record offset (or negative fatal status). |

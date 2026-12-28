@@ -630,6 +630,12 @@ impl<'a> BaseHost<'a> {
         Ok(parts)
     }
 
+    /// Fills the slots of the function table that the runtime took for bytecode functions, in an instance with a new table and a copy of the
+    /// runtime's memory.
+    pub fn fill_table(&mut self) -> Result<(), Fault> {
+        self.call_status(Export::FillTable, &[]).map(|_| ())
+    }
+
     /// Calls a status/count-returning `export`, decoding negative status codes into a [`Fault`].
     pub fn call_status(&mut self, export: Export, args: &[u64]) -> Result<u32, Fault> {
         let status = self.call(export, args)? as i32;

@@ -42,11 +42,11 @@ pub mod objects {
         WasmCoroutine(Gc<'gc, WasmCoroutine>),
         WasmMark(Gc<'gc, WasmMark>),
         LiteCode(Gc<'gc, LiteCode>),
-        LiteClosure(Gc<'gc, LiteClosure>),
     }
 
-    /// AOT-compiled Wasm closure: `func_idx` indexes the shared Wasm `funcref` table, `arity`
-    /// carries encoded parameter arity, and `items` holds captured upvalues.
+    /// Closure of compiled code or of a bytecode function: `func_idx` indexes the shared Wasm `funcref` table, `arity`
+    /// carries encoded parameter arity, and `items` holds captured upvalues. In a closure of a bytecode function, the last item after them is
+    /// its [`LiteCode`].
     ///
     /// `arity` encodes `required | (optional << ARITY_OPTIONAL_SHIFT) | (rest ? ARITY_REST : 0)`.
     /// See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.16.
@@ -63,8 +63,8 @@ pub mod objects {
     #[items(u64)]
     pub struct WasmClauses;
 
-    /// AOT-compiled `case-lambda` closure: `table_base` is the first funcref-table slot of the defining form,
-    /// `clauses` holds `(rel_func_idx, arity)` entries, and `items` holds captured upvalues.
+    /// `case-lambda` closure: `table_base` is the first funcref-table slot of the defining form, or of the bytecode function,
+    /// `clauses` holds `(rel_func_idx, arity)` entries, and `items` holds what those of a [`WasmClosure`] are.
     #[derive(Object)]
     #[items(Value)]
     pub struct WasmCaseClosure {
@@ -169,14 +169,9 @@ pub mod objects {
         module: Member<ragwort_common_core::objects::Module>,
         /// A vector of the constants of the form's inline templates, or `#f` if they have none.
         templates: Value,
+        /// The clauses for the closures of a function that has more than one, else none.
+        clauses: Member<WasmClauses>,
         body: Frozen<crate::lite::LiteBody>,
-    }
-
-    /// A procedure of the lite tier. Its items are the captured upvalues.
-    #[derive(Object)]
-    #[items(Value)]
-    pub struct LiteClosure {
-        code: Member<LiteCode>,
     }
 }
 
@@ -189,7 +184,6 @@ const fn wasm_kinds<const N: usize>() -> [Kind; N] {
     table = Kind::set_object::<objects::WasmCaseClosure, N>(table, Kind::Procedure);
     table = Kind::set_object::<objects::WasmContinuation, N>(table, Kind::Procedure);
     table = Kind::set_object::<objects::WasmCoroutine, N>(table, Kind::Coroutine);
-    table = Kind::set_object::<objects::LiteClosure, N>(table, Kind::Procedure);
     table
 }
 
@@ -573,6 +567,8 @@ pub const RECORD_RESUME_SHIFT: u32 = 32;
 pub const RECORD_SLOTS_SHIFT: u32 = 1;
 /// Shift of the [`RecordKind`] in the size word.
 pub const RECORD_KIND_SHIFT: u32 = 32;
+/// The kind in a size word, once it is shifted down. The record of a bytecode function has more above it: see [`lite::FRAME_PC_SHIFT`].
+pub const RECORD_KIND_MASK: u64 = 7;
 
 /// What a record is. Capture, reinstatement, raises and unwinding stop at the first record below the top that is neither a
 /// call nor a link: the delimiter.
@@ -805,6 +801,34 @@ pub enum Support {
     EnterCall = 15,
     /// Goes on with paused code. Ignores its arguments.
     ContinueRun = 16,
+    /// Resume of the frame of a bytecode function: goes on with it in the loop of the lite tier.
+    Interpret = 17,
+    /// Calls a bytecode function with no parameters. See [`Support::call`].
+    Call0 = 18,
+    /// Calls a bytecode function with one parameter. See [`Support::call`].
+    Call1 = 19,
+    /// Calls a bytecode function with 2 parameters. See [`Support::call`].
+    Call2 = 20,
+    /// Calls a bytecode function with 3 parameters. See [`Support::call`].
+    Call3 = 21,
+    /// Calls a bytecode function with 4 parameters. See [`Support::call`].
+    Call4 = 22,
+    /// Calls a bytecode function with 5 parameters. See [`Support::call`].
+    Call5 = 23,
+    /// Calls a bytecode function with 6 parameters. See [`Support::call`].
+    Call6 = 24,
+    /// Calls a bytecode function with one parameter, which is a list. See [`Support::call`].
+    CallRest1 = 25,
+    /// Calls a bytecode function with 2 parameters, the last of which is a list. See [`Support::call`].
+    CallRest2 = 26,
+    /// Calls a bytecode function with 3 parameters, the last of which is a list. See [`Support::call`].
+    CallRest3 = 27,
+    /// Calls a bytecode function with 4 parameters, the last of which is a list. See [`Support::call`].
+    CallRest4 = 28,
+    /// Calls a bytecode function with 5 parameters, the last of which is a list. See [`Support::call`].
+    CallRest5 = 29,
+    /// Calls a bytecode function with 6 parameters, the last of which is a list. See [`Support::call`].
+    CallRest6 = 30,
 }
 
 impl Support {
@@ -818,7 +842,27 @@ impl Support {
     pub const ENTRIES: [Support; 5] =
         [Support::EnterResume, Support::EnterRaiseIn, Support::EnterClose, Support::EnterCall, Support::ContinueRun];
 
-    pub const ALL: [Support; 17] = [
+    /// Returns the function in the table slot of a bytecode function that has `params` parameters. With `rest`, the last parameter takes the
+    /// other arguments as a list. Returns `None` for more than [`PARAMS_MAX`] parameters, or for `rest` without one.
+    ///
+    /// Its type is that of a compiled function with as many parameters.
+    pub fn call(params: u32, rest: bool) -> Option<Support> {
+        Support::ALL.into_iter().find(|which| which.shape() == Some((params, rest)))
+    }
+
+    /// Returns `params` and `rest` of a function of [`Support::call`], or `None` for any other function.
+    pub const fn shape(self) -> Option<(u32, bool)> {
+        let number = self as u32;
+        if number >= Support::CallRest1 as u32 {
+            return Some((number - Support::CallRest1 as u32 + 1, true));
+        }
+        if number >= Support::Call0 as u32 {
+            return Some((number - Support::Call0 as u32, false));
+        }
+        None
+    }
+
+    pub const ALL: [Support; 31] = [
         Support::ReturnToHost,
         Support::RaiseToHost,
         Support::Start,
@@ -836,6 +880,20 @@ impl Support {
         Support::EnterClose,
         Support::EnterCall,
         Support::ContinueRun,
+        Support::Interpret,
+        Support::Call0,
+        Support::Call1,
+        Support::Call2,
+        Support::Call3,
+        Support::Call4,
+        Support::Call5,
+        Support::Call6,
+        Support::CallRest1,
+        Support::CallRest2,
+        Support::CallRest3,
+        Support::CallRest4,
+        Support::CallRest5,
+        Support::CallRest6,
     ];
 }
 
@@ -886,6 +944,11 @@ pub const STATUS_YIELDED: i32 = 12;
 /// The status that a run returns with `ERROR_SENTINEL` when a coroutine paused in a host call returning [`HOST_YIELD`]:
 /// the entry record is gone, the coroutine is in `CORO_WAITING`, and the list of yielded values is at [`WINDOW_VALUE`].
 pub const STATUS_HOST_YIELDED: i32 = 13;
+
+/// What `gcc_interpret` and `gcc_call_bytecode` return when a bytecode function calls a procedure of compiled code. The procedure is at the
+/// window's `value`, and its arguments are on top of the stack, with their number at `count` and [`RECORD_HEADER_SLOTS`] `+ 1` free slots
+/// below them. Every other result is the byte offset of a record, a multiple of 8, or a status negated.
+pub const INTERPRET_CALLS: i32 = 1;
 
 /// Byte offsets in the root window, the two `u32`s at `gc_root_window()`. See `docs/wasm-abi/host-calls-objects-scope-and-direct-reads.md`, section 4.11. The runtime asserts
 /// them against its `RootWindow` when it is built for wasm32.

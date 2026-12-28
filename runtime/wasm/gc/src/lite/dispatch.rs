@@ -36,15 +36,12 @@ impl<'gc> Machine<'_, 'gc> {
     ///
     /// No helper takes a reference to `frame`, `pc` or `stopped` unless it is always inlined, so that the compiler can keep them in
     /// registers.
-    #[allow(unsafe_code)]
     pub(super) fn operations(&mut self, first: Frame<'gc>, mut pc: usize, stopped: &mut Stopped) -> Run<'gc, Infallible> {
         let mc = self.mc;
         // A parameter of this size is in memory, so the loop has a copy.
         let mut frame = first;
         loop {
-            // SAFETY: the emitter ends every path with a jump, a tail call, a return or a raise, so `pc` is an operation of the function.
-            let word = unsafe { *frame.ops.get_unchecked(pc) };
-            let Some(op) = Op::unpack(word) else { return Err(Stop::malformed()) };
+            let Some(op) = frame.op(pc) else { return Err(Stop::malformed()) };
             pc += 1;
             stopped.pc = pc;
             match op {
@@ -57,8 +54,11 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::StoreFar { from, to } => self.slots[frame.base + to as usize].set(frame.get(from).to_bits()),
                 Op::Constant { to, index } => frame.set(to, frame.code.items(mc).get(index as usize)),
                 Op::Small { to, value } => frame.set(to, small(value)),
-                Op::Upvalue { to, index } => frame.set(to, frame.closure.items(mc).get(index as usize)),
-                Op::SelfClosure { to } => frame.set(to, Value::object(mc, frame.closure)),
+                Op::Upvalue { to, index } => {
+                    let Some(upvalues) = self.upvalues(self.closure(frame.base)) else { return Err(Stop::malformed()) };
+                    frame.set(to, upvalues.get(index as usize));
+                }
+                Op::SelfClosure { to } => frame.set(to, self.closure(frame.base)),
                 Op::Load { to, slot } => frame.set(to, self.load(frame.code, slot)?),
                 Op::LoadChecked { to, slot } => frame.set(to, self.checked(frame.code, slot)?),
                 Op::Store { from, slot } => self.store(frame.code, slot, frame.get(from))?,
@@ -115,8 +115,7 @@ impl<'gc> Machine<'_, 'gc> {
 
                 Op::Closure { to, index } => {
                     let code = frame.code.items(mc).get(index as usize).downcast::<LiteCode>(mc).ok_or(Stop::malformed())?;
-                    let upvalues = code.body(mc).ok_or(Stop::malformed())?.upvalues;
-                    frame.set(to, Value::object(mc, LiteClosure::new(mc, Some(code), upvalues as usize, Value::VOID)?));
+                    frame.set(to, LiteCompiler::closure(mc, code)?);
                 }
                 Op::Fill { closure, count } => {
                     self.fill(frame, pc, closure, count as usize)?;
@@ -126,44 +125,44 @@ impl<'gc> Machine<'_, 'gc> {
                     return Err(Stop::malformed());
                 }
 
-                Op::Call { base, count, want: _ } => {
+                Op::Call { base, count, want } => {
                     self.tick()?;
                     let at = frame.slot(base);
                     if let Some((called, entry)) = self.quick(at, count as usize) {
-                        self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
+                        self.connect(frame.base, pc, at, want == 1);
                         (frame, pc) = (called, entry);
                         stopped.base = frame.base;
                         stopped.shift = 0;
                         continue;
                     }
-                    let entered = self.enter(at, count as usize)?;
-                    self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
-                    (frame, pc) = entered;
+                    (frame, pc) = self.call(frame.base, pc, at, count as usize)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
                 Op::TailCall { base, count } => {
                     self.tick()?;
-                    (frame, pc) = self.enter_tail(frame.base, frame.slot(base), count as usize)?;
+                    (frame, pc) = self.tail_call(frame.base, frame.slot(base), count as usize)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
                 Op::CallTop { base, want: _ } => {
                     self.tick()?;
                     let at = frame.slot(base);
-                    let entered = self.enter(at, self.open_end - at - 2)?;
-                    self.open_end = 0;
-                    self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
-                    (frame, pc) = entered;
+                    (frame, pc) = self.call(frame.base, pc, at, self.open_end - at - HEAD)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
                 Op::TailCallTop { base } => {
                     self.tick()?;
                     let at = frame.slot(base);
-                    let entered = self.enter_tail(frame.base, at, self.open_end - at - 2)?;
-                    self.open_end = 0;
-                    (frame, pc) = entered;
+                    (frame, pc) = self.tail_call(frame.base, at, self.open_end - at - HEAD)?;
+                    stopped.base = frame.base;
+                    stopped.shift = 0;
+                }
+                Op::SetMark { base, tail } => self.mark(frame.base, pc, frame.slot(base), tail != 0)?,
+                Op::Capture { base, escape, want } => {
+                    self.tick()?;
+                    (frame, pc) = self.capture(frame.base, pc, frame.slot(base), escape != 0, want)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
@@ -216,14 +215,15 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::Yield { base, .. }
                 | Op::YieldTop { base, .. }
                 | Op::ResumeError { base, .. }
-                | Op::Close { base, .. }
-                | Op::DebugInfo { base, .. }
-                | Op::DebugTraceback { base, .. } => {
+                | Op::Close { base, .. } => {
                     self.tick()?;
-                    let at = frame.slot(base);
-                    self.slots[at + 1].set(Self::link(frame.base, pc, at + 2));
-                    let next = self.switch(op, at)?;
-                    (frame, pc) = self.go_on(next)?;
+                    (frame, pc) = self.switch(op, frame.base, pc, frame.slot(base))?;
+                    stopped.base = frame.base;
+                    stopped.shift = 0;
+                }
+                Op::DebugInfo { base, .. } | Op::DebugTraceback { base, .. } => {
+                    self.tick()?;
+                    (frame, pc) = self.inspect(op, frame, pc, frame.slot(base))?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
@@ -234,26 +234,23 @@ impl<'gc> Machine<'_, 'gc> {
                 }
                 Op::HostCall { base, count, .. } => {
                     self.tick()?;
-                    let Some(Op::Number { number }) = Op::unpack(frame.ops[pc]) else { return Err(Stop::malformed()) };
-                    let at = frame.slot(base);
-                    stopped.pc = pc + 1;
-                    self.slots[at + 1].set(Self::link(frame.base, pc + 1, at + 2));
-                    return Err(Stop::Exit(Exit::Host(HostCall { number, first: at + 2, count: count as usize })));
+                    let Some(Op::Number { number }) = frame.op(pc) else { return Err(Stop::malformed()) };
+                    return Err(self.call_host(number, frame.base, pc + 1, frame.slot(base), count as usize));
                 }
                 Op::HostCallTop { base, .. } => {
                     self.tick()?;
-                    let Some(Op::Number { number }) = Op::unpack(frame.ops[pc]) else { return Err(Stop::malformed()) };
+                    let Some(Op::Number { number }) = frame.op(pc) else { return Err(Stop::malformed()) };
                     let at = frame.slot(base);
-                    let count = self.open_end - at - 2;
-                    self.check_host_arity(number, at + 2, count)?;
-                    self.open_end = 0;
-                    stopped.pc = pc + 1;
-                    self.slots[at + 1].set(Self::link(frame.base, pc + 1, at + 2));
-                    return Err(Stop::Exit(Exit::Host(HostCall { number, first: at + 2, count })));
+                    let count = self.open_end - at - HEAD;
+                    self.check_host_arity(number, at + HEAD, count)?;
+                    return Err(self.call_host(number, frame.base, pc + 1, at, count));
                 }
 
                 Op::Raise { from } => return Err(Stop::Raise(frame.get(from))),
-                Op::RaiseAgain { from } => return Err(self.raise_again(frame.base, pc - 1, frame.slot(from))),
+                Op::RaiseAgain { from } => {
+                    self.stacks.raise_trace = frame.get(from + 1).to_bits();
+                    return Err(Stop::RaiseAgain(frame.get(from)));
+                },
                 Op::Fault { kind } => return Err(self.fault(Fault::of_kind(kind as usize).unwrap_or(Fault::Malformed))),
 
                 Op::Intrinsic0 { base, number } => self.intrinsic_at(number, frame.slot(base), 0)?,
@@ -261,7 +258,7 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::Intrinsic2 { base, number } => self.intrinsic_at(number, frame.slot(base), 2)?,
                 Op::Intrinsic3 { base, number } => self.intrinsic_at(number, frame.slot(base), 3)?,
                 Op::IntrinsicMany { base, count } => {
-                    let Some(Op::Number { number }) = Op::unpack(frame.ops[pc]) else { return Err(Stop::malformed()) };
+                    let Some(Op::Number { number }) = frame.op(pc) else { return Err(Stop::malformed()) };
                     self.intrinsic_at(number, frame.slot(base), count as usize)?;
                     pc += 1;
                 }
@@ -449,13 +446,12 @@ impl<'gc> Machine<'_, 'gc> {
     fn fill(&self, frame: Frame<'gc>, pc: usize, closure: u8, count: usize) -> Run<'gc, ()> {
         let mc = self.mc;
         let malformed = Stop::malformed();
-        let Some(made) = frame.get(closure).downcast_tag(self.closures) else { return Err(malformed) };
-        let items = made.items(mc);
+        let (Some(items), Some(upvalues)) = (self.upvalues(frame.get(closure)), self.upvalues(self.closure(frame.base))) else { return Err(malformed) };
         for (index, &word) in frame.ops[pc..pc + count].iter().enumerate() {
             let value = match Op::unpack(word) {
                 Some(Op::CaptureLocal { from }) => Value::from_bits(self.slots[frame.base + from as usize].get()),
-                Some(Op::CaptureUpvalue { index }) => frame.closure.items(mc).get(index as usize),
-                Some(Op::CaptureSelf) => Value::object(mc, frame.closure),
+                Some(Op::CaptureUpvalue { index }) => upvalues.get(index as usize),
+                Some(Op::CaptureSelf) => self.closure(frame.base),
                 _ => return Err(malformed),
             };
             items.set(mc, index, value);

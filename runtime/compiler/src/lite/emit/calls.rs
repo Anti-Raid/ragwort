@@ -1,13 +1,17 @@
 //! Calls, multiple values, and what works like a call: coroutine switches and the other requests.
 
 use super::*;
+use crate::lite::op;
+
+/// The registers of a call before its arguments.
+pub(super) const HEAD: u32 = op::HEAD as u32;
 
 impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
-    /// Pushes the tasks that put the procedure `parts[0]` into register `base` and its arguments, the rest of `parts`, from
-    /// `base + 2` up.
+    /// Pushes the tasks that put the procedure `parts[0]` and its arguments, the rest of `parts`, where the call at register `base` has
+    /// them.
     pub(super) fn push_call_row(&mut self, parts: &[Id<'id>], base: u32) {
-        self.todo.push(Task::Expr { id: parts[0], dest: Dest::Fresh(base), free: base + 1 });
-        self.push_row(&parts[1..], base + 2);
+        self.todo.push(Task::Expr { id: parts[0], dest: Dest::Fresh(base + HEAD - 1), free: base + HEAD });
+        self.push_row(&parts[1..], base + HEAD);
     }
 
     /// Emits a call. It is made outside the innermost `guards` guards, and its result goes to `dest`.
@@ -16,12 +20,11 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         let args = &l4[args];
         let first = Self::row(dest, free);
         let base = self.register(first)?;
-        // The link needs its register even without arguments.
-        self.register(first + 1)?;
-        self.todo.push(Task::Expr { id: callee, dest: Dest::Fresh(first), free: first + 1 });
-        self.push_row(args, first + 2);
+        self.register(first + HEAD - 1)?;
+        self.todo.push(Task::Expr { id: callee, dest: Dest::Fresh(first + HEAD - 1), free: first + HEAD });
+        self.push_row(args, first + HEAD);
         let op = match dest {
-            Dest::Tail => match self.counted(args.len(), first + 2) {
+            Dest::Tail => match self.counted(args.len(), first + HEAD) {
                 Some(count) => Op::TailCall { base, count },
                 None => Op::TailCallTop { base },
             },
@@ -46,7 +49,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     /// Returns the call of the procedure in register `first` with `count` arguments, whose tasks were pushed before.
     pub(super) fn push_open(&mut self, first: u32, count: usize, want: u8) -> Result<Op, CompileError> {
         let base = self.register(first)?;
-        Ok(match self.counted(count, first + 2) {
+        Ok(match self.counted(count, first + HEAD) {
             Some(count) => Op::Call { base, count, want },
             None => Op::CallTop { base, want },
         })
@@ -129,7 +132,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             }
             Request::DebugInfo | Request::DebugTraceback => {
                 let (first, base, want) = self.switch_row(dest, free)?;
-                self.push_row(args, first + 2);
+                self.push_row(args, first + HEAD);
                 let (count, want) = (field(args.len())?, Self::host_want(dest, want));
                 let op = if request == Request::DebugInfo {
                     Op::DebugInfo { base, count, want }
@@ -142,13 +145,13 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             Request::Apply => {
                 let first = Self::row(dest, free);
                 self.push_call_row(args, first);
-                self.todo.push(Task::Spread { at: first + args.len() as u32 });
+                self.todo.push(Task::Spread { at: first + HEAD - 2 + args.len() as u32 });
                 self.push_top_call(first, dest)
             }
             Request::Collect => {
                 let first = Self::row(dest, free);
                 let base = self.register(first)?;
-                self.register(first + 1)?;
+                self.register(first + HEAD - 1)?;
                 self.push_call_row(args, first);
                 let op = self.push_open(first, args.len() - 1, WANT_ALL)?;
                 self.todo.push(Task::Op(op));
@@ -159,9 +162,9 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             Request::Receive => {
                 // The values of the producer land where the arguments of the consumer go.
                 let first = Self::row(dest, free);
-                let producer = first + 2;
-                self.register(producer + 1)?;
-                self.todo.push(Task::Expr { id: args[0], dest: Dest::Fresh(first), free: first + 1 });
+                let producer = first + HEAD;
+                self.register(producer + HEAD - 1)?;
+                self.todo.push(Task::Expr { id: args[0], dest: Dest::Fresh(first + HEAD - 1), free: first + HEAD });
                 self.push_call_row(&args[1..], producer);
                 let op = self.push_open(producer, args.len() - 2, WANT_ALL)?;
                 self.todo.push(Task::Op(op));
@@ -176,7 +179,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             Request::Resume => {
                 let (first, base, want) = self.switch_row(dest, free)?;
                 self.push_call_row(args, first);
-                let op = match self.counted(args.len() - 1, first + 2) {
+                let op = match self.counted(args.len() - 1, first + HEAD) {
                     Some(count) => Op::Resume { base, count, want },
                     None => Op::ResumeTop { base, want },
                 };
@@ -185,8 +188,8 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             }
             Request::Yield => {
                 let (first, base, want) = self.switch_row(dest, free)?;
-                self.push_row(args, first + 2);
-                let op = match self.counted(args.len(), first + 2) {
+                self.push_row(args, first + HEAD);
+                let op = match self.counted(args.len(), first + HEAD) {
                     Some(count) => Op::Yield { base, count, want },
                     None => Op::YieldTop { base, want },
                 };
@@ -203,12 +206,37 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 let (first, base, want) = self.switch_row(dest, free)?;
                 self.push_call_row(args, first);
                 if request == Request::Close {
-                    let to = self.register(first + 2)?;
+                    let to = self.register(first + HEAD)?;
                     let index = self.constant(Value::FALSE)?;
                     self.todo.push(Task::Op(Op::Constant { to, index }));
                 }
                 self.todo.push(Task::Op(Op::Close { base, want }));
                 self.push_switch_result(first, dest)
+            }
+            Request::WithMark => {
+                let first = Self::row(dest, free);
+                let base = self.register(first)?;
+                self.push_row(&args[..2], first);
+                self.push_call_row(&args[2..], first);
+                let op = match dest {
+                    Dest::Tail => match self.counted(args.len() - 3, first + HEAD) {
+                        Some(count) => Op::TailCall { base, count },
+                        None => Op::TailCallTop { base },
+                    },
+                    Dest::Returned => self.push_open(first, args.len() - 3, WANT_ALL)?,
+                    Dest::Drop => self.push_open(first, args.len() - 3, WANT_NONE)?,
+                    Dest::Fresh(_) | Dest::Variable(_) => self.push_open(first, args.len() - 3, 1)?,
+                };
+                self.todo.push(Task::Op(Op::SetMark { base, tail: u8::from(dest == Dest::Tail) }));
+                self.todo.push(Task::Op(op));
+                self.push_result(first, dest)
+            }
+            Request::CallCc | Request::CallEc => {
+                let (first, base, want) = self.switch_row(dest, free)?;
+                self.push_call_row(args, first);
+                let escape = u8::from(request == Request::CallEc);
+                self.todo.push(Task::Op(Op::Capture { base, escape, want: Self::host_want(dest, want) }));
+                self.push_result(first, dest)
             }
             Request::Finally => {
                 let registers = self.operands(args, Dest::Drop, free)?;
@@ -216,7 +244,6 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 self.todo.push(Task::Op(Op::Finally { co, finalizer }));
                 self.push_quote(Value::VOID, dest, free)
             }
-            _ => Err(CompileError::InvalidIrFound("a request that the lite tier does not have")),
         }
     }
 
@@ -225,7 +252,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     pub(super) fn switch_row(&mut self, dest: Dest, free: u32) -> Result<(u32, u8, u8), CompileError> {
         let first = Self::row(dest, free);
         let base = self.register(first)?;
-        self.register(first + 1)?;
+        self.register(first + HEAD - 1)?;
         let want = match dest {
             Dest::Tail | Dest::Returned => WANT_ALL,
             Dest::Drop => WANT_NONE,
@@ -246,7 +273,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     /// Pushes a call of the procedure in `first` with open values as its last arguments, and what comes after it.
     fn push_top_call(&mut self, first: u32, dest: Dest) -> Result<(), CompileError> {
         let base = self.register(first)?;
-        self.register(first + 1)?;
+        self.register(first + HEAD - 1)?;
         let op = match dest {
             Dest::Tail => Op::TailCallTop { base },
             Dest::Returned => Op::CallTop { base, want: WANT_ALL },
@@ -263,24 +290,16 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         match prim {
             Prim::Request(Request::Resume) => {
                 let (first, base, want) = self.switch_row(dest, free)?;
-                let at = first + args.len() as u32;
-                if args.len() == 1 {
-                    // The coroutine is the first item of the list.
-                    self.push_row(args, at);
-                    self.todo.push(Task::Spread { at });
-                    let from = self.register(at)?;
-                    self.todo.push(Task::Op(Op::Move { to: base, from }));
-                } else {
-                    self.push_call_row(args, first);
-                    self.todo.push(Task::Spread { at });
-                }
+                // Without other arguments, the coroutine is the first item of the list.
+                self.push_call_row(args, first);
+                self.todo.push(Task::Spread { at: first + HEAD - 2 + args.len() as u32 });
                 self.todo.push(Task::Op(Op::ResumeTop { base, want }));
                 return self.push_switch_result(first, dest);
             }
             Prim::Request(Request::Yield) | Prim::Host { .. } => {
                 let (first, base, want) = self.switch_row(dest, free)?;
-                self.push_row(args, first + 2);
-                self.todo.push(Task::Spread { at: first + 1 + args.len() as u32 });
+                self.push_row(args, first + HEAD);
+                self.todo.push(Task::Spread { at: first + HEAD - 1 + args.len() as u32 });
                 if let Prim::Host { index, .. } = prim {
                     self.todo.push(Task::Op(Op::HostCallTop { base, want: Self::host_want(dest, want) }));
                     self.todo.push(Task::Op(Op::Number { number: index }));

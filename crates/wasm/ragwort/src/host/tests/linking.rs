@@ -31,8 +31,8 @@ fn modules_go_above_the_functions_of_the_runtime() {
     let mut results = [0];
     instance.call(Export::Init, &[u64::from(HEAP), u64::from(ROOTS), 1], &mut results).expect("the arena starts");
     let addresses = Addresses::read(&mut instance).expect("the runtime has started");
-    code.start(&mut Wasmtime::cx(&mut instance), addresses).expect("the code starts");
-    assert_eq!(code.state().linked().take_slots(1).expect("the table has room"), own);
+    code.start(addresses);
+    assert_eq!(code.state().linked().take_slots(1, own).expect("the table has room"), own);
 }
 
 /// The runtime takes every other result for a table slot.

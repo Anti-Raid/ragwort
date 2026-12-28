@@ -8,7 +8,7 @@ use crate::attribute;
 
 /// Names that a field cannot have. They are the methods of `Gc`, which would hide the field's
 /// accessors, and the parameters of the constructor.
-const RESERVED: [&str; 10] = ["get", "set", "len", "is_empty", "entry", "set_entry", "items", "mc", "fill", "entries"];
+const RESERVED: [&str; 11] = ["item", "get", "set", "len", "is_empty", "entry", "set_entry", "items", "mc", "fill", "entries"];
 
 fn krate() -> TokenStream {
     quote!(::ragwort_common_types::gc)
@@ -323,11 +323,20 @@ pub(crate) fn expand_object(input: TokenStream) -> syn::Result<TokenStream> {
         Some(ty) => (
             quote!(len: usize, fill: <#ty as #krate::slot::Slot>::In<'gc>),
             quote!(mc.alloc_items::<#name, _>(__words, len, #krate::Value::from_bits(<#ty as #krate::slot::Item>::store(fill)))),
-            quote!(fn items(self, mc: &#krate::Mutation<'gc>) -> #krate::Slots<'gc, #ty>;),
+            quote! {
+                fn items(self, mc: &#krate::Mutation<'gc>) -> #krate::Slots<'gc, #ty>;
+                /// Returns item `index`, or `None` past the last one. For a single item this is cheaper than `items`.
+                fn item(self, mc: &#krate::Mutation<'gc>, index: usize) -> ::core::option::Option<<#ty as #krate::slot::Slot>::Out<'gc>>;
+            },
             quote! {
                 #[inline]
                 fn items(self, mc: &#krate::Mutation<'gc>) -> #krate::Slots<'gc, #ty> {
                     #krate::raw::Raw::item_slots(self, mc)
+                }
+
+                #[inline(always)]
+                fn item(self, mc: &#krate::Mutation<'gc>, index: usize) -> ::core::option::Option<<#ty as #krate::slot::Slot>::Out<'gc>> {
+                    #krate::raw::Raw::load_item::<#ty>(self, mc, index)
                 }
             },
         ),

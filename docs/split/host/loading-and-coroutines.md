@@ -86,7 +86,7 @@ Before calling `gch_load_module`, you can tune compile-time vs. run-time speed b
 | --- | --- | --- | --- |
 | `+0` | `passes` | all bits set | Bitmask of optional compiler passes (`passes.cp0`, `passes.escapes`, ..., `passes.split`). |
 | `+4` | `cp0` | all bits set | Bitmask of optimizer/inliner sub-features (`cp0.inline`, ..., `cp0.facts`, `cp0.own`). `cp0.own` enables inlining functions defined inside the same module. `cp0.export` lets other modules inline the functions that a module exports. It costs some memory for each exported function. Clear it to save that memory: calls from other modules then become real calls, while struct constructors and accessors are still inlined. Load the Scheme libraries with it set, or every `+` and `car` in a script becomes a real call. |
-| `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). `compiler_options.lite` makes loads compile for `ragwort-lite`, the *experimental* small bytecode VM inside the runtime. It starts faster and runs slower. Note that `call/cc`, `call/ec`, `parameterize` and continuation marks are intentionally unsupported in `ragwort-lite`. Every load of a runtime must use the same setting. |
+| `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). `compiler_options.lite` makes loads compile for `ragwort-lite`, the *experimental* small bytecode VM inside the runtime. It starts faster and runs slower. Both tiers have the whole language, and their code can call each other, so each load can use the setting that suits it. |
 | `+12` | `own_inline_limit` | `0xFFFF_FFFF` (`no_limit`) | Budget (roughly 1 unit per AST operation/variable/constant) for inlining a module's own procedures. Set to `0` (or clear `cp0.own`) for faster single-pass compilation of large modules without waiting for all forms to be read first. |
 
 Setting any unrecognized bit makes `gch_load_module` fail with `ERR_INVALID_ARG`.
@@ -172,7 +172,9 @@ That is all your host has to do. **The runtime runs the code itself**: it calls 
 
 A Wasm **function table** is a numbered list of functions that modules can share. The runtime exports its own table as `__indirect_function_table`. Compiled Scheme code goes into that same table, so the runtime can find and call it.
 
-Read how many slots the table has before you load any code. The runtime's own functions sit there, so **everything you add goes above them**. There is nothing else to set up.
+The runtime's own functions sit in the first slots. **Everything you add goes at the end:** when a module needs slots, grow the table by that many and use the new ones, or reuse a range that a dead module gave back. There is nothing else to set up.
+
+Don't remember the size of the table from one load to the next. **The runtime grows the table too**, for functions that it runs as bytecode, and those slots belong to it.
 
 ### Linking a Form
 
@@ -188,7 +190,7 @@ To reduce Wasm compilation overhead, `gch_load_module` batches multiple top-leve
    Call `gch_program(program, module) -> u64` and store the returned vector in a fresh, dedicated host root slot `r` (grow root slots first if needed).
 3. **Instantiate the Wasm module (if `link == program_code.none`):**
    - Compile the Wasm bytes from `scratch[program_code.bytes .. total_len]`.
-   - Allocate `table_size` free slots in `env.table` at some `table_base`.
+   - Allocate `table_size` free slots in `env.table` at some `table_base` (see [The Function Table](#the-function-table)).
    - Instantiate the module, providing:
      - `env.table` and `env.table_base`,
      - `ragwort_wasm_gc.wasm`'s `memory` and whatever `gc_*` / `gcc_*` / `gci_*` exports the module imports (you can simply pass all runtime exports through by name),
@@ -229,7 +231,7 @@ Do this only while no Scheme code is running:
 
 1. **Find out what you can skip** by calling `gch_unused_memory()` (see below).
 2. **Create the new instance** from the same `ragwort_wasm_gc.wasm`. Grow its memory to the size of the old one and copy the bytes over. Do **not** call `gch_init` — that would start over with an empty heap!
-3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it.
+3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it. Grow it to the size of the old table, then call `gch_fill_table()`. The runtime puts the functions that it runs as bytecode back into their slots.
 4. **Link every module that is still alive** at the **same** table slots as before. Call `init` again for each form whose root slot is not `0`, passing that same root slot.
 5. **Switch over** to the new instance and drop the old one.
 

@@ -256,6 +256,9 @@ exports! {
     fn gcc_closure_set(cl: value, index: u32, val: value) -> i32 = crate::control::closure_set;
     fn gcc_make_winder(before: value, after: value, parent: value) -> value = crate::control::make_winder;
     fn gcc_support_slot(which: u32) -> u32 = crate::support::support_slot;
+    fn gch_fill_table() -> i32 = crate::support::fill_table;
+    fn gcc_interpret(record: u32, val: u64) -> i32 = crate::coroutines::lite::interpret;
+    fn gcc_call_bytecode(this: u64, params: u32, rest: u32, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 = crate::coroutines::lite::call;
     fn gcc_add_guard(resume: u32, handler: u32, winders: u32) -> i32 = crate::coroutines::records::add_guard;
     fn gcc_capture(kind: u32) -> value = crate::coroutines::records::capture;
     fn gcc_throw(k: value, val: value) -> i32 = crate::coroutines::records::throw;

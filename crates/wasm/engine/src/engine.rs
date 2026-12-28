@@ -93,8 +93,8 @@ pub trait Engine: Sized + 'static {
     fn instantiate(&self, runtime: &Self::Module, callbacks: Rc<dyn HostCallbacks<Self>>) -> Result<Self::Instance, EngineError>;
 
     /// Makes another instance of the runtime with the same callbacks and a copy of the memory of `instance`, in which no code may be running.
-    /// The function table of the copy has only the runtime's own functions and it has no host imports, so the caller calls [`Engine::define`] and links its modules
-    /// again. The copy keeps `modules`, the ones that are linked to it again, as `instance` does.
+    /// The function table of the copy has as many slots as that of `instance`, but only the runtime's own functions are in it, and the copy has no host
+    /// imports. So the caller calls [`Engine::define`] and links its modules again. The copy keeps `modules`, the ones that are linked to it again, as `instance` does.
     ///
     /// `unused` are the parts of the memory that nothing has written since `instance` was made, in ascending order. The engine does not read
     /// them, because reading memory that was never used can already take real memory.
@@ -109,8 +109,8 @@ pub trait Engine: Sized + 'static {
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
-    /// Returns how many slots the function table of `runtime` has. The runtime's own functions take the first ones, so compiled code goes above
-    /// the size that a new instance has.
+    /// Returns how many slots the function table of `runtime` has now. The runtime grows the table for functions of its own too, so new code goes
+    /// above this size or into slots that dead code had.
     fn table_size(runtime: &Self::Cx<'_>) -> Result<u32, EngineError>;
 
     /// Instantiates `module`, compiled code or the support module, against `runtime`: its exports as `gc`, the runtime's
@@ -247,6 +247,7 @@ exports! {
     StackGrow = "gc_stack_grow" (I32) -> I32;
     HeapBase = "gc_heap_base" () -> I32;
     UnusedMemory = "gch_unused_memory" () -> I32;
+    FillTable = "gch_fill_table" () -> I32;
     ScratchReserve = "gch_scratch_reserve" (I32) -> I32;
     ScratchWindow = "gch_scratch_window" () -> I32;
     StringFromScratch = "gch_string_from_scratch" (I32) -> I64;

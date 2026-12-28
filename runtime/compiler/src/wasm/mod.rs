@@ -12,6 +12,7 @@ use ragwort_common_core::Fault;
 use ragwort_common_types::gc::Value;
 use ragwort_wasm_inline::{FastPaths, Import};
 use ragwort_wasm_layout::{
+    INTERPRET_CALLS,
     ERROR_SENTINEL, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_LINK, RECORD_MARKED, RECORD_MARKS, RECORD_PARENT_MASK,
     RECORD_RESUME_SHIFT, RECORD_SIZE, RECORD_TAIL, RecordKind, STATUS_PAUSED, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WINDOW_BASE,
     WINDOW_COUNT, WINDOW_END, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE,
@@ -118,10 +119,12 @@ pub enum Control {
     StackSpread,
     HostSpread,
     WorkAddr,
+    Interpret,
+    CallBytecode,
 }
 
 impl Control {
-    pub const COUNT: usize = 28;
+    pub const COUNT: usize = 30;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::AddGuard,
@@ -152,6 +155,8 @@ impl Control {
         Control::StackSpread,
         Control::HostSpread,
         Control::WorkAddr,
+        Control::Interpret,
+        Control::CallBytecode,
     ];
 
     /// Returns the name of the runtime export.
@@ -185,6 +190,8 @@ impl Control {
             Control::StackSpread => "gcc_stack_spread",
             Control::HostSpread => "gcc_host_spread",
             Control::WorkAddr => "gc_work_addr",
+            Control::Interpret => "gcc_interpret",
+            Control::CallBytecode => "gcc_call_bytecode",
         }
     }
 
@@ -218,6 +225,12 @@ impl Control {
             | Control::CoroutineFinish => &[ValType::I64],
             Control::CallTarget => &[ValType::I64, ValType::I32],
             Control::WorkAddr => &[],
+            Control::Interpret => &[ValType::I32, ValType::I64],
+            // The closure, how many parameters the function has and whether the last one is a list, then the arguments.
+            Control::CallBytecode => &[
+                ValType::I64, ValType::I32, ValType::I32,
+                ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64, ValType::I64,
+            ],
         }
     }
 
@@ -856,6 +869,18 @@ impl Convention {
         self.drop_slots(code, below);
         code.local_get(procedure).local_get(list);
         self.control_call(code, Control::Apply);
+    }
+
+    /// Finishes a call of `gcc_interpret` or `gcc_call_bytecode`, whose result is on the stack: calls the procedure that the bytecode function
+    /// calls, or goes on as [`Convention::control_result`] does. Overwrites the `i64` local `procedure`.
+    pub fn interpreted(&self, code: &mut InstructionSink<'_>, procedure: u32) {
+        let result = self.scratch.record;
+        code.local_tee(result).i32_const(INTERPRET_CALLS).i32_eq().if_(BlockType::Empty);
+        code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_VALUE, 3)).local_set(procedure);
+        self.call_with_pushed(code, procedure, RECORD_HEADER_SLOTS + 1);
+        code.end();
+        code.local_get(result);
+        self.control_result(code);
     }
 
     /// Makes the call that a host call asked for with `HOST_TAIL_CALL`, as a tail call: through `shared`, the module's

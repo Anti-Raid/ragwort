@@ -5,7 +5,7 @@ use ragwort_wasm_wasmtime::{EngineOptions, Pooling, Wasmtime};
 
 use super::support::{self, Ended, FUEL, Loader, Outcome};
 use crate::host::linked::FreeSlots;
-use crate::host::{Arity, DeadCode, Fault, HostFunctions, Immediate, PrintMode, Reply, Runtime};
+use crate::host::{Arity, CompilerOptions, DeadCode, Fault, HostFunctions, Immediate, PrintMode, Reply, Runtime};
 
 const HEAP: u32 = 48 << 20;
 /// The heap of the tests that fill it.
@@ -319,19 +319,21 @@ fn an_error_that_the_host_keeps_shows_the_calls_of_a_freed_script() {
 
 #[test]
 fn free_slots_are_joined_and_taken_first() {
-    let mut slots = FreeSlots::new(10);
-    let taken: Vec<u32> = (0..4).map(|_| slots.take(5).unwrap()).collect();
-    assert_eq!(taken, [10, 15, 20, 25]);
+    let mut slots = FreeSlots::default();
+    // The slots start where the table ends.
+    assert_eq!(slots.take(5, 10), Ok(10));
+    assert_eq!(slots.take(5, 25), Ok(25));
     slots.give_back(20, 5);
     slots.give_back(10, 5);
     // Neither range is long enough.
-    assert_eq!(slots.take(6), Ok(30));
+    assert_eq!(slots.take(6, 30), Ok(30));
     slots.give_back(15, 5);
-    assert_eq!(slots.take(12), Ok(10));
-    assert_eq!(slots.take(3), Ok(22));
-    assert_eq!(slots.take(1), Ok(36));
-    assert!(slots.take(u32::MAX).is_err());
-    assert_eq!(slots.take(1), Ok(37));
+    assert_eq!(slots.take(12, 36), Ok(10));
+    assert_eq!(slots.take(3, 36), Ok(22));
+    assert_eq!(slots.take(1, 36), Ok(36));
+    assert!(slots.take(u32::MAX, 36).is_err());
+    slots.give_back(40, 0);
+    assert_eq!(slots.take(1, 50), Ok(50));
 }
 
 /// A script of `reads` table reads, so that its code has some size. `round` makes each one another module.
@@ -517,4 +519,45 @@ fn a_compaction_that_fails_leaves_the_runtime_as_it_was() {
     assert_eq!(scripts.loader.runtime.compact(), Err(Fault::OutOfMemory));
     assert_eq!(scripts.dead_code(), dead);
     assert_eq!(scripts.run("((handler) 1)"), "(kept 1)");
+}
+
+const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+
+#[test]
+fn bytecode_functions_keep_their_slots_through_a_compaction() {
+    let mut scripts = Scripts::new(HEAP);
+    scripts.loader.options = LITE;
+    scripts.loader.add("both", "(require scheme)
+(provide each paused either)
+(define (each f . items) (map f items))
+(define either (case-lambda ((a) (list 1 a)) ((a b) (list 2 a b))))
+(define paused (make-coroutine (lambda (x) (let ((y (co/yield (list 'first x)))) (each (lambda (item) (+ item y)) 1 2)))))");
+    assert_eq!(scripts.run("(require both) (co/resume paused 1)"), "(first 1)");
+    scripts.loader.options = CompilerOptions::DEFAULT;
+    for round in 0..3 {
+        scripts.run(&sized(round, 50));
+        scripts.run("0");
+        assert!(scripts.loader.runtime.compact().expect("room for a copy").modules > 0);
+        // Compiled code calls the bytecode functions through their slots, and new ones get slots that nothing has.
+        assert_eq!(scripts.run("(require both) (each either 1 2)"), "((1 1) (1 2))");
+        scripts.loader.options = LITE;
+        assert_eq!(scripts.run("(require both) (define (f x) (either x (handler))) (car (cdr (f 5)))"), "5");
+        scripts.loader.options = CompilerOptions::DEFAULT;
+    }
+    assert_eq!(scripts.run("(require both) (co/resume paused 10)"), "(11 12)");
+}
+
+#[test]
+fn the_table_stays_small_while_scripts_of_both_tiers_come_and_go() {
+    let mut scripts = Scripts::new(HEAP);
+    let mut sizes = Vec::new();
+    for round in 0..40 {
+        for options in [LITE, CompilerOptions::DEFAULT] {
+            scripts.loader.options = options;
+            let answer = scripts.run(&format!("(define (f x) (lambda (y) (+ x y {round}))) (define g (case-lambda ((a) a) ((a b) (f a)))) ((g 1 2) 3)"));
+            assert_eq!(answer, (round + 4).to_string());
+        }
+        sizes.push(scripts.size().1);
+    }
+    assert!(sizes[39] <= sizes[9], "{sizes:?}");
 }

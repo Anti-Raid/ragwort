@@ -1,9 +1,11 @@
-//! Frames: calls and returns between procedures of one program.
+//! Frames: calls and returns.
 
 use super::*;
 
-/// A procedure that is about to be called.
-struct Callee<'gc> {
+/// A bytecode function that is about to be called.
+pub(super) struct Callee<'gc> {
+    code: Gc<'gc, LiteCode>,
+    body: &'gc LiteBody,
     clause: LiteClause,
     /// The list of the arguments past the parameters.
     rest: Value<'gc>,
@@ -13,7 +15,8 @@ impl<'gc> Frame<'gc> {
     #[allow(unsafe_code)]
     #[inline(always)]
     pub(super) fn get(&self, register: u8) -> Value<'gc> {
-        // SAFETY: a call reserves the registers of the function, and the emitter counts every register that an operation names.
+        // SAFETY: a frame has room for the registers of the function before it runs, and the emitter counts every register that an
+        // operation names.
         Value::from_bits(unsafe { self.registers.get_unchecked(register as usize) }.get())
     }
 
@@ -22,6 +25,16 @@ impl<'gc> Frame<'gc> {
     pub(super) fn set(&self, register: u8, value: Value<'gc>) {
         // SAFETY: as in `get`.
         unsafe { self.registers.get_unchecked(register as usize) }.set(value.to_bits());
+    }
+
+    /// Returns operation `pc`, one that the function has.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub(super) fn op(&self, pc: usize) -> Option<Op> {
+        debug_assert!(pc < self.ops.len());
+        // SAFETY: the emitter ends every path with a jump, a tail call, a return or a raise, so the operation after one that runs exists. It
+        // also writes the operations that belong to another one right after it.
+        Op::unpack(unsafe { *self.ops.get_unchecked(pc) })
     }
 
     #[inline(always)]
@@ -36,22 +49,23 @@ impl<'gc> Frame<'gc> {
         if holds {
             return pc + 1;
         }
-        match Op::unpack(self.ops[pc]) {
+        match self.op(pc) {
             Some(Op::Jump { offset }) => (pc + 1).wrapping_add_signed(offset.get() as isize),
             // The emitter writes only jumps forward here.
             _ => pc,
         }
     }
 
-    /// Returns how many results the operation before `next` wants, one that a link can name.
+    /// Returns how many results the operation before `next` wants, one that a record can wait at.
     pub(super) fn want(&self, next: usize) -> Option<u8> {
-        let mut op = Op::unpack(self.ops[next - 1]);
+        let mut op = Op::unpack(*self.ops.get(next.checked_sub(1)?)?);
         if let Some(Op::Number { .. }) = op {
-            op = Op::unpack(self.ops[next - 2]);
+            op = Op::unpack(*self.ops.get(next.checked_sub(2)?)?);
         }
         match op? {
             Op::Call { want, .. }
             | Op::CallTop { want, .. }
+            | Op::Capture { want, .. }
             | Op::Resume { want, .. }
             | Op::ResumeTop { want, .. }
             | Op::Yield { want, .. }
@@ -70,24 +84,38 @@ impl<'gc> Frame<'gc> {
     #[inline(always)]
     pub(super) fn cell(&self, pc: usize) -> Run<'gc, &'gc LiteCell> {
         let malformed = Stop::malformed();
-        let Some(Op::Site { cell }) = Op::unpack(self.ops[pc]) else { return Err(malformed) };
+        let Some(Op::Site { cell }) = self.op(pc) else { return Err(malformed) };
         self.body.cells.get(cell as usize).ok_or(malformed)
     }
 }
 
 impl<'gc> Machine<'_, 'gc> {
-    /// Returns the body of `code`. Every call and every return needs one, so the last ones are remembered.
+    /// Returns the body and the code of `procedure`, or `None` if it is no closure of a bytecode function.
     #[inline(always)]
-    fn body(&self, code: Gc<'gc, LiteCode>) -> Option<&'gc LiteBody> {
-        let place = &self.recent[(Value::object(self.mc, code).to_bits() >> 35) as usize % 8];
-        if let Some((known, body)) = place.get()
-            && known == code
-        {
-            return Some(body);
+    fn known(&self, procedure: Value<'gc>) -> Option<(&'gc LiteBody, Gc<'gc, LiteCode>)> {
+        let Some(closure) = procedure.downcast_tag(self.closures) else { return self.known_case(procedure) };
+        let body = self.stacks.functions.body(closure.func_idx(self.mc))?;
+        // The code comes after the captured variables.
+        let code = closure.item(self.mc, body.upvalues as usize)?.downcast::<LiteCode>(self.mc)?;
+        Some((body, code))
+    }
+
+    /// Does the work of [`Machine::known`] for a function with several clauses.
+    #[inline(never)]
+    fn known_case(&self, procedure: Value<'gc>) -> Option<(&'gc LiteBody, Gc<'gc, LiteCode>)> {
+        let closure = procedure.downcast::<WasmCaseClosure>(self.mc)?;
+        let body = self.stacks.functions.body(closure.table_base(self.mc))?;
+        let code = closure.item(self.mc, body.upvalues as usize)?.downcast::<LiteCode>(self.mc)?;
+        Some((body, code))
+    }
+
+    /// Returns the captured variables of `closure`.
+    #[inline(always)]
+    pub(super) fn upvalues(&self, closure: Value<'gc>) -> Option<Slots<'gc>> {
+        if let Some(closure) = closure.downcast_tag(self.closures) {
+            return Some(closure.items(self.mc));
         }
-        let body = code.body(self.mc)?;
-        place.set(Some((code, body)));
-        Some(body)
+        Some(closure.downcast::<WasmCaseClosure>(self.mc)?.items(self.mc))
     }
 
     /// Returns `frame` with its window at register `shift`.
@@ -96,37 +124,75 @@ impl<'gc> Machine<'_, 'gc> {
         Frame { window, registers: &self.slots[window..], ..frame }
     }
 
-    /// Returns the frame whose first register is slot `base`.
-    pub(super) fn frame(&self, base: usize) -> Result<Frame<'gc>, i32> {
-        self.frame_in(self.slots, base)
-    }
-
-    /// Returns the frame whose first register is slot `base` of the segment `slots`.
-    pub(super) fn frame_in(&self, slots: &'gc [Cell<u64>], base: usize) -> Result<Frame<'gc>, i32> {
-        let closure = Value::from_bits(slots[base - 2].get()).downcast_tag(self.closures).ok_or(ERR_INVALID_ARG)?;
-        let code = closure.code(self.mc).ok_or(ERR_INVALID_ARG)?;
-        let body = self.body(code).ok_or(ERR_INVALID_ARG)?;
-        Ok(Frame { base, window: base, registers: &slots[base..], ops: &body.ops, body, code, closure })
-    }
-
-    /// Returns the link for a call from the frame at `caller`, which goes on with operation `pc`, to a frame at `base`.
-    pub(super) fn link(caller: usize, pc: usize, base: usize) -> u64 {
-        ((base - caller) as u64) << 33 | (pc as u64) << 1
-    }
-
-    /// The bit of a link that says that a tail call replaced the frame that was called with it. Tracebacks show this.
-    const TAIL: u64 = 1 << 32;
-
-    /// Returns whether `link` has [`Machine::TAIL`].
-    pub(super) fn is_tail(link: u64) -> bool {
-        link & Self::TAIL != 0
-    }
-
-    /// Returns the operation in `link` that the caller goes on with, and the distance to its registers. No operation is 0, as a call is
-    /// always before the one that the caller goes on with.
+    /// Returns the closure of the function whose first register is slot `base`.
     #[inline(always)]
-    pub(super) fn split(link: u64) -> (usize, usize) {
-        ((link as u32 >> 1) as usize, (link >> 33) as usize)
+    pub(super) fn closure(&self, base: usize) -> Value<'gc> {
+        Value::from_bits(self.header(base - HEAD, HEAD - 1).get())
+    }
+
+    /// Returns slot `index` of the header of the record at slot `record`, that of a function which runs, that one is about to call, or that
+    /// waits for its result.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn header(&self, record: usize, index: usize) -> &'gc Cell<u64> {
+        debug_assert!(index < HEAD && record + index < self.slots.len());
+        // SAFETY: the segment has every record that is in use, with its header. The header of a called function is in registers of its
+        // caller, which the emitter counts.
+        unsafe { self.slots.get_unchecked(record + index) }
+    }
+
+    /// Returns the frame whose first register is slot `base`. Its registers may have no room yet.
+    #[inline(always)]
+    fn frame_at(&self, base: usize) -> Option<Frame<'gc>> {
+        let (body, code) = self.known(self.closure(base))?;
+        Some(Frame { base, window: base, registers: &self.slots[base..], ops: &body.ops, body, code })
+    }
+
+    /// Returns the frame whose first register is slot `base`, one that has room.
+    pub(super) fn frame(&self, base: usize) -> Result<Frame<'gc>, i32> {
+        self.frame_at(base).ok_or(ERR_INVALID_ARG)
+    }
+
+    /// Returns the size word of a record that ends after `slots` slots and goes on with operation `pc`.
+    #[inline(always)]
+    fn size_word(slots: usize, pc: usize) -> u64 {
+        (pc as u64) << FRAME_PC_SHIFT | (slots as u64) << RECORD_SLOTS_SHIFT
+    }
+
+    /// Returns how many slots a record with the size word `size` has.
+    #[inline(always)]
+    pub(super) fn length(size: u64) -> usize {
+        ((size & LOW_HALF) >> RECORD_SLOTS_SHIFT) as usize
+    }
+
+    /// Makes the record at slot `at` that of a function which the frame at `base` calls. This frame then goes on with operation `pc`. `one` says
+    /// that it wants exactly one value.
+    #[inline(always)]
+    pub(super) fn connect(&self, base: usize, pc: usize, at: usize, one: bool) {
+        let caller = base - HEAD;
+        self.header(at, 0).set(self.link | (caller * SLOT) as u64);
+        self.header(caller, SIZE).set(Self::size_word(at - caller, pc) | u64::from(one) << FRAME_WANTS_ONE.trailing_zeros());
+    }
+
+    /// Makes the running frame, the one at `base`, the top record. It goes on with operation `pc`, and it ends at slot `end`.
+    pub(super) fn top(&self, base: usize, pc: usize, end: usize) {
+        let record = base - HEAD;
+        self.slots[record + SIZE].set(Self::size_word(end - record, pc));
+        self.stacks.window.frame.set(record * SLOT);
+        self.stacks.set_used(end);
+    }
+
+    /// Returns the byte offset of the record that the frame at `base` returns into.
+    #[inline(always)]
+    pub(super) fn parent(&self, base: usize) -> usize {
+        (self.header(base - HEAD, 0).get() & RECORD_PARENT_MASK) as usize
+    }
+
+    /// Notes that a tail call replaces the frame at `base`, for tracebacks.
+    #[inline(always)]
+    pub(super) fn mark_tail(&self, base: usize) {
+        let link = &self.slots[self.parent(base) / SLOT];
+        link.set(link.get() | RECORD_TAIL);
     }
 
     /// Makes sure that the segment has `count` slots after the first `used` ones.
@@ -136,24 +202,21 @@ impl<'gc> Machine<'_, 'gc> {
         }
         self.stacks.set_used(used);
         self.stacks.grow(self.mc, count).map_err(Stop::status)?;
-        self.show()
-    }
-
-    /// Reads the slots of the running segment again, after it was replaced or another program became the running one.
-    pub(super) fn show(&mut self) -> Run<'gc, ()> {
-        (self.slots, _) = self.stacks.arguments(self.mc, 0).map_err(Stop::status)?;
+        self.slots = self.stacks.words(self.mc);
         Ok(())
     }
 
-    /// Finds the code for a call of the procedure in slot `at` with the `count` arguments from slot `at + 2` up, and makes sure that
-    /// its frame has room there. Changes nothing that the call needs to run again.
-    fn callee(&mut self, at: usize, count: usize) -> Run<'gc, Callee<'gc>> {
-        let mc = self.mc;
-        let procedure = Value::from_bits(self.slots[at].get());
-        let Some(closure) = procedure.downcast_tag(self.closures) else {
-            return Err(self.refused(Fault::NotProcedure, procedure, count));
+    /// Finds the function for a call of the procedure of the record at slot `at` with `count` arguments, and makes sure that its frame has room
+    /// there. Returns `None` for a procedure of compiled code. Changes nothing that the call needs to run again.
+    pub(super) fn callee(&mut self, at: usize, count: usize) -> Run<'gc, Option<Callee<'gc>>> {
+        let (mc, base) = (self.mc, at + HEAD);
+        let closure = Value::from_bits(self.slots[base - 1].get());
+        let Some((body, code)) = self.known(closure) else {
+            if !WasmCode.is_procedure(mc, closure) {
+                return Err(self.refused(Fault::NotProcedure, closure, count));
+            }
+            return Ok(None);
         };
-        let body = closure.code(mc).and_then(|code| self.body(code)).ok_or(Stop::malformed())?;
         let mut found = None;
         for clause in &body.clauses {
             let most = clause.required as usize + clause.optional as usize;
@@ -163,119 +226,278 @@ impl<'gc> Machine<'_, 'gc> {
             }
         }
         let Some((clause, most)) = found else {
-            return Err(self.refused(Fault::Arity, procedure, count));
+            return Err(self.refused(Fault::Arity, closure, count));
         };
         let mut rest = Value::NULL;
         if count > most {
-            self.mc.spend_work((count - most) as u64)?;
-            let extra = self.slots[at + 2 + most..at + 2 + count].iter();
+            mc.spend_work((count - most) as u64)?;
+            let extra = self.slots[base + most..base + count].iter();
             rest = Pairs::new(mc).list_with_tail(extra.map(|slot| Value::from_bits(slot.get())), Value::NULL)?;
         }
-        self.reserve(at + 2 + count, body.registers as usize)?;
-        Ok(Callee { clause, rest })
+        self.reserve(base + count, body.registers as usize)?;
+        Ok(Some(Callee { code, body, clause, rest }))
     }
 
-    /// Starts `callee`, whose procedure is in slot `at` with `count` arguments, and returns its frame and first operation.
+    /// Starts `callee`, whose record is at slot `at` with `count` arguments, and returns its frame and first operation.
     #[inline]
-    fn start(&mut self, callee: &Callee<'gc>, at: usize, count: usize) -> Run<'gc, (Frame<'gc>, usize)> {
-        let clause = callee.clause;
+    fn start(&self, callee: &Callee<'gc>, at: usize, count: usize) -> Next<'gc> {
+        let Callee { code, body, clause, rest } = *callee;
         let most = clause.required as usize + clause.optional as usize;
-        let base = at + 2;
+        let base = at + HEAD;
         for slot in count..most {
             self.slots[base + slot].set(Value::UNSUPPLIED.to_bits());
         }
         if clause.rest {
-            self.slots[base + most].set(callee.rest.to_bits());
+            self.slots[base + most].set(rest.to_bits());
         }
-        let frame = self.frame(base).map_err(Stop::status)?;
-        Ok((frame, clause.entry as usize))
+        let frame = Frame { base, window: base, registers: &self.slots[base..], ops: &body.ops, body, code };
+        (frame, clause.entry as usize)
     }
 
-    /// Calls the procedure in slot `at` with the `count` arguments after its link.
-    #[inline]
-    pub(super) fn enter(&mut self, at: usize, count: usize) -> Run<'gc, (Frame<'gc>, usize)> {
-        let callee = self.callee(at, count)?;
-        self.start(&callee, at, count)
+    /// Leaves the loop to call the compiled procedure of the record at slot `at` with `count` arguments. It returns into the top record.
+    fn call_compiled(&self, at: usize, count: usize) -> Stop<'gc> {
+        self.stacks.window.value.set(self.slots[at + HEAD - 1].get());
+        self.stacks.window.count.set(count as u64);
+        self.stacks.set_used(at + HEAD + count);
+        Stop::Exit(Exit::Call)
     }
 
-    /// Calls the procedure in slot `at` with `count` arguments in place of the running frame, whose registers start at slot `base`.
+    /// Calls the procedure of the record at slot `at` with `count` arguments from the frame at `base`, which then goes on with operation `pc`.
     #[inline]
-    pub(super) fn enter_tail(&mut self, base: usize, at: usize, count: usize) -> Run<'gc, (Frame<'gc>, usize)> {
+    pub(super) fn call(&mut self, base: usize, pc: usize, at: usize, count: usize) -> Run<'gc, Next<'gc>> {
         let callee = self.callee(at, count)?;
-        let to = base - 2;
-        self.slots[to].set(self.slots[at].get());
-        let link = &self.slots[to + 1];
-        link.set(link.get() | Self::TAIL);
-        let kept = count.min(callee.clause.required as usize + callee.clause.optional as usize);
+        self.open_end = 0;
+        self.connect(base, pc, at, false);
+        let Some(callee) = callee else {
+            self.stacks.window.frame.set((base - HEAD) * SLOT);
+            return Err(self.call_compiled(at, count));
+        };
+        Ok(self.start(&callee, at, count))
+    }
+
+    /// Calls the procedure of the record at slot `at` with `count` arguments in place of the running frame, the one at `base`.
+    #[inline]
+    pub(super) fn tail_call(&mut self, base: usize, at: usize, count: usize) -> Run<'gc, Next<'gc>> {
+        if let Some((called, entry)) = self.quick(at, count) {
+            self.open_end = 0;
+            self.mark_tail(base);
+            self.header(base - HEAD, HEAD - 1).set(self.closure(called.base).to_bits());
+            self.shift_down(called.base, count, base);
+            return Ok((Frame { base, window: base, registers: &self.slots[base..], ..called }, entry));
+        }
+        let callee = self.callee(at, count)?;
+        self.open_end = 0;
+        self.mark_tail(base);
+        let to = base - HEAD;
+        self.slots[base - 1].set(self.slots[at + HEAD - 1].get());
+        let mut kept = count;
+        if let Some(callee) = &callee {
+            kept = count.min(callee.clause.required as usize + callee.clause.optional as usize);
+        }
         for index in 0..kept {
-            self.slots[to + 2 + index].set(self.slots[at + 2 + index].get());
+            self.slots[base + index].set(self.slots[at + HEAD + index].get());
         }
-        self.start(&callee, to, count)
+        let Some(callee) = callee else {
+            self.stacks.window.frame.set(self.parent(base));
+            return Err(self.call_compiled(to, count));
+        };
+        Ok(self.start(&callee, to, count))
+    }
+
+    /// Calls the procedure of the record at slot `at` with `count` arguments. They are the last slots in use, and the call returns into the top
+    /// record.
+    pub(super) fn call_above(&mut self, at: usize, count: usize) -> Run<'gc, Next<'gc>> {
+        self.slots[at].set(self.link | self.stacks.window.frame.get() as u64);
+        match self.callee(at, count) {
+            Ok(Some(callee)) => Ok(self.start(&callee, at, count)),
+            Ok(None) => Err(self.call_compiled(at, count)),
+            Err(Stop::Raise(raised)) => {
+                self.stacks.set_used(at);
+                self.raise_above(raised, false)
+            }
+            Err(stop) => Err(self.full_then(stop, Go::CallAbove { count })),
+        }
+    }
+
+    /// Makes the frame for a call of `closure` that compiled code made with `args`. See [`Go::Call`].
+    pub(super) fn called(&mut self, closure: Value<'gc>, args: &[u64], rest: bool) -> Run<'gc, Next<'gc>> {
+        let (mc, pairs) = (self.mc, Pairs::new(self.mc));
+        let (body, code) = self.known(closure).ok_or(Stop::malformed())?;
+        let (args, mut list) = match args.split_last() {
+            Some((last, args)) if rest => (args, Value::from_bits(*last)),
+            _ => (args, Value::NULL),
+        };
+        // Compiled code looked for the clause, so one takes the arguments. An optional parameter without one is at the end.
+        let mut count = args.len();
+        while count > 0 && args[count - 1] == Value::UNSUPPLIED.to_bits() {
+            count -= 1;
+        }
+        let listed = pairs.list_len(list).and_then(|length| usize::try_from(length).ok()).ok_or(Stop::malformed())?;
+        let mut found = None;
+        for clause in &body.clauses {
+            let most = clause.required as usize + clause.optional as usize;
+            if count + listed >= clause.required as usize && (count + listed <= most || clause.rest) {
+                found = Some((*clause, most));
+                break;
+            }
+        }
+        let (clause, most) = found.ok_or(Stop::malformed())?;
+        let at = self.stacks.used().map_err(Stop::fatal)?;
+        let base = at + HEAD;
+        let end = base + (body.registers as usize).max(most + 1);
+        if end > self.slots.len() {
+            self.stacks.grow(mc, end - at).map_err(Stop::fatal)?;
+            self.slots = self.stacks.words(mc);
+        }
+        self.slots[at].set(self.link | self.stacks.window.frame.get() as u64);
+        self.slots[base - 1].set(closure.to_bits());
+        for (slot, arg) in self.slots[base..].iter().zip(&args[..count]) {
+            slot.set(*arg);
+        }
+        while count < most
+            && let Some(pair) = Pair::of(list)
+        {
+            self.slots[base + count].set(pair.head(mc).to_bits());
+            list = pair.tail(mc);
+            count += 1;
+        }
+        let callee = Callee { code, body, clause, rest: list };
+        Ok(self.start(&callee, at, count))
     }
 
     /// Returns the frame of a call whose procedure takes exactly `count` arguments and has room, and its first operation.
     #[inline(always)]
-    pub(super) fn quick(&self, at: usize, count: usize) -> Option<(Frame<'gc>, usize)> {
-        let base = at + 2;
-        let frame = self.quick_frame(base)?;
+    pub(super) fn quick(&self, at: usize, count: usize) -> Option<Next<'gc>> {
+        let base = at + HEAD;
+        let frame = self.frame_at(base)?;
         if frame.body.exact as usize != count || base + count + frame.body.registers as usize > self.slots.len() {
             return None;
         }
         Some((frame, frame.body.clauses.first()?.entry as usize))
     }
 
-    #[inline(always)]
-    fn quick_frame(&self, base: usize) -> Option<Frame<'gc>> {
-        let closure = Value::from_bits(self.slots[base - 2].get()).downcast_tag(self.closures)?;
-        let code = closure.code(self.mc)?;
-        let body = self.body(code)?;
-        Some(Frame { base, window: base, registers: &self.slots[base..], ops: &body.ops, body, code, closure })
-    }
-
     /// Returns one value to a call that wants one. Returns the frame of the call and the operation after it, or `None` for other returns.
     #[inline(always)]
-    pub(super) fn return_one(&mut self, frame: &Frame<'gc>, from: u8) -> Option<(Frame<'gc>, usize)> {
-        let (next, distance) = Self::split(self.slots[frame.base - 1].get());
-        if next == 0 {
+    pub(super) fn return_one(&mut self, frame: &Frame<'gc>, from: u8) -> Option<Next<'gc>> {
+        let parent = self.parent(frame.base);
+        let record = parent / SLOT;
+        // The frame below is one of the loop, has no marks to restore, and no tail call was made above it.
+        if self.header(record, 0).get() & !RECORD_PARENT_MASK != self.link {
             return None;
         }
-        let caller = self.quick_frame(frame.base - distance)?;
-        // The top byte of a call operation is `want`.
-        let Some(Op::Call { want: 1, .. }) = Op::unpack(caller.ops[next - 1]) else { return None };
-        self.slots[frame.base - 2].set(frame.get(from).to_bits());
+        let size = self.header(record, SIZE).get();
+        if size & FRAME_WANTS_ONE == 0 {
+            return None;
+        }
+        let caller = self.frame_at(record + HEAD)?;
+        // The segment may have been replaced by a smaller one since the caller ran.
+        if caller.base + caller.body.registers as usize > self.slots.len() {
+            return None;
+        }
+        self.header(frame.base - HEAD, 0).set(frame.get(from).to_bits());
         self.open_end = 0;
-        Some((caller, next))
+        Some((caller, (size >> FRAME_PC_SHIFT) as usize))
     }
 
-    /// Returns the `count` values from slot `from` up from the frame at slot `base`. The result is the frame of the caller and the
-    /// operation to go on with there.
+    /// Returns the `count` values from slot `from` up from the frame at `base`.
     #[inline]
-    pub(super) fn returned(&mut self, base: usize, from: usize, count: usize) -> Run<'gc, (Frame<'gc>, usize)> {
-        let to = base - 2;
-        if count > ON_STACK {
-            self.mc.spend_work(count as u64)?;
+    pub(super) fn returned(&mut self, base: usize, from: usize, count: usize) -> Run<'gc, Next<'gc>> {
+        let parent = self.parent(base);
+        let value = self.lower(from, count, base - HEAD)?;
+        self.stacks.window.frame.set(parent);
+        self.stacks.window.value.set(value.to_bits());
+        self.arrive()
+    }
+
+    /// Makes the `count` values from slot `from` up those of a return above slot `to`, which nothing uses any more: a single one is returned,
+    /// and others are the last slots in use, from `to` up, for the returned `VALUES`.
+    pub(super) fn lower(&mut self, from: usize, count: usize, to: usize) -> Run<'gc, Value<'gc>> {
+        self.open_end = 0;
+        if count == 1 {
+            self.stacks.set_used(to);
+            return Ok(Value::from_bits(self.slots[from].get()));
         }
-        let (next, distance) = Self::split(self.slots[base - 1].get());
-        if next == 0 {
-            let ended = self.returned_first(base, distance, from, count)?;
-            return Err(self.go_to(ended));
-        }
-        let caller = self.frame(base - distance).map_err(Stop::status)?;
-        let want = caller.want(next).ok_or(Stop::malformed())?;
-        let mut open_end = 0;
-        if want == WANT_ALL || want == WANT_TAIL {
-            open_end = to + count;
-        } else if !takes(want, count) {
-            // The error belongs to the call. Until it is made, the return can run again.
-            return Err(match self.wrong_count(want) {
-                Stop::Raise(raised) => self.go_to(Next::Raise(Raise::new(caller.base, Some(next - 1), raised))),
-                stop => stop,
-            });
-        }
+        self.mc.spend_work(count as u64)?;
+        self.shift_down(from, count, to);
+        self.stacks.set_used(to + count);
+        self.stacks.window.count.set(count as u64);
+        Ok(Value::VALUES)
+    }
+
+    /// Copies the `count` slots from `from` up to `to`, which is no higher.
+    pub(super) fn shift_down(&self, from: usize, count: usize, to: usize) {
         for index in 0..count {
             self.slots[to + index].set(self.slots[from + index].get());
         }
-        self.open_end = open_end;
-        Ok((caller, next))
+    }
+
+    /// Goes on after a function of the runtime that made a record the top one, for the window's `value` to be returned into, or that failed
+    /// for good.
+    pub(super) fn landed(&mut self, landed: Result<i32, i32>) -> Run<'gc, Next<'gc>> {
+        landed.map_err(Stop::fatal)?;
+        self.arrive()
+    }
+
+    /// Returns the window's `value` into the top record.
+    pub(super) fn arrive(&mut self) -> Run<'gc, Next<'gc>> {
+        self.slots = self.stacks.words(self.mc);
+        let window = &self.stacks.window;
+        let record = window.frame.get() / SLOT;
+        let link = &self.slots[record];
+        if link.get() >> RECORD_RESUME_SHIFT != self.link >> RECORD_RESUME_SHIFT {
+            return Err(Stop::Exit(Exit::Return));
+        }
+        if link.get() & RECORD_MARKED != 0 {
+            window.marks.set(self.slots[record + MARKS].get());
+        }
+        link.set(link.get() & !(RECORD_MARKED | RECORD_TAIL));
+        let size = self.slots[record + SIZE].get();
+        let pc = (size >> FRAME_PC_SHIFT) as usize;
+        let mut frame = self.frame(record + HEAD).map_err(Stop::fatal)?;
+        let used = self.stacks.used().map_err(Stop::fatal)?;
+        let end = frame.base + frame.body.registers as usize;
+        if end > self.slots.len() {
+            self.stacks.grow(self.mc, end.saturating_sub(used)).map_err(Stop::fatal)?;
+            self.slots = self.stacks.words(self.mc);
+            frame = self.frame(record + HEAD).map_err(Stop::fatal)?;
+        }
+        self.open_end = 0;
+        if size & FRAME_GOES_ON != 0 {
+            return Ok((frame, pc));
+        }
+        let to = record + Self::length(size);
+        let value = self.stacks.window.value.get();
+        let mut count = 1;
+        if value == Value::VALUES.to_bits() {
+            count = self.stacks.window.count.get() as usize;
+        }
+        match self.settle(frame, pc, to, count) {
+            Ok(next) => {
+                if value == Value::VALUES.to_bits() {
+                    // They are the last slots in use.
+                    self.shift_down(used - count, count, to);
+                } else {
+                    self.slots[to].set(value);
+                }
+                Ok(next)
+            }
+            // The error belongs to the call.
+            Err(Stop::Raise(raised)) => {
+                self.raise(&Stopped { base: frame.base, shift: 0, pc }, raised, false).map_err(|stop| self.full_then(stop, Go::Return))
+            }
+            Err(stop) => Err(self.full_then(stop, Go::Return)),
+        }
+    }
+
+    /// Goes on in `frame` with operation `pc`, whose results are the `count` values from slot `to` up. Raises if it wants another number of
+    /// them.
+    pub(super) fn settle(&mut self, frame: Frame<'gc>, pc: usize, to: usize, count: usize) -> Run<'gc, Next<'gc>> {
+        let want = frame.want(pc).ok_or(Stop::malformed())?;
+        if matches!(want, WANT_ALL | WANT_TAIL) {
+            self.open_end = to + count;
+        } else if !takes(want, count) {
+            return Err(self.wrong_count(want));
+        }
+        Ok((frame, pc))
     }
 }

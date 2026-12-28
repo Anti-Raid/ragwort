@@ -23,9 +23,8 @@ pub struct CompilerOptions {
     /// The calls are counted in compile order, which is the same for the same source. `None` sets no limit, and `Some(0)` turns
     /// such inlining off, as clearing [`Cp0Passes::OWN`] does.
     pub own_inline_limit: Option<u32>,
-    /// Compiles for the lite tier: bytecode in place of wasm modules. Every load of a runtime must use the same tier.
-    ///
-    /// Experimental: `call/cc`, `call/ec`, `parameterize`, continuation marks and `debug/*` raise an error there, and errors have no traceback.
+    /// Compiles for the lite tier: bytecode in place of wasm modules. It loads faster and runs slower. Code of both tiers can call each other,
+    /// so each load can choose. Experimental.
     pub lite: bool,
 }
 

@@ -70,7 +70,7 @@ impl<E: Engine> Runtime<E> {
             return Err(EngineError::Start(status));
         }
         let addresses = Addresses::read(&mut instance).map_err(|_| EngineError::Start(-1))?;
-        code.start(&mut E::cx(&mut instance), addresses).map_err(|_| EngineError::Start(-1))?;
+        code.start(addresses);
         let mut runtime = Self { instance, addresses, code };
         let code = Rc::clone(&runtime.code);
         code.functions().declare(&mut runtime.host().map_err(|_| EngineError::Start(-1))?)?;

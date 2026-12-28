@@ -8,8 +8,9 @@ use ragwort_wasm_layout::objects::{WasmCaseClosure, WasmClosure, WasmContinuatio
 
 use crate::front::{CompileError, Compiled, Lowered, ir, module};
 use crate::lite::LiteCompiler;
-use crate::passes::{CompilerOptions, Pipeline, Prim};
+use crate::passes::{CompilerOptions, Pipeline};
 use crate::wasm::codegen::{Builder, ProgramValue, code_cell, compile_form, fill_code_cell};
+use ragwort_wasm_layout::lite::{LiteBody, LiteSlots};
 
 /// The most bytes of code that the open module of a load holds outside the arena. Past them, the module is finished and the
 /// next form starts a new one, so a large load keeps a bounded part of its code outside the arena and the rest in the arena.
@@ -31,6 +32,13 @@ pub trait RuntimeAccess {
     /// Returns the program vector of the form that made `procedure`, or `None` if it has none. The constants of the inline
     /// template of `procedure` are items of it, where `compile_form` put them after the form's own constants.
     fn program_of<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>) -> Option<Value<'gc>>;
+
+    /// Returns `count` slots of the function table that follow each other, for the clauses of bytecode functions. Returns `None` if the table cannot
+    /// grow.
+    fn take_slots(&self, count: u32) -> Option<LiteSlots>;
+
+    /// Makes calls through the slots of `body` run it. `body` must stay where it is until its slots are dropped with it.
+    fn publish(&self, body: &LiteBody);
 }
 
 /// The compiler of a load, with the back end that makes and runs its code.
@@ -73,21 +81,9 @@ impl Compiler<'_> {
         }
     }
 
-    /// Returns whether `value` is a procedure that the expander may call as a macro transformer. A procedure of another back end is
-    /// not, since no back end runs the code of another.
+    /// Returns whether `value` is a procedure that the expander may call as a macro transformer.
     pub fn is_transformer<'gc>(&self, mc: &Mutation<'gc>, value: Value<'gc>) -> bool {
-        match self {
-            Compiler::Wasm(_) => WasmCompiler::is_transformer(mc, value),
-            Compiler::Lite(_) => LiteCompiler::is_transformer(mc, value),
-        }
-    }
-
-    /// Returns whether the back end has the primitive `prim`. The expander makes a call of another one raise an error.
-    pub fn supports(&self, prim: Prim) -> bool {
-        match self {
-            Compiler::Wasm(_) => true,
-            Compiler::Lite(_) => LiteCompiler::supports(prim),
-        }
+        WasmCompiler::is_transformer(mc, value)
     }
 
     /// Returns whether this is the lite tier.
@@ -237,4 +233,11 @@ impl RuntimeAccess for NoRuntime {
     fn program_of<'gc>(&self, _mc: &Mutation<'gc>, _procedure: Value<'gc>) -> Option<Value<'gc>> {
         None
     }
+
+    fn take_slots(&self, count: u32) -> Option<LiteSlots> {
+        let _nothing_runs = count;
+        Some(LiteSlots::NONE)
+    }
+
+    fn publish(&self, _body: &LiteBody) {}
 }
