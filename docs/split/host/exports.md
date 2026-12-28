@@ -59,7 +59,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_collect_minor` | `() -> i32` | optional | Runs a minor (nursery) collection. Fails with `-ERR_BUSY` during a run. |
 | `gch_collect_slice` | `(work: u32) -> i32` | optional | Advances incremental marking by `work` units (`1` = finished, `0` = more slices needed). Fails with `-ERR_BUSY` during a run. |
 | `gch_trim` | `() -> i32` | optional | Returns unused freed pages back to the arena budget. Fails with `-ERR_BUSY` during a run. |
-| `gch_set_work` | `(limit: u64) -> i32` | required | Sets the shared work/fuel budget to `limit`. |
+| `gch_set_work` | `(limit: u64) -> i32` | required | Sets the shared work/fuel budget to `limit` (at most `2^63 - 1`). |
 | `gc_work_addr` | `() -> u32` | required | Fixed byte address of the shared `u64` work-left counter. Callable before `gch_init`. |
 | `gch_work_left` | `() -> u64` | optional | Reads remaining work units (`0` if uninitialized). |
 

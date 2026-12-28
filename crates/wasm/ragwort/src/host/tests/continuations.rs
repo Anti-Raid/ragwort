@@ -337,3 +337,25 @@ fn records_that_returned_are_not_kept_by_the_next_capture() {
     );
     assert_eq!(printed(&mut loader, &source), "2000");
 }
+
+/// Compiled code pauses for the collector with any amount of fuel, also with what a new runtime has. The throws of this loop never collect
+/// themselves.
+#[test]
+fn a_loop_of_escapes_frees_its_memory_with_unlimited_fuel() {
+    let source = "(define f #f) (set! f (lambda (k) (k 1)))
+        (define winder (rg/intr make-winder (lambda () 0) (lambda () 0)))
+        (define (round) (rg/intr call/ec (lambda (k) (rg/intr set-winders! (rg/intr cons winder (quote ()))) (f k))))
+        (define (go n s) (if (rg/intr = n 0) s (go (rg/intr - n 1) (rg/intr + s (round)))))
+        (go 200000 0)";
+    for fuel in [Some(1 << 40), Some(u64::MAX), None] {
+        let mut runtime = runtime(12 << 20);
+        let mut host = runtime.host().expect("a host");
+        if let Some(fuel) = fuel {
+            host.set_fuel(fuel).expect("room");
+        }
+        let co = host.main_coroutine().expect("room");
+        let libraries = host.push_table().expect("room");
+        let outcome = Outcome::of(&mut host, "main", &[("main", source)], libraries, &[], &co);
+        assert!(matches!(outcome, Ok(Outcome::Ran { .. })), "{fuel:?}");
+    }
+}

@@ -142,6 +142,7 @@ Ragwort has a built-in, deterministic execution meter called **work** so untrust
 ### How the Work Counter Works
 
 - Call `gch_set_work(limit)` to set the remaining work allowance (`u64`). If you never call `gch_set_work`, the arena starts with a default allowance.
+- The largest allowance is `2^63 - 1`, which is also the default. The runtime lowers a larger `limit` to it, so `gch_work_left()` can report less than you set.
 - Read the remaining work with `gch_work_left()` or directly as a little-endian `u64` at `gc_work_addr()`.
 - Both compiled Scheme code and runtime operations spend from this **same counter**:
   - Compiled code charges `work_per_fuel` (**1,024** work units) per function entry or loop iteration.

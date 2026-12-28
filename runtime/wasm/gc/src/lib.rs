@@ -665,6 +665,8 @@ pub fn init(limit_bytes: u32, roots: u32, seed: u64) -> i32 {
                 // `to-string` and interpolated strings write values with the arena's printer.
                 ragwort_common_core::printer::Printers(mc).set_arena(&print::PRINTER)?;
                 mc.set_return_finder(coroutines::records::find_returns);
+                // The most that a host can set. See `set_work`.
+                let _replaced = mc.begin_work(ragwort_wasm_layout::PAUSE_NOW);
                 Ok::<_, ragwort_common_types::Error>(coroutines::Stacks::new(mc)?)
             });
             let Ok(stacks) = made else {
@@ -928,8 +930,9 @@ pub fn collect_slice(work: u32) -> i32 {
 /// An operation that spends the allowance fails with [`ERR_OUT_OF_WORK`].
 pub fn set_work(limit: u64) -> i32 {
     with_mutation_i32(|mc| {
-        // The allowance before is dropped, not restored: the host sets a new one for each slice of work.
-        let _replaced = mc.begin_work(limit);
+        // The allowance before is dropped, not restored: the host sets a new one for each slice of work. With more than `PAUSE_NOW` left,
+        // compiled code would not see a request to pause.
+        let _replaced = mc.begin_work(limit.min(ragwort_wasm_layout::PAUSE_NOW));
         Ok(OK)
     })
 }
