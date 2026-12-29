@@ -81,10 +81,13 @@ When all arguments to a foldable intrinsic (`Traits::FOLD`) are constants, `cp0`
 Tables are Ragwort's primary record/map data structure, and `cp0` gives them two big optimizations:
 
 ### 1. Compile-Time Table Shapes (`shape_of`, `locked_literal`, `ruled_literal`)
-When you write a table literal with constant keys, `cp0` interns a `Shape` once at compile time (`self.shapes` cache) and rewrites the constructor so runtime allocation skips hashing all the keys:
+When you write a table literal with constant keys — or an empty `(make-table)` — `cp0` interns a `Shape` once at compile time (`self.shapes` cache) and rewrites the constructor so runtime allocation skips hashing all the keys (and emits an inline empty-table allocator for `(make-table)`):
 ```scheme
 (table 'x 10 'y 20)
 -->  (make-shaped-table <Shape(x, y)> 10 20)
+
+(make-table)
+-->  (make-shaped-table <Empty Shape>)
 ```
 Even better, if you immediately lock keys, seal, or make that literal strict, `cp0` **bakes those flags right into the `Shape`** at compile time — eliminating the extra runtime mutation call completely!
 ```scheme
