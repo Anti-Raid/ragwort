@@ -8,7 +8,7 @@
 use std::cell::OnceCell;
 
 use ragwort_wasm_engine::layout::{
-    HOST_STATUS_FAULT, STATUS_INVALID_ARG, STATUS_NOT_INITIALIZED, STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK,
+    HOST_STATUS_FAULT, STATUS_INVALID_ARG, STATUS_NOT_INITIALIZED, STATUS_OUT_OF_MEMORY, STATUS_OUT_OF_WORK, STATUS_TOO_MANY_MODULES,
 };
 use ragwort_wasm_engine::{Engine, HostCallbacks};
 
@@ -69,6 +69,7 @@ impl<E: Engine> Code<E> {
         match fault {
             Fault::OutOfFuel => STATUS_OUT_OF_WORK,
             Fault::OutOfMemory => STATUS_OUT_OF_MEMORY,
+            Fault::TooManyModules => STATUS_TOO_MANY_MODULES,
             _ => STATUS_INVALID_ARG,
         }
     }

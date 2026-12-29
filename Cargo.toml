@@ -35,4 +35,5 @@ opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true
+# `scripts/build-wasm-gc.sh` needs the names of functions, and strips them itself.
+strip = "debuginfo"

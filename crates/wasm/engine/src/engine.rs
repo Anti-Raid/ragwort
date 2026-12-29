@@ -99,6 +99,8 @@ pub trait Engine: Sized + 'static {
     /// `unused` are the parts of the memory that nothing has written since `instance` was made, in ascending order. The engine does not read
     /// them, because reading memory that was never used can already take real memory.
     ///
+    /// The copy has the limits of `instance` too, such as the fuel that is left. A time limit may start anew.
+    ///
     /// An engine that never frees the code of a linked module while the instance lives can let go of the rest in this way. Fails
     /// after a trap, since the memory may be broken.
     fn copy(instance: &Self::Instance, modules: &[&Self::Module], unused: &[Range<u32>]) -> Result<Self::Instance, EngineError>;
@@ -334,6 +336,8 @@ pub enum EngineError {
     UnknownHost(String),
     /// Compiled code was built against another layout: its `init` refused the runtime's stamp. See `docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18.
     CodeStamp,
+    /// The instance has as many modules of compiled code as the engine allows, including those that nothing can run any more.
+    TooManyModules,
     /// The runtime failed to start, with this status code.
     Start(i32),
     /// The runtime refused the host call of this name, which an earlier host call has.
@@ -352,6 +356,7 @@ impl fmt::Display for EngineError {
             }
             Self::UnknownHost(name) => write!(formatter, "the host has no host call {name} with a typed import"),
             Self::CodeStamp => write!(formatter, "compiled code was built against another layout of the runtime"),
+            Self::TooManyModules => write!(formatter, "too many linked modules"),
             Self::Start(status) => write!(formatter, "the runtime did not start: status {status}"),
             Self::HostName(name) => write!(formatter, "host call {name} has the name of another host call"),
             Self::Trap(trap) => write!(formatter, "{trap}"),

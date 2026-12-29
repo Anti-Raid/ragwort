@@ -749,6 +749,26 @@ impl<'gc> Table<'gc> {
         }
     }
 
+    /// Returns the value at `position` of a table with exactly the shape `shape`, or `Some(None)` if there is none. Returns `None` for any other table,
+    /// even one that [`Table::get_hinted`] can read. Unlike that, this calls no function.
+    #[inline(always)]
+    pub fn get_shaped(self, mc: &Mutation<'gc>, position: usize, shape: Value<'gc>) -> Option<Option<Value<'gc>>> {
+        match self.0 {
+            Kept::Inside(table) => {
+                if Value::object(mc, table.0.shape(mc)?) != shape {
+                    return None;
+                }
+                Some(table.value_at(mc, position))
+            }
+            Kept::Record(table) => {
+                if Value::object(mc, table.0.shape(mc)?) != shape {
+                    return None;
+                }
+                Some(table.value_at(mc, position))
+            }
+        }
+    }
+
     /// Returns whether this arena table uses `shape` (always `false` for unshaped tables),
     /// enabling negative inline-cache checks without hashing.
     #[inline(always)]

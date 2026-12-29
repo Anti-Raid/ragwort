@@ -140,6 +140,15 @@ impl Functions {
         self.bodies.get(slot as usize)?.map(|body| unsafe { body.as_ref() })
     }
 
+    /// Returns the body of the bytecode function with slot `slot`, one that has a frame.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub(crate) fn running<'gc>(&self, slot: u32) -> &'gc LiteBody {
+        debug_assert!(self.body(slot).is_some());
+        // SAFETY: as in `body`. Only a bytecode function has a frame of the loop, and `publish` gave its slot a body.
+        unsafe { self.bodies.get_unchecked(slot as usize).unwrap_unchecked().as_ref() }
+    }
+
     /// Fills the slots again, in a new table.
     pub(crate) fn fill(&self) {
         for (slot, entry) in (0..).zip(&self.entries) {

@@ -99,11 +99,52 @@ impl<'gc> Machine<'_, 'gc> {
     /// Returns the body and the code of `procedure`, or `None` if it is no closure of a bytecode function.
     #[inline(always)]
     fn known(&self, procedure: Value<'gc>) -> Option<(&'gc LiteBody, Gc<'gc, LiteCode>)> {
-        let Some(closure) = procedure.downcast_tag(self.closures) else { return self.known_case(procedure) };
-        let body = self.stacks.functions.body(closure.func_idx(self.mc))?;
-        // The code comes after the captured variables.
-        let code = closure.item(self.mc, body.upvalues as usize)?.downcast::<LiteCode>(self.mc)?;
-        Some((body, code))
+        if procedure.downcast::<WasmClosure>(self.mc).is_none() {
+            return self.known_case(procedure);
+        }
+        self.known_closure(procedure)
+    }
+
+    /// Does the work of [`Machine::known`] for a function with one clause.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn known_closure(&self, procedure: Value<'gc>) -> Option<(&'gc LiteBody, Gc<'gc, LiteCode>)> {
+        procedure.downcast::<WasmClosure>(self.mc)?;
+        // SAFETY: it is a closure.
+        let body = self.stacks.functions.body(unsafe { self.words.function(procedure) })?;
+        // SAFETY: the function is one of bytecode.
+        Some((body, unsafe { self.words.code(procedure, body) }))
+    }
+
+    /// Returns whether the segment has room for the registers of a frame of `body` whose first one is slot `base`.
+    #[inline(always)]
+    fn has_room(&self, base: usize, body: &LiteBody) -> bool {
+        base + body.registers as usize <= self.slots.len()
+    }
+
+    /// Returns the frame of the function with `body` and `code` whose first register is slot `base`, or `None` if the segment has no room for it.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn fitting(&self, base: usize, body: &'gc LiteBody, code: Gc<'gc, LiteCode>) -> Option<Frame<'gc>> {
+        if !self.has_room(base, body) {
+            return None;
+        }
+        // SAFETY: the segment has the slots from `base` on that the registers take.
+        let registers = unsafe { self.slots.get_unchecked(base..) };
+        Some(Frame { base, window: base, registers, ops: &body.ops, body, code })
+    }
+
+    /// Returns the frame whose first register is slot `base`, one that waits for a call and has the link of a frame. Returns `None` if it cannot go on
+    /// right away: the segment has no room for it, or the function runs as compiled code by now.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn waiting(&self, base: usize) -> Option<Frame<'gc>> {
+        let closure = self.closure(base);
+        // SAFETY: only the loop writes that link, into the record of a closure of a bytecode function.
+        let body = self.stacks.functions.running(unsafe { self.words.function(closure) });
+        // SAFETY: as in `known`.
+        let code = unsafe { self.words.code(closure, body) };
+        self.fitting(base, body, code).filter(|frame| !frame.hands_over())
     }
 
     /// Does the work of [`Machine::known`] for a function with several clauses.
@@ -118,7 +159,7 @@ impl<'gc> Machine<'_, 'gc> {
     /// Returns the captured variables of `closure`.
     #[inline(always)]
     pub(super) fn upvalues(&self, closure: Value<'gc>) -> Option<Slots<'gc>> {
-        if let Some(closure) = closure.downcast_tag(self.closures) {
+        if let Some(closure) = closure.downcast::<WasmClosure>(self.mc) {
             return Some(closure.items(self.mc));
         }
         Some(closure.downcast::<WasmCaseClosure>(self.mc)?.items(self.mc))
@@ -389,11 +430,11 @@ impl<'gc> Machine<'_, 'gc> {
     #[inline(always)]
     pub(super) fn quick(&self, at: usize, count: usize) -> Option<Next<'gc>> {
         let base = at + HEAD;
-        let frame = self.frame_at(base)?;
-        if frame.body.exact.get() as usize != count || base + count + frame.body.registers as usize > self.slots.len() {
+        let (body, code) = self.known_closure(self.closure(base))?;
+        if body.exact.get() as usize != count {
             return None;
         }
-        Some((frame, frame.body.clauses.first()?.entry as usize))
+        Some((self.fitting(base, body, code)?, body.entry as usize))
     }
 
     /// Returns one value to a call that wants one. Returns the frame of the call and the operation after it, or `None` for other returns.
@@ -409,11 +450,8 @@ impl<'gc> Machine<'_, 'gc> {
         if size & FRAME_WANTS_ONE == 0 {
             return None;
         }
-        let caller = self.frame_at(record + HEAD).filter(|caller| !caller.hands_over())?;
         // The segment may have been replaced by a smaller one since the caller ran.
-        if caller.base + caller.body.registers as usize > self.slots.len() {
-            return None;
-        }
+        let caller = self.waiting(record + HEAD)?;
         self.header(frame.base - HEAD, 0).set(frame.get(from).to_bits());
         self.open_end = 0;
         Some((caller, (size >> FRAME_PC_SHIFT) as usize))
@@ -478,10 +516,7 @@ impl<'gc> Machine<'_, 'gc> {
         {
             return None;
         }
-        let frame = self.frame_at(record + HEAD).filter(|frame| !frame.hands_over())?;
-        if frame.base + frame.body.registers as usize > self.slots.len() {
-            return None;
-        }
+        let frame = self.waiting(record + HEAD)?;
         self.slots[record + Self::length(size)].set(value);
         Some((frame, (size >> FRAME_PC_SHIFT) as usize))
     }
@@ -495,7 +530,7 @@ impl<'gc> Machine<'_, 'gc> {
         if rest || body.exact.get() as usize != params || base + (body.registers as usize).max(args.len()) > self.slots.len() {
             return None;
         }
-        let entry = body.clauses.first()?.entry as usize;
+        let entry = body.entry as usize;
         self.header(at, 0).set(self.link | self.stacks.window.frame.get() as u64);
         self.header(at, HEAD - 1).set(closure.to_bits());
         let registers = &self.slots[base..];

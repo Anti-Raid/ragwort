@@ -322,6 +322,10 @@ impl Wasmtime {
     }
 }
 
+/// The most modules that can be linked to an instance over its lifetime. A wasmtime store holds up to 10,000 instances, one of which is the runtime, and never
+/// drops one.
+pub const MODULES_MAX: usize = 9_999;
+
 /// What the store of an instance holds.
 pub struct Data {
     /// What the host gave the instance, which the functions that the runtime and compiled code import run.
@@ -337,6 +341,10 @@ pub struct Data {
     trapped: Option<String>,
     /// The engine's compiled modules, which loads of compiled code reuse.
     claims: Claims,
+    /// How many modules were linked to the runtime. wasmtime counts failed links too.
+    linked: usize,
+    /// The ticks of the epoch deadline that the host set last, if it did not clear it. wasmtime does not tell how many are left.
+    deadline: Option<u64>,
 }
 
 struct Runtime {
@@ -537,7 +545,7 @@ impl Engine for Wasmtime {
     fn instantiate(&self, runtime: &Module, callbacks: Rc<dyn HostCallbacks<Self>>) -> Result<WasmtimeInstance, EngineError> {
         let refused = |error: wasmtime::Error| EngineError::Module(error.to_string());
         let shared = Rc::new(RefCell::new(Linker::new(&self.engine)));
-        let data = Data { callbacks, runtime: None, linker: Rc::clone(&shared), table: None, trapped: None, claims: Claims { memo: Arc::clone(&self.memo), held: Vec::new() } };
+        let data = Data { callbacks, runtime: None, linker: Rc::clone(&shared), table: None, trapped: None, claims: Claims { memo: Arc::clone(&self.memo), held: Vec::new() }, linked: 0, deadline: None };
         let mut store = Store::new(&self.engine, data);
         // Start with unlimited fuel and epoch deadline so instantiation and `gch_init` succeed;
         // callers set tighter budgets per compile or run via `WasmtimeInstance`.
@@ -571,6 +579,9 @@ impl Engine for Wasmtime {
         // Only an engine with fuel metering has fuel to pass on.
         if let Ok(fuel) = instance.store.get_fuel() {
             copy.set_fuel(fuel)?;
+        }
+        if let Some(ticks) = data.deadline {
+            copy.set_epoch_deadline(ticks);
         }
         copy.copy_memory(runtime.memory.data(&instance.store), unused)?;
         let (slots, made) = (instance.table.size(&instance.store), copy.table.size(&copy.store));
@@ -832,11 +843,13 @@ impl WasmtimeInstance {
     /// the engine was created with epoch interruption enabled ([`Wasmtime::with_limits`]).
     pub fn set_epoch_deadline(&mut self, ticks_beyond_current: u64) {
         self.store.set_epoch_deadline(ticks_beyond_current);
+        self.store.data_mut().deadline = Some(ticks_beyond_current);
     }
 
     /// Clears any tight epoch deadline on this instance so calls run until a new deadline is set.
     pub fn clear_epoch_deadline(&mut self) {
         self.store.set_epoch_deadline(UNLIMITED_EPOCH);
+        self.store.data_mut().deadline = None;
     }
 }
 
@@ -869,6 +882,9 @@ fn has_params_of(store: &impl AsContext<Data = Data>, found: Option<&Extern>, im
 /// host-call import that the host lacks, or has with another number of parameters, fails with [`EngineError::UnknownHost`];
 /// any other refusal with [`EngineError::Module`].
 fn link(mut store: impl AsContextMut<Data = Data>, linker: &Linker<Data>, module: &Module, table_base: Option<Global>) -> Result<wasmtime::Instance, EngineError> {
+    if store.as_context().data().linked >= MODULES_MAX {
+        return Err(EngineError::TooManyModules);
+    }
     let mut linked = Vec::with_capacity(module.imports().len());
     for import in module.imports() {
         if let Some(base) = table_base
@@ -884,6 +900,7 @@ fn link(mut store: impl AsContextMut<Data = Data>, linker: &Linker<Data>, module
         }
         linked.push(found.ok_or_else(|| EngineError::Module(format!("unknown import {} {}", import.module(), import.name())))?);
     }
+    store.as_context_mut().data_mut().linked += 1;
     wasmtime::Instance::new(&mut store, module, &linked).map_err(module_refused)
 }
 

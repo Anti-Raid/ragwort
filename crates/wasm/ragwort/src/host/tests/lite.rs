@@ -1,6 +1,6 @@
 //! Host functions, yields and runs of the lite tier. Most programs run on both tiers, which must agree.
 
-use crate::host::CompilerOptions;
+use crate::host::{CompilerOptions, Root, RunResult};
 
 use super::nested::nested;
 use super::yields::{Waits, unwound};
@@ -397,6 +397,40 @@ fn scripts_that_nothing_uses_are_freed() {
 }
 
 /// The lite tier keeps no code outside the arena, so there is nothing to give back. Everything goes on.
+/// The collections free the shape that the site remembers, and leave the heap as it was. So the next shape gets the same address, but it has
+/// the key elsewhere.
+#[test]
+fn a_site_forgets_its_shape_when_the_collector_frees_it() {
+    let mut loader = lite(HEAP);
+    let tables = [
+        ("second", "(table-set! t (fresh!) 'wrong) (table-set! t 'value 'right) (read t) (read t)"),
+        ("first", "(table-set! t 'value 'right) (table-set! t (fresh!) 'wrong) (read t)"),
+        ("absent", "(table-set! t (fresh!) 'wrong) (table-set! t (fresh!) 'wrong) (if (eq? (read t) 'none) 'right (read t))"),
+    ];
+    let clauses: String = tables.iter().map(|(name, body)| format!("((eq? which '{name}) {body}) ")).collect();
+    let run = loader.last(&format!(
+        "(require scheme)
+         (define number 1000)
+         (define (fresh!) (set! number (+ number 1)) (string->symbol (number->string number)))
+         (define (read t) (table-ref t 'value 'none))
+         (lambda (which) (let ((t (make-table))) (cond {clauses})))"
+    ));
+    let names: Vec<Root> = tables.iter().map(|(name, _)| loader.last(&format!("'{name}"))).collect();
+    let co = loader.runtime.host().expect("memory").main_coroutine().expect("the coroutine");
+    for (before, after) in [(0, 1), (1, 0), (2, 0), (2, 1), (0, 2), (1, 2)] {
+        for _ in 0..10 {
+            for which in [before, after] {
+                loader.runtime.collect().expect("a collection");
+                let mut host = loader.runtime.host().expect("memory");
+                host.set_fuel(FUEL).expect("a running runtime");
+                let RunResult::Returned(values) = host.call(&co, &run, &[&names[which]]).expect("the call runs") else { panic!("it returns") };
+                assert_eq!(host.print(values.first(), PrintMode::Display).as_deref(), Ok("right"), "{} after {}", tables[which].0, tables[before].0);
+                host.base_mut().pop_to(values.first()).expect("the value");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_compaction_changes_nothing() {
     let mut loader = lite(HEAP);

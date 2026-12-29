@@ -2653,6 +2653,12 @@ impl<'gc> Mutation<'gc> {
         }
     }
 
+    /// Returns the words that hold the objects, for code of the runtime that knows the layout of an object. A write through them has no barrier.
+    #[inline(always)]
+    pub fn object_words(&self) -> &'gc [Cell<u64>] {
+        self.heap.words()
+    }
+
     /// Returns word `index` of the region, for tests of the layout facts.
     #[cfg(test)]
     pub(crate) fn region_word(&self, index: usize) -> u64 {

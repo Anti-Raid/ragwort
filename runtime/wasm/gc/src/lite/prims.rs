@@ -4,7 +4,7 @@ use super::*;
 
 /// Returns whether `left` and `right` compare as the comparison `intrinsic` asks.
 #[inline(always)]
-fn compared<T: PartialOrd>(intrinsic: Intrinsic, left: T, right: T) -> bool {
+pub(super) fn compared<T: PartialOrd>(intrinsic: Intrinsic, left: T, right: T) -> bool {
     match intrinsic {
         Intrinsic::Lt => left < right,
         Intrinsic::Le => left <= right,
@@ -16,7 +16,7 @@ fn compared<T: PartialOrd>(intrinsic: Intrinsic, left: T, right: T) -> bool {
 
 /// Returns the values of two fixnums, or `None` if one of the values is none.
 #[inline(always)]
-fn fixnums(left: Value<'_>, right: Value<'_>) -> Option<(i64, i64)> {
+pub(super) fn fixnums(left: Value<'_>, right: Value<'_>) -> Option<(i64, i64)> {
     if left.is_fixnum() && right.is_fixnum() {
         // The order of the words is that of the numbers.
         return Some((left.to_bits() as i64, right.to_bits() as i64));

@@ -27,6 +27,9 @@ pub enum Fault {
     Duplicate,
     /// An enum without variants. See [`Host::new_enum`](crate::host::Host::new_enum).
     NoVariants,
+    /// The engine cannot link more compiled code: with wasmtime, a runtime takes about 10,000 modules, and those of scripts that are gone count too.
+    /// [`Runtime::compact`](crate::host::Runtime::compact) makes room.
+    TooManyModules,
     /// The coroutine yielded and can still go on, so it is not free for other code. See
     /// [`Host::run_in_coroutine`](crate::host::Host::run_in_coroutine).
     Suspended,
@@ -46,7 +49,7 @@ impl Fault {
             Fault::OutOfMemory => ErrorKind::OutOfMemory,
             Fault::OutOfFuel => ErrorKind::OutOfFuel,
             Fault::WrongType => ErrorKind::WrongType,
-            Fault::OutOfRange | Fault::Duplicate | Fault::NoVariants | Fault::TooDeep => ErrorKind::OutOfRange,
+            Fault::OutOfRange | Fault::Duplicate | Fault::NoVariants | Fault::TooManyModules | Fault::TooDeep => ErrorKind::OutOfRange,
             Fault::Immutable => ErrorKind::Immutable,
             Fault::NoField => ErrorKind::NoField,
             Fault::Suspended | Fault::Busy => ErrorKind::NotPending,
@@ -71,6 +74,7 @@ impl fmt::Display for Fault {
             Fault::NoField => "no such field",
             Fault::Duplicate => "duplicate name",
             Fault::NoVariants => "an enum needs a variant",
+            Fault::TooManyModules => "too many loaded scripts: compact the runtime",
             Fault::Suspended => "the coroutine is suspended: resume or reset it",
             Fault::Busy => "the coroutine is running",
             Fault::TooDeep => "too many host functions run code inside each other",

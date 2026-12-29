@@ -30,8 +30,13 @@ finish() {
     local built="$1" out="$2"
     local support="${built%.wasm}.support.wasm" merged="${built%.wasm}.merged.wasm"
     cargo run -q --manifest-path "$ROOT/Cargo.toml" -p ragwort-compiler --bin ragwort-support-module -- "$support"
-    wasm-merge "${FEATURES[@]}" "$built" gc "$support" support -o "$merged"
-    wasm-opt "${FEATURES[@]}" '--remove-exports=support_*' -O3 --strip-debug --strip-producers "$merged" -o "$out"
+    wasm-merge -g "${FEATURES[@]}" "$built" gc "$support" support -o "$merged"
+    # The interpreter's small loop is only fast as a function of its own. wasm-opt does not know `#[inline(never)]` and would inline it.
+    if ! grep -q quick_operations "$merged"; then
+        echo "error: the runtime has no function quick_operations, which wasm-opt must not inline" >&2
+        exit 1
+    fi
+    wasm-opt "${FEATURES[@]}" '--remove-exports=support_*' '--no-inline=*quick_operations*' -O3 --strip-debug --strip-producers "$merged" -o "$out"
 }
 
 # `--stress` builds the test-only stress runtime (the `stress` feature of ragwort-wasm-gc) in a target directory of its own and

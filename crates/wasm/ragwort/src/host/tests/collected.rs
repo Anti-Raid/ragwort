@@ -384,6 +384,22 @@ fn unused(runtime: &mut Runtime<Wasmtime>) -> (usize, usize) {
 }
 
 #[test]
+fn a_runtime_with_too_many_modules_works_again_after_a_compaction() {
+    let mut scripts = Scripts::new(HEAP);
+    scripts.run("(handle! (lambda (x) (+ x 1)))");
+    // The smallest module stands for those of scripts that are gone.
+    let empty = support::shared().0.load(b"\0asm\x01\0\0\0").expect("a module");
+    while scripts.loader.runtime.instance().link(&empty).is_ok() {}
+    for _ in 0..2 {
+        let refused = scripts.loader.load_with("main", &[("main", "(require scheme handlers) ((handler) 1)")], &[], FUEL);
+        assert_eq!(refused.err(), Some(Fault::TooManyModules));
+        assert_eq!(scripts.loader.runtime.collect(), Ok(()));
+    }
+    scripts.loader.runtime.compact().expect("room for a copy");
+    assert_eq!(scripts.run("((handler) 1)"), "2");
+}
+
+#[test]
 fn a_compaction_leaves_out_the_memory_that_was_never_used() {
     let mut scripts = Scripts::new(HEAP);
     let (memory, before) = unused(&mut scripts.loader.runtime);

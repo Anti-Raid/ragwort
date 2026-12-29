@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x430bcfcb15c3469d",
+  "stamp": "0x979343274214b808",
   "objects": {
     "pair": {
       "number": 15,
@@ -485,6 +485,7 @@
   "status.busy": { "type": "i32", "value": 14 },
   "status.no_field": { "type": "i32", "value": 15 },
   "status.duplicate": { "type": "i32", "value": 16 },
+  "status.too_many_modules": { "type": "i32", "value": 17 },
   "status.paused": { "type": "i32", "value": 10 },
   "status.raised": { "type": "i32", "value": 11 },
   "status.yielded": { "type": "i32", "value": 12 },

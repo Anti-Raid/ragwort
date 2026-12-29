@@ -144,10 +144,17 @@ impl<E: Engine> Linker<E> {
         Ok(())
     }
 
+    fn refused(error: EngineError) -> Fault {
+        match error {
+            EngineError::TooManyModules => Fault::TooManyModules,
+            _ => Fault::Malformed,
+        }
+    }
+
     /// Compiles the module `bytes` and links it to the `size` table slots from `base`.
     fn instantiate(runtime: &mut E::Cx<'_>, bytes: &[u8], base: u32, size: u32) -> Result<LinkedCode<E>, Fault> {
         let module = E::load_code(runtime, bytes).map_err(|_| Fault::Malformed)?;
-        let instance = Rc::new(E::link_code(runtime, &module, base, size).map_err(|_| Fault::Malformed)?);
+        let instance = Rc::new(E::link_code(runtime, &module, base, size).map_err(Self::refused)?);
         Ok(LinkedCode { module, instance })
     }
 }

@@ -55,6 +55,27 @@ fn a_trap_mid_run_breaks_the_runtime_and_a_new_one_runs() {
 }
 
 #[test]
+fn a_compaction_keeps_the_deadline() {
+    let engine = Wasmtime::with_limits(false, true).expect("an engine with limits");
+    let module = engine.load(&asset()).expect("the runtime compiles");
+    for cleared in [false, true] {
+        let mut loader = Loader::over(Runtime::start(&engine, &module, HEAP, &HostFunctions::new()).expect("the runtime starts"));
+        assert_eq!(loader.number("(rg/intr * 6 7)"), 42);
+        loader.runtime.instance().set_epoch_deadline(1);
+        if cleared {
+            loader.runtime.instance().clear_epoch_deadline();
+        }
+        assert!(loader.runtime.compact().expect("room for a copy").modules > 0);
+        engine.increment_epoch();
+        if cleared {
+            assert_eq!(loader.number("(rg/intr * 6 7)"), 42);
+        } else {
+            is_broken(&mut loader);
+        }
+    }
+}
+
+#[test]
 fn a_trap_in_an_export_that_the_host_calls_breaks_the_runtime() {
     let engine = Wasmtime::with_limits(true, true).expect("an engine with limits");
     let module = engine.load(&asset()).expect("the runtime compiles");

@@ -320,8 +320,10 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
             return Ok(None);
         }
         let exact = LiteBody::exact_of(&clauses);
+        let entry = clauses.first().map_or(0, |clause| clause.entry);
         let body = LiteBody {
             exact: Cell::new(exact),
+            entry,
             replaced: Cell::new(false),
             heat: Cell::new(0),
             ops: code.ops.into(),

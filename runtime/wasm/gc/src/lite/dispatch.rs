@@ -4,15 +4,32 @@ use super::*;
 
 impl<'gc> Machine<'_, 'gc> {
     /// Reads the value of variable `slot` of the module of `code`.
+    #[allow(unsafe_code)]
     #[inline(always)]
-    fn load(&self, code: Gc<'gc, LiteCode>, slot: u16) -> Run<'gc, Value<'gc>> {
-        let module = code.module(self.mc).ok_or(Stop::malformed())?;
-        Ok(ragwort_common_core::objects::ModuleFields::items(module, self.mc).get(slot as usize))
+    pub(super) fn load(&self, code: Gc<'gc, LiteCode>, slot: u16) -> Value<'gc> {
+        // SAFETY: only operations of `code` pass a slot.
+        unsafe { self.words.variable(code, slot as usize) }
+    }
+
+    /// Returns constant `index` of `code`.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub(super) fn constant(&self, code: Gc<'gc, LiteCode>, index: u16) -> Value<'gc> {
+        // SAFETY: only operations of `code` pass an index.
+        unsafe { self.words.constant(code, index as usize) }
+    }
+
+    /// Returns captured variable `index` of the function of `frame`.
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    pub(super) fn upvalue(&self, frame: &Frame<'gc>, index: u16) -> Value<'gc> {
+        // SAFETY: the function runs, so it has a closure, and the emitter counts the variables that its operations name.
+        unsafe { self.words.captured(self.closure(frame.base), index as usize) }
     }
 
     /// Reads the value of variable `slot` of the module of `code`, or raises if it has none.
     fn checked(&self, code: Gc<'gc, LiteCode>, slot: u16) -> Run<'gc, Value<'gc>> {
-        let value = self.load(code, slot)?;
+        let value = self.load(code, slot);
         if value == Value::UNDEFINED {
             return Err(self.fault(Fault::Unbound));
         }
@@ -41,25 +58,41 @@ impl<'gc> Machine<'_, 'gc> {
         // A parameter of this size is in memory, so the loop has a copy.
         let mut frame = first;
         loop {
+            // An operation of `is_quick` arrives below only if its operands are not the usual ones. The test is here because entering the
+            // small loop costs about as much as two operations.
+            if frame.op(pc).is_some_and(Self::is_quick) {
+                pc = self.quick_operations(&mut frame, pc);
+            }
             let Some(op) = frame.op(pc) else { return Err(Stop::malformed()) };
             pc += 1;
-            stopped.pc = pc;
+            *stopped = Stopped { base: frame.base, shift: frame.window - frame.base, pc };
             match op {
-                Op::Move { to, from } => frame.set(to, frame.get(from)),
+                // `quick_operations` passes none of these on.
+                Op::Move { .. }
+                | Op::Constant { .. }
+                | Op::Small { .. }
+                | Op::Upvalue { .. }
+                | Op::SelfClosure { .. }
+                | Op::Load { .. }
+                | Op::Jump { .. }
+                | Op::JumpIfFalse { .. }
+                | Op::JumpIfTrue { .. }
+                | Op::TestNull { .. }
+                | Op::TestPair { .. }
+                | Op::TestFixnum { .. }
+                | Op::TestEq { .. }
+                | Op::TestEqSmall { .. }
+                | Op::IsNull { .. }
+                | Op::IsPair { .. }
+                | Op::IsFixnum { .. }
+                | Op::Not { .. }
+                | Op::Eq { .. } => return Err(Stop::malformed()),
                 Op::Shift { first } => {
                     stopped.shift = first as usize;
                     frame = self.shifted(frame, stopped.shift);
                 }
                 Op::LoadFar { to, from } => frame.set(to, Value::from_bits(self.slots[frame.base + from as usize].get())),
                 Op::StoreFar { from, to } => self.slots[frame.base + to as usize].set(frame.get(from).to_bits()),
-                Op::Constant { to, index } => frame.set(to, frame.code.items(mc).get(index as usize)),
-                Op::Small { to, value } => frame.set(to, small(value)),
-                Op::Upvalue { to, index } => {
-                    let Some(upvalues) = self.upvalues(self.closure(frame.base)) else { return Err(Stop::malformed()) };
-                    frame.set(to, upvalues.get(index as usize));
-                }
-                Op::SelfClosure { to } => frame.set(to, self.closure(frame.base)),
-                Op::Load { to, slot } => frame.set(to, self.load(frame.code, slot)?),
                 Op::LoadChecked { to, slot } => frame.set(to, self.checked(frame.code, slot)?),
                 Op::Store { from, slot } => self.store(frame.code, slot, frame.get(from))?,
                 Op::StoreChecked { from, slot } => {
@@ -71,27 +104,11 @@ impl<'gc> Machine<'_, 'gc> {
                     frame.set(to, value);
                 }
 
-                Op::Jump { offset } => pc = pc.wrapping_add_signed(offset.get() as isize),
                 Op::Loop { offset } => {
                     self.tick_in(frame.code)?;
                     pc = pc.wrapping_add_signed(offset.get() as isize);
                 }
-                Op::JumpIfFalse { test, offset } => {
-                    if !frame.get(test).is_true() {
-                        pc = pc.wrapping_add_signed(offset as isize);
-                    }
-                }
-                Op::JumpIfTrue { test, offset } => {
-                    if frame.get(test).is_true() {
-                        pc = pc.wrapping_add_signed(offset as isize);
-                    }
-                }
-                Op::TestNull { from } => pc = frame.after_test(pc, frame.get(from) == Value::NULL),
-                Op::TestPair { from } => pc = frame.after_test(pc, Pair::of(frame.get(from)).is_some()),
-                Op::TestFixnum { from } => pc = frame.after_test(pc, frame.get(from).is_fixnum()),
                 Op::TestKind { from, kind } => pc = frame.after_test(pc, Self::is_kind(frame.get(from), kind)),
-                Op::TestEq { left, right } => pc = frame.after_test(pc, frame.get(left) == frame.get(right)),
-                Op::TestEqSmall { left, right } => pc = frame.after_test(pc, frame.get(left) == small(right)),
                 Op::TestNumEq { left, right } => pc = frame.after_test(pc, self.compare(Intrinsic::NumEq, frame.get(left), frame.get(right))?),
                 Op::TestLess { left, right } => pc = frame.after_test(pc, self.compare(Intrinsic::Lt, frame.get(left), frame.get(right))?),
                 Op::TestLessEq { left, right } => pc = frame.after_test(pc, self.compare(Intrinsic::Le, frame.get(left), frame.get(right))?),
@@ -127,15 +144,7 @@ impl<'gc> Machine<'_, 'gc> {
 
                 Op::Call { base, count, want } => {
                     self.tick_in(frame.code)?;
-                    let at = frame.slot(base);
-                    if let Some((called, entry)) = self.quick(at, count as usize) {
-                        self.connect(frame.base, pc, at, want == 1);
-                        (frame, pc) = (called, entry);
-                        stopped.base = frame.base;
-                        stopped.shift = 0;
-                        continue;
-                    }
-                    (frame, pc) = self.call(frame.base, pc, at, count as usize, want == 1)?;
+                    (frame, pc) = self.call(frame.base, pc, frame.slot(base), count as usize, want == 1)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
@@ -167,12 +176,6 @@ impl<'gc> Machine<'_, 'gc> {
                     stopped.shift = 0;
                 }
                 Op::Return { from } => {
-                    if let Some((caller, next)) = self.return_one(&frame, from) {
-                        (frame, pc) = (caller, next);
-                        stopped.base = frame.base;
-                        stopped.shift = 0;
-                        continue;
-                    }
                     (frame, pc) = self.returned(frame.base, frame.slot(from), 1)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
@@ -270,60 +273,13 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::Machine { at, number } => frame.set(at, self.machine(number, frame.slot(at))?),
 
                 Op::Cons { to, head, tail } => frame.set(to, Pairs::new(mc).cons(frame.get(head), frame.get(tail))?.value(mc)),
-                Op::Car { to, from } => {
-                    let value = frame.get(from);
-                    let head = match Pair::of(value) {
-                        Some(pair) => pair.head(mc),
-                        None => return Err(self.failed(Intrinsic::Car, Fault::WrongType, &[value])),
-                    };
-                    frame.set(to, head);
-                }
-                Op::Cdr { to, from } => {
-                    let value = frame.get(from);
-                    let tail = match Pair::of(value) {
-                        Some(pair) => pair.tail(mc),
-                        None => return Err(self.failed(Intrinsic::Cdr, Fault::WrongType, &[value])),
-                    };
-                    frame.set(to, tail);
-                }
-                Op::IsNull { to, from } => frame.set(to, Value::boolean(frame.get(from) == Value::NULL)),
-                Op::IsPair { to, from } => frame.set(to, Value::boolean(Pair::of(frame.get(from)).is_some())),
-                Op::IsFixnum { to, from } => frame.set(to, Value::boolean(frame.get(from).is_fixnum())),
+                Op::Car { from, .. } => return Err(self.failed(Intrinsic::Car, Fault::WrongType, &[frame.get(from)])),
+                Op::Cdr { from, .. } => return Err(self.failed(Intrinsic::Cdr, Fault::WrongType, &[frame.get(from)])),
                 Op::IsKind { to, from, kind } => frame.set(to, Value::boolean(Self::is_kind(frame.get(from), kind))),
-                Op::Not { to, from } => frame.set(to, Value::boolean(!frame.get(from).is_true())),
-                Op::Eq { to, left, right } => frame.set(to, Value::boolean(frame.get(left) == frame.get(right))),
-                Op::Add { to, left, right } => {
-                    let (left, right) = (frame.get(left), frame.get(right));
-                    let sum = match left.fixnum_add(right) {
-                        Some(sum) => sum,
-                        None => self.arithmetic(Intrinsic::Add, left, right)?,
-                    };
-                    frame.set(to, sum);
-                }
-                Op::AddSmall { to, left, right } => {
-                    let (left, right) = (frame.get(left), small(right.into()));
-                    let sum = match left.fixnum_add(right) {
-                        Some(sum) => sum,
-                        None => self.arithmetic(Intrinsic::Add, left, right)?,
-                    };
-                    frame.set(to, sum);
-                }
-                Op::Sub { to, left, right } => {
-                    let (left, right) = (frame.get(left), frame.get(right));
-                    let difference = match left.fixnum_sub(right) {
-                        Some(difference) => difference,
-                        None => self.arithmetic(Intrinsic::Sub, left, right)?,
-                    };
-                    frame.set(to, difference);
-                }
-                Op::SubSmall { to, left, right } => {
-                    let (left, right) = (frame.get(left), small(right.into()));
-                    let difference = match left.fixnum_sub(right) {
-                        Some(difference) => difference,
-                        None => self.arithmetic(Intrinsic::Sub, left, right)?,
-                    };
-                    frame.set(to, difference);
-                }
+                Op::Add { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), frame.get(right))?),
+                Op::AddSmall { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), small(right.into()))?),
+                Op::Sub { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Sub, frame.get(left), frame.get(right))?),
+                Op::SubSmall { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Sub, frame.get(left), small(right.into()))?),
                 Op::Mul { to, left, right } => {
                     let (left, right) = (frame.get(left), frame.get(right));
                     let product = match left.fixnum_mul(right) {

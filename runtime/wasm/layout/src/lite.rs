@@ -24,13 +24,15 @@ pub struct LiteBody {
     pub clauses: Box<[LiteClause]>,
     /// The guards, an inner one before those around it.
     pub guards: Box<[LiteGuard]>,
-    /// The registers of a frame, enough for every clause.
+    /// The registers of a frame, enough for every clause with its parameters.
     pub registers: u16,
     /// The upvalues of a closure of the function.
     pub upvalues: u16,
     /// The number of arguments of the first clause if it takes exactly that many, or `u32::MAX`. It is `u32::MAX` too once the function
     /// is `replaced`, so that the quick path of a call needs no other test.
     pub exact: Cell<u32>,
+    /// The first operation of the first clause.
+    pub entry: u32,
     /// Whether calls run compiled code in place of these operations. Frames from before go on with the operations.
     pub replaced: Cell<bool>,
     /// How often the loop found the function running when it looked. It counts only while the host asks for hot code.

@@ -55,9 +55,12 @@ mod error;
 mod frame;
 mod functions;
 mod prims;
+mod quick;
 mod tier;
+mod words;
 pub(crate) use functions::Functions;
 use tier::HAND_OVER;
+use words::Words;
 pub(crate) use tier::{COMPILE_AT_LOAD, compile_forms, watch};
 pub use tier::{hot_code, install_code};
 
@@ -298,7 +301,7 @@ struct Machine<'m, 'gc> {
     stacks: &'m mut Stacks,
     /// The running segment.
     slots: &'gc [Cell<u64>],
-    closures: TypeTag<'gc, WasmClosure>,
+    words: Words<'gc>,
     boxes: TypeTag<'gc, objects::Box>,
     /// The link word of a frame whose parent is at offset 0.
     link: u64,
@@ -321,12 +324,10 @@ impl<'m, 'gc> Machine<'m, 'gc> {
     /// that the last visit ended for a collection.
     #[inline(always)]
     fn visit(mc: &'m Mutation<'gc>, stacks: &'m mut Stacks, go: &mut Go<'_>, collected: bool) -> Exit {
-        let (Some(closures), Some(boxes)) = (mc.type_tag::<WasmClosure>(), mc.type_tag::<objects::Box>()) else {
-            return Exit::Fatal(ERR_INVALID_ARG);
-        };
+        let Some(boxes) = mc.type_tag::<objects::Box>() else { return Exit::Fatal(ERR_INVALID_ARG) };
         let slots = stacks.words(mc);
         let link = u64::from(support(Support::Interpret)) << RECORD_RESUME_SHIFT;
-        let mut machine = Machine { mc, stacks, slots, closures, boxes, link, open_end: 0, ticks: TICKS, round: TICKS, looked: false, collected, later: None };
+        let mut machine = Machine { mc, stacks, slots, words: Words::new(mc), boxes, link, open_end: 0, ticks: TICKS, round: TICKS, looked: false, collected, later: None };
         // Compiled code that only calls short bytecode functions makes no visit long enough for a look.
         if !collected && !matches!(go, Go::Again { .. }) && (mc.should_collect() || machine.stacks.functions.short >= TICKS) {
             machine.look_soon();

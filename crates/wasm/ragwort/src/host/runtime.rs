@@ -134,13 +134,15 @@ impl<E: Engine> Runtime<E> {
 
     /// Frees the compiled code of scripts that nothing can run any more, and returns what it freed. [`Host::dead_code`] tells how much there is.
     ///
+    /// Call this now and then if scripts are loaded again and again: once too many modules were linked, loads fail with [`Fault::TooManyModules`].
+    ///
     /// An engine such as wasmtime frees no code of an instance before the instance itself. So this collects, copies the runtime's memory to a new
     /// instance, and links the code that is still in use again. Everything else stays valid: [`Root`](crate::host::Root)s, externals,
     /// paused coroutines. If nothing is dead, it only collects. The engine itself may keep some of the code for the next load of the same
     /// source.
     ///
     /// Memory for both instances is needed until the old one is dropped. If there is not enough, or the call fails for another reason, the
-    /// runtime goes on as it was. The new instance has no limits of the old one but its fuel, so an epoch deadline must be set again.
+    /// runtime goes on as it was. The new instance has the fuel that the old one had left, and the same epoch deadline, whose ticks count from now on.
     ///
     /// No code can be running, which the borrow checks: a [`HostCall`](crate::host::HostCall) never gives out a `Runtime`.
     ///

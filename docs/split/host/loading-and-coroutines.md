@@ -164,7 +164,7 @@ A Wasm module cannot compile or instantiate other Wasm modules on its own. So `r
 ragwort.host_link(program: i64, module: i64) -> i32
 ```
 
-While `gch_load_module` compiles your script, it calls this import once for each top-level form. You instantiate the Wasm code (if you have not done so yet) and return **the table slot of the form's main function**. If something goes wrong, return a negative status, such as `-ERR_OUT_OF_MEMORY`.
+While `gch_load_module` compiles your script, it calls this import once for each top-level form. You instantiate the Wasm code (if you have not done so yet) and return **the table slot of the form's main function**. If something goes wrong, return a negative status, such as `-ERR_OUT_OF_MEMORY`, or `-ERR_TOO_MANY_MODULES` if your engine limits how many modules you can link.
 
 That is all your host has to do. **The runtime runs the code itself**: it calls compiled functions through a shared function table, pauses them now and then so the GC can keep up, and gives you the finished result from `gch_run_*` / `gch_resume_*`.
 
@@ -255,6 +255,8 @@ If your engine only frees code together with its whole store, you can move the r
 
 *(Using the Rust `ragwort` crate? It does all of this for you: `Host::dead_code()` tells you how much code is dead, and `Runtime::compact()` frees it.)*
 
+**Do this now and then if scripts are reloaded often**, for example whenever 100 modules are dead. Dead modules take up memory in the engine, and Wasmtime allows 10,000 instances for each store by default. The Rust crate fails with `Fault::TooManyModules` at that limit, and loads work again after `Runtime::compact()`.
+
 Do this only while no Scheme code is running:
 
 1. **Find out what you can skip** by calling `gch_unused_memory()` (see below).
@@ -262,7 +264,7 @@ Do this only while no Scheme code is running:
 3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it. Grow it to the size of the old table.
 4. **Link every module that is still alive** at the **same** table slots as before. Call `init` again for each form whose root slot is not `0`, passing that same root slot.
 5. **Call `gch_fill_table()`.** The runtime puts its bytecode functions back into their slots. This has to come after the linking, since a bytecode function that was compiled later gets a function of the linked modules.
-6. **Switch over** to the new instance and drop the old one.
+6. **Switch over** to the new instance and drop the old one. Limits that your engine keeps for each instance, such as Wasmtime's fuel or epoch deadline, have to be set on the new one too.
 
 All your root slots, `Value`s, and cached addresses stay valid in the new instance. If any step fails, just drop the new instance and keep using the old one — nothing in it has changed.
 

@@ -1029,6 +1029,8 @@ pub const ERR_BUSY: i32 = 14;
 pub const ERR_NO_FIELD: i32 = 15;
 /// Error: two keys of a shape or a table type, or two names that a module of table types would define, are the same.
 pub const ERR_DUPLICATE: i32 = 16;
+/// Error: the host cannot link another module of compiled code. Only a host returns it, from `ragwort.host_link`, and the runtime passes it on.
+pub const ERR_TOO_MANY_MODULES: i32 = 17;
 
 /// Impossible `Value` bit pattern (object tag `0b0001` with word index `0`, which page 0 never
 /// allocates) returned by `u64`-returning ABI functions on error.
@@ -1282,6 +1284,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("status.busy", ERR_BUSY);
     facts.add("status.no_field", ERR_NO_FIELD);
     facts.add("status.duplicate", ERR_DUPLICATE);
+    facts.add("status.too_many_modules", ERR_TOO_MANY_MODULES);
     facts.add("status.paused", STATUS_PAUSED);
     facts.add("status.raised", STATUS_RAISED);
     facts.add("status.yielded", STATUS_YIELDED);

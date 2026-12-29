@@ -57,6 +57,7 @@ Every runtime export resets the little-endian `i32` at `gc_last_error_addr()` to
 | `ERR_BUSY` | `14` | Compiled code is currently running, so `gch_collect*`, `gch_trim`, `gch_init`, or `gch_reset` cannot run yet. |
 | `ERR_NO_FIELD` | `15` | A sealed table lacks the key that you tried to set. Compiled code also gets it when it reads an absent key of a strict table. |
 | `ERR_DUPLICATE` | `16` | Two names that must differ are the same: two keys of a shape or a table type, or two types in one module of types. |
+| `ERR_TOO_MANY_MODULES` | `17` | Your host cannot link another module. Only `ragwort.host_link` returns it, and the load or `gch_install_code` then fails with it. |
 
 ---
 

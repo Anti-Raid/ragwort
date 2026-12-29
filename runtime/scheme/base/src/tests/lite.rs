@@ -179,6 +179,73 @@ fn a_comparison_of_something_else_names_the_procedure_that_failed() {
     }
 }
 
+/// The usual operands of the common operations take the small loop, and the others go through the big one. The variables are assigned, so the optimizer
+/// knows none of the operands.
+#[test]
+fn common_operations_take_usual_and_unusual_operands() {
+    let numbers = "
+        (define x 0) (define y 0)
+        (define (fixnum) (rg/intr fixnum? x))
+        (define (results)
+          (list (fixnum) (eq? x y) (= x y) (< x y) (<= x y) (> x y) (>= x y) (+ x y) (+ x 1) (- x y) (- x 1)))
+        (define (branches)
+          (list (if (rg/intr fixnum? x) 1 0) (if (eq? x y) 1 0) (if (eq? x 7) 1 0) (if (= x y) 1 0) (if (< x y) 1 0) (if (<= x y) 1 0) (if (> x y) 1 0)
+                (if (>= x y) 1 0) (if (= x 7) 1 0) (if (< x 7) 1 0) (if (<= x 7) 1 0) (if (> x 7) 1 0) (if (>= x 7) 1 0)))
+        (define operands (list 0 7 -7 7.0 7.5 4611686018427387903 -4611686018427387904 9223372036854775808 1/2))
+        (map (lambda (a) (map (lambda (b) (set! x a) (set! y b) (list (results) (branches))) operands)) operands)";
+    let objects = "
+        (define x 0)
+        (define (kinds) (list (null? x) (pair? x) (not x) (if (null? x) 1 0) (if (pair? x) 1 0) (if x 1 0) (if (not x) 1 0) (or x 'none) \"text\" 5))
+        (define (parts) (list (guard (e (#t (error-object-message e))) (car x)) (guard (e (#t (error-object-message e))) (cdr x))
+                              (guard (e (#t (error-object-message e))) (unbox x))))
+        (map (lambda (value) (set! x value) (list (kinds) (parts))) (list '() '(1 . 2) #f #t #nil 0 \"text\" (vector 1) (box 3)))";
+    let variables = "
+        (define (later) soon)
+        (define before (guard (e (#t (error-object-kind e))) (later)))
+        (define soon 5)
+        (define (counter) (let ((n 0)) (lambda () (set! n (+ n 1)) n)))
+        (define count (counter)) (count) (count)
+        (define named #f)
+        (set! named (lambda (k) (letrec ((self (lambda (n) (if (= n k) (list self) (list n))))) self)))
+        (define again (named 3))
+        (list before (later) (count) (eq? again (car (again 3))) (again 4))";
+    let fields = "
+        (define t #f)
+        (define (reads) (list (guard (e (#t (error-object-kind e))) t.a) (guard (e (#t (error-object-kind e))) (table-ref t 'a 'none))))
+        (define grown {'b 1}) (table-set! grown 1 2) (table-set! grown 'a 3)
+        (define frozen {'a 4 'b 5}) (table-freeze! frozen)
+        (define emptied {'a 6 'b 7}) (table-delete! emptied 'a)
+        (define tables (list {'a 1 'b 2} {'a 8 'b 9} {'b 3} {'b 4} {} grown frozen emptied {'a #f 'b #nil} 5))
+        (map (lambda (table) (set! t table) (list (reads) (reads) (reads))) (append tables tables))";
+    let calls = "
+        (define f #f)
+        (define (several) (values 1 2))
+        (define (calls) (list (guard (e (#t (error-object-kind e))) (f 1)) (guard (e (#t (error-object-kind e))) (+ (f 1) 1))))
+        (define (sum n total) (if (= n 0) total (sum (- n 1) (+ total n))))
+        (define (deep n) (if (= n 0) 0 (+ 1 (deep (- n 1)))))
+        (list (map (lambda (procedure) (set! f procedure) (list (calls) (calls)))
+                   (list (lambda (a) a) (lambda (a) (list a)) (lambda (a b) a) (lambda all all) (lambda (a) (several)) car 5))
+              (call-with-values several list) (sum 1000 0) (deep 2000))";
+    for (program, expected) in [
+        (numbers, "(((#t #t #t #f #t #f #t 0 1 0 -1) (1 1 0 1 0 1 0 1 0 1 1 0 0))"),
+        (objects, "(((#t #f #f 1 0 1 0 () \"text\" 5) "),
+        (variables, "(unbound 5 3 #t (4))"),
+        (fields, "(((1 1) (1 1) (1 1)) ((8 8) (8 8) (8 8)) ((#nil none) (#nil none) (#nil none))"),
+        (calls, "(((("),
+    ] {
+        let found = on_both(program);
+        assert!(found.contains(expected), "{found}");
+    }
+}
+
+/// A conditional jump reaches about 32,000 operations. A function that needs more skips a far jump with the opposite test.
+#[test]
+fn a_condition_can_skip_any_number_of_operations() {
+    let steps = format!("(set! y (list {})) ", "x ".repeat(200)).repeat(200);
+    let program = format!("(define x #f) (define y 0) (define (f) (if x (begin {steps} (length y)) 'skipped)) (list (f) (begin (set! x 1) (f)) (begin (set! x #f) (f)))");
+    assert_eq!(on_both(&program), "(skipped 200 skipped)");
+}
+
 /// Each site remembers where the last table had its key.
 #[test]
 fn a_field_site_follows_the_table_that_it_meets() {
