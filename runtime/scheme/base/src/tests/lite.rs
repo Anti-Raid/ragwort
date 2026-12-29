@@ -266,7 +266,7 @@ fn coroutines_pass_any_number_of_values_both_ways() {
         "(define co (make-coroutine (lambda () (begin (co/yield 1 2 3) (co/yield) 'end)))) (begin (co/resume co) (co/resume co 7 8 9) (co/resume co))",
     ]);
     assert_eq!(results[0], "(3 second (1 2 to-first to-second) dead)");
-    assert_eq!(results[3], "(value-count pending arity pending 5 dead)");
+    assert_eq!(results[3], "(value-count suspended arity suspended 5 dead)");
     assert_eq!(results[4], "(inside value-count)");
 }
 

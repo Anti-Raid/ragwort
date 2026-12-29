@@ -283,7 +283,7 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
   If a finalizer raises, it replaces the outcome and skips remaining finalizers; a finalizer may yield if the caller's coroutine may. Closing a `CORO_WAITING` chain ends the innermost coroutine first: its `after` thunks, then its finalizers, which the coroutine that waited for it runs while it is `CORO_CLOSING` itself (so they cannot yield). If one of them raises, the next coroutine out ends with that error. Finalizers do **not** run when a coroutine is garbage-collected or after a fatal status.
 - **Host-yield chaining (`HOST_YIELD` -> `CORO_WAITING`):**
   When a host function replies `HOST_YIELD`, compiled code calls `gcc_coroutine_host_yield(HOST_YIELD)`. The runtime walks up the active resumer chain until it hits the first coroutine whose top record is a `HostEntry`, marks every coroutine along the way as `CORO_WAITING` (`6`, linked through `WasmCoroutine.waiting`), and rewrites that `HostEntry` record's resume to `HostYieldToHost`.
-  - Scheme `co/resume` refuses `CORO_WAITING` (`not-pending`); `coroutine-state` reports `5` (`waiting`).
+  - Scheme `co/resume` refuses `CORO_WAITING` (`not-pending`); `coroutine-state` reports `6` (`waiting`), as it returns the `CORO_*` number.
   - Host `gcc_coroutine_host_resume` / `gcc_coroutine_host_resume_error` accept the **outermost** `CORO_WAITING` coroutine, restore the whole chain back to `CORO_RUNNING`, and resume execution in the **innermost** coroutine.
   - `co/close` / `co/reset` accept the outermost `CORO_WAITING` coroutine (closing the entire chain) and refuse inner ones with `not-pending`.
 

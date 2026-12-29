@@ -7,7 +7,7 @@ use super::*;
 use crate::coroutines::records::debug::{Inspect, Request};
 use crate::coroutines::{DEFAULT_SLOTS, Switch, records};
 use crate::marks::Marks;
-use crate::{CORO_CLOSING, CORO_DEAD, CORO_FAILED, CORO_NEW, CORO_RUNNING, CORO_SUSPENDED, WasmCoroutine, WasmCoroutineFields};
+use crate::{WasmCoroutine, WasmCoroutineFields};
 
 /// The bytes that a capture makes sure of before it changes anything. The records that it copies are in addition to them.
 const CAPTURE_ROOM: usize = 1024;
@@ -251,13 +251,7 @@ impl<'gc> Machine<'_, 'gc> {
     /// Returns the number that stands for the state of the coroutine `co`. See [`MachineOp::CoroutineState`].
     pub(super) fn coroutine_state(&self, co: Value<'gc>) -> Run<'gc, Value<'gc>> {
         let Some(co) = co.downcast::<WasmCoroutine>(self.mc) else { return Err(self.fault(Fault::WrongType)) };
-        Ok(small(match co.state(self.mc) {
-            CORO_NEW | CORO_SUSPENDED => 0,
-            CORO_RUNNING => 1,
-            CORO_DEAD => 2,
-            CORO_FAILED => 3,
-            CORO_CLOSING => 4,
-            _ => 5,
-        }))
+        // A fixnum is its number shifted left by one.
+        Ok(Value::from_bits(u64::from(co.state(self.mc)) << 1))
     }
 }

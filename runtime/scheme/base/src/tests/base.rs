@@ -1546,7 +1546,7 @@ fn coroutines_resume_and_yield_values_both_ways() {
                       (let* ((s0 (co/status co)) (y0 (co/resume co 1 2)) (s1 (co/status co)) (y1 (co/resume co 10))
                              (y2 (co/resume co 'x)) (s2 (co/status co)))
                         (list s0 y0 s1 y1 y2 s2 (coroutine? co) (coroutine? car)))";
-    assert_eq!(eval(round_trip), "(pending 3 pending 20 (1 2 10 x) dead #t #f)");
+    assert_eq!(eval(round_trip), "(pending 3 suspended 20 (1 2 10 x) dead #t #f)");
     assert_eq!(eval("(define co (make-coroutine (lambda () (co/status co)))) (co/resume co)"), "running");
     assert_eq!(eval("(call-with-values (lambda () (co/resume (make-coroutine (lambda () (co/yield 1 2))))) list)"), "(1 2)");
     assert_eq!(eval("(call-with-values (lambda () (co/resume (make-coroutine (lambda () (co/yield))))) list)"), "()");
@@ -2225,7 +2225,7 @@ fn closing_a_coroutine_runs_its_afters_and_ends_it() {
                  (co/resume co) (co/close co) (reverse log))";
     assert_eq!(coroutine_case(own), "((mine #t running))");
     // A coroutine whose frames were copied while it waited closes the same way.
-    assert_eq!(coroutine_case("(let ((a (winding)) (b (make-coroutine (lambda () (co/yield 0))))) (co/resume a) (co/resume b) (co/close a) (list (co/status a) (co/status b) (reverse log)))"), "(dead pending (in1 in2 out2 out1))");
+    assert_eq!(coroutine_case("(let ((a (winding)) (b (make-coroutine (lambda () (co/yield 0))))) (co/resume a) (co/resume b) (co/close a) (list (co/status a) (co/status b) (reverse log)))"), "(dead suspended (in1 in2 out2 out1))");
     // A dead or failed coroutine is left as it is.
     assert_eq!(coroutine_case("(let ((co (make-coroutine (lambda () (raise 'boom))))) (guard (e (#t e)) (co/resume co)) (co/close co) (co/status co))"), "error");
     assert_eq!(coroutine_case("(let ((co (make-coroutine (lambda () 1)))) (co/resume co) (co/close co) (co/status co))"), "dead");
@@ -2270,7 +2270,7 @@ fn a_reset_coroutine_runs_a_new_body() {
     assert_eq!(coroutine_case("(let ((co (make-coroutine (lambda () (note 'old))))) (co/reset co (lambda () 'new)) (list (co/resume co) (reverse log)))"), "(new ())");
     assert_eq!(coroutine_case("(let ((co (make-coroutine (lambda () (raise 'boom))))) (guard (e (#t e)) (co/resume co)) (co/reset co (lambda () 'again)) (list (co/status co) (co/resume co)))"), "(pending again)");
     // The new body must be a procedure. A wrong one leaves the coroutine as it was.
-    assert_eq!(coroutine_case("(let ((co (make-coroutine (lambda () (co/yield 1) 2)))) (co/resume co) (list (guard (e (#t (error-object-kind e))) (co/reset co 5)) (co/status co) (co/resume co)))"), "(wrong-type pending 2)");
+    assert_eq!(coroutine_case("(let ((co (make-coroutine (lambda () (co/yield 1) 2)))) (co/resume co) (list (guard (e (#t (error-object-kind e))) (co/reset co 5)) (co/status co) (co/resume co)))"), "(wrong-type suspended 2)");
     assert_eq!(coroutine_case("(co/reset (co/running) (lambda () 1))"), "(raised not-pending)");
     assert_eq!(coroutine_case("(co/reset 5 (lambda () 1))"), "(raised wrong-type)");
     // One coroutine serves many bodies in turn.

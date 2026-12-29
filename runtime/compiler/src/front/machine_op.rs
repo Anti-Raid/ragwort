@@ -30,7 +30,7 @@ pub enum MachineOp {
     /// `f` upon its first resumption via `co/resume`.
     #[name("make-coroutine", takes(1, TRUTHY))] MakeCoroutine,
     /// `(coroutine-state co)`: returns an integer encoding the execution state of coroutine `co`
-    /// (0: pending, 1: running, 2: dead, 3: failed, 4: closing).
+    /// (0: pending, 1: running, 2: suspended, 3: dead, 4: failed, 5: closing, 6: waiting).
     #[name("coroutine-state", takes(1, TRUTHY))] CoroutineState,
     /// `(error-object-irritants c)`: returns the list of irritant objects associated with condition `c`.
     #[name("error-object-irritants", takes(1, TRUTHY))] ErrorObjectIrritants,

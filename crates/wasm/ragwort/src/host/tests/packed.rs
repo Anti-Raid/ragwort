@@ -32,7 +32,7 @@ const CALLED: &str = "(require scheme)
   (let ((co (make-coroutine (lambda (start) (run program)))))
     (let next ((seen '()) (value 0))
       (let ((got (co/resume co value)))
-        (if (eq? (co/status co) 'pending)
+        (if (eq? (co/status co) 'suspended)
             (next (cons got seen) (+ got 1))
             (list got seen))))))
 ";

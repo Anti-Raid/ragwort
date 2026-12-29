@@ -89,7 +89,7 @@ pub(super) static VM_RECORDED: &[(&str, &str)] = &[
     ("wasm::codegen::tests::marks_continuations_and_coroutines_agree_with_the_vm#3", "Fixnum(55)"),
     ("wasm::codegen::tests::marks_continuations_and_coroutines_agree_with_the_vm#4", "Pair(Fixnum(3), Pair(Fixnum(4), Pair(Fixnum(5), Null)))"),
     ("wasm::codegen::tests::marks_continuations_and_coroutines_agree_with_the_vm#5", "Fixnum(12)"),
-    ("wasm::codegen::tests::marks_continuations_and_coroutines_agree_with_the_vm#6", "Fixnum(62)"),
+    ("wasm::codegen::tests::marks_continuations_and_coroutines_agree_with_the_vm#6", "Fixnum(272)"),
     ("wasm::codegen::tests::marks_continuations_and_coroutines_agree_with_the_vm#7", "Fixnum(10)"),
     ("wasm::codegen::tests::module_variables_are_read_written_and_checked#0", "Fixnum(3)"),
     ("wasm::codegen::tests::module_variables_are_read_written_and_checked#1", "Fixnum(31)"),

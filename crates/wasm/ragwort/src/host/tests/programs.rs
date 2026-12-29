@@ -255,7 +255,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
     );
     assert_eq!(seen, Seen::Boolean(true));
 
-    // Coroutine yielding multiple times, raising unhandled error -> state becomes error (3), re-raised in resumer.
+    // Coroutine yielding multiple times, raising unhandled error -> state becomes failed (4), re-raised in resumer.
     let seen = agree(
         "(define co
            (rg/intr make-coroutine
@@ -267,7 +267,7 @@ fn guards_dynamic_wind_continuations_and_coroutines_agree_with_the_vm() {
          (define st (rg/intr coroutine-state co))
          (rg/intr + (rg/intr * st 1000) (rg/intr + a b))",
     );
-    assert_eq!(seen, Seen::Fixnum(3041));
+    assert_eq!(seen, Seen::Fixnum(4041));
 
     // `(co/running)` is a running coroutine both on the main stack and inside a coroutine.
     let seen = agree(
@@ -460,8 +460,8 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
            (rg/intr + c (rg/intr + d (rg/intr + (rg/intr * st2 10000)
              (rg/intr + e3 (rg/intr + (rg/intr * st3 100000) log))))))))",
     );
-    // a=10, b=107, st1=2 (dead), c=20, d=9, st2=3 (error), e3=5, st3=3 (error), log=11
-    assert_eq!(seen, Seen::Fixnum(10 + 107 + 2000 + 20 + 9 + 30000 + 5 + 300000 + 11));
+    // a=10, b=107, st1=3 (dead), c=20, d=9, st2=4 (failed), e3=5, st3=4 (failed), log=11
+    assert_eq!(seen, Seen::Fixnum(10 + 107 + 3000 + 20 + 9 + 40000 + 5 + 400000 + 11));
 
     // `co/close` and `co/reset`: nested winders innermost-first, `co/yield` refused during close,
     // `after` raising uncaught still resets on `co/reset`, and invalid thunk leaves coroutine untouched.
@@ -485,7 +485,7 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
                      (dw (lambda () (push-digit 2))
                          (lambda () (rg/intr co/yield 99))
                          (lambda ()
-                           (if (rg/intr = (rg/intr coroutine-state co) 4) (push-digit 3) 0)
+                           (if (rg/intr = (rg/intr coroutine-state co) 5) (push-digit 3) 0)
                            (rg/guard e (rg/intr co/yield 0)
                              (if (rg/intr eq? (rg/intr error-object-kind e) 'not-pending) (push-digit 4) 0)))))
                    (lambda () (push-digit 5))))))
@@ -529,9 +529,9 @@ fn coroutine_resume_error_close_and_reset_agree_with_the_vm() {
                        (rg/intr + caught_reset
                          (rg/intr + after_reset loop_sum)))))))))",
     );
-    // trace = 12345, y = 99, st_dead = 2, e_resume = 1, same = 1, r_val = 42, bad_reset = 1,
+    // trace = 12345, y = 99, st_dead = 3, e_resume = 1, same = 1, r_val = 42, bad_reset = 1,
     // caught_reset = 77, after_reset = 88, loop_sum = 4950
-    assert_eq!(seen, Seen::Fixnum(12345 + 99_000_000 + 200 + 1 + 1 + 42 + 1 + 77 + 88 + 4950));
+    assert_eq!(seen, Seen::Fixnum(12345 + 99_000_000 + 300 + 1 + 1 + 42 + 1 + 77 + 88 + 4950));
 }
 
 #[test]
@@ -615,7 +615,7 @@ fn scheme_base_prelude_compiles_and_runs_on_wasm_as_on_the_vm() {
         (define co (make-coroutine (lambda (x) (co/yield (+ x 1)) (+ x 2))))
         (define st0 (if (eq? (co/status co) 'pending) 1 0))
         (define y1 (co/resume co 10))
-        (define st1 (if (eq? (co/status co) 'pending) 1 0))
+        (define st1 (if (eq? (co/status co) 'suspended) 1 0))
         (define y2 (co/resume co))
         (define st2 (if (eq? (co/status co) 'dead) 1 0))
 

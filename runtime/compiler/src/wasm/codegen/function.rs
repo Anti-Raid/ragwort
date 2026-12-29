@@ -1442,16 +1442,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.raise_fault(code, Fault::WrongType);
                 code.end();
                 self.convention.paths.object_field(code, co, WASM_COROUTINE, WASM_COROUTINE_STATE);
-                code.i32_wrap_i64().local_set(self.status);
-                // Map Wasm states (0=NEW, 1=RUNNING, 2=SUSPENDED, 3=DEAD, 4=FAILED, 5=CLOSING, 6=WAITING) to Scheme
-                // fixnum indices (0=pending, 1=running, 2=dead, 3=error, 4=closing/running, 5=waiting), shifted left 1.
-                code.i64_const(1 << 1).i64_const(0).local_get(self.status).i32_const(1).i32_eq().select();
-                code.i64_const(2 << 1).local_set(self.wide);
-                code.local_set(into);
-                code.local_get(self.wide).local_get(into).local_get(self.status).i32_const(3).i32_eq().select().local_set(into);
-                code.i64_const(3 << 1).local_get(into).local_get(self.status).i32_const(4).i32_eq().select().local_set(into);
-                code.i64_const(4 << 1).local_get(into).local_get(self.status).i32_const(5).i32_eq().select().local_set(into);
-                code.i64_const(5 << 1).local_get(into).local_get(self.status).i32_const(6).i32_eq().select().local_set(into);
+                // A fixnum is its number shifted left by one.
+                code.i64_const(1).i64_shl().local_set(into);
             }
             MachineOp::ErrorObjectIrritants => {
                 self.convention.paths.keep(code, &self.keep);
