@@ -229,6 +229,12 @@ impl<'gc> Machine<'_, 'gc> {
         self.stacks.set_used(end);
     }
 
+    /// Notes that the frame at `base`, the top record, wants exactly one value.
+    pub(super) fn want_one(&self, base: usize) {
+        let size = self.header(base - HEAD, SIZE);
+        size.set(size.get() | FRAME_WANTS_ONE);
+    }
+
     /// Returns the byte offset of the record that the frame at `base` returns into.
     #[inline(always)]
     pub(super) fn parent(&self, base: usize) -> usize {
@@ -498,9 +504,15 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Goes on after a function of the runtime that made a record the top one, for the window's `value` to be returned into, or that failed
     /// for good.
+    #[inline(always)]
     pub(super) fn landed(&mut self, landed: Result<i32, i32>) -> Run<'gc, Next<'gc>> {
         landed.map_err(Stop::fatal)?;
-        self.arrive()
+        self.slots = self.stacks.words(self.mc);
+        self.open_end = 0;
+        match self.arrive_one() {
+            Some(next) => Ok(next),
+            None => self.arrive(),
+        }
     }
 
     /// Does the work of [`Machine::arrive`] for one value and a call that wants one, into a frame that has room and no marks to restore, and

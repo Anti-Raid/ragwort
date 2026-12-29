@@ -102,7 +102,7 @@ impl OptionsRecord {
         } else {
             Some(limit)
         };
-        Ok(CompilerOptions { passes, cp0, abort_trials, own_inline_limit })
+        Ok(CompilerOptions { passes, cp0, abort_trials, own_inline_limit, call_loops: false })
     }
 }
 
@@ -580,7 +580,7 @@ fn compiler_with(options: CompilerOptions, tier: Tier) -> Compiler<'static> {
     match tier {
         Tier::Compiled => Compiler::Wasm(WasmCompiler::new(&Access, options)),
         Tier::Bytecode => Compiler::Lite(LiteCompiler::new(&Access, options, false)),
-        Tier::Auto => Compiler::Lite(LiteCompiler::new(&Access, options, true)),
+        Tier::Auto => Compiler::Lite(LiteCompiler::new(&Access, CompilerOptions { call_loops: true, ..options }, true)),
     }
 }
 

@@ -4818,3 +4818,19 @@ fn objects_written_inline_into_old_tables_survive() {
                     (list 'lost i)))))";
     assert_eq!(eval(program), "kept");
 }
+
+/// Each function that returns many values moves them down in the stack, which costs work for each value.
+#[test]
+fn passing_many_values_on_costs_work() {
+    let setup = r#"
+        (define big (vector->list (make-vector 20000 1)))
+        (define after-one #f)
+        (set! after-one (lambda (n) (if (= n 0) (apply values big) (rg/intr/apply values 'a (rg/intr collect after-one (- n 1))))))
+        (define in-guard #f)
+        (set! in-guard (lambda (n) (guard (e (#t 0)) (if (= n 0) (apply values big) (in-guard (- n 1))))))
+        (define count (lambda (thunk) (call-with-values thunk (lambda all (length all)))))"#;
+    for last in ["(count (lambda () (after-one 5000)))", "(count (lambda () (in-guard 5000)))"] {
+        assert_eq!(last_with_fuel(setup, last, 50_000), Err(Fault::OutOfFuel), "{last}");
+        assert!(last_with_fuel(setup, last, 1_000_000).is_ok(), "{last}");
+    }
+}

@@ -395,13 +395,9 @@ impl Stacks {
 
     /// Returns the records of `owner`, a coroutine or `#f` for the main program, while it is away.
     fn away_program<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> Result<Program<'gc>, i32> {
-        let (segment, top) = self.place(mc, owner).ok_or(crate::ERR_INVALID_ARG)?;
-        let words = segment.item_slots::<slot::u64>(mc).words();
-        let frame = match owner.downcast::<WasmCoroutine>(mc) {
-            Some(co) => co.frame(mc) as usize,
-            None => self.main_frame,
-        };
-        Ok(Program { words, top, frame, owner })
+        let away = self.away(mc, owner).ok_or(crate::ERR_INVALID_ARG)?;
+        let words = away.segment.item_slots::<slot::u64>(mc).words();
+        Ok(Program { words, top: away.top, frame: away.frame, owner })
     }
 
     /// Records the call trace of the raise `jump`, which goes to `landing`. An error object gets it when it is raised for the first

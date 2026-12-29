@@ -178,6 +178,17 @@ struct Registers {
     delimiter: usize,
 }
 
+/// What a coroutine or the main program keeps while it is away.
+#[derive(Clone, Copy)]
+pub(crate) struct Away<'gc> {
+    pub(crate) segment: Gc<'gc, Segment>,
+    /// The slots of the segment in use.
+    pub(crate) top: usize,
+    /// The byte offset of the top record.
+    pub(crate) frame: usize,
+    registers: Registers,
+}
+
 /// The runtime's stack, the window onto it, and what the main program keeps while a coroutine runs.
 ///
 /// It holds values as bits between calls. Nothing moves while code runs, and [`Stacks::refresh`] reads them again from
@@ -490,62 +501,66 @@ impl Stacks {
         }
     }
 
-    /// Returns the top record of `owner`, a coroutine or `#f` for the main program, while it is away.
-    fn frame_of<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> usize {
-        match owner.downcast::<WasmCoroutine>(mc) {
-            Some(made) => made.frame(mc) as usize,
-            None => self.main_frame,
-        }
-    }
-
-    /// Saves `frame` as the top record of `owner`, a coroutine or `#f` for the main program, while it is away.
-    fn save_frame<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>, frame: usize) {
-        // A record lies in a segment, whose byte length fits.
-        let frame = u32::try_from(frame).unwrap_or(u32::MAX);
-        match owner.downcast::<WasmCoroutine>(mc) {
-            Some(made) => made.set_frame(mc, frame),
-            None => self.main_frame = frame as usize,
-        }
-    }
-
-    /// Returns the marks, the winders and the delimiter of `owner`, a coroutine or `#f` for the main program, while it is away.
-    fn registers_of<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> Registers {
-        match owner.downcast::<WasmCoroutine>(mc) {
-            Some(made) => Registers {
+    /// Returns what `owner`, a coroutine or `#f` for the main program, keeps while it is away, or `None` for a coroutine that has ended.
+    #[inline]
+    pub(crate) fn away<'gc>(&self, mc: &Mutation<'gc>, owner: Value<'gc>) -> Option<Away<'gc>> {
+        let Some(made) = owner.downcast::<WasmCoroutine>(mc) else {
+            return Some(Away {
+                segment: Value::from_bits(self.main).downcast::<Segment>(mc)?,
+                top: self.main_top,
+                frame: self.main_frame,
+                registers: Registers { marks: self.main_marks, winders: self.main_winders, delimiter: self.main_delimiter },
+            });
+        };
+        Some(Away {
+            segment: made.segment(mc).downcast::<Segment>(mc)?,
+            top: made.top(mc) as usize,
+            frame: made.frame(mc) as usize,
+            registers: Registers {
                 marks: made.marks(mc).to_bits(),
                 winders: made.winders(mc).to_bits(),
                 delimiter: made.delimiter(mc) as usize,
             },
-            None => Registers { marks: self.main_marks, winders: self.main_winders, delimiter: self.main_delimiter },
+        })
+    }
+
+    /// Saves what the running program `owner`, a coroutine or `#f` for the main program, keeps while it is away: `top` slots in use, the
+    /// top record `frame`, and the window's marks, winders and delimiter.
+    #[inline(always)]
+    fn save<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>, top: usize, frame: usize) {
+        let window = &*self.window;
+        let (marks, winders, delimiter) = (window.marks.get(), window.winders.get(), window.delimiter.get());
+        let Some(made) = owner.downcast::<WasmCoroutine>(mc) else {
+            self.main_top = top;
+            self.main_frame = frame;
+            self.main_marks = marks;
+            self.main_winders = winders;
+            self.main_delimiter = delimiter;
+            return;
+        };
+        // The slots and the byte offsets of a segment fit.
+        made.set_top(mc, u32::try_from(top).unwrap_or(u32::MAX));
+        made.set_frame(mc, u32::try_from(frame).unwrap_or(u32::MAX));
+        made.set_delimiter(mc, u32::try_from(delimiter).unwrap_or(u32::MAX));
+        // These two seldom change, and a write of an object has a barrier.
+        if made.marks(mc).to_bits() != marks {
+            made.set_marks(mc, Value::from_bits(marks));
+        }
+        if made.winders(mc).to_bits() != winders {
+            made.set_winders(mc, Value::from_bits(winders));
         }
     }
 
-    /// Saves the window's marks, winders and delimiter as those of `owner`, a coroutine or `#f` for the main program, while it is
-    /// away.
-    fn save_registers<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>) {
-        let marks = self.window.marks.get();
-        let winders = self.window.winders.get();
-        let delimiter = self.window.delimiter.get();
-        match owner.downcast::<WasmCoroutine>(mc) {
-            Some(made) => {
-                made.set_marks(mc, Value::from_bits(marks));
-                made.set_winders(mc, Value::from_bits(winders));
-                // A record lies in a segment, whose byte length fits.
-                made.set_delimiter(mc, u32::try_from(delimiter).unwrap_or(u32::MAX));
-            }
-            None => {
-                self.main_marks = marks;
-                self.main_winders = winders;
-                self.main_delimiter = delimiter;
-            }
-        }
-    }
-
-    /// Shows `registers` in the window.
-    fn show_registers(&self, registers: Registers) {
-        self.window.marks.set(registers.marks);
-        self.window.winders.set(registers.winders);
-        self.window.delimiter.set(registers.delimiter);
+    /// Makes `owner`, a coroutine or `#f` for the main program, the running program, from what it kept. What ran before has been saved.
+    #[inline]
+    fn go_on<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>, away: Away<'gc>) {
+        self.current = owner.to_bits();
+        self.enter(mc, owner);
+        self.show(mc, away.segment, away.top);
+        self.window.frame.set(away.frame);
+        self.window.marks.set(away.registers.marks);
+        self.window.winders.set(away.registers.winders);
+        self.window.delimiter.set(away.registers.delimiter);
     }
 
     /// Notes that compiled code may write the segment of `owner` before the next settle.
@@ -1239,26 +1254,19 @@ impl Stacks {
         if state != CORO_NEW && state != CORO_SUSPENDED {
             return Err(ERR_INVALID_ARG);
         }
-        let (segment, top) = self.place(mc, co).ok_or(ERR_INVALID_ARG)?;
+        let away = self.away(mc, co).ok_or(ERR_INVALID_ARG)?;
         if state == CORO_NEW {
-            Self::write_body(segment.item_slots::<slot::u64>(mc).words(), made.proc(mc))?;
+            Self::write_body(away.segment.item_slots::<slot::u64>(mc).words(), made.proc(mc))?;
             // An ended coroutine must not keep its body, and all the code that the body reaches, alive.
             made.set_proc(mc, Value::FALSE);
         }
         let used = self.used()?;
         let resumer = Value::from_bits(self.current);
-        self.save_top(mc, resumer, used);
-        self.save_frame(mc, resumer, self.window.frame.get());
-        self.save_registers(mc, resumer);
+        self.save(mc, resumer, used, self.window.frame.get());
         made.set_resumer(mc, resumer);
         made.set_state(mc, next_state);
-        self.current = co.to_bits();
-        self.enter(mc, co);
-        self.show(mc, segment, top);
-        let frame = made.frame(mc) as usize;
-        self.window.frame.set(frame);
-        self.show_registers(self.registers_of(mc, co));
-        i32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)
+        self.go_on(mc, co, away);
+        i32::try_from(away.frame).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
     /// Does the work of [`suspend`].
@@ -1310,9 +1318,8 @@ impl Stacks {
             return Err(ERR_OUT_OF_BOUNDS);
         }
         let resumer = made.resumer(mc);
-        let (segment, resumer_top) = self.place(mc, resumer).ok_or(ERR_INVALID_ARG)?;
-        let resumer_frame = self.frame_of(mc, resumer);
-        let resumed = i32::try_from(resumer_frame).map_err(|_| ERR_OUT_OF_BOUNDS)?;
+        let away = self.away(mc, resumer).ok_or(ERR_INVALID_ARG)?;
+        let resumed = i32::try_from(away.frame).map_err(|_| ERR_OUT_OF_BOUNDS)?;
         // A dead or failed coroutine keeps no frames and no segment, so the collector frees them and what they held.
         let dead = state == CORO_DEAD || state == CORO_FAILED;
         let (kept, kept_frame) = if dead {
@@ -1320,21 +1327,14 @@ impl Stacks {
         } else {
             (top, frame)
         };
-        let resumer_registers = self.registers_of(mc, resumer);
-        made.set_top(mc, u32::try_from(kept).map_err(|_| ERR_OUT_OF_BOUNDS)?);
-        made.set_frame(mc, u32::try_from(kept_frame).map_err(|_| ERR_OUT_OF_BOUNDS)?);
-        self.save_registers(mc, Value::from_bits(self.current));
+        self.save(mc, Value::from_bits(self.current), kept, kept_frame);
         made.set_state(mc, state);
         made.set_resumer(mc, Value::FALSE);
         made.set_waiting(mc, Value::FALSE);
         if dead {
             self.drop_segment(mc, made);
         }
-        self.current = resumer.to_bits();
-        self.enter(mc, resumer);
-        self.show(mc, segment, resumer_top);
-        self.window.frame.set(resumer_frame);
-        self.show_registers(resumer_registers);
+        self.go_on(mc, resumer, away);
         Ok(resumed)
     }
 

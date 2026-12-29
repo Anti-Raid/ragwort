@@ -207,6 +207,11 @@ impl Inline {
         }
     }
 
+    /// Returns whether the procedure has local functions other than branch joins, as every loop is one.
+    pub fn has_loop(&self) -> bool {
+        self.groups.iter().any(|&(_, function)| self.functions.get(function as usize).is_some_and(|function| !function.join))
+    }
+
     /// Returns the line of node `node`. See [`Inline::lines`].
     pub fn line(&self, node: u32) -> Line {
         let runs = self.lines.partition_point(|&(start, _)| start <= node);

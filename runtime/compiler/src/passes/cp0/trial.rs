@@ -341,17 +341,21 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             _ => return None,
         };
-        let (fixed, guarded) = match source {
-            Source::Import(import) => (import.template(self.mc, count)?.0.clause(count)?.params.len as usize, false),
+        let (inline, guarded) = match source {
+            Source::Import(import) => (import.template(self.mc, count)?.0, false),
             Source::Own(slot) => {
                 let own = self.unit?.own_template(slot, count)?;
                 if !self.own_fits(own.inline) {
                     return None;
                 }
-                (own.inline.clause(count)?.params.len as usize, own.guarded)
+                (own.inline, own.guarded)
             }
             Source::Type(_) => return None,
         };
+        if self.call_loops && inline.has_loop() {
+            return None;
+        }
+        let fixed = inline.clause(count)?.params.len as usize;
         // Each element of a rest list is a `cons`.
         if count.saturating_sub(fixed) > MAX_REST_INLINE {
             return None;

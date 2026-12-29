@@ -14,12 +14,15 @@ const CAPTURE_ROOM: usize = 1024;
 
 impl<'gc> Machine<'_, 'gc> {
     /// Runs `op`, one that has its registers as a call has them, with the first one at slot `at`. The frame at `base` goes on with operation
-    /// `pc`.
-    pub(super) fn switch(&mut self, op: Op, base: usize, pc: usize, at: usize) -> Run<'gc, Next<'gc>> {
+    /// `pc`. `one` says that it wants exactly one value.
+    pub(super) fn switch(&mut self, op: Op, one: bool, base: usize, pc: usize, at: usize) -> Run<'gc, Next<'gc>> {
         let (mc, first) = (self.mc, at + HEAD);
         let open = self.open_end;
         let co = Value::from_bits(self.slots[first - 1].get());
         self.top(base, pc, at);
+        if one {
+            self.want_one(base);
+        }
         let landed = match op {
             Op::Resume { count, .. } => {
                 let value = self.lower(first, count as usize, at)?;

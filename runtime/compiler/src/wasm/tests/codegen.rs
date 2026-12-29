@@ -1496,7 +1496,7 @@ fn apply_agrees_with_the_vm() {
 /// Options of the shared passes that keep calls of known procedures as calls: no inlining and no contification.
 fn calls_kept() -> CompilerOptions {
     use crate::passes::{Cp0Passes, Passes};
-    CompilerOptions { passes: Passes::all() - Passes::CONTIFY, cp0: Cp0Passes::all() - Cp0Passes::INLINE - Cp0Passes::WRAPPERS, abort_trials: false, own_inline_limit: None }
+    CompilerOptions { passes: Passes::all() - Passes::CONTIFY, cp0: Cp0Passes::all() - Cp0Passes::INLINE - Cp0Passes::WRAPPERS, abort_trials: false, own_inline_limit: None, call_loops: false }
 }
 
 /// `(guard (v (#t handler)) body)`.

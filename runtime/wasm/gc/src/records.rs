@@ -26,7 +26,7 @@ use ragwort_wasm_layout::{
     ENTRY_RECORD_SLOTS, RECORD_SLOTS_SHIFT, RECORD_TAIL, RUN_HOST_YIELDED, RUN_RAISED, RUN_RETURNED, RUN_YIELDED, RecordKind, START_RECORD_SLOTS, Support,
 };
 
-use super::{DEFAULT_SLOTS, FRESH_SLOTS, LOW_HALF, Root, SLOT, Stacks, report};
+use super::{Away, DEFAULT_SLOTS, FRESH_SLOTS, LOW_HALF, Root, SLOT, Stacks, report};
 use crate::marks::Marks;
 use crate::calls::RunEnd;
 use crate::support::support;
@@ -2226,10 +2226,9 @@ impl Stacks {
     /// record to `Support::YieldToHost`.
     pub(super) fn switched_suspend<'gc>(&mut self, mc: &Mutation<'gc>, result: Result<i32, i32>, value: Value<'gc>, refused: Fault) -> Result<i32, i32> {
         if let Ok(at) = result {
-            let (words, top) = self.running(mc)?;
-            if let Ok(header) = Header::read(words, top, at as usize)
-                && header.kind == RecordKind::HostEntry
-            {
+            let words = self.words(mc);
+            let size = word(words, (at as usize + RECORD_SIZE as usize) / SLOT)?.get();
+            if size >> RECORD_KIND_SHIFT & RECORD_KIND_MASK == RecordKind::HostEntry as u64 {
                 rewrite_resume(words, at as usize, support(Support::YieldToHost))?;
             }
         }
@@ -2253,9 +2252,7 @@ impl Stacks {
         }
         let used = self.used()?;
         let resumer = Value::from_bits(self.current);
-        self.save_top(mc, resumer, used);
-        self.save_frame(mc, resumer, self.window.frame.get());
-        self.save_registers(mc, resumer);
+        self.save(mc, resumer, used, self.window.frame.get());
         made.set_resumer(mc, resumer);
         let mut curr = made;
         loop {
@@ -2270,14 +2267,9 @@ impl Stacks {
             }
         }
         let target = Value::object(mc, curr);
-        let (segment, top) = self.place(mc, target).ok_or(ERR_INVALID_ARG)?;
-        self.current = target.to_bits();
-        self.enter(mc, target);
-        self.show(mc, segment, top);
-        let frame = curr.frame(mc) as usize;
-        self.window.frame.set(frame);
-        self.show_registers(self.registers_of(mc, target));
-        i32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)
+        let away = self.away(mc, target).ok_or(ERR_INVALID_ARG)?;
+        self.go_on(mc, target, away);
+        i32::try_from(away.frame).map_err(|_| ERR_OUT_OF_BOUNDS)
     }
 
     /// Raises an error object for `fault` in the running program.
@@ -2323,8 +2315,7 @@ impl Stacks {
                 return self.raise_fault(mc, fault);
             }
             let owner = outermost.resumer(mc);
-            let (segment, top) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
-            let resumed = self.frame_of(mc, owner);
+            let Away { segment, top, frame: resumed, .. } = self.away(mc, owner).ok_or(ERR_INVALID_ARG)?;
             if Header::read(segment.item_slots::<slot::u64>(mc).words(), top, resumed)?.kind == RecordKind::HostEntry {
                 break (owner, segment, resumed);
             }
@@ -2351,9 +2342,7 @@ impl Stacks {
         if !frame.is_multiple_of(SLOT) || frame >= used * SLOT {
             return Err(ERR_OUT_OF_BOUNDS);
         }
-        curr.set_top(mc, u32::try_from(used).map_err(|_| ERR_OUT_OF_BOUNDS)?);
-        curr.set_frame(mc, u32::try_from(frame).map_err(|_| ERR_OUT_OF_BOUNDS)?);
-        self.save_registers(mc, Value::object(mc, curr));
+        self.save(mc, Value::object(mc, curr), used, frame);
         curr.set_state(mc, CORO_WAITING);
         curr.set_waiting(mc, Value::FALSE);
         let mut child = curr;
@@ -2369,12 +2358,8 @@ impl Stacks {
 
     /// Makes `owner`, a coroutine or `#f` for the main program, the running program again. What ran before has been saved.
     pub(super) fn back_to<'gc>(&mut self, mc: &Mutation<'gc>, owner: Value<'gc>) -> Result<(), i32> {
-        let (segment, top) = self.place(mc, owner).ok_or(ERR_INVALID_ARG)?;
-        self.current = owner.to_bits();
-        self.enter(mc, owner);
-        self.show(mc, segment, top);
-        self.window.frame.set(self.frame_of(mc, owner));
-        self.show_registers(self.registers_of(mc, owner));
+        let away = self.away(mc, owner).ok_or(ERR_INVALID_ARG)?;
+        self.go_on(mc, owner, away);
         Ok(())
     }
 

@@ -30,6 +30,28 @@ pub struct Snapshot<'gc> {
 }
 
 impl<'id> L2<'id, '_> {
+    /// Returns whether the code at `root` only makes procedures and stores them in module variables.
+    pub(crate) fn only_defines(&self, root: Id<'id>) -> bool {
+        let mut todo = vec![root];
+        while let Some(id) = todo.pop() {
+            match self[id] {
+                Node::Quote(_) | Node::Ref(_) | Node::Lambda(_) => {}
+                Node::Seq(first, second) => todo.extend([first, second]),
+                Node::Let(binds, body) => {
+                    todo.push(body);
+                    for &bind in &self[binds] {
+                        if let Bind::Val(_, value) = bind {
+                            todo.push(value);
+                        }
+                    }
+                }
+                Node::Intrinsic(Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, _), values) => todo.extend(self[values].iter().copied()),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Returns the lambda that the code at `root` stores in module variable `slot`, if it stores one. The store is `root` or in the
     /// `let`s and sequences that `root` starts with, as a `define-table-type` form stores its procedures.
     pub(crate) fn stored(&self, root: Id<'id>, slot: u32) -> Option<Fun<'id>> {

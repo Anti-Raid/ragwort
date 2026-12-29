@@ -670,6 +670,47 @@ fn coroutines_pass_any_number_of_values_both_ways() {
     assert_eq!(results[4], "(inside value-count)");
 }
 
+/// The marks and winders of each program change while the others are away.
+#[test]
+fn every_program_keeps_its_marks_and_winders_while_it_is_away() {
+    let marks = "
+        (define (who) (mark-value 'who 'none))
+        (define (body name)
+          (lambda (x)
+            (let loop ((x x) (n 0))
+              (let* ((plain (co/yield (list (who) x)))
+                     (marked (call-with-mark 'who (list name n) (lambda () (let ((got (co/yield (list (who) plain)))) (list got (who)))))))
+                (loop (list marked (who)) (+ n 1))))))
+        (define a (make-coroutine (body 'a))) (define b (make-coroutine (body 'b)))
+        (define (both x) (let* ((first (co/resume a x)) (between (who)) (second (co/resume b x))) (list first between second (who))))
+        (define (round n)
+          (let* ((outside (both n)) (inside (call-with-mark 'who (list 'main n) (lambda () (let ((got (both n))) (list got (who)))))))
+            (list outside inside (who))))
+        (let* ((first (round 1)) (second (round 2)) (third (round 3))) (list first second third))";
+    let result = on_both(marks);
+    assert!(result.contains("((((a 0) 1) (main 1) ((b 0) 1) (main 1)) (main 1)) none)"), "{result}");
+
+    let winders = "
+        (define log '())
+        (define (note! x) (set! log (cons x log)))
+        (define (wound name thunk) (dynamic-wind (lambda () (note! (list name 'in))) thunk (lambda () (note! (list name 'out)))))
+        (define (body name)
+          (lambda (x)
+            (let loop ((n 0))
+              (co/yield n)
+              (call/ec (lambda (leave) (wound (list name n) (lambda () (if (co/yield n) (leave 'early)) (co/yield 'late)))))
+              (loop (+ n 1)))))
+        (define a (make-coroutine (body 'a))) (define b (make-coroutine (body 'b)))
+        (define (round n)
+          (co/resume a #f) (co/resume b #f)
+          (call/ec (lambda (leave) (wound (list 'main n) (lambda () (note! (list (co/resume a #f) (co/resume b #t))) (if (odd? n) (leave n)) (co/resume a #t)))))
+          (co/resume b #t))
+        (let loop ((n 0)) (if (< n 6) (begin (round n) (loop (+ n 1)))))
+        (reverse log)";
+    let result = on_both(winders);
+    assert!(result.contains("((main 0) in)") && result.contains("((b 0) out)") && result.contains("((main 5) out)"), "{result}");
+}
+
 #[test]
 fn a_coroutine_that_cannot_go_on_raises_in_its_resumer() {
     let results = each_on_both(&[

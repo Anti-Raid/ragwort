@@ -48,10 +48,13 @@ pub struct CompilerOptions {
     /// The calls are counted in compile order, which is the same for the same source. `None` sets no limit, and `Some(0)` turns
     /// such inlining off, as clearing [`Cp0Passes::OWN`] does.
     pub own_inline_limit: Option<u32>,
+    /// Keeps the calls of procedures with loops in code that runs only once. On a tier that compiles hot procedures later, a loop inlined there would never
+    /// run as compiled code, since nothing enters that code again.
+    pub call_loops: bool,
 }
 
 impl CompilerOptions {
-    pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false, own_inline_limit: None };
+    pub const DEFAULT: CompilerOptions = CompilerOptions { passes: Passes::all(), cp0: Cp0Passes::all(), abort_trials: false, own_inline_limit: None, call_loops: false };
 
     /// Returns whether calls of a module's own procedures may be inlined. If not, a loader need not wait for a form's callees.
     pub fn inlines_own(&self) -> bool {

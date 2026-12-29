@@ -104,10 +104,11 @@ fn the_compiler_options_record_holds_what_loads_compile_with() {
         cp0: Cp0Passes::all() - Cp0Passes::OWN,
         abort_trials: true,
         own_inline_limit: Some(7),
+        call_loops: false,
     };
     assert_eq!(options(), Ok(expected));
     write_record(0, 0, 0, 0);
-    let none = CompilerOptions { passes: Passes::empty(), cp0: Cp0Passes::empty(), abort_trials: false, own_inline_limit: Some(0) };
+    let none = CompilerOptions { passes: Passes::empty(), cp0: Cp0Passes::empty(), abort_trials: false, own_inline_limit: Some(0), call_loops: false };
     assert_eq!(options(), Ok(none));
     // A bit that names nothing fails the load, in each word.
     let unknown = [(all_passes << 1, all_cp0, 0), (all_passes, all_cp0 << 1, 0), (all_passes, all_cp0, 4)];

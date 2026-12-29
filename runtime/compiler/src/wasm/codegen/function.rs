@@ -595,6 +595,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     }
                 }
                 End::Switch { index, keys, targets, default } => self.switch(code, node, *index, keys, targets, *default)?,
+                // The resume function returns the values itself, unless it had to make a list of them.
+                End::ReturnAll(value) if matches!(info.resume, Resume::ReturnAll) => self.tail_values(code, &[*value], true),
                 End::Return(value) | End::ReturnAll(value) => self.convention.return_value(code, self.local(*value)),
                 End::TailCall { f, args } => {
                     self.convention.mark_tail(code);

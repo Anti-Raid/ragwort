@@ -625,3 +625,31 @@ fn only_the_auto_tier_is_compiled_later() {
         assert_eq!(scripts.run("((handler) 1)"), "(1 1)");
     }
 }
+
+/// Each load is new code, so a loop that it inlined would be bytecode again each time.
+#[test]
+fn a_loop_that_each_load_calls_is_compiled_once() {
+    let mut scripts = Scripts::noting(
+        "(provide sum-to sum-twice)
+         (define (sum-to n) (let loop ((i 0) (sum 0)) (if (< i n) (loop (+ i 1) (+ sum i)) sum)))
+         (define (sum-twice n) (+ (sum-to n) (sum-to n)))",
+    );
+    for (body, expected) in [("(sum-to 5000)", "12497500"), ("(sum-twice 5000)", "24995000"), ("(let ((n 5000)) (+ (sum-to n) 1))", "12497501")] {
+        // This fails if there is always something new to compile.
+        scripts.settle(body);
+        assert_eq!(scripts.bot(body), expected);
+        assert!(scripts.hot().is_none(), "{body}");
+    }
+}
+
+/// Only code that runs once keeps its calls of procedures with loops. `after` ends in a tail call, so a traceback names it only where it was inlined.
+#[test]
+fn procedures_still_inline_loops() {
+    let mut scripts = Scripts::noting(
+        "(provide after caller)
+         (define (after n) (let loop ((i 0)) (if (< i n) (loop (+ i 1)) (debug/traceback))))
+         (define (caller) (string-append (after 3) \"\"))",
+    );
+    assert_eq!(scripts.bot("(string-contains? (caller) \"function after\")"), "#t");
+    assert_eq!(scripts.bot("(string-contains? (string-append (after 3) \"\") \"function after\")"), "#f");
+}

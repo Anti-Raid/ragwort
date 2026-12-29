@@ -213,14 +213,14 @@ impl<'gc> Machine<'_, 'gc> {
                     }
                 }
 
-                Op::Resume { base, .. }
-                | Op::ResumeTop { base, .. }
-                | Op::Yield { base, .. }
-                | Op::YieldTop { base, .. }
-                | Op::ResumeError { base, .. }
-                | Op::Close { base, .. } => {
+                Op::Resume { base, want, .. }
+                | Op::ResumeTop { base, want }
+                | Op::Yield { base, want, .. }
+                | Op::YieldTop { base, want }
+                | Op::ResumeError { base, want }
+                | Op::Close { base, want } => {
                     self.tick_in(frame.code)?;
-                    (frame, pc) = self.switch(op, frame.base, pc, frame.slot(base))?;
+                    (frame, pc) = self.switch(op, want == 1, frame.base, pc, frame.slot(base))?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }

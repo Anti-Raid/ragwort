@@ -792,6 +792,22 @@ impl Convention {
         code.end();
     }
 
+    /// Charges one unit of work for each of the values that go with `value`, if it is `VALUES`. When that would leave less than the
+    /// window's `pause_at`, it charges nothing and leaves the block `depth` labels out.
+    pub fn pay_for_values(&self, code: &mut InstructionSink<'_>, value: u32, depth: u32) {
+        let left = self.scratch.link;
+        self.is_values(code, value);
+        code.if_(BlockType::Empty);
+        code.global_get(self.work).i64_load(self.memarg(0, 3)).local_tee(left);
+        code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_PAUSE_AT, 3));
+        self.value_count(code);
+        code.i64_add().i64_lt_u().br_if(depth + 1);
+        code.global_get(self.work).local_get(left);
+        self.value_count(code);
+        code.i64_sub().i64_store(self.memarg(0, 3));
+        code.end();
+    }
+
     /// Moves the values that go with a returned `VALUES` down over the `kept` slots that were below them. The caller has lowered
     /// `sp` by `kept` slots already, so it is where the moved values end.
     pub fn close_gap(&self, code: &mut InstructionSink<'_>, kept: u32) {

@@ -118,6 +118,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         } else {
             0
         };
+        let call_loops = options.call_loops && !src.only_defines(root);
         let mut pass = Cp0 {
             mc,
             runtime,
@@ -155,6 +156,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             own_nodes: unit.map_or(0, Unit::own_nodes),
             own_limit: options.own_inline_limit,
             always_abort: options.abort_trials,
+            call_loops,
             passes: options.cp0,
             kept_log: Vec::new(),
             src_sites: Vec::new(),
@@ -508,6 +510,8 @@ pub(crate) struct Cp0<'m, 't, 's, 'd, 'gc> {
     own_limit: Option<u32>,
     /// Whether every trial aborts (see [`CompilerOptions::abort_trials`]).
     always_abort: bool,
+    /// Whether the form calls procedures with loops (see [`CompilerOptions::call_loops`]).
+    call_loops: bool,
     /// The parts of cp0 that run.
     passes: Cp0Passes,
     /// Undo entries for changes to `let` frames and node sites made while a trial is open.

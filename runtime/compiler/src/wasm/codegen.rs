@@ -1232,10 +1232,17 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
         }
         Resume::ReturnAll => {
             let convention = convention.with_scratch(2);
-            let mut wasm = Function::new(Scratch::LOCALS);
+            let mut locals = Scratch::LOCALS.to_vec();
+            locals.push((1, ValType::I64));
+            let mut wasm = Function::new(locals);
             let mut code = wasm.instructions();
+            // Without the work to move the values, the block's end gets them as a list, which is paid for as any other list is.
+            code.block(BlockType::Empty);
+            convention.pay_for_values(&mut code, 1, 0);
             convention.lower_sp_below(&mut code, 0, 1);
             convention.return_value(&mut code, 1);
+            code.end();
+            collected(convention, plan, flow, index, node, &mut code, 2 + Scratch::COUNT);
             code.end();
             wasm
         }
@@ -1246,16 +1253,7 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
             locals.push((1, ValType::I64));
             let mut wasm = Function::new(locals);
             let mut code = wasm.instructions();
-            code.local_get(1);
-            convention.call_runtime(&mut code, crate::wasm::Control::ValuesList);
-            code.local_set(list_local);
-            convention.raise_on_error(&mut code, list_local);
-            code.local_get(list_local);
-            for slot in 0..live_count {
-                convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS + slot);
-            }
-            convention.lower_sp(&mut code, 0);
-            code.return_call(plan.regions[index][&node]);
+            collected(convention, plan, flow, index, node, &mut code, list_local);
             code.end();
             wasm
         }
@@ -1293,6 +1291,20 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
             wasm
         }
     }
+}
+
+/// Ends a resume function: makes a list of the returned values, in the `i64` local `list`, and goes on at head `node` with it.
+fn collected(convention: Convention, plan: &Plan, flow: &Flow, index: usize, node: u32, code: &mut wasm_encoder::InstructionSink<'_>, list: u32) {
+    code.local_get(1);
+    convention.call_runtime(code, crate::wasm::Control::ValuesList);
+    code.local_set(list);
+    convention.raise_on_error(code, list);
+    code.local_get(list);
+    for slot in 0..flow.live_in[node as usize].len() as u32 {
+        convention.record_value(code, 0, RECORD_HEADER_SLOTS + slot);
+    }
+    convention.lower_sp(code, 0);
+    code.return_call(plan.regions[index][&node]);
 }
 
 /// A guard catch shim `(record: i32, raised: i64) -> i64`: reloads `handler_live` from their positions in `saved_live`, which every record
