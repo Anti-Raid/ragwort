@@ -21,9 +21,9 @@ use ragwort_wasm_layout::{
     FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
     HINT_CELL_DEPTH, HINT_CELL_KEY, HINT_CELL_POSITION, HINT_CELL_SHAPE, IMMUTABLE_VECTOR, INDEX_MASK, INDEX_SHIFT, INLINE_BYTES_SHIFT, INLINE_LEN_SHIFT,
     INLINE_STRING_TAG, KINDS, KIND_CONSTANTS, LENGTH_SHIFT, MARKS_OFFSET, MODULE, OBJECT_TAG, PAGE, PAIR, PAIR_HEAD, PAIR_TAIL,
-    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_PAIRS, SHAPE_PARENT, SHAPE_PLAIN, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET,
+    RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_META, SHAPE_PAIRS, SHAPE_PARENT, SHAPE_PLAIN, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET,
     SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
-    TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
+    TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_META, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
     TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
     WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_END, WINDOW_SP,
     kind_of_constant, kind_of_type_in, kind_types_in,
@@ -372,6 +372,8 @@ pub enum Helper {
     VariantIndex,
     /// Returns the number of entries of a table, or `Value::BROKEN` for any other value and for a compact table that grew past its shape.
     TableLength,
+    /// Returns the meta table of a table, or `#f` if it has none. It returns `Value::BROKEN` for any other value.
+    TableMeta,
     /// Returns the number of characters of a string, or `Value::BROKEN` for any other value and if they have to be counted.
     StringLength,
     /// Reads a character of a string. Its parameters are the string and a position, an index or a cursor. It returns `Value::BROKEN`
@@ -420,7 +422,7 @@ impl Helper {
             Helper::Hinted(_, values) => values,
             Helper::Float(_) | Helper::TableOfType | Helper::VariantIndex | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
             Helper::KeyedRead | Helper::KeyedWrite => 3,
-            Helper::TableLength | Helper::StringLength => 1,
+            Helper::TableLength | Helper::TableMeta | Helper::StringLength => 1,
         }
     }
 
@@ -726,6 +728,7 @@ impl FastPaths {
             Helper::TableOfType => paths.table_of_type(&mut code, wide),
             Helper::VariantIndex => paths.variant_index(&mut code, wide),
             Helper::TableLength => paths.table_length(&mut code),
+            Helper::TableMeta => paths.table_meta(&mut code, wide),
             Helper::StringLength => paths.string_length(&mut code),
             Helper::StringRef => paths.string_ref(&mut code, cell, wide),
             Helper::CursorAfter => paths.cursor_after(&mut code, wide),
@@ -1146,6 +1149,30 @@ impl FastPaths {
         code.local_get(holder).i64_load(self.memarg(0)).i64_const(i64::from(HEADER_BITS_SHIFT)).i64_shr_u();
         code.i64_const(HEADER_BITS_MASK as i64).i64_and().i64_const(1).i64_shl().return_();
         code.end().i64_const(BROKEN as i64);
+    }
+
+    /// Emits the body of [`Helper::TableMeta`].
+    fn table_meta(&self, code: &mut InstructionSink<'_>, wide: u32) {
+        let table = 0;
+        self.is_object(code, table, TABLE);
+        code.if_(BlockType::Empty);
+        self.object_field(code, table, TABLE, TABLE_META);
+        code.return_().end();
+        self.is_object(code, table, TABLE_RECORD);
+        code.i32_eqz().if_(BlockType::Empty).i64_const(BROKEN as i64).return_().end();
+        self.object_field(code, table, TABLE_RECORD, TABLE_RECORD_SHAPE);
+        code.local_tee(wide).i64_eqz().if_(BlockType::Empty);
+        // A compact table that grew past its shape is a `Table` now, which has the meta table in a field.
+        self.object_field(code, table, TABLE_RECORD, TABLE_RECORD_OWN);
+        code.local_tee(wide).i64_eqz().if_(BlockType::Empty).i64_const(FALSE as i64).return_().end();
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(TABLE.field_offset(TABLE_META))).return_().end();
+        // The shape of a frozen table leaves the meta table to the shape that it was made from.
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_THAWED))).local_tee(self.result).i64_const(0).i64_ne().if_(BlockType::Empty);
+        code.local_get(self.result).local_set(wide).end();
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_META)));
     }
 
     /// Emits the body of [`Helper::Same`].

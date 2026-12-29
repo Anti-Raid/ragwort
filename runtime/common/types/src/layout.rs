@@ -269,6 +269,8 @@ pub const IMMUTABLE_VECTOR: ObjectLayout = ObjectLayout::of::<objects::Immutable
 pub const TABLE: ObjectLayout = ObjectLayout::of::<objects::Table>();
 /// The field of a table that holds the word index of its shape, or 0 if it has none.
 pub const TABLE_SHAPE: usize = objects::Table::SHAPE.index();
+/// The field of a table that holds its meta table, or `#f`.
+pub const TABLE_META: usize = objects::Table::META.index();
 /// The field of a table that holds the word index of its entries array, or 0 before the first entry.
 pub const TABLE_PAIRS: usize = objects::Table::PAIRS.index();
 /// A compact table of one shape: one value per key of the shape, as items.
@@ -308,6 +310,8 @@ pub const SHAPE_PAIRS: usize = objects::TableShape::PAIRS.index();
 pub const SHAPE_COUNT: usize = objects::TableShape::COUNT.index();
 /// The field of a shape that is not 0 if the shape is one of frozen tables.
 pub const SHAPE_THAWED: usize = objects::TableShape::THAWED.index();
+/// The field of a shape that holds the meta table of compact tables of the shape, or `#f`. For a frozen shape, the thawed one has it.
+pub const SHAPE_META: usize = objects::TableShape::META.index();
 /// The field of a shape that holds the word index of its parent, or 0. The parent of the type of an enum's variant is the enum.
 pub const SHAPE_PARENT: usize = objects::TableShape::PARENT.index();
 /// The field of a shape that holds the word index of the shape that it is a twin of, or 0.

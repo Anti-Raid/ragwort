@@ -381,6 +381,14 @@ impl<'gc> Machine<'_, 'gc> {
                     };
                     frame.set(to, length);
                 }
+                Op::TableMeta { to, from } => {
+                    let table = frame.get(from);
+                    let meta = match Table::of(table) {
+                        Some(found) => found.meta(mc),
+                        None => self.intrinsic(Intrinsic::TableMeta, &[table])?,
+                    };
+                    frame.set(to, meta);
+                }
                 Op::TableRef { to, table, default } => {
                     let (table, default) = (frame.get(table), frame.get(default));
                     let cell = frame.cell(pc)?;

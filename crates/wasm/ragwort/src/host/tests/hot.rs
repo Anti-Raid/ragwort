@@ -259,6 +259,8 @@ fn compiled_code_answers_as_the_bytecode_it_was_made_from() {
         // Something that is no list, with results that nothing needs.
         "(guard (e (#t (error-object-kind e))) (begin (apply values 1 (cons 2 x)) 'no-list))",
         "(guard (e (#t (error-object-kind e))) (begin (rg/intr/apply values (cons 2 x)) 'no-list))",
+        // The meta table of a table, and of something that is none.
+        "(let ((t (one (table 'a x)))) (table-set-meta! t (one (table 'k (list x)))) (list (table-meta-ref t 'k) (table-meta-ref t 'q 'none) (guard (e (#t (error-object-kind e))) (table-meta x))))",
         // Winders, marks and escapes.
         "(guard (e (#t (list e x))) (dynamic-wind (lambda () (after-note 'in)) (lambda () (fails 1)) (lambda () (after-note 'out))))",
         "(call/ec (lambda (k) (dynamic-wind void (lambda () (for-each (lambda (n) (if (= n 2) (k (list 'left n)) (one n))) '(1 2 3))) void)))",

@@ -1021,6 +1021,7 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
                 self.apply(unused, Intrinsic::VectorSet, &[self.near(vector), self.near(index), self.near(from)]);
             }
             Op::VectorLength { to, from } => self.apply(self.near(to), Intrinsic::VectorLength, &[self.near(from)]),
+            Op::TableMeta { to, from } => self.apply(self.near(to), Intrinsic::TableMeta, &[self.near(from)]),
             Op::IsOfType { to, from, kind } => self.apply(self.near(to), Intrinsic::IsTableOfType, &[self.near(from), self.near(kind)]),
             Op::VariantIndex { to, from, kind } => self.apply(self.near(to), Intrinsic::VariantIndex, &[self.near(from), self.near(kind)]),
             Op::Unbox { to, from } => self.apply(self.near(to), Intrinsic::Unbox, &[self.near(from)]),

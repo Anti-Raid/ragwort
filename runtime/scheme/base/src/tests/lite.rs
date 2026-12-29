@@ -123,6 +123,53 @@ fn a_field_site_follows_the_table_that_it_meets() {
     assert_eq!(on_both(program), expected);
 }
 
+/// `look` is assigned, so each of its reads is one site that meets every kind of table.
+#[test]
+fn a_key_is_looked_up_in_the_meta_table_of_any_table() {
+    let program = "
+        (define-table-type typed (x) #:meta {'who 'typed})
+        (define key 'who)
+        (define look #f)
+        (set! look (lambda (t) (list (table-meta-ref t 'who) (table-meta-ref t 'who 'default) (table-meta-ref t key) (table-meta-ref t key 'default))))
+        (define (with t meta) (table-set-meta! t meta) t)
+        ; Tables with one shape and many meta tables: the later ones keep theirs in a field of their own.
+        (define many (map (lambda (n) (with {'a 1} (table 'who n))) '(0 1 2 3 4 5 6 7 8 9 10 11)))
+        (define grown (with {'a 1} {'who 'grown}))
+        (table-set! grown \"no symbol\" 1)
+        (define plain-grown {'a 1})
+        (table-set! plain-grown 5 1)
+        (define filled (make-table 40))
+        (table-set! filled 7 7)
+        (define changing {'who 'before})
+        (define changed (with {'a 1} changing))
+        (define first (look changed))
+        (table-set! changing 'who 'after)
+        (list (look {'a 1}) (look {}) (look (with {'a 1} {'other 1})) (look (with {'a 1} {'who 'shaped})) (look (table-freeze! (with {'a 1} {'who 'frozen})))
+              (look (table-freeze! (with {'a 1 'b 2} {'who 'read-only}) 'a)) (look (typed 1)) (look (table-freeze! (typed 1))) (look grown) (look plain-grown)
+              (look (with filled {'who 'filled})) (look (table-copy grown)) (map (lambda (t) (car (look t))) many) first (look changed)
+              ; Only the meta table itself counts, not the one of the meta table.
+              (look (with {'a 1} (with {'b 1} {'who 'far}))))";
+    let absent = "(#nil default #nil default)";
+    let mut expected = vec![absent.to_string(), absent.to_string(), absent.to_string()];
+    for found in ["shaped", "frozen", "read-only", "typed", "typed", "grown"] {
+        expected.push(format!("({found} {found} {found} {found})"));
+    }
+    expected.push(absent.to_string());
+    for found in ["filled", "grown"] {
+        expected.push(format!("({found} {found} {found} {found})"));
+    }
+    expected.push("(0 1 2 3 4 5 6 7 8 9 10 11)".to_string());
+    for found in ["before", "after"] {
+        expected.push(format!("({found} {found} {found} {found})"));
+    }
+    expected.push(absent.to_string());
+    assert_eq!(on_both(program), format!("({})", expected.join(" ")));
+    for wrong in ["5", "\"text\"", "'()", "#f"] {
+        let report = on_both(&format!("(define v #f) (set! v {wrong}) (table-meta-ref v 'who 1)"));
+        assert!(report.starts_with("error: table-meta: wrong type"), "{report}");
+    }
+}
+
 #[test]
 fn a_frozen_table_refuses_a_write_at_a_site_that_knows_its_shape() {
     let program = "

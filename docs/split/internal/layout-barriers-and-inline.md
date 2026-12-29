@@ -170,6 +170,15 @@ For non-constant fixnum, string, or symbol keys, compiled code performs `table-r
 
 `table-length` reads header field `live` directly from a `TABLE` or from a `TABLE_RECORD` with `shape != 0`.
 
+### E. Meta Table
+
+`table-meta` reads:
+- from a `TABLE`: field `meta`;
+- from a `TABLE_RECORD` with `shape != 0`: field `meta` of the shape, or of the shape in its field `thawed` if that is not 0;
+- from a `TABLE_RECORD` with `shape == 0`: field `meta` of the table in `own`, or `#f` if `own == 0`.
+
+`table-meta-ref` is a library procedure that reads the key from that table with `table-ref`, so a constant key has a hint cell there.
+
 ---
 
 ## 5. Inline String, Arithmetic & Other Fast Paths

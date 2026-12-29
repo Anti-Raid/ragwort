@@ -1722,6 +1722,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::VectorLength => return self.vector_length(code, intrinsic, only, into),
                 Intrinsic::StringLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StringLength, &locals, into),
                 Intrinsic::TableLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableLength, &locals, into),
+                Intrinsic::TableMeta => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableMeta, &locals, into),
                 Intrinsic::CharToInteger => return self.char_to_integer(code, intrinsic, only, into),
                 _ => {}
             }

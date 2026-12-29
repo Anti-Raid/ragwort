@@ -204,6 +204,8 @@ pub enum Op {
     VectorRef { to: u8, vector: u8, index: u8 },
     VectorSet { vector: u8, index: u8, from: u8 },
     VectorLength { to: u8, from: u8 },
+    /// Reads the meta table of the table in `from`, or `#f` if it has none.
+    TableMeta { to: u8, from: u8 },
     /// Tests whether the value in `from` is a table of the type in `kind`.
     IsOfType { to: u8, from: u8, kind: u8 },
     /// Finds the position of the type of the value in `from` among the variants of the enum in `kind`. It is `#f` for any other value.

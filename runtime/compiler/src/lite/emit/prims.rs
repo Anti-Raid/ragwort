@@ -93,6 +93,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             (Intrinsic::Unbox, &[from]) => Op::Unbox { to, from },
             (Intrinsic::KindIndex, &[from]) => Op::KindIndex { to, from },
             (Intrinsic::VectorLength, &[from]) => Op::VectorLength { to, from },
+            (Intrinsic::TableMeta, &[from]) => Op::TableMeta { to, from },
             (Intrinsic::Cons, &[head, tail]) => Op::Cons { to, head, tail },
             (Intrinsic::Eq, &[left, right]) => Op::Eq { to, left, right },
             (Intrinsic::Add, &[left, right]) => Op::Add { to, left, right },

@@ -52,6 +52,16 @@
 (define table-copy (lambda (t) (rg/intr table-copy t)))
 (define table-meta (lambda (t) (rg/intr table-meta t)))
 (define table-set-meta! (lambda (t meta) (rg/intr table-set-meta! t meta)))
+; Returns the value of `key` in the meta table of `t`, or `default` if `t` has no meta table or that lacks the key. It does not look into the meta table of
+; the meta table. A constant key is looked up as fast as in `table-ref`.
+(define table-meta-ref
+  (case-lambda
+    ((t key)
+     (let ((meta (rg/intr table-meta t)))
+       (if meta (rg/intr table-ref meta key) #nil)))
+    ((t key default)
+     (let ((meta (rg/intr table-meta t)))
+       (if meta (rg/intr table-ref meta key default) default)))))
 (define table-update!
   (lambda (t key f [default #f])
     (rg/intr table-set! t key (f (rg/intr table-ref t key default)))))
