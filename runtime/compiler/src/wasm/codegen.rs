@@ -724,6 +724,7 @@ pub fn compile_form<'id, 'gc>(
     };
     Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
     pipeline.optimize_l5(&mut program);
+    program.pack(mc, &trees)?;
     let mut cell = None;
     let mut compiled = if let Some(module) = into {
         cell = Some(module.next_cell(mc, &program)?);
@@ -923,7 +924,8 @@ fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
                 | Inst::Take { .. }
                 | Inst::Caught { .. }
                 | Inst::Pin { .. }
-                | Inst::Store { .. } => {}
+                | Inst::Store { .. }
+                | Inst::Item { .. } => {}
                 Inst::Prim { prim, spread, .. } => check_prim(prim, *spread, false)?,
             }
         }

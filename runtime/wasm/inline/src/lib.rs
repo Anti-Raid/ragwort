@@ -2013,6 +2013,12 @@ impl FastPaths {
         code.i64_load(self.memarg(WASM_CLOSURE.items_offset() + 8 * index));
     }
 
+    /// Pushes item `index` of the vector `value`. The caller knows that `value` is a vector with more items than `index`.
+    pub fn packed_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32) {
+        self.header(code, value);
+        code.i64_load(self.memarg(VECTOR.items_offset() + 8 * index));
+    }
+
     /// Stores `new` as variable `index` of the module `value`, as [`FastPaths::module_item`] reads it, and applies the write
     /// barrier. Overwrites the scratch local. `shared` is that of [`FastPaths::write_barrier`].
     pub fn store_module_item(&self, code: &mut InstructionSink<'_>, value: u32, index: u32, new: u32, shared: Option<u32>) {

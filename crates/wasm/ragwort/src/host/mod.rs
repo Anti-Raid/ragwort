@@ -62,6 +62,9 @@ mod linking;
 #[path = "tests/loading.rs"]
 mod loading;
 #[cfg(test)]
+#[path = "tests/packed.rs"]
+mod packed;
+#[cfg(test)]
 #[path = "tests/printing.rs"]
 mod printing;
 #[cfg(test)]

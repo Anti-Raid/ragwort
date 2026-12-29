@@ -232,7 +232,7 @@ Good to know:
 - Top-level code without a loop runs only once and is never compiled.
 - Functions are compiled in groups that depend only on the source, never on what a tenant runs. Tenants that run the same script therefore get the same Wasm bytes, and a cache of compiled modules helps all of them.
 - Compiling uses fuel. If `gch_hot_code` runs out of it, nothing is lost: give the runtime more fuel and call it again. It starts over, so give it enough for the whole compile.
-- A function that is too large to compile, or for which there is no memory, stays in bytecode.
+- A function that is too large to compile, whose compiled code would be very large for its size, or for which there is no memory, stays in bytecode.
 
 ---
 

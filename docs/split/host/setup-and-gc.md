@@ -147,6 +147,7 @@ Ragwort has a built-in, deterministic execution meter called **work** so untrust
 - Both compiled Scheme code and runtime operations spend from this **same counter**:
   - Compiled code charges `work_per_fuel` (**1,024** work units) per function entry or loop iteration.
   - Runtime operations whose cost depends on input size (such as `gch_vector`, `gch_table_keys`, `gch_string_from_scratch`, `gch_grow_roots`, `gch_print`, `gch_load_module`, and intrinsics like `equal?`) deduct work proportional to the size of the work.
+  - Loading a script and `gch_hot_code` also charge **256** work units for each byte of Wasm that they generate, since your host has to turn it into machine code.
   - Emergency retry collections also charge for the bytes they trace.
   - Host functions can deduct work directly from the `u64` at `gc_work_addr()` (the Rust host charges 1 unit per host call so infinite loops of host calls still run out of budget).
 - When a runtime export runs out of work, it leaves the counter at `0` and fails with `ERR_OUT_OF_WORK`.

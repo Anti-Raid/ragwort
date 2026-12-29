@@ -62,6 +62,10 @@ pub struct LinkedForm {
 /// writes takes, such as a function type of eight parameters or an `init<k>` export.
 const HELD_PER_ITEM: usize = 32;
 
+/// The units of compile work that each byte of code costs. It pays for the machine code that the host makes of it, which takes much longer than the rest of
+/// the compile and is not measured there.
+const BYTE_WORK: u64 = 256;
+
 /// How many of each kind of item the forms before a form took. A form's own items come after them.
 #[derive(Clone, Copy, Default)]
 struct Taken {
@@ -552,6 +556,9 @@ impl Builder {
             region_params.push(helper.params());
             bodies.push(helper.function(convention));
         }
+
+        let written: usize = bodies.iter().map(Function::byte_len).sum();
+        mc.spend_work((written as u64).saturating_mul(BYTE_WORK))?;
 
         if new_setup {
             declared.push(INIT_TYPE);

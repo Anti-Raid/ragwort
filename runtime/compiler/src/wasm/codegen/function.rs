@@ -1169,6 +1169,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 self.convention.paths.closure_item(code, self.local(self.function.this), *upvalue);
                 code.local_set(into);
             }
+            Inst::Item { dst, vector, index } => {
+                let into = self.local(*dst);
+                self.convention.paths.packed_item(code, self.local(*vector), *index);
+                code.local_set(into);
+            }
             Inst::Caught { .. } => {}
             Inst::Pin { dst, src } => {
                 code.local_get(self.local(*src)).local_set(self.local(*dst));

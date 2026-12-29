@@ -761,7 +761,7 @@ pub(super) fn inst_uses(inst: &Inst<'_, '_>, this: Val, out: &mut Vec<Val>) {
             }
         }
         Inst::Caught { winders, .. } => out.extend(winders.iter().copied()),
-        Inst::Pin { src, .. } => out.push(*src),
+        Inst::Pin { src, .. } | Inst::Item { vector: src, .. } => out.push(*src),
         Inst::Store { operands } => out.extend(operands.iter().copied()),
     }
 }

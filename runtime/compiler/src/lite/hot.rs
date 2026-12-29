@@ -23,6 +23,11 @@ use crate::wasm::codegen;
 /// The units of compile work that an operation or a constant costs here.
 const ITEM_WORK: u64 = 8;
 
+/// The most bytes of compiled code that a form may have for each of its operations, and besides them. Ordinary functions have 100 to 500 for each. More means that
+/// the code saves many variables at each call, which bytecode does not do, so such functions stay bytecode.
+const OP_BYTES: usize = 1 << 10;
+const FORM_BYTES: usize = 128 << 10;
+
 /// A form of a module of compiled code, made from bytecode functions of one module of the program.
 pub struct HotForm<'gc> {
     /// The form's program value. Its body does nothing.
@@ -41,7 +46,7 @@ pub struct HotFunction<'gc> {
 
 impl<'gc> HotForm<'gc> {
     /// Compiles `functions`, which belong to one module, and the functions inside them as the next form of `open`. No function of the list may be inside
-    /// another one.
+    /// another one. Fails with [`CompileError::TooLarge`] if the code is out of proportion to the bytecode, and `open` cannot be used any more.
     pub(crate) fn compile(
         mc: &Mutation<'gc>,
         pipeline: Pipeline<'_>,
@@ -60,8 +65,14 @@ impl<'gc> HotForm<'gc> {
         program.check();
         Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
         pipeline.optimize_l5(&mut program);
+        program.pack(mc, &trees)?;
         let body = program.functions.len() as u32 - 1;
+        let before = open.builder.code_bytes();
         let (program, handovers) = codegen::add_form(mc, &program, &stored.origins, hosts, open)?;
+        let ops: usize = sources.iter().map(|source| source.body.ops.len()).sum();
+        if open.builder.code_bytes() - before > ops * OP_BYTES + FORM_BYTES {
+            return Err(CompileError::TooLarge);
+        }
         let mut functions = Vec::with_capacity(stored.codes.len());
         let mut rest = handovers.as_slice();
         // The functions of the form are in the opposite order, and those of the later clauses of one come right before its first clause.

@@ -158,6 +158,7 @@ impl<'a, 'gc> Function<'a, 'gc> {
                     Inst::Caught { dst, winders: Some(winders) } => writeln!(formatter, "  {dst} = caught {winders}")?,
                     Inst::Caught { dst, winders: None } => writeln!(formatter, "  {dst} = caught")?,
                     Inst::Pin { dst, src } => writeln!(formatter, "  {dst} = pin {src}")?,
+                    Inst::Item { dst, vector, index } => writeln!(formatter, "  {dst} = item {vector} {index}")?,
                     Inst::Store { operands: [home, value] } => writeln!(formatter, "  store {home} {value}")?,
                     Inst::Closures { dsts, codes } => {
                         write!(formatter, "  {} = closures", Vals(dsts))?;

@@ -85,6 +85,8 @@ Because a non-moving GC can run during any allocating runtime call — and the G
 
 *(Constants never need spilling: immediates aren't heap objects, and heap constants are already rooted in the program vector.)*
 
+A call that can switch or capture saves every live value too, in its continuation record, and its resume function reloads them. So the code of a function would grow with its calls *times* its live values. Where a function holds more than **32** values, the compiler therefore moves up to 16 of them at a time into a **hidden vector** (`passes/l5/pack.rs`) and reads them from it where they are used, so only the vector is live at the calls between. These vectors are never changed after they are made, so a continuation that is entered again still finds the right values. They keep all of their values alive for as long as one of them is needed.
+
 **Where spills happen (only on paths that can actually collect):**
 - `gci_<name>` (and spread intrinsics `gcc_stack_spread` + `gci_<name>`): live values go right below the arguments with one combined space check.
 - Slow paths of inline allocations (`gc_cons`, `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector`, `gci_make-typed-table`) and inline table ops (`gc_table_get_hinted`, `gc_table_set_hinted`). Fast paths spill nothing.

@@ -1995,10 +1995,10 @@ fn branches<'gc>(depth: i64) -> Core<'gc> {
 fn the_code_generator_charges_compile_work_and_stops_at_the_allowance() {
     let arena = Arena::new(1 << 27, 0);
     arena.mutate(|mc| {
-        // A small program spends little, so the allowances that hosts give are far from its cost.
+        // A small program spends little, so the allowances that hosts give are far from its cost. Most of it is for the bytes of its code.
         let (small, spent) = codegen_under(mc, &sum_to(q(10)), None);
         small.expect("a small program compiles");
-        assert!(spent > 0 && spent < 200_000, "a small program spent {spent} units");
+        assert!(spent > 0 && spent < 1_500_000, "a small program spent {spent} units");
         let (within, _) = codegen_under(mc, &sum_to(q(10)), Some(10_000_000 * ragwort_common_core::equal::PER_FUEL));
         within.expect("a small program compiles within a host's allowance");
 

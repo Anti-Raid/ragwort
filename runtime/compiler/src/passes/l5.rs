@@ -36,6 +36,7 @@ use ragwort_common_intrinsics::Intrinsic;
 
 mod flow;
 mod lower;
+mod pack;
 mod print;
 mod ssa;
 mod verify;
@@ -155,6 +156,8 @@ pub enum Inst<'a, 'gc> {
     Pin { dst: Val, src: Val },
     /// Writes the value `operands[1]` to the home `operands[0]`. It defines no value.
     Store { operands: [Val; 2] },
+    /// Reads item `index` of `vector`, which the compiler made and no program sees. See [`Program::pack`].
+    Item { dst: Val, vector: Val, index: u32 },
 }
 
 /// The specification for instantiating a closure: the index of its underlying [`Function`] in the
@@ -209,7 +212,7 @@ pub enum Keys<'a, 'gc> {
 impl Inst<'_, '_> {
     pub fn defs(&self) -> &[Val] {
         match self {
-            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } => std::slice::from_ref(dst),
+            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } | Inst::Item { dst, .. } => std::slice::from_ref(dst),
             Inst::Closures { dsts, .. } | Inst::Take { dsts, .. } => dsts,
             Inst::Store { .. } => &[],
         }
@@ -217,7 +220,7 @@ impl Inst<'_, '_> {
 
     pub fn defs_mut(&mut self) -> &mut [Val] {
         match self {
-            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } => std::slice::from_mut(dst),
+            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } | Inst::Item { dst, .. } => std::slice::from_mut(dst),
             Inst::Closures { dsts, .. } | Inst::Take { dsts, .. } => dsts,
             Inst::Store { .. } => &mut [],
         }
@@ -234,7 +237,7 @@ impl Inst<'_, '_> {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => {}
             Inst::Caught { winders, .. } => winders.iter().for_each(|&value| visit(value)),
-            Inst::Pin { src, .. } => visit(*src),
+            Inst::Pin { src, .. } | Inst::Item { vector: src, .. } => visit(*src),
             Inst::Store { operands } => operands.iter().for_each(|&value| visit(value)),
             Inst::Prim { args, .. } => args.iter().for_each(|&value| visit(value)),
             Inst::Call { f: callee, args, .. } | Inst::Take { f: callee, args, .. } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
@@ -253,7 +256,7 @@ impl Inst<'_, '_> {
         match self {
             Inst::Const(..) | Inst::Upvalue(..) => {}
             Inst::Caught { winders, .. } => winders.iter_mut().for_each(visit),
-            Inst::Pin { src, .. } => visit(src),
+            Inst::Pin { src, .. } | Inst::Item { vector: src, .. } => visit(src),
             Inst::Store { operands } => operands.iter_mut().for_each(visit),
             Inst::Prim { args, .. } => args.iter_mut().for_each(visit),
             Inst::Call { f: callee, args, .. } | Inst::Take { f: callee, args, .. } => iter::once(callee).chain(args).for_each(visit),
