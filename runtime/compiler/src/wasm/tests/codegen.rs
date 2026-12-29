@@ -16,7 +16,7 @@ use ragwort_common_types::gc::Arena;
 use ragwort_common_types::pair::Pair;
 use ragwort_common_types::string::{Strings, from_str};
 use ragwort_common_types::symbol::Symbol;
-use ragwort_common_types::table::Tables;
+use ragwort_common_types::table::{Shape, Tables};
 use ragwort_wasm_layout::{
     FLONUM_MASK, INDEX_MASK, INDEX_SHIFT, LENGTH_SHIFT, MODULE, ROOTS_BASE, ROOTS_LEN, STATUS_PAUSED, STATUS_RAISED, Support, VECTOR, WASM_CLAUSES,
     WINDOW_BASE, WINDOW_COUNT, WINDOW_DELIMITER, WINDOW_FRAME, WINDOW_MARKS, WINDOW_PAUSE_AT, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
@@ -499,6 +499,8 @@ impl Loaded {
                 self.vector_set(vector, index, item);
             }
             self.call(Which::Runtime, "gch_vector_freeze", &[Val::I64(vector)])
+        } else if Shape::of(value).is_some_and(|shape| shape.is_root(mc)) {
+            self.call(Which::Runtime, "gch_shape_from_scratch", &[Val::I32(0), Val::I32(0)])
         } else {
             panic!("these tests copy no constant of this kind")
         };
@@ -1031,6 +1033,22 @@ fn an_inline_table_read_follows_shape_changes_and_absent_keys() {
 /// Sets key `name` of the table in slot 0.
 fn set_key<'gc>(mc: &Mutation<'gc>, name: &str, value: Core<'gc>) -> Core<'gc> {
     prim(Intrinsic::TableSet, vec![slot(0, false), Core::Quote(symbol(mc, name)), value])
+}
+
+/// The first table of a runtime is one that compiled code allocates. A stress build collects before the second write, which has to find the shape and the
+/// value that only the table refers to.
+#[test]
+fn the_collector_knows_a_table_that_only_compiled_code_has_made() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let writes = vec![(93, set_key(mc, "k0", new_vector())), (94, set_key(mc, "k1", new_vector())), (95, set_key(mc, "k0", q(6)))];
+        let read = prim(Intrinsic::VectorLength, vec![prim(Intrinsic::TableRef, vec![slot(0, false), Core::Quote(symbol(mc, "k1")), q(-1)])]);
+        let core = with_operands(prim(Intrinsic::MakeTable, vec![]), q(0), let_(writes, read));
+        let (_, compiled) = both(mc, &core);
+        let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
+        let (result, _) = loaded.run_root();
+        assert_eq!(loaded.seen(result), Seen::Fixnum(3));
+    });
 }
 
 /// A record and a table past the size of a record take the inline write once the cell of the site is filled.

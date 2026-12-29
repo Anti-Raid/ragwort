@@ -1436,8 +1436,9 @@ fn ring_fuel(depth: i64, rounds: i64) -> u64 {
 
 #[test]
 fn a_switch_costs_the_same_at_any_depth() {
-    let shallow = ring_fuel(1, 20);
-    let deep = ring_fuel(50, 20);
+    // The start of a run does not count, only ten more rounds.
+    let shallow = ring_fuel(1, 20) - ring_fuel(1, 10);
+    let deep = ring_fuel(50, 20) - ring_fuel(50, 10);
     assert_eq!(shallow, deep, "switches at depth 1 and 50 burn the same fuel");
 }
 

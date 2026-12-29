@@ -70,6 +70,19 @@ fn a_comparison_takes_the_branch_that_the_full_tier_takes() {
     assert!(on_both(program).contains("(1 0 1 0 1 1 "));
 }
 
+/// The compiler does not see how many arguments a spread call has, so the runtime checks the number.
+#[test]
+fn a_spread_call_of_an_intrinsic_with_a_wrong_number_of_arguments_raises() {
+    let program = "
+        (define args #f)
+        (define (try call given) (set! args given) (guard (e (#t (error-object-kind e))) (call)))
+        (define (quotient-of) (rg/intr/apply quotient args)) (define (car-of) (rg/intr/apply car args))
+        (define (upcase-of) (rg/intr/apply char-upcase args)) (define (table-of) (rg/intr/apply table args))
+        (list (try quotient-of '(7 2)) (try quotient-of '(7)) (try quotient-of '(7 2 1)) (try quotient-of '()) (try car-of '((1))) (try car-of '((1) (2))) (try car-of '())
+              (try upcase-of '(#\\a)) (try upcase-of '(#\\a #\\b)) (try table-of '(a)) (try quotient-of '(1 2 3 4 5 6 7 8 9 10)))";
+    assert_eq!(on_both(program), "(3 arity arity arity 1 arity arity #\\A arity arity arity)");
+}
+
 #[test]
 fn a_test_of_a_pair_or_the_empty_list_takes_the_right_branch() {
     let program = "
@@ -202,6 +215,178 @@ fn a_site_that_knows_a_grown_table_reads_and_writes_the_right_field() {
         row(0)
     );
     assert_eq!(on_both(program), expected);
+}
+
+/// A site first learns which shape an ordinary table gets when it adds a key. Then it meets tables that must not get that shape, or not in that way.
+#[test]
+fn a_site_that_knows_which_shape_a_new_key_leads_to_adds_it_only_to_tables_of_the_shape_before() {
+    let program = "
+        (define add #f)
+        (set! add (lambda (t v) (table-set! t 'b v)))
+        (define (entries t) (vector->list (table->vector t)))
+        (define (settle) (for-each (lambda (n) (add {'a 1} n) (let ((t {})) (table-set! t 'a 0) (add t n))) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+        (define (grown) (let ((t {})) (table-set! t 'a 1) t))
+        (define (try t) (settle) (let ((what (guard (e (#t (error-object-kind e))) (add t 7) 'added))) (list what (entries t) (table-length t))))
+        (define-table-type kind (a b))
+        (define-table-type open (a (b #:mutable)))
+        (define mapped (grown)) (table-set! mapped 5 6)
+        (define gone (grown)) (table-set! gone 'b 3) (table-delete! gone 'b)
+        (define first-gone (grown)) (table-delete! first-gone 'a)
+        (define other {}) (table-set! other 'z 1)
+        (define locked (grown)) (table-freeze! locked 'a)
+        (define with-meta (grown)) (table-set-meta! with-meta {'who 1})
+        (define strict (table-strict! (grown)))
+        (define results (map try (list (grown) mapped gone first-gone other locked with-meta strict (table-seal! (grown)) (table-freeze! (grown)) (kind 1 2) (open 1 2) {})))
+        (list results
+              (guard (e (#t (error-object-kind e))) (table-set! locked 'a 9))
+              (guard (e (#t (error-object-kind e))) (table-ref strict 'missing))
+              (table-ref (table-meta with-meta) 'who))";
+    let results = "((added (a 1 b 7) 2) (added (a 1 5 6 b 7) 3) (added (a 1 b 7) 2) (added (b 7) 1) (added (z 1 b 7) 2) (added (a 1 b 7) 2) \
+        (added (a 1 b 7) 2) (added (a 1 b 7) 2) (no-field (a 1) 1) (immutable (a 1) 1) (immutable (a 1 b 2) 2) (added (a 1 b 7) 2) (added (b 7) 1))";
+    assert_eq!(on_both(program), format!("({results} immutable no-field 1)"));
+}
+
+/// The first four fields go into an entries array that the site allocates, and later ones into arrays that the runtime makes.
+#[test]
+fn objects_built_field_by_field_keep_every_field_while_others_are_made() {
+    let program = "
+        (define class {'who 'class})
+        (define build #f)
+        (set! build (lambda (n) (let ((t {}))
+            (table-set-meta! t class)
+            (table-set! t 'a (list n)) (table-set! t 'b (vector n)) (table-set! t 'c n) (table-set! t 'd (list n n)) (table-set! t 'e (list 'e n)) (table-set! t 'f n)
+            t)))
+        (define (right? t n)
+            (and (equal? (table-ref t 'a) (list n)) (equal? (table-ref t 'b) (vector n)) (eqv? (table-ref t 'c) n) (equal? (table-ref t 'd) (list n n))
+                 (equal? (table-ref t 'e) (list 'e n)) (eqv? (table-ref t 'f) n) (eqv? (table-length t) 6) (eq? (table-meta t) class)))
+        (define kept (make-vector 50 #f))
+        (define (fill n) (if (< n 3000) (begin (vector-set! kept (modulo n 50) (cons n (build n))) (fill (+ n 1))) #t))
+        (fill 0)
+        (define (check n) (if (< n 50) (and (right? (cdr (vector-ref kept n)) (car (vector-ref kept n))) (check (+ n 1))) #t))
+        (check 0)";
+    assert_eq!(on_both(program), "#t");
+}
+
+/// The tables survive collections before they get a field, a first field or a meta table that nothing else refers to. The site learns each shape from a
+/// table that is garbage right after, so only the old tables keep the shape.
+///
+/// The tables lie apart from their entries and at uneven distances, the values are large, and garbage surrounds the shapes. Otherwise the write barrier of
+/// one store covers for another one nearby, or a live neighbor keeps the memory of a lost object.
+#[test]
+fn old_tables_keep_the_new_objects_that_a_site_gives_them() {
+    let program = "
+        (define (churn n) (if (> n 0) (begin (make-vector 500 n) (churn (- n 1))) #t))
+        (define count 1000)
+        (define (tables make) (let ((all (make-vector count #f))) (let loop ((n 0)) (if (< n count) (begin (vector-set! all n (make n)) (loop (+ n 1))) all))))
+        (define (each all f) (let loop ((n 0)) (if (< n count) (begin (f (vector-ref all n) n) (loop (+ n 1))) #t)))
+        (define (every all right?) (let loop ((n 0)) (if (< n count) (and (right? (vector-ref all n) n) (loop (+ n 1))) #t)))
+        (define (fresh) (let ((t {})) (table-set! t 'a 1) t))
+        (define add #f) (set! add (lambda (t v) (table-set! t 'b v)))
+        (define start #f) (set! start (lambda (t v) (table-set! t 'first v)))
+        (define set #f) (set! set (lambda (t m) (table-set-meta! t m)))
+        (define filled (tables (lambda (n) {})))
+        (define junk #f)
+        (define empty (tables (lambda (n) (set! junk (list n)) {})))
+        (churn 10)
+        (each filled (lambda (t n) (table-set! t 'a 1)))
+        (define plain (tables (lambda (n) (fresh))))
+        (churn 3000)
+        (add (fresh) 0) (start {} 0) (churn 10)
+        (each filled (lambda (t n) (add t (list n 'b))))
+        (each empty (lambda (t n) (start t (make-vector 40 n))))
+        (each plain (lambda (t n) (set t (let ((m {})) (table-set! m 'who (list n 'meta)) m))))
+        (churn 3000)
+        (each (tables (lambda (n) (list n n))) (lambda (item n) (list item)))
+        (list (every filled (lambda (t n) (and (equal? (table-ref t 'b) (list n 'b)) (eqv? (table-ref t 'a) 1) (eqv? (table-length t) 2))))
+              (every empty (lambda (t n) (and (equal? (table-ref t 'first) (make-vector 40 n)) (eqv? (table-length t) 1))))
+              (every plain (lambda (t n) (equal? (table-ref (table-meta t) 'who) (list n 'meta)))))";
+    assert_eq!(on_both(program), "(#t #t #t)");
+}
+
+/// Each round has its own few tables, which are old when they get the field. If one of them got it from the runtime, that write alone would keep the shape
+/// for all of them, so there are many rounds.
+#[test]
+fn a_shape_that_only_old_tables_have_stays() {
+    let program = "
+        (define (churn n) (if (> n 0) (begin (make-vector 500 n) (churn (- n 1))) #t))
+        (define (fresh) (let ((t {})) (table-set! t 'a 1) t))
+        (define add #f) (set! add (lambda (t v) (table-set! t 'b v)))
+        (define (round n)
+          (let ((one (fresh)) (two (fresh)) (three (fresh)))
+            (churn 700)
+            (add (fresh) 0)
+            (churn 1)
+            (add one n) (add two n) (add three n)
+            (churn 700)
+            (let ((others (list {'a 1 'c 2} {'a 1 'd 2} {'a 1 'e 2})))
+              (and (equal? (map (lambda (t) (vector->list (table->vector t))) (list one two three)) (list (list 'a 1 'b n) (list 'a 1 'b n) (list 'a 1 'b n)))
+                   (eqv? (length others) 3)))))
+        (let loop ((n 0)) (if (< n 40) (and (round n) (loop (+ n 1))) #t))";
+    assert_eq!(on_both(program), "#t");
+}
+
+/// The shape that the site knows is garbage after each round, and shapes with other keys take its memory.
+#[test]
+fn a_site_forgets_the_shape_that_a_new_key_led_to_once_it_is_gone() {
+    let program = "
+        (define (churn n) (if (> n 0) (begin (make-vector 500 n) (churn (- n 1))) #t))
+        (define (fresh) (let ((t {})) (table-set! t 'a 1) t))
+        (define add #f) (set! add (lambda (t v) (table-set! t 'b v)))
+        (define (other n) (let ((t (fresh))) (table-set! t (string->symbol (string-append \"other-\" (number->string n))) n) t))
+        (define (round n)
+          (add (fresh) n) (add (fresh) n)
+          (churn 700)
+          (let* ((others (list (other (* n 4)) (other (+ (* n 4) 1)) (other (+ (* n 4) 2)) (other (+ (* n 4) 3)))) (t (fresh)))
+            (add t n)
+            (and (equal? (vector->list (table->vector t)) (list 'a 1 'b n)) (eqv? (length others) 4))))
+        (let loop ((n 0)) (if (< n 40) (and (round n) (loop (+ n 1))) #t))";
+    assert_eq!(on_both(program), "#t");
+}
+
+/// The key is not the last one of the shape that the site knows, and the table has the shape before that one.
+#[test]
+fn a_site_that_overwrites_a_key_adds_no_other_key_to_a_table_that_has_fewer() {
+    let program = "
+        (define write #f) (set! write (lambda (t v) (table-set! t 'a v)))
+        (define (settle) (for-each (lambda (n) (let ((t {})) (table-set! t 'a 0) (table-set! t 'b 0) (write t n))) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)))
+        (define (try t) (settle) (write t 7) (list (table-length t) (vector->list (table->vector t)) (table-has? t 'b)))
+        (list (try (let ((t {})) (table-set! t 'a 0) t)) (try {}) (try (let ((t {})) (table-set! t 'a 0) (table-set! t 'b 1) (table-set! t 'c 2) t)))";
+    assert_eq!(on_both(program), "((1 (a 7) #f) (1 (a 7) #f) (3 (a 7 b 1 c 2) #t))");
+}
+
+#[test]
+fn a_meta_table_is_set_on_every_kind_of_table_that_can_have_one() {
+    let program = "
+        (define set #f)
+        (set! set (lambda (t meta) (table-set-meta! t meta)))
+        (define (try t meta) (guard (e (#t (error-object-kind e))) (set t meta) (let ((now (table-meta t))) (if now (table-ref now 'who) now))))
+        (define-table-type kind (a))
+        (define plain {}) (table-set! plain 'a 1)
+        (define mapped {}) (table-set! mapped 5 6)
+        (define mapped-strict {}) (table-set! mapped-strict 5 6) (table-strict! mapped-strict)
+        (define mapped-frozen {}) (table-set! mapped-frozen 5 6) (table-freeze! mapped-frozen)
+        (define frozen {}) (table-set! frozen 'a 1) (table-freeze! frozen)
+        (define strict {}) (table-set! strict 'a 1) (table-strict! strict)
+        (define locked {}) (table-set! locked 'a 1) (table-freeze! locked 'a)
+        (define all (list plain mapped mapped-strict mapped-frozen frozen strict locked {} {'a 1} (kind 1) 5 '(1)))
+        (define (each meta) (map (lambda (t) (try t meta)) all))
+        (list (each {'who 'record}) (each (let ((m {})) (table-set! m 'who 'table) m)) (each 5) (map (lambda (t) (guard (e (#t 'none)) (table-ref (table-meta t) 'who))) (list plain mapped strict locked)))";
+    let row = |name: &str| format!("({name} {name} {name} immutable immutable {name} {name} {name} {name} immutable wrong-type wrong-type)");
+    let refused = "(wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type wrong-type)";
+    assert_eq!(on_both(program), format!("({} {} {refused} (table table table table))", row("record"), row("table")));
+}
+
+/// `(make-table)` and `{}` make a new table each time they run, which starts without a meta table and takes any key.
+#[test]
+fn empty_tables_are_new_each_time() {
+    let program = "
+        (define make #f) (define literal #f)
+        (set! make (lambda () (make-table)))
+        (set! literal (lambda () {}))
+        (define (use t) (table-set! t 'a 1) (table-set! t 5 2) (table-set! t \"text\" 3) (list (table-length t) (table-ref t 5) (table-ref t \"text\") (table-meta t)))
+        (list (eq? (make) (make)) (eq? (literal) (literal)) (use (make)) (use (literal)) (table-length (make)) (table-length (literal))
+              (table-frozen? (table-freeze! {})) (table-length (table-copy {})) (let ((t (table-seal! {}))) (guard (e (#t (error-object-kind e))) (table-set! t 'a 1))))";
+    assert_eq!(on_both(program), "(#f #f (3 2 3 #f) (3 2 3 #f) 0 0 #t 0 no-field)");
 }
 
 #[test]

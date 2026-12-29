@@ -250,9 +250,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             return made;
         }
 
-        // Rule 7: Lower constant-key table literals to `(make-shaped-table shape val ...)` (see `ragwort_common_types::table::Shape`).
+        // Rule 7: Lower constant-key table literals to `(make-shaped-table shape val ...)` (see `ragwort_common_types::table::Shape`). `(make-table)` is an empty one.
         if rewrites
-            && intrinsic == Intrinsic::MakeTableOf
+            && (intrinsic == Intrinsic::MakeTableOf || intrinsic == Intrinsic::MakeTable && args.is_empty())
             && let Some(shape) = self.shape_of(&args)
         {
             let shape = self.quote(shape);

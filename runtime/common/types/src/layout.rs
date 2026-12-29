@@ -269,6 +269,10 @@ pub const IMMUTABLE_VECTOR: ObjectLayout = ObjectLayout::of::<objects::Immutable
 pub const TABLE: ObjectLayout = ObjectLayout::of::<objects::Table>();
 /// The field of a table that holds the word index of its shape, or 0 if it has none.
 pub const TABLE_SHAPE: usize = objects::Table::SHAPE.index();
+/// The word of the epoch of a table that no moving collection makes stale.
+pub const TABLE_STILL: u64 = crate::table::STILL;
+/// The number of values that the first entries array of a table with a shape has room for.
+pub const TABLE_SHAPED_ROOM: usize = crate::table::SHAPED_ROOM;
 /// The field of a table that holds its meta table, or `#f`.
 pub const TABLE_META: usize = objects::Table::META.index();
 /// The field of a table that holds the word index of its entries array, or 0 before the first entry.

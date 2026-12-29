@@ -170,6 +170,7 @@ impl Operation {
         quote! {
             impl crate::Direct for crate::Operation<#number> {
                 const INTRINSIC: #item = #item::#variant;
+                const ARITY: i64 = #arity;
 
                 #[inline(always)]
                 fn run<'gc, B: crate::IntrinsicBackend>(

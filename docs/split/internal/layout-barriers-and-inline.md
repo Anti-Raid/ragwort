@@ -69,11 +69,12 @@ Otherwise, it calls `gcc_write_barrier(owner, slot_offset, value)`, which sets t
 
 ## 3. Inline Bump-Pointer Allocation
 
-Compiled code (and hosts) can allocate **8 pre-registered object types** directly out of the nursery bump pointer without calling a runtime export:
+Compiled code (and hosts) can allocate **9 pre-registered object types** directly out of the nursery bump pointer without calling a runtime export:
 
 - `Pair`, `Box`, `External`, `WasmWinder`
 - `WasmClosure` with up to `MAX_INLINE_UPVALUES` (**8**) upvalues
-- Mutable `Vector`, `Struct`, or `TableRecord` with up to `MAX_INLINE_ITEMS` (**16**) items
+- Mutable `Vector` or `TableRecord` with up to `MAX_INLINE_ITEMS` (**16**) items
+- `Table` without keys, and the first `TableEntries` of a table with a shape (**4** items)
 
 ### Conditions & Sequence
 
@@ -90,6 +91,7 @@ Allowed only when:
 **Type-specific requirements & fallbacks:**
 - **`Pair`:** Compute header field `pair.length` (`1` if `tail == ()`, `tail.length + 1` if `tail` is a pair with `length != 0`, else `0`). Fallback: `gc_cons`.
 - **`TableRecord`:** `table_record.shape` = shape word index, `table_record.own = 0`, header `table_record.live` = key count, items = values in key order. A table of a type is made the same way: the type is its shape. Fallback: `gch_shaped_table` for hosts, `gci_make-typed-table` for compiled code.
+- **`Table`:** `{}` and `(make-table)` make one with `table.shape` = the word index of the root shape, which is a constant of the program, `table.meta = #f`, `table.epoch = u64::MAX` and every other field `0`. Fallback: `gci_make-typed-table`.
 - **`External`:** Also set its bit in `external_marks` if `kind & external.indexed != 0`. Fallback: `gch_make_external`.
 - Other fallbacks: `gc_make_box`, `gcc_make_winder`, `gcc_make_closure`, `gci_vector` (or `gch_vector` for hosts).
 
@@ -133,13 +135,21 @@ Because hint cells live outside the arena, the GC does not trace them. Instead, 
 
 Constant-key `table-set!` sites also get a hint cell, populated **only** by `gc_table_set_hinted(cell)` (which pops `(table, key, value)` from the stack and updates the cell only after a successful write).
 
-**Inline write check (in-place update of an existing key in a shaped table):**
+**Inline write check:**
 1. Steps 1–3 of the inline read pass, and `shape != 0`.
-2. `position < item_count`, and the existing slot is **not** `BROKEN` (inserting a new key changes shape/count -> runtime fallback).
+2. `position < item_count`, and the existing slot is **not** `BROKEN` (otherwise the key was deleted -> runtime fallback).
 3. Store the new value and run the [write barrier](#2-inline-gc-write-barrier) against the `TABLE_RECORD` or `TABLE_ENTRIES` owner.
 4. If the cell knows this key for another shape, search the index inline, as in step 7 of the read. Only an existing key is written this way.
 
-Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. A shape with read-only keys is a shape of its own too (`table_shape.locked` has bit `n` set for the key at position `n`), and the runtime never fills a write cell for such a key. Inserting a new key leaves the cell unchanged, and existing cells for another shape are only overwritten occasionally to avoid thrashing.
+**Adding a key inline:** a write that added its key fills the cell with the shape that the table has *after* it. So if step 1 fails only because the shapes differ, compiled code checks whether the table gets the cell's shape by this write:
+1. The cell is of the current epoch, and the table is a `TABLE` with a shape (or the `own` table of a `TABLE_RECORD`).
+2. `cell.shape.parent` is the table's shape, and `position + 1 == cell.shape.count`, so the key is the last one of the cell's shape.
+3. The cell's shape has no rules: its fields `thawed` and `plain` and its header field `props` are `0`. So the table is not frozen, sealed, strict or of a type either.
+4. `TABLE_PAIRS` has room at `position`. If the table has no `TABLE_PAIRS` yet, allocate 4 items inline.
+
+Then it stores the value at `position`, the cell's shape in `table.shape`, and `table.live + 1`, with a write barrier for each stored reference. Anything else goes to the runtime, such as the fifth key, which needs a larger array.
+
+Frozen tables use a distinct frozen shape twin, so a write cell never matches a frozen table. A shape with read-only keys is a shape of its own too (`table_shape.locked` has bit `n` set for the key at position `n`), and the runtime never fills a write cell for such a key. Existing cells for another shape are only overwritten occasionally to avoid thrashing.
 
 **Dots:** `v.x` is `(table-ref v 'x)`, and `(set! v.x new)` is `(table-set! v 'x new)`, so both use these cells.
 
@@ -178,6 +188,8 @@ For non-constant fixnum, string, or symbol keys, compiled code performs `table-r
 - from a `TABLE_RECORD` with `shape == 0`: field `meta` of the table in `own`, or `#f` if `own == 0`.
 
 `table-meta-ref` is a library procedure that reads the key from that table with `table-ref`, so a constant key has a hint cell there.
+
+`table-set-meta!` stores the meta table, or `#f`, in field `meta` of a `TABLE` and runs the write barrier. It goes to the runtime for a `TABLE_RECORD`, for a table or shape with `props != 0`, for a frozen shape, and if the new meta table is not a table.
 
 ---
 

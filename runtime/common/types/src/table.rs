@@ -120,9 +120,9 @@ pub(crate) const TYPED: u32 = 1 << 4;
 /// Property of a type: it is an enum, whose tables are those of its variants. A variant is a type with the enum as its parent.
 const ENUM: u32 = 1 << 5;
 /// Minimum value-array capacity for a shaped table.
-const SHAPED_ROOM: usize = 4;
+pub(crate) const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
-const STILL: u64 = u64::MAX;
+pub(crate) const STILL: u64 = u64::MAX;
 /// Sentinel `epoch` for a table whose index a failed rebuild left part built (always stale, so the next access reindexes).
 pub(crate) const UNLINKED: u64 = u64::MAX - 1;
 /// Mask for the low 32 bits of an index slot (`entry_index + 1`).
@@ -417,6 +417,11 @@ impl<'gc> Shape<'gc> {
             Some(variant) => Value::fixnum(i64::from(variant)).unwrap_or(Value::FALSE),
             None => Value::FALSE,
         }
+    }
+
+    /// Returns whether this is the shape that the first key of a table is added to: it has no keys, no rules and no meta table.
+    pub fn is_root(self, mc: &Mutation<'gc>) -> bool {
+        self.0.parent(mc).is_none() && self.0.count(mc) == 0 && self.0.props(mc) == 0 && self.0.plain(mc).is_none() && self.0.thawed(mc).is_none()
     }
 
     /// Returns whether a table of this shape can be made from `count` values.
@@ -2316,7 +2321,9 @@ pub struct Tables<'a, 'gc> {
 impl<'a, 'gc> Tables<'a, 'gc> {
     /// Registers the object type of compact shaped tables on `arena`, so that a host can write such tables before Rust makes one.
     pub fn register(arena: &mut Arena) -> Result<(), OutOfMemory> {
-        arena.register::<objects::TableRecord>()
+        arena.register::<objects::TableRecord>()?;
+        arena.register::<objects::Table>()?;
+        arena.register::<objects::TableEntries>()
     }
 
     pub fn new(mc: &'a Mutation<'gc>) -> Self {
@@ -2404,6 +2411,14 @@ impl<'a, 'gc> Tables<'a, 'gc> {
     /// a key absent; excess values are ignored and missing ones remain absent).
     pub fn shaped(&self, shape: Shape<'gc>, values: impl Iterator<Item = Option<Value<'gc>>>) -> Result<Table<'gc>, Error> {
         Ok(Table(Kept::Record(self.record(shape, values)?)))
+    }
+
+    /// Does the same as [`Tables::shaped`], but a table of the root shape is not compact, since it will get keys.
+    pub fn literal(&self, shape: Shape<'gc>, values: impl Iterator<Item = Option<Value<'gc>>>) -> Result<Table<'gc>, Error> {
+        if shape.is_root(self.mc) {
+            return self.make();
+        }
+        self.shaped(shape, values)
     }
 
     fn record(&self, shape: Shape<'gc>, values: impl Iterator<Item = Option<Value<'gc>>>) -> Result<Record<'gc>, Error> {

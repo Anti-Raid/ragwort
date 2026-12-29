@@ -24,7 +24,7 @@ use ragwort_wasm_layout::{
     RECORD_WORDS, SHAPE, SHAPE_COUNT, SHAPE_INDEX, SHAPE_LOCKED, SHAPE_META, SHAPE_PAIRS, SHAPE_PARENT, SHAPE_PLAIN, SHAPE_THAWED, TABLE_STRICT, STARTS_OFFSET,
     SYMBOL, SYMBOL_HASH, TABLE, TABLE_ENTRIES, TABLE_EPOCH, TABLE_HASH_MULTIPLIER, TABLE_HASH_STRING, TABLE_HASH_SYMBOL,
     TABLE_INDEX, TABLE_INDEX_ARRAY, TABLE_INDEX_ENTRY, TABLE_META, TABLE_PAIRS, TABLE_PROBES, TABLE_READS_SEED, TABLE_RECORD, TABLE_RECORD_OWN,
-    TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
+    TABLE_RECORD_SHAPE, TABLE_SHAPE, TABLE_SHAPED_ROOM, TABLE_STILL, TABLE_UNLINKED, TAG_MASK, TYPE_MASK, TYPE_SHIFT, VECTOR, WASM_CASE_CLOSURE, WASM_CLOSURE,
     WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_WINDER, WASM_WINDER_AFTER, WASM_WINDER_BEFORE, WASM_WINDER_PARENT, WINDOW_END, WINDOW_SP,
     kind_of_constant, kind_of_type_in, kind_types_in,
 };
@@ -374,6 +374,9 @@ pub enum Helper {
     TableLength,
     /// Returns the meta table of a table, or `#f` if it has none. It returns `Value::BROKEN` for any other value.
     TableMeta,
+    /// Sets the meta table of a table that is not compact. Its parameters are the table and the meta table, or `#f`. It returns `Value::VOID`, or
+    /// `Value::BROKEN` if it wrote nothing.
+    SetTableMeta,
     /// Returns the number of characters of a string, or `Value::BROKEN` for any other value and if they have to be counted.
     StringLength,
     /// Reads a character of a string. Its parameters are the string and a position, an index or a cursor. It returns `Value::BROKEN`
@@ -420,7 +423,7 @@ impl Helper {
             Helper::WriteBarrier | Helper::TableRead => 3,
             Helper::TableWrite => 4,
             Helper::Hinted(_, values) => values,
-            Helper::Float(_) | Helper::TableOfType | Helper::VariantIndex | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
+            Helper::Float(_) | Helper::TableOfType | Helper::VariantIndex | Helper::SetTableMeta | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
             Helper::KeyedRead | Helper::KeyedWrite => 3,
             Helper::TableLength | Helper::TableMeta | Helper::StringLength => 1,
         }
@@ -729,6 +732,7 @@ impl FastPaths {
             Helper::VariantIndex => paths.variant_index(&mut code, wide),
             Helper::TableLength => paths.table_length(&mut code),
             Helper::TableMeta => paths.table_meta(&mut code, wide),
+            Helper::SetTableMeta => paths.set_table_meta(&mut code, wide),
             Helper::StringLength => paths.string_length(&mut code),
             Helper::StringRef => paths.string_ref(&mut code, cell, wide),
             Helper::CursorAfter => paths.cursor_after(&mut code, wide),
@@ -805,8 +809,8 @@ impl FastPaths {
         code.if_(BlockType::Empty).i64_const(TRUE).return_().end();
     }
 
-    /// Emits the body of [`Helper::TableWrite`]. It writes to a compact table or a table with a shape that has the key. A key that is
-    /// absent changes the table's shape or count, so the runtime adds it.
+    /// Emits the body of [`Helper::TableWrite`]. It writes to a compact table or a table with a shape that has the key, and it adds the key to a table that
+    /// gets the shape of the cell by that. The runtime adds any other key.
     fn write_shaped_table(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32) {
         let (table, key) = (0, 1);
         let holder = self.scratch;
@@ -831,7 +835,9 @@ impl FastPaths {
         code.local_set(holder).end();
         code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(wide).i64_eqz().br_if(0);
         self.matches_cell(code, wide, cell);
-        code.i32_eqz().br_if(0);
+        code.i32_eqz().if_(BlockType::Empty);
+        self.add_field(code, cell, search, wide, 1);
+        code.end();
         code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(0);
         self.member_header(code, wide);
         code.local_set(holder);
@@ -1177,6 +1183,107 @@ impl FastPaths {
         code.local_get(self.result).local_set(wide).end();
         self.member_header(code, wide);
         code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_META)));
+    }
+
+    /// Emits the body of [`Helper::SetTableMeta`]. The runtime sets the meta table of a compact table, which is in its shape, and of a table with rules.
+    fn set_table_meta(&self, code: &mut InstructionSink<'_>, wide: u32) {
+        let (table, meta, holder) = (0, 1, self.scratch);
+        code.block(BlockType::Empty);
+        self.is_object(code, table, TABLE);
+        code.i32_eqz().br_if(0);
+        code.local_get(meta).i64_const(FALSE as i64).i64_ne().if_(BlockType::Empty);
+        self.is_object(code, meta, TABLE);
+        self.is_object(code, meta, TABLE_RECORD);
+        code.i32_or().i32_eqz().br_if(1).end();
+        self.header(code, table);
+        code.local_tee(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(wide).i64_eqz().if_(BlockType::Empty);
+        self.has_rules(code, holder);
+        code.br_if(1).else_();
+        self.member_header(code, wide);
+        code.i64_load(self.memarg(SHAPE.field_offset(SHAPE_THAWED))).i64_const(0).i64_ne().br_if(1);
+        self.member_header(code, wide);
+        code.local_set(holder);
+        self.has_rules(code, holder);
+        code.br_if(1);
+        self.header(code, table);
+        code.local_set(holder).end();
+        code.local_get(holder).local_get(meta).i64_store(self.memarg(TABLE.field_offset(TABLE_META)));
+        self.write_barrier(code, table, Slot::Field(TABLE, TABLE_META), meta, None);
+        code.i64_const(VOID).return_().end().i64_const(BROKEN as i64);
+    }
+
+    /// Pushes 1 if the header at the address in local `holder`, of a table or a shape, has any of the bits for its rules, else 0.
+    fn has_rules(&self, code: &mut InstructionSink<'_>, holder: u32) {
+        code.local_get(holder).i64_load(self.memarg(0)).i64_const((HEADER_BITS_MASK << HEADER_BITS_SHIFT) as i64).i64_and().i64_const(0).i64_ne();
+    }
+
+    /// Adds the key of the cell with the value in local 2, if the cell names the shape that the table gets by that: the shape's parent is the table's shape.
+    /// The header of the table is at `scratch`, and its shape word is in `wide`. It returns `Value::VOID`, or it branches to `slow` with nothing
+    /// changed.
+    fn add_field(&self, code: &mut InstructionSink<'_>, cell: HintCell, search: Search, wide: u32, slow: u32) {
+        let value = 2;
+        let (table, shape, entries) = (search.values, search.keys, search.mask);
+        let (shape_index, entries_index, owner, stored) = (search.first, search.word, search.tag, search.count);
+        code.local_get(self.scratch).local_set(table);
+        let at = cell.push(code);
+        code.i64_load(self.memarg(at + HINT_CELL_SHAPE)).local_tee(shape_index).global_get(self.hint_epoch).i64_load(self.memarg(0)).i64_xor();
+        code.i64_const(i64::from(HINT_EPOCH_SHIFT)).i64_shr_u().i64_const(0).i64_ne().br_if(slow);
+        code.local_get(shape_index).i32_wrap_i64().i32_eqz().br_if(slow);
+        self.member_header(code, shape_index);
+        code.local_tee(shape).i64_load(self.memarg(SHAPE.field_offset(SHAPE_PARENT))).local_get(wide).i64_ne().br_if(slow);
+        // A frozen shape and one with rules have the parent of the plain shape. So has a table type, which has a rule.
+        code.local_get(shape).i64_load(self.memarg(SHAPE.field_offset(SHAPE_THAWED)));
+        code.local_get(shape).i64_load(self.memarg(SHAPE.field_offset(SHAPE_PLAIN))).i64_or().i64_const(0).i64_ne().br_if(slow);
+        self.has_rules(code, shape);
+        code.br_if(slow);
+        // The key is the last one of the shape.
+        self.cell_position(code, cell);
+        code.i32_const(1).i32_add().i64_extend_i32_u().local_get(shape).i64_load(self.memarg(SHAPE.field_offset(SHAPE_COUNT))).i64_ne().br_if(slow);
+
+        code.local_get(table).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(entries_index).i64_eqz().if_(BlockType::Empty);
+        self.first_entries(code, search, slow + 1);
+        code.end();
+        self.member_header(code, entries_index);
+        code.local_tee(entries);
+        Self::item_count(code, self.memarg(0));
+        self.cell_position(code, cell);
+        code.i32_le_u().br_if(slow);
+        code.local_get(entries);
+        self.cell_position(code, cell);
+        code.i32_const(3).i32_shl().i32_add().local_get(value).i64_store(self.memarg(TABLE_ENTRIES.items_offset()));
+        self.cell_position(code, cell);
+        code.i32_const(1 + TABLE_ENTRIES.fields as i32).i32_add().i64_extend_i32_u().local_set(stored);
+        self.entries_reference(code, entries_index, owner);
+        self.write_barrier(code, owner, Slot::Offset(stored), value, None);
+
+        code.local_get(table).local_get(shape_index).i64_const(i64::from(u32::MAX)).i64_and().i64_store(self.memarg(TABLE.field_offset(TABLE_SHAPE)));
+        code.local_get(table).local_get(table).i64_load(self.memarg(0)).i64_const(1 << LENGTH_SHIFT).i64_add().i64_store(self.memarg(0));
+        self.table_reference(code, table, owner);
+        code.local_get(shape_index).i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(SHAPE.reference_bits() as i64).i64_or().local_set(stored);
+        self.write_barrier(code, owner, Slot::Field(TABLE, TABLE_SHAPE), stored, None);
+        code.i64_const(VOID).return_();
+    }
+
+    /// Allocates the entries array of the table whose header is at `search.values`, which has none, and sets `search.word` to its word index. It branches
+    /// to `slow` with nothing changed if there is no room.
+    fn first_entries(&self, code: &mut InstructionSink<'_>, search: Search, slow: u32) {
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.bump(code, TABLE_ENTRIES, TABLE_SHAPED_ROOM as u32);
+        code.local_set(search.count);
+        for item in 0..TABLE_SHAPED_ROOM as u32 {
+            code.local_get(self.scratch).i64_const(BROKEN as i64).i64_store(self.memarg(TABLE_ENTRIES.items_offset() + item * 8));
+        }
+        code.br(1).end().br(slow + 1).end();
+        code.local_get(search.values).local_get(search.count).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u().local_tee(search.word);
+        code.i64_store(self.memarg(TABLE.field_offset(TABLE_PAIRS)));
+        self.table_reference(code, search.values, search.tag);
+        self.write_barrier(code, search.tag, Slot::Field(TABLE, TABLE_PAIRS), search.count, None);
+    }
+
+    /// Sets the local `into` to a reference to the table whose header is at the address in local `header`.
+    fn table_reference(&self, code: &mut InstructionSink<'_>, header: u32, into: u32) {
+        code.local_get(header).global_get(self.heap_base).i32_sub().i32_const(3).i32_shr_u().i64_extend_i32_u();
+        code.i64_const(i64::from(INDEX_SHIFT)).i64_shl().i64_const(TABLE.reference_bits() as i64).i64_or().local_set(into);
     }
 
     /// Emits the body of [`Helper::Same`].
@@ -1890,6 +1997,26 @@ impl FastPaths {
         self.fill_items(code, TABLE_RECORD, values);
         code.local_set(self.result).br(1).end();
         self.intrinsic_call(code, function, args, kept, shared);
+        code.local_set(self.result).end().local_get(self.result);
+    }
+
+    /// Allocates a table without keys whose shape is the root shape, which is in local `shape`. The caller has checked that. The rest is as in
+    /// [`FastPaths::make_shaped_table`].
+    pub fn make_empty_table(&self, code: &mut InstructionSink<'_>, function: u32, shape: u32, kept: &[u32], shared: Option<u32>) {
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.bump(code, TABLE, 0);
+        for field in 0..TABLE.fields as usize {
+            code.local_get(self.scratch);
+            match field {
+                TABLE_SHAPE => code.local_get(shape).i64_const(i64::from(INDEX_SHIFT)).i64_shr_u(),
+                TABLE_META => code.i64_const(FALSE as i64),
+                TABLE_EPOCH => code.i64_const(TABLE_STILL as i64),
+                _ => code.i64_const(0),
+            };
+            code.i64_store(self.memarg(TABLE.field_offset(field)));
+        }
+        code.local_set(self.result).br(1).end();
+        self.intrinsic_call(code, function, &[shape], kept, shared);
         code.local_set(self.result).end().local_get(self.result);
     }
 

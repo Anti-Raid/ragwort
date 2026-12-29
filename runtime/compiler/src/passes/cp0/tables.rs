@@ -5,7 +5,7 @@ use super::*;
 impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// Returns a cached [`Shape`] for a `table` literal's alternating key/value `args`, or `None` if any key is non-constant, duplicated, or identity-hashed.
     pub(super) fn shape_of(&mut self, args: &[Id<'d>]) -> Option<Value<'gc>> {
-        if args.is_empty() || !args.len().is_multiple_of(2) {
+        if !args.len().is_multiple_of(2) {
             return None;
         }
         let mut keys = Vec::with_capacity(args.len() / 2);

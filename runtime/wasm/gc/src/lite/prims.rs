@@ -114,10 +114,7 @@ impl<'gc> Machine<'_, 'gc> {
         let intrinsic = Intrinsic::from_u16(number).ok_or(Stop::malformed())?;
         let slots = &self.slots[at..];
         let value = if count <= ON_STACK {
-            let mut args = [Value::NULL; ON_STACK];
-            for (arg, slot) in args.iter_mut().zip(&slots[..count]) {
-                *arg = Value::from_bits(slot.get());
-            }
+            let args = crate::Runtime::few(&slots[..count]);
             match self.direct(intrinsic, &args[..count]) {
                 Some(value) => value,
                 None => self.intrinsic(intrinsic, &args[..count])?,

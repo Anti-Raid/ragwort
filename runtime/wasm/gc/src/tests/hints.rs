@@ -48,17 +48,17 @@ fn set_hinted(table: u64, key: u64, value: u64, cell: u32) -> u64 {
 }
 
 #[test]
-fn a_hinted_write_fills_its_cell_once_the_key_is_there() {
+fn a_hinted_write_fills_its_cell_with_the_shape_that_has_the_key() {
     assert_eq!(gch_init(2 << 20, 4, 1), OK);
     let cells = gc_hint_cells(1);
     let x = sym("x");
     let table = gch_make_table();
     let depth = crate::coroutines::depth();
-    // The first write adds the key, which gives the table another shape.
+    // The first write adds the key, which gives the table another shape. The cell names that one.
     assert_eq!(set_hinted(table, x, fix(1), cells), Value::VOID.to_bits());
-    assert_eq!(cell_words(cells), Some([0, 0, 0]));
-    assert_eq!(set_hinted(table, x, fix(2), cells), Value::VOID.to_bits());
     let filled = cell_words(cells).expect("a cell");
+    assert_eq!(set_hinted(table, x, fix(2), cells), Value::VOID.to_bits());
+    assert_eq!(cell_words(cells), Some(filled));
     assert_eq!((filled[0], filled[1] >> HINT_EPOCH_SHIFT, filled[2]), (x, epoch(), 0));
     assert_ne!(filled[1] as u32, 0, "the cell names the shape");
     assert_eq!(gch_table_get(table, x), fix(2));
@@ -92,9 +92,9 @@ fn the_cell_of_a_write_follows_the_site_to_another_shape() {
         assert_eq!(set_hinted(added, x, fix(turn), cells), Value::VOID.to_bits());
         assert_eq!(gch_table_get(added, x), fix(turn));
     }
-    assert_eq!(cell_words(cells).expect("a cell")[1], 0, "adding a key filled the cell");
-    let mut last = 0;
-    for table in [one, other, one] {
+    let mut last = cell_words(cells).expect("a cell")[1];
+    assert_ne!(last, 0, "adding a key left the cell empty");
+    for table in [other, one, other] {
         let mut turn = 0;
         while cell_words(cells).expect("a cell")[1] == last {
             turn += 1;

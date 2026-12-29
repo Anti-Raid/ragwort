@@ -1581,7 +1581,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             && Shape::of(*shape).is_some_and(|shape| shape.takes(self.mc, args.len() - 1))
         {
             let shared = if locals.len() <= MAX_INLINE_ITEMS + 1 { self.shared_call(intrinsic, locals.len()) } else { None };
-            self.convention.paths.make_shaped_table(code, self.import(intrinsic), &locals, &self.keep, shared);
+            if Shape::of(*shape).is_some_and(|shape| shape.is_root(self.mc)) {
+                self.convention.paths.make_empty_table(code, self.import(intrinsic), locals[0], &self.keep, shared);
+            } else {
+                self.convention.paths.make_shaped_table(code, self.import(intrinsic), &locals, &self.keep, shared);
+            }
             code.local_set(into);
             self.raise_on_error(code, into);
             return;
@@ -1626,6 +1630,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 Intrinsic::StringCursorAfter => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::CursorAfter, &locals, into),
                 Intrinsic::StringCursorEq => return self.cursor_eq(code, intrinsic, first, second, into),
                 Intrinsic::Equal | Intrinsic::Eqv => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::Same, &locals, into),
+                Intrinsic::SetTableMeta => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::SetTableMeta, &locals, into),
                 Intrinsic::StringEq => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::SameString, &locals, into),
                 Intrinsic::Cons => {
                     self.convention.paths.cons(code, first, second, &self.keep, self.helper(Helper::kept(Import::Cons, self.keep.len())));

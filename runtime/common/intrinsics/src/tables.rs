@@ -50,7 +50,7 @@ impl TablesArea {
                     return Err(Fault::Arity);
                 }
                 fuel.spend_work(mc, count as u64)?;
-                let table = Tables::new(mc).shaped(shape, (1..count).map(|position| Some(operands.get(position))))?;
+                let table = Tables::new(mc).literal(shape, (1..count).map(|position| Some(operands.get(position))))?;
                 fuel.made(mc, table.value(mc))
             }
             Intrinsic::TableRef | Intrinsic::TableSet | Intrinsic::TableHas => {

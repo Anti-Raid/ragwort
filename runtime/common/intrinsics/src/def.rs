@@ -68,6 +68,9 @@ pub trait Direct {
     /// The intrinsic that a failure blames.
     const INTRINSIC: Intrinsic;
 
+    /// The arity of the intrinsic, as [`Def::arity`] has it. A caller checks it without reading the table of declarations.
+    const ARITY: i64;
+
     /// Runs the intrinsic on `args`. It checks their number, and it fails as [`EntryFn`] says.
     fn run<'gc, B: IntrinsicBackend>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc>;
 }
@@ -229,10 +232,16 @@ impl Def {
     /// Returns whether the operation takes `count` arguments.
     #[inline]
     pub fn takes(&self, count: usize) -> bool {
-        if self.arity == Shape::EVEN {
+        Def::arity_takes(self.arity, count)
+    }
+
+    /// Returns whether an operation of `arity` takes `count` arguments.
+    #[inline]
+    pub fn arity_takes(arity: i64, count: usize) -> bool {
+        if arity == Shape::EVEN {
             return count.is_multiple_of(2);
         }
-        Modules::takes(self.arity, count)
+        Modules::takes(arity, count)
     }
 
     /// Returns the numbers of arguments the operation takes.

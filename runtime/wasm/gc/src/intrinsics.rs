@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use ragwort_common_types::gc::{Mutation, ScratchVec, Value};
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_core::{Fault, Fuel};
-use ragwort_common_intrinsics::{Direct, Intrinsic, IntrinsicBackend, Operation};
+use ragwort_common_intrinsics::{Def, Direct, EntryFn, Intrinsic, IntrinsicBackend, Operation};
 
 /// Wasm runtime backend for [`IntrinsicBackend`].
 pub struct WasmBackend;
@@ -20,7 +20,7 @@ impl IntrinsicBackend for WasmBackend {
         Some(ragwort_common_types::layout::ObjectLayout::of::<crate::WasmContinuation>().number);
 }
 
-use crate::{ERR_NEEDS_COLLECTION, ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, ErrorCode, OK, Runtime, SMALL, note_allocated, room, set_last_error, with_arena_mut};
+use crate::{ERR_OUT_OF_BOUNDS, ERROR_SENTINEL, ErrorCode, OK, Runtime, SMALL, note_allocated, room, set_last_error, with_arena_mut};
 
 thread_local! {
     /// The fault of the last [`call`], if it failed with one.
@@ -60,6 +60,16 @@ pub(crate) fn take_origin(fault: Fault) -> Option<(u16, Vec<u64>)> {
 /// The most arguments that a call copies onto the Rust stack. More go into a charged scratch vector.
 const ON_STACK: usize = 8;
 
+/// Why the direct call of an intrinsic did not return a result.
+enum Stopped {
+    /// The intrinsic does not take that many arguments.
+    Arity,
+    /// A collection should run before the call.
+    Room,
+    /// The operation failed with this fault.
+    Fault(Fault),
+}
+
 /// Why an intrinsic call failed.
 enum Failed {
     /// A status of the runtime itself, such as a collection that ran out of memory.
@@ -97,25 +107,17 @@ impl Failed {
 pub fn call<O: Direct>(count: u32) -> u64 {
     with_arena_mut(ERROR_SENTINEL, |rt| {
         let count = count as usize;
-        let in_use = rt.stacks.used().unwrap_or(0);
-        if count > in_use {
+        let Some(first) = rt.stacks.used().unwrap_or(0).checked_sub(count) else {
             Failed::Status(ERR_OUT_OF_BOUNDS).report();
             return ERROR_SENTINEL;
-        }
-        let result = rt.run_intrinsic::<O>(count);
-        // The arguments go even when the allowance is spent: popping them is cleanup.
-        rt.stacks.pop(count);
-        rt.pause_if_due();
-        match result {
+        };
+        match rt.call_direct::<O>(first, count) {
             Ok(bits) => {
+                rt.stacks.pop(count);
                 LAST_FAULT.set(None);
-                set_last_error(OK);
                 bits
             }
-            Err(failed) => {
-                failed.report();
-                ERROR_SENTINEL
-            }
+            Err(stopped) => rt.call_again(O::INTRINSIC, O::run::<WasmBackend>, first, count, stopped),
         }
     })
 }
@@ -162,71 +164,120 @@ pub(crate) fn last_fault_value() -> Option<Fault> {
 }
 
 impl Runtime {
-    /// Runs one intrinsic on the top `count` slots below `sp`. See [`call`].
-    fn run_intrinsic<O: Direct>(&mut self, count: usize) -> Result<u64, Failed> {
-        if !O::INTRINSIC.def().takes(count) {
-            return Err(Failed::Fault(Fault::Arity));
+    /// Calls the intrinsic of `O` on the `count` slots from `first` up, the top ones below `sp`. It notes what the operation allocated, and asks
+    /// compiled code to pause if the collector owes work.
+    ///
+    /// An operation never asks for a collection itself. So the call asks first, as for a small allocation.
+    #[inline(always)]
+    fn call_direct<O: Direct>(&self, first: usize, count: usize) -> Result<u64, Stopped> {
+        if !Def::arity_takes(O::ARITY, count) {
+            return Err(Stopped::Arity);
         }
-        // An operation never asks for a collection itself. The call asks first, as for a small allocation. The arguments are
-        // below `sp`, which the collection keeps.
-        let asked = self.arena.mutate(|mc| room(mc, SMALL));
-        let collected = asked == Err(ERR_NEEDS_COLLECTION);
-        if collected {
-            self.collect_for_call().map_err(Failed::Status)?;
+        self.arena.mutate(|mc| {
+            if room(mc, SMALL).is_err() {
+                return Err(Stopped::Room);
+            }
+            let Some(slots) = self.stacks.words(mc).get(first..first + count) else { return Err(Stopped::Fault(Fault::Malformed)) };
+            let before = mc.made();
+            let result = if count <= ON_STACK {
+                Runtime::metered(mc, O::run::<WasmBackend>, &Runtime::few(slots)[..count])
+            } else {
+                Runtime::metered_many(mc, O::run::<WasmBackend>, slots)
+            };
+            self.settle_call(mc, before);
+            result.map_err(Stopped::Fault)
+        })
+    }
+
+    /// Notes what an operation allocated since `before`, and asks compiled code to pause if the collector owes work.
+    #[inline(always)]
+    fn settle_call(&self, mc: &Mutation<'_>, before: usize) {
+        // The operation did not ask before it allocated, so the next call asks for what it took.
+        note_allocated(mc.made().saturating_sub(before));
+        if mc.should_collect() {
+            self.stacks.pause_now();
         }
-        let mut may_retry = !collected;
-        loop {
-            let result = self.call_intrinsic::<O>(count);
+    }
+
+    /// Does what is left of a call of `intrinsic` that `stopped`: collects and calls it once more if that can help, else reports the failure. Pops the
+    /// arguments, also when the allowance is spent: that is cleanup.
+    #[cold]
+    #[inline(never)]
+    fn call_again(&mut self, intrinsic: Intrinsic, entry: EntryFn, first: usize, count: usize, stopped: Stopped) -> u64 {
+        let result = self.retried(entry, first, count, stopped);
+        if let Err(Failed::Fault(fault)) = result
+            && fault != Fault::Arity
+        {
+            self.arena.mutate(|mc| {
+                if let Some(arguments) = self.stacks.words(mc).get(first..first + count) {
+                    note_origin(intrinsic, arguments);
+                }
+            });
+        }
+        self.stacks.pop(count);
+        self.pause_if_due();
+        match result {
+            Ok(bits) => {
+                LAST_FAULT.set(None);
+                set_last_error(OK);
+                bits
+            }
+            Err(failed) => {
+                failed.report();
+                ERROR_SENTINEL
+            }
+        }
+    }
+
+    /// Calls `entry` once more after a collection, if it `stopped` for want of memory.
+    fn retried(&mut self, entry: EntryFn, first: usize, count: usize, stopped: Stopped) -> Result<u64, Failed> {
+        match stopped {
+            Stopped::Arity => return Err(Failed::Fault(Fault::Arity)),
+            // The arguments are below `sp`, which the collection keeps.
+            Stopped::Room => self.collect_for_call().map_err(Failed::Status)?,
             // Only the operation knows how much it allocates, so a collection that would have made the room may not have run.
             // Every operation allocates before it changes anything, or changes the same thing when it runs again.
-            if result == Err(Fault::OutOfMemory) && may_retry && self.collect_for_retry().map_err(Failed::Status)? {
-                forget_failure();
-                may_retry = false;
-                continue;
-            }
-            return result.map_err(Failed::Fault);
-        }
-    }
-
-    /// Calls the intrinsic of `O` on the top `count` slots below `sp`, and notes what it allocated.
-    fn call_intrinsic<O: Direct>(&mut self, count: usize) -> Result<u64, Fault> {
-        let Runtime { arena, stacks, .. } = self;
-        let (result, allocated) = arena.mutate(|mc| {
-            let before = mc.made();
-            let result = match stacks.arguments(mc, count) {
-                Ok((words, first)) => {
-                    let result = Runtime::call_value::<O>(mc, words, first, count);
-                    if result.is_err()
-                        && let Some(arguments) = words.get(first..first + count)
-                    {
-                        note_origin(O::INTRINSIC, arguments);
-                    }
-                    result
+            Stopped::Fault(Fault::OutOfMemory) => {
+                if !self.collect_for_retry().map_err(Failed::Status)? {
+                    return Err(Failed::Fault(Fault::OutOfMemory));
                 }
-                Err(_) => Err(Fault::Malformed),
-            };
-            (result, mc.made().saturating_sub(before))
-        });
-        // The operation did not ask before it allocated, so the next call asks for what it took.
-        note_allocated(allocated);
-        result
+                forget_failure();
+            }
+            Stopped::Fault(fault) => return Err(Failed::Fault(fault)),
+        }
+        self.arena.mutate(|mc| {
+            let slots = self.stacks.words(mc).get(first..first + count).ok_or(Failed::Fault(Fault::Malformed))?;
+            let before = mc.made();
+            let result = Runtime::metered_many(mc, entry, slots);
+            self.settle_call(mc, before);
+            result.map_err(Failed::Fault)
+        })
     }
 
-    /// Calls the intrinsic of `O` on the `count` slots of `words` from `first` up.
-    fn call_value<'gc, O: Direct>(mc: &Mutation<'gc>, words: &[Cell<u64>], first: usize, count: usize) -> Result<u64, Fault> {
-        let slots = words.get(first..first + count).ok_or(Fault::Malformed)?;
-        let mut few = [Value::NULL; ON_STACK];
-        let mut many = ScratchVec::new(mc);
-        let args = if count <= ON_STACK {
-            for (arg, word) in few.iter_mut().zip(slots) {
-                *arg = Value::from_bits(word.get());
-            }
-            &few[..count]
-        } else {
-            Runtime::copy_many(&mut many, slots)?;
-            &many[..]
-        };
-        Runtime::metered::<O>(mc, args)
+    /// Returns the values of the first [`ON_STACK`] of `slots`, and `Value::NULL` for each one that is missing.
+    ///
+    /// A loop over the slots would become `memory.copy`, which engines run outside Wasm when its length is not constant. That costs more than
+    /// most intrinsics.
+    #[inline(always)]
+    pub(crate) fn few<'gc>(slots: &[Cell<u64>]) -> [Value<'gc>; ON_STACK] {
+        [
+            Self::value_or_null(slots, 0),
+            Self::value_or_null(slots, 1),
+            Self::value_or_null(slots, 2),
+            Self::value_or_null(slots, 3),
+            Self::value_or_null(slots, 4),
+            Self::value_or_null(slots, 5),
+            Self::value_or_null(slots, 6),
+            Self::value_or_null(slots, 7),
+        ]
+    }
+
+    #[inline(always)]
+    fn value_or_null<'gc>(slots: &[Cell<u64>], index: usize) -> Value<'gc> {
+        match slots.get(index) {
+            Some(slot) => Value::from_bits(slot.get()),
+            None => Value::NULL,
+        }
     }
 
     /// Copies the values of `slots` to `args`, for more than [`ON_STACK`] of them.
@@ -240,20 +291,24 @@ impl Runtime {
         Ok(())
     }
 
-    /// Calls the intrinsic of `O` on `args`, paying from the one allowance that compiled code counts down: whole units of [`PER_FUEL`]
-    /// as fuel, and the rest as work, as in a run of the VM. Work beyond the allowance leaves it at zero.
-    fn metered<'gc, O: Direct>(mc: &Mutation<'gc>, args: &[Value<'gc>]) -> Result<u64, Fault> {
-        let left = mc.work_left();
-        let units = left / PER_FUEL;
+    /// Does the work of [`Runtime::metered`] on the values of `slots`, of any number.
+    #[inline(never)]
+    fn metered_many<'gc>(mc: &Mutation<'gc>, entry: EntryFn, slots: &[Cell<u64>]) -> Result<u64, Fault> {
+        let mut args = ScratchVec::new(mc);
+        Runtime::copy_many(&mut args, slots)?;
+        Runtime::metered(mc, entry, &args)
+    }
+
+    /// Calls `entry` on `args`, paying from the one allowance that compiled code counts down: whole units of [`PER_FUEL`]
+    /// as fuel, and the rest as work, which the operation spends itself. Work beyond the allowance leaves it at zero.
+    #[inline(always)]
+    fn metered<'gc>(mc: &Mutation<'gc>, entry: EntryFn, args: &[Value<'gc>]) -> Result<u64, Fault> {
+        let units = mc.work_left() / PER_FUEL;
         let mut fuel = Fuel { run: units, rest: 0 };
         let mut fault = Fault::WrongType;
-        // The work that the operation counts itself may use the whole allowance. It pays for it below.
-        let outer = mc.begin_work(left);
-        let value = O::run::<WasmBackend>(mc, &mut fuel, &mut fault, args);
-        let worked = mc.end_work(outer);
-        let spent = (units - fuel.left()).saturating_mul(PER_FUEL).saturating_add(worked);
+        let value = entry(mc, &mut fuel, &mut fault, args);
         let failed = value == Value::VALUES;
-        if (failed && fault == Fault::OutOfFuel) || mc.spend_work(spent).is_err() {
+        if (failed && fault == Fault::OutOfFuel) || mc.spend_work((units - fuel.left()).saturating_mul(PER_FUEL)).is_err() {
             // Out of fuel, or more work than is left: the allowance is spent, as at the end of a run of the VM.
             let _spent_all = mc.spend_work(u64::MAX);
         }

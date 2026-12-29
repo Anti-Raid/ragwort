@@ -48,6 +48,10 @@ impl<'gc> Machine<'_, 'gc> {
                 table.set(mc, key, value).ok()?;
                 Value::VOID
             }
+            (Intrinsic::SetTableMeta, &[table, meta]) => {
+                Table::of(table)?.set_meta(mc, Some(Table::of(meta)?)).ok()?;
+                Value::VOID
+            }
             (Intrinsic::MakeVectorOf, items) => {
                 let vector = Vectors::new(mc).make(items.len(), Value::VOID).ok()?;
                 for (index, &item) in items.iter().enumerate() {
@@ -58,7 +62,7 @@ impl<'gc> Machine<'_, 'gc> {
             (Intrinsic::MakeBox, &[value]) => Value::object(mc, objects::Box::new(mc, value).ok()?),
             (Intrinsic::MakeShapedTable, [kind, values @ ..]) => {
                 let shape = Shape::of(*kind).filter(|shape| shape.takes(mc, values.len()))?;
-                Tables::new(mc).shaped(shape, values.iter().map(|value| Some(*value))).ok()?.value(mc)
+                Tables::new(mc).literal(shape, values.iter().map(|value| Some(*value))).ok()?.value(mc)
             }
             _ => return None,
         })

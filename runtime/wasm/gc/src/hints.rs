@@ -263,9 +263,6 @@ pub fn table_get_hinted(table: u64, key: u64, cell: u32) -> u64 {
 
 /// Runs `table-set!` on the top three slots below `sp`, the table, the key and the value, as `gci_table-set!` does, and fills the cell at
 /// byte address `cell` with where the inline write finds the value, when it can. The slow path of `Helper::TableWrite`.
-///
-/// A write that adds the key gives the table another shape, so it does not fill the cell: the next table that comes to the same
-/// place in the program lacks the key too.
 pub fn table_set_hinted(cell: u32) -> u64 {
     run_hinted::<HintedSet>(cell, 3)
 }
@@ -285,13 +282,15 @@ struct HintedSet;
 
 impl Direct for HintedSet {
     const INTRINSIC: Intrinsic = Intrinsic::TableSet;
+    const ARITY: i64 = 3;
 
     fn run<'gc, B: IntrinsicBackend>(mc: &Mutation<'gc>, fuel: &mut Fuel, fault: &mut Fault, args: &[Value<'gc>]) -> Value<'gc> {
         Entry::returned(set_filling(mc, fuel, args), fault)
     }
 }
 
-/// Sets a key of a table, and fills the cell at [`RUNNING`] if the table had the key and has a shape.
+/// Sets a key of a table, and fills the cell at [`RUNNING`] if the table has a shape. If the write added the key, the cell names the shape with the
+/// key, and the inline write knows from its parent which tables get that shape.
 ///
 /// Finding what to fill the cell with costs more than the write. So a cell that names another shape is filled at one write in eight: a
 /// site that meets several shapes keeps one of them for a while.
@@ -303,7 +302,6 @@ fn set_filling<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, args: &[Value<'gc>]) ->
     let cell = RUNNING.get();
     // The write is done, so a failure here only leaves the cell as it was.
     if before.is_some()
-        && table.shape(mc) == before
         && (!cell.is_filled(key.to_bits()) || one_in_eight())
         && let Ok(Some((shape, position))) = table.inline_place(mc, key, found.position)
     {
