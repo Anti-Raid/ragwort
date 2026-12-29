@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x47bb864151338f85",
+  "stamp": "0x430bcfcb15c3469d",
   "objects": {
     "pair": {
       "number": 15,
@@ -232,7 +232,8 @@
         "count": { "offset": 32, "type": "u64" },
         "value": { "offset": 40, "type": "value" },
         "pause_at": { "offset": 48, "type": "u64" },
-        "delimiter": { "offset": 56, "type": "u32" }
+        "delimiter": { "offset": 56, "type": "u32" },
+        "natives": { "offset": 60, "type": "u32" }
       }
     },
     "alloc": {
@@ -353,7 +354,7 @@
   "index_mask": { "type": "u64", "value": 16777215 },
   "length_shift": { "type": "u32", "value": 32 },
   "object_layouts": { "type": "u64", "value": "0x23aff7735f6ec6ff" },
-  "record_layouts": { "type": "u64", "value": "0x37b3ccb4e7916852" },
+  "record_layouts": { "type": "u64", "value": "0xa5d56178cde5501b" },
   "flat_string.chars_bits": { "type": "u32", "value": 28 },
   "flat_string.unused_shift": { "type": "u32", "value": 28 },
   "flat_string.hash_shift": { "type": "u32", "value": 32 },

@@ -19,13 +19,13 @@ use ragwort_wasm_inline::{FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES
 use ragwort_wasm_layout::{
     KINDS,
     ContinuationKind, ERR_NO_FIELD, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
-    ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR, WASM_COROUTINE, WASM_COROUTINE_STATE,
-    WINDOW_BASE, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
+    ObjectLayout, PAIR, PAIR_HEAD, PAIR_TAIL, PARAMS_MAX, PROGRAM_CONSTANTS, PROGRAM_MODULE, VECTOR, WASM_CLOSURE, WASM_CLOSURE_ARITY, WASM_CLOSURE_FUNC, WASM_COROUTINE, WASM_COROUTINE_STATE,
+    WINDOW_BASE, WINDOW_NATIVES, WINDOW_SP, WINDOW_VALUE, WINDOW_WINDERS,
     objects::{WasmContinuation, WasmWinder},
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
-use super::flow::{Flow, Stop, end_uses, inst_uses};
+use super::flow::{Flow, Resume, Stop, end_uses, inst_uses};
 use super::locals::{Locals, NONE};
 use super::{Constants, Extra, HOST_CALL_IMPORT, Helper, Plan, READ_LAST_ERROR, entry_params, is_object};
 use crate::wasm::{Control, Convention, NATIVE_RAISE, Record, Scratch};
@@ -60,6 +60,8 @@ enum Action {
 pub(super) struct Values<'gc> {
     /// The constant that each value holds, for a value that an `Inst::Const` of the function defines.
     constant_of: HashMap<u32, Value<'gc>>,
+    /// The variable of the module that each value was read from, for a value that a load defines.
+    loaded_from: HashMap<u32, u32>,
     /// Which SSA values are read anywhere in the function (for unused non-tail `(values ...)`).
     used: Vec<bool>,
 }
@@ -67,12 +69,16 @@ pub(super) struct Values<'gc> {
 impl<'gc> Values<'gc> {
     pub(super) fn of(function: &Function<'_, 'gc>) -> Values<'gc> {
         let mut constant_of = HashMap::new();
+        let mut loaded_from = HashMap::new();
         let mut used = vec![false; function.values as usize];
         let mut seen = Vec::new();
         for data in function.blocks.iter() {
             for inst in data.insts.iter() {
                 if let Inst::Const(dst, value) = inst {
                     constant_of.insert(dst.0, *value);
+                }
+                if let Inst::Prim { dst, prim: Prim::Slot(SlotOp::Load | SlotOp::LoadChecked, slot), .. } = inst {
+                    loaded_from.insert(dst.0, *slot);
                 }
                 seen.clear();
                 inst_uses(inst, function.this, &mut seen);
@@ -86,7 +92,7 @@ impl<'gc> Values<'gc> {
                 used[value.0 as usize] = true;
             }
         }
-        Values { constant_of, used }
+        Values { constant_of, loaded_from, used }
     }
 }
 
@@ -137,6 +143,9 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     site: Option<u32>,
     /// The first error of making a site entry where no `Result` can carry it out. [`Emitter::region`] returns it.
     failed: Cell<Option<CompileError>>,
+    /// Whether the code emitted so far reads the program vector, and whether it reads the module.
+    reads_program: Cell<bool>,
+    reads_module: Cell<bool>,
 }
 
 /// The functions of a module that an access through a hint cell calls.
@@ -198,6 +207,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             origins,
             site: None,
             failed: Cell::new(None),
+            reads_program: Cell::new(false),
+            reads_module: Cell::new(false),
         })
     }
 
@@ -235,9 +246,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Emits the region's function.
     pub(super) fn region(&mut self) -> Result<wasm_encoder::Function, CompileError> {
-        let mut wasm = wasm_encoder::Function::new(self.locals.clone());
-        let mut code = wasm.instructions();
-        self.load_program(&mut code);
+        // The body is written first: it tells what the region has to load before it.
+        let mut body = wasm_encoder::Function::new([]);
+        let mut code = body.instructions();
         let loops = self.flow.loops[self.head as usize];
         if loops {
             code.loop_(BlockType::Empty);
@@ -285,23 +296,45 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if let Some(error) = self.failed.get() {
             return Err(error);
         }
+        let mut wasm = wasm_encoder::Function::new(self.locals.clone());
+        self.load_program(&mut wasm.instructions());
+        // The first byte of the body is its count of locals, 0.
+        wasm.raw(body.into_raw_body().into_iter().skip(1));
         Ok(wasm)
     }
 
-    /// Loads the program vector from its root slot, the address of its header, and the module from it.
-    fn load_program(&mut self, code: &mut InstructionSink<'_>) {
-        code.global_get(self.plan.roots).i32_load(self.memarg32(0));
-        code.global_get(self.plan.program).i32_add().i64_load(self.memarg64(0)).local_set(self.program);
+    /// Loads what the region's body reads of the program: the address of the program vector's header, and the module.
+    fn load_program(&self, code: &mut InstructionSink<'_>) {
+        if !self.reads_program.get() && !self.reads_module.get() {
+            return;
+        }
+        self.push_program(code);
+        code.local_set(self.program);
         self.convention.paths.object_address(code, self.program);
         code.local_set(self.program_at);
-        self.program_item(code, PROGRAM_MODULE);
-        code.local_set(self.module);
+        if self.reads_module.get() {
+            self.program_item(code, PROGRAM_MODULE);
+            code.local_set(self.module);
+        }
+    }
+
+    /// Pushes the program vector from its root slot.
+    fn push_program(&self, code: &mut InstructionSink<'_>) {
+        code.global_get(self.plan.roots).i32_load(self.memarg32(0));
+        code.global_get(self.plan.program).i32_add().i64_load(self.memarg64(0));
+    }
+
+    /// Returns the local that holds the module.
+    fn module(&self) -> u32 {
+        self.reads_module.set(true);
+        self.module
     }
 
     /// Pushes item `item` of the program vector. The loader makes the vector with every item that the code reads, and the
     /// form's `init` checks its type and length once, so the read is a plain load
     /// (`docs/wasm-abi/compiled-programs-and-loading.md`, section 4.18).
     fn program_item(&self, code: &mut InstructionSink<'_>, item: u32) {
+        self.reads_program.set(true);
         let offset = u64::from(VECTOR.items_offset()) + 8 * u64::from(item);
         code.local_get(self.program_at).i64_load(self.memarg64(offset));
     }
@@ -431,7 +464,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Some(position) => i64::from(PROGRAM_CONSTANTS + position),
             None => -1,
         };
-        code.local_get(self.program).i64_const(item).i64_const(status);
+        self.push_program(code);
+        code.i64_const(item).i64_const(status);
         match caught {
             Some((helper, slot)) => code.i64_const(i64::from(slot)).return_call(helper),
             None => code.return_call(self.plan.raise),
@@ -465,7 +499,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// reads it from the program vector. It reads no last-error word and writes none.
     fn note_site(&self, code: &mut InstructionSink<'_>) {
         let Some(position) = self.site_position() else { return };
-        code.local_get(self.program).i32_const((PROGRAM_CONSTANTS + position) as i32).call(Extra::RaiseSite.index()).drop();
+        self.push_program(code);
+        code.i32_const((PROGRAM_CONSTANTS + position) as i32).call(Extra::RaiseSite.index()).drop();
     }
 
     /// Raises if `local` holds `ERROR_SENTINEL`, saving `last_error` before pushing any guard records (since
@@ -591,7 +626,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let resume = self.plan.resumes[self.index][&next];
         let marked = matches!(inst, Inst::Prim { prim: Prim::Request(Request::WithMark), .. });
         let record = Record { marked, ..Record::call(resume) };
+        let checked = self.call_without_record(code, inst, next, &live)?;
         self.convention.push_record(code, record, &live);
+        if let (true, Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = (checked, inst) {
+            self.call_checked(code, *f, args);
+            return Ok(());
+        }
         // `record` is now on the stack and registered with `gcc_add_guard` if guarded, so subsequent faults/raises land on it.
         let saved_guard = self.current_guard.take();
         let result = match inst {
@@ -608,6 +648,100 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         };
         self.current_guard = saved_guard;
         result
+    }
+
+    /// Emits the part of a call of an unknown procedure that needs no record: if `inst` calls a closure of exactly this arity whose function has a
+    /// native variant, the code runs that variant and goes on at `next`. For any other procedure it only leaves the table slot of a closure of this arity in
+    /// `scratch.record`, or 0, for [`Emitter::call_checked`]. Returns whether it emitted this.
+    ///
+    /// If the callee raises, or returns several values where one is wanted, `status` holds what to raise and `wide` the raised value. The record is written after
+    /// all then, so a guard and a traceback see this call.
+    fn call_without_record(&mut self, code: &mut InstructionSink<'_>, inst: &Inst<'a, 'gc>, next: u32, live: &[u32]) -> Result<bool, CompileError> {
+        let (Inst::Call { f, args, .. } | Inst::Take { f, args, .. }) = inst else { return Ok(false) };
+        let several = match self.flow.nodes[next as usize].resume {
+            Resume::Single { pass_all: true } => None,
+            Resume::Single { pass_all: false } => Some(Fault::ValueCount),
+            Resume::Take { count: 1 } => Some(Fault::Arity),
+            _ => return Ok(false),
+        };
+        if args.len() > PARAMS_MAX as usize || self.plan.known.direct(self.index, *f, args.len()).is_some() {
+            return Ok(false);
+        }
+        if self.values.loaded_from.get(&f.0).is_some_and(|slot| self.plan.framed.contains(slot)) {
+            return Ok(false);
+        }
+        let kept = self.kept(&self.flow.live_in[next as usize], &[])?;
+        let before = std::mem::replace(&mut self.keep, kept);
+        let (procedure, result) = (self.local(*f), self.wide);
+        let (entry, status) = (self.convention.scratch.record, self.status);
+        code.i32_const(0).local_tee(entry).local_set(status);
+        code.block(BlockType::Empty);
+        self.convention.paths.is_object(code, procedure, WASM_CLOSURE);
+        code.i32_eqz().br_if(0);
+        self.convention.paths.object_field(code, procedure, WASM_CLOSURE, WASM_CLOSURE_ARITY);
+        code.i64_const(args.len() as i64).i64_ne().br_if(0);
+        let func = u64::from(WASM_CLOSURE.field_offset(WASM_CLOSURE_FUNC));
+        self.convention.paths.object_address(code, procedure);
+        code.i32_load(self.memarg32(func)).local_tee(entry);
+        code.i32_const(2).i32_shl().global_get(self.convention.paths.window).i32_load(self.memarg32(u64::from(WINDOW_NATIVES))).i32_add();
+        code.i32_load(self.memarg32(0)).local_tee(status);
+        code.i32_eqz().br_if(0);
+        // The callee may collect, and the values that this function still needs are only in its locals.
+        self.convention.paths.keep(code, &self.keep);
+        self.push_arguments(code, *f, args, args.len());
+        code.local_get(status).call_indirect(self.convention.table, self.convention.types.calls[args.len()]);
+        self.release_returned(code, result, false);
+
+        code.local_get(result).i64_const(ERROR_SENTINEL as i64).i64_ne().if_(BlockType::Empty);
+        if several.is_some() {
+            self.convention.is_values(code, result);
+            code.i32_eqz().if_(BlockType::Empty);
+        }
+        code.local_get(result);
+        for &value in live {
+            code.local_get(value);
+        }
+        code.return_call(self.plan.regions[self.index][&next]);
+        if let Some(fault) = several {
+            code.end().i32_const(-(fault.kind() as i32 + 2)).local_set(status);
+        }
+        // Both are read before the record is written, which may grow the segment and clear the last-error word.
+        code.else_();
+        self.convention.paths.last_error(code);
+        code.local_set(status);
+        code.global_get(self.convention.paths.window).i64_load(self.memarg64(u64::from(WINDOW_VALUE))).local_set(result);
+        code.end().end();
+        self.keep = before;
+        Ok(true)
+    }
+
+    /// Raises what a native variant raised, or calls `f` with `args` as a tail call after [`Emitter::call_without_record`] has looked at it: the entry in
+    /// `scratch.record`, or if that is 0, whatever the module's call helper finds.
+    fn call_checked(&self, code: &mut InstructionSink<'_>, f: Val, args: &[Val]) {
+        let entry = self.convention.scratch.record;
+        code.local_get(self.status).if_(BlockType::Empty);
+        self.raise_from_native(code, self.status);
+        code.end();
+        code.local_get(entry).if_(BlockType::Empty);
+        self.push_arguments(code, f, args, args.len());
+        code.local_get(entry).return_call_indirect(self.convention.table, self.convention.types.calls[args.len()]);
+        code.end();
+        match self.helper(Helper::Call(args.len())) {
+            Some(shared) => {
+                self.push_arguments(code, f, args, args.len());
+                code.return_call(shared);
+            }
+            None => self.tail_call(code, f, args),
+        }
+    }
+
+    /// Raises into the top record what a native variant raised: the value in `wide` for the status [`NATIVE_RAISE`], else the fault of the status.
+    fn raise_from_native(&self, code: &mut InstructionSink<'_>, status: u32) {
+        code.local_get(self.wide).local_get(status).i64_extend_i32_s();
+        match self.helper(Helper::RaiseFromNative) {
+            Some(helper) => code.return_call(helper),
+            None => code.unreachable(),
+        };
     }
 
     /// Emits a tail call to procedure `f` with `args`: straight to the entry of a known callee, else through
@@ -1519,18 +1653,18 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let checked = matches!(op, SlotOp::LoadChecked | SlotOp::StoreChecked);
         // The loader checks that the module has a variable for each slot that the code uses, so no access is checked here.
         if checked {
-            self.convention.paths.module_item(code, self.module, self.index_local);
+            self.convention.paths.module_item(code, self.module(), self.index_local);
             code.i64_const(Value::UNDEFINED.to_bits() as i64).i64_eq().if_(BlockType::Empty);
             self.raise_fault(code, Fault::Unbound);
             code.end();
         }
         match op {
             SlotOp::Load | SlotOp::LoadChecked => {
-                self.convention.paths.module_item(code, self.module, self.index_local);
+                self.convention.paths.module_item(code, self.module(), self.index_local);
                 code.local_set(into);
             }
             SlotOp::Store | SlotOp::StoreChecked => {
-                self.convention.paths.store_module_item(code, self.module, self.index_local, self.local(args[0]), self.barrier());
+                self.convention.paths.store_module_item(code, self.module(), self.index_local, self.local(args[0]), self.barrier());
                 code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
             }
         }

@@ -35,7 +35,7 @@ Each compiled form owns one **program vector** stored in its dedicated host root
 | `0` | `program.module` | The **module vector** holding the module's top-level variables (`UNDEFINED` until initialized). Shared across all forms in the same Scheme module. |
 | `1 + i` | `program.constants + i` | Constant `i` from `Compiled.constants`. |
 
-- Each region function reloads the program vector from root slot `r` on entry (so it always finds it even after moving GCs), then reads module variables and constants via plain unchecked memory loads at fixed offsets (safe because `init` validated the vector length once — **a host must never overwrite root slot `r` while the form is live**).
+- Each region function that reads the program vector reloads it from root slot `r` on entry (so it always finds it even after moving GCs), then reads module variables and constants via plain unchecked memory loads at fixed offsets (safe because `init` validated the vector length once — **a host must never overwrite root slot `r` while the form is live**).
 - Constants that fit directly in a 64-bit `Value` (immediates) are embedded as Wasm `i64.const` instructions and don't take a program-vector slot.
 - Because `gch_load_module` compiles inside the same arena where the code runs, heap constants are stored **directly as live object references** by `gch_program` (no serialization/deserialization):
   - Shared objects across forms (table types, uninterned symbols, syntax scopes) preserve `eq?` identity.
@@ -57,7 +57,7 @@ Inside each region, the CFG is acyclic (possibly with a single loop around its h
 
 In `env.table`, a form populates `table_size` contiguous slots starting at its `table_base`:
 - `0 ..< functions`: entry functions of each procedure (type `calls[params]`), including the form's top-level body at slot `root` (0 args).
-- `functions ..< table_size`: one resume function per region (type `resume`), which reloads the region's parameters from its continuation record (starting at slot `record.header_slots = 3`).
+- From `functions` on: one resume function per region (type `resume`), which reloads the region's parameters from its continuation record (starting at slot `record.header_slots = 3`).
 
 ### Pause Points
 
@@ -67,10 +67,12 @@ Every region charges `work_per_fuel` (**1,024** work units) at its entry, and ev
 
 When the compiler statically knows the exact closure being called (e.g., local `Inst::Closures`, self-recursion, or an upvalue known to always capture a specific closure):
 1. It picks the matching clause statically (matching `gcc_call_target`). If that clause takes fixed positional parameters (`<= params_max`, no rest list), it emits a direct `return_call` passing the closure as `this` (and `Value::UNSUPPLIED` for omitted optionals).
-2. **Native variants:** A function or clause qualifies as **native** if it is a single loop-free region containing no continuation calls, no guards, and no control requests other than `raise`. When called in non-tail position from a known call site, the module emits a **native variant** (same Wasm signature, not placed in `env.table`) invoked with a plain Wasm `call`:
+2. **Native variants:** A function or clause qualifies as **native** if it is a single loop-free region containing no continuation calls, no guards, and no control requests other than `raise`. If a known call site calls it in non-tail position, or if it takes exactly `<= params_max` arguments, the module emits a **native variant** (same Wasm signature). A known call site invokes it with a plain Wasm `call`:
    - Charges its bounded work at entry (clamping to `0` without pausing — the caller's next charge pauses instead).
    - Returns its value directly, or returns `VALUES` with results pushed above the caller's saved stack values.
    - To raise: returns `ERROR_SENTINEL`. If the last-error word is `i32::MAX` (`NATIVE_RAISE`), the caller raises `Window.value` in its own guard; otherwise the caller passes the status to `gcc_raise_fault`.
+3. **One body:** the entry of a function with a native variant is a small function that calls the variant and returns the value into the top record, or raises there.
+4. **Calls of unknown procedures** find the variant through the closure's table index. The variants of functions that take exactly `<= params_max` arguments have slots of their own at the end of the form's slots in `env.table`. In the sites vector, the item of such a slot is the number of its function, a fixnum. From these, `gcc_add_sites` fills the list at `Window.natives`. A bytecode function that is compiled later gets its item when the code is installed, so its existing closures use the variant too. See [Dynamic Call Dispatch](calling-convention-and-control.md#dynamic-call-dispatch).
 
 ---
 
@@ -160,7 +162,7 @@ A **site entry** is an immutable vector in the program vector containing 4 items
 3. Byte offset in syntax source (or 1-based line number for filename string),
 4. Encoded arity (`-1` if inlined at this site, else `(count << 1) | has_rest`).
 
-Each form builds a **sites vector** constant with one slot per `env.table` slot the form occupies (definition site at procedure entry slots, call site at resume slots, `#f` elsewhere) and registers it in `init` via:
+Each form builds a **sites vector** constant with one slot per `env.table` slot the form occupies (definition site at procedure entry slots, call site at resume slots, function number at the slots of native variants, `#f` elsewhere) and registers it in `init` via:
 ```text
 gcc_add_sites(table_base + first_slot, len, root_slot, sites_item, hint_cells_addr)
 ```

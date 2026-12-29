@@ -3,6 +3,7 @@
 
 use std::ptr::NonNull;
 
+use ragwort_common_types::gc::{Arena, OutOfMemory};
 use ragwort_wasm_layout::Support;
 use ragwort_wasm_layout::lite::{LiteBody, LiteSlots};
 
@@ -17,6 +18,8 @@ pub(crate) struct Functions {
     bodies: Vec<Option<NonNull<LiteBody>>>,
     /// What each slot holds. [`Functions::fill`] needs it.
     entries: Vec<Option<Entry>>,
+    /// The slot of the native variant of the function in each slot, or 0. Compiled code reads it, so it covers the slot of every closure.
+    natives: Vec<u32>,
     /// Whether the loop notes which functions run the most.
     pub(super) watch: bool,
     /// The calls and loop rounds of the visits to the loop since the loop last looked. Visits that compiled code makes can all be too
@@ -63,6 +66,10 @@ impl Functions {
             self.bodies.resize(end, None);
             self.entries.resize(end, None);
         }
+        if self.natives.len() < end {
+            self.natives.resize(end, 0);
+        }
+        self.natives[first as usize..end].fill(0);
         self.bodies[first as usize..end].fill(Some(NonNull::from(body)));
         self.entries[first as usize..end].fill(None);
         for (slot, clause) in (first..).zip(&body.clauses) {
@@ -81,6 +88,44 @@ impl Functions {
         body.replaced.set(true);
         for (slot, from) in (body.slots.first()..).zip((0..=first).rev()).take(body.clauses.len()) {
             self.enter(slot, Entry::Compiled(from));
+            // The closures that the function already has get the variant with it.
+            self.natives[slot as usize] = self.natives.get(from as usize).copied().unwrap_or(0);
+        }
+    }
+
+    /// Returns the address of the list of native variants.
+    pub(crate) fn natives(&self) -> usize {
+        self.natives.as_ptr() as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native(&self, slot: u32) -> u32 {
+        self.natives[slot as usize]
+    }
+
+    /// See [`Stacks::reserve_natives`](crate::coroutines::Stacks::reserve_natives).
+    pub(crate) fn reserve_natives(&mut self, arena: &Arena, slots: usize) -> Result<(), OutOfMemory> {
+        let len = self.natives.len();
+        if slots <= len {
+            return Ok(());
+        }
+        let grown = slots.max(len.saturating_mul(2));
+        let bytes = (grown - len).checked_mul(size_of::<u32>()).ok_or(OutOfMemory)?;
+        arena.charge_kept(bytes)?;
+        if self.natives.try_reserve_exact(grown - len).is_err() {
+            arena.refund_kept(bytes);
+            return Err(OutOfMemory);
+        }
+        self.natives.resize(grown, 0);
+        Ok(())
+    }
+
+    /// See [`Stacks::add_natives`](crate::coroutines::Stacks::add_natives).
+    pub(crate) fn add_natives(&mut self, start: u32, len: u32, variants: &[(u32, u32)]) {
+        // An earlier form may have had these slots.
+        self.natives[start as usize..(start + len) as usize].fill(0);
+        for &(function, native) in variants {
+            self.natives[function as usize] = native;
         }
     }
 

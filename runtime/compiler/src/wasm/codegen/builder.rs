@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::passes::l5::{self, End, Inst};
-use crate::passes::{CompileError, Pipeline, Prim, ir};
+use crate::passes::{CompileError, Pipeline, Prim, SlotOp, ir};
 use ragwort_common_core::ExpectedArity;
 use crate::front::{MachineOp, Request};
 use ragwort_common_types::gc::{Mutation, Value};
@@ -26,6 +26,7 @@ use super::{
     catch_function, check, check_function, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::wasm::{Convention, RUNTIME_MODULE};
+use ragwort_wasm_layout::PARAMS_MAX;
 
 /// The bit of a guard's `winders` word for `gcc_add_guard` that opts out of tracebacks. See `docs/wasm-abi/coroutines-records-and-calls.md`, section 4.15.
 const QUIET_GUARD: u32 = 1 << 31;
@@ -105,6 +106,8 @@ pub struct Builder {
     helpers: BTreeMap<Helper, u32>,
     /// The intrinsics that the module imports.
     intrinsics: Imported,
+    /// See [`Plan::framed`].
+    framed: HashSet<u32>,
 }
 
 impl Default for Builder {
@@ -135,6 +138,7 @@ impl Builder {
             raise: None,
             helpers: BTreeMap::new(),
             intrinsics: Imported::default(),
+            framed: HashSet::new(),
         }
     }
 
@@ -261,6 +265,8 @@ impl Builder {
             table: taken.table,
             known,
             natives: Vec::new(),
+            native_slots: vec![None; program.functions.len()],
+            framed: self.framed.clone(),
             raise: 0,
             helpers: RefCell::default(),
             intrinsics: RefCell::new(Imported { first: FIRST_TYPED_HOST + extra_imports, room, ..self.intrinsics.clone() }),
@@ -327,13 +333,38 @@ impl Builder {
             }
             plan.arities.push(arity);
         }
-        // The native variants follow the regions, one for each function that a call runs natively. No table slot holds them:
-        // only a plain Wasm `call` runs one.
+        // The native variants follow the regions, one for each function that a call runs natively. The runtime finds the variant of a
+        // closure's function by its table slot, for the calls that do not know their callee.
         let mut called = vec![false; program.functions.len()];
+        // A form made from bytecode does not make the closures of its functions, so this goes by the functions. The later clauses of a `case-lambda` have no
+        // closure of their own.
+        let mut closed = Vec::with_capacity(program.functions.len());
+        for (index, function) in program.functions.iter().enumerate() {
+            closed.push(plan.known.may_be_native(index) && !function.takes_none && function.more.is_empty() && plan.arities[index] <= PARAMS_MAX);
+        }
+        for function in program.functions.iter() {
+            for &clause in function.more.iter() {
+                closed[clause as usize] = false;
+            }
+        }
+        for (called, &closed) in called.iter_mut().zip(&closed) {
+            *called = closed;
+        }
         for (index, function) in program.functions.iter().enumerate() {
             for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
                 if let Some((callee, _)) = plan.known.native_call(index, inst) {
                     called[callee as usize] = true;
+                }
+            }
+        }
+        for (index, function) in program.functions.iter().enumerate() {
+            for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
+                if let Inst::Prim { prim: Prim::Slot(SlotOp::Store | SlotOp::StoreChecked, slot), args, .. } = inst
+                    && let Some(&value) = args.first()
+                    && let Some(stored) = plan.known.closure(index, value)
+                    && !closed[stored as usize]
+                {
+                    plan.framed.insert(*slot);
                 }
             }
         }
@@ -409,6 +440,13 @@ impl Builder {
             func
         });
 
+        for (slot, &closed) in plan.native_slots.iter_mut().zip(&closed) {
+            if closed {
+                *slot = Some(next_slot);
+                next_slot += 1;
+            }
+        }
+
         // The helpers that this form adds follow all of these. Its emitters find out which.
         let mut helpers = Helpers { next: next_function, ..Helpers::default() };
         for (&helper, &offset) in &self.helpers {
@@ -437,11 +475,31 @@ impl Builder {
             let const_idx = constants.add_clauses(mc, &entries)?;
             plan.clauses.push(Some(const_idx));
         }
+        let mut native_raise = None;
+        if plan.natives.iter().any(Option::is_some) {
+            native_raise = plan.helpers.borrow_mut().function(Helper::RaiseFromNative);
+        }
         let mut slots = 0;
         let mut cells = 0;
         // The init function goes first, but it asks for the cells that the regions use, so it is emitted after them.
         let mut regions = Vec::new();
         let mut written = 0;
+        // The native variants come after the regions, but they are emitted first: the entry of such a function only calls its variant.
+        let mut natives = Vec::new();
+        for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
+            if plan.natives[index].is_none() {
+                continue;
+            }
+            let values = function::Values::of(function);
+            let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, &values, flow, index, 0, cells, true)?;
+            let native = emitter.region()?;
+            check_function(native.byte_len())?;
+            written += native.byte_len();
+            Pipeline::admit_bytes(mc, written, native.byte_len())?;
+            slots = slots.max(emitter.slots());
+            cells += emitter.cells();
+            natives.push(native);
+        }
         for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
             let values = function::Values::of(function);
             for &block in &flow.order {
@@ -455,6 +513,12 @@ impl Builder {
                     plan.region_types[&params]
                 };
                 declared.push(ty);
+                if let (Some(native), Some(raise)) = (plan.natives[index], native_raise) {
+                    let entry = super::native_entry(convention, entry_params(function) as u32, native, raise);
+                    written += entry.byte_len();
+                    regions.push(entry);
+                    continue;
+                }
                 let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, &values, flow, index, block, cells, false)?;
                 let region = emitter.region()?;
                 check_function(region.byte_len())?;
@@ -466,21 +530,12 @@ impl Builder {
                 regions.push(region);
             }
         }
-        for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
-            if plan.natives[index].is_none() {
-                continue;
+        for (index, function) in program.functions.iter().enumerate() {
+            if plan.natives[index].is_some() {
+                declared.push(convention.types.calls[entry_params(function) - 1]);
             }
-            declared.push(convention.types.calls[entry_params(function) - 1]);
-            let values = function::Values::of(function);
-            let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, &values, flow, index, 0, cells, true)?;
-            let native = emitter.region()?;
-            check_function(native.byte_len())?;
-            written += native.byte_len();
-            Pipeline::admit_bytes(mc, written, native.byte_len())?;
-            slots = slots.max(emitter.slots());
-            cells += emitter.cells();
-            regions.push(native);
         }
+        regions.extend(natives);
         // The sites vector: the definition of each function at its entry slot, and the call of each call's continuation at
         // its resume slot.
         let table_len = next_slot - plan.table;
@@ -494,6 +549,11 @@ impl Builder {
                 let Some(&slot) = plan.resumes[index].get(&next) else { continue };
                 let site = function.blocks[node.block as usize].sites.get(inst).copied().unwrap_or(0);
                 slot_entries[(slot - plan.table) as usize] = constants.site_entry(mc, origins, index, function, site)?;
+            }
+        }
+        for (function, slot) in (0..).zip(&plan.native_slots) {
+            if let Some(slot) = slot {
+                slot_entries[(slot - plan.table) as usize] = Value::fixnum(function).ok_or(CompileError::TooLarge)?;
             }
         }
         let mut handovers = Vec::new();
@@ -550,6 +610,11 @@ impl Builder {
             bodies.push(collect_tail_resume_function(convention));
             table.push(func);
         }
+        for (slot, native) in plan.native_slots.iter().zip(&plan.natives) {
+            if let (Some(_), Some(native)) = (slot, native) {
+                table.push(*native);
+            }
+        }
 
         for &helper in &helpers.added {
             declared.push(first_type + region_params.len() as u32);
@@ -579,6 +644,7 @@ impl Builder {
         }
 
         self.raise = Some(plan.raise - own_base);
+        self.framed = plan.framed;
         self.intrinsics = intrinsics;
         for (helper, function) in helpers.functions {
             self.helpers.insert(helper, function - own_base);

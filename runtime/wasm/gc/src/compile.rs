@@ -346,7 +346,7 @@ impl RuntimeAccess for Access {
     }
 
     fn publish(&self, body: &LiteBody) {
-        with_arena_mut((), |rt| rt.stacks.functions().publish(body));
+        with_arena_mut((), |rt| rt.stacks.publish(body));
     }
 }
 

@@ -6,7 +6,7 @@
 //! the entries in the table.
 //!
 //! A function that makes no continuation call also gets a native variant, which a known caller runs with a plain Wasm
-//! `call` (see `known`). Code that breaks an invariant of the compiler fails with [`CompileError::InvalidIrFound`].
+//! `call` (see `known`). Its entry only calls the variant, and callers that do not know it find the variant by its table slot. Code that breaks an invariant of the compiler fails with [`CompileError::InvalidIrFound`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -396,6 +396,11 @@ struct Plan {
     known: known::Known,
     /// For each L5 function that is native, the Wasm function index of its native variant.
     natives: Vec<Option<u32>>,
+    /// The module's variables that hold closures of functions with no native variant. A call of one skips the search for a variant. It is only a hint:
+    /// a variable may be assigned again.
+    framed: HashSet<u32>,
+    /// The table slot of the native variant of each function that has one and that a closure can have, from the table base.
+    native_slots: Vec<Option<u32>>,
     /// The Wasm function index of the module's raise helper ([`raise_function`]), which raise sites outside a guard
     /// tail-call.
     raise: u32,
@@ -417,6 +422,8 @@ enum Helper {
     Call(usize),
     /// Makes the call that a host call asked for. See [`Convention::host_call_helper`].
     HostCall,
+    /// Raises into the top record what a native variant raised. See [`native_raise_function`].
+    RaiseFromNative,
     /// Raises in the body of a guard whose handler reads `.0` values. See [`guarded_raise_function`].
     Raise(usize),
 }
@@ -434,6 +441,7 @@ impl Helper {
             Helper::Pause(live) => live,
             Helper::Call(arguments) => arguments + 1,
             Helper::HostCall => 1,
+            Helper::RaiseFromNative => 2,
             Helper::Raise(live) => live,
         }
     }
@@ -445,6 +453,7 @@ impl Helper {
             Helper::Pause(live) => live + 1,
             Helper::Call(arguments) => arguments + 1,
             Helper::HostCall => 1,
+            Helper::RaiseFromNative => 2,
             Helper::Raise(live) => live + 4,
         }
     }
@@ -457,6 +466,7 @@ impl Helper {
             Helper::Call(arguments) => convention.call_helper(arguments as u32),
             Helper::HostCall => convention.host_call_helper(),
             Helper::Raise(live) => guarded_raise_function(convention, live as u32),
+            Helper::RaiseFromNative => native_raise_function(convention),
         }
     }
 }
@@ -1095,6 +1105,44 @@ pub(super) fn raise_function(convention: Convention) -> Function {
 /// guard's record, so that the raise lands in the guard.
 fn guarded_raise_function(convention: Convention, live: u32) -> Function {
     shared_raise(convention, Some(live))
+}
+
+/// Returns the helper that raises into the top record what a native variant raised. Its parameters are the raised value and the status that the variant left:
+/// `NATIVE_RAISE` for a raise of the value, else that of a fault.
+fn native_raise_function(convention: Convention) -> Function {
+    let convention = convention.with_scratch(2);
+    let mut function = Function::new(Scratch::LOCALS);
+    let mut code = function.instructions();
+    code.local_get(1).i64_const(i64::from(crate::wasm::NATIVE_RAISE)).i64_eq().if_(BlockType::Empty);
+    code.local_get(0);
+    convention.control_call(&mut code, crate::wasm::Control::Raise);
+    code.end();
+    code.local_get(1).i32_wrap_i64();
+    convention.control_call(&mut code, crate::wasm::Control::RaiseFault);
+    code.unreachable().end();
+    function
+}
+
+/// Returns the entry of a function whose code is in its native variant `native`, with `params` parameters: it calls the variant and returns its value into the
+/// top record, or raises there. It charges no work, since the variant does.
+fn native_entry(convention: Convention, params: u32, native: u32, raise: u32) -> Function {
+    let convention = convention.with_scratch(params);
+    let result = convention.scratch.value;
+    let mut function = Function::new(Scratch::LOCALS);
+    let mut code = function.instructions();
+    for param in 0..params {
+        code.local_get(param);
+    }
+    code.call(native).local_tee(result);
+    code.i64_const(ragwort_wasm_layout::ERROR_SENTINEL as i64).i64_eq().if_(BlockType::Empty);
+    let value = MemArg { offset: u64::from(ragwort_wasm_layout::WINDOW_VALUE), align: 3, target: MemArgTarget::Memory(convention.paths.memory), ordering: None };
+    code.global_get(convention.paths.window).i64_load(value);
+    convention.paths.last_error(&mut code);
+    code.i64_extend_i32_s().return_call(raise);
+    code.end();
+    convention.return_value(&mut code, result);
+    code.unreachable().end();
+    function
 }
 
 fn shared_raise(convention: Convention, live: Option<u32>) -> Function {

@@ -104,6 +104,8 @@ pub struct Window {
     /// Byte offset from `base` of the running program's delimiter: the nearest record at or below the top that is not a call.
     /// Each delimiter record but a start record, which is at the bottom, holds the offset of the one below it.
     delimiter: Cell<usize>,
+    /// Address of the list of the native variants. See [`lite::Functions::natives`].
+    natives: Cell<usize>,
 }
 
 // The offsets that the host and compiled code read the window by. Only wasm32 has them: `usize` is wider elsewhere.
@@ -119,6 +121,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Window, value) == ragwort_wasm_layout::WINDOW_VALUE as usize);
     assert!(std::mem::offset_of!(Window, pause_at) == ragwort_wasm_layout::WINDOW_PAUSE_AT as usize);
     assert!(std::mem::offset_of!(Window, delimiter) == ragwort_wasm_layout::WINDOW_DELIMITER as usize);
+    assert!(std::mem::offset_of!(Window, natives) == ragwort_wasm_layout::WINDOW_NATIVES as usize);
     assert!(size_of::<Window>() == ragwort_wasm_layout::WINDOW_BYTES as usize);
 };
 
@@ -136,6 +139,7 @@ impl Window {
             value: Cell::new(Value::VOID.to_bits()),
             pause_at: Cell::new(0),
             delimiter: Cell::new(0),
+            natives: Cell::new(0),
         }
     }
 }
@@ -329,6 +333,25 @@ impl Stacks {
 
     pub(crate) fn functions(&mut self) -> &mut lite::Functions {
         &mut self.functions
+    }
+
+    /// Makes calls through the slots of `body` run it.
+    pub(crate) fn publish(&mut self, body: &ragwort_wasm_layout::lite::LiteBody) {
+        self.functions.publish(body);
+        self.window.natives.set(self.functions.natives());
+    }
+
+    /// Makes room in the list of native variants for the first `slots` slots of the function table. The budget of `arena` pays for it.
+    pub(crate) fn reserve_natives(&mut self, arena: &Arena, slots: u32) -> Result<(), OutOfMemory> {
+        self.functions.reserve_natives(arena, slots as usize)?;
+        self.window.natives.set(self.functions.natives());
+        Ok(())
+    }
+
+    /// Notes the native variants of a compiled form that has the `len` table slots from `start` up: for each of `variants`, the slot of a function and that of
+    /// its variant. [`Stacks::reserve_natives`] comes first.
+    pub(crate) fn add_natives(&mut self, start: u32, len: u32, variants: &[(u32, u32)]) {
+        self.functions.add_natives(start, len, variants);
     }
 
     /// Puts the first `used` slots of the running segment in use.

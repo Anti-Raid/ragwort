@@ -1,6 +1,6 @@
 //! Bytecode functions that go on as compiled code once they ran often.
 
-use crate::host::base::{Export, Word, objects};
+use crate::host::base::{Export, Word, objects, records};
 use ragwort_wasm_engine::layout::{INDEX_MASK, INDEX_SHIFT};
 use crate::host::{Host, Passes, Root, RunResult, Tier};
 
@@ -53,6 +53,16 @@ impl Scripts {
         // The slots of a segment come after its header and one field.
         let link = host.base().view().expect("memory").word(object + 16 + u64::from(co.frame())).expect("a record");
         link >> 32
+    }
+
+    /// Returns the table slot of the closure `name`, and that of the native variant that compiled code runs for it, or 0.
+    fn native_of(&mut self, name: &str) -> (u32, u32) {
+        let closure = self.loader.last(&format!("(require bot)\n{name}"));
+        let host = self.loader.runtime.host().expect("memory");
+        let closure = host.read_root(&closure).expect("a root").view_cells::<objects::WasmClosure>().expect("sound memory").expect("a closure");
+        let natives = host.base().view_record_at::<records::Window>(host.base().addresses().stack_window).expect("the window").natives();
+        let slot = closure.func_idx();
+        (slot, host.base().view().expect("memory").half(u64::from(natives) + 4 * u64::from(slot)).expect("an item"))
     }
 
     /// Installs what ran often, and returns the Wasm modules that this took.
@@ -174,6 +184,51 @@ fn compiled_functions_live_through_collections_and_a_compaction() {
         scripts.loader.runtime.compact().expect("room for a copy");
         assert_eq!(scripts.bot("(add 2)"), "(sum 3 \"a constant\")");
     }
+}
+
+/// `small` and `fails` call nothing, so they get a native variant. Their closures are from before the swap.
+#[test]
+fn closures_made_on_bytecode_get_the_native_variant() {
+    let mut scripts = Scripts::noting(
+        "(provide warm small fails large both)
+         (define (small x) (+ x 1))
+         (define (fails x) (if (> x 100000) (raise 'large) (car (list x))))
+         (define (large x) (list (string-append \"n\" (number->string x)) (warm (lambda (y) y))))
+         (define (both x) (let ((kept (list x 'kept)) (f small) (g fails))
+           (list (f x) (guard (e (#t (list e kept))) (list (g (+ x 100000)) kept)) kept)))",
+    );
+    let names = ["small", "fails", "large"];
+    assert_eq!(names.map(|name| scripts.native_of(name).1), [0; 3]);
+    for name in names {
+        scripts.settle(&format!("(warm {name})"));
+    }
+    scripts.settle("(warm both)");
+    let natives = names.map(|name| scripts.native_of(name).1 != 0);
+    assert_eq!(natives, [true, true, false]);
+    for _ in 0..2 {
+        assert_eq!(scripts.bot("(list (both 0) (both 1))"), "((1 (100000 (0 kept)) (0 kept)) (2 (large (1 kept)) (1 kept)))");
+        scripts.loader.runtime.collect().expect("a collection");
+        scripts.loader.runtime.compact().expect("room for a copy");
+        assert_eq!(names.map(|name| scripts.native_of(name).1 != 0), natives);
+    }
+}
+
+#[test]
+fn a_new_function_in_the_slot_of_a_dead_one_has_no_native_variant() {
+    let mut scripts = Scripts::noting("(provide warm current) (define (current) (handler))");
+    scripts.run("(define (f x) (+ x 1)) (handle! f)");
+    scripts.settle("(warm (current))");
+    let (slot, native) = scripts.native_of("(current)");
+    assert_ne!(native, 0);
+    scripts.run("(handle! #f)");
+    scripts.loader.runtime.collect().expect("a collection");
+    let reused = (0..50).any(|_| {
+        scripts.run("(define (g x) (list x)) (handle! g)");
+        let (other, native) = scripts.native_of("(current)");
+        assert_eq!(native, 0);
+        other == slot
+    });
+    assert!(reused, "no function got slot {slot}");
 }
 
 #[test]

@@ -330,6 +330,29 @@ fn a_new_arena_forgets_the_forms_of_the_old_one() {
     assert_eq!((cell_words(of_the_host), cell_words(again)), (Some([0; 3]), None));
 }
 
+/// Returns the items of the list of native variants for the slots 100 to 109.
+fn natives() -> Vec<u32> {
+    with_arena_mut(Vec::new(), |rt| (100..110).map(|slot| rt.stacks.functions().native(slot)).collect())
+}
+
+#[test]
+fn a_form_in_the_slots_of_another_one_has_its_own_native_variants() {
+    assert_eq!(gch_init(2 << 20, 4, 1), OK);
+    // The functions 1 and 2 have the variants in the slots 8 and 9.
+    let sites = make_vector(10, Value::FALSE.to_bits());
+    set_root(1, sites);
+    assert_eq!((gch_vector_set(sites, 8, fix(1)), gch_vector_set(sites, 9, fix(2))), (OK, OK));
+    let program = make_vector(3, sites);
+    set_root(0, program);
+    assert_eq!(gcc_add_sites(100, 10, 0, 2, 0), OK);
+    assert_eq!(natives(), [0, 108, 109, 0, 0, 0, 0, 0, 0, 0]);
+    set_root(0, 0);
+    set_root(1, 0);
+    assert_eq!(gch_collect(), OK);
+    add_form(100, 2);
+    assert_eq!(natives(), [0; 10]);
+}
+
 #[test]
 fn a_form_that_does_not_fit_gives_back_its_cells() {
     assert_eq!(gch_init(2 << 20, 4, 1), OK);

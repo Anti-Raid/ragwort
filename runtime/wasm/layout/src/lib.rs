@@ -382,6 +382,7 @@ records! {
         pub value: ValueWord,
         pub pause_at: u64,
         pub delimiter: u32,
+        pub natives: u32,
     }
 
     /// The bump-allocation window at `gc_alloc_window()`. The constants from [`ALLOC_CURSOR`] on document its fields.
@@ -535,6 +536,9 @@ pub const WINDOW_VALUE: u32 = std::mem::offset_of!(StackWindow, value) as u32;
 pub const WINDOW_PAUSE_AT: u32 = std::mem::offset_of!(StackWindow, pause_at) as u32;
 /// Byte offset from `base` of the running program's delimiter: the nearest record at or below the top that is not a call.
 pub const WINDOW_DELIMITER: u32 = std::mem::offset_of!(StackWindow, delimiter) as u32;
+/// Byte offset of the window's `natives`: the address of a list of `u32`s, by table slot. For the slot of a function with a native variant, the item is the slot of
+/// that variant, else 0. The list covers the slot of every closure.
+pub const WINDOW_NATIVES: u32 = std::mem::offset_of!(StackWindow, natives) as u32;
 /// Bytes of the stack window.
 pub const WINDOW_BYTES: u32 = size_of::<StackWindow>() as u32;
 

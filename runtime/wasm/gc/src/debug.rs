@@ -63,6 +63,11 @@ pub fn add_sites(start: u32, len: u32, root: u32, item: u32, cells: u32) -> i32 
     with_arena_mut(-crate::ERR_NOT_INITIALIZED, |rt| {
         // A form that a collection dropped may have had the same functions, and its guards go first.
         rt.forget_dead_forms();
+        if rt.stacks.reserve_natives(&rt.arena, start.saturating_add(len)).is_err() {
+            rt.free_cells(cells);
+            set_last_error(crate::ERR_OUT_OF_MEMORY);
+            return -crate::ERR_OUT_OF_MEMORY;
+        }
         let form = Form { start, len, root, sites: item, cells };
         match rt.arena.mutate(|mc| mc.add_form(form)) {
             Ok(replaced) => {
@@ -71,6 +76,8 @@ pub fn add_sites(start: u32, len: u32, root: u32, item: u32, cells: u32) -> i32 
                         rt.free_cells(old.cells);
                     }
                 }
+                let variants = rt.arena.mutate(|mc| natives_of(mc, form));
+                rt.stacks.add_natives(start, len, &variants);
                 clear_error();
                 OK
             }
@@ -105,6 +112,20 @@ pub fn raise_site(program: u64, item: u32) -> i32 {
 /// Forgets sites that no raise took. The start of a run calls this, as the entries may move between runs.
 pub(crate) fn forget_raise_site() {
     RAISE_SITES.with(|sites| sites.borrow_mut().clear());
+}
+
+/// Returns the slot of each function of `form` that has a native variant, and the slot of the variant. In the sites vector, the item of a variant's slot is the
+/// number of its function.
+fn natives_of(mc: &Mutation<'_>, form: Form) -> Vec<(u32, u32)> {
+    let mut found = Vec::new();
+    let Some(program) = mc.host_root(form.root as usize).and_then(AnyVector::of) else { return found };
+    let Some(sites) = program.get(mc, form.sites as usize).and_then(AnyVector::of) else { return found };
+    for slot in 0..form.len {
+        if let Some(function) = sites.get(mc, slot as usize).and_then(Value::as_fixnum) {
+            found.push((form.start + function as u32, form.start + slot));
+        }
+    }
+    found
 }
 
 /// Returns the site entry of funcref-table slot `index`, if a form registered one.

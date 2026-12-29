@@ -151,6 +151,11 @@ impl Known {
         self.native[index]
     }
 
+    /// Returns the function whose closure `value` of function `index` is, if that is known.
+    pub(super) fn closure(&self, index: usize, value: Val) -> Option<u32> {
+        self.values[index].get(&value.0).copied()
+    }
+
     /// Returns the function that a call of `f` with `count` arguments in function `index` runs directly, with the count of
     /// its positional parameters: the clause that the call picks, if that clause takes the arguments as parameters. `None`
     /// if the call goes through [`crate::wasm::Convention::call_procedure`].

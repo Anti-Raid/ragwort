@@ -24,6 +24,7 @@ Every coroutine (and the main program) executes on a GC-managed `Segment` — a 
 | `+40` | `value` | `u64` value | Payload value left by a control call (`gcc_raise`, `gcc_throw`, `gcc_coroutine_resume`, etc.) for compiled code to deliver to the returned record. |
 | `+48` | `pause_at` | `u64` | Work threshold at which compiled code pauses instead of continuing. |
 | `+56` | `delimiter` | `u32` | Byte offset from `base` of the innermost delimiter record (where `call/cc` stops). Bit `record.delimiter_linked` (`2`) indicates a `Link` record sits right above it. |
+| `+60` | `natives` | `u32` | Address of a list of `u32`s, one for each slot of `env.table` that a closure can have: the slot of the function's [native variant](modules-and-codegen.md#known-callees--native-leaf-calls), or `0`. |
 
 ### Segment & Window Invariants
 
@@ -251,6 +252,8 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
 
 1. **Fast inline check** (when `count <= params_max`):
    Inspect `procedure` directly in memory. If it is a `WasmClosure` whose `wasm_closure.arity == count` (meaning fixed-arity, no optionals, no rest, `<= 6` args), `return_call_indirect` `wasm_closure.func_idx` immediately!
+
+   In non-tail position, the caller first reads item `func_idx` of the list at `Window.natives`. If it is not `0`, the caller needs no continuation record: it spills its live values, invokes the native variant with `call_indirect`, and goes on with the result. If the variant raises, the caller writes its record then and raises into it, so guards and tracebacks see the same frame as for any other call.
 2. **Slow path (`gcc_call_target(procedure, count) -> i32`):**
    - `>= 0`: table index of a fixed-arity non-listed closure (or matching `WasmCaseClosure` clause).
    - `-1`: continuation called with 1 argument -> call `gcc_throw`.

@@ -70,6 +70,73 @@ fn a_comparison_takes_the_branch_that_the_full_tier_takes() {
     assert!(on_both(program).contains("(1 0 1 0 1 1 "));
 }
 
+/// A call through a variable runs a procedure that calls nothing without a frame. Its raises, faults and wrong numbers of values reach the caller's guard, and
+/// the values that the caller still needs survive.
+#[test]
+fn a_small_procedure_in_a_variable_raises_into_the_guard_of_its_caller() {
+    let program = "
+        (define f #f)
+        (define (try g . given)
+          (set! f g)
+          (let ((before (list 'kept given)))
+            (list (guard (e ((symbol? e) (list 'raised e before)) (#t (list (error-object-kind e) before))) (let ((made (f (car given)))) (list made before))) before)))
+        (define (two g) (set! f g) (guard (e (#t (error-object-kind e))) (call-with-values (lambda () (f 1)) (lambda (a b) (list a b)))))
+        (define (one g) (set! f g) (guard (e (#t (error-object-kind e))) (call-with-values (lambda () (f 1)) (lambda (a) (list a)))))
+        (define (ignored g) (set! f g) (f 1) 'done)
+        (list (try (lambda (x) (+ x 1)) 5) (try (lambda (x) (raise 'oops)) 5) (try (lambda (x) (car x)) 5) (try (lambda (x) (values x x)) 5) (try (lambda (x) (values)) 5)
+              (try (lambda (x y) x) 5) (try (lambda (x . more) more) 5) (try 7 5) (try (case-lambda ((x) 'one) ((x y) 'two)) 5)
+              (two (lambda (x) (values x 2))) (two (lambda (x) x)) (one (lambda (x) (values x 2))) (one (lambda (x) x)) (ignored (lambda (x) (values 1 2 3))) (ignored (lambda (x) (values))))";
+    assert_eq!(
+        on_both(program),
+        "(((6 (kept (5))) (kept (5))) ((raised oops (kept (5))) (kept (5))) ((wrong-type (kept (5))) (kept (5))) ((value-count (kept (5))) (kept (5))) \
+         ((value-count (kept (5))) (kept (5))) ((arity (kept (5))) (kept (5))) ((() (kept (5))) (kept (5))) ((not-procedure (kept (5))) (kept (5))) ((one (kept (5))) (kept (5))) \
+         (1 2) arity arity (1) done done)"
+    );
+}
+
+/// One call site sees procedures with and without a frame in turn, a continuation, and a procedure that captures the rest of the caller.
+#[test]
+fn a_call_site_takes_procedures_of_every_kind_in_turn() {
+    let program = "
+        (define seen '()) (define again #f) (define count 0)
+        (define (note x) (set! seen (cons x seen)) x)
+        (define small (lambda (x) (* x 2)))
+        (define (large x) (note x) (+ x 1))
+        (define (capture x) (call/cc (lambda (k) (set! again k) x)))
+        (define (run kinds) (let loop ((left kinds) (sum 0)) (if (null? left) sum (loop (cdr left) (+ sum ((car left) (+ sum 1)))))))
+        (list
+          (let ((first (run (list small large small capture small large))))
+            (set! count (+ count 1))
+            (if (< count 4) (again count) (list first count (length seen))))
+          (call/cc (lambda (k) (+ 1 (run (list small k large))))))";
+    assert_eq!(on_both(program), "((144 4 5) 3)");
+}
+
+/// The count of spread arguments is not an error of the call after it.
+#[test]
+fn a_call_after_a_spread_one_runs_any_procedure() {
+    let program = "
+        (define f #f)
+        (define (joined g parts) (set! f g) (let ((text (rg/intr/apply string-append parts))) (list (f text) text)))
+        (define parts '(\"a\" \"b\" \"c\"))
+        (list (joined (lambda (x) x) parts) (joined (case-lambda ((x) 'one) ((x y) 'two)) parts) (joined (lambda (x) (map string-length (list x x))) parts)
+              (joined (lambda all (length all)) parts) (call/cc (lambda (k) (joined k parts))))";
+    assert_eq!(on_both(program), "((\"abc\" \"abc\") (one \"abc\") ((3 3) \"abc\") (1 \"abc\") \"abc\")");
+}
+
+/// The callee collects while the values that its caller still needs are in no frame. `make` is assigned, so that no call of it is inlined.
+#[test]
+fn values_of_the_caller_survive_a_collection_in_a_small_procedure() {
+    let program = "
+        (define make #f) (set! make (lambda (n) (make-vector 60 n)))
+        (define (check a b n) (and (equal? a (list n 'a)) (equal? b (string-append \"b\" (number->string n)))))
+        (define (round n)
+          (let* ((a (list n 'a)) (b (string-append \"b\" (number->string n))) (first (make n)) (c (vector a b)) (second (make (+ n 1))))
+            (and (check a b n) (eq? (vector-ref c 0) a) (eqv? (vector-ref first 59) n) (eqv? (vector-ref second 0) (+ n 1)))))
+        (let loop ((n 0)) (cond ((= n 20000) 'fine) ((round n) (loop (+ n 1))) (else n)))";
+    assert_eq!(on_both(program), "fine");
+}
+
 /// The compiler does not see how many arguments a spread call has, so the runtime checks the number.
 #[test]
 fn a_spread_call_of_an_intrinsic_with_a_wrong_number_of_arguments_raises() {
