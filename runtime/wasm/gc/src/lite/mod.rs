@@ -58,7 +58,7 @@ mod prims;
 mod tier;
 pub(crate) use functions::Functions;
 use tier::HAND_OVER;
-pub(crate) use tier::{COMPILE_AT_LOAD, compile_forms};
+pub(crate) use tier::{COMPILE_AT_LOAD, compile_forms, watch};
 pub use tier::{hot_code, install_code};
 
 /// The calls and loop rounds between two looks at the collector and the allowance of work. It is a prime number, so that the looks at a loop

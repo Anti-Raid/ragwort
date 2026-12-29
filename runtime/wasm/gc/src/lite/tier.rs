@@ -30,7 +30,7 @@ use crate::{
 /// How often the loop must find a function running before the function counts as hot.
 const HOT: u32 = 4;
 
-/// The most hot functions that wait for the host. While there are as many, no more are noted.
+/// The most hot functions that wait for the host. While there are as many, no more are noted, but they can be later.
 const WAITING: usize = 32;
 
 /// The most chunks that the host gets at once.
@@ -50,14 +50,17 @@ impl<'gc> Machine<'_, 'gc> {
         let mc = self.mc;
         let Some(body) = running.body(mc).filter(|_| self.stacks.functions.watch) else { return };
         let count = body.heat.get() + 1;
-        body.heat.set(count.min(HOT + 1));
+        if count < HOT {
+            body.heat.set(count);
+        }
         let waiting = mc.root(HOT_CODE);
         if count != HOT || Pairs::new(mc).list_len(waiting).is_none_or(|length| length as usize >= WAITING) {
             return;
         }
-        // Without memory for the pair, the function stays in bytecode.
+        // Without memory for the pair, the next count tries again.
         if let Ok(noted) = Pairs::new(mc).cons(Value::object(mc, running), waiting) {
             mc.set_root(HOT_CODE, noted.value(mc));
+            body.heat.set(HOT);
         }
     }
 }
@@ -72,17 +75,20 @@ struct Chosen<'gc> {
 }
 
 impl<'gc> Chosen<'gc> {
-    /// Takes the hot functions off their list, and finds the chunks that they and the functions that they call are in.
+    /// Takes the hot functions off their list, but for those that there is no room for, and finds the chunks that they and the functions that they call are in.
     fn take(mc: &Mutation<'gc>) -> Result<Self, i32> {
         let mut chosen = Chosen { functions: Vec::new(), seen: HashSet::new(), chunks: Vec::new() };
         let mut hot = mc.root(HOT_CODE);
-        mc.set_root(HOT_CODE, Value::NULL);
+        let mut left = Value::NULL;
         while let Some(pair) = Pair::of(hot) {
-            if let Some(code) = pair.head(mc).downcast::<LiteCode>(mc) {
-                chosen.add(mc, code);
+            if let Some(code) = pair.head(mc).downcast::<LiteCode>(mc)
+                && !chosen.add(mc, code)
+            {
+                left = Pairs::new(mc).cons(pair.head(mc), left).map_err(crate::code)?.value(mc);
             }
             hot = pair.tail(mc);
         }
+        mc.set_root(HOT_CODE, left);
         let mut next = 0;
         while let Some(&caller) = chosen.functions.get(next) {
             chosen.add_callees(mc, caller)?;
@@ -91,20 +97,24 @@ impl<'gc> Chosen<'gc> {
         Ok(chosen)
     }
 
-    /// Adds `code` and its chunk, unless the chunk is compiled already or there is no room for it. Code that runs only once is in no chunk, but
-    /// what it calls can be.
-    fn add(&mut self, mc: &Mutation<'gc>, code: Gc<'gc, LiteCode>) {
+    /// Adds `code` and its chunk, unless the chunk is compiled already or there is no room for it. Returns `false` if there is no room. Code that runs only once is in
+    /// no chunk, but what it calls can be.
+    fn add(&mut self, mc: &Mutation<'gc>, code: Gc<'gc, LiteCode>) -> bool {
         if let Some(chunk) = Chunk::of(mc, code)
             && !self.chunks.contains(&chunk)
         {
-            if chunk.state(mc) != Value::FALSE || self.chunks.len() >= CHUNKS {
-                return;
+            if chunk.state(mc) != Value::FALSE {
+                return true;
+            }
+            if self.chunks.len() >= CHUNKS {
+                return false;
             }
             self.chunks.push(chunk);
         }
         if self.seen.insert(Value::object(mc, code).to_bits()) {
             self.functions.push(code);
         }
+        true
     }
 
     /// Adds the functions whose closures are in the module variables that `caller` reads or among its constants, which is where imports are, and does the same for the
@@ -208,14 +218,18 @@ pub(crate) fn compile_forms(forms: usize) -> Result<(), i32> {
     install(hot)
 }
 
-/// Compiles the chunks of the functions that run the most, and returns a value for [`install_code`], or `#f` if there are none. Each chunk is returned only once. From
-/// the first call on, the loop counts what runs. See the [module's docs](self).
+/// Has the loop count what runs from now on, for [`hot_code`].
+pub(crate) fn watch() -> Result<(), i32> {
+    with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
+        rt.stacks.functions().watch = true;
+        Ok(())
+    })
+}
+
+/// Compiles the chunks of the functions that run the most, and returns a value for [`install_code`], or `#f` if there are none. Each chunk is returned only once.
+/// See the [module's docs](self).
 pub fn hot_code() -> u64 {
     let made = crate::begin_run([]).and_then(|[]| {
-        with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| {
-            rt.stacks.functions().watch = true;
-            Ok(())
-        })?;
         calls::released(|mc| {
             let waiting = mc.root(HOT_CODE);
             let made = Chosen::take(mc).and_then(|chosen| compile(mc, chosen.chunks));

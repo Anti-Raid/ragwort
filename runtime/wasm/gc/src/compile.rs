@@ -91,7 +91,8 @@ impl OptionsRecord {
         let passes = u16::try_from(self.passes.get()).ok().and_then(Passes::from_bits).ok_or(ERR_INVALID_ARG)?;
         let cp0 = u16::try_from(self.cp0.get()).ok().and_then(Cp0Passes::from_bits).ok_or(ERR_INVALID_ARG)?;
         let flags = self.flags.get();
-        if flags & !(ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS | ragwort_wasm_layout::COMPILER_OPTIONS_LITE) != 0 {
+        let tier = ragwort_wasm_layout::COMPILER_OPTIONS_LITE | ragwort_wasm_layout::COMPILER_OPTIONS_AUTO;
+        if flags & !(ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS | tier) != 0 || flags & tier == ragwort_wasm_layout::COMPILER_OPTIONS_AUTO {
             return Err(ERR_INVALID_ARG);
         }
         let abort_trials = flags & ragwort_wasm_layout::COMPILER_OPTIONS_ABORT_TRIALS != 0;
@@ -105,9 +106,27 @@ impl OptionsRecord {
     }
 }
 
-/// Returns whether the compiler options record asks for the lite tier.
-fn wants_lite() -> bool {
-    OPTIONS.with(|record| record.flags.get() & ragwort_wasm_layout::COMPILER_OPTIONS_LITE != 0)
+/// How a load compiles its forms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Compiled,
+    Bytecode,
+    /// Bytecode that `gch_hot_code` can compile.
+    Auto,
+}
+
+impl Tier {
+    /// Returns the tier that the compiler options record asks for.
+    fn wanted() -> Self {
+        let flags = OPTIONS.with(|record| record.flags.get());
+        if flags & ragwort_wasm_layout::COMPILER_OPTIONS_AUTO != 0 || lite::COMPILE_AT_LOAD {
+            Tier::Auto
+        } else if flags & ragwort_wasm_layout::COMPILER_OPTIONS_LITE != 0 {
+            Tier::Bytecode
+        } else {
+            Tier::Compiled
+        }
+    }
 }
 
 /// Returns the byte address of the compiler options record, which `gch_init` fills with the defaults and the host may write
@@ -421,7 +440,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         Ok(options) => options,
         Err(status) => return report_u64(Err(status)),
     };
-    let lite = wants_lite() || lite::COMPILE_AT_LOAD;
+    let tier = Tier::wanted();
     let [name, sources, libraries, implicit] = match crate::begin_run([name, sources, libraries, implicit]) {
         Ok(args) => args,
         Err(status) => return report_u64(Err(status)),
@@ -459,7 +478,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         let inline_own = options.inlines_own();
         let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit, inline_own };
         let mut resolver = TableResolver(libraries);
-        let compiler = compiler_with(options, lite);
+        let compiler = compiler_with(options, tier);
         let _release = ReleaseOpen { compiler: &compiler, mc };
         let loaded = match load_with(mc, symbols, &src, &mut resolver, &compiler) {
             Ok(loaded) => loaded,
@@ -478,7 +497,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
     });
     let made = match compiled {
         Ok(None) => {
-            let linked = link_forms(lite);
+            let linked = link_forms(tier);
             pop_frame();
             linked
         }
@@ -501,7 +520,7 @@ pub fn type_module(name: u64, count: u32, constructors: u32) -> u64 {
         Ok(options) => options,
         Err(status) => return report_u64(Err(status)),
     };
-    let lite = wants_lite() || lite::COMPILE_AT_LOAD;
+    let tier = Tier::wanted();
     let types = crate::intrinsics::vector(count);
     if types == crate::ERROR_SENTINEL {
         return crate::ERROR_SENTINEL;
@@ -520,7 +539,7 @@ pub fn type_module(name: u64, count: u32, constructors: u32) -> u64 {
         for index in 0..items.len() {
             kinds.push(Shape::of_type(mc, items.get(index)).ok_or(ERR_TYPE)?);
         }
-        let compiler = compiler_with(options, lite);
+        let compiler = compiler_with(options, tier);
         let _release = ReleaseOpen { compiler: &compiler, mc };
         let loaded = Loaded::of_types(mc, symbols, name, &kinds, constructors != 0, &compiler).map_err(|error| match error {
             TypesError::Module(ModuleError::OutOfMemory) => ERR_OUT_OF_MEMORY,
@@ -533,7 +552,7 @@ pub fn type_module(name: u64, count: u32, constructors: u32) -> u64 {
     });
     let made = compiled.and_then(|()| {
         // The frame keeps the module while its code runs.
-        let ran = link_forms(lite).and_then(run_forms);
+        let ran = link_forms(tier).and_then(run_forms);
         pop_frame();
         ran
     });
@@ -557,11 +576,11 @@ fn run_forms(loaded: u64) -> Result<u64, i32> {
 }
 
 /// Returns the compiler of a load.
-fn compiler_with(options: CompilerOptions, lite: bool) -> Compiler<'static> {
-    if lite {
-        Compiler::Lite(LiteCompiler::new(&Access, options))
-    } else {
-        Compiler::Wasm(WasmCompiler::new(&Access, options))
+fn compiler_with(options: CompilerOptions, tier: Tier) -> Compiler<'static> {
+    match tier {
+        Tier::Compiled => Compiler::Wasm(WasmCompiler::new(&Access, options)),
+        Tier::Bytecode => Compiler::Lite(LiteCompiler::new(&Access, options, false)),
+        Tier::Auto => Compiler::Lite(LiteCompiler::new(&Access, options, true)),
     }
 }
 
@@ -657,10 +676,12 @@ const FRAME_FORMS: usize = 2;
 
 /// Links the forms of the newest load's frame in order, and returns what [`load_module`] returns for them.
 /// The forms of the lite tier need no linking.
-fn link_forms(lite: bool) -> Result<u64, i32> {
-    if lite {
+fn link_forms(tier: Tier) -> Result<u64, i32> {
+    if tier != Tier::Compiled {
         if lite::COMPILE_AT_LOAD {
             lite::compile_forms(FRAME_FORMS)?;
+        } else if tier == Tier::Auto {
+            lite::watch()?;
         }
         return load_result();
     }

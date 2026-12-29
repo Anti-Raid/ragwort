@@ -86,7 +86,7 @@ Before calling `gch_load_module`, you can tune compile-time vs. run-time speed b
 | --- | --- | --- | --- |
 | `+0` | `passes` | all bits set | Bitmask of optional compiler passes (`passes.cp0`, `passes.escapes`, ..., `passes.split`). |
 | `+4` | `cp0` | all bits set | Bitmask of optimizer/inliner sub-features (`cp0.inline`, ..., `cp0.facts`, `cp0.own`). `cp0.own` enables inlining functions defined inside the same module. `cp0.export` lets other modules inline the functions that a module exports. It costs some memory for each exported function. Clear it to save that memory: calls from other modules then become real calls, while struct constructors and accessors are still inlined. Load the Scheme libraries with it set, or every `+` and `car` in a script becomes a real call. |
-| `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). `compiler_options.lite` makes loads compile for `ragwort-lite`, the *experimental* small bytecode VM inside the runtime. It starts faster and runs slower. Both tiers have the whole language, and their code can call each other, so each load can use the setting that suits it. |
+| `+8` | `flags` | `0` | Diagnostic flags (`compiler_options.abort_trials` makes `cp0` abort every trial inline). `compiler_options.lite` makes loads compile for `ragwort-lite`, the *experimental* small bytecode VM inside the runtime. It starts faster and runs slower. Both tiers have the whole language, and their code can call each other, so each load can use the setting that suits it. `compiler_options.auto`, only together with `lite`, lets the runtime compile the functions of the load later. See [Compiling What Runs Often](#compiling-what-runs-often-gch_hot_code). |
 | `+12` | `own_inline_limit` | `0xFFFF_FFFF` (`no_limit`) | Budget (roughly 1 unit per AST operation/variable/constant) for inlining a module's own procedures. Set to `0` (or clear `cp0.own`) for faster single-pass compilation of large modules without waiting for all forms to be read first. |
 
 Setting any unrecognized bit makes `gch_load_module` fail with `ERR_INVALID_ARG`.
@@ -213,16 +213,20 @@ gch_hot_code() -> u64
 gch_install_code(hot: u64) -> i32
 ```
 
-A script that was loaded as bytecode (`compiler_options.lite`) starts fast and runs slower. These two exports let it start as bytecode and go on as compiled code where that pays off. *This is experimental.*
+Bytecode starts fast and runs slower. These two exports let a script start as bytecode and go on as compiled code where that pays off. *This is experimental.*
 
-1. **Call `gch_hot_code()` once** to have the runtime count what runs. This first call returns `#f`.
-2. **Call it again now and then**, for example after each event. It returns `#f` as long as nothing new ran often. Otherwise it compiles those functions and the ones that they call, and returns a value.
+1. **Load the script with the flags `compiler_options.lite` and `compiler_options.auto`.** From then on, the runtime counts what runs. Code that was loaded with `lite` alone stays bytecode, and so do its functions when a script with `auto` calls them.
+2. **Call `gch_hot_code()` now and then**, for example after each event. It returns `#f` as long as nothing new ran often. Otherwise it compiles those functions and the ones that they call, and returns a value.
 3. **Pass that value to `gch_install_code(hot)`.** This calls your `ragwort.host_link` for each new Wasm module, just as a load does. Keep `hot` in a root slot if other calls come in between.
 
-*(In Rust: `Host::hot_code()` and `Host::install_code(&hot)`.)*
+*(In Rust: `Tier::Auto` in the `CompilerOptions`, `Host::hot_code()` and `Host::install_code(&hot)`.)*
+
+**To compile on another thread**, get the Wasm bytes before you install. `hot` is a vector with one item for each module. Each item is a vector too, and its item 0 is a program value for `gch_program_code`. Compile those bytes on the other thread, let scripts run meanwhile, and call `gch_install_code(hot)` when the machine code is ready. Your `ragwort.host_link` gets the same bytes then, so it can look the finished module up. *(In Rust: `Host::hot_modules(&hot)`, and `Engine::prepare_code(&bytes)` on the other thread.)*
 
 Good to know:
 
+- One call returns at most 16 modules. If more functions are hot, the next call returns the rest.
+- `gch_hot_code` returns each function only once. If you never install `hot`, its functions stay in bytecode.
 - Every closure stays the same object with the same captured variables. Only its next call runs the compiled code.
 - **A call that waits goes on in compiled code once something returns into it.** So a coroutine that loops forever switches the next time it is resumed, even if its loop is at the top level of the script. In rare cases a waiting call has to finish as bytecode.
 - Top-level code without a loop runs only once and is never compiled.

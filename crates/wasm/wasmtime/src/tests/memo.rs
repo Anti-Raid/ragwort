@@ -71,3 +71,17 @@ fn a_dropped_instance_gives_its_modules_back() {
     drop(second);
     assert_eq!(names(&engine.memo), "c", "`c` is small enough to keep");
 }
+
+#[test]
+fn a_load_finds_what_another_thread_prepared() {
+    let engine = Wasmtime::new().expect("an engine");
+    let runtime = engine.load(&asset()).expect("the runtime compiles");
+    let mut user = instance(&engine, &runtime, &[]);
+    let other = engine.clone();
+    std::thread::spawn(move || other.prepare_code(&named(b'a'))).join().expect("the thread").expect("the code compiles");
+    let prepared = engine.memo.lock().expect("the memo").modules[&named(b'a')[..]].module.clone();
+    let loaded = Wasmtime::load_code(&mut context(&mut user), &named(b'a')).expect("the code loads");
+    assert!(wasmtime::Module::same(&prepared, &loaded));
+    assert!(engine.prepare_code(b"no module").is_err());
+    assert_eq!(names(&engine.memo), "a");
+}

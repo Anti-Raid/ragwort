@@ -595,6 +595,10 @@ impl Engine for Wasmtime {
         Memo::module(&claims.memo, &engine, bytes, &mut claims.held)
     }
 
+    fn prepare_code(&self, bytes: &[u8]) -> Result<(), EngineError> {
+        Memo::module(&self.memo, &self.engine, bytes, &mut Vec::new()).map(|_| ())
+    }
+
     fn table_size(runtime: &Self::Cx<'_>) -> Result<u32, EngineError> {
         let table = runtime.0.data().table.ok_or(EngineError::Missing(RUNTIME_TABLE))?;
         u32::try_from(table.size(&runtime.0)).map_err(|_| EngineError::Module("the function table is too large".to_string()))

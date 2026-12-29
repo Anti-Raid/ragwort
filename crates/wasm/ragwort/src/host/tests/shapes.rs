@@ -244,7 +244,7 @@ fn printed(loader: &mut Loader, value: &Root) -> String {
 #[test]
 fn a_program_and_a_host_share_a_table_type() {
     share_a_table_type(CompilerOptions::DEFAULT);
-    share_a_table_type(CompilerOptions { lite: true, ..CompilerOptions::DEFAULT });
+    share_a_table_type(CompilerOptions { tier: crate::host::Tier::Bytecode, ..CompilerOptions::DEFAULT });
 }
 
 fn share_a_table_type(options: CompilerOptions) {
@@ -284,7 +284,7 @@ fn share_a_table_type(options: CompilerOptions) {
 #[test]
 fn a_program_tests_for_a_type_that_the_host_made() {
     test_for_a_type_of_the_host(CompilerOptions::DEFAULT);
-    test_for_a_type_of_the_host(CompilerOptions { lite: true, ..CompilerOptions::DEFAULT });
+    test_for_a_type_of_the_host(CompilerOptions { tier: crate::host::Tier::Bytecode, ..CompilerOptions::DEFAULT });
 }
 
 fn test_for_a_type_of_the_host(options: CompilerOptions) {
@@ -369,7 +369,7 @@ fn a_host_and_a_program_agree_on_the_type_of_a_value() {
     assert!(host.table_type(pushed).expect("sound memory").is_none());
 }
 
-const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+const LITE: CompilerOptions = CompilerOptions { tier: crate::host::Tier::Bytecode, ..CompilerOptions::DEFAULT };
 
 /// Makes the module `bot/events` of `types` and adds it to the libraries of `loader`.
 fn add_types(loader: &mut Loader, types: &[&Shape], constructors: Constructors) -> Root {

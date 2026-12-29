@@ -40,12 +40,14 @@ use sites::SiteTable;
 pub struct LiteCompiler<'r> {
     runtime: &'r dyn RuntimeAccess,
     pub(crate) options: CompilerOptions,
+    /// Whether functions can be compiled later. Without this, they are in no [`Chunk`].
+    chunked: bool,
     chunk: RefCell<OpenChunk>,
 }
 
 impl<'r> LiteCompiler<'r> {
-    pub fn new(runtime: &'r dyn RuntimeAccess, options: CompilerOptions) -> Self {
-        LiteCompiler { runtime, options, chunk: RefCell::default() }
+    pub fn new(runtime: &'r dyn RuntimeAccess, options: CompilerOptions, chunked: bool) -> Self {
+        LiteCompiler { runtime, options, chunked, chunk: RefCell::default() }
     }
 
     pub(crate) fn compile<'id, 'gc>(
@@ -81,7 +83,7 @@ impl<'r> LiteCompiler<'r> {
             templates.push(Made { slot: snapshot.slot, inline, whole: snapshot.whole });
         }
         // Only code that runs while the program is compiled has no module.
-        let chunked = unit.and_then(module::Unit::module).is_some();
+        let chunked = self.chunked && unit.and_then(module::Unit::module).is_some();
         let thunk = self.link(mc, module, &constants, emitted.functions, names, chunked)?;
         Ok(Compiled { thunk, templates })
     }

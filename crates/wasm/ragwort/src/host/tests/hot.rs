@@ -2,7 +2,7 @@
 
 use crate::host::base::{Export, Word, objects};
 use ragwort_wasm_engine::layout::{INDEX_MASK, INDEX_SHIFT};
-use crate::host::{Host, Root, RunResult};
+use crate::host::{Host, Passes, Root, RunResult, Tier};
 
 use super::*;
 
@@ -13,7 +13,7 @@ impl Scripts {
     /// Returns a runtime that loads scripts as bytecode and notes what runs often. `source` is the module `bot`.
     fn noting(source: &str) -> Self {
         let mut loader = Loader::over(support::runtime(HEAP));
-        loader.options = LITE;
+        loader.options.tier = Tier::Auto;
         loader.add_scheme();
         loader.add("handlers", HANDLERS);
         // Bytecode has no modules to count.
@@ -250,6 +250,15 @@ fn compiled_code_answers_as_the_bytecode_it_was_made_from() {
         "(letrec ((even (lambda (n) (if (= n 0) 'even (odd (- n 1))))) (odd (lambda (n) (if (= n 0) 'odd (even (- n 1)))))) (list ((one even) x) ((one odd) x)))",
         "(let ((count 0)) (let ((up (lambda () (set! count (+ count 1)) count))) (one up) (up) (list (up) count)))",
         "(let ((made (map (lambda (n) (lambda (y) (list n x y))) '(1 2)))) (map (lambda (f) (f 'y)) made))",
+        // A call after a break leaves the guard, and the rest of the body does not. The handler reads what that rest wrote.
+        "(let ((state 'start)) (rg/block out (guard (e (#t (list state e))) (if (odd? x) (rg/break out (one x)) #f) (set! state 'later) (fails x))))",
+        "(let ((state 'start)) (guard (o (#t (list 'outer o))) (rg/block out (guard (e (#t (list state e))) (set! state 'inside) (if (odd? x) (rg/break out (fails x)) #f) (set! state (list state x)) (fails x)))))",
+        // Only the body of the inner guard writes what the outer handler reads.
+        "(let ((state 0)) (guard (e (#t (list 'outer state (error-object? e)))) (guard (e ((number? e) 0)) (set! state x) (vector-ref (vector 1 2) x))))",
+        "(let ((state 0)) (guard (e (#t (list 'outer state e))) (guard (e ((number? e) 0)) (guard (e ((string? e) 1)) (set! state (list x)) (fails 'x)))))",
+        // Something that is no list, with results that nothing needs.
+        "(guard (e (#t (error-object-kind e))) (begin (apply values 1 (cons 2 x)) 'no-list))",
+        "(guard (e (#t (error-object-kind e))) (begin (rg/intr/apply values (cons 2 x)) 'no-list))",
         // Winders, marks and escapes.
         "(guard (e (#t (list e x))) (dynamic-wind (lambda () (after-note 'in)) (lambda () (fails 1)) (lambda () (after-note 'out))))",
         "(call/ec (lambda (k) (dynamic-wind void (lambda () (for-each (lambda (n) (if (= n 2) (k (list 'left n)) (one n))) '(1 2 3))) void)))",
@@ -263,6 +272,80 @@ fn compiled_code_answers_as_the_bytecode_it_was_made_from() {
         assert!(!made.is_empty(), "program {number}");
         assert_eq!(scripts.run("(list ((handler) 7) ((handler) 8))"), expected, "program {number}");
     }
+}
+
+/// The body of the guard ends far from the first registers, and the handler begins with the first ones.
+#[test]
+fn a_handler_after_many_registers_reads_the_right_ones() {
+    let mut scripts = Scripts::noting("(provide warm turn one) (define (turn i) ((handler) 3)) (define one #f) (set! one (lambda (x) x))");
+    let (mut bindings, mut names) = (String::new(), String::new());
+    for number in 0..300 {
+        bindings += &format!("(v{number} (vector-ref v (if (eq? x {number}) 9 0)))");
+        names += &format!(" v{number}");
+    }
+    let guarded = format!("(guard (e (#t (list b a (error-object-kind e)))) (let* ({bindings}) (vector{names})))");
+    // In tail position, the body returns from there.
+    for whole in [guarded.clone(), format!("(let ((got {guarded})) (list got b a))")] {
+        let body = format!("(let ((a (one 1)) (b (one 2)) (v (vector 1 2))) {whole})");
+        scripts.bot(&format!("(define kept #f) (set! kept (lambda (x) {body})) (handle! kept)"));
+        let expected = scripts.run("(list ((handler) 0) ((handler) 1) ((handler) 299) ((handler) 1000))");
+        let largest = scripts.settle("(warm turn)").iter().map(Vec::len).max();
+        assert!(largest > Some(300_000), "a function that does not compile stays bytecode: {largest:?}");
+        assert_eq!(scripts.run("(list ((handler) 0) ((handler) 1) ((handler) 299) ((handler) 1000))"), expected);
+    }
+}
+
+/// Without the pass that turns local calls into jumps, a `continue` or a `break` is a call that the guards around it do not cover.
+#[test]
+fn a_continue_that_is_a_call_leaves_its_guard() {
+    let mut scripts = Scripts::noting("(provide warm turn one fails) (define (turn i) ((handler) 7)) (define one #f) (set! one (lambda (x) x)) (define fails #f) (set! fails (lambda (x) (raise (list 'raised x))))");
+    scripts.loader.options.passes.remove(Passes::CONTIFY);
+    // From here on, only the programs are new.
+    scripts.bot("(handle! (lambda (x) (guard (e (#t (list e))) (fails (one x)))))");
+    scripts.settle("(warm turn)");
+    for (number, body) in [
+        // The next round raises before its own guard starts.
+        "(guard (o (#t (list 'outer o))) (rg/loop l ((i 0)) (if (= i 2) (fails i) #f) (guard (e (#t (rg/break l (list 'inner i e)))) (one i) (rg/continue l (+ i 1)))))",
+        "(let ((state 'start)) (guard (o (#t (list 'outer state o))) (rg/loop l ((i 0)) (if (= i 2) (fails i) #f) (guard (e (#t (rg/break l (list 'inner state e)))) (set! state (list i)) (if (< i x) (rg/continue l (+ i 1)) #f) (rg/break l (one i))))))",
+        // The rest of the body is after the call, and the handler reads what it wrote.
+        "(let ((state 'start)) (rg/loop l ((i 0)) (guard (e (#t (rg/break l (list state e)))) (if (< i 2) (rg/continue l (+ i 1)) #f) (set! state (list 'later i)) (fails x))))",
+        "(let ((state 'start)) (rg/loop l ((i 0)) (guard (e (#t (rg/break l (list state (error-object? e))))) (if (< i 2) (rg/continue l (+ i 1)) #f) (set! state x) (rg/break l (vector-ref (vector 1 2) x)))))",
+        // No closure captures `i`, so it stays in a register.
+        "(rg/loop l ((i 0)) (guard (e (#t (rg/break l (list i e)))) (if (< i 2) (rg/continue l (+ i 1)) #f) (set! i (list 'later i)) (fails x)))",
+        "(guard (o (#t (list 'outer o))) (rg/loop l ((i 0)) (if (= i 2) (fails i) #f) (guard (e (#t (rg/break l (list 'inner i e)))) (if (< i 5) (rg/continue l (+ i 1)) #f) (set! i (one i)) (fails i))))",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        scripts.bot(&format!("(define kept #f) (set! kept (lambda (x) {body})) (handle! kept)"));
+        let expected = scripts.run("(list ((handler) 7) ((handler) 1))");
+        assert!(!scripts.settle("(warm turn)").is_empty(), "program {number} stays bytecode");
+        assert_eq!(scripts.run("(list ((handler) 7) ((handler) 1))"), expected, "program {number}");
+    }
+}
+
+/// More functions get hot than the list has room for, and more than one call compiles.
+#[test]
+fn every_function_that_is_hot_gets_its_turn() {
+    let mut scripts = Scripts::noting("(provide warm kept) (define kept (make-vector 40 #f))");
+    for number in 0..40 {
+        scripts.bot(&format!("(vector-set! kept {number} (lambda (x) (list x {number})))"));
+    }
+    assert_eq!(scripts.settle("(vector-for-each warm kept)").len(), 41, "`warm` and the others");
+    assert_eq!(scripts.bot("((vector-ref kept 39) 1)"), "(1 39)");
+}
+
+/// The functions are in one chunk, and the second gets hot before the first is installed. They have loops, since a function counts as running only in its own calls and
+/// loops.
+#[test]
+fn a_chunk_that_waits_for_the_host_is_not_compiled_again() {
+    let mut scripts = Scripts::noting("(provide warm first second) (define (first x) (let loop ((i 0)) (if (< i 9) (loop (+ i 1)) (list 1 x)))) (define (second x) (let loop ((i 0)) (if (< i 9) (loop (+ i 1)) (list 2 x))))");
+    scripts.bot("(warm first)");
+    let hot = scripts.hot().expect("what ran often");
+    scripts.bot("(warm second)");
+    assert!(scripts.hot().is_none());
+    scripts.loader.runtime.host().expect("memory").install_code(&hot).expect("the link");
+    assert_eq!(scripts.bot("(list (first 1) (second 2))"), "((1 1) (2 2))");
 }
 
 /// The host gets the chunk of the hot function and that of a function that it calls, each once.
@@ -448,4 +531,40 @@ fn hot_code_that_ran_out_of_fuel_can_be_asked_for_again() {
     scripts.bot("(warm first)");
     assert!(scripts.hot().is_none(), "all of it is compiled");
     assert_eq!(scripts.bot("(first 1)"), "(first 1)");
+}
+
+#[test]
+fn another_thread_can_compile_while_scripts_run() {
+    let mut scripts = Scripts::noting("(provide warm double) (define count 0) (define (double x) (set! count (+ count 1)) (list count (* 2 x)))");
+    scripts.bot("(warm double)");
+    let hot = scripts.hot().expect("what ran often");
+    let mut host = scripts.loader.runtime.host().expect("memory");
+    let wasm = host.hot_modules(&hot).expect("the modules");
+    let copied = modules(&mut host, &hot);
+    assert!(!wasm.is_empty() && wasm.len() == copied.len());
+    for (wasm, copied) in wasm.iter().zip(&copied) {
+        assert!(wasm.starts_with(b"\0asm") && copied.ends_with(wasm));
+    }
+    let engine = support::shared().0.clone();
+    std::thread::scope(|scope| {
+        let compile = scope.spawn(move || wasm.iter().try_for_each(|bytes| engine.prepare_code(bytes)));
+        assert_eq!(scripts.bot("(double 1)"), "(3001 2)");
+        compile.join().expect("the thread").expect("the modules compile");
+    });
+    scripts.loader.runtime.collect().expect("a collection");
+    scripts.loader.runtime.host().expect("memory").install_code(&hot).expect("the link");
+    assert_eq!(scripts.bot("(double 2)"), "(3002 4)");
+    assert!(scripts.hot().is_none());
+}
+
+#[test]
+fn only_the_auto_tier_is_compiled_later() {
+    let mut scripts = Scripts::noting("(provide warm)");
+    for (tier, modules) in [(Tier::Bytecode, 1), (Tier::Auto, 1)] {
+        // `warm` is hot in the first round, and the function in the second.
+        scripts.loader.options.tier = tier;
+        scripts.bot("(define (f x) (list x x)) (handle! f)");
+        assert_eq!(scripts.settle("(warm (handler))").len(), modules, "{tier:?}");
+        assert_eq!(scripts.run("((handler) 1)"), "(1 1)");
+    }
 }

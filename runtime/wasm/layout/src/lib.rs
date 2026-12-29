@@ -734,6 +734,8 @@ pub const COMPILER_OPTIONS_OWN_INLINE_LIMIT: u32 = std::mem::offset_of!(Compiler
 pub const COMPILER_OPTIONS_ABORT_TRIALS: u32 = 1;
 /// The flag that makes a load compile for the lite tier.
 pub const COMPILER_OPTIONS_LITE: u32 = 2;
+/// The flag, only with [`COMPILER_OPTIONS_LITE`], that lets `gch_hot_code` compile the functions of a load once they run often.
+pub const COMPILER_OPTIONS_AUTO: u32 = 4;
 /// The `own_inline_limit` that sets no limit, the default.
 pub const OWN_INLINE_NO_LIMIT: u32 = u32::MAX;
 /// The bits of the record's `passes`, by name: the `Passes` of `ragwort-compiler`, whose tests check them.
@@ -1223,6 +1225,7 @@ pub fn facts() -> Vec<Fact> {
     facts.add("host_flag.reorder", HOST_FLAG_REORDER);
     facts.add("compiler_options.abort_trials", COMPILER_OPTIONS_ABORT_TRIALS);
     facts.add("compiler_options.lite", COMPILER_OPTIONS_LITE);
+    facts.add("compiler_options.auto", COMPILER_OPTIONS_AUTO);
     facts.add("compiler_options.no_limit", OWN_INLINE_NO_LIMIT);
     for &(name, bit) in PASS_BITS {
         facts.add(&format!("passes.{name}"), bit);

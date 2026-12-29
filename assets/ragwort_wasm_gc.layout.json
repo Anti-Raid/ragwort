@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x3207059a8a7fc01a",
+  "stamp": "0x47bb864151338f85",
   "objects": {
     "pair": {
       "number": 15,
@@ -423,6 +423,7 @@
   "host_flag.reorder": { "type": "u32", "value": 2 },
   "compiler_options.abort_trials": { "type": "u32", "value": 1 },
   "compiler_options.lite": { "type": "u32", "value": 2 },
+  "compiler_options.auto": { "type": "u32", "value": 4 },
   "compiler_options.no_limit": { "type": "u32", "value": 4294967295 },
   "passes.cp0": { "type": "u32", "value": 1 },
   "passes.escapes": { "type": "u32", "value": 2 },

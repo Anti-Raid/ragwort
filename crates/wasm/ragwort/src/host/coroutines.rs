@@ -3,6 +3,7 @@
 use std::iter;
 
 use ragwort_wasm_engine::layout::{
+    PROGRAM_CODE_BYTES,
     COROUTINE_STATE_CLOSING, COROUTINE_STATE_RUNNING, COROUTINE_STATE_SUSPENDED, COROUTINE_STATE_WAITING, RUN_STATUS_HOST_YIELDED,
     RUN_STATUS_RAISED, RUN_STATUS_RETURNED, RUN_STATUS_YIELDED, VALUE_FALSE, VALUE_VOID,
 };
@@ -220,8 +221,8 @@ impl Host<'_> {
         }
     }
 
-    /// Compiles the bytecode functions that ran the most since the last call, together with those that they call. Returns `None` if there are none. The first
-    /// call starts the counting. Give the result to [`Host::install_code`].
+    /// Compiles the functions of [`Tier::Auto`](crate::host::Tier::Auto) that ran the most since the last call, together with those that they call. Returns `None`
+    /// if there are none. Give the result to [`Host::install_code`].
     pub fn hot_code(&mut self) -> Result<Option<Root>, Fault> {
         let made = self.call_running(Export::HotCode, &[])?;
         let mut hot = None;
@@ -230,6 +231,31 @@ impl Host<'_> {
         }
         self.base.pop_args(1)?;
         Ok(hot)
+    }
+
+    /// Returns the Wasm modules of `hot`, which [`Host::hot_code`] returned. [`Host::install_code`] compiles them to machine code, which takes most of its
+    /// time. To do that on another thread, call [`Engine::prepare_code`](ragwort_wasm_engine::Engine::prepare_code) there for each of them, and install `hot`
+    /// after that. Scripts can run in between.
+    pub fn hot_modules(&mut self, hot: &Root) -> Result<Vec<Vec<u8>>, Fault> {
+        let mut programs = Vec::new();
+        for form in self.vector_items(self.read_root(hot)?.word())? {
+            programs.push(*self.vector_items(form)?.first().ok_or(Fault::Malformed)?);
+        }
+        let mut modules = Vec::with_capacity(programs.len());
+        for program in programs {
+            let len = self.base.call_status(Export::ProgramCode, &[program.bits()])?;
+            modules.push(self.base.scratch(len)?.get(PROGRAM_CODE_BYTES as usize..).ok_or(Fault::Malformed)?.to_vec());
+        }
+        Ok(modules)
+    }
+
+    fn vector_items(&self, vector: Word) -> Result<Vec<Word>, Fault> {
+        let vector = self.base.value(vector)?.view_cells::<objects::Vector>()?.ok_or(Fault::Malformed)?;
+        let mut items = Vec::new();
+        while let Some(item) = vector.item(items.len()) {
+            items.push(item.word());
+        }
+        Ok(items)
     }
 
     /// Has the functions of `hot` run as compiled code from their next call on.

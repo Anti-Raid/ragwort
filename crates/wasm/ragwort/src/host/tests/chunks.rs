@@ -533,7 +533,9 @@ fn a_coroutine_that_a_limit_stopped_can_be_reset() {
     let fill = "(require scheme) (define (build n l) (if (= n 0) l (build (- n 1) (cons n l)))) (length (build 100000000 '()))";
     let cases = [(spin, 1 << 20, Fault::OutOfFuel), (fill, FUEL, Fault::OutOfMemory)];
     for (index, (source, fuel, fault)) in cases.into_iter().cycle().take(4).enumerate() {
-        chunks.loader.options.lite = index >= 2;
+        if index >= 2 {
+            chunks.loader.options.tier = crate::host::Tier::Bytecode;
+        }
         assert_eq!(chunks.try_load(source, fuel).err(), Some(fault));
         assert_eq!(chunks.last("(require scheme) (+ 1 1)"), "2", "{source}");
         assert_eq!(chunks.try_load(source, fuel).err(), Some(fault));

@@ -4,7 +4,7 @@ use ragwort::host::{CompilerOptions, Cp0Passes, Passes};
 
 use super::*;
 
-const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+const LITE: CompilerOptions = CompilerOptions { tier: ragwort::host::Tier::Bytecode, ..CompilerOptions::DEFAULT };
 
 /// Creates a runtime with a heap of `bytes` bytes whose libraries are loaded on the lite tier.
 fn lite_arena(bytes: usize) -> Repl {

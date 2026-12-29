@@ -6,7 +6,7 @@ use super::nested::nested;
 use super::yields::{Waits, unwound};
 use super::*;
 
-const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+const LITE: CompilerOptions = CompilerOptions { tier: crate::host::Tier::Bytecode, ..CompilerOptions::DEFAULT };
 
 const KIND: &str = "(define (kind thunk) (guard (e (#t (if (error-object? e) (list (error-object-kind e) (error-object-message e) (error-object-irritants e)) (list 'raised e)))) (thunk)))";
 

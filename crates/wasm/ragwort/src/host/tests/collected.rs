@@ -524,7 +524,7 @@ fn a_compaction_that_fails_leaves_the_runtime_as_it_was() {
     assert_eq!(scripts.run("((handler) 1)"), "(kept 1)");
 }
 
-const LITE: CompilerOptions = CompilerOptions { lite: true, ..CompilerOptions::DEFAULT };
+const LITE: CompilerOptions = CompilerOptions { tier: crate::host::Tier::Bytecode, ..CompilerOptions::DEFAULT };
 
 #[test]
 fn bytecode_functions_keep_their_slots_through_a_compaction() {

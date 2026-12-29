@@ -109,6 +109,14 @@ pub trait Engine: Sized + 'static {
     /// Compiles a module from inside a call into the host, where the engine is reached through `runtime`.
     fn load_code(runtime: &mut Self::Cx<'_>, bytes: &[u8]) -> Result<Self::Module, EngineError>;
 
+    /// Compiles the module `bytes` ahead of its [`Engine::load_code`], which then finds it done. Clones of an engine share what is compiled, so another thread can
+    /// do this while a runtime goes on. The engine may let go of a module that no instance uses, and then the load compiles it again.
+    ///
+    /// An engine that keeps no compiled modules only checks `bytes`.
+    fn prepare_code(&self, bytes: &[u8]) -> Result<(), EngineError> {
+        self.load(bytes).map(|_| ())
+    }
+
     /// Returns how many slots the function table of `runtime` has now. The runtime grows the table for functions of its own too, so new code goes
     /// above this size or into slots that dead code had.
     fn table_size(runtime: &Self::Cx<'_>) -> Result<u32, EngineError>;
