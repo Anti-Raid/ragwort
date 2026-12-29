@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 326" width="760" height="326" role="img" aria-label="cp0 iterative worklist machine with src, todo, stacks, out, and inlining feedback loop">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5"/>
+    </marker>
+    <style>
+      .bg { fill: #fafbfc; stroke: #d0d7de; stroke-width: 1.5; }
+      .src-box { fill: #f8fafc; stroke: #475569; stroke-width: 1.8; }
+      .todo-box { fill: #eef2ff; stroke: #4f46e5; stroke-width: 2; }
+      .out-box { fill: #ecfdf5; stroke: #059669; stroke-width: 1.8; }
+      .stack-box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .pill { fill: #eef2ff; stroke: #818cf8; stroke-width: 1.5; }
+      .title { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .todo-title { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 700; fill: #312e81; }
+      .out-title { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 700; fill: #065f46; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; fill: #475569; }
+      .stack-hdr { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 700; fill: #64748b; text-transform: uppercase; letter-spacing: 0.6px; }
+      .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; fill: #1e293b; }
+      .pill-text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; font-weight: 600; fill: #3730a3; }
+      .line { stroke: #475569; stroke-width: 1.8; fill: none; }
+      .loop-line { stroke: #4f46e5; stroke-width: 1.8; fill: none; stroke-dasharray: 6 4; }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="756" height="322" rx="12" class="bg"/>
+
+  <!-- src -->
+  <rect x="30" y="30" width="200" height="64" rx="10" class="src-box"/>
+  <text x="130" y="56" text-anchor="middle" class="title">src</text>
+  <text x="130" y="76" text-anchor="middle" class="sub">input L2 AST table</text>
+
+  <!-- src -> todo -->
+  <line x1="230" y1="62" x2="274" y2="62" class="line" marker-end="url(#arrow)"/>
+
+  <!-- todo -->
+  <rect x="278" y="30" width="204" height="64" rx="10" class="todo-box"/>
+  <text x="380" y="56" text-anchor="middle" class="todo-title">todo: Vec&lt;Task&gt;</text>
+  <text x="380" y="76" text-anchor="middle" class="sub">iterative LIFO worklist</text>
+
+  <!-- todo -> out -->
+  <line x1="482" y1="62" x2="526" y2="62" class="line" marker-end="url(#arrow)"/>
+
+  <!-- out -->
+  <rect x="530" y="30" width="200" height="64" rx="10" class="out-box"/>
+  <text x="630" y="56" text-anchor="middle" class="out-title">out</text>
+  <text x="630" y="76" text-anchor="middle" class="sub">output L2 AST table</text>
+
+  <!-- todo -> stacks -->
+  <line x1="380" y1="94" x2="380" y2="126" class="line" marker-end="url(#arrow)"/>
+
+  <!-- working stacks -->
+  <rect x="278" y="130" width="204" height="96" rx="10" class="stack-box"/>
+  <text x="380" y="150" text-anchor="middle" class="stack-hdr">Working Stacks</text>
+  <line x1="296" y1="158" x2="464" y2="158" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="380" y="177" text-anchor="middle" class="code">vals: Vec&lt;Id&lt;'d&gt;&gt;</text>
+  <text x="380" y="196" text-anchor="middle" class="code">lets: Vec&lt;LetFrame&gt;</text>
+  <text x="380" y="215" text-anchor="middle" class="code">arms: Vec&lt;Arm&gt;</text>
+
+  <!-- Feedback loop: out -> src -->
+  <path d="M 630 94 L 630 264 Q 630 272 622 272 L 138 272 Q 130 272 130 264 L 130 100" class="loop-line" marker-end="url(#arrow-indigo)"/>
+  <rect x="258" y="257" width="244" height="30" rx="15" class="pill"/>
+  <text x="380" y="276" text-anchor="middle" class="pill-text">copy_clause() / expand()</text>
+
+  <!-- Caption -->
+  <text x="380" y="307" text-anchor="middle" class="sub">Inlined code is copied back into <tspan class="code">src</tspan> so the exact same loop optimizes it in the caller's context</text>
+</svg>

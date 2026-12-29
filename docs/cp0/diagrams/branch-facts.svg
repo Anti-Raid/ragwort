@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 416" width="760" height="416" role="img" aria-label="Flow-sensitive branch fact scoping in cp0 for if expressions">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .bg { fill: #fafbfc; stroke: #d0d7de; stroke-width: 1.5; }
+      .expr-box { fill: #f1f5f9; stroke: #475569; stroke-width: 1.6; }
+      .step1 { fill: #eff6ff; stroke: #3b82f6; stroke-width: 1.6; }
+      .step2 { fill: #ecfdf5; stroke: #10b981; stroke-width: 1.6; }
+      .step3 { fill: #fffbeb; stroke: #f59e0b; stroke-width: 1.6; }
+      .step4 { fill: #faf5ff; stroke: #a855f7; stroke-width: 1.6; }
+      .step5 { fill: #f8fafc; stroke: #64748b; stroke-width: 1.6; }
+      .expr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .num { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #ffffff; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; fill: #334155; }
+      .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.8px; fill: #1e293b; }
+      .spine { stroke: #94a3b8; stroke-width: 2; fill: none; }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="756" height="412" rx="12" class="bg"/>
+
+  <!-- Top expression -->
+  <rect x="130" y="18" width="500" height="40" rx="20" class="expr-box"/>
+  <text x="380" y="43" text-anchor="middle" class="expr">(if (pair? x)   then-branch   else-branch)</text>
+
+  <!-- Vertical timeline spine -->
+  <line x1="60" y1="88" x2="60" y2="366" class="spine"/>
+
+  <!-- Step 1 -->
+  <circle cx="60" cy="100" r="13" fill="#3b82f6"/>
+  <text x="60" y="104" text-anchor="middle" class="num">1</text>
+  <rect x="92" y="76" width="636" height="48" rx="8" class="step1"/>
+  <text x="110" y="96" class="title">Record positive facts before <tspan class="code">then</tspan></text>
+  <text x="110" y="114" class="sub">Set <tspan class="code">pred_facts[(pair?, x)] = true</tspan> and <tspan class="code">truthy_vars.insert(x)</tspan></text>
+
+  <!-- Step 2 -->
+  <circle cx="60" cy="162" r="13" fill="#10b981"/>
+  <text x="60" y="166" text-anchor="middle" class="num">2</text>
+  <rect x="92" y="138" width="636" height="48" rx="8" class="step2"/>
+  <text x="110" y="158" class="title">Run <tspan class="code">Task::Arm(then-branch)</tspan></text>
+  <text x="110" y="176" class="sub">Everything inside <tspan class="code">then</tspan> sees <tspan class="code">(pair? x) == #t</tspan> (and disjoint predicates like <tspan class="code">string?</tspan> as <tspan class="code">#f</tspan>)</text>
+
+  <!-- Step 3 -->
+  <circle cx="60" cy="234" r="13" fill="#f59e0b"/>
+  <text x="60" y="238" text-anchor="middle" class="num">3</text>
+  <rect x="92" y="200" width="636" height="68" rx="8" class="step3"/>
+  <text x="110" y="220" class="title">Run <tspan class="code">Task::PredElse</tspan> (flip facts for <tspan class="code">else</tspan>)</text>
+  <text x="110" y="239" class="sub">&#8226; Remove <tspan class="code">truthy_vars(x)</tspan> if newly added  &#8226; Restore <tspan class="code">subst(x)</tspan> if sole-value predicate (e.g. <tspan class="code">null?</tspan>)</text>
+  <text x="110" y="257" class="sub">&#8226; Flip <tspan class="code">pred_facts[(pair?, x)] = false</tspan></text>
+
+  <!-- Step 4 -->
+  <circle cx="60" cy="306" r="13" fill="#a855f7"/>
+  <text x="60" y="310" text-anchor="middle" class="num">4</text>
+  <rect x="92" y="282" width="636" height="48" rx="8" class="step4"/>
+  <text x="110" y="302" class="title">Run <tspan class="code">Task::Arm(else-branch)</tspan></text>
+  <text x="110" y="320" class="sub">Everything inside <tspan class="code">else</tspan> sees <tspan class="code">(pair? x) == #f</tspan></text>
+
+  <!-- Step 5 -->
+  <circle cx="60" cy="368" r="13" fill="#64748b"/>
+  <text x="60" y="372" text-anchor="middle" class="num">5</text>
+  <rect x="92" y="344" width="636" height="48" rx="8" class="step5"/>
+  <text x="110" y="364" class="title">Run <tspan class="code">Task::PredDone</tspan> (cleanup &amp; assemble)</text>
+  <text x="110" y="382" class="sub">Restore <tspan class="code">pred_facts[(pair?, x)]</tspan> to its prior value, then emit <tspan class="code">If(test, then', else')</tspan></text>
+</svg>

@@ -107,7 +107,8 @@ impl<'gc> Chosen<'gc> {
         }
     }
 
-    /// Adds the functions whose closures are in the module variables that `caller` reads, and does the same for the functions inside it.
+    /// Adds the functions whose closures are in the module variables that `caller` reads or among its constants, which is where imports are, and does the same for the
+    /// functions inside it.
     fn add_callees(&mut self, mc: &Mutation<'gc>, caller: Gc<'gc, LiteCode>) -> Result<(), i32> {
         let mut todo = vec![caller];
         while let Some(code) = todo.pop() {
@@ -115,7 +116,11 @@ impl<'gc> Chosen<'gc> {
             let (constants, variables) = (code.items(mc), ModuleFields::items(module, mc));
             mc.spend_work((body.ops.len() + constants.len()) as u64).map_err(crate::code)?;
             for index in 0..constants.len() {
-                todo.extend(constants.get(index).downcast::<LiteCode>(mc));
+                let constant = constants.get(index);
+                todo.extend(constant.downcast::<LiteCode>(mc));
+                if let Some(callee) = LiteCompiler::code_of(mc, constant) {
+                    self.add(mc, callee);
+                }
             }
             for op in body.ops.iter().filter_map(|word| Op::unpack(*word)) {
                 if let Op::Load { slot, .. } | Op::LoadChecked { slot, .. } = op
@@ -129,22 +134,25 @@ impl<'gc> Chosen<'gc> {
     }
 }
 
-/// Compiles `chunks`, and returns the value for [`install`], or `#f` if there are none.
+/// Compiles `chunks`, and returns the value for [`install`], or `#f` if there are none. If this fails, all of them can be compiled later, but for those that are too
+/// large.
 fn compile<'gc>(mc: &Mutation<'gc>, chunks: Vec<Chunk<'gc>>) -> Result<u64, i32> {
     let options = load_options()?;
     let mut forms = Vec::with_capacity(chunks.len());
+    let mut compiled = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        chunk.set_state(mc, Value::TRUE);
         let compiler = WasmCompiler::new(&Access, options);
         let made = compiler.compile_running(mc, &chunk.functions(mc), hosts().hosts).and_then(|form| compiler.finish(mc).map(|()| form));
         let form = match made.map_err(crate::compile::compile_error_status) {
             Ok(form) => form,
-            Err(ERR_OUT_OF_WORK) => return Err(ERR_OUT_OF_WORK),
-            // A bug of the compiler, which a test build does not hide.
-            Err(status) if COMPILE_AT_LOAD && status != ERR_OUT_OF_MEMORY => return Err(status),
-            // The chunk is too large, or there is no memory to compile it. It stays in bytecode.
-            Err(_) => {
+            Err(status) => {
                 compiler.release(mc);
+                // A test build does not hide a bug of the compiler.
+                if status == ERR_OUT_OF_WORK || (COMPILE_AT_LOAD && status != ERR_OUT_OF_MEMORY) {
+                    return Err(status);
+                }
+                // The chunk is too large, or there is no memory to compile it. It stays in bytecode.
+                chunk.set_state(mc, Value::TRUE);
                 continue;
             }
         };
@@ -155,11 +163,16 @@ fn compile<'gc>(mc: &Mutation<'gc>, chunks: Vec<Chunk<'gc>>) -> Result<u64, i32>
             items.push(function.handovers.map_or(Value::FALSE, |handovers| handovers.value(mc)));
         }
         forms.push(Vectors::new(mc).from_slice(&items).map_err(code)?.value(mc));
+        compiled.push(chunk);
     }
     if forms.is_empty() {
         return Ok(Value::FALSE.to_bits());
     }
-    Ok(Vectors::new(mc).from_slice(&forms).map_err(code)?.value(mc).to_bits())
+    let hot = Vectors::new(mc).from_slice(&forms).map_err(code)?.value(mc).to_bits();
+    for chunk in compiled {
+        chunk.set_state(mc, Value::TRUE);
+    }
+    Ok(hot)
 }
 
 /// Whether each load runs its functions as compiled chunks from the start, to test all code that way.
@@ -203,7 +216,15 @@ pub fn hot_code() -> u64 {
             rt.stacks.functions().watch = true;
             Ok(())
         })?;
-        calls::released(|mc| compile(mc, Chosen::take(mc)?.chunks))
+        calls::released(|mc| {
+            let waiting = mc.root(HOT_CODE);
+            let made = Chosen::take(mc).and_then(|chosen| compile(mc, chosen.chunks));
+            if made.is_err() {
+                // Each function is noted only once.
+                mc.set_root(HOT_CODE, waiting);
+            }
+            made
+        })
     });
     if let Err(status) = made {
         set_last_error(status);

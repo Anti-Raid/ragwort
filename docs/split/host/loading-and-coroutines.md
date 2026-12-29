@@ -227,6 +227,7 @@ Good to know:
 - **A call that waits goes on in compiled code once something returns into it.** So a coroutine that loops forever switches the next time it is resumed, even if its loop is at the top level of the script. In rare cases a waiting call has to finish as bytecode.
 - Top-level code without a loop runs only once and is never compiled.
 - Functions are compiled in groups that depend only on the source, never on what a tenant runs. Tenants that run the same script therefore get the same Wasm bytes, and a cache of compiled modules helps all of them.
+- Compiling uses fuel. If `gch_hot_code` runs out of it, nothing is lost: give the runtime more fuel and call it again. It starts over, so give it enough for the whole compile.
 - A function that is too large to compile, or for which there is no memory, stays in bytecode.
 
 ---

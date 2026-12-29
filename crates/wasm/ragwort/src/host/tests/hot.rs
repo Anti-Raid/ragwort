@@ -404,3 +404,48 @@ fn the_guards_of_a_function_cost_work_in_proportion() {
     }
     assert!(spent[1] < 8 * spent[0], "{spent:?}");
 }
+
+/// `first` calls the other two so rarely that they do not get hot themselves.
+#[test]
+fn hot_code_comes_with_what_it_calls_in_every_module() {
+    let mut scripts = Scripts::noting("(provide warm)");
+    scripts.loader.add("tools", "(require scheme) (provide last-of) (define (last-of x) (if (pair? (cdr x)) (last-of (cdr x)) (car x)))");
+    let mut source = String::from("(require scheme bot tools handlers) (define second #f) (set! second (lambda (x) (vector x)))\n");
+    // The functions between the two fill the chunk of `second`.
+    for number in 0..60 {
+        source += &format!("(define (between{number} x y) (list (vector x y {number}) (cons y x) (vector y x) (list x y x y)))\n");
+    }
+    source += "(define (first x) (let loop ((n 0)) (cond ((< n 3) (loop (+ n 1))) ((eq? x 'rarely) (list (second x) (last-of (list 1 x)))) (else x)))) (handle! first)";
+    scripts.loader.last(&source);
+    scripts.bot("(warm (handler))");
+    let hot = scripts.hot().expect("something that ran often");
+    let mut host = scripts.loader.runtime.host().expect("memory");
+    // Those of `warm`, `first`, `second` and `last-of`.
+    assert_eq!(modules(&mut host, &hot).len(), 4);
+    host.install_code(&hot).expect("the link");
+    assert_eq!(scripts.run("((handler) 'rarely)"), "(#(rarely) rarely)");
+}
+
+#[test]
+fn hot_code_that_ran_out_of_fuel_can_be_asked_for_again() {
+    let mut scripts = Scripts::noting("(provide warm first) (define second #f) (set! second (lambda (x) (list x))) (define (first x) (cons 'first (second x)))");
+    scripts.bot("(warm first)");
+    let (mut fuel, mut failed) = (1, 0);
+    let hot = loop {
+        let mut host = scripts.loader.runtime.host().expect("memory");
+        host.set_fuel(fuel).expect("a running runtime");
+        match host.hot_code() {
+            Ok(hot) => break hot.expect("what ran often"),
+            Err(Fault::OutOfFuel) => failed += 1,
+            Err(fault) => panic!("{fault:?}"),
+        }
+        fuel += 1;
+    };
+    assert!(failed > 10, "{failed}");
+    let mut host = scripts.loader.runtime.host().expect("memory");
+    host.set_fuel(FUEL).expect("a running runtime");
+    host.install_code(&hot).expect("the link");
+    scripts.bot("(warm first)");
+    assert!(scripts.hot().is_none(), "all of it is compiled");
+    assert_eq!(scripts.bot("(first 1)"), "(first 1)");
+}
