@@ -35,7 +35,7 @@ mod function;
 mod known;
 mod locals;
 
-use flow::{Flow, Resume};
+use flow::{Stop, Flow, Resume};
 pub use builder::Builder;
 
 #[cfg(test)]
@@ -177,6 +177,70 @@ pub struct Compiled<'gc> {
     /// The form's number `k` in a module of several forms, whose `init` export is `init<k>`, or `None` for a module of one
     /// form, whose export is `init`.
     pub init: Option<u32>,
+    /// For functions that were made from bytecode.
+    pub handovers: Vec<Handover<'gc>>,
+}
+
+/// How a bytecode frame that waits for a call becomes the record of the same call. See [`crate::lite::Handovers`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Handover<'gc> {
+    /// The function of the program.
+    pub function: u32,
+    /// The operation after the call.
+    pub next: u32,
+    /// The table slot of the call's resume function, counted from that of the form's body.
+    pub resume: u32,
+    /// Where the frame has the values that the record holds, in order.
+    pub values: Vec<Origin<'gc>>,
+}
+
+/// Where a waiting bytecode frame has a value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Origin<'gc> {
+    /// It is the closure of the frame.
+    This,
+    Register(u32),
+    Upvalue(u32),
+    Constant(Value<'gc>),
+}
+
+impl<'gc> Handover<'gc> {
+    /// Returns those of the calls in [`l5::Function::waits`] of `function`, which is number `index`. `resumes` has the table slot of each resume function, and `body` is that of the
+    /// form's body. A call that needs a value which the frame does not have is left out.
+    fn of(mc: &Mutation<'gc>, function: &l5::Function<'_, 'gc>, flow: &Flow, resumes: &HashMap<u32, u32>, index: usize, body: u32) -> Result<Vec<Self>, CompileError> {
+        let mut handovers = Vec::new();
+        if function.waits.is_empty() {
+            return Ok(handovers);
+        }
+        let mut made = HashMap::from([(function.this, Origin::This)]);
+        for block in function.blocks.iter() {
+            mc.spend_work(block.insts.len() as u64)?;
+            for inst in block.insts.iter() {
+                match inst {
+                    Inst::Const(dst, value) => _ = made.insert(*dst, Origin::Constant(*value)),
+                    Inst::Upvalue(dst, index) => _ = made.insert(*dst, Origin::Upvalue(*index)),
+                    _ => {}
+                }
+            }
+        }
+        let waits: HashMap<l5::Val, &l5::Wait> = function.waits.iter().map(|wait| (wait.result, wait)).collect();
+        for node in &flow.nodes {
+            let Stop::Call { inst, next } = node.stop else { continue };
+            let (Some(&resume), Some(call)) = (resumes.get(&next), function.blocks[node.block as usize].insts.get(inst)) else { continue };
+            let Some(wait) = call.defs().first().and_then(|result| waits.get(result)) else { continue };
+            let live = &flow.live_in[next as usize];
+            mc.spend_work((wait.registers.len() + live.len()) as u64)?;
+            let registers: HashMap<l5::Val, u32> = wait.registers.iter().copied().collect();
+            let mut values = Vec::with_capacity(live.len());
+            for value in live {
+                values.extend(registers.get(value).map(|&register| Origin::Register(register)).or_else(|| made.get(value).copied()));
+            }
+            if values.len() == live.len() {
+                handovers.push(Handover { function: index as u32, next: wait.next, resume: resume - body, values });
+            }
+        }
+        Ok(handovers)
+    }
 }
 
 /// Returns whether `bits` refers to an object.
@@ -506,9 +570,9 @@ fn compile_with_hosts<'gc>(
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
 ) -> Result<Compiled<'gc>, CompileError> {
     let mut builder = Builder::new();
-    let (form, constants) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, origins, "init", HostImports { hosts, only_used: true })?;
+    let (form, constants, handovers) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, origins, "init", HostImports { hosts, only_used: true })?;
     let linked = builder.finish();
-    Ok(Compiled { bytes: linked.bytes, constants, table_size: linked.table_size, root: form.root, slots: form.slots, cells: form.cells, init: None })
+    Ok(Compiled { bytes: linked.bytes, constants, table_size: linked.table_size, root: form.root, slots: form.slots, cells: form.cells, init: None, handovers })
 }
 
 /// The most fixed arguments of a host call that uses a typed `ragwort.host/<name>` import.
@@ -583,7 +647,7 @@ fn next_form<'gc>(
     let builder = &mut open.builder;
     let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
     let init = format!("init{number}");
-    let (form, constants) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, names, &init, HostImports { hosts, only_used: false })?;
+    let (form, constants, handovers) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, names, &init, HostImports { hosts, only_used: false })?;
     Ok(Compiled {
         bytes: Vec::new(),
         constants,
@@ -592,6 +656,7 @@ fn next_form<'gc>(
         slots: form.slots,
         cells: form.cells,
         init: Some(number),
+        handovers,
     })
 }
 
@@ -606,16 +671,18 @@ impl OpenModule {
     }
 }
 
-/// Adds `program` to `open` as its next form, and returns the form's program value.
+/// Adds `program` to `open` as its next form, and returns the form's program value and its handovers.
 pub(crate) fn add_form<'gc>(
     mc: &Mutation<'gc>,
     program: &l5::Program<'_, 'gc>,
     names: &ir::Origins<'gc>,
     hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
     open: &mut OpenModule,
-) -> Result<Value<'gc>, CompileError> {
+) -> Result<(Value<'gc>, Vec<Handover<'gc>>), CompileError> {
     let cell = open.next_cell(mc, program)?;
-    next_form(mc, program, names, hosts, open)?.to_shared_value(mc, cell)
+    let mut form = next_form(mc, program, names, hosts, open)?;
+    let handovers = std::mem::take(&mut form.handovers);
+    Ok((form.to_shared_value(mc, cell)?, handovers))
 }
 
 /// Whether every form is compiled through its bytecode, to test and measure that way.

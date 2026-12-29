@@ -19,7 +19,7 @@ use super::emit::Constant;
 use super::op::{HEAD, Op, WANT_ALL, WANT_BOUND, WANT_NONE, WANT_TAIL};
 use crate::front::{CompileError, MachineOp, Request, SlotOp};
 use crate::passes::Prim;
-use crate::passes::l5::{self, Block, BlockData, Captured, Code, Draft, DraftGuard, End, Head, Inst, Keys, Program, Val};
+use crate::passes::l5::{self, Block, BlockData, Captured, Code, Draft, DraftCall, DraftGuard, End, Head, Inst, Keys, Program, Val};
 
 /// The units of compile work that an operation costs here.
 const OP_WORK: u64 = 16;
@@ -198,7 +198,7 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
             guards: Vec::new(),
             guard_starts: Vec::new(),
             entries: vec![None; count],
-            draft: Draft { blocks: Vec::new(), inside: Vec::new(), guards: Vec::new(), registers, values: registers },
+            draft: Draft { blocks: Vec::new(), inside: Vec::new(), calls: Vec::new(), guards: Vec::new(), registers, values: registers },
             todo: Vec::new(),
             handlers: Vec::new(),
             block: Block(0),
@@ -341,6 +341,7 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
         let end = End::Return(Val(self.draft.registers - 1));
         self.draft.blocks.push(BlockData { params: arena.vec(), insts: arena.vec(), sites: Vec::new(), end, end_site: 0, guard });
         self.draft.inside.push(inside);
+        self.draft.calls.push(Vec::new());
         block
     }
 
@@ -639,6 +640,11 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
 
     /// Makes `made`, whose results go where `want` says, from register `base` on.
     fn results(&mut self, made: Made<'a>, base: u32, want: u8) -> Result<(), CompileError> {
+        if !matches!(want, WANT_ALL | WANT_TAIL) {
+            let block = self.block.0 as usize;
+            let at = self.draft.blocks[block].insts.len() as u32;
+            self.draft.calls[block].push(DraftCall { at, next: self.next, base });
+        }
         match (want, made) {
             (WANT_ALL, made) => self.open = Some(Open::Results(made, base)),
             (WANT_TAIL, made) => self.end_with(made),

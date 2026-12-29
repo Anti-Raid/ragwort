@@ -22,7 +22,7 @@ use wasm_encoder::{
 use super::flow::{Flow, Resume, Stop, UNREACHED};
 use super::known::Known;
 use super::{
-    Constants, FIRST_TYPED_HOST, HostImports, INIT_TYPE, INTRINSIC_ROOM, INTRINSIC_TYPE, Imported, Needs, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
+    Constants, FIRST_TYPED_HOST, Handover, HostImports, INIT_TYPE, INTRINSIC_ROOM, INTRINSIC_TYPE, Imported, Needs, raise_function, setup_function, MAX_FLAT_HOST, MAX_REGION_PARAMS, OWN_GLOBALS, Plan, Prefix, Helper, Helpers, TYPED_HOST_MODULE,
     catch_function, check, check_function, collect_tail_resume_function, entry_params, function, init_function, receive_resume_function, resume_function,
 };
 use crate::wasm::{Convention, RUNTIME_MODULE};
@@ -162,7 +162,8 @@ impl Builder {
     /// the forms together call more intrinsics than a module has room for.
     #[cfg(test)]
     pub fn add<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>, init: &str) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
-        self.add_with_hosts(mc, program, &Needs::of(mc, program)?, &ir::Origins::default(), init, HostImports { hosts: &[], only_used: false })
+        let (form, constants, _) = self.add_with_hosts(mc, program, &Needs::of(mc, program)?, &ir::Origins::default(), init, HostImports { hosts: &[], only_used: false })?;
+        Ok((form, constants))
     }
 
     /// Like [`Builder::add`], for a program that needs the intrinsics `needs`, also declaring typed `ragwort.host/<name>` imports from `hosts` before the first form.
@@ -174,7 +175,7 @@ impl Builder {
         origins: &ir::Origins<'gc>,
         init: &str,
         HostImports { hosts, only_used }: HostImports,
-    ) -> Result<(LinkedForm, Vec<Value<'gc>>), CompileError> {
+    ) -> Result<(LinkedForm, Vec<Value<'gc>>, Vec<Handover<'gc>>), CompileError> {
         if !self.has_room(needs) {
             return Err(CompileError::TooLarge);
         }
@@ -500,6 +501,10 @@ impl Builder {
                 slot_entries[(slot - plan.table) as usize] = constants.site_entry(mc, origins, index, function, site)?;
             }
         }
+        let mut handovers = Vec::new();
+        for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
+            handovers.append(&mut Handover::of(mc, function, flow, &plan.resumes[index], index, taken.table + count - 1)?);
+        }
         mc.spend_work(u64::from(table_len))?;
         let sites = Vectors::new(mc).immutable_from_slice(&slot_entries).map_err(|_| CompileError::OutOfMemory)?.value(mc);
         let sites_item = ragwort_wasm_layout::PROGRAM_CONSTANTS + constants.index(mc, sites)?;
@@ -606,7 +611,7 @@ impl Builder {
             globals: taken.globals + OWN_GLOBALS,
             table: next_slot,
         };
-        Ok((form, constants.values))
+        Ok((form, constants.values, handovers))
     }
 
     /// Returns the index of the first own function of a module with `typed_imports` typed host imports and room for `room`

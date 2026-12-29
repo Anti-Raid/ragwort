@@ -1,7 +1,8 @@
 //! Bytecode functions that go on as compiled code once they ran often.
 
 use crate::host::base::{Export, Word, objects};
-use crate::host::{Host, Root};
+use ragwort_wasm_engine::layout::{INDEX_MASK, INDEX_SHIFT};
+use crate::host::{Host, Root, RunResult};
 
 use super::*;
 
@@ -42,6 +43,16 @@ impl Scripts {
             host.install_code(&hot).expect("the link");
         }
         panic!("still something new after {} modules", made.len());
+    }
+
+    /// Returns the resume function of the top record of `co`, a suspended coroutine. All waiting bytecode frames have the same one.
+    fn resumes_in(&mut self, co: &Root) -> u64 {
+        let host = self.loader.runtime.host().expect("memory");
+        let co = host.read_root(co).expect("a root").view_cells::<objects::WasmCoroutine>().expect("sound memory").expect("a coroutine");
+        let object = u64::from(host.base().addresses().heap_base) + 8 * (co.segment().word().bits() >> INDEX_SHIFT & INDEX_MASK);
+        // The slots of a segment come after its header and one field.
+        let link = host.base().view().expect("memory").word(object + 16 + u64::from(co.frame())).expect("a record");
+        link >> 32
     }
 
     /// Installs what ran often, and returns the Wasm modules that this took.
@@ -104,7 +115,7 @@ fn compiled_functions_answer_as_their_bytecode_did() {
 }
 
 #[test]
-fn a_call_that_waits_goes_on_as_bytecode() {
+fn the_calls_of_a_waiting_coroutine_go_on_with_their_values() {
     let mut scripts = Scripts::noting(
         "(provide warm step paused deep turn)
          (define (step x) (* 2 (+ x 1)))
@@ -114,7 +125,7 @@ fn a_call_that_waits_goes_on_as_bytecode() {
     );
     assert_eq!(scripts.bot("(co/resume paused)"), "waiting");
     assert!(!scripts.settle("(warm turn)").is_empty());
-    // The frames of `deep` are from before the swap, and what they call is compiled now.
+    // The frames of `deep` are from before the swap.
     assert_eq!(scripts.bot("(co/resume paused 10)"), "(3 8 (2 6 (1 4 22)))");
     assert_eq!(scripts.bot("(let ((co (make-coroutine (lambda () (deep 2))))) (co/resume co) (co/resume co 1))"), "(2 6 (1 4 4))");
 }
@@ -267,4 +278,84 @@ fn hot_code_comes_with_what_it_calls_and_only_once() {
     assert!(scripts.hot().is_none(), "the chunk is compiled, but not installed");
     scripts.loader.runtime.host().expect("memory").install_code(&hot).expect("the link");
     assert_eq!(scripts.bot("(first 1)"), "(first 1)");
+}
+
+/// Each program is the body of a procedure that yields in every round and never returns. A coroutine that waits in it goes on in compiled
+/// code from the first resume after the swap.
+#[test]
+fn an_endless_loop_goes_on_in_compiled_code() {
+    for (body, sent) in [
+        ("(let loop ((n 0)) (co/yield n) (loop (+ n 1)))", "1"),
+        // The body computes `(+ n 1)` before the yield and after it.
+        ("(let loop ((n 0)) (let ((got (co/yield (list 'next (+ n 1) seed)))) (loop (+ n 1))))", "1"),
+        ("(let loop ((n 0) (all '())) (let ((got (co/yield (cons n all)))) (loop (+ n 1) (if (= (remainder n 4) 0) '() (cons (list got n seed) all)))))", "'got"),
+        ("(let ((seen 0)) (let ((up (lambda (x) (set! seen (+ seen x)) seen))) (let loop () (co/yield (list (up 1) seen)) (loop))))", "1"),
+        // The handler reads what the body wrote last.
+        ("(let loop ((n 0) (last 'none)) (let ((state 'start)) (let ((now (guard (e (#t (list state e))) (set! state (list 'waits n)) (let ((got (co/yield last))) (set! state (list got n)) (if (odd? n) (fails n)) (list 'fine state)))))
+            (loop (+ n 1) now))))", "'got"),
+        ("(let loop ((n 0) (last '())) (loop (+ n 1) (call-with-values (lambda () (co/yield n last)) (lambda (a b) (list b a n)))))", "1 2"),
+        // The record keeps the symbols, so it is longer than the frame, and the two values have to move.
+        ("(let loop ((n 0) (last 'none)) (let-values (((p q) (co/yield last)))
+            (loop (+ n 1) (list p q (cond ((= n 0) 'a) ((= n 1) 'b) ((= n 2) 'c) ((= n 3) 'd) ((= n 4) 'e) ((= n 5) 'f) ((= n 6) 'g) (else 'h))))))", "1 2"),
+        // The length is the same in every round, and the frame does not keep it.
+        ("(let ((text (symbol->string seed))) (let loop ((n 0)) (co/yield (+ n (string-length text))) (loop (+ n 1))))", "1"),
+        ("(let loop ((n 0) (last '())) (loop (+ n 1) (dynamic-wind (lambda () (set! last (cons 'in last))) (lambda () (list n (co/yield last))) (lambda () (set! last (list 'out last))))))", "1"),
+    ] {
+        let source = format!(
+            "(provide warm turn paused) (define fails #f) (set! fails (lambda (x) (raise (list 'raised x))))
+             (define (endless seed) {body})
+             (define (turn i) (let ((co (make-coroutine endless))) (co/resume co 'seed) (let loop ((k 0)) (if (< k 8) (begin (co/resume co {sent}) (loop (+ k 1)))))))
+             (define paused (make-coroutine endless))"
+        );
+        let resume = format!("(call-with-values (lambda () (co/resume paused {sent})) list)");
+        let (mut plain, mut scripts) = (Scripts::noting(&source), Scripts::noting(&source));
+        let co = scripts.loader.last("(require bot)\npaused");
+        assert_eq!(scripts.bot("(co/resume paused 'seed)"), plain.bot("(co/resume paused 'seed)"), "{body}");
+        let bytecode = scripts.resumes_in(&co);
+        assert_eq!(scripts.bot(&resume), plain.bot(&resume), "{body}");
+        assert_eq!(scripts.resumes_in(&co), bytecode, "{body}");
+        assert!(!scripts.settle("(warm turn)").is_empty());
+        assert_eq!(scripts.resumes_in(&co), bytecode, "{body}");
+        for round in 0..6 {
+            scripts.loader.runtime.collect().expect("a collection");
+            assert_eq!(scripts.bot(&resume), plain.bot(&resume), "round {round}: {body}");
+            assert_ne!(scripts.resumes_in(&co), bytecode, "round {round}: {body}");
+        }
+    }
+}
+
+/// The loop is in no procedure, and the load runs on the coroutine that waits.
+#[test]
+fn a_loop_at_the_top_level_goes_on_in_compiled_code() {
+    let mut scripts = Scripts::noting("(provide warm)");
+    let co = scripts.loader.runtime.host().expect("memory").new_coroutine().expect("a coroutine");
+    let source = "(require scheme handlers)\n(define base 100)\n(let loop ((n 0) (sum 0)) (handle! (list n sum)) (let ((got (co/yield 'next))) (loop (+ n 1) (+ sum got base))))";
+    let started = scripts.loader.load_on("events", &[("events", source)], &[], &co, FUEL).expect("the load runs");
+    assert!(matches!(started, Outcome::Yielded(_)));
+    let bytecode = scripts.resumes_in(&co);
+    let mut rounds = 0;
+    // The loop is noticed after about a thousand rounds.
+    while scripts.resumes_in(&co) == bytecode {
+        assert!(rounds < 5000, "still bytecode");
+        scripts.next_events(&co, 250);
+        rounds += 250;
+        assert_eq!(scripts.run("(handler)"), format!("({rounds} {})", rounds * 101));
+        if let Some(hot) = scripts.hot() {
+            scripts.loader.runtime.host().expect("memory").install_code(&hot).expect("the link");
+        }
+    }
+    scripts.next_events(&co, 10);
+    rounds += 10;
+    assert_eq!(scripts.run("(handler)"), format!("({rounds} {})", rounds * 101));
+}
+
+impl Scripts {
+    /// Resumes `co` with 1 for `count` times.
+    fn next_events(&mut self, co: &Root, count: usize) {
+        let mut host = self.loader.runtime.host().expect("memory");
+        for _ in 0..count {
+            host.push_integer(1).expect("room");
+            assert!(matches!(host.resume(co, 1).expect("a run"), RunResult::Yielded(_)));
+        }
+    }
 }

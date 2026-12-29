@@ -41,7 +41,7 @@ mod ssa;
 mod verify;
 
 pub use flow::Flow;
-pub use ssa::{Draft, DraftGuard, Head};
+pub use ssa::{Draft, DraftCall, DraftGuard, Head};
 
 #[cfg(test)]
 #[path = "tests/l5.rs"]
@@ -96,6 +96,19 @@ pub struct Function<'a, 'gc> {
     pub values: u32,
     /// The guards of the function. [`BlockData::guard`] numbers them.
     pub guards: Vec<'a, Guard>,
+    /// Calls of a function that was made from bytecode. See [`Wait`].
+    pub waits: std::vec::Vec<Wait>,
+}
+
+/// A call of a function that was made from bytecode, and what the registers of the frame hold while it waits for the call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wait {
+    /// The first value that the call defines, which stands for the call.
+    pub result: Val,
+    /// The operation after the call.
+    pub next: u32,
+    /// Pairs of a value and a register that has it. The call does not change these registers.
+    pub registers: std::vec::Vec<(Val, u32)>,
 }
 
 /// A guard of a function.

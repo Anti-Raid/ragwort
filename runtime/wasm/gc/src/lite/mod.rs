@@ -31,11 +31,11 @@ use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::AnyVector;
 use ragwort_compiler::front::MachineOp;
-use ragwort_compiler::lite::LiteCompiler;
+use ragwort_compiler::lite::{Handovers, Held, LiteCompiler};
 use ragwort_compiler::lite::op::{HEAD, Op, WANT_ALL, WANT_TAIL, takes};
 use ragwort_wasm_layout::lite::{FRAME_GOES_ON, FRAME_PC_SHIFT, FRAME_WANTS_ONE, LiteBody, LiteCell, LiteClause};
 use ragwort_wasm_layout::{
-    INTERPRET_CALLS, KINDS, PARAMS_MAX, RECORD_MARKED, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SLOTS_SHIFT, RECORD_TAIL, Support,
+    INTERPRET_CALLS, KINDS, PARAMS_MAX, RECORD_HEADER_SLOTS, RECORD_MARKED, RECORD_PARENT_MASK, RECORD_RESUME_SHIFT, RECORD_SLOTS_SHIFT, RECORD_TAIL, RecordKind, Support,
 };
 
 use super::records::debug::WasmCode;
@@ -57,6 +57,7 @@ mod functions;
 mod prims;
 mod tier;
 pub(crate) use functions::Functions;
+use tier::HAND_OVER;
 pub(crate) use tier::{COMPILE_AT_LOAD, compile_forms};
 pub use tier::{hot_code, install_code};
 

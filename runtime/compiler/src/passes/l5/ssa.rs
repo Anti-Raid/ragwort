@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::passes::Pipeline;
+use std::collections::BTreeSet;
 
 /// A function before its values are in SSA form.
 ///
@@ -16,6 +17,8 @@ pub struct Draft<'a, 'gc> {
     /// For each block, the innermost guard whose body it is part of in the source. A call that leaves a guard is part of the guard's
     /// body, but its [`BlockData::guard`] is a guard around that one.
     pub inside: std::vec::Vec<Option<u32>>,
+    /// For each block, the calls that a frame can wait for, in order.
+    pub calls: std::vec::Vec<std::vec::Vec<DraftCall>>,
     pub guards: std::vec::Vec<DraftGuard>,
     pub registers: u32,
     pub values: u32,
@@ -29,6 +32,20 @@ pub struct DraftGuard {
     /// The guard whose body has this guard in it.
     pub outer: Option<u32>,
 }
+
+/// A call of a draft.
+#[derive(Clone, Copy)]
+pub struct DraftCall {
+    /// Its position in the block.
+    pub at: u32,
+    /// The operation after it.
+    pub next: u32,
+    /// Its callee uses the registers from this one on.
+    pub base: u32,
+}
+
+/// The most registers that the lists of a function's [`Wait`]s have together. A function with more of them has no such lists.
+const WAIT_REGISTERS: usize = 1 << 16;
 
 /// What [`Draft::finish`] cannot read from the blocks.
 pub struct Head {
@@ -124,6 +141,12 @@ struct Meetings {
     params: std::vec::Vec<std::vec::Vec<u32>>,
     /// For each guard, the registers that its body defines and its handler reads. See [`Inst::Pin`].
     pinned: std::vec::Vec<std::vec::Vec<u32>>,
+    /// For each guard, the other registers that its handler reads.
+    kept: std::vec::Vec<std::vec::Vec<u32>>,
+    /// For each block with calls, the registers that something after the block reads.
+    after: std::vec::Vec<std::vec::Vec<u32>>,
+    /// How many registers `kept` and `after` have. They are not complete if there are more than [`WAIT_REGISTERS`].
+    listed: usize,
 }
 
 /// The new values while the blocks are walked down the dominator tree.
@@ -224,6 +247,9 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 let sites = std::mem::take(&mut self.blocks[to].sites);
                 let end_site = self.blocks[to].end_site;
                 let block = &mut self.blocks[index];
+                let before = block.insts.len() as u32;
+                let calls = std::mem::take(&mut self.calls[to]);
+                self.calls[index].extend(calls.into_iter().map(|call| DraftCall { at: before + call.at, ..call }));
                 for inst in insts {
                     block.insts.push(inst);
                 }
@@ -273,6 +299,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
         self.guards = guards;
         let mut blocks: std::vec::Vec<Option<BlockData<'a, 'gc>>> = std::mem::take(&mut self.blocks).into_iter().map(Some).collect();
         let inside = std::mem::take(&mut self.inside);
+        let mut calls = std::mem::take(&mut self.calls);
         for old in order {
             let Some(mut block) = blocks[old].take() else { continue };
             for to in block.end.successors_mut() {
@@ -281,6 +308,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
             block.guard = block.guard.and_then(|guard| guard_number[guard as usize]);
             self.blocks.push(block);
             self.inside.push(inside[old].and_then(|guard| guard_number[guard as usize]));
+            self.calls.push(std::mem::take(&mut calls[old]));
         }
     }
 
@@ -310,7 +338,8 @@ impl<'a, 'gc> Draft<'a, 'gc> {
         let count = self.blocks.len();
         let places = Places::of(&self.blocks, self.registers);
         let frontiers = Self::frontiers(mc, preds, idom)?;
-        let mut meetings = Meetings { params: vec![std::vec::Vec::new(); count], pinned: vec![std::vec::Vec::new(); self.guards.len()] };
+        let mut meetings = Meetings { params: vec![std::vec::Vec::new(); count], pinned: vec![std::vec::Vec::new(); self.guards.len()], kept: vec![std::vec::Vec::new(); self.guards.len()], after: vec![std::vec::Vec::new(); count], listed: 0 };
+        let with_calls: std::vec::Vec<usize> = (0..count).filter(|&block| !self.calls[block].is_empty()).collect();
         let (mut all_defs, mut all_uses) = (Run { pairs: &places.defs, from: 0 }, Run { pairs: &places.uses, from: 0 });
         // These name the last register for which the block defines it, has it live at its start, or has it as a parameter.
         let (mut defines, mut live, mut placed) = (vec![NONE; count], vec![NONE; count], vec![NONE; count]);
@@ -347,6 +376,18 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 if body_defines[index] == register && live[handler] == register {
                     meetings.pinned[index].push(register);
                     todo.push(handler);
+                } else if live[handler] == register && meetings.listed <= WAIT_REGISTERS {
+                    meetings.kept[index].push(register);
+                    meetings.listed += 1;
+                }
+            }
+            if meetings.listed <= WAIT_REGISTERS {
+                mc.spend_work(with_calls.len() as u64)?;
+                for &block in &with_calls {
+                    if self.blocks[block].end.successors().any(|to| live[to.0 as usize] == register) {
+                        meetings.after[block].push(register);
+                        meetings.listed += 1;
+                    }
                 }
             }
             while let Some(block) = todo.pop() {
@@ -361,6 +402,36 @@ impl<'a, 'gc> Draft<'a, 'gc> {
             }
         }
         Ok(meetings)
+    }
+
+    /// Returns the registers that something reads after each call of block `index`, in the order of the calls. `after` are those that something after the block reads.
+    fn read_after(&self, mc: &Mutation<'gc>, index: usize, after: &[u32]) -> Result<std::vec::Vec<std::vec::Vec<u32>>, CompileError> {
+        let (block, calls) = (&self.blocks[index], &self.calls[index]);
+        let mut lists = vec![std::vec::Vec::new(); calls.len()];
+        let mut left = calls.iter().zip(&mut lists).rev().peekable();
+        if left.peek().is_none() {
+            return Ok(lists);
+        }
+        mc.spend_work(block.insts.len() as u64)?;
+        let mut read: BTreeSet<u32> = after.iter().copied().collect();
+        block.end.each_use(|value| _ = read.insert(value.0));
+        for (at, inst) in block.insts.iter().enumerate().rev() {
+            if let Some((call, list)) = left.next_if(|(call, _)| call.at as usize == at) {
+                mc.spend_work(read.len() as u64)?;
+                list.extend(read.range(..call.base.min(self.registers)));
+            }
+            let defines_first = matches!(inst, Inst::Closures { .. });
+            if defines_first {
+                inst.each_use(|value| _ = read.insert(value.0));
+            }
+            for def in inst.defs() {
+                read.remove(&def.0);
+            }
+            if !defines_first {
+                inst.each_use(|value| _ = read.insert(value.0));
+            }
+        }
+        Ok(lists)
     }
 
     /// Gives every definition its own value, and adds the arguments of jumps.
@@ -391,6 +462,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
         // The blocks that pass arguments for a branch, which cannot pass any, by the block with the branch.
         let mut between: std::vec::Vec<std::vec::Vec<(u32, BlockData<'a, 'gc>)>> = std::vec::Vec::new();
         between.resize_with(count, std::vec::Vec::new);
+        let (mut waits, mut listed) = (std::vec::Vec::new(), meetings.listed);
         let mut walk = vec![Walk::Enter(0)];
         while let Some(step) = walk.pop() {
             let index = match step {
@@ -410,9 +482,16 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 names.define(&mut param);
                 block.params.push(param);
             }
+            let mut calls = std::vec::Vec::new();
+            if listed <= WAIT_REGISTERS {
+                let lists = self.read_after(mc, index, &meetings.after[index])?;
+                calls = self.calls[index].iter().copied().zip(lists).collect();
+            }
+            let mut calls = calls.into_iter().peekable();
+            let block = &mut self.blocks[index];
             let insts = std::mem::replace(&mut block.insts, arena.vec());
             let sites = std::mem::take(&mut block.sites);
-            for (mut inst, site) in insts.into_iter().zip(sites) {
+            for (at, (mut inst, site)) in (0..).zip(insts.into_iter().zip(sites)) {
                 let mut changed: std::vec::Vec<u32> = std::vec::Vec::new();
                 changed.extend(inst.defs().iter().map(|def| def.0));
                 if let Inst::Pin { dst, mut src } = inst {
@@ -426,6 +505,24 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                     inst.each_use_mut(|value| names.read(value));
                     if !defines_first {
                         inst.defs_mut().iter_mut().for_each(|def| names.define(def));
+                    }
+                    if let Some((call, read)) = calls.next_if(|(call, _)| call.at == at)
+                        && let Some(&result) = inst.defs().first()
+                    {
+                        let mut registers: std::vec::Vec<(Val, u32)> = read.into_iter().map(|register| (Val(names.now[register as usize]), register)).collect();
+                        let mut around = self.inside[index];
+                        while let Some(guard) = around {
+                            let guard = guard as usize;
+                            mc.spend_work((homes[guard].len() + meetings.kept[guard].len()) as u64 + 1)?;
+                            registers.extend(homes[guard].iter().copied().zip(meetings.pinned[guard].iter().copied()));
+                            registers.extend(meetings.kept[guard].iter().map(|&register| (Val(names.now[register as usize]), register)));
+                            around = self.guards[guard].outer;
+                        }
+                        registers.retain(|&(value, register)| value.0 != NONE && register < call.base);
+                        listed += registers.len();
+                        if listed <= WAIT_REGISTERS {
+                            waits.push(Wait { result, next: call.next, registers });
+                        }
                     }
                     let catches = matches!(inst, Inst::Caught { .. });
                     block.insts.push(inst);
@@ -535,6 +632,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
             blocks,
             values: names.next,
             guards,
+            waits,
         })
     }
 }

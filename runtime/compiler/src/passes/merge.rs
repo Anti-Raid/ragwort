@@ -18,14 +18,17 @@
 //! on it to be reused across those loads. The upvalue loads themselves are not merged: loading costs as much as
 //! moving the reused value, and unused loads are omitted during emission.
 //!
+//! A function that was made from bytecode does not reuse the result of a call of an intrinsic across a call that a frame can wait for. The
+//! frame goes on in this function with the values that the bytecode keeps, and the bytecode calls the intrinsic again. See [`Calls`].
+//!
 //! Cached results remain live until their last use, so each cache is limited to [`MOST`] entries to
 //! control register pressure.
 
 use ragwort_common_types::gc::Value;
 use ragwort_common_intrinsics::Intrinsic;
 
-use crate::passes::hash::HashMap;
-use crate::passes::l5::{End, Flow, Function, Inst, Val};
+use crate::passes::hash::{HashMap, HashSet};
+use crate::passes::l5::{BlockData, End, Flow, Function, Inst, Val};
 use crate::passes::{Prim, SlotOp};
 
 /// Maximum number of cached reads per category.
@@ -68,6 +71,69 @@ impl Val {
 
 /// Known values of module slots, valid until an operation may assign those slots.
 type Slots = HashMap<u32, Val>;
+
+/// The calls in [`Function::waits`], by block.
+pub(crate) struct Calls(Vec<Vec<usize>>);
+
+impl Calls {
+    /// The most blocks between two instructions that [`Calls::are_between`] looks at.
+    const FAR: usize = 64;
+
+    /// Returns the calls of `function`, or `None` if it was not made from bytecode or makes none.
+    pub(crate) fn of(function: &Function<'_, '_>) -> Option<Self> {
+        if function.waits.is_empty() {
+            return None;
+        }
+        let results: HashSet<Val> = function.waits.iter().map(|wait| wait.result).collect();
+        let mut calls = vec![Vec::new(); function.blocks.len()];
+        for (block, calls) in function.blocks.iter().zip(&mut calls) {
+            for (at, inst) in block.insts.iter().enumerate() {
+                if inst.defs().first().is_some_and(|result| results.contains(result)) {
+                    calls.push(at);
+                }
+            }
+        }
+        Some(Calls(calls))
+    }
+
+    pub(crate) fn are_in(&self, block: usize) -> bool {
+        !self.0[block].is_empty()
+    }
+
+    /// Returns whether a path from instruction `from` to instruction `to`, each a block and a position in it, can have such a call. `from` dominates `to`. The body
+    /// of a guard is on the way to its handler.
+    fn are_between(&self, blocks: &[BlockData<'_, '_>], preds: &[Vec<usize>], from: (usize, usize), to: (usize, usize)) -> bool {
+        let (first, last) = (&self.0[from.0], &self.0[to.0]);
+        let after = first.partition_point(|&at| at <= from.1);
+        let before = last.partition_point(|&at| at < to.1);
+        if from.0 == to.0 {
+            return after < before;
+        }
+        if after < first.len() || before > 0 {
+            return true;
+        }
+        let mut seen = vec![to.0];
+        let mut next = 0;
+        while let Some(&block) = seen.get(next) {
+            next += 1;
+            for &pred in &preds[block] {
+                if matches!(blocks[pred].end, End::Guard { handler, .. } if handler.0 as usize == block) {
+                    return true;
+                }
+                if pred == from.0 {
+                    continue;
+                }
+                if self.are_in(pred) || seen.len() > Self::FAR {
+                    return true;
+                }
+                if !seen.contains(&pred) {
+                    seen.push(pred);
+                }
+            }
+        }
+        false
+    }
+}
 
 /// A task in the dominator-tree traversal.
 enum Step {
@@ -158,6 +224,9 @@ impl<'gc> Function<'_, 'gc> {
         // Replacement values for eliminated reads and the instructions to remove.
         let mut same: Vec<Option<Val>> = vec![None; self.values as usize];
         let mut merged = Vec::new();
+        let calls = Calls::of(self);
+        // The place of each result in `fixed`.
+        let mut made = HashMap::<Val, (usize, usize)>::default();
         // Maps repeated upvalue loads to the first load of that captured variable.
         let mut loaded: Vec<Option<Val>> = vec![None; self.values as usize];
         // Caches immutable reads encountered along the current dominator path.
@@ -222,7 +291,16 @@ impl<'gc> Function<'_, 'gc> {
                         continue;
                     }
                 };
-                let Some(&earlier) = fixed.get(&read) else {
+                let mut found = fixed.get(&read).copied();
+                if let (Some(calls), Fixed::Op(..)) = (&calls, read) {
+                    if found.and_then(|earlier| made.get(&earlier)).is_some_and(|&from| calls.are_between(&self.blocks, &flow.preds, from, (block, i))) {
+                        found = None;
+                    }
+                    if found.is_none() {
+                        made.insert(dst, (block, i));
+                    }
+                }
+                let Some(earlier) = found else {
                     if fixed.len() < MOST {
                         fixed.insert(read, dst);
                         noted.push(read);
@@ -264,6 +342,9 @@ impl<'gc> Function<'_, 'gc> {
         for block in &mut self.blocks {
             block.insts.iter_mut().for_each(|inst| inst.each_use_mut(|value| *value = value.replaced(&same)));
             block.end.each_use_mut(|value| *value = value.replaced(&same));
+        }
+        for (value, _) in self.waits.iter_mut().flat_map(|wait| &mut wait.registers) {
+            *value = value.replaced(&same);
         }
     }
 }

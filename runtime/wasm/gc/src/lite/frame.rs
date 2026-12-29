@@ -37,6 +37,12 @@ impl<'gc> Frame<'gc> {
         Op::unpack(unsafe { *self.ops.get_unchecked(pc) })
     }
 
+    /// Returns whether the function runs as compiled code by now, so that this frame can go on there.
+    #[inline(always)]
+    fn hands_over(&self) -> bool {
+        HAND_OVER || self.body.replaced.get()
+    }
+
     #[inline(always)]
     pub(super) fn slot(&self, register: u8) -> usize {
         self.window + register as usize
@@ -403,7 +409,7 @@ impl<'gc> Machine<'_, 'gc> {
         if size & FRAME_WANTS_ONE == 0 {
             return None;
         }
-        let caller = self.frame_at(record + HEAD)?;
+        let caller = self.frame_at(record + HEAD).filter(|caller| !caller.hands_over())?;
         // The segment may have been replaced by a smaller one since the caller ran.
         if caller.base + caller.body.registers as usize > self.slots.len() {
             return None;
@@ -472,7 +478,7 @@ impl<'gc> Machine<'_, 'gc> {
         {
             return None;
         }
-        let frame = self.frame_at(record + HEAD)?;
+        let frame = self.frame_at(record + HEAD).filter(|frame| !frame.hands_over())?;
         if frame.base + frame.body.registers as usize > self.slots.len() {
             return None;
         }
@@ -511,6 +517,9 @@ impl<'gc> Machine<'_, 'gc> {
         }
         let mut frame = self.frame(record + HEAD).map_err(Stop::fatal)?;
         let used = self.stacks.used().map_err(Stop::fatal)?;
+        if frame.hands_over() && self.hand_over(&frame, used)? {
+            return Err(Stop::Exit(Exit::Return((record * SLOT) as u32)));
+        }
         let end = frame.base + frame.body.registers as usize;
         if end > self.slots.len() {
             if let Err(stop) = self.grow_again(end.saturating_sub(used)) {
@@ -551,6 +560,61 @@ impl<'gc> Machine<'_, 'gc> {
             }
             Err(stop) => Err(self.full_then(stop, Go::Return)),
         }
+    }
+
+    /// Makes the waiting `frame`, the top record, that of the same call in compiled code, which then takes the window's `value`. `used` slots are in use. Returns `false` if
+    /// the frame has to go on as bytecode: compiled code has no record for this call, or the segment has no room for it.
+    #[cold]
+    #[inline(never)]
+    fn hand_over(&mut self, frame: &Frame<'gc>, used: usize) -> Run<'gc, bool> {
+        let (mc, record) = (self.mc, frame.base - HEAD);
+        let size = self.slots[record + SIZE].get();
+        if size & FRAME_GOES_ON != 0 {
+            return Ok(false);
+        }
+        let Some(handovers) = Handovers::from_value(frame.code.handovers(mc)) else { return Ok(false) };
+        let found = match handovers.find(mc, (size >> FRAME_PC_SHIFT) as u32) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(false),
+            Err(_) => return Err(Stop::fatal(ERR_OUT_OF_WORK)),
+        };
+        let upvalues = self.upvalues(self.closure(frame.base)).ok_or(Stop::malformed())?;
+        let first = record + RECORD_HEADER_SLOTS as usize;
+        let mut values = Vec::with_capacity(found.values.len());
+        for held in found.values {
+            values.push(match held {
+                Held::Register(register) => {
+                    debug_assert!(first + register < record + Self::length(size));
+                    self.slots[first + register].get()
+                }
+                Held::Upvalue(index) => upvalues.get(index).to_bits(),
+                Held::Constant(value) => value.to_bits(),
+            });
+        }
+        // Several returned values are the last slots in use, and the record can be longer than the frame was.
+        let end = first + values.len();
+        let (mut returned, mut top) = (0, end);
+        if self.stacks.window.value.get() == Value::VALUES.to_bits() {
+            returned = self.stacks.window.count.get() as usize;
+            top = end.max(used - returned);
+        }
+        if top + returned > self.slots.len() {
+            return Ok(false);
+        }
+        if returned > 0 && top > used - returned {
+            mc.spend_work(returned as u64)?;
+            for index in (0..returned).rev() {
+                self.slots[top + index].set(self.slots[used - returned + index].get());
+            }
+        }
+        for (slot, value) in self.slots[first..].iter().zip(&values) {
+            slot.set(*value);
+        }
+        let link = &self.slots[record];
+        link.set(link.get() & !(u64::from(u32::MAX) << RECORD_RESUME_SHIFT) | u64::from(found.resume) << RECORD_RESUME_SHIFT);
+        self.slots[record + SIZE].set(RecordKind::Call.size_word((end - record) as u32));
+        self.stacks.set_used(top + returned);
+        Ok(true)
     }
 
     /// Goes on in `frame` with operation `pc`, whose results are the `count` values from slot `to` up. Raises if it wants another number of

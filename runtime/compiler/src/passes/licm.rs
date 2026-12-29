@@ -17,10 +17,14 @@
 //! A load of a module variable stays in the loop. A jump can pause the run when its fuel runs out, and another task can assign the
 //! variable during the pause.
 //!
+//! In a function that was made from bytecode, only constants and captured variables leave a loop with a call that a frame can wait for, for the
+//! reason in `merge`.
+//!
 //! A value that moves is kept in a register for the whole loop. So at most [`MOST`] instructions leave one loop.
 
 use crate::passes::l5::{End, Flow, Function, Inst};
 use crate::passes::Prim;
+use crate::passes::merge::Calls;
 
 /// The most instructions that leave one loop.
 const MOST: usize = 16;
@@ -48,10 +52,12 @@ impl Function<'_, '_> {
             return;
         }
         loops.sort_by_key(|found| found.blocks.len());
+        let calls = Calls::of(self);
         let mut invariant = vec![true; self.values as usize];
         for found in &loops {
             invariant.fill(true);
-            self.hoist_from(found, &mut invariant);
+            let waits = calls.as_ref().is_some_and(|calls| found.blocks.iter().any(|&block| calls.are_in(block)));
+            self.hoist_from(found, waits, &mut invariant);
         }
     }
 }
@@ -98,8 +104,8 @@ impl Loop {
 
 impl Function<'_, '_> {
     /// Moves the invariant instructions of `found` to the end of the block before it. `invariant` holds `true` for every value. The values
-    /// made in `found` are marked as not invariant first.
-    fn hoist_from(&mut self, found: &Loop, invariant: &mut [bool]) {
+    /// made in `found` are marked as not invariant first. With `waits`, only constants and captured variables move.
+    fn hoist_from(&mut self, found: &Loop, waits: bool, invariant: &mut [bool]) {
         for &block in &found.blocks {
             let data = &self.blocks[block];
             for &param in data.params.iter() {
@@ -124,7 +130,7 @@ impl Function<'_, '_> {
                     let inst = &self.blocks[block].insts[at];
                     let mut reads = true;
                     inst.each_use(|value| reads &= invariant[value.0 as usize]);
-                    if reads && inst.is_movable(clean) {
+                    if reads && inst.is_movable(clean) && (!waits || matches!(inst, Inst::Const(..) | Inst::Upvalue(..))) {
                         let inst = self.blocks[block].insts.remove(at);
                         let site = self.blocks[block].sites.remove(at);
                         for &def in inst.defs() {

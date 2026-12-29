@@ -308,7 +308,7 @@ The size word has three things more, above the kind:
 | Bits | Contents |
 | --- | --- |
 | `35` | The call in progress wants exactly one value. |
-| `36` | The record goes on without the returned value. The runtime sets this for a pause and for the handler of a guard. |
+| `36` | The record goes on without the returned value. The runtime sets this for the handler of a guard. |
 | `37`–`63` | The operation to go on with. |
 
 The size of the record is written when the function calls another one. It then ends where the record of the called function starts, which is also where the results go.
@@ -321,6 +321,8 @@ The size of the record is written when the function calls another one. It then e
 
 Host calls and collections don't leave the support function. The loop closes the heap, does the work, and starts again.
 
-**Going on in compiled code.** Each time the loop looks at the collector, once in 251 calls and rounds, it counts the function that runs. After a few counts the function is hot, and `gch_hot_code` compiles its *chunk*: the functions of the module's forms in the order of the source, up to 500 operations. The chunks of the functions that it calls come along. The compiler makes L5 from the bytecode (`runtime/compiler/src/lite/lift.rs`), and the rest is the ordinary code generator. `gch_install_code` then puts the entries of the compiled functions into the slots of the bytecode ones, so no closure changes. Frames that exist already go on in the loop. The chunk holds a closure of the compiled form, which keeps the compiled code alive for as long as something can call one of the functions.
+**Going on in compiled code.** Each time the loop looks at the collector, once in 251 calls and rounds, it counts the function that runs. After a few counts the function is hot, and `gch_hot_code` compiles its *chunk*: the functions of the module's forms in the order of the source, up to 500 operations. The chunks of the functions that it calls come along. The compiler makes L5 from the bytecode (`runtime/compiler/src/lite/lift.rs`), and the rest is the ordinary code generator. `gch_install_code` then puts the entries of the compiled functions into the slots of the bytecode ones, so no closure changes. Top-level code is in a chunk only if it has a loop. The chunk holds a closure of the compiled form, which keeps the compiled code alive for as long as something can call one of the functions.
+
+**Waiting frames.** The compiler also makes a table for each function (`runtime/compiler/src/lite/handover.rs`). For each call of the bytecode it has the resume function of the same call in compiled code, and where the frame has the values that this function reads: in a register, in a captured variable of the closure, or nowhere, for a constant. When something returns into a frame whose function has been replaced, the loop turns the frame into a call record in the same slots and returns into that record. So the frames of a coroutine move one by one, as each is returned into. A call that needs any other value is not in the table, and its frame goes on in the loop. To keep such calls rare, `merge` and `licm` reuse no computed value across a call in a function that was made from bytecode.
 
 **Guards.** The guards of a bytecode function are in a table beside its operations, by ranges of operations, and not in `gcc_add_guard`'s map. To land in one, the runtime writes the handler's operation into the size word and the raised value into the handler's register. A guard whose body makes calls first saves the winders in a register, so a raise can skip a guard inside a winder that it leaves, as in compiled code. The search costs one unit of work for each record and one for each guard in the table of a bytecode function.

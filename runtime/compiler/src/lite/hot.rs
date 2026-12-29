@@ -10,6 +10,7 @@ use ragwort_wasm_layout::lite::{LiteBody, LiteSites};
 use ragwort_wasm_layout::objects::{LiteCode, LiteCodeFields};
 
 use super::emit::Constant;
+use super::handover::Handovers;
 use super::lift::{Lift, Source};
 use super::op::Op;
 use crate::compiler::OpenModule;
@@ -27,9 +28,15 @@ pub struct HotForm<'gc> {
     /// The form's program value. Its body does nothing.
     pub program: Value<'gc>,
     pub module: Gc<'gc, Module>,
-    /// The functions, and how many slots before the body of the form the function table has the first clause of each one. The later clauses
-    /// come before the first one.
-    pub functions: Vec<(Gc<'gc, LiteCode>, u32)>,
+    pub functions: Vec<HotFunction<'gc>>,
+}
+
+/// A function of a [`HotForm`].
+pub struct HotFunction<'gc> {
+    pub code: Gc<'gc, LiteCode>,
+    /// How many slots before the body of the form the function table has its first clause. The later clauses come before the first one.
+    pub before: u32,
+    pub handovers: Option<Handovers<'gc>>,
 }
 
 impl<'gc> HotForm<'gc> {
@@ -54,11 +61,16 @@ impl<'gc> HotForm<'gc> {
         Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
         pipeline.optimize_l5(&mut program);
         let body = program.functions.len() as u32 - 1;
+        let (program, handovers) = codegen::add_form(mc, &program, &stored.origins, hosts, open)?;
         let mut functions = Vec::with_capacity(stored.codes.len());
-        for (code, first) in stored.codes.iter().zip(first) {
-            functions.push((*code, body - first));
+        let mut rest = handovers.as_slice();
+        // The functions of the form are in the opposite order, and those of the later clauses of one come right before its first clause.
+        for (number, code) in stored.codes.iter().enumerate() {
+            let start = first.get(number + 1).map_or(0, |&inner| inner + 1);
+            let (others, own) = rest.split_at(rest.partition_point(|call| call.function < start));
+            rest = others;
+            functions.push(HotFunction { code: *code, before: body - first[number], handovers: Handovers::new(mc, own.iter())? });
         }
-        let program = codegen::add_form(mc, &program, &stored.origins, hosts, open)?;
         Ok(HotForm { program, module, functions })
     }
 }

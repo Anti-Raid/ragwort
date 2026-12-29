@@ -224,7 +224,8 @@ A script that was loaded as bytecode (`compiler_options.lite`) starts fast and r
 Good to know:
 
 - Every closure stays the same object with the same captured variables. Only its next call runs the compiled code.
-- **A call that is already running or waiting finishes as bytecode.** A coroutine that loops forever therefore never gets a faster loop, although the functions that it calls do.
+- **A call that waits goes on in compiled code once something returns into it.** So a coroutine that loops forever switches the next time it is resumed, even if its loop is at the top level of the script. In rare cases a waiting call has to finish as bytecode.
+- Top-level code without a loop runs only once and is never compiled.
 - Functions are compiled in groups that depend only on the source, never on what a tenant runs. Tenants that run the same script therefore get the same Wasm bytes, and a cache of compiled modules helps all of them.
 - A function that is too large to compile, or for which there is no memory, stays in bytecode.
 

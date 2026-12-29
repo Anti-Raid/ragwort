@@ -263,7 +263,7 @@ fn values_end_the_function_in_tail_position_and_are_an_instruction_elsewhere() {
 
 fn function<'a, 'gc>(arena: &'a Trees, values: u32, blocks: Vec<BlockData<'a, 'gc>>) -> Function<'a, 'gc> {
     let blocks = blocks.into_iter().collect_in(arena);
-    Function { id: None, this: Val(0), params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: false, upvalues: 0, blocks, values, guards: arena.vec() }
+    Function { id: None, this: Val(0), params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: false, upvalues: 0, blocks, values, guards: arena.vec(), waits: Vec::new() }
 }
 
 fn block<'a, 'gc>(arena: &'a Trees, params: &[u32], insts: Vec<Inst<'a, 'gc>>, end: End<'a, 'gc>) -> BlockData<'a, 'gc> {

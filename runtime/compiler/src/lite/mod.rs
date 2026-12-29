@@ -3,6 +3,7 @@
 
 mod chunk;
 mod emit;
+mod handover;
 mod hot;
 mod lift;
 pub mod op;
@@ -12,6 +13,7 @@ use std::cell::RefCell;
 
 use ragwort_common_core::module::Modules;
 use ragwort_common_core::objects::{Module, ModuleFields};
+use ragwort_common_core::packed::Packed;
 use ragwort_common_types::gc::{Gc, Mutation, OutOfMemory, Value};
 use ragwort_common_types::string::Strings;
 use ragwort_common_types::symbol::Symbols;
@@ -26,8 +28,10 @@ use crate::front::{CompileError, Compiled, Lowered, Made, ir, module};
 use crate::passes::{CompilerOptions, Pipeline};
 use chunk::OpenChunk;
 use emit::{Constant, Function};
+use op::Op;
 pub(crate) use emit::ToLite;
 pub use chunk::Chunk;
+pub use handover::{Handovers, Held};
 pub use hot::HotForm;
 pub(crate) use lift::Lift;
 use sites::SiteTable;
@@ -114,10 +118,13 @@ impl<'r> LiteCompiler<'r> {
         for function in &mut functions {
             function.body.slots = slots.split(function.body.clauses.len().max(1) as u32);
         }
-        // The first function is the form's own code, which runs only once.
+        // The first function is the form's own code. It runs only once, so it is worth compiling only if it has a loop.
+        let looping = functions.first().is_some_and(|form| form.body.ops.iter().any(|op| matches!(Op::unpack(*op), Some(Op::Loop { .. }))));
         let mut ops = 0;
-        for function in functions.iter().skip(1) {
-            ops += function.body.ops.len();
+        for (number, function) in functions.iter().enumerate() {
+            if number > 0 || looping {
+                ops += function.body.ops.len();
+            }
         }
         let mut chunk = None;
         if ops > 0 && chunked {
@@ -136,9 +143,9 @@ impl<'r> LiteCompiler<'r> {
             Pipeline::admit_bytes(mc, bytes, bytes)?;
             let clauses = Self::clauses(mc, &function.body)?;
             let body = mc.frozen_owning(function.body, bytes).map_err(|_| CompileError::OutOfMemory)?;
-            let own_chunk = chunk.filter(|_| number > 0).map_or(Value::FALSE, |chunk| chunk.value(mc));
+            let own_chunk = chunk.filter(|_| number > 0 || looping).map_or(Value::FALSE, |chunk| chunk.value(mc));
             let code =
-                LiteCode::new(mc, Some(module), templates, clauses, own_chunk, body, function.constants.len(), Value::NULL).map_err(|_| CompileError::OutOfMemory)?;
+                LiteCode::new(mc, Some(module), templates, clauses, own_chunk, Value::FALSE, body, function.constants.len(), Value::NULL).map_err(|_| CompileError::OutOfMemory)?;
             if let Some(body) = code.body(mc) {
                 self.runtime.publish(body);
             }
@@ -154,7 +161,9 @@ impl<'r> LiteCompiler<'r> {
             first = Some(code);
         }
         let code = first.ok_or(CompileError::InvalidIrFound("a form without a function"))?;
-        if let Some(chunk) = chunk {
+        if let Some(chunk) = chunk.filter(|_| looping) {
+            chunk.add(mc, code)?;
+        } else if let Some(chunk) = chunk {
             let constants = code.items(mc);
             for index in 0..constants.len() {
                 if let Some(function) = constants.get(index).downcast::<LiteCode>(mc) {

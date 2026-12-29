@@ -30,7 +30,7 @@ const STATE: usize = 1;
 pub struct Chunk<'gc>(Vector<'gc>);
 
 impl<'gc> Chunk<'gc> {
-    /// Returns the chunk of the function `code`, or `None` for a top-level form and for code that runs while a program is compiled.
+    /// Returns the chunk of the function `code`, or `None` for a top-level form without a loop and for code that runs while a program is compiled.
     pub fn of(mc: &Mutation<'gc>, code: Gc<'gc, LiteCode>) -> Option<Self> {
         Vector::of(code.chunk(mc)).map(Chunk)
     }

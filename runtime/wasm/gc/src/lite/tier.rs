@@ -6,7 +6,8 @@
 //! for it with `gch_hot_code`.
 //!
 //! The host links the compiled code in `gch_install_code`, which puts the entries of the compiled functions into the slots of the bytecode ones.
-//! So every closure of such a function runs compiled code from its next call on. A frame of the function that waits goes on in the loop.
+//! So every closure of such a function runs compiled code from its next call on. A frame of the function that waits goes on in compiled
+//! code once a call returns into it. See [`Handovers`].
 
 use std::collections::HashSet;
 
@@ -15,7 +16,7 @@ use ragwort_common_types::gc::{Gc, Mutation, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::vector::{Vector, Vectors};
 use ragwort_compiler::WasmCompiler;
-use ragwort_compiler::lite::{Chunk, LiteCompiler};
+use ragwort_compiler::lite::{Chunk, Handovers, LiteCompiler};
 use ragwort_compiler::lite::op::Op;
 use ragwort_common_core::packed::Packed;
 
@@ -35,12 +36,13 @@ const WAITING: usize = 32;
 /// The most chunks that the host gets at once.
 const CHUNKS: usize = 16;
 
-/// The items of a compiled chunk in the vector that `gch_hot_code` returns: its program value, its module, the chunk, and then two for each function: its
-/// code, and how many slots before the body of the form the table has its first clause.
+/// The items of a compiled chunk in the vector that `gch_hot_code` returns: its program value, its module, the chunk, and then three for each function: its
+/// code, how many slots before the body of the form the table has its first clause, and its [`Handovers`] or `#f`.
 const FORM_PROGRAM: usize = 0;
 const FORM_MODULE: usize = 1;
 const FORM_CHUNK: usize = 2;
 const FORM_FUNCTIONS: usize = 3;
+const FUNCTION_ITEMS: usize = 3;
 
 impl<'gc> Machine<'_, 'gc> {
     /// Counts `running`, the function that runs while the loop looks at the collector.
@@ -147,9 +149,10 @@ fn compile<'gc>(mc: &Mutation<'gc>, chunks: Vec<Chunk<'gc>>) -> Result<u64, i32>
             }
         };
         let mut items = vec![form.program, Value::object(mc, form.module), chunk.value(mc)];
-        for (code, before) in form.functions {
-            items.push(Value::object(mc, code));
-            items.push(Value::fixnum(i64::from(before)).ok_or(ERR_INVALID_ARG)?);
+        for function in form.functions {
+            items.push(Value::object(mc, function.code));
+            items.push(Value::fixnum(i64::from(function.before)).ok_or(ERR_INVALID_ARG)?);
+            items.push(function.handovers.map_or(Value::FALSE, |handovers| handovers.value(mc)));
         }
         forms.push(Vectors::new(mc).from_slice(&items).map_err(code)?.value(mc));
     }
@@ -160,7 +163,11 @@ fn compile<'gc>(mc: &Mutation<'gc>, chunks: Vec<Chunk<'gc>>) -> Result<u64, i32>
 }
 
 /// Whether each load runs its functions as compiled chunks from the start, to test all code that way.
-pub(crate) const COMPILE_AT_LOAD: bool = option_env!("RAGWORT_COMPILE_AT_LOAD").is_some();
+pub(crate) const COMPILE_AT_LOAD: bool = option_env!("RAGWORT_COMPILE_AT_LOAD").is_some() || HAND_OVER;
+
+/// Whether calls run bytecode although each load is compiled, and each frame goes on in compiled code once a call returns into it. This is
+/// to test that step at every call.
+pub(super) const HAND_OVER: bool = option_env!("RAGWORT_HAND_OVER").is_some();
 
 /// Compiles and installs all chunks of the forms `forms`, closures of bytecode functions that have not run yet.
 pub(crate) fn compile_forms(forms: usize) -> Result<(), i32> {
@@ -170,9 +177,9 @@ pub(crate) fn compile_forms(forms: usize) -> Result<(), i32> {
         for index in forms..frame.len() {
             let Some(form) = LiteCompiler::code_of(mc, frame.get(index)) else { continue };
             let constants = form.items(mc);
-            for index in 0..constants.len() {
-                let function = constants.get(index).downcast::<LiteCode>(mc);
-                if let Some(chunk) = function.and_then(|function| Chunk::of(mc, function))
+            let inner = (0..constants.len()).filter_map(|index| constants.get(index).downcast::<LiteCode>(mc));
+            for function in inner.chain([form]) {
+                if let Some(chunk) = Chunk::of(mc, function)
                     && chunk.state(mc) == Value::FALSE
                     && !chunks.contains(&chunk)
                 {
@@ -243,9 +250,16 @@ fn install_form(index: usize) -> Result<(), i32> {
             let slot = body.downcast::<WasmClosure>(mc).ok_or(ERR_INVALID_ARG)?.func_idx(mc);
             let items = form(mc, index)?.items(mc);
             Chunk::from_value(items.get(FORM_CHUNK)).ok_or(ERR_INVALID_ARG)?.set_state(mc, body);
-            for at in (FORM_FUNCTIONS..items.len()).step_by(2) {
+            for at in (FORM_FUNCTIONS..items.len()).step_by(FUNCTION_ITEMS) {
                 let replaced = items.get(at).downcast::<LiteCode>(mc).ok_or(ERR_INVALID_ARG)?;
                 let before = items.get(at + 1).as_fixnum().and_then(|before| u32::try_from(before).ok()).ok_or(ERR_INVALID_ARG)?;
+                if let Some(handovers) = Handovers::from_value(items.get(at + 2)) {
+                    handovers.link(mc, slot);
+                    replaced.set_handovers(mc, handovers.value(mc));
+                }
+                if HAND_OVER {
+                    continue;
+                }
                 functions.replace(replaced.body(mc).ok_or(ERR_INVALID_ARG)?, slot.checked_sub(before).ok_or(ERR_INVALID_ARG)?);
             }
             Ok(())

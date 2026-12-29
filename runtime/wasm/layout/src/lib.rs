@@ -173,6 +173,8 @@ pub mod objects {
         clauses: Member<WasmClauses>,
         /// The chunk that the function is compiled with once it runs often, or `#f`. See `ragwort_compiler::lite::Chunk`.
         chunk: Value,
+        /// How frames that wait for a call go on once the function runs as compiled code, or `#f`. See `ragwort_compiler::lite::Handovers`.
+        handovers: Value,
         body: Frozen<crate::lite::LiteBody>,
     }
 }
