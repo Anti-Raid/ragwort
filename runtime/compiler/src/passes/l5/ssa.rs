@@ -5,6 +5,7 @@
 //! different definitions of a register meet. It adds them only where the register is read later.
 
 use super::*;
+use crate::passes::Pipeline;
 
 /// A function before its values are in SSA form.
 ///
@@ -178,7 +179,9 @@ enum Walk {
 
 impl<'a, 'gc> Draft<'a, 'gc> {
     /// Returns the function in SSA form. The first block is the entry, and nothing jumps to it.
-    pub fn finish(mut self, arena: &'a Arena, head: &Head) -> Result<Function<'a, 'gc>, CompileError> {
+    ///
+    /// The steps that can grow faster than the function count as work.
+    pub fn finish(mut self, mc: &Mutation<'gc>, arena: &'a Arena, head: &Head) -> Result<Function<'a, 'gc>, CompileError> {
         self.join_chains(arena);
         self.order();
         let count = self.blocks.len();
@@ -189,8 +192,14 @@ impl<'a, 'gc> Draft<'a, 'gc> {
             }
         }
         let idom = Flow::dominators(&self.blocks, &preds).map_err(|_| CompileError::InvalidIrFound("a block that is not reached"))?;
-        let meetings = self.meetings(&preds, &idom);
-        self.rename(arena, head, &idom, meetings)
+        let meetings = self.meetings(mc, &preds, &idom)?;
+        let mut passed = 0;
+        for (params, from) in meetings.params.iter().zip(&preds) {
+            passed += params.len().saturating_mul(from.len() + 1);
+        }
+        let bytes = passed.saturating_mul(size_of::<Val>());
+        Pipeline::admit_bytes(mc, bytes, bytes)?;
+        self.rename(mc, arena, head, &idom, meetings)
     }
 
     /// Puts each block that only one jump goes to at the end of the block with the jump, if no guard starts or ends between them. The code
@@ -276,7 +285,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
     }
 
     /// Returns the blocks where paths meet that come through each block: its dominance frontier.
-    fn frontiers(preds: &[std::vec::Vec<usize>], idom: &[usize]) -> std::vec::Vec<std::vec::Vec<usize>> {
+    fn frontiers(mc: &Mutation<'gc>, preds: &[std::vec::Vec<usize>], idom: &[usize]) -> Result<std::vec::Vec<std::vec::Vec<usize>>, CompileError> {
         let mut frontiers = vec![std::vec::Vec::new(); preds.len()];
         for (block, from) in preds.iter().enumerate() {
             if from.len() < 2 {
@@ -285,6 +294,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
             for &pred in from {
                 let mut above = pred;
                 while above != idom[block] {
+                    mc.spend_work(1)?;
                     if frontiers[above].last() != Some(&block) {
                         frontiers[above].push(block);
                     }
@@ -292,14 +302,14 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 }
             }
         }
-        frontiers
+        Ok(frontiers)
     }
 
     /// Finds the parameters of the blocks and the pinned registers of the guards, one register after the other.
-    fn meetings(&self, preds: &[std::vec::Vec<usize>], idom: &[usize]) -> Meetings {
+    fn meetings(&self, mc: &Mutation<'gc>, preds: &[std::vec::Vec<usize>], idom: &[usize]) -> Result<Meetings, CompileError> {
         let count = self.blocks.len();
         let places = Places::of(&self.blocks, self.registers);
-        let frontiers = Self::frontiers(preds, idom);
+        let frontiers = Self::frontiers(mc, preds, idom)?;
         let mut meetings = Meetings { params: vec![std::vec::Vec::new(); count], pinned: vec![std::vec::Vec::new(); self.guards.len()] };
         let (mut all_defs, mut all_uses) = (Run { pairs: &places.defs, from: 0 }, Run { pairs: &places.uses, from: 0 });
         // These name the last register for which the block defines it, has it live at its start, or has it as a parameter.
@@ -308,6 +318,8 @@ impl<'a, 'gc> Draft<'a, 'gc> {
         let mut todo = std::vec::Vec::new();
         while let Some(&(register, _)) = places.uses.get(all_uses.from) {
             let (defs, uses) = (all_defs.of(register), all_uses.of(register));
+            // The guards are looked at twice at most: below, and where a definition is inside them.
+            mc.spend_work(2 * self.guards.len() as u64 + 1)?;
             for &(_, block) in defs {
                 defines[block as usize] = register;
                 let mut around = self.inside[block as usize];
@@ -321,6 +333,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 todo.push(block as usize);
             }
             while let Some(block) = todo.pop() {
+                mc.spend_work(preds[block].len() as u64 + 1)?;
                 for &pred in &preds[block] {
                     if defines[pred] != register && live[pred] != register {
                         live[pred] = register;
@@ -337,6 +350,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 }
             }
             while let Some(block) = todo.pop() {
+                mc.spend_work(frontiers[block].len() as u64 + 1)?;
                 for &meeting in &frontiers[block] {
                     if live[meeting] == register && placed[meeting] != register {
                         placed[meeting] = register;
@@ -346,11 +360,11 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 }
             }
         }
-        meetings
+        Ok(meetings)
     }
 
     /// Gives every definition its own value, and adds the arguments of jumps.
-    fn rename(mut self, arena: &'a Arena, head: &Head, idom: &[usize], meetings: Meetings) -> Result<Function<'a, 'gc>, CompileError> {
+    fn rename(mut self, mc: &Mutation<'gc>, arena: &'a Arena, head: &Head, idom: &[usize], meetings: Meetings) -> Result<Function<'a, 'gc>, CompileError> {
         let count = self.blocks.len();
         let mut below = vec![std::vec::Vec::new(); count];
         for (block, &above) in idom.iter().enumerate().skip(1) {
@@ -417,6 +431,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                     block.insts.push(inst);
                     block.sites.push(site);
                     if catches {
+                        mc.spend_work(self.guards.len() as u64)?;
                         // The handler reads what the body wrote last.
                         for (guard, pinned) in meetings.pinned.iter().enumerate().filter(|&(guard, _)| self.guards[guard].handler.0 as usize == index) {
                             for (&register, &home) in pinned.iter().zip(&homes[guard]) {
@@ -428,6 +443,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                 let mut around = self.inside[index];
                 while let Some(guard) = around {
                     let guard = guard as usize;
+                    mc.spend_work(meetings.pinned[guard].len() as u64 + 1)?;
                     for (&register, &home) in meetings.pinned[guard].iter().zip(&homes[guard]) {
                         if changed.contains(&register) {
                             block.insts.push(Inst::Store { operands: [home, Val(names.now[register as usize])] });
@@ -436,6 +452,9 @@ impl<'a, 'gc> Draft<'a, 'gc> {
                     }
                     around = self.guards[guard].outer;
                 }
+            }
+            if let End::Guard { .. } = block.end {
+                mc.spend_work(self.guards.len() as u64)?;
             }
             if let End::Guard { handler, .. } = block.end
                 && let Some(guard) = self.guards.iter().position(|guard| guard.handler == handler)

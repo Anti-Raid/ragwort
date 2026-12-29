@@ -4,6 +4,12 @@ This document lays out exactly how Ragworts GC code works.
 
 Note that all bits up to misc have been human reviewed.
 
+### Deep-dive guides (plain-English / ELI5)
+- [Evacuation & Fixups](evacuation-and-fixups.md) — how moving objects works without losing pointers (`EVACUATING` pages, `fixups`, `FORWARDED` headers, opportunistic fallback, and cache invalidation).
+- [Dirty Cards & Incremental Marking](cards-and-incremental-marking.md) — how dirty cards scan giant objects without rescanning everything (`start_at_or_before`, `trace_card`, `weak_runs`), plus step-by-step walkthroughs of the 4 incremental marking & lazy-sweeping races.
+- [Special References & Subsystems](special-references.md) — weak references, ephemeron fixed-point chains, off-heap `Frozen<T>`, compiled `Forms` + `ReturnFinder`, lingering stack `Segment`s, `HostMarks`, and the helper modules (`slot.rs`, `table.rs`, `root.rs`, `scratch.rs`).
+- [Budget, Reserve & Pacing](budget-and-pacing.md) — how the memory budget, emergency reserve, nursery/major pacing math, cramped cycles, starvation (`STARVED_FREE`), and OOM retry work.
+
 ## Basic Knowledge
 
 The heap is structured as a region of `Cell<u64>` words, and a reference is a word index.

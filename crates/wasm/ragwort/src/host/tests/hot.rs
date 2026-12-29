@@ -201,3 +201,70 @@ fn a_handler_is_compiled_however_the_script_writes_it() {
         assert_eq!(scripts.run("((handler) 1)"), "(1 1)");
     }
 }
+
+/// Each program is the body of a procedure of one argument. Bytecode answers first, and then the code that was compiled from it.
+#[test]
+fn compiled_code_answers_as_the_bytecode_it_was_made_from() {
+    let mut scripts = Scripts::noting(
+        "(provide warm turn one two none fails after-note notes)
+         (define (turn i) ((handler) 7))
+         (define one #f) (set! one (lambda (x) x)) (define two #f) (set! two (lambda (x) (values x (+ x 1)))) (define none #f) (set! none (lambda () (values)))
+         (define fails #f) (set! fails (lambda (x) (raise (list 'raised x)))) (define notes '())
+         (define after-note #f) (set! after-note (lambda (x) (set! notes (cons x notes))))",
+    );
+    for (number, body) in [
+        // Guards inside each other, one after the other, and in the handler of another one.
+        "(guard (e (#t (list 'outer e))) (guard (e ((number? e) (list 'inner e))) (if (odd? x) (raise x) (fails x))))",
+        "(let ((a (guard (e (#t (list 1 e))) (fails x))) (b (guard (e (#t (list 2 e))) (fails x)))) (list a b))",
+        "(guard (e (#t (list 'again e))) (guard (e (#t (fails (list e x)))) (fails x)))",
+        "(guard (e (#t (list 'outer e))) (let ((first (guard (e (#t (one 5))) (fails x)))) (fails first)))",
+        // A call in tail position leaves the guards around it. Another one inside a guard does not.
+        "(guard (e (#t (list 'caught e))) (let ((got (guard (e ((number? e) 0)) (one x)))) (fails got)))",
+        "(let loop ((n 0) (all '())) (if (= n 4) all (loop (+ n 1) (guard (e (#t (cons (list n e) all))) (if (odd? n) (fails n) (cons (one n) all))))))",
+        // The handler reads what the body wrote last.
+        "(let ((state 'before)) (guard (e (#t (list state e))) (set! state 'inside) (one x) (set! state (list 'later x)) (fails x)))",
+        "(let ((state 0)) (guard (e (#t (list 'outer state))) (guard (e ((number? e) 0)) (set! state 1) (one 1) (set! state (+ state 1)) (fails x))))",
+        "(let ((state 0)) (guard (e (#t (list state e))) (let loop ((n 0)) (set! state (+ state n)) (if (= n 5) (fails n) (begin (one n) (loop (+ n 1)))))))",
+        // Results that nothing needs, and lists of results.
+        "(guard (e (#t (error-object-kind e))) (begin (apply values (one 5)) 'no-list))",
+        "(begin (apply values (list 1 2 x)) (two 1) (none) 'dropped)",
+        "(list (call-with-values (lambda () (two x)) list) (call-with-values (lambda () (apply values (list x x x))) list))",
+        "(guard (e (#t (error-object-kind e))) (+ 1 (two x)))",
+        // Closures that capture each other, and a variable that they change.
+        "(letrec ((even (lambda (n) (if (= n 0) 'even (odd (- n 1))))) (odd (lambda (n) (if (= n 0) 'odd (even (- n 1)))))) (list ((one even) x) ((one odd) x)))",
+        "(let ((count 0)) (let ((up (lambda () (set! count (+ count 1)) count))) (one up) (up) (list (up) count)))",
+        "(let ((made (map (lambda (n) (lambda (y) (list n x y))) '(1 2)))) (map (lambda (f) (f 'y)) made))",
+        // Winders, marks and escapes.
+        "(guard (e (#t (list e x))) (dynamic-wind (lambda () (after-note 'in)) (lambda () (fails 1)) (lambda () (after-note 'out))))",
+        "(call/ec (lambda (k) (dynamic-wind void (lambda () (for-each (lambda (n) (if (= n 2) (k (list 'left n)) (one n))) '(1 2 3))) void)))",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        scripts.bot(&format!("(define kept #f) (set! kept (lambda (x) {body})) (handle! kept)"));
+        let expected = scripts.run("(list ((handler) 7) ((handler) 8))");
+        let made = scripts.settle("(warm turn)");
+        assert!(!made.is_empty(), "program {number}");
+        assert_eq!(scripts.run("(list ((handler) 7) ((handler) 8))"), expected, "program {number}");
+    }
+}
+
+/// The host gets the chunk of the hot function and that of a function that it calls, each once.
+#[test]
+fn hot_code_comes_with_what_it_calls_and_only_once() {
+    // The functions between the two fill the chunk of `second`.
+    let mut source = String::from("(provide warm first second) (define second #f) (set! second (lambda (x) (list x)))\n");
+    for number in 0..60 {
+        source += &format!("(define (between{number} x y) (list (vector x y {number}) (cons y x) (vector y x) (list x y x y)))\n");
+    }
+    source += "(define first #f) (set! first (lambda (x) (let ((made (second x))) (cons 'first made))))";
+    let mut scripts = Scripts::noting(&source);
+    scripts.bot("(warm first)");
+    let hot = scripts.hot().expect("something that ran often");
+    let mut host = scripts.loader.runtime.host().expect("memory");
+    assert_eq!(modules(&mut host, &hot).len(), 2);
+    scripts.bot("(warm second)");
+    assert!(scripts.hot().is_none(), "the chunk is compiled, but not installed");
+    scripts.loader.runtime.host().expect("memory").install_code(&hot).expect("the link");
+    assert_eq!(scripts.bot("(first 1)"), "(first 1)");
+}

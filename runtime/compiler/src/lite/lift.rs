@@ -93,7 +93,7 @@ impl<'a, 'f, 'gc> Lift<'a, 'f, 'gc> {
                 rest: clause.rest,
                 upvalues: u32::from(function.body.upvalues),
             };
-            let mut lifted = Decoder::draft(self, function, clause.entry..end)?.finish(self.arena, &head)?;
+            let mut lifted = Decoder::draft(self, function, clause.entry..end)?.finish(self.mc, self.arena, &head)?;
             let at = Self::count(program)?;
             if index > 0 {
                 later.push(at);
@@ -160,6 +160,8 @@ struct Decoder<'a, 'l, 'f, 'gc> {
     /// The guard whose body has each operation in it, which is another one for a call that leaves guards.
     insides: Vec<Option<u32>>,
     guards: Vec<Covered>,
+    /// The start of each guard and its number in `guards`, sorted.
+    guard_starts: Vec<(u32, u32)>,
     /// The block to go to for each operation, once something goes there.
     entries: Vec<Option<Block>>,
     draft: Draft<'a, 'gc>,
@@ -194,6 +196,7 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
             covers: vec![None; count],
             insides: vec![None; count],
             guards: Vec::new(),
+            guard_starts: Vec::new(),
             entries: vec![None; count],
             draft: Draft { blocks: Vec::new(), inside: Vec::new(), guards: Vec::new(), registers, values: registers },
             todo: Vec::new(),
@@ -217,6 +220,9 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
     /// Collects the guards of the clause. Those of the bytecode that have the same handler are one guard with holes.
     fn find_guards(&mut self) -> Result<(), CompileError> {
         let mut ranges = Vec::new();
+        let mc = self.form.mc;
+        // Each clause looks at the guards of all clauses.
+        mc.spend_work(self.function.body.guards.len() as u64)?;
         for guard in self.function.body.guards.iter().filter(|guard| self.range.contains(&guard.handler)) {
             match self.guards.last_mut().filter(|last| last.handler == guard.handler) {
                 Some(last) => last.end = guard.end,
@@ -229,32 +235,39 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
         }
         // An inner guard comes before those around it, so it is painted over them.
         for (number, range) in ranges.into_iter().rev() {
+            mc.spend_work(range.len() as u64)?;
             for at in range {
                 let at = self.index(at)?;
                 self.covers[at] = Some(number as u32);
             }
         }
         for number in (0..self.guards.len()).rev() {
-            let Covered { start, end, handler, .. } = self.guards[number];
+            let Covered { start, end, handler, traced, .. } = self.guards[number];
             let first = self.index(start)?;
+            mc.spend_work(u64::from(end - start))?;
+            self.guard_starts.push((start, number as u32));
+            // So far, the guards around this one are painted.
+            self.draft.guards.push(DraftGuard { handler: Block(0), traced, outer: self.insides[first] });
             self.insides[first..first + (end - start) as usize].fill(Some(number as u32));
             self.start(start);
             self.start(end);
             self.start(handler);
         }
-        for (number, guard) in self.guards.iter().enumerate() {
-            let outer = self.guards.iter().enumerate().skip(number + 1).find(|(_, outer)| (outer.start..outer.end).contains(&guard.start));
-            self.draft.guards.push(DraftGuard { handler: Block(0), traced: guard.traced, outer: outer.map(|(outer, _)| outer as u32) });
-        }
+        self.draft.guards.reverse();
+        self.guard_starts.sort_unstable();
         Ok(())
     }
 
     /// Finds the operations where blocks start, and where the window is.
     fn scan(&mut self) -> Result<(), CompileError> {
         let mut window = 0;
+        let mut handlers = vec![false; self.starts.len()];
+        for guard in &self.guards {
+            handlers[self.index(guard.handler)?] = true;
+        }
         for at in self.range.clone() {
             let index = self.index(at)?;
-            if self.guards.iter().any(|guard| guard.handler == at) {
+            if handlers[index] {
                 window = 0;
             }
             self.windows[index] = window;
@@ -339,11 +352,11 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
         }
         let mut entry = self.new_block(self.covers[index], self.insides[index]);
         self.todo.push((at, entry));
-        for number in 0..self.guards.len() {
-            let Covered { start, handler: handler_at, caught, winders, .. } = self.guards[number];
-            if start != at {
-                continue;
-            }
+        let mut next = self.guard_starts.partition_point(|&(start, _)| start < at);
+        while let Some(&(_, number)) = self.guard_starts.get(next).filter(|&&(start, _)| start == at) {
+            next += 1;
+            let number = number as usize;
+            let Covered { handler: handler_at, caught, winders, .. } = self.guards[number];
             let outer = self.draft.guards[number].outer;
             let handler = self.new_block(outer, outer);
             let winders = winders.map(|register| Val(u32::from(register)));

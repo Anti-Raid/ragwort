@@ -22,7 +22,7 @@ use ragwort_common_core::packed::Packed;
 use super::Machine;
 use crate::compile::{Access, hosts, load_options, pop_frame, top_frame};
 use crate::{
-    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_WORK, HOT_CODE, LOADS, LiteCode, LiteCodeFields, OK, WasmClosure, WasmClosureFields, calls, code, report_i32, report_u64,
+    ERR_INVALID_ARG, ERR_NOT_INITIALIZED, ERR_OUT_OF_MEMORY, ERR_OUT_OF_WORK, HOT_CODE, LOADS, LiteCode, LiteCodeFields, OK, WasmClosure, WasmClosureFields, calls, code, report_i32, report_u64,
     set_last_error, with_arena_mut,
 };
 
@@ -138,6 +138,8 @@ fn compile<'gc>(mc: &Mutation<'gc>, chunks: Vec<Chunk<'gc>>) -> Result<u64, i32>
         let form = match made.map_err(crate::compile::compile_error_status) {
             Ok(form) => form,
             Err(ERR_OUT_OF_WORK) => return Err(ERR_OUT_OF_WORK),
+            // A bug of the compiler, which a test build does not hide.
+            Err(status) if COMPILE_AT_LOAD && status != ERR_OUT_OF_MEMORY => return Err(status),
             // The chunk is too large, or there is no memory to compile it. It stays in bytecode.
             Err(_) => {
                 compiler.release(mc);
