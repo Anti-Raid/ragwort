@@ -68,7 +68,7 @@ impl<'id> Clauses<'id> {
 
 impl<'a, 'gc> Function<'a, 'gc> {
     /// Builds a stub [`Function`] for a zero-clause `case-lambda` (rejects all calls; body is unreachable).
-    fn refusing(arena: &'a Arena, id: u32) -> Function<'a, 'gc> {
+    pub(crate) fn refusing(arena: &'a Arena, id: u32) -> Function<'a, 'gc> {
         let (this, void) = (Val(0), Val(1));
         let mut insts = arena.vec();
         insts.push(Inst::Const(void, Value::VOID));
@@ -76,6 +76,13 @@ impl<'a, 'gc> Function<'a, 'gc> {
         let mut blocks = arena.vec();
         blocks.push(block);
         Function { id: Some(id), this, params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: true, upvalues: 0, blocks, values: 2, guards: arena.vec() }
+    }
+}
+
+impl<'a> Function<'a, '_> {
+    /// Returns the code of a form that does nothing.
+    pub(crate) fn idle(arena: &'a Arena) -> Self {
+        Function { id: None, takes_none: false, ..Function::refusing(arena, 0) }
     }
 }
 
@@ -239,6 +246,31 @@ enum Task<'a, 'id, 'gc> {
 
 /// Maximum keys for linear-scan [`Keys::Of`] before switching to hash-table [`Keys::Table`].
 const MAX_SCANNED: usize = 8;
+
+impl<'a, 'gc> Keys<'a, 'gc> {
+    /// Returns the keys and the targets of a switch over `keys`, each with the position in `arms` of the block that it selects.
+    pub(crate) fn choose(arena: &'a Arena, mc: &Mutation<'gc>, keys: &[(Value<'gc>, usize)], arms: &[Block], default: Block, equal: bool) -> (Self, Vec<'a, Block>) {
+        if let Some((low, size)) = Keys::dense(keys) {
+            return Self::table(arena, keys, arms, default, low, size);
+        }
+        let targets = keys.iter().map(|&(_, arm)| arms[arm]).collect_in(arena);
+        let keys: Vec<'a, Value<'gc>> = keys.iter().map(|&(key, _)| key).collect_in(arena);
+        if keys.len() > MAX_SCANNED && Keys::tabled(mc, &keys, equal) {
+            return (Keys::Table { keys, equal }, targets);
+        }
+        (Keys::Of { keys, equal }, targets)
+    }
+
+    /// Returns a table of `size` blocks for the fixnums from `low` on. Those that are not in `keys` select `default`.
+    fn table(arena: &'a Arena, keys: &[(Value<'gc>, usize)], arms: &[Block], default: Block, low: i16, size: usize) -> (Self, Vec<'a, Block>) {
+        let mut targets = arena.vec_of(default, size);
+        for &(key, arm) in keys {
+            let slot = key.as_fixnum().and_then(|key| usize::try_from(key - i64::from(low)).ok()).expect("a key of a dense table is in it");
+            targets[slot] = arms[arm];
+        }
+        (Keys::From(low), targets)
+    }
+}
 
 /// A switch to lower: [`Node::Switch`] or [`Node::Cases`].
 struct Chain<'id, 'gc> {
@@ -439,40 +471,16 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
                         arms.push((arm, self.block(arena.vec())));
                     }
                     let default = (chain.default, self.block(arena.vec()));
+                    let blocks: std::vec::Vec<Block> = arms.iter().map(|&(_, block)| block).collect();
                     // The table of a chain of tests of the kind starts at kind 0 and ends at the last kind that a test holds for.
-                    let filled = if chain.test == Match::Kind {
+                    let (keys, targets) = if chain.test == Match::Kind {
                         let mut size = 0;
                         for &(key, _) in &chain.keys {
                             size = size.max(key.as_fixnum().and_then(|key| usize::try_from(key).ok()).map_or(0, |key| key + 1));
                         }
-                        Some((0, size))
+                        Keys::table(arena, &chain.keys, &blocks, default.1, 0, size)
                     } else {
-                        Keys::dense(&chain.keys)
-                    };
-                    let (keys, targets) = match filled {
-                        Some((low, size)) => {
-                            let mut targets = arena.vec_of(default.1, size);
-                            for &(key, arm) in &chain.keys {
-                                let slot = key.as_fixnum().and_then(|key| usize::try_from(key - i64::from(low)).ok()).expect("a key of a dense table is in it");
-                                targets[slot] = arms[arm].1;
-                            }
-                            (Keys::From(low), targets)
-                        }
-                        None => {
-                            let mut keys = arena.vec();
-                            let mut targets = arena.vec();
-                            for &(key, arm) in &chain.keys {
-                                keys.push(key);
-                                targets.push(arms[arm].1);
-                            }
-                            let equal = chain.test == Match::Equal;
-                            let keys = if keys.len() > MAX_SCANNED && Keys::tabled(self.mc, &keys, equal) {
-                                Keys::Table { keys, equal }
-                            } else {
-                                Keys::Of { keys, equal }
-                            };
-                            (keys, targets)
-                        }
+                        Keys::choose(arena, self.mc, &chain.keys, &blocks, default.1, chain.test == Match::Equal)
                     };
                     self.end(End::Switch { index, keys, targets, default: default.1 });
                     let vars = self.assigned.clone();

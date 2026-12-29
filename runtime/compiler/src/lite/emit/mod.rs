@@ -13,6 +13,8 @@ mod code;
 mod control;
 mod prims;
 
+use std::cell::Cell;
+
 use ragwort_common_alloc::Arena;
 use ragwort_common_core::Fault;
 use ragwort_common_core::packed::{I24, Packed};
@@ -52,6 +54,13 @@ pub struct Function<'gc> {
     pub lambda: Option<u32>,
     /// The source sites of its operations: the first operation of each range, and the number of the site.
     pub sites: Vec<(u32, u32)>,
+}
+
+impl<'gc> Function<'gc> {
+    /// Returns the function as [`Lift`](super::Lift) takes it.
+    pub(crate) fn source(&self) -> super::lift::Source<'_, 'gc> {
+        super::lift::Source { body: &self.body, constants: &self.constants, lambda: self.lambda, sites: &self.sites }
+    }
 }
 
 /// The functions of a form. The first one is the form's thunk. A function comes before the ones inside it.
@@ -312,7 +321,9 @@ impl<'id, 'gc> Emitter<'_, 'id, 'gc> {
         }
         let exact = LiteBody::exact_of(&clauses);
         let body = LiteBody {
-            exact,
+            exact: Cell::new(exact),
+            replaced: Cell::new(false),
+            heat: Cell::new(0),
             ops: code.ops.into(),
             clauses: clauses.into(),
             guards: code.guards.into(),

@@ -7,6 +7,9 @@ use super::support::{self, Ended, FUEL, Loader, Outcome};
 use crate::host::linked::FreeSlots;
 use crate::host::{Arity, CompilerOptions, DeadCode, Fault, HostFunctions, Immediate, PrintMode, Reply, Runtime};
 
+#[path = "hot.rs"]
+mod hot;
+
 const HEAP: u32 = 48 << 20;
 /// The heap of the tests that fill it.
 const SMALL_HEAP: u32 = 6 << 20;

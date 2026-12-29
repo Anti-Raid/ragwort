@@ -206,6 +206,28 @@ To reduce Wasm compilation overhead, `gch_load_module` batches multiple top-leve
    - **Right after that**, return `table_base + root`. Don't call any other runtime export in between!
      *(Once `init` finishes, root slot `r` becomes weak, so nothing keeps the form alive until the runtime gets your answer.)*
 
+### Compiling What Runs Often (`gch_hot_code`)
+
+```text
+gch_hot_code() -> u64
+gch_install_code(hot: u64) -> i32
+```
+
+A script that was loaded as bytecode (`compiler_options.lite`) starts fast and runs slower. These two exports let it start as bytecode and go on as compiled code where that pays off. *This is experimental.*
+
+1. **Call `gch_hot_code()` once** to have the runtime count what runs. This first call returns `#f`.
+2. **Call it again now and then**, for example after each event. It returns `#f` as long as nothing new ran often. Otherwise it compiles those functions and the ones that they call, and returns a value.
+3. **Pass that value to `gch_install_code(hot)`.** This calls your `ragwort.host_link` for each new Wasm module, just as a load does. Keep `hot` in a root slot if other calls come in between.
+
+*(In Rust: `Host::hot_code()` and `Host::install_code(&hot)`.)*
+
+Good to know:
+
+- Every closure stays the same object with the same captured variables. Only its next call runs the compiled code.
+- **A call that is already running or waiting finishes as bytecode.** A coroutine that loops forever therefore never gets a faster loop, although the functions that it calls do.
+- Functions are compiled in groups that depend only on the source, never on what a tenant runs. Tenants that run the same script therefore get the same Wasm bytes, and a cache of compiled modules helps all of them.
+- A function that is too large to compile, or for which there is no memory, stays in bytecode.
+
 ---
 
 ## 4. Freeing Dead Modules
@@ -231,9 +253,10 @@ Do this only while no Scheme code is running:
 
 1. **Find out what you can skip** by calling `gch_unused_memory()` (see below).
 2. **Create the new instance** from the same `ragwort_wasm_gc.wasm`. Grow its memory to the size of the old one and copy the bytes over. Do **not** call `gch_init` — that would start over with an empty heap!
-3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it. Grow it to the size of the old table, then call `gch_fill_table()`. The runtime puts the functions that it runs as bytecode back into their slots.
+3. **Set up its own function table and your host imports.** The new instance brings a fresh table with only the runtime's functions in it. Grow it to the size of the old table.
 4. **Link every module that is still alive** at the **same** table slots as before. Call `init` again for each form whose root slot is not `0`, passing that same root slot.
-5. **Switch over** to the new instance and drop the old one.
+5. **Call `gch_fill_table()`.** The runtime puts its bytecode functions back into their slots. This has to come after the linking, since a bytecode function that was compiled later gets a function of the linked modules.
+6. **Switch over** to the new instance and drop the old one.
 
 All your root slots, `Value`s, and cached addresses stay valid in the new instance. If any step fails, just drop the new instance and keep using the old one — nothing in it has changed.
 

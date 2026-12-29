@@ -121,7 +121,6 @@ impl<E: Engine> Linker<E> {
     /// Links each module that something can still run into `runtime`, which [`Linker::copy`] made, at the table slots
     /// that it has. If that fails, this linker goes on with the runtime that it had.
     pub fn relink(&self, runtime: &mut E::Cx<'_>, addresses: Addresses, state: &State) -> Result<(), Fault> {
-        BaseHost::new(runtime, &addresses).fill_table()?;
         let mut instances = Vec::new();
         for link in state.linked().numbers() {
             let module = state.linked().get(link)?;
@@ -135,6 +134,8 @@ impl<E: Engine> Linker<E> {
             }
             instances.push((link, instance));
         }
+        // This comes last, since bytecode functions that were compiled get the functions of the linked modules.
+        BaseHost::new(runtime, &addresses).fill_table()?;
         for (link, instance) in instances {
             if let Some(code) = self.code.borrow_mut().get_mut(&link) {
                 code.instance = instance;

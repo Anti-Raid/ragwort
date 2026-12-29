@@ -220,6 +220,28 @@ impl Host<'_> {
         }
     }
 
+    /// Compiles the bytecode functions that ran the most since the last call, together with those that they call. Returns `None` if there are none. The first
+    /// call starts the counting. Give the result to [`Host::install_code`].
+    pub fn hot_code(&mut self) -> Result<Option<Root>, Fault> {
+        let made = self.call_running(Export::HotCode, &[])?;
+        let mut hot = None;
+        if self.base.slot(made)?.word() != Word::from_bits(VALUE_FALSE) {
+            hot = Some(self.root_slot(made)?);
+        }
+        self.base.pop_args(1)?;
+        Ok(hot)
+    }
+
+    /// Has the functions of `hot` run as compiled code from their next call on.
+    pub fn install_code(&mut self, hot: &Root) -> Result<(), Fault> {
+        let hot = self.read_root(hot)?.word().bits();
+        let outer = self.state.runs();
+        self.state.set_runs(outer + 1);
+        let installed = self.base.call_status(Export::InstallCode, &[hot]);
+        self.state.set_runs(outer);
+        installed.map(|_| ())
+    }
+
     /// Calls `export`, which may run compiled code, and pushes the value that it returns. The host functions that the code calls can tell from
     /// [`State::runs`](crate::host::State::runs) that it runs.
     pub fn call_running(&mut self, export: Export, args: &[u64]) -> Result<Slot, Fault> {

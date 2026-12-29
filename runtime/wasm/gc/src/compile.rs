@@ -13,6 +13,7 @@ use ragwort_compiler::front::module::{Import, Loaded, ModuleError, Resolver};
 use ragwort_compiler::front::table_types::TypesError;
 use ragwort_compiler::front::{Callable, CompileError};
 use ragwort_compiler::lite::LiteCompiler;
+use crate::coroutines::lite;
 use ragwort_wasm_layout::lite::{LiteBody, LiteSlots};
 
 use crate::coroutines::lite::Functions;
@@ -287,7 +288,7 @@ impl Drop for ReleaseOpen<'_, '_> {
 
 /// The compiler's access to this runtime. It runs compile-time thunks (`ProgramValue` via `load`) and macro
 /// transformers (closures via `call`).
-struct Access;
+pub(crate) struct Access;
 
 impl Access {
     /// Runs `procedure` with `args`. Fails with a runtime status.
@@ -371,6 +372,16 @@ fn load_error<'gc>(mc: &Mutation<'gc>, error: &Error, name: &str, session: &Synt
 }
 
 /// Maps a module load error to a Wasm GC runtime status code.
+/// Returns the options that the host set for loads.
+pub(crate) fn load_options() -> Result<CompilerOptions, i32> {
+    OPTIONS.with(OptionsRecord::options)
+}
+
+/// Returns the runtime status for a compile that failed.
+pub(crate) fn compile_error_status(error: CompileError) -> i32 {
+    load_error_status(&Error::Compile(error))
+}
+
 fn load_error_status(error: &Error) -> i32 {
     match error.read_arena() {
         Some(ragwort_common_types::Error::OutOfMemory) => return ERR_OUT_OF_MEMORY,
@@ -410,7 +421,7 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         Ok(options) => options,
         Err(status) => return report_u64(Err(status)),
     };
-    let lite = wants_lite();
+    let lite = wants_lite() || lite::COMPILE_AT_LOAD;
     let [name, sources, libraries, implicit] = match crate::begin_run([name, sources, libraries, implicit]) {
         Ok(args) => args,
         Err(status) => return report_u64(Err(status)),
@@ -490,7 +501,7 @@ pub fn type_module(name: u64, count: u32, constructors: u32) -> u64 {
         Ok(options) => options,
         Err(status) => return report_u64(Err(status)),
     };
-    let lite = wants_lite();
+    let lite = wants_lite() || lite::COMPILE_AT_LOAD;
     let types = crate::intrinsics::vector(count);
     if types == crate::ERROR_SENTINEL {
         return crate::ERROR_SENTINEL;
@@ -648,6 +659,9 @@ const FRAME_FORMS: usize = 2;
 /// The forms of the lite tier need no linking.
 fn link_forms(lite: bool) -> Result<u64, i32> {
     if lite {
+        if lite::COMPILE_AT_LOAD {
+            lite::compile_forms(FRAME_FORMS)?;
+        }
         return load_result();
     }
     let count = with_arena_mut(Err(ERR_NOT_INITIALIZED), |rt| rt.arena.mutate(|mc| frame(mc).map(|frame| frame.items(mc).len())))?;
@@ -670,6 +684,11 @@ fn link_forms(lite: bool) -> Result<u64, i32> {
     load_result()
 }
 
+/// Returns the vector on top of the root [`LOADS`].
+pub(crate) fn top_frame<'gc>(mc: &Mutation<'gc>) -> Result<Vector<'gc>, i32> {
+    frame(mc)
+}
+
 /// Returns the frame of the newest load.
 fn frame<'gc>(mc: &Mutation<'gc>) -> Result<Vector<'gc>, i32> {
     let frames = Pair::of(mc.root(LOADS)).ok_or(ERR_INVALID_ARG)?;
@@ -677,7 +696,7 @@ fn frame<'gc>(mc: &Mutation<'gc>) -> Result<Vector<'gc>, i32> {
 }
 
 /// Drops the frame of the newest load.
-fn pop_frame() {
+pub(crate) fn pop_frame() {
     with_arena_mut((), |rt| {
         rt.arena.mutate(|mc| {
             if let Some(frames) = Pair::of(mc.root(LOADS)) {

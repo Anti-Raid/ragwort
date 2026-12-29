@@ -55,10 +55,14 @@ mod error;
 mod frame;
 mod functions;
 mod prims;
+mod tier;
 pub(crate) use functions::Functions;
+pub(crate) use tier::{COMPILE_AT_LOAD, compile_forms};
+pub use tier::{hot_code, install_code};
 
-/// The calls and loop rounds between two looks at the collector and the allowance of work.
-const TICKS: u32 = 256;
+/// The calls and loop rounds between two looks at the collector and the allowance of work. It is a prime number, so that the looks at a loop
+/// do not always find the same one of the functions that it calls.
+const TICKS: u32 = 251;
 
 /// The word of the exact number 0.
 const ZERO: u64 = 0;
@@ -323,12 +327,14 @@ impl<'m, 'gc> Machine<'m, 'gc> {
         let link = u64::from(support(Support::Interpret)) << RECORD_RESUME_SHIFT;
         let mut machine = Machine { mc, stacks, slots, closures, boxes, link, open_end: 0, ticks: TICKS, round: TICKS, looked: false, collected, later: None };
         // Compiled code that only calls short bytecode functions makes no visit long enough for a look.
-        if !collected && !matches!(go, Go::Again { .. }) && mc.should_collect() {
+        if !collected && !matches!(go, Go::Again { .. }) && (mc.should_collect() || machine.stacks.functions.short >= TICKS) {
             machine.look_soon();
         }
         let exit = machine.go(go);
-        let ticks = u64::from(machine.round - machine.ticks);
-        if mc.spend_work(ticks * PER_FUEL).is_err() {
+        let ticks = machine.round - machine.ticks;
+        // A look pays for what came before it, so these are the ones since the last look.
+        machine.stacks.functions.short += ticks;
+        if mc.spend_work(u64::from(ticks) * PER_FUEL).is_err() {
             return Exit::Fatal(ERR_OUT_OF_WORK);
         }
         exit
@@ -415,8 +421,8 @@ impl<'m, 'gc> Machine<'m, 'gc> {
                     Some(next) => next,
                     None => self.called(closure, &args[..params], rest)?,
                 };
-                if let Err(stop) = self.tick() {
-                    let (frame, pc) = next;
+                let (frame, pc) = next;
+                if let Err(stop) = self.tick_in(frame.code) {
                     self.top(frame.base, pc, frame.base + frame.body.registers as usize);
                     self.later = Some(Go::Again { shift: 0, pc, open_end: 0 });
                     return Err(stop);
@@ -448,12 +454,26 @@ impl<'m, 'gc> Machine<'m, 'gc> {
         stop
     }
 
-    /// Counts a call or a round of a loop. Leaves the mutation before it if the collector has work to do.
+    /// Counts a call or a round of a loop in function `code`. Leaves the mutation before it if the collector has work to do.
     #[inline(always)]
-    fn tick(&mut self) -> Run<'gc, ()> {
+    fn tick_in(&mut self, code: Gc<'gc, LiteCode>) -> Run<'gc, ()> {
         self.ticks -= 1;
         if self.ticks == 0 {
-            return self.look();
+            return self.look_in(code);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn look_in(&mut self, code: Gc<'gc, LiteCode>) -> Run<'gc, ()> {
+        self.mc.spend_work(u64::from(self.round) * PER_FUEL)?;
+        (self.ticks, self.round) = (TICKS, TICKS);
+        self.looked = true;
+        self.stacks.functions.short = 0;
+        self.sample(code);
+        if self.mc.should_collect() {
+            return Err(Stop::Exit(Exit::Due));
         }
         Ok(())
     }
@@ -462,18 +482,6 @@ impl<'m, 'gc> Machine<'m, 'gc> {
     fn look_soon(&mut self) {
         self.round -= self.ticks - 1;
         self.ticks = 1;
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn look(&mut self) -> Run<'gc, ()> {
-        self.mc.spend_work(u64::from(self.round) * PER_FUEL)?;
-        (self.ticks, self.round) = (TICKS, TICKS);
-        self.looked = true;
-        if self.mc.should_collect() {
-            return Err(Stop::Exit(Exit::Due));
-        }
-        Ok(())
     }
 }
 

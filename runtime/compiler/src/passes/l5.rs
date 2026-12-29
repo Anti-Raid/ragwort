@@ -37,9 +37,11 @@ use ragwort_common_intrinsics::Intrinsic;
 mod flow;
 mod lower;
 mod print;
+mod ssa;
 mod verify;
 
 pub use flow::Flow;
+pub use ssa::{Draft, DraftGuard, Head};
 
 #[cfg(test)]
 #[path = "tests/l5.rs"]
@@ -200,6 +202,14 @@ impl Inst<'_, '_> {
         }
     }
 
+    pub fn defs_mut(&mut self) -> &mut [Val] {
+        match self {
+            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } => std::slice::from_mut(dst),
+            Inst::Closures { dsts, .. } | Inst::Take { dsts, .. } => dsts,
+            Inst::Store { .. } => &mut [],
+        }
+    }
+
     #[cfg(any(debug_assertions, test))]
     pub fn uses(&self) -> std::vec::Vec<Val> {
         let mut uses = std::vec::Vec::new();
@@ -257,6 +267,17 @@ impl End<'_, '_> {
         table.iter().copied().chain(to.into_iter().flatten())
     }
 
+    pub fn successors_mut(&mut self) -> impl Iterator<Item = &mut Block> {
+        let (to, table) = match self {
+            End::Jump(to, _) => ([Some(to), None], &mut [][..]),
+            End::Branch { then, other, .. } => ([Some(then), Some(other)], &mut [][..]),
+            End::Guard { body, handler } => ([Some(body), Some(handler)], &mut [][..]),
+            End::Switch { targets, default, .. } => ([None, Some(default)], &mut targets[..]),
+            End::Return(_) | End::ReturnAll(_) | End::ReturnValues { .. } | End::TailCall { .. } | End::TailPrim { .. } => ([None, None], &mut [][..]),
+        };
+        table.iter_mut().chain(to.into_iter().flatten())
+    }
+
     #[cfg(any(debug_assertions, test))]
     pub fn uses(&self) -> std::vec::Vec<Val> {
         let mut uses = std::vec::Vec::new();
@@ -264,7 +285,6 @@ impl End<'_, '_> {
         uses
     }
 
-    #[cfg(any(debug_assertions, test))]
     pub fn each_use(&self, mut visit: impl FnMut(Val)) {
         match self {
             End::Jump(_, args) | End::ReturnValues { args, .. } | End::TailPrim { args, .. } => args.iter().for_each(|&value| visit(value)),

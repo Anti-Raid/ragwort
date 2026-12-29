@@ -3,11 +3,12 @@
 use std::cell::RefCell;
 
 use ragwort_common_core::Fault;
-use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_wasm_layout::objects::{WasmCaseClosure, WasmClosure, WasmContinuation};
+use ragwort_common_core::host::HostDef;
+use ragwort_common_types::gc::{Gc, Mutation, Value};
+use ragwort_wasm_layout::objects::{LiteCode, WasmCaseClosure, WasmClosure, WasmContinuation};
 
 use crate::front::{CompileError, Compiled, Lowered, ir, module};
-use crate::lite::LiteCompiler;
+use crate::lite::{HotForm, LiteCompiler};
 use crate::passes::{CompilerOptions, Pipeline};
 use crate::wasm::codegen::{Builder, ProgramValue, code_cell, compile_form, fill_code_cell};
 use ragwort_wasm_layout::lite::{LiteBody, LiteSlots};
@@ -145,6 +146,19 @@ impl<'r> WasmCompiler<'r> {
         Ok(compiled)
     }
 
+    /// Compiles `functions`, which run as bytecode and belong to one module, as the next form of the open module. See [`HotForm::functions`].
+    pub fn compile_running<'gc>(
+        &self,
+        mc: &Mutation<'gc>,
+        functions: &[Gc<'gc, LiteCode>],
+        hosts: &'static [&'static [HostDef]],
+    ) -> Result<HotForm<'gc>, CompileError> {
+        let mut open = self.open.borrow_mut();
+        let form = HotForm::compile(mc, Pipeline { runtime: self.runtime, options: self.options }, functions, hosts, &mut open)?;
+        open.charge(mc)?;
+        Ok(form)
+    }
+
     /// Runs `procedure` with `args` to completion: a macro transformer, or the thunk of a form that this compiler compiled, whose
     /// module it finishes first. Takes what it used from `fuel`.
     fn run<'gc>(&self, mc: &Mutation<'gc>, procedure: Value<'gc>, args: &[Value<'gc>], fuel: &mut u64) -> Result<Called<'gc>, Fault> {
@@ -162,12 +176,12 @@ impl<'r> WasmCompiler<'r> {
     }
 
     /// Finishes the open module, if it has forms, so every program value that this compiler made has its bytes.
-    fn finish(&self, mc: &Mutation<'_>) -> Result<(), CompileError> {
+    pub fn finish(&self, mc: &Mutation<'_>) -> Result<(), CompileError> {
         self.open.borrow_mut().finish(mc)
     }
 
     /// Refunds what the open module still has charged, for a load that ends without finishing it.
-    fn release(&self, mc: &Mutation<'_>) {
+    pub fn release(&self, mc: &Mutation<'_>) {
         self.open.borrow_mut().refund(mc);
     }
 }

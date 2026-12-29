@@ -171,6 +171,8 @@ pub mod objects {
         templates: Value,
         /// The clauses for the closures of a function that has more than one, else none.
         clauses: Member<WasmClauses>,
+        /// The chunk that the function is compiled with once it runs often, or `#f`. See `ragwort_compiler::lite::Chunk`.
+        chunk: Value,
         body: Frozen<crate::lite::LiteBody>,
     }
 }

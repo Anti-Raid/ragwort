@@ -16,7 +16,30 @@ const CHUNK: u32 = 64;
 pub(crate) struct Functions {
     bodies: Vec<Option<NonNull<LiteBody>>>,
     /// What each slot holds. [`Functions::fill`] needs it.
-    entries: Vec<Option<Support>>,
+    entries: Vec<Option<Entry>>,
+    /// Whether the loop notes which functions run the most.
+    pub(super) watch: bool,
+    /// The calls and loop rounds of the visits to the loop since the loop last looked. Visits that compiled code makes can all be too
+    /// short for a look.
+    pub(super) short: u32,
+}
+
+/// What a slot of a bytecode function holds.
+#[derive(Clone, Copy)]
+enum Entry {
+    /// The generated function that enters the loop.
+    Loop(Support),
+    /// The compiled function of this slot, which runs in place of the bytecode.
+    Compiled(u32),
+}
+
+impl Entry {
+    fn slot(self) -> u32 {
+        match self {
+            Entry::Loop(entry) => support(entry),
+            Entry::Compiled(slot) => slot,
+        }
+    }
 }
 
 impl Functions {
@@ -43,9 +66,21 @@ impl Functions {
         self.bodies[first as usize..end].fill(Some(NonNull::from(body)));
         self.entries[first as usize..end].fill(None);
         for (slot, clause) in (first..).zip(&body.clauses) {
-            let entry = clause.entered_through();
-            self.entries[slot as usize] = Some(entry);
-            table_copy(slot, support(entry));
+            self.enter(slot, Entry::Loop(clause.entered_through()));
+        }
+    }
+
+    fn enter(&mut self, slot: u32, entry: Entry) {
+        self.entries[slot as usize] = Some(entry);
+        table_copy(slot, entry.slot());
+    }
+
+    /// Makes calls through the slots of `body` run compiled code. Slot `first` of the table has its first clause, and the later ones come before it.
+    pub(super) fn replace(&mut self, body: &LiteBody, first: u32) {
+        body.exact.set(u32::MAX);
+        body.replaced.set(true);
+        for (slot, from) in (body.slots.first()..).zip((0..=first).rev()).take(body.clauses.len()) {
+            self.enter(slot, Entry::Compiled(from));
         }
     }
 
@@ -64,7 +99,7 @@ impl Functions {
     pub(crate) fn fill(&self) {
         for (slot, entry) in (0..).zip(&self.entries) {
             if let Some(entry) = entry {
-                table_copy(slot, support(*entry));
+                table_copy(slot, entry.slot());
             }
         }
     }

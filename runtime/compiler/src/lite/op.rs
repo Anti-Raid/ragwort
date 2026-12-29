@@ -268,6 +268,47 @@ impl Op {
         )
     }
 
+    /// Returns whether the operation is a test, which the next one, a jump, belongs to.
+    pub fn is_test(self) -> bool {
+        matches!(
+            self,
+            Op::TestNull { .. }
+                | Op::TestPair { .. }
+                | Op::TestFixnum { .. }
+                | Op::TestKind { .. }
+                | Op::TestEq { .. }
+                | Op::TestEqSmall { .. }
+                | Op::TestNumEq { .. }
+                | Op::TestLess { .. }
+                | Op::TestLessEq { .. }
+                | Op::TestGreater { .. }
+                | Op::TestGreaterEq { .. }
+                | Op::TestNumEqSmall { .. }
+                | Op::TestLessSmall { .. }
+                | Op::TestLessEqSmall { .. }
+                | Op::TestGreaterSmall { .. }
+                | Op::TestGreaterEqSmall { .. }
+        )
+    }
+
+    /// Returns whether open values from before the operation are there for it, or for one after it.
+    pub fn takes_open(self) -> bool {
+        matches!(
+            self,
+            Op::Shift { .. }
+                | Op::SetMark { .. }
+                | Op::CallTop { .. }
+                | Op::TailCallTop { .. }
+                | Op::ReturnTop { .. }
+                | Op::List { .. }
+                | Op::Expect { .. }
+                | Op::ResumeTop { .. }
+                | Op::YieldTop { .. }
+                | Op::HostCallTop { .. }
+                | Op::IntrinsicTop { .. }
+        )
+    }
+
     /// Returns whether the operation counts as a call or as a round of a loop.
     pub fn is_counted(self) -> bool {
         matches!(

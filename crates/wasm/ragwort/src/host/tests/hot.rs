@@ -1,0 +1,203 @@
+//! Bytecode functions that go on as compiled code once they ran often.
+
+use crate::host::base::{Export, Word, objects};
+use crate::host::{Host, Root};
+
+use super::*;
+
+/// Calls `f` often enough for the loop to notice what runs. An assigned variable keeps the compiler from inlining `warm` and `f`.
+const WARM: &str = "(define warm #f) (set! warm (lambda (f) (let loop ((i 0)) (if (< i 3000) (begin (f i) (loop (+ i 1))) 'warm))))";
+
+impl Scripts {
+    /// Returns a runtime that loads scripts as bytecode and notes what runs often. `source` is the module `bot`.
+    fn noting(source: &str) -> Self {
+        let mut loader = Loader::over(support::runtime(HEAP));
+        loader.options = LITE;
+        loader.add_scheme();
+        loader.add("handlers", HANDLERS);
+        // Bytecode has no modules to count.
+        let mut scripts = Self { loader, before: 0 };
+        scripts.loader.add("bot", &format!("(require scheme handlers)\n{WARM}\n{source}"));
+        assert!(scripts.hot().is_none());
+        scripts
+    }
+
+    fn bot(&mut self, body: &str) -> String {
+        self.run(&format!("(require bot)\n{body}"))
+    }
+
+    fn hot(&mut self) -> Option<Root> {
+        self.loader.runtime.host().expect("memory").hot_code().expect("the compile")
+    }
+
+    /// Runs `body` and installs what ran often, until nothing new does. Returns the Wasm modules that this took. A function that only
+    /// compiled code calls is noticed after its caller is installed.
+    fn settle(&mut self, body: &str) -> Vec<Vec<u8>> {
+        let mut made = Vec::new();
+        for _ in 0..8 {
+            self.bot(body);
+            let Some(hot) = self.hot() else { return made };
+            let mut host = self.loader.runtime.host().expect("memory");
+            made.extend(modules(&mut host, &hot));
+            host.install_code(&hot).expect("the link");
+        }
+        panic!("still something new after {} modules", made.len());
+    }
+
+    /// Installs what ran often, and returns the Wasm modules that this took.
+    fn swap(&mut self) -> Vec<Vec<u8>> {
+        let hot = self.hot().expect("something that ran often");
+        let mut host = self.loader.runtime.host().expect("memory");
+        let modules = modules(&mut host, &hot);
+        host.install_code(&hot).expect("the link");
+        modules
+    }
+}
+
+/// Returns the items of the vector `vector`.
+fn items(host: &mut Host<'_>, vector: Word) -> Vec<Word> {
+    let vector = host.base().value(vector).expect("memory");
+    let vector = vector.view_cells::<objects::Vector>().expect("sound memory").expect("a vector");
+    let mut words = Vec::new();
+    while let Some(item) = vector.item(words.len()) {
+        words.push(item.word());
+    }
+    words
+}
+
+fn modules(host: &mut Host<'_>, hot: &Root) -> Vec<Vec<u8>> {
+    let hot = host.read_root(hot).expect("a root").word();
+    let mut modules = Vec::new();
+    for chunk in items(host, hot) {
+        let program = items(host, chunk)[0];
+        let len = host.base_mut().call_status(Export::ProgramCode, &[program.bits()]).expect("the code");
+        modules.push(host.base().scratch(len).expect("the bytes").to_vec());
+    }
+    modules
+}
+
+#[test]
+fn compiled_functions_answer_as_their_bytecode_did() {
+    let mut scripts = Scripts::noting(
+        "(provide warm all counter kept)
+         (define (sum n) (if (= n 0) 0 (+ n (sum (- n 1)))))
+         (define either (case-lambda ((a) (list 1 a)) ((a b) (list 2 a b)) ((a . rest) (list 'rest a rest))))
+         (define (inner n) (define (even n) (if (= n 0) #t (odd (- n 1)))) (define (odd n) (if (= n 0) #f (even (- n 1)))) (even n))
+         (define (caught x) (guard (e ((symbol? e) (list 'caught e x))) (if (odd? x) (raise 'odd) (vector-ref (vector 1 2) x))))
+         (define (make-counter) (let ((count 0)) (lambda () (set! count (+ count 1)) count)))
+         (define counter (make-counter))
+         (define (kind x) (case x ((a) 1) ((b c) 2) ((\"text\") 3) (else 4)))
+         (define kept either)
+         (define (all i) (let ((x (modulo i 2))) (counter)
+           (list (sum 10) (either 1) (either 1 2) (either 1 2 3 4) (inner x) (caught x) (map kind '(a c d)) (string-append \"x\" (number->string x)))))",
+    );
+    let expected = scripts.bot("(all 1)");
+    assert_eq!(expected, "(55 (1 1) (2 1 2) (rest 1 (2 3 4)) #f (caught odd 1) (1 2 4) \"x1\")");
+    assert_eq!(scripts.bot("(warm all)"), "warm");
+    assert!(!scripts.swap().is_empty());
+    assert_eq!(scripts.bot("(all 1)"), expected);
+    // Closures from before the swap are the same objects with the same captured variables.
+    assert_eq!(scripts.bot("(list (counter) (counter) (kept 1 2))"), "(3003 3004 (2 1 2))");
+    // Nothing of it is compiled a second time.
+    scripts.bot("(warm all)");
+    assert!(scripts.hot().is_none());
+}
+
+#[test]
+fn a_call_that_waits_goes_on_as_bytecode() {
+    let mut scripts = Scripts::noting(
+        "(provide warm step paused deep turn)
+         (define (step x) (* 2 (+ x 1)))
+         (define (deep n) (if (= n 0) (step (co/yield 'waiting)) (let ((below (deep (- n 1)))) (list n (step n) below))))
+         (define (turn i) (let ((co (make-coroutine (lambda () (deep 1))))) (co/resume co) (co/resume co i)))
+         (define paused (make-coroutine (lambda () (deep 3))))",
+    );
+    assert_eq!(scripts.bot("(co/resume paused)"), "waiting");
+    assert!(!scripts.settle("(warm turn)").is_empty());
+    // The frames of `deep` are from before the swap, and what they call is compiled now.
+    assert_eq!(scripts.bot("(co/resume paused 10)"), "(3 8 (2 6 (1 4 22)))");
+    assert_eq!(scripts.bot("(let ((co (make-coroutine (lambda () (deep 2))))) (co/resume co) (co/resume co 1))"), "(2 6 (1 4 4))");
+}
+
+/// Two tenants that use different parts of a script get the same bytes for the parts that both use.
+#[test]
+fn what_a_tenant_runs_does_not_change_its_modules() {
+    let mut source = String::from("(provide warm handlers)\n(define handlers (make-vector 40 #f))\n");
+    for number in 0..40 {
+        source += &format!("(define (handle{number} x) (let loop ((i 0) (kept '())) (if (< i 5) (loop (+ i 1) (cons (list i x \"handler {number}\") kept)) (map (lambda (item) (cons {number} item)) kept))))\n");
+        source += &format!("(vector-set! handlers {number} handle{number})\n");
+    }
+    let mut found = Vec::new();
+    for used in [[1, 30], [30, 12], [1, 12]] {
+        let mut scripts = Scripts::noting(&source);
+        for number in used {
+            scripts.bot(&format!("(warm (vector-ref handlers {number}))"));
+        }
+        found.push(scripts.swap());
+    }
+    let mut different = std::collections::HashSet::new();
+    let mut total = 0;
+    for module in found.iter().flatten() {
+        different.insert(module);
+        total += 1;
+    }
+    // Each handler and each library function is in one chunk, whoever runs it.
+    for (first, second) in [(0, 1), (1, 2), (0, 2)] {
+        assert!(found[first].iter().any(|module| found[second].contains(module)));
+    }
+    assert!(different.len() * 2 <= total, "{} of {total} differ", different.len());
+}
+
+#[test]
+fn compiled_functions_live_through_collections_and_a_compaction() {
+    let mut scripts = Scripts::noting("(provide warm add) (define (add x) (list 'sum (+ x 1) \"a constant\"))");
+    scripts.bot("(warm add)");
+    let hot = scripts.hot().expect("something that ran often");
+    scripts.loader.runtime.collect().expect("a collection");
+    scripts.loader.runtime.host().expect("memory").install_code(&hot).expect("the link");
+    drop(hot);
+    for _ in 0..2 {
+        scripts.loader.runtime.collect().expect("a collection");
+        // The script is bytecode that calls compiled code.
+        assert_eq!(scripts.bot("(define (twice x) (list (add x) (add x))) (churn 1000) (twice 1)"), "((sum 2 \"a constant\") (sum 2 \"a constant\"))");
+        scripts.loader.runtime.compact().expect("room for a copy");
+        assert_eq!(scripts.bot("(add 2)"), "(sum 3 \"a constant\")");
+    }
+}
+
+#[test]
+fn the_compiled_code_of_a_dead_script_is_freed() {
+    let mut scripts = Scripts::noting("(provide warm)");
+    scripts.bot("(define (f x) (list x x)) (handle! f)");
+    assert!(scripts.settle("(warm (handler))").len() >= 2, "`warm` and `f`");
+    assert_eq!(scripts.run("((handler) 1)"), "(1 1)");
+    scripts.loader.runtime.collect().expect("a collection");
+    let kept = scripts.dead_code().modules;
+    assert_eq!(scripts.run("((handler) 2)"), "(2 2)");
+    scripts.run("(handle! #f)");
+    scripts.loader.runtime.collect().expect("a collection");
+    assert_eq!(scripts.dead_code().modules, kept + 1);
+}
+
+#[test]
+fn reports_name_the_same_calls_after_the_swap() {
+    let mut scripts = Scripts::noting(
+        "(provide warm outer)
+         (define (inner x) (if (eq? x 'bad) (car x) (list x)))
+         (define (outer x) (let ((made (inner x))) (cons 1 made)))",
+    );
+    let before = scripts.report("(require bot) (list (outer 'bad))");
+    assert!(!scripts.settle("(warm outer)").is_empty());
+    assert_eq!(scripts.report("(require bot) (list (outer 'bad))"), before);
+}
+
+/// The second script has no variables of its own.
+#[test]
+fn a_handler_is_compiled_however_the_script_writes_it() {
+    for script in ["(define (f x) (list x x)) (handle! f)", "(handle! (lambda (x) (list x x)))", "(handle! (let ((y (list 1))) (lambda (x) (set! y (list x)) (list x (car y)))))"] {
+        let mut scripts = Scripts::noting("(provide warm)");
+        scripts.bot(script);
+        assert_eq!(scripts.settle("(warm (handler))").len(), 2, "`warm` and the handler: {script}");
+        assert_eq!(scripts.run("((handler) 1)"), "(1 1)");
+    }
+}

@@ -1,9 +1,14 @@
 //! The back end of the lite tier: a small bytecode that is ready to run as soon as it is written. See [`op`] for the operations. The
 //! runtime has the loop that runs them.
 
+mod chunk;
 mod emit;
+mod hot;
+mod lift;
 pub mod op;
 mod sites;
+
+use std::cell::RefCell;
 
 use ragwort_common_core::module::Modules;
 use ragwort_common_core::objects::{Module, ModuleFields};
@@ -19,18 +24,24 @@ use ragwort_wasm_layout::objects::{
 use crate::compiler::{Called, RuntimeAccess};
 use crate::front::{CompileError, Compiled, Lowered, Made, ir, module};
 use crate::passes::{CompilerOptions, Pipeline};
-use emit::{Constant, Function, ToLite};
+use chunk::OpenChunk;
+use emit::{Constant, Function};
+pub(crate) use emit::ToLite;
+pub use chunk::Chunk;
+pub use hot::HotForm;
+pub(crate) use lift::Lift;
 use sites::SiteTable;
 
 /// Compiles forms into closures of bytecode functions, which need no linking by the host.
 pub struct LiteCompiler<'r> {
     runtime: &'r dyn RuntimeAccess,
     pub(crate) options: CompilerOptions,
+    chunk: RefCell<OpenChunk>,
 }
 
 impl<'r> LiteCompiler<'r> {
     pub fn new(runtime: &'r dyn RuntimeAccess, options: CompilerOptions) -> Self {
-        LiteCompiler { runtime, options }
+        LiteCompiler { runtime, options, chunk: RefCell::default() }
     }
 
     pub(crate) fn compile<'id, 'gc>(
@@ -65,7 +76,9 @@ impl<'r> LiteCompiler<'r> {
             }
             templates.push(Made { slot: snapshot.slot, inline, whole: snapshot.whole });
         }
-        let thunk = self.link(mc, module, &constants, emitted.functions, names)?;
+        // Only code that runs while the program is compiled has no module.
+        let chunked = unit.and_then(module::Unit::module).is_some();
+        let thunk = self.link(mc, module, &constants, emitted.functions, names, chunked)?;
         Ok(Compiled { thunk, templates })
     }
 
@@ -75,7 +88,7 @@ impl<'r> LiteCompiler<'r> {
         Ok(Modules(mc).make(name, &[])?)
     }
 
-    /// Puts the functions of a form into the arena, and returns a closure of the first one.
+    /// Puts the functions of a form into the arena, and returns a closure of the first one. With `chunked`, they are in a [`Chunk`].
     fn link<'gc>(
         &self,
         mc: &Mutation<'gc>,
@@ -83,6 +96,7 @@ impl<'r> LiteCompiler<'r> {
         templates: &[Value<'gc>],
         mut functions: Vec<Function<'gc>>,
         origins: &ir::Origins<'gc>,
+        chunked: bool,
     ) -> Result<Value<'gc>, CompileError> {
         let vectors = Vectors::new(mc);
         let templates = if templates.is_empty() {
@@ -100,6 +114,15 @@ impl<'r> LiteCompiler<'r> {
         for function in &mut functions {
             function.body.slots = slots.split(function.body.clauses.len().max(1) as u32);
         }
+        // The first function is the form's own code, which runs only once.
+        let mut ops = 0;
+        for function in functions.iter().skip(1) {
+            ops += function.body.ops.len();
+        }
+        let mut chunk = None;
+        if ops > 0 && chunked {
+            chunk = Some(self.chunk.borrow_mut().take(mc, ops)?);
+        }
         let mut codes: Vec<Option<Value<'gc>>> = vec![None; functions.len()];
         let mut first = None;
         // A function comes before the ones inside it, whose code it refers to, so the last one is made first.
@@ -113,8 +136,9 @@ impl<'r> LiteCompiler<'r> {
             Pipeline::admit_bytes(mc, bytes, bytes)?;
             let clauses = Self::clauses(mc, &function.body)?;
             let body = mc.frozen_owning(function.body, bytes).map_err(|_| CompileError::OutOfMemory)?;
+            let own_chunk = chunk.filter(|_| number > 0).map_or(Value::FALSE, |chunk| chunk.value(mc));
             let code =
-                LiteCode::new(mc, Some(module), templates, clauses, body, function.constants.len(), Value::NULL).map_err(|_| CompileError::OutOfMemory)?;
+                LiteCode::new(mc, Some(module), templates, clauses, own_chunk, body, function.constants.len(), Value::NULL).map_err(|_| CompileError::OutOfMemory)?;
             if let Some(body) = code.body(mc) {
                 self.runtime.publish(body);
             }
@@ -130,6 +154,14 @@ impl<'r> LiteCompiler<'r> {
             first = Some(code);
         }
         let code = first.ok_or(CompileError::InvalidIrFound("a form without a function"))?;
+        if let Some(chunk) = chunk {
+            let constants = code.items(mc);
+            for index in 0..constants.len() {
+                if let Some(function) = constants.get(index).downcast::<LiteCode>(mc) {
+                    chunk.add(mc, function)?;
+                }
+            }
+        }
         Self::closure(mc, code).map_err(|_| CompileError::OutOfMemory)
     }
 

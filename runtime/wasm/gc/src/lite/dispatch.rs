@@ -73,7 +73,7 @@ impl<'gc> Machine<'_, 'gc> {
 
                 Op::Jump { offset } => pc = pc.wrapping_add_signed(offset.get() as isize),
                 Op::Loop { offset } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     pc = pc.wrapping_add_signed(offset.get() as isize);
                 }
                 Op::JumpIfFalse { test, offset } => {
@@ -126,7 +126,7 @@ impl<'gc> Machine<'_, 'gc> {
                 }
 
                 Op::Call { base, count, want } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     let at = frame.slot(base);
                     if let Some((called, entry)) = self.quick(at, count as usize) {
                         self.connect(frame.base, pc, at, want == 1);
@@ -140,20 +140,20 @@ impl<'gc> Machine<'_, 'gc> {
                     stopped.shift = 0;
                 }
                 Op::TailCall { base, count } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     (frame, pc) = self.tail_call(frame.base, frame.slot(base), count as usize)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
                 Op::CallTop { base, want } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     let at = frame.slot(base);
                     (frame, pc) = self.call(frame.base, pc, at, self.open_end - at - HEAD, want == 1)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
                 Op::TailCallTop { base } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     let at = frame.slot(base);
                     (frame, pc) = self.tail_call(frame.base, at, self.open_end - at - HEAD)?;
                     stopped.base = frame.base;
@@ -161,7 +161,7 @@ impl<'gc> Machine<'_, 'gc> {
                 }
                 Op::SetMark { base, tail } => self.mark(frame.base, pc, frame.slot(base), tail != 0)?,
                 Op::Capture { base, escape, want } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     (frame, pc) = self.capture(frame.base, pc, frame.slot(base), escape != 0, want)?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
@@ -216,13 +216,13 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::YieldTop { base, .. }
                 | Op::ResumeError { base, .. }
                 | Op::Close { base, .. } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     (frame, pc) = self.switch(op, frame.base, pc, frame.slot(base))?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
                 }
                 Op::DebugInfo { base, .. } | Op::DebugTraceback { base, .. } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     (frame, pc) = self.inspect(op, frame, pc, frame.slot(base))?;
                     stopped.base = frame.base;
                     stopped.shift = 0;
@@ -233,12 +233,12 @@ impl<'gc> Machine<'_, 'gc> {
                     }
                 }
                 Op::HostCall { base, count, .. } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     let Some(Op::Number { number }) = frame.op(pc) else { return Err(Stop::malformed()) };
                     return Err(self.call_host(number, frame.base, pc + 1, frame.slot(base), count as usize));
                 }
                 Op::HostCallTop { base, .. } => {
-                    self.tick()?;
+                    self.tick_in(frame.code)?;
                     let Some(Op::Number { number }) = frame.op(pc) else { return Err(Stop::malformed()) };
                     let at = frame.slot(base);
                     let count = self.open_end - at - HEAD;

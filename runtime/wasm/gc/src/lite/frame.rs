@@ -228,6 +228,9 @@ impl<'gc> Machine<'_, 'gc> {
             }
             return Ok(None);
         };
+        if body.replaced.get() {
+            return Ok(None);
+        }
         let mut found = None;
         for clause in &body.clauses {
             let most = clause.required as usize + clause.optional as usize;
@@ -381,7 +384,7 @@ impl<'gc> Machine<'_, 'gc> {
     pub(super) fn quick(&self, at: usize, count: usize) -> Option<Next<'gc>> {
         let base = at + HEAD;
         let frame = self.frame_at(base)?;
-        if frame.body.exact as usize != count || base + count + frame.body.registers as usize > self.slots.len() {
+        if frame.body.exact.get() as usize != count || base + count + frame.body.registers as usize > self.slots.len() {
             return None;
         }
         Some((frame, frame.body.clauses.first()?.entry as usize))
@@ -483,7 +486,7 @@ impl<'gc> Machine<'_, 'gc> {
         let (body, code) = self.known(closure)?;
         let at = self.stacks.used().ok()?;
         let base = at + HEAD;
-        if rest || body.exact as usize != params || base + (body.registers as usize).max(args.len()) > self.slots.len() {
+        if rest || body.exact.get() as usize != params || base + (body.registers as usize).max(args.len()) > self.slots.len() {
             return None;
         }
         let entry = body.clauses.first()?.entry as usize;

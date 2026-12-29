@@ -28,8 +28,13 @@ pub struct LiteBody {
     pub registers: u16,
     /// The upvalues of a closure of the function.
     pub upvalues: u16,
-    /// The number of arguments of the first clause if it takes exactly that many, or `u32::MAX`.
-    pub exact: u32,
+    /// The number of arguments of the first clause if it takes exactly that many, or `u32::MAX`. It is `u32::MAX` too once the function
+    /// is `replaced`, so that the quick path of a call needs no other test.
+    pub exact: Cell<u32>,
+    /// Whether calls run compiled code in place of these operations. Frames from before go on with the operations.
+    pub replaced: Cell<bool>,
+    /// How often the loop found the function running when it looked. It counts only while the host asks for hot code.
+    pub heat: Cell<u32>,
     /// One for each table operation with a constant key.
     pub cells: Box<[LiteCell]>,
     /// `None` for code that no source describes. Its calls are in no traceback.

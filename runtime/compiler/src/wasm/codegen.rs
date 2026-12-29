@@ -572,6 +572,55 @@ impl Prefix {
     }
 }
 
+/// Adds `program` to `open` as its next form, whose bytes [`OpenModule::next_cell`] gave a cell.
+fn next_form<'gc>(
+    mc: &Mutation<'gc>,
+    program: &l5::Program<'_, 'gc>,
+    names: &ir::Origins<'gc>,
+    hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
+    open: &mut OpenModule,
+) -> Result<Compiled<'gc>, CompileError> {
+    let builder = &mut open.builder;
+    let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
+    let init = format!("init{number}");
+    let (form, constants) = builder.add_with_hosts(mc, program, &Needs::of(mc, program)?, names, &init, HostImports { hosts, only_used: false })?;
+    Ok(Compiled {
+        bytes: Vec::new(),
+        constants,
+        table_size: form.table_size,
+        root: form.root,
+        slots: form.slots,
+        cells: form.cells,
+        init: Some(number),
+    })
+}
+
+impl OpenModule {
+    /// Returns the code cell for the form `program`, which goes into this module next. Finishes the module first if it has no room for the form's
+    /// imports.
+    fn next_cell<'gc>(&mut self, mc: &Mutation<'gc>, program: &l5::Program<'_, 'gc>) -> Result<Value<'gc>, CompileError> {
+        if !self.builder.has_room(&Needs::of(mc, program)?) {
+            self.finish(mc)?;
+        }
+        self.cell(mc)
+    }
+}
+
+/// Adds `program` to `open` as its next form, and returns the form's program value.
+pub(crate) fn add_form<'gc>(
+    mc: &Mutation<'gc>,
+    program: &l5::Program<'_, 'gc>,
+    names: &ir::Origins<'gc>,
+    hosts: &'static [&'static [ragwort_common_core::host::HostDef]],
+    open: &mut OpenModule,
+) -> Result<Value<'gc>, CompileError> {
+    let cell = open.next_cell(mc, program)?;
+    next_form(mc, program, names, hosts, open)?.to_shared_value(mc, cell)
+}
+
+/// Whether every form is compiled through its bytecode, to test and measure that way.
+const THROUGH_BYTECODE: bool = option_env!("RAGWORT_THROUGH_BYTECODE").is_some();
+
 /// Compiles `form` through the passes of `pipeline` and the code generator. Its thunk is the program value of the module ([`Compiled::to_value`]); it stores no
 /// procedures, and its templates are those of the shared passes.
 ///
@@ -587,30 +636,26 @@ pub fn compile_form<'id, 'gc>(
     into: Option<&mut OpenModule>,
 ) -> Result<crate::front::Compiled<'gc>, CompileError> {
     let trees = ragwort_common_alloc::Arena::new();
-    let (mut program, snapshots) = pipeline.lower_to_l5(mc, &trees, form, names, unit)?;
+    let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
+    let (mut program, snapshots) = if THROUGH_BYTECODE {
+        let (emitted, snapshots) = pipeline.lower(mc, crate::lite::ToLite, form, names, unit)?;
+        let mut sources = Vec::with_capacity(emitted.functions.len());
+        for function in &emitted.functions {
+            sources.push(function.source());
+        }
+        let (program, _) = crate::lite::Lift::new(&trees, mc, &sources, hosts).program()?;
+        #[cfg(debug_assertions)]
+        program.check();
+        (program, snapshots)
+    } else {
+        pipeline.lower_to_l5(mc, &trees, form, names, unit)?
+    };
     Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
     pipeline.optimize_l5(&mut program);
-    let hosts = unit.map(module::Unit::hosts).unwrap_or(&[]);
     let mut cell = None;
     let mut compiled = if let Some(module) = into {
-        let needs = Needs::of(mc, &program)?;
-        if !module.builder.has_room(&needs) {
-            module.finish(mc)?;
-        }
-        cell = Some(module.cell(mc)?);
-        let builder = &mut module.builder;
-        let number = u32::try_from(builder.len()).map_err(|_| CompileError::TooLarge)?;
-        let init = format!("init{number}");
-        let (form, constants) = builder.add_with_hosts(mc, &program, &needs, names, &init, HostImports { hosts, only_used: false })?;
-        Compiled {
-            bytes: Vec::new(),
-            constants,
-            table_size: form.table_size,
-            root: form.root,
-            slots: form.slots,
-            cells: form.cells,
-            init: Some(number),
-        }
+        cell = Some(module.next_cell(mc, &program)?);
+        next_form(mc, &program, names, hosts, module)?
     } else {
         compile_with_hosts(mc, &program, names, hosts)?
     };

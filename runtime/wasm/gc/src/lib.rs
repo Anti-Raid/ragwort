@@ -58,6 +58,9 @@ pub(crate) const LOADS: usize = coroutines::STACK_ROOTS;
 /// collects.
 const RUN_ARGS: usize = 4;
 
+/// The arena's root slot with the list of the bytecode functions that the host gets to compile next. See [`lite::hot_code`].
+pub(crate) const HOT_CODE: usize = LOADS + 1 + RUN_ARGS;
+
 /// Returns the most bytes that an arena may charge for memory outside its pages: a fifth of the Rust heap that the module's
 /// memory has room for past the arena (`RAGWORT_WASM_HEAP_MB`), or no limit off wasm. The rest of the heap covers what
 /// nothing charges: a compile of deeply nested code peaks at about four times the bytes of its charged syntax tree.
@@ -639,7 +642,7 @@ pub fn init(limit_bytes: u32, roots: u32, seed: u64) -> i32 {
     // The old arena goes first, so its memory is free for the new one under the module's memory maximum.
     drop_runtime();
     // The arena's own roots hold the main program's segment, the running coroutine, and the values of the stack window.
-    match Arena::try_new(limit_bytes as usize, LOADS + 1 + RUN_ARGS) {
+    match Arena::try_new(limit_bytes as usize, HOT_CODE + 1) {
         Ok(mut arena) => {
             // Pre-register every type that compiled Wasm may allocate inline, so the collector knows its descriptor
             // even before Rust ever allocates one.
@@ -660,7 +663,7 @@ pub fn init(limit_bytes: u32, roots: u32, seed: u64) -> i32 {
                 // This comes first, since the first use of the symbols fixes the seed.
                 ragwort_common_types::symbol::Symbols::with_seed(mc, seed)?;
                 mc.grow_host_roots(roots as usize)?;
-                for index in LOADS..=LOADS + RUN_ARGS {
+                for index in LOADS..=HOT_CODE {
                     mc.set_root(index, Value::NULL);
                 }
                 // `to-string` and interpolated strings write values with the arena's printer.

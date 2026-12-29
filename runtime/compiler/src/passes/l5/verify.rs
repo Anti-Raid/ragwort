@@ -61,8 +61,8 @@ impl Defs {
 
 impl Program<'_, '_> {
     #[cfg(any(debug_assertions, test))]
-    /// Verifies that every function in `program` is well-formed and that each function (except the top-level entry
-    /// at the end) is referenced by a closure in a subsequent function.
+    /// Verifies that every function in `program` is well-formed and that at most one closure in a subsequent function
+    /// references it. None does if the closure is in code that never runs.
     pub fn verify(&self) -> Result<(), String> {
         let functions = &self.functions;
         if functions.is_empty() {
@@ -87,7 +87,7 @@ impl Program<'_, '_> {
             }
         }
         let last = functions.len() - 1;
-        match made.iter().enumerate().find(|&(i, &count)| count != usize::from(i < last)) {
+        match made.iter().enumerate().find(|&(i, &count)| count > usize::from(i < last)) {
             Some((i, count)) => Err(format!("function {i} is the code of closures {count} functions make")),
             None => Ok(()),
         }
