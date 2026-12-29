@@ -236,6 +236,11 @@ fn compiled_code_answers_as_the_bytecode_it_was_made_from() {
         "(let ((state 'before)) (guard (e (#t (list state e))) (set! state 'inside) (one x) (set! state (list 'later x)) (fails x)))",
         "(let ((state 0)) (guard (e (#t (list 'outer state))) (guard (e ((number? e) 0)) (set! state 1) (one 1) (set! state (+ state 1)) (fails x))))",
         "(let ((state 0)) (guard (e (#t (list state e))) (let loop ((n 0)) (set! state (+ state n)) (if (= n 5) (fails n) (begin (one n) (loop (+ n 1)))))))",
+        // The runtime raises in the body, in operations and in calls. Each handler reads other values than the code after the body.
+        "(let ((a (one 1)) (b (one 2)) (c (one 3))) (let ((got (guard (e (#t (list c (error-object-kind e) a))) (list b (car x) a)))) (list a b c got)))",
+        "(let ((a (one 1)) (b (one 2))) (guard (e (#t (list 'outer b e))) (let ((got (guard (e ((number? e) (list a e))) (one a) (vector-ref (vector a b) x)))) (list b got))))",
+        "(let ((v (vector 1 2)) (a (one 1))) (let loop ((n 0) (all '())) (if (= n 4) (list a all) (loop (+ n 1) (cons (guard (e (#t (list n (error-object-kind e)))) (+ (vector-ref v n) (one n) a)) all)))))",
+        "(let ((state (one 0)) (a (one 1))) (guard (e (#t (list state a (error-object-kind e)))) (set! state (+ state a)) (one state) (set! state (list state a)) (car x)))",
         // Results that nothing needs, and lists of results.
         "(guard (e (#t (error-object-kind e))) (begin (apply values (one 5)) 'no-list))",
         "(begin (apply values (list 1 2 x)) (two 1) (none) 'dropped)",
@@ -358,4 +363,44 @@ impl Scripts {
             assert!(matches!(host.resume(co, 1).expect("a run"), RunResult::Yielded(_)));
         }
     }
+}
+
+/// The handler reads 40 values, more than the module's helpers take.
+#[test]
+fn a_handler_can_read_many_values() {
+    let mut scripts = Scripts::noting("(provide warm one) (define one #f) (set! one (lambda (x) x))");
+    let (mut bound, mut read) = (String::new(), String::new());
+    for number in 0..40 {
+        bound += &format!("(a{number} (one (+ x {number})))");
+        read += &format!(" a{number}");
+    }
+    scripts.bot(&format!("(define (f x) (let ({bound}) (guard (e (#t (list (error-object-kind e){read}))) (one a0) (car (one x))))) (handle! f)"));
+    let expected = scripts.run("((handler) 7)");
+    assert!(!scripts.settle("(warm (handler))").is_empty());
+    assert_eq!(scripts.run("((handler) 7)"), expected);
+}
+
+impl Scripts {
+    fn work_left(&mut self) -> u64 {
+        self.loader.runtime.host().expect("memory").base().work_left().expect("memory")
+    }
+}
+
+/// The work of compiling a function grows with its size, however many guards it has.
+#[test]
+fn the_guards_of_a_function_cost_work_in_proportion() {
+    let mut spent = Vec::new();
+    for guards in [200, 800] {
+        let mut scripts = Scripts::noting("(provide warm one) (define one #f) (set! one (lambda (x) x))");
+        let mut body = String::new();
+        for number in 0..guards {
+            body += &format!("(guard (e (#t (one {number}))) (one x))");
+        }
+        scripts.bot(&format!("(define (f x) {body}) (handle! f)"));
+        scripts.bot("(warm (handler))");
+        let before = scripts.work_left();
+        assert!(scripts.hot().is_some());
+        spent.push(before - scripts.work_left());
+    }
+    assert!(spent[1] < 8 * spent[0], "{spent:?}");
 }

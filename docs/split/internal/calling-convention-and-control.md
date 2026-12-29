@@ -154,7 +154,7 @@ When a jump (a throw, raise, or coroutine close) moves from winder chain `A` to 
 
 - **Registering guards:** A module's `init` registers each `guard` / exception handler once with `gcc_add_guard(resume, handler, winders_slot)`:
   - `resume`: the table index of the guarded call's normal resume function.
-  - `handler`: the table index to jump to when a raise reaches that record.
+  - `handler`: the table index to jump to when a raise reaches that record. All calls in the body of one guard share it, since each of their records starts with the values that the handler reads.
   - `winders_slot` (low 30 bits): record slot holding the winders active at the guard's entry (or `0` if none).
   - **Bit 31:** opt out of recording a traceback (`#:no-traceback`).
   - **Bit 30:** tells the runtime to save the caught trace so the handler can call `gcc_caught_trace()` and re-raise with `gcc_raise_again(val, trace)` (used for guards without an `else` clause and `call-with-exception-handler`).

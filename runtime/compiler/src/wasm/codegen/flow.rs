@@ -616,6 +616,24 @@ impl Flow {
         }
         self.live = live;
         self.words = words;
+        // The values that a guard's handler reads come first in the records of its body, so one catch function serves them all.
+        for &node in &self.order {
+            let Some(guard) = function.blocks[self.nodes[node as usize].block as usize].guard else { continue };
+            if !self.is_head[node as usize] || node == 0 {
+                continue;
+            }
+            let caught = self.live_into(self.entry_node[function.guards[guard as usize].handler.0 as usize]);
+            let (mut first, mut rest) = (Vec::new(), Vec::new());
+            for &value in &self.live_in[node as usize] {
+                if caught.binary_search(&value).is_ok() {
+                    first.push(value);
+                } else {
+                    rest.push(value);
+                }
+            }
+            first.append(&mut rest);
+            self.live_in[node as usize] = first;
+        }
         Ok(())
     }
 

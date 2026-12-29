@@ -395,7 +395,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let Some(guard) = self.current_guard else { return };
         if let Some(slot) = self.plan.guard_self[self.index][guard as usize] {
             let handler_node = self.flow.entry_node[self.function.guards[guard as usize].handler.0 as usize];
-            let live: Vec<u32> = self.flow.live_in[handler_node as usize].iter().map(|&v| self.local(v)).collect();
+            let live = self.locals_of(&self.flow.live_into(handler_node));
             self.convention.push_record(code, Record::call(slot), &live);
         }
     }
@@ -410,17 +410,32 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.raise_fault(code, fault);
     }
 
-    /// Tail-calls the module's raise helper with this site and `status`, when the raise needs nothing of the region: it is
-    /// outside a guard, so it pushes no records, and the function is not native. Returns whether it did.
+    /// Tail-calls a raise helper of the module with this site and `status`. In a guard's body it is the one that writes the guard's record.
+    /// Returns whether it did: a native function has no helper, and neither has a guard whose handler reads too many values.
     fn raise_by_helper(&self, code: &mut InstructionSink<'_>, status: i64) -> bool {
-        if self.current_guard.is_some() || self.convention.native {
+        if self.convention.native {
             return false;
+        }
+        let mut caught = None;
+        if let Some(guard) = self.current_guard
+            && let Some(slot) = self.plan.guard_self[self.index][guard as usize]
+        {
+            let live = self.flow.live_into(self.flow.entry_node[self.function.guards[guard as usize].handler.0 as usize]);
+            let Some(helper) = self.helper(Helper::Raise(live.len())) else { return false };
+            for value in live {
+                code.local_get(self.local(value));
+            }
+            caught = Some((helper, slot));
         }
         let item = match self.site_position() {
             Some(position) => i64::from(PROGRAM_CONSTANTS + position),
             None => -1,
         };
-        code.local_get(self.program).i64_const(item).i64_const(status).return_call(self.plan.raise);
+        code.local_get(self.program).i64_const(item).i64_const(status);
+        match caught {
+            Some((helper, slot)) => code.i64_const(i64::from(slot)).return_call(helper),
+            None => code.return_call(self.plan.raise),
+        };
         true
     }
 

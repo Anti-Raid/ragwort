@@ -122,6 +122,7 @@ Cold or bulky code paths are factored into shared Wasm helper functions emitted 
 | Helper | Called when | Parameters (all `i64`) |
 | --- | --- | --- |
 | **Raise** | Raising outside a guard in a non-native function | `program_vec`, `site_item` (`-1` for none), `status` (`i64::MIN` to read last-error word) |
+| **Guarded raise** | Raising in the body of a guard. Writes the guard's record first, so the raise lands in the guard | the values that the handler reads, then those of **Raise**, then the guard's catch function as a relative index |
 | **Intrinsic call** | Inline op (`+`, `-`, `*`, `vector-ref`, etc.) hits slow path | live values to spill, then intrinsic args |
 | **Allocation** | Inline bump alloc for `Pair` or `WasmClosure` has no room | live values to spill, then `gc_cons` / `gcc_make_closure` args |
 | **Pause** | Fuel charge drops below `Window.pause_at` | live region values to save, then relative resume index |

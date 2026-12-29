@@ -370,31 +370,22 @@ impl Builder {
                 next_slot += 1;
                 next_function += 1;
                 slots[guard_idx] = Some(slot);
-                let winders = winders_slot(&flow.live_in[handler_node as usize], guard_winders(function, guard_idx as u32)) | trace_bits(function, guard);
+                let winders = winders_slot(&flow.live_into(handler_node), guard_winders(function, guard_idx as u32)) | trace_bits(function, guard);
                 guard_regs.push((slot, slot, winders));
                 self_shims.push((index, handler_node, func));
             }
             plan.guard_self.push(slots);
         }
-        let mut call_shims: Vec<(usize, u32, u32, u32)> = Vec::new();
         for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
             for &node in &flow.order {
                 if !flow.is_head[node as usize] || matches!(flow.nodes[node as usize].resume, Resume::Pause | Resume::Caught | Resume::Cut) {
                     continue;
                 }
                 let Some(guard_idx) = function.blocks[flow.nodes[node as usize].block as usize].guard else { continue };
-                let handler_node = flow.entry_node[function.guards[guard_idx as usize].handler.0 as usize];
-                if flow.rank[handler_node as usize] == UNREACHED {
-                    continue;
-                }
-                let catch_slot = next_slot;
-                let func = next_function;
-                next_slot += 1;
-                next_function += 1;
+                let Some(catch_slot) = plan.guard_self[index][guard_idx as usize] else { continue };
                 let resume_slot = plan.resumes[index][&node];
                 let winders = winders_slot(&flow.live_in[node as usize], guard_winders(function, guard_idx)) | trace_bits(function, &function.guards[guard_idx as usize]);
                 guard_regs.push((resume_slot, catch_slot, winders));
-                call_shims.push((index, node, handler_node, func));
             }
         }
         let receive_fn = uses_receive.then(|| {
@@ -514,7 +505,7 @@ impl Builder {
             return Err(CompileError::InvalidIrFound("a call of an intrinsic that its form does not name"));
         }
         next_function = helpers.next;
-        let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + call_shims.len() + 3);
+        let mut bodies: Vec<Function> = Vec::with_capacity(regions.len() * 2 + self_shims.len() + 3);
         // The setup that every form's `init` shares is written by the first form, after its other functions.
         let (setup, new_setup) = match self.setup {
             Some(offset) => (own_base + offset, false),
@@ -540,16 +531,9 @@ impl Builder {
             }
         }
         for &(index, handler_node, func) in &self_shims {
-            let live = &flows[index].live_in[handler_node as usize];
+            let flow = &flows[index];
             declared.push(convention.types.resume);
-            bodies.push(catch_function(convention, plan.regions[index][&handler_node], live, live));
-            table.push(func);
-        }
-        for &(index, node, handler_node, func) in &call_shims {
-            let saved_live = &flows[index].live_in[node as usize];
-            let handler_live = &flows[index].live_in[handler_node as usize];
-            declared.push(convention.types.resume);
-            bodies.push(catch_function(convention, plan.regions[index][&handler_node], saved_live, handler_live));
+            bodies.push(catch_function(convention, plan.regions[index][&handler_node], &flow.live_into(handler_node), &flow.live_in[handler_node as usize]));
             table.push(func);
         }
         if let Some(func) = receive_fn {

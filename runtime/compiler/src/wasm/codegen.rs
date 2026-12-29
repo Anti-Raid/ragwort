@@ -417,6 +417,8 @@ enum Helper {
     Call(usize),
     /// Makes the call that a host call asked for. See [`Convention::host_call_helper`].
     HostCall,
+    /// Raises in the body of a guard whose handler reads `.0` values. See [`guarded_raise_function`].
+    Raise(usize),
 }
 
 impl Helper {
@@ -432,6 +434,7 @@ impl Helper {
             Helper::Pause(live) => live,
             Helper::Call(arguments) => arguments + 1,
             Helper::HostCall => 1,
+            Helper::Raise(live) => live,
         }
     }
 
@@ -442,6 +445,7 @@ impl Helper {
             Helper::Pause(live) => live + 1,
             Helper::Call(arguments) => arguments + 1,
             Helper::HostCall => 1,
+            Helper::Raise(live) => live + 4,
         }
     }
 
@@ -452,6 +456,7 @@ impl Helper {
             Helper::Pause(live) => convention.pause_helper(live as u32),
             Helper::Call(arguments) => convention.call_helper(arguments as u32),
             Helper::HostCall => convention.host_call_helper(),
+            Helper::Raise(live) => guarded_raise_function(convention, live as u32),
         }
     }
 }
@@ -1080,18 +1085,39 @@ pub(super) const READ_LAST_ERROR: i64 = i64::MIN;
 /// runtime the site, raises the status and returns into the record that the raise lands in, as the code at each site did.
 /// Its parameters are three `i64`s and its result an `i64`, the type of a region function of three parameters.
 pub(super) fn raise_function(convention: Convention) -> Function {
+    shared_raise(convention, None)
+}
+
+/// Returns the helper that raise sites in the body of a guard tail-call. Its parameters are the `live` values that the guard's catch
+/// function reads, those of [`raise_function`], and the catch function as an index from the module's table base. It writes the
+/// guard's record, so that the raise lands in the guard.
+fn guarded_raise_function(convention: Convention, live: u32) -> Function {
+    shared_raise(convention, Some(live))
+}
+
+fn shared_raise(convention: Convention, live: Option<u32>) -> Function {
     // The parameters, then an `i32` for the status, then the scratch locals.
-    let status = 3;
-    let convention = convention.with_scratch(4);
+    let program = live.unwrap_or(0);
+    let (item, given, catch) = (program + 1, program + 2, program + 3);
+    let status = if live.is_some() {
+        catch + 1
+    } else {
+        catch
+    };
+    let convention = convention.with_scratch(status + 1);
     let mut function = Function::new([(1, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]]);
     let mut code = function.instructions();
     // The status is read first: every export call, `gcc_raise_site` too, clears the last-error word.
-    code.local_get(2).i64_const(READ_LAST_ERROR).i64_eq().if_(BlockType::Result(ValType::I32));
+    code.local_get(given).i64_const(READ_LAST_ERROR).i64_eq().if_(BlockType::Result(ValType::I32));
     convention.paths.last_error(&mut code);
-    code.else_().local_get(2).i32_wrap_i64().end().local_set(status);
-    code.local_get(1).i64_const(0).i64_ge_s().if_(BlockType::Empty);
-    code.local_get(0).local_get(1).i32_wrap_i64().call(Extra::RaiseSite.index()).drop();
+    code.else_().local_get(given).i32_wrap_i64().end().local_set(status);
+    code.local_get(item).i64_const(0).i64_ge_s().if_(BlockType::Empty);
+    code.local_get(program).local_get(item).i32_wrap_i64().call(Extra::RaiseSite.index()).drop();
     code.end();
+    if let Some(live) = live {
+        let values: Vec<u32> = (0..live).collect();
+        convention.push_record(&mut code, crate::wasm::Record { resume: crate::wasm::ResumeIndex::Local(catch), ..crate::wasm::Record::call(0) }, &values);
+    }
     code.local_get(status);
     convention.control_call(&mut code, crate::wasm::Control::RaiseFault);
     code.unreachable().end();
@@ -1219,7 +1245,8 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
     }
 }
 
-/// A guard catch shim `(record: i32, raised: i64) -> i64`: reloads `handler_live` from their positions in `saved_live`
+/// A guard catch shim `(record: i32, raised: i64) -> i64`: reloads `handler_live` from their positions in `saved_live`, which every record
+/// that is written in the guard's body starts with,
 /// in `record`, lowers `sp` to `record`, and tail-calls `handler_region` with `(raised, handler_live...)`.
 fn catch_function(convention: Convention, handler_region: u32, saved_live: &[l5::Val], handler_live: &[l5::Val]) -> Function {
     let mut wasm = Function::new([]);
