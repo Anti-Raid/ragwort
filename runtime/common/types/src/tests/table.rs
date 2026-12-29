@@ -1140,6 +1140,27 @@ fn an_inline_place_names_the_shape_of_the_object_that_holds_the_value() {
 }
 
 #[test]
+fn an_inline_place_in_a_grown_record_is_that_of_the_table_it_grew_into() {
+    let arena = arena();
+    arena.mutate(|mc| {
+        let (x, z) = (symbol(mc, "x"), symbol(mc, "z"));
+        let shape = shape_of(mc, &["x", "y"]);
+        let record = shaped(mc, shape, &[Some(1), Some(2)]);
+        record.set(mc, z, fix(3)).unwrap();
+        let grown = shape_of(mc, &["x", "y", "z"]);
+        assert_eq!(record.inline_place(mc, z, 2).unwrap(), Some((shape_index(mc, grown), 2)));
+        assert_eq!(record.inline_place(mc, x, 2).unwrap(), None);
+        assert_eq!(record.inline_absent(mc, symbol(mc, "w")).unwrap(), Some(shape_index(mc, grown)));
+        assert_eq!(record.inline_absent(mc, z).unwrap(), None);
+        // A key that is no field name takes the shape away.
+        record.set(mc, fix(5), fix(50)).unwrap();
+        let (place, _) = record.find(mc, z).unwrap().unwrap();
+        assert_eq!(record.inline_place(mc, z, place.position).unwrap(), Some((0, place.position as u32)));
+        assert_eq!(record.inline_absent(mc, symbol(mc, "w")).unwrap(), None);
+    });
+}
+
+#[test]
 fn an_inline_place_without_a_shape_is_the_entry_that_has_the_key() {
     let arena = arena();
     arena.mutate(|mc| {

@@ -826,10 +826,10 @@ impl<'gc> Table<'gc> {
     /// read is an error there.
     pub fn inline_absent(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Result<Option<u32>, Error> {
         let shape = match self.0 {
-            Kept::Inside(table) => table.0.shape(mc),
-            Kept::Record(record) => record.0.shape(mc),
+            Kept::Inside(table) => table.0.shape(mc).map(Shape),
+            Kept::Record(record) => record.shape(mc),
         };
-        let Some(shape) = shape.map(Shape).filter(|shape| !shape.is_strict(mc)) else { return Ok(None) };
+        let Some(shape) = shape.filter(|shape| !shape.is_strict(mc)) else { return Ok(None) };
         if key.to_bits() & crate::layout::TAG_MASK == crate::layout::OBJECT_TAG {
             let Some(symbol) = Symbol::of(key) else { return Ok(None) };
             if !symbol.is_interned(mc) {
@@ -1958,9 +1958,9 @@ impl<'gc> Record<'gc> {
     }
 
     /// Returns the record's shape and its word index if the shape has `key` at `position`, for the inline read of compiled
-    /// code (see [`Table::inline_place`]). A record that grew past its shape has none, and the read takes its slow path.
+    /// code (see [`Table::inline_place`]). A record that grew past its shape has those of the table it grew into.
     fn inline_shape(self, mc: &Mutation<'gc>, key: Value<'gc>, position: usize) -> Option<(Option<Shape<'gc>>, u32)> {
-        let shape = self.0.shape(mc)?;
+        let Some(shape) = self.0.shape(mc) else { return self.own(mc)?.inline_shape(mc, key, position) };
         if position < self.0.items(mc).len() && Shape(shape).key(mc, position) == Some(key) {
             Some((Some(Shape(shape)), word_index(Value::object(mc, shape))))
         } else {

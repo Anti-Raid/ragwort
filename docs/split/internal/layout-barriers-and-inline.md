@@ -119,7 +119,7 @@ Because hint cells live outside the arena, the GC does not trace them. Instead, 
 **Inline read check:**
 1. `cell.key == key`.
 2. `table` is a `TABLE` or `TABLE_RECORD`.
-3. `(epoch_word | table_shape_field) == cell.shape` (a `TABLE_RECORD` with `shape == 0` has migrated to its `own` table and falls back).
+3. `(epoch_word | table_shape_field) == cell.shape` (a `TABLE_RECORD` with `shape == 0` has migrated: read its `own` table in its place, or fall back if `own == 0`).
 4. Load value:
    - `TABLE_RECORD`: item `position` (must be `< item_count`).
    - Shaped `TABLE`: item `position` of its `TABLE_PAIRS` (`TABLE_ENTRIES`) array.

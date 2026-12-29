@@ -816,16 +816,20 @@ impl FastPaths {
         self.is_object(code, table, TABLE_RECORD);
         code.if_(BlockType::Empty);
         self.header(code, table);
-        code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz().br_if(1);
+        code.local_tee(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz();
+        code.if_(BlockType::Empty);
+        self.grown(code, wide, 2);
+        code.else_();
         // A frozen table has a shape of its own, which no cell of a write names.
         self.matches_cell(code, wide, cell);
-        code.i32_eqz().br_if(1);
-        self.write_shaped_value(code, TABLE_RECORD, table, cell, wide, 1);
-        code.end();
+        code.i32_eqz().br_if(2);
+        self.write_shaped_value(code, TABLE_RECORD, table, cell, wide, 2);
+        code.end().else_();
         self.is_object(code, table, TABLE);
-        code.i32_eqz().br_if(0);
+        code.i32_eqz().br_if(1);
         self.header(code, table);
-        code.local_tee(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(wide).i64_eqz().br_if(0);
+        code.local_set(holder).end();
+        code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_SHAPE))).local_tee(wide).i64_eqz().br_if(0);
         self.matches_cell(code, wide, cell);
         code.i32_eqz().br_if(0);
         code.local_get(holder).i64_load(self.memarg(TABLE.field_offset(TABLE_PAIRS))).local_tee(wide).i64_eqz().br_if(0);
@@ -1594,7 +1598,10 @@ impl FastPaths {
         code.end();
 
         // The compact path: a record and its shape. Here a branch to 1 takes the slow path and to 2 ends.
-        code.local_get(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz().br_if(1);
+        code.local_get(holder).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_SHAPE))).local_tee(wide).i64_eqz();
+        code.if_(BlockType::Empty);
+        self.grown(code, wide, 2);
+        code.br(1).end();
         self.matches_cell(code, wide, cell);
         code.i32_eqz().br_if(1);
         self.cell_position(code, cell);
@@ -1648,6 +1655,14 @@ impl FastPaths {
         code.local_get(wide).local_set(self.result).br(2);
         code.end();
         code.end();
+    }
+
+    /// Moves `scratch` from the header of a compact table that grew past its shape to the header of the table it grew into. It branches to `slow` if
+    /// there is none.
+    fn grown(&self, code: &mut InstructionSink<'_>, wide: u32, slow: u32) {
+        code.local_get(self.scratch).i64_load(self.memarg(TABLE_RECORD.field_offset(TABLE_RECORD_OWN))).local_tee(wide).i64_eqz().br_if(slow);
+        self.member_header(code, wide);
+        code.local_set(self.scratch);
     }
 
     /// Answers an absent key for [`FastPaths::table_ref_hinted`] if the cell remembers its key as absent, by

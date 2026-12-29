@@ -170,6 +170,40 @@ fn a_key_is_looked_up_in_the_meta_table_of_any_table() {
     }
 }
 
+/// Each site first learns tables that grew past their compact form, then meets tables that differ from them in one way. The first eight meta tables of a
+/// shape are part of the shape, and a table that gets a later one grows.
+#[test]
+fn a_site_that_knows_a_grown_table_reads_and_writes_the_right_field() {
+    let program = "
+        (define read #f) (define absent #f) (define write #f)
+        (set! read (lambda (t) (table-ref t 'b 'none)))
+        (set! absent (lambda (t) (table-ref t 'z 'none)))
+        (set! write (lambda (t v) (table-set! t 'b v)))
+        (define (with t meta) (table-set-meta! t meta) t)
+        (define many (map (lambda (n) (with {'a n 'b (* n 10)} (table 'who n))) '(0 1 2 3 4 5 6 7 8 9 10 11)))
+        (define (all) (map (lambda (t) (list (read t) (absent t))) many))
+        (define first (all))
+        (for-each (lambda (round) (for-each (lambda (t) (write t (+ (read t) 1)) (read t) (absent t)) many)) '(1 2 3 4 5 6 7 8 9 10))
+        (define late (list-ref many 11))
+        (define (settle) (for-each (lambda (n) (read late) (absent late) (write late 5)) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+        (settle)
+        (define with-z (with {'a 1 'b 2} (table 'who 'z))) (table-set! with-z 'z 3)
+        (define keyed (with {'a 1 'b 2} (table 'who 'keyed))) (table-set! keyed 7 8)
+        (define gone (with {'a 1 'b 2} (table 'who 'gone))) (table-delete! gone 'b)
+        (define frozen (table-freeze! (with {'a 1 'b 2} (table 'who 'frozen))))
+        (define (try t) (settle) (guard (e (#t (error-object-kind e))) (write t 99) 'wrote))
+        (list first (all)
+              (map (lambda (t) (settle) (list (read t) (absent t))) (list with-z keyed gone frozen {'b 4} {'a 1 'b 2}))
+              (map try (list with-z keyed gone frozen)) (map read (list with-z keyed gone frozen late)))";
+    let row = |step: i64| (0..12).map(|n| format!("({} none)", n * 10 + step)).collect::<Vec<_>>().join(" ");
+    let settled = row(10).replace("(120 none)", "(5 none)");
+    let expected = format!(
+        "(({}) ({settled}) ((2 3) (2 none) (none none) (2 none) (4 none) (2 none)) (wrote wrote wrote immutable) (99 99 99 2 5))",
+        row(0)
+    );
+    assert_eq!(on_both(program), expected);
+}
+
 #[test]
 fn a_frozen_table_refuses_a_write_at_a_site_that_knows_its_shape() {
     let program = "
