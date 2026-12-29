@@ -76,7 +76,7 @@ Think of a trial like trying on clothes with a strict budget and a receipt:
 3. **Lazy lambda operands (`Arg::Lazy`, `OperandStart` / `OperandEnd`):**
    Consider `(for-each (lambda (x) <50 lines of user code>) xs)`.
    - If the lambda argument were optimized *inside* the `for-each` trial and counted toward `MAX_SCORE = 48`, the trial would immediately abort — even though those 50 lines were the **caller's own code**, not bloat from `for-each`!
-   - So `integrable()` marks fixed-position `Node::Lambda` arguments as **lazy** (left unoptimized in `src` as `Init::Operand`).
+   - So for unguarded template calls, `integrable()` marks fixed-position `Node::Lambda` arguments (up to the first 64 parameters) as **lazy** (left unoptimized in `src` as `Init::Operand`). Guarded calls and local-procedure trials don't use lazy operands.
    - Whenever a lazy operand finally gets optimized (either at its `let` or when inlined via `single_use`), `cp0` brackets it with `Task::OperandStart` and `Task::OperandEnd`. While `trial.open_operands > 0`, **neither tasks nor output nodes count against the enclosing trial** (`trial.uncounted += built`)!
 4. **Pre-pruning (`prune`) & Linear Operand Moving (`is_linear`):**
    - **Pre-pruning:** Right after copying a clause into `src` — *before* `count_inlined_uses` — `prune()` folds `if` tests decided by constant arguments, missing optionals (`#<unsupplied>`), or whether a rest list is empty (`null?` / `pair?`). Why before counting? If branch A calls a callback `f` and branch B calls `f`, pruning branch B means `f` now has `valid_calls == 1` — so `f` becomes a zero-cost `single_use` inline!

@@ -68,7 +68,7 @@ Because `cp0` is iterative, it scopes branch facts using paired continuation tas
 
 Three extra smarts here:
 - **Truthiness (`VarElse` / `VarDone`):** On `(if v then else)`, `then` learns `truthy_vars.insert(v)` and `else` learns `falsy_vars.insert(v)` (noting `v` is one of `#f`/`#nil`/`#none`, without assuming which one).
-- **Sole-value predicates:** If `pred` only matches a single unique runtime value (`null?` → `'()`, `nil?` → `#nil`, `none?` → `#none`), the `then` branch also sets `subst[v] = Subst::Quote(sole_value)`! So inside `(if (null? xs) (foo xs) ...)`, `xs` literally becomes `'()`.
+- **Sole-value predicates:** If `pred` only matches a single unique runtime value (`null?` → `'()`, `nil?` → `#nil`, `none?` → `#none`, `void?` → `#<void>`), the `then` branch also sets `subst[v] = Subst::Quote(sole_value)`! So inside `(if (null? xs) (foo xs) ...)`, `xs` literally becomes `'()`.
 - **Predicate deduction (`of_kind`):** Inside any branch, asking whether `(Q x)` holds checks three logical rules against `pred_facts`:
   1. **Implication:** `P` holds and `P => Q` → `Q` is **`#t`** (e.g., `fixnum?` ⇒ `number?`).
   2. **Contrapositive:** `P` is false and `Q => P` → `Q` is **`#f`** (e.g., not `number?` ⇒ not `fixnum?`).
@@ -123,5 +123,5 @@ So `simplify_if` rewrites:
 - **Why this costs zero runtime overhead:**
   1. `j` is built *before* the `if` so its body doesn't accidentally inherit facts from `a` or `b`.
   2. Every call `(j)` is in tail position of the `if`, so the downstream **`contify` pass** turns `j` into a plain local jump block — **no closure is ever allocated, and `else` is emitted only once!**
-  3. If simplification later kills one arm so `j` only has 1 call left, `is_join` stops treating it as a join and `single_use` inlines it right back!
+  3. When a template containing that join is later expanded and one arm gets pruned so `j` only has 1 call left, `is_join` stops treating it as a join and `single_use` inlines it right back!
   4. The join's `let`, `lambda`, and calls are **uncounted** (`self.uncount(2)`) from any active inlining trial, because they compile down to a basic block jump, not extra instructions.
