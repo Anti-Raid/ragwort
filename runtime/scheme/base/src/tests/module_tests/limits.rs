@@ -107,7 +107,7 @@ fn a_load_inlines_its_own_procedures_up_to_the_limit() {
 /// raises: the join runs in the frame of the code around it.
 #[test]
 fn a_raise_in_an_inlined_branch_join_keeps_its_frames() {
-    let message = arena().report("\n(max 1 'a)", &CompilerOptions::DEFAULT);
+    let message = arena().report("\n(max 1 2 'a)", &CompilerOptions::DEFAULT);
     assert!(message.contains("\n  in max [inlined] (scheme/number:") && message.ends_with("\n  at main:2"), "{message}");
 }
 

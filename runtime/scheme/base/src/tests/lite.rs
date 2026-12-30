@@ -2674,3 +2674,105 @@ fn a_loop_on_flonums_goes_on_after_a_pause() {
     let found = on_both(program);
     assert!(found.starts_with("((3000000 "), "{found}");
 }
+
+/// The short code for numbers in both tiers gives what the runtime's own functions give, for operands at the ends of what the short code takes.
+#[test]
+fn number_operations_without_the_runtime_give_what_the_runtime_gives() {
+    let two = ["*", "quotient", "remainder", "modulo", "floor-quotient", "bitwise-and", "bitwise-ior", "bitwise-xor", "arithmetic-shift", "max", "min", "+", "-", "/"];
+    let one = ["-", "abs", "bitwise-not", "floor", "ceiling", "truncate", "round", "exact", "inexact", "sqrt"];
+    let constants = ["0", "1", "-1", "2", "-2", "3", "-7", "8", "61", "62", "-62", "-70", "4096", "-4096", "1000003", "2147483648", "4611686018427387903", "-4611686018427387904", "1.5", "-0.0"];
+    let mut programs = Vec::new();
+    for op in two {
+        // A shift by a large number makes a number that does not fit in memory.
+        let shifts = op == "arithmetic-shift";
+        let mut others = "numbers";
+        if shifts {
+            others = "counts";
+        }
+        let mut checks = format!("(check '{op} (lambda (a b) (rg/intr {op} a b)) (lambda (a b) (rg/intr/apply {op} (list a b))) {others})\n");
+        for constant in constants {
+            if shifts && constant.len() > 5 && !constant.starts_with('-') {
+                continue;
+            }
+            checks += &format!("(check '({op} a {constant}) (lambda (a b) (rg/intr {op} a {constant})) (lambda (a b) (rg/intr/apply {op} (list a {constant}))) '(0))\n");
+            if shifts {
+                continue;
+            }
+            checks += &format!("(check '({op} {constant} a) (lambda (a b) (rg/intr {op} {constant} a)) (lambda (a b) (rg/intr/apply {op} (list {constant} a))) '(0))\n");
+        }
+        programs.push(checks);
+    }
+    let mut checks = String::new();
+    for op in one {
+        checks += &format!("(check '{op} (lambda (a b) (rg/intr {op} a)) (lambda (a b) (rg/intr/apply {op} (list a))) '(0))\n");
+    }
+    // The third operand comes after a flonum, and after two fixnums.
+    for op in ["+", "-", "*", "max", "min"] {
+        for third in ["1.5", "-0.0", "3", "'x", "4611686018427387903"] {
+            checks += &format!("(check '({op} a b {third}) (lambda (a b) (rg/intr {op} a b {third})) (lambda (a b) (rg/intr/apply {op} (list a b {third}))) '(0 -0.0 2.5 7 x))\n");
+            checks += &format!("(check '({op} {third} a b) (lambda (a b) (rg/intr {op} {third} a b)) (lambda (a b) (rg/intr/apply {op} (list {third} a b))) '(0 -0.0 2.5 7 x))\n");
+        }
+    }
+    programs.push(checks);
+    for checks in programs {
+        let found = on_both(&format!(
+            "(define numbers (list 0 1 -1 2 -2 3 7 -8 61 62 63 64 -61 -62 -63 -64 -65 255 46341 -46341 2147483647 2147483648 -2147483648 -2147483649 4294967296
+                1125899906842624 1125899839733761 1125899906842625 9007199254740991 9007199254740993 2305843009213693951 2305843009213693952 -2305843009213693952
+                4611686018427387903 -4611686018427387903 -4611686018427387904 4611686018427387904 -4611686018427387905 1/2
+                0.0 -0.0 0.5 -0.5 1.5 2.5 -2.5 2.0 -7.25 1e15 4611686018427387904.0 -4611686018427387904.0 9.3e18 1e70 1e-70 1e300 5e-324 +inf.0 -inf.0 +nan.0 'x))
+             (define counts (list 0 1 -1 2 -2 31 60 61 62 63 64 65 100 -31 -61 -62 -63 -64 -65 -100 -4611686018427387904 1.5 'x))
+             (define (result f a b) (guard (e (#t (if (error-object? e) (list 'error (error-object-message e) (error-object-irritants e)) e))) (f a b)))
+             ; Bytecode adds a constant as the second operand, which an error shows.
+             (define (swapped? x y) (and (pair? x) (pair? y) (eq? (car x) 'error) (eq? (car y) 'error) (equal? (cadr x) (cadr y)) (equal? (reverse (caddr x)) (caddr y))))
+             (define (same? x y) (or (equal? x y) (swapped? x y) (and (number? x) (number? y) (string=? (number->string x) (number->string y)))))
+             (define wrong #f) (set! wrong '())
+             (define count #f) (set! count 0)
+             ; Bytecode has the same code for both forms, so its results are compared with those of compiled code.
+             (define all #f) (set! all '())
+             (define (check name short general others)
+                (for-each (lambda (a)
+                    (for-each (lambda (b)
+                        (let ((found (result short a b)) (wanted (result general a b)))
+                            (set! count (+ count 1))
+                            (set! all (cons (if (pair? found) (cadr found) found) all))
+                            (if (same? found wanted) (void) (set! wrong (cons (list name a b found wanted) wrong)))))
+                        others))
+                    numbers))
+             {checks} (list all count wrong)"
+        ));
+        assert!(found.ends_with(" ())") && found.len() > 5000, "{}", &found[found.len().saturating_sub(3000)..]);
+    }
+}
+
+/// Functions such as `sqrt` and `floor`, and exact integers among flonums, do not end an unpacked expression, and change nothing about its result.
+#[test]
+fn functions_and_integers_in_an_expression_on_flonums_give_what_its_operations_give() {
+    let bodies = [
+        "(sqrt (+ (* a a) (* b b)))", "(let ((d (- a b))) (sqrt (* d d 1.0)))", "(+ (sqrt (* a 0.5)) 1.0)", "(if (< (sqrt (* a 1.5)) 2.0) 'near 'far)",
+        "(floor (* a 0.5))", "(* (ceiling (* a 0.5)) 0.5)", "(- (truncate (/ a 3.0)) (round (* b 0.5)))", "(exact (floor (* a 0.5)))", "(exact (round (/ a 1.5)))",
+        "(let ((n (exact (truncate (* a 1.5))))) (list n (+ n 1) (* b 0.5)))", "(let* ((x (* a 1.5)) (n (exact x)) (y (+ x 0.5))) (list n y))", "(exact (/ a 0.0))",
+        "(abs (- a 1.5))", "(- (* a 1.5))", "(max (* a 1.5) b)", "(min a (* b 1.5) )", "(max (min (* a 1.0) 10.0) -10.0)", "(* (max a 0.0) 0.5)", "(* (min 0.0 a) 0.5)", "(min (- (* a 0.0)) (* b 0.0))",
+        "(max (/ (* a 0.0) (* b 0.0)) (* a 1.0))", "(if (< (max (* a 1.0) (/ (* b 0.0) 0.0)) 1.0) 1 2)", "(if (< (min (/ (* b 0.0) 0.0) (* a 1.0)) 1.0) 1 2)",
+        "(+ (* a 1.5) b)", "(* (+ a 1.5) b)", "(/ (* b 1.5) a)", "(/ a (+ b 0.5))", "(+ (* a b) 0.5)", "(- (+ a b) (* a 0.5))", "(if (< (* a 1.5) b) 1 2)", "(if (= (+ a 0.0) b) 1 2)",
+        "(* (inexact a) 0.5)", "(let ((x (inexact a))) (+ x a (* x 0.5)))", "(/ (inexact a) (inexact b))", "(* (inexact (exact (floor (* a 0.5)))) b)", "(let* ((t (* a 0.25)) (u (- 1.0 t))) (+ (* u a) (* t b)))",
+        "(let loop ((i 0) (s 0.0)) (if (= i 5) s (loop (+ i 1) (+ s (* i a)))))", "(let loop ((i 0) (s b)) (if (= i 5) s (loop (+ i 1) (* 0.5 (+ s i)))))",
+        "(let loop ((i 1) (x 0.5)) (if (= i 9) (list x a) (loop (+ i 1) (* 0.5 (+ x i)))))", "(let loop ((n 0) (i a) (x 0.5)) (let ((y (* 0.5 (+ x i)))) (if (= n 5) (list x i) (loop (+ n 1) (+ i 9) y))))",
+        "(list (* a 1.5) (+ a 2.5))", "(let loop ((i 0) (x a)) (if (= i 3) x (loop (+ i 1) (+ (* x b) b))))", "(let loop ((i 0) (x a)) (if (= i 3) x (loop (+ i 1) (- (+ x b) x))))",
+        "(let loop ((i 0) (x a)) (if (= i 4) (list x (exact (floor x))) (loop (+ i 1) (sqrt (abs (+ x i 0.5))))))",
+    ];
+    let mut program = String::new();
+    let mut names = String::new();
+    for (index, body) in bodies.iter().enumerate() {
+        program += &format!("(define (compute-{index} a b) {body})\n");
+        names += &format!(" compute-{index}");
+    }
+    program += &format!(
+        "(define numbers (list 0 1 -1 3 -4 25 9007199254740992 9007199254740993 4611686018427387903 -4611686018427387904 4611686018427387904 1/3 0.0 -0.0 1.5 -2.25 100.75 1e70 1e-70 1e200 +inf.0 +nan.0 'x))
+         (define (caught f a b) (guard (e (#t (if (error-object? e) (list (error-object-message e) (error-object-irritants e)) e))) (f a b)))
+         (map (lambda (f) (map (lambda (a) (map (lambda (b) (caught f a b)) numbers)) numbers)) (list{names}))"
+    );
+    let found = on_both(&program);
+    for part in ["near", "far", "+nan.0", "i", "50.375"] {
+        assert!(found.contains(part), "nothing gives {part}");
+    }
+}

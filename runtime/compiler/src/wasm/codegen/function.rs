@@ -15,7 +15,7 @@ use crate::front::{MachineOp, Request};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_common_types::table::Shape;
-use ragwort_wasm_inline::{FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
+use ragwort_wasm_inline::{FixnumOp, FloatOp, Import, MAX_INLINE_ITEMS, MAX_INLINE_UPVALUES, TableHelpers};
 use ragwort_wasm_layout::{
     KINDS,
     ContinuationKind, ERR_NO_FIELD, ERR_NOT_FOUND, ERROR_SENTINEL, HINT_CELL_BYTES, HINT_CELLS_MAX, HOST_TAIL_CALL, HOST_RAISE, HOST_VALUE, HOST_YIELD,
@@ -25,7 +25,7 @@ use ragwort_wasm_layout::{
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
-use super::floats::{FloatRun, Lazy, Operand, Step};
+use super::floats::{FloatRun, Input, Integers, Lazy, Operand, Step};
 use super::flow::{Flow, Resume, Stop, end_uses, inst_uses};
 use super::locals::{Locals, NONE};
 use super::{Constants, Extra, HOST_CALL_IMPORT, Helper, Plan, READ_LAST_ERROR, entry_params, is_object};
@@ -677,19 +677,19 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             self.inst(code, &data.insts[at])?;
         }
         if let Some((op, operands)) = run.test {
-            self.operands(code, operands);
+            self.operands(code, &operands);
             op.emit(code);
             code.br_if(2);
         }
         code.br(1).end();
         let mut read = Vec::with_capacity(run.inputs.len());
-        for (value, _) in &run.inputs {
-            read.push(*value);
+        for input in &run.inputs {
+            read.push(input.value);
         }
         self.settle(code, &read);
         // The code of each instruction makes the words of its own results.
-        for (value, _) in &run.outputs {
-            read.push(*value);
+        for output in &run.outputs {
+            read.push(output.value);
         }
         self.settled = read;
         let made = self.give_up(code, node, data, start, run, after);
@@ -727,29 +727,23 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn compute(&mut self, code: &mut InstructionSink<'_>, run: &FloatRun) {
         let paths = self.convention.paths;
         let first = self.first_float();
-        let mut words = Vec::with_capacity(run.inputs.len());
-        for (value, _) in &run.inputs {
-            if self.lazy(*value).is_none() {
-                words.push(self.local(*value));
-            }
+        let mut plain = Vec::with_capacity(run.inputs.len());
+        for input in &run.inputs {
+            let Some(unpacked) = self.lazy(input.value) else {
+                plain.push(input);
+                continue;
+            };
+            code.local_get(self.local(input.value)).i64_const(ragwort_wasm_layout::BROKEN as i64).i64_eq().if_(BlockType::Result(ValType::F64));
+            code.local_get(unpacked).else_();
+            self.unpack(code, input, 1);
+            code.end().local_set(first + input.local);
         }
-        if !words.is_empty() {
-            paths.are_flonums(code, &words);
-            code.i32_eqz().br_if(0);
-        }
-        for (value, float) in &run.inputs {
-            let word = self.local(*value);
-            if let Some(unpacked) = self.lazy(*value) {
-                code.local_get(word).i64_const(ragwort_wasm_layout::BROKEN as i64).i64_eq().if_(BlockType::Result(ValType::F64));
-                code.local_get(unpacked).else_();
-                paths.are_flonums(code, &[word]);
-                code.i32_eqz().br_if(1);
-                paths.unpack_flonum(code, word, 1);
-                code.end();
-            } else {
-                paths.unpack_flonum(code, word, 0);
+        self.unpack_all(code, run, &plain);
+        for (left, right) in &run.pairs {
+            if self.lazy(*left).is_some() || self.lazy(*right).is_some() {
+                paths.are_fixnums(code, self.local(*left), self.local(*right));
+                code.br_if(0);
             }
-            code.local_set(first + float);
         }
         for step in &run.steps {
             match *step {
@@ -763,33 +757,105 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     paths.unpack_flonum(code, self.wide, 0);
                     code.local_set(first + to);
                 }
+                Step::Compute { op: op @ (FloatOp::Max | FloatOp::Min), operands: [left, right], to } => {
+                    let mut compare = FloatOp::Gt;
+                    if op == FloatOp::Min {
+                        compare = FloatOp::Lt;
+                    }
+                    // The first of two equal numbers counts, as in the runtime, and a NaN counts in either position.
+                    self.operands(code, &[right, left, right, left]);
+                    compare.emit(code);
+                    self.operands(code, &[right, right]);
+                    code.f64_ne().i32_or().select().local_set(first + to);
+                }
                 Step::Compute { op, operands, to } => {
-                    self.operands(code, operands);
+                    self.operands(code, &operands[..op.operands()]);
                     op.emit(code);
                     code.local_set(first + to);
+                    if op == FloatOp::Sqrt {
+                        // The root of a negative number is complex.
+                        code.local_get(first + to).local_get(first + to).f64_ne().br_if(0);
+                    }
                 }
             }
         }
         // All results are on the stack before the first is stored, as a result can share its local with an input.
-        for (value, float) in &run.outputs {
-            if self.lazy(*value).is_some() {
-                paths.is_rotated(code, first + float);
+        for output in &run.outputs {
+            let float = first + output.local;
+            if output.exact {
+                code.local_get(float).i64_reinterpret_f64().local_set(self.wide);
+                paths.exact_integer(code, self.wide, 0);
+            } else if self.lazy(output.value).is_some() {
+                paths.is_rotated(code, float);
                 code.if_(BlockType::Result(ValType::I64)).i64_const(ragwort_wasm_layout::BROKEN as i64).else_();
-                code.local_get(first + float);
+                code.local_get(float);
                 paths.pack_flonum(code, 1);
                 code.end();
             } else {
-                code.local_get(first + float);
+                code.local_get(float);
                 paths.pack_flonum(code, 0);
             }
         }
-        for (value, _) in run.outputs.iter().rev() {
-            code.local_set(self.local(*value));
+        for output in run.outputs.iter().rev() {
+            code.local_set(self.local(output.value));
         }
-        for (value, float) in &run.outputs {
-            if let Some(unpacked) = self.lazy(*value) {
-                code.local_get(first + float).local_set(unpacked);
+        for output in &run.outputs {
+            if let Some(unpacked) = self.lazy(output.value) {
+                code.local_get(first + output.local).local_set(unpacked);
             }
+        }
+    }
+
+    /// Unpacks the words of `inputs`. It is emitted directly inside a block, which it leaves if the run cannot go on with them.
+    fn unpack_all(&self, code: &mut InstructionSink<'_>, run: &FloatRun, inputs: &[&Input]) {
+        if inputs.is_empty() {
+            return;
+        }
+        let paths = self.convention.paths;
+        let mut words = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            words.push(self.local(input.value));
+        }
+        let mixed = inputs.iter().any(|input| input.integers != Integers::None);
+        // Most often all of them are flonums, which is one test.
+        let mut leave = 0;
+        if mixed {
+            code.block(BlockType::Empty).block(BlockType::Empty);
+            leave = 2;
+        }
+        paths.are_flonums(code, &words);
+        code.i32_eqz().br_if(0);
+        for input in inputs {
+            paths.unpack_flonum(code, self.local(input.value), leave);
+            code.local_set(self.first_float() + input.local);
+        }
+        if !mixed {
+            return;
+        }
+        code.br(1).end();
+        for (left, right) in &run.pairs {
+            if self.lazy(*left).is_none() && self.lazy(*right).is_none() {
+                paths.are_fixnums(code, self.local(*left), self.local(*right));
+                code.br_if(1);
+            }
+        }
+        for input in inputs {
+            self.unpack(code, input, 1);
+            code.local_set(self.first_float() + input.local);
+        }
+        code.end();
+    }
+
+    /// Pushes the word of `input` as an `f64`, or branches to the label `leave` if the run cannot go on with it.
+    fn unpack(&self, code: &mut InstructionSink<'_>, input: &Input, leave: u32) {
+        let paths = self.convention.paths;
+        let word = self.local(input.value);
+        if input.integers == Integers::None {
+            paths.are_flonums(code, &[word]);
+            code.i32_eqz().br_if(leave);
+            paths.unpack_flonum(code, word, leave);
+        } else {
+            paths.unpack_number(code, word, input.integers == Integers::Any, leave);
         }
     }
 
@@ -798,9 +864,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.first_lazy + self.values.lazy.count
     }
 
-    fn operands(&self, code: &mut InstructionSink<'_>, operands: [Operand; 2]) {
+    fn operands(&self, code: &mut InstructionSink<'_>, operands: &[Operand]) {
         for operand in operands {
-            match operand {
+            match *operand {
                 Operand::Local(float) => code.local_get(self.first_float() + float),
                 Operand::Constant(number) => code.f64_const(number.into()),
             };
@@ -2043,26 +2109,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             self.raise_on_error(code, into);
             return;
         }
+        if let (3 | 4, Some(Arithmetic { floats: Some(float), .. })) = (locals.len(), Arithmetic::of(intrinsic, 2)) {
+            return self.fold(code, intrinsic, float, &locals, into);
+        }
+        if let Some(operation) = Arithmetic::of(intrinsic, locals.len()) {
+            return self.numbers(code, intrinsic, operation, args, locals, into);
+        }
         if let [first, second] = locals[..] {
             if let Some(compare) = Compare::of(intrinsic) {
                 return self.compare(code, intrinsic, compare, first, second, into);
             }
             match intrinsic {
-                Intrinsic::Add | Intrinsic::Sub => {
-                    let adds = matches!(intrinsic, Intrinsic::Add);
-                    self.arithmetic(code, intrinsic, adds, first, second, into);
-                    return;
-                }
-                Intrinsic::Mul => return self.multiply(code, intrinsic, first, second, into),
-                Intrinsic::Div => {
-                    code.block(BlockType::Empty);
-                    self.float(code, FloatOp::Div, first, second, into);
-                    self.slow_call(code, intrinsic, &[first, second]);
-                    code.local_set(into).end();
-                    self.raise_on_error(code, into);
-                    return;
-                }
-                Intrinsic::BitwiseAnd => return self.bit_and(code, intrinsic, first, second, into),
                 Intrinsic::VectorRef => return self.vector_ref(code, intrinsic, first, second, into),
                 Intrinsic::TableHas => return self.table_has(code, intrinsic, first, second, into),
                 // The helpers do not check that the second argument is a type or an enum.
@@ -2197,42 +2254,67 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i64_const(Value::TRUE.to_bits() as i64).i64_const(Value::FALSE.to_bits() as i64);
     }
 
-    /// Adds or subtracts two fixnums inline, or calls intrinsic `op` when either is no fixnum or the result overflows.
-    fn arithmetic(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, adds: bool, first: u32, second: u32, into: u32) {
-        let result = self.wide;
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
-        code.local_get(first).local_get(second);
-        if adds {
-            code.i64_add();
-        } else {
-            code.i64_sub();
-        }
-        code.local_set(result);
-        // Signed overflow: for an addition both operands differ in sign from the result; for a subtraction the operands
-        // differ in sign and the result differs from the first.
-        if adds {
-            code.local_get(first).local_get(result).i64_xor().local_get(second).local_get(result).i64_xor().i64_and();
-        } else {
-            code.local_get(first).local_get(second).i64_xor().local_get(first).local_get(result).i64_xor().i64_and();
-        }
-        code.i64_const(0).i64_lt_s().br_if(0);
-        code.local_get(result).local_set(into).br(1).end();
-        let float = if adds {
-            FloatOp::Add
-        } else {
-            FloatOp::Sub
-        };
-        self.float(code, float, first, second, into);
-        self.slow_call(code, op, &[first, second]);
-        code.local_set(into).end();
-        self.raise_on_error(code, into);
+    /// Computes `op` on numbers that are not all fixnums, through the module's helper for flonums. It is emitted directly inside a
+    /// block: with the result in `into` it leaves that block, and it goes on after its own code if the runtime must compute it.
+    fn float(&self, code: &mut InstructionSink<'_>, op: FloatOp, numbers: &[u32], into: u32) {
+        self.try_helper(code, ragwort_wasm_inline::Helper::Float(op), numbers, into);
     }
 
-    /// Computes `op` on two numbers that are not both fixnums, through the module's helper for flonums. It is emitted directly inside a
-    /// block: with the result in `into` it leaves that block, and it goes on after its own code if the runtime must compute it.
-    fn float(&self, code: &mut InstructionSink<'_>, op: FloatOp, first: u32, second: u32, into: u32) {
-        self.try_helper(code, ragwort_wasm_inline::Helper::Float(op), &[first, second], into);
+    /// Computes `operation` on fixnums inline or through a helper of the module, and on flonums through a helper, or calls intrinsic `op`.
+    fn numbers(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, operation: Arithmetic, args: &[Val], mut locals: Vec<u32>, into: u32) {
+        let mut constants = Vec::with_capacity(args.len());
+        for arg in args {
+            constants.push(self.values.constant(*arg));
+        }
+        let given = locals.clone();
+        if matches!(operation.fixnums, Some(FixnumOp::Add | FixnumOp::Mul)) && constants[0].is_some() {
+            constants.reverse();
+            locals.reverse();
+        }
+        let mut constant = None;
+        if let [_, second] = constants[..] {
+            constant = second;
+        }
+        let second = constant.and_then(|value| value.as_fixnum());
+        code.block(BlockType::Empty);
+        if let Some(fixnums) = operation.fixnums
+            && second.is_some() == constant.is_some()
+            && second.is_none_or(|second| fixnums.takes(second))
+        {
+            if fixnums.is_shared(second) {
+                self.try_helper(code, ragwort_wasm_inline::Helper::Fixnums(fixnums), &locals, into);
+            } else {
+                code.block(BlockType::Empty);
+                self.convention.paths.fixnums(code, fixnums, &locals, second, [self.wide, self.convention.scratch.link]);
+                code.local_set(into).br(1).end();
+            }
+        }
+        if let Some(float) = operation.floats {
+            self.float(code, float, &given, into);
+        }
+        self.slow_call(code, op, &given);
+        code.local_set(into);
+        self.raise_on_error(code, into);
+        code.end();
+    }
+
+    /// Computes `float` on the first two of three or four numbers, then on the result and the next one, through the module's helper for flonums. Calls intrinsic
+    /// `op` on all of them if the helper cannot compute one of the results. The libraries have the case of fixnums only.
+    fn fold(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, float: FloatOp, numbers: &[u32], into: u32) {
+        code.block(BlockType::Empty);
+        if let Some(function) = self.helper(Helper::Path(ragwort_wasm_inline::Helper::Float(float))) {
+            code.block(BlockType::Empty);
+            code.local_get(numbers[0]).local_set(self.wide);
+            for number in &numbers[1..] {
+                code.local_get(self.wide).local_get(*number).call(function).local_tee(self.wide);
+                code.i64_const(ragwort_wasm_layout::BROKEN as i64).i64_eq().br_if(0);
+            }
+            code.local_get(self.wide).local_set(into).br(1).end();
+        }
+        self.slow_call(code, op, numbers);
+        code.local_set(into);
+        self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Calls `helper` on `args`, which returns `Value::BROKEN` if the runtime must do the operation. It is emitted directly inside a block:
@@ -2253,8 +2335,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.block(BlockType::Empty);
         self.try_helper(code, helper, args, into);
         self.slow_call(code, op, args);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Reads the value of a key that is no constant, or `default` if the table has no such key. Without a default that is `#nil`, or an error if the
@@ -2270,8 +2353,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             code.local_get(self.wide).local_set(into).br(1).end();
         }
         self.slow_call(code, Intrinsic::TableRef, &[table, key]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Tells whether a table has a key, through the helper that reads its value. No table holds the default that it passes.
@@ -2286,8 +2370,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             code.local_get(self.wide).i64_const(absent).i64_ne().select().local_set(into).br(1).end();
         }
         self.slow_call(code, op, &[table, key]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Compares two cursors inline, or calls intrinsic `op` when either is none. A cursor is its offset and the hash of its text.
@@ -2297,30 +2382,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.boolean(code, into);
         code.local_get(first).local_get(second).i64_eq().select().local_set(into).else_();
         self.slow_call(code, op, &[first, second]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
-    }
-
-    /// Multiplies two fixnums inline, or calls intrinsic `op` when either is no fixnum, either is too large, or the product
-    /// is no fixnum.
-    fn multiply(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, first: u32, second: u32, into: u32) {
-        let product = self.wide;
-        let other = self.convention.scratch.link;
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
-        // Each factor must fit in 32 bits, so the 64-bit product cannot overflow.
-        code.local_get(first).i64_const(1).i64_shr_s().local_tee(product);
-        code.local_get(product).i32_wrap_i64().i64_extend_i32_s().i64_ne().br_if(0);
-        code.local_get(second).i64_const(1).i64_shr_s().local_tee(other);
-        code.local_get(other).i32_wrap_i64().i64_extend_i32_s().i64_ne().br_if(0);
-        code.local_get(product).local_get(other).i64_mul().local_tee(product);
-        // The product is a fixnum if shifting it into place and back keeps it.
-        code.i64_const(1).i64_shl().i64_const(1).i64_shr_s().local_get(product).i64_ne().br_if(0);
-        code.local_get(product).i64_const(1).i64_shl().local_set(into).br(1).end();
-        self.float(code, FloatOp::Mul, first, second, into);
-        self.slow_call(code, op, &[first, second]);
-        code.local_set(into).end();
-        self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Sets the `i32` index local to the fixnum in `index`, or branches to `fail` if it is no fixnum from 0 to `i32::MAX`.
@@ -2342,8 +2406,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.paths.vector_item(code, vector, self.index_local);
         code.local_set(into).br(1).end();
         self.slow_call(code, op, &[vector, index]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Stores item `index` of a mutable vector inline, or calls intrinsic `op` for any other value, index or vector kind.
@@ -2357,8 +2422,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.paths.store_vector_item(code, vector, self.index_local, new, self.barrier());
         code.i64_const(Value::VOID.to_bits() as i64).local_set(into).br(1).end();
         self.slow_call(code, op, &[vector, index, new]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Reads the length of a vector inline, or calls intrinsic `op` for any other value.
@@ -2369,8 +2435,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.convention.paths.vector_count(code, vector);
         code.i64_extend_i32_u().i64_const(1).i64_shl().local_set(into).br(1).end();
         self.slow_call(code, op, &[vector]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Reads the value of the constant key in `key` from `table` through an inline cache cell of this site, or `default` if
@@ -2450,17 +2517,6 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.raise_on_error(code, into);
     }
 
-    /// Ands two fixnums inline, or calls intrinsic `op` when either is no fixnum. The tag bit of a fixnum is 0, so the and of
-    /// two fixnums is the fixnum of the and of their numbers.
-    fn bit_and(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, first: u32, second: u32, into: u32) {
-        code.block(BlockType::Empty).block(BlockType::Empty);
-        code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
-        code.local_get(first).local_get(second).i64_and().local_set(into).br(1).end();
-        self.slow_call(code, op, &[first, second]);
-        code.local_set(into).end();
-        self.raise_on_error(code, into);
-    }
-
     /// Turns a character into the fixnum of its code point inline, or calls intrinsic `op` when `value` is no character. A
     /// character is a constant whose ID has the character flag set and holds the code point below it.
     fn char_to_integer(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, value: u32, into: u32) {
@@ -2472,8 +2528,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // Taking the base away leaves the code point in the high half; shifting it down by 31 makes it a fixnum.
         code.local_get(value).i64_const(base as i64).i64_sub().i64_const(31).i64_shr_u().local_set(into).br(1).end();
         self.slow_call(code, op, &[value]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Compares two fixnums inline, or calls intrinsic `op` when either is no fixnum.
@@ -2483,10 +2540,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.i64_const(Value::TRUE.to_bits() as i64).i64_const(Value::FALSE.to_bits() as i64);
         compare.emit(code, first, second);
         code.select().local_set(into).br(1).end();
-        self.float(code, compare.float(), first, second, into);
+        self.float(code, compare.float(), &[first, second], into);
         self.slow_call(code, op, &[first, second]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
     }
 
     /// Like [`Emitter::compare`], but leaves the innermost block if the comparison fails, and the one around it if it holds. Only a comparison that is
@@ -2497,10 +2555,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         compare.emit(code, first, second);
         code.br_if(2).br(1).end();
         code.block(BlockType::Empty);
-        self.float(code, compare.float(), first, second, into);
+        self.float(code, compare.float(), &[first, second], into);
         self.slow_call(code, op, &[first, second]);
-        code.local_set(into).end();
+        code.local_set(into);
         self.raise_on_error(code, into);
+        code.end();
         self.convention.paths.is_false(code, into);
         code.br_if(0).br(1);
     }
@@ -2547,6 +2606,47 @@ impl Compare {
             Compare::Le => FloatOp::Le,
             Compare::Ge => FloatOp::Ge,
         }
+    }
+}
+
+/// How compiled code computes an intrinsic on numbers without the runtime: on fixnums, and if one is a flonum.
+#[derive(Clone, Copy)]
+struct Arithmetic {
+    fixnums: Option<FixnumOp>,
+    floats: Option<FloatOp>,
+}
+
+impl Arithmetic {
+    /// Returns how to compute `intrinsic` with `count` arguments. Comparisons have code of their own.
+    fn of(intrinsic: Intrinsic, count: usize) -> Option<Arithmetic> {
+        let (fixnums, floats) = match (intrinsic, count) {
+            (Intrinsic::Add, 2) => (Some(FixnumOp::Add), Some(FloatOp::Add)),
+            (Intrinsic::Sub, 2) => (Some(FixnumOp::Sub), Some(FloatOp::Sub)),
+            (Intrinsic::Mul, 2) => (Some(FixnumOp::Mul), Some(FloatOp::Mul)),
+            (Intrinsic::Div, 2) => (None, Some(FloatOp::Div)),
+            (Intrinsic::Sub, 1) => (Some(FixnumOp::Negate), Some(FloatOp::Negate)),
+            (Intrinsic::Abs, 1) => (Some(FixnumOp::Abs), Some(FloatOp::Abs)),
+            (Intrinsic::Max, 2) => (Some(FixnumOp::Max), Some(FloatOp::Max)),
+            (Intrinsic::Min, 2) => (Some(FixnumOp::Min), Some(FloatOp::Min)),
+            (Intrinsic::Floor, 1) => (Some(FixnumOp::Same), Some(FloatOp::Floor)),
+            (Intrinsic::Ceiling, 1) => (Some(FixnumOp::Same), Some(FloatOp::Ceiling)),
+            (Intrinsic::Truncate, 1) => (Some(FixnumOp::Same), Some(FloatOp::Truncate)),
+            (Intrinsic::Round, 1) => (Some(FixnumOp::Same), Some(FloatOp::Round)),
+            (Intrinsic::Exact, 1) => (Some(FixnumOp::Same), Some(FloatOp::Exact)),
+            (Intrinsic::Inexact, 1) => (None, Some(FloatOp::Inexact)),
+            (Intrinsic::Sqrt, 1) => (None, Some(FloatOp::Sqrt)),
+            (Intrinsic::Quotient, 2) => (Some(FixnumOp::Quotient), None),
+            (Intrinsic::Remainder, 2) => (Some(FixnumOp::Remainder), None),
+            (Intrinsic::Modulo, 2) => (Some(FixnumOp::Modulo), None),
+            (Intrinsic::FloorQuotient, 2) => (Some(FixnumOp::FloorQuotient), None),
+            (Intrinsic::BitwiseAnd, 2) => (Some(FixnumOp::And), None),
+            (Intrinsic::BitwiseIor, 2) => (Some(FixnumOp::Or), None),
+            (Intrinsic::BitwiseXor, 2) => (Some(FixnumOp::Xor), None),
+            (Intrinsic::BitwiseNot, 1) => (Some(FixnumOp::Not), None),
+            (Intrinsic::ArithmeticShift, 2) => (Some(FixnumOp::Shift), None),
+            _ => return None,
+        };
+        Some(Arithmetic { fixnums, floats })
     }
 }
 

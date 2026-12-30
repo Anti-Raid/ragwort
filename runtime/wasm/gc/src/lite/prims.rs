@@ -78,7 +78,7 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Returns the value of a flonum, or of a fixnum that a flonum holds exactly.
     #[inline(always)]
-    fn float(&self, value: Value<'gc>) -> Option<f64> {
+    pub(super) fn float(&self, value: Value<'gc>) -> Option<f64> {
         if let Some(double) = value.as_flonum(self.mc) {
             return Some(double);
         }

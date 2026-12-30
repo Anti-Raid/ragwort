@@ -223,7 +223,9 @@ A value without a shape is of no type. If `type` is not a type, the intrinsic ra
 ### Other Inline Operations
 
 Beyond `+`, `-`, comparisons, `eq?`, `car`, `cdr`, `not`, and `null?`, compiled code also handles these inline (falling back to `gci_<name>` on slow cases):
-- **`*`** on two fixnums that each fit in 32 bits with a fixnum product;
+- **`*`, `max`, `min`, `abs`, `bitwise-and`, `bitwise-ior`, `bitwise-xor`, `bitwise-not`** on fixnums with a fixnum result;
+- **`quotient`, `remainder`, `modulo`, `floor-quotient`, `arithmetic-shift`** on fixnums with a fixnum result: inline if the second operand is a constant, otherwise through a helper that the module shares. A division by 0 goes to the runtime;
+- **`sqrt`, `floor`, `ceiling`, `truncate`, `round`, `exact`, `inexact`**, and `abs`, `max` and `min` of flonums, via shared flonum helpers. The root of a negative number goes to the runtime;
 - **Flonum arithmetic/comparisons** via shared flonum helpers (handling inline flonums and mixed fixnum+flonum operands);
 - **`vector-ref`, `vector-set!`, `vector-length`** on vectors with in-bounds fixnum indices (`vector-set!` checks mutability and runs the write barrier);
 - **Kind-only type predicates** (`pair?`, `vector?`, `string?`, `symbol?`, `procedure?`, `table?`, `fixnum?`, etc.) with zero memory reads.

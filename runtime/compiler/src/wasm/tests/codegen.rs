@@ -2206,9 +2206,9 @@ fn a_module_imports_the_intrinsics_that_its_forms_call_and_no_others() {
     let arena = Arena::new(1 << 26, 0);
     arena.mutate(|mc| {
         let builds = [
-            prim(Intrinsic::Quotient, vec![slot(0, false), slot(1, false)]),
+            prim(Intrinsic::Lcm, vec![slot(0, false), slot(1, false)]),
             prim(Intrinsic::Gcd, vec![slot(0, false), slot(1, false)]),
-            prim(Intrinsic::Quotient, vec![slot(1, false), slot(0, false)]),
+            prim(Intrinsic::Lcm, vec![slot(1, false), slot(0, false)]),
             prim(Intrinsic::Expt, vec![slot(0, false), slot(1, false)]),
         ];
         let trees = ragwort_common_alloc::Arena::new();
@@ -2222,9 +2222,9 @@ fn a_module_imports_the_intrinsics_that_its_forms_call_and_no_others() {
         let linked = builder.finish();
         validate_baseline(&linked.bytes);
         let (imported, called) = intrinsics_of(&linked.bytes);
-        assert_eq!(imported, ["gci_quotient", "gci_gcd", "gci_expt"], "each once, in the order of the first calls");
+        assert_eq!(imported, ["gci_lcm", "gci_gcd", "gci_expt"], "each once, in the order of the first calls");
         // Later forms add imports, but the calls of the earlier ones still reach the same functions.
-        assert_eq!(called, ["gci_quotient", "gci_gcd", "gci_quotient", "gci_expt"]);
+        assert_eq!(called, ["gci_lcm", "gci_gcd", "gci_lcm", "gci_expt"]);
 
         let mut none = Builder::new();
         let mut program = pipeline.core_to_l5(mc, &trees, &q(1), &mut ir::Origins::default()).expect("L5");

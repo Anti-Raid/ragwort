@@ -16,6 +16,52 @@ impl<'gc> Machine<'_, 'gc> {
         Some(match (intrinsic, args) {
             (Intrinsic::Quotient, &[left, right]) => Value::fixnum(left.as_fixnum()?.checked_div(right.as_fixnum()?)?)?,
             (Intrinsic::Remainder, &[left, right]) => Value::fixnum(left.as_fixnum()?.checked_rem(right.as_fixnum()?)?)?,
+            (Intrinsic::Modulo, &[left, right]) => {
+                let (left, right) = (left.as_fixnum()?, right.as_fixnum()?);
+                let remainder = left.checked_rem(right)?;
+                if remainder != 0 && (remainder < 0) != (right < 0) {
+                    Value::fixnum(remainder + right)?
+                } else {
+                    Value::fixnum(remainder)?
+                }
+            }
+            (Intrinsic::BitwiseAnd, &[left, right]) => Value::fixnum(left.as_fixnum()? & right.as_fixnum()?)?,
+            (Intrinsic::BitwiseIor, &[left, right]) => Value::fixnum(left.as_fixnum()? | right.as_fixnum()?)?,
+            (Intrinsic::BitwiseXor, &[left, right]) => Value::fixnum(left.as_fixnum()? ^ right.as_fixnum()?)?,
+            (Intrinsic::ArithmeticShift, &[number, count]) => {
+                let (number, count) = (number.as_fixnum()?, count.as_fixnum()?);
+                if count <= 0 {
+                    Value::fixnum(number >> count.max(-63).unsigned_abs())?
+                } else {
+                    let count = u32::try_from(count).ok().filter(|&count| count < 62)?;
+                    let shifted = number << count;
+                    Value::fixnum(shifted).filter(|_| shifted >> count == number)?
+                }
+            }
+            (Intrinsic::Max, &[left, right]) if left.is_fixnum() && right.is_fixnum() => Value::fixnum(left.as_fixnum()?.max(right.as_fixnum()?))?,
+            (Intrinsic::Min, &[left, right]) if left.is_fixnum() && right.is_fixnum() => Value::fixnum(left.as_fixnum()?.min(right.as_fixnum()?))?,
+            (Intrinsic::Max | Intrinsic::Min, &[left, right]) => {
+                let (left, right) = self.floats(left, right)?;
+                if left.is_nan() || right.is_nan() {
+                    return None;
+                }
+                // The first of two equal numbers counts.
+                if (intrinsic == Intrinsic::Max && right > left) || (intrinsic == Intrinsic::Min && right < left) {
+                    Value::flonum(mc, right).ok()?
+                } else {
+                    Value::flonum(mc, left).ok()?
+                }
+            }
+            (Intrinsic::Add, &[first, second, third]) => {
+                let (first, second) = self.floats(first, second)?;
+                Value::flonum(mc, first + second + self.float(third)?).ok()?
+            }
+            (Intrinsic::Sub, &[number]) if !number.is_fixnum() => Value::flonum(mc, -number.as_flonum(mc)?).ok()?,
+            (Intrinsic::Abs, &[number]) if number.is_fixnum() => Value::fixnum(number.as_fixnum()?.abs())?,
+            (Intrinsic::Floor | Intrinsic::Ceiling | Intrinsic::Truncate | Intrinsic::Round | Intrinsic::Exact, &[number]) if number.is_fixnum() => number,
+            (Intrinsic::Abs | Intrinsic::Sqrt | Intrinsic::Floor | Intrinsic::Ceiling | Intrinsic::Truncate | Intrinsic::Round | Intrinsic::Exact | Intrinsic::Inexact, &[number]) => {
+                self.float_function(intrinsic, number)?
+            }
             (Intrinsic::CharEq, &[left, right]) => Value::boolean(left.as_char()? == right.as_char()?),
             (Intrinsic::CharToInteger, &[character]) => Value::fixnum(i64::from(u32::from(character.as_char()?)))?,
             (Intrinsic::StringLength, &[text]) => {
@@ -58,6 +104,28 @@ impl<'gc> Machine<'_, 'gc> {
             }
             _ => return None,
         })
+    }
+
+    /// Returns the result of an intrinsic on one flonum, or on a fixnum for `inexact`, or `None` if it is no real number or no short computation.
+    fn float_function(&self, intrinsic: Intrinsic, number: Value<'gc>) -> Option<Value<'gc>> {
+        if intrinsic == Intrinsic::Inexact
+            && let Some(integer) = number.as_fixnum()
+        {
+            return Value::flonum(self.mc, integer as f64).ok();
+        }
+        let float = number.as_flonum(self.mc)?;
+        let result = match intrinsic {
+            Intrinsic::Abs => float.abs(),
+            Intrinsic::Sqrt if float >= 0.0 => float.sqrt(),
+            Intrinsic::Floor => float.floor(),
+            Intrinsic::Ceiling => float.ceil(),
+            Intrinsic::Truncate => float.trunc(),
+            Intrinsic::Round => float.round_ties_even(),
+            Intrinsic::Exact if float.trunc() == float && float.abs() < (1_i64 << 62) as f64 => return Value::fixnum(float as i64),
+            Intrinsic::Inexact => float,
+            _ => return None,
+        };
+        Value::flonum(self.mc, result).ok()
     }
 
     /// Returns whether `left` and `right` are the same by `eqv?` and `equal?`, or `None` if their words do not tell.

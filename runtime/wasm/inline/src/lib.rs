@@ -124,9 +124,12 @@ const _: () = {
     assert!(WASM_CASE_CLOSURE.items && WASM_CASE_CLOSURE.items_offset() == WASM_CLOSURE.items_offset());
 };
 
+mod numbers;
 #[cfg(test)]
 #[path = "tests/fast_paths.rs"]
 mod tests;
+
+pub use numbers::FixnumOp;
 
 /// A runtime export that the fast paths call.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -355,9 +358,11 @@ pub enum Helper {
     /// Calls import `.0`, which takes its arguments off the stack and the address of a hint cell as its parameter. The helper's
     /// parameters are `.1` values, which are the kept values and then the arguments, and then the cell's address.
     Hinted(Import, usize),
-    /// Computes with two numbers of which at least one is a flonum. Its parameters are the numbers. It returns `Value::BROKEN` for
+    /// Computes with two numbers of which at least one is a flonum, or with one number. Its parameters are the numbers. It returns `Value::BROKEN` for
     /// any other operands, and when the operands or the result need the runtime.
     Float(FloatOp),
+    /// Computes with two fixnums. Its parameters are the numbers. It returns `Value::BROKEN` for other operands, and when the runtime must compute the result.
+    Fixnums(FixnumOp),
     /// Reads the value of a key that is a fixnum, a string or a symbol from any table. Its parameters are the table, the key and the
     /// default, which it returns if the table lacks the key. It returns `Value::BROKEN` if the runtime has to search.
     KeyedRead,
@@ -405,15 +410,39 @@ pub enum FloatOp {
     Gt,
     Le,
     Ge,
+    Max,
+    Min,
+    Abs,
+    Negate,
+    Sqrt,
+    Floor,
+    Ceiling,
+    Truncate,
+    /// Rounds to the nearest integer, and to an even one from halfway.
+    Round,
+    /// Converts a number to a flonum.
+    Inexact,
+    /// Converts a flonum to the exact integer that equals it. Its result is no `f64`: see [`FastPaths::exact_integer`].
+    Exact,
 }
 
 impl FloatOp {
+    /// Returns the number of operands.
+    pub fn operands(self) -> usize {
+        match self {
+            FloatOp::Add | FloatOp::Sub | FloatOp::Mul | FloatOp::Div | FloatOp::Max | FloatOp::Min => 2,
+            _ if self.is_comparison() => 2,
+            _ => 1,
+        }
+    }
+
     /// Returns whether the result is a boolean.
     pub fn is_comparison(self) -> bool {
         matches!(self, FloatOp::Eq | FloatOp::Lt | FloatOp::Gt | FloatOp::Le | FloatOp::Ge)
     }
 
-    /// Emits the operation on the two `f64`s on the Wasm stack. A comparison leaves an `i32`.
+    /// Emits the operation on the `f64`s on the Wasm stack. A comparison leaves an `i32`. The conversions emit nothing, and neither do `Max`
+    /// and `Min`, which read their operands twice.
     pub fn emit(self, code: &mut InstructionSink<'_>) {
         match self {
             FloatOp::Add => code.f64_add(),
@@ -425,6 +454,14 @@ impl FloatOp {
             FloatOp::Gt => code.f64_gt(),
             FloatOp::Le => code.f64_le(),
             FloatOp::Ge => code.f64_ge(),
+            FloatOp::Abs => code.f64_abs(),
+            FloatOp::Negate => code.f64_neg(),
+            FloatOp::Sqrt => code.f64_sqrt(),
+            FloatOp::Floor => code.f64_floor(),
+            FloatOp::Ceiling => code.f64_ceil(),
+            FloatOp::Truncate => code.f64_trunc(),
+            FloatOp::Round => code.f64_nearest(),
+            FloatOp::Max | FloatOp::Min | FloatOp::Inexact | FloatOp::Exact => code,
         };
     }
 }
@@ -438,7 +475,8 @@ impl Helper {
             Helper::WriteBarrier | Helper::TableRead => 3,
             Helper::TableWrite => 4,
             Helper::Hinted(_, values) => values,
-            Helper::Float(_) | Helper::TableOfType | Helper::VariantIndex | Helper::SetTableMeta | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
+            Helper::Float(op) => op.operands(),
+            Helper::Fixnums(_) | Helper::TableOfType | Helper::VariantIndex | Helper::SetTableMeta | Helper::StringRef | Helper::CursorAfter | Helper::Same | Helper::SameString => 2,
             Helper::KeyedRead | Helper::KeyedWrite => 3,
             Helper::TableLength | Helper::TableMeta | Helper::StringLength => 1,
         }
@@ -740,7 +778,9 @@ impl FastPaths {
                 paths.lower_past(&mut code, &locals[..values.saturating_sub(import.on_stack())]);
                 code.end().local_get(paths.result);
             }
-            Helper::Float(op) => paths.float_operation(&mut code, op),
+            Helper::Fixnums(op) => paths.fixnum_operation(&mut code, op, wide),
+            Helper::Float(op) if op.operands() == 1 => paths.float_function(&mut code, op),
+            Helper::Float(op) => paths.float_operation(&mut code, op, wide),
             Helper::KeyedRead => paths.read_keyed(&mut code, Search::after(params), wide),
             Helper::KeyedWrite => paths.write_keyed(&mut code, Search::after(params), wide),
             Helper::TableOfType => paths.table_of_type(&mut code, wide),
@@ -1448,7 +1488,7 @@ impl FastPaths {
     }
 
     /// Emits the body of [`Helper::Float`].
-    fn float_operation(&self, code: &mut InstructionSink<'_>, op: FloatOp) {
+    fn float_operation(&self, code: &mut InstructionSink<'_>, op: FloatOp, wide: u32) {
         let (first, second) = (0, 1);
         code.block(BlockType::Empty);
         // Two exact integers are here because their result is no fixnum.
@@ -1456,7 +1496,20 @@ impl FastPaths {
         self.push_float(code, first, op);
         self.push_float(code, second, op);
         op.emit(code);
-        if op.is_comparison() {
+        if matches!(op, FloatOp::Max | FloatOp::Min) {
+            // Neither is a NaN, and the first of two equal numbers counts.
+            code.i64_reinterpret_f64().local_set(wide).i64_reinterpret_f64().local_set(self.result);
+            for bits in [wide, self.result, wide, self.result] {
+                code.local_get(bits).f64_reinterpret_i64();
+            }
+            if op == FloatOp::Max {
+                code.f64_gt();
+            } else {
+                code.f64_lt();
+            }
+            code.select();
+            self.return_float(code);
+        } else if op.is_comparison() {
             code.if_(BlockType::Empty).i64_const(TRUE).return_().end();
             code.i64_const(FALSE as i64).return_();
         } else {
@@ -1478,7 +1531,7 @@ impl FastPaths {
             // The product with exact 0 is exact, and so is exact 0 divided by a flonum. A division by exact 0 is an error.
             code.local_get(value).i64_eqz().br_if(1);
         }
-        if op.is_comparison() {
+        if op.is_comparison() || matches!(op, FloatOp::Max | FloatOp::Min) {
             // Comparisons are exact, so the integer must be one that an `f64` holds exactly.
             code.local_get(value).i64_const(1).i64_shr_s().i64_const(EXACT_INTEGERS).i64_add();
             code.i64_const(2 * EXACT_INTEGERS).i64_gt_u().br_if(1);

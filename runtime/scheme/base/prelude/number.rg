@@ -87,7 +87,7 @@
 (define nan? (lambda (z) (rg/intr nan? z)))
 (define infinite? (lambda (z) (rg/intr infinite? z)))
 (define finite? (lambda (z) (rg/intr finite? z)))
-; `zero?`, `odd?`, `even?`, `abs`, `max` and `min` handle fixnums here, so a call on fixnums needs no intrinsic. Other numbers
+; `zero?`, `odd?`, `even?`, and `max` and `min` of three numbers handle fixnums here, so a call on fixnums needs no intrinsic. Other numbers
 ; take the intrinsic, which keeps its results and errors.
 (define zero?
   (lambda (z)
@@ -112,12 +112,7 @@
      (if (rg/intr fixnum? x)
          x
          (rg/intr max x)))
-    ((x y)
-     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y))
-            (if (rg/intr < x y)
-                y
-                x))
-           (else (rg/intr max x y))))
+    ((x y) (rg/intr max x y))
     ((x y z)
      (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z))
             (let ((xy (if (rg/intr < x y)
@@ -134,12 +129,7 @@
      (if (rg/intr fixnum? x)
          x
          (rg/intr min x)))
-    ((x y)
-     (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y))
-            (if (rg/intr < y x)
-                y
-                x))
-           (else (rg/intr min x y))))
+    ((x y) (rg/intr min x y))
     ((x y z)
      (cond ((and (rg/intr fixnum? x) (rg/intr fixnum? y) (rg/intr fixnum? z))
             (let ((xy (if (rg/intr < y x)
@@ -150,13 +140,7 @@
                   xy)))
            (else (rg/intr min x y z))))
     ((x . xs) (rg/intr/apply min x xs))))
-(define abs
-  (lambda (x)
-    (if (rg/intr fixnum? x)
-        (if (rg/intr < x 0)
-            (rg/intr - 0 x)
-            x)
-        (rg/intr abs x))))
+(define abs (lambda (x) (rg/intr abs x)))
 (define gcd (lambda ns (rg/intr/apply gcd ns)))
 (define lcm (lambda ns (rg/intr/apply lcm ns)))
 (define numerator (lambda (x) (rg/intr numerator x)))
