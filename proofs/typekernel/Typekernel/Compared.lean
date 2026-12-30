@@ -124,9 +124,10 @@ end
 
 /-- Evaluation gives an equal term. -/
 theorem eval_equal (deep : Bool) (n : Nat) : ∀ (Γ : Ctx) (t : Term), Equal Γ t (eval deep n Γ t) := by
-  induction n with
+  induction n generalizing deep with
   | zero => exact fun _ _ => .refl
-  | succ n ih =>
+  | succ n ih' =>
+    have ih := ih' deep
     intro Γ t
     unfold eval
     split
@@ -143,21 +144,21 @@ theorem eval_equal (deep : Bool) (n : Nat) : ∀ (Γ : Ctx) (t : Term), Equal Γ
         · exact .refl
     · split
       · rename_i h
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-        obtain ⟨_, rfl⟩ := h
+        subst h
         exact .trans .letIn (ih _ _)
       · exact .refl
-    · split
-      · rename_i v _ _ _ _ _
-        simp only
-        refine .trans (.node (ih Γ v) .refl) ?_
+    · rename_i v _ _ _ _
+      have step := ih' true Γ v
+      simp only
+      split
+      · rename_i hs
+        refine .trans (.node step .refl) ?_
         split
-        · rename_i hs
-          split
-          · rename_i ht; exact .trans (.iteTrue hs ht) (ih _ _)
-          · rename_i ht; exact .trans (.iteFalse hs (by simpa using ht)) (ih _ _)
+        · rename_i ht; exact .trans (.iteTrue hs ht) (ih _ _)
+        · rename_i ht; exact .trans (.iteFalse hs (by simpa using ht)) (ih _ _)
+      · split
+        · exact .node step .refl
         · exact .refl
-      · exact .refl
     · split
       · exact .trans (.node (ih _ _) .refl) (evalCase_equal (ih Γ) _ _ _)
       · exact .refl

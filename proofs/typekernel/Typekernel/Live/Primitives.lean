@@ -4,7 +4,7 @@ import Typekernel.Live.Copying
 /-!
 # Running programs with typed equality: primitives
 
-Each primitive gives a value of the type in the table `Prim.ty`. This is `Primitives.lean` again.
+Each primitive gives a value of the type in the table `Prim.ty`.
 -/
 
 namespace Typekernel.Core.Live

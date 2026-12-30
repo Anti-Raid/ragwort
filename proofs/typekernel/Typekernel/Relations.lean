@@ -4,7 +4,7 @@ import Typekernel.TypedEquality
 /-!
 # Equality that knows types: the model
 
-In `Model.lean`, a type means a set of terms. Here it means a relation: it says which terms are equal at the type. The members of a type are the
+A type means a relation: it says which terms are equal at the type. The members of a type are the
 terms that are equal to themselves. Such a relation is a "partial equivalence relation", or PER.
 
 Two functions are equal if they give equal results for equal arguments. So `f` and `(lambda (x) (f x))` are equal, although neither has to
@@ -254,11 +254,6 @@ theorem cellRel_exact {R : Meaning} (h : Exact (.fields R)) : Exact (.fields (ce
   · rintro n _ as' _ ⟨a, b, m, m', x, rfl, rfl, ha, hb, hr⟩ s
     obtain ⟨a', n, rfl, hs, hn⟩ := Steps.node_inv rfl s
     exact ⟨a', b, n, m', x, rfl, rfl, Join.atom ⟨_, hs, .refl _⟩ ha, hb, h.2.2 hr hn⟩
-
-theorem _root_.Typekernel.Steps.dropArgs {as as' : Term} (h : IsArgs as) (s : Steps as as') (n : Nat) : Steps (as.dropArgs n) (as'.dropArgs n) := by
-  induction s with
-  | refl => exact .refl _
-  | head step _ ih => exact .head (step.dropArgs h n) (ih (Par.isArgs h step))
 
 theorem dataMeaning_graded {K : Leaves} {J : Rel} (h : Contained K J) (hu : ∀ A P P', K A P → K A P' → P = P') (hg : ∀ A P, K A P → Graded P) {A : Term}
     (hA : J A A) : Graded (dataMeaning K A) :=

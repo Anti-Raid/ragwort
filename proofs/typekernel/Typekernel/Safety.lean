@@ -1,5 +1,6 @@
 import Typekernel.TypedEquality
-import Typekernel.Model
+import Typekernel.Terms
+import Typekernel.Machine
 import Typekernel.Reduce
 
 /-!

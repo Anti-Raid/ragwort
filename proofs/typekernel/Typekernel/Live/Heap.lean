@@ -3,7 +3,7 @@ import Typekernel.Live.Model
 /-!
 # Running programs with typed equality: meanings and the heap
 
-`Heap.lean` again, for the meanings of `Live/Model.lean`. A heap is right for a stage if each address holds a value of its type, and data is right if its
+A heap is right for a stage if each address holds a value of its type, and data is right if its
 fields are. These values have to be right only for fewer steps than the stage has left, so the definition does not go in circles.
 -/
 
@@ -25,11 +25,6 @@ def Means (A : Term) (P : Meaning) : Prop := ∃ l, At l A (.type P)
 def Calls (T : Term) (R : CallMeaning) : Prop := ∃ l, At l T (.call R)
 
 theorem Means.unique {A : Term} {P Q : Meaning} : Means A P → Means A Q → P = Q := by
-  rintro ⟨l, h⟩ ⟨m, h'⟩
-  cases (h.mono (Nat.le_max_left l m)).unique (h'.mono (Nat.le_max_right l m)) trivial
-  rfl
-
-theorem Calls.unique {T : Term} {R R' : CallMeaning} : Calls T R → Calls T R' → R = R' := by
   rintro ⟨l, h⟩ ⟨m, h'⟩
   cases (h.mono (Nat.le_max_left l m)).unique (h'.mono (Nat.le_max_right l m)) trivial
   rfl
@@ -208,8 +203,6 @@ theorem Means.agrees {A : Term} {P : Meaning} (h : Means A P) {s : Stage} {a : T
     obtain ⟨_, rfl, _⟩ := h2.ctor_inv
     exact ⟨_, _, h1, rfl, rfl⟩
 
-theorem Means.respects {A v w : Term} {P : Meaning} (h : Means A P) (hv : P v) (j : Join v w) : P w := h.good.1 v w hv j
-
 /-! ## The heap -/
 
 /-- As soon as one step is taken, `v` stands for some term of type `A`. -/
@@ -276,7 +269,6 @@ theorem claimStep_congr {H H' : Nat → World → Claim → Prop} {n : Nat} {W :
 theorem right_iff {n : Nat} {W : World} {claim : Claim} : Right n W claim ↔ ClaimStep Right n W claim := by
   rw [Right]
   exact claimStep_congr fun m hm W claim => ⟨fun ⟨_, h⟩ => h, fun h => ⟨hm, h⟩⟩
-
 
 /-- The stage means the real definition of what is right. -/
 def _root_.Typekernel.Stage.Genuine (s : Stage) : Prop := ∀ m, m ≤ s.steps → ∀ W claim, s.right m W claim ↔ Right m W claim

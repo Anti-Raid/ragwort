@@ -1,5 +1,5 @@
-import Typekernel.Declared
-import Typekernel.Consistent
+import Typekernel.Terms
+import Typekernel.Machine
 
 /-!
 # Equality that knows types: types that contain themselves
@@ -138,8 +138,6 @@ structure Contained (K : Leaves) (J : Rel) : Prop extends Closed K J where
 
 section
 variable {K K' : Leaves} {J J' : Rel}
-
-theorem Closed.none (h : Closed K J) {A B : Term} (hA : K.None A) (j : Join A B) : K.None B := fun P hP => hA P (h.leaf hP j.symm)
 
 /-! ### Evaluation -/
 

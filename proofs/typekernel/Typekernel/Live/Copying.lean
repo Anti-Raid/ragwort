@@ -3,7 +3,7 @@ import Typekernel.Live.Running
 /-!
 # Running programs with typed equality: copies of structs
 
-`table-copy` gives a struct whose mutable fields have cells of their own, with values of the same types. This is `Copying.lean` again.
+`table-copy` gives a struct whose mutable fields have cells of their own, with values of the same types.
 -/
 
 namespace Typekernel.Core.Live
@@ -14,7 +14,6 @@ variable [Decls]
 
 open Term Stage
 open Typekernel.Interp (IsTele)
-
 
 /-- `Copied W parts parts'`: the same parts, but with other cells for the mutable ones. In the world `W`, they have the same types. -/
 inductive Copied (W : World) : List Value → List Value → Prop where

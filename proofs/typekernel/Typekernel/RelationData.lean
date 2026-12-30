@@ -72,15 +72,6 @@ theorem CtorFacts.fields {d c : Nat} {D : Data} {C : Ctor} (facts : CtorFacts d 
   obtain ⟨hps, ht, same, _⟩ := fields_of_apply facts.closed facts.telescope hT'
   exact ⟨hps, ht, fun σ => (same σ).symm⟩
 
-theorem args_nth {as : Term} (h : IsArgs as) : ∀ n k, (as.dropArgs n).nthArg k = as.nthArg (n + k) := by
-  induction h with
-  | done => intro n k; cases n <;> cases k <;> rfl
-  | @arg π a rest _ ih =>
-    intro n k
-    cases n with
-    | zero => rw [Nat.zero_add]; rfl
-    | succ n => rw [show n + 1 + k = n + k + 1 by omega]; exact ih n k
-
 theorem append_nth {qs : Term} (h : IsArgs qs) (fs : Term) (k : Nat) : (append qs fs).nthArg (qs.argCount + k) = fs.nthArg k := by
   induction h with
   | done => show nthArg (0 + k) _ = _; rw [Nat.zero_add]; rfl
@@ -434,20 +425,19 @@ theorem ownParams_apply {ps T : Term} (h : Applies ps T) : ∀ σ : Nat → Term
     rfl
 
 /-- Equal values take the same arm, with equal fields. -/
-theorem DataFacts.arms {d : Nat} {D : Data} (facts : DataFacts d D) (frozen : D.frozen = true) {ps v arms B : Term} {σ τ : Nat → Term} {P PB : Meaning}
-    (hP : Means ((dataType d ps).subst σ) P) (hv : P (v.subst σ) (v.subst τ)) (hB : Means (B.subst σ) PB)
-    (hs : ∀ (i : Nat) (C : Ctor), D.ctors[i]? = some C → ∃ T arm s, ps.applyType C.ty = some T ∧ arms.nthCase i = some arm ∧
-        SameTele s ((armType .total T (some v) B (app (atom (.ctor d i C.cells)) ps)).subst σ) ((armType .total T (some v) B (app (atom (.ctor d i C.cells)) ps)).subst τ) ∧
-        ∀ R, Both ((armType .total T (some v) B (app (atom (.ctor d i C.cells)) ps)).subst σ) ((armType .total T (some v) B (app (atom (.ctor d i C.cells)) ps)).subst τ) R →
-          R (fun as => app (arm.subst σ) as) (fun as => app (arm.subst τ) as)) :
-    PB ((mat ps.argCount v arms).subst σ) ((mat ps.argCount v arms).subst τ) := by
+theorem DataFacts.arms {d : Nat} {D : Data} (facts : DataFacts d D) (frozen : D.frozen = true) {ps v w arms arms' B : Term} {σ : Nat → Term} {P PB : Meaning}
+    (hP : Means ((dataType d ps).subst σ) P) (hv : P (v.subst σ) w) (hB : Means (B.subst σ) PB)
+    (hs : ∀ (i : Nat) (C : Ctor), D.ctors[i]? = some C → ∃ T arm arm' R, ps.applyType C.ty = some T ∧ arms.nthCase i = some arm ∧
+        arms'.nthCase i = some arm' ∧ Calls ((armType .total T (some v) B (app (atom (.ctor d i C.cells)) ps)).subst σ) R ∧
+        R (fun as => app (arm.subst σ) as) (fun as => app arm' as)) :
+    PB ((mat ps.argCount v arms).subst σ) (mat ps.argCount w arms') := by
   -- The value has a constructor, and its arm shows that the parameters are a proper list.
   have args : ∃ C ∈ D.ctors, ∃ T, ps.applyType C.ty = some T := by
     obtain ⟨qs, hq, j⟩ := Means.data_args hP
     obtain ⟨_, _, _, _, mem⟩ := data_value facts.declared hq (hP.join j)
     obtain ⟨k, hk⟩ := hv
     obtain ⟨c, C, _, _, _, _, _, _, hC, _⟩ := (mem _ _ _).mp hk
-    obtain ⟨T, _, _, hT, _⟩ := hs c C hC
+    obtain ⟨T, _, _, _, hT, _⟩ := hs c C hC
     exact ⟨C, List.mem_of_getElem? hC, T, hT⟩
   obtain ⟨C0, hC0, T0, hT0⟩ := args
   obtain ⟨c0, hc0⟩ := List.getElem?_of_mem hC0
@@ -458,19 +448,18 @@ theorem DataFacts.arms {d : Nat} {D : Data} (facts : DataFacts d D) (frozen : D.
   obtain ⟨k, hk⟩ := hv
   obtain ⟨c, C, qs, qs', fs, gs, m, _, hC, h1, h2, h3, h4, ha, hb, hr⟩ := (mem _ _ _).mp hk
   rw [argCount_subst hps] at h3 h4
-  obtain ⟨T, arm, s, hT, harm, same, run⟩ := hs c C hC
+  obtain ⟨T, arm, arm', R', hT, harm, harm', ⟨_, hR'⟩, calls⟩ := hs c C hC
   have cf := facts.ctors c C hC
   obtain ⟨_, ht, fields⟩ := cf.fields hT
   have hR := hR c C hC
   rw [fields, mark_frozen (ht.subst σ) ((frozen_cells frozen hC).drop _)] at hR
-  obtain ⟨_, _, R', hR', _, both, _⟩ := same
   have hr' := (hR.exact (univ_good _))
   have hfs := fields_args (cells := []) ht (by rw [mark_nil]; exact hR) _ _ hr
   have hgs := fields_args (cells := []) ht (by rw [mark_nil]; exact hR) _ _ (hr'.1 hr)
   have left := (Join.node (g := .mat ps.argCount) ha (.refl (arms.subst σ))).trans
     (.one (.caseOf (n := ps.argCount) (append_isArgs h1 hfs) (nthCase_subst σ harm) (.refl _) (.refl _)))
-  have right := (Join.node (g := .mat ps.argCount) hb (.refl (arms.subst τ))).trans
-    (.one (.caseOf (n := ps.argCount) (append_isArgs h2 hgs) (nthCase_subst τ harm) (.refl _) (.refl _)))
+  have right := (Join.node (g := .mat ps.argCount) hb (.refl arms')).trans
+    (.one (.caseOf (n := ps.argCount) (append_isArgs h2 hgs) harm' (.refl _) (.refl _)))
   have e1 : (append qs fs).dropArgs ps.argCount = fs := by rw [← h3]; exact append_drop h1 fs
   have e2 : (append qs' gs).dropArgs ps.argCount = gs := by rw [← h4]; exact append_drop h2 gs
   rw [e1] at left
@@ -481,7 +470,6 @@ theorem DataFacts.arms {d : Nat} {D : Data} (facts : DataFacts d D) (frozen : D.
   have ends := cf.ends
   rw [count] at ends
   rw [subst_subst] at hR
-  have calls := run R' both
   have hR' : Calls _ R' := ⟨_, hR'⟩
   rw [armType_subst ht _ _ _ _ _ _ hps, subst_subst] at hR'
   have hw : P (v.subst σ) (app (atom (.ctor d c C.cells)) (append (ps.subst σ) fs)) :=

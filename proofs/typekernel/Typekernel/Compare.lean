@@ -1,4 +1,5 @@
-import Typekernel.Model
+import Typekernel.Terms
+import Typekernel.Machine
 
 /-!
 # How the kernel compares
@@ -85,8 +86,8 @@ def evalField (e : Term → Term) (i : Nat) (v : Term) : Term :=
     | _, _ => field i v
   | _ => field i v
 
-/-- Evaluates until the form of the result is known. If `deep` is false, it only unfolds definitions and enters functions. These steps keep the types
-of all arguments, which the second stage needs. -/
+/-- Evaluates until the form of the result is known. If `deep` is false, it only unfolds definitions, enters functions and `let`s, and takes a branch of
+an `if`. These steps keep the types of all arguments, which the second stage needs. -/
 def eval (deep : Bool) : Nat → Ctx → Term → Term
   | 0, _, t => t
   | n + 1, Γ, t =>
@@ -100,14 +101,12 @@ def eval (deep : Bool) : Nat → Ctx → Term → Term
       match enter .total f as with
       | some r => eval deep n Γ r
       | none => if deep then evalCall (eval deep n Γ) f as else app f as
-    | .node (.letIn π .total) v (.bind (.letVar ρ false) _ u) => if deep && π = ρ then eval deep n Γ (u.inst v) else t
+    | .node (.letIn π .total) v (.bind (.letVar ρ false) _ u) => if π = ρ then eval deep n Γ (u.inst v) else t
     | .node .ite v (.node .branches (.bind .branch P a) (.bind .branch Q b)) =>
-      if deep then
-        let v := eval deep n Γ v
-        match v.shape with
-        | some s => if s.truthy then eval deep n Γ (a.inst (proof (atom .refl))) else eval deep n Γ (b.inst (proof (atom .refl)))
-        | none => ite v P a Q b
-      else t
+      let w := eval true n Γ v
+      match w.shape with
+      | some s => if s.truthy then eval deep n Γ (a.inst (proof (atom .refl))) else eval deep n Γ (b.inst (proof (atom .refl)))
+      | none => if deep then ite w P a Q b else t
     | .node (.mat k) v arms => if deep then evalCase (eval deep n Γ) k (eval deep n Γ v) arms else t
     | .node (.field i) v (.atom .done) => if deep then evalField (eval deep n Γ) i (eval deep n Γ v) else t
     | .node .up _ v => if deep then eval deep n Γ v else t
@@ -156,7 +155,7 @@ def fieldAt (v : Term) : (k j : Nat) → Term → Option Term
 
 /-- The type that is written on a term. -/
 def written : Term → Option Term
-  | .node .up B _ | .node .down B (.node .evidence _ _) => some B
+  | .node .down B (.node .evidence _ _) => some B
   | _ => none
 
 /-- A statement whose proofs need no comparison. -/
@@ -170,6 +169,15 @@ def isMade : Term → Bool
 
 /-- The body of a program for these arguments, or the call. -/
 def callProgram (f as : Term) : Term := (enter .prog f as).getD (node (.app .prog) f as)
+
+/-- The first branch of an `if` that tests a function, as functions always count as true. The type of the function is written in the branch. -/
+def taken (n : Nat) (Γ : Ctx) : Term → Option Term
+  | .node .ite v (.node .branches (.bind .branch (.node .eq _ (.node .sides (.node (.app .total) (.atom (.prim .truthy)) (.node (.arg .erased) A (.node (.arg .many) w
+      (.atom .done)))) _)) t) (.bind .branch _ _)) =>
+    match (eval true n Γ A).ending with
+    | some (false, _) => if v = w then some (t.inst (proof (atom .refl))) else none
+    | _ => none
+  | _ => none
 
 /-- What `compare` can be asked. -/
 inductive Ask where
@@ -186,6 +194,15 @@ inductive Ask where
   | heads (Γ : Ctx) (a b : Term)
   /-- Are these arguments for a function of type `T` equal? The answer is the type of the call. -/
   | args (Γ : Ctx) (as bs T : Term)
+  /-- Are `a` and `b` equal at `A`, if both are an `if`, a `match` or a call of a recursive function that waits for a value? -/
+  | waiting (Γ : Ctx) (a b A : Term)
+  /-- Are the arms equal for the constructors `Cs`, of which the first has the number `i`? -/
+  | arms (Γ : Ctx) (d : Nat) (ps v arms arms' A : Term) (i : Nat) (Cs : List Ctor)
+  /-- Are these arguments equal, if their types are those of the parameters of the function `t`? -/
+  | params (Γ : Ctx) (as bs t : Term)
+  /-- Are the programs `a` and `b`, whose results have the type `A`, the same step by step? Without a type, it only goes by their forms. -/
+  | progs (Γ : Ctx) (a b : Term) (A : Option Term)
+  | progArgs (Γ : Ctx) (as bs T : Term)
 
 /-- The answer is nothing if no equality was found. For a question without a type as its answer, it is `done`. -/
 def compare (M : Module) : Nat → Ask → Option Term
@@ -198,12 +215,12 @@ def compare (M : Module) : Nat → Ask → Option Term
       let A' := eval true n Γ A
       when (quick n Γ a b || isStatement A' ||
         match A' with
-        | .atom (.sort _) => holds (.types Γ a b)
+        | .atom (.sort _) => holds (.types Γ a b) || holds (.waiting Γ (eval false n Γ a) (eval false n Γ b) A')
         | _ =>
           if A'.ending.isSome then holds (.calls Γ a b done A')
           -- First with the names of functions, and then with their definitions.
           else holds (.heads Γ a b) || (let a' := eval false n Γ a; let b' := eval false n Γ b
-              (decide (a' ≠ a) || decide (b' ≠ b)) && holds (.heads Γ a' b')) ||
+              ((decide (a' ≠ a) || decide (b' ≠ b)) && holds (.heads Γ a' b')) || holds (.waiting Γ a' b' A')) ||
             match A' with
             | .node (.app .total) (.atom (.data d)) ps =>
               match M.data d with
@@ -217,7 +234,8 @@ def compare (M : Module) : Nat → Ask → Option Term
     | .calls Γ a b as T =>
       match T with
       | .bind (.pi π) A T => compare M n (.calls (plain π A :: Γ) (a.shift 1) (b.shift 1) (snoc π (var 0) (as.shift 1)) T)
-      | .node (.ret .prog) _ _ => when (quick n Γ (callProgram a as) (callProgram b as))
+      | .node (.ret .prog) B _ => when (quick n Γ (callProgram a as) (callProgram b as) ||
+          holds (.progs Γ (callProgram (eval false n Γ a) as) (callProgram (eval false n Γ b) as) (some B)))
       | .node (.ret .total) B _ | .node .all B _ => compare M n (.same Γ (app a as) (app b as) B)
       | _ => none
     | .fields Γ a b i T =>
@@ -266,12 +284,73 @@ def compare (M : Module) : Nat → Ask → Option Term
               | none => none
             | _ => none
         else none
+      | .node .up A v, .node .up B w =>
+        if quick n Γ A B && (quick n Γ v w || holds (.heads Γ (eval false n Γ v) (eval false n Γ w))) then some A else none
       | a, b => (written a).bind fun A => (written b).bind fun B => if quick n Γ a b && quick n Γ A B then some A else none
     | .args Γ as bs T =>
       match as, bs, T with
       | .node (.arg π) a as, .node (.arg ρ) b bs, .bind (.pi μ) A T =>
         if decide (π = μ) && decide (ρ = μ) && holds (.same Γ a b A) then compare M n (.args Γ as bs (T.inst a)) else none
       | .atom .done, .atom .done, .node (.ret .total) B _ | .atom .done, .atom .done, .node .all B _ => some B
+      | _, _, _ => none
+    | .waiting Γ a b A =>
+      if (taken n Γ a).isSome || (taken n Γ b).isSome then compare M n (.same Γ ((taken n Γ a).getD a) ((taken n Γ b).getD b) A)
+      else match a, b with
+      | .node .ite _ (.node .branches (.bind .branch P t) (.bind .branch Q u)), .node .ite _ (.node .branches (.bind .branch P' t') (.bind .branch Q' u')) =>
+        -- `P` and `Q` say what the tests give. If they are the same on both sides, then so is the result of the tests.
+        when (holds (.types Γ P P') && holds (.types Γ Q Q') && holds (.same (plain .erased P :: Γ) t t' (A.shift 1)) &&
+          holds (.same (plain .erased Q :: Γ) u u' (A.shift 1)))
+      | .node (.mat k) v arms, .node (.mat k') v' arms' =>
+        (compare M n (.heads Γ (eval false n Γ v) (eval false n Γ v'))).bind fun S =>
+          match eval true n Γ S with
+          | .node (.app .total) (.atom (.data d)) ps =>
+            match M.data d with
+            | some D => when (decide (k = ps.argCount) && decide (k' = ps.argCount) && D.frozen && holds (.arms Γ d ps v arms arms' A 0 D.ctors))
+            | none => none
+          | _ => none
+      | .node (.app .total) (.node (.fix k) F (.atom .done)) as, .node (.app .total) (.node (.fix k') G (.atom .done)) bs =>
+        match eval false n Γ F with
+        | .bind (.lam π) A t => when (decide (k = k') && decide (F = G) && holds (.params Γ as bs (lam π A t)))
+        | _ => none
+      | _, _ => none
+    | .arms Γ d ps v arms arms' A i Cs =>
+      match Cs with
+      | [] => some done
+      | C :: Cs =>
+        match ps.applyType C.ty, arms.nthCase i, arms'.nthCase i with
+        | some T, some arm, some arm' =>
+          when (holds (.same Γ arm arm' (armType .total T (some v) A (app (atom (.ctor d i C.cells)) ps))) && holds (.arms Γ d ps v arms arms' A (i + 1) Cs))
+        | _, _, _ => none
+    | .params Γ as bs t =>
+      match as, bs, t with
+      | .node (.arg π) a as, .node (.arg ρ) b bs, .bind (.lam μ) A t =>
+        when (decide (π = μ) && decide (ρ = μ) && holds (.same Γ a b A) && holds (.params Γ as bs (t.inst a)))
+      | .atom .done, .atom .done, _ => some done
+      | _, _, _ => none
+    | .progs Γ a b A =>
+      when (quick n Γ a b || match a, b with
+        | .node (.app .prog) f as, .node (.app .prog) g bs =>
+          match compare M n (.heads Γ (eval false n Γ f) (eval false n Γ g)) with
+          | some T => holds (.progArgs Γ as bs (eval true n Γ T))
+          | none => holds (.progs Γ f g none) && holds (.progs Γ as bs none)
+        | .node (.letIn π ε) v (.bind (.letVar ρ late) B t), .node (.letIn π' ε') v' (.bind (.letVar ρ' late') B' t') =>
+          decide (π = π') && decide (ε = ε') && decide (ρ = ρ') && decide (late = late') && holds (.types Γ B B') && holds (.progs Γ v v' (some B)) &&
+            holds (.progs (⟨π, B, none, late, false⟩ :: Γ) t t' (A.map (·.shift 1)))
+        | .node .ite v (.node .branches (.bind .branch P t) (.bind .branch Q u)), .node .ite v' (.node .branches (.bind .branch _ t') (.bind .branch _ u')) =>
+          holds (.progs Γ v v' none) && holds (.progs (plain .erased P :: Γ) t t' (A.map (·.shift 1))) && holds (.progs (plain .erased Q :: Γ) u u' (A.map (·.shift 1)))
+        | a, b =>
+          (match A with
+          | some A => holds (.same Γ a b A)
+          | none => holds (.heads Γ (eval false n Γ a) (eval false n Γ b))) ||
+            match a, b with
+            | .node g a b, .node h a' b' => decide (g = h) && holds (.progs Γ a a' none) && holds (.progs Γ b b' none)
+            | .bind g A t, .bind h A' t' => decide (g = h) && holds (.progs Γ A A' none) && holds (.progs (plain .erased A :: Γ) t t' none)
+            | _, _ => false)
+    | .progArgs Γ as bs T =>
+      match as, bs, T with
+      | .node (.arg π) a as, .node (.arg ρ) b bs, .bind (.pi μ) A T =>
+        when (decide (π = μ) && decide (ρ = μ) && holds (.progs Γ a b (some A)) && holds (.progArgs Γ as bs (T.inst a)))
+      | .atom .done, .atom .done, _ => some done
       | _, _, _ => none
 
 /-- Whether `a` and `b` are found equal at the type `A`, with the limit `n`. -/

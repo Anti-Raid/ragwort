@@ -16,13 +16,6 @@ variable [Decls]
 open Term
 open Typekernel.Interp (IsTele)
 
-theorem _root_.Typekernel.Join.subst {a b : Term} (σ : Nat → Term) : Join a b → Join (a.subst σ) (b.subst σ) := by
-  have go {a b : Term} (h : Steps a b) : Steps (a.subst σ) (b.subst σ) := by
-    induction h with
-    | refl => exact .refl _
-    | head step _ ih => exact .head (step.subst fun _ => .refl _) ih
-  exact fun ⟨_, h1, h2⟩ => ⟨_, go h1, go h2⟩
-
 /-! ## Equal values for the variables -/
 
 /-- `σ` and `τ` give equal values to each variable. A variable with a known value has that value. -/
@@ -179,8 +172,6 @@ theorem Calls.pi_intro {π : Count} {A T : Term} {R : CallRel} (h : Calls (Term.
   obtain ⟨P, hP, _, intro_, _⟩ := h.pi
   exact intro_ _ _ fun a b R' hab hR' => hk P hP a b hab R' hR'
 
-theorem alike_lit (l : Lit) : Alike (lit l) (lit l) := ⟨_, _, _, .refl _, .refl _, rfl, rfl⟩
-
 theorem lit_rel (l : Lit) : ∃ P, Means l.ty P ∧ P (lit l) (lit l) := by
   cases l with
   | other kind n => exact ⟨_, .base _, flat_iff.mpr ⟨.other kind n, by simp [Base.holds], .refl _, .refl _⟩⟩
@@ -215,8 +206,6 @@ theorem baseRel_alike {t : Base} {a b : Term} (h : baseRel t a b) : Alike a b :=
 theorem addresses_alike {a b : Term} : Addresses a b → Alike a b := fun ⟨_, h, h'⟩ => ⟨_, _, _, h, h', rfl, rfl⟩
 
 /-! ## Primitives -/
-
-theorem same_shift (A B a b : Term) : (A.shift 1).inst a = A ∧ (B.shift 1).inst b = B := ⟨shift_inst A a, shift_inst B b⟩
 
 /-- The type of a primitive is a type. -/
 theorem prim_tele (f : Prim) : ∃ s, s.proofs = false ∧ SameTele s f.ty f.ty := by

@@ -21,14 +21,6 @@ open Typekernel.Interp (IsTele)
 section
 variable {M : Module} {Γ : Ctx} {A B T : Term}
 
-theorem Tracked.tele_ending (h : Tracked M (.tele Γ T)) : ∃ e, T.ending = some e := by
-  generalize hj : Seen.tele Γ T = j at h
-  induction h generalizing Γ T with
-  | pi _ _ _ ih => cases hj; obtain ⟨⟨b, n⟩, h⟩ := ih rfl; exact ⟨_, ending_pi h⟩
-  | ret => cases hj; exact ⟨_, rfl⟩
-  | all => cases hj; exact ⟨_, rfl⟩
-  | _ => cases hj
-
 /-- What is known about the parts of a type. -/
 def Parts (M : Module) (Γ : Ctx) : Term → Prop
   | .node .nullable A _ | .node .boxOf A _ => Tracked M (.type Γ A)
@@ -42,7 +34,7 @@ theorem Tracked.parts (h : Tracked M (.term Γ T A)) : Parts M Γ T := by
   generalize hj : Seen.term Γ T A = j at h
   induction h generalizing A with
   | conv _ _ ih => cases hj; exact ih rfl
-  | var | atom | app | field => cases hj; exact trivial
+  | var | atom | app | field | up | letIn | ite | mat | fix => cases hj; exact trivial
   | fn h => cases hj; cases h <;> exact trivial
   | written h => cases hj; unfold Core.written at h; split at h <;> first | exact trivial | cases h
   | other h =>
@@ -69,7 +61,7 @@ theorem Tracked.tele_of (h : Tracked M (.term Γ T A)) {e : Bool × Nat} (he : T
   | function h => cases hj; exact h
   | fn h => cases hj; rcases form with ⟨_, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, _, rfl⟩ <;> cases h
   | written h | other h => cases hj; rcases form with ⟨_, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ | ⟨_, _, rfl⟩ <;> cases h
-  | var | atom | app | field | nullable | boxOf | resumption | effect | eq | such => cases hj; rcases form with ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, h⟩ <;> cases h
+  | var | atom | app | field | up | letIn | ite | mat | fix | nullable | boxOf | resumption | effect | eq | such => cases hj; rcases form with ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, h⟩ <;> cases h
   | _ => cases hj
 
 theorem Tracked.type_inv (h : Tracked M (.type Γ A)) : ∃ s, Tracked M (.term Γ A (Term.sort s)) := by cases h; exact ⟨_, ‹_›⟩
@@ -83,8 +75,6 @@ theorem TwinsIn.of_sort {s : Level} (h : EqualIn Γ A B (Term.sort s)) : TwinsIn
 
 theorem TwinsIn.equal {A' B' : Term} (h : TwinsIn Γ A B) (a : Equal Γ A A') (b : Equal Γ B B') : TwinsIn Γ A' B' :=
   let ⟨l, h⟩ := h; ⟨l, fun σ τ f => (h σ τ f).join (a.join f.fits.fills) (b.join f.fits.fills')⟩
-
-theorem Tracked.twins (h : Tracked M (.type Γ A)) : TwinsIn Γ A A := let ⟨_, h⟩ := h.type_inv; .of_sort h.equal
 
 /-- Twins that are both types of a sort are equal types of that sort. -/
 theorem TwinsIn.at_sort {s : Level} (h : TwinsIn Γ A B) (hA : EqualIn Γ A A (Term.sort s)) (hB : EqualIn Γ B B (Term.sort s)) : EqualIn Γ A B (Term.sort s) := by
@@ -298,6 +288,14 @@ theorem FieldsIn.at {w : Term} : ∀ {k i : Nat} {T T' A A' : Term}, FieldsIn Γ
     have := ih (h.rest h.first.1.left h.first.1) h1 h2
     rwa [show i + 1 + k = i + (k + 1) by omega] at this
 
+theorem same_data_name {d e : Nat} {ps qs : Term} (h : Same (dataType d ps) (dataType e qs)) : d = e := by
+  obtain ⟨l, h⟩ := h
+  obtain ⟨_, k, V, V', j, j', i⟩ := h.look
+  have kinds := i.kinds (univ_good _)
+  cases (HasKind.data _ _).join kinds.1 j
+  cases (HasKind.data _ _).join kinds.2 j'
+  rfl
+
 /-- Two data types that are the same come from one declaration, with as many arguments. -/
 theorem same_data_args {d e : Nat} {ps qs : Term} (hp : IsArgs ps) (hq : IsArgs qs) (h : Same (dataType d ps) (dataType e qs)) : d = e ∧ qs.argCount = ps.argCount := by
   obtain ⟨l, h⟩ := h
@@ -361,6 +359,164 @@ theorem family_twin {l : Nat} {Q F F' : Term} {P PQ : Meaning} (h : Means (pi .m
   have h := elim _ _ (flat_iff.mp hF).2 a b R' hab hR'
   obtain ⟨S, hS, rfl⟩ := Calls.retTotal (B := type0) hR'
   exact (SameType.of hS h).choose_spec.2.2.2
+
+/-! ## Terms that wait for a value -/
+
+/-- Both sides of an `if` take the same branch. -/
+theorem ite_related {σ τ : Nat → Term} {b P Q t u b' P' Q' t' u' B : Term} (h : Alike (b.subst σ) (b'.subst τ))
+    (ht : ∀ v w s, Steps (b.subst σ) v → Steps (b'.subst τ) w → v.shape = some s → w.shape = some s → s.truthy = true →
+      Related (cons (proof (atom .refl)) σ) (cons (proof (atom .refl)) τ) t t' (B.shift 1))
+    (hu : ∀ v w s, Steps (b.subst σ) v → Steps (b'.subst τ) w → v.shape = some s → w.shape = some s → s.truthy = false →
+      Related (cons (proof (atom .refl)) σ) (cons (proof (atom .refl)) τ) u u' (B.shift 1)) : Related σ τ (ite b P t Q u) (ite b' P' t' Q' u') B := by
+  obtain ⟨v, w, s, h1, h2, h3, h4⟩ := h
+  have start {b P Q t u : Term} {σ : Nat → Term} {v : Term} (h : Steps (b.subst σ) v) := Join.node (g := .ite) ⟨_, h, .refl _⟩
+    (.refl ((node .branches (bind .branch P t) (bind .branch Q u)).subst σ))
+  cases hs : s.truthy with
+  | true =>
+    obtain ⟨P', h5, h6, h⟩ := ht v w s h1 h2 h3 h4 hs
+    rw [shift_cons, shift_zero] at h5 h6
+    refine ⟨P', h5, h6, h5.good.join h ?_ ?_⟩
+    · rw [← subst_cons]; exact ((start h1).trans (.one (.iteTrue h3 hs (.refl _)))).symm
+    · rw [← subst_cons]; exact ((start h2).trans (.one (.iteTrue h4 hs (.refl _)))).symm
+  | false =>
+    obtain ⟨P', h5, h6, h⟩ := hu v w s h1 h2 h3 h4 hs
+    rw [shift_cons, shift_zero] at h5 h6
+    refine ⟨P', h5, h6, h5.good.join h ?_ ?_⟩
+    · rw [← subst_cons]; exact ((start h1).trans (.one (.iteFalse h3 hs (.refl _)))).symm
+    · rw [← subst_cons]; exact ((start h2).trans (.one (.iteFalse h4 hs (.refl _)))).symm
+
+/-- Two `if`s are equal if their tests have the same results and their branches are equal. -/
+theorem ite_equal {Γ : Ctx} {v P t Q u v' P' t' Q' u' B : Term} (h : Decides Γ v P Q) (h' : Decides Γ v' P' Q') (sP : SameIn Γ P P') (sQ : SameIn Γ Q Q')
+    (ht : EqualIn (plain .erased P :: Γ) t t' (B.shift 1)) (hu : EqualIn (plain .erased Q :: Γ) u u' (B.shift 1)) : EqualIn Γ (ite v P t Q u) (ite v' P' t' Q' u') B := by
+  intro σ τ f
+  obtain ⟨w, _, s, h1, _, h2, _, p, q⟩ := h σ τ f
+  obtain ⟨w', _, s', h1', _, h2', _, p', q'⟩ := h' τ τ f.right
+  -- What holds for the first test holds for the second one, since the statements mean the same.
+  have carry {P P' : Term} (sP : SameIn Γ P P') (h : Holds (P.subst σ)) : Holds (P'.subst τ) := by
+    obtain ⟨R, r1, r2⟩ := h
+    obtain ⟨R', r3, r4⟩ := (sP σ τ f).means
+    cases r1.unique r3
+    exact ⟨R, r4, r2⟩
+  have enter {P : Term} (s : SameIn Γ P P) (h : Holds (P.subst σ)) : Suits (plain .erased P :: Γ) (Typekernel.cons shown σ) (Typekernel.cons shown τ) := by
+    obtain ⟨R, r1, r2⟩ := h
+    obtain ⟨R', r3, r4⟩ := (s σ τ f).means
+    cases r1.unique r3
+    exact f.cons r1 r4 (s σ τ f) r2
+  have truth {x y : Term} {r r' : Shape} (hx : Steps (v.subst σ) x) (hr : x.shape = some r) (hy : Steps (v'.subst τ) y) (hr' : y.shape = some r') :
+      r = s ∧ r' = s' := ⟨shape_unique hx h1 hr h2, shape_unique hy h1' hr' h2'⟩
+  have start {b P Q t u : Term} {σ : Nat → Term} {v : Term} (h : Steps (b.subst σ) v) := Join.node (g := .ite) ⟨_, h, .refl _⟩
+    (.refl ((node .branches (bind .branch P t) (bind .branch Q u)).subst σ))
+  cases hs : s.truthy with
+  | true =>
+    have hP := p.mp hs
+    obtain ⟨R, h5, h6, h⟩ := ht _ _ (enter sP.left hP)
+    rw [shift_cons, shift_zero] at h5 h6
+    refine ⟨R, h5, h6, h5.good.join h ?_ ?_⟩
+    · rw [← subst_cons]; exact ((start h1).trans (.one (.iteTrue h2 hs (.refl _)))).symm
+    · rw [← subst_cons]; exact ((start h1').trans (.one (.iteTrue h2' (p'.mpr (carry sP hP)) (.refl _)))).symm
+  | false =>
+    have hQ := q.mp hs
+    obtain ⟨R, h5, h6, h⟩ := hu _ _ (enter sQ.left hQ)
+    rw [shift_cons, shift_zero] at h5 h6
+    refine ⟨R, h5, h6, h5.good.join h ?_ ?_⟩
+    · rw [← subst_cons]; exact ((start h1).trans (.one (.iteFalse h2 hs (.refl _)))).symm
+    · rw [← subst_cons]; exact ((start h1').trans (.one (.iteFalse h2' (q'.mpr (carry sQ hQ)) (.refl _)))).symm
+
+section
+variable {d n : Nat} {k : Atom}
+
+theorem arm_ending {i : Nat} {T : Term} (h : EndsIn d n i T) : ∀ (ρ : Nat → Term) (w B made : Term), (armType .total (T.subst ρ) (some w) B made).ending = some (false, T.pis + 1) := by
+  induction h with
+  | done => exact fun _ _ _ _ => rfl
+  | pi _ ih => exact fun ρ w B made => ending_pi (ih _ _ _ _)
+
+/-- The types of two arms are the same, if they are about equal values. `l`, `l'` and `m` are the levels of the fields, the data type and the result. -/
+theorem arm_types {l l' m : Nat} {i : Nat} {T : Term} (h : EndsIn d n i T) : ∃ s : Level, s.proofs = false ∧
+    ∀ {ρ ρ' : Nat → Term} {R P PB : Meaning} {w w' B B' as as' : Term}, IsArgs as → IsArgs as' → At l (T.subst ρ) (.fields R) →
+    TwinAt l (.fields (T.subst ρ) (T.subst ρ')) → At m B (.type PB) → At m B' (.type PB) → TwinAt m (.type B B') →
+    At l' (dataType d ((ownParams n i).subst ρ)) (.type P) → At l' (dataType d ((ownParams n i).subst ρ')) (.type P) → P w w' →
+    (∀ fs gs, R fs gs → P (app (atom k) (append as fs)) (app (atom k) (append as' gs))) →
+    SameTele s (armType .total (T.subst ρ) (some w) B (app (atom k) as)) (armType .total (T.subst ρ') (some w') B' (app (atom k) as')) := by
+  induction h with
+  | @done i ε =>
+    refine ⟨(Level.type m).above l', above_proofs _ _, fun {ρ ρ' R P PB w w' B B' as as'} hs hs' hR _ hB hB' tB hP hP' hw made => ?_⟩
+    have made := made done done (by rw [Interp.fieldsEnd_inv (ε := ε) (B := (dataType d (ownParams n i)).subst ρ) hR]; exact flat_iff.mpr ⟨rfl, rfl⟩)
+    rw [append_done hs, append_done hs'] at made
+    have good := hP.good (univ_good _)
+    have same : P w' (app (atom k) as') = P w (app (atom k) as) :=
+      propext ⟨fun h => good.2.1 _ _ _ hw (good.2.1 _ _ _ h (good.1 _ _ made)), fun h => good.2.1 _ _ _ (good.1 _ _ hw) (good.2.1 _ _ _ h made)⟩
+    have left : At l' (eq (dataType d ((ownParams n i).subst ρ)) w (app (atom k) as)) (.type (flat fun _ _ => P w (app (atom k) as))) := .eq _ _ hP
+    have right : At l' (eq (dataType d ((ownParams n i).subst ρ')) w' (app (atom k) as')) (.type (flat fun _ _ => P w' (app (atom k) as'))) := .eq _ _ hP'
+    rw [same] at right
+    refine samePi left right ⟨0, rfl, rfl⟩ (.silent left right (.eq _ _) (.eq _ _)) fun a b _ => ?_
+    have := sameRet .total hB hB' tB
+    show SameTele _ (ret .total ((B.shift 1).inst a)) (ret .total ((B'.shift 1).inst b))
+    rw [shift_inst, shift_inst]
+    exact this
+  | @pi i π A T ht ih =>
+    obtain ⟨s, hs0, ih⟩ := ih
+    refine ⟨s.above l, by rw [above_proofs, hs0], fun {ρ ρ' R P PB w w' B B' as as'} hs hs' hR twin hB hB' tB hP hP' hw made => ?_⟩
+    obtain ⟨PA, F, hPA, exist, _, _, hT, rfl⟩ := Interp.fieldsPi_inv (A := A.subst ρ) hR
+    obtain ⟨tA, tT⟩ := fields_pi (A := A.subst ρ) (A' := A.subst ρ') twin
+    obtain ⟨Q, q1, q2⟩ := tA.means
+    cases At.same_meaning hPA q1
+    refine samePi hPA q2 ⟨_, by rw [hs0]; exact arm_ending ht _ _ _ _, by rw [hs0]; exact arm_ending ht _ _ _ _⟩ tA fun a b hab => ?_
+    have ha := (hPA.good (univ_good _)).left hab
+    have tT := tT _ a b ⟨l, hPA⟩ hab
+    obtain ⟨Ra, hRa⟩ := exist a ha
+    have hRa' := hT a Ra ha hRa
+    rw [subst_cons] at hRa' tT
+    rw [subst_cons] at tT
+    have goal := ih (B := B) (B' := B') (w := w) (w' := w') (hs.snoc π a) (hs'.snoc π b) hRa' tT hB hB' tB
+      (by rw [ownParams_shift]; exact hP) (by rw [ownParams_shift]; exact hP') hw
+      fun fs gs h => by rw [append_snoc hs, append_snoc hs']; exact made _ _ (consRel_iff.mpr ⟨a, b, fs, gs, Ra, rfl, rfl, hab, hRa, h⟩)
+    rw [← armType_inst ht.telescope .total (some w) B as k π ρ a hs, ← armType_inst ht.telescope .total (some w') B' as' k π ρ' b hs'] at goal
+    exact goal
+
+end
+
+/-- The arms for one constructor have the same type in two `match`es on equal values. -/
+theorem DataFacts.arms_same {Γ : Ctx} {d c : Nat} {D : Data} {C : Ctor} (facts : DataFacts d D) (hC : D.ctors[c]? = some C) (frozen : D.frozen = true)
+    {ps ps' T T' v w B B' : Term} (hT : ps.applyType C.ty = some T) (hT' : ps'.applyType C.ty = some T') (hv : EqualIn Γ v w (dataType d ps))
+    (s : SameIn Γ (dataType d ps) (dataType d ps')) (sB : SameIn Γ B B') : SameIn Γ (armFor d c C T v B ps) (armFor d c C T' w B' ps') := by
+  intro σ τ f
+  have cf := facts.ctors c C hC
+  obtain ⟨hps, ht, fields⟩ := cf.fields hT
+  obtain ⟨hps', ht', fields'⟩ := cf.fields hT'
+  have cells (n : Nat) : Frozen (C.cells.drop n) := (frozen_cells frozen hC).drop _
+  obtain ⟨P, hP, _, hvw⟩ := hv σ τ f
+  obtain ⟨l1, R, count, hR, mem⟩ := data_value facts.declared (hps.subst σ) hP
+  have hR := hR c C hC
+  obtain ⟨l2, twin⟩ := s σ τ f
+  obtain ⟨Q, q1, q2⟩ := twin.means
+  cases hP.unique ⟨l2, q1⟩
+  have twins := twin_fields facts.declared (hps.subst σ) (hps'.subst τ) twin hC
+  rw [fields, mark_frozen (ht.subst σ) (cells _)] at hR twins
+  rw [fields', mark_frozen (ht'.subst τ) (cells _)] at twins
+  obtain ⟨_, count'⟩ := same_data_args (hps.subst σ) (hps'.subst τ) (s σ τ f)
+  rw [argCount_subst hps, argCount_subst hps'] at count'
+  rw [argCount_subst hps] at count
+  obtain ⟨m, tB⟩ := sB σ τ f
+  obtain ⟨PB, b1, b2⟩ := tB.means
+  obtain ⟨happ, rfl⟩ := applyType_eq (τ := var) cf.telescope (by rw [cf.closed.subst_eq]; exact hT)
+  obtain ⟨happ', rfl⟩ := applyType_eq (τ := var) cf.telescope (by rw [cf.closed.subst_eq]; exact hT')
+  have ends := cf.ends
+  rw [count] at ends
+  have own {ps : Term} (happ : Applies ps C.ty) (σ : Nat → Term) := congrArg (·.subst σ) (ownParams_apply happ var)
+  simp only [subst_subst] at own
+  rw [count'] at twins ⊢
+  rw [subst_subst] at hR
+  rw [subst_subst, subst_subst] at twins
+  obtain ⟨s, _, h⟩ := arm_types (k := .ctor d c C.cells) (l := max l1 l2) (l' := l2) (m := m) ends
+  have goal := h (w := v.subst σ) (w' := w.subst τ) (hps.subst σ) (hps'.subst τ) (At.mono (Nat.le_max_left _ _) hR) (twins.mono (Nat.le_max_right _ _)) b1 b2 tB
+    (by rw [own happ]; exact q1) (by rw [← count', own happ']; exact q2) hvw
+    fun fs gs h => by
+      obtain ⟨m, h⟩ := h
+      exact ⟨m + 1, (mem _ _ _).mpr ⟨c, C, _, _, fs, gs, m, rfl, hC, hps.subst σ, hps'.subst τ, rfl, by rw [argCount_subst hps, argCount_subst hps', count'], .refl _, .refl _, h⟩⟩
+  unfold armFor
+  rw [armType_subst (cf.telescope.peel _ |>.subst _) _ _ _ _ _ _ hps, armType_subst (cf.telescope.peel _ |>.subst _) _ _ _ _ _ _ hps', subst_subst, subst_subst]
+  exact goal.same
+
 
 /-! ## Statements -/
 

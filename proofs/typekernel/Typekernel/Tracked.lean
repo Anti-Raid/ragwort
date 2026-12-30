@@ -21,7 +21,6 @@ open Typekernel.Interp (IsTele)
 section
 variable {Γ : Ctx} {σ τ ρ : Nat → Term}
 
-theorem Suits.trans (h : Suits Γ σ τ) (h' : Suits Γ τ ρ) : Suits Γ σ ρ := ⟨h.fits.trans h'.fits, fun i e hi => (h.same i e hi).trans (h'.same i e hi)⟩
 theorem Suits.right (h : Suits Γ σ τ) : Suits Γ τ τ := h.symm.left
 
 /-- The variables outside the innermost one. -/
@@ -91,7 +90,6 @@ theorem EqualIn.left (h : EqualIn Γ a b A) : EqualIn Γ a a A := h.trans h.symm
 theorem EqualIn.equal (h : EqualIn Γ a b A) (e : Equal Γ b c) : EqualIn Γ a c A := fun σ τ f => (h σ τ f).join (.refl _) (e.join f.fits.fills')
 theorem EqualIn.equalLeft (h : EqualIn Γ a b A) (e : Equal Γ a c) : EqualIn Γ c b A := (h.symm.equal e).symm
 
-theorem EqualIn.sameSort {s : Level} (h : EqualIn Γ A B (Term.sort s)) : SameIn Γ A B := fun σ τ f => (h σ τ f).sort.same
 end
 
 /-! ## Terms whose calls are typed -/
@@ -103,7 +101,7 @@ def closedForm : Term → Bool
     | .refl => true
     | _ => false
   | .node g _ _ => match g with
-    | .app .total | .field _ | .body _ | .up | .down | .nullable | .boxOf | .resumption | .effect | .eq | .all | .ret _ => false
+    | .app .total | .field _ | .letIn _ .total | .ite | .mat _ | .fix _ | .body _ | .up | .down | .nullable | .boxOf | .resumption | .effect | .eq | .all | .ret _ => false
     | _ => true
   | .bind g _ _ => match g with
     | .lam _ | .pi _ | .such => false
@@ -124,6 +122,22 @@ inductive Seen where
   | type (Γ : Ctx) (A : Term)
   | tele (Γ : Ctx) (T : Term)
 
+/-- The proof that an equation holds which can be seen by evaluation. -/
+abbrev shown : Term := proof (atom .refl)
+
+/-- The statement `P` is true. -/
+def Holds (P : Term) : Prop := ∃ R, Means P R ∧ R shown shown
+
+/-- The test `v` has a result. If it counts as true then `P` holds, and otherwise `Q`. -/
+def Decides (Γ : Ctx) (v P Q : Term) : Prop := ∀ σ τ, Suits Γ σ τ → ∃ w w' s, Steps (v.subst σ) w ∧ Steps (v.subst τ) w' ∧ w.shape = some s ∧
+  w'.shape = some s ∧ (s.truthy = true ↔ Holds (P.subst σ)) ∧ (s.truthy = false ↔ Holds (Q.subst σ))
+
+/-- Terms that are equal at `A` are equal at `B`. -/
+def Wider (Γ : Ctx) (A B : Term) : Prop := ∀ σ τ, Suits Γ σ τ → ∀ P Q, Means (A.subst σ) P → Means (B.subst σ) Q → ∀ x y, P x y → Q x y
+
+/-- The type of the arm for the constructor `C`, which has the number `i`, in a `match` on `v`. `T` is the type of `C` after the parameters `ps`. -/
+abbrev armFor (d i : Nat) (C : Ctor) (T v B ps : Term) : Term := armType .total T (some v) B (app (atom (.ctor d i C.cells)) ps)
+
 inductive Tracked (M : Module) : Seen → Prop where
   | conv {Γ t A B} : Tracked M (.term Γ t A) → SameIn Γ A B → Tracked M (.term Γ t B)
   | var {Γ i} {e : Entry} : Γ[i]? = some e → e.late = false → Tracked M (.term Γ (var i) (e.ty.shift (i + 1)))
@@ -134,6 +148,19 @@ inductive Tracked (M : Module) : Seen → Prop where
   | field {Γ v d ps T A i} {D : Data} {C : Ctor} : Tracked M (.term Γ v (dataType d ps)) → M.data d = some D → D.ctors = [C] → (∀ σ, C.ty.subst σ = C.ty) →
       ps.applyType C.ty = some T → ps.argCount ≤ i → fieldAt v (i - ps.argCount) ps.argCount T = some A → EqualIn Γ (field i v) (field i v) A → SameIn Γ A A →
       Tracked M (.term Γ (Term.field i v) A)
+  | up {Γ v A B} : Tracked M (.term Γ v A) → Wider Γ A B → SameIn Γ B B → Tracked M (.term Γ (Term.up B v) B)
+  | letIn {Γ π A v u B} : Tracked M (.term Γ (u.inst v) B) → Tracked M (.term Γ (Term.letIn π A v u) B)
+  | ite {Γ v P t Q u B} : Tracked M (.type Γ P) → Tracked M (.type Γ Q) → Decides Γ v P Q → Tracked M (.term (plain .erased P :: Γ) t (B.shift 1)) →
+      Tracked M (.term (plain .erased Q :: Γ) u (B.shift 1)) → EqualIn Γ (Term.ite v P t Q u) (Term.ite v P t Q u) B → SameIn Γ B B →
+      Tracked M (.term Γ (Term.ite v P t Q u) B)
+  | mat {Γ k v d ps arms B} {D : Data} : Tracked M (.term Γ v (dataType d ps)) → M.data d = some D → D.frozen = true →
+      (∀ (i : Nat) (C : Ctor), D.ctors[i]? = some C → ∃ T arm, (∀ σ, C.ty.subst σ = C.ty) ∧ ps.applyType C.ty = some T ∧ Telescope T ∧ IsArgs ps ∧
+        k = ps.argCount ∧ arms.nthCase i = some arm) →
+      (∀ (i : Nat) (C : Ctor) (T arm : Term), D.ctors[i]? = some C → ps.applyType C.ty = some T → arms.nthCase i = some arm → Tracked M (.term Γ arm (armFor d i C T v B ps))) →
+      EqualIn Γ (Term.mat k v arms) (Term.mat k v arms) B → SameIn Γ B B → Tracked M (.term Γ (Term.mat k v arms) B)
+  /-- `S` is the type of the function as its body sees it. -/
+  | fix {Γ F T S} : Tracked M (.term Γ F (addLast .many S T)) → TotalType T → EqualIn Γ (Term.fix T.pis F) (Term.fix T.pis F) T → SameIn Γ T T →
+      Tracked M (.term Γ (Term.fix T.pis F) T)
   | written {Γ t B} : written t = some B → EqualIn Γ t t B → SameIn Γ B B → Tracked M (.term Γ t B)
   | other {Γ t A} : closedForm t = true → EqualIn Γ t t A → Tracked M (.term Γ t A)
   -- Types
@@ -165,7 +192,7 @@ variable {M : Module} {Γ Δ : Ctx} {t a A B T : Term}
 /-- A tracked term belongs to its type. -/
 theorem Tracked.equal (h : Tracked M (.term Γ t A)) : EqualIn Γ t t A := by
   generalize hj : Seen.term Γ t A = j at h
-  induction h generalizing A with
+  induction h generalizing t A with
   | conv _ s ih => cases hj; exact (ih rfl).conv s
   | var hi hl => cases hj; intro σ τ f; obtain ⟨P, h1, h2, h3⟩ := f.fits.typed _ _ hi; exact ⟨P, h1, h2, h3 hl⟩
   | atom _ closed h _ =>
@@ -173,8 +200,18 @@ theorem Tracked.equal (h : Tracked M (.term Γ t A)) : EqualIn Γ t t A := by
     intro σ τ _
     obtain ⟨P, hP, h⟩ := h
     exact ⟨P, by rwa [closed], by rwa [closed], h⟩
-  | fn _ _ h _ | app _ _ _ _ h _ | field _ _ _ _ _ _ _ h _ | written _ h _ | other _ h | function _ _ h | nullable _ h | boxOf _ h | resumption _ _ h | effect _ _ h | eq _ _ _ h | such _ _ h =>
+  | fn _ _ h _ | app _ _ _ _ h _ | field _ _ _ _ _ _ _ h _ | written _ h _ | other _ h | ite _ _ _ _ _ h _ | mat _ _ _ _ _ h _ | fix _ _ h _ | function _ _ h | nullable _ h | boxOf _ h | resumption _ _ h | effect _ _ h | eq _ _ _ h | such _ _ h =>
     cases hj; exact h
+  | @letIn _ π T v u _ _ ih =>
+    cases hj
+    have step : Equal Γ (u.inst v) (Term.letIn π T v u) := .symm .letIn
+    exact ((ih rfl).equal step).equalLeft step
+  | up _ wide s ih =>
+    cases hj
+    intro σ τ f
+    obtain ⟨P, h1, _, h3⟩ := ih rfl σ τ f
+    obtain ⟨Q, h4, h5⟩ := (s σ τ f).means
+    exact ⟨Q, h4, h5, h4.good.join (wide σ τ f P Q h1 h4 _ _ h3) (Join.one (.up (.refl _))).symm (Join.one (.up (.refl _))).symm⟩
   | _ => cases hj
 
 /-! ### Changing the variables -/
@@ -270,6 +307,22 @@ theorem fieldAt_subst (θ : Nat → Term) {v : Term} : ∀ {k j : Nat} {T A : Te
     rw [inst_subst] at this
     exact this
 
+theorem pis_subst_total {T : Term} (h : TotalType T) : ∀ θ, (T.subst θ).pis = T.pis ∧ TotalType (T.subst θ) := by
+  induction h with
+  | ret => exact fun _ => ⟨rfl, .ret⟩
+  | all => exact fun _ => ⟨rfl, .all⟩
+  | pi _ ih => exact fun _ => ⟨congrArg (· + 1) (ih _).1, .pi (ih _).2⟩
+
+theorem addLast_subst {T : Term} (h : TotalType T) (π : Count) : ∀ (S : Term) (θ : Nat → Term), ∃ S', (addLast π S T).subst θ = addLast π S' (T.subst θ) := by
+  induction h with
+  | ret =>
+    intro S θ
+    exact ⟨S.subst θ, by simp only [addLast, Term.subst, shift_subst]⟩
+  | all =>
+    intro S θ
+    exact ⟨S.subst θ, by simp only [addLast, Term.subst, shift_subst]⟩
+  | pi _ ih => intro S θ; obtain ⟨S', h⟩ := ih S (liftSubst θ); exact ⟨S', by simp only [addLast, Term.subst, h]⟩
+
 /-- What it means to change the variables of a statement, for some class of changes. -/
 def Moved (M : Module) (K : Ctx → (Nat → Term) → Ctx → Prop) : Seen → Prop
   | .term Δ t A => ∀ Γ θ, K Γ θ Δ → Tracked M (.term Γ (t.subst θ) (A.subst θ))
@@ -293,6 +346,47 @@ theorem Tracked.moved {K : Ctx → (Nat → Term) → Ctx → Prop} (lift : ∀ 
     refine .field (ih Γ θ k) hD hC closed applied.1 (applied.2 ▸ le) ?_ (h.move (ok k).suits) (s.move (ok k).suits)
     rw [applied.2]
     exact fieldAt_subst θ hA
+  | up _ wide s ih => exact fun Γ θ k => .up (ih Γ θ k) (fun σ τ f => by rw [subst_subst, subst_subst]; exact wide _ _ ((ok k).suits σ τ f)) (s.move (ok k).suits)
+  | @letIn Γ' π A v u B _ ih =>
+    intro Γ θ k
+    have := ih Γ θ k
+    rw [inst_subst] at this
+    exact .letIn this
+  | ite _ _ decides _ _ h s ihP ihQ iht ihu =>
+    intro Γ θ k
+    have ht := iht _ _ (lift k)
+    have hu := ihu _ _ (lift k)
+    rw [shift_subst] at ht hu
+    refine .ite (ihP Γ θ k) (ihQ Γ θ k) (fun σ τ f => ?_) ht hu (h.move (ok k).suits) (s.move (ok k).suits)
+    rw [subst_subst, subst_subst, subst_subst, subst_subst]
+    exact decides _ _ ((ok k).suits σ τ f)
+  | mat _ hD frozen exist _ h s ihv iharms =>
+    intro Γ θ k
+    refine .mat (ihv Γ θ k) hD frozen (fun i C hC => ?_) (fun i C T' arm' hC hT' harm' => ?_) (h.move (ok k).suits) (s.move (ok k).suits)
+    · obtain ⟨T, arm, closed, hT, ht, hps, count, harm⟩ := exist i C hC
+      have applied := (applyType_subst θ hT).1
+      rw [closed] at applied
+      exact ⟨_, _, closed, applied, ht.subst θ, hps.subst θ, count.trans (argCount_subst hps θ).symm, nthCase_subst θ harm⟩
+    · obtain ⟨T, arm, closed, hT, ht, hps, _, harm⟩ := exist i C hC
+      have applied := (applyType_subst θ hT).1
+      rw [closed] at applied
+      cases applied.symm.trans hT'
+      cases (nthCase_subst θ harm).symm.trans harm'
+      have := iharms i C T arm hC hT harm Γ θ k
+      rw [armType_subst ht _ _ _ _ _ _ hps] at this
+      exact this
+  | fix _ total h s ih =>
+    intro Γ θ k
+    have := ih Γ θ k
+    obtain ⟨S', e⟩ := addLast_subst total .many _ θ
+    rw [e] at this
+    have h := h.move (ok k).suits
+    have form := (pis_subst_total total θ).1
+    show Tracked M (.term Γ (Term.fix _ (_ : Term)) _)
+    rw [← form]
+    refine .fix this (pis_subst_total total θ).2 ?_ (s.move (ok k).suits)
+    rw [form]
+    exact h
   | written hw h s => exact fun Γ θ k => .written (written_subst θ hw) (h.move (ok k).suits) (s.move (ok k).suits)
   | other hc h => exact fun Γ θ k => .other (closedForm_subst θ hc) (h.move (ok k).suits)
   | function _ hb h ih => exact fun Γ θ k => .function (ih Γ θ k) (ending_subst hb) (h.move (ok k).suits)
@@ -358,9 +452,6 @@ theorem Tracked.weaken (h : Tracked M (.term Γ t A)) (e : Entry) : Tracked M (.
 
 theorem SameIn.weaken (h : SameIn Γ A B) (e : Entry) : SameIn (e :: Γ) (A.shift 1) (B.shift 1) := by
   rw [shift_eq_subst, shift_eq_subst]; exact h.move (weakens e).1
-
-theorem EqualIn.weaken {b : Term} (h : EqualIn Γ a b A) (e : Entry) : EqualIn (e :: Γ) (a.shift 1) (b.shift 1) (A.shift 1) := by
-  rw [shift_eq_subst, shift_eq_subst, shift_eq_subst]; exact h.move (weakens e).1
 
 theorem Moves.lift {θ : Nat → Term} {π : Count} (h : Moves M Γ θ Δ) : Moves M (plain π (A.subst θ) :: Γ) (liftSubst θ) (plain π A :: Δ) := by
   refine ⟨suits_lift h.suits, fun i e hi hl => ?_⟩

@@ -3,7 +3,7 @@ import Typekernel.Live.Conversions
 /-!
 # Running programs with typed equality: running a term
 
-What it means that running a term does not go wrong, and what the values of its variables have to be. This is `Running.lean` again.
+What it means that running a term does not go wrong, and what the values of its variables have to be.
 -/
 
 namespace Typekernel.Core.Live
@@ -14,7 +14,6 @@ variable [Decls]
 
 open Term Stage
 open Typekernel.Interp (IsTele)
-
 
 /-! ## Results -/
 
@@ -56,10 +55,6 @@ theorem Holds.prog (h : Holds s A v) (hP : Means A P) : s.Later fun u => P.Prog 
   exact fun k hk => ⟨x, hx, hv k hk⟩
 
 end
-
-/-- With one step left, what holds after it holds later. -/
-theorem Lasting.after {Q : Stage → Prop} (hQ : Lasting Q) {s : Stage} {k : Nat} (hs : s.steps = k + 1) (h : Q (s.upto k)) : s.Later Q :=
-  fun i hi => hQ _ _ h ⟨⟨[], by simp [upto]⟩, by simp only [upto]; omega, fun _ _ _ _ => Iff.rfl⟩
 
 section
 variable {T : Term} {R : CallMeaning} {s t : Stage} {k k' : Term → Term} {c c' : Comp}

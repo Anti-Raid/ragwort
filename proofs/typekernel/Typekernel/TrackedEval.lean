@@ -58,6 +58,15 @@ theorem SameCalling.gives {S S' B B' : Term} (h : SameCalling S S') (g : Gives S
     | cases (j.node_inv rfl rfl).1
     | cases (j'.node_inv rfl rfl).1
 
+/-- A function without further parameters is not one with a parameter. -/
+theorem SameCalling.ends {π : Count} {A B r T : Term} {g : Tag} (hg : g = .ret .total ∨ g = .all) (h : SameCalling (node g B r) (Term.pi π A T)) : False := by
+  obtain ⟨l, h⟩ := h
+  obtain ⟨V, V', j, j', i⟩ := h.look
+  cases i with
+  | ret => exact absurd j' Join.pi_ret
+  | all => exact absurd j' (Join.bind_node rfl)
+  | pi => rcases hg with rfl | rfl <;> first | exact absurd j.symm Join.pi_ret | exact absurd j.symm (Join.bind_node rfl)
+
 /-- The same for all values of the variables. -/
 def CallsIn (Γ : Ctx) (T T' : Term) : Prop := ∀ σ τ, Suits Γ σ τ → SameCalling (T.subst σ) (T'.subst τ)
 
@@ -102,14 +111,8 @@ theorem CallsIn.gives (h : CallsIn Γ S S') (g : Gives S B) (g' : Gives S' B') :
 
 /-! ## Reading off what is tracked -/
 
-theorem Tracked.fn_inv (h : Tracked M (.term Γ t T)) {r : Term} {as : Term} {ε : Mode} (hr : enter ε t as = some r) :
+theorem Tracked.fn_form (h : Tracked M (.term Γ t T)) (form : (∃ π A u, t = Term.lam π A u) ∨ ∃ δ u r, t = Term.node (.body δ) u r) :
     ∃ T0 e, Tracked M (.fn Γ t T0) ∧ T0.ending = some e ∧ SameIn Γ T0 T := by
-  have form : (∃ π A u, t = Term.lam π A u) ∨ ∃ δ u r, t = Term.node (.body δ) u r := by
-    unfold enter at hr
-    split at hr
-    · exact .inl ⟨_, _, _, rfl⟩
-    · exact .inr ⟨_, _, _, rfl⟩
-    · cases hr
   generalize hj : Seen.term Γ t T = j at h
   induction h generalizing T with
   | conv _ s ih => cases hj; obtain ⟨T0, e, h1, h2, h3⟩ := ih rfl; exact ⟨T0, e, h1, h2, h3.trans s⟩
@@ -117,8 +120,17 @@ theorem Tracked.fn_inv (h : Tracked M (.term Γ t T)) {r : Term} {as : Term} {ε
   | written h => cases hj; rcases form with ⟨_, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ <;> cases h
   | other h => cases hj; rcases form with ⟨_, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ <;> cases h
   | function _ h => cases hj; rcases form with ⟨_, _, _, rfl⟩ | ⟨_, _, _, rfl⟩ <;> cases h
-  | var | atom | app | field | nullable | boxOf | resumption | effect | eq | such => cases hj; rcases form with ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ <;> cases h
+  | var | atom | app | field | up | letIn | ite | mat | fix | nullable | boxOf | resumption | effect | eq | such => cases hj; rcases form with ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ <;> cases h
   | _ => cases hj
+
+theorem Tracked.fn_inv (h : Tracked M (.term Γ t T)) {r : Term} {as : Term} {ε : Mode} (hr : enter ε t as = some r) :
+    ∃ T0 e, Tracked M (.fn Γ t T0) ∧ T0.ending = some e ∧ SameIn Γ T0 T := by
+  refine h.fn_form ?_
+  unfold enter at hr
+  split at hr
+  · exact .inl ⟨_, _, _, rfl⟩
+  · exact .inr ⟨_, _, _, rfl⟩
+  · cases hr
 
 theorem Tracked.var_inv {i : Nat} (h : Tracked M (.term Γ (Term.var i) A)) :
     ∃ e : Entry, Γ[i]? = some e ∧ e.late = false ∧ SameIn Γ (e.ty.shift (i + 1)) A := by
@@ -155,19 +167,75 @@ theorem Tracked.app_inv {as : Term} (h : Tracked M (.term Γ (Term.app f as) A))
   | written h | other h | function _ h => cases hj; cases h
   | _ => cases hj
 
+theorem Tracked.arg_inv {π : Count} {as : Term} (h : Tracked M (.args Γ (Term.arg π a as) T S)) :
+    ∃ A T', T = Term.pi π A T' ∧ Tracked M (.term Γ a A) ∧ Tracked M (.args Γ as (T'.inst a) S) := by
+  cases h with | arg ha has => exact ⟨_, _, rfl, ha, has⟩
+
 theorem Tracked.written_inv {W : Term} (h : Tracked M (.term Γ t A)) (hw : Core.written t = some W) : EqualIn Γ t t W ∧ SameIn Γ W A := by
-  have form : (∃ u, t = node .up W u) ∨ ∃ u v, t = node .down W (node .evidence u v) := by
+  obtain ⟨u, v, rfl⟩ : ∃ u v, t = node .down W (node .evidence u v) := by
     unfold Core.written at hw
     split at hw <;> cases hw
-    · exact .inl ⟨_, rfl⟩
-    · exact .inr ⟨_, _, rfl⟩
-  generalize hj : Seen.term Γ t A = j at h
+    exact ⟨_, _, rfl⟩
+  generalize hj : Seen.term Γ _ A = j at h
   induction h generalizing A with
   | conv _ s ih => cases hj; obtain ⟨h1, h2⟩ := ih rfl; exact ⟨h1, h2.trans s⟩
-  | written h e s => cases hj; rw [hw] at h; cases h; exact ⟨e, s⟩
-  | fn h => cases hj; rcases form with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> cases h
-  | other h | function _ h => cases hj; rcases form with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> cases h
-  | var | atom | app | field | nullable | boxOf | resumption | effect | eq | such => cases hj; rcases form with ⟨_, h⟩ | ⟨_, _, h⟩ <;> cases h
+  | written h e s => cases hj; cases h; exact ⟨e, s⟩
+  | fn h => cases hj; cases h
+  | other h | function _ h => cases hj; cases h
+  | _ => cases hj
+
+theorem Tracked.up_inv {W v : Term} (h : Tracked M (.term Γ (Term.up W v) A)) : ∃ B, Tracked M (.term Γ v B) ∧ Wider Γ B W ∧ SameIn Γ W A := by
+  generalize hj : Seen.term Γ (Term.up W v) A = j at h
+  induction h generalizing A with
+  | conv _ s ih => cases hj; obtain ⟨B, h1, h2, h3⟩ := ih rfl; exact ⟨B, h1, h2, h3.trans s⟩
+  | up h wide s => cases hj; exact ⟨_, h, wide, s⟩
+  | fn h => cases hj; cases h
+  | written h | other h | function _ h => cases hj; cases h
+  | _ => cases hj
+
+theorem Tracked.letIn_inv {π : Count} {T v u : Term} (h : Tracked M (.term Γ (Term.letIn π T v u) A)) : Tracked M (.term Γ (u.inst v) A) := by
+  generalize hj : Seen.term Γ (Term.letIn π T v u) A = j at h
+  induction h generalizing A with
+  | conv _ s ih => cases hj; exact (ih rfl).conv s
+  | letIn h => cases hj; exact h
+  | fn h => cases hj; cases h
+  | written h | other h | function _ h => cases hj; cases h
+  | _ => cases hj
+
+theorem Tracked.ite_inv {v P Q u : Term} (h : Tracked M (.term Γ (Term.ite v P t Q u) A)) : Tracked M (.type Γ P) ∧ Tracked M (.type Γ Q) ∧ Decides Γ v P Q ∧
+    ∃ B, Tracked M (.term (plain .erased P :: Γ) t (B.shift 1)) ∧ Tracked M (.term (plain .erased Q :: Γ) u (B.shift 1)) ∧ SameIn Γ B A := by
+  generalize hj : Seen.term Γ (Term.ite v P t Q u) A = j at h
+  induction h generalizing A with
+  | conv _ s ih => cases hj; obtain ⟨h1, h2, h3, B, h4, h5, h6⟩ := ih rfl; exact ⟨h1, h2, h3, B, h4, h5, h6.trans s⟩
+  | ite h1 h2 h3 h4 h5 _ s => cases hj; exact ⟨h1, h2, h3, _, h4, h5, s⟩
+  | fn h => cases hj; cases h
+  | written h | other h | function _ h => cases hj; cases h
+  | _ => cases hj
+
+theorem Tracked.mat_inv {k : Nat} {v arms : Term} (h : Tracked M (.term Γ (Term.mat k v arms) A)) :
+    ∃ (d : Nat) (ps B : Term) (D : Data), Tracked M (.term Γ v (dataType d ps)) ∧ M.data d = some D ∧ D.frozen = true ∧
+      (∀ (i : Nat) (C : Ctor), D.ctors[i]? = some C → ∃ T arm, ps.applyType C.ty = some T ∧ Telescope T ∧ IsArgs ps ∧ k = ps.argCount ∧ arms.nthCase i = some arm ∧
+        Tracked M (.term Γ arm (armFor d i C T v B ps))) ∧ EqualIn Γ (Term.mat k v arms) (Term.mat k v arms) B ∧ SameIn Γ B A := by
+  generalize hj : Seen.term Γ (Term.mat k v arms) A = j at h
+  induction h generalizing A with
+  | conv _ s ih => cases hj; obtain ⟨d, ps, B, D, h1, h2, h3, h4, h5, h6⟩ := ih rfl; exact ⟨d, ps, B, D, h1, h2, h3, h4, h5, h6.trans s⟩
+  | mat h1 h2 h3 h4 h5 h6 s =>
+    cases hj
+    refine ⟨_, _, _, _, h1, h2, h3, fun i C hC => ?_, h6, s⟩
+    obtain ⟨T, arm, _, hT, ht, hps, count, harm⟩ := h4 i C hC
+    exact ⟨T, arm, hT, ht, hps, count, harm, h5 i C T arm hC hT harm⟩
+  | fn h => cases hj; cases h
+  | written h | other h | function _ h => cases hj; cases h
+  | _ => cases hj
+
+theorem Tracked.fix_inv {n : Nat} {F : Term} (h : Tracked M (.term Γ (Term.fix n F) A)) :
+    ∃ T S, Tracked M (.term Γ F (addLast .many S T)) ∧ TotalType T ∧ EqualIn Γ (Term.fix n F) (Term.fix n F) T ∧ SameIn Γ T A := by
+  generalize hj : Seen.term Γ (Term.fix n F) A = j at h
+  induction h generalizing A with
+  | conv _ s ih => cases hj; obtain ⟨T, S, h1, h2, h3, h4⟩ := ih rfl; exact ⟨T, S, h1, h2, h3, h4.trans s⟩
+  | fix h1 h2 h3 h4 => cases hj; exact ⟨_, _, h1, h2, h3, h4⟩
+  | fn h => cases hj; cases h
+  | written h | other h | function _ h => cases hj; cases h
   | _ => cases hj
 
 theorem Tracked.field_inv {i : Nat} {v : Term} (h : Tracked M (.term Γ (Term.field i v) A)) :
@@ -180,6 +248,17 @@ theorem Tracked.field_inv {i : Nat} {v : Term} (h : Tracked M (.term Γ (Term.fi
   | fn h => cases hj; cases h
   | written h | other h | function _ h => cases hj; cases h
   | _ => cases hj
+
+theorem Tracked.same (h : Tracked M (.type Γ A)) : SameIn Γ A A := by cases h with | type h => exact fun σ τ f => (h.equal σ τ f).sort.same
+
+/-- A statement that is known to be true gets its proof. -/
+theorem Tracked.learn {R : Term} (hR : Tracked M (.type Γ R)) (h : ∀ σ τ, Suits Γ σ τ → Holds (R.subst σ)) : Moves M Γ (Term.single shown) (plain .erased R :: Γ) := by
+  have same := hR.same
+  refine Tracked.single (.other rfl fun σ τ f => ?_) same
+  obtain ⟨S, h1, h2⟩ := h σ τ f
+  obtain ⟨S', h3, h4⟩ := (same σ τ f).means
+  cases h1.unique h3
+  exact ⟨S, h3, h4, h2⟩
 
 /-! ## Entering a function -/
 
@@ -267,6 +346,31 @@ theorem eval_tracked (k : KnownValues M Γ) (n : Nat) : ∀ {t A : Term}, Tracke
         exact ih (h4.conv (h5.trans s))
       · have step : Equal Γ (app f as) (app (eval false n Γ f) as) := .node (eval_equal false n Γ f) .refl
         exact .conv (.app hf he has g ((equal.equal step).equalLeft step) s.left) s
+    · split
+      · subst_vars; exact ih h.letIn_inv
+      · exact h
+    · rename_i v P a Q b
+      obtain ⟨hP, hQ, decides, B, ha, hb, s⟩ := h.ite_inv
+      simp only
+      split
+      · rename_i w hw
+        -- The branch is taken with the proof that the test had this result.
+        have result (σ τ : Nat → Term) (f : Suits Γ σ τ) : (w.truthy = true ↔ Holds (P.subst σ)) ∧ (w.truthy = false ↔ Holds (Q.subst σ)) := by
+          obtain ⟨x, _, s, h1, _, h3, _, h4⟩ := decides σ τ f
+          have step := (eval_equal true n Γ v).join f.fits.fills
+          obtain ⟨y, h5, h6⟩ := step.symm.shape (.refl _) (Par.shape_subst hw σ)
+          cases shape_unique h5 h1 h6 h3
+          exact h4
+        split
+        · rename_i ht
+          have := ha.move _ _ (hP.learn fun σ τ f => (result σ τ f).1.mp ht)
+          rw [show (B.shift 1).subst (Term.single shown) = B from shift_inst B _] at this
+          exact ih (this.conv s)
+        · rename_i ht
+          have := hb.move _ _ (hQ.learn fun σ τ f => (result σ τ f).2.mp (by simpa using ht))
+          rw [show (B.shift 1).subst (Term.single shown) = B from shift_inst B _] at this
+          exact ih (this.conv s)
+      · simp only [Bool.false_eq_true, ite_false]; exact h
     all_goals first | exact h | (simp only [Bool.false_and, Bool.false_eq_true, ite_false]; exact h)
 end
 

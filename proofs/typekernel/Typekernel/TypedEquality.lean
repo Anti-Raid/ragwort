@@ -1,4 +1,5 @@
-import Typekernel.Model
+import Typekernel.Terms
+import Typekernel.Machine
 import Typekernel.Compare
 
 /-!
@@ -8,7 +9,8 @@ import Typekernel.Compare
 `same Γ a b A` says that `a` and `b` are equal at the type `A`. Two total functions are equal if their calls with new variables are, and two
 values of a struct are equal if their fields are.
 
-These are the rules that count. `Rules.lean` has the first version of them, and the definitions that both use. `RelationDeclared.lean` proves that
+This file is the reference for section 4 of `docs/typed-ragwort/EXP-LAMBDA-KERNEL.md`. If the two disagree, this file is right. `Rules.lean` has the
+definitions that the rules use, such as contexts and data types. `RelationDeclared.lean` proves that
 nothing proves `False`, and `Live/Declared.lean` that accepted programs never misuse a value.
 -/
 

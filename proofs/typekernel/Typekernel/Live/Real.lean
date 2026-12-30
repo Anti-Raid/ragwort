@@ -3,7 +3,7 @@ import Typekernel.TypesSame
 /-!
 # Running programs with typed equality: values of type `Any`
 
-This is the second half of `Real.lean` again. The only difference is what untyped code may assume about an effect: each answer is an `Any`. The function that
+`Machine.lean` has the stages that this uses. Untyped code may assume about an effect that each answer is an `Any`. The function that
 gives the type of the answer may be written in another way than `(lambda (r) Any)`, since equal functions count as the same here.
 -/
 

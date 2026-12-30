@@ -13,29 +13,14 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 |---|---|
 | `Count` | Use counts and their laws |
 | `Syntax` | Terms, renaming and substitution |
-| `Rules` | Data types, fields and `match` arms, and the first version of the typing rules |
+| `Rules` | What the typing rules use: contexts, data types, fields and `match` arms |
 | `TypedEquality` | **The typing rules**, with an equality that knows types |
 | `Reduce` | Evaluation of types, and that its order does not matter |
+| `Terms` | Facts about evaluation, arguments, function types and data types |
+| `Machine` | What it means that a run does not go wrong |
 | `Values` | What tests see of a value, and how many arguments it takes |
-| `Real` | Which values of the machine stand for which terms, for `Any` |
-| `Model` | What each type means: its terms, and the values that stand for them |
-| `Types` | Types of a sort, function types and the types of the primitives |
-| `Data` | What constructors, `match` arms and fields mean |
-| `Wide` | A `(List Int)` is a `(List Number)`: which data gets wider with its parameters |
-| `Parts` | Taking parts of a value runs out |
-| `Recursion` | Total functions that call themselves: each call has a result |
-| `Consistent` | Each rule respects those meanings |
-| `Declared` | Accepted data types are right, so nothing proves `False` |
 | `Erase` | Removing types and proofs |
 | `Run` | A machine that runs erased programs, with errors, effects and `call/cc` |
-| `Heap` | When a heap and the fields of data are right |
-| `Running` | What it means that running a term does not go wrong |
-| `RecursionRuns` | The same functions at run time |
-| `Effects` | Handlers and continuations |
-| `Copying` | Copies of structs, for `table-copy` |
-| `Primitives` | Each primitive gives a value of its type |
-| `RunData` | The steps of `match`, fields and the test `S?` |
-| `NeverWrong` | Running what each rule accepts does not go wrong |
 | `Modules` | Definitions, and both results for whole modules |
 | `Untyped` | An untyped language, and that all its programs are accepted |
 | `Safety` | What enters `Any` |
@@ -65,14 +50,6 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `CompareExamples` | What it finds, what it refuses, and which equal terms it does not find |
 | `SameTerms` | `f` is `(lambda (x) (f x))`, and `p` is `(Vec2 (Vec2-x p) (Vec2-y p))` |
 | `Status` | Which theorems are proven. The build fails if this list is wrong |
-
-## Two versions of the rules
-
-The first version (`Rules.lean`) compares types by evaluation only. The second one (`TypedEquality.lean`, namespace `Typekernel.Core`) has an
-equality that knows types, and it is the one that counts. All examples, attacks, modules and the untyped language use it.
-
-The first version and its proofs are still built: `Consistent`, `Declared`, `NeverWrong`, `RunData`, `Primitives`, `Effects`, `Copying`,
-`RecursionRuns`. Some files of the second version use helper theorems from there, but none of its results depend on the first version's rules.
 
 ## What is proven
 

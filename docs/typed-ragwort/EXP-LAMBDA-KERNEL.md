@@ -592,25 +592,34 @@ known, and their parts are compared again. All proofs are equal. Almost all comp
 
 1. `A` is a statement: equal, as both are proofs of it.
 2. `A` is a sort: compare two types part by part. The parts of two function types are compared with a new variable for each parameter.
-3. `A` is a function type: call both with new variables. Compare the results at the result type, or for a `prog` function the two bodies with the first stage.
+3. `A` is a function type: call both with new variables. Compare the results at the result type, or for a `prog` function the two bodies step by step.
 4. Both are calls or field reads that wait for a variable: compare the functions first, whose type then gives the types of the arguments. This is tried
    before definitions are unfolded, and after it only if unfolding changed something.
-5. `A` is a struct with one variant and no mutable fields, and one side is a constructor call or the struct has no fields: compare field by field.
+5. Both are an `if`, a `match` or a call of a recursive function that waits for a variable: compare the tests or the matched values, and then the branches, arms
+   or arguments. An `if` that tests a function takes its first branch, since functions always count as true.
+6. `A` is a struct with one variant and no mutable fields, and one side is a constructor call or the struct has no fields: compare field by field.
+
+Unfolding a definition, calling a function, entering a `let` and taking a known branch of an `if` all keep the types of what is inside, so the second stage goes on
+after them.
+
+Two `prog` functions of the same type always count as equal in the model, since types say nothing about what a program does. Saying "equal" about them can therefore
+never break a proof. The method is stricter than it has to be, and only says "equal" if both do the same steps. That part is not a theorem.
 
 The Rust kernel has to add three things that the proof does not need:
 
 - **A budget for all steps together**, besides the limit on the depth. The limit in Lean is on the depth only.
-- **A memory for compared pairs**, also for those that were not equal. Without it, two different terms of nested calls take twice as long for each level.
+- **A memory for compared pairs**, also for those that were not equal. Without it, two different terms of nested calls take twice as long for each level, and `if`s inside the
+  test of another `if` up to four times.
 - **A message of its own when the limit is reached**, "gave up", so that it is not taken for "these types differ".
 
 Any of these can only turn a "yes" into a "no", so the proof still covers the result. The Rust code itself is not proven: tests compare its answers with `equalAt`.
 
 **What it does not find.** The rules say these are equal, and the kernel refuses them all the same:
 
-- `(if f 1 2)` and `(if (lambda (x) (f x)) 1 2)` for an unknown `f`. The same goes for a `match` and for a function that calls itself, when they wait for a variable and
-  a function inside of them is written in two ways: only the first stage looks into them.
-- Two `prog` functions whose bodies need the second stage.
-- `a` and `c`, although it finds `a ≡ b` and `b ≡ c`. An annotation with `b` helps.
+- Two calls `((if b f g) h)` whose arguments need types, if `b` is unknown. Nothing says which type the `if` has. The same goes for a `match` in that place, and for a
+  `match` or field access on an `if`.
+- Terms that need types inside, after a `match` took a known arm or a recursive function took a step. Only the first stage looks into such a result.
+- `a` and `c`, if one of these cases lies between them, although it finds `a ≡ b` and `b ≡ c`. An annotation with `b` helps.
 
 ### Rules for later fast paths
 
@@ -670,7 +679,7 @@ A proof of everything is a research project. S2 has to come before S1, because n
 8. Untyped code. **Proven on 2026-12-30** for S1 and S3, see section 5, with `table-copy`. Not covered: that Rust and the runtime behave as section 10 says.
 9. Containers, forms of functions, single variants, `#:symbols` enums, wider lists and signatures of basic operations. **Proven on 2026-12-30** for S1 to S3. Most of them are definitions, see section 5a.
 10. Recursion in total code, and effects whose answer has a type that depends on the request. **Proven on 2026-12-31** for S1 to S3.
-11. Typed equality (section 4.7), with types as relations between terms instead of sets of terms. **Proven on 2026-12-31** for S1 to S3 and all rules above, also for whole modules and untyped code. All examples and attacks of the Lean project use these rules now. The first version of the rules and its proofs are still there, and nothing new depends on that version's results.
+11. Typed equality (section 4.7), with types as relations between terms instead of sets of terms. **Proven on 2026-12-31** for S1 to S3 and all rules above, also for whole modules and untyped code. All examples and attacks of the Lean project use these rules now. The first version of the rules and its proofs were removed on the same day. They are in git up to `5a87505`.
 
 12. The comparison that the kernel runs (section 8). **Proven on 2026-12-31**: its "yes" is right, and S1 to S3 hold for rules that use it. It is not proven that it finds
     everything, and some equalities it does not find.

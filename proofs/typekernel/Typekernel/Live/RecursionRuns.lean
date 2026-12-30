@@ -5,7 +5,7 @@ import Typekernel.RelationRecursion
 # Running programs with typed equality: functions that call themselves
 
 At run time, `fix n F` calls the value of `F` with one more argument, the function itself. That argument is right for fewer steps than the call has left, so
-the proof is an induction on the steps. This is `RecursionRuns.lean` again.
+the proof is an induction on the steps.
 -/
 
 namespace Typekernel.Core.Live
@@ -16,7 +16,6 @@ variable [Decls]
 
 open Term Stage
 open Typekernel.Interp (IsTele)
-
 
 /-- As `Inputs`, with the values `vs` that stand for the arguments at the stage `t`. -/
 inductive RealInputs (t : Stage) : Term → (Nat → Term) → Term → List Value → (Nat → Term) → Term → Prop where

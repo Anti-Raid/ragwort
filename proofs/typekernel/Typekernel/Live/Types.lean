@@ -3,8 +3,8 @@ import Typekernel.Live.Heap
 /-!
 # Running programs with typed equality: types and calls
 
-What the proofs about the rules use: values for the variables, calls, and which values may enter `Any`. This is `Types.lean` again, for the meanings of
-`Live/Model.lean`. What it says about terms comes from `sound`.
+What the proofs about the rules use: values for the variables, calls, and which values may enter `Any`. The meanings are those of
+`Live/Model.lean`. What the file says about terms comes from `sound`.
 -/
 
 namespace Typekernel.Core.Live
@@ -106,8 +106,6 @@ theorem Calls.pi_elim {π : Count} {A T : Term} {R : CallMeaning} (h : Calls (pi
 
 theorem Means.base_inv {b : Base} {P : Meaning} (h : Means (base b) P) : P = baseMeaning b := h.unique ⟨0, .base b⟩
 
-theorem baseMeaning_shown (b : Base) : Means (base b) (baseMeaning b) := ⟨0, .base b⟩
-
 /-- A statement has no values at run time, but a function type that returns one can have. -/
 theorem Means.function_head {T : Term} {P : Meaning} (h : Means T P) (ht : IsTele T) : ∃ P' R b n T', Core.Means T P' ∧ Calls T R ∧
     P = .function (fun a => P' a a) n R ∧ Steps T T' ∧ T'.ending = some (b, n) := by
@@ -177,8 +175,6 @@ theorem typed (h : Ok M (.term p Γ t A ε U)) (f : Fits Γ σ) : ∃ P, Means (
 theorem member (h : Ok M (.term p Γ t A .total U)) (f : Fits Γ σ) {P : Meaning} (hP : Means (A.subst σ) P) : P (t.subst σ) := by
   obtain ⟨P', h1, _, h2⟩ := sound hM h rfl σ σ f.suits.fits
   exact (hP.mem h1 _).mpr h2
-
-theorem runs_typed (h : Ok M (.runs Γ A ε)) (f : Fits Γ σ) : ∃ P, Means (A.subst σ) P := (types_same hM h σ σ f.suits).shown
 
 theorem same_type (h : Ok M (.term p Γ t A ε U)) (f : Fits Γ σ) : Same (A.subst σ) (A.subst σ) := types_same hM h σ σ f.suits
 
@@ -312,7 +308,6 @@ theorem SafeList.mono {m n : Nat} {ps : Term} (hp : IsArgs ps) (hm : m ≤ n) : 
 /-- The variables that a declaration takes as safe. -/
 def SafeVars (n : Nat) (Γ : Ctx) (σ : Nat → Term) : Prop :=
   ∀ i (e : Entry), Γ[i]? = some e → e.safe = true → e.val = none → SafeBelow n (σ i)
-
 
 theorem Fits.safeVars {Γ : Ctx} {σ : Nat → Term} (f : Fits Γ σ) (n : Nat) : SafeVars n Γ σ :=
   fun i e hi hs _ => by rw [f.notSafe i e hi] at hs; cases hs

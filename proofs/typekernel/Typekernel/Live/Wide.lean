@@ -49,13 +49,6 @@ inductive Similar (n : Nat) : Pairing → Prop where
   | fieldsCell {T T' A A' U U'} : Join T (Term.bind .cell A U) → Join T' (Term.bind .cell A' U') → Join A A' →
       (∀ a a', Similar n (.fields (U.inst a) (U'.inst a'))) → Similar n (.fields T T')
 
-theorem Similar.join {n : Nat} {A B A' B' : Term} (h : Similar n (.types A B)) (jA : Join A' A) (jB : Join B B') : Similar n (.types A' B') := by
-  cases h with
-  | same j => exact .same (jA.trans (j.trans jB))
-  | known w => exact .known fun P Q hP hQ => w P Q (hP.join jA) (hQ.join jB.symm)
-  | nullable j j' h => exact .nullable (jA.trans j) (jB.symm.trans j') h
-  | data j j' hD some hp hq h => exact .data (jA.trans j) (jB.symm.trans j') hD some hp hq h
-
 theorem Similar.count {n : Nat} {covariant : List Bool} {ps qs : Term} (h : Similar n (.args covariant ps qs)) : ps.argCount = qs.argCount := by
   generalize hg : Pairing.args covariant ps qs = g at h
   induction h generalizing covariant ps qs with

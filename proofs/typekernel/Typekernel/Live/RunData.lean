@@ -3,7 +3,7 @@ import Typekernel.Live.Data
 /-!
 # Running programs with typed equality: programs that use data
 
-The steps of `match`, of a field, of the test `S?`, and what a value of type `Any` tells once it passed that test. This is `RunData.lean` again.
+The steps of `match`, of a field, of the test `S?`, and what a value of type `Any` tells once it passed that test.
 -/
 
 namespace Typekernel.Core.Live

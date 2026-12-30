@@ -5,7 +5,7 @@ import Typekernel.Live.RecursionRuns
 # Running programs with typed equality: accepted programs never misuse a value
 
 `works` shows for each rule that running the erased term does not go wrong, and that the pending work gets only values which stand for a term of the right
-type. `sound` supplies what the rules rely on: a proof that the test of an `if` succeeded is never a lie. This is `NeverWrong.lean` again.
+type. `sound` supplies what the rules rely on: a proof that the test of an `if` succeeded is never a lie.
 -/
 
 namespace Typekernel.Core.Live

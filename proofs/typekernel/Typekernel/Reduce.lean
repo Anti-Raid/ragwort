@@ -61,15 +61,6 @@ theorem takeArgs_subst {as : Term} (h : IsArgs as) (σ : Nat → Term) : ∀ n, 
     | zero => rfl
     | succ n => simp only [takeArgs, Term.subst, ih n]
 
-theorem IsArgs.take {as : Term} (h : IsArgs as) : ∀ n, IsArgs (as.takeArgs n) := by
-  induction h with
-  | done => intro n; cases n <;> exact .done
-  | arg h ih =>
-    intro n
-    cases n with
-    | zero => exact .done
-    | succ n => exact .arg (ih n)
-
 theorem snoc_subst {as : Term} (h : IsArgs as) (π : Count) (a : Term) (σ : Nat → Term) :
     (snoc π a as).subst σ = snoc π (a.subst σ) (as.subst σ) := by
   induction h with

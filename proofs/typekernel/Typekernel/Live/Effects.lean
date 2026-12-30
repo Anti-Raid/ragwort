@@ -3,8 +3,7 @@ import Typekernel.Live.Running
 /-!
 # Running programs with typed equality: effects
 
-`perform` looks for the nearest handler of the effect. The work up to that handler, and the handler itself, become the continuation. This is `Effects.lean`
-again.
+`perform` looks for the nearest handler of the effect. The work up to that handler, and the handler itself, become the continuation.
 -/
 
 namespace Typekernel.Core.Live

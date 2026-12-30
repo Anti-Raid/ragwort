@@ -45,9 +45,19 @@ def Right (M : Module) : Ask → Term → Prop
   | .heads Γ a b, T => ∀ A B, Tracked M (.term Γ a A) → Tracked M (.term Γ b B) → EqualIn Γ a b T ∧ SameIn Γ T A ∧ SameIn Γ T B
   | .args Γ as bs T, B => ∀ T1 S1 B1 T2 S2 B2, Tracked M (.args Γ as T1 S1) → Gives S1 B1 → Tracked M (.args Γ bs T2 S2) → Gives S2 B2 →
       CallsIn Γ T T1 → CallsIn Γ T T2 → SameIn Γ B B1 ∧ SameIn Γ B B2 ∧ Applied Γ as bs T1 B1
+  | .waiting Γ a b A, _ => Tracked M (.term Γ a A) → Tracked M (.term Γ b A) → SameIn Γ A A → EqualIn Γ a b A
+  | .arms Γ d ps v arms arms' A i Cs, _ => ∀ (j : Nat) (C : Ctor), Cs[j]? = some C → ∃ T arm arm', ps.applyType C.ty = some T ∧ arms.nthCase (i + j) = some arm ∧
+      arms'.nthCase (i + j) = some arm' ∧ (Tracked M (.term Γ arm (armFor d (i + j) C T v A ps)) → Tracked M (.term Γ arm' (armFor d (i + j) C T v A ps)) →
+        SameIn Γ (armFor d (i + j) C T v A ps) (armFor d (i + j) C T v A ps) → EqualIn Γ arm arm' (armFor d (i + j) C T v A ps))
+  -- `T` is the type of the recursive function, whose body has one more parameter of the type `X`. The arguments were checked with `T1`, which is the same.
+  | .params Γ as bs t, _ => ∀ T0 T0' X X' T T' T1 T1' S S' B, Tracked M (.fn Γ t T0) → Tracked M (.fn Γ t T0') → CallsIn Γ T0 (addLast .many X T) →
+      CallsIn Γ T0' (addLast .many X' T') → TotalType T → TotalType T' → CallsIn Γ T T1 → CallsIn Γ T' T1' → Tracked M (.args Γ as T1 S) → Gives S B →
+      Tracked M (.args Γ bs T1' S') → Applied Γ as bs T1 B
+  -- The rules say nothing about the results of a program, so all programs of one type count as equal in types.
+  | .progs .., _ | .progArgs .., _ => True
 
 def Ask.context : Ask → Ctx
-  | .same Γ _ _ _ | .calls Γ _ _ _ _ | .fields Γ _ _ _ _ | .types Γ _ _ | .teles Γ _ _ | .heads Γ _ _ | .args Γ _ _ _ => Γ
+  | .same Γ .. | .calls Γ .. | .fields Γ .. | .types Γ .. | .teles Γ .. | .heads Γ .. | .args Γ .. | .waiting Γ .. | .arms Γ .. | .params Γ .. | .progs Γ .. | .progArgs Γ .. => Γ
 
 /-- Each answer with the limit `n` is right. -/
 def Trusted (M : Module) (n : Nat) : Prop := ∀ (ask : Ask) (r : Term), compare M n ask = some r → KnownValues M ask.context → Right M ask r
@@ -178,6 +188,24 @@ theorem right_heads (hM : Facts M) {a b T : Term} (h : compare M (n + 1) (.heads
           · cases h
         · cases h
       · cases h
+    · cases h
+  · split at h
+    · rename_i A' v B' w c
+      cases h
+      simp only [Bool.or_eq_true, Bool.and_eq_true] at c
+      obtain ⟨B1, v1, wide, s1⟩ := ha.up_inv
+      obtain ⟨B2, v2, _, s2⟩ := hb.up_inv
+      have step := quick_equal n c.1
+      have e : EqualIn Γ v w B1 := by
+        rcases c.2 with q | q
+        · exact v1.equal.equal (quick_equal n q)
+        · obtain ⟨S, q⟩ := holds_some q
+          obtain ⟨e, t1, _⟩ := trusted_heads ih k q (eval_tracked k n v1) (eval_tracked k n v2)
+          exact ((e.equalLeft (eval_equal false n Γ v).symm).equal (eval_equal false n Γ w).symm).conv t1
+      refine ⟨fun σ τ f => ?_, s1, (s2.symm.equal step.symm).symm⟩
+      obtain ⟨P, h1, _, h3⟩ := e σ τ f
+      obtain ⟨Q, h4, h5⟩ := (s1.left σ τ f).means
+      exact ⟨Q, h4, h5, h4.good.join (wide σ τ f P Q h1 h4 _ _ h3) (Join.one (.up (.refl _))).symm (Join.one (.up (.refl _))).symm⟩
     · cases h
   · obtain ⟨W, h1, h⟩ := Option.bind_eq_some_iff.mp h
     obtain ⟨W', h2, h⟩ := Option.bind_eq_some_iff.mp h
@@ -420,6 +448,205 @@ theorem right_calls {a b as T r : Term} (h : compare M (n + 1) (.calls Γ a b as
     exact h3
   · cases h
 
+/-! ### Terms that wait for a value -/
+
+theorem right_arms {d i : Nat} {ps v arms arms' A r : Term} {Cs : List Ctor} (h : compare M (n + 1) (.arms Γ d ps v arms arms' A i Cs) = some r) :
+    Right M (.arms Γ d ps v arms arms' A i Cs) r := by
+  intro j C hC
+  simp only [compare] at h
+  split at h
+  · simp at hC
+  · split at h
+    · rename_i T arm arm' hT harm harm'
+      have h := when_true h
+      simp only [Bool.and_eq_true] at h
+      cases j with
+      | zero => cases hC; exact ⟨T, arm, arm', hT, harm, harm', fun ha hb s => trusted_same ih k h.1 ha hb s⟩
+      | succ j =>
+        obtain ⟨r, h⟩ := holds_some h.2
+        have := ih _ r h k j C hC
+        rwa [show i + 1 + j = i + (j + 1) by omega] at this
+    · cases h
+
+theorem right_params {as bs t r : Term} (h : compare M (n + 1) (.params Γ as bs t) = some r) : Right M (.params Γ as bs t) r := by
+  intro T0 T0' X X' T T' T1 T1' S S' B ht ht' s0 s0' total total' s s' has g hbs
+  simp only [compare] at h
+  split at h
+  · rename_i a as _ b bs _ A t
+    have h := when_true h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨⟨rfl, rfl⟩, h1⟩, h2⟩ := h
+    obtain ⟨r, h2⟩ := holds_some h2
+    cases has with
+    | arg ha has =>
+    cases hbs with
+    | arg hb hbs =>
+    cases ht with
+    | lam hA ht =>
+    cases ht' with
+    | lam _ ht' =>
+    cases total with
+    | ret => intro σ τ f; exact ((s σ τ f).ends (.inl rfl)).elim
+    | all => intro σ τ f; exact ((s σ τ f).ends (.inr rfl)).elim
+    | @pi _ A1 T total =>
+    cases total' with
+    | ret => intro σ τ f; exact ((s' σ τ f).ends (.inl rfl)).elim
+    | all => intro σ τ f; exact ((s' σ τ f).ends (.inr rfl)).elim
+    | @pi _ A2 T' total' =>
+      have s0 : CallsIn Γ (Term.pi _ A _) (Term.pi _ A1 (addLast .many X T)) := s0
+      have s0' : CallsIn Γ (Term.pi _ A _) (Term.pi _ A2 (addLast .many X' T')) := s0'
+      have sA := s0.param.trans s.param
+      have ha := ha.conv sA.symm
+      have hb := hb.conv (s0'.param.trans s'.param).symm
+      have e := trusted_same ih k h1 ha hb sA.left
+      have n1 := s0.inst ha.equal
+      have n2 := s0'.inst e
+      obtain ⟨Y, y⟩ := addLast_subst total .many X (Term.single a)
+      obtain ⟨Y', y'⟩ := addLast_subst total' .many X' (Term.single b)
+      unfold Term.inst at n1 n2
+      rw [y] at n1
+      rw [y'] at n2
+      exact .next (e.conv sA) (ih _ r h2 k _ _ _ _ _ _ _ _ _ _ _ (ht.move _ _ (ha.single sA.left)) (ht'.move _ _ (ha.single sA.left)) n1 n2 (pis_subst_total total _).2 (pis_subst_total total' _).2
+        (s.inst (ha.equal.conv s0.param)) (s'.inst ((hb.equal).conv s0'.param)) has g hbs)
+  · cases has
+    cases hbs
+    exact .none g
+  · cases h
+
+omit ih k in
+/-- An `if` that tests a function is equal to its first branch. -/
+theorem taken_right {a t A : Term} (h : taken n Γ a = some t) (ha : Tracked M (.term Γ a A)) : Tracked M (.term Γ t A) ∧ EqualIn Γ a t A := by
+  unfold taken at h
+  split at h
+  · rename_i v D F w y t _ u
+    split at h
+    · rename_i m he
+      split at h
+      · subst_vars
+        cases h
+        obtain ⟨hP, _, decides, B, ht, _, s⟩ := ha.ite_inv
+        -- The test belongs to a function type.
+        have hv : EqualIn Γ w w F := by
+          obtain ⟨_, p⟩ := hP.type_inv
+          obtain ⟨T, S, _, hf, htele, has, _, _, _⟩ := p.parts.2.1.app_inv
+          have calls := ((hf.atom_inv (T := Prim.ty .truthy) rfl).2.symm.calls' htele).symm
+          obtain ⟨A1, T1, rfl, hF, has⟩ := has.arg_inv
+          obtain ⟨A2, T2, e, hv, _⟩ := has.arg_inv
+          have calls : CallsIn Γ (Term.pi .erased type0 (Term.pi .many (var 0) (ret .total (base .bool)))) (Term.pi .erased A1 T1) := calls
+          have := calls.inst (hF.equal.conv calls.param.symm)
+          rw [e] at this
+          exact hv.equal.conv (CallsIn.param (π := .many) (A := F) (T := ret .total (base .bool)) this).symm
+        have truth (σ τ : Nat → Term) (f : Suits Γ σ τ) : ∃ x, Steps (w.subst σ) x ∧ x.shape = some .function := by
+          obtain ⟨R, h1, _, h3⟩ := hv σ τ f
+          have step := (eval_equal true n Γ F).join f.fits.fills
+          obtain ⟨_, _, rfl⟩ := (h1.join step).function_inv (b := false) (n := m) (ending_subst he)
+          exact ((flat_iff.mp h3).1 rfl).1
+        have known (σ τ : Nat → Term) (f : Suits Γ σ τ) : Holds ((eq D (app (prim .truthy) (arg .erased F (arg .many w done))) y).subst σ) := by
+          obtain ⟨x, _, s, h1, _, h3, _, h4, _⟩ := decides σ τ f
+          obtain ⟨x', h5, h6⟩ := truth σ τ f
+          cases shape_unique h1 h5 h3 h6
+          exact h4.mp rfl
+        have ht := ht.move _ _ (hP.learn known)
+        rw [show (B.shift 1).subst (Term.single shown) = B from shift_inst B _] at ht
+        have ht := ht.conv s
+        refine ⟨ht, fun σ τ f => ?_⟩
+        obtain ⟨x, h5, h6⟩ := truth σ τ f
+        refine (ht.equal σ τ f).join ?_ (.refl _)
+        rw [show (t.subst (Term.single shown)).subst σ = (t.subst (liftSubst σ)).inst shown from inst_subst t shown σ]
+        exact ((Join.node (g := .ite) ⟨_, h5, .refl _⟩ (.refl _)).trans (.one (.iteTrue h6 rfl (.refl _)))).symm
+      · cases h
+    · cases h
+  · cases h
+
+theorem right_waiting (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.waiting Γ a b A) = some r) : Right M (.waiting Γ a b A) r := by
+  intro ha hb sA
+  simp only [compare] at h
+  split at h
+  · have step {c : Term} (hc : Tracked M (.term Γ c A)) : Tracked M (.term Γ ((taken n Γ c).getD c) A) ∧ EqualIn Γ c ((taken n Γ c).getD c) A := by
+      cases ht : taken n Γ c with
+      | none => exact ⟨hc, hc.equal⟩
+      | some t => exact taken_right ht hc
+    exact (step ha).2.trans ((ih _ r h k (step ha).1 (step hb).1 sA).trans (step hb).2.symm)
+  split at h
+  · have h := when_true h
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+    obtain ⟨p1, q1, d1, B1, t1, u1, s1⟩ := ha.ite_inv
+    obtain ⟨p2, q2, d2, B2, t2, u2, s2⟩ := hb.ite_inv
+    have sP := (trusted_types ih k h1 p1 p2).same
+    have sQ := (trusted_types ih k h2 q1 q2).same
+    have t2 := t2.move _ _ (sP.moves (π := .erased) (ρ := .erased))
+    have u2 := u2.move _ _ (sQ.moves (π := .erased) (ρ := .erased))
+    rw [subst_var, subst_var] at t2 u2
+    exact ite_equal d1 d2 sP sQ (trusted_same ih k.add h3 (t1.conv (s1.weaken _)) (t2.conv (s2.weaken _)) (sA.weaken _))
+      (trusted_same ih k.add h4 (u1.conv (s1.weaken _)) (u2.conv (s2.weaken _)) (sA.weaken _))
+  · rename_i c v arms c' v' arms' _
+    obtain ⟨S, h1, h⟩ := Option.bind_eq_some_iff.mp h
+    split at h
+    · rename_i d ps hS
+      split at h
+      · rename_i D hD
+        have h := when_true h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+        obtain ⟨⟨⟨rfl, rfl⟩, frozen⟩, h2⟩ := h
+        obtain ⟨r, h2⟩ := holds_some h2
+        obtain ⟨d1, ps1, B1, D1, v1, hD1, _, arms1, _, s1⟩ := ha.mat_inv
+        obtain ⟨d2, ps2, B2, D2, v2, hD2, _, arms2, _, s2⟩ := hb.mat_inv
+        obtain ⟨e, t1, t2⟩ := trusted_heads ih k h1 (eval_tracked k n v1) (eval_tracked k n v2)
+        have step := eval_equal true n Γ S
+        rw [hS] at step
+        have sS := t1.left.equal step
+        have e := ((e.equalLeft (eval_equal false n Γ v).symm).equal (eval_equal false n Γ v').symm).conv sS
+        have t1 := (t1.symm.equal step).symm
+        have t2 := (t2.symm.equal step).symm
+        have found := ih _ r h2 k
+        intro σ τ f
+        have facts := hM d D hD
+        obtain ⟨P, p1, _, p3⟩ := e σ τ f
+        obtain ⟨PB, b1, b2⟩ := (sA σ τ f).means
+        refine ⟨PB, b1, b2, facts.arms frozen p1 p3 b1 fun i C hC => ?_⟩
+        obtain ⟨T, arm, arm', hT, harm, harm', eq⟩ := found i C hC
+        rw [Nat.zero_add] at harm harm' eq
+        have hps := ((facts.ctors i C hC).fields hT).1
+        -- Both scrutinees have the data type `d`, seen with these values of the variables.
+        have look {d1 : Nat} {ps1 B1 v0 arm0 arms0 : Term} {D1 : Data} (hD1 : M.data d1 = some D1) (t1 : SameIn Γ (dataType d ps) (dataType d1 ps1)) (s1 : SameIn Γ B1 A)
+            (h0 : EqualIn Γ v0 v (dataType d ps)) (harm : arms0.nthCase i = some arm0)
+            (arms1 : ∀ (i : Nat) (C : Ctor), D1.ctors[i]? = some C → ∃ T arm, ps1.applyType C.ty = some T ∧ Telescope T ∧ IsArgs ps1 ∧ ps.argCount = ps1.argCount ∧
+              arms0.nthCase i = some arm ∧ Tracked M (.term Γ arm (armFor d1 i C T v0 B1 ps1))) : Tracked M (.term Γ arm0 (armFor d i C T v A ps)) := by
+          cases same_data_name (t1 σ τ f)
+          rw [hD] at hD1
+          cases hD1
+          obtain ⟨T1, _, hT1, _, _, _, harm1, h1⟩ := arms1 i C hC
+          cases harm.symm.trans harm1
+          exact h1.conv (facts.arms_same hC frozen hT1 hT (h0.conv t1) t1.symm s1)
+        have t := eq (look hD1 t1 s1 e.left harm arms1) (look hD2 t2 s2 e.symm harm' arms2) (facts.arms_same hC frozen hT hT e.left sS.right sA)
+        obtain ⟨R, r1, _, r3⟩ := t σ τ f
+        obtain ⟨_, R, hR, rfl⟩ := r1.head (isTele_subst (by have := ((facts.ctors i C hC).fields hT).2.1; cases this <;> exact trivial) σ)
+        exact ⟨T, arm, arm'.subst τ, R, hT, harm, nthCase_subst τ harm', hR, (flat_iff.mp r3).2⟩
+      · cases h
+    · cases h
+  · split at h
+    · rename_i _ F as _ G bs π T t ht
+      have h := when_true h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      obtain ⟨⟨rfl, rfl⟩, h2⟩ := h
+      obtain ⟨r, h2⟩ := holds_some h2
+      obtain ⟨T1, S1, B1, f1, he1, as1, g1, _, s1⟩ := ha.app_inv
+      obtain ⟨T2, S2, B2, f2, he2, as2, g2, _, s2⟩ := hb.app_inv
+      obtain ⟨U1, X1, F1, total1, _, t1⟩ := f1.fix_inv
+      obtain ⟨U2, X2, F2, total2, _, t2⟩ := f2.fix_inv
+      have F1 := eval_tracked k n F1
+      have F2 := eval_tracked k n F2
+      rw [ht] at F1 F2
+      obtain ⟨V1, _, v1, e1, w1⟩ := F1.fn_form (.inl ⟨_, _, _, rfl⟩)
+      obtain ⟨V2, _, v2, e2, w2⟩ := F2.fn_form (.inl ⟨_, _, _, rfl⟩)
+      obtain ⟨_, y1⟩ := total1.ending
+      obtain ⟨_, y2⟩ := total2.ending
+      have := ih _ r h2 k _ _ _ _ _ _ _ _ _ _ _ v1 v2 (w1.calls e1) (w2.calls e2) total1 total2 (t1.calls y1) (t2.calls y2) as1 g1 as2
+      exact (this.call he1 f1.equal s1.left).conv s1
+    · cases h
+  · cases h
+
 theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same Γ a b A) = some r) : Right M (.same Γ a b A) r := by
   intro ha hb s
   simp only [compare] at h
@@ -436,7 +663,11 @@ theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same
   · exact ha.equal.equal (quick_equal n h)
   · exact statement_equal h ha.equal hb.equal
   split at h
-  · exact (trusted_types ih k h (.type ha) (.type hb)).at_sort ha.equal hb.equal
+  · simp only [Bool.or_eq_true] at h
+    rcases h with h | h
+    · exact (trusted_types ih k h (.type ha) (.type hb)).at_sort ha.equal hb.equal
+    · obtain ⟨r, h⟩ := holds_some h
+      exact ((ih _ r h k (eval_tracked k n ha) (eval_tracked k n hb) s).equalLeft (eval_equal false n Γ a).symm).equal (eval_equal false n Γ b).symm
   · split at h
     · rename_i he
       obtain ⟨e, he⟩ := Option.isSome_iff_exists.mp he
@@ -449,13 +680,15 @@ theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same
       obtain ⟨R, hR, rfl⟩ := h1.function_inv (b := e.1) (n := e.2) (ending_subst he)
       exact ⟨_, h1, h2, flat_iff.mpr ⟨fun e => ⟨((flat_iff.mp h3).1 e).1, ((flat_iff.mp h6).1 e).2⟩, calls σ τ f R hR⟩⟩
     · simp only [Bool.or_eq_true] at h
-      rcases h with (h | h) | h
+      rcases h with (h | h | h) | h
       · obtain ⟨T, h⟩ := holds_some h
         obtain ⟨e, t, _⟩ := trusted_heads ih k h ha hb
         exact e.conv t
       · obtain ⟨T, h⟩ := holds_some (Bool.and_eq_true _ _ ▸ h).2
         obtain ⟨e, t, _⟩ := trusted_heads ih k h (eval_tracked k n ha) (eval_tracked k n hb)
         exact ((e.conv t).equalLeft (eval_equal false n Γ a).symm).equal (eval_equal false n Γ b).symm
+      · obtain ⟨r, h⟩ := holds_some h
+        exact ((ih _ r h k (eval_tracked k n ha) (eval_tracked k n hb) s).equalLeft (eval_equal false n Γ a).symm).equal (eval_equal false n Γ b).symm
       · split at h
         · split at h
           · split at h
@@ -496,6 +729,10 @@ theorem compare_right {M : Module} (hM : Facts M) (n : Nat) : Trusted M n := by
     | teles => exact right_teles ih k h
     | heads => exact right_heads ih k hM h
     | args => exact right_args ih k h
+    | waiting => exact right_waiting ih k hM h
+    | arms => exact right_arms ih k h
+    | params => exact right_params ih k h
+    | progs | progArgs => exact trivial
 
 /-- **Two terms that the kernel finds equal are equal.** -/
 theorem equalAt_right {M : Module} (hM : Facts M) {n : Nat} {Γ : Ctx} {a b A : Term} (h : equalAt M n Γ a b A = true) (k : KnownValues M Γ)
