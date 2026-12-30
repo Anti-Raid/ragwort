@@ -1,8 +1,9 @@
 # Experimental plan: a dependently typed kernel for typed ragwort
 
-Status: **plan of 2026-12-30, nothing is built.** [SPEC.md](SPEC.md) still describes what the checker does. Where this plan differs from it, section 13 says so.
+Status: **plan of 2026-12-30.** The Rust kernel is not built. The rules are being written in Lean in [`proofs/typekernel`](../../proofs/typekernel/README.md), and where the two disagree, the Lean version is right.
+ [SPEC.md](SPEC.md) still describes what the checker does. Where this plan differs from it, section 13 says so.
 
-Typed ragwort gets one core language in which types are ordinary terms, as in Lean 4, and in which each variable says how often it may be used, as in Idris 2. A small **kernel** checks fully explicit programs in that language. Today's checker becomes the **elaborator**: it infers what the source leaves out and hands an explicit program to the kernel. Ordinary code keeps today's linear path.
+Typed ragwort gets one core language in which types are ordinary terms, as in Lean 4, and in which each variable says how often it may be used, as in Idris 2. A small **kernel** checks fully explicit programs in that language. Today's checker becomes the **elaborator**: it infers what the source leaves out and hands an explicit program to the kernel. Ordinary code must stay linear to check.
 
 Priorities, in this order: soundness, expressiveness, room to make it fast. The amount of code does not decide anything here.
 
@@ -38,7 +39,7 @@ kernel program        every type argument, cast, proof and use count written out
 accepted ──► erase ──► must equal the resolved terms ──► compiler
 ```
 
-1. **The kernel is a crate of its own** and shares no code with the elaborator, not even `ty.rs`. A mistake must then be made twice to get through.
+1. **The kernel is a crate of its own**, `runtime/typekernel`, and depends on nothing. The elaborator depends on it only to build kernel programs. It does not use the kernel's rules or its equality, so a mistake must be made twice to get through.
 2. **The kernel checks the program that runs.** Erasing the kernel program must give back the resolved terms of the source. This is one linear comparison. Without it, a bug in the elaborator could get a different program checked than the one that is compiled.
 3. **The kernel never guesses.** It has no metavariables, no overloads and no search. If something is missing, the program is rejected as an internal error of the elaborator.
 4. **The kernel runs on all typed code by default.** It can become optional later if measurements ask for it, but not for code whose types the compiler trusts.
@@ -61,14 +62,15 @@ accepted ──► erase ──► must equal the resolved terms ──► compi
 s ::= Type ℓ | Prop ℓ                 sorts, ℓ = 0, 1, 2, ...
 
 t, A ::= x | s | literal | primitive
-       | Π(π x : A) →ε B              function type, B may mention x
-       | λ(π x : A). t | t u
+       | Π(π̄ x̄ : Ā) →ε B              function type, later types and B may mention x̄
+       | λε(π̄ x̄ : Ā). t | t ā         all arguments at once
        | let π x : A = t in u
        | D ā | C ā                    declared type, constructor
-       | match | if
+       | match | if | v.k
        | fix                          recursion, see 3.5
        | a =_A b | refl | transport P p t
-       | False | absurd A p
+       | False | absurd A p | arith
+       | pack t p | value w | evidence w
        | up B t                       to a wider type
        | down B x p̄                   to a narrower type, with evidence
        | perform | handle | cells, guards, continuations   (mode prog)
@@ -105,7 +107,7 @@ In Idris 2, `1` means exactly once. Here a handler may drop `k` to leave early, 
 
 ### 3.4 Universes and propositions
 
-`Type 0 : Type 1 : Type 2 …`. Without levels, `Type : Type` would make `False` provable. Users do not write levels; the elaborator finds them, and moves between levels are explicit in the kernel.
+`Type 0 : Type 1 : Type 2 …`. Without levels, `Type : Type` would make `False` provable. Users do not write levels; the elaborator finds them, and moves between levels are explicit in the kernel, as `up`.
 
 `Prop ℓ` holds statements. Any two proofs of one statement are equal, and proofs are always erased. Two differences from Lean:
 
@@ -145,83 +147,232 @@ The first rule is deliberately weak, so that it is easy to get right. Everything
 - Inequalities are never part of type equality. The elaborator finds the proof (which facts to add up, with which factors), and the kernel checks the sum.
 - `Float` arithmetic does not compute in types. The kernel would have to match the runtime bit for bit, including `NaN`.
 
-## 4. Kernel rules for stages 1 and 2
+## 4. The kernel rules
 
-`Γ ⊢ε t : A ▹ U` reads: `t` has type `A`, running it has mode `ε`, and it uses the variables of `Γ` as `U` says. `Γ ⊢0 t : A` is the same with mode `total` and `U` ignored. `≡` is type equality, `≤` is subtyping.
+These are all rules, for all stages. The number in brackets after a name is the stage that adds it. Two things are left out until they are designed: `(Record fields)` for plain tables, and quotients or other new kinds of data.
+
+### 4.0 How to read them
 
 ```text
-(Var)     x :π A ∈ Γ
-          ─────────────────────────   prog instead of total if a `set!` assigns x
-          Γ ⊢total x : A ▹ {x: 1}
-
-(Sort)    Type ℓ : Type (ℓ+1)         Prop ℓ : Type (ℓ+1)
-
-(Pi)      Γ ⊢0 A : s₁ ℓ₁     Γ, x :0 A ⊢0 B : s₂ ℓ₂
-          ─────────────────────────────────────────────
-          Γ ⊢0 Π(π x : A) →ε B : s₂ (max ℓ₁ ℓ₂)
-
-(Lam)     Γ, x :π A ⊢ε t : B ▹ (U, x: ρ)     ρ ≤ π
-          ─────────────────────────────────────────────
-          Γ ⊢total λ(π x : A). t : Π(π x : A) →ε B ▹ U
-
-(App)     Γ ⊢δ f : Π(π x : A) →ε B ▹ U     Γ ⊢total a : A ▹ V
-          ───────────────────────────────────────────────────   if π = 0: Γ ⊢0 a : A
-          Γ ⊢(δ ⊔ ε) f a : B[a/x] ▹ U + π·V
-
-(App-P)   Γ ⊢δ f : Π(π x : A) →ε B ▹ U     Γ ⊢prog a : A ▹ V     x not in B     π ≠ 0
-          ─────────────────────────────────────────────────────────────────────────────
-          Γ ⊢prog f a : B ▹ U + π·V
-
-(Let)     Γ ⊢total t : A ▹ U     Γ, x :π A := t ⊢ε u : B ▹ (V, x: ρ)     ρ ≤ π
-          ────────────────────────────────────────────────────────────────────
-          Γ ⊢ε let π x : A = t in u : B[t/x] ▹ π·U + V
-
-(Let-P)   Γ ⊢prog t : A ▹ U     Γ, x :π A ⊢ε u : B ▹ (V, x: ρ)
-          ρ ≤ π     π ≠ 0     x not in B
-          ────────────────────────────────────────────────────────────────────
-          Γ ⊢prog let π x : A = t in u : B ▹ π·U + V
-
-(Eq)      Γ ⊢ε t : A ▹ U     A ≡ B     Γ ⊢0 B : s ℓ
-          ─────────────────────────────────────────
-          Γ ⊢ε t : B ▹ U
-
-(Up)      Γ ⊢ε t : A ▹ U     A ≤ B
-          ─────────────────────────
-          Γ ⊢ε up B t : B ▹ U
-
-(If)      Γ ⊢total b : Bool ▹ U
-          Γ, p :0 (b = #t) ⊢ε t : P #t ▹ V      Γ, q :0 (b = #f) ⊢ε u : P #f ▹ W
-          ───────────────────────────────────────────────────────────────────────
-          Γ ⊢ε if b t u : P b ▹ U + (V ⊔ W)
-
-(Down)    x not assigned     Γ ⊢0 p̄ : results of tests on x     the test table allows A to B with p̄
-          ─────────────────────────────────────────────────────────────────────────────────────────
-          Γ ⊢total down B x p̄ : B ▹ {x: 1}
-
-(Transp)  Γ ⊢0 p : a =_A b     Γ ⊢0 P : Π(x : A) →total Type ℓ     Γ ⊢ε t : P a ▹ U
-          ──────────────────────────────────────────────────────────────────────────
-          Γ ⊢ε transport P p t : P b ▹ U          and  transport P p t ≡ t  if  a ≡ b
-
-(Absurd)  Γ ⊢0 p : False
-          ───────────────────────────
-          Γ ⊢total absurd A p : A ▹ 0
-
-(Perform) Γ ⊢δ f : Effect (r : Q) (R r) ▹ U     Γ ⊢total a : Q ▹ V
-          ─────────────────────────────────────────────────────────
-          Γ ⊢prog perform f a : R[a/r] ▹ U + V
-
-(Handle)  Γ ⊢prog body : B ▹ U
-          Γ ⊢total fᵢ : Effect (r : Qᵢ) (Rᵢ r) ▹ Vᵢ
-          Γ, v :ω Qᵢ, k :πᵢ (Π(ω a : Rᵢ[v/r]) →prog B) ⊢prog armᵢ : B ▹ (Wᵢ, k: ρᵢ)     ρᵢ ≤ πᵢ
-          ─────────────────────────────────────────────────────────────────────────────
-          Γ ⊢prog handle body [(fᵢ v k) armᵢ]… : B ▹ ω·(U + ΣVᵢ + ΣWᵢ)
+Γ                      the variables in scope: x :π A, or x :π A := v if the value is known
+Γ ⊢ε t : A ▹ U         t has type A, running it has mode ε, and it uses variables as U says
+Γ ⊢0 t : A             t is erased: it must be total, and no use inside it counts
+A ≡ B                  A and B are the same type (4.7)
+A ≤ B                  every value of A is also a value of B (4.8)
+x̄ : Ā                  a list x₁ : A₁, x₂ : A₂, ... in which later types can mention earlier variables
+B[a/x]                 B with a in place of x
+δ ⊔ ε                  the larger mode, total ≤ e ≤ prog
 ```
 
-- If the test of an `if` is `prog`, the branches get no evidence and the type does not mention the test. `match` follows the same pattern: each arm gets the fields and an erased proof that the value equals that constructor.
-- `handle` counts everything as `ω`, since an arm can run again for the next `perform`.
-- Equality on functions includes `(λx. f x) ≡ f`. Struct values without mutable fields are equal if their fields are.
-- **Subtyping stays out of type equality.** It is looked at only where an `up` stands. The kernel has its own version of the rules in SPEC.md section 4, plus `→total ≤ →prog` and `Nat ≤ Int`.
-- **Narrowing becomes evidence.** Today `narrow.rs` is trusted. In the kernel, `down` names the test that justifies it, so a wrong narrowing is refused.
+Four conditions hold everywhere:
+
+1. Every type in a rule is itself checked with `⊢0`.
+2. If `A : Prop`, a term of type `A` must be total, a variable of type `A` must have count `0`, and a function with result `A` must have a total arrow. Kernel programs mark such a function type, since it is a statement itself ("for all"). Programs hand out proofs only inside data, as erased fields.
+3. Leaving the scope of `x :π A` with use `ρ` needs `ρ ≤ π`.
+4. Types and proofs exist only in erased places. A type cannot be an ordinary argument, since erasure would leave nothing to pass.
+
+**Functions take all their arguments at once.** `(f a b)` is one call with two arguments, as at run time, and `(-> () Int)` takes none. A call that omits an argument is refused.
+
+### 4.1 Variables, constants, sorts
+
+```text
+(Var) [1]       x :π A ∈ Γ                         ⇒  Γ ⊢total x : A ▹ {x: 1}
+(Late) [1]      as (Var), with mode prog, if some `set!` assigns x, or if x is a `letrec` or module variable
+                that is read before its definition is finished
+(Const) [1]     c : A is defined or primitive      ⇒  Γ ⊢total c : A[l̄, ε] ▹ 0
+                a definition can leave levels l̄ and one mode e open, and each use picks them
+(Lit) [1]       a literal has its type: 3 : Int, "s" : String, 'red : Colour, ...
+(Sort) [1]      Type ℓ : Type (ℓ+1)                Prop ℓ : Type (ℓ+1)
+```
+
+### 4.2 Functions and `let`
+
+```text
+(Pi) [1]        Γ ⊢0 Āᵢ : sort ℓᵢ      Γ, x̄ ⊢0 B : s ℓ
+                ⇒  Γ ⊢0 Π(π̄ x̄ : Ā) →ε B : s (max ℓ̄ᵢ ℓ)
+
+(Lam) [1]       Γ, x̄ :π̄ Ā ⊢δ t : B ▹ U     δ ≤ ε
+                ⇒  Γ ⊢total λε(π̄ x̄ : Ā). t : Π(π̄ x̄ : Ā) →ε B ▹ U
+
+(App) [1]       Γ ⊢δ f : Π(π̄ x̄ : Ā) →ε B ▹ U
+                each argument aᵢ : Aᵢ[ā/x̄] ▹ Vᵢ with mode γᵢ
+                πᵢ = 0 ⇒ aᵢ is erased        γᵢ ≠ total ⇒ no later type and not B mentions xᵢ
+                ⇒  Γ ⊢(δ ⊔ γ̄ ⊔ ε) f ā : B[ā/x̄] ▹ U + Σ πᵢ·Vᵢ
+
+(Opt) [1]       a function type can end in optional parameters and a rest parameter. No type mentions them.
+                inside: x : A with a default d : A, and the rest is a (List A). A call may leave them out
+(Case) [1]      a `case->` function has several parameter lists. A call uses the first one that takes its number of arguments
+
+(Let) [1]       Γ ⊢total t : A ▹ U     Γ, x :π A := t ⊢ε u : B ▹ V
+                ⇒  Γ ⊢ε let π x : A = t in u : B[t/x] ▹ π·U + V
+
+(Let-P) [1]     Γ ⊢δ t : A ▹ U     δ ≠ total     π ≠ 0     Γ, x :π A ⊢ε u : B ▹ V     x not in B
+                ⇒  Γ ⊢(δ ⊔ ε) let π x : A = t in u : B ▹ π·U + V
+
+(Values) [1]    (values ā) : (Values Ā), only as the result of a function or the value of `let-values`. It is not a value itself
+```
+
+A sequence `(begin a b)` is a `let` whose variable is not used.
+
+### 4.3 Data
+
+```text
+(Data) [1]      data D (p̄ : P̄) : Type ℓ with constructors Cⱼ (π̄ x̄ : F̄ⱼ)
+                every field type is at level ≤ ℓ. D occurs in a field only as a whole field type, below other data at a
+                parameter that is used positively, in the result of a function field, in a function field with a prog arrow, in a
+                mutable field, or in a box. A field has the count 0 or ω. No type mentions a mutable field
+
+(Con) [1]       ā fits the fields of C             ⇒  C p̄ ā : D p̄, with modes and uses as in (App)
+
+(Match) [1]     Γ ⊢total v : D p̄ ▹ U      D has no mutable fields
+                for each constructor Cⱼ:  Γ, x̄ :(π̄ⱼ) F̄ⱼ, q :0 (v = Cⱼ p̄ x̄) ⊢ε tⱼ : M (Cⱼ p̄ x̄) ▹ Vⱼ
+                ⇒  Γ ⊢ε match v {tⱼ} : M v ▹ U + larger of V̄ⱼ
+(Match-P) [1]   as (Match) for any other v, with mode prog: no q, and the result type does not mention v
+                an arm that cannot happen is `absurd`, and the source need not write it
+
+(Match-N) [3]   the same for n : Nat, with the arms `0` and `m + 1`, where q :0 (n = m + 1)
+
+(If) [1]        Γ ⊢total b : A ▹ U
+                Γ, q :0 (truthy b = #t) ⊢ε t : M #t ▹ V        Γ, q :0 (truthy b = #f) ⊢ε u : M #f ▹ W
+                ⇒  Γ ⊢ε if b t u : M (truthy b) ▹ U + larger of V, W
+                a test that is not total gives no q. `truthy` is false for #f, #nil and #none. If b is a Bool, q says (b = #t) or (b = #f)
+
+(Field) [1]     v : S     ⇒  v.k : Fₖ      total for an immutable field, prog for a mutable one
+(Field-Set) [1] v : S, k mutable, a : Fₖ   ⇒  Γ ⊢prog set v.k a : Void
+```
+
+### 4.4 Proofs
+
+```text
+(Eq-Type) [1]   a, b : A, A : Type ℓ               ⇒  (a = b) : Prop ℓ
+(Refl) [1]      a ≡ b                              ⇒  refl : (a = b)
+(Transp) [2]    Γ ⊢0 p : (a =_A b)     Γ ⊢0 M : Π(x : A) →total Type ℓ     Γ ⊢ε t : M a ▹ U
+                ⇒  Γ ⊢ε transport M p t : M b ▹ U
+(Absurd) [1]    Γ ⊢0 p : False                     ⇒  Γ ⊢total absurd A p : A ▹ 0
+(Prop-Data) [4] And, Or, Exists and user-defined statements are data in Prop. `match` on their proofs only gives proofs
+
+(Where) [3]     T : Type ℓ, P : Prop ℓ'            ⇒  {x : T | P} : Type (max ℓ ℓ')
+                t : T total, p :0 P[t/x]           ⇒  pack t p : {x : T | P}
+                w : {x : T | P}                    ⇒  value w : T,   and erased   evidence w : P[value w/x]
+
+(Arith) [3]     facts hᵢ :0 (eᵢ ≤ fᵢ) over Nat or Int, and whole numbers cᵢ ≥ 0
+                Σ cᵢ·(fᵢ − eᵢ) has the standard form of a negative number
+                ⇒  arith c̄ h̄ : False
+(Antisym) [3]   (a ≤ b) and (b ≤ a)                ⇒  (a = b)
+```
+
+`(a ≤ b)` stands for `((<= a b) = #t)`. A failed test gives `b + 1 ≤ a`, and `0 ≤ n` holds for each `n : Nat`.
+
+### 4.5 Recursion
+
+```text
+(Fix) [2]       Γ, f : Π(π̄ x̄ : Ā) →ε B, x̄ ⊢ε t : B, ε is total or e
+                f occurs in t only as the function of a call, and argument number i of each such call is smaller than xᵢ
+                ⇒  fixᵢ f = λ(x̄). t : Π(π̄ x̄ : Ā) →ε B
+                smaller than xᵢ: a field of the same data type, bound by a `match` on xᵢ or on something smaller than xᵢ
+
+(Fix-M) [4]     as (Fix) with ε = total, and a measure m : Nat instead of i
+                each call f ā carries a proof of (m[ā/x̄] + 1 ≤ m)
+                it never unfolds in types. It gives the theorem  f x̄ = t  instead
+
+(Rec) [1]       Γ, f̄ : Ā (Late) ⊢ λs or other terms t̄ : Ā     ⇒  letrec, named `let`, and modules
+                a function that calls itself this way has a prog arrow
+```
+
+### 4.6 Programs
+
+Everything here has mode `prog`.
+
+```text
+(Set) [1]       x : A assigned, a : A              ⇒  set! x a : Void
+
+(Effect) [1]    Q : Type 0, r : Q ⊢ R : Type 0     ⇒  (Effect (r : Q) R) : Type 0       R mentions r from stage 2 on
+(Make) [1]      make-effect : (Effect (r : Q) R)
+(Perform) [1]   f : (Effect (r : Q) R), a : Q total ⇒  perform f a : R[a/r]
+(Handle) [1]    body : B ▹ U       fᵢ : (Effect (r : Qᵢ) Rᵢ) ▹ Vᵢ
+                Γ, v :ω Qᵢ, k :πᵢ (Π(ω a : Rᵢ[v/r]) →prog B) ⊢ armᵢ : B ▹ Wᵢ
+                ⇒  handle body {fᵢ v k ⇒ armᵢ} : B ▹ ω·(U + ΣVᵢ + ΣWᵢ)
+
+(Guard) [1]     body : B ▹ U     Γ, x :ω Any ⊢ h : B ▹ V     ⇒  guard body {x ⇒ h} : B ▹ U + V
+                the sum and not the larger one, as the body can stop halfway
+
+(Assert) [1]    t : A, A ≤ Any or A ≤ T, a run-time test decides T     ⇒  assert-type T t : T
+(App-Any) [1]   f : Any, ā : Any                   ⇒  f ā : Any
+                kernel programs mark such a call, since only it keeps its checks when the compiler trusts types
+```
+
+`raise`, `call/cc`, `call/ec`, boxes, vectors, tables and coroutines need no rules. They are primitives with a type, for example `raise : (-> (Any) Never)`.
+
+### 4.7 When two types are the same
+
+`≡` is the smallest relation that respects the forms of terms and has the cases below. It does not look at types.
+
+```text
+(β) [1]         (λtotal x̄. t) ā  ≡  t[ā/x̄]
+(δ) [1]         a variable or constant with a known total value  ≡  that value
+(ζ) [1]         let x = t in u  ≡  u[t/x]
+(ι) [1]         match (C p̄ ā) {…}  ≡  the arm of C with ā,  (C ā).k ≡ aₖ,
+                if v t u ≡ t or u  for any value v: a literal, or a function
+(fix) [2]       (fixᵢ f = λx̄. t) ā  ≡  t[ā/x̄, fix/f]      only if aᵢ evaluates to a constructor or a number
+(η) [1]         f ≡ λtotal x̄. (f x̄)        v ≡ C v.k₁ … v.kₙ   for a struct without mutable fields
+(up) [1]        up B t  ≡  t,   down B x p̄ ≡ x,   value (pack t p) ≡ t
+(transp) [2]    transport M p t  ≡  t      if the two ends of p are equal
+(proof) [1]     proof p ≡ proof q           kernel programs mark proofs, and all marked proofs are equal
+(prim) [1]      a primitive marked as computing, applied to values  ≡  its result, for example (int? 5) ≡ #t
+(sum) [3]       sums over Nat and Int are equal if their standard forms are
+```
+
+**Calls and `let`s are marked as total or not, and only total ones are evaluated.** An effect is therefore never dropped or repeated. Evaluation does go into the bodies of `prog` functions. An earlier version of this plan forbade that, but then one type could evaluate to two results that never meet. In Lean it is proven that this cannot happen now.
+
+### 4.8 When a value fits a wider or narrower type
+
+Subtyping is used only where the program has an `up`:
+
+```text
+(Up) [1]        Γ ⊢ε t : A ▹ U     A ≤ B            ⇒  Γ ⊢ε up B t : B ▹ U
+
+A ≤ A                Never ≤ A                Type ℓ ≤ Type ℓ'  if ℓ ≤ ℓ'
+Nat ≤ Int ≤ BigInt ≤ Number                   Float ≤ Number
+A ≤ A?               Nil ≤ A?                 A? ≤ B?  if A ≤ B
+D.C p̄ ≤ D p̄          symbol enum ≤ Symbol     Null ≤ (List A)     (Pair A B) ≤ (List C)  if A ≤ C, B ≤ (List C)
+D p̄ ≤ D q̄            if pᵢ ≤ qᵢ where D only reads values of that parameter, and pᵢ ≡ qᵢ otherwise
+{x : T | P} ≤ T
+Π(π̄ x̄ : Ā) →δ B  ≤  Π(π̄ x̄ : Ā') →ε B'   if Ā' ≤ Ā, B ≤ B', δ ≤ ε, and the counts are the same
+A ≤ Any              if AnySafe(A)
+```
+
+Two details matter for the proofs:
+
+- A step from `A` to `C` through `B` needs `B` to be a valid type. The kernel checks this, since `B` need not occur anywhere else.
+- Function types are compared one parameter at a time. The types after a parameter are compared with that parameter at the narrower type `Ā'`. A "for all" statement is only a subtype of an equal one.
+
+`AnySafe(A)` is the list of SPEC.md section 3 with the changes of section 5 below. It needs `A : Type 0`.
+
+```text
+(Down) [1]      Γ ⊢0 p̄ : results of tests on x, and x is not (Late)     ⇒  Γ ⊢total down B x p̄ : B ▹ {x: 1}
+                a fixed table lists which tests allow which step:
+                (int? x) = #t      from Any or Number   to Int          and so on for each kind
+                (S? x) = #t        from Any             to S            S without parameters, indices or proofs
+                (none? x) = #t     from Any             to None
+                (nil? x) = #f      from A?              to A
+                (D.C? x) = #t      from D p̄             to D.C p̄
+                (D.C? x) = #f      from D p̄             to the only variant that is left
+```
+
+A function that comes out of `Any` always has a `prog` arrow.
+
+### 4.9 Modules and erasure
+
+```text
+(Define) [1]    · ⊢ε t : A       later code knows the value of a total definition, and only the type of another one
+(Prim) [1]      a primitive has the type, mode and computing mark of the kernel's table. This is trusted
+(Untyped) [1]   a plain `define` has type Any, or a procedure of Any. Each typed variable that it reads must be AnySafe,
+                and each one that it assigns must be Any
+(Export) [1]    what untyped modules can see must be AnySafe
+(Total) [2]     a `total:` definition is checked with ε = total, or with the mode e for its function parameters
+```
+
+Erasure removes types, erased arguments, erased fields, erased `let`s and proofs, and turns `up B t`, `down B x p̄`, `transport M p t`, `pack t p` and `value w` into the term inside. Arms that are `absurd` disappear. What remains must be the resolved source, term by term.
 
 ## 5. How this meets `Any`
 
@@ -283,7 +434,7 @@ The first rule is deliberately weak, so that it is easy to get right. Everything
 
 ## 7. The elaborator
 
-1. **Ordinary code takes today's path.** Generic calls with simple types keep the two-phase inference. Real unification is used only if a callee has a dependent parameter that must be inferred.
+1. **One path for all code in the end.** Stage 1 keeps the two-phase inference of `infer.rs`. Stage 2 adds general unification and runs both on the same programs. If the answers agree, `infer.rs` can be retired. No existing code is deleted without asking the user first. It is fine if this is slower at first (user, 2026-12-30): unification is then optimized, and the work limit bounds it meanwhile. Promise S5 must hold again before typed code is on by default.
 2. **Unification solves only cases with one answer** (a variable applied to different variables). Others wait until more is known. If one is left at the end, it is an error that asks for a type.
 3. **`match` on an indexed enum** solves the equations of the indices. An arm that cannot happen is left out, and the elaborator gives the kernel the proof.
 4. **Facts for inequalities** come from the tests around the code. The search is linear arithmetic with a limit, and gives a checkable proof.
@@ -296,7 +447,7 @@ The first rule is deliberately weak, so that it is easy to get right. Everything
 | Case | Work |
 |---|---|
 | Same id | None. Terms without free variables are stored once |
-| Both sides marked simple | Today's comparison |
+| Both sides marked simple | Compare part by part, without evaluation |
 | Same function on both sides | Compare the arguments first, unfold only if that fails |
 | Sums | Compare the standard forms |
 | Anything else | Unfold the newer definition first, lazily, and remember the result |
@@ -341,7 +492,24 @@ The slow path evaluates to closures and compares the results, instead of substit
 
 I know these papers from abstracts and summaries. The exact statements must be read before anything is built on them.
 
-A machine-checked proof of everything is a research project. A useful smaller goal is a proof of S1 and S3 for the stage 1 rules, then of S2 for the `total` part. If a stage has no proof, its document says so.
+### Proof policy
+
+The user decided on 2026-12-30 to keep one master version of the rules in Lean, from now on, and to change it along with them.
+
+- A promise without a proof is marked, and the build of the Lean project fails if the list of proven promises is wrong.
+- The compiler may trust a rule only after S1 is proven for it. Until then types only report errors, and all checks at run time stay.
+- If no proof is found for a rule, the compiler does not rely on it.
+- The proof is about the rules and not about the Rust code, so the tests above stay necessary. Later, both can run the same programs, and the answers are compared.
+
+A proof of everything is a research project. S2 has to come before S1, because narrowing trusts erased proofs. The order is:
+
+1. S2 without data types and definitions. **Proven on 2026-12-30.** It covers functions, `let`, `if`, subtyping, narrowing and the primitives in the Lean rules.
+2. S1 and S3 for the same part. **Proven on 2026-12-30.** It also covers `Any`, untyped calls, `assert-type`, `raise`, `guard` and `call/cc`. It says that a program never goes wrong in the machine of the Lean project, so an overflow or another ordinary error can still happen.
+3. The heap: `letrec`, `set!` and boxes. Until then the proof covers no typed function that calls itself.
+4. Data types and `match`, then definitions, for all of S1 to S3.
+5. Effects and handlers.
+
+It is not proven that the comparison of two types always ends. The kernel therefore needs its fuel limit also for total code. Running out of fuel refuses the program, so it cannot break S1 to S3.
 
 ## 10. When the compiler may trust types
 
@@ -360,6 +528,7 @@ Each row becomes a hostile test before the rule it belongs to is written.
 | Erased proof that loops: `(total: (lie) -> (= Int String) (lie))` | Termination check, and erased positions accept total terms only |
 | `Type : Type` | Universe levels |
 | Data type with itself to the left of a total arrow | Positivity |
+| Proof about a mutable field, which then changes | A `match` on data with mutable fields is `prog` and gives no proof |
 | The same through `Any` and a struct predicate | Section 5: `=>` functions do not survive `Any` |
 | The same through a mutable cell | Reading a cell is `prog` |
 | Total function that calls itself through `letrec` or a later module variable | Reading such a variable is `prog` |
@@ -369,6 +538,9 @@ Each row becomes a hostile test before the rule it belongs to is written.
 | `eq?` in a type: equal terms, different objects | `eq?` is `prog` for everything that is allocated |
 | `m + 1 = 0` for sizes | `Nat` |
 | Overflow makes a size wrong | Typed arithmetic traps |
+| Call with too few arguments, so that a proof is never given | Functions take all arguments at once |
+| Program that returns a proof it never finished | Terms with a type in `Prop` must be total |
+| Comparing `prog` functions by evaluating their bodies, which drops an effect | Only calls and `let`s that are marked as total are evaluated |
 | `0.0`, `-0.0` and `NaN` as equal or unequal type arguments | Float literals are equal if their bits are. No float arithmetic in types |
 | Kernel computes something other than the runtime | Few primitives compute in types. Each has a test against the runtime |
 | Untyped code calls a function without its proof | Erased parameters are not `AnySafe` |
@@ -382,7 +554,7 @@ Each row becomes a hostile test before the rule it belongs to is written.
 
 Each stage is useful by itself. The format of kernel programs holds modes, use counts, levels and erased parameters **from stage 1**, since they touch every rule.
 
-**Stage 1: a kernel for today's types.** Explicit programs, the rules of section 4 for simple types, `up` and `down`, the erasure comparison, and `1` for `k`.
+**Stage 1: a kernel for today's types.** Explicit programs, the rules of section 4 marked [1], and the erasure comparison. Types do not mention values yet, except in the evidence for `down`.
 Done when: all tests of `runtime/typechk` pass with the kernel on, planted elaborator bugs are caught, and the cost is measured.
 
 **Stage 2: dependent functions.** `total:`, `=>`, modes, universes, structural recursion, evaluation in types, type functions, effects whose answer depends on the request, generics over containers and arguments that are generic themselves.
@@ -422,4 +594,4 @@ Decided: total functions are written `total:` and `=>` (2026-12-30).
 
 1. **Kernel for library code:** check libraries once when ragwort is built, and trust the stored result at load?
 2. **Equality of functions** that agree on all arguments: useful in proofs, and one more thing to prove sound. Stage 4 decides.
-3. **Machine-checked proof:** which system, and does stage 2 wait for the proof of stage 1?
+3. **Order of proofs and code:** does stage 2 wait for the proof of stage 1?

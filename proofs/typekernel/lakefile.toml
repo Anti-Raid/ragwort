@@ -1,0 +1,5 @@
+name = "typekernel"
+defaultTargets = ["Typekernel"]
+
+[[lean_lib]]
+name = "Typekernel"
