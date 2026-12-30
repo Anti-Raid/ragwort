@@ -241,6 +241,10 @@ theorem prim_type (f : Prim) : ∃ s, s.proofs = false ∧ SemTele s f.ty := by
   cases f with
   | add | less => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
   | stringLength | isInt | isString | isNone | freeze | raise => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
+  | read => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
+  | write => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
+  | asBox => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => semRet .prog (.boxOf _ _)⟩
+  | asEffect => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => semRet .prog (.effect _ _)⟩
   | isNil | truthy =>
     exact ⟨.type 1, rfl, poly ⟨_, rfl⟩ fun A P hA =>
       semPi (s := .type 0) (T := ret .total (base .bool)) hA ⟨_, rfl⟩ fun _ _ => base0 _ _⟩
@@ -367,8 +371,9 @@ theorem prim_calls (f : Prim) {R : CallMeaning} (h : Calls f.ty R) : R fun as =>
     exact bool h (typedTest_result hw hs hb)
   | box | unbox => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
   | setBox => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
-  | freeze | raise => exact h.pi_intro fun _ _ _ _ _ h => h.program _
-  | callcc | makeEffect => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
+  | freeze | raise | asBox | asEffect => exact h.pi_intro fun _ _ _ _ _ h => h.program _
+  | write => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
+  | callcc | makeEffect | read => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
   | copy | cancel => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
 
 theorem prim_subst (f : Prim) (σ : Nat → Term) : f.ty.subst σ = f.ty := by cases f <;> rfl
@@ -461,34 +466,63 @@ theorem Steps.ending {T T' : Term} (h : Steps T T') {e : Bool × Nat} (hb : T.en
   | refl => exact hb
   | head step _ ih => exact ih (step.ending hb)
 
-/-- Functions of type `T` do not go wrong if they get values of type `Any`. -/
-def AnyCalls (T : Term) : Prop := ∀ R, Calls T R → ∀ T' b k, Steps T T' → T'.ending = some (b, k) → ∀ s q c, s.Good → R.real s q c → ∀ t, t ≤ s →
-  ∀ vs : List Value, vs.length = k → (∀ x ∈ vs, AnyArg t x) → ∀ frames, Accepts t frames IsAny → c vs t frames
+/-- For less than `n` steps, functions of type `T` do not go wrong if they get values of type `Any`. -/
+def AnyCalls (n : Nat) (T : Term) : Prop := ∀ R, Calls T R → ∀ T' b k, Steps T T' → T'.ending = some (b, k) → ∀ s q c, s.Good → s.steps < n →
+  R.real s q c → ∀ t, t ≤ s → ∀ vs : List Value, vs.length = k → (∀ x ∈ vs, AnyArg t x) → ∀ frames, Accepts t frames IsAny → c vs t frames
 
-theorem AnyCalls.join {T T' : Term} (h : AnyCalls T') (j : Join T T') : AnyCalls T := by
+theorem AnyCalls.join {n : Nat} {T T' : Term} (h : AnyCalls n T') (j : Join T T') : AnyCalls n T := by
   intro R hR S b k hS hb
   obtain ⟨c, h1, h2⟩ := j
   obtain ⟨d, h3, h4⟩ := h1.meet hS
   exact h R (hR.join ⟨c, h1, h2⟩) d b k (h2.trans h3) (h4.ending hb)
 
-theorem AnyCalls.none {T : Term} (h : ∀ T', Steps T T' → T'.ending = none) : AnyCalls T := by
+theorem AnyCalls.none {n : Nat} {T : Term} (h : ∀ T', Steps T T' → T'.ending = none) : AnyCalls n T := by
   intro R _ T' b k hT hb
   rw [h T' hT] at hb
   cases hb
 
 /-- A function is a value of type `Any` if untyped code can call it. -/
-theorem AnyCalls.real {T : Term} (h : AnyCalls T) (ht : IsTele T) {P : Meaning} (hP : Means T P) {s : Stage} {f : Term} {v : Value}
-    (hg : s.Good) (hv : P.real s f v) : AnyReal s f v := by
+theorem AnyCalls.real {n : Nat} {T : Term} (h : AnyCalls n T) (ht : IsTele T) {P : Meaning} (hP : Means T P) {s : Stage} {f : Term} {v : Value}
+    (hg : s.Good) (hs : s.steps < n) (hv : P.real s f v) : AnyReal s f v := by
   obtain ⟨l, hP⟩ := hP
   obtain ⟨R, b, k, T', hR, rfl, hT, hb⟩ := hP.function_head ht
   obtain ⟨agrees, arity, real⟩ := hv
-  refine anyReal_iff.mpr ⟨agrees, fun d c parts e => (by rw [e] at arity; cases arity), fun t ht vs hvs frames hf c heap hh => ?_⟩
+  refine anyReal_iff.mpr ⟨agrees, fun d c parts e => (by rw [e] at arity; cases arity), .function arity, fun t ht vs hvs frames hf c heap hh => ?_⟩
   by_cases hk : v.arity = some vs.length
   · rw [arity] at hk
     cases hk
-    exact h R ⟨l, hR⟩ T' b _ hT hb s _ _ hg real t ht vs rfl hvs frames hf c heap true hh
+    exact h R ⟨l, hR⟩ T' b _ hT hb s _ _ hg hs real t ht vs rfl hvs frames hf c heap true hh
   · obtain ⟨message, hm⟩ := wrong_count ⟨c, frames, heap⟩ hk
     rw [hm]
     exact hf.fail hh c message
+
+/-- For less than `n` steps, values of type `A` may enter `Any`. The number of steps is there for types that contain themselves. -/
+structure SafeBelow (n : Nat) (A : Term) : Prop where
+  enters : ∀ P, Means A P → ∀ s a v, s.Good → s.steps < n → P a → P.real s a v → AnyReal s a v
+  calls : AnyCalls n A
+
+theorem SafeBelow.mono {m n : Nat} {A : Term} (h : SafeBelow n A) (hm : m ≤ n) : SafeBelow m A :=
+  ⟨fun P hP s a v hg hs => h.enters P hP s a v hg (Nat.lt_of_lt_of_le hs hm),
+    fun R hR T' b k hT hb s q c hg hs => h.calls R hR T' b k hT hb s q c hg (Nat.lt_of_lt_of_le hs hm)⟩
+
+theorem SafeBelow.join {n : Nat} {A B : Term} (h : SafeBelow n B) (j : Join A B) : SafeBelow n A :=
+  ⟨fun P hP => h.enters P (hP.join j), h.calls.join j⟩
+
+/-- All arguments of a data type may enter `Any`. -/
+def SafeList (n : Nat) : Term → Prop
+  | node (.arg _) a rest => SafeBelow n a ∧ SafeList n rest
+  | _ => True
+
+theorem SafeList.mono {m n : Nat} {ps : Term} (h : SafeList n ps) (hp : IsArgs ps) (hm : m ≤ n) : SafeList m ps := by
+  induction hp with
+  | done => trivial
+  | arg _ ih => exact ⟨h.1.mono hm, ih h.2⟩
+
+/-- The variables that a declaration takes as safe. -/
+def SafeVars (n : Nat) (Γ : Ctx) (σ : Nat → Term) : Prop :=
+  ∀ i (e : Entry), Γ[i]? = some e → e.safe = true → e.val = none → SafeBelow n (σ i)
+
+theorem Fits.safeVars {Γ : Ctx} {σ : Nat → Term} (f : Fits Γ σ) (n : Nat) : SafeVars n Γ σ :=
+  fun i e hi hs _ => by rw [f.notSafe i e hi] at hs; cases hs
 
 end Typekernel

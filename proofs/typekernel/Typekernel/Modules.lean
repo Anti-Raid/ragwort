@@ -89,18 +89,18 @@ theorem ItemsOk.program {Γ Δ : Ctx} {items : List Item} (h : ItemsOk M Γ item
 
 /-- **S1 and S3 for modules.** A module whose definitions and main program are accepted never uses a value against its type, and never
 reads anything erased. -/
-theorem never_wrong_module (hM : M.Simple) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ) {main : Term} {b : Base} {ε : Mode}
+theorem never_wrong_module (hM : M.Good) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ) {main : Term} {b : Base} {ε : Mode}
     {U : Uses} (hm : Ok M (.term .runtime Δ main (base b) ε U)) (hU : Runnable Δ U) (n : Nat) :
     (program items main).run n ≠ .wrong := by
   obtain ⟨_, _, h, _⟩ := h.program hm hU
-  exact never_wrong_simple hM h n
+  exact never_wrong hM h n
 
 /-- **S2 for modules.** The definitions of an accepted module do not help to prove `False`. This is about modules in which no definition
 has to run first: after `(define: x Never (raise 1))` there is a proof, but nothing after that definition ever runs. -/
-theorem no_proof_of_false_module (hM : M.Simple) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ)
+theorem no_proof_of_false_module (hM : M.Good) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ)
     (total : ∀ A t, .run A t ∉ items) (t : Term) (U : Uses) : ¬ Ok M (.term .erased Δ t (atom .false) .total U) := by
   let _ : Decls := ⟨M.data⟩
-  have facts : M.Facts := facts_of_simple hM fun _ _ h => h
+  have facts : M.Facts := facts_of_good hM fun _ _ h => h
   have values {Γ Δ : Ctx} {items : List Item} (h : ItemsOk M Γ items Δ) (total : ∀ A t, .run A t ∉ items) {σ : Nat → Term} (f : Fits Γ σ) :
       ∃ τ, Fits Δ τ := by
     induction h generalizing σ with
@@ -122,9 +122,9 @@ theorem no_proof_of_false_module (hM : M.Simple) {items : List Item} {Δ : Ctx} 
   exact ht
 
 /-- No definition proves `False`, whatever it mentions, itself included. -/
-theorem no_circular_proof (hM : M.Simple) {t : Term} {items : List Item} {Δ : Ctx} : ¬ ItemsOk M [] (.erased (atom .false) t :: items) Δ := by
+theorem no_circular_proof (hM : M.Good) {t : Term} {items : List Item} {Δ : Ctx} : ¬ ItemsOk M [] (.erased (atom .false) t :: items) Δ := by
   intro h
   cases h with
-  | cons hi => cases hi with | erased _ ht => exact no_proof_of_false_simple hM _ _ ht
+  | cons hi => cases hi with | erased _ ht => exact no_proof_of_false hM _ _ ht
 
 end Typekernel

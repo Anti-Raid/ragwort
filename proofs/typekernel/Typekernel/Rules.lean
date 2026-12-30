@@ -42,14 +42,14 @@ structure Data where
   /-- For each parameter, whether fields use it only as the type of a value. A type may contain itself below such a parameter, as in a tree
   with a list of trees. Missing entries count as `false`. -/
   positive : List Bool := []
+  /-- Types with the same number are declared together and may contain each other. All other types they mention have a smaller number. -/
+  group : Nat := 0
 
 /-- Whether no field is mutable. -/
 def Data.frozen (D : Data) : Bool := D.ctors.all fun c => c.cells.all (!·)
 
 structure Module where
   data : Nat → Option Data := fun _ => none
-  /-- A data type whose declaration is being checked. No rule uses its constructors. -/
-  names : Nat → Option Data := fun _ => none
 
 /-- Whether a term exists at run time. Uses of variables count only there. -/
 inductive Place where
@@ -75,6 +75,10 @@ def Prim.ty : Prim → Term
   | setBox => pi .erased type0 (pi .many (boxOf (var 0)) (pi .many (var 1) (ret .prog (base .void))))
   | sameBox => pi .erased type0 (pi .many (boxOf (var 0)) (pi .many (boxOf (var 1)) (ret .total (base .bool))))
   | freeze => pi .many (base .any) (ret .prog (base .any))
+  | read => pi .many (base .any) (pi .many (base .any) (ret .prog (base .any)))
+  | write => pi .many (base .any) (pi .many (base .any) (pi .many (base .any) (ret .prog (base .void))))
+  | asBox => pi .many (base .any) (ret .prog (boxOf (base .any)))
+  | asEffect => pi .many (base .any) (ret .prog (effect (base .any) (base .any)))
   | raise => pi .many (base .any) (ret .prog (base .never))
   | callcc =>
     pi .erased type0
@@ -309,7 +313,6 @@ inductive Ok : Judg → Prop where
   -- Data
 
   | data {Γ d} {D : Data} : M.data d = some D → Ok (term .erased Γ (atom (.data d)) (D.ty.shift Γ.length) .total Uses.none)
-  | dataName {Γ d} {D : Data} : M.names d = some D → Ok (term .erased Γ (atom (.data d)) (D.ty.shift Γ.length) .total Uses.none)
   | ctor {p Γ d c} {D : Data} {C : Ctor} : M.data d = some D → D.ctors[c]? = some C →
       Ok (term p Γ (atom (.ctor d c C.cells)) (C.ty.shift Γ.length) .total Uses.none)
   | isData {p Γ d} {D : Data} : M.data d = some D → D.ty = ret .total type0 →
@@ -412,7 +415,6 @@ inductive Ok : Judg → Prop where
   /-- Only functions that count as programs: `Any` would otherwise hide a total function that calls itself. -/
   | safeRet {Γ B} : Ok (anySafe Γ B) → Ok (anySafe Γ (ret .prog B))
   | safeData {Γ d params} {D : Data} : M.data d = some D → D.safe = true → Ok (safeArgs Γ params) → Ok (anySafe Γ (dataType d params))
-  | safeName {Γ d params} {D : Data} : M.names d = some D → D.safe = true → Ok (safeArgs Γ params) → Ok (anySafe Γ (dataType d params))
   | safeArgsDone {Γ} : Ok (safeArgs Γ done)
   | safeArgsArg {Γ a as} : Ok (anySafe Γ a) → Ok (safeArgs Γ as) → Ok (safeArgs Γ (arg .erased a as))
   | safeVar {Γ i} {e : Entry} : Γ[i]? = some e → e.safe = true → e.val = none → Ok (anySafe Γ (var i))
@@ -420,105 +422,21 @@ inductive Ok : Judg → Prop where
 
 /-! ## Declarations of data types -/
 
-/-- `Absent d t`: the type `d` does not occur in `t`. -/
-def Absent (d : Nat) : Term → Prop
-  | var _ => True
-  | atom (.data e) | atom (.ctor e _ _) | atom (.isData e) => e < d
-  | atom _ => True
-  | node _ a b | .bind _ a b => Absent d a ∧ Absent d b
-
-/-- Whether a function type ends in the arrow of a program. -/
-inductive ProgTele : Term → Prop where
-  | ret {B} : ProgTele (ret .prog B)
-  | pi {π A T} : ProgTele T → ProgTele (pi π A T)
-
-/-- What must not stand to the left of a total arrow: the type that is being declared, or a parameter that claims to be used positively. -/
-inductive Target where
-  | data (d : Nat)
-  | var (i : Nat)
-
-/-- The same target below a binder. -/
-def Target.shift : Target → Target
-  | .data d => .data d
-  | .var i => .var (i + 1)
-
-def Target.AbsentFrom : Target → Term → Prop
-  | .data d, t => Absent d t
-  | .var i, t => ¬ Free i t
-
-/-- What `Positive` is about: a type, or arguments for a data type with these flags. -/
-inductive Part where
-  | type (A : Term)
-  | args (positive : List Bool) (ps : Term)
-
-/-- `Positive M t (.type A)`: the target `t` does not stand to the left of a total arrow in `A`, since total code could then run forever.
-Total code cannot call a program, so a program may take it. Below another data type, it may stand only where that type uses its parameter
-positively. -/
-inductive Positive (M : Module) : Target → Part → Prop where
-  | absent {t A} : t.AbsentFrom A → Positive M t (.type A)
-  | var {i} : Positive M (.var i) (.type (var i))
-  | data {t e ps} {E : Data} : M.data e = some E ∨ M.names e = some E → Positive M t (.args E.positive ps) → Positive M t (.type (dataType e ps))
-  | nullable {t A} : Positive M t (.type A) → Positive M t (.type (nullable A))
-  | program {t T} : ProgTele T → Positive M t (.type T)
-  /-- Reading a box is not total. -/
-  | boxOf {t A} : Positive M t (.type (boxOf A))
-  | ret {t ε B} : Positive M t (.type B) → Positive M t (.type (ret ε B))
-  | pi {t π A T} : t.AbsentFrom A → Positive M t.shift (.type T) → Positive M t (.type (pi π A T))
-  | done {t positive} : Positive M t (.args positive done)
-  | unused {t positive p ps} : t.AbsentFrom p → Positive M t (.args positive.tail ps) → Positive M t (.args positive (arg .erased p ps))
-  | used {t positive p ps} : positive.headD false = true → Positive M t (.type p) → Positive M t (.args positive.tail ps) →
-      Positive M t (.args positive (arg .erased p ps))
-
 /-- The parameters of a data type as arguments, seen from below `fields` fields. -/
 def ownParams : (params fields : Nat) → Term
   | 0, _ => done
   | n + 1, fields => arg .erased (var (fields + n)) (ownParams n fields)
 
-/-- What is checked of a field besides its own type: the type `d`, and all parameters that claim to be used positively. -/
-inductive Checked (d : Nat) (D : Data) (params fields : Nat) : Target → Prop where
-  | self : Checked d D params fields (.data d)
-  | param {j} : j < params → D.positive[j]? = some true → Checked d D params fields (.var (fields + (params - 1 - j)))
+/-! A declaration is checked in the module as it was before its group existed. A type may contain itself and the others of its group, but not
+as the parameter of a total function: total code could then run forever. The types of later fields and parameters cannot mention a field
+that contains the group. -/
 
-/-- `FieldsOk d D params l Γ fields any T cells`: the rest `T` of a constructor type is allowed. `any` tells whether an earlier field is
-mutable. -/
-inductive FieldsOk (d : Nat) (D : Data) (params l : Nat) : Ctx → Nat → Bool → Term → List Bool → Prop where
-  | done {Γ fields mutable ε} : ε = (if mutable then .prog else .total) →
-      FieldsOk d D params l Γ fields mutable (ret ε (dataType d (ownParams params fields))) []
-  | proof {Γ fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.prop m)) .total Uses.none) → m ≤ l →
-      (∀ t, Checked d D params fields t → t.AbsentFrom A) →
-      FieldsOk d D params l (⟨.erased, A, none, false, false⟩ :: Γ) (fields + 1) mutable T cells →
-      FieldsOk d D params l Γ fields mutable (pi .erased A T) (false :: cells)
-  | erased {Γ fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l →
-      (∀ t, Checked d D params fields t → Positive M t (.type A)) →
-      FieldsOk d D params l (⟨.erased, A, none, false, false⟩ :: Γ) (fields + 1) mutable T cells →
-      FieldsOk d D params l Γ fields mutable (pi .erased A T) (false :: cells)
-  | field {Γ fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l →
-      (∀ t, Checked d D params fields t → Positive M t (.type A)) → (D.safe = true → Ok M (anySafe Γ A)) →
-      FieldsOk d D params l (⟨.many, A, none, false, false⟩ :: Γ) (fields + 1) mutable T cells →
-      FieldsOk d D params l Γ fields mutable (pi .many A T) (false :: cells)
-  /-- Untyped code can write a mutable field, so a safe type has only mutable fields of type `Any`. No type mentions the field. -/
-  | cell {Γ fields mutable A m cells} {T : Term} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l →
-      (D.safe = true → Equal Γ A (base .any)) →
-      FieldsOk d D params l (⟨.many, A, none, false, false⟩ :: Γ) (fields + 1) true (T.shift 1) cells →
-      FieldsOk d D params l Γ fields mutable (pi .many A (T.shift 1)) (true :: cells)
+/-- The module with only the data types of the groups before `g`. -/
+def Module.before (M : Module) (g : Nat) : Module :=
+  { data := fun e => (M.data e).filter fun E => decide (E.group < g) }
 
-/-- `CtorOk d D l params Γ K T cells`: `T` is the type of a constructor of `d`. `K` is the type of `d` after the parameters in `Γ`. -/
-inductive CtorOk (d : Nat) (D : Data) (l : Nat) : Nat → Ctx → Term → Term → List Bool → Prop where
-  | fields {params Γ T cells} : FieldsOk M d D params l Γ 0 false T cells →
-      CtorOk d D l params Γ (ret .total (sort (.type l))) T cells
-  /-- A parameter that claims to be used positively is a type, and the types of the later parameters do not mention it. -/
-  | param {params Γ P K T cells} : (D.positive[params]? = some true → ∃ m, m ≤ l ∧ P = sort (.type m)) →
-      (∀ t, Checked d D params 0 t → t.AbsentFrom P) →
-      CtorOk d D l (params + 1) (⟨.erased, P, none, false, D.safe⟩ :: Γ) K T cells →
-      CtorOk d D l params Γ (pi .erased P K) (pi .erased P T) (false :: cells)
-
-/-! ### Data types that the proofs cover
-
-These rules check a declaration in the module as it was before the type existed. A type may contain itself, but not as the parameter of a
-total function. The rules above also allow total functions that return the type itself, which no proof covers yet. -/
-
-/-- The module with only the data types before `d`. -/
-def Module.before (M : Module) (d : Nat) : Module := { M with data := fun e => if e < d then M.data e else none, names := fun _ => none }
+/-- The data types of the group `g`. -/
+def Module.group (M : Module) (g : Nat) : Nat → Option Data := fun e => (M.data e).filter fun E => decide (E.group = g)
 
 /-- A variable that no type may mention: total code cannot read it. -/
 def Entry.hidden : Entry := ⟨.erased, base .void, none, true, false⟩
@@ -526,98 +444,100 @@ def Entry.hidden : Entry := ⟨.erased, base .void, none, true, false⟩
 /-- A variable for a parameter or a field that types may mention. -/
 def Entry.plain (π : Count) (A : Term) : Entry := ⟨π, A, none, false, false⟩
 
-/-- What `Recursive` is about: a type, the type of a program, or arguments for a data type. `K` is the type of the data type after the
+/-- What `Recursive` is about: a type, the type of a program or of a total function, or arguments for a data type. `K` is the type of the data type after the
 earlier arguments. -/
 inductive Nested where
   | type (A : Term)
   | calls (T : Term)
+  | total (T : Term)
   | args (K : Term) (positive : List Bool) (ps : Term)
 
-/-- `Recursive M d D l uses Γ Δ (.type A)`: a field of the type `d` may have the type `A`, which can mention `d` and the parameters that are
-used positively. `uses` tells which variables are such parameters. `Δ` is `Γ` with safe parameters, see `SimpleFields`.
+/-- `Recursive M G D l uses Γ Δ (.type A)`: a field of the type `D` may have the type `A`, which can mention the types of the group `G` and
+the parameters that are used positively. `uses` tells which variables are such parameters. `Δ` is `Γ` with safe parameters, see `FieldsOk`.
 
-A program may take and return `d`, since total code cannot call it. A total function may not. Programs and boxes never enter `Any` with a
-type that mentions `d`, so they are only for types that do not claim to be safe. -/
-inductive Recursive (d : Nat) (D : Data) (l : Nat) : List Bool → Ctx → Ctx → Nested → Prop where
+A program may take and return types of `G`, since total code cannot call it. A total function may only return them. Functions and boxes never
+enter `Any` with a type that mentions `G`, so they are only for types that do not claim to be safe. -/
+inductive Recursive (G : Nat → Option Data) (D : Data) (l : Nat) : List Bool → Ctx → Ctx → Nested → Prop where
   | plain {uses Γ Δ A m} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l → (D.safe = true → Ok M (anySafe Δ A)) →
-      Recursive d D l uses Γ Δ (.type A)
-  | var {uses Γ Δ i} : uses[i]? = some true → Recursive d D l uses Γ Δ (.type (var i))
-  | nullable {uses Γ Δ A} : Recursive d D l uses Γ Δ (.type A) → Recursive d D l uses Γ Δ (.type (nullable A))
-  | boxOf {uses Γ Δ A} : D.safe = false → Recursive d D l uses Γ Δ (.type A) → Recursive d D l uses Γ Δ (.type (boxOf A))
-  | self {uses Γ Δ ps} : Recursive d D l uses Γ Δ (.args D.ty D.positive ps) → Recursive d D l uses Γ Δ (.type (dataType d ps))
+      Recursive G D l uses Γ Δ (.type A)
+  | var {uses Γ Δ i} : uses[i]? = some true → Recursive G D l uses Γ Δ (.type (var i))
+  | nullable {uses Γ Δ A} : Recursive G D l uses Γ Δ (.type A) → Recursive G D l uses Γ Δ (.type (nullable A))
+  | boxOf {uses Γ Δ A} : D.safe = false → Recursive G D l uses Γ Δ (.type A) → Recursive G D l uses Γ Δ (.type (boxOf A))
+  | group {uses Γ Δ e ps} {E : Data} : G e = some E → (D.safe = true → E.safe = true) →
+      Recursive G D l uses Γ Δ (.args E.ty E.positive ps) → Recursive G D l uses Γ Δ (.type (dataType e ps))
   | data {uses Γ Δ e ps} {E : Data} : M.data e = some E → (D.safe = true → E.safe = true) →
-      Recursive d D l uses Γ Δ (.args E.ty E.positive ps) → Recursive d D l uses Γ Δ (.type (dataType e ps))
-  | program {uses Γ Δ T} : D.safe = false → Recursive d D l uses Γ Δ (.calls T) → Recursive d D l uses Γ Δ (.type T)
-  | gives {uses Γ Δ B} : Recursive d D l uses Γ Δ (.type B) → Recursive d D l uses Γ Δ (.calls (ret .prog B))
-  | takes {uses Γ Δ π A T} : Recursive d D l uses Γ Δ (.type A) → Recursive d D l (false :: uses) (.hidden :: Γ) (.hidden :: Δ) (.calls T) →
-      Recursive d D l uses Γ Δ (.calls (pi π A T))
-  /-- Later types may mention a parameter whose type has nothing to do with `d`. -/
+      Recursive G D l uses Γ Δ (.args E.ty E.positive ps) → Recursive G D l uses Γ Δ (.type (dataType e ps))
+  | program {uses Γ Δ T} : D.safe = false → Recursive G D l uses Γ Δ (.calls T) → Recursive G D l uses Γ Δ (.type T)
+  | gives {uses Γ Δ B} : Recursive G D l uses Γ Δ (.type B) → Recursive G D l uses Γ Δ (.calls (ret .prog B))
+  | takes {uses Γ Δ π A T} : Recursive G D l uses Γ Δ (.type A) → Recursive G D l (false :: uses) (.hidden :: Γ) (.hidden :: Δ) (.calls T) →
+      Recursive G D l uses Γ Δ (.calls (pi π A T))
+  /-- Later types may mention a parameter whose type has nothing to do with `G`. -/
   | takesPlain {uses Γ Δ π A T s} : Ok M (term .erased Γ A (sort s) .total Uses.none) → s.number ≤ l →
-      Recursive d D l (false :: uses) (.plain π A :: Γ) (.plain π A :: Δ) (.calls T) → Recursive d D l uses Γ Δ (.calls (pi π A T))
-  | done {uses Γ Δ m positive} : m ≤ l → Recursive d D l uses Γ Δ (.args (ret .total (sort (.type m))) positive done)
+      Recursive G D l (false :: uses) (.plain π A :: Γ) (.plain π A :: Δ) (.calls T) → Recursive G D l uses Γ Δ (.calls (pi π A T))
+  | function {uses Γ Δ T} : D.safe = false → Recursive G D l uses Γ Δ (.total T) → Recursive G D l uses Γ Δ (.type T)
+  | returns {uses Γ Δ B} : Recursive G D l uses Γ Δ (.type B) → Recursive G D l uses Γ Δ (.total (ret .total B))
+  /-- The type of the parameter was accepted before the group existed. -/
+  | needs {uses Γ Δ π A T s} : Ok M (term .erased Γ A (sort s) .total Uses.none) → s.number ≤ l →
+      Recursive G D l (false :: uses) (.plain π A :: Γ) (.plain π A :: Δ) (.total T) → Recursive G D l uses Γ Δ (.total (pi π A T))
+  | done {uses Γ Δ m positive} : m ≤ l → Recursive G D l uses Γ Δ (.args (ret .total (sort (.type m))) positive done)
+  /-- Untyped code can read what the other type holds, so `p` has to be safe too. -/
   | fixed {uses Γ Δ P K positive p ps} : positive.headD false = false → Ok M (term .erased Γ p P .total Uses.none) →
-      Recursive d D l uses Γ Δ (.args (K.inst p) positive.tail ps) →
-      Recursive d D l uses Γ Δ (.args (pi .erased P K) positive (arg .erased p ps))
-  | nested {uses Γ Δ m K positive p ps} : positive.headD false = true → Recursive d D l uses Γ Δ (.type p) →
-      Recursive d D l uses Γ Δ (.args (K.inst p) positive.tail ps) →
-      Recursive d D l uses Γ Δ (.args (pi .erased (sort (.type m)) K) positive (arg .erased p ps))
+      (D.safe = true → Ok M (anySafe Δ p)) →
+      Recursive G D l uses Γ Δ (.args (K.inst p) positive.tail ps) →
+      Recursive G D l uses Γ Δ (.args (pi .erased P K) positive (arg .erased p ps))
+  | nested {uses Γ Δ m K positive p ps} : positive.headD false = true → Recursive G D l uses Γ Δ (.type p) →
+      Recursive G D l uses Γ Δ (.args (K.inst p) positive.tail ps) →
+      Recursive G D l uses Γ Δ (.args (pi .erased (sort (.type m)) K) positive (arg .erased p ps))
 
-/-- As `FieldsOk`. `Δ` is `Γ` with safe parameters: values of `d` may enter `Any` if the parameters may. The types themselves have to be
-right for all parameters, so `Γ` does not assume that. No type mentions a mutable field, or a field whose type is recursive. -/
-inductive SimpleFields (d : Nat) (D : Data) (params l : Nat) : Ctx → Ctx → List Bool → Nat → Bool → Term → List Bool → Prop where
+/-- `FieldsOk M G d D params l Γ Δ uses fields mutable T cells`: the rest `T` of a constructor type is allowed after `fields` fields.
+`mutable` tells whether one of them is mutable.
+
+`Δ` is `Γ` with safe parameters: values of `d` may enter `Any` if the parameters may. The types themselves have to be right for all
+parameters, so `Γ` does not assume that. No type mentions a mutable field, or a field whose type is recursive. -/
+inductive FieldsOk (G : Nat → Option Data) (d : Nat) (D : Data) (params l : Nat) : Ctx → Ctx → List Bool → Nat → Bool → Term → List Bool → Prop where
   | done {Γ Δ uses fields mutable ε} : ε = (if mutable then .prog else .total) →
-      SimpleFields d D params l Γ Δ uses fields mutable (ret ε (dataType d (ownParams params fields))) []
+      FieldsOk G d D params l Γ Δ uses fields mutable (ret ε (dataType d (ownParams params fields))) []
   | proof {Γ Δ uses fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.prop m)) .total Uses.none) → m ≤ l →
-      SimpleFields d D params l (.plain .erased A :: Γ) (.plain .erased A :: Δ) (false :: uses) (fields + 1) mutable T cells →
-      SimpleFields d D params l Γ Δ uses fields mutable (pi .erased A T) (false :: cells)
+      FieldsOk G d D params l (.plain .erased A :: Γ) (.plain .erased A :: Δ) (false :: uses) (fields + 1) mutable T cells →
+      FieldsOk G d D params l Γ Δ uses fields mutable (pi .erased A T) (false :: cells)
   | erased {Γ Δ uses fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l →
-      SimpleFields d D params l (.plain .erased A :: Γ) (.plain .erased A :: Δ) (false :: uses) (fields + 1) mutable T cells →
-      SimpleFields d D params l Γ Δ uses fields mutable (pi .erased A T) (false :: cells)
+      FieldsOk G d D params l (.plain .erased A :: Γ) (.plain .erased A :: Δ) (false :: uses) (fields + 1) mutable T cells →
+      FieldsOk G d D params l Γ Δ uses fields mutable (pi .erased A T) (false :: cells)
   | field {Γ Δ uses fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l →
       (D.safe = true → Ok M (anySafe Δ A)) →
-      SimpleFields d D params l (.plain .many A :: Γ) (.plain .many A :: Δ) (false :: uses) (fields + 1) mutable T cells →
-      SimpleFields d D params l Γ Δ uses fields mutable (pi .many A T) (false :: cells)
-  | recursive {Γ Δ uses fields mutable π A T cells} : π ≠ .once → Recursive M d D l uses Γ Δ (.type A) →
-      SimpleFields d D params l (.hidden :: Γ) (.hidden :: Δ) (false :: uses) (fields + 1) mutable T cells →
-      SimpleFields d D params l Γ Δ uses fields mutable (pi π A T) (false :: cells)
-  | cell {Γ Δ uses fields mutable A cells} {T : Term} : Recursive M d D l uses Γ Δ (.type A) → (D.safe = true → Equal Γ A (base .any)) →
-      SimpleFields d D params l (.hidden :: Γ) (.hidden :: Δ) (false :: uses) (fields + 1) true (T.shift 1) cells →
-      SimpleFields d D params l Γ Δ uses fields mutable (pi .many A (T.shift 1)) (true :: cells)
+      FieldsOk G d D params l (.plain .many A :: Γ) (.plain .many A :: Δ) (false :: uses) (fields + 1) mutable T cells →
+      FieldsOk G d D params l Γ Δ uses fields mutable (pi .many A T) (false :: cells)
+  | recursive {Γ Δ uses fields mutable π A T cells} : π ≠ .once → Recursive M G D l uses Γ Δ (.type A) →
+      FieldsOk G d D params l (.hidden :: Γ) (.hidden :: Δ) (false :: uses) (fields + 1) mutable T cells →
+      FieldsOk G d D params l Γ Δ uses fields mutable (pi π A T) (false :: cells)
+  | cell {Γ Δ uses fields mutable A cells} {T : Term} : Recursive M G D l uses Γ Δ (.type A) → (D.safe = true → Equal Γ A (base .any)) →
+      FieldsOk G d D params l (.hidden :: Γ) (.hidden :: Δ) (false :: uses) (fields + 1) true (T.shift 1) cells →
+      FieldsOk G d D params l Γ Δ uses fields mutable (pi .many A (T.shift 1)) (true :: cells)
 
-/-- `SimpleCtor d D l params Γ Δ uses K positive T cells`: as `CtorOk`. -/
-inductive SimpleCtor (d : Nat) (D : Data) (l : Nat) : Nat → Ctx → Ctx → List Bool → Term → List Bool → Term → List Bool → Prop where
-  | fields {params Γ Δ uses positive T cells} : SimpleFields M d D params l Γ Δ uses 0 false T cells →
-      SimpleCtor d D l params Γ Δ uses (ret .total (sort (.type l))) positive T cells
+/-- `CtorOk M G d D l params Γ Δ uses K positive T cells`: `T` is the type of a constructor of `d`, after the parameters in `Γ`. `K` is what is
+left of the type of `d`. -/
+inductive CtorOk (G : Nat → Option Data) (d : Nat) (D : Data) (l : Nat) : Nat → Ctx → Ctx → List Bool → Term → List Bool → Term → List Bool → Prop where
+  | fields {params Γ Δ uses positive T cells} : FieldsOk M G d D params l Γ Δ uses 0 false T cells →
+      CtorOk G d D l params Γ Δ uses (ret .total (sort (.type l))) positive T cells
   | fixed {params Γ Δ uses positive P K T cells} : positive.headD false = false →
-      SimpleCtor d D l (params + 1) (.plain .erased P :: Γ) (⟨.erased, P, none, false, true⟩ :: Δ) (false :: uses) K positive.tail T cells →
-      SimpleCtor d D l params Γ Δ uses (pi .erased P K) positive (pi .erased P T) (false :: cells)
+      CtorOk G d D l (params + 1) (.plain .erased P :: Γ) (⟨.erased, P, none, false, true⟩ :: Δ) (false :: uses) K positive.tail T cells →
+      CtorOk G d D l params Γ Δ uses (pi .erased P K) positive (pi .erased P T) (false :: cells)
   | positive {params Γ Δ uses positive m K T cells} : positive.headD false = true →
-      SimpleCtor d D l (params + 1) (.hidden :: Γ) (.hidden :: Δ) (true :: uses) K positive.tail T cells →
-      SimpleCtor d D l params Γ Δ uses (pi .erased (sort (.type m)) K) positive (pi .erased (sort (.type m)) T) (false :: cells)
+      CtorOk G d D l (params + 1) (.hidden :: Γ) (.hidden :: Δ) (true :: uses) K positive.tail T cells →
+      CtorOk G d D l params Γ Δ uses (pi .erased (sort (.type m)) K) positive (pi .erased (sort (.type m)) T) (false :: cells)
 
 /-- The parameters of a data type, and the sort of the type. A parameter that is used positively is a type. -/
-inductive SimpleParams (l : Nat) : Ctx → List Bool → Term → Prop where
-  | done {Γ positive} : SimpleParams l Γ positive (ret .total (sort (.type l)))
+inductive ParamsOk (l : Nat) : Ctx → List Bool → Term → Prop where
+  | done {Γ positive} : ParamsOk l Γ positive (ret .total (sort (.type l)))
   | fixed {Γ positive P K s} : positive.headD false = false → Ok M (term .erased Γ P (sort s) .total Uses.none) →
-      SimpleParams l (.plain .erased P :: Γ) positive.tail K → SimpleParams l Γ positive (pi .erased P K)
-  | positive {Γ positive m K} : positive.headD false = true → m ≤ l → SimpleParams l (.hidden :: Γ) positive.tail K →
-      SimpleParams l Γ positive (pi .erased (sort (.type m)) K)
+      ParamsOk l (.plain .erased P :: Γ) positive.tail K → ParamsOk l Γ positive (pi .erased P K)
+  | positive {Γ positive m K} : positive.headD false = true → m ≤ l → ParamsOk l (.hidden :: Γ) positive.tail K →
+      ParamsOk l Γ positive (pi .erased (sort (.type m)) K)
 
 def Term.Closed (t : Term) : Prop := ∀ i, ¬ Free i t
 
-/-- Each declaration was accepted before its type existed. -/
-def Module.Simple : Prop := (∀ d, M.names d = none) ∧ ∀ d D, M.data d = some D → D.ty.Closed ∧ ∃ l, SimpleParams (M.before d) l [] D.positive D.ty ∧
-  ∀ C ∈ D.ctors, C.ty.Closed ∧ SimpleCtor (M.before d) d D l 0 [] [] [] D.ty D.positive C.ty C.cells
-
-/-- The module in which the declaration of `d` is checked: the earlier types, and the name of `d`. -/
-def Module.declaring (M : Module) (d : Nat) (D : Data) : Module :=
-  { M.before d with names := fun e => if e = d then some D else none }
-
-/-- Every declaration is accepted. A data type is checked before its constructors exist. `Modules.lean` has the definitions. -/
-def Module.Good : Prop :=
-  (∀ d, M.names d = none) ∧
-  ∀ d D, M.data d = some D →
-    (∃ s, Ok (M.before d) (term .erased [] D.ty (sort s) .total Uses.none)) ∧
-    ∃ l, ∀ C ∈ D.ctors, CtorOk (M.declaring d D) d D l 0 [] D.ty C.ty C.cells
+/-- **Every declaration is accepted.** `Modules.lean` has the definitions. -/
+def Module.Good (M : Module) : Prop := ∀ d D, M.data d = some D → D.ty.Closed ∧ ∃ l, ParamsOk (M.before D.group) l [] D.positive D.ty ∧
+  ∀ C ∈ D.ctors, C.ty.Closed ∧ CtorOk (M.before D.group) (M.group D.group) d D l 0 [] [] [] D.ty D.positive C.ty C.cells
 
 end Typekernel

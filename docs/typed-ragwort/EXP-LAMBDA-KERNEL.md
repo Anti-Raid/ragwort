@@ -226,9 +226,14 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
 (Data) [1]      data D (p̄ : P̄) : Type ℓ with constructors Cⱼ (π̄ x̄ : F̄ⱼ)
                 every field type is at level ≤ ℓ. D occurs in a field only as a whole field type, below other data at a
                 parameter that is used positively, in the result of a function field, in a function field with a prog arrow, in a
-                mutable field, or in a box. A field has the count 0 or ω. No type mentions a mutable field
-                a declaration is checked with only the types before it. D itself may be used only as described here, and its
-                constructors not at all
+                mutable field, or in a box. A field has the count 0 or ω
+                types that refer to each other are declared as one group, and "D" above means every type of the group. The
+                elaborator finds the groups, and the kernel checks each with only the types before it. D itself may be used only
+                as described here, and its constructors not at all
+                no type mentions a mutable field, or a field whose type contains D. Lean has the same limit
+                values of D may enter `Any` only if untyped code may have everything in them: each field type is AnySafe, with
+                all arguments of generic types in it, such as `T` in `(Wrap T)`, and mutable fields have the type `Any`. No field
+                is a function or a box that mentions D
                 each parameter has a flag that says whether fields use it only positively. The flag is checked like D itself, and a
                 flagged parameter is a type at a level ≤ ℓ that the types of later parameters do not mention
                 nobody writes the flag. The elaborator sets it where the fields allow it, and the kernel only checks it
@@ -413,6 +418,16 @@ Erasure removes types, erased arguments, erased fields, erased `let`s and proofs
 
 `assert-type` works for types that a run-time test can decide. A size or a proof cannot be tested, so `(assert-type (Vec Int n) x)` is an error. Code counts the elements and builds the `Vec` instead.
 
+### Untyped code
+
+The Lean project has a small untyped language (`Untyped.lean`): functions, `set!`, boxes, `table-ref` and `table-set!` on a `struct:`, `S?`, errors, `call/cc`, and effects with `effect/copy` and `effect/cancel`. **Every program of it is accepted** when all its types are `Any` (`embed_ok`). So no untyped code that uses typed definitions can make a value have a wrong type (`untyped_never_wrong`). Three things follow from this:
+
+- **Host functions** need no rule of their own, as long as Rust does no more with a value than untyped code can. A Rust function has the type `(-> (Any ...) Any)`.
+- **Coroutines** need none either. `make-coroutine`, resuming and yielding are a program of that language (`makeCoroutine` in `Examples.lean`). The runtime has to behave like it, see section 10.
+- What untyped code reads from a value is an `Any` again. This is why a type is AnySafe only if everything inside of it is.
+
+`make-typed-table` is not in that language on purpose. With the type of a `struct:`, untyped code could build one with wrong fields, and typed code would go wrong (`forged` in `Examples.lean`). That is Gate A.
+
 ## 6. What the source looks like
 
 ```scheme
@@ -530,11 +545,13 @@ A proof of everything is a research project. S2 has to come before S1, because n
 2. S1 and S3 for the same part. **Proven on 2026-12-30.** It also covers `Any`, untyped calls, `assert-type`, `raise`, `guard` and `call/cc`. It says that a program never goes wrong in the machine of the Lean project, so an overflow or another ordinary error can still happen.
 3. The heap: `letrec`, `set!` and boxes. **Proven on 2026-12-30.** It includes typed functions that call themselves.
 4. Data types, `match`, fields and the test `S?`. **Proven on 2026-12-30.** Generic types such as `(Pair a b)` and mutable fields are included.
-5. Data types that contain themselves. **Proven on 2026-12-30** for lists, trees and types below other types, as in `(struct: (a) Tree ([value a] [children (List (Tree a))]))`. Callbacks and mutable fields with the type itself are included, as in `(struct: Button ([on-click (-> (Button) Void) #:mutable]))`, and so are boxes. Not proven yet: fields that are total functions returning the type itself, and types that refer to each other. Not allowed: a total function that takes the type itself.
-6. Definitions. **Proven on 2026-12-30** for S1 to S3. A module is a chain of `let`s around its main program, also with functions that call each other. S2 is about modules in which no definition has to run first: after `(define: x Never (raise 1))` there is a proof of `False`, but nothing after that definition ever runs. Not covered: levels and modes that a definition leaves open, untyped code and exports.
-7. Effects and handlers. **Proven on 2026-12-30** for S1 and S3. A handler may resume `k` once, drop it, or keep it for later. A second use of `k` and an effect without a handler are ordinary errors. S2 needed nothing new, since total code cannot perform. `effect/copy` and `effect/cancel` are included, without the `after` thunks that run when a body ends. Not covered: answers whose type depends on the request (stage 2), and untyped code that performs or handles.
+5. Data types that contain themselves. **Proven on 2026-12-30** for lists, trees and types below other types, as in `(struct: (a) Tree ([value a] [children (List (Tree a))]))`. Callbacks and mutable fields with the type itself are included, as in `(struct: Button ([on-click (-> (Button) Void) #:mutable]))`, and so are boxes. Total functions that return the type itself are included, as in `(enum: Choice (Leaf [value Int]) (Node [next (=> (Bool) Choice)]))`, and so are types that refer to each other, as in `Folder` with a list of `Entry` and `Entry` with a `Folder`. Not allowed: a total function that takes the type itself or another type of its group, and a type that mentions a field which contains the type itself, as in `(struct: Chain ([next Chain?] [same (= next next)]))`. With these two limits, S1 to S3 hold for **every** module that the rules accept.
+6. Definitions. **Proven on 2026-12-30** for S1 to S3. A module is a chain of `let`s around its main program, also with functions that call each other. S2 is about modules in which no definition has to run first: after `(define: x Never (raise 1))` there is a proof of `False`, but nothing after that definition ever runs. Not covered: levels and modes that a definition leaves open.
+7. Effects and handlers. **Proven on 2026-12-30** for S1 and S3. A handler may resume `k` once, drop it, or keep it for later. A second use of `k` and an effect without a handler are ordinary errors. S2 needed nothing new, since total code cannot perform. `effect/copy` and `effect/cancel` are included, without the `after` thunks that run when a body ends. Not covered: answers whose type depends on the request (stage 2).
 
-**What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `Any` promises nothing about the fields, as no test can tell what the parameters were.
+8. Untyped code. **Proven on 2026-12-30** for S1 and S3, see section 5. Not covered: `table-copy`, and that Rust and the runtime behave as section 10 says.
+
+**What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `Any` promises only that each field is an `Any`, as no test can tell what the parameters were.
 
 It is not proven that the comparison of two types always ends. The kernel therefore needs its fuel limit also for total code. Running out of fuel refuses the program, so it cannot break S1 to S3.
 
@@ -556,7 +573,10 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
 | An immutable field never changes | Its key is read-only, also for `table-set!` |
 | A value keeps its type | The type and the meta table of a typed table cannot change. Copies and frozen tables keep the type |
 | `S?` is true only for values of `S` | It compares the type and not the keys |
-| Only the typed constructor makes a value | **Gate A.** `make-typed-table` knows only the names of fields and not their types. So untyped code and Rust never get the type of a `struct:`, or these calls check the fields |
+| Only the typed constructor makes a value | **Gate A.** `make-typed-table` knows only the names of fields and not their types. So untyped code and Rust never get the type of a `struct:`, or these calls check the fields. The same holds for `struct-copy` in untyped code, and for `push_shaped_table` in Rust |
+| Untyped code finds no erased field | They do not exist at run time, so `table-ref` gives what it gives for any unknown key |
+| Resuming a coroutine twice at the same place is an error | A coroutine that runs, waits for an effect or has ended cannot be resumed |
+| Only `k` answers a `perform` | The coroutine of a `handle` is hidden: `co/running` never returns it, and `co/yield` passes through it |
 
 `table-freeze!` can make a mutable field read-only, also when untyped code calls it. So **a typed write keeps its check**, and only reads can do without one. This is in the Lean machine (`Prim.freeze`), which freezes a whole struct. Freezing a single key only makes fewer writes fail.
 
@@ -570,6 +590,10 @@ Each row becomes a hostile test before the rule it belongs to is written.
 | `Type : Type` | Universe levels |
 | Definition that proves `False` by naming itself: `(theorem: p False p)` | A definition is checked with only the earlier ones |
 | Data type with itself to the left of a total arrow | Positivity |
+| The same in two steps, through another type of the group | Positivity counts all types of the group |
+| A struct that claims to be AnySafe and hides a typed function in a generic field, as in `(Wrap (=> (Int) Int))` | All arguments of the generic type have to be AnySafe too. The Lean rules missed this until 2026-12-30 |
+| Untyped code reads or writes a field with `table-ref` or `table-set!` | Fields are AnySafe, and only `Any` fields of an AnySafe type are mutable |
+| Untyped code makes a `struct:` with wrong fields | Gate A |
 | Proof about a mutable field, which then changes | A `match` on data with mutable fields is `prog` and gives no proof |
 | The same through `Any` and a struct predicate | Section 5: `=>` functions do not survive `Any` |
 | The same through a mutable cell | Reading a cell is `prog` |

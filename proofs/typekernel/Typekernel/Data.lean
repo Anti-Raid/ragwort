@@ -649,6 +649,7 @@ structure DataFacts (d : Nat) (D : Data) : Prop where
   closed : D.ty.Closed
   typed : ∃ P, Means D.ty P ∧ P (atom (.data d))
   ctors : ∀ (c : Nat) (C : Ctor), D.ctors[c]? = some C → CtorFacts d c C
+  safe : D.safe = true → ∀ n ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType d ps)
 
 theorem frozen_cells {D : Data} (h : D.frozen = true) {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) : Frozen C.cells := by
   intro i b hb
@@ -657,7 +658,7 @@ theorem frozen_cells {D : Data} (h : D.frozen = true) {c : Nat} {C : Ctor} (hC :
   simpa using this
 
 /-- Every data type of the module is declared, and its declaration is right. -/
-def Module.Facts (M : Module) : Prop := (∀ d, M.names d = none) ∧ ∀ d D, M.data d = some D → DataFacts d D
+def Module.Facts (M : Module) : Prop := ∀ d D, M.data d = some D → DataFacts d D
 
 /-- What a data type means, without knowing that its parameters are a proper list. -/
 theorem data_meaning {d : Nat} {ps : Term} {P : Meaning} (h : Means (dataType d ps) P) :
@@ -682,7 +683,7 @@ theorem made_by {d : Nat} {ps : Term} {P : Meaning} (h : Means (dataType d ps) P
   cases (show Within K (.term (dataType d qs) v) from hv) with
   | leaf hK => exact absurd hK (none _)
   | nil _ j | some _ j => exact absurd j.symm Join.nullable_data
-  | function _ j hp => obtain ⟨_, he⟩ := hp.ending; exact absurd j.symm (ending_not_data he)
+  | function _ j hp | total _ j hp => obtain ⟨_, he⟩ := hp.ending; exact absurd j.symm (ending_not_data he)
   | data _ j _ hD' hC =>
     obtain ⟨rfl, _⟩ := j.data_inv
     rw [hD] at hD'

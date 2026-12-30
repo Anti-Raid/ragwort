@@ -48,6 +48,8 @@ inductive Frame where
   | test (env : List Value) (branches : Term)
   | cases (params : Nat) (env : List Value) (arms : Term)
   | field (i : Nat)
+  /-- Untyped code reads the field `key` of the value that arrives. -/
+  | fetch (key : Value)
   /-- `setField` waits for the struct. -/
   | setField (i : Nat) (env : List Value) (value : Term)
   /-- `setField` waits for the new value. -/
@@ -139,6 +141,11 @@ def addresses : List Value → List Nat
   | .cell a :: parts => a :: addresses parts
   | _ :: parts => addresses parts
 
+/-- The part that untyped code names with `key`. -/
+def partAt (parts : List Value) : Value → Option Value
+  | .lit (.int i) => if i < 0 then none else parts[i.toNat]?
+  | _ => none
+
 def isLocked (heap : List Value) (a : Nat) : Bool :=
   heap.any fun
     | .lock addresses => addresses.contains a
@@ -163,6 +170,24 @@ def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
   | .freeze, [v] =>
     match v with
     | .data _ _ parts => .next { s with control := .value v, heap := s.heap ++ [.lock (addresses parts)] }
+    | _ => s.fail "wrong type"
+  | .read, [v, key] => .next { s with control := .value v, frames := .fetch key :: s.frames }
+  | .write, [v, key, x] =>
+    match v with
+    | .data _ _ parts =>
+      match partAt parts key with
+      | some (.cell a) =>
+        if isLocked s.heap a then s.fail "immutable" else .next { s with control := .value (.lit .void), heap := s.heap.set a x }
+      | some _ => s.fail "immutable"
+      | none => s.fail "sealed"
+    | _ => s.fail "wrong type"
+  | .asBox, [v] =>
+    match v with
+    | .box _ => s.give v
+    | _ => s.fail "wrong type"
+  | .asEffect, [v] =>
+    match v with
+    | .effect _ => s.give v
     | _ => s.fail "wrong type"
   | .raise, [v] => s.raise v
   | .makeEffect, [_, _] => .next { s with control := .value (.effect s.heap.length), heap := s.heap ++ [.hole] }
@@ -302,6 +327,14 @@ def resume (s : State) (v : Value) : Frame → Outcome
       | some .hole | none => .wrong
       | some part => s.give part
     | _ => .wrong
+  | .fetch key =>
+    match v with
+    | .data _ _ parts =>
+      match partAt (contents s.heap parts) key with
+      -- A field that only types know does not exist here, and neither does an unknown one.
+      | some .hole | none => s.give (.lit .nil)
+      | some part => s.give part
+    | _ => s.fail "wrong type"
   | .setField i env a => .next { s with control := .eval env a, frames := .store i v :: s.frames }
   | .store i target =>
     match target with

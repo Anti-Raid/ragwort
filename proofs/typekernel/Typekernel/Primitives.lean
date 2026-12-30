@@ -237,6 +237,159 @@ theorem sameBox_real {R : CallMeaning} (h : Calls (Prim.ty .sameBox) R) (s : Sta
   have result := (Steps.node (g := .app .total) (.refl (prim .sameBox)) args).trans (.one (.sameBox m n))
   exact ends_total (b := .bool) (vs := [_, _, _]) (by decide) h result ⟨_, result⟩ fun _ _ _ give _ => give
 
+/-- What untyped code has in its hands, once a step is left. -/
+theorem opens_arg {s : Stage} {a : Term} {v : Value} (hv : (baseMeaning .any).Passed .many s a v) (hs : 0 < s.steps) : Opens (s.upto 0) v :=
+  (anyReal_iff.mp (hv.real (by decide) hs)).2.2.1
+
+theorem asBox_real {R : CallMeaning} (h : Calls (Prim.ty .asBox) R) (s : Stage) :
+    R.real s (fun as => app (prim .asBox) as) (Meaning.callOf (.prim .asBox)) := by
+  refine h.pi_intro_real fun P hP a _ R h t _ v hv => h.busy (fun vs => callOf_idle _ (v :: vs)) fun hs => ?_
+  rw [Means.base_inv (b := .any) hP] at hv
+  obtain ⟨PB, hPB, rfl⟩ := h.retProg
+  cases hPB.unique ⟨0, .boxOf (base .any) done⟩
+  intro u hu frames hf c heap checked hh
+  have wrong : OutSafe u.steps (State.fail ⟨c, frames, heap⟩ "wrong type") := hf.fail hh c "wrong type"
+  show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim .asBox) [v])
+  cases v with
+  | box n =>
+    obtain ⟨A, hA, j⟩ := (opens_arg hv hs).box n rfl
+    exact outSafe_next.mpr (hf.value hh fun k _ => ⟨address n, ⟨_, .refl _⟩, n, A, .refl _, rfl, lookup hu hA, j⟩)
+  | _ => exact wrong
+
+theorem asEffect_real {R : CallMeaning} (h : Calls (Prim.ty .asEffect) R) (s : Stage) :
+    R.real s (fun as => app (prim .asEffect) as) (Meaning.callOf (.prim .asEffect)) := by
+  refine h.pi_intro_real fun P hP a _ R h t _ v hv => h.busy (fun vs => callOf_idle _ (v :: vs)) fun hs => ?_
+  rw [Means.base_inv (b := .any) hP] at hv
+  obtain ⟨PB, hPB, rfl⟩ := h.retProg
+  cases hPB.unique ⟨0, .effect (base .any) (base .any)⟩
+  intro u hu frames hf c heap checked hh
+  have wrong : OutSafe u.steps (State.fail ⟨c, frames, heap⟩ "wrong type") := hf.fail hh c "wrong type"
+  show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim .asEffect) [v])
+  cases v with
+  | effect n =>
+    obtain ⟨Q, A, hw, jQ, jR⟩ := (opens_arg hv hs).effect n rfl
+    exact outSafe_next.mpr (hf.value hh fun k _ => ⟨address n, ⟨_, .refl _⟩, n, Q, A, .refl _, rfl, lookup hu hw, jQ, jR⟩)
+  | _ => exact wrong
+
+theorem contents_part {heap : List Value} {x : Value} : ∀ {parts : List Value} {i : Nat}, (State.contents heap parts)[i]? = some x →
+    ∃ y ∈ parts, (∃ n, y = .cell n ∧ x = heap.getD n .hole) ∨ (y = x ∧ ∀ n, y ≠ .cell n) := by
+  intro parts
+  induction parts with
+  | nil => intro i h; simp [State.contents] at h
+  | cons y parts ih =>
+    intro i h
+    cases i with
+    | zero =>
+      cases y with
+      | cell n => exact ⟨_, .head _, .inl ⟨n, rfl, by simpa [State.contents] using h.symm⟩⟩
+      | _ => exact ⟨_, .head _, .inr ⟨by simpa [State.contents] using h, fun _ h => by cases h⟩⟩
+    | succ i =>
+      have h : (State.contents heap parts)[i]? = some x := by cases y <;> exact h
+      obtain ⟨z, hz, h⟩ := ih h
+      exact ⟨z, .tail _ hz, h⟩
+
+theorem partAt_some {parts : List Value} {key x : Value} (h : State.partAt parts key = some x) : ∃ i : Nat, parts[i]? = some x := by
+  unfold State.partAt at h
+  split at h
+  · split at h
+    · cases h
+    · exact ⟨_, h⟩
+  · cases h
+
+/-- What untyped code reads is an `Any`. -/
+theorem fetch_real {s : Stage} (hg : s.Good) {frames : List Frame} (hf : Accepts s frames IsAny) {heap : List Value} (hh : s.Fine heap)
+    (c : Control) (key : Value) {a : Term} {v : Value} (hv : AnyReal s a v) :
+    OutSafe s.steps (State.resume ⟨c, frames, heap⟩ v (.fetch key)) := by
+  have wrong : OutSafe s.steps (State.fail ⟨c, frames, heap⟩ "wrong type") := hf.fail hh c "wrong type"
+  have absent : OutSafe s.steps (State.give ⟨c, frames, heap⟩ (.lit .nil)) :=
+    outSafe_next.mpr (hf.value hh fun _ _ => ⟨_, anyReal_lit _ .nil⟩)
+  cases v with
+  | data d i parts =>
+    show OutSafe s.steps (match State.partAt (State.contents heap parts) key with
+      | some .hole | none => State.give ⟨c, frames, heap⟩ (.lit .nil)
+      | some part => State.give ⟨c, frames, heap⟩ part)
+    split
+    · exact absent
+    · exact absent
+    · rename_i x hx found
+      obtain ⟨i, found⟩ := partAt_some found
+      obtain ⟨y, hy, reads⟩ := contents_part found
+      refine outSafe_next.mpr (hf.value hh fun k hk => ?_)
+      rcases (anyReal_iff.mp hv).2.2.1.parts _ _ _ rfl k hk y hy with rfl | ⟨n, A, rfl, hA, j⟩ | ⟨b, hb⟩
+      · rcases reads with ⟨_, h, _⟩ | ⟨rfl, _⟩
+        · cases h
+        · exact absurd rfl hx
+      · rcases reads with ⟨m, h, hx⟩ | ⟨_, plain⟩
+        · cases h
+          obtain ⟨w, hw, content⟩ := hg.read hh hA
+          obtain ⟨P, z, hP, _, hz⟩ := content.resolve_left id
+          rw [List.getD_eq_getElem?_getD, hw] at hx
+          cases hx
+          cases hP.unique (Means.join ⟨0, .base .any⟩ j)
+          exact ⟨z, hz k hk⟩
+        · exact absurd rfl (plain n)
+      · rcases reads with ⟨n, rfl, _⟩ | ⟨rfl, _⟩
+        · exact absurd rfl (hb.agrees.not_cell n)
+        · exact ⟨b, hb⟩
+  | _ => exact wrong
+
+theorem read_real {R : CallMeaning} (h : Calls (Prim.ty .read) R) {s : Stage} (hg : s.Good) :
+    R.real s (fun as => app (prim .read) as) (Meaning.callOf (.prim .read)) := by
+  refine h.pi_intro_real fun P hP a _ R h t ht v hv => h.pi_intro_real fun Q _ b _ R h t' ht' key _ => ?_
+  rw [Means.base_inv (b := .any) hP] at hv
+  obtain ⟨PA, hPA, rfl⟩ := h.retProg
+  rw [Means.base_inv (b := .any) hPA]
+  intro u hu frames hf c heap checked hh
+  have hgu := hg.mono (le_trans hu (le_trans ht' ht))
+  have hv := (hv.later (by decide)).mono (AnyReal.lasting a v) (le_trans hu ht')
+  have hf : Accepts u frames IsAny := hf.weaken fun _ _ ⟨b, hb⟩ => ⟨b, hb.canon, hb⟩
+  have pushed : Accepts u (.fetch key :: frames) fun u v => AnyReal u a v :=
+    hf.push hgu (fun _ => rfl) fun w hw _ frames hf v heap c hh hv => fetch_real (hgu.mono hw) hf hh c key hv
+  exact outSafe_next.mpr (pushed.value hh hv)
+
+theorem write_real {R : CallMeaning} (h : Calls (Prim.ty .write) R) {s : Stage} (hg : s.Good) :
+    R.real s (fun as => app (prim .write) as) (Meaning.callOf (.prim .write)) := by
+  refine h.pi_intro_real fun P hP a _ R h t ht v hv => h.pi_intro_real fun Q _ b _ R h t' ht' key _ =>
+    h.busy (fun vs => callOf_idle _ (v :: key :: vs)) fun hs => h.pi_intro_real fun PX hPX x hx R h t'' ht'' w hw => ?_
+  rw [Means.base_inv (b := .any) hP] at hv
+  obtain ⟨PV, hPV, rfl⟩ := h.retProg
+  rw [Means.base_inv (b := .void) hPV]
+  intro u hu frames hf c heap checked hh
+  have hut : u ≤ t := le_trans hu (le_trans ht'' ht')
+  have fail (message : String) : OutSafe u.steps (State.fail ⟨c, frames, heap⟩ message) := hf.fail hh c message
+  show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim .write) [v, key, w])
+  cases v with
+  | data d i parts =>
+    show OutSafe u.steps (match State.partAt parts key with
+      | some (.cell a) =>
+        if State.isLocked heap a then State.fail ⟨c, frames, heap⟩ "immutable" else .next ⟨.value (.lit .void), frames, heap.set a w⟩
+      | some _ => State.fail ⟨c, frames, heap⟩ "immutable"
+      | none => State.fail ⟨c, frames, heap⟩ "sealed")
+    split
+    · rename_i n found
+      split
+      · exact fail _
+      · obtain ⟨i, found⟩ := partAt_some found
+        -- With one step left, nothing can go wrong any more.
+        by_cases short : u.steps ≤ 1
+        · exact outSafe_next.mpr fun m hm => by
+            cases (by omega : m = 0)
+            intro h
+            cases h
+        have known : ∃ A, t.world[n]? = some (.box A) ∧ Join (base .any) A := by
+          have value := hv.later (by decide) 1 (by have := hut.steps; omega)
+          rcases (anyReal_iff.mp value).2.2.1.parts _ _ _ rfl 0 Nat.zero_lt_one _ (List.mem_of_getElem? found) with h | ⟨_, A, h, hA, j⟩ | ⟨b, hb⟩
+          · cases h
+          · cases h; exact ⟨A, hA, j⟩
+          · exact absurd rfl (hb.agrees.not_cell n)
+        obtain ⟨A, hA, j⟩ := known
+        have content : (Slot.box A).Content u w := .inr ⟨PX, x, hPX.join j, hx, (hw.later (by decide)).mono (hPX.lasting x w) hu⟩
+        have fine := (hg.mono (le_trans hut ht)).write hh (lookup hut hA) content
+        exact outSafe_next.mpr (hf.value fine fun _ _ => ⟨lit .void, .refl _, .refl _, _, .refl _, rfl⟩)
+    · exact fail _
+    · exact fail _
+  | _ => exact fail _
+
 theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (hg : s.Good) :
     R.real s (fun as => app (prim f) as) (Meaning.callOf (.prim f)) := by
   cases f with
@@ -244,6 +397,10 @@ theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (h
   | copy => exact copy_real h hg
   | cancel => exact cancel_real h hg
   | callcc => exact callcc_real h hg
+  | read => exact read_real h hg
+  | write => exact write_real h hg
+  | asBox => exact asBox_real h s
+  | asEffect => exact asEffect_real h s
   | box => exact box_real h hg
   | unbox => exact unbox_real h hg
   | setBox => exact setBox_real h hg

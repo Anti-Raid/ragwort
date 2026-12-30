@@ -217,6 +217,13 @@ theorem Join.bind_ret {g : Binder} {ε : Mode} {A T B r : Term} : ¬ Join (Term.
   obtain ⟨_, _, e, _, _⟩ := Steps.node_inv rfl h2
   cases e
 
+theorem Join.ret_inv {δ ε : Mode} {A B r r' : Term} : Join (Term.node (.ret δ) A r) (Term.node (.ret ε) B r') → δ = ε ∧ Join A B := by
+  rintro ⟨x, h1, h2⟩
+  obtain ⟨_, _, rfl, hA, _⟩ := Steps.node_inv rfl h1
+  obtain ⟨_, _, e, hB, _⟩ := Steps.node_inv rfl h2
+  cases e
+  exact ⟨rfl, _, hA, hB⟩
+
 theorem Join.pi_ret {π : Count} {ε : Mode} {A T B r : Term} : ¬ Join (Term.pi π A T) (Term.node (.ret ε) B r) := by
   rintro ⟨x, h1, h2⟩
   obtain ⟨_, _, rfl, _, _⟩ := Steps.bind_inv h1
@@ -257,6 +264,16 @@ theorem Steps.ctor_inv {d c : Nat} {cells : List Bool} {as t : Term} (h : Steps 
     exact ⟨as2, rfl, .head h1 h2⟩
 
 def IsFunction (v : Term) : Prop := ∃ w, Steps v w ∧ w.shape = some .function
+
+theorem IsFunction.join {a b : Term} (h : IsFunction a) (j : Join a b) : IsFunction b := by
+  obtain ⟨c, h1, h2⟩ := j
+  obtain ⟨w, hw, shape⟩ := h
+  obtain ⟨d, h3, h4⟩ := h1.meet hw
+  refine ⟨d, h2.trans h3, ?_⟩
+  clear h3 hw
+  induction h4 with
+  | refl => exact shape
+  | head step _ ih => exact ih (Par.shape shape step)
 
 def baseMem : Base → Term → Prop
   | .any, v => Canon v
@@ -478,27 +495,32 @@ theorem Meaning.data_congr {d : Nat} {ps ps' : Term} {I I' : Term → Prop} (j :
   unfold Meaning.data
   simp only [same, count]
 
-/-- The type of a function that is a program. -/
-inductive ProgType : Term → Prop where
-  | ret (B r) : ProgType (node (.ret .prog) B r)
-  | pi {π A T} : ProgType T → ProgType (pi π A T)
+/-- The type of a function whose body has the mode `ε`. -/
+inductive FunType (ε : Mode) : Term → Prop where
+  | ret (B r) : FunType ε (node (.ret ε) B r)
+  | pi {π A T} : FunType ε T → FunType ε (pi π A T)
 
-theorem ProgType.ending {T : Term} (h : ProgType T) : ∃ n, T.ending = some (false, n) := by
+theorem FunType.same {δ ε : Mode} {T : Term} (h : FunType δ T) (h' : FunType ε T) : δ = ε := by
+  induction h with
+  | ret => cases h'; rfl
+  | pi _ ih => cases h' with | pi h' => exact ih h'
+
+theorem FunType.ending {ε : Mode} {T : Term} (h : FunType ε T) : ∃ n, T.ending = some (false, n) := by
   induction h with
   | ret => exact ⟨0, rfl⟩
   | pi _ ih => obtain ⟨n, ih⟩ := ih; exact ⟨_, ending_pi ih⟩
 
-theorem ProgType.subst {T : Term} (h : ProgType T) : ∀ σ, ProgType (T.subst σ) := by
+theorem FunType.subst {ε : Mode} {T : Term} (h : FunType ε T) : ∀ σ, FunType ε (T.subst σ) := by
   induction h with
   | ret => exact fun _ => .ret _ _
   | pi _ ih => exact fun _ => .pi (ih _)
 
-theorem ProgType.step {T : Term} (h : ProgType T) : ∀ {T'}, Par T T' → ProgType T' := by
+theorem FunType.step {ε : Mode} {T : Term} (h : FunType ε T) : ∀ {T'}, Par T T' → FunType ε T' := by
   induction h with
   | ret => intro T' s; obtain ⟨_, _, rfl, _, _⟩ := Par.node_inv rfl s; exact .ret _ _
   | pi _ ih => intro T' s; obtain ⟨_, _, rfl, _, hT⟩ := Par.bind_inv s; exact .pi (ih hT)
 
-theorem ProgType.back {T : Term} : ∀ {e : Bool × Nat} {T'}, Par T T' → T.ending = some e → ProgType T' → ProgType T := by
+theorem FunType.back {ε : Mode} {T : Term} : ∀ {e : Bool × Nat} {T'}, Par T T' → T.ending = some e → FunType ε T' → FunType ε T := by
   induction T with
   | var | atom => intro e T' _ h; cases h
   | node g a b _ _ =>
@@ -522,9 +544,9 @@ theorem ending_steps {T T' : Term} {e : Bool × Nat} (s : Steps T T') (h : T.end
   | refl => exact h
   | head step _ ih => exact ih (step.ending h)
 
-theorem ProgType.join {T U : Term} {e : Bool × Nat} (h : T.ending = some e) (hU : ProgType U) (j : Join T U) : ProgType T := by
+theorem FunType.join {ε : Mode} {T U : Term} {e : Bool × Nat} (hU : FunType ε U) (h : T.ending = some e) (j : Join T U) : FunType ε T := by
   obtain ⟨x, h1, h2⟩ := j
-  have hx : ProgType x := by
+  have hx : FunType ε x := by
     clear h h1
     induction h2 with
     | refl => exact hU
@@ -553,6 +575,8 @@ def Leaves.None (K : Leaves) (A : Term) : Prop := ∀ P, ¬ K A P
 inductive Claimed where
   | term (A a : Term)
   | fields (T fs : Term)
+  /-- `k` gives the result of a total function of the type `T` for each list of arguments. -/
+  | calls (T : Term) (k : Term → Term)
 
 /-- `Within K (.term A a)`: a finite number of steps shows that the total term `a` belongs to `A`. -/
 inductive Within (K : Leaves) : Claimed → Prop where
@@ -562,7 +586,13 @@ inductive Within (K : Leaves) : Claimed → Prop where
   | data {A d D ps c C fs a} : K.None A → Join A (dataType d ps) → IsArgs ps → Decls.data d = some D → D.ctors[c]? = some C →
       Join a (app (atom (.ctor d c C.cells)) (append ps fs)) → Within K (.fields (C.fieldsFor ps) fs) → Within K (.term A a)
   /-- Total code cannot call a program, so any function will do. -/
-  | function {A U a} : K.None A → Join A U → ProgType U → IsFunction a → Within K (.term A a)
+  | function {A U a} : K.None A → Join A U → FunType .prog U → IsFunction a → Within K (.term A a)
+  /-- A total function belongs to its type if all its results do. -/
+  | total {A U a} : K.None A → Join A U → FunType .total U → IsFunction a → Within K (.calls U fun as => app a as) → Within K (.term A a)
+  | callsEnd {T B r k} : Join T (node (.ret .total) B r) → Within K (.term B (k done)) → Within K (.calls T k)
+  /-- What the function takes has to be a leaf: a type that is explained here must not stand to the left of a total arrow. -/
+  | callsPi {T π A U P k} : Join T (Term.pi π A U) → K A P → (∀ a, P a → Within K (.calls (U.inst a) fun as => k (arg π a as))) →
+      Within K (.calls T k)
   | fieldsEnd {T ε B r} : Join T (node (.ret ε) B r) → Within K (.fields T done)
   | fieldsCons {T π A U a rest} : Join T (Term.pi π A U) → Within K (.term A a) → Within K (.fields (U.inst a) rest) →
       Within K (.fields T (arg π a rest))
@@ -572,18 +602,23 @@ inductive Within (K : Leaves) : Claimed → Prop where
 inductive Covering where
   | type (A : Term)
   | fields (T : Term)
-  /-- What a function of the type `T` takes and returns. -/
+  /-- What a program of the type `T` takes and returns. -/
   | calls (T : Term)
+  /-- What a total function of the type `T` returns. -/
+  | total (T : Term)
 
 /-- Everything inside of a type is a leaf or one of the data types `J`. -/
 inductive Covered (K : Leaves) (J : Term → Prop) : Covering → Prop where
   | leaf {A P} : K A P → Covered K J (.type A)
   | data {A} : J A → Covered K J (.type A)
   | nullable {A B r} : K.None A → Join A (Term.node .nullable B r) → Covered K J (.type B) → Covered K J (.type A)
-  | function {A U} : K.None A → Join A U → ProgType U → Covered K J (.calls U) → Covered K J (.type A)
+  | function {A U} : K.None A → Join A U → FunType .prog U → Covered K J (.calls U) → Covered K J (.type A)
   | callsEnd {T B r} : Join T (Term.node (.ret .prog) B r) → Covered K J (.type B) → Covered K J (.calls T)
   | callsPi {T π A U} : Join T (Term.pi π A U) → Covered K J (.type A) → (∀ a, Within K (.term A a) → Covered K J (.calls (U.inst a))) →
       Covered K J (.calls T)
+  | total {A U} : K.None A → Join A U → FunType .total U → Covered K J (.total U) → Covered K J (.type A)
+  | totalEnd {T B r} : Join T (Term.node (.ret .total) B r) → Covered K J (.type B) → Covered K J (.total T)
+  | totalPi {T π A U P} : Join T (Term.pi π A U) → K A P → (∀ a, P a → Covered K J (.total (U.inst a))) → Covered K J (.total T)
   | fieldsEnd {T ε B r} : Join T (node (.ret ε) B r) → Covered K J (.fields T)
   | fieldsPi {T π A U} : Join T (Term.pi π A U) → Covered K J (.type A) → (∀ a, Within K (.term A a) → Covered K J (.fields (U.inst a))) →
       Covered K J (.fields T)
@@ -636,6 +671,12 @@ theorem Within.join (h : Contained K J) {A B a : Term} (hw : Within K (.term A a
   | some hn j' ha => exact .some (h.none hn j) (j.symm.trans j') ha
   | data hn j' hp hD hC ha hf => exact .data (h.none hn j) (j.symm.trans j') hp hD hC ha hf
   | function hn j' hp ha => exact .function (h.none hn j) (j.symm.trans j') hp ha
+  | total hn j' hp ha hc => exact .total (h.none hn j) (j.symm.trans j') hp ha hc
+
+theorem Within.joinCalls {T U : Term} {k : Term → Term} (hw : Within K (.calls T k)) (j : Join T U) : Within K (.calls U k) := by
+  cases hw with
+  | callsEnd j' hB => exact .callsEnd (j.symm.trans j') hB
+  | callsPi j' hK hU => exact .callsPi (j.symm.trans j') hK hU
 
 theorem Within.joinFields {T U fs : Term} (hw : Within K (.fields T fs)) (j : Join T U) : Within K (.fields U fs) := by
   cases hw with
@@ -647,6 +688,7 @@ theorem Within.joinFields {T U fs : Term} (hw : Within K (.fields T fs)) (j : Jo
 theorem Within.value {g : Claimed} (hK : ∀ A P, K A P → ∀ a b, P a → Join a b → P b) (hw : Within K g) :
     match g with
     | .term A a => ∀ b, Join a b → Within K (.term A b)
+    | .calls T k => ∀ k', (∀ as, Join (k as) (k' as)) → Within K (.calls T k')
     | .fields _ _ => True := by
   induction hw with
   | leaf h ha => exact fun b j => .leaf h (hK _ _ h _ _ ha j)
@@ -657,15 +699,10 @@ theorem Within.value {g : Claimed} (hK : ∀ A P, K A P → ∀ a b, P a → Joi
     exact .nil hn j' (h2.trans h3)
   | some hn j' _ ih => exact fun b j => .some hn j' (ih b j)
   | data hn j' hp hD hC ha hf => exact fun b j => .data hn j' hp hD hC (j.symm.trans ha) hf
-  | function hn j' hp ha =>
-    intro b ⟨c, h1, h2⟩
-    obtain ⟨w, hw, shape⟩ := ha
-    obtain ⟨d, h3, h4⟩ := h1.meet hw
-    refine .function hn j' hp ⟨d, h2.trans h3, ?_⟩
-    clear h3 hw
-    induction h4 with
-    | refl => exact shape
-    | head step _ ih => exact ih (Par.shape shape step)
+  | function hn j' hp ha => exact fun b j => .function hn j' hp (ha.join j)
+  | total hn j' hp ha _ ih => exact fun b j => .total hn j' hp (ha.join j) (ih _ fun _ => j.node (.refl _))
+  | callsEnd j' _ ih => exact fun k' j => .callsEnd j' (ih _ (j _))
+  | callsPi j' hA _ ih => exact fun k' j => .callsPi j' hA fun a ha => ih a ha _ fun _ => j _
   | fieldsEnd | fieldsCons | fieldsCell => trivial
 
 theorem Covered.join (h : Contained K J) {A B : Term} (hc : Covered K J (.type A)) (j : Join A B) : Covered K J (.type B) := by
@@ -674,6 +711,12 @@ theorem Covered.join (h : Contained K J) {A B : Term} (hc : Covered K J (.type A
   | data hJ => exact .data (h.join hJ j)
   | nullable hn j' hB => exact .nullable (h.none hn j) (j.symm.trans j') hB
   | function hn j' hp hU => exact .function (h.none hn j) (j.symm.trans j') hp hU
+  | total hn j' hp hU => exact .total (h.none hn j) (j.symm.trans j') hp hU
+
+theorem Covered.joinTotal {T U : Term} (hc : Covered K J (.total T)) (j : Join T U) : Covered K J (.total U) := by
+  cases hc with
+  | totalEnd j' hB => exact .totalEnd (j.symm.trans j') hB
+  | totalPi j' hK hU => exact .totalPi (j.symm.trans j') hK hU
 
 theorem Covered.joinFields {T U : Term} (hc : Covered K J (.fields T)) (j : Join T U) : Covered K J (.fields U) := by
   cases hc with
@@ -689,7 +732,7 @@ theorem Covered.of_nullable (h : Contained K J) {A B r : Term} (hc : Covered K J
     obtain ⟨_, d, D, ps, j', _⟩ := h.data hJ
     exact absurd (j.symm.trans j') Join.nullable_data
   | nullable _ j' hB => exact hB.join h (j'.symm.trans j).nullable_inv
-  | function _ j' hp _ => obtain ⟨_, he⟩ := hp.ending; exact absurd (j'.symm.trans j) (ending_not_nullable he)
+  | function _ j' hp _ | total _ j' hp _ => obtain ⟨_, he⟩ := hp.ending; exact absurd (j'.symm.trans j) (ending_not_nullable he)
 
 theorem Covered.of_data (h : Contained K J) {A ps : Term} {d : Nat} {D : Data} (hc : Covered K J (.type A)) (hn : K.None A)
     (j : Join A (dataType d ps)) (hp : IsArgs ps) (hD : Decls.data d = some D) {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) :
@@ -703,7 +746,31 @@ theorem Covered.of_data (h : Contained K J) {A ps : Term} {d : Nat} {D : Data} (
     cases hD'
     exact (fields c C hC).joinFields (jp.fieldsFor hq hp C)
   | nullable _ j' _ => exact absurd (j'.symm.trans j) Join.nullable_data
-  | function _ j' hp _ => obtain ⟨_, he⟩ := hp.ending; exact absurd (j'.symm.trans j) (ending_not_data he)
+  | function _ j' hp _ | total _ j' hp _ => obtain ⟨_, he⟩ := hp.ending; exact absurd (j'.symm.trans j) (ending_not_data he)
+
+theorem Covered.of_total (h : Contained K J) {A U : Term} (hc : Covered K J (.type A)) (hn : K.None A) (j : Join A U) (hU : FunType .total U) :
+    Covered K J (.total U) := by
+  obtain ⟨n, he⟩ := hU.ending
+  cases hc with
+  | leaf hK => exact absurd hK (hn _)
+  | data hJ => obtain ⟨_, d, D, ps, j', _⟩ := h.data hJ; exact absurd (j.symm.trans j') (ending_not_data he)
+  | nullable _ j' _ => exact absurd (j.symm.trans j') (ending_not_nullable he)
+  | function _ j' hp _ => cases hU.same (hp.join he (j.symm.trans j'))
+  | total _ j' _ hc => exact hc.joinTotal (j'.symm.trans j)
+
+theorem Covered.of_totalEnd (h : Contained K J) {T B r : Term} (hc : Covered K J (.total T)) (j : Join T (node (.ret .total) B r)) :
+    Covered K J (.type B) := by
+  cases hc with
+  | totalEnd j' hB => exact hB.join h (j'.symm.trans j).ret_inv.2
+  | totalPi j' _ _ => exact absurd (j'.symm.trans j) Join.pi_ret
+
+theorem Covered.of_totalPi (h : Contained K J) {π : Count} {T A U : Term} (hc : Covered K J (.total T)) (j : Join T (Term.pi π A U)) :
+    ∃ P, K A P ∧ ∀ a, P a → Covered K J (.total (U.inst a)) := by
+  cases hc with
+  | totalEnd j' _ => exact absurd (j.symm.trans j') Join.pi_ret
+  | totalPi j' hK hU =>
+    obtain ⟨rfl, jA, jU⟩ := (j'.symm.trans j).pi_inv
+    exact ⟨_, h.leaf hK jA, fun a ha => (hU a ha).joinTotal (jU.inst a)⟩
 
 theorem Covered.of_pi (h : Contained K J) {π : Count} {T A U : Term} (hc : Covered K J (.fields T)) (j : Join T (Term.pi π A U)) :
     Covered K J (.type A) ∧ ∀ a, Within K (.term A a) → Covered K J (.fields (U.inst a)) := by
@@ -724,12 +791,13 @@ theorem Covered.of_cell (h : Contained K J) {T A U : Term} (hc : Covered K J (.f
     exact ⟨hA.join h jA, fun a => hc.joinFields ((hV a).symm.trans (jU.inst a))⟩
 
 /-- What belongs to a type for some leaves belongs to it for others, if both agree about the types that are a leaf for one of them. -/
-theorem Within.transfer (h : Contained K J) (h' : Contained K' J')
+theorem Within.transfer (h : Contained K J) (h' : Contained K' J') (same : ∀ A P P', K A P → K' A P' → P = P')
     (to : ∀ A P, K A P → Covered K' J' (.type A) → ∀ a, P a → Within K' (.term A a))
     (of : ∀ A P, K' A P → Covered K J (.type A) → ∀ a, Within K (.term A a) → P a) {g : Claimed} (hw : Within K g) :
     match g with
     | .term A a => Covered K J (.type A) → Covered K' J' (.type A) → Within K' (.term A a)
-    | .fields T fs => Covered K J (.fields T) → Covered K' J' (.fields T) → Within K' (.fields T fs) := by
+    | .fields T fs => Covered K J (.fields T) → Covered K' J' (.fields T) → Within K' (.fields T fs)
+    | .calls T k => Covered K J (.total T) → Covered K' J' (.total T) → Within K' (.calls T k) := by
   induction hw with
   | leaf hK ha => exact fun _ hc => to _ _ hK hc _ ha
   | @nil A B r a hn j ha =>
@@ -758,6 +826,21 @@ theorem Within.transfer (h : Contained K J) (h' : Contained K' J')
     · obtain ⟨P, hP⟩ := hl
       exact .leaf hP (of _ _ hP hc _ (.function hn j hp ha))
     · exact .function (fun P hP => hl ⟨P, hP⟩) j hp ha
+  | @total A U a hn j hp ha hf ih =>
+    intro hc hc'
+    by_cases hl : ∃ P, K' A P
+    · obtain ⟨P, hP⟩ := hl
+      exact .leaf hP (of _ _ hP hc _ (.total hn j hp ha hf))
+    · have hn' : K'.None A := fun P hP => hl ⟨P, hP⟩
+      exact .total hn' j hp ha (ih (hc.of_total h hn j hp) (hc'.of_total h' hn' j hp))
+  | callsEnd j _ ih => exact fun hc hc' => .callsEnd j (ih (hc.of_totalEnd h j) (hc'.of_totalEnd h' j))
+  | callsPi j hK _ ih =>
+    intro hc hc'
+    obtain ⟨Q, hQ, hU⟩ := hc.of_totalPi h j
+    obtain ⟨Q', hQ', hU'⟩ := hc'.of_totalPi h' j
+    cases same _ _ _ hK hQ'
+    cases same _ _ _ hQ hQ'
+    exact .callsPi j hQ' fun a ha => ih a ha (hU a ha) (hU' a ha)
   | fieldsEnd j => exact fun _ _ => .fieldsEnd j
   | fieldsCons j ha _ iha ihr =>
     intro hc hc'
@@ -1086,20 +1169,20 @@ def Sense.sameKind : Sense → Sense → Prop
 def Matches (K : Leaves) (J : Term → Prop) (A : Term) : Sense → Prop
   | .type P => Covered K J (.type A) → ∀ a, Within K (.term A a) ↔ P a
   | .fields R => Covered K J (.fields A) → ∀ fs, Within K (.fields A fs) ↔ R fs
-  | .call _ => True
+  | .call R => FunType .total A → Covered K J (.total A) → ∀ k, Within K (.calls A k) ↔ R k
 
-/-- A type that is neither nullable, nor a data type, nor the type of a program. -/
-def Plain (A : Term) : Prop := (∀ B r, ¬ Join A (node .nullable B r)) ∧ (∀ d ps, ¬ Join A (dataType d ps)) ∧ ∀ U, ProgType U → ¬ Join A U
+/-- A type that is neither nullable, nor a data type, nor a function type. -/
+def Plain (A : Term) : Prop := (∀ B r, ¬ Join A (node .nullable B r)) ∧ (∀ d ps, ¬ Join A (dataType d ps)) ∧ ∀ ε U, FunType ε U → ¬ Join A U
 
-theorem not_prog {A : Term} (h : ∀ x, Steps A x → x.ending = none) : ∀ U, ProgType U → ¬ Join A U := by
-  rintro U hU ⟨x, h1, h2⟩
+theorem not_function {A : Term} (h : ∀ x, Steps A x → x.ending = none) : ∀ ε U, FunType ε U → ¬ Join A U := by
+  rintro ε U hU ⟨x, h1, h2⟩
   obtain ⟨_, he⟩ := hU.ending
   have := ending_steps h2 he
   rw [h x h1] at this
   cases this
 
 theorem Plain.atom (a : Atom) : Plain (atom a) := by
-  refine ⟨?_, ?_, not_prog fun x h => by rw [h.atom_inv]; rfl⟩
+  refine ⟨?_, ?_, not_function fun x h => by rw [h.atom_inv]; rfl⟩
   · rintro B r ⟨x, h1, h2⟩
     cases h1.atom_inv
     obtain ⟨_, _, e, _, _⟩ := Steps.node_inv rfl h2
@@ -1111,7 +1194,7 @@ theorem Plain.atom (a : Atom) : Plain (atom a) := by
 
 theorem Plain.node {g : Tag} (hg : Par.Fixed g = true) (hn : g ≠ .nullable) (he : ∀ a b, (node g a b).ending = none) (a b : Term) :
     Plain (node g a b) := by
-  refine ⟨?_, ?_, not_prog fun x h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv hg h; exact he _ _⟩
+  refine ⟨?_, ?_, not_function fun x h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv hg h; exact he _ _⟩
   · rintro B r ⟨x, h1, h2⟩
     obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv hg h1
     obtain ⟨_, _, e, _, _⟩ := Steps.node_inv rfl h2
@@ -1124,7 +1207,7 @@ theorem Plain.node {g : Tag} (hg : Par.Fixed g = true) (hn : g ≠ .nullable) (h
     cases hg
 
 /-- All functions belong to the type of a program. -/
-theorem prog_all {T : Term} {R : CallMeaning} (h : Interp U l T (.call R)) (hp : ProgType T) : ∀ k, R k := by
+theorem prog_all {T : Term} {R : CallMeaning} (h : Interp U l T (.call R)) (hp : FunType .prog T) : ∀ k, R k := by
   generalize hS : Sense.call R = S at h
   induction h generalizing R with
   | step s _ ih => exact ih (hp.step s) hS
@@ -1144,7 +1227,7 @@ theorem leaf_iff {A a : Term} {P P' : Meaning} (u : ∀ P', K A P' → P' = P) (
   refine ⟨fun hw => ?_, .leaf hK⟩
   cases hw with
   | leaf hK' ha => cases u _ hK'; exact ha
-  | nil hn | some hn | data hn | function hn => exact absurd hK (hn _)
+  | nil hn | some hn | data hn | function hn | total hn => exact absurd hK (hn _)
 
 theorem matches_plain (closed : Contained K J) {A : Term} {P : Meaning} (u : ∀ P', K A P' → P' = P) (plain : Plain A) : Matches K J A (.type P) := by
   intro hc a
@@ -1152,17 +1235,17 @@ theorem matches_plain (closed : Contained K J) {A : Term} {P : Meaning} (u : ∀
   | leaf hK => exact leaf_iff u hK
   | data hJ => obtain ⟨_, d, D, ps, j, _⟩ := closed.data hJ; exact absurd j (plain.2.1 d ps)
   | nullable _ j _ => exact absurd j (plain.1 _ _)
-  | function _ j hp _ => exact absurd j (plain.2.2 _ hp)
+  | function _ j hp _ | total _ j hp _ => exact absurd j (plain.2.2 _ _ hp)
 
 theorem matches_function (closed : Contained K J) {T : Term} {b : Bool} {n : Nat} {R : CallMeaning} (hb : T.ending = some (b, n))
-    (hR : Interp U l T (.call R)) (u : ∀ P', K T P' → P' = .function b n R) : Matches K J T (.type (.function b n R)) := by
+    (hR : Interp U l T (.call R)) (hm : Matches K J T (.call R)) (u : ∀ P', K T P' → P' = .function b n R) : Matches K J T (.type (.function b n R)) := by
   intro hc a
   cases hc with
   | leaf hK => exact leaf_iff u hK
   | data hJ => obtain ⟨_, d, D, ps, j, _⟩ := closed.data hJ; exact absurd j (ending_not_data hb)
   | nullable _ j _ => exact absurd j (ending_not_nullable hb)
   | function hn j hp _ =>
-    have hT := ProgType.join hb hp j
+    have hT := hp.join hb j
     obtain ⟨m, he⟩ := hT.ending
     rw [hb] at he
     cases he
@@ -1172,12 +1255,28 @@ theorem matches_function (closed : Contained K J) {T : Term} {b : Bool} {n : Nat
     | nil _ j | some _ j => exact absurd j (ending_not_nullable hb)
     | data _ j => exact absurd j (ending_not_data hb)
     | function _ _ _ ha => exact ⟨fun _ => ha, prog_all hR hT _⟩
+    | total _ j hp _ => cases hT.same (hp.join hb j)
+  | total hn j hp hU =>
+    have hT := hp.join hb j
+    obtain ⟨m, he⟩ := hT.ending
+    rw [hb] at he
+    cases he
+    have calls := hm hT (hU.joinTotal j.symm)
+    refine ⟨fun hw => ?_, fun h => .total hn (.refl _) hT (h.1 rfl) ((calls _).mpr h.2)⟩
+    cases hw with
+    | leaf hK => exact absurd hK (hn _)
+    | nil _ j | some _ j => exact absurd j (ending_not_nullable hb)
+    | data _ j => exact absurd j (ending_not_data hb)
+    | function _ j hp _ => cases hT.same (hp.join hb j)
+    | total _ j _ ha hc => exact ⟨fun _ => ha, (calls _).mp (hc.joinCalls j.symm)⟩
 
 theorem matches_step (closed : Contained K J) {A B : Term} (s : Par A B) {S : Sense} (h : Matches K J B S) : Matches K J A S := by
   cases S with
   | type P => exact fun hc a => ⟨fun hw => (h (hc.join closed (.one s)) a).mp (hw.join closed (.one s)),
       fun ha => ((h (hc.join closed (.one s)) a).mpr ha).join closed (Join.one s).symm⟩
-  | call => trivial
+  | call R =>
+    exact fun ht hc k => ⟨fun hw => (h (ht.step s) (hc.joinTotal (.one s)) k).mp (hw.joinCalls (.one s)),
+      fun hk => ((h (ht.step s) (hc.joinTotal (.one s)) k).mpr hk).joinCalls (Join.one s).symm⟩
   | fields R => exact fun hc a => ⟨fun hw => (h (hc.joinFields (.one s)) a).mp (hw.joinFields (.one s)),
       fun ha => ((h (hc.joinFields (.one s)) a).mpr ha).joinFields (Join.one s).symm⟩
 
@@ -1196,10 +1295,39 @@ theorem matches_nullable (closed : Contained K J) {A r : Term} {P : Meaning} (u 
     | nil _ _ ha => exact .inl ha
     | some _ j ha => exact .inr (hA.mp (ha.join closed j.nullable_inv.symm))
     | data _ j => exact absurd j Join.nullable_data
-    | function _ j hp => obtain ⟨_, he⟩ := hp.ending; exact absurd j.symm (ending_not_nullable he)
+    | function _ j hp | total _ j hp => obtain ⟨_, he⟩ := hp.ending; exact absurd j.symm (ending_not_nullable he)
   · rintro (ha | ha)
     · exact .nil hn (.refl _) ha
     · exact .some hn (.refl _) (hA.mpr ha)
+
+theorem matches_ret (closed : Contained K J) {B r : Term} {P : Meaning} (h : Matches K J B (.type P)) :
+    Matches K J (node (.ret .total) B r) (.call (.retTotal P)) := by
+  intro _ hc k
+  have hB := h (hc.of_totalEnd closed (.refl _)) (k done)
+  refine ⟨fun hw => ?_, fun hk => .callsEnd (.refl _) (hB.mpr hk)⟩
+  cases hw with
+  | callsEnd j hk => exact hB.mp (hk.join closed j.ret_inv.2.symm)
+  | callsPi j => exact absurd j.symm Join.pi_ret
+
+theorem matches_call (closed : Contained K J) {π : Count} {A T : Term} {P : Meaning} {F : Term → CallMeaning → Prop}
+    (u : ∀ P', K A P' → P' = P) (hF : ∀ a, P a → ∃ R, F a R) (hT : ∀ a R, P a → F a R → Matches K J (T.inst a) (.call R)) :
+    Matches K J (Term.pi π A T) (.call (.pi π P F)) := by
+  intro ht hc k
+  obtain ⟨_, hK, cT⟩ := hc.of_totalPi closed (.refl _)
+  cases u _ hK
+  cases ht with | pi ht =>
+  constructor
+  · intro hw a R ha hR
+    cases hw with
+    | callsEnd j => exact absurd j Join.pi_ret
+    | callsPi j hK' hU =>
+      obtain ⟨rfl, jA, jT⟩ := j.pi_inv
+      cases u _ (closed.leaf hK' jA.symm)
+      exact (hT a R ha hR (ht.subst _) (cT a ha) _).mp ((hU a ha).joinCalls (jT.symm.inst a))
+  · intro hk
+    refine .callsPi (.refl _) hK fun a ha => ?_
+    obtain ⟨R, hR⟩ := hF a ha
+    exact (hT a R ha hR (ht.subst _) (cT a ha) _).mpr (hk a R ha hR)
 
 theorem matches_end (ε : Mode) (B r : Term) : Matches K J (node (.ret ε) B r) (.fields .nil) := by
   intro _ fs
@@ -1259,8 +1387,10 @@ theorem matches_of (closed : Contained K J) (u : ∀ A P, K A P → ∀ P', Inte
   | effect => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.effect _ _)).symm) (.node rfl (by decide) (fun _ _ => rfl) _ _)
   | resumption => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.resumption _ _)).symm) (.node rfl (by decide) (fun _ _ => rfl) _ _)
   | nullable h ih => exact matches_nullable closed (fun P' hK => (u _ _ hK _ (.nullable h)).symm) ih
-  | function hb h _ => exact matches_function closed hb h fun P' hK => (u _ _ hK _ (.function hb h)).symm
-  | retProg | retTotal | all | pi => trivial
+  | function hb h ih => exact matches_function closed hb h ih fun P' hK => (u _ _ hK _ (.function hb h)).symm
+  | retProg | all => intro ht; cases ht
+  | retTotal _ ih => exact matches_ret closed ih
+  | pi hA hF _ _ ihT => exact matches_call closed (fun P' hK => (u _ _ hK _ hA).symm) hF ihT
   | fieldsEnd => exact matches_end _ _ _
   | fieldsPi _ hF _ ihA ihT => exact matches_pi closed hF ihA ihT
   | fieldsCell _ _ _ ihT => exact matches_cell closed ihT
@@ -1268,9 +1398,9 @@ theorem matches_of (closed : Contained K J) (u : ∀ A P, K A P → ∀ P', Inte
     intro hc a
     have hc2 : Covered K2 J2 (.type (dataType d ps)) := .data hJ
     refine ⟨fun hw => ?_, fun hw => ?_⟩
-    · exact Within.transfer closed closed2 (fun A P hK hc a ha => (c A P hK K2 J2 closed2 leaves hc a).mpr ha)
+    · exact Within.transfer closed closed2 (fun A P P' hK hK' => (u A P hK P' (leaves A P' hK')).symm) (fun A P hK hc a ha => (c A P hK K2 J2 closed2 leaves hc a).mpr ha)
         (fun A P hK hc a ha => (ih A P hK hc a).mp ha) hw hc hc2
-    · exact Within.transfer closed2 closed (fun A P hK hc a ha => (ih A P hK hc a).mpr ha)
+    · exact Within.transfer closed2 closed (fun A P P' hK hK' => u A P' hK' P (leaves A P hK)) (fun A P hK hc a ha => (ih A P hK hc a).mpr ha)
         (fun A P hK hc a ha => (c A P hK K2 J2 closed2 leaves hc a).mp ha) hw hc2 hc
 end
 
@@ -1355,9 +1485,9 @@ theorem settled {A : Term} {S : Sense} (h : Interp U l A S) : (∀ {S'}, Interp 
         obtain ⟨R, hR, rfl⟩ := function_inv hb h'
         cases ih.1 hR trivial
         rfl
-    exact ⟨u, fun K J closed leaves => matches_function closed hb hR fun P' hK => by cases u (leaves _ _ hK) trivial; rfl⟩
+    exact ⟨u, fun K J closed leaves => matches_function closed hb hR (ih.2 K J closed leaves) fun P' hK => by cases u (leaves _ _ hK) trivial; rfl⟩
   | retProg _ ih =>
-    refine ⟨?_, fun _ _ _ _ => trivial⟩
+    refine ⟨?_, fun _ _ _ _ ht => by cases ht⟩
     intro S' h' k
     cases S' with
     | type | fields => cases k
@@ -1366,7 +1496,7 @@ theorem settled {A : Term} {S : Sense} (h : Interp U l A S) : (∀ {S'}, Interp 
       cases ih.1 hP trivial
       rfl
   | retTotal _ ih =>
-    refine ⟨?_, fun _ _ _ _ => trivial⟩
+    refine ⟨?_, fun K J closed leaves => matches_ret closed (ih.2 K J closed leaves)⟩
     intro S' h' k
     cases S' with
     | type | fields => cases k
@@ -1375,7 +1505,7 @@ theorem settled {A : Term} {S : Sense} (h : Interp U l A S) : (∀ {S'}, Interp 
       cases ih.1 hP trivial
       rfl
   | all _ ih =>
-    refine ⟨?_, fun _ _ _ _ => trivial⟩
+    refine ⟨?_, fun _ _ _ _ ht => by cases ht⟩
     intro S' h' k
     cases S' with
     | type | fields => cases k
@@ -1384,7 +1514,8 @@ theorem settled {A : Term} {S : Sense} (h : Interp U l A S) : (∀ {S'}, Interp 
       cases ih.1 hP trivial
       rfl
   | pi _ hF _ ihA ihT =>
-    refine ⟨?_, fun _ _ _ _ => trivial⟩
+    refine ⟨?_, fun K J closed leaves => matches_call closed (fun P' hK => by cases ihA.1 (leaves _ _ hK) trivial; rfl) hF
+      fun a R ha hR => (ihT a R ha hR).2 K J closed leaves⟩
     intro S' h' k
     cases S' with
     | type | fields => cases k
@@ -1414,9 +1545,11 @@ theorem settled {A : Term} {S : Sense} (h : Interp U l A S) : (∀ {S'}, Interp 
         exact congrArg _ (Meaning.data_congr (.refl _) rfl same)
     · have hc1 : Covered K1 J1 (.type (dataType d ps)) := .data hJ
       refine ⟨fun hw => ?_, fun hw => ?_⟩
-      · exact Within.transfer closed closed1 (fun A P hK hc a ha => (known (leaves A P hK) hc a).mpr ha)
+      · exact Within.transfer closed closed1 (fun A P P' hK hK' => by cases (ih A P' hK').1 (leaves A P hK) trivial; rfl)
+          (fun A P hK hc a ha => (known (leaves A P hK) hc a).mpr ha)
           (fun A P hK hc a ha => ((ih A P hK).2 K J closed leaves hc a).mp ha) hw hc hc1
-      · exact Within.transfer closed1 closed (fun A P hK hc a ha => ((ih A P hK).2 K J closed leaves hc a).mpr ha)
+      · exact Within.transfer closed1 closed (fun A P P' hK hK' => by cases (ih A P hK).1 (leaves A P' hK') trivial; rfl)
+          (fun A P hK hc a ha => ((ih A P hK).2 K J closed leaves hc a).mpr ha)
           (fun A P hK hc a ha => (known (leaves A P hK) hc a).mp ha) hw hc1 hc
   | fieldsEnd =>
     refine ⟨?_, fun _ _ _ _ => matches_end _ _ _⟩
@@ -1476,14 +1609,14 @@ theorem of_covered {K : Leaves} {J : Term → Prop} (closed : Contained K J) (le
     match g with
     | .type A => ∃ P, Interp U l A (.type P)
     | .fields T => ∃ R, Interp U l T (.fields R)
-    | .calls T => ∃ R, Interp U l T (.call R) := by
+    | .calls T | .total T => ∃ R, Interp U l T (.call R) := by
   induction h with
   | leaf hK => exact ⟨_, leaves _ _ hK⟩
   | data hJ =>
     obtain ⟨_, d, D, ps, j, hp, hD, hn, _⟩ := closed.data hJ
     exact ⟨_, (Interp.data hD hp hn leaves closed (closed.join hJ j)).join j.symm⟩
   | nullable _ j _ ih => obtain ⟨P, hP⟩ := ih; exact ⟨_, (Interp.nullable hP).join j.symm⟩
-  | function _ j hp _ ih =>
+  | function _ j hp _ ih | total _ j hp _ ih =>
     obtain ⟨R, hR⟩ := ih
     obtain ⟨n, he⟩ := hp.ending
     exact ⟨_, (Interp.function he hR).join j.symm⟩
@@ -1492,6 +1625,9 @@ theorem of_covered {K : Leaves} {J : Term → Prop} (closed : Contained K J) (le
     obtain ⟨P, hP⟩ := ihA
     refine ⟨_, (Interp.pi (F := fun a R => Interp U l (V.inst a) (.call R)) hP (fun a ha => ?_) fun _ _ _ h => h).join j.symm⟩
     exact ihU a ((hP.settled.2 K J closed leaves hA a).mpr ha)
+  | totalEnd j _ ih => obtain ⟨P, hP⟩ := ih; exact ⟨_, (Interp.retTotal hP).join j.symm⟩
+  | @totalPi T π A V P j hK _ ihU =>
+    exact ⟨_, (Interp.pi (F := fun a R => Interp U l (V.inst a) (.call R)) (leaves _ _ hK) ihU fun _ _ _ h => h).join j.symm⟩
   | fieldsEnd j => exact ⟨_, (Interp.fieldsEnd _ _ _).join j.symm⟩
   | @fieldsPi T π A V j hA _ ihA ihU =>
     obtain ⟨P, hP⟩ := ihA
@@ -1521,7 +1657,7 @@ theorem data_inv {d : Nat} {ps : Term} (hp : IsArgs ps) {P : Meaning} (h : Inter
   · cases (show Within K (.term (dataType d ps) a) from hw) with
     | leaf hK => exact absurd hK (none _)
     | nil _ j | some _ j => exact absurd j.symm Join.nullable_data
-    | function _ j hp => obtain ⟨_, he⟩ := hp.ending; exact absurd j.symm (ending_not_data he)
+    | function _ j hp | total _ j hp => obtain ⟨_, he⟩ := hp.ending; exact absurd j.symm (ending_not_data he)
     | @data _ _ _ qs c C fs _ _ j hq hD' hC ha hf =>
       obtain ⟨rfl, jp⟩ := j.data_inv
       rw [hD] at hD'

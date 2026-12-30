@@ -3,8 +3,8 @@ import Typekernel.Running
 /-!
 # Accepted declarations
 
-`facts_of_simple` proves the facts about data types that `sound` needs. It goes through the types in the order of their numbers, since a
-declaration may use only earlier types.
+`facts_of_good` proves the facts about data types that `sound` needs. It goes through the groups in the order of their numbers, since a
+declaration may use only its own group and earlier ones.
 -/
 
 namespace Typekernel
@@ -115,7 +115,7 @@ theorem Opened.pis {K K' : Term} {positive rest uses : List Bool} {as : List Ter
     omega
 
 theorem Opened.params {M : Module} {l : Nat} {K K' : Term} {positive rest uses : List Bool} {as : List Term} {Γ : Ctx}
-    (h : Opened K positive as Γ uses K' rest) (hK : SimpleParams M l [] positive K) : SimpleParams M l Γ rest K' := by
+    (h : Opened K positive as Γ uses K' rest) (hK : ParamsOk M l [] positive K) : ParamsOk M l Γ rest K' := by
   induction h with
   | start => exact hK
   | fixed _ hr ih =>
@@ -127,9 +127,9 @@ theorem Opened.params {M : Module} {l : Nat} {K K' : Term} {positive rest uses :
     | fixed hr' => rw [hr] at hr'; cases hr'
     | positive _ _ h => exact h
 
-theorem Opened.ctor {M : Module} {d l : Nat} {D : Data} {K K' : Term} {positive rest uses : List Bool} {as : List Term} {Γ : Ctx}
-    (h : Opened K positive as Γ uses K' rest) {C : Term} {cells : List Bool} (hC : SimpleCtor M d D l 0 [] [] [] K positive C cells) :
-    ∃ Δ cells', SimpleCtor M d D l as.length Γ Δ uses K' rest (peel as.length C) cells' ∧ cells = List.replicate as.length false ++ cells' := by
+theorem Opened.ctor {M : Module} {G : Nat → Option Data} {d l : Nat} {D : Data} {K K' : Term} {positive rest uses : List Bool} {as : List Term} {Γ : Ctx}
+    (h : Opened K positive as Γ uses K' rest) {C : Term} {cells : List Bool} (hC : CtorOk M G d D l 0 [] [] [] K positive C cells) :
+    ∃ Δ cells', CtorOk M G d D l as.length Γ Δ uses K' rest (peel as.length C) cells' ∧ cells = List.replicate as.length false ++ cells' := by
   induction h with
   | start => exact ⟨_, _, hC, rfl⟩
   | @fixed as a Γ uses P K' rest _ hr ih =>
@@ -152,29 +152,29 @@ theorem telescope_shift {T : Term} (h : Telescope (T.shift 1)) : Telescope T := 
   have e : (T.shift 1).subst (single hole) = T := by simp only [shift, subst_rename]; exact subst_var T
   rwa [e] at this
 
-theorem SimpleFields.telescope {M : Module} {d params l k : Nat} {D : Data} {Γ Δ : Ctx} {uses cells : List Bool} {mutable : Bool} {T : Term}
-    (h : SimpleFields M d D params l Γ Δ uses k mutable T cells) : Telescope T := by
+theorem FieldsOk.telescope {M : Module} {G : Nat → Option Data} {d params l k : Nat} {D : Data} {Γ Δ : Ctx} {uses cells : List Bool} {mutable : Bool} {T : Term}
+    (h : FieldsOk M G d D params l Γ Δ uses k mutable T cells) : Telescope T := by
   induction h with
   | done => exact .ret _ _ _
   | proof _ _ _ ih | erased _ _ _ ih | recursive _ _ _ ih | cell _ _ _ ih => exact .pi ih
   | field _ _ _ _ ih => exact .pi ih
 
-theorem SimpleCtor.telescope {M : Module} {d l n : Nat} {D : Data} {Γ Δ : Ctx} {uses positive cells : List Bool} {K T : Term}
-    (h : SimpleCtor M d D l n Γ Δ uses K positive T cells) : Telescope T := by
+theorem CtorOk.telescope {M : Module} {G : Nat → Option Data} {d l n : Nat} {D : Data} {Γ Δ : Ctx} {uses positive cells : List Bool} {K T : Term}
+    (h : CtorOk M G d D l n Γ Δ uses K positive T cells) : Telescope T := by
   induction h with
   | fields h => exact h.telescope
   | fixed _ _ ih | positive _ _ ih => exact .pi ih
 
-theorem SimpleFields.cellsExist {M : Module} {d params l k : Nat} {D : Data} {Γ Δ : Ctx} {uses cells : List Bool} {mutable : Bool} {T : Term}
-    (h : SimpleFields M d D params l Γ Δ uses k mutable T cells) : CellsExist T cells := by
+theorem FieldsOk.cellsExist {M : Module} {G : Nat → Option Data} {d params l k : Nat} {D : Data} {Γ Δ : Ctx} {uses cells : List Bool} {mutable : Bool} {T : Term}
+    (h : FieldsOk M G d D params l Γ Δ uses k mutable T cells) : CellsExist T cells := by
   induction h with
   | done => exact .done
   | proof _ _ _ ih | erased _ _ _ ih | recursive _ _ _ ih => exact .plain ih
   | field _ _ _ _ ih => exact .plain ih
   | cell _ _ _ ih => exact .cell ih
 
-theorem SimpleCtor.cellsExist {M : Module} {d l n : Nat} {D : Data} {Γ Δ : Ctx} {uses positive cells : List Bool} {K T : Term}
-    (h : SimpleCtor M d D l n Γ Δ uses K positive T cells) : CellsExist T cells := by
+theorem CtorOk.cellsExist {M : Module} {G : Nat → Option Data} {d l n : Nat} {D : Data} {Γ Δ : Ctx} {uses positive cells : List Bool} {K T : Term}
+    (h : CtorOk M G d D l n Γ Δ uses K positive T cells) : CellsExist T cells := by
   induction h with
   | fields h => exact h.cellsExist
   | fixed _ _ ih | positive _ _ ih => exact .plain ih
@@ -187,10 +187,13 @@ inductive UsableAt (N : Module) (l : Nat) : Covering → Prop where
   | data {e E as Γ uses m rest} : N.data e = some E → Opened E.ty E.positive as Γ uses (ret .total (sort (.type m))) rest → m ≤ l →
       Fits Γ (envOf as var) → (∀ i, uses[i]? = some true → UsableAt N l (.type (envOf as var i))) →
       UsableAt N l (.type (dataType e (argsOf as done)))
-  | program {T} : ProgType T → UsableAt N l (.calls T) → UsableAt N l (.type T)
+  | program {T} : FunType .prog T → UsableAt N l (.calls T) → UsableAt N l (.type T)
   | gives {B} : UsableAt N l (.type B) → UsableAt N l (.calls (ret .prog B))
   | takes {π A T} : UsableAt N l (.type A) → (∀ a, (∀ P, At l A (.type P) → P a) → UsableAt N l (.calls (T.inst a))) →
       UsableAt N l (.calls (pi π A T))
+  | function {T} : FunType .total T → UsableAt N l (.total T) → UsableAt N l (.type T)
+  | returns {B} : UsableAt N l (.type B) → UsableAt N l (.total (ret .total B))
+  | needs {π A P T} : At l A (.type P) → (∀ a, P a → UsableAt N l (.total (T.inst a))) → UsableAt N l (.total (pi π A T))
 
 abbrev Usable (N : Module) (l : Nat) (A : Term) : Prop := UsableAt N l (.type A)
 
@@ -244,8 +247,8 @@ end
 /-- What is known about the module that the declarations of `N` were checked in. -/
 structure Sound (N : Module) : Prop where
   declared : ∀ e E, N.data e = some E → Decls.data e = some E
-  simple : N.Simple
-  sound : ∀ e E, N.data e = some E → ∀ j, Ok (N.before e) j → Sem j
+  good : N.Good
+  sound : ∀ e E, N.data e = some E → ∀ j, Ok (N.before E.group) j → Sem j
 
 section
 variable {N : Module} (hN : Sound N) {l : Nat}
@@ -262,6 +265,12 @@ theorem UsableAt.covered {g : Covering} (h : UsableAt N l g) : Covered (Known l)
     · exact .function (fun P hP => hl ⟨P, hP⟩) (.refl _) hp ih
   | gives _ ih => exact .callsEnd (.refl _) ih
   | takes _ _ ihA ihT => exact .callsPi (.refl _) ihA fun a ha => ihT a fun P hP => (known_iff hN hP).mp ha
+  | @function T hp _ ih =>
+    by_cases hl : ∃ P, Known l T P
+    · obtain ⟨P, hP⟩ := hl; exact .leaf hP
+    · exact .total (fun P hP => hl ⟨P, hP⟩) (.refl _) hp ih
+  | returns _ ih => exact .totalEnd (.refl _) ih
+  | needs hA _ ih => exact .totalPi (.refl _) hA ih
   | known h => exact .leaf h
   | @nullable A _ ih =>
     by_cases hl : ∃ P, Known l (Term.nullable A) P
@@ -273,22 +282,23 @@ theorem UsableAt.covered {g : Covering} (h : UsableAt N l g) : Covered (Known l)
     · exact .data ⟨fun P hP => hl ⟨P, hP⟩, e, E, as, Γ, uses, m, rest, .refl _, hE, ho, hm, f, hu⟩
 
 omit hN in
-theorem before_data {d e : Nat} {E : Data} (h : (N.before d).data e = some E) : e < d ∧ N.data e = some E := by
-  simp only [Module.before] at h
-  split at h
-  · rename_i he; exact ⟨he, h⟩
-  · cases h
+theorem before_data {g e : Nat} {E : Data} (h : (N.before g).data e = some E) : E.group < g ∧ N.data e = some E := by
+  simpa [Module.before, Option.filter_eq_some_iff, and_comm] using h
+
+omit hN in
+theorem group_data {g e : Nat} {E : Data} (h : N.group g e = some E) : E.group = g ∧ N.data e = some E := by
+  simpa [Module.group, Option.filter_eq_some_iff, and_comm] using h
 
 /-- What arguments for a data type have to give: a list that fits its parameters. -/
 def ArgsFit (N : Module) (l : Nat) (σ : Nat → Term) (K : Term) (positive : List Bool) (ps : Term) : Prop :=
-  ∀ {M : Module} {n : Nat} {E : Data} {as : List Term} {Γ : Ctx} {uses : List Bool} {K' : Term}, SimpleParams M n Γ positive K' →
+  ∀ {M : Module} {n : Nat} {E : Data} {as : List Term} {Γ : Ctx} {uses : List Bool} {K' : Term}, ParamsOk M n Γ positive K' →
     Opened E.ty E.positive as Γ uses K' positive → K.subst σ = K'.subst (envOf as var) → Fitting N l Γ uses (envOf as var) →
     ∃ as' Γ' uses' m rest, Opened E.ty E.positive as' Γ' uses' (ret .total (sort (.type m))) rest ∧ m ≤ l ∧
       Fitting N l Γ' uses' (envOf as' var) ∧ argsOf as' done = argsOf as (ps.subst σ)
 
 omit hN in
-theorem recursive_prog {M : Module} {d m : Nat} {D : Data} {uses : List Bool} {Γ Δ : Ctx} {T : Term}
-    (h : Recursive M d D m uses Γ Δ (.calls T)) : ProgType T := by
+theorem recursive_prog {M : Module} {G : Nat → Option Data} {m : Nat} {D : Data} {uses : List Bool} {Γ Δ : Ctx} {T : Term}
+    (h : Recursive M G D m uses Γ Δ (.calls T)) : FunType .prog T := by
   generalize hg : Nested.calls T = g at h
   induction h generalizing T with
   | gives => cases hg; exact .ret _ _
@@ -296,17 +306,27 @@ theorem recursive_prog {M : Module} {d m : Nat} {D : Data} {uses : List Bool} {�
   | takesPlain _ _ _ ih => cases hg; exact .pi (ih rfl)
   | _ => cases hg
 
+omit hN in
+theorem recursive_function {M : Module} {G : Nat → Option Data} {m : Nat} {D : Data} {uses : List Bool} {Γ Δ : Ctx} {T : Term}
+    (h : Recursive M G D m uses Γ Δ (.total T)) : FunType .total T := by
+  generalize hg : Nested.total T = g at h
+  induction h generalizing T with
+  | returns => cases hg; exact .ret _ _
+  | needs _ _ _ ih => cases hg; exact .pi (ih rfl)
+  | _ => cases hg
+
 /-- The types that `Recursive` allows are usable. -/
 theorem usable_of_recursive {d m : Nat} {D : Data} (hD : N.data d = some D) (hm : m ≤ l) {uses : List Bool} {Γ Δ : Ctx} {g : Nested}
-    (h : Recursive (N.before d) d D m uses Γ Δ g) : ∀ {σ : Nat → Term}, Fitting N l Γ uses σ →
+    (h : Recursive (N.before D.group) (N.group D.group) D m uses Γ Δ g) : ∀ {σ : Nat → Term}, Fitting N l Γ uses σ →
     match g with
     | .type A => Usable N l (A.subst σ)
     | .calls T => UsableAt N l (.calls (T.subst σ))
+    | .total T => UsableAt N l (.total (T.subst σ))
     | .args K positive ps => ArgsFit N l σ K positive ps := by
   have sem := hN.sound d D hD
   have start {σ : Nat → Term} {e : Nat} {E : Data} {ps : Term} (hE : N.data e = some E) (ih : ArgsFit N l σ E.ty E.positive ps) :
       Usable N l (dataType e (ps.subst σ)) := by
-    obtain ⟨closed, n, params, _⟩ := hN.simple.2 e E hE
+    obtain ⟨closed, n, params, _⟩ := hN.good e E hE
     obtain ⟨as, Γ', uses', m', rest, ho, hm', f', e'⟩ := ih params .start ((closed.subst_eq _).trans (closed.subst_eq _).symm) .nil
     rw [show ps.subst σ = argsOf as done from e'.symm]
     exact .data hE ho hm' f'.fits f'.usable
@@ -318,7 +338,7 @@ theorem usable_of_recursive {d m : Nat} {D : Data} (hD : N.data d = some D) (hm 
   | var hu => exact fun f => f.usable _ hu
   | nullable _ ih => exact fun f => .nullable (ih f)
   | boxOf => exact fun _ => .known (.boxOf _ _)
-  | self _ ih => exact fun f => start hD (ih f)
+  | group hE _ _ ih => exact fun f => start (group_data hE).2 (ih f)
   | data hE _ _ ih => exact fun f => start (before_data hE).2 (ih f)
   | program _ h ih => exact fun f => .program ((recursive_prog h).subst _) (ih f)
   | gives _ ih => exact fun f => .gives (ih f)
@@ -334,12 +354,21 @@ theorem usable_of_recursive {d m : Nat} {D : Data} (hD : N.data d = some D) (hm 
     refine .takes (.known hP) fun a ha => ?_
     rw [subst_cons]
     exact ihT (f.plain ⟨_, hP⟩ (ha P hP))
+  | function _ h ih => exact fun f => .function ((recursive_function h).subst _) (ih f)
+  | returns _ ih => exact fun f => .returns (ih f)
+  | @needs uses Γ Δ π A T s hA hn _ ihT =>
+    intro σ f
+    obtain ⟨P, hP, _⟩ := SemType.of (sem _ hA rfl σ f.fits)
+    have hP := hP.mono (Nat.le_trans hn hm)
+    refine .needs hP fun a ha => ?_
+    rw [subst_cons]
+    exact ihT (f.plain ⟨_, hP⟩ ha)
   | done hn =>
     intro σ f M n E as Γ' uses' K' hK ho e f'
     cases hK with
     | done => cases e; exact ⟨as, _, _, _, _, ho, Nat.le_trans hn hm, f', rfl⟩
     | fixed | positive => cases e
-  | @fixed uses Γ Δ P K positive p ps hr hp _ ih =>
+  | @fixed uses Γ Δ P K positive p ps hr hp _ _ ih =>
     intro σ f M n E as Γ' uses' K' hK ho e f'
     cases hK with
     | done => cases e
@@ -367,10 +396,10 @@ theorem usable_of_recursive {d m : Nat} {D : Data} (hD : N.data d = some D) (hm 
 
 /-- Everything inside of the fields of an accepted constructor is explained. -/
 theorem fields_covered {d m n : Nat} {D : Data} (hD : N.data d = some D) (hm : m ≤ l) {uses : List Bool} {Γ Δ : Ctx} {k : Nat} {mutable : Bool}
-    {T : Term} {cells : List Bool} (h : SimpleFields (N.before d) d D n m Γ Δ uses k mutable T cells) :
+    {T : Term} {cells : List Bool} (h : FieldsOk (N.before D.group) (N.group D.group) d D n m Γ Δ uses k mutable T cells) :
     ∀ {σ : Nat → Term}, Fitting N l Γ uses σ → Covered (Known l) (Unexplained N l) (.fields (markCells cells (T.subst σ))) := by
   have next {Γ : Ctx} {uses cells : List Bool} {σ : Nat → Term} {π : Count} {A T : Term} {s : Level} (ht : Telescope T) (f : Fitting N l Γ uses σ)
-      (hA : Ok (N.before d) (.term .erased Γ A (sort s) .total Uses.none)) (hs : s.number ≤ m)
+      (hA : Ok (N.before D.group) (.term .erased Γ A (sort s) .total Uses.none)) (hs : s.number ≤ m)
       (ih : ∀ {σ}, Fitting N l (.plain π A :: Γ) (false :: uses) σ → Covered (Known l) (Unexplained N l) (.fields (markCells cells (T.subst σ)))) :
       Covered (Known l) (Unexplained N l) (.fields (markCells (false :: cells) ((pi π A T).subst σ))) := by
     obtain ⟨P, hP, _⟩ := SemType.of (hN.sound d D hD _ hA rfl σ f.fits)
@@ -402,7 +431,7 @@ theorem contained : Contained (Known l) (Unexplained N l) where
   data := by
     rintro A ⟨hn, e, E, as, Γ, uses, m, rest, j, hE, ho, hm, f⟩
     refine ⟨hn, e, E, _, j, argsOf_isArgs as, hN.declared e E hE, by rw [ho.pis, argsOf_count]; rfl, fun c C hC => ?_⟩
-    obtain ⟨_, n, _, ctors⟩ := hN.simple.2 e E hE
+    obtain ⟨_, n, _, ctors⟩ := hN.good e E hE
     have hctor := (ctors C (List.mem_of_getElem? hC)).2
     obtain ⟨Δ, cells, hc, hcells⟩ := ho.ctor hctor
     rw [fieldsFor_mark hctor.telescope, argsOf_count, argsOf_subst, hcells, List.drop_left' (by simp)]
@@ -426,15 +455,15 @@ inductive FieldList (d params l : Nat) (ε : Mode) : ((Nat → Term) → Prop) �
       FieldList d params l ε S fields (pi π A T) (b :: cells)
 
 /-- A constructor is total only without mutable fields. -/
-theorem SimpleFields.list {N : Module} (hN : Sound N) {d l n : Nat} {D : Data} (hD : N.data d = some D) {uses : List Bool} {Γ Δ : Ctx} {k : Nat}
-    {mutable : Bool} {T : Term} {cells : List Bool} (h : SimpleFields (N.before d) d D n l Γ Δ uses k mutable T cells) :
+theorem FieldsOk.list {N : Module} (hN : Sound N) {d l n : Nat} {D : Data} (hD : N.data d = some D) {uses : List Bool} {Γ Δ : Ctx} {k : Nat}
+    {mutable : Bool} {T : Term} {cells : List Bool} (h : FieldsOk (N.before D.group) (N.group D.group) d D n l Γ Δ uses k mutable T cells) :
     ∃ ε, FieldList d n l ε (Fitting N l Γ uses) k T cells ∧ (ε = .total → mutable = false ∧ Frozen cells) := by
   have next {Γ : Ctx} {uses : List Bool} {σ : Nat → Term} {π : Count} {A : Term} {s : Level} (f : Fitting N l Γ uses σ)
-      (hA : Ok (N.before d) (.term .erased Γ A (sort s) .total Uses.none)) (hs : s.number ≤ l) :
+      (hA : Ok (N.before D.group) (.term .erased Γ A (sort s) .total Uses.none)) (hs : s.number ≤ l) :
       ∃ P, At l (A.subst σ) (.type P) ∧ ∀ a, P a → Fitting N l (.plain π A :: Γ) (false :: uses) (cons a σ) := by
     obtain ⟨P, hP, _⟩ := SemType.of (hN.sound d D hD _ hA rfl σ f.fits)
     exact ⟨P, hP.mono hs, fun a ha => f.plain ⟨_, hP⟩ ha⟩
-  have rest {uses : List Bool} {Γ Δ : Ctx} {A : Term} (hA : Recursive (N.before d) d D l uses Γ Δ (.type A)) (σ : Nat → Term)
+  have rest {uses : List Bool} {Γ Δ : Ctx} {A : Term} (hA : Recursive (N.before D.group) (N.group D.group) D l uses Γ Δ (.type A)) (σ : Nat → Term)
       (f : Fitting N l Γ uses σ) : ∃ P, At l (A.subst σ) (.type P) ∧ ∀ a, P a → Fitting N l (.hidden :: Γ) (false :: uses) (cons a σ) := by
     obtain ⟨P, hP⟩ := (usable_of_recursive hN hD (Nat.le_refl l) hA f).means hN
     exact ⟨P, hP, fun a _ => f.hidden a⟩
@@ -536,7 +565,7 @@ end
 /-! ## The type -/
 
 theorem params_type {N : Module} {M : Module} (hs : ∀ j, Ok M j → Sem j) {l : Nat} {Γ : Ctx} {positive : List Bool} {K : Term}
-    (h : SimpleParams M l Γ positive K) :
+    (h : ParamsOk M l Γ positive K) :
     (∃ m, K.ending = some (false, m)) ∧ ∃ L, ∀ σ uses, Fitting N l Γ uses σ → SemTele (.type L) (K.subst σ) := by
   induction h with
   | done => exact ⟨⟨_, rfl⟩, l + 1, fun σ _ _ => semRet _ (.sort (s := .type l) (Nat.lt_succ_self l))⟩
@@ -565,7 +594,7 @@ theorem canon_of_data {l : Nat} {ps : Term} (hp : IsArgs ps) {P : Meaning} (h : 
   exact Canon.join ⟨_, _, .refl _, rfl⟩ j.symm
 
 /-- Parameters that fit make a type. -/
-theorem type_member {Γ : Ctx} {positive : List Bool} {K : Term} (h : SimpleParams (N.before d) l Γ positive K) :
+theorem type_member {Γ : Ctx} {positive : List Bool} {K : Term} (h : ParamsOk (N.before D.group) l Γ positive K) :
     ∀ (as : List Term) (uses : List Bool), Opened D.ty D.positive as Γ uses K positive → Fitting N l Γ uses (envOf as var) →
     ∀ R, Calls (K.subst (envOf as var)) R → R fun rest => app (atom (.data d)) (argsOf as rest) := by
   induction h with
@@ -597,8 +626,8 @@ theorem type_member {Γ : Ctx} {positive : List Bool} {K : Term} (h : SimplePara
     simp only [argsOf_add] at this
     exact this
 
-theorem ctor_type {Γ : Ctx} {positive : List Bool} {K : Term} (h : SimpleParams (N.before d) l Γ positive K) :
-    ∀ {n : Nat} {Δ : Ctx} {uses : List Bool} {T : Term} {cells : List Bool}, SimpleCtor (N.before d) d D l n Γ Δ uses K positive T cells →
+theorem ctor_type {Γ : Ctx} {positive : List Bool} {K : Term} (h : ParamsOk (N.before D.group) l Γ positive K) :
+    ∀ {n : Nat} {Δ : Ctx} {uses : List Bool} {T : Term} {cells : List Bool}, CtorOk (N.before D.group) (N.group D.group) d D l n Γ Δ uses K positive T cells →
     T.ending = some (false, cells.length) ∧
     ∃ L, ∀ as : List Term, as.length = n → Fitting N l Γ uses (envOf as var) → ∀ RK, Calls (K.subst (envOf as var)) RK →
       (RK fun rest => app (atom (.data d)) (argsOf as rest)) → SemTele (.type L) (T.subst (envOf as var)) := by
@@ -726,9 +755,9 @@ include hN hD
 
 /-- What a constructor needs to be used at its type. -/
 theorem ctor_member {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) (tele : Telescope C.ty)
-    {Γ : Ctx} {positive : List Bool} {K : Term} (h : SimpleParams (N.before d) l Γ positive K) :
+    {Γ : Ctx} {positive : List Bool} {K : Term} (h : ParamsOk (N.before D.group) l Γ positive K) :
     ∀ {Δ : Ctx} {uses cells : List Bool} (as : List Term),
-    SimpleCtor (N.before d) d D l as.length Γ Δ uses K positive (peel as.length C.ty) cells →
+    CtorOk (N.before D.group) (N.group D.group) d D l as.length Γ Δ uses K positive (peel as.length C.ty) cells →
     C.cells = List.replicate as.length false ++ cells → Fitting N l Γ uses (envOf as var) → ∀ RK, Calls (K.subst (envOf as var)) RK →
     (RK fun rest => app (atom (.data d)) (argsOf as rest)) → ∀ R', Calls ((peel as.length C.ty).subst (envOf as var)) R' →
     (R' fun rest => app (atom (.ctor d c C.cells)) (argsOf as rest)) ∧
@@ -739,9 +768,9 @@ theorem ctor_member {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) (tele : Tel
       {PP : Meaning} (hPP : Means (P.subst (envOf as var)) PP) (hT : peel as.length C.ty = pi .erased P T)
       (len : C.cells = List.replicate as.length false ++ false :: cells)
       (fit : ∀ a, PP a → Fitting N l (entry :: Γ) (use :: uses) (cons a (envOf as var)))
-      (hc : SimpleCtor (N.before d) d D l (as.length + 1) (entry :: Γ) Δ (use :: uses) K rest T cells)
+      (hc : CtorOk (N.before D.group) (N.group D.group) d D l (as.length + 1) (entry :: Γ) Δ (use :: uses) K rest T cells)
       (ih : ∀ {Δ : Ctx} {uses cells : List Bool} (as : List Term),
-        SimpleCtor (N.before d) d D l as.length (entry :: Γ) Δ uses K rest (peel as.length C.ty) cells →
+        CtorOk (N.before D.group) (N.group D.group) d D l as.length (entry :: Γ) Δ uses K rest (peel as.length C.ty) cells →
         C.cells = List.replicate as.length false ++ cells → Fitting N l (entry :: Γ) uses (envOf as var) → ∀ RK, Calls (K.subst (envOf as var)) RK →
         (RK fun rest => app (atom (.data d)) (argsOf as rest)) → ∀ R', Calls ((peel as.length C.ty).subst (envOf as var)) R' →
         (R' fun rest => app (atom (.ctor d c C.cells)) (argsOf as rest)) ∧
@@ -843,13 +872,157 @@ theorem ctor_member {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) (tele : Tel
       obtain ⟨Q, hQ, _⟩ := Means.sort_member (s := .type m) (Means.sort _) ha
       exact f.positive (.known (hQ.mono hm))
 
+omit hD in
+/-- What a declaration that claims to be safe says about the types in it, for less than `n` steps. `types` is what is known about the data
+types of the module, for as many steps. -/
+theorem safe_nested {n g m : Nat} (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps))
+    (hs : ∀ j, Ok (N.before g) j → Sem j) {D : Data} (safe : D.safe = true) {uses : List Bool} {Γ Δ : Ctx} {nested : Nested}
+    (h : Recursive (N.before g) (N.group g) D m uses Γ Δ nested) : ∀ {σ : Nat → Term}, Fills Δ σ → SafeVars n Δ σ →
+    (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
+    match nested with
+    | .type A => SafeBelow n (A.subst σ)
+    | .args _ _ ps => IsArgs ps ∧ SafeList n (ps.subst σ)
+    | _ => True := by
+  induction h with
+  | plain _ _ hA => exact fun f g _ => hs _ (hA safe) n _ f g
+  | var hu => exact fun _ _ u => u _ hu
+  | nullable _ ih => exact fun f g u => (ih f g u).nullable
+  | boxOf open_ | program open_ | function open_ => rw [safe] at open_; cases open_
+  | group hE hsafe _ ih => exact fun f g u => types _ _ (group_data hE).2 (hsafe safe) _ ((ih f g u).1.subst _) (ih f g u).2
+  | data hE hsafe _ ih => exact fun f g u => types _ _ (before_data hE).2 (hsafe safe) _ ((ih f g u).1.subst _) (ih f g u).2
+  | gives | takes | takesPlain | returns | needs => exact fun _ _ _ => trivial
+  | done => exact fun _ _ _ => ⟨.done, trivial⟩
+  | fixed _ _ hp _ ih => exact fun f g u => ⟨.arg (ih f g u).1, hs _ (hp safe) n _ f g, (ih f g u).2⟩
+  | nested _ _ _ ihp ih => exact fun f g u => ⟨.arg (ih f g u).1, ihp f g u, (ih f g u).2⟩
+
+omit hD in
+/-- Untyped code may have each field of a type that claims to be safe. -/
+theorem safe_fields {n g m params : Nat}
+    (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps))
+    (hs : ∀ j, Ok (N.before g) j → Sem j) {D : Data} (safe : D.safe = true) {uses : List Bool} {Γ Δ : Ctx} {k : Nat} {mutable : Bool}
+    {T : Term} {cells : List Bool} (h : FieldsOk (N.before g) (N.group g) d D params m Γ Δ uses k mutable T cells) :
+    ∀ {σ : Nat → Term}, Fills Γ σ → Fills Δ σ → SafeVars n Δ σ → (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
+    ∀ {l : Nat} {R : FieldMeaning}, At l (markCells cells (T.subst σ)) (.fields R) → ∀ {u : Stage}, u.Good → u.steps < n → ∀ {fs parts},
+    R.real u fs parts → ∀ x ∈ parts, PartOpen u x := by
+  -- The step from one field to the later ones.
+  have next {Γ Δ : Ctx} {uses cells : List Bool} {σ : Nat → Term} {π : Count} {A T : Term} {e e' : Entry} (ht : Telescope T) (fΓ : Fills Γ σ)
+      (fΔ : Fills Δ σ) (hΔ : SafeVars n Δ σ) (hu : ∀ i, uses[i]? = some true → SafeBelow n (σ i)) (he : e.val = none) (he' : e'.val = none)
+      (hsafe : e'.safe = false) (hA : π ≠ .erased → SafeBelow n (A.subst σ))
+      (ih : ∀ {σ : Nat → Term}, Fills (e :: Γ) σ → Fills (e' :: Δ) σ → SafeVars n (e' :: Δ) σ →
+        (∀ i, (false :: uses)[i]? = some true → SafeBelow n (σ i)) →
+        ∀ {l : Nat} {R : FieldMeaning}, At l (markCells cells (T.subst σ)) (.fields R) → ∀ {u : Stage}, u.Good → u.steps < n → ∀ {fs parts},
+        R.real u fs parts → ∀ x ∈ parts, PartOpen u x)
+      {l : Nat} {R : FieldMeaning} (hR : At l (markCells (false :: cells) ((pi π A T).subst σ)) (.fields R)) {u : Stage} (hg : u.Good)
+      (hn : u.steps < n) {fs : Term} {parts : List Value} (hr : R.real u fs parts) : ∀ x ∈ parts, PartOpen u x := by
+    obtain ⟨P, F, hP, _, hT, rfl⟩ := Interp.fieldsPi_inv (A := A.subst σ) hR
+    obtain ⟨a, rest, R', v, more, _, ha, hF, rfl, hv, hmore⟩ := hr
+    have hR' := hT a R' ha hF
+    rw [mark_inst ht] at hR'
+    intro x hx
+    cases hx with
+    | head =>
+      rcases hv with ⟨_, rfl⟩ | ⟨hπ, hv⟩
+      · exact .inl rfl
+      · exact .inr (.inr ⟨a, (hA hπ).enters P ⟨l, hP⟩ u a v hg hn ha hv⟩)
+    | tail _ hx =>
+      refine ih (fills_next fΓ he a) (fills_next fΔ he' a) (hΔ.next fun h => by rw [hsafe] at h; cases h) (fun i h => ?_) hR' hg hn hmore x hx
+      cases i with
+      | zero => cases h
+      | succ i => exact hu i h
+  induction h with
+  | done =>
+    intro σ _ _ _ _ l R hR u _ _ fs parts hr
+    rw [mark_nil] at hR
+    rw [Interp.fieldsEnd_inv hR] at hr
+    rw [hr.2]
+    exact fun _ h => by cases h
+  | proof _ _ hT ih | erased _ _ hT ih =>
+    exact fun fΓ fΔ hΔ hu => next hT.telescope fΓ fΔ hΔ hu rfl rfl rfl (fun h => absurd rfl h) ih
+  | field _ _ hA hT ih =>
+    exact fun fΓ fΔ hΔ hu => next hT.telescope fΓ fΔ hΔ hu rfl rfl rfl (fun _ => hs _ (hA safe) n _ fΔ hΔ) ih
+  | recursive _ hA hT ih =>
+    exact fun fΓ fΔ hΔ hu => next hT.telescope fΓ fΔ hΔ hu rfl rfl rfl (fun _ => safe_nested hN types hs safe hA fΔ hΔ hu) ih
+  | @cell Γ Δ uses fields mutable A cells T _ hA hT ih =>
+    intro σ fΓ fΔ hΔ hu l R hR u hg hn fs parts hr
+    obtain ⟨P, R', _, hR', rfl⟩ := Interp.fieldsCell_inv (A := A.subst σ) hR
+    obtain ⟨a, rest, m, B, more, _, _, hw, j, rfl, hmore⟩ := hr
+    have hR' := hR' a
+    rw [mark_inst hT.telescope] at hR'
+    intro x hx
+    cases hx with
+    | head => exact .inr (.inl ⟨m, B, rfl, hw, ((hA safe).join fΓ).symm.trans j⟩)
+    | tail _ hx =>
+      refine ih (fills_next fΓ rfl a) (fills_next fΔ rfl a) (hΔ.next fun h => by cases h) (fun i h => ?_) hR' hg hn hmore x hx
+      cases i with
+      | zero => cases h
+      | succ i => exact hu i h
+
+omit hD in
+theorem safe_ctor {n g m params : Nat}
+    (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps))
+    (hs : ∀ j, Ok (N.before g) j → Sem j) {D : Data} (safe : D.safe = true) {uses positive : List Bool} {Γ Δ : Ctx} {K T : Term} {cells : List Bool}
+    (h : CtorOk (N.before g) (N.group g) d D m params Γ Δ uses K positive T cells) :
+    ∀ {σ : Nat → Term} {ps : Term}, IsArgs ps → K.pis = ps.argCount → SafeList n ps →
+    Fills Γ σ → Fills Δ σ → SafeVars n Δ σ → (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
+    ∀ {l : Nat} {R : FieldMeaning}, At l (markCells (cells.drop ps.argCount) ((peel ps.argCount T).subst (argsSubst ps σ))) (.fields R) →
+    ∀ {u : Stage}, u.Good → u.steps < n → ∀ {fs parts}, R.real u fs parts → ∀ x ∈ parts, PartOpen u x := by
+  induction h with
+  | fields hf =>
+    intro σ ps hps count _ fΓ fΔ hΔ hu l R hR
+    cases hps with
+    | arg => cases count
+    | done => exact safe_fields hN types hs safe hf fΓ fΔ hΔ hu hR
+  | fixed _ _ ih =>
+    intro σ ps hps count list fΓ fΔ hΔ hu l R hR
+    cases hps with
+    | done => cases count
+    | @arg π a rest hrest =>
+      refine ih hrest (Nat.succ.inj count) list.2 (fills_next fΓ rfl a) (fills_next fΔ rfl a) (hΔ.next fun _ => list.1) (fun i h => ?_) hR
+      cases i with
+      | zero => cases h
+      | succ i => exact hu i h
+  | positive _ _ ih =>
+    intro σ ps hps count list fΓ fΔ hΔ hu l R hR
+    cases hps with
+    | done => cases count
+    | @arg π a rest hrest =>
+      refine ih hrest (Nat.succ.inj count) list.2 (fills_next fΓ rfl a) (fills_next fΔ rfl a) (hΔ.next fun h => by cases h) (fun i h => ?_) hR
+      cases i with
+      | zero => exact list.1
+      | succ i => exact hu i h
+
+omit hD in
+/-- **A type that claims to be safe is safe.** What untyped code reads from a value takes a step, so a type that contains itself is no
+problem. -/
+theorem safe_data (n : Nat) : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps) := by
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+    intro e E hE safe ps hps list
+    refine ⟨fun P hP s a v hg hs _ hv => ?_, .none fun T' h => by obtain ⟨_, rfl, _⟩ := data_steps h; rfl⟩
+    refine data_any (hN.declared e E hE) hps hP hg hv ⟨fun _ h => ?_, fun _ h => ?_, fun d c parts h k hk x hx => ?_⟩
+    all_goals
+      obtain ⟨l, hP⟩ := hP
+      obtain ⟨E', R, hE', count, hR, _, reals⟩ := data_parts hps hP
+      rw [hN.declared e E hE] at hE'
+      cases hE'
+      obtain ⟨c', C, as, fs, inner, hC, _, _, _, rfl, later⟩ := (reals s hg _ _).mp hv
+      cases h
+    rcases List.mem_append.mp hx with hx | hx
+    · exact .inl (List.eq_of_mem_replicate hx)
+    obtain ⟨_, m, _, ctors⟩ := hN.good e E hE
+    have hctor := (ctors C (List.mem_of_getElem? hC)).2
+    have hR := hR _ C hC
+    rw [fieldsFor_mark hctor.telescope] at hR
+    exact safe_ctor hN (ih s.steps hs) (hN.sound e E hE) safe hctor hps count (list.mono hps (Nat.le_of_lt hs)) (fun _ _ _ h => by cases h) (fun _ _ _ h => by cases h)
+      (fun _ _ h => by cases h) (fun _ h => by simp at h) hR (hg.mono (upto_le (Nat.le_of_lt hk))) hk (later k hk) x hx
+
 /-- The facts about a type. -/
 theorem data_facts : DataFacts d D := by
-  obtain ⟨closed, l, params, ctors⟩ := hN.simple.2 d D hD
+  obtain ⟨closed, l, params, ctors⟩ := hN.good d D hD
   obtain ⟨_, L, type⟩ := params_type (N := N) (hN.sound d D hD) params
   obtain ⟨⟨m, hb⟩, RK, hRK, _⟩ := type var [] .nil
   have mem := type_member hN hD params [] [] .start .nil RK ⟨_, hRK⟩
-  refine ⟨hN.declared d D hD, closed, ?_, fun c C hC => ?_⟩
+  refine ⟨hN.declared d D hD, closed, ?_, fun c C hC => ?_, fun safe n ps => safe_data hN n d D hD safe ps⟩
   · refine ⟨_, ⟨L, .function (by rw [closed.subst_eq] at hb; exact hb) (by rw [closed.subst_eq] at hRK; exact hRK)⟩, fun _ => ?_, mem⟩
     exact ⟨_, .refl _, rfl⟩
   · obtain ⟨hclosed, hc⟩ := ctors C (List.mem_of_getElem? hC)
@@ -864,37 +1037,49 @@ end
 /-! ## Modules -/
 
 theorem Module.before_before (M : Module) {e f : Nat} (h : e ≤ f) : (M.before f).before e = M.before e := by
-  simp only [Module.before]
+  simp only [Module.before, Option.filter_filter]
   congr 1
   funext g
-  by_cases hg : g < e
+  congr 1
+  funext E
+  by_cases hg : E.group < e
   · simp [hg, Nat.lt_of_lt_of_le hg h]
   · simp [hg]
 
-/-- The earlier declarations of an accepted module are accepted. -/
-theorem Module.Simple.before {M : Module} (h : M.Simple) (d : Nat) : (M.before d).Simple := by
-  refine ⟨fun _ => rfl, fun e E hE => ?_⟩
+theorem Module.group_before (M : Module) {e f : Nat} (h : e < f) : (M.before f).group e = M.group e := by
+  funext g
+  simp only [Module.before, Module.group, Option.filter_filter]
+  congr 1
+  funext E
+  by_cases hg : E.group = e
+  · simp [hg, h]
+  · simp [hg]
+
+/-- The earlier groups of an accepted module are accepted. -/
+theorem Module.Good.before {M : Module} (h : M.Good) (g : Nat) : (M.before g).Good := by
+  intro e E hE
   obtain ⟨he, hE⟩ := before_data hE
-  rw [M.before_before (Nat.le_of_lt he)]
-  exact h.2 e E hE
+  rw [M.before_before (Nat.le_of_lt he), M.group_before he]
+  exact h e E hE
 
 /-- **Accepted declarations are right.** -/
-theorem facts_of_simple {M : Module} (hM : M.Simple) (all : ∀ d D, M.data d = some D → Decls.data d = some D) :
-    M.Facts := by
-  refine ⟨hM.1, fun d => ?_⟩
-  induction d using Nat.strongRecOn with
-  | _ d ih =>
-    intro D hD
-    have facts {e : Nat} (he : e ≤ d) : (M.before e).Facts := by
-      refine ⟨fun _ => rfl, fun f F hF => ?_⟩
-      obtain ⟨hf, hF⟩ := before_data hF
-      exact ih f (Nat.lt_of_lt_of_le hf he) F hF
-    have hN : Sound (M.before (d + 1)) := by
-      refine ⟨fun e E hE => all e E (before_data hE).2, hM.before _, fun e E hE => ?_⟩
-      obtain ⟨he, hE⟩ := before_data hE
-      rw [M.before_before (Nat.le_of_lt he)]
-      exact fun j h => sound (M := M.before e) (facts (Nat.le_of_lt_succ he)) h
-    exact data_facts hN (by simp only [Module.before, Nat.lt_succ_self, ite_true]; exact hD)
+theorem facts_of_good {M : Module} (hM : M.Good) (all : ∀ d D, M.data d = some D → Decls.data d = some D) : M.Facts := by
+  have groups : ∀ g d D, M.data d = some D → D.group = g → DataFacts d D := by
+    intro g
+    induction g using Nat.strongRecOn with
+    | _ g ih =>
+      intro d D hD hg
+      have facts {e : Nat} (he : e ≤ g) : (M.before e).Facts := by
+        intro f F hF
+        obtain ⟨hf, hF⟩ := before_data hF
+        exact ih F.group (Nat.lt_of_lt_of_le hf he) f F hF rfl
+      have hN : Sound (M.before (g + 1)) := by
+        refine ⟨fun e E hE => all e E (before_data hE).2, hM.before _, fun e E hE => ?_⟩
+        obtain ⟨he, hE⟩ := before_data hE
+        rw [M.before_before (Nat.le_of_lt he)]
+        exact fun j h => sound (M := M.before E.group) (facts (Nat.le_of_lt_succ he)) h
+      exact data_facts hN (by simp [Module.before, hD, hg])
+  exact fun d D hD => groups _ d D hD rfl
 
 end Typekernel
 
@@ -902,18 +1087,18 @@ namespace Typekernel
 
 open Term
 
-/-- **S2, for modules with the data types of `Module.Simple`.** No total term proves the statement without a
+/-- **S2.** No total term proves the statement without a
 proof. -/
-theorem no_proof_of_false_simple {M : Module} (hM : M.Simple) (t : Term) (U : Uses) :
+theorem no_proof_of_false {M : Module} (hM : M.Good) (t : Term) (U : Uses) :
     ¬ Ok M (.term .erased [] t (atom .false) .total U) := by
   let _ : Decls := ⟨M.data⟩
   intro h
-  obtain ⟨P, hP, ht⟩ := sound (facts_of_simple hM fun _ _ h => h) h rfl var (.nil _)
+  obtain ⟨P, hP, ht⟩ := sound (facts_of_good hM fun _ _ h => h) h rfl var (.nil _)
   rw [hP.unique ⟨0, .falsum⟩] at ht
   exact ht
 
 /-- A module without data types. -/
-theorem Module.Simple.of_none {M : Module} (h : ∀ d, M.data d = none) (hn : ∀ d, M.names d = none := by exact fun _ => rfl) : M.Simple :=
-  ⟨hn, fun d D hD => by rw [h d] at hD; cases hD⟩
+theorem Module.Good.of_none {M : Module} (h : ∀ d, M.data d = none) : M.Good :=
+  fun d D hD => by rw [h d] at hD; cases hD
 
 end Typekernel

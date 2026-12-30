@@ -199,7 +199,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
       exact ⟨P, hP⟩
     · rw [closed] at hP
       exact .value hg (v := .lit l) (fun _ => rfl) fun u _ _ => lit_real hP u
-  | sort | base | falsum | data | dataName | boxOf | nullable | effect | resumption | eqType | refl | proof | tele => intro hp; cases hp
+  | sort | base | falsum | data | boxOf | nullable | effect | resumption | eqType | refl | proof | tele => intro hp; cases hp
   | lam hT ht _ iht =>
     intro hp
     obtain ⟨⟨b, k, hb, hk⟩, value, real⟩ := iht hp
@@ -605,7 +605,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     exact hq.elim
   | ctor h hC =>
     intro _
-    have facts := (hdata.2 _ _ h).ctors _ _ hC
+    have facts := (hdata _ _ h).ctors _ _ hC
     obtain ⟨P', hP', _, real⟩ := facts.typed
     refine ⟨fun σ _ => ⟨P', by rw [facts.closed.shift_eq, facts.closed.subst_eq]; exact hP'⟩, fun s hg σ ρ _ _ P hP => ?_⟩
     rw [facts.closed.shift_eq, facts.closed.subst_eq] at hP
@@ -635,7 +635,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     obtain ⟨P, hP, run⟩ := Works.run ihv rfl s hg σ ρ f r.left
     refine push_run hg (frame := .cases ps.argCount ρ arms.erase) (fun _ _ => rfl) (fun _ => rfl) run
       fun u hu _ frames hf x heap c hh hx => ?_
-    refine run_match (hdata.2 _ _ hD) (n := Γ.length) (ε := ε) (w := some v) hP hPB (hg.mono hu) hx (fun i C hC => ?_) (.inr ⟨frozen, fun made j w hw => by cases hw; exact j⟩) hf
+    refine run_match (hdata _ _ hD) (n := Γ.length) (ε := ε) (w := some v) hP hPB (hg.mono hu) hx (fun i C hC => ?_) (.inr ⟨frozen, fun made j w hw => by cases hw; exact j⟩) hf
       (fun i C arm as fs harm hps has drop h mem t y hy => ?_) c hh
     · obtain ⟨T, arm, h1, h2, h2', h3⟩ := ihs rfl i C hC
       obtain ⟨T', arm', h1', h2'', h4⟩ := sound hdata hs i C hC
@@ -657,7 +657,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     refine push_run hg (frame := .cases ps.argCount ρ arms.erase) (fun _ _ => rfl) (fun _ => rfl) run
       fun u hu _ frames hf x heap c hh hx => ?_
     obtain ⟨b, _, hx⟩ := hx.prog (member hv f hP)
-    refine run_match (hdata.2 _ _ hD) (n := Γ.length) (ε := ε) (w := none) hP hPB (hg.mono hu) hx (fun i C hC => ?_) (.inl fun made w hw => by cases hw) hf
+    refine run_match (hdata _ _ hD) (n := Γ.length) (ε := ε) (w := none) hP hPB (hg.mono hu) hx (fun i C hC => ?_) (.inl fun made w hw => by cases hw) hf
       (fun i C arm as fs harm hps has drop h mem t y hy => hy.prog mem) c hh
     obtain ⟨T, arm, h1, h2, h2', h3⟩ := ihs rfl i C hC
     obtain ⟨T', arm', h1', h2'', h4⟩ := sound hdata hs i C hC
@@ -672,7 +672,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     subst hp
     have hπ : π ≠ .erased := fun h => by cases erased h
     have value {σ : Nat → Term} (f : Fits Γ σ) {P : Meaning} (hP : Means ((dataType d ps).subst σ) P) :=
-      field_value (hdata.2 _ _ hD) hC hT hA cell hP (member hv f hP rfl)
+      field_value (hdata _ _ hD) hC hT hA cell hP (member hv f hP rfl)
     refine ⟨fun σ f => ?_, fun s hg σ ρ f r Q hQ => ?_⟩
     · obtain ⟨P, hP, _⟩ := sound hdata hv rfl σ f
       obtain ⟨Q, hQ, _⟩ := value f hP
@@ -695,7 +695,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     subst hp
     refine ⟨sound hdata hr rfl, fun s hg σ ρ f r Q hQ => ?_⟩
     obtain ⟨P, hP, run⟩ := Works.run ihv rfl s hg σ ρ f r
-    obtain ⟨hle, real⟩ := plain_field_value (hdata.2 _ _ hD) hC hT hA hP
+    obtain ⟨hle, real⟩ := plain_field_value (hdata _ _ hD) hC hT hA hP
     refine push_run hg (frame := .field i) (fun _ _ => rfl) (fun _ => rfl) run fun u hu _ frames hf x heap c hh hx => ?_
     have hg := hg.mono hu
     obtain ⟨parts, rfl, here⟩ := real u hg x (hx.prog (member hv f hP))
@@ -713,7 +713,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     subst hp
     refine ⟨fun σ _ => ⟨_, 0, .base .void⟩, fun s hg σ ρ f r Q hQ => ?_⟩
     obtain ⟨P, hP, run⟩ := Works.run ihv rfl s hg σ ρ f r.left
-    obtain ⟨hle, real⟩ := plain_field_value (hdata.2 _ _ hD) hC hT hA hP
+    obtain ⟨hle, real⟩ := plain_field_value (hdata _ _ hD) hC hT hA hP
     refine push_run hg (frame := .setField i ρ a.erase) (fun _ _ => rfl) (fun _ => rfl) run fun u hu _ frames hf x heap c hh hx => ?_
     have hgu := hg.mono hu
     obtain ⟨PA, hPA, runA⟩ := Works.run iha rfl u hgu σ ρ f ((r.right.inside (by decide)).mono hu)
@@ -746,7 +746,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     rw [hE.unique ⟨0, .eq _ _ _⟩] at hq
     refine run.weakenFrom fun u v hu hv => ?_
     rw [Means.base_inv (b := .any) hP] at hv
-    exact any_data (hdata.2 _ _ hD) hT (hg.mono hu) hv hq hQ
+    exact any_data (hdata _ _ hD) hT (hg.mono hu) hv hq hQ
   | asProg ht hr iht _ =>
     intro hp
     refine ⟨sound hdata hr rfl, fun s hg σ ρ f r P hP => ?_⟩
@@ -827,7 +827,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     obtain ⟨g, _, hv⟩ := hv.prog (member hf fit hPF)
     rw [Means.base_inv (b := .any) hPF] at hv
     have call : R.real u (fun as => app g as) (callFrom true v []) :=
-      real u _ _ fun t ht vs hvs frames hf c heap hh => (anyReal_iff.mp hv).2.2 t ht vs hvs frames hf c heap hh
+      real u _ _ fun t ht vs hvs frames hf c heap hh => (anyReal_iff.mp hv).2.2.2 t ht vs hvs frames hf c heap hh
     refine ihas rfl u (hg.mono hu) σ ρ fit (r.right.mono hu) R hR _ (mem _) true v [] call P hP u (le_refl u) frames c heap hh
       (hframes.weaken fun j x hx => hx.prog fun hε => ?_)
     obtain ⟨P', hP', h⟩ := (sound hdata has).2 hε σ fit R hR _ (mem fun as => app g as)
@@ -863,13 +863,13 @@ namespace Typekernel
 open Term Stage
 
 /-- **S1 and S3.** An accepted program never uses a value against its type, and never reads anything erased. This
-covers all rules, in modules with the data types of `Module.Simple`. `Modules.lean` adds definitions. -/
-theorem never_wrong_simple {M : Module} (hM : M.Simple) {t A : Term} {ε : Mode} {U : Uses}
+covers all rules. `Modules.lean` adds definitions. -/
+theorem never_wrong {M : Module} (hM : M.Good) {t A : Term} {ε : Mode} {U : Uses}
     (h : Ok M (.term .runtime [] t A ε U)) (n : Nat) : t.run n ≠ .wrong := by
   let _ : Decls := ⟨M.data⟩
   let s := start (n + 1)
   have env : Env s [] var [] U := fun i hi => absurd (scoped_of_ok h i (Nat.zero_le i)) hi
-  obtain ⟨P, _, run⟩ := Works.run (works (facts_of_simple hM fun _ _ h => h) h) rfl s (start_good _) var [] (.nil _) env
+  obtain ⟨P, _, run⟩ := Works.run (works (facts_of_good hM fun _ _ h => h) h) rfl s (start_good _) var [] (.nil _) env
   exact run s (le_refl s) [] [] (start_fine _) (accepts_nil s _) n (Nat.lt_succ_self n)
 
 end Typekernel

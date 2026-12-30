@@ -203,17 +203,24 @@ theorem acceptsAt_congr : ∀ {n : Nat} {s : Stage} {E E' Q Q' : Stage → Value
 /-! ## `Any` -/
 
 /-- At this stage, the value stands for the term `a` of type `Any`: tests see the same, data has right fields, and untyped calls do not go
-wrong. -/
+wrong. What untyped code reads from it is an `Any` again, and what untyped code can write has the type `Any`. -/
 def AnyReal (s : Stage) (a : Term) (v : Value) : Prop :=
-  Agrees a v ∧ s.Keeps v ∧ ∀ t : Stage, (_ : t ≤ s) → ∀ vs : List Value, (∀ x ∈ vs, ∃ b, Canon b ∧ ∀ k, (_ : k < t.steps) → AnyReal (t.upto k) b x) →
+  Agrees a v ∧ s.Keeps v ∧
+  ((∀ n, v = .box n → ∃ A, s.world[n]? = some (.box A) ∧ Join (base .any) A) ∧
+    (∀ n, v = .effect n → ∃ Q R, s.world[n]? = some (.effect Q R) ∧ Join (base .any) Q ∧ Join (base .any) R) ∧
+    ∀ d c parts, v = .data d c parts → ∀ k, (_ : k < s.steps) → ∀ x ∈ parts, x = .hole ∨
+      (∃ n A, x = .cell n ∧ s.world[n]? = some (.box A) ∧ Join (base .any) A) ∨ ∃ b, AnyReal (s.upto k) b x) ∧
+  ∀ t : Stage, (_ : t ≤ s) → ∀ vs : List Value, (∀ x ∈ vs, ∃ b, Canon b ∧ ∀ k, (_ : k < t.steps) → AnyReal (t.upto k) b x) →
     ∀ frames : List Frame, AcceptsAt (fun u e => ∃ _ : u.steps < t.steps, ∃ b, AnyReal u b e) (fun u e => ∃ _ : u.steps < t.steps, ∃ b, AnyReal u b e) t frames →
     ∀ c heap, t.Fine heap → OutSafe t.steps (State.call ⟨c, frames, heap⟩ true v vs)
 termination_by s.steps
 decreasing_by
   all_goals
     try simp only [Stage.upto]
-    have := Stage.After.steps ‹t ≤ s›
-    omega
+    first
+    | omega
+    | have := Stage.After.steps ‹t ≤ s›
+      omega
 
 def IsAny (s : Stage) (v : Value) : Prop := ∃ b, AnyReal s b v
 
@@ -231,25 +238,57 @@ theorem accepts_iff {s : Stage} {frames : List Frame} {Q : Stage → Value → P
   unfold Accepts
   rw [AcceptsAt]
 
+/-- A part of a value that untyped code may have. A hole stands for something erased, which untyped code does not find. -/
+def PartOpen (s : Stage) (x : Value) : Prop :=
+  x = .hole ∨ (∃ n A, x = .cell n ∧ s.world[n]? = some (.box A) ∧ Join (base .any) A) ∨ IsAny s x
+
+/-- What untyped code can reach through a value is an `Any` again. -/
+structure Opens (s : Stage) (v : Value) : Prop where
+  box : ∀ n, v = .box n → ∃ A, s.world[n]? = some (.box A) ∧ Join (base .any) A
+  effect : ∀ n, v = .effect n → ∃ Q R, s.world[n]? = some (.effect Q R) ∧ Join (base .any) Q ∧ Join (base .any) R
+  parts : ∀ d c parts, v = .data d c parts → ∀ k, k < s.steps → ∀ x ∈ parts, PartOpen (s.upto k) x
+
+theorem Opens.function {s : Stage} {v : Value} {n : Nat} (h : v.arity = some n) : Opens s v := by
+  constructor <;> (intros; subst_vars; cases h)
+
+theorem Opens.lit (s : Stage) (l : Lit) : Opens s (.lit l) :=
+  ⟨fun _ h => (by cases h), fun _ h => (by cases h), fun _ _ _ h => (by cases h)⟩
+
 /-- An argument of type `Any`. -/
 def AnyArg (s : Stage) (v : Value) : Prop := ∃ b, Canon b ∧ s.Later fun u => AnyReal u b v
 
 theorem anyReal_iff {s : Stage} {a : Term} {v : Value} :
-    AnyReal s a v ↔ Agrees a v ∧ s.Keeps v ∧ ∀ t, t ≤ s → ∀ vs : List Value, (∀ x ∈ vs, AnyArg t x) → ∀ frames, Accepts t frames IsAny →
+    AnyReal s a v ↔ Agrees a v ∧ s.Keeps v ∧ Opens s v ∧ ∀ t, t ≤ s → ∀ vs : List Value, (∀ x ∈ vs, AnyArg t x) → ∀ frames, Accepts t frames IsAny →
       ∀ c heap, t.Fine heap → OutSafe t.steps (State.call ⟨c, frames, heap⟩ true v vs) := by
   have same (t : Stage) (u : Stage) (e : Value) (h : u.steps < t.steps) : (∃ _ : u.steps < t.steps, ∃ b, AnyReal u b e) ↔ IsAny u e :=
     ⟨fun ⟨_, h⟩ => h, fun h' => ⟨h, h'⟩⟩
   rw [AnyReal]
-  refine and_congr_right fun _ => and_congr_right fun _ => ⟨fun h t ht vs hvs frames hf => ?_, fun h t ht vs hvs frames hf => ?_⟩
+  refine and_congr_right fun _ => and_congr_right fun _ => and_congr ⟨fun ⟨h1, h2, h3⟩ => ⟨h1, h2, h3⟩, fun ⟨h1, h2, h3⟩ => ⟨h1, h2, h3⟩⟩ ⟨fun h t ht vs hvs frames hf => ?_, fun h t ht vs hvs frames hf => ?_⟩
   · exact h t ht vs hvs frames (acceptsAt_congr (Nat.le_refl _) (fun u e hu => (same t u e hu).symm) (fun u e hu => (same t u e hu).symm) hf)
   · exact h t ht vs hvs frames (acceptsAt_congr (Nat.le_refl _) (same t) (same t) hf)
 
 theorem AnyReal.agrees {s : Stage} {a : Term} {v : Value} (h : AnyReal s a v) : Agrees a v := (anyReal_iff.mp h).1
 
+theorem AnyReal.canon {s : Stage} {a : Term} {v : Value} (h : AnyReal s a v) : Canon a := by
+  obtain ⟨w, shape, h1, h2, _⟩ := h.agrees
+  exact ⟨w, shape, h1, h2⟩
+
 theorem AnyReal.lasting (a : Term) (v : Value) : Lasting fun s => AnyReal s a v := by
   intro s t h ht
-  simp only [anyReal_iff] at h ⊢
-  exact ⟨h.1, fun d c parts e u hu => h.2.1 d c parts e u (le_trans hu ht), fun u hu => h.2.2 u (le_trans hu ht)⟩
+  generalize hn : s.steps = n
+  induction n using Nat.strongRecOn generalizing s t a v with
+  | _ n ih =>
+    simp only [anyReal_iff] at h ⊢
+    obtain ⟨agrees, keeps, opens, calls⟩ := h
+    refine ⟨agrees, fun d c parts e u hu => keeps d c parts e u (le_trans hu ht), ⟨fun n e => ?_, fun n e => ?_, fun d c parts e k hk x hx => ?_⟩,
+      fun u hu => calls u (le_trans hu ht)⟩
+    · obtain ⟨A, hA, j⟩ := opens.box n e; exact ⟨A, lookup ht hA, j⟩
+    · obtain ⟨Q, R, hQ, j⟩ := opens.effect n e; exact ⟨Q, R, lookup ht hQ, j⟩
+    · have hk' := Nat.lt_of_lt_of_le hk ht.steps
+      rcases opens.parts d c parts e k hk' x hx with h | ⟨n, A, h, hA, j⟩ | ⟨b, hb⟩
+      · exact .inl h
+      · exact .inr (.inl ⟨n, A, h, lookup (upto_mono ht (Nat.le_of_lt hk)) hA, j⟩)
+      · exact .inr (.inr ⟨b, ih k (by omega) b x _ _ hb (upto_mono ht (Nat.le_of_lt hk)) rfl⟩)
 
 theorem Accepts.mono {s t : Stage} {frames : List Frame} {Q : Stage → Value → Prop} (h : Accepts s frames Q) (ht : t ≤ s) :
     Accepts t frames Q := accepts_iff.mpr fun u hu => accepts_iff.mp h u (le_trans hu ht)
@@ -298,7 +337,7 @@ theorem anyReal_lit (s : Stage) : ∀ l : Lit, AnyReal s (lit l) (.lit l) := by
   induction n using Nat.strongRecOn generalizing s with
   | _ n ih =>
     intro l
-    refine anyReal_iff.mpr ⟨⟨_, _, .refl _, rfl, rfl⟩, fun _ _ _ h => (by cases h), fun t ht vs _ frames h c heap hh => ?_⟩
+    refine anyReal_iff.mpr ⟨⟨_, _, .refl _, rfl, rfl⟩, fun _ _ _ h => (by cases h), .lit s l, fun t ht vs _ frames h c heap hh => ?_⟩
     obtain ⟨message, hm⟩ := wrong_count ⟨c, frames, heap⟩ (v := .lit l) (vs := vs) (by simp [Value.arity])
     rw [hm]
     have := ht.steps

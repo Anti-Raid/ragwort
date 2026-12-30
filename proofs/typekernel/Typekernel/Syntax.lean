@@ -76,6 +76,12 @@ inductive Prim where
   | sameBox
   /-- Makes all fields of a struct read-only for good, also for typed code. It stands for `table-freeze!`. -/
   | freeze
+  /-- Untyped code reads a field of a struct. It stands for `table-ref`. The name of a field is its number here. -/
+  | read
+  /-- Untyped code writes a field of a struct. It stands for `table-set!`. -/
+  | write
+  /-- Untyped code uses a value as a box, or as an effect. The runtime checks this in `unbox`, `perform` and `handle`. -/
+  | asBox | asEffect
   | raise | callcc
   | makeEffect
   /-- `effect/copy`: another continuation for the same body, which works once as well. -/

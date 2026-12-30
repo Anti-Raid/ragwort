@@ -16,6 +16,7 @@ import Typekernel.Primitives
 import Typekernel.RunData
 import Typekernel.NeverWrong
 import Typekernel.Modules
+import Typekernel.Untyped
 import Typekernel.Erase
 import Typekernel.Run
 import Typekernel.Safety

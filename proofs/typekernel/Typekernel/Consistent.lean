@@ -33,9 +33,8 @@ def Sem : Judg → Prop
       (∀ v, P v → Q v) ∧ ∀ n a v, n.Good → P a → P.real n a v → Q.real n a v
   | .subTele Γ T T' => ∃ n, T.ending = some (false, n) ∧ T'.ending = some (false, n) ∧
       ∀ σ, Fits Γ σ → ∀ R R', Calls (T.subst σ) R → Calls (T'.subst σ) R' → ∀ k, R k → R' k ∧ ∀ n c, n.Good → R.real n k c → R'.real n k c
-  | .anySafe Γ A => ∀ σ, Fits Γ σ →
-      (∀ P, Means (A.subst σ) P → ∀ n a v, n.Good → P a → P.real n a v → AnyReal n a v) ∧ AnyCalls (A.subst σ)
-  | .safeArgs _ as => IsArgs as
+  | .anySafe Γ A => ∀ n σ, Fills Γ σ → SafeVars n Γ σ → SafeBelow n (A.subst σ)
+  | .safeArgs Γ as => IsArgs as ∧ ∀ n σ, Fills Γ σ → SafeVars n Γ σ → SafeList n (as.subst σ)
   | .cases _ Γ d ps v c cs arms B ε _ => ∀ (i : Nat) (C : Ctor), cs[i]? = some C → ∃ T arm, ps.applyType (C.ty.shift Γ.length) = some T ∧
       arms.nthCase i = some arm ∧ ∀ σ, Fits Γ σ →
         ∀ R, Calls ((armType ε T v B (app (atom (.ctor d (c + i) C.cells)) ps)).subst σ) R → R fun as => app (arm.subst σ) as
@@ -150,19 +149,19 @@ theorem field_value (facts : DataFacts d D) {σ : Nat → Term} {n i : Nat} {C :
   exact ⟨x, hx, hv.imp id fun hv => ⟨hv.1, (Means.good ⟨l, hQ⟩).2.1 _ _ _ _ hv.2 (j a ha).symm⟩⟩
 end
 
-/-- A value of a safe data type may enter `Any`. -/
-theorem data_any {d : Nat} {D : Data} {ps a : Term} {P : Meaning} {s : Stage} {v : Value} (facts : DataFacts d D) (hps : IsArgs ps)
-    (hP : Means (dataType d ps) P) (hs : s.Good) (hv : P.real s a v) : AnyReal s a v := by
+/-- A value of a data type may enter `Any` if untyped code may have its parts. -/
+theorem data_any {d : Nat} {D : Data} {ps a : Term} {P : Meaning} {s : Stage} {v : Value} (hD : Decls.data d = some D) (hps : IsArgs ps)
+    (hP : Means (dataType d ps) P) (hs : s.Good) (hv : P.real s a v) (opens : Opens s v) : AnyReal s a v := by
   obtain ⟨l, hP⟩ := hP
   obtain ⟨D', R, hD', count, hR, _, reals⟩ := data_parts hps hP
-  rw [facts.declared] at hD'
+  rw [hD] at hD'
   cases hD'
   obtain ⟨c, C, as, fs, parts, hC, h, hf, hr, rfl, later⟩ := (reals s hs _ _).mp hv
-  refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, ?_, fun t _ vs _ frames hf c heap hh => ?_⟩
+  refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, ?_, opens, fun t _ vs _ frames hf c heap hh => ?_⟩
   · intro d' c' parts' e t ht
     cases e
     refine (hs.mono ht).claim.mpr fun D'' hD'' hT => ?_
-    rw [facts.declared] at hD''
+    rw [hD] at hD''
     cases hD''
     rw [hT] at count
     cases hps with
@@ -171,6 +170,28 @@ theorem data_any {d : Nat} {D : Data} {ps a : Term} {P : Meaning} {s : Stage} {v
   · obtain ⟨message, hm⟩ := wrong_count ⟨c, frames, heap⟩ (v := .data d _ _) (vs := vs) (by simp [Value.arity])
     rw [hm]
     exact hf.fail hh c message
+
+theorem SafeBelow.nullable {n : Nat} {A : Term} (h : SafeBelow n A) : SafeBelow n (nullable A) := by
+  refine ⟨fun P hP s a v hg hs _ hv => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
+  obtain ⟨l, hP⟩ := hP
+  obtain ⟨Q, hQ, rfl⟩ := hP.nullable_inv
+  rcases hv with ⟨ha, rfl⟩ | ⟨ha, hv⟩
+  · exact (anyReal_lit s .nil).join ⟨_, .refl _, ha⟩
+  · exact h.enters Q ⟨l, hQ⟩ s a v hg hs ha hv
+
+theorem fills_next {Γ : Ctx} {σ : Nat → Term} {e : Entry} (f : Fills Γ σ) (he : e.val = none) (a : Term) : Fills (e :: Γ) (cons a σ) := by
+  intro i e' v hi hv
+  rw [shift_cons]
+  cases i with
+  | zero => cases hi; rw [he] at hv; cases hv
+  | succ i => exact f i e' v hi hv
+
+theorem SafeVars.next {n : Nat} {Γ : Ctx} {σ : Nat → Term} {e : Entry} (f : SafeVars n Γ σ) {a : Term} (ha : e.safe = true → SafeBelow n a) :
+    SafeVars n (e :: Γ) (cons a σ) := by
+  intro i e' hi hs hv
+  cases i with
+  | zero => cases hi; exact ha hs
+  | succ i => exact f i e' hi hs hv
 
 /-- **Each rule respects the meanings.** -/
 theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := by
@@ -354,14 +375,13 @@ theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := 
     obtain ⟨P, hP, hq⟩ := ihq rfl σ f
     rw [hP.unique ⟨0, .falsum⟩] at hq
     exact hq.elim
-  | dataName h | safeName h => rw [hdata.1] at h; cases h
   | data h =>
     intro _ σ _
-    rw [(hdata.2 _ _ h).closed.shift_eq, (hdata.2 _ _ h).closed.subst_eq]
-    exact (hdata.2 _ _ h).typed
+    rw [(hdata _ _ h).closed.shift_eq, (hdata _ _ h).closed.subst_eq]
+    exact (hdata _ _ h).typed
   | ctor h hC =>
     intro _ σ _
-    have facts := (hdata.2 _ _ h).ctors _ _ hC
+    have facts := (hdata _ _ h).ctors _ _ hC
     rw [facts.closed.shift_eq, facts.closed.subst_eq]
     obtain ⟨P, hP, hc, _⟩ := facts.typed
     exact ⟨P, hP, hc⟩
@@ -385,7 +405,7 @@ theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := 
     obtain ⟨PB, l', hB⟩ := (SemType.of (ihB rfl σ f)).means
     refine ⟨PB, ⟨l', hB⟩, ?_⟩
     have hP : Means (dataType d (ps.subst σ)) P := hP
-    have facts := hdata.2 _ _ hD
+    have facts := hdata _ _ hD
     obtain ⟨c, C, hC⟩ := made_by hP facts.declared hv
     obtain ⟨T, _, hT, _⟩ := ihs c C hC
     have cf := facts.ctors c C hC
@@ -411,7 +431,7 @@ theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := 
   | @field _ Γ v d ps C T i π A U D hD hC _ hT hA _ cell ihv =>
     intro _ σ f
     obtain ⟨P, hP, hv⟩ := ihv rfl σ f
-    obtain ⟨Q, hQ, ha, _⟩ := field_value (hdata.2 _ _ hD) hC hT hA cell hP hv
+    obtain ⟨Q, hQ, ha, _⟩ := field_value (hdata _ _ hD) hC hT hA cell hP hv
     exact ⟨Q, hQ, ha⟩
   | conv _ e _ iht _ =>
     intro h σ f
@@ -548,10 +568,10 @@ theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := 
     obtain ⟨P', hP', canon⟩ := SemType.of (ihA rfl σ f)
     cases hP.unique ⟨_, hP'⟩
     rw [Means.base_inv (b := .any) hQ]
-    exact ⟨canon, (ihs σ f).1 _ hP⟩
+    exact ⟨canon, fun n a v hn ha hv => (ihs (n.steps + 1) σ f.fills (f.safeVars _)).enters _ hP n a v hn (Nat.lt_succ_self _) ha hv⟩
   | @safeBase _ b =>
-    intro σ f
-    refine ⟨fun P hP n a v hn _ hv => ?_, .none fun T' h => by rw [h.atom_inv]; rfl⟩
+    intro _ σ _ _
+    refine ⟨fun P hP n a v hn _ _ hv => ?_, .none fun T' h => by rw [h.atom_inv]; rfl⟩
     rw [Means.base_inv (b := b) hP] at hv
     cases b with
     | any => exact hv
@@ -559,49 +579,43 @@ theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := 
       obtain ⟨_, l, hl, rfl⟩ := hv
       exact (anyReal_lit n l).join ⟨_, .refl _, hl⟩
   | safeEqual e _ ih =>
-    intro σ f
-    have j := e.join f.fills
-    exact ⟨fun P hP => (ih σ f).1 P (hP.join j), (ih σ f).2.join j⟩
-  | safeNullable _ ih =>
-    intro σ f
-    refine ⟨fun P hP n a v hn _ hv => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
-    obtain ⟨l, hP⟩ := hP
-    obtain ⟨Q, hQ, rfl⟩ := hP.nullable_inv
-    rcases hv with ⟨ha, rfl⟩ | ⟨ha, hv⟩
-    · exact (anyReal_lit n .nil).join ⟨_, .refl _, ha⟩
-    · exact (ih σ f).1 Q ⟨l, hQ⟩ n a v hn ha hv
+    intro n σ f g
+    exact (ih n σ f g).join (e.join f)
+  | safeNullable _ ih => exact fun n σ f g => (ih n σ f g).nullable
   | safeBox =>
-    intro σ f
-    refine ⟨fun P hP s a v _ _ hv => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
+    intro _ σ _ _
+    refine ⟨fun P hP s a v _ _ _ hv => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
     rw [hP.unique ⟨0, .boxOf _ _⟩] at hv
-    obtain ⟨_, _, h, rfl, _⟩ := hv
-    refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, fun _ _ _ h => (by cases h), fun t _ vs _ frames hf c heap hh => ?_⟩
+    obtain ⟨_, _, h, rfl, hw, j⟩ := hv
+    refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, fun _ _ _ h => (by cases h),
+      ⟨fun _ h => (by cases h; exact ⟨_, hw, j⟩), fun _ h => (by cases h), fun _ _ _ h => (by cases h)⟩, fun t _ vs _ frames hf c heap hh => ?_⟩
     obtain ⟨message, hm⟩ := wrong_count ⟨c, frames, heap⟩ (v := .box _) (vs := vs) (by simp [Value.arity])
     rw [hm]
     exact hf.fail hh c message
   | safeEffect =>
-    intro σ f
-    refine ⟨fun P hP n a v _ _ hv => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
+    intro _ σ _ _
+    refine ⟨fun P hP n a v _ _ _ hv => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
     rw [hP.unique ⟨0, .effect _ _⟩] at hv
-    obtain ⟨_, _, _, h, rfl, _⟩ := hv
-    refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, fun _ _ _ h => (by cases h), fun t _ vs _ frames hf c heap hh => ?_⟩
+    obtain ⟨_, _, _, h, rfl, hw, jQ, jR⟩ := hv
+    refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, fun _ _ _ h => (by cases h),
+      ⟨fun _ h => (by cases h), fun _ h => (by cases h; exact ⟨_, _, hw, jQ, jR⟩), fun _ _ _ h => (by cases h)⟩, fun t _ vs _ frames hf c heap hh => ?_⟩
     obtain ⟨message, hm⟩ := wrong_count ⟨c, frames, heap⟩ (v := .effect _) (vs := vs) (by simp [Value.arity])
     rw [hm]
     exact hf.fail hh c message
   | @safeRet Γ B _ ih =>
-    intro σ f
-    have calls : AnyCalls ((ret .prog B).subst σ) := by
-      intro R hR T' b k hT hb n q c hn hc j hj vs hk hvs frames hf
+    intro m σ f g
+    have calls : AnyCalls m ((ret .prog B).subst σ) := by
+      intro R hR T' b k hT hb n q c hn hs hc j hj vs hk hvs frames hf
       obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl hT
       cases hb
       cases List.length_eq_zero_iff.mp hk
       obtain ⟨P, hP, rfl⟩ := Calls.retProg hR
-      exact hc j hj frames (hf.weakenFrom fun i v hi ⟨a, ha, hv⟩ => ⟨a, (ih σ f).1 P hP i a v (hn.mono (Stage.le_trans hi hj)) ha hv⟩)
-    exact ⟨fun P hP n a v hn _ hv => calls.real trivial hP hn hv, calls⟩
+      exact hc j hj frames (hf.weakenFrom fun i v hi ⟨a, ha, hv⟩ => ⟨a, (ih m σ f g).enters P hP i a v (hn.mono (Stage.le_trans hi hj)) (Nat.lt_of_le_of_lt (Stage.le_trans hi hj).steps hs) ha hv⟩)
+    exact ⟨fun P hP n a v hn hs _ hv => calls.real trivial hP hn hs hv, calls⟩
   | @safePi Γ T _ ih =>
-    intro σ f
-    have calls : AnyCalls ((pi .many (base .any) T).subst σ) := by
-      intro R hR T' b k hT hb n q c hn hc j hj vs hk hvs frames hf
+    intro m σ f g
+    have calls : AnyCalls m ((pi .many (base .any) T).subst σ) := by
+      intro R hR T' b k hT hb n q c hn hs hc j hj vs hk hvs frames hf
       obtain ⟨_, T', rfl, _, hT⟩ := hT.bind_inv
       obtain ⟨b, k, hb', h⟩ := ending_pi_inv hb
       cases h
@@ -610,18 +624,15 @@ theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := 
         obtain ⟨a, ha, hv⟩ := hvs v (List.mem_cons_self ..)
         have ha : baseMeaning .any a := ha
         obtain ⟨R', hR', _, hr⟩ := Calls.pi_elim hR ⟨0, .base .any⟩ ha
-        have inner := (ih _ (single (A := base .any) f ⟨0, .base .any⟩ ha)).2
+        have inner := (ih m _ (fills_next f rfl a) (g.next fun h => by cases h)).calls
         rw [← subst_cons] at inner
-        exact inner R' hR' _ b k (hT.inst a) (ending_subst hb') j _ _ (hn.mono hj) (hr n q c hc j hj v (.inr ⟨by decide, hv⟩)) j (Stage.le_refl j) vs
+        exact inner R' hR' _ b k (hT.inst a) (ending_subst hb') j _ _ (hn.mono hj) (Nat.lt_of_le_of_lt hj.steps hs) (hr n q c hc j hj v (.inr ⟨by decide, hv⟩)) j (Stage.le_refl j) vs
           (Nat.succ.inj hk) (fun x hx => hvs x (List.mem_cons_of_mem _ hx)) frames hf
-    exact ⟨fun P hP n a v hn _ hv => calls.real trivial hP hn hv, calls⟩
-  | safeArgsDone => exact .done
-  | safeArgsArg _ _ _ ih => exact .arg ih
-  | @safeData Γ d ps D h _ _ ih =>
-    intro σ f
-    refine ⟨fun P hP n a v hn _ hv => ?_, .none fun T' h => by obtain ⟨_, rfl, _⟩ := data_steps h; rfl⟩
-    exact data_any (hdata.2 _ _ h) (ih.subst σ) hP hn hv
-  | safeVar hi hs _ => intro σ f; rw [f.notSafe _ _ hi] at hs; cases hs
+    exact ⟨fun P hP n a v hn hs _ hv => calls.real trivial hP hn hs hv, calls⟩
+  | safeArgsDone => exact ⟨.done, fun _ _ _ _ => trivial⟩
+  | safeArgsArg _ _ iha ih => exact ⟨.arg ih.1, fun n σ f g => ⟨iha n σ f g, ih.2 n σ f g⟩⟩
+  | safeData h hs _ ih => exact fun n σ f g => (hdata _ _ h).safe hs n _ (ih.1.subst σ) (ih.2 n σ f g)
+  | safeVar hi hs hv => exact fun n σ _ g => g _ _ hi hs hv
   | _ => trivial
 
 end Typekernel
