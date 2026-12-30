@@ -1,3 +1,4 @@
+import Typekernel.TypedEquality
 import Typekernel.Model
 import Typekernel.Reduce
 
@@ -7,7 +8,7 @@ import Typekernel.Reduce
 A total function has to stay out: `Any` could otherwise hide one that calls itself.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -136,4 +137,4 @@ theorem parameter_not_safe {M : Module} {Γ : Ctx} {π : Count} {b : Base} {T : 
   cases form
   exact hb rfl
 
-end Typekernel
+end Typekernel.Core

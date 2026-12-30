@@ -1,4 +1,5 @@
-import Typekernel.Erase
+import Typekernel.Counts
+import Typekernel.RelationDeclared
 import Typekernel.Reduce
 
 /-!
@@ -7,7 +8,7 @@ import Typekernel.Reduce
 Each theorem is a row of the table "Known ways to break it" in the plan. The proofs are complete.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -48,6 +49,7 @@ theorem no_total_read {p : Place} {Γ : Ctx} {i : Nat} {A : Term} {U : Uses} {e 
   induction ok generalizing A U with
   | var h1 h2 => cases hj; rw [he] at h1; cases h1; rw [hl] at h2; contradiction
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | tele h => cases hj; cases h
   | lam _ h => cases hj; cases h
   | _ => cases hj
@@ -58,6 +60,7 @@ theorem no_total_perform {p : Place} {Γ : Ctx} {f a A : Term} {U : Uses} : ¬ O
   generalize hj : Judg.term p Γ (perform f a) A .total U = j at ok
   induction ok generalizing A U with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | tele h => cases hj; cases h
   | lam _ h => cases hj; cases h
   | _ => cases hj
@@ -69,6 +72,7 @@ theorem no_type_at_run_time {Γ : Ctx} {b : Base} {A : Term} {ε : Mode} {U : Us
   generalize hj : Judg.term .runtime Γ (base b) A ε U = j at ok
   induction ok generalizing A U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | asProg _ _ ih _ => cases hj; exact ih rfl
   | lam _ h => cases hj; cases h
   | _ => cases hj
@@ -79,6 +83,7 @@ theorem no_address {p : Place} {Γ : Ctx} {n : Nat} {A : Term} {ε : Mode} {U : 
   generalize hj : Judg.term p Γ (address n) A ε U = j at ok
   induction ok generalizing A U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | asProg _ _ ih _ => cases hj; exact ih rfl
   | tele h => cases hj; cases h
   | lam _ h => cases hj; cases h
@@ -98,6 +103,7 @@ theorem parameter_type {p : Place} {Γ : Ctx} {π : Count} {A T S : Term} {ε : 
   generalize hj : Judg.term p Γ (pi π A T) S ε U = j at h
   induction h generalizing S U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | asProg _ _ ih _ => cases hj; exact ih rfl
   | tele h => cases hj; cases h <;> exact ⟨_, ‹_›⟩
   | lam _ h => cases hj; cases h
@@ -108,6 +114,7 @@ theorem nullable_type {p : Place} {Γ : Ctx} {A S : Term} {ε : Mode} {U : Uses}
   generalize hj : Judg.term p Γ (nullable A) S ε U = j at h
   induction h generalizing S U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | asProg _ _ ih _ => cases hj; exact ih rfl
   | nullable h => cases hj; exact ⟨_, h⟩
   | tele h => cases hj; cases h
@@ -119,6 +126,7 @@ theorem equation_type {p : Place} {Γ : Ctx} {A a b S : Term} {ε : Mode} {U : U
   generalize hj : Judg.term p Γ (eq A a b) S ε U = j at h
   induction h generalizing S U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | asProg _ _ ih _ => cases hj; exact ih rfl
   | eqType h => cases hj; exact ⟨_, h⟩
   | tele h => cases hj; cases h
@@ -131,6 +139,7 @@ theorem no_unknown_name {p : Place} {Γ : Ctx} {d : Nat} {S : Term} {ε : Mode} 
   generalize hj : Judg.term p Γ (atom (.data d)) S ε U = j at h
   induction h generalizing S U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | asProg _ _ ih _ => cases hj; exact ih rfl
   | data h => cases hj; rw [hd] at h; cases h
   | tele h => cases hj; cases h
@@ -144,6 +153,7 @@ theorem no_unknown_type {p : Place} {Γ : Ctx} {d : Nat} {m : Mode} {ps S : Term
   generalize hj : Judg.term p Γ (node (.app m) (atom (.data d)) ps) S ε U = j at h
   induction h generalizing S U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | asProg _ _ ih _ => cases hj; exact ih rfl
   | app hf => cases hj; exact no_unknown_name hd hf
   | tele h => cases hj; cases h
@@ -182,8 +192,9 @@ theorem no_total_match {p : Place} {Γ : Ctx} {n : Nat} {v arms A : Term} {U : U
   induction ok generalizing A U with
   | matchTotal h1 h2 => cases hj; rw [h _ _ h1] at h2; contradiction
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | convSame _ _ ih => cases hj; exact ih rfl
   | tele h => cases hj; cases h
   | lam _ h => cases hj; cases h
   | _ => cases hj
 
-end Typekernel
+end Typekernel.Core

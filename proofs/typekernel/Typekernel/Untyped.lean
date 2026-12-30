@@ -11,7 +11,7 @@ that it gets from typed code, typed code never sees a value of a wrong type. A f
 more with a value than untyped code can. Coroutines are a program of this language too, see `Examples.lean`.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -69,7 +69,7 @@ def Codes.length : Codes → Nat
   | .cons _ rest => rest.length + 1
 
 /-- What a variable of untyped code is. -/
-inductive Kind where
+inductive CodeKind where
   | plain
   | assignable
   /-- The continuation of an arm. -/
@@ -79,7 +79,7 @@ inductive Kind where
 mutual
 
 /-- All variables exist, and `set!` names only variables of a `let` or `letrec`. -/
-def Code.Scoped (M : Module) : List Kind → Code → Prop
+def Code.Scoped (M : Module) : List CodeKind → Code → Prop
   | Δ, .var i => i < Δ.length
   | _, .lit _ | _, .makeEffect => True
   | Δ, .fn n t => t.Scoped M (List.replicate n .plain ++ Δ)
@@ -96,7 +96,7 @@ def Code.Scoped (M : Module) : List Kind → Code → Prop
   | Δ, .handle f t arm => f.Scoped M Δ ∧ t.Scoped M Δ ∧ arm.Scoped M (.continuation :: .plain :: Δ)
   | Δ, .copy i | Δ, .cancel i => Δ[i]? = some .continuation
 
-def Codes.Scoped (M : Module) : List Kind → Codes → Prop
+def Codes.Scoped (M : Module) : List CodeKind → Codes → Prop
   | _, .nil => True
   | Δ, .cons a rest => a.Scoped M Δ ∧ rest.Scoped M Δ
 
@@ -251,7 +251,7 @@ structure Exported (M : Module) (A : Term) : Prop where
   safe : ∀ Γ, Ok M (.sub Γ A any)
 
 /-- The variables of untyped code are in the context, with types that it may use. -/
-def Visible (M : Module) (Γ : Ctx) (ρ : Nat → Nat) (Δ : List Kind) : Prop := ∀ i kind, Δ[i]? = some kind → ∃ e : Entry, Γ[ρ i]? = some e ∧
+def Visible (M : Module) (Γ : Ctx) (ρ : Nat → Nat) (Δ : List CodeKind) : Prop := ∀ i kind, Δ[i]? = some kind → ∃ e : Entry, Γ[ρ i]? = some e ∧
   Exported M e.ty ∧ (kind = .assignable → e.late = true ∧ e.ty = any) ∧ (kind = .continuation → e.late = false ∧ e.ty = anyResume)
 
 theorem anyType {Γ : Ctx} : Ok M (.term .erased Γ any type0 .total Uses.none) := .base
@@ -263,12 +263,12 @@ theorem Exported.base (b : Base) : Exported M (base b) := ⟨fun _ h => h, fun _
 
 theorem Exported.resume : Exported M anyResume := by
   refine ⟨fun _ h => by simp [Free] at h, fun Γ => ?_⟩
-  have type : Ok M (.term .erased Γ (pi .many Typekernel.any (ret .prog Typekernel.any)) type0 .total Uses.none) :=
+  have type : Ok M (.term .erased Γ (pi .many Typekernel.Core.any (ret .prog Typekernel.Core.any)) type0 .total Uses.none) :=
     .tele (.telePi (l := 0) .base (.teleRet .base))
   exact .subTrans (s := .type 0) type .subResumption (.subAny type (.safePi (.safeRet .safeBase)))
 
 /-- One more variable that untyped code sees. -/
-theorem Visible.next {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind} (h : Visible M Γ ρ Δ) {e : Entry} {kind : Kind} (he : Exported M e.ty)
+theorem Visible.next {Γ : Ctx} {ρ : Nat → Nat} {Δ : List CodeKind} (h : Visible M Γ ρ Δ) {e : Entry} {kind : CodeKind} (he : Exported M e.ty)
     (assignable : kind = .assignable → e.late = true ∧ e.ty = any) (cont : kind = .continuation → e.late = false ∧ e.ty = anyResume) :
     Visible M (e :: Γ) (liftName ρ) (kind :: Δ) := by
   intro i kind' hi
@@ -276,19 +276,19 @@ theorem Visible.next {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind} (h : Visible
   | zero => cases hi; exact ⟨e, rfl, he, assignable, cont⟩
   | succ i => exact h i kind' hi
 
-theorem Visible.skip {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind} (h : Visible M Γ ρ Δ) (e : Entry) : Visible M (e :: Γ) (skip ρ) Δ :=
+theorem Visible.skip {Γ : Ctx} {ρ : Nat → Nat} {Δ : List CodeKind} (h : Visible M Γ ρ Δ) (e : Entry) : Visible M (e :: Γ) (skip ρ) Δ :=
   fun i kind hi => h i kind hi
 
-theorem Visible.plain {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind} (h : Visible M Γ ρ Δ) {e : Entry} (he : Exported M e.ty) :
+theorem Visible.plain {Γ : Ctx} {ρ : Nat → Nat} {Δ : List CodeKind} (h : Visible M Γ ρ Δ) {e : Entry} (he : Exported M e.ty) :
     Visible M (e :: Γ) (liftName ρ) (.plain :: Δ) := h.next he (fun h => by cases h) fun h => by cases h
 
-theorem Visible.params (n : Nat) : ∀ {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind}, Visible M Γ ρ Δ →
+theorem Visible.params (n : Nat) : ∀ {Γ : Ctx} {ρ : Nat → Nat} {Δ : List CodeKind}, Visible M Γ ρ Δ →
     Visible M (List.replicate n ⟨.many, any, none, false, false⟩ ++ Γ) (liftBy n ρ) (List.replicate n .plain ++ Δ) := by
   induction n with
   | zero => exact fun h => h
   | succ n ih =>
     intro Γ ρ Δ h
-    have := ih (h.plain (e := ⟨.many, Typekernel.any, none, false, false⟩) .any)
+    have := ih (h.plain (e := ⟨.many, Typekernel.Core.any, none, false, false⟩) .any)
     rw [List.replicate_succ', List.replicate_succ', List.append_assoc, List.append_assoc]
     exact this
 
@@ -375,7 +375,7 @@ theorem asEffect_ok {a : Term} {U : Uses} (h : Ok M (.term .runtime Γ a any .pr
   obtain ⟨_, args⟩ := lastArg (ε := .prog) (B := anyEffect) h rfl
   exact primCall (f := .asEffect) args (l := 0) (.effect .base constant_ok)
 
-theorem visible_var {ρ : Nat → Nat} {Δ : List Kind} (v : Visible M Γ ρ Δ) {i : Nat} (h : i < Δ.length) :
+theorem visible_var {ρ : Nat → Nat} {Δ : List CodeKind} (v : Visible M Γ ρ Δ) {i : Nat} (h : i < Δ.length) :
     ∃ V, Ok M (.term .runtime Γ (toAny (var (ρ i))) any .prog V) := by
   obtain ⟨e, he, ⟨closed, safe⟩, _⟩ := v i _ (List.getElem?_eq_getElem h)
   let _ : Decls := ⟨fun _ => none⟩
@@ -386,7 +386,7 @@ theorem visible_var {ρ : Nat → Nat} {Δ : List Kind} (v : Visible M Γ ρ Δ)
 mutual
 
 /-- **Every untyped program is accepted**, and it may use the typed values that `Visible` allows. -/
-theorem embed_ok : ∀ (c : Code) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind}, Visible M Γ ρ Δ → c.Scoped M Δ →
+theorem embed_ok : ∀ (c : Code) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List CodeKind}, Visible M Γ ρ Δ → c.Scoped M Δ →
     ∃ U, Ok M (.term .runtime Γ (c.embed ρ) any .prog U)
   | .var i, _, _, _, v, h => visible_var v h
   | .lit l, _, _, _, _, _ => toAny_ok .lit (by cases l <;> exact (Exported.base _).safe _)
@@ -523,7 +523,7 @@ theorem embed_ok : ∀ (c : Code) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind}
     obtain ⟨_, hc⟩ := primCall (f := .cancel) (l := 0) (.argsErased .base (.argsErased .base args)) .base
     exact toAny_ok hc ((Exported.base _).safe _)
 
-theorem embeds_ok : ∀ (cs : Codes) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind}, Visible M Γ ρ Δ → cs.Scoped M Δ →
+theorem embeds_ok : ∀ (cs : Codes) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List CodeKind}, Visible M Γ ρ Δ → cs.Scoped M Δ →
     ∃ U, Ok M (.args .runtime Γ (cs.embed ρ) (anyFn cs.length) any .prog U)
   | .nil, _, _, _, _, _ => ⟨_, .argsDone⟩
   | .cons a rest, _, _, _, v, h => by
@@ -537,7 +537,7 @@ end
 
 /-- **Untyped code cannot break typed code.** A typed module is accepted, and untyped code uses the definitions of it that `Visible` allows.
 Then no value is used against its type, whatever the untyped code does. It cannot name erased definitions. -/
-theorem untyped_never_wrong (hM : M.Good) {items : List Item} {Γ : Ctx} (h : ItemsOk M [] items Γ) {ρ : Nat → Nat} {Δ : List Kind}
+theorem untyped_never_wrong (hM : Accepted M) {items : List Item} {Γ : Ctx} (h : ItemsOk M [] items Γ) {ρ : Nat → Nat} {Δ : List CodeKind}
     (v : Visible M Γ ρ Δ) (hidden : ∀ i (e : Entry), Γ[i]? = some e → e.count = .erased → Avoids ρ i) {c : Code} (hs : c.Scoped M Δ)
     (n : Nat) : (program items (c.embed ρ)).run n ≠ .wrong := by
   obtain ⟨_, hc⟩ := embed_ok c v hs
@@ -545,4 +545,4 @@ theorem untyped_never_wrong (hM : M.Good) {items : List Item} {Γ : Ctx} (h : It
 
 end
 
-end Typekernel
+end Typekernel.Core

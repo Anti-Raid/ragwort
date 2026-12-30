@@ -1,3 +1,4 @@
+import Typekernel.Check
 import Typekernel.Examples
 
 /-!
@@ -7,7 +8,7 @@ import Typekernel.Examples
 of the request which one it has to give.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -21,13 +22,13 @@ variable {M : Module} {Γ : Ctx}
 theorem intOrString_ok : Ok M (.term .erased Γ intOrString (pi .many (base .bool) (ret .total type0)) .total Uses.none) := by
   let r : Entry := ⟨.many, base .bool, none, false, false⟩
   have pick := Ok.iteTotal (M := M) (p := .erased) (Γ := r :: Γ) (b := var 0) (t := base .int) (u := base .string) (B := type0) (ε := .total) (U := Uses.none) (V := Uses.none) (W := Uses.none)
-    (.var (p := .erased) (i := 0) (e := r) rfl rfl) rfl rfl .base rfl .base rfl .runsTotal
+    (.var (p := .erased) (i := 0) (e := r) rfl rfl) rfl rfl .base rfl .base rfl (.runsTotal (by types))
   exact .lam (.telePi (l := 0) .base (.teleRet .sort)) (.lamsLam (.lamsBody pick rfl) rfl)
 
 /-- The type of the answer to `r`. -/
 theorem answer_type {r : Term} (hr : Ok M (.term .erased Γ r (base .bool) .total Uses.none)) :
     Ok M (.term .erased Γ (answerTo intOrString r) type0 .total Uses.none) :=
-  .app intOrString_ok (.argsTotal (π := .many) (by decide) hr .argsDone) .runsTotal
+  .app intOrString_ok (.argsTotal (π := .many) (by decide) hr .argsDone) (.runsTotal (by types))
 
 theorem answer_yes : Equal Γ (answerTo intOrString yes) (base .int) := .trans .param (.trans .body (.iteTrue rfl rfl))
 theorem answer_no : Equal Γ (answerTo intOrString no) (base .string) := .trans .param (.trans .body (.iteFalse rfl rfl))
@@ -74,8 +75,8 @@ theorem asked_accepted {M : Module} : ∃ U, Ok M (.term .runtime [] asked (base
     have hr : Ok M (.term .erased [test, k, r, ask] (var 2) (base .bool) .total Uses.none) := .var (p := .erased) (i := 2) (e := r) rfl rfl
     have hb : Ok M (.term .erased [test, k, r, ask] (lit (.bool b)) (base .bool) .total Uses.none) := .lit (l := .bool b)
     have back := Ok.cast (p := .erased) (B := eq (base .bool) (var 0) (var 3)) (A := base .bool) (a := var 2) (b := lit (.bool b))
-      (.refl (.eqType (l := 0) .base hr hr) .refl) (.var (p := .erased) (Γ := [test, k, r, ask]) (i := 0) (e := test) rfl rfl) (.eqType (l := 0) .base hb hr)
-    have answer := Ok.cast (B := answerTo intOrString (var 0)) (a := lit (.bool b)) (b := var 2) (.conv hx (hA _).symm (answer_type hb)) back (answer_type hr)
+      (.refl (.eqType (l := 0) .base hr hr) (.sameRuns (by types) (by types) .refl)) (.var (p := .erased) (Γ := [test, k, r, ask]) (i := 0) (e := test) rfl rfl) (by types) (by types)
+    have answer := Ok.cast (B := answerTo intOrString (var 0)) (a := lit (.bool b)) (b := var 2) (.conv hx (hA _).symm (answer_type hb)) back hr (answer_type (by types))
     have fn := Ok.up (M := M) (.var (p := .runtime) (Γ := [test, k, r, ask]) (i := 1) (e := k) rfl rfl) .subResumption (s := .type 0)
       (.tele (.telePi (l := 0) (answer_type hr) (.teleRet .base)))
     exact .app (T := pi .many (answerTo intOrString (var 2)) (ret .prog (base .int))) fn (.argsTotal (π := .many) (by decide) answer .argsDone) int
@@ -88,6 +89,6 @@ theorem asked_accepted {M : Module} : ∃ U, Ok M (.term .runtime [] asked (base
 
 theorem asked_never_wrong (n : Nat) : asked.run n ≠ .wrong := by
   obtain ⟨_, h⟩ := asked_accepted (M := {})
-  exact never_wrong (.of_none fun _ => rfl) h n
+  exact Live.never_wrong (.of_none fun _ => rfl) h n
 
-end Typekernel
+end Typekernel.Core

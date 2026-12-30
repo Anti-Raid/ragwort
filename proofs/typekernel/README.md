@@ -1,7 +1,7 @@
 # The rules of typed ragwort, in Lean
 
 This project states the kernel rules of [EXP-LAMBDA-KERNEL.md](../../docs/typed-ragwort/EXP-LAMBDA-KERNEL.md) so that Lean can check
-claims about them. If this project and the plan disagree, `Typekernel/Rules.lean` is right.
+claims about them. If this project and the plan disagree, `Typekernel/TypedEquality.lean` is right.
 
 It says nothing about the Rust code of the kernel. It uses only Lean itself, and no part of ragwort needs it to build.
 
@@ -13,7 +13,8 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 |---|---|
 | `Count` | Use counts and their laws |
 | `Syntax` | Terms, renaming and substitution |
-| `Rules` | The typing rules |
+| `Rules` | Data types, fields and `match` arms, and the first version of the typing rules |
+| `TypedEquality` | **The typing rules**, with an equality that knows types |
 | `Reduce` | Evaluation of types, and that its order does not matter |
 | `Values` | What tests see of a value, and how many arguments it takes |
 | `Real` | Which values of the machine stand for which terms, for `Any` |
@@ -48,17 +49,41 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Conversions` | What needs no rule: rebuilt structs, pairs as lists, open levels and modes |
 | `Answers` | An effect whose answer has a type that depends on the request |
 | `Limits` | Closed terms have results, and terms that assume something false need not |
+| `Relations` | The model of the rules: a type says which terms are equal, and not only which terms belong to it |
+| `Twins`, `Levels` | When two types have the same structure |
+| `RelationRules`, `RelationData`, `RelationRecursion`, `RelationSound` | Each rule respects that model |
+| `RelationDeclared` | Accepted data types are right, so nothing proves `False` |
+| `TypesSame` | Equal values make equal types |
+| `Live/` | The same for running programs, up to `Live/Declared.lean` with `Live.never_wrong` |
+| `Counts` | The use counts of the rules are those of the erased program |
+| `Check` | A tactic that checks simple types in the examples |
+| `Explained` | Which types the proof can explain |
+| `SameTerms` | `f` is `(lambda (x) (f x))`, and `p` is `(Vec2 (Vec2-x p) (Vec2-y p))` |
 | `Status` | Which theorems are proven. The build fails if this list is wrong |
+
+## Two versions of the rules
+
+The first version (`Rules.lean`) compares types by evaluation only. The second one (`TypedEquality.lean`, namespace `Typekernel.Core`) has an
+equality that knows types, and it is the one that counts. All examples, attacks, modules and the untyped language use it.
+
+The first version and its proofs are still built: `Consistent`, `Declared`, `NeverWrong`, `RunData`, `Primitives`, `Effects`, `Copying`,
+`RecursionRuns`. Some files of the second version use helper theorems from there, but none of its results depend on the first version's rules.
 
 ## What is proven
 
+The names below are in the namespace `Typekernel.Core`, except for those about evaluation.
+
+- **Equality knows types.** `f` is equal to `(lambda (x) (f x))` (`wrapped_same`), also as a test (`choose_same`) and below a binder
+  (`below_binder`). A struct without mutable fields is equal to itself built again from its fields (`vec2_same`, `pair_same`). Equal terms can
+  replace each other everywhere, also in types. Two equal closed terms of a basic type have the same result (`same_result`), so functions with
+  different results stay different (`different`).
 - Substitution behaves as expected (`subst_subst`, `inst_subst`).
 - The order in which types are evaluated does not matter (`Par.diamond`), so equal terms have a common result (`Equal.join`). Types of
   different form are never equal: `Int` is not `String` or a function type, and no `Type` is its own type.
-- **S2:** no total term proves `False` (`no_proof_of_false`), in every module whose declarations are accepted (`Module.Good`). Programs may
+- **S2:** no total term proves `False` (`no_proof_of_false`), in every module whose declarations are accepted (`Accepted`). Programs may
   occur, but the proof says nothing about what they do.
-- **S1, S3:** accepted programs never use a value against its type and never read anything erased (`never_wrong`), in the same modules. This
-  covers every rule in `Rules`: functions, `let`, `letrec`, `set!`, boxes, `if`, narrowing, subtyping, `Any` and calls of untyped values,
+- **S1, S3:** accepted programs never use a value against its type and never read anything erased (`Live.never_wrong`), in the same modules. This
+  covers every rule in `TypedEquality`: functions, `let`, `letrec`, `set!`, boxes, `if`, narrowing, subtyping, `Any` and calls of untyped values,
   `assert`, `raise`, `guard`, `call/cc`, effects with handlers, and data types with `match`, reading and writing fields, and the test `S?`.
 - Data types may be generic and may contain themselves: directly, below other types, in mutable fields and boxes, in callbacks, and in the
   result of a total function (`followed_never_wrong`). Types may refer to each other (`firstOfFolder_never_wrong`).
@@ -78,9 +103,8 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
   struct with a field `(Wrap (=> (Int) Int))` was accepted, and untyped code could call the function with a string (`leaked`). It is
   refused now (`leak_refused`).
 - Untyped code can freeze a struct, after which a typed write is an ordinary error (`writeFrozen_never_wrong`).
-- **Total functions may call themselves** (`fix_member`, `fix_real`), on parts of a value or on smaller numbers that are not below 0
-  (`parts_end`, `ints_end`). `length` works for each type of elements (`listLength_accepted`), and the test in `sum-to` is its proof
-  (`sumTo_accepted`). A call with the same argument is refused (`no_part_of_itself`).
+- **Total functions may call themselves** (`fix_member`, `Live.fix_real`), on parts of a value or on smaller numbers that are not below 0. `length` works for each type of elements (`listLength_accepted`), and the test in `sum-to` is its proof
+  (`sumTo_accepted`). A call with the same argument is refused (`not_smaller`).
 - The type of an answer may depend on the request (`asked_never_wrong`).
 - A closed total term has a result (`closed_ends`, `closed_data_ends`).
 - A struct is equal to the same struct put together again from its fields (`rebuilt_accepted`, for pairs of basic types).
@@ -89,9 +113,9 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
   programs. The kernel has no rule of their own for them.
 - Untyped code may use a `(Vector Any)`, a `(Table Any Any)` and a `(FrozenVector Int)`, but no `(Vector Int)` (`anyVector_safe`,
   `anyTable_safe`, `frozenInts_safe`, `ints_refused`). After `(list? x)`, an `Any` is a `(List Any)`, and so on (`narrowed`).
-- A `(List Int)` is a `(List Number)` in programs (`ints_wider`, `similar_widens`). A vector is not (`covariantVector_refused`).
+- A `(List Int)` is a `(List Number)` in programs (`ints_wider`, `Live.similar_widens`). A vector is not (`covariantVector_refused`).
 - An operation of the runtime on basic types, such as `string-append` or `sin`, has one rule. Its signature is trusted (`Prim.host`).
-- Untyped code may copy a struct, and the copy is right for the same types (`copyTable_real`).
+- Untyped code may copy a struct, and the copy is right for the same types (`Live.copyTable_real`).
 - A proof that `a = b` turns a value of type `P a` into one of type `P b` (the rule `cast`).
 - Total functions do not enter `Any` as total (`total_not_safe`, for functions without parameters).
 - The use counts of the rules are exactly those of the erased program (`counted_of_ok`).
@@ -108,7 +132,7 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 - `clickWidget`, which calls a callback that takes its own widget, `clickButton`, which first replaces the callback, and `ownParent`, whose
   mutable field holds the value itself, never go wrong. Neither does `clickAgain`, whose callback calls itself forever through the mutable
   field.
-- `Module.Good` refuses a type that takes itself in a total function (`bad_refused`), also inside of another type (`hidden_refused`) or
+- `Accepted` refuses a type that takes itself in a total function (`bad_refused`), also inside of another type (`hidden_refused`) or
   through another type of its group (`group_refused`), a parameter that wrongly claims to be used positively (`pred_not_positive`), a type for
   `Any` with a mutable field that is not an `Any` (`open_refused`), and a type that mentions a field which contains the type itself
   (`chain_refused`). Lean refuses the last one too.
@@ -124,8 +148,8 @@ rely on it**. Not stated here at all:
 - That the native vectors, tables, lists and calls of the runtime behave like the definitions here. Tests have to compare them.
 - That an operation of the runtime gives a result of the type in its signature.
 
-A value of a recursive type is built by finitely many constructors, and that is part of its meaning (`Within`). `Parts`
-uses it to show that recursion ends.
+A value of a recursive type is built by finitely many constructors, and that is part of its meaning (`Within`). The number of constructors
+inside of each other gets smaller with each call, so recursion ends.
 
 Untyped code must not get the type of a `struct:`: with `make-typed-table` it could build a value with wrong fields. `forged` in `Examples`
 shows what happens then. This is a condition on the runtime (Gate A in the plan), and so is that Rust does no more with values than `Code`
@@ -136,7 +160,7 @@ In the proofs, a box is the term `address n`, so `eq?` on boxes can be total. Th
 
 ## Rules of stage 1 that are missing here
 
-- Equality of `f` and `λx. (f x)`. The simple rule breaks `Par.diamond`, since a test of a function sees the difference (`eta_differs`).
+- Struct equality by fields for structs with mutable fields. Two such structs can be different objects, so it would be wrong.
 - `(Pair a (List a))` as a `(List a)` without a conversion. `pairToList` converts it.
 - Recursion on the result of a function that is a field, as in `(Node [next (=> (Bool) Choice)])`.
 - `such` takes a test. A condition that is any statement comes with stage 3.
@@ -153,7 +177,7 @@ The step that compares the erased program with the source has to know both.
 
 ## Changing a rule
 
-1. Change `Rules`, and `Run` if programs behave differently.
+1. Change `TypedEquality`, and `Run` if programs behave differently.
 2. Repair the proofs that fail. If one cannot be repaired, the rule or the claim is wrong.
 3. Add the attack that made the change necessary to `Attacks`.
 4. Update the plan, then the Rust kernel.

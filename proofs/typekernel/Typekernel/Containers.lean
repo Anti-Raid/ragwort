@@ -1,3 +1,4 @@
+import Typekernel.Check
 import Typekernel.Examples
 
 /-!
@@ -9,7 +10,7 @@ Lists, pairs and vectors are ordinary declarations, not part of the kernel. The 
 * `exact`: untyped code may use a `(Vector Any)`, but no `(Vector Int)`, since it could write a string into it.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -82,7 +83,7 @@ theorem builtinList_good {M : Module} (h : M.data 0 = some BuiltinList) : Builti
       (.recursive (by decide) (.group (E := BuiltinList) (by simp [Module.group, h, BuiltinList, ListData]) (fun _ => rfl) (.nested rfl (.var rfl) (fun _ h => no h) (.done (Nat.le_refl 0))))
         (.done rfl))))⟩
 
-theorem containers_good : containers.Good := by
+theorem containers_good : Accepted containers := by
   have no {P : Prop} : false = true → P := fun h => by cases h
   intro d D h
   match d with
@@ -127,7 +128,7 @@ theorem containers_good : containers.Good := by
     have entries {Γ : Ctx} (hk : Γ[1]? = some (.plain .erased type0)) (hv : Γ[0]? = some (.plain .erased type0)) :
         Ok (containers.before 4) (.term .erased Γ (listOf (pairOf (var 1) (var 0))) type0 .total Uses.none) :=
       .app (.data (d := 0) (D := BuiltinList) rfl) (.argsErased (.app (.data (d := 1) (D := BuiltinPair) rfl)
-        (.argsErased (param 1 hk) (.argsErased (param 0 hv) .argsDone)) .runsTotal) .argsDone) .runsTotal
+        (.argsErased (param 1 hk) (.argsErased (param 0 hv) .argsDone)) (.runsTotal (by types))) .argsDone) (.runsTotal (by types))
     have isAny {Γ : Ctx} {i : Nat} (h : Γ[i]? = some (.param type0 true)) : Equal Γ (var i) (base .any) := .known (v := base .any) h rfl
     refine .field (.tele (.teleRet (entries rfl rfl))) (Nat.le_refl 0) (fun _ => .safeRet (.safeData (D := BuiltinList) rfl rfl
       (.safeArgsArg (.safeData (D := BuiltinPair) rfl rfl (.safeArgsArg (.safeEqual (isAny rfl) .safeBase) (fun h => no h)
@@ -170,14 +171,14 @@ theorem frozenInts_safe {Γ : Ctx} : Ok containers (.anySafe Γ (frozenOf (base 
 
 theorem listType {Γ : Ctx} {A : Term} (hA : Ok containers (.term .erased Γ A type0 .total Uses.none)) :
     Ok containers (.term .erased Γ (listOf A) type0 .total Uses.none) :=
-  .app (.data (M := containers) (d := 0) (D := BuiltinList) rfl) (.argsErased hA .argsDone) .runsTotal
+  .app (.data (M := containers) (d := 0) (D := BuiltinList) rfl) (.argsErased hA .argsDone) (.runsTotal (by types))
 
 /-- A `(List Int)` is a `(List Number)`. -/
 theorem ints_wider {Γ : Ctx} : Ok containers (.wide Γ (listOf (base .int)) (listOf (base .number))) :=
   .wideData (D := BuiltinList) rfl rfl (.wideArgsWide rfl (.wideSub (.subBase rfl)) .wideArgsDone)
 
 /-- A vector that claims to be `covariant` is refused. As a `(Vector Number)`, a `(Vector Int)` would get floats. -/
-theorem covariantVector_refused : ¬ Module.Good
+theorem covariantVector_refused : ¬ Accepted
     { data := fun | 0 => some { BuiltinList with group := 0 } | 2 => some { Vector with covariant := [true] } | _ => none } := by
   intro h
   have made := (h 2 _ rfl).2.1 rfl _ (.head _)
@@ -206,14 +207,14 @@ def widened : Term := up (listOf (base .any)) (consOf (base .int) (int 7) (nil (
 
 theorem widened_accepted : ∃ U, Ok containers (.term .runtime [] widened (listOf (base .any)) .prog U) := by
   have none := Ok.app (M := containers) (p := .runtime) (Γ := []) (B := listOf (base .int)) (.ctor (d := 0) (c := 0) (D := BuiltinList) rfl rfl)
-    (.argsErased .base .argsDone) .runsTotal
+    (.argsErased .base .argsDone) (.runsTotal (by types))
   have one := Ok.app (M := containers) (p := .runtime) (Γ := []) (B := listOf (base .int)) (.ctor (d := 0) (c := 1) (D := BuiltinList) rfl rfl)
-    (.argsErased .base (.argsTotal (π := .many) (by decide) (.lit (l := .int 7)) (.argsTotal (π := .many) (by decide) none .argsDone))) .runsTotal
+    (.argsErased .base (.argsTotal (π := .many) (by decide) (.lit (l := .int 7)) (.argsTotal (π := .many) (by decide) none .argsDone))) (.runsTotal (by types))
   exact ⟨_, .widen one (.wideData (D := BuiltinList) rfl rfl (.wideArgsWide rfl (.wideSub (.subAny .base .safeBase)) .wideArgsDone)) (listType .base)⟩
 
 theorem widened_never_wrong (n : Nat) : widened.run n ≠ .wrong := by
   obtain ⟨_, h⟩ := widened_accepted
-  exact never_wrong containers_good h n
+  exact Live.never_wrong containers_good h n
 
 /-! ## Tests on an `Any` -/
 
@@ -264,13 +265,13 @@ theorem makeTable_accepted : ∃ U, Ok containers (.term .runtime [] makeTable m
     .var (p := .erased) h rfl
   have pair {Γ : Ctx} (k v : Nat) (hk : Γ[k]? = some type) (hv : Γ[v]? = some type) :
       Ok containers (.term .erased Γ (pairOf (var k) (var v)) type0 .total Uses.none) :=
-    .app (.data (d := 1) (D := BuiltinPair) rfl) (.argsErased (param k hk) (.argsErased (param v hv) .argsDone)) .runsTotal
+    .app (.data (d := 1) (D := BuiltinPair) rfl) (.argsErased (param k hk) (.argsErased (param v hv) .argsDone)) (.runsTotal (by types))
   have entries {Γ : Ctx} (k v : Nat) (hk : Γ[k]? = some type) (hv : Γ[v]? = some type) :
       Ok containers (.term .erased Γ (entriesOf k v) type0 .total Uses.none) := listType (pair k v hk hv)
   have void {Γ : Ctx} : Ok containers (.runs Γ (base .void) .prog) := .runsProg (l := 0) .base
   have empty {Γ : Ctx} (k v : Nat) (hk : Γ[k]? = some type) (hv : Γ[v]? = some type) :=
     Ok.app (M := containers) (p := .runtime) (Γ := Γ) (B := entriesOf k v) (.ctor (d := 0) (c := 0) (D := BuiltinList) rfl rfl)
-      (.argsErased (pair k v hk hv) .argsDone) .runsTotal
+      (.argsErased (pair k v hk hv) .argsDone) (.runsTotal (entries k v hk hv))
   have made := Ok.app (M := containers) (p := .runtime) (Γ := [type, type]) (T := Prim.ty .box) (B := boxOf (entriesOf 1 0)) (δ := .total) .prim
     (.argsErased (entries 1 0 rfl rfl) (.argsTotal (π := .many) (by decide) (empty 1 0 rfl rfl) .argsDone))
     (.runsProg (l := 0) (.boxOf (entries 1 0 rfl rfl)))
@@ -283,7 +284,7 @@ theorem makeTable_accepted : ∃ U, Ok containers (.term .runtime [] makeTable m
   have entry := Ok.app (M := containers) (p := .runtime) (Γ := [key, key, shared, type, type]) (B := pairOf (var 4) (var 3))
     (.ctor (d := 1) (c := 0) (D := BuiltinPair) rfl rfl) (.argsErased (param 4 rfl) (.argsErased (param 3 rfl)
       (.argsTotal (π := .many) (by decide) (.var (i := 1) (e := key) rfl rfl)
-        (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := key) rfl rfl) .argsDone)))) .runsTotal
+        (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := key) rfl rfl) .argsDone)))) (.runsTotal (by types))
   have longer := Ok.app (M := containers) (p := .runtime) (Γ := [key, key, shared, type, type]) (B := entriesOf 4 3) (δ := .total)
     (.ctor (d := 0) (c := 1) (D := BuiltinList) rfl rfl) (.argsErased (pair 4 3 rfl rfl) (.argsTotal (π := .many) (by decide) entry
       (.argsProg (π := .many) (T := ret .total (entriesOf 4 3)) (by decide) old .argsDone))) (.runsProg (l := 0) (entries 4 3 rfl rfl))
@@ -299,11 +300,11 @@ theorem makeTable_accepted : ∃ U, Ok containers (.term .runtime [] makeTable m
   have clear := Ok.lam (T := ret .prog (base .void)) (.teleRet (l := 0) .base) (.lamsBody clear rfl)
   have table {Γ : Ctx} (k v : Nat) (hk : Γ[k]? = some type) (hv : Γ[v]? = some type) :
       Ok containers (.term .erased Γ (tableOf (var k) (var v)) type0 .total Uses.none) :=
-    .app (.data (d := 4) (D := Table) rfl) (.argsErased (param k hk) (.argsErased (param v hv) .argsDone)) .runsTotal
+    .app (.data (d := 4) (D := Table) rfl) (.argsErased (param k hk) (.argsErased (param v hv) .argsDone)) (.runsTotal (by types))
   have result := Ok.app (M := containers) (p := .runtime) (Γ := [shared, type, type]) (B := tableOf (var 2) (var 1))
     (.ctor (d := 4) (c := 0) (D := Table) rfl rfl) (.argsErased (param 2 rfl) (.argsErased (param 1 rfl)
       (.argsTotal (π := .many) (by decide) readAll (.argsTotal (π := .many) (by decide) insert (.argsTotal (π := .many) (by decide) clear .argsDone)))))
-    .runsTotal
+    (.runsTotal (by types))
   have all := Ok.letProg (π := .many) (l := 0) (B := tableOf (var 1) (var 0)) (by decide) (.boxOf (entries 1 0 rfl rfl)) made result rfl
     (.runsProg (l := 0) (table 1 0 rfl rfl))
   exact ⟨_, .lam (.telePi .sort (.telePi .sort (.teleRet (table 1 0 rfl rfl)))) (.lamsLam (.lamsLam (.lamsBody all rfl) rfl) rfl)⟩
@@ -320,4 +321,4 @@ def useTable : Term :=
 
 #guard useTable.shown = .value (.int 8)
 
-end Typekernel
+end Typekernel.Core

@@ -1,3 +1,4 @@
+import Typekernel.Check
 import Typekernel.Containers
 
 /-!
@@ -9,7 +10,7 @@ import Typekernel.Containers
 * A definition that works at each level, or for each mode, is checked once for each one that is used.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -36,30 +37,30 @@ theorem rebuilt_accepted : Ok containers (.term .erased [] (rebuiltProof a b) (p
   let y : Entry := ⟨.many, base b, none, false, false⟩
   let same : Entry := ⟨.erased, eq (basePair a b) (var 2) (makePair a b (var 1) (var 0)), none, false, false⟩
   have type {Γ : Ctx} : Ok containers (.term .erased Γ (basePair a b) type0 .total Uses.none) :=
-    .app (.data (M := containers) (d := 1) (D := BuiltinPair) rfl) (.argsErased .base (.argsErased .base .argsDone)) .runsTotal
+    .app (.data (M := containers) (d := 1) (D := BuiltinPair) rfl) (.argsErased .base (.argsErased .base .argsDone)) (.runsTotal (by types))
   have made {Γ : Ctx} {x y : Term} (hx : Ok containers (.term .erased Γ x (base a) .total Uses.none))
       (hy : Ok containers (.term .erased Γ y (base b) .total Uses.none)) : Ok containers (.term .erased Γ (makePair a b x y) (basePair a b) .total Uses.none) :=
     .app (.ctor (M := containers) (d := 1) (c := 0) (D := BuiltinPair) rfl rfl) (.argsErased .base (.argsErased .base
-      (.argsTotal (π := .many) (by decide) hx (.argsTotal (π := .many) (by decide) hy .argsDone)))) .runsTotal
+      (.argsTotal (π := .many) (by decide) hx (.argsTotal (π := .many) (by decide) hy .argsDone)))) (.runsTotal (by types))
   have statement {Γ : Ctx} {z : Term} (hz : Ok containers (.term .erased Γ z (basePair a b) .total Uses.none)) :
       Ok containers (.term .erased Γ (rebuilt a b z) (sort (.prop 0)) .total Uses.none) :=
-    .eqType type hz (made (.field (D := BuiltinPair) (i := 2) rfl rfl hz rfl .here (fun h => by cases h) rfl)
-      (.field (D := BuiltinPair) (i := 3) rfl rfl hz rfl (.later .here) (fun h => by cases h) rfl))
+    .eqType type hz (made (.field (D := BuiltinPair) (i := 2) rfl rfl hz rfl .here (fun h => by cases h) rfl (by types))
+      (.field (D := BuiltinPair) (i := 3) rfl rfl hz rfl (.later .here) (fun h => by cases h) rfl (by types)))
   let Γ : Ctx := [same, y, x, s]
   have hs : Ok containers (.term .erased Γ (var 3) (basePair a b) .total Uses.none) := .var (p := .erased) (i := 3) (e := s) rfl rfl
   have hm : Ok containers (.term .erased Γ (makePair a b (var 2) (var 1)) (basePair a b) .total Uses.none) :=
     made (.var (p := .erased) (i := 2) (e := x) rfl rfl) (.var (p := .erased) (i := 1) (e := y) rfl rfl)
   have back := Ok.cast (p := .erased) (B := eq (basePair a b) (var 0) (var 4)) (A := basePair a b) (a := var 3) (b := makePair a b (var 2) (var 1))
-    (.refl (.eqType (l := 0) type hs hs) .refl) (.var (p := .erased) (Γ := Γ) (i := 0) (e := same) rfl rfl) (.eqType (l := 0) type hm hs)
+    (.refl (.eqType (l := 0) type hs hs) (.sameRuns (by types) (by types) .refl)) (.var (p := .erased) (Γ := Γ) (i := 0) (e := same) rfl rfl) (by types) (by types)
   have fields : Equal Γ (makePair a b (var 2) (var 1))
       (makePair a b (field 2 (makePair a b (var 2) (var 1))) (field 3 (makePair a b (var 2) (var 1)))) :=
     .node .refl (.node .refl (.node .refl (.node (.symm (.field rfl rfl)) (.node (.symm (.field rfl rfl)) .refl))))
-  have result := Ok.cast (p := .erased) (B := rebuilt a b (var 0)) (.refl (statement hm) fields) back (statement hs)
+  have result := Ok.cast (p := .erased) (B := rebuilt a b (var 0)) (.refl (statement hm) (.sameRuns (by types) (by types) fields)) back hs (statement (.var (p := .erased) (i := 0) (e := ⟨.many, basePair a b, none, false, false⟩) rfl rfl))
   have arm := Ok.lamsLam (Ok.lamsLam (Ok.lamsLam (Ok.lamsBody (ε := .total) result rfl) rfl) (π := .many) rfl) (π := .many) rfl
-  have arms := Ok.casesCase (d := 1) (params := arg .erased (base a) (arg .erased (base b) done)) (v := some (var 0)) (c := 0)
-    (C := BuiltinPair.ctors[0]) (B := rebuilt a b (var 0)) rfl arm .casesDone
+  have arms := Ok.casesCase (d := 1) (ps := arg .erased (base a) (arg .erased (base b) done)) (v := some (var 0)) (c := 0)
+    (C := BuiltinPair.ctors[0]) (B := rebuilt a b (var 0)) rfl (by types) arm .casesDone
   have pair : Ok containers (.term .erased [s] (var 0) (basePair a b) .total Uses.none) := .var (p := .erased) (i := 0) (e := s) rfl rfl
-  have use := Ok.matchTotal (D := BuiltinPair) rfl rfl pair arms (statement pair) .runsTotal
+  have use := Ok.matchTotal (D := BuiltinPair) rfl rfl pair arms (statement pair) (.runsTotal (by types))
   exact .lam (.telePi type (.teleAll (statement pair))) (.lamsLam (.lamsProof use) rfl)
 end
 
@@ -76,12 +77,12 @@ theorem pairToList_accepted : ∃ U, Ok containers (.term .runtime [] pairToList
   let p : Entry := ⟨.many, pairOf (var 0) (listOf (var 0)), none, false, false⟩
   have param {Γ : Ctx} (i : Nat) (h : Γ[i]? = some a) : Ok containers (.term .erased Γ (var i) type0 .total Uses.none) := .var (p := .erased) h rfl
   have pair := Ok.var (M := containers) (p := .runtime) (Γ := [p, a]) (i := 0) (e := p) rfl rfl
-  have first := Ok.field (D := BuiltinPair) (i := 2) (A := var 1) rfl rfl pair rfl .here (fun h => by cases h) rfl
-  have rest := Ok.field (D := BuiltinPair) (i := 3) (A := listOf (var 1)) rfl rfl pair rfl (.later .here) (fun h => by cases h) rfl
+  have first := Ok.field (D := BuiltinPair) (i := 2) (A := var 1) rfl rfl pair rfl .here (fun h => by cases h) rfl (by types)
+  have rest := Ok.field (D := BuiltinPair) (i := 3) (A := listOf (var 1)) rfl rfl pair rfl (.later .here) (fun h => by cases h) rfl (by types)
   have made := Ok.app (M := containers) (p := .runtime) (Γ := [p, a]) (B := listOf (var 1)) (.ctor (d := 0) (c := 1) (D := BuiltinList) rfl rfl)
-    (.argsErased (param 1 rfl) (.argsTotal (π := .many) (by decide) first (.argsTotal (π := .many) (by decide) rest .argsDone))) .runsTotal
+    (.argsErased (param 1 rfl) (.argsTotal (π := .many) (by decide) first (.argsTotal (π := .many) (by decide) rest .argsDone))) (.runsTotal (by types))
   have pairType : Ok containers (.term .erased [a] (pairOf (var 0) (listOf (var 0))) type0 .total Uses.none) :=
-    .app (.data (M := containers) (d := 1) (D := BuiltinPair) rfl) (.argsErased (param 0 rfl) (.argsErased (listType (param 0 rfl)) .argsDone)) .runsTotal
+    .app (.data (M := containers) (d := 1) (D := BuiltinPair) rfl) (.argsErased (param 0 rfl) (.argsErased (listType (param 0 rfl)) .argsDone)) (.runsTotal (by types))
   exact ⟨_, .lam (.telePi .sort (.telePi (l := 0) pairType (.teleRet (l := 0) (listType (param 1 rfl))))) (.lamsLam (.lamsLam (.lamsBody made rfl) rfl) rfl)⟩
 
 /-! ## Each level and each mode -/
@@ -103,9 +104,9 @@ theorem call_each_mode {M : Module} (ε : Mode) : ∃ U, Ok M (.term .runtime []
   let x : Entry := ⟨.many, base .int, none, false, false⟩
   have join : Mode.total.join ε = ε := by cases ε <;> rfl
   have call := Ok.app (M := M) (p := .runtime) (Γ := [x, f]) (δ := .total) (ε := ε) (B := base .int) (.var (i := 1) (e := f) rfl rfl)
-    (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := x) rfl rfl) .argsDone) (by cases ε <;> first | exact .runsTotal | exact .runsProg (l := 0) .base)
+    (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := x) rfl rfl) .argsDone) (by cases ε <;> first | exact .runsTotal .base | exact .runsProg (l := 0) .base)
   rw [join] at call
   exact ⟨_, .lam (.telePi (l := 0) (.tele (.telePi (l := 0) .base (.teleRet (l := 0) .base))) (.telePi (l := 0) .base (.teleRet (l := 0) .base)))
     (.lamsLam (.lamsLam (.lamsBody call (by cases ε <;> rfl)) rfl) rfl)⟩
 
-end Typekernel
+end Typekernel.Core

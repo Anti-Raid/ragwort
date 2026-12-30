@@ -1,3 +1,4 @@
+import Typekernel.Check
 import Typekernel.Examples
 
 /-!
@@ -8,7 +9,7 @@ typed function, and it runs at one more place. So it needs no rule. Here are the
 value and with an error. A handler that ends the body calls the thunks from a list.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -65,4 +66,4 @@ def cleaned (work : Term) : Term :=
 #guard (cleaned (int 5)).shown = .value (.int 1)
 #guard (cleaned (node (.app .prog) (prim .raise) (arg .many (int 5) done))).shown = .value (.int 1)
 
-end Typekernel
+end Typekernel.Core

@@ -1,4 +1,5 @@
-import Typekernel.NeverWrong
+import Typekernel.Counts
+import Typekernel.Live.Declared
 
 /-!
 # Definitions
@@ -12,7 +13,7 @@ A definition is a variable here. The kernel gives it a name instead. The declara
 of types have to be unfolded in it first.
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
@@ -89,42 +90,41 @@ theorem ItemsOk.program {Γ Δ : Ctx} {items : List Item} (h : ItemsOk M Γ item
 
 /-- **S1 and S3 for modules.** A module whose definitions and main program are accepted never uses a value against its type, and never
 reads anything erased. -/
-theorem never_wrong_module (hM : M.Good) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ) {main : Term} {b : Base} {ε : Mode}
+theorem never_wrong_module (hM : Accepted M) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ) {main : Term} {b : Base} {ε : Mode}
     {U : Uses} (hm : Ok M (.term .runtime Δ main (base b) ε U)) (hU : Runnable Δ U) (n : Nat) :
     (program items main).run n ≠ .wrong := by
   obtain ⟨_, _, h, _⟩ := h.program hm hU
-  exact never_wrong hM h n
+  exact Live.never_wrong hM h n
 
 /-- **S2 for modules.** The definitions of an accepted module do not help to prove `False`. This is about modules in which no definition
 has to run first: after `(define: x Never (raise 1))` there is a proof, but nothing after that definition ever runs. -/
-theorem no_proof_of_false_module (hM : M.Good) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ)
+theorem no_proof_of_false_module (hM : Accepted M) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ)
     (total : ∀ A t, .run A t ∉ items) (t : Term) (U : Uses) : ¬ Ok M (.term .erased Δ t (atom .false) .total U) := by
   let _ : Decls := ⟨M.data⟩
-  have facts : M.Facts := facts_of_good hM (fun _ _ h => h) hM.wide
-  have values {Γ Δ : Ctx} {items : List Item} (h : ItemsOk M Γ items Δ) (total : ∀ A t, .run A t ∉ items) {σ : Nat → Term} (f : Fits Γ σ) :
-      ∃ τ, Fits Δ τ := by
+  have facts : Facts M := facts_of_accepted hM fun _ _ h => h
+  have values {Γ Δ : Ctx} {items : List Item} (h : ItemsOk M Γ items Δ) (total : ∀ A t, .run A t ∉ items) {σ : Nat → Term} (f : Live.Fits Γ σ) :
+      ∃ τ, Live.Fits Δ τ := by
     induction h generalizing σ with
     | nil => exact ⟨σ, f⟩
     | cons hi _ _ ih =>
       have ih {τ : Nat → Term} := ih (σ := τ) fun A t h => total A t (.tail _ h)
       cases hi with
-      | known _ ht | erased _ ht =>
-        obtain ⟨P, hP, ht⟩ := sound facts ht rfl σ f
-        exact ih (f.cons ⟨P, hP, fun _ => ht⟩ (fun _ h => by cases h; exact .refl _) rfl)
+      | known hA ht | erased hA ht =>
+        obtain ⟨P, hP⟩ := Live.typed facts ht f
+        exact ih (f.cons hP (Live.same_sort facts hA f) (fun _ => Live.member facts ht f hP) (fun _ h => by cases h; exact .refl _) rfl)
       | run => exact absurd (.head _) (total _ _)
       | declare hA =>
-        obtain ⟨P, hP⟩ := (SemType.of (sound facts hA rfl σ f)).means
-        exact ih (f.cons (a := hole) ⟨P, hP, fun h => by cases h⟩ (fun _ h => by cases h) rfl)
+        have same := Live.same_sort facts hA f
+        obtain ⟨P, hP⟩ := same.shown
+        exact ih (f.cons (a := hole) hP same (fun h => by cases h) (fun _ h => by cases h) rfl)
   intro proof
   obtain ⟨σ, f⟩ := values h total (.nil var)
-  obtain ⟨P, hP, ht⟩ := sound facts proof rfl σ f
-  rw [hP.unique ⟨0, .falsum⟩] at ht
-  exact ht
+  exact Live.no_absurd facts proof f
 
 /-- No definition proves `False`, whatever it mentions, itself included. -/
-theorem no_circular_proof (hM : M.Good) {t : Term} {items : List Item} {Δ : Ctx} : ¬ ItemsOk M [] (.erased (atom .false) t :: items) Δ := by
+theorem no_circular_proof (hM : Accepted M) {t : Term} {items : List Item} {Δ : Ctx} : ¬ ItemsOk M [] (.erased (atom .false) t :: items) Δ := by
   intro h
   cases h with
-  | cons hi => cases hi with | erased _ ht => exact no_proof_of_false hM _ _ ht
+  | cons hi => cases hi with | erased _ ht => exact no_proof_of_false hM ht
 
-end Typekernel
+end Typekernel.Core

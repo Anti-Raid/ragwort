@@ -120,12 +120,12 @@ There are no user axioms. A program that cannot prove something uses `assert-typ
 
 A total function may call itself, if each such call proves that something gets smaller. There is one rule for this (`fix` in section 4.5), with two orders:
 
-1. **Parts.** The function names a value of a data type, and each call gets a part of it. A `match` gives the proof: in the arm for `(Cons first rest)`, `rest` is a part of the list. Parts of parts count as well.
+1. **Parts.** The function names a value, and each call gets one that has fewer constructors inside of each other. A `match` gives the proof: in the arm for `(Cons first rest)`, `rest` is a part of the list. Reading an immutable field gives one too. Parts of parts count as well.
 2. **Numbers.** The function names an `Int`, and each call has a smaller one that is not below 0. An ordinary `if` with the two comparisons gives the proof.
 
 What gets smaller may be any total term over the arguments, such as `(length xs)`. So the arguments may come in any order, and functions with several arguments need nothing new. The elaborator finds the proofs in the common cases, and the kernel only checks them. The same rule gives proofs by induction, since a "for all" statement is a function too.
 
-Not a part: something of type `Any` inside of a value, since its type does not say how it was built, and the result of calling a function that is a field.
+Not a part: what is inside of an `Any`, since its type does not say how it was built, and the result of calling a function that is a field.
 
 **There is no other recursion in total code.** Reading a variable of a `letrec`, or a module variable that is defined later, is `prog`. Otherwise a function could call itself through that variable and still count as total.
 
@@ -292,13 +292,15 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
 
 ```text
 (Fix) [2]       T = Π(π̄ x̄ : Ā) →total B, or a "for all" statement
-                Γ, x̄ ⊢total m : a data type D p̄, or Int
+                Γ, x̄ ⊢total m : any type M, or Int for the second order
                 F : Π(π̄ x̄ : Ā) (self :ω S) →total B,   where  S = Π(π̄ ȳ : Ā) (q :0 m[ȳ/x̄] smaller than m) →total B[ȳ/x̄]
                 ⇒  Γ ⊢total fix F : T        with ω times the uses of F
-                smaller than, for data:  (part y x) : Prop 0
+                smaller than, for data:  (part y x) : Prop 0, which also names the types of y and x
                 smaller than, for Int:   ((and (<= 0 y) (< y x)) = #t)
-(Part) [2]      q :0 (x = C p̄ ā), D has no mutable fields, the type of field i is a data type, or E? for one
+(Part) [2]      q :0 (x = C p̄ ā), D has no mutable fields
                 ⇒  partOf q i : (part aᵢ x)
+(Part-F) [2]    v : a struct S without a mutable field k         ⇒  partOf-field v k : (part v.k v)
+(Part-N) [2]    a proof that y is a part of x : A holds for x : A? as well
 (Part-T) [2]    q :0 (part z y), r :0 (part y x)   ⇒  partOf-trans q r : (part z x)
 
 (Rec) [1]       Γ, f̄ : Ā (Late) ⊢ λs or other terms t̄ : Ā     ⇒  letrec, named `let`, and modules
@@ -346,7 +348,6 @@ Everything here has mode `prog`.
 (ι) [1]         match (C p̄ ā) {…}  ≡  the arm of C with ā,  (C ā).k ≡ aₖ,
                 if v t u ≡ t or u  for any value v: a literal, or a function
 (fix) [2]       (fix F) ā  ≡  F ā (fix F)          the kernel does this only if m[ā/x̄] evaluates to a constructor or a number
-                there is no rule for  f ≡ λtotal x̄. (f x̄),  see below
 (up) [1]        up B t  ≡  t,   down B x p̄ ≡ x,   value (pack t p) ≡ t
 (transp) [2]    transport M p t  ≡  t
 (proof) [1]     proof p ≡ proof q           kernel programs mark proofs, and all marked proofs are equal
@@ -357,10 +358,32 @@ Everything here has mode `prog`.
 
 **Calls and `let`s are marked as total or not, and only total ones are evaluated.** An effect is therefore never dropped or repeated. Evaluation does go into the bodies of `prog` functions. An earlier version of this plan forbade that, but then one type could evaluate to two results that never meet. In Lean it is proven that this cannot happen now.
 
-**Two rules of other systems are missing on purpose.**
+**Equality has a type.** The relation above compares terms by evaluation only, so `f` and `(lambda (x) (f x))` are different in it, and no rule can
+change that: `(if (lambda (x) (f x)) t u)` evaluates to `t`, while `(if f t u)` does not evaluate for an unknown `f` (`eta_differs` in Lean). The
+kernel therefore uses `Γ ⊢ a ≡ b : A`, which says that `a` and `b` are equal at the type `A`:
 
-- `f` and `(lambda (x) (f x))` are different terms. With a rule that makes them equal, the order of evaluation would matter: `(if (lambda (x) (f x)) t u)` evaluates to `t`, while `(if f t u)` does not evaluate for an unknown `f` (`eta_differs` in Lean).
-- A struct and the same struct put together again from its fields are different terms, but it is a theorem that they are equal, for each struct without mutable fields. A proof with `match` shows it (`rebuilt_accepted`), and `transport` uses it.
+```text
+(Same-β) [1]    a, b : A total, a ≡ b by the cases above        ⇒  a ≡ b : A
+(Same-η) [1]    f : Π(π̄ x̄ : Ā) →ε B                             ⇒  f ≡ λε x̄. (f x̄) : Π(π̄ x̄ : Ā) →ε B
+(Same-Π) [1]    f x̄ ≡ g x̄ : B for new variables x̄, both total   ⇒  f ≡ g : Π(π̄ x̄ : Ā) →total B
+(Same-S) [1]    S is a struct without mutable fields, a.k ≡ b.k : Fₖ for each field k     ⇒  a ≡ b : S
+                so p ≡ (Vec2 p.x p.y)
+(Same-P) [1]    p, q : P and P is a statement                   ⇒  p ≡ q : P
+(Same-In) [1]   a ≡ b : A     Γ, x : A ⊢ t : B total            ⇒  t[a/x] ≡ t[b/x] : B[a/x]
+                it is symmetric and transitive, and A may be replaced by an equal type
+(Conv) [1]      Γ ⊢ε t : A ▹ U     A ≡ B : a sort               ⇒  Γ ⊢ε t : B ▹ U
+```
+
+The kernel compares by type: at a function type it adds new variables, and at a struct type it goes field by field. Identical terms are equal at
+once. All of this is proven in Lean for every rule there, with S1 to S3 (`TypedEquality.lean`). A struct with mutable fields does not get
+(Same-S), since two such structs with equal fields can be different objects.
+
+The proof needs some checks that evaluation alone did not need:
+
+- In `transport`, `M` must be a type for each `x`, and not only for the two ends of the proof.
+- The result type of a total call and of a field, the type of each `match` arm, and both types in a `part` statement are checked to be types.
+- In a function subtype, the parameter type of the wider function is checked. It is a part of a type that was checked already, so an
+  implementation gets this for free.
 
 ### 4.8 When a value fits a wider or narrower type
 
@@ -614,6 +637,7 @@ A proof of everything is a research project. S2 has to come before S1, because n
 8. Untyped code. **Proven on 2026-12-30** for S1 and S3, see section 5, with `table-copy`. Not covered: that Rust and the runtime behave as section 10 says.
 9. Containers, forms of functions, single variants, `#:symbols` enums, wider lists and signatures of basic operations. **Proven on 2026-12-30** for S1 to S3. Most of them are definitions, see section 5a.
 10. Recursion in total code, and effects whose answer has a type that depends on the request. **Proven on 2026-12-31** for S1 to S3.
+11. Typed equality (section 4.7), with types as relations between terms instead of sets of terms. **Proven on 2026-12-31** for S1 to S3 and all rules above, also for whole modules and untyped code. All examples and attacks of the Lean project use these rules now. The first version of the rules and its proofs are still there, and nothing new depends on that version's results.
 
 **What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `(S? x)` gives the type with all parameters `Any`, if each one is covariant or exact. No test can tell what the parameters were.
 
@@ -654,8 +678,8 @@ Each row becomes a hostile test before the rule it belongs to is written.
 | Attack | What stops it |
 |---|---|
 | Erased proof that loops: `(total: (lie) -> (= Int String) (lie))` | Each call of itself needs a proof that something gets smaller, and erased positions accept total terms only |
-| Total function that calls itself with the argument it got | Nothing is a part of itself (`no_part_of_itself`) |
-| Total function that calls itself with something of type `Any` from inside of its argument | Only fields whose type is a data type count as parts |
+| Total function that calls itself with the argument it got | Nothing is smaller than itself (`not_smaller`) |
+| Total function that calls itself with something from inside of an `Any` | A field of type `Any` is smaller than its value, but in types it has nothing inside, so no call can go on from there |
 | Function that hands out its own view of itself, which takes one more argument | The argument is a proof that only a smaller call has. At run time, a wrong number of arguments is an ordinary error |
 | Handler that answers a request with the type for another request | The type of the answer mentions the request, and only a test of the request changes it |
 | `Type : Type` | Universe levels |
@@ -735,6 +759,6 @@ Nothing yet. If the stages are built:
 Decided: total functions are written `total:` and `=>` (2026-12-30).
 
 1. **Kernel for library code:** check libraries once when ragwort is built, and trust the stored result at load?
-2. **`f` and `(lambda (x) (f x))`** are different terms, see section 4.7. A comparison that knows the types could treat them as equal, and is a larger change.
-3. **Equality of functions** that agree on all arguments: useful in proofs, and one more thing to prove sound. Stage 4 decides.
+2. **More rules for equality**, such as for the variants of an enum: typed equality makes them possible, and each one needs a proof first.
+3. **Equality of functions** that agree on all arguments: the kernel sees it when it can compare the two calls by itself. When it needs a proof by the programmer, a new rule is necessary. Stage 4 decides.
 4. **Order of proofs and code:** does stage 2 wait for the proof of stage 1?

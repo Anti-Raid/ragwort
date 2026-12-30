@@ -10,29 +10,31 @@ kernel needs its limit.
 The usual rule that `f` is the same as `(lambda (x) (f x))` cannot be added either, since a test of a function sees the difference (`eta_differs`).
 -/
 
-namespace Typekernel
+namespace Typekernel.Core
 
 open Term
 
 /-! ## Closed terms -/
 
 /-- **A closed total term of a basic type evaluates to a literal of that type.** -/
-theorem closed_ends {M : Module} (hM : M.Good) {b : Base} (hb : b ≠ .any) {p : Place} {t : Term} {U : Uses} (h : Ok M (.term p [] t (base b) .total U)) :
+theorem closed_ends {M : Module} (hM : Accepted M) {b : Base} (hb : b ≠ .any) {p : Place} {t : Term} {U : Uses} (h : Ok M (.term p [] t (base b) .total U)) :
     ∃ l, b.holds l = true ∧ Steps t (lit l) := by
   let _ : Decls := ⟨M.data⟩
-  obtain ⟨P, hP, ht⟩ := sound (facts_of_good hM (fun _ _ h => h) hM.wide) h rfl var (.nil _)
-  rw [Means.base_inv (b := b) hP, subst_var] at ht
+  have ht := Live.member (facts_of_accepted hM fun _ _ h => h) h (.nil var) (P := Live.baseMeaning b) ⟨0, .base b⟩
+  rw [subst_var] at ht
   exact (baseMem_iff hb).mp ht
 
 /-- **A closed total term of a data type evaluates to a constructor.** -/
-theorem closed_data_ends {M : Module} (hM : M.Good) {d : Nat} {ps : Term} (hps : IsArgs ps) {p : Place} {t : Term} {U : Uses}
+theorem closed_data_ends {M : Module} (hM : Accepted M) {d : Nat} {ps : Term} (hps : IsArgs ps) {p : Place} {t : Term} {U : Uses}
     (h : Ok M (.term p [] t (dataType d ps) .total U)) : ∃ c cells as, Steps t (app (atom (.ctor d c cells)) as) := by
   let _ : Decls := ⟨M.data⟩
-  obtain ⟨P, ⟨l, hP⟩, ht⟩ := sound (facts_of_good hM (fun _ _ h => h) hM.wide) h rfl var (.nil _)
-  obtain ⟨_, _, _, _, _, mem, _⟩ := data_parts (hps.subst _) hP
-  obtain ⟨c, C, as, _, _, steps, _⟩ := (mem _).mp ht
+  have facts := facts_of_accepted hM fun _ _ h => h
+  obtain ⟨P, ⟨l, hP⟩⟩ := Live.typed facts h (.nil var)
+  have ht := Live.member facts h (.nil var) ⟨l, hP⟩
+  obtain ⟨_, _, _, _, _, mem, _⟩ := Live.data_parts (hps.subst _) hP
+  obtain ⟨c, C, _, _, _, _, steps, _⟩ := (mem _).mp ht
   rw [subst_var] at steps
-  exact ⟨c, _, as, steps⟩
+  exact ⟨c, _, _, steps⟩
 
 /-! ## A circle -/
 
@@ -55,14 +57,17 @@ theorem loop_accepted {M : Module} : Ok M (.term .erased [wrongProof] loop (base
   have same {Γ : Ctx} {a b : Term} (ha : Ok M (.term .erased Γ a type0 .total Uses.none)) (hb : Ok M (.term .erased Γ b type0 .total Uses.none)) :
       Ok M (.term .erased Γ (eq type0 a b) (sort (.prop 1)) .total Uses.none) := .eqType .sort ha hb
   have back := Ok.cast (M := M) (p := .erased) (Γ := [wrongProof]) (B := eq type0 (var 0) (base .int)) (A := type0) (a := base .int) (b := intToInt)
-    (.refl (same .base .base) .refl) (.var (p := .erased) (i := 0) (e := wrongProof) rfl rfl) (same type .base)
+    (.refl (same .base .base) (.sameRuns .base .base .refl)) (.var (p := .erased) (i := 0) (e := wrongProof) rfl rfl) type
+    (same (.var (p := .erased) (i := 0) (e := ⟨.many, type0, none, false, false⟩) rfl rfl) .base)
   have asFunction := Ok.cast (M := M) (p := .erased) (Γ := [x, wrongProof]) (B := var 0) (A := type0) (a := base .int) (b := intToInt)
     (.var (i := 0) (e := x) rfl rfl) (.var (p := .erased) (i := 1) (e := wrongProof) rfl rfl) type
-  have call := Ok.app (B := base .int) asFunction (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := x) rfl rfl) .argsDone) .runsTotal
+    (.var (p := .erased) (i := 0) (e := ⟨.many, type0, none, false, false⟩) rfl rfl)
+  have call := Ok.app (B := base .int) asFunction (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := x) rfl rfl) .argsDone) (.runsTotal .base)
   have fn := Ok.lam (M := M) (p := .erased) (Γ := [wrongProof]) (T := intToInt) (.telePi (l := 0) .base (.teleRet (l := 0) .base))
     (.lamsLam (.lamsBody call rfl) rfl)
   have number := Ok.cast (B := var 0) (A := type0) (a := intToInt) (b := base .int) fn back .base
-  exact .app fn (.argsTotal (π := .many) (by decide) number .argsDone) .runsTotal
+    (.var (p := .erased) (i := 0) (e := ⟨.many, type0, none, false, false⟩) rfl rfl)
+  exact .app fn (.argsTotal (π := .many) (by decide) number .argsDone) (.runsTotal .base)
 
 /-- After three rounds of evaluation, `loop` is itself again. -/
 theorem loop_circle : ∃ u v, Par loop u ∧ Par u v ∧ Par v loop ∧ u ≠ loop :=
@@ -96,4 +101,4 @@ theorem eta_differs : Steps (isTrue (lam .many (base .int) (body .total (app (va
   have := stuck h1 rfl
   cases this
 
-end Typekernel
+end Typekernel.Core
