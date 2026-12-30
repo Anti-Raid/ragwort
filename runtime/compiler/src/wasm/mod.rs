@@ -969,8 +969,9 @@ impl Convention {
     /// A native function cannot pause: it takes what is left, down to `0`, so its caller's next charge pauses. Its work
     /// is bounded, as it has no loop and makes no call.
     ///
+    /// `lazy` has the locals of the live flonums whose word may be missing, each with its `f64` local. See [`ragwort_wasm_inline::FastPaths::settle_flonum`].
     /// `shared` is the module's [`Convention::pause_helper`] for this many live values, which writes the record and pauses.
-    pub fn charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32], shared: Option<u32>) {
+    pub fn charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32], lazy: &[(u32, u32)], shared: Option<u32>) {
         let link = self.scratch.link;
         if self.native {
             code.global_get(self.work);
@@ -984,6 +985,9 @@ impl Convention {
         code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_PAUSE_AT, 3)).i64_const(amount as i64).i64_add();
         code.i64_lt_u();
         code.if_(BlockType::Empty);
+        for &(word, float) in lazy {
+            self.paths.settle_flonum(code, word, float);
+        }
         if let Some(shared) = shared {
             for value in live {
                 code.local_get(*value);

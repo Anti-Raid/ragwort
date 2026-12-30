@@ -25,7 +25,7 @@ use ragwort_wasm_layout::{
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
-use super::floats::{FloatRun, Operand, Step};
+use super::floats::{FloatRun, Lazy, Operand, Step};
 use super::flow::{Flow, Resume, Stop, end_uses, inst_uses};
 use super::locals::{Locals, NONE};
 use super::{Constants, Extra, HOST_CALL_IMPORT, Helper, Plan, READ_LAST_ERROR, entry_params, is_object};
@@ -65,10 +65,27 @@ pub(super) struct Values<'gc> {
     loaded_from: HashMap<u32, u32>,
     /// How often the function reads each value.
     reads: Vec<u32>,
+    /// The flonums that can stay unpacked.
+    lazy: Lazy,
 }
 
 impl<'gc> Values<'gc> {
-    pub(super) fn of(function: &Function<'_, 'gc>) -> Values<'gc> {
+    pub(super) fn with_lazy(mc: &Mutation<'gc>, function: &Function<'_, 'gc>, flow: &Flow) -> Result<Values<'gc>, CompileError> {
+        let mut values = Values::of(function);
+        values.lazy = Lazy::of(mc, function, flow, &values)?;
+        Ok(values)
+    }
+
+    /// Returns the value that `end` branches on, if nothing else reads it and its targets differ. `stop` is how the node ends that has `end`.
+    pub(super) fn lone_test(&self, flow: &Flow, stop: Stop, end: &End<'_, '_>) -> Option<Val> {
+        let (Stop::End, End::Branch { test, then, other }) = (stop, end) else { return None };
+        if flow.entry_node[then.0 as usize] == flow.entry_node[other.0 as usize] || self.reads(*test) != 1 {
+            return None;
+        }
+        Some(*test)
+    }
+
+    fn of(function: &Function<'_, 'gc>) -> Values<'gc> {
         let mut constant_of = HashMap::new();
         let mut loaded_from = HashMap::new();
         let mut reads = vec![0; function.values as usize];
@@ -93,7 +110,7 @@ impl<'gc> Values<'gc> {
                 reads[value.0 as usize] += 1;
             }
         }
-        Values { constant_of, loaded_from, reads }
+        Values { constant_of, loaded_from, reads, lazy: Lazy::none() }
     }
 
     pub(super) fn constant(&self, value: Val) -> Option<Value<'gc>> {
@@ -130,9 +147,11 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     /// The address of the program vector's header, which the region reads once it has the vector.
     program_at: u32,
     status: u32,
-    /// The first of the `f64` locals of [`FloatRun`]s, which come last, and their number.
-    first_float: u32,
+    /// The first of the `f64` locals of [`Lazy`] values, which come last with those of [`FloatRun`]s after them, and the most that a run needs.
+    first_lazy: u32,
     floats: u32,
+    /// The values whose words the code being emitted can read as they are, since code before it settled them.
+    settled: Vec<Val>,
     labels: Vec<Label>,
     actions: Vec<Action>,
     /// One more than the highest module slot that the region uses.
@@ -207,8 +226,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             index_local: program + 3,
             status: program + 4,
             program_at: program + 5,
-            first_float: scratch_first + Scratch::COUNT,
+            first_lazy: scratch_first + Scratch::COUNT,
             floats: 0,
+            settled: Vec::new(),
             labels: Vec::new(),
             actions: Vec::new(),
             slots: 0,
@@ -238,6 +258,24 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     fn local(&self, value: Val) -> u32 {
         self.local_of[value.0 as usize]
+    }
+
+    /// Returns the `f64` local of `value`, if it is one of the [`Lazy`] values of this region.
+    fn lazy(&self, value: Val) -> Option<u32> {
+        self.values.lazy.get(value, self.head).map(|float| self.first_lazy + float)
+    }
+
+    /// Packs those of `values` that are flonums whose word is missing. Code that reads the word of a value other than for a [`FloatRun`], or that gives it to
+    /// another function, must come after this.
+    fn settle(&self, code: &mut InstructionSink<'_>, values: &[Val]) {
+        for (at, value) in values.iter().enumerate() {
+            if let Some(float) = self.lazy(*value)
+                && !values[..at].contains(value)
+                && !self.settled.contains(value)
+            {
+                self.convention.paths.settle_flonum(code, self.local(*value), float);
+            }
+        }
     }
 
     /// Returns the locals of `values`, once each, but those of `defined` and of constants. A constant needs no keeping:
@@ -277,7 +315,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             if !self.convention.native {
                 shared = self.helper(Helper::Pause(live.len()));
             }
-            self.convention.charge(&mut code, work, resume, &live, shared);
+            let head_values = self.flow.node_params(self.function, self.head).iter().chain(&self.flow.live_in[self.head as usize]);
+            let mut lazy = Vec::new();
+            // Without a loop, the values come from other regions, which pass words.
+            for value in head_values.filter(|_| loops) {
+                if let Some(float) = self.lazy(*value) {
+                    lazy.push((self.local(*value), float));
+                }
+            }
+            self.convention.charge(&mut code, work, resume, &live, &lazy, shared);
         }
         if let Some(list_local) = self.tail_list {
             let positional = entry_params(self.function) - 2;
@@ -311,8 +357,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if let Some(error) = self.failed.get() {
             return Err(error);
         }
-        if self.floats > 0 {
-            self.locals.push((self.floats, ValType::F64));
+        let floats = self.values.lazy.count + self.floats;
+        if floats > 0 {
+            self.locals.push((floats, ValType::F64));
         }
         let mut wasm = wasm_encoder::Function::new(self.locals.clone());
         self.load_program(&mut wasm.instructions());
@@ -415,6 +462,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         let target = to as usize;
         if self.flow.is_head[target] && to != self.head {
+            self.settle(code, arguments);
+            self.settle(code, &self.flow.live_in[target]);
             for argument in arguments {
                 code.local_get(self.local(*argument));
             }
@@ -425,10 +474,25 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             return;
         }
         // Every argument is read before any parameter is set, as the jump passes them all at once.
+        let params = self.flow.node_params(function, to);
+        let mut floats = Vec::new();
+        for (param, argument) in params.iter().zip(arguments) {
+            match (self.lazy(*param), self.lazy(*argument)) {
+                (Some(param), Some(argument)) => floats.push((param, argument)),
+                (None, Some(_)) => self.settle(code, &[*argument]),
+                _ => {}
+            }
+        }
         for argument in arguments {
             code.local_get(self.local(*argument));
         }
-        for param in self.flow.node_params(function, to).iter().rev() {
+        for (_, argument) in &floats {
+            code.local_get(*argument);
+        }
+        for (param, _) in floats.iter().rev() {
+            code.local_set(*param);
+        }
+        for param in params.iter().rev() {
             code.local_set(self.local(*param));
         }
         if to == self.head {
@@ -446,7 +510,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let Some(guard) = self.current_guard else { return };
         if let Some(slot) = self.plan.guard_self[self.index][guard as usize] {
             let handler_node = self.flow.entry_node[self.function.guards[guard as usize].handler.0 as usize];
-            let live = self.locals_of(&self.flow.live_into(handler_node));
+            let live = self.flow.live_into(handler_node);
+            self.settle(code, &live);
+            let live = self.locals_of(&live);
             self.convention.push_record(code, Record::call(slot), &live);
         }
     }
@@ -473,6 +539,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         {
             let live = self.flow.live_into(self.flow.entry_node[self.function.guards[guard as usize].handler.0 as usize]);
             let Some(helper) = self.helper(Helper::Raise(live.len())) else { return false };
+            self.settle(code, &live);
             for value in live {
                 code.local_get(self.local(value));
             }
@@ -596,16 +663,6 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         self.actions.push(Action::Edge { from: node, to: other });
     }
 
-    /// Returns the value that `end` branches on, if nothing else reads it and its targets differ.
-    fn lone_test(&self, end: &End<'_, '_>) -> Option<Val> {
-        let End::Branch { test, then, other } = end else { return None };
-        let same = self.flow.entry_node[then.0 as usize] == self.flow.entry_node[other.0 as usize];
-        if same || self.values.reads(*test) != 1 {
-            return None;
-        }
-        Some(*test)
-    }
-
     /// Emits the instructions of `data` from `start` to the end of `run`: first the code for flonums, then that of each instruction, which runs if a number is no flonum.
     /// If the run has a test, this ends node `node`. `after` holds the values live after each instruction from `start` on.
     fn float_run(&mut self, code: &mut InstructionSink<'_>, node: u32, data: &BlockData<'a, 'gc>, start: usize, run: &FloatRun, after: &[Vec<Val>]) -> Result<(), CompileError> {
@@ -619,17 +676,36 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         for &at in &run.others {
             self.inst(code, &data.insts[at])?;
         }
-        let Some((op, operands)) = run.test else {
-            code.br(1).end();
+        if let Some((op, operands)) = run.test {
+            self.operands(code, operands);
+            op.emit(code);
+            code.br_if(2);
+        }
+        code.br(1).end();
+        let mut read = Vec::with_capacity(run.inputs.len());
+        for (value, _) in &run.inputs {
+            read.push(*value);
+        }
+        self.settle(code, &read);
+        // The code of each instruction makes the words of its own results.
+        for (value, _) in &run.outputs {
+            read.push(*value);
+        }
+        self.settled = read;
+        let made = self.give_up(code, node, data, start, run, after);
+        self.settled.clear();
+        made
+    }
+
+    /// Emits the code of each instruction of `run`, for [`Emitter::float_run`], and ends the blocks around it.
+    fn give_up(&mut self, code: &mut InstructionSink<'_>, node: u32, data: &BlockData<'a, 'gc>, start: usize, run: &FloatRun, after: &[Vec<Val>]) -> Result<(), CompileError> {
+        if run.test.is_none() {
             for at in start..run.end {
                 self.plain(code, data, at, &after[at - start])?;
             }
             code.end();
             return Ok(());
-        };
-        self.operands(code, operands);
-        op.emit(code);
-        code.br_if(2).br(1).end();
+        }
         let last = run.end - 1;
         for at in start..last {
             self.plain(code, data, at, &after[at - start])?;
@@ -640,7 +716,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let (Some(compare), &[first, second]) = (Compare::of(*intrinsic), args.as_slice()) else {
             return Err(CompileError::InvalidIrFound("a float test that is no comparison"));
         };
-        self.start_inst(data, last, &after[last - start])?;
+        self.start_inst(code, data, last, &after[last - start])?;
         self.compare_and_leave(code, *intrinsic, compare, self.local(first), self.local(second), self.local(*dst));
         self.end_compare(code, node, self.flow.entry_node[then.0 as usize], self.flow.entry_node[other.0 as usize]);
         Ok(())
@@ -650,17 +726,29 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     /// changes any value's local if a number is no flonum.
     fn compute(&mut self, code: &mut InstructionSink<'_>, run: &FloatRun) {
         let paths = self.convention.paths;
-        let first = self.first_float;
-        if !run.inputs.is_empty() {
-            let mut inputs = Vec::with_capacity(run.inputs.len());
-            for (value, _) in &run.inputs {
-                inputs.push(self.local(*value));
+        let first = self.first_float();
+        let mut words = Vec::with_capacity(run.inputs.len());
+        for (value, _) in &run.inputs {
+            if self.lazy(*value).is_none() {
+                words.push(self.local(*value));
             }
-            paths.are_flonums(code, &inputs);
+        }
+        if !words.is_empty() {
+            paths.are_flonums(code, &words);
             code.i32_eqz().br_if(0);
         }
         for (value, float) in &run.inputs {
-            paths.unpack_flonum(code, self.local(*value), 0);
+            let word = self.local(*value);
+            if let Some(unpacked) = self.lazy(*value) {
+                code.local_get(word).i64_const(ragwort_wasm_layout::BROKEN as i64).i64_eq().if_(BlockType::Result(ValType::F64));
+                code.local_get(unpacked).else_();
+                paths.are_flonums(code, &[word]);
+                code.i32_eqz().br_if(1);
+                paths.unpack_flonum(code, word, 1);
+                code.end();
+            } else {
+                paths.unpack_flonum(code, word, 0);
+            }
             code.local_set(first + float);
         }
         for step in &run.steps {
@@ -683,27 +771,50 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             }
         }
         // All results are on the stack before the first is stored, as a result can share its local with an input.
-        for (_, float) in &run.outputs {
-            code.local_get(first + float);
-            paths.pack_flonum(code, 0);
+        for (value, float) in &run.outputs {
+            if self.lazy(*value).is_some() {
+                paths.is_rotated(code, first + float);
+                code.if_(BlockType::Result(ValType::I64)).i64_const(ragwort_wasm_layout::BROKEN as i64).else_();
+                code.local_get(first + float);
+                paths.pack_flonum(code, 1);
+                code.end();
+            } else {
+                code.local_get(first + float);
+                paths.pack_flonum(code, 0);
+            }
         }
         for (value, _) in run.outputs.iter().rev() {
             code.local_set(self.local(*value));
         }
+        for (value, float) in &run.outputs {
+            if let Some(unpacked) = self.lazy(*value) {
+                code.local_get(first + float).local_set(unpacked);
+            }
+        }
+    }
+
+    /// Returns the first of the `f64` locals of runs.
+    fn first_float(&self) -> u32 {
+        self.first_lazy + self.values.lazy.count
     }
 
     fn operands(&self, code: &mut InstructionSink<'_>, operands: [Operand; 2]) {
         for operand in operands {
             match operand {
-                Operand::Local(float) => code.local_get(self.first_float + float),
+                Operand::Local(float) => code.local_get(self.first_float() + float),
                 Operand::Constant(number) => code.f64_const(number.into()),
             };
         }
     }
 
-    /// Notes what the code of the instruction at `at` keeps and where its errors are. `after` holds the values live after it.
-    fn start_inst(&mut self, data: &BlockData<'a, 'gc>, at: usize, after: &[Val]) -> Result<(), CompileError> {
+    /// Notes what the code of the instruction at `at` keeps and where its errors are, and settles what it reads. `after` holds the values live after it.
+    fn start_inst(&mut self, code: &mut InstructionSink<'_>, data: &BlockData<'a, 'gc>, at: usize, after: &[Val]) -> Result<(), CompileError> {
         let inst = &data.insts[at];
+        if self.values.lazy.count > 0 {
+            let mut read = Vec::new();
+            inst_uses(inst, self.function.this, &mut read);
+            self.settle(code, &read);
+        }
         self.keep = self.kept(after, inst.defs())?;
         if !matches!(inst, Inst::Const(..) | Inst::Upvalue(..)) {
             self.set_site(data.sites.get(at).copied().unwrap_or(0));
@@ -713,7 +824,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Emits the instruction at `at`.
     fn plain(&mut self, code: &mut InstructionSink<'_>, data: &BlockData<'a, 'gc>, at: usize, after: &[Val]) -> Result<(), CompileError> {
-        self.start_inst(data, at, after)?;
+        self.start_inst(code, data, at, after)?;
         match &data.insts[at] {
             Inst::Call { .. } | Inst::Take { .. } => self.native_call(code, data, at),
             inst => self.inst(code, inst),
@@ -727,14 +838,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let data = &function.blocks[info.block as usize];
         self.current_guard = data.guard;
         let (after, out) = self.flow.live_after(self.mc, function, node)?;
-        let mut test = None;
-        if matches!(info.stop, Stop::End) {
-            test = self.lone_test(&data.end);
-        }
+        let test = self.values.lone_test(self.flow, info.stop, &data.end);
         let mut at = info.start;
         while at < info.end {
             let live = &after[at - info.start..];
-            if let Some(run) = FloatRun::of(self.mc, self.values, data, at, info.end, test) {
+            if let Some(run) = FloatRun::of(self.mc, self.values, &self.values.lazy, data, at, info.end, test) {
                 self.float_run(code, node, data, at, &run, live)?;
                 if run.test.is_some() {
                     return Ok(());
@@ -743,7 +851,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 continue;
             }
             if at + 1 == data.insts.len() && matches!(info.stop, Stop::End) {
-                self.start_inst(data, at, &live[0])?;
+                self.start_inst(code, data, at, &live[0])?;
                 if self.branch_on(code, node, &data.insts[at], &data.end) {
                     return Ok(());
                 }
@@ -751,6 +859,17 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             self.plain(code, data, at, &live[0])?;
             at += 1;
         }
+        // The edges of a jump settle what they pass on.
+        let mut settles = Vec::new();
+        match info.stop {
+            Stop::Call { inst, next } => {
+                inst_uses(&data.insts[inst], function.this, &mut settles);
+                settles.extend_from_slice(&self.flow.live_in[next as usize]);
+            }
+            Stop::End if !matches!(data.end, End::Jump(..)) => end_uses(&data.end, &mut settles),
+            Stop::End | Stop::Cut { .. } => {}
+        }
+        self.settle(code, &settles);
         // A call stop's record holds the values live after it, so its own code keeps only what it reads.
         let mut stop_values = Vec::new();
         match info.stop {

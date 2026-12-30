@@ -425,7 +425,7 @@ impl Emitter {
             Fun::Hold => {
                 code.local_get(second).i64_eqz().if_(BlockType::Empty);
                 // Always pauses: no slice is this large.
-                convention.charge(code, 1 << 62, Fun::HoldPaused.position(), &[], None);
+                convention.charge(code, 1 << 62, Fun::HoldPaused.position(), &[], &[], None);
                 code.end();
                 code.local_get(second).local_get(second);
                 self.cons(code);
@@ -595,7 +595,7 @@ impl Emitter {
                 self.ret(code, x1);
             }
             Fun::MarkLoop => {
-                convention.charge(code, 16, Fun::MarkLoopPaused.position(), &[second], None);
+                convention.charge(code, 16, Fun::MarkLoopPaused.position(), &[second], &[], None);
                 self.set_mark(code, second);
                 code.local_get(second).i64_eqz().if_(BlockType::Empty);
                 self.window(code);

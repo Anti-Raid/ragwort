@@ -490,7 +490,7 @@ impl Builder {
             if plan.natives[index].is_none() {
                 continue;
             }
-            let values = function::Values::of(function);
+            let values = function::Values::with_lazy(mc, function, flow)?;
             let mut emitter = function::Emitter::new(mc, convention, &plan, &mut constants, origins, function, &values, flow, index, 0, cells, true)?;
             let native = emitter.region()?;
             check_function(native.byte_len())?;
@@ -501,7 +501,7 @@ impl Builder {
             natives.push(native);
         }
         for (index, (function, flow)) in program.functions.iter().zip(&flows).enumerate() {
-            let values = function::Values::of(function);
+            let values = function::Values::with_lazy(mc, function, flow)?;
             for &block in &flow.order {
                 if !flow.is_head[block as usize] {
                     continue;

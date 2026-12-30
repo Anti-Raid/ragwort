@@ -2590,3 +2590,87 @@ fn an_error_in_an_expression_on_flonums_is_reported_at_its_operation() {
         assert_eq!(lite, full, "{program}");
     }
 }
+
+/// Compiled code leaves flonums unpacked across branches and in the variables of loops. Whatever reads such a value as a word must pack it first.
+#[test]
+fn an_unpacked_flonum_is_packed_wherever_its_word_is_read() {
+    // In each body, `x` and `y` are results of arithmetic that more arithmetic reads later.
+    let bodies = [
+        // A return, a call, and the values that wait during a call.
+        "(let loop ((n 0) (x a) (y b)) (if (= n 4) x (loop (+ n 1) (+ (* x 0.5) y) (- y (* x 0.25)))))",
+        "(let loop ((n 0) (x a) (y b)) (if (= n 4) (keep x y) (loop (+ n 1) (+ (* x 0.5) y) (- y (* x 0.25)))))",
+        "(let loop ((n 0) (x a) (y b) (all '())) (if (= n 4) all (let ((seen (keep x))) (loop (+ n 1) (+ (* x 0.5) y) (- y (* x 0.25)) (cons seen all)))))",
+        "(let loop ((n 0) (x a) (y b)) (if (= n 4) (list x y) (begin (co/yield 'round) (loop (+ n 1) (+ (* x 0.5) y) (- y (* x 0.25))))))",
+        // Data structures, closures, module variables, and tests of the value itself.
+        "(let loop ((n 0) (x a) (all '())) (if (= n 4) all (loop (+ n 1) (+ (* x 0.5) 1.5) (cons x all))))",
+        "(let loop ((n 0) (x a) (all '())) (if (= n 4) (map (lambda (f) (f)) all) (loop (+ n 1) (+ (* x 0.5) 1.5) (cons (lambda () x) all))))",
+        "(let loop ((n 0) (x a)) (if (= n 4) held (begin (set! held x) (loop (+ n 1) (+ (* x 0.5) 1.5)))))",
+        "(let ((v (make-vector 4 #f))) (let loop ((n 0) (x a)) (if (= n 4) v (begin (vector-set! v n x) (loop (+ n 1) (- (* x 0.5) 1.5))))))",
+        "(let loop ((n 0) (x a)) (if (if x (= n 4) #t) (list (number? x) (eq? x 'x) (eqv? x x) (case x ((1 2 3) 'small) (else 'other))) (loop (+ n 1) (+ (* x 0.5) 1.5))))",
+        // A guard whose handler reads what the body had, after an error inline and after one in a call.
+        "(let loop ((n 0) (x a)) (if (= n 3) (guard (e (#t (list 'caught x))) (car (if (< x 1e300) n x))) (loop (+ n 1) (+ (* x 0.5) 1.5))))",
+        "(let* ((x (+ (* a 0.5) 1.5)) (t (< x b))) (guard (e (#t (list e x (- x 0.5)))) (if t (fails x) (fails 'not))))",
+        "(let loop ((n 0) (x a)) (let ((next (+ (* x 0.5) 1.5))) (if (= n 3) (list x next) (guard (e (#t (list 'caught n x next))) (if (> next 50.0) (vector-ref (vector 1) next) (void)) (loop (+ n 1) next)))))",
+        // Arms that agree on a value or not, and variables that change places.
+        "(let* ((x (* a 1.5)) (y (if (< x b) (+ x 0.25) 'other))) (list x y (if (number? y) (- y x) y)))",
+        "(let* ((x (* a 1.5)) (y (if (< x b) (+ x 0.25) b)) (z (- y x))) (if (< z 0.5) (list z) (* z 2.0)))",
+        "(let loop ((n 0) (x (* a 1.5)) (y (* b 0.5)) (z 0.25)) (if (= n 5) (list x y z) (loop (+ n 1) y z (+ x 0.5))))",
+        "(let loop ((n 0) (x a) (y b)) (if (= n 5) (list x y) (if (< x y) (loop (+ n 1) (+ x 1.5) y) (loop (+ n 1) y (- x 0.5)))))",
+        // Exact numbers that become flonums, and flonums that become too large or too small for a word.
+        "(let loop ((n 0) (x 0)) (if (= n 4) x (loop (+ n 1) (+ x (* a 2)))))",
+        "(let loop ((n 0) (x a) (y b)) (if (= n 7) (list x y) (loop (+ n 1) (* (+ x 0.0) x) (* (* y 0.5) y))))",
+        "(let loop ((n 0) (x a)) (if (= n 3) x (let ((y (/ x 0.0))) (loop (+ n 1) (if (= n 1) (+ y 1.0) (- x 1.0))))))",
+        // A value that more arithmetic in the same part of the function reads, and that goes on into a loop, into a join as it is, and into a handler.
+        "(let* ((x (* a 1.5)) (z (if (< x b) (- x 0.25) (+ x 2.0)))) (let loop ((n 0) (y x)) (if (= n 3) (list x y z) (loop (+ n 1) (+ y z)))))",
+        "(let* ((x (* a 1.5)) (z (if (< x b) (- x 0.25) (+ x 2.0)))) (let loop ((n 0) (y x)) (if (= n 3) (list y z) (loop (+ n 1) (+ y z)))))",
+        "(let* ((x (* a 1.5)) (z (if (< x b) (- x 0.25) (+ x 2.0)))) (let loop ((n 0) (y 0.5)) (if (= n 3) (list x y z) (loop (+ n 1) (+ y z)))))",
+        "(let* ((x (* a 1.5)) (y (if (< x b) x 'other)) (z (- x 0.25))) (list y z))",
+        "(let* ((x (* a 1.5))) (guard (e (#t (list e x))) (if (< x b) (rg/intr raise 'up) (- x 0.25))))",
+        "(let* ((x (* a 1.5))) (guard (e (#t (list 'deep x))) (if (< x b) (car (deep b)) (- x 0.25))))",
+        "(let* ((x (* a 1.5)) (t (< x b))) (guard (e (#t (list e x (- x 0.5)))) (if t (raise (list 'raised b)) (- x 0.25))))",
+        // Results at the ends of the range that fits in a word.
+        "(let* ((x (* a 0.5)) (y (* a 2.0)) (z (if (< x b) (- x y) 'other))) (list x y z (+ y 0.5)))",
+        // Two loops, the second with what the first leaves, and more live flonums than there are locals for.
+        "(let outer ((m 0) (x a)) (if (= m 3) x (let inner ((n 0) (y (+ x 0.5))) (if (= n 3) (outer (+ m 1) (- y 0.25)) (inner (+ n 1) (* y 0.75))))))",
+    ];
+    let mut many = String::from("(let loop ((n 0)");
+    let (mut next, mut last) = (String::new(), String::new());
+    for number in 0..40 {
+        many += &format!(" (v{number} (+ a {number}.5))");
+        next += &format!(" (+ (* v{number} 0.5) v{})", (number + 1) % 40);
+        last += &format!(" v{number}");
+    }
+    many += &format!(") (if (= n 3) (list{last}) (loop (+ n 1){next})))");
+    let mut program = String::from(
+        "(define held #f) (set! held #f)
+         (define (deep v) (let ((w (cdr v))) (list (car w) (car (cdr w)) (car (cdr (cdr w))) (cdr (cdr (cdr w))) (cdr (car w)) w v (list v w) (list w v))))
+         (define keep #f) (set! keep (lambda all (list 'kept all)))
+         (define fails #f) (set! fails (lambda (x) (raise (list 'raised x))))\n",
+    );
+    let mut names = String::new();
+    for (index, body) in bodies.iter().copied().chain([many.as_str()]).enumerate() {
+        program += &format!("(define (compute-{index} a b) {body})\n");
+        names += &format!(" compute-{index}");
+    }
+    program += &format!(
+        "(define values (list 0.0 -0.0 1.5 -2.25 100.75 3 1e70 -1e-70 1.1579208923731618e77 1.727233711018889e-77 3.454467422037778e-77 1e-320 1.7e308 +inf.0 +nan.0 1/3 'x))
+         (define (finish co) (let loop ((got (list (co/resume co)))) (if (and (eq? (car got) 'round) (not (eq? (co/status co) 'dead))) (loop (list (co/resume co))) (car got))))
+         (define (caught f a b) (guard (e (#t (if (error-object? e) (error-object-irritants e) e))) (finish (make-coroutine (lambda () (f a b))))))
+         (map (lambda (f) (map (lambda (a) (map (lambda (b) (caught f a b)) values)) values)) (list{names}))"
+    );
+    let found = on_both(&program);
+    for part in ["(kept (", "(caught ", "(raised ", "(deep ", "+inf.0", "+nan.0", "other", "(x "] {
+        assert!(found.contains(part), "nothing gives {part}");
+    }
+}
+
+/// A loop pauses with its variables in a record, so they are packed there. The pauses come at any round, and a collection moves what it can.
+#[test]
+fn a_loop_on_flonums_goes_on_after_a_pause() {
+    let program = "
+        (define spin #f)
+        (set! spin (lambda (rounds) (let loop ((n 0) (x 0.5) (y 1.25) (z 0.0)) (if (= n rounds) (list n x y z) (loop (+ n 1) (+ (* x 0.5) y) (- 1.75 (* y 0.25)) (+ z (* x y)))))))
+        (list (spin 3000000) (spin 10))";
+    let found = on_both(program);
+    assert!(found.starts_with("((3000000 "), "{found}");
+}

@@ -1527,6 +1527,20 @@ impl FastPaths {
         code.i64_const(FLONUM_SPECIAL_BASE as i64).i64_add().end();
     }
 
+    /// Pushes whether the word of the `f64` in local `float` is its bits rotated, as an `i32`. For the few other flonums that fit in a word it is `false` too.
+    pub fn is_rotated(&self, code: &mut InstructionSink<'_>, float: u32) {
+        // The exponent field without the lowest one, which the special doubles share.
+        code.local_get(float).i64_reinterpret_f64().i64_const(52).i64_shr_u().i64_const(0x7FF).i64_and();
+        code.i64_const(0x301).i64_sub().i64_const(0x1FF).i64_lt_u();
+    }
+
+    /// Puts the flonum in the `f64` local `float` into the local `word`, if that holds [`BROKEN`]. [`FastPaths::is_rotated`] must hold for it.
+    pub fn settle_flonum(&self, code: &mut InstructionSink<'_>, word: u32, float: u32) {
+        code.local_get(word).i64_const(BROKEN as i64).i64_eq().if_(BlockType::Empty);
+        code.local_get(float).i64_reinterpret_f64().i64_const(i64::from(FLONUM_ROTATE)).i64_rotl().i64_const(FLONUM_MASK as i64).i64_or();
+        code.local_set(word).end();
+    }
+
     /// Pushes the distance of the word in local `value` from the word of 0.0, the first of the special doubles.
     fn special_distance(code: &mut InstructionSink<'_>, value: u32) {
         code.local_get(value).i64_const(FLONUM_SPECIAL_BASE as i64).i64_sub();

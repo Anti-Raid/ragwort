@@ -6,13 +6,16 @@
 //!
 //! If `x`, `y` and `z` are flonums, the code computes this without making a flonum for either product. If one of them is not, or a result does not
 //! fit in a word, the code of each instruction runs as it would without the run. Arithmetic has no effects, so it can start again.
+//!
+//! A result that another run reads can stay unpacked until then, also across branches and in the variables of a loop. See [`Lazy`].
 
-use crate::passes::l5::{BlockData, Inst, Val};
-use crate::passes::{Prim, SlotOp};
+use crate::passes::l5::{BlockData, End, Function, Inst, Val};
+use crate::passes::{CompileError, Prim, SlotOp};
 use ragwort_common_intrinsics::Intrinsic;
 use ragwort_common_types::gc::{Mutation, Value};
 use ragwort_wasm_inline::FloatOp;
 
+use super::flow::{Flow, Stop, UNREACHED};
 use super::function::Values;
 
 /// The most `f64` locals of a run, and the most instructions it can span, which bounds the search for the next run.
@@ -62,22 +65,23 @@ struct Known {
 struct Search<'s, 'gc> {
     mc: &'s Mutation<'gc>,
     values: &'s Values<'gc>,
+    lazy: &'s Lazy,
     /// The variable of each load so far.
     loads: Vec<(Val, u32)>,
     /// The constants that the run reads, once for each read.
     constants: Vec<Val>,
     known: Vec<Known>,
-    /// Whether an operation takes the result of another one, or a flonum constant. Without that there is nothing to gain.
+    /// Whether an operation takes the result of another one, or what may be a flonum. Without that there is nothing to gain.
     gains: bool,
     run: FloatRun,
 }
 
 impl FloatRun {
     /// Finds the run of `data` that starts at `start` and ends before `end`. `test` is the value that the end of the block branches on, if nothing else reads it.
-    pub(super) fn of<'gc>(mc: &Mutation<'gc>, values: &Values<'gc>, data: &BlockData<'_, 'gc>, start: usize, end: usize, test: Option<Val>) -> Option<FloatRun> {
+    pub(super) fn of<'gc>(mc: &Mutation<'gc>, values: &Values<'gc>, lazy: &Lazy, data: &BlockData<'_, 'gc>, start: usize, end: usize, test: Option<Val>) -> Option<FloatRun> {
         Operation::of(&data.insts[start])?;
         let run = FloatRun { end: start, inputs: Vec::new(), steps: Vec::new(), outputs: Vec::new(), others: Vec::new(), test: None, floats: 0 };
-        let mut search = Search { mc, values, loads: Vec::new(), constants: Vec::new(), known: Vec::new(), gains: false, run };
+        let mut search = Search { mc, values, lazy, loads: Vec::new(), constants: Vec::new(), known: Vec::new(), gains: false, run };
         for at in start..end.min(start + MAX_SPAN) {
             let inst = &data.insts[at];
             match inst {
@@ -142,7 +146,9 @@ impl<'gc> Search<'_, 'gc> {
         let mut operands = [Operand::Constant(0.0); 2];
         let mut gains = false;
         for (operand, constant) in operands.iter_mut().zip(constants) {
-            let Some(constant) = constant else { continue };
+            let Some(constant) = constant else {
+                continue;
+            };
             let Some((number, inexact)) = self.number(op, constant) else { return false };
             *operand = Operand::Constant(number);
             gains |= inexact;
@@ -150,11 +156,11 @@ impl<'gc> Search<'_, 'gc> {
         // A number that meets an exact integer is most often one too, such as the counter of a loop. It must not keep the run from its flonums. Two exact integers
         // have an exact result.
         for (constant, other) in [(constants[0], args[1]), (constants[1], args[0])] {
-            if constant.is_some_and(|value| value.as_fixnum().is_some()) && !self.known.iter().any(|known| known.value == other) {
+            if constant.is_some_and(|value| value.as_fixnum().is_some()) && !self.lazy.is_floaty(other) && !self.known.iter().any(|known| known.value == other) {
                 return false;
             }
         }
-        self.gains |= gains;
+        self.gains |= gains || args.iter().any(|&value| self.lazy.is_floaty(value));
         for ((operand, constant), value) in operands.iter_mut().zip(constants).zip(args) {
             if constant.is_some() {
                 self.constants.push(value);
@@ -231,5 +237,161 @@ impl<'gc> Search<'_, 'gc> {
             }
         }
         self.run
+    }
+}
+
+/// A value that has no [`f64` local of its own](Lazy).
+const NONE: u32 = u32::MAX;
+
+/// The most values of a region that have one, and the most rounds in which the facts below pass through its loops. With fewer there is only more packing.
+const MAX_LAZY: u32 = 32;
+const MAX_ROUNDS: usize = 8;
+
+/// The work of looking at one instruction or argument in one round.
+const LOOK_WORK: u64 = 16;
+
+/// The values of a function that can stay unpacked from one run to the next.
+///
+/// Such a value has an `f64` local besides the local of its word. While the word is [`Value::BROKEN`], the number is only in the `f64` local. The emitter packs
+/// it before anything but a run reads the word: see `Emitter::settle`. A region passes words to other ones, so the word of a value can be missing only in the
+/// region that defines it.
+pub(super) struct Lazy {
+    /// The number of each value's `f64` local, or [`NONE`].
+    of: Vec<u32>,
+    /// The head of the region that defines each value, for those with a local.
+    region: Vec<u32>,
+    /// The most locals that one region needs.
+    pub count: u32,
+    /// Whether each value may be a flonum, as far as the function tells: it comes from a flonum constant.
+    floaty: Vec<bool>,
+}
+
+impl Lazy {
+    /// Without any, for a function whose values are not known yet.
+    pub(super) fn none() -> Lazy {
+        Lazy { of: Vec::new(), region: Vec::new(), count: 0, floaty: Vec::new() }
+    }
+
+    /// Returns the number of `value`'s local in the region with this head.
+    pub(super) fn get(&self, value: Val, head: u32) -> Option<u32> {
+        let float = *self.of.get(value.0 as usize)?;
+        if float == NONE || self.region[value.0 as usize] != head {
+            return None;
+        }
+        Some(float)
+    }
+
+    fn is_floaty(&self, value: Val) -> bool {
+        self.floaty.get(value.0 as usize).copied().unwrap_or(false)
+    }
+
+    /// Finds the values that a run computes and that a run reads, directly or through the parameters of blocks.
+    pub(super) fn of<'gc>(mc: &Mutation<'gc>, function: &Function<'_, 'gc>, flow: &Flow, values: &Values<'gc>) -> Result<Lazy, CompileError> {
+        let count = function.values as usize;
+        let mut floaty = vec![false; count];
+        let mut operations = Vec::new();
+        // The parameters of blocks with their arguments, but for the edges to another region, which pass words.
+        let mut passes = Vec::new();
+        for data in function.blocks.iter() {
+            mc.spend_work(data.insts.len() as u64 + 1)?;
+            for inst in data.insts.iter() {
+                if let Inst::Const(dst, value) = inst {
+                    floaty[dst.0 as usize] = value.as_flonum(mc).is_some();
+                }
+                if let Some(operation) = Operation::of(inst).filter(|operation| !operation.op.is_comparison()) {
+                    operations.push(operation);
+                }
+            }
+        }
+        if operations.is_empty() {
+            return Ok(Lazy::none());
+        }
+        for &node in &flow.order {
+            let info = flow.nodes[node as usize];
+            let (Stop::End, End::Jump(to, args)) = (info.stop, &function.blocks[info.block as usize].end) else { continue };
+            let target = flow.entry_node[to.0 as usize];
+            if flow.is_head[target as usize] && target != flow.region[node as usize] {
+                continue;
+            }
+            for (&param, &arg) in flow.node_params(function, target).iter().zip(args.iter()) {
+                passes.push((param, arg));
+            }
+        }
+        for _ in 0..MAX_ROUNDS {
+            mc.spend_work(LOOK_WORK * (operations.len() + passes.len()) as u64)?;
+            let mut changed = false;
+            for Operation { dst, args: [first, second], .. } in &operations {
+                let found = floaty[first.0 as usize] || floaty[second.0 as usize];
+                changed |= found && !std::mem::replace(&mut floaty[dst.0 as usize], found);
+            }
+            changed |= Lazy::pass(&mut floaty, &passes, false);
+            if !changed {
+                break;
+            }
+        }
+        let mut lazy = Lazy { of: vec![NONE; count], region: vec![UNREACHED; count], count: 0, floaty };
+        let (mut computed, mut wanted) = (vec![false; count], vec![false; count]);
+        // A dominator comes before what it dominates, so each value has its region before a run reads it.
+        for &node in &flow.order {
+            let head = flow.region[node as usize];
+            for param in flow.node_params(function, node) {
+                lazy.region[param.0 as usize] = head;
+            }
+            let info = flow.nodes[node as usize];
+            let data = &function.blocks[info.block as usize];
+            mc.spend_work(LOOK_WORK * (info.end - info.start) as u64)?;
+            let test = values.lone_test(flow, info.stop, &data.end);
+            let mut at = info.start;
+            while at < info.end {
+                let Some(run) = FloatRun::of(mc, values, &lazy, data, at, info.end, test) else {
+                    at += 1;
+                    continue;
+                };
+                for (value, _) in &run.inputs {
+                    wanted[value.0 as usize] |= lazy.region[value.0 as usize] == head;
+                }
+                for (value, _) in &run.outputs {
+                    lazy.region[value.0 as usize] = head;
+                    computed[value.0 as usize] = true;
+                }
+                at = run.end;
+            }
+        }
+        for _ in 0..MAX_ROUNDS {
+            mc.spend_work(2 * LOOK_WORK * passes.len() as u64)?;
+            let found = Lazy::pass(&mut computed, &passes, false);
+            if !Lazy::pass(&mut wanted, &passes, true) && !found {
+                break;
+            }
+        }
+        let mut used = vec![0; flow.nodes.len()];
+        for value in 0..count {
+            if !computed[value] || !wanted[value] {
+                continue;
+            }
+            let used = &mut used[lazy.region[value] as usize];
+            if *used < MAX_LAZY {
+                lazy.of[value] = *used;
+                *used += 1;
+                lazy.count = lazy.count.max(*used);
+            }
+        }
+        Ok(lazy)
+    }
+
+    /// Passes `facts` from the arguments to the parameters, or `back` from the parameters to the arguments. Returns whether that found any.
+    fn pass(facts: &mut [bool], passes: &[(Val, Val)], back: bool) -> bool {
+        let mut changed = false;
+        for &(param, arg) in passes {
+            let (mut from, mut to) = (arg, param);
+            if back {
+                (from, to) = (param, arg);
+            }
+            if facts[from.0 as usize] && !facts[to.0 as usize] {
+                facts[to.0 as usize] = true;
+                changed = true;
+            }
+        }
+        changed
     }
 }
