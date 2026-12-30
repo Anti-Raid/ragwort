@@ -62,15 +62,15 @@ pub(super) struct Values<'gc> {
     constant_of: HashMap<u32, Value<'gc>>,
     /// The variable of the module that each value was read from, for a value that a load defines.
     loaded_from: HashMap<u32, u32>,
-    /// Which SSA values are read anywhere in the function (for unused non-tail `(values ...)`).
-    used: Vec<bool>,
+    /// How often the function reads each value.
+    reads: Vec<u32>,
 }
 
 impl<'gc> Values<'gc> {
     pub(super) fn of(function: &Function<'_, 'gc>) -> Values<'gc> {
         let mut constant_of = HashMap::new();
         let mut loaded_from = HashMap::new();
-        let mut used = vec![false; function.values as usize];
+        let mut reads = vec![0; function.values as usize];
         let mut seen = Vec::new();
         for data in function.blocks.iter() {
             for inst in data.insts.iter() {
@@ -83,16 +83,16 @@ impl<'gc> Values<'gc> {
                 seen.clear();
                 inst_uses(inst, function.this, &mut seen);
                 for value in &seen {
-                    used[value.0 as usize] = true;
+                    reads[value.0 as usize] += 1;
                 }
             }
             seen.clear();
             end_uses(&data.end, &mut seen);
             for value in &seen {
-                used[value.0 as usize] = true;
+                reads[value.0 as usize] += 1;
             }
         }
-        Values { constant_of, loaded_from, used }
+        Values { constant_of, loaded_from, reads }
     }
 }
 
@@ -537,6 +537,42 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.end();
     }
 
+    /// Takes the `i32` on the operand stack, and goes on with node `then` unless it is 0, else with node `other`.
+    fn branch(&mut self, code: &mut InstructionSink<'_>, node: u32, then: u32, other: u32) {
+        code.if_(BlockType::Empty);
+        self.labels.push(Label::Plain);
+        self.actions.push(Action::End);
+        self.actions.push(Action::Edge { from: node, to: other });
+        self.actions.push(Action::Else);
+        self.actions.push(Action::Edge { from: node, to: then });
+    }
+
+    /// Emits `inst` and the branch `end` of node `node` together, if `inst` is a test that nothing but the branch reads. Then no boolean is made. Returns whether it did.
+    fn branch_on(&mut self, code: &mut InstructionSink<'_>, node: u32, inst: &Inst<'_, '_>, end: &End<'_, '_>) -> bool {
+        let (Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, spread: false }, End::Branch { test, then, other }) = (inst, end) else { return false };
+        let then = self.flow.entry_node[then.0 as usize];
+        let other = self.flow.entry_node[other.0 as usize];
+        if dst != test || self.values.reads[dst.0 as usize] != 1 || then == other {
+            return false;
+        }
+        let locals = self.locals_of(args);
+        if Self::is_plain_test(*intrinsic, locals.len()) {
+            self.plain_test(code, *intrinsic, &locals);
+            self.branch(code, node, then, other);
+            return true;
+        }
+        let (Some(compare), &[first, second]) = (Compare::of(*intrinsic), locals.as_slice()) else { return false };
+        // The code of `other` is in the outer block, and that of `then` comes after it.
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        self.compare_and_leave(code, *intrinsic, compare, first, second, self.local(*dst));
+        code.end();
+        self.labels.push(Label::Plain);
+        self.actions.push(Action::Edge { from: node, to: then });
+        self.actions.push(Action::End);
+        self.actions.push(Action::Edge { from: node, to: other });
+        true
+    }
+
     /// Emits the instructions of `node` and its stop (call or block end).
     fn body(&mut self, code: &mut InstructionSink<'_>, node: u32) -> Result<(), CompileError> {
         let function = self.function;
@@ -549,6 +585,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             self.keep = self.kept(&after[at - info.start], inst.defs())?;
             if !matches!(inst, Inst::Const(..) | Inst::Upvalue(..)) {
                 self.set_site(data.sites.get(at).copied().unwrap_or(0));
+            }
+            if at + 1 == data.insts.len()
+                && matches!(info.stop, Stop::End)
+                && self.branch_on(code, node, inst, &data.end)
+            {
+                return Ok(());
             }
             match inst {
                 Inst::Call { .. } | Inst::Take { .. } => self.native_call(code, data, at)?,
@@ -586,12 +628,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                         self.edge(code, node, then_node);
                     } else {
                         self.convention.paths.is_false(code, self.local(*test));
-                        code.i32_eqz().if_(BlockType::Empty);
-                        self.labels.push(Label::Plain);
-                        self.actions.push(Action::End);
-                        self.actions.push(Action::Edge { from: node, to: other_node });
-                        self.actions.push(Action::Else);
-                        self.actions.push(Action::Edge { from: node, to: then_node });
+                        code.i32_eqz();
+                        self.branch(code, node, then_node, other_node);
                     }
                 }
                 End::Switch { index, keys, targets, default } => self.switch(code, node, *index, keys, targets, *default)?,
@@ -807,7 +845,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.end();
         match inst {
             Inst::Call { dst, .. } => {
-                if self.values.used[dst.0 as usize] && !returned_all {
+                if self.values.reads[dst.0 as usize] != 0 && !returned_all {
                     self.convention.is_values(code, result);
                     code.if_(BlockType::Empty);
                     self.raise_fault(code, Fault::ValueCount);
@@ -1321,7 +1359,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 let into = self.local(*dst);
                 if let [only] = args.as_slice() {
                     code.local_get(self.local(*only)).local_set(into);
-                } else if !self.values.used[dst.0 as usize] {
+                } else if self.values.reads[dst.0 as usize] == 0 {
                     code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
                 } else {
                     self.raise_fault(code, Fault::ValueCount);
@@ -1335,7 +1373,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 };
                 let tail = self.local(tail_list);
                 self.check_proper_list(code, tail);
-                if !self.values.used[dst.0 as usize] {
+                if self.values.reads[dst.0 as usize] == 0 {
                     code.i64_const(Value::VOID.to_bits() as i64).local_set(into);
                 } else {
                     match leading {
@@ -1379,7 +1417,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             Inst::Prim { dst, prim: Prim::Request(request @ (Request::DebugInfo | Request::DebugTraceback)), args, .. } => {
                 let into = self.local(*dst);
                 self.debug_request(code, *request, args, false, into);
-                if self.values.used[dst.0 as usize] {
+                if self.values.reads[dst.0 as usize] != 0 {
                     code.local_get(into).i64_const(Value::VALUES.to_bits() as i64).i64_eq().if_(BlockType::Empty);
                     self.raise_fault(code, Fault::ValueCount);
                     code.end();
@@ -1699,6 +1737,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         for arg in args {
             locals.push(self.local(*arg));
         }
+        if Self::is_plain_test(intrinsic, locals.len()) {
+            self.boolean(code, into);
+            self.plain_test(code, intrinsic, &locals);
+            code.select().local_set(into);
+            return;
+        }
         if intrinsic == Intrinsic::MakeVectorOf {
             // An object that is not allocated inline always calls the runtime.
             let shared = if locals.len() <= MAX_INLINE_ITEMS {
@@ -1727,20 +1771,13 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             return;
         }
         if let [first, second] = locals[..] {
+            if let Some(compare) = Compare::of(intrinsic) {
+                return self.compare(code, intrinsic, compare, first, second, into);
+            }
             match intrinsic {
                 Intrinsic::Add | Intrinsic::Sub => {
                     let adds = matches!(intrinsic, Intrinsic::Add);
                     self.arithmetic(code, intrinsic, adds, first, second, into);
-                    return;
-                }
-                Intrinsic::NumEq => return self.compare(code, intrinsic, Compare::Eq, first, second, into),
-                Intrinsic::Lt => return self.compare(code, intrinsic, Compare::Lt, first, second, into),
-                Intrinsic::Gt => return self.compare(code, intrinsic, Compare::Gt, first, second, into),
-                Intrinsic::Le => return self.compare(code, intrinsic, Compare::Le, first, second, into),
-                Intrinsic::Ge => return self.compare(code, intrinsic, Compare::Ge, first, second, into),
-                Intrinsic::Eq => {
-                    self.boolean(code, into);
-                    code.local_get(first).local_get(second).i64_eq().select().local_set(into);
                     return;
                 }
                 Intrinsic::Mul => return self.multiply(code, intrinsic, first, second, into),
@@ -1837,44 +1874,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_on_error(code, into);
                     return;
                 }
-                Intrinsic::Not => {
-                    self.boolean(code, into);
-                    self.convention.paths.is_false(code, only);
-                    code.select().local_set(into);
-                    return;
-                }
-                Intrinsic::IsNull => {
-                    self.boolean(code, into);
-                    code.local_get(only).i64_const(Value::NULL.to_bits() as i64).i64_eq().select().local_set(into);
-                    return;
-                }
-                Intrinsic::IsFixnum => {
-                    self.boolean(code, into);
-                    self.convention.paths.is_fixnum(code, only);
-                    code.select().local_set(into);
-                    return;
-                }
-                Intrinsic::IsContinuation => {
-                    self.boolean(code, into);
-                    self.convention.paths.is_object(code, only, ObjectLayout::of::<WasmContinuation>());
-                    code.select().local_set(into);
-                    return;
-                }
                 Intrinsic::VectorLength => return self.vector_length(code, intrinsic, only, into),
                 Intrinsic::StringLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::StringLength, &locals, into),
                 Intrinsic::TableLength => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableLength, &locals, into),
                 Intrinsic::TableMeta => return self.through_helper(code, intrinsic, ragwort_wasm_inline::Helper::TableMeta, &locals, into),
                 Intrinsic::CharToInteger => return self.char_to_integer(code, intrinsic, only, into),
                 _ => {}
-            }
-            // A type predicate that tests the kind alone reads no memory.
-            if intrinsic.is_type_predicate()
-                && let Some(kinds) = intrinsic.tested_by()
-            {
-                self.boolean(code, into);
-                self.convention.paths.is_kind(code, only, kinds);
-                code.select().local_set(into);
-                return;
             }
         }
         if matches!(intrinsic, Intrinsic::FailWrongType | Intrinsic::FailOutOfRange) {
@@ -1885,6 +1890,33 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         }
         code.local_set(into);
         self.raise_on_error(code, into);
+    }
+
+    /// Returns whether [`Emitter::plain_test`] can do `intrinsic` on `count` values.
+    fn is_plain_test(intrinsic: Intrinsic, count: usize) -> bool {
+        match (intrinsic, count) {
+            (Intrinsic::Eq, 2) | (Intrinsic::Not | Intrinsic::IsNull | Intrinsic::IsFixnum | Intrinsic::IsContinuation, 1) => true,
+            (predicate, 1) => predicate.is_type_predicate() && predicate.tested_by().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Pushes an `i32` that is not 0 if test `intrinsic` holds for `locals`. Such a test cannot fail.
+    fn plain_test(&self, code: &mut InstructionSink<'_>, intrinsic: Intrinsic, locals: &[u32]) {
+        let paths = &self.convention.paths;
+        match (intrinsic, locals) {
+            (Intrinsic::Eq, &[first, second]) => _ = code.local_get(first).local_get(second).i64_eq(),
+            (Intrinsic::Not, &[only]) => paths.is_false(code, only),
+            (Intrinsic::IsNull, &[only]) => _ = code.local_get(only).i64_const(Value::NULL.to_bits() as i64).i64_eq(),
+            (Intrinsic::IsFixnum, &[only]) => paths.is_fixnum(code, only),
+            (Intrinsic::IsContinuation, &[only]) => paths.is_object(code, only, ObjectLayout::of::<WasmContinuation>()),
+            (predicate, &[only]) => {
+                if let Some(kinds) = predicate.tested_by() {
+                    paths.is_kind(code, only, kinds);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Pushes `#t` then `#f`, for a `select` on a test.
@@ -2176,26 +2208,28 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.block(BlockType::Empty).block(BlockType::Empty);
         code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
         code.i64_const(Value::TRUE.to_bits() as i64).i64_const(Value::FALSE.to_bits() as i64);
-        code.local_get(first).local_get(second);
-        match compare {
-            Compare::Eq => code.i64_eq(),
-            Compare::Lt => code.i64_lt_s(),
-            Compare::Gt => code.i64_gt_s(),
-            Compare::Le => code.i64_le_s(),
-            Compare::Ge => code.i64_ge_s(),
-        };
+        compare.emit(code, first, second);
         code.select().local_set(into).br(1).end();
-        let float = match compare {
-            Compare::Eq => FloatOp::Eq,
-            Compare::Lt => FloatOp::Lt,
-            Compare::Gt => FloatOp::Gt,
-            Compare::Le => FloatOp::Le,
-            Compare::Ge => FloatOp::Ge,
-        };
-        self.float(code, float, first, second, into);
+        self.float(code, compare.float(), first, second, into);
         self.slow_call(code, op, &[first, second]);
         code.local_set(into).end();
         self.raise_on_error(code, into);
+    }
+
+    /// Like [`Emitter::compare`], but leaves the innermost block if the comparison fails, and the one around it if it holds. Only a comparison that is
+    /// not done inline makes a boolean, in `into`.
+    fn compare_and_leave(&mut self, code: &mut InstructionSink<'_>, op: Intrinsic, compare: Compare, first: u32, second: u32, into: u32) {
+        code.block(BlockType::Empty);
+        code.local_get(first).local_get(second).i64_or().i64_const(1).i64_and().i32_wrap_i64().br_if(0);
+        compare.emit(code, first, second);
+        code.br_if(2).br(1).end();
+        code.block(BlockType::Empty);
+        self.float(code, compare.float(), first, second, into);
+        self.slow_call(code, op, &[first, second]);
+        code.local_set(into).end();
+        self.raise_on_error(code, into);
+        self.convention.paths.is_false(code, into);
+        code.br_if(0).br(1);
     }
 }
 
@@ -2206,6 +2240,41 @@ enum Compare {
     Gt,
     Le,
     Ge,
+}
+
+impl Compare {
+    fn of(intrinsic: Intrinsic) -> Option<Compare> {
+        match intrinsic {
+            Intrinsic::NumEq => Some(Compare::Eq),
+            Intrinsic::Lt => Some(Compare::Lt),
+            Intrinsic::Gt => Some(Compare::Gt),
+            Intrinsic::Le => Some(Compare::Le),
+            Intrinsic::Ge => Some(Compare::Ge),
+            _ => None,
+        }
+    }
+
+    /// Pushes whether the comparison holds for two fixnums, as an `i32`.
+    fn emit(self, code: &mut InstructionSink<'_>, first: u32, second: u32) {
+        code.local_get(first).local_get(second);
+        match self {
+            Compare::Eq => code.i64_eq(),
+            Compare::Lt => code.i64_lt_s(),
+            Compare::Gt => code.i64_gt_s(),
+            Compare::Le => code.i64_le_s(),
+            Compare::Ge => code.i64_ge_s(),
+        };
+    }
+
+    fn float(self) -> FloatOp {
+        match self {
+            Compare::Eq => FloatOp::Eq,
+            Compare::Lt => FloatOp::Lt,
+            Compare::Gt => FloatOp::Gt,
+            Compare::Le => FloatOp::Le,
+            Compare::Ge => FloatOp::Ge,
+        }
+    }
 }
 
 /// Returns the branch depth of `target` from inside the blocks of a switch: the innermost block is the first target's.

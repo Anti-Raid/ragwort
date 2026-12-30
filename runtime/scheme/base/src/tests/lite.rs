@@ -2370,3 +2370,39 @@ fn a_counter_that_changes_last_cannot_be_told_apart() {
     let found = on_both(program);
     assert!(found.starts_with("(((3 (2 1 0)) (3 2) (3 3) (9 (10 9 8 7 6 5 4 3 2)) (2 1 0) (3 (4 (3 2 20 0)))") && found.ends_with(" 9 (failed failed failed) 9)"), "{found}");
 }
+
+/// Compiled code makes no boolean for a test that only its branch reads. The branch must go where the value would send it.
+#[test]
+fn a_test_decides_the_same_as_a_branch_and_as_a_value() {
+    let mut program = String::from("(define (caught f a b) (guard (e (#t (error-object-irritants e))) (f a b)))\n");
+    let mut names = String::new();
+    let tests = ["(< a b)", "(<= a b)", "(> a b)", "(>= a b)", "(= a b)", "(= a 5)", "(< 5 a)", "(eq? a b)", "(eq? a 5)", "(null? a)", "(pair? a)", "(not a)", "(rg/intr fixnum? a)", "(string? a)", "(symbol? a)", "(boolean? b)", "(procedure? a)", "(number? a)"];
+    for (index, test) in tests.iter().enumerate() {
+        for (place, body) in [
+            format!("(let ((held {test})) (list held (if held 'yes 'no)))"),
+            format!("(if {test} 'yes 'no)"),
+            format!("(if (not {test}) 'no 'yes)"),
+            // The arms meet again, and go on with a value that they changed.
+            format!("(let ((c 1)) (if {test} (set! c (list a c)) #f) (list c b))"),
+            format!("(and {test} (or (eq? a b) {test}) (list b))"),
+            // The jump back is in one arm, and then in the other.
+            format!("(let loop ((n 0) (a a)) (if {test} (if (= n 3) (list n a) (loop (+ n 1) a)) (list 'out n)))"),
+            format!("(let loop ((n 0) (a a)) (if {test} (list 'out n) (if (= n 3) (list n a) (loop (+ n 1) a))))"),
+            // An error goes to the guard around the branch.
+            format!("(let ((kept (list a b))) (guard (e (#t (list 'inner kept))) (if {test} (list 'yes kept) (list 'no kept))))"),
+        ].iter().enumerate()
+        {
+            program += &format!("(define (test-{index}-{place} a b) {body})\n");
+            names += &format!(" test-{index}-{place}");
+        }
+    }
+    program += &format!("
+        (define values (list 5 -5 0 5.0 4.5 -0.0 4611686018427387904 1/2 \"s\" 'x '() '(1) #t #f #nil car))
+        (define tests (vector{names}))
+        (define (all f) (map (lambda (a) (map (lambda (b) (caught f a b)) values)) values))
+        (let loop ((n 0) (found '())) (if (= n (vector-length tests)) found (loop (+ n 1) (cons (all (vector-ref tests n)) found))))");
+    let found = on_both(&program);
+    for part in ["yes", "no", "(out 0)", "(3 5)", "(inner (5 x))", "(x 5)"] {
+        assert!(found.contains(part), "nothing gives {part}");
+    }
+}
