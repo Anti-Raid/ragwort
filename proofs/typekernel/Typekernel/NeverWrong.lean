@@ -1,5 +1,6 @@
 import Typekernel.RunData
 import Typekernel.Declared
+import Typekernel.RecursionRuns
 
 /-!
 # Accepted programs never misuse a value
@@ -51,19 +52,15 @@ theorem AnyTele.calls {T : Term} (h : AnyTele T) (σ : Nat → Term) : T.subst �
 
 theorem hasBase_real {b : Base} {s : Stage} {a : Term} {v : Value} (h : AnyReal s a v) (hb : State.hasBase b v = true) :
     baseMeaning b a ∧ (baseMeaning b).real s a v := by
-  have ha := h.agrees
-  cases b with
-  | any => obtain ⟨w, s, h1, h2, _⟩ := ha; exact ⟨⟨w, s, h1, h2⟩, h⟩
-  | _ =>
-    cases v with
-    | lit l =>
-      have hl := steps_of_agrees ha
-      cases l <;>
-        first
-        | exact ⟨⟨_, hl⟩, ⟨_, hl⟩, _, hl, rfl⟩
-        | exact ⟨hl, hl, _, hl, rfl⟩
-        | cases hb
-    | _ => simp [State.hasBase] at hb
+  by_cases any : b = .any
+  · subst any; exact ⟨h.canon, h⟩
+  cases v with
+  | lit l =>
+    have hl := steps_of_agrees h.agrees
+    have holds : b.holds l = true := by cases b <;> first | exact absurd rfl any | exact hb
+    have mem := (baseMem_iff any).mpr ⟨l, holds, hl⟩
+    exact ⟨mem, baseReal_lit any mem hl⟩
+  | _ => cases b <;> first | exact absurd rfl any | cases hb
 
 /-! ## What each judgment promises about runs -/
 
@@ -199,7 +196,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
       exact ⟨P, hP⟩
     · rw [closed] at hP
       exact .value hg (v := .lit l) (fun _ => rfl) fun u _ _ => lit_real hP u
-  | sort | base | falsum | data | boxOf | nullable | effect | resumption | eqType | refl | proof | tele => intro hp; cases hp
+  | sort | base | falsum | data | boxOf | nullable | such | passes | partType | partField | partTrans | effect | resumption | eqType | refl | proof | tele => intro hp; cases hp
   | lam hT ht _ iht =>
     intro hp
     obtain ⟨⟨b, k, hb, hk⟩, value, real⟩ := iht hp
@@ -467,8 +464,32 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     obtain ⟨n, Q', R', _, rfl, hslot, jQ, jR⟩ := hv
     refine outSafe_next.mpr (runA u hu (.request (.effect n) :: frames) heap hh
       (hframes.push (hg.mono hu) (fun _ => rfl) fun w hw _ frames hframes v heap c hh hv => ?_))
-    exact hframes.performs (hg.mono (le_trans hw hu)) hh c (lookup hw hslot) ((hPQ.join jQ).holds (hv.prog (member ha fit hPQ))) (hP.join jR)
-      fun _ _ h => h
+    obtain ⟨b, hb, hv⟩ := hv.prog (member ha fit hPQ)
+    -- The type of the answer does not mention the request.
+    have plain : Join (answerTo ((constant Q R).subst σ) b) (R.subst σ) := by
+      have e : ((R.shift 1).subst (liftSubst σ)).inst b = R.subst σ := by rw [subst_cons, same_type_cons]
+      refine (Join.one (.param (.refl _) (.refl _) (.refl _))).trans ((Join.one (.body (.refl _))).trans ?_)
+      show Join (((R.shift 1).subst (liftSubst σ)).inst b) _
+      rw [e]
+      exact .refl _
+    exact hframes.performs (hg.mono (le_trans hw hu)) hh c (lookup hw hslot) ⟨PQ, hPQ.join jQ, hb, (hPQ.lasting b _).later hv⟩
+      (hP.join (plain.symm.trans (jR.node (.refl _)))) fun _ _ h => h
+  | @performFor p Γ f a Q F δ U V hf ha hr ihf iha _ =>
+    intro hp
+    subst hp
+    refine ⟨sound hdata hr rfl, fun s hg σ ρ fit r P hP => ?_⟩
+    obtain ⟨PE, hPE, run⟩ := Works.run ihf rfl s hg σ ρ fit r.left
+    obtain ⟨PQ, hPQ, runA⟩ := Works.run iha rfl s hg σ ρ fit r.right
+    refine push_run hg (frame := .performed ρ a.erase) (fun _ _ => rfl) (fun _ => rfl) run fun u hu _ frames hframes v heap c hh hv => ?_
+    obtain ⟨e, _, hv⟩ := hv.prog (member hf fit hPE)
+    rw [hPE.unique ⟨0, .effect _ _⟩] at hv
+    obtain ⟨n, Q', R', _, rfl, hslot, jQ, jR⟩ := hv
+    refine outSafe_next.mpr (runA u hu (.request (.effect n) :: frames) heap hh
+      (hframes.push (hg.mono hu) (fun _ => rfl) fun w hw _ frames hframes v heap c hh hv => ?_))
+    have hv : PQ.real w (a.subst σ) v := hv
+    have hP : Means (answerTo (F.subst σ) (a.subst σ)) P := hP
+    exact hframes.performs (hg.mono (le_trans hw hu)) hh c (lookup hw hslot) ⟨PQ, hPQ.join jQ, member ha fit hPQ rfl, (hPQ.lasting _ _).later hv⟩
+      (hP.join (jR.node (.refl _))) fun _ _ h => h
   | @handle p Γ t hs B ε U V ht harms hr iht iharms _ =>
     intro hp
     subst hp
@@ -481,7 +502,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
   | armsDone =>
     intro _ s hg σ ρ _ _ P hP body done ok run u hu frames c heap hh hframes
     exact outSafe_next.mpr (run u hu _ heap hh (hframes.handler hP (hg.mono hu) fun arm ha => (ok arm ha).mono hu))
-  | @armsArm p Γ π f Q R K t rest B l ε U V W hf hK hKt ht allowed _ ihf _ iht ihrest =>
+  | @armsArm p Γ π f Q F S K t rest l ε U V W B hf hS hK hKt ht allowed _ ihf _ iht ihrest =>
     intro hp s hg σ ρ fit r P hP work done ok run u hu frames c heap hh hframes
     subst hp hK
     obtain ⟨PE, hPE, runE⟩ := Works.run ihf rfl s hg σ ρ fit r.left.left
@@ -496,20 +517,24 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     rcases List.mem_append.mp ha with ha | ha
     · exact (ok arm ha).mono hws
     cases List.mem_singleton.mp ha
-    refine ⟨Q', R', hslot, fun x hx v inner used hreq hused continues => ?_⟩
-    obtain ⟨PQ, q, hPQ, hq, later⟩ := hreq
+    refine ⟨Q', R', hslot, fun x hx q v inner used hreq hused continues => ?_⟩
+    obtain ⟨PQ, hPQ, hq, later⟩ := hreq
     have hPQ : Means (Q.subst σ) PQ := hPQ.join jQ.symm
     have fit1 := single (π := .many) fit hPQ hq
     -- The continuation as a value of the type `K`.
     obtain ⟨PK, hPK⟩ := ofSort hKt fit1
-    have form : (resumption (R.shift 1) (B.shift 1)).subst (cons q σ) = resumption (R.subst σ) (B.subst σ) := by
-      show resumption ((R.shift 1).subst (cons q σ)) ((B.shift 1).subst (cons q σ)) = _
-      rw [same_type_cons, same_type_cons]
-    have same : PK = .resumption (R.subst σ) (B.subst σ) := (form ▸ hPK).unique ⟨0, .resumption _ _⟩
+    have form : (resumption S (B.shift 1)).subst (cons q σ) = resumption (S.subst (cons q σ)) (B.subst σ) := by
+      show resumption _ ((B.shift 1).subst (cons q σ)) = _
+      rw [same_type_cons]
+    have same : PK = .resumption (S.subst (cons q σ)) (B.subst σ) := (form ▸ hPK).unique ⟨0, .resumption _ _⟩
     subst same
-    have memK : (Meaning.resumption (R.subst σ) (B.subst σ)) (address used) := ⟨used, .refl _⟩
-    have realK : x.Later fun y => (Meaning.resumption (R.subst σ) (B.subst σ)).real y (address used) (.resume inner used) :=
-      fun j hj => ⟨inner, used, R', B.subst σ, .refl _, rfl, hused, jR, .refl _, continues j hj⟩
+    have answer : Join (S.subst (cons q σ)) (answerTo R' q) := by
+      have h : Join _ (answerTo ((F.shift 1).subst (cons q σ)) q) := hS.join fit1.fills
+      rw [same_type_cons] at h
+      exact h.trans (jR.node (.refl _))
+    have memK : (Meaning.resumption (S.subst (cons q σ)) (B.subst σ)) (address used) := ⟨used, .refl _⟩
+    have realK : x.Later fun y => (Meaning.resumption (S.subst (cons q σ)) (B.subst σ)).real y (address used) (.resume inner used) :=
+      fun j hj => ⟨inner, used, answerTo R' q, B.subst σ, .refl _, rfl, hused, answer, .refl _, continues j hj⟩
     have env1 := fresh (U := V.outside) (π := .many) (val := none) (v := v) (r.left.right.mono (le_trans hx hws)) hPQ rfl fun _ => later
     have env2 := fresh (U := V) (π := π) (val := none) (v := .resume inner used) env1 hPK allowed fun _ => realK
     have fit2 := single (π := π) fit1 hPK memK
@@ -738,7 +763,7 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     have fine := hgw.write hh hslot (.inr ((hPA.join j).holds (hy.prog (member ha f hPA))))
     rw [Means.base_inv (b := .void) hQ] at hf
     exact outSafe_next.mpr (hf.value fine fun _ _ => ⟨lit .void, .refl _, .refl _, _, .refl _, rfl⟩)
-  | @downData p Γ x q d U D hD hT hx hq hr ihx _ _ =>
+  | @downData p Γ x q d ps U D hD hT hx hq hr ihx _ _ =>
     intro hp
     refine ⟨sound hdata hr rfl, fun s hg σ ρ f r Q hQ => ?_⟩
     obtain ⟨P, hP, run⟩ := Works.run ihx hp s hg σ ρ f r
@@ -746,11 +771,39 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     rw [hE.unique ⟨0, .eq _ _ _⟩] at hq
     refine run.weakenFrom fun u v hu hv => ?_
     rw [Means.base_inv (b := .any) hP] at hv
-    exact any_data (hdata _ _ hD) hT (hg.mono hu) hv hq hQ
+    obtain ⟨args, closed⟩ := anyArgs_closed hT
+    have hQ : Means (dataType d (ps.subst σ)) Q := hQ
+    rw [closed] at hQ
+    exact any_data (hdata _ _ hD) hT args (hg.mono hu) hv hq hQ
   | asProg ht hr iht _ =>
     intro hp
     refine ⟨sound hdata hr rfl, fun s hg σ ρ f r P hP => ?_⟩
     exact ((iht hp).2 s hg σ ρ f r P hP).weaken fun _ _ hv => hv.prog (member ht f hP)
+  | @fix p Γ F T measure A o _ U hT total fits hmeasure hF _ _ ihF =>
+    intro hp
+    refine ⟨fun σ f => (sound hdata (.fix hT total fits hmeasure hF) rfl σ f).imp fun _ h => h.1, fun s hg σ ρ f r P hP => ?_⟩
+    obtain ⟨PF, hPF, run⟩ := Works.run ihF hp s hg σ ρ f (r.inside (by decide))
+    refine push_run hg (frame := .fix T.pis) (fun _ _ => rfl) (fun _ => rfl) run fun w hle _ frames hf v heap c hh hv => ?_
+    have mem := member hF f hPF rfl
+    obtain ⟨b, hb⟩ := (total.addLast .many (selfType o measure T)).ending
+    obtain ⟨RF, hRF, rfl⟩ := hPF.function_inv (ending_subst hb)
+    obtain ⟨b', hbT⟩ := total.ending
+    obtain ⟨RT, hRT, rfl⟩ := hP.function_inv (ending_subst hbT)
+    have hgw := hg.mono hle
+    refine outSafe_next.mpr (hf.value hh fun k hk => ⟨⟨_, _, .refl _, rfl, rfl⟩, rfl, ?_⟩)
+    have hle := upto_le (s := w) (Nat.le_of_lt hk)
+    exact fix_real total fits (fun as τ B hi => sound hdata hmeasure rfl τ (Fits.scope hi f)) hRF mem.2 (hgw.mono hle)
+      (hRF.real_mono hv.2.2 hle) hRT
+  | @cast p Γ t q A a b _ ε U B ht hq hB iht _ _ =>
+    intro hp
+    refine ⟨fun σ f => ofSort hB f, fun s hg σ ρ f r Q hQ => ?_⟩
+    obtain ⟨E, hE, eq⟩ := sound hdata hq rfl σ f
+    rw [hE.unique ⟨0, .eq _ _ _⟩] at eq
+    have eq : Join (a.subst σ) (b.subst σ) := eq
+    have hP : Means ((B.inst a).subst σ) Q := by
+      rw [inst_subst] at hQ ⊢
+      exact hQ.join (join_inst (B.subst (liftSubst σ)) eq).symm
+    exact ((iht hp).2 s hg σ ρ f r Q hP).weaken fun _ _ hv => Out.join hQ hv (Join.one (.down (.refl _))).symm
   | conv _ e hB iht _ =>
     intro hp
     refine ⟨fun σ f => ofSort hB f, fun s hg σ ρ f r P hP => ?_⟩
@@ -767,6 +820,18 @@ theorem works {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Works j :
     cases ε with
     | total => exact fits.2 i _ v hi (mem rfl) hv
     | prog => obtain ⟨a, ha, hv⟩ := hv; exact ⟨a, fits.1 a ha, fits.2 i a v hi ha hv⟩
+  | @widen p Γ t A B _ ε U ht hw hB iht _ _ =>
+    intro hp
+    refine ⟨fun σ f => ofSort hB f, fun s hg σ ρ f r Q hQ => ?_⟩
+    obtain ⟨P, hP, run⟩ := Works.run iht hp s hg σ ρ f r
+    refine run.weakenFrom fun i v hi hv => ?_
+    have move := sound hdata hw (i.steps + 1) σ f P Q hP hQ
+    obtain ⟨a, ha, hv⟩ : P.Prog i v := by
+      cases ε with
+      | total => exact ⟨_, member ht f hP rfl, hv⟩
+      | prog => exact hv
+    obtain ⟨b, hb, move⟩ := move a ha
+    exact ⟨b, hb, move i v (hg.mono hi) (Nat.lt_succ_self _) hv⟩
   | down hx narrows hq ihx _ =>
     intro hp
     refine ⟨fun σ f => ?_, fun s hg σ ρ f r Q hQ => ?_⟩
@@ -869,7 +934,7 @@ theorem never_wrong {M : Module} (hM : M.Good) {t A : Term} {ε : Mode} {U : Use
   let _ : Decls := ⟨M.data⟩
   let s := start (n + 1)
   have env : Env s [] var [] U := fun i hi => absurd (scoped_of_ok h i (Nat.zero_le i)) hi
-  obtain ⟨P, _, run⟩ := Works.run (works (facts_of_good hM fun _ _ h => h) h) rfl s (start_good _) var [] (.nil _) env
+  obtain ⟨P, _, run⟩ := Works.run (works (facts_of_good hM (fun _ _ h => h) hM.wide) h) rfl s (start_good _) var [] (.nil _) env
   exact run s (le_refl s) [] [] (start_fine _) (accepts_nil s _) n (Nat.lt_succ_self n)
 
 end Typekernel

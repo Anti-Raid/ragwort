@@ -248,6 +248,7 @@ end
 structure Sound (N : Module) : Prop where
   declared : ∀ e E, N.data e = some E → Decls.data e = some E
   good : N.Good
+  wide : CovariantDecls
   sound : ∀ e E, N.data e = some E → ∀ j, Ok (N.before E.group) j → Sem j
 
 section
@@ -322,11 +323,11 @@ theorem usable_of_recursive {d m : Nat} {D : Data} (hD : N.data d = some D) (hm 
     | .type A => Usable N l (A.subst σ)
     | .calls T => UsableAt N l (.calls (T.subst σ))
     | .total T => UsableAt N l (.total (T.subst σ))
-    | .args K positive ps => ArgsFit N l σ K positive ps := by
+    | .args K positive _ ps => ArgsFit N l σ K positive ps := by
   have sem := hN.sound d D hD
   have start {σ : Nat → Term} {e : Nat} {E : Data} {ps : Term} (hE : N.data e = some E) (ih : ArgsFit N l σ E.ty E.positive ps) :
       Usable N l (dataType e (ps.subst σ)) := by
-    obtain ⟨closed, n, params, _⟩ := hN.good e E hE
+    obtain ⟨closed, _, n, params, _⟩ := hN.good e E hE
     obtain ⟨as, Γ', uses', m', rest, ho, hm', f', e'⟩ := ih params .start ((closed.subst_eq _).trans (closed.subst_eq _).symm) .nil
     rw [show ps.subst σ = argsOf as done from e'.symm]
     exact .data hE ho hm' f'.fits f'.usable
@@ -368,7 +369,7 @@ theorem usable_of_recursive {d m : Nat} {D : Data} (hD : N.data d = some D) (hm 
     cases hK with
     | done => cases e; exact ⟨as, _, _, _, _, ho, Nat.le_trans hn hm, f', rfl⟩
     | fixed | positive => cases e
-  | @fixed uses Γ Δ P K positive p ps hr hp _ _ ih =>
+  | @fixed uses Γ Δ P K positive exact p ps hr hp _ _ ih =>
     intro σ f M n E as Γ' uses' K' hK ho e f'
     cases hK with
     | done => cases e
@@ -381,7 +382,7 @@ theorem usable_of_recursive {d m : Nat} {D : Data} (hD : N.data d = some D) (hm 
       obtain ⟨as', Γ'', uses'', m', rest, h1, h2, h3, h4⟩ := ih f hK' (.fixed (a := p.subst σ) ho hr) (by
         rw [envOf_add, inst_cons, ← subst_cons, ← subst_cons]; exact congrArg (fun t => Term.inst t (p.subst σ)) eK) (by rw [envOf_add]; exact f'.plain hQ hp)
       exact ⟨as', Γ'', uses'', m', rest, h1, h2, h3, h4.trans (argsOf_add _ _ _)⟩
-  | @nested uses Γ Δ k K positive p ps hr _ _ ihp ih =>
+  | @nested uses Γ Δ k K positive exact p ps hr _ _ _ ihp ih =>
     intro σ f M n E as Γ' uses' K' hK ho e f'
     cases hK with
     | done => cases e
@@ -431,7 +432,7 @@ theorem contained : Contained (Known l) (Unexplained N l) where
   data := by
     rintro A ⟨hn, e, E, as, Γ, uses, m, rest, j, hE, ho, hm, f⟩
     refine ⟨hn, e, E, _, j, argsOf_isArgs as, hN.declared e E hE, by rw [ho.pis, argsOf_count]; rfl, fun c C hC => ?_⟩
-    obtain ⟨_, n, _, ctors⟩ := hN.good e E hE
+    obtain ⟨_, _, n, _, ctors⟩ := hN.good e E hE
     have hctor := (ctors C (List.mem_of_getElem? hC)).2
     obtain ⟨Δ, cells, hc, hcells⟩ := ho.ctor hctor
     rw [fieldsFor_mark hctor.telescope, argsOf_count, argsOf_subst, hcells, List.drop_left' (by simp)]
@@ -875,40 +876,42 @@ theorem ctor_member {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) (tele : Tel
 omit hD in
 /-- What a declaration that claims to be safe says about the types in it, for less than `n` steps. `types` is what is known about the data
 types of the module, for as many steps. -/
-theorem safe_nested {n g m : Nat} (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps))
+theorem safe_nested {n g m : Nat} (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n E.exact ps → SafeBelow n (dataType e ps))
     (hs : ∀ j, Ok (N.before g) j → Sem j) {D : Data} (safe : D.safe = true) {uses : List Bool} {Γ Δ : Ctx} {nested : Nested}
     (h : Recursive (N.before g) (N.group g) D m uses Γ Δ nested) : ∀ {σ : Nat → Term}, Fills Δ σ → SafeVars n Δ σ →
     (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
     match nested with
     | .type A => SafeBelow n (A.subst σ)
-    | .args _ _ ps => IsArgs ps ∧ SafeList n (ps.subst σ)
+    | .args _ _ exact ps => IsArgs ps ∧ SafeList n exact (ps.subst σ)
     | _ => True := by
   induction h with
   | plain _ _ hA => exact fun f g _ => hs _ (hA safe) n _ f g
   | var hu => exact fun _ _ u => u _ hu
   | nullable _ ih => exact fun f g u => (ih f g u).nullable
-  | boxOf open_ | program open_ | function open_ => rw [safe] at open_; cases open_
+  | program open_ | function open_ => rw [safe] at open_; cases open_
+  | boxOf hA => exact fun f _ _ => (SafeBelow.box n).join (((hA safe).join f).node (.refl _))
   | group hE hsafe _ ih => exact fun f g u => types _ _ (group_data hE).2 (hsafe safe) _ ((ih f g u).1.subst _) (ih f g u).2
   | data hE hsafe _ ih => exact fun f g u => types _ _ (before_data hE).2 (hsafe safe) _ ((ih f g u).1.subst _) (ih f g u).2
   | gives | takes | takesPlain | returns | needs => exact fun _ _ _ => trivial
   | done => exact fun _ _ _ => ⟨.done, trivial⟩
-  | fixed _ _ hp _ ih => exact fun f g u => ⟨.arg (ih f g u).1, hs _ (hp safe) n _ f g, (ih f g u).2⟩
-  | nested _ _ _ ihp ih => exact fun f g u => ⟨.arg (ih f g u).1, ihp f g u, (ih f g u).2⟩
+  | fixed _ _ hp _ ih =>
+    exact fun f g u => ⟨.arg (ih f g u).1, rfl, hs _ (hp safe).1 n _ f g, fun h => ((hp safe).2 h).join f, (ih f g u).2⟩
+  | nested _ _ he _ ihp ih => exact fun f g u => ⟨.arg (ih f g u).1, rfl, ihp f g u, fun h => (he safe h).join f, (ih f g u).2⟩
 
 omit hD in
 /-- Untyped code may have each field of a type that claims to be safe. -/
 theorem safe_fields {n g m params : Nat}
-    (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps))
+    (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n E.exact ps → SafeBelow n (dataType e ps))
     (hs : ∀ j, Ok (N.before g) j → Sem j) {D : Data} (safe : D.safe = true) {uses : List Bool} {Γ Δ : Ctx} {k : Nat} {mutable : Bool}
     {T : Term} {cells : List Bool} (h : FieldsOk (N.before g) (N.group g) d D params m Γ Δ uses k mutable T cells) :
-    ∀ {σ : Nat → Term}, Fills Γ σ → Fills Δ σ → SafeVars n Δ σ → (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
+    ∀ {σ : Nat → Term}, Fills Δ σ → SafeVars n Δ σ → (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
     ∀ {l : Nat} {R : FieldMeaning}, At l (markCells cells (T.subst σ)) (.fields R) → ∀ {u : Stage}, u.Good → u.steps < n → ∀ {fs parts},
     R.real u fs parts → ∀ x ∈ parts, PartOpen u x := by
   -- The step from one field to the later ones.
-  have next {Γ Δ : Ctx} {uses cells : List Bool} {σ : Nat → Term} {π : Count} {A T : Term} {e e' : Entry} (ht : Telescope T) (fΓ : Fills Γ σ)
-      (fΔ : Fills Δ σ) (hΔ : SafeVars n Δ σ) (hu : ∀ i, uses[i]? = some true → SafeBelow n (σ i)) (he : e.val = none) (he' : e'.val = none)
+  have next {Δ : Ctx} {uses cells : List Bool} {σ : Nat → Term} {π : Count} {A T : Term} {e' : Entry} (ht : Telescope T)
+      (fΔ : Fills Δ σ) (hΔ : SafeVars n Δ σ) (hu : ∀ i, uses[i]? = some true → SafeBelow n (σ i)) (he' : e'.val = none)
       (hsafe : e'.safe = false) (hA : π ≠ .erased → SafeBelow n (A.subst σ))
-      (ih : ∀ {σ : Nat → Term}, Fills (e :: Γ) σ → Fills (e' :: Δ) σ → SafeVars n (e' :: Δ) σ →
+      (ih : ∀ {σ : Nat → Term}, Fills (e' :: Δ) σ → SafeVars n (e' :: Δ) σ →
         (∀ i, (false :: uses)[i]? = some true → SafeBelow n (σ i)) →
         ∀ {l : Nat} {R : FieldMeaning}, At l (markCells cells (T.subst σ)) (.fields R) → ∀ {u : Stage}, u.Good → u.steps < n → ∀ {fs parts},
         R.real u fs parts → ∀ x ∈ parts, PartOpen u x)
@@ -925,104 +928,196 @@ theorem safe_fields {n g m params : Nat}
       · exact .inl rfl
       · exact .inr (.inr ⟨a, (hA hπ).enters P ⟨l, hP⟩ u a v hg hn ha hv⟩)
     | tail _ hx =>
-      refine ih (fills_next fΓ he a) (fills_next fΔ he' a) (hΔ.next fun h => by rw [hsafe] at h; cases h) (fun i h => ?_) hR' hg hn hmore x hx
+      refine ih (fills_next fΔ a fun _ h => by rw [he'] at h; cases h) (hΔ.next fun h => by rw [hsafe] at h; cases h) (fun i h => ?_) hR' hg hn hmore x hx
       cases i with
       | zero => cases h
       | succ i => exact hu i h
   induction h with
   | done =>
-    intro σ _ _ _ _ l R hR u _ _ fs parts hr
+    intro σ _ _ _ l R hR u _ _ fs parts hr
     rw [mark_nil] at hR
     rw [Interp.fieldsEnd_inv hR] at hr
     rw [hr.2]
     exact fun _ h => by cases h
   | proof _ _ hT ih | erased _ _ hT ih =>
-    exact fun fΓ fΔ hΔ hu => next hT.telescope fΓ fΔ hΔ hu rfl rfl rfl (fun h => absurd rfl h) ih
+    exact fun fΔ hΔ hu => next hT.telescope fΔ hΔ hu rfl rfl (fun h => absurd rfl h) ih
   | field _ _ hA hT ih =>
-    exact fun fΓ fΔ hΔ hu => next hT.telescope fΓ fΔ hΔ hu rfl rfl rfl (fun _ => hs _ (hA safe) n _ fΔ hΔ) ih
+    exact fun fΔ hΔ hu => next hT.telescope fΔ hΔ hu rfl rfl (fun _ => hs _ (hA safe) n _ fΔ hΔ) ih
   | recursive _ hA hT ih =>
-    exact fun fΓ fΔ hΔ hu => next hT.telescope fΓ fΔ hΔ hu rfl rfl rfl (fun _ => safe_nested hN types hs safe hA fΔ hΔ hu) ih
+    exact fun fΔ hΔ hu => next hT.telescope fΔ hΔ hu rfl rfl (fun _ => safe_nested hN types hs safe hA fΔ hΔ hu) ih
   | @cell Γ Δ uses fields mutable A cells T _ hA hT ih =>
-    intro σ fΓ fΔ hΔ hu l R hR u hg hn fs parts hr
+    intro σ fΔ hΔ hu l R hR u hg hn fs parts hr
     obtain ⟨P, R', _, hR', rfl⟩ := Interp.fieldsCell_inv (A := A.subst σ) hR
     obtain ⟨a, rest, m, B, more, _, _, hw, j, rfl, hmore⟩ := hr
     have hR' := hR' a
     rw [mark_inst hT.telescope] at hR'
     intro x hx
     cases hx with
-    | head => exact .inr (.inl ⟨m, B, rfl, hw, ((hA safe).join fΓ).symm.trans j⟩)
+    | head => exact .inr (.inl ⟨m, B, rfl, hw, ((hA safe).join fΔ).symm.trans j⟩)
     | tail _ hx =>
-      refine ih (fills_next fΓ rfl a) (fills_next fΔ rfl a) (hΔ.next fun h => by cases h) (fun i h => ?_) hR' hg hn hmore x hx
+      refine ih (fills_next fΔ a fun _ h => by cases h) (hΔ.next fun h => by cases h) (fun i h => ?_) hR' hg hn hmore x hx
       cases i with
       | zero => cases h
       | succ i => exact hu i h
 
+omit hN hD in
+theorem drop_flag (flags : List Bool) (n : Nat) : (flags.drop n).headD false = flags.getD n false := by
+  simp [List.headD_eq_head?_getD, List.getD]
+
 omit hD in
 theorem safe_ctor {n g m params : Nat}
-    (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps))
+    (types : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n E.exact ps → SafeBelow n (dataType e ps))
     (hs : ∀ j, Ok (N.before g) j → Sem j) {D : Data} (safe : D.safe = true) {uses positive : List Bool} {Γ Δ : Ctx} {K T : Term} {cells : List Bool}
     (h : CtorOk (N.before g) (N.group g) d D m params Γ Δ uses K positive T cells) :
-    ∀ {σ : Nat → Term} {ps : Term}, IsArgs ps → K.pis = ps.argCount → SafeList n ps →
-    Fills Γ σ → Fills Δ σ → SafeVars n Δ σ → (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
+    ∀ {σ : Nat → Term} {ps : Term}, IsArgs ps → K.pis = ps.argCount → SafeList n (D.exact.drop params) ps →
+    Fills Δ σ → SafeVars n Δ σ → (∀ i, uses[i]? = some true → SafeBelow n (σ i)) →
     ∀ {l : Nat} {R : FieldMeaning}, At l (markCells (cells.drop ps.argCount) ((peel ps.argCount T).subst (argsSubst ps σ))) (.fields R) →
     ∀ {u : Stage}, u.Good → u.steps < n → ∀ {fs parts}, R.real u fs parts → ∀ x ∈ parts, PartOpen u x := by
   induction h with
   | fields hf =>
-    intro σ ps hps count _ fΓ fΔ hΔ hu l R hR
+    intro σ ps hps count _ fΔ hΔ hu l R hR
     cases hps with
     | arg => cases count
-    | done => exact safe_fields hN types hs safe hf fΓ fΔ hΔ hu hR
-  | fixed _ _ ih =>
-    intro σ ps hps count list fΓ fΔ hΔ hu l R hR
+    | done => exact safe_fields hN types hs safe hf fΔ hΔ hu hR
+  | @fixed params _ _ _ _ _ _ _ _ _ _ ih =>
+    intro σ ps hps count list fΔ hΔ hu l R hR
     cases hps with
     | done => cases count
     | @arg π a rest hrest =>
-      refine ih hrest (Nat.succ.inj count) list.2 (fills_next fΓ rfl a) (fills_next fΔ rfl a) (hΔ.next fun _ => list.1) (fun i h => ?_) hR
-      cases i with
-      | zero => cases h
-      | succ i => exact hu i h
-  | positive _ _ ih =>
-    intro σ ps hps count list fΓ fΔ hΔ hu l R hR
+      obtain ⟨_, safeA, exactA, list⟩ := list
+      rw [drop_flag] at exactA
+      rw [List.tail_drop] at list
+      refine ih hrest (Nat.succ.inj count) list (fills_next fΔ a fun v h => ?_) (hΔ.next fun _ => safeA) (fun i h => ?_) hR
+      · unfold Entry.param at h
+        split at h <;> rename_i he
+        · cases h; exact exactA he
+        · cases h
+      · cases i with
+        | zero => cases h
+        | succ i => exact hu i h
+  | @positive params _ _ _ _ _ _ _ _ _ _ ih =>
+    intro σ ps hps count list fΔ hΔ hu l R hR
     cases hps with
     | done => cases count
     | @arg π a rest hrest =>
-      refine ih hrest (Nat.succ.inj count) list.2 (fills_next fΓ rfl a) (fills_next fΔ rfl a) (hΔ.next fun h => by cases h) (fun i h => ?_) hR
-      cases i with
-      | zero => exact list.1
-      | succ i => exact hu i h
+      obtain ⟨_, safeA, exactA, list⟩ := list
+      rw [drop_flag] at exactA
+      rw [List.tail_drop] at list
+      refine ih hrest (Nat.succ.inj count) list (fills_next fΔ a fun v h => ?_) (hΔ.next fun h => by cases h) (fun i h => ?_) hR
+      · unfold Entry.hiddenParam at h
+        simp only at h
+        split at h <;> rename_i he
+        · cases h; exact exactA he
+        · cases h
+      · cases i with
+        | zero => exact safeA
+        | succ i => exact hu i h
+
+omit hN hD in
+/-- The arguments of a value in an `Any` get wider if they are all replaced by `Any`. -/
+theorem similar_any {n : Nat} {ps : Term} (hp : IsArgs ps) : ∀ {K : Term} {covariant exact : List Bool} {qs : Term}, SafeList n exact ps →
+    K.pis = ps.argCount → anyArgs K covariant exact = some qs →
+    IsArgs qs ∧ Similar n (.args covariant ps qs) ∧ (covariant.any id = false → Join ps qs) := by
+  induction hp with
+  | done =>
+    intro K covariant exact qs _ count h
+    unfold anyArgs at h
+    split at h
+    · cases count
+    · cases h; exact ⟨.done, .argsDone, fun _ => .refl _⟩
+    · cases h
+  | @arg π a rest hrest ih =>
+    intro K covariant exact qs list count h
+    unfold anyArgs at h
+    split at h
+    · split at h
+      · rename_i flags
+        obtain ⟨qs, hq, rfl⟩ := Option.map_eq_some_iff.mp h
+        obtain ⟨rfl, safe, isAny, list⟩ := list
+        obtain ⟨h1, h2, h3⟩ := ih list (Nat.succ.inj count) hq
+        refine ⟨.arg h1, ?_, fun none => ?_⟩
+        · by_cases wide : covariant.headD false = true
+          · refine .argsWide wide (.known fun P Q hP hQ x hx => ?_) h2
+            rw [Means.base_inv (b := .any) hQ]
+            exact ⟨x, safe.canon P hP x hx, fun s v hg hs hv => safe.enters P hP s x v hg hs hx hv⟩
+          · exact .argsSame (isAny (((Bool.or_eq_true _ _).mp flags).resolve_left wide)) h2
+        · have : covariant.headD false = false ∧ covariant.tail.any id = false := by
+            cases covariant with
+            | nil => exact ⟨rfl, rfl⟩
+            | cons => simpa using none
+          exact (isAny (((Bool.or_eq_true _ _).mp flags).resolve_left (by rw [this.1]; decide))).node (h3 this.2)
+      · cases h
+    · cases count
+    · cases h
 
 omit hD in
 /-- **A type that claims to be safe is safe.** What untyped code reads from a value takes a step, so a type that contains itself is no
 problem. -/
-theorem safe_data (n : Nat) : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType e ps) := by
+theorem safe_data (n : Nat) : ∀ e E, N.data e = some E → E.safe = true → ∀ ps, IsArgs ps → SafeList n E.exact ps → SafeBelow n (dataType e ps) := by
   induction n using Nat.strongRecOn with
   | _ n ih =>
     intro e E hE safe ps hps list
-    refine ⟨fun P hP s a v hg hs _ hv => ?_, .none fun T' h => by obtain ⟨_, rfl, _⟩ := data_steps h; rfl⟩
-    refine data_any (hN.declared e E hE) hps hP hg hv ⟨fun _ h => ?_, fun _ h => ?_, fun d c parts h k hk x hx => ?_⟩
+    have declared := hN.declared e E hE
+    refine ⟨fun P ⟨l, hP⟩ a ha => ?_, fun P hP s a v hg hs ha hv => ?_, .none fun T' h => by obtain ⟨_, rfl, _⟩ := data_steps h; rfl,
+      .none fun T' h => by obtain ⟨_, rfl, _⟩ := data_steps h; rfl⟩
+    · obtain ⟨_, _, _, _, _, _, mem⟩ := hP.data_inv hps
+      obtain ⟨c, C, fs, _, j, _⟩ := (mem a).mp ha
+      exact Canon.join ⟨_, _, .refl _, rfl⟩ j.symm
+    have keeps : s.Keeps v := by
+      rintro d c parts rfl t ht
+      refine (hg.mono ht).claim.mpr fun E' qs hE' hq m Q hQ => ?_
+      have real := (Means.good hP).2.2 _ _ _ _ hv ht
+      have same : d = e := by
+        obtain ⟨l, hP⟩ := hP
+        obtain ⟨_, _, _, _, _, _, reals⟩ := data_parts hps hP
+        obtain ⟨_, _, _, _, _, _, _, _, _, h, _⟩ := (reals s hg _ _).mp hv
+        cases h
+        rfl
+      subst same
+      rw [declared] at hE'
+      cases hE'
+      obtain ⟨l, hP'⟩ := hP
+      obtain ⟨_, _, hD', count, _⟩ := data_parts hps hP'
+      rw [declared] at hD'
+      cases hD'
+      have steps := Nat.lt_of_le_of_lt ht.steps hs
+      obtain ⟨hqs, sim, equal⟩ := similar_any hps (list.mono hps steps) count hq
+      have wide : Widens (t.steps + 1) (dataType d ps) (dataType d qs) := by
+        by_cases some : E.covariant.any id = true
+        · exact similar_widens hN.wide (.data (.refl _) (.refl _) declared some hps hqs sim)
+        · exact .same ((Join.refl _).node (equal (by simpa using some)))
+      obtain ⟨b, _, move⟩ := wide P Q ⟨l, hP'⟩ ⟨m, hQ⟩ a ha
+      have real := move t _ (hg.mono ht) (Nat.lt_succ_self _) real
+      obtain ⟨_, R, hD', _, hR, _, reals⟩ := data_parts hqs hQ
+      rw [declared] at hD'
+      cases hD'
+      obtain ⟨c', C, _, fs, parts', hC, _, _, hr, h, later⟩ := (reals t (hg.mono ht) _ _).mp real
+      cases h
+      exact ⟨_, C, _, fs, parts', hC, hR _ C hC, hr, rfl, later⟩
+    refine data_any hps hP hg hv keeps ⟨fun _ h => ?_, fun _ h => ?_, fun d c parts h k hk x hx => ?_⟩
     all_goals
       obtain ⟨l, hP⟩ := hP
       obtain ⟨E', R, hE', count, hR, _, reals⟩ := data_parts hps hP
-      rw [hN.declared e E hE] at hE'
+      rw [declared] at hE'
       cases hE'
       obtain ⟨c', C, as, fs, inner, hC, _, _, _, rfl, later⟩ := (reals s hg _ _).mp hv
       cases h
     rcases List.mem_append.mp hx with hx | hx
     · exact .inl (List.eq_of_mem_replicate hx)
-    obtain ⟨_, m, _, ctors⟩ := hN.good e E hE
+    obtain ⟨_, _, m, _, ctors⟩ := hN.good e E hE
     have hctor := (ctors C (List.mem_of_getElem? hC)).2
     have hR := hR _ C hC
     rw [fieldsFor_mark hctor.telescope] at hR
-    exact safe_ctor hN (ih s.steps hs) (hN.sound e E hE) safe hctor hps count (list.mono hps (Nat.le_of_lt hs)) (fun _ _ _ h => by cases h) (fun _ _ _ h => by cases h)
+    exact safe_ctor hN (ih s.steps hs) (hN.sound e E hE) safe hctor hps count (list.mono hps (Nat.le_of_lt hs)) (fun _ _ _ h => by cases h)
       (fun _ _ h => by cases h) (fun _ h => by simp at h) hR (hg.mono (upto_le (Nat.le_of_lt hk))) hk (later k hk) x hx
 
 /-- The facts about a type. -/
 theorem data_facts : DataFacts d D := by
-  obtain ⟨closed, l, params, ctors⟩ := hN.good d D hD
+  obtain ⟨closed, _, l, params, ctors⟩ := hN.good d D hD
   obtain ⟨_, L, type⟩ := params_type (N := N) (hN.sound d D hD) params
   obtain ⟨⟨m, hb⟩, RK, hRK, _⟩ := type var [] .nil
   have mem := type_member hN hD params [] [] .start .nil RK ⟨_, hRK⟩
-  refine ⟨hN.declared d D hD, closed, ?_, fun c C hC => ?_, fun safe n ps => safe_data hN n d D hD safe ps⟩
+  refine ⟨hN.declared d D hD, closed, ?_, fun c C hC => ?_, hN.wide, fun safe n ps => safe_data hN n d D hD safe ps⟩
   · refine ⟨_, ⟨L, .function (by rw [closed.subst_eq] at hb; exact hb) (by rw [closed.subst_eq] at hRK; exact hRK)⟩, fun _ => ?_, mem⟩
     exact ⟨_, .refl _, rfl⟩
   · obtain ⟨hclosed, hc⟩ := ctors C (List.mem_of_getElem? hC)
@@ -1059,11 +1154,38 @@ theorem Module.group_before (M : Module) {e f : Nat} (h : e < f) : (M.before f).
 theorem Module.Good.before {M : Module} (h : M.Good) (g : Nat) : (M.before g).Good := by
   intro e E hE
   obtain ⟨he, hE⟩ := before_data hE
-  rw [M.before_before (Nat.le_of_lt he), M.group_before he]
+  rw [M.before_before (Nat.le_of_lt he), M.before_before (Nat.succ_le_of_lt he), M.group_before he]
   exact h e E hE
 
+theorem Covariant.mono {look look' : Nat → Option Data} (known : ∀ e E, look e = some E → look' e = some E) {uses : List Bool} {c : Covariance}
+    (h : Covariant look uses c) : Covariant look' uses c := by
+  induction h with
+  | plain h => exact .plain h
+  | var h => exact .var h
+  | nullable _ ih => exact .nullable ih
+  | data hE wide _ ih => exact .data (known _ _ hE) wide ih
+  | done => exact .done
+  | same h _ ih => exact .same h ih
+  | wide h _ _ ih1 ih2 => exact .wide h ih1 ih2
+
+theorem CovariantCtor.mono {look look' : Nat → Option Data} (known : ∀ e E, look e = some E → look' e = some E) {uses covariant cells : List Bool}
+    {K T : Term} (h : CovariantCtor look uses K covariant T cells) : CovariantCtor look' uses K covariant T cells := by
+  induction h with
+  | fields h =>
+    refine .fields ?_
+    induction h with
+    | done => exact .done
+    | field hA _ ih => exact .field (hA.mono known) ih
+    | cell hA _ ih => exact .cell hA ih
+  | param _ ih => exact .param ih
+
+/-- In a program, the declared types are those of its module. -/
+theorem Module.Good.wide {M : Module} (hM : M.Good) : @CovariantDecls ⟨M.data⟩ :=
+  fun d D hD wide C hC => ((hM d D hD).2.1 wide C hC).mono fun _ _ h => (before_data h).2
+
 /-- **Accepted declarations are right.** -/
-theorem facts_of_good {M : Module} (hM : M.Good) (all : ∀ d D, M.data d = some D → Decls.data d = some D) : M.Facts := by
+theorem facts_of_good {M : Module} (hM : M.Good) (all : ∀ d D, M.data d = some D → Decls.data d = some D)
+    (wide : CovariantDecls) : M.Facts := by
   have groups : ∀ g d D, M.data d = some D → D.group = g → DataFacts d D := by
     intro g
     induction g using Nat.strongRecOn with
@@ -1074,7 +1196,7 @@ theorem facts_of_good {M : Module} (hM : M.Good) (all : ∀ d D, M.data d = some
         obtain ⟨hf, hF⟩ := before_data hF
         exact ih F.group (Nat.lt_of_lt_of_le hf he) f F hF rfl
       have hN : Sound (M.before (g + 1)) := by
-        refine ⟨fun e E hE => all e E (before_data hE).2, hM.before _, fun e E hE => ?_⟩
+        refine ⟨fun e E hE => all e E (before_data hE).2, hM.before _, wide, fun e E hE => ?_⟩
         obtain ⟨he, hE⟩ := before_data hE
         rw [M.before_before (Nat.le_of_lt he)]
         exact fun j h => sound (M := M.before E.group) (facts (Nat.le_of_lt_succ he)) h
@@ -1093,7 +1215,7 @@ theorem no_proof_of_false {M : Module} (hM : M.Good) (t : Term) (U : Uses) :
     ¬ Ok M (.term .erased [] t (atom .false) .total U) := by
   let _ : Decls := ⟨M.data⟩
   intro h
-  obtain ⟨P, hP, ht⟩ := sound (facts_of_good hM fun _ _ h => h) h rfl var (.nil _)
+  obtain ⟨P, hP, ht⟩ := sound (facts_of_good hM (fun _ _ h => h) hM.wide) h rfl var (.nil _)
   rw [hP.unique ⟨0, .falsum⟩] at ht
   exact ht
 

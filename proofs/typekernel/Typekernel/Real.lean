@@ -74,7 +74,7 @@ inductive Slot where
   | box (A : Term)
   /-- An assigned or `letrec` variable, which can still be without a value. -/
   | cell (A : Term)
-  /-- An effect with requests of type `Q` and answers of type `R`. -/
+  /-- An effect with requests of type `Q`. The function `R` gives the type of the answer to each request. -/
   | effect (Q R : Term)
   /-- Something that only the machine reads. -/
   | mark
@@ -91,6 +91,8 @@ inductive Claim where
   | fields (d c : Nat) (ps fs : Term) (parts : List Value)
   /-- As soon as one step is taken, `v` stands for some term of type `A`. -/
   | value (A : Term) (v : Value)
+  /-- The same for the term `a`. -/
+  | stands (A a : Term) (v : Value)
 
 structure Stage where
   /-- `right n W claim`: for `n` steps, the claim holds if `W` are the types of the heap. `Heap.lean` gives the real definition. -/
@@ -167,9 +169,9 @@ def AcceptsAt (E Q : Stage → Value → Prop) (s : Stage) (frames : List Frame)
   ∀ u : Stage, (_ : u ≤ s) → ∀ k, (_ : u.steps = k + 1) → ∀ heap, u.Fine heap →
     (∀ c e, E (u.upto k) e → OutSafe u.steps (State.raise ⟨c, frames, heap⟩ e)) ∧
     (∀ v, Q (u.upto k) v → Safe u.steps ⟨.value v, frames, heap⟩) ∧
-    ∀ c inner id A R v, u.world[id]? = some (.effect A R) → u.right u.steps u.world (.value A v) → State.findHandler id inner = none →
+    ∀ c inner id A R a v, u.world[id]? = some (.effect A R) → u.right u.steps u.world (.stands A a v) → State.findHandler id inner = none →
       (∀ c e, E (u.upto k) e → OutSafe u.steps (State.raise ⟨c, inner ++ frames, heap⟩ e)) →
-      (∀ t : Stage, (_ : t ≤ u.upto k) → ∀ outer, AcceptsAt E Q t outer → AcceptsAt E (u.Answers R) t (inner ++ outer)) →
+      (∀ t : Stage, (_ : t ≤ u.upto k) → ∀ outer, AcceptsAt E Q t outer → AcceptsAt E (u.Answers (Term.answerTo R a)) t (inner ++ outer)) →
       OutSafe u.steps (State.perform ⟨c, inner ++ frames, heap⟩ id v)
 termination_by s.steps
 decreasing_by
@@ -192,8 +194,8 @@ theorem acceptsAt_congr : ∀ {n : Nat} {s : Stage} {E E' Q Q' : Stage → Value
     obtain ⟨h1, h2, h3⟩ := h u hu k hk heap hh
     have hE' (e : Value) : E (u.upto k) e ↔ E' (u.upto k) e := hE _ e (by simp only [upto]; omega)
     refine ⟨fun c e he => h1 c e ((hE' e).mpr he), fun v hv => h2 v ((hQ _ v (by simp only [upto]; omega)).mpr hv), ?_⟩
-    intro c inner id A R v hw hv hi raises after
-    refine h3 c inner id A R v hw hv hi (fun c e he => raises c e ((hE' e).mp he)) fun t ht outer ho => ?_
+    intro c inner id A R a v hw hv hi raises after
+    refine h3 c inner id A R a v hw hv hi (fun c e he => raises c e ((hE' e).mp he)) fun t ht outer ho => ?_
     have less := ht.steps
     simp only [upto] at less
     have hE (u : Stage) (v : Value) (h : u.steps < k) : E u v ↔ E' u v := hE u v (by omega)
@@ -207,7 +209,7 @@ wrong. What untyped code reads from it is an `Any` again, and what untyped code 
 def AnyReal (s : Stage) (a : Term) (v : Value) : Prop :=
   Agrees a v ∧ s.Keeps v ∧
   ((∀ n, v = .box n → ∃ A, s.world[n]? = some (.box A) ∧ Join (base .any) A) ∧
-    (∀ n, v = .effect n → ∃ Q R, s.world[n]? = some (.effect Q R) ∧ Join (base .any) Q ∧ Join (base .any) R) ∧
+    (∀ n, v = .effect n → ∃ Q R, s.world[n]? = some (.effect Q R) ∧ Join (base .any) Q ∧ Join (constant (base .any) (base .any)) R) ∧
     ∀ d c parts, v = .data d c parts → ∀ k, (_ : k < s.steps) → ∀ x ∈ parts, x = .hole ∨
       (∃ n A, x = .cell n ∧ s.world[n]? = some (.box A) ∧ Join (base .any) A) ∨ ∃ b, AnyReal (s.upto k) b x) ∧
   ∀ t : Stage, (_ : t ≤ s) → ∀ vs : List Value, (∀ x ∈ vs, ∃ b, Canon b ∧ ∀ k, (_ : k < t.steps) → AnyReal (t.upto k) b x) →
@@ -231,9 +233,9 @@ theorem accepts_iff {s : Stage} {frames : List Frame} {Q : Stage → Value → P
     ∀ u, u ≤ s → ∀ k, u.steps = k + 1 → ∀ heap, u.Fine heap →
       (∀ c e, IsAny (u.upto k) e → OutSafe u.steps (State.raise ⟨c, frames, heap⟩ e)) ∧
       (∀ v, Q (u.upto k) v → Safe u.steps ⟨.value v, frames, heap⟩) ∧
-      ∀ c inner id A R v, u.world[id]? = some (.effect A R) → u.right u.steps u.world (.value A v) → State.findHandler id inner = none →
+      ∀ c inner id A R a v, u.world[id]? = some (.effect A R) → u.right u.steps u.world (.stands A a v) → State.findHandler id inner = none →
         (∀ c e, IsAny (u.upto k) e → OutSafe u.steps (State.raise ⟨c, inner ++ frames, heap⟩ e)) →
-        (∀ t, t ≤ u.upto k → ∀ outer, Accepts t outer Q → Accepts t (inner ++ outer) (u.Answers R)) →
+        (∀ t, t ≤ u.upto k → ∀ outer, Accepts t outer Q → Accepts t (inner ++ outer) (u.Answers (Term.answerTo R a))) →
         OutSafe u.steps (State.perform ⟨c, inner ++ frames, heap⟩ id v) := by
   unfold Accepts
   rw [AcceptsAt]
@@ -245,7 +247,7 @@ def PartOpen (s : Stage) (x : Value) : Prop :=
 /-- What untyped code can reach through a value is an `Any` again. -/
 structure Opens (s : Stage) (v : Value) : Prop where
   box : ∀ n, v = .box n → ∃ A, s.world[n]? = some (.box A) ∧ Join (base .any) A
-  effect : ∀ n, v = .effect n → ∃ Q R, s.world[n]? = some (.effect Q R) ∧ Join (base .any) Q ∧ Join (base .any) R
+  effect : ∀ n, v = .effect n → ∃ Q R, s.world[n]? = some (.effect Q R) ∧ Join (base .any) Q ∧ Join (constant (base .any) (base .any)) R
   parts : ∀ d c parts, v = .data d c parts → ∀ k, k < s.steps → ∀ x ∈ parts, PartOpen (s.upto k) x
 
 theorem Opens.function {s : Stage} {v : Value} {n : Nat} (h : v.arity = some n) : Opens s v := by
@@ -302,8 +304,8 @@ theorem Accepts.weakenLater {s : Stage} {frames : List Frame} {Q Q' : Stage → 
     refine accepts_iff.mpr fun u hu k hk heap hh => ?_
     obtain ⟨h1, h2, h3⟩ := accepts_iff.mp h u hu k hk heap hh
     have hle : u.upto k ≤ s := le_trans (upto_le (by omega)) hu
-    refine ⟨h1, fun v hv => h2 v (hQ _ v hle (by have := hu.steps; simp only [upto]; omega) hv), fun c inner id A R v hw hv hi raises after => ?_⟩
-    refine h3 c inner id A R v hw hv hi raises fun t ht outer ho => after t ht outer ?_
+    refine ⟨h1, fun v hv => h2 v (hQ _ v hle (by have := hu.steps; simp only [upto]; omega) hv), fun c inner id A R a v hw hv hi raises after => ?_⟩
+    refine h3 c inner id A R a v hw hv hi raises fun t ht outer ho => after t ht outer ?_
     have less := ht.steps
     have := hu.steps
     simp only [upto] at less
@@ -374,7 +376,7 @@ theorem accepts_nil (s : Stage) (Q : Stage → Value → Prop) : Accepts s [] Q 
   refine accepts_iff.mpr fun u _ k hk heap _ => ⟨fun c e _ => ?_, fun v _ => .of_step fun m _ => ?_, ?_⟩
   · rw [hk]; trivial
   · cases m <;> trivial
-  · intro c inner id A R v _ _ hi raises _
+  · intro c inner id A R a v _ _ hi raises _
     have : State.perform ⟨c, inner ++ [], heap⟩ id v = State.fail ⟨c, inner ++ [], heap⟩ "unhandled effect" := by
       simp only [State.perform, findHandler_append [] hi, State.findHandler, Option.map_none]
     rw [this]
@@ -392,11 +394,11 @@ theorem Accepts.extend {s : Stage} {frame : Frame} {Q Q' : Stage → Value → P
     intro frames hf
     refine accepts_iff.mpr fun u hu k hk heap hh => ?_
     obtain ⟨h1, h2⟩ := step u hu k hk frames (hf.mono hu) heap hh
-    refine ⟨h1, h2, fun c inner id A R v hw hv hi raises after => ?_⟩
+    refine ⟨h1, h2, fun c inner id A R a v hw hv hi raises after => ?_⟩
     have more (outer : List Frame) : inner ++ frame :: outer = (inner ++ [frame]) ++ outer := by simp
     have hi' : State.findHandler id (inner ++ [frame]) = none := by rw [findHandler_append [frame] hi, handlerless]; rfl
     rw [more]
-    refine (accepts_iff.mp hf u hu k hk heap hh).2.2 c (inner ++ [frame]) id A R v hw hv hi' (by rw [← more]; exact raises) fun t ht outer ho => ?_
+    refine (accepts_iff.mp hf u hu k hk heap hh).2.2 c (inner ++ [frame]) id A R a v hw hv hi' (by rw [← more]; exact raises) fun t ht outer ho => ?_
     rw [← more]
     have less := ht.steps
     have := hu.steps

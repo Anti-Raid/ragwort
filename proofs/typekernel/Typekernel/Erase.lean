@@ -24,13 +24,13 @@ def erase : Term → Term
     | .app _ | .appAny | .mat _ | .case | .setField _ | .ite | .branches | .recIn | .assign | .perform | .handle | .arms | .arm | .guard => node g a.erase b.erase
     | .arg .erased | .letIn .erased _ => node g hole b.erase
     | .arg _ | .letIn _ _ => node g a.erase b.erase
-    | .body _ | .assert _ | .field _ | .declare => node g a.erase done
+    | .body _ | .assert _ | .field _ | .declare | .fix _ | .again _ => node g a.erase done
     | .up | .down => b.erase
     | .evidence => a.erase
-    | .ret _ | .all | .boxOf | .nullable | .effect | .resumption | .eq | .sides | .proof | .absurd => hole
+    | .ret _ | .all | .boxOf | .nullable | .effect | .resumption | .eq | .sides | .part | .proof | .absurd => hole
   | bind g _ b =>
     match g with
-    | .pi _ => hole
+    | .pi _ | .such => hole
     | _ => bind g hole b.erase
 
 theorem erase_arg {π : Count} (h : π ≠ .erased) (a rest : Term) : (arg π a rest).erase = arg π a.erase rest.erase := by
@@ -55,6 +55,7 @@ def uses : Nat → Term → Count
     | .setField _ => (uses i a).plus (Count.many.times (uses i b))
     | .branches | .case => (uses i a).larger (uses i b)
     | .recIn => (Count.many.times (uses i a)).plus (uses i b)
+    | .fix _ => Count.many.times (uses i a)
     | .handle => Count.many.times ((uses i a).plus (uses i b))
     | _ => (uses i a).plus (uses i b)
   | i, .bind _ a b => (uses i a).plus (uses (i + 1) b)

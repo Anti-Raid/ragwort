@@ -118,10 +118,14 @@ There are no user axioms. A program that cannot prove something uses `assert-typ
 
 ### 3.5 Recursion in total code
 
-1. **Structural.** The function names one decreasing parameter. A recursive call must pass a variable that a `match` on that parameter bound, directly or through further matches. The kernel looks at nothing else: no reduction, no calls through other functions. Such functions unfold in types.
-2. **By measure.** The function gives a term of type `Nat`, and each recursive call carries a proof that the measure got smaller. Such functions **do not unfold in types**. The elaborator gets an equation for one step as a theorem instead.
+A total function may call itself, if each such call proves that something gets smaller. There is one rule for this (`fix` in section 4.5), with two orders:
 
-The first rule is deliberately weak, so that it is easy to get right. Everything it refuses can use the second.
+1. **Parts.** The function names a value of a data type, and each call gets a part of it. A `match` gives the proof: in the arm for `(Cons first rest)`, `rest` is a part of the list. Parts of parts count as well.
+2. **Numbers.** The function names an `Int`, and each call has a smaller one that is not below 0. An ordinary `if` with the two comparisons gives the proof.
+
+What gets smaller may be any total term over the arguments, such as `(length xs)`. So the arguments may come in any order, and functions with several arguments need nothing new. The elaborator finds the proofs in the common cases, and the kernel only checks them. The same rule gives proofs by induction, since a "for all" statement is a function too.
+
+Not a part: something of type `Any` inside of a value, since its type does not say how it was built, and the result of calling a function that is a field.
 
 **There is no other recursion in total code.** Reading a variable of a `letrec`, or a module variable that is defined later, is `prog`. Otherwise a function could call itself through that variable and still count as total.
 
@@ -236,7 +240,9 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
                 is a function or a box that mentions D
                 each parameter has a flag that says whether fields use it only positively. The flag is checked like D itself, and a
                 flagged parameter is a type at a level ≤ ℓ that the types of later parameters do not mention
-                nobody writes the flag. The elaborator sets it where the fields allow it, and the kernel only checks it
+                two more flags for each parameter: `covariant` says that D p ≤ D q if p ≤ q, and `exact` says that values are
+                AnySafe only if the parameter is `Any` itself. With `exact`, a mutable part of that type is allowed
+                nobody writes these flags. The elaborator sets them where the fields allow it, and the kernel only checks them
 
 (Con) [1]       ā fits the fields of C             ⇒  C p̄ ā : D p̄, with modes and uses as in (App)
 
@@ -265,12 +271,14 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
 (Refl) [1]      a ≡ b                              ⇒  refl : (a = b)
 (Transp) [2]    Γ ⊢0 p : (a =_A b)     Γ ⊢0 M : Π(x : A) →total Type ℓ     Γ ⊢ε t : M a ▹ U
                 ⇒  Γ ⊢ε transport M p t : M b ▹ U
+                in Lean this is `cast`, and it is proven. Lean writes it as `down (M b) t p`
 (Absurd) [1]    Γ ⊢0 p : False                     ⇒  Γ ⊢total absurd A p : A ▹ 0
 (Prop-Data) [4] And, Or, Exists and user-defined statements are data in Prop. `match` on their proofs only gives proofs
 
-(Where) [3]     T : Type ℓ, P : Prop ℓ'            ⇒  {x : T | P} : Type (max ℓ ℓ')
-                t : T total, p :0 P[t/x]           ⇒  pack t p : {x : T | P}
-                w : {x : T | P}                    ⇒  value w : T,   and erased   evidence w : P[value w/x]
+(Such) [1]      T : Type ℓ, and x : T ⊢total b : Bool   ⇒  {x : T | b} : Type ℓ
+                x : T total, p :0 (b = #t)         ⇒  down {x : T | b} x p : {x : T | b}
+                w : {x : T | b}                    ⇒  passes w :0 (b[w/x] = #t),   and {x : T | b} ≤ T
+(Where) [3]     the same with any statement P instead of a test. Only the version with a test is in Lean
 
 (Arith) [3]     facts hᵢ :0 (eᵢ ≤ fᵢ) over Nat or Int, and whole numbers cᵢ ≥ 0
                 Σ cᵢ·(fᵢ − eᵢ) has the standard form of a negative number
@@ -283,14 +291,15 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
 ### 4.5 Recursion
 
 ```text
-(Fix) [2]       Γ, f : Π(π̄ x̄ : Ā) →ε B, x̄ ⊢ε t : B, ε is total or e
-                f occurs in t only as the function of a call, and argument number i of each such call is smaller than xᵢ
-                ⇒  fixᵢ f = λ(x̄). t : Π(π̄ x̄ : Ā) →ε B
-                smaller than xᵢ: a field of the same data type, bound by a `match` on xᵢ or on something smaller than xᵢ
-
-(Fix-M) [4]     as (Fix) with ε = total, and a measure m : Nat instead of i
-                each call f ā carries a proof of (m[ā/x̄] + 1 ≤ m)
-                it never unfolds in types. It gives the theorem  f x̄ = t  instead
+(Fix) [2]       T = Π(π̄ x̄ : Ā) →total B, or a "for all" statement
+                Γ, x̄ ⊢total m : a data type D p̄, or Int
+                F : Π(π̄ x̄ : Ā) (self :ω S) →total B,   where  S = Π(π̄ ȳ : Ā) (q :0 m[ȳ/x̄] smaller than m) →total B[ȳ/x̄]
+                ⇒  Γ ⊢total fix F : T        with ω times the uses of F
+                smaller than, for data:  (part y x) : Prop 0
+                smaller than, for Int:   ((and (<= 0 y) (< y x)) = #t)
+(Part) [2]      q :0 (x = C p̄ ā), D has no mutable fields, the type of field i is a data type, or E? for one
+                ⇒  partOf q i : (part aᵢ x)
+(Part-T) [2]    q :0 (part z y), r :0 (part y x)   ⇒  partOf-trans q r : (part z x)
 
 (Rec) [1]       Γ, f̄ : Ā (Late) ⊢ λs or other terms t̄ : Ā     ⇒  letrec, named `let`, and modules
                 a function that calls itself this way has a prog arrow
@@ -304,6 +313,7 @@ Everything here has mode `prog`.
 (Set) [1]       x : A assigned, a : A              ⇒  set! x a : Void
 
 (Effect) [1]    Q : Type 0, r : Q ⊢ R : Type 0     ⇒  (Effect (r : Q) R) : Type 0       R mentions r from stage 2 on
+                in Lean, R is kept as a total function from requests to types
 (Make) [1]      make-effect : (Effect (r : Q) R)
 (Perform) [1]   f : (Effect (r : Q) R), a : Q      ⇒  perform f a : R[a/r]       a must be total if R mentions r
                 R[a/r] is checked to be a type
@@ -335,10 +345,10 @@ Everything here has mode `prog`.
 (ζ) [1]         let x = t in u  ≡  u[t/x]
 (ι) [1]         match (C p̄ ā) {…}  ≡  the arm of C with ā,  (C ā).k ≡ aₖ,
                 if v t u ≡ t or u  for any value v: a literal, or a function
-(fix) [2]       (fixᵢ f = λx̄. t) ā  ≡  t[ā/x̄, fix/f]      only if aᵢ evaluates to a constructor or a number
-(η) [1]         f ≡ λtotal x̄. (f x̄)        v ≡ C v.k₁ … v.kₙ   for a struct without mutable fields
+(fix) [2]       (fix F) ā  ≡  F ā (fix F)          the kernel does this only if m[ā/x̄] evaluates to a constructor or a number
+                there is no rule for  f ≡ λtotal x̄. (f x̄),  see below
 (up) [1]        up B t  ≡  t,   down B x p̄ ≡ x,   value (pack t p) ≡ t
-(transp) [2]    transport M p t  ≡  t      if the two ends of p are equal
+(transp) [2]    transport M p t  ≡  t
 (proof) [1]     proof p ≡ proof q           kernel programs mark proofs, and all marked proofs are equal
 (prim) [1]      a primitive marked as computing, applied to values  ≡  its result, for example (int? 5) ≡ #t
                                              `eq?` on boxes compares their addresses
@@ -346,6 +356,11 @@ Everything here has mode `prog`.
 ```
 
 **Calls and `let`s are marked as total or not, and only total ones are evaluated.** An effect is therefore never dropped or repeated. Evaluation does go into the bodies of `prog` functions. An earlier version of this plan forbade that, but then one type could evaluate to two results that never meet. In Lean it is proven that this cannot happen now.
+
+**Two rules of other systems are missing on purpose.**
+
+- `f` and `(lambda (x) (f x))` are different terms. With a rule that makes them equal, the order of evaluation would matter: `(if (lambda (x) (f x)) t u)` evaluates to `t`, while `(if f t u)` does not evaluate for an unknown `f` (`eta_differs` in Lean).
+- A struct and the same struct put together again from its fields are different terms, but it is a theorem that they are equal, for each struct without mutable fields. A proof with `match` shows it (`rebuilt_accepted`), and `transport` uses it.
 
 ### 4.8 When a value fits a wider or narrower type
 
@@ -357,8 +372,9 @@ Subtyping is used only where the program has an `up`:
 A ≤ A                Never ≤ A                Type ℓ ≤ Type ℓ'  if ℓ ≤ ℓ'
 Nat ≤ Int ≤ BigInt ≤ Number                   Float ≤ Number
 A ≤ A?               Nil ≤ A?                 A? ≤ B?  if A ≤ B
-D.C p̄ ≤ D p̄          symbol enum ≤ Symbol     Null ≤ (List A)     (Pair A B) ≤ (List C)  if A ≤ C, B ≤ (List C)
-D p̄ ≤ D q̄            if pᵢ ≤ qᵢ where D only reads values of that parameter, and pᵢ ≡ qᵢ otherwise
+{x : T | b} ≤ T      so D.C p̄ ≤ D p̄, and symbol enum ≤ Symbol (section 5a)
+Null ≤ (List A)     (Pair A B) ≤ (List C)  if A ≤ C, B ≤ (List C)
+D p̄ ≤ D q̄            if pᵢ ≤ qᵢ where D is covariant in that parameter, and pᵢ ≡ qᵢ otherwise. See (Widen)
 {x : T | P} ≤ T
 (Resume R B) ≤ Π(ω x : R) →prog B       never the other way
 Π(π̄ x̄ : Ā) →δ B  ≤  Π(π̄ x̄ : Ā') →ε B'   if Ā' ≤ Ā, B ≤ B', δ ≤ ε, and the counts are the same
@@ -370,13 +386,24 @@ Two details matter for the proofs:
 - A step from `A` to `C` through `B` needs `B` to be a valid type. The kernel checks this, since `B` need not occur anywhere else.
 - Function types are compared one parameter at a time. The types after a parameter are compared with that parameter at the narrower type `Ā'`. A "for all" statement is only a subtype of an equal one.
 
+```text
+(Widen) [1]     Γ ⊢ε t : A ▹ U     A is wider-compatible with B     ⇒  Γ ⊢prog up B t : B ▹ U
+                this holds for everything above, for D p̄ ≤ D q̄, for A? ≤ B? with such types, and for functions with a prog arrow
+```
+
+A `(List Int)` is a `(List Number)`, but only with the mode `prog`. The value is the same, while the term in types is another one: `(Cons Int 1 Nil)` names the type `Int`. So a proof about a list does not carry over to the wider list. Constructors with a field type that mentions an earlier field cannot be covariant.
+
+`Null ≤ (List A)` and `(Pair A B) ≤ (List C)` are not in Lean, where a list is an enum of its own. There, a small function turns a pair that ends in a list into a list (`pairToList`). The elaborator puts it in, and the compiler can leave it out, since both look the same at run time.
+
 `AnySafe(A)` is the list of SPEC.md section 3 with the changes of section 5 below. It needs `A : Type 0`.
 
 ```text
 (Down) [1]      Γ ⊢0 p̄ : results of tests on x, and x is not (Late)     ⇒  Γ ⊢total down B x p̄ : B ▹ {x: 1}
                 a fixed table lists which tests allow which step:
                 (int? x) = #t      from Any or Number   to Int          and so on for each kind
-                (S? x) = #t        from Any             to S            S without parameters, indices or proofs. The result has the mode prog
+                (S? x) = #t        from Any             to S Any ...    the result has the mode prog. Each parameter of S has to be
+                                                                        covariant or exact, so `list?` gives a (List Any), and
+                                                                        `vector?` a (Vector Any)
                 (none? x) = #t     from Any             to None
                 (nil? x) = #f      from A?              to A
                 (D.C? x) = #t      from D p̄             to D.C p̄
@@ -426,7 +453,42 @@ The Lean project has a small untyped language (`Untyped.lean`): functions, `set!
 - **Coroutines** need none either. `make-coroutine`, resuming and yielding are a program of that language (`makeCoroutine` in `Examples.lean`). The runtime has to behave like it, see section 10.
 - What untyped code reads from a value is an `Any` again. This is why a type is AnySafe only if everything inside of it is.
 
+`table-copy` is in that language too. The copy gets mutable fields of its own, with the same types (`copyTable_real`). `table-delete!` and `table-clear!` on a struct are ordinary errors, so they need nothing.
+
 `make-typed-table` is not in that language on purpose. With the type of a `struct:`, untyped code could build one with wrong fields, and typed code would go wrong (`forged` in `Examples.lean`). That is Gate A.
+
+## 5a. What is a definition, and what the kernel has to trust
+
+The kernel knows few things. Most of the language is defined with them, and the kernel checks those definitions like any other code. The Lean project has each of these definitions, with a program that uses it.
+
+| Part of the language | Definition | Lean file |
+|---|---|---|
+| `(List a)`, `(Pair a b)`, `(FrozenVector a)` | Immutable data, covariant | `Containers` |
+| `(Vector a)` | A struct with a list of boxes, `exact` | `Containers` |
+| `(Table k v)` | A struct of functions that share a private box, `exact`. Untyped code can call them but cannot reach the box | `Containers` |
+| `case-lambda`, `case->` | A struct with one function for each number of arguments. The elaborator picks the field | `Functions` |
+| Optional arguments | A second clause that has the default | `Functions` |
+| Rest arguments | One parameter that takes a list | `Functions` |
+| `(values a b)`, `let-values` | A struct that is not AnySafe, and reading its fields | `Functions` |
+| `E:V` | `{x : E | (E:V? x)}`, where the test is a `match` | `Variants` |
+| `(enum: Color #:symbols red blue)` | `{x : Symbol | (or (eq? x 'red) (eq? x 'blue))}` | `Variants` |
+| `after` thunks of `dynamic-wind` | A typed function that runs at one more place | `Cleanup` |
+| Coroutines | A program of the untyped language | `Examples` |
+
+**The price is one more thing to trust.** The runtime does not run these definitions. It has a real vector and not a list of boxes. So somebody has to make sure that `vector-ref` behaves like its definition, and the Lean proof says nothing about that. Each such pair of a definition and native code needs tests against each other. The same holds for a `case-lambda` that is called by its number of arguments.
+
+### The entries of `builtins.rgt`
+
+| Entries | Number | In the kernel |
+|---|---|---|
+| Fixed arguments of basic types, such as `string->symbol`, `char-upcase`, `bytevector-u8-ref` | 99 | A trusted signature each, all with one rule (`Prim.host` in Lean) |
+| The same with optional or rest arguments, such as `atan`, `string=?` | 43 | Definitions around operations with a fixed number of arguments |
+| Tests such as `string?` | 32 | Basic types have one rule. Tests of containers are `(S? x)` |
+| Generic, or about containers, such as `map`, `vector-ref`, `call/cc` | 89 | Mostly definitions. `box`, `unbox`, `set-box!` and `call/cc` are rules |
+| Basic types and `Any`, such as `+` on any numbers | 61 | Signatures, or definitions that test the arguments first |
+| Without a type, such as `caddr` | 76 | `Any` |
+
+A trusted signature says only that the result has the right type. Types know nothing else about it, so nothing can be proven about `(sin x)`, for example. Such an operation can get a definition later, where a proof needs one. A basic operation with the mode `total` needs a rule for its result in types. Today these are `+` and `<` on `Int`, `string-length`, and `eq?` on symbols and on boxes.
 
 ## 6. What the source looks like
 
@@ -462,7 +524,7 @@ The Lean project has a small untyped language (`Untyped.lean`): functions, `set!
 | `[n Nat #:erased]`, `[k T #:once]` | Use counts `0` and `1`. Without a mark: `ω` |
 | `(= a b)`, `(Where [x T] P)` | Equality, and values of `T` for which `P` holds. A `Bool` test `b` stands for `(= b #t)` |
 | `(define-type N T)` | A name for a type |
-| `#:measure e` | Recursion by measure |
+| `#:measure e` | What gets smaller with each call, if it is not simply an argument |
 
 - **Inferred variables must be listed**, as `[a n m]` above. Letting unknown names become variables would turn a misspelt type into a generic function without an error.
 - `Type`, `Prop` and `(= a b)` have meaning only inside types and proofs. No type exists at run time, so code cannot ask what `a` is.
@@ -546,14 +608,16 @@ A proof of everything is a research project. S2 has to come before S1, because n
 3. The heap: `letrec`, `set!` and boxes. **Proven on 2026-12-30.** It includes typed functions that call themselves.
 4. Data types, `match`, fields and the test `S?`. **Proven on 2026-12-30.** Generic types such as `(Pair a b)` and mutable fields are included.
 5. Data types that contain themselves. **Proven on 2026-12-30** for lists, trees and types below other types, as in `(struct: (a) Tree ([value a] [children (List (Tree a))]))`. Callbacks and mutable fields with the type itself are included, as in `(struct: Button ([on-click (-> (Button) Void) #:mutable]))`, and so are boxes. Total functions that return the type itself are included, as in `(enum: Choice (Leaf [value Int]) (Node [next (=> (Bool) Choice)]))`, and so are types that refer to each other, as in `Folder` with a list of `Entry` and `Entry` with a `Folder`. Not allowed: a total function that takes the type itself or another type of its group, and a type that mentions a field which contains the type itself, as in `(struct: Chain ([next Chain?] [same (= next next)]))`. With these two limits, S1 to S3 hold for **every** module that the rules accept.
-6. Definitions. **Proven on 2026-12-30** for S1 to S3. A module is a chain of `let`s around its main program, also with functions that call each other. S2 is about modules in which no definition has to run first: after `(define: x Never (raise 1))` there is a proof of `False`, but nothing after that definition ever runs. Not covered: levels and modes that a definition leaves open.
-7. Effects and handlers. **Proven on 2026-12-30** for S1 and S3. A handler may resume `k` once, drop it, or keep it for later. A second use of `k` and an effect without a handler are ordinary errors. S2 needed nothing new, since total code cannot perform. `effect/copy` and `effect/cancel` are included, without the `after` thunks that run when a body ends. Not covered: answers whose type depends on the request (stage 2).
+6. Definitions. **Proven on 2026-12-30** for S1 to S3. A module is a chain of `let`s around its main program, also with functions that call each other. S2 is about modules in which no definition has to run first: after `(define: x Never (raise 1))` there is a proof of `False`, but nothing after that definition ever runs. A definition with open levels or modes is checked once for each level and mode that is used. That needs no rule (`identity_each_level`, `call_each_mode`).
+7. Effects and handlers. **Proven on 2026-12-30** for S1 and S3. A handler may resume `k` once, drop it, or keep it for later. A second use of `k` and an effect without a handler are ordinary errors. S2 needed nothing new, since total code cannot perform. `effect/copy` and `effect/cancel` are included. The Lean machine does not run `after` thunks by itself, see section 5a.
 
-8. Untyped code. **Proven on 2026-12-30** for S1 and S3, see section 5. Not covered: `table-copy`, and that Rust and the runtime behave as section 10 says.
+8. Untyped code. **Proven on 2026-12-30** for S1 and S3, see section 5, with `table-copy`. Not covered: that Rust and the runtime behave as section 10 says.
+9. Containers, forms of functions, single variants, `#:symbols` enums, wider lists and signatures of basic operations. **Proven on 2026-12-30** for S1 to S3. Most of them are definitions, see section 5a.
+10. Recursion in total code, and effects whose answer has a type that depends on the request. **Proven on 2026-12-31** for S1 to S3.
 
-**What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `Any` promises only that each field is an `Any`, as no test can tell what the parameters were.
+**What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `(S? x)` gives the type with all parameters `Any`, if each one is covariant or exact. No test can tell what the parameters were.
 
-It is not proven that the comparison of two types always ends. The kernel therefore needs its fuel limit also for total code. Running out of fuel refuses the program, so it cannot break S1 to S3.
+**Comparing two types does not always end, so the kernel needs its limit.** In code that takes a proof of something false as an argument, such as `(Int = (=> (Int) Int))`, a total term can evaluate in a circle (`loop_accepted` and `loop_circle` in Lean). No closed program can give such a proof, but the kernel also checks code that nobody can call. Closed total terms are different: each one has a result (`closed_ends`, `closed_data_ends`). Running out of fuel refuses the program, so it cannot break S1 to S3.
 
 ## 10. When the compiler may trust types
 
@@ -576,6 +640,9 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
 | Only the typed constructor makes a value | **Gate A.** `make-typed-table` knows only the names of fields and not their types. So untyped code and Rust never get the type of a `struct:`, or these calls check the fields. The same holds for `struct-copy` in untyped code, and for `push_shaped_table` in Rust |
 | Untyped code finds no erased field | They do not exist at run time, so `table-ref` gives what it gives for any unknown key |
 | Resuming a coroutine twice at the same place is an error | A coroutine that runs, waits for an effect or has ended cannot be resumed |
+| The number of arguments picks the clause of a `case-lambda`, and the rest arguments become a new list | It does. This has to stay the same as in section 5a |
+| Native containers behave like their definitions | Tests have to compare them, see section 5a |
+| An operation of the runtime gives a result of its declared type, or raises an error | Each signature in `builtins.rgt` is trusted. A test has to call each one |
 | Only `k` answers a `perform` | The coroutine of a `handle` is hidden: `co/running` never returns it, and `co/yield` passes through it |
 
 `table-freeze!` can make a mutable field read-only, also when untyped code calls it. So **a typed write keeps its check**, and only reads can do without one. This is in the Lean machine (`Prim.freeze`), which freezes a whole struct. Freezing a single key only makes fewer writes fail.
@@ -586,12 +653,19 @@ Each row becomes a hostile test before the rule it belongs to is written.
 
 | Attack | What stops it |
 |---|---|
-| Erased proof that loops: `(total: (lie) -> (= Int String) (lie))` | Termination check, and erased positions accept total terms only |
+| Erased proof that loops: `(total: (lie) -> (= Int String) (lie))` | Each call of itself needs a proof that something gets smaller, and erased positions accept total terms only |
+| Total function that calls itself with the argument it got | Nothing is a part of itself (`no_part_of_itself`) |
+| Total function that calls itself with something of type `Any` from inside of its argument | Only fields whose type is a data type count as parts |
+| Function that hands out its own view of itself, which takes one more argument | The argument is a proof that only a smaller call has. At run time, a wrong number of arguments is an ordinary error |
+| Handler that answers a request with the type for another request | The type of the answer mentions the request, and only a test of the request changes it |
 | `Type : Type` | Universe levels |
 | Definition that proves `False` by naming itself: `(theorem: p False p)` | A definition is checked with only the earlier ones |
 | Data type with itself to the left of a total arrow | Positivity |
 | The same in two steps, through another type of the group | Positivity counts all types of the group |
 | A struct that claims to be AnySafe and hides a typed function in a generic field, as in `(Wrap (=> (Int) Int))` | All arguments of the generic type have to be AnySafe too. The Lean rules missed this until 2026-12-30 |
+| Untyped code writes a string into a `(Vector Int)` | The parameter of `Vector` is `exact`, so only a `(Vector Any)` enters `Any` |
+| A `(Vector Int)` is used as a `(Vector Number)`, which then gets a float | `Vector` is not covariant. A mutable field may not mention a covariant parameter |
+| A `case-lambda` with one typed clause enters `Any` | All clauses have to be AnySafe |
 | Untyped code reads or writes a field with `table-ref` or `table-set!` | Fields are AnySafe, and only `Any` fields of an AnySafe type are mutable |
 | Untyped code makes a `struct:` with wrong fields | Gate A |
 | Proof about a mutable field, which then changes | A `match` on data with mutable fields is `prog` and gives no proof |
@@ -631,7 +705,7 @@ Done when: the `Api` example works, ordinary code takes no slow step, and the co
 **Stage 3: indexed types.** Indices, dependent `match`, `Nat`, sums in type equality, `Where`, unification.
 Done when: `vappend` works, and impossible arms can be left out.
 
-**Stage 4: proofs.** User-written statements, recursion by measure, proofs of inequalities, equality of functions if wanted.
+**Stage 4: proofs.** User-written statements, proofs of inequalities, equality of functions if wanted.
 Done when: an index into a vector can be proven to be in range, and `sort` can be shown to keep the length.
 
 The kernel can be built and tested without the adapter from the real expander. Nothing reaches users without it, so the adapter comes first or alongside stage 1.
@@ -661,5 +735,6 @@ Nothing yet. If the stages are built:
 Decided: total functions are written `total:` and `=>` (2026-12-30).
 
 1. **Kernel for library code:** check libraries once when ragwort is built, and trust the stored result at load?
-2. **Equality of functions** that agree on all arguments: useful in proofs, and one more thing to prove sound. Stage 4 decides.
-3. **Order of proofs and code:** does stage 2 wait for the proof of stage 1?
+2. **`f` and `(lambda (x) (f x))`** are different terms, see section 4.7. A comparison that knows the types could treat them as equal, and is a larger change.
+3. **Equality of functions** that agree on all arguments: useful in proofs, and one more thing to prove sound. Stage 4 decides.
+4. **Order of proofs and code:** does stage 2 wait for the proof of stage 1?

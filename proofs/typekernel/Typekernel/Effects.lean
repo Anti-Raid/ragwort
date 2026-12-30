@@ -20,8 +20,8 @@ open Meaning (Continues)
 
 /-- The arm for the effect `arm.1` gives what `P` allows, for each request and continuation. `B` is the type of the whole `handle`. -/
 def ArmOk (s : Stage) (ρ : List Value) (B : Term) (P : Meaning) (arm : Nat × Term) : Prop :=
-  ∃ A R, s.world[arm.1]? = some (.effect A R) ∧ ∀ u, u ≤ s → ∀ v inner used, Holds u A v → u.world[used]? = some .mark →
-    (u.Later fun w => Continues w R B inner) → Runs u (.resume inner used :: v :: ρ) arm.2 P.Prog
+  ∃ A R, s.world[arm.1]? = some (.effect A R) ∧ ∀ u, u ≤ s → ∀ a v inner used, Stands u A a v → u.world[used]? = some .mark →
+    (u.Later fun w => Continues w (answerTo R a) B inner) → Runs u (.resume inner used :: v :: ρ) arm.2 P.Prog
 
 theorem ArmOk.mono {s t : Stage} {ρ : List Value} {B : Term} {P : Meaning} {arm : Nat × Term} (h : ArmOk s ρ B P arm) (ht : t ≤ s) : ArmOk t ρ B P arm := by
   obtain ⟨A, R, hw, run⟩ := h
@@ -39,12 +39,12 @@ theorem Accepts.handler {ρ : List Value} {arms : List (Nat × Term)} {B : Term}
     have hsteps := hu.steps
     have hle : u.upto k ≤ u := upto_le (by omega)
     obtain ⟨h1, _, h3⟩ := accepts_iff.mp hf u hu k hk heap hh
-    refine ⟨h1, fun v hv => .of_step fun m hm => ?_, fun c inner id A R v hw hv hi raises after => ?_⟩
+    refine ⟨h1, fun v hv => .of_step fun m hm => ?_, fun c inner id A R a v hw hv hi raises after => ?_⟩
     · cases hk.symm.trans hm
       exact outSafe_next.mpr ((hf.mono (le_trans hle hu)).value (hgu.pass hh (by omega)) ((hP.prog_lasting v).later hv))
     -- The same handler is there after the body goes on.
     have again {t : Stage} (ht : t ≤ u.upto k) {outer : List Frame} (ho : Accepts t outer P.Prog) :
-        Accepts t (inner ++ .handler ρ arms :: outer) (u.Answers R) := by
+        Accepts t (inner ++ .handler ρ arms :: outer) (u.Answers (answerTo R a)) := by
       have less := ht.steps
       simp only [upto] at less
       have hts := le_trans ht (le_trans hle hu)
@@ -56,7 +56,7 @@ theorem Accepts.handler {ρ : List Value} {arms : List (Nat × Term)} {B : Term}
         rw [findHandler_append _ hi]
         simp only [State.findHandler, found, Option.map_none]
       rw [more]
-      refine h3 c _ id A R v hw hv hi' (by rw [← more]; exact raises) fun t ht outer ho => ?_
+      refine h3 c _ id A R a v hw hv hi' (by rw [← more]; exact raises) fun t ht outer ho => ?_
       rw [← more]
       exact again ht ho
     | some arm =>
@@ -73,7 +73,7 @@ theorem Accepts.handler {ρ : List Value} {arms : List (Nat × Term)} {B : Term}
       -- The mark that tells whether `k` was used gets an address of its own.
       have hnew := u.grow_le .mark
       have fine := hgu.add hh (slot := .mark) (v := .lit (.bool false)) (.inl trivial)
-      refine outSafe_next.mpr (run _ (le_trans hnew hu) v _ _ ((hgu.value.mp hv).of_le (fun j hj => upto_mono hnew (Nat.le_of_lt hj)) (Nat.le_refl _))
+      refine outSafe_next.mpr (run _ (le_trans hnew hu) a v _ _ ((hgu.stands.mp hv).of_le (fun j hj => upto_mono hnew (Nat.le_of_lt hj)) (Nat.le_refl _))
         (hgu.new hh .mark) (fun j hj t ht used hused x hx outer ho c heap checked hh => ?_) _ (le_refl _) frames _ fine (hf.mono (le_trans hnew hu)))
       have hj : j < u.steps := hj
       have less := ht.steps
@@ -92,14 +92,14 @@ theorem Accepts.handler {ρ : List Value} {arms : List (Nat × Term)} {B : Term}
 
 /-- A request, once the effect and the request have values. -/
 theorem Accepts.performs {s : Stage} (hg : s.Good) {frames : List Frame} {Q : Stage → Value → Prop} (hf : Accepts s frames Q) {heap : List Value}
-    (hh : s.Fine heap) (c : Control) {id : Nat} {A R : Term} {v : Value} (hw : s.world[id]? = some (.effect A R)) (hv : Holds s A v) {P : Meaning}
-    (hP : Means R P) (answers : ∀ u v, P.Prog u v → Q u v) : OutSafe s.steps (State.perform ⟨c, frames, heap⟩ id v) := by
+    (hh : s.Fine heap) (c : Control) {id : Nat} {A R a : Term} {v : Value} (hw : s.world[id]? = some (.effect A R)) (hv : Stands s A a v) {P : Meaning}
+    (hP : Means (answerTo R a) P) (answers : ∀ u v, P.Prog u v → Q u v) : OutSafe s.steps (State.perform ⟨c, frames, heap⟩ id v) := by
   cases hs : s.steps with
   | zero => trivial
   | succ k =>
     obtain ⟨h1, _, h3⟩ := accepts_iff.mp hf s (le_refl s) k hs heap hh
     have hle : s.upto k ≤ s := upto_le (by omega)
-    have := h3 c [] id A R v hw (hg.value.mpr hv) rfl h1 fun t ht outer ho => ho.weakenFrom fun w x hw hx => by
+    have := h3 c [] id A R a v hw (hg.stands.mpr hv) rfl h1 fun t ht outer ho => ho.weakenFrom fun w x hw hx => by
       have := (le_trans hw ht).steps
       simp only [upto] at this
       exact answers _ _ (hg.answer (le_trans hw (le_trans ht hle)) (by omega) hx hP)
@@ -110,7 +110,7 @@ theorem Accepts.performs {s : Stage} (hg : s.Good) {frames : List Frame} {Q : St
 theorem makeEffect_real {R : CallMeaning} (h : Calls (Prim.ty .makeEffect) R) {s : Stage} (hg : s.Good) :
     R.real s (fun as => app (prim .makeEffect) as) (Meaning.callOf (.prim .makeEffect)) := by
   refine h.pi_intro_real fun _ _ A _ R h t ht x _ => ?_
-  have h : Calls (pi .erased type0 (ret .prog (effect (A.shift 1) (var 0)))) R := h
+  have h : Calls (pi .erased (pi .many A (ret .total type0)) (ret .prog (effect (A.shift 1) (var 0)))) R := h
   refine h.pi_intro_real fun _ _ B _ R h t' ht' y _ => ?_
   rw [show (ret .prog (effect (A.shift 1) (var 0))).inst B = ret .prog (effect A B) from congrArg (fun A => ret .prog (effect A B)) (shift_inst A B)] at h
   obtain ⟨P, hP, rfl⟩ := h.retProg

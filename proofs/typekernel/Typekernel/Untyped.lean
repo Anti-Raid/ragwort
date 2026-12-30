@@ -19,10 +19,10 @@ open Term
 
 /-- Operations with one argument, and the check that the runtime does. -/
 inductive Op1 where
-  | stringLength | isInt | isString | isNone | freeze | raise
+  | stringLength | is (b : Base) | freeze | copyTable | raise
 
 inductive Op2 where
-  | add | less | read
+  | add | less | same (kind : Nat) | read
 
 mutual
 
@@ -91,7 +91,7 @@ def Code.Scoped (M : Module) : List Kind → Code → Prop
   | Δ, .op1 _ a | Δ, .box a | Δ, .unbox a | Δ, .callcc a => a.Scoped M Δ
   | Δ, .op2 _ a b | Δ, .setBox a b | Δ, .perform a b => a.Scoped M Δ ∧ b.Scoped M Δ
   | Δ, .write a b c => a.Scoped M Δ ∧ b.Scoped M Δ ∧ c.Scoped M Δ
-  | Δ, .isData d a => (∃ D, M.data d = some D ∧ D.ty = ret .total type0) ∧ a.Scoped M Δ
+  | Δ, .isData d a => (∃ D, M.data d = some D) ∧ a.Scoped M Δ
   | Δ, .guard t h => t.Scoped M Δ ∧ h.Scoped M (.plain :: Δ)
   | Δ, .handle f t arm => f.Scoped M Δ ∧ t.Scoped M Δ ∧ arm.Scoped M (.continuation :: .plain :: Δ)
   | Δ, .copy i | Δ, .cancel i => Δ[i]? = some .continuation
@@ -105,7 +105,7 @@ end
 /-! ## As a program of the rules -/
 
 abbrev any : Term := base .any
-abbrev anyEffect : Term := effect any any
+abbrev anyEffect : Term := plainEffect any any
 abbrev anyResume : Term := resumption any any
 /-- A call of a function that is a program. -/
 abbrev callProg (f args : Term) : Term := node (.app .prog) f args
@@ -132,20 +132,20 @@ def liftBy : Nat → (Nat → Nat) → Nat → Nat
 def skip (ρ : Nat → Nat) : Nat → Nat := fun i => ρ i + 1
 
 def Op1.prim : Op1 → Prim
-  | .stringLength => .stringLength | .isInt => .isInt | .isString => .isString | .isNone => .isNone | .freeze => .freeze | .raise => .raise
+  | .stringLength => .stringLength | .is b => .is b | .freeze => .freeze | .copyTable => .copyTable | .raise => .raise
 def Op1.takes : Op1 → Base
   | .stringLength => .string | _ => .any
 def Op1.gives : Op1 → Base
-  | .stringLength => .int | .isInt | .isString | .isNone => .bool | .freeze => .any | .raise => .never
+  | .stringLength => .int | .is _ => .bool | .freeze | .copyTable => .any | .raise => .never
 def Op1.mode : Op1 → Mode
-  | .freeze | .raise => .prog | _ => .total
+  | .freeze | .copyTable | .raise => .prog | _ => .total
 theorem Op1.ty (o : Op1) : o.prim.ty = pi .many (base o.takes) (ret o.mode (base o.gives)) := by cases o <;> rfl
 def Op2.prim : Op2 → Prim
-  | .add => .add | .less => .less | .read => .read
+  | .add => .add | .less => .less | .same kind => .same kind | .read => .read
 def Op2.takes : Op2 → Base
-  | .read => .any | _ => .int
+  | .read => .any | .same kind => .other kind | _ => .int
 def Op2.gives : Op2 → Base
-  | .add => .int | .less => .bool | .read => .any
+  | .add => .int | .less | .same _ => .bool | .read => .any
 def Op2.mode : Op2 → Mode
   | .read => .prog | _ => .total
 
@@ -175,7 +175,7 @@ def Code.embed : (Nat → Nat) → Code → Term
     letRun .many false any (f.embed ρ) (callProg (prim .callcc) (arg .erased any (one
       (lam .many (pi .many any (ret .prog (base .never))) (body .prog (node .appAny (Term.var 1) (one (toAny (Term.var 0)))))))))
   | ρ, .guard t h => Term.guard (t.embed ρ) (h.embed (liftName ρ))
-  | _, .makeEffect => toAny (callProg (prim .makeEffect) (arg .erased any (arg .erased any done)))
+  | _, .makeEffect => toAny (callProg (prim .makeEffect) (arg .erased any (arg .erased (constant any any) done)))
   | ρ, .perform f a => Term.perform (callProg (prim .asEffect) (one (f.embed ρ))) (a.embed ρ)
   | ρ, .handle f t e =>
     letRun .many false anyEffect (callProg (prim .asEffect) (one (f.embed ρ)))
@@ -367,10 +367,13 @@ theorem asBox_ok {a : Term} {U : Uses} (h : Ok M (.term .runtime Γ a any .prog 
   obtain ⟨_, args⟩ := lastArg (ε := .prog) (B := boxOf any) h rfl
   exact primCall (f := .asBox) args (.boxOf (l := 0) .base)
 
+theorem constant_ok : Ok M (.term .erased Γ (constant any any) (pi .many any (ret .total type0)) .total Uses.none) :=
+  .lam (.telePi (l := 0) .base (.teleRet .sort)) (.lamsLam (.lamsBody (ε := .total) .base rfl) rfl)
+
 theorem asEffect_ok {a : Term} {U : Uses} (h : Ok M (.term .runtime Γ a any .prog U)) :
     ∃ V, Ok M (.term .runtime Γ (callProg (prim .asEffect) (one a)) anyEffect .prog V) := by
   obtain ⟨_, args⟩ := lastArg (ε := .prog) (B := anyEffect) h rfl
-  exact primCall (f := .asEffect) args (l := 0) (.effect .base .base)
+  exact primCall (f := .asEffect) args (l := 0) (.effect .base constant_ok)
 
 theorem visible_var {ρ : Nat → Nat} {Δ : List Kind} (v : Visible M Γ ρ Δ) {i : Nat} (h : i < Δ.length) :
     ∃ V, Ok M (.term .runtime Γ (toAny (var (ρ i))) any .prog V) := by
@@ -440,10 +443,10 @@ theorem embed_ok : ∀ (c : Code) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind}
     obtain ⟨_, hc⟩ := primCall (f := .write) (l := 0) args .base
     exact toAny_ok hc ((Exported.base _).safe _)
   | .isData d a, _, _, _, v, h => by
-    obtain ⟨⟨D, hD, ty⟩, h⟩ := h
+    obtain ⟨⟨D, hD⟩, h⟩ := h
     obtain ⟨_, ha⟩ := embed_ok a v h
     obtain ⟨_, args⟩ := lastArg (ε := .total) (B := base .bool) ha rfl
-    exact toAny_ok (.app (δ := .total) (ε := .prog) (.isData hD ty) args (.runsProg (l := 0) .base)) ((Exported.base _).safe _)
+    exact toAny_ok (.app (δ := .total) (ε := .prog) (.isData hD) args (.runsProg (l := 0) .base)) ((Exported.base _).safe _)
   | .box a, _, _, _, v, h => by
     obtain ⟨_, ha⟩ := embed_ok a v h
     obtain ⟨_, args⟩ := lastArg (ε := .prog) (B := boxOf any) ha rfl
@@ -483,8 +486,8 @@ theorem embed_ok : ∀ (c : Code) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind}
     obtain ⟨_, hh⟩ := embed_ok h (v.plain (e := ⟨.many, any, none, false, false⟩) .any) s.2
     exact ⟨_, .guard ht hh runsAny⟩
   | .makeEffect, Γ, _, _, _, _ => by
-    have type : Ok M (.term .erased Γ anyEffect type0 .total Uses.none) := .effect .base .base
-    obtain ⟨_, hc⟩ := primCall (M := M) (Γ := Γ) (f := .makeEffect) (l := 0) (.argsErased .base (.argsErased .base .argsDone)) type
+    have type : Ok M (.term .erased Γ anyEffect type0 .total Uses.none) := .effect .base constant_ok
+    obtain ⟨_, hc⟩ := primCall (M := M) (Γ := Γ) (f := .makeEffect) (l := 0) (.argsErased .base (.argsErased constant_ok .argsDone)) type
     exact toAny_ok hc (.subAny type .safeEffect)
   | .perform f a, _, _, _, v, h => by
     obtain ⟨_, hf⟩ := embed_ok f v h.1
@@ -500,9 +503,9 @@ theorem embed_ok : ∀ (c : Code) {Γ : Ctx} {ρ : Nat → Nat} {Δ : List Kind}
     have v := v.skip tag
     obtain ⟨_, ht⟩ := embed_ok t v h.2.1
     obtain ⟨_, he⟩ := embed_ok e ((v.plain (e := request) .any).next (e := k) .resume (fun h => by cases h) (fun _ => ⟨rfl, rfl⟩)) h.2.2
-    have arms := Ok.armsArm (M := M) (p := .runtime) (π := .many) (l := 0) (Q := any) (R := any) (B := any)
-      (.var (i := 0) (e := tag) rfl rfl) rfl (.resumption .base .base) he rfl .armsDone
-    exact ⟨_, .letProg (π := .many) (l := 0) (by decide) (.effect .base .base) hf (.handle ht arms runsAny) rfl runsAny⟩
+    have arms := Ok.armsArm (M := M) (p := .runtime) (π := .many) (l := 0) (Q := any) (F := constant any any) (S := any) (B := any)
+      (.var (i := 0) (e := tag) rfl rfl) (.symm (.trans .param .body)) rfl (.resumption .base .base) he rfl .armsDone
+    exact ⟨_, .letProg (π := .many) (l := 0) (by decide) (.effect .base constant_ok) hf (.handle ht arms runsAny) rfl runsAny⟩
   | .copy i, _, _, _, v, h => by
     obtain ⟨e, he, _, _, cont⟩ := v i _ h
     obtain ⟨late, ty⟩ := cont rfl

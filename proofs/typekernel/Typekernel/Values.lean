@@ -28,9 +28,10 @@ def Term.codeArity : Term → Option Nat
   | _ => none
 
 def Prim.arity : Prim → Nat
-  | .stringLength | .isInt | .isString | .isNone | .freeze | .raise | .asBox | .asEffect => 1
-  | .add | .less | .isNil | .truthy | .box | .unbox | .callcc | .makeEffect | .read => 2
+  | .stringLength | .is _ | .freeze | .copyTable | .raise | .asBox | .asEffect => 1
+  | .add | .less | .same _ | .isNil | .truthy | .box | .unbox | .callcc | .makeEffect | .read => 2
   | .setBox | .sameBox | .copy | .cancel | .write => 3
+  | .host _ takes _ => takes.length
 
 namespace Value
 
@@ -39,6 +40,8 @@ def arity : Value → Option Nat
   | .prim p => some p.arity
   | .closure _ code => code.codeArity
   | .ctor _ _ cells => some cells.length
+  | .fix n _ => some n
+  | .again n _ => some (n + 1)
   | .isData _ | .resume _ _ | .escape _ => some 1
   | _ => none
 
@@ -49,11 +52,19 @@ theorem enter_arity {code : Term} : ∀ {env vs : List Value} {r}, State.enter e
   | var | atom => intro env vs r h; simp [State.enter] at h
   | node g =>
     intro env vs r h
-    cases g <;> cases vs <;> simp_all [State.enter, Term.codeArity]
+    cases g with
+    | body => cases vs <;> first | rfl | cases h
+    | _ => cases vs <;> cases h
   | bind g _ _ _ ih =>
     intro env vs r h
     cases g <;> cases vs <;> simp [State.enter] at h
     simp [Term.codeArity, ih h]
+
+theorem fitsAll_length : ∀ {takes : List Base} {vs : List Value}, State.fitsAll takes vs = true → takes.length = vs.length
+  | [], [], _ => rfl
+  | _ :: _, _ :: _, h => by
+    simp only [State.fitsAll, Bool.and_eq_true] at h
+    simp [fitsAll_length h.2]
 
 /-- An untyped call with the wrong number of arguments is an ordinary error. -/
 theorem wrong_count (s : State) {v : Value} {vs : List Value} (h : v.arity ≠ some vs.length) :
@@ -64,10 +75,26 @@ theorem wrong_count (s : State) {v : Value} {vs : List Value} (h : v.arity ≠ s
     | none => exact ⟨_, by simp only [State.call, he]; rfl⟩
     | some r => exact absurd (enter_arity he) h
   | prim p =>
-    cases p <;> rcases vs with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩⟩ <;>
+    by_cases hp : ∃ name takes gives, p = .host name takes gives
+    · obtain ⟨name, takes, gives, rfl⟩ := hp
+      have : State.fitsAll takes vs = false := by
+        cases fits : State.fitsAll takes vs with
+        | false => rfl
+        | true => exact absurd (congrArg some (fitsAll_length fits)) h
+      refine ⟨"wrong arguments", ?_⟩
+      show (if State.fitsAll takes vs then _ else State.mismatch s true "wrong arguments") = _
+      rw [this]
+      rfl
+    cases p <;> (try exact absurd ⟨_, _, _, rfl⟩ hp) <;> rcases vs with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩⟩ <;>
       first
       | exact absurd rfl h
       | exact ⟨"wrong arguments", by simp [State.call, State.callPrim, State.mismatch]⟩
+  | fix n f =>
+    have : vs.length ≠ n := fun e => h (by simp [Value.arity, e])
+    exact ⟨_, by simp only [State.call, this, ite_false]; rfl⟩
+  | again n f =>
+    have : vs.length ≠ n + 1 := fun e => h (by simp [Value.arity, e])
+    exact ⟨_, by simp only [State.call, this, ite_false]; rfl⟩
   | ctor d c cells =>
     have : vs.length ≠ cells.length := fun e => h (by simp [Value.arity, e])
     exact ⟨_, by simp only [State.call, this, ite_false]; rfl⟩

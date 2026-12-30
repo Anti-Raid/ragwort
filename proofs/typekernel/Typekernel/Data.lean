@@ -643,13 +643,19 @@ structure CtorFacts (d c : Nat) (C : Ctor) : Prop where
   cells : CellsExist C.ty C.cells
   typed : ∃ P, Means C.ty P ∧ P (atom (.ctor d c C.cells)) ∧ ∀ s : Stage, s.Good → P.real s (atom (.ctor d c C.cells)) (.ctor d c C.cells)
 
+/-- The declarations say the truth about which parameters may get wider. -/
+def CovariantDecls : Prop := ∀ d D, Decls.data d = some D → D.covariant.any id = true → ∀ C ∈ D.ctors,
+  CovariantCtor Decls.data [] D.ty D.covariant C.ty C.cells
+
 /-- What holds for the data type `d`. -/
 structure DataFacts (d : Nat) (D : Data) : Prop where
   declared : Decls.data d = some D
   closed : D.ty.Closed
   typed : ∃ P, Means D.ty P ∧ P (atom (.data d))
   ctors : ∀ (c : Nat) (C : Ctor), D.ctors[c]? = some C → CtorFacts d c C
-  safe : D.safe = true → ∀ n ps, IsArgs ps → SafeList n ps → SafeBelow n (dataType d ps)
+  /-- All declarations say the truth about parameters that may get wider. -/
+  wide : CovariantDecls
+  safe : D.safe = true → ∀ n ps, IsArgs ps → SafeList n D.exact ps → SafeBelow n (dataType d ps)
 
 theorem frozen_cells {D : Data} (h : D.frozen = true) {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) : Frozen C.cells := by
   intro i b hb

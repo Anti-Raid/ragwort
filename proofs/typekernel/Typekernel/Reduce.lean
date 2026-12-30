@@ -52,6 +52,24 @@ theorem IsArgs.drop {as : Term} (h : IsArgs as) : ∀ n, IsArgs (as.dropArgs n) 
     | zero => exact .arg h
     | succ n => exact ih n
 
+theorem takeArgs_subst {as : Term} (h : IsArgs as) (σ : Nat → Term) : ∀ n, (as.takeArgs n).subst σ = (as.subst σ).takeArgs n := by
+  induction h with
+  | done => intro n; cases n <;> rfl
+  | arg _ ih =>
+    intro n
+    cases n with
+    | zero => rfl
+    | succ n => simp only [takeArgs, Term.subst, ih n]
+
+theorem IsArgs.take {as : Term} (h : IsArgs as) : ∀ n, IsArgs (as.takeArgs n) := by
+  induction h with
+  | done => intro n; cases n <;> exact .done
+  | arg h ih =>
+    intro n
+    cases n with
+    | zero => exact .done
+    | succ n => exact .arg (ih n)
+
 theorem snoc_subst {as : Term} (h : IsArgs as) (π : Count) (a : Term) (σ : Nat → Term) :
     (snoc π a as).subst σ = snoc π (a.subst σ) (as.subst σ) := by
   induction h with
@@ -95,6 +113,9 @@ inductive Par : Term → Term → Prop where
   | param {π A t t' a a' as as'} : Par t t' → Par a a' → Par as as' →
       Par (app (lam π A t) (arg π a as)) (app (t'.inst a') as')
   | body {t t'} : Par t t' → Par (app (Term.body .total t) done) t'
+  | fix {n F F' as as'} : IsArgs as → Par F F' → Par as as' →
+      Par (app (Term.fix n F) as) (app F' (snoc .many (Term.again n F') as'))
+  | again {n F F' as as'} : IsArgs as → Par F F' → Par as as' → Par (app (Term.again n F) as) (app (Term.fix n F') (as'.takeArgs n))
   | letIn {π A t t' u u'} : Par t t' → Par u u' → Par (Term.letIn π A t u) (u'.inst t')
   | iteTrue {v s P t t' Q u} : v.shape = some s → s.truthy = true → Par t t' →
       Par (ite v P t Q u) (t'.inst (Term.proof (Term.atom .refl)))
@@ -103,6 +124,8 @@ inductive Par : Term → Term → Prop where
   | add (m n : Int) : Par (app (prim .add) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) (lit (.int (m + n)))
   | less (m n : Int) :
       Par (app (prim .less) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) (lit (.bool (decide (m < n))))
+  | same (kind m n : Nat) :
+      Par (app (prim (.same kind)) (arg .many (lit (.other kind m)) (arg .many (lit (.other kind n)) done))) (lit (.bool (decide (m = n))))
   | sameBox {A : Term} (m n : Nat) :
       Par (app (prim .sameBox) (arg .erased A (arg .many (address m) (arg .many (address n) done)))) (lit (.bool (decide (m = n))))
   | stringLength (t : String) : Par (app (prim .stringLength) (arg .many (lit (.string t)) done)) (lit (.int t.length))
@@ -157,11 +180,20 @@ theorem subst_of {S : (Nat → Term) → (Nat → Term) → Prop} (lift : ∀ {�
   | bind _ _ iha ihb => intro σ τ s; exact .bind (iha s) (ihb (lift s))
   | param _ _ _ iht iha ihs => intro σ τ s; simp only [Term.subst, inst_subst]; exact .param (iht (lift s)) (iha s) (ihs s)
   | body _ ih => intro σ τ s; exact .body (ih s)
+  | fix args _ step ihf ihas =>
+    intro σ τ s
+    simp only [Term.subst, snoc_subst (isArgs args step)]
+    exact .fix (args.subst _) (ihf s) (ihas s)
+  | again args _ step ihf ihas =>
+    intro σ τ s
+    simp only [Term.subst, takeArgs_subst (isArgs args step)]
+    exact .again (args.subst _) (ihf s) (ihas s)
   | letIn _ _ iht ihu => intro σ τ s; simp only [Term.subst, inst_subst]; exact .letIn (iht s) (ihu (lift s))
   | iteTrue h h' _ ih => intro σ τ s; simp only [Term.subst, inst_subst]; exact .iteTrue (shape_subst h _) h' (ih (lift s))
   | iteFalse h h' _ ih => intro σ τ s; simp only [Term.subst, inst_subst]; exact .iteFalse (shape_subst h _) h' (ih (lift s))
   | add m n => intros; exact .add m n
   | less m n => intros; exact .less m n
+  | same kind m n => intros; exact .same kind m n
   | sameBox m n => intros; exact .sameBox m n
   | stringLength t => intros; exact .stringLength t
   | test h h' => intros; exact .test (shape_subst h _) h'
@@ -266,6 +298,16 @@ theorem dropArgs {as as' : Term} (h : IsArgs as) : ∀ (n : Nat), Par as as' →
     | zero => exact .node ha hb
     | succ n => exact ih n hb
 
+theorem takeArgs {as as' : Term} (h : IsArgs as) : ∀ (n : Nat), Par as as' → Par (as.takeArgs n) (as'.takeArgs n) := by
+  induction h generalizing as' with
+  | done => intro n step; cases step; exact refl _
+  | arg _ ih =>
+    intro n step
+    obtain ⟨_, _, rfl, ha, hb⟩ := node_inv rfl step
+    cases n with
+    | zero => exact refl _
+    | succ n => exact .node ha (ih n hb)
+
 theorem snoc {as as' a a' : Term} {π : Count} (h : IsArgs as) (ha : Par a a') : Par as as' → Par (Term.snoc π a as) (Term.snoc π a' as') := by
   induction h generalizing as' with
   | done => intro step; cases step; exact .node ha (refl _)
@@ -355,6 +397,24 @@ theorem body_inv {t y : Term} (h : Par (app (Term.body .total t) done) y) : ∃ 
     exact ⟨t', ht, .body⟩
   | body ht => exact ⟨_, ht, fun h => h⟩
 
+theorem fix_inv {n : Nat} {F as y : Term} (args : IsArgs as) (h : Par (app (Term.fix n F) as) y) :
+    ∃ F' as', Par F F' ∧ Par as as' ∧ ∀ {F3 as3}, Par F' F3 → Par as' as3 → Par y (app F3 (Term.snoc .many (Term.again n F3) as3)) := by
+  cases h with
+  | node hf has =>
+    obtain ⟨F', _, rfl, hF, hd⟩ := node_inv rfl hf
+    cases hd
+    exact ⟨F', _, hF, has, .fix (isArgs args has)⟩
+  | fix _ hF has => exact ⟨_, _, hF, has, fun h1 h2 => .node h1 (snoc (isArgs args has) (.node h1 (refl _)) h2)⟩
+
+theorem again_inv {n : Nat} {F as y : Term} (args : IsArgs as) (h : Par (app (Term.again n F) as) y) :
+    ∃ F' as', Par F F' ∧ Par as as' ∧ ∀ {F3 as3}, Par F' F3 → Par as' as3 → Par y (app (Term.fix n F3) (as3.takeArgs n)) := by
+  cases h with
+  | node hf has =>
+    obtain ⟨F', _, rfl, hF, hd⟩ := node_inv rfl hf
+    cases hd
+    exact ⟨F', _, hF, has, .again (isArgs args has)⟩
+  | again _ hF has => exact ⟨_, _, hF, has, fun h1 h2 => .node (.node h1 (refl _)) (takeArgs (isArgs args has) n h2)⟩
+
 theorem letIn_inv {π : Count} {A t u y : Term} (h : Par (Term.letIn π A t u) y) :
     ∃ t' u', Par t t' ∧ Par u u' ∧ ∀ {t3 u3}, Par t' t3 → Par u' u3 → Par y (u3.inst t3) := by
   cases h with
@@ -404,6 +464,17 @@ theorem less_inv {m n : Int} {y : Term} (h : Par (app (prim .less) (arg .many (l
     cases hf; cases h1; cases h2; cases h3
     exact .less m n
   | less => exact refl _
+
+theorem same_inv {kind m n : Nat} {y : Term}
+    (h : Par (app (prim (.same kind)) (arg .many (lit (.other kind m)) (arg .many (lit (.other kind n)) done))) y) :
+    Par y (lit (.bool (decide (m = n)))) := by
+  cases h with
+  | node hf hargs =>
+    obtain ⟨_, _, rfl, h1, h2⟩ := node_inv rfl hargs
+    obtain ⟨_, _, rfl, h2, h3⟩ := node_inv rfl h2
+    cases hf; cases h1; cases h2; cases h3
+    exact .same kind m n
+  | same => exact refl _
 
 theorem sameBox_inv {A : Term} {m n : Nat} {y : Term}
     (h : Par (app (prim .sameBox) (arg .erased A (arg .many (address m) (arg .many (address n) done)))) y) :
@@ -526,6 +597,18 @@ theorem diamond (a : Term) : Meets a := by
         obtain ⟨t2, ht2, finish⟩ := body_inv hy
         obtain ⟨t3, h1, h2⟩ := (iha.parts rfl).1 _ _ ht ht2
         exact ⟨_, h1, finish h2⟩
+      | fix args hF has =>
+        left
+        obtain ⟨F2, as2, hF2, has2, finish⟩ := fix_inv args hy
+        obtain ⟨F3, h1, h2⟩ := (iha.parts rfl).1 _ _ hF hF2
+        obtain ⟨as3, h3, h4⟩ := ihb _ _ has has2
+        exact ⟨_, .node h1 (snoc (isArgs args has) (.node h1 (refl _)) h3), finish h2 h4⟩
+      | again args hF has =>
+        left
+        obtain ⟨F2, as2, hF2, has2, finish⟩ := again_inv args hy
+        obtain ⟨F3, h1, h2⟩ := (iha.parts rfl).1 _ _ hF hF2
+        obtain ⟨as3, h3, h4⟩ := ihb _ _ has has2
+        exact ⟨_, .node (.node h1 (refl _)) (takeArgs (isArgs args has) _ h3), finish h2 h4⟩
       | letIn ht hu =>
         left
         obtain ⟨t2, u2, ht2, hu2, finish⟩ := letIn_inv hy
@@ -544,6 +627,7 @@ theorem diamond (a : Term) : Meets a := by
         exact ⟨_, h1.inst (refl _), finish h2⟩
       | add => exact .inl ⟨_, refl _, add_inv hy⟩
       | less => exact .inl ⟨_, refl _, less_inv hy⟩
+      | same => exact .inl ⟨_, refl _, same_inv hy⟩
       | sameBox => exact .inl ⟨_, refl _, sameBox_inv hy⟩
       | stringLength => exact .inl ⟨_, refl _, stringLength_inv hy⟩
       | test h h' => exact .inl ⟨_, refl _, test_inv h h' hy⟩
@@ -762,11 +846,14 @@ theorem Equal.join {Γ : Ctx} {a b : Term} (h : Equal Γ a b) :
     cases h with
     | add => exact step (.add _ _)
     | less => exact step (.less _ _)
+    | same => exact step (.same _ _ _)
     | sameBox => exact step (.sameBox _ _)
     | stringLength => exact step (.stringLength _)
     | test h h' => exact step (.test h h')
     | typedTest h h' => exact step (.typedTest h h')
   | isData h => intros; exact step (.isData h)
+  | fix args => intros; exact step (.fix args (.refl _) (.refl _))
+  | again args => intros; exact step (.again args (.refl _) (.refl _))
   | caseOf args case => intros; exact step (.caseOf args case (.refl _) (.refl _))
   | field arg cell => intros; exact step (.field arg cell (.refl _))
   | up => intros; exact step (.up (.refl _))

@@ -76,11 +76,6 @@ def markCells : List Bool → Term → Term
 /-- The types of the fields of a constructor, for a data type with the parameters `ps`. -/
 def Ctor.fieldsFor (C : Ctor) (ps : Term) : Term := (peel ps.argCount (markCells C.cells C.ty)).subst (argsSubst ps var)
 
-/-- All arguments of `as` and then those of `rest`. -/
-def append : Term → Term → Term
-  | node (.arg π) a more, rest => arg π a (append more rest)
-  | _, rest => rest
-
 /-- `Splits ps as fs`: `as` is the parameters `ps`, up to evaluation, and then the fields `fs`. -/
 inductive Splits : Term → Term → Term → Prop where
   | done (fs) : Splits done fs fs
@@ -278,12 +273,28 @@ theorem IsFunction.join {a b : Term} (h : IsFunction a) (j : Join a b) : IsFunct
 def baseMem : Base → Term → Prop
   | .any, v => Canon v
   | .never, _ => False
-  | .int, v | .number, v => ∃ n, Steps v (lit (.int n))
+  | .int, v => ∃ n, Steps v (lit (.int n))
   | .string, v => ∃ t, Steps v (lit (.string t))
   | .bool, v => ∃ b, Steps v (lit (.bool b))
   | .void, v => Steps v (lit .void)
   | .nil, v => Steps v (lit .nil)
   | .none, v => Steps v (lit .none)
+  | b, v => ∃ l, b.holds l = true ∧ Steps v (lit l)
+
+theorem baseMem_iff {b : Base} (hb : b ≠ .any) {v : Term} : baseMem b v ↔ ∃ l, b.holds l = true ∧ Steps v (lit l) := by
+  constructor
+  · intro h
+    cases b with
+    | any => exact absurd rfl hb
+    | never => exact h.elim
+    | int | string | bool => obtain ⟨n, h⟩ := h; exact ⟨_, rfl, h⟩
+    | void | nil | none => exact ⟨_, rfl, h⟩
+    | _ => exact h
+  · rintro ⟨l, hl, h⟩
+    cases b with
+    | any => exact absurd rfl hb
+    | number | bigInt | float | other => exact ⟨l, hl, h⟩
+    | _ => cases l <;> first | exact ⟨_, h⟩ | exact h | cases hl
 
 def baseReal : Base → Stage → Term → Value → Prop
   | .any, s, a, v => AnyReal s a v
@@ -330,6 +341,10 @@ def parts (d : Nat) (D : Data) (ps : Term) (R : Nat → FieldMeaning) : Meaning 
 def nullable (P : Meaning) : Meaning :=
   ⟨fun a => Steps a (lit .nil) ∨ P a, fun s a v => (Steps a (lit .nil) ∧ v = .lit .nil) ∨ (P a ∧ P.real s a v)⟩
 
+/-- The values that pass a test. -/
+def such (P : Meaning) (test : Term) : Meaning :=
+  ⟨fun a => P a ∧ Join (test.inst a) yes, fun s a v => P.real s a v ∧ Join (test.inst a) yes⟩
+
 /-- A call of the value `v`, whether or not it is untyped. -/
 def callOf (v : Value) : Comp :=
   fun vs s frames => ∀ c heap checked, s.Fine heap → OutSafe s.steps (State.call ⟨c, frames, heap⟩ checked v vs)
@@ -348,6 +363,11 @@ def Prog (P : Meaning) (s : Stage) (v : Value) : Prop := ∃ a, P a ∧ P.real s
 /-- What arrives for a parameter with count `π`. -/
 def Passed (P : Meaning) (π : Count) (s : Stage) (a : Term) (v : Value) : Prop :=
   (π = .erased ∧ v = .hole) ∨ (π ≠ .erased ∧ s.Later fun u => P.real u a v)
+
+theorem such_congr {P : Meaning} {test test' : Term} (h : Par test test') : P.such test = P.such test' := by
+  have same (a : Term) : Join (test.inst a) yes = Join (test'.inst a) yes :=
+    propext ⟨(Join.one (h.inst (.refl a))).symm.trans, (Join.one (h.inst (.refl a))).trans⟩
+  simp only [such, same]
 
 theorem effect_congr {Q Q' R R' : Term} (hQ : Join Q Q') (hR : Join R R') : effect Q R = effect Q' R' := by
   have first (A : Term) : Join Q A = Join Q' A := propext ⟨hQ.symm.trans, hQ.trans⟩
@@ -567,6 +587,44 @@ theorem ending_not_data {T ps : Term} {d : Nat} {e : Bool × Nat} (h : T.ending 
   obtain ⟨_, rfl, _⟩ := data_steps h2
   cases ending_steps h1 h
 
+/-! ## Parts of values
+
+A total function may call itself on a part of its argument. A part is what a constructor got for a field, if the type of the field is a data
+type. An `Any` is left out, since its type does not say that it was built in finitely many steps. -/
+
+/-- `FieldAt T fs A a`: for the field types `T`, one of the fields `fs` is `a`, and its type is `A`. -/
+inductive FieldAt : Term → Term → Term → Term → Prop where
+  | here {T π A U a rest} : Join T (Term.pi π A U) → FieldAt T (arg π a rest) A a
+  | later {T π A U a rest B b} : Join T (Term.pi π A U) → FieldAt (U.inst a) rest B b → FieldAt T (arg π a rest) B b
+  | laterCell {T A U a rest B b} : Join T (Term.bind .cell A U) → FieldAt (U.inst a) rest B b → FieldAt T (arg .many a rest) B b
+
+/-- The type `A` is a data type, or `B?` for such a type. -/
+inductive HoldsData : Term → Prop where
+  | data {A d ps} : Join A (dataType d ps) → IsArgs ps → HoldsData A
+  | nullable {A B r} : Join A (Term.node .nullable B r) → HoldsData B → HoldsData A
+
+/-- `y` is a field of `x`. -/
+def FieldOf (y x : Term) : Prop := ∃ d D c C ps fs A a, Decls.data d = some D ∧ D.ctors[c]? = some C ∧ IsArgs ps ∧
+  D.ty.pis = ps.argCount ∧ Join x (app (atom (.ctor d c C.cells)) (append ps fs)) ∧ FieldAt (C.fieldsFor ps) fs A a ∧ HoldsData A ∧ Join a y
+
+/-- `y` is a field of `x`, or a field of a field, and so on. -/
+def PartOf : Term → Term → Prop := Relation.TransGen FieldOf
+
+theorem FieldOf.join {y y' x x' : Term} (h : FieldOf y x) (jy : Join y y') (jx : Join x x') : FieldOf y' x' := by
+  obtain ⟨d, D, c, C, ps, fs, A, a, hD, hC, hp, hn, j, hf, hA, ja⟩ := h
+  exact ⟨d, D, c, C, ps, fs, A, a, hD, hC, hp, hn, jx.symm.trans j, hf, hA, ja.trans jy⟩
+
+theorem PartOf.join {y y' x x' : Term} (h : PartOf y x) (jy : Join y y') (jx : Join x x') : PartOf y' x' := by
+  have right {y x x' : Term} (h : PartOf y x) (jx : Join x x') : PartOf y x' := by
+    cases h with
+    | single h => exact .single (h.join (.refl _) jx)
+    | tail h h' => exact .tail h (h'.join (.refl _) jx)
+  have left {y y' x : Term} (h : PartOf y x) (jy : Join y y') : PartOf y' x := by
+    induction h with
+    | single h => exact .single (h.join jy (.refl _))
+    | tail _ h' ih => exact .tail ih h'
+  exact left (right h jx) jy
+
 /-- Types whose meaning is known without the data types that are being explained. -/
 abbrev Leaves := Term → Meaning → Prop
 
@@ -639,7 +697,9 @@ inductive Interp (U : Level → Term → Prop) (l : Nat) : Term → Sense → Pr
   | base (b) : Interp U l (base b) (.type (baseMeaning b))
   | falsum : Interp U l (atom .false) (.type .empty)
   | eq (A a b) : Interp U l (eq A a b) (.type (.terms fun _ => Join a b))
+  | part (y x) : Interp U l (Term.part y x) (.type (.terms fun _ => PartOf y x))
   | nullable {A r P} : Interp U l A (.type P) → Interp U l (Term.node .nullable A r) (.type P.nullable)
+  | such {A test P} : Interp U l A (.type P) → Interp U l (such A test) (.type (P.such test))
   | boxOf (A r) : Interp U l (Term.node .boxOf A r) (.type (.box A))
   | effect (Q R) : Interp U l (effect Q R) (.type (.effect Q R))
   | resumption (R B) : Interp U l (resumption R B) (.type (.resumption R B))
@@ -871,7 +931,19 @@ theorem forward {A : Term} {S : Sense} (h : Interp U l A S) : ∀ {A'}, Par A A'
       exact propext ⟨fun h => ((Join.one ha).symm.trans h).trans (.one hb), fun h => ((Join.one ha).trans h).trans (Join.one hb).symm⟩
     rw [this]
     exact .eq _ _ _
+  | part y x =>
+    intro A' s
+    obtain ⟨y', x', rfl, hy, hx⟩ := Par.node_inv rfl s
+    have : PartOf y x = PartOf y' x' :=
+      propext ⟨fun h => h.join (.one hy) (.one hx), fun h => h.join (Join.one hy).symm (Join.one hx).symm⟩
+    rw [this]
+    exact .part _ _
   | nullable _ ih => intro A' s; obtain ⟨_, _, rfl, hA, _⟩ := Par.node_inv rfl s; exact .nullable (ih hA)
+  | such _ ih =>
+    intro A' s
+    obtain ⟨_, _, rfl, hA, ht⟩ := Par.bind_inv s
+    rw [Meaning.such_congr ht]
+    exact .such (ih hA)
   | boxOf A r =>
     intro A' s
     obtain ⟨B, _, rfl, hA, _⟩ := Par.node_inv rfl s
@@ -975,6 +1047,34 @@ theorem nullable_inv {A r : Term} {P : Meaning} (h : Interp U l (node .nullable 
     obtain ⟨Q, hQ, hP⟩ := ih rfl hS
     exact ⟨Q, .step hA hQ, hP⟩
   | nullable h => cases hA; cases hS; exact ⟨_, h, rfl⟩
+  | function h => subst hA; cases h
+  | _ => cases hA
+
+theorem such_inv {A test : Term} {P : Meaning} (h : Interp U l (Term.such A test) (.type P)) : ∃ Q, Interp U l A (.type Q) ∧ P = Q.such test := by
+  generalize hA : Term.such A test = E at h
+  generalize hS : Sense.type P = S at h
+  induction h generalizing A test with
+  | step s _ ih =>
+    subst hA
+    obtain ⟨_, _, rfl, hA, ht⟩ := Par.bind_inv s
+    obtain ⟨Q, hQ, hP⟩ := ih rfl hS
+    exact ⟨Q, .step hA hQ, by rw [hP, Meaning.such_congr ht]⟩
+  | such h => cases hA; cases hS; exact ⟨_, h, rfl⟩
+  | function h => subst hA; cases h
+  | _ => cases hA
+
+theorem part_inv {y x : Term} {P : Meaning} (h : Interp U l (Term.part y x) (.type P)) : P = .terms fun _ => PartOf y x := by
+  generalize hA : Term.part y x = E at h
+  generalize hS : Sense.type P = S at h
+  induction h generalizing y x with
+  | step s _ ih =>
+    subst hA
+    obtain ⟨_, _, rfl, hy, hx⟩ := Par.node_inv rfl s
+    rw [ih rfl hS]
+    congr
+    funext _
+    exact propext ⟨fun h => h.join (Join.one hy).symm (Join.one hx).symm, fun h => h.join (.one hy) (.one hx)⟩
+  | part => cases hA; cases hS; rfl
   | function h => subst hA; cases h
   | _ => cases hA
 
@@ -1206,6 +1306,17 @@ theorem Plain.node {g : Tag} (hg : Par.Fixed g = true) (hn : g ≠ .nullable) (h
     cases e
     cases hg
 
+theorem Plain.such (A test : Term) : Plain (Term.such A test) := by
+  refine ⟨?_, ?_, not_function fun x h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.bind_inv h; rfl⟩
+  · rintro B r ⟨x, h1, h2⟩
+    obtain ⟨_, _, rfl, _, _⟩ := Steps.bind_inv h1
+    obtain ⟨_, _, e, _, _⟩ := Steps.node_inv rfl h2
+    cases e
+  · rintro d ps ⟨x, h1, h2⟩
+    obtain ⟨_, _, rfl, _, _⟩ := Steps.bind_inv h1
+    obtain ⟨_, e, _⟩ := data_steps h2
+    cases e
+
 /-- All functions belong to the type of a program. -/
 theorem prog_all {T : Term} {R : CallMeaning} (h : Interp U l T (.call R)) (hp : FunType .prog T) : ∀ k, R k := by
   generalize hS : Sense.call R = S at h
@@ -1383,9 +1494,11 @@ theorem matches_of (closed : Contained K J) (u : ∀ A P, K A P → ∀ P', Inte
   | falsum => exact matches_plain closed (fun P' hK => (u _ _ hK _ .falsum).symm) (.atom _)
   | sort h => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.sort h)).symm) (.atom _)
   | eq A a b => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.eq _ _ _)).symm) (.node rfl (by decide) (fun _ _ => rfl) _ _)
+  | part => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.part _ _)).symm) (.node rfl (by decide) (fun _ _ => rfl) _ _)
   | boxOf => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.boxOf _ _)).symm) (.node rfl (by decide) (fun _ _ => rfl) _ _)
   | effect => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.effect _ _)).symm) (.node rfl (by decide) (fun _ _ => rfl) _ _)
   | resumption => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.resumption _ _)).symm) (.node rfl (by decide) (fun _ _ => rfl) _ _)
+  | such h => exact matches_plain closed (fun P' hK => (u _ _ hK _ (.such h)).symm) (.such _ _)
   | nullable h ih => exact matches_nullable closed (fun P' hK => (u _ _ hK _ (.nullable h)).symm) ih
   | function hb h ih => exact matches_function closed hb h ih fun P' hK => (u _ _ hK _ (.function hb h)).symm
   | retProg | all => intro ht; cases ht
@@ -1448,6 +1561,12 @@ theorem settled {A : Term} {S : Sense} (h : Interp U l A S) : (∀ {S'}, Interp 
     cases S' with
     | call | fields => cases k
     | type P => rw [eq_inv h' rfl]
+  | part =>
+    refine finish ?_ (.node rfl (by decide) (fun _ _ => rfl) _ _)
+    intro S' h' k
+    cases S' with
+    | call | fields => cases k
+    | type P => rw [part_inv h']
   | @nullable A r P _ ih =>
     have u : ∀ {S'}, Interp U l (node .nullable A r) S' → Sense.sameKind (.type P.nullable) S' → .type P.nullable = S' := by
       intro S' h' k
@@ -1458,6 +1577,15 @@ theorem settled {A : Term} {S : Sense} (h : Interp U l A S) : (∀ {S'}, Interp 
         cases ih.1 hQ trivial
         rfl
     exact ⟨u, fun K J closed leaves => matches_nullable closed (fun P' hK => by cases u (leaves _ _ hK) trivial; rfl) (ih.2 K J closed leaves)⟩
+  | such _ ih =>
+    refine finish ?_ (.such _ _)
+    intro S' h' k
+    cases S' with
+    | call | fields => cases k
+    | type P =>
+      obtain ⟨Q, hQ, rfl⟩ := such_inv h'
+      cases ih.1 hQ trivial
+      rfl
   | boxOf =>
     refine finish ?_ (.node rfl (by decide) (fun _ _ => rfl) _ _)
     intro S' h' k
@@ -1716,7 +1844,9 @@ theorem At.mono {l m : Nat} (hlm : l ≤ m) {A : Term} {S : Sense} (h : At l A S
   | base b => exact .base b
   | falsum => exact .falsum
   | eq => exact .eq _ _ _
+  | part => exact .part _ _
   | nullable _ ih => exact .nullable ih
+  | such _ ih => exact .such ih
   | boxOf => exact .boxOf _ _
   | effect => exact .effect _ _
   | resumption => exact .resumption _ _
@@ -1800,8 +1930,9 @@ theorem baseMeaning_join {b : Base} {v w : Term} (h : baseMem b v) (j : Join v w
   cases b with
   | any => exact Canon.join h j
   | never => exact h
-  | int | number | string | bool => obtain ⟨n, h⟩ := h; exact ⟨n, j.atom h⟩
+  | int | string | bool => obtain ⟨n, h⟩ := h; exact ⟨n, j.atom h⟩
   | void | nil | none => exact j.atom h
+  | number | bigInt | float | other => obtain ⟨l, hl, h⟩ := h; exact ⟨l, hl, j.atom h⟩
 
 theorem Agrees.join {a b : Term} {v : Value} : Agrees a v → Join a b → Agrees b v := by
   rintro ⟨w, s, h, hw, hv⟩ j
@@ -1848,7 +1979,17 @@ theorem At.respects {l : Nat} {A : Term} {S : Sense} (h : At l A S) : Respects S
     refine ⟨fun v w ⟨n, h⟩ j => ⟨n, j.atom h⟩, fun s a b v ⟨n, A', h, hv⟩ j => ⟨n, A', j.atom h, hv⟩, ?_⟩
     rintro a v s t ⟨n, A', h, hv, hw, j⟩ ht
     exact ⟨n, A', h, hv, Stage.lookup ht hw, j⟩
-  | eq => exact ⟨fun _ _ h _ => h, fun _ _ _ _ h _ => h, fun _ _ _ _ h _ => h⟩
+  | eq | part => exact ⟨fun _ _ h _ => h, fun _ _ _ _ h _ => h, fun _ _ _ _ h _ => h⟩
+  | @such A test P _ ih =>
+    have move {a b : Term} (j : Join a b) : Join (test.inst b) (test.inst a) := by
+      obtain ⟨c, h1, h2⟩ := j
+      have go {x y : Term} (h : Steps x y) : Steps (test.inst x) (test.inst y) := by
+        induction h with
+        | refl => exact .refl _
+        | head step _ ih => exact .head ((Par.refl test).inst step) ih
+      exact ⟨_, go h2, go h1⟩
+    exact ⟨fun v w ⟨h, t⟩ j => ⟨ih.1 v w h j, (move j).trans t⟩, fun s a b v ⟨h, t⟩ j => ⟨ih.2.1 _ _ _ _ h j, (move j).trans t⟩,
+      fun a v s t ⟨h, test⟩ ht => ⟨ih.2.2 _ _ _ _ h ht, test⟩⟩
   | nullable _ ih =>
     refine ⟨?_, ?_, ?_⟩
     · rintro v w (h | h) j
@@ -1968,11 +2109,12 @@ theorem Means.agrees {A : Term} {P : Meaning} (h : Means A P) {s : Stage} {a : T
     rcases hv with ⟨h, rfl⟩ | ⟨_, hv⟩
     · exact ⟨_, _, h, rfl, rfl⟩
     · exact ih hv rfl
+  | such _ ih => cases hS; exact ih hv.1 rfl
   | function => cases hS; exact hv.1
   | boxOf => cases hS; obtain ⟨_, _, h, rfl, _⟩ := hv; exact ⟨_, _, h, rfl, rfl⟩
   | effect => cases hS; obtain ⟨_, _, _, h, rfl, _⟩ := hv; exact ⟨_, _, h, rfl, rfl⟩
   | resumption => cases hS; obtain ⟨_, _, _, _, h, rfl, _⟩ := hv; exact ⟨_, _, h, rfl, rfl⟩
-  | falsum | eq | sort => cases hS; exact hv.elim
+  | falsum | eq | part | sort => cases hS; exact hv.elim
   | retProg | retTotal | all | pi | fieldsEnd | fieldsPi | fieldsCell => cases hS
   | data =>
     cases hS

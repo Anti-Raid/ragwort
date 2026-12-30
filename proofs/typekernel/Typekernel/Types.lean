@@ -126,7 +126,8 @@ theorem semBase (b : Base) : SemType (.type 0) (base b) := by
   cases b with
   | any => exact h
   | never => exact h.elim
-  | int | number | string | bool => obtain ⟨_, h⟩ := h; exact ⟨_, _, h, rfl⟩
+  | number | bigInt | float | other => obtain ⟨l, _, h⟩ := h; exact ⟨_, _, h, rfl⟩
+  | int | string | bool => obtain ⟨_, h⟩ := h; exact ⟨_, _, h, rfl⟩
   | void | nil | none => exact ⟨_, _, h, rfl⟩
 
 theorem semSort (s : Level) : SemType (.type (s.number + 1)) (sort s) := ⟨_, .sort (Nat.lt_succ_self _), trivial⟩
@@ -139,6 +140,13 @@ theorem semEffect (l : Nat) (Q R : Term) : SemType (.type l) (effect Q R) :=
 
 theorem semResumption (l : Nat) (R B : Term) : SemType (.type l) (resumption R B) :=
   ⟨_, .resumption _ _, by cases l <;> first | exact fun _ ⟨n, h⟩ => ⟨address n, _, h, rfl⟩ | trivial⟩
+
+theorem semSuch {l : Nat} {A : Term} (h : SemType (.type l) A) (test : Term) : SemType (.type l) (such A test) := by
+  obtain ⟨P, hP, extra⟩ := h
+  refine ⟨_, .such hP, ?_⟩
+  cases l with
+  | zero => exact fun v h => extra v h.1
+  | succ => trivial
 
 theorem semNullable {l : Nat} {A : Term} (h : SemType (.type l) A) : SemType (.type l) (nullable A) := by
   obtain ⟨P, hP, extra⟩ := h
@@ -229,6 +237,11 @@ theorem typedTest_result {f : Prim} {A v w : Term} {s : Shape} {b : Bool} (hv : 
     (h : s.typedTest f = some b) : Steps (app (prim f) (arg .erased A (arg .many v done))) (lit (.bool b)) :=
   (Steps.node (.refl _) (steps_args (.refl _) (steps_args hv (.refl _)))).trans (.one (.typedTest hw h))
 
+theorem hostType_subst (takes : List Base) (gives : Base) : ∀ σ, (hostType takes gives).subst σ = hostType takes gives := by
+  induction takes with
+  | nil => exact fun _ => rfl
+  | cons b takes ih => exact fun σ => congrArg (pi .many (base b)) (ih _)
+
 theorem prim_type (f : Prim) : ∃ s, s.proofs = false ∧ SemTele s f.ty := by
   have zero {b : Base} {T : Term} (hb : ∃ n, T.ending = some (false, n)) (h : ∀ a, SemTele (.type 0) (T.inst a)) :
       SemTele (.type 0) (pi .many (base b) T) := semPi (l := 0) (s := .type 0) (.base b) hb fun a _ => h a
@@ -239,8 +252,14 @@ theorem prim_type (f : Prim) : ∃ s, s.proofs = false ∧ SemTele s f.ty := by
     obtain ⟨P, hP, _⟩ := (univ_iff Nat.zero_lt_one).mp hA
     exact h A P hP
   cases f with
-  | add | less => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
-  | stringLength | isInt | isString | isNone | freeze | raise => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
+  | add | less | same _ => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
+  | host _ takes gives =>
+    refine ⟨.type 0, rfl, ?_⟩
+    simp only [Prim.ty]
+    induction takes with
+    | nil => exact base0 _ _
+    | cons b takes ih => exact zero ih.1 fun a => by rw [show (hostType takes gives).inst a = hostType takes gives from hostType_subst _ _ _]; exact ih
+  | stringLength | is _ | freeze | copyTable | raise => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
   | read => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
   | write => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
   | asBox => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => semRet .prog (.boxOf _ _)⟩
@@ -280,8 +299,15 @@ theorem prim_type (f : Prim) : ∃ s, s.proofs = false ∧ SemTele s f.ty := by
     obtain ⟨_, hM, _⟩ := middle.type
     exact semPi (s := .type 0) (T := ret .prog (A.shift 1)) hM ⟨_, rfl⟩ fun _ _ => result _
   | makeEffect =>
-    refine ⟨.type 1, rfl, semPi (l := 1) (s := .type 1) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun A _ => ?_⟩
-    exact semPi (l := 1) (s := .type 0) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun _ _ => semRet .prog (.effect _ _)
+    refine ⟨.type 1, rfl, semPi (l := 1) (s := .type 1) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun A hA => ?_⟩
+    have hA : ∃ P, At 0 A (.type P) := by
+      obtain ⟨P, hP, _⟩ := (univ_iff Nat.zero_lt_one).mp hA
+      exact ⟨P, hP⟩
+    obtain ⟨P, hP⟩ := hA
+    have family : SemTele (.type 1) (pi .many A (ret .total type0)) :=
+      semPi (l := 0) (s := .type 1) hP ⟨_, rfl⟩ fun _ _ => semRet .total (.sort Nat.zero_lt_one)
+    obtain ⟨Q, hQ, _⟩ := family.type
+    exact semPi (l := 1) (s := .type 0) hQ ⟨_, rfl⟩ fun _ _ => semRet .prog (.effect _ _)
   | copy =>
     refine ⟨.type 1, rfl, semPi (l := 1) (s := .type 1) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun A _ => ?_⟩
     refine semPi (l := 1) (s := .type 0) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun B _ => ?_
@@ -313,6 +339,18 @@ theorem prim_calls (f : Prim) {R : CallMeaning} (h : Calls f.ty R) : R fun as =>
     obtain ⟨m, ha⟩ := ha
     obtain ⟨n, hb⟩ := hb
     exact int h ((two ha hb .add).trans (.one (.add m n)))
+  | same kind =>
+    have symbol {t : Term} (h : baseMem (.other kind) t) : ∃ n, Steps t (lit (.other kind n)) := by
+      obtain ⟨l, hl, h⟩ := h
+      cases l <;> first | cases hl | skip
+      cases (beq_iff_eq.mp hl)
+      exact ⟨_, h⟩
+    refine h.pi_intro fun P hP a ha R h => h.pi_intro fun Q hQ b hb R h => ?_
+    rw [hP.base_inv] at ha
+    rw [Means.base_inv (b := .other kind) hQ] at hb
+    obtain ⟨m, ha⟩ := symbol ha
+    obtain ⟨n, hb⟩ := symbol hb
+    exact bool h ((Steps.node (.refl _) (steps_args ha (steps_args hb (.refl _)))).trans (.one (.same kind m n)))
   | less =>
     refine h.pi_intro fun P hP a ha R h => h.pi_intro fun Q hQ b hb R h => ?_
     rw [hP.base_inv] at ha
@@ -337,24 +375,21 @@ theorem prim_calls (f : Prim) {R : CallMeaning} (h : Calls f.ty R) : R fun as =>
     rw [hP.base_inv] at ha
     obtain ⟨t, ha⟩ := ha
     exact int h ((Steps.node (.refl _) (steps_args ha (.refl _))).trans (.one (.stringLength t)))
-  | isInt =>
+  | is b =>
     refine h.pi_intro fun P hP a ha R h => ?_
     rw [hP.base_inv] at ha
     obtain ⟨w, s, hw, hs⟩ := ha
-    have ⟨b, hb⟩ : ∃ b, s.test .isInt = some b := by unfold Shape.test; split <;> simp_all
+    have ⟨b, hb⟩ : ∃ r, s.test (.is b) = some r := by cases s <;> exact ⟨_, rfl⟩
     exact bool h (test_result hw hs hb)
-  | isString =>
-    refine h.pi_intro fun P hP a ha R h => ?_
-    rw [hP.base_inv] at ha
-    obtain ⟨w, s, hw, hs⟩ := ha
-    have ⟨b, hb⟩ : ∃ b, s.test .isString = some b := by unfold Shape.test; split <;> simp_all
-    exact bool h (test_result hw hs hb)
-  | isNone =>
-    refine h.pi_intro fun P hP a ha R h => ?_
-    rw [hP.base_inv] at ha
-    obtain ⟨w, s, hw, hs⟩ := ha
-    have ⟨b, hb⟩ : ∃ b, s.test .isNone = some b := by unfold Shape.test; split <;> simp_all
-    exact bool h (test_result hw hs hb)
+  | host _ takes gives =>
+    have go : ∀ (takes : List Base) {R : CallMeaning}, Calls (hostType takes gives) R → ∀ k, R k := by
+      intro takes
+      induction takes with
+      | nil => exact fun h k => h.program k
+      | cons b takes ih =>
+        intro R h k
+        exact h.pi_intro fun _ _ a _ R h => ih (by rwa [show (hostType takes gives).inst a = hostType takes gives from hostType_subst _ _ _] at h) _
+    exact go takes h _
   | isNil =>
     refine h.pi_intro fun P hP A hA R h => h.pi_intro fun Q hQ a ha R h => ?_
     obtain ⟨Q', hQ', canon⟩ := type0_member hP hA
@@ -371,15 +406,18 @@ theorem prim_calls (f : Prim) {R : CallMeaning} (h : Calls f.ty R) : R fun as =>
     exact bool h (typedTest_result hw hs hb)
   | box | unbox => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
   | setBox => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
-  | freeze | raise | asBox | asEffect => exact h.pi_intro fun _ _ _ _ _ h => h.program _
+  | freeze | copyTable | raise | asBox | asEffect => exact h.pi_intro fun _ _ _ _ _ h => h.program _
   | write => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
   | callcc | makeEffect | read => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
   | copy | cancel => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
 
-theorem prim_subst (f : Prim) (σ : Nat → Term) : f.ty.subst σ = f.ty := by cases f <;> rfl
+theorem prim_subst (f : Prim) (σ : Nat → Term) : f.ty.subst σ = f.ty := by
+  cases f with
+  | host => exact hostType_subst _ _ _
+  | _ => rfl
 
 theorem lit_member (l : Lit) : ∃ P, Means l.ty P ∧ P (lit l) := by
-  cases l <;> exact ⟨_, ⟨0, .base _⟩, by first | exact ⟨_, .refl _⟩ | exact .refl _⟩
+  cases l <;> exact ⟨_, ⟨0, .base _⟩, by first | exact ⟨_, .refl _⟩ | exact .refl _ | exact ⟨_, by simp [Base.holds], .refl _⟩⟩
 
 /-! ## Narrowing -/
 
@@ -398,11 +436,10 @@ theorem lit_of_shape {w : Term} {l : Lit} (h : w.shape = some (.lit l)) : w = li
 theorem Narrows.subst {A B x test v : Term} (h : Narrows A B x test v) (σ : Nat → Term) :
     Narrows (A.subst σ) (B.subst σ) (x.subst σ) (test.subst σ) (v.subst σ) := by
   cases h with
-  | anyInt => exact .anyInt _
-  | numberInt => exact .numberInt _
-  | anyString => exact .anyString _
-  | anyNone => exact .anyNone _
+  | anyBase _ hb => exact .anyBase _ hb
+  | base _ ha hb => exact .base _ ha hb
   | notNil => exact .notNil _ _
+  | such => rw [inst_subst]; exact .such _ _ _
 
 /-- A value that stands for a literal is that literal. -/
 theorem lit_of_agrees {a : Term} {v : Value} {l : Lit} (h : Agrees a v) (ha : Steps a (lit l)) : v = .lit l := by
@@ -417,37 +454,28 @@ theorem lit_of_agrees {a : Term} {v : Value} {l : Lit} (h : Agrees a v) (ha : St
 theorem Narrows.sound {A B x test v : Term} (h : Narrows A B x test v) {P : Meaning} (hP : Means A P) (hx : P x) (j : Join test v) :
     ∃ Q, Means B Q ∧ Q x ∧ ∀ n v, P.real n x v → Q.real n x v := by
   cases h with
-  | anyInt =>
+  | @anyBase b _ hb =>
     rw [hP.base_inv] at hx ⊢
     obtain ⟨w, s, hw, hs⟩ := hx
-    refine ⟨_, ⟨0, .base _⟩, ?_⟩
-    match s, hs with
-    | .lit (.int k), hs =>
+    cases s with
+    | lit l =>
       cases lit_of_shape hs
-      exact ⟨⟨k, hw⟩, fun n v hv => ⟨⟨k, hw⟩, _, hw, lit_of_agrees hv.agrees hw⟩⟩
-    | .lit (.string _), hs | .lit (.bool _), hs | .lit .void, hs | .lit .nil, hs | .lit .none, hs | .function, hs | .data _, hs =>
-      cases bool_eq (test_result (b := false) hw hs rfl) j
-  | numberInt => rw [hP.base_inv] at hx ⊢; exact ⟨_, ⟨0, .base _⟩, hx, fun _ _ h => h⟩
-  | anyString =>
+      have holds := bool_eq (test_result (f := .is b) hw hs rfl) j
+      have mem := (baseMem_iff hb).mpr ⟨l, holds, hw⟩
+      refine ⟨_, ⟨0, .base _⟩, mem, fun n v hv => ?_⟩
+      cases b <;> first | exact absurd rfl hb | exact ⟨mem, _, hw, lit_of_agrees hv.agrees hw⟩
+    | _ => cases bool_eq (test_result (f := .is b) hw hs rfl) j
+  | @base a b _ ha hb =>
     rw [hP.base_inv] at hx ⊢
-    obtain ⟨w, s, hw, hs⟩ := hx
-    refine ⟨_, ⟨0, .base _⟩, ?_⟩
-    match s, hs with
-    | .lit (.string t), hs =>
-      cases lit_of_shape hs
-      exact ⟨⟨t, hw⟩, fun n v hv => ⟨⟨t, hw⟩, _, hw, lit_of_agrees hv.agrees hw⟩⟩
-    | .lit (.int _), hs | .lit (.bool _), hs | .lit .void, hs | .lit .nil, hs | .lit .none, hs | .function, hs | .data _, hs =>
-      cases bool_eq (test_result (b := false) hw hs rfl) j
-  | anyNone =>
-    rw [hP.base_inv] at hx ⊢
-    obtain ⟨w, s, hw, hs⟩ := hx
-    refine ⟨_, ⟨0, .base _⟩, ?_⟩
-    match s, hs with
-    | .lit .none, hs =>
-      cases lit_of_shape hs
-      exact ⟨hw, fun n v hv => ⟨hw, _, hw, lit_of_agrees hv.agrees hw⟩⟩
-    | .lit (.int _), hs | .lit (.string _), hs | .lit (.bool _), hs | .lit .void, hs | .lit .nil, hs | .function, hs | .data _, hs =>
-      cases bool_eq (test_result (b := false) hw hs rfl) j
+    obtain ⟨l, _, hw⟩ := (baseMem_iff ha).mp hx
+    have holds := bool_eq (test_result (f := .is b) (Steps.head (.up (.refl _)) hw) rfl rfl) j
+    have mem := (baseMem_iff hb).mpr ⟨l, holds, hw⟩
+    refine ⟨_, ⟨0, .base _⟩, mem, fun n v hv => ?_⟩
+    have : ∃ l, Steps x (lit l) ∧ v = .lit l := by cases a <;> first | exact absurd rfl ha | exact hv.2
+    cases b <;> first | exact absurd rfl hb | exact ⟨mem, this⟩
+  | such =>
+    obtain ⟨l, hP⟩ := hP
+    exact ⟨_, ⟨l, .such hP⟩, ⟨hx, j⟩, fun _ _ hv => ⟨hv, j⟩⟩
   | notNil =>
     obtain ⟨l, hP⟩ := hP
     obtain ⟨Q, hQ, rfl⟩ := hP.nullable_inv
@@ -496,27 +524,47 @@ theorem AnyCalls.real {n : Nat} {T : Term} (h : AnyCalls n T) (ht : IsTele T) {P
     rw [hm]
     exact hf.fail hh c message
 
+/-- `T` is not the type of a function that returns a proof. -/
+def NotProof (T : Term) : Prop := ∀ T' k, Steps T T' → T'.ending ≠ some (true, k)
+
+theorem NotProof.none {T : Term} (h : ∀ T', Steps T T' → T'.ending = none) : NotProof T := fun T' k s e => by rw [h T' s] at e; cases e
+
+theorem NotProof.join {T T' : Term} (h : NotProof T') (j : Join T T') : NotProof T := by
+  intro S k s e
+  obtain ⟨c, h1, h2⟩ := j
+  obtain ⟨d, h3, h4⟩ := h1.meet s
+  exact h d k (h2.trans h3) (h4.ending e)
+
+theorem NotProof.canon {T : Term} (h : NotProof T) (ht : IsTele T) {P : Meaning} (hP : Means T P) {a : Term} (ha : P a) : Canon a := by
+  obtain ⟨l, hP⟩ := hP
+  obtain ⟨R, b, k, T', _, rfl, hT, hb⟩ := hP.function_head ht
+  cases b with
+  | true => exact absurd hb (h T' k hT)
+  | false => obtain ⟨w, hw, shape⟩ := ha.1 rfl; exact ⟨w, _, hw, shape⟩
+
 /-- For less than `n` steps, values of type `A` may enter `Any`. The number of steps is there for types that contain themselves. -/
 structure SafeBelow (n : Nat) (A : Term) : Prop where
+  canon : ∀ P, Means A P → ∀ a, P a → Canon a
   enters : ∀ P, Means A P → ∀ s a v, s.Good → s.steps < n → P a → P.real s a v → AnyReal s a v
   calls : AnyCalls n A
+  notProof : NotProof A
 
 theorem SafeBelow.mono {m n : Nat} {A : Term} (h : SafeBelow n A) (hm : m ≤ n) : SafeBelow m A :=
-  ⟨fun P hP s a v hg hs => h.enters P hP s a v hg (Nat.lt_of_lt_of_le hs hm),
-    fun R hR T' b k hT hb s q c hg hs => h.calls R hR T' b k hT hb s q c hg (Nat.lt_of_lt_of_le hs hm)⟩
+  ⟨h.canon, fun P hP s a v hg hs => h.enters P hP s a v hg (Nat.lt_of_lt_of_le hs hm),
+    fun R hR T' b k hT hb s q c hg hs => h.calls R hR T' b k hT hb s q c hg (Nat.lt_of_lt_of_le hs hm), h.notProof⟩
 
 theorem SafeBelow.join {n : Nat} {A B : Term} (h : SafeBelow n B) (j : Join A B) : SafeBelow n A :=
-  ⟨fun P hP => h.enters P (hP.join j), h.calls.join j⟩
+  ⟨fun P hP => h.canon P (hP.join j), fun P hP => h.enters P (hP.join j), h.calls.join j, h.notProof.join j⟩
 
-/-- All arguments of a data type may enter `Any`. -/
-def SafeList (n : Nat) : Term → Prop
-  | node (.arg _) a rest => SafeBelow n a ∧ SafeList n rest
-  | _ => True
+/-- All arguments of a data type may enter `Any`, and those that have to be `Any` are. -/
+def SafeList (n : Nat) : List Bool → Term → Prop
+  | exact, node (.arg π) a rest => π = .erased ∧ SafeBelow n a ∧ (exact.headD false = true → Join a (base .any)) ∧ SafeList n exact.tail rest
+  | _, _ => True
 
-theorem SafeList.mono {m n : Nat} {ps : Term} (h : SafeList n ps) (hp : IsArgs ps) (hm : m ≤ n) : SafeList m ps := by
+theorem SafeList.mono {m n : Nat} {ps : Term} (hp : IsArgs ps) (hm : m ≤ n) : ∀ {exact : List Bool}, SafeList n exact ps → SafeList m exact ps := by
   induction hp with
-  | done => trivial
-  | arg _ ih => exact ⟨h.1.mono hm, ih h.2⟩
+  | done => exact fun _ => trivial
+  | arg _ ih => exact fun h => ⟨h.1, h.2.1.mono hm, h.2.2.1, ih h.2.2.2⟩
 
 /-- The variables that a declaration takes as safe. -/
 def SafeVars (n : Nat) (Γ : Ctx) (σ : Nat → Term) : Prop :=

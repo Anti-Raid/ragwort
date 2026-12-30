@@ -20,13 +20,18 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Model` | What each type means: its terms, and the values that stand for them |
 | `Types` | Types of a sort, function types and the types of the primitives |
 | `Data` | What constructors, `match` arms and fields mean |
+| `Wide` | A `(List Int)` is a `(List Number)`: which data gets wider with its parameters |
+| `Parts` | Taking parts of a value runs out |
+| `Recursion` | Total functions that call themselves: each call has a result |
 | `Consistent` | Each rule respects those meanings |
 | `Declared` | Accepted data types are right, so nothing proves `False` |
 | `Erase` | Removing types and proofs |
 | `Run` | A machine that runs erased programs, with errors, effects and `call/cc` |
 | `Heap` | When a heap and the fields of data are right |
 | `Running` | What it means that running a term does not go wrong |
+| `RecursionRuns` | The same functions at run time |
 | `Effects` | Handlers and continuations |
+| `Copying` | Copies of structs, for `table-copy` |
 | `Primitives` | Each primitive gives a value of its type |
 | `RunData` | The steps of `match`, fields and the test `S?` |
 | `NeverWrong` | Running what each rule accepts does not go wrong |
@@ -35,6 +40,14 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Safety` | What enters `Any` |
 | `Attacks` | Attacks that the rules refuse |
 | `Examples` | Test runs of the machine, and a program that the rules accept |
+| `Containers` | Lists, pairs, vectors and tables, as ordinary declarations |
+| `Functions` | `case-lambda`, optional and rest arguments, several results |
+| `Variants` | Single variants of an enum, and enums of symbols |
+| `Cleanup` | `after` thunks |
+| `Total` | `length` and `sum-to`, which call themselves |
+| `Conversions` | What needs no rule: rebuilt structs, pairs as lists, open levels and modes |
+| `Answers` | An effect whose answer has a type that depends on the request |
+| `Limits` | Closed terms have results, and terms that assume something false need not |
 | `Status` | Which theorems are proven. The build fails if this list is wrong |
 
 ## What is proven
@@ -65,6 +78,21 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
   struct with a field `(Wrap (=> (Int) Int))` was accepted, and untyped code could call the function with a string (`leaked`). It is
   refused now (`leak_refused`).
 - Untyped code can freeze a struct, after which a typed write is an ordinary error (`writeFrozen_never_wrong`).
+- **Total functions may call themselves** (`fix_member`, `fix_real`), on parts of a value or on smaller numbers that are not below 0
+  (`parts_end`, `ints_end`). `length` works for each type of elements (`listLength_accepted`), and the test in `sum-to` is its proof
+  (`sumTo_accepted`). A call with the same argument is refused (`no_part_of_itself`).
+- The type of an answer may depend on the request (`asked_never_wrong`).
+- A closed total term has a result (`closed_ends`, `closed_data_ends`).
+- A struct is equal to the same struct put together again from its fields (`rebuilt_accepted`, for pairs of basic types).
+- **Most of the language is defined and not built in.** Containers (`containers_good`), forms of functions (`functions_good`), single variants
+  (`sideOf_never_wrong`), enums of symbols (`blue_ok`, `green_refused`) and clean-up steps (`withAfter_accepted`) are declarations and
+  programs. The kernel has no rule of their own for them.
+- Untyped code may use a `(Vector Any)`, a `(Table Any Any)` and a `(FrozenVector Int)`, but no `(Vector Int)` (`anyVector_safe`,
+  `anyTable_safe`, `frozenInts_safe`, `ints_refused`). After `(list? x)`, an `Any` is a `(List Any)`, and so on (`narrowed`).
+- A `(List Int)` is a `(List Number)` in programs (`ints_wider`, `similar_widens`). A vector is not (`covariantVector_refused`).
+- An operation of the runtime on basic types, such as `string-append` or `sin`, has one rule. Its signature is trusted (`Prim.host`).
+- Untyped code may copy a struct, and the copy is right for the same types (`copyTable_real`).
+- A proof that `a = b` turns a value of type `P a` into one of type `P b` (the rule `cast`).
 - Total functions do not enter `Any` as total (`total_not_safe`, for functions without parameters).
 - The use counts of the rules are exactly those of the erased program (`counted_of_ok`).
 - What is not used at run time does not occur in the erased program (`unused_of_ok`).
@@ -90,13 +118,14 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 No theorem is missing a proof for the rules that are here. A new promise without one goes into the list `missing` of `Status`, and **nothing may
 rely on it**. Not stated here at all:
 
-- That comparing two types always ends. The kernel needs a limit.
+- That comparing two types always ends. It does not: with a proof of something false as an argument, a term can evaluate in a circle
+  (`loop_accepted`, `loop_circle`). The kernel needs a limit.
 - Anything about the Rust code, or about the rules that the next section lists.
+- That the native vectors, tables, lists and calls of the runtime behave like the definitions here. Tests have to compare them.
+- That an operation of the runtime gives a result of the type in its signature.
 
-A value of a recursive type is built by finitely many constructors, and that is part of its meaning (`Within`). No rule uses it yet. A rule
-for total functions that call themselves will need it.
-
-For a type with parameters, `Any` promises only that each field is an `Any`. Typed code does not get the fields back with their types.
+A value of a recursive type is built by finitely many constructors, and that is part of its meaning (`Within`). `Parts`
+uses it to show that recursion ends.
 
 Untyped code must not get the type of a `struct:`: with `make-typed-table` it could build a value with wrong fields. `forged` in `Examples`
 shows what happens then. This is a condition on the runtime (Gate A in the plan), and so is that Rust does no more with values than `Code`
@@ -107,17 +136,16 @@ In the proofs, a box is the term `address n`, so `eq?` on boxes can be total. Th
 
 ## Rules of stage 1 that are missing here
 
-- Data: the type of a single variant (`E:V`), `(List Int) ≤ (List Number)`, `#:symbols` enums, and the equality of a struct with its fields put together again.
-- Answers whose type depends on the request, and the `after` thunks that run when a handler ends a body.
-- Optional and rest parameters, `case-lambda`, several values.
-- `table-copy` and `table-delete!` in untyped code, and levels and modes that a definition leaves open.
-- Equality of `f` and `λx. (f x)`.
-- Most types and primitives: `Rules` has one or two of each sort.
+- Equality of `f` and `λx. (f x)`. The simple rule breaks `Par.diamond`, since a test of a function sees the difference (`eta_differs`).
+- `(Pair a (List a))` as a `(List a)` without a conversion. `pairToList` converts it.
+- Recursion on the result of a function that is a field, as in `(Node [next (=> (Bool) Choice)])`.
+- `such` takes a test. A condition that is any statement comes with stage 3.
 
 ## Differences from the source language
 
 - A variant without fields is a call without arguments here (`(Shape:Empty)`), while the source names a value.
 - A definition is a variable of the outermost scope, while the kernel gives it a name. A data type cannot mention definitions.
+- The elaborator picks the clause of a `case-lambda` and makes the list of the rest arguments. The source does neither.
 - `letrec` with several variables is `declare` for each variable, and then assignments.
 - Each `match` arm and each branch of an `if` has a parameter for its proof, which erasure turns into a hole.
 

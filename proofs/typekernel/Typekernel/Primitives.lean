@@ -1,4 +1,5 @@
 import Typekernel.Effects
+import Typekernel.Copying
 
 /-!
 # Primitives
@@ -23,11 +24,12 @@ theorem baseReal_lit {b : Base} (hb : b ≠ .any) {s : Stage} {a : Term} {l : Li
     baseReal b s a (.lit l) := by
   cases b <;> first | exact absurd rfl hb | exact ⟨hm, l, h, rfl⟩
 
+theorem lit_base {b : Base} (hb : b ≠ .any) {l : Lit} (hl : b.holds l = true) (s : Stage) : (baseMeaning b).real s (lit l) (.lit l) :=
+  baseReal_lit hb ((baseMem_iff hb).mpr ⟨l, hl, .refl _⟩) (.refl _)
+
 theorem lit_real {l : Lit} {P : Meaning} (h : Means l.ty P) (s : Stage) : P.real s (lit l) (.lit l) := by
   cases l <;> rw [Means.base_inv h] <;>
-    first
-    | exact ⟨⟨_, .refl _⟩, _, .refl _, rfl⟩
-    | exact ⟨.refl _, _, .refl _, rfl⟩
+    exact lit_base (by intro h; cases h) (by simp [Base.holds]) s
 
 /-- An argument, once a step is left. -/
 theorem Meaning.Passed.real {P : Meaning} {π : Count} {s : Stage} {a : Term} {v : Value} (h : P.Passed π s a v)
@@ -38,27 +40,13 @@ theorem Meaning.Passed.later {P : Meaning} {π : Count} {s : Stage} {a : Term} {
 
 namespace Value
 
-def isInt (v : Value) : Bool := v matches .lit (.int _)
-def isString (v : Value) : Bool := v matches .lit (.string _)
-def isNone (v : Value) : Bool := v matches .lit .none
+def is (b : Base) (v : Value) : Bool := match v with | .lit l => b.holds l | _ => false
 def isNil (v : Value) : Bool := v matches .lit .nil
 
 end Value
 
-theorem value_isInt {v : Value} {s : Shape} (h : v.shape = some s) : s.test .isInt = some v.isInt := by
-  cases v with
-  | lit l => cases h; cases l <;> rfl
-  | _ => cases h <;> rfl
-
-theorem value_isString {v : Value} {s : Shape} (h : v.shape = some s) : s.test .isString = some v.isString := by
-  cases v with
-  | lit l => cases h; cases l <;> rfl
-  | _ => cases h <;> rfl
-
-theorem value_isNone {v : Value} {s : Shape} (h : v.shape = some s) : s.test .isNone = some v.isNone := by
-  cases v with
-  | lit l => cases h; cases l <;> rfl
-  | _ => cases h <;> rfl
+theorem value_is {b : Base} {v : Value} {s : Shape} (h : v.shape = some s) : s.test (.is b) = some (v.is b) := by
+  cases v <;> cases h <;> rfl
 
 theorem value_isNil {v : Value} {s : Shape} (h : v.shape = some s) : s.typedTest .isNil = some v.isNil := by
   cases v with
@@ -95,6 +83,16 @@ theorem int_arg {s : Stage} {P : Meaning} (hP : Means (base .int) P) {a : Term} 
 theorem two_ints {a b : Term} {m n : Int} (f : Prim) (ha : Steps a (lit (.int m))) (hb : Steps b (lit (.int n))) :
     Steps (app (prim f) (arg .many a (arg .many b done))) (app (prim f) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) :=
   .node (.refl _) (steps_args ha (steps_args hb (.refl _)))
+
+/-- An argument of the basic type `kind`. -/
+theorem other_arg {kind : Nat} {s : Stage} {P : Meaning} (hP : Means (base (.other kind)) P) {a : Term} (ha : P a) {v : Value}
+    (hv : P.Passed .many s a v) (hs : 0 < s.steps) : ∃ m, Steps a (lit (.other kind m)) ∧ v = .lit (.other kind m) := by
+  have hv := hP.agrees (hv.real (by decide) hs)
+  rw [hP.base_inv] at ha
+  obtain ⟨l, hl, h⟩ := ha
+  cases l <;> first | cases hl | skip
+  cases (beq_iff_eq.mp hl)
+  exact ⟨_, h, lit_of_agrees hv h⟩
 
 /-- A test of one value. -/
 theorem test_real {f : Prim} {test : Value → Bool} (hf : f.ty = pi .many (base .any) (ret .total (base .bool)))
@@ -261,7 +259,7 @@ theorem asEffect_real {R : CallMeaning} (h : Calls (Prim.ty .asEffect) R) (s : S
   refine h.pi_intro_real fun P hP a _ R h t _ v hv => h.busy (fun vs => callOf_idle _ (v :: vs)) fun hs => ?_
   rw [Means.base_inv (b := .any) hP] at hv
   obtain ⟨PB, hPB, rfl⟩ := h.retProg
-  cases hPB.unique ⟨0, .effect (base .any) (base .any)⟩
+  cases hPB.unique ⟨0, .effect (base .any) (constant (base .any) (base .any))⟩
   intro u hu frames hf c heap checked hh
   have wrong : OutSafe u.steps (State.fail ⟨c, frames, heap⟩ "wrong type") := hf.fail hh c "wrong type"
   show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim .asEffect) [v])
@@ -347,6 +345,67 @@ theorem read_real {R : CallMeaning} (h : Calls (Prim.ty .read) R) {s : Stage} (h
     hf.push hgu (fun _ => rfl) fun w hw _ frames hf v heap c hh hv => fetch_real (hgu.mono hw) hf hh c key hv
   exact outSafe_next.mpr (pushed.value hh hv)
 
+/-- **Untyped code may copy each struct that it has.** -/
+theorem copyTable_real {R : CallMeaning} (h : Calls (Prim.ty .copyTable) R) {s : Stage} (hg : s.Good) :
+    R.real s (fun as => app (prim .copyTable) as) (Meaning.callOf (.prim .copyTable)) := by
+  refine h.pi_intro_real fun P hP a ha R h t ht v hv => h.busy (fun vs => callOf_idle _ (v :: vs)) fun hs => ?_
+  rw [Means.base_inv (b := .any) hP] at hv ha
+  have hv := hv.later (by decide)
+  obtain ⟨PA, hPA, rfl⟩ := h.retProg
+  rw [Means.base_inv (b := .any) hPA]
+  intro u hu frames hf c heap checked hh
+  have wrong : OutSafe u.steps (State.fail ⟨c, frames, heap⟩ "wrong type") := hf.fail hh c "wrong type"
+  show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim .copyTable) [v])
+  cases v with
+  | data d i parts =>
+    show OutSafe u.steps (.next ⟨.value (.data d i (State.allocate heap (State.contents heap parts) (parts.map State.isCell)).1), frames,
+      (State.allocate heap (State.contents heap parts) (parts.map State.isCell)).2⟩)
+    -- With one step left, nothing can go wrong any more.
+    by_cases short : u.steps ≤ 1
+    · exact outSafe_next.mpr fun m hm => by
+        cases (by omega : m = 0)
+        intro h
+        cases h
+    have cells : ∀ n, .cell n ∈ parts → ∃ A, u.world[n]? = some (.box A) ∧ Join (base .any) A := by
+      intro n hn
+      have value := hv 1 (by have := hu.steps; omega)
+      rcases (anyReal_iff.mp value).2.2.1.parts _ _ _ rfl 0 Nat.zero_lt_one _ hn with h | ⟨_, A, h, hA, j⟩ | ⟨b, hb⟩
+      · cases h
+      · cases h; exact ⟨A, lookup hu hA, j⟩
+      · exact absurd rfl (hb.agrees.not_cell n)
+    have hgu := hg.mono (le_trans hu ht)
+    obtain ⟨t', hle, steps, fine, copied⟩ := copy_heap hgu hh (fun n hn => (cells n hn).imp fun _ h => h.1) (le_refl u) hh
+    rw [← steps]
+    refine outSafe_next.mpr ((hf.mono hle).value fine fun k hk => ⟨a, ha, ?_⟩)
+    have original := (hv.mono (AnyReal.lasting a _) (le_trans hle hu)) k hk
+    have hgk := hgu.mono (le_trans (upto_le (Nat.le_of_lt hk)) hle)
+    obtain ⟨⟨w, shape, hw, hshape, hvalue⟩, keeps, opens, _⟩ := anyReal_iff.mp original
+    refine anyReal_iff.mpr ⟨⟨w, shape, hw, hshape, hvalue⟩, ?_, ⟨fun _ h => (by cases h), fun _ h => (by cases h), ?_⟩, ?_⟩
+    · intro d' c' parts2 e u2 hu2
+      have hg2 := hgk.mono hu2
+      cases e
+      refine hg2.claim.mpr fun E qs hE hq l P hP => ?_
+      obtain ⟨c0, C, Rf, fs, parts0, hC, hR, hfs, e, later⟩ := hg2.claim.mp (keeps d i parts rfl u2 hu2) E qs hE hq l P hP
+      injection e with _ hc e
+      subst hc
+      rw [e] at copied
+      obtain ⟨parts1, e1, copied⟩ := copied.params
+      obtain ⟨fs', hfs', move⟩ := copied_fields hR _ _ _ copied fs hfs
+      refine ⟨_, C, Rf, fs', parts1, hC, hR, hfs', by rw [← e1, ← e], fun j hj => move _ (fun a slot h => ?_) (later j hj)⟩
+      exact lookup (le_trans (upto_le (Nat.le_of_lt hj)) hu2) h
+    · intro _ _ _ e j hj x hx
+      cases e
+      rcases copied.member x hx with ⟨hx, _⟩ | ⟨n, m, A, rfl, hn, hA, hm⟩
+      · exact opens.parts _ _ _ rfl j hj x hx
+      · obtain ⟨A', hA', any⟩ := cells n hn
+        cases (lookup hle hA').symm.trans hA
+        exact .inr (.inl ⟨m, A, rfl, hm, any⟩)
+    · intro t2 _ vs _ frames hf c heap hh
+      obtain ⟨message, hm⟩ := wrong_count ⟨c, frames, heap⟩ (v := .data d i _) (vs := vs) (by simp [Value.arity])
+      rw [hm]
+      exact hf.fail hh c message
+  | _ => exact wrong
+
 theorem write_real {R : CallMeaning} (h : Calls (Prim.ty .write) R) {s : Stage} (hg : s.Good) :
     R.real s (fun as => app (prim .write) as) (Meaning.callOf (.prim .write)) := by
   refine h.pi_intro_real fun P hP a _ R h t ht v hv => h.pi_intro_real fun Q _ b _ R h t' ht' key _ =>
@@ -390,6 +449,71 @@ theorem write_real {R : CallMeaning} (h : Calls (Prim.ty .write) R) {s : Stage} 
     · exact fail _
   | _ => exact fail _
 
+theorem hasBase_of_real {b : Base} {s : Stage} {a : Term} {v : Value} (hm : baseMem b a) (h : (baseMeaning b).real s a v) :
+    State.hasBase b v = true := by
+  by_cases hb : b = .any
+  · subst hb; rfl
+  obtain ⟨l, hl, ha⟩ := (baseMem_iff hb).mp hm
+  have : v = .lit l := by
+    have : ∃ l, Steps a (lit l) ∧ v = .lit l := by cases b <;> first | exact absurd rfl hb | exact h.2
+    obtain ⟨l', ha', rfl⟩ := this
+    exact lit_of_agrees ⟨_, _, ha', rfl, rfl⟩ ha
+  subst this
+  cases b <;> first | exact absurd rfl hb | exact hl
+
+theorem fitsAll_add {b : Base} {v : Value} (hv : State.hasBase b v = true) : ∀ {takes : List Base} {vs : List Value},
+    State.fitsAll takes vs = true → State.fitsAll (takes ++ [b]) (vs ++ [v]) = true
+  | [], [], _ => by simp [State.fitsAll, hv]
+  | _ :: _, _ :: _, h => by
+    simp only [State.fitsAll, Bool.and_eq_true, List.cons_append] at h ⊢
+    exact ⟨h.1, fitsAll_add hv h.2⟩
+
+/-- An operation of the runtime gives a value of its type or an ordinary error. -/
+theorem host_real {name : Nat} {takes : List Base} {gives : Base} {R : CallMeaning} (h : Calls (Prim.ty (.host name takes gives)) R) (s : Stage) :
+    R.real s (fun as => app (prim (.host name takes gives)) as) (Meaning.callOf (.prim (.host name takes gives))) := by
+  have go : ∀ (rest before : List Base) (vs : List Value), before ++ rest = takes → ∀ {R : CallMeaning}, Calls (hostType rest gives) R →
+      ∀ (s : Stage) k, (0 < s.steps → State.fitsAll before vs = true) →
+      R.real s k fun ws => Meaning.callOf (.prim (.host name takes gives)) (vs ++ ws) := by
+    intro rest
+    induction rest with
+    | nil =>
+      clear h
+      intro before vs all R h s k fits
+      rw [List.append_nil] at all
+      subst all
+      obtain ⟨P, hP, rfl⟩ := h.retProg
+      rw [Means.base_inv (b := gives) hP]
+      intro u hu frames hf c heap checked hh
+      cases hs : u.steps with
+      | zero => trivial
+      | succ n =>
+        rw [← hs]
+        have fail : OutSafe u.steps (State.fail ⟨c, frames, heap⟩ "host error") := hf.fail hh c "host error"
+        rw [List.append_nil]
+        show OutSafe u.steps (if State.fitsAll before vs then _ else _)
+        rw [ite_eq_left (fits (by have := hu.steps; omega))]
+        split
+        · rename_i l _
+          split
+          · rename_i hl
+            refine outSafe_next.mpr (hf.value hh fun _ _ => ⟨lit l, ?_⟩)
+            by_cases hb : gives = .any
+            · subst hb; exact ⟨⟨_, _, .refl _, rfl⟩, anyReal_lit _ l⟩
+            · have mem := (baseMem_iff hb).mpr ⟨l, hl, .refl _⟩
+              exact ⟨mem, baseReal_lit hb mem (.refl _)⟩
+          · exact fail
+        · exact fail
+    | cons b rest ih =>
+      clear h
+      intro before vs all R h s k fits
+      refine Calls.pi_intro_real (T := hostType rest gives) h fun P hP a ha R h t ht v hv => ?_
+      rw [show (hostType rest gives).inst a = hostType rest gives from hostType_subst _ _ _] at h
+      have := ih (before ++ [b]) (vs ++ [v]) (by simp [all]) h t (fun as => k (arg .many a as)) fun hs => by
+        rw [Means.base_inv (b := b) hP] at ha hv
+        exact fitsAll_add (hasBase_of_real ha (hv.real (by decide) hs)) (fits (Nat.lt_of_lt_of_le hs ht.steps))
+      simpa only [List.append_assoc, List.singleton_append] using this
+  exact go takes [] [] rfl h s _ fun _ => rfl
+
 theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (hg : s.Good) :
     R.real s (fun as => app (prim f) as) (Meaning.callOf (.prim f)) := by
   cases f with
@@ -398,6 +522,7 @@ theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (h
   | cancel => exact cancel_real h hg
   | callcc => exact callcc_real h hg
   | read => exact read_real h hg
+  | copyTable => exact copyTable_real h hg
   | write => exact write_real h hg
   | asBox => exact asBox_real h s
   | asEffect => exact asEffect_real h s
@@ -416,6 +541,14 @@ theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (h
     split
     · exact give
     · exact fail _
+  | same kind =>
+    refine h.pi_intro_real fun P hP a ha R h t _ v hv => h.pi_intro_real fun Q hQ b hb R h t' ht' w hw =>
+      h.busy (fun vs => callOf_idle _ (v :: w :: vs)) fun hs => ?_
+    obtain ⟨x, hx, rfl⟩ := other_arg hP ha hv (Nat.lt_of_lt_of_le hs ht'.steps)
+    obtain ⟨y, hy, rfl⟩ := other_arg hQ hb hw hs
+    have result := (Steps.node (g := .app .total) (.refl (prim (.same kind))) (steps_args (π := .many) hx (steps_args (π := .many) hy (.refl done)))).trans
+      (.one (.same kind x y))
+    exact ends_total (b := .bool) (vs := [_, _]) (by decide) h result ⟨_, result⟩ fun n s checked give _ => give
   | less =>
     refine h.pi_intro_real fun P hP a ha R h t _ v hv => h.pi_intro_real fun Q hQ b hb R h t' ht' w hw =>
       h.busy (fun vs => callOf_idle _ (v :: w :: vs)) fun hs => ?_
@@ -432,9 +565,8 @@ theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (h
     have result := (Steps.node (g := .app .total) (.refl (prim .stringLength)) (steps_args (π := .many) ha (.refl done))).trans
       (.one (.stringLength text))
     exact ends_total (b := .int) (vs := [_]) (by decide) h result ⟨_, result⟩ fun n s checked give _ => give
-  | isInt => exact test_real rfl value_isInt (fun _ _ _ => rfl) h s
-  | isString => exact test_real rfl value_isString (fun _ _ _ => rfl) h s
-  | isNone => exact test_real rfl value_isNone (fun _ _ _ => rfl) h s
+  | is b => exact test_real rfl value_is (fun _ _ _ => rfl) h s
+  | host name takes gives => exact host_real h s
   | isNil => exact typedTest_real rfl value_isNil (fun _ _ _ _ => rfl) h s
   | truthy => exact typedTest_real (f := .truthy) (test := State.truthy) rfl (fun h => congrArg some (value_truthy h).symm) (fun _ _ _ _ => rfl) h s
   | freeze =>
@@ -462,6 +594,13 @@ theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (h
     intro u hu frames hf c heap checked hh
     exact hf.raises hh c ((hv.later (by decide)).mono (AnyReal.lasting a v) hu)
 
-theorem prim_ending (f : Prim) : f.ty.ending = some (false, f.arity) := by cases f <;> rfl
+theorem prim_ending (f : Prim) : f.ty.ending = some (false, f.arity) := by
+  cases f with
+  | host _ takes _ =>
+    simp only [Prim.ty, Prim.arity]
+    induction takes with
+    | nil => rfl
+    | cons b takes ih => exact ending_pi ih
+  | _ => rfl
 
 end Typekernel

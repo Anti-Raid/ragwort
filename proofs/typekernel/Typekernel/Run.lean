@@ -22,6 +22,10 @@ inductive Value where
   | closure (env : List Value) (code : Term)
   /-- An assigned variable or a mutable field. It occurs only in the values of variables and in the fields of a `data`. -/
   | cell (address : Nat)
+  /-- A total function of `params` arguments that calls itself. `f` takes the function itself as its last argument. -/
+  | fix (params : Nat) (f : Value)
+  /-- That last argument. It takes a proof as well. -/
+  | again (params : Nat) (f : Value)
   /-- A constructor that is not called yet. -/
   | ctor (d c : Nat) (cells : List Bool)
   /-- The test for data of type `d`. -/
@@ -45,6 +49,10 @@ inductive Frame where
   | argument (checked : Bool) (env : List Value) (callee : Value) (done : List Value) (rest : Term)
   /-- The function that arrives is called with `argument`. -/
   | applied (argument : Value)
+  /-- The function that arrives is called with these arguments. -/
+  | tied (arguments : List Value)
+  /-- The value that arrives becomes a function that calls itself. -/
+  | fix (params : Nat)
   | test (env : List Value) (branches : Term)
   | cases (params : Nat) (env : List Value) (arms : Term)
   | field (i : Nat)
@@ -135,6 +143,10 @@ def contents (heap : List Value) : List Value → List Value
   | .cell a :: parts => heap.getD a .hole :: contents heap parts
   | v :: parts => v :: contents heap parts
 
+def isCell : Value → Bool
+  | .cell _ => true
+  | _ => false
+
 /-- Where the mutable fields of a value are. -/
 def addresses : List Value → List Nat
   | [] => []
@@ -151,13 +163,27 @@ def isLocked (heap : List Value) (a : Nat) : Bool :=
     | .lock addresses => addresses.contains a
     | _ => false
 
+def hasBase : Base → Value → Bool
+  | .any, _ => true
+  | b, .lit l => b.holds l
+  | _, _ => false
+
+/-- Whether the arguments of an operation of the runtime have the right types. -/
+def fitsAll : List Base → List Value → Bool
+  | [], [] => true
+  | b :: takes, v :: vs => hasBase b v && fitsAll takes vs
+  | _, _ => false
+
+/-- What an operation of the runtime gives, or nothing for an ordinary error. It may depend on everything, as reading a clock does. Nothing
+is known about this function, so what is proven holds for all operations. -/
+opaque hostResult (name : Nat) (s : State) (vs : List Value) : Option Lit
+
 def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
   | .add, [.lit (.int m), .lit (.int n)] => if fits (m + n) then s.give (.lit (.int (m + n))) else s.fail "overflow"
   | .less, [.lit (.int m), .lit (.int n)] => s.give (.lit (.bool (decide (m < n))))
+  | .same _, [.lit (.other _ m), .lit (.other _ n)] => s.give (.lit (.bool (decide (m = n))))
   | .stringLength, [.lit (.string t)] => s.give (.lit (.int t.length))
-  | .isInt, [v] => s.give (.lit (.bool (v matches .lit (.int _))))
-  | .isString, [v] => s.give (.lit (.bool (v matches .lit (.string _))))
-  | .isNone, [v] => s.give (.lit (.bool (v matches .lit .none)))
+  | .is b, [v] => s.give (.lit (.bool (match v with | .lit l => b.holds l | _ => false)))
   | .isNil, [_, v] => s.give (.lit (.bool (v matches .lit .nil)))
   | .truthy, [_, v] => s.give (.lit (.bool (truthy v)))
   | .box, [_, v] => .next { s with control := .value (.box s.heap.length), heap := s.heap ++ [v] }
@@ -170,6 +196,12 @@ def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
   | .freeze, [v] =>
     match v with
     | .data _ _ parts => .next { s with control := .value v, heap := s.heap ++ [.lock (addresses parts)] }
+    | _ => s.fail "wrong type"
+  | .copyTable, [v] =>
+    match v with
+    | .data d c parts =>
+      let copy := allocate s.heap (contents s.heap parts) (parts.map isCell)
+      .next { s with control := .value (.data d c copy.1), heap := copy.2 }
     | _ => s.fail "wrong type"
   | .read, [v, key] => .next { s with control := .value v, frames := .fetch key :: s.frames }
   | .write, [v, key, x] =>
@@ -200,6 +232,13 @@ def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
     match s.heap[used]? with
     | some (.lit (.bool false)) => .next { s with control := .value (.lit .void), heap := s.heap.set used (.lit (.bool true)) }
     | _ => s.fail "continuation used"
+  | .host name takes gives, vs =>
+    if fitsAll takes vs then
+      match hostResult name s vs with
+      -- The signature is trusted: the result has the type `gives`.
+      | some l => if gives.holds l then s.give (.lit l) else s.fail "host error"
+      | none => s.fail "host error"
+    else s.mismatch checked "wrong arguments"
   | _, _ => s.mismatch checked "wrong arguments"
 
 def call (s : State) (checked : Bool) (f : Value) (as : List Value) : Outcome :=
@@ -208,6 +247,12 @@ def call (s : State) (checked : Bool) (f : Value) (as : List Value) : Outcome :=
     match enter env code as with
     | some (env, t) => .next { s with control := .eval env t }
     | none => s.mismatch checked "wrong number of arguments"
+  | .fix n f, as =>
+    if as.length = n then .next { s with control := .value f, frames := .tied (as ++ [.again n f]) :: s.frames }
+    else s.mismatch checked "wrong number of arguments"
+  | .again n f, as =>
+    if as.length = n + 1 then .next { s with control := .value f, frames := .tied (as.take n ++ [.again n f]) :: s.frames }
+    else s.mismatch checked "wrong number of arguments"
   | .prim .callcc, [_, f] => .next { s with control := .value f, frames := .applied (.escape s.frames) :: s.frames }
   | .prim p, as => s.callPrim checked p as
   | .ctor d c cells, as =>
@@ -243,16 +288,6 @@ def perform (s : State) (id : Nat) (request : Value) : Outcome :=
     let k := .resume inside s.heap.length
     .next { control := .eval (k :: request :: env) t, frames := outside, heap := s.heap ++ [.lit (.bool false)] }
 
-def hasBase : Base → Value → Bool
-  | .any, _ => true
-  | .int, .lit (.int _) | .number, .lit (.int _) => true
-  | .string, .lit (.string _) => true
-  | .bool, .lit (.bool _) => true
-  | .void, .lit .void => true
-  | .nil, .lit .nil => true
-  | .none, .lit .none => true
-  | _, _ => false
-
 /-- Continues a call after its function or an argument has a value. -/
 def nextArgument (s : State) (checked : Bool) (env : List Value) (f : Value) (done : List Value) : Term → Outcome
   | .atom .done => s.call checked f done
@@ -281,6 +316,7 @@ def eval (s : State) (env : List Value) : Term → Outcome
   | .atom (.isData d) => s.give (.isData d)
   | .node (.mat params) v arms => .next { s with control := .eval env v, frames := .cases params env arms :: s.frames }
   | .node (.field i) v _ => .next { s with control := .eval env v, frames := .field i :: s.frames }
+  | .node (.fix n) f _ => .next { s with control := .eval env f, frames := .fix n :: s.frames }
   | .node (.setField i) v a => .next { s with control := .eval env v, frames := .setField i env a :: s.frames }
   | .node (.app _) f args => .next { s with control := .eval env f, frames := .callee false env args :: s.frames }
   | .node .appAny f args => .next { s with control := .eval env f, frames := .callee true env args :: s.frames }
@@ -309,6 +345,8 @@ def resume (s : State) (v : Value) : Frame → Outcome
   | .callee checked env args => s.nextArgument checked env v [] args
   | .argument checked env f done rest => s.nextArgument checked env f (done ++ [v]) rest
   | .applied argument => s.call false v [argument]
+  | .tied arguments => s.call false v arguments
+  | .fix n => s.give (.fix n v)
   | .test env (.node .branches (.bind .branch _ t) (.bind .branch _ u)) =>
     if truthy v then .next { s with control := .eval (.hole :: env) t } else .next { s with control := .eval (.hole :: env) u }
   | .test _ _ => .wrong

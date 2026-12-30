@@ -58,17 +58,48 @@ inductive Lit where
   | nil
   /-- `#none` -/
   | none
+  /-- An integer that is too large for an `Int`. -/
+  | big (value : Int)
+  /-- A `Float`, given by its bits. -/
+  | float (bits : Nat)
+  /-- A number that is neither an integer nor a float, such as a ratio. Rules do not look at which one it is. -/
+  | number (n : Nat)
+  /-- A value of the basic type `kind`, such as a character. -/
+  | other (kind n : Nat)
   deriving DecidableEq, Repr
 
 /-- The types without parts. -/
 inductive Base where
-  | any | never | int | number | string | bool | void | nil | none
+  | any | never | int | number | string | bool | void | nil | none | bigInt | float
+  /-- Any other type whose values have no typed parts: `Char`, `Symbol`, `Bytes`, `StringBuilder` and so on. -/
+  | other (kind : Nat)
   deriving DecidableEq, Repr
+
+/-- Which literals a basic type has. For `any`, this is about literals only. -/
+def Base.holds : Base → Lit → Bool
+  | .any, _ => true
+  | .int, .int _ | .bigInt, .int _ | .bigInt, .big _ | .float, .float _ => true
+  | .number, .int _ | .number, .big _ | .number, .float _ | .number, .number _ => true
+  | .string, .string _ | .bool, .bool _ | .void, .void | .nil, .nil | .none, .none => true
+  | .other k, .other kind _ => k == kind
+  | _, _ => false
+
+/-- The basic types that are part of a wider one. -/
+def Base.within : Base → Base → Bool
+  | .int, .bigInt | .int, .number | .bigInt, .number | .float, .number => true
+  | _, _ => false
+
+theorem Base.within_holds {a b : Base} (h : a.within b = true) {l : Lit} (hl : a.holds l = true) : b.holds l = true := by
+  cases a <;> cases b <;> cases h <;> cases l <;> first | rfl | cases hl
 
 /-- A small selection of primitives, with at least one of each sort: arithmetic, tests, cells and control. -/
 inductive Prim where
   | add | less | stringLength
-  | isInt | isString | isNil | isNone
+  /-- Whether two values of the basic type `kind`, such as two symbols, are the same. -/
+  | same (kind : Nat)
+  /-- The test for a basic type, such as `int?` and `string?`. -/
+  | is (b : Base)
+  | isNil
   /-- Whether `if` takes the first branch for a value. -/
   | truthy
   | box | unbox | setBox
@@ -76,12 +107,16 @@ inductive Prim where
   | sameBox
   /-- Makes all fields of a struct read-only for good, also for typed code. It stands for `table-freeze!`. -/
   | freeze
+  /-- A struct with the same contents and mutable fields of its own. It stands for `table-copy`. -/
+  | copyTable
   /-- Untyped code reads a field of a struct. It stands for `table-ref`. The name of a field is its number here. -/
   | read
   /-- Untyped code writes a field of a struct. It stands for `table-set!`. -/
   | write
   /-- Untyped code uses a value as a box, or as an effect. The runtime checks this in `unbox`, `perform` and `handle`. -/
   | asBox | asEffect
+  /-- An operation of the runtime that takes and gives values of basic types, such as `string-append` or `sin`. Its signature is trusted. -/
+  | host (name : Nat) (takes : List Base) (gives : Base)
   | raise | callcc
   | makeEffect
   /-- `effect/copy`: another continuation for the same body, which works once as well. -/
@@ -131,13 +166,19 @@ inductive Tag where
   | boxOf
   /-- `nullable A`: `A` or `#nil`. -/
   | nullable
-  /-- `effect Q R` -/
+  /-- `effect Q F`: requests have the type `Q`, and the answer to the request `r` has the type `F r`. -/
   | effect
   /-- `resumption R B`: the continuation `k` of a handler, which takes an `R` and gives a `B`. Only a handler makes one. -/
   | resumption
   /-- `eq A (sides a b)` -/
   | eq
   | sides
+  /-- `part y x`: the value `y` is a part of the value `x`, such as the rest of a list. A function that calls itself uses it. -/
+  | part
+  /-- `fix n F`: a total function of `n` arguments that calls itself. `F` gets the function as one more argument, the last one. -/
+  | fix (params : Nat)
+  /-- `again n F` is what `F` gets: `fix n F`, with a last argument that proves that the call is a smaller one. No program contains it. -/
+  | again (params : Nat)
   /-- `ite test (branches (branch P t) (branch P u))` -/
   | ite
   | branches
@@ -192,6 +233,8 @@ inductive Binder where
   | recVar
   /-- A mutable field, in the type of the fields of a constructor. It occurs only in the proofs. -/
   | cell
+  /-- `such A test`: the values of type `A` for which `test` gives `#t`. -/
+  | such
   | request
   | resume (π : Count)
   | caught
@@ -348,9 +391,19 @@ abbrev app (f args : Term) : Term := node (.app .total) f args
 abbrev arg (π : Count) (a rest : Term) : Term := node (.arg π) a rest
 abbrev boxOf (A : Term) : Term := node .boxOf A done
 abbrev nullable (A : Term) : Term := node .nullable A done
-abbrev effect (Q R : Term) : Term := node .effect Q R
+abbrev such (A test : Term) : Term := bind .such A test
+abbrev effect (Q F : Term) : Term := node .effect Q F
+/-- `(lambda ([r Q]) R)`, where `R` does not mention `r`. -/
+abbrev constant (Q R : Term) : Term := lam .many Q (body .total (R.shift 1))
+/-- An effect whose answers have the same type for each request. -/
+abbrev plainEffect (Q R : Term) : Term := effect Q (constant Q R)
+/-- The type of the answer to the request `a`. -/
+abbrev answerTo (F a : Term) : Term := app F (arg .many a done)
 abbrev resumption (R B : Term) : Term := node .resumption R B
 abbrev eq (A a b : Term) : Term := node .eq A (node .sides a b)
+abbrev part (y x : Term) : Term := node .part y x
+abbrev fix (params : Nat) (F : Term) : Term := node (.fix params) F done
+abbrev again (params : Nat) (F : Term) : Term := node (.again params) F done
 abbrev up (B t : Term) : Term := node .up B t
 abbrev down (B x p : Term) : Term := node .down B (node .evidence x p)
 abbrev ite (test P t Q u : Term) : Term := node .ite test (node .branches (bind .branch P t) (bind .branch Q u))
@@ -389,7 +442,7 @@ def shape : Term → Option Shape
   | atom (.address _) => some .function
   | node (.app .total) (atom (.ctor d _ _)) _ => some (.data d)
   | bind (.lam _) _ _ => some .function
-  | node (.body _) _ _ => some .function
+  | node (.body _) _ _ | node (.fix _) _ _ | node (.again _) _ _ => some .function
   | _ => none
 
 /-- Whether `if` takes the first branch. -/
@@ -399,8 +452,8 @@ def Shape.truthy : Shape → Bool
 
 /-- The result of a test that takes only the value. -/
 def Shape.test : Prim → Shape → Option Bool
-  | .isInt, .lit (.int _) | .isString, .lit (.string _) | .isNone, .lit .none => some Bool.true
-  | .isInt, _ | .isString, _ | .isNone, _ => some Bool.false
+  | .is b, .lit l => some (b.holds l)
+  | .is _, _ => some Bool.false
   | _, _ => none
 
 /-- The result of the test `S?` for the data type `d`. -/
@@ -434,6 +487,12 @@ def argCount : Term → Nat
 def dropArgs : Nat → Term → Term
   | 0, t => t
   | n + 1, node (.arg _) _ rest => rest.dropArgs n
+  | _ + 1, t => t
+
+/-- The first `n` arguments. -/
+def takeArgs : Nat → Term → Term
+  | 0, _ => done
+  | n + 1, node (.arg π) a rest => arg π a (rest.takeArgs n)
   | _ + 1, t => t
 
 def nthArg : Nat → Term → Option Term

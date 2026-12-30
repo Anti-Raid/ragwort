@@ -28,17 +28,22 @@ def Slot.allows : Slot → Value → Prop
 /-- As soon as one step is taken, `v` stands for some term of type `A`. -/
 def Holds (s : Stage) (A : Term) (v : Value) : Prop := ∃ P x, Means A P ∧ P x ∧ s.Later fun u => P.real u x v
 
+/-- As soon as one step is taken, `v` stands for the term `a` of type `A`. -/
+def Stands (s : Stage) (A a : Term) (v : Value) : Prop := ∃ P, Means A P ∧ P a ∧ s.Later fun u => P.real u a v
+
 /-- What an address may hold. -/
 def Slot.Content (slot : Slot) (s : Stage) (v : Value) : Prop := slot.allows v ∨ Holds s slot.type v
 
 def ClaimStep (H : Nat → World → Claim → Prop) (n : Nat) (W : World) : Claim → Prop
   | .heap h => h.length = W.length ∧ ∀ (a : Nat) slot, W[a]? = some slot → ∃ v, h[a]? = some v ∧ slot.Content ⟨H, W, n⟩ v
-  -- `Any` promises nothing about the fields of a type with parameters, since no value tells what they are.
-  | .data d v => ∀ D, Decls.data d = some D → D.ty = ret .total type0 → ∃ c C l R fs parts, D.ctors[c]? = some C ∧
-      At l (C.fieldsFor done) (.fields R) ∧ R fs ∧ v = .data d c parts ∧ Later ⟨H, W, n⟩ fun u => R.real u fs parts
+  -- No value tells what its parameters are, so they are `Any` here.
+  | .data d v => ∀ D qs, Decls.data d = some D → anyArgs D.ty D.covariant D.exact = some qs → ∀ l P, At l (dataType d qs) (.type P) →
+      ∃ c C R fs parts, D.ctors[c]? = some C ∧ At l (C.fieldsFor qs) (.fields R) ∧ R fs ∧
+      v = .data d c (List.replicate qs.argCount .hole ++ parts) ∧ Later ⟨H, W, n⟩ fun u => R.real u fs parts
   | .fields d c ps fs parts => ∃ D C l R, Decls.data d = some D ∧ D.ctors[c]? = some C ∧ At l (C.fieldsFor ps) (.fields R) ∧ R fs ∧
       Later ⟨H, W, n⟩ fun u => R.real u fs parts
   | .value A v => Holds ⟨H, W, n⟩ A v
+  | .stands A a v => Stands ⟨H, W, n⟩ A a v
 
 def Right (n : Nat) (W : World) (claim : Claim) : Prop := ClaimStep (fun m W claim => ∃ _ : m < n, Right m W claim) n W claim
 termination_by n
@@ -47,6 +52,11 @@ theorem Holds.of_le {s t : Stage} {A : Term} {v : Value} (h : Holds s A v) (hle 
     (hs : t.steps ≤ s.steps) : Holds t A v := by
   obtain ⟨P, x, hP, hx, hv⟩ := h
   exact ⟨P, x, hP, hx, fun k hk => hP.good.2.2 _ _ _ _ (hv k (Nat.lt_of_lt_of_le hk hs)) (hle k hk)⟩
+
+theorem Stands.of_le {s t : Stage} {A a : Term} {v : Value} (h : Stands s A a v) (hle : ∀ k, k < t.steps → t.upto k ≤ s.upto k)
+    (hs : t.steps ≤ s.steps) : Stands t A a v := by
+  obtain ⟨P, hP, ha, hv⟩ := h
+  exact ⟨P, hP, ha, fun k hk => hP.good.2.2 _ _ _ _ (hv k (Nat.lt_of_lt_of_le hk hs)) (hle k hk)⟩
 
 theorem Slot.Content.of_le {slot : Slot} {s t : Stage} {v : Value} (h : slot.Content s v) (hle : ∀ k, k < t.steps → t.upto k ≤ s.upto k)
     (hs : t.steps ≤ s.steps) : slot.Content t v := h.imp id fun h => h.of_le hle hs
@@ -66,13 +76,14 @@ theorem claimStep_congr {H H' : Nat → World → Claim → Prop} {n : Nat} {W :
       obtain ⟨v, hv, content⟩ := hh.2 a slot ha
       exact ⟨v, hv, content.of_le earlier (Nat.le_refl n)⟩
     | data d v =>
-      intro D hD hT
-      obtain ⟨c, C, l, R, fs, parts, hC, hR, hfs, hv, later⟩ := hh D hD hT
-      exact ⟨c, C, l, R, fs, parts, hC, hR, hfs, hv, fun k hk => hR.respects.2.2 fs parts _ _ (later k hk) (earlier k hk)⟩
+      intro D qs hD hq l P hP
+      obtain ⟨c, C, R, fs, parts, hC, hR, hfs, hv, later⟩ := hh D qs hD hq l P hP
+      exact ⟨c, C, R, fs, parts, hC, hR, hfs, hv, fun k hk => hR.respects.2.2 fs parts _ _ (later k hk) (earlier k hk)⟩
     | fields d c ps fs parts =>
       obtain ⟨D, C, l, R, hD, hC, hR, hfs, later⟩ := hh
       exact ⟨D, C, l, R, hD, hC, hR, hfs, fun k hk => hR.respects.2.2 fs parts _ _ (later k hk) (earlier k hk)⟩
     | value A v => exact Holds.of_le hh earlier (Nat.le_refl n)
+    | stands A a v => exact Stands.of_le hh earlier (Nat.le_refl n)
   exact ⟨go same, go fun m hm W claim => (same m hm W claim).symm⟩
 
 theorem right_iff {n : Nat} {W : World} {claim : Claim} : Right n W claim ↔ ClaimStep Right n W claim := by
@@ -94,6 +105,8 @@ theorem Good.claim {s : Stage} (h : s.Good) {claim : Claim} : s.right s.steps s.
 theorem Good.fine {s : Stage} (h : s.Good) {heap : List Value} : s.Fine heap ↔ ClaimStep s.right s.steps s.world (.heap heap) := h.claim
 
 theorem Good.value {s : Stage} (h : s.Good) {A : Term} {v : Value} : s.right s.steps s.world (.value A v) ↔ Holds s A v := h.claim
+
+theorem Good.stands {s : Stage} (h : s.Good) {A a : Term} {v : Value} : s.right s.steps s.world (.stands A a v) ↔ Stands s A a v := h.claim
 
 /-- An answer has the type of the effect's answers. -/
 theorem Good.answer {s w : Stage} (h : s.Good) (hw : w ≤ s) (hs : w.steps < s.steps) {R : Term} {v : Value} (hv : s.Answers R w v) {P : Meaning}

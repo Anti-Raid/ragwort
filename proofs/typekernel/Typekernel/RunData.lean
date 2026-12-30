@@ -278,8 +278,9 @@ theorem isData_real (d : Nat) {R : CallMeaning} (h : Calls (pi .many (base .any)
   exact give
 
 /-- A value of type `Any` that passed the test has the right fields. -/
-theorem any_data {d : Nat} {D : Data} (facts : DataFacts d D) (hT : D.ty = ret .total type0) {s : Stage} (hs : s.Good) {a : Term} {v : Value}
-    (h : AnyReal s a v) (test : Join (app (atom (.isData d)) (arg .many a done)) yes) {P : Meaning} (hP : Means (dataType d done) P) :
+theorem any_data {d : Nat} {D : Data} {qs : Term} (facts : DataFacts d D) (hT : anyArgs D.ty D.covariant D.exact = some qs) (hq : IsArgs qs)
+    {s : Stage} (hs : s.Good) {a : Term} {v : Value} (h : AnyReal s a v) (test : Join (app (atom (.isData d)) (arg .many a done)) yes)
+    {P : Meaning} (hP : Means (dataType d qs) P) :
     P.Prog s v := by
   obtain ⟨⟨w, sh, hw, hsh, hv⟩, keeps, _⟩ := anyReal_iff.mp h
   have result : Steps (app (atom (.isData d)) (arg .many a done)) (lit (.bool (sh.isData d))) :=
@@ -295,16 +296,39 @@ theorem any_data {d : Nat} {D : Data} (facts : DataFacts d D) (hT : D.ty = ret .
       exact ⟨_, _, rfl⟩
     | _ => cases passed
   obtain ⟨c, parts, rfl⟩ := this
-  obtain ⟨c', C, l, R, fs, parts', hC, hR, hr, e, later⟩ := hs.claim.mp (keeps d c parts rfl s (le_refl s)) D facts.declared hT
+  obtain ⟨l, hP⟩ := hP
+  obtain ⟨c', C, R, fs, parts', hC, hR, hr, e, later⟩ := hs.claim.mp (keeps d c parts rfl s (le_refl s)) D qs facts.declared hT l P hP
   cases e
-  obtain ⟨l', hP⟩ := hP
-  obtain ⟨D', R', hD', _, hR', mem, reals⟩ := data_parts .done hP
+  obtain ⟨D', R', hD', _, hR', mem, reals⟩ := data_parts hq hP
   rw [facts.declared] at hD'
   cases hD'
-  have same := (At.mono (Nat.le_max_left l l') hR).unique (At.mono (Nat.le_max_right l l') (hR' c C hC)) trivial
+  have same := hR.unique (hR' _ C hC) trivial
   injection same with same
   subst same
-  exact ⟨app (atom (.ctor d c C.cells)) fs, (mem _).mpr ⟨c, C, fs, fs, hC, .refl _, .done fs, hr⟩,
-    (reals s hs _ _).mpr ⟨c, C, fs, fs, parts, hC, .refl _, .done fs, hr, rfl, later⟩⟩
+  exact ⟨app (atom (.ctor d _ C.cells)) (append qs fs), (mem _).mpr ⟨_, C, _, fs, hC, .refl _, .of_append hq fs, hr⟩,
+    (reals s hs _ _).mpr ⟨_, C, _, fs, _, hC, .refl _, .of_append hq fs, hr, rfl, later⟩⟩
+
+/-- Those arguments mention no variable. -/
+theorem anyArgs_closed : ∀ {K : Term} {covariant exact : List Bool} {qs : Term}, anyArgs K covariant exact = some qs →
+    IsArgs qs ∧ ∀ σ, qs.subst σ = qs := by
+  intro K
+  induction K with
+  | var | atom => intro _ _ _ h; cases h
+  | node g a b _ _ =>
+    intro _ _ _ h
+    cases g <;> first | cases h; exact ⟨.done, fun _ => rfl⟩ | cases h
+  | bind g a b _ ih =>
+    intro covariant exact qs h
+    unfold anyArgs at h
+    split at h
+    · split at h
+      · rename_i e _
+        cases e
+        obtain ⟨qs, hq, rfl⟩ := Option.map_eq_some_iff.mp h
+        obtain ⟨h1, h2⟩ := ih hq
+        exact ⟨.arg h1, fun σ => congrArg (arg .erased (base .any)) (h2 σ)⟩
+      · cases h
+    · rename_i e; cases e
+    · cases h
 
 end Typekernel

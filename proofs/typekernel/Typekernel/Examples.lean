@@ -46,8 +46,8 @@ abbrev when (b t u : Term) : Term := ite b hole t hole u
 #guard (when (int 0) (int 1) (int 2)).shown = .value (.int 1)
 #guard (when (lit .void) (int 1) (int 2)).shown = .value (.int 1)
 -- `#nil` and `#none` are different values.
-#guard (call1 (prim .isNone) (lit .none)).shown = .value (.bool true)
-#guard (call1 (prim .isNone) (lit .nil)).shown = .value (.bool false)
+#guard (call1 (prim (.is .none)) (lit .none)).shown = .value (.bool true)
+#guard (call1 (prim (.is .none)) (lit .nil)).shown = .value (.bool false)
 
 #guard (call2 (prim .add) (int 2) (int 3)).shown = .value (.int 5)
 #guard (call2 (prim .add) (int (2 ^ 62 - 1)) (int 1)).shown = .error "overflow"
@@ -122,7 +122,7 @@ def count : Term :=
 /-! ## A program that the rules accept -/
 
 /-- The test `(int? x)` for the innermost variable. -/
-abbrev isIntX : Term := call1 (prim .isInt) (var 0)
+abbrev isIntX : Term := call1 (prim (.is .int)) (var 0)
 abbrev P : Term := eq (base .bool) isIntX yes
 abbrev Q : Term := eq (base .bool) isIntX no
 
@@ -136,15 +136,15 @@ def inc : Term :=
 
 /-- A call of a primitive with one argument, whose type no other type mentions. -/
 theorem isInt_accepted {M : Module} {p : Place} {Γ : Ctx} {x : Term} {U : Uses} (h : Ok M (.term p Γ x (base .any) .total U)) :
-    Ok M (.term p Γ (call1 (prim .isInt) x) (base .bool) .total (Uses.none.plus ((U.times .many).plus Uses.none))) :=
+    Ok M (.term p Γ (call1 (prim (.is .int)) x) (base .bool) .total (Uses.none.plus ((U.times .many).plus Uses.none))) :=
   .app .prim (.argsTotal (by decide) h .argsDone) .runsTotal
 
 theorem inc_accepted (M : Module) : ∃ U, Ok M (.term .runtime [] inc (pi .many (base .any) (ret .total (base .int))) .total U) := by
   let x : Entry := ⟨.many, base .any, none, false, false⟩
   let proof : Entry := ⟨.erased, P, none, false, false⟩
-  have isInt : Ok M (.term .erased [proof, x] (var 0) (eq (base .bool) (call1 (prim .isInt) (var 1)) yes) .total Uses.none) :=
+  have isInt : Ok M (.term .erased [proof, x] (var 0) (eq (base .bool) (call1 (prim (.is .int)) (var 1)) yes) .total Uses.none) :=
     .var (p := .erased) (e := proof) rfl rfl
-  have narrowed := Ok.down (p := .runtime) (.var (Γ := [proof, x]) (i := 1) (e := x) rfl rfl) (.anyInt _) isInt
+  have narrowed := Ok.down (p := .runtime) (.var (Γ := [proof, x]) (i := 1) (e := x) rfl rfl) (.anyBase _ (by decide)) isInt
   have sum := Ok.app (f := prim .add) (T := Prim.ty .add) (B := base .int) (ε := .total) .prim (.argsTotal (π := .many) (by decide) narrowed (.argsTotal (π := .many) (by decide) (.lit (l := .int 1)) .argsDone)) .runsTotal
   have test := isInt_accepted (M := M) (p := .runtime) (.var (Γ := [x]) (i := 0) (e := x) rfl rfl)
   have branches := Ok.iteTotal (B := base .int) test rfl rfl sum rfl (.lit (l := .int 0)) rfl .runsTotal
@@ -339,7 +339,7 @@ theorem shapes_good : shapes.Good := by
   match d with
   | 0 =>
     cases h
-    refine ⟨fun i h => by simp [Shape, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [Shape, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [Shape, List.mem_cons, List.not_mem_nil, or_false] at hC
     rcases hC with rfl | rfl
@@ -378,7 +378,7 @@ theorem areaAny_accepted : ∃ U, Ok shapes (.term .runtime [] areaAny (pi .many
   let side : Entry := ⟨.many, base .int, none, false, false⟩
   let nothing : Entry := ⟨.erased, eq (base .bool) yes yes, none, false, false⟩
   have run {Γ : Ctx} : Ok shapes (.runs Γ (base .int) .prog) := .runsProg (l := 0) .base
-  have test := Ok.app (M := shapes) (p := .runtime) (Γ := [x]) (B := base .bool) (.isData (d := 0) (D := Shape) rfl rfl)
+  have test := Ok.app (M := shapes) (p := .runtime) (Γ := [x]) (B := base .bool) (.isData (d := 0) (D := Shape) rfl)
     (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := x) rfl rfl) .argsDone) .runsTotal
   have narrow := Ok.downData (M := shapes) (p := .runtime) (Γ := [passed, x]) (x := var 1) (q := var 0) (d := 0) (D := Shape) rfl rfl
     (.var (i := 1) (e := x) rfl rfl) (.var (p := .erased) (i := 0) (e := passed) rfl rfl) (.runsProg (l := 0) (shape_ok rfl))
@@ -417,7 +417,7 @@ theorem pairs_good : pairs.Good := by
   match d with
   | 0 =>
     cases h
-    refine ⟨fun i h => by simp [Pair, Free] at h, 0, .fixed rfl .sort (.fixed rfl .sort .done), ?_⟩
+    refine ⟨fun i h => by simp [Pair, Free] at h, (fun h => by cases h), 0, .fixed rfl .sort (.fixed rfl .sort .done), ?_⟩
     intro C hC
     simp only [Pair, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
@@ -468,15 +468,16 @@ def TreeData : Data where
 
 def forest : Module := { data := fun | 0 => some ListData | 1 => some TreeData | _ => none }
 
-theorem list_good {M : Module} (h : M.data 0 = some ListData) : ListData.ty.Closed ∧ ∃ l, ParamsOk (M.before 0) l [] ListData.positive ListData.ty ∧
+theorem list_good {M : Module} (h : M.data 0 = some ListData) : ListData.ty.Closed ∧
+    (ListData.covariant.any id = true → ∀ C ∈ ListData.ctors, CovariantCtor (M.before 1).data [] ListData.ty ListData.covariant C.ty C.cells) ∧ ∃ l, ParamsOk (M.before 0) l [] ListData.positive ListData.ty ∧
     ∀ C ∈ ListData.ctors, C.ty.Closed ∧ CtorOk (M.before 0) (M.group 0) 0 ListData l 0 [] [] [] ListData.ty ListData.positive C.ty C.cells := by
-  refine ⟨fun i h => by simp [ListData, Free] at h, 0, .positive rfl (Nat.le_refl 0) .done, ?_⟩
+  refine ⟨fun i h => by simp [ListData, Free] at h, (fun h => by cases h), 0, .positive rfl (Nat.le_refl 0) .done, ?_⟩
   intro C hC
   simp only [ListData, List.mem_cons, List.not_mem_nil, or_false] at hC
   rcases hC with rfl | rfl
   · exact ⟨fun i h => by simp [Free] at h, .positive rfl (.fields (.done rfl))⟩
   · exact ⟨fun i h => by simp [Free] at h, .positive rfl (.fields (.recursive (by decide) (.var rfl)
-      (.recursive (by decide) (.group (E := ListData) (by simp [Module.group, h, ListData]) (fun _ => rfl) (.nested rfl (.var rfl) (.done (Nat.le_refl 0)))) (.done rfl))))⟩
+      (.recursive (by decide) (.group (E := ListData) (by simp [Module.group, h, ListData]) (fun _ => rfl) (.nested rfl (.var rfl) (fun _ h => by cases h) (.done (Nat.le_refl 0)))) (.done rfl))))⟩
 
 theorem forest_good : forest.Good := by
   intro d D h
@@ -484,13 +485,13 @@ theorem forest_good : forest.Good := by
   | 0 => cases h; exact list_good rfl
   | 1 =>
     cases h
-    refine ⟨fun i h => by simp [TreeData, Free] at h, 0, .positive rfl (Nat.le_refl 0) .done, ?_⟩
+    refine ⟨fun i h => by simp [TreeData, Free] at h, (fun h => by cases h), 0, .positive rfl (Nat.le_refl 0) .done, ?_⟩
     intro C hC
     simp only [TreeData, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
     exact ⟨fun i h => by simp [Free] at h, .positive rfl (.fields (.recursive (by decide) (.var rfl)
       (.recursive (by decide) (.data (e := 0) (E := ListData) rfl (fun _ => rfl)
-        (.nested rfl (.group (E := TreeData) rfl (fun _ => rfl) (.nested rfl (.var rfl) (.done (Nat.le_refl 0)))) (.done (Nat.le_refl 0)))) (.done rfl))))⟩
+        (.nested rfl (.group (E := TreeData) rfl (fun _ => rfl) (.nested rfl (.var rfl) (fun _ h => by cases h) (.done (Nat.le_refl 0)))) (fun _ h => by cases h) (.done (Nat.le_refl 0)))) (.done rfl))))⟩
   | n + 2 => cases h
 
 abbrev nil (A : Term) : Term := app (atom (.ctor 0 0 [false])) (arg .erased A done)
@@ -645,16 +646,16 @@ theorem menu_good : menu.Good := by
   | 0 => cases h; exact list_good rfl
   | 1 =>
     cases h
-    refine ⟨fun i h => by simp [FolderData, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [FolderData, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [FolderData, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
     exact ⟨fun i h => by simp [Free] at h, .fields (.field .base (Nat.le_refl 0) (fun _ => .safeBase)
       (.recursive (by decide) (.data (e := 0) (E := ListData) rfl (fun _ => rfl)
-        (.nested rfl (.group (E := EntryData) rfl (fun _ => rfl) (.done (Nat.le_refl 0))) (.done (Nat.le_refl 0)))) (.done rfl)))⟩
+        (.nested rfl (.group (E := EntryData) rfl (fun _ => rfl) (.done (Nat.le_refl 0))) (fun _ h => by cases h) (.done (Nat.le_refl 0)))) (.done rfl)))⟩
   | 2 =>
     cases h
-    refine ⟨fun i h => by simp [EntryData, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [EntryData, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [EntryData, List.mem_cons, List.not_mem_nil, or_false] at hC
     rcases hC with rfl | rfl
@@ -663,7 +664,7 @@ theorem menu_good : menu.Good := by
         (.group (E := FolderData) rfl (fun _ => rfl) (.done (Nat.le_refl 0))) (.done rfl))⟩
   | 3 =>
     cases h
-    refine ⟨fun i h => by simp [ChoiceData, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [ChoiceData, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [ChoiceData, List.mem_cons, List.not_mem_nil, or_false] at hC
     rcases hC with rfl | rfl
@@ -837,7 +838,7 @@ theorem screen_good : screen.Good := by
   match d with
   | 0 =>
     cases h
-    refine ⟨fun i h => by simp [Widget, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [Widget, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [Widget, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
@@ -846,7 +847,7 @@ theorem screen_good : screen.Good := by
         (.done rfl)))⟩
   | 1 =>
     cases h
-    refine ⟨fun i h => by simp [Button, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [Button, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [Button, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
@@ -856,7 +857,7 @@ theorem screen_good : screen.Good := by
         (fun h => by cases h) (.done rfl)))⟩
   | 2 =>
     cases h
-    refine ⟨fun i h => by simp [TreeItem, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [TreeItem, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [TreeItem, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
@@ -864,7 +865,7 @@ theorem screen_good : screen.Good := by
       (.cell (T := ret .prog treeItem) (.nullable (.group (E := TreeItem) rfl (fun h => h) (.done (Nat.le_refl 0)))) (fun h => by cases h) (.done rfl)))⟩
   | 3 =>
     cases h
-    refine ⟨fun i h => by simp [Holder, Free] at h, 0, .done, ?_⟩
+    refine ⟨fun i h => by simp [Holder, Free] at h, (fun h => by cases h), 0, .done, ?_⟩
     intro C hC
     simp only [Holder, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
@@ -1046,7 +1047,7 @@ theorem writeFrozen_never_wrong (n : Nat) : (withFrozen writeFrozen).run n ≠ .
 
 /-! ### Effects -/
 
-abbrev askType : Term := effect (base .int) (base .int)
+abbrev askType : Term := plainEffect (base .int) (base .int)
 abbrev answerType : Term := pi .many (base .int) (ret .prog (base .int))
 /-- `(Resume Int Int)` -/
 abbrev resumeType : Term := resumption (base .int) (base .int)
@@ -1057,7 +1058,7 @@ abbrev question (i : Nat) : Term :=
 
 /-- `(let ((Ask (make-effect))) rest)` -/
 def withAsk (rest : Term) : Term :=
-  letRun .many false askType (node (.app .prog) (prim .makeEffect) (arg .erased (base .int) (arg .erased (base .int) done))) rest
+  letRun .many false askType (node (.app .prog) (prim .makeEffect) (arg .erased (base .int) (arg .erased (constant (base .int) (base .int)) done))) rest
 
 /-- `(handle (+ (perform Ask 5) 1) ((Ask n k) t))`, where `k` is variable 0 of `t` and `n` is variable 1 -/
 def asking (t : Term) : Term :=
@@ -1086,9 +1087,11 @@ theorem question_ok {M : Module} {Γ : Ctx} {i : Nat} (h : Γ[i]? = some ⟨.man
 theorem withAsk_ok {M : Module} {rest : Term} {U : Uses}
     (h : Ok M (.term .runtime [⟨.many, askType, none, false, false⟩] rest (base .int) .prog U)) :
     ∃ U, Ok M (.term .runtime [] (withAsk rest) (base .int) .prog U) := by
-  have type {Γ : Ctx} : Ok M (.term .erased Γ askType type0 .total Uses.none) := .effect .base .base
+  have family {Γ : Ctx} : Ok M (.term .erased Γ (constant (base .int) (base .int)) (pi .many (base .int) (ret .total type0)) .total Uses.none) :=
+    .lam (.telePi (l := 0) .base (.teleRet .sort)) (.lamsLam (.lamsBody (ε := .total) .base rfl) rfl)
+  have type {Γ : Ctx} : Ok M (.term .erased Γ askType type0 .total Uses.none) := .effect .base family
   have made := Ok.app (M := M) (p := .runtime) (Γ := []) (T := Prim.ty .makeEffect) (B := askType) .prim
-    (.argsErased (A := type0) .base (.argsErased (A := type0) .base .argsDone)) (.runsProg (l := 0) type)
+    (.argsErased (A := type0) .base (.argsErased family .argsDone)) (.runsProg (l := 0) type)
   exact ⟨_, .letProg (π := .many) (l := 0) (B := base .int) (by decide) type made h (by simp [Count.allows]) (.runsProg (l := 0) .base)⟩
 
 /-- Any arm of the right type is allowed. -/
@@ -1097,7 +1100,7 @@ theorem asking_ok {M : Module} {t : Term} {ε : Mode} {U : Uses} (h : Ok M (.ter
     ∃ U, Ok M (.term .runtime [] (asking t) (base .int) .prog U) := by
   let ask : Entry := ⟨.many, askType, none, false, false⟩
   obtain ⟨_, body⟩ := question_ok (M := M) (Γ := [ask]) (i := 0) rfl
-  exact withAsk_ok (.handle body (.armsArm (l := 0) (B := base .int) (R := base .int) (.var (i := 0) (e := ask) rfl rfl) rfl
+  exact withAsk_ok (.handle body (.armsArm (l := 0) (B := base .int) (S := base .int) (.var (i := 0) (e := ask) rfl rfl) (.symm (.trans .param .body)) rfl
     (.resumption .base .base) h (by simp [Count.allows]) .armsDone) (.runsProg (l := 0) .base))
 
 theorem resumeWith_ok {M : Module} {Γ : Ctx} {x : Term} {U : Uses} (hx : Ok M (.term .runtime (⟨.many, resumeType, none, false, false⟩ :: Γ) x (base .int) .total U)) :
@@ -1315,7 +1318,7 @@ def Bad : Data where
 
 theorem bad_refused : ¬ Module.Good { data := fun | 0 => some Bad | _ => none } := by
   intro h
-  obtain ⟨_, _, _, ctors⟩ := h 0 Bad rfl
+  obtain ⟨_, _, _, _, ctors⟩ := h 0 Bad rfl
   obtain ⟨_, made⟩ := ctors _ (.head _)
   cases made with
   | fields made =>
@@ -1331,7 +1334,7 @@ def Pred (positive : Bool) : Data where
 /-- The claim is checked. -/
 theorem pred_not_positive : ¬ Module.Good { data := fun | 0 => some (Pred true) | _ => none } := by
   intro h
-  obtain ⟨_, _, _, ctors⟩ := h 0 (Pred true) rfl
+  obtain ⟨_, _, _, _, ctors⟩ := h 0 (Pred true) rfl
   obtain ⟨_, made⟩ := ctors _ (.head _)
   cases made with
   | fixed h => cases h
@@ -1352,11 +1355,11 @@ def Hidden : Data where
 
 theorem hidden_refused : ¬ Module.Good { data := fun | 0 => some (Pred false) | 1 => some Hidden | _ => none } := by
   intro h
-  obtain ⟨_, _, _, ctors⟩ := h 1 Hidden rfl
+  obtain ⟨_, _, _, _, ctors⟩ := h 1 Hidden rfl
   obtain ⟨_, made⟩ := ctors _ (.head _)
   let M : Module := { data := fun | 0 => some (Pred false) | 1 => some Hidden | _ => none }
   let _ : Decls := ⟨(M.before 1).data⟩
-  have facts : (M.before 1).Facts := facts_of_good (h.before 1) fun _ _ h => h
+  have facts : (M.before 1).Facts := facts_of_good (h.before 1) (fun _ _ h => h) (h.before 1).wide
   -- `Hidden` itself has no meaning yet.
   have unknown {s : Level} (hA : Ok (M.before 1) (.term .erased [] (dataType 1 done) (sort s) .total Uses.none)) : False := by
     obtain ⟨P, l, hP⟩ := (SemType.of (sound facts hA rfl var (.nil _))).means
@@ -1397,7 +1400,7 @@ def Open : Data where
 /-- Untyped code could write a string into `count`, so the claim is refused. -/
 theorem open_refused : ¬ Module.Good { data := fun | 0 => some Open | _ => none } := by
   intro h
-  obtain ⟨_, _, _, ctors⟩ := h 0 Open rfl
+  obtain ⟨_, _, _, _, ctors⟩ := h 0 Open rfl
   obtain ⟨_, made⟩ := ctors _ (.head _)
   cases made with
   | fields made =>
@@ -1421,7 +1424,7 @@ def Carrier : Data where
 /-- A group gives no way around the rule. -/
 theorem group_refused : ¬ Module.Good { data := fun | 0 => some Caller | 1 => some Carrier | _ => none } := by
   intro h
-  obtain ⟨_, _, _, ctors⟩ := h 0 Caller rfl
+  obtain ⟨_, _, _, _, ctors⟩ := h 0 Caller rfl
   obtain ⟨_, made⟩ := ctors _ (.head _)
   cases made with
   | fields made =>
@@ -1437,7 +1440,7 @@ def Chain : Data where
 /-- The type of a later field cannot mention a field that contains the type itself. Lean refuses such types too. -/
 theorem chain_refused : ¬ Module.Good { data := fun | 0 => some Chain | _ => none } := by
   intro h
-  obtain ⟨_, _, _, ctors⟩ := h 0 Chain rfl
+  obtain ⟨_, _, _, _, ctors⟩ := h 0 Chain rfl
   obtain ⟨_, made⟩ := ctors _ (.head _)
   have unknown {Γ : Ctx} {S : Term} (hA : Ok (Module.before { data := fun | 0 => some Chain | _ => none } 0) (.term .erased Γ
       (eq (nullable (dataType 0 done)) (var 0) (var 0)) S .total Uses.none)) : False := by
@@ -1565,7 +1568,7 @@ def leaked (argument : Code) : Term :=
 /-- So the claim is refused. -/
 theorem leak_refused : ¬ Module.Good { data := fun | 0 => some Wrap | 1 => some Leak | _ => none } := by
   intro h
-  obtain ⟨_, _, _, ctors⟩ := h 1 Leak rfl
+  obtain ⟨_, _, _, _, ctors⟩ := h 1 Leak rfl
   obtain ⟨_, made⟩ := ctors _ (.head _)
   have no_function {M : Module} {Γ : Ctx} : ¬ Ok M (.anySafe Γ intFn) := parameter_not_safe (by decide)
   have no_wrap {M : Module} {Γ : Ctx} : ¬ Ok M (.anySafe Γ (dataType 0 (arg .erased intFn done))) := by
@@ -1574,7 +1577,7 @@ theorem leak_refused : ¬ Module.Good { data := fun | 0 => some Wrap | 1 => some
     obtain ⟨_, rfl, inner⟩ := data_steps steps
     obtain ⟨_, _, rfl, hA, _⟩ := Steps.node_inv rfl inner
     cases form with
-    | data forms =>
+    | data _ forms =>
       cases forms with
       | arg steps form =>
         obtain ⟨_, _, rfl, hA, _⟩ := (hA.trans steps).bind_inv
@@ -1596,7 +1599,7 @@ theorem leak_refused : ¬ Module.Good { data := fun | 0 => some Wrap | 1 => some
       | data hE _ h =>
         cases hE
         cases h with
-        | fixed _ _ safe => exact no_function (safe rfl)
+        | fixed _ _ safe => exact no_function (safe rfl).1
         | nested h => cases h
     | _ => cases hX
 

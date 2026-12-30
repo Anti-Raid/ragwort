@@ -100,7 +100,7 @@ has to run first: after `(define: x Never (raise 1))` there is a proof, but noth
 theorem no_proof_of_false_module (hM : M.Good) {items : List Item} {Δ : Ctx} (h : ItemsOk M [] items Δ)
     (total : ∀ A t, .run A t ∉ items) (t : Term) (U : Uses) : ¬ Ok M (.term .erased Δ t (atom .false) .total U) := by
   let _ : Decls := ⟨M.data⟩
-  have facts : M.Facts := facts_of_good hM fun _ _ h => h
+  have facts : M.Facts := facts_of_good hM (fun _ _ h => h) hM.wide
   have values {Γ Δ : Ctx} {items : List Item} (h : ItemsOk M Γ items Δ) (total : ∀ A t, .run A t ∉ items) {σ : Nat → Term} (f : Fits Γ σ) :
       ∃ τ, Fits Δ τ := by
     induction h generalizing σ with
