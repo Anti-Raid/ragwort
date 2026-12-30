@@ -68,8 +68,8 @@ impl<'gc> Machine<'_, 'gc> {
 
     /// Returns the values of two numbers of which at least one is a flonum and the other a flonum or a fixnum that a flonum holds
     /// exactly, or `None` for other values.
-    #[inline]
-    fn floats(&self, left: Value<'gc>, right: Value<'gc>) -> Option<(f64, f64)> {
+    #[inline(always)]
+    pub(super) fn floats(&self, left: Value<'gc>, right: Value<'gc>) -> Option<(f64, f64)> {
         if left.is_fixnum() && right.is_fixnum() {
             return None;
         }
@@ -77,7 +77,7 @@ impl<'gc> Machine<'_, 'gc> {
     }
 
     /// Returns the value of a flonum, or of a fixnum that a flonum holds exactly.
-    #[inline]
+    #[inline(always)]
     fn float(&self, value: Value<'gc>) -> Option<f64> {
         if let Some(double) = value.as_flonum(self.mc) {
             return Some(double);

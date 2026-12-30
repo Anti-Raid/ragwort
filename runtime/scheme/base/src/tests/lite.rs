@@ -2203,3 +2203,90 @@ fn a_number_key_is_not_mistaken_for_a_value() {
                 (loop (+ n 1) (if (equal? result (list #nil 'none 'new (+ twin (- n 1)) (+ n 1))) wrong (cons (cons n result) wrong))))))";
     assert_eq!(on_both(program), "()");
 }
+
+/// The small loop does the arithmetic of flonums whose results need no memory. Anything else goes to the runtime.
+#[test]
+fn arithmetic_agrees_for_every_pair_of_numbers() {
+    let program = "
+        (define x 0) (define y 0)
+        (define (kind-of thunk) (guard (e (#t (error-object-kind e))) (thunk)))
+        (define (results)
+          (list (+ x y) (- x y) (* x y) (kind-of (lambda () (bitwise-and x y)))
+                (= x y) (< x y) (<= x y) (> x y) (>= x y) (branches x y)))
+        ; A condition on parameters jumps without a boolean in between.
+        (define branches #f)
+        (set! branches (lambda (x y) (list (if (= x y) 1 0) (if (< x y) 1 0) (if (<= x y) 1 0) (if (> x y) 1 0) (if (>= x y) 1 0))))
+        (define operands
+          (list 0 1 -3 0.0 -0.0 0.1 -2.5 1e300 -1e300 1e-310 (/ 1.0 0.0) (/ 0.0 0.0) 2147483647 2147483648 -2147483648 -2147483649
+                9007199254740992 9007199254740993 4611686018427387903 -4611686018427387904 9223372036854775808 1/3))
+        (map (lambda (a) (map (lambda (b) (set! x a) (set! y b) (results)) operands)) operands)";
+    let found = on_both(program);
+    // An exact 0 times a flonum is an exact 0, and a sum of flonums can be -0.0.
+    assert!(found.contains("(0.1 -0.1 0 "), "{found}");
+    assert!(found.contains("(-0.0 0.0 0.0 "), "{found}");
+}
+
+/// A step at the end of a round and the jump back are one operation.
+#[test]
+fn a_loop_steps_in_every_direction_and_past_the_fixnums() {
+    let program = "
+        (define (up from to) (let loop ((sum 0) (i from)) (if (< i to) (loop (+ sum i) (+ i 1)) (list i sum))))
+        (define (down from) (let loop ((count 0) (i from)) (if (> i 0) (loop (+ count 1) (+ i -3)) (list i count))))
+        (define (past from) (let loop ((left 3) (i from)) (if (= left 0) i (loop (- left 1) (+ i 100)))))
+        (define (same n) (let loop ((i 0)) (if (< i n) (loop (+ i 1)) i)))
+        (define (nested n) (let outer ((all 0) (i 0)) (if (= i n) all (outer (let inner ((s all) (j 0)) (if (= j i) s (inner (+ s 1) (+ j 1)))) (+ i 1)))))
+        (list (up 0 3000) (up 0.5 4) (down 10) (down 10.5) (past 4611686018427387800) (past 1/2) (same 100000) (nested 30)
+              (guard (e (#t (error-object-kind e))) (past 'one)))";
+    assert_eq!(
+        on_both(program),
+        "((3000 4498500) (4.5 8.0) (-2 4) (-1.5 4) 4611686018427388100 601/2 100000 435 wrong-type)"
+    );
+}
+
+/// The program of the tests of computed keys: `(try table keys)` reads each key, writes it, and reads it again.
+const KEYED: &str = "
+    (define (get t k) (guard (e (#t (error-object-kind e))) (table-ref t k)))
+    (define (put! t k v) (guard (e (#t (error-object-kind e))) (table-set! t k v) 'set))
+    (define (try t keys) (map (lambda (k) (let* ((before (get t k)) (put (put! t k (list k)))) (list before put (get t k)))) keys))
+    (define (filled first count) (let ((t (make-table))) (let loop ((i 0)) (if (< i count) (begin (table-set! t (+ first i) (* i i)) (loop (+ i 1))) t))))
+    (define (without t . keys) (for-each (lambda (k) (table-delete! t k)) keys) t)
+    (define (frozen t . keys) (apply table-freeze! t keys) t)
+    (define keys (list 1 2 5 0 -1 6 1000 4611686018427387903 -4611686018427387904 1.0 'name \"text\" #t))";
+
+#[test]
+fn a_computed_key_finds_its_entry_in_every_table() {
+    let program = format!(
+        "{KEYED}
+        (define gaps (make-table)) (table-set! gaps 1 'one) (table-set! gaps 5 'five) (table-set! gaps 2 'two)
+        (define mixed (make-table)) (table-set! mixed 'name 'a) (table-set! mixed 1 'one) (table-set! mixed 2 'two)
+        (list (try (filled 1 5) keys) (try (filled -1 9) keys) (try gaps keys) (try mixed keys) (try (without (filled 1 5) 1) keys)
+              (try (without (filled 1 5) 2 5) keys) (try (frozen (filled 1 5)) keys) (try (frozen (filled 1 5) 2) keys)
+              (try {{'name 1 'id 2}} keys) (try (make-table) keys) (try 5 keys))"
+    );
+    let found = on_both(&program);
+    assert!(found.starts_with("(((0 set (1)) (1 set (2)) (16 set (5)) (#nil set (0)) "), "{found}");
+    assert!(found.contains("(0 immutable 0)"), "{found}");
+}
+
+/// A write to an old table has to tell the collector about a new value. The long list keeps full collections busy while the program goes on.
+#[test]
+fn old_tables_keep_what_is_written_under_computed_and_constant_keys() {
+    let program = "
+        (define (long n all) (if (= n 0) all (long (- n 1) (cons (list n) all))))
+        (define ballast (long 40000 '()))
+        (define rows (make-table))
+        (define (fill i) (if (< i 200) (begin (table-set! rows i (list i)) (fill (+ i 1)))))
+        (fill 0)
+        (define fields {'left 0 'right 0})
+        (define (churn n) (if (= n 0) 0 (begin (list n n n) (churn (- n 1)))))
+        (define (round! n)
+          (let loop ((i 0)) (if (< i 200) (begin (table-set! rows i (list n i)) (loop (+ i 1)))))
+          (table-set! fields 'left (list n 'left)) (table-set! fields 'right (list n 'right)))
+        (define (right? n)
+          (let loop ((i 0))
+            (if (= i 200) (and (equal? fields.left (list n 'left)) (equal? fields.right (list n 'right)))
+                (and (equal? (table-ref rows i) (list n i)) (loop (+ i 1))))))
+        (define kept (let loop ((n 0) (good 0)) (if (= n 60) good (begin (churn 5000) (round! n) (churn 5000) (loop (+ n 1) (if (right? n) (+ good 1) good))))))
+        (list (length ballast) kept)";
+    assert_eq!(on_both(program), "(40000 60)");
+}

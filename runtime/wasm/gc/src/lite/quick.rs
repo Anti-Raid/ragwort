@@ -48,6 +48,9 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::GreaterEq { .. }
                 | Op::Add { .. }
                 | Op::AddSmall { .. }
+                | Op::AddSmallAndLoop { .. }
+                | Op::Mul { .. }
+                | Op::BitAnd { .. }
                 | Op::Sub { .. }
                 | Op::SubSmall { .. }
                 | Op::Call { .. }
@@ -57,6 +60,9 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::Unbox { .. }
                 | Op::TableRef { .. }
                 | Op::TableGet { .. }
+                | Op::TableSet { .. }
+                | Op::KeyedGet { .. }
+                | Op::KeyedSet { .. }
         )
     }
 
@@ -82,6 +88,64 @@ impl<'gc> Machine<'_, 'gc> {
         found
     }
 
+    /// Writes `value` to the key of the cell that operation `pc` names in `table`, and returns whether it did. It does not if the cell does not know the shape
+    /// of the table, or the table has no value there.
+    #[inline(always)]
+    fn quick_write(&self, frame: &Frame<'gc>, pc: usize, table: Value<'gc>, value: Value<'gc>) -> bool {
+        let Ok(cell) = frame.cell(pc) else { return false };
+        if cell.changes.get() != self.mc.hint_changes().wrapping_add(1) {
+            return false;
+        }
+        // No table has a value at `LiteCell::ABSENT`.
+        Table::of(table).is_some_and(|table| table.set_shaped(self.mc, cell.position.get() as usize, Value::from_bits(cell.shape.get()), value))
+    }
+
+    /// Runs operation `pc` of `frame` if it is arithmetic or a comparison with a flonum whose result needs no memory. Returns the position after it.
+    ///
+    /// The operations of the loop share this step, since the code for each of them would make the loop too large for its variables to stay in registers.
+    #[inline(always)]
+    fn quick_float(&self, frame: &Frame<'gc>, pc: usize) -> Option<usize> {
+        let op = frame.op(pc)?;
+        let next = pc + 1;
+        let (left, right) = match op {
+            Op::Add { left, right, .. }
+            | Op::Sub { left, right, .. }
+            | Op::Mul { left, right, .. }
+            | Op::NumEq { left, right, .. }
+            | Op::Less { left, right, .. }
+            | Op::LessEq { left, right, .. }
+            | Op::Greater { left, right, .. }
+            | Op::GreaterEq { left, right, .. }
+            | Op::TestNumEq { left, right }
+            | Op::TestLess { left, right }
+            | Op::TestLessEq { left, right }
+            | Op::TestGreater { left, right }
+            | Op::TestGreaterEq { left, right } => (frame.get(left), frame.get(right)),
+            _ => return None,
+        };
+        let exact_zero = left.to_bits() == ZERO || right.to_bits() == ZERO;
+        let (left, right) = self.floats(left, right)?;
+        let (to, result) = match op {
+            Op::Add { to, .. } => (to, Value::inline_flonum(left + right)?),
+            Op::Sub { to, .. } => (to, Value::inline_flonum(left - right)?),
+            // An exact 0 times a flonum is an exact 0.
+            Op::Mul { .. } if exact_zero => return None,
+            Op::Mul { to, .. } => (to, Value::inline_flonum(left * right)?),
+            Op::NumEq { to, .. } => (to, Value::boolean(left == right)),
+            Op::Less { to, .. } => (to, Value::boolean(left < right)),
+            Op::LessEq { to, .. } => (to, Value::boolean(left <= right)),
+            Op::Greater { to, .. } => (to, Value::boolean(left > right)),
+            Op::GreaterEq { to, .. } => (to, Value::boolean(left >= right)),
+            Op::TestNumEq { .. } => return Some(frame.after_test(next, left == right)),
+            Op::TestLess { .. } => return Some(frame.after_test(next, left < right)),
+            Op::TestLessEq { .. } => return Some(frame.after_test(next, left <= right)),
+            Op::TestGreater { .. } => return Some(frame.after_test(next, left > right)),
+            _ => return Some(frame.after_test(next, left >= right)),
+        };
+        frame.set(to, result);
+        Some(next)
+    }
+
     /// Runs operations from `pc` of `running` on, up to the first one that has no case here or whose operands are not the usual ones. Returns the
     /// position of that one, which has changed nothing yet, and leaves its frame in `running`.
     ///
@@ -91,219 +155,270 @@ impl<'gc> Machine<'_, 'gc> {
     pub(super) fn quick_operations(&mut self, running: &mut Frame<'gc>, mut pc: usize) -> usize {
         let mc = self.mc;
         let mut frame = *running;
-        while let Some(op) = frame.op(pc) {
-            let next = pc + 1;
-            pc = match op {
-                Op::Move { to, from } => {
-                    frame.set(to, frame.get(from));
-                    next
-                }
-                Op::Constant { to, index } => {
-                    frame.set(to, self.constant(frame.code, index));
-                    next
-                }
-                Op::Small { to, value } => {
-                    frame.set(to, small(value));
-                    next
-                }
-                Op::Upvalue { to, index } => {
-                    frame.set(to, self.upvalue(&frame, index));
-                    next
-                }
-                Op::SelfClosure { to } => {
-                    frame.set(to, self.closure(frame.base));
-                    next
-                }
-                Op::Load { to, slot } => {
-                    frame.set(to, self.load(frame.code, slot));
-                    next
-                }
-                Op::IsNull { to, from } => {
-                    frame.set(to, Value::boolean(frame.get(from) == Value::NULL));
-                    next
-                }
-                Op::IsPair { to, from } => {
-                    frame.set(to, Value::boolean(Pair::of(frame.get(from)).is_some()));
-                    next
-                }
-                Op::IsFixnum { to, from } => {
-                    frame.set(to, Value::boolean(frame.get(from).is_fixnum()));
-                    next
-                }
-                Op::Not { to, from } => {
-                    frame.set(to, Value::boolean(!frame.get(from).is_true()));
-                    next
-                }
-                Op::Eq { to, left, right } => {
-                    frame.set(to, Value::boolean(frame.get(left) == frame.get(right)));
-                    next
-                }
-                Op::LoadChecked { to, slot } => {
-                    let value = self.load(frame.code, slot);
-                    if value == Value::UNDEFINED {
-                        break;
-                    }
-                    frame.set(to, value);
-                    next
-                }
-                Op::Jump { offset } => next.wrapping_add_signed(offset.get() as isize),
-                Op::Loop { offset } => {
-                    if self.ticks == 1 {
-                        break;
-                    }
-                    self.ticks -= 1;
-                    next.wrapping_add_signed(offset.get() as isize)
-                }
-                Op::JumpIfFalse { test, offset } => {
-                    if frame.get(test).is_true() {
-                        next
-                    } else {
-                        next.wrapping_add_signed(offset as isize)
-                    }
-                }
-                Op::JumpIfTrue { test, offset } => {
-                    if frame.get(test).is_true() {
-                        next.wrapping_add_signed(offset as isize)
-                    } else {
+        'quick: loop {
+            while let Some(op) = frame.op(pc) {
+                let next = pc + 1;
+                pc = match op {
+                    Op::Move { to, from } => {
+                        frame.set(to, frame.get(from));
                         next
                     }
-                }
-                Op::TestNull { from } => frame.after_test(next, frame.get(from) == Value::NULL),
-                Op::TestPair { from } => frame.after_test(next, Pair::of(frame.get(from)).is_some()),
-                Op::TestFixnum { from } => frame.after_test(next, frame.get(from).is_fixnum()),
-                Op::TestEq { left, right } => frame.after_test(next, frame.get(left) == frame.get(right)),
-                Op::TestEqSmall { left, right } => frame.after_test(next, frame.get(left) == small(right)),
-                Op::TestNumEq { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::NumEq, frame.get(left), frame.get(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestNumEqSmall { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::NumEq, frame.get(left), small(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestLess { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Lt, frame.get(left), frame.get(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestLessSmall { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Lt, frame.get(left), small(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestLessEq { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Le, frame.get(left), frame.get(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestLessEqSmall { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Le, frame.get(left), small(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestGreater { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Gt, frame.get(left), frame.get(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestGreaterSmall { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Gt, frame.get(left), small(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestGreaterEq { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Ge, frame.get(left), frame.get(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::TestGreaterEqSmall { left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Ge, frame.get(left), small(right)) else { break };
-                    frame.after_test(next, holds)
-                }
-                Op::NumEq { to, left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::NumEq, frame.get(left), frame.get(right)) else { break };
-                    frame.set(to, Value::boolean(holds));
-                    next
-                }
-                Op::Less { to, left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Lt, frame.get(left), frame.get(right)) else { break };
-                    frame.set(to, Value::boolean(holds));
-                    next
-                }
-                Op::LessEq { to, left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Le, frame.get(left), frame.get(right)) else { break };
-                    frame.set(to, Value::boolean(holds));
-                    next
-                }
-                Op::Greater { to, left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Gt, frame.get(left), frame.get(right)) else { break };
-                    frame.set(to, Value::boolean(holds));
-                    next
-                }
-                Op::GreaterEq { to, left, right } => {
-                    let Some(holds) = Self::quick_compare(Intrinsic::Ge, frame.get(left), frame.get(right)) else { break };
-                    frame.set(to, Value::boolean(holds));
-                    next
-                }
-                Op::Add { to, left, right } => {
-                    let Some(result) = frame.get(left).fixnum_add(frame.get(right)) else { break };
-                    frame.set(to, result);
-                    next
-                }
-                Op::AddSmall { to, left, right } => {
-                    let Some(result) = frame.get(left).fixnum_add(small(right.into())) else { break };
-                    frame.set(to, result);
-                    next
-                }
-                Op::Sub { to, left, right } => {
-                    let Some(result) = frame.get(left).fixnum_sub(frame.get(right)) else { break };
-                    frame.set(to, result);
-                    next
-                }
-                Op::SubSmall { to, left, right } => {
-                    let Some(result) = frame.get(left).fixnum_sub(small(right.into())) else { break };
-                    frame.set(to, result);
-                    next
-                }
-                Op::Call { base, count, want } => {
-                    let at = frame.slot(base);
-                    let Some((called, entry)) = self.quick(at, count as usize) else { break };
-                    if self.ticks == 1 {
-                        break;
+                    Op::Constant { to, index } => {
+                        frame.set(to, self.constant(frame.code, index));
+                        next
                     }
-                    self.ticks -= 1;
-                    self.connect(frame.base, next, at, want == 1);
-                    frame = called;
-                    entry
+                    Op::Small { to, value } => {
+                        frame.set(to, small(value));
+                        next
+                    }
+                    Op::Upvalue { to, index } => {
+                        frame.set(to, self.upvalue(&frame, index));
+                        next
+                    }
+                    Op::SelfClosure { to } => {
+                        frame.set(to, self.closure(frame.base));
+                        next
+                    }
+                    Op::Load { to, slot } => {
+                        frame.set(to, self.load(frame.code, slot));
+                        next
+                    }
+                    Op::IsNull { to, from } => {
+                        frame.set(to, Value::boolean(frame.get(from) == Value::NULL));
+                        next
+                    }
+                    Op::IsPair { to, from } => {
+                        frame.set(to, Value::boolean(Pair::of(frame.get(from)).is_some()));
+                        next
+                    }
+                    Op::IsFixnum { to, from } => {
+                        frame.set(to, Value::boolean(frame.get(from).is_fixnum()));
+                        next
+                    }
+                    Op::Not { to, from } => {
+                        frame.set(to, Value::boolean(!frame.get(from).is_true()));
+                        next
+                    }
+                    Op::Eq { to, left, right } => {
+                        frame.set(to, Value::boolean(frame.get(left) == frame.get(right)));
+                        next
+                    }
+                    Op::LoadChecked { to, slot } => {
+                        let value = self.load(frame.code, slot);
+                        if value == Value::UNDEFINED {
+                            break 'quick;
+                        }
+                        frame.set(to, value);
+                        next
+                    }
+                    Op::Jump { offset } => next.wrapping_add_signed(offset.get() as isize),
+                    Op::Loop { offset } => {
+                        if self.ticks == 1 {
+                            break 'quick;
+                        }
+                        self.ticks -= 1;
+                        next.wrapping_add_signed(offset.get() as isize)
+                    }
+                    Op::JumpIfFalse { test, offset } => {
+                        if frame.get(test).is_true() {
+                            next
+                        } else {
+                            next.wrapping_add_signed(offset as isize)
+                        }
+                    }
+                    Op::JumpIfTrue { test, offset } => {
+                        if frame.get(test).is_true() {
+                            next.wrapping_add_signed(offset as isize)
+                        } else {
+                            next
+                        }
+                    }
+                    Op::TestNull { from } => frame.after_test(next, frame.get(from) == Value::NULL),
+                    Op::TestPair { from } => frame.after_test(next, Pair::of(frame.get(from)).is_some()),
+                    Op::TestFixnum { from } => frame.after_test(next, frame.get(from).is_fixnum()),
+                    Op::TestEq { left, right } => frame.after_test(next, frame.get(left) == frame.get(right)),
+                    Op::TestEqSmall { left, right } => frame.after_test(next, frame.get(left) == small(right)),
+                    Op::TestNumEq { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::NumEq, frame.get(left), frame.get(right)) else { break };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestNumEqSmall { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::NumEq, frame.get(left), small(right)) else { break 'quick };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestLess { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Lt, frame.get(left), frame.get(right)) else { break };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestLessSmall { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Lt, frame.get(left), small(right)) else { break 'quick };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestLessEq { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Le, frame.get(left), frame.get(right)) else { break };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestLessEqSmall { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Le, frame.get(left), small(right)) else { break 'quick };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestGreater { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Gt, frame.get(left), frame.get(right)) else { break };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestGreaterSmall { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Gt, frame.get(left), small(right)) else { break 'quick };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestGreaterEq { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Ge, frame.get(left), frame.get(right)) else { break };
+                        frame.after_test(next, holds)
+                    }
+                    Op::TestGreaterEqSmall { left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Ge, frame.get(left), small(right)) else { break 'quick };
+                        frame.after_test(next, holds)
+                    }
+                    Op::NumEq { to, left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::NumEq, frame.get(left), frame.get(right)) else { break };
+                        frame.set(to, Value::boolean(holds));
+                        next
+                    }
+                    Op::Less { to, left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Lt, frame.get(left), frame.get(right)) else { break };
+                        frame.set(to, Value::boolean(holds));
+                        next
+                    }
+                    Op::LessEq { to, left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Le, frame.get(left), frame.get(right)) else { break };
+                        frame.set(to, Value::boolean(holds));
+                        next
+                    }
+                    Op::Greater { to, left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Gt, frame.get(left), frame.get(right)) else { break };
+                        frame.set(to, Value::boolean(holds));
+                        next
+                    }
+                    Op::GreaterEq { to, left, right } => {
+                        let Some(holds) = Self::quick_compare(Intrinsic::Ge, frame.get(left), frame.get(right)) else { break };
+                        frame.set(to, Value::boolean(holds));
+                        next
+                    }
+                    Op::Add { to, left, right } => {
+                        let Some(result) = frame.get(left).fixnum_add(frame.get(right)) else { break };
+                        frame.set(to, result);
+                        next
+                    }
+                    Op::AddSmall { to, left, right } => {
+                        let Some(result) = frame.get(left).fixnum_add(small(right.into())) else { break 'quick };
+                        frame.set(to, result);
+                        next
+                    }
+                    Op::Sub { to, left, right } => {
+                        let Some(result) = frame.get(left).fixnum_sub(frame.get(right)) else { break };
+                        frame.set(to, result);
+                        next
+                    }
+                    Op::SubSmall { to, left, right } => {
+                        let Some(result) = frame.get(left).fixnum_sub(small(right.into())) else { break 'quick };
+                        frame.set(to, result);
+                        next
+                    }
+                    Op::Call { base, count, want } => {
+                        let at = frame.slot(base);
+                        let Some((called, entry)) = self.quick(at, count as usize) else { break 'quick };
+                        if self.ticks == 1 {
+                            break 'quick;
+                        }
+                        self.ticks -= 1;
+                        self.connect(frame.base, next, at, want == 1);
+                        frame = called;
+                        entry
+                    }
+                    Op::Return { from } => {
+                        let Some((caller, after)) = self.return_one(&frame, from) else { break 'quick };
+                        frame = caller;
+                        after
+                    }
+                    Op::AddSmallAndLoop { to, left, right } => {
+                        let Some(result) = frame.get(left).fixnum_add(small(right.into())) else { break 'quick };
+                        let Some(Op::Loop { offset }) = frame.op(next) else { break 'quick };
+                        frame.set(to, result);
+                        if self.ticks == 1 {
+                            next
+                        } else {
+                            self.ticks -= 1;
+                            (next + 1).wrapping_add_signed(offset.get() as isize)
+                        }
+                    }
+                    Op::Mul { to, left, right } => {
+                        let (Some(left), Some(right)) = (frame.get(left).as_fixnum(), frame.get(right).as_fixnum()) else { break };
+                        // The check of a product of 64 bits is a call.
+                        if left != i64::from(left as i32) || right != i64::from(right as i32) {
+                            break;
+                        }
+                        let Some(result) = Value::fixnum(left * right) else { break };
+                        frame.set(to, result);
+                        next
+                    }
+                    Op::BitAnd { to, left, right } => {
+                        let (left, right) = (frame.get(left), frame.get(right));
+                        if !left.is_fixnum() || !right.is_fixnum() {
+                            break 'quick;
+                        }
+                        frame.set(to, Value::from_bits(left.to_bits() & right.to_bits()));
+                        next
+                    }
+                    Op::Car { to, from } => {
+                        let Some(pair) = Pair::of(frame.get(from)) else { break 'quick };
+                        frame.set(to, pair.head(mc));
+                        next
+                    }
+                    Op::Cdr { to, from } => {
+                        let Some(pair) = Pair::of(frame.get(from)) else { break 'quick };
+                        frame.set(to, pair.tail(mc));
+                        next
+                    }
+                    Op::Unbox { to, from } => {
+                        let Some(found) = frame.get(from).downcast_tag(self.boxes) else { break 'quick };
+                        frame.set(to, BoxFields::value(found, mc));
+                        next
+                    }
+                    Op::TableRef { to, table, default } => {
+                        let Some(value) = self.quick_read(&frame, next, frame.get(table), frame.get(default)) else { break 'quick };
+                        frame.set(to, value);
+                        next + 1
+                    }
+                    Op::TableGet { to, table } => {
+                        let Some(value) = self.quick_read(&frame, next, frame.get(table), Value::NIL) else { break 'quick };
+                        frame.set(to, value);
+                        next + 1
+                    }
+                    Op::TableSet { table, from } => {
+                        if !self.quick_write(&frame, next, frame.get(table), frame.get(from)) {
+                            break 'quick;
+                        }
+                        next + 1
+                    }
+                    Op::KeyedGet { to, table, key } => {
+                        let Some(value) = Table::of(frame.get(table)).and_then(|table| table.get_numbered(mc, frame.get(key))) else { break 'quick };
+                        frame.set(to, value);
+                        next
+                    }
+                    Op::KeyedSet { table, key, from } => {
+                        let written = Table::of(frame.get(table)).is_some_and(|table| table.set_numbered(mc, frame.get(key), frame.get(from)));
+                        if !written {
+                            break 'quick;
+                        }
+                        next
+                    }
+                    _ => break 'quick,
+                };
+                if cfg!(feature = "stress") {
+                    assert!(Self::is_quick(op), "`is_quick` does not list {op:?}");
                 }
-                Op::Return { from } => {
-                    let Some((caller, after)) = self.return_one(&frame, from) else { break };
-                    frame = caller;
-                    after
-                }
-                Op::Car { to, from } => {
-                    let Some(pair) = Pair::of(frame.get(from)) else { break };
-                    frame.set(to, pair.head(mc));
-                    next
-                }
-                Op::Cdr { to, from } => {
-                    let Some(pair) = Pair::of(frame.get(from)) else { break };
-                    frame.set(to, pair.tail(mc));
-                    next
-                }
-                Op::Unbox { to, from } => {
-                    let Some(found) = frame.get(from).downcast_tag(self.boxes) else { break };
-                    frame.set(to, BoxFields::value(found, mc));
-                    next
-                }
-                Op::TableRef { to, table, default } => {
-                    let Some(value) = self.quick_read(&frame, next, frame.get(table), frame.get(default)) else { break };
-                    frame.set(to, value);
-                    next + 1
-                }
-                Op::TableGet { to, table } => {
-                    let Some(value) = self.quick_read(&frame, next, frame.get(table), Value::NIL) else { break };
-                    frame.set(to, value);
-                    next + 1
-                }
-                _ => break,
-            };
-            if cfg!(feature = "stress") {
-                assert!(Self::is_quick(op), "`is_quick` does not list {op:?}");
             }
+            let Some(after) = self.quick_float(&frame, pc) else { break };
+            pc = after;
         }
         // Another function may run at the same base by now.
         *running = frame;

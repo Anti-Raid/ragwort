@@ -220,6 +220,14 @@ pub enum Op {
     TableGet { to: u8, table: u8 },
     TableSet { table: u8, from: u8 },
 
+    // Table operations with a key that is known only when they run. They have no cell.
+    /// Does what `TableGet` does.
+    KeyedGet { to: u8, table: u8, key: u8 },
+    KeyedSet { table: u8, key: u8, from: u8 },
+
+    /// Does what [`Op::AddSmall`] does. The next operation is a [`Op::Loop`], which the loop runs along with it.
+    AddSmallAndLoop { to: u8, left: u8, right: i8 },
+
     // Data. These belong to an operation before them, which reads them. The loop never runs one.
     /// A capture of a `Fill`: the value of a register, of an upvalue of the running closure, or that closure.
     CaptureLocal { from: u16 },

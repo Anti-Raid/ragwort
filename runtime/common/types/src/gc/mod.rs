@@ -1303,6 +1303,26 @@ impl<'gc, S: Item> Slots<'gc, S> {
         }
     }
 
+    /// Sets item `index` to `value` if the write barrier has nothing to do for it, and returns whether it did. For an old object that holds only if the
+    /// card of the item is dirty already and the collector is not marking. For the bytecode loop, which must not call.
+    #[inline(always)]
+    pub fn set_without_call(self, mc: &Mutation<'gc>, index: usize, value: Value<'gc>) -> bool
+    where
+        S: Item<In<'gc> = Value<'gc>>,
+    {
+        let word = S::store(value);
+        let Some(item) = self.words.get(index) else { return false };
+        if word & TAG == OBJECT && mc.heap.has_bit(self.owner as usize, Bits::Marks) {
+            let slot = self.at + index;
+            let Some(cards) = mc.heap.cards(slot / PAGE) else { return false };
+            if mc.heap.m.phase.get() == Phase::Marking || cards.get() & 1 << (slot % PAGE / CARD) == 0 {
+                return false;
+            }
+        }
+        item.set(word);
+        true
+    }
+
     /// Returns the items in `range`, or `None` if `range` is out of bounds.
     pub fn slice(self, range: Range<usize>) -> Option<Self> {
         let words = self.words.get(range.clone())?;

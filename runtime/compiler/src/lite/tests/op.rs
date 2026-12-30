@@ -17,6 +17,8 @@ fn an_operation_keeps_its_fields_when_it_is_packed() {
         Op::AddSmall { to: 1, left: 2, right: -128 },
         Op::VectorSet { vector: 1, index: 2, from: 3 },
         Op::SetBox { target: 254, from: 253 },
+        Op::KeyedSet { table: 1, key: 2, from: 3 },
+        Op::AddSmallAndLoop { to: 1, left: 2, right: -128 },
     ];
     for op in ops {
         assert_eq!(Op::unpack(op.pack()), Some(op));

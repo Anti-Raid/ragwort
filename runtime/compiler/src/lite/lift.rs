@@ -1007,7 +1007,7 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
             Op::LessEq { to, left, right } => self.apply(self.near(to), Intrinsic::Le, &[self.near(left), self.near(right)]),
             Op::Greater { to, left, right } => self.apply(self.near(to), Intrinsic::Gt, &[self.near(left), self.near(right)]),
             Op::GreaterEq { to, left, right } => self.apply(self.near(to), Intrinsic::Ge, &[self.near(left), self.near(right)]),
-            Op::AddSmall { to, left, right } => {
+            Op::AddSmall { to, left, right } | Op::AddSmallAndLoop { to, left, right } => {
                 let right = self.small(right.into())?;
                 self.apply(self.near(to), Intrinsic::Add, &[self.near(left), right]);
             }
@@ -1042,6 +1042,12 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
                 let key = self.key()?;
                 let unused = self.fresh();
                 self.apply(unused, Intrinsic::TableSet, &[self.near(table), key, self.near(from)]);
+            }
+
+            Op::KeyedGet { to, table, key } => self.apply(self.near(to), Intrinsic::TableRef, &[self.near(table), self.near(key)]),
+            Op::KeyedSet { table, key, from } => {
+                let unused = self.fresh();
+                self.apply(unused, Intrinsic::TableSet, &[self.near(table), self.near(key), self.near(from)]);
             }
 
             Op::CaptureLocal { .. } | Op::CaptureUpvalue { .. } | Op::CaptureSelf | Op::Number { .. } | Op::Site { .. } => {

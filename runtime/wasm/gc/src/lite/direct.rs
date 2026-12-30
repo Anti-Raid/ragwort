@@ -37,17 +37,9 @@ impl<'gc> Machine<'_, 'gc> {
             (Intrinsic::Length, &[list]) => Value::fixnum(i64::try_from(Pairs::new(mc).list_len(list)?).ok()?)?,
             (Intrinsic::TableLength, &[table]) => Value::fixnum(Table::of(table)?.len(mc) as i64)?,
             (Intrinsic::TableRef, &[table, key, default]) => self.searched(table, key)?.unwrap_or(default),
-            (Intrinsic::TableRef, &[table, key]) => match self.searched(table, key)? {
-                Some(value) => value,
-                None if Table::of(table)?.is_strict(mc) => return None,
-                None => Value::NIL,
-            },
+            (Intrinsic::TableRef, &[table, key]) => self.read_key(table, key)?,
             (Intrinsic::TableHas, &[table, key]) => Value::boolean(self.searched(table, key)?.is_some()),
-            (Intrinsic::TableSet, &[table, key, value]) => {
-                let table = self.searchable(table, key)?;
-                table.set(mc, key, value).ok()?;
-                Value::VOID
-            }
+            (Intrinsic::TableSet, &[table, key, value]) => self.write_key(table, key, value)?,
             (Intrinsic::SetTableMeta, &[table, meta]) => {
                 Table::of(table)?.set_meta(mc, Some(Table::of(meta)?)).ok()?;
                 Value::VOID
@@ -81,6 +73,41 @@ impl<'gc> Machine<'_, 'gc> {
             }
         }
         None
+    }
+
+    /// Reads `key`, which no cell remembers, from `table`.
+    #[inline(never)]
+    pub(super) fn keyed_get(&mut self, table: Value<'gc>, key: Value<'gc>) -> Run<'gc, Value<'gc>> {
+        match self.read_key(table, key) {
+            Some(value) => Ok(value),
+            None => self.intrinsic(Intrinsic::TableRef, &[table, key]),
+        }
+    }
+
+    /// Writes `value` to `key`, which no cell remembers, in `table`.
+    #[inline(never)]
+    pub(super) fn keyed_set(&mut self, table: Value<'gc>, key: Value<'gc>, value: Value<'gc>) -> Run<'gc, ()> {
+        if self.write_key(table, key, value).is_none() {
+            self.intrinsic(Intrinsic::TableSet, &[table, key, value])?;
+        }
+        Ok(())
+    }
+
+    /// Returns the value of `key` in `table`, or `None` if the intrinsic has to run.
+    #[inline]
+    fn read_key(&self, table: Value<'gc>, key: Value<'gc>) -> Option<Value<'gc>> {
+        match self.searched(table, key)? {
+            Some(value) => Some(value),
+            None if Table::of(table)?.is_strict(self.mc) => None,
+            None => Some(Value::NIL),
+        }
+    }
+
+    /// Writes `value` to `key` in `table` and returns void, or returns `None` if the intrinsic has to run.
+    #[inline]
+    fn write_key(&self, table: Value<'gc>, key: Value<'gc>, value: Value<'gc>) -> Option<Value<'gc>> {
+        self.searchable(table, key)?.set(self.mc, key, value).ok()?;
+        Some(Value::VOID)
     }
 
     /// Searches `table` for `key`. Returns `None` if [`Machine::searchable`] does.

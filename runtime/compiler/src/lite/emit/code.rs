@@ -115,6 +115,12 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         } else {
             Op::Jump { offset }
         };
+        if let (Op::Loop { .. }, Some(last)) = (op, self.ops.last_mut())
+            && let Some(Op::AddSmall { to, left, right }) = Op::unpack(*last)
+        {
+            // Code that jumps to the loop operation itself still can.
+            *last = Op::AddSmallAndLoop { to, left, right }.pack();
+        }
         self.fixups.push((self.at()?, label));
         self.emit(op)
     }

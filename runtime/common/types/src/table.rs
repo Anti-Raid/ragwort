@@ -769,6 +769,58 @@ impl<'gc> Table<'gc> {
         }
     }
 
+    /// Overwrites the value at `position` if the table has `shape` and a value there, and returns whether it did. Like [`Table::get_shaped`], this is for the
+    /// bytecode loop and calls nothing.
+    #[inline(always)]
+    pub fn set_shaped(self, mc: &Mutation<'gc>, position: usize, shape: Value<'gc>, value: Value<'gc>) -> bool {
+        let (own, values) = match self.0 {
+            Kept::Inside(table) => match table.0.pairs(mc) {
+                Some(values) => (table.0.shape(mc), values.items(mc)),
+                None => return false,
+            },
+            Kept::Record(table) => (table.0.shape(mc), table.0.items(mc)),
+        };
+        // A frozen table has another shape.
+        let shaped = own.is_some_and(|own| Value::object(mc, own) == shape);
+        shaped && position < values.len() && values.get(position) != Value::BROKEN && values.set_without_call(mc, position, value)
+    }
+
+    /// Returns the entries of a table without a shape, and the index there of the key `key` if it is a fixnum and its entry is as far from the first one as
+    /// `key` is from the first key. That is so for keys that were added in ascending order without gaps.
+    #[inline(always)]
+    fn numbered(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Option<(Inside<'gc>, Slots<'gc>, usize)> {
+        let Kept::Inside(table) = self.0 else { return None };
+        if !key.is_fixnum() || table.0.shape(mc).is_some() {
+            return None;
+        }
+        let entries = table.0.pairs(mc)?.items(mc);
+        if entries.is_empty() {
+            return None;
+        }
+        // The word of a fixnum is twice its number, and an entry takes two items. The distance from a first key that is no fixnum is odd, and the item there
+        // is a value, which may be the same number as `key`.
+        let index = usize::try_from(key.to_bits().wrapping_sub(entries.get(0).to_bits())).ok()?;
+        if index % 2 != 0 || index >= entries.len() || entries.get(index) != key {
+            return None;
+        }
+        Some((table, entries, index))
+    }
+
+    /// Returns the value of the fixnum `key` if its entry is where keys that were added in ascending order without gaps have theirs. `None` does not mean that
+    /// the table lacks the key.
+    #[inline(always)]
+    pub fn get_numbered(self, mc: &Mutation<'gc>, key: Value<'gc>) -> Option<Value<'gc>> {
+        let (_, entries, index) = self.numbered(mc, key)?;
+        Some(entries.get(index + 1))
+    }
+
+    /// Overwrites the value of `key` if [`Table::get_numbered`] finds it, and returns whether it did.
+    #[inline(always)]
+    pub fn set_numbered(self, mc: &Mutation<'gc>, key: Value<'gc>, value: Value<'gc>) -> bool {
+        let Some((table, entries, index)) = self.numbered(mc, key) else { return false };
+        table.0.props(mc) & !STRICT == 0 && entries.set_without_call(mc, index + 1, value)
+    }
+
     /// Returns whether this arena table uses `shape` (always `false` for unshaped tables),
     /// enabling negative inline-cache checks without hashing.
     #[inline(always)]

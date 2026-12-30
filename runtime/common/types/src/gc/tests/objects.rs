@@ -180,6 +180,45 @@ fn typed_stores_while_marking_take_the_barrier() {
     });
 }
 
+/// The bytecode loop leaves a store to the runtime if the write barrier has something to do for it.
+#[test]
+fn a_store_without_a_call_is_refused_where_the_barrier_has_work() {
+    let mut arena = Arena::new(16 << 20, 2);
+    arena.mutate(|mc| {
+        let young = Vector::new(mc, 4, Value::NULL).unwrap();
+        assert!(young.items(mc).set_without_call(mc, 0, Value::object(mc, young)));
+        assert!(!young.items(mc).set_without_call(mc, 4, Value::NULL));
+        // Roots are traced from the last to the first, so the vector is marked before the list, which takes many slices.
+        mc.set_root(1, Value::object(mc, young));
+        let mut list = None;
+        for i in 0..50_000 {
+            list = Some(Node::new(mc, i, list).unwrap());
+        }
+        mc.set_root(0, Value::object(mc, list.unwrap()));
+    });
+    arena.collect();
+    arena.mutate(|mc| {
+        let vector = mc.root(1).downcast::<Vector>(mc).unwrap();
+        let (items, number, object) = (vector.items(mc), Value::fixnum(1).unwrap(), mc.root(0));
+        assert!(!items.set_without_call(mc, 0, object), "the card is clean");
+        assert_eq!(items.get(0), mc.root(1));
+        assert!(items.set_without_call(mc, 1, number));
+        items.set(mc, 0, object);
+        assert!(items.set_without_call(mc, 2, object), "the card is dirty");
+        assert_eq!((items.get(1), items.get(2)), (number, object));
+    });
+    arena.collect_slice(4096);
+    assert_eq!(arena.phase(), Phase::Marking);
+    arena.mutate(|mc| {
+        let items = mc.root(1).downcast::<Vector>(mc).unwrap().items(mc);
+        let object = mc.root(0);
+        items.set(mc, 0, object);
+        assert!(!items.set_without_call(mc, 3, object), "the collector marks");
+        assert_eq!(items.get(3), Value::NULL);
+        assert!(items.set_without_call(mc, 3, Value::fixnum(2).unwrap()));
+    });
+}
+
 #[test]
 fn weak_fields_clear_when_their_target_dies() {
     let mut arena = Arena::new(1 << 20, 2);

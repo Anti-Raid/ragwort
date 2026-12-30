@@ -201,6 +201,18 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             self.todo.push(Task::Finish { from: number, dest });
             return Ok(());
         }
+        if let (Intrinsic::TableRef, &[_, _]) = (intrinsic, args) {
+            let registers = self.operands(args, dest, free)?;
+            let (to, number) = self.target(dest, free)?;
+            self.todo.push(Task::Op(Op::KeyedGet { to, table: registers[0], key: registers[1] }));
+            self.todo.push(Task::Finish { from: number, dest });
+            return Ok(());
+        }
+        if let (Intrinsic::TableSet, &[_, _, _]) = (intrinsic, args) {
+            let registers = self.operands(args, Dest::Drop, free)?;
+            self.todo.push(Task::Op(Op::KeyedSet { table: registers[0], key: registers[1], from: registers[2] }));
+            return self.push_quote(Value::VOID, dest, free);
+        }
         let first = Self::row(dest, free);
         let base = self.register(first)?;
         let number = intrinsic.to_u16();

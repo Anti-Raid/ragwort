@@ -277,7 +277,8 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::Cdr { from, .. } => return Err(self.failed(Intrinsic::Cdr, Fault::WrongType, &[frame.get(from)])),
                 Op::IsKind { to, from, kind } => frame.set(to, Value::boolean(Self::is_kind(frame.get(from), kind))),
                 Op::Add { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), frame.get(right))?),
-                Op::AddSmall { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), small(right.into()))?),
+                // The jump is an operation of its own here.
+                Op::AddSmall { to, left, right } | Op::AddSmallAndLoop { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), small(right.into()))?),
                 Op::Sub { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Sub, frame.get(left), frame.get(right))?),
                 Op::SubSmall { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Sub, frame.get(left), small(right.into()))?),
                 Op::Mul { to, left, right } => {
@@ -368,6 +369,13 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::TableSet { table, from } => {
                     self.table_set(frame.code, frame.cell(pc)?, frame.get(table), frame.get(from))?;
                     pc += 1;
+                }
+                Op::KeyedGet { to, table, key } => {
+                    let value = self.keyed_get(frame.get(table), frame.get(key))?;
+                    frame.set(to, value);
+                }
+                Op::KeyedSet { table, key, from } => {
+                    self.keyed_set(frame.get(table), frame.get(key), frame.get(from))?;
                 }
                 Op::VariantIndex { to, from, kind } => {
                     let (value, kind) = (frame.get(from), frame.get(kind));
