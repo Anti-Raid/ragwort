@@ -268,6 +268,7 @@ impl Inst<'_, '_> {
                                 | Request::Reset
                                 | Request::Finally
                                 | Request::Yield
+                                | Request::YieldTo
                         ),
                     ..
                 }

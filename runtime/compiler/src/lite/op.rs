@@ -193,6 +193,8 @@ pub enum Op {
     /// Yields `count` values.
     Yield { base: u8, count: u8, want: u8 },
     YieldTop { base: u8, want: u8 },
+    /// Yields the second argument to the coroutine that catches the tag, which is the first one.
+    YieldTo { base: u8, want: u8 },
     /// Resumes the coroutine by raising the first argument there.
     ResumeError { base: u8, want: u8 },
     /// Closes the coroutine, or resets it to the procedure that is the first argument unless that is `#f`.
@@ -325,6 +327,7 @@ impl Op {
                 | Op::Yield { .. }
                 | Op::YieldTop { .. }
                 | Op::ResumeError { .. }
+                | Op::YieldTo { .. }
                 | Op::Close { .. }
                 | Op::DebugInfo { .. }
                 | Op::DebugTraceback { .. }
@@ -389,6 +392,7 @@ impl Op {
                 | Op::Yield { .. }
                 | Op::YieldTop { .. }
                 | Op::ResumeError { .. }
+                | Op::YieldTo { .. }
                 | Op::Close { .. }
                 | Op::DebugInfo { .. }
                 | Op::DebugTraceback { .. }

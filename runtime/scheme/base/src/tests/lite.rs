@@ -4,10 +4,10 @@ use ragwort::host::{CompilerOptions, Cp0Passes, Passes};
 
 use super::*;
 
-const LITE: CompilerOptions = CompilerOptions { tier: ragwort::host::Tier::Bytecode, ..CompilerOptions::DEFAULT };
+pub(super) const LITE: CompilerOptions = CompilerOptions { tier: ragwort::host::Tier::Bytecode, ..CompilerOptions::DEFAULT };
 
 /// Creates a runtime with a heap of `bytes` bytes whose libraries are loaded on the lite tier.
-fn lite_arena(bytes: usize) -> Repl {
+pub(super) fn lite_arena(bytes: usize) -> Repl {
     let mut runtime = TestRuntime::new(bytes);
     let libraries = runtime.make_libraries();
     let mut prelude = Vec::new();
@@ -26,7 +26,7 @@ fn lite_arena(bytes: usize) -> Repl {
 
 /// Loads `text` as the module `name` with `options`, and returns the written value of its last form, or the first line of the report of
 /// what it raised.
-fn written(repl: &mut Repl, name: &str, text: &str, options: &CompilerOptions) -> String {
+pub(super) fn written(repl: &mut Repl, name: &str, text: &str, options: &CompilerOptions) -> String {
     let (raised, text) = ended(repl, name, text, options);
     if raised {
         return text.lines().next().unwrap_or_default().to_string();
@@ -703,7 +703,7 @@ fn an_endless_loop_runs_out_of_fuel() {
 }
 
 /// Runs each of `programs` as a module of its own on both tiers, which must agree, and returns what they wrote.
-fn each_on_both(programs: &[&str]) -> Vec<String> {
+pub(super) fn each_on_both(programs: &[&str]) -> Vec<String> {
     let (mut on_lite, mut on_full) = (lite_arena(1 << 24), arena());
     let mut results = Vec::new();
     for (index, text) in programs.iter().enumerate() {

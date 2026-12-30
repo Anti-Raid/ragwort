@@ -42,6 +42,7 @@ pub mod objects {
         WasmCoroutine(Gc<'gc, WasmCoroutine>),
         WasmMark(Gc<'gc, WasmMark>),
         LiteCode(Gc<'gc, LiteCode>),
+        WasmResumption(Gc<'gc, WasmResumption>),
     }
 
     /// Closure of compiled code or of a bytecode function: `func_idx` indexes the shared Wasm `funcref` table, `arity`
@@ -140,7 +141,8 @@ pub mod objects {
         proc: Value,
         /// The coroutine's segment, replaced when it grows. `#f` once the coroutine has ended.
         segment: Value,
-        /// The coroutine that resumed it while it runs, `#f` for the main program or while it is away.
+        /// The coroutine that resumed it while it runs, `#f` for the main program or while it is away. While it waits for the handler of a
+        /// `co/yield-to`, the [`WasmResumption`] that can wake it.
         resumer: Value,
         winders: Value,
         /// Slots of the segment in use while it is away.
@@ -154,11 +156,27 @@ pub mod objects {
         marks: Value,
         /// Byte offset of its delimiter record while it is away.
         delimiter: u32,
-        /// While waiting for a host call in a nested coroutine, the direct child coroutine in the waiting chain, or `#f`.
+        /// While a yield that passed through this coroutine is unanswered, the direct child coroutine in the waiting chain. `#f` otherwise,
+        /// always so while it runs.
         waiting: Value,
         /// The list of the procedures of `co/finally`, the last one added first. For a coroutine that ended with this one, an
         /// item is a pair of the procedure and the list of its arguments.
         finalizers: Value,
+        /// The list of the tags that `co/yield-to` finds this coroutine by. An ordinary `co/yield` passes through a coroutine that has some.
+        tags: Value,
+        /// Once `copy-resumption` has copied it, or made it as a copy: a pair of the number of that copy and the list of the older
+        /// resumptions that this branch has used. `()` before that.
+        branch: Value,
+    }
+
+    /// The right to answer one `co/yield-to`, once. See `ragwort_wasm_gc::coroutines::records::resumptions`.
+    #[derive(Object)]
+    pub struct WasmResumption {
+        /// The coroutine that caught the tag, the outermost one of the chain that waits. `#f` once this has been used, and
+        /// `#t` once one of several branches has taken the chain because it cannot be copied.
+        coroutine: Value,
+        /// The number of the last copy when this was made. Branches that were copied later share it.
+        made: u64,
     }
 
     /// The code of a function of the lite tier. Its items are the function's constants.
@@ -484,6 +502,7 @@ pub const WASM_OBJECTS: &[ObjectDescription] = &[
     ObjectDescription::of::<objects::WasmCoroutine>("wasm_coroutine"),
     ObjectDescription::of::<objects::WasmJump>("wasm_jump"),
     ObjectDescription::of::<objects::WasmMark>("wasm_mark"),
+    ObjectDescription::of::<objects::WasmResumption>("wasm_resumption"),
 ];
 
 /// Every group of object types that the layout JSON describes.

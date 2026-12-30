@@ -1,0 +1,287 @@
+//! The code that the checker reads: a tree in which every name is resolved.
+//!
+//! A front end makes it. Each local variable has a number of its own, so shadowing is no concern of the checker. The tree is
+//! stored flat, so dropping deeply nested code does not recurse.
+
+use crate::builtins::BuiltinId;
+
+/// A range of bytes in the source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub const fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+}
+
+/// A local variable. Its number is unique in the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VarId(pub u32);
+
+/// A variable of the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlobalId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TermId(pub u32);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeExprKind {
+    Named(String),
+    Nullable(Box<TypeExpr>),
+    Fn(SignatureExpr),
+    CaseFn(Vec<SignatureExpr>),
+    Values(Vec<TypeExpr>),
+    Forall(Vec<String>, Box<TypeExpr>),
+    Apply(String, Vec<TypeExpr>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignatureExpr {
+    pub params: Vec<TypeExpr>,
+    pub optional: usize,
+    pub rest: Option<Box<TypeExpr>>,
+    pub ret: Box<TypeExpr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Literal {
+    /// A fixnum.
+    Int,
+    BigInt,
+    Float,
+    /// A ratio or a complex number.
+    Number,
+    Bool(bool),
+    Char,
+    String,
+    Symbol(String),
+    Keyword,
+    Nil,
+    None,
+    Null,
+    Void,
+    /// An immutable vector constant.
+    Vector,
+    /// Quoted data that has no more precise type.
+    Data,
+}
+
+impl Literal {
+    /// Returns whether a test fails for the value.
+    pub fn is_false(&self) -> bool {
+        matches!(self, Literal::Bool(false) | Literal::Nil | Literal::None)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binding {
+    pub var: VarId,
+    pub ty: Option<TypeExpr>,
+    pub value: TermId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub var: VarId,
+    pub ty: Option<TypeExpr>,
+    /// The value of an optional parameter that a call omits.
+    pub default: Option<TermId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lambda {
+    /// The names of the type variables of a generic procedure.
+    pub type_vars: Vec<String>,
+    /// Optional parameters come last.
+    pub params: Vec<Param>,
+    pub rest: Option<Param>,
+    pub ret: Option<TypeExpr>,
+    pub body: TermId,
+}
+
+impl Lambda {
+    /// Returns whether no type is written on it, so that it takes its types from where it is used.
+    pub fn is_bare(&self) -> bool {
+        self.ret.is_none() && self.type_vars.is_empty() && self.params.iter().chain(&self.rest).all(|param| param.ty.is_none())
+    }
+
+    pub fn required(&self) -> usize {
+        self.params.iter().filter(|param| param.default.is_none()).count()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pattern {
+    Wildcard,
+    /// A variant by its full name, with a variable for each field. `None` is `_`.
+    Variant(String, Vec<Option<VarId>>),
+    /// A symbol of a `#:symbols` enum.
+    Symbol(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: TermId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandleArm {
+    pub effect: TermId,
+    pub value: VarId,
+    pub resume: VarId,
+    pub body: TermId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Term {
+    Literal(Literal),
+    /// A quoted list, with its tail if it is improper.
+    Quoted(Vec<TermId>, Option<TermId>),
+    Local(VarId),
+    Global(GlobalId),
+    Builtin(BuiltinId),
+    If { test: TermId, then: TermId, other: TermId },
+    /// At least one term. The last one gives the value.
+    Sequence(Vec<TermId>),
+    /// The values are outside the scope of the variables.
+    Let(Vec<Binding>, TermId),
+    /// As by `letrec*`.
+    Letrec(Vec<Binding>, TermId),
+    /// A named `let`: `name` is a procedure that starts the next round.
+    Loop { name: VarId, bindings: Vec<Binding>, body: TermId },
+    Receive { vars: Vec<VarId>, values: TermId, body: TermId },
+    SetLocal(VarId, TermId),
+    SetGlobal(GlobalId, TermId),
+    Lambda(Lambda),
+    CaseLambda(Vec<Lambda>),
+    Call(TermId, Vec<TermId>),
+    Guard { var: VarId, handler: TermId, body: TermId },
+    Match { value: TermId, arms: Vec<MatchArm> },
+    The(TypeExpr, TermId),
+    Assert(TypeExpr, TermId),
+    Inst(TermId, Vec<TypeExpr>),
+    MakeEffect(Option<Box<(TypeExpr, TypeExpr)>>),
+    Perform { effect: TermId, arg: TermId },
+    Handle { body: TermId, arms: Vec<HandleArm> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Variable {
+    pub name: String,
+    /// Whether a `set!` anywhere names it. Its type then holds for every value that it gets, and no test narrows it.
+    pub assigned: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    /// The constructor, or the only table of a variant without fields. `#:symbols` enums have none.
+    pub maker: Option<GlobalId>,
+    pub predicate: Option<GlobalId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeDecl {
+    Struct { name: String, fields: Vec<FieldDecl>, maker: GlobalId, predicate: GlobalId, span: Span },
+    Enum { name: String, symbols: bool, variants: Vec<VariantDecl>, predicate: GlobalId, span: Span },
+}
+
+/// A use of a variable of the module in untyped code.
+#[derive(Clone, Copy, Debug)]
+pub struct Use {
+    pub global: GlobalId,
+    pub span: Span,
+    /// Whether it is the target of a `set!`.
+    pub writes: bool,
+}
+
+/// The numbers of arguments that an untyped procedure takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arity {
+    pub required: usize,
+    pub optional: usize,
+    pub rest: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    /// A `define:`. `ty` is its annotation, or that of a `declare` for it.
+    Define { global: GlobalId, ty: Option<TypeExpr>, value: TermId, span: Span },
+    /// A plain `define`. `arity` is that of a procedure.
+    Untyped { global: GlobalId, arity: Option<Arity>, uses: Vec<Use>, span: Span },
+    /// A top-level expression. It is typed code if it uses a definition that untyped code cannot use. `Err` tells why it cannot be.
+    Expr { uses: Vec<Use>, term: Result<TermId, Problem>, span: Span },
+    Host { global: GlobalId, arity: Option<usize>, span: Span },
+    /// A `declare` whose definition is missing.
+    Missing { name: String, span: Span },
+    Export { global: Result<GlobalId, String>, span: Span },
+}
+
+/// Something wrong with a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub message: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Module {
+    terms: Vec<(Term, Span)>,
+    pub vars: Vec<Variable>,
+    pub globals: Vec<Variable>,
+    pub types: Vec<TypeDecl>,
+    pub items: Vec<Item>,
+}
+
+impl Module {
+    pub fn add(&mut self, term: Term, span: Span) -> TermId {
+        let id = TermId(self.terms.len() as u32);
+        self.terms.push((term, span));
+        id
+    }
+
+    pub fn term(&self, id: TermId) -> &Term {
+        &self.terms[id.0 as usize].0
+    }
+
+    pub fn span(&self, id: TermId) -> Span {
+        self.terms[id.0 as usize].1
+    }
+
+    pub fn local(&mut self, name: &str) -> VarId {
+        let id = VarId(self.vars.len() as u32);
+        self.vars.push(Variable { name: name.to_string(), assigned: false });
+        id
+    }
+
+    pub fn global(&mut self, name: &str) -> GlobalId {
+        let id = GlobalId(self.globals.len() as u32);
+        self.globals.push(Variable { name: name.to_string(), assigned: false });
+        id
+    }
+}

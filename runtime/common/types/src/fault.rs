@@ -52,11 +52,15 @@ pub enum Fault {
     Str(StrError),
     /// The list of arguments of a spread call, such as the last argument of `apply`, is not a proper list.
     ImproperList,
+    /// `co/yield-to` found no coroutine that catches its tag.
+    UnhandledEffect,
+    /// The copied effect passed through a coroutine without tags. The program may hold that one, and a copy would be another one.
+    CannotCopy,
 }
 
 impl Fault {
     /// String names corresponding to fault kind codes, matching Scheme's `error-object-kind`.
-    pub const KINDS: [&str; 25] = [
+    pub const KINDS: [&str; 27] = [
         "malformed",
         "out-of-memory",
         "wrong-type",
@@ -82,10 +86,12 @@ impl Fault {
         "cancelled",
         "checked-field",
         "improper-list",
+        "unhandled-effect",
+        "cannot-copy",
     ];
 
     /// Short human-readable descriptions indexed by [`Fault::kind`], shown after the operation name (e.g. `car: wrong type of argument: 5`).
-    pub const MESSAGES: [&str; 25] = [
+    pub const MESSAGES: [&str; 27] = [
         "malformed bytecode",
         "out of memory",
         "wrong type of argument",
@@ -111,6 +117,8 @@ impl Fault {
         "the program was cancelled",
         "field has a predicate: assign it with its mutator",
         "argument list is not a proper list",
+        "no handler for this effect",
+        "cannot copy: the effect passed through a coroutine",
     ];
 
     /// Returns the short description of this fault from [`Fault::MESSAGES`].
@@ -146,12 +154,14 @@ impl Fault {
             Fault::Cancelled => 22,
             Fault::CheckedField => 23,
             Fault::ImproperList => 24,
+            Fault::UnhandledEffect => 25,
+            Fault::CannotCopy => 26,
         }
     }
 
     /// Returns the fault of kind `kind`, an index into [`Fault::KINDS`], without the detail that some faults of a kind carry.
     pub fn of_kind(kind: usize) -> Option<Fault> {
-        const ALL: [Fault; 25] = [
+        const ALL: [Fault; 27] = [
             Fault::Malformed,
             Fault::OutOfMemory,
             Fault::WrongType,
@@ -177,6 +187,8 @@ impl Fault {
             Fault::Cancelled,
             Fault::CheckedField,
             Fault::ImproperList,
+            Fault::UnhandledEffect,
+            Fault::CannotCopy,
         ];
         ALL.get(kind).copied()
     }

@@ -48,6 +48,9 @@ pub mod debug;
 #[path = "finalizers.rs"]
 pub mod finalizers;
 
+#[path = "resumptions.rs"]
+pub mod resumptions;
+
 use finalizers::{Ended, Finalizing};
 
 /// Bytes assumed for each object that a control call makes.
@@ -1098,15 +1101,13 @@ impl Stacks {
         let Some(k) = jump.target(mc).downcast::<WasmContinuation>(mc) else {
             return Ok(Landing::Refused(Fault::NotProcedure));
         };
-        if k.used(mc) {
-            return Ok(Landing::Refused(Fault::ContinuationUsed));
-        }
         let (words, top) = self.running(mc)?;
         if k.kind(mc) != ContinuationKind::Escape as u32 {
             let delimiter = Delimiter::read(words, top, self.window.delimiter.get())?;
             return Ok(Landing::Reinstate { delimiter, k });
         }
-        // While the call of `call/ec` has not returned, its escape record is among those of this run. A capture may have moved it.
+        // While the call of `call/ec` has not returned, its escape record is among those of this run. A capture may have moved it. The
+        // record decides, and not whether `k` was used: a stack that was entered again or copied can use its own record once more.
         let escape = support(Support::EscapeExit);
         let wanted = Value::object(mc, k).to_bits();
         let mut frames = Frames::new(words, top, self.window.frame.get());
@@ -2003,6 +2004,7 @@ impl Stacks {
         co.set_state(mc, CORO_NEW);
         co.set_delimiter(mc, 0);
         co.set_waiting(mc, Value::FALSE);
+        co.set_branch(mc, Value::NULL);
         Ok(())
     }
 
@@ -2012,13 +2014,12 @@ impl Stacks {
         if co.state(mc) == CORO_WAITING {
             co.set_state(mc, CORO_SUSPENDED);
         }
-        let co_val = Value::object(mc, co);
-        self.enter_coroutine(mc, co_val, CORO_CLOSING)?;
+        self.enter_coroutine(mc, co, CORO_CLOSING)?;
         self.window.delimiter.set(0);
         self.cut_to(0, START_RECORD_SLOTS as usize);
         // An `after` thunk that raises still leaves the coroutine with its new body.
         co.set_proc(mc, renew);
-        make_jump(mc, JumpKind::Close, co_val, renew, Value::NULL)
+        make_jump(mc, JumpKind::Close, Value::object(mc, co), renew, Value::NULL)
     }
 
     /// Closes coroutine `co_val` (`renew == #f`) or resets it to procedure `renew`.
@@ -2028,8 +2029,7 @@ impl Stacks {
             return self.jump(mc, jump);
         }
         let Some(co) = co_val.downcast::<WasmCoroutine>(mc) else {
-            let jump = make_raise(mc, fault_condition(mc, Fault::WrongType)?)?;
-            return self.jump(mc, jump);
+            return self.close_resumption(mc, co_val, renew);
         };
         if Self::waits_inside(mc, co) {
             return self.raise_fault(mc, Fault::NotPending);
@@ -2088,6 +2088,7 @@ impl Stacks {
         co.set_winders(mc, Value::NULL);
         co.set_marks(mc, Value::NULL);
         co.set_state(mc, CORO_DEAD);
+        co.set_resumer(mc, Value::FALSE);
         self.drop_segment(mc, co);
     }
 }
@@ -2209,9 +2210,11 @@ impl Stacks {
                 self.window.value.set(value.to_bits());
                 Ok(at)
             }
-            Err(error) if error == ERR_INVALID_ARG || error == ERR_TYPE => {
+            Err(error) if error == ERR_INVALID_ARG || error == ERR_TYPE || error == resumptions::USED => {
                 let fault = if error == ERR_TYPE {
                     Fault::WrongType
+                } else if error == resumptions::USED {
+                    Fault::ContinuationUsed
                 } else {
                     refused
                 };
@@ -2224,6 +2227,7 @@ impl Stacks {
 
     /// Like [`Stacks::switched`] for `co/yield`: if the resumer is the host's entry record, rewrites the entry
     /// record to `Support::YieldToHost`.
+    #[inline(always)]
     pub(super) fn switched_suspend<'gc>(&mut self, mc: &Mutation<'gc>, result: Result<i32, i32>, value: Value<'gc>, refused: Fault) -> Result<i32, i32> {
         if let Ok(at) = result {
             let words = self.words(mc);
@@ -2235,9 +2239,9 @@ impl Stacks {
         self.switched(mc, result, value, refused)
     }
 
-    /// Returns whether the waiting coroutine `co` is inside another one that waits, which goes on or ends only as a whole.
+    /// Returns whether the waiting coroutine `co` is inside another one, which goes on or ends only as a whole.
     pub(super) fn waits_inside<'gc>(mc: &Mutation<'gc>, co: Gc<'gc, WasmCoroutine>) -> bool {
-        co.state(mc) == CORO_WAITING && co.resumer(mc) != Value::FALSE
+        co.state(mc) == CORO_WAITING && co.resumer(mc).downcast::<WasmCoroutine>(mc).is_some()
     }
 
     /// Enters coroutine `co` from the host, accepting `CORO_NEW`, `CORO_SUSPENDED`, or `CORO_WAITING` (rejoining a
@@ -2245,16 +2249,25 @@ impl Stacks {
     pub(super) fn host_enter<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
         let made = co.downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
         if made.state(mc) != CORO_WAITING {
-            return self.enter_coroutine(mc, co, CORO_RUNNING);
+            return self.enter_coroutine(mc, made, CORO_RUNNING);
         }
-        if Self::waits_inside(mc, made) {
+        // It is inside another coroutine that waits, or it waits for a handler and not for the host.
+        if made.resumer(mc) != Value::FALSE {
             return Err(ERR_INVALID_ARG);
         }
+        self.rejoin(mc, made)
+    }
+
+    /// Makes `outermost`, whose last yield came from a coroutine inside it, and all coroutines down to that one run again. Returns the
+    /// top record of the innermost one.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejoin<'gc>(&mut self, mc: &Mutation<'gc>, outermost: Gc<'gc, WasmCoroutine>) -> Result<i32, i32> {
         let used = self.used()?;
         let resumer = Value::from_bits(self.current);
         self.save(mc, resumer, used, self.window.frame.get());
-        made.set_resumer(mc, resumer);
-        let mut curr = made;
+        outermost.set_resumer(mc, resumer);
+        let mut curr = outermost;
         loop {
             mc.spend_work(1).map_err(code)?;
             curr.set_state(mc, CORO_RUNNING);
@@ -2287,6 +2300,7 @@ impl Stacks {
             }
             Err(ERR_TYPE) => Fault::WrongType,
             Err(ERR_INVALID_ARG) => Fault::NotPending,
+            Err(resumptions::USED) => Fault::ContinuationUsed,
             Err(status) => return Err(status),
         };
         self.raise_fault(mc, refused)

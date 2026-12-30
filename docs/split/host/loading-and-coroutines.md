@@ -148,7 +148,7 @@ You can read a coroutine's state directly from its `wasm_coroutine.state` field 
 | `CORO_DEAD` | `3` | Returned normally, was closed, or was unwound after a fatal error. |
 | `CORO_FAILED` | `4` | Exited due to an uncaught exception. |
 | `CORO_CLOSING` | `5` | Currently running `dynamic-wind` `after` thunks during close/reset. |
-| `CORO_WAITING` | `6` | Parked waiting for the host after a `HOST_YIELD`. Only the **outermost** waiting coroutine can be resumed (by the host, not by Scheme's `co/resume`). |
+| `CORO_WAITING` | `6` | Parked waiting for the host after a `HOST_YIELD`. Only the **outermost** waiting coroutine can be resumed (by the host, not by Scheme's `co/resume`). A coroutine is also in this state while a script handles an effect that it performed (`scheme/effect`). The host cannot resume it then: only the script's handler can. |
 
 `gch_main_coroutine()` returns a persistent handle representing the main stack (even while another coroutine is running). It is the same object every time, so you can keep it in a root slot.
 

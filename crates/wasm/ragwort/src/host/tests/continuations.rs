@@ -93,7 +93,7 @@ fn an_escape_finds_its_record_after_a_capture_moved_it() {
     );
     let mut loader = Loader::scheme(HEAP);
     for depth in DEPTHS {
-        // An escape works once, also when a continuation goes back into its call. It is kept in a variable, since the compiler
+        // An escape works again when a continuation goes back into its call, as in Racket. It is kept in a variable, since the compiler
         // turns one that is only called in place into a jump.
         let source = format!(
             "{DEEP}(define turns 0)
@@ -102,7 +102,7 @@ fn an_escape_finds_its_record_after_a_capture_moved_it() {
                (let ([got (call/ec (lambda (out) (set! escape out) (deep {depth} cap) (set! turns (+ turns 1)) (deep 1 (lambda () (escape turns)))))])
                  (if (= got 1) (saved 0) 'returned)))"
         );
-        assert_eq!(printed(&mut loader, &source), "continuation-used", "depth {depth}");
+        assert_eq!(printed(&mut loader, &source), "returned", "depth {depth}");
         // One whose call was left by a full continuation still works when another continuation goes back into the call.
         let source = format!(
             "{DEEP}(define turns 0)
@@ -205,9 +205,9 @@ fn what_a_frame_notes_on_a_link_record_is_kept() {
     }
 }
 
-/// A full continuation can bring back the record of a `call/ec` that was already escaped from.
+/// A full continuation can bring back the record of a `call/ec` that was already escaped from. The escape then works again, as in Racket.
 #[test]
-fn an_escape_continuation_works_once_even_if_its_call_comes_back() {
+fn an_escape_continuation_works_each_time_its_call_comes_back() {
     let mut loader = Loader::scheme(HEAP);
     for depth in DEPTHS {
         let source = format!(
@@ -217,7 +217,7 @@ fn an_escape_continuation_works_once_even_if_its_call_comes_back() {
              (guard (e (#t (list turns (error-object-kind e))))
                (let ([got (body)]) (if (< turns 3) (saved 0) (list turns got))))"
         );
-        assert_eq!(printed(&mut loader, &source), "(2 continuation-used)", "depth {depth}");
+        assert_eq!(printed(&mut loader, &source), "(3 left)", "depth {depth}");
     }
 }
 

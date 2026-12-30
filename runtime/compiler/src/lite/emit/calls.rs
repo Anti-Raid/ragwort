@@ -185,6 +185,12 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
                 self.todo.push(Task::Op(op));
                 self.push_switch_result(first, dest)
             }
+            Request::YieldTo => {
+                let (first, base, want) = self.switch_row(dest, free)?;
+                self.push_row(args, first + HEAD);
+                self.todo.push(Task::Op(Op::YieldTo { base, want }));
+                self.push_switch_result(first, dest)
+            }
             Request::ResumeError => {
                 let (first, base, want) = self.switch_row(dest, free)?;
                 self.push_call_row(args, first);

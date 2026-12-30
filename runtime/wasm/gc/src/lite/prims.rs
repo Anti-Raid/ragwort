@@ -169,7 +169,23 @@ impl<'gc> Machine<'_, 'gc> {
         let value = Value::from_bits(self.slots[at].get());
         match op {
             MachineOp::Running => return self.running(),
-            MachineOp::MakeCoroutine => return self.make_coroutine(value),
+            MachineOp::MakeCoroutine => return self.make_coroutine(value, Value::NULL),
+            MachineOp::MakeTaggedCoroutine => return self.make_coroutine(value, Value::from_bits(self.slots[at + 1].get())),
+            MachineOp::CopyResumption | MachineOp::OwnResumption => {
+                let running = Value::from_bits(self.stacks.current);
+                let made = if op == MachineOp::CopyResumption {
+                    Stacks::copy_resumption(self.mc, running, value)
+                } else {
+                    Stacks::own_resumption(self.mc, running, value)
+                };
+                return match made.map_err(Stop::status)? {
+                    Ok(resumption) => {
+                        self.stacks.show_chain(self.mc, resumption);
+                        Ok(resumption)
+                    }
+                    Err(fault) => Err(self.fault(fault)),
+                };
+            }
             MachineOp::CoroutineState => return self.coroutine_state(value),
             MachineOp::MarkValue => return self.mark_value(value, Value::from_bits(self.slots[at + 1].get())),
             MachineOp::Winders => return Ok(Value::from_bits(self.stacks.window.winders.get())),

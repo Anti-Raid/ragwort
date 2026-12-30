@@ -318,6 +318,7 @@ fn bare(arena: &mut Runtime, name: &str, text: &str) -> Result<Result<String, Fa
 fn the_list_of_what_each_library_provides_matches_the_libraries() {
     let mut arena = arena();
     let mut all = Vec::new();
+    let mut separate = Vec::new();
     for (library, _) in ragwort::host::modules::MODULES {
         let mut listed = Vec::new();
         for &(name, provider) in ragwort::host::modules::PROVIDED.iter() {
@@ -331,12 +332,20 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
         let names = listed.join(" ");
         let text = format!("(require (only-in {library} {names}))");
         assert_eq!(bare(&mut arena, "listed", &text), Ok(Ok("#<void>".into())), "{library}");
-        all.extend(listed);
+        if library == "scheme/effect" {
+            separate = listed;
+        } else {
+            all.extend(listed);
+        }
     }
-    // No two libraries provide the same name, and `scheme` passes on every one.
+    // No two libraries provide the same name. `scheme` passes on every one, except for those of `scheme/effect`.
     let names = all.join(" ");
     assert_eq!(bare(&mut arena, "everything", &format!("(require (only-in scheme {names}))")), Ok(Ok("#<void>".into())));
-    assert_eq!(all.len(), ragwort::host::modules::PROVIDED.len());
+    assert_eq!(separate, ["effect/cancel", "effect/copy", "handle", "make-effect", "perform"]);
+    for name in &separate {
+        assert!(bare(&mut arena, "separate", &format!("(require (only-in scheme {name}))")).is_err(), "{name}");
+    }
+    assert_eq!(all.len() + separate.len(), ragwort::host::modules::PROVIDED.len());
     assert_eq!(library_of("no-such-procedure"), None);
 }
 

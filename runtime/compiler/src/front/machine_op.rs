@@ -29,6 +29,15 @@ pub enum MachineOp {
     /// `(make-coroutine f)`: constructs a new suspended coroutine initialized to invoke procedure
     /// `f` upon its first resumption via `co/resume`.
     #[name("make-coroutine", takes(1, TRUTHY))] MakeCoroutine,
+    /// `(make-tagged-coroutine f tags)`: constructs a coroutine as `make-coroutine` does. `co/yield-to` finds it by the values in the
+    /// list `tags`. An ordinary `co/yield` inside it passes through to the nearest coroutine without tags.
+    #[name("make-tagged-coroutine", takes(2, TRUTHY))] MakeTaggedCoroutine,
+    /// `(copy-resumption r)`: returns another resumption for the coroutines that the unused resumption `r` would wake. It wakes copies of
+    /// them.
+    #[name("copy-resumption", takes(1, TRUTHY))] CopyResumption,
+    /// `(own-resumption r)`: returns the resumption that answers in place of `r` in the running branch of a copied body: `r` itself, or a
+    /// copy if the other branches share `r`. Raises `continuation-used` if this branch has done that before.
+    #[name("own-resumption", takes(1, TRUTHY))] OwnResumption,
     /// `(coroutine-state co)`: returns an integer encoding the execution state of coroutine `co`
     /// (0: pending, 1: running, 2: suspended, 3: dead, 4: failed, 5: closing, 6: waiting).
     #[name("coroutine-state", takes(1, TRUTHY))] CoroutineState,

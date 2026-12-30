@@ -445,3 +445,73 @@ fn a_limit_ends_a_chain_that_goes_on() {
     assert_eq!(waits.load("(rg/host ask 'again)"), "asked (again)");
     assert_eq!(waits.resume("7"), "returned (7)");
 }
+
+const EFFECTS: &str = "(require scheme/effect) (define Ask (make-effect)) (define (kind thunk) (guard (e (#t (error-object-kind e))) (thunk)))";
+
+/// The host sees the coroutine that it resumed, and nothing of the one that `handle` makes for its body.
+#[test]
+fn yields_pass_a_handler_to_the_host() {
+    let mut waits = Waits::new();
+    for (name, how) in [("ask", "asked"), ("give", "yielded")] {
+        let source = format!("{EFFECTS} (handle (let ((own (rg/host {name} 1 2))) (list own (perform Ask 3))) ((Ask q k) (k (* q 10))))");
+        assert_eq!(waits.load(&source), format!("{how} (1 2)"));
+        assert_eq!(waits.resume("'x"), "returned ((x 30))", "{name}");
+        assert_eq!(waits.load(&source), format!("{how} (1 2)"));
+        assert_eq!(waits.resume_error("'late"), "raised late", "{name}");
+        // The arm yields too, while the body waits for its answer.
+        let source = format!("{EFFECTS} (handle (list (perform Ask 3)) ((Ask q k) (k (rg/host {name} q))))");
+        assert_eq!(waits.load(&source), format!("{how} (3)"));
+        assert_eq!(waits.resume("'x"), "returned ((x))", "{name}");
+    }
+    assert_eq!(waits.load(&format!("{EFFECTS} (handle (list (co/yield 1)) ((Ask q k) (k q)))")), "yielded (1)");
+    assert_eq!(waits.resume("'x"), "returned ((x))");
+}
+
+#[test]
+fn a_reset_ends_a_handled_body() {
+    let mut waits = Waits::new();
+    let source = "(provide note! seen) (define all '()) (define (note! x) (set! all (cons x all))) (define (seen) (reverse all))";
+    waits.loader.add("log", &format!("(require scheme) {source}"));
+    for name in ["ask", "give"] {
+        let source = format!(
+            "{EFFECTS} (require log)
+             (dynamic-wind void (lambda () (handle (dynamic-wind void (lambda () (rg/host {name} 1)) (lambda () (note! 'body))) ((Ask q k) (k q)))) (lambda () (note! 'outer)))"
+        );
+        waits.load(&source);
+        waits.reset();
+    }
+    assert_eq!(waits.loader.shows("(require log) (seen)"), "(body outer body outer)");
+}
+
+/// The stack of the host function is between the effect and its handler.
+#[test]
+fn an_effect_does_not_pass_a_host_function() {
+    let mut waits = Waits::new();
+    for (body, shown) in [
+        ("(handle (rg/host run-new (lambda () (kind (lambda () (perform Ask 1))))) ((Ask q k) (k q)))", "(\"returned\" no-coroutine)"),
+        ("(rg/host run-new (lambda () (handle (list (perform Ask 1)) ((Ask q k) (k q)))))", "(\"returned\" (1))"),
+        ("(rg/host run-new (lambda () (kind (lambda () (perform Ask 1)))))", "(\"returned\" unhandled-effect)"),
+        // The host resumed the coroutine that has the tag, and it cannot answer.
+        ("(rg/host resume (make-coroutine (lambda () (kind (lambda () (co/yield-to 'tag 1)))) '(tag)))", "(\"returned\" no-coroutine)"),
+    ] {
+        assert_eq!(waits.load(&format!("{EFFECTS} {body}")), format!("ran {shown}"), "{body}");
+    }
+}
+
+/// Only the resumption wakes a coroutine that waits for its handler.
+#[test]
+fn a_host_cannot_answer_for_a_handler() {
+    let mut waits = Waits::new();
+    let source = "(define co (make-coroutine (lambda () (list (co/yield-to 'tag 1))) '(tag)))
+        (define-values (resumption tag value) (co/resume co))
+        (list (rg/host resume co 'x) (rg/host resume-error co 'x) (rg/host resume resumption 'x) (co/resume resumption 'y))";
+    let shown = waits.load(source);
+    assert!(shown.starts_with("ran (") && shown.ends_with(" (y))") && !shown.contains("returned"), "{shown}");
+    // A reset ends it, and the resumption with it.
+    let source = format!(
+        "{EFFECTS} (define co (make-coroutine (lambda () (list (co/yield-to 'tag 1))) '(tag)))
+         (define-values (resumption tag value) (co/resume co))
+         (rg/host reset co) (kind (lambda () (co/resume resumption 'y)))"
+    );
+    assert_eq!(waits.load(&source), "ran continuation-used");
+}

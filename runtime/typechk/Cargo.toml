@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "ragwort-typechk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "forbid"
+ref_as_ptr = "forbid"
+borrow_as_ptr = "forbid"
+fn_to_numeric_cast_any = "forbid"

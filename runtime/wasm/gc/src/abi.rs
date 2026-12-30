@@ -280,6 +280,9 @@ exports! {
     fn gcc_apply_target(procedure: value, arguments: value) -> i64 = crate::coroutines::records::apply_target;
     fn gcc_apply(procedure: value, arguments: value) -> i32 = crate::coroutines::records::apply;
     fn gc_make_coroutine(entry: value, slots: u32) -> value = crate::coroutines::make_coroutine;
+    fn gcc_make_tagged_coroutine(entry: value, tags: value) -> value = crate::coroutines::make_tagged_coroutine;
+    fn gcc_copy_resumption(resumption: value) -> value = crate::coroutines::records::resumptions::copy_resumption;
+    fn gcc_own_resumption(resumption: value) -> value = crate::coroutines::records::resumptions::own_resumption;
     fn gc_stack_window() -> u32 = crate::coroutines::stack_window;
     fn gcc_coroutine_resume(co: value, val: value) -> i32 = crate::coroutines::resume;
     fn gcc_coroutine_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_resume_error;
@@ -289,6 +292,7 @@ exports! {
     fn gcc_coroutine_host_resume_error(co: value, err: value) -> i32 = crate::coroutines::records::coroutine_host_resume_error;
     fn gcc_coroutine_host_yield(status: i32) -> i32 = crate::coroutines::records::coroutine_host_yield;
     fn gcc_coroutine_suspend(val: value) -> i32 = crate::coroutines::suspend;
+    fn gcc_coroutine_yield_to(tag: value, val: value) -> i32 = crate::coroutines::records::resumptions::coroutine_yield_to;
     fn gcc_coroutine_finish(val: value) -> i32 = crate::coroutines::finish;
     fn gcc_running() -> value = crate::coroutines::running;
     fn gch_main_coroutine() -> value = crate::coroutines::main_coroutine;

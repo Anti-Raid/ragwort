@@ -83,6 +83,9 @@ enum Extra {
     SetWinders,
     Running,
     MakeCoroutine,
+    MakeTaggedCoroutine,
+    CopyResumption,
+    OwnResumption,
     ErrorIrritants,
     RaiseSite,
     AddSites,
@@ -93,13 +96,16 @@ enum Extra {
 }
 
 impl Extra {
-    const ALL: [Extra; 13] = [
+    const ALL: [Extra; 16] = [
         Extra::MakeCaseClosure,
         Extra::ClosureSet,
         Extra::RootWindow,
         Extra::SetWinders,
         Extra::Running,
         Extra::MakeCoroutine,
+        Extra::MakeTaggedCoroutine,
+        Extra::CopyResumption,
+        Extra::OwnResumption,
         Extra::ErrorIrritants,
         Extra::RaiseSite,
         Extra::AddSites,
@@ -117,6 +123,9 @@ impl Extra {
             Extra::SetWinders => "gcc_set_winders",
             Extra::Running => "gcc_running",
             Extra::MakeCoroutine => "gc_make_coroutine",
+            Extra::MakeTaggedCoroutine => "gcc_make_tagged_coroutine",
+            Extra::CopyResumption => "gcc_copy_resumption",
+            Extra::OwnResumption => "gcc_own_resumption",
             Extra::ErrorIrritants => "gc_error_irritants",
             Extra::RaiseSite => "gcc_raise_site",
             Extra::AddSites => "gcc_add_sites",
@@ -132,8 +141,9 @@ impl Extra {
             Extra::MakeCaseClosure => &[ValType::I32, ValType::I64, ValType::I32],
             Extra::ClosureSet => &[ValType::I64, ValType::I32, ValType::I64],
             Extra::MakeCoroutine => &[ValType::I64, ValType::I32],
+            Extra::MakeTaggedCoroutine => &[ValType::I64, ValType::I64],
             Extra::RootWindow | Extra::Running | Extra::CaughtTrace => &[],
-            Extra::SetWinders | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
+            Extra::SetWinders | Extra::CopyResumption | Extra::OwnResumption | Extra::ErrorIrritants | Extra::ErrorWho | Extra::ErrorTraceback => &[ValType::I64],
             Extra::RaiseSite => &[ValType::I64, ValType::I32],
             Extra::AddSites => &[ValType::I32, ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             Extra::Debug => &[ValType::I32, ValType::I32, ValType::I64],
@@ -145,6 +155,9 @@ impl Extra {
             Extra::MakeCaseClosure
             | Extra::Running
             | Extra::MakeCoroutine
+            | Extra::MakeTaggedCoroutine
+            | Extra::CopyResumption
+            | Extra::OwnResumption
             | Extra::ErrorIrritants
             | Extra::Debug
             | Extra::ErrorWho
@@ -1028,6 +1041,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
             | Request::CallEc
             | Request::Receive
             | Request::Collect
+            | Request::YieldTo
             | Request::ResumeError
             | Request::Close
             | Request::Reset

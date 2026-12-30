@@ -108,6 +108,7 @@ pub enum Control {
     Apply,
     Cons,
     CoroutineResume,
+    CoroutineYieldTo,
     CoroutineResumeError,
     CoroutineClose,
     CoroutineFinally,
@@ -124,7 +125,7 @@ pub enum Control {
 }
 
 impl Control {
-    pub const COUNT: usize = 30;
+    pub const COUNT: usize = 31;
 
     pub const ALL: [Control; Control::COUNT] = [
         Control::AddGuard,
@@ -144,6 +145,7 @@ impl Control {
         Control::Apply,
         Control::Cons,
         Control::CoroutineResume,
+        Control::CoroutineYieldTo,
         Control::CoroutineResumeError,
         Control::CoroutineClose,
         Control::CoroutineFinally,
@@ -179,6 +181,7 @@ impl Control {
             Control::Apply => "gcc_apply",
             Control::Cons => "gc_cons",
             Control::CoroutineResume => "gcc_coroutine_resume",
+            Control::CoroutineYieldTo => "gcc_coroutine_yield_to",
             Control::CoroutineResumeError => "gcc_coroutine_resume_error",
             Control::CoroutineClose => "gcc_coroutine_close",
             Control::CoroutineFinally => "gcc_coroutine_finally",
@@ -212,6 +215,7 @@ impl Control {
             | Control::Apply
             | Control::Cons
             | Control::CoroutineResume
+            | Control::CoroutineYieldTo
             | Control::CoroutineResumeError
             | Control::CoroutineClose
             | Control::CoroutineFinally

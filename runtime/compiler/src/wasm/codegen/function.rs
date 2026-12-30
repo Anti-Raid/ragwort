@@ -1496,6 +1496,14 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_get(self.wide);
                 self.convention.control_call(code, Control::CoroutineSuspend);
             }
+            Request::YieldTo => {
+                let [tag, value] = args else {
+                    self.raise_fault(code, Fault::Arity);
+                    return Ok(());
+                };
+                code.local_get(self.local(*tag)).local_get(self.local(*value));
+                self.convention.control_call(code, Control::CoroutineYieldTo);
+            }
             Request::ResumeError => {
                 let [co, err] = args else {
                     self.raise_fault(code, Fault::Arity);
@@ -2010,14 +2018,31 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 code.local_set(into);
                 self.raise_on_error(code, into);
             }
-            MachineOp::MakeCoroutine => {
+            MachineOp::MakeCoroutine | MachineOp::MakeTaggedCoroutine => {
                 let body = self.local(args[0]);
                 self.convention.paths.is_kind(code, body, Kinds::of(Kind::Procedure));
                 code.i32_eqz().if_(BlockType::Empty);
                 self.raise_fault(code, Fault::WrongType);
                 code.end();
                 self.convention.paths.keep(code, &self.keep);
-                code.local_get(body).i32_const(0).call(Extra::MakeCoroutine.index());
+                code.local_get(body);
+                if op == MachineOp::MakeCoroutine {
+                    code.i32_const(0).call(Extra::MakeCoroutine.index());
+                } else {
+                    code.local_get(self.local(args[1])).call(Extra::MakeTaggedCoroutine.index());
+                }
+                self.convention.paths.release(code, &self.keep);
+                code.local_set(into);
+                self.raise_on_error(code, into);
+            }
+            MachineOp::CopyResumption | MachineOp::OwnResumption => {
+                let export = if op == MachineOp::CopyResumption {
+                    Extra::CopyResumption
+                } else {
+                    Extra::OwnResumption
+                };
+                self.convention.paths.keep(code, &self.keep);
+                code.local_get(self.local(args[0])).call(export.index());
                 self.convention.paths.release(code, &self.keep);
                 code.local_set(into);
                 self.raise_on_error(code, into);

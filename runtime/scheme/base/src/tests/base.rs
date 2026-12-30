@@ -1993,6 +1993,11 @@ fn escape_continuations_work_until_their_call_returns() {
     assert_eq!(eval(tagged), "5");
     // Only called where a `break` could be, the continuation makes the `call/ec` a block.
     assert_eq!(eval("(define (first-neg l) (call/ec (lambda (return) (for-each (lambda (x) (when (< x 0) (return x))) l) #f))) (list (first-neg '(1 -2 3)) (first-neg '(1)))"), "(-2 #f)");
+    // A `call/cc` continuation that goes back into the call makes it work again.
+    let entered_again = "(let ((again #f) (count 0) (outs '()))
+        (let ((r (call/ec (lambda (out) (set! outs (cons out outs)) (call/cc (lambda (k) (set! again k))) (set! count (+ count 1)) (out count)))))
+          (if (< r 3) (again 0) r)))";
+    assert_eq!(eval(entered_again), "3");
     assert_eq!(eval_in(&mut arena(), "(define saved #f) (call/ec (lambda (k) (set! saved k) 1)) (saved 2)"), Ok(Err(Fault::ContinuationUsed)));
     assert_eq!(eval("(define saved #f) (call/ec (lambda (k) (set! saved k) 1)) (guard (e (#t (error-object-kind e))) (saved 2))"), "continuation-used");
 }
@@ -4538,6 +4543,8 @@ mod large;
 mod lite;
 #[path = "enums.rs"]
 mod enums;
+#[path = "effects.rs"]
+mod effects;
 #[path = "table_types.rs"]
 mod table_types;
 

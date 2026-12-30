@@ -479,7 +479,7 @@ fn an_ended_coroutine_keeps_no_segment() {
 #[test]
 fn idle_and_ended_coroutines_are_small() {
     const COUNT: usize = 2000;
-    for (ended, most) in [(false, 440), (true, 144)] {
+    for (ended, most) in [(false, 456), (true, 160)] {
         start(4 << 20, 1);
         let no = Value::FALSE.to_bits();
         let before = used_after_collection();

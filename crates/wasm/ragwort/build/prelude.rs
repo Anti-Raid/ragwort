@@ -28,8 +28,8 @@
 //! ```
 //!
 //! - `MODULES` is the name and the source of each library, ordered by name. `include_str!` reads the source when the crate is compiled.
-//! - `SCHEME` is the name and the source of the `scheme` module. It requires every library and passes on all that they provide. So it
-//!   always covers every file of the folder.
+//! - `SCHEME` is the name and the source of the `scheme` module. It requires every library and passes on all that they provide, except
+//!   for those in [`SEPARATE`].
 //! - `PROVIDED` is each name that a library provides, with the library's name. It is ordered by name, so a name can be found with a
 //!   binary search. The crate uses it to say which library an unbound name is in.
 //!
@@ -47,6 +47,10 @@
 use std::fmt::Write;
 use std::path::PathBuf;
 
+/// The libraries that `scheme` leaves out. A module cannot define a name that it requires, and these libraries provide names that programs
+/// often define themselves, such as `handle`.
+const SEPARATE: [&str; 1] = ["scheme/effect"];
+
 pub fn write() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo says where the crate is"));
     // The libraries are the language's, so they stay with the language's crate. The runtime does not link them: the host
@@ -63,7 +67,7 @@ pub fn write() {
     }
     // The order in which a folder lists its files differs between systems. Sorting gives every build the same order.
     files.sort();
-    // The names of the libraries, in order.
+    // The names of the libraries that `scheme` covers, in order.
     let mut names = Vec::with_capacity(files.len());
     // Each name that a library defines, with the library's name.
     let mut provided: Vec<(String, String)> = Vec::new();
@@ -105,14 +109,16 @@ pub fn write() {
                 provided.push((defined.to_string(), name.clone()));
             }
         }
-        names.push(name);
+        if !SEPARATE.contains(&name.as_str()) {
+            names.push(name);
+        }
     }
     writeln!(generated, "];").expect("a line");
-    // The `scheme` module names every library twice: once to require it, and once to pass on what it provides.
+    // The `scheme` module names each of its libraries twice: once to require it, and once to pass on what it provides.
     let all = names.join(" ");
-    let source = format!("; scheme: every library of the Scheme language. A module that requires it gets the bindings of them all.\n\n(require {all})\n(provide (all-from-out {all}))\n");
+    let source = format!("; scheme: the libraries of the Scheme language, except for scheme/effect. A module that requires it gets the bindings of them all.\n\n(require {all})\n(provide (all-from-out {all}))\n");
     writeln!(generated).expect("a line");
-    writeln!(generated, "/// The module that passes on every library of [`MODULES`]: its name, and its source in Scheme. A module that requires it gets every procedure of the language.").expect("a line");
+    writeln!(generated, "/// The module that passes on the libraries of [`MODULES`], except for `scheme/effect`: its name, and its source in Scheme.").expect("a line");
     writeln!(generated, "pub const SCHEME: (&str, &str) = (\"scheme\", {source:?});").expect("a line");
     // Sorted by name, then by library, for the binary search of `library_of`.
     provided.sort();

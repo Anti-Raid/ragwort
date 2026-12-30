@@ -218,6 +218,7 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::Yield { base, want, .. }
                 | Op::YieldTop { base, want }
                 | Op::ResumeError { base, want }
+                | Op::YieldTo { base, want }
                 | Op::Close { base, want } => {
                     self.tick_in(frame.code)?;
                     (frame, pc) = self.switch(op, want == 1, frame.base, pc, frame.slot(base))?;

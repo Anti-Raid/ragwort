@@ -5,7 +5,13 @@
 
 ; Returns a coroutine that calls `f` with the arguments of the first resume. It starts with the inherited marks in effect here: see
 ; `make-inherited-mark-key` of `scheme/cont`.
-(define make-coroutine (lambda (f) (rg/intr make-coroutine f)))
+;
+; With the list `tags`, `co/yield-to` can find the coroutine by each value in it. Such a coroutine is part of the one that resumes it: a
+; `co/yield` inside it yields from the nearest coroutine without tags, and `co/running` returns that one.
+(define make-coroutine
+  (case-lambda
+    ((f) (rg/intr make-coroutine f))
+    ((f tags) (rg/intr make-tagged-coroutine f tags))))
 (define coroutine? (lambda (x) (rg/intr coroutine? x)))
 (define co/resume (lambda (co . args) (rg/intr/apply co/resume co args)))
 ; Resumes `co` as `co/resume` does, and catches what the coroutine raises: it returns `#t` and the values of the resume, or `#f`
@@ -24,10 +30,20 @@
 (define co/yield (lambda args (rg/intr/apply co/yield args)))
 (define co/running (lambda () (rg/intr co/running)))
 
+; Yields to the nearest coroutine around this point that has `tag`, also from inside other coroutines, which then wait too. Its
+; `co/resume` returns three values: a resumption, `tag` and `x`.
+;
+; `co/resume` of the resumption goes on here and returns its other arguments. `co/resume-error` raises here, and `co/close` ends what
+; waits here. Each uses up the resumption, and a second use raises `continuation-used`. Nothing else can resume the waiting
+; coroutines. Raises `unhandled-effect` if no coroutine has `tag`.
+;
+; `scheme/effect` is built on this.
+(define co/yield-to (lambda (tag x) (rg/intr co/yield-to tag x)))
+
 ; Returns the status of `co` as a symbol. `coroutine-state` gives the state as an index into the vector:
 ; 0 is pending: it has not started. 1 is running, 2 is suspended: it yielded. 3 is dead, 4 is failed (reported as `error`), and 5 is closing. A closing
 ; coroutine is running its `after` thunks for `co/close` or `co/reset`. It is reported as `running`.
-; 6 is waiting: a call of a host function in the coroutine, or in a coroutine that it resumed, waits for the host.
+; 6 is waiting: the coroutine, or one that it resumed, waits for the host or for the answer to a `co/yield-to`.
 (define co/status
   (lambda (co) (rg/intr vector-ref #(pending running suspended dead error running waiting) (rg/intr coroutine-state co))))
 (define co/resume-error (lambda (co obj) (rg/intr co/resume-error co obj)))

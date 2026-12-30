@@ -134,7 +134,7 @@ When execution eventually returns into a `Link` record, `Underflow` calls `gcc_u
 `gcc_throw` first runs all `dynamic-wind` thunks between the current winder chain and `k`'s winder chain, then:
 - **`full` continuation:** Replaces everything above the **currently running** program's delimiter with `k`'s records (installing the top record via a `Link` if needed), restores `k`'s marks, and delivers `val` to `k`'s top record.
   - *Cross-coroutine note:* Throwing a continuation captured in coroutine A while running in coroutine B replaces B's records up to B's delimiter — it does **not** switch execution to coroutine A. When `k`'s records finish returning, the last one returns into B's `start` / `entry` / `form` record.
-- **`escape` continuation:** Walks down from `Window.frame` to the `entry` or `start` record (charging 1 work unit per record) looking for `k`'s escape record, cuts the stack to it, and delivers `val`. If not found (or already used), raises `continuation-used`.
+- **`escape` continuation:** Walks down from `Window.frame` to the `entry` or `start` record (charging 1 work unit per record) looking for `k`'s escape record, cuts the stack to it, and delivers `val`. If not found, raises `continuation-used`. The record decides, so a stack that was entered again or copied can still use its own.
 - **Multiple values:** If `val == VALUES`, `gcc_throw` packs the stack's `Window.count` values into a temporary list before cutting the stack (which may collect), then pushes them back onto the destination stack. Calling a continuation with 0 or 2+ arguments goes through `Apply` and throws `VALUES`.
 
 ---
@@ -289,6 +289,34 @@ Its underlying Wasm function has `params = min(required + optional + has_rest, p
   - Scheme `co/resume` refuses `CORO_WAITING` (`not-pending`); `coroutine-state` reports `6` (`waiting`), as it returns the `CORO_*` number.
   - Host `gcc_coroutine_host_resume` / `gcc_coroutine_host_resume_error` accept the **outermost** `CORO_WAITING` coroutine, restore the whole chain back to `CORO_RUNNING`, and resume execution in the **innermost** coroutine.
   - `co/close` / `co/reset` accept the outermost `CORO_WAITING` coroutine (closing the entire chain) and refuse inner ones with `not-pending`.
+
+### Yields that pass through coroutines (`co/yield-to`)
+
+`(make-coroutine f tags)` makes a coroutine that *catches* each value in the list `tags` (`WasmCoroutine.tags`). `(co/yield-to tag x)` stops at the nearest coroutine around it that has `tag`, however many coroutines are in between. `scheme/effect` builds `handle` and `perform` on it.
+
+```scheme
+(define outer (make-coroutine (lambda () (+ 1 (co/resume (make-coroutine (lambda () (co/yield-to 'ask "how many?")))))) '(ask)))
+(let-values (((resumption tag x) (co/resume outer)))   ; tag is ask, x is "how many?"
+  (co/resume resumption 41))                           ; 42
+```
+
+1. **Yield (`gcc_coroutine_yield_to`):** the runtime walks from the running coroutine outward along `resumer`, for one unit of work per coroutine and per tag it looks at. It parks the chain up to the one that has the tag as a host yield does: each coroutine is `CORO_WAITING`, and `waiting` names the next one inward. The resume of the outermost one returns three values: a `WasmResumption`, `tag` and `x`.
+2. **Resumption:** the outermost coroutine's `resumer` field holds the `WasmResumption`, and the resumption's `coroutine` field holds that coroutine. Only this object can wake the chain. `co/resume` on it goes on in the innermost coroutine, `co/resume-error` raises there, and `co/close` ends the chain, the innermost coroutine first. Each of them clears `coroutine`, so a second use raises `continuation-used`. Closing the chain through its outermost coroutine has the same effect, since `resumer` no longer names the resumption then.
+3. **Refused yields:** no coroutine with the tag → `unhandled-effect`, raised at the yield. A host function that runs code in between → `no-coroutine`. A coroutine in between that is being closed → `not-pending`.
+
+`gcc_copy_resumption` makes a second resumption for the same chain. It copies each coroutine with the slots it has in use, and the copies share every object that those slots refer to. All coroutines of the chain must have tags (else `cannot-copy`), because a program can hold one without tags and would then see two.
+
+The originals and the copies are two **branches**, and both may hold the same unused resumption of another chain. Each branch can use it once:
+
+- Copies are numbered. `WasmResumption.made` is the number of the last copy when the resumption was made. `WasmCoroutine.branch` is a pair of the number of the copy that made the branch, and the list of the older resumptions that the branch has used.
+- `gcc_own_resumption` looks for a branch around the running code that is newer than the resumption. If there is one, it copies the resumption's chain, adds the resumption to the list, and returns the copy. A copy of a branch starts with the same list.
+- A chain that cannot be copied goes to the first branch that asks: that one gets a new resumption for the chain, and `coroutine` of the shared one becomes `#t`. The other branches then get `cannot-copy`.
+- `co/resume` itself knows nothing of branches. `scheme/effect` calls `gcc_own_resumption` first, once a program has used `effect/copy`.
+
+A coroutine with tags counts as part of the program that resumes it:
+
+- `co/yield` inside it (`gcc_coroutine_suspend`) yields from the nearest coroutine *without* tags. That one is `CORO_SUSPENDED`, and `waiting` names the coroutine inside it. The next `co/resume` of it wakes the whole chain, and `co/close` ends it.
+- `co/running` returns the nearest coroutine without tags.
 
 ---
 

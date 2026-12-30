@@ -941,6 +941,11 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
                 let (args, spread) = self.open_row(first + ARGS)?;
                 self.results(Made::Prim { prim: Prim::Request(Request::Yield), args, spread }, first, want)?;
             }
+            Op::YieldTo { base, want } => {
+                let first = self.first(base);
+                let made = self.request(Request::YieldTo, self.row(first + ARGS..first + ARGS + 2));
+                self.results(made, first, want)?;
+            }
             Op::ResumeError { base, want } => {
                 let first = self.first(base);
                 let made = self.request(Request::ResumeError, self.row(first + ARGS - 1..first + ARGS + 1));

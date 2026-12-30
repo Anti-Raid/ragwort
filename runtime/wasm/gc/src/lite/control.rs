@@ -41,6 +41,10 @@ impl<'gc> Machine<'_, 'gc> {
                 self.stacks.suspend(mc, value)
             }
             Op::ResumeError { .. } => self.stacks.resume_error(mc, co, Value::from_bits(self.slots[first].get())),
+            Op::YieldTo { .. } => {
+                let (tag, value) = (Value::from_bits(self.slots[first].get()), Value::from_bits(self.slots[first + 1].get()));
+                self.stacks.yield_to(mc, tag, value)
+            }
             Op::Close { .. } => self.stacks.close_coroutine(mc, co, Value::from_bits(self.slots[first].get())),
             _ => return Err(Stop::malformed()),
         };
@@ -231,24 +235,25 @@ impl<'gc> Machine<'_, 'gc> {
         Ok(found.unwrap_or(default))
     }
 
-    /// Returns the running coroutine, or the one that stands for the main program.
+    /// Returns the innermost running coroutine without tags, or the one that stands for the main program.
     pub(super) fn running(&mut self) -> Run<'gc, Value<'gc>> {
-        for running in [self.stacks.current, self.stacks.main_coro] {
-            if running != Value::FALSE.to_bits() {
-                return Ok(Value::from_bits(running));
+        for running in [self.stacks.untagged(self.mc).map_err(Stop::status)?, Value::from_bits(self.stacks.main_coro)] {
+            if running != Value::FALSE {
+                return Ok(running);
             }
         }
         self.stacks.make_main_coroutine(self.mc).map_err(Stop::status)
     }
 
-    /// Returns a new coroutine that runs the procedure `body`. It starts with the inherited marks of the running program.
-    pub(super) fn make_coroutine(&self, body: Value<'gc>) -> Run<'gc, Value<'gc>> {
-        if Kind::of_in(body, &KINDS) != Kind::Procedure {
+    /// Returns a new coroutine that runs the procedure `body` and catches the tags in the list `tags`. It starts with the inherited marks of
+    /// the running program.
+    pub(super) fn make_coroutine(&self, body: Value<'gc>, tags: Value<'gc>) -> Run<'gc, Value<'gc>> {
+        if Kind::of_in(body, &KINDS) != Kind::Procedure || Pairs::new(self.mc).list_len(tags).is_none() {
             return Err(self.fault(Fault::WrongType));
         }
         let marks = Marks::from_bits(self.stacks.window.marks.get()).inherited(self.mc).map_err(Stop::status)?;
         crate::note_allocated(DEFAULT_SLOTS as usize * SLOT);
-        Stacks::coroutine(self.mc, body, DEFAULT_SLOTS, marks).map_err(Stop::status)
+        Stacks::coroutine(self.mc, body, DEFAULT_SLOTS, marks, tags).map_err(Stop::status)
     }
 
     /// Returns the number that stands for the state of the coroutine `co`. See [`MachineOp::CoroutineState`].

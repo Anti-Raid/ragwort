@@ -56,14 +56,18 @@ This page lists:
 
 | Export | Signature | Description |
 | --- | --- | --- |
-| `gcc_running` | `() -> u64` | Returns the active coroutine, or the main stack's persistent `CORO_RUNNING` handle (implements `co/running`). |
-| `gcc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Switches onto pending coroutine `co` delivering `val` (raises `not-pending` if running, closing, waiting, or dead). |
+| `gcc_running` | `() -> u64` | Returns the innermost running coroutine without tags, or the main stack's persistent `CORO_RUNNING` handle (implements `co/running`). |
+| `gcc_make_tagged_coroutine` | `(entry: u64, tags: u64) -> u64` | Creates a new coroutine as `gc_make_coroutine` does, which catches the values in the list `tags` (see [`co/yield-to`](calling-convention-and-control.md#yields-that-pass-through-coroutines-coyield-to)). |
+| `gcc_copy_resumption` | `(resumption: u64) -> u64` | Returns a new resumption for copies of the coroutines that the unused `resumption` would wake (fails with `continuation-used`, or with `cannot-copy` if one of them has no tags). Costs one unit of work per slot. |
+| `gcc_own_resumption` | `(resumption: u64) -> u64` | Returns the resumption that answers in place of `resumption` in the running branch of a copied body: itself, or a copy if other branches share it (fails with `continuation-used` if this branch has used it). |
+| `gcc_coroutine_resume` | `(co: u64, val: u64) -> i32` | Switches onto pending coroutine `co` delivering `val` (raises `not-pending` if running, closing, waiting, or dead). Takes a resumption too (raises `continuation-used` if it was used). |
 | `gcc_coroutine_resume_error` | `(co: u64, err: u64) -> i32` | Switches onto pending coroutine `co` and raises `err` inside it. |
 | `gcc_coroutine_close` | `(co: u64, renew: u64) -> i32` | Closes `co` (`renew == #f`) or resets it to procedure `renew`, unwinding `after` winders and running finalizers. |
 | `gcc_coroutine_finally` | `(co: u64, finalizer: u64) -> i32` | Registers a `co/finally` procedure on `co`. |
 | `gcc_coroutine_host_resume` | `(co: u64, val: u64) -> i32` | Support `EnterResume` helper: enters `CORO_NEW`, `CORO_SUSPENDED`, or an outermost `CORO_WAITING` chain. |
 | `gcc_coroutine_host_resume_error` | `(co: u64, err: u64) -> i32` | Support `EnterRaiseIn` helper: enters `co` (including `CORO_WAITING`) and raises `err`. |
 | `gcc_coroutine_host_yield` | `(status: i32) -> i32` | Handles `HOST_YIELD` (parks chain in `CORO_WAITING` via `HostYieldToHost`) and `HOST_CO_YIELD` (suspends like `co/yield`). |
+| `gcc_coroutine_yield_to` | `(tag: u64, val: u64) -> i32` | Parks the running coroutine and those around it up to the nearest one that has `tag`, and delivers a resumption, `tag` and `val` to its resumer (raises `unhandled-effect` if there is none). |
 | `gcc_coroutine_suspend` | `(val: u64) -> i32` | Suspends the running coroutine and delivers `val` to its resumer (rewriting `HostEntry` to `YieldToHost`). |
 | `gcc_coroutine_finish` | `(val: u64) -> i32` | Marks the running coroutine `CORO_DEAD`, runs finalizers, and delivers `val` to its resumer. |
 | `gcc_stack_spread` | `(count: u32) -> i32` | Unpacks the final list argument among the top `count` stack slots (charging 1 work/item) and returns new total count; pops and returns `-1` (refused `improper-list`) or negative fatal status on error. |

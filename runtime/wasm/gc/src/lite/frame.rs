@@ -77,6 +77,7 @@ impl<'gc> Frame<'gc> {
             | Op::Yield { want, .. }
             | Op::YieldTop { want, .. }
             | Op::ResumeError { want, .. }
+            | Op::YieldTo { want, .. }
             | Op::Close { want, .. }
             | Op::DebugInfo { want, .. }
             | Op::DebugTraceback { want, .. }

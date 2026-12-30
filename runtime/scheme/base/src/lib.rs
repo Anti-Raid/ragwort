@@ -81,7 +81,8 @@
 //! - `scheme/weak`: weak references (`make-weak`, `weak?`, `weak/upgrade`) and ephemeron tables (`make-ephemeron-table` and the
 //!   `ephemeron-table-` procedures), which do not keep what they refer to alive
 //! - `scheme/debug`: `debug/info` and `debug/traceback`, which read the running code level by level as Luau's `debug` library does
-//! - `scheme`: all of the above. See `modules::SCHEME` of `ragwort`.
+//! - `scheme/effect`: `make-effect`, `perform` and `handle`: effects, whose handler can go on with the code that performed them
+//! - `scheme`: all of the above except `scheme/effect`, which provides names that programs often define themselves. See `modules::SCHEME` of `ragwort`.
 //!
 //! The forms need no library. `guard` and `with-continuation-mark`, for example, work in a module that requires nothing. An embedder can make a module
 //! require libraries implicitly. A module can define a name that an implicitly required library also exports. The module's definition then shadows it.

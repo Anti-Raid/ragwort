@@ -941,6 +941,20 @@ pub fn make_coroutine(entry: u64, slots: u32) -> u64 {
     new_coroutine(entry, slots, marks)
 }
 
+/// Makes a new coroutine as [`make_coroutine`] does, which catches the tags in the list `tags`.
+pub fn make_tagged_coroutine(entry: u64, tags: u64) -> u64 {
+    let marks = with_arena_mut(Value::NULL.to_bits(), |rt| rt.stacks.window.marks.get());
+    with_mutation_u64(|mc| {
+        let tags = Value::from_bits(tags);
+        if Pairs::new(mc).list_len(tags).is_none() {
+            return Err(ERR_TYPE);
+        }
+        let marks = Marks::from_bits(marks).inherited(mc)?;
+        room(mc, DEFAULT_SLOTS as usize * SLOT + SMALL)?;
+        Stacks::coroutine(mc, Value::from_bits(entry), DEFAULT_SLOTS, marks, tags)
+    })
+}
+
 /// Does the work of [`make_coroutine`]. The coroutine starts with those of `marks` that are inherited.
 pub(crate) fn new_coroutine(entry: u64, slots: u32, marks: u64) -> u64 {
     with_mutation_u64(|mc| {
@@ -951,7 +965,7 @@ pub(crate) fn new_coroutine(entry: u64, slots: u32, marks: u64) -> u64 {
             slots.max(MIN_SLOTS)
         };
         room(mc, slots as usize * SLOT + SMALL)?;
-        Stacks::coroutine(mc, Value::from_bits(entry), slots, marks)
+        Stacks::coroutine(mc, Value::from_bits(entry), slots, marks, Value::NULL)
     })
 }
 
@@ -1135,15 +1149,22 @@ pub fn grow(slots: u32) -> i32 {
     })
 }
 
-/// Returns the running coroutine object for `(co/running)`: the active coroutine, or a persistent `CORO_RUNNING`
+/// Returns the running coroutine object for `(co/running)`: the innermost running coroutine without tags, or a persistent `CORO_RUNNING`
 /// coroutine representing the main program.
 pub fn running() -> u64 {
     with_arena_mut(crate::ERROR_SENTINEL, |rt| {
-        if rt.stacks.current != Value::FALSE.to_bits() {
-            set_last_error(OK);
-            return rt.stacks.current;
+        let Runtime { arena, stacks, .. } = rt;
+        match arena.mutate(|mc| stacks.untagged(mc).map(Value::to_bits)) {
+            Ok(running) if running != Value::FALSE.to_bits() => {
+                set_last_error(OK);
+                running
+            }
+            Ok(_) => rt.main_coroutine(),
+            Err(status) => {
+                set_last_error(status);
+                crate::ERROR_SENTINEL
+            }
         }
-        rt.main_coroutine()
     })
 }
 
@@ -1198,8 +1219,9 @@ impl Runtime {
 }
 
 impl Stacks {
-    /// Makes a new coroutine whose body is `entry`, on a segment of `slots` slots, with the marks `marks`.
-    fn coroutine<'gc>(mc: &Mutation<'gc>, entry: Value<'gc>, slots: u32, marks: Marks<'gc>) -> Result<Value<'gc>, i32> {
+    /// Makes a new coroutine whose body is `entry`, on a segment of `slots` slots, with the marks `marks`. It catches the tags in the list
+    /// `tags`.
+    fn coroutine<'gc>(mc: &Mutation<'gc>, entry: Value<'gc>, slots: u32, marks: Marks<'gc>, tags: Value<'gc>) -> Result<Value<'gc>, i32> {
         let segment = Self::start_segment(mc, slots)?;
         let made = WasmCoroutine::new(
             mc,
@@ -1214,6 +1236,8 @@ impl Stacks {
             marks.value(),
             0,
             Value::FALSE,
+            Value::NULL,
+            tags,
             Value::NULL,
         )
         .map_err(code)?;
@@ -1236,6 +1260,8 @@ impl Stacks {
             0,
             Value::FALSE,
             Value::NULL,
+            Value::NULL,
+            Value::NULL,
         )
         .map_err(code)?;
         let value = Value::object(mc, made);
@@ -1244,16 +1270,24 @@ impl Stacks {
         Ok(value)
     }
 
+    /// Resumes `co`, a coroutine or a resumption.
     fn resume<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>) -> Result<i32, i32> {
-        self.enter_coroutine(mc, co, CORO_RUNNING)
+        match co.downcast::<WasmCoroutine>(mc) {
+            Some(made) => self.enter_coroutine(mc, made, CORO_RUNNING),
+            None => self.use_resumption(mc, co),
+        }
     }
 
-    fn enter_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, co: Value<'gc>, next_state: u32) -> Result<i32, i32> {
-        let made = co.downcast::<WasmCoroutine>(mc).ok_or(ERR_TYPE)?;
+    fn enter_coroutine<'gc>(&mut self, mc: &Mutation<'gc>, made: Gc<'gc, WasmCoroutine>, next_state: u32) -> Result<i32, i32> {
         let state = made.state(mc);
         if state != CORO_NEW && state != CORO_SUSPENDED {
             return Err(ERR_INVALID_ARG);
         }
+        if made.waiting(mc) != Value::FALSE {
+            // Its last yield came from a coroutine inside it.
+            return self.rejoin(mc, made);
+        }
+        let co = Value::object(mc, made);
         let away = self.away(mc, co).ok_or(ERR_INVALID_ARG)?;
         if state == CORO_NEW {
             Self::write_body(away.segment.item_slots::<slot::u64>(mc).words(), made.proc(mc))?;
@@ -1273,6 +1307,7 @@ impl Stacks {
     fn suspend<'gc>(&mut self, mc: &Mutation<'gc>, value: Value<'gc>) -> Result<i32, i32> {
         let taken = self.take_values(mc, value)?;
         let refused = match Value::from_bits(self.current).downcast::<WasmCoroutine>(mc) {
+            Some(running) if running.tags(mc) != Value::NULL => return self.yield_through(mc, value, taken),
             Some(running) => self.refuses_yield(mc, running),
             None => Some(Fault::NoCoroutine),
         };
@@ -1330,7 +1365,6 @@ impl Stacks {
         self.save(mc, Value::from_bits(self.current), kept, kept_frame);
         made.set_state(mc, state);
         made.set_resumer(mc, Value::FALSE);
-        made.set_waiting(mc, Value::FALSE);
         if dead {
             self.drop_segment(mc, made);
         }

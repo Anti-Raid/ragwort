@@ -58,6 +58,10 @@ pub enum Request {
     /// `co/resume`. If invoked in the root task, raises an error. When resumed, returns the arguments passed to
     /// `co/resume`.
     #[name("co/yield")] Yield,
+    /// `(co/yield-to tag v)`: suspends the active coroutine and those around it, up to the nearest one that catches `tag`. Its
+    /// `co/resume` returns a resumption, `tag` and `v`. `co/resume` of the resumption goes on here and returns its other arguments. A
+    /// resumption works once. Raises `unhandled-effect` if no coroutine catches `tag`.
+    #[name("co/yield-to")] YieldTo,
     /// `(co/resume-error co obj)`: resumes pending coroutine `co` by raising `obj` inside it, at the
     /// `co/yield` it is suspended in. If the coroutine catches `obj`, this returns as `co/resume` does.
     /// If it does not, the coroutine fails and `obj` is raised at the call site. A coroutine that has
@@ -98,7 +102,7 @@ impl Request {
         match self {
             Request::Apply | Request::Receive | Request::Take => AtLeast(2),
             Request::WithMark => AtLeast(3),
-            Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => Exactly(2),
+            Request::YieldTo | Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => Exactly(2),
             Request::CallCc | Request::CallEc | Request::Raise | Request::Close => Exactly(1),
             Request::Resume | Request::ResumeList | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
@@ -146,7 +150,7 @@ impl Request {
             | Request::Resume
             | Request::ResumeList
             | Request::Close => 1,
-            Request::Receive | Request::Take | Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => 2,
+            Request::Receive | Request::Take | Request::YieldTo | Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => 2,
             Request::WithMark => 3,
         }
     }
