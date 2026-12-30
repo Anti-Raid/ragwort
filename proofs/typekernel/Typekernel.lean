@@ -3,8 +3,16 @@ import Typekernel.Syntax
 import Typekernel.Rules
 import Typekernel.Reduce
 import Typekernel.Model
+import Typekernel.Types
+import Typekernel.Data
 import Typekernel.Consistent
+import Typekernel.Declared
+import Typekernel.Values
 import Typekernel.Real
+import Typekernel.Heap
+import Typekernel.Running
+import Typekernel.Primitives
+import Typekernel.RunData
 import Typekernel.NeverWrong
 import Typekernel.Erase
 import Typekernel.Run

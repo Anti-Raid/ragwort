@@ -203,11 +203,17 @@ Four conditions hold everywhere:
                 inside: x : A with a default d : A, and the rest is a (List A). A call may leave them out
 (Case) [1]      a `case->` function has several parameter lists. A call uses the first one that takes its number of arguments
 
-(Let) [1]       Γ ⊢total t : A ▹ U     Γ, x :π A := t ⊢ε u : B ▹ V
+(Mode) [1]      Γ ⊢total t : A ▹ U, A is not a statement   ⇒  Γ ⊢ε t : A ▹ U
+                needed when one branch of an `if` is total and the other one is a program
+
+(Let) [1]       Γ ⊢total t : A ▹ U     Γ, x :π A := t ⊢ε u : B ▹ V     no `set!` assigns x
                 ⇒  Γ ⊢ε let π x : A = t in u : B[t/x] ▹ π·U + V
 
 (Let-P) [1]     Γ ⊢δ t : A ▹ U     δ ≠ total     π ≠ 0     Γ, x :π A ⊢ε u : B ▹ V     x not in B
                 ⇒  Γ ⊢(δ ⊔ ε) let π x : A = t in u : B ▹ π·U + V
+
+(Let-Set) [1]   as (Let-P) for any mode δ, if some `set!` assigns x. Then x has the count ω and is (Late), the whole `let` has the mode
+                prog, and no type knows the value of x, since it can change
 
 (Values) [1]    (values ā) : (Values Ā), only as the result of a function or the value of `let-values`. It is not a value itself
 ```
@@ -221,10 +227,12 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
                 every field type is at level ≤ ℓ. D occurs in a field only as a whole field type, below other data at a
                 parameter that is used positively, in the result of a function field, in a function field with a prog arrow, in a
                 mutable field, or in a box. A field has the count 0 or ω. No type mentions a mutable field
+                a declaration is checked with only the types before it. D itself may be used only as described here, and its
+                constructors not at all
 
 (Con) [1]       ā fits the fields of C             ⇒  C p̄ ā : D p̄, with modes and uses as in (App)
 
-(Match) [1]     Γ ⊢total v : D p̄ ▹ U      D has no mutable fields
+(Match) [1]     Γ ⊢total v : D p̄ ▹ U      D has no mutable fields      Γ ⊢0 M v : a sort, also if D has no constructors
                 for each constructor Cⱼ:  Γ, x̄ :(π̄ⱼ) F̄ⱼ, q :0 (v = Cⱼ p̄ x̄) ⊢ε tⱼ : M (Cⱼ p̄ x̄) ▹ Vⱼ
                 ⇒  Γ ⊢ε match v {tⱼ} : M v ▹ U + larger of V̄ⱼ
 (Match-P) [1]   as (Match) for any other v, with mode prog: no q, and the result type does not mention v
@@ -288,7 +296,7 @@ Everything here has mode `prog`.
 
 (Effect) [1]    Q : Type 0, r : Q ⊢ R : Type 0     ⇒  (Effect (r : Q) R) : Type 0       R mentions r from stage 2 on
 (Make) [1]      make-effect : (Effect (r : Q) R)
-(Perform) [1]   f : (Effect (r : Q) R), a : Q total ⇒  perform f a : R[a/r]
+(Perform) [1]   f : (Effect (r : Q) R), a : Q      ⇒  perform f a : R[a/r]       a must be total if R mentions r
 (Handle) [1]    body : B ▹ U       fᵢ : (Effect (r : Qᵢ) Rᵢ) ▹ Vᵢ
                 Γ, v :ω Qᵢ, k :πᵢ (Π(ω a : Rᵢ[v/r]) →prog B) ⊢ armᵢ : B ▹ Wᵢ
                 ⇒  handle body {fᵢ v k ⇒ armᵢ} : B ▹ ω·(U + ΣVᵢ + ΣWᵢ)
@@ -302,6 +310,8 @@ Everything here has mode `prog`.
 ```
 
 `raise`, `call/cc`, `call/ec`, boxes, vectors, tables and coroutines need no rules. They are primitives with a type, for example `raise : (-> (Any) Never)`.
+
+**Identity.** `eq?` on two boxes is total. In the proofs a box is its address, so types and running code agree about which boxes are the same. No program can contain an address. The same works for vectors and tables. `eq?` on functions must have the mode `prog`: types treat functions with equal code as equal, and a running program does not.
 
 ### 4.7 When two types are the same
 
@@ -319,6 +329,7 @@ Everything here has mode `prog`.
 (transp) [2]    transport M p t  ≡  t      if the two ends of p are equal
 (proof) [1]     proof p ≡ proof q           kernel programs mark proofs, and all marked proofs are equal
 (prim) [1]      a primitive marked as computing, applied to values  ≡  its result, for example (int? 5) ≡ #t
+                                             `eq?` on boxes compares their addresses
 (sum) [3]       sums over Nat and Int are equal if their standard forms are
 ```
 
@@ -352,7 +363,7 @@ Two details matter for the proofs:
 (Down) [1]      Γ ⊢0 p̄ : results of tests on x, and x is not (Late)     ⇒  Γ ⊢total down B x p̄ : B ▹ {x: 1}
                 a fixed table lists which tests allow which step:
                 (int? x) = #t      from Any or Number   to Int          and so on for each kind
-                (S? x) = #t        from Any             to S            S without parameters, indices or proofs
+                (S? x) = #t        from Any             to S            S without parameters, indices or proofs. The result has the mode prog
                 (none? x) = #t     from Any             to None
                 (nil? x) = #f      from A?              to A
                 (D.C? x) = #t      from D p̄             to D.C p̄
@@ -505,9 +516,13 @@ A proof of everything is a research project. S2 has to come before S1, because n
 
 1. S2 without data types and definitions. **Proven on 2026-12-30.** It covers functions, `let`, `if`, subtyping, narrowing and the primitives in the Lean rules.
 2. S1 and S3 for the same part. **Proven on 2026-12-30.** It also covers `Any`, untyped calls, `assert-type`, `raise`, `guard` and `call/cc`. It says that a program never goes wrong in the machine of the Lean project, so an overflow or another ordinary error can still happen.
-3. The heap: `letrec`, `set!` and boxes. Until then the proof covers no typed function that calls itself.
-4. Data types and `match`, then definitions, for all of S1 to S3.
-5. Effects and handlers.
+3. The heap: `letrec`, `set!` and boxes. **Proven on 2026-12-30.** It includes typed functions that call themselves.
+4. Data types, `match`, fields and the test `S?`. **Proven on 2026-12-30** for types that do not contain themselves and have no mutable fields. Generic types such as `(Pair a b)` are included.
+5. Data types that contain themselves, such as lists, and mutable fields.
+6. Definitions.
+7. Effects and handlers.
+
+**What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `Any` promises nothing about the fields, as no test can tell what the parameters were.
 
 It is not proven that the comparison of two types always ends. The kernel therefore needs its fuel limit also for total code. Running out of fuel refuses the program, so it cannot break S1 to S3.
 

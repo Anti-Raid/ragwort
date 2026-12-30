@@ -103,10 +103,13 @@ inductive Par : Term → Term → Prop where
   | add (m n : Int) : Par (app (prim .add) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) (lit (.int (m + n)))
   | less (m n : Int) :
       Par (app (prim .less) (arg .many (lit (.int m)) (arg .many (lit (.int n)) done))) (lit (.bool (decide (m < n))))
+  | sameBox {A : Term} (m n : Nat) :
+      Par (app (prim .sameBox) (arg .erased A (arg .many (address m) (arg .many (address n) done)))) (lit (.bool (decide (m = n))))
   | stringLength (t : String) : Par (app (prim .stringLength) (arg .many (lit (.string t)) done)) (lit (.int t.length))
   | test {f v s b} : v.shape = some s → s.test f = some b → Par (app (prim f) (arg .many v done)) (lit (.bool b))
   | typedTest {f A v s b} : v.shape = some s → s.typedTest f = some b →
       Par (app (prim f) (arg .erased A (arg .many v done))) (lit (.bool b))
+  | isData {d v s} : v.shape = some s → Par (app (Term.atom (.isData d)) (arg .many v done)) (lit (.bool (s.isData d)))
   | caseOf {n d c cells as as' arms arm arm'} : IsArgs as → arms.nthCase c = some arm → Par arm arm' → Par as as' →
       Par (mat n (app (Term.atom (.ctor d c cells)) as) arms)
         (app arm' (snoc .erased (Term.proof (Term.atom .refl)) (as'.dropArgs n)))
@@ -132,7 +135,11 @@ theorem shape_subst {v : Term} {s : Shape} (h : v.shape = some s) (σ : Nat → 
 /-- A value stays a value, of the same shape. -/
 theorem shape {v v' : Term} {s : Shape} (h : v.shape = some s) (step : Par v v') : v'.shape = some s := by
   unfold Term.shape at h
-  split at h <;> first | (cases h; cases step; rfl) | cases h
+  split at h <;>
+    first
+    | (cases h; cases step; rfl)
+    | (cases h; cases step with | node hf _ => cases hf; rfl)
+    | cases h
 
 theorem isArgs {as as' : Term} (h : IsArgs as) : Par as as' → IsArgs as' := by
   induction h generalizing as' with
@@ -155,9 +162,11 @@ theorem subst_of {S : (Nat → Term) → (Nat → Term) → Prop} (lift : ∀ {�
   | iteFalse h h' _ ih => intro σ τ s; simp only [Term.subst, inst_subst]; exact .iteFalse (shape_subst h _) h' (ih (lift s))
   | add m n => intros; exact .add m n
   | less m n => intros; exact .less m n
+  | sameBox m n => intros; exact .sameBox m n
   | stringLength t => intros; exact .stringLength t
   | test h h' => intros; exact .test (shape_subst h _) h'
   | typedTest h h' => intros; exact .typedTest (shape_subst h _) h'
+  | isData h => intros; exact .isData (shape_subst h _)
   | caseOf args case _ step iharm ihas =>
     intro σ τ s
     simp only [Term.subst, snoc_subst ((isArgs args step).drop _), dropArgs_subst (isArgs args step)]
@@ -396,6 +405,18 @@ theorem less_inv {m n : Int} {y : Term} (h : Par (app (prim .less) (arg .many (l
     exact .less m n
   | less => exact refl _
 
+theorem sameBox_inv {A : Term} {m n : Nat} {y : Term}
+    (h : Par (app (prim .sameBox) (arg .erased A (arg .many (address m) (arg .many (address n) done)))) y) :
+    Par y (lit (.bool (decide (m = n)))) := by
+  cases h with
+  | node hf hargs =>
+    obtain ⟨_, _, rfl, _, h1⟩ := node_inv rfl hargs
+    obtain ⟨_, _, rfl, h2, h3⟩ := node_inv rfl h1
+    obtain ⟨_, _, rfl, h4, h5⟩ := node_inv rfl h3
+    cases hf; cases h2; cases h4; cases h5
+    exact .sameBox m n
+  | sameBox => exact refl _
+
 theorem stringLength_inv {t : String} {y : Term} (h : Par (app (prim .stringLength) (arg .many (lit (.string t)) done)) y) :
     Par y (lit (.int t.length)) := by
   cases h with
@@ -425,6 +446,15 @@ theorem typedTest_inv {f : Prim} {A v y : Term} {s : Shape} {b : Bool} (h1 : v.s
     cases hf; cases h4
     exact .typedTest (shape h1 h5) h2
   | typedTest h3 h4 => rw [h1] at h3; cases h3; rw [h2] at h4; cases h4; exact refl _
+
+theorem isData_inv {d : Nat} {v y : Term} {s : Shape} (h1 : v.shape = some s)
+    (h : Par (app (Term.atom (.isData d)) (arg .many v done)) y) : Par y (lit (.bool (s.isData d))) := by
+  cases h with
+  | node hf hargs =>
+    obtain ⟨_, _, rfl, h3, h4⟩ := node_inv rfl hargs
+    cases hf; cases h4
+    exact .isData (shape h1 h3)
+  | isData h3 => rw [h1] at h3; cases h3; exact refl _
 
 theorem case_inv {n d c : Nat} {cells : List Bool} {as arms arm y : Term} (args : IsArgs as) (case : arms.nthCase c = some arm)
     (h : Par (mat n (app (Term.atom (.ctor d c cells)) as) arms) y) :
@@ -514,9 +544,11 @@ theorem diamond (a : Term) : Meets a := by
         exact ⟨_, h1.inst (refl _), finish h2⟩
       | add => exact .inl ⟨_, refl _, add_inv hy⟩
       | less => exact .inl ⟨_, refl _, less_inv hy⟩
+      | sameBox => exact .inl ⟨_, refl _, sameBox_inv hy⟩
       | stringLength => exact .inl ⟨_, refl _, stringLength_inv hy⟩
       | test h h' => exact .inl ⟨_, refl _, test_inv h h' hy⟩
       | typedTest h h' => exact .inl ⟨_, refl _, typedTest_inv h h' hy⟩
+      | isData h => exact .inl ⟨_, refl _, isData_inv h hy⟩
       | caseOf args case harm has =>
         left
         obtain ⟨arm2, as2, harm2, has2, finish⟩ := case_inv args case hy
@@ -731,9 +763,11 @@ theorem Equal.join (hd : ∀ c, M.defn c = none) {Γ : Ctx} {a b : Term} (h : Eq
     cases h with
     | add => exact step (.add _ _)
     | less => exact step (.less _ _)
+    | sameBox => exact step (.sameBox _ _)
     | stringLength => exact step (.stringLength _)
     | test h h' => exact step (.test h h')
     | typedTest h h' => exact step (.typedTest h h')
+  | isData h => intros; exact step (.isData h)
   | caseOf args case => intros; exact step (.caseOf args case (.refl _) (.refl _))
   | field arg cell => intros; exact step (.field arg cell (.refl _))
   | up => intros; exact step (.up (.refl _))

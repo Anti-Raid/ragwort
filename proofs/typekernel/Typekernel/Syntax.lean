@@ -72,6 +72,8 @@ inductive Prim where
   /-- Whether `if` takes the first branch for a value. -/
   | truthy
   | box | unbox | setBox
+  /-- Whether two boxes are the same one. It stands for `eq?`. -/
+  | sameBox
   | raise | callcc
   | makeEffect
   deriving DecidableEq, Repr
@@ -97,6 +99,9 @@ inductive Atom where
   | done
   /-- What erasure leaves in place of types and proofs. The kernel accepts no program that contains it. -/
   | hole
+  /-- The box at an address of the heap. It occurs only in proofs about running programs, and the kernel accepts no program that contains
+  it. -/
+  | address (n : Nat)
   deriving DecidableEq, Repr
 
 inductive Tag where
@@ -310,6 +315,7 @@ def Free : Nat → Term → Prop
 
 abbrev done : Term := atom .done
 abbrev hole : Term := atom .hole
+abbrev address (n : Nat) : Term := atom (.address n)
 abbrev base (b : Base) : Term := atom (.base b)
 abbrev lit (l : Lit) : Term := atom (.lit l)
 abbrev prim (p : Prim) : Term := atom (.prim p)
@@ -352,13 +358,18 @@ What tests can tell about a term that is already a value. -/
 
 inductive Shape where
   | lit (l : Lit)
+  /-- A value of the data type `d`. -/
+  | data (d : Nat)
+  /-- Any other value that is not a literal. -/
   | function
   deriving DecidableEq, Repr
 
 /-- The shape of a value, or nothing if the term is not a value yet. -/
 def shape : Term → Option Shape
   | atom (.lit l) => some (.lit l)
-  | atom (.prim _) | atom (.ctor _ _ _) | atom (.isData _) => some .function
+  | atom (.prim _) | atom (.ctor _ _ _) | atom (.isData _) | atom (.data _) => some .function
+  | atom (.address _) => some .function
+  | node (.app .total) (atom (.ctor d _ _)) _ => some (.data d)
   | bind (.lam _) _ _ => some .function
   | node (.body _) _ _ => some .function
   | _ => none
@@ -373,6 +384,11 @@ def Shape.test : Prim → Shape → Option Bool
   | .isInt, .lit (.int _) | .isString, .lit (.string _) | .isNone, .lit .none => some Bool.true
   | .isInt, _ | .isString, _ | .isNone, _ => some Bool.false
   | _, _ => none
+
+/-- The result of the test `S?` for the data type `d`. -/
+def Shape.isData (d : Nat) : Shape → Bool
+  | .data e => d == e
+  | _ => Bool.false
 
 /-- The result of a test that takes the type of the value first. -/
 def Shape.typedTest : Prim → Shape → Option Bool
@@ -411,6 +427,11 @@ def nthCase : Nat → Term → Option Term
   | 0, node .case arm _ => some arm
   | n + 1, node .case _ rest => rest.nthCase n
   | _, _ => none
+
+/-- The number of parameters of a function type. -/
+def pis : Term → Nat
+  | bind (.pi _) _ T => T.pis + 1
+  | _ => 0
 
 /-- Applies a function type to its first arguments, which are the parameters of a data type. -/
 def applyType : Term → Term → Option Term

@@ -146,6 +146,7 @@ def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
     | some v => s.give v
     | none => .wrong
   | .setBox, [_, .box a, v] => .next { s with control := .value (.lit .void), heap := s.heap.set a v }
+  | .sameBox, [_, .box a, .box b] => s.give (.lit (.bool (decide (a = b))))
   | .raise, [v] => s.raise v
   | .makeEffect, [_, _] => .next { s with control := .value (.effect s.heap.length), heap := s.heap ++ [.hole] }
   | _, _ => s.mismatch checked "wrong arguments"

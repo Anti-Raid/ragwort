@@ -13,13 +13,13 @@ namespace Typekernel
 open Term
 
 /-- **S1, S3.** A program that the rules accept, in a module with data types and without definitions, never
-uses a value against its type, and never reads anything erased. `never_wrong_plain` proves it for modules without data types and programs
-without assigned variables, `letrec`, boxes and effects. -/
+uses a value against its type, and never reads anything erased. `never_wrong_plain` proves it for simple data types and programs without
+effects. -/
 theorem never_wrong {M : Module} (hM : M.Good) (hd : ∀ c, M.defn c = none) {t A : Term} {ε : Mode} {U : Uses} (h : Ok M (.term .runtime [] t A ε U))
     (n : Nat) : t.run n ≠ .wrong := by
   sorry
 
-/-- **S2.** No total term proves the statement without a proof. `no_proof_of_false_plain` proves it for modules without data types and
+/-- **S2.** No total term proves the statement without a proof. `no_proof_of_false_plain` proves it for simple data types and modules without
 definitions. -/
 theorem no_proof_of_false (M : Module) (h : M.Good) (t : Term) : ¬ Ok M (.term .erased [] t (atom .false) .total Uses.none) := by
   sorry

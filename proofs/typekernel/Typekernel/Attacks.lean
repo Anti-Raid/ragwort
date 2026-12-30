@@ -67,8 +67,20 @@ theorem no_type_at_run_time {Γ : Ctx} {b : Base} {A : Term} {ε : Mode} {U : Us
     ¬ Ok M (.term .runtime Γ (base b) A ε U) := by
   intro ok
   generalize hj : Judg.term .runtime Γ (base b) A ε U = j at ok
-  induction ok generalizing A U with
+  induction ok generalizing A U ε with
   | conv _ _ _ ih => cases hj; exact ih rfl
+  | asProg _ _ ih _ => cases hj; exact ih rfl
+  | lam _ h => cases hj; cases h
+  | _ => cases hj
+
+/-- A program cannot name an address, so it gets a box only from code that made or received one. -/
+theorem no_address {p : Place} {Γ : Ctx} {n : Nat} {A : Term} {ε : Mode} {U : Uses} : ¬ Ok M (.term p Γ (address n) A ε U) := by
+  intro ok
+  generalize hj : Judg.term p Γ (address n) A ε U = j at ok
+  induction ok generalizing A U ε with
+  | conv _ _ _ ih => cases hj; exact ih rfl
+  | asProg _ _ ih _ => cases hj; exact ih rfl
+  | tele h => cases hj; cases h
   | lam _ h => cases hj; cases h
   | _ => cases hj
 

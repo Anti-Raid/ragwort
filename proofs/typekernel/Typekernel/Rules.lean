@@ -76,6 +76,7 @@ def Prim.ty : Prim → Term
   | box => pi .erased type0 (pi .many (var 0) (ret .prog (boxOf (var 1))))
   | unbox => pi .erased type0 (pi .many (boxOf (var 0)) (ret .prog (var 1)))
   | setBox => pi .erased type0 (pi .many (boxOf (var 0)) (pi .many (var 1) (ret .prog (base .void))))
+  | sameBox => pi .erased type0 (pi .many (boxOf (var 0)) (pi .many (boxOf (var 1)) (ret .total (base .bool))))
   | raise => pi .many (base .any) (ret .prog (base .never))
   | callcc =>
     pi .erased type0
@@ -95,6 +96,8 @@ inductive Computes : Prim → Term → Term → Prop where
   | add (m n : Int) : Computes .add (arg .many (lit (.int m)) (arg .many (lit (.int n)) done)) (lit (.int (m + n)))
   | less (m n : Int) :
       Computes .less (arg .many (lit (.int m)) (arg .many (lit (.int n)) done)) (lit (.bool (decide (m < n))))
+  | sameBox (A : Term) (m n : Nat) :
+      Computes .sameBox (arg .erased A (arg .many (address m) (arg .many (address n) done))) (lit (.bool (decide (m = n))))
   | stringLength (t : String) : Computes .stringLength (arg .many (lit (.string t)) done) (lit (.int t.length))
   | test {f v s b} : v.shape = some s → s.test f = some b → Computes f (arg .many v done) (lit (.bool b))
   | typedTest {f A v s b} : v.shape = some s → s.typedTest f = some b →
@@ -106,7 +109,6 @@ inductive Narrows : (A B x test v : Term) → Prop where
   | numberInt (x) : Narrows (base .number) (base .int) x (app (prim .isInt) (arg .many (up (base .any) x) done)) yes
   | anyString (x) : Narrows (base .any) (base .string) x (app (prim .isString) (arg .many x done)) yes
   | anyNone (x) : Narrows (base .any) (base .none) x (app (prim .isNone) (arg .many x done)) yes
-  | anyData (d x) : Narrows (base .any) (dataType d done) x (app (atom (.isData d)) (arg .many x done)) yes
   | notNil (A x) : Narrows (nullable A) A x (app (prim .isNil) (arg .erased (nullable A) (arg .many x done))) no
 
 /-- `AnyTele T`: `T` is the type of a function that untyped code may be: all parameters and the result are `Any`. -/
@@ -188,6 +190,7 @@ inductive Equal : Ctx → Term → Term → Prop where
   | iteTrue {Γ v s P t Q u} : v.shape = some s → s.truthy = true → Equal Γ (ite v P t Q u) (t.inst (proof (atom .refl)))
   | iteFalse {Γ v s P t Q u} : v.shape = some s → s.truthy = false → Equal Γ (ite v P t Q u) (u.inst (proof (atom .refl)))
   | prim {Γ f as r} : Computes f as r → Equal Γ (app (prim f) as) r
+  | isData {Γ d v s} : v.shape = some s → Equal Γ (app (atom (.isData d)) (arg .many v done)) (lit (.bool (s.isData d)))
   | caseOf {Γ n d c cells as arms arm} : IsArgs as → arms.nthCase c = some arm →
       Equal Γ (mat n (app (atom (.ctor d c cells)) as) arms) (app arm (snoc .erased (proof (atom .refl)) (as.dropArgs n)))
   | field {Γ i d c cells as a} : as.nthArg i = some a → cells[i]? = some false →
@@ -306,9 +309,11 @@ inductive Ok : Judg → Prop where
       Ok (term p Γ (atom (.ctor d c C.cells)) (C.ty.shift Γ.length) .total Uses.none)
   | isData {p Γ d} {D : Data} : M.data d = some D → D.ty = ret .total type0 →
       Ok (term p Γ (atom (.isData d)) (pi .many (base .any) (ret .total (base .bool))) .total Uses.none)
-  /-- Each arm learns which constructor it is for. This needs a total value without mutable fields. -/
-  | matchTotal {p Γ v d params arms B ε U V} {D : Data} : M.data d = some D → D.frozen = true →
-      Ok (term p Γ v (dataType d params) .total U) → Ok (cases p Γ d params (some v) 0 D.ctors arms B ε V) → Ok (runs Γ B ε) →
+  /-- Each arm learns which constructor it is for. This needs a total value without mutable fields. The type `B` has to be checked, since a
+  type without constructors has no arms that would do it. -/
+  | matchTotal {p Γ v d params arms B s ε U V} {D : Data} : M.data d = some D → D.frozen = true →
+      Ok (term p Γ v (dataType d params) .total U) → Ok (cases p Γ d params (some v) 0 D.ctors arms B ε V) →
+      Ok (term .erased Γ B (sort s) .total Uses.none) → Ok (runs Γ B ε) →
       Ok (term p Γ (mat params.argCount v arms) B ε (U.plus V))
   | matchProg {p Γ v d params arms B δ ε U V} {D : Data} : M.data d = some D →
       Ok (term p Γ v (dataType d params) δ U) → Ok (cases p Γ d params none 0 D.ctors arms B ε V) → Ok (runs Γ B .prog) →
@@ -333,7 +338,10 @@ inductive Ok : Judg → Prop where
       PlainFieldType params.argCount T i π A → C.cells[i]? = some true → Ok (term p Γ a A ε V) →
       Ok (term p Γ (node (.setField i) v a) (base .void) .prog (U.plus (V.times .many)))
 
-  -- Changing the type of a term
+  -- Changing the type or the mode of a term
+
+  /-- A total term may stand where a program may, such as in one branch of an `if` whose other branch is a program. -/
+  | asProg {p Γ t A U} : Ok (term p Γ t A .total U) → Ok (runs Γ A .prog) → Ok (term p Γ t A .prog U)
 
   | conv {p Γ t A B s ε U} : Ok (term p Γ t A ε U) → Equal M Γ A B → Ok (term .erased Γ B (sort s) .total Uses.none) →
       Ok (term p Γ t B ε U)
@@ -341,6 +349,11 @@ inductive Ok : Judg → Prop where
       Ok (term p Γ (up B t) B ε U)
   | down {p Γ x q A B test v U} : Ok (term p Γ x A .total U) → Narrows A B x test v →
       Ok (term .erased Γ q (eq (base .bool) test v) .total Uses.none) → Ok (term p Γ (down B x q) B .total U)
+
+  /-- A value of type `Any` that passed the test `S?`. In types, `Any` does not say what the fields of a value are, so this is a program. -/
+  | downData {p Γ x q d U} {D : Data} : M.data d = some D → D.ty = ret .total type0 → Ok (term p Γ x (base .any) .total U) →
+      Ok (term .erased Γ q (eq (base .bool) (app (atom (.isData d)) (arg .many x done)) yes) .total Uses.none) →
+      Ok (runs Γ (dataType d done) .prog) → Ok (term p Γ (down (dataType d done) x q) (dataType d done) .prog U)
 
   -- Programs
 
@@ -434,7 +447,7 @@ mutable. -/
 inductive FieldsOk (d : Nat) (safe : Bool) (params l : Nat) : Ctx → Nat → Bool → Term → List Bool → Prop where
   | done {Γ fields mutable ε} : ε = (if mutable then .prog else .total) →
       FieldsOk d safe params l Γ fields mutable (ret ε (dataType d (ownParams params fields))) []
-  | proof {Γ fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.prop m)) .total Uses.none) → Absent d A →
+  | proof {Γ fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.prop m)) .total Uses.none) → m ≤ l → Absent d A →
       FieldsOk d safe params l (⟨.erased, A, none, false, false⟩ :: Γ) (fields + 1) mutable T cells →
       FieldsOk d safe params l Γ fields mutable (pi .erased A T) (false :: cells)
   | erased {Γ fields mutable A T m cells} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l → Positive d A →
@@ -456,6 +469,49 @@ inductive CtorOk (d : Nat) (safe : Bool) : Nat → Ctx → Term → Term → Lis
       CtorOk d safe params Γ (ret .total (sort (.type l))) T cells
   | param {params Γ P K T cells} : CtorOk d safe (params + 1) (⟨.erased, P, none, false, safe⟩ :: Γ) K T cells →
       CtorOk d safe params Γ (pi .erased P K) (pi .erased P T) (false :: cells)
+
+/-! ### Data types that do not contain themselves
+
+These rules check a declaration in the module as it was before the type existed. The proofs use them. The rules above check it in the whole
+module, which is only right if the declaration is accepted, so they have to change in the same way. -/
+
+/-- The module with only the data types before `d`. -/
+def Module.before (M : Module) (d : Nat) : Module := { M with data := fun e => if e < d then M.data e else none }
+
+/-- As `FieldsOk`, for a type `d` that does not occur in its fields and has no mutable ones. `Δ` is `Γ` with safe parameters: values of `d`
+may enter `Any` if the parameters may. The types themselves have to be right for all parameters, so `Γ` does not assume that. -/
+inductive SimpleFields (d : Nat) (safe : Bool) (params l : Nat) : Ctx → Ctx → Nat → Term → List Bool → Prop where
+  | done {Γ Δ fields} : SimpleFields d safe params l Γ Δ fields (ret .total (dataType d (ownParams params fields))) []
+  | proof {Γ Δ fields A T m cells} : Ok M (term .erased Γ A (sort (.prop m)) .total Uses.none) → m ≤ l →
+      SimpleFields d safe params l (⟨.erased, A, none, false, false⟩ :: Γ) (⟨.erased, A, none, false, false⟩ :: Δ) (fields + 1) T cells →
+      SimpleFields d safe params l Γ Δ fields (pi .erased A T) (false :: cells)
+  | erased {Γ Δ fields A T m cells} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l →
+      SimpleFields d safe params l (⟨.erased, A, none, false, false⟩ :: Γ) (⟨.erased, A, none, false, false⟩ :: Δ) (fields + 1) T cells →
+      SimpleFields d safe params l Γ Δ fields (pi .erased A T) (false :: cells)
+  | field {Γ Δ fields A T m cells} : Ok M (term .erased Γ A (sort (.type m)) .total Uses.none) → m ≤ l →
+      (safe = true → Ok M (anySafe Δ A)) →
+      SimpleFields d safe params l (⟨.many, A, none, false, false⟩ :: Γ) (⟨.many, A, none, false, false⟩ :: Δ) (fields + 1) T cells →
+      SimpleFields d safe params l Γ Δ fields (pi .many A T) (false :: cells)
+
+/-- `SimpleCtor d safe params Γ Δ K T cells`: as `CtorOk`. -/
+inductive SimpleCtor (d : Nat) (safe : Bool) : Nat → Ctx → Ctx → Term → Term → List Bool → Prop where
+  | fields {params Γ Δ l T cells} : SimpleFields M d safe params l Γ Δ 0 T cells →
+      SimpleCtor d safe params Γ Δ (ret .total (sort (.type l))) T cells
+  | param {params Γ Δ P K T cells} :
+      SimpleCtor d safe (params + 1) (⟨.erased, P, none, false, false⟩ :: Γ) (⟨.erased, P, none, false, true⟩ :: Δ) K T cells →
+      SimpleCtor d safe params Γ Δ (pi .erased P K) (pi .erased P T) (false :: cells)
+
+/-- The parameters of a data type, and the sort of the type. -/
+inductive SimpleParams : Ctx → Term → Prop where
+  | done {Γ l} : SimpleParams Γ (ret .total (sort (.type l)))
+  | param {Γ P K s} : Ok M (term .erased Γ P (sort s) .total Uses.none) → SimpleParams (⟨.erased, P, none, false, false⟩ :: Γ) K →
+      SimpleParams Γ (pi .erased P K)
+
+def Term.Closed (t : Term) : Prop := ∀ i, ¬ Free i t
+
+/-- Each declaration was accepted before its type existed. -/
+def Module.Simple : Prop := ∀ d D, M.data d = some D → D.ty.Closed ∧ SimpleParams (M.before d) [] D.ty ∧
+  ∀ C ∈ D.ctors, C.ty.Closed ∧ SimpleCtor (M.before d) d D.safe 0 [] [] D.ty C.ty C.cells
 
 /-- Every definition of the module has the type that it claims. -/
 def Module.Good : Prop :=
