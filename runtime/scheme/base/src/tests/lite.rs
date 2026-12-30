@@ -2529,3 +2529,64 @@ fn the_list_of_a_receive_is_made_in_place() {
     ];
     assert_eq!(written, format!("(({}) (after before after before after before))", expected.join(" ")));
 }
+
+/// Compiled code computes an expression on flonums without making the flonums in between, and gives up if a number is something else or a result does not
+/// fit in a word. Bytecode computes each operation alone.
+#[test]
+fn an_expression_on_flonums_gives_what_its_operations_give() {
+    let bodies = [
+        "(+ (* a b) c)",
+        "(- (* a a) (* b b))",
+        "(/ (+ a b) (- c a))",
+        "(/ 1.0 (/ 1.0 a))",
+        "(* 0 (+ a 1.5))",
+        "(* (+ a 0) (- 0 b))",
+        "(+ (* a 9007199254740993) 0.5)",
+        "(if (< (* a 2.0) (+ b c)) (- a b) (- b a))",
+        "(if (= (+ a b) 9007199254740993) 'large (if (= (+ a b) 4.5) 'same 'other))",
+        "(if (> a 0.5) (if (<= b 0.5) (list a b) (+ b 0.25)) (- a 0.25))",
+        // The results in between are read later, and so are the constants and the variables of the module.
+        "(let* ((d (* a 1.5)) (e (+ d b)) (f (- e 2.5))) (list d e f a b 1.5 2.5))",
+        "(let* ((d (+ held a)) (e (* d held))) (list e held d))",
+        "(let* ((d (* a b)) (e (+ d c)) (t (< e d))) (list t e))",
+        // The run reads the variable of the module after its first operation.
+        "(let* ((d (+ (* a b) held)) (e (- d 0.5))) (list held d e))",
+        "(* (* a b) (* a 0.5))",
+        // An integer that no `f64` is, next to one that is.
+        "(if (= (* c 18014398509481984.0) 9007199254740993) 'same-integer (if (= (* c 18014398509481984.0) 9007199254740992) 'next-integer a))",
+        // With 0.5 for `c`, the result is one of the few whose word means something else.
+        "(+ (* c 3.454467422037778e-77) 0.0)",
+        // More than one run has locals for.
+        "(+ (* a 1.5) (+ (* b 2.5) (+ (* c 3.5) (+ (* a b) (+ (* b c) (+ (* a c) (+ (* a 4.5) (+ (* b 5.5) (+ (* c 6.5) (* a (* b c)))))))))))",
+        "(guard (e (#t (list 'caught a b (error-object-irritants e)))) (let ((d (* a 2.0))) (if (< (+ d b) 1.0) (list d) (+ d c))))",
+        "(let loop ((n 0) (x a) (y b)) (if (= n 5) (list x y) (loop (+ n 1) (+ (* x 0.5) y) (- (* y 0.5) x))))",
+    ];
+    let mut program = String::from("(define held #f)\n");
+    let mut names = String::new();
+    for (index, body) in bodies.iter().enumerate() {
+        program += &format!("(define (compute-{index} a b c) {body})\n");
+        names += &format!(" compute-{index}");
+    }
+    program += &format!(
+        "(define values (list 0.0 -0.0 1.5 -2.25 3 0 1e70 1e-70 1e-320 1.7e308 +inf.0 -inf.0 +nan.0 1/3 4611686018427387903 'x))
+         (define (caught f a b c) (guard (e (#t (error-object-irritants e))) (f a b c)))
+         (map (lambda (f) (map (lambda (a) (map (lambda (b) (map (lambda (c) (set! held c) (caught f a b c)) '(0.5 -3.0 2 1e300))) values)) values)) (list{names}))"
+    );
+    let found = on_both(&program);
+    for part in ["next-integer", "+inf.0", "+nan.0", "-0.0", "same", "caught", "(x "] {
+        assert!(found.contains(part), "nothing gives {part}");
+    }
+}
+
+/// An error of an operation on flonums is reported where that operation is, also if the code for flonums gave up before it.
+#[test]
+fn an_error_in_an_expression_on_flonums_is_reported_at_its_operation() {
+    let bodies = ["(if (<\n (* a 2.0)\n b)\n 1 2)", "(+\n (* a 2.0)\n b)", "(-\n (+\n (* a 2.0)\n b)\n 1.5)"];
+    for body in bodies {
+        let program = format!("(define f #f)\n(set! f (lambda (a b)\n (list {body})))\n(f 1.5 'x)");
+        let (raised, lite) = ended(&mut lite_arena(1 << 24), "main", &program, &LITE);
+        let (_, full) = ended(&mut arena(), "main", &program, &CompilerOptions::DEFAULT);
+        assert!(raised && lite.contains("main:"), "{lite}");
+        assert_eq!(lite, full, "{program}");
+    }
+}

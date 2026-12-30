@@ -25,6 +25,7 @@ use ragwort_wasm_layout::{
 };
 use wasm_encoder::{BlockType, InstructionSink, MemArg, MemArgTarget, ValType};
 
+use super::floats::{FloatRun, Operand, Step};
 use super::flow::{Flow, Resume, Stop, end_uses, inst_uses};
 use super::locals::{Locals, NONE};
 use super::{Constants, Extra, HOST_CALL_IMPORT, Helper, Plan, READ_LAST_ERROR, entry_params, is_object};
@@ -94,6 +95,15 @@ impl<'gc> Values<'gc> {
         }
         Values { constant_of, loaded_from, reads }
     }
+
+    pub(super) fn constant(&self, value: Val) -> Option<Value<'gc>> {
+        self.constant_of.get(&value.0).copied()
+    }
+
+    /// Returns how often the function reads `value`.
+    pub(super) fn reads(&self, value: Val) -> u32 {
+        self.reads[value.0 as usize]
+    }
 }
 
 /// The emitter of one region's function.
@@ -120,6 +130,9 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     /// The address of the program vector's header, which the region reads once it has the vector.
     program_at: u32,
     status: u32,
+    /// The first of the `f64` locals of [`FloatRun`]s, which come last, and their number.
+    first_float: u32,
+    floats: u32,
     labels: Vec<Label>,
     actions: Vec<Action>,
     /// One more than the highest module slot that the region uses.
@@ -194,6 +207,8 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             index_local: program + 3,
             status: program + 4,
             program_at: program + 5,
+            first_float: scratch_first + Scratch::COUNT,
+            floats: 0,
             labels: Vec::new(),
             actions: Vec::new(),
             slots: 0,
@@ -295,6 +310,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.unreachable().end();
         if let Some(error) = self.failed.get() {
             return Err(error);
+        }
+        if self.floats > 0 {
+            self.locals.push((self.floats, ValType::F64));
         }
         let mut wasm = wasm_encoder::Function::new(self.locals.clone());
         self.load_program(&mut wasm.instructions());
@@ -565,12 +583,141 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // The code of `other` is in the outer block, and that of `then` comes after it.
         code.block(BlockType::Empty).block(BlockType::Empty);
         self.compare_and_leave(code, *intrinsic, compare, first, second, self.local(*dst));
+        self.end_compare(code, node, then, other);
+        true
+    }
+
+    /// Ends the inner one of the two blocks around a comparison of node `node`, and goes on with the code of its two targets.
+    fn end_compare(&mut self, code: &mut InstructionSink<'_>, node: u32, then: u32, other: u32) {
         code.end();
         self.labels.push(Label::Plain);
         self.actions.push(Action::Edge { from: node, to: then });
         self.actions.push(Action::End);
         self.actions.push(Action::Edge { from: node, to: other });
-        true
+    }
+
+    /// Returns the value that `end` branches on, if nothing else reads it and its targets differ.
+    fn lone_test(&self, end: &End<'_, '_>) -> Option<Val> {
+        let End::Branch { test, then, other } = end else { return None };
+        let same = self.flow.entry_node[then.0 as usize] == self.flow.entry_node[other.0 as usize];
+        if same || self.values.reads(*test) != 1 {
+            return None;
+        }
+        Some(*test)
+    }
+
+    /// Emits the instructions of `data` from `start` to the end of `run`: first the code for flonums, then that of each instruction, which runs if a number is no flonum.
+    /// If the run has a test, this ends node `node`. `after` holds the values live after each instruction from `start` on.
+    fn float_run(&mut self, code: &mut InstructionSink<'_>, node: u32, data: &BlockData<'a, 'gc>, start: usize, run: &FloatRun, after: &[Vec<Val>]) -> Result<(), CompileError> {
+        self.floats = self.floats.max(run.floats);
+        // The code for flonums leaves the inner block to give up, and the one around it when it is done. With a test there is one more block, as for `compare_and_leave`.
+        code.block(BlockType::Empty).block(BlockType::Empty);
+        if run.test.is_some() {
+            code.block(BlockType::Empty);
+        }
+        self.compute(code, run);
+        for &at in &run.others {
+            self.inst(code, &data.insts[at])?;
+        }
+        let Some((op, operands)) = run.test else {
+            code.br(1).end();
+            for at in start..run.end {
+                self.plain(code, data, at, &after[at - start])?;
+            }
+            code.end();
+            return Ok(());
+        };
+        self.operands(code, operands);
+        op.emit(code);
+        code.br_if(2).br(1).end();
+        let last = run.end - 1;
+        for at in start..last {
+            self.plain(code, data, at, &after[at - start])?;
+        }
+        let (Inst::Prim { dst, prim: Prim::Intrinsic(intrinsic), args, .. }, End::Branch { then, other, .. }) = (&data.insts[last], &data.end) else {
+            return Err(CompileError::InvalidIrFound("a float test that is no comparison"));
+        };
+        let (Some(compare), &[first, second]) = (Compare::of(*intrinsic), args.as_slice()) else {
+            return Err(CompileError::InvalidIrFound("a float test that is no comparison"));
+        };
+        self.start_inst(data, last, &after[last - start])?;
+        self.compare_and_leave(code, *intrinsic, compare, self.local(first), self.local(second), self.local(*dst));
+        self.end_compare(code, node, self.flow.entry_node[then.0 as usize], self.flow.entry_node[other.0 as usize]);
+        Ok(())
+    }
+
+    /// Computes `run` in `f64` locals, and puts what the code after it reads into the values' locals. It is emitted directly inside a block, which it leaves before it
+    /// changes any value's local if a number is no flonum.
+    fn compute(&mut self, code: &mut InstructionSink<'_>, run: &FloatRun) {
+        let paths = self.convention.paths;
+        let first = self.first_float;
+        if !run.inputs.is_empty() {
+            let mut inputs = Vec::with_capacity(run.inputs.len());
+            for (value, _) in &run.inputs {
+                inputs.push(self.local(*value));
+            }
+            paths.are_flonums(code, &inputs);
+            code.i32_eqz().br_if(0);
+        }
+        for (value, float) in &run.inputs {
+            paths.unpack_flonum(code, self.local(*value), 0);
+            code.local_set(first + float);
+        }
+        for step in &run.steps {
+            match *step {
+                Step::Load { slot, to } => {
+                    self.slots = self.slots.max(slot + 1);
+                    code.i32_const(slot as i32).local_set(self.index_local);
+                    paths.module_item(code, self.module(), self.index_local);
+                    code.local_set(self.wide);
+                    paths.are_flonums(code, &[self.wide]);
+                    code.i32_eqz().br_if(0);
+                    paths.unpack_flonum(code, self.wide, 0);
+                    code.local_set(first + to);
+                }
+                Step::Compute { op, operands, to } => {
+                    self.operands(code, operands);
+                    op.emit(code);
+                    code.local_set(first + to);
+                }
+            }
+        }
+        // All results are on the stack before the first is stored, as a result can share its local with an input.
+        for (_, float) in &run.outputs {
+            code.local_get(first + float);
+            paths.pack_flonum(code, 0);
+        }
+        for (value, _) in run.outputs.iter().rev() {
+            code.local_set(self.local(*value));
+        }
+    }
+
+    fn operands(&self, code: &mut InstructionSink<'_>, operands: [Operand; 2]) {
+        for operand in operands {
+            match operand {
+                Operand::Local(float) => code.local_get(self.first_float + float),
+                Operand::Constant(number) => code.f64_const(number.into()),
+            };
+        }
+    }
+
+    /// Notes what the code of the instruction at `at` keeps and where its errors are. `after` holds the values live after it.
+    fn start_inst(&mut self, data: &BlockData<'a, 'gc>, at: usize, after: &[Val]) -> Result<(), CompileError> {
+        let inst = &data.insts[at];
+        self.keep = self.kept(after, inst.defs())?;
+        if !matches!(inst, Inst::Const(..) | Inst::Upvalue(..)) {
+            self.set_site(data.sites.get(at).copied().unwrap_or(0));
+        }
+        Ok(())
+    }
+
+    /// Emits the instruction at `at`.
+    fn plain(&mut self, code: &mut InstructionSink<'_>, data: &BlockData<'a, 'gc>, at: usize, after: &[Val]) -> Result<(), CompileError> {
+        self.start_inst(data, at, after)?;
+        match &data.insts[at] {
+            Inst::Call { .. } | Inst::Take { .. } => self.native_call(code, data, at),
+            inst => self.inst(code, inst),
+        }
     }
 
     /// Emits the instructions of `node` and its stop (call or block end).
@@ -580,22 +727,29 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         let data = &function.blocks[info.block as usize];
         self.current_guard = data.guard;
         let (after, out) = self.flow.live_after(self.mc, function, node)?;
-        for at in info.start..info.end {
-            let inst = &data.insts[at];
-            self.keep = self.kept(&after[at - info.start], inst.defs())?;
-            if !matches!(inst, Inst::Const(..) | Inst::Upvalue(..)) {
-                self.set_site(data.sites.get(at).copied().unwrap_or(0));
+        let mut test = None;
+        if matches!(info.stop, Stop::End) {
+            test = self.lone_test(&data.end);
+        }
+        let mut at = info.start;
+        while at < info.end {
+            let live = &after[at - info.start..];
+            if let Some(run) = FloatRun::of(self.mc, self.values, data, at, info.end, test) {
+                self.float_run(code, node, data, at, &run, live)?;
+                if run.test.is_some() {
+                    return Ok(());
+                }
+                at = run.end;
+                continue;
             }
-            if at + 1 == data.insts.len()
-                && matches!(info.stop, Stop::End)
-                && self.branch_on(code, node, inst, &data.end)
-            {
-                return Ok(());
+            if at + 1 == data.insts.len() && matches!(info.stop, Stop::End) {
+                self.start_inst(data, at, &live[0])?;
+                if self.branch_on(code, node, &data.insts[at], &data.end) {
+                    return Ok(());
+                }
             }
-            match inst {
-                Inst::Call { .. } | Inst::Take { .. } => self.native_call(code, data, at)?,
-                inst => self.inst(code, inst)?,
-            }
+            self.plain(code, data, at, &live[0])?;
+            at += 1;
         }
         // A call stop's record holds the values live after it, so its own code keeps only what it reads.
         let mut stop_values = Vec::new();

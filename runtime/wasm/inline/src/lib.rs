@@ -409,8 +409,23 @@ pub enum FloatOp {
 
 impl FloatOp {
     /// Returns whether the result is a boolean.
-    fn is_comparison(self) -> bool {
+    pub fn is_comparison(self) -> bool {
         matches!(self, FloatOp::Eq | FloatOp::Lt | FloatOp::Gt | FloatOp::Le | FloatOp::Ge)
+    }
+
+    /// Emits the operation on the two `f64`s on the Wasm stack. A comparison leaves an `i32`.
+    pub fn emit(self, code: &mut InstructionSink<'_>) {
+        match self {
+            FloatOp::Add => code.f64_add(),
+            FloatOp::Sub => code.f64_sub(),
+            FloatOp::Mul => code.f64_mul(),
+            FloatOp::Div => code.f64_div(),
+            FloatOp::Eq => code.f64_eq(),
+            FloatOp::Lt => code.f64_lt(),
+            FloatOp::Gt => code.f64_gt(),
+            FloatOp::Le => code.f64_le(),
+            FloatOp::Ge => code.f64_ge(),
+        };
     }
 }
 
@@ -1440,17 +1455,7 @@ impl FastPaths {
         code.local_get(first).local_get(second).i64_or().i64_const(FIXNUM_MASK as i64).i64_and().i64_eqz().br_if(0);
         self.push_float(code, first, op);
         self.push_float(code, second, op);
-        match op {
-            FloatOp::Add => code.f64_add(),
-            FloatOp::Sub => code.f64_sub(),
-            FloatOp::Mul => code.f64_mul(),
-            FloatOp::Div => code.f64_div(),
-            FloatOp::Eq => code.f64_eq(),
-            FloatOp::Lt => code.f64_lt(),
-            FloatOp::Gt => code.f64_gt(),
-            FloatOp::Le => code.f64_le(),
-            FloatOp::Ge => code.f64_ge(),
-        };
+        op.emit(code);
         if op.is_comparison() {
             code.if_(BlockType::Empty).i64_const(TRUE).return_().end();
             code.i64_const(FALSE as i64).return_();
@@ -1466,18 +1471,7 @@ impl FastPaths {
     fn push_float(&self, code: &mut InstructionSink<'_>, value: u32, op: FloatOp) {
         code.local_get(value).i64_const(FLONUM_MASK as i64).i64_and().i64_const(FLONUM_MASK as i64).i64_eq();
         code.if_(BlockType::Result(ValType::F64));
-        Self::special_distance(code, value);
-        code.i64_const(LAST_SPECIAL).i64_le_u().if_(BlockType::Result(ValType::F64));
-        Self::special_distance(code, value);
-        // The first two special doubles are 0.0 and -0.0, whose words differ by the step, a single bit.
-        code.i64_const(FLONUM_SPECIAL_STEP as i64).i64_gt_u().br_if(2);
-        Self::special_distance(code, value);
-        code.i64_const(i64::from(FLONUM_SPECIAL_STEP.leading_zeros())).i64_shl().f64_reinterpret_i64();
-        code.else_();
-        code.local_get(value).i64_const(!(FLONUM_MASK as i64)).i64_and();
-        code.i64_const(2).local_get(value).i64_const(63).i64_shr_u().i64_sub().i64_or();
-        code.i64_const(i64::from(FLONUM_ROTATE)).i64_rotr().f64_reinterpret_i64();
-        code.end();
+        self.unpack_flonum(code, value, 1);
         code.else_();
         code.local_get(value).i64_const(FIXNUM_MASK as i64).i64_and().i32_wrap_i64().br_if(1);
         if matches!(op, FloatOp::Mul | FloatOp::Div) {
@@ -1491,6 +1485,46 @@ impl FastPaths {
         }
         code.local_get(value).i64_const(1).i64_shr_s().f64_convert_i64_s();
         code.end();
+    }
+
+    /// Pushes whether the values in `locals` are all flonums in the word itself, as an `i32`.
+    pub fn are_flonums(&self, code: &mut InstructionSink<'_>, locals: &[u32]) {
+        code.i64_const(FLONUM_MASK as i64);
+        for local in locals {
+            code.local_get(*local).i64_and();
+        }
+        code.i64_const(FLONUM_MASK as i64).i64_eq();
+    }
+
+    /// Pushes the `f64` of the flonum in local `value`, which must be in the word itself. Branches to the label `leave` for an infinity or a NaN.
+    pub fn unpack_flonum(&self, code: &mut InstructionSink<'_>, value: u32, leave: u32) {
+        Self::special_distance(code, value);
+        code.i64_const(LAST_SPECIAL).i64_le_u().if_(BlockType::Result(ValType::F64));
+        Self::special_distance(code, value);
+        // The first two special doubles are 0.0 and -0.0, whose words differ by the step, a single bit.
+        code.i64_const(FLONUM_SPECIAL_STEP as i64).i64_gt_u().br_if(leave + 1);
+        Self::special_distance(code, value);
+        code.i64_const(i64::from(FLONUM_SPECIAL_STEP.leading_zeros())).i64_shl().f64_reinterpret_i64();
+        code.else_();
+        code.local_get(value).i64_const(!(FLONUM_MASK as i64)).i64_and();
+        code.i64_const(2).local_get(value).i64_const(63).i64_shr_u().i64_sub().i64_or();
+        code.i64_const(i64::from(FLONUM_ROTATE)).i64_rotr().f64_reinterpret_i64();
+        code.end();
+    }
+
+    /// Replaces the `f64` on the Wasm stack by its flonum. Branches to the label `leave` if that does not fit in a word, and for an infinity or a NaN.
+    pub fn pack_flonum(&self, code: &mut InstructionSink<'_>, leave: u32) {
+        let bits = self.result;
+        code.i64_reinterpret_f64().local_tee(bits);
+        // See `return_float`.
+        code.i64_const(60).i64_shr_u().i64_const(0b111).i64_and().i64_const(0b011).i64_sub().i64_const(2).i64_lt_u();
+        code.if_(BlockType::Result(ValType::I64));
+        code.local_get(bits).i64_const(i64::from(FLONUM_ROTATE)).i64_rotl().i64_const(FLONUM_MASK as i64).i64_or().local_tee(bits);
+        code.i64_const(FLONUM_SPECIAL_BASE as i64).i64_sub().i64_const(LAST_SPECIAL).i64_le_u().br_if(leave + 1);
+        code.local_get(bits).else_();
+        code.local_get(bits).i64_const(1).i64_shl().i64_const(0).i64_ne().br_if(leave + 1);
+        code.local_get(bits).i64_const(i64::from(FLONUM_SPECIAL_STEP.leading_zeros())).i64_shr_u();
+        code.i64_const(FLONUM_SPECIAL_BASE as i64).i64_add().end();
     }
 
     /// Pushes the distance of the word in local `value` from the word of 0.0, the first of the special doubles.

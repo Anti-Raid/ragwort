@@ -30,6 +30,7 @@ use crate::compiler::OpenModule;
 use crate::wasm::{Convention, RUNTIME_MODULE, Scratch};
 
 mod builder;
+mod floats;
 mod flow;
 mod function;
 mod known;
