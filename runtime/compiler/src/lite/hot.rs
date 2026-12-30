@@ -65,6 +65,7 @@ impl<'gc> HotForm<'gc> {
         program.check();
         Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
         pipeline.optimize_l5(&mut program);
+        program.unbox(mc, &trees)?;
         program.pack(mc, &trees)?;
         let body = program.functions.len() as u32 - 1;
         let before = open.builder.code_bytes();

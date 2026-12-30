@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use crate::passes::l5::{Block, BlockData, Captured, End, Function, Inst, Keys, Val};
+use crate::passes::l5::{Block, BlockData, Captured, End, Function, Inst, Keys, Rep, UnboxedOp, Val};
 use crate::passes::{CompileError, Prim, SlotOp, ir};
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_common_core::objects::ModuleFields;
@@ -139,6 +139,10 @@ pub(super) struct Emitter<'e, 'a, 'gc> {
     local_of: Vec<u32>,
     /// The region function's parameters.
     params: u32,
+    /// The parameters of the region that are unboxed in it. Each has the local that takes the tagged value.
+    unboxed_params: Vec<(u32, Val)>,
+    /// The first of the locals for the flonums that a jump to another region passes.
+    edge_box_base: u32,
     /// The locals past the values: the program vector, the module vector, and spares.
     program: u32,
     module: u32,
@@ -205,10 +209,21 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         first_cell: u32,
         native: bool,
     ) -> Result<Emitter<'e, 'a, 'gc>, CompileError> {
-        let assigned = Locals::of_region(mc, function, flow, head)?;
-        let program = assigned.count;
+        let mut assigned = Locals::of_region(mc, function, flow, head)?;
+        let edge_box_base = assigned.count;
+        let program = edge_box_base + Self::edge_floats(function, flow, head);
         let scratch_first = program + 6;
-        let locals = vec![(program - assigned.params + 3, ValType::I64), (3, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
+        let f64_base = scratch_first + Scratch::COUNT;
+        let i32_base = f64_base + assigned.f64_count;
+        let first_lazy = i32_base + assigned.i32_count;
+        assigned.finalize(function, f64_base, i32_base);
+        let mut locals = vec![(program - assigned.params + 3, ValType::I64), (3, ValType::I32), Scratch::LOCALS[0], Scratch::LOCALS[1]];
+        if assigned.f64_count > 0 {
+            locals.push((assigned.f64_count, ValType::F64));
+        }
+        if assigned.i32_count > 0 {
+            locals.push((assigned.i32_count, ValType::I32));
+        }
         Ok(Emitter {
             mc,
             convention: Convention { native, ..convention.with_scratch(scratch_first) },
@@ -220,13 +235,15 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             head,
             local_of: assigned.of,
             params: assigned.params,
+            unboxed_params: assigned.unboxed_params,
+            edge_box_base,
             program,
             module: program + 1,
             wide: program + 2,
             index_local: program + 3,
             status: program + 4,
             program_at: program + 5,
-            first_lazy: scratch_first + Scratch::COUNT,
+            first_lazy,
             floats: 0,
             settled: Vec::new(),
             labels: Vec::new(),
@@ -283,7 +300,7 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
     fn kept(&self, values: &[Val], defined: &[Val]) -> Result<Vec<u32>, CompileError> {
         let mut kept = Vec::with_capacity(values.len());
         for value in values {
-            if defined.contains(value) || self.values.constant_of.contains_key(&value.0) {
+            if defined.contains(value) || self.values.constant_of.contains_key(&value.0) || self.function.rep(*value) != Rep::Tagged {
                 continue;
             }
             let local = self.local(*value);
@@ -302,6 +319,21 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         // The body is written first: it tells what the region has to load before it.
         let mut body = wasm_encoder::Function::new([]);
         let mut code = body.instructions();
+        // Before the loop, so that its rounds do not unbox them again.
+        for &(wasm_param, val) in &self.unboxed_params {
+            let dst = self.local(val);
+            match self.function.rep(val) {
+                Rep::Tagged => unreachable!(),
+                Rep::I64 => {
+                    code.local_get(wasm_param).i64_const(1).i64_shr_s().local_set(dst);
+                }
+                Rep::F64 => self.unbox_flonum(&mut code, wasm_param, dst),
+                Rep::Bool => {
+                    self.convention.paths.is_false(&mut code, wasm_param);
+                    code.i32_eqz().local_set(dst);
+                }
+            }
+        }
         let loops = self.flow.loops[self.head as usize];
         if loops {
             code.loop_(BlockType::Empty);
@@ -323,7 +355,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     lazy.push((self.local(*value), float));
                 }
             }
-            self.convention.charge(&mut code, work, resume, &live, &lazy, shared);
+            if self.convention.begin_charge(&mut code, work, &lazy) {
+                self.box_params(&mut code);
+                self.convention.end_charge(&mut code, work, resume, &live, shared);
+            }
         }
         if let Some(list_local) = self.tail_list {
             let positional = entry_params(self.function) - 2;
@@ -464,11 +499,24 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         if self.flow.is_head[target] && to != self.head {
             self.settle(code, arguments);
             self.settle(code, &self.flow.live_in[target]);
-            for argument in arguments {
-                code.local_get(self.local(*argument));
+            // Making a flonum can start a collection, so they are made before anything is on the Wasm stack.
+            let kept = self.keep.len();
+            for value in arguments.iter().chain(&self.flow.live_in[target]) {
+                if function.rep(*value) == Rep::F64 {
+                    let into = self.edge_box_base + (self.keep.len() - kept) as u32;
+                    self.box_flonum(code, self.local(*value), into);
+                    self.keep.push(into);
+                }
             }
-            for value in &self.flow.live_in[target] {
-                code.local_get(self.local(*value));
+            self.keep.truncate(kept);
+            let mut flonum = self.edge_box_base;
+            for value in arguments.iter().chain(&self.flow.live_in[target]) {
+                if function.rep(*value) == Rep::F64 {
+                    code.local_get(flonum);
+                    flonum += 1;
+                } else {
+                    self.push_tagged(code, *value);
+                }
             }
             code.return_call(self.plan.regions[self.index][&to]);
             return;
@@ -966,8 +1014,12 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     if then_node == other_node {
                         self.edge(code, node, then_node);
                     } else {
-                        self.convention.paths.is_false(code, self.local(*test));
-                        code.i32_eqz();
+                        if self.function.rep(*test) == Rep::Bool {
+                            code.local_get(self.local(*test));
+                        } else {
+                            self.convention.paths.is_false(code, self.local(*test));
+                            code.i32_eqz();
+                        }
                         self.branch(code, node, then_node, other_node);
                     }
                 }
@@ -1686,6 +1738,28 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                 let into = self.local(*dst);
                 self.convention.paths.packed_item(code, self.local(*vector), *index);
                 code.local_set(into);
+            }
+            Inst::ConstI64(dst, number) => {
+                code.i64_const(*number).local_set(self.local(*dst));
+            }
+            Inst::ConstF64(dst, number) => {
+                code.f64_const((*number).into()).local_set(self.local(*dst));
+            }
+            Inst::UnboxI64 { dst, src } => {
+                code.local_get(self.local(*src)).i64_const(1).i64_shr_s().local_set(self.local(*dst));
+            }
+            Inst::BoxI64 { dst, src } | Inst::BoxBool { dst, src } => {
+                self.push_tagged(code, *src);
+                code.local_set(self.local(*dst));
+            }
+            Inst::UnboxF64 { dst, src } => self.unbox_flonum(code, self.local(*src), self.local(*dst)),
+            Inst::BoxF64 { dst, src } => self.box_flonum(code, self.local(*src), self.local(*dst)),
+            Inst::Unboxed { dst, op, args } => {
+                self.unboxed(code, *op, args, self.local(*dst));
+            }
+            Inst::TestFlonum { dst, src } => {
+                self.convention.paths.is_word_flonum(code, self.local(*src));
+                code.local_set(self.local(*dst));
             }
             Inst::Caught { .. } => {}
             Inst::Pin { dst, src } => {
@@ -2562,6 +2636,122 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
         code.end();
         self.convention.paths.is_false(code, into);
         code.br_if(0).br(1);
+    }
+
+    /// Computes `op` on unboxed values.
+    fn unboxed(&self, code: &mut InstructionSink<'_>, op: UnboxedOp, args: &[Val], dst: u32) {
+        for arg in args {
+            code.local_get(self.local(*arg));
+        }
+        match op {
+            UnboxedOp::I64Add => code.i64_add(),
+            UnboxedOp::I64Sub => code.i64_sub(),
+            UnboxedOp::I64Mul => code.i64_mul(),
+            UnboxedOp::I64BitAnd => code.i64_and(),
+            UnboxedOp::I64Eq => code.i64_eq(),
+            UnboxedOp::I64Lt => code.i64_lt_s(),
+            UnboxedOp::I64Le => code.i64_le_s(),
+            UnboxedOp::I64Gt => code.i64_gt_s(),
+            UnboxedOp::I64Ge => code.i64_ge_s(),
+            UnboxedOp::F64Add => code.f64_add(),
+            UnboxedOp::F64Sub => code.f64_sub(),
+            UnboxedOp::F64Mul => code.f64_mul(),
+            UnboxedOp::F64Div => code.f64_div(),
+            UnboxedOp::F64Eq => code.f64_eq(),
+            UnboxedOp::F64Lt => code.f64_lt(),
+            UnboxedOp::F64Le => code.f64_le(),
+            UnboxedOp::F64Gt => code.f64_gt(),
+            UnboxedOp::F64Ge => code.f64_ge(),
+            UnboxedOp::BoolNot => code.i32_eqz(),
+            UnboxedOp::I64ToF64 => code.f64_convert_i64_s(),
+        };
+        code.local_set(dst);
+    }
+
+    /// Pushes the tagged value for `value`, which is no unboxed flonum.
+    fn push_tagged(&self, code: &mut InstructionSink<'_>, value: Val) {
+        let local = self.local(value);
+        match self.function.rep(value) {
+            Rep::Tagged | Rep::F64 => _ = code.local_get(local),
+            Rep::I64 => _ = code.local_get(local).i64_const(1).i64_shl(),
+            Rep::Bool => {
+                self.boolean(code, local);
+                code.local_get(local).select();
+            }
+        }
+    }
+
+    /// Puts the flonum for the `f64` in local `float` into local `into`. Few flonums need the runtime, which can start a collection.
+    fn box_flonum(&mut self, code: &mut InstructionSink<'_>, float: u32, into: u32) {
+        let pack = self.helper(Helper::PackFlonum).expect("it takes one value");
+        code.local_get(float).i64_reinterpret_f64().call(pack).local_tee(into);
+        code.i64_const(ragwort_wasm_layout::BROKEN as i64).i64_eq().if_(BlockType::Empty);
+        self.convention.paths.keep(code, &self.keep);
+        self.convention.paths.make_flonum(code, float);
+        self.convention.paths.release(code, &self.keep);
+        code.local_set(into);
+        self.raise_on_error(code, into);
+        code.end();
+    }
+
+    /// Puts the `f64` of the flonum in local `value` into local `into`.
+    fn unbox_flonum(&self, code: &mut InstructionSink<'_>, value: u32, into: u32) {
+        let unpack = self.helper(Helper::UnpackFlonum).expect("it takes one value");
+        self.convention.paths.unbox_flonum(code, value, unpack);
+        code.local_set(into);
+    }
+
+    /// Puts the unboxed parameters of the region back into the locals that took them, for a pause.
+    fn box_params(&mut self, code: &mut InstructionSink<'_>) {
+        let unboxed = self.unboxed_params.clone();
+        let mut tagged: Vec<u32> = (0..self.params).filter(|param| !unboxed.iter().any(|(taken, _)| taken == param)).collect();
+        // Making a flonum can start a collection, which must not see an old value. So the values that take no memory come first.
+        for &(param, value) in &unboxed {
+            if self.function.rep(value) != Rep::F64 {
+                self.push_tagged(code, value);
+                code.local_set(param);
+                tagged.push(param);
+            }
+        }
+        let kept = std::mem::replace(&mut self.keep, tagged);
+        for &(param, value) in &unboxed {
+            if self.function.rep(value) == Rep::F64 {
+                self.box_flonum(code, self.local(value), param);
+                self.keep.push(param);
+            }
+        }
+        self.keep = kept;
+    }
+
+    /// Returns the most flonums that a jump from the region to another one passes unboxed values for.
+    fn edge_floats(function: &Function<'_, '_>, flow: &Flow, head: u32) -> u32 {
+        if !function.has_unboxed() {
+            return 0;
+        }
+        let mut most = 0;
+        for &member in &flow.members[head as usize] {
+            let node = flow.nodes[member as usize];
+            let end = &function.blocks[node.block as usize].end;
+            let mut targets = Vec::new();
+            let mut args: &[Val] = &[];
+            match node.stop {
+                Stop::Cut { next } => targets.push(next),
+                Stop::End => {
+                    targets.extend(end.successors().map(|to| flow.entry_node[to.0 as usize]));
+                    if let End::Jump(_, passed) = end {
+                        args = passed;
+                    }
+                }
+                Stop::Call { .. } => {}
+            }
+            for target in targets {
+                if flow.is_head[target as usize] && target != head {
+                    let values = args.iter().chain(&flow.live_in[target as usize]);
+                    most = most.max(values.filter(|value| function.rep(**value) == Rep::F64).count() as u32);
+                }
+            }
+        }
+        most
     }
 }
 

@@ -137,6 +137,8 @@ Cold or bulky code paths are factored into shared Wasm helper functions emitted 
 | **Table write** | `table-set!` with constant key | `table`, `key`, `value`, `cell_addr` (returns `BROKEN` if runtime fallback needed) |
 | **Table write call** | Table write helper returned `BROKEN` | live values to spill, `table`, `key`, `value`, `cell_addr` |
 | **Flonum op** | Arithmetic/comparison (`+`, `-`, `*`, `/`, `=`, `<`, `>`, `<=`, `>=`) on inline flonums / mixed fixnum+flonum | two operands (returns `BROKEN` for boxed/NaN/Inf/edge cases -> intrinsic) |
+| **Pack flonum** | An unboxed `f64` needs its flonum word | the bits of the double (returns `BROKEN` if the word cannot hold it -> `gc_flonum`) |
+| **Unpack flonum** | An `f64` is read from a special double or a flonum that is an object | the flonum (returns the bits of its double) |
 | **Keyed read / write** | Dynamic-key `table-ref` / `table-has?` / `table-set!` | `table`, `key`, and `default` or `value` (returns `BROKEN` -> intrinsic) |
 | **Type test** | `table-of-type?` | `table`, `type` (returns `BROKEN` -> intrinsic) |
 | **Variant number** | `variant-index` with a constant enum | `table`, `enum` (returns `BROKEN` -> intrinsic) |

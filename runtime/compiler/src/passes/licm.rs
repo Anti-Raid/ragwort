@@ -30,11 +30,11 @@ use crate::passes::merge::Calls;
 const MOST: usize = 16;
 
 /// A loop of a function: its header, its blocks, and the block before it.
-struct Loop {
-    header: usize,
+pub(crate) struct Loop {
+    pub header: usize,
     /// The blocks of the loop, the header first.
-    blocks: Vec<usize>,
-    before: usize,
+    pub blocks: Vec<usize>,
+    pub before: usize,
 }
 
 impl Function<'_, '_> {
@@ -64,7 +64,7 @@ impl Function<'_, '_> {
 
 impl Loop {
     /// Returns the loop whose header is `header`, if the loop has a block before it. A block that `header` dominates jumps back to it.
-    fn find(function: &Function<'_, '_>, flow: &Flow, header: usize) -> Option<Loop> {
+    pub fn find(function: &Function<'_, '_>, flow: &Flow, header: usize) -> Option<Loop> {
         let preds = &flow.preds;
         let mut blocks = vec![header];
         let mut inside = vec![false; function.blocks.len()];

@@ -263,7 +263,7 @@ fn values_end_the_function_in_tail_position_and_are_an_instruction_elsewhere() {
 
 fn function<'a, 'gc>(arena: &'a Trees, values: u32, blocks: Vec<BlockData<'a, 'gc>>) -> Function<'a, 'gc> {
     let blocks = blocks.into_iter().collect_in(arena);
-    Function { id: None, this: Val(0), params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: false, upvalues: 0, blocks, values, guards: arena.vec(), waits: Vec::new() }
+    Function { id: None, this: Val(0), params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: false, upvalues: 0, blocks, values, guards: arena.vec(), waits: Vec::new(), reps: Vec::new() }
 }
 
 fn block<'a, 'gc>(arena: &'a Trees, params: &[u32], insts: Vec<Inst<'a, 'gc>>, end: End<'a, 'gc>) -> BlockData<'a, 'gc> {
@@ -572,5 +572,116 @@ fn a_thunk_that_a_user_wrote_is_integrated_at_each_call() {
     assert_eq!(lowered.matches(" + ").count(), 2, "{lowered}");
     assert_eq!(lowered.matches("call ").count(), 1, "{lowered}");
     assert!(lowered.contains("tail-call"), "{lowered}");
+}
+
+/// Lowers `build` to L5, runs `optimize_l5` + `unbox`, validates `verify()`, and returns the printed IR.
+fn unboxed_l5_of(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> String {
+    let arena = Arena::new(1 << 24, 0);
+    arena.mutate(|mc| {
+        let trees = ragwort_common_alloc::Arena::new();
+        let pipeline = crate::passes::Pipeline { runtime: &crate::compiler::NoRuntime, options: crate::passes::CompilerOptions::DEFAULT };
+        let mut p = pipeline.core_to_l5(mc, &trees, &build(mc), &mut crate::passes::ir::Origins::default()).unwrap();
+        pipeline.optimize_l5(&mut p);
+        p.unbox(mc, &trees).unwrap();
+        p.verify().unwrap_or_else(|e| panic!("{e}\n{p}"));
+        p.to_string()
+    })
+}
+
+#[test]
+fn unbox_promotes_bounded_fixnum_loop() {
+    use ragwort_common_intrinsics::Intrinsic::Lt;
+    let ir = unboxed_l5_of(|_| {
+        // (let loop ((i 0)) (if (< i 1000) (loop (+ i 1)) i))
+        let loop_ = lambda(1, &[1], when(prim(Prim::Intrinsic(Lt), vec![var(1), q(1000)]), app(var(0), vec![add(var(1), q(1))]), var(1)));
+        letrec(vec![(0, loop_)], app(var(0), vec![q(0)]))
+    });
+    assert!(ir.contains("i64.lt"), "{ir}");
+    assert!(ir.contains("i64.add"), "{ir}");
+    assert!(ir.contains("box.i64"), "{ir}");
+    assert!(!ir.contains(" + "), "tagged add should be eliminated:\n{ir}");
+    assert!(!ir.contains(" < "), "tagged lt should be eliminated:\n{ir}");
+}
+
+#[test]
+fn unbox_promotes_float_and_mixed_loop() {
+    use ragwort_common_intrinsics::Intrinsic::Lt;
+    let ir = unboxed_l5_of(|mc| {
+        let zero_f = Core::Quote(Value::flonum(mc, 0.0).unwrap());
+        // (let loop ((i 0) (acc 0.0)) (if (< i 1000) (loop (+ i 1) (+ acc i)) acc))
+        let loop_ = lambda(
+            1,
+            &[1, 2],
+            when(
+                prim(Prim::Intrinsic(Lt), vec![var(1), q(1000)]),
+                app(var(0), vec![add(var(1), q(1)), add(var(2), var(1))]),
+                var(2),
+            ),
+        );
+        letrec(vec![(0, loop_)], app(var(0), vec![q(0), zero_f]))
+    });
+    assert!(ir.contains("i64.lt"), "{ir}");
+    assert!(ir.contains("i64.add"), "{ir}");
+    assert!(ir.contains("f64.convert_i64"), "{ir}");
+    assert!(ir.contains("f64.add"), "{ir}");
+    assert!(ir.contains("box.f64"), "{ir}");
+    assert!(!ir.contains(" + "), "all adds should be unboxed:\n{ir}");
+}
+
+#[test]
+fn unbox_preserves_overflow_when_unbounded() {
+    // (+ MAX_FIXNUM 1) must NOT unbox into wrapping i64.add (it overflows to a bignum).
+    let ir = unboxed_l5_of(|_| add(q(Value::MAX_FIXNUM), q(1)));
+    assert!(!ir.contains("i64.add"), "overflowing add must stay tagged:\n{ir}");
+}
+
+#[test]
+fn unbox_converges_on_long_rotating_loop() {
+    use ragwort_common_intrinsics::Intrinsic::Lt;
+    // Rotate 10 variables around a loop where the 10th starts as a non-number (#f);
+    // fixed-point analysis must converge past 6 sweeps and refuse to unbox `(+ a0 1)`.
+    let ir = unboxed_l5_of(|_| {
+        // vars: 0 = loop, 1 = counter, 10..20 = rotating tuple
+        let params: Vec<u32> = std::iter::once(1).chain(10..20).collect();
+        let next_args: Vec<Core<'_>> = std::iter::once(add(var(1), q(1)))
+            .chain((11..20).map(var))
+            .chain(std::iter::once(var(10)))
+            .collect();
+        let body = when(
+            prim(Prim::Intrinsic(Lt), vec![var(1), q(12)]),
+            app(var(0), next_args),
+            add(var(10), q(1)),
+        );
+        let init_args: Vec<Core<'_>> = std::iter::once(q(0))
+            .chain((0..9).map(|_| q(0)))
+            .chain(std::iter::once(Core::Quote(Value::FALSE)))
+            .collect();
+        letrec(vec![(0, lambda(1, &params, body))], app(var(0), init_args))
+    });
+    assert!(ir.contains(" + "), "rotating non-fixnum must keep final add tagged:\n{ir}");
+}
+
+#[test]
+fn unbox_clears_stale_nested_if_refinement() {
+    use ragwort_common_intrinsics::Intrinsic::Lt;
+    // Loop with an inner `if`: `limit` starts at 10 on entry and widens to `MAX_FIXNUM` on the backedge,
+    // while `i` starts at 0 and becomes `MAX_FIXNUM`. A stale refinement from sweep 0 must NOT survive!
+    let ir = unboxed_l5_of(|_| {
+        // vars: 0 = loop, 1 = i, 2 = limit, 3 = step
+        let inner_add = add(var(1), q(1));
+        let branch_inner = when(slot(0), inner_add, var(1));
+        let body = when(
+            prim(Prim::Intrinsic(Lt), vec![var(3), q(2)]),
+            when(
+                prim(Prim::Intrinsic(Lt), vec![var(1), var(2)]),
+                app(var(0), vec![q(Value::MAX_FIXNUM), q(Value::MAX_FIXNUM), add(var(3), q(1))]),
+                branch_inner,
+            ),
+            var(1),
+        );
+        letrec(vec![(0, lambda(1, &[1, 2, 3], body))], app(var(0), vec![q(0), q(10), q(0)]))
+    });
+    // The final `(+ i 1)` can execute with `i == MAX_FIXNUM` and MUST remain tagged.
+    assert!(ir.contains(" + "), "nested-if add that can overflow must stay tagged:\n{ir}");
 }
 

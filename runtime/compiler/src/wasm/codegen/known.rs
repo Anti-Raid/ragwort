@@ -17,7 +17,7 @@ use crate::front::Request;
 use ragwort_common_types::gc::Mutation;
 use ragwort_wasm_layout::PARAMS_MAX;
 
-use super::flow::{Flow, is_call_inst};
+use super::flow::Flow;
 
 /// The units of compile work that each sweep pays for each instruction.
 const SWEEP_WORK: u64 = 16;
@@ -242,7 +242,7 @@ fn may_be_native(function: &Function<'_, '_>) -> bool {
     }
     function.blocks.iter().all(|block| {
         let insts = block.insts.iter().all(|inst| {
-            !is_call_inst(inst)
+            !inst.is_call()
                 && !matches!(inst, Inst::Caught { .. })
                 && !matches!(inst, Inst::Prim { prim: Prim::Request(request), .. } if *request != Request::Raise)
         });

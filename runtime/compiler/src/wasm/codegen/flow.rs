@@ -8,7 +8,6 @@
 
 use crate::passes::l5::{End, Function, Inst, Val};
 use crate::passes::{CompileError, Prim};
-use crate::front::Request;
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_types::gc::Mutation;
 use ragwort_wasm_layout::RECORD_HEADER_SLOTS;
@@ -89,34 +88,6 @@ impl Node {
         }
         sum
     }
-}
-
-/// Returns whether `inst` performs a non-tail continuation call that splits its block.
-pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
-    matches!(
-        inst,
-        Inst::Call { .. }
-            | Inst::Take { .. }
-            | Inst::Prim {
-                prim: Prim::Host { .. }
-                    | Prim::Request(
-                        Request::Apply
-                            | Request::WithMark
-                            | Request::CallCc
-                            | Request::CallEc
-                            | Request::Receive
-                            | Request::Collect
-                            | Request::Resume
-                            | Request::ResumeList
-                            | Request::ResumeError
-                            | Request::Close
-                            | Request::Reset
-                            | Request::Finally
-                            | Request::Yield
-                    ),
-                ..
-            }
-    )
 }
 
 pub(super) struct Flow {
@@ -255,7 +226,7 @@ impl Flow {
                     }
                     bytes += cost;
                 }
-                if !is_call_inst(inst) || inline(inst) {
+                if !inst.is_call() || inline(inst) {
                     continue;
                 }
                 bytes = 0;
@@ -758,9 +729,9 @@ pub(super) fn has(words: &[u64], value: Val) -> bool {
 /// Appends the values that `inst` reads to `out`. An upvalue read also reads the closure `this`.
 pub(super) fn inst_uses(inst: &Inst<'_, '_>, this: Val, out: &mut Vec<Val>) {
     match inst {
-        Inst::Const(..) => {}
+        Inst::Const(..) | Inst::ConstI64(..) | Inst::ConstF64(..) => {}
         Inst::Upvalue(..) => out.push(this),
-        Inst::Prim { args, .. } => out.extend(args.iter().copied()),
+        Inst::Prim { args, .. } | Inst::Unboxed { args, .. } => out.extend(args.iter().copied()),
         Inst::Call { f, args, .. } | Inst::Take { f, args, .. } => {
             out.push(*f);
             out.extend(args.iter().copied());
@@ -776,7 +747,14 @@ pub(super) fn inst_uses(inst: &Inst<'_, '_>, this: Val, out: &mut Vec<Val>) {
             }
         }
         Inst::Caught { winders, .. } => out.extend(winders.iter().copied()),
-        Inst::Pin { src, .. } | Inst::Item { vector: src, .. } => out.push(*src),
+        Inst::Pin { src, .. }
+        | Inst::Item { vector: src, .. }
+        | Inst::UnboxI64 { src, .. }
+        | Inst::BoxI64 { src, .. }
+        | Inst::UnboxF64 { src, .. }
+        | Inst::BoxF64 { src, .. }
+        | Inst::BoxBool { src, .. }
+        | Inst::TestFlonum { src, .. } => out.push(*src),
         Inst::Store { operands } => out.extend(operands.iter().copied()),
     }
 }

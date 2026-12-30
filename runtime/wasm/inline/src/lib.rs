@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use ragwort_common_core::gc::Value;
 use ragwort_common_core::kind::{Kind, Kinds};
 use ragwort_wasm_layout::{
-    Class, ObjectLayout, ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT,
+    Class, ObjectLayout, ALLOC_CURSOR, ALLOC_END, ALLOC_YOUNG, BOX, BOX_VALUE, BOXED_FLONUM, BROKEN, CARD, CARDS_OFFSET, CHAR_BIT, CONSTANT_SHIFT,
     CONSTANT_TAG, CURSOR_OFFSET_SHIFT, CURSOR_TAG, CURSOR_TEXT_SHIFT, ERR_NOT_FOUND, EXTERN_COUNTED_BITS, EXTERN_STRING, EXTERN_STRING_HASH,
     FALSE, FALSE_IDS, FIXNUM_MASK, FLAT_CHARS_BITS, FLAT_HASH_SHIFT, FLAT_INTERNED, FLAT_STRING, FLAT_STRING_CHARS, FLAT_UNUSED_SHIFT,
     FLONUM_MASK, FLONUM_ROTATE, FLONUM_SPECIALS, FLONUM_SPECIAL_BASE, FLONUM_SPECIAL_STEP, HEADER_BITS_MASK, HEADER_BITS_SHIFT, HINT_ABSENT, HINT_EPOCH_SHIFT,
@@ -155,10 +155,11 @@ pub enum Import {
     HintCells,
     TableGetHinted,
     TableSetHinted,
+    Flonum,
 }
 
 impl Import {
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 22;
     pub const ALL: [Import; Import::COUNT] = [
         Import::HeapBase,
         Import::RecordsBase,
@@ -181,6 +182,7 @@ impl Import {
         Import::HintCells,
         Import::TableGetHinted,
         Import::TableSetHinted,
+        Import::Flonum,
     ];
 
     /// The export's name in the runtime module.
@@ -207,6 +209,7 @@ impl Import {
             Import::HintCells => "gc_hint_cells",
             Import::TableGetHinted => "gc_table_get_hinted",
             Import::TableSetHinted => "gc_table_set_hinted",
+            Import::Flonum => "gc_flonum",
         }
     }
 
@@ -222,6 +225,7 @@ impl Import {
             | Import::HintEpochAddr => &[],
             Import::Car | Import::Cdr | Import::MakeBox | Import::BoxGet => &[ValType::I64],
             Import::StackGrow | Import::HintCells | Import::TableSetHinted => &[ValType::I32],
+            Import::Flonum => &[ValType::F64],
             Import::TableGetHinted => &[ValType::I64, ValType::I64, ValType::I32],
             Import::Cons | Import::BoxSet => &[ValType::I64, ValType::I64],
             Import::MakeWinder => &[ValType::I64, ValType::I64, ValType::I64],
@@ -252,7 +256,8 @@ impl Import {
             | Import::MakeWinder
             | Import::MakeClosure
             | Import::TableGetHinted
-            | Import::TableSetHinted => &[ValType::I64],
+            | Import::TableSetHinted
+            | Import::Flonum => &[ValType::I64],
         }
     }
 
@@ -1559,9 +1564,7 @@ impl FastPaths {
         Self::special_distance(code, value);
         code.i64_const(i64::from(FLONUM_SPECIAL_STEP.leading_zeros())).i64_shl().f64_reinterpret_i64();
         code.else_();
-        code.local_get(value).i64_const(!(FLONUM_MASK as i64)).i64_and();
-        code.i64_const(2).local_get(value).i64_const(63).i64_shr_u().i64_sub().i64_or();
-        code.i64_const(i64::from(FLONUM_ROTATE)).i64_rotr().f64_reinterpret_i64();
+        Self::unrotate(code, value);
         code.end();
     }
 
@@ -1592,6 +1595,65 @@ impl FastPaths {
         code.local_get(word).i64_const(BROKEN as i64).i64_eq().if_(BlockType::Empty);
         code.local_get(float).i64_reinterpret_f64().i64_const(i64::from(FLONUM_ROTATE)).i64_rotl().i64_const(FLONUM_MASK as i64).i64_or();
         code.local_set(word).end();
+    }
+
+    /// Pushes whether the value in local `value` is a flonum whose number is in the word itself, as an `i32`.
+    pub fn is_word_flonum(&self, code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const(FLONUM_MASK as i64).i64_and().i64_const(FLONUM_MASK as i64).i64_eq();
+    }
+
+    /// Pushes the `f64` of the flonum in local `value`. `unpack` is the module's function of [`FastPaths::unpack_function`], for the special doubles
+    /// and the flonums that are objects.
+    pub fn unbox_flonum(&self, code: &mut InstructionSink<'_>, value: u32, unpack: u32) {
+        self.is_word_flonum(code, value);
+        Self::special_distance(code, value);
+        code.i64_const(LAST_SPECIAL).i64_gt_u().i32_and().if_(BlockType::Result(ValType::F64));
+        Self::unrotate(code, value);
+        code.else_().local_get(value).call(unpack).f64_reinterpret_i64().end();
+    }
+
+    /// Returns a function that takes any flonum and returns the bits of its double.
+    pub fn unpack_function(&self) -> Function {
+        let paths = FastPaths { scratch: 1, result: 2, ..*self };
+        let mut function = Function::new([(1, ValType::I32), (1, ValType::I64)]);
+        let mut code = function.instructions();
+        paths.is_word_flonum(&mut code, 0);
+        code.i32_eqz().if_(BlockType::Empty);
+        paths.object_address(&mut code, 0);
+        code.i64_load(paths.memarg(BOXED_FLONUM.field_offset(0))).return_().end();
+        for (number, bits) in (0..).zip(FLONUM_SPECIALS) {
+            Self::special_distance(&mut code, 0);
+            code.i64_const(number * FLONUM_SPECIAL_STEP as i64).i64_eq().if_(BlockType::Empty);
+            code.i64_const(bits as i64).return_().end();
+        }
+        Self::unrotate(&mut code, 0);
+        code.i64_reinterpret_f64().end();
+        function
+    }
+
+    /// Returns a function that takes the bits of a double and returns its flonum, or [`BROKEN`] if its word cannot hold it. An infinity or a NaN gives
+    /// [`BROKEN`] too.
+    pub fn pack_function(&self) -> Function {
+        let paths = FastPaths { scratch: 1, result: 2, ..*self };
+        let mut function = Function::new([(1, ValType::I32), (1, ValType::I64)]);
+        let mut code = function.instructions();
+        code.block(BlockType::Empty).local_get(0).f64_reinterpret_i64();
+        paths.pack_flonum(&mut code, 0);
+        code.return_().end();
+        code.i64_const(BROKEN as i64).end();
+        function
+    }
+
+    /// `gc_flonum`: pushes the flonum for the `f64` in local `float`, which can start a collection, or `ERROR_SENTINEL`.
+    pub fn make_flonum(&self, code: &mut InstructionSink<'_>, float: u32) {
+        code.local_get(float).call(self.function(Import::Flonum));
+    }
+
+    /// Pushes the `f64` whose rotated bits are the word in local `value`.
+    fn unrotate(code: &mut InstructionSink<'_>, value: u32) {
+        code.local_get(value).i64_const(!(FLONUM_MASK as i64)).i64_and();
+        code.i64_const(2).local_get(value).i64_const(63).i64_shr_u().i64_sub().i64_or();
+        code.i64_const(i64::from(FLONUM_ROTATE)).i64_rotr().f64_reinterpret_i64();
     }
 
     /// Pushes the distance of the word in local `value` from the word of 0.0, the first of the special doubles.

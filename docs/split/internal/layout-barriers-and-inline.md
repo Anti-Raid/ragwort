@@ -227,5 +227,6 @@ Beyond `+`, `-`, comparisons, `eq?`, `car`, `cdr`, `not`, and `null?`, compiled 
 - **`quotient`, `remainder`, `modulo`, `floor-quotient`, `arithmetic-shift`** on fixnums with a fixnum result: inline if the second operand is a constant, otherwise through a helper that the module shares. A division by 0 goes to the runtime;
 - **`sqrt`, `floor`, `ceiling`, `truncate`, `round`, `exact`, `inexact`**, and `abs`, `max` and `min` of flonums, via shared flonum helpers. The root of a negative number goes to the runtime;
 - **Flonum arithmetic/comparisons** via shared flonum helpers (handling inline flonums and mixed fixnum+flonum operands);
+- **Arithmetic and comparisons of numbers whose kind the compiler knows** on plain `i64` and `f64` locals, without tags, checks or helpers. Fixnums need a range that rules out an overflow. A small loop on numbers of unknown kind can get a copy for fixnums or flonums: their kinds are tested once, before the loop, and the loop itself stays for all other values;
 - **`vector-ref`, `vector-set!`, `vector-length`** on vectors with in-bounds fixnum indices (`vector-set!` checks mutability and runs the write barrier);
 - **Kind-only type predicates** (`pair?`, `vector?`, `string?`, `symbol?`, `procedure?`, `table?`, `fixnum?`, etc.) with zero memory reads.

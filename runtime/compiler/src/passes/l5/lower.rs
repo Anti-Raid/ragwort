@@ -75,7 +75,7 @@ impl<'a, 'gc> Function<'a, 'gc> {
         let block = BlockData { params: arena.vec(), insts, sites: vec![0], end: End::Return(void), end_site: 0, guard: None };
         let mut blocks = arena.vec();
         blocks.push(block);
-        Function { id: Some(id), this, params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: true, upvalues: 0, blocks, values: 2, guards: arena.vec(), waits: std::vec::Vec::new() }
+        Function { id: Some(id), this, params: arena.vec(), optional: 0, rest: None, more: arena.vec(), takes_none: true, upvalues: 0, blocks, values: 2, guards: arena.vec(), waits: std::vec::Vec::new(), reps: std::vec::Vec::new() }
     }
 }
 
@@ -427,7 +427,7 @@ impl<'a, 't, 'id, 'gc> Builder<'a, 't, 'id, 'gc> {
         });
         let (id, this, params, optional, rest, upvalues) = (self.id, self.this, self.params, self.optional, self.rest, self.upvalues);
         let guards = self.guards.into_iter().collect_in(self.arena);
-        Function { id, this, params, optional, rest, more: self.arena.vec(), takes_none: false, upvalues, blocks: blocks.collect_in(self.arena), values: self.next, guards, waits: std::vec::Vec::new() }
+        Function { id, this, params, optional, rest, more: self.arena.vec(), takes_none: false, upvalues, blocks: blocks.collect_in(self.arena), values: self.next, guards, waits: std::vec::Vec::new(), reps: std::vec::Vec::new() }
     }
 
     /// Drives lowering until the function is complete, or until compilation pauses because the code

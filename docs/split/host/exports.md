@@ -136,7 +136,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_table_type` | `(count: u32, len: u32, mutable: u64, meta: u64) -> u64` | optional | Creates a table type from `count` packed names in `scratch[..len]`: the name of the type, then its keys (max 64). Key `n` can change if bit `n` of `mutable` is set. `meta` is the meta table of its tables, or `#f`. |
 | `gch_string_len` | `(s: u64) -> i32` | optional | Character (Unicode scalar value) count of string `s`. |
 | `gch_string_byte_len` | `(s: u64) -> i32` | optional | UTF-8 byte length of string `s`. |
-| `gch_flonum` | `(val: f64) -> u64` | required | Encodes an `f64` as a Ragwort flonum (inline or boxed). |
+| `gc_flonum` | `(val: f64) -> u64` | required | Encodes an `f64` as a Ragwort flonum (inline or boxed). |
 | `gch_num_from_i64` | `(n: i64) -> u64` | required | Converts a signed 64-bit integer to a fixnum or bignum. |
 | `gch_print` | `(val: u64, mode: u32) -> u64` | required | Formats `val` as a Ragwort string (`print_mode.write` or `print_mode.display`). |
 | `gch_render_error` | `(raised: u64, trace: u64, limit: u32) -> u64` | required | Renders an uncaught raised value and its traceback as a string (capped at `limit` bytes). |

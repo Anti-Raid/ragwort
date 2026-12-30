@@ -633,6 +633,7 @@ impl<'a, 'gc> Draft<'a, 'gc> {
             values: names.next,
             guards,
             waits,
+            reps: std::vec::Vec::new(),
         })
     }
 }

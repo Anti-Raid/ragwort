@@ -267,7 +267,7 @@ exports! {
     MakeBox = "gc_make_box" (I64) -> I64;
     Vector = "gch_vector" (I32) -> I64;
     VectorSet = "gch_vector_set" (I64, I32, I64) -> I32;
-    Flonum = "gch_flonum" (F64) -> I64;
+    Flonum = "gc_flonum" (F64) -> I64;
     NumFromI64 = "gch_num_from_i64" (I64) -> I64;
     MakeExternal = "gch_make_external" (I32, I32) -> I64;
     Charge = "gch_charge" (I64, I32) -> I32;

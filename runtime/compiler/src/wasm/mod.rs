@@ -972,6 +972,14 @@ impl Convention {
     /// `lazy` has the locals of the live flonums whose word may be missing, each with its `f64` local. See [`ragwort_wasm_inline::FastPaths::settle_flonum`].
     /// `shared` is the module's [`Convention::pause_helper`] for this many live values, which writes the record and pauses.
     pub fn charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32], lazy: &[(u32, u32)], shared: Option<u32>) {
+        if self.begin_charge(code, amount, lazy) {
+            self.end_charge(code, amount, resume, live, shared);
+        }
+    }
+
+    /// Begins [`Convention::charge`], up to the code that runs only before a pause. That code can go on until [`Convention::end_charge`] and set the
+    /// locals of the live values. Returns whether the function can pause. If not, the charge is complete.
+    pub fn begin_charge(&self, code: &mut InstructionSink<'_>, amount: u64, lazy: &[(u32, u32)]) -> bool {
         let link = self.scratch.link;
         if self.native {
             code.global_get(self.work);
@@ -979,7 +987,7 @@ impl Convention {
             code.i64_const(amount as i64).i64_sub().i64_const(0);
             code.local_get(link).i64_const(amount as i64).i64_ge_u().select();
             code.i64_store(self.memarg(0, 3));
-            return;
+            return false;
         }
         code.global_get(self.work).i64_load(self.memarg(0, 3)).local_tee(link);
         code.global_get(self.paths.window).i64_load(self.memarg(WINDOW_PAUSE_AT, 3)).i64_const(amount as i64).i64_add();
@@ -988,6 +996,12 @@ impl Convention {
         for &(word, float) in lazy {
             self.paths.settle_flonum(code, word, float);
         }
+        true
+    }
+
+    /// Ends what [`Convention::begin_charge`] began, with a pause that keeps `live`.
+    pub fn end_charge(&self, code: &mut InstructionSink<'_>, amount: u64, resume: u32, live: &[u32], shared: Option<u32>) {
+        let link = self.scratch.link;
         if let Some(shared) = shared {
             for value in live {
                 code.local_get(*value);

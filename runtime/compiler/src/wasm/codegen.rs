@@ -427,6 +427,10 @@ enum Helper {
     RaiseFromNative,
     /// Raises in the body of a guard whose handler reads `.0` values. See [`guarded_raise_function`].
     Raise(usize),
+    /// Returns the flonum for the bits of a double, or `BROKEN` if its word cannot hold it.
+    PackFlonum,
+    /// Returns the bits of the double in any flonum.
+    UnpackFlonum,
 }
 
 impl Helper {
@@ -444,6 +448,7 @@ impl Helper {
             Helper::HostCall => 1,
             Helper::RaiseFromNative => 2,
             Helper::Raise(live) => live,
+            Helper::PackFlonum | Helper::UnpackFlonum => 1,
         }
     }
 
@@ -456,6 +461,7 @@ impl Helper {
             Helper::HostCall => 1,
             Helper::RaiseFromNative => 2,
             Helper::Raise(live) => live + 4,
+            Helper::PackFlonum | Helper::UnpackFlonum => 1,
         }
     }
 
@@ -468,6 +474,8 @@ impl Helper {
             Helper::HostCall => convention.host_call_helper(),
             Helper::Raise(live) => guarded_raise_function(convention, live as u32),
             Helper::RaiseFromNative => native_raise_function(convention),
+            Helper::PackFlonum => convention.paths.pack_function(),
+            Helper::UnpackFlonum => convention.paths.unpack_function(),
         }
     }
 }
@@ -735,6 +743,7 @@ pub fn compile_form<'id, 'gc>(
     };
     Pipeline::admit_bytes(mc, trees.used(), trees.used())?;
     pipeline.optimize_l5(&mut program);
+    program.unbox(mc, &trees)?;
     program.pack(mc, &trees)?;
     let mut cell = None;
     let mut compiled = if let Some(module) = into {
@@ -929,6 +938,15 @@ fn check(function: &l5::Function<'_, '_>) -> Result<(), CompileError> {
         for inst in block.insts.iter() {
             match inst {
                 Inst::Const(..)
+                | Inst::ConstI64(..)
+                | Inst::ConstF64(..)
+                | Inst::UnboxI64 { .. }
+                | Inst::BoxI64 { .. }
+                | Inst::UnboxF64 { .. }
+                | Inst::BoxF64 { .. }
+                | Inst::BoxBool { .. }
+                | Inst::Unboxed { .. }
+                | Inst::TestFlonum { .. }
                 | Inst::Upvalue(..)
                 | Inst::Closures { .. }
                 | Inst::Call { .. }

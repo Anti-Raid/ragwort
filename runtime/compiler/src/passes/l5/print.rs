@@ -159,6 +159,15 @@ impl<'a, 'gc> Function<'a, 'gc> {
                     Inst::Caught { dst, winders: None } => writeln!(formatter, "  {dst} = caught")?,
                     Inst::Pin { dst, src } => writeln!(formatter, "  {dst} = pin {src}")?,
                     Inst::Item { dst, vector, index } => writeln!(formatter, "  {dst} = item {vector} {index}")?,
+                    Inst::ConstI64(dst, n) => writeln!(formatter, "  {dst}:i64 = {n}")?,
+                    Inst::ConstF64(dst, f) => writeln!(formatter, "  {dst}:f64 = {f}")?,
+                    Inst::UnboxI64 { dst, src } => writeln!(formatter, "  {dst}:i64 = unbox.i64 {src}")?,
+                    Inst::BoxI64 { dst, src } => writeln!(formatter, "  {dst} = box.i64 {src}")?,
+                    Inst::UnboxF64 { dst, src } => writeln!(formatter, "  {dst}:f64 = unbox.f64 {src}")?,
+                    Inst::BoxF64 { dst, src } => writeln!(formatter, "  {dst} = box.f64 {src}")?,
+                    Inst::BoxBool { dst, src } => writeln!(formatter, "  {dst} = box.bool {src}")?,
+                    Inst::Unboxed { dst, op, args } => writeln!(formatter, "  {dst} = {}{}", op.name(), Args(args))?,
+                    Inst::TestFlonum { dst, src } => writeln!(formatter, "  {dst}:bool = test.f64 {src}")?,
                     Inst::Store { operands: [home, value] } => writeln!(formatter, "  store {home} {value}")?,
                     Inst::Closures { dsts, codes } => {
                         write!(formatter, "  {} = closures", Vals(dsts))?;

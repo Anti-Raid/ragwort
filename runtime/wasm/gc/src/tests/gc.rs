@@ -117,10 +117,10 @@ fn pairs_vectors_bytevectors_flonums_and_gc_cycle() {
     set_root(2, bv);
 
     // Flonums (inline + boxed special 0.0)
-    let f1 = gch_flonum(3.5);
+    let f1 = gc_flonum(3.5);
     assert_ne!(f1, ERROR_SENTINEL);
     assert_eq!(as_flonum(f1), Some(3.5));
-    let f0 = gch_flonum(0.0);
+    let f0 = gc_flonum(0.0);
     assert_ne!(f0, ERROR_SENTINEL);
     assert_eq!(as_flonum(f0), Some(0.0));
     set_root(3, f0);
@@ -254,10 +254,10 @@ fn boxes_closures_scratch_equality_and_write_barrier() {
     assert_eq!(crate::last_error(), ERR_OUT_OF_BOUNDS as u32);
 
     // eqv? & equal?
-    let f0_a = gch_flonum(0.0);
-    let f0_b = gch_flonum(0.0);
+    let f0_a = gc_flonum(0.0);
+    let f0_b = gc_flonum(0.0);
     assert_eq!(eqv(f0_a, f0_b), 1);
-    assert_eq!(eqv(fix(1), gch_flonum(1.0)), 0);
+    assert_eq!(eqv(fix(1), gc_flonum(1.0)), 0);
     let p1 = gc_cons(fix(1), gc_cons(fix(2), Value::NULL.to_bits()));
     let p2 = gc_cons(fix(1), gc_cons(fix(2), Value::NULL.to_bits()));
     let p3 = gc_cons(fix(1), gc_cons(fix(3), Value::NULL.to_bits()));
@@ -914,14 +914,14 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
         (num_div, 3.0 * scale, 2.0 * scale, 1.5, "num_div"),
     ];
     for (operation, left, right, expected, name) in cases {
-        let (left, right) = (hold(1, gch_flonum(left)), hold(2, gch_flonum(right)));
+        let (left, right) = (hold(1, gc_flonum(left)), hold(2, gc_flonum(right)));
         assert!(boxed(left) && boxed(right), "{name}");
         let_go();
         watch(&[left, right]);
         let made = operation(left, right);
         survived(name);
         churn(made);
-        assert_eq!(num_equal(made, gch_flonum(expected)), 1, "{name}");
+        assert_eq!(num_equal(made, gc_flonum(expected)), 1, "{name}");
     }
     let cases: [(Binary, i64, &str); 4] = [
         (num_quotient, 7, "num_quotient"),
@@ -956,14 +956,14 @@ fn every_allocating_call_keeps_its_arguments_through_a_collection() {
         (num_exact, scale, scale, "num_exact"),
     ];
     for (operation, value, expected, name) in cases {
-        let value = hold(1, gch_flonum(value));
+        let value = hold(1, gc_flonum(value));
         assert!(boxed(value), "{name}");
         let_go();
         watch(&[value]);
         let made = operation(value);
         survived(name);
         churn(made);
-        assert_eq!(num_equal(made, gch_flonum(expected)), 1, "{name}");
+        assert_eq!(num_equal(made, gc_flonum(expected)), 1, "{name}");
     }
     let value = hold(1, gch_num_from_i64(i64::MAX));
     let_go();
@@ -1141,7 +1141,7 @@ fn every_export_clears_the_last_error_word_and_a_failure_sets_it() {
     // A failure, then a call that returns a value.
     assert_eq!(gcc_car(fix(1)), ERROR_SENTINEL);
     assert_eq!(crate::last_error(), ERR_TYPE as u32);
-    gch_flonum(f64::NAN);
+    gc_flonum(f64::NAN);
     assert_eq!(crate::last_error(), OK as u32);
     // A failure, then a call that returns a value.
     assert_eq!(gcc_box_get(pair), ERROR_SENTINEL);

@@ -180,6 +180,153 @@ impl Function<'_, '_> {
                 defs.check(&idom, value, block_index, block.insts.len() + 1)?;
             }
         }
+        self.verify_reps()?;
+        Ok(())
+    }
+
+    /// Checks that `value` has the representation that `place` needs.
+    #[cfg(any(debug_assertions, test))]
+    fn expect_rep(&self, value: Val, expected: Rep, place: &str) -> Result<(), String> {
+        let actual = self.rep(value);
+        if actual != expected {
+            return Err(format!("{place}: {value} has rep {actual:?}, expected {expected:?}"));
+        }
+        Ok(())
+    }
+
+    /// Checks representation consistency across instructions, block jumps, and boundaries.
+    #[cfg(any(debug_assertions, test))]
+    fn verify_reps(&self) -> Result<(), String> {
+        if !self.reps.is_empty() && self.reps.len() != self.values as usize {
+            return Err(format!("reps length {} doesn't match values {}", self.reps.len(), self.values));
+        }
+        for &value in iter::once(&self.this).chain(&self.params).chain(&self.rest) {
+            self.expect_rep(value, Rep::Tagged, "function entry")?;
+        }
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                match inst {
+                    Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Caught { dst, .. } => self.expect_rep(*dst, Rep::Tagged, "tagged def")?,
+                    Inst::ConstI64(dst, _) => self.expect_rep(*dst, Rep::I64, "const.i64")?,
+                    Inst::ConstF64(dst, _) => self.expect_rep(*dst, Rep::F64, "const.f64")?,
+                    Inst::UnboxI64 { dst, src } => {
+                        self.expect_rep(*src, Rep::Tagged, "unbox.i64 src")?;
+                        self.expect_rep(*dst, Rep::I64, "unbox.i64 dst")?;
+                    }
+                    Inst::BoxI64 { dst, src } => {
+                        self.expect_rep(*src, Rep::I64, "box.i64 src")?;
+                        self.expect_rep(*dst, Rep::Tagged, "box.i64 dst")?;
+                    }
+                    Inst::UnboxF64 { dst, src } => {
+                        self.expect_rep(*src, Rep::Tagged, "unbox.f64 src")?;
+                        self.expect_rep(*dst, Rep::F64, "unbox.f64 dst")?;
+                    }
+                    Inst::BoxF64 { dst, src } => {
+                        self.expect_rep(*src, Rep::F64, "box.f64 src")?;
+                        self.expect_rep(*dst, Rep::Tagged, "box.f64 dst")?;
+                    }
+                    Inst::BoxBool { dst, src } => {
+                        self.expect_rep(*src, Rep::Bool, "box.bool src")?;
+                        self.expect_rep(*dst, Rep::Tagged, "box.bool dst")?;
+                    }
+                    Inst::Unboxed { dst, op, args } => {
+                        if args.len() != op.arity() {
+                            return Err(format!("b{block_index}: {} expects {} args, got {}", op.name(), op.arity(), args.len()));
+                        }
+                        for &arg in args {
+                            self.expect_rep(arg, op.arg_rep(), op.name())?;
+                        }
+                        self.expect_rep(*dst, op.dst_rep(), op.name())?;
+                    }
+                    Inst::TestFlonum { dst, src } => {
+                        self.expect_rep(*src, Rep::Tagged, "test.f64 src")?;
+                        self.expect_rep(*dst, Rep::Bool, "test.f64 dst")?;
+                    }
+                    Inst::Prim { dst, args, .. } => {
+                        for &arg in args {
+                            self.expect_rep(arg, Rep::Tagged, "prim arg")?;
+                        }
+                        self.expect_rep(*dst, Rep::Tagged, "prim dst")?;
+                    }
+                    Inst::Call { dst, f, args } => {
+                        self.expect_rep(*f, Rep::Tagged, "call callee")?;
+                        for &arg in args {
+                            self.expect_rep(arg, Rep::Tagged, "call arg")?;
+                        }
+                        self.expect_rep(*dst, Rep::Tagged, "call dst")?;
+                    }
+                    Inst::Take { dsts, f, args } => {
+                        self.expect_rep(*f, Rep::Tagged, "take callee")?;
+                        for &arg in args {
+                            self.expect_rep(arg, Rep::Tagged, "take arg")?;
+                        }
+                        for &dst in dsts {
+                            self.expect_rep(dst, Rep::Tagged, "take dst")?;
+                        }
+                    }
+                    Inst::Closures { dsts, codes } => {
+                        for &dst in dsts {
+                            self.expect_rep(dst, Rep::Tagged, "closure dst")?;
+                        }
+                        for code in codes {
+                            for cap in &code.captures {
+                                if let Captured::Val(v) = cap {
+                                    self.expect_rep(*v, Rep::Tagged, "closure capture")?;
+                                }
+                            }
+                        }
+                    }
+                    Inst::Pin { dst, src } => {
+                        self.expect_rep(*src, Rep::Tagged, "pin src")?;
+                        self.expect_rep(*dst, Rep::Tagged, "pin dst")?;
+                    }
+                    Inst::Store { operands: [home, val] } => {
+                        self.expect_rep(*home, Rep::Tagged, "store home")?;
+                        self.expect_rep(*val, Rep::Tagged, "store val")?;
+                    }
+                    Inst::Item { dst, vector, .. } => {
+                        self.expect_rep(*vector, Rep::Tagged, "item vector")?;
+                        self.expect_rep(*dst, Rep::Tagged, "item dst")?;
+                    }
+                }
+            }
+            match &block.end {
+                End::Jump(to, args) => {
+                    let params = &self.blocks[to.0 as usize].params;
+                    for (&arg, &param) in args.iter().zip(params.iter()) {
+                        let (a, p) = (self.rep(arg), self.rep(param));
+                        if a != p {
+                            return Err(format!("b{block_index} jumps to {to} passing {arg}:{a:?} for {param}:{p:?}"));
+                        }
+                    }
+                }
+                End::Branch { test, .. } => {
+                    let r = self.rep(*test);
+                    if !matches!(r, Rep::Tagged | Rep::Bool) {
+                        return Err(format!("b{block_index} branches on {test}:{r:?}"));
+                    }
+                }
+                End::Switch { index, .. } => self.expect_rep(*index, Rep::Tagged, "switch index")?,
+                End::Return(v) | End::ReturnAll(v) => self.expect_rep(*v, Rep::Tagged, "return")?,
+                End::ReturnValues { args, .. } => {
+                    for &v in args {
+                        self.expect_rep(v, Rep::Tagged, "return_values")?;
+                    }
+                }
+                End::TailCall { f, args } => {
+                    self.expect_rep(*f, Rep::Tagged, "tail_call f")?;
+                    for &v in args {
+                        self.expect_rep(v, Rep::Tagged, "tail_call arg")?;
+                    }
+                }
+                End::TailPrim { args, .. } => {
+                    for &v in args {
+                        self.expect_rep(v, Rep::Tagged, "tail_prim arg")?;
+                    }
+                }
+                End::Guard { .. } => {}
+            }
+        }
         Ok(())
     }
 

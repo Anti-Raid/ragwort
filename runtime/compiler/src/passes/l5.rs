@@ -34,11 +34,14 @@ use crate::passes::ir::{UpvalSource, VarRef};
 use crate::passes::{CompileError, Prim, SlotOp, Var};
 use ragwort_common_intrinsics::Intrinsic;
 
+mod facts;
 mod flow;
+mod loops;
 mod lower;
 mod pack;
 mod print;
 mod ssa;
+mod unbox;
 mod verify;
 
 pub use flow::Flow;
@@ -47,10 +50,112 @@ pub use ssa::{Draft, DraftCall, DraftGuard, Head};
 #[cfg(test)]
 #[path = "tests/l5.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tests/unbox.rs"]
+mod unbox_tests;
 
 /// An SSA value identifier within a function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Val(pub u32);
+
+/// Machine representation of an L5 SSA value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rep {
+    /// Normal 64-bit tagged GC `Value` (Wasm `i64`, GC-traced in stack records).
+    Tagged,
+    /// Unboxed signed 63-bit fixnum (`MIN_FIXNUM..=MAX_FIXNUM`, Wasm `i64`, not GC-traced).
+    /// Boxing back to [`Rep::Tagged`] is a single `i64.shl 1` (zero allocation).
+    I64,
+    /// Unboxed IEEE-754 double (Wasm `f64`, not GC-traced).
+    F64,
+    /// Unboxed boolean `0`/`1` (Wasm `i32`, not GC-traced).
+    Bool,
+}
+
+/// An unboxed machine operation emitted by [`Program::unbox`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnboxedOp {
+    /// Exact 63-bit fixnum addition (guaranteed in fixnum range).
+    I64Add,
+    /// Exact 63-bit fixnum subtraction (guaranteed in fixnum range).
+    I64Sub,
+    /// Exact 63-bit fixnum multiplication (guaranteed in fixnum range).
+    I64Mul,
+    /// Exact 63-bit fixnum bitwise AND.
+    I64BitAnd,
+    /// Exact 63-bit fixnum comparisons producing [`Rep::Bool`].
+    I64Eq,
+    I64Lt,
+    I64Le,
+    I64Gt,
+    I64Ge,
+    /// Unboxed IEEE-754 `f64` arithmetic.
+    F64Add,
+    F64Sub,
+    F64Mul,
+    F64Div,
+    /// Unboxed IEEE-754 `f64` comparisons producing [`Rep::Bool`].
+    F64Eq,
+    F64Lt,
+    F64Le,
+    F64Gt,
+    F64Ge,
+    /// Unboxed boolean negation (`i32.eqz`).
+    BoolNot,
+    /// Exact integer-to-double conversion (`f64.convert_i64_s`, for `|n| <= 2^53`).
+    I64ToF64,
+}
+
+impl UnboxedOp {
+    pub const fn arg_rep(self) -> Rep {
+        match self {
+            Self::I64Add | Self::I64Sub | Self::I64Mul | Self::I64BitAnd | Self::I64Eq | Self::I64Lt | Self::I64Le | Self::I64Gt | Self::I64Ge | Self::I64ToF64 => Rep::I64,
+            Self::F64Add | Self::F64Sub | Self::F64Mul | Self::F64Div | Self::F64Eq | Self::F64Lt | Self::F64Le | Self::F64Gt | Self::F64Ge => Rep::F64,
+            Self::BoolNot => Rep::Bool,
+        }
+    }
+
+    pub const fn dst_rep(self) -> Rep {
+        match self {
+            Self::I64Add | Self::I64Sub | Self::I64Mul | Self::I64BitAnd => Rep::I64,
+            Self::F64Add | Self::F64Sub | Self::F64Mul | Self::F64Div | Self::I64ToF64 => Rep::F64,
+            Self::I64Eq | Self::I64Lt | Self::I64Le | Self::I64Gt | Self::I64Ge | Self::F64Eq | Self::F64Lt | Self::F64Le | Self::F64Gt | Self::F64Ge | Self::BoolNot => Rep::Bool,
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::BoolNot | Self::I64ToF64 => 1,
+            _ => 2,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::I64Add => "i64.add",
+            Self::I64Sub => "i64.sub",
+            Self::I64Mul => "i64.mul",
+            Self::I64BitAnd => "i64.and",
+            Self::I64Eq => "i64.eq",
+            Self::I64Lt => "i64.lt",
+            Self::I64Le => "i64.le",
+            Self::I64Gt => "i64.gt",
+            Self::I64Ge => "i64.ge",
+            Self::F64Add => "f64.add",
+            Self::F64Sub => "f64.sub",
+            Self::F64Mul => "f64.mul",
+            Self::F64Div => "f64.div",
+            Self::F64Eq => "f64.eq",
+            Self::F64Lt => "f64.lt",
+            Self::F64Le => "f64.le",
+            Self::F64Gt => "f64.gt",
+            Self::F64Ge => "f64.ge",
+            Self::BoolNot => "bool.not",
+            Self::I64ToF64 => "f64.convert_i64",
+        }
+    }
+}
 
 /// A basic block identifier, representing an index into [`Function::blocks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -99,6 +204,22 @@ pub struct Function<'a, 'gc> {
     pub guards: Vec<'a, Guard>,
     /// Calls of a function that was made from bytecode. See [`Wait`].
     pub waits: std::vec::Vec<Wait>,
+    /// Representation of each SSA value (`0..values`), or empty if every value is [`Rep::Tagged`].
+    pub reps: std::vec::Vec<Rep>,
+}
+
+impl Function<'_, '_> {
+    /// Returns the representation of `value` (defaults to [`Rep::Tagged`]).
+    #[inline]
+    pub fn rep(&self, value: Val) -> Rep {
+        self.reps.get(value.0 as usize).copied().unwrap_or(Rep::Tagged)
+    }
+
+    /// Returns whether any value in this function has an unboxed representation.
+    #[inline]
+    pub fn has_unboxed(&self) -> bool {
+        self.reps.iter().any(|&rep| rep != Rep::Tagged)
+    }
 }
 
 /// A call of a function that was made from bytecode, and what the registers of the frame hold while it waits for the call.
@@ -158,6 +279,23 @@ pub enum Inst<'a, 'gc> {
     Store { operands: [Val; 2] },
     /// Reads item `index` of `vector`, which the compiler made and no program sees. See [`Program::pack`].
     Item { dst: Val, vector: Val, index: u32 },
+    /// Unboxed constants.
+    ConstI64(Val, i64),
+    ConstF64(Val, f64),
+    /// Unboxes a statically known tagged fixnum into [`Rep::I64`] (`i64.shr_s 1`).
+    UnboxI64 { dst: Val, src: Val },
+    /// Boxes a 63-bit fixnum [`Rep::I64`] into [`Rep::Tagged`] (`i64.shl 1`).
+    BoxI64 { dst: Val, src: Val },
+    /// Unboxes a statically known tagged flonum (inline or boxed) into [`Rep::F64`].
+    UnboxF64 { dst: Val, src: Val },
+    /// Boxes an IEEE-754 [`Rep::F64`] into [`Rep::Tagged`].
+    BoxF64 { dst: Val, src: Val },
+    /// Boxes an unboxed [`Rep::Bool`] (`i32`) into [`Rep::Tagged`] (`#t` / `#f`).
+    BoxBool { dst: Val, src: Val },
+    /// Unboxed machine arithmetic, comparison, or boolean operation.
+    Unboxed { dst: Val, op: UnboxedOp, args: Vec<'a, Val> },
+    /// Tests whether `src` is a flonum whose number is in the word itself, as an unboxed boolean. A huge or tiny flonum, which is an object, gives false.
+    TestFlonum { dst: Val, src: Val },
 }
 
 /// The specification for instantiating a closure: the index of its underlying [`Function`] in the
@@ -212,7 +350,22 @@ pub enum Keys<'a, 'gc> {
 impl Inst<'_, '_> {
     pub fn defs(&self) -> &[Val] {
         match self {
-            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } | Inst::Item { dst, .. } => std::slice::from_ref(dst),
+            Inst::Const(dst, _)
+            | Inst::ConstI64(dst, _)
+            | Inst::ConstF64(dst, _)
+            | Inst::Upvalue(dst, _)
+            | Inst::Prim { dst, .. }
+            | Inst::Call { dst, .. }
+            | Inst::Caught { dst, .. }
+            | Inst::Pin { dst, .. }
+            | Inst::Item { dst, .. }
+            | Inst::UnboxI64 { dst, .. }
+            | Inst::BoxI64 { dst, .. }
+            | Inst::UnboxF64 { dst, .. }
+            | Inst::BoxF64 { dst, .. }
+            | Inst::BoxBool { dst, .. }
+            | Inst::Unboxed { dst, .. }
+            | Inst::TestFlonum { dst, .. } => std::slice::from_ref(dst),
             Inst::Closures { dsts, .. } | Inst::Take { dsts, .. } => dsts,
             Inst::Store { .. } => &[],
         }
@@ -220,7 +373,22 @@ impl Inst<'_, '_> {
 
     pub fn defs_mut(&mut self) -> &mut [Val] {
         match self {
-            Inst::Const(dst, _) | Inst::Upvalue(dst, _) | Inst::Prim { dst, .. } | Inst::Call { dst, .. } | Inst::Caught { dst, .. } | Inst::Pin { dst, .. } | Inst::Item { dst, .. } => std::slice::from_mut(dst),
+            Inst::Const(dst, _)
+            | Inst::ConstI64(dst, _)
+            | Inst::ConstF64(dst, _)
+            | Inst::Upvalue(dst, _)
+            | Inst::Prim { dst, .. }
+            | Inst::Call { dst, .. }
+            | Inst::Caught { dst, .. }
+            | Inst::Pin { dst, .. }
+            | Inst::Item { dst, .. }
+            | Inst::UnboxI64 { dst, .. }
+            | Inst::BoxI64 { dst, .. }
+            | Inst::UnboxF64 { dst, .. }
+            | Inst::BoxF64 { dst, .. }
+            | Inst::BoxBool { dst, .. }
+            | Inst::Unboxed { dst, .. }
+            | Inst::TestFlonum { dst, .. } => std::slice::from_mut(dst),
             Inst::Closures { dsts, .. } | Inst::Take { dsts, .. } => dsts,
             Inst::Store { .. } => &mut [],
         }
@@ -235,11 +403,18 @@ impl Inst<'_, '_> {
 
     pub fn each_use(&self, mut visit: impl FnMut(Val)) {
         match self {
-            Inst::Const(..) | Inst::Upvalue(..) => {}
+            Inst::Const(..) | Inst::ConstI64(..) | Inst::ConstF64(..) | Inst::Upvalue(..) => {}
             Inst::Caught { winders, .. } => winders.iter().for_each(|&value| visit(value)),
-            Inst::Pin { src, .. } | Inst::Item { vector: src, .. } => visit(*src),
+            Inst::Pin { src, .. }
+            | Inst::Item { vector: src, .. }
+            | Inst::UnboxI64 { src, .. }
+            | Inst::BoxI64 { src, .. }
+            | Inst::UnboxF64 { src, .. }
+            | Inst::BoxF64 { src, .. }
+            | Inst::BoxBool { src, .. }
+            | Inst::TestFlonum { src, .. } => visit(*src),
             Inst::Store { operands } => operands.iter().for_each(|&value| visit(value)),
-            Inst::Prim { args, .. } => args.iter().for_each(|&value| visit(value)),
+            Inst::Prim { args, .. } | Inst::Unboxed { args, .. } => args.iter().for_each(|&value| visit(value)),
             Inst::Call { f: callee, args, .. } | Inst::Take { f: callee, args, .. } => iter::once(callee).chain(args).for_each(|&value| visit(value)),
             Inst::Closures { codes, .. } => {
                 for captured in codes.iter().flat_map(|code| &code.captures) {
@@ -254,11 +429,18 @@ impl Inst<'_, '_> {
     /// Invokes `visit` with a mutable reference to each SSA value read (used) by this instruction.
     pub fn each_use_mut(&mut self, mut visit: impl FnMut(&mut Val)) {
         match self {
-            Inst::Const(..) | Inst::Upvalue(..) => {}
+            Inst::Const(..) | Inst::ConstI64(..) | Inst::ConstF64(..) | Inst::Upvalue(..) => {}
             Inst::Caught { winders, .. } => winders.iter_mut().for_each(visit),
-            Inst::Pin { src, .. } | Inst::Item { vector: src, .. } => visit(src),
+            Inst::Pin { src, .. }
+            | Inst::Item { vector: src, .. }
+            | Inst::UnboxI64 { src, .. }
+            | Inst::BoxI64 { src, .. }
+            | Inst::UnboxF64 { src, .. }
+            | Inst::BoxF64 { src, .. }
+            | Inst::BoxBool { src, .. }
+            | Inst::TestFlonum { src, .. } => visit(src),
             Inst::Store { operands } => operands.iter_mut().for_each(visit),
-            Inst::Prim { args, .. } => args.iter_mut().for_each(visit),
+            Inst::Prim { args, .. } | Inst::Unboxed { args, .. } => args.iter_mut().for_each(visit),
             Inst::Call { f: callee, args, .. } | Inst::Take { f: callee, args, .. } => iter::once(callee).chain(args).for_each(visit),
             Inst::Closures { codes, .. } => {
                 for captured in codes.iter_mut().flat_map(|code| &mut code.captures) {

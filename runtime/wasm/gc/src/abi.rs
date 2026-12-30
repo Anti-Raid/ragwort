@@ -238,7 +238,7 @@ exports! {
 
 exports! {
     NUMBERS;
-    fn gch_flonum(val: f64) -> value = crate::nums::flonum;
+    fn gc_flonum(val: f64) -> value = crate::nums::flonum;
     fn gch_num_from_i64(n: i64) -> value = crate::nums::num_from_i64;
 }
 

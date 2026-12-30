@@ -40,33 +40,33 @@ impl<'a, 'gc> Program<'a, 'gc> {
 
 /// A set of values, one bit for each.
 #[derive(Clone)]
-struct Set(std::vec::Vec<u64>);
+pub(super) struct Set(std::vec::Vec<u64>);
 
 impl Set {
-    fn new(values: usize) -> Self {
+    pub fn new(values: usize) -> Self {
         Set(vec![0; values.div_ceil(64)])
     }
 
-    fn has(&self, value: Val) -> bool {
+    pub fn has(&self, value: Val) -> bool {
         self.0[value.0 as usize / 64] & (1 << (value.0 % 64)) != 0
     }
 
     /// Adds `value`, and returns whether it was missing.
-    fn add(&mut self, value: Val) -> bool {
+    pub fn add(&mut self, value: Val) -> bool {
         let missing = !self.has(value);
         self.0[value.0 as usize / 64] |= 1 << (value.0 % 64);
         missing
     }
 
     /// Takes `value` out, and returns whether it was there.
-    fn remove(&mut self, value: Val) -> bool {
+    pub fn remove(&mut self, value: Val) -> bool {
         let there = self.has(value);
         self.0[value.0 as usize / 64] &= !(1 << (value.0 % 64));
         there
     }
 
     /// Adds the values of `other`, and returns whether one was missing.
-    fn join(&mut self, other: &Set) -> bool {
+    pub fn join(&mut self, other: &Set) -> bool {
         let mut grew = false;
         for (word, &more) in self.0.iter_mut().zip(&other.0) {
             grew |= more & !*word != 0;
@@ -76,7 +76,7 @@ impl Set {
     }
 
     /// Returns the values in order.
-    fn values(&self) -> std::vec::Vec<Val> {
+    pub fn values(&self) -> std::vec::Vec<Val> {
         let mut values = std::vec::Vec::new();
         for (index, &word) in self.0.iter().enumerate() {
             let mut bits = word;
@@ -117,7 +117,7 @@ struct Packer<'f, 'a, 'gc> {
     into: std::vec::Vec<Set>,
     /// The number of values before this pass. Later ones are vectors and what is read from them.
     values: usize,
-    /// Whether a value has to stay as it is, by value: a home that instructions write to, and the `dynamic-wind` state of a guard.
+    /// Whether a value has to stay as it is, by value: a home that instructions write to, the `dynamic-wind` state of a guard, and an unboxed value.
     fixed: std::vec::Vec<bool>,
     /// The vector that a value was moved into and its position there, by value.
     packed: std::vec::Vec<Option<(Val, u32)>>,
@@ -149,6 +149,10 @@ impl<'f, 'a, 'gc> Packer<'f, 'a, 'gc> {
         }
         let mut fixed = vec![false; values];
         fixed[function.this.0 as usize] = true;
+        // A vector holds tagged values only.
+        for (fixed, &rep) in fixed.iter_mut().zip(&function.reps) {
+            *fixed |= rep != Rep::Tagged;
+        }
         for inst in function.blocks.iter().flat_map(|block| block.insts.iter()) {
             match inst {
                 Inst::Caught { winders: Some(value), .. } | Inst::Pin { dst: value, .. } | Inst::Store { operands: [value, _] } => fixed[value.0 as usize] = true,
@@ -383,6 +387,9 @@ impl<'f, 'a, 'gc> Packer<'f, 'a, 'gc> {
     fn value(&mut self) -> Val {
         let value = Val(self.function.values);
         self.function.values += 1;
+        if !self.function.reps.is_empty() {
+            self.function.reps.push(Rep::Tagged);
+        }
         self.fixed.push(false);
         self.packed.push(None);
         self.needed.push(0);

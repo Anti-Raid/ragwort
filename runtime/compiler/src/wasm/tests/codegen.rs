@@ -688,6 +688,7 @@ fn both_with<'gc>(mc: &Mutation<'gc>, build: &Core<'gc>, options: CompilerOption
     let pipeline = Pipeline { runtime: &NoRuntime, options };
     let compiled = pipeline.core_to_l5(mc, &trees, build, &mut ir::Origins::default()).and_then(|mut program| {
         pipeline.optimize_l5(&mut program);
+        program.unbox(mc, &trees)?;
         compile(mc, &program)
     });
     (Value::VOID, compiled)
@@ -2398,4 +2399,295 @@ fn a_local_table_that_only_reads_and_writes_use_is_not_made() {
         let compiled = compiled.expect("it compiles");
         assert_eq!(intrinsics_of(&compiled.bytes), (vec!["gci_gcd".to_string()], vec!["gci_gcd".to_string()]));
     });
+}
+
+/// Compiles and runs the expression from `build`. Returns its value and the number of pauses.
+fn seen_and_pauses(build: impl for<'gc> FnOnce(&Mutation<'gc>) -> Core<'gc>) -> (Seen, u32) {
+    Arena::new(1 << 26, 0).mutate(|mc| {
+        let (_, compiled) = both(mc, &build(mc));
+        let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
+        let (result, pauses) = loaded.run_root();
+        (loaded.seen(result), pauses)
+    })
+}
+
+#[test]
+fn unboxed_fixnum_and_float_loops_pause_and_preserve_edge_cases() {
+    // 1. Bounded fixnum loop pausing across slices with unboxed I64 counter + Bool comparison.
+    let (seen, pauses) = seen_and_pauses(|_| {
+        let span = SyntaxSpan::default();
+        Core::Loop(
+            Var(1),
+            vec![(Var(2), q(0))],
+            Box::new(when(
+                prim(Intrinsic::Lt, vec![var(2), q(50_000)]),
+                Core::Continue(Var(1), vec![prim(Intrinsic::Add, vec![var(2), q(1)])], span),
+                Core::Break(Var(1), Box::new(var(2)), span),
+            )),
+        )
+    });
+    assert_eq!(seen, Seen::Fixnum(50_000));
+    assert!(pauses > 0, "bounded fixnum loop should pause");
+
+    // 2. Fixnum overflow near MAX_FIXNUM must NOT falsely unbox; it must produce a bignum (`(res - MAX_FIXNUM) == 3`).
+    let (seen, _) = seen_and_pauses(|_| {
+        let span = SyntaxSpan::default();
+        Core::Loop(
+            Var(1),
+            vec![(Var(2), q(Value::MAX_FIXNUM - 2)), (Var(3), q(0))],
+            Box::new(when(
+                prim(Intrinsic::Lt, vec![var(3), q(5)]),
+                Core::Continue(Var(1), vec![prim(Intrinsic::Add, vec![var(2), q(1)]), prim(Intrinsic::Add, vec![var(3), q(1)])], span),
+                Core::Break(Var(1), Box::new(prim(Intrinsic::Sub, vec![var(2), q(Value::MAX_FIXNUM)])), span),
+            )),
+        )
+    });
+    assert_eq!(seen, Seen::Fixnum(3));
+
+    // 3. Mixed I64 counter + F64 accumulator loop (sum 0..10_000 = 49_995_000.0) pausing across slices.
+    let (seen, pauses) = seen_and_pauses(|mc| {
+        let span = SyntaxSpan::default();
+        let zero_f = Core::Quote(Value::flonum(mc, 0.0).unwrap());
+        Core::Loop(
+            Var(1),
+            vec![(Var(2), q(0)), (Var(3), zero_f)],
+            Box::new(when(
+                prim(Intrinsic::Lt, vec![var(2), q(10_000)]),
+                Core::Continue(
+                    Var(1),
+                    vec![prim(Intrinsic::Add, vec![var(2), q(1)]), prim(Intrinsic::Add, vec![var(3), var(2)])],
+                    span,
+                ),
+                Core::Break(Var(1), Box::new(var(3)), span),
+            )),
+        )
+    });
+    assert_eq!(seen, Seen::Flonum(49_995_000.0));
+    assert!(pauses > 0, "mixed float loop should pause");
+
+    // 4. TWO out-of-inline-range F64 loop accumulators (`1e300` and `1e-300`) with frequent pauses + moving GC,
+    //    exercising both cross-region `edge()` pre-boxing and the boxing before a pause!
+    let (seen, pauses) = seen_and_pauses(|mc| {
+        let span = SyntaxSpan::default();
+        // Multiply `1e75` by a runtime `1` so cp0 doesn't constant-fold `1e300` into a boxed constant.
+        let runtime_one = prim(Intrinsic::VectorLength, vec![prim(Intrinsic::MakeVector, vec![q(1), q(0)])]);
+        let base = prim(Intrinsic::Mul, vec![Core::Quote(Value::flonum(mc, 1e75).unwrap()), runtime_one]);
+        let one_f = Core::Quote(Value::flonum(mc, 1.0).unwrap());
+        let sq = prim(Intrinsic::Mul, vec![var(11), var(11)]);
+        let big = prim(Intrinsic::Mul, vec![var(12), var(12)]);
+        let tiny = prim(Intrinsic::Div, vec![one_f.clone(), var(10)]);
+        let_(
+            vec![(11, base)],
+            let_(
+                vec![(12, sq)],
+                let_(
+                    vec![(10, big)],
+                    Core::Loop(
+                        Var(1),
+                        vec![(Var(2), q(0)), (Var(3), var(10)), (Var(4), tiny)],
+                        Box::new(when(
+                            prim(Intrinsic::Lt, vec![var(2), q(15_000)]),
+                            Core::Continue(
+                                Var(1),
+                                vec![
+                                    prim(Intrinsic::Add, vec![var(2), q(1)]),
+                                    prim(Intrinsic::Mul, vec![var(3), one_f.clone()]),
+                                    prim(Intrinsic::Mul, vec![var(4), one_f.clone()]),
+                                ],
+                                span,
+                            ),
+                            Core::Break(Var(1), Box::new(prim(Intrinsic::Mul, vec![var(3), var(4)])), span),
+                        )),
+                    ),
+                ),
+            ),
+        )
+    });
+    assert_eq!(seen, Seen::Flonum(1.0));
+    assert!(pauses > 0, "out-of-range dual-f64 loop should pause");
+
+    // 5. Negative zero, infinities, and NaN through unboxed F64 ops.
+    let (seen, _) = seen_and_pauses(|mc| {
+        let neg_zero = Core::Quote(Value::flonum(mc, -0.0).unwrap());
+        let one_f = Core::Quote(Value::flonum(mc, 1.0).unwrap());
+        let zero_f = Core::Quote(Value::flonum(mc, 0.0).unwrap());
+        // (/ 1.0 (-0.0 + -0.0)) => -inf.0
+        let neg_inf = prim(Intrinsic::Div, vec![one_f, prim(Intrinsic::Add, vec![neg_zero.clone(), neg_zero])]);
+        // (0.0 / 0.0) => NaN, (= nan nan) => #f
+        let nan = prim(Intrinsic::Div, vec![zero_f.clone(), zero_f]);
+        let nan_eq = prim(Intrinsic::NumEq, vec![nan.clone(), nan]);
+        prim(Intrinsic::Cons, vec![neg_inf, nan_eq])
+    });
+    assert_eq!(seen, Seen::Pair(Box::new(Seen::Flonum(f64::NEG_INFINITY)), Box::new(Seen::Boolean(false))));
+
+    // 6. Regression (Problem 1): rotating 10 loop variables where the 10th is a symbol must converge and raise `wrong-type`.
+    let (seen, _) = seen_and_pauses(|mc| {
+        let span = SyntaxSpan::default();
+        let mut init = vec![(Var(1), q(0))];
+        for i in 0..9u32 {
+            init.push((Var(10 + i), q(0)));
+        }
+        init.push((Var(19), Core::Quote(symbol(mc, "boom"))));
+        let mut next = vec![prim(Intrinsic::Add, vec![var(1), q(1)])];
+        for i in 1..10u32 {
+            next.push(var(10 + i));
+        }
+        next.push(var(10));
+        Core::Loop(
+            Var(0),
+            init,
+            Box::new(when(
+                prim(Intrinsic::Lt, vec![var(1), q(9)]),
+                Core::Continue(Var(0), next, span),
+                Core::Break(Var(0), Box::new(prim(Intrinsic::Add, vec![var(10), q(1)])), span),
+            )),
+        )
+    });
+    assert_eq!(seen, Seen::Raised("wrong-type"));
+
+    // 7. Regression (Problem 2): nested `if` inside a loop whose bound widens to MAX_FIXNUM must NOT keep a stale range.
+    let (seen, _) = seen_and_pauses(|_| {
+        let span = SyntaxSpan::default();
+        Core::Loop(
+            Var(0),
+            vec![(Var(1), q(0)), (Var(2), q(10)), (Var(3), q(0))],
+            Box::new(when(
+                prim(Intrinsic::Lt, vec![var(3), q(2)]),
+                when(
+                    prim(Intrinsic::Lt, vec![var(1), var(2)]),
+                    Core::Continue(Var(0), vec![q(Value::MAX_FIXNUM), q(Value::MAX_FIXNUM), prim(Intrinsic::Add, vec![var(3), q(1)])], span),
+                    Core::Break(
+                        Var(0),
+                        Box::new(when(
+                            prim(Intrinsic::NumEq, vec![var(3), q(1)]),
+                            prim(Intrinsic::Sub, vec![prim(Intrinsic::Add, vec![var(1), q(1)]), q(Value::MAX_FIXNUM)]),
+                            q(-1),
+                        )),
+                        span,
+                    ),
+                ),
+                Core::Break(Var(0), Box::new(q(-2)), span),
+            )),
+        )
+    });
+    assert_eq!(seen, Seen::Fixnum(1));
+
+    // 8. Regression (Problem 3): a large function (>32 KiB estimated cost so `Flow::cut` splits it into multiple Wasm regions)
+    //    with unboxed `I64` and `F64` values live across the cut must compile, validate, load, and return the exact sum.
+    let (seen, _) = Arena::new(1 << 26, 0).mutate(|mc| {
+        let runtime_one = prim(Intrinsic::VectorLength, vec![prim(Intrinsic::MakeVector, vec![q(1), q(0)])]);
+        let mut fresh = 10u32..;
+        let mut cur_i = [0u32; 15];
+        let mut cur_f = [0u32; 15];
+        let mut init = Vec::new();
+        for i in 0..15 {
+            cur_i[i] = fresh.next().unwrap();
+            cur_f[i] = fresh.next().unwrap();
+            init.push((cur_i[i], prim(Intrinsic::BitwiseAnd, vec![var(5), q(7)])));
+            init.push((cur_f[i], prim(Intrinsic::Add, vec![Core::Quote(Value::flonum(mc, i as f64).unwrap()), var(5)])));
+        }
+        let mut steps = Vec::new();
+        for step in 0..220usize {
+            let slot_i = step % 15;
+            let dst = fresh.next().unwrap();
+            let rhs = if step % 2 == 0 {
+                let prev = cur_i[slot_i];
+                cur_i[slot_i] = dst;
+                prim(Intrinsic::BitwiseAnd, vec![prim(Intrinsic::Add, vec![var(prev), q(1)]), q(1023)])
+            } else {
+                let prev = cur_f[slot_i];
+                cur_f[slot_i] = dst;
+                prim(Intrinsic::Add, vec![var(prev), Core::Quote(Value::flonum(mc, 0.5).unwrap())])
+            };
+            steps.push((dst, rhs));
+        }
+        let mut body = Core::Quote(Value::flonum(mc, 0.0).unwrap());
+        for i in 0..15 {
+            body = prim(Intrinsic::Add, vec![body, var(cur_f[i])]);
+            body = prim(Intrinsic::Add, vec![body, var(cur_i[i])]);
+        }
+        for (dst, rhs) in steps.into_iter().rev() {
+            body = let_(vec![(dst, rhs)], body);
+        }
+        let core = let_(vec![(5, runtime_one)], let_(init, body));
+        let (_, compiled) = both(mc, &core);
+        let compiled = compiled.expect("large unboxed function compiles across cuts");
+        // Verify Flow::cut actually split the function into multiple region functions!
+        let mut funcs = 0usize;
+        for payload in wasmparser::Parser::new(0).parse_all(&compiled.bytes) {
+            if let Ok(wasmparser::Payload::CodeSectionEntry(_)) = payload {
+                funcs += 1;
+            }
+        }
+        assert!(funcs >= 6, "expected multiple cut regions, got {funcs} code entries");
+        let mut loaded = Loaded::new(mc, &compiled, SLICE);
+        let (result, pauses) = loaded.run_root();
+        (loaded.seen(result), pauses)
+    });
+    // 15 fixnums starting at 1 + 110 increments = 125; 15 flonums starting at 1.0..=15.0 (sum 120.0) + 110 * 0.5 (55.0) = 175.0 -> total 300.0.
+    assert_eq!(seen, Seen::Flonum(300.0));
+}
+
+/// A loop on numbers that the compiler does not know:
+/// `(let it ((i 0) (x 1.0)) (if (= i count) x (it (+ i 1) (+ (* x 0.5) factor))))`.
+struct HalvingLoop {
+    /// The square of a number whose word holds it.
+    factor: f64,
+    count: usize,
+    /// Whether the count is a flonum.
+    inexact: bool,
+}
+
+impl HalvingLoop {
+    /// Returns an expression for `value` that the compiler cannot see through.
+    fn hidden<'gc>(value: Core<'gc>) -> Core<'gc> {
+        prim(Intrinsic::VectorRef, vec![prim(Intrinsic::MakeVector, vec![q(1), value]), q(0)])
+    }
+
+    fn core<'gc>(&self, mc: &Mutation<'gc>) -> Core<'gc> {
+        let span = SyntaxSpan::default();
+        let mut count = q(self.count as i64);
+        if self.inexact {
+            count = Core::Quote(Value::flonum(mc, self.count as f64).unwrap());
+        }
+        let root = Self::hidden(Core::Quote(Value::flonum(mc, self.factor.sqrt()).unwrap()));
+        let half = Core::Quote(Value::flonum(mc, 0.5).unwrap());
+        let next = prim(Intrinsic::Add, vec![prim(Intrinsic::Mul, vec![var(3), half]), var(10)]);
+        let body = when(
+            prim(Intrinsic::NumEq, vec![var(2), var(11)]),
+            Core::Break(Var(1), Box::new(var(3)), span),
+            Core::Continue(Var(1), vec![prim(Intrinsic::Add, vec![var(2), q(1)]), next], span),
+        );
+        let start = vec![(Var(2), q(0)), (Var(3), Core::Quote(Value::flonum(mc, 1.0).unwrap()))];
+        let numbers = vec![(10, prim(Intrinsic::Mul, vec![var(12), var(12)])), (11, Self::hidden(count))];
+        let_(vec![(12, root)], let_(numbers, Core::Loop(Var(1), start, Box::new(body))))
+    }
+
+    /// Runs the loop and checks its result, and whether it pauses.
+    fn check(&self, pauses_expected: bool) {
+        let mut expected = 1.0;
+        for _ in 0..self.count {
+            expected = expected * 0.5 + self.factor;
+        }
+        Arena::new(1 << 26, 0).mutate(|mc| {
+            let (_, compiled) = both(mc, &self.core(mc));
+            let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
+            let (result, pauses) = loaded.run_root();
+            assert_eq!(pauses > 0, pauses_expected, "{} rounds with {}", self.count, self.factor);
+            assert_eq!(loaded.seen(result), Seen::Flonum(expected), "{} rounds with {}", self.count, self.factor);
+        });
+    }
+}
+
+#[test]
+fn copies_of_loops_keep_their_unboxed_numbers_through_pauses() {
+    HalvingLoop { factor: 0.25, count: 0, inexact: false }.check(false);
+    HalvingLoop { factor: 0.25, count: 5, inexact: false }.check(false);
+    HalvingLoop { factor: 0.5625, count: 40_000, inexact: false }.check(true);
+    // The words of these flonums cannot hold their numbers. In the first loop only `x` grows that large. In the second one the factor is too large as well,
+    // so the loop runs as it was.
+    HalvingLoop { factor: 2f64.powi(254), count: 40_000, inexact: false }.check(true);
+    HalvingLoop { factor: 2f64.powi(400), count: 40_000, inexact: false }.check(true);
+    // The test for the end is `=`, so a flonum can be the count.
+    HalvingLoop { factor: 0.25, count: 6, inexact: true }.check(false);
 }

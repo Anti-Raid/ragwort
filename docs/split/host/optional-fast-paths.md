@@ -95,7 +95,7 @@ Most `f64` values fit directly inside a 64-bit `Value` without allocating a `box
 - **Encoding** an `f64` with raw bits `d`:
   - If `d` matches a special double `flonum.special.<n>`: result is `base + n * step`.
   - Else if `((d >> (64 - r)) & 3) == 2 - ((d >> (63 - r)) & 1)`: let `w = rotl(d, r) | flonum_mask`. If `(w - base) > last`, `w` is the inline flonum!
-  - In all other cases (out-of-range exponents or collision with special slots): call `gch_flonum(f)`.
+  - In all other cases (out-of-range exponents or collision with special slots): call `gc_flonum(f)`.
 
 ---
 
