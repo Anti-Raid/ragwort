@@ -174,6 +174,9 @@ fn scheme_calls_intrinsics_with_rg_intr() {
     assert_eq!(module_in(&mut arena, "marks", &["(rg/intr mark-value 'missing 7)"]), Ok(Ok("7".into())));
     let unknown = module_in(&mut arena, "plain", &["(rg/intr frob 1 2)"]);
     assert!(matches!(&unknown, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::UnknownIntrinsic), "{unknown:?}");
+    // Only the compiler makes this one.
+    let hidden = module_in(&mut arena, "hidden", &["(rg/intr co/resume-list (rg/intr make-coroutine (lambda () 1)))"]);
+    assert!(matches!(&hidden, Err(Error::Expand(e)) if e.kind == crate::ExpandErrorKind::UnknownIntrinsic), "{hidden:?}");
 }
 
 #[test]

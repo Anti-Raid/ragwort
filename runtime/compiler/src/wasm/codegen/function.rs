@@ -1018,6 +1018,10 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
 
     /// Emits a `Request` (either in tail position or after `call_stop` pushed the continuation record).
     fn request_call(&self, code: &mut InstructionSink<'_>, request: Request, args: &[Val], spread: bool, tail: bool) -> Result<(), CompileError> {
+        if tail && request.makes_list() {
+            let resume = self.plan.collect_tail_resume.ok_or(CompileError::InvalidIrFound("missing tail collect continuation shim"))?;
+            self.convention.push_record(code, Record::call(resume), &[]);
+        }
         match request {
             Request::Apply => self.apply_call(code, args),
             Request::Raise => {
@@ -1085,13 +1089,9 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());
                 };
-                if tail {
-                    let resume = self.plan.collect_tail_resume.ok_or(CompileError::InvalidIrFound("missing tail collect continuation shim"))?;
-                    self.convention.push_record(code, Record::call(resume), &[]);
-                }
                 self.tail_call(code, producer, prod_args);
             }
-            Request::Resume => {
+            Request::Resume | Request::ResumeList => {
                 let Some((&co, passed)) = args.split_first() else {
                     self.raise_fault(code, Fault::Arity);
                     return Ok(());

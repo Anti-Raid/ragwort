@@ -585,8 +585,28 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
         }
     }
 
+    /// Returns what makes a list of the results of `made`.
+    fn listed(&self, made: Made<'a>) -> Result<Made<'a>, CompileError> {
+        match made {
+            Made::Call { callee, args } => {
+                let args = std::iter::once(callee).chain(args).collect_in(self.form.arena);
+                Ok(self.request(Request::Collect, args))
+            }
+            Made::Prim { prim: Prim::Request(Request::Resume), args, spread } => Ok(Made::Prim { prim: Prim::Request(Request::ResumeList), args, spread }),
+            Made::Prim { .. } => Err(CompileError::InvalidIrFound("a list of other open values")),
+        }
+    }
+
     /// Returns the open registers from `first` on, and whether the last one is a list whose items are open values too.
     fn open_row(&mut self, first: u32) -> Result<(ArenaVec<'a, Val>, bool), CompileError> {
+        if let Some(Open::Results(..)) = self.open {
+            let Some(Open::Results(made, at)) = self.open.take() else { return Err(CompileError::InvalidIrFound("no open values")) };
+            let made = self.listed(made)?;
+            let list = self.fresh();
+            self.make(made, list);
+            let args = self.row(first..at).into_iter().chain([list]).collect_in(self.form.arena);
+            return Ok((args, true));
+        }
         if let Some(Open::List(at)) = self.open {
             self.open = None;
             return Ok((self.row(first..at + 1), true));
@@ -614,7 +634,12 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
                 let args = [callee, producer].into_iter().chain(args).collect_in(self.form.arena);
                 Ok(self.request(Request::Receive, args))
             }
-            _ => Err(CompileError::InvalidIrFound("a call without its open values")),
+            Some(open @ Open::Results(..)) => {
+                self.open = Some(open);
+                let (args, _) = self.open_row(base + ARGS - 1)?;
+                Ok(self.request(Request::Apply, args))
+            }
+            None => Err(CompileError::InvalidIrFound("a call without its open values")),
         }
     }
 
@@ -668,7 +693,9 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
 
     /// Ends the block with a return of the open values from register `base` on.
     fn return_open(&mut self, base: u32) -> Result<(), CompileError> {
-        if let Some(Open::Results(..)) = self.open {
+        if let Some(Open::Results(_, first)) = self.open
+            && first == base
+        {
             let Some(Open::Results(made, _)) = self.open.take() else { return Ok(()) };
             let guarded = self.draft.blocks[self.block.0 as usize].guard.is_some();
             if !guarded && matches!(made, Made::Prim { .. }) {
@@ -883,11 +910,10 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
             Op::Spread { at } => self.open = Some(Open::List(self.first(at))),
             Op::Open { end } => self.open = Some(Open::Until(u32::from(end))),
             Op::List { base } => {
-                let Some(Open::Results(Made::Call { callee, args }, _)) = self.open.take() else {
+                let Some(Open::Results(made, _)) = self.open.take() else {
                     return Err(CompileError::InvalidIrFound("a list of other open values"));
                 };
-                let args = std::iter::once(callee).chain(args).collect_in(self.form.arena);
-                let made = self.request(Request::Collect, args);
+                let made = self.listed(made)?;
                 self.make(made, self.near(base));
             }
             Op::Expect { base } => {

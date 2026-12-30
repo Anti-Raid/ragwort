@@ -11,6 +11,7 @@ use crate::passes::{CompileError, Prim};
 use crate::front::Request;
 use ragwort_common_core::equal::PER_FUEL;
 use ragwort_common_types::gc::Mutation;
+use ragwort_wasm_layout::RECORD_HEADER_SLOTS;
 
 use super::MAX_REGION_PARAMS;
 
@@ -52,9 +53,12 @@ pub(super) enum Resume {
     Single { pass_all: bool },
     /// Continuation of a call whose results the function returns, however many they are.
     ReturnAll,
+    /// Continuation of a request that [makes a list](Request::makes_list) whose items the function returns after `leading` values of its
+    /// own. No list is made: the values move down in the stack.
+    PassOn { leading: usize },
     /// Continuation of `Inst::Take`, expecting `count` return values.
     Take { count: usize },
-    /// Continuation of non-tail `Request::Collect`, turning returned values into a list via `gcc_values_list`.
+    /// Continuation of a non-tail request that [makes a list](Request::makes_list), turning returned values into a list via `gcc_values_list`.
     Collect,
     /// Entry node of a guard handler (starts with `Inst::Caught`), entered via a guard catch shim.
     Caught,
@@ -103,6 +107,7 @@ pub(super) fn is_call_inst(inst: &Inst<'_, '_>) -> bool {
                             | Request::Receive
                             | Request::Collect
                             | Request::Resume
+                            | Request::ResumeList
                             | Request::ResumeError
                             | Request::Close
                             | Request::Reset
@@ -258,7 +263,17 @@ impl Flow {
                 nodes.push(Node { block: block_id, start, end: index, stop: Stop::Call { inst: index, next }, resume });
                 edges += 1;
                 resume = match inst {
-                    Inst::Prim { prim: Prim::Request(Request::Collect), .. } => Resume::Collect,
+                    Inst::Prim { dst, prim: Prim::Request(request), .. } if request.makes_list() => match &block.end {
+                        // The values take the slots of the call's record, whose header has room for the leading ones.
+                        End::ReturnValues { args, spread: true }
+                            if index + 1 == block.insts.len()
+                                && args.len() <= RECORD_HEADER_SLOTS as usize
+                                && args.iter().position(|value| value == dst) == Some(args.len() - 1) =>
+                        {
+                            Resume::PassOn { leading: args.len() - 1 }
+                        }
+                        _ => Resume::Collect,
+                    },
                     Inst::Call { dst, .. } | Inst::Prim { dst, .. } => {
                         if index + 1 == block.insts.len() && matches!(block.end, End::ReturnAll(value) if value == *dst) {
                             Resume::ReturnAll

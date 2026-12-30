@@ -8,6 +8,9 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
     /// directly), or in `(f a ...)` (rewriting to `(receive consumer f a ...)`). Leading `Let`/`Seq`
     /// wrappers float outside.
     pub(super) fn receive(&mut self, args: Vec<Id<'d>>) -> Id<'d> {
+        if let Some(made) = self.collect(&args) {
+            return made;
+        }
         let prim = Prim::Request(Request::Receive);
         let direct = match *args.as_slice() {
             [consumer, producer] if self.reads_alike(consumer) => self.lambda(producer).and_then(|fun| {
@@ -68,6 +71,73 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             _ => unreachable!("the end of the body was checked"),
         };
         self.rewrap(wraps, made)
+    }
+
+    /// Simplifies a `receive` whose consumer is a lambda that takes all values as one list, and whose producer is a lambda that ends in a call or a resume.
+    /// The consumer's body runs in place, and no closure is made for either:
+    ///
+    /// ```text
+    /// (let ((xs (collect f a ...))) body)
+    /// ```
+    ///
+    /// Returns `None` for any other consumer or producer.
+    fn collect(&mut self, args: &[Id<'d>]) -> Option<Id<'d>> {
+        let &[consumer, producer] = args else { return None };
+        let taking = self.lambda(consumer)?;
+        let making = self.lambda(producer)?;
+        let &[taking] = &self.out[self.out[taking].clauses] else { return None };
+        let list = taking.rest?;
+        let making = self.out[self.out[making].clauses][self.out.chosen(making, 0)?];
+        if !self.out[taking.params].is_empty() || !self.out[making.params].is_empty() || making.rest.is_some() {
+            return None;
+        }
+        let mut wraps = Vec::new();
+        let end = self.peel(making.body, &mut wraps);
+        let made = match self.out[end] {
+            Node::App(function, passed) => {
+                let mut all = vec![function];
+                all.extend_from_slice(&self.out[passed]);
+                self.make(Prim::Request(Request::Collect), all)
+            }
+            Node::Intrinsic(Prim::Request(Request::Resume), passed) => self.out.add(Node::Intrinsic(Prim::Request(Request::ResumeList), passed)),
+            Node::ApplyIntrinsic(Prim::Request(Request::Resume), passed) => self.out.add(Node::ApplyIntrinsic(Prim::Request(Request::ResumeList), passed)),
+            _ => return None,
+        };
+        self.taken(consumer);
+        self.taken(producer);
+        let made = match self.passed_on(list, made, taking.body) {
+            Some(passing) => passing,
+            None => {
+                let binds = self.out.list([Bind::Val(list, made)]);
+                self.out.add(Node::Let(binds, taking.body))
+            }
+        };
+        Some(self.rewrap(wraps, made))
+    }
+
+    /// Returns `body` with `made` in place of `list`, if it only passes the items of `list` on, after constants and variables that nothing assigns. Without the
+    /// variable, the back ends see that nothing needs the list itself. A lambda among the operands could read `list`, so it is not accepted.
+    fn passed_on(&mut self, list: Var, made: Id<'d>, body: Id<'d>) -> Option<Id<'d>> {
+        let (Node::ApplyIntrinsic(prim, operands) | Node::Intrinsic(prim @ Prim::Request(Request::Apply), operands)) = self.out[body] else { return None };
+        let mut operands = self.out[operands].to_vec();
+        let last = operands.pop()?;
+        if !matches!(self.out[last], Node::Ref(var) if var == list) {
+            return None;
+        }
+        for &operand in &operands {
+            match self.out[operand] {
+                Node::Quote(_) => {}
+                Node::Ref(var) if var != list && !self.assigned.contains(&var) => {}
+                _ => return None,
+            }
+        }
+        operands.push(made);
+        let operands = self.out.list(operands);
+        let node = match self.out[body] {
+            Node::ApplyIntrinsic(..) => Node::ApplyIntrinsic(prim, operands),
+            _ => Node::Intrinsic(prim, operands),
+        };
+        Some(self.out.add(node))
     }
 
     /// Matches the `receive` that the front end builds: `(let ((t (take-values n thunk))) (let ((a (taken t 0)) ...) body))`, where

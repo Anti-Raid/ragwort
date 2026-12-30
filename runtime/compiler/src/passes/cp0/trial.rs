@@ -355,7 +355,12 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         if self.call_loops && inline.has_loop() {
             return None;
         }
-        let fixed = inline.clause(count)?.params.len as usize;
+        let clause = inline.clause(count)?;
+        // A guard cannot be opened into the code that takes its values, so only a lambda operand or a rest list gains from the integration.
+        if clause.rest.is_none() && matches!(inline.nodes[clause.body as usize], Stored::Guard(..)) && !self.src[args].iter().any(|&arg| matches!(self.src[arg], Node::Lambda(_))) {
+            return None;
+        }
+        let fixed = clause.params.len as usize;
         // Each element of a rest list is a `cons`.
         if count.saturating_sub(fixed) > MAX_REST_INLINE {
             return None;

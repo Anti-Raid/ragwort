@@ -51,6 +51,9 @@ pub enum Request {
     /// of its suspended `co/yield`. Returns the yielded or returned values; if the coroutine fails,
     /// reraises the unhandled condition at the call site.
     #[name("co/resume")] Resume,
+    /// `(co/resume-list co arg ...)`: resumes `co` as [`Request::Resume`] does, and returns the values as one list. Only the
+    /// compiler makes it.
+    #[name("co/resume-list")] ResumeList,
     /// `(co/yield v ...)`: suspends the active coroutine and returns values `v ...` from the enclosing
     /// `co/resume`. If invoked in the root task, raises an error. When resumed, returns the arguments passed to
     /// `co/resume`.
@@ -97,7 +100,7 @@ impl Request {
             Request::WithMark => AtLeast(3),
             Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => Exactly(2),
             Request::CallCc | Request::CallEc | Request::Raise | Request::Close => Exactly(1),
-            Request::Resume | Request::Collect => AtLeast(1),
+            Request::Resume | Request::ResumeList | Request::Collect => AtLeast(1),
             Request::Yield => AtLeast(0),
             Request::DebugInfo => Range { min: 2, max: 3 },
             Request::DebugTraceback => Range { min: 0, max: 3 },
@@ -117,11 +120,17 @@ impl Request {
         self.expected_arity().takes(args)
     }
 
+    /// Returns whether the request returns all values of what it runs as one list.
+    #[inline]
+    pub fn makes_list(self) -> bool {
+        matches!(self, Request::Collect | Request::ResumeList)
+    }
+
     /// Returns whether `rg/intr/apply` can name the request. Only requests whose procedures take a rest list need a spread form.
     /// The others are spread with `apply` of their procedure, so backends need no spread path for them.
     #[inline]
     pub fn spreads(self) -> bool {
-        matches!(self, Request::Resume | Request::Yield)
+        matches!(self, Request::Resume | Request::ResumeList | Request::Yield)
     }
 
     /// Returns the number of leading operands the request reads itself. The operands after them are passed on to a procedure or returned.
@@ -135,6 +144,7 @@ impl Request {
             | Request::CallEc
             | Request::Raise
             | Request::Resume
+            | Request::ResumeList
             | Request::Close => 1,
             Request::Receive | Request::Take | Request::ResumeError | Request::Reset | Request::Finally | Request::RaiseAgain => 2,
             Request::WithMark => 3,

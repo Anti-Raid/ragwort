@@ -582,8 +582,8 @@ fn intrinsic<'a, 'gc: 'a, H: Host<'a, 'gc>>(this: &mut H, stx: Stx, name: Stx, a
     // A compiler-only intrinsic is unknown to every source. A form that needs one builds its call itself.
     let hidden = match prim {
         Prim::Intrinsic(found) => found.is_compiler_only(),
-        // Only the compiler makes these. See `Request::Take` and `Request::RaiseAgain`.
-        Prim::Request(found) => matches!(found, ragwort_compiler::front::Request::Take | ragwort_compiler::front::Request::RaiseAgain),
+        // Only the compiler makes these. See `Request::Take`, `Request::ResumeList` and `Request::RaiseAgain`.
+        Prim::Request(found) => matches!(found, ragwort_compiler::front::Request::Take | ragwort_compiler::front::Request::ResumeList | ragwort_compiler::front::Request::RaiseAgain),
         Prim::Machine(found) => found == ragwort_compiler::front::MachineOp::CaughtTrace,
         _ => false,
     };

@@ -999,7 +999,7 @@ fn check_prim(prim: &Prim, spread: bool, tail: bool) -> Result<(), CompileError>
                 Ok(())
             }
         }
-        Prim::Request(Request::Resume | Request::Yield) => Ok(()),
+        Prim::Request(Request::Resume | Request::ResumeList | Request::Yield) => Ok(()),
         Prim::Request(
             Request::Apply
             | Request::Raise
@@ -1243,6 +1243,32 @@ fn resume_function(convention: Convention, plan: &Plan, function: &l5::Function<
             convention.return_value(&mut code, 1);
             code.end();
             collected(convention, plan, flow, index, node, &mut code, 2 + Scratch::COUNT);
+            code.end();
+            wasm
+        }
+        Resume::PassOn { leading } => {
+            let convention = convention.with_scratch(2);
+            let first = 2 + Scratch::COUNT;
+            let mut locals = Scratch::LOCALS.to_vec();
+            locals.push((leading as u32 + 1, ValType::I64));
+            let mut wasm = Function::new(locals);
+            let mut code = wasm.instructions();
+            let l5::End::ReturnValues { args, .. } = &function.blocks[flow.nodes[node as usize].block as usize].end else {
+                unreachable!("such a node ends in a return of values")
+            };
+            // Without the work to move the values, the block's end gets them as a list, which is paid for as any other list is.
+            code.block(BlockType::Empty);
+            convention.pay_for_values(&mut code, 1, 0);
+            let mut own = Vec::with_capacity(leading);
+            for (local, value) in (first..).zip(&args[..leading]) {
+                let slot = flow.live_in[node as usize].iter().position(|live| live == value).expect("a value that the end reads is live");
+                convention.record_value(&mut code, 0, RECORD_HEADER_SLOTS + slot as u32);
+                code.local_set(local);
+                own.push(local);
+            }
+            convention.pass_on(&mut code, 0, &own, 1);
+            code.end();
+            collected(convention, plan, flow, index, node, &mut code, first + leading as u32);
             code.end();
             wasm
         }

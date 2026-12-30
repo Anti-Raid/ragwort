@@ -808,6 +808,37 @@ impl Convention {
         code.end();
     }
 
+    /// Returns the values of the `i64` locals `own` and then what was returned as `value`, for a resume function. All of them go in place
+    /// of the record at offset `record`, which has room for `own` and one more value in its header.
+    pub fn pass_on(&self, code: &mut InstructionSink<'_>, record: u32, own: &[u32], value: u32) {
+        let Scratch { address: to, record: from, paths: end, .. } = self.scratch;
+        let window = self.paths.window;
+        self.window_u32(code, WINDOW_BASE);
+        code.local_get(record).i32_add().local_set(to);
+        for (position, &local) in own.iter().enumerate() {
+            code.local_get(to).local_get(local).i64_store(self.memarg(position as u32 * SLOT, 3));
+        }
+        code.local_get(to).i32_const((own.len() as u32 * SLOT) as i32).i32_add().local_set(to);
+        self.is_values(code, value);
+        code.if_(BlockType::Empty);
+        self.first_value(code);
+        code.local_set(from);
+        self.window_u32(code, WINDOW_SP);
+        code.local_set(end);
+        self.move_slots(code);
+        code.global_get(window);
+        self.value_count(code);
+        code.i64_const(own.len() as i64).i64_add().i64_store(self.memarg(WINDOW_COUNT, 3));
+        code.else_();
+        code.local_get(to).local_get(value).i64_store(self.memarg(0, 3));
+        code.local_get(to).i32_const(SLOT as i32).i32_add().local_set(to);
+        code.global_get(window).i64_const(own.len() as i64 + 1).i64_store(self.memarg(WINDOW_COUNT, 3));
+        code.end();
+        code.global_get(window).local_get(to).i32_store(self.memarg(WINDOW_SP, 2));
+        code.i64_const(Value::VALUES.to_bits() as i64).local_set(value);
+        self.return_value(code, value);
+    }
+
     /// Moves the values that go with a returned `VALUES` down over the `kept` slots that were below them. The caller has lowered
     /// `sp` by `kept` slots already, so it is where the moved values end.
     pub fn close_gap(&self, code: &mut InstructionSink<'_>, kept: u32) {

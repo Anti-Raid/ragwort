@@ -144,21 +144,10 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             }
             Request::Apply => {
                 let first = Self::row(dest, free);
-                self.push_call_row(args, first);
-                self.todo.push(Task::Spread { at: first + HEAD - 2 + args.len() as u32 });
+                self.push_spread(args, first + HEAD - 1)?;
                 self.push_top_call(first, dest)
             }
-            Request::Collect => {
-                let first = Self::row(dest, free);
-                let base = self.register(first)?;
-                self.register(first + HEAD - 1)?;
-                self.push_call_row(args, first);
-                let op = self.push_open(first, args.len() - 1, WANT_ALL)?;
-                self.todo.push(Task::Op(op));
-                self.todo.push(Task::Op(Op::List { base }));
-                self.todo.push(Task::Finish { from: first, dest });
-                Ok(())
-            }
+            Request::Collect | Request::ResumeList => self.list(request, args, false, dest, free),
             Request::Receive => {
                 // The values of the producer land where the arguments of the consumer go.
                 let first = Self::row(dest, free);
@@ -284,6 +273,58 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         self.push_result(first, dest)
     }
 
+    /// Emits a request that makes a list.
+    fn list(&mut self, request: Request, args: &[Id<'id>], spread: bool, dest: Dest, free: u32) -> Result<(), CompileError> {
+        let first = Self::row(dest, free);
+        let base = self.register(first)?;
+        self.push_unlisted(request, args, spread, first)?;
+        self.todo.push(Task::Op(Op::List { base }));
+        self.todo.push(Task::Finish { from: first, dest });
+        Ok(())
+    }
+
+    /// Pushes what a request that makes a list does, but leaves the values as open values from register `first` up.
+    fn push_unlisted(&mut self, request: Request, args: &[Id<'id>], spread: bool, first: u32) -> Result<(), CompileError> {
+        let base = self.register(first)?;
+        self.register(first + HEAD - 1)?;
+        if spread {
+            self.push_spread(args, first + HEAD - 1)?;
+        } else {
+            self.push_call_row(args, first);
+        }
+        let op = if request == Request::Collect {
+            self.push_open(first, args.len() - 1, WANT_ALL)?
+        } else if spread {
+            Op::ResumeTop { base, want: WANT_ALL }
+        } else {
+            match self.counted(args.len() - 1, first + HEAD) {
+                Some(count) => Op::Resume { base, count, want: WANT_ALL },
+                None => Op::ResumeTop { base, want: WANT_ALL },
+            }
+        };
+        self.todo.push(Task::Op(op));
+        Ok(())
+    }
+
+    /// Pushes the tasks that make `args` open values from register `first` up. The last one is a list whose items they are. If it is only
+    /// made here, from the values of a call or a resume, there is no list: the values stay where they are.
+    fn push_spread(&mut self, args: &[Id<'id>], first: u32) -> Result<(), CompileError> {
+        let l4 = self.form.l4;
+        let Some((&last, before)) = args.split_last() else { return Err(CompileError::InvalidIrFound("a spread of nothing")) };
+        let at = first + before.len() as u32;
+        self.push_row(before, first);
+        let (request, made, spread) = match l4[last] {
+            Node::Intrinsic(Prim::Request(request), made) if request.makes_list() => (request, made, false),
+            Node::ApplyIntrinsic(Prim::Request(request), made) if request.makes_list() => (request, made, true),
+            _ => {
+                self.todo.push(Task::Expr { id: last, dest: Dest::Fresh(at), free: at + 1 });
+                self.todo.push(Task::Spread { at });
+                return Ok(());
+            }
+        };
+        self.push_unlisted(request, &l4[made], spread, at)
+    }
+
     /// Emits a call of `prim` whose last argument is a list of more arguments.
     pub(super) fn spread(&mut self, prim: Prim, args: Span<'id, Id<'id>>, dest: Dest, free: u32) -> Result<(), CompileError> {
         let args = &self.form.l4[args];
@@ -291,15 +332,14 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             Prim::Request(Request::Resume) => {
                 let (first, base, want) = self.switch_row(dest, free)?;
                 // Without other arguments, the coroutine is the first item of the list.
-                self.push_call_row(args, first);
-                self.todo.push(Task::Spread { at: first + HEAD - 2 + args.len() as u32 });
+                self.push_spread(args, first + HEAD - 1)?;
                 self.todo.push(Task::Op(Op::ResumeTop { base, want }));
                 return self.push_switch_result(first, dest);
             }
+            Prim::Request(request) if request.makes_list() => return self.list(request, args, true, dest, free),
             Prim::Request(Request::Yield) | Prim::Host { .. } => {
                 let (first, base, want) = self.switch_row(dest, free)?;
-                self.push_row(args, first + HEAD);
-                self.todo.push(Task::Spread { at: first + HEAD - 1 + args.len() as u32 });
+                self.push_spread(args, first + HEAD)?;
                 if let Prim::Host { index, .. } = prim {
                     self.todo.push(Task::Op(Op::HostCallTop { base, want: Self::host_want(dest, want) }));
                     self.todo.push(Task::Op(Op::Number { number: index }));
@@ -312,8 +352,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         }
         let first = Self::row(dest, free);
         let base = self.register(first)?;
-        self.push_row(args, first);
-        self.todo.push(Task::Spread { at: first + args.len() as u32 - 1 });
+        self.push_spread(args, first)?;
         match prim {
             Prim::Intrinsic(intrinsic) => {
                 self.todo.push(Task::Op(Op::IntrinsicTop { base, number: intrinsic.to_u16() }));

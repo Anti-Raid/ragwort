@@ -56,6 +56,78 @@ pub(super) fn on_both(text: &str) -> String {
     lite
 }
 
+/// The results of a call or a resume are passed on after other values, with no list in between. Their number is known only at run time.
+#[test]
+fn results_are_passed_on_after_other_values() {
+    let written = on_both(
+        r#"
+        (define count-up #f)
+        (set! count-up (lambda (n) (let loop ((n n) (items '())) (if (= n 0) (apply values items) (loop (- n 1) (cons n items))))))
+        (define after-two #f)
+        (set! after-two (lambda (a b n) (rg/intr/apply values (car a) (cdr b) (rg/intr collect count-up n))))
+        (define in-guard #f)
+        (set! in-guard (lambda (a n) (guard (e (#t (values 'caught e a))) (rg/intr/apply values a a (rg/intr collect count-up n)))))
+        (define to-call #f)
+        (set! to-call (lambda (f a n) (rg/intr apply f a (rg/intr collect count-up n))))
+        (define to-call-later #f)
+        (set! to-call-later (lambda (f a n) (cons a (rg/intr apply f a (rg/intr collect count-up n)))))
+        (define resumed #f)
+        (set! resumed (lambda (n . more) (rg/intr/apply co/resume (make-coroutine (lambda all all)) n (rg/intr collect count-up n))))
+        (define yielded #f)
+        (set! yielded (lambda (n) (co/resume (make-coroutine (lambda () (rg/intr/apply co/yield 'first (rg/intr collect count-up n)))))))
+        (define nested #f)
+        (set! nested (lambda (n) (rg/intr/apply values 'outer (rg/intr collect (lambda () (rg/intr/apply values 'inner (rg/intr collect count-up n)))))))
+        (define seen '())
+        (define show (lambda (thunk) (call-with-values thunk (lambda all (set! seen (cons (if (< (length all) 8) all (list (length all) (car all) (cadr all) (caddr all) (list-ref all (- (length all) 1)))) seen))))))
+        (for-each
+          (lambda (n)
+            (show (lambda () (after-two '(x . y) '(z . w) n)))
+            (show (lambda () (in-guard 'a n)))
+            (show (lambda () (to-call list 'b n)))
+            (show (lambda () (to-call-later list 'c n)))
+            (show (lambda () (resumed n)))
+            (show (lambda () (yielded n)))
+            (show (lambda () (nested n))))
+          '(0 1 2 3 40 700))
+        (show (lambda () (in-guard 'raises 'x)))
+        (reverse seen)
+        "#,
+    );
+    for part in [
+        "(x w 1 2 3) (a a 1 2 3)",
+        "(702 x w 1 700)",
+        "(702 a a 1 700)",
+        "(701 first 1 2 700)",
+        "(702 outer inner 1 700)",
+    ] {
+        assert!(written.contains(part), "{part} in {written}");
+    }
+    assert!(written.starts_with("((x w) (a a) ((b)) ((c c)) ((0)) (first) (outer inner)"), "{written}");
+    assert!(written.contains("(caught "), "{written}");
+}
+
+/// `co/try-resume` returns any number of values, takes any number of arguments, and catches what the coroutine raises.
+#[test]
+fn a_caught_resume_passes_on_any_number_of_values() {
+    let written = on_both(
+        r#"
+        (define try (lambda (co . args) (call-with-values (lambda () (apply co/try-resume co args)) list)))
+        (define echo (make-coroutine (lambda args (let loop ((args args)) (loop (call-with-values (lambda () (apply co/yield args)) list))))))
+        (define fails (make-coroutine (lambda (x) (co/yield x x) (raise 'boom))))
+        (define ends (make-coroutine (lambda () (values 1 2 3))))
+        (list
+          (try echo) (try echo 1) (try echo 1 2) (try echo 1 2 3 4 5)
+          (call-with-values (lambda () (co/try-resume echo)) list)
+          (call-with-values (lambda () (co/try-resume echo 'a)) list)
+          (call-with-values (lambda () (co/try-resume echo 'a 'b 'c)) list)
+          (length (apply try echo (vector->list (make-vector 500 0))))
+          (try fails 7) (try fails) (car (try fails))
+          (try ends) (car (try ends)))
+        "#,
+    );
+    assert_eq!(written, "((#t) (#t 1) (#t 1 2) (#t 1 2 3 4 5) (#t) (#t a) (#t a b c) 501 (#t 7 7) (#f boom) #f (#t 1 2 3) #f)");
+}
+
 /// The operands are variables that the program assigns, so the optimizer cannot decide a comparison.
 #[test]
 fn a_comparison_takes_the_branch_that_the_full_tier_takes() {
@@ -2405,4 +2477,55 @@ fn a_test_decides_the_same_as_a_branch_and_as_a_value() {
     for part in ["yes", "no", "(out 0)", "(3 5)", "(inner (5 x))", "(x 5)"] {
         assert!(found.contains(part), "nothing gives {part}");
     }
+}
+
+/// A `receive` that takes all results as a list makes the list in place, or none at all if it only passes the results on. What the program does with the
+/// list, and in which order things run, stays the same.
+#[test]
+fn the_list_of_a_receive_is_made_in_place() {
+    let written = on_both(
+        r#"
+        (define many #f) (set! many (lambda (n) (if (= n 0) (values) (if (= n 1) 'one (values n 'more 'values)))))
+        (define seen '())
+        (define note (lambda (x) (set! seen (cons x seen)) x))
+        (define echo (lambda () (make-coroutine (lambda all (let loop ((all all)) (loop (call-with-values (lambda () (apply co/yield all)) list)))))))
+        (define kept #f) (set! kept 'kept)
+        (define call #f) (set! call (lambda (thunk) (thunk)))
+        (define (results thunk) (call-with-values thunk (lambda all all)))
+        (define tests (list
+          (lambda (n) (rg/intr receive (lambda all all) (lambda () (many n))))
+          (lambda (n) (rg/intr receive (lambda all (list all all (length all))) (lambda () (many n))))
+          (lambda (n) (rg/intr receive (lambda all (set! all (cons 'first all)) all) (lambda () (many n))))
+          (lambda (n) (rg/intr receive (lambda all (lambda () all)) (lambda () (many n))))
+          (lambda (n) (results (lambda () (rg/intr receive (lambda all (rg/intr/apply values 'a kept all)) (lambda () (many n))))))
+          ; The lambda that gets the results reads the list too.
+          (lambda (n) (results (lambda () (rg/intr receive (lambda all (rg/intr apply (lambda more (list all more)) all)) (lambda () (many n))))))
+          (lambda (n) (results (lambda () (rg/intr receive (lambda all (rg/intr apply list all all)) (lambda () (many n))))))
+          ; The producer changes a variable that is read after it, and the operands have effects of their own.
+          (lambda (n) (let ((x 1)) (results (lambda () (rg/intr receive (lambda all (rg/intr/apply values x all)) (lambda () (set! x 2) (many n)))))))
+          (lambda (n) (let ((x 1)) (results (lambda () (rg/intr receive (lambda all (rg/intr/apply values x all)) (lambda () (call (lambda () (set! x 2) (many n)))))))))
+          (lambda (n) (results (lambda () (rg/intr receive (lambda all (rg/intr/apply values (note 'after) all)) (lambda () (note 'before) (many n))))))
+          (lambda (n) (results (lambda () (rg/intr receive (lambda all (rg/intr/apply values 'r all)) (lambda () (rg/intr co/resume (echo) n n))))))
+          (lambda (n) (results (lambda () (rg/intr receive (lambda all (rg/intr/apply values 'r all)) (lambda () (rg/intr/apply co/resume (echo) (list n 'x)))))))
+          (lambda (n) (results (lambda () (guard (e (#t (values 'caught e))) (rg/intr receive (lambda all (rg/intr/apply values 'g all)) (lambda () (if (= n 1) (raise 'boom) (many n))))))))))
+        (define (show x) (if (procedure? x) (x) x))
+        (list (map (lambda (test) (map (lambda (n) (show (test n))) '(0 1 3))) tests) seen)
+        "#,
+    );
+    let expected = [
+        "(() (one) (3 more values))",
+        "((() () 0) ((one) (one) 1) ((3 more values) (3 more values) 3))",
+        "((first) (first one) (first 3 more values))",
+        "(() (one) (3 more values))",
+        "((a kept) (a kept one) (a kept 3 more values))",
+        "(((() ())) (((one) (one))) (((3 more values) (3 more values))))",
+        "(((())) (((one) one)) (((3 more values) 3 more values)))",
+        "((2) (2 one) (2 3 more values))",
+        "((2) (2 one) (2 3 more values))",
+        "((after) (after one) (after 3 more values))",
+        "((r 0 0) (r 1 1) (r 3 3))",
+        "((r 0 x) (r 1 x) (r 3 x))",
+        "((g) (caught boom) (g 3 more values))",
+    ];
+    assert_eq!(written, format!("(({}) (after before after before after before))", expected.join(" ")));
 }

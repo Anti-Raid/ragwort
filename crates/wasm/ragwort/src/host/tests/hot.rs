@@ -300,6 +300,9 @@ fn compiled_code_answers_as_the_bytecode_it_was_made_from() {
         "(let loop ((n (+ x 6)) (all '())) (if (<= n 0) (list n all) (loop (- n 3) (cons (one n) all))))",
         "(let loop ((n x) (sum 0.5)) (if (> n 9) (list n sum) (loop (+ n 2) (+ sum n))))",
         "(guard (e (#t (error-object-irritants e))) (let loop ((n (one 'x))) (if (null? n) n (loop (- n 1)))))",
+        // Results of a resume that are passed on, in both ways to write the arguments.
+        "(call-with-values (lambda () (guard (e (#t (values 'caught e))) (rg/intr receive (lambda all (rg/intr/apply values x all)) (lambda () (rg/intr co/resume (make-coroutine (lambda (a b) (co/yield a b 'c))) x (one x)))))) list)",
+        "(call-with-values (lambda () (guard (e (#t (values 'caught e))) (rg/intr receive (lambda all (rg/intr/apply values x all)) (lambda () (rg/intr/apply co/resume (make-coroutine (lambda all (raise all))) x (list 1 2)))))) list)",
         // Results that nothing needs, and lists of results.
         "(guard (e (#t (error-object-kind e))) (begin (apply values (one 5)) 'no-list))",
         "(begin (apply values (list 1 2 x)) (two 1) (none) 'dropped)",
@@ -395,7 +398,9 @@ fn every_function_that_is_hot_gets_its_turn() {
     for number in 0..40 {
         scripts.bot(&format!("(vector-set! kept {number} (lambda (x) (list x {number})))"));
     }
-    assert_eq!(scripts.settle("(vector-for-each warm kept)").len(), 41, "`warm` and the others");
+    // Without a loop of the library, which would be compiled too if it happened to run whenever the runtime looks.
+    let calls: String = (0..40).map(|number| format!("(warm (vector-ref kept {number}))")).collect();
+    assert_eq!(scripts.settle(&calls).len(), 41, "`warm` and the others");
     assert_eq!(scripts.bot("((vector-ref kept 39) 1)"), "(1 39)");
 }
 

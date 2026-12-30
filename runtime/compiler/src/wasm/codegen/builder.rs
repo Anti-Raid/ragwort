@@ -319,7 +319,7 @@ impl Builder {
                 }
                 match &block.end {
                     End::TailPrim { prim: Prim::Request(Request::Receive), .. } => uses_receive = true,
-                    End::TailPrim { prim: Prim::Request(Request::Collect), .. } => uses_tail_collect = true,
+                    End::TailPrim { prim: Prim::Request(request), .. } if request.makes_list() => uses_tail_collect = true,
                     _ => {}
                 }
             }
