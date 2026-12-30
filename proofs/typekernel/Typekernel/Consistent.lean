@@ -6,7 +6,7 @@ import Typekernel.Data
 `sound` shows that each rule respects the meanings of `Model.lean`: a total term belongs to the meaning of its type, for all values of its
 variables. `False` means no terms, so no total term has that type.
 
-This needs facts about the data types of the module, which `Declared.lean` proves. Definitions are missing.
+This needs facts about the data types of the module, which `Declared.lean` proves.
 -/
 
 namespace Typekernel
@@ -68,22 +68,23 @@ section
 variable {d : Nat} {D : Data} {ps v : Term} {P : Meaning}
 
 /-- The arm that a value takes. -/
-theorem match_value (facts : DataFacts d D) {σ : Nat → Term} {n : Nat} {arms : Term} (hP : Means (dataType d (ps.subst σ)) P) (hps : IsArgs ps)
+theorem match_value (facts : DataFacts d D) (frozen : D.frozen = true) {σ : Nat → Term} {n : Nat} {arms : Term} (hP : Means (dataType d (ps.subst σ)) P) (hps : IsArgs ps)
     (hv : P (v.subst σ)) (hs : ∀ (i : Nat) (C : Ctor), D.ctors[i]? = some C → ∃ T arm, ps.applyType (C.ty.shift n) = some T ∧ arms.nthCase i = some arm) :
     ∃ (c : Nat) (C : Ctor) (fs T arm : Term) (R : FieldMeaning) (l : Nat), D.ctors[c]? = some C ∧ ps.applyType (C.ty.shift n) = some T ∧ arms.nthCase c = some arm ∧ IsArgs fs ∧
       At l (T.subst σ) (.fields R) ∧ R fs ∧
       Join ((mat ps.argCount v arms).subst σ) (app (arm.subst σ) (snoc .erased (proof (atom .refl)) fs)) ∧
       Join (v.subst σ) (app (atom (.ctor d c C.cells)) (append (ps.subst σ) fs)) := by
   obtain ⟨l, hP⟩ := hP
-  obtain ⟨D', R, hD', _, hR, rfl⟩ := hP.data_inv (hps.subst σ)
+  obtain ⟨D', R, hD', _, hR, mem, _⟩ := data_parts (hps.subst σ) hP
   rw [facts.declared] at hD'
   cases hD'
-  obtain ⟨c, C, as, fs, hC, h, hf, hr⟩ := hv
+  obtain ⟨c, C, as, fs, hC, h, hf, hr⟩ := (mem _).mp hv
   obtain ⟨T, arm, hT, harm⟩ := hs c C hC
-  obtain ⟨_, ht, same⟩ := fields_of_apply (facts.ctors c C hC).closed (facts.ctors c C hC).telescope hT
+  obtain ⟨_, ht, same, _⟩ := fields_of_apply (facts.ctors c C hC).closed (facts.ctors c C hC).telescope hT
   have hR := hR c C hC
   rw [← same σ] at hR
   have hfs := fields_isArgs ht hR fs hr
+  rw [mark_frozen (ht.subst σ) ((frozen_cells frozen hC).drop _)] at hR
   refine ⟨c, C, fs, T, arm, R c, l, hC, hT, harm, hfs, hR, hr, ?_, ?_⟩
   · have := (Join.node (g := .mat ps.argCount) ⟨_, h, .refl _⟩ (.refl (arms.subst σ))).trans
       (.one (.caseOf (n := ps.argCount) (hf.isArgs hfs) (nthCase_subst σ harm) (.refl _) (.refl _)))
@@ -95,43 +96,51 @@ theorem field_value (facts : DataFacts d D) {σ : Nat → Term} {n i : Nat} {C :
     (hT : ps.applyType (C.ty.shift n) = some T) (hA : FieldType v ps.argCount T i π A) (cell : C.cells[i]? = some false)
     (hP : Means (dataType d (ps.subst σ)) P) (hv : P (v.subst σ)) :
     ∃ Q, Means (A.subst σ) Q ∧ Q (field i (v.subst σ)) ∧ ps.argCount ≤ i ∧
-      ∀ s w, P.real s (v.subst σ) w → ∃ parts, w = .data d 0 (List.replicate ps.argCount .hole ++ parts) ∧
+      ∀ s : Stage, s.Good → ∀ w, P.real s (v.subst σ) w → ∃ parts, w = .data d 0 (List.replicate ps.argCount .hole ++ parts) ∧
         s.Later fun u => ∃ x, parts[i - ps.argCount]? = some x ∧ ((π = .erased ∧ x = .hole) ∨ (π ≠ .erased ∧ Q.real u (field i (v.subst σ)) x)) := by
   have cf := facts.ctors 0 C (by rw [hC]; rfl)
-  obtain ⟨hps, ht, same⟩ := fields_of_apply cf.closed cf.telescope hT
+  obtain ⟨hps, ht, same, _⟩ := fields_of_apply cf.closed cf.telescope hT
   obtain ⟨l, hP⟩ := hP
-  obtain ⟨D', R, hD', _, hR, rfl⟩ := hP.data_inv (hps.subst σ)
+  obtain ⟨D', R, hD', _, hR, mem, reals⟩ := data_parts (hps.subst σ) hP
   rw [facts.declared] at hD'
   cases hD'
   have hR := hR 0 C (by rw [hC]; rfl)
   rw [← same σ] at hR
-  obtain ⟨hle, typed⟩ := fieldType_holds hA
+  obtain ⟨hle, typed⟩ := fieldType_holds hA ht
   have only {c : Nat} {C' : Ctor} (h : D.ctors[c]? = some C') : c = 0 ∧ C' = C := by
     rw [hC] at h
     cases c with
     | zero => cases h; exact ⟨rfl, rfl⟩
     | succ => simp at h
+  have here : (C.cells.drop ps.argCount)[i - ps.argCount]? ≠ some true := by
+    rw [List.getElem?_drop, show ps.argCount + (i - ps.argCount) = i by omega, cell]
+    simp
   have core (as fs : Term) (h : Steps (v.subst σ) (app (atom (.ctor d 0 C.cells)) as)) (hf : Splits (ps.subst σ) as fs) (hr : (R 0) fs) :
       ∃ Q, At l (A.subst σ) (.type Q) ∧ Holding (R 0) fs (i - ps.argCount) π Q ∧
         ∀ a, fs.nthArg (i - ps.argCount) = some a → Join (field i (v.subst σ)) a := by
-    have read (j : Nat) (a : Term) (hj : ps.argCount + j ≤ i) (ha : fs.nthArg j = some a) :
+    have read (j : Nat) (a : Term) (hj : ps.argCount + j ≤ i) (hc : (C.cells.drop ps.argCount)[j]? ≠ some true) (ha : fs.nthArg j = some a) :
         Steps (field (ps.argCount + j) (v.subst σ)) a := by
       have hcell : C.cells[ps.argCount + j]? = some false := by
         have hi := (List.getElem?_eq_some_iff.mp cell).1
         have : C.cells[ps.argCount + j]? = some (C.cells[ps.argCount + j]'(by omega)) := List.getElem?_eq_getElem _
-        rw [this, cf.frozen _ _ this]
+        rw [List.getElem?_drop, this] at hc
+        rw [this]
+        cases h : C.cells[ps.argCount + j]'(by omega) with
+        | true => rw [h] at hc; exact absurd rfl hc
+        | false => rfl
       have hn := hf.nth j
       rw [argCount_subst hps, ha] at hn
       exact (Steps.node h (.refl done)).trans (.one (.field hn hcell (.refl _)))
-    obtain ⟨Q, hQ, holds⟩ := typed hR hr fun j a hj ha => read j a (by omega) ha
+    obtain ⟨Q, hQ, holds⟩ := typed hR hr here fun j a hj hc ha => read j a (by omega) hc ha
     refine ⟨Q, hQ, holds, fun a ha => ⟨a, ?_, .refl _⟩⟩
-    have := read (i - ps.argCount) a (by omega) ha
+    have := read (i - ps.argCount) a (by omega) here ha
     rwa [show ps.argCount + (i - ps.argCount) = i by omega] at this
-  obtain ⟨c, C', as, fs, hc, h, hf, hr⟩ := hv
+  obtain ⟨c, C', as, fs, hc, h, hf, hr⟩ := (mem _).mp hv
   obtain ⟨rfl, rfl⟩ := only hc
   obtain ⟨Q, hQ, ⟨a, ha, hQa, _⟩, j⟩ := core _ _ h hf hr
   refine ⟨Q, ⟨l, hQ⟩, Means.respects ⟨l, hQ⟩ hQa (j a ha).symm, hle, ?_⟩
-  rintro s w ⟨c, C', as', fs', parts, hc, h', hf', hr', hw, later⟩
+  intro s hs w hv
+  obtain ⟨c, C', as', fs', parts, hc, h', hf', hr', hw, later⟩ := (reals s hs _ _).mp hv
   obtain ⟨rfl, rfl⟩ := only hc
   obtain ⟨Q', hQ', ⟨a, ha, _, real⟩, j⟩ := core _ _ h' hf' hr'
   cases Means.unique ⟨l, hQ⟩ ⟨l, hQ'⟩
@@ -141,20 +150,14 @@ theorem field_value (facts : DataFacts d D) {σ : Nat → Term} {n i : Nat} {C :
   exact ⟨x, hx, hv.imp id fun hv => ⟨hv.1, (Means.good ⟨l, hQ⟩).2.1 _ _ _ _ hv.2 (j a ha).symm⟩⟩
 end
 
-theorem data_steps {d : Nat} {ps T : Term} (h : Steps (dataType d ps) T) : ∃ ps', T = dataType d ps' := by
-  generalize hA : dataType d ps = A at h
-  induction h generalizing ps with
-  | refl => exact ⟨ps, hA.symm⟩
-  | head s _ ih => subst hA; cases s with | node hf _ => cases hf; exact ih rfl
-
 /-- A value of a safe data type may enter `Any`. -/
 theorem data_any {d : Nat} {D : Data} {ps a : Term} {P : Meaning} {s : Stage} {v : Value} (facts : DataFacts d D) (hps : IsArgs ps)
     (hP : Means (dataType d ps) P) (hs : s.Good) (hv : P.real s a v) : AnyReal s a v := by
   obtain ⟨l, hP⟩ := hP
-  obtain ⟨D', R, hD', count, hR, rfl⟩ := hP.data_inv hps
+  obtain ⟨D', R, hD', count, hR, _, reals⟩ := data_parts hps hP
   rw [facts.declared] at hD'
   cases hD'
-  obtain ⟨c, C, as, fs, parts, hC, h, hf, hr, rfl, later⟩ := hv
+  obtain ⟨c, C, as, fs, parts, hC, h, hf, hr, rfl, later⟩ := (reals s hs _ _).mp hv
   refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, ?_, fun t _ vs _ frames hf c heap hh => ?_⟩
   · intro d' c' parts' e t ht
     cases e
@@ -170,7 +173,7 @@ theorem data_any {d : Nat} {D : Data} {ps a : Term} {P : Meaning} {s : Stage} {v
     exact hf.fail hh c message
 
 /-- **Each rule respects the meanings.** -/
-theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := by
+theorem sound {M : Module} (hdata : M.Facts) {j : Judg} (h : Ok M j) : Sem j := by
   have single {Γ : Ctx} {σ : Nat → Term} {π : Count} {A a : Term} {P : Meaning} (f : Fits Γ σ) (hA : Means (A.subst σ) P) (ha : P a) :
       Fits (⟨π, A, none, false, false⟩ :: Γ) (cons a σ) := f.cons ⟨P, hA, fun _ => ha⟩ (fun _ h => by cases h) rfl
   have known {Γ : Ctx} {σ : Nat → Term} {π : Count} {A t : Term} {P : Meaning} (f : Fits Γ σ) (hA : Means (A.subst σ) P) (ha : P (t.subst σ)) :
@@ -181,9 +184,8 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
     single f ⟨0, .eq _ _ _⟩ ⟨_, h, .refl _⟩
   induction h with
   | var hi hl => intro _ σ f; obtain ⟨P, hP, h⟩ := f.typed _ _ hi; exact ⟨P, hP, h hl⟩
-  | late | asProg | downData | letProg | letAssigned | letRec | assign | iteProg | matchProg | fieldProg | setField | perform | handle | guard | assert
+  | late | asProg | downData | letProg | letAssigned | letRec | declare | assign | iteProg | matchProg | fieldProg | setField | perform | handle | guard | assert
   | appAny => intro h; cases h
-  | const hc => rw [hd] at hc; cases hc
   | prim =>
     rename_i f
     intro _ σ _
@@ -215,6 +217,7 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
   | boxOf => intro _ σ _; exact (semBox _ _ _).member
   | nullable _ ih => intro _ σ f; exact (semNullable (.of (ih rfl σ f))).member
   | effect => intro _ σ _; exact (semEffect _ _ _).member
+  | resumption => intro _ σ _; exact (semResumption _ _ _).member
   | eqType => intro _ σ _; exact SemType.member (s := .prop _) ⟨_, .eq _ _ _, fun _ _ h => h⟩
   | lam _ _ ihT iht =>
     intro _ σ f
@@ -339,7 +342,7 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
       refine ⟨P, hP, hP.respects hu ?_⟩
       rw [← subst_cons]
       exact ((start _).trans (.one (.iteFalse hs hT (.refl _)))).symm
-  | refl _ e _ => intro _ σ f; exact ⟨_, ⟨0, .eq _ _ _⟩, e.join hd f.fills⟩
+  | refl _ e _ => intro _ σ f; exact ⟨_, ⟨0, .eq _ _ _⟩, e.join f.fills⟩
   | proof _ _ ihq ihP =>
     intro _ σ f
     obtain ⟨P, hP, same⟩ := SemType.of (ihP rfl σ f)
@@ -351,13 +354,14 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
     obtain ⟨P, hP, hq⟩ := ihq rfl σ f
     rw [hP.unique ⟨0, .falsum⟩] at hq
     exact hq.elim
+  | dataName h | safeName h => rw [hdata.1] at h; cases h
   | data h =>
     intro _ σ _
-    rw [(hdata _ _ h).closed.shift_eq, (hdata _ _ h).closed.subst_eq]
-    exact (hdata _ _ h).typed
+    rw [(hdata.2 _ _ h).closed.shift_eq, (hdata.2 _ _ h).closed.subst_eq]
+    exact (hdata.2 _ _ h).typed
   | ctor h hC =>
     intro _ σ _
-    have facts := (hdata _ _ h).ctors _ _ hC
+    have facts := (hdata.2 _ _ h).ctors _ _ hC
     rw [facts.closed.shift_eq, facts.closed.subst_eq]
     obtain ⟨P, hP, hc, _⟩ := facts.typed
     exact ⟨P, hP, hc⟩
@@ -374,19 +378,19 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
       obtain ⟨T, arm, h1, h2, h3⟩ := ihs i C h
       refine ⟨T, arm, h1, h2, ?_⟩
       rwa [Nat.add_assoc, Nat.add_comm 1 i] at h3
-  | @matchTotal _ Γ v d ps arms B _ ε U V D hD _ _ _ _ _ ihv ihs ihB _ =>
+  | @matchTotal _ Γ v d ps arms B _ ε U V D hD frozen _ _ _ _ ihv ihs ihB _ =>
     intro h σ f
     subst h
     obtain ⟨P, hP, hv⟩ := ihv rfl σ f
     obtain ⟨PB, l', hB⟩ := (SemType.of (ihB rfl σ f)).means
     refine ⟨PB, ⟨l', hB⟩, ?_⟩
     have hP : Means (dataType d (ps.subst σ)) P := hP
-    have facts := hdata _ _ hD
+    have facts := hdata.2 _ _ hD
     obtain ⟨c, C, hC⟩ := made_by hP facts.declared hv
     obtain ⟨T, _, hT, _⟩ := ihs c C hC
     have cf := facts.ctors c C hC
     obtain ⟨hps, _⟩ := fields_of_apply cf.closed cf.telescope hT
-    obtain ⟨c, C, fs, T, arm, R, l, hC, hT, harm, hfs, hR, hr, same, learns⟩ := match_value facts hP hps hv fun i C h => by
+    obtain ⟨c, C, fs, T, arm, R, l, hC, hT, harm, hfs, hR, hr, same, learns⟩ := match_value facts frozen hP hps hv fun i C h => by
       obtain ⟨T, arm, h1, h2, _⟩ := ihs i C h
       exact ⟨T, arm, h1, h2⟩
     obtain ⟨T', arm', hT', harm', run⟩ := ihs c C hC
@@ -407,12 +411,12 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
   | @field _ Γ v d ps C T i π A U D hD hC _ hT hA _ cell ihv =>
     intro _ σ f
     obtain ⟨P, hP, hv⟩ := ihv rfl σ f
-    obtain ⟨Q, hQ, ha, _⟩ := field_value (hdata _ _ hD) hC hT hA cell hP hv
+    obtain ⟨Q, hQ, ha, _⟩ := field_value (hdata.2 _ _ hD) hC hT hA cell hP hv
     exact ⟨Q, hQ, ha⟩
   | conv _ e _ iht _ =>
     intro h σ f
     obtain ⟨P, hP, ht⟩ := iht h σ f
-    exact ⟨P, hP.join (e.join hd f.fills), ht⟩
+    exact ⟨P, hP.join (e.join f.fills), ht⟩
   | up _ _ _ iht ihs ihB =>
     intro h σ f
     obtain ⟨P, hP, ht⟩ := iht h σ f
@@ -427,7 +431,7 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
     exact ⟨Q, hQ, hQ.respects hx (Join.one (.down (.refl _))).symm⟩
   | subEqual e =>
     intro σ f P Q hP hQ
-    cases (hP.join (e.join hd f.fills)).unique hQ
+    cases (hP.join (e.join f.fills)).unique hQ
     exact ⟨fun _ h => h, fun _ _ _ _ _ h => h⟩
   | subTrans _ _ _ ihB ih1 ih2 =>
     intro σ f P Q hP hQ
@@ -457,6 +461,23 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
     obtain ⟨Q, hQ', rfl⟩ := hQ.nullable_inv
     cases hP.unique ⟨_, hQ'⟩
     exact ⟨fun _ h => .inr h, fun _ _ _ _ ha h => .inr ⟨ha, h⟩⟩
+  | @subResumption Γ R B =>
+    intro σ f P Q hP hQ
+    rw [hP.unique ⟨0, .resumption _ _⟩]
+    obtain ⟨l, hQ⟩ := hQ
+    obtain ⟨C, hC, rfl⟩ := hQ.function_inv (b := false) (n := 1) rfl
+    have hC : Calls _ C := ⟨l, hC⟩
+    refine ⟨fun a ⟨n, ha⟩ => ⟨fun _ => ⟨address n, ha, rfl⟩, hC.pi_intro fun _ _ _ _ _ h => h.program _⟩, fun s a v hs _ hv => ?_⟩
+    obtain ⟨inner, used, R', B', ha, rfl, hw, jR, jB, go⟩ := hv
+    refine ⟨⟨_, _, ha, rfl, rfl⟩, rfl, hC.pi_intro_real fun P1 hP1 b hb C1 h t ht x hx => ?_⟩
+    obtain ⟨P2, hP2, rfl⟩ := h.retProg
+    have hP2 : Means (((B.shift 1).subst (liftSubst σ)).inst b) P2 := hP2
+    rw [subst_cons, shift_cons, shift_zero] at hP2
+    intro u hu outer ho c heap checked hh
+    have hgu := hs.mono (Stage.le_trans hu ht)
+    refine go u (Stage.le_trans hu ht) used (Stage.lookup (Stage.le_trans hu ht) hw) x ?_ outer (ho.answered hgu (Stage.le_refl u) (hP2.join jB)) c heap
+      checked hh
+    exact hgu.value.mpr ⟨P1, b, hP1.join jR, hb, ((hx.resolve_left fun h => by cases h.1).2).mono (hP1.good.2.2 b x) hu⟩
   | subNullable _ ih =>
     intro σ f P Q hP hQ
     obtain ⟨_, hP⟩ := hP
@@ -539,7 +560,7 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
       exact (anyReal_lit n l).join ⟨_, .refl _, hl⟩
   | safeEqual e _ ih =>
     intro σ f
-    have j := e.join hd f.fills
+    have j := e.join f.fills
     exact ⟨fun P hP => (ih σ f).1 P (hP.join j), (ih σ f).2.join j⟩
   | safeNullable _ ih =>
     intro σ f
@@ -560,9 +581,13 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
     exact hf.fail hh c message
   | safeEffect =>
     intro σ f
-    refine ⟨fun P hP n a v _ ha _ => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
-    rw [hP.unique ⟨0, .effect _ _⟩] at ha
-    exact ha.elim
+    refine ⟨fun P hP n a v _ _ hv => ?_, .none fun T' h => by obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h; rfl⟩
+    rw [hP.unique ⟨0, .effect _ _⟩] at hv
+    obtain ⟨_, _, _, h, rfl, _⟩ := hv
+    refine anyReal_iff.mpr ⟨⟨_, _, h, rfl, rfl⟩, fun _ _ _ h => (by cases h), fun t _ vs _ frames hf c heap hh => ?_⟩
+    obtain ⟨message, hm⟩ := wrong_count ⟨c, frames, heap⟩ (v := .effect _) (vs := vs) (by simp [Value.arity])
+    rw [hm]
+    exact hf.fail hh c message
   | @safeRet Γ B _ ih =>
     intro σ f
     have calls : AnyCalls ((ret .prog B).subst σ) := by
@@ -594,8 +619,8 @@ theorem sound {M : Module} (hd : ∀ c, M.defn c = none) (hdata : M.Facts) {j : 
   | safeArgsArg _ _ _ ih => exact .arg ih
   | @safeData Γ d ps D h _ _ ih =>
     intro σ f
-    refine ⟨fun P hP n a v hn _ hv => ?_, .none fun T' h => by obtain ⟨_, rfl⟩ := data_steps h; rfl⟩
-    exact data_any (hdata _ _ h) (ih.subst σ) hP hn hv
+    refine ⟨fun P hP n a v hn _ hv => ?_, .none fun T' h => by obtain ⟨_, rfl, _⟩ := data_steps h; rfl⟩
+    exact data_any (hdata.2 _ _ h) (ih.subst σ) hP hn hv
   | safeVar hi hs _ => intro σ f; rw [f.notSafe _ _ hi] at hs; cases hs
   | _ => trivial
 

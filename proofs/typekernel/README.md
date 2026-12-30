@@ -26,9 +26,11 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Run` | A machine that runs erased programs, with errors, effects and `call/cc` |
 | `Heap` | When a heap and the fields of data are right |
 | `Running` | What it means that running a term does not go wrong |
+| `Effects` | Handlers and continuations |
 | `Primitives` | Each primitive gives a value of its type |
 | `RunData` | The steps of `match`, fields and the test `S?` |
 | `NeverWrong` | Running what each rule accepts does not go wrong |
+| `Modules` | Definitions, and both results for whole modules |
 | `Safety` | The promises S1 to S3 of the plan |
 | `Attacks` | Attacks that the rules refuse |
 | `Examples` | Test runs of the machine, and a program that the rules accept |
@@ -39,12 +41,24 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 - Substitution behaves as expected (`subst_subst`, `inst_subst`).
 - The order in which types are evaluated does not matter (`Par.diamond`), so equal terms have a common result (`Equal.join`). Types of
   different form are never equal: `Int` is not `String` or a function type, and no `Type` is its own type.
-- No total term proves `False` (`no_proof_of_false_plain`), in modules without definitions whose data types are simple (`Module.Simple`):
-  they do not contain themselves and have no mutable fields. Generic types are included. Every other rule in `Rules` is
-  covered. Programs may occur, but the proof says nothing about what they do.
-- Accepted programs never use a value against its type and never read anything erased (`never_wrong_plain`). This covers functions, `let`,
-  `letrec`, `set!`, boxes, `if`, narrowing, subtyping, `Any` and calls of untyped values, `assert`, `raise`, `guard`, `call/cc`, and
-  simple data types with `match`, fields and the test `S?`. It does not cover other data types, definitions and effects.
+- No total term proves `False` (`no_proof_of_false_simple`), if the data types are simple (`Module.Simple`):
+  no field is a total function that mentions the type itself. Lists, trees, generic types, mutable fields, and programs and boxes that
+  mention the type itself are included. Every other rule in `Rules` is covered. Programs may occur, but the proof says nothing about what
+  they do.
+- Accepted programs never use a value against its type and never read anything erased (`never_wrong_simple`). This covers functions, `let`,
+  `letrec`, `set!`, boxes, `if`, narrowing, subtyping, `Any` and calls of untyped values, `assert`, `raise`, `guard`, `call/cc`,
+  effects with handlers, and
+  simple data types with `match`, reading and writing fields, and the test `S?`. It does not cover other data types.
+- The same holds for whole modules (`never_wrong_module`, `no_proof_of_false_module`). A module is a chain of `let`s, so a definition sees only
+  the earlier ones and cannot prove `False` by naming itself (`no_circular_proof`). Functions that call each other are declared first
+  (`parity_never_wrong`). Types know the values of total definitions (`counting_ok`). `no_proof_of_false_module` is about modules in which no
+  definition has to run first, since a definition of type `Never` proves `False` to code that never runs.
+- A handler can keep the rest of the body as `k`, use it later below other work, use it twice (an ordinary error) or drop it
+  (`resuming_never_wrong`, `twice_never_wrong`, `leaving_never_wrong`). An effect without a handler is an ordinary error
+  (`unhandled_never_wrong`).
+- `effect/copy` gives a second continuation that works once as well (`bothWays_never_wrong`). It takes a `resumption`, which only a handler
+  makes, and not any function (`function_not_resumption`).
+- Untyped code can freeze a struct, after which a typed write is an ordinary error (`writeFrozen_never_wrong`).
 - Total functions do not enter `Any` as total (`total_not_safe`, for functions without parameters).
 - The use counts of the rules are exactly those of the erased program (`counted_of_ok`).
 - What is not used at run time does not occur in the erased program (`unused_of_ok`).
@@ -55,40 +69,50 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 - The rules accept `countdown`, which calls itself, and `assignX`, which uses `set!`. The proof about programs covers both.
 - The rules accept `inc`, which narrows an `Any` with `int?`, `area`, which matches on an enum, `areaAny`, which first tests an `Any` with
   `Shape?`, and `firstOfPair`, which reads a field of a generic struct. The proof about programs covers the last three.
-- `Module.Simple` refuses a type that contains itself (`num_not_simple`).
+- `lengthOf3`, which counts a list with a function that calls itself, and `firstChild`, which looks into a tree with a list of children,
+  never go wrong.
+- `clickWidget`, which calls a callback that takes its own widget, `clickButton`, which first replaces the callback, and `ownParent`, whose
+  mutable field holds the value itself, never go wrong. Neither does `clickAgain`, whose callback calls itself forever through the mutable
+  field.
+- `Module.Simple` refuses a type that takes itself in a total function (`bad_not_simple`), also inside of another type
+  (`hidden_not_simple`), a parameter that wrongly claims to be used positively (`pred_not_positive`), and a type for `Any` with a mutable field
+  that is not an `Any` (`open_not_simple`).
 
 ## What is not proven
 
-- `never_wrong`: accepted programs never use a value against its type, now also with everything that `never_wrong_plain` leaves out.
-- `no_proof_of_false`: no total term proves `False`, now also with all data types and definitions.
+- `never_wrong`: accepted programs never use a value against its type, now also with all data types.
+- `no_proof_of_false`: no total term proves `False`, now also with all data types.
 
-Types such as lists need meanings for types that mention themselves, and effects need statements about handlers.
+`Module.Good` accepts more declarations than `Module.Simple`: total functions that return the type itself, and types that mention a field
+whose type is recursive. Both
+check a declaration before the type has constructors. It is not proven that `Good` accepts all that `Simple` does (`forest_good` is one
+example).
 
-`Module.Good` checks a declaration in the module that already contains it, which goes in a circle. `Module.Simple` checks it with the
-earlier types only, and `Good` has to become like that when it covers types that contain themselves.
+A value of a recursive type is built by finitely many constructors, and that is part of its meaning (`Within`). No rule uses it yet. A rule
+for total functions that call themselves will need it.
 
 `Any` promises nothing about the fields of a type with parameters. No rule reads them from an `Any`.
 
 In the proofs, a box is the term `address n`, so `eq?` on boxes can be total. The kernel must refuse programs that contain an address
 (`no_address`). A total `eq?` on functions would be wrong, since functions with equal code are equal in types.
 
-The results about equality assume a module without definitions, like `never_wrong` itself.
-
 These are `sorry` in `Safety`. **Nothing may rely on them, and the compiler may not trust types before `never_wrong` is proven.**
 
 ## Rules of stage 1 that are missing here
 
-- Data: the type of a single variant (`E:V`), a type below another data type in its own fields (a tree with a list of trees), types that
-  refer to each other, `(List Int) ≤ (List Number)`, `#:symbols` enums, and the equality of a struct with its fields put together again.
+- Data: the type of a single variant (`E:V`), types that refer to each other,
+  `(List Int) ≤ (List Number)`, `#:symbols` enums, and the equality of a struct with its fields put together again.
+- Answers whose type depends on the request, and the `after` thunks that run when a handler ends a body.
 - Optional and rest parameters, `case-lambda`, several values.
-- `letrec` with several variables.
-- Module rules for untyped code and exports, and levels that a definition leaves open.
+- Module rules for untyped code and exports, and levels and modes that a definition leaves open.
 - Equality of `f` and `λx. (f x)`.
 - Most types and primitives: `Rules` has one or two of each sort.
 
 ## Differences from the source language
 
 - A variant without fields is a call without arguments here (`(Shape:Empty)`), while the source names a value.
+- A definition is a variable of the outermost scope, while the kernel gives it a name. A data type cannot mention definitions.
+- `letrec` with several variables is `declare` for each variable, and then assignments.
 - Each `match` arm and each branch of an `if` has a parameter for its proof, which erasure turns into a hole.
 
 The step that compares the erased program with the source has to know both.

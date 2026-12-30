@@ -11,9 +11,11 @@ import Typekernel.Values
 import Typekernel.Real
 import Typekernel.Heap
 import Typekernel.Running
+import Typekernel.Effects
 import Typekernel.Primitives
 import Typekernel.RunData
 import Typekernel.NeverWrong
+import Typekernel.Modules
 import Typekernel.Erase
 import Typekernel.Run
 import Typekernel.Safety

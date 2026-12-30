@@ -1,4 +1,4 @@
-import Typekernel.NeverWrong
+import Typekernel.Modules
 
 /-!
 # Examples
@@ -160,7 +160,7 @@ theorem incText_accepted (M : Module) : ∃ U, Ok M (.term .runtime [] incText (
 /-- The proof about all programs covers this one, for any number of steps. -/
 theorem incText_never_wrong (n : Nat) : incText.run n ≠ .wrong := by
   obtain ⟨_, h⟩ := incText_accepted {}
-  exact never_wrong_plain (fun _ => rfl) (.of_none fun _ => rfl) h (by decide) n
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
 
 /-! ### A function that calls itself -/
 
@@ -211,7 +211,7 @@ theorem countdown_accepted (M : Module) : ∃ U, Ok M (.term .runtime [] countdo
 
 theorem countdown_never_wrong (n : Nat) : countdown.run n ≠ .wrong := by
   obtain ⟨_, h⟩ := countdown_accepted {}
-  exact never_wrong_plain (fun _ => rfl) (.of_none fun _ => rfl) h (by decide) n
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
 
 /-! ### An assigned variable -/
 
@@ -240,7 +240,7 @@ theorem assignX_accepted (M : Module) : ∃ U, Ok M (.term .runtime [] assignX (
 
 theorem assignX_never_wrong (n : Nat) : assignX.run n ≠ .wrong := by
   obtain ⟨_, h⟩ := assignX_accepted {}
-  exact never_wrong_plain (fun _ => rfl) (.of_none fun _ => rfl) h (by decide) n
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
 
 /-! ### Telling boxes apart -/
 
@@ -257,7 +257,7 @@ def twoBoxes (second : Nat) : Term :=
 #guard (twoBoxes 1).shown = .value (.bool true)
 
 /-- Types can tell boxes apart as well. -/
-example (M : Module) : Equal M [] (sameBox (address 0) (address 1)) no := .prim (.sameBox _ 0 1)
+example : Equal [] (sameBox (address 0) (address 1)) no := .prim (.sameBox _ 0 1)
 
 theorem intBox_type {M : Module} {Γ : Ctx} : Ok M (.term .erased Γ intBox type0 .total Uses.none) := .boxOf (l := 0) .base
 
@@ -285,7 +285,7 @@ theorem twoBoxes_accepted (M : Module) : ∃ U, Ok M (.term .runtime [] (twoBoxe
 
 theorem twoBoxes_never_wrong (n : Nat) : (twoBoxes 0).run n ≠ .wrong := by
   obtain ⟨_, h⟩ := twoBoxes_accepted {}
-  exact never_wrong_plain (fun _ => rfl) (.of_none fun _ => rfl) h (by decide) n
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
 
 /-! ### The enum `Shape` -/
 
@@ -303,7 +303,7 @@ example : armType .total (pi .many (base .int) (ret .total shape)) (some (var 0)
     pi .many (base .int) (pi .erased (eq shape (var 1) (square (var 0))) (ret .total (base .int))) := rfl
 
 /-- In types, `(area (Square 4))` is `(+ 4 4)`, with the arm still to be called. -/
-example (M : Module) (arms arm : Term) (h : arms.nthCase 0 = some arm) : Equal M [] (mat 0 (square (int 4)) arms)
+example (arms arm : Term) (h : arms.nthCase 0 = some arm) : Equal [] (mat 0 (square (int 4)) arms)
     (app arm (arg .many (int 4) (arg .erased (proof (atom .refl)) done))) := .caseOf (.arg .done) h
 
 theorem shape_ok {p : Place} {Γ : Ctx} : p = .erased → Ok shapes (.term p Γ shape type0 .total Uses.none) := by
@@ -311,16 +311,19 @@ theorem shape_ok {p : Place} {Γ : Ctx} : p = .erased → Ok shapes (.term p Γ 
   exact .app (.data (M := shapes) (d := 0) (D := Shape) rfl) .argsDone .runsTotal
 
 theorem shapes_good : shapes.Good := by
-  refine ⟨?_, fun c d h => by cases h⟩
+  refine ⟨fun _ => rfl, ?_⟩
   intro d D h
   match d with
   | 0 =>
     cases h
-    refine ⟨⟨.type 1, .tele (.teleRet .sort)⟩, ?_⟩
+    refine ⟨⟨.type 1, .tele (.teleRet .sort)⟩, 0, ?_⟩
     intro C hC
     simp only [Shape, List.mem_cons, List.not_mem_nil, or_false] at hC
     rcases hC with rfl | rfl
-    · exact .fields (.field .base (Nat.le_refl 0) (.absent trivial) (fun _ => .safeBase) (.done rfl))
+    · refine .fields (.field .base (Nat.le_refl 0) (fun t ht => ?_) (fun _ => .safeBase) (.done rfl))
+      cases ht with
+      | self => exact .absent trivial
+      | param h => exact absurd h (Nat.not_lt_zero _)
     · exact .fields (.done rfl)
   | n + 1 => cases h
 
@@ -347,16 +350,16 @@ theorem area_accepted : ∃ U, Ok shapes (.term .runtime [] area (pi .many shape
   exact ⟨_, .lam (s := .type 0) (.telePi (l := 0) (shape_ok rfl) (.teleRet .base)) (.lamsLam (.lamsBody area rfl) rfl)⟩
 
 theorem shapes_simple : shapes.Simple := by
-  intro d D h
+  refine ⟨fun _ => rfl, fun d D h => ?_⟩
   match d with
   | 0 =>
     cases h
-    refine ⟨fun i h => by simp [Shape, Free] at h, .done, ?_⟩
+    refine ⟨fun i h => by simp [Shape, Free] at h, 0, .done, ?_⟩
     intro C hC
     simp only [Shape, List.mem_cons, List.not_mem_nil, or_false] at hC
     rcases hC with rfl | rfl
-    · exact ⟨fun i h => by simp [Free] at h, .fields (.field .base (Nat.le_refl 0) (fun _ => .safeBase) .done)⟩
-    · exact ⟨fun i h => by simp [Free] at h, .fields .done⟩
+    · exact ⟨fun i h => by simp [Free] at h, .fields (.field .base (Nat.le_refl 0) (fun _ => .safeBase) (.done rfl))⟩
+    · exact ⟨fun i h => by simp [Free] at h, .fields (.done rfl)⟩
   | n + 1 => cases h
 
 theorem square_ok {p : Place} {Γ : Ctx} (n : Int) : ∃ U, Ok shapes (.term p Γ (square (int n)) shape .total U) :=
@@ -367,7 +370,7 @@ theorem square_ok {p : Place} {Γ : Ctx} (n : Int) : ∃ U, Ok shapes (.term p �
 theorem area_never_wrong (n : Nat) : (app area (arg .many (square (int 4)) done)).run n ≠ .wrong := by
   obtain ⟨_, h⟩ := area_accepted
   obtain ⟨_, hs⟩ := square_ok (p := .runtime) (Γ := []) 4
-  exact never_wrong_plain (fun _ => rfl) shapes_simple (.app h (.argsTotal (π := .many) (by decide) hs .argsDone) .runsTotal) (by decide) n
+  exact never_wrong_simple shapes_simple (.app h (.argsTotal (π := .many) (by decide) hs .argsDone) .runsTotal) n
 
 #guard (app area (arg .many (square (int 4)) done)).shown = .value (.int 8)
 
@@ -410,8 +413,8 @@ theorem areaAny_never_wrong (k : Int) (n : Nat) :
     (node (.app .prog) areaAny (arg .many (up (base .any) (int k)) done)).run n ≠ .wrong := by
   obtain ⟨_, h⟩ := areaAny_accepted
   have k := Ok.up (M := shapes) (p := .runtime) (Γ := []) (.lit (l := .int k)) (.subAny .base .safeBase) (s := .type 0) .base
-  exact never_wrong_plain (fun _ => rfl) shapes_simple
-    (.app h (.argsTotal (π := .many) (by decide) k .argsDone) (.runsProg (l := 0) .base)) rfl n
+  exact never_wrong_simple shapes_simple
+    (.app h (.argsTotal (π := .many) (by decide) k .argsDone) (.runsProg (l := 0) .base)) n
 
 /-! ### The generic struct `Pair` -/
 
@@ -425,18 +428,18 @@ def Pair : Data where
 def pairs : Module := { data := fun | 0 => some Pair | _ => none }
 
 theorem pairs_simple : pairs.Simple := by
-  intro d D h
+  refine ⟨fun _ => rfl, fun d D h => ?_⟩
   match d with
   | 0 =>
     cases h
-    refine ⟨fun i h => by simp [Pair, Free] at h, .param .sort (.param .sort .done), ?_⟩
+    refine ⟨fun i h => by simp [Pair, Free] at h, 0, .fixed rfl .sort (.fixed rfl .sort .done), ?_⟩
     intro C hC
     simp only [Pair, List.mem_cons, List.not_mem_nil, or_false] at hC
     subst hC
-    refine ⟨fun i h => by simp [Free] at h, .param (.param (.fields ?_))⟩
+    refine ⟨fun i h => by simp [Free] at h, .fixed rfl (.fixed rfl (.fields ?_))⟩
     let param : Entry := ⟨.erased, type0, none, false, false⟩
     exact .field (m := 0) (.var (p := .erased) (i := 1) (e := param) rfl rfl) (Nat.le_refl 0) (fun _ => .safeVar rfl rfl rfl)
-      (.field (m := 0) (.var (p := .erased) (i := 1) (e := param) rfl rfl) (Nat.le_refl 0) (fun _ => .safeVar rfl rfl rfl) .done)
+      (.field (m := 0) (.var (p := .erased) (i := 1) (e := param) rfl rfl) (Nat.le_refl 0) (fun _ => .safeVar rfl rfl rfl) (.done rfl))
   | n + 1 => cases h
 
 /-- `(Pair-first (Pair 1 "x"))`. The parameters `Int` and `String` are gone at run time. -/
@@ -455,29 +458,837 @@ theorem firstOfPair_accepted : ∃ U, Ok pairs (.term .runtime [] firstOfPair (b
 
 theorem firstOfPair_never_wrong (n : Nat) : firstOfPair.run n ≠ .wrong := by
   obtain ⟨_, h⟩ := firstOfPair_accepted
-  exact never_wrong_plain (fun _ => rfl) pairs_simple h (by decide) n
+  exact never_wrong_simple pairs_simple h n
 
-/-! ### A type that contains itself
+/-! ### Lists, and trees with a list of children -/
 
-The proofs do not cover these yet, so `Module.Simple` has to refuse them. -/
+abbrev listOf (A : Term) : Term := dataType 0 (arg .erased A done)
+abbrev treeOf (A : Term) : Term := dataType 1 (arg .erased A done)
 
-/-- `(enum: Num (Zero) (Next [before Num]))` -/
-def Num : Data where
+/-- `(enum: (a) List (Nil) (Cons [first a] [rest (List a)]))` -/
+def ListData : Data where
+  ty := pi .erased type0 (ret .total type0)
+  ctors := [⟨pi .erased type0 (ret .total (listOf (var 0))), [false]⟩,
+    ⟨pi .erased type0 (pi .many (var 0) (pi .many (listOf (var 1)) (ret .total (listOf (var 2))))), [false, false, false]⟩]
+  safe := true
+  positive := [true]
+
+/-- `(struct: (a) Tree ([value a] [children (List (Tree a))]))` -/
+def TreeData : Data where
+  ty := pi .erased type0 (ret .total type0)
+  ctors := [⟨pi .erased type0 (pi .many (var 0) (pi .many (listOf (treeOf (var 1))) (ret .total (treeOf (var 2))))), [false, false, false]⟩]
+  safe := true
+  positive := [true]
+
+def forest : Module := { data := fun | 0 => some ListData | 1 => some TreeData | _ => none }
+
+theorem forest_simple : forest.Simple := by
+  refine ⟨fun _ => rfl, fun d D h => ?_⟩
+  match d with
+  | 0 =>
+    cases h
+    refine ⟨fun i h => by simp [ListData, Free] at h, 0, .positive rfl (Nat.le_refl 0) .done, ?_⟩
+    intro C hC
+    simp only [ListData, List.mem_cons, List.not_mem_nil, or_false] at hC
+    rcases hC with rfl | rfl
+    · exact ⟨fun i h => by simp [Free] at h, .positive rfl (.fields (.done rfl))⟩
+    · exact ⟨fun i h => by simp [Free] at h, .positive rfl (.fields (.recursive (by decide) (.var rfl)
+        (.recursive (by decide) (.self (.nested rfl (.var rfl) (.done (Nat.le_refl 0)))) (.done rfl))))⟩
+  | 1 =>
+    cases h
+    refine ⟨fun i h => by simp [TreeData, Free] at h, 0, .positive rfl (Nat.le_refl 0) .done, ?_⟩
+    intro C hC
+    simp only [TreeData, List.mem_cons, List.not_mem_nil, or_false] at hC
+    subst hC
+    exact ⟨fun i h => by simp [Free] at h, .positive rfl (.fields (.recursive (by decide) (.var rfl)
+      (.recursive (by decide) (.data (e := 0) (E := ListData) rfl (fun _ => rfl)
+        (.nested rfl (.self (.nested rfl (.var rfl) (.done (Nat.le_refl 0)))) (.done (Nat.le_refl 0)))) (.done rfl))))⟩
+  | n + 2 => cases h
+
+/-- What has to hold for the type itself and for its one parameter. -/
+theorem checked_one {d fields : Nat} {D : Data} {Q : Target → Prop} (self : Q (.data d)) (param : Q (.var fields)) :
+    ∀ t, Checked d D 1 fields t → Q t := by
+  intro t ht
+  cases ht with
+  | self => exact self
+  | @param j h =>
+    cases j with
+    | zero => exact param
+    | succ j => omega
+
+theorem forest_good : forest.Good := by
+  refine ⟨fun _ => rfl, ?_⟩
+  intro d D h
+  let a : Entry := ⟨.erased, type0, none, false, true⟩
+  let first : Entry := ⟨.many, var 0, none, false, false⟩
+  have type {M : Module} : Ok M (.term .erased [] (pi .erased type0 (ret .total type0)) (sort (.type 1)) .total Uses.none) :=
+    .tele (.telePi (l := 1) (s := .type 1) .sort (.teleRet .sort))
+  have param {d : Nat} {D : Data} : ∀ t, Checked d D 0 0 t → t.AbsentFrom type0 := by
+    intro t ht
+    cases ht with
+    | self => trivial
+    | param h => exact absurd h (Nat.not_lt_zero _)
+  match d with
+  | 0 =>
+    cases h
+    refine ⟨⟨_, type⟩, 0, ?_⟩
+    intro C hC
+    simp only [ListData, List.mem_cons, List.not_mem_nil, or_false] at hC
+    rcases hC with rfl | rfl
+    · exact .param (fun _ => ⟨0, Nat.le_refl 0, rfl⟩) param (.fields (.done rfl))
+    · refine .param (fun _ => ⟨0, Nat.le_refl 0, rfl⟩) param (.fields ?_)
+      refine .field (m := 0) (.var (p := .erased) (i := 0) (e := a) rfl rfl) (Nat.le_refl 0) (checked_one (.absent trivial) .var)
+        (fun _ => .safeVar (e := a) rfl rfl rfl) ?_
+      have list : Ok (forest.declaring 0 ListData) (.term .erased [first, a] (listOf (var 1)) type0 .total Uses.none) :=
+        .app (.dataName (D := ListData) rfl) (.argsErased (.var (p := .erased) (i := 1) (e := a) rfl rfl) .argsDone) .runsTotal
+      exact .field (m := 0) list (Nat.le_refl 0)
+        (checked_one (.data (E := ListData) (.inr rfl) (.unused trivial .done)) (.data (E := ListData) (.inr rfl) (.used rfl .var .done)))
+        (fun _ => .safeName (D := ListData) rfl rfl (.safeArgsArg (.safeVar (i := 1) (e := a) rfl rfl rfl) .safeArgsDone)) (.done rfl)
+  | 1 =>
+    cases h
+    refine ⟨⟨_, type⟩, 0, ?_⟩
+    intro C hC
+    simp only [TreeData, List.mem_cons, List.not_mem_nil, or_false] at hC
+    subst hC
+    refine .param (fun _ => ⟨0, Nat.le_refl 0, rfl⟩) param (.fields ?_)
+    refine .field (m := 0) (.var (p := .erased) (i := 0) (e := a) rfl rfl) (Nat.le_refl 0) (checked_one (.absent trivial) .var)
+      (fun _ => .safeVar (e := a) rfl rfl rfl) ?_
+    have tree : Ok (forest.declaring 1 TreeData) (.term .erased [first, a] (treeOf (var 1)) type0 .total Uses.none) :=
+      .app (.dataName (D := TreeData) rfl) (.argsErased (.var (p := .erased) (i := 1) (e := a) rfl rfl) .argsDone) .runsTotal
+    have trees : Ok (forest.declaring 1 TreeData) (.term .erased [first, a] (listOf (treeOf (var 1))) type0 .total Uses.none) :=
+      .app (.data (d := 0) (D := ListData) rfl) (.argsErased tree .argsDone) .runsTotal
+    refine .field (m := 0) trees (Nat.le_refl 0) (checked_one
+      (.data (E := ListData) (.inl rfl) (.used rfl (.data (E := TreeData) (.inr rfl) (.unused trivial .done)) .done))
+      (.data (E := ListData) (.inl rfl) (.used rfl (.data (E := TreeData) (.inr rfl) (.used rfl .var .done)) .done)))
+      (fun _ => .safeData (D := ListData) rfl rfl (.safeArgsArg
+        (.safeName (D := TreeData) rfl rfl (.safeArgsArg (.safeVar (i := 1) (e := a) rfl rfl rfl) .safeArgsDone)) .safeArgsDone)) (.done rfl)
+  | n + 2 => cases h
+
+abbrev nil (A : Term) : Term := app (atom (.ctor 0 0 [false])) (arg .erased A done)
+abbrev consOf (A first rest : Term) : Term :=
+  app (atom (.ctor 0 1 [false, false, false])) (arg .erased A (arg .many first (arg .many rest done)))
+abbrev treeNode (A value children : Term) : Term :=
+  app (atom (.ctor 1 0 [false, false, false])) (arg .erased A (arg .many value (arg .many children done)))
+
+section
+variable {p : Place} {Γ : Ctx} {A a b : Term} {U V : Uses}
+
+theorem list_type (hA : Ok forest (.term .erased Γ A type0 .total Uses.none)) : Ok forest (.term .erased Γ (listOf A) type0 .total Uses.none) :=
+  .app (.data (M := forest) (d := 0) (D := ListData) rfl) (.argsErased hA .argsDone) .runsTotal
+
+theorem tree_type (hA : Ok forest (.term .erased Γ A type0 .total Uses.none)) : Ok forest (.term .erased Γ (treeOf A) type0 .total Uses.none) :=
+  .app (.data (M := forest) (d := 1) (D := TreeData) rfl) (.argsErased hA .argsDone) .runsTotal
+end
+
+abbrev ints : Term := listOf (base .int)
+
+/-- `(lambda ([xs (List Int)]) (match xs [(Nil) 0] [(Cons first rest) (+ 1 (length rest))]))`, where `length` is the variable outside. -/
+def lengthFn : Term :=
+  let nothing := eq (base .bool) yes yes
+  lam .many ints (body .prog (mat 1 (var 0)
+    (case (lam .erased nothing (body .prog (int 0)))
+      (case (lam .many (base .int) (lam .many ints (lam .erased nothing (body .prog
+        (node (.app .prog) (prim .add) (arg .many (int 1)
+          (arg .many (node (.app .prog) (var 4) (arg .many (var 1) done)) done))))))) done))))
+
+abbrev lengthType : Term := pi .many ints (ret .prog (base .int))
+
+/-- `(letrec ((length ...)) (length (list 7 8 9)))` -/
+def lengthOf3 : Term :=
+  letRec lengthType lengthFn (node (.app .prog) (var 0) (arg .many
+    (consOf (base .int) (int 7) (consOf (base .int) (int 8) (consOf (base .int) (int 9) (nil (base .int))))) done))
+
+#guard lengthOf3.shown = .value (.int 3)
+
+theorem nil_ok {Γ : Ctx} : ∃ U, Ok forest (.term .runtime Γ (nil (base .int)) ints .total U) :=
+  ⟨_, .app (.ctor (M := forest) (d := 0) (c := 0) (D := ListData) rfl rfl) (.argsErased .base .argsDone) .runsTotal⟩
+
+theorem cons_ok {Γ : Ctx} (n : Int) {rest : Term} {U : Uses} (h : Ok forest (.term .runtime Γ rest ints .total U)) :
+    ∃ V, Ok forest (.term .runtime Γ (consOf (base .int) (int n) rest) ints .total V) :=
+  ⟨_, .app (.ctor (M := forest) (d := 0) (c := 1) (D := ListData) rfl rfl) (.argsErased .base
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int n)) (.argsTotal (π := .many) (by decide) h .argsDone))) .runsTotal⟩
+
+theorem lengthOf3_accepted : ∃ U, Ok forest (.term .runtime [] lengthOf3 (base .int) .prog U) := by
+  let loop : Entry := ⟨.many, lengthType, none, true, false⟩
+  let xs : Entry := ⟨.many, ints, none, false, false⟩
+  let first : Entry := ⟨.many, base .int, none, false, false⟩
+  let nothing : Entry := ⟨.erased, eq (base .bool) yes yes, none, false, false⟩
+  have int {Γ : Ctx} : Ok forest (.runs Γ (base .int) .prog) := .runsProg (l := 0) .base
+  have fnTele {Γ : Ctx} : Ok forest (.tele Γ lengthType (.type 0)) := .telePi (l := 0) (list_type .base) (.teleRet .base)
+  have again := Ok.app (M := forest) (p := .runtime) (Γ := [nothing, xs, first, xs, loop]) (f := var 4) (T := lengthType) (B := base .int)
+    (.late (i := 4) (e := loop) rfl rfl) (.argsTotal (π := .many) (by decide) (.var (i := 1) (e := xs) rfl rfl) .argsDone) int
+  have sum := Ok.app (M := forest) (p := .runtime) (Γ := [nothing, xs, first, xs, loop]) (f := prim .add) (T := Prim.ty .add) (B := base .int) .prim
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int 1)) (.argsProg (π := .many) (T := ret .total (base .int)) (by decide) again .argsDone)) int
+  have armNil := Ok.lamsLam (M := forest) (p := .runtime) (Γ := [xs, loop]) (π := .erased) (A := eq (base .bool) yes yes)
+    (Ok.lamsBody (ε := .prog) (.lit (l := .int 0)) rfl) rfl
+  have armCons := Ok.lamsLam (Ok.lamsLam (Ok.lamsLam (Ok.lamsBody (ε := .prog) sum rfl) rfl) (π := .many) rfl) (π := .many) rfl
+  have arms := Ok.casesCase (d := 0) (params := arg .erased (base .int) done) (v := none) (c := 0) (C := ListData.ctors[0]) (B := base .int) rfl armNil
+    (.casesCase (C := ListData.ctors[1]) rfl armCons .casesDone)
+  have use := Ok.matchProg (D := ListData) rfl (.var (p := .runtime) (Γ := [xs, loop]) (i := 0) (e := xs) rfl rfl) arms int
+  have fn := Ok.lam (M := forest) (p := .runtime) (Γ := [loop]) (T := lengthType) (s := .type 0) fnTele (.lamsLam (.lamsBody use rfl) rfl)
+  obtain ⟨_, l0⟩ := nil_ok (Γ := [loop])
+  obtain ⟨_, l1⟩ := cons_ok 9 l0
+  obtain ⟨_, l2⟩ := cons_ok 8 l1
+  obtain ⟨_, l3⟩ := cons_ok 7 l2
+  have call := Ok.app (M := forest) (p := .runtime) (Γ := [loop]) (f := var 0) (T := lengthType) (B := base .int)
+    (.late (i := 0) (e := loop) rfl rfl) (.argsTotal (π := .many) (by decide) l3 .argsDone) int
+  exact ⟨_, .letRec (l := 0) (A := lengthType) (B := base .int) (.tele fnTele) fn call int⟩
+
+theorem lengthOf3_never_wrong (n : Nat) : lengthOf3.run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := lengthOf3_accepted
+  exact never_wrong_simple forest_simple h n
+
+abbrev intTree : Term := treeOf (base .int)
+
+/-- `(Tree-children (Tree 1 (list (Tree 2 (Nil)))))` -/
+abbrev someTrees : Term :=
+  field 2 (treeNode (base .int) (int 1) (consOf intTree (treeNode (base .int) (int 2) (nil intTree)) (nil intTree)))
+
+/-- `(match (Tree-children tree) [(Nil) 0] [(Cons first rest) (Tree-value first)])`, where `tree` is `(Tree 1 (list (Tree 2 (Nil))))` -/
+def firstChild : Term :=
+  mat 1 someTrees
+    (case (lam .erased (eq (listOf intTree) someTrees (nil intTree)) (body .total (int 0)))
+      (case (lam .many intTree (lam .many (listOf intTree) (lam .erased (eq (listOf intTree) someTrees (consOf intTree (var 1) (var 0)))
+        (body .total (field 1 (var 2)))))) done))
+
+#guard firstChild.shown = .value (.int 2)
+
+theorem firstChild_accepted : ∃ U, Ok forest (.term .runtime [] firstChild (base .int) .total U) := by
+  have tree {Γ : Ctx} : Ok forest (.term .erased Γ intTree type0 .total Uses.none) := tree_type .base
+  have noTrees := Ok.app (M := forest) (p := .runtime) (Γ := []) (B := listOf intTree) (.ctor (d := 0) (c := 0) (D := ListData) rfl rfl)
+    (.argsErased tree .argsDone) .runsTotal
+  have node {a b : Term} {U V : Uses} (ha : Ok forest (.term .runtime [] a (base .int) .total U))
+      (hb : Ok forest (.term .runtime [] b (listOf intTree) .total V)) := Ok.app (M := forest) (p := .runtime) (Γ := []) (B := intTree)
+    (.ctor (d := 1) (c := 0) (D := TreeData) rfl rfl)
+    (.argsErased .base (.argsTotal (π := .many) (by decide) ha (.argsTotal (π := .many) (by decide) hb .argsDone))) .runsTotal
+  have one := Ok.app (M := forest) (p := .runtime) (Γ := []) (B := listOf intTree) (.ctor (d := 0) (c := 1) (D := ListData) rfl rfl)
+    (.argsErased tree (.argsTotal (π := .many) (by decide) (node (.lit (l := .int 2)) noTrees) (.argsTotal (π := .many) (by decide) noTrees .argsDone)))
+    .runsTotal
+  have children := Ok.field (M := forest) (D := TreeData) (i := 2) rfl rfl (node (.lit (l := .int 1)) one) rfl (.later .here) (fun h => by cases h) rfl
+  let child : Entry := ⟨.many, intTree, none, false, false⟩
+  let rest : Entry := ⟨.many, listOf intTree, none, false, false⟩
+  have armNil := Ok.lamsLam (M := forest) (p := .runtime) (Γ := []) (π := .erased) (A := eq (listOf intTree) someTrees (nil intTree))
+    (Ok.lamsBody (ε := .total) (.lit (l := .int 0)) rfl) rfl
+  let proof : Entry := ⟨.erased, eq (listOf intTree) someTrees (consOf intTree (var 1) (var 0)), none, false, false⟩
+  have value := Ok.field (M := forest) (p := .runtime) (Γ := [proof, rest, child]) (D := TreeData) (i := 1) (A := base .int) rfl rfl
+    (.var (i := 2) (e := child) rfl rfl) rfl .here (fun h => by cases h) rfl
+  have armCons := Ok.lamsLam (Ok.lamsLam (Ok.lamsLam (Ok.lamsBody (ε := .total) value rfl) rfl) (π := .many) rfl) (π := .many) rfl
+  exact ⟨_, .matchTotal (D := ListData) (B := base .int) rfl rfl children
+    (.casesCase (C := ListData.ctors[0]) rfl armNil (.casesCase (C := ListData.ctors[1]) rfl armCons .casesDone)) (s := .type 0) .base .runsTotal⟩
+
+theorem firstChild_never_wrong (n : Nat) : firstChild.run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := firstChild_accepted
+  exact never_wrong_simple forest_simple h n
+
+/-! ### Callbacks and mutable fields -/
+
+abbrev widget : Term := dataType 0 done
+abbrev button : Term := dataType 1 done
+abbrev treeItem : Term := dataType 2 done
+
+/-- `(-> (A) Int)` -/
+abbrev handlerOf (A : Term) : Term := pi .many A (ret .prog (base .int))
+
+/-- `(struct: Widget ([size Int] [on-click (-> (Widget) Int)]))` -/
+def Widget : Data where
   ty := ret .total type0
-  ctors := [⟨ret .total (dataType 0 done), []⟩, ⟨pi .many (dataType 0 done) (ret .total (dataType 0 done)), [false]⟩]
+  ctors := [⟨pi .many (base .int) (pi .many (handlerOf widget) (ret .total widget)), [false, false]⟩]
 
-theorem num_not_simple : ¬ Module.Simple { data := fun | 0 => some Num | _ => none } := by
+/-- `(struct: Button ([size Int] [on-click (-> (Button) Int) #:mutable]))` -/
+def Button : Data where
+  ty := ret .total type0
+  ctors := [⟨pi .many (base .int) (pi .many (handlerOf button) (ret .prog button)), [false, true]⟩]
+
+/-- `(struct: Item ([value Int] [parent (U Item Nil) #:mutable]))` -/
+def TreeItem : Data where
+  ty := ret .total type0
+  ctors := [⟨pi .many (base .int) (pi .many (nullable treeItem) (ret .prog treeItem)), [false, true]⟩]
+
+/-- `(struct: Holder ([value Any #:mutable]))`, which untyped code may get -/
+def Holder : Data where
+  ty := ret .total type0
+  ctors := [⟨pi .many (base .any) (ret .prog (dataType 3 done)), [true]⟩]
+  safe := true
+
+def screen : Module := { data := fun | 0 => some Widget | 1 => some Button | 2 => some TreeItem | 3 => some Holder | _ => none }
+
+theorem screen_simple : screen.Simple := by
+  refine ⟨fun _ => rfl, fun d D h => ?_⟩
+  match d with
+  | 0 =>
+    cases h
+    refine ⟨fun i h => by simp [Widget, Free] at h, 0, .done, ?_⟩
+    intro C hC
+    simp only [Widget, List.mem_cons, List.not_mem_nil, or_false] at hC
+    subst hC
+    exact ⟨fun i h => by simp [Free] at h, .fields (.field .base (Nat.le_refl 0) (fun h => by cases h)
+      (.recursive (by decide) (.program rfl (.takes (.self (.done (Nat.le_refl 0))) (.gives (.plain .base (Nat.le_refl 0) fun h => by cases h))))
+        (.done rfl)))⟩
+  | 1 =>
+    cases h
+    refine ⟨fun i h => by simp [Button, Free] at h, 0, .done, ?_⟩
+    intro C hC
+    simp only [Button, List.mem_cons, List.not_mem_nil, or_false] at hC
+    subst hC
+    exact ⟨fun i h => by simp [Free] at h, .fields (.field .base (Nat.le_refl 0) (fun h => by cases h)
+      (.cell (T := ret .prog button)
+        (.program rfl (.takes (.self (.done (Nat.le_refl 0))) (.gives (.plain .base (Nat.le_refl 0) fun h => by cases h))))
+        (fun h => by cases h) (.done rfl)))⟩
+  | 2 =>
+    cases h
+    refine ⟨fun i h => by simp [TreeItem, Free] at h, 0, .done, ?_⟩
+    intro C hC
+    simp only [TreeItem, List.mem_cons, List.not_mem_nil, or_false] at hC
+    subst hC
+    exact ⟨fun i h => by simp [Free] at h, .fields (.field .base (Nat.le_refl 0) (fun h => by cases h)
+      (.cell (T := ret .prog treeItem) (.nullable (.self (.done (Nat.le_refl 0)))) (fun h => by cases h) (.done rfl)))⟩
+  | 3 =>
+    cases h
+    refine ⟨fun i h => by simp [Holder, Free] at h, 0, .done, ?_⟩
+    intro C hC
+    simp only [Holder, List.mem_cons, List.not_mem_nil, or_false] at hC
+    subst hC
+    exact ⟨fun i h => by simp [Free] at h, .fields
+      (.cell (T := ret .prog (dataType 3 done)) (.plain .base (Nat.le_refl 0) fun _ => .safeBase) (fun _ => .refl) (.done rfl))⟩
+  | n + 4 => cases h
+
+/-- A type of the module. -/
+theorem screen_type {d : Nat} {D : Data} {Γ : Ctx} (hD : screen.data d = some D) (ty : D.ty = ret .total type0) :
+    Ok screen (.term .erased Γ (dataType d done) type0 .total Uses.none) := by
+  have h := Ok.data (M := screen) (Γ := Γ) hD
+  rw [ty] at h
+  exact .app h .argsDone .runsTotal
+
+theorem screen_int {Γ : Ctx} : Ok screen (.runs Γ (base .int) .prog) := .runsProg (l := 0) .base
+
+/-- `(lambda ([self A]) self.size)` -/
+abbrev sizeFn (A : Term) : Term := lam .many A (body .prog (field 0 (var 0)))
+
+/-- `(let ((w (Widget 5 (lambda ([self Widget]) self.size)))) (w.on-click w))` -/
+def clickWidget : Term :=
+  letRun .many false widget (call2 (atom (.ctor 0 0 [false, false])) (int 5) (sizeFn widget))
+    (node (.app .prog) (field 1 (var 0)) (arg .many (var 0) done))
+
+#guard clickWidget.shown = .value (.int 5)
+
+theorem clickWidget_accepted : ∃ U, Ok screen (.term .runtime [] clickWidget (base .int) .prog U) := by
+  let self : Entry := ⟨.many, widget, none, false, false⟩
+  have type {Γ : Ctx} : Ok screen (.term .erased Γ widget type0 .total Uses.none) := screen_type (D := Widget) rfl rfl
+  have w {Γ : Ctx} := Ok.var (M := screen) (p := .runtime) (Γ := self :: Γ) (i := 0) (e := self) rfl rfl
+  have fnType {Γ : Ctx} : Ok screen (.tele Γ (handlerOf widget) (.type 0)) := .telePi (l := 0) type (.teleRet .base)
+  have size := Ok.fieldProg (M := screen) (D := Widget) (i := 0) rfl rfl (w (Γ := [])) rfl .here (by decide) (by decide) screen_int
+  have fn := Ok.lam (M := screen) (p := .runtime) (Γ := []) (s := .type 0) fnType (.lamsLam (.lamsBody size rfl) rfl)
+  have made := Ok.app (M := screen) (p := .runtime) (Γ := []) (B := widget) (.ctor (d := 0) (c := 0) (D := Widget) rfl rfl)
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int 5)) (.argsTotal (π := .many) (by decide) fn .argsDone)) .runsTotal
+  have handler := Ok.fieldProg (M := screen) (D := Widget) (i := 1) (A := handlerOf widget) rfl rfl (w (Γ := [])) rfl
+    (.later (T := pi .many (handlerOf widget) (ret .total widget)) .here) (by decide) (by decide) (.runsProg (l := 0) (.tele fnType))
+  have click := Ok.app (M := screen) (p := .runtime) (B := base .int) handler (.argsTotal (π := .many) (by decide) (w (Γ := [])) .argsDone) screen_int
+  exact ⟨_, .letProg (π := .many) (l := 0) (B := base .int) (by decide) type (.asProg made (.runsProg (l := 0) type)) click rfl screen_int⟩
+
+theorem clickWidget_never_wrong (n : Nat) : clickWidget.run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := clickWidget_accepted
+  exact never_wrong_simple screen_simple h n
+
+/-- `(let ((b (Button 5 (lambda ([self Button]) 0)))) (begin (set! b.on-click handler) (b.on-click b)))` -/
+def clickButton (handler : Term) : Term :=
+  letRun .many false button (node (.app .prog) (atom (.ctor 1 0 [false, true]))
+      (arg .many (int 5) (arg .many (lam .many button (body .prog (int 0))) done)))
+    (letRun .many false (base .void) (node (.setField 1) (var 0) handler)
+      (node (.app .prog) (field 1 (var 1)) (arg .many (var 1) done)))
+
+/-- `(lambda ([self Button]) (self.on-click self))`: as the handler of a button, it calls itself without a `letrec`. -/
+def clickAgain : Term := lam .many button (body .prog (node (.app .prog) (field 1 (var 0)) (arg .many (var 0) done)))
+
+#guard (clickButton (sizeFn button)).shown = .value (.int 5)
+-- This is why reading a mutable field is not total.
+#guard (clickButton clickAgain).shown = .unfinished
+
+theorem button_type {Γ : Ctx} : Ok screen (.term .erased Γ button type0 .total Uses.none) := screen_type (D := Button) rfl rfl
+
+theorem handler_type {Γ : Ctx} : Ok screen (.tele Γ (handlerOf button) (.type 0)) := .telePi (l := 0) button_type (.teleRet .base)
+
+/-- Calling the handler of a button with the button itself. -/
+theorem click_ok {Γ : Ctx} {i : Nat} (h : Γ[i]? = some ⟨.many, button, none, false, false⟩) :
+    ∃ U, Ok screen (.term .runtime Γ (node (.app .prog) (field 1 (var i)) (arg .many (var i) done)) (base .int) .prog U) :=
+  have b := Ok.var (M := screen) (p := .runtime) h rfl
+  ⟨_, .app (T := handlerOf button)
+    (.fieldProg (D := Button) (i := 1) rfl rfl b rfl (.later (T := pi .many (handlerOf button) (ret .prog button)) .here) (by decide) (by decide)
+      (.runsProg (l := 0) (.tele handler_type)))
+    (.argsTotal (π := .many) (by decide) b .argsDone) screen_int⟩
+
+theorem clickButton_accepted {handler : Term} {U : Uses}
+    (h : Ok screen (.term .runtime [⟨.many, button, none, false, false⟩] handler (handlerOf button) .total U)) :
+    ∃ U, Ok screen (.term .runtime [] (clickButton handler) (base .int) .prog U) := by
+  let b : Entry := ⟨.many, button, none, false, false⟩
+  let unit : Entry := ⟨.many, base .void, none, false, false⟩
+  have first := Ok.lam (M := screen) (p := .runtime) (Γ := []) (s := .type 0) handler_type
+    (.lamsLam (.lamsBody (.asProg (.lit (l := .int 0)) screen_int) rfl) rfl)
+  have made := Ok.app (M := screen) (p := .runtime) (Γ := []) (B := button) (.ctor (d := 1) (c := 0) (D := Button) rfl rfl)
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int 5)) (.argsTotal (π := .many) (by decide) first .argsDone)) (.runsProg (l := 0) button_type)
+  have set := Ok.setField (M := screen) (p := .runtime) (Γ := [b]) (D := Button) (i := 1) rfl rfl (.var (i := 0) (e := b) rfl rfl) rfl
+    (.later (T := pi .many (handlerOf button) (ret .prog button)) .here) rfl h
+  obtain ⟨_, click⟩ := click_ok (Γ := [unit, b]) (i := 1) rfl
+  have both := Ok.letProg (π := .many) (l := 0) (B := base .int) (by decide) .base set click rfl screen_int
+  exact ⟨_, .letProg (π := .many) (l := 0) (B := base .int) (by decide) button_type made both rfl screen_int⟩
+
+theorem clickButton_never_wrong (n : Nat) : (clickButton (sizeFn button)).run n ≠ .wrong := by
+  let self : Entry := ⟨.many, button, none, false, false⟩
+  have size := Ok.fieldProg (M := screen) (p := .runtime) (Γ := [self, self]) (D := Button) (i := 0) rfl rfl (.var (i := 0) (e := self) rfl rfl) rfl .here
+    (by decide) (by decide) screen_int
+  obtain ⟨_, h⟩ := clickButton_accepted (.lam (s := .type 0) handler_type (.lamsLam (.lamsBody size rfl) rfl))
+  exact never_wrong_simple screen_simple h n
+
+/-- It runs forever, which is not wrong. -/
+theorem clickAgain_never_wrong (n : Nat) : (clickButton clickAgain).run n ≠ .wrong := by
+  let self : Entry := ⟨.many, button, none, false, false⟩
+  obtain ⟨_, click⟩ := click_ok (Γ := [self, self]) (i := 0) rfl
+  obtain ⟨_, h⟩ := clickButton_accepted (.lam (s := .type 0) handler_type (.lamsLam (.lamsBody click rfl) rfl))
+  exact never_wrong_simple screen_simple h n
+
+/-- `(let* ((a (Item 7 nil)) (_ (set! a.parent a)) (p a.parent)) (if (nil? p) 0 p.value))`: an item that is its own parent -/
+def ownParent : Term :=
+  let test := app (prim .isNil) (arg .erased (nullable treeItem) (arg .many (var 0) done))
+  letRun .many false treeItem (node (.app .prog) (atom (.ctor 2 0 [false, true])) (arg .many (int 7) (arg .many (up (nullable treeItem) (lit .nil)) done)))
+    (letRun .many false (base .void) (node (.setField 1) (var 0) (up (nullable treeItem) (var 0)))
+      (letRun .many false (nullable treeItem) (field 1 (var 1))
+        (ite test (eq (base .bool) test yes) (int 0) (eq (base .bool) test no) (field 0 (down treeItem (var 1) (var 0))))))
+
+#guard ownParent.shown = .value (.int 7)
+
+theorem ownParent_accepted : ∃ U, Ok screen (.term .runtime [] ownParent (base .int) .prog U) := by
+  let a : Entry := ⟨.many, treeItem, none, false, false⟩
+  let unit : Entry := ⟨.many, base .void, none, false, false⟩
+  let p : Entry := ⟨.many, nullable treeItem, none, false, false⟩
+  let some : Entry := ⟨.erased, eq (base .bool) (app (prim .isNil) (arg .erased (nullable treeItem) (arg .many (var 0) done))) no, none, false, false⟩
+  have type {Γ : Ctx} : Ok screen (.term .erased Γ treeItem type0 .total Uses.none) := screen_type (D := TreeItem) rfl rfl
+  have parent {Γ : Ctx} : Ok screen (.term .erased Γ (nullable treeItem) type0 .total Uses.none) := .nullable (l := 0) type
+  have made := Ok.app (M := screen) (p := .runtime) (Γ := []) (B := treeItem) (.ctor (d := 2) (c := 0) (D := TreeItem) rfl rfl)
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int 7))
+      (.argsTotal (π := .many) (by decide) (.up (.lit (l := .nil)) .subNil (s := .type 0) parent) .argsDone)) (.runsProg (l := 0) type)
+  have at_parent : PlainFieldType 0 (pi .many (base .int) (pi .many (nullable treeItem) (ret .prog treeItem))) 1 .many (nullable treeItem) :=
+    .later (T := pi .many (nullable treeItem) (ret .prog treeItem)) .here
+  have set := Ok.setField (M := screen) (p := .runtime) (Γ := [a]) (D := TreeItem) (i := 1) rfl rfl (.var (i := 0) (e := a) rfl rfl) rfl at_parent rfl
+    (.up (.var (i := 0) (e := a) rfl rfl) .subSome (s := .type 0) parent)
+  have read := Ok.fieldProg (M := screen) (p := .runtime) (Γ := [unit, a]) (D := TreeItem) (i := 1) rfl rfl (.var (i := 1) (e := a) rfl rfl) rfl at_parent
+    (by decide) (by decide) (.runsProg (l := 0) parent)
+  have test := Ok.app (M := screen) (p := .runtime) (Γ := [p, unit, a]) (T := Prim.ty .isNil) (B := base .bool) .prim
+    (.argsErased (A := type0) parent (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := p) rfl rfl) .argsDone)) .runsTotal
+  have found := Ok.down (M := screen) (p := .runtime) (Γ := [some, p, unit, a]) (x := var 1) (q := var 0) (B := treeItem)
+    (.var (i := 1) (e := p) rfl rfl) (.notNil treeItem (var 1)) (.var (p := .erased) (i := 0) (e := some) rfl rfl)
+  have value := Ok.fieldProg (M := screen) (D := TreeItem) (i := 0) (A := base .int) rfl rfl found rfl .here (by decide) (by decide) screen_int
+  have branches := Ok.iteTotal (B := base .int) test rfl rfl (.asProg (.lit (l := .int 0)) screen_int) rfl value rfl screen_int
+  have inner := Ok.letProg (π := .many) (l := 0) (B := base .int) (by decide) parent read branches rfl screen_int
+  have both := Ok.letProg (π := .many) (l := 0) (B := base .int) (by decide) .base set inner rfl screen_int
+  exact ⟨_, .letProg (π := .many) (l := 0) (B := base .int) (by decide) type made both rfl screen_int⟩
+
+theorem ownParent_never_wrong (n : Nat) : ownParent.run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := ownParent_accepted
+  exact never_wrong_simple screen_simple h n
+
+/-! ### A frozen struct -/
+
+abbrev holder : Term := dataType 3 done
+
+/-- `(let* ((h (Holder 1)) (_ (table-freeze! h))) rest)`, where `h` is variable 1 of `rest` -/
+def withFrozen (rest : Term) : Term :=
+  letRun .many false holder (node (.app .prog) (atom (.ctor 3 0 [true])) (arg .many (up (base .any) (int 1)) done))
+    (letRun .many false (base .any) (node (.app .prog) (prim .freeze) (arg .many (up (base .any) (var 0)) done)) rest)
+
+/-- `(set! h.value 2)` -/
+def writeFrozen : Term := node (.setField 0) (var 1) (up (base .any) (int 2))
+
+-- The write is an ordinary error, also in typed code. Reading still works.
+#guard (withFrozen writeFrozen).shown = .error "immutable"
+#guard (withFrozen (field 0 (var 1))).shown = .value (.int 1)
+#guard (node (.app .prog) (prim .freeze) (arg .many (int 1) done)).shown = .error "wrong type"
+
+theorem writeFrozen_accepted : ∃ U, Ok screen (.term .runtime [] (withFrozen writeFrozen) (base .void) .prog U) := by
+  let h : Entry := ⟨.many, holder, none, false, false⟩
+  let result : Entry := ⟨.many, base .any, none, false, false⟩
+  have type {Γ : Ctx} : Ok screen (.term .erased Γ holder type0 .total Uses.none) := screen_type (D := Holder) rfl rfl
+  have any {Γ : Ctx} (n : Int) : Ok screen (.term .runtime Γ (up (base .any) (int n)) (base .any) .total Uses.none) :=
+    .up (.lit (l := .int n)) (.subAny .base .safeBase) (s := .type 0) .base
+  have made := Ok.app (M := screen) (p := .runtime) (Γ := []) (B := holder) (.ctor (d := 3) (c := 0) (D := Holder) rfl rfl)
+    (.argsTotal (π := .many) (by decide) (any 1) .argsDone) (.runsProg (l := 0) type)
+  have asAny := Ok.up (M := screen) (p := .runtime) (Γ := [h]) (B := base .any) (.var (i := 0) (e := h) rfl rfl)
+    (.subAny type (.safeData (D := Holder) rfl rfl .safeArgsDone)) (s := .type 0) .base
+  have freeze := Ok.app (M := screen) (p := .runtime) (Γ := [h]) (T := Prim.ty .freeze) (B := base .any) .prim
+    (.argsTotal (π := .many) (by decide) asAny .argsDone) (.runsProg (l := 0) .base)
+  have write := Ok.setField (M := screen) (p := .runtime) (Γ := [result, h]) (D := Holder) (i := 0) rfl rfl (.var (i := 1) (e := h) rfl rfl) rfl .here rfl
+    (any 2)
+  have void {Γ : Ctx} : Ok screen (.runs Γ (base .void) .prog) := .runsProg (l := 0) .base
+  have inner := Ok.letProg (π := .many) (l := 0) (B := base .void) (by decide) .base freeze write rfl void
+  exact ⟨_, .letProg (π := .many) (l := 0) (B := base .void) (by decide) type made inner rfl void⟩
+
+theorem writeFrozen_never_wrong (n : Nat) : (withFrozen writeFrozen).run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := writeFrozen_accepted
+  exact never_wrong_simple screen_simple h n
+
+/-! ### Effects -/
+
+abbrev askType : Term := effect (base .int) (base .int)
+abbrev answerType : Term := pi .many (base .int) (ret .prog (base .int))
+/-- `(Resume Int Int)` -/
+abbrev resumeType : Term := resumption (base .int) (base .int)
+
+/-- `(+ (perform Ask 5) 1)`, where `Ask` is variable `i` -/
+abbrev question (i : Nat) : Term :=
+  node (.app .prog) (prim .add) (arg .many (perform (var i) (int 5)) (arg .many (int 1) done))
+
+/-- `(let ((Ask (make-effect))) rest)` -/
+def withAsk (rest : Term) : Term :=
+  letRun .many false askType (node (.app .prog) (prim .makeEffect) (arg .erased (base .int) (arg .erased (base .int) done))) rest
+
+/-- `(handle (+ (perform Ask 5) 1) ((Ask n k) t))`, where `k` is variable 0 of `t` and `n` is variable 1 -/
+def asking (t : Term) : Term :=
+  withAsk (node .handle (question 0) (arm .many (var 0) (base .int) resumeType t done))
+
+/-- `(k x)`. A continuation can be used as a function. -/
+abbrev resumeWith (x : Term) : Term := node (.app .prog) (up answerType (var 0)) (arg .many x done)
+
+/-- `(+ (k 1) (k 2))` -/
+def twice : Term := node (.app .prog) (prim .add) (arg .many (resumeWith (int 1)) (arg .many (resumeWith (int 2)) done))
+
+#guard (asking (resumeWith (var 1))).shown = .value (.int 6)
+-- An arm that does not use `k` leaves the body.
+#guard (asking (var 1)).shown = .value (.int 5)
+-- `k` works once. After that, it is an ordinary error.
+#guard (asking twice).shown = .error "continuation used"
+#guard (withAsk (question 0)).shown = .error "unhandled effect"
+
+theorem question_ok {M : Module} {Γ : Ctx} {i : Nat} (h : Γ[i]? = some ⟨.many, askType, none, false, false⟩) :
+    ∃ U, Ok M (.term .runtime Γ (question i) (base .int) .prog U) :=
+  have int {Γ : Ctx} : Ok M (.runs Γ (base .int) .prog) := .runsProg (l := 0) .base
+  ⟨_, .app (T := Prim.ty .add) .prim (.argsProg (π := .many) (T := pi .many (base .int) (ret .total (base .int))) (by decide)
+    (.perform (Q := base .int) (R := base .int) (.var h rfl) (.lit (l := .int 5)) int)
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int 1)) .argsDone)) int⟩
+
+theorem withAsk_ok {M : Module} {rest : Term} {U : Uses}
+    (h : Ok M (.term .runtime [⟨.many, askType, none, false, false⟩] rest (base .int) .prog U)) :
+    ∃ U, Ok M (.term .runtime [] (withAsk rest) (base .int) .prog U) := by
+  have type {Γ : Ctx} : Ok M (.term .erased Γ askType type0 .total Uses.none) := .effect .base .base
+  have made := Ok.app (M := M) (p := .runtime) (Γ := []) (T := Prim.ty .makeEffect) (B := askType) .prim
+    (.argsErased (A := type0) .base (.argsErased (A := type0) .base .argsDone)) (.runsProg (l := 0) type)
+  exact ⟨_, .letProg (π := .many) (l := 0) (B := base .int) (by decide) type made h (by simp [Count.allows]) (.runsProg (l := 0) .base)⟩
+
+/-- Any arm of the right type is allowed. -/
+theorem asking_ok {M : Module} {t : Term} {ε : Mode} {U : Uses} (h : Ok M (.term .runtime
+    [⟨.many, resumeType, none, false, false⟩, ⟨.many, base .int, none, false, false⟩, ⟨.many, askType, none, false, false⟩] t (base .int) ε U)) :
+    ∃ U, Ok M (.term .runtime [] (asking t) (base .int) .prog U) := by
+  let ask : Entry := ⟨.many, askType, none, false, false⟩
+  obtain ⟨_, body⟩ := question_ok (M := M) (Γ := [ask]) (i := 0) rfl
+  exact withAsk_ok (.handle body (.armsArm (l := 0) (B := base .int) (R := base .int) (.var (i := 0) (e := ask) rfl rfl) rfl
+    (.resumption .base .base) h (by simp [Count.allows]) .armsDone) (.runsProg (l := 0) .base))
+
+theorem resumeWith_ok {M : Module} {Γ : Ctx} {x : Term} {U : Uses} (hx : Ok M (.term .runtime (⟨.many, resumeType, none, false, false⟩ :: Γ) x (base .int) .total U)) :
+    ∃ U, Ok M (.term .runtime (⟨.many, resumeType, none, false, false⟩ :: Γ) (resumeWith x) (base .int) .prog U) :=
+  ⟨_, .app (T := answerType) (.up (.var (i := 0) (e := ⟨.many, resumeType, none, false, false⟩) rfl rfl) .subResumption (s := .type 0)
+      (.tele (.telePi (l := 0) .base (.teleRet .base))))
+    (.argsTotal (π := .many) (by decide) hx .argsDone) (.runsProg (l := 0) .base)⟩
+
+theorem resuming_never_wrong (n : Nat) : (asking (resumeWith (var 1))).run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := resumeWith_ok (M := {}) (x := var 1) (Γ := [⟨.many, base .int, none, false, false⟩, ⟨.many, askType, none, false, false⟩]) (.var (i := 1) (e := ⟨.many, base .int, none, false, false⟩) rfl rfl)
+  obtain ⟨_, h⟩ := asking_ok h
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
+
+theorem leaving_never_wrong (n : Nat) : (asking (var 1)).run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := asking_ok (M := {}) (t := var 1) (.var (i := 1) (e := ⟨.many, base .int, none, false, false⟩) rfl rfl)
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
+
+theorem twice_never_wrong (n : Nat) : (asking twice).run n ≠ .wrong := by
+  obtain ⟨_, first⟩ := resumeWith_ok (M := {}) (x := int 1) (Γ := [⟨.many, base .int, none, false, false⟩, ⟨.many, askType, none, false, false⟩]) (.lit (l := .int 1))
+  obtain ⟨_, second⟩ := resumeWith_ok (M := {}) (x := int 2) (Γ := [⟨.many, base .int, none, false, false⟩, ⟨.many, askType, none, false, false⟩]) (.lit (l := .int 2))
+  obtain ⟨_, h⟩ := asking_ok (M := {}) (t := twice) (.app (T := Prim.ty .add) .prim
+    (.argsProg (π := .many) (T := pi .many (base .int) (ret .total (base .int))) (by decide) first
+      (.argsProg (π := .many) (T := ret .total (base .int)) (by decide) second .argsDone)) (.runsProg (l := 0) .base))
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
+
+theorem unhandled_never_wrong (n : Nat) : (withAsk (question 0)).run n ≠ .wrong := by
+  obtain ⟨_, h⟩ := question_ok (M := {}) (Γ := [⟨.many, askType, none, false, false⟩]) (i := 0) rfl
+  obtain ⟨_, h⟩ := withAsk_ok h
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
+
+/-- `(let ((again (effect/copy k))) (+ (k 1) (again 2)))` -/
+def bothWays : Term :=
+  letRun .many false resumeType (node (.app .prog) (prim .copy) (arg .erased (base .int) (arg .erased (base .int) (arg .many (var 0) done))))
+    (node (.app .prog) (prim .add) (arg .many (node (.app .prog) (up answerType (var 1)) (arg .many (int 1) done))
+      (arg .many (resumeWith (int 2)) done)))
+
+/-- `(begin (effect/cancel k) (k 1))` -/
+def cancelled : Term :=
+  letRun .many false (base .void) (node (.app .prog) (prim .cancel) (arg .erased (base .int) (arg .erased (base .int) (arg .many (var 0) done))))
+    (node (.app .prog) (up answerType (var 1)) (arg .many (int 1) done))
+
+#guard (asking bothWays).shown = .value (.int 5)
+#guard (asking cancelled).shown = .error "continuation used"
+
+theorem bothWays_never_wrong (n : Nat) : (asking bothWays).run n ≠ .wrong := by
+  let k : Entry := ⟨.many, resumeType, none, false, false⟩
+  let rest : Ctx := [⟨.many, base .int, none, false, false⟩, ⟨.many, askType, none, false, false⟩]
+  have runs {Γ : Ctx} : Ok {} (.runs Γ (base .int) .prog) := .runsProg (l := 0) .base
+  have type {Γ : Ctx} : Ok {} (.term .erased Γ resumeType type0 .total Uses.none) := .resumption .base .base
+  have copy := Ok.app (M := {}) (p := .runtime) (Γ := k :: rest) (T := Prim.ty .copy) (B := resumeType) .prim
+    (.argsErased (A := type0) .base (.argsErased (A := type0) .base
+      (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := k) rfl rfl) .argsDone))) (.runsProg (l := 0) type)
+  have first := Ok.app (M := {}) (p := .runtime) (Γ := k :: k :: rest) (T := answerType) (B := base .int)
+    (.up (.var (i := 1) (e := k) rfl rfl) .subResumption (s := .type 0) (.tele (.telePi (l := 0) .base (.teleRet .base))))
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int 1)) .argsDone) runs
+  obtain ⟨_, second⟩ := resumeWith_ok (M := {}) (x := int 2) (Γ := k :: rest) (.lit (l := .int 2))
+  have sum := Ok.app (B := base .int) (T := Prim.ty .add) .prim
+    (.argsProg (π := .many) (T := pi .many (base .int) (ret .total (base .int))) (by decide) first
+      (.argsProg (π := .many) (T := ret .total (base .int)) (by decide) second .argsDone)) runs
+  obtain ⟨_, h⟩ := asking_ok (M := {}) (t := bothWays)
+    (.letProg (π := .many) (l := 0) (B := base .int) (by decide) type copy sum (by simp [Count.allows]) runs)
+  exact never_wrong_simple (.of_none fun _ => rfl) h n
+
+/-- `effect/copy` does not get an ordinary function. The library calls its argument with a marker, which an `(-> (Int) Int)` would take for
+an `Int`. -/
+theorem function_not_resumption : ¬ Ok {} (.sub [] answerType resumeType) := by
   intro h
-  obtain ⟨_, _, ctors⟩ := h 0 Num rfl
-  obtain ⟨_, next⟩ := ctors _ (.tail _ (.head _))
-  cases next with
-  | fields next =>
-    cases next with
-    | field hA =>
+  let _ : Decls := ⟨fun _ => none⟩
+  have facts : Module.Facts {} := ⟨fun _ => rfl, fun _ _ h => by cases h⟩
+  have tele : Ok {} (.term .erased [] answerType type0 .total Uses.none) := .tele (.telePi (l := 0) .base (.teleRet .base))
+  obtain ⟨P, hP⟩ := (SemType.of (sound facts tele rfl var (.nil _))).means
+  obtain ⟨_, ⟨l, hR⟩, rfl⟩ := hP.function_inv (b := false) (n := 1) rfl
+  let f : Term := lam .many (base .int) (body .prog (int 0))
+  have mem := (sound facts h var (.nil _) _ _ hP ⟨0, .resumption _ _⟩).1 f
+    ⟨fun _ => ⟨f, .refl _, rfl⟩, Calls.pi_intro ⟨l, hR⟩ fun _ _ _ _ _ h => h.program _⟩
+  obtain ⟨n, x⟩ := mem
+  obtain ⟨_, _, e, _, _⟩ := Steps.bind_inv x
+  cases e
+
+/-! ### Definitions -/
+
+abbrev testType : Term := pi .many (base .int) (ret .prog (base .bool))
+
+/-- `(lambda ([n Int]) (if (< n 1) last (other (+ n -1))))`, where `other` is variable `i` outside of the function. -/
+def alternate (i : Nat) (last : Bool) : Term :=
+  lam .many (base .int) (body .prog (ite (isLast 0) (eq (base .bool) (isLast 0) yes) (lit (.bool last)) (eq (base .bool) (isLast 0) no)
+    (node (.app .prog) (var (i + 2)) (arg .many (call2 (prim .add) (var 1) (int (-1))) done))))
+
+/-- `(define: (even? [n Int]) -> Bool (if (< n 1) #t (odd? (+ n -1))))`, and `odd?` likewise. Each calls the other one. -/
+def parity : List Item :=
+  [.declare testType, .declare testType, .run (base .void) (node .assign (var 1) (alternate 0 true)),
+    .run (base .void) (node .assign (var 1) (alternate 2 false))]
+
+/-- `(even? k)` -/
+def isEven (k : Int) : Term := node (.app .prog) (var 3) (arg .many (int k) done)
+
+#guard (program parity (isEven 4)).shown = .value (.bool true)
+#guard (program parity (isEven 7)).shown = .value (.bool false)
+-- A call before the definition has run is an ordinary error.
+#guard (program (parity.take 3) (node (.app .prog) (var 2) (arg .many (int 4) done))).shown = .error "variable used before its definition"
+
+theorem testType_ok {M : Module} {Γ : Ctx} : Ok M (.tele Γ testType (.type 0)) := .telePi (l := 0) .base (.teleRet .base)
+
+theorem alternate_ok {M : Module} {Γ : Ctx} {i : Nat} (last : Bool) (h : Γ[i]? = some ⟨.many, testType, none, true, false⟩) :
+    ∃ U, Ok M (.term .runtime Γ (alternate i last) testType .total U) := by
+  let n : Entry := ⟨.many, base .int, none, false, false⟩
+  let proof : Entry := ⟨.erased, eq (base .bool) (isLast 0) no, none, false, false⟩
+  have bool {Γ : Ctx} : Ok M (.runs Γ (base .bool) .prog) := .runsProg (l := 0) .base
+  have test := Ok.app (M := M) (p := .runtime) (Γ := n :: Γ) (f := prim .less) (T := Prim.ty .less) (B := base .bool) .prim
+    (.argsTotal (π := .many) (by decide) (.var (i := 0) (e := n) rfl rfl) (.argsTotal (π := .many) (by decide) (.lit (l := .int 1)) .argsDone))
+    .runsTotal
+  have less := Ok.app (M := M) (p := .runtime) (Γ := proof :: n :: Γ) (f := prim .add) (T := Prim.ty .add) (B := base .int) .prim
+    (.argsTotal (π := .many) (by decide) (.var (i := 1) (e := n) rfl rfl)
+      (.argsTotal (π := .many) (by decide) (.lit (l := .int (-1))) .argsDone))
+    .runsTotal
+  have other := Ok.app (M := M) (p := .runtime) (Γ := proof :: n :: Γ) (f := var (i + 2)) (T := testType) (B := base .bool)
+    (.late (i := i + 2) (e := ⟨.many, testType, none, true, false⟩) h rfl) (.argsTotal (π := .many) (by decide) less .argsDone) bool
+  have branches := Ok.iteTotal (B := base .bool) test rfl rfl (.asProg (.lit (l := .bool last)) bool) rfl other rfl bool
+  exact ⟨_, .lam (s := .type 0) testType_ok (.lamsLam (.lamsBody branches rfl) (by simp [Count.allows]))⟩
+
+theorem runnable {Γ : Ctx} {U : Uses} (h : ∀ e ∈ Γ, e.count ≠ .erased) : Runnable Γ U := fun _ _ hi he => absurd he (h _ (List.mem_of_getElem? hi))
+
+theorem parity_ok (M : Module) : ItemsOk M [] parity
+    [⟨.many, base .void, none, false, false⟩, ⟨.many, base .void, none, false, false⟩, ⟨.many, testType, none, true, false⟩,
+      ⟨.many, testType, none, true, false⟩] := by
+  let f : Entry := ⟨.many, testType, none, true, false⟩
+  let unit : Entry := ⟨.many, base .void, none, false, false⟩
+  obtain ⟨_, even⟩ := alternate_ok (M := M) (Γ := [f, f]) (i := 0) true rfl
+  obtain ⟨_, odd⟩ := alternate_ok (M := M) (Γ := [unit, f, f]) (i := 2) false rfl
+  exact .cons (.declare (.tele testType_ok)) (runnable (by simp)) (.cons (.declare (.tele testType_ok)) (runnable (by simp [Item.entry]))
+    (.cons (.run (l := 0) .base (.assign (i := 1) (e := f) rfl rfl even)) (runnable (by simp [Item.entry]))
+      (.cons (.run (l := 0) .base (.assign (i := 1) (e := f) rfl rfl odd)) (runnable (by simp [Item.entry])) .nil)))
+
+theorem parity_never_wrong (k : Int) (n : Nat) : (program parity (isEven k)).run n ≠ .wrong := by
+  let f : Entry := ⟨.many, testType, none, true, false⟩
+  let unit : Entry := ⟨.many, base .void, none, false, false⟩
+  have main := Ok.app (M := {}) (p := .runtime) (Γ := [unit, unit, f, f]) (B := base .bool) (T := testType) (.late (i := 3) (e := f) rfl rfl)
+    (.argsTotal (π := .many) (by decide) (.lit (l := .int k)) .argsDone) (.runsProg (l := 0) .base)
+  exact never_wrong_module (.of_none fun _ => rfl) (parity_ok {}) main (runnable (by simp)) n
+
+/-- `(+ x 1)` -/
+abbrev plusOne (x : Term) : Term := call2 (prim .add) x (int 1)
+
+/-- `(define-type Count Int)`, `(define: (next [n Count]) -> Count (+ n 1))` and `(theorem: next-4 (= Int (next 4) 5) refl)` -/
+def counting : List Item :=
+  [.erased type0 (base .int), .known (pi .many (var 0) (ret .total (var 1))) (lam .many (var 0) (body .total (plusOne (var 0)))),
+    .erased (eq (base .int) (call1 (var 0) (int 4)) (int 5)) (atom .refl)]
+
+#guard (program counting (call1 (var 1) (int 4))).shown = .value (.int 5)
+
+/-- Later types know what a name stands for, and what a total function computes. -/
+theorem counting_ok (M : Module) : ∃ Δ, ItemsOk M [] counting Δ := by
+  let count : Entry := ⟨.erased, type0, some (base .int), false, false⟩
+  let next : Entry := ⟨.many, pi .many (var 0) (ret .total (var 1)), some (lam .many (var 0) (body .total (plusOne (var 0)))), false, false⟩
+  let n : Entry := ⟨.many, var 0, none, false, false⟩
+  have name {Γ : Ctx} {i : Nat} (h : Γ[i]? = some count) : Ok M (.term .erased Γ (var i) type0 .total Uses.none) := .var (p := .erased) h rfl
+  have same {Γ : Ctx} {i : Nat} (h : Γ[i]? = some count) : Equal Γ (var i) (base .int) := .known h rfl
+  have type : Ok M (.tele [count] (pi .many (var 0) (ret .total (var 1))) (.type 0)) := .telePi (l := 0) (name rfl) (.teleRet (l := 0) (name rfl))
+  have asInt := Ok.conv (M := M) (p := .runtime) (Γ := [n, count]) (B := base .int) (s := .type 0) (.var (i := 0) (e := n) rfl rfl) (same rfl) .base
+  have sum := Ok.app (M := M) (p := .runtime) (Γ := [n, count]) (T := Prim.ty .add) (B := base .int) .prim
+    (.argsTotal (π := .many) (by decide) asInt (.argsTotal (π := .many) (by decide) (.lit (l := .int 1)) .argsDone)) .runsTotal
+  have body := Ok.conv (B := var 1) (s := .type 0) sum (.symm (same rfl)) (name rfl)
+  have fn := Ok.lam (M := M) (p := .runtime) (Γ := [count]) (s := .type 0) type (.lamsLam (.lamsBody body rfl) rfl)
+  have four := Ok.conv (M := M) (p := .erased) (Γ := [next, count]) (B := var 1) (s := .type 0) (.lit (l := .int 4)) (.symm (same rfl)) (name rfl)
+  have call := Ok.app (M := M) (p := .erased) (Γ := [next, count]) (T := pi .many (var 1) (ret .total (var 2))) (B := var 1)
+    (.var (i := 0) (e := next) rfl rfl) (.argsTotal (π := .many) (by decide) four .argsDone) .runsTotal
+  have callInt := Ok.conv (B := base .int) (s := .type 0) call (same rfl) .base
+  have statement := Ok.eqType (M := M) (l := 0) .base callInt (.lit (p := .erased) (l := .int 5))
+  -- `(next 4)` unfolds to `(+ 4 1)`, and that is `5`.
+  have unfold : Equal [next, count] (call1 (var 0) (int 4)) (int 5) :=
+    .trans (.node (.known (i := 0) (e := next) rfl rfl) .refl) (.trans .param (.trans .body (.prim (.add 4 1))))
+  exact ⟨_, .cons (.erased .sort .base) (fun _ _ h => by simp at h)
+    (.cons (.known (l := 0) (.tele type) fn) (fun i e hi _ => by
+      match i with
+      | 0 => rfl
+      | i + 1 => simp at hi)
+      (.cons (.erased statement (.refl statement unfold)) (fun _ _ _ _ => rfl) .nil))⟩
+
+/-- A definition cannot prove `False` by mentioning itself. -/
+theorem selfProof_refused (M : Module) (hM : M.Simple) {Δ : Ctx} : ¬ ItemsOk M [] [.erased (atom .false) (var 0)] Δ := no_circular_proof hM
+
+/-! ### Types that would break total code
+
+With each of these, total code could run forever or prove `False`. -/
+
+section
+variable {M : Module} {d params l fields : Nat} {D : Data} {Γ Δ : Ctx} {uses cells : List Bool} {mutable : Bool} {A B T : Term}
+
+/-- An immutable field that is not erased has a type that is known without `d`, or one that `Recursive` allows. -/
+theorem first_field (h : SimpleFields M d D params l Γ Δ uses fields mutable (pi .many A T) (false :: cells)) :
+    (∃ m, Ok M (.term .erased Γ A (sort (.type m)) .total Uses.none)) ∨ Recursive M d D l uses Γ Δ (.type A) := by
+  generalize hX : pi .many A T = X at h
+  generalize hc : false :: cells = c at h
+  cases h with
+  | field hA => cases hX; exact .inl ⟨_, hA⟩
+  | recursive _ hA => cases hX; exact .inr hA
+  | cell => cases hc
+  | _ => cases hX
+
+/-- A total function gets no exception. -/
+theorem recursive_total {π : Count} (h : Recursive M d D l uses Γ Δ (.type (pi π A (ret .total B)))) :
+    ∃ m, Ok M (.term .erased Γ (pi π A (ret .total B)) (sort (.type m)) .total Uses.none) := by
+  cases h with
+  | plain hA => exact ⟨_, hA⟩
+  | program _ h => cases h with | takes _ h | takesPlain _ _ h => cases h
+
+end
+
+/-- `(struct: Bad ([run (=> (Bad) Never)]))` -/
+def Bad : Data where
+  ty := ret .total type0
+  ctors := [⟨pi .many (pi .many (dataType 0 done) (ret .total (base .never))) (ret .total (dataType 0 done)), [false]⟩]
+
+theorem bad_not_simple : ¬ Module.Simple { data := fun | 0 => some Bad | _ => none } := by
+  intro h
+  obtain ⟨_, _, _, ctors⟩ := h.2 0 Bad rfl
+  obtain ⟨_, made⟩ := ctors _ (.head _)
+  cases made with
+  | fields made =>
+    obtain ⟨_, hA⟩ := (first_field made).elim id recursive_total
+    let _ : Decls := ⟨fun _ => none⟩
+    have no_data : (Module.before { data := fun | 0 => some Bad | _ => none } 0).Facts := ⟨fun _ => rfl, fun d D h => by simp [Module.before] at h⟩
+    obtain ⟨P, hP⟩ := (SemType.of (sound no_data hA rfl var (.nil _))).means
+    obtain ⟨_, ⟨l, hR⟩, _⟩ := hP.function_inv (b := false) (n := 1) rfl
+    obtain ⟨_, _, hD, _⟩ := hR.pi_inv
+    obtain ⟨_, _, h, _⟩ := hD.data_inv .done
+    cases h
+
+/-- `(struct: (a) Pred ([test (=> (a) Bool)]))`, which claims to use `a` positively or not -/
+def Pred (positive : Bool) : Data where
+  ty := pi .erased type0 (ret .total type0)
+  ctors := [⟨pi .erased type0 (pi .many (pi .many (var 0) (ret .total (base .bool))) (ret .total (dataType 0 (arg .erased (var 1) done)))), [false, false]⟩]
+  positive := [positive]
+
+/-- The claim is checked. -/
+theorem pred_not_positive : ¬ Module.Simple { data := fun | 0 => some (Pred true) | _ => none } := by
+  intro h
+  obtain ⟨_, _, _, ctors⟩ := h.2 0 (Pred true) rfl
+  obtain ⟨_, made⟩ := ctors _ (.head _)
+  cases made with
+  | fixed h => cases h
+  | positive _ made =>
+    cases made with
+    | fields made =>
+      obtain ⟨_, hA⟩ := (first_field made).elim id recursive_total
       let _ : Decls := ⟨fun _ => none⟩
-      have no_data : (Module.before { data := fun | 0 => some Num | _ => none } 0).Facts := fun d D h => by simp [Module.before] at h
-      obtain ⟨P, l, hP⟩ := (SemType.of (sound (fun _ => rfl) no_data hA rfl var (.nil _))).means
-      obtain ⟨_, _, h, _⟩ := hP.data_inv .done
-      cases h
+      have no_data : (Module.before { data := fun | 0 => some (Pred true) | _ => none } 0).Facts := ⟨fun _ => rfl, fun d D h => by simp [Module.before] at h⟩
+      obtain ⟨P, hP⟩ := (SemType.of (sound no_data hA rfl (cons (int 5) var) (hidden_fits (.nil _) _))).means
+      obtain ⟨_, ⟨l, hR⟩, _⟩ := hP.function_inv (b := false) (n := 1) rfl
+      obtain ⟨_, _, hD, _⟩ := hR.pi_inv
+      rcases hD.atom_inv with ⟨_, h, _⟩ | ⟨h, _⟩ | ⟨_, h, _⟩ <;> cases h
+
+/-- `(struct: Hidden ([pred (Pred Hidden)]))`: as `Bad`, with the arrow inside of another type -/
+def Hidden : Data where
+  ty := ret .total type0
+  ctors := [⟨pi .many (dataType 0 (arg .erased (dataType 1 done) done)) (ret .total (dataType 1 done)), [false]⟩]
+
+theorem hidden_not_simple : ¬ Module.Simple { data := fun | 0 => some (Pred false) | 1 => some Hidden | _ => none } := by
+  intro h
+  obtain ⟨_, _, _, ctors⟩ := h.2 1 Hidden rfl
+  obtain ⟨_, made⟩ := ctors _ (.head _)
+  let M : Module := { data := fun | 0 => some (Pred false) | 1 => some Hidden | _ => none }
+  let _ : Decls := ⟨(M.before 1).data⟩
+  have facts : (M.before 1).Facts := facts_of_simple (h.before 1) fun _ _ h => h
+  -- `Hidden` itself has no meaning yet.
+  have unknown {m : Nat} (hA : Ok (M.before 1) (.term .erased [] (dataType 1 done) (sort (.type m)) .total Uses.none)) : False := by
+    obtain ⟨P, l, hP⟩ := (SemType.of (sound facts hA rfl var (.nil _))).means
+    obtain ⟨_, _, h, _⟩ := hP.data_inv .done
+    cases h
+  -- A meaning for `(Pred Hidden)` would need one for `Hidden`.
+  have no_field {m : Nat} (hA : Ok (M.before 1) (.term .erased [] (dataType 0 (arg .erased (dataType 1 done) done)) (sort (.type m)) .total
+      Uses.none)) : False := by
+    obtain ⟨P, l, hP⟩ := (SemType.of (sound facts hA rfl var (.nil _))).means
+    obtain ⟨_, _, hD, _, hR, _⟩ := hP.data_inv (.arg .done)
+    cases hD
+    obtain ⟨_, _, hT, _⟩ := (hR 0 _ rfl).fieldsPi_inv
+    obtain ⟨_, hC, _⟩ := hT.function_inv (b := false) (n := 1) rfl
+    obtain ⟨_, _, hH, _⟩ := hC.pi_inv
+    obtain ⟨_, _, h, _⟩ := hH.data_inv .done
+    cases h
+  cases made with
+  | fields made =>
+    rcases first_field made with ⟨_, hA⟩ | h
+    · exact no_field hA
+    · cases h with
+      | plain hA => exact no_field hA
+      | program _ h => cases h
+      | data hE _ h =>
+        cases hE
+        cases h with
+        | fixed _ hp => exact unknown (m := 0) hp
+        | nested h => cases h
+
+/-- `(struct: Open ([count Int #:mutable]))`, which claims that its values may enter `Any` -/
+def Open : Data where
+  ty := ret .total type0
+  ctors := [⟨pi .many (base .int) (ret .prog (dataType 0 done)), [true]⟩]
+  safe := true
+
+/-- Untyped code could write a string into `count`, so the claim is refused. -/
+theorem open_not_simple : ¬ Module.Simple { data := fun | 0 => some Open | _ => none } := by
+  intro h
+  obtain ⟨_, _, _, ctors⟩ := h.2 0 Open rfl
+  obtain ⟨_, made⟩ := ctors _ (.head _)
+  cases made with
+  | fields made =>
+    generalize hX : pi .many (base .int) (ret .prog (dataType 0 done)) = X at made
+    cases made with
+    | cell _ safe =>
+      have content := (Term.bind.inj hX).2.1
+      subst content
+      exact absurd (base_inj (safe rfl)) (by decide)
 
 end Typekernel

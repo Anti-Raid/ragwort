@@ -125,19 +125,96 @@ theorem argCount_subst {ps : Term} (h : IsArgs ps) (σ : Nat → Term) : (ps.sub
   | done => rfl
   | arg _ ih => exact congrArg (· + 1) ih
 
-theorem fieldsFor_subst {C : Ctor} {ps : Term} (h : Applies ps C.ty) (hc : C.ty.Closed) (σ : Nat → Term) :
-    (C.fieldsFor ps).subst σ = C.fieldsFor (ps.subst σ) := by
+/-! ### Mutable fields
+
+`markCells` turns the declared types into the ones that the proofs use, in which a mutable field is an address. -/
+
+def Frozen (cells : List Bool) : Prop := ∀ (i : Nat) (b : Bool), cells[i]? = some b → b = false
+
+theorem Frozen.tail {b : Bool} {cells : List Bool} (h : Frozen (b :: cells)) : Frozen cells := fun i c hc => h (i + 1) c hc
+
+theorem Frozen.drop {cells : List Bool} (h : Frozen cells) (n : Nat) : Frozen (cells.drop n) :=
+  fun i b hb => h (n + i) b (by rwa [List.getElem?_drop] at hb)
+
+theorem mark_nil (T : Term) : markCells [] T = T := by unfold markCells; rfl
+
+theorem mark_ret (cells : List Bool) (ε : Mode) (B r : Term) : markCells cells (node (.ret ε) B r) = node (.ret ε) B r := by
+  unfold markCells
+  split <;> first | rfl | contradiction
+
+theorem mark_subst {T : Term} (h : Telescope T) : ∀ (cells : List Bool) (σ : Nat → Term),
+    (markCells cells T).subst σ = markCells cells (T.subst σ) := by
+  induction h with
+  | ret => intro cells σ; rw [mark_ret]; exact (mark_ret _ _ _ _).symm
+  | pi _ ih =>
+    intro cells σ
+    cases cells with
+    | nil => rw [mark_nil, mark_nil]
+    | cons b cells => cases b <;> exact congrArg _ (ih _ _)
+
+theorem mark_frozen {T : Term} (h : Telescope T) : ∀ {cells : List Bool}, Frozen cells → markCells cells T = T := by
+  induction h with
+  | ret => intro cells _; exact mark_ret _ _ _ _
+  | pi _ ih =>
+    intro cells hc
+    cases cells with
+    | nil => exact mark_nil _
+    | cons b cells => cases hc 0 b rfl; exact congrArg _ (ih hc.tail)
+
+theorem peel_mark {T : Term} (h : Telescope T) : ∀ (n : Nat) (cells : List Bool), peel n (markCells cells T) = markCells (cells.drop n) (peel n T) := by
+  induction h with
+  | ret ε B r =>
+    intro n cells
+    rw [mark_ret]
+    cases n <;> exact (mark_ret _ _ _ _).symm
+  | pi _ ih =>
+    intro n cells
+    cases n with
+    | zero => rfl
+    | succ n =>
+      cases cells with
+      | nil => rw [mark_nil, List.drop_nil, mark_nil]
+      | cons b cells => cases b <;> exact ih n cells
+
+theorem mark_inst {T : Term} (h : Telescope T) (cells : List Bool) (σ : Nat → Term) (a : Term) :
+    (markCells cells (T.subst (liftSubst σ))).inst a = markCells cells (T.subst (cons a σ)) := by
+  rw [← subst_cons]
+  exact mark_subst (h.subst _) cells _
+
+theorem fieldsFor_mark {C : Ctor} (h : Telescope C.ty) (ps : Term) :
+    C.fieldsFor ps = markCells (C.cells.drop ps.argCount) ((peel ps.argCount C.ty).subst (argsSubst ps var)) := by
   unfold Ctor.fieldsFor
-  rw [subst_subst, ← argsSubst_subst h.isArgs, argCount_subst h.isArgs]
-  have := peel_subst (h.subst σ) ((hc.subst_eq fun i => (var i).subst σ).trans (hc.subst_eq var).symm)
-  rwa [argCount_subst h.isArgs] at this
+  rw [peel_mark h, mark_subst (h.peel _)]
+
+/-- A mutable field exists at run time. -/
+inductive CellsExist : Term → List Bool → Prop where
+  | done {T} : CellsExist T []
+  | plain {π A T cells} : CellsExist T cells → CellsExist (pi π A T) (false :: cells)
+  | cell {A T cells} : CellsExist T cells → CellsExist (pi .many A T) (true :: cells)
+
+theorem CellsExist.subst {T : Term} {cells : List Bool} (h : CellsExist T cells) : ∀ σ, CellsExist (T.subst σ) cells := by
+  induction h with
+  | done => exact fun _ => .done
+  | plain _ ih => exact fun _ => .plain (ih _)
+  | cell _ ih => exact fun _ => .cell (ih _)
+
+theorem CellsExist.peel {T : Term} {cells : List Bool} (h : CellsExist T cells) : ∀ n, CellsExist (peel n T) (cells.drop n) := by
+  induction h with
+  | done => intro n; rw [List.drop_nil]; exact .done
+  | plain h ih => intro n; cases n with | zero => exact .plain h | succ n => exact ih n
+  | cell h ih => intro n; cases n with | zero => exact .cell h | succ n => exact ih n
 
 /-- What `applyType` gives for a constructor is the type of its fields. -/
 theorem fields_of_apply {C : Ctor} {ps T : Term} {n : Nat} (hc : C.ty.Closed) (ht : Telescope C.ty) (h : ps.applyType (C.ty.shift n) = some T) :
-    IsArgs ps ∧ Telescope T ∧ ∀ σ, T.subst σ = C.fieldsFor (ps.subst σ) := by
+    IsArgs ps ∧ Telescope T ∧ (∀ σ, markCells (C.cells.drop ps.argCount) (T.subst σ) = C.fieldsFor (ps.subst σ)) ∧
+      (CellsExist C.ty C.cells → CellsExist T (C.cells.drop ps.argCount)) := by
   rw [hc.shift_eq, ← hc.subst_eq var] at h
   obtain ⟨h1, rfl⟩ := applyType_eq ht h
-  exact ⟨h1.isArgs, (ht.peel _).subst _, fun σ => fieldsFor_subst h1 hc σ⟩
+  refine ⟨h1.isArgs, (ht.peel _).subst _, fun σ => ?_, fun hc => (hc.peel _).subst _⟩
+  rw [fieldsFor_mark ht, argCount_subst h1.isArgs, subst_subst, ← argsSubst_subst h1.isArgs]
+  have := peel_subst (h1.subst σ) ((hc.subst_eq fun i => (var i).subst σ).trans (hc.subst_eq var).symm)
+  rw [argCount_subst h1.isArgs] at this
+  rw [this]
 
 /-! ## Lists of arguments -/
 
@@ -154,11 +231,6 @@ theorem snoc_subst {as : Term} (h : IsArgs as) (π : Count) (a : Term) (σ : Nat
 
 theorem isArgs_shift {as : Term} (h : IsArgs as) : IsArgs (as.shift 1) := by unfold shift; rw [rename_eq_subst]; exact h.subst _
 
-/-- All arguments of `as` and then those of `rest`. -/
-def append : Term → Term → Term
-  | node (.arg π) a more, rest => arg π a (append more rest)
-  | _, rest => rest
-
 theorem append_done {as : Term} (h : IsArgs as) : append as done = as := by
   induction h with
   | done => rfl
@@ -168,11 +240,6 @@ theorem append_snoc {as : Term} (h : IsArgs as) (π : Count) (a rest : Term) : a
   induction h with
   | done => rfl
   | arg _ ih => exact congrArg _ ih
-
-theorem Splits.join {ps as fs : Term} (h : Splits ps as fs) : Join (append ps fs) as := by
-  induction h with
-  | done => exact .refl _
-  | arg j _ ih => exact j.node ih
 
 theorem Splits.drop {ps as fs : Term} (h : Splits ps as fs) : as.dropArgs ps.argCount = fs := by
   induction h with
@@ -336,22 +403,58 @@ end
 
 /-! ## Fields -/
 
-theorem fields_isArgs {T : Term} (h : Telescope T) : ∀ {l : Nat} {σ : Nat → Term} {R : FieldMeaning}, At l (T.subst σ) (.fields R) →
-    ∀ fs, R fs → IsArgs fs := by
+theorem fields_isArgs {T : Term} (h : Telescope T) : ∀ {l : Nat} {cells : List Bool} {σ : Nat → Term} {R : FieldMeaning},
+    At l (markCells cells (T.subst σ)) (.fields R) → ∀ fs, R fs → IsArgs fs := by
   induction h with
   | ret ε D r =>
-    intro l σ R hR fs hfs
-    have hR : At l (node (.ret ε) (D.subst σ) (r.subst σ)) (.fields R) := hR
+    intro l cells σ R hR fs hfs
+    have hR : At l (markCells cells (node (.ret ε) (D.subst σ) (r.subst σ))) (.fields R) := hR
+    rw [mark_ret] at hR
     cases hR.fieldsEnd_inv
     cases (show fs = done from hfs)
     exact .done
-  | pi _ ih =>
-    intro l σ R hR fs hfs
-    obtain ⟨P, F, _, _, hT, rfl⟩ := hR.fieldsPi_inv
-    obtain ⟨a, rest, Ra, rfl, ha, hRa, hrest⟩ := hfs
-    have hRa := hT a Ra ha hRa
-    rw [subst_cons] at hRa
-    exact .arg (ih hRa rest hrest)
+  | @pi π A T ht ih =>
+    intro l cells σ R hR fs hfs
+    have plain {cells : List Bool} (hR : At l (pi π (A.subst σ) (markCells cells (T.subst (liftSubst σ)))) (.fields R)) : IsArgs fs := by
+      obtain ⟨P, F, _, _, hT, rfl⟩ := hR.fieldsPi_inv
+      obtain ⟨a, rest, Ra, rfl, ha, hRa, hrest⟩ := hfs
+      have hRa := hT a Ra ha hRa
+      rw [mark_inst ht] at hRa
+      exact .arg (ih hRa rest hrest)
+    match cells with
+    | [] => exact plain (cells := []) (by rw [mark_nil]; rw [mark_nil] at hR; exact hR)
+    | false :: cells => exact plain hR
+    | true :: cells =>
+      obtain ⟨_, R0, _, hT, rfl⟩ := Interp.fieldsCell_inv hR
+      obtain ⟨a, rest, rfl, _, hrest⟩ := hfs
+      have hRa := hT a
+      rw [mark_inst ht] at hRa
+      exact .arg (ih hRa rest hrest)
+
+/-- The declared types have a meaning as well. -/
+theorem unmarked {T : Term} (h : Telescope T) {l : Nat} : ∀ {cells : List Bool} {σ : Nat → Term} {R : FieldMeaning},
+    At l (markCells cells (T.subst σ)) (.fields R) → ∃ R', At l (T.subst σ) (.fields R') := by
+  induction h with
+  | ret => exact fun _ => ⟨_, .fieldsEnd _ _ _⟩
+  | @pi π A T ht ih =>
+    intro cells σ R hR
+    match cells with
+    | [] => rw [mark_nil] at hR; exact ⟨R, hR⟩
+    | false :: cells =>
+      obtain ⟨P, F, hP, hF, hT, rfl⟩ := Interp.fieldsPi_inv hR
+      refine ⟨_, .fieldsPi (F := fun a R => At l ((T.subst (liftSubst σ)).inst a) (.fields R)) hP (fun a ha => ?_) fun _ _ _ h => h⟩
+      obtain ⟨Ra, hRa⟩ := hF a ha
+      have hRa := hT a Ra ha hRa
+      rw [mark_inst ht] at hRa
+      rw [subst_cons]
+      exact ih hRa
+    | true :: cells =>
+      obtain ⟨P, R0, hP, hT, rfl⟩ := Interp.fieldsCell_inv hR
+      refine ⟨_, .fieldsPi (F := fun a R => At l ((T.subst (liftSubst σ)).inst a) (.fields R)) hP (fun a _ => ?_) fun _ _ _ h => h⟩
+      have hRa := hT a
+      rw [mark_inst ht] at hRa
+      rw [subst_cons]
+      exact ih hRa
 
 theorem At.steps {l : Nat} {A B : Term} {S : Sense} (h : Steps A B) (hB : At l B S) : At l A S := by
   induction h with
@@ -385,53 +488,151 @@ theorem Holding.later {ρ π : Count} {P Q : Meaning} {F : Term → FieldMeaning
   cases same R hR
   exact real s more hr
 
-theorem fieldType_holds {v T A : Term} {n i : Nat} {π : Count} (h : FieldType v n T i π A) : n ≤ i ∧ ∀ {l σ R fs},
-    At l (T.subst σ) (.fields R) → R fs → (∀ j a, n + j < i → fs.nthArg j = some a → Steps (field (n + j) (v.subst σ)) a) →
+theorem Holding.after_cell {π : Count} {A a rest : Term} {Q : Meaning} {R : FieldMeaning} {j : Nat} (h : Holding R rest j π Q) :
+    Holding (.cell A R) (arg .many a rest) (j + 1) π Q := by
+  obtain ⟨b, hb, hQ, real⟩ := h
+  refine ⟨b, hb, hQ, ?_⟩
+  rintro s parts ⟨_, _, _, _, more, e, _, _, _, rfl, hr⟩
+  cases e
+  exact real s more hr
+
+/-- An immutable field. The earlier immutable ones have to be what reading them gives, since the type can mention them. -/
+theorem fieldType_holds {v T A : Term} {n i : Nat} {π : Count} (h : FieldType v n T i π A) (ht : Telescope T) : n ≤ i ∧ ∀ {l cells σ R fs},
+    At l (markCells cells (T.subst σ)) (.fields R) → R fs → cells[i - n]? ≠ some true →
+    (∀ j a, n + j < i → cells[j]? ≠ some true → fs.nthArg j = some a → Steps (field (n + j) (v.subst σ)) a) →
     ∃ P, At l (A.subst σ) (.type P) ∧ Holding R fs (i - n) π P := by
   induction h with
-  | here =>
-    refine ⟨Nat.le_refl _, fun hR hfs _ => ?_⟩
-    obtain ⟨P, F, hP, _, _, rfl⟩ := hR.fieldsPi_inv
-    rw [Nat.sub_self]
-    exact ⟨P, hP, .here hfs⟩
+  | @here n π A T =>
+    refine ⟨Nat.le_refl _, fun {l cells σ R fs} hR hfs hc _ => ?_⟩
+    rw [Nat.sub_self] at hc ⊢
+    have plain {cells : List Bool} (hR : At l (pi π (A.subst σ) (markCells cells (T.subst (liftSubst σ)))) (.fields R)) :
+        ∃ P, At l (A.subst σ) (.type P) ∧ Holding R fs 0 π P := by
+      obtain ⟨P, F, hP, _, _, rfl⟩ := hR.fieldsPi_inv
+      exact ⟨P, hP, .here hfs⟩
+    match cells with
+    | [] => exact plain (cells := []) (by rw [mark_nil]; rw [mark_nil] at hR; exact hR)
+    | false :: cells => exact plain hR
+    | true :: cells => exact absurd rfl hc
   | @later n i π π' A A' T _ ih =>
-    obtain ⟨hle, ih⟩ := ih
-    refine ⟨by omega, fun {l σ R fs} hR hfs steps => ?_⟩
-    obtain ⟨P, F, hP, hF, hT, rfl⟩ := hR.fieldsPi_inv
-    obtain ⟨a, rest, Ra, rfl, ha, hRa, hrest⟩ := hfs
-    have hRa' := hT a Ra ha hRa
-    have first : Steps (field n (v.subst σ)) a := steps 0 a (by omega) rfl
-    have hRa'' := At.steps (Steps.inst_arg (T.subst (liftSubst σ)) first) hRa'
-    rw [subst_cons] at hRa''
+    cases ht with
+    | pi ht =>
+    obtain ⟨hle, ih⟩ := ih (ht.subst _)
+    refine ⟨by omega, fun {l cells σ R fs} hR hfs hc steps => ?_⟩
     have e : (T.inst (field n v)).subst σ = T.subst (cons (field n (v.subst σ)) σ) := inst_cons T (field n v) σ
-    rw [← e] at hRa''
-    obtain ⟨Q, hQ, holds⟩ := ih hRa'' hrest fun j b hj hb => by
-      have := steps (j + 1) b (by omega) hb
+    have index : i - n = i - (n + 1) + 1 := by omega
+    rw [index] at hc ⊢
+    have shift {fs : Term} {a : Term} {cells : List Bool} {b : Bool}
+        (steps : ∀ j a', n + j < i → (b :: cells)[j]? ≠ some true → (arg π' a fs).nthArg j = some a' → Steps (field (n + j) (v.subst σ)) a') :
+        ∀ j a', n + 1 + j < i → cells[j]? ≠ some true → fs.nthArg j = some a' → Steps (field (n + 1 + j) (v.subst σ)) a' := by
+      intro j a' hj hcj ha'
+      have := steps (j + 1) a' (by omega) hcj ha'
       rwa [show n + (j + 1) = n + 1 + j by omega] at this
-    refine ⟨Q, hQ, ?_⟩
-    rw [show i - n = i - (n + 1) + 1 by omega]
-    exact .later (fun R hR => by cases (hT a R ha hR).unique hRa' trivial; rfl) holds
+    have plain {cells : List Bool} (hR : At l (pi π' (A'.subst σ) (markCells cells (T.subst (liftSubst σ)))) (.fields R))
+        (hc : cells[i - (n + 1)]? ≠ some true)
+        (steps : ∀ j a, n + j < i → (false :: cells)[j]? ≠ some true → fs.nthArg j = some a → Steps (field (n + j) (v.subst σ)) a) :
+        ∃ P, At l (A.subst σ) (.type P) ∧ Holding R fs (i - (n + 1) + 1) π P := by
+      obtain ⟨P, F, hP, hF, hT, rfl⟩ := hR.fieldsPi_inv
+      obtain ⟨a, rest, Ra, rfl, ha, hRa, hrest⟩ := hfs
+      have hRa' := hT a Ra ha hRa
+      have first : Steps (field n (v.subst σ)) a := steps 0 a (by omega) (by simp) rfl
+      have hRa'' := At.steps (Steps.inst_arg (markCells cells (T.subst (liftSubst σ))) first) hRa'
+      rw [mark_inst ht, ← e] at hRa''
+      obtain ⟨Q, hQ, holds⟩ := ih hRa'' hrest hc (shift steps)
+      exact ⟨Q, hQ, .later (fun R hR => by cases (hT a R ha hR).unique hRa' trivial; rfl) holds⟩
+    match cells with
+    | [] =>
+      refine plain (cells := []) (by rw [mark_nil]; rw [mark_nil] at hR; exact hR) (by simp) fun j a hj _ ha => steps j a hj (by simp) ha
+    | false :: cells => exact plain hR hc steps
+    | true :: cells =>
+      obtain ⟨P, R0, _, hT, rfl⟩ := Interp.fieldsCell_inv hR
+      obtain ⟨a, rest, rfl, _, hrest⟩ := hfs
+      have hRa := hT (field n (v.subst σ))
+      rw [mark_inst ht, ← e] at hRa
+      obtain ⟨Q, hQ, holds⟩ := ih hRa hrest hc fun j a' hj hcj ha' => by
+        have := steps (j + 1) a' (by omega) hcj ha'
+        rwa [show n + (j + 1) = n + 1 + j by omega] at this
+      exact ⟨Q, hQ, holds.after_cell⟩
 
-theorem plainFieldType_holds {T A : Term} {n i : Nat} {π : Count} (h : PlainFieldType n T i π A) : n ≤ i ∧ ∀ {l σ R fs},
-    At l (T.subst σ) (.fields R) → R fs → ∃ P, At l (A.subst σ) (.type P) ∧ Holding R fs (i - n) π P := by
+/-- A mutable field: its part is the address of a value of the type `A`. -/
+def HoldingCell (R : FieldMeaning) (fs : Term) (j : Nat) (A : Term) : Prop :=
+  ∀ s parts, R.real s fs parts → ∃ m B, parts[j]? = some (.cell m) ∧ s.world[m]? = some (.box B) ∧ Join A B
+
+theorem plainFieldType_holds {T A : Term} {n i : Nat} {π : Count} (h : PlainFieldType n T i π A) (ht : Telescope T) : n ≤ i ∧
+    ∀ {l cells σ R fs}, At l (markCells cells (T.subst σ)) (.fields R) → R fs →
+      (cells[i - n]? ≠ some true ∧ ∃ P, At l (A.subst σ) (.type P) ∧ Holding R fs (i - n) π P) ∨
+        (cells[i - n]? = some true ∧ HoldingCell R fs (i - n) (A.subst σ)) := by
   induction h with
-  | here =>
-    refine ⟨Nat.le_refl _, fun hR hfs => ?_⟩
-    obtain ⟨P, F, hP, _, _, rfl⟩ := hR.fieldsPi_inv
+  | @here n π A T =>
+    refine ⟨Nat.le_refl _, fun {l cells σ R fs} hR hfs => ?_⟩
     rw [Nat.sub_self]
-    exact ⟨P, hP, .here hfs⟩
+    have plain {cells : List Bool} (hR : At l (pi π (A.subst σ) (markCells cells (T.subst (liftSubst σ)))) (.fields R)) :
+        ∃ P, At l (A.subst σ) (.type P) ∧ Holding R fs 0 π P := by
+      obtain ⟨P, F, hP, _, _, rfl⟩ := hR.fieldsPi_inv
+      exact ⟨P, hP, .here hfs⟩
+    match cells with
+    | [] => exact .inl ⟨by simp, plain (cells := []) (by rw [mark_nil]; rw [mark_nil] at hR; exact hR)⟩
+    | false :: cells => exact .inl ⟨by simp, plain hR⟩
+    | true :: cells =>
+      refine .inr ⟨rfl, ?_⟩
+      obtain ⟨P, R0, _, hT, rfl⟩ := Interp.fieldsCell_inv hR
+      rintro s parts ⟨_, _, m, B, _, _, _, hw, j, rfl, _⟩
+      exact ⟨m, B, rfl, hw, j⟩
   | @later n i π π' A A' T _ ih =>
-    obtain ⟨hle, ih⟩ := ih
-    refine ⟨by omega, fun {l σ R fs} hR hfs => ?_⟩
-    obtain ⟨P, F, hP, hF, hT, rfl⟩ := hR.fieldsPi_inv
-    obtain ⟨a, rest, Ra, rfl, ha, hRa, hrest⟩ := hfs
-    have hRa' := hT a Ra ha hRa
-    have hRa'' := hRa'
-    rw [subst_cons, shift_cons, shift_zero] at hRa''
-    obtain ⟨Q, hQ, holds⟩ := ih hRa'' hrest
-    refine ⟨Q, hQ, ?_⟩
+    have ht : Telescope T := by
+      cases ht with
+      | pi ht =>
+        have := ht.subst (single hole)
+        have e : (T.shift 1).subst (single hole) = T := by simp only [shift, subst_rename]; exact subst_var T
+        rwa [e] at this
+    obtain ⟨hle, ih⟩ := ih ht
+    refine ⟨by omega, fun {l cells σ R fs} hR hfs => ?_⟩
     rw [show i - n = i - (n + 1) + 1 by omega]
-    exact .later (fun R hR => by cases (hT a R ha hR).unique hRa' trivial; rfl) holds
+    have same (cells : List Bool) (a : Term) : (markCells cells ((T.shift 1).subst (liftSubst σ))).inst a = markCells cells (T.subst σ) := by
+      have hs : Telescope (T.shift 1) := by unfold shift; rw [rename_eq_subst]; exact ht.subst _
+      rw [mark_inst hs, shift_cons, shift_zero]
+    have plain {cells : List Bool} (hR : At l (pi π' (A'.subst σ) (markCells cells ((T.shift 1).subst (liftSubst σ)))) (.fields R)) :
+        (cells[i - (n + 1)]? ≠ some true ∧ ∃ P, At l (A.subst σ) (.type P) ∧ Holding R fs (i - (n + 1) + 1) π P) ∨
+          (cells[i - (n + 1)]? = some true ∧ HoldingCell R fs (i - (n + 1) + 1) (A.subst σ)) := by
+      obtain ⟨P, F, hP, hF, hT, rfl⟩ := hR.fieldsPi_inv
+      obtain ⟨a, rest, Ra, rfl, ha, hRa, hrest⟩ := hfs
+      have hRa' := hT a Ra ha hRa
+      have only : ∀ R, F a R → R = Ra := fun R hR => by cases (hT a R ha hR).unique hRa' trivial; rfl
+      rw [same] at hRa'
+      rcases ih hRa' hrest with ⟨hc, Q, hQ, holds⟩ | ⟨hc, holds⟩
+      · exact .inl ⟨hc, Q, hQ, .later only holds⟩
+      · refine .inr ⟨hc, ?_⟩
+        rintro s parts ⟨_, _, R, _, more, e, _, hR, rfl, _, hr⟩
+        cases e
+        cases only R hR
+        exact holds s more hr
+    match cells with
+    | [] => exact .inl ⟨by simp, (plain (cells := []) (by rw [mark_nil]; rw [mark_nil] at hR; exact hR)).elim (·.2) fun h => by simp at h⟩
+    | false :: cells => exact plain hR
+    | true :: cells =>
+      obtain ⟨P, R0, _, hT, rfl⟩ := Interp.fieldsCell_inv hR
+      obtain ⟨a, rest, rfl, _, hrest⟩ := hfs
+      have hRa := hT a
+      rw [same] at hRa
+      rcases ih hRa hrest with ⟨hc, Q, hQ, holds⟩ | ⟨hc, holds⟩
+      · exact .inl ⟨hc, Q, hQ, holds.after_cell⟩
+      · refine .inr ⟨hc, ?_⟩
+        rintro s parts ⟨_, _, _, _, more, e, _, _, _, rfl, hr⟩
+        cases e
+        exact holds s more hr
+
+/-- The first field and the later ones, at each stage. -/
+theorem cons_later {π : Count} {P : Meaning} {F : Term → FieldMeaning → Prop} {a rest : Term} {Ra : FieldMeaning} {s : Stage} {parts : List Value}
+    (only : ∀ R, F a R → R = Ra) (hs : 0 < s.steps) (later : s.Later fun u => (FieldMeaning.cons π P F).real u (arg π a rest) parts) :
+    ∃ v more, parts = v :: more ∧ s.Later (fun u => (π = .erased ∧ v = .hole) ∨ (π ≠ .erased ∧ P.real u a v)) ∧
+      s.Later fun u => Ra.real u rest more := by
+  obtain ⟨_, _, _, v, more, _, _, _, rfl, _⟩ := later 0 hs
+  have both (k : Nat) (hk : k < s.steps) : ((π = .erased ∧ v = .hole) ∨ (π ≠ .erased ∧ P.real (s.upto k) a v)) ∧ Ra.real (s.upto k) rest more := by
+    obtain ⟨_, _, R, _, _, e, _, hR, e', hv, hr⟩ := later k hk
+    cases e
+    cases e'
+    cases only R hR
+    exact ⟨hv, hr⟩
+  exact ⟨v, more, rfl, fun k hk => (both k hk).1, fun k hk => (both k hk).2⟩
 
 /-! ## Declarations -/
 
@@ -439,8 +640,8 @@ theorem plainFieldType_holds {T A : Term} {n i : Nat} {π : Count} (h : PlainFie
 structure CtorFacts (d c : Nat) (C : Ctor) : Prop where
   closed : C.ty.Closed
   telescope : Telescope C.ty
-  frozen : ∀ (i : Nat) (b : Bool), C.cells[i]? = some b → b = false
-  typed : ∃ P, Means C.ty P ∧ P (atom (.ctor d c C.cells)) ∧ ∀ s, P.real s (atom (.ctor d c C.cells)) (.ctor d c C.cells)
+  cells : CellsExist C.ty C.cells
+  typed : ∃ P, Means C.ty P ∧ P (atom (.ctor d c C.cells)) ∧ ∀ s : Stage, s.Good → P.real s (atom (.ctor d c C.cells)) (.ctor d c C.cells)
 
 /-- What holds for the data type `d`. -/
 structure DataFacts (d : Nat) (D : Data) : Prop where
@@ -449,12 +650,18 @@ structure DataFacts (d : Nat) (D : Data) : Prop where
   typed : ∃ P, Means D.ty P ∧ P (atom (.data d))
   ctors : ∀ (c : Nat) (C : Ctor), D.ctors[c]? = some C → CtorFacts d c C
 
+theorem frozen_cells {D : Data} (h : D.frozen = true) {c : Nat} {C : Ctor} (hC : D.ctors[c]? = some C) : Frozen C.cells := by
+  intro i b hb
+  simp only [Data.frozen, List.all_eq_true] at h
+  have := h C (List.mem_of_getElem? hC) b (List.mem_of_getElem? hb)
+  simpa using this
+
 /-- Every data type of the module is declared, and its declaration is right. -/
-def Module.Facts (M : Module) : Prop := ∀ d D, M.data d = some D → DataFacts d D
+def Module.Facts (M : Module) : Prop := (∀ d, M.names d = none) ∧ ∀ d D, M.data d = some D → DataFacts d D
 
 /-- What a data type means, without knowing that its parameters are a proper list. -/
-theorem data_meaning {d : Nat} {ps : Term} {P : Meaning} (h : Means (dataType d ps) P) {D : Data} (hD : Decls.data d = some D) :
-    ∃ ps' R, P = .data d D ps' R := by
+theorem data_meaning {d : Nat} {ps : Term} {P : Meaning} (h : Means (dataType d ps) P) :
+    ∃ qs K, P = .data d qs (fun a => Within K (.term (dataType d qs) a)) ∧ K.None (dataType d qs) := by
   obtain ⟨l, h⟩ := h
   generalize hA : dataType d ps = E at h
   generalize hS : Sense.type P = S at h
@@ -463,27 +670,31 @@ theorem data_meaning {d : Nat} {ps : Term} {P : Meaning} (h : Means (dataType d 
     subst hA
     cases s with
     | node hf _ => cases hf; exact ih rfl hS
-  | data hD' =>
-    cases hA
-    cases hS
-    rw [hD] at hD'
-    cases hD'
-    exact ⟨_, _, rfl⟩
+  | data _ _ _ _ closed hJ => cases hA; cases hS; exact ⟨_, _, rfl, (closed.data hJ).1⟩
   | function h => subst hA; cases h
-  | fieldsEnd | fieldsPi => cases hS
+  | fieldsEnd | fieldsPi | fieldsCell => cases hS
   | _ => cases hA
 
 /-- A value of a data type is made by one of the constructors. -/
 theorem made_by {d : Nat} {ps : Term} {P : Meaning} (h : Means (dataType d ps) P) {D : Data} (hD : Decls.data d = some D) {v : Term} (hv : P v) :
     ∃ (c : Nat) (C : Ctor), D.ctors[c]? = some C := by
-  obtain ⟨_, _, rfl⟩ := data_meaning h hD
-  obtain ⟨c, C, _, _, hC, _⟩ := hv
-  exact ⟨c, C, hC⟩
+  obtain ⟨qs, K, rfl, none⟩ := data_meaning h
+  cases (show Within K (.term (dataType d qs) v) from hv) with
+  | leaf hK => exact absurd hK (none _)
+  | nil _ j | some _ j => exact absurd j.symm Join.nullable_data
+  | function _ j hp => obtain ⟨_, he⟩ := hp.ending; exact absurd j.symm (ending_not_data he)
+  | data _ j _ hD' hC =>
+    obtain ⟨rfl, _⟩ := j.data_inv
+    rw [hD] at hD'
+    cases hD'
+    exact ⟨_, _, hC⟩
 
 theorem made_by' {d : Nat} {ps : Term} {P : Meaning} (h : Means (dataType d ps) P) {D : Data} (hD : Decls.data d = some D) {s : Stage} {v : Term}
     {x : Value} (hv : P.real s v x) : ∃ (c : Nat) (C : Ctor), D.ctors[c]? = some C := by
-  obtain ⟨_, _, rfl⟩ := data_meaning h hD
-  obtain ⟨c, C, _, _, _, hC, _⟩ := hv
+  obtain ⟨_, _, rfl, _⟩ := data_meaning h
+  obtain ⟨_, D', c, C, _, _, _, _, hD', hC, _⟩ := hv
+  rw [hD] at hD'
+  cases hD'
   exact ⟨c, C, hC⟩
 
 end Typekernel

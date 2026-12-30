@@ -74,6 +74,10 @@ inductive Slot where
   | box (A : Term)
   /-- An assigned or `letrec` variable, which can still be without a value. -/
   | cell (A : Term)
+  /-- An effect with requests of type `Q` and answers of type `R`. -/
+  | effect (Q R : Term)
+  /-- Something that only the machine reads. -/
+  | mark
 
 abbrev World := List Slot
 
@@ -83,6 +87,10 @@ inductive Claim where
   | heap (h : List Value)
   /-- `v` is a right value of the data type `d`. -/
   | data (d : Nat) (v : Value)
+  /-- `parts` are right values for the fields `fs` of constructor `c` of the type `d` with the parameters `ps`. -/
+  | fields (d c : Nat) (ps fs : Term) (parts : List Value)
+  /-- As soon as one step is taken, `v` stands for some term of type `A`. -/
+  | value (A : Term) (v : Value)
 
 structure Stage where
   /-- `right n W claim`: for `n` steps, the claim holds if `W` are the types of the heap. `Heap.lean` gives the real definition. -/
@@ -127,6 +135,9 @@ def Fine (s : Stage) (h : List Value) : Prop := s.right s.steps s.world (.heap h
 /-- If the value is data, then it is right from this stage on. -/
 def Keeps (s : Stage) (v : Value) : Prop := ∀ d c parts, v = .data d c parts → ∀ t, t ≤ s → t.right t.steps t.world (.data d v)
 
+/-- At the stage `w`, which comes after `s`, the value answers a request of an effect whose answers have the type `R`. -/
+def Answers (s : Stage) (R : Term) (w : Stage) (v : Value) : Prop := s.right (w.steps + 1) w.world (.value R v)
+
 /-- Something holds as soon as one step is taken. -/
 def Later (s : Stage) (Q : Stage → Prop) : Prop := ∀ k, k < s.steps → Q (s.upto k)
 
@@ -145,33 +156,80 @@ theorem Stage.Later.now {Q : Stage → Prop} (hQ : Lasting Q) {s u : Stage} (h :
 
 theorem Lasting.later {Q : Stage → Prop} (hQ : Lasting Q) {s : Stage} (h : Q s) : s.Later Q := fun _ hk => hQ _ _ h (upto_le (Nat.le_of_lt hk))
 
+/-! ## Pending work -/
+
+/-- The pending work can continue with an error of `E`, with each value of `Q`, and with each request for an effect.
+
+A request comes from code in more pending work `inner`, which has no handler for the effect. A handler in `frames` keeps `inner` in a
+continuation and can put it on top of other work later. So `inner` has to turn all work that accepts `Q` into work that accepts the
+answer. That matters only after a step, so the definition does not go in circles. -/
+def AcceptsAt (E Q : Stage → Value → Prop) (s : Stage) (frames : List Frame) : Prop :=
+  ∀ u : Stage, (_ : u ≤ s) → ∀ k, (_ : u.steps = k + 1) → ∀ heap, u.Fine heap →
+    (∀ c e, E (u.upto k) e → OutSafe u.steps (State.raise ⟨c, frames, heap⟩ e)) ∧
+    (∀ v, Q (u.upto k) v → Safe u.steps ⟨.value v, frames, heap⟩) ∧
+    ∀ c inner id A R v, u.world[id]? = some (.effect A R) → u.right u.steps u.world (.value A v) → State.findHandler id inner = none →
+      (∀ c e, E (u.upto k) e → OutSafe u.steps (State.raise ⟨c, inner ++ frames, heap⟩ e)) →
+      (∀ t : Stage, (_ : t ≤ u.upto k) → ∀ outer, AcceptsAt E Q t outer → AcceptsAt E (u.Answers R) t (inner ++ outer)) →
+      OutSafe u.steps (State.perform ⟨c, inner ++ frames, heap⟩ id v)
+termination_by s.steps
+decreasing_by
+  all_goals
+    have h1 := Stage.After.steps ‹u ≤ s›
+    have h2 := Stage.After.steps ‹t ≤ u.upto k›
+    simp only [Stage.upto] at h2
+    omega
+
+/-- Only what holds with fewer steps matters. -/
+theorem acceptsAt_congr : ∀ {n : Nat} {s : Stage} {E E' Q Q' : Stage → Value → Prop} {frames : List Frame}, s.steps ≤ n →
+    (∀ u v, u.steps < n → (E u v ↔ E' u v)) → (∀ u v, u.steps < n → (Q u v ↔ Q' u v)) → AcceptsAt E Q s frames → AcceptsAt E' Q' s frames := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+    intro s E E' Q Q' frames hs hE hQ h
+    rw [AcceptsAt] at h ⊢
+    intro u hu k hk heap hh
+    have hsteps := hu.steps
+    obtain ⟨h1, h2, h3⟩ := h u hu k hk heap hh
+    have hE' (e : Value) : E (u.upto k) e ↔ E' (u.upto k) e := hE _ e (by simp only [upto]; omega)
+    refine ⟨fun c e he => h1 c e ((hE' e).mpr he), fun v hv => h2 v ((hQ _ v (by simp only [upto]; omega)).mpr hv), ?_⟩
+    intro c inner id A R v hw hv hi raises after
+    refine h3 c inner id A R v hw hv hi (fun c e he => raises c e ((hE' e).mp he)) fun t ht outer ho => ?_
+    have less := ht.steps
+    simp only [upto] at less
+    have hE (u : Stage) (v : Value) (h : u.steps < k) : E u v ↔ E' u v := hE u v (by omega)
+    have := after t ht outer (ih k (by omega) less hE (fun u v h => hQ u v (by omega)) ho)
+    exact ih k (by omega) less (fun u v h => (hE u v h).symm) (fun _ _ _ => Iff.rfl) this
+
 /-! ## `Any` -/
 
 /-- At this stage, the value stands for the term `a` of type `Any`: tests see the same, data has right fields, and untyped calls do not go
 wrong. -/
 def AnyReal (s : Stage) (a : Term) (v : Value) : Prop :=
   Agrees a v ∧ s.Keeps v ∧ ∀ t : Stage, (_ : t ≤ s) → ∀ vs : List Value, (∀ x ∈ vs, ∃ b, Canon b ∧ ∀ k, (_ : k < t.steps) → AnyReal (t.upto k) b x) →
-    ∀ frames : List Frame,
-    (∀ u : Stage, (_ : u ≤ t) → ∀ k, (_ : u.steps = k + 1) → ∀ heap, u.Fine heap →
-      (∀ c e b, AnyReal (u.upto k) b e → OutSafe u.steps (State.raise ⟨c, frames, heap⟩ e)) ∧
-      ∀ x, (∃ b, AnyReal (u.upto k) b x) → Safe u.steps ⟨.value x, frames, heap⟩) →
+    ∀ frames : List Frame, AcceptsAt (fun u e => ∃ _ : u.steps < t.steps, ∃ b, AnyReal u b e) (fun u e => ∃ _ : u.steps < t.steps, ∃ b, AnyReal u b e) t frames →
     ∀ c heap, t.Fine heap → OutSafe t.steps (State.call ⟨c, frames, heap⟩ true v vs)
 termination_by s.steps
 decreasing_by
   all_goals
-    simp only [Stage.upto]
+    try simp only [Stage.upto]
     have := Stage.After.steps ‹t ≤ s›
-    first
-    | omega
-    | (have := Stage.After.steps ‹u ≤ t›; omega)
-
-/-- The pending work can continue with an error and with each value of `Q`. -/
-def Accepts (s : Stage) (frames : List Frame) (Q : Stage → Value → Prop) : Prop :=
-  ∀ u, u ≤ s → ∀ k, u.steps = k + 1 → ∀ heap, u.Fine heap →
-    (∀ c e b, AnyReal (u.upto k) b e → OutSafe u.steps (State.raise ⟨c, frames, heap⟩ e)) ∧
-    ∀ v, Q (u.upto k) v → Safe u.steps ⟨.value v, frames, heap⟩
+    omega
 
 def IsAny (s : Stage) (v : Value) : Prop := ∃ b, AnyReal s b v
+
+/-- The pending work can continue with an error, with each value of `Q`, and with each request for an effect. -/
+def Accepts (s : Stage) (frames : List Frame) (Q : Stage → Value → Prop) : Prop := AcceptsAt IsAny Q s frames
+
+theorem accepts_iff {s : Stage} {frames : List Frame} {Q : Stage → Value → Prop} : Accepts s frames Q ↔
+    ∀ u, u ≤ s → ∀ k, u.steps = k + 1 → ∀ heap, u.Fine heap →
+      (∀ c e, IsAny (u.upto k) e → OutSafe u.steps (State.raise ⟨c, frames, heap⟩ e)) ∧
+      (∀ v, Q (u.upto k) v → Safe u.steps ⟨.value v, frames, heap⟩) ∧
+      ∀ c inner id A R v, u.world[id]? = some (.effect A R) → u.right u.steps u.world (.value A v) → State.findHandler id inner = none →
+        (∀ c e, IsAny (u.upto k) e → OutSafe u.steps (State.raise ⟨c, inner ++ frames, heap⟩ e)) →
+        (∀ t, t ≤ u.upto k → ∀ outer, Accepts t outer Q → Accepts t (inner ++ outer) (u.Answers R)) →
+        OutSafe u.steps (State.perform ⟨c, inner ++ frames, heap⟩ id v) := by
+  unfold Accepts
+  rw [AcceptsAt]
 
 /-- An argument of type `Any`. -/
 def AnyArg (s : Stage) (v : Value) : Prop := ∃ b, Canon b ∧ s.Later fun u => AnyReal u b v
@@ -179,8 +237,12 @@ def AnyArg (s : Stage) (v : Value) : Prop := ∃ b, Canon b ∧ s.Later fun u =>
 theorem anyReal_iff {s : Stage} {a : Term} {v : Value} :
     AnyReal s a v ↔ Agrees a v ∧ s.Keeps v ∧ ∀ t, t ≤ s → ∀ vs : List Value, (∀ x ∈ vs, AnyArg t x) → ∀ frames, Accepts t frames IsAny →
       ∀ c heap, t.Fine heap → OutSafe t.steps (State.call ⟨c, frames, heap⟩ true v vs) := by
+  have same (t : Stage) (u : Stage) (e : Value) (h : u.steps < t.steps) : (∃ _ : u.steps < t.steps, ∃ b, AnyReal u b e) ↔ IsAny u e :=
+    ⟨fun ⟨_, h⟩ => h, fun h' => ⟨h, h'⟩⟩
   rw [AnyReal]
-  rfl
+  refine and_congr_right fun _ => and_congr_right fun _ => ⟨fun h t ht vs hvs frames hf => ?_, fun h t ht vs hvs frames hf => ?_⟩
+  · exact h t ht vs hvs frames (acceptsAt_congr (Nat.le_refl _) (fun u e hu => (same t u e hu).symm) (fun u e hu => (same t u e hu).symm) hf)
+  · exact h t ht vs hvs frames (acceptsAt_congr (Nat.le_refl _) (same t) (same t) hf)
 
 theorem AnyReal.agrees {s : Stage} {a : Term} {v : Value} (h : AnyReal s a v) : Agrees a v := (anyReal_iff.mp h).1
 
@@ -190,17 +252,29 @@ theorem AnyReal.lasting (a : Term) (v : Value) : Lasting fun s => AnyReal s a v 
   exact ⟨h.1, fun d c parts e u hu => h.2.1 d c parts e u (le_trans hu ht), fun u hu => h.2.2 u (le_trans hu ht)⟩
 
 theorem Accepts.mono {s t : Stage} {frames : List Frame} {Q : Stage → Value → Prop} (h : Accepts s frames Q) (ht : t ≤ s) :
-    Accepts t frames Q := fun u hu => h u (le_trans hu ht)
+    Accepts t frames Q := accepts_iff.mpr fun u hu => accepts_iff.mp h u (le_trans hu ht)
 
 /-- As `weaken`, for a reason that holds only from this stage on. -/
+theorem Accepts.weakenLater {s : Stage} {frames : List Frame} {Q Q' : Stage → Value → Prop} (h : Accepts s frames Q)
+    (hQ : ∀ u v, u ≤ s → u.steps < s.steps → Q' u v → Q u v) : Accepts s frames Q' := by
+  generalize hn : s.steps = n
+  induction n using Nat.strongRecOn generalizing s frames with
+  | _ n ih =>
+    refine accepts_iff.mpr fun u hu k hk heap hh => ?_
+    obtain ⟨h1, h2, h3⟩ := accepts_iff.mp h u hu k hk heap hh
+    have hle : u.upto k ≤ s := le_trans (upto_le (by omega)) hu
+    refine ⟨h1, fun v hv => h2 v (hQ _ v hle (by have := hu.steps; simp only [upto]; omega) hv), fun c inner id A R v hw hv hi raises after => ?_⟩
+    refine h3 c inner id A R v hw hv hi raises fun t ht outer ho => after t ht outer ?_
+    have less := ht.steps
+    have := hu.steps
+    simp only [upto] at less
+    exact ih t.steps (by omega) ho (fun w v hw hs => hQ w v (le_trans hw (le_trans ht hle)) (by omega)) rfl
+
 theorem Accepts.weakenFrom {s : Stage} {frames : List Frame} {Q Q' : Stage → Value → Prop} (h : Accepts s frames Q)
-    (hQ : ∀ u v, u ≤ s → Q' u v → Q u v) : Accepts s frames Q' :=
-  fun u hu k hk heap hh => ⟨(h u hu k hk heap hh).1,
-    fun v hv => (h u hu k hk heap hh).2 v (hQ _ v (le_trans (upto_le (by omega)) hu) hv)⟩
+    (hQ : ∀ u v, u ≤ s → Q' u v → Q u v) : Accepts s frames Q' := h.weakenLater fun u v hu _ => hQ u v hu
 
 theorem Accepts.weaken {s : Stage} {frames : List Frame} {Q Q' : Stage → Value → Prop} (h : Accepts s frames Q)
-    (hQ : ∀ u v, Q' u v → Q u v) : Accepts s frames Q' :=
-  fun u hu k hk heap hh => ⟨(h u hu k hk heap hh).1, fun v hv => (h u hu k hk heap hh).2 v (hQ _ v hv)⟩
+    (hQ : ∀ u v, Q' u v → Q u v) : Accepts s frames Q' := h.weakenFrom fun u v _ => hQ u v
 
 theorem Accepts.raises {s : Stage} {frames : List Frame} {Q : Stage → Value → Prop} (h : Accepts s frames Q) {heap : List Value}
     (hh : s.Fine heap) (c : Control) {e : Value} {b : Term} (he : s.Later fun u => AnyReal u b e) :
@@ -208,7 +282,7 @@ theorem Accepts.raises {s : Stage} {frames : List Frame} {Q : Stage → Value �
   cases hs : s.steps with
   | zero => trivial
   | succ k =>
-    have := (h s (le_refl s) k hs heap hh).1 c e b (he k (by omega))
+    have := (accepts_iff.mp h s (le_refl s) k hs heap hh).1 c e ⟨b, he k (by omega)⟩
     rwa [hs] at this
 
 theorem Accepts.value {s : Stage} {frames : List Frame} {Q : Stage → Value → Prop} (h : Accepts s frames Q) {heap : List Value}
@@ -216,14 +290,8 @@ theorem Accepts.value {s : Stage} {frames : List Frame} {Q : Stage → Value →
   cases hs : s.steps with
   | zero => exact safe_zero _
   | succ k =>
-    have := (h s (le_refl s) k hs heap hh).2 v (hv k (by omega))
+    have := (accepts_iff.mp h s (le_refl s) k hs heap hh).2.1 v (hv k (by omega))
     rwa [hs] at this
-
-theorem accepts_nil (s : Stage) (Q : Stage → Value → Prop) : Accepts s [] Q := by
-  intro u _ k hk heap _
-  rw [hk]
-  refine ⟨fun c e b _ => trivial, fun v _ => .of_step fun m _ => ?_⟩
-  cases m <;> trivial
 
 theorem anyReal_lit (s : Stage) : ∀ l : Lit, AnyReal s (lit l) (.lit l) := by
   generalize hn : s.steps = n
@@ -239,5 +307,62 @@ theorem anyReal_lit (s : Stage) : ∀ l : Lit, AnyReal s (lit l) (.lit l) := by
 theorem Accepts.fail {s : Stage} {frames : List Frame} {Q : Stage → Value → Prop} (h : Accepts s frames Q) {heap : List Value}
     (hh : s.Fine heap) (c : Control) (message : String) : OutSafe s.steps (State.fail ⟨c, frames, heap⟩ message) :=
   h.raises hh c fun _ _ => anyReal_lit _ (.string message)
+
+theorem findHandler_append {id : Nat} : ∀ {inner : List Frame} (outer : List Frame), State.findHandler id inner = none →
+    State.findHandler id (inner ++ outer) = (State.findHandler id outer).map fun found => (inner ++ found.1, found.2) := by
+  intro inner
+  induction inner with
+  | nil => intro outer _; show State.findHandler id outer = _; cases State.findHandler id outer <;> rfl
+  | cons frame inner ih =>
+    intro outer h
+    cases frame with
+    | handler ρ arms =>
+      simp only [List.cons_append, State.findHandler] at h ⊢
+      cases hf : arms.find? (·.1 == id) with
+      | some arm => rw [hf] at h; cases h
+      | none =>
+        rw [hf] at h
+        simp only [Option.map_eq_none_iff] at h
+        rw [ih outer h]
+        cases State.findHandler id outer <;> rfl
+    | _ =>
+      simp only [List.cons_append, State.findHandler, Option.map_eq_none_iff] at h ⊢
+      rw [ih outer h]
+      cases State.findHandler id outer <;> rfl
+
+/-- No pending work: a request without a handler is an ordinary error. -/
+theorem accepts_nil (s : Stage) (Q : Stage → Value → Prop) : Accepts s [] Q := by
+  refine accepts_iff.mpr fun u _ k hk heap _ => ⟨fun c e _ => ?_, fun v _ => .of_step fun m _ => ?_, ?_⟩
+  · rw [hk]; trivial
+  · cases m <;> trivial
+  · intro c inner id A R v _ _ hi raises _
+    have : State.perform ⟨c, inner ++ [], heap⟩ id v = State.fail ⟨c, inner ++ [], heap⟩ "unhandled effect" := by
+      simp only [State.perform, findHandler_append [] hi, State.findHandler, Option.map_none]
+    rw [this]
+    exact raises c _ ⟨_, anyReal_lit _ (.string _)⟩
+
+/-- Puts a frame that handles no effects on the pending work. `step` says what the frame does, on all work that accepts `Q`. -/
+theorem Accepts.extend {s : Stage} {frame : Frame} {Q Q' : Stage → Value → Prop} (handlerless : ∀ id, State.findHandler id [frame] = none)
+    (step : ∀ u, u ≤ s → ∀ k, u.steps = k + 1 → ∀ frames, Accepts u frames Q → ∀ heap, u.Fine heap →
+      (∀ c e, IsAny (u.upto k) e → OutSafe u.steps (State.raise ⟨c, frame :: frames, heap⟩ e)) ∧
+      ∀ v, Q' (u.upto k) v → Safe u.steps ⟨.value v, frame :: frames, heap⟩) :
+    ∀ {frames : List Frame}, Accepts s frames Q → Accepts s (frame :: frames) Q' := by
+  generalize hn : s.steps = n
+  induction n using Nat.strongRecOn generalizing s with
+  | _ n ih =>
+    intro frames hf
+    refine accepts_iff.mpr fun u hu k hk heap hh => ?_
+    obtain ⟨h1, h2⟩ := step u hu k hk frames (hf.mono hu) heap hh
+    refine ⟨h1, h2, fun c inner id A R v hw hv hi raises after => ?_⟩
+    have more (outer : List Frame) : inner ++ frame :: outer = (inner ++ [frame]) ++ outer := by simp
+    have hi' : State.findHandler id (inner ++ [frame]) = none := by rw [findHandler_append [frame] hi, handlerless]; rfl
+    rw [more]
+    refine (accepts_iff.mp hf u hu k hk heap hh).2.2 c (inner ++ [frame]) id A R v hw hv hi' (by rw [← more]; exact raises) fun t ht outer ho => ?_
+    rw [← more]
+    have less := ht.steps
+    have := hu.steps
+    simp only [upto] at less
+    have hts : t ≤ s := le_trans ht (le_trans (upto_le (by omega)) hu)
+    exact after t ht _ (ih t.steps (by omega) (fun u hu => step u (le_trans hu hts)) rfl ho)
 
 end Typekernel

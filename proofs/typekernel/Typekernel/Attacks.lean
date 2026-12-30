@@ -85,25 +85,27 @@ theorem no_address {p : Place} {Γ : Ctx} {n : Nat} {A : Term} {ε : Mode} {U : 
   | _ => cases hj
 
 /-- No type of types is its own type. With one, `False` could be proven. -/
-theorem no_type_in_type (hd : ∀ c, M.defn c = none) {Γ : Ctx} {l : Nat} : ¬ Equal M Γ (sort (.type l)) (sort (.type (l + 1))) := by
+theorem no_type_in_type {Γ : Ctx} {l : Nat} : ¬ Equal Γ (sort (.type l)) (sort (.type (l + 1))) := by
   intro h
-  have := sort_inj hd h
+  have := sort_inj h
   simp at this
 
 /-! ## Data -/
 
 /-- `D = (=> (D) Never)`: with such a type, total code could call itself forever. -/
-theorem no_negative_field {d : Nat} {ps : Term} : ¬ Positive d (pi .many (dataType d ps) (ret .total (base .never))) := by
+theorem no_negative_field {M : Module} {d : Nat} {ps : Term} :
+    ¬ Positive M (.data d) (.type (pi .many (dataType d ps) (ret .total (base .never)))) := by
   intro h
   generalize hA : pi .many (dataType d ps) (ret .total (base .never)) = A at h
+  generalize hP : Part.type A = P at h
   cases h with
-  | absent h => subst hA; exact absurd h.1.1 (Nat.lt_irrefl d)
-  | pi h _ => cases hA; exact absurd h.1 (Nat.lt_irrefl d)
-  | program h => subst hA; cases h with | pi h => cases h
-  | _ => cases hA
+  | absent h => cases hP; subst hA; exact absurd h.1.1 (Nat.lt_irrefl d)
+  | pi h _ => cases hP; cases hA; exact absurd h.1 (Nat.lt_irrefl d)
+  | program h => cases hP; subst hA; cases h with | pi h => cases h
+  | _ => cases hP <;> cases hA
 
 /-- A program may take a `D`, since total code cannot call it. -/
-example {d : Nat} {ps : Term} : Positive d (pi .many (dataType d ps) (ret .prog (base .never))) := .program (.pi .ret)
+example {d : Nat} {ps : Term} : Positive M (.data d) (.type (pi .many (dataType d ps) (ret .prog (base .never)))) := .program (.pi .ret)
 
 /-- A `match` needs an arm for each constructor. -/
 theorem no_missing_case {p Γ d ps v c C cs B ε U} : ¬ Ok M (.cases p Γ d ps v c (C :: cs) done B ε U) := by

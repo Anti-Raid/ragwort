@@ -74,8 +74,14 @@ inductive Prim where
   | box | unbox | setBox
   /-- Whether two boxes are the same one. It stands for `eq?`. -/
   | sameBox
+  /-- Makes all fields of a struct read-only for good, also for typed code. It stands for `table-freeze!`. -/
+  | freeze
   | raise | callcc
   | makeEffect
+  /-- `effect/copy`: another continuation for the same body, which works once as well. -/
+  | copy
+  /-- `effect/cancel`: ends the body without going on. -/
+  | cancel
   deriving DecidableEq, Repr
 
 inductive Atom where
@@ -83,8 +89,6 @@ inductive Atom where
   | base (b : Base)
   | lit (l : Lit)
   | prim (p : Prim)
-  /-- A definition of the module. -/
-  | const (c : Nat)
   /-- The name of a `struct:` or `enum:`. -/
   | data (d : Nat)
   /-- Constructor `c` of type `d`. `cells` tells for each parameter and field whether it is mutable. -/
@@ -123,6 +127,8 @@ inductive Tag where
   | nullable
   /-- `effect Q R` -/
   | effect
+  /-- `resumption R B`: the continuation `k` of a handler, which takes an `R` and gives a `B`. Only a handler makes one. -/
+  | resumption
   /-- `eq A (sides a b)` -/
   | eq
   | sides
@@ -141,6 +147,8 @@ inductive Tag where
   | letIn (π : Count) (ε : Mode)
   /-- `recIn value body`, below the binder of `recVar`. -/
   | recIn
+  /-- `declare body`, below the binder of `recVar`: the variable has no value yet. -/
+  | declare
   /-- `assign x a` -/
   | assign
   /-- `up B t` -/
@@ -176,6 +184,8 @@ inductive Binder where
   /-- `assigned` tells whether some `set!` names the variable. -/
   | letVar (π : Count) (assigned : Bool)
   | recVar
+  /-- A mutable field, in the type of the fields of a constructor. It occurs only in the proofs. -/
+  | cell
   | request
   | resume (π : Count)
   | caught
@@ -333,6 +343,7 @@ abbrev arg (π : Count) (a rest : Term) : Term := node (.arg π) a rest
 abbrev boxOf (A : Term) : Term := node .boxOf A done
 abbrev nullable (A : Term) : Term := node .nullable A done
 abbrev effect (Q R : Term) : Term := node .effect Q R
+abbrev resumption (R B : Term) : Term := node .resumption R B
 abbrev eq (A a b : Term) : Term := node .eq A (node .sides a b)
 abbrev up (B t : Term) : Term := node .up B t
 abbrev down (B x p : Term) : Term := node .down B (node .evidence x p)
@@ -342,6 +353,7 @@ abbrev letIn (π : Count) (A t u : Term) : Term := node (.letIn π .total) t (bi
 /-- A `let` whose value is a program, or whose variable is assigned. -/
 abbrev letRun (π : Count) (assigned : Bool) (A t u : Term) : Term := node (.letIn π .prog) t (bind (.letVar π assigned) A u)
 abbrev letRec (A t u : Term) : Term := bind .recVar A (node .recIn t u)
+abbrev declare (A u : Term) : Term := bind .recVar A (node .declare u done)
 abbrev proof (q : Term) : Term := node .proof q done
 abbrev perform (f a : Term) : Term := node .perform f a
 abbrev arm (π : Count) (f Q K t rest : Term) : Term := node .arms (node .arm f (bind .request Q (bind (.resume π) K t))) rest

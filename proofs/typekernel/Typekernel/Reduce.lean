@@ -741,7 +741,7 @@ theorem fills_fill (Γ : Ctx) : Fills Γ (fill Γ) := by
 variable {M : Module}
 
 /-- **Equal terms can be evaluated to a common result**, after known values are filled in. -/
-theorem Equal.join (hd : ∀ c, M.defn c = none) {Γ : Ctx} {a b : Term} (h : Equal M Γ a b) :
+theorem Equal.join {Γ : Ctx} {a b : Term} (h : Equal Γ a b) :
     ∀ {σ}, Fills Γ σ → Join (a.subst σ) (b.subst σ) := by
   have step : ∀ {a b : Term} {σ : Nat → Term}, Par a b → Join (a.subst σ) (b.subst σ) :=
     fun h => .one (h.subst fun _ => .refl _)
@@ -752,7 +752,6 @@ theorem Equal.join (hd : ∀ c, M.defn c = none) {Γ : Ctx} {a b : Term} (h : Eq
   | node _ _ iha ihb => intro σ f; exact .node (iha f) (ihb f)
   | bind he _ _ iha ihb => intro σ f; exact .bind (iha f) (ihb (f.lift he))
   | known hi hv => intro σ f; exact f _ _ _ hi hv
-  | const hc => rw [hd] at hc; cases hc
   | param => intros; exact step (.param (.refl _) (.refl _) (.refl _))
   | body => intros; exact step (.body (.refl _))
   | letIn => intros; exact step (.letIn (.refl _) (.refl _))
@@ -777,50 +776,50 @@ theorem Equal.join (hd : ∀ c, M.defn c = none) {Γ : Ctx} {a b : Term} (h : Eq
 /-! ## Types of different form are different -/
 
 /-- A type cannot be its own type. -/
-theorem sort_inj (hd : ∀ c, M.defn c = none) {Γ : Ctx} {s s' : Level} (h : Equal M Γ (sort s) (sort s')) : s = s' := by
-  obtain ⟨c, h1, h2⟩ := h.join hd (fills_fill Γ)
+theorem sort_inj {Γ : Ctx} {s s' : Level} (h : Equal Γ (sort s) (sort s')) : s = s' := by
+  obtain ⟨c, h1, h2⟩ := h.join (fills_fill Γ)
   have := h1.atom_inv.symm.trans h2.atom_inv
   simpa using this
 
 /-- For example, `Int` and `String` are different. -/
-theorem base_inj (hd : ∀ c, M.defn c = none) {Γ : Ctx} {b b' : Base} (h : Equal M Γ (base b) (base b')) : b = b' := by
-  obtain ⟨c, h1, h2⟩ := h.join hd (fills_fill Γ)
+theorem base_inj {Γ : Ctx} {b b' : Base} (h : Equal Γ (base b) (base b')) : b = b' := by
+  obtain ⟨c, h1, h2⟩ := h.join (fills_fill Γ)
   have := h1.atom_inv.symm.trans h2.atom_inv
   simpa using this
 
-theorem base_not_function (hd : ∀ c, M.defn c = none) {Γ : Ctx} {b : Base} {π : Count} {A T : Term} :
-    ¬ Equal M Γ (base b) (pi π A T) := by
+theorem base_not_function {Γ : Ctx} {b : Base} {π : Count} {A T : Term} :
+    ¬ Equal Γ (base b) (pi π A T) := by
   intro h
-  obtain ⟨c, h1, h2⟩ := h.join hd (fills_fill Γ)
+  obtain ⟨c, h1, h2⟩ := h.join (fills_fill Γ)
   obtain ⟨_, _, rfl, _, _⟩ := h2.bind_inv
   cases h1.atom_inv
 
-theorem base_not_result (hd : ∀ c, M.defn c = none) {Γ : Ctx} {b : Base} {ε : Mode} {B : Term} : ¬ Equal M Γ (base b) (ret ε B) := by
+theorem base_not_result {Γ : Ctx} {b : Base} {ε : Mode} {B : Term} : ¬ Equal Γ (base b) (ret ε B) := by
   intro h
-  obtain ⟨c, h1, h2⟩ := h.join hd (fills_fill Γ)
+  obtain ⟨c, h1, h2⟩ := h.join (fills_fill Γ)
   obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl h2
   cases h1.atom_inv
 
-theorem function_not_result (hd : ∀ c, M.defn c = none) {Γ : Ctx} {π : Count} {ε : Mode} {A T B : Term} :
-    ¬ Equal M Γ (pi π A T) (ret ε B) := by
+theorem function_not_result {Γ : Ctx} {π : Count} {ε : Mode} {A T B : Term} :
+    ¬ Equal Γ (pi π A T) (ret ε B) := by
   intro h
-  obtain ⟨c, h1, h2⟩ := h.join hd (fills_fill Γ)
+  obtain ⟨c, h1, h2⟩ := h.join (fills_fill Γ)
   obtain ⟨_, _, rfl, _, _⟩ := h1.bind_inv
   obtain ⟨_, _, h, _, _⟩ := Steps.node_inv rfl h2
   cases h
 
 /-- Equal function types have the same count, and their parameters and results have common results. -/
-theorem pi_inj (hd : ∀ c, M.defn c = none) {Γ : Ctx} {π π' : Count} {A A' T T' : Term} (h : Equal M Γ (pi π A T) (pi π' A' T')) :
+theorem pi_inj {Γ : Ctx} {π π' : Count} {A A' T T' : Term} (h : Equal Γ (pi π A T) (pi π' A' T')) :
     π = π' ∧ Join (A.subst (fill Γ)) (A'.subst (fill Γ)) ∧ Join (T.subst (liftSubst (fill Γ))) (T'.subst (liftSubst (fill Γ))) := by
-  obtain ⟨c, h1, h2⟩ := h.join hd (fills_fill Γ)
+  obtain ⟨c, h1, h2⟩ := h.join (fills_fill Γ)
   obtain ⟨_, _, rfl, hA, hT⟩ := h1.bind_inv
   obtain ⟨_, _, h, hA', hT'⟩ := h2.bind_inv
   cases h
   exact ⟨rfl, ⟨_, hA, hA'⟩, ⟨_, hT, hT'⟩⟩
 
-theorem ret_inj (hd : ∀ c, M.defn c = none) {Γ : Ctx} {ε ε' : Mode} {B B' : Term} (h : Equal M Γ (ret ε B) (ret ε' B')) :
+theorem ret_inj {Γ : Ctx} {ε ε' : Mode} {B B' : Term} (h : Equal Γ (ret ε B) (ret ε' B')) :
     ε = ε' ∧ Join (B.subst (fill Γ)) (B'.subst (fill Γ)) := by
-  obtain ⟨c, h1, h2⟩ := h.join hd (fills_fill Γ)
+  obtain ⟨c, h1, h2⟩ := h.join (fills_fill Γ)
   obtain ⟨_, _, rfl, hB, _⟩ := Steps.node_inv rfl h1
   obtain ⟨_, _, h, hB', _⟩ := Steps.node_inv rfl h2
   cases h

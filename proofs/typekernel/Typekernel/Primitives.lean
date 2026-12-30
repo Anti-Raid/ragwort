@@ -1,4 +1,4 @@
-import Typekernel.Running
+import Typekernel.Effects
 
 /-!
 # Primitives
@@ -200,7 +200,7 @@ theorem unbox_real {R : CallMeaning} (h : Calls (Prim.ty .unbox) R) {s : Stage} 
   cases hPA'.unique hPA
   intro u hu frames hf c heap checked hh
   obtain ⟨v, hv, content⟩ := (hg.mono (le_trans hu (le_trans ht' ht))).read hh (lookup hu hw)
-  have content := (content.resolve_left fun h => h.1).prog (hPA.join j)
+  have content := (content.resolve_left id).prog (hPA.join j)
   have : State.call ⟨c, frames, heap⟩ checked (.prim .unbox) [x, .box n] = State.give ⟨c, frames, heap⟩ v := by
     simp only [State.call, State.callPrim, hv]
   show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim .unbox) [x, .box n])
@@ -237,10 +237,12 @@ theorem sameBox_real {R : CallMeaning} (h : Calls (Prim.ty .sameBox) R) (s : Sta
   have result := (Steps.node (g := .app .total) (.refl (prim .sameBox)) args).trans (.one (.sameBox m n))
   exact ends_total (b := .bool) (vs := [_, _, _]) (by decide) h result ⟨_, result⟩ fun _ _ _ give _ => give
 
-theorem prim_real (f : Prim) (hf : f.plain = true) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (hg : s.Good) :
+theorem prim_real (f : Prim) {R : CallMeaning} (h : Calls f.ty R) {s : Stage} (hg : s.Good) :
     R.real s (fun as => app (prim f) as) (Meaning.callOf (.prim f)) := by
   cases f with
-  | makeEffect => cases hf
+  | makeEffect => exact makeEffect_real h hg
+  | copy => exact copy_real h hg
+  | cancel => exact cancel_real h hg
   | callcc => exact callcc_real h hg
   | box => exact box_real h hg
   | unbox => exact unbox_real h hg
@@ -278,6 +280,24 @@ theorem prim_real (f : Prim) (hf : f.plain = true) {R : CallMeaning} (h : Calls 
   | isNone => exact test_real rfl value_isNone (fun _ _ _ => rfl) h s
   | isNil => exact typedTest_real rfl value_isNil (fun _ _ _ _ => rfl) h s
   | truthy => exact typedTest_real (f := .truthy) (test := State.truthy) rfl (fun h => congrArg some (value_truthy h).symm) (fun _ _ _ _ => rfl) h s
+  | freeze =>
+    refine h.pi_intro_real fun P hP a ha R h t ht v hv => h.busy (fun vs => callOf_idle _ (v :: vs)) fun hs => ?_
+    rw [Means.base_inv (b := .any) hP] at hv ha
+    have hv := hv.later (by decide)
+    obtain ⟨PA, hPA, rfl⟩ := h.retProg
+    rw [Means.base_inv (b := .any) hPA]
+    intro u hu frames hf c heap checked hh
+    have hgu := hg.mono (le_trans hu ht)
+    have wrong : OutSafe u.steps (State.fail ⟨c, frames, heap⟩ "wrong type") := hf.fail hh c "wrong type"
+    show OutSafe u.steps (State.call ⟨c, frames, heap⟩ checked (.prim .freeze) [v])
+    cases v with
+    | data d i parts =>
+      -- The mark gets an address of its own.
+      have hle := u.grow_le .mark
+      have fine := hgu.add hh (slot := .mark) (v := .lock (State.addresses parts)) (.inl trivial)
+      exact outSafe_next.mpr ((hf.mono hle).value fine fun k hk =>
+        ⟨a, ha, (hv.mono (AnyReal.lasting a _) (le_trans hle hu)) k hk⟩)
+    | _ => exact wrong
   | raise =>
     refine h.pi_intro_real fun P hP a ha R h t _ v hv => ?_
     rw [Means.base_inv (b := .any) hP] at hv

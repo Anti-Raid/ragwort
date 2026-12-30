@@ -15,28 +15,6 @@ variable [Decls]
 
 open Term Stage
 
-/-! ## The programs that are covered -/
-
-def Prim.plain : Prim → Bool
-  | .makeEffect => false
-  | _ => true
-
-def Tag.plain : Tag → Bool
-  | .setField _ | .perform | .handle | .arms | .arm => false
-  | _ => true
-
-def Binder.plain : Binder → Bool
-  | .request | .resume _ => false
-  | _ => true
-
-/-- Whether an erased program uses neither effects nor fields of data. -/
-def Term.plain : Term → Bool
-  | var _ => true
-  | atom (.prim p) => p.plain
-  | atom _ => true
-  | node g a b => g.plain && a.plain && b.plain
-  | .bind g a b => g.plain && a.plain && b.plain
-
 /-! ## Results -/
 
 /-- What a computation of mode `ε` gives. If it is total, the value stands for the computation itself. -/
@@ -125,20 +103,21 @@ theorem callOf_idle (v : Value) (vs : List Value) (u : Stage) (frames : List Fra
 
 /-! ## Runs -/
 
-/-- To accept values with one more frame, show what the frame does with each. -/
+/-- To accept values with one more frame, show what the frame does with each, on any work that accepts its results. -/
 theorem Accepts.push {s : Stage} (hg : s.Good) {frame : Frame} {frames : List Frame} {Q Q' : Stage → Value → Prop}
-    (h : Accepts s frames Q) (guardless : State.findGuard (frame :: frames) = State.findGuard frames)
-    (rest : ∀ u, u ≤ s → u.steps < s.steps → ∀ v heap c, u.Fine heap → Q' u v → OutSafe u.steps (State.resume ⟨c, frames, heap⟩ v frame)) :
-    Accepts s (frame :: frames) Q' := by
-  intro u hu k hk heap hh
-  refine ⟨fun c e b he => ?_, fun v hv => .of_step fun m hm => ?_⟩
-  · have := (h u hu k hk heap hh).1 c e b he
+    (h : Accepts s frames Q) (guardless : ∀ frames, State.findGuard (frame :: frames) = State.findGuard frames)
+    (rest : ∀ u, u ≤ s → u.steps < s.steps → ∀ frames, Accepts u frames Q → ∀ v heap c, u.Fine heap → Q' u v →
+      OutSafe u.steps (State.resume ⟨c, frames, heap⟩ v frame))
+    (handlerless : ∀ id, State.findHandler id [frame] = none := by exact fun _ => rfl) : Accepts s (frame :: frames) Q' := by
+  refine Accepts.extend handlerless (fun u hu k hk frames hf heap hh => ⟨fun c e he => ?_, fun v hv => .of_step fun m hm => ?_⟩) h
+  · have := (accepts_iff.mp hf u (le_refl u) k hk heap hh).1 c e he
     simp only [State.raise, guardless] at this ⊢
     exact this
   · have hsteps := hu.steps
     cases hk.symm.trans hm
     have hle : k ≤ u.steps := by omega
-    exact rest (u.upto k) (le_trans (upto_le hle) hu) (by simp only [upto]; omega) v heap _ ((hg.mono hu).pass hh hle) hv
+    exact rest (u.upto k) (le_trans (upto_le hle) hu) (by simp only [upto]; omega) frames (hf.mono (upto_le hle)) v heap _
+      ((hg.mono hu).pass hh hle) hv
 
 /-- Running `t` at this stage or later does not go wrong, if the pending work accepts the values of `Q`. -/
 def Runs (s : Stage) (ρ : List Value) (t : Term) (Q : Stage → Value → Prop) : Prop :=
@@ -176,11 +155,12 @@ theorem push_run {s : Stage} (hg : s.Good) {ρ : List Value} {t part : Term} {fr
     (first : ∀ frames heap, State.step ⟨.eval ρ t, frames, heap⟩ = .next ⟨.eval ρ part, frame :: frames, heap⟩)
     (guardless : ∀ frames, State.findGuard (frame :: frames) = State.findGuard frames) (hpart : Runs s ρ part Q')
     (rest : ∀ u, u ≤ s → u.steps < s.steps → ∀ frames, Accepts u frames Q → ∀ v heap c, u.Fine heap → Q' u v →
-      OutSafe u.steps (State.resume ⟨c, frames, heap⟩ v frame)) : Runs s ρ t Q := by
+      OutSafe u.steps (State.resume ⟨c, frames, heap⟩ v frame))
+    (handlerless : ∀ id, State.findHandler id [frame] = none := by exact fun _ => rfl) : Runs s ρ t Q := by
   refine .first hg fun u hu hs frames heap hh hf => ?_
   rw [first]
-  refine outSafe_next.mpr (hpart u hu _ _ hh (hf.push (hg.mono hu) (guardless _) fun w hw hs' v heap c hh hv => ?_))
-  exact rest w (le_trans hw hu) (Nat.lt_trans hs' hs) frames (hf.mono hw) v heap c hh hv
+  refine outSafe_next.mpr (hpart u hu _ _ hh (hf.push (hg.mono hu) guardless (fun w hw hs' frames hf v heap c hh hv => ?_) handlerless))
+  exact rest w (le_trans hw hu) (Nat.lt_trans hs' hs) frames hf v heap c hh hv
 
 /-! ## The values of the variables -/
 

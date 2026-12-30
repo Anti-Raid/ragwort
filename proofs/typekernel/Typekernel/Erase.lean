@@ -17,17 +17,17 @@ def erase : Term → Term
   | var i => var i
   | atom a =>
     match a with
-    | .lit _ | .prim _ | .const _ | .ctor .. | .isData _ | .done => atom a
+    | .lit _ | .prim _ | .ctor .. | .isData _ | .done => atom a
     | _ => hole
   | node g a b =>
     match g with
     | .app _ | .appAny | .mat _ | .case | .setField _ | .ite | .branches | .recIn | .assign | .perform | .handle | .arms | .arm | .guard => node g a.erase b.erase
     | .arg .erased | .letIn .erased _ => node g hole b.erase
     | .arg _ | .letIn _ _ => node g a.erase b.erase
-    | .body _ | .assert _ | .field _ => node g a.erase done
+    | .body _ | .assert _ | .field _ | .declare => node g a.erase done
     | .up | .down => b.erase
     | .evidence => a.erase
-    | .ret _ | .all | .boxOf | .nullable | .effect | .eq | .sides | .proof | .absurd => hole
+    | .ret _ | .all | .boxOf | .nullable | .effect | .resumption | .eq | .sides | .proof | .absurd => hole
   | bind g _ b =>
     match g with
     | .pi _ => hole

@@ -177,9 +177,9 @@ Four conditions hold everywhere:
 
 ```text
 (Var) [1]       x :π A ∈ Γ                         ⇒  Γ ⊢total x : A ▹ {x: 1}
-(Late) [1]      as (Var), with mode prog, if some `set!` assigns x, or if x is a `letrec` or module variable
-                that is read before its definition is finished
-(Const) [1]     c : A is defined or primitive      ⇒  Γ ⊢total c : A[l̄, ε] ▹ 0
+(Late) [1]      as (Var), with mode prog, if some `set!` assigns x, or if x is a `letrec` variable or a module variable
+                that is declared before its value is known, see (Define)
+(Const) [1]     c : A is defined earlier, or primitive      ⇒  Γ ⊢total c : A[l̄, ε] ▹ 0
                 a definition can leave levels l̄ and one mode e open, and each use picks them
 (Lit) [1]       a literal has its type: 3 : Int, "s" : String, 'red : Colour, ...
 (Sort) [1]      Type ℓ : Type (ℓ+1)                Prop ℓ : Type (ℓ+1)
@@ -229,6 +229,9 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
                 mutable field, or in a box. A field has the count 0 or ω. No type mentions a mutable field
                 a declaration is checked with only the types before it. D itself may be used only as described here, and its
                 constructors not at all
+                each parameter has a flag that says whether fields use it only positively. The flag is checked like D itself, and a
+                flagged parameter is a type at a level ≤ ℓ that the types of later parameters do not mention
+                nobody writes the flag. The elaborator sets it where the fields allow it, and the kernel only checks it
 
 (Con) [1]       ā fits the fields of C             ⇒  C p̄ ā : D p̄, with modes and uses as in (App)
 
@@ -247,6 +250,7 @@ A sequence `(begin a b)` is a `let` whose variable is not used.
 
 (Field) [1]     v : S     ⇒  v.k : Fₖ      total for an immutable field, prog for a mutable one
 (Field-Set) [1] v : S, k mutable, a : Fₖ   ⇒  Γ ⊢prog set v.k a : Void
+                it raises an ordinary error if `table-freeze!` made the field read-only
 ```
 
 ### 4.4 Proofs
@@ -297,9 +301,12 @@ Everything here has mode `prog`.
 (Effect) [1]    Q : Type 0, r : Q ⊢ R : Type 0     ⇒  (Effect (r : Q) R) : Type 0       R mentions r from stage 2 on
 (Make) [1]      make-effect : (Effect (r : Q) R)
 (Perform) [1]   f : (Effect (r : Q) R), a : Q      ⇒  perform f a : R[a/r]       a must be total if R mentions r
+                R[a/r] is checked to be a type
 (Handle) [1]    body : B ▹ U       fᵢ : (Effect (r : Qᵢ) Rᵢ) ▹ Vᵢ
-                Γ, v :ω Qᵢ, k :πᵢ (Π(ω a : Rᵢ[v/r]) →prog B) ⊢ armᵢ : B ▹ Wᵢ
+                Γ, v :ω Qᵢ, k :πᵢ (Resume Rᵢ[v/r] B) ⊢ armᵢ : B ▹ Wᵢ       the type of k is checked to be a type
                 ⇒  handle body {fᵢ v k ⇒ armᵢ} : B ▹ ω·(U + ΣVᵢ + ΣWᵢ)
+(Resume) [1]    R : Type 0, B : Type ℓ             ⇒  (Resume R B) : Type ℓ      only a handler makes one
+(Copy) [1]      effect/copy : (-> ((Resume a b)) (Resume a b))        effect/cancel : (-> ((Resume a b)) Void)       a, b : Type 0
 
 (Guard) [1]     body : B ▹ U     Γ, x :ω Any ⊢ h : B ▹ V     ⇒  guard body {x ⇒ h} : B ▹ U + V
                 the sum and not the larger one, as the body can stop halfway
@@ -348,6 +355,7 @@ A ≤ A?               Nil ≤ A?                 A? ≤ B?  if A ≤ B
 D.C p̄ ≤ D p̄          symbol enum ≤ Symbol     Null ≤ (List A)     (Pair A B) ≤ (List C)  if A ≤ C, B ≤ (List C)
 D p̄ ≤ D q̄            if pᵢ ≤ qᵢ where D only reads values of that parameter, and pᵢ ≡ qᵢ otherwise
 {x : T | P} ≤ T
+(Resume R B) ≤ Π(ω x : R) →prog B       never the other way
 Π(π̄ x̄ : Ā) →δ B  ≤  Π(π̄ x̄ : Ā') →ε B'   if Ā' ≤ Ā, B ≤ B', δ ≤ ε, and the counts are the same
 A ≤ Any              if AnySafe(A)
 ```
@@ -376,6 +384,10 @@ A function that comes out of `Any` always has a `prog` arrow.
 
 ```text
 (Define) [1]    · ⊢ε t : A       later code knows the value of a total definition, and only the type of another one
+                t and A are checked with only the definitions before it, never with itself
+                functions that call themselves or each other are declared first, with their types. They are (Late), so their arrows
+                are prog, and an assignment gives them their values
+                a data type cannot mention definitions, so the elaborator unfolds names of types in it
 (Prim) [1]      a primitive has the type, mode and computing mark of the kernel's table. This is trusted
 (Untyped) [1]   a plain `define` has type Any, or a procedure of Any. Each typed variable that it reads must be AnySafe,
                 and each one that it assigns must be Any
@@ -517,10 +529,10 @@ A proof of everything is a research project. S2 has to come before S1, because n
 1. S2 without data types and definitions. **Proven on 2026-12-30.** It covers functions, `let`, `if`, subtyping, narrowing and the primitives in the Lean rules.
 2. S1 and S3 for the same part. **Proven on 2026-12-30.** It also covers `Any`, untyped calls, `assert-type`, `raise`, `guard` and `call/cc`. It says that a program never goes wrong in the machine of the Lean project, so an overflow or another ordinary error can still happen.
 3. The heap: `letrec`, `set!` and boxes. **Proven on 2026-12-30.** It includes typed functions that call themselves.
-4. Data types, `match`, fields and the test `S?`. **Proven on 2026-12-30** for types that do not contain themselves and have no mutable fields. Generic types such as `(Pair a b)` are included.
-5. Data types that contain themselves, such as lists, and mutable fields.
-6. Definitions.
-7. Effects and handlers.
+4. Data types, `match`, fields and the test `S?`. **Proven on 2026-12-30.** Generic types such as `(Pair a b)` and mutable fields are included.
+5. Data types that contain themselves. **Proven on 2026-12-30** for lists, trees and types below other types, as in `(struct: (a) Tree ([value a] [children (List (Tree a))]))`. Callbacks and mutable fields with the type itself are included, as in `(struct: Button ([on-click (-> (Button) Void) #:mutable]))`, and so are boxes. Not proven yet: fields that are total functions returning the type itself, and types that refer to each other. Not allowed: a total function that takes the type itself.
+6. Definitions. **Proven on 2026-12-30** for S1 to S3. A module is a chain of `let`s around its main program, also with functions that call each other. S2 is about modules in which no definition has to run first: after `(define: x Never (raise 1))` there is a proof of `False`, but nothing after that definition ever runs. Not covered: levels and modes that a definition leaves open, untyped code and exports.
+7. Effects and handlers. **Proven on 2026-12-30** for S1 and S3. A handler may resume `k` once, drop it, or keep it for later. A second use of `k` and an effect without a handler are ordinary errors. S2 needed nothing new, since total code cannot perform. `effect/copy` and `effect/cancel` are included, without the `after` thunks that run when a body ends. Not covered: answers whose type depends on the request (stage 2), and untyped code that performs or handles.
 
 **What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `Any` promises nothing about the fields, as no test can tell what the parameters were.
 
@@ -534,6 +546,20 @@ Gates A to C of SPEC.md section 6 stay. This plan adds:
 - **Gate E:** an operation that is unchecked because of a test must not be moved above that test. In `(if (int? x) (+ x 1) 0)`, the unchecked `+` is valid only inside the branch. Inlining, CSE and loop-invariant code motion must respect this. The same holds for a function with an erased proof parameter: its body is valid only when it is called.
 - Use count `1` never justifies leaving out a check.
 
+### What the runtime must keep true
+
+A `struct:` is a sealed, strict table at run time, but the proofs know only constructors with a fixed number of fields. They apply because of the following. A change to tables must keep it, or the proofs say nothing about real programs.
+
+| The proofs assume | What the runtime does |
+|---|---|
+| A value keeps its fields | `table-set!` with a new key, `table-delete!` and `table-clear!` on a typed table are errors |
+| An immutable field never changes | Its key is read-only, also for `table-set!` |
+| A value keeps its type | The type and the meta table of a typed table cannot change. Copies and frozen tables keep the type |
+| `S?` is true only for values of `S` | It compares the type and not the keys |
+| Only the typed constructor makes a value | **Gate A.** `make-typed-table` knows only the names of fields and not their types. So untyped code and Rust never get the type of a `struct:`, or these calls check the fields |
+
+`table-freeze!` can make a mutable field read-only, also when untyped code calls it. So **a typed write keeps its check**, and only reads can do without one. This is in the Lean machine (`Prim.freeze`), which freezes a whole struct. Freezing a single key only makes fewer writes fail.
+
 ## 11. Known ways to break it
 
 Each row becomes a hostile test before the rule it belongs to is written.
@@ -542,6 +568,7 @@ Each row becomes a hostile test before the rule it belongs to is written.
 |---|---|
 | Erased proof that loops: `(total: (lie) -> (= Int String) (lie))` | Termination check, and erased positions accept total terms only |
 | `Type : Type` | Universe levels |
+| Definition that proves `False` by naming itself: `(theorem: p False p)` | A definition is checked with only the earlier ones |
 | Data type with itself to the left of a total arrow | Positivity |
 | Proof about a mutable field, which then changes | A `match` on data with mutable fields is `prog` and gives no proof |
 | The same through `Any` and a struct predicate | Section 5: `=>` functions do not survive `Any` |
@@ -560,7 +587,9 @@ Each row becomes a hostile test before the rule it belongs to is written.
 | Kernel computes something other than the runtime | Few primitives compute in types. Each has a test against the runtime |
 | Untyped code calls a function without its proof | Erased parameters are not `AnySafe` |
 | Untyped code builds a `Vec` with a wrong size | Gate A |
+| Untyped code freezes a struct, and typed code writes to it | A typed write keeps its check |
 | Two uses of `k` through `call/cc` or `effect/copy` | The runtime check stays |
+| `effect/copy` or `effect/cancel` on an ordinary function. The library calls `k` with a marker symbol, so `(-> (Int) Int)` would get a symbol | They take a `(Resume R B)`, which only a handler makes. It costs nothing at run time. `Any` cannot be turned back into a `Resume` |
 | Unchecked operation moved above its test | Gate E |
 | Elaborator checks one program and compiles another | Erasure must match the source |
 | Program that is small but expands exponentially | Work limit |

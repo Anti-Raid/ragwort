@@ -135,7 +135,10 @@ theorem semBox (l : Nat) (A r : Term) : SemType (.type l) (node .boxOf A r) :=
   ⟨_, .boxOf _ _, by cases l <;> first | exact fun _ ⟨n, h⟩ => ⟨address n, _, h, rfl⟩ | trivial⟩
 
 theorem semEffect (l : Nat) (Q R : Term) : SemType (.type l) (effect Q R) :=
-  ⟨_, .effect _ _, by cases l <;> first | exact fun _ h => h.elim | trivial⟩
+  ⟨_, .effect _ _, by cases l <;> first | exact fun _ ⟨n, h⟩ => ⟨address n, _, h, rfl⟩ | trivial⟩
+
+theorem semResumption (l : Nat) (R B : Term) : SemType (.type l) (resumption R B) :=
+  ⟨_, .resumption _ _, by cases l <;> first | exact fun _ ⟨n, h⟩ => ⟨address n, _, h, rfl⟩ | trivial⟩
 
 theorem semNullable {l : Nat} {A : Term} (h : SemType (.type l) A) : SemType (.type l) (nullable A) := by
   obtain ⟨P, hP, extra⟩ := h
@@ -237,7 +240,7 @@ theorem prim_type (f : Prim) : ∃ s, s.proofs = false ∧ SemTele s f.ty := by
     exact h A P hP
   cases f with
   | add | less => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
-  | stringLength | isInt | isString | isNone | raise => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
+  | stringLength | isInt | isString | isNone | freeze | raise => exact ⟨.type 0, rfl, zero ⟨_, rfl⟩ fun _ => base0 _ _⟩
   | isNil | truthy =>
     exact ⟨.type 1, rfl, poly ⟨_, rfl⟩ fun A P hA =>
       semPi (s := .type 0) (T := ret .total (base .bool)) hA ⟨_, rfl⟩ fun _ _ => base0 _ _⟩
@@ -275,6 +278,14 @@ theorem prim_type (f : Prim) : ∃ s, s.proofs = false ∧ SemTele s f.ty := by
   | makeEffect =>
     refine ⟨.type 1, rfl, semPi (l := 1) (s := .type 1) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun A _ => ?_⟩
     exact semPi (l := 1) (s := .type 0) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun _ _ => semRet .prog (.effect _ _)
+  | copy =>
+    refine ⟨.type 1, rfl, semPi (l := 1) (s := .type 1) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun A _ => ?_⟩
+    refine semPi (l := 1) (s := .type 0) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun B _ => ?_
+    exact semPi (l := 0) (s := .type 0) (.resumption _ _) ⟨_, rfl⟩ fun _ _ => semRet .prog (.resumption _ _)
+  | cancel =>
+    refine ⟨.type 1, rfl, semPi (l := 1) (s := .type 1) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun A _ => ?_⟩
+    refine semPi (l := 1) (s := .type 0) (P := .terms (Univ 1 (.type 0))) (.sort Nat.zero_lt_one) ⟨_, rfl⟩ fun B _ => ?_
+    exact semPi (l := 0) (s := .type 0) (.resumption _ _) ⟨_, rfl⟩ fun _ _ => semRet .prog (.base .void)
 
 theorem prim_calls (f : Prim) {R : CallMeaning} (h : Calls f.ty R) : R fun as => app (prim f) as := by
   have bool {R : CallMeaning} (h : Calls (ret .total (base .bool)) R) {k : Term → Term} {b : Bool} (hk : Steps (k done) (lit (.bool b))) :
@@ -356,8 +367,9 @@ theorem prim_calls (f : Prim) {R : CallMeaning} (h : Calls f.ty R) : R fun as =>
     exact bool h (typedTest_result hw hs hb)
   | box | unbox => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
   | setBox => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
-  | raise => exact h.pi_intro fun _ _ _ _ _ h => h.program _
+  | freeze | raise => exact h.pi_intro fun _ _ _ _ _ h => h.program _
   | callcc | makeEffect => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
+  | copy | cancel => exact h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.pi_intro fun _ _ _ _ _ h => h.program _
 
 theorem prim_subst (f : Prim) (σ : Nat → Term) : f.ty.subst σ = f.ty := by cases f <;> rfl
 

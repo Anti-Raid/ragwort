@@ -28,9 +28,9 @@ def Term.codeArity : Term → Option Nat
   | _ => none
 
 def Prim.arity : Prim → Nat
-  | .stringLength | .isInt | .isString | .isNone | .raise => 1
+  | .stringLength | .isInt | .isString | .isNone | .freeze | .raise => 1
   | .add | .less | .isNil | .truthy | .box | .unbox | .callcc | .makeEffect => 2
-  | .setBox | .sameBox => 3
+  | .setBox | .sameBox | .copy | .cancel => 3
 
 namespace Value
 

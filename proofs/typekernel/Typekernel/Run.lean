@@ -36,6 +36,8 @@ inductive Value where
   | escape (frames : List Frame)
   /-- What stands for an erased argument. Reading it is `wrong`. -/
   | hole
+  /-- A mark in the heap: the fields at these addresses are read-only. No program can get it. -/
+  | lock (addresses : List Nat)
 
 /-- Work that waits for a value. -/
 inductive Frame where
@@ -131,6 +133,17 @@ def contents (heap : List Value) : List Value → List Value
   | .cell a :: parts => heap.getD a .hole :: contents heap parts
   | v :: parts => v :: contents heap parts
 
+/-- Where the mutable fields of a value are. -/
+def addresses : List Value → List Nat
+  | [] => []
+  | .cell a :: parts => a :: addresses parts
+  | _ :: parts => addresses parts
+
+def isLocked (heap : List Value) (a : Nat) : Bool :=
+  heap.any fun
+    | .lock addresses => addresses.contains a
+    | _ => false
+
 def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
   | .add, [.lit (.int m), .lit (.int n)] => if fits (m + n) then s.give (.lit (.int (m + n))) else s.fail "overflow"
   | .less, [.lit (.int m), .lit (.int n)] => s.give (.lit (.bool (decide (m < n))))
@@ -147,8 +160,21 @@ def callPrim (s : State) (checked : Bool) : Prim → List Value → Outcome
     | none => .wrong
   | .setBox, [_, .box a, v] => .next { s with control := .value (.lit .void), heap := s.heap.set a v }
   | .sameBox, [_, .box a, .box b] => s.give (.lit (.bool (decide (a = b))))
+  | .freeze, [v] =>
+    match v with
+    | .data _ _ parts => .next { s with control := .value v, heap := s.heap ++ [.lock (addresses parts)] }
+    | _ => s.fail "wrong type"
   | .raise, [v] => s.raise v
   | .makeEffect, [_, _] => .next { s with control := .value (.effect s.heap.length), heap := s.heap ++ [.hole] }
+  | .copy, [_, _, .resume frames used] =>
+    match s.heap[used]? with
+    | some (.lit (.bool false)) =>
+      .next { s with control := .value (.resume frames s.heap.length), heap := s.heap ++ [.lit (.bool false)] }
+    | _ => s.fail "continuation used"
+  | .cancel, [_, _, .resume _ used] =>
+    match s.heap[used]? with
+    | some (.lit (.bool false)) => .next { s with control := .value (.lit .void), heap := s.heap.set used (.lit (.bool true)) }
+    | _ => s.fail "continuation used"
   | _, _ => s.mismatch checked "wrong arguments"
 
 def call (s : State) (checked : Bool) (f : Value) (as : List Value) : Outcome :=
@@ -240,6 +266,7 @@ def eval (s : State) (env : List Value) : Term → Outcome
   | .bind .recVar _ (.node .recIn t u) =>
     let env := .cell s.heap.length :: env
     .next { control := .eval env t, frames := .recIn s.heap.length env u :: s.frames, heap := s.heap ++ [.hole] }
+  | .bind .recVar _ (.node .declare u _) => .next { s with control := .eval (.cell s.heap.length :: env) u, heap := s.heap ++ [.hole] }
   | .node .assign (.var i) a =>
     match env[i]? with
     | some (.cell address) => .next { s with control := .eval env a, frames := .assign address :: s.frames }
@@ -280,7 +307,8 @@ def resume (s : State) (v : Value) : Frame → Outcome
     match target with
     | .data _ _ parts =>
       match parts[i]? with
-      | some (.cell a) => .next { s with control := .value (.lit .void), heap := s.heap.set a v }
+      | some (.cell a) =>
+        if isLocked s.heap a then s.fail "immutable" else .next { s with control := .value (.lit .void), heap := s.heap.set a v }
       | _ => .wrong
     | _ => .wrong
   | .letIn false env u => .next { s with control := .eval (v :: env) u }
@@ -313,7 +341,7 @@ def run : Nat → State → Outcome
 
 end State
 
-/-- Runs a program without definitions for at most `n` steps. -/
+/-- Runs a program for at most `n` steps. -/
 def Term.run (n : Nat) (t : Term) : Outcome := State.run n { control := .eval [] t.erase }
 
 end Typekernel

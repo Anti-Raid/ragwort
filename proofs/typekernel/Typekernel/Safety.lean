@@ -12,15 +12,14 @@ namespace Typekernel
 
 open Term
 
-/-- **S1, S3.** A program that the rules accept, in a module with data types and without definitions, never
-uses a value against its type, and never reads anything erased. `never_wrong_plain` proves it for simple data types and programs without
-effects. -/
-theorem never_wrong {M : Module} (hM : M.Good) (hd : ∀ c, M.defn c = none) {t A : Term} {ε : Mode} {U : Uses} (h : Ok M (.term .runtime [] t A ε U))
+/-- **S1, S3.** A program that the rules accept, in a module with data types, never
+uses a value against its type, and never reads anything erased. `never_wrong_simple` proves it for simple data types. -/
+theorem never_wrong {M : Module} (hM : M.Good) {t A : Term} {ε : Mode} {U : Uses} (h : Ok M (.term .runtime [] t A ε U))
     (n : Nat) : t.run n ≠ .wrong := by
   sorry
 
-/-- **S2.** No total term proves the statement without a proof. `no_proof_of_false_plain` proves it for simple data types and modules without
-definitions. -/
+/-- **S2.** No total term proves the statement without a proof. `no_proof_of_false_simple` proves it for simple data types.
+`Modules.lean` has both for definitions. -/
 theorem no_proof_of_false (M : Module) (h : M.Good) (t : Term) : ¬ Ok M (.term .erased [] t (atom .false) .total Uses.none) := by
   sorry
 
@@ -68,14 +67,14 @@ theorem keepsSafe_fill (Γ : Ctx) : KeepsSafe Γ (fill Γ) := by
       obtain ⟨j, hj⟩ := ih i e' hi hs hv
       exact ⟨j + 1, by simp [fill, hj, shift, rename]⟩
 
-theorem safe_form {M : Module} (hd : ∀ c, M.defn c = none) {Γ : Ctx} {A : Term} (h : Ok M (.anySafe Γ A)) :
+theorem safe_form {M : Module} {Γ : Ctx} {A : Term} (h : Ok M (.anySafe Γ A)) :
     ∃ A', Steps (A.subst (fill Γ)) A' ∧ SafeForm A' := by
   generalize hj : Judg.anySafe Γ A = j at h
   induction h generalizing Γ A with
   | safeEqual e _ ih =>
     cases hj
     obtain ⟨B', hB, form⟩ := ih rfl
-    obtain ⟨C, h1, h2⟩ := e.join hd (fills_fill _)
+    obtain ⟨C, h1, h2⟩ := e.join (fills_fill _)
     obtain ⟨D, h3, h4⟩ := h2.meet hB
     exact ⟨D, h1.trans h3, form.steps h4⟩
   | safeVar hi hs hv =>
@@ -88,14 +87,14 @@ theorem safe_form {M : Module} (hd : ∀ c, M.defn c = none) {Γ : Ctx} {A : Ter
   | safeEffect => cases hj; exact ⟨_, .refl _, .effect _ _⟩
   | safeRet => cases hj; exact ⟨_, .refl _, .ret _ _⟩
   | safePi => cases hj; exact ⟨_, .refl _, .pi _ _ _⟩
-  | safeData => cases hj; exact ⟨_, .refl _, .data _ _⟩
+  | safeData | safeName => cases hj; exact ⟨_, .refl _, .data _ _⟩
   | _ => cases hj
 
 /-- **A function that counts as total cannot enter `Any`**, unless its type first forgets that. Otherwise `Any` could hide a total
 function that calls itself. This covers functions without parameters, and `safePi` leads back to them. -/
-theorem total_not_safe {M : Module} (hd : ∀ c, M.defn c = none) {Γ : Ctx} {B : Term} : ¬ Ok M (.anySafe Γ (ret .total B)) := by
+theorem total_not_safe {M : Module} {Γ : Ctx} {B : Term} : ¬ Ok M (.anySafe Γ (ret .total B)) := by
   intro h
-  obtain ⟨A', steps, form⟩ := safe_form hd h
+  obtain ⟨A', steps, form⟩ := safe_form h
   obtain ⟨_, _, rfl, _, _⟩ := Steps.node_inv rfl steps
   cases form
 
