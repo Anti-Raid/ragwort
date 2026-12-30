@@ -186,6 +186,7 @@ struct Guard {
 struct Join<'id> {
     label: Label,
     params: Span<'id, Var>,
+    body: Id<'id>,
 }
 
 /// The emitter of a form.

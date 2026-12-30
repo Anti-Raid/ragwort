@@ -48,7 +48,17 @@ impl<'gc> Machine<'_, 'gc> {
                 | Op::GreaterEq { .. }
                 | Op::Add { .. }
                 | Op::AddSmall { .. }
-                | Op::AddSmallAndLoop { .. }
+                | Op::Step { .. }
+                | Op::StepNumEq { .. }
+                | Op::StepLess { .. }
+                | Op::StepLessEq { .. }
+                | Op::StepGreater { .. }
+                | Op::StepGreaterEq { .. }
+                | Op::StepNumEqSmall { .. }
+                | Op::StepLessSmall { .. }
+                | Op::StepLessEqSmall { .. }
+                | Op::StepGreaterSmall { .. }
+                | Op::StepGreaterEqSmall { .. }
                 | Op::Mul { .. }
                 | Op::BitAnd { .. }
                 | Op::Sub { .. }
@@ -70,6 +80,25 @@ impl<'gc> Machine<'_, 'gc> {
     fn quick_compare(intrinsic: Intrinsic, left: Value<'gc>, right: Value<'gc>) -> Option<bool> {
         let (left, right) = fixnums(left, right)?;
         Some(compared(intrinsic, left, right))
+    }
+
+    /// Runs a step whose jump is operation `next`, that jump, and `test`: the comparison that the loop begins with, and its right operand. Returns the operation
+    /// to go on with, or `None` if it did nothing.
+    #[inline(always)]
+    fn quick_step(&mut self, frame: &Frame<'gc>, next: usize, at: u8, by: i8, test: Option<(Intrinsic, Value<'gc>)>) -> Option<usize> {
+        let counter = frame.get(at).fixnum_add(small(by.into()))?;
+        let Some(Op::Loop { offset }) = frame.op(next) else { return None };
+        frame.set(at, counter);
+        if self.ticks == 1 {
+            return Some(next);
+        }
+        self.ticks -= 1;
+        let head = (next + 1).wrapping_add_signed(offset.get() as isize);
+        let Some((comparison, limit)) = test else { return Some(head) };
+        match Self::quick_compare(comparison, counter, limit) {
+            Some(holds) => Some(frame.after_test(head + 1, holds)),
+            None => Some(head),
+        }
     }
 
     /// Reads the key of the cell that operation `pc` names from `table`, or returns `default` if the cell remembers that the key is absent.
@@ -339,16 +368,49 @@ impl<'gc> Machine<'_, 'gc> {
                         frame = caller;
                         after
                     }
-                    Op::AddSmallAndLoop { to, left, right } => {
-                        let Some(result) = frame.get(left).fixnum_add(small(right.into())) else { break 'quick };
-                        let Some(Op::Loop { offset }) = frame.op(next) else { break 'quick };
-                        frame.set(to, result);
-                        if self.ticks == 1 {
-                            next
-                        } else {
-                            self.ticks -= 1;
-                            (next + 1).wrapping_add_signed(offset.get() as isize)
-                        }
+                    Op::Step { at, by } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, None) else { break 'quick };
+                        after
+                    }
+                    Op::StepNumEq { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::NumEq, frame.get(limit)))) else { break 'quick };
+                        after
+                    }
+                    Op::StepLess { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Lt, frame.get(limit)))) else { break 'quick };
+                        after
+                    }
+                    Op::StepLessEq { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Le, frame.get(limit)))) else { break 'quick };
+                        after
+                    }
+                    Op::StepGreater { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Gt, frame.get(limit)))) else { break 'quick };
+                        after
+                    }
+                    Op::StepGreaterEq { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Ge, frame.get(limit)))) else { break 'quick };
+                        after
+                    }
+                    Op::StepNumEqSmall { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::NumEq, small(limit.into())))) else { break 'quick };
+                        after
+                    }
+                    Op::StepLessSmall { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Lt, small(limit.into())))) else { break 'quick };
+                        after
+                    }
+                    Op::StepLessEqSmall { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Le, small(limit.into())))) else { break 'quick };
+                        after
+                    }
+                    Op::StepGreaterSmall { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Gt, small(limit.into())))) else { break 'quick };
+                        after
+                    }
+                    Op::StepGreaterEqSmall { at, by, limit } => {
+                        let Some(after) = self.quick_step(&frame, next, at, by, Some((Intrinsic::Ge, small(limit.into())))) else { break 'quick };
+                        after
                     }
                     Op::Mul { to, left, right } => {
                         let (Some(left), Some(right)) = (frame.get(left).as_fixnum(), frame.get(right).as_fixnum()) else { break };

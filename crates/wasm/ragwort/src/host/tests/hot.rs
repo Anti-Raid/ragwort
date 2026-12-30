@@ -296,6 +296,10 @@ fn compiled_code_answers_as_the_bytecode_it_was_made_from() {
         "(let ((a (one 1)) (b (one 2))) (guard (e (#t (list 'outer b e))) (let ((got (guard (e ((number? e) (list a e))) (one a) (vector-ref (vector a b) x)))) (list b got))))",
         "(let ((v (vector 1 2)) (a (one 1))) (let loop ((n 0) (all '())) (if (= n 4) (list a all) (loop (+ n 1) (cons (guard (e (#t (list n (error-object-kind e)))) (+ (vector-ref v n) (one n) a)) all)))))",
         "(let ((state (one 0)) (a (one 1))) (guard (e (#t (list state a (error-object-kind e)))) (set! state (+ state a)) (one state) (set! state (list state a)) (car x)))",
+        // Loops that count down and up, by one operation of the bytecode for each round.
+        "(let loop ((n (+ x 6)) (all '())) (if (<= n 0) (list n all) (loop (- n 3) (cons (one n) all))))",
+        "(let loop ((n x) (sum 0.5)) (if (> n 9) (list n sum) (loop (+ n 2) (+ sum n))))",
+        "(guard (e (#t (error-object-irritants e))) (let loop ((n (one 'x))) (if (null? n) n (loop (- n 1)))))",
         // Results that nothing needs, and lists of results.
         "(guard (e (#t (error-object-kind e))) (begin (apply values (one 5)) 'no-list))",
         "(begin (apply values (list 1 2 x)) (two 1) (none) 'dropped)",

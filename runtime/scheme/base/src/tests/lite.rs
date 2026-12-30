@@ -2290,3 +2290,83 @@ fn old_tables_keep_what_is_written_under_computed_and_constant_keys() {
         (list (length ballast) kept)";
     assert_eq!(on_both(program), "(40000 60)");
 }
+
+/// A step also runs the comparison that its loop begins with. It must end each loop where that comparison does.
+#[test]
+fn a_step_ends_its_loop_where_the_comparison_does() {
+    let mut loops = String::new();
+    let mut names = String::new();
+    for (index, test) in ["(= i n)", "(< i n)", "(<= i n)", "(> i n)", "(>= i n)", "(= i 5)", "(< i 5)", "(<= i 5)", "(> i 5)", "(>= i 5)"].iter().enumerate() {
+        for (step, next) in ["(+ i 1)", "(- i 1)", "(+ i -2)", "(- i -2)", "(+ i 127)", "(- i 127)", "(- i -128)"].iter().enumerate() {
+            // One loop goes on while the test holds, and the other one until it does.
+            for (kind, body) in [format!("(if (and {test} (< c 12)) (loop (+ c 1) {next}) (list i c))"), format!("(if {test} (list i c) (if (< c 12) (loop (+ c 1) {next}) 'more))"),
+                format!("(if {test} (if (< c 12) (loop (+ c 1) {next}) 'more) (list i c))")].iter().enumerate()
+            {
+                let name = format!("loop-{index}-{step}-{kind}");
+                loops += &format!("(define ({name} from n) (let loop ((c 0) (i from)) {body}))\n");
+                names += &format!(" {name}");
+            }
+        }
+    }
+    let program = format!(
+        "{loops}
+        (define starts (list 0 5 9 -3 2.5 4611686018427387903 -4611686018427387904 9223372036854775808 1/2))
+        (define limits (list 5 0 7.0 4.5 4611686018427387904 -4611686018427387904))
+        (map (lambda (f) (map (lambda (from) (map (lambda (n) (f from n)) limits)) starts)) (list{names}))"
+    );
+    let found = on_both(&program);
+    assert!(found.contains("more") && found.contains("(5 5)") && found.contains("4611686018427387904"), "{}", &found[..400]);
+}
+
+#[test]
+fn a_loop_reads_its_limit_anew_in_every_round() {
+    let program = "
+        (define (shrinking n) (let loop ((n n) (i 0)) (if (< i n) (loop (- n 2) (+ i 1)) (list n i))))
+        (define (assigned) (let ((limit 10) (seen 0)) (let loop ((i 0)) (if (< i limit) (begin (set! seen (+ seen 1)) (if (= i 3) (set! limit 6) #f) (loop (+ i 1))) (list i seen)))))
+        (define (turning) (let loop ((i 0) (limit 3)) (if (= i limit) (if (= limit 3) (loop i 8.0) (list i limit)) (loop (+ i 1) limit))))
+        ; The last step before the jump is not the one that the loop tests, or not one of its variables.
+        (define five #f) (define step #f) (set! five 5) (set! step 1)
+        (define (halved end) (let loop ((j 40) (i 0)) (if (= j end) i (loop (quotient j 2) (+ i 1)))))
+        (define (restarted n k) (let loop ((c 0) (i 0)) (if (< c 4) (loop (+ c k) (+ n 1)) i)))
+        (define (inner n) (let outer ((i n) (all '())) (if (> i 0) (outer (- i 1) (cons (let loop ((j i)) (if (> j 1) (loop (- j 1)) j)) all)) (list i all))))
+        (define (by-name) (rg/loop next ([i 10] [c 0]) (if (<= i 0) (rg/break next (list i c)) (rg/continue next (- i 3) (+ c 1)))))
+        (define (fails from) (guard (e (#t (list (error-object-message e) (error-object-irritants e)))) (let loop ((i from)) (if (= i 0) i (loop (- i 1))))))
+        ; Here the step itself fails.
+        (define (up from) (guard (e (#t (error-object-irritants e))) (let loop ((i from)) (if (null? i) i (loop (+ i 1))))))
+        (define (down from) (guard (e (#t (error-object-irritants e))) (let loop ((i from)) (if (null? i) i (loop (- i 1))))))
+        (list (shrinking 10) (assigned) (turning) (halved five) (restarted five step) (inner 4) (by-name) (fails 'one) (fails \"text\") (fails 7) (up 'one) (down 'one))";
+    let found = on_both(program);
+    assert!(found.starts_with("((2 4) (6 6) (8 8.0) 3 6 (0 (1 1 1 1)) (-2 4) ") && found.ends_with(" 0 (one 1) (one 1))"), "{found}");
+}
+
+/// The counter of a loop may change after the other variables. No program can tell, whatever the other arguments do.
+#[test]
+fn a_counter_that_changes_last_cannot_be_told_apart() {
+    let program = "
+        (define seen '())
+        (define (note x) (set! seen (cons x seen)) x)
+        (define (calls n) (let loop ((i 0) (all '())) (if (< i n) (loop (+ i 1) (cons (note i) all)) (list i all))))
+        (define (both n) (let loop ((i 0) (j n)) (if (< i j) (loop (+ i 1) (- j (note 1))) (list i j))))
+        (define (crossed n) (let loop ((i 0) (last 'none)) (if (= i n) (list i last) (loop (+ i 1) (note (+ i 1))))))
+        (define (set) (let loop ((i 0) (all '())) (if (< i 9) (loop (+ i 1) (begin (set! i (+ i 2)) (cons i all))) (list i all))))
+        (define (captured) (let loop ((i 0) (all '())) (if (< i 3) (loop (+ i 1) (cons (lambda () i) all)) (map (lambda (f) (f)) all))))
+        (define saved #f)
+        (define rounds 0)
+        (define (again)
+          (let ((found (let loop ((i 0) (all '())) (if (< i 4) (loop (+ i 1) (cons (call/cc (lambda (k) (if (= i 1) (set! saved k) #f) i)) all)) (list i all)))))
+            (set! rounds (+ rounds 1))
+            (if (< rounds 3) (saved (* rounds 10)) (list rounds found))))
+        ; The counter is no number, so the step fails, and it comes before the call.
+        (define (fails from) (guard (e (#t (error-object-message e))) (let loop ((i from) (all '())) (if (null? i) all (loop (+ i 1) (note 'late))))))
+        (define (compared from) (guard (e (#t (error-object-message e))) (let loop ((i from) (all '())) (if (< i 3) (loop (+ i 1) (note 'late)) all))))
+        (define results (list (calls 3) (both 5) (crossed 3) (set) (captured) (again) (compared 'one)))
+        ; Nothing says that the variable which the step reads holds a number.
+        (define (other from) (guard (e (#t 'failed)) (let loop ((i from) (n 0)) (if (= n 3) n (loop (+ i 1) (note 'late))))))
+        (define (crossing from) (guard (e (#t 'failed)) (let loop ((i 0) (j from)) (if (< i 3) (loop (+ j 1) (note 'late)) j))))
+        (define (changed) (guard (e (#t 'failed)) (let loop ((i 0) (all '())) (if (< i 3) (begin (set! i 'one) (loop (+ i 1) (note 'late))) all))))
+        (define before (length seen))
+        (fails 'one)
+        (list results before (list (other 'one) (crossing 'one) (changed)) (length seen))";
+    let found = on_both(program);
+    assert!(found.starts_with("(((3 (2 1 0)) (3 2) (3 3) (9 (10 9 8 7 6 5 4 3 2)) (2 1 0) (3 (4 (3 2 20 0)))") && found.ends_with(" 9 (failed failed failed) 9)"), "{found}");
+}

@@ -52,6 +52,50 @@ pub fn takes(want: u8, count: usize) -> bool {
     }
 }
 
+impl Op {
+    /// Returns the [`Op::Step`] that does what this operation does before a jump back, if there is one.
+    pub fn as_step(self) -> Option<Op> {
+        match self {
+            Op::AddSmall { to, left, right } if to == left && right > 0 => Some(Op::Step { at: to, by: right }),
+            Op::SubSmall { to, left, right } if to == left && right > 0 => Some(Op::Step { at: to, by: -right }),
+            _ => None,
+        }
+    }
+
+    /// Returns this operation for a loop that begins with `test`. It changes if it is an [`Op::Step`] of the register that the test compares.
+    pub fn before(self, test: Op) -> Op {
+        let Op::Step { at, by } = self else { return self };
+        match test {
+            Op::TestNumEq { left, right } if left == at && right != at => Op::StepNumEq { at, by, limit: right },
+            Op::TestLess { left, right } if left == at && right != at => Op::StepLess { at, by, limit: right },
+            Op::TestLessEq { left, right } if left == at && right != at => Op::StepLessEq { at, by, limit: right },
+            Op::TestGreater { left, right } if left == at && right != at => Op::StepGreater { at, by, limit: right },
+            Op::TestGreaterEq { left, right } if left == at && right != at => Op::StepGreaterEq { at, by, limit: right },
+            Op::TestNumEqSmall { left, right } if left == at => match i8::try_from(right) {
+                Ok(limit) => Op::StepNumEqSmall { at, by, limit },
+                Err(_) => self,
+            },
+            Op::TestLessSmall { left, right } if left == at => match i8::try_from(right) {
+                Ok(limit) => Op::StepLessSmall { at, by, limit },
+                Err(_) => self,
+            },
+            Op::TestLessEqSmall { left, right } if left == at => match i8::try_from(right) {
+                Ok(limit) => Op::StepLessEqSmall { at, by, limit },
+                Err(_) => self,
+            },
+            Op::TestGreaterSmall { left, right } if left == at => match i8::try_from(right) {
+                Ok(limit) => Op::StepGreaterSmall { at, by, limit },
+                Err(_) => self,
+            },
+            Op::TestGreaterEqSmall { left, right } if left == at => match i8::try_from(right) {
+                Ok(limit) => Op::StepGreaterEqSmall { at, by, limit },
+                Err(_) => self,
+            },
+            _ => self,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Packed)]
 pub enum Op {
     Move { to: u8, from: u8 },
@@ -225,8 +269,19 @@ pub enum Op {
     KeyedGet { to: u8, table: u8, key: u8 },
     KeyedSet { table: u8, key: u8, from: u8 },
 
-    /// Does what [`Op::AddSmall`] does. The next operation is a [`Op::Loop`], which the loop runs along with it.
-    AddSmallAndLoop { to: u8, left: u8, right: i8 },
+    /// Adds `by` to register `at`, or subtracts its opposite if it is negative. The next operation is a [`Op::Loop`], which runs along with this one.
+    Step { at: u8, by: i8 },
+    // An [`Op::Step`] of a loop that begins with the test of the same name. It compares register `at` with register `limit`, or with the number `limit`.
+    StepNumEq { at: u8, by: i8, limit: u8 },
+    StepLess { at: u8, by: i8, limit: u8 },
+    StepLessEq { at: u8, by: i8, limit: u8 },
+    StepGreater { at: u8, by: i8, limit: u8 },
+    StepGreaterEq { at: u8, by: i8, limit: u8 },
+    StepNumEqSmall { at: u8, by: i8, limit: i8 },
+    StepLessSmall { at: u8, by: i8, limit: i8 },
+    StepLessEqSmall { at: u8, by: i8, limit: i8 },
+    StepGreaterSmall { at: u8, by: i8, limit: i8 },
+    StepGreaterEqSmall { at: u8, by: i8, limit: i8 },
 
     // Data. These belong to an operation before them, which reads them. The loop never runs one.
     /// A capture of a `Fill`: the value of a register, of an upvalue of the running closure, or that closure.

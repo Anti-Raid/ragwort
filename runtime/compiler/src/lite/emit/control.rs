@@ -222,7 +222,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             }
             let label = self.label();
             labels.push(label);
-            self.joins.insert(code.id, Join { label, params: code.params });
+            self.joins.insert(code.id, Join { label, params: code.params, body: code.body });
         }
         let end = self.label();
         self.todo.push(Task::Expr { id: scope, dest, free: next });
@@ -238,6 +238,26 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         }
         self.todo.push(Task::Bind(end));
         Ok(())
+    }
+
+    /// Returns whether `arg` is a parameter's value plus or minus a small number, in a join that begins by comparing that parameter. The parameter holds a number
+    /// then, so `arg` cannot fail, and may run after all the other arguments.
+    fn is_safe_step(&self, join: &Join<'id>, param: Var, arg: Id<'id>) -> bool {
+        let l4 = self.form.l4;
+        let Node::Intrinsic(Prim::Intrinsic(intrinsic), args) = l4[arg] else { return false };
+        let Some((stepped, _)) = self.small_sum(intrinsic, &l4[args]) else { return false };
+        let Node::If(mut test, ..) = l4[join.body] else { return false };
+        while let Node::Intrinsic(Prim::Intrinsic(Intrinsic::Not), args) = l4[test] {
+            let [negated] = l4[args] else { return false };
+            test = negated;
+        }
+        let Node::Intrinsic(Prim::Intrinsic(Intrinsic::NumEq | Intrinsic::Lt | Intrinsic::Le | Intrinsic::Gt | Intrinsic::Ge), compared) = l4[test] else { return false };
+        let [left, right] = l4[compared] else { return false };
+        !self.form.assigned.contains(&param) && self.is_variable(stepped, param) && (self.is_variable(left, param) || self.is_variable(right, param))
+    }
+
+    fn is_variable(&self, id: Id<'id>, var: Var) -> bool {
+        matches!(self.form.l4[id], Node::Ref(VarRef::Local(local)) if local == var)
     }
 
     /// Emits a jump to `join`, which gives `args` to its parameters.
@@ -260,6 +280,8 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
         if let Some(found) = l4.jump_order(&arena, &ids, &vars) {
             order = found.to_vec();
         }
+        // A step right before the jump becomes one operation with it.
+        order.sort_by_key(|&index| self.is_safe_step(target, pending[index].1, pending[index].0));
         let mut moves = Vec::new();
         let mut next = free;
         for (position, &index) in order.iter().enumerate() {

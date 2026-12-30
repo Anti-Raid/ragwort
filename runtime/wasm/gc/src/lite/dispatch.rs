@@ -277,8 +277,26 @@ impl<'gc> Machine<'_, 'gc> {
                 Op::Cdr { from, .. } => return Err(self.failed(Intrinsic::Cdr, Fault::WrongType, &[frame.get(from)])),
                 Op::IsKind { to, from, kind } => frame.set(to, Value::boolean(Self::is_kind(frame.get(from), kind))),
                 Op::Add { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), frame.get(right))?),
-                // The jump is an operation of its own here.
-                Op::AddSmall { to, left, right } | Op::AddSmallAndLoop { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), small(right.into()))?),
+                // The jump and the test are operations of their own here.
+                Op::Step { at, by }
+                | Op::StepNumEq { at, by, .. }
+                | Op::StepLess { at, by, .. }
+                | Op::StepLessEq { at, by, .. }
+                | Op::StepGreater { at, by, .. }
+                | Op::StepGreaterEq { at, by, .. }
+                | Op::StepNumEqSmall { at, by, .. }
+                | Op::StepLessSmall { at, by, .. }
+                | Op::StepLessEqSmall { at, by, .. }
+                | Op::StepGreaterSmall { at, by, .. }
+                | Op::StepGreaterEqSmall { at, by, .. } => {
+                    let intrinsic = if by < 0 {
+                        Intrinsic::Sub
+                    } else {
+                        Intrinsic::Add
+                    };
+                    frame.set(at, self.arithmetic(intrinsic, frame.get(at), small(i16::from(by).abs()))?);
+                }
+                Op::AddSmall { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Add, frame.get(left), small(right.into()))?),
                 Op::Sub { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Sub, frame.get(left), frame.get(right))?),
                 Op::SubSmall { to, left, right } => frame.set(to, self.arithmetic(Intrinsic::Sub, frame.get(left), small(right.into()))?),
                 Op::Mul { to, left, right } => {

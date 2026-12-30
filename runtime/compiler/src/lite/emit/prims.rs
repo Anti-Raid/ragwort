@@ -123,7 +123,7 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
     }
 
     /// Returns the variable part and the number of a sum with a small constant, or of a difference from which one is taken.
-    fn small_sum(&self, intrinsic: Intrinsic, args: &[Id<'id>]) -> Option<(Id<'id>, i8)> {
+    pub(super) fn small_sum(&self, intrinsic: Intrinsic, args: &[Id<'id>]) -> Option<(Id<'id>, i8)> {
         let [left, right] = *args else { return None };
         let l4 = self.form.l4;
         let number = |value: Value<'gc>| value.as_fixnum();

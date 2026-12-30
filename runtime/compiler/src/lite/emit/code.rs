@@ -116,10 +116,10 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             Op::Jump { offset }
         };
         if let (Op::Loop { .. }, Some(last)) = (op, self.ops.last_mut())
-            && let Some(Op::AddSmall { to, left, right }) = Op::unpack(*last)
+            && let Some(step) = Op::unpack(*last).and_then(Op::as_step)
         {
             // Code that jumps to the loop operation itself still can.
-            *last = Op::AddSmallAndLoop { to, left, right }.pack();
+            *last = step.pack();
         }
         self.fixups.push((self.at()?, label));
         self.emit(op)
@@ -175,7 +175,15 @@ impl<'id, 'gc> Code<'_, '_, 'id, 'gc> {
             let distance = i32::try_from(i64::from(target) - i64::from(at) - 1).map_err(|_| CompileError::TooLarge)?;
             let op = match Op::unpack(self.ops[at as usize]) {
                 Some(Op::Jump { .. }) => Op::Jump { offset: I24::new(distance).ok_or(CompileError::TooLarge)? },
-                Some(Op::Loop { .. }) => Op::Loop { offset: I24::new(distance).ok_or(CompileError::TooLarge)? },
+                Some(Op::Loop { .. }) => {
+                    // The step and the test count registers from the same window, that of the label.
+                    if let Some(before) = (at as usize).checked_sub(1)
+                        && let (Some(step), Some(test)) = (Op::unpack(self.ops[before]), Op::unpack(self.ops[target as usize]))
+                    {
+                        self.ops[before] = step.before(test).pack();
+                    }
+                    Op::Loop { offset: I24::new(distance).ok_or(CompileError::TooLarge)? }
+                }
                 Some(Op::JumpIfFalse { test, .. }) => {
                     let Ok(offset) = i16::try_from(distance) else { return Ok(false) };
                     Op::JumpIfFalse { test, offset }

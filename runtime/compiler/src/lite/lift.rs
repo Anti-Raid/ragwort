@@ -1007,7 +1007,27 @@ impl<'a, 'l, 'f, 'gc> Decoder<'a, 'l, 'f, 'gc> {
             Op::LessEq { to, left, right } => self.apply(self.near(to), Intrinsic::Le, &[self.near(left), self.near(right)]),
             Op::Greater { to, left, right } => self.apply(self.near(to), Intrinsic::Gt, &[self.near(left), self.near(right)]),
             Op::GreaterEq { to, left, right } => self.apply(self.near(to), Intrinsic::Ge, &[self.near(left), self.near(right)]),
-            Op::AddSmall { to, left, right } | Op::AddSmallAndLoop { to, left, right } => {
+            // The jump and the test are operations of their own here.
+            Op::Step { at, by }
+            | Op::StepNumEq { at, by, .. }
+            | Op::StepLess { at, by, .. }
+            | Op::StepLessEq { at, by, .. }
+            | Op::StepGreater { at, by, .. }
+            | Op::StepGreaterEq { at, by, .. }
+            | Op::StepNumEqSmall { at, by, .. }
+            | Op::StepLessSmall { at, by, .. }
+            | Op::StepLessEqSmall { at, by, .. }
+            | Op::StepGreaterSmall { at, by, .. }
+            | Op::StepGreaterEqSmall { at, by, .. } => {
+                let intrinsic = if by < 0 {
+                    Intrinsic::Sub
+                } else {
+                    Intrinsic::Add
+                };
+                let by = self.small(i64::from(by).abs())?;
+                self.apply(self.near(at), intrinsic, &[self.near(at), by]);
+            }
+            Op::AddSmall { to, left, right } => {
                 let right = self.small(right.into())?;
                 self.apply(self.near(to), Intrinsic::Add, &[self.near(left), right]);
             }
