@@ -1,4 +1,4 @@
-import Typekernel.RelationRecursion
+import Typekernel.CompareRight
 
 /-!
 # Equality that knows types: each rule respects the meanings
@@ -120,27 +120,109 @@ theorem true_part {A y B x : Term} {P Q : Meaning} (hP : Means A P) (hQ : Means 
   rw [← e]
   exact ⟨max l m, .part _ _ (hP.mono (Nat.le_max_left l m)) (hQ.mono (Nat.le_max_right l m))⟩
 
-/-- A family of types, as for the answers of an effect, gives equal types for equal requests. -/
-theorem family_twin {Q F F' : Term} {P PQ : Meaning} (h : Means (pi .many Q (ret .total type0)) P) (hF : P F F') (hQ : At 0 Q (.type PQ)) {a b : Term} (hab : PQ a b) :
-    TwinAt 0 (.type (answerTo F a) (answerTo F' b)) := by
-  obtain ⟨R, hR, rfl⟩ := h.function_inv (b := false) (n := 1) rfl
-  obtain ⟨P2, hP2, exist, _, elim⟩ := hR.pi
-  cases hP2.unique ⟨_, hQ⟩
-  obtain ⟨R', hR'⟩ := exist a (hP2.good.left hab)
-  have h := elim _ _ (flat_iff.mp hF).2 a b R' hab hR'
-  obtain ⟨S, hS, rfl⟩ := Calls.retTotal (B := type0) hR'
-  exact (SameType.of hS h).choose_spec.2.2.2
+/-- One more variable, whose type was checked. -/
+theorem suits_new {Γ : Ctx} {e : Entry} {s : Level} (hΓ : ∀ σ τ, Fits Γ σ τ → Suits Γ σ τ) (hA : ∀ σ τ, Fits Γ σ τ → Related σ τ e.ty e.ty (Term.sort s)) :
+    ∀ σ τ, Fits (e :: Γ) σ τ → Suits (e :: Γ) σ τ := by
+  intro σ τ f
+  have move (A : Term) (n : Nat) (σ : Nat → Term) : (A.shift (n + 2)).subst σ = (A.shift (n + 1)).subst fun i => σ (i + 1) := by
+    simp only [shift, subst_rename]; congr
+  have first (σ : Nat → Term) : (e.ty.shift (0 + 1)).subst σ = e.ty.subst fun i => σ (i + 1) := by simp only [shift, subst_rename]
+  have tail : Fits Γ (fun i => σ (i + 1)) fun i => τ (i + 1) := by
+    refine ⟨fun i e' hi => ?_, fun i e' v hi hv => ?_, fun i e' v hi hv => ?_⟩
+    · have := f.typed (i + 1) e' hi; rwa [move, move] at this
+    · have := f.fills (i + 1) e' v hi hv; rwa [move] at this
+    · have := f.fills' (i + 1) e' v hi hv; rwa [move] at this
+  refine ⟨f, fun i e' hi => ?_⟩
+  cases i with
+  | zero => cases hi; rw [first, first]; exact (hA _ _ tail).sort.same
+  | succ i => rw [move, move]; exact (hΓ _ _ tail).same i e' hi
 
-/-- **Each rule respects the meanings.** -/
-theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
+theorem KnownValues.cons {M : Module} {Γ : Ctx} {e : Entry} (h : KnownValues M Γ) (hv : ∀ v, e.val = some v → Tracked M (.term Γ v e.ty)) : KnownValues M (e :: Γ) := by
+  intro i e' v hi hv'
+  have twice (t : Term) (n : Nat) : (t.shift n).shift 1 = t.shift (n + 1) := by simp only [shift, rename_rename]; congr
+  cases i with
+  | zero => cases hi; exact (hv v hv').weaken _
+  | succ i => have := (h i e' v hi hv').weaken e; rwa [twice, twice] at this
+
+theorem fieldType_at {v T A : Term} {i j : Nat} {π : Count} (h : FieldType v j T i π A) : j ≤ i ∧ Core.fieldAt v (i - j) j T = some A := by
+  induction h with
+  | here => rw [Nat.sub_self]; exact ⟨Nat.le_refl _, rfl⟩
+  | @later j i π ρ A B T _ ih =>
+    obtain ⟨le, h⟩ := ih
+    exact ⟨by omega, by rw [show i - j = (i - (j + 1)) + 1 by omega]; exact h⟩
+
+/-- What `Tracked` says about a judgment. -/
+def Track (M : Module) : Judg → Prop
+  | .term _ Γ t A ε _ => ε = .total → Tracked M (.term Γ t A)
+  | .lams _ Γ t T _ => Tracked M (.tele Γ T) → Tracked M (.fn Γ t T)
+  | .tele Γ T _ => Tracked M (.tele Γ T)
+  | .args _ Γ as T B ε _ => ε = .total → ∃ S, Tracked M (.args Γ as T S) ∧ Gives S B
+  | .runs Γ B _ => SameIn Γ B B
+  | .context Γ => KnownValues M Γ
+  | _ => True
+
+theorem and_of {p q : Prop} (h : p → q) (hp : p) : p ∧ q := ⟨hp, h hp⟩
+
+/-- A constant belongs to its type, which mentions no variables. -/
+theorem atom_tracked {M : Module} (hM : Facts M) {Γ : Ctx} {a : Atom} {T : Term} (h : atomType M a = some T) : Tracked M (.term Γ (atom a) T) := by
+  have small {l : Nat} {s : Level} {A : Term} (hA : SameType s A A) : ∃ P, Means (Term.sort s) P ∧ P A A := hA.member
+  cases a with
+  | lit l => cases h; exact .atom rfl (fun σ => by cases l <;> rfl) (lit_rel l) (by cases l <;> exact .base _)
+  | prim f =>
+    cases h
+    obtain ⟨s, hs, ⟨_, hb, _⟩, twin, R, hR, rest⟩ := prim_tele f
+    refine .atom rfl (prim_subst f) ?_ (SameTele.same (s := s) ⟨⟨_, hb, hb⟩, twin, R, hR, rest⟩)
+    rw [hs] at hb
+    exact ⟨_, ⟨_, .function hb hR⟩, flat_iff.mpr ⟨fun _ => ⟨⟨_, .refl _, rfl⟩, ⟨_, .refl _, rfl⟩⟩, prim_rel f ⟨_, hR⟩⟩⟩
+  | base b =>
+    cases h
+    exact .atom rfl (fun _ => rfl) (SameType.member ⟨_, .base b, .base b, fun a a' h => baseRel_alike (flat_iff.mp h), .base _ _⟩) (.sort _)
+  | sort s =>
+    cases h
+    exact .atom rfl (fun _ => rfl) (SameType.member ⟨_, .sort (Nat.lt_succ_self _), .sort (Nat.lt_succ_self _), trivial, .sort (Nat.lt_succ_self _)⟩) (.sort _)
+  | false =>
+    cases h
+    exact .atom rfl (fun _ => rfl) (SameType.member ⟨_, .falsum, .falsum, fun _ _ _ _ h => (flat_iff.mp h).elim, .silent .falsum .falsum .falsum .falsum⟩) (.sort _)
+  | isData d =>
+    have hT := h
+    obtain ⟨D, hD, rfl⟩ := Option.map_eq_some_iff.mp h
+    exact .atom hT (fun _ => rfl) (isData_rel d) (SameTele.same (s := .type 0) (samePi (l := 0) (s := .type 0) (.base .any) (.base .any) ⟨_, rfl, rfl⟩ (.base _ _) fun _ _ _ =>
+      sameRet .total (.base .bool) (.base .bool) (.base _ _)))
+  | data d =>
+    have hT := h
+    obtain ⟨D, hD, rfl⟩ := Option.map_eq_some_iff.mp h
+    have facts := hM d D hD
+    exact .atom hT facts.closed.subst_eq facts.typed facts.same
+  | ctor d c cells =>
+    have hT := h
+    obtain ⟨D, hD, h⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨C, hC, h⟩ := Option.bind_eq_some_iff.mp h
+    by_cases hc : C.cells = cells
+    · subst hc
+      rw [ite_eq_left rfl] at h
+      cases h
+      have facts := (hM d D hD).ctors c C hC
+      exact .atom hT facts.closed.subst_eq facts.typed facts.same
+    · rw [ite_eq_right hc] at h; cases h
+  | _ => cases h
+
+/-- **Each rule respects the meanings**, and what it accepts is tracked. -/
+theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j ∧ Track M j := by
   induction h with
   | late | asProg | downData | matchProg | fieldProg | setField | letProg | letAssigned | letRec | declare | assign | widen | iteProg | perform | performFor | handle
-  | guard | assert | appAny => intro h; cases h
+  | guard | assert | appAny =>
+    refine and_of (fun sem => fun e => by cases e) ?_
+    intro h; cases h
   | wideSub | wideTrans | wideNullable | wideFunction | wideRet | widePi | safeBase | safeEqual | safeNullable
   | safeSuch | safeBox | safeEffect | safeRet | safeVar | safePi | armsDone | armsArm | wideData | wideArgsDone | wideArgsSame | wideArgsWide | safeData
-  | safeArgsDone | safeArgsArg => trivial
-  | var hi hl => intro _ σ τ f; obtain ⟨P, h1, h2, h3⟩ := f.typed _ _ hi; exact ⟨P, h1, h2, h3 hl⟩
+  | safeArgsDone | safeArgsArg =>
+    refine and_of (fun sem => trivial) ?_
+    trivial
+  | var hi hl =>
+    refine and_of (fun sem => fun _ => .var hi hl) ?_
+    intro _ σ τ f; obtain ⟨P, h1, h2, h3⟩ := f.typed _ _ hi; exact ⟨P, h1, h2, h3 hl⟩
   | prim =>
+    refine and_of (fun sem => fun _ => atom_tracked hM rfl) ?_
     rename_i f
     intro _ σ τ _
     obtain ⟨s, hs, ⟨_, hb, _⟩, _, R, hR, _⟩ := prim_tele f
@@ -150,24 +232,46 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     exact ⟨_, ⟨_, .function hb hR⟩, by rw [prim_subst]; exact ⟨_, .function hb hR⟩,
       flat_iff.mpr ⟨fun _ => ⟨⟨_, .refl _, rfl⟩, ⟨_, .refl _, rfl⟩⟩, prim_rel f ⟨_, hR⟩⟩⟩
   | lit =>
+    refine and_of (fun sem => fun _ => atom_tracked hM rfl) ?_
     rename_i l
     intro _ σ τ _
     obtain ⟨P, h, hP⟩ := lit_rel l
     have closed (σ : Nat → Term) : l.ty.subst σ = l.ty := by cases l <;> rfl
     exact ⟨P, by rwa [closed], by rwa [closed], hP⟩
-  | @sort _ s => exact fun _ σ τ _ => SameType.related (A := Term.sort s) (B := Term.sort s) ⟨_, .sort (Nat.lt_succ_self _), .sort (Nat.lt_succ_self _), trivial, .sort (Nat.lt_succ_self _)⟩
-  | @base _ b => exact fun _ σ τ _ => SameType.related (A := Term.base b) (B := Term.base b) ⟨_, .base b, .base b, fun a a' h => baseRel_alike (flat_iff.mp h), .base _ _⟩
-  | falsum => exact fun _ σ τ _ => SameType.related (A := atom .false) (B := atom .false) ⟨_, .falsum, .falsum, fun _ _ _ _ h => (flat_iff.mp h).elim, .silent .falsum .falsum .falsum .falsum⟩
-  | tele _ ih => exact fun _ σ τ f => SameType.related (SameTele.type (ih.2 σ τ f))
+  | @sort _ s =>
+    refine and_of (fun sem => fun _ => atom_tracked hM rfl) ?_
+    exact fun _ σ τ _ => SameType.related (A := Term.sort s) (B := Term.sort s) ⟨_, .sort (Nat.lt_succ_self _), .sort (Nat.lt_succ_self _), trivial, .sort (Nat.lt_succ_self _)⟩
+  | @base _ b =>
+    refine and_of (fun sem => fun _ => atom_tracked hM rfl) ?_
+    exact fun _ σ τ _ => SameType.related (A := Term.base b) (B := Term.base b) ⟨_, .base b, .base b, fun a a' h => baseRel_alike (flat_iff.mp h), .base _ _⟩
+  | falsum =>
+    refine and_of (fun sem => fun _ => atom_tracked hM rfl) ?_
+    exact fun _ σ τ _ => SameType.related (A := atom .false) (B := atom .false) ⟨_, .falsum, .falsum, fun _ _ _ _ h => (flat_iff.mp h).elim, .silent .falsum .falsum .falsum .falsum⟩
+  | tele _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => let ⟨_, he⟩ := ih.1; .function tih he (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    exact fun _ σ τ f => SameType.related (SameTele.type (ih.2 σ τ f))
   | teleRet _ ih | teleRetProof _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => Tracked.ret (.type (tih rfl))) ?_
     refine ⟨⟨_, rfl⟩, fun σ τ f => ?_⟩
     obtain ⟨P, h1, h2, _, twin⟩ := (ih rfl σ τ f).sort
     exact sameRet _ h1 h2 twin
   | teleAll _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => Tracked.all (tih rfl)) ?_
     refine ⟨⟨_, rfl⟩, fun σ τ f => ?_⟩
     obtain ⟨P, h1, h2, extra, twin⟩ := (ih rfl σ τ f).sort
     exact ⟨⟨_, rfl, rfl⟩, .of ⟨_, _, .refl _, .refl _, .all twin⟩, _, .all h1, .all h2, .all ⟨_, h1⟩ ⟨_, h2⟩, fun _ _ _ _ _ h => extra _ _ _ _ h⟩
   | telePi _ _ ihA ihT | telePiProof _ _ ihA ihT =>
+    have tihA := ihA.2
+    replace ihA := ihA.1
+    have tihT := ihT.2
+    replace ihT := ihT.1
+    refine and_of (fun sem => Tracked.pi (.type (tihA rfl)) tihT) ?_
     obtain ⟨⟨n, hb⟩, ihT⟩ := ihT
     refine ⟨⟨n + 1, by rw [above_proofs]; exact ending_pi hb⟩, fun σ τ f => ?_⟩
     obtain ⟨P, h1, h2, _, twin⟩ := (ihA rfl σ τ f).sort
@@ -175,18 +279,34 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     rw [subst_cons, subst_cons]
     exact ihT _ _ (f.cons ⟨_, h1⟩ ⟨_, h2⟩ hab)
   | @boxOf _ A l _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => .boxOf (.type (tih rfl)) (fun σ τ f => sem rfl σ τ f.fits)) ?_
     refine fun _ σ τ f => SameType.related (s := .type l) ⟨flat Addresses, .boxOf _ _, .boxOf _ _, ?_, ?_⟩
     · cases l <;> first | exact fun _ _ h => addresses_alike (flat_iff.mp h) | trivial
     · exact .box (ih rfl σ τ f).sort.choose_spec.2.2.2
   | @resumption _ _ _ l _ _ ihR ihB =>
+    have tihR := ihR.2
+    replace ihR := ihR.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    refine and_of (fun sem => fun _ => .resumption (.type (tihR rfl)) (.type (tihB rfl)) (fun σ τ f => sem rfl σ τ f.fits)) ?_
     refine fun _ σ τ f => SameType.related (s := .type l) ⟨flat Addresses, .resumption _ _, .resumption _ _, ?_, ?_⟩
     · cases l <;> first | exact fun _ _ h => addresses_alike (flat_iff.mp h) | trivial
     · exact .resumption ((ihR rfl σ τ f).sort.choose_spec.2.2.2.mono (Nat.zero_le l)) (ihB rfl σ τ f).sort.choose_spec.2.2.2
   | effect _ _ ihQ ihF =>
+    have tihQ := ihQ.2
+    replace ihQ := ihQ.1
+    have tihF := ihF.2
+    replace ihF := ihF.1
+    refine and_of (fun sem => fun _ => .effect (.type (tihQ rfl)) (tihF rfl) (fun σ τ f => sem rfl σ τ f.fits)) ?_
     refine fun _ σ τ f => SameType.related ⟨flat Addresses, .effect _ _, .effect _ _, fun _ _ h => addresses_alike (flat_iff.mp h), ?_⟩
     obtain ⟨P, hP, _, hF⟩ := ihF rfl σ τ f
     exact .effect (ihQ rfl σ τ f).sort.choose_spec.2.2.2 fun Q a b hQ hab => family_twin hP hF hQ hab
   | @nullable _ A l _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => .nullable (.type (tih rfl)) (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2, extra, twin⟩ := (ih rfl σ τ f).sort
     refine SameType.related ⟨_, .nullable h1, .nullable h2, ?_, .nullable twin⟩
@@ -194,6 +314,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     | zero => exact fun a b h => (nullable_iff.mp h).elim (fun h => ⟨_, _, _, h.1, h.2, rfl, rfl⟩) (extra a b)
     | succ => trivial
   | @such _ A test l _ _ ih iht =>
+    have tih := ih.2
+    replace ih := ih.1
+    have tiht := iht.2
+    replace iht := iht.1
+    refine and_of (fun sem => fun _ => .such (.type (tih rfl)) (tiht rfl) (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2, extra, twin⟩ := (ih rfl σ τ f).sort
     have good := h1.good (univ_good _)
@@ -214,8 +339,21 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases l with
     | zero => exact fun a b h => extra a b (such_iff.mp h).1
     | succ => trivial
-  | eqType _ _ _ ihA iha ihb => exact fun _ σ τ f => (Related.eqType (ihA rfl σ τ f) (iha rfl σ τ f) (ihb rfl σ τ f)).related
+  | eqType _ _ _ ihA iha ihb =>
+    have tihA := ihA.2
+    replace ihA := ihA.1
+    have tiha := iha.2
+    replace iha := iha.1
+    have tihb := ihb.2
+    replace ihb := ihb.1
+    refine and_of (fun sem => fun _ => .eq (.type (tihA rfl)) (tiha rfl) (tihb rfl) (fun σ τ f => sem rfl σ τ f.fits)) ?_
+    exact fun _ σ τ f => (Related.eqType (ihA rfl σ τ f) (iha rfl σ τ f) (ihb rfl σ τ f)).related
   | lam _ _ ihT ih =>
+    have tihT := ihT.2
+    replace ihT := ihT.1
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => let ⟨_, he⟩ := ihT.1; .fn (tih tihT) he (fun σ τ f => sem rfl σ τ f.fits) fun σ τ f => (ihT.2 σ τ f.fits).same) ?_
     intro _ σ τ f
     obtain ⟨n, hb⟩ := ihT.1
     obtain ⟨_, _, R, h1, h2, both, _⟩ := ihT.2 σ τ f
@@ -223,6 +361,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     exact ⟨_, ⟨_, .function (ending_subst hb) h1⟩, ⟨_, .function (ending_subst hb) h2⟩,
       flat_iff.mpr ⟨fun _ => ⟨⟨_, .refl _, hs⟩, ⟨_, .refl _, hs'⟩⟩, h R both⟩⟩
   | @lamsBody _ _ δ ε t B _ _ fits ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => by cases ε <;> cases δ <;> first | exact .program | exact .body (tih rfl) (.ret _ _) | cases fits) ?_
     refine fun σ τ f => ⟨rfl, rfl, fun R hR => ?_⟩
     cases ε with
     | prog => cases (hR : Both (node (.ret .prog) _ _) (node (.ret .prog) _ _) R); trivial
@@ -236,6 +377,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
           cases hP.unique h1
           exact h1.good.join h3 (Join.one (.body (.refl _))).symm (Join.one (.body (.refl _))).symm
   | @lamsProof _ _ _ B _ _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => .body (tih rfl) (.all _ _)) ?_
     refine fun σ τ f => ⟨rfl, rfl, fun R hR => ?_⟩
     cases (hR : Both (node .all (B.subst σ) _) (node .all (B.subst τ) _) R) with
     | all hP _ =>
@@ -243,6 +387,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       cases hP.unique h1
       exact h1.good.join h3 (Join.one (.body (.refl _))).symm (Join.one (.body (.refl _))).symm
   | @lamsLam _ Γ π A t T _ _ _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun h => by cases h with | pi hA hT => exact .lam hA (tih hT)) ?_
     refine fun σ τ f => ⟨rfl, rfl, fun R hR => ?_⟩
     cases (hR : Both (Term.pi π (A.subst σ) (T.subst (liftSubst σ))) (Term.pi π (A.subst τ) (T.subst (liftSubst τ))) R) with
     | pi h1 h2 _ _ hT =>
@@ -255,6 +402,17 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       · rw [← subst_cons]; exact (Join.one (.param (.refl _) (.refl _) (.refl _))).symm
       · rw [← subst_cons]; exact (Join.one (.param (.refl _) (.refl _) (.refl _))).symm
   | @app _ _ _ _ _ _ δ ε _ _ _ _ _ ihf ihas ihB =>
+    have tihf := ihf.2
+    replace ihf := ihf.1
+    have tihas := ihas.2
+    replace ihas := ihas.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    refine and_of (fun sem => fun e => by
+      have ⟨h1, h2⟩ : δ = .total ∧ ε = .total := by cases δ <;> cases ε <;> first | exact ⟨rfl, rfl⟩ | cases e
+      subst h1 h2
+      obtain ⟨S, has, g⟩ := tihas rfl
+      exact .app (tihf rfl) ihas.1 has g (fun σ τ f => sem rfl σ τ f.fits) tihB) ?_
     intro h σ τ f
     have ⟨h1, h2⟩ : δ = .total ∧ ε = .total := by cases δ <;> cases ε <;> first | exact ⟨rfl, rfl⟩ | cases h
     subst h1 h2
@@ -265,15 +423,22 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases hQ.unique h4
     exact ⟨Q, h4, h5, h⟩
   | argsDone =>
+    refine and_of (fun sem => fun e => by subst e; exact ⟨_, .done, .ret _ _⟩) ?_
     refine ⟨trivial, fun h σ τ f R hR k k' hk => ?_⟩
     subst h
     obtain ⟨P, hP, rfl⟩ := Calls.retTotal hR
     exact ⟨P, hP, hk⟩
   | argsProof =>
+    refine and_of (fun sem => fun _ => ⟨_, .done, .all _ _⟩) ?_
     refine ⟨trivial, fun _ σ τ f R hR k k' hk => ?_⟩
     obtain ⟨P, hP, rfl⟩ := Calls.all hR
     exact ⟨P, hP, hk⟩
   | argsErased _ _ iha ihas =>
+    have tiha := iha.2
+    replace iha := iha.1
+    have tihas := ihas.2
+    replace ihas := ihas.1
+    refine and_of (fun sem => fun e => let ⟨S, h, g⟩ := tihas e; ⟨S, .arg (tiha rfl) h, g⟩) ?_
     refine ⟨trivial, fun h σ τ f R hR k k' hk => ?_⟩
     obtain ⟨P, hP, hT, _, elim⟩ := Calls.pi hR
     obtain ⟨Q, h1, _, h3⟩ := iha rfl σ τ f
@@ -283,6 +448,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     rw [← inst_subst] at hR'
     exact ihas.2 h σ τ f R' hR' _ _ hk
   | argsTotal _ _ _ iha ihas =>
+    have tiha := iha.2
+    replace iha := iha.1
+    have tihas := ihas.2
+    replace ihas := ihas.1
+    refine and_of (fun sem => fun e => let ⟨S, h, g⟩ := tihas e; ⟨S, .arg (tiha rfl) h, g⟩) ?_
     refine ⟨trivial, fun h σ τ f R hR k k' hk => ?_⟩
     obtain ⟨P, hP, hT, _, elim⟩ := Calls.pi hR
     obtain ⟨Q, h1, _, h3⟩ := iha rfl σ τ f
@@ -291,9 +461,20 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     have hk := elim _ _ hk _ _ R' h3 hR'
     rw [← inst_subst] at hR'
     exact ihas.2 h σ τ f R' hR' _ _ hk
-  | argsProg => exact ⟨trivial, fun h => by cases h⟩
-  | runsTotal _ ih | runsProg _ ih => exact fun σ τ f => (ih rfl σ τ f).means
+  | argsProg =>
+    refine and_of (fun sem => fun e => by cases e) ?_
+    exact ⟨trivial, fun h => by cases h⟩
+  | runsTotal _ ih | runsProg _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun σ τ f => (ih rfl σ τ f.fits).sort.same) ?_
+    exact fun σ τ f => (ih rfl σ τ f).means
   | letErased _ _ _ _ _ iht ihu =>
+    have tiht := iht.2
+    replace iht := iht.1
+    have tihu := ihu.2
+    replace ihu := ihu.1
+    refine and_of (fun sem => fun e => .other rfl fun σ τ f => sem e σ τ f.fits) ?_
     intro h σ τ f
     obtain ⟨P, h1, h2, ht⟩ := iht rfl σ τ f
     obtain ⟨Q, h3, h4, hu⟩ := ihu h _ _ (f.add h1 h2 (fun _ => ht) (fun _ h => by cases h; exact .refl _) fun _ h => by cases h; exact .refl _)
@@ -301,6 +482,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     · rw [← subst_cons]; exact (Join.one (.letIn (.refl _) (.refl _))).symm
     · rw [← subst_cons]; exact (Join.one (.letIn (.refl _) (.refl _))).symm
   | letTotal _ _ _ _ _ _ iht ihu =>
+    have tiht := iht.2
+    replace iht := iht.1
+    have tihu := ihu.2
+    replace ihu := ihu.1
+    refine and_of (fun sem => fun e => .other rfl fun σ τ f => sem e σ τ f.fits) ?_
     intro h σ τ f
     obtain ⟨P, h1, h2, ht⟩ := iht rfl σ τ f
     obtain ⟨Q, h3, h4, hu⟩ := ihu h _ _ (f.add h1 h2 (fun _ => ht) (fun _ h => by cases h; exact .refl _) fun _ h => by cases h; exact .refl _)
@@ -308,6 +494,13 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     · rw [← subst_cons]; exact (Join.one (.letIn (.refl _) (.refl _))).symm
     · rw [← subst_cons]; exact (Join.one (.letIn (.refl _) (.refl _))).symm
   | iteTotal _ hP hQ _ _ _ _ _ ihb iht ihu _ =>
+    have tihb := ihb.2
+    replace ihb := ihb.1
+    have tiht := iht.2
+    replace iht := iht.1
+    have tihu := ihu.2
+    replace ihu := ihu.1
+    refine and_of (fun sem => fun e => .other rfl fun σ τ f => sem e σ τ f.fits) ?_
     subst hP hQ
     intro h σ τ f
     obtain ⟨P, h1, _, hb⟩ := ihb rfl σ τ f
@@ -318,6 +511,15 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     · cases which hv hs; cases c <;> cases ht; exact iht h _ _ (f.learn h3 h4)
     · cases which hv hs; cases c <;> cases ht; exact ihu h _ _ (f.learn h3 h4)
   | @iteTruthy _ _ _ A _ _ _ _ _ _ _ _ _ _ _ hP hQ _ _ _ _ _ ihA ihb iht ihu _ =>
+    have tihA := ihA.2
+    replace ihA := ihA.1
+    have tihb := ihb.2
+    replace ihb := ihb.1
+    have tiht := iht.2
+    replace iht := iht.1
+    have tihu := ihu.2
+    replace ihu := ihu.1
+    refine and_of (fun sem => fun e => .other rfl fun σ τ f => sem e σ τ f.fits) ?_
     subst hP hQ
     intro h σ τ f
     obtain ⟨P, h1, h2, extra, _⟩ := (ihA rfl σ τ f).sort
@@ -333,6 +535,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       rw [ht] at h3 h4
       exact ihu h _ _ (f.learn h3 h4)
   | refl _ _ ihE ih =>
+    have tihE := ihE.2
+    replace ihE := ihE.1
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2⟩ := (ihE rfl σ τ f).means
     obtain ⟨Q, hQ, e⟩ := Means.eq_inv h1
@@ -340,12 +547,20 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases hQ.unique h3
     exact ⟨_, h1, h2, e.mpr h⟩
   | proof _ _ ihq ihP =>
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    have tihP := ihP.2
+    replace ihP := ihP.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2, extra, _⟩ := (ihP rfl σ τ f).sort
     obtain ⟨Q, h3, _, h⟩ := ihq rfl σ τ f
     cases Means.unique ⟨_, h1⟩ h3
     exact ⟨P, ⟨_, h1⟩, ⟨_, h2⟩, extra _ _ _ _ h⟩
   | @passes Γ A w test _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, ⟨l, h1⟩, ⟨m, h2⟩, hw⟩ := ih rfl σ τ f
     obtain ⟨Q, _, e⟩ := Interp.such_inv h1
@@ -360,6 +575,18 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     obtain ⟨Q, _, same⟩ := Means.eq_inv h1
     exact ⟨P, h1, h2, same.mpr (same.mp (h3 rfl))⟩
   | @cast _ Γ t q A a b s ε U B _ _ _ _ iht ihq ihb ihB =>
+    have tiht := iht.2
+    replace iht := iht.1
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    have tihb := ihb.2
+    replace ihb := ihb.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    refine and_of (fun sem => fun e => .written rfl (fun σ τ f => sem e σ τ f.fits) fun σ τ f => by
+      obtain ⟨P, h1, h2, h3⟩ := ihb rfl σ τ f.fits
+      rw [inst_cons, inst_cons]
+      exact (ihB rfl _ _ (f.fits.cons h1 h2 h3)).sort.same) ?_
     intro h σ τ f
     obtain ⟨E, hE, _, hq⟩ := ihq rfl σ τ f
     obtain ⟨Q, hQ, e⟩ := Means.eq_inv hE
@@ -375,6 +602,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases h5.unique h6
     exact ⟨P, by rw [inst_cons]; exact h5, by rw [inst_cons]; exact h7, h3.good.join ht (down_join _ _ _) (down_join _ _ _)⟩
   | absurd _ _ _ ihq =>
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, ⟨l, h⟩, _, hq⟩ := ihq rfl σ τ f
     rcases h.atom_inv with ⟨_, h, _⟩ | ⟨_, rfl⟩ | ⟨_, h, _⟩
@@ -382,16 +612,27 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     · exact (flat_iff.mp hq).elim
     · cases h
   | data h =>
+    refine and_of (fun sem => fun _ => atom_tracked hM (by simp only [atomType, h, Option.map_some])) ?_
     intro _ σ τ _
     obtain ⟨P, hP, h'⟩ := (hM _ _ h).typed
     exact ⟨P, by rwa [(hM _ _ h).closed.subst_eq], by rwa [(hM _ _ h).closed.subst_eq], h'⟩
   | ctor h hC =>
+    refine and_of (fun sem => fun _ => atom_tracked hM (by simp only [atomType, h, hC, Option.bind_some, ite_true])) ?_
     intro _ σ τ _
     have facts := (hM _ _ h).ctors _ _ hC
     obtain ⟨P, hP, h'⟩ := facts.typed
     exact ⟨P, by rwa [facts.closed.subst_eq], by rwa [facts.closed.subst_eq], h'⟩
-  | @isData _ _ d => intro _ σ τ _; obtain ⟨P, hP, h⟩ := isData_rel d; exact ⟨P, hP, hP, h⟩
+  | @isData _ _ d _ h =>
+    refine and_of (fun sem => fun _ => atom_tracked hM (by simp only [atomType, h, Option.map_some])) ?_
+    intro _ σ τ _; obtain ⟨P, hP, h⟩ := isData_rel d; exact ⟨P, hP, hP, h⟩
   | matchTotal h frozen _ _ _ _ ihv ihs ihB _ =>
+    have tihv := ihv.2
+    replace ihv := ihv.1
+    have tihs := ihs.2
+    replace ihs := ihs.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    refine and_of (fun sem => fun e => .other rfl fun σ τ f => sem e σ τ f.fits) ?_
     intro e σ τ f
     subst e
     obtain ⟨P, hP, _, hv⟩ := ihv rfl σ τ f
@@ -400,8 +641,17 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     obtain ⟨T, arm, s, h1, h2, h3⟩ := ihs rfl i C hC
     rw [Nat.zero_add] at h3
     exact ⟨T, arm, s, h1, h2, h3 σ τ f⟩
-  | casesDone => exact fun _ i C h => by simp at h
+  | casesDone =>
+    refine and_of (fun sem => trivial) ?_
+    exact fun _ i C h => by simp at h
   | casesCase hT _ _ _ ihT iharm ih =>
+    have tihT := ihT.2
+    replace ihT := ihT.1
+    have tiharm := iharm.2
+    replace iharm := iharm.1
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro e i C' hC'
     cases i with
     | zero =>
@@ -412,6 +662,12 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       refine ⟨T, arm, s, h1, h2, ?_⟩
       rwa [Nat.add_assoc, Nat.add_comm 1 i] at h3
   | field h hC _ hT hA _ cell _ ihv ihA =>
+    have tihv := ihv.2
+    replace ihv := ihv.1
+    have tihA := ihA.2
+    replace ihA := ihA.1
+    refine and_of (fun sem => fun _ => .field (tihv rfl) h hC ((hM _ _ h).ctors 0 _ (by rw [hC]; rfl)).closed.subst_eq hT (fieldType_at hA).1 (fieldType_at hA).2
+      (fun σ τ f => sem rfl σ τ f.fits) fun σ τ f => (ihA rfl σ τ f.fits).sort.same) ?_
     intro _ σ τ f
     obtain ⟨P, h1, _, n, hv⟩ := ihv rfl σ τ f
     obtain ⟨Q, k, hQ, hq, _⟩ := (hM _ _ h).field hC hT hA cell h1 hv
@@ -419,6 +675,13 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases hQ.unique h7
     exact ⟨Q, h7, h8, k, hq⟩
   | @fix _ Γ F T m A o s _ _ ht ho _ _ ihT ihm ihF =>
+    have tihT := ihT.2
+    replace ihT := ihT.1
+    have tihm := ihm.2
+    replace ihm := ihm.1
+    have tihF := ihF.2
+    replace ihF := ihF.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨_, ihT⟩ := ihT
     obtain ⟨_, _, RT, hRT, hRT', both, _⟩ := ihT σ τ f
@@ -432,6 +695,15 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     obtain ⟨P, h1, _, h3⟩ := ihm rfl _ _ (hi.scope f both)
     exact ⟨P, h1, h3⟩
   | @partType Γ y x A B l m _ _ _ _ ihA ihy ihB ihx =>
+    have tihA := ihA.2
+    replace ihA := ihA.1
+    have tihy := ihy.2
+    replace ihy := ihy.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    have tihx := ihx.2
+    replace ihx := ihx.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, h1, h2, _⟩ := (ihA rfl σ τ f).sort
     obtain ⟨Q, h3, h4, _⟩ := (ihB rfl σ τ f).sort
@@ -451,6 +723,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     rw [← e] at right
     exact SameType.related (s := .prop (max l m)) ⟨_, left, right, fun _ _ _ _ h => flat_iff.mpr (flat_iff.mp h), .silent left right (.part _ _) (.part _ _)⟩
   | partField h frozen hC _ hT hp _ ihq ihP =>
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    have tihP := ihP.2
+    replace ihP := ihP.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨E, hE, _, hq⟩ := ihq rfl σ τ f
     obtain ⟨P, hP, e⟩ := hE.eq_inv
@@ -461,6 +738,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases h4.unique hP
     exact ⟨S, h1, h2, e.mpr ⟨k, n, hk, hn, less⟩⟩
   | partRead h hC _ hT hA cell _ ihv ihP =>
+    have tihv := ihv.2
+    replace ihv := ihv.1
+    have tihP := ihP.2
+    replace ihP := ihP.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨P, hP, _, hv⟩ := ihv rfl σ σ f.left
     obtain ⟨n, hv⟩ := hv
@@ -471,6 +753,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases h4.unique hP
     exact ⟨S, h1, h2, e.mpr ⟨k, n, hk, hv, less⟩⟩
   | partTrans _ _ ihq ihr =>
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    have tihr := ihr.2
+    replace ihr := ihr.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨S, h1, h2, hq⟩ := ihq rfl σ τ f
     obtain ⟨S', h3, h4, hr⟩ := ihr rfl σ τ f
@@ -485,6 +772,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       exact true_part hP hR ⟨k, n, hk, hn, Nat.lt_trans less less'⟩
     exact ⟨_, go h1 hq h3 hr, go h2 hq h4 hr, flat_iff.mpr trivial⟩
   | partNullable _ ihq =>
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    refine and_of (fun sem => fun _ => .other rfl (fun σ τ f => sem rfl σ τ f.fits)) ?_
     intro _ σ τ f
     obtain ⟨S, h1, h2, hq⟩ := ihq rfl σ τ f
     have go {A B x y : Term} {S : Meaning} {a b : Term} (h1 : Means (partOf A y B x) S) (hq : S a b) : Means (partOf A y (nullable B) x) (flat fun _ _ => True) := by
@@ -493,6 +783,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       exact true_part hP ⟨l, .nullable hQ⟩ ⟨k, m, hk, .inr hm, less⟩
     exact ⟨_, go h1 hq, go h2 hq, flat_iff.mpr trivial⟩
   | convSame _ _ iht ih =>
+    have tiht := iht.2
+    replace iht := iht.1
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => fun e => .conv (tiht e) fun σ τ f => (ih σ τ f.fits).sort.same) ?_
     intro h σ τ f
     obtain ⟨P, h1, _, h3⟩ := iht h σ τ f
     obtain ⟨P1, h4, h5⟩ := (ih σ σ f.left).means
@@ -500,62 +795,102 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases h1.unique h4
     cases h1.unique h6
     exact ⟨P, h5, h7, h3⟩
-  | conv _ e _ iht _ =>
+  | conv _ e _ iht ihB =>
+    have tiht := iht.2
+    replace iht := iht.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    refine and_of (fun sem => fun e' => .conv (tiht e') (SameIn.symm (SameIn.equal (fun σ τ f => (ihB rfl σ τ f.fits).sort.same) (Equal.symm e)))) ?_
     intro h σ τ f
     obtain ⟨P, h1, h2, h3⟩ := iht h σ τ f
     exact ⟨P, h1.join (e.join f.fills), h2.join (e.join f.fills'), h3⟩
   | up _ _ _ iht ihs ihB =>
+    have tiht := iht.2
+    replace iht := iht.1
+    have tihs := ihs.2
+    replace ihs := ihs.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    refine and_of (fun sem => fun e => .written rfl (fun σ τ f => sem e σ τ f.fits) fun σ τ f => (ihB rfl σ τ f.fits).sort.same) ?_
     intro h σ τ f
     obtain ⟨P, h1, h2, h3⟩ := iht h σ τ f
     obtain ⟨Q, h4, h5⟩ := (ihB rfl σ τ f).means
     exact ⟨Q, h4, h5, h4.good.join (ihs σ f.left P Q h1 h4 _ _ h3) (Join.one (.up (.refl _))).symm (Join.one (.up (.refl _))).symm⟩
   | down _ n _ _ ihx ihq ihB =>
+    have tihx := ihx.2
+    replace ihx := ihx.1
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    refine and_of (fun sem => fun e => .written rfl (fun σ τ f => sem e σ τ f.fits) fun σ τ f => (ihB rfl σ τ f.fits).sort.same) ?_
     intro _ σ τ f
     obtain ⟨E, hE, hE', hq⟩ := ihq rfl σ τ f
     exact narrows_related n (ihx rfl σ τ f) (ihB rfl σ τ f).means (test_inv hE hq) (test_inv hE' hq)
   | subEqual e =>
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ
     cases (hP.join (e.join f.fills)).unique hQ
     exact fun _ _ h => h
   | subSame _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ
     obtain ⟨P', h1, h2⟩ := (ih σ σ f).means
     cases hP.unique h1
     cases hQ.unique h2
     exact fun _ _ h => h
   | subTrans _ _ _ ihB ih1 ih2 =>
+    have tihB := ihB.2
+    replace ihB := ihB.1
+    have tih1 := ih1.2
+    replace ih1 := ih1.1
+    have tih2 := ih2.2
+    replace ih2 := ih2.1
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ
     obtain ⟨P', hP', _⟩ := (ihB rfl σ σ f).means
     exact fun a b h => ih2 σ f _ _ hP' hQ a b (ih1 σ f _ _ hP hP' a b h)
-  | subNever => exact fun σ f P Q hP _ a b h => ((base_inv (b := .never) hP).mp h).elim
+  | subNever =>
+    refine and_of (fun sem => trivial) ?_
+    exact fun σ f P Q hP _ a b h => ((base_inv (b := .never) hP).mp h).elim
   | @subBase _ a b h =>
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ x y hx
     have ha : a ≠ .any := by rintro rfl; cases h
     have hb : b ≠ .any := by rintro rfl; cases a <;> cases h
     obtain ⟨l, hl, h1, h2⟩ := (baseRel_iff ha).mp ((base_inv (b := a) hP).mp hx)
     exact (base_inv (b := b) hQ).mpr ((baseRel_iff hb).mpr ⟨l, Base.within_holds h hl, h1, h2⟩)
   | subNil =>
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP ⟨_, hQ⟩ a b h
     obtain ⟨_, _, rfl⟩ := Interp.nullable_inv hQ
     obtain ⟨l, hl, h1, h2⟩ := (baseRel_iff (by decide)).mp ((base_inv (b := .nil) hP).mp h)
     cases l <;> cases hl
     exact nullable_iff.mpr (.inl ⟨h1, h2⟩)
   | subSuch =>
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q ⟨l, hP⟩ hQ a b h
     obtain ⟨P', hP', rfl⟩ := Interp.such_inv hP
     cases Means.unique ⟨l, hP'⟩ hQ
     exact (such_iff.mp h).1
   | subSome =>
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP ⟨_, hQ⟩ a b h
     obtain ⟨Q, hQ', rfl⟩ := Interp.nullable_inv hQ
     cases hP.unique ⟨_, hQ'⟩
     exact nullable_iff.mpr (.inr h)
   | subNullable _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q ⟨_, hP⟩ ⟨_, hQ⟩ a b h
     obtain ⟨P, hP', rfl⟩ := Interp.nullable_inv hP
     obtain ⟨Q, hQ', rfl⟩ := Interp.nullable_inv hQ
     exact nullable_iff.mpr ((nullable_iff.mp h).imp id (ih σ f P Q ⟨_, hP'⟩ ⟨_, hQ'⟩ a b))
   | @subLevel _ l m hlm =>
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ A B h
     obtain ⟨S, h1, h2, extra, twin⟩ := SameType.of hP h
     obtain ⟨Q', hQ', h⟩ := SameType.member (s := .type m) (A := A) (B := B) ⟨S, h1.mono hlm, h2.mono hlm, (by
@@ -565,6 +900,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases hQ.unique hQ'
     exact h
   | subFunction _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ a b h
     obtain ⟨n, hT, hT', ih⟩ := ih
     obtain ⟨R, hR, rfl⟩ := hP.function_inv (ending_subst hT)
@@ -572,6 +910,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     have h := flat_iff.mp h
     exact flat_iff.mpr ⟨h.1, ih σ f R R' hR hR' _ _ h.2⟩
   | @subRet _ δ ε _ _ fits _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     refine ⟨_, rfl, rfl, fun σ f R R' hR hR' k k' hk => ?_⟩
     cases ε with
     | prog => exact Calls.program hR' _ _
@@ -583,12 +924,18 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
         obtain ⟨Q, hQ, rfl⟩ := Calls.retTotal hR'
         exact ih σ f P Q hP hQ _ _ hk
   | subResumption =>
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ a b h
     rw [hP.unique ⟨0, .resumption _ _⟩, flat_iff] at h
     obtain ⟨n, h1, h2⟩ := h
     obtain ⟨R, hR, rfl⟩ := hQ.function_inv (b := false) (n := 1) rfl
     exact flat_iff.mpr ⟨fun _ => ⟨⟨_, h1, rfl⟩, ⟨_, h2, rfl⟩⟩, Calls.pi_intro hR fun _ _ _ _ _ _ h => Calls.program h _ _⟩
   | subPi _ _ _ _ ihA ihT =>
+    have tihA := ihA.2
+    replace ihA := ihA.1
+    have tihT := ihT.2
+    replace ihT := ihT.1
+    refine and_of (fun sem => trivial) ?_
     obtain ⟨n, hT, hT', ihT⟩ := ihT
     refine ⟨_, ending_pi hT, ending_pi hT', fun σ f R R' hR hR' k k' hk => Calls.pi_intro hR' fun P hP a b hab S' hS' => ?_⟩
     obtain ⟨Q, hQ, exist, _, elim⟩ := Calls.pi hR
@@ -598,24 +945,45 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     rw [subst_cons] at hS hS'
     exact ihT _ (f.cons hP hP (hP.good.left hab)) S S' hS hS' _ _ h
   | subAny _ _ ihA _ =>
+    have tihA := ihA.2
+    replace ihA := ihA.1
+    refine and_of (fun sem => trivial) ?_
     intro σ f P Q hP hQ a b h
     obtain ⟨P', h1, _, extra, _⟩ := (ihA rfl σ σ f).sort
     cases hP.unique ⟨_, h1⟩
     exact (base_inv (b := .any) hQ).mpr (extra a b h)
   | sameRuns _ _ e iha ihb =>
+    have tiha := iha.2
+    replace iha := iha.1
+    have tihb := ihb.2
+    replace ihb := ihb.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     exact (ihb rfl σ τ f).join (e.join f.fills).symm (.refl _)
   | sameSymm _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨P, h1, h2, h3⟩ := ih τ σ f.symm
     exact ⟨P, h2, h1, h1.good.1 _ _ h3⟩
   | sameTrans _ _ ih ih' =>
+    have tih := ih.2
+    replace ih := ih.1
+    have tih' := ih'.2
+    replace ih' := ih'.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨P, h1, h2, h3⟩ := ih σ τ f
     obtain ⟨Q, h4, _, h6⟩ := ih' τ τ f.right
     cases h2.unique h4
     exact ⟨P, h1, h2, h1.good.2.1 _ _ _ h3 h6⟩
   | sameConv _ _ iht ih =>
+    have tiht := iht.2
+    replace iht := iht.1
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨P, h1, _, h3⟩ := iht σ τ f
     obtain ⟨P1, h4, h5⟩ := (ih σ σ f.left).means
@@ -624,6 +992,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases h1.unique h6
     exact ⟨P, h5, h7, h3⟩
   | sameInside _ _ iha iht =>
+    have tiha := iha.2
+    replace iha := iha.1
+    have tiht := iht.2
+    replace iht := iht.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨P, h1, h2, h3⟩ := iha σ τ f
     obtain ⟨P', h1', _, h3'⟩ := iha τ τ f.right
@@ -634,6 +1007,11 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases h4.unique h7
     exact ⟨Q, by rw [inst_cons]; exact h4, by rw [inst_cons]; exact h8, by rw [inst_cons, inst_cons]; exact h6⟩
   | @sameEta Γ g T s _ _ ihT ihf =>
+    have tihT := ihT.2
+    replace ihT := ihT.1
+    have tihf := ihf.2
+    replace ihf := ihf.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨⟨n, hb⟩, ihT⟩ := ihT
     obtain ⟨P, h1, h2, h3⟩ := ihf rfl σ τ f
@@ -643,6 +1021,15 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     · rw [expand_subst hb .done]; exact ⟨_, .refl _, expand_shape (ending_subst hb) _ _⟩
     · rw [expand_subst hb .done]; exact expand_calls (f := g.subst σ) hb .done .done hR h3.2
   | @sameCalls Γ g h T s _ _ _ _ ihT ihg ihh ih =>
+    have tihT := ihT.2
+    replace ihT := ihT.1
+    have tihg := ihg.2
+    replace ihg := ihg.1
+    have tihh := ihh.2
+    replace ihh := ihh.1
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨⟨n, hb⟩, ihT⟩ := ihT
     obtain ⟨_, _, R, hR, hR', both, _⟩ := ihT σ τ f
@@ -652,6 +1039,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     cases h4.unique ⟨_, .function (ending_subst hb) hR⟩
     exact ⟨_, h1, ⟨_, .function (ending_subst hb) hR'⟩, flat_iff.mpr ⟨fun e => ⟨((flat_iff.mp h3).1 e).1, ((flat_iff.mp h6).1 e).2⟩, ih .done σ τ f R both⟩⟩
   | @callsPi Γ g h as π A T _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro has σ τ f R hR
     cases (hR : Both (Term.pi π (A.subst σ) (T.subst (liftSubst σ))) (Term.pi π (A.subst τ) (T.subst (liftSubst τ))) R) with
     | pi h1 h2 _ _ hT =>
@@ -661,6 +1051,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       have := ih (snoc_isArgs (isArgs_shift has 1) _ _) _ _ (f.cons h1 h2 hab) R' both
       simpa only [snoc_subst (isArgs_shift has 1), shift_cons, shift_zero, append_snoc (has.subst _), Term.subst, Typekernel.cons] using this
   | @callsTotal Γ _ _ as B _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro has σ τ f R hR
     cases (hR : Both (node (.ret .total) (B.subst σ) _) (node (.ret .total) (B.subst τ) _) R) with
     | total hP _ =>
@@ -670,6 +1063,9 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       rw [append_done (has.subst σ), append_done (has.subst τ)]
       exact h3
   | @callsProof Γ _ _ as B _ ih =>
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro has σ τ f R hR
     cases (hR : Both (node .all (B.subst σ) _) (node .all (B.subst τ) _) R) with
     | all hP _ =>
@@ -679,6 +1075,13 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
       rw [append_done (has.subst σ), append_done (has.subst τ)]
       exact h3
   | sameFields h hC frozen _ _ hT _ iha ihb ih =>
+    have tiha := iha.2
+    replace iha := iha.1
+    have tihb := ihb.2
+    replace ihb := ihb.1
+    have tih := ih.2
+    replace ih := ih.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨P, h1, h2, ha⟩ := iha rfl σ τ f
     obtain ⟨Q, h1', _, hb⟩ := ihb rfl σ τ f
@@ -686,10 +1089,16 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     have good := h1.good
     exact ⟨P, h1, h2, (hM _ _ h).extensional hC frozen hT h1 (good.left ha) (good.right hb) (ih σ τ f)⟩
   | partsDone =>
+    refine and_of (fun sem => trivial) ?_
     intro σ τ _ l R hR fs gs h h' _ _
     cases Interp.fieldsEnd_inv hR
     exact flat_iff.mpr ⟨(flat_iff.mp h).1, (flat_iff.mp h').1⟩
   | @partsField _ _ _ _ π A T _ _ ih ihs =>
+    have tih := ih.2
+    replace ih := ih.1
+    have tihs := ihs.2
+    replace ihs := ihs.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f l R hR fs gs h h' ha hb
     obtain ⟨P, F, hP, _, one, moves, hT, rfl⟩ := Interp.fieldsPi_inv (A := A.subst σ) hR
     obtain ⟨x, _, m, _, R1, rfl, e, hx, hR1, h⟩ := consRel_iff.mp h
@@ -703,10 +1112,27 @@ theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := by
     have next := At.inst_join (hT x R1 hx hR1) ha.first.symm
     exact consRel_iff.mpr ⟨x, y, m, n, R1, rfl, rfl, hxy, hR1, ihs σ τ f l R1 (by rw [inst_subst]; exact next) m n h h' ha.rest hb.rest⟩
   | sameProofs _ _ _ ihP ihp ihq =>
+    have tihP := ihP.2
+    replace ihP := ihP.1
+    have tihp := ihp.2
+    replace ihp := ihp.1
+    have tihq := ihq.2
+    replace ihq := ihq.1
+    refine and_of (fun sem => trivial) ?_
     intro σ τ f
     obtain ⟨P, h1, h2, extra, _⟩ := (ihP rfl σ τ f).sort
     obtain ⟨Q, h3, _, h⟩ := ihp rfl σ τ f
     cases Means.unique ⟨_, h1⟩ h3
     exact ⟨P, ⟨_, h1⟩, ⟨_, h2⟩, extra _ _ _ _ h⟩
+  | @compared Γ a b A s n _ _ _ _ h ihΓ ihA iha ihb =>
+    refine ⟨fun σ τ f => ?_, trivial⟩
+    exact equalAt_right hM h ihΓ.2 (iha.2 rfl) (ihb.2 rfl) (fun σ τ f => (ihA.1 rfl σ τ f.fits).sort.same) σ τ (ihΓ.1 σ τ f)
+  | contextNil => exact ⟨fun _ _ _ => .nil, fun i e v h => by simp at h⟩
+  | contextNew _ _ hv ihΓ ihA => exact ⟨suits_new ihΓ.1 fun σ τ f => ihA.1 rfl σ τ f, ihΓ.2.cons fun v h => by rw [hv] at h; cases h⟩
+  | contextKnown _ _ hv _ ihΓ ihA ihv =>
+    exact ⟨suits_new ihΓ.1 fun σ τ f => ihA.1 rfl σ τ f, ihΓ.2.cons fun v h => by rw [hv] at h; cases h; exact ihv.2 rfl⟩
+
+/-- **Each rule respects the meanings.** -/
+theorem sound {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem j := (sound_tracked hM h).1
 
 end Typekernel.Core

@@ -1,4 +1,5 @@
 import Typekernel.Model
+import Typekernel.Compare
 
 /-!
 # Equality that knows types: the rules
@@ -70,6 +71,8 @@ inductive Judg where
   | calls (Γ : Ctx) (f g as T : Term)
   /-- The structs `a` and `b` have equal fields from field `i` on. `T` is the type of the constructor from there on. -/
   | parts (Γ : Ctx) (a b : Term) (i : Nat) (T : Term)
+  /-- The types of these variables, and their values if they are known, were checked. -/
+  | context (Γ : Ctx)
 
 /-- The function that only calls `f`. `T` is its type after the arguments `as`. -/
 def expand : (T f as : Term) → Term
@@ -390,6 +393,14 @@ inductive Ok : Judg → Prop where
   /-- All proofs of a statement are equal. -/
   | sameProofs {Γ p q P l} : Ok (term .erased Γ P (sort (.prop l)) .total Uses.none) → Ok (term .erased Γ p P .total Uses.none) →
       Ok (term .erased Γ q P .total Uses.none) → Ok (same Γ p q P)
+  /-- **The kernel compared two terms and found them equal.** `equalAt` is the function that it runs, and `n` is its limit. No other rule for equality is
+  needed for a check: the others say which equalities hold. -/
+  | compared {Γ a b A s n} : Ok (context Γ) → Ok (term .erased Γ A (sort s) .total Uses.none) → Ok (term .erased Γ a A .total Uses.none) →
+      Ok (term .erased Γ b A .total Uses.none) → equalAt M n Γ a b A = true → Ok (same Γ a b A)
+  | contextNil : Ok (context [])
+  | contextNew {Γ s} {e : Entry} : Ok (context Γ) → Ok (term .erased Γ e.ty (sort s) .total Uses.none) → e.val = none → Ok (context (e :: Γ))
+  | contextKnown {Γ s v} {e : Entry} : Ok (context Γ) → Ok (term .erased Γ e.ty (sort s) .total Uses.none) → e.val = some v →
+      Ok (term .erased Γ v e.ty .total Uses.none) → Ok (context (e :: Γ))
 
 /-! ## Declarations of data types -/
 

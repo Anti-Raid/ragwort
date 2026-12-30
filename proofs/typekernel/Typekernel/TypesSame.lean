@@ -1,4 +1,5 @@
 import Typekernel.RelationDeclared
+import Typekernel.Tracked
 
 /-!
 # Equality that knows types: the types of terms
@@ -14,32 +15,6 @@ set_option linter.unusedSectionVars false
 variable [Decls]
 
 open Term
-
-/-- Equal values for the variables, whose types are the same too. -/
-structure Suits (Γ : Ctx) (σ τ : Nat → Term) : Prop where
-  fits : Fits Γ σ τ
-  same : ∀ (i : Nat) (e : Entry), Γ[i]? = some e → Same ((e.ty.shift (i + 1)).subst σ) ((e.ty.shift (i + 1)).subst τ)
-
-section
-variable {Γ : Ctx} {σ τ : Nat → Term}
-
-theorem Suits.nil : Suits [] σ τ := ⟨.nil _ _, fun _ _ h => by cases h⟩
-theorem Suits.symm (h : Suits Γ σ τ) : Suits Γ τ σ := ⟨h.fits.symm, fun i e hi => (h.same i e hi).symm⟩
-theorem Suits.left (h : Suits Γ σ τ) : Suits Γ σ σ := ⟨h.fits.left, fun i e hi => (h.same i e hi).left⟩
-
-theorem Suits.add (h : Suits Γ σ τ) {e : Entry} {a b : Term} {P : Meaning} (hσ : Means (e.ty.subst σ) P) (hτ : Means (e.ty.subst τ) P)
-    (same : Same (e.ty.subst σ) (e.ty.subst τ)) (hab : e.late = false → P a b) (ha : ∀ v, e.val = some v → Join a (v.subst σ))
-    (hb : ∀ v, e.val = some v → Join b (v.subst τ)) : Suits (e :: Γ) (cons a σ) (cons b τ) := by
-  refine ⟨h.fits.add hσ hτ hab ha hb, fun i e' hi => ?_⟩
-  rw [shift_cons, shift_cons]
-  cases i with
-  | zero => cases hi; rw [shift_zero]; exact same
-  | succ i => exact h.same i e' hi
-
-theorem Suits.cons (h : Suits Γ σ τ) {π : Count} {A a b : Term} {P : Meaning} (hσ : Means (A.subst σ) P) (hτ : Means (A.subst τ) P)
-    (same : Same (A.subst σ) (A.subst τ)) (hab : P a b) : Suits (⟨π, A, none, false, false⟩ :: Γ) (cons a σ) (cons b τ) :=
-  h.add hσ hτ same (fun _ => hab) (fun _ h => by cases h) fun _ h => by cases h
-end
 
 /-- What a judgment says about its type. -/
 def TypeSame : Judg → Prop

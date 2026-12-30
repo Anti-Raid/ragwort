@@ -35,6 +35,7 @@ import Typekernel.Total
 import Typekernel.Limits
 import Typekernel.Conversions
 import Typekernel.Answers
+import Typekernel.Compare
 import Typekernel.TypedEquality
 import Typekernel.Check
 import Typekernel.Counts
@@ -45,6 +46,12 @@ import Typekernel.Levels
 import Typekernel.RelationRules
 import Typekernel.RelationData
 import Typekernel.RelationRecursion
+import Typekernel.Compared
+import Typekernel.Tracked
+import Typekernel.TrackedEval
+import Typekernel.TwinLevels
+import Typekernel.CompareSound
+import Typekernel.CompareRight
 import Typekernel.RelationSound
 import Typekernel.RelationDeclared
 import Typekernel.TypesSame
@@ -64,4 +71,5 @@ import Typekernel.Live.RunData
 import Typekernel.Live.NeverWrong
 import Typekernel.Live.Declared
 import Typekernel.SameTerms
+import Typekernel.CompareExamples
 import Typekernel.Status

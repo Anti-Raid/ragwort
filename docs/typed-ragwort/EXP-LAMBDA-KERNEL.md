@@ -371,11 +371,12 @@ kernel therefore uses `Γ ⊢ a ≡ b : A`, which says that `a` and `b` are equa
 (Same-P) [1]    p, q : P and P is a statement                   ⇒  p ≡ q : P
 (Same-In) [1]   a ≡ b : A     Γ, x : A ⊢ t : B total            ⇒  t[a/x] ≡ t[b/x] : B[a/x]
                 it is symmetric and transitive, and A may be replaced by an equal type
+(Same-C) [1]    a, b : A total, the types and known values in Γ are checked, and the comparison of section 8 says yes   ⇒  a ≡ b : A
 (Conv) [1]      Γ ⊢ε t : A ▹ U     A ≡ B : a sort               ⇒  Γ ⊢ε t : B ▹ U
 ```
 
-The kernel compares by type: at a function type it adds new variables, and at a struct type it goes field by field. Identical terms are equal at
-once. All of this is proven in Lean for every rule there, with S1 to S3 (`TypedEquality.lean`). A struct with mutable fields does not get
+The kernel does not search for a derivation with these rules. It runs the comparison of section 8 and uses (Same-C). The other rules say which
+equalities hold, and the proofs use them. All of this is proven in Lean for every rule there, with S1 to S3 (`TypedEquality.lean`). A struct with mutable fields does not get
 (Same-S), since two such structs with equal fields can be different objects.
 
 The proof needs some checks that evaluation alone did not need:
@@ -579,6 +580,38 @@ A type is **simple** if it has no parameter that a type mentions, no type functi
 
 The slow path evaluates to closures and compares the results, instead of substituting into terms.
 
+### How the kernel compares two terms
+
+`Compare.lean` has this method as a function that runs, `equalAt`. It is proven that a "yes" is right for checked terms (`equalAt_right`). A "no" only means that no
+equality was found.
+
+**First stage, without types.** Two terms are equal if they are identical, or if their parts are equal. Otherwise both are evaluated until their form is
+known, and their parts are compared again. All proofs are equal. Almost all comparisons should end here.
+
+**Second stage, at the type `A`.** It starts if the first one finds nothing. The first case that says yes ends it:
+
+1. `A` is a statement: equal, as both are proofs of it.
+2. `A` is a sort: compare two types part by part. The parts of two function types are compared with a new variable for each parameter.
+3. `A` is a function type: call both with new variables. Compare the results at the result type, or for a `prog` function the two bodies with the first stage.
+4. Both are calls or field reads that wait for a variable: compare the functions first, whose type then gives the types of the arguments. This is tried
+   before definitions are unfolded, and after it only if unfolding changed something.
+5. `A` is a struct with one variant and no mutable fields, and one side is a constructor call or the struct has no fields: compare field by field.
+
+The Rust kernel has to add three things that the proof does not need:
+
+- **A budget for all steps together**, besides the limit on the depth. The limit in Lean is on the depth only.
+- **A memory for compared pairs**, also for those that were not equal. Without it, two different terms of nested calls take twice as long for each level.
+- **A message of its own when the limit is reached**, "gave up", so that it is not taken for "these types differ".
+
+Any of these can only turn a "yes" into a "no", so the proof still covers the result. The Rust code itself is not proven: tests compare its answers with `equalAt`.
+
+**What it does not find.** The rules say these are equal, and the kernel refuses them all the same:
+
+- `(if f 1 2)` and `(if (lambda (x) (f x)) 1 2)` for an unknown `f`. The same goes for a `match` and for a function that calls itself, when they wait for a variable and
+  a function inside of them is written in two ways: only the first stage looks into them.
+- Two `prog` functions whose bodies need the second stage.
+- `a` and `c`, although it finds `a ≡ b` and `b ≡ c`. An annotation with `b` helps.
+
 ### Rules for later fast paths
 
 - A fast path may not change an answer. It may only use less fuel.
@@ -638,6 +671,9 @@ A proof of everything is a research project. S2 has to come before S1, because n
 9. Containers, forms of functions, single variants, `#:symbols` enums, wider lists and signatures of basic operations. **Proven on 2026-12-30** for S1 to S3. Most of them are definitions, see section 5a.
 10. Recursion in total code, and effects whose answer has a type that depends on the request. **Proven on 2026-12-31** for S1 to S3.
 11. Typed equality (section 4.7), with types as relations between terms instead of sets of terms. **Proven on 2026-12-31** for S1 to S3 and all rules above, also for whole modules and untyped code. All examples and attacks of the Lean project use these rules now. The first version of the rules and its proofs are still there, and nothing new depends on that version's results.
+
+12. The comparison that the kernel runs (section 8). **Proven on 2026-12-31**: its "yes" is right, and S1 to S3 hold for rules that use it. It is not proven that it finds
+    everything, and some equalities it does not find.
 
 **What `Any` promises about data.** A value of a `struct:` or `enum:` without parameters keeps the types of its fields when it enters `Any`, so `(S? x)` gives them back. The result has the mode `prog`, since types only know that an `Any` is some value and not what its fields are. For a type with parameters, `(S? x)` gives the type with all parameters `Any`, if each one is covariant or exact. No test can tell what the parameters were.
 

@@ -58,6 +58,11 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Counts` | The use counts of the rules are those of the erased program |
 | `Check` | A tactic that checks simple types in the examples |
 | `Explained` | Which types the proof can explain |
+| `Compare` | **How the kernel compares two terms**: a function with a limit, which runs |
+| `Compared` | Its first stage, which only evaluates, is right |
+| `Tracked`, `TrackedEval` | What stays known about the type of a term while it is evaluated |
+| `TwinLevels`, `CompareSound`, `CompareRight` | Its second stage, which looks at types, is right (`equalAt_right`) |
+| `CompareExamples` | What it finds, what it refuses, and which equal terms it does not find |
 | `SameTerms` | `f` is `(lambda (x) (f x))`, and `p` is `(Vec2 (Vec2-x p) (Vec2-y p))` |
 | `Status` | Which theorems are proven. The build fails if this list is wrong |
 
@@ -77,6 +82,9 @@ The names below are in the namespace `Typekernel.Core`, except for those about e
   (`below_binder`). A struct without mutable fields is equal to itself built again from its fields (`vec2_same`, `pair_same`). Equal terms can
   replace each other everywhere, also in types. Two equal closed terms of a basic type have the same result (`same_result`), so functions with
   different results stay different (`different`).
+- **The kernel's comparison can be trusted.** `equalAt` is a function that runs. If it says that two checked terms are equal, they are
+  (`equalAt_right`), whatever the limit is. The rule `compared` lets a derivation use its answer, and S1 to S3 cover that rule too. It never
+  mixes up `(lambda (x) x)` and `(lambda (x) 0)` (`never_mixed_up`).
 - Substitution behaves as expected (`subst_subst`, `inst_subst`).
 - The order in which types are evaluated does not matter (`Par.diamond`), so equal terms have a common result (`Equal.join`). Types of
   different form are never equal: `Int` is not `String` or a function type, and no `Type` is its own type.
@@ -143,7 +151,9 @@ No theorem is missing a proof for the rules that are here. A new promise without
 rely on it**. Not stated here at all:
 
 - That comparing two types always ends. It does not: with a proof of something false as an argument, a term can evaluate in a circle
-  (`loop_accepted`, `loop_circle`). The kernel needs a limit.
+  (`loop_accepted`, `loop_circle`). `equalAt` has a limit on the depth.
+- That `equalAt` finds each equality of the rules. It does not, see `CompareExamples`. It then refuses a correct program.
+- How long `equalAt` takes. Without a memory for compared pairs, the time can double with each level of two different terms.
 - Anything about the Rust code, or about the rules that the next section lists.
 - That the native vectors, tables, lists and calls of the runtime behave like the definitions here. Tests have to compare them.
 - That an operation of the runtime gives a result of the type in its signature.
@@ -177,7 +187,7 @@ The step that compares the erased program with the source has to know both.
 
 ## Changing a rule
 
-1. Change `TypedEquality`, and `Run` if programs behave differently.
+1. Change `TypedEquality`, and `Run` if programs behave differently. Change `Compare` if the kernel shall find new equalities.
 2. Repair the proofs that fail. If one cannot be repaired, the rule or the claim is wrong.
 3. Add the attack that made the change necessary to `Attacks`.
 4. Update the plan, then the Rust kernel.
