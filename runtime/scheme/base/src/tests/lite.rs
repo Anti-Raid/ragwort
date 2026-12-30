@@ -2182,3 +2182,24 @@ fn values_compare_alike_with_and_without_the_runtime() {
     ]);
     assert_eq!(results, ["()", "(1 1 2 3 4 4 4 4)", "(wrong-type wrong-type wrong-type)"]);
 }
+
+/// The word of a number can be as far from a first key that is no number as a value is, and that value may be the same number. The last value of a
+/// table with a full array is at the end of the array.
+#[test]
+fn a_number_key_is_not_mistaken_for_a_value() {
+    let program = "
+        (define twin 2147483655)
+        (define (make n)
+          (let ((t (make-table)))
+            (table-set! t #t twin)
+            (let loop ((i 1)) (if (< i n) (begin (table-set! t (- i) (+ twin i)) (loop (+ i 1))) t))))
+        (define (try n)
+          (let* ((t (make n)) (k (+ twin (- n 1))) (last (if (= n 1) #t (- 1 n))) (found (table-ref t k)) (other (table-ref t k 'none)))
+            (table-set! t k 'new)
+            (list found other (table-ref t k) (table-ref t last) (table-length t))))
+        (let loop ((n 1) (wrong '()))
+          (if (> n 40) wrong
+              (let ((result (try n)))
+                (loop (+ n 1) (if (equal? result (list #nil 'none 'new (+ twin (- n 1)) (+ n 1))) wrong (cons (cons n result) wrong))))))";
+    assert_eq!(on_both(program), "()");
+}

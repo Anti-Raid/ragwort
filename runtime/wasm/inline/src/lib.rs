@@ -1137,8 +1137,10 @@ impl FastPaths {
         // two fixnums is the item. A key before the first gives a large unsigned distance.
         code.local_get(key).local_get(holder).i64_load(self.memarg(TABLE_ENTRIES.items_offset())).i64_sub().local_tee(wide);
         code.local_get(holder).i64_load(self.memarg(0)).i64_const(i64::from(LENGTH_SHIFT)).i64_shr_u().i64_ge_u().br_if(0);
+        // The distance from a first key that is no fixnum is odd. The item there is a value, which may be the same number as the key.
+        code.local_get(wide).i32_wrap_i64().i32_const(1).i32_and().br_if(0);
         code.local_get(holder).local_get(wide).i32_wrap_i64().i32_const(3).i32_shl().i32_add().local_tee(holder);
-        // The key itself is compared, so a first key that is no fixnum, or a deleted one, only makes this fail.
+        // The key itself is compared, since the keys can have gaps.
         code.i64_load(self.memarg(TABLE_ENTRIES.items_offset())).local_get(key).i64_ne().br_if(0);
         code.local_get(holder);
     }
