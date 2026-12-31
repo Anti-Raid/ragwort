@@ -30,6 +30,8 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Sums`, `SumsSound` | Terms with `+`, `-` and `*` that are the same after multiplying out are equal |
 | `SizedLists` | Lists with their length in the type |
 | `Append` | `append` with the lengths in its type |
+| `Checker` | A checker that runs, for the total part. It returns the proof of `Ok` with its answer |
+| `Sexpr`, `Script`, `ScriptExamples` | Proofs as text, see below |
 | `LocalState` | `set!` on local variables, translated to total code |
 | `CheckedConstructors` | Constructors that check each field, which untyped code may use |
 | `Safety` | What enters `Any` |
@@ -202,3 +204,44 @@ The step that compares the erased program with the source has to know both.
 2. Repair the proofs that fail. If one cannot be repaired, the rule or the claim is wrong.
 3. Add the attack that made the change necessary to `Attacks`.
 4. Update the plan, then the Rust kernel.
+
+## Proofs as text
+
+`examples/*.scm` are proofs as S-expressions, which each build checks. To check another file:
+
+    lake env lean --run CheckFile.lean my-proof.scm
+
+```scheme
+(total: (length [a Type #:erased] [xs (List a) #:smaller]) Int
+  (match [h xs]
+    [(Nil) 0]
+    [(Cons x rest) (+ 1 (length a rest (by h)))]))
+(theorem: (grid [rows Int] [cols Int]) (= (* (+ rows 1) cols) (+ (* rows cols) cols)) refl)
+(run (length Int (list Int 7 8 9)) 3)
+```
+
+| Form | Meaning |
+|---|---|
+| `(total: (f [x A] ...) B e)`, `(define: x A e)` | A total function, and a value |
+| `(theorem: (f [x A] ...) P e)`, `(theorem: f P e)` | A proof `e` of the statement `P` |
+| `(define-type T A)`, `(define-type (T [x A] ...) B)` | A type |
+| `[x A #:erased]`, `[x A #:once]` | Counts of a parameter |
+| `[x A #:smaller]` | This parameter gets smaller when the function calls itself. Each such call takes one more argument, the proof of that |
+| `(equal a b)`, `(not-equal a b)` | What the kernel finds equal |
+| `(run e v)` | Accepts `e`, runs it, and expects the literal `v` |
+| `(refused c)` | Expects that `c` is refused |
+| `(=> ([x A] ...) B)`, `(-> (A ...) B)`, `(forall ([x A] ...) P)` | Types of total functions and of programs, and statements |
+| `(Where [x A] test)`, `(= a b)`, `(= A a b)` | The values that pass a test, and the statement that two terms are equal |
+| `(=? a b)`, `<`, `+`, `-`, `*`, `int?`, `string?` | Tests and operations for `Int`, and tests for `Any` |
+| `(lambda ([x A]) e)`, `(let ([x e]) e)`, `(list A e ...)`, `(first p)`, `(second p)` | As usual |
+| `(if [h test] a b)`, `(match [h v] [(Nil) a] [(Cons x xs) b])` | `h` is the proof of what the test gave, or of what `v` is. Its name starts with `h`, and it can be left out |
+| `(the A e)`, `(as A e)` | `e` with its type written on it, and `e` as a value of a wider type |
+| `(as A e q)` | `e` as a value of a narrower type. `q` proves that it passes the test |
+| `(replace [x B] q e)` | `q` proves `a = b`, and `e` has the type `B` for `x = a`. The result has it for `x = b` |
+| `(by q)` | What follows from `q`: that a part is smaller, that a value of a `Where` type passes its test, or that a test `=?` and `=` say the same |
+| `refl`, `(absurd A q)` | The proof of `a = a`, and anything from a proof of `False` |
+
+- Nothing is inferred. Types of elements are written out, as in `(Cons Int 1 (Nil Int))`.
+- The only data types are `List` and `Pair`. Programs with effects, `set!`, boxes and mutable fields are not supported.
+- In messages, `v0` is the innermost variable, `v1` the next one, and so on.
+- The reader and the names are not trusted: the checker sees only the resulting term. What a statement says still depends on them, so read the statement and not only the word "accepted".

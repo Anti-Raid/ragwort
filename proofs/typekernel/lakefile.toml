@@ -1,5 +1,11 @@
 name = "typekernel"
 defaultTargets = ["Typekernel"]
 
+[[input_dir]]
+name = "examples"
+path = "examples"
+text = true
+
 [[lean_lib]]
 name = "Typekernel"
+needs = ["examples"]

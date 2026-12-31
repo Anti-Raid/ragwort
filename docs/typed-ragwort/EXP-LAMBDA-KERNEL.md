@@ -681,7 +681,9 @@ Equalities such as `x + y ≡ y + x` do not come from evaluation. The comparison
 1. **Hostile kernel programs.** Tests hand the kernel explicit programs that no elaborator would make, one for each row of section 11. Such tests need no help from the elaborator.
 2. **Damaged programs.** Take an accepted program, change one node, and check that the kernel refuses it, or that the program still runs without a type fault.
 3. **Planted bugs in the elaborator.** The script for this exists for today's checker. Now each planted bug must be stopped by the kernel, unless it only affects inference.
-4. **Comparison with Lean.** Export `total:` definitions and compare the verdicts. Two differences need care: equality of sums needs explicit proofs in Lean, and Lean accepts some things that this kernel refuses.
+4. **Proofs as text** (user, 2026-12-31). `proofs/typekernel` reads S-expressions, and `Checker.lean` checks them with a proof of `Ok` for each answer. The files in
+   `proofs/typekernel/examples` can later run on the Rust kernel too, and both must give the same verdicts. The Lean checker covers only the total part.
+   **Comparison with Lean.** Export `total:` definitions and compare the verdicts. Two differences need care: equality of sums needs explicit proofs in Lean, and Lean accepts some things that this kernel refuses.
 5. **Fast paths off.** Run all tests a second time with only the slow rules. The verdicts must match.
 6. **A written proof**, best checked by a machine. See below.
 

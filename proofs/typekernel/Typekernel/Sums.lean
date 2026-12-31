@@ -30,9 +30,9 @@ def Poly.scale (c : Int) (l : Poly) : Poly := ⟨c * l.const, l.parts.map fun p 
 def Poly.part (t : Term) : Poly := ⟨0, [(1, [t])]⟩
 def Poly.minus (l r : Poly) : Poly := l.add (r.scale (-1))
 
-/-- Whether this is more than one part on its own. For a single part, comparing the parts would be the same question again. -/
-def Poly.isSum (l : Poly) : Bool := match l.parts with
-  | [(1, [_])] => decide (l.const ≠ 0)
+/-- Whether this says more than `t` itself. If not, comparing the parts would be the same question again. -/
+def Poly.isMore (l : Poly) (t : Term) : Bool := match l.parts with
+  | [(1, [u])] => decide (l.const ≠ 0) || decide (u ≠ t)
   | _ => true
 
 /-- Adds `c` times the product `t`. The order of the factors does not matter. -/

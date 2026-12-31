@@ -141,6 +141,8 @@ abbrev longer : Term := consOf (base .int) (int 5) (var 0)
 #guard equalAt {} 40 calls (plus2 (call1 (var 2) (var 1)) (int 1)) (plus2 (int 1) (call1 (var 2) (wrapped (var 1)))) (base .int)
 #guard !equalAt {} 40 calls (plus2 (call1 (var 2) (var 1)) (int 1)) (plus2 (int 1) (call1 (var 2) (wrapped (var 3)))) (base .int)
 #guard !equalAt {} 40 calls (plus2 (call1 (var 2) (var 1)) (int 1)) (plus2 (int 2) (call1 (var 2) (wrapped (var 1)))) (base .int)
+#guard equalAt {} 40 calls (plus2 (int 0) (call1 (var 2) (var 1))) (call1 (var 2) (wrapped (var 1))) (base .int)
+#guard !equalAt {} 40 calls (plus2 (int 0) (call1 (var 2) (var 1))) (call1 (var 2) (wrapped (var 3))) (base .int)
 -- `f(x + 1) * (x + 1)` and `x * f(1 + x) + f(1 + x)`
 #guard equalAt {} 40 calls (times2 (call1 (var 1) (plus2 (var 0) (int 1))) (plus2 (var 0) (int 1)))
   (plus2 (times2 (var 0) (call1 (var 1) (plus2 (int 1) (var 0)))) (call1 (var 1) (plus2 (int 1) (var 0)))) (base .int)

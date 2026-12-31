@@ -178,7 +178,8 @@ def sameSum (same : Term → Term → Bool) (row : NumRow) (n : Nat) (Γ : Ctx) 
   let x := sumOf false row n Γ a
   let y := sumOf false row n Γ b
   let left := x.minus y
-  (x.isSum || y.isSum) && decide (left.const = 0) && cancelsBy same (merged left.parts)
+  -- `(+ 0 x)` has only the part `x`, but that is another question.
+  (x.isMore (bare (eval false n Γ a)) || y.isMore (bare (eval false n Γ b))) && decide (left.const = 0) && cancelsBy same (merged left.parts)
 
 /-! ## The first stage -/
 
