@@ -16,6 +16,8 @@ import Typekernel.NumberExamples
 import Typekernel.Live.Declared
 import Typekernel.Safety
 import Typekernel.SameTerms
+import Typekernel.SizedLists
+import Typekernel.Append
 import Typekernel.TypesSame
 import Typekernel.Total
 import Typekernel.Variants
@@ -60,7 +62,9 @@ def proven : List Name :=
    ``Core.toTyped_ok, ``Core.toStored_ok, ``Core.handlers_never_wrong,
    ``NumOp.eval_gives, ``NumOp.eval_total, ``NumOp.exact_small, ``NumOp.number_exact, ``NumOp.number_float, ``NumOp.fixed_exact,
    ``Num.add_assoc, ``Num.mul_comm, ``Num.mul_assoc, ``Num.mul_add, ``Num.div_mul, ``Core.addBig_accepted, ``Core.zero_stays_exact,
-   ``Core.LocalState.same_outcome, ``Core.LocalState.pure_accepted, ``Core.LocalState.imperative_accepted]
+   ``Core.LocalState.same_outcome, ``Core.LocalState.pure_accepted, ``Core.LocalState.imperative_accepted,
+   ``Core.Ok.inTypes, ``Core.dependent_ok, ``Core.three_sized, ``Core.first_accepted, ``Core.first_never_wrong,
+   ``poly_value, ``same_literal, ``Core.sameSum_counts, ``Core.Sized.lengths_ok, ``Core.Sized.append_accepted, ``Core.Sized.append_never_wrong]
 
 /-- Promises without a proof. Nothing may rely on them. -/
 def missing : List Name := []

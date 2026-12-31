@@ -202,7 +202,7 @@ theorem works {M : Module} (ready : Ready M) {j : Judg} (h : Ok M j) : Works j :
     intro _ s hg σ ρ _ _ P hP
     rw [show l.ty.subst σ = l.ty by cases l <;> rfl] at hP
     exact .value hg (v := .lit l) (fun _ => rfl) fun u _ _ => lit_real hP u
-  | sort | base | falsum | data | boxOf | nullable | such | passes | partType | partField | partRead | partNullable | partTrans | effect | resumption | eqType | refl | proof | tele => intro hp; cases hp
+  | sort | base | falsum | data | boxOf | nullable | such | passes | equalOfTest | testOfEqual | partType | partField | partRead | partNullable | partTrans | effect | resumption | eqType | refl | proof | tele => intro hp; cases hp
   | lam hT ht _ iht =>
     intro hp s hg σ ρ f r P hP
     obtain ⟨⟨b, k, hb, hk⟩, value, real⟩ := iht hp

@@ -198,6 +198,12 @@ inductive Ok : Judg → Prop where
   /-- A value of type `such A test` passes the test. -/
   | passes {Γ A w} {test : Term} : Ok (term .erased Γ w (such A test) .total Uses.none) →
       Ok (term .erased Γ (proof w) (eq (base .bool) (test.inst w) yes) .total Uses.none)
+  /-- If the test `(= a b)` gives `#t`, then `a` and `b` are equal. So a list that passed the test `(= (length xs) n)` has the length `n`. -/
+  | equalOfTest {Γ q a b} : Ok (term .erased Γ a (base .int) .total Uses.none) → Ok (term .erased Γ b (base .int) .total Uses.none) →
+      Ok (term .erased Γ q (eq (base .bool) (sameInt a b) yes) .total Uses.none) → Ok (term .erased Γ (proof q) (eq (base .int) a b) .total Uses.none)
+  /-- The other way round: if `a` and `b` are equal, then the test gives `#t`. -/
+  | testOfEqual {Γ q a b} : Ok (term .erased Γ a (base .int) .total Uses.none) → Ok (term .erased Γ b (base .int) .total Uses.none) →
+      Ok (term .erased Γ q (eq (base .int) a b) .total Uses.none) → Ok (term .erased Γ (proof q) (eq (base .bool) (sameInt a b) yes) .total Uses.none)
   /-- Equal terms can replace each other in a type. `B` has to be a type for each `x`, and not only for `a` and `b`. With this rule, a proof that `n` is `0` turns a `(Vec n Int)` into a `(Vec 0 Int)`. -/
   | cast {p Γ t q A a b s ε U} {B : Term} : Ok (term p Γ t (B.inst a) ε U) → Ok (term .erased Γ q (eq A a b) .total Uses.none) →
       Ok (term .erased Γ b A .total Uses.none) → Ok (term .erased (⟨.many, A, none, false, false⟩ :: Γ) B (sort s) .total Uses.none) → Ok (term p Γ (down (B.inst b) t q) (B.inst b) ε U)
@@ -398,6 +404,9 @@ inductive Ok : Judg → Prop where
   /-- All proofs of a statement are equal. -/
   | sameProofs {Γ p q P l} : Ok (term .erased Γ P (sort (.prop l)) .total Uses.none) → Ok (term .erased Γ p P .total Uses.none) →
       Ok (term .erased Γ q P .total Uses.none) → Ok (same Γ p q P)
+  /-- **Two sums are equal if they have the same parts**, in any order. So `(+ 1 n)` is `(+ n 1)`. -/
+  | sameSums {Γ A a b} : SumsAt A a b → Ok (term .erased Γ a A .total Uses.none) → Ok (term .erased Γ b A .total Uses.none) → sumsEqual a b = true →
+      Ok (same Γ a b A)
   /-- **The kernel compared two terms and found them equal.** `equalAt` is the function that it runs, and `n` is its limit. No other rule for equality is
   needed for a check: the others say which equalities hold. -/
   | compared {Γ a b A s n} : Ok (context Γ) → Ok (term .erased Γ A (sort s) .total Uses.none) → Ok (term .erased Γ a A .total Uses.none) →

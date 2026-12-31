@@ -155,7 +155,7 @@ Not a part: what is inside of an `Any`, since its type does not say how it was b
 - The kernel has one table of the types of arithmetic. **Its rows are proven right in Lean on 2026-12-31** (`Arithmetic.lean`), for integers, ratios, floats and complex numbers.
   They are the source for the table in Rust. `sin`, `exp` and the like stay trusted signatures.
 - An `Int` literal in code that runs has to fit into 63 bits. A larger one is a `BigInt`. The Lean rule does not check this yet.
-- Sums are kept in a sorted standard form (`2·n + m + 1`), and that form is part of type equality. So `n + 1` and `1 + n` are the same type index without a proof. This is a rule of the language and not a fast path, since it decides which programs are accepted.
+- Sums are kept in a sorted standard form (`2·m·n + m + 1`), and that form is part of type equality. So `n + 1` and `1 + n` are the same type index without a proof. This is a rule of the language and not a fast path, since it decides which programs are accepted.
 - Inequalities are never part of type equality. The elaborator finds the proof (which facts to add up, with which factors), and the kernel checks the sum.
 - The kernel does not compute with `Float`s in types. It would have to match the runtime bit for bit. The rules allow it, and Lean proves that it is right with a model that has one
   `NaN`. So **no total operation may tell two `NaN`s apart**, such as one that gives the bits of a `Float`: their bits differ between processors.
@@ -362,7 +362,8 @@ Everything here has mode `prog`.
 (proof) [1]     proof p ≡ proof q           kernel programs mark proofs, and all marked proofs are equal
 (prim) [1]      a primitive marked as computing, applied to values  ≡  its result, for example (int? 5) ≡ #t
                                              `eq?` on boxes compares their addresses
-(sum) [3]       sums over Nat and Int are equal if their standard forms are
+(sum) [3]       sums over Nat and Int are equal if their standard forms are              proven for Int and BigInt
+(= to ≡) [3]    q : (= (= a b) #t)  ⇒  (proof q) : (= a b)        and back             a, b : Int
 ```
 
 **Calls and `let`s are marked as total or not, and only total ones are evaluated.** An effect is therefore never dropped or repeated. Evaluation does go into the bodies of `prog` functions. An earlier version of this plan forbade that, but then one type could evaluate to two results that never meet. In Lean it is proven that this cannot happen now.
@@ -502,6 +503,7 @@ The kernel knows few things. Most of the language is defined with them, and the 
 | `(Table k v)` | A struct of functions that share a private box, `exact`. Untyped code can call them but cannot reach the box | `Containers` |
 | `case-lambda`, `case->` | A struct with one function for each number of arguments. The elaborator picks the field | `Functions` |
 | Optional arguments | A second clause that has the default | `Functions` |
+| A list with its length in the type | `{xs : (List a) | (= (length xs) n)}` | `SizedLists` |
 | `set!` on local variables in total code | New variables, and loops as total functions | `LocalState` |
 | Rest arguments | One parameter that takes a list | `Functions` |
 | `(values a b)`, `let-values` | A struct that is not AnySafe, and reading its fields | `Functions` |
@@ -657,7 +659,7 @@ Any of these can only turn a "yes" into a "no", so the proof still covers the re
 - `a` and `c`, if one of these cases lies between them, although it finds `a ≡ b` and `b ≡ c`. An annotation with `b` helps. No method can find all equalities and
   always end.
 
-Equalities such as `x + y ≡ y + x` do not come from evaluation. They need a proof, or the rule (sum) of stage 3.
+Equalities such as `x + y ≡ y + x` do not come from evaluation. The comparison finds them with the rule (sum).
 
 ### Rules for later fast paths
 
@@ -851,6 +853,26 @@ Done when: all tests of `runtime/typechk` pass with the kernel on, planted elabo
 
 **Stage 2: dependent functions.** `total:`, `=>`, modes, universes, structural recursion, evaluation in types, type functions, effects whose answer depends on the request, generics over containers and arguments that are generic themselves.
 Done when: the `Api` example works, ordinary code takes no slow step, and the comparison with Lean runs.
+
+**Sizes work before stage 3** (Lean, 2026-12-31, `SizedLists.lean`): `(Where [xs (List Int)] (= (length xs) n))` is `{x : A | test}`, which has a rule already. So a type can say how long
+a list is, and `first` can refuse the empty list without a check at run time. The length exists only in types.
+
+**The rule for sums is proven too** (user, 2026-12-31; `Sums.lean`, `Append.lean`). `append` takes a list of `m` and a list of `n` elements and gives one of `m + n`, for each
+type of the elements in `Type 0`. It needed three rules:
+- (sum): two terms of type `Int` are equal if their standard forms are. For `BigInt`, both must also be calculations with `+`, `-` or `*`, or literals in their simplest form.
+- From a proof that the test `(= a b)` gives `#t`, a proof that `a` and `b` are equal, for `Int`s.
+- The other way round.
+
+Notes for the Rust version:
+- The comparison evaluates each side of a `+` before it collects the parts. Otherwise `(length (Cons 5 xs))` would not be `(+ (length xs) 1)`.
+- First it looks for parts that are written in the same way, by sorting them. Each step costs fuel, and so do large factors. Lean compares each part with all others, which is too
+  slow for long sums.
+- Only the parts that are left are compared with the full comparison, each with each other in the worst case. This finds `(f (+ x 1))` and `(f (+ 1 x))`. Each pair must be asked once: asking
+  twice doubled the time with each level of nesting.
+- The rule is only about types. The compiler may not regroup sums with it, since `(m + n) - n` can overflow where `m` does not.
+- Products are multiplied out, also of unknown numbers: `(* m (+ n 1))` is `(+ (* m n) m)`. This can make a term much larger, so one multiplication may make at most 100 products in Lean
+  (`mostParts`). Above that, the product is one part. The limit decides which programs are accepted, so it has to be the same everywhere, and Rust must also charge fuel.
+- The same term can stand in several products, so equal terms get one name first (`represent`), and then the products are compared by name.
 
 **Stage 3: indexed types.** Indices, dependent `match`, `Nat`, sums in type equality, `Where`, unification.
 Done when: `vappend` works, and impossible arms can be left out.

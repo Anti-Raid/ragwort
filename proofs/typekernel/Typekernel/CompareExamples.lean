@@ -102,6 +102,62 @@ abbrev sumWith : Term :=
 #guard !equalAt containers 40 steps (call1 sumWith (consOf intToInt (var 0) (var 2))) (call2 (prim .add) (call1 (var 1) (wrapped (var 3))) (call1 sumWith (var 2))) (base .int)
 #guard !equalAt structs 40 steps (field 3 (pair intToInt (base .int) (var 0) (call1 (var 1) (var 0)))) (call1 (var 1) (wrapped (var 3))) (base .int)
 
+/-! ## Sums
+
+The order and the grouping of the parts do not matter. -/
+
+abbrev mn : Ctx := [param (base .int), param (base .int)]
+abbrev plus2 (a b : Term) : Term := call2 (prim .add) a b
+abbrev minus2 (a b : Term) : Term := call2 (prim (.arith .sub .fixed)) a b
+abbrev times2 (a b : Term) : Term := call2 (prim (.arith .mul .fixed)) a b
+
+#guard equalAt {} 40 mn (plus2 (var 0) (var 1)) (plus2 (var 1) (var 0)) (base .int)
+#guard equalAt {} 40 mn (plus2 (plus2 (int 1) (var 0)) (var 1)) (plus2 (int 1) (plus2 (var 0) (var 1))) (base .int)
+#guard equalAt {} 40 mn (minus2 (plus2 (var 0) (var 1)) (var 1)) (var 0) (base .int)
+#guard equalAt {} 40 mn (plus2 (var 0) (var 0)) (times2 (int 2) (var 0)) (base .int)
+#guard equalAt {} 40 mn (minus2 (times2 (int 3) (plus2 (var 0) (int 2))) (var 0)) (plus2 (int 6) (times2 (var 0) (int 2))) (base .int)
+-- Also inside of a call
+#guard equalAt {} 40 [param (base .int), param intToInt] (call1 (var 1) (plus2 (var 0) (int 1))) (call1 (var 1) (plus2 (int 1) (var 0))) (base .int)
+-- Products are multiplied out.
+#guard equalAt {} 40 mn (times2 (var 0) (plus2 (var 1) (int 1))) (plus2 (times2 (var 0) (var 1)) (var 0)) (base .int)
+#guard equalAt {} 40 mn (times2 (var 0) (var 1)) (times2 (var 1) (var 0)) (base .int)
+#guard equalAt {} 40 mn (times2 (plus2 (var 0) (var 1)) (plus2 (var 0) (var 1)))
+  (plus2 (times2 (var 0) (var 0)) (plus2 (times2 (times2 (int 2) (var 0)) (var 1)) (times2 (var 1) (var 1)))) (base .int)
+#guard equalAt {} 40 mn (times2 (plus2 (var 0) (var 1)) (minus2 (var 0) (var 1))) (minus2 (times2 (var 0) (var 0)) (times2 (var 1) (var 1))) (base .int)
+#guard !equalAt {} 40 mn (times2 (var 0) (plus2 (var 1) (int 1))) (plus2 (times2 (var 0) (var 1)) (var 1)) (base .int)
+#guard !equalAt {} 40 mn (times2 (var 0) (var 0)) (times2 (var 0) (var 1)) (base .int)
+#guard !equalAt {} 40 mn (times2 (var 0) (var 0)) (times2 (int 2) (var 0)) (base .int)
+#guard !equalAt {} 40 mn (plus2 (var 0) (var 1)) (plus2 (var 0) (var 0)) (base .int)
+
+/-! The parts are evaluated first, and those that are written differently are compared like any two terms. -/
+
+/-- `x`, `f`, a function `h` that takes a function, and `g` -/
+abbrev calls : Ctx := [param (base .int), param intToInt, param (pi .many intToInt (ret .total (base .int))), param intToInt]
+abbrev listAndNumber : Ctx := [param (listOf (base .int)), param (base .int)]
+abbrev longer : Term := consOf (base .int) (int 5) (var 0)
+
+#guard equalAt {} 40 calls (plus2 (call1 (var 1) (var 0)) (int 1)) (plus2 (int 1) (call1 (lam .many (base .int) (body .total (call1 (var 2) (var 0)))) (var 0))) (base .int)
+#guard equalAt {} 40 calls (plus2 (call1 (var 1) (plus2 (var 0) (int 1))) (int 1)) (plus2 (int 1) (call1 (var 1) (plus2 (int 1) (var 0)))) (base .int)
+#guard equalAt {} 40 calls (plus2 (call1 (var 2) (var 1)) (int 1)) (plus2 (int 1) (call1 (var 2) (wrapped (var 1)))) (base .int)
+#guard !equalAt {} 40 calls (plus2 (call1 (var 2) (var 1)) (int 1)) (plus2 (int 1) (call1 (var 2) (wrapped (var 3)))) (base .int)
+#guard !equalAt {} 40 calls (plus2 (call1 (var 2) (var 1)) (int 1)) (plus2 (int 2) (call1 (var 2) (wrapped (var 1)))) (base .int)
+-- `f(x + 1) * (x + 1)` and `x * f(1 + x) + f(1 + x)`
+#guard equalAt {} 40 calls (times2 (call1 (var 1) (plus2 (var 0) (int 1))) (plus2 (var 0) (int 1)))
+  (plus2 (times2 (var 0) (call1 (var 1) (plus2 (int 1) (var 0)))) (call1 (var 1) (plus2 (int 1) (var 0)))) (base .int)
+#guard equalAt {} 40 calls (times2 (call1 (var 2) (var 1)) (var 0)) (times2 (var 0) (call1 (var 2) (wrapped (var 1)))) (base .int)
+#guard !equalAt {} 40 calls (times2 (call1 (var 2) (var 1)) (var 0)) (times2 (var 0) (call1 (var 2) (wrapped (var 3)))) (base .int)
+#guard equalAt {} 40 [⟨.many, base .int, some (plus2 (var 0) (int 1)), false, false⟩, param (base .int)] (plus2 (var 0) (var 1)) (plus2 (int 1) (plus2 (var 1) (var 1))) (base .int)
+#guard equalAt containers 60 listAndNumber (lengthOf (base .int) longer) (plus2 (lengthOf (base .int) (var 0)) (int 1)) (base .int)
+#guard equalAt containers 60 listAndNumber (plus2 (var 1) (lengthOf (base .int) longer)) (plus2 (plus2 (var 1) (int 1)) (lengthOf (base .int) (var 0))) (base .int)
+#guard !equalAt containers 60 listAndNumber (lengthOf (base .int) longer) (lengthOf (base .int) (var 0)) (base .int)
+-- `BigInt`
+#guard equalAt {} 40 [param (base .bigInt), param (pi .many (base .bigInt) (ret .total (base .bigInt)))]
+  (call2 (prim (.arith .add .exact)) (call1 (var 1) (call2 (prim (.arith .add .exact)) (var 0) (var 0))) (var 0))
+  (call2 (prim (.arith .add .exact)) (var 0) (call1 (var 1) (call2 (prim (.arith .mul .exact)) (up (base .bigInt) (int 2)) (var 0)))) (base .bigInt)
+
+#guard !equalAt {} 40 mn (plus2 (var 0) (int 1)) (var 0) (base .int)
+#guard !equalAt {} 40 mn (minus2 (var 0) (var 1)) (minus2 (var 1) (var 0)) (base .int)
+
 /-! ## An `if` that chooses the function of a call
 
 The type that the elaborator writes on it says which types the arguments have. -/
@@ -123,8 +179,6 @@ abbrev choosing : Ctx := [param (base .bool), param intToInt, param useType, par
 #guard !equalAt {} 40 choosing (call1 (chosen (var 2) (var 3)) (var 1)) (call1 (chosen (var 2) (var 3)) (wrapped (var 1))) (base .int)
 -- The limit is too low.
 #guard !equalAt {} 5 [] (call1 sumTo (int 4)) (int 10) (base .int)
--- `x + y` and `y + x`: this needs a proof, and not evaluation.
-#guard !equalAt {} 40 [param (base .int), param (base .int)] (call2 (prim .add) (var 0) (var 1)) (call2 (prim .add) (var 1) (var 0)) (base .int)
 
 /-! ## In a proof -/
 

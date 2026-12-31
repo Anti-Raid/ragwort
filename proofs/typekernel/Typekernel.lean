@@ -17,6 +17,9 @@ import Typekernel.Examples
 import Typekernel.CheckedConstructors
 import Typekernel.NumberExamples
 import Typekernel.LocalState
+import Typekernel.InTypes
+import Typekernel.SizedLists
+import Typekernel.Append
 import Typekernel.Containers
 import Typekernel.Cleanup
 import Typekernel.Functions

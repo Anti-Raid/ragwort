@@ -49,6 +49,8 @@ theorem types_same {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : TypeSam
   | iteTotal _ _ _ _ _ _ _ _ _ _ _ ih | iteTruthy _ _ _ _ _ _ _ _ _ _ _ _ _ ih | iteProg _ _ _ _ _ _ _ _ _ _ ih => exact ih
   | refl h | proof _ h | absurd h | up _ _ h | the _ h | widen _ _ h | down _ _ _ h | conv _ _ h => exact sorted h
   | passes h => exact silent (.passes h) fun _ => .eq _ _
+  | equalOfTest ha hb h => exact silent (.equalOfTest ha hb h) fun _ => .eq _ _
+  | testOfEqual ha hb h => exact silent (.testOfEqual ha hb h) fun _ => .eq _ _
   | cast _ _ hb hB =>
     intro σ τ f
     obtain ⟨P, h1, h2, h3⟩ := sound hM hb rfl σ τ f.fits
@@ -69,7 +71,7 @@ theorem types_same {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : TypeSam
   | partNullable h => exact silent (.partNullable h) fun _ => .part _ _
   | asProg _ _ ih _ => exact ih
   | convSame _ h | sameConv _ h => exact equal h
-  | sameRuns _ _ _ ih | sameEta _ _ _ ih | sameCalls _ _ _ _ _ ih | sameFields _ _ _ _ _ _ _ ih | sameProofs _ _ _ _ ih => exact ih
+  | sameRuns _ _ _ ih | sameSums _ _ _ _ _ ih | sameEta _ _ _ ih | sameCalls _ _ _ _ _ ih | sameFields _ _ _ _ _ _ _ ih | sameProofs _ _ _ _ ih => exact ih
   | sameSymm _ ih | sameTrans _ _ ih _ => exact ih
   | sameInside ha _ iha iht =>
     intro σ τ f

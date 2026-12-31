@@ -1,4 +1,5 @@
 import Typekernel.TrackedSteps
+import Typekernel.SumsSound
 
 /-!
 # How the kernel compares: each answer is right
@@ -126,6 +127,60 @@ theorem right_args {as bs T B : Term} (h : compare M (n + 1) (.args Γ as bs T) 
     cases h2
     exact ⟨s1.gives (.all _ _) g1, s2.gives (.all _ _) g2, .none g1⟩
   · cases h
+
+omit ih k in
+/-- The parts of a sum have the type of the sum. -/
+theorem sumOf_tracked (hM : Facts M) {row : NumRow} (hrow : row = .fixed ∨ row = .exact) (n : Nat) (possible : Possible Γ) (k : KnownValues M Γ) :
+    ∀ {t : Term}, Tracked M (.term Γ t (base row.base)) → ∀ p ∈ (sumOf false row n Γ t).parts, ∀ u ∈ p.2, Tracked M (.term Γ u (base row.base)) := by
+  let Typed (l : List (Int × List Term)) : Prop := ∀ p ∈ l, ∀ u ∈ p.2, Tracked M (.term Γ u (base row.base))
+  have alone {t : Term} (h : Tracked M (.term Γ t (base row.base))) : Typed (Poly.part t).parts := by
+    intro p hp u hu; cases List.mem_singleton.mp hp; cases List.mem_singleton.mp hu; exact h
+  have both {l r : List (Int × List Term)} (hl : Typed l) (hr : Typed r) : Typed (l ++ r) := fun p hp => (List.mem_append.mp hp).elim (hl p) (hr p)
+  have times {l : List (Int × List Term)} (c : Int) (t : List Term) (ht : ∀ u ∈ t, Tracked M (.term Γ u (base row.base))) (hl : Typed l) : Typed (timesPart c t l) := by
+    intro p hp u hu
+    obtain ⟨q, hq, e⟩ := List.mem_map.mp hp
+    cases e
+    exact (List.mem_append.mp hu).elim (ht u) (hl q hq u)
+  have combined {op : NumOp} {l r : Poly} {whole : Term} (hl : Typed l.parts) (hr : Typed r.parts) (hw : Tracked M (.term Γ whole (base row.base))) :
+      Typed (l.combine op r whole).parts := by
+    unfold Poly.combine
+    split
+    · exact both hl hr
+    · exact both hl (times (-1) [] (fun _ h => by cases h) hr)
+    · split
+      · intro p hp
+        obtain ⟨c, hp⟩ := merged_mem (c := p.1) (t := p.2) hp
+        show ∀ u ∈ (c, p.2).2, _
+        refine both (both (times _ [] (fun _ h => by cases h) hr) (times _ [] (fun _ h => by cases h) hl)) (fun q hq => ?_) _ hp
+        obtain ⟨o, ho, hq⟩ := List.mem_flatMap.mp hq
+        exact times _ _ (hl o ho) hr q hq
+      · exact alone hw
+    · exact alone hw
+  induction n with
+  | zero => exact alone
+  | succ n ih =>
+    intro t h
+    have h := bare_tracked (eval_tracked hM possible k n h)
+    unfold sumOf
+    generalize bare (eval false n Γ t) = u at h
+    split
+    · split
+      · intro p hp; cases hp
+      · exact alone h
+    · rename_i op row' a b
+      dsimp only
+      split
+      · subst_vars
+        obtain ⟨T, S, B, hf, tele, hargs, _, _, _⟩ := h.app_inv
+        obtain ⟨_, s⟩ := hf.atom_inv (T := (Prim.arith op row').ty) rfl
+        have calls := (s.symm.calls' tele).symm
+        obtain ⟨A1, T1, rfl, ha, hargs⟩ := hargs.arg_inv
+        have ha := ha.conv calls.param.symm
+        obtain ⟨A2, T2, e, hb, _⟩ := hargs.arg_inv
+        have hb := hb.conv (CallsIn.param (e ▸ calls.inst ha.equal)).symm
+        exact combined (ih ha) (ih hb) h
+      · exact alone h
+    · exact alone h
 
 theorem right_heads (hM : Facts M) {a b T : Term} (h : compare M (n + 1) (.heads Γ a b) = some T) : Right M (.heads Γ a b) T := by
   intro A B ha hb
@@ -685,6 +740,8 @@ theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same
   have hb := hb.conv s
   have s := s.right
   generalize eval true n Γ A = A' at h ha hb s
+  have tidy {t A : Term} (h : Tracked M (.term Γ t A)) : EqualIn Γ (eval true n Γ t) (eval true n Γ t) A :=
+    (h.equal.equal (eval_equal true n Γ t)).equalLeft (eval_equal true n Γ t)
   have out (t : Term) : Equal Γ (bare (eval false n Γ t)) t := .symm (.trans (eval_equal false n Γ t) (bare_equal _))
   simp only [Bool.or_eq_true] at h
   rcases h with (h | h) | h
@@ -745,6 +802,20 @@ theorem right_same (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.same
               exact ⟨P, h1, h2, facts.extensional hC frozen hT h1 (good.left h3) (good.right h6) (parts σ τ f)⟩
             · cases h
           · cases h
+        · refine sums_equal (.inl rfl) (fun σ τ f => sameSum_counts (.inl rfl) f (fun t u ht hu same => ?_) h) ha.equal hb.equal
+          have parts {t : Term} := sumOf_tracked hM (.inl rfl) n possible k (t := t)
+          have typed {t : Term} (h : ∃ p ∈ (sumOf false .fixed n Γ a).parts ++ (sumOf false .fixed n Γ b).parts, t ∈ p.2) : Tracked M (.term Γ t _) :=
+            h.elim fun p h => (List.mem_append.mp h.1).elim (fun hp => parts ha p hp t h.2) fun hp => parts hb p hp t h.2
+          exact equal_values (.inl rfl) (trusted_same ih k same (typed ht) (typed hu) s) f
+        · simp only [Bool.and_eq_true] at h
+          have parts {t : Term} := sumOf_tracked hM (.inr rfl) n possible k (t := t)
+          have typed {t : Term} (h : ∃ p ∈ (sumOf false .exact n Γ a).parts ++ (sumOf false .exact n Γ b).parts, t ∈ p.2) : Tracked M (.term Γ t _) :=
+            h.elim fun p h => (List.mem_append.mp h.1).elim (fun hp => parts ha p hp t h.2) fun hp => parts hb p hp t h.2
+          have e : EqualIn Γ (eval true n Γ a) (eval true n Γ b) (base .bigInt) := by
+            refine sums_equal (.inr ⟨rfl, h.1.1, h.1.2⟩) (fun σ τ f x y hx hy => ?_) (tidy ha) (tidy hb)
+            refine sameSum_counts (.inr rfl) f (fun t u ht hu same => ?_) h.2 x y (hx.join ((eval_equal true n Γ a).symm.join f.fits.fills')) (hy.join ((eval_equal true n Γ b).symm.join f.fits.fills'))
+            exact equal_values (.inr rfl) (trusted_same ih k same (typed ht) (typed hu) s) f
+          exact (e.equalLeft (eval_equal true n Γ a).symm).equal (eval_equal true n Γ b).symm
         · cases h
 end
 

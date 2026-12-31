@@ -31,6 +31,9 @@ theorem Related.eqType {σ τ : Nat → Term} {A a b : Term} {l : Nat} (hA : Rel
   rw [same] at right
   exact ⟨_, .eq _ _ h1, right, fun _ _ _ _ h => flat_iff.mpr (flat_iff.mp h), .silent (.eq _ _ h1) right (.eq _ _) (.eq _ _)⟩
 
+theorem base_type (σ τ : Nat → Term) (b : Base) : Related σ τ (base b) (base b) (Term.sort (.type 0)) :=
+  SameType.related (s := .type 0) ⟨_, .base b, .base b, fun _ _ h => baseRel_alike (flat_iff.mp h), .base _ _⟩
+
 /-- A branch runs with a proof of what the test gave. -/
 theorem Fits.learn {Γ : Ctx} {σ τ : Nat → Term} (f : Fits Γ σ τ) {test : Term} {c : Bool} (h : Steps (test.subst σ) (lit (.bool c)))
     (h' : Steps (test.subst τ) (lit (.bool c))) :
@@ -541,6 +544,28 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     obtain ⟨Q, h3, _, h⟩ := ihq rfl σ τ f
     cases Means.unique ⟨_, h1⟩ h3
     exact ⟨P, ⟨_, h1⟩, ⟨_, h2⟩, extra _ _ _ _ h⟩
+  | equalOfTest _ _ _ iha ihb ihq =>
+    halves iha ihb ihq
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .eq _ _) ?_
+    intro _ σ τ f
+    obtain ⟨P, h1, h2, _⟩ := Related.eqType (l := 0) (base_type σ τ .int) (iha rfl σ τ f) (ihb rfl σ τ f)
+    replace h1 : Means _ P := ⟨_, h1⟩
+    replace h2 : Means _ P := ⟨_, h2⟩
+    obtain ⟨Q, hQ, e⟩ := Means.eq_inv h1
+    obtain ⟨R, hR, _, hq⟩ := ihq rfl σ σ f.left
+    exact ⟨P, h1, h2, e.mpr ((base_inv hQ).mpr (equal_of_test (test_inv hR hq) (iha rfl σ σ f.left).int (ihb rfl σ σ f.left).int))⟩
+  | testOfEqual _ _ _ iha ihb ihq =>
+    halves iha ihb ihq
+    refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .eq _ _) ?_
+    intro _ σ τ f
+    have test := sameInt_related (iha rfl σ τ f) (ihb rfl σ τ f)
+    obtain ⟨P, h1, h2, _⟩ := Related.eqType (b := yes) (l := 0) (base_type σ τ .bool) test ⟨_, Means.base .bool, Means.base .bool, flat_iff.mpr ⟨.bool true, rfl, .refl _, .refl _⟩⟩
+    replace h1 : Means _ P := ⟨_, h1⟩
+    replace h2 : Means _ P := ⟨_, h2⟩
+    obtain ⟨Q, hQ, e⟩ := Means.eq_inv h1
+    obtain ⟨R, hR, _, hq⟩ := ihq rfl σ σ f.left
+    obtain ⟨S, hS, e'⟩ := Means.eq_inv hR
+    exact ⟨P, h1, h2, e.mpr ((base_inv hQ).mpr (test_of_equal ((base_inv hS).mp (e'.mp hq))))⟩
   | @passes Γ A w test _ ih =>
     halves ih
     refine and_of (fun sem => fun _ => .silent rfl (fun σ τ f => sem rfl σ τ f.fits) fun _ => .eq _ _) ?_
@@ -898,6 +923,11 @@ theorem sound_tracked {M : Module} (hM : Facts M) {j : Judg} (h : Ok M j) : Sem 
     refine and_of (fun sem => trivial) ?_
     intro σ τ f
     exact (ihb rfl σ τ f).join (e.join f.fills).symm (.refl _)
+  | sameSums at_ _ _ e iha ihb =>
+    halves iha ihb
+    refine and_of (fun sem => trivial) ?_
+    intro σ τ f
+    exact sums_related at_ (sumsEqual_counts e) (iha rfl σ τ f) (ihb rfl τ τ f.right)
   | sameSymm _ ih =>
     halves ih
     refine and_of (fun sem => trivial) ?_

@@ -1,4 +1,4 @@
-import Typekernel.Terms
+import Typekernel.Sums
 import Typekernel.Machine
 
 /-!
@@ -158,6 +158,28 @@ def eval (deep : Bool) : Nat → Ctx → Term → Term
     | .node .down _ (.node .evidence x _) => if deep then eval deep n Γ x else t
     | t => t
 
+/-- Evaluates `t` as a sum of products of numbers of the kind `row`: first the whole term, and then each side of a `+`, `-` or `*`. -/
+def sumOf (deep : Bool) (row : NumRow) : Nat → Ctx → Term → Poly
+  | 0, _, t => .part t
+  | n + 1, Γ, t =>
+    match bare (eval deep n Γ t) with
+    | .atom (.lit l) =>
+      match l.int? with
+      | some k => ⟨k, []⟩
+      | none => .part (lit l)
+    | .node (.app .total) (.atom (.prim (.arith op row'))) (.node (.arg .many) a (.node (.arg .many) b (.atom .done))) =>
+      let whole := app (prim (.arith op row')) (arg .many a (arg .many b done))
+      if row' = row then (sumOf deep row n Γ a).combine op (sumOf deep row n Γ b) whole else .part whole
+    | t => .part t
+
+/-- Whether two sums have the same parts. If the parts are not written in the same way, `same` compares those that are left. -/
+def sameSum (same : Term → Term → Bool) (row : NumRow) (n : Nat) (Γ : Ctx) (a b : Term) : Bool :=
+  ((sumOf true row n Γ a).minus (sumOf true row n Γ b)).isZero ||
+  let x := sumOf false row n Γ a
+  let y := sumOf false row n Γ b
+  let left := x.minus y
+  (x.isSum || y.isSum) && decide (left.const = 0) && cancelsBy same (merged left.parts)
+
 /-! ## The first stage -/
 
 /-- A new variable. -/
@@ -275,6 +297,9 @@ def compare (M : Module) : Nat → Ask → Option Term
                     holds (.fields Γ a b ps.argCount T)
                 | _, _ => false
               | none => false
+            -- Sums with the same parts
+            | .atom (.base .int) => sameSum (fun t u => holds (.same Γ t u (base .int))) .fixed n Γ a b
+            | .atom (.base .bigInt) => simplest (eval true n Γ a) && simplest (eval true n Γ b) && sameSum (fun t u => holds (.same Γ t u (base .bigInt))) .exact n Γ a b
             | _ => false)
     | .calls Γ a b as T =>
       match T with

@@ -26,6 +26,10 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `Modules` | Definitions, and both results for whole modules |
 | `Untyped` | An untyped language, and that all its programs are accepted |
 | `NumberExamples` | Examples with numbers |
+| `InTypes` | What is accepted at run time is accepted in types |
+| `Sums`, `SumsSound` | Terms with `+`, `-` and `*` that are the same after multiplying out are equal |
+| `SizedLists` | Lists with their length in the type |
+| `Append` | `append` with the lengths in its type |
 | `LocalState` | `set!` on local variables, translated to total code |
 | `CheckedConstructors` | Constructors that check each field, which untyped code may use |
 | `Safety` | What enters `Any` |
@@ -98,6 +102,13 @@ The names below are in the namespace `Typekernel.Core`, except for those about e
 - **`set!` on local variables can be translated away**, so a total function may use it. For a small language with two `Int` variables, `if` and nested loops,
   the version with `set!` and the total one always end in the same way, also with the same overflow errors (`LocalState.same_outcome`). The rules accept
   the translation as total (`LocalState.pure_accepted`).
+- **A type can hold the length of a list**, as `{xs : (List Int) | (= (length xs) n)}` for any `n` (`sized_ok`, `three_sized`). `first` takes only lists that
+  are not empty, and has no check (`first_never_wrong`).
+- **Sums are equal if they have the same parts**, in any order (`sameSums`, `same_literal`): `1 + n` is `n + 1` for an unknown `n`. With that, `append` has the type
+  "a list of `m` elements and a list of `n` elements give a list of `m + n` elements", for each type of the elements (`Sized.append_accepted`, `Sized.append_never_wrong`). Products are multiplied out
+  (`value_times`), so `(* m (+ n 1))` is `(+ (* m n) m)`. Above a limit (`mostParts`) a product stays as it is.
+  The comparison evaluates the parts first, and compares parts that are written differently like any two terms, so `(length (Cons 5 xs))` is `(+ (length xs) 1)` (`sameSum_counts`).
+- **A test `(= a b)` for `Int`s and the equality of `a` and `b` can be exchanged** (`equalOfTest`, `testOfEqual`).
 - Untyped code may build values of a `struct:` with a constructor that checks each field (`checkedConstructor_ok`, `constructors_never_wrong`). A wrong
   field is an ordinary error. The fields can be basic types, other structs, `Any`, and each of these or `#nil`. A field with a function
   accepts any function, and each call checks the result (`toTyped_ok`, `toStored_ok`, `handlers_never_wrong`).
