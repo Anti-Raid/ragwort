@@ -294,7 +294,8 @@ fn type_status(error: ShapeError) -> i32 {
 /// past the last value stay absent. It spends a unit of work for each value.
 pub fn shaped_table(shape: u64, count: u32) -> u64 {
     with_slots::<SHAPE_KEYS>(count, |mc, values| {
-        let shape = Shape::of(Value::from_bits(shape)).ok_or(ERR_TYPE)?;
+        // Nothing checks the values, so typed code could not trust a table of its own types from here.
+        let shape = Shape::of(Value::from_bits(shape)).filter(|shape| !shape.is_checked(mc)).ok_or(ERR_TYPE)?;
         room(mc, values.len().saturating_mul(8) + SMALL)?;
         mc.spend_work(values.len() as u64).map_err(code)?;
         let values = values.iter().map(|&value| Some(Value::from_bits(value)));

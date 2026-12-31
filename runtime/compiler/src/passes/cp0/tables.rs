@@ -22,6 +22,15 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
         Some(shape)
     }
 
+    /// Makes the call that makes a table of the constant shape `parts[0]` from the other `parts`.
+    pub(super) fn make_shaped(&mut self, parts: Vec<Id<'d>>) -> Id<'d> {
+        let maker = match parts.first().map(|&shape| self.out[shape]) {
+            Some(Node::Quote(shape)) => Shape::of(shape).map(|shape| Intrinsic::maker_of(self.mc, shape)),
+            _ => None,
+        };
+        self.make(Prim::Intrinsic(maker.unwrap_or(Intrinsic::MakeShapedTable)), parts)
+    }
+
     /// Extracts `(shape, value_exprs)` from `(table-freeze! (make-shaped-table shape value ...))`.
     pub(super) fn frozen_literal(&self, expr: Id<'d>) -> Option<(Value<'gc>, Vec<Id<'d>>)> {
         let (true, args) = self.out.made_table(self.mc, expr)? else { return None };

@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "ragwort-typekernel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ragwort-common-num = { path = "../common/num" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "forbid"
+disallowed_methods = "forbid"
+disallowed_macros = "forbid"
+disallowed_types = "forbid"
+ref_as_ptr = "forbid"
+borrow_as_ptr = "forbid"
+fn_to_numeric_cast_any = "forbid"
+
+# Tests check deep terms, whose stack frames are several times larger without optimization.
+[profile.test]
+opt-level = 1

@@ -39,8 +39,7 @@ impl Checker<'_> {
                     result = Self::widest(result, ty);
                 }
                 // The quotient of two integers can be a ratio.
-                let is_integer = result == Types::prim(Prim::Int) || result == Types::prim(Prim::BigInt);
-                if is_integer {
+                if result == Types::prim(Prim::Int) {
                     Ok(Types::prim(Prim::Number))
                 } else {
                     Ok(result)
@@ -64,8 +63,7 @@ impl Checker<'_> {
             Operation::Inexact => {
                 let ty = self.number(name, args[0])?;
                 // A `Number` can be complex.
-                let is_integer = ty == Types::prim(Prim::Int) || ty == Types::prim(Prim::BigInt);
-                if is_integer {
+                if ty == Types::prim(Prim::Int) {
                     Ok(Types::prim(Prim::Float))
                 } else {
                     Ok(ty)
@@ -209,15 +207,12 @@ impl Checker<'_> {
     /// Returns the type of the result of arithmetic on two types of numbers. An exact 0 can take the place of a float, as in
     /// `(* 0 1.5)`, so a mix of exact and inexact numbers is only a `Number`.
     fn widest(first: TypeId, second: TypeId) -> TypeId {
-        let (int, big) = (Types::prim(Prim::Int), Types::prim(Prim::BigInt));
         if first == second || second == Types::NEVER {
             first
         } else if first == Types::NEVER {
             second
         } else if first == Types::ANY || second == Types::ANY {
             Types::ANY
-        } else if (first == int || first == big) && (second == int || second == big) {
-            big
         } else {
             Types::prim(Prim::Number)
         }

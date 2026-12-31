@@ -3451,6 +3451,10 @@ fn raising_in_a_loop_runs_in_constant_space() {
 
 #[path = "macros.rs"]
 mod macros;
+#[path = "typed_syntax.rs"]
+mod typed_syntax;
+#[path = "core_data.rs"]
+mod core_data;
 
 #[path = "modules.rs"]
 mod modules;

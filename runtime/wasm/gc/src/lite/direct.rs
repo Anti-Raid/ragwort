@@ -98,8 +98,8 @@ impl<'gc> Machine<'_, 'gc> {
                 vector.value(mc)
             }
             (Intrinsic::MakeBox, &[value]) => Value::object(mc, objects::Box::new(mc, value).ok()?),
-            (Intrinsic::MakeShapedTable, [kind, values @ ..]) => {
-                let shape = Shape::of(*kind).filter(|shape| shape.takes(mc, values.len()))?;
+            (Intrinsic::MakeShapedTable | Intrinsic::MakeCheckedTable, [kind, values @ ..]) => {
+                let shape = intrinsic.makes_table_of(mc, *kind, values.len())?;
                 Tables::new(mc).literal(shape, values.iter().map(|value| Some(*value))).ok()?.value(mc)
             }
             _ => return None,

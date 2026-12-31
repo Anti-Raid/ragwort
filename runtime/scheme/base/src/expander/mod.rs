@@ -50,6 +50,7 @@ use std::fmt;
 use ragwort_common_types::gc::OutOfMemory;
 
 pub use crate::expander::engine::{Binding, Engine};
+pub(crate) use crate::expander::engine::internal_name;
 pub use crate::expander::expand::{Call, Ex, Expand, Host};
 pub use crate::expander::forms::{CoreForm, Forms};
 

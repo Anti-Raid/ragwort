@@ -3,5 +3,19 @@
 version = 4
 
 [[package]]
+name = "ragwort-common-num"
+version = "0.1.0"
+
+[[package]]
 name = "ragwort-typechk"
 version = "0.1.0"
+dependencies = [
+ "ragwort-typekernel",
+]
+
+[[package]]
+name = "ragwort-typekernel"
+version = "0.1.0"
+dependencies = [
+ "ragwort-common-num",
+]

@@ -40,12 +40,12 @@ impl TablesArea {
                 }
                 fuel.made(mc, table.value(mc))
             }
-            Intrinsic::MakeShapedTable => {
+            Intrinsic::MakeShapedTable | Intrinsic::MakeCheckedTable => {
                 let count = operands.count();
                 if count == 0 {
                     return Err(Fault::Arity);
                 }
-                let shape = Shape::of(operands.get(0)).filter(|shape| !shape.is_enum(mc)).ok_or(Fault::WrongType)?;
+                let shape = Shape::of(operands.get(0)).filter(|shape| !shape.is_enum(mc) && Intrinsic::maker_of(mc, *shape) == op).ok_or(Fault::WrongType)?;
                 if shape.len(mc) != count - 1 {
                     return Err(Fault::Arity);
                 }
@@ -149,6 +149,20 @@ impl TablesArea {
 }
 
 impl Intrinsic {
+    /// Returns the intrinsic that makes tables of `shape`.
+    pub fn maker_of<'gc>(mc: &Mutation<'gc>, shape: Shape<'gc>) -> Intrinsic {
+        if shape.is_checked(mc) {
+            Intrinsic::MakeCheckedTable
+        } else {
+            Intrinsic::MakeShapedTable
+        }
+    }
+
+    /// Returns the shape `value` if this intrinsic makes a table of it from `count` values without a fault.
+    pub fn makes_table_of<'gc>(self, mc: &Mutation<'gc>, value: Value<'gc>, count: usize) -> Option<Shape<'gc>> {
+        Shape::of(value).filter(|shape| shape.takes(mc, count) && Self::maker_of(mc, *shape) == self)
+    }
+
     /// Sets `key` of `table` to `value` as `table-set!` does, with its charges, and returns where the value is.
     #[inline(always)]
     pub fn table_set<'gc>(mc: &Mutation<'gc>, fuel: &mut Fuel, table: Table<'gc>, key: Value<'gc>, value: Value<'gc>) -> Result<Place<'gc>, Fault> {
@@ -171,7 +185,7 @@ impl TablesArea {
             // The two reads that take a table and nothing else are short, and do not go through the handler of the other table operations.
             Intrinsic::TableLength => TablesArea::length(cx.mc, operands.get(0)),
             Intrinsic::IsTableFrozen => TablesArea::frozen(cx.mc, operands.get(0)),
-            Intrinsic::MakeTableOf | Intrinsic::MakeShapedTable | Intrinsic::TableRef | Intrinsic::TableSet | Intrinsic::TableHas | Intrinsic::TableFreeze => Self::table(op, cx.mc, operands, &mut *cx.fuel),
+            Intrinsic::MakeTableOf | Intrinsic::MakeShapedTable | Intrinsic::MakeCheckedTable | Intrinsic::TableRef | Intrinsic::TableSet | Intrinsic::TableHas | Intrinsic::TableFreeze => Self::table(op, cx.mc, operands, &mut *cx.fuel),
             _ => Self::run_table(op, cx.mc, operands, &mut *cx.fuel),
         }
     }

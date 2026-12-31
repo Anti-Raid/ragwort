@@ -24,7 +24,6 @@ pub enum Prim {
     Int,
     Float,
     Bool,
-    BigInt,
     Number,
     String,
     Char,
@@ -45,11 +44,10 @@ pub enum Prim {
 }
 
 impl Prim {
-    pub const ALL: [Prim; 21] = [
+    pub const ALL: [Prim; 20] = [
         Prim::Int,
         Prim::Float,
         Prim::Bool,
-        Prim::BigInt,
         Prim::Number,
         Prim::String,
         Prim::Char,
@@ -78,7 +76,6 @@ impl Prim {
             Self::Int => "Int",
             Self::Float => "Float",
             Self::Bool => "Bool",
-            Self::BigInt => "BigInt",
             Self::Number => "Number",
             Self::String => "String",
             Self::Char => "Char",
@@ -100,15 +97,13 @@ impl Prim {
     }
 
     pub const fn is_numeric(self) -> bool {
-        matches!(self, Self::Int | Self::Float | Self::BigInt | Self::Number)
+        matches!(self, Self::Int | Self::Float | Self::Number)
     }
 
     fn kinds(self) -> Kinds {
         match self {
-            Self::Int => Kinds::FIXNUM,
+            Self::Int => Kinds::INTEGER,
             Self::Float => Kinds::FLONUM,
-            // Arithmetic on large integers can give a small one, so a `BigInt` is an exact integer of any size.
-            Self::BigInt => Kinds::INTEGER,
             Self::Number => Kinds::NUMBER,
             Self::Bool => Kinds::BOOL,
             Self::String => Kinds::STRING,
@@ -138,8 +133,8 @@ pub struct Kinds(u32);
 
 impl Kinds {
     pub const EMPTY: Kinds = Kinds(0);
-    pub const FIXNUM: Kinds = Kinds(1);
-    pub const BIGNUM: Kinds = Kinds(1 << 1);
+    /// Exact integers of any size.
+    pub const INTEGER: Kinds = Kinds(1);
     pub const FLONUM: Kinds = Kinds(1 << 2);
     /// Ratios and complex numbers, which only `Number` holds.
     pub const OTHER_NUMBER: Kinds = Kinds(1 << 3);
@@ -162,8 +157,7 @@ impl Kinds {
     pub const ERROR: Kinds = Kinds(1 << 20);
     /// Kinds that no predicate of the checker tells apart.
     pub const OTHER: Kinds = Kinds(1 << 21);
-    pub const INTEGER: Kinds = Kinds(0b11);
-    pub const NUMBER: Kinds = Kinds(0b1111);
+    pub const NUMBER: Kinds = Kinds(0b1101);
     pub const ALL: Kinds = Kinds((1 << 22) - 1);
 
     pub fn without(self, other: Kinds) -> Kinds {
@@ -675,7 +669,6 @@ impl Types {
         }
         match (self.kind(sub).clone(), self.kind(sup).clone()) {
             (TyKind::Prim(sub), TyKind::Prim(Prim::Number)) => Ok(sub.is_numeric()),
-            (TyKind::Prim(Prim::Int), TyKind::Prim(Prim::BigInt)) => Ok(true),
             (TyKind::EnumVariant(sub, _), TyKind::Enum(sup)) => Ok(sub == sup),
             (TyKind::Enum(id) | TyKind::EnumVariant(id, _), TyKind::Prim(Prim::Symbol)) => Ok(self.enums[id.0 as usize].kind == EnumKind::Symbols),
             (TyKind::Prim(Prim::Null), TyKind::List(_)) => Ok(true),

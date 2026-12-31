@@ -214,4 +214,14 @@ theorem never_mixed_up (hM : Accepted M) (n : Nat) :
   | true => exact absurd (.compared empty_context intToInt_type (by types) (by types) h) (different hM)
 end
 
+/-! ### Programs with a test -/
+
+/-- `(lambda ([n Int]) (if (f k) 1 2))` for a program `f`, which is variable 0. The branches learn nothing. -/
+abbrev testing (f k : Term) : Term :=
+  let nothing := eq (base .bool) yes yes
+  lam .many (base .int) (body .prog (ite (node (.app .prog) (f.shift 1) (arg .many k done)) nothing (int 1) nothing (int 2)))
+
+#guard equalAt {} 20 [param intToIntProg] (testing (var 0) (int 3)) (testing (var 0) (call2 (prim .add) (int 1) (int 2))) intToIntProg
+#guard !equalAt {} 20 [param intToIntProg] (testing (var 0) (int 3)) (testing (var 0) (int 4)) intToIntProg
+
 end Typekernel.Core

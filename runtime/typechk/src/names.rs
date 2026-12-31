@@ -175,6 +175,7 @@ impl TypeNames {
                 TyKind::CaseFn(resolved)
             }
             TypeExprKind::Values(items) => TyKind::Values(self.all(types, items, scope)?),
+            TypeExprKind::Struct(_) => return Err(Self::problem(expr.span, "not supported here: a struct without a name".to_string())),
             TypeExprKind::Forall(..) => {
                 return Err(Self::problem(expr.span, "`forall` can only be the outermost part of the type of a definition".to_string()));
             }

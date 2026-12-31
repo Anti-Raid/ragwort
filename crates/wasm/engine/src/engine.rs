@@ -307,6 +307,7 @@ exports! {
     ResumeCoroutineError = "gch_resume_coroutine_error" (I64, I64) -> I32;
     RunClose = "gch_run_close" (I64, I64) -> I32;
     LoadModule = "gch_load_module" (I64, I64, I64, I64) -> I64;
+    ExpandModule = "gch_expand_module" (I64, I64, I64, I64) -> I64;
     TypeModule = "gch_type_module" (I64, I32, I32) -> I64;
     HotCode = "gch_hot_code" () -> I64;
     InstallCode = "gch_install_code" (I64) -> I32;

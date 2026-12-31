@@ -8,8 +8,9 @@ use std::ops::DerefMut;
 use std::rc::Rc;
 
 use ragwort_compiler::front::steps::{self, Step};
-use ragwort_compiler::front::{Core, Lambda, Prim, Var};
+use ragwort_compiler::front::{Core, Lambda, Note, Noted, Prim, Var};
 use ragwort_common_types::gc::Value;
+use ragwort_common_types::syntax::SyntaxSpan;
 use ragwort_common_core::syntax_case::SyntaxCase;
 use ragwort_compiler::front::Request;
 use ragwort_common_intrinsics::Intrinsic;
@@ -17,7 +18,7 @@ use ragwort_common_intrinsics::Intrinsic;
 use crate::expander::case::local;
 use crate::expander::engine::{Binding, Engine};
 use crate::expander::scope::Op;
-use crate::expander::tree::Stx;
+use crate::expander::tree::{Stx, View};
 use crate::expander::{ExpandError, ExpandErrorKind};
 
 /// The next step of expanding an expression. See [`steps`]. Each call produces a [`Core`] form. `H` is the front end's expander.
@@ -66,10 +67,61 @@ pub trait Expand<'a, 'gc: 'a>: Host<'a, 'gc> {
                 if self.mc.spend_work(EXPAND_WORK).is_err() {
                     return Err(self.placed(ragwort_common_types::Error::OutOfWork.into(), stx));
                 }
-                self.expand(stx).map_err(|error| self.placed(error, stx))
+                let first = self.expand(stx).map_err(|error| self.placed(error, stx))?;
+                if !self.has_notes() {
+                    return Ok(first);
+                }
+                let expanded = Call::Run(Box::new(move |_: &mut Self| Ok(first)));
+                Ok(Step::then(expanded, move |this: &mut Self, core| Ok(Step::Done(this.with_place(stx, core)))))
             }
             Call::Run(run) => run(self),
         }
+    }
+
+    /// Returns `core`, the expansion of `stx`, in a note with the place of `stx`. A procedure has its place already. An expression that a macro use expands to keeps its place if that
+    /// is inside the use. Else it is from the macro's definition, and gets the place of the use, which is where the program can be changed.
+    fn with_place(&self, stx: Stx, mut core: Core<'gc>) -> Core<'gc> {
+        let span = self.tree.span(stx);
+        match &mut core {
+            Core::Lambda(_) | Core::CaseLambda(_) | Core::OptionalLambda(_) => return core,
+            Core::Note(note) => {
+                if self.is_from_elsewhere(note.span, span) {
+                    note.span = span;
+                }
+                return core;
+            }
+            _ => {}
+        }
+        Core::Note(Box::new(Note { span, what: Noted::Place, value: core }))
+    }
+
+    /// Returns whether an expression with the span `own` is from the definition of the macro whose use has the span `used`, and not from the use.
+    fn is_from_elsewhere(&self, own: SyntaxSpan<'gc>, used: SyntaxSpan<'gc>) -> bool {
+        let inside = own.source() == used.source() && used.start() <= own.start() && own.end() <= used.end();
+        used.source().is_some() && !inside
+    }
+
+    /// Returns `made`, the expansion of the macro use `used`, with the place of `used` if it is from the macro's definition. For the forms of a module or a body, which are expanded
+    /// before [`Expand::step`] sees them.
+    fn at_use(&mut self, made: Stx, used: Stx) -> Result<Stx, ExpandError> {
+        let span = self.tree.span(used);
+        if !self.has_notes() || !self.is_from_elsewhere(self.tree.span(made), span) {
+            return Ok(made);
+        }
+        Ok(match self.tree.view(made)? {
+            View::List(items, tail) => self.tree.list(&items, tail, span)?,
+            View::Vector(items) => self.tree.vector(&items, span)?,
+            View::Datum(value) => self.tree.datum(value, span)?,
+            View::Id => {
+                let (Some(symbol), scopes) = (self.tree.symbol(made), self.tree.scopes_of(made)?) else { return Ok(made) };
+                self.tree.id(symbol, scopes, span)?
+            }
+        })
+    }
+
+    /// Returns `core`, the expansion of `stx`, in a note that says `what`.
+    fn noted(&self, stx: Stx, what: Noted<'gc>, core: Core<'gc>) -> Core<'gc> {
+        Core::Note(Box::new(Note { span: self.tree.span(stx), what, value: core }))
     }
 
     /// Returns a step that expands the expression `stx` and passes the core form to `then`.

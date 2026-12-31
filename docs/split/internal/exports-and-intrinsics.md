@@ -313,6 +313,7 @@ where `<name>` is its exact Scheme name (e.g., `gci_+`, `gci_string-append`, `gc
 | `gci_table?` | 1 |
 | `gci_table` | an even number |
 | `gci_make-typed-table` | 1 or more |
+| `gci_make-checked-table` | 1 or more |
 | `gci_table-ref` | 2 to 3 |
 | `gci_table-set!` | 3 |
 | `gci_table-has?` | 2 |

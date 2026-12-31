@@ -20,6 +20,15 @@ pub enum Loaded {
     Failed(Root),
 }
 
+/// What [`Host::expand`] did.
+#[derive(Debug)]
+pub enum Expanded {
+    /// The module as data: lists, as `docs/typed-ragwort/CORE-FORMS.md` describes them.
+    Data(Root),
+    /// The source did not read or expand. The value is an error object: see [`Host::load_problem`].
+    Failed(Root),
+}
+
 /// A module that compiled, and whose top-level forms have not run.
 #[derive(Debug)]
 pub struct Chunk {
@@ -302,8 +311,31 @@ impl Host<'_> {
         }
     }
 
-    /// Does the work of [`Host::load`], and leaves what it pushed on the stack.
-    fn load_above(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Loaded, Fault> {
+    /// Expands a module and returns its code as data, for a program that checks or shows code. Compiles and runs none of its forms, but the macros that it uses run. May
+    /// collect. The arguments, and how it fails, are those of [`Host::load`]. A module that it requires must have been loaded and run.
+    pub fn expand(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Expanded, Fault> {
+        self.check_depth()?;
+        let top = self.base.stack_top()?;
+        let expanded = self.expand_above(name, files, libraries, implicit);
+        let popped = self.base.pop_to(top);
+        let expanded = expanded?;
+        popped?;
+        Ok(expanded)
+    }
+
+    /// Does the work of [`Host::expand`], and leaves what it pushed on the stack.
+    fn expand_above(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Expanded, Fault> {
+        let (done, value) = self.compile_with(Export::ExpandModule, name, files, libraries, implicit)?;
+        let value = self.root_word(value)?;
+        if done {
+            Ok(Expanded::Data(value))
+        } else {
+            Ok(Expanded::Failed(value))
+        }
+    }
+
+    /// Calls `export` with a module's description. Returns whether it worked, and its result or its error, which the stack keeps alive. Leaves what it pushed on the stack.
+    fn compile_with(&mut self, export: Export, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<(bool, Word), Fault> {
         let name = self.push_string(name)?;
         let empty = self.base.push_args(&[Word::from_bits(VALUE_NULL)])?;
         let mut sources = empty;
@@ -322,10 +354,15 @@ impl Host<'_> {
         for (arg, slot) in args.iter_mut().zip([name, sources, libraries, modules]) {
             *arg = self.base.slot(slot)?.word().bits();
         }
-        let result = self.call_running(Export::LoadModule, &args)?;
+        let result = self.call_running(export, &args)?;
         let pair = self.base.view_cells::<objects::Pair>(result)?.ok_or(Fault::Malformed)?;
-        let rest = pair.tail().word();
-        if pair.head().word().bits() != VALUE_TRUE {
+        Ok((pair.head().word().bits() == VALUE_TRUE, pair.tail().word()))
+    }
+
+    /// Does the work of [`Host::load`], and leaves what it pushed on the stack.
+    fn load_above(&mut self, name: &str, files: &[(&str, &str)], libraries: Slot, implicit: &[&Root]) -> Result<Loaded, Fault> {
+        let (done, rest) = self.compile_with(Export::LoadModule, name, files, libraries, implicit)?;
+        if !done {
             return Ok(Loaded::Failed(self.root_word(rest)?));
         }
         // The list on the stack keeps the vector `#(module procedure warnings)` alive.

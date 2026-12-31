@@ -332,16 +332,16 @@ fn the_list_of_what_each_library_provides_matches_the_libraries() {
         let names = listed.join(" ");
         let text = format!("(require (only-in {library} {names}))");
         assert_eq!(bare(&mut arena, "listed", &text), Ok(Ok("#<void>".into())), "{library}");
-        if library == "scheme/effect" {
-            separate = listed;
+        if matches!(library, "scheme/effect" | "scheme/typed") {
+            separate.extend(listed);
         } else {
             all.extend(listed);
         }
     }
-    // No two libraries provide the same name. `scheme` passes on every one, except for those of `scheme/effect`.
+    // No two libraries provide the same name. `scheme` passes on every one, except for those of `scheme/effect` and `scheme/typed`.
     let names = all.join(" ");
     assert_eq!(bare(&mut arena, "everything", &format!("(require (only-in scheme {names}))")), Ok(Ok("#<void>".into())));
-    assert_eq!(separate, ["effect/cancel", "effect/copy", "handle", "make-effect", "perform"]);
+    assert_eq!(separate, ["effect/cancel", "effect/copy", "handle", "make-effect", "perform", "float?", "int?"]);
     for name in &separate {
         assert!(bare(&mut arena, "separate", &format!("(require (only-in scheme {name}))")).is_err(), "{name}");
     }

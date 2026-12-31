@@ -61,6 +61,7 @@ It says nothing about the Rust code of the kernel. It uses only Lean itself, and
 | `TwinLevels`, `CompareSound`, `CompareRight` | Its second stage, which looks at types, is right (`equalAt_right`) |
 | `CompareExamples` | What it finds, what it refuses, and which equal terms it does not find |
 | `SameTerms` | `f` is `(lambda (x) (f x))`, and `p` is `(Vec2 (Vec2-x p) (Vec2-y p))` |
+| `Export` | The proven examples as text, for the tests of the Rust kernel |
 | `Status` | Which theorems are proven. The build fails if this list is wrong |
 
 ## What is proven
@@ -204,6 +205,8 @@ The step that compares the erased program with the source has to know both.
 2. Repair the proofs that fail. If one cannot be repaired, the rule or the claim is wrong.
 3. Add the attack that made the change necessary to `Attacks`.
 4. Update the plan, then the Rust kernel.
+5. If an example in `Export` changed, the build says that `examples/programs.txt` is old. Write it again with
+   `lake env lean --run ExportPrograms.lean examples/programs.txt`, and run the tests of `runtime/typekernel`.
 
 ## Proofs as text
 

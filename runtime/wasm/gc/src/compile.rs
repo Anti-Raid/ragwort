@@ -18,14 +18,14 @@ use ragwort_wasm_layout::lite::{LiteBody, LiteSlots};
 
 use crate::coroutines::lite::Functions;
 use ragwort_compiler::{Compiler, RuntimeAccess, WasmCompiler};
-use ragwort_common_types::gc::{Gc, Mutation, Value};
+use ragwort_common_types::gc::{Charge, Gc, Mutation, Value};
 use ragwort_common_types::pair::{Pair, Pairs};
 use ragwort_common_types::string::{self, Str, Strings};
 use ragwort_common_types::symbol::Symbols;
 use ragwort_common_types::syntax::SyntaxSession;
 use ragwort_common_types::table::{Shape, Table};
 use ragwort_common_types::vector::{Vector, Vectors};
-use ragwort_scheme::{Error, Source, load_with};
+use ragwort_scheme::{Error, Located, Source, expand_with, load_with};
 use ragwort_compiler::wasm::ProgramValue;
 use ragwort_compiler::wasm::{CompilerOptions, Cp0Passes, Passes};
 
@@ -350,6 +350,66 @@ impl RuntimeAccess for Access {
     }
 }
 
+/// The arguments of [`load_module`] and [`expand_module`], copied out of the arena.
+struct Inputs<'gc> {
+    name: String,
+    /// Each file and its name.
+    files: Vec<(SyntaxSession, String)>,
+    libraries: Option<Table<'gc>>,
+    implicit: Vec<Gc<'gc, Module>>,
+    /// Charges the texts while they are in use.
+    _texts: Charge<'gc>,
+}
+
+impl<'gc> Inputs<'gc> {
+    fn read(mc: &Mutation<'gc>, [name, sources, libraries, implicit]: [u64; 4]) -> Result<Self, i32> {
+        let strings = Strings::new(mc);
+        let name = strings.string(Value::from_bits(name)).ok_or(ERR_TYPE)?;
+        let sources = source_files(mc, name, Value::from_bits(sources))?;
+        // The texts are copied out of the arena while the load reads them.
+        let mut texts = mc.charge();
+        let mut bytes = string::byte_len(&strings, name);
+        for (file, text) in &sources {
+            bytes = bytes.saturating_add(string::byte_len(&strings, *file)).saturating_add(string::byte_len(&strings, *text));
+        }
+        texts.grow(bytes).map_err(code)?;
+        let mut files = Vec::with_capacity(sources.len());
+        for (file, text) in &sources {
+            let file_name = string::to_string(&strings, *file);
+            let text = string::to_string(&strings, *text);
+            files.push((SyntaxSession::named(mc, &file_name, &text).map_err(code)?, file_name));
+        }
+        let implicit = implicit_modules(mc, Value::from_bits(implicit))?;
+        let libraries = Value::from_bits(libraries);
+        let libraries = if libraries == Value::FALSE {
+            None
+        } else {
+            Some(Table::of(libraries).ok_or(ERR_TYPE)?)
+        };
+        Ok(Self { name: string::to_string(&strings, name), files, libraries, implicit, _texts: texts })
+    }
+
+    fn sessions(&self) -> Vec<&SyntaxSession> {
+        self.files.iter().map(|(session, _)| session).collect()
+    }
+
+    /// Returns the description of the module. `sessions` are those of [`Inputs::sessions`].
+    fn source<'s>(&'s self, sessions: &'s [&'s SyntaxSession], options: CompilerOptions) -> Source<'s, 'gc> {
+        Source { name: &self.name, callable: hosts(), printer: None, files: sessions, implicit: &self.implicit, inline_own: options.inlines_own() }
+    }
+
+    /// Returns the `(#nil . error)` for `failed`, or fails with the status of a limit that stopped the load.
+    fn failed(&self, mc: &Mutation<'gc>, failed: &Located) -> Result<u64, i32> {
+        let status = load_error_status(&failed.error);
+        if status != ERR_INVALID_ARG {
+            return Err(status);
+        }
+        // A module-wide error, with no file of its own, is placed in the first file.
+        let (session, file_name) = &self.files[failed.file.unwrap_or(0).min(self.files.len() - 1)];
+        load_error(mc, &failed.error, file_name, session)
+    }
+}
+
 /// Resolves required library names from an optional Scheme [`Table`] mapping library name strings to [`Module`]s.
 struct TableResolver<'gc>(Option<Table<'gc>>);
 
@@ -441,56 +501,20 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         Err(status) => return report_u64(Err(status)),
     };
     let tier = Tier::wanted();
-    let [name, sources, libraries, implicit] = match crate::begin_run([name, sources, libraries, implicit]) {
+    let args = match crate::begin_run([name, sources, libraries, implicit]) {
         Ok(args) => args,
         Err(status) => return report_u64(Err(status)),
     };
     let compiled = released(|mc| {
-        let strings = Strings::new(mc);
-        let name_str = strings.string(Value::from_bits(name)).ok_or(ERR_TYPE)?;
-        let files = source_files(mc, name_str, Value::from_bits(sources))?;
-        // The texts are copied out of the arena while the load reads them.
-        let mut texts = mc.charge();
-        let mut bytes = string::byte_len(&strings, name_str);
-        for (file, text) in &files {
-            bytes = bytes.saturating_add(string::byte_len(&strings, *file)).saturating_add(string::byte_len(&strings, *text));
-        }
-        texts.grow(bytes).map_err(code)?;
-        let name_text = string::to_string(&strings, name_str);
-        let mut sessions = Vec::with_capacity(files.len());
-        for (file, text) in &files {
-            let file_name = string::to_string(&strings, *file);
-            let text = string::to_string(&strings, *text);
-            sessions.push((SyntaxSession::named(mc, &file_name, &text).map_err(code)?, file_name));
-        }
-        let implicit = implicit_modules(mc, Value::from_bits(implicit))?;
-        let libraries_val = Value::from_bits(libraries);
-        let libraries = if libraries_val == Value::FALSE {
-            None
-        } else {
-            Some(Table::of(libraries_val).ok_or(ERR_TYPE)?)
-        };
-        let symbols = Symbols::of_arena(mc).map_err(code)?;
-        let mut session_refs = Vec::with_capacity(sessions.len());
-        for (session, _) in &sessions {
-            session_refs.push(session);
-        }
-        let inline_own = options.inlines_own();
-        let src = Source { name: &name_text, callable: hosts(), printer: None, files: &session_refs, implicit: &implicit, inline_own };
-        let mut resolver = TableResolver(libraries);
+        let inputs = Inputs::read(mc, args)?;
+        let sessions = inputs.sessions();
+        let src = inputs.source(&sessions, options);
         let compiler = compiler_with(options, tier);
         let _release = ReleaseOpen { compiler: &compiler, mc };
-        let loaded = match load_with(mc, symbols, &src, &mut resolver, &compiler) {
+        let symbols = Symbols::of_arena(mc).map_err(code)?;
+        let loaded = match load_with(mc, symbols, &src, &mut TableResolver(inputs.libraries), &compiler) {
             Ok(loaded) => loaded,
-            Err(failed) => {
-                let status = load_error_status(&failed.error);
-                if status != ERR_INVALID_ARG {
-                    return Err(status);
-                }
-                // A module-wide error, with no file of its own, is placed in the first file.
-                let (session, file_name) = &sessions[failed.file.unwrap_or(0).min(sessions.len() - 1)];
-                return load_error(mc, &failed.error, file_name, session).map(Some);
-            }
+            Err(failed) => return inputs.failed(mc, &failed).map(Some),
         };
         push_frame(mc, &compiler, loaded)?;
         Ok(None)
@@ -508,6 +532,38 @@ pub fn load_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u6
         set_last_error(status);
     }
     report_u64(made)
+}
+
+/// Expands a module as [`load_module`] does with the same arguments, but compiles and runs none of its forms.
+///
+/// Returns `(#t . data)`, where `data` is the module as lists: see `docs/typed-ragwort/CORE-FORMS.md`. Returns `(#nil . error)` or fails as a load does.
+pub fn expand_module(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64 {
+    let options = match OPTIONS.with(OptionsRecord::options) {
+        Ok(options) => options,
+        Err(status) => return report_u64(Err(status)),
+    };
+    let tier = Tier::wanted();
+    let args = match crate::begin_run([name, sources, libraries, implicit]) {
+        Ok(args) => args,
+        Err(status) => return report_u64(Err(status)),
+    };
+    let expanded = released(|mc| {
+        let inputs = Inputs::read(mc, args)?;
+        let sessions = inputs.sessions();
+        let src = inputs.source(&sessions, options);
+        // It compiles the macros of the module.
+        let compiler = compiler_with(options, tier);
+        let _release = ReleaseOpen { compiler: &compiler, mc };
+        let symbols = Symbols::of_arena(mc).map_err(code)?;
+        match expand_with(mc, symbols, &src, &mut TableResolver(inputs.libraries), &compiler) {
+            Ok(data) => Ok(Pairs::new(mc).cons(Value::TRUE, data).map_err(code)?.value(mc).to_bits()),
+            Err(failed) => inputs.failed(mc, &failed),
+        }
+    });
+    if let Err(status) = expanded {
+        set_last_error(status);
+    }
+    report_u64(expanded)
 }
 
 /// Makes the module named `name` (a string) of the table types in the top `count` slots below `sp`, deepest first, and pops them. The module defines and provides each

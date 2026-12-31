@@ -8,7 +8,7 @@ use ragwort_typechk::sexpr::{SExpr, SExprKind};
 use ragwort_typechk::ty::{TyKind, Types};
 
 /// Libraries of `builtins.rgt` that are no part of ragwort's.
-const OTHER: [&str; 2] = ["typed", "repl"];
+const OTHER: [&str; 1] = ["repl"];
 
 /// The numbers of arguments that one clause of a procedure takes.
 struct Clause {

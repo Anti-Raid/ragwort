@@ -303,7 +303,9 @@ def place : Count → Place
 
 /-- Adds a definition with the count `π`, if the checker accepts it. -/
 def Scope.add (s : Scope) (name : String) (t : Term) (π : Count) : Result Scope := do
-  let _ ← s.typing (place π) t
+  let r ← s.typing (place π) t
+  for (e, i) in s.ctx.zipIdx do
+    if !e.count.allows (r.uses i) then throw "an erased definition is used at run time"
   s.define name π t
 
 /-- Whether the kernel finds two terms equal. Both have to be accepted. -/

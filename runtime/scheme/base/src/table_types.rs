@@ -83,7 +83,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
 
     /// Creates an identifier named `name` with the scopes and the span of `from`. A form that binds
     /// `from` uses it for a derived name that the form also binds, such as `point?` for `point`.
-    fn named_after(&mut self, from: Stx, name: &str) -> Result<Stx, ExpandError> {
+    pub(crate) fn named_after(&mut self, from: Stx, name: &str) -> Result<Stx, ExpandError> {
         let (symbol, scopes) = (self.symbol(name)?, self.engine.tree.scopes_of(from)?);
         Ok(self.engine.tree.id(symbol, scopes, self.engine.tree.span(from))?)
     }
@@ -149,7 +149,9 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         }
         let name = self.engine.tree.symbol(parts.name).expect("an identifier").value(mc);
         let planned = Planned::new(mc, name, &fields, parts.constructor).map_err(|error| self.module_error(error, form))?;
-        Ok((self.define_members(planned, &[parts.name], index)?, parts.meta))
+        let declared = self.define_members(planned, &[parts.name], index)?;
+        self.written.mutable_fields(parts.fields.iter().map(|&(_, mutable)| mutable));
+        Ok((declared, parts.meta))
     }
 
     /// Defines the bindings of `planned` in the top-level form `index`. `names` holds the name of each type as the form writes it.
@@ -159,6 +161,7 @@ impl<'a, 'gc> Expander<'a, 'gc> {
             let id = self.named_after(names[*number], name)?;
             slots.push(self.define_top(id, index)?);
         }
+        self.written.declared(&planned, &slots);
         Ok(planned.declare(&mut self.engine.module, slots))
     }
 

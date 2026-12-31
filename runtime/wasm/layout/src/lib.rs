@@ -1282,6 +1282,7 @@ pub fn facts() -> Vec<Fact> {
     // The search for a table key that is not constant.
     facts.add("table_hash.multiplier", TABLE_HASH_MULTIPLIER);
     facts.add("shape.typed", SHAPE_TYPED);
+    facts.add("shape.checked", SHAPE_CHECKED);
     facts.add("table_hash.symbol", TABLE_HASH_SYMBOL);
     facts.add("table_hash.string", TABLE_HASH_STRING);
     facts.add("table_index.entry", TABLE_INDEX_ENTRY);

@@ -258,20 +258,20 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             let shape = self.quote(shape);
             let mut shaped = vec![shape];
             shaped.extend(args.iter().skip(1).step_by(2));
-            return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
+            return self.make_shaped(shaped);
         }
         // Rule 8: Make the new table of `(table-freeze-keys! (make-shaped-table shape val ...) 'key ...)` with a shape that has the read-only keys.
         if rewrites
             && intrinsic == Intrinsic::TableFreezeKeys
             && let Some(shaped) = self.locked_literal(&args)
         {
-            return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
+            return self.make_shaped(shaped);
         }
         // Rule 9: Make the new table of `(table-seal! (make-shaped-table shape val ...))` with the shape of sealed tables, and of `table-strict!` too.
         if rewrites
             && let Some(shaped) = self.ruled_literal(intrinsic, &args)
         {
-            return self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), shaped);
+            return self.make_shaped(shaped);
         }
         self.make(prim, args)
     }

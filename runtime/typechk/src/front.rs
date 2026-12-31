@@ -118,7 +118,7 @@ impl<'a> Front<'a> {
                 let fields = Self::fields(fields.list("the fields `([name Type] ...)`")?)?;
                 let maker = self.add_global(&name, form.span)?;
                 let predicate = self.add_global(&format!("{name}?"), form.span)?;
-                self.module.types.push(TypeDecl::Struct { name, fields, maker, predicate, span: form.span });
+                self.module.types.push(TypeDecl::Struct { name, fields, maker, predicate, imported: false, span: form.span });
             }
             Some(("struct:", _)) => return Err(form.problem("expected `(struct: Name ([field Type] ...))`")),
             Some(("enum:", [name, variants @ ..])) => self.declare_enum(form, name, variants)?,
@@ -432,15 +432,15 @@ impl<'a> Front<'a> {
 
     fn quoted(&mut self, form: &SExpr) -> TermId {
         let literal = match &form.kind {
-            SExprKind::Int(_) => Literal::Int,
-            SExprKind::BigInt => Literal::BigInt,
-            SExprKind::Float => Literal::Float,
-            SExprKind::Number => Literal::Number,
+            SExprKind::Int(value) => Literal::Int(*value),
+            SExprKind::BigInt(digits) => Literal::BigInt(digits.clone()),
+            SExprKind::Float(value) => Literal::Float(*value),
+            SExprKind::Number(text) => Literal::Number(text.clone()),
             SExprKind::Bool(value) => Literal::Bool(*value),
-            SExprKind::Char => Literal::Char,
-            SExprKind::String => Literal::String,
+            SExprKind::Char(character) => Literal::Char(*character),
+            SExprKind::String(text) => Literal::String(text.clone()),
             SExprKind::Symbol(name) => Literal::Symbol(name.clone()),
-            SExprKind::Keyword(_) => Literal::Keyword,
+            SExprKind::Keyword(name) => Literal::Keyword(name.clone()),
             SExprKind::Nil => Literal::Nil,
             SExprKind::None => Literal::None,
             SExprKind::Vector => Literal::Vector,
@@ -522,6 +522,7 @@ impl<'a> Front<'a> {
     /// Makes `(let ((t value)) (if t t other))`. `other` is lowered already, so `t` cannot hide a name of it.
     fn value_or(&mut self, value: TermId, other: TermId, span: Span) -> TermId {
         let var = self.module.local("t");
+        self.module.vars[var.0 as usize].hidden = true;
         let test = self.module.add(Term::Local(var), span);
         let then = self.module.add(Term::Local(var), span);
         let body = self.if_term(test, then, other, span);
@@ -565,7 +566,7 @@ impl<'a> Front<'a> {
                 let mut result = self.term(last)?;
                 for test in tests.iter().rev() {
                     let test = self.term(test)?;
-                    let other = self.literal(Literal::Bool(false), span);
+                    let other = self.module.add(Term::WasFalse(test), span);
                     result = self.if_term(test, result, other, span);
                 }
                 return Ok(Some(result));

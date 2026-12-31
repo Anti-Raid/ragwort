@@ -1,4 +1,4 @@
-use ragwort_wasm_engine::layout::{INDEX_SHIFT, VALUE_TRUE};
+use ragwort_wasm_engine::layout::{INDEX_SHIFT, SHAPE_CHECKED, VALUE_TRUE};
 
 use crate::host::base::objects::{Box, TableRecord};
 use crate::host::base::{Export, GcRef, Kind, Word, records};
@@ -862,4 +862,65 @@ fn read_only_keys_of_a_shape_add_up() {
     let few = shape(&mut host, &names(2));
     assert_eq!(host.freeze_shape_keys(&few, &[1, 2]).err(), Some(Fault::OutOfRange));
     assert_eq!(host.base().stack_top(), top);
+}
+
+/// Marks `kind` as a type of typed code. Only typed code will be able to make such a type, so this writes the bit into its shape.
+fn mark_checked(host: &mut Host<'_>, kind: &Shape) {
+    let top = host.base().stack_top().expect("a stack");
+    let slot = host.push_table_type(kind).expect("room");
+    let word = host.base().slot(slot).expect("a slot").word().bits();
+    let heap = host.base().addresses().heap_base;
+    let address = heap + u32::try_from(word >> INDEX_SHIFT).expect("a word index") * 8;
+    let header = host.base().view().expect("memory").word(u64::from(address)).expect("a header");
+    // `props` is at bit 17 of the header.
+    let header = header | u64::from(SHAPE_CHECKED) << 17;
+    host.base_mut().write(address, &header.to_le_bytes()).expect("memory");
+    host.base_mut().pop_to(top).expect("the slots");
+}
+
+/// Typed code relies on what the fields of its types hold, so no other code can make a table of such a type. It can still read, copy and test one.
+#[test]
+fn only_typed_code_makes_tables_of_its_types() {
+    refuse_a_type_of_typed_code(CompilerOptions::DEFAULT);
+    refuse_a_type_of_typed_code(CompilerOptions { tier: crate::host::Tier::Bytecode, ..CompilerOptions::DEFAULT });
+}
+
+fn refuse_a_type_of_typed_code(options: CompilerOptions) {
+    let mut loader = Loader::scheme(32 << 20);
+    loader.options = options;
+    let (event, kind) = {
+        let mut host = loader.runtime.host().expect("memory");
+        let made = host.new_table_type("event", &["id", "name"], &[1], None).expect("a type");
+        let one = host.push_integer(1).expect("room");
+        let event = host.push_shaped_table(&made, &[one, one]).expect("room");
+        mark_checked(&mut host, &made);
+        let pushed = host.push_table_type(&made).expect("room");
+        let kind = host.table_type(pushed).expect("sound memory").expect("a type");
+        let locked = host.freeze_shape_keys(&kind, &[1]).expect("a shape");
+        for shape in [&kind, &locked] {
+            assert_eq!(host.push_shaped_table(shape, &[one, one]), Err(Fault::WrongType));
+        }
+        // The export refuses it too, for a host that does not look at the mark.
+        host.base_mut().push_slot(one).expect("room");
+        host.base_mut().push_slot(one).expect("room");
+        let word = host.base().slot(pushed).expect("a slot").word().bits();
+        assert_eq!(host.base_mut().call_push(Export::ShapedTable, &[word, 2]), Err(Fault::WrongType));
+        (host.root_slot(event).expect("room"), kind)
+    };
+    add_types(&mut loader, &[&kind], Constructors::Provide);
+    let module = loader.add(
+        "forge",
+        "(require scheme bot/events)
+         (provide tries uses)
+         (define-syntax try (syntax-rules () [(_ e) (guard (x [#t (error-object-kind x)]) e)]))
+         (define (tries kind real)
+           (list (try (make-typed-table kind 1 2)) (try (apply make-typed-table kind '(1 2))) (try (rg/intr make-typed-table kind 1 2)) (try (rg/intr/apply make-typed-table kind '(1 2)))
+             (try (event 1 2)) (try (apply event '(1 2))) (try (table-ref (event 1 2) 'id)) (try (table-freeze! (event 1 2))) (try (rg/intr make-typed-table event-type 1 2))
+             (try (struct-copy event real (id 2)))))
+         (define (uses kind real) (list (table-of-type? real kind) (event? (table-copy real)) (event? (table 'id 1 'name 2)) real.id (match real [(event id name) (+ id name)])))",
+    );
+    let tried = call_with(&mut loader, &module, "tries", &[&kind.root, &event]);
+    assert_eq!(printed(&mut loader, &tried), format!("({})", ["wrong-type"; 10].join(" ")));
+    let used = call_with(&mut loader, &module, "uses", &[&kind.root, &event]);
+    assert_eq!(printed(&mut loader, &used), "(#t #t #f 1 2)");
 }

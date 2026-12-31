@@ -107,7 +107,7 @@ Instead of calling `gc_cons`, `gc_make_box`, `gch_vector`, `gch_make_external`, 
 - `Box`
 - `External`
 - Mutable `Vector` with up to `MAX_INLINE_ITEMS` (**16**) items
-- Shaped `TableRecord` with up to `MAX_INLINE_ITEMS` (**16**) items
+- Shaped `TableRecord` with up to `MAX_INLINE_ITEMS` (**16**) items, unless `shape.props` has the bit `shape.checked`
 
 ### Preconditions
 

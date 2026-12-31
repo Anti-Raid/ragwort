@@ -239,7 +239,7 @@ impl<'m> Checker<'m> {
                     self.at = *span;
                     self.check_export(global, *span)?;
                 }
-                Item::Define { .. } | Item::Host { .. } | Item::Missing { .. } => {}
+                Item::Define { .. } | Item::Host { .. } | Item::Import { .. } | Item::Missing { .. } => {}
             }
         }
         Ok(())
@@ -289,7 +289,7 @@ impl<'m> Checker<'m> {
         let (mut structs, mut enums) = (0, 0);
         for decl in &module.types {
             match decl {
-                TypeDecl::Struct { name, fields, maker, predicate, span } => {
+                TypeDecl::Struct { name, fields, maker, predicate, span, .. } => {
                     self.at = *span;
                     let ty = self.types.intern(TyKind::Struct(StructId(structs as u32)))?;
                     let fields = self.fields(name, fields)?;
@@ -406,6 +406,7 @@ impl<'m> Checker<'m> {
                 };
                 self.globals[global.0 as usize].ty = GlobalType::Known(Scheme::mono(ty));
             }
+            Item::Import { span, .. } => self.problem(*span, "not supported here: a variable of another typed module"),
             Item::Host { global, arity, .. } => {
                 let signature = match arity {
                     Some(count) => Signature::plain(vec![Types::ANY; *count], Types::ANY),
@@ -808,6 +809,7 @@ impl<'m> Checker<'m> {
     fn constant(&self, term: TermId) -> Option<bool> {
         match self.module.term(term) {
             Term::Literal(literal) => Some(!literal.is_false()),
+            Term::WasFalse(_) => Some(false),
             _ => None,
         }
     }
@@ -914,6 +916,13 @@ impl<'m> Checker<'m> {
         let ty = match module.term(term) {
             Term::Literal(literal) => self.literal(literal)?,
             Term::Quoted(items, tail) => self.quoted(items, *tail)?,
+            Term::WasFalse(test) => {
+                // Its problems were reported where it is tested.
+                let known = self.problems.len();
+                let ty = self.infer(*test)?;
+                self.problems.truncate(known);
+                ty
+            }
             Term::Local(var) => self.local(*var, span)?,
             Term::Global(global) => {
                 let name = &module.globals[global.0 as usize].name;
@@ -1076,15 +1085,14 @@ impl<'m> Checker<'m> {
 
     pub(crate) fn literal(&mut self, literal: &Literal) -> Step<TypeId> {
         let prim = match literal {
-            Literal::Int => Prim::Int,
-            Literal::BigInt => Prim::BigInt,
-            Literal::Float => Prim::Float,
-            Literal::Number => Prim::Number,
+            Literal::Int(_) | Literal::BigInt(_) => Prim::Int,
+            Literal::Float(_) => Prim::Float,
+            Literal::Number(_) => Prim::Number,
             Literal::Bool(_) => Prim::Bool,
-            Literal::Char => Prim::Char,
-            Literal::String => Prim::String,
+            Literal::Char(_) => Prim::Char,
+            Literal::String(_) => Prim::String,
             Literal::Symbol(_) => Prim::Symbol,
-            Literal::Keyword => Prim::Keyword,
+            Literal::Keyword(_) => Prim::Keyword,
             Literal::Nil => Prim::Nil,
             Literal::None => Prim::None,
             Literal::Null => Prim::Null,

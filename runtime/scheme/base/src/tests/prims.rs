@@ -41,3 +41,36 @@ fn rg_intr_apply_spreads_only_rest_list_requests() {
     assert_eq!(eval("(rg/intr collect apply values '(1 2))"), "(1 2)");
     assert_eq!(eval("(let ((co (make-coroutine (lambda xs (co/yield xs))))) (rg/intr/apply co/resume co 1 '(2)))"), "(1 2)");
 }
+
+/// Nothing checks the values of `make-checked-table`, so only the compiler may write a call of it.
+#[test]
+fn no_source_can_name_a_compiler_only_intrinsic() {
+    for intrinsic in ragwort_common_intrinsics::Intrinsic::ALL {
+        if !intrinsic.is_compiler_only() {
+            continue;
+        }
+        let name = intrinsic.name();
+        assert_eq!(error(&format!("(rg/intr {name} 1 2)")), (ExpandErrorKind::UnknownIntrinsic, name));
+        assert_eq!(error(&format!("(rg/intr/apply {name} '(1 2))")), (ExpandErrorKind::UnknownIntrinsic, name));
+    }
+    assert!(ragwort_common_intrinsics::Intrinsic::MakeCheckedTable.is_compiler_only());
+}
+
+/// Typed code raises an error where an `Int` needs more than 63 bits. It needs no operation of its own for that: `fixnum?` tells whether the result still is one.
+#[test]
+fn an_overflow_is_an_error_where_the_result_is_tested() {
+    let text = "(define-syntax int (syntax-rules () [(_ op a b) (let ((x a) (y b)) (let ((r (op x y))) (if (rg/intr fixnum? r) r (rg/intr out-of-range 'op x y))))]))
+        (define max 4611686018427387903) (define min (- -1 max))
+        (define-syntax try (syntax-rules () [(_ e) (guard (x [#t (list (error-object-kind x) (error-object-irritants x))]) e)]))
+        (define (add a b) (int + a b)) (define (sub a b) (int - a b)) (define (mul a b) (int * a b)) (define (div a b) (int quotient a b))
+        (list (try (add max 1)) (add max min) (add (sub max 1) 1) (try (sub min 1)) (sub 0 max) (try (sub 0 min)) (try (mul min -1)) (mul 2305843009213693952 -2)
+          (try (mul max max)) (try (div min -1)) (div min 1))";
+    let (max, min) = ("4611686018427387903", "-4611686018427387904");
+    assert_eq!(
+        lite::on_both(text),
+        format!(
+            "((out-of-range ({max} 1)) -1 {max} (out-of-range ({min} 1)) -{max} (out-of-range (0 {min})) (out-of-range ({min} -1)) {min} \
+             (out-of-range ({max} {max})) (out-of-range ({min} -1)) {min})"
+        )
+    );
+}

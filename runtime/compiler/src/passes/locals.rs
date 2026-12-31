@@ -42,7 +42,7 @@ enum Allocation<'gc> {
     Table(Shape<'gc>, bool),
 }
 
-impl Allocation<'_> {
+impl<'gc> Allocation<'gc> {
     /// Returns the number of arguments of the allocating call that come before the field values: the shape.
     fn skipped(self) -> usize {
         match self {
@@ -52,10 +52,10 @@ impl Allocation<'_> {
     }
 
     /// Returns the intrinsic that makes the allocation from its arguments.
-    fn maker(self) -> Intrinsic {
+    fn maker(self, mc: &Mutation<'gc>) -> Intrinsic {
         match self {
             Allocation::Box => Intrinsic::MakeBox,
-            Allocation::Table(..) => Intrinsic::MakeShapedTable,
+            Allocation::Table(shape, _) => Intrinsic::maker_of(mc, shape),
         }
     }
 }
@@ -125,7 +125,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
                 },
                 _ => continue,
             };
-            found_made.replace_by_fields(self, var, escape, &mut assigned, supply);
+            found_made.replace_by_fields(mc, self, var, escape, &mut assigned, supply);
         }
     }
 
@@ -248,7 +248,7 @@ impl<'id, 'gc> Made<'id, 'gc> {
     /// from the fields there.
     ///
     /// The variable of a field that is set is added to `assigned`, so an object replaced later does not copy a read of it.
-    fn replace_by_fields(&self, tree: &mut L2<'id, 'gc>, var: Var, escape: Option<Id<'id>>, assigned: &mut HashSet<Var>, supply: &mut Supply) {
+    fn replace_by_fields(&self, mc: &Mutation<'gc>, tree: &mut L2<'id, 'gc>, var: Var, escape: Option<Id<'id>>, assigned: &mut HashSet<Var>, supply: &mut Supply) {
         let Node::Let(binds, body) = tree[self.binder] else { unreachable!("an allocation's variable is bound by a let") };
         let mut binds = tree[binds].to_vec();
         let at = binds.iter().position(|bind| matches!(bind, Bind::Val(bound, _) if *bound == var)).expect("the let binds the variable");
@@ -295,7 +295,7 @@ impl<'id, 'gc> Made<'id, 'gc> {
         if let Some(escape) = escape {
             let parts: Vec<Id<'id>> = skipped.into_iter().chain(fields.iter().map(|&field| tree.add(field))).collect();
             let parts = tree.list(parts);
-            let made = Node::Intrinsic(Prim::Intrinsic(self.kind.maker()), parts);
+            let made = Node::Intrinsic(Prim::Intrinsic(self.kind.maker(mc)), parts);
             if let Allocation::Table(_, true) = self.kind {
                 let made = tree.add(made);
                 let frozen = tree.list([made]);

@@ -3,7 +3,6 @@
 
 use crate::front::ir::language;
 use ragwort_common_types::gc::{Mutation, Value};
-use ragwort_common_types::table::Shape;
 use ragwort_common_intrinsics::Intrinsic;
 
 use crate::passes::{Prim, SlotOp, Var};
@@ -144,7 +143,7 @@ impl<'id, 'gc> L2<'id, 'gc> {
         self[clause.params].iter().copied().chain(clause.rest)
     }
 
-    /// Returns whether `id` makes a new table from a shape, and the arguments that make it: `(make-shaped-table shape value ...)` with a
+    /// Returns whether `id` makes a new table from a shape, and the arguments that make it: `(make-shaped-table shape value ...)`, or `make-checked-table`, with a
     /// constant shape and one value for each of its keys. The first argument is the shape. The table can also be frozen at once, as
     /// `(table-freeze! (make-shaped-table ...))`; the flag says so. Making such a table cannot fault, and freezing a table that nothing
     /// else holds changes nothing that a program can see.
@@ -156,12 +155,10 @@ impl<'id, 'gc> L2<'id, 'gc> {
             },
             _ => (false, id),
         };
-        let Node::Intrinsic(Prim::Intrinsic(Intrinsic::MakeShapedTable), args) = self[made] else { return None };
+        let Node::Intrinsic(Prim::Intrinsic(maker), args) = self[made] else { return None };
         let (&shape, values) = self[args].split_first()?;
         let Node::Quote(shape) = self[shape] else { return None };
-        if !Shape::of(shape)?.takes(mc, values.len()) {
-            return None;
-        }
+        maker.makes_table_of(mc, shape, values.len())?;
         Some((frozen, args))
     }
 

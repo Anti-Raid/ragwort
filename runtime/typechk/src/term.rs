@@ -44,6 +44,8 @@ pub enum TypeExprKind {
     Values(Vec<TypeExpr>),
     Forall(Vec<String>, Box<TypeExpr>),
     Apply(String, Vec<TypeExpr>),
+    /// The struct at this position in [`Module::types`]. A front end that resolves names itself writes this in place of a name.
+    Struct(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,17 +58,18 @@ pub struct SignatureExpr {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Literal {
-    /// A fixnum.
-    Int,
-    BigInt,
-    Float,
-    /// A ratio or a complex number.
-    Number,
+    /// An integer of at most 63 bits.
+    Int(i64),
+    /// A larger integer: its decimal digits, in their shortest form.
+    BigInt(String),
+    Float(f64),
+    /// A ratio or a complex number, as it is written.
+    Number(String),
     Bool(bool),
-    Char,
-    String,
+    Char(char),
+    String(String),
     Symbol(String),
-    Keyword,
+    Keyword(String),
     Nil,
     None,
     Null,
@@ -156,6 +159,8 @@ pub enum Term {
     Global(GlobalId),
     Builtin(BuiltinId),
     If { test: TermId, then: TermId, other: TermId },
+    /// The value of the test of an `if`, as its second branch. `(and a b)` is `(if a b <the value of a>)`, since it can be `#f`, `#nil` or `#none`.
+    WasFalse(TermId),
     /// At least one term. The last one gives the value.
     Sequence(Vec<TermId>),
     /// The values are outside the scope of the variables.
@@ -185,6 +190,8 @@ pub struct Variable {
     pub name: String,
     /// Whether a `set!` anywhere names it. Its type then holds for every value that it gets, and no test narrows it.
     pub assigned: bool,
+    /// Whether a front end made the variable and no name of the program means it, as the `t` of `(let ((t a)) (if t t b))` for `(or a b)`.
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -207,7 +214,8 @@ pub struct VariantDecl {
 
 #[derive(Clone, Debug)]
 pub enum TypeDecl {
-    Struct { name: String, fields: Vec<FieldDecl>, maker: GlobalId, predicate: GlobalId, span: Span },
+    /// Another module defines the struct if `imported` is set. Its name then means nothing in this module.
+    Struct { name: String, fields: Vec<FieldDecl>, maker: GlobalId, predicate: GlobalId, imported: bool, span: Span },
     Enum { name: String, symbols: bool, variants: Vec<VariantDecl>, predicate: GlobalId, span: Span },
 }
 
@@ -237,6 +245,8 @@ pub enum Item {
     /// A top-level expression. It is typed code if it uses a definition that untyped code cannot use. `Err` tells why it cannot be.
     Expr { uses: Vec<Use>, term: Result<TermId, Problem>, span: Span },
     Host { global: GlobalId, arity: Option<usize>, span: Span },
+    /// A variable of another module with typed code.
+    Import { global: GlobalId, ty: TypeExpr, span: Span },
     /// A `declare` whose definition is missing.
     Missing { name: String, span: Span },
     Export { global: Result<GlobalId, String>, span: Span },
@@ -275,13 +285,13 @@ impl Module {
 
     pub fn local(&mut self, name: &str) -> VarId {
         let id = VarId(self.vars.len() as u32);
-        self.vars.push(Variable { name: name.to_string(), assigned: false });
+        self.vars.push(Variable { name: name.to_string(), assigned: false, hidden: false });
         id
     }
 
     pub fn global(&mut self, name: &str) -> GlobalId {
         let id = GlobalId(self.globals.len() as u32);
-        self.globals.push(Variable { name: name.to_string(), assigned: false });
+        self.globals.push(Variable { name: name.to_string(), assigned: false, hidden: false });
         id
     }
 }

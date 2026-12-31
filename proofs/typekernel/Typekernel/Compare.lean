@@ -370,8 +370,9 @@ def compare (M : Module) : Nat → Ask → Option Term
       if (taken n Γ a).isSome || (taken n Γ b).isSome then compare M n (.same Γ ((taken n Γ a).getD a) ((taken n Γ b).getD b) A)
       else match a, b with
       | .node .ite _ (.node .branches (.bind .branch P t) (.bind .branch Q u)), .node .ite _ (.node .branches (.bind .branch P' t') (.bind .branch Q' u')) =>
-        -- `P` and `Q` say what the tests give. If they are the same on both sides, then so is the result of the tests.
-        when (holds (.types Γ P P') && holds (.types Γ Q Q') && holds (.same (plain .erased P :: Γ) t t' (A.shift 1)) &&
+        -- `P` and `Q` say what the tests give. If they are the same on both sides, then so is the result of the tests. A test that is a program has statements
+        -- that say nothing, so `progs` has to compare the tests.
+        when (decide (P ≠ eq (base .bool) yes yes) && holds (.types Γ P P') && holds (.types Γ Q Q') && holds (.same (plain .erased P :: Γ) t t' (A.shift 1)) &&
           holds (.same (plain .erased Q :: Γ) u u' (A.shift 1)))
       | .node (.mat k) v arms, .node (.mat k') v' arms' =>
         (compare M n (.heads Γ (eval false n Γ v) (eval false n Γ v'))).bind fun S =>

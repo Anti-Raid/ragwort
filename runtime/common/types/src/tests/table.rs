@@ -1697,6 +1697,29 @@ fn a_typed_table_keeps_its_type() {
     });
 }
 
+/// The mark is on everything that makes a table of the type: its twins, the variants of an enum, and their twins.
+#[test]
+fn a_type_of_typed_code_is_marked() {
+    arena().mutate(|mc| {
+        let (tables, strings, x) = (Tables::new(mc), Strings::new(mc), symbol(mc, "x"));
+        let name = from_str(&strings, "name").unwrap();
+        let point = tables.make_checked_type(name, &[x], 1, None).unwrap();
+        let whole = tables.make_checked_enum(name, None).unwrap();
+        let variant = tables.make_variant(whole, name, &[x]).unwrap();
+        for kind in [point, variant] {
+            for shape in [kind, kind.frozen(mc).unwrap(), kind.with_locked(mc, 1).unwrap(), kind.sealed(mc).unwrap()] {
+                assert!(shape.is_checked(mc));
+            }
+        }
+        let plain = tables.make_enum(name, None).unwrap();
+        let other = tables.make_variant(plain, name, &[x]).unwrap();
+        for shape in [make_type(mc, "point", &[x], 1, None), plain, other, tables.shape(&[x]).unwrap()] {
+            assert!(!shape.is_checked(mc));
+        }
+        assert!(whole.is_checked(mc));
+    });
+}
+
 #[test]
 fn a_table_of_a_variant_is_of_its_enum() {
     arena().mutate(|mc| {

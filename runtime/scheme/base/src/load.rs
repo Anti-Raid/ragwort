@@ -63,26 +63,64 @@ pub fn load_with<'gc>(
     load.run(mc, symbols, source, resolver, compiler).map_err(|error| Located { error, file: load.file })
 }
 
-/// The state of one [`load_with`].
+/// Expands the module that `source` describes, and returns it as data: see [`crate::core_data`]. It compiles and runs none of the module's forms, only the code that runs during
+/// expansion. The arguments are those of [`load_with`].
+pub fn expand_with<'gc>(
+    mc: &Mutation<'gc>,
+    symbols: Symbols<'gc>,
+    source: &Source<'_, 'gc>,
+    resolver: &mut dyn Resolver<'gc>,
+    compiler: &Compiler<'_>,
+) -> Result<Value<'gc>, Located> {
+    let mut load = Load { file: None };
+    load.expand(mc, symbols, source, resolver, compiler).map_err(|error| Located { error, file: load.file })
+}
+
+/// The state of one [`load_with`] or [`expand_with`].
 struct Load {
     /// The index of the file whose form is being read, lowered or compiled.
     file: Option<usize>,
 }
 
 impl Load {
-    fn run<'gc>(
+    fn expand<'gc>(
         &mut self,
         mc: &Mutation<'gc>,
         symbols: Symbols<'gc>,
         source: &Source<'_, 'gc>,
         resolver: &mut dyn Resolver<'gc>,
         compiler: &Compiler<'_>,
-    ) -> Result<Loaded<'gc>, Error> {
+    ) -> Result<Value<'gc>, Error> {
+        let (mut expander, tops) = self.declare(mc, symbols, source, resolver, compiler, true)?;
+        let mut forms = Vec::with_capacity(tops.len());
+        for (position, (file_index, top)) in tops.into_iter().enumerate() {
+            self.file = Some(file_index);
+            let defines_types = top.defines_types();
+            forms.push((expander.lower(top, u32::try_from(position).map_err(|_| OutOfMemory)?)?, defines_types));
+        }
+        self.file = None;
+        expander.data(&forms)
+    }
+
+    /// Reads and declares every form of `source`, and starts the module. Returns the forms that are left to lower, each with the index of its file. With `notes`, the core forms are
+    /// for [`Expander::data`] and not for the compiler.
+    fn declare<'a, 'gc>(
+        &mut self,
+        mc: &'a Mutation<'gc>,
+        symbols: Symbols<'gc>,
+        source: &Source<'_, 'gc>,
+        resolver: &'a mut dyn Resolver<'gc>,
+        compiler: &'a Compiler<'a>,
+        notes: bool,
+    ) -> Result<(Expander<'a, 'gc>, Vec<(usize, Top<'gc>)>), Error> {
         if let Some(name) = source.callable.clash() {
             return Err(Error::Compile(CompileError::HostName(name)));
         }
         let mut expander = Expander::new(mc, symbols, source.name, source.printer, source.implicit, resolver, compiler)?;
         expander.builder().set_callable(source.callable);
+        if notes {
+            expander.keep_notes();
+        }
         let mut tops: Vec<(usize, Top)> = Vec::new();
         let mut declared = Vec::new();
         for (file_index, session) in source.files.iter().enumerate() {
@@ -100,6 +138,18 @@ impl Load {
         expander.provide()?;
         expander.skip_unnamed_templates();
         expander.builder().start(mc)?;
+        Ok((expander, tops))
+    }
+
+    fn run<'gc>(
+        &mut self,
+        mc: &Mutation<'gc>,
+        symbols: Symbols<'gc>,
+        source: &Source<'_, 'gc>,
+        resolver: &mut dyn Resolver<'gc>,
+        compiler: &Compiler<'_>,
+    ) -> Result<Loaded<'gc>, Error> {
+        let (mut expander, tops) = self.declare(mc, symbols, source, resolver, compiler, false)?;
         let mut order = Order::new(tops.len());
         for (position, (file_index, top)) in tops.into_iter().enumerate() {
             self.file = Some(file_index);

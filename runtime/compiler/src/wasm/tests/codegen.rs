@@ -451,6 +451,27 @@ impl Loaded {
         self.call(Which::Runtime, "gch_string_from_scratch", &[Val::I32(text.len() as i32)])
     }
 
+    /// Makes a type with the keys of `kind`, all read-only, and its mark for typed code. No program can set the mark yet, so this writes the bit.
+    fn table_type<'gc>(&mut self, mc: &Mutation<'gc>, kind: Shape<'gc>) -> i64 {
+        let strings = Strings::new(mc);
+        let mut fields = bits(Value::NULL);
+        for position in (0..kind.len(mc)).rev() {
+            let key = kind.key(mc, position).and_then(Symbol::of).expect("a symbol");
+            let name = self.text(&ragwort_common_types::string::to_string(&strings, key.name(mc)));
+            let key = self.intrinsic("string->symbol", &[name]);
+            fields = self.call(Which::Runtime, "gc_cons", &[Val::I64(key), Val::I64(fields)]);
+        }
+        let name = self.text("type");
+        let name = self.intrinsic("string->symbol", &[name]);
+        let made = self.intrinsic("make-table-type", &[name, fields, bits(Value::NULL)]);
+        if kind.is_checked(mc) {
+            let header = self.read_word(made, 0) | u64::from(ragwort_wasm_layout::SHAPE_CHECKED) << ragwort_wasm_layout::HEADER_BITS_SHIFT;
+            let address = self.word_address(made, 0);
+            self.memory.write(&mut self.store, address, &header.to_le_bytes()).expect("the type");
+        }
+        made
+    }
+
     /// Returns `value` in the runtime: a value that needs no object as it is, and any other from the program vector, where
     /// [`Loaded::copy`] put it.
     fn copied<'gc>(&mut self, program: i64, copied: &Copied<'gc>, value: Value<'gc>) -> i64 {
@@ -501,6 +522,8 @@ impl Loaded {
             self.call(Which::Runtime, "gch_vector_freeze", &[Val::I64(vector)])
         } else if Shape::of(value).is_some_and(|shape| shape.is_root(mc)) {
             self.call(Which::Runtime, "gch_shape_from_scratch", &[Val::I32(0), Val::I32(0)])
+        } else if let Some(kind) = Shape::of_type(mc, value) {
+            self.table_type(mc, kind)
         } else {
             panic!("these tests copy no constant of this kind")
         };
@@ -2383,6 +2406,55 @@ fn a_local_table_whose_type_is_tested_is_not_made() {
             let (_, compiled) = both(mc, &let_(vec![(90, made)], prim(Intrinsic::Gcd, vec![call, local_read(mc, "x")])));
             let compiled = compiled.expect("it compiles");
             assert_eq!(intrinsics_of(&compiled.bytes), (vec!["gci_gcd".to_string()], vec!["gci_gcd".to_string()]), "{test:?}");
+        }
+    });
+}
+
+/// Typed code makes tables of its own types as fast as others: in place, or not at all if only reads use one. The other operation is never replaced by such code,
+/// so it raises.
+#[test]
+fn only_the_checked_operation_makes_a_table_of_a_checked_type() {
+    let arena = Arena::new(1 << 26, 0);
+    arena.mutate(|mc| {
+        let (tables, x) = (Tables::new(mc), symbol(mc, "x"));
+        let name = from_str(&Strings::new(mc), "point").unwrap();
+        let (checked, plain) = (tables.make_checked_type(name, &[x], 0, None).unwrap(), tables.make_type(name, &[x], 0, None).unwrap());
+        for (maker, kind, right) in [
+            (Intrinsic::MakeCheckedTable, checked, true),
+            (Intrinsic::MakeShapedTable, plain, true),
+            (Intrinsic::MakeShapedTable, checked, false),
+            (Intrinsic::MakeCheckedTable, plain, false),
+        ] {
+            let made = || prim(maker, vec![Core::Quote(kind.value(mc)), q(7)]);
+            let frozen = || prim(Intrinsic::TableFreeze, vec![made()]);
+            for (table, freezes) in [(made(), false), (frozen(), true)] {
+                let read = let_(vec![(90, table)], prim(Intrinsic::Gcd, vec![local_read(mc, "x"), q(0)]));
+                let (_, compiled) = both(mc, &read);
+                let compiled = compiled.expect("it compiles");
+                let gone = intrinsics_of(&compiled.bytes).0.iter().all(|name| !name.starts_with("gci_make"));
+                assert_eq!(gone, right, "{maker:?}, frozen: {freezes}");
+                if freezes && right {
+                    continue;
+                }
+                let mut loaded = Loaded::new(mc, &compiled, SLICE);
+                let (result, _) = loaded.run_root();
+                let expected = if right {
+                    Seen::Fixnum(7)
+                } else {
+                    Seen::Raised("wrong-type")
+                };
+                assert_eq!(loaded.seen(result), expected, "{maker:?}, frozen: {freezes}");
+            }
+            // A table that is returned has to be made.
+            let (_, compiled) = both(mc, &prim(Intrinsic::MakeVectorOf, vec![made(), made()]));
+            let mut loaded = Loaded::new(mc, &compiled.expect("it compiles"), SLICE);
+            let (result, _) = loaded.run_root();
+            let seen = loaded.seen(result);
+            if right {
+                assert_eq!(seen, Seen::Vector(vec![Seen::Other("other"), Seen::Other("other")]));
+            } else {
+                assert_eq!(seen, Seen::Raised("wrong-type"));
+            }
         }
     });
 }

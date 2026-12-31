@@ -1,11 +1,16 @@
 name = "typekernel"
-defaultTargets = ["Typekernel"]
+defaultTargets = ["Typekernel", "Texts"]
 
 [[input_dir]]
 name = "examples"
 path = "examples"
 text = true
 
+# The checks that read `examples`. They are a library of their own, so that a change of an example does not build everything again.
+[[lean_lib]]
+name = "Texts"
+roots = ["Typekernel.ScriptExamples", "Typekernel.ExportCheck"]
+needs = ["examples"]
+
 [[lean_lib]]
 name = "Typekernel"
-needs = ["examples"]

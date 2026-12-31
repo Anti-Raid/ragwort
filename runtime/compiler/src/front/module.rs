@@ -459,7 +459,7 @@ pub enum Binding<'gc> {
 
 /// The kind of definition exported under an export name.
 #[derive(Clone, Copy)]
-enum Provided<'gc> {
+pub enum Provided<'gc> {
     /// Exports a module variable slot.
     Variable(u32),
     /// Exports macro transformer `(slot, language_tag)`.
@@ -501,7 +501,8 @@ impl<'gc> Locals<'gc> {
         id
     }
 
-    fn name(&self, var: Var) -> Option<Value<'gc>> {
+    /// Returns the symbol that names `var`, or `None` for an unnamed variable.
+    pub fn name(&self, var: Var) -> Option<Value<'gc>> {
         self.names.get(var.0 as usize).copied().filter(|&name| name != Value::FALSE)
     }
 }
@@ -769,6 +770,21 @@ pub struct FrozenTable<'gc> {
 }
 
 impl<'b, 'gc> ModuleBuilder<'b, 'gc> {
+    /// Returns the names of the module's variables, by slot.
+    pub fn variables(&self) -> &[Value<'gc>] {
+        &self.names
+    }
+
+    /// Returns whether a form lowered so far assigns the variable in `slot`.
+    pub fn is_assigned(&self, slot: u32) -> bool {
+        self.assigned.contains(&slot)
+    }
+
+    /// Returns what the module provides, in the order of its `provide` forms, each with the name that other modules use.
+    pub fn provided(&self) -> impl Iterator<Item = (&str, Provided<'gc>)> {
+        self.exports.iter().map(|(name, provided)| (&**name, *provided))
+    }
+
     /// Returns the back end that compiles the module's forms.
     pub fn compiler(&self) -> &'b Compiler<'b> {
         self.compiler

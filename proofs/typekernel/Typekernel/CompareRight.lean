@@ -650,7 +650,7 @@ theorem right_waiting (hM : Facts M) {a b A r : Term} (h : compare M (n + 1) (.w
   split at h
   · have h := when_true h
     simp only [Bool.and_eq_true] at h
-    obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+    obtain ⟨⟨⟨⟨_, h1⟩, h2⟩, h3⟩, h4⟩ := h
     obtain ⟨p1, q1, d1, B1, t1, u1, s1⟩ := ha.ite_inv
     obtain ⟨p2, q2, d2, B2, t2, u2, s2⟩ := hb.ite_inv
     have sP := (trusted_types ih k h1 p1 p2).same

@@ -387,7 +387,8 @@ impl<'a, 'gc> Expander<'a, 'gc> {
         let mut inits = Vec::new();
         for bind in self.proper(binds)? {
             match *self.proper(bind)?.as_slice() {
-                [var, init] if self.is_id(var) => {
+                // The formals of the `lambda` take the type out.
+                [var, init] if self.bound_name(var).map(|(name, _)| self.is_id(name))? => {
                     vars.push(var);
                     inits.push(init);
                 }

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use ragwort_wasm_engine::layout::{INDEX_SHIFT, SHAPE_TYPED, TABLE_RECORD_OWN_OFFSET, TABLE_RECORD_SHAPE_OFFSET, VALUE_FALSE};
+use ragwort_wasm_engine::layout::{INDEX_SHIFT, SHAPE_CHECKED, SHAPE_TYPED, TABLE_RECORD_OWN_OFFSET, TABLE_RECORD_SHAPE_OFFSET, VALUE_FALSE};
 
 use super::base::{Cells, Export, GcRef, Slot, Word, objects};
 use super::{Fault, Host, MAX_INLINE_ITEMS, Root};
@@ -21,6 +21,8 @@ const _: () = assert!(TABLE_RECORD_SHAPE_OFFSET == 8 && TABLE_RECORD_OWN_OFFSET 
 pub struct Shape {
     root: Root,
     keys: usize,
+    /// The type belongs to typed code, which relies on what the fields hold. The host makes no tables of it.
+    checked: bool,
     /// The variants, for an enum of [`Host::new_enum`].
     variants: Rc<[Shape]>,
 }
@@ -37,7 +39,7 @@ pub enum Constructors {
 
 impl Shape {
     fn new(root: Root, keys: usize) -> Self {
-        Self { root, keys, variants: Rc::default() }
+        Self { root, keys, checked: false, variants: Rc::default() }
     }
 
     /// Returns the types of the variants of an enum that [`Host::new_enum`] made, in order. Any other shape has none.
@@ -74,7 +76,7 @@ impl Host<'_> {
         let keys = Self::key_bits(positions, shape.keys)?;
         let plain = self.read_root(&shape.root)?.word().bits();
         let made = self.base.call_value(Export::ShapeFreezeKeys, &[plain, keys])?.word();
-        Ok(Shape::new(self.root_word(made)?, shape.keys))
+        Ok(Shape { checked: shape.checked, ..Shape::new(self.root_word(made)?, shape.keys) })
     }
 
     /// Returns a new table type, as `make-table-type` makes it: its tables have exactly the keys `fields`, and programs can change only those at the
@@ -156,7 +158,7 @@ impl Host<'_> {
             let made = self.base.call_value(Export::VariantType, &[whole, names.len() as u64, u64::from(len)])?.word();
             kinds.push(Shape::new(self.root_word(made)?, fields.len()));
         }
-        Ok(Shape { root, keys: 0, variants: kinds.into() })
+        Ok(Shape { root, keys: 0, checked: false, variants: kinds.into() })
     }
 
     /// Makes the enum of [`Host::new_enum`], still without variants, and leaves its name on the stack.
@@ -185,8 +187,8 @@ impl Host<'_> {
             return Ok(None);
         }
         let keys = usize::try_from(shape.count()).map_err(|_| Fault::Malformed)?;
-        let word = value.word();
-        Ok(Some(Shape::new(self.root_word(word)?, keys)))
+        let (word, checked) = (value.word(), shape.props() & SHAPE_CHECKED != 0);
+        Ok(Some(Shape { checked, ..Shape::new(self.root_word(word)?, keys) }))
     }
 
     /// Returns a new module `name` that defines and provides each of `types` as a `define-table-type` form does. For a type called `message` it has the constructor
@@ -292,7 +294,7 @@ impl Host<'_> {
     /// collect.
     ///
     /// Programs use it like any other table, and can add keys to it unless `shape` is a table type. Fails with [`Fault::OutOfRange`] unless there is one value for
-    /// each key, and with [`Fault::WrongType`] if `shape` belongs to another runtime.
+    /// each key, and with [`Fault::WrongType`] if `shape` belongs to another runtime or is a type of typed code, whose values nothing would check.
     ///
     /// Calls the runtime for more than 16 keys, and when [`Host::push_cons`] would call its export.
     ///
@@ -310,6 +312,9 @@ impl Host<'_> {
     pub fn push_shaped_table(&mut self, shape: &Shape, values: &[Slot]) -> Result<Slot, Fault> {
         if values.len() != shape.keys {
             return Err(Fault::OutOfRange);
+        }
+        if shape.checked {
+            return Err(Fault::WrongType);
         }
         let shape = self.read_root(&shape.root)?.word().bits();
         let mut few = [Word::from_u32(0); MAX_INLINE_ITEMS];

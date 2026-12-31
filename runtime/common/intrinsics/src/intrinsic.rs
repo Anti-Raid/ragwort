@@ -576,9 +576,13 @@ pub enum Intrinsic {
     /// `(table key value ...)`: allocates a table with an entry for each `key` and `value`, in that
     /// order. A key given twice keeps its first position and takes its last value.
     #[op("table", ragwort_common_core::arity::Shape::EVEN, TRUTHY)] MakeTableOf,
-    /// `(make-typed-table type value ...)`: allocates a table of `type` with a value for each of its keys, in order. The compiler also emits it for `table` calls
+    /// `(make-typed-table type value ...)`: allocates a table of `type` with a value for each of its keys, in order. It refuses a type
+    /// of typed code, since the values could be wrong. The compiler also emits it for `table` calls
     /// with constant keys, with a plain shape in place of `type`; see `ragwort_common_types::table::Shape`.
     #[op("make-typed-table", -2, TRUTHY)] MakeShapedTable,
+    /// `(make-checked-table type value ...)`: does the same as `make-typed-table` for a type of typed code, which that one refuses. Only code whose types were
+    /// checked may contain it, since nothing checks the values here.
+    #[op("make-checked-table", -2, TRUTHY | COMPILER_ONLY)] MakeCheckedTable,
     /// `(table-ref t key [default])`: returns the value of `key` in table `t`, or `default` if `t` has
     /// no such key. Without `default` it returns `#nil` then, or raises `no-field` if `t` is strict.
     #[op("table-ref", ragwort_common_core::arity::Shape::between(2, 3), REORDER)] TableRef,

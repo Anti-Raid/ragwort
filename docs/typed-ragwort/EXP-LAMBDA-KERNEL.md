@@ -1,6 +1,6 @@
 # Experimental plan: a dependently typed kernel for typed ragwort
 
-Status: **plan of 2026-12-30.** The Rust kernel is not built. The rules are being written in Lean in [`proofs/typekernel`](../../proofs/typekernel/README.md), and where the two disagree, the Lean version is right.
+Status: **plan of 2026-12-30.** The Rust kernel in [`runtime/typekernel`](../../runtime/typekernel/src/lib.rs) has all rules, and nothing uses it yet. The rules are written in Lean in [`proofs/typekernel`](../../proofs/typekernel/README.md), and where the two disagree, the Lean version is right.
  [SPEC.md](SPEC.md) still describes what the checker does. Where this plan differs from it, section 13 says so.
 
 Typed ragwort gets one core language in which types are ordinary terms, as in Lean 4, and in which each variable says how often it may be used, as in Idris 2. A small **kernel** checks fully explicit programs in that language. Today's checker becomes the **elaborator**: it infers what the source leaves out and hands an explicit program to the kernel. Ordinary code must stay linear to check.
@@ -39,10 +39,15 @@ kernel program        every type argument, cast, proof and use count written out
 accepted ──► erase ──► must equal the resolved terms ──► compiler
 ```
 
-1. **The kernel is a crate of its own**, `runtime/typekernel`, and depends on nothing. The elaborator depends on it only to build kernel programs. It does not use the kernel's rules or its equality, so a mistake must be made twice to get through.
-2. **The kernel checks the program that runs.** Erasing the kernel program must give back the resolved terms of the source. This is one linear comparison. Without it, a bug in the elaborator could get a different program checked than the one that is compiled.
-3. **The kernel never guesses.** It has no metavariables, no overloads and no search. If something is missing, the program is rejected as an internal error of the elaborator.
-4. **The kernel runs on all typed code by default.** It can become optional later if measurements ask for it, but not for code whose types the compiler trusts.
+1. **The kernel is a crate of its own**, `runtime/typekernel`, and depends only on the digits of `runtime/common/num`. The elaborator depends on it only to build kernel programs. It does not use the kernel's rules or its equality, so a mistake must be made twice to get through.
+2. **The kernel checks the program that runs.** The elaborator writes one typed program (`elaborate/code.rs`), and both the kernel terms and the compiler's code are made from it. Otherwise a bug in the
+   elaborator could get a different program checked than the one that is compiled.
+3. **The elaborated program is compared with the source** (user, 2026-12-31), by code of its own (`elaborate/same_program.rs`). The kernel checks types only, so it would accept two `Int`
+   arguments in the wrong order. The comparison refuses every difference that it does not know: casts, `and` / `or` / `not` as several `if`s, `>` as `<`, and a few more. It found a bug on
+   its first day: a loop whose result was dropped gave `#<void>` to its own body. What is still trusted: the translations of the typed program to the kernel and to the compiler's code. Tests
+   run typed programs next to the same programs without types for that.
+4. **The kernel never guesses.** It has no metavariables, no overloads and no search. If something is missing, the program is rejected as an internal error of the elaborator.
+5. **Checking is optional** (user, 2026-12-31). It happens in a separate program, `ragwort-optimizer`, and never in the runtime, see section 7. The runtime therefore must not trust any type.
 
 ### What still has to be trusted
 
@@ -150,11 +155,13 @@ Not a part: what is inside of an `Any`, since its type does not say how it was b
 - In types, `Nat` and `Int` are the mathematical numbers. At run time an operation returns the same number or traps, so a value that exists always fits its type.
 - So the kernel computes with exact numbers, and never with an `i64` that wraps around: with `MAX + 1 ≡ MIN` in types, one could prove `False`. If a number gets too large for
   the kernel, it may leave the sum as it is, or say that it gave up.
-- `Int + Int` has two operations, one that gives an `Int` or an error, and one that always gives a `BigInt`. The elaborator picks by the expected type (SPEC.md), and the kernel
-  checks the pick like any other type.
+- `Int + Int` has two operations, one that gives an `Int` or an error, and one that always gives a `BigInt`. The elaborator only uses the second one since 2026-12-31, see "Programs
+  see one kind of integer" in section 10.
 - The kernel has one table of the types of arithmetic. **Its rows are proven right in Lean on 2026-12-31** (`Arithmetic.lean`), for integers, ratios, floats and complex numbers.
   They are the source for the table in Rust. `sin`, `exp` and the like stay trusted signatures.
 - An `Int` literal in code that runs has to fit into 63 bits. A larger one is a `BigInt`. The Lean rule does not check this yet.
+- The Rust kernel computes with integers of any size, with the digits of `runtime/common/num`, its only dependency. Of a ratio or a complex literal it knows only that it
+  is a `Number`.
 - Sums are kept in a sorted standard form (`2·m·n + m + 1`), and that form is part of type equality. So `n + 1` and `1 + n` are the same type index without a proof. This is a rule of the language and not a fast path, since it decides which programs are accepted.
 - Inequalities are never part of type equality. The elaborator finds the proof (which facts to add up, with which factors), and the kernel checks the sum.
 - The kernel does not compute with `Float`s in types. It would have to match the runtime bit for bit. The rules allow it, and Lean proves that it is right with a model that has one
@@ -584,6 +591,49 @@ is not.
 
 ## 7. The elaborator
 
+**Started on 2026-12-31** in `runtime/typechk/src/elaborate`. `elaborate_source` turns a module into kernel terms, and the kernel checks them.
+
+- It covers procedures with a fixed number of arguments, local and module variables, `set!`, named `let`, arithmetic, `struct:`, tests that narrow a variable (`int?`, `nil?`, `P?`, also below
+  `and`, `or` and `not`), and library procedures on basic types. Everything else is an error that says "not supported yet".
+- The old checker is unchanged. All its test programs run through both, and they have to agree. Of 295 programs, 41 have typed code that the elaborator covers completely.
+- A test made of `and`, `or` and `not` becomes several `if`s, so that the kernel gets one simple proof for each fact. A branch that is reached from several places becomes a local procedure.
+- What the kernel cannot notice: untyped code that uses a typed definition, since it never sees untyped code (`check_boundary`), and a wrong entry in the table of library procedures.
+- Limits: terms nested more than 400 deep are refused, which is a `cond` with about 200 clauses. The old checker takes 2,000. Checking 2,000 small procedures takes 39 ms, and 8 ms
+  with the old checker.
+
+**The runtime does not contain the checker** (user, 2026-12-31): "i'd like for typechecking/kernel to be optional, w/ a ragwort-optimizer program thats separate". So no crate of the
+runtime depends on `runtime/typechk` or `runtime/typekernel`. While the type system is being worked on, it stays outside of ragwort's core, but "still parsed in expander so optimizer can
+just use core form".
+
+**The syntax is in the expander** (`runtime/scheme/base/src/typed_syntax.rs`, built 2026-12-31): `define:`, `typed-lambda`, `struct:`, `the`, and `[name Type]` for parameters and `let`
+bindings in typed code. The expander finds the types and leaves them out. So typed code runs like code without types. `int?` and
+`float?` are in the library `scheme/typed`, which `scheme` leaves out. Not read yet: `enum:`, `declare`, `inst`, `assert-type`, `(rg/typed)`, type variables, and the types of `make-effect`.
+
+**`ragwort-optimizer` is not built yet.** The user does not want a second copy of the runtime (2026-12-31), so linking the runtime into a file of the optimizer's own is out. The user
+approved this design on 2026-12-31, also since it "allows for plugins on top of ragwort":
+
+- `ragwort-optimizer` is a native program. It has the checker and the kernel in it, and loads the same runtime file as every other host.
+- The runtime has one export that expands a module and returns its core forms as ordinary ragwort data (lists, symbols, constants), which a host can read or print already. **Built on
+  2026-12-31:** `gch_expand_module`, `Host::expand`, and the format in `CORE-FORMS.md`.
+- The data has the places in the source and the types that are written there. The types are syntax: names with what they refer to, and lists. The core does not know what they mean, so the
+  type system can change alone. Nothing is made for them in a normal load.
+- The checker reads the core forms in place of `front.rs`. `and`, `or` and named `let` are found again by their shapes.
+- To expand a module, the modules that it requires must have run, as in a normal load. So checking runs the top-level code of required modules, in the sandbox.
+
+A version that was linked into the runtime worked for a day and was taken out. It is saved in `~/rgy/typekernel-backups/typed-linked-into-runtime`. What it showed:
+
+- The expander can give the checker its terms, with the real macros and scopes (`typed/read.rs`), and the compiler's code can be made from the checked program (`typed/build.rs`).
+- Running programs with and without types found mistakes that the kernel cannot see (`tests/typed.rs`). `ragwort-optimizer` needs such tests too.
+- Types can go from module to module as plain data, and two structs are the same if their table types are the same object (`typed/imports.rs`). This passed its tests, but the planted-bug run for it was stopped.
+- It made the runtime file 13% larger, and the first typed form of a module cost 0.5 ms.
+- Typed code was not faster, since nothing used the types. Each `+`, `-` and `*` on `Int` had one check more: up to about 1 ns for each round of a loop in compiled code, and small loops
+  took about 2.4 times as long in bytecode. That was measured on code written by hand, not on the finished feature.
+
+Fixed in the elaborator on the way, and kept:
+
+- `(and a b)` gives the false value of `a`, which can be `#nil`, as ragwort's macro does.
+- A branch that several paths reach is shared where the paths part, so that earlier facts still hold in it, as in `(if (and (int? x) (or p q)) .. x ..)`.
+
 1. **One path for all code in the end.** Stage 1 keeps the two-phase inference of `infer.rs`. Stage 2 adds general unification and runs both on the same programs. If the answers agree, `infer.rs` can be retired. No existing code is deleted without asking the user first. It is fine if this is slower at first (user, 2026-12-30): unification is then optimized, and the work limit bounds it meanwhile. Promise S5 must hold again before typed code is on by default.
    It writes `(the B t)` around each `if`, `match` and recursive function, see section 8.
 2. **Unification solves only cases with one answer** (a variable applied to different variables). Others wait until more is known. If one is left at the end, it is an error that asks for a type.
@@ -682,7 +732,11 @@ Equalities such as `x + y ≡ y + x` do not come from evaluation. The comparison
 2. **Damaged programs.** Take an accepted program, change one node, and check that the kernel refuses it, or that the program still runs without a type fault.
 3. **Planted bugs in the elaborator.** The script for this exists for today's checker. Now each planted bug must be stopped by the kernel, unless it only affects inference.
 4. **Proofs as text** (user, 2026-12-31). `proofs/typekernel` reads S-expressions, and `Checker.lean` checks them with a proof of `Ok` for each answer. The files in
-   `proofs/typekernel/examples` can later run on the Rust kernel too, and both must give the same verdicts. The Lean checker covers only the total part.
+   `proofs/typekernel/examples` also run on the Rust kernel, and both give the same verdicts. The Lean checker covers only the total part.
+   For programs, Lean writes its proven examples to `examples/programs.txt` (`Export.lean`), and the Rust kernel has to agree with each verdict.
+   **The rules have the same names** in Rust and Lean. A test in `runtime/typekernel/tests/rules.rs` fails if a rule in Lean is neither in the Rust kernel nor listed
+   there as not needed for a check, rules for declarations included.
+   **Nonsense in one place.** The tests replace each part of each example, one at a time, by a term that has no type. The kernel has to refuse all of them.
    **Comparison with Lean.** Export `total:` definitions and compare the verdicts. Two differences need care: equality of sums needs explicit proofs in Lean, and Lean accepts some things that this kernel refuses.
 5. **Fast paths off.** Run all tests a second time with only the slow rules. The verdicts must match.
 6. **A written proof**, best checked by a machine. See below.
@@ -752,24 +806,34 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
 | An immutable field never changes | Its key is read-only, also for `table-set!` |
 | A value keeps its type | The type and the meta table of a typed table cannot change. Copies and frozen tables keep the type |
 | `S?` is true only for values of `S` | It compares the type and not the keys |
-| Only the typed constructor makes a value | **Gate A.** `make-typed-table` knows only the names of fields and not their types. So untyped code and Rust never get the type of a `struct:`, or these calls check the fields. The same holds for `struct-copy` in untyped code, and for `push_shaped_table` in Rust |
+| Only the typed constructor makes a value | **Gate A.** A type of typed code has the mark `CHECKED` since 2026-12-31. `make-typed-table`, `struct-copy` and `push_shaped_table` refuse such a type. See below |
 | Untyped code finds no erased field | They do not exist at run time, so `table-ref` gives what it gives for any unknown key |
 | Resuming a coroutine twice at the same place is an error | A coroutine that runs, waits for an effect or has ended cannot be resumed |
 | The number of arguments picks the clause of a `case-lambda`, and the rest arguments become a new list | It does. This has to stay the same as in section 5a |
 | Native containers behave like their definitions | Tests have to compare them, see section 5a |
 | An operation of the runtime gives a result of its declared type, or raises an error | Each signature in `builtins.rgt` is trusted. A test has to call each one |
-| `+`, `-` and `*` on `Int` give an `Int` or an error | **Gate C.** Untyped `+` gives a big number when the result needs more than 63 bits. Where an `Int` is expected, typed code needs operations that raise an error there. Where a `BigInt` is expected, it uses the untyped ones |
+| `+`, `-` and `*` on `Int` give an `Int` or an error | **Not needed since 2026-12-31**, see below. **Gate C.** Untyped `+` gives a big number when the result needs more than 63 bits. Where an `Int` is expected, typed code tests the result, see below. Where a `BigInt` is expected, it uses the untyped ones |
 | Numbers are computed as in `Numbers.lean` | Tests compare them. On 2026-12-31, 180,000 random cases of `runtime/common/num` gave the same, to the last bit. They cover `+`, `-`, `*`, `/`, `<` and `=` for all kinds of numbers |
-| `(int? x)` is true only for an `Int` | It has to be the test `fixnum?`. `integer?` is true for `2.0`, and `exact-integer?` for big numbers |
+| `(int? x)` is true only for an `Int` | It is the test `exact-integer?`. `integer?` is true for `2.0` |
 | A host function gives a result of its declared type, or an error | **Gate B.** Its result is an `Any`, which typed code checks. A host function with a typed result needs a check in the code that calls it |
 | `k` takes only answers, and `effect/copy` and `effect/cancel` are operations of their own | Not yet: `effect.rg` calls `k` with the secret symbols `%copy` and `%cancel`. This is right as long as every value has the same form. It has to change before the compiler gives `k` an unboxed answer, such as a raw `f64` |
 | Only `k` answers a `perform` | The coroutine of a `handle` is hidden: `co/running` never returns it, and `co/yield` passes through it |
+
+**Programs see one kind of integer** (user, 2026-12-31: "i want to drop fixnums altogether as a user-visible concept in ragwort"). The `Int` of a program is the kernel's `BigInt`, an integer
+of any size, so its arithmetic is that of untyped code and needs no check. The kernel's own `Int` has at most 63 bits. No program can name it, and the elaborator makes only literals of it,
+which it widens at once. The rules and their proofs did not change. An optimizer could later use it where it proves that numbers stay small.
+
+**Gate C needs no new operation**, if it is ever needed. The elaborator would write `(let ((r (+ a b))) (if (fixnum? r) r (out-of-range '+ a b)))` for an `Int` result, with intrinsics that exist. The error names `+` and
+its arguments. The same form is right for every operation whose result can need more than 63 bits, such as `quotient`, where only `MIN / -1` does, `abs` and `arithmetic-shift`.
+A test runs `+`, `-`, `*` and `quotient` at both limits, in compiled code and in bytecode.
 
 **What Gate A needs.** Lean cannot check what the runtime does, but it proves that the following is enough (`CheckedConstructors.lean`):
 
 1. **The types of `struct:` and `enum:` get a mark, and `make-typed-table` and `push_shaped_table` refuse a marked type at run time** (user, 2026-12-31). This one check is
    enough: a program that gets hold of such a type can only ask whether a table has it. So no part of the runtime has to keep these types secret.
-   - The compiler replaces some calls of `make-typed-table` by code that allocates the table in place, or by no table at all. It must not do so for a marked type.
+   - **Built on 2026-12-31.** `Tables::make_checked_type` and `make_checked_enum` make marked types, and variants, frozen tables and copies keep the mark. The error is `wrong-type`.
+   - The compiler replaces some calls of `make-typed-table` by code that allocates the table in place, or by no table at all. `Intrinsic::makes_table_of` decides this in every
+     place, and says no for a marked type.
    - `struct-copy` expands to `make-typed-table`, so it is refused for these types until it uses the new form.
    - `struct:` binds no `P-type`. Then the usual mistake is an unbound variable, before the program runs. Safety does not depend on it.
    - Typed code has its own form: **`(make-typed-table: T v ...)`** (user, 2026-12-31). `T` is a type that is known at compile time, such as `Handler` or
@@ -785,7 +849,8 @@ A `struct:` is a sealed, strict table at run time, but the proofs know only cons
      rule.
    - A `typed-lambda` in a plain `define` has to be checked before its body may contain the form. `typechk` skips such a body today.
    - **What the form compiles to must not be a standard intrinsic**: any module can call those with `rg/intr`, which is by design. It has to be an operation of the
-     compiler that only code which the kernel accepted can contain.
+     compiler that only code which the kernel accepted can contain. **This is `make-checked-table`**, built on 2026-12-31. It is marked as compiler-only, so `rg/intr` does not find it.
+     It is as fast as `make-typed-table`: the table is allocated in place, or not made at all. No form uses it yet, since that is the elaborator's part.
 2. For untyped code, the typed module exports a constructor that takes `Any` for each field and checks it: `assert-type` for a basic type, `S?` for another struct, and
    a test for `#nil` for a type with `?`. A wrong field is an ordinary error.
 3. **Functions are checked at each call**, since no test can tell in advance what one returns. In a struct that untyped code may see, a field of the type
@@ -882,7 +947,7 @@ Done when: `vappend` works, and impossible arms can be left out.
 **Stage 4: proofs.** User-written statements, proofs of inequalities, equality of functions if wanted.
 Done when: an index into a vector can be proven to be in range, and `sort` can be shown to keep the length.
 
-The kernel can be built and tested without the adapter from the real expander. Nothing reaches users without it, so the adapter comes first or alongside stage 1.
+The kernel can be built and tested without the adapter from the real expander. Nothing reaches users without it. It belongs to `ragwort-optimizer` (section 7).
 
 ## 13. What changes in SPEC.md
 

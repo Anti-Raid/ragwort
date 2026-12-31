@@ -322,6 +322,8 @@ pub const SHAPE_PARENT: usize = objects::TableShape::PARENT.index();
 pub const SHAPE_PLAIN: usize = objects::TableShape::PLAIN.index();
 /// The bit of `props` in a shape that is a table type, or a twin of one.
 pub const SHAPE_TYPED: u32 = crate::table::TYPED;
+/// The bit of `props` in a shape whose tables only `make-checked-table` may make.
+pub const SHAPE_CHECKED: u32 = crate::table::CHECKED;
 /// The bit of the header of a table without a shape, or of a shape, that says that reading an absent key is an error.
 pub const TABLE_STRICT: u64 = (crate::table::STRICT as u64) << HEADER_BITS_SHIFT;
 /// The field of a shape with one bit for each read-only key: bit `n` is for the key at position `n`.

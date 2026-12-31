@@ -130,6 +130,8 @@ pub struct Engine<'a, 'gc, K> {
     pub(crate) in_transformer: bool,
     /// True while expanding code that runs during expansion: a transformer expression or a `define-for-syntax` definition.
     pub compile_time: bool,
+    /// Whether the core forms get notes, see [`Core::Note`](ragwort_compiler::front::Core::Note). A load has none.
+    pub(crate) noting: bool,
     /// The box of each compile-time variable. Code reads and assigns the variable through its box, which is a constant of the code.
     pub compile_vars: Vec<Value<'gc>>,
     /// Parallel to `compile_vars`: whether another module defines the variable. Such a variable can't be assigned, as any import.
@@ -266,6 +268,7 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
             quoted: Vec::new(),
             in_transformer: false,
             compile_time: false,
+            noting: false,
             compile_vars: Vec::new(),
             compile_imported: Vec::new(),
             shared_vars: Map::with_hasher(hasher),
@@ -740,6 +743,11 @@ impl<'a, 'gc, K: Copy + PartialEq + fmt::Debug> Engine<'a, 'gc, K> {
     /// Returns the source position of the form `stx`. Error reports use it for a call or operation expanded from the form.
     pub fn position(&self, stx: Stx) -> Option<Position<'gc>> {
         Position::of(self.mc, self.tree.span(stx))
+    }
+
+    /// Returns whether the core forms being made get notes. Code that runs during expansion is compiled, so it gets none.
+    pub(crate) fn has_notes(&self) -> bool {
+        self.noting && !self.compile_time
     }
 
     pub fn lambda_id(&mut self) -> u32 {

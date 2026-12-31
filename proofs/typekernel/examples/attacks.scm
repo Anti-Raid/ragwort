@@ -30,6 +30,9 @@
 (refused (define: x Type Prop))
 (refused (total: (f [n Int #:erased]) Int (if (< n 0) 1 2)))
 (refused (run Int 1))
+; A definition that exists only in types
+(theorem: (known [n Int #:smaller]) (= 1 1) (if [h (if (< (- n 1) 0) #f (< (- n 1) n))] (known (- n 1) h) refl))
+(refused (define: f (=> ([n Int]) (= 1 1)) known))
 
 ; A value that can be used once
 (total: (once [x Int #:once]) Int x)
@@ -44,3 +47,15 @@
 (refused (define: x Int (+ 1)))
 (refused (total: (f [xs (List Int)]) Int (match xs [(Nil) 0])))
 (refused (total: (f [xs (List Int)]) Int (match xs [(Nil) 0] [(Cons x) 1])))
+
+; Terms that wait for a variable are equal only if they wait for the same one, and do the same with it.
+(total: (length [xs (List Int) #:smaller]) Int
+  (match [h xs] [(Nil) 0] [(Cons x rest) (+ 1 (length rest (by h)))]))
+(refused (theorem: (other-list [xs (List Int)] [ys (List Int)]) (= (length xs) (length ys)) refl))
+(refused (theorem: (other-tail [xs (List Int)] [ys (List Int)]) (= (length (Cons Int 1 xs)) (length (Cons Int 1 ys))) refl))
+(theorem: (other-head [xs (List Int)]) (= (length (Cons Int 1 xs)) (length (Cons Int 2 xs))) refl)
+(refused (theorem: (other-test [b Bool] [c Bool]) (= (if b 1 2) (if c 1 2)) refl))
+(refused (theorem: (other-arm [xs (List Int)])
+  (= (the Int (match xs [(Nil) 0] [(Cons x rest) x])) (the Int (match xs [(Nil) 1] [(Cons x rest) x]))) refl))
+(refused (theorem: other-type (= Type (Where [x Int] #t) (Where [x String] #t)) refl))
+(refused (theorem: other-count (= Type (=> ([x Int]) Int) (=> ([x Int #:erased]) Int)) refl))

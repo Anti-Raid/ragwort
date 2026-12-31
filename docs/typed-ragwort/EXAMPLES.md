@@ -39,7 +39,7 @@ Inside a typed `define:`, polymorphic read-only builtins (`display`, `equal?`, `
 
 ```scheme
 ;; Verified Int + Float types — zero kind checks and zero dynamic numeric dispatch inside the loop
-;; Typed Int `+` traps on overflow (`Never <: Int`), never silently promotes to BigInt
+;; An Int can have any size, so typed Int `+` never overflows
 (define: (sum-scaled [n Int] [scale Float]) -> Float
   (let loop (([i Int] 0) ([acc Float] 0.0))
     (if (< i n)
@@ -230,7 +230,7 @@ L5:
       fi:f64   = f64.convert_i64 i
       p:f64    = f64.mul v2 fi
       acc2:f64 = f64.add acc p
-      i2:i64   = i64.add.trap i 1     ; range analysis elides overflow trap when proven safe
+      i2:i64   = i64.add.trap i 1     ; only if range analysis proves that `i` stays small
       jump b1(i2, acc2)
     b3:
       return acc

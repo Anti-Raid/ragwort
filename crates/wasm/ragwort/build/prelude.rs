@@ -49,7 +49,7 @@ use std::path::PathBuf;
 
 /// The libraries that `scheme` leaves out. A module cannot define a name that it requires, and these libraries provide names that programs
 /// often define themselves, such as `handle`.
-const SEPARATE: [&str; 1] = ["scheme/effect"];
+const SEPARATE: [&str; 2] = ["scheme/effect", "scheme/typed"];
 
 pub fn write() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo says where the crate is"));
@@ -116,9 +116,9 @@ pub fn write() {
     writeln!(generated, "];").expect("a line");
     // The `scheme` module names each of its libraries twice: once to require it, and once to pass on what it provides.
     let all = names.join(" ");
-    let source = format!("; scheme: the libraries of the Scheme language, except for scheme/effect. A module that requires it gets the bindings of them all.\n\n(require {all})\n(provide (all-from-out {all}))\n");
+    let source = format!("; scheme: the libraries of the Scheme language, except for {}. A module that requires it gets the bindings of them all.\n\n(require {all})\n(provide (all-from-out {all}))\n", SEPARATE.join(" and "));
     writeln!(generated).expect("a line");
-    writeln!(generated, "/// The module that passes on the libraries of [`MODULES`], except for `scheme/effect`: its name, and its source in Scheme.").expect("a line");
+    writeln!(generated, "/// The module that passes on the libraries of [`MODULES`], except for `{}`: its name, and its source in Scheme.", SEPARATE.join("` and `")).expect("a line");
     writeln!(generated, "pub const SCHEME: (&str, &str) = (\"scheme\", {source:?});").expect("a line");
     // Sorted by name, then by library, for the binary search of `library_of`.
     provided.sort();

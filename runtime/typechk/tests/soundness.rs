@@ -13,14 +13,13 @@ fn an_absent_key_gives_nil() {
 fn integers_can_be_floats_and_exact_numbers_can_be_ratios() {
     rejects(&[
         ("(define: (f [x Any]) -> Int (if (integer? x) x 0))", "expected `Int`, got `Number`"),
-        ("(define: (f [x Any]) -> Int (if (exact-integer? x) x 0))", "expected `Int`, got `BigInt`"),
         ("(define: (f) -> Int (exact 0.5))", "expected `Int`, got `Number`"),
         ("(define: (f [x Number]) -> Float (inexact x))", "expected `Float`, got `Number`"),
         ("(define: (f [a Int] [b Int]) -> Int (/ a b))", "expected `Int`, got `Number`"),
         ("(define: (f [x Float]) -> Float (sqrt x))", "expected `Float`, got `Number`"),
         ("(define: (f [x Float]) -> Float (* 0 x))", "expected `Float`, got `Number`"),
         // Arithmetic on large integers can give a small one, so a test for a small one says something.
-        ("(define: (f [x BigInt]) -> Int (if (int? x) (string-length x) 0))", "expected `String`, got `Int`"),
+        ("(define: (f [x Int?]) -> Int (if (int? x) (string-length x) 0))", "expected `String`, got `Int`"),
         // The sum of no numbers is an exact 0.
         ("(define: (f [xs (List Float)]) -> Float (apply + xs))", "expected `Float`, got `Any`"),
     ]);

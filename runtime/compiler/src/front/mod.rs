@@ -362,6 +362,25 @@ pub struct Guard<'gc> {
     pub traced: bool,
 }
 
+/// What a [`Core::Note`] says about its expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Noted<'gc> {
+    /// Only its place in the source.
+    Place,
+    /// `the` gives it this type, as data. Nothing here knows what a type means.
+    Type(Value<'gc>),
+    /// It is typed code in code that is not.
+    Typed,
+}
+
+/// The parts of a [`Core::Note`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note<'gc> {
+    pub span: SyntaxSpan<'gc>,
+    pub what: Noted<'gc>,
+    pub value: Core<'gc>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Core<'gc> {
     Quote(Value<'gc>),
@@ -430,6 +449,8 @@ pub enum Core<'gc> {
     Guard(Box<Guard<'gc>>),
     /// Reference to an imported binding; calls to imported procedures with an inline template are inlined.
     Import(module::Import<'gc>),
+    /// An expression with what the source says about it. A front end makes notes only for a host that asks for the core forms, and never for code that is compiled.
+    Note(Box<Note<'gc>>),
 }
 
 impl Core<'_> {
@@ -475,6 +496,7 @@ impl Core<'_> {
                 take(body, out);
             }
             Core::Set(_, value) => take(value, out),
+            Core::Note(note) => take(&mut note.value, out),
             Core::App(function, args, _) => {
                 take(function, out);
                 args.iter_mut().for_each(|arg| take(arg, out));
@@ -514,6 +536,7 @@ impl<'gc> Core<'gc> {
                 out.push(body);
             }
             Core::Set(_, value) => out.push(value),
+            Core::Note(note) => out.push(&note.value),
             Core::App(function, args, _) => {
                 out.push(function);
                 out.extend(args.iter());

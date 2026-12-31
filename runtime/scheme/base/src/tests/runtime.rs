@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use ragwort::host::base::Export;
-use ragwort::host::{CompilerOptions, LoadProblem, Loaded, PrintMode, Raised, Root, RunResult, Runtime};
+use ragwort::host::{CompilerOptions, Expanded, LoadProblem, Loaded, PrintMode, Raised, Root, RunResult, Runtime};
 use ragwort_common_core::Fault;
 use ragwort_common_types::num::NumError;
 use ragwort_common_types::string::StrError;
@@ -117,6 +117,23 @@ impl TestRuntime {
         let name = host.push_string(name).expect("room");
         let module = host.push_root(module).expect("room");
         host.table_set(libraries, name, module).expect("room for the module");
+    }
+
+    /// Expands a module, and returns its data as text, or why it did not expand.
+    pub fn expand_source(&mut self, name: &str, files: &[(&str, &str)], libraries: &Root, implicit: &[&Root], fuel: u64) -> Result<Result<String, LoadProblem>, Fault> {
+        let mut host = self.0.host().map_err(fault_of)?;
+        host.set_fuel(fuel).map_err(fault_of)?;
+        let libraries = host.push_root(libraries).map_err(fault_of)?;
+        match host.expand(name, files, libraries, implicit).map_err(fault_of)? {
+            Expanded::Data(data) => {
+                let data = host.push_root(&data).map_err(fault_of)?;
+                Ok(Ok(host.print(data, PrintMode::Write).map_err(fault_of)?))
+            }
+            Expanded::Failed(error) => {
+                let error = host.push_root(&error).map_err(fault_of)?;
+                Ok(Err(host.load_problem(error).map_err(fault_of)?))
+            }
+        }
     }
 
     /// Loads a module and runs its forms in the main coroutine, with `fuel` units of fuel.

@@ -7,6 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+ragwort-typekernel = { path = "../typekernel" }
 
 [lints.rust]
 unsafe_code = "forbid"

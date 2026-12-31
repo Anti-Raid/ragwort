@@ -133,7 +133,7 @@ impl<'s, 'd, 'gc> Cp0<'_, '_, 's, 'd, 'gc> {
             }
             let known = parts[1..].iter().map(|&part| self.out[part]).collect();
             self.known_tables.insert(var, (shape, known));
-            let made = self.make(Prim::Intrinsic(Intrinsic::MakeShapedTable), parts);
+            let made = self.make_shaped(parts);
             init = self.make(Prim::Intrinsic(Intrinsic::TableFreeze), vec![made]);
         }
         // Propagate frozen-table facts through module-slot loads (e.g. inlined procedure parameters).

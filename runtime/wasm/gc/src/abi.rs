@@ -316,6 +316,7 @@ exports! {
     fn gch_resume_coroutine_error(co: value, error: value) -> i32 = crate::calls::resume_coroutine_error;
     fn gch_run_close(co: value, renew: value) -> i32 = crate::calls::run_close;
     fn gch_load_module(name: value, sources: value, libraries: value, implicit: value) -> value = crate::compile::load_module;
+    fn gch_expand_module(name: value, sources: value, libraries: value, implicit: value) -> value = crate::compile::expand_module;
     fn gch_hot_code() -> value = crate::coroutines::lite::hot_code;
     fn gch_install_code(hot: value) -> i32 = crate::coroutines::lite::install_code;
     fn gch_type_module(name: value, count: u32, constructors: u32) -> value = crate::compile::type_module;

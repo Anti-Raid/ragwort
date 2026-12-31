@@ -2194,12 +2194,11 @@ impl<'e, 'a, 'gc> Emitter<'e, 'a, 'gc> {
             return;
         }
         // The inline code checks neither the shape nor the number of values, so both are checked here. The runtime reports a wrong call.
-        if intrinsic == Intrinsic::MakeShapedTable
-            && let Some(shape) = args.first().and_then(|shape| self.values.constant_of.get(&shape.0))
-            && Shape::of(*shape).is_some_and(|shape| shape.takes(self.mc, args.len() - 1))
+        if let Some(shape) = args.first().and_then(|shape| self.values.constant_of.get(&shape.0))
+            && let Some(shape) = intrinsic.makes_table_of(self.mc, *shape, args.len() - 1)
         {
             let shared = if locals.len() <= MAX_INLINE_ITEMS + 1 { self.shared_call(intrinsic, locals.len()) } else { None };
-            if Shape::of(*shape).is_some_and(|shape| shape.is_root(self.mc)) {
+            if shape.is_root(self.mc) {
                 self.convention.paths.make_empty_table(code, self.import(intrinsic), locals[0], &self.keep, shared);
             } else {
                 self.convention.paths.make_shaped_table(code, self.import(intrinsic), &locals, &self.keep, shared);

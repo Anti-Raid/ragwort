@@ -95,6 +95,7 @@ This page lists every import your host provides and every export of `ragwort_was
 | `gch_set_hosts` | `(decls: u64) -> i32` | required* | Declares host functions once before the first load. Required if scripts use `(rg/host ...)`. |
 | `gch_host_clash` | `() -> i32` | optional | Returns the flat index of the duplicate host function name rejected by the last `gch_set_hosts` (or `-ERR_NOT_FOUND`). |
 | `gch_load_module` | `(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64` | required | Compiles and links a Scheme module without running its forms; returns `(#t . #(module proc warnings))` or `(#nil . error)`. |
+| `gch_expand_module` | `(name: u64, sources: u64, libraries: u64, implicit: u64) -> u64` | optional | Expands a Scheme module without compiling or running its forms; returns `(#t . data)` with its code as lists, or `(#nil . error)`. |
 | `gch_type_module` | `(name: u64, count: u32, constructors: u32) -> u64` | optional | Makes a module that defines and provides the table types and enums in the top `count` stack slots, and pops them. With `constructors = 0`, scripts get no constructors. Returns the module, ready for use. |
 | `gch_program_code` | `(program: u64) -> i32` | required | Writes the `program_code` header (and Wasm bytes if unlinked) to `scratch` for `ragwort.host_link`; returns byte count. |
 | `gch_program` | `(program: u64, module: u64) -> u64` | required | Builds a form's program vector for `ragwort.host_link`. |

@@ -119,6 +119,8 @@ pub(crate) const STRICT: u32 = 1 << 3;
 pub(crate) const TYPED: u32 = 1 << 4;
 /// Property of a type: it is an enum, whose tables are those of its variants. A variant is a type with the enum as its parent.
 const ENUM: u32 = 1 << 5;
+/// Property of a type: typed code relies on what its fields hold, so only `make-checked-table` makes its tables. The variants of such an enum have it too.
+pub(crate) const CHECKED: u32 = 1 << 6;
 /// Minimum value-array capacity for a shaped table.
 pub(crate) const SHAPED_ROOM: usize = 4;
 /// Sentinel `epoch` for tables with no identity-hashed keys (never needs reindexing after GC).
@@ -424,7 +426,12 @@ impl<'gc> Shape<'gc> {
         self.0.parent(mc).is_none() && self.0.count(mc) == 0 && self.0.props(mc) == 0 && self.0.plain(mc).is_none() && self.0.thawed(mc).is_none()
     }
 
-    /// Returns whether a table of this shape can be made from `count` values.
+    /// Returns whether `self` is a type whose tables only code with checked types may make, or a twin of one.
+    pub fn is_checked(self, mc: &Mutation<'gc>) -> bool {
+        self.0.props(mc) & CHECKED != 0
+    }
+
+    /// Returns whether a table of this shape can be made from `count` values. [`Shape::is_checked`] tells which code may make it.
     pub fn takes(self, mc: &Mutation<'gc>, count: usize) -> bool {
         self.len(mc) == count && !self.is_enum(mc)
     }
@@ -2441,10 +2448,20 @@ impl<'a, 'gc> Tables<'a, 'gc> {
         self.new_type(self.root()?, name, &[], 0, meta, ENUM, 0)
     }
 
+    /// Makes a type as [`Tables::make_type`] does, for typed code. See [`Shape::is_checked`].
+    pub fn make_checked_type(&self, name: string::Str<'gc>, keys: &[Value<'gc>], mutable: u64, meta: Option<Table<'gc>>) -> Result<Shape<'gc>, ShapeError> {
+        self.new_type(self.root()?, name, keys, mutable, meta, CHECKED, 0)
+    }
+
+    /// Makes an enum as [`Tables::make_enum`] does, for typed code. See [`Shape::is_checked`].
+    pub fn make_checked_enum(&self, name: string::Str<'gc>, meta: Option<Table<'gc>>) -> Result<Shape<'gc>, ShapeError> {
+        self.new_type(self.root()?, name, &[], 0, meta, ENUM | CHECKED, 0)
+    }
+
     /// Makes the next variant of the enum `of`: a type named `name` whose tables have the keys `keys`, all read-only.
     pub fn make_variant(&self, of: Shape<'gc>, name: string::Str<'gc>, keys: &[Value<'gc>]) -> Result<Shape<'gc>, ShapeError> {
         let variant = of.0.variant(self.mc);
-        let kind = self.new_type(of, name, keys, 0, Table::of(of.0.meta(self.mc)), 0, variant)?;
+        let kind = self.new_type(of, name, keys, 0, Table::of(of.0.meta(self.mc)), of.0.props(self.mc) & CHECKED, variant)?;
         of.0.set_variant(self.mc, variant + 1);
         Ok(kind)
     }

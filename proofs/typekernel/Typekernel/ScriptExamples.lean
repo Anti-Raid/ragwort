@@ -16,6 +16,8 @@ def expect (name text : String) : IO Unit :=
 
 #eval expect "numbers.scm" (include_str "../examples/numbers.scm")
 #eval expect "append.scm" (include_str "../examples/append.scm")
+#eval expect "pairs.scm" (include_str "../examples/pairs.scm")
+#eval expect "programs.scm" (include_str "../examples/programs.scm")
 #eval expect "first.scm" (include_str "../examples/first.scm")
 #eval expect "attacks.scm" (include_str "../examples/attacks.scm")
 

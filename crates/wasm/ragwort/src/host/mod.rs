@@ -94,7 +94,7 @@ pub use fault::Fault;
 pub use functions::{Args, Arity, Defined, Failure, HostFlags, HostFunctions, Reply};
 pub use immediate::Immediate;
 pub use linked::{DeadCode, LinkedForm, LinkedModule, LinkedModules};
-pub use load::{Chunk, LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
+pub use load::{Chunk, Expanded, LoadProblem, Loaded, Place, PrintMode, REPORT_LIMIT};
 pub use options::{CompilerOptions, Cp0Passes, Passes, Tier};
 pub use held::{EXTERNAL_COST, Externals, Held, Size};
 pub use roots::{Root, Roots};

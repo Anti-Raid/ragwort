@@ -1,6 +1,6 @@
 {
   "format": 4,
-  "stamp": "0x4681f8da7c096d2f",
+  "stamp": "0x8ae3b28b6ca72ef5",
   "objects": {
     "pair": {
       "number": 15,
@@ -474,6 +474,7 @@
   "hint_epoch_shift": { "type": "u32", "value": 32 },
   "table_hash.multiplier": { "type": "u64", "value": "0x9e3779b97f4a7c15" },
   "shape.typed": { "type": "u32", "value": 16 },
+  "shape.checked": { "type": "u32", "value": 64 },
   "table_hash.symbol": { "type": "u64", "value": "0x5851f42d4c957f2d" },
   "table_hash.string": { "type": "u64", "value": "0xd6e8feb86659fd93" },
   "table_index.entry": { "type": "u64", "value": 4294967295 },
@@ -532,7 +533,7 @@
   "host_status.host_yield": { "type": "i32", "value": 3 },
   "host_status.co_yield": { "type": "i32", "value": 4 },
   "host_status.fault": { "type": "i32", "value": -1 },
-  "intrinsics": { "type": "u64", "value": "0x0d5f2fbe00d7aeaf" },
+  "intrinsics": { "type": "u64", "value": "0x2a366178de144bdd" },
   "kind_names": { "type": "u64", "value": "0x397f06e79e2d5c1f" },
   "kind.number": { "type": "u8", "value": 0 },
   "kind.string": { "type": "u8", "value": 1 },
@@ -1073,6 +1074,8 @@
   "intrinsic.table.args_even": { "type": "bool", "value": 1 },
   "intrinsic.make-typed-table.args_min": { "type": "u64", "value": 1 },
   "intrinsic.make-typed-table.args_max": { "type": "i32", "value": -1 },
+  "intrinsic.make-checked-table.args_min": { "type": "u64", "value": 1 },
+  "intrinsic.make-checked-table.args_max": { "type": "i32", "value": -1 },
   "intrinsic.table-ref.args_min": { "type": "u64", "value": 2 },
   "intrinsic.table-ref.args_max": { "type": "i32", "value": 3 },
   "intrinsic.table-set!.args_min": { "type": "u64", "value": 3 },

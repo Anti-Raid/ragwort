@@ -194,3 +194,5 @@ No table is made of the enum itself. Make tables of the types of its variants.
 Then make tables with `gch_shaped_table(type, count)`, or write them [in linear memory](optional-fast-paths.md) as for any shape. Each call of `gch_table_type` gives a new type, also for the same names, so make it once and keep it in a root slot.
 
 To find out if a table has a type, read its shape: `table_record.shape`, or `table.shape` of the table at `table_record.own` if that isn't `0`. Follow `shape.thawed` if it isn't `0`, then `shape.plain` if it isn't `0`. The table has the type if you arrive at the type itself. A table of a variant also is of the enum that its type's `shape.parent` is. A shape is a type if `shape.props` has the bit `shape.typed`.
+
+A type with the bit `shape.checked` in `shape.props` belongs to typed code, which relies on what the fields hold. `gch_shaped_table` refuses it with `ERR_TYPE`, and a host must not write a table of it in linear memory either. You can still read its tables.

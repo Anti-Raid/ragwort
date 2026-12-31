@@ -52,10 +52,10 @@ T ::= Prim
     | (Values T1 ... Tn)                          -- multiple return values (n != 1; 1 value is just T)
     | T?                                          -- nullable: T or Nil  ((T?)? = T?, Nil? = Nil)
     | Any                                         -- dynamic top type
-    | Never                                       -- bottom type (raise, unhandled effect, overflow trap, loop)
+    | Never                                       -- bottom type (raise, unhandled effect, loop)
     | a                                           -- rank-1 generic type variable
 
-Prim ::= Int | Float | Bool | BigInt | Number
+Prim ::= Int | Float | Bool | Number
        | String | Char | Symbol | Keyword | Bytes
        | Void | Nil | None | Null | Error | TableType
        | StringCursor | StringBuilder | StringBuffer | External | Syntax
@@ -63,16 +63,13 @@ Prim ::= Int | Float | Bool | BigInt | Number
 
 Top-level `define:` bindings and `declare` signatures may wrap a function type in rank-1 polymorphism: `(forall (a b ...) (-> ...))`. All `Ty` nodes are **interned** in a DAG arena (`TypeId`) with a checker fuel/size budget so pathological chains like repeated `(cons x x)` cannot blow up memory or time.
 
-### Numeric Types & Overflow Semantics
-- **`Int`**: exact fixed-width integer (Ragwort's 63-bit fixnum on the current tagged runtime, or full `i64` if unboxed natively).
-  - **Overflow rule:** the expected type picks one of two operations (user, 2026-12-31).
-    - `Int` is expected, or nothing is: `+`, `-` and `*` on `Int`s give an `Int`, or **trap with an overflow error** (`Never <: Int`).
-    - `BigInt`, `Number` or `Any` is expected: they give a `BigInt`, as in untyped code, and never an error. `(the BigInt (+ x y))` asks for it. `(int? n)` narrows a `BigInt` back to an `Int`.
-  - The trapping operation can never leak a `BigInt` into an `Int` slot, and L5 range analysis can elide the overflow check in proven-safe loops.
+### Numeric Types
+- **`Int`**: exact integer of any size (user, 2026-12-31: "i want to drop fixnums altogether as a user-visible concept in ragwort").
+  - `+`, `-` and `*` on `Int`s give an `Int`, as in untyped code. They never overflow.
+  - The runtime stores small integers in the value itself and larger ones on the heap. No type and no test tells them apart.
 - **`Float`**: IEEE-754 double (`f64`).
-- **`BigInt`**: exact integer of any size, so `Int <: BigInt`.
-- **`Number`**: built-in numeric supertype (`Int <: BigInt <: Number`, `Float <: Number`), which also holds ratios and complex numbers.
-- **`Any` arithmetic**: retains full R7RS dynamic numeric-tower semantics (fixnum → bignum promotion, ratios, complexes).
+- **`Number`**: built-in numeric supertype (`Int <: Number`, `Float <: Number`), which also holds ratios and complex numbers.
+- **`Any` arithmetic**: retains full R7RS dynamic numeric-tower semantics (integers of any size, ratios, complexes).
 
 ### Sealed Shaped Tables (`struct:`) & `enum:`
 In Ragwort, a `struct:` is a **sealed, strict shaped `Table`** (`Tables::make_type`):
@@ -159,7 +156,7 @@ AnySafe((Coro Ret))                = AnySafe(Ret)                  -- raw Coro y
                T <: T?        Nil <: T?
 
 (S-Nominal)   ───────────    ──────────────   ───────────────   ────────────────
-               E:V <: E       Int <: BigInt    Float <: Number   BigInt <: Number
+               E:V <: E       Int <: Number    Float <: Number
               (plus E <: Symbol for `#:symbols` enums)
 
 (S-Func)      Q1 <: P1 ... Qn <: Pn    R1 <: R2
@@ -185,7 +182,7 @@ Used at `if`, `cond`, `match`, and `handle` merges when synthesizing:
 - `T ⊔ T = T`
 - `T ⊔ Nil = Nil ⊔ T = T?`, `T1 ⊔ T2? = (T1 ⊔ T2)?`
 - `E:V1 ⊔ E:V2 = E`, `E:V ⊔ E = E`
-- `Int ⊔ Float = Number`, `Int ⊔ BigInt = BigInt`, `Float ⊔ BigInt = Number`, `T_num ⊔ Number = Number`
+- `Int ⊔ Float = Number`, `T_num ⊔ Number = Number`
 - Otherwise: if `AnySafe(T1) ∧ AnySafe(T2)` → `Any`; else **compile-time type error** (cannot join incompatible non-`AnySafe` types).
 
 ---
@@ -208,7 +205,7 @@ Checking runs on the **front-end typed AST before `match` desugaring**, with `Sy
                 ──────────
                 Γ ⊢ x ⇒ T
 
-(T-Lit)         exact int in Int range ⇒ Int   |   larger int ⇒ BigInt   |   float ⇒ Float
+(T-Lit)         exact integer ⇒ Int   |   float ⇒ Float
                 #t/#f ⇒ Bool   |   "s" ⇒ String   |   #\a ⇒ Char   |   'sym ⇒ Symbol
                 #:kw ⇒ Keyword |   #nil ⇒ Nil     |   '() ⇒ Null   |   #<void> ⇒ Void
 
@@ -363,11 +360,8 @@ OCaml 5-style algebraic effects give multiple user-defined typed effects with **
 ### 5.5 Arithmetic, Comparisons & Explicit Assertions
 ```text
 (T-Arith)       op ∈ {+, -, *}
-                (Int, Int)       → Int      -- traps on overflow (`Never <: Int`)
-                (Int, Int)       → BigInt   -- no trap, if `BigInt`, `Number` or `Any` is expected
+                (Int, Int)       → Int      -- never overflows
                 (Float, Float)   → Float    -- IEEE-754 f64
-                (BigInt, BigInt) → BigInt
-                (Int, BigInt)    → BigInt
                 (Number, Number) → Number   -- also Int with Float, since (* 0 1.5) is an exact 0
                 (Any, T_num)     → Any      -- R7RS dynamic numeric tower
 
@@ -375,7 +369,7 @@ OCaml 5-style algebraic effects give multiple user-defined typed effects with **
                 (/ Int Int) → Number        -- the quotient can be a ratio, as can (exact 2.5)
 
 (T-Cmp)         op ∈ {<, <=, >, >=, =}
-                (Int, Int) | (Float, Float) | (BigInt, BigInt) | (Number, Number) | (Any, Any) → Bool
+                (Int, Int) | (Float, Float) | (Number, Number) | (Any, Any) → Bool
 
 (T-The)         Γ ⊢ e ⇐ T
                 ─────────────────
@@ -395,7 +389,7 @@ OCaml 5-style algebraic effects give multiple user-defined typed effects with **
 |---|---|---|
 | `(pred? x)` *(registered built-in/struct/enum predicate for `T`)* | `x ↦ meet(Γ(x), T)` | `x ↦ diff(Γ(x), T)` |
 | `(nil? x)` | `x ↦ Nil` | `x ↦ diff(Γ(x), Nil)` *(turns `T?` into `T`)* |
-| `(integer? x)` | `x ↦ meet(Γ(x), Number)` *(true for `2.0` too; use `int?`)* | `x ↦ diff(Γ(x), BigInt)` |
+| `(integer? x)` | `x ↦ meet(Γ(x), Number)` *(true for `2.0` too; use `int?`)* | `x ↦ diff(Γ(x), Int)` |
 | `b`, bound by `(let ((b test)) ...)` | `Γ_then(test)` | `Γ_else(test)` |
 | `(not e)` | `Γ_else(e)` | `Γ_then(e)` |
 | `(and e1 e2)` | `Γ_then` of `e2` under `Γ_then(e1)` | `Γ` *(conservative)* |
@@ -445,12 +439,12 @@ Existing optimizations continue to work on untyped `(define ...)` code as usual,
 2. **Phase 2 — Compiler-trusted optimizations (after closing the 3 runtime boundary gates):**
    - Gate A: unforgeable typed `TableType`s (construction-only validation on `make-typed-table` / `push_shaped_table`).
    - Gate B: host calls typed as `(-> (Any ...) Any)` and `AnySafe`-only Rust→Ragwort exports.
-   - Gate C: trapping typed `Int` arithmetic (`+`, `-`, `*`) + prompt runtime for `(Effect Req Res)` + verified `letrec` uninitialized trap.
+   - Gate C: prompt runtime for `(Effect Req Res)` + verified `letrec` uninitialized trap.
    - Once Gates A–C are in place, L2/L5 and Wasm codegen can unconditionally trust static types on `define:`:
 
 | Static Type | Works on Current Tagged `Value` Runtime | Optional Unboxed L5 / Wasm Backend |
 |---|---|---|
-| `Int` | Seeds `L2` `types` pass → eliminates kind checks & dynamic numeric dispatch (traps on overflow; range analysis elides check in loops) | Raw `i64` in Wasm locals/loops; boxes/unboxes only at `Any` boundaries |
+| `Int` | Seeds `L2` `types` pass → leaves only the test for a small integer that untyped code has too | Raw `i64` in Wasm locals only where range analysis proves that the numbers stay small |
 | `Float` | Eliminates float kind checks & numeric-tower dispatch | Raw `f64` in Wasm locals/loops; zero float allocations inside typed loops |
 | `Bool` | Direct `#f` check without general type guards | Raw `i32` (`0`/`1`); direct `if`/`br_if` |
 | `S` (sealed shaped table) | Direct `TableRecord` load + constant slot offset `8 * pos`; **no hint cell, no shape check, no epoch check** | Same (2 plain loads) |

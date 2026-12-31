@@ -22,15 +22,16 @@ pub enum Shape {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SExprKind {
-    /// A fixnum.
+    /// An integer of at most 63 bits.
     Int(i64),
-    BigInt,
-    Float,
-    /// A ratio or a complex number.
-    Number,
+    /// Its decimal digits, in their shortest form.
+    BigInt(String),
+    Float(f64),
+    /// A ratio or a complex number, as it is written.
+    Number(String),
     Bool(bool),
-    Char,
-    String,
+    Char(char),
+    String(String),
     Symbol(String),
     Keyword(String),
     Nil,
@@ -209,13 +210,18 @@ impl Reader<'_> {
             return self.string(start);
         }
         if self.eat("#\\") {
-            if let Some(first) = self.rest().chars().next() {
-                self.at += first.len_utf8();
-                if first.is_alphanumeric() {
-                    self.word();
+            let Some(first) = self.rest().chars().next() else {
+                return Err(self.problem(start, "expected a character"));
+            };
+            self.at += first.len_utf8();
+            let mut character = first;
+            if first.is_alphanumeric() {
+                let more = self.word();
+                if !more.is_empty() {
+                    character = Self::named_character(&format!("{first}{more}")).ok_or_else(|| self.problem(start, "unknown character"))?;
                 }
             }
-            return Ok(self.node(start, SExprKind::Char));
+            return Ok(self.node(start, SExprKind::Char(character)));
         }
         if self.eat("|") {
             let length = self.rest().find('|').ok_or_else(|| self.problem(start, "unterminated symbol"))?;
@@ -280,15 +286,37 @@ impl Reader<'_> {
     }
 
     fn string(&mut self, start: usize) -> Result<SExpr, Problem> {
+        let mut text = String::new();
         while let Some(next) = self.rest().chars().next() {
             self.at += next.len_utf8();
             match next {
-                '"' => return Ok(self.node(start, SExprKind::String)),
-                '\\' => self.at += self.rest().chars().next().map_or(0, char::len_utf8),
-                _ => {}
+                '"' => return Ok(self.node(start, SExprKind::String(text))),
+                '\\' => {
+                    let Some(escaped) = self.rest().chars().next() else { break };
+                    self.at += escaped.len_utf8();
+                    text.push(match escaped {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '0' => '\0',
+                        other => other,
+                    });
+                }
+                _ => text.push(next),
             }
         }
         Err(self.problem(start, "unterminated string"))
+    }
+
+    fn named_character(name: &str) -> Option<char> {
+        Some(match name {
+            "space" => ' ',
+            "newline" => '\n',
+            "tab" => '\t',
+            "return" => '\r',
+            "null" | "nul" => '\0',
+            _ => char::from_u32(u32::from_str_radix(name.strip_prefix('x')?, 16).ok()?)?,
+        })
     }
 
     fn interpolated(&mut self, start: usize) -> Result<SExpr, Problem> {
@@ -316,12 +344,15 @@ impl Reader<'_> {
     }
 
     fn number(word: &str) -> Option<SExprKind> {
-        if matches!(word, "+inf.0" | "-inf.0" | "+nan.0" | "-nan.0") {
-            return Some(SExprKind::Float);
+        match word {
+            "+inf.0" => return Some(SExprKind::Float(f64::INFINITY)),
+            "-inf.0" => return Some(SExprKind::Float(f64::NEG_INFINITY)),
+            "+nan.0" | "-nan.0" => return Some(SExprKind::Float(f64::NAN)),
+            _ => {}
         }
         let digits = word.trim_start_matches(['+', '-']);
         if word.starts_with("#x") || word.starts_with("#b") || word.starts_with("#o") || word.starts_with("#e") || word.starts_with("#i") {
-            return Some(SExprKind::Number);
+            return Some(SExprKind::Number(word.to_string()));
         }
         if !digits.strip_prefix('.').unwrap_or(digits).starts_with(|c: char| c.is_ascii_digit()) || word.len() - digits.len() > 1 {
             return None;
@@ -329,14 +360,21 @@ impl Reader<'_> {
         if digits.bytes().all(|digit| digit.is_ascii_digit()) {
             return Some(match word.parse::<i64>() {
                 Ok(value) if (-(1 << 62)..1 << 62).contains(&value) => SExprKind::Int(value),
-                _ => SExprKind::BigInt,
+                _ => {
+                    let sign = if word.starts_with('-') {
+                        "-"
+                    } else {
+                        ""
+                    };
+                    SExprKind::BigInt(format!("{sign}{}", digits.trim_start_matches('0')))
+                }
             });
         }
-        if word.parse::<f64>().is_ok() {
-            return Some(SExprKind::Float);
+        if let Ok(value) = word.parse::<f64>() {
+            return Some(SExprKind::Float(value));
         }
         if digits.ends_with('i') || digits.bytes().all(|digit| digit.is_ascii_digit() || digit == b'/') {
-            return Some(SExprKind::Number);
+            return Some(SExprKind::Number(word.to_string()));
         }
         None
     }

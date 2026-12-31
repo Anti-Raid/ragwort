@@ -8,6 +8,7 @@
 
 pub mod builtins;
 pub mod check;
+pub mod elaborate;
 mod front;
 mod infer;
 pub mod names;
@@ -21,7 +22,10 @@ use std::fmt;
 
 use builtins::Builtins;
 pub use check::{Checked, Config};
+/// The kernel, whose literals and operations the elaborated code has.
+pub use ragwort_typekernel as kernel;
 use check::Checker;
+use elaborate::{Elaborated, Elaborator};
 use front::Front;
 pub use term::{Problem, Span};
 use ty::Types;
@@ -60,4 +64,12 @@ pub fn check_source_with(source: &str, config: Config) -> Result<Checked, Proble
     let builtins = Builtins::load(&mut types).map_err(|problem| Problems(vec![problem]))?;
     let module = Front::read(source, &builtins).map_err(Problems)?;
     Checker::new(&module, &builtins, types, config).check()
+}
+
+/// Turns the module `source` into a program for the kernel, which has to accept it. See [`elaborate`].
+pub fn elaborate_source(source: &str) -> Result<Elaborated, Problems> {
+    let mut types = Types::new();
+    let builtins = Builtins::load(&mut types).map_err(|problem| Problems(vec![problem]))?;
+    let module = Front::read(source, &builtins).map_err(Problems)?;
+    Elaborator::new(&module, &builtins, &types).elaborate()
 }

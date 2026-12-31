@@ -16,6 +16,8 @@
 //! variants, and `match` checks that its clauses cover them. The `table_types` module's documentation describes the forms in full.
 //!
 //!
+//! `define:`, `typed-lambda`, `struct:` and `the` are the syntax of typed code. The expander leaves the types out, and nothing checks them. See the `typed_syntax` module's documentation.
+//!
 //! `case` compares its key with the data of each clause by `equal?`, as Racket does. So a string matches a datum with the same
 //! characters, however the string was made.
 //!
@@ -82,12 +84,14 @@
 //!   `ephemeron-table-` procedures), which do not keep what they refer to alive
 //! - `scheme/debug`: `debug/info` and `debug/traceback`, which read the running code level by level as Luau's `debug` library does
 //! - `scheme/effect`: `make-effect`, `perform` and `handle`: effects, whose handler can go on with the code that performed them
-//! - `scheme`: all of the above except `scheme/effect`, which provides names that programs often define themselves. See `modules::SCHEME` of `ragwort`.
+//! - `scheme/typed`: `int?` and `float?`, which typed code needs
+//! - `scheme`: all of the above except `scheme/effect` and `scheme/typed`, which provide names that programs often define themselves. See `modules::SCHEME` of `ragwort`.
 //!
 //! The forms need no library. `guard` and `with-continuation-mark`, for example, work in a module that requires nothing. An embedder can make a module
 //! require libraries implicitly. A module can define a name that an implicitly required library also exports. The module's definition then shadows it.
 
 mod cond_expand;
+mod core_data;
 mod derived;
 mod expand;
 mod expander;
@@ -118,8 +122,10 @@ use ragwort_common_types::gc::OutOfMemory;
 pub use crate::expander::{ExpandError, ExpandErrorKind};
 pub(crate) use crate::expander::{scope, tree};
 
+mod typed_syntax;
+
 pub use crate::expand::{Expander, Top};
-pub use crate::load::{Located, Source, load_with};
+pub use crate::load::{Located, Source, expand_with, load_with};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {

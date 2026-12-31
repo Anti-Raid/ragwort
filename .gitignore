@@ -1,3 +1,4 @@
 /target
 /assets/ragwort_wasm_gc.wasm
 /runtime/typechk/target
+/runtime/typekernel/target
